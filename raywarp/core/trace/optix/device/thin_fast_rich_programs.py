@@ -3491,55 +3491,56 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
         unsh_sum = unsh_sum + c
 
       # `iso-native` shadow-edge temporal compaction: skip settled unanimous interior casters!
-      if compact_on and write_soft and (not is_next) and j < wp.static(shadow_compaction.COMPACT_MAX_LIGHTS):
-        j_bit = wp.uint32(1) << wp.uint32(j)
-        s_lit = (settled_packed & j_bit) != wp.uint32(0)
-        s_dark = ((settled_packed >> wp.uint32(16)) & j_bit) != wp.uint32(0)
-        if s_lit or s_dark:
-          c_dir = l_dir
-          c_dist = wp.static(UNBOUNDED_SHADOW_DIST)
-          c_tan = float(0.0)
-          if area_on and is_area:
-            to_c = al.center - sh_origin
-            dc = wp.length(to_c)
-            if dc > 1.0e-6:
-              c_dir = to_c / dc
-              c_dist = dc
-              c_tan = wp.max(al.radius, wp.max(al.half[0], al.half[1])) / dc
-          elif is_dir:
-            c_tan = wp.where(p.geo.rt.sun_disc != 0, light.radius, 0.0)
-          else:
-            to_c = light.pos - sh_origin
-            dc = wp.length(to_c)
-            if dc > 1.0e-6:
-              c_dir = to_c / dc
-              c_dist = dc
-              c_tan = light.radius / dc
-          if not _rich_hits_moving_caster(p, worldid, sh_origin, c_dir, c_dist, c_tan):
-            if s_lit:
-              cur_lit_mask = cur_lit_mask | j_bit
-              contrib = c
+      if wp.static(not is_spp):
+        if compact_on and write_soft and (not is_next) and j < wp.static(shadow_compaction.COMPACT_MAX_LIGHTS):
+          j_bit = wp.uint32(1) << wp.uint32(j)
+          s_lit = (settled_packed & j_bit) != wp.uint32(0)
+          s_dark = ((settled_packed >> wp.uint32(16)) & j_bit) != wp.uint32(0)
+          if s_lit or s_dark:
+            c_dir = l_dir
+            c_dist = wp.static(UNBOUNDED_SHADOW_DIST)
+            c_tan = float(0.0)
+            if area_on and is_area:
+              to_c = al.center - sh_origin
+              dc = wp.length(to_c)
+              if dc > 1.0e-6:
+                c_dir = to_c / dc
+                c_dist = dc
+                c_tan = wp.max(al.radius, wp.max(al.half[0], al.half[1])) / dc
+            elif is_dir:
+              c_tan = wp.where(p.geo.rt.sun_disc != 0, light.radius, 0.0)
             else:
-              cur_dark_mask = cur_dark_mask | j_bit
-              contrib = wp.vec3(0.0)
-            if filt_on:
-              is_sf = (
-                is_area
-                or (is_dir and p.geo.rt.sun_disc != 0 and light.radius > 0.0)
-                or ((not is_dir) and light.radius > 0.0)
-              )
-              if is_sf:
-                any_soft = True
-                if s_lit:
-                  saw_lit = True
-                else:
-                  saw_dark = True
-                soft_acc = soft_acc + contrib
-                soft_unsh = soft_unsh + c
-            acc = acc + contrib
-            if track_vis:
-              shad_sum = shad_sum + contrib
-            continue
+              to_c = light.pos - sh_origin
+              dc = wp.length(to_c)
+              if dc > 1.0e-6:
+                c_dir = to_c / dc
+                c_dist = dc
+                c_tan = light.radius / dc
+            if not _rich_hits_moving_caster(p, worldid, sh_origin, c_dir, c_dist, c_tan):
+              if s_lit:
+                cur_lit_mask = cur_lit_mask | j_bit
+                contrib = c
+              else:
+                cur_dark_mask = cur_dark_mask | j_bit
+                contrib = wp.vec3(0.0)
+              if filt_on:
+                is_sf = (
+                  is_area
+                  or (is_dir and p.geo.rt.sun_disc != 0 and light.radius > 0.0)
+                  or ((not is_dir) and light.radius > 0.0)
+                )
+                if is_sf:
+                  any_soft = True
+                  if s_lit:
+                    saw_lit = True
+                  else:
+                    saw_dark = True
+                  soft_acc = soft_acc + contrib
+                  soft_unsh = soft_unsh + c
+              acc = acc + contrib
+              if track_vis:
+                shad_sum = shad_sum + contrib
+              continue
 
       # Bound-folded 1- or 2-ray IGN blue-noise + blocker-distance contact-hardening (1 or 2).
       if filt_on and not is_next:
