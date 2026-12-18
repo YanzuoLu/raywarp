@@ -84,26 +84,43 @@ def _to_host(buf: object) -> Array | None:
   return np.asarray(host_copy(buf))  # pyrefly: ignore[bad-argument-type]
 
 
-def _slice_frame(arr: Array | None, world: int, camera: int) -> Array | None:
-  """Extracts the `(H, W, ...)` frame for `(world, camera)` from a 4D/5D array."""
+def _slice_frame(
+  arr: Array | None,
+  world: int,
+  camera: int,
+  *,
+  ncam: int = 1,
+  planar: bool | None = None,
+) -> Array | None:
+  """Extracts the single-frame array for `(world, camera)` from 4D/5D output buffers."""
   if arr is None:
     return None
-  if arr.ndim >= 4:
+  if arr.ndim >= 5:
+    return arr[world, camera]
+  if arr.ndim == 4:
+    is_planar = planar is True or (
+      planar is None and arr.dtype != np.uint32 and arr.shape[1] in (3, 4) and arr.shape[3] not in (3, 4)
+    )
+    if is_planar:
+      return arr[world * ncam + camera]
     return arr[world, camera]
   return arr
 
 
-def _rgb_u8(frame: Array) -> np.ndarray[[int, int, int], np.dtype[np.uint8]]:
-  """Normalizes an `rgb` frame (`uint8`, packed `uint32`, or float) to `(H, W, 3)` uint8."""
+def _rgb_u8(frame: Array, *, planar: bool | None = None) -> np.ndarray[[int, int, int], np.dtype[np.uint8]]:
+  """Normalizes an `rgb` frame (`uint8`, packed `uint32`, or float, HWC/CHW) to `(H, W, 3)` u8."""
   if frame.dtype == np.uint32 and frame.ndim == 2:
     rgba = frame.view(np.uint8).reshape(frame.shape[0], frame.shape[1], 4)
     return rgba[..., :3]
+  is_chw = frame.ndim == 3 and (
+    planar is True or (planar is None and frame.shape[0] in (3, 4) and frame.shape[2] not in (3, 4))
+  )
   if frame.dtype == np.uint8:
-    if frame.ndim == 3 and frame.shape[0] in (3, 4) and frame.shape[2] not in (3, 4):
+    if is_chw:
       return np.transpose(frame[:3], (1, 2, 0))
     return frame[..., :3]
   arr = np.asarray(frame, np.float32)
-  if arr.ndim == 3 and arr.shape[0] in (3, 4) and arr.shape[2] not in (3, 4):
+  if is_chw:
     arr = np.transpose(arr[:3], (1, 2, 0))
   return np.clip(np.rint(arr[..., :3] * 255.0), 0.0, 255.0).astype(np.uint8)
 
@@ -154,6 +171,9 @@ def _exposure_stats(
   rgb: Array | None,
   hdr: Array | None,
   depth: Array | None,
+  *,
+  hdr_sqrt: bool = False,
+  rgb_planar: bool | None = None,
 ) -> tuple[float, float, int, float, float, float]:
   """Returns `(clip_pct, black_pct, nan_count, Y_p05, Y_p50, Y_p95)`."""
   nan_count = 0
@@ -162,6 +182,9 @@ def _exposure_stats(
     hdr_f = np.asarray(hdr, np.float32)
     if not np.isfinite(hdr_f.sum()):
       nan_count += hdr_f.size - _count_true(np.isfinite(hdr_f))
+    if hdr_sqrt:
+      # `OUT_HDR_SQRT` stores float16 `sqrt(radiance)`; square in float32 to recover linear HDR.
+      hdr_f = hdr_f * hdr_f
   if depth is not None:
     dep_f = np.asarray(depth, np.float32)
     # `+inf` is a valid miss sentinel under `DepthOutput(miss="inf")`; only NaN/`-inf` are bad.
@@ -173,7 +196,7 @@ def _exposure_stats(
   black_pct = 0.0
   y_vals: np.ndarray | None = None
   if rgb is not None:
-    u8 = _rgb_u8(rgb)
+    u8 = _rgb_u8(rgb, planar=rgb_planar)
     r, g, b = u8[..., 0], u8[..., 1], u8[..., 2]
     n_px = max(r.size, 1)
     clip_pct = round(100.0 * _count_true((r >= 254) & (g >= 254) & (b >= 254)) / n_px, 2)
@@ -297,6 +320,18 @@ def _resolve_target_id(target: str | int, names: Sequence[str] | None) -> tuple[
   return None, str(target)
 
 
+def _camera_world_origin(renderer: object, world: int, camera: int) -> np.ndarray[[3], np.dtype[np.float64]] | None:
+  """Resolved world-space camera origin for `(world, camera)` (mounted and free cameras)."""
+  rig = getattr(renderer, "_rig", None)
+  rig_pos = _to_host(getattr(rig, "pos", None)) if rig is not None else None
+  if rig_pos is not None and rig_pos.ndim >= 3 and world < rig_pos.shape[0] and camera < rig_pos.shape[1]:
+    return np.asarray(rig_pos[world, camera, :3], np.float64)
+  cam_pose = _to_host(getattr(renderer, "camera_pose", None))
+  if cam_pose is not None and cam_pose.ndim >= 3 and world < cam_pose.shape[0] and camera < cam_pose.shape[1]:
+    return np.asarray(cam_pose[world, camera, :3], np.float64)
+  return None
+
+
 def _find_occluder(
   renderer: object | None,
   target_object: str | int | None,
@@ -315,10 +350,9 @@ def _find_occluder(
       return {"target": tname, "blocked_by": None, "target_pct": 0.0, "occluder_depth": None}
     return None
 
-  cam_pose = _to_host(getattr(renderer, "camera_pose", None))
-  if cam_pose is None or cam_pose.ndim < 3:
+  eye = _camera_world_origin(renderer, world, camera)
+  if eye is None:
     return None
-  eye = np.asarray(cam_pose[world, camera, :3], np.float64)
   target_pos = _instance_world_center(renderer, tid, world)
   if target_pos is None:
     return None
@@ -366,7 +400,7 @@ def _instance_world_center(renderer: object, instance_id: int, world: int) -> np
   return None
 
 
-def oracle_from_arrays(
+def oracle_from_arrays(  # noqa: PLR0913  # keyword-only buffer inputs and query options
   *,
   rgb: Array | None = None,
   hdr: Array | None = None,
@@ -378,9 +412,13 @@ def oracle_from_arrays(
   renderer: object | None = None,
   world: int = 0,
   camera: int = 0,
+  hdr_sqrt: bool = False,
+  rgb_planar: bool | None = None,
 ) -> OracleReport:
   """Computes the ~100-token mathematical Render Oracle from host output arrays."""
-  clip_pct, black_pct, nan_count, y05, y50, y95 = _exposure_stats(rgb, hdr, depth)
+  clip_pct, black_pct, nan_count, y05, y50, y95 = _exposure_stats(
+    rgb, hdr, depth, hdr_sqrt=hdr_sqrt, rgb_planar=rgb_planar
+  )
   cam_clear = _camera_clearance(depth)
   top_objs, id_to_pct = _top_objects(seg, depth, instance_names, top_k)
   occluder = _find_occluder(renderer, target_object, instance_names, id_to_pct, world, camera)
@@ -412,6 +450,51 @@ def oracle_from_arrays(
   }
 
 
+def _renderer_output_flags(renderer: object | None) -> tuple[bool, bool | None, int]:
+  """Returns `(hdr_sqrt, rgb_planar, ncam)` inferred from `renderer`'s settings/buffers."""
+  if renderer is None:
+    return False, None, 1
+  settings = getattr(renderer, "settings", None)
+  outs_cfg = getattr(settings, "outputs", None)
+  hdr_cfg = getattr(outs_cfg, "hdr", None)
+  hdr_sqrt = bool(getattr(hdr_cfg, "sqrt", False))
+  buffers = getattr(renderer, "_buffers", None)
+  layout = getattr(buffers, "layout", None)
+  if layout is not None and not hdr_sqrt:
+    from raywarp.core.kernels.abi.output_layout import OUT_HDR_SQRT  # noqa: PLC0415
+
+    hdr_sqrt = bool(getattr(layout, "bits", 0) & OUT_HDR_SQRT)
+  rgb_cfg = getattr(outs_cfg, "rgb", None)
+  rgb_planar = bool(rgb_cfg.planar) if rgb_cfg is not None and hasattr(rgb_cfg, "planar") else None
+  ncam = int(getattr(renderer, "ncam", 1) or 1)
+  return hdr_sqrt, rgb_planar, ncam
+
+
+def _extract_output_frame(
+  outputs: object,
+  field: str,
+  world: int,
+  camera: int,
+  *,
+  ncam: int = 1,
+  planar: bool | None = None,
+) -> Array | None:
+  """Extracts `(H, W, ...)` or `(3, H, W)` for `(world, camera)` from `RenderOutputs`."""
+  cams = getattr(outputs, "cameras", None)
+  if isinstance(cams, Sequence) and 0 <= camera < len(cams):
+    cam_buf = _to_host(getattr(cams[camera], field, None))
+    if cam_buf is not None:
+      if cam_buf.ndim >= 5:
+        return cam_buf[world, 0]
+      if cam_buf.ndim == 4:
+        # `camera_view` returns `(nworld, 1, H, W)` or `(nworld, 3, H, W)` for planar RGB.
+        if planar is True or (planar is None and field == "rgb" and cam_buf.shape[1] in (3, 4)):
+          return cam_buf[world]
+        return cam_buf[world, 0]
+      return cam_buf[world] if cam_buf.ndim == 3 and field != "rgb" else cam_buf
+  return _slice_frame(_to_host(getattr(outputs, field, None)), world, camera, ncam=ncam, planar=planar)
+
+
 def oracle(
   target: object,
   *,
@@ -440,10 +523,11 @@ def oracle(
   outputs = getattr(target, "outputs", target)
   scene = getattr(renderer, "scene", None) if renderer is not None else None
   names = getattr(scene, "instance_names", None) if scene is not None else None
-  rgb = _slice_frame(_to_host(getattr(outputs, "rgb", None)), world, camera)
-  hdr = _slice_frame(_to_host(getattr(outputs, "hdr", None)), world, camera)
-  depth = _slice_frame(_to_host(getattr(outputs, "depth", None)), world, camera)
-  seg = _slice_frame(_to_host(getattr(outputs, "seg", None)), world, camera)
+  hdr_sqrt, rgb_planar, ncam = _renderer_output_flags(renderer)
+  rgb = _extract_output_frame(outputs, "rgb", world, camera, ncam=ncam, planar=rgb_planar)
+  hdr = _extract_output_frame(outputs, "hdr", world, camera, ncam=ncam)
+  depth = _extract_output_frame(outputs, "depth", world, camera, ncam=ncam)
+  seg = _extract_output_frame(outputs, "seg", world, camera, ncam=ncam)
   return oracle_from_arrays(
     rgb=rgb,
     hdr=hdr,
@@ -455,4 +539,6 @@ def oracle(
     renderer=renderer,
     world=world,
     camera=camera,
+    hdr_sqrt=hdr_sqrt,
+    rgb_planar=rgb_planar,
   )

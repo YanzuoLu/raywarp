@@ -1,0 +1,641 @@
+"""Self-contained Blender headless exporter for Raywarp (zero external dependencies)."""
+
+import json
+import math
+import os
+import pathlib
+import sys
+
+import bpy
+import mathutils
+import numpy as np
+
+
+def _argv_after_dash():
+  """Parses `<out_dir>` and optional `<options_json>` arguments following `--`."""
+  if "--" not in sys.argv:
+    raise RuntimeError("Missing '-- <out_dir> <options_json>' arguments")
+  idx = sys.argv.index("--")
+  args = sys.argv[idx + 1 :]
+  if len(args) < 1:
+    raise RuntimeError("Missing <out_dir> argument")
+  out_dir = pathlib.Path(args[0])
+  opts = json.loads(args[1]) if len(args) > 1 else {}
+  return out_dir, opts
+
+
+def _mat4_list(m):
+  """Converts a Blender 4x4 matrix into a JSON-serializable nested float list."""
+  return [[float(m[r][c]) for c in range(4)] for r in range(4)]
+
+
+def _save_image_file(image, tex_dir, exported_images):
+  """Exports a Blender image datablock (or returns its existing disk path) once per datablock."""
+  if image is None:
+    return None
+  key = image.as_pointer()
+  if key in exported_images:
+    return exported_images[key]
+  if not image.packed_file and image.filepath:
+    abs_path = bpy.path.abspath(image.filepath)
+    if os.path.isfile(abs_path):
+      exported_images[key] = abs_path
+      return abs_path
+  tex_dir.mkdir(parents=True, exist_ok=True)
+  is_hdr = bool(getattr(image, "is_float", False))
+  ext = ".exr" if is_hdr else ".png"
+  out_path = tex_dir / f"tex_{len(exported_images):04d}{ext}"
+  prev_raw = image.filepath_raw
+  prev_fmt = image.file_format
+  try:
+    image.filepath_raw = str(out_path)
+    image.file_format = "OPEN_EXR" if is_hdr else "PNG"
+    image.save()
+  finally:
+    image.filepath_raw = prev_raw
+    image.file_format = prev_fmt
+  rel = os.path.relpath(out_path, tex_dir.parent)
+  exported_images[key] = rel
+  return rel
+
+
+def _uv_xform_from_mapping(node):
+  """Extracts a 2x3 affine UV transform matrix from a Cycles `MAPPING` node."""
+  if node is None or node.type != "MAPPING":
+    return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+  loc = node.inputs.get("Location")
+  rot = node.inputs.get("Rotation")
+  scl = node.inputs.get("Scale")
+  tx, ty = (float(loc.default_value[0]), float(loc.default_value[1])) if loc else (0.0, 0.0)
+  rz = float(rot.default_value[2]) if rot else 0.0
+  sx, sy = (float(scl.default_value[0]), float(scl.default_value[1])) if scl else (1.0, 1.0)
+  c, s = math.cos(rz), math.sin(rz)
+  return [[sx * c, -sy * s, tx], [sx * s, sy * c, ty]]
+
+
+def _trace_tex_image(node, link, tex_dir, exported_images):
+  """Extracts texture metadata from a Cycles `TEX_IMAGE` node."""
+  path = _save_image_file(node.image, tex_dir, exported_images)
+  if path is None:
+    return None, None
+  cs_raw = str(getattr(getattr(node.image, "colorspace_settings", None), "name", "sRGB")).lower()
+  cs = "linear" if ("non-color" in cs_raw or "linear" in cs_raw or "raw" in cs_raw) else "srgb"
+  ext = str(getattr(node, "extension", "REPEAT"))
+  uv_xform = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+  vec_in = node.inputs.get("Vector")
+  if vec_in and vec_in.is_linked:
+    uv_xform = _uv_xform_from_mapping(vec_in.links[0].from_node)
+  from_sock = getattr(link.from_socket, "name", "Color")
+  return None, {
+    "path": path,
+    "colorspace": cs,
+    "wrap_s": ext,
+    "wrap_t": ext,
+    "uv_xform": uv_xform,
+    "from_socket": from_sock,
+  }
+
+
+def _trace_mix(node, tex_dir, exported_images, depth):
+  """Constant-folds or passes through a Cycles `MIX` / `MIX_RGB` node."""
+  a_sock = node.inputs.get("A") or node.inputs.get("Color1") or (node.inputs[6] if len(node.inputs) > 6 else None)
+  b_sock = node.inputs.get("B") or node.inputs.get("Color2") or (node.inputs[7] if len(node.inputs) > 7 else None)
+  f_sock = node.inputs.get("Factor") or node.inputs.get("Fac") or (node.inputs[0] if len(node.inputs) > 0 else None)
+  va, ta = _trace_socket(a_sock, tex_dir, exported_images, depth + 1)
+  vb, tb = _trace_socket(b_sock, tex_dir, exported_images, depth + 1)
+  if ta is not None:
+    return va, ta
+  if tb is not None:
+    return vb, tb
+  fac, _ = _trace_socket(f_sock, tex_dir, exported_images, depth + 1)
+  fac = float(fac) if isinstance(fac, (int, float)) else 0.5
+  if isinstance(va, list) and isinstance(vb, list) and len(va) == len(vb):
+    return [a * (1.0 - fac) + b * fac for a, b in zip(va, vb, strict=True)], None
+  if isinstance(va, (int, float)) and isinstance(vb, (int, float)):
+    return float(va) * (1.0 - fac) + float(vb) * fac, None
+  return va if va is not None else vb, None
+
+
+def _trace_hue_sat(node, tex_dir, exported_images, depth):
+  """Evaluates Value scaling on a Cycles `HUE_SAT` node."""
+  col_in = node.inputs.get("Color")
+  val, tex = _trace_socket(col_in, tex_dir, exported_images, depth + 1)
+  if tex is not None:
+    return val, tex
+  if isinstance(val, list) and len(val) >= 3:
+    v_fac = float(node.inputs["Value"].default_value) if "Value" in node.inputs else 1.0
+    return [val[0] * v_fac, val[1] * v_fac, val[2] * v_fac], None
+  return val, None
+
+
+def _trace_group(node, link, tex_dir, exported_images, depth):
+  """Follows a Cycles `GROUP` output back into its internal `GROUP_OUTPUT` socket."""
+  out_name = link.from_socket.name
+  for inner in node.node_tree.nodes:
+    if inner.type == "GROUP_OUTPUT":
+      sock = inner.inputs.get(out_name)
+      if sock is not None:
+        return _trace_socket(sock, tex_dir, exported_images, depth + 1)
+  return None, None
+
+
+def _trace_socket(socket, tex_dir, exported_images, depth=0):
+  """Walks upstream Cycles nodes (Reroute, Group, ColorRamp, Mix, HueSat, TexImage)."""
+  if socket is None or depth > 16:
+    return None, None
+  if not socket.is_linked:
+    val = socket.default_value
+    return ([float(x) for x in val], None) if hasattr(val, "__len__") else (float(val), None)
+  link = socket.links[0]
+  node = link.from_node
+  ntype = node.type
+  if ntype == "REROUTE":
+    return _trace_socket(node.inputs[0], tex_dir, exported_images, depth + 1)
+  if ntype == "TEX_IMAGE":
+    return _trace_tex_image(node, link, tex_dir, exported_images)
+  if ntype == "VALTORGB":
+    elems = list(node.color_ramp.elements)
+    if elems:
+      mid = elems[len(elems) // 2].color
+      return [float(mid[0]), float(mid[1]), float(mid[2]), float(mid[3])], None
+    return None, None
+  if ntype in ("MIX", "MIX_RGB"):
+    return _trace_mix(node, tex_dir, exported_images, depth)
+  if ntype == "HUE_SAT":
+    return _trace_hue_sat(node, tex_dir, exported_images, depth)
+  if ntype == "NORMAL_MAP":
+    _, tex = _trace_socket(node.inputs.get("Color"), tex_dir, exported_images, depth + 1)
+    if tex is not None:
+      s_in = node.inputs.get("Strength")
+      tex["strength"] = float(s_in.default_value) if s_in else 1.0
+    return None, tex
+  if ntype == "GROUP" and getattr(node, "node_tree", None) is not None:
+    return _trace_group(node, link, tex_dir, exported_images, depth)
+  if ntype == "VALUE":
+    return float(node.outputs[0].default_value), None
+  if ntype == "RGB":
+    c = node.outputs[0].default_value
+    return [float(c[0]), float(c[1]), float(c[2]), float(c[3])], None
+  return None, None
+
+
+def _get_input(node, *names):
+  """Returns the first existing input socket matching any name in `names`, else None."""
+  for n in names:
+    if n in node.inputs:
+      return node.inputs[n]
+  return None
+
+
+def _find_surface_node(node_tree):
+  """Finds the active `OUTPUT_MATERIAL` surface shader node (falling back to Principled BSDF)."""
+  for n in node_tree.nodes:
+    if n.type == "OUTPUT_MATERIAL" and getattr(n, "is_active_output", True):
+      s_in = n.inputs.get("Surface")
+      if s_in and s_in.is_linked:
+        return s_in.links[0].from_node
+  for n in node_tree.nodes:
+    if n.type == "BSDF_PRINCIPLED":
+      return n
+  return None
+
+
+def _extract_alpha_math(mnode, out, tex_dir, exported_images):
+  """Extracts `GREATER_THAN` / `LESS_THAN` / `ROUND` Cycles Math nodes wired to BSDF Alpha."""
+  op = getattr(mnode, "operation", "")
+  if op not in ("GREATER_THAN", "LESS_THAN", "ROUND"):
+    return None
+  out["alpha_mode"] = "MASK"
+  if op == "ROUND":
+    out["alpha_cutoff"] = 0.5
+    val, tex = _trace_socket(mnode.inputs[0], tex_dir, exported_images)
+    if tex is None and isinstance(val, (int, float)):
+      val = 1.0 if float(val) >= 0.5 else 0.0
+    return val, tex
+  in0 = mnode.inputs[0]
+  in1 = mnode.inputs[1] if len(mnode.inputs) > 1 else None
+  swapped = (not in0.is_linked) and (in1 is not None and in1.is_linked)
+  tex_sock = in1 if swapped else in0
+  thresh_sock = in0 if swapped else in1
+  threshold = float(thresh_sock.default_value) if (thresh_sock is not None and not thresh_sock.is_linked) else 0.5
+  invert = (op == "LESS_THAN" and not swapped) or (op == "GREATER_THAN" and swapped)
+  val, tex = _trace_socket(tex_sock, tex_dir, exported_images)
+  if invert:
+    out["alpha_cutoff"] = max(1e-4, min(1.0, 1.0 - threshold))
+    if tex is not None:
+      tex = dict(tex)
+      tex["scale"] = [-1.0, -1.0, -1.0, -1.0]
+      tex["bias"] = [1.0, 1.0, 1.0, 1.0]
+    elif isinstance(val, (int, float)):
+      val = 1.0 if float(val) < threshold else 0.0
+  else:
+    out["alpha_cutoff"] = max(1e-4, min(1.0, threshold))
+    if tex is None and isinstance(val, (int, float)):
+      val = 1.0 if float(val) > threshold else 0.0
+  return val, tex
+
+
+_SCALAR_BSDF_FIELDS = (
+  ("metallic", ("Metallic",)),
+  ("roughness", ("Roughness",)),
+  ("ior", ("IOR",)),
+  ("specular_ior_level", ("Specular IOR Level", "Specular")),
+  ("transmission", ("Transmission Weight", "Transmission")),
+  ("coat_weight", ("Coat Weight", "Clearcoat")),
+  ("coat_roughness", ("Coat Roughness", "Clearcoat Roughness")),
+  ("coat_ior", ("Coat IOR",)),
+  ("emission_strength", ("Emission Strength",)),
+  ("alpha", ("Alpha",)),
+  ("subsurface_weight", ("Subsurface Weight", "Subsurface")),
+  ("sheen_weight", ("Sheen Weight", "Sheen")),
+  ("sheen_roughness", ("Sheen Roughness",)),
+  ("anisotropic", ("Anisotropic",)),
+  ("anisotropic_rotation", ("Anisotropic Rotation",)),
+)
+
+_COLOR_BSDF_FIELDS = (
+  ("base_color", ("Base Color",)),
+  ("emission_color", ("Emission Color", "Emission")),
+  ("sheen_tint", ("Sheen Tint",)),
+)
+
+
+def _extract_principled_bsdf(surf_node, out, tex_dir, exported_images):
+  """Populates `out` from a Cycles `BSDF_PRINCIPLED` shader node."""
+  for field, names in _SCALAR_BSDF_FIELDS:
+    sock = _get_input(surf_node, *names)
+    if sock is None:
+      continue
+    math_res = (
+      _extract_alpha_math(sock.links[0].from_node, out, tex_dir, exported_images)
+      if (field == "alpha" and sock.is_linked and sock.links[0].from_node.type == "MATH")
+      else None
+    )
+    val, tex = math_res if math_res is not None else _trace_socket(sock, tex_dir, exported_images)
+    if isinstance(val, (int, float)):
+      out[field] = float(val)
+    elif tex is not None:
+      out[field] = 1.0
+    if tex is not None and field in ("metallic", "roughness", "alpha"):
+      if field == "alpha":
+        tex = dict(tex)
+        tex["channel"] = 3 if tex.get("from_socket") == "Alpha" else 0
+      out["textures"][field] = tex
+
+  for field, names in _COLOR_BSDF_FIELDS:
+    sock = _get_input(surf_node, *names)
+    if sock is None:
+      continue
+    val, tex = _trace_socket(sock, tex_dir, exported_images)
+    if isinstance(val, list) and len(val) >= 3:
+      out[field] = val[:3]
+    elif tex is not None:
+      out[field] = [1.0, 1.0, 1.0]
+    if tex is not None and field in ("base_color", "emission_color"):
+      out["textures"]["emission" if field == "emission_color" else "base_color"] = tex
+
+  norm_sock = surf_node.inputs.get("Normal")
+  if norm_sock is not None and norm_sock.is_linked:
+    _, tex = _trace_socket(norm_sock, tex_dir, exported_images)
+    if tex is not None:
+      out["textures"]["normal"] = tex
+
+
+def _extract_material(mat, tex_dir, exported_images):
+  """Extracts a Blender material (Principled BSDF, Emission, or basic shader) into a dict."""
+  bm = getattr(mat, "blend_method", None)
+  srm = getattr(mat, "surface_render_method", None)
+  alpha_mode_init = "MASK" if bm == "CLIP" else ("BLEND" if (bm == "BLEND" or srm == "BLENDED") else "OPAQUE")
+  out = {
+    "name": mat.name,
+    "base_color": [float(mat.diffuse_color[0]), float(mat.diffuse_color[1]), float(mat.diffuse_color[2])],
+    "metallic": float(getattr(mat, "metallic", 0.0)),
+    "roughness": float(getattr(mat, "roughness", 0.5)),
+    "ior": 1.5,
+    "specular_ior_level": 0.5,
+    "transmission": 0.0,
+    "coat_weight": 0.0,
+    "coat_roughness": 0.03,
+    "coat_ior": 1.5,
+    "emission_color": [0.0, 0.0, 0.0],
+    "emission_strength": 0.0,
+    "alpha": 1.0,
+    "alpha_mode": alpha_mode_init,
+    "alpha_cutoff": float(getattr(mat, "alpha_threshold", 0.5)),
+    "double_sided": not bool(getattr(mat, "use_backface_culling", False)),
+    "textures": {},
+  }
+  if not mat.use_nodes or mat.node_tree is None:
+    return out
+  surf_node = _find_surface_node(mat.node_tree)
+  if surf_node is None:
+    return out
+  if surf_node.type == "EMISSION":
+    val, tex = _trace_socket(surf_node.inputs.get("Color"), tex_dir, exported_images)
+    if isinstance(val, list) and len(val) >= 3:
+      out["emission_color"] = val[:3]
+    elif tex is not None:
+      out["emission_color"] = [1.0, 1.0, 1.0]
+    if tex:
+      out["textures"]["emission"] = tex
+    sv, _ = _trace_socket(surf_node.inputs.get("Strength"), tex_dir, exported_images)
+    out["emission_strength"] = float(sv) if isinstance(sv, (int, float)) else 1.0
+    out["base_color"] = [0.0, 0.0, 0.0]
+    return out
+  if surf_node.type != "BSDF_PRINCIPLED":
+    val, tex = _trace_socket(surf_node.inputs.get("Color"), tex_dir, exported_images)
+    if isinstance(val, list) and len(val) >= 3:
+      out["base_color"] = val[:3]
+    elif tex is not None:
+      out["base_color"] = [1.0, 1.0, 1.0]
+    if tex:
+      out["textures"]["base_color"] = tex
+    return out
+  _extract_principled_bsdf(surf_node, out, tex_dir, exported_images)
+  return out
+
+
+def _write_pfm(path, img_rgb):
+  """Writes a top-down `(H, W, 3)` linear float32 RGB image to little-endian `.pfm`."""
+  arr = np.ascontiguousarray(img_rgb, dtype=np.float32)
+  h, w = int(arr.shape[0]), int(arr.shape[1])
+  header = f"PF\n{w} {h}\n-1.0\n".encode("ascii")
+  pixels = np.ascontiguousarray(arr[::-1], dtype="<f4").tobytes()
+  pathlib.Path(path).write_bytes(header + pixels)
+
+
+def _bake_procedural_world(world, out_dir, opts):
+  """Bakes a procedural Blender world to an equirectangular EXR or PFM via Cycles CPU."""
+  width = int(opts.get("world_bake_width", 1024))
+  height = int(opts.get("world_bake_height", 512))
+  samples = int(opts.get("world_bake_samples", 64))
+  fmt = str(opts.get("world_bake_format", "exr")).lower()
+  tmp_scene = bpy.data.scenes.new("__raywarp_world_bake")
+  cam_data = bpy.data.cameras.new("__raywarp_world_cam")
+  cam_obj = bpy.data.objects.new("__raywarp_world_cam", cam_data)
+  try:
+    tmp_scene.collection.objects.link(cam_obj)
+    tmp_scene.camera = cam_obj
+    tmp_scene.world = world
+    cam_data.type = "PANO"
+    if hasattr(cam_data, "panorama_type"):
+      cam_data.panorama_type = "EQUIRECTANGULAR"
+    if hasattr(cam_data, "cycles") and hasattr(cam_data.cycles, "panorama_type"):
+      cam_data.cycles.panorama_type = "EQUIRECTANGULAR"
+    # Align equirectangular center column with +X and row 0 with +Z (Raywarp LATLONG).
+    cam_obj.rotation_euler = mathutils.Euler((math.pi * 0.5, 0.0, -math.pi * 0.5), "XYZ")
+    tmp_scene.render.engine = "CYCLES"
+    tmp_scene.cycles.device = "CPU"
+    tmp_scene.cycles.samples = samples
+    tmp_scene.cycles.use_denoising = False
+    tmp_scene.render.resolution_x = width
+    tmp_scene.render.resolution_y = height
+    tmp_scene.render.resolution_percentage = 100
+    tmp_scene.render.image_settings.file_format = "OPEN_EXR"
+    tmp_scene.render.image_settings.color_depth = "32"
+    tmp_scene.render.image_settings.color_mode = "RGB"
+    exr_path = out_dir / "world_env.exr"
+    tmp_scene.render.filepath = str(exr_path)
+    bpy.ops.render.render(write_still=True, scene=tmp_scene.name)
+    if fmt == "pfm":
+      img = bpy.data.images.load(str(exr_path))
+      try:
+        px = np.empty(width * height * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        rgb = px.reshape(height, width, 4)[::-1, :, :3]
+      finally:
+        bpy.data.images.remove(img)
+      pfm_path = out_dir / "world_env.pfm"
+      _write_pfm(pfm_path, rgb)
+      exr_path.unlink(missing_ok=True)
+      return {"mode": "baked", "name": world.name, "path": pfm_path.name, "strength": 1.0, "color": [1.0, 1.0, 1.0]}
+    return {"mode": "baked", "name": world.name, "path": exr_path.name, "strength": 1.0, "color": [1.0, 1.0, 1.0]}
+  finally:
+    bpy.data.scenes.remove(tmp_scene, do_unlink=True)
+    bpy.data.objects.remove(cam_obj, do_unlink=True)
+    bpy.data.cameras.remove(cam_data, do_unlink=True)
+
+
+def _extract_world(scene, out_dir, tex_dir, exported_images, opts):
+  """Extracts the active Blender world as constant, image HDR, or baked equirectangular HDR."""
+  world = scene.world
+  if world is None:
+    return None
+  if not world.use_nodes or world.node_tree is None:
+    c = list(world.color)
+    return {"mode": "constant", "name": world.name, "color": [float(c[0]), float(c[1]), float(c[2])], "strength": 1.0}
+  bg_node = None
+  for n in world.node_tree.nodes:
+    if n.type == "OUTPUT_WORLD" and getattr(n, "is_active_output", True):
+      s_in = n.inputs.get("Surface")
+      if s_in and s_in.is_linked:
+        bg_node = s_in.links[0].from_node
+        break
+  if bg_node is None:
+    return None
+  if bg_node.type == "BACKGROUND":
+    col_in = bg_node.inputs.get("Color")
+    str_in = bg_node.inputs.get("Strength")
+    strength = float(str_in.default_value) if (str_in and not str_in.is_linked) else 1.0
+    if col_in is not None and not col_in.is_linked and (str_in is None or not str_in.is_linked):
+      c = col_in.default_value
+      return {
+        "mode": "constant",
+        "name": world.name,
+        "color": [float(c[0]), float(c[1]), float(c[2])],
+        "strength": strength,
+      }
+    if col_in is not None and col_in.is_linked and col_in.links[0].from_node.type == "TEX_ENVIRONMENT":
+      env_node = col_in.links[0].from_node
+      path = _save_image_file(env_node.image, tex_dir, exported_images)
+      if path is not None and (str_in is None or not str_in.is_linked):
+        rot_z = 0.0
+        vec_in = env_node.inputs.get("Vector")
+        if vec_in and vec_in.is_linked and vec_in.links[0].from_node.type == "MAPPING":
+          rot = vec_in.links[0].from_node.inputs.get("Rotation")
+          if rot is not None:
+            rot_z = float(rot.default_value[2])
+        return {"mode": "image", "name": world.name, "path": path, "strength": strength, "rotation_z": rot_z}
+  return _bake_procedural_world(world, out_dir, opts)
+
+
+def _export_mesh_npz(mesh, npz_path):
+  """Exports triangulated mesh geometry and corner attributes to a `.npz` archive."""
+  mesh.calc_loop_triangles()
+  n_verts = len(mesh.vertices)
+  n_tris = len(mesh.loop_triangles)
+  if n_verts == 0 or n_tris == 0:
+    return False
+  pts = np.empty(n_verts * 3, dtype=np.float32)
+  mesh.vertices.foreach_get("co", pts)
+  pts = pts.reshape(n_verts, 3)
+
+  tris = np.empty(n_tris * 3, dtype=np.int32)
+  mesh.loop_triangles.foreach_get("vertices", tris)
+  tris = tris.reshape(n_tris, 3)
+
+  loops = np.empty(n_tris * 3, dtype=np.int32)
+  mesh.loop_triangles.foreach_get("loops", loops)
+  loops = loops.reshape(n_tris, 3)
+
+  tri_part = np.empty(n_tris, dtype=np.int32)
+  mesh.loop_triangles.foreach_get("material_index", tri_part)
+
+  payload = {"points": pts, "tris": tris, "tri_part": tri_part}
+  split_n = np.empty(n_tris * 9, dtype=np.float32)
+  mesh.loop_triangles.foreach_get("split_normals", split_n)
+  payload["normals"] = split_n.reshape(n_tris * 3, 3)
+  payload["normal_idx"] = np.arange(n_tris * 3, dtype=np.int32).reshape(n_tris, 3)
+
+  uv_layers = list(mesh.uv_layers)
+  if uv_layers:
+    uv0 = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+    uv_layers[0].data.foreach_get("uv", uv0)
+    payload["uvs"] = uv0.reshape(-1, 2)
+    payload["uv_idx"] = loops
+  if len(uv_layers) > 1:
+    uv1 = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+    uv_layers[1].data.foreach_get("uv", uv1)
+    payload["uvs1"] = uv1.reshape(-1, 2)
+    payload["uv1_idx"] = loops
+
+  color_attrs = getattr(mesh, "color_attributes", None)
+  if color_attrs and color_attrs.active_color is not None:
+    ca = color_attrs.active_color
+    if ca.domain == "CORNER" and len(ca.data) == len(mesh.loops):
+      col = np.empty(len(mesh.loops) * 4, dtype=np.float32)
+      ca.data.foreach_get("color", col)
+      payload["colors"] = col.reshape(-1, 4)
+      payload["color_idx"] = loops
+    elif ca.domain == "POINT" and len(ca.data) == n_verts:
+      col = np.empty(n_verts * 4, dtype=np.float32)
+      ca.data.foreach_get("color", col)
+      payload["colors"] = col.reshape(-1, 4)
+      payload["color_idx"] = tris
+
+  npz_path.parent.mkdir(parents=True, exist_ok=True)
+  np.savez(npz_path, **payload)
+  return True
+
+
+def _light_entry(obj, inst):
+  """Serializes one Blender `LIGHT` object instance into a manifest dictionary."""
+  ld = obj.data
+  return {
+    "name": obj.name,
+    "type": ld.type,
+    "xform": _mat4_list(inst.matrix_world),
+    "color": [float(ld.color[0]), float(ld.color[1]), float(ld.color[2])],
+    "energy": float(ld.energy),
+    "exposure": float(getattr(ld, "exposure", 0.0)),
+    "normalize": bool(getattr(ld, "normalize", True)),
+    "shadow_soft_size": float(getattr(ld, "shadow_soft_size", 0.0)),
+    "angle": float(getattr(ld, "angle", 0.00918)),
+    "spot_size": float(getattr(ld, "spot_size", math.radians(45.0))),
+    "spot_blend": float(getattr(ld, "spot_blend", 0.15)),
+    "shape": str(getattr(ld, "shape", "SQUARE")),
+    "size": float(getattr(ld, "size", 1.0)),
+    "size_y": float(getattr(ld, "size_y", getattr(ld, "size", 1.0))),
+    "use_shadow": bool(getattr(ld, "use_shadow", True)),
+  }
+
+
+def _camera_entry(obj, inst, active_cam):
+  """Serializes one Blender `CAMERA` object into a manifest dictionary."""
+  cd = obj.data
+  dof = getattr(cd, "dof", None)
+  return {
+    "name": obj.name,
+    "type": cd.type,
+    "xform": _mat4_list(inst.matrix_world),
+    "lens": float(cd.lens),
+    "sensor_width": float(cd.sensor_width),
+    "sensor_height": float(cd.sensor_height),
+    "ortho_scale": float(cd.ortho_scale),
+    "shift_x": float(cd.shift_x),
+    "shift_y": float(cd.shift_y),
+    "clip_start": float(cd.clip_start),
+    "clip_end": float(cd.clip_end),
+    "use_dof": bool(dof.use_dof) if dof else False,
+    "aperture_fstop": float(dof.aperture_fstop) if dof else 0.0,
+    "focus_distance": float(dof.focus_distance) if dof else 10.0,
+    "is_active": bool(active_cam is not None and obj.original == active_cam),
+  }
+
+
+def main():
+  """Exports the evaluated Blender depsgraph, materials, lights, cameras, and world."""
+  out_dir, opts = _argv_after_dash()
+  out_dir.mkdir(parents=True, exist_ok=True)
+  tex_dir = out_dir / "textures"
+  scene = bpy.context.scene
+  depsgraph = bpy.context.evaluated_depsgraph_get()
+
+  exported_images = {}
+  mat_index_by_ptr = {}
+  materials_out = []
+
+  def _reg_material(mat):
+    if mat is None:
+      return -1
+    ptr = mat.as_pointer()
+    if ptr not in mat_index_by_ptr:
+      mat_index_by_ptr[ptr] = len(materials_out)
+      materials_out.append(_extract_material(mat, tex_dir, exported_images))
+    return mat_index_by_ptr[ptr]
+
+  mesh_id_by_key = {}
+  meshes_out = []
+  instances_out = []
+  lights_out = []
+  cameras_out = []
+  active_cam = scene.camera
+
+  for inst in depsgraph.object_instances:
+    obj = inst.instance_object if inst.is_instance else inst.object
+    if obj is None:
+      continue
+    if obj.type in ("MESH", "CURVE", "SURFACE", "META", "FONT"):
+      mat_slots = [_reg_material(slot.material) for slot in obj.material_slots]
+      data_ptr = obj.data.as_pointer() if obj.data is not None else obj.as_pointer()
+      key = (data_ptr, tuple(mat_slots))
+      if key not in mesh_id_by_key:
+        eval_mesh = obj.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+        try:
+          if eval_mesh is None:
+            mesh_id_by_key[key] = -1
+          else:
+            mid = len(meshes_out)
+            rel_file = f"meshes/mesh_{mid:05d}.npz"
+            ok = _export_mesh_npz(eval_mesh, out_dir / rel_file)
+            if ok:
+              mesh_id_by_key[key] = mid
+              meshes_out.append({"id": mid, "file": rel_file, "materials": mat_slots})
+            else:
+              mesh_id_by_key[key] = -1
+        finally:
+          obj.to_mesh_clear()
+      mid = mesh_id_by_key[key]
+      if mid >= 0:
+        instances_out.append({"name": obj.name, "mesh_id": mid, "xform": _mat4_list(inst.matrix_world)})
+    elif obj.type == "LIGHT":
+      lights_out.append(_light_entry(obj, inst))
+    elif obj.type == "CAMERA" and not inst.is_instance:
+      cameras_out.append(_camera_entry(obj, inst, active_cam))
+
+  world_out = _extract_world(scene, out_dir, tex_dir, exported_images, opts)
+  manifest = {
+    "format": "raywarp-blend-v1",
+    "blender_version": ".".join(str(v) for v in bpy.app.version),
+    "materials": materials_out,
+    "meshes": meshes_out,
+    "instances": instances_out,
+    "lights": lights_out,
+    "cameras": cameras_out,
+    "world": world_out,
+  }
+  (out_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
+if __name__ == "__main__":
+  main()

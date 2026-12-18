@@ -13,6 +13,7 @@ import dataclasses
 import os
 import socket
 import sys
+import threading
 import time
 from collections.abc import Generator, Mapping, Sequence
 from pathlib import Path
@@ -31,6 +32,8 @@ from raywarp.session.cache import (
 from raywarp.session.oracle import OracleReport
 from raywarp.session.protocol import (
   ENV_SESSION,
+  MAX_BLOBS,
+  MAX_FRAME_BYTES,
   pack_array,
   pack_array_dict,
   recv_frame,
@@ -43,11 +46,16 @@ from raywarp.settings import RenderSettings
 
 # Non-heavy tables transferred in every scene manifest (meshes and images stay content-addressed).
 _MANIFEST_TABLES: Final = ("instances", "materials", "material_extras", "textures", "lights", "environments", "cameras")
+# Safe per-batch cap for `put_blobs` (stays strictly below protocol `MAX_BLOBS` and frame cap).
+_PUT_BATCH_MAX_BLOBS: Final = MAX_BLOBS - 32
+_PUT_BATCH_MAX_BYTES: Final = MAX_FRAME_BYTES // 4
 
 # Scoped active session name (`rw.session.use(...)`), overriding `RAYWARP_SESSION`.
 _ACTIVE_SESSION: Final[contextvars.ContextVar[str | None]] = contextvars.ContextVar(
   "raywarp_active_session", default=None
 )
+_DISPATCH_LOCK: Final = threading.Lock()
+_DISPATCH_INSTALLED: bool = False
 
 
 def active_session() -> str | None:
@@ -61,23 +69,15 @@ def active_session() -> str | None:
 
 @contextlib.contextmanager
 def use(name: str = "default") -> Generator[str]:
-  """Activates transparent session daemon acceleration for standard Raywarp SDK calls."""
-  rw = sys.modules.get("raywarp")
+  """Activates transparent session daemon acceleration for standard Raywarp SDK calls.
+
+  Dispatch stays strictly on the `ContextVar` (`_ACTIVE_SESSION`) without mutating global module
+  state on enter/exit, making nested, multi-threaded, and async usage completely race-free.
+  """
   token = _ACTIVE_SESSION.set(name)
-  saved = {k: rw.__dict__[k] for k in ("upload", "Renderer", "CameraSpec") if rw is not None and k in rw.__dict__}
-  if rw is not None:
-    rw.__dict__["upload"] = session_upload
-    rw.__dict__["Renderer"] = session_renderer
-    rw.__dict__["CameraSpec"] = SessionCameraSpec
   try:
     yield name
   finally:
-    if rw is not None:
-      for k in ("upload", "Renderer", "CameraSpec"):
-        if k in saved:
-          rw.__dict__[k] = saved[k]
-        else:
-          rw.__dict__.pop(k, None)
     _ACTIVE_SESSION.reset(token)
 
 
@@ -153,6 +153,77 @@ class SessionCameraSpec:
   exposure: float = 0.0
   distortion: tuple[float, ...] | None = None
   outputs: tuple[str, ...] | None = None
+
+
+def session_camera_spec(**kwargs: object) -> object:
+  """Routes `rw.CameraSpec(...)` to `SessionCameraSpec` when a session is active, else local."""
+  if active_session() is not None:
+    return SessionCameraSpec(**kwargs)  # pyrefly: ignore[bad-argument-type]
+  from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec as LocalCameraSpec  # noqa: PLC0415
+
+  return LocalCameraSpec(**kwargs)  # pyrefly: ignore[bad-argument-type]
+
+
+class _SessionRendererMeta(type):
+  """ContextVar-safe callable proxy for `rw.Renderer` supporting `isinstance` and classmethods."""
+
+  def __call__(cls, *args: object, **kwargs: object) -> object:
+    return session_renderer(*args, **kwargs)  # pyrefly: ignore[bad-argument-type]
+
+  def __getattr__(cls, name: str) -> object:
+    from raywarp.core.pipeline.renderer import Renderer as LocalRenderer  # noqa: PLC0415
+
+    return getattr(LocalRenderer, name)
+
+  def __instancecheck__(cls, instance: object) -> bool:
+    if isinstance(instance, RemoteRenderer):
+      return True
+    mod = sys.modules.get("raywarp.core.pipeline.renderer")
+    local_cls = getattr(mod, "Renderer", None) if mod is not None else None
+    return isinstance(instance, local_cls) if isinstance(local_cls, type) else False
+
+
+class _SessionRenderer(metaclass=_SessionRendererMeta):
+  """Stateless ContextVar-dispatching facade for `raywarp.Renderer`."""
+
+
+class _SessionCameraSpecMeta(type):
+  """ContextVar-safe callable proxy for `rw.CameraSpec` supporting `isinstance` and attributes."""
+
+  def __call__(cls, **kwargs: object) -> object:
+    return session_camera_spec(**kwargs)
+
+  def __getattr__(cls, name: str) -> object:
+    from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec as LocalCameraSpec  # noqa: PLC0415
+
+    return getattr(LocalCameraSpec, name)
+
+  def __instancecheck__(cls, instance: object) -> bool:
+    if isinstance(instance, SessionCameraSpec):
+      return True
+    mod = sys.modules.get("raywarp.core.pipeline.gpu_scene.gpu_scene")
+    local_cls = getattr(mod, "CameraSpec", None) if mod is not None else None
+    return isinstance(instance, local_cls) if isinstance(local_cls, type) else False
+
+
+class _SessionCameraSpec(metaclass=_SessionCameraSpecMeta):
+  """Stateless ContextVar-dispatching facade for `raywarp.CameraSpec`."""
+
+
+def _install_session_dispatch() -> None:
+  """One-time, idempotent binding of ContextVar-dispatching wrappers on the `raywarp` module."""
+  global _DISPATCH_INSTALLED
+  if _DISPATCH_INSTALLED:
+    return
+  with _DISPATCH_LOCK:
+    if _DISPATCH_INSTALLED:
+      return
+    rw = sys.modules.get("raywarp")
+    if rw is not None:
+      rw.__dict__["upload"] = session_upload
+      rw.__dict__["Renderer"] = _SessionRenderer
+      rw.__dict__["CameraSpec"] = _SessionCameraSpec
+    _DISPATCH_INSTALLED = True
 
 
 def _serialize_camera(cam: object) -> dict[str, object]:
@@ -294,10 +365,13 @@ class SessionClient:
     self.close()
     return resp
 
-  def sync(self, scene: Scene | str | os.PathLike[str]) -> dict[str, object]:
+  def sync(self, scene: Scene | str | os.PathLike[str], *, force: bool = False) -> dict[str, object]:
     """Syncs a host `Scene` or scene file path to the daemon using content-addressed delta IPC."""
     if isinstance(scene, (str, os.PathLike)):
-      resp, _ = self._call({"op": "sync_path", "path": str(Path(scene).expanduser().resolve())})
+      req: dict[str, object] = {"op": "sync_path", "path": str(Path(scene).expanduser().resolve())}
+      if force:
+        req["force"] = True
+      resp, _ = self._call(req)
       return resp
     return self._sync_host_scene(scene)
 
@@ -328,20 +402,61 @@ class SessionClient:
 
     miss_m = [int(i) for i in resp.get("missing_meshes", [])]  # pyrefly: ignore[not-iterable]
     miss_i = [int(i) for i in resp.get("missing_images", [])]  # pyrefly: ignore[not-iterable]
-    put_blobs: list[bytes | memoryview] = []
-    meshes_payload: dict[str, dict[str, dict[str, object]]] = {}
-    for idx in miss_m:
-      h = m_hex[idx]
-      if h not in meshes_payload:
-        meshes_payload[h] = pack_array_dict(extract_mesh_blob(scene, idx), put_blobs)
-    images_payload: dict[str, dict[str, dict[str, object]]] = {}
-    for idx in miss_i:
-      h = i_hex[idx]
-      if h not in images_payload:
-        images_payload[h] = pack_array_dict(extract_image_blob(scene, idx), put_blobs)
-    self._call({"op": "put_blobs", "meshes": meshes_payload, "images": images_payload}, put_blobs)
+    self._upload_missing_blobs(scene, m_hex, i_hex, miss_m, miss_i)
     resp2, _ = self._call(req, manifest_blobs)
     return resp2
+
+  def _upload_missing_blobs(
+    self,
+    scene: Scene,
+    m_hex: list[str],
+    i_hex: list[str],
+    miss_m: list[int],
+    miss_i: list[int],
+  ) -> None:
+    """Uploads missing mesh and image blobs in protocol-bounded `put_blobs` batches."""
+    put_blobs: list[bytes | memoryview] = []
+    batch_bytes = 0
+    meshes_payload: dict[str, dict[str, dict[str, object]]] = {}
+    images_payload: dict[str, dict[str, dict[str, object]]] = {}
+    sent_meshes: set[str] = set()
+    sent_images: set[str] = set()
+
+    def _flush() -> None:
+      nonlocal batch_bytes
+      if not meshes_payload and not images_payload:
+        return
+      self._call({"op": "put_blobs", "meshes": meshes_payload, "images": images_payload}, put_blobs)
+      put_blobs.clear()
+      meshes_payload.clear()
+      images_payload.clear()
+      batch_bytes = 0
+
+    for idx in miss_m:
+      h = m_hex[idx]
+      if h in sent_meshes:
+        continue
+      sent_meshes.add(h)
+      blob = extract_mesh_blob(scene, idx)
+      item_bytes = sum(a.nbytes for a in blob.values())
+      if put_blobs and (len(put_blobs) + len(blob) > _PUT_BATCH_MAX_BLOBS or batch_bytes + item_bytes > _PUT_BATCH_MAX_BYTES):
+        _flush()
+      meshes_payload[h] = pack_array_dict(blob, put_blobs)
+      batch_bytes += item_bytes
+
+    for idx in miss_i:
+      h = i_hex[idx]
+      if h in sent_images:
+        continue
+      sent_images.add(h)
+      blob = extract_image_blob(scene, idx)
+      item_bytes = sum(a.nbytes for a in blob.values())
+      if put_blobs and (len(put_blobs) + len(blob) > _PUT_BATCH_MAX_BLOBS or batch_bytes + item_bytes > _PUT_BATCH_MAX_BYTES):
+        _flush()
+      images_payload[h] = pack_array_dict(blob, put_blobs)
+      batch_bytes += item_bytes
+
+    _flush()
 
   def render(  # noqa: PLR0913  # keyword-only options of one render call
     self,
@@ -717,3 +832,6 @@ def stop(name: str = "default") -> dict[str, object]:
   """Stops the running session daemon `name`."""
   with SessionClient(name, timeout=10.0) as client:
     return client.shutdown()
+
+
+_install_session_dispatch()

@@ -8,6 +8,7 @@ host asset blobs). Serves iterative Python clients with minimal GPU work (`reuse
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import fcntl
 import hashlib
@@ -35,11 +36,14 @@ from raywarp.core.pipeline.upload import meshes as mesh_upload
 from raywarp.core.pipeline.upload import optics as optics_upload
 from raywarp.core.pipeline.upload.options import SceneOptions
 from raywarp.core.pipeline.worlds.sharing import PerWorld
+from raywarp.scene.model import rayw
 from raywarp.scene.model.lights import Cameras, Environments, Lights
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.tables import Instances, MaterialExtras, Materials, Textures
 from raywarp.scene.model.types import Array, InstanceFlags, Json
 from raywarp.session.cache import (
+  DEFAULT_MAX_GPU_BYTES,
+  DEFAULT_MAX_HOST_BYTES,
   ReuseKind,
   SceneDiff,
   SceneFingerprint,
@@ -51,6 +55,7 @@ from raywarp.session.cache import (
 )
 from raywarp.session.oracle import oracle as compute_oracle
 from raywarp.session.protocol import (
+  DEFAULT_DAEMON_TIMEOUT,
   pack_array,
   pack_array_dict,
   recv_frame,
@@ -93,6 +98,8 @@ _SKIP_MAT_SLOTS: Final = frozenset({
 })
 # Non-heavy scene table names transferred in every manifest.
 _MANIFEST_TABLES: Final = ("instances", "materials", "material_extras", "textures", "lights", "environments", "cameras")
+# Maximum distinct file paths retained in `SessionDaemon._file_cache` (LRU).
+_MAX_FILE_CACHE: Final = 8
 
 
 def serialize_settings(settings: RenderSettings | None) -> dict[str, object]:
@@ -176,7 +183,7 @@ def _session_per_world(gpu: GpuScene[None]) -> PerWorld:
 
 
 def _load_scene_file(path: Path) -> Scene:
-  """Loads a `.rayw`, USD, or glTF scene file onto the host."""
+  """Loads a `.rayw`, USD, glTF, or `.blend` scene file onto the host."""
   suffix = path.suffix.lower()
   if suffix == ".rayw":
     return Scene.load(path)
@@ -188,22 +195,75 @@ def _load_scene_file(path: Path) -> Scene:
     import raywarp.formats.gltf as gltf_fmt  # noqa: PLC0415
 
     return gltf_fmt.load(path, cache=True)
+  if suffix == ".blend":
+    import raywarp.formats.blend as blend_fmt  # noqa: PLC0415
+
+    return blend_fmt.load(path, cache=True)
   raise ValueError(f"unsupported scene file suffix {suffix!r}: {path}")
 
 
-def _save_image_fast(rgb_buf: object, out_path: Path, quality: int) -> None:
-  """Saves an RGB(A) output buffer quickly (fast PNG `compress_level=1` or JPEG)."""
+def _scene_file_deps(path: Path, scene: Scene) -> tuple[rayw.Dependency, ...]:
+  """Snapshots `(mtime_ns, size)` of `path` and every recorded external dependency (sublayers,
+  `.bin` buffers, sidecar textures) so `_handle_sync_path` never serves stale scenes."""
+  dep_paths: list[str] = [str(path)]
+  seen: set[str] = {str(path)}
+  for dep in rayw.recorded_dependencies(scene.meta, path.parent):
+    norm = os.path.normpath(dep.path)
+    if norm not in seen:
+      seen.add(norm)
+      dep_paths.append(norm)
+  for raw_img_path in scene.images.paths.tolist():
+    if not raw_img_path:
+      continue
+    p = Path(raw_img_path)
+    resolved = os.path.normpath(str(p if p.is_absolute() else (path.parent / p)))
+    if resolved not in seen and os.path.isfile(resolved):
+      seen.add(resolved)
+      dep_paths.append(resolved)
+  return tuple(rayw.list_files(dep_paths))
+
+
+def _save_image_fast(rgb_buf: object, out_path: Path, quality: int, *, planar: bool | None = None) -> None:
+  """Saves an RGB(A) output buffer (interleaved HWC, packed uint32, or planar CHW) quickly."""
   from PIL import Image  # noqa: PLC0415
 
-  arr = host_copy(rgb_buf)  # pyrefly: ignore[bad-argument-type]
-  frame = arr[0, 0] if arr.ndim >= 4 else arr
+  arr = rgb_buf if isinstance(rgb_buf, np.ndarray) else host_copy(rgb_buf)  # pyrefly: ignore[bad-argument-type]
+  is_chw = planar is True
+  if arr.ndim == 5:
+    frame = arr[0, 0]
+  elif arr.ndim == 4:
+    if arr.dtype == np.uint32:
+      frame = arr[0, 0]
+    elif planar is True:
+      frame = arr[0]
+      is_chw = True
+    elif planar is False:
+      frame = arr[0]
+    elif arr.shape[1] in (3, 4) and arr.shape[3] not in (3, 4):
+      frame = arr[0]
+      is_chw = True
+    elif arr.shape[3] in (3, 4) and arr.shape[1] not in (3, 4):
+      frame = arr[0]
+    elif arr.shape[1] == 3:
+      frame = arr[0]
+      is_chw = True
+    else:
+      frame = arr[0, 0]
+  else:
+    frame = arr
+
+  if frame.ndim == 3 and (is_chw or (planar is None and frame.shape[0] in (3, 4) and frame.shape[2] not in (3, 4))):
+    frame = np.transpose(frame[:3], (1, 2, 0))
+
   if frame.dtype == np.uint32 and frame.ndim == 2:
     rgba = frame.view(np.uint8).reshape(frame.shape[0], frame.shape[1], 4)
-    u8 = rgba[..., :3]
+    u8 = np.ascontiguousarray(rgba[..., :3])
   elif frame.dtype == np.uint8:
-    u8 = frame[..., :3]
+    u8 = np.ascontiguousarray(frame[..., :3])
   else:
     u8 = np.clip(np.rint(np.asarray(frame, np.float32)[..., :3] * 255.0), 0.0, 255.0).astype(np.uint8)
+  if u8.ndim != 3 or u8.shape[2] != 3:
+    raise ValueError(f"cannot save RGB image with normalized shape {u8.shape} (from {arr.shape} {arr.dtype})")
   out_path.parent.mkdir(parents=True, exist_ok=True)
   img = Image.fromarray(u8, mode="RGB")
   suffix = out_path.suffix.lower()
@@ -261,11 +321,20 @@ def _env_scale_and_yaw(scene: Scene) -> tuple[float, float]:
 class SessionDaemon:
   """Stateful persistent headless rendering engine serving local Unix-socket clients."""
 
-  def __init__(self, *, device: str = "cuda:0", spare_lights: int = 8) -> None:
+  def __init__(
+    self,
+    *,
+    device: str = "cuda:0",
+    spare_lights: int = 8,
+    max_host_bytes: int = DEFAULT_MAX_HOST_BYTES,
+    max_gpu_bytes: int = DEFAULT_MAX_GPU_BYTES,
+    client_timeout: float = DEFAULT_DAEMON_TIMEOUT,
+  ) -> None:
     """Initializes the Warp device and empty persistent session cache."""
     self.device: wp.Device = wp.get_device(device)
     self.spare_lights: int = max(spare_lights, 0)
-    self.cache: SessionAssetCache = SessionAssetCache()
+    self.client_timeout: float = max(float(client_timeout), 0.05)
+    self.cache: SessionAssetCache = SessionAssetCache(max_host_bytes=max_host_bytes, max_gpu_bytes=max_gpu_bytes)
     self.started_at: float = time.time()
     self.revision: int = 0
     self.renders: int = 0
@@ -283,7 +352,9 @@ class SessionDaemon:
     self._last_manifest_digest: bytes | None = None
     self._last_mesh_keys: tuple[bytes, ...] = ()
     self._last_image_keys: tuple[bytes, ...] = ()
-    self._file_cache: dict[str, tuple[int, int, Scene, SceneFingerprint]] = {}
+    self._file_cache: collections.OrderedDict[str, tuple[tuple[rayw.Dependency, ...], Scene, SceneFingerprint]] = (
+      collections.OrderedDict()
+    )
     self._per_world_baselines: dict[str, Array] = {}
     self._running: bool = True
 
@@ -448,6 +519,7 @@ class SessionDaemon:
     if self._renderer is not None:
       self._renderer.close()
       self._renderer = None
+    self.cache.unpin_gpu()
     padded, real_n = pad_spare_lights(scene, self.spare_lights)
     opts = SceneOptions(merge_static_meshes=False)
     with self.cache.activate(self.device) as cache_stats:
@@ -553,20 +625,30 @@ class SessionDaemon:
   # RPC handlers -------------------------------------------------------------------------------
 
   def _handle_sync_path(self, header: Mapping[str, object]) -> tuple[dict[str, object], list[bytes | memoryview]]:
-    """Loads a scene file on disk (with mtime/size cache) and stages its fingerprint diff."""
+    """Loads a scene file on disk (verifying root + sidecar dependencies) and stages its diff."""
     t0 = time.perf_counter()
     path = Path(str(header["path"])).expanduser().resolve()
-    st = path.stat()
+    path.stat()
     key = str(path)
-    cached = self._file_cache.get(key)
-    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-      scene, fp = cached[2], cached[3]
-      file_hit = True
-    else:
+    force = bool(header.get("force", False))
+    cached = None if force else self._file_cache.get(key)
+    file_hit = False
+    scene: Scene | None = None
+    fp: SceneFingerprint | None = None
+    if cached is not None:
+      deps_snapshot, cached_scene, cached_fp = cached
+      if tuple(rayw.list_files(d.path for d in deps_snapshot)) == deps_snapshot:
+        scene, fp = cached_scene, cached_fp
+        self._file_cache.move_to_end(key)
+        file_hit = True
+    if scene is None or fp is None:
       scene = _load_scene_file(path)
       fp = SceneFingerprint.of(scene)
-      self._file_cache[key] = (st.st_mtime_ns, st.st_size, scene, fp)
-      file_hit = False
+      deps_snapshot = _scene_file_deps(path, scene)
+      self._file_cache[key] = (deps_snapshot, scene, fp)
+      self._file_cache.move_to_end(key)
+      while len(self._file_cache) > _MAX_FILE_CACHE:
+        self._file_cache.popitem(last=False)
     diff, diff_ms = self._stage_scene(scene, fp)
     return (
       {
@@ -652,6 +734,7 @@ class SessionDaemon:
         all_arrays[f"images.{col}"] = arr
       scene = Scene.from_arrays(all_arrays, meta=meta)
     diff, diff_ms = self._stage_scene(scene)
+    self.cache.pin_host(m_keys, i_keys)
     self._last_manifest_digest = manifest_digest
     self._last_mesh_keys = m_tuple
     self._last_image_keys = i_tuple
@@ -678,11 +761,11 @@ class SessionDaemon:
     meshes_desc = header.get("meshes", {})
     if isinstance(meshes_desc, dict):
       for hex_digest, cols_desc in meshes_desc.items():
-        self.cache.mesh_blobs[bytes.fromhex(str(hex_digest))] = unpack_array_dict(cols_desc, blobs)
+        self.cache.put_host_mesh(bytes.fromhex(str(hex_digest)), unpack_array_dict(cols_desc, blobs))
     images_desc = header.get("images", {})
     if isinstance(images_desc, dict):
       for hex_digest, cols_desc in images_desc.items():
-        self.cache.image_blobs[bytes.fromhex(str(hex_digest))] = unpack_array_dict(cols_desc, blobs)
+        self.cache.put_host_image(bytes.fromhex(str(hex_digest)), unpack_array_dict(cols_desc, blobs))
     return {"ok": True}, []
 
   def _handle_render(
@@ -728,9 +811,16 @@ class SessionDaemon:
 
     encode_ms = 0.0
     out_path = header.get("out")
-    if isinstance(out_path, str) and out_path and r.outputs.rgb is not None:
+    rgb_buf = r.outputs.rgb if r.outputs.rgb is not None else (r.outputs.cameras[0].rgb if r.outputs.cameras else None)
+    if isinstance(out_path, str) and out_path and rgb_buf is not None:
       t_enc = time.perf_counter()
-      _save_image_fast(r.outputs.rgb, Path(out_path), int(header.get("quality", 90)))  # pyrefly: ignore[bad-argument-type]
+      rgb_spec = r.settings.outputs.rgb
+      _save_image_fast(
+        rgb_buf,
+        Path(out_path),
+        int(header.get("quality", 90)),  # pyrefly: ignore[bad-argument-type]
+        planar=rgb_spec.planar if rgb_spec is not None else None,
+      )
       encode_ms = (time.perf_counter() - t_enc) * 1000.0
 
     oracle_ms = 0.0
@@ -953,14 +1043,14 @@ class SessionDaemon:
         for key, _mask in sel.select(timeout=0.1):
           if key.data is None:
             conn, _ = sock.accept()
-            conn.setblocking(True)
+            conn.settimeout(self.client_timeout)
             clients.add(conn)
             sel.register(conn, selectors.EVENT_READ, data=conn)
           else:
             conn = key.data
             try:
               req_head, req_blobs = recv_frame(conn)
-            except (EOFError, ConnectionResetError, BrokenPipeError):
+            except (EOFError, ConnectionResetError, BrokenPipeError, TimeoutError, ValueError, OSError):
               sel.unregister(conn)
               clients.discard(conn)
               conn.close()
@@ -968,7 +1058,7 @@ class SessionDaemon:
             resp_head, resp_blobs = self.dispatch(req_head, req_blobs)
             try:
               send_frame(conn, resp_head, resp_blobs)
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
               sel.unregister(conn)
               clients.discard(conn)
               conn.close()

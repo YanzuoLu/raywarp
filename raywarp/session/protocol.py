@@ -28,6 +28,13 @@ _HEAD_STRUCT: Final = struct.Struct(">II")
 _LEN_STRUCT: Final = struct.Struct(">Q")
 # Environment variable naming the active session daemon for transparent SDK acceleration.
 ENV_SESSION: Final = "RAYWARP_SESSION"
+# Strict wire-frame upper bounds (prevents OOM / DoS from corrupt or malicious peers).
+MAX_HEADER_BYTES: Final = 16 << 20  # 16 MiB JSON header cap
+MAX_BLOBS: Final = 1024  # maximum binary attachments per frame
+MAX_BLOB_BYTES: Final = 1 << 30  # 1 GiB per binary attachment
+MAX_FRAME_BYTES: Final = 2 << 30  # 2 GiB total frame payload
+# Default per-socket I/O timeout [s] on daemon client connections (prevents stalled-client hangs).
+DEFAULT_DAEMON_TIMEOUT: Final = 10.0
 
 
 def socket_path(name: str = "default") -> Path:
@@ -57,10 +64,20 @@ def send_frame(sock: socket.socket, header: Mapping[str, object], blobs: list[by
   """Sends one JSON header + optional raw binary chunks over `sock` (coalesced for small frames)."""
   head_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
   chunks = blobs or []
+  if len(head_bytes) > MAX_HEADER_BYTES:
+    raise ValueError(f"session frame header length {len(head_bytes)} exceeds limit {MAX_HEADER_BYTES}")
+  if len(chunks) > MAX_BLOBS:
+    raise ValueError(f"session frame blob count {len(chunks)} exceeds limit {MAX_BLOBS}")
   parts: list[bytes | memoryview] = [_HEAD_STRUCT.pack(len(head_bytes), len(chunks)), head_bytes]
+  payload_bytes = len(head_bytes)
   total = _HEAD_STRUCT.size + len(head_bytes)
   for chunk in chunks:
     mv = memoryview(chunk)
+    if mv.nbytes > MAX_BLOB_BYTES:
+      raise ValueError(f"session frame blob length {mv.nbytes} exceeds limit {MAX_BLOB_BYTES}")
+    payload_bytes += mv.nbytes
+    if payload_bytes > MAX_FRAME_BYTES:
+      raise ValueError(f"session frame total size {payload_bytes} exceeds limit {MAX_FRAME_BYTES}")
     parts.append(_LEN_STRUCT.pack(mv.nbytes))
     parts.append(mv)
     total += _LEN_STRUCT.size + mv.nbytes
@@ -71,15 +88,34 @@ def send_frame(sock: socket.socket, header: Mapping[str, object], blobs: list[by
     sock.sendall(part)
 
 
-def recv_frame(sock: socket.socket) -> tuple[dict[str, object], list[bytearray]]:
-  """Receives one JSON header + raw binary chunks from `sock`."""
+def recv_frame(
+  sock: socket.socket,
+  *,
+  max_header_bytes: int = MAX_HEADER_BYTES,
+  max_blobs: int = MAX_BLOBS,
+  max_blob_bytes: int = MAX_BLOB_BYTES,
+  max_frame_bytes: int = MAX_FRAME_BYTES,
+) -> tuple[dict[str, object], list[bytearray]]:
+  """Receives one JSON header + raw binary chunks from `sock` with strict size bounds."""
   head_len, n_blobs = _HEAD_STRUCT.unpack(_recv_exact(sock, _HEAD_STRUCT.size))
+  if head_len == 0 or head_len > max_header_bytes:
+    raise ValueError(f"session frame header length {head_len} out of bounds (1..{max_header_bytes})")
+  if n_blobs > max_blobs:
+    raise ValueError(f"session frame blob count {n_blobs} exceeds limit {max_blobs}")
+  total_bytes = head_len
+  if total_bytes > max_frame_bytes:
+    raise ValueError(f"session frame total size {total_bytes} exceeds limit {max_frame_bytes}")
   header = json.loads(_recv_exact(sock, head_len).decode("utf-8"))
   if not isinstance(header, dict):
     raise ValueError("malformed session frame: expected JSON object header")
   blobs: list[bytearray] = []
   for _ in range(n_blobs):
     (blob_len,) = _LEN_STRUCT.unpack(_recv_exact(sock, _LEN_STRUCT.size))
+    if blob_len > max_blob_bytes:
+      raise ValueError(f"session frame blob length {blob_len} exceeds limit {max_blob_bytes}")
+    total_bytes += blob_len
+    if total_bytes > max_frame_bytes:
+      raise ValueError(f"session frame total size {total_bytes} exceeds limit {max_frame_bytes}")
     blobs.append(_recv_exact(sock, blob_len))
   return header, blobs
 

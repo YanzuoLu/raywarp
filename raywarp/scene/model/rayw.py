@@ -223,6 +223,7 @@ def _pwrite_fd(fd: int, path: Path, data: Array | bytes | memoryview, offset: in
       view, offset = view[n:], offset + n
 
 
+@functools.cache
 def _lz4_block_fns() -> tuple[Callable[..., bytes], Callable[..., bytes]] | None:
   """Returns `(compress, decompress)` from `lz4.block` when installed, else None."""
   try:

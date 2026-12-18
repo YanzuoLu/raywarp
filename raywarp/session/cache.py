@@ -14,12 +14,13 @@ an iterative daemon can:
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import dataclasses
 import hashlib
 import json
-from collections.abc import Generator, Mapping
-from typing import TYPE_CHECKING, Final, Literal, final
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, MutableMapping
+from typing import TYPE_CHECKING, Final, Literal, final, override
 
 import numpy as np
 
@@ -643,16 +644,189 @@ def assemble_images(digests: list[bytes], blob_store: Mapping[bytes, Mapping[str
   )
 
 
+# Default RAM and VRAM byte budgets for `SessionAssetCache` (2 GiB each).
+DEFAULT_MAX_HOST_BYTES: Final = 2 << 30
+DEFAULT_MAX_GPU_BYTES: Final = 2 << 30
+
+
+def _blob_nbytes(blob: dict[str, Array]) -> int:
+  """Exact host byte footprint of a content-addressed mesh or image blob."""
+  return sum(arr.nbytes for arr in blob.values())
+
+
+def _texture_nbytes(item: tuple[CoreTexture, object]) -> int:
+  """Estimated VRAM footprint of a cached `(CoreTexture, _Entry)` including mip chain (~4/3x)."""
+  core = item[0]
+  tex = getattr(core, "texture", core)
+  w = int(getattr(tex, "width", 0) or 0)
+  h = int(getattr(tex, "height", 0) or 0)
+  ch = int(getattr(tex, "num_channels", 4) or 4)
+  if w > 0 and h > 0:
+    dtype = getattr(tex, "dtype", None)
+    bpc = 1
+    if dtype is not None:
+      name = getattr(dtype, "__name__", str(dtype)).lower()
+      if "float32" in name or "int32" in name or "uint32" in name:
+        bpc = 4
+      elif "float16" in name or "int16" in name or "uint16" in name:
+        bpc = 2
+      elif "float64" in name or "int64" in name or "uint64" in name:
+        bpc = 8
+    base = w * h * ch * bpc
+    return max((base * 4) // 3, 1)
+  fallback = int(getattr(tex, "nbytes", 0) or getattr(tex, "capacity", 0) or 0)
+  return max(fallback, 64)
+
+
+def _blas_nbytes(mesh: wp.Mesh) -> int:
+  """Estimated VRAM footprint of a cached `wp.Mesh` (vertex/index buffers + BVH nodes)."""
+  pts = getattr(mesh, "points", None)
+  idx = getattr(mesh, "indices", None)
+  pts_bytes = int(getattr(pts, "capacity", 0) or getattr(pts, "nbytes", 0) or 0)
+  idx_bytes = int(getattr(idx, "capacity", 0) or getattr(idx, "nbytes", 0) or 0)
+  if pts_bytes or idx_bytes:
+    ntri = int(getattr(idx, "size", 0) or 0) // 3
+    return pts_bytes + idx_bytes + ntri * 64
+  fallback = int(getattr(mesh, "nbytes", 0) or getattr(mesh, "capacity", 0) or 0)
+  return max(fallback, 64)
+
+
+@final
+class _ByteLruCache[K, V](MutableMapping[K, V]):
+  """OrderedDict-backed LRU cache tracking per-entry byte sizes, logical access timestamps, and
+  pinned keys (currently referenced by the live scene, protected from eviction)."""
+
+  def __init__(
+    self,
+    sizer: Callable[[V], int],
+    clock: list[int],
+    on_write: Callable[[K], object] | None = None,
+  ) -> None:
+    """Creates an empty byte-tracked LRU cache sharing logical `clock` with peer caches."""
+    self._sizer = sizer
+    self._clock = clock
+    self._on_write = on_write
+    self._entries: collections.OrderedDict[K, tuple[V, int, int]] = collections.OrderedDict()
+    self._pinned: set[K] = set()
+    self._access_log: set[K] | None = None
+    self.total_bytes: int = 0
+    self.evictions: int = 0
+
+  def _tick(self) -> int:
+    self._clock[0] += 1
+    return self._clock[0]
+
+  @override
+  def __getitem__(self, key: K) -> V:
+    val, nbytes, _ = self._entries[key]
+    self._entries[key] = (val, nbytes, self._tick())
+    self._entries.move_to_end(key)
+    if self._access_log is not None:
+      self._access_log.add(key)
+    return val
+
+  @override
+  def __setitem__(self, key: K, value: V) -> None:
+    nbytes = max(self._sizer(value), 0)
+    prev = self._entries.pop(key, None)
+    if prev is not None:
+      self.total_bytes -= prev[1]
+    self._entries[key] = (value, nbytes, self._tick())
+    self.total_bytes += nbytes
+    if self._access_log is not None:
+      self._access_log.add(key)
+    if self._on_write is not None:
+      self._on_write(key)
+
+  @override
+  def __delitem__(self, key: K) -> None:
+    _, nbytes, _ = self._entries.pop(key)
+    self.total_bytes -= nbytes
+    self._pinned.discard(key)
+
+  @override
+  def __iter__(self) -> Iterator[K]:
+    return iter(self._entries)
+
+  @override
+  def __len__(self) -> int:
+    return len(self._entries)
+
+  @override
+  def __contains__(self, key: object) -> bool:
+    return key in self._entries
+
+  def touch(self, key: K) -> None:
+    """Marks `key` as most recently used if present."""
+    item = self._entries.get(key)
+    if item is not None:
+      self._entries[key] = (item[0], item[1], self._tick())
+      self._entries.move_to_end(key)
+
+  def pin(self, key: K) -> None:
+    """Protects `key` from eviction until unpinned."""
+    self._pinned.add(key)
+
+  def set_pinned(self, keys: Iterable[K]) -> None:
+    """Replaces the pinned key set with `keys` and marks each present key recently used."""
+    self._pinned = set(keys)
+    for k in self._pinned:
+      self.touch(k)
+
+  def unpin_all(self) -> None:
+    """Releases all eviction pins."""
+    self._pinned.clear()
+
+  def oldest_evictable(self, *, protect: K | None = None) -> tuple[int, K] | None:
+    """Returns `(seq, key)` of the least-recently-used unpinned entry, or None."""
+    for k, (_, _, seq) in self._entries.items():
+      if k != protect and k not in self._pinned:
+        return seq, k
+    return None
+
+  def evict_key(self, key: K) -> int:
+    """Evicts `key` and returns freed bytes."""
+    _, nbytes, _ = self._entries.pop(key)
+    self.total_bytes -= nbytes
+    self.evictions += 1
+    return nbytes
+
+  @override
+  def clear(self) -> None:
+    self._entries.clear()
+    self._pinned.clear()
+    self.total_bytes = 0
+
+
 @final
 class SessionAssetCache:
-  """Daemon-owned cache of GPU textures, mesh BLASes, and content-addressed host blobs."""
+  """Daemon-owned byte-budgeted LRU cache of GPU textures, mesh BLASes, and host blobs."""
 
-  def __init__(self) -> None:
-    """Creates an empty session cache."""
-    self.gpu_textures: dict[str, tuple[CoreTexture, object]] = {}
-    self.gpu_blases: dict[tuple[str, bool, bytes], wp.Mesh] = {}
-    self.mesh_blobs: dict[bytes, dict[str, Array]] = {}
-    self.image_blobs: dict[bytes, dict[str, Array]] = {}
+  def __init__(
+    self,
+    *,
+    max_host_bytes: int = DEFAULT_MAX_HOST_BYTES,
+    max_gpu_bytes: int = DEFAULT_MAX_GPU_BYTES,
+  ) -> None:
+    """Creates an empty session cache with host RAM and GPU VRAM byte budgets."""
+    if max_host_bytes < 0 or max_gpu_bytes < 0:
+      raise ValueError("SessionAssetCache byte budgets must be >= 0")
+    self.max_host_bytes: int = max_host_bytes
+    self.max_gpu_bytes: int = max_gpu_bytes
+    self._host_clock: list[int] = [0]
+    self._gpu_clock: list[int] = [0]
+    self.gpu_textures: _ByteLruCache[str, tuple[CoreTexture, object]] = _ByteLruCache(
+      _texture_nbytes, self._gpu_clock, on_write=lambda k: self.evict_gpu(protect_tex=k)
+    )
+    self.gpu_blases: _ByteLruCache[tuple[str, bool, bytes], wp.Mesh] = _ByteLruCache(
+      _blas_nbytes, self._gpu_clock, on_write=lambda k: self.evict_gpu(protect_blas=k)
+    )
+    self.mesh_blobs: _ByteLruCache[bytes, dict[str, Array]] = _ByteLruCache(
+      _blob_nbytes, self._host_clock, on_write=lambda k: self.evict_host(protect_mesh=k)
+    )
+    self.image_blobs: _ByteLruCache[bytes, dict[str, Array]] = _ByteLruCache(
+      _blob_nbytes, self._host_clock, on_write=lambda k: self.evict_host(protect_image=k)
+    )
     self.stats: dict[str, int] = {
       "texture_hits": 0,
       "texture_misses": 0,
@@ -663,6 +837,72 @@ class SessionAssetCache:
       "ipc_image_hits": 0,
       "ipc_image_misses": 0,
     }
+
+  @property
+  def host_bytes(self) -> int:
+    """Current host RAM footprint [bytes] of cached mesh and image blobs."""
+    return self.mesh_blobs.total_bytes + self.image_blobs.total_bytes
+
+  @property
+  def gpu_bytes(self) -> int:
+    """Current estimated GPU VRAM footprint [bytes] of cached textures and BLASes."""
+    return self.gpu_textures.total_bytes + self.gpu_blases.total_bytes
+
+  def evict_host(self, *, protect_mesh: bytes | None = None, protect_image: bytes | None = None) -> int:
+    """Evicts oldest unpinned host blobs until `host_bytes <= max_host_bytes`."""
+    evicted = 0
+    while self.host_bytes > self.max_host_bytes:
+      cand_m = self.mesh_blobs.oldest_evictable(protect=protect_mesh)
+      cand_i = self.image_blobs.oldest_evictable(protect=protect_image)
+      if cand_m is None and cand_i is None:
+        break
+      if cand_m is not None and (cand_i is None or cand_m[0] <= cand_i[0]):
+        self.mesh_blobs.evict_key(cand_m[1])
+      elif cand_i is not None:
+        self.image_blobs.evict_key(cand_i[1])
+      evicted += 1
+    return evicted
+
+  def evict_gpu(
+    self,
+    *,
+    protect_tex: str | None = None,
+    protect_blas: tuple[str, bool, bytes] | None = None,
+  ) -> int:
+    """Evicts oldest unpinned GPU textures/BLASes until `gpu_bytes <= max_gpu_bytes`."""
+    evicted = 0
+    while self.gpu_bytes > self.max_gpu_bytes:
+      cand_t = self.gpu_textures.oldest_evictable(protect=protect_tex)
+      cand_b = self.gpu_blases.oldest_evictable(protect=protect_blas)
+      if cand_t is None and cand_b is None:
+        break
+      if cand_t is not None and (cand_b is None or cand_t[0] <= cand_b[0]):
+        self.gpu_textures.evict_key(cand_t[1])
+      elif cand_b is not None:
+        self.gpu_blases.evict_key(cand_b[1])
+      evicted += 1
+    return evicted
+
+  def put_host_mesh(self, digest: bytes, blob: dict[str, Array]) -> None:
+    """Stores a host mesh blob, pins it for the in-flight sync, and evicts over-budget entries."""
+    self.mesh_blobs.pin(digest)
+    self.mesh_blobs[digest] = blob
+
+  def put_host_image(self, digest: bytes, blob: dict[str, Array]) -> None:
+    """Stores a host image blob, pins it for the in-flight sync, and evicts over-budget entries."""
+    self.image_blobs.pin(digest)
+    self.image_blobs[digest] = blob
+
+  def pin_host(self, mesh_keys: Iterable[bytes], image_keys: Iterable[bytes]) -> int:
+    """Pins the live scene's host blobs, unpins stale ones, and evicts over-budget entries."""
+    self.mesh_blobs.set_pinned(mesh_keys)
+    self.image_blobs.set_pinned(image_keys)
+    return self.evict_host()
+
+  def unpin_gpu(self) -> None:
+    """Unpins all GPU cache entries before a structural renderer rebuild."""
+    self.gpu_textures.unpin_all()
+    self.gpu_blases.unpin_all()
 
   @contextlib.contextmanager
   def activate(self, device: wp.DeviceLike) -> Generator[dict[str, int]]:
@@ -676,8 +916,25 @@ class SessionAssetCache:
       "blas_hits": 0,
       "blas_misses": 0,
     }
-    with use_texture_memory_cache(device, self.gpu_textures, call_stats), use_blas_cache(device, self.gpu_blases, call_stats):
-      yield call_stats
+    touched_tex: set[str] = set()
+    touched_blas: set[tuple[str, bool, bytes]] = set()
+    prev_tex_log = self.gpu_textures._access_log  # noqa: SLF001
+    prev_blas_log = self.gpu_blases._access_log  # noqa: SLF001
+    self.gpu_textures._access_log = touched_tex  # noqa: SLF001
+    self.gpu_blases._access_log = touched_blas  # noqa: SLF001
+    try:
+      with use_texture_memory_cache(device, self.gpu_textures, call_stats), use_blas_cache(device, self.gpu_blases, call_stats):
+        yield call_stats
+    finally:
+      self.gpu_textures._access_log = prev_tex_log  # noqa: SLF001
+      self.gpu_blases._access_log = prev_blas_log  # noqa: SLF001
+      if touched_tex:
+        for k in touched_tex:
+          self.gpu_textures.pin(k)
+      if touched_blas:
+        for k in touched_blas:
+          self.gpu_blases.pin(k)
+      self.evict_gpu()
     for key, val in call_stats.items():
       self.stats[key] = self.stats.get(key, 0) + val
 
@@ -687,8 +944,18 @@ class SessionAssetCache:
     image_keys: list[bytes],
   ) -> tuple[list[int], list[int]]:
     """Indices of meshes and images not yet cached in the daemon's host blob store."""
-    miss_m = [i for i, d in enumerate(mesh_keys) if d not in self.mesh_blobs]
-    miss_i = [i for i, d in enumerate(image_keys) if d not in self.image_blobs]
+    miss_m: list[int] = []
+    for i, d in enumerate(mesh_keys):
+      if d in self.mesh_blobs:
+        self.mesh_blobs.touch(d)
+      else:
+        miss_m.append(i)
+    miss_i: list[int] = []
+    for i, d in enumerate(image_keys):
+      if d in self.image_blobs:
+        self.image_blobs.touch(d)
+      else:
+        miss_i.append(i)
     self.stats["ipc_mesh_hits"] += len(mesh_keys) - len(miss_m)
     self.stats["ipc_mesh_misses"] += len(miss_m)
     self.stats["ipc_image_hits"] += len(image_keys) - len(miss_i)
@@ -696,12 +963,16 @@ class SessionAssetCache:
     return miss_m, miss_i
 
   def summary(self) -> dict[str, int]:
-    """Compact summary of cached asset counts and cumulative hit/miss stats."""
+    """Compact summary of cached asset counts, byte footprints, evictions, and hit/miss stats."""
     return {
       "cached_gpu_textures": len(self.gpu_textures),
       "cached_gpu_blases": len(self.gpu_blases),
       "cached_mesh_blobs": len(self.mesh_blobs),
       "cached_image_blobs": len(self.image_blobs),
+      "host_bytes": self.host_bytes,
+      "gpu_bytes": self.gpu_bytes,
+      "host_evictions": self.mesh_blobs.evictions + self.image_blobs.evictions,
+      "gpu_evictions": self.gpu_textures.evictions + self.gpu_blases.evictions,
       **self.stats,
     }
 
