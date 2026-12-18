@@ -1857,7 +1857,8 @@ class OptixThinTracer:
       p.alpha_tile_len = 0
 
     prog = fast_raygen_name(textured=textured, coated=coated)
-    max_regs = fast_max_registers(coated=coated)
+    arch = int(getattr(device_caps(self.device), "arch", 0))
+    max_regs = fast_max_registers(coated=coated, arch=arch)
     bound = fast_bound_entries(p)
     prelink_locked = bool(
       ctx.settings.auto_exposure()
@@ -2114,8 +2115,16 @@ class OptixThinTracer:
       p.barrett_s_tile = wp.uint32((s_nray & 0xFF) << 24)
 
     prog = rich_raygen_name(spp=spp, glass=glass)
+    arch = int(getattr(device_caps(self.device), "arch", 0))
+    textured = bool(ctx.effective.textures)
     max_regs = rich_max_registers(
-      program=prog, coated=coated, reflections=reflections, area_lights=area_lights, light_grid=light_grid
+      program=prog,
+      coated=coated,
+      reflections=reflections,
+      area_lights=area_lights,
+      light_grid=light_grid,
+      arch=arch,
+      textured=textured,
     )
     use_2pass_refl = reflections and spp == 1 and total_threads > 0
     rq: _OptixReflQueueBufs | None = None
@@ -2144,7 +2153,13 @@ class OptixThinTracer:
       assert rq is not None
       bounce_prog = RICH_GLASS_BOUNCE if glass else RICH_BOUNCE
       bounce_regs = rich_max_registers(
-        program=bounce_prog, coated=coated, reflections=True, area_lights=area_lights, light_grid=light_grid
+        program=bounce_prog,
+        coated=coated,
+        reflections=True,
+        area_lights=area_lights,
+        light_grid=light_grid,
+        arch=arch,
+        textured=textured,
       )
       k_zero_rq = make_zero_optix_refl_queue()
       k_res_glass = make_resolve_glass_refl() if glass else None

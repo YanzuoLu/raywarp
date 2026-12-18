@@ -74,6 +74,72 @@ PRIMITIVE_BLOCK_DIM: Final = 256
 _LARGE_SMEM_THRESHOLD: Final = 164 << 10
 _LARGE_SMEM_COMPUTE_ARCHS: Final = frozenset({90, 100, 103})
 
+# Per-architecture OptiX register-cap profiles (`optix_fast_max_registers` /
+# `optix_rich_max_registers`), hardware-measured across 6 GPU architectures (Wave-4 Lane D):
+# - Blackwell RTX (`sm_120`, RTX PRO 6000): 64 regs uncoated unlocks 32 warps/SM (66.7% vs 50.0%
+#   at 80) without spilling on Blackwell's uniform register file (+4.95% Franka 512^2x512w FAST).
+# - Ada (`sm_89`, L4/L40S): 80 regs spills across `optixTrace` call boundaries on the Ada
+#   compiler; 96 regs eliminates spills (+19.11% 4/4 ABBA on Franka 512^2x512w FAST, +15.26% on
+#   128^2x512w FAST, pixel-exact), and textured rich shading gains +13.4% at 128 regs.
+_ADA_ARCH: Final = 89
+
+
+def optix_fast_max_registers(arch: int, *, coated: bool) -> int:
+  """Architecture-tuned OptiX register cap for the core 1-SPP inline fast-path module (`thin_fast`).
+
+  Args:
+    arch: CUDA SM version (e.g. `89` for Ada, `120` for Blackwell RTX, `0` for generic default).
+    coated: Whether the active scene has clearcoat materials.
+  """
+  if arch >= _BLACKWELL_RTX_ARCH:
+    return 96 if coated else 64
+  if arch == _ADA_ARCH:
+    return 96
+  return 96 if coated else 80
+
+
+def optix_rich_max_registers(
+  arch: int,
+  *,
+  program: str,
+  coated: bool,
+  reflections: bool,
+  area_lights: bool = False,
+  light_grid: bool = False,
+  textured: bool = False,
+) -> int:
+  """Architecture-tuned OptiX register cap for lazy rich companion modules (`thin_fast_rich`).
+
+  Args:
+    arch: CUDA SM version (`0` for generic default).
+    program: OptiX raygen entrypoint name (`__raygen__fast_refl`, `__raygen__fast_glass`, etc.).
+    coated: Whether clearcoat materials are active.
+    reflections: Whether reflections are enabled.
+    area_lights: Whether LTC area lights are active.
+    light_grid: Whether the light culling grid is active.
+    textured: Whether material textures are active in the scene.
+  """
+  if program == "__raygen__fast_glass":
+    return 255
+  if program == "__raygen__fast_spp":
+    if reflections or area_lights or light_grid:
+      return 128
+    return 96 if coated else 80
+  if program in ("__raygen__fast_refl_bounce", "__raygen__fast_glass_bounce"):
+    if area_lights or light_grid or coated or program == "__raygen__fast_glass_bounce":
+      return 128
+    if arch == _ADA_ARCH and textured:
+      return 128
+    return 96
+  # `__raygen__fast_refl` (Pass 1 primary + direct lighting):
+  if area_lights or light_grid:
+    return 128
+  if arch == _ADA_ARCH and textured:
+    return 128
+  if arch >= _BLACKWELL_RTX_ARCH and textured:
+    return 96
+  return 96 if coated else 80
+
 
 def _query_cuda_hardware(device: wp.Device) -> tuple[int, int, int, int]:
   """Queries `(l2_cache_bytes, sm_count, max_smem_per_sm, total_vram_bytes)` for a CUDA device
@@ -238,6 +304,31 @@ class DeviceCaps:
         return LARGE_SMEM_BLOCK_DIM
       return DEFAULT_BLOCK_DIM
     return PRIMITIVE_BLOCK_DIM
+
+  def optix_fast_max_registers(self, *, coated: bool) -> int:
+    """Architecture-tuned OptiX register cap for the core 1-SPP inline fast-path module."""
+    return optix_fast_max_registers(self.arch if self.kind == "cuda" else 0, coated=coated)
+
+  def optix_rich_max_registers(
+    self,
+    *,
+    program: str,
+    coated: bool,
+    reflections: bool,
+    area_lights: bool = False,
+    light_grid: bool = False,
+    textured: bool = False,
+  ) -> int:
+    """Architecture-tuned OptiX register cap for lazy rich companion OptiX modules."""
+    return optix_rich_max_registers(
+      self.arch if self.kind == "cuda" else 0,
+      program=program,
+      coated=coated,
+      reflections=reflections,
+      area_lights=area_lights,
+      light_grid=light_grid,
+      textured=textured,
+    )
 
   @functools.cached_property
   def optix(self) -> OptixSupport:

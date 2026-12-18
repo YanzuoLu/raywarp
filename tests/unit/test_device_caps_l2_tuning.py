@@ -175,3 +175,41 @@ def test_query_cuda_hardware_driver_attributes(monkeypatch: pytest.MonkeyPatch) 
   # Driver error / missing libcuda falls back cleanly to zeros.
   monkeypatch.setattr(ctypes, "CDLL", lambda _name: (_ for _ in ()).throw(OSError("no libcuda")))
   assert device_lib._query_cuda_hardware(fake_dev) == (0, 0, 0, 0)
+
+
+def test_per_arch_optix_register_caps() -> None:
+  """Architecture-specific OptiX register caps (`optix_fast_max_registers` /
+  `optix_rich_max_registers`) tune Blackwell RTX (`sm_120`) for 32-warp occupancy (64 uncoated)
+  and Ada (`sm_89`) against spills (96 fast, 128 textured rich) while keeping generic defaults."""
+  from raywarp.core.trace.optix.device import thin_fast_programs, thin_fast_rich_programs
+
+  t4 = _mock_gpu_caps(arch=75, l2_mib=4, sm_count=40, smem_kib=64, vram_gib=16)
+  a10g = _mock_gpu_caps(arch=86, l2_mib=6, sm_count=80, smem_kib=100, vram_gib=24)
+  l4 = _mock_gpu_caps(arch=89, l2_mib=48, sm_count=58, smem_kib=100, vram_gib=24)
+  rtx6000 = _mock_gpu_caps(arch=120, l2_mib=128, sm_count=188, smem_kib=100, vram_gib=96)
+
+  # Core 1-SPP inline fast path (`thin_fast`)
+  assert device_caps("cpu").optix_fast_max_registers(coated=False) == 80
+  assert t4.optix_fast_max_registers(coated=False) == 80
+  assert a10g.optix_fast_max_registers(coated=False) == 80
+  assert l4.optix_fast_max_registers(coated=False) == 96
+  assert l4.optix_fast_max_registers(coated=True) == 96
+  assert rtx6000.optix_fast_max_registers(coated=False) == 64
+  assert rtx6000.optix_fast_max_registers(coated=True) == 96
+  assert thin_fast_programs.fast_max_registers(coated=False, arch=89) == 96
+  assert thin_fast_programs.fast_max_registers(coated=False, arch=120) == 64
+
+  # Lazy rich path (`thin_fast_rich`)
+  refl = thin_fast_rich_programs.RICH_REFL
+  bounce = thin_fast_rich_programs.RICH_BOUNCE
+  glass = thin_fast_rich_programs.RICH_GLASS
+  assert l4.optix_rich_max_registers(program=refl, coated=False, reflections=True, textured=False) == 80
+  assert l4.optix_rich_max_registers(program=refl, coated=False, reflections=True, textured=True) == 128
+  assert l4.optix_rich_max_registers(program=bounce, coated=False, reflections=True, textured=True) == 128
+  assert rtx6000.optix_rich_max_registers(program=refl, coated=False, reflections=True, textured=False) == 80
+  assert rtx6000.optix_rich_max_registers(program=refl, coated=False, reflections=True, textured=True) == 96
+  assert l4.optix_rich_max_registers(program=glass, coated=False, reflections=True, textured=True) == 255
+  assert rtx6000.optix_rich_max_registers(program=glass, coated=False, reflections=True, textured=True) == 255
+  assert thin_fast_rich_programs.rich_max_registers(
+    program=refl, coated=False, reflections=True, arch=89, textured=True
+  ) == 128
