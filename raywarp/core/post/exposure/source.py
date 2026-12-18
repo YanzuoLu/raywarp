@@ -35,17 +35,19 @@ class Source:
     worlds: the world of each launch unit (`Renderer.render(active=...)`'s list, -1 a hole;
       empty: unit u is world u). The passes over a frame's images launch one unit per entry, so
       the worlds not listed launch nothing.
+    world_skip: (1 or nworld,) bool mask of skipped worlds (whose outputs & state stay untouched).
     kind: `HDR`, `HDR16`, `HDR_SQRT16`, or `HDR_TAA_SQRT16` selecting which buffer/encoding `fetch`
       reads.
   """
 
   hdr: wp.array2d[wp.vec3]
   hdr16: wp.array2d[wp.vec3h]
-  taa_history: wp.array3d[wp.vec3h]
+  taa_history: wp.array3d[wp.vec4h]
   taa_frame: wp.array1d[int]
   exposure: wp.array1d[float]
   lens: wp.array1d[Lens]
   worlds: wp.array1d[int]
+  world_skip: wp.array1d[bool]
   kind: int
 
 
@@ -72,6 +74,18 @@ def unit_world(
   return src.worlds[unit]
 
 
+@wp.func(inline=True)
+def is_skipped(
+  # In:
+  src: Source,
+  w: int,
+) -> bool:
+  """Whether world `w` is skipped (`src.world_skip` empty: False)."""
+  if src.world_skip.shape[0] == 0:
+    return False
+  return src.world_skip[w % src.world_skip.shape[0]]
+
+
 @wp.func
 def fetch_raw(
   # In:
@@ -88,7 +102,8 @@ def fetch_raw(
     r = wp.vec3(src.hdr16[w, adr])
     return wp.cw_mul(r, r)
   if src.kind == wp.static(HDR_TAA_SQRT16):
-    r = wp.vec3(src.taa_history[w, src.taa_frame[w] % 2, adr])
+    h4 = src.taa_history[w, src.taa_frame[w] % 2, adr]
+    r = wp.vec3(float(h4[0]), float(h4[1]), float(h4[2]))
     return wp.cw_mul(r, r)
   return src.hdr[w, adr]
 

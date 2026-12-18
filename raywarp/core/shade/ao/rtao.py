@@ -29,6 +29,8 @@ from raywarp.core.kernels.abi.output_layout import (
   FlowStatus,
 )
 from raywarp.core.kernels.abi.structs import (
+  WANT_RGB,
+  Lens,
   OutputArrays,
   f16s,
   f32s,
@@ -40,6 +42,7 @@ from raywarp.core.kernels.abi.structs import (
 )
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.display import store_hdr
+from raywarp.core.post.display.helpers import unit_world as _unit_world
 from raywarp.core.post.temporal.state import Temporal
 from raywarp.core.shade.materials import brdf, octahedral
 
@@ -174,7 +177,7 @@ def _rtao_spatial_3x3(
 
 
 @wp.kernel
-def _rtao_reproject(
+def _rtao_reproject(  # noqa: PLR0915 (batched multi-cam RTAO temporal reprojection)
   # In:
   out: OutputArrays,
   tmp: Temporal,
@@ -184,34 +187,47 @@ def _rtao_reproject(
   prev_depth: wp.array2d[wp.float32],
   prev_normal_oct: wp.array2d[wp.uint32],
   prev_hist_len: wp.array2d[wp.uint8],
+  lens: wp.array1d[Lens],
+  worlds: wp.array1d[int],
   cam: int,
   cam_adr: int,
   width: int,
   height: int,
   # Out:
-  ao_out: wp.array2d[wp.float32],
+  ao_out: wp.array2d[wp.float16],
   hist_len_out: wp.array2d[wp.uint8],
 ):
-  """Temporal reprojection of 1-spp RTAO with 2x2 tap consistency and per-world reset."""
-  w, i = wp.tid()
-  if skipped(out, w):
+  """Temporal reprojection of 1-spp RTAO with 2x2 tap consistency and per-world reset
+  (`cam < 0`: batch `-cam` uniform-resolution cameras in 1 launch)."""
+  uc, i = wp.tid()
+  if cam < 0:
+    ncam = -cam
+    unit = uc // ncam
+    c_id = uc - unit * ncam
+    c_adr = lens[c_id].adr
+  else:
+    unit = uc
+    c_id = cam
+    c_adr = cam_adr
+  w = _unit_world(worlds, unit)
+  if w < 0 or skipped(out, w) or (lens[c_id].wants & wp.static(WANT_RGB)) == 0:
     return
-  adr = cam_adr + i
+  adr = c_adr + i
   seg = i32s(out, out.table.seg)[w, adr]
   depth = _read_scalar(out, wp.static(OUT_DEPTH), out.table.depth, out.table.depth16, w, adr)
   cur_ao = float(raw_ao[w, adr])
   if seg == -1 or depth <= 0.0:
-    ao_out[w, adr] = 1.0
+    ao_out[w, adr] = wp.float16(1.0)
     hist_len_out[w, adr] = wp.uint8(0)
     return
   normal = _read_vec3(out, wp.static(OUT_NORMAL), out.table.normal, out.table.normal16, w, adr)
   n2 = wp.length_sq(normal)
   if n2 <= 1.0e-12:
-    ao_out[w, adr] = 1.0
+    ao_out[w, adr] = wp.float16(1.0)
     hist_len_out[w, adr] = wp.uint8(0)
     return
   n = normal * (1.0 / wp.sqrt(n2))
-  is_reset = tmp.reset_history[w] != wp.uint8(0) or tmp.count[w, cam] == 0
+  is_reset = tmp.reset_history[w] != wp.uint8(0) or tmp.count[w, c_id] == 0
   status = int(u8s(out, out.table.flow_status, 1)[w, adr])
   y = i // width
   x = i - y * width
@@ -235,7 +251,7 @@ def _rtao_reproject(
           tx = x0 + dx
           wx = wp.where(dx == 0, 1.0 - fx, fx)
           if tx >= 0 and tx < width and ty >= 0 and ty < height:
-            tadr = cam_adr + ty * width + tx
+            tadr = c_adr + ty * width + tx
             tlen = int(prev_hist_len[w, tadr])
             if tlen > 0 and prev_seg[w, tadr] == seg:
               tz = prev_depth[w, tadr]
@@ -248,14 +264,14 @@ def _rtao_reproject(
                   w_sum += bw
   if w_sum > 1.0e-4:
     prev_val = acc_ao / w_sum
-    sp_ao, sp_n = _rtao_spatial_3x3(out, raw_ao, w, cam_adr, x, y, width, height, seg)
+    sp_ao, sp_n = _rtao_spatial_3x3(out, raw_ao, w, c_adr, x, y, width, height, seg)
     if sp_n < 3.0 or wp.min(wp.abs(cur_ao - prev_val), wp.abs(sp_ao - prev_val)) <= 0.35:
       new_len = wp.min(int(wp.floor(acc_len / w_sum + 0.5)) + 1, wp.static(_RTAO_MAX_HIST))
       alpha = wp.max(wp.static(_RTAO_ALPHA), 1.0 / float(new_len))
-      ao_out[w, adr] = prev_val * (1.0 - alpha) + cur_ao * alpha
+      ao_out[w, adr] = wp.float16(prev_val * (1.0 - alpha) + cur_ao * alpha)
       hist_len_out[w, adr] = wp.uint8(new_len)
       return
-  ao_out[w, adr] = cur_ao
+  ao_out[w, adr] = wp.float16(cur_ao)
   hist_len_out[w, adr] = wp.uint8(1)
 
 
@@ -328,7 +344,7 @@ def _apply_rtao_hdr(
 def _rtao_atrous_filter(
   # In:
   out: OutputArrays,
-  ao_in: wp.array2d[wp.float32],
+  ao_in: wp.array2d[wp.float16],
   w: int,
   cam_adr: int,
   x: int,
@@ -343,7 +359,7 @@ def _rtao_atrous_filter(
   """5x5 geometry-guided a-trous accumulation for standalone RTAO."""
   grad_z = _depth_grad(out, w, cam_adr, x, y, width, height, depth)
   w_sum = _ATROUS_W[2] * _ATROUS_W[2]
-  ao_sum = w_sum * ao_in[w, cam_adr + y * width + x]
+  ao_sum = w_sum * float(ao_in[w, cam_adr + y * width + x])
   for ky in range(-2, 3):
     ny = y + ky * step
     if ny < 0 or ny >= height:
@@ -375,7 +391,7 @@ def _rtao_atrous_filter(
       nd32 = nd16 * nd16
       w_n = nd32 * nd32
       weight = wy * _ATROUS_W[kx + 2] * w_z * w_n
-      ao_sum += weight * ao_in[w, nadr]
+      ao_sum += weight * float(ao_in[w, nadr])
       w_sum += weight
   return ao_sum / wp.max(w_sum, 1.0e-6)
 
@@ -384,9 +400,11 @@ def _rtao_atrous_filter(
 def _rtao_atrous(
   # In:
   out: OutputArrays,
-  ao_in: wp.array2d[wp.float32],
+  ao_in: wp.array2d[wp.float16],
   hist_len_in: wp.array2d[wp.uint8],
   camera_pos: wp.array2d[wp.vec3],
+  lens: wp.array1d[Lens],
+  worlds: wp.array1d[int],
   strength: float,
   cam: int,
   cam_adr: int,
@@ -396,7 +414,7 @@ def _rtao_atrous(
   write_history: int,
   final_pass: int,
   # Out:
-  ao_out: wp.array2d[wp.float32],
+  ao_out: wp.array2d[wp.float16],
   prev_ao: wp.array2d[wp.float16],
   prev_seg: wp.array2d[wp.int32],
   prev_depth: wp.array2d[wp.float32],
@@ -404,16 +422,26 @@ def _rtao_atrous(
   prev_hist_len: wp.array2d[wp.uint8],
 ):
   """5x5 geometry-guided a-trous pass on standalone RTAO with pass-1 history feedback and fused
-  final-pass HDR indirect diffuse + specular occlusion modulation."""
-  w, i = wp.tid()
-  if skipped(out, w):
+  final-pass HDR indirect diffuse + specular occlusion modulation (`cam < 0`: batch `-cam` cams)."""
+  uc, i = wp.tid()
+  if cam < 0:
+    ncam = -cam
+    unit = uc // ncam
+    c_id = uc - unit * ncam
+    c_adr = lens[c_id].adr
+  else:
+    unit = uc
+    c_id = cam
+    c_adr = cam_adr
+  w = _unit_world(worlds, unit)
+  if w < 0 or skipped(out, w) or (lens[c_id].wants & wp.static(WANT_RGB)) == 0:
     return
-  adr = cam_adr + i
+  adr = c_adr + i
   seg = i32s(out, out.table.seg)[w, adr]
   depth = _read_scalar(out, wp.static(OUT_DEPTH), out.table.depth, out.table.depth16, w, adr)
   if seg == -1 or depth <= 0.0:
     if final_pass == 0:
-      ao_out[w, adr] = 1.0
+      ao_out[w, adr] = wp.float16(1.0)
     if write_history != 0:
       prev_ao[w, adr] = wp.float16(1.0)
       prev_seg[w, adr] = -1
@@ -426,7 +454,7 @@ def _rtao_atrous(
   n = wp.where(n2 > 1.0e-12, normal * (1.0 / wp.sqrt(wp.max(n2, 1.0e-12))), wp.vec3(0.0, 0.0, 1.0))
   y = i // width
   x = i - y * width
-  filtered = _rtao_atrous_filter(out, ao_in, w, cam_adr, x, y, width, height, step, seg, depth, n)
+  filtered = _rtao_atrous_filter(out, ao_in, w, c_adr, x, y, width, height, step, seg, depth, n)
   if write_history != 0:
     prev_ao[w, adr] = wp.float16(wp.clamp(filtered, 0.0, 1.0))
     prev_seg[w, adr] = seg
@@ -434,9 +462,9 @@ def _rtao_atrous(
     prev_normal_oct[w, adr] = octahedral.pack_unit(n)
     prev_hist_len[w, adr] = hist_len_in[w, adr]
   if final_pass == 0:
-    ao_out[w, adr] = filtered
+    ao_out[w, adr] = wp.float16(wp.clamp(filtered, 0.0, 1.0))
   elif n2 > 1.0e-12:
-    _apply_rtao_hdr(out, camera_pos, w, cam, adr, n, filtered, strength)
+    _apply_rtao_hdr(out, camera_pos, w, c_id, adr, n, filtered, strength)
 
 
 # trace(launch): backend launch callback (`TraceBackend.rtao`).
@@ -460,9 +488,9 @@ class Rtao:
     self.launch.frame = wp.zeros(nworld, dtype=int, device=device)
     self.launch.radius = 0.5
     self.launch.npix = npix
-    # Standalone temporal + a-trous buffers (used when SVGF is off).
-    self.ao_ping = wp.ones((nworld, npix), dtype=wp.float32, device=device)
-    self.ao_pong = wp.ones((nworld, npix), dtype=wp.float32, device=device)
+    # Standalone temporal + a-trous buffers (FP16 ping-pong: half bandwidth for AO in [0, 1]).
+    self.ao_ping = wp.ones((nworld, npix), dtype=wp.float16, device=device)
+    self.ao_pong = wp.ones((nworld, npix), dtype=wp.float16, device=device)
     self.prev_ao = wp.ones((nworld, npix), dtype=wp.float16, device=device)
     self.prev_seg = wp.full((nworld, npix), -1, dtype=wp.int32, device=device)
     self.prev_depth = wp.zeros((nworld, npix), dtype=wp.float32, device=device)
@@ -470,6 +498,10 @@ class Rtao:
     self.hist_len = wp.zeros((nworld, npix), dtype=wp.uint8, device=device)
     self.prev_hist_len = wp.zeros((nworld, npix), dtype=wp.uint8, device=device)
     self._no_mask = wp.zeros(0, dtype=bool, device=device)
+    self._no_worlds = wp.zeros(0, dtype=int, device=device)
+    default_lens = Lens()
+    default_lens.wants = WANT_RGB
+    self._default_lens = wp.array([default_lens] * max(len(self.cameras), 1), dtype=Lens, device=device)
 
   def reset(self, worlds: wp.array[bool, [int]] | None) -> None:
     """Resets standalone RTAO temporal history only for masked worlds (None: all)."""
@@ -506,15 +538,24 @@ class Rtao:
     tmp: Temporal,
     camera_pos: wp.array[wp.vec3, [int, int]],
     seed: wp.array[wp.int32, [1]],
+    *,
+    lens: wp.array[Lens, [int]] | None = None,
+    worlds: wp.array[int, [int]] | None = None,
   ) -> None:
-    """Traces 1-spp RTAO, filters it temporally + spatially, and modulates indirect light in
-    `out.hdr` (fused into the final a-trous pass)."""
+    """Traces 1-spp RTAO, filters it temporally + spatially (batched across uniform-resolution
+    cameras), and modulates indirect light in `out.hdr` (fused into the final a-trous pass)."""
     self.trace_only(radius, trace_pass, seed, tmp.frame, tmp.geo_normal_oct)
-    for cam, (cam_adr, (width, height)) in enumerate(self.cameras):
+    lens_arr = self._default_lens if lens is None else lens
+    w_arr = self._no_worlds if worlds is None else worlds
+    nunit = w_arr.shape[0] or self.nworld
+    ncam = len(self.cameras)
+    if ncam >= 2 and lens is not None and all(sz == self.cameras[0][1] for _, sz in self.cameras):
+      width, height = self.cameras[0][1]
       npix = width * height
+      n_rows = nunit * ncam
       wp.launch(
         _rtao_reproject,
-        dim=(self.nworld, npix),
+        dim=(n_rows, npix),
         inputs=[
           out,
           tmp,
@@ -524,6 +565,59 @@ class Rtao:
           self.prev_depth,
           self.prev_normal_oct,
           self.prev_hist_len,
+          lens_arr,
+          w_arr,
+          -ncam,
+          0,
+          width,
+          height,
+        ],
+        outputs=[self.ao_ping, self.hist_len],
+        device=self.device,
+      )
+      src_ao, dst_ao = self.ao_ping, self.ao_pong
+      for p in range(_RTAO_ATROUS_PASSES):
+        step = 1 << p
+        wp.launch(
+          _rtao_atrous,
+          dim=(n_rows, npix),
+          inputs=[
+            out,
+            src_ao,
+            self.hist_len,
+            camera_pos,
+            lens_arr,
+            w_arr,
+            float(strength),
+            -ncam,
+            0,
+            width,
+            height,
+            step,
+            int(p == 0),
+            int(p == _RTAO_ATROUS_PASSES - 1),
+          ],
+          outputs=[dst_ao, self.prev_ao, self.prev_seg, self.prev_depth, self.prev_normal_oct, self.prev_hist_len],
+          device=self.device,
+        )
+        src_ao, dst_ao = dst_ao, src_ao
+      return
+    for cam, (cam_adr, (width, height)) in enumerate(self.cameras):
+      npix = width * height
+      wp.launch(
+        _rtao_reproject,
+        dim=(nunit, npix),
+        inputs=[
+          out,
+          tmp,
+          self.launch.raw_ao,
+          self.prev_ao,
+          self.prev_seg,
+          self.prev_depth,
+          self.prev_normal_oct,
+          self.prev_hist_len,
+          lens_arr,
+          w_arr,
           cam,
           cam_adr,
           width,
@@ -537,12 +631,14 @@ class Rtao:
         step = 1 << p
         wp.launch(
           _rtao_atrous,
-          dim=(self.nworld, npix),
+          dim=(nunit, npix),
           inputs=[
             out,
             src_ao,
             self.hist_len,
             camera_pos,
+            lens_arr,
+            w_arr,
             float(strength),
             cam,
             cam_adr,

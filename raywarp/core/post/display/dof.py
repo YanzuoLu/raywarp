@@ -20,7 +20,7 @@ from typing import Final, final
 
 import warp as wp
 
-from raywarp.core.kernels.abi.structs import Lens
+from raywarp.core.kernels.abi.structs import WANT_RGB, Lens
 from raywarp.core.post.display.helpers import focal_length_y_px as _focal_length_y_px
 from raywarp.core.post.display.helpers import unit_world as _unit_world
 
@@ -89,6 +89,7 @@ def _coc_pixel_flat(
   # In:
   depth: wp.array2d[float],
   worlds: wp.array1d[int],
+  world_skip: wp.array1d[bool],
   adr: int,
   width: int,
   height: int,
@@ -116,7 +117,9 @@ def _coc_pixel_flat(
     c_id = cam
     c_adr = adr
   w = _unit_world(worlds, unit)
-  if w < 0:
+  if w < 0 or (world_skip.shape[0] > 0 and world_skip[w % world_skip.shape[0]]):
+    return
+  if (cam < 0 or use_lens != 0) and (lens[c_id].wants & wp.static(WANT_RGB)) == 0:
     return
   row = w * (-cam) + c_id if cam < 0 else w
   fovy = fovy_deg[w % fovy_deg.shape[0], c_id]
@@ -135,6 +138,7 @@ def _tile_reduce_x(
   # In:
   coc: wp.array3d[float],
   worlds: wp.array1d[int],
+  world_skip: wp.array1d[bool],
   ncam: int,
   # Out:
   row_tiles: wp.array3d[wp.vec2],
@@ -145,12 +149,12 @@ def _tile_reduce_x(
     unit = uc // ncam
     c_id = uc - unit * ncam
     w = _unit_world(worlds, unit)
-    if w < 0:
+    if w < 0 or (world_skip.shape[0] > 0 and world_skip[w % world_skip.shape[0]]):
       return
     row = w * ncam + c_id
   else:
     row = _unit_world(worlds, uc)
-    if row < 0:
+    if row < 0 or (world_skip.shape[0] > 0 and world_skip[row % world_skip.shape[0]]):
       return
   width = coc.shape[2]
   x0 = tx * wp.static(DOF_TILE)
@@ -169,6 +173,7 @@ def _tile_reduce_y(
   # In:
   row_tiles: wp.array3d[wp.vec2],
   worlds: wp.array1d[int],
+  world_skip: wp.array1d[bool],
   ncam: int,
   # Out:
   tiles: wp.array3d[wp.vec2],
@@ -179,12 +184,12 @@ def _tile_reduce_y(
     unit = uc // ncam
     c_id = uc - unit * ncam
     w = _unit_world(worlds, unit)
-    if w < 0:
+    if w < 0 or (world_skip.shape[0] > 0 and world_skip[w % world_skip.shape[0]]):
       return
     row = w * ncam + c_id
   else:
     row = _unit_world(worlds, uc)
-    if row < 0:
+    if row < 0 or (world_skip.shape[0] > 0 and world_skip[row % world_skip.shape[0]]):
       return
   height = row_tiles.shape[1]
   y0 = ty * wp.static(DOF_TILE)
@@ -208,6 +213,7 @@ def _dilate_tiles(
   # In:
   tiles_in: wp.array3d[wp.vec2],
   worlds: wp.array1d[int],
+  world_skip: wp.array1d[bool],
   ncam: int,
   rad: int,
   # Out:
@@ -219,12 +225,12 @@ def _dilate_tiles(
     unit = uc // ncam
     c_id = uc - unit * ncam
     w = _unit_world(worlds, unit)
-    if w < 0:
+    if w < 0 or (world_skip.shape[0] > 0 and world_skip[w % world_skip.shape[0]]):
       return
     row = w * ncam + c_id
   else:
     row = _unit_world(worlds, uc)
-    if row < 0:
+    if row < 0 or (world_skip.shape[0] > 0 and world_skip[row % world_skip.shape[0]]):
       return
   th = tiles_in.shape[1]
   tw = tiles_in.shape[2]
@@ -384,7 +390,7 @@ def _gather_bokeh_flat(  # noqa: PLR0915 (gather bokeh kernel with batched camer
     c_id = cam
     c_adr = adr
   w = _unit_world(worlds, unit)
-  if w < 0:
+  if w < 0 or (cam < 0 and (lens[c_id].wants & wp.static(WANT_RGB)) == 0):
     return
   row = w * (-cam) + c_id if cam < 0 else w
   center_rgb = src[w, c_adr + y * width + x]
@@ -453,7 +459,9 @@ def _copy_back_flat(
   # In:
   src: wp.array3d[wp.vec3],
   worlds: wp.array1d[int],
+  world_skip: wp.array1d[bool],
   lens: wp.array1d[Lens],
+  use_lens: int,
   cam: int,
   adr: int,
   width: int,
@@ -472,7 +480,9 @@ def _copy_back_flat(
     c_id = cam
     c_adr = adr
   w = _unit_world(worlds, unit)
-  if w < 0:
+  if w < 0 or (world_skip.shape[0] > 0 and world_skip[w % world_skip.shape[0]]):
+    return
+  if (cam < 0 or use_lens != 0) and (lens[c_id].wants & wp.static(WANT_RGB)) == 0:
     return
   row = w * (-cam) + c_id if cam < 0 else w
   dst[w, c_adr + y * width + x] = src[row, y, x]
@@ -512,20 +522,41 @@ class TiledDoF:
     )
     self._scratch: wp.array[wp.vec3, [int, int, int]] = wp.zeros((nworld, height, width), dtype=wp.vec3, device=device)
     self._no_worlds: wp.array[int, [int]] = wp.zeros(0, dtype=int, device=device)
+    self._no_skip: wp.array[bool, [int]] = wp.zeros(1, dtype=bool, device=device)
     self._scalar_fovy: wp.array[float, [int, int]] = wp.zeros((1, 1), dtype=float, device=device)
     self._no_lens: wp.array[Lens, [int]] = wp.zeros(1, dtype=Lens, device=device)
     self._no_intrinsics: wp.array[wp.vec4, [int, int]] = wp.zeros((1, 1), dtype=wp.vec4, device=device)
 
-  def _reduce_and_dilate(self, max_coc: float, worlds: wp.array[int, [int]], nunit: int, *, ncam: int = 1) -> None:
+  def _reduce_and_dilate(
+    self,
+    max_coc: float,
+    worlds: wp.array[int, [int]],
+    world_skip: wp.array[bool, [int]],
+    nunit: int,
+    *,
+    ncam: int = 1,
+  ) -> None:
     """Reduces per-pixel `_coc` into 16x16 `_tiles` and dilates across `ceil(max_coc/16)` tiles."""
     rad = max(1, math.ceil(float(max_coc) / float(DOF_TILE)))
     n_rows = nunit * ncam
     row_dim = (n_rows, self.height, self.tiles_x)
     tile_dim = (n_rows, self.tiles_y, self.tiles_x)
-    wp.launch(_tile_reduce_x, dim=row_dim, inputs=[self._coc, worlds, ncam], outputs=[self._row_tiles], device=self.device)
-    wp.launch(_tile_reduce_y, dim=tile_dim, inputs=[self._row_tiles, worlds, ncam], outputs=[self._tiles], device=self.device)
     wp.launch(
-      _dilate_tiles, dim=tile_dim, inputs=[self._tiles, worlds, ncam, rad], outputs=[self._dilated], device=self.device
+      _tile_reduce_x, dim=row_dim, inputs=[self._coc, worlds, world_skip, ncam], outputs=[self._row_tiles], device=self.device
+    )
+    wp.launch(
+      _tile_reduce_y,
+      dim=tile_dim,
+      inputs=[self._row_tiles, worlds, world_skip, ncam],
+      outputs=[self._tiles],
+      device=self.device,
+    )
+    wp.launch(
+      _dilate_tiles,
+      dim=tile_dim,
+      inputs=[self._tiles, worlds, world_skip, ncam, rad],
+      outputs=[self._dilated],
+      device=self.device,
     )
 
   def apply(
@@ -569,17 +600,19 @@ class TiledDoF:
     lens: wp.array[Lens, [int]] | None = None,
     intrinsics: wp.array[wp.vec4, [int, int]] | None = None,
     worlds: wp.array[int, [int]] | None = None,
+    world_skip: wp.array[bool, [int]] | None = None,
     nunit: int | None = None,
   ) -> None:
     """Applies tiled linear-HDR DoF in place on camera `cam`'s slice at `adr`."""
     if aperture <= 0.0 or max_coc <= 0.0:
       return
     w_arr = self._no_worlds if worlds is None else worlds
-    n_u = (w_arr.shape[0] or self.nworld) if nunit is None else nunit
+    skip_arr = self._no_skip if world_skip is None else world_skip
+    ncam_b = -cam if cam < 0 else 1
+    n_u = (w_arr.shape[0] or (self.nworld // ncam_b)) if nunit is None else nunit
     use_lens = 1 if (lens is not None and intrinsics is not None) else 0
     lens_arr = self._no_lens if lens is None else lens
     intr_arr = self._no_intrinsics if intrinsics is None else intrinsics
-    ncam_b = -cam if cam < 0 else 1
     pix_dim = (n_u * ncam_b, self.height, self.width)
     wp.launch(
       _coc_pixel_flat,
@@ -587,6 +620,7 @@ class TiledDoF:
       inputs=[
         depth,
         w_arr,
+        skip_arr,
         adr,
         self.width,
         self.height,
@@ -602,7 +636,7 @@ class TiledDoF:
       outputs=[self._coc],
       device=self.device,
     )
-    self._reduce_and_dilate(max_coc, w_arr, n_u, ncam=ncam_b)
+    self._reduce_and_dilate(max_coc, w_arr, skip_arr, n_u, ncam=ncam_b)
     wp.launch(
       _gather_bokeh_flat,
       dim=pix_dim,
@@ -613,7 +647,7 @@ class TiledDoF:
     wp.launch(
       _copy_back_flat,
       dim=pix_dim,
-      inputs=[self._scratch, w_arr, lens_arr, cam, adr, self.width],
+      inputs=[self._scratch, w_arr, skip_arr, lens_arr, use_lens, cam, adr, self.width],
       outputs=[hdr],
       device=self.device,
     )

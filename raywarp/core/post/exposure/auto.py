@@ -197,8 +197,8 @@ def meter(
     unit = row_id
     c_id = cam
   w = source.unit_world(src, unit)
-  if w < 0 or (src.lens[c_id].wants & wp.static(WANT_RGB)) == 0:
-    return  # a hole of the active list or non-RGB camera (uniform across the block)
+  if w < 0 or source.is_skipped(src, w) or (src.lens[c_id].wants & wp.static(WANT_RGB)) == 0:
+    return  # a hole/skipped world or non-RGB camera (uniform across the block)
   if locked(m, valid, w, c_id):
     return  # locked view already metered (uniform across the block)
   bins = wp.tile_zeros(shape=wp.static(BINS), dtype=wp.int32, storage="shared")
@@ -328,12 +328,13 @@ def _solve(
   src: Source,
   m: Metering,
   ncam: int,
-  params_dirty: int,
+  params_gen_cur: int,
   # Data in / out:
   histogram: wp.array2d[wp.int32],
   ev: wp.array2d[float],
   metered_ev: wp.array2d[float],
   valid: wp.array2d[wp.int32],
+  params_gen: wp.array2d[wp.int32],
   # Out:
   scale: wp.array2d[float],
   view: wp.array1d[float],
@@ -343,17 +344,19 @@ def _solve(
   `Environment.view_exposure`)."""
   unit, cam = wp.tid()
   w = source.unit_world(src, unit)
-  if w < 0:
-    return  # a hole of the active list
+  if w < 0 or source.is_skipped(src, w):
+    return  # a hole of the active list or a skipped world
   if (src.lens[cam].wants & wp.static(WANT_RGB)) == 0:
     scale[w, cam] = 1.0
     view[cam * ev.shape[0] + w] = 0.0
+    params_gen[w, cam] = params_gen_cur
     return
+  is_dirty = params_gen[w, cam] != params_gen_cur
   # Fast-path for locked views: `meter` skipped this row so the histogram is already zero; skip
-  # the 256-bin clearing loop (and `wp.pow` when metering parameters have not changed).
+  # the 256-bin clearing loop (and `wp.pow` when metering params are unchanged for `(w, cam)`).
   if locked(m, valid, w, cam):
     manual = wp.max(exposure_at(src.exposure, w), 1.0e-12)
-    if params_dirty == 0:
+    if not is_dirty:
       scale[w, cam] = view[cam * ev.shape[0] + w] / manual
       return
     base_ev = metered_ev[w, cam] - m.key
@@ -364,6 +367,7 @@ def _solve(
     v_scale = wp.pow(2.0, -out)
     scale[w, cam] = v_scale / manual
     view[cam * ev.shape[0] + w] = v_scale
+    params_gen[w, cam] = params_gen_cur
     return
   row = w * ncam + cam
   # The world's exposure (the colors' manual exposure without the camera's compensation): read
@@ -387,7 +391,7 @@ def _solve(
     valid[w, cam] = 1
   elif m.adaptation == wp.static(ADAPTATION["locked"]):
     valid[w, cam] = 2
-    if params_dirty != 0:
+    if is_dirty:
       target = wp.clamp(-wp.log2(manual) - m.compensation, m.min_ev, m.max_ev)
   else:
     valid[w, cam] = 1
@@ -399,6 +403,7 @@ def _solve(
   v_scale = wp.pow(2.0, -out)
   scale[w, cam] = v_scale / manual
   view[cam * ev.shape[0] + w] = v_scale
+  params_gen[w, cam] = params_gen_cur
   for b in range(wp.static(BINS)):
     histogram[row, b] = 0
 
@@ -460,6 +465,7 @@ class AutoExposure:
     self.ev: wp.array[float, [int, int]] = wp.zeros((nworld, ncam), dtype=float, device=device)
     self.metered_ev: wp.array[float, [int, int]] = wp.zeros((nworld, ncam), dtype=float, device=device)
     self.valid: wp.array[wp.int32, [int, int]] = wp.zeros((nworld, ncam), dtype=wp.int32, device=device)
+    self.params_gen: wp.array[wp.int32, [int, int]] = wp.full((nworld, ncam), -1, dtype=wp.int32, device=device)
     self.scale: wp.array[float, [int, int]] = wp.ones((nworld, ncam), dtype=float, device=device)
     # Camera-major metered exposure scale 2^-EV per (cam, world) (`cam * nworld + w`; camera 0
     # occupies `[0:nworld]`, so single-world readers of `EnvironmentArrays.view_exposure[worldid]`
@@ -467,11 +473,13 @@ class AutoExposure:
     self.view: wp.array[float, [int]] = wp.zeros(nworld * ncam, dtype=float, device=device)
     self.metering = Metering()
     self.generation: int = 0
-    self._params_dirty: bool = True
+    self._params_gen: int = 0
     self._configured: bool = False
 
   def configure(self, settings: Exposure) -> None:
-    """Takes the runtime settings (invalidates locked metering when `exposure.metering` changes)."""
+    """Takes the runtime settings (invalidates locked metering when `exposure.metering` or
+    `exposure.key` changes so highlight protection is exact; bumps per-view `params_gen` so
+    inactive/skipped worlds always pick up compensation/min_ev/max_ev changes)."""
     new_m = metering(settings)
     if (
       new_m.key != self.metering.key
@@ -481,8 +489,8 @@ class AutoExposure:
       or new_m.adaptation != self.metering.adaptation
       or new_m.mode != self.metering.mode
     ):
-      self._params_dirty = True
-    if self._configured and new_m.mode != self.metering.mode:
+      self._params_gen += 1
+    if self._configured and (new_m.mode != self.metering.mode or new_m.key != self.metering.key):
       self.valid.zero_()
       self.view.zero_()
       self.generation += 1
@@ -522,17 +530,25 @@ class AutoExposure:
     wp.launch(
       _solve,
       dim=(nunit, self.ncam),
-      inputs=[src, self.metering, self.ncam, int(self._params_dirty), self.histogram, self.ev, self.metered_ev, self.valid],
+      inputs=[
+        src,
+        self.metering,
+        self.ncam,
+        self._params_gen,
+        self.histogram,
+        self.ev,
+        self.metered_ev,
+        self.valid,
+        self.params_gen,
+      ],
       outputs=[self.scale, self.view],
       device=self.device,
     )
-    if self._params_dirty and not (self.device.is_cuda and wp.get_stream(self.device).is_capturing):
-      self._params_dirty = False
 
   def reset(self, worlds: wp.array[bool, [int]] | None) -> None:
     """The masked worlds' cameras (None: all) take their next metering without adaptation."""
     self.generation += 1
-    self._params_dirty = True
+    self._params_gen += 1
     if worlds is None:
       self.valid.zero_()
       self.view.zero_()

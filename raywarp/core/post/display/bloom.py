@@ -75,10 +75,28 @@ def _karis_weight(
   return 1.0 / (1.0 + wp.max(color.luminance(c), 0.0))
 
 
+@wp.func(inline=True)
+def _pack_bloom(c: wp.vec3) -> wp.vec4h:
+  """Packs non-negative HDR bloom color into 64-bit aligned FP16 `vec4h` (clamped to FP16 max)."""
+  lim = wp.static(65000.0)
+  return wp.vec4h(
+    wp.float16(wp.clamp(c[0], 0.0, lim)),
+    wp.float16(wp.clamp(c[1], 0.0, lim)),
+    wp.float16(wp.clamp(c[2], 0.0, lim)),
+    wp.float16(0.0),
+  )
+
+
+@wp.func(inline=True)
+def _unpack_bloom(v: wp.vec4h) -> wp.vec3:
+  """Unpacks 64-bit aligned FP16 `vec4h` bloom texel to FP32 `vec3`."""
+  return wp.vec3(float(v[0]), float(v[1]), float(v[2]))
+
+
 @wp.func
 def sample_bilinear(
   # In:
-  src: wp.array3d[wp.vec3],
+  src: wp.array3d[wp.vec4h],
   world: int,
   u: float,
   v: float,
@@ -94,10 +112,10 @@ def sample_bilinear(
   y1 = wp.min(y0 + 1, h - 1)
   tx = fx - float(x0)
   ty = fy - float(y0)
-  c00 = src[world, y0, x0]
-  c10 = src[world, y0, x1]
-  c01 = src[world, y1, x0]
-  c11 = src[world, y1, x1]
+  c00 = _unpack_bloom(src[world, y0, x0])
+  c10 = _unpack_bloom(src[world, y0, x1])
+  c01 = _unpack_bloom(src[world, y1, x0])
+  c11 = _unpack_bloom(src[world, y1, x1])
   top = c00 + (c10 - c00) * tx
   bot = c01 + (c11 - c01) * tx
   return top + (bot - top) * ty
@@ -135,7 +153,7 @@ def _sample_bilinear_flat(
 @wp.func
 def _tent3x3(
   # In:
-  src: wp.array3d[wp.vec3],
+  src: wp.array3d[wp.vec4h],
   world: int,
   u: float,
   v: float,
@@ -145,8 +163,8 @@ def _tent3x3(
   """Energy-normalized 3x3 tent filter `[1, 2, 1; 2, 4, 2; 1, 2, 1] / 16` around `(u, v)`.
 
   When `step_x == step_y == 1.0` (every downsample pass and default upsample), evaluates the exact
-  separable 4x4 direct integer-texel footprint (16 loads vs 36 bilinear loads = 2.25x less memory
-  traffic, bit-exact symmetry and energy conservation).
+  separable 4x4 direct integer-texel footprint (16 aligned 64-bit loads vs 36 bilinear loads =
+  2.25x less memory traffic, bit-exact symmetry and energy conservation).
   """
   if wp.abs(step_x - 1.0) < 1.0e-5 and wp.abs(step_y - 1.0) < 1.0e-5:
     sh = src.shape[1]
@@ -173,10 +191,30 @@ def _tent3x3(
     wy1 = 0.5 - 0.25 * ty
     wy2 = 0.25 + 0.25 * ty
     wy3 = 0.25 * ty
-    r0 = src[world, ym1, xm1] * wx0 + src[world, ym1, x0c] * wx1 + src[world, ym1, xp1] * wx2 + src[world, ym1, xp2] * wx3
-    r1 = src[world, y0c, xm1] * wx0 + src[world, y0c, x0c] * wx1 + src[world, y0c, xp1] * wx2 + src[world, y0c, xp2] * wx3
-    r2 = src[world, yp1, xm1] * wx0 + src[world, yp1, x0c] * wx1 + src[world, yp1, xp1] * wx2 + src[world, yp1, xp2] * wx3
-    r3 = src[world, yp2, xm1] * wx0 + src[world, yp2, x0c] * wx1 + src[world, yp2, xp1] * wx2 + src[world, yp2, xp2] * wx3
+    r0 = (
+      _unpack_bloom(src[world, ym1, xm1]) * wx0
+      + _unpack_bloom(src[world, ym1, x0c]) * wx1
+      + _unpack_bloom(src[world, ym1, xp1]) * wx2
+      + _unpack_bloom(src[world, ym1, xp2]) * wx3
+    )
+    r1 = (
+      _unpack_bloom(src[world, y0c, xm1]) * wx0
+      + _unpack_bloom(src[world, y0c, x0c]) * wx1
+      + _unpack_bloom(src[world, y0c, xp1]) * wx2
+      + _unpack_bloom(src[world, y0c, xp2]) * wx3
+    )
+    r2 = (
+      _unpack_bloom(src[world, yp1, xm1]) * wx0
+      + _unpack_bloom(src[world, yp1, x0c]) * wx1
+      + _unpack_bloom(src[world, yp1, xp1]) * wx2
+      + _unpack_bloom(src[world, yp1, xp2]) * wx3
+    )
+    r3 = (
+      _unpack_bloom(src[world, yp2, xm1]) * wx0
+      + _unpack_bloom(src[world, yp2, x0c]) * wx1
+      + _unpack_bloom(src[world, yp2, xp1]) * wx2
+      + _unpack_bloom(src[world, yp2, xp2]) * wx3
+    )
     return r0 * wy0 + r1 * wy1 + r2 * wy2 + r3 * wy3
   a = sample_bilinear(src, world, u - step_x, v - step_y)
   b = sample_bilinear(src, world, u, v - step_y)
@@ -221,7 +259,7 @@ def _extract_flat(
   karis: int,
   first_row: int,
   # Out:
-  dst: wp.array3d[wp.vec3],
+  dst: wp.array3d[wp.vec4h],
 ) -> None:
   """Half-resolution soft-knee extract from flat 2D linear HDR `(nworld, stride)` at `adr`."""
   world, ry, x = wp.tid()
@@ -236,7 +274,7 @@ def _extract_flat(
   c1 = soft_threshold(_sample_bilinear_flat(src, world, adr, src_w, src_h, u + dx, v - dy), threshold, knee)
   c2 = soft_threshold(_sample_bilinear_flat(src, world, adr, src_w, src_h, u - dx, v + dy), threshold, knee)
   c3 = soft_threshold(_sample_bilinear_flat(src, world, adr, src_w, src_h, u + dx, v + dy), threshold, knee)
-  dst[world, y, x] = _combine_quad(c0, c1, c2, c3, karis)
+  dst[world, y, x] = _pack_bloom(_combine_quad(c0, c1, c2, c3, karis))
 
 
 @wp.kernel
@@ -252,7 +290,7 @@ def extract_source(
   karis: int,
   first_row: int,
   # Out:
-  dst: wp.array3d[wp.vec3],
+  dst: wp.array3d[wp.vec4h],
 ) -> None:
   """Half-resolution soft-knee extract from an exposed `Source` (`HDR`, `HDR16`, `HDR_SQRT16`,
   `HDR_TAA_SQRT16`), honoring `Source.worlds` and `WANT_RGB`. Pass `cam = -ncam` to batch `ncam`
@@ -267,7 +305,7 @@ def extract_source(
     unit = uc
     c = cam
   world = exposure_source.unit_world(src, unit)
-  if world < 0 or (src.lens[c].wants & wp.static(WANT_RGB)) == 0:
+  if world < 0 or exposure_source.is_skipped(src, world) or (src.lens[c].wants & wp.static(WANT_RGB)) == 0:
     return
   row = world * (-cam) + c if cam < 0 else world
   s = scale[world, c]
@@ -292,19 +330,20 @@ def extract_source(
     c1 = soft_threshold(exposure_source.sample(src, world, c, src_w, src_h, wp.vec2(u + dx, v - dy)) * s, threshold, knee)
     c2 = soft_threshold(exposure_source.sample(src, world, c, src_w, src_h, wp.vec2(u - dx, v + dy)) * s, threshold, knee)
     c3 = soft_threshold(exposure_source.sample(src, world, c, src_w, src_h, wp.vec2(u + dx, v + dy)) * s, threshold, knee)
-  dst[row, y, x] = _combine_quad(c0, c1, c2, c3, karis)
+  dst[row, y, x] = _pack_bloom(_combine_quad(c0, c1, c2, c3, karis))
 
 
 @wp.kernel
 def _downsample(
   # In:
-  src: wp.array3d[wp.vec3],
+  src: wp.array3d[wp.vec4h],
   worlds: wp.array1d[int],
+  world_skip: wp.array1d[bool],
   lens: wp.array1d[Lens],
   cam: int,
   first_row: int,
   # Out:
-  dst: wp.array3d[wp.vec3],
+  dst: wp.array3d[wp.vec4h],
 ) -> None:
   """3x3 tent downsample from `src` to half-resolution `dst`. Pass `cam <= -2` to batch `-cam`
   uniform-resolution cameras over `(nunit * ncam, rows, cols)` (`cam == -1`: single-cam)."""
@@ -315,32 +354,41 @@ def _downsample(
     unit = uc // ncam
     c = uc - unit * ncam
     world = _unit_world(worlds, unit)
-    if world < 0 or (lens[c].wants & wp.static(WANT_RGB)) == 0:
+    if (
+      world < 0
+      or (world_skip.shape[0] > 0 and world_skip[world % world_skip.shape[0]])
+      or (lens[c].wants & wp.static(WANT_RGB)) == 0
+    ):
       return
     row = world * ncam + c
   else:
     world = _unit_world(worlds, uc)
-    if world < 0 or (cam >= 0 and (lens[cam].wants & wp.static(WANT_RGB)) == 0):
+    if (
+      world < 0
+      or (world_skip.shape[0] > 0 and world_skip[world % world_skip.shape[0]])
+      or (cam >= 0 and (lens[cam].wants & wp.static(WANT_RGB)) == 0)
+    ):
       return
     row = world
   sx = float(src.shape[2]) / float(dst.shape[2])
   sy = float(src.shape[1]) / float(dst.shape[1])
   u = (float(x) + 0.5) * sx
   v = (float(y) + 0.5) * sy
-  dst[row, y, x] = _tent3x3(src, row, u, v, 1.0, 1.0)
+  dst[row, y, x] = _pack_bloom(_tent3x3(src, row, u, v, 1.0, 1.0))
 
 
 @wp.kernel
 def _upsample_add(
   # In:
-  low: wp.array3d[wp.vec3],
+  low: wp.array3d[wp.vec4h],
   worlds: wp.array1d[int],
+  world_skip: wp.array1d[bool],
   lens: wp.array1d[Lens],
   cam: int,
   radius: float,
   first_row: int,
   # Out:
-  high: wp.array3d[wp.vec3],
+  high: wp.array3d[wp.vec4h],
 ) -> None:
   """Progressive 3x3 tent upsample of `low`, added into `high` (`cam <= -2` batches `-cam` cams)."""
   uc, ry, x = wp.tid()
@@ -350,17 +398,25 @@ def _upsample_add(
     unit = uc // ncam
     c = uc - unit * ncam
     world = _unit_world(worlds, unit)
-    if world < 0 or (lens[c].wants & wp.static(WANT_RGB)) == 0:
+    if (
+      world < 0
+      or (world_skip.shape[0] > 0 and world_skip[world % world_skip.shape[0]])
+      or (lens[c].wants & wp.static(WANT_RGB)) == 0
+    ):
       return
     row = world * ncam + c
   else:
     world = _unit_world(worlds, uc)
-    if world < 0 or (cam >= 0 and (lens[cam].wants & wp.static(WANT_RGB)) == 0):
+    if (
+      world < 0
+      or (world_skip.shape[0] > 0 and world_skip[world % world_skip.shape[0]])
+      or (cam >= 0 and (lens[cam].wants & wp.static(WANT_RGB)) == 0)
+    ):
       return
     row = world
   u = (float(x) + 0.5) * float(low.shape[2]) / float(high.shape[2])
   v = (float(y) + 0.5) * float(low.shape[1]) / float(high.shape[1])
-  high[row, y, x] = high[row, y, x] + _tent3x3(low, row, u, v, radius, radius)
+  high[row, y, x] = _pack_bloom(_unpack_bloom(high[row, y, x]) + _tent3x3(low, row, u, v, radius, radius))
 
 
 PYRAMID_KERNELS: Final[tuple[wp.Kernel, ...]] = (_downsample, _upsample_add)
@@ -369,7 +425,7 @@ PYRAMID_KERNELS: Final[tuple[wp.Kernel, ...]] = (_downsample, _upsample_add)
 @wp.kernel
 def _composite_flat(
   # In:
-  mip0: wp.array3d[wp.vec3],
+  mip0: wp.array3d[wp.vec4h],
   adr: int,
   width: int,
   height: int,
@@ -430,10 +486,11 @@ class Bloom:
     self.width = width
     self.height = height
     self.sizes = mip_sizes(width, height, max_levels)
-    self.mips: list[wp.array[wp.vec3, [int, int, int]]] = [
-      wp.zeros((nworld, h, w), dtype=wp.vec3, device=self.device) for w, h in self.sizes
+    self.mips: list[wp.array[wp.vec4h, [int, int, int]]] = [
+      wp.zeros((nworld, h, w), dtype=wp.vec4h, device=self.device) for w, h in self.sizes
     ]
     self._no_worlds: wp.array[int, [int]] = wp.zeros(0, dtype=int, device=self.device)
+    self._no_skip: wp.array[bool, [int]] = wp.zeros(1, dtype=bool, device=self.device)
     self._no_lens: wp.array[Lens, [int]] = wp.zeros(1, dtype=Lens, device=self.device)
 
   @property
@@ -473,16 +530,23 @@ class Bloom:
     nunit: int,
     lens: wp.array[Lens, [int]] | None = None,
     cam: int = -1,
+    world_skip: wp.array[bool, [int]] | None = None,
   ) -> None:
     """Downsample mip 0 -> mip L-1, then progressively upsample-add back to mip 0."""
     lens_arr = self._no_lens if lens is None else lens
+    skip_arr = self._no_skip if world_skip is None else world_skip
     for k in range(self.levels - 1):
       src, dst = self.mips[k], self.mips[k + 1]
-      self._launch_rows(_downsample, nunit, dst.shape[1], dst.shape[2], [src, worlds, lens_arr, cam], [dst])
+      self._launch_rows(_downsample, nunit, dst.shape[1], dst.shape[2], [src, worlds, skip_arr, lens_arr, cam], [dst])
     for k in range(self.levels - 2, -1, -1):
       low, high = self.mips[k + 1], self.mips[k]
       self._launch_rows(
-        _upsample_add, nunit, high.shape[1], high.shape[2], [low, worlds, lens_arr, cam, float(radius)], [high]
+        _upsample_add,
+        nunit,
+        high.shape[1],
+        high.shape[2],
+        [low, worlds, skip_arr, lens_arr, cam, float(radius)],
+        [high],
       )
 
   def extract_source(  # noqa: PLR0913  # the frame's source inputs
@@ -496,7 +560,7 @@ class Bloom:
     knee: float = 0.5,
     radius: float = 1.0,
     karis: bool = True,
-  ) -> wp.array[wp.vec3, [int, int, int]]:
+  ) -> wp.array[wp.vec4h, [int, int, int]]:
     """Extracts exposed linear HDR from `src` for camera `cam` (or `-ncam` uniform-resolution
     cameras when `self.nworld == nworld * ncam`) into `self.mips[0]` and runs the pyramid."""
     mip0 = self.mips[0]
@@ -509,7 +573,7 @@ class Bloom:
       [src, scale, cam, self.width, self.height, float(threshold), float(knee), int(karis)],
       [mip0],
     )
-    self._run_pyramid(radius, src.worlds, n_rows, src.lens, cam)
+    self._run_pyramid(radius, src.worlds, n_rows, src.lens, cam, world_skip=src.world_skip)
     return mip0
 
   def apply(

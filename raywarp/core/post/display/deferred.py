@@ -34,10 +34,12 @@ from raywarp.core.kernels.abi.toggles import out_on
 from raywarp.core.kernels.display import write_display
 from raywarp.core.pipeline.platform.device import launch_bands
 from raywarp.core.post.aa import taa as taa_lib
+from raywarp.core.post.aa import tsr as tsr_lib
 from raywarp.core.post.display import bloom as bloom_lib
 from raywarp.core.post.display import dof as dof_lib
 from raywarp.core.post.display import lens
 from raywarp.core.post.display import sss as sss_lib
+from raywarp.core.post.display.helpers import read_hdr as _read_hdr
 from raywarp.core.post.exposure import auto as exposure_lib
 from raywarp.core.post.exposure import source as exposure_source
 from raywarp.core.post.exposure.source import Source
@@ -155,7 +157,7 @@ def deferred_display(
   env: EnvironmentArrays,
   scale: wp.array2d[float],
   intrinsics: wp.array2d[wp.vec4],
-  bloom_mip: wp.array3d[wp.vec3],
+  bloom_mip: wp.array3d[wp.vec4h],
   bloom_scale: float,
   lut_table: wp.array2d[wp.vec3],
   lut_indices: wp.array1d[int],
@@ -182,7 +184,7 @@ def deferred_display(
     c_id = cam
   i = first + j
   world = exposure_source.unit_world(src, unit)
-  if world < 0 or (src.lens[c_id].wants & wp.static(WANT_RGB)) == 0:
+  if world < 0 or skipped(out, world) or (src.lens[c_id].wants & wp.static(WANT_RGB)) == 0:
     return
   y = i // width
   x = i - y * width
@@ -212,7 +214,7 @@ def _make_display_ao():
     intrinsics: wp.array2d[wp.vec4],
     proxies: contact.Proxies,
     strength: float,
-    bloom_mip: wp.array3d[wp.vec3],
+    bloom_mip: wp.array3d[wp.vec4h],
     bloom_scale: float,
     lut_table: wp.array2d[wp.vec3],
     lut_indices: wp.array1d[int],
@@ -238,12 +240,14 @@ def _make_display_ao():
       c_id = cam
     i = first + j
     world = exposure_source.unit_world(src, unit)
-    if world < 0 or (src.lens[c_id].wants & wp.static(WANT_RGB)) == 0:
+    if world < 0 or skipped(out, world) or (src.lens[c_id].wants & wp.static(WANT_RGB)) == 0:
       return
     y = i // width
     x = i - y * width
     c = _exposed(src, env, scale, intrinsics, world, c_id, x, y, i, width, height)
-    c = contact.apply(c, out, proxies, src.lens[c_id], world, c_id, src.lens[c_id].adr, x, y, width, height, strength)
+    c = contact.apply(
+      c, out, proxies, src.lens[c_id], world, c_id, src.lens[c_id].adr, x, y, width, height, strength, wp.vec2(0.0, 0.0)
+    )
     if bloom_scale > 0.0:
       u = (float(x) + 0.5) * float(bloom_mip.shape[2]) / float(width)
       v = (float(y) + 0.5) * float(bloom_mip.shape[1]) / float(height)
@@ -278,7 +282,7 @@ def deferred_taa_display(
   # Out / In-Out:
   out: OutputArrays,
   exposed_out: wp.array2d[wp.vec3],
-  history: wp.array3d[wp.vec3h],
+  history: wp.array3d[wp.vec4h],
   hist_len: wp.array3d[wp.uint8],
 ):
   """Single-kernel fused TAA resolve -> exposure gain -> grading -> tone-map -> LUT -> sRGB
@@ -301,7 +305,20 @@ def deferred_taa_display(
   disp_exp = manual_exp * a_scale
   exp_s = wp.max(manual_exp * wp.where(a_scale > 0.0, a_scale, 1.0), 1.0e-12)
   c = taa_lib.resolve_pixel(
-    out, tmp, src.lens[c_id], world, c_id, src.lens[c_id].adr, i, width, height, exp_s, disp_exp, history, hist_len
+    out,
+    tmp,
+    src.lens[c_id],
+    world,
+    c_id,
+    src.lens[c_id].adr,
+    i,
+    width,
+    height,
+    exp_s,
+    disp_exp,
+    wp.vec3(1.0),
+    history,
+    hist_len,
   )
   _write(src, env, lut_table, lut_indices, lut_params, world, c_id, i, width, height, c, graded, out, exposed_out)
 
@@ -334,7 +351,7 @@ def _make_taa_display_ao():
     # Out / In-Out:
     out: OutputArrays,
     exposed_out: wp.array2d[wp.vec3],
-    history: wp.array3d[wp.vec3h],
+    history: wp.array3d[wp.vec4h],
     hist_len: wp.array3d[wp.uint8],
   ):
     """`deferred_taa_display` with analytic contact AO fused in one pass (pass `cam = -ncam` to
@@ -355,12 +372,17 @@ def _make_taa_display_ao():
     manual_exp = exposure_source.manual_exposure(src, world, c_id)
     disp_exp = manual_exp * a_scale
     exp_s = wp.max(manual_exp * wp.where(a_scale > 0.0, a_scale, 1.0), 1.0e-12)
-    c = taa_lib.resolve_pixel(
-      out, tmp, src.lens[c_id], world, c_id, src.lens[c_id].adr, i, width, height, exp_s, disp_exp, history, hist_len
-    )
     y = i // width
     x = i - y * width
-    c = contact.apply(c, out, proxies, src.lens[c_id], world, c_id, src.lens[c_id].adr, x, y, width, height, strength)
+    c_adr = src.lens[c_id].adr
+    cur_exp = color.sanitize_hdr(_read_hdr(out, world, c_adr + i)) * exp_s
+    # Apply jitter-matched Contact AO PRE-TAA so AO is temporally anti-aliased and never flickers.
+    att = contact.factor(
+      cur_exp, out, proxies, src.lens[c_id], world, c_id, c_adr, x, y, width, height, strength, tmp.jitter[world]
+    )
+    c = taa_lib.resolve_pixel(
+      out, tmp, src.lens[c_id], world, c_id, c_adr, i, width, height, exp_s, disp_exp, att, history, hist_len
+    )
     _write(src, env, lut_table, lut_indices, lut_params, world, c_id, i, width, height, c, graded, out, exposed_out)
 
   return deferred_taa_display_ao
@@ -389,6 +411,31 @@ SOURCE_KINDS: Final = (
 )
 
 
+def can_fuse_taa(
+  settings: RenderSettings,
+  *,
+  has_taa: bool = True,
+  has_history: bool = True,
+  sensor_pixel_on: bool = False,
+  per_world_aberration: bool = False,
+) -> bool:
+  """Single source of truth for whether TAA + Contact AO + display fuses into one kernel launch
+  (shared by `first_frame_kernels` warmup and `Renderer._run_imaging`)."""
+  post_dof = settings.post.dof_aperture > 0.0 and settings.post.dof_mode == "post"
+  need_taa_wb = settings.outputs.hdr is not None or settings.post.sss_strength > 0.0 or post_dof or sensor_pixel_on
+  return (
+    settings.taa_enabled()
+    and not settings.tsr_enabled()
+    and has_taa
+    and has_history
+    and not need_taa_wb
+    and (settings.outputs.rgb is not None or settings.outputs.luminance is not None)
+    and settings.post.bloom_strength <= 0.0
+    and settings.sensor.aberration <= 0.0
+    and not per_world_aberration
+  )
+
+
 def first_frame_kernels(settings: RenderSettings) -> list[wp.Kernel]:
   """The deferred display's kernels under `settings` (`warmup`): compiles only what `settings`
   actually executes on frame 1 (empty when `deferred_display()` is off)."""
@@ -398,13 +445,21 @@ def first_frame_kernels(settings: RenderSettings) -> list[wp.Kernel]:
   bloom = settings.post.bloom_strength > 0.0
   sss = settings.post.sss_strength > 0.0
   dof = settings.post.dof_aperture > 0.0 and settings.post.dof_mode == "post"
-  taa_fused = (
-    settings.taa_enabled()
-    and settings.outputs.hdr is None
-    and not (bloom or sss or dof)
-    and settings.sensor.aberration <= 0.0
-  )
-  out: list[wp.Kernel] = [make_taa_display(ao=ao) if taa_fused else make_display(ao=ao)]
+  tsr_on = settings.tsr_enabled()
+  taa_fused = can_fuse_taa(settings, sensor_pixel_on=settings.sensor.color())
+  if taa_fused:
+    out: list[wp.Kernel] = [make_taa_display(ao=ao)]
+  elif settings.taa_enabled() and not tsr_on:
+    out = [taa_lib.make_resolve_ao() if ao else taa_lib.taa_resolve, make_display(ao=False)]
+  elif tsr_on:
+    tsr_ks: list[wp.Kernel] = [tsr_lib.tsr_analysis_lr, tsr_lib.tsr_resolve_hr]
+    if settings.aa.tsr_variant() == "v2":
+      tsr_ks.append(tsr_lib.tsr_predict_v2)
+    if ao:
+      tsr_ks.append(contact.apply_hdr_kernel)
+    out = [*tsr_ks, make_display(ao=False)]
+  else:
+    out = [make_display(ao=ao)]
   if settings.auto_exposure():
     out.extend((exposure_lib.meter, *exposure_lib.STATE_KERNELS))
   gather = [contact.gather_kernel, contact.group_kernel, contact.group_rect_kernel, contact.bin_kernel] if ao else []
@@ -418,12 +473,20 @@ def reachable_kernels() -> list[wp.Kernel]:
   """Every deferred display kernel a run-time setting change reaches, whatever the settings: the
   display with and without contact AO, the exposure meter and state kernels, the soft area
   shadows' filter (`area.apply_kernel`), the contact AO's proxy gather, grouping, rect projection
-  and binning (`contact.gather_kernel`, `group_kernel`, `group_rect_kernel`, `bin_kernel`), the
-  bloom extract and pyramid kernels, and the separable SSS and tiled post-DoF kernels.
+  and binning (`contact.gather_kernel`, `group_kernel`, `group_rect_kernel`, `bin_kernel`,
+  `apply_hdr_kernel`), standalone TAA/TSR kernels, the bloom extract and pyramid kernels, and the
+  separable SSS and tiled post-DoF kernels.
   The prebuilt fill lists them (the warm-up only the settings' own, `first_frame_kernels`)."""
-  displays = [make_display(ao=False), make_display(ao=True), make_taa_display(ao=False), make_taa_display(ao=True)]
+  displays = [
+    make_display(ao=False),
+    make_display(ao=True),
+    make_taa_display(ao=False),
+    make_taa_display(ao=True),
+    taa_lib.make_resolve_ao(),
+    *tsr_lib.TSR_KERNELS,
+  ]
   state = [exposure_lib.meter, *exposure_lib.STATE_KERNELS]
-  ao = (contact.gather_kernel, contact.group_kernel, contact.group_rect_kernel, contact.bin_kernel)
+  ao = (contact.gather_kernel, contact.group_kernel, contact.group_rect_kernel, contact.bin_kernel, contact.apply_hdr_kernel)
   bloom_kernels = (bloom_lib.extract_source, *bloom_lib.PYRAMID_KERNELS)
   extra = [area.apply_kernel, *ao, *bloom_kernels, *sss_lib.FLAT_KERNELS, *dof_lib.FLAT_KERNELS]
   return [*displays, *state, *extra]
@@ -532,10 +595,14 @@ class Imaging:
     seg: wp.array[int, [int, int]] | None = None,
     sss_mask: wp.array[wp.uint8, [int, int]] | None = None,
     pre_display: Callable[[], Source | None] | None = None,
+    pre_display_applied_ao: bool = False,
     fused_taa: tuple[taa_lib.Taa, Temporal] | None = None,
     lut: lut_lib.Lut3DPass | None = None,
     handoff_lut: lut_lib.Lut3DPass | None = None,
     force_graded: bool = False,
+    meter_src: Source | None = None,
+    meter_sizes: list[tuple[int, int]] | None = None,
+    skip_auto: bool = False,
   ) -> DeferredHandoff:
     """The frame's deferred display (see the module doc) into the outputs `out`; `fovy`: the
     cameras' vertical fields of view [deg] (1 or nworld, ncam), `ao`: the contact AO's strength
@@ -549,7 +616,8 @@ class Imaging:
     scale = self.ones
     nunit = src.worlds.shape[0] or self.nworld
     if self.auto is not None:
-      self.auto.run(src, self.sizes, nunit)
+      if not skip_auto:
+        self.auto.run(src if meter_src is None else meter_src, self.sizes if meter_sizes is None else meter_sizes, nunit)
       scale = self.auto.scale
     graded_flag = int(s.grading.enabled or force_graded)
     if lut is not None and lut.enabled and lut.table is not None:
@@ -579,8 +647,15 @@ class Imaging:
       if post_src is not None:
         src = post_src
         kind = post_src.kind
+    if pre_display_applied_ao:
+      ao = None
     cam_intrinsics = intrinsics if intrinsics is not None else (ao[1].intrinsics if ao is not None else self._no_intrinsics)
-    if kind == exposure_source.HDR:
+    need_hdr_fx = s.post.sss_strength > 0.0 or (s.post.dof_aperture > 0.0 and s.post.dof_mode == "post")
+    if need_hdr_fx:
+      if kind != exposure_source.HDR:
+        raise ValueError("linear-HDR post effects (SSS, post DoF) require a float32 linear HDR buffer")
+      if depth is None:
+        raise ValueError("linear-HDR post effects (SSS, post DoF) require a float32 planar depth buffer")
       self._run_hdr_effects(
         src.hdr,
         fovy,
@@ -590,12 +665,13 @@ class Imaging:
         seg=seg,
         sss_mask=sss_mask,
         worlds=src.worlds,
+        world_skip=src.world_skip,
         nunit=nunit,
       )
     ncam = len(self.sizes)
     bloom_active = s.post.bloom_strength > 0.0 and (self._bloom_batched is not None or self._bloom is not None)
-    bloom_batched_mip: wp.array[wp.vec3, [int, int, int]] | None = None
-    bloom_mips: list[wp.array[wp.vec3, [int, int, int]]] = []
+    bloom_batched_mip: wp.array[wp.vec4h, [int, int, int]] | None = None
+    bloom_mips: list[wp.array[wp.vec4h, [int, int, int]]] = []
     if bloom_active:
       if self._bloom_batched is not None and self._uniform_cams:
         bloom_batched_mip = self._bloom_batched.extract_source(
@@ -652,7 +728,7 @@ class Imaging:
           cam: int = cam,
           width: int = width,
           height: int = height,
-          bmip: wp.array[wp.vec3, [int, int, int]] = bmip,
+          bmip: wp.array[wp.vec4h, [int, int, int]] = bmip,
           bscale: float = bscale,
           graded_flag: int = graded_flag,
           lut_table: wp.array[wp.vec3, [int, int]] = lut_table,
@@ -748,6 +824,7 @@ class Imaging:
     seg: wp.array[int, [int, int]] | None,
     sss_mask: wp.array[wp.uint8, [int, int]] | None = None,
     worlds: wp.array[int, [int]] | None = None,
+    world_skip: wp.array[bool, [int]] | None = None,
     nunit: int | None = None,
   ) -> None:
     """Linear-HDR passes before bloom extraction and tone mapping: separable Burley SSS and tiled
@@ -773,6 +850,7 @@ class Imaging:
           width_m=p.sss_width,
           falloff=p.sss_falloff,
           worlds=worlds,
+          world_skip=world_skip,
           nunit=nunit,
         )
       elif self._sss is not None:
@@ -792,6 +870,7 @@ class Imaging:
             width_m=p.sss_width,
             falloff=p.sss_falloff,
             worlds=worlds,
+            world_skip=world_skip,
             nunit=nunit,
           )
           adr += width * height
@@ -809,6 +888,7 @@ class Imaging:
           lens=lens_table,
           intrinsics=intrinsics,
           worlds=worlds,
+          world_skip=world_skip,
           nunit=nunit,
         )
       elif self._dof is not None:
@@ -826,6 +906,7 @@ class Imaging:
             lens=lens_table,
             intrinsics=intrinsics,
             worlds=worlds,
+            world_skip=world_skip,
             nunit=nunit,
           )
           adr += width * height
@@ -839,7 +920,8 @@ def source(
   lens_table: wp.array[Lens, [int]],
   worlds: wp.array[int, [int]],
   placeholders: Placeholders,
-  taa_history: wp.array[wp.vec3h, [int, int, int]] | None = None,
+  world_skip: wp.array[bool, [int]] | None = None,
+  taa_history: wp.array[wp.vec4h, [int, int, int]] | None = None,
   taa_frame: wp.array[int, [int]] | None = None,
 ) -> Source:
   """The `Source` struct of a frame over the output buffers `flat` (`render_outputs.Buffers.flat`;
@@ -850,9 +932,10 @@ def source(
   src.hdr = flat["hdr"] if (flat is not None and kind == exposure_source.HDR) else placeholders.vec3
   half = flat is not None and kind in (exposure_source.HDR16, exposure_source.HDR_SQRT16)
   src.hdr16 = cast("wp.array[wp.vec3h, [int, int]]", flat["hdr"]) if half and flat is not None else placeholders.vec3h
-  src.taa_history = taa_history if taa_history is not None else placeholders.vec3h_3d
+  src.taa_history = taa_history if taa_history is not None else placeholders.vec4h_3d
   src.taa_frame = taa_frame if taa_frame is not None else placeholders.int_1d
   src.exposure, src.lens, src.worlds = exposure, lens_table, worlds
+  src.world_skip = world_skip if world_skip is not None else placeholders.bool_1d
   return src
 
 
@@ -865,8 +948,10 @@ class Placeholders:
     self.vec3: wp.array[wp.vec3, [int, int]] = wp.zeros((1, 1), dtype=wp.vec3, device=device)
     self.vec3h: wp.array[wp.vec3h, [int, int]] = wp.zeros((1, 1), dtype=wp.vec3h, device=device)
     self.vec3h_3d: wp.array[wp.vec3h, [int, int, int]] = wp.zeros((1, 1, 1), dtype=wp.vec3h, device=device)
+    self.vec4h_3d: wp.array[wp.vec4h, [int, int, int]] = wp.zeros((1, 1, 1), dtype=wp.vec4h, device=device)
     self.int_1d: wp.array[int, [int]] = wp.zeros(1, dtype=int, device=device)
-    self.bloom: wp.array[wp.vec3, [int, int, int]] = wp.zeros((1, 1, 1), dtype=wp.vec3, device=device)
+    self.bool_1d: wp.array[bool, [int]] = wp.zeros(1, dtype=bool, device=device)
+    self.bloom: wp.array[wp.vec4h, [int, int, int]] = wp.zeros((1, 1, 1), dtype=wp.vec4h, device=device)
     self.lut_table: wp.array[wp.vec3, [int, int]] = wp.zeros((1, 1), dtype=wp.vec3, device=device)
     self.lut_indices: wp.array[int, [int]] = wp.array([-1], dtype=wp.int32, device=device)
     self.lut_params: wp.array[lut_lib.Lut3DParams, [1]] = wp.zeros(1, dtype=lut_lib.Lut3DParams, device=device)

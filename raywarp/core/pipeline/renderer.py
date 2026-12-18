@@ -19,7 +19,7 @@ import numpy as np
 import warp as wp
 
 from raywarp._base import arguments
-from raywarp._base.types import RenderOrder
+from raywarp._base.types import CameraSlot, RenderOrder
 from raywarp.core.build.kernel_cache import module_hash
 from raywarp.core.build.variants.resolve import RenderCaps, resolve_features
 from raywarp.core.kernels.abi import structs as kernel_structs
@@ -45,6 +45,7 @@ from raywarp.core.pipeline.worlds.tables import Defaults, PerWorldTables, absent
 from raywarp.core.pipeline.worlds.watch import Watch, watched
 from raywarp.core.post import decals as decals_lib
 from raywarp.core.post.aa import taa as taa_lib
+from raywarp.core.post.aa import tsr as tsr_lib
 from raywarp.core.post.denoise import svgf as svgf_lib
 from raywarp.core.post.display import deferred
 from raywarp.core.post.grading import color, transform
@@ -63,6 +64,7 @@ from raywarp.core.trace.software_backend import SoftwareBackend
 from raywarp.scene.model.scene import Scene
 from raywarp.settings import FloatOutput, NormalOutput, Outputs, RenderSettings
 from raywarp.settings.fields import RENDER_ORDERS, exposure_from_ev100
+from raywarp.settings.outputs import internal_sqrt_hdr
 
 if TYPE_CHECKING:
   import concurrent.futures
@@ -227,6 +229,9 @@ class Renderer[S](RendererControls[S]):
     self._imaging: deferred.Imaging | None = None
     self._exposure_locked = False
     self._exposure_locked_gen = -1
+    self._auto_locked = False
+    self._auto_locked_gen = -1
+    self._svgf_displayed = False
     self._in_capture = False
     self._capture_reset_seen = False
     self._reset_id_mask: wp.array[bool, [int]] | None = None
@@ -235,8 +240,14 @@ class Renderer[S](RendererControls[S]):
     self._rtao: rtao_lib.Rtao | None = None
     self._svgf: svgf_lib.SvgfDenoiser | None = None
     self._taa: taa_lib.Taa | None = None
+    self._tsr: tsr_lib.Tsr | None = None
+    self._lr_rig: CameraRig | None = None
+    self._lr_buffers: Buffers | None = None
+    self._lr_sizes_wp: wp.array[wp.vec2i, [int]] | None = None
     self._proxies: contact.ProxySet | None = None
+    self._proxies_sizes: list[tuple[int, int]] | None = None
     self._sensor: sensor_pass.Sensor | None = None
+    self._cut_dist: float = self._compute_cut_dist(scene)
     self._frame_static_poses = False
     self._cached_static_arrays: tuple[int, int, dict[str, AnyDeviceArray]] | None = None
     self._cached_sim_arrays: dict[int, tuple[int, int, dict[str, AnyDeviceArray]]] = {}
@@ -397,6 +408,52 @@ class Renderer[S](RendererControls[S]):
     )
     self._watch = Watch(scene, layout, self._names, watched(scene, layout, binding_slots, self.per_world_fields))
 
+  @staticmethod
+  def _compute_cut_dist(scene: GpuScene) -> float:
+    """Scale-aware single-frame camera translation teleport threshold [m] (host-only, once)."""
+    if len(scene.rendered) == 0:
+      return 5.0
+    pos = np.asarray(scene.init_pose.pos, dtype=np.float64)[scene.rendered]
+    rad = np.asarray(scene.bound_radius, dtype=np.float64)[scene.rendered]
+    valid = np.all(np.isfinite(pos), axis=1) & np.isfinite(rad) & (rad > 0.0) & (rad < 1.0e4)
+    if not np.any(valid):
+      return 5.0
+    p = pos[valid]
+    r = rad[valid]
+    lo = (p - r[:, None]).min(axis=0)
+    hi = (p + r[:, None]).max(axis=0)
+    span = float(np.linalg.norm(hi - lo))
+    return max(2.5, 0.35 * span)
+
+  def _trace_rig(self) -> CameraRig:
+    """Active trace rig: LR rig when `aa.scale < 1.0`, else HR `self._rig`."""
+    return self._lr_rig if self._lr_rig is not None else self._rig
+
+  def _trace_buffers(self) -> Buffers:
+    """Active trace buffers: LR buffers when `aa.scale < 1.0`, else HR `self._buffers`."""
+    return self._lr_buffers if self._lr_buffers is not None else self._buffers
+
+  def _static_cameras_for_frame(self) -> bool:
+    """Whether camera poses and projections cannot change on GPU this frame (safe to skip
+    camera-cut detection and locked auto-exposure launches with zero host syncs)."""
+    return (
+      self._frame_static_poses
+      and all(c.mount is not None for c in self.cameras)
+      and not bool(self.per_world_fields & {"camera.fovy", "camera.pos", "camera.rot"})
+    )
+
+  def set_clip(
+    self,
+    *,
+    znear: float | None = None,
+    zfar: float | None = None,
+    camera: CameraSlot | None = None,
+  ) -> None:
+    """Changes camera clip planes (mirroring to LR TSR rig when active)."""
+    super().set_clip(znear=znear, zfar=zfar, camera=camera)
+    if self._lr_rig is not None:
+      self._lr_rig.set_clip(znear, zfar, camera)
+
   def _live_mounts(self) -> np.ndarray[[int], np.dtype[np.int32]]:
     """(ncam,) the scene camera whose live lens tables (`Binding.cameras`) each rig camera reads:
     a camera that is its scene camera as authored (by name); -1 for free cameras and for specs of
@@ -535,18 +592,29 @@ class Renderer[S](RendererControls[S]):
       self._per_world.defaults.exposure.assign([exposure_from_ev100(new.exposure.render_ev100())])
     self._configure()
     # Changing reflection sampling mode or toggling GI/environment alters radiance discontinuously:
-    # clear surviving TAA/SVGF history and locked auto-exposure so the old mode does not ghost.
-    if new.reflections.mode != old.reflections.mode or new.gi.enabled != old.gi.enabled:
+    # clear surviving temporal history and locked auto-exposure so the old mode does not ghost.
+    if (
+      new.reflections.mode != old.reflections.mode
+      or new.gi.enabled != old.gi.enabled
+      or new.environment.enabled != old.environment.enabled
+    ):
+      if self._history is not None:
+        self._history.reset(None)
       if self._taa is not None:
         self._taa.reset(None)
+      if self._tsr is not None:
+        self._tsr.reset(None)
       if self._svgf is not None:
         self._svgf.reset(None)
+      if self._rtao is not None:
+        self._rtao.reset(None)
     if new.gi.enabled != old.gi.enabled or new.environment.enabled != old.environment.enabled:
       if self._imaging is not None:
         self._imaging.reset(None)
       if self._exposure_locked:
         self._exposure_locked = False
         self._sync_skip_display()
+      self._auto_locked = False
 
   def compile_status(self) -> CompileStatus:
     """What the renderer's kernels are doing: the modules still compiling in the background (the
@@ -634,10 +702,63 @@ class Renderer[S](RendererControls[S]):
       found = self._display[key] = wp.vec3(*linear)
     return found
 
+  def _configure_tsr(self) -> None:
+    """(Re)builds the dual LR trace rig/buffers and `Tsr` pass when `aa.tsr` / `aa.scale < 1.0` is
+    active; drops LR allocations completely (`0` overhead) when TSR is off."""
+    s = self.settings
+    if not s.tsr_enabled():
+      self._tsr = None
+      self._lr_rig = None
+      self._lr_buffers = None
+      self._lr_sizes_wp = None
+      self._caps = dataclasses.replace(self._caps, npix=self._rig.nray)
+      return
+    scale = float(s.aa.scale)
+    if scale < 1.0:
+      if self._rig.rays is not None:
+        raise ValueError("aa.scale < 1.0 is not supported with ray-bundle cameras")
+      lr_sizes = [(max(1, round(w * scale)), max(1, round(h * scale))) for w, h in self._rig.sizes]
+      if self._lr_rig is None or self._lr_rig.sizes != lr_sizes:
+        lr_specs = [dataclasses.replace(sp, resolution=sz) for sp, sz in zip(self.cameras, lr_sizes, strict=True)]
+        lr_rig = CameraRig(self.scene, lr_specs, nworld=self.nworld, width=lr_sizes[0][0], height=lr_sizes[0][1])
+        # Share pose & render-order device buffers so HR `self._rig.pose(...)` drives LR for free.
+        lr_rig.free_pose = self._rig.free_pose
+        lr_rig.pos = self._rig.pos
+        lr_rig.rot = self._rig.rot
+        lr_rig.order = self._rig.order
+        lr_rig.clips = list(self._rig.clips)
+        lr_rig.set_outputs(s.outputs, depth_with_rgb=s.depth_with_rgb(), seg_with_rgb=s.seg_with_rgb())
+        lr_rig._write_lens()  # noqa: SLF001
+        self._lr_rig = lr_rig
+        self._lr_sizes_wp = wp.array([wp.vec2i(w, h) for w, h in lr_sizes], dtype=wp.vec2i, device=self.device)
+        self._lr_buffers = None
+      else:
+        self._lr_rig.set_outputs(s.outputs, depth_with_rgb=s.depth_with_rgb(), seg_with_rgb=s.seg_with_rgb())
+      kinds = self._written_outputs(s)
+      if self._lr_buffers is None or self._lr_buffers.layout != self._buffers.layout or self._lr_buffers.sizes != lr_sizes:
+        self._lr_buffers = Buffers(kinds, nworld=self.nworld, sizes=lr_sizes, device=self.device)
+    else:
+      self._lr_rig = None
+      self._lr_buffers = None
+      self._lr_sizes_wp = None
+    trace_sizes = self._trace_rig().sizes
+    variant = s.aa.tsr_variant()
+    assert variant is not None
+    if (
+      self._tsr is None
+      or self._tsr.variant != variant
+      or self._tsr.lr_sizes != trace_sizes
+      or self._tsr.hr_sizes != self._rig.sizes
+    ):
+      self._tsr = tsr_lib.Tsr(self.device, self.nworld, trace_sizes, self._rig.sizes, variant=variant)
+    self._caps = dataclasses.replace(self._caps, npix=self._trace_rig().nray)
+
   def _configure(self) -> None:
     """Resolves Features and Params from the settings (`resolve_features`, host only) and
     reconfigures the backend, the history and the shadow transmittance."""
     self._changed()
+    self._auto_locked = False
+    self._configure_tsr()
     self._tables.light_pack.invalidate()
     dev = device_caps(self.device)
     if self._casters is None:
@@ -672,9 +793,6 @@ class Renderer[S](RendererControls[S]):
     self._configure_lut()
     self._configure_sensor()
     self._configure_imaging()
-    if self._exposure_locked and not self._inline_locked_auto_eligible():
-      self._exposure_locked = False
-    self._sync_skip_display()
     self._configure_area()
     self._configure_rtao()
     self._configure_svgf()
@@ -689,6 +807,12 @@ class Renderer[S](RendererControls[S]):
       focus_distance=post.dof_focus_distance,
       rolling_shutter=sensor.rolling_shutter if sensor.ray_rolling_shutter else 0.0,
     )
+    if self._lr_rig is not None:
+      self._lr_rig.set_lens_optics(
+        aperture_radius=post.dof_aperture if post.dof_mode == "ray" else 0.0,
+        focus_distance=post.dof_focus_distance,
+        rolling_shutter=sensor.rolling_shutter if sensor.ray_rolling_shutter else 0.0,
+      )
     optics = self._per_world.optics
     if optics is None:
       if self._transmit_mode != self.settings.shadows.translucent:
@@ -698,6 +822,9 @@ class Renderer[S](RendererControls[S]):
       # Per-world optics (`worlds/optics.py`): written every frame, `shadows.translucent` applied.
       self._tables.shadow_transmit, self._tables.optics, self._tables.twosided = optics.shadow, optics.optics, optics.twosided
     self._configure_history()
+    if self._exposure_locked and not self._inline_locked_auto_eligible():
+      self._exposure_locked = False
+    self._sync_skip_display()
     self._backend.configure(self.context())
 
   def _report_material_limits(self) -> None:
@@ -766,7 +893,7 @@ class Renderer[S](RendererControls[S]):
     need_exposed = self._sensor is not None and self._sensor.pixel_color_on
     self._imaging.configure(self.settings, need_exposed=need_exposed)
     cur_auto = self._imaging.auto
-    if self._exposure_locked and cur_auto is not None and prev_locked_params is not None:
+    if (self._exposure_locked or self._auto_locked) and cur_auto is not None and prev_locked_params is not None:
       cur_locked_params = (
         cur_auto.metering.mode,
         cur_auto.metering.key,
@@ -776,10 +903,15 @@ class Renderer[S](RendererControls[S]):
       )
       if cur_locked_params != prev_locked_params:
         self._exposure_locked = False
+        self._auto_locked = False
     if self.settings.contact_ao() <= 0.0:
       self._proxies = None
-    elif self._proxies is None:
-      self._proxies = contact.ProxySet(self.scene, self.layout, self.nworld, list(self._rig.sizes))
+      self._proxies_sizes = None
+    else:
+      ao_sizes = list(self._trace_rig().sizes)
+      if self._proxies is None or self._proxies_sizes != ao_sizes:
+        self._proxies = contact.ProxySet(self.scene, self.layout, self.nworld, ao_sizes)
+        self._proxies_sizes = ao_sizes
 
   def _configure_lut(self) -> None:
     """Syncs `settings.grading.lut`, `lut_strength`, and `lut_input_space` into the persistent
@@ -890,6 +1022,8 @@ class Renderer[S](RendererControls[S]):
     if changed:
       if self._exposure_locked and not self._inline_locked_auto_eligible():
         self._exposure_locked = False
+      if self._auto_locked and not self._auto_skip_eligible():
+        self._auto_locked = False
       self._sync_skip_display()
       self._changed()
 
@@ -898,15 +1032,19 @@ class Renderer[S](RendererControls[S]):
     (`core/shade/shadows/area.py`; nothing otherwise)."""
     if not self.settings.area_rays():
       self._area = None
-    elif self._area is None:
-      self._area = area_shadows.AreaShadows(self.device, self.nworld, self._rig.sizes, self._rig.adr)
+      return
+    rig = self._trace_rig()
+    if self._area is None or [sz for _, sz in self._area.cameras] != rig.sizes:
+      self._area = area_shadows.AreaShadows(self.device, self.nworld, rig.sizes, rig.adr)
 
   def _configure_rtao(self) -> None:
     """(Re)builds the 1-spp RTAO pass while `lighting.rtao` is enabled."""
     if not self.settings.rtao_enabled():
       self._rtao = None
-    elif self._rtao is None:
-      self._rtao = rtao_lib.Rtao(self.device, self.nworld, self._rig.sizes, self._rig.adr)
+      return
+    rig = self._trace_rig()
+    if self._rtao is None or [sz for _, sz in self._rtao.cameras] != rig.sizes:
+      self._rtao = rtao_lib.Rtao(self.device, self.nworld, rig.sizes, rig.adr)
 
   def _configure_svgf(self) -> None:
     """(Re)builds the batched SVGF denoiser while `post.denoiser == 'svgf'`."""
@@ -914,14 +1052,15 @@ class Renderer[S](RendererControls[S]):
       self._svgf = None
       return
     rtao = self.settings.rtao_enabled()
-    if self._svgf is None:
-      self._svgf = svgf_lib.SvgfDenoiser(self.device, self.nworld, self._rig.sizes, self._rig.adr, rtao=rtao)
+    rig = self._trace_rig()
+    if self._svgf is None or [sz for _, sz in self._svgf.cameras] != rig.sizes:
+      self._svgf = svgf_lib.SvgfDenoiser(self.device, self.nworld, rig.sizes, rig.adr, rtao=rtao)
     else:
       self._svgf.ensure_ao(rtao)
 
   def _configure_taa(self) -> None:
-    """(Re)builds the 1-spp TAA pass while `aa.mode == 'taa'`."""
-    if not self.settings.taa_enabled():
+    """(Re)builds the 1-spp TAA pass while `aa.mode == 'taa'` and TSR is off."""
+    if not self.settings.taa_enabled() or self.settings.tsr_enabled():
       self._taa = None
     elif self._taa is None:
       self._taa = taa_lib.Taa(self.device, self.nworld, self._rig.sizes, self._rig.adr)
@@ -958,11 +1097,13 @@ class Renderer[S](RendererControls[S]):
       self._history = None
       return
     # One image size for every camera with history (`resolve._temporal`); a kept history has it.
-    size, motion, h = self._rig.sizes[0], self._buffers.motion, self._history
-    status = self._buffers.layout.has("flow_status")
+    rig, bufs = self._trace_rig(), self._trace_buffers()
+    size, motion, h = rig.sizes[0], bufs.motion, self._history
+    status = bufs.layout.has("flow_status")
     svgf = self.settings.svgf_enabled()
     rtao = self.settings.rtao_enabled()
-    if h is not None and h.adopt(f, motion, status=status, resolution=size, svgf=svgf, rtao=rtao):
+    tsr = self.settings.tsr_enabled()
+    if h is not None and h.adopt(f, motion, status=status, resolution=size, svgf=svgf, rtao=rtao, tsr=tsr):
       return
     self._history = history_lib.History(
       f,
@@ -974,6 +1115,7 @@ class Renderer[S](RendererControls[S]):
       device=self.device,
       svgf=svgf,
       rtao=rtao,
+      tsr=tsr,
     )
 
   def reset_history(self, worlds: wp.array[bool, [int]] | None = None) -> None:
@@ -1084,8 +1226,23 @@ class Renderer[S](RendererControls[S]):
     if worlds is None:
       mask = None
     elif isinstance(worlds, wp.array):
+      if worlds.dtype in (wp.int32, wp.int64) and worlds.ndim == 1 and worlds.size == 0:
+        if wp.get_device(worlds.device) != self.device:
+          raise ValueError(f"reset_worlds(worlds): array must be on {self.device}, got {worlds.device}")
+        return
       mask = self._coerce_reset_warp(worlds)
-    elif isinstance(worlds, np.ndarray) or (isinstance(worlds, Sequence) and not isinstance(worlds, (str, bytes))):
+    elif isinstance(worlds, np.ndarray):
+      if worlds.dtype == np.bool_:
+        if worlds.shape != (self.nworld,):
+          raise ValueError(f"reset_worlds(worlds): bool mask must have shape ({self.nworld},), got {worlds.shape}")
+        if not np.any(worlds):
+          return
+      elif np.issubdtype(worlds.dtype, np.integer) and worlds.ndim == 1 and worlds.size == 0:
+        return
+      mask = self._coerce_reset_host(worlds)
+    elif isinstance(worlds, Sequence) and not isinstance(worlds, (str, bytes)):
+      if len(worlds) == 0:
+        return
       mask = self._coerce_reset_host(worlds)
     else:
       raise TypeError(
@@ -1098,7 +1255,7 @@ class Renderer[S](RendererControls[S]):
 
   def _reset_worlds(self, worlds: wp.array[bool, [int]] | None) -> None:
     """Restarts the masked worlds' temporal state (None: all): history, RTAO, SVGF moments/hist_len,
-    TAA history, metered exposure, GI relight, and sensor noise sequence (device work only,
+    TAA/TSR history, metered exposure, GI relight, and sensor noise sequence (device work only,
     graph-capturable)."""
     if self._in_capture:
       self._capture_reset_seen = True
@@ -1110,6 +1267,8 @@ class Renderer[S](RendererControls[S]):
       self._svgf.reset(worlds)
     if self._taa is not None:
       self._taa.reset(worlds)
+    if self._tsr is not None:
+      self._tsr.reset(worlds)
     if self._imaging is not None:
       self._imaging.reset(worlds)
     capturing = device_caps(self.device).capturing()
@@ -1118,10 +1277,14 @@ class Renderer[S](RendererControls[S]):
         self._baked.gi.relight.request(worlds)
       if not capturing:
         self._baked.mark_reset()
-    if self._exposure_locked and not capturing:
-      self._exposure_locked = False
-      self._sync_skip_display()
-      self._changed()
+    if not capturing:
+      if self._exposure_locked:
+        self._exposure_locked = False
+        self._sync_skip_display()
+        self._changed()
+      elif self._auto_locked:
+        self._auto_locked = False
+        self._changed()
     if self._sensor is not None:
       self._sensor.reset(worlds)
 
@@ -1170,7 +1333,10 @@ class Renderer[S](RendererControls[S]):
     """The render order and TILED's band height of the resolved Features."""
     f = self.features
     order = RenderOrder(RENDER_ORDERS[self.settings.performance.render_order])
-    self._rig.set_order(order, camera_lib.tile_rows(store_bound=not f.any_rgb or f.unlit))
+    rows = camera_lib.tile_rows(store_bound=not f.any_rgb or f.unlit)
+    self._rig.set_order(order, rows)
+    if self._lr_rig is not None:
+      self._lr_rig.set_order(order, rows)
 
   def _arm_casters(self, casters: np.ndarray[[int], np.dtype[np.bool_]]) -> None:
     """Checks the frames' lights against the potential `casters` while one more would turn the
@@ -1193,8 +1359,9 @@ class Renderer[S](RendererControls[S]):
       self._configure()  # the budget follows the casters (graphs are stale if it changed)
       self._backend.prepare(self.context())
 
-  def context(self) -> FrameContext[S]:
-    """The renderer's state as its trace backend and the struct builders read it."""
+  def context(self, *, full_res: bool = False) -> FrameContext[S]:
+    """The renderer's state as its trace backend and the struct builders read it (`full_res=True`:
+    always use the HR camera rig & output buffers, e.g. for `pick_pixel` / sensor / LUT)."""
     b = self._baked
     return FrameContext(
       scene=self.scene,
@@ -1206,8 +1373,8 @@ class Renderer[S](RendererControls[S]):
       relight=self._relight,
       camera_model=self._camera_model,
       nworld=self.nworld,
-      cameras=self._rig,
-      buffers=self._buffers,
+      cameras=self._rig if full_res else self._trace_rig(),
+      buffers=self._buffers if full_res else self._trace_buffers(),
       history=self._history,
       software=self._software,
       tables=self._tables,
@@ -1337,6 +1504,8 @@ class Renderer[S](RendererControls[S]):
     if active is not None and self._exposure_locked:
       self._exposure_locked = False
       self._sync_skip_display()
+    if active is not None:
+      self._auto_locked = False
     self._changed()
     if active is None:
       bad = 0
@@ -1386,8 +1555,12 @@ class Renderer[S](RendererControls[S]):
         taa=self.settings.taa_enabled(),
         svgf=self.settings.svgf_enabled(),
         rtao=self.settings.rtao_enabled(),
+        tsr=self.settings.tsr_enabled(),
         auto_valid=auto.valid if auto is not None else None,
         auto_view=auto.view if auto is not None else None,
+        world_skip=self._tables.world_skip,
+        cut_dist=self._cut_dist,
+        static_cameras=self._static_cameras_for_frame(),
       )
     ctx = self.context()  # after the validation's refits
     backend.refit(ctx, frame)
@@ -1438,7 +1611,7 @@ class Renderer[S](RendererControls[S]):
       frame.camera_distortion,
       self._tables.launch_worlds,
     )
-    ctx = self.context()
+    ctx = self.context(full_res=True)
     self._backend.refit(ctx, frame)
     wf = self._backend.wavefront_renderer(ctx, frame)
     return wf, ctx, frame
@@ -1565,7 +1738,7 @@ class Renderer[S](RendererControls[S]):
       and settings.outputs.shaded
       and out.hdr is None
     ):
-      out = dataclasses.replace(out, hdr=FloatOutput(dtype="float16", sqrt=True))
+      out = dataclasses.replace(out, hdr=internal_sqrt_hdr())
     if not self._decals_active():
       return out
     req = settings.outputs
@@ -1899,7 +2072,7 @@ class Renderer[S](RendererControls[S]):
     area = self._area
     if area is None:
       return
-    out = self._buffers.struct(ctx.output_tables())
+    out = self._trace_buffers().struct(ctx.output_tables())
     casters = self.settings.shadows.max_casters or 0
     area.run(self.settings.area_rays(), casters, functools.partial(self._backend.area_shadows, ctx, frame), out, seed)
 
@@ -1913,7 +2086,7 @@ class Renderer[S](RendererControls[S]):
     if self._svgf is not None:
       rtao.trace_only(radius, trace_pass, seed, self._history.struct.frame, self._history.struct.geo_normal_oct)
       return
-    out = self._buffers.struct(ctx.output_tables())
+    out = self._trace_buffers().struct(ctx.output_tables())
     rtao.run(
       radius,
       self.settings.lighting.rtao_strength,
@@ -1922,17 +2095,57 @@ class Renderer[S](RendererControls[S]):
       self._history.struct,
       self._rig.pos,
       seed,
+      lens=self._trace_rig().lens,
+      worlds=self._tables.launch_worlds,
+    )
+
+  def _can_fuse_svgf_display(self) -> bool:
+    """K004: whether final SVGF a-trous pass can fuse exposure + tone-map + `write_display`
+    directly into `out.rgb` (skipping `out.hdr` write+read and `deferred_display`)."""
+    s = self.settings
+    im = self._imaging
+    return (
+      im is not None
+      and self._svgf is not None
+      and s.svgf_enabled()
+      and s.post.svgf_passes >= 2
+      and not s.tsr_enabled()
+      and not s.taa_enabled()
+      and s.outputs.hdr is None
+      and (s.outputs.rgb is not None or s.outputs.luminance is not None)
+      and s.contact_ao() <= 0.0
+      and s.post.bloom_strength <= 0.0
+      and s.post.sss_strength <= 0.0
+      and not (s.post.dof_aperture > 0.0 and s.post.dof_mode == "post")
+      and s.sensor.aberration <= 0.0
+      and "sensor.aberration" not in self.per_world_fields
+      and not self._decals_active()
+      and (self._sensor is None or not self._sensor.pixel_color_on)
+      and (self._lut is None or not self._lut.enabled)
+      and (not s.auto_exposure() or (self._auto_locked and self._auto_skip_eligible()))
     )
 
   def _run_svgf(self, ctx: FrameContext[S], frame: Frame) -> None:
     """The batched SVGF temporal-spatial denoiser (`core/post/denoise/svgf.py`)."""
+    self._svgf_displayed = False
     svgf = self._svgf
     if svgf is None or self._history is None:
       return
-    out = self._buffers.struct(ctx.output_tables())
+    out = self._trace_buffers().struct(ctx.output_tables())
     cams = ctx.camera_struct(frame)
     rtao_raw = self._rtao.launch.raw_ao if self._rtao is not None else None
     rtao_strength = self.settings.lighting.rtao_strength if self._rtao is not None else 0.0
+    display = None
+    if self._can_fuse_svgf_display():
+      im = self._imaging
+      assert im is not None
+      env = frame_structs.environment(ctx, frame)
+      auto_scale = im.auto.scale if im.auto is not None else im.ones
+      graded_flag = int(
+        self.settings.grading.enabled or bool(self.per_world_fields & transform.PER_WORLD_FIELDS.keys())
+      )
+      display = (env, frame.exposure, auto_scale, graded_flag)
+      self._svgf_displayed = True
     svgf.run(
       out,
       self._history.struct,
@@ -1941,15 +2154,25 @@ class Renderer[S](RendererControls[S]):
       alpha=self.settings.post.svgf_alpha,
       rtao_raw=rtao_raw,
       rtao_strength=rtao_strength,
+      display=display,
     )
 
-  def _run_taa(self, ctx: FrameContext[S], frame: Frame, *, write_back: bool = True) -> deferred.Source | None:
-    """The 1-spp TAA pass on linear HDR (`core/post/aa/taa.py`). When `write_back=False`, returns
-    an `HDR_TAA_SQRT16` `Source` pointing directly at `taa.history` so deferred display and bloom
-    read resolved HDR without a full-frame `taa_write_back` copy."""
+  def _run_taa(
+    self,
+    ctx: FrameContext[S],
+    frame: Frame,
+    *,
+    write_back: bool = True,
+    ao: tuple[float, contact.Proxies] | None = None,
+  ) -> deferred.Source | None:
+    """The 1-spp TAA pass on linear HDR (`core/post/aa/taa.py`) with optional pre-TAA contact AO.
+    When `write_back=False`, returns an `HDR_TAA_SQRT16` `Source` pointing directly at `taa.history`
+    so deferred display and bloom read resolved HDR without a full-frame `taa_write_back` copy."""
     taa = self._taa
     if taa is None or self._history is None:
       return None
+    if ao is not None and self._imaging is not None:
+      contact.bin_proxies(ao[1], self._rig.lens, self._imaging._sizes, self.device)  # noqa: SLF001
     out = self._buffers.struct(ctx.output_tables())
     auto_scale = self._imaging.auto.scale if self._imaging is not None and self._imaging.auto is not None else None
     taa.run(
@@ -1960,6 +2183,7 @@ class Renderer[S](RendererControls[S]):
       auto_scale=auto_scale,
       worlds=self._tables.launch_worlds,
       write_back=write_back,
+      ao=ao,
     )
     if write_back or self._imaging is None:
       return None
@@ -1969,9 +2193,69 @@ class Renderer[S](RendererControls[S]):
       exposure=frame.exposure,
       lens_table=self._rig.lens,
       worlds=self._tables.launch_worlds,
+      world_skip=self._tables.world_skip,
       placeholders=self._imaging.placeholders,
       taa_history=taa.history,
       taa_frame=self._history.struct.frame,
+    )
+
+  def _run_tsr(
+    self,
+    lr_out: kernel_structs.OutputArrays,
+    hr_out: kernel_structs.OutputArrays,
+    frame: Frame,
+    *,
+    ao: tuple[float, contact.Proxies] | None = None,
+    write_hr_hdr: bool = False,
+  ) -> deferred.Source | None:
+    """Runs optional pre-TSR jitter-matched contact AO on LR HDR followed by `Tsr.run(...)`,
+    returning an HR `HDR_TAA_SQRT16` `Source` pointing directly at `tsr.history`."""
+    tsr = self._tsr
+    im = self._imaging
+    if tsr is None or self._history is None or im is None:
+      return None
+    trace_rig = self._trace_rig()
+    tmp = self._history.struct
+    auto_scale = im.auto.scale if im.auto is not None else im.ones
+    nunit = self._tables.launch_worlds.shape[0] or self.nworld
+    if ao is not None:
+      sizes_wp = self._lr_sizes_wp if self._lr_sizes_wp is not None else im._sizes  # noqa: SLF001
+      contact.bin_proxies(ao[1], trace_rig.lens, sizes_wp, self.device)
+      contact.apply_hdr(
+        lr_out,
+        tmp,
+        ao[1],
+        trace_rig.lens,
+        trace_rig.sizes,
+        trace_rig.adr,
+        frame.exposure,
+        auto_scale,
+        ao[0],
+        self._tables.launch_worlds,
+        nunit,
+        self.device,
+      )
+    tsr.run(
+      lr_out,
+      tmp,
+      frame.exposure,
+      trace_rig.lens,
+      self._rig.lens,
+      hr_out=hr_out,
+      auto_scale=auto_scale,
+      worlds=self._tables.launch_worlds,
+      write_hr_hdr=write_hr_hdr,
+    )
+    return deferred.source(
+      kind=deferred.exposure_source.HDR_TAA_SQRT16,
+      flat=None,
+      exposure=frame.exposure,
+      lens_table=self._rig.lens,
+      worlds=self._tables.launch_worlds,
+      world_skip=self._tables.world_skip,
+      placeholders=im.placeholders,
+      taa_history=tsr.history,
+      taa_frame=tmp.frame,
     )
 
   def _sss_mask(self) -> wp.array[wp.uint8, [int, int]] | None:
@@ -1985,18 +2269,35 @@ class Renderer[S](RendererControls[S]):
   def _inline_locked_auto_eligible(self) -> bool:
     """Whether locked auto-exposure is the sole reason for deferred display, allowing locked
     frames to bypass internal HDR writes, `AutoExposure`, and `deferred_display` via
-    `Params.skip_display = 2`."""
+    `Params.skip_display = 2` (disabled when `_history` is active so GPU camera cuts can always
+    re-meter cleanly without leaving `view_exposure == 0`)."""
     s = self.settings
     return (
       s.auto_exposure()
       and s.exposure.adaptation == "locked"
       and not s.deferred_without_auto()
+      and self._history is None
       and s.outputs.hdr is None
       and not bool(self.per_world_fields & transform.PER_WORLD_FIELDS.keys())
       and not self._decals_active()
       and (self._sensor is None or not self._sensor.color_on)
       and (self._lut is None or not self._lut.enabled)
       and self._active.ids is None
+      and self._imaging is not None
+      and self._imaging.auto is not None
+    )
+
+  def _auto_skip_eligible(self) -> bool:
+    """K065: whether steady-state locked `AutoExposure` meter+solve launches can be skipped safely
+    (zero host syncs, guaranteed camera-cut safe because cameras are static and mounted)."""
+    s = self.settings
+    return (
+      s.auto_exposure()
+      and s.exposure.adaptation == "locked"
+      and self._static_cameras_for_frame()
+      and "exposure.ev100" not in self.per_world_fields
+      and self._active.ids is None
+      and not self._capture_reset_seen
       and self._imaging is not None
       and self._imaging.auto is not None
     )
@@ -2020,13 +2321,14 @@ class Renderer[S](RendererControls[S]):
     return bool((host_copy(auto.valid)[:, rgb_cams] == 1).all())
 
   def _sync_exposure_lock(self) -> None:
-    """Drops the inline locked-exposure fast path if `AutoExposure.reset` ran directly."""
-    if not self._exposure_locked:
-      return
+    """Drops locked auto-exposure fast paths if `AutoExposure.reset` ran directly."""
     im = self._imaging
-    if im is None or im.auto is None or im.auto.generation != self._exposure_locked_gen:
+    if self._exposure_locked and (im is None or im.auto is None or im.auto.generation != self._exposure_locked_gen):
       self._exposure_locked = False
       self._sync_skip_display()
+      self._changed()
+    if self._auto_locked and (im is None or im.auto is None or im.auto.generation != self._auto_locked_gen):
+      self._auto_locked = False
       self._changed()
 
   def _run_imaging(self, frame: Frame) -> None:
@@ -2035,7 +2337,7 @@ class Renderer[S](RendererControls[S]):
     then flips `Params.skip_display = 2` so later frames write display RGB inline with zero
     internal HDR writes and zero deferred/auto-exposure launches."""
     im = self._imaging
-    if im is None or self._exposure_locked:
+    if im is None or self._exposure_locked or self._svgf_displayed:
       self._handoff = None
       self._lut_fused = False
       return
@@ -2048,21 +2350,40 @@ class Renderer[S](RendererControls[S]):
     )
     fuse_lut = self._lut is not None and self._lut.enabled and not sensor_pixel_on
     self._lut_fused = fuse_lut
-    buffers = self._buffers
+    hr_buffers = self._buffers
+    trace_buffers = self._trace_buffers()
+    trace_rig = self._trace_rig()
     ctx = self.context()
-    out = buffers.struct(ctx.output_tables())
-    kind = deferred.source_kind(buffers.layout)
+    out_tables = ctx.output_tables()
+    hr_out = hr_buffers.struct(out_tables)
+    lr_out = hr_out if trace_buffers is hr_buffers else trace_buffers.struct(out_tables)
+    kind = deferred.source_kind(hr_buffers.layout)
     src = deferred.source(
       kind=kind,
-      flat=buffers.flat,
+      flat=hr_buffers.flat,
       exposure=frame.exposure,
       lens_table=self._rig.lens,
       worlds=self._tables.launch_worlds,
+      world_skip=self._tables.world_skip,
       placeholders=im.placeholders,
     )
+    if trace_buffers is hr_buffers:
+      meter_src: deferred.Source | None = None
+      meter_sizes: list[tuple[int, int]] | None = None
+    else:
+      meter_src = deferred.source(
+        kind=deferred.source_kind(trace_buffers.layout),
+        flat=trace_buffers.flat,
+        exposure=frame.exposure,
+        lens_table=trace_rig.lens,
+        worlds=self._tables.launch_worlds,
+        world_skip=self._tables.world_skip,
+        placeholders=im.placeholders,
+      )
+      meter_sizes = trace_rig.sizes
     env = frame_structs.environment(ctx, frame)
-    depth_flat = buffers.flat.get("depth")
-    seg_flat = buffers.flat.get("seg")
+    depth_flat = hr_buffers.flat.get("depth")
+    seg_flat = hr_buffers.flat.get("seg")
     depth_f32 = depth_flat if depth_flat is not None and depth_flat.dtype == wp.float32 else None
     seg_i32 = seg_flat if seg_flat is not None and seg_flat.dtype == wp.int32 else None
     ao = self._contact_ao(frame)
@@ -2073,32 +2394,33 @@ class Renderer[S](RendererControls[S]):
       or (s.post.dof_aperture > 0.0 and s.post.dof_mode == "post")
       or sensor_pixel_on
     )
-    can_fuse_taa = (
-      self._taa is not None
-      and self._history is not None
-      and not need_taa_wb
-      and (s.outputs.rgb is not None or s.outputs.luminance is not None)
-      and s.post.bloom_strength <= 0.0
-      and s.sensor.aberration <= 0.0
-      and "sensor.aberration" not in self.per_world_fields
-      and (ao is None or (s.outputs.direct is None and s.outputs.indirect is None))
+    can_fuse_taa = deferred.can_fuse_taa(
+      s,
+      has_taa=self._taa is not None,
+      has_history=self._history is not None,
+      sensor_pixel_on=sensor_pixel_on,
+      per_world_aberration="sensor.aberration" in self.per_world_fields,
     )
-    pre_display = (
-      None
-      if can_fuse_taa
-      else (functools.partial(self._run_taa, ctx, frame, write_back=need_taa_wb) if self._taa is not None else None)
-    )
-    fused_taa = (
-      (self._taa, self._history.struct)
-      if can_fuse_taa and self._taa is not None and self._history is not None
-      else None
-    )
+    pre_display: Callable[[], deferred.Source | None] | None = None
+    pre_display_applied_ao = False
+    fused_taa: tuple[taa_lib.Taa, history_lib.Temporal] | None = None
+    if self._tsr is not None and self._history is not None:
+      pre_display = functools.partial(
+        self._run_tsr, lr_out, hr_out, frame, ao=ao, write_hr_hdr=(s.outputs.hdr is not None)
+      )
+      pre_display_applied_ao = ao is not None
+    elif can_fuse_taa and self._taa is not None and self._history is not None:
+      fused_taa = (self._taa, self._history.struct)
+    elif self._taa is not None:
+      pre_display = functools.partial(self._run_taa, ctx, frame, write_back=need_taa_wb, ao=ao)
+      pre_display_applied_ao = ao is not None
     has_grading_pw = bool(self.per_world_fields & (transform.PER_WORLD_FIELDS.keys() - {"sensor.aberration"}))
+    skip_auto = self._auto_locked and self._auto_skip_eligible()
     self._handoff = im.run(
       src,
       kind,
       env,
-      out,
+      hr_out,
       frame.camera_fovy,
       ao,
       intrinsics=frame.camera_intrinsics,
@@ -2106,21 +2428,36 @@ class Renderer[S](RendererControls[S]):
       seg=seg_i32,
       sss_mask=self._sss_mask(),
       pre_display=pre_display,
+      pre_display_applied_ao=pre_display_applied_ao,
       fused_taa=fused_taa,
       lut=self._lut if fuse_lut else None,
       handoff_lut=self._lut if sensor_handles_lut else None,
       force_graded=has_grading_pw,
+      meter_src=meter_src,
+      meter_sizes=meter_sizes,
+      skip_auto=skip_auto,
     )
+    capturing = device_caps(self.device).capturing()
     if (
       im.auto is not None
-      and self._inline_locked_auto_eligible()
+      and not capturing
       and not self._capture_reset_seen
-      and not device_caps(self.device).capturing()
+      and self._inline_locked_auto_eligible()
       and self._all_rgb_views_locked(im.auto)
     ):
       self._exposure_locked = True
       self._exposure_locked_gen = im.auto.generation
       self._sync_skip_display()
+      self._changed()
+    elif (
+      im.auto is not None
+      and not capturing
+      and not self._auto_locked
+      and self._auto_skip_eligible()
+      and self._all_rgb_views_locked(im.auto)
+    ):
+      self._auto_locked = True
+      self._auto_locked_gen = im.auto.generation
       self._changed()
 
   def _contact_ao(self, frame: Frame) -> tuple[float, contact.Proxies] | None:
@@ -2137,7 +2474,7 @@ class Renderer[S](RendererControls[S]):
     sn = self._sensor
     if sn is None:
       return
-    ctx = self.context()
+    ctx = self.context(full_res=True)
     sn.run(
       self._buffers.struct(ctx.output_tables()),
       ctx.camera_struct(frame),
@@ -2161,7 +2498,7 @@ class Renderer[S](RendererControls[S]):
       return
     if self.settings.outputs.rgb is None and self.settings.outputs.luminance is None:
       return
-    ctx = self.context()
+    ctx = self.context(full_res=True)
     lut.run(self._buffers.struct(ctx.output_tables()), self._rig.lens, self._tables.launch_worlds)
 
   # Graphs ----------------------------------------------------------------------------------------
@@ -2345,6 +2682,8 @@ class Renderer[S](RendererControls[S]):
       if self._capture_reset_seen and self._exposure_locked:
         self._exposure_locked = False
         self._sync_skip_display()
+      if self._capture_reset_seen and self._auto_locked:
+        self._auto_locked = False
       if arrays is not None:
         owners = dict(arrays())
         recorded = {name: graph.fingerprint(array) for name, array in owners.items()}
@@ -2383,13 +2722,21 @@ class Renderer[S](RendererControls[S]):
     self._imaging = None
     self._exposure_locked = False
     self._exposure_locked_gen = -1
+    self._auto_locked = False
+    self._auto_locked_gen = -1
+    self._svgf_displayed = False
     self._reset_id_mask = None
     self._handoff = None
     self._proxies = None
+    self._proxies_sizes = None
     self._sensor = None
     self._svgf = None
     self._rtao = None
     self._taa = None
+    self._tsr = None
+    self._lr_rig = None
+    self._lr_buffers = None
+    self._lr_sizes_wp = None
     self._area = None
     self._lut = None
     self._local_probes = None

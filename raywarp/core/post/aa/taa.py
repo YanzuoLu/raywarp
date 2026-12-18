@@ -11,6 +11,7 @@ only reset worlds without disturbing other worlds.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final, final
 
@@ -45,6 +46,7 @@ from raywarp.core.post.display.helpers import read_hdr as _read_hdr
 from raywarp.core.post.display.helpers import unit_world as _unit_world
 from raywarp.core.post.grading import color
 from raywarp.core.post.temporal.state import HALF_MAX, Temporal
+from raywarp.core.shade.ao import contact
 from raywarp.core.trace.rays import camera
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "fast_math": True})
@@ -208,9 +210,11 @@ def _neighborhood_stats(
   exp_s: float,
   lens: Lens,
   cur_tm: wp.vec3,
+  ao_att: wp.vec3,
 ) -> tuple[int, wp.vec3, wp.vec3, bool]:
   """Returns `(closest_depth_adr, ycocg_mean, ycocg_stddev, is_depth_edge)` over the 3x3 window in
-  compressed YCoCg space (unweighted moments over tone-compressed samples, reusing `cur_tm`)."""
+  compressed YCoCg space (unweighted moments over tone-compressed samples, reusing `cur_tm` and
+  applying pre-TAA contact AO attenuation `ao_att`)."""
   best_z = float(1.0e30)
   max_z = float(0.0)
   any_hit = bool(False)
@@ -247,12 +251,12 @@ def _neighborhood_stats(
         nycc = rgb_to_ycocg(cur_tm)
       elif hdr_sqrt:
         s = wp.vec3(vec3hs(out, out.table.hdr16)[w, nadr])
-        nycc = rgb_to_ycocg(_hdr_compress_clean(wp.cw_mul(s, s) * exp_s))
+        nycc = rgb_to_ycocg(_hdr_compress_clean(wp.cw_mul(wp.cw_mul(s, s), ao_att) * exp_s))
       elif hdr_half:
-        nc = wp.vec3(vec3hs(out, out.table.hdr16)[w, nadr]) * exp_s
+        nc = wp.cw_mul(wp.vec3(vec3hs(out, out.table.hdr16)[w, nadr]), ao_att) * exp_s
         nycc = rgb_to_ycocg(_hdr_compress(nc))
       else:
-        nc = vec3s(out, out.table.hdr)[w, nadr] * exp_s
+        nc = wp.cw_mul(vec3s(out, out.table.hdr)[w, nadr], ao_att) * exp_s
         nycc = rgb_to_ycocg(_hdr_compress(nc))
       m1 += nycc
       m2 += wp.cw_mul(nycc, nycc)
@@ -271,31 +275,33 @@ def _neighborhood_stats(
 def _pack_hdr(
   # In:
   c: wp.vec3,
-) -> wp.vec3h:
-  """Sanitizes and packs linear HDR as `sqrt(c)` in finite float16 (6 B/px; covers
-  `[3.6e-15, 4.29e9]` without clipping >65,504 nits or underflowing dark interiors)."""
+) -> wp.vec4h:
+  """Sanitizes and packs linear HDR as `sqrt(c)` in 64-bit aligned float16 `vec4h` (8 B/px; covers
+  `[3.6e-15, 4.29e9]` without clipping >65,504 nits or underflowing dark interiors, enabling
+  single `LDG.E.64` / `STG.E.64` transactions across 5-tap Catmull-Rom fetches)."""
   s = color.sanitize_hdr(c)
-  return wp.vec3h(
+  return wp.vec4h(
     wp.float16(wp.min(wp.sqrt(s[0]), wp.static(HALF_MAX))),
     wp.float16(wp.min(wp.sqrt(s[1]), wp.static(HALF_MAX))),
     wp.float16(wp.min(wp.sqrt(s[2]), wp.static(HALF_MAX))),
+    wp.float16(0.0),
   )
 
 
 @wp.func(inline=True)
 def _unpack_hdr(
   # In:
-  h: wp.vec3h,
+  h: wp.vec4h,
 ) -> wp.vec3:
-  """Decodes sqrt-encoded FP16 TAA history back to linear HDR."""
-  v = wp.vec3(h)
+  """Decodes sqrt-encoded 64-bit FP16 `vec4h` TAA history back to linear HDR."""
+  v = wp.vec3(float(h[0]), float(h[1]), float(h[2]))
   return wp.cw_mul(v, v)
 
 
 @wp.func(inline=True)
 def _fetch_compressed(
   # In:
-  history: wp.array3d[wp.vec3h],
+  history: wp.array3d[wp.vec4h],
   w: int,
   slot: int,
   idx: int,
@@ -309,7 +315,7 @@ def _fetch_compressed(
 @wp.func
 def _sample_catmull_rom_5tap(
   # In:
-  history: wp.array3d[wp.vec3h],
+  history: wp.array3d[wp.vec4h],
   w: int,
   slot: int,
   cam_adr: int,
@@ -386,13 +392,13 @@ def _taa_reset(
   # In:
   mask: wp.array1d[bool],
   # Out:
-  history: wp.array3d[wp.vec3h],
+  history: wp.array3d[wp.vec4h],
   hist_len: wp.array3d[wp.uint8],
 ):
   """Zeroes TAA history buffers and lengths only for masked worlds (empty mask: all)."""
   w, i = wp.tid()
   if mask.shape[0] == 0 or mask[w]:
-    zero = wp.vec3h(wp.float16(0.0), wp.float16(0.0), wp.float16(0.0))
+    zero = wp.vec4h(wp.float16(0.0), wp.float16(0.0), wp.float16(0.0), wp.float16(0.0))
     history[w, 0, i] = zero
     history[w, 1, i] = zero
     hist_len[w, 0, i] = wp.uint8(0)
@@ -400,7 +406,7 @@ def _taa_reset(
 
 
 @wp.func(inline=True)
-def resolve_pixel(
+def resolve_pixel(  # noqa: PLR0915 (TAA resolve with variance clipping & coherent shadow rejection)
   # In:
   out: OutputArrays,
   tmp: Temporal,
@@ -413,19 +419,21 @@ def resolve_pixel(
   height: int,
   exp_s: float,
   disp_exp: float,
+  ao_att: wp.vec3,
   # In / Out:
-  history: wp.array3d[wp.vec3h],
+  history: wp.array3d[wp.vec4h],
   hist_len: wp.array3d[wp.uint8],
 ) -> wp.vec3:
   """Resolves pixel `i` of camera `c` in world `w` with 5-tap Catmull-Rom history +
-  exposure-normalized log-luminance YCoCg 3x3 variance clipping, writes ping-pong FP16
-  `history[w, cur_slot, adr]` and `hist_len[w, cur_slot, adr]`, and returns the resolved exposed
-  linear HDR (`resolved_hdr * disp_exp`) for immediate display/grading without a write-back pass."""
+  exposure-normalized log-luminance YCoCg 3x3 variance clipping (with optional pre-TAA contact AO
+  attenuation `ao_att`), writes ping-pong FP16 `history[w, cur_slot, adr]` and
+  `hist_len[w, cur_slot, adr]`, and returns the resolved exposed linear HDR (`resolved_hdr *
+  disp_exp`) for immediate display/grading without a write-back pass."""
   adr = c_adr + i
   cur_slot = tmp.frame[w] % 2
   prev_slot = 1 - cur_slot
-  cur_hdr = color.sanitize_hdr(_read_hdr(out, w, adr))
-  cur_tm = _hdr_compress(cur_hdr * exp_s)
+  cur_hdr = wp.cw_mul(color.sanitize_hdr(_read_hdr(out, w, adr)), ao_att)
+  cur_tm = _hdr_compress_clean(cur_hdr * exp_s)
 
   is_reset = tmp.reset_history[w] != wp.uint8(0) or tmp.count[w, c] == 0
   if is_reset:
@@ -435,7 +443,9 @@ def resolve_pixel(
 
   y = i // width
   x = i - y * width
-  best_adr, mu, sigma, is_depth_edge = _neighborhood_stats(out, w, c_adr, x, y, width, height, exp_s, lens, cur_tm)
+  best_adr, mu, sigma, is_depth_edge = _neighborhood_stats(
+    out, w, c_adr, x, y, width, height, exp_s, lens, cur_tm, ao_att
+  )
   mv = tmp.motion[w, best_adr]
   status = int(u8s(out, out.table.flow_status, 1)[w, best_adr])
   p_prev = wp.vec2(float(x) + 0.5, float(y) + 0.5) + mv
@@ -455,13 +465,17 @@ def resolve_pixel(
     history[w, cur_slot, adr] = _pack_hdr(cur_hdr)
     hist_len[w, cur_slot, adr] = wp.uint8(1)
     return cur_hdr * disp_exp
-  gamma = wp.where(wp.length(mv) < 0.25, wp.static(_TAA_GAMMA_STATIC), wp.static(_TAA_GAMMA_MOVING))
+  is_static = wp.length(mv) < 0.25
+  gamma = wp.where(is_static, wp.static(_TAA_GAMMA_STATIC), wp.static(_TAA_GAMMA_MOVING))
   hist_tm = _sample_catmull_rom_5tap(history, w, prev_slot, c_adr, width, height, p_prev, exp_s)
   hist_ycc = rgb_to_ycocg(hist_tm)
   # Coherent lighting/shadow disocclusion on continuous surfaces (`mv == 0` moving shadows):
-  # Static AA edges and static stochastic penumbras keep `hist ≈ mu`, while moving shadows shift
-  # both `cur` and the 3x3 mean `mu` away from `hist`. Gate off on depth silhouettes so thin
-  # static geometry keeps full 16-tap Halton AA.
+  # On static glass/specular rims, converged `hist_ycc` tracks the local mean `mu` (`d_mu` stays
+  # within `~1.3 * sigma_y` and `cur_ycc` bounces around `mu`), whereas a sweeping shadow shifts
+  # the entire 3x3 neighborhood coherently so `hist_ycc` is stranded far outside `mu` on the
+  # opposite side from `cur_ycc` (`d_mu > max(0.14, 1.3 * sigma_y)` AND `d_mu > 1.5 * d_cur_mu`).
+  # Gate strictly on this stranded-history condition so glass & glossy rims get `react == 0` and
+  # converge cleanly, while moving shadows across flat floors stay ghost-free.
   react = float(0.0)
   if not is_depth_edge:
     cur_ycc = rgb_to_ycocg(cur_tm)
@@ -470,25 +484,29 @@ def resolve_pixel(
       + 0.5 * (wp.abs(hist_ycc[1] - cur_ycc[1]) + wp.abs(hist_ycc[2] - cur_ycc[2]))
     )
     d_mu = wp.abs(hist_ycc[0] - mu[0]) + 0.5 * (wp.abs(hist_ycc[1] - mu[1]) + wp.abs(hist_ycc[2] - mu[2]))
+    d_cur_mu = wp.abs(cur_ycc[0] - mu[0]) + 0.5 * (wp.abs(cur_ycc[1] - mu[1]) + wp.abs(cur_ycc[2] - mu[2]))
     d_change = wp.min(d_cur, d_mu)
-    t_react = wp.clamp((d_change - 0.08) / 0.20, 0.0, 1.0)
-    react = t_react * t_react * (3.0 - 2.0 * t_react)
-  gamma = gamma * (1.0 - react) + 0.45 * react
+    same_dir = (hist_ycc[0] - cur_ycc[0]) * (hist_ycc[0] - mu[0]) > 0.0
+    thresh = wp.max(0.14, 1.3 * sigma[0])
+    if same_dir and d_mu > thresh and d_mu > 1.5 * d_cur_mu:
+      t_react = wp.clamp((d_change - thresh) / 0.16, 0.0, 1.0)
+      react = t_react * t_react * (3.0 - 2.0 * t_react)
+  gamma = gamma * (1.0 - react) + 0.50 * react
   clipped_ycc, max_unit = _clip_aabb(mu - sigma * gamma, mu + sigma * gamma, hist_ycc)
   clipped_tm = wp.max(ycocg_to_rgb(clipped_ycc), wp.vec3(0.0))
   # Decay history length when the reprojected sample lies far outside the current neighborhood's
-  # variance box (static DR color/lighting swaps or disoccluded shadows), while keeping full
-  # 16-frame convergence on static jittered surfaces.
+  # variance box (static DR color/lighting swaps or disoccluded shadows), while softening static
+  # pixel resets to `min(prev_n, 4)` so stochastic Fresnel / glass rims never stipple.
   clip_err = wp.length(hist_ycc - clipped_ycc)
   if max_unit > 4.0 and clip_err > 0.08:
-    new_n = 1
+    new_n = wp.where(is_static, wp.min(prev_n, 4), 1)
   elif max_unit > 2.5 and clip_err > 0.04:
-    new_n = wp.min(prev_n, 2)
+    new_n = wp.min(prev_n, wp.where(is_static, 6, 2))
   else:
     new_n = wp.min(prev_n + 1, wp.static(_TAA_MAX_HIST))
   alpha = wp.max(wp.static(_TAA_MIN_ALPHA), 1.0 / float(new_n))
   if react > 0.0:
-    alpha = wp.max(alpha, wp.static(_TAA_MIN_ALPHA) * (1.0 - react) + 0.80 * react)
+    alpha = wp.max(alpha, wp.static(_TAA_MIN_ALPHA) * (1.0 - react) + 0.70 * react)
     eff_n = int(wp.round(1.0 / wp.max(alpha, wp.static(_TAA_MIN_ALPHA))))
     new_n = wp.min(new_n, wp.max(eff_n, 1))
   resolved_tm = clipped_tm * (1.0 - alpha) + cur_tm * alpha
@@ -515,7 +533,7 @@ def taa_resolve(
   height: int,
   worlds: wp.array1d[int],
   # In / Out:
-  history: wp.array3d[wp.vec3h],
+  history: wp.array3d[wp.vec4h],
   hist_len: wp.array3d[wp.uint8],
 ):
   """Resolves linear HDR with 5-tap Catmull-Rom history + exposure-normalized log-luminance
@@ -537,14 +555,70 @@ def taa_resolve(
   manual_exp = exposure_at(exposure, w) * lens[c].exposure
   disp_exp = manual_exp * a_scale
   exp_s = wp.max(manual_exp * wp.where(a_scale > 0.0, a_scale, 1.0), 1.0e-12)
-  resolve_pixel(out, tmp, lens[c], w, c, c_adr, i, width, height, exp_s, disp_exp, history, hist_len)
+  resolve_pixel(out, tmp, lens[c], w, c, c_adr, i, width, height, exp_s, disp_exp, wp.vec3(1.0), history, hist_len)
+
+
+@functools.cache
+def make_resolve_ao() -> wp.Kernel:
+  """Standalone TAA resolve with pre-TAA contact AO in its own module so AO-off builds never
+  compile `contact`."""
+
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    module_options={"enable_backward": False, "default_grid_stride": False, "fast_math": True, "max_unroll": 4},
+  )
+  def taa_resolve_ao(
+    # In:
+    out: OutputArrays,
+    tmp: Temporal,
+    exposure: wp.array1d[float],
+    auto_scale: wp.array2d[float],
+    lens: wp.array1d[Lens],
+    proxies: contact.Proxies,
+    strength: float,
+    cam: int,
+    cam_adr: int,
+    width: int,
+    height: int,
+    worlds: wp.array1d[int],
+    # In / Out:
+    history: wp.array3d[wp.vec4h],
+    hist_len: wp.array3d[wp.uint8],
+  ):
+    """Pre-TAA contact AO + 5-tap Catmull-Rom TAA resolve (`cam < 0`: batch `-cam` cameras)."""
+    uc, i = wp.tid()
+    unit = uc
+    c = cam
+    c_adr = cam_adr
+    if cam < 0:
+      ncam = -cam
+      unit = uc // ncam
+      c = uc - unit * ncam
+      c_adr = lens[c].adr
+    w = _unit_world(worlds, unit)
+    if w < 0 or skipped(out, w) or (lens[c].wants & wp.static(WANT_RGB)) == 0:
+      return
+    a_scale = auto_scale[w % auto_scale.shape[0], c % auto_scale.shape[1]]
+    manual_exp = exposure_at(exposure, w) * lens[c].exposure
+    disp_exp = manual_exp * a_scale
+    exp_s = wp.max(manual_exp * wp.where(a_scale > 0.0, a_scale, 1.0), 1.0e-12)
+    y = i // width
+    x = i - y * width
+    cur_exp = color.sanitize_hdr(_read_hdr(out, w, c_adr + i)) * exp_s
+    att = contact.factor(
+      cur_exp, out, proxies, lens[c], w, c, c_adr, x, y, width, height, strength, tmp.jitter[w]
+    )
+    resolve_pixel(out, tmp, lens[c], w, c, c_adr, i, width, height, exp_s, disp_exp, att, history, hist_len)
+
+  return taa_resolve_ao
 
 
 @wp.kernel
 def taa_write_back(
   # In:
   tmp: Temporal,
-  history: wp.array3d[wp.vec3h],
+  history: wp.array3d[wp.vec4h],
   lens: wp.array1d[Lens],
   cam: int,
   cam_adr: int,
@@ -573,9 +647,9 @@ def taa_write_back(
 
 @final
 class Taa[NWorld: IntVar]:
-  """Pre-allocated 1-spp TAA pass (`aa.mode="taa"`), double-buffered in FP16 (`12 B/px` history)."""
+  """Pre-allocated 1-spp TAA pass (`aa.mode="taa"`), double-buffered in aligned FP16 (`vec4h`)."""
 
-  history: wp.array[wp.vec3h, [NWorld, 2, int]]
+  history: wp.array[wp.vec4h, [NWorld, 2, int]]
   hist_len: wp.array[wp.uint8, [NWorld, 2, int]]
 
   def __init__(self, device: wp.Device, nworld: Int[NWorld], sizes: Sequence[tuple[int, int]], adr: Sequence[int]) -> None:
@@ -584,7 +658,7 @@ class Taa[NWorld: IntVar]:
     self.cameras = list(zip(adr, sizes, strict=True))
     npix = sum(w * h for w, h in sizes)
     self.npix = npix
-    self.history = wp.zeros((nworld, 2, npix), dtype=wp.vec3h, device=device)
+    self.history = wp.zeros((nworld, 2, npix), dtype=wp.vec4h, device=device)
     self.hist_len = wp.zeros((nworld, 2, npix), dtype=wp.uint8, device=device)
     self._no_mask = wp.zeros(0, dtype=bool, device=device)
     self._no_worlds: wp.array[int, [int]] = wp.zeros(0, dtype=int, device=device)
@@ -611,22 +685,25 @@ class Taa[NWorld: IntVar]:
     worlds: wp.array[int, [int]] | None = None,
     *,
     write_back: bool = True,
+    ao: tuple[float, contact.Proxies] | None = None,
   ) -> None:
     """Runs 5-tap Catmull-Rom + exposure-normalized log-luminance YCoCg variance-clipped TAA on
-    linear `out.hdr`. Uniform-resolution multi-camera rigs batch into 1 launch per pass.
-    Set `write_back=False` when downstream display reads `self.history` directly via
-    `exposure_source.HDR_TAA_SQRT16` (eliminates the redundant full-frame copy)."""
+    linear `out.hdr` (with optional pre-TAA contact AO `ao = (strength, proxies)`). Uniform-
+    resolution multi-camera rigs batch into 1 launch per pass. Set `write_back=False` when
+    downstream display reads `self.history` directly via `exposure_source.HDR_TAA_SQRT16`."""
     scale = self._ones if auto_scale is None else auto_scale
     w_arr = self._no_worlds if worlds is None else worlds
     nunit = w_arr.shape[0] or self.nworld
     ncam = len(self.cameras)
+    resolve_k = make_resolve_ao() if ao is not None else taa_resolve
+    ao_args: list[object] = [ao[1], float(ao[0])] if ao is not None else []
     if ncam >= 2 and all(sz == self.cameras[0][1] for _, sz in self.cameras):
       width, height = self.cameras[0][1]
       npix = width * height
       wp.launch(
-        taa_resolve,
+        resolve_k,
         dim=(nunit * ncam, npix),
-        inputs=[out, tmp, exposure, scale, lens, -ncam, 0, width, height, w_arr],
+        inputs=[out, tmp, exposure, scale, lens, *ao_args, -ncam, 0, width, height, w_arr],
         outputs=[self.history, self.hist_len],
         device=self.device,
       )
@@ -642,9 +719,9 @@ class Taa[NWorld: IntVar]:
     for cam, (cam_adr, (width, height)) in enumerate(self.cameras):
       npix = width * height
       wp.launch(
-        taa_resolve,
+        resolve_k,
         dim=(nunit, npix),
-        inputs=[out, tmp, exposure, scale, lens, cam, cam_adr, width, height, w_arr],
+        inputs=[out, tmp, exposure, scale, lens, *ao_args, cam, cam_adr, width, height, w_arr],
         outputs=[self.history, self.hist_len],
         device=self.device,
       )

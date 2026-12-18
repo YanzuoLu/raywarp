@@ -56,11 +56,14 @@ from raywarp.core.kernels.abi.output_layout import (
   OUT_INDIRECT,
 )
 from raywarp.core.kernels.abi.rays import frame_scale
-from raywarp.core.kernels.abi.structs import Lens, OutputArrays, f16s, f32s, lens_coefficients, vec3hs, vec3s
-from raywarp.core.kernels.abi.tables import batched, instance_rgba, instance_shown
+from raywarp.core.kernels.abi.structs import WANT_RGB, Lens, OutputArrays, f16s, f32s, lens_coefficients, skipped, vec3hs, vec3s
+from raywarp.core.kernels.abi.tables import batched, exposure_at, instance_rgba, instance_shown
 from raywarp.core.kernels.abi.toggles import out_half, out_on
+from raywarp.core.kernels.display import store_hdr
 from raywarp.core.pipeline.platform.device import host_copy
+from raywarp.core.post.display.helpers import unit_world as _unit_world
 from raywarp.core.post.grading import color
+from raywarp.core.post.temporal.state import Temporal
 from raywarp.core.trace.rays import camera
 
 if TYPE_CHECKING:
@@ -260,8 +263,9 @@ def _camera_pixel(
   y: int,
   width: int,
   height: int,
+  jitter: wp.vec2,
 ) -> camera.Pixel:
-  """Minimal `camera.Pixel` carrying the camera's projection parameters for (x, y)."""
+  """Minimal `camera.Pixel` carrying projection parameters and TAA jitter for `(x, y)`."""
   pix = camera.Pixel()
   pix.lens = lens
   pix.fovy = fovy
@@ -271,6 +275,7 @@ def _camera_pixel(
   pix.height = height
   pix.px = x
   pix.py = y
+  pix.jitter = jitter
   return pix
 
 
@@ -313,6 +318,10 @@ def _screen_rect(
     pad = wp.static(float(TILE))
     lo = lo - wp.vec2(pad)
     hi = hi + wp.vec2(pad)
+  else:
+    # 1-px pad keeps sub-pixel TAA jitter inside the binned tile footprint.
+    lo = lo - wp.vec2(1.0)
+    hi = hi + wp.vec2(1.0)
   return wp.vec4(lo[0], lo[1], hi[0], hi[1])
 
 
@@ -374,6 +383,7 @@ def group_rect_kernel(
     0,
     width,
     height,
+    wp.vec2(0.0, 0.0),
   )
   window = camera.frustum(pix)
   group_rects[w, slot] = _screen_rect(pix, window, wp.vec3(sphere[0], sphere[1], sphere[2]), sphere[3], width, height)
@@ -1074,6 +1084,60 @@ def _any_group_in_reach(
 
 
 @wp.func
+def factor(
+  # In:
+  c: wp.vec3,
+  out: OutputArrays,
+  proxies: Proxies,
+  lens: Lens,
+  world: int,
+  cam: int,
+  base: int,
+  x: int,
+  y: int,
+  width: int,
+  height: int,
+  strength: float,
+  jitter: wp.vec2,
+) -> wp.vec3:
+  """Per-channel contact AO multiplier in `(0, 1]` for exposed color `c` at camera pixel `(x, y)`
+  with sub-pixel `jitter` (`wp.vec3(1.0)` when unoccluded, outside reach, or AO off)."""
+  if strength <= 0.0 or proxies.count == 0 or not out_on(out.bits, wp.static(OUT_DEPTH)):
+    return wp.vec3(1.0)
+  # Early-out on empty screen tiles BEFORE any depth reads or camera unprojections.
+  tile = (y // wp.static(TILE)) * proxies.tiles_x[cam] + x // wp.static(TILE)
+  base_bin = (cam * proxies.max_tiles + tile) * wp.static(BIN)
+  listed = proxies.bins[world, base_bin]
+  if listed == 0:
+    return wp.vec3(1.0)
+  pix = _camera_pixel(
+    lens,
+    batched(proxies.fovy, world, cam),
+    batched(proxies.intrinsics, world, cam),
+    batched(proxies.distortion, world, cam),
+    x,
+    y,
+    width,
+    height,
+    jitter,
+  )
+  p, ok = _point(out, world, base, pix, x, y)
+  if not ok:
+    return wp.vec3(1.0)
+  # Early-out before 4-neighbour depth unprojection + normal reconstruction outside reach spheres.
+  if not _any_group_in_reach(proxies, world, cam, base_bin, listed, p):
+    return wp.vec3(1.0)
+  n, n_ok = _normal_from_point(out, world, base, pix, x, y, p)
+  if not n_ok:
+    return wp.vec3(1.0)
+  visible = proxy_visibility(proxies, world, cam, x, y, p, n)
+  if visible >= 1.0:
+    return wp.vec3(1.0)
+  share = _indirect_share(c, out, world, base + y * width + x)
+  return wp.vec3(1.0) - share * (strength * (1.0 - visible))
+
+
+@wp.func
 def apply(
   # In:
   c: wp.vec3,
@@ -1088,38 +1152,94 @@ def apply(
   width: int,
   height: int,
   strength: float,
+  jitter: wp.vec2,
 ) -> wp.vec3:
   """Exposed color `c` of camera pixel (x, y) with its ambient share occluded (module doc); as it
   is without the depth output (`out.bits`), a strength or proxies."""
-  if strength <= 0.0 or proxies.count == 0 or not out_on(out.bits, wp.static(OUT_DEPTH)):
-    return c
-  # Early-out on empty screen tiles BEFORE any depth reads or camera unprojections.
-  tile = (y // wp.static(TILE)) * proxies.tiles_x[cam] + x // wp.static(TILE)
-  base_bin = (cam * proxies.max_tiles + tile) * wp.static(BIN)
-  listed = proxies.bins[world, base_bin]
-  if listed == 0:
-    return c
-  pix = _camera_pixel(
-    lens,
-    batched(proxies.fovy, world, cam),
-    batched(proxies.intrinsics, world, cam),
-    batched(proxies.distortion, world, cam),
-    x,
-    y,
-    width,
-    height,
-  )
-  p, ok = _point(out, world, base, pix, x, y)
-  if not ok:
-    return c
-  # Early-out before 4-neighbour depth unprojection + normal reconstruction outside reach spheres.
-  if not _any_group_in_reach(proxies, world, cam, base_bin, listed, p):
-    return c
-  n, n_ok = _normal_from_point(out, world, base, pix, x, y, p)
-  if not n_ok:
-    return c
-  visible = proxy_visibility(proxies, world, cam, x, y, p, n)
-  if visible >= 1.0:
-    return c
-  share = _indirect_share(c, out, world, base + y * width + x)
-  return wp.cw_mul(c, wp.vec3(1.0) - share * (strength * (1.0 - visible)))
+  return wp.cw_mul(c, factor(c, out, proxies, lens, world, cam, base, x, y, width, height, strength, jitter))
+
+
+@wp.kernel
+def apply_hdr_kernel(
+  # In:
+  tmp: Temporal,
+  proxies: Proxies,
+  lens: wp.array1d[Lens],
+  exposure: wp.array1d[float],
+  auto_scale: wp.array2d[float],
+  strength: float,
+  cam: int,
+  cam_adr: int,
+  width: int,
+  height: int,
+  worlds: wp.array1d[int],
+  # In / Out:
+  out: OutputArrays,
+) -> None:
+  """Pre-TSR in-place jitter-matched contact AO on unexposed `out.hdr` (early-outs on empty
+  tiles; `cam < 0`: batch `-cam` uniform-resolution cameras)."""
+  uc, i = wp.tid()
+  if cam < 0:
+    ncam = -cam
+    unit = uc // ncam
+    c_id = uc - unit * ncam
+    c_adr = lens[c_id].adr
+  else:
+    unit = uc
+    c_id = cam
+    c_adr = cam_adr
+  w = _unit_world(worlds, unit)
+  if w < 0 or skipped(out, w) or (lens[c_id].wants & wp.static(WANT_RGB)) == 0:
+    return
+  y = i // width
+  x = i - y * width
+  tile = (y // wp.static(TILE)) * proxies.tiles_x[c_id] + x // wp.static(TILE)
+  base_bin = (c_id * proxies.max_tiles + tile) * wp.static(BIN)
+  if proxies.bins[w, base_bin] == 0:
+    return
+  adr = c_adr + i
+  cur_hdr = color.sanitize_hdr(_read_hdr(out, w, adr))
+  a_scale = auto_scale[w % auto_scale.shape[0], c_id % auto_scale.shape[1]]
+  manual_exp = exposure_at(exposure, w) * lens[c_id].exposure
+  exp_s = wp.max(manual_exp * wp.where(a_scale > 0.0, a_scale, 1.0), 1.0e-12)
+  att = factor(cur_hdr * exp_s, out, proxies, lens[c_id], w, c_id, c_adr, x, y, width, height, strength, tmp.jitter[w])
+  if att[0] < 1.0 or att[1] < 1.0 or att[2] < 1.0:
+    store_hdr(out, w, adr, wp.cw_mul(cur_hdr, att))
+
+
+def apply_hdr(
+  out: OutputArrays,
+  tmp: Temporal,
+  proxies: Proxies,
+  lens: wp.array[Lens, [int]],
+  sizes: list[tuple[int, int]],
+  adr: list[int],
+  exposure: wp.array[float, [int]],
+  auto_scale: wp.array[float, [int, int]],
+  strength: float,
+  worlds: wp.array[int, [int]],
+  nunit: int,
+  device: wp.Device,
+) -> None:
+  """Applies pre-TSR jitter-matched contact AO in-place onto `out.hdr` across all cameras."""
+  if strength <= 0.0 or proxies.count <= 0:
+    return
+  ncam = len(sizes)
+  if ncam >= 2 and all(sz == sizes[0] for sz in sizes):
+    width, height = sizes[0]
+    wp.launch(
+      apply_hdr_kernel,
+      dim=(nunit * ncam, width * height),
+      inputs=[tmp, proxies, lens, exposure, auto_scale, float(strength), -ncam, 0, width, height, worlds],
+      outputs=[out],
+      device=device,
+    )
+    return
+  for c, ((width, height), c_adr) in enumerate(zip(sizes, adr, strict=True)):
+    wp.launch(
+      apply_hdr_kernel,
+      dim=(nunit, width * height),
+      inputs=[tmp, proxies, lens, exposure, auto_scale, float(strength), c, c_adr, width, height, worlds],
+      outputs=[out],
+      device=device,
+    )

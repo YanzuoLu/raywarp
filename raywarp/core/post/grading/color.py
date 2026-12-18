@@ -151,9 +151,10 @@ def tonemap_agx(
   # In:
   color: wp.vec3,
 ) -> wp.vec3:
-  """Troy Sobotka / Blender 4.0+ AgX (inset matrix -> log2 -> 6th-order contrast sigmoid ->
-  outset matrix -> linear Rec. 709): clean highlight desaturation without ACES blue-to-purple
-  skew."""
+  """Troy Sobotka / Blender 4.0+ AgX with the Punchy look (`+0.433 EV` pre-exposure `* 1.35` and
+  `power = 1.35` contrast curve on top of the 2.2 display gamma: inset matrix -> log2 -> 6th-order
+  contrast sigmoid -> outset matrix -> linear Rec. 709): anchors 18% middle grey with crisp shadows
+  and clean highlight desaturation without ACES blue-to-purple skew."""
   v = _AGX_INSET @ sanitize_hdr(color)
   # Clamp to finite positive range before log2 (safe against 0 or huge HDR radiance).
   x = wp.vec3(
