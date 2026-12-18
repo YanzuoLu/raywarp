@@ -2,13 +2,14 @@
 
 info: the cache directory (RAYWARP_CACHE_DIR) and what each cache in it holds.
 prune: deletes the least recently used entries of the content-keyed caches (bakes, textures,
-`.rayw` scenes, PTX, converted glTF) until they fit (`raywarp.cache.prune`); the kernel store and
-OptiX's cache are left alone.
+`.rayw` scenes, PTX, exported glTF stages) until they fit (`raywarp.cache.prune`); the kernel store
+and OptiX's cache are left alone.
 """
 
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 from typing import Final
 
@@ -40,8 +41,8 @@ def run(args: argparse.Namespace) -> int:
   if root is None:
     raise SystemExit("raywarp cache: caching is off (RAYWARP_CACHE_DIR is empty)")
   if args.action == "prune":
-    if args.max_gb < 0:
-      raise SystemExit("raywarp cache prune: --max-gb must be >= 0")
+    if not math.isfinite(args.max_gb) or args.max_gb < 0:
+      raise SystemExit("raywarp cache prune: --max-gb must be finite and >= 0")
     print(prune.prune(int(args.max_gb * _GB), root))
     return 0
   found = prune.sizes(root)

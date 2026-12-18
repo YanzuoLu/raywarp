@@ -3,13 +3,11 @@
 A build's PTX is valid for the code it was generated from: `digest(reach)` of the kernel-code
 functions its generation used (`Reach`) plus every kernel-code module's other code (imports,
 constants, classes, module-level code) and the host constants kernel code reads (`HOST_CONSTANTS`,
-by value). A PTX cache entry and a bundle index entry carry their reach and digest
-(`prebuilt.Entry`); an entry whose digest differs from the installed code's is not used. The bundle
-fill records each build's reach (`tools/prebuilt/reach.py`), so a kernel edit invalidates only the
-builds whose generation used the edited function; a build compiled at run time records every
-function (`ALL`). The kernel code: the modules whose code reaches the OptiX programs' PTX
-(`PTX_PACKAGES`, `PTX_MODULES`: the render and GI kernels, shading, the light loop, the traversal,
-the programs and their launch parameters, the device preamble). Everything else is host code:
+by value). A local PTX cache entry carries its code digest (`version()`); an entry whose digest
+differs from the installed code's is invalidated and recompiled. The kernel code: the modules whose
+code reaches the OptiX programs' PTX (`PTX_PACKAGES`, `PTX_MODULES`: the render and GI kernels,
+shading, the light loop, the traversal, the programs and their launch parameters, the device
+preamble). Everything else is host code:
 routing data (`class_sets.py`, `tiers.py`), resolve, upload, the scene loaders, the adapters,
 settings beyond those constants. Its edits keep every entry, so a host fix or a new class set keeps
 the bundle. What a build's code depends on beyond the code (its Features, scene flags, output scale,
@@ -51,33 +49,49 @@ PTX_PACKAGES: Final = (
   "raywarp.core.trace.optix.device",
   "raywarp.core.trace.rays",
 )
-# Kernel-code modules outside those packages: the shape types.
-PTX_MODULES: Final = ("raywarp._base.types",)
+# Kernel-code modules outside those packages: the shape and Warp types.
+PTX_MODULES: Final = ("raywarp._base.types", "raywarp._base.warp_types")
 # Modules with device code that never reaches the OptiX programs: plain Warp modules, named in
 # Warp's kernel cache by their generated code's hash.
 WARP_MODULES: Final = frozenset({
+  "raywarp.core.outputs.bboxes",
   "raywarp.core.outputs.camera_export",
   "raywarp.core.outputs.ground_truth",
   "raywarp.core.outputs.pointcloud",
   "raywarp.core.pipeline.baked",
   "raywarp.core.pipeline.cameras",
   "raywarp.core.pipeline.platform.cadence",
+  "raywarp.core.pipeline.textures.compressed",
+  "raywarp.core.pipeline.textures.dynamic",
   "raywarp.core.pipeline.worlds.active",
   "raywarp.core.pipeline.derive.kernels",
   "raywarp.core.pipeline.worlds.optics",
   "raywarp.core.pipeline.worlds.tables",
   "raywarp.core.pipeline.worlds.validator_kernels",
   "raywarp.core.post.aa.fxaa",
+  "raywarp.core.post.aa.taa",
+  "raywarp.core.post.aa.tsr",
+  "raywarp.core.post.decals",
+  "raywarp.core.post.denoise.svgf",
   "raywarp.core.post.sensor.effects",
   "raywarp.core.post.sensor.inputs",
+  "raywarp.core.post.sensor.isp",
+  "raywarp.core.sensors.lidar",
+  "raywarp.core.sensors.radar",
+  "raywarp.core.sensors.ultrasonic",
   "raywarp.core.trace.optix.accel",
   "raywarp.core.trace.optix.dynamic",
   "raywarp.core.trace.optix.instances",
   "raywarp.core.trace.optix.mesh_inputs",
   "raywarp.core.trace.optix.omm.kernels",
-  "raywarp.core.trace.optix.supersample",
+  "raywarp.core.trace.optix.thin_fast_software",
+  "raywarp.core.trace.optix.thin_fast_software_rich",
+  "raywarp.core.trace.optix.thin_software",
+  "raywarp.core.trace.queries",
+  "raywarp.core.trace.optix.gi_rays",
   "raywarp.integrations.isaaclab.kernels",
   "raywarp.integrations.mujoco.capabilities",
+  "raywarp.integrations.mujoco.from_usd",
   "raywarp.integrations.mujoco.hfield",
   "raywarp.integrations.mujoco.render_context",
   "raywarp.integrations.mujoco.skybox",
@@ -85,6 +99,7 @@ WARP_MODULES: Final = frozenset({
   "raywarp.integrations.newton.deformables",
   "raywarp.integrations.newton.headless.frames",
   "raywarp.integrations.newton.sensor.kernels",
+  "raywarp.scene.liquid",
   "raywarp.video.colour",
 })  # fmt: skip
 # Data that kernel code reads from host modules (enum codes, colour constants): module -> names,
@@ -102,7 +117,7 @@ HOST_CONSTANTS: Final = {
     "PLANCKIAN_U",
     "PLANCKIAN_V",
   ),
-  "raywarp.settings.fields": ("LAYOUTS", "MISS_DEPTHS", "REFLECTION_SHADOWS"),
+  "raywarp.settings.fields": ("LAYOUTS", "MISS_DEPTHS"),
   "raywarp.settings.imaging": ("ADAPTATION", "METERING"),
 }
 # Host objects (functions, classes, modules) that kernel-code modules import and use on the host
@@ -113,6 +128,7 @@ HOST_ONLY: Final = {
   "raywarp._base.records": ("record_field",),
   "raywarp._base.warp_structs": ("struct_mirror", "warp_struct"),
   "raywarp._native": ("OPTIX_INCLUDE_DIR",),
+  "raywarp.core.build.kernel_cache.local_cache": ("ModuleRecord",),
   "raywarp.core.build.variants.tiers": ("*",),
   "raywarp.core.pipeline.frame": ("Frame",),
   "raywarp.core.pipeline.gpu_scene.deformables": ("surface_triangles",),
@@ -122,7 +138,6 @@ HOST_ONLY: Final = {
   "raywarp.core.pipeline.platform.launches": ("CachedLaunch",),
   "raywarp.core.pipeline.textures.uploader": ("MipTexture2D", "box_chain"),
   "raywarp.core.trace.optix.api": ("*",),
-  "raywarp.core.trace.optix.strides": ("misread",),
   "raywarp.scene.images.latlong": ("latlong_directions", "latlong_uv", "texel_solid_angles"),
   "raywarp.scene.lighting.ies_profile": ("*", "IesGrid"),
   "raywarp.settings": ("GI",),

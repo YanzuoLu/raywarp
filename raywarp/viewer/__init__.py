@@ -10,12 +10,11 @@ browser (over an SSH port forward from another machine).
 * watch frame times and every kernel compile, PTX compile or OptiX module creation, live (also
   while the renderer is blocked by one): a setting that compiles is flagged;
 * frames pushed over one WebSocket, paced by a credit window (the link's bandwidth, not its round
-  trip, bounds the frame rate); the views and the settings one change away warmed in the
-  background after a scene opens.
+  trip, bounds the frame rate).
 
 Needs the `viewer` extra (Pillow, for the JPEG frames); the server is the standard library's.
 Scene formats need their adapters' extras (`usd`, `mujoco`). The modules: `server` (HTTP),
 `stream` (the frame stream), `websocket` (its protocol), `session` (scene, settings, renderer),
-`warm` (the background warm), `scenes`, `camera`, `controls` (the settings schema), `display`
-(output views), `watch` (compile events).
+`scenes`, `camera`, `controls` (the settings schema), `display` (output views), `watch`
+(compile events).
 """

@@ -2,7 +2,8 @@
 
 Every `Renderer.render(state)` runs one kernel writing `root * (body_q[body] * local + world
 offset)` into the renderer's pose buffers, resolving `state.body_q` on every call (Newton swaps
-state_0 / state_1). No pose goes through the host. The global shapes nothing moves per world are
+state_0 / state_1). No pose goes through the host. The static instances every world holds alike
+(global shapes, each replicated world's copies of its static shapes and of the stage's scenery) are
 shared by a Renderer (traced once for all worlds) and posed from `model.shape_transform`.
 
 Instances whose Newton shape color differs between worlds, and pooled instances some worlds do not
@@ -291,13 +292,32 @@ class _ColorInputs(NamedTuple):
   base: wp.array[wp.vec4, [int]]
 
 
+def _differs_per_row(tables: BindingTables) -> Mask[int]:
+  """(ninstance,) the instances that move or differ between the rows of `tables`: on a body, placed
+  differently, or present (a Newton shape or a USD visual) in some rows only.
+
+  Not the Newton world owning an instance, nor which of the world's shapes it is: Newton's
+  replicated worlds hold their own copy of every static shape and of the stage's scenery (its
+  import transform places it in each world), and copies placed alike are one shared instance
+  (per world, the GI probes, which see the static scenery only, would not see them)."""
+  absent = tables.shape < 0
+  return (
+    np.any(tables.body >= 0, axis=0)
+    | np.any(tables.local != tables.local[:1], axis=(0, 2))
+    | np.any(absent != absent[:1], axis=0)
+  )
+
+
 class _Layout(NamedTuple):
   """One pose buffer's binding state (`NewtonBinding.allocate`): its moving instances' tables
-  (None: none move) and its shared instance count."""
+  (None: none move), its per-world static world-owned instances' tables (None: none), its shared
+  instance count and whether any world-owned static instance remains shared."""
 
   buffer: weakref.ref[wp.array[wp.vec3, [int, int]]]
   driven: PoseTables | None
+  owned: PoseTables | None
   nshared: int
+  unmoved_owned: bool
 
 
 @final
@@ -305,8 +325,9 @@ class NewtonBinding(Binding[NewtonState]):
   """Binds a GpuScene's instances to Newton bodies (see the module docstring).
 
   Built from `BindingTables`, indexed `world % rows`. Only the instances that differ between
-  rows (`dynamic`: on a body, in a Newton world, or different per row) keep every row; the
-  others keep row 0.
+  rows (`dynamic`: on a body, placed or present differently per row: `_differs_per_row`) keep
+  every row; the others keep row 0 (a static instance every Newton world holds alike is shared:
+  traced once, seen by the GI probes).
 
   Attributes:
     shape0: (ninstance,) Newton shape of each instance in world 0.
@@ -353,17 +374,22 @@ class NewtonBinding(Binding[NewtonState]):
     self.ninstance = int(tables.body.shape[1])
     dyn = np.ones(self.ninstance, bool)
     if share:
-      dyn = (
-        np.any(tables.body >= 0, axis=0)
-        | np.any(tables.world >= 0, axis=0)
-        | np.any(tables.local != tables.local[:1], axis=(0, 2))
-        | np.any(tables.shape != tables.shape[:1], axis=0)
-      )
+      dyn = _differs_per_row(tables)
     self._dyn: Mask[int] = dyn
     self._dyn_ids = np.flatnonzero(dyn)
     self._rows = tables.columns(self._dyn_ids)
     self._row0 = tables.first_row()
     self.shape0 = self._row0.shape[0]
+    # The instances whose Newton shape differs per row (each world's copy of a replicated shape:
+    # shared when the copies are alike) and their shapes (`shape_table`).
+    self._shape_ids = np.flatnonzero(np.any(tables.shape != tables.shape[:1], axis=0))
+    self._shape_rows = np.ascontiguousarray(tables.shape[:, self._shape_ids])
+    # Static instances owned by a Newton world (`~dyn` with `world >= 0`): shared by default (so
+    # GI sees replicated scenery), or posed with `world_offsets` per world when a Renderer places
+    # them in per-world `columns` (e.g. `PerWorld(pose=["*"])`).
+    self._world_ids = np.flatnonzero(np.any(tables.world >= 0, axis=0) & ~dyn)
+    self._world_rows = np.ascontiguousarray(tables.world[:, self._world_ids])
+    self._unmoved_owned = bool(len(self._world_ids))
     self._no_world = wp.zeros(1, dtype=wp.int32, device=self.device)
     self._no_offsets = wp.zeros(1, dtype=wp.vec3, device=self.device)
     self._no_bodies = wp.zeros(1, dtype=wp.transformf, device=self.device)
@@ -387,8 +413,8 @@ class NewtonBinding(Binding[NewtonState]):
   def shape_table(self) -> ShapeTable:
     """The Newton shape of an instance in each world."""
     col = np.full(self.ninstance, -1, np.int32)
-    col[self._dyn_ids] = np.arange(len(self._dyn_ids)).astype(np.int32)
-    return ShapeTable(self.shape0, col, self._rows.shape)
+    col[self._shape_ids] = np.arange(len(self._shape_ids)).astype(np.int32)
+    return ShapeTable(self.shape0, col, self._shape_rows)
 
   @staticmethod
   def _view(sim: NewtonState | None) -> StateView:
@@ -495,6 +521,17 @@ class NewtonBinding(Binding[NewtonState]):
       device=self.device,
     )
 
+  def _owned_tables(self, ids: Indices, cols: Indices) -> PoseTables:
+    """PoseTables of static world-owned instances `ids` placed in per-world columns `cols`: 1-row
+    body / local from row 0 and full-row world ids so `StateView.world_offsets` moves each world."""
+    at = np.searchsorted(self._world_ids, ids)
+    tables = PoseTables()
+    tables.body = wp.array(np.ascontiguousarray(self._row0.body[:, ids]), dtype=wp.int32, device=self.device)
+    tables.local = wp.array(np.ascontiguousarray(self._row0.local[:, ids]), dtype=wp.transformf, device=self.device)
+    tables.world = wp.array(np.ascontiguousarray(self._world_rows[:, at]), dtype=wp.int32, device=self.device)
+    tables.column = wp.array(cols.astype(np.int32), dtype=wp.int32, device=self.device)
+    return tables
+
   @override
   def allocate[NWorld: IntVar, NColumn: IntVar](
     self, nworld: Int[NWorld], columns: Ids[NColumn], *, device: wp.Device
@@ -507,19 +544,28 @@ class NewtonBinding(Binding[NewtonState]):
     shape = (nworld, len(cols))
     out = PoseBuffers(wp.zeros(shape, dtype=wp.vec3, device=device), wp.zeros(shape, dtype=wp.mat33, device=device))
     dyn = self._dyn[cols]
+    owned_mask = ~dyn & np.isin(cols, self._world_ids) if len(self._world_ids) else np.zeros(len(cols), bool)
     driven_tables = None
-    for driven in (False, True):
-      k = np.flatnonzero(dyn == driven)
+    owned_tables = None
+    for k, kind in (
+      (np.flatnonzero(~dyn & ~owned_mask), "static"),
+      (np.flatnonzero(owned_mask), "owned"),
+      (np.flatnonzero(dyn), "driven"),
+    ):
       if not len(k):
         continue
-      tables = self._device_tables(cols[k], k, driven=driven)
-      if driven:
-        driven_tables = tables
+      if kind == "driven":
+        driven_tables = self._device_tables(cols[k], k, driven=True)
+      elif kind == "owned":
+        owned_tables = self._owned_tables(cols[k], k)
+        self._launch(owned_tables, out, None)
       else:
-        self._launch(tables, out, None)
+        self._launch(self._device_tables(cols[k], k, driven=False), out, None)
+    shared_ids = np.setdiff1d(np.arange(self.ninstance), cols)
+    unmoved_owned = bool(len(shared_ids) and len(self._world_ids) and np.any(np.isin(shared_ids, self._world_ids)))
     self._layouts = {key: layout for key, layout in self._layouts.items() if layout.buffer() is not None}
-    self._layouts[id(out.pos)] = _Layout(weakref.ref(out.pos), driven_tables, self.ninstance - len(cols))
-    self._shared = self._shared_inputs(np.setdiff1d(np.arange(self.ninstance), cols))
+    self._layouts[id(out.pos)] = _Layout(weakref.ref(out.pos), driven_tables, owned_tables, len(shared_ids), unmoved_owned)
+    self._shared = self._shared_inputs(shared_ids)
     if self.particles is not None and nworld not in self._flex:
       self._flex[nworld] = wp.zeros((nworld, self.particles.rows.count), dtype=wp.vec3, device=device)
     if self.colors is not None and nworld not in self._color_tables:
@@ -536,9 +582,16 @@ class NewtonBinding(Binding[NewtonState]):
     if layout is None or layout.buffer() is not poses.pos:
       raise ValueError("NewtonBinding.write: pose buffers not made by this binding's allocate")
     if view.root is not None and layout.nshared:
-      raise ValueError("StateView.root needs a scene without shared instances (merge_worlds=True)")
+      raise ValueError("StateView.root needs a scene without shared instances (merge_worlds=True or per_world)")
+    if view.world_offsets is not None and layout.unmoved_owned:
+      raise ValueError(
+        "StateView.world_offsets needs a scene whose Newton worlds' static instances move "
+        "(pass merge_worlds=True or per_world=rw.PerWorld(pose=['*']))"
+      )
     if layout.driven is not None:
       self._launch(layout.driven, poses, view)
+    if layout.owned is not None:
+      self._launch(layout.owned, poses, view)
     if self.colors is not None:
       self._write_colors(view, poses.pos.shape[0])
     if self.particles is not None:

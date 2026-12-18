@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 @final
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class Inputs:
-  """Structs of one megakernel launch (cached per frame identity by the trace backends)."""
+  """Structs of one render launch (cached per frame identity by the trace backends)."""
 
   geo: rays.SoftwareFields
   mats: material.MaterialTables
@@ -153,6 +153,7 @@ def cutout_struct(ctx: FrameContext, f: Frame, *, live_uv: bool) -> rays.Cutout 
   cut.mesh_texcoord = meshes.texcoord
   cut.textures = ctx.scene.texture_array
   cut.tex_layout = ctx.scene.tex_layout
+  cut.mip_coverage = float(ctx.settings.surfaces.foliage_mip_coverage)
   return cut
 
 
@@ -162,12 +163,9 @@ def _carrier(ctx: FrameContext, f: Frame) -> material.MaterialTables:
   if ctx.features.layered:
     mats = _layered(ctx, f)
   elif ctx.features.specular_weight:
-    if ctx.tables.specular_models is None:
-      raise RuntimeError("specular material models were not prepared")
     if ctx.features.diffuse_roughness:
       both = material.RoughWeightedMaterials()
       both.material_specular_weight = f.material_specular_weight
-      both.material_specular_models = ctx.tables.specular_models
       both.material_diffuse_roughness = f.material_base_diffuse_roughness
       if ctx.tables.diffuse_source is None:
         raise RuntimeError("EON material source was not prepared")
@@ -176,7 +174,6 @@ def _carrier(ctx: FrameContext, f: Frame) -> material.MaterialTables:
     else:
       weighted = material.WeightedMaterials()
       weighted.material_specular_weight = f.material_specular_weight
-      weighted.material_specular_models = ctx.tables.specular_models
       mats = weighted
   elif ctx.features.diffuse_roughness:
     active = material.RoughDiffuseMaterials()
@@ -210,6 +207,7 @@ def materials(ctx: FrameContext, f: Frame) -> material.MaterialTables:
   mats.mesh_facetexcoord = meshes.facetexcoord
   mats.mesh_facenormal = meshes.facenormal
   mats.mesh_texcoord = meshes.texcoord
+  mats.material_shading = ctx.tables.material_shading
   mats.instance_shading = f.instance_shading  # read only with specular_curve / clearcoat
   mats.material_base_metalness, mats.material_specular_roughness, mats.material_reflectance = (
     f.material_base_metalness,
@@ -226,7 +224,9 @@ def materials(ctx: FrameContext, f: Frame) -> material.MaterialTables:
   # The alpha test's tables (read through the carrier as an OptiX shaded build's `geo.cut`).
   mats.material_alpha_cutoff = alpha_cutoffs(ctx, f)
   mats.material_uv_mapping, mats.mesh_uv_second = _uv_mappings(ctx)
+  mats.mip_coverage = float(ctx.settings.surfaces.foliage_mip_coverage)
   mats.instance_optics = ctx.tables.optics
+  mats.surface_ext = ctx.tables.surface_ext if ctx.tables.surface_ext is not None else ctx.tables.no_surface_ext
   return mats
 
 
@@ -281,7 +281,6 @@ def _layered(ctx: FrameContext, f: Frame) -> material.LayeredMaterials:
   mats.material_diffuse_roughness = f.material_base_diffuse_roughness
   mats.material_specular_weight = f.material_specular_weight
   mats.material_diffuse_source = tables.diffuse_source if tables.diffuse_source is not None else tables.no_diffuse_source
-  mats.material_specular_models = tables.specular_models if tables.specular_models is not None else tables.no_models
   return mats
 
 
@@ -304,6 +303,7 @@ def lights_struct(ctx: FrameContext, grid: Grid | None) -> punctual.Lights:
   lit.visible = ctx.tables.light_pack.visible
   # `lighting.visible_lights` off: the camera rays test none (a run-time switch).
   lit.nvisible = ctx.tables.light_pack.nvisible if ctx.settings.lighting.visible_lights else 0
+  lit.extras = ctx.tables.extras_for(ctx.light_bvh, ctx.scene.texture_array)
   toggles.store(lit, word(ctx))
   if grid is not None:
     light_grid.wire(lit, grid)
@@ -335,6 +335,7 @@ def environment(ctx: FrameContext, f: Frame) -> kernel_structs.EnvironmentArrays
   env.look = ctx.tables.grading.look
   env.view_exposure = ctx.view_exposure if ctx.view_exposure is not None else ctx.tables.no_view
   env.gi = ctx.gi.struct if ctx.gi is not None else ctx.tables.no_gi
+  env.local_probes = ctx.local_probes.table_buf if ctx.local_probes is not None else ctx.tables.no_local_probes
   env.params = ctx.params
   return env
 

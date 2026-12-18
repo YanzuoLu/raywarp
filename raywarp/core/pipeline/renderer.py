@@ -1,7 +1,7 @@
 """`Renderer`: the public entry point that renders nworld worlds x ncam cameras of a GpuScene.
 
 `render(sim)` resolves the scene's slots for the call (binding + per-world overrides), poses the
-cameras, refits the scene BVH (or the OptiX structures) and launches the megakernel specialised
+cameras, refits the scene BVH (or the OptiX structures) and launches the render kernels specialised
 on the resolved `Features` (process-global kernel cache). It never synchronises the host. Its
 parts: `cameras.CameraRig`, `tables.PerWorldTables`, `baked.Baked` (light grid, GI, sky),
 `validator.Validator` (the per-frame checks), `graph` (CUDA graphs) and the trace backend
@@ -13,7 +13,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Final, Self
+from typing import TYPE_CHECKING, Final, Self, cast
 
 import numpy as np
 import warp as wp
@@ -21,14 +21,14 @@ import warp as wp
 from raywarp._base import arguments
 from raywarp._base.types import RenderOrder
 from raywarp.core.build.kernel_cache import module_hash
-from raywarp.core.build.variants import nearby, registers
-from raywarp.core.build.variants.resolve import RenderCaps, refuse_unprebuilt, resolve_features
+from raywarp.core.build.variants.resolve import RenderCaps, resolve_features
+from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.outputs import first_image
-from raywarp.core.outputs.render_outputs import Buffers, RenderOutputs, shadow_light
-from raywarp.core.pipeline import bake_keys, graph, warmup
+from raywarp.core.outputs.render_outputs import Buffers, RenderOutputs, camera_view, shadow_light
+from raywarp.core.pipeline import bake_keys, graph, profiler
 from raywarp.core.pipeline import warm as warming
 from raywarp.core.pipeline.baked import Baked
-from raywarp.core.pipeline.cameras import CameraRig, camera_specs
+from raywarp.core.pipeline.cameras import CameraRig, camera_specs, conformed
 from raywarp.core.pipeline.controls import RendererControls
 from raywarp.core.pipeline.debug import RendererDebug
 from raywarp.core.pipeline.frame import Frame
@@ -36,41 +36,97 @@ from raywarp.core.pipeline.gpu_scene import binding as bind
 from raywarp.core.pipeline.gpu_scene.binding import SLOTS, Slots
 from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, GpuScene, shadow_casters
 from raywarp.core.pipeline.platform import tuning
-from raywarp.core.pipeline.platform.device import device_caps
+from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.pipeline.warmup import CompileStatus
 from raywarp.core.pipeline.worlds import sharing
 from raywarp.core.pipeline.worlds.active import ActiveWorlds
 from raywarp.core.pipeline.worlds.optics import switched_instances
 from raywarp.core.pipeline.worlds.tables import Defaults, PerWorldTables, absent_slots
 from raywarp.core.pipeline.worlds.watch import Watch, watched
+from raywarp.core.post import decals as decals_lib
+from raywarp.core.post.aa import taa as taa_lib
+from raywarp.core.post.denoise import svgf as svgf_lib
 from raywarp.core.post.display import deferred
 from raywarp.core.post.grading import color, transform
+from raywarp.core.post.grading import lut as lut_lib
 from raywarp.core.post.sensor import effects as sensor_pass
 from raywarp.core.post.temporal import history as history_lib
 from raywarp.core.shade.ao import contact
+from raywarp.core.shade.ao import rtao as rtao_lib
+from raywarp.core.shade.reflections import local_probes as local_probes_lib
 from raywarp.core.shade.shadows import area as area_shadows
 from raywarp.core.trace import backend as trace_backend
-from raywarp.core.trace import frame_structs
+from raywarp.core.trace import frame_structs, queries
 from raywarp.core.trace.context import FrameContext, RendererTables, SoftwareScene
 from raywarp.core.trace.rays import camera as camera_lib
 from raywarp.core.trace.software_backend import SoftwareBackend
 from raywarp.scene.model.scene import Scene
-from raywarp.settings import Outputs, RenderSettings
+from raywarp.settings import FloatOutput, NormalOutput, Outputs, RenderSettings
 from raywarp.settings.fields import RENDER_ORDERS, exposure_from_ev100
 
 if TYPE_CHECKING:
   import concurrent.futures
+  from pathlib import Path
 
   from raywarp._base.dims import AnyDeviceArray
-  from raywarp.core.build.variants.resolve import Resolution
-  from raywarp.core.build.variants.tiers import Axes
-  from raywarp.core.kernels.abi.features import Features
+  from raywarp.core.post.exposure.auto import AutoExposure
   from raywarp.core.trace.backend import TraceBackend
-  from raywarp.core.trace.optix import launch
+  from raywarp.core.trace.optix.wavefront import WavefrontRenderer
 
 # Display-relative colours kept per renderer (`_display_linear`: background and fog colours by
 # tone mapper): a dataset generator cycling a few dozen keeps every one; 12 B each.
 DISPLAY_COLORS: Final = 256
+# Per-world fields whose in-place writes can alter OptiX per-world acceleration-structure inputs.
+_WORLD_ACCEL_FIELDS: Final = frozenset({
+  "instance.pos",
+  "instance.rot",
+  "instance.size",
+  "instance.mesh",
+  "instance.visible",
+  "instance.material",
+  "material.alpha_cutoff",
+})
+_COLOR_ACCEL_FIELDS: Final = frozenset({"instance.color", "material.base_color"})
+# Light table slots mapped to their `Frame` attributes (`Renderer._lights_are_static`).
+_LIGHT_SLOT_ATTRS: Final = (
+  ("light.type", "light_type"),
+  ("light.cast_shadow", "light_cast_shadow"),
+  ("light.active", "light_active"),
+  ("light.color", "light_color"),
+  ("light.cutoff", "light_cutoff"),
+  ("light.cone_inner", "light_cone_inner"),
+  ("light.strength", "light_strength"),
+  ("light.range", "light_range"),
+  ("light.attenuation", "light_attenuation"),
+  ("light.radius", "light_radius"),
+  ("light.pos", "light_pos"),
+  ("light.dir", "light_dir"),
+  ("light.shape", "light_shape"),
+  ("light.axis", "light_axis"),
+  ("light.size", "light_size"),
+)
+# Purely in-place GPU-buffer runtime scalar fields (skip `_configure()` and `_changed()`).
+_INPLACE_BUFFER_FIELDS: Final = frozenset({
+  "exposure.ev100",
+  "grading.lut_strength",
+  "atmosphere.start",
+  "atmosphere.end",
+  "atmosphere.haze",
+  "grading.kelvin",
+  "grading.tint",
+  "grading.lift",
+  "grading.gamma",
+  "grading.gain",
+  "grading.saturation",
+  "sensor.aberration",
+})
+# Purely runtime `Params`-struct scalar fields (skip `_configure()`, bump `_changed()` for graphs).
+_INPLACE_PARAMS_FIELDS: Final = frozenset({
+  "lighting.fill",
+  "lighting.fill_color",
+})
+# Maximum per-sim `_graph_arrays` dicts cached (matches `graph.CAPACITY`).
+_SIM_ARRAYS_CAP: Final = graph.CAPACITY
 # Every module the renderers load hashes each shared function once per process.
 module_hash.install()
 
@@ -109,7 +165,18 @@ class Renderer[S](RendererControls[S]):
   Warp module loads on one thread at a time (`module_lock`).
   """
 
-  def __init__(  # noqa: PLR0913  # keyword-only: the public constructor
+  _lut: lut_lib.Lut3DPass | None = None
+  _settings_lut: str | None = None
+  _settings_lut_strength: float = 1.0
+  _settings_lut_input_space: lut_lib.LutInputSpace = "display"
+  _lut_fused: bool = False
+  _decal_passes: list[decals_lib.DecalPass] | None = None
+  _decal_batched: decals_lib.DecalPass | None = None
+  _decal_sensor_sizes: wp.array[wp.vec2, [int]] | None = None
+  _decal_conservative: wp.array[int, [int]] | None = None
+  _decals: wp.array[decals_lib.Decal, [int, int]] | None = None
+
+  def __init__(  # noqa: PLR0913, PLR0915  # keyword-only: the public constructor
     self,
     scene: GpuScene[S],
     *,
@@ -124,8 +191,9 @@ class Renderer[S](RendererControls[S]):
 
     Raises:
       ValueError: for nworld or a resolution that is not an integer >= 1 (a bool, a float), a
-        deformable material outside the scene's, invalid cameras, or settings the scene or device
-        cannot render (`resolve.resolve_features`).
+        deformable material outside the scene's, invalid cameras, settings whose groups do not fit
+        together (`RenderSettings.check`) or settings the scene or device cannot render
+        (`resolve.resolve_features`).
       TypeError: for a scene that is not a GpuScene (a host `Scene`: `rw.upload` it first),
         settings that are not a RenderSettings or per_world not a PerWorld.
     """
@@ -143,6 +211,7 @@ class Renderer[S](RendererControls[S]):
     self.nworld = nworld
     self.width, self.height = width, height
     self.settings = settings if settings is not None else RenderSettings()
+    self.settings.check()
     self.per_world_fields = frozenset(per_world.fields()) if per_world is not None else frozenset()
     self._dynamic_lights = per_world.light_ids(scene.source_lights) if per_world is not None else ()
     self._per_world_decl = per_world
@@ -150,18 +219,33 @@ class Renderer[S](RendererControls[S]):
     self._closed = False
     self._first_image_checked = False  # `first_image.check` ran (the first render outside a capture)
     self._baked = Baked()
+    self._local_probes: local_probes_lib.LocalProbeSet | None = None
+    self._local_probe_specs: tuple[local_probes_lib.LocalProbeSpec, ...] | None = (
+      scene.local_probes if scene.local_probes else None
+    )
     self._history: history_lib.History | None = None
     self._imaging: deferred.Imaging | None = None
+    self._exposure_locked = False
+    self._exposure_locked_gen = -1
+    self._in_capture = False
+    self._capture_reset_seen = False
+    self._reset_id_mask: wp.array[bool, [int]] | None = None
+    self._handoff: deferred.DeferredHandoff | None = None
     self._area: area_shadows.AreaShadows | None = None
+    self._rtao: rtao_lib.Rtao | None = None
+    self._svgf: svgf_lib.SvgfDenoiser | None = None
+    self._taa: taa_lib.Taa | None = None
     self._proxies: contact.ProxySet | None = None
     self._sensor: sensor_pass.Sensor | None = None
+    self._frame_static_poses = False
+    self._cached_static_arrays: tuple[int, int, dict[str, AnyDeviceArray]] | None = None
+    self._cached_sim_arrays: dict[int, tuple[int, int, dict[str, AnyDeviceArray]]] = {}
     # `render`'s CUDA graphs (none on a device without graph capture: every frame eager).
     self._graphs: graph.FrameGraphs[S] | None = graph.FrameGraphs() if device_caps(self.device).graphs else None
     self.cameras = camera_specs(scene, cameras)
     self.ncam = len(self.cameras)
     self._setup(output_arrays, per_world)
     rig = self._rig
-    self._tier_builds: dict[tuple[RenderSettings, int, tuning.Tuning, Axes], Features] = {}  # `resolve_features`' memo
     # `_configure`'s host-read results kept across `update_settings` (no read, no allocation when
     # what they depend on is unchanged): the potential shadow casters, the display-relative
     # colours by (sRGB, tone mapper), the shadow transmittance's mode.
@@ -175,7 +259,32 @@ class Renderer[S](RendererControls[S]):
       bundle=rig.rays is not None,
       distortion=rig.distortion,
       uniform=rig.uniform,
+      nworld=self.nworld,
+      npix=rig.nray,
     )
+    alpha_decl = bool(per_world is not None and per_world.alpha)
+    accel_fields = _WORLD_ACCEL_FIELDS | (_COLOR_ACCEL_FIELDS if alpha_decl else frozenset())
+    self._static_scene_poses = (
+      (self._per_world.poses is None or self._per_world.poses.pos.shape[1] == 0)
+      and not (self.per_world_fields & accel_fields)
+      and not any(self.layout.groups[g].any() for g in ("pose", "size", "mesh", "visible"))
+      and not self.scene.binding.slots(None)
+    )
+    self._per_world_lights_or_env = any(f.startswith("light.") for f in self.per_world_fields) or (
+      self._tables.light_pack.has_suns and bool(self.per_world_fields & {"env.id", "env.intensity", "env.yaw"})
+    )
+    self._static_light_ids: dict[str, frozenset[int]] = {
+      attr: frozenset(
+        id(a)
+        for a in (
+          scene.tables.get(slot),
+          self._absent.get(slot),
+          self._per_world.panels_off if slot == "light.active" else None,
+        )
+        if a is not None
+      )
+      for slot, attr in _LIGHT_SLOT_ATTRS
+    }
     try:
       self._configure()
       self._declare_per_world()
@@ -213,8 +322,6 @@ class Renderer[S](RendererControls[S]):
     settings: RenderSettings | None = None,
     per_world: sharing.PerWorld | None = None,
     sim: S | None = None,
-    nearby: int = 0,
-    nearby_outputs: Sequence[Outputs] = (),
   ) -> concurrent.futures.Future[warming.Warmed]:
     """Prepares the renderer `Renderer(scene, ...)` of the same arguments ahead, in the
     background: its Warp and OptiX modules (compiled, created and loaded), its bakes and
@@ -224,12 +331,7 @@ class Renderer[S](RendererControls[S]):
     run together, an identical one still running is shared. `.result()`: the steps' seconds and the
     cache entries they added (`Warmed`); it raises what the constructor or the frame raised.
     Warms take turns on the device with each other only: start them before the run's own
-    device work, or wait for them. `nearby`: also create the modules of the settings one
-    change away, at most so many (`nearby_modules`; `nearby.LIMIT` is a typical bound, each module
-    2-12 s of OptiX CPU work, or on the software traversal a Warp module compile of ~10 s, several
-    at once; `Warmed.nearby` holds the plan and its estimate);
-    `nearby_outputs`: the output sets the run switches to (a viewer's output views), planned first
-    as changes one step away.
+    device work, or wait for them.
     """
     config = warming.Config(
       renderer=Renderer,
@@ -239,8 +341,6 @@ class Renderer[S](RendererControls[S]):
       settings=settings,
       per_world=per_world,
       sim=sim,
-      nearby=nearby,
-      nearby_outputs=tuple(nearby_outputs),
     )
     return warming.warm(scene, config)
 
@@ -258,20 +358,23 @@ class Renderer[S](RendererControls[S]):
     binding = scene.binding
     self._rig = CameraRig(scene, self.cameras, nworld=self.nworld, width=self.width, height=self.height)
     bound = dict(output_arrays) if output_arrays is not None else None
-    self._buffers = self._new_buffers(self.settings.written_outputs(), bound)
+    self._buffers = self._new_buffers(self._written_outputs(self.settings), bound)
     scene.deformables.check_materials(scene.nmaterial)
     self._names = sharing.instance_names(scene)
     binding_slots = binding.slots(None)
+    alpha = bool(per_world is not None and per_world.alpha)
     self.layout = layout = sharing.decide(
       scene,
       binding,
       spec=per_world,
       slots={**scene.tables, **binding_slots},
-      optics=switched_instances(scene, self.per_world_fields),
+      optics=switched_instances(scene, self.per_world_fields, alpha=alpha),
     )
     if per_world is not None and per_world.mesh:
       scene.meshes.use_all()  # per-world meshes may show any mesh: every mesh gets its BLAS
     self._tables = RendererTables.build(scene, layout, self.nworld)  # (its `mesh_used` after use_all)
+    if scene.surface_ext is not None:
+      self._tables.surface_ext = scene.surface_ext
     self._active = ActiveWorlds(self.nworld, self._tables.world_skip)
     self._emission_varies = bake_keys.emission_varies(scene, self.per_world_fields)
     self._seed = wp.zeros(1, dtype=wp.int32, device=self.device)
@@ -287,6 +390,7 @@ class Renderer[S](RendererControls[S]):
       declared=self.per_world_fields,
       defaults=defaults,
       mount=self._live_mounts(),
+      alpha=alpha,
     )
     self._absent = absent_slots(
       nworld=self.nworld, nlight=scene.source_lights, ninstance=scene.ninstance, nmaterial=scene.nmaterial, device=self.device
@@ -313,7 +417,9 @@ class Renderer[S](RendererControls[S]):
     """The output buffers of `outputs` (bound to `arrays` where given; `Buffers`); sets the shadow
     light."""
     self._shadow_light = shadow_light(self.scene, outputs.shadow)
-    self._rig.set_outputs(self.settings.outputs, depth_with_rgb=self.settings.depth_with_rgb())
+    self._rig.set_outputs(
+      self.settings.outputs, depth_with_rgb=self.settings.depth_with_rgb(), seg_with_rgb=self.settings.seg_with_rgb()
+    )
     return Buffers(outputs, nworld=self.nworld, sizes=self._rig.sizes, device=self.device, arrays=arrays)
 
   def _start_compiles(self) -> None:
@@ -341,7 +447,8 @@ class Renderer[S](RendererControls[S]):
     previous settings.
 
     Raises:
-      ValueError: for an unknown or invalid setting, or one the scene or device cannot render.
+      ValueError: for an unknown or invalid setting, groups that do not fit together
+        (`RenderSettings.check`), or a setting the scene or device cannot render.
       TypeError: for a group that is not an instance of its class.
       RuntimeError: after `close`.
     """
@@ -350,6 +457,9 @@ class Renderer[S](RendererControls[S]):
     new = old.replace(**changes)
     if new == old:
       return  # nothing changed: no reconfiguration (captured graphs stay valid)
+    new.check()
+    if self._try_inplace_scalar_update(old, new):
+      return
     if new.lighting.emissive_lights != old.lighting.emissive_lights:
       self._casters = None  # the scene's light slots change (its emissive lights): counted again
     try:
@@ -359,24 +469,84 @@ class Renderer[S](RendererControls[S]):
       self._apply_settings(new, old, buffers=buffers)
       raise
 
+  def _try_inplace_scalar_update(self, old: RenderSettings, new: RenderSettings) -> bool:
+    """Fast-paths pure scalar runtime updates in place without re-running `_configure()` (and
+    without bumping `_changed()` for GPU-buffer-backed fields so captured graphs stay valid)."""
+    diff = old.diff(new)
+    if not diff:
+      return True
+    keys = diff.keys()
+    if (
+      not keys <= (_INPLACE_BUFFER_FIELDS | _INPLACE_PARAMS_FIELDS)
+      or new.atmosphere.fog != old.atmosphere.fog
+      or (new.sensor.aberration > 0.0) != (old.sensor.aberration > 0.0)
+      or new.deferred_without_auto() != old.deferred_without_auto()
+      or new.grading.enabled != old.grading.enabled
+      or (self._exposure_locked and (new.deferred_without_auto() or new.grading.enabled))
+      or self._written_outputs(new) != self._written_outputs(old)
+    ):
+      return False
+    self.settings = new
+    if self._imaging is not None:
+      self._imaging.settings = new
+    if new.exposure.render_ev100() != old.exposure.render_ev100():
+      self._per_world.defaults.exposure.assign([exposure_from_ev100(new.exposure.render_ev100())])
+    if "grading.lut_strength" in keys:
+      if self._lut is not None:
+        self._lut.set_strength(new.grading.lut_strength)
+      self._settings_lut_strength = new.grading.lut_strength
+    if keys & {"atmosphere.start", "atmosphere.end", "atmosphere.haze"}:
+      fog = new.atmosphere
+      self._per_world.defaults.fog_range.assign([wp.vec3(fog.start, fog.end, fog.haze)])
+    if keys & {
+      "grading.kelvin",
+      "grading.tint",
+      "grading.lift",
+      "grading.gamma",
+      "grading.gain",
+      "grading.saturation",
+      "sensor.aberration",
+    }:
+      for name, value in transform.defaults(new).items():
+        self._per_world.renderer_default(name).assign([value])
+      self._tables.grading.update_static(new)
+    if keys & _INPLACE_PARAMS_FIELDS:
+      self._params.ambient = wp.vec3(*(float(c) * float(new.lighting.fill) for c in new.lighting.fill_color))
+      # `Params.ambient` is passed by value in captured graphs: bump version only when it changes.
+      self._changed()
+    return True
+
   def _apply_settings(self, old: RenderSettings, new: RenderSettings, *, buffers: Buffers | None = None) -> None:
     """Switches from settings `old` to `new`: their output buffers (`buffers` when given, else new
     ones keeping the bindings of the buffers that stay on), the default exposure, the Features."""
     self.settings = new
-    kinds = new.written_outputs()
-    if new.outputs != old.outputs or kinds != old.written_outputs():
+    kinds = self._written_outputs(new)
+    if new.outputs != old.outputs or kinds != self._written_outputs(old):
       if buffers is None:
         on = Buffers.bindable(kinds)
         buffers = self._new_buffers(kinds, {k: a for k, a in self._buffers.bound.items() if k in on})
       else:
         self._shadow_light = shadow_light(self.scene, kinds.shadow)
       self._buffers = buffers
-    # Also when only the contact AO or aa.post changed: their depth rides on every RGB camera.
-    self._rig.set_outputs(new.outputs, depth_with_rgb=new.depth_with_rgb())
+    # Also when only the contact AO, FXAA, SVGF, RTAO or TAA changed: depth/seg ride on RGB cameras.
+    self._rig.set_outputs(new.outputs, depth_with_rgb=new.depth_with_rgb(), seg_with_rgb=new.seg_with_rgb())
     if new.exposure.render_ev100() != old.exposure.render_ev100():
       # Written in place (the default exposure row keeps its identity: no new Frame field).
       self._per_world.defaults.exposure.assign([exposure_from_ev100(new.exposure.render_ev100())])
     self._configure()
+    # Changing reflection sampling mode or toggling GI/environment alters radiance discontinuously:
+    # clear surviving TAA/SVGF history and locked auto-exposure so the old mode does not ghost.
+    if new.reflections.mode != old.reflections.mode or new.gi.enabled != old.gi.enabled:
+      if self._taa is not None:
+        self._taa.reset(None)
+      if self._svgf is not None:
+        self._svgf.reset(None)
+    if new.gi.enabled != old.gi.enabled or new.environment.enabled != old.environment.enabled:
+      if self._imaging is not None:
+        self._imaging.reset(None)
+      if self._exposure_locked:
+        self._exposure_locked = False
+        self._sync_skip_display()
 
   def compile_status(self) -> CompileStatus:
     """What the renderer's kernels are doing: the modules still compiling in the background (the
@@ -397,59 +567,6 @@ class Renderer[S](RendererControls[S]):
     may use the device meanwhile (`raywarp.warm` waits so between its device steps)."""
     self._check_open("wait_compiles")
     self._backend.join_background()
-
-  def nearby_modules(
-    self, limit: int = nearby.LIMIT, outputs: Sequence[Outputs] = ()
-  ) -> nearby.Plan[launch.Unit] | nearby.Plan[warmup.WarpModule]:
-    """The modules of the settings one change from this renderer's (`nearby.changes`: the output
-    sets `outputs`, then every compile-time field over its domain) that its own frames do not
-    bind, at most `limit`, with their estimated creation time (`nearby.Plan`;
-    `Renderer.warm(nearby=...)` creates them): its OptiX modules, or on the software traversal its
-    first frames' Warp modules (each output set's megakernel among them). Host work only; none on
-    OptiX before the first frame (which makes the build)."""
-    self._check_open("nearby_modules")
-    ctx, dev = self.context(), device_caps(self.device)
-    casters = int(shadow_casters(self._scene_slots(None), self.per_world_fields).sum())
-
-    def resolve(s: RenderSettings) -> Resolution:
-      """`s` resolved on this renderer's scene and device (its tier memo)."""
-      return resolve_features(s, self._caps, self._per_world_decl, dev, casters=casters, tier_builds=self._tier_builds)
-
-    def changed(s: RenderSettings, r: Resolution) -> FrameContext[S]:
-      """This renderer's context at `s` resolved to `r`."""
-      return dataclasses.replace(
-        ctx,
-        settings=s,
-        features=r.features,
-        effective=r.effective,
-        camera_model=r.camera,
-        register_caps=registers.register_caps(s),
-      )
-
-    backend, device = self._backend, self.device
-    if isinstance(backend, SoftwareBackend):
-      return nearby.plan(
-        self.settings,
-        resolve,
-        lambda s, r: warmup.frame_modules(changed(s, r), backend),
-        own=warmup.frame_modules(ctx, backend),
-        limit=limit,
-        create=lambda todo, workers: warmup.load(device, todo, workers),
-        outputs=outputs,
-        kind="warp",
-      )
-    optix = getattr(backend, "optix", None)
-    if optix is None:
-      return nearby.Plan((), (), 0, create=lambda _units, _workers: (0, 0, 0.0))
-    return nearby.plan(
-      self.settings,
-      resolve,
-      lambda s, r: optix.frame_modules(changed(s, r)),
-      own=optix.frame_modules(ctx),
-      limit=limit,
-      create=lambda todo, workers: optix.create_modules(todo, workers=workers),
-      outputs=outputs,
-    )
 
   def update_gi(self, sim: S | None = None, *, updates: int = 1) -> None:
     """Runs `updates` GI probe updates now (periodic hysteresis), e.g. after changing the lights.
@@ -485,6 +602,7 @@ class Renderer[S](RendererControls[S]):
     and poses, its live camera tables (`LiveCameras`), the per-world colors with its hiding
     (`write_colors`), the derived per-world fields (`derived_fields.py`) and the per-world
     optics."""
+    self._frame_static_poses = sim is None and self._static_scene_poses
     t = self._per_world
     self.scene.binding.write_tables(sim)
     if t.poses is not None:
@@ -509,7 +627,7 @@ class Renderer[S](RendererControls[S]):
     found = self._display.get(key)
     if found is None:
       linear = color.inverse_display_transform(
-        color.srgb_to_linear(np.asarray(srgb, dtype=np.float64)), self._params.tone_mapper, self.device
+        color.srgb_to_linear(np.asarray(srgb, dtype=np.float64)), self._params.tone_mapper
       )
       if len(self._display) >= DISPLAY_COLORS:
         self._display.pop(next(iter(self._display)))
@@ -520,6 +638,7 @@ class Renderer[S](RendererControls[S]):
     """Resolves Features and Params from the settings (`resolve_features`, host only) and
     reconfigures the backend, the history and the shadow transmittance."""
     self._changed()
+    self._tables.light_pack.invalidate()
     dev = device_caps(self.device)
     if self._casters is None:
       self._casters = shadow_casters(self._scene_slots(None), self.per_world_fields)
@@ -530,11 +649,10 @@ class Renderer[S](RendererControls[S]):
       self._per_world_decl,
       dev,
       casters=int(casters.sum()) + len(self.scene.environment.suns),  # the suns cast shadows
-      tier_builds=self._tier_builds,
     )
-    refuse_unprebuilt(self.settings, resolved.choice, dev)
     self.features, self._params, self._build = resolved.effective, resolved.params, resolved.features
-    self._choice = resolved.choice
+    if self._decals_active() and self._build.out_word != 0:
+      self._build = dataclasses.replace(self._build, out_word=self._buffers.layout.word)
     self._relight = resolved.relight
     self._camera_model = resolved.camera
     self._arm_casters(casters)
@@ -545,16 +663,32 @@ class Renderer[S](RendererControls[S]):
     self._tables.prepare_diffuse(self.scene, enabled=self._build.diffuse_roughness or carrier.diffuse_roughness)
     self._tables.prepare_layers(self.scene, enabled=self._build.layered or carrier.layered)
     self._per_world.derived.specular_weight = self._build.specular_weight
-    self._tables.prepare_specular(self.scene, enabled=self._build.specular_weight or carrier.specular_weight)
     self._report_material_limits()
     backend = trace_backend.named(self.features.traversal)
     if type(self._backend) is not backend:
       self._backend.close()
       self._backend = backend()
     self._background = self._display_linear(self.settings.environment.background_color)
-    self._configure_imaging()
-    self._configure_area()
+    self._configure_lut()
     self._configure_sensor()
+    self._configure_imaging()
+    if self._exposure_locked and not self._inline_locked_auto_eligible():
+      self._exposure_locked = False
+    self._sync_skip_display()
+    self._configure_area()
+    self._configure_rtao()
+    self._configure_svgf()
+    self._configure_taa()
+    lp_setting = self.settings.reflections.local_probes
+    if not (lp_setting is True or (lp_setting == "auto" and bool(self._local_probe_specs))):
+      self._local_probes = None
+    post = self.settings.post
+    sensor = self.settings.sensor
+    self._rig.set_lens_optics(
+      aperture_radius=post.dof_aperture if post.dof_mode == "ray" else 0.0,
+      focus_distance=post.dof_focus_distance,
+      rolling_shutter=sensor.rolling_shutter if sensor.ray_rolling_shutter else 0.0,
+    )
     optics = self._per_world.optics
     if optics is None:
       if self._transmit_mode != self.settings.shadows.translucent:
@@ -587,6 +721,20 @@ class Renderer[S](RendererControls[S]):
     if scene.capabilities.diffuse_roughness and self.settings.openpbr.diffuse_roughness is False and key not in report.dropped:
       report.drop(key)
 
+  def _deferred_active(self) -> bool:
+    """Whether deferred display runs for the current settings, per-world look fields, active
+    decals, or a `log_hdr` 3D LUT."""
+    s = self.settings
+    want_display = s.outputs.rgb is not None or s.outputs.luminance is not None
+    has_look_pw = bool(self.per_world_fields & transform.PER_WORLD_FIELDS.keys())
+    lut_needs_hdr = self._lut is not None and self._lut.enabled and self._lut.input_space == "log_hdr"
+    return (
+      s.deferred_display()
+      or (has_look_pw and want_display)
+      or (self._decals_active() and want_display)
+      or (lut_needs_hdr and want_display)
+    )
+
   def _configure_imaging(self) -> None:
     """Writes the fog and look defaults (per-world tables start from them), turns the look rows
     on or off, and (re)builds the deferred display when the settings need it
@@ -596,17 +744,154 @@ class Renderer[S](RendererControls[S]):
     d.fog_range.assign([wp.vec3(fog.start, fog.end, fog.haze)])
     for name, value in transform.defaults(self.settings).items():
       self._per_world.renderer_default(name).assign([value])
-    self._tables.grading.configure(self.settings)
-    if not self.settings.deferred_display():
-      self._imaging = self._proxies = None
+    has_look_per_world = bool(self.per_world_fields & transform.PER_WORLD_FIELDS.keys())
+    self._tables.grading.configure(self.settings, per_world=has_look_per_world)
+    if not self._deferred_active():
+      self._imaging = self._proxies = self._handoff = None
       return
     if self._imaging is None:
       self._imaging = deferred.Imaging(self.device, self.nworld, list(self._rig.sizes))
-    self._imaging.configure(self.settings)
+    prev_auto = self._imaging.auto
+    prev_locked_params = (
+      (
+        prev_auto.metering.mode,
+        prev_auto.metering.key,
+        prev_auto.metering.compensation,
+        prev_auto.metering.min_ev,
+        prev_auto.metering.max_ev,
+      )
+      if prev_auto is not None
+      else None
+    )
+    need_exposed = self._sensor is not None and self._sensor.pixel_color_on
+    self._imaging.configure(self.settings, need_exposed=need_exposed)
+    cur_auto = self._imaging.auto
+    if self._exposure_locked and cur_auto is not None and prev_locked_params is not None:
+      cur_locked_params = (
+        cur_auto.metering.mode,
+        cur_auto.metering.key,
+        cur_auto.metering.compensation,
+        cur_auto.metering.min_ev,
+        cur_auto.metering.max_ev,
+      )
+      if cur_locked_params != prev_locked_params:
+        self._exposure_locked = False
     if self.settings.contact_ao() <= 0.0:
       self._proxies = None
     elif self._proxies is None:
       self._proxies = contact.ProxySet(self.scene, self.layout, self.nworld, list(self._rig.sizes))
+
+  def _configure_lut(self) -> None:
+    """Syncs `settings.grading.lut`, `lut_strength`, and `lut_input_space` into the persistent
+    3D LUT pass without clobbering a live LUT installed via `set_lut`."""
+    g = self.settings.grading
+    if self._lut is None:
+      if g.lut is None:
+        self._settings_lut = None
+        self._settings_lut_strength = g.lut_strength
+        self._settings_lut_input_space = g.lut_input_space
+        return
+      lut_pass = lut_lib.Lut3DPass(
+        self.device,
+        self.nworld,
+        list(self._rig.sizes),
+        strength=g.lut_strength,
+        input_space=g.lut_input_space,
+      )
+      lut_pass.set(g.lut, strength=g.lut_strength, input_space=g.lut_input_space)
+      self._lut = lut_pass
+      self._settings_lut = g.lut
+      self._settings_lut_strength = g.lut_strength
+      self._settings_lut_input_space = g.lut_input_space
+      return
+    if g.lut != self._settings_lut:
+      self._lut.set(g.lut, strength=g.lut_strength, input_space=g.lut_input_space)
+      self._settings_lut = g.lut
+      self._settings_lut_strength = g.lut_strength
+      self._settings_lut_input_space = g.lut_input_space
+    else:
+      if g.lut_strength != self._settings_lut_strength:
+        self._lut.set_strength(g.lut_strength)
+        self._settings_lut_strength = g.lut_strength
+      if g.lut_input_space != self._settings_lut_input_space:
+        self._lut.set_input_space(g.lut_input_space)
+        self._settings_lut_input_space = g.lut_input_space
+
+  def set_lut(
+    self,
+    lut: str | Path | lut_lib.CubeLUT | np.ndarray | AnyDeviceArray | None,
+    *,
+    strength: float | None = None,
+    domain_min: tuple[float, float, float] | None = None,
+    domain_max: tuple[float, float, float] | None = None,
+    world_indices: Sequence[int] | np.ndarray | AnyDeviceArray | None = None,
+    input_space: lut_lib.LutInputSpace | None = None,
+  ) -> None:
+    """Installs, swaps, or clears the post-display / fused 3D color-grading LUT on the fly.
+
+    Zero kernel recompilation. Swapping a LUT with matching `(M, N)` while active copies in place
+    on the GPU with zero CUDA-graph invalidation; toggling on/off or changing `(M, N)` reallocates
+    and bumps the renderer generation cleanly.
+
+    Args:
+      lut: preset name (`"identity"`, `"filmic"`, `"warm"`, `"cool"`, `"high_contrast"`,
+        `"vintage"`, `"bleach_bypass"`, `"robotics_night"`), `.cube` file path, `CubeLUT`,
+        `(N, N, N, 3)` single LUT or `(M, N, N, N, 3)` multi-world LUT bank (`np.ndarray` or
+        contiguous Warp `vec3` array indexed as `[b, g, r]`), or `None` to disable.
+      strength: blend factor in `[0, 1]` (None keeps the current LUT strength).
+      domain_min: optional `(r, g, b)` input domain lower bound override.
+      domain_max: optional `(r, g, b)` input domain upper bound override.
+      world_indices: optional `(nworld,)` int32 per-world LUT index map (None uses `world % M`).
+      input_space: `"display"` (sRGB display RGB, default) or `"log_hdr"` (log2-encoded
+        scene-linear HDR fused into `deferred_display`).
+
+    Raises:
+      RuntimeError: after `close`.
+      ValueError, TypeError, FileNotFoundError: for invalid LUT inputs, paths or parameters.
+    """
+    self._check_open("set_lut")
+    effective_space = (
+      input_space
+      if input_space is not None
+      else (self._lut.input_space if self._lut is not None else self.settings.grading.lut_input_space)
+    )
+    if effective_space == "log_hdr" and lut is not None and not self._buffers.layout.has("hdr"):
+      raise ValueError(
+        "log_hdr LUT input_space requires an HDR render pass "
+        "(e.g. Grading(lut=..., lut_input_space='log_hdr'), auto exposure, grading.enabled=True, or Outputs including 'hdr')"
+      )
+    if self._lut is None:
+      self._lut = lut_lib.Lut3DPass(
+        self.device,
+        self.nworld,
+        list(self._rig.sizes),
+        strength=self.settings.grading.lut_strength,
+        input_space=self.settings.grading.lut_input_space,
+      )
+    changed = self._lut.set(
+      lut,
+      strength=strength,
+      domain_min=domain_min,
+      domain_max=domain_max,
+      world_indices=world_indices,
+      input_space=input_space,
+    )
+    had_imaging = self._imaging is not None
+    need_imaging = self._deferred_active()
+    if had_imaging != need_imaging:
+      self._configure_sensor()
+      self._configure_imaging()
+      self._sync_skip_display()
+      changed = True
+    elif self._sensor is not None and self._sensor.deferred_on != need_imaging:
+      self._configure_sensor()
+      self._sync_skip_display()
+      changed = True
+    if changed:
+      if self._exposure_locked and not self._inline_locked_auto_eligible():
+        self._exposure_locked = False
+      self._sync_skip_display()
+      self._changed()
 
   def _configure_area(self) -> None:
     """(Re)builds the soft area shadows' pass while `shadows.area_rays` > 0
@@ -616,9 +901,35 @@ class Renderer[S](RendererControls[S]):
     elif self._area is None:
       self._area = area_shadows.AreaShadows(self.device, self.nworld, self._rig.sizes, self._rig.adr)
 
+  def _configure_rtao(self) -> None:
+    """(Re)builds the 1-spp RTAO pass while `lighting.rtao` is enabled."""
+    if not self.settings.rtao_enabled():
+      self._rtao = None
+    elif self._rtao is None:
+      self._rtao = rtao_lib.Rtao(self.device, self.nworld, self._rig.sizes, self._rig.adr)
+
+  def _configure_svgf(self) -> None:
+    """(Re)builds the batched SVGF denoiser while `post.denoiser == 'svgf'`."""
+    if not self.settings.svgf_enabled():
+      self._svgf = None
+      return
+    rtao = self.settings.rtao_enabled()
+    if self._svgf is None:
+      self._svgf = svgf_lib.SvgfDenoiser(self.device, self.nworld, self._rig.sizes, self._rig.adr, rtao=rtao)
+    else:
+      self._svgf.ensure_ao(rtao)
+
+  def _configure_taa(self) -> None:
+    """(Re)builds the 1-spp TAA pass while `aa.mode == 'taa'`."""
+    if not self.settings.taa_enabled():
+      self._taa = None
+    elif self._taa is None:
+      self._taa = taa_lib.Taa(self.device, self.nworld, self._rig.sizes, self._rig.adr)
+
   def _configure_sensor(self) -> None:
     """Writes the sensor's per-world defaults and (re)configures its pass while an effect or the
-    post anti-aliasing (`aa.post`) is on (`core/post/sensor/effects.py`; none otherwise)."""
+    post anti-aliasing (`aa.post` / `aa.mode='fxaa'`) is on (`core/post/sensor/effects.py`; none
+    otherwise)."""
     s = self.settings
     # A rectified pinhole pair: no ray bundle, orthographic, fisheye or distorted camera.
     pinhole = self._rig.rays is None and not self._rig.distortion and "camera.distortion" not in self.per_world_fields
@@ -629,12 +940,17 @@ class Renderer[S](RendererControls[S]):
       raise ValueError("per-world sensor fields act on the color: request outputs.rgb or outputs.luminance")
     for name, value in sensor_pass.defaults(s).items():
       self._per_world.renderer_default(name).assign([value])
-    if not (s.sensor.color() or s.aa.post or declared or s.sensor.depth != "off"):
+    if not (s.sensor.color() or s.aa.fxaa_enabled() or declared or s.sensor.depth != "off"):
       self._sensor = None
       return
     if self._sensor is None:
       self._sensor = sensor_pass.Sensor(self.device, self.nworld, self._rig.sizes)
-    self._sensor.configure(s, per_world=declared)
+    self._sensor.configure(
+      s,
+      per_world=declared,
+      noise_per_world="sensor.noise" in self.per_world_fields,
+      deferred_on=self._deferred_active(),
+    )
 
   def _configure_history(self) -> None:
     """(Re)allocates the motion output's state when its layout changed (a new one starts empty)."""
@@ -644,10 +960,20 @@ class Renderer[S](RendererControls[S]):
     # One image size for every camera with history (`resolve._temporal`); a kept history has it.
     size, motion, h = self._rig.sizes[0], self._buffers.motion, self._history
     status = self._buffers.layout.has("flow_status")
-    if h is not None and h.adopt(f, motion, status=status, resolution=size):
+    svgf = self.settings.svgf_enabled()
+    rtao = self.settings.rtao_enabled()
+    if h is not None and h.adopt(f, motion, status=status, resolution=size, svgf=svgf, rtao=rtao):
       return
     self._history = history_lib.History(
-      f, nworld=self.nworld, ncam=self.ncam, resolution=size, motion=motion, status=status, device=self.device
+      f,
+      nworld=self.nworld,
+      ncam=self.ncam,
+      resolution=size,
+      motion=motion,
+      status=status,
+      device=self.device,
+      svgf=svgf,
+      rtao=rtao,
     )
 
   def reset_history(self, worlds: wp.array[bool, [int]] | None = None) -> None:
@@ -662,22 +988,140 @@ class Renderer[S](RendererControls[S]):
       RuntimeError: after `close`.
     """
     self._check_open("reset_history")
-    if worlds is not None and (worlds.dtype != wp.bool or worlds.shape != (self.nworld,) or worlds.device != self.device):
-      raise ValueError(
-        f"reset_history(worlds): a bool ({self.nworld},) array on {self.device}, "
-        f"not {wp.types.type_repr(worlds.dtype)} {worlds.shape} on {worlds.device}"
-      )
+    if worlds is not None:
+      if not isinstance(worlds, wp.array):
+        raise TypeError(f"reset_history(worlds): expected a Warp bool ({self.nworld},) array, got {type(worlds).__name__}")
+      if not worlds.is_contiguous:
+        raise ValueError("reset_history(worlds): array must be contiguous")
+      if worlds.dtype != wp.bool or worlds.shape != (self.nworld,) or wp.get_device(worlds.device) != self.device:
+        raise ValueError(
+          f"reset_history(worlds): a bool ({self.nworld},) array on {self.device}, "
+          f"not {wp.types.type_repr(worlds.dtype)} {worlds.shape} on {worlds.device}"
+        )
     if self._history is not None:
       self._backend.prepare(self.context())  # after the background compiles
     self._reset_worlds(worlds)
 
+  def _upload_reset_mask(self, host_mask: np.ndarray[[int], np.dtype[np.bool_]]) -> wp.array[bool, [int]]:
+    """Uploads a host `(nworld,)` bool mask into the reusable device reset mask buffer."""
+    if self._reset_id_mask is None:
+      self._reset_id_mask = wp.zeros(self.nworld, dtype=bool, device=self.device)
+    self._reset_id_mask.assign(host_mask)
+    return self._reset_id_mask
+
+  def _coerce_reset_warp(self, worlds: wp.array) -> wp.array[bool, [int]]:
+    """Validates a Warp bool mask or 1D int32/int64 world-id array into a `(nworld,)` bool mask."""
+    if not worlds.is_contiguous:
+      raise ValueError("reset_worlds(worlds): Warp array must be contiguous")
+    if wp.get_device(worlds.device) != self.device:
+      raise ValueError(f"reset_worlds(worlds): array must be on {self.device}, got {worlds.device}")
+    if worlds.dtype == wp.bool:
+      if worlds.shape != (self.nworld,):
+        raise ValueError(f"reset_worlds(worlds): bool mask must have shape ({self.nworld},), got {worlds.shape}")
+      return cast("wp.array[bool, [int]]", worlds)
+    if worlds.dtype in (wp.int32, wp.int64):
+      if worlds.ndim != 1:
+        raise ValueError(f"reset_worlds(worlds): integer id array must be 1D, got shape {worlds.shape}")
+      if self._reset_id_mask is None:
+        self._reset_id_mask = wp.zeros(self.nworld, dtype=bool, device=self.device)
+      history_lib.scatter_world_ids(
+        cast("wp.array[wp.int32, [int]] | wp.array[wp.int64, [int]]", worlds),
+        self._reset_id_mask,
+      )
+      return self._reset_id_mask
+    raise ValueError(
+      f"reset_worlds(worlds): expected bool, int32 or int64 Warp array, got {wp.types.type_repr(worlds.dtype)}"
+    )
+
+  def _coerce_reset_host(self, worlds: np.ndarray | Sequence[int]) -> wp.array[bool, [int]]:
+    """Validates a NumPy bool/int array or int sequence into a `(nworld,)` device bool mask."""
+    if isinstance(worlds, np.ndarray):
+      if worlds.dtype == np.bool_:
+        if worlds.shape != (self.nworld,):
+          raise ValueError(f"reset_worlds(worlds): bool mask must have shape ({self.nworld},), got {worlds.shape}")
+        return self._upload_reset_mask(np.ascontiguousarray(worlds, dtype=np.bool_))
+      if not np.issubdtype(worlds.dtype, np.integer):
+        raise ValueError(f"reset_worlds(worlds): expected bool or integer NumPy array, got {worlds.dtype}")
+      if worlds.ndim != 1:
+        raise ValueError(f"reset_worlds(worlds): integer id array must be 1D, got shape {worlds.shape}")
+      if worlds.size and (int(worlds.min()) < 0 or int(worlds.max()) >= self.nworld):
+        raise ValueError(f"reset_worlds(worlds): world ids must be in [0, {self.nworld})")
+      host_mask = np.zeros(self.nworld, dtype=np.bool_)
+      host_mask[worlds] = True
+      return self._upload_reset_mask(host_mask)
+    host_mask = np.zeros(self.nworld, dtype=np.bool_)
+    for idx in worlds:
+      if isinstance(idx, bool) or not isinstance(idx, (int, np.integer)):
+        raise TypeError(f"reset_worlds(worlds): sequence entries must be int, got {type(idx).__name__}")
+      w = int(idx)
+      if w < 0 or w >= self.nworld:
+        raise ValueError(f"reset_worlds(worlds): world id {w} out of [0, {self.nworld})")
+      host_mask[w] = True
+    return self._upload_reset_mask(host_mask)
+
+  def reset_worlds(
+    self,
+    worlds: wp.array[bool, [int]]
+    | wp.array[wp.int32, [int]]
+    | wp.array[wp.int64, [int]]
+    | np.ndarray
+    | Sequence[int]
+    | None = None,
+  ) -> None:
+    """Ergonomic per-world episode reset and DR invalidation hook.
+
+    Accepts `None` (all worlds), a contiguous `(nworld,)` Warp `bool` mask, a 1D Warp `int32` or
+    `int64` world-id array (zero host sync, CUDA-graph capturable), a NumPy bool mask or integer
+    id array, or a Python sequence of integer world ids (e.g. `[0, 5, 11]`). Resets motion
+    history, TAA, SVGF, RTAO, auto-exposure, sensor noise sequence, and GI relight state for only
+    the selected worlds.
+
+    Raises:
+      TypeError, ValueError: for unsupported types, bad shapes/dtypes/devices, or out-of-range ids.
+      RuntimeError: after `close`.
+    """
+    self._check_open("reset_worlds")
+    if worlds is None:
+      mask = None
+    elif isinstance(worlds, wp.array):
+      mask = self._coerce_reset_warp(worlds)
+    elif isinstance(worlds, np.ndarray) or (isinstance(worlds, Sequence) and not isinstance(worlds, (str, bytes))):
+      mask = self._coerce_reset_host(worlds)
+    else:
+      raise TypeError(
+        "reset_worlds(worlds): expected None, Warp bool/int32/int64 array, NumPy array, or int sequence, "
+        f"got {type(worlds).__name__}"
+      )
+    if self._history is not None:
+      self._backend.prepare(self.context())
+    self._reset_worlds(mask)
+
   def _reset_worlds(self, worlds: wp.array[bool, [int]] | None) -> None:
-    """Restarts the masked worlds' temporal state (None: all): history, metered exposure, sensor
-    noise sequence (device work; the history after the background compiles)."""
+    """Restarts the masked worlds' temporal state (None: all): history, RTAO, SVGF moments/hist_len,
+    TAA history, metered exposure, GI relight, and sensor noise sequence (device work only,
+    graph-capturable)."""
+    if self._in_capture:
+      self._capture_reset_seen = True
     if self._history is not None:
       self._history.reset(worlds)
+    if self._rtao is not None:
+      self._rtao.reset(worlds)
+    if self._svgf is not None:
+      self._svgf.reset(worlds)
+    if self._taa is not None:
+      self._taa.reset(worlds)
     if self._imaging is not None:
       self._imaging.reset(worlds)
+    capturing = device_caps(self.device).capturing()
+    if self._baked.gi is not None:
+      if self._baked.gi.relight is not None:
+        self._baked.gi.relight.request(worlds)
+      if not capturing:
+        self._baked.mark_reset()
+    if self._exposure_locked and not capturing:
+      self._exposure_locked = False
+      self._sync_skip_display()
+      self._changed()
     if self._sensor is not None:
       self._sensor.reset(worlds)
 
@@ -698,9 +1142,28 @@ class Renderer[S](RendererControls[S]):
     """The slots of the call without the per-world overrides (`PerWorldTables.scene_slots`)."""
     return self._per_world.scene_slots(self.scene, sim, emissive_lights=self.settings.lighting.emissive_lights)
 
+  def _lights_are_static(self, frame: Frame) -> bool:
+    """Whether every light and sun-env table read by `LightPack.pack` is immutable."""
+    if self._per_world_lights_or_env:
+      return False
+    for attr, allowed in self._static_light_ids.items():
+      if id(getattr(frame, attr)) not in allowed:
+        return False
+    if self._tables.light_pack.has_suns:
+      d = self._per_world.defaults
+      if frame.env_id is not d.env_id or frame.env_intensity is not d.env_intensity or frame.env_yaw is not d.env_yaw:
+        return False
+    return True
+
   def _pack_lights(self, frame: Frame) -> None:
     """Packs the frame's lights (`shade/lights/pack.py`) before anything reads them."""
-    if self._tables.light_pack.pack(frame, len(self.scene.environment.maps.scale), env_lit=self.features.env_lit):
+    if self._tables.light_pack.pack(
+      frame,
+      len(self.scene.environment.maps.scale),
+      env_lit=self.features.env_lit,
+      static=self._lights_are_static(frame),
+      worlds=self._tables.launch_worlds,
+    ):
       self._changed()  # a new packed table (rows changed): kernel structs and graphs are stale
 
   def _configure_order(self) -> None:
@@ -713,7 +1176,10 @@ class Renderer[S](RendererControls[S]):
     """Checks the frames' lights against the potential `casters` while one more would turn the
     shadow budget on (`validator_kernels.Word.CASTERS`), else not."""
     cap, f = self.settings.shadows.max_casters or 0, self.features
-    armed = f.shadows and f.budget == 0 and 0 < cap < len(casters) and not casters.all()
+    armed = f.shadows and (
+      (f.budget == 0 and 0 < cap < len(casters) and not casters.all())
+      or (len(casters) > 0 and not casters.any())
+    )
     v = self._watch.validator
     v.casters = wp.array(casters, dtype=bool, device=self.device) if armed else None
 
@@ -746,16 +1212,18 @@ class Renderer[S](RendererControls[S]):
       software=self._software,
       tables=self._tables,
       light_grid=b.grid,
+      light_bvh=b.light_bvh,
       gi=b.gi,
+      local_probes=self._local_probes,
       background=self._background,
       per_world_fields=self.per_world_fields,
       dynamic_lights=self._dynamic_lights,
       generation=(self._generation, b.generation),
       shadow_light=self._shadow_light,
-      register_caps=registers.register_caps(self.settings),
       reference_exposure=self._per_world.defaults.exposure,
       emission_varies=self._emission_varies,
       view_exposure=self._imaging.auto.view if self._imaging is not None and self._imaging.auto is not None else None,
+      static_poses=self._frame_static_poses,
     )
 
   def render(
@@ -823,6 +1291,34 @@ class Renderer[S](RendererControls[S]):
       first_image.check(self.outputs, self.nworld)
     return self.outputs
 
+  def profile(
+    self,
+    sim: S | None = None,
+    *,
+    seed: int | wp.array[wp.int32, [1]] = 0,
+    active: wp.array[wp.int32, [int]] | None = None,
+    warmup: int = 0,
+    repeats: int = 1,
+  ) -> profiler.RenderProfile:
+    """Profiles per-pass frame timings, launch counts, and VRAM hierarchy.
+
+    Executes `warmup` unmeasured frames followed by `repeats` measured eager frames, timing each
+    pipeline stage via CUDA events on GPU or wall-clock `perf_counter` on CPU. Normal `render()`
+    calls incur zero profiling overhead.
+
+    Args:
+      sim: simulator state passed to each frame (None for static scenes).
+      seed: render seed (int32 or one-element int32 array on the renderer's device).
+      active: optional active world id list (as in `render`).
+      warmup: number of unmeasured warmup frames (>= 0).
+      repeats: number of measured frames averaged into the returned profile (>= 1).
+
+    Returns:
+      `profiler.RenderProfile` with per-pass timings, launch counts, VRAM breakdown, `.to_dict()`,
+      and `.summary()`.
+    """
+    return profiler.profile_renderer(self, sim, seed=seed, active=active, warmup=warmup, repeats=repeats)
+
   def _replayed(self) -> None:
     """Counts a frame of a `capture` graph's replay (`graph.Replayable`; `camera_info`'s frame
     index)."""
@@ -831,16 +1327,28 @@ class Renderer[S](RendererControls[S]):
   def _use_active(self, active: wp.array[wp.int32, [int]] | None) -> None:
     """Takes the render's active worlds (`ActiveWorlds.use`): a new list length or skip table
     rebuilds the kernel structs (and graphs); back to every world, the skipped ones restart their
-    temporal state."""
+    temporal state and any pending invalid-id flag is drained and checked before detaching."""
     a = self._active
     before = a.skip
     if not a.use(active):
       return
     self._tables.world_skip, self._tables.launch_worlds = a.skip, a.units
     self._watch.validator.set_world_ids(a.invalid if active is not None else None)
+    if active is not None and self._exposure_locked:
+      self._exposure_locked = False
+      self._sync_skip_display()
     self._changed()
     if active is None:
+      bad = 0
+      if not device_caps(self.device).capturing():
+        bad = int(host_copy(a.invalid)[0])
+      a.invalid.zero_()
       self._reset_worlds(before)
+      if bad:
+        raise ValueError(
+          "render(active=...) ids must be distinct world ids in [0, nworld) or -1 (a hole); "
+          "an invalid or repeated id is not rendered meanwhile"
+        )
 
   def eager_frame(self, sim: S | None, seed: wp.array[wp.int32, [1]], *, polled: bool) -> None:
     """Enqueues the frame's work (recorded when the device's stream is capturing); `polled`: the
@@ -859,7 +1367,7 @@ class Renderer[S](RendererControls[S]):
     frame = self._per_world.frame(slots, absent=self._absent, env_lit=self.features.env_lit)
     self._pack_lights(frame)
     look = {name: self._per_world.renderer_field(name) for name in transform.PER_WORLD_FIELDS}
-    self._tables.grading.prepare(look)
+    self._tables.grading.prepare(look, worlds=self._tables.launch_worlds)
     self._rig.pose(
       slots.get("camera.pos"),
       slots.get("camera.rot"),
@@ -870,17 +1378,32 @@ class Renderer[S](RendererControls[S]):
     )
     history = self._history
     if history is not None:
-      history.begin(frame, self._rig.pos, self._rig.rot)
+      auto = self._imaging.auto if self._imaging is not None else None
+      history.begin(
+        frame,
+        self._rig.pos,
+        self._rig.rot,
+        taa=self.settings.taa_enabled(),
+        svgf=self.settings.svgf_enabled(),
+        rtao=self.settings.rtao_enabled(),
+        auto_valid=auto.valid if auto is not None else None,
+        auto_view=auto.view if auto is not None else None,
+      )
     ctx = self.context()  # after the validation's refits
     backend.refit(ctx, frame)
     ctx = self._bake(ctx, frame)
+    ctx = self._ensure_local_probes(ctx, frame)
     if self.features.counters:
       self._tables.counters.zero_()
     backend.launch(ctx, frame, seed)
-    self._run_area(ctx, frame)
-    self._end_frame(frame)
+    self._run_area(ctx, frame, seed)
+    self._run_rtao(ctx, frame, seed)
+    self._run_svgf(ctx, frame)
+    self._run_decals(frame)
     self._run_imaging(frame)
+    self._end_frame(frame)
     self._run_sensor(frame, seed)
+    self._run_lut()
     capturing = device_caps(self.device).capturing()
     every = tuning.current().validate_every
     self._watch.end(sim, frame, self.features, every=every, capturing=capturing)
@@ -895,6 +1418,113 @@ class Renderer[S](RendererControls[S]):
       return ctx
     self._changed()
     return self.context()
+
+  # Batched GPU ray queries (zero recompile; reuses WavefrontRenderer thin tracer) -----------------
+
+  def _prepare_query_frame(self, call: str, sim: S | None) -> tuple[WavefrontRenderer, FrameContext[S], Frame]:
+    """Prepares poses, camera rig, and acceleration structures for a batched ray query without
+    recompiling any kernels."""
+    self._check_open(call)
+    self._check_sim(sim)
+    self._backend.prepare(self.context())
+    self._device_writes(sim)
+    slots = self._scene_slots(sim)
+    frame = self._per_world.frame(slots, absent=self._absent, env_lit=self.features.env_lit)
+    self._rig.pose(
+      slots.get("camera.pos"),
+      slots.get("camera.rot"),
+      frame.camera_fovy,
+      frame.camera_intrinsics,
+      frame.camera_distortion,
+      self._tables.launch_worlds,
+    )
+    ctx = self.context()
+    self._backend.refit(ctx, frame)
+    wf = self._backend.wavefront_renderer(ctx, frame)
+    return wf, ctx, frame
+
+  def probe_rays(
+    self,
+    origins: AnyDeviceArray | np.ndarray | Sequence[Sequence[float]] | Sequence[float],
+    directions: AnyDeviceArray | np.ndarray | Sequence[Sequence[float]] | Sequence[float],
+    *,
+    world_ids: int | np.integer | AnyDeviceArray | np.ndarray | Sequence[int] | None = None,
+    max_dist: float | AnyDeviceArray | np.ndarray | Sequence[float] = queries.DEFAULT_MAX_DIST,
+    cull: bool = True,
+    sim: S | None = None,
+  ) -> queries.RayHits:
+    """Traces a batch of arbitrary `(origin, direction)` rays against the current scene using the
+    active Wavefront thin tracer (OptiX hardware or Software BVH) with zero recompiles."""
+    wf, ctx, frame = self._prepare_query_frame("probe_rays", sim)
+    return queries.probe_rays_batched(
+      wf,
+      ctx,
+      frame,
+      origins,
+      directions,
+      world_ids=world_ids,
+      max_dist=max_dist,
+      cull=cull,
+    )
+
+  def pick_pixel(
+    self,
+    px: int | np.integer | AnyDeviceArray | np.ndarray | Sequence[int],
+    py: int | np.integer | AnyDeviceArray | np.ndarray | Sequence[int],
+    *,
+    camera: int | str | AnyDeviceArray | np.ndarray | Sequence[int] = 0,
+    world_ids: int | np.integer | AnyDeviceArray | np.ndarray | Sequence[int] | None = None,
+    sim: S | None = None,
+  ) -> queries.RayHits:
+    """Traces batched primary camera picking rays for pixel coordinates `(px, py)` using the active
+    Wavefront thin tracer with zero recompiles."""
+    wf, ctx, frame = self._prepare_query_frame("pick_pixel", sim)
+    cam_names = tuple(c.mount or "" for c in self.cameras)
+    return queries.pick_pixel_batched(
+      wf,
+      ctx,
+      frame,
+      px,
+      py,
+      camera=camera,
+      world_ids=world_ids,
+      camera_names=cam_names,
+    )
+
+  def sample_free_space(
+    self,
+    centers: AnyDeviceArray | np.ndarray | Sequence[Sequence[float]] | Sequence[float] | None = None,
+    *,
+    bounds: tuple[Sequence[float], Sequence[float]] | None = None,
+    count: int | None = None,
+    seed: int = 0,
+    world_ids: int | np.integer | AnyDeviceArray | np.ndarray | Sequence[int] | None = None,
+    n_directions: int = 26,
+    clearance: float | AnyDeviceArray | np.ndarray | Sequence[float] = 0.0,
+    max_dist: float = queries.DEFAULT_MAX_DIST,
+    sim: S | None = None,
+  ) -> queries.FreeSpaceSamples:
+    """Evaluates batched robotics free-space clearance and inside-geometry status at candidate 3D
+    points using unculled Fibonacci-sphere ray fans with zero recompiles."""
+    wf, ctx, frame = self._prepare_query_frame("sample_free_space", sim)
+    return queries.sample_free_space_batched(
+      wf,
+      ctx,
+      frame,
+      centers,
+      bounds=bounds,
+      count=count,
+      seed=seed,
+      world_ids=world_ids,
+      n_directions=n_directions,
+      clearance=clearance,
+      max_dist=max_dist,
+    )
+
+  @property
+  def free_space(self) -> queries.FreeSpace:
+    """Returns a `FreeSpace` sampler bound to this renderer (`r.free_space.sample(...)`)."""
+    return queries.FreeSpace(self)
 
   def _seed_array(self, seed: int | wp.array[wp.int32, [1]]) -> wp.array[wp.int32, [1]]:
     """The seed array of a render: a validated device seed, or the renderer's reusable one-element
@@ -914,22 +1544,510 @@ class Renderer[S](RendererControls[S]):
     if self._history is not None:
       self._history.end(frame, self._rig.pos, self._rig.rot, world_skip=self._tables.world_skip)
 
-  def _run_area(self, ctx: FrameContext[S], frame: Frame) -> None:
-    """The soft area shadows' pass over the frame's HDR image (`shade/shadows/area.py`; none
-    when off)."""
+  def set_local_probes(self, specs: Sequence[local_probes_lib.LocalProbeSpec] | None) -> None:
+    """Sets or clears authored local box-projected reflection probes for the next render."""
+    self._check_open("set_local_probes")
+    self._local_probe_specs = tuple(specs) if specs else None
+    self._local_probes = None
+    self._changed()
+
+  def _decals_active(self) -> bool:
+    """Whether projected screen-space decals are currently installed."""
+    return self._decals is not None and self._decals.shape[1] > 0
+
+  def _written_outputs(self, settings: RenderSettings) -> Outputs:
+    """Outputs written by the render kernels: `settings.written_outputs()` plus internal HDR for
+    per-world grading/aberration and linear float32 `hdr`, `position`, and `normal` while
+    projected decals are active."""
+    out = settings.written_outputs()
+    if (
+      bool(self.per_world_fields & transform.PER_WORLD_FIELDS.keys())
+      and settings.outputs.shaded
+      and out.hdr is None
+    ):
+      out = dataclasses.replace(out, hdr=FloatOutput(dtype="float16", sqrt=True))
+    if not self._decals_active():
+      return out
+    req = settings.outputs
+    if req.hdr is not None and (req.hdr.dtype != "float32" or req.hdr.sqrt):
+      raise ValueError("decals require a float32 linear outputs.hdr")
+    if req.position is not None and req.position.dtype != "float32":
+      raise ValueError("decals require a float32 outputs.position")
+    if req.normal is not None and req.normal.dtype != "float32":
+      raise ValueError("decals require a float32 outputs.normal")
+    hdr = FloatOutput() if (out.hdr is None or out.hdr.dtype != "float32" or out.hdr.sqrt) else out.hdr
+    pos = FloatOutput() if out.position is None else out.position
+    nrm = NormalOutput(frame="shading") if (out.normal is None or out.normal.dtype != "float32") else out.normal
+    if hdr == out.hdr and pos == out.position and nrm == out.normal:
+      return out
+    return dataclasses.replace(out, hdr=hdr, position=pos, normal=nrm)
+
+  def _parse_decals_seq(
+    self,
+    decals: Sequence[decals_lib.Decal] | Sequence[Sequence[decals_lib.Decal]],
+  ) -> tuple[int, int, wp.array[decals_lib.Decal, [int, int]] | None]:
+    """Converts a 1D or 2D Python sequence of `Decal` structs into `(m, k, host_2d)`."""
+    if len(decals) == 0:
+      return 0, 0, None
+    first = decals[0]
+    if getattr(first, "_cls", None) is decals_lib.Decal:
+      items = list(decals)
+      if not all(getattr(d, "_cls", None) is decals_lib.Decal for d in items):
+        raise TypeError("every entry of decals must be a Decal struct")
+      m, k = 1, len(items)
+      src = wp.array(items, dtype=decals_lib.Decal, device="cpu").reshape((m, k))
+      return m, k, cast("wp.array[decals_lib.Decal, [int, int]]", src)
+    seq_rows: list[Sequence[decals_lib.Decal]] = []
+    for r in decals:
+      if not isinstance(r, Sequence) or isinstance(r, (str, bytes)):
+        raise TypeError("decals must be a Decal sequence, (M, K) Decal sequence, ndarray, or Warp array")
+      seq_rows.append(r)
+    m = len(seq_rows)
+    if m not in (1, self.nworld):
+      raise ValueError(f"per-world decals must have 1 or nworld ({self.nworld}) rows, got {m}")
+    k = len(seq_rows[0])
+    if any(len(r) != k for r in seq_rows):
+      raise ValueError("every per-world decal row must have the same length")
+    if k == 0:
+      return 0, 0, None
+    flat = [d for r in seq_rows for d in r]
+    if not all(getattr(d, "_cls", None) is decals_lib.Decal for d in flat):
+      raise TypeError("every entry of decals must be a Decal struct")
+    src = wp.array(flat, dtype=decals_lib.Decal, device="cpu").reshape((m, k))
+    return m, k, cast("wp.array[decals_lib.Decal, [int, int]]", src)
+
+  def _parse_decals(
+    self,
+    decals: Sequence[decals_lib.Decal] | Sequence[Sequence[decals_lib.Decal]] | np.ndarray | AnyDeviceArray | None,
+  ) -> tuple[int, int, wp.array[decals_lib.Decal, [int, int]] | None]:
+    """Validates and normalizes `set_decals` input to `(m, k, src_2d)` (`src_2d is None`: off)."""
+    if decals is None:
+      return 0, 0, None
+    if isinstance(decals, wp.array):
+      if not wp.types.types_equal(decals.dtype, decals_lib.Decal):
+        raise TypeError(f"decals Warp array must have dtype Decal, got {wp.types.type_repr(decals.dtype)}")
+      if decals.ndim not in (1, 2):
+        raise ValueError(f"decals array must be 1D or 2D, got {decals.ndim}D")
+      arr2 = decals.reshape((1, int(decals.shape[0]))) if decals.ndim == 1 else decals
+      m, k = int(arr2.shape[0]), int(arr2.shape[1])
+      if m not in (1, self.nworld):
+        raise ValueError(f"decals first axis must be 1 or nworld ({self.nworld}), got {m}")
+      return (0, 0, None) if k == 0 else (m, k, cast("wp.array[decals_lib.Decal, [int, int]]", arr2))
+    if isinstance(decals, np.ndarray):
+      if decals.ndim not in (1, 2):
+        raise ValueError(f"decals array must be 1D or 2D, got {decals.ndim}D")
+      arr2 = decals.reshape(1, decals.shape[0]) if decals.ndim == 1 else decals
+      m, k = int(arr2.shape[0]), int(arr2.shape[1])
+      if m not in (1, self.nworld):
+        raise ValueError(f"decals first axis must be 1 or nworld ({self.nworld}), got {m}")
+      if k == 0:
+        return 0, 0, None
+      src = wp.array(np.ascontiguousarray(arr2), dtype=decals_lib.Decal, device="cpu")
+      return m, k, cast("wp.array[decals_lib.Decal, [int, int]]", src)
+    if isinstance(decals, Sequence) and not isinstance(decals, (str, bytes)):
+      return self._parse_decals_seq(decals)
+    raise TypeError(f"decals must be None, a sequence of Decal, ndarray, or Warp array, got {type(decals).__name__}")
+
+  def set_decals(
+    self,
+    decals: Sequence[decals_lib.Decal] | Sequence[Sequence[decals_lib.Decal]] | np.ndarray | AnyDeviceArray | None,
+  ) -> None:
+    """Installs, updates, or clears projected OBB screen-space decals (`core/post/decals.py`).
+
+    Zero cost when disabled (`None` or empty). Updating decals with the same `(M, K)` shape while
+    active copies in place on the device with zero CUDA-graph invalidation; toggling on/off or
+    changing `(M, K)` updates the pass cleanly.
+
+    Args:
+      decals: `None` or empty sequence to disable; a 1D sequence / array of `K` `Decal` structs
+        (shared across all worlds); or a 2D `(M, K)` sequence / host array / Warp `Decal` array
+        with `M in (1, nworld)`.
+
+    Raises:
+      RuntimeError: after `close`.
+      TypeError, ValueError: for invalid decal inputs or incompatible float16/sqrt output specs.
+    """
+    self._check_open("set_decals")
+    m, k, src = self._parse_decals(decals)
+    was_active = self._decals_active()
+    old_written = self._written_outputs(self.settings)
+
+    if src is None:
+      if self._decal_passes is not None:
+        self._decal_passes.clear()
+        self._decal_passes = None
+      self._decal_batched = None
+      self._decal_sensor_sizes = None
+      self._decal_conservative = None
+      if not was_active:
+        return
+      self._decals = None
+      self._reconfigure_decals(old_written)
+      return
+
+    # Validate output compatibility before mutating state.
+    req = self.settings.outputs
+    if req.hdr is not None and (req.hdr.dtype != "float32" or req.hdr.sqrt):
+      raise ValueError("decals require a float32 linear outputs.hdr")
+    if req.position is not None and req.position.dtype != "float32":
+      raise ValueError("decals require a float32 outputs.position")
+    if req.normal is not None and req.normal.dtype != "float32":
+      raise ValueError("decals require a float32 outputs.normal")
+
+    ncam = len(self._rig.sizes)
+    uniform_cams = ncam >= 2 and all(sz == self._rig.sizes[0] for sz in self._rig.sizes)
+    if uniform_cams:
+      if self._decal_batched is None:
+        w0, h0 = self._rig.sizes[0]
+        self._decal_batched = decals_lib.DecalPass(self.device, self.nworld * ncam, w0, h0)
+      ss_list: list[tuple[float, float]] = []
+      cons_list: list[int] = []
+      for spec, sz in zip(self._rig.specs, self._rig.sizes, strict=True):
+        _, cs = conformed(spec, sz)
+        ss_list.append((float(cs[0]), float(cs[1])))
+        cons_list.append(
+          1
+          if (
+            spec.projection != "perspective"
+            or spec.distortion is not None
+            or "camera.distortion" in self.per_world_fields
+            or self._rig.rays is not None
+          )
+          else 0
+        )
+      self._decal_sensor_sizes = wp.array(ss_list, dtype=wp.vec2, device=self.device)
+      self._decal_conservative = wp.array(cons_list, dtype=int, device=self.device)
+    elif not self._decal_passes:
+      self._decal_passes = [decals_lib.DecalPass(self.device, self.nworld, w, h) for w, h in self._rig.sizes]
+
+    shape_changed = self._decals is None or tuple(self._decals.shape) != (m, k)
+    if shape_changed:
+      self._decals = wp.empty((m, k), dtype=decals_lib.Decal, device=self.device)
+    assert self._decals is not None
+    wp.copy(self._decals, src)
+
+    if not was_active:
+      self._reconfigure_decals(old_written)
+    elif shape_changed:
+      self._changed()
+
+  def _reconfigure_decals(self, old_written: Outputs) -> None:
+    """Rebuilds output buffers (if needed) and reconfigures imaging/backend when decals toggle."""
+    new_written = self._written_outputs(self.settings)
+    if new_written != old_written:
+      on = Buffers.bindable(new_written)
+      self._buffers = self._new_buffers(new_written, {k: a for k, a in self._buffers.bound.items() if k in on})
+    self._configure()
+
+  def _run_decals(self, frame: Frame) -> None:
+    """Projects active OBB decals onto linear HDR (and optional roughness) before display."""
+    decals = self._decals
+    passes = self._decal_passes
+    batched = self._decal_batched
+    if decals is None or (passes is None and batched is None) or decals.shape[1] <= 0:
+      return
+    hdr_flat = self._buffers.flat.get("hdr")
+    pos_flat = self._buffers.flat.get("position")
+    nrm_flat = self._buffers.flat.get("normal")
+    if hdr_flat is None or pos_flat is None or nrm_flat is None:
+      return
+    if hdr_flat.dtype != wp.vec3 or pos_flat.dtype != wp.vec3 or nrm_flat.dtype != wp.vec3:
+      return
+    rgh_flat = self._buffers.flat.get("roughness")
+    rgh_ok = rgh_flat is not None and rgh_flat.dtype == wp.float32
+    hdr_v = cast("wp.array[wp.vec3, [int, int]]", hdr_flat)
+    pos_v = cast("wp.array[wp.vec3, [int, int]]", pos_flat)
+    nrm_v = cast("wp.array[wp.vec3, [int, int]]", nrm_flat)
+    rgh_v = cast("wp.array[float, [int, int]]", rgh_flat) if rgh_ok and rgh_flat is not None else None
+    if (
+      batched is not None
+      and self._decal_sensor_sizes is not None
+      and self._decal_conservative is not None
+    ):
+      batched.apply_batched_flat(
+        decals,
+        cam_pos=self._rig.pos,
+        cam_rot=self._rig.rot,
+        cam_fovy_deg=frame.camera_fovy,
+        lens=self._rig.lens,
+        sensor_sizes=self._decal_sensor_sizes,
+        conservative_flags=self._decal_conservative,
+        ncam=len(self._rig.sizes),
+        position=pos_v,
+        normal=nrm_v,
+        color_buf=hdr_v,
+        roughness_buf=rgh_v,
+        cam_intrinsics=frame.camera_intrinsics,
+        world_skip=self._active.skip,
+        worlds=self._tables.launch_worlds,
+      )
+      return
+    assert passes is not None
+    for cam, (spec, (width, height), adr, dpass) in enumerate(
+      zip(self._rig.specs, self._rig.sizes, self._rig.adr, passes, strict=True)
+    ):
+      if (self._rig.wants[cam] & kernel_structs.WANT_RGB) == 0:
+        continue
+      hdr_3d = camera_view(hdr_v, adr=adr, width=width, height=height)[:, 0]
+      pos_3d = camera_view(pos_v, adr=adr, width=width, height=height)[:, 0]
+      nrm_3d = camera_view(nrm_v, adr=adr, width=width, height=height)[:, 0]
+      rgh_3d = camera_view(rgh_v, adr=adr, width=width, height=height)[:, 0] if rgh_v is not None else None
+      _, conformed_sensor = conformed(spec, (width, height))
+      conservative_full = (
+        spec.projection != "perspective"
+        or spec.distortion is not None
+        or "camera.distortion" in self.per_world_fields
+        or self._rig.rays is not None
+      )
+      dpass.apply(
+        decals,
+        cam_pos=self._rig.pos[:, cam],
+        cam_rot=self._rig.rot[:, cam],
+        cam_fovy_deg=frame.camera_fovy[:, cam],
+        position=pos_3d,
+        normal=nrm_3d,
+        color_buf=hdr_3d,
+        roughness_buf=rgh_3d,
+        cam_intrinsics=frame.camera_intrinsics[:, cam],
+        sensor_size=conformed_sensor,
+        conservative_full=conservative_full,
+        world_skip=self._active.skip,
+        worlds=self._tables.launch_worlds,
+      )
+
+  def _auto_local_probe_specs(self, ctx: FrameContext[S], frame: Frame) -> list[local_probes_lib.LocalProbeSpec]:
+    """Auto-places local reflection probe(s) inside the bounded interior cavity."""
+    if ctx.gi is not None:
+      # Undo the GI volume's +1 spacing exterior padding so auto-placed boxes sit inside walls.
+      pad = ctx.gi.spacing
+      ext_gi = ctx.gi.box[1] - ctx.gi.box[0]
+      lo = np.where(ext_gi > 2.2 * pad, ctx.gi.box[0] + pad, ctx.gi.box[0] + 0.1 * ext_gi)
+      hi = np.where(ext_gi > 2.2 * pad, ctx.gi.box[1] - pad, ctx.gi.box[1] - 0.1 * ext_gi)
+    else:
+      self._backend.software_bvh(ctx, frame)
+      bvh = ctx.software.bvh
+      if bvh is not None and bvh.ninstance + bvh.nshared > 0:
+        lower = host_copy(bvh.lower)[: bvh.ninstance + bvh.nshared]
+        upper = host_copy(bvh.upper)[: bvh.ninstance + bvh.nshared]
+        finite = np.all(np.isfinite(lower), axis=1) & np.all(np.isfinite(upper), axis=1)
+        if np.any(finite):
+          lo = lower[finite].min(axis=0)
+          hi = upper[finite].max(axis=0)
+          inset = np.minimum(0.05 * (hi - lo), 0.1)
+          lo = lo + inset
+          hi = hi - inset
+        else:
+          lo = np.array([-2.0, -2.0, 0.0], np.float32)
+          hi = np.array([2.0, 2.0, 3.0], np.float32)
+      else:
+        lo = np.array([-2.0, -2.0, 0.0], np.float32)
+        hi = np.array([2.0, 2.0, 3.0], np.float32)
+    return local_probes_lib.auto_place_probes(lo, hi, max_probes=1)
+
+  def _ensure_local_probes(self, ctx: FrameContext[S], frame: Frame) -> FrameContext[S]:
+    """Captures and GGX-prefilters local box-projected reflection probes when enabled."""
+    setting = self.settings.reflections.local_probes
+    enabled = setting is True or (setting == "auto" and bool(self._local_probe_specs))
+    if not enabled:
+      if self._local_probes is not None:
+        self._local_probes = None
+        self._changed()
+        return self.context()
+      return ctx
+    if self._local_probes is not None:
+      return ctx
+    auto_placed = not self._local_probe_specs
+    specs = list(self._local_probe_specs) if self._local_probe_specs else self._auto_local_probe_specs(ctx, frame)
+    if not specs:
+      return ctx
+    w_p, h_p = local_probes_lib.LOCAL_PROBE_WIDTH, local_probes_lib.LOCAL_PROBE_HEIGHT
+    buf = wp.empty((h_p, w_p), dtype=wp.vec4, device=self.device)
+
+    def _capture_at(pos: tuple[float, float, float]) -> np.ndarray[[int, int, 4], np.dtype[np.float32]]:
+      if not self._backend.capture_local_probe(ctx, frame, wp.vec3(*pos), 0, buf):
+        raise RuntimeError(f"{type(self._backend).__name__} did not handle capture_local_probe")
+      return host_copy(buf).astype(np.float32, copy=False)
+
+    final_specs: list[local_probes_lib.LocalProbeSpec] = []
+    images: list[np.ndarray[[int, int, 3], np.dtype[np.float32]]] = []
+    for sp in specs:
+      rgba = _capture_at(sp.pos)
+      best_sp = sp
+      best_rgba = rgba
+      if auto_placed:
+        best_back = float(np.mean(rgba[:, :, 3] < 0.0))
+        if best_back > 0.25:
+          for cand in local_probes_lib.candidate_positions(sp):
+            cand_rgba = _capture_at(cand)
+            cand_back = float(np.mean(cand_rgba[:, :, 3] < 0.0))
+            if cand_back < best_back:
+              best_back = cand_back
+              best_rgba = cand_rgba
+              best_sp = dataclasses.replace(sp, pos=cand)
+              if best_back <= 0.1:
+                break
+        best_sp = local_probes_lib.clamp_probe_box(best_sp, best_rgba[:, :, 3])
+      final_specs.append(best_sp)
+      images.append(best_rgba[:, :, :3].copy())
+    self._local_probes = local_probes_lib.LocalProbeSet(final_specs, images, device=self.device)
+    self._changed()
+    return self.context()
+
+  def _run_area(self, ctx: FrameContext[S], frame: Frame, seed: wp.array[wp.int32, [1]]) -> None:
+    """The soft area shadows' pass over the frame's HDR image of render seed `seed`
+    (`shade/shadows/area.py`; none when off)."""
     area = self._area
     if area is None:
       return
     out = self._buffers.struct(ctx.output_tables())
     casters = self.settings.shadows.max_casters or 0
-    area.run(self.settings.area_rays(), casters, functools.partial(self._backend.area_shadows, ctx, frame), out)
+    area.run(self.settings.area_rays(), casters, functools.partial(self._backend.area_shadows, ctx, frame), out, seed)
+
+  def _run_rtao(self, ctx: FrameContext[S], frame: Frame, seed: wp.array[wp.int32, [1]]) -> None:
+    """The 1-spp RTAO pass (`shade/ao/rtao.py`; raw trace only when SVGF filters it jointly)."""
+    rtao = self._rtao
+    if rtao is None or self._history is None:
+      return
+    trace_pass = functools.partial(self._backend.rtao, ctx, frame)
+    radius = self.settings.lighting.rtao_radius
+    if self._svgf is not None:
+      rtao.trace_only(radius, trace_pass, seed, self._history.struct.frame, self._history.struct.geo_normal_oct)
+      return
+    out = self._buffers.struct(ctx.output_tables())
+    rtao.run(
+      radius,
+      self.settings.lighting.rtao_strength,
+      trace_pass,
+      out,
+      self._history.struct,
+      self._rig.pos,
+      seed,
+    )
+
+  def _run_svgf(self, ctx: FrameContext[S], frame: Frame) -> None:
+    """The batched SVGF temporal-spatial denoiser (`core/post/denoise/svgf.py`)."""
+    svgf = self._svgf
+    if svgf is None or self._history is None:
+      return
+    out = self._buffers.struct(ctx.output_tables())
+    cams = ctx.camera_struct(frame)
+    rtao_raw = self._rtao.launch.raw_ao if self._rtao is not None else None
+    rtao_strength = self.settings.lighting.rtao_strength if self._rtao is not None else 0.0
+    svgf.run(
+      out,
+      self._history.struct,
+      cams,
+      passes=self.settings.post.svgf_passes,
+      alpha=self.settings.post.svgf_alpha,
+      rtao_raw=rtao_raw,
+      rtao_strength=rtao_strength,
+    )
+
+  def _run_taa(self, ctx: FrameContext[S], frame: Frame, *, write_back: bool = True) -> deferred.Source | None:
+    """The 1-spp TAA pass on linear HDR (`core/post/aa/taa.py`). When `write_back=False`, returns
+    an `HDR_TAA_SQRT16` `Source` pointing directly at `taa.history` so deferred display and bloom
+    read resolved HDR without a full-frame `taa_write_back` copy."""
+    taa = self._taa
+    if taa is None or self._history is None:
+      return None
+    out = self._buffers.struct(ctx.output_tables())
+    auto_scale = self._imaging.auto.scale if self._imaging is not None and self._imaging.auto is not None else None
+    taa.run(
+      out,
+      self._history.struct,
+      frame.exposure,
+      self._rig.lens,
+      auto_scale=auto_scale,
+      worlds=self._tables.launch_worlds,
+      write_back=write_back,
+    )
+    if write_back or self._imaging is None:
+      return None
+    return deferred.source(
+      kind=deferred.exposure_source.HDR_TAA_SQRT16,
+      flat=None,
+      exposure=frame.exposure,
+      lens_table=self._rig.lens,
+      worlds=self._tables.launch_worlds,
+      placeholders=self._imaging.placeholders,
+      taa_history=taa.history,
+      taa_frame=self._history.struct.frame,
+    )
+
+  def _sss_mask(self) -> wp.array[wp.uint8, [int, int]] | None:
+    """Compact per-pixel uint8 SSS mask written by the active Wavefront backend (None when off)."""
+    wf = getattr(self._backend, "_wavefront", None)
+    if wf is None:
+      optix_r = getattr(self._backend, "optix", None)
+      wf = getattr(optix_r, "wavefront", None) if optix_r is not None else None
+    return wf.sss_mask if wf is not None else None
+
+  def _inline_locked_auto_eligible(self) -> bool:
+    """Whether locked auto-exposure is the sole reason for deferred display, allowing locked
+    frames to bypass internal HDR writes, `AutoExposure`, and `deferred_display` via
+    `Params.skip_display = 2`."""
+    s = self.settings
+    return (
+      s.auto_exposure()
+      and s.exposure.adaptation == "locked"
+      and not s.deferred_without_auto()
+      and s.outputs.hdr is None
+      and not bool(self.per_world_fields & transform.PER_WORLD_FIELDS.keys())
+      and not self._decals_active()
+      and (self._sensor is None or not self._sensor.color_on)
+      and (self._lut is None or not self._lut.enabled)
+      and self._active.ids is None
+      and self._imaging is not None
+      and self._imaging.auto is not None
+    )
+
+  def _unlocked_skip_display(self) -> int:
+    """The `Params.skip_display` value when display is not inlined via locked auto-exposure."""
+    return int(self._deferred_active())
+
+  def _sync_skip_display(self) -> None:
+    """Keeps `Params.skip_display` in sync with `self._exposure_locked`."""
+    want = 2 if self._exposure_locked else self._unlocked_skip_display()
+    if self._params.skip_display != want:
+      self._params.skip_display = want
+
+  def _all_rgb_views_locked(self, auto: AutoExposure) -> bool:
+    """Whether every camera writing RGB has metered and locked across all worlds (`valid == 1`;
+    `valid == 2` is an empty/black fallback that must keep metering on subsequent frames)."""
+    rgb_cams = [c for c, w in enumerate(self._rig.wants) if w & kernel_structs.WANT_RGB]
+    if not rgb_cams:
+      return False
+    return bool((host_copy(auto.valid)[:, rgb_cams] == 1).all())
+
+  def _sync_exposure_lock(self) -> None:
+    """Drops the inline locked-exposure fast path if `AutoExposure.reset` ran directly."""
+    if not self._exposure_locked:
+      return
+    im = self._imaging
+    if im is None or im.auto is None or im.auto.generation != self._exposure_locked_gen:
+      self._exposure_locked = False
+      self._sync_skip_display()
+      self._changed()
 
   def _run_imaging(self, frame: Frame) -> None:
     """The deferred display over the frame's HDR image (`core/post/display/deferred.py`; none
-    when off)."""
+    when off). When locked auto-exposure is the sole deferred stage, frame 0 meters and locks
+    then flips `Params.skip_display = 2` so later frames write display RGB inline with zero
+    internal HDR writes and zero deferred/auto-exposure launches."""
     im = self._imaging
-    if im is None:
+    if im is None or self._exposure_locked:
+      self._handoff = None
+      self._lut_fused = False
       return
+    sensor_pixel_on = self._sensor is not None and self._sensor.pixel_color_on
+    sensor_handles_lut = (
+      sensor_pixel_on
+      and self._lut is not None
+      and self._lut.enabled
+      and self._lut.input_space == "log_hdr"
+    )
+    fuse_lut = self._lut is not None and self._lut.enabled and not sensor_pixel_on
+    self._lut_fused = fuse_lut
     buffers = self._buffers
     ctx = self.context()
     out = buffers.struct(ctx.output_tables())
@@ -943,7 +2061,67 @@ class Renderer[S](RendererControls[S]):
       placeholders=im.placeholders,
     )
     env = frame_structs.environment(ctx, frame)
-    im.run(src, kind, env, out, frame.camera_fovy, self._contact_ao(frame))
+    depth_flat = buffers.flat.get("depth")
+    seg_flat = buffers.flat.get("seg")
+    depth_f32 = depth_flat if depth_flat is not None and depth_flat.dtype == wp.float32 else None
+    seg_i32 = seg_flat if seg_flat is not None and seg_flat.dtype == wp.int32 else None
+    ao = self._contact_ao(frame)
+    s = self.settings
+    need_taa_wb = (
+      s.outputs.hdr is not None
+      or s.post.sss_strength > 0.0
+      or (s.post.dof_aperture > 0.0 and s.post.dof_mode == "post")
+      or sensor_pixel_on
+    )
+    can_fuse_taa = (
+      self._taa is not None
+      and self._history is not None
+      and not need_taa_wb
+      and (s.outputs.rgb is not None or s.outputs.luminance is not None)
+      and s.post.bloom_strength <= 0.0
+      and s.sensor.aberration <= 0.0
+      and "sensor.aberration" not in self.per_world_fields
+      and (ao is None or (s.outputs.direct is None and s.outputs.indirect is None))
+    )
+    pre_display = (
+      None
+      if can_fuse_taa
+      else (functools.partial(self._run_taa, ctx, frame, write_back=need_taa_wb) if self._taa is not None else None)
+    )
+    fused_taa = (
+      (self._taa, self._history.struct)
+      if can_fuse_taa and self._taa is not None and self._history is not None
+      else None
+    )
+    has_grading_pw = bool(self.per_world_fields & (transform.PER_WORLD_FIELDS.keys() - {"sensor.aberration"}))
+    self._handoff = im.run(
+      src,
+      kind,
+      env,
+      out,
+      frame.camera_fovy,
+      ao,
+      intrinsics=frame.camera_intrinsics,
+      depth=depth_f32,
+      seg=seg_i32,
+      sss_mask=self._sss_mask(),
+      pre_display=pre_display,
+      fused_taa=fused_taa,
+      lut=self._lut if fuse_lut else None,
+      handoff_lut=self._lut if sensor_handles_lut else None,
+      force_graded=has_grading_pw,
+    )
+    if (
+      im.auto is not None
+      and self._inline_locked_auto_eligible()
+      and not self._capture_reset_seen
+      and not device_caps(self.device).capturing()
+      and self._all_rgb_views_locked(im.auto)
+    ):
+      self._exposure_locked = True
+      self._exposure_locked_gen = im.auto.generation
+      self._sync_skip_display()
+      self._changed()
 
   def _contact_ao(self, frame: Frame) -> tuple[float, contact.Proxies] | None:
     """The contact AO's (strength, the frame's proxies in each camera's view) (`core/shade/ao/
@@ -967,26 +2145,148 @@ class Renderer[S](RendererControls[S]):
       motion=self._buffers.motion,
       world={name: self._per_world.renderer_field(name) for name in sensor_pass.PER_WORLD_FIELDS},
       skip=self._tables.world_skip,
+      handoff=self._handoff,
+      exposure=frame.exposure,
     )
+    if sn.lut_fused:
+      self._lut_fused = True
+
+  def _run_lut(self) -> None:
+    """Applies the post-display tetrahedral 3D LUT pass in place on display outputs (skipped when
+    already fused into `deferred_display`)."""
+    if self._lut_fused:
+      return
+    lut = self._lut
+    if lut is None or not lut.enabled:
+      return
+    if self.settings.outputs.rgb is None and self.settings.outputs.luminance is None:
+      return
+    ctx = self.context()
+    lut.run(self._buffers.struct(ctx.output_tables()), self._rig.lens, self._tables.launch_worlds)
 
   # Graphs ----------------------------------------------------------------------------------------
 
-  def _graph_arrays(self, sim: S | None) -> dict[str, AnyDeviceArray]:
-    """Slot / binding source name -> array of a call: what a captured graph must find unchanged."""
-    slots = bind.merged(self._scene_slots(sim), self._per_world.overrides)
-    out = {name: a for name in SLOTS if (a := bind.slot(slots, name)) is not None}
-    out.update(self.scene.binding.sources(sim))
+  def _graph_arrays_extra(self, out: dict[str, AnyDeviceArray]) -> None:
+    """Populates non-slot renderer/scene arrays tracked by captured CUDA graphs."""
+    out["scene.texture_array"] = self.scene.texture_array
+    out["scene.tex_size"] = self.scene.tex_size
+    out["scene.tex_layout"] = self.scene.tex_layout
+    if self._tables.surface_ext is not None:
+      out["material.surface_ext"] = self._tables.surface_ext
     if self._active.ids is not None:
       out["render.active"] = self._active.ids
+    if self._lut is not None and self._lut.enabled and self._lut.table is not None:
+      out["grading.lut_table"] = self._lut.table
+      out["grading.lut_params"] = self._lut.params
+      out["grading.lut_indices"] = self._lut.world_indices
+    if self._decals_active() and self._decals is not None:
+      out["post.decals"] = self._decals
+
+  def _sim_graph_arrays_match(
+    self,
+    prev: dict[str, AnyDeviceArray],
+    slots: Slots,
+    sources: Mapping[str, AnyDeviceArray],
+  ) -> bool:
+    """Whether `prev` holds the exact same array objects as `(slots, sources)` and extras."""
+    if (
+      prev.get("scene.texture_array") is not self.scene.texture_array
+      or prev.get("scene.tex_size") is not self.scene.tex_size
+      or prev.get("scene.tex_layout") is not self.scene.tex_layout
+      or prev.get("material.surface_ext") is not self._tables.surface_ext
+      or prev.get("render.active") is not self._active.ids
+    ):
+      return False
+    n_expected = 3 + (self._tables.surface_ext is not None) + (self._active.ids is not None)
+    if self._lut is not None and self._lut.enabled and self._lut.table is not None:
+      if (
+        prev.get("grading.lut_table") is not self._lut.table
+        or prev.get("grading.lut_params") is not self._lut.params
+        or prev.get("grading.lut_indices") is not self._lut.world_indices
+      ):
+        return False
+      n_expected += 3
+    if self._decals_active() and self._decals is not None:
+      if prev.get("post.decals") is not self._decals:
+        return False
+      n_expected += 1
+    for name in SLOTS:
+      if name in sources:
+        continue
+      a = bind.slot(slots, name)
+      if a is not None:
+        if prev.get(name) is not a:
+          return False
+        n_expected += 1
+    for name, a in sources.items():
+      if prev.get(name) is not a:
+        return False
+      n_expected += 1
+    return len(prev) == n_expected
+
+  def _graph_arrays(self, sim: S | None) -> dict[str, AnyDeviceArray]:
+    """Slot / binding source name -> array of a call: what a captured graph must find unchanged.
+
+    Reuses the returned dict object per `id(sim)` while every tracked array keeps the same object
+    identity so `FrameGraphs._fast` hits in O(1) for MuJoCo, Newton, and Isaac Lab steady states."""
+    version = self._graph_version()
+    tex_ver = self.scene.texture_version
+    if sim is None and self._static_scene_poses and not self.scene.binding.sources(None):
+      cached = self._cached_static_arrays
+      if (
+        cached is not None
+        and cached[0] == version
+        and cached[1] == tex_ver
+        and cached[2].get("scene.texture_array") is self.scene.texture_array
+        and cached[2].get("scene.tex_size") is self.scene.tex_size
+        and cached[2].get("scene.tex_layout") is self.scene.tex_layout
+        and cached[2].get("material.surface_ext") is self._tables.surface_ext
+        and cached[2].get("render.active") is self._active.ids
+        and cached[2].get("grading.lut_table")
+        is (self._lut.table if self._lut is not None and self._lut.enabled else None)
+        and cached[2].get("grading.lut_params")
+        is (self._lut.params if self._lut is not None and self._lut.enabled and self._lut.table is not None else None)
+        and cached[2].get("grading.lut_indices")
+        is (
+          self._lut.world_indices if self._lut is not None and self._lut.enabled and self._lut.table is not None else None
+        )
+        and cached[2].get("post.decals") is (self._decals if self._decals_active() else None)
+      ):
+        return cached[2]
+      slots = bind.merged(self._scene_slots(None), self._per_world.overrides)
+      out = {name: a for name in SLOTS if (a := bind.slot(slots, name)) is not None}
+      self._graph_arrays_extra(out)
+      self._cached_static_arrays = (version, tex_ver, out)
+      return out
+    slots = bind.merged(self._scene_slots(sim), self._per_world.overrides)
+    sources = self.scene.binding.sources(sim)
+    sim_key = id(sim)
+    sim_cached = self._cached_sim_arrays.get(sim_key)
+    if (
+      sim_cached is not None
+      and sim_cached[0] == version
+      and sim_cached[1] == tex_ver
+      and self._sim_graph_arrays_match(sim_cached[2], slots, sources)
+    ):
+      return sim_cached[2]
+    out = {name: a for name in SLOTS if (a := bind.slot(slots, name)) is not None}
+    out.update(sources)
+    self._graph_arrays_extra(out)
+    if len(self._cached_sim_arrays) >= _SIM_ARRAYS_CAP and sim_key not in self._cached_sim_arrays:
+      self._cached_sim_arrays.pop(next(iter(self._cached_sim_arrays)))
+    self._cached_sim_arrays[sim_key] = (version, tex_ver, out)
     return out
 
   def _before_replay(self, sim: S | None) -> None:
     """The host work of a frame a graph cannot replay: the validation word's poll, the binding's
     host staging (`Binding.stage`) and the GI groups' overflow (a world's inputs matching no baked
     group: graphs become stale, the next eager frame re-bakes)."""
+    self._sync_exposure_lock()
     self._poll_validation(sim)
     self.scene.binding.stage(sim)
-    if self._baked.overflowed():
+    if self._baked.needs_reset_check() and self._baked.check_reset_overflow(self._frame(sim), self.device):
+      self._changed()
+    elif self._baked.overflowed():
       self._changed()
 
   def capture(
@@ -1042,20 +2342,66 @@ class Renderer[S](RendererControls[S]):
     def before_record() -> None:
       """External storage owned and fingerprinted after warmup, before recording can refer to it."""
       nonlocal owners, recorded
+      if self._capture_reset_seen and self._exposure_locked:
+        self._exposure_locked = False
+        self._sync_skip_display()
       if arrays is not None:
         owners = dict(arrays())
         recorded = {name: graph.fingerprint(array) for name, array in owners.items()}
 
-    segments = graph.capture(self.device, work, before_record=before_record)
+    self._in_capture = True
+    self._capture_reset_seen = False
+    try:
+      segments = graph.capture(self.device, work, before_record=before_record)
+    finally:
+      self._in_capture = False
+      self._capture_reset_seen = False
     if arrays is not None and recorded is not None:
       graph.check_arrays(arrays(), recorded, "caller during capture")
     return graph.RenderGraph(self, segments, sim, seed=seed_array, arrays=arrays, work=work, owners=owners)
 
   def close(self) -> None:
-    """Invalidates captured graphs and releases the backend; the renderer cannot render
-    afterwards. Idempotent."""
+    """Invalidates captured graphs and releases the backend and GPU sub-objects; the renderer
+    cannot render afterwards. Idempotent."""
+    if self._closed:
+      return
     self._closed = True
     self._changed()
     if self._graphs is not None:
       self._graphs.clear()
     self._backend.close()
+    self._watch.close()
+    self._baked.drop_probes()
+    self._baked.drop_grid()
+    if self._decal_passes is not None:
+      self._decal_passes.clear()
+      self._decal_passes = None
+    self._decal_batched = None
+    self._decal_sensor_sizes = None
+    self._decal_conservative = None
+    self._decals = None
+    self._imaging = None
+    self._exposure_locked = False
+    self._exposure_locked_gen = -1
+    self._reset_id_mask = None
+    self._handoff = None
+    self._proxies = None
+    self._sensor = None
+    self._svgf = None
+    self._rtao = None
+    self._taa = None
+    self._area = None
+    self._lut = None
+    self._local_probes = None
+    self._history = None
+    self._cached_static_arrays = None
+    self._cached_sim_arrays.clear()
+    self._closed_semantic_labels = self._tables.semantics.labels if self._tables is not None else ()
+    self._buffers = cast("Buffers", None)
+    self._per_world = cast("PerWorldTables", None)
+    self._tables = cast("RendererTables", None)
+    self._rig = cast("CameraRig", None)
+    self._software = cast("SoftwareScene", None)
+    self._absent = cast("Slots", None)
+    self._active = cast("ActiveWorlds", None)
+    self._seed = cast("wp.array[wp.int32, [1]]", None)

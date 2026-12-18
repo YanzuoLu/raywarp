@@ -54,7 +54,7 @@ def _authored_first(prim: Usd.Prim, names: Sequence[str], time: Time) -> UsdValu
     for name in names:
       attr = prim.GetAttribute(name)
       if attr and (attr.HasAuthoredValue() or not authored_only):
-        v = attr.Get(time)
+        v = get(attr, time)
         if v is not None:
           return v
   return None
@@ -164,21 +164,22 @@ class _AssetCache:
     self.resolved: dict[tuple[str, str], str] = {}
     self.missing: set[str] = set()
 
-  def get(self, attr: Usd.Attribute) -> UsdValue:
-    """`attr.Get()` of an asset-valued attribute, through the memo when its value is static."""
+  def get(self, attr: Usd.Attribute, time: Time | None = None) -> UsdValue:
+    """`attr.Get(time)` of an asset-valued attribute, through the memo when its value is static."""
+    t = current_time() if time is None else time
     if attr.GetNumTimeSamples():
-      return attr.Get()
+      return attr.Get(t)
     spec = next((s for s in attr.GetPropertyStack(Usd.TimeCode.Default()) if s.HasDefaultValue()), None)
     v = spec.default if spec is not None else None
     if spec is None or not isinstance(v, Sdf.AssetPath) or not v.path:
-      return attr.Get()
+      return attr.Get(t)
     path, layer = v.path, spec.layer
     if layer.anonymous or any(c in path for c in "<>$`"):
-      return attr.Get()
+      return attr.Get(t)
     key = (layer.identifier, path)
     resolved = self.resolved.get(key)
     if resolved is None:
-      value = attr.Get()
+      value = attr.Get(t)
       resolved = value.resolvedPath if isinstance(value, Sdf.AssetPath) else ""
       if not resolved and "://" not in path:
         # Windows exports (3ds Max: `@textures\wall.png@`) author backslash separators, which USD
@@ -196,6 +197,25 @@ class _AssetCache:
 # The resolutions of the current stage read (`asset_cache`); a context variable: reads in other
 # threads or contexts do not share it.
 _asset_cache: contextvars.ContextVar[_AssetCache | None] = contextvars.ContextVar("asset_cache", default=None)
+# The time code of the current stage read (`at_time`): shader inputs without an explicit `time`
+# evaluate at it (None: `Usd.TimeCode.Default()`).
+_read_time: contextvars.ContextVar[Time | None] = contextvars.ContextVar("read_time", default=None)
+
+
+def current_time() -> Time:
+  """The active stage-read time code (`at_time`, default `Usd.TimeCode.Default()`)."""
+  t = _read_time.get()
+  return Usd.TimeCode.Default() if t is None else t
+
+
+@contextlib.contextmanager
+def at_time(time: Time) -> Generator[None]:
+  """Evaluates shader attributes read through `get` / `producing` at `time` meanwhile."""
+  token = _read_time.set(time)
+  try:
+    yield
+  finally:
+    _read_time.reset(token)
 
 
 @contextlib.contextmanager
@@ -209,16 +229,19 @@ def asset_cache() -> Generator[_AssetCache]:
     _asset_cache.reset(token)
 
 
-def get(attr: Usd.Attribute) -> UsdValue:
-  """`attr.Get()`, with asset paths resolved through the active `asset_cache`."""
+def get(attr: Usd.Attribute, time: Time | None = None) -> UsdValue:
+  """`attr.Get(time)`, with asset paths resolved through the active `asset_cache` (`time` None:
+  `current_time()`)."""
+  t = current_time() if time is None else time
   cache = _asset_cache.get()
   if cache is not None and attr.GetTypeName() == Sdf.ValueTypeNames.Asset:
-    return cache.get(attr)
-  return attr.Get()
+    return cache.get(attr, t)
+  return attr.Get(t)
 
 
-def producing(inp: UsdShade.Input) -> tuple[UsdValue, Usd.Attribute | None]:
-  """(value, attribute) that produces a shader input's value, following connections.
+def producing(inp: UsdShade.Input, time: Time | None = None) -> tuple[UsdValue, Usd.Attribute | None]:
+  """(value, attribute) that produces a shader input's value at `time` (None: `current_time()`),
+  following connections.
 
   When the input is connected to a shader output, the value is None and the attribute is that
   output (`outputs:...`).
@@ -228,9 +251,9 @@ def producing(inp: UsdShade.Input) -> tuple[UsdValue, Usd.Attribute | None]:
     attr = attrs[0]
     if attr.GetName().startswith("outputs:"):
       return None, attr
-    return get(attr), attr
+    return get(attr, time), attr
   attr = inp.GetAttr()
-  return get(attr), attr
+  return get(attr, time), attr
 
 
 def shader_inputs(prim: Usd.Prim) -> dict[str, UsdShade.Input]:
@@ -238,15 +261,18 @@ def shader_inputs(prim: Usd.Prim) -> dict[str, UsdShade.Input]:
   return {i.GetBaseName(): i for i in UsdShade.Shader(prim).GetInputs()}
 
 
-def input_value(inputs: dict[str, UsdShade.Input], name: str) -> UsdValue:
-  """The value producing input `name` (None when absent or connected to a shader output)."""
+def input_value(inputs: dict[str, UsdShade.Input], name: str, time: Time | None = None) -> UsdValue:
+  """The value producing input `name` at `time` (None when absent or connected to a shader
+  output)."""
   inp = inputs.get(name)
-  return None if inp is None else producing(inp)[0]
+  return None if inp is None else producing(inp, time)[0]
 
 
-def input_floats(inputs: dict[str, UsdShade.Input], name: str, default: tuple[float, ...]) -> tuple[float, ...]:
-  """The value of vector input `name` as floats, else `default`."""
-  v = input_value(inputs, name)
+def input_floats(
+  inputs: dict[str, UsdShade.Input], name: str, default: tuple[float, ...], time: Time | None = None
+) -> tuple[float, ...]:
+  """The value of vector input `name` at `time` as floats, else `default`."""
+  v = input_value(inputs, name, time)
   return default if v is None else floats(v)
 
 

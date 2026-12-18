@@ -565,7 +565,7 @@ def test_live_absent_and_mapped_roles(channels: int, normal_mapped: bool) -> Non
   builder.add_instance("mesh", mesh=mesh, material=mapped_id, xform=np.c_[np.eye(3), [10.0, 0.0, 0.0]])
   builder.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=10.0))
   renderer = rw.Renderer(
-    rw.upload(builder.build(), "cpu"),
+    rw.upload(builder.build(), "cpu", options=rw.SceneOptions(fold_constant_textures=False)),
     nworld=2,
     cameras=[rw.CameraSpec(fovy=40.0)],
     resolution=(16, 16),
@@ -580,14 +580,17 @@ def test_live_absent_and_mapped_roles(channels: int, normal_mapped: bool) -> Non
     per_world=rw.PerWorld(material=["texture"]),
   )
   try:
+    # Declaring per-world `material.texture` under `surfaces.textures="auto"` compiles all base map
+    # roles so any role (color, normal, ...) can be bound per world at runtime without recompiling.
     assert renderer.features.base_color_map
-    assert renderer.features.normal_map == normal_mapped
+    assert renderer.features.normal_map
     renderer.camera_pose.assign(np.array([[[0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0]]] * 2, np.float32))
     table = renderer.per_world["material.texture"]
     rows = table.numpy().copy()
     color_roles = (int(TexRole.RGB), int(TexRole.RGBA))
     assert all(rows[0, 0, role] < 0 for role in color_roles)
     assert any(rows[0, 1, role] >= 0 for role in color_roles)
+    assert (rows[0, 1, int(TexRole.NORMAL)] >= 0) == normal_mapped
 
     def frame() -> dict[str, np.ndarray]:
       renderer.render(seed=17)
@@ -604,6 +607,8 @@ def test_live_absent_and_mapped_roles(channels: int, normal_mapped: bool) -> Non
     assert float(np.max(np.abs(after["hdr"][1] - before["hdr"][1]))) > 0.1
     if normal_mapped:
       assert float(np.max(np.abs(after["normal"][1] - before["normal"][1]))) > 0.05
+    else:
+      np.testing.assert_array_equal(after["normal"][1], before["normal"][1])
     table.assign(rows)
     renderer.reset_history(wp.array([False, True], dtype=bool, device="cpu"))
     reset = frame()

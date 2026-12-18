@@ -14,63 +14,47 @@ from __future__ import annotations
 import ctypes
 import dataclasses
 import gc
-import itertools
+import inspect
 import logging
 import re
-import warnings
-from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Final, cast
 
+import mujoco_warp as mjw
 import numpy as np
 import pytest
 import warp as wp
-from conftest import RECIPE_NAMES, internal_module, make_scene, no_default_device, recipe
+from conftest import internal_module, make_scene, no_default_device, recipe, required
 from fixtures import optix_fake
-from fixtures.optix_codegen import PARITY_XML, cuda_source, preset_features, scene_flags
+from fixtures.optix_codegen import cuda_source
 
 import raywarp as rw
+from raywarp._base.dims import Floats
 from raywarp._base.records import record_field
-from raywarp._base.types import TEX_LAYOUT_IDENTITY, uv_xform
-from raywarp._base.warp_structs import struct_mirror, warp_struct
-from raywarp.core.kernels.abi import output_layout as ol
-from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.features import PLANES_NONE, Features
-from raywarp.core.kernels.abi.output_layout import OutputLayout
+from raywarp._base.types import TEX_LAYOUT_IDENTITY, MeshAdr, ShapeType, uv_xform
+from raywarp._base.warp_structs import struct_mirror
+from raywarp.core.kernels.abi.rays import OptixFields, OptixGeometry
+from raywarp.core.kernels.generic import concrete
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.pipeline.platform.device import DeviceCaps, device_caps
 from raywarp.core.pipeline.textures import formats
 from raywarp.core.shade.materials import texture
 from raywarp.core.trace import omm_sources
+from raywarp.core.trace.accel import reach
 from raywarp.core.trace.context import FrameContext
-from raywarp.core.trace.optix import accel, api, context, gas, group, launch, pipeline
+from raywarp.core.trace.optix import accel, api, context, gas, group, instances, launch, pipeline, thin_optix
 from raywarp.core.trace.optix.context import DeviceContext, OptixObject
+from raywarp.core.trace.optix.device import hits, params, thin_programs, trace
 from raywarp.core.trace.optix.device import intrinsics as optix_device
-from raywarp.core.trace.optix.device import params, programs
 from raywarp.core.trace.optix.device import trace as rt_trace
-from raywarp.core.trace.optix.device.programs import SceneFlags
 from raywarp.core.trace.optix.omm import bake as omm_bake
 from raywarp.core.trace.optix.omm import kernels as omm_kernels
 from raywarp.core.trace.optix.omm import micromaps as omm
-from raywarp.core.trace.rays.primary import LENS_MODELS
 from raywarp.scene.model.types import AlphaMode, InstanceId, Slot, TextureRef
 
 if TYPE_CHECKING:
   import feature_scenes as fs  # development repository only (`internal_module`)
-
-  from raywarp.core.trace.optix.context import DeviceContext
-from typing import Final
-
-import mujoco_warp as mjw
-from conftest import required
-
-from raywarp._base.dims import Floats
-from raywarp._base.types import ShapeType
-from raywarp.core.kernels.abi.rays import OptixFields, OptixGeometry
-from raywarp.core.kernels.generic import concrete
-from raywarp.core.trace.accel import reach
-from raywarp.core.trace.optix import instances
-from raywarp.core.trace.optix.device import hits, trace
 
 _XML = """
   <mujoco>
@@ -220,6 +204,7 @@ def _bake_renderer(scene) -> tuple[launch.OptixRenderer, FrameContext]:
   ctx = SimpleNamespace(
     settings=SimpleNamespace(performance=SimpleNamespace(rebuild_every=0)),
     features=SimpleNamespace(visibility=False),
+    static_poses=False,
   )
   return r, cast("FrameContext", ctx)
 
@@ -276,38 +261,42 @@ def test_instance_ids_are_the_instances(monkeypatch):
   np.testing.assert_array_equal(shared, np.asarray(scene.shared.tri_ids))
 
 
-def _bare_pipeline() -> pipeline.Pipeline:
-  """A Pipeline's launch state on the CPU, without OptiX objects (`store` / `trace` only)."""
-  pipe = object.__new__(pipeline.Pipeline)
+def _bare_thin_pipeline() -> thin_optix.OptixThinPipeline:
+  """`OptixThinPipeline` launch state on CPU without OptiX objects (`launch`/`trace` only)."""
+  pipe = object.__new__(thin_optix.OptixThinPipeline)
   pipe.device = CPU
-  pipe.layout = params.ParamsLayout()
-  pipe.params_size = params.size_of(params.params_type(pipe.layout))
-  pipe.params = {}
+  pipe._destroyed = False
+  pipe._owned = []
+  pipe._params_size = thin_programs.thin_params_size()
+  pipe._params_buf = {}
   pipe._stored = {}
-  pipe._captured = False
-  pipe.pipelines = {None: optix_fake.pipeline_object()}
-  pipe.sbts = {None: api.ShaderBindingTable()}
+  pipe._eager_slot = None
+  pipe._raygen_records = {}
+  prog = thin_programs.THIN_CLOSEST_BATCH
+  pipe.pipelines = {prog: optix_fake.pipeline_object()}
+  pipe.sbts = {prog: api.ShaderBindingTable()}
   return pipe
 
 
 @pytest.mark.usefixtures("_cpu_device")
 def test_launch_chunks_stay_under_optix_limit(monkeypatch):
-  """B19: 4097 worlds x 2 cameras x 256^2 x spp 4 (over 2^31 launch indices) are split into launches
-  OptiX accepts, of whole worlds, each reading launch parameters that start at its first world."""
+  """B19: counts over `MAX_LAUNCH` (2^30) are split into launches OptiX accepts, each reading launch
+  parameters whose 64-bit `offset` starts at its chunk's first ray."""
   fake, _ctx = optix_fake.install(monkeypatch)
-  pipe = _bare_pipeline()
-  p = params.params_type(pipe.layout)()
-  p.seed = wp.array([7], dtype=wp.int32, device=CPU)
-  nworld, rays = 4097, 2 * 256 * 256 * 4
+  pipe = _bare_thin_pipeline()
+  prog = thin_programs.THIN_CLOSEST_BATCH
+  p = thin_programs.ThinLaunchParams()
+  p.nworld = 7
+  count = (1 << 31) + 5
   with no_default_device():
-    pipe.store(p, nworld, rays)
-    pipe.trace(optix_fake.STREAM, nworld, rays)
-  assert fake.launches == [1 << 30, 1 << 30, rays]
+    pipe.launch(prog, p, count)
+  limit = pipeline.MAX_LAUNCH
+  assert fake.launches == [limit, limit, 5]
   mirror = type(struct_mirror(p))
-  copies = [mirror.from_buffer_copy(row.tobytes()) for row in pipe.params[None, 3].numpy()]
-  assert [c.offset for c in copies] == [0, 2048, 4096]
-  assert [c.seed.data for c in copies] == [p.seed.ptr] * 3
-  np.testing.assert_array_equal(p.seed.numpy(), [7])
+  slot = (prog, 3, 0, 0)
+  copies = [mirror.from_buffer_copy(row.tobytes()) for row in pipe._params_buf[slot].numpy()]
+  assert [c.offset for c in copies] == [0, limit, 1 << 31]
+  assert [c.nworld for c in copies] == [7, 7, 7]
 
 
 class _SizedContext(optix_fake.FakeContext):
@@ -438,15 +427,15 @@ def test_static_cut_out_materials_and_out_of_range_ids():
 
 
 @pytest.mark.usefixtures("_cpu_device")
-@pytest.mark.parametrize(("nmajor", "minor"), [(0, 64), (3, 0)])
-def test_no_launch_without_indices(monkeypatch, nmajor, minor):
-  """No index, no launch: `chunks(0, m)` was one zero-width chunk, which `trace` launched."""
+@pytest.mark.parametrize("count", [0, -1])
+def test_no_launch_without_indices(monkeypatch, count):
+  """No index, no launch: `OptixThinPipeline.launch` and `trace` skip non-positive counts."""
   fake, _ctx = optix_fake.install(monkeypatch)
-  pipe = _bare_pipeline()
-  assert pipeline.Pipeline.chunks(nmajor, minor) == []
-  pipe.store(params.params_type(pipe.layout)(), nmajor, minor)
-  pipe.trace(optix_fake.STREAM, nmajor, minor)
-  assert fake.launches == [] and pipe.params == {}
+  pipe = _bare_thin_pipeline()
+  prog = thin_programs.THIN_CLOSEST_BATCH
+  pipe.launch(prog, thin_programs.ThinLaunchParams(), count)
+  pipe.trace(optix_fake.STREAM, prog, count)
+  assert fake.launches == [] and pipe._params_buf == {}
 
 
 @pytest.mark.usefixtures("_cpu_device")
@@ -488,13 +477,12 @@ def test_payload_semantics_match_the_trace_layout():
     has_custom=False,
     max_registers=0,
     opacity_micromaps=False,
-    calls=(programs.LAYER, programs.LIGHT_VISIBILITY),
   )
   mco, pco = options.module, options.pipeline
   assert pco.numPayloadValues == 0  # typed payloads: the module's types
-  assert mco.numPayloadTypes == 4  # camera / occlusion traces, shadow traces, the layer and visibility calls
+  assert mco.numPayloadTypes == 2  # camera / occlusion traces, shadow traces
   camera, shadow = ([t.payloadSemantics[i] for i in range(t.numPayloadValues)] for t in mco.payloadTypes[:2])
-  assert len(camera) == len(shadow) == 6  # `device.py`'s trace layout
+  assert len(camera) == len(shadow) == 6  # `intrinsics.py`'s trace layout
   any_hit_r, any_hit_rw, is_rw, miss_write, caller_write = 1 << 6, (1 | 2) << 6, (1 | 2) << 8, 2 << 4, 2
   # Camera / occlusion traces: the ray's world (p1) reaches the any-hit and intersection programs,
   # the miss program clears the occlusion flag (p0), p3..p5 are outputs of the closest-hit
@@ -506,54 +494,42 @@ def test_payload_semantics_match_the_trace_layout():
   # the any-hit and intersection programs; no closest-hit program.
   assert all(shadow[k] & any_hit_rw == any_hit_rw and shadow[k] & is_rw == is_rw for k in (2, 3, 4, 5))
   assert not any(shadow[k] & (3 << 2) for k in range(6))
-  # The layer shading call (`device.layer_call`): its arguments in, the miss program
-  # `__miss__layer` writes the result over the first `LAYER_OUT`; no hit program sees it (a trace
-  # of no traversable).
-  layer = [mco.payloadTypes[2].payloadSemantics[i] for i in range(mco.payloadTypes[2].numPayloadValues)]
-  miss_read = 1 << 4
-  assert len(layer) == optix_device.LAYER_IN
-  assert all(v & miss_read and v & caller_write for v in layer)
-  assert all(layer[k] & miss_write and layer[k] & 1 for k in range(optix_device.LAYER_OUT))
-  assert not any(v & (3 << 2 | 3 << 6 | 3 << 8) for v in layer)
-  # The light visibility call (`device.visibility_call`): the same form, after the layer call's
-  # (`device.visibility_slot`).
-  slot = optix_device.visibility_slot(layer=True)
-  visibility = [mco.payloadTypes[slot].payloadSemantics[i] for i in range(mco.payloadTypes[slot].numPayloadValues)]
-  assert len(visibility) == optix_device.VISIBILITY_IN
-  assert all(v & miss_read and v & caller_write for v in visibility)
-  assert all(visibility[k] & miss_write and visibility[k] & 1 for k in range(optix_device.VISIBILITY_OUT))
-  assert not any(v & (3 << 2 | 3 << 6 | 3 << 8) for v in visibility)
   # OptiX rejects a value no program writes or none reads (the caller counts as both).
-  for value in camera + shadow + layer + visibility:
+  for value in camera + shadow:
     assert value & 0b10 or any(value & (2 << shift) for shift in (2, 4, 6, 8))
     assert value & 0b01 or any(value & (1 << shift) for shift in (2, 4, 6, 8))
 
 
 @pytest.mark.usefixtures("_cpu_device")
 def test_unchanged_launch_parameters_are_stored_once(monkeypatch):
-  """`Pipeline.store` copies the parameters only when they changed, except once a capture
-  recorded the copy (a graph replay rewrites the buffer)."""
+  """`OptixThinPipeline.launch` copies the parameters only when they changed: captures always
+  record the copy into the capture slot, subsequent unchanged eager calls dirty-skip again, and an
+  unpaired `trace` (graph replay) invalidates the capture slot."""
   optix_fake.install(monkeypatch)
-  pipe = _bare_pipeline()
+  pipe = _bare_thin_pipeline()
+  prog = thin_programs.THIN_CLOSEST_BATCH
   copies: list[int] = []
-  launch = wp.launch
-  monkeypatch.setattr(wp, "launch", lambda *a, **k: (copies.append(1), launch(*a, **k)))
-  p = params.params_type(pipe.layout)()
+  orig_launch = wp.launch
+  monkeypatch.setattr(wp, "launch", lambda *a, **k: (copies.append(1), orig_launch(*a, **k)))
+  p = thin_programs.ThinLaunchParams()
   with no_default_device():
-    pipe.store(p, 2, 64)
-    pipe.store(p, 2, 64)
+    pipe.launch(prog, p, 128)
+    pipe.launch(prog, p, 128)
     assert len(copies) == 1
     p.nworld = 2
-    pipe.store(p, 2, 64)
-    pipe.store(p, 3, 64)  # other launch units
+    pipe.launch(prog, p, 128)
+    pipe.launch(prog, p, 192)  # other count
     assert len(copies) == 3
     with monkeypatch.context() as m:
       m.setattr(DeviceCaps, "capturing", lambda self: True)
-      pipe.store(p, 3, 64)
-    pipe.store(p, 3, 64)
-    assert len(copies) == 5
+      pipe.launch(prog, p, 192)
+    assert len(copies) == 4
+    pipe.launch(prog, p, 192)  # unchanged eager slot still dirty-skips
+    assert len(copies) == 4
+    pipe.trace(optix_fake.STREAM, prog, 192)  # unpaired trace (graph replay) on capture slot
+    assert pipe._stored[(prog, 1, -1, -1)] is None
   c = struct_mirror(p)
-  np.testing.assert_array_equal(pipe.params[None, 1].numpy()[:, type(c).nworld.offset // 4], [2])
+  np.testing.assert_array_equal(pipe._params_buf[(prog, 1, 0, 0)].numpy()[:, type(c).nworld.offset // 4], [2])
 
 
 @pytest.mark.usefixtures("_cpu_device")
@@ -561,72 +537,48 @@ def test_a_launch_of_more_chunks_keeps_the_captured_parameter_buffer(monkeypatch
   """A launch of more chunks than a captured one gets a buffer of its own: reallocating the one a
   graph's copy writes freed it under the graph, and the replayed launch read the new buffer."""
   fake, _ctx = optix_fake.install(monkeypatch)
-  pipe = _bare_pipeline()
-  p = params.params_type(pipe.layout)()
-  minor = 1 << 29  # two units per chunk
+  pipe = _bare_thin_pipeline()
+  prog = thin_programs.THIN_CLOSEST_BATCH
+  p = thin_programs.ThinLaunchParams()
+  limit = pipeline.MAX_LAUNCH
   with no_default_device():
     with monkeypatch.context() as m:
       m.setattr(DeviceCaps, "capturing", lambda self: True)
-      pipe.store(p, 2, minor)  # one chunk, recorded by a capture
-    captured = pipe.params[None, 1]
-    pipe.store(p, 3, minor)  # two chunks
-    pipe.trace(optix_fake.STREAM, 2, minor)
-    pipe.trace(optix_fake.STREAM, 3, minor)
-  two = pipe.params[None, 2]
-  assert pipe.params[None, 1] is captured and two.shape[0] == 2
+      pipe.launch(prog, p, limit)  # one chunk, recorded by a capture
+    captured = pipe._params_buf[(prog, 1, -1, -1)]
+    pipe.launch(prog, p, limit + 16)  # two chunks (eager slot)
+    pipe.trace(optix_fake.STREAM, prog, limit)
+  two = pipe._params_buf[(prog, 2, 0, 0)]
+  assert pipe._params_buf[(prog, 1, -1, -1)] is captured and two.shape[0] == 2
   one_at, two_at = captured.ptr, two.ptr
   assert one_at is not None and two_at is not None
-  assert fake.launch_params == [one_at, two_at, two_at + pipe.params_size]
+  assert fake.launch_params == [one_at, two_at, two_at + pipe._params_size, one_at]
 
 
 @pytest.mark.parametrize(
   "device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA"))]
 )
-def test_store_words_copies_any_layout(device):
-  """`params.store_words`: one kernel for every layout writes chunk i's copy of the struct's bytes
-  with its `offset` field at i · chunk (the bytes OptiX reads)."""
-  import ctypes
-
-  for layout in (params.ParamsLayout(), params.ParamsLayout(history=True, grid=True, mesh=True, layered=True)):
-    p = params.params_type(layout)()
-    p.nworld = 77
-    words, nword, offset_word = params.store_inputs(p)
-    out = wp.zeros((3, nword), dtype=wp.uint32, device=device)
-    wp.launch(params.store_words, dim=(3, nword), inputs=[words, nword, offset_word, 5], outputs=[out], device=device)
-    c = struct_mirror(p)
-    raw = np.frombuffer(ctypes.string_at(ctypes.addressof(c), ctypes.sizeof(c)), np.uint32)
-    assert nword * 4 == params.size_of(params.params_type(layout))
-    for i, row in enumerate(out.numpy()):
-      expected = raw.copy()
-      expected[offset_word] = 5 * i
-      np.testing.assert_array_equal(row, expected)
-
-
-@pytest.mark.usefixtures("_cpu_device")
-@pytest.mark.parametrize(
-  "settings",
-  [
-    rw.RenderSettings(),
-    rw.RenderSettings(openpbr=rw.settings.OpenPBR(diffuse_roughness=True)),
-    rw.RenderSettings(outputs=rw.Outputs.of("depth")),
-  ],
-  ids=["default", "eon", "geometry-only"],
-)
-def test_frame_geometry_is_the_launch_parameters_geometry(settings):
-  """BUG-105: the frame's OptiX geometry (a shaded build's: its material carrier as `geo.cut`) has
-  the type of the launch parameters' `geo` (`params._fields`), so the parameters take it."""
-  from raywarp.core.trace import frame_structs
-
-  s = make_scene(PARITY_XML, cam_res=(8, 8), **{k: getattr(settings, k) for k in ("openpbr", "outputs")})
-  r = s.r
-  f = r.context().features  # the build's (its carrier: the frame's `geo.cut`)
-  layout = programs.layout(f, scene_flags())
-  p = params.params_type(layout)()
-  geo = frame_structs.optix_geometry(r.context(), r.debug.frame(s.d), shaded=layout.shaded)
-  p.geo = geo
-  assert type(p.geo) is type(geo)
-  if layout.shaded:
-    assert hasattr(geo.cut, "material_alpha_cutoff") and hasattr(geo.cut, "mesh_vert")  # the carrier
+def test_store_words_copies_thin_launch_params(device):
+  """`params.store_words`: one kernel writes chunk i's copy of `ThinLaunchParams` with its 64-bit
+  `offset` field at i * chunk (the bytes OptiX reads)."""
+  p = thin_programs.ThinLaunchParams()
+  p.nworld = 77
+  p.launch_stride = 1024
+  words, nword, offset_word = params.store_inputs(p)
+  chunk = 1 << 30
+  out = wp.zeros((5, nword), dtype=wp.uint32, device=device)
+  wp.launch(
+    params.store_words, dim=(5, nword), inputs=[words, nword, offset_word, wp.int64(chunk)], outputs=[out], device=device
+  )
+  c = struct_mirror(p)
+  raw = np.frombuffer(ctypes.string_at(ctypes.addressof(c), ctypes.sizeof(c)), np.uint32)
+  assert nword * 4 == thin_programs.thin_params_size()
+  for i, row in enumerate(out.numpy()):
+    expected = raw.copy()
+    offset = chunk * i
+    expected[offset_word] = offset & 0xFFFFFFFF
+    expected[offset_word + 1] = (offset >> 32) & 0xFFFFFFFF
+    np.testing.assert_array_equal(row, expected)
 
 
 def test_cached_ptx_skips_defining_the_programs(tmp_path, monkeypatch):
@@ -650,11 +602,11 @@ def test_cached_ptx_skips_defining_the_programs(tmp_path, monkeypatch):
     built.append(1)
     return wp.Module("ptx_cache_test", None)
 
-  first = pipeline.PtxCompile(build, 89, "k", device_arch=120, expected=False)
+  first = pipeline.PtxCompile(build, 89, "k")
   assert first.result() == b"// ptx\n}\n" and built == [1] and compiled == [1]
-  again = pipeline.PtxCompile(build, 89, "k", device_arch=120, expected=False)
+  again = pipeline.PtxCompile(build, 89, "k")
   assert again.module is None and again.result() == b"// ptx\n}\n" and built == [1] and compiled == [1]
-  other = pipeline.PtxCompile(build, 89, "k2", device_arch=120, expected=False)
+  other = pipeline.PtxCompile(build, 89, "k2")
   assert other.result() == b"// ptx\n}\n" and built == [1, 1]
 
 
@@ -668,27 +620,22 @@ def test_failed_ptx_compile_raises_at_result_not_at_join(tmp_path, monkeypatch):
     raise RuntimeError("Error while parsing function write_guides")
 
   monkeypatch.setattr(pipeline.PtxCompile, "_compile", staticmethod(fail))
-  compile_ = pipeline.PtxCompile(lambda: wp.Module("ptx_fail_test", None), 89, "bad", device_arch=120, expected=False)
+  compile_ = pipeline.PtxCompile(lambda: wp.Module("ptx_fail_test", None), 89, "bad")
   with pytest.raises(RuntimeError, match="write_guides"):
     compile_.result()
   compile_.join()  # raised by `result` already
-  unused = pipeline.PtxCompile(lambda: wp.Module("ptx_fail_test2", None), 89, "bad2", device_arch=120, expected=False)
+  unused = pipeline.PtxCompile(lambda: wp.Module("ptx_fail_test2", None), 89, "bad2")
   with pytest.raises(RuntimeError, match="write_guides"):
     unused.join()  # never needed by a render: the release raises it
 
 
-def test_ptx_key_follows_what_the_programs_read(features, _headers):
-  """The PTX key changes with the Features, the scene flags, the output scale and the target."""
-  scene = scene_flags()
-  key = programs.ptx_key(features, scene, supersampled=False, arch=89)
-  assert key == programs.ptx_key(features, scene_flags(), supersampled=False, arch=89)
-  assert key != programs.ptx_key(dataclasses.replace(features, spp=2), scene, supersampled=False, arch=89)
-  assert key != programs.ptx_key(features, scene_flags(has_box=False), supersampled=False, arch=89)
-  assert key != programs.ptx_key(features, scene, supersampled=True, arch=89)
-  assert key != programs.ptx_key(features, scene, supersampled=False, arch=86)
+def test_thin_ptx_key_depends_on_arch(_headers):
+  """The thin PTX key is deterministic for a given arch and changes across target architectures."""
+  assert thin_programs.thin_ptx_key(89) == thin_programs.thin_ptx_key(89)
+  assert thin_programs.thin_ptx_key(89) != thin_programs.thin_ptx_key(86)
 
 
-def test_ptx_key_holds_on_any_install_location(features, tmp_path, monkeypatch):
+def test_thin_ptx_key_holds_on_any_install_location(tmp_path, monkeypatch):
   """The PTX key names the OptiX headers by version, not by path: prebuilt PTX (built elsewhere)
   is found on any install."""
   keys = []
@@ -697,110 +644,24 @@ def test_ptx_key_holds_on_any_install_location(features, tmp_path, monkeypatch):
     (tmp_path / where / "optix_device.h").write_text("")
     (tmp_path / where / "optix.h").write_text("#define OPTIX_VERSION 90000\n")
     monkeypatch.setattr(optix_device, "INCLUDE_DIR", tmp_path / where)
-    keys.append(programs.ptx_key(features, scene_flags(), supersampled=False, arch=89))
+    keys.append(thin_programs.thin_ptx_key(89))
   assert keys[0] == keys[1]
 
 
-def test_ptx_key_holds_whatever_mujoco_warp_is_installed(features, tmp_path, monkeypatch):
+def test_thin_ptx_key_holds_whatever_mujoco_warp_is_installed(tmp_path, monkeypatch):
   """The PTX key does not depend on the MuJoCo Warp release (its kernels are vendored): a bundle
   filled with the `mujoco` extra serves a Newton or Isaac Lab install without it, and another
-  MuJoCo Warp release (the key read the first `mujoco_warp-<version>.dist-info` on sys.path)."""
+  MuJoCo Warp release."""
   from raywarp.scene.model.rayw import installed_versions
 
-  key = programs.ptx_key(features, scene_flags(), supersampled=False, arch=89)
+  key = thin_programs.thin_ptx_key(89)
   (tmp_path / "mujoco_warp-0.0.1.dist-info").mkdir()
   monkeypatch.syspath_prepend(str(tmp_path))
   installed_versions.cache_clear()  # read once per process
   try:
-    assert programs.ptx_key(features, scene_flags(), supersampled=False, arch=89) == key
+    assert thin_programs.thin_ptx_key(89) == key
   finally:
     installed_versions.cache_clear()
-
-
-@pytest.mark.usefixtures("_cpu_device")
-def test_bound_words_are_the_arrays_element_strides():
-  """`params.bound_words`: the innermost stride of every array descriptor, its element size, from
-  the struct's types alone: unset, empty and resized arrays, the world and ray counts change no
-  word (one module per build, for every scene); pointers, extents and counts are never bound."""
-  import ctypes
-
-  from warp._src.types import array_t
-
-  layout = params.ParamsLayout(mesh=True)
-  p = params.params_type(layout)()
-  c = struct_mirror(p)
-  words = dict(params.bound_words(p))
-  stride_at, shape_at, data_at = (
-    type(c).face_normal.offset + array_t.strides.offset,
-    array_t.shape.offset,
-    array_t.data.offset,  # pyrefly: ignore[missing-attribute]  # Warp's array_t: ctypes fields, seen as instance-only
-  )
-  assert words[stride_at] == bytes(ctypes.c_int32(4))  # uint32 elements
-  assert type(c).nworld.offset not in words and type(c).seed.offset not in words
-  assert type(c).face_normal.offset + shape_at not in words and type(c).face_normal.offset + data_at not in words
-  p.nworld = 512
-  p.cams.nray = 4 * 512 * 512
-  p.face_normal = wp.zeros(7, dtype=wp.uint32, device=CPU)
-  p.env.gi.irradiance = wp.zeros((5, 3), dtype=wp.vec4h, device=CPU)
-  assert dict(params.bound_words(p)) == words
-  p.face_normal = wp.zeros(0, dtype=wp.uint32, device=CPU)
-  assert dict(params.bound_words(p)) == words
-
-
-@pytest.mark.usefixtures("_cpu_device")
-def test_bound_words_bind_the_build_words():
-  """Every copy of the build word is bound at its value (one module per word value): the geometry's
-  `geo.bits` (every bound bit) in every layout; in a shaded one the light, material carrier and
-  environment copies, which hold all but the geometry bits (`params.set_words`)."""
-  import ctypes
-
-  bits = toggles.CLASS_IES | toggles.CLASS_COAT | toggles.GEO_PLANES | toggles.GEO_SHARED | toggles.SETTING_GI
-  bits |= toggles.high(toggles.MAP_NORMAL)
-  for layout in (
-    params.ParamsLayout(mesh=True),
-    params.ParamsLayout(mesh=True, layered=True),
-    params.ParamsLayout(shaded=False),
-  ):
-    struct = params.params_type(layout)
-    p = struct()
-    c = struct_mirror(p)
-    at = params.word_offsets(struct)
-    for half in ("bits", "bits2"):
-      assert at[("geo",), half] == type(c).geo.offset + getattr(type(c.geo), half).offset
-      assert ((("lit",), half) in at) == layout.shaded
-    if layout.shaded:  # the material carrier: the first half (`GeometryFields.bits2` the second)
-      assert at[("geo", "cut"), "bits"] == type(c).geo.offset + type(c.geo).cut.offset + type(c.geo.cut).bits.offset
-      assert (("geo", "cut"), "bits2") not in at
-    assert all(dict(params.bound_words(p))[o] == bytes(ctypes.c_int32(0)) for o in at.values())
-    outputs = OutputLayout(bits=ol.OUT_RGBA | ol.OUT_DEPTH, half=ol.OUT_DEPTH)
-    params.set_words(p, bits)
-    params.set_outputs(p, outputs)
-    words = dict(params.bound_words(p))
-    for (path, half), o in at.items():
-      held = bits if path == ("geo",) else bits & ~toggles.GEO_ALL
-      value = held & toggles.HALF if half == "bits" else held >> toggles.HIGH
-      assert words[o] == bytes(ctypes.c_int32(value))
-    # The output word's copies: bound in every render layout, at their values.
-    out = params.output_offsets(struct)
-    assert out["bits"] == type(c).out.offset + type(c.out).bits.offset
-    assert (words[out["bits"]], words[out["half"]]) == (
-      bytes(ctypes.c_int32(outputs.bits)),
-      bytes(ctypes.c_int32(outputs.half)),
-    )
-  # The GI programs' layout holds no output struct: their modules bind no output word.
-  gi = params.params_type(params.ParamsLayout(mesh=True, gi=True))
-  assert params.output_offsets(gi) == {} and "out" not in warp_struct(gi).vars
-
-
-@pytest.mark.usefixtures("_cpu_device")
-def test_a_strided_launch_array_raises():
-  """A non-empty launch-parameter array whose innermost stride is not its element size (a strided
-  view) raises: the bound module would misread it."""
-  p = params.params_type(params.ParamsLayout(mesh=True))()
-  table = wp.zeros(8, dtype=wp.uint32, device=CPU)
-  p.face_normal = table[::2]
-  with pytest.raises(ValueError, match="face_normal"):
-    params.bound_words(p)
 
 
 def _bound_value(entry: api.ModuleCompileBoundValueEntry) -> tuple[int, bytes]:
@@ -856,147 +717,26 @@ def test_optix_headers_must_match_the_binding_abi(tmp_path, header, reason):
 
 
 # ---------------------------------------------------------------------------------------------
-# Native-handle rollback and CUDA-context identity without a driver or native build.
+# Native-handle teardown and CUDA-context identity without a driver or native build.
 
 
-_handles = itertools.count(1)
+def test_thin_pipeline_destroy_releases_once_in_reverse_order():
+  """`OptixThinPipeline.destroy()` destroys every owned handle in reverse order, once."""
+  destroyed: list[str] = []
 
+  class _Handle:
+    def __init__(self, name: str) -> None:
+      self.name = name
 
-@dataclass
-class Handle:
-  name: str
-  destroyed: list[str]
-  fail_destroy: bool = False
-  handle: int = field(default_factory=lambda: next(_handles))
+    def destroy(self) -> None:
+      destroyed.append(self.name)
 
-  def destroy(self) -> None:
-    self.destroyed.append(self.name)
-    if self.fail_destroy:
-      raise RuntimeError(f"destroy {self.name}")
-
-
-@dataclass
-class PipelineContext:
-  fail: str = ""
-  cleanup_failure: bool = False
-  created: list[str] = field(default_factory=list)
-  destroyed: list[str] = field(default_factory=list)
-  error: Exception = field(default_factory=lambda: MemoryError("injected construction failure"))
-  groups: int = 0
-  pipelines: int = 0
-
-  def make(self, name: str) -> Handle:
-    self.created.append(name)
-    return Handle(name, self.destroyed, self.cleanup_failure)
-
-  def module(self, mco: api.ModuleCompileOptions, pco: api.PipelineCompileOptions, ptx: bytes) -> Handle:
-    return self.make("module")
-
-  def program_group(self, desc: api.ProgramGroupDesc, payload: api.PayloadType | None = None) -> Handle:
-    self.groups += 1
-    if self.fail == "group" and self.groups == 2:
-      raise self.error
-    return self.make(f"group{self.groups}")
-
-  def pipeline(self, pco: api.PipelineCompileOptions, link: api.PipelineLinkOptions, groups: list[Handle]) -> Handle:
-    self.pipelines += 1
-    if self.fail == "pipeline" and self.pipelines == 2:
-      raise self.error
-    return self.make(f"pipeline{self.pipelines}")
-
-
-def make_pipeline(monkeypatch: pytest.MonkeyPatch, ctx: PipelineContext, calls: tuple[str, ...] = ()) -> pipeline.Pipeline:
-  optix_fake.install(monkeypatch)
-  monkeypatch.setattr(api, "accumulate_stack_sizes", lambda groups, pipe: api.StackSizes())
-
-  def stack(*args: object) -> None:
-    if ctx.fail == "stack":
-      raise ctx.error
-
-  monkeypatch.setattr(pipeline, "set_stack_size", stack)
-  scene = cast(
-    SceneFlags,
-    SimpleNamespace(
-      has_world_curves=False, has_shared_curves=False, has_omm=False, primitive_types=(), shared_primitive_types=()
-    ),
-  )
-  names = ["__raygen__render", "__miss__render", "__closesthit__triangle", "__closesthit__custom", "__raygen__extra", *calls]
-  ptx = b"" if ctx.fail == "entry" else "".join(f".entry {name}_abcdef01(\n" for name in names).encode()
-
-  def records(groups: list[Handle], device: wp.Device) -> wp.array[wp.uint8, [int]]:
-    if ctx.fail == "sbt":
-      raise ctx.error
-    return wp.zeros(32 * len(groups), dtype=wp.uint8, device=device)
-
-  monkeypatch.setattr(pipeline, "_records", records)
-  record = pipeline.module_record(scene, 0, (), shapes=toggles.SHAPE_ALL)
-  options = pipeline.record_options(record, calls=calls)
-  return pipeline.Pipeline(
-    ctx=cast(DeviceContext, ctx),
-    device=wp.get_device("cpu"),
-    ptx=ptx,
-    scene=scene,
-    record=record,
-    module=cast(OptixObject, ctx.module(options.module, options.pipeline, ptx)),
-    layout=params.ParamsLayout(),
-    extras=("__raygen__extra",),
-  )
-
-
-@pytest.mark.parametrize("stage", ["entry", "group", "pipeline", "stack", "sbt"])
-def test_pipeline_failure_releases_every_acquired_handle(monkeypatch, stage):
-  ctx = PipelineContext(fail=stage)
-  with pytest.raises(RuntimeError if stage == "entry" else MemoryError) as caught:
-    make_pipeline(monkeypatch, ctx)
-  if stage != "entry":
-    assert caught.value is ctx.error
-  assert ctx.created
-  assert ctx.destroyed == ctx.created[::-1]
-
-
-def test_pipeline_cleanup_failure_preserves_original_and_drains_handles(monkeypatch):
-  ctx = PipelineContext(fail="sbt", cleanup_failure=True)
-  with pytest.raises(MemoryError) as caught:
-    make_pipeline(monkeypatch, ctx)
-  assert caught.value is ctx.error
-  assert ctx.destroyed == ctx.created[::-1]
-  assert len(caught.value.__notes__) == len(ctx.created)
-
-
-def test_pipeline_close_releases_once_in_dependency_order(monkeypatch):
-  ctx = PipelineContext()
-  owner = make_pipeline(monkeypatch, ctx)
-  owner.destroy()
-  owner.destroy()
-  assert ctx.destroyed == ctx.created[::-1]
-
-
-@pytest.mark.parametrize(
-  "calls", [(), (programs.LAYER,), (programs.LIGHT_VISIBILITY,), (programs.LAYER, programs.LIGHT_VISIBILITY)]
-)
-def test_called_programs_get_their_miss_records_payload_types_and_trace_depth(monkeypatch, calls):
-  # The called programs' miss records follow one per ray type, in `call_programs`' order, each
-  # with its own payload type (the light visibility call's slot: `device.visibility_slot`); every
-  # call is one trace level deeper (the layer program calls the light visibility program).
-  ctx = PipelineContext()
-  payloads: list[int] = []
-  group = ctx.program_group
-
-  def program_group(desc: api.ProgramGroupDesc, payload: api.PayloadType | None = None) -> Handle:
-    payloads.append(-1 if payload is None else payload.numPayloadValues)
-    return group(desc, payload)
-
-  ctx.program_group = program_group
-  owner = make_pipeline(monkeypatch, ctx, calls)
-  sizes = {programs.LAYER: optix_device.LAYER_IN, programs.LIGHT_VISIBILITY: optix_device.VISIBILITY_IN}
-  # The traces' payload types have 6 registers (-1: no type, the ray-generation groups).
-  assert [n for n in payloads if n not in (6, -1)] == [sizes[name] for name in calls]
-  assert owner.sbts[None].missRecordCount == optix_device.RAY_TYPES + len(calls)
-  assert owner._depth == 1 + len(calls)
-  if programs.LIGHT_VISIBILITY in calls:
-    slot = optix_device.visibility_slot(layer=programs.LAYER in calls)
-    assert slot == optix_device.RAY_TYPES + calls.index(programs.LIGHT_VISIBILITY)
-  owner.destroy()
+  pipe = _bare_thin_pipeline()
+  pipe._owned = cast("list[OptixObject]", [_Handle("g1"), _Handle("g2"), _Handle("pipe1")])
+  pipe.destroy()
+  pipe.destroy()
+  assert destroyed == ["pipe1", "g2", "g1"]
+  assert pipe._destroyed and pipe.pipelines == {} and pipe.sbts == {}
 
 
 def test_context_cache_uses_cuda_context_not_physical_ordinal(monkeypatch):
@@ -1052,98 +792,13 @@ def test_optix_module_cache_lives_in_the_raywarp_cache_dir(monkeypatch, tmp_path
 
 
 # ---------------------------------------------------------------------------------------------
-# OptiX launch parameters stay under the size whose by-value copy NVVM keeps in local memory
-# (the programs then run several times slower: params.PARAMS_LIMIT). Runs without a GPU.
+# Fixed thin OptiX launch parameters stay under `params.PARAMS_LIMIT` and generate valid CUDA
+# source without a GPU, driver, or OptiX SDK.
 
 
-# An array field of a struct (pointer, shape, strides, ...).
-_ARRAY = 56
-
-
-def _size(layout: params.ParamsLayout) -> int:
-  """Bytes of the launch parameters of `layout` (no warning above the limit)."""
-  with warnings.catch_warnings():
-    warnings.simplefilter("ignore")
-    return params.size_of(params.params_type(layout))
-
-
-# Every program of both groups: the scene flags that put the most tables in the parameters.
-_EVERY_PROGRAM = SimpleNamespace(
-  has_mesh=True,
-  has_box=True,
-  has_instances=True,
-  has_shared=True,
-  translucent_triangles=True,
-  translucent_curves=(True, True),
-  shared_visible=True,
-  primitive_types=(4, 5),
-  shared_primitive_types=(4, 5),
-  has_world_curves=True,
-  has_shared_curves=True,
-  has_omm=False,
-)
-
-
-# The optional material / UV tables (diffuse_roughness, live_material_uv, specular_weight): 112
-# bytes each.
-_OPTIONS: Final = ("diffuse_roughness", "live_material_uv", "specular_weight")
-# Every recipe's parameters, with every program and table and every optional table, fit: a shaded
-# build's material carrier is its geometry's alpha-test tables (`geo.cut`), so the texture, UV and
-# mesh-face tables they share are held once (BUG-105: they were held twice, 560 bytes).
-
-
-def _layout_size(recipe_name: str, options: tuple[str, ...]) -> int:
-  f = dataclasses.replace(preset_features(recipe(recipe_name), PARITY_XML), culling=True)
-  f = dataclasses.replace(
-    f,
-    diffuse_roughness="diffuse_roughness" in options,
-    live_material_uv="live_material_uv" in options,
-    specular_weight="specular_weight" in options,
-  )
-  return _size(programs.layout(f, _EVERY_PROGRAM))  # a stand-in Scene
-
-
-@pytest.mark.parametrize("recipe_name", sorted(RECIPE_NAMES))
-def test_every_preset_layout_fits(recipe_name):
-  """Each recipe's parameters, with every scene-dependent table (the light grid, the programs
-  of both groups), fit under the limit."""
-  assert _layout_size(recipe_name, ()) <= params.PARAMS_LIMIT
-
-
-@pytest.mark.parametrize("recipe_name", sorted(RECIPE_NAMES))
-@pytest.mark.parametrize("options", [(o,) for o in _OPTIONS] + [_OPTIONS])
-def test_every_preset_layout_fits_with_optional_tables(recipe_name, options):
-  """... and with the optional material / UV tables."""
-  assert _layout_size(recipe_name, options) <= params.PARAMS_LIMIT
-
-
-def test_fields_only_with_their_programs():
-  """Optional tables cost their bytes only in builds whose programs read them."""
-  base = _size(params.ParamsLayout())
-  assert _size(params.ParamsLayout(history=True)) > base
-  office = params.ParamsLayout(history=True, grid=True, mesh=True)
-  assert _size(dataclasses.replace(office, mesh=False)) == _size(office) - _ARRAY
-  assert params.params_type(params.ParamsLayout()) is params.params_type(params.ParamsLayout())
-
-
-def test_rough_diffuse_layout_adds_only_its_two_tables():
-  base = params.ParamsLayout()
-  assert _size(dataclasses.replace(base, diffuse_roughness=True)) == _size(base) + 2 * _ARRAY
-
-
-# ---------------------------------------------------------------------------------------------
-# The OptiX programs still generate CUDA source, without a GPU, a driver or the OptiX SDK.
-#
-# `programs.build` runs over a stand-in for `accel.OptixScene` (its feature flags only) and Warp
-# generates each build's CUDA source, so the programs, the OptiX `Tracer` (`scene_tracer`) and the
-# native intrinsics (`core/kernels/native.py`) are checked on CPU-only machines: hand-picked builds
-# and every recipe. Compiling and running them needs a GPU (`tests/optix_backend/test_optix.py`).
-
-
-@pytest.fixture(scope="module")
-def features():
-  """The default Features of the parity scene (meshes and every primitive), as an OptiX build's."""
-  return preset_features(rw.RenderSettings())
+def test_thin_launch_params_fits_under_limit():
+  """`ThinLaunchParams` fits comfortably under `params.PARAMS_LIMIT` (constant-memory fast path)."""
+  assert thin_programs.thin_params_size() <= params.PARAMS_LIMIT
 
 
 @pytest.fixture
@@ -1151,162 +806,6 @@ def _headers(tmp_path, monkeypatch):
   """`device.build_options` only checks that the SDK header exists: codegen never reads it."""
   (tmp_path / "optix_device.h").write_text("")
   monkeypatch.setattr(optix_device, "INCLUDE_DIR", tmp_path)
-
-
-def _check(f, scene) -> None:
-  """Generates the build's CUDA source and checks its programs and intrinsics."""
-  module = programs.build(f, scene)
-  source = cuda_source(module)
-  names = {k.key for k in module._get_live_kernels()}
-  assert {"__raygen__render", "__miss__render", "__closesthit__triangle", "__closesthit__custom"} <= names
-  assert ("__raygen__visibility" in names) == programs.visibility_program(f)
-  # Custom primitives cull back faces for the culling queries' rays only (`trace.RAY_MASK_CULL`).
-  culls = bool(f.backface_culling and (scene.primitive_types or scene.shared_primitive_types))
-  assert ("mjpbr_optix::ray_mask(" in source) == culls
-  # The shading compiles once per build: one definition, one call (the pixel centre's own shading,
-  # for the direct / indirect outputs off the centre, goes through it too).
-  assert "__raygen__extra" not in names
-  defs = re.findall(r"static CUDA_CALLABLE \S+ (_make_trace_body__locals__trace_pixel_\d+)\(", source)
-  assert len(defs) == (1 if f.any_rgb else 0), defs  # a geometry-only build shades nothing
-  if defs:
-    assert len(re.findall(r"(?<!\w)" + defs[0] + r"\(", source)) == 2  # its definition and one call
-  # The any-hit programs of both ray types (camera / occlusion, shadow), as `anyhit_programs` lists.
-  for name in programs.anyhit_programs(f, scene):
-    assert name in names, name
-
-  cut, seen = f.alpha_cutout, f.visibility and scene.shared_visible
-  assert ("__anyhit__triangle" in names) == bool(cut or seen)
-  assert ("__anyhit__curve" in names) == bool(cut and scene.has_world_curves)
-  assert ("__anyhit__curve_shared" in names) == bool((cut or seen) and scene.has_shared_curves)
-  # The alpha test of the analytic hits: in the curves' any-hit and the custom primitives'
-  # intersection programs, which test a cut-out primitive's crossings unculled on occlusion rays.
-  customs = scene.primitive_types or scene.shared_primitive_types
-  assert ("mjpbr_optix::first_hit_ray(" in source) == bool(cut and customs)
-  assert ("__closesthit__curve_shared" in names) == scene.has_shared_curves
-  for t in scene.shared_primitive_types:
-    for shadow in (False, True):
-      assert programs.intersection_name(t, shared=True, shadow=shadow) in names
-  assert "mjpbr_optix::trace_closest(" in source and "mjpbr_optix::launch_index(" in source
-  # The shadow trace through translucent casters.
-  assert ("mjpbr_optix::trace_shadow(" in source) == f.translucent_shadows
-
-
-BUILDS = {
-  "plain": ({}, {}),
-  # The light grid's (unculled) program beside culling custom primitives.
-  "culling_shadows_grid": ({"backface_culling": True, "culling": True}, {}),
-  "translucent": ({"translucent_shadows": True}, {"translucent_triangles": True}),
-  "translucent_cutout": (
-    {"translucent_shadows": True, "alpha_cutout": True},
-    {"translucent_triangles": True, "translucent_curves": (True, False)},
-  ),
-  "cutout_anyhit_shared_grid": (
-    {"alpha_cutout": True, "culling": True, "shared": True},
-    {"has_shared": True, "has_shared_curves": True, "shared_primitive_types": (4,)},
-  ),
-  # Per-world visibility of shared instances: the any-hit programs of the shared triangles and
-  # curves, the shared intersection programs' test, with and without the alpha test.
-  "shared_visibility": (
-    {"visibility": True, "shared": True},
-    {"shared_visible": True, "has_shared": True, "has_shared_curves": True, "shared_primitive_types": (4, 5)},
-  ),
-  "shared_visibility_cutout": (
-    {"visibility": True, "shared": True, "alpha_cutout": True},
-    {"shared_visible": True, "has_shared": True, "shared_primitive_types": (5,)},
-  ),
-  "translucent_curves": ({"translucent_shadows": True}, {"translucent_curves": (True, True), "has_shared_curves": True}),
-  "shared_visibility_counted": (
-    {"visibility": True, "shared": True, "alpha_cutout": True, "counters": True},
-    {"shared_visible": True, "has_shared": True, "has_shared_curves": True},
-  ),
-  # Live material UVs read through the material carrier (a shaded build's `geo.cut`), by the
-  # shading and the hit programs' alpha test; cut-out curves and custom primitives without
-  # triangles.
-  "live_uv": ({"live_material_uv": True}, {}),
-  "live_uv_cutout": ({"live_material_uv": True, "alpha_cutout": True}, {}),
-  "cutout_analytic_only": (
-    {"alpha_cutout": True, "world_uv": True, "backface_culling": True},
-    {"has_mesh": False, "has_box": False},
-  ),
-}
-
-
-@pytest.mark.usefixtures("_headers")
-@pytest.mark.parametrize("name", list(BUILDS))
-def test_programs_generate_cuda_source(features, name):
-  f_kw, scene_kw = BUILDS[name]
-  _check(dataclasses.replace(features, **f_kw), scene_flags(**scene_kw))
-
-
-@pytest.mark.usefixtures("_headers")
-def test_culling_reaches_custom_primitives_only_through_the_ray_mask():
-  """Culling and unculled queries share the intersection programs: the culling queries' rays
-  carry `RAY_MASK_CULL`, the others clear it (the light grid's, translucent shadows', the alpha
-  test's: a culling build had no grid program with cylinders / ellipsoids, and its unculled
-  queries culled them)."""
-  from raywarp.core.trace.optix.device import trace as rt_trace
-
-  spec = rt_trace.TraceSpec(
-    planes=PLANES_NONE,
-    has_mesh=True,
-    has_box=True,
-    has_instances=True,
-    cull=True,
-    has_shared=False,
-    compact=False,
-    visibility=False,
-  )
-  assert int(spec.ray_mask) == 255
-  assert int(dataclasses.replace(spec, cull=False).ray_mask) == 255 & ~rt_trace.RAY_MASK_CULL
-
-
-@pytest.mark.usefixtures("_headers")
-def test_any_hit_path_counters_are_specialized_to_debug_builds(features, monkeypatch):
-  """The OptiX trace spec only emits path atomics for `performance.counters` builds."""
-  from raywarp.core.trace.optix.device import trace as rt_trace
-
-  specs = []
-  make_trace, make_shadow = rt_trace.make_trace, rt_trace.make_shadow
-  monkeypatch.setattr(rt_trace, "make_trace", lambda spec: specs.append(spec) or make_trace(spec))
-  monkeypatch.setattr(rt_trace, "make_shadow", lambda spec: specs.append(spec) or make_shadow(spec))
-  scene = scene_flags(has_shared=True, translucent_triangles=True)
-  programs.scene_tracer(scene, dataclasses.replace(features, counters=False), cull=False)
-  assert specs and all(not spec.counting for spec in specs)
-  specs.clear()
-  programs.scene_tracer(scene, dataclasses.replace(features, counters=True, translucent_shadows=True), cull=False)
-  assert len(specs) == 2 and all(spec.counting for spec in specs)  # the queries, the shadow trace
-
-
-@pytest.mark.usefixtures("_headers")
-def test_two_sided_instances_reach_planes_and_custom_primitives(features, monkeypatch):
-  """Two-sided instances (USD doubleSided) are never culled: the OptiX plane queries and
-  intersection programs skip them as the software traversal does (they culled them)."""
-  from raywarp.core.trace.optix.device import hits
-  from raywarp.core.trace.optix.device import trace as rt_trace
-
-  specs, intersections = [], []
-  make_trace, make_intersection = rt_trace.make_trace, hits.make_intersection
-  monkeypatch.setattr(rt_trace, "make_trace", lambda spec: specs.append(spec) or make_trace(spec))
-  monkeypatch.setattr(hits, "make_intersection", lambda **k: intersections.append(k) or make_intersection(**k))
-  f = dataclasses.replace(features, backface_culling=True, two_sided=True, culling=True)
-  _check(f, scene_flags())
-  assert specs and all(s.two_sided for s in specs)
-  assert intersections and all(k["cull_backfaces"] and k["two_sided"] for k in intersections)
-
-
-@pytest.mark.usefixtures("_headers")
-@pytest.mark.parametrize("recipe_name", sorted(RECIPE_NAMES))
-def test_every_preset_generates_cuda_source(recipe_name):
-  """Every recipe's build over every program of both groups (shared scenery included)."""
-  scene = scene_flags(has_shared=True, has_shared_curves=True, shared_primitive_types=(4, 5))
-  f = preset_features(recipe(recipe_name))
-  _check(f, scene)
-  # Each lens model's render program alone in a module of its own (`build_lens`), shading once.
-  for model in LENS_MODELS:
-    lens = programs.build_lens(f, scene, model)
-    assert {k.key for k in lens._get_live_kernels()} == {programs.raygen_name(model)}
-    defs = re.findall(r"static CUDA_CALLABLE \S+ (_make_trace_body__locals__trace_pixel_\d+)\(", cuda_source(lens))
-    assert len(defs) == (1 if f.any_rgb else 0), model
 
 
 def _function_body(source: str, prefix: str) -> str:
@@ -1319,9 +818,29 @@ def _function_body(source: str, prefix: str) -> str:
 
 
 @pytest.mark.usefixtures("_headers")
-def test_optix_ray_queries_read_cached_grid_offset(features):
-  """Generated raygen reads the cell offset instead of recalculating the world grid index."""
-  source = cuda_source(programs.build(features, scene_flags()))
+def test_thin_programs_generate_cuda_source():
+  """The ONE fixed thin OptiX module generates valid CUDA source with all raygens, hit/miss/anyhit
+  programs, custom primitive intersections, and cached cell offsets (no `world_offset_`)."""
+  module = thin_programs.build_thin()
+  source = cuda_source(module)
+  names = {k.key for k in module._get_live_kernels()}
+  required_names = {
+    *thin_programs.THIN_RAYGENS,
+    "__miss__render",
+    "__closesthit__triangle",
+    "__closesthit__custom",
+    "__closesthit__curve",
+    "__closesthit__curve_shared",
+    *thin_programs.thin_anyhit_programs(),
+  }
+  for t in rt_trace.CUSTOM_TYPES:
+    for shared in (False, True):
+      for shadow in (False, True):
+        required_names.add(thin_programs.intersection_name(t, shared=shared, shadow=shadow))
+  assert required_names <= names
+  assert "mjpbr_optix::trace_closest(" in source
+  assert "mjpbr_optix::trace_shadow(" in source
+  assert "mjpbr_optix::launch_index(" in source
   body = _function_body(source, "to_cell")
   assert "cell_offset_" in body
   assert "world_offset_" not in body
@@ -1329,26 +848,10 @@ def test_optix_ray_queries_read_cached_grid_offset(features):
 
 
 @pytest.mark.usefixtures("_headers")
-@pytest.mark.parametrize("samples", [1, 4, 16])
-def test_sample_loops_keep_one_call_site_without_rolling_transparency(features: Features, samples: int) -> None:
-  """Sample budgets grow a loop bound; the four ordered transparency layers stay unrolled."""
-  f = dataclasses.replace(
-    features,
-    glossy=2,
-    area_lights=True,
-    shadow_samples=samples,
-    translucent_shadows=True,
-  )
-  module = programs.build(f, scene_flags(translucent_triangles=True))
-  assert module.options["max_unroll"] == 6
-  source = cuda_source(module)
-  # The compiled sampling (`light_evaluators._make_area_visibility`, which `make_area_visibility`
-  # picks).
-  area = _function_body(source, "_make_area_visibility__locals__area_visibility")
-  assert ("start_for_" in area) == (samples > 1)
-  assert len(re.findall(r" = make_shadow_pass__locals__shadow_pass_\d+\(", area)) == 1
-  directional = _function_body(source, "make_shadow_ray__locals__shadow_ray")
-  assert "start_for_" not in directional
+def test_culling_reaches_custom_primitives_only_through_the_ray_mask():
+  """`RAY_MASK_CULL` is a single bit of the 8-bit OptiX ray visibility mask."""
+  assert rt_trace.RAY_MASK_CULL == 128
+  assert (255 & ~rt_trace.RAY_MASK_CULL) == 127
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1443,10 +946,9 @@ def test_micro_triangles_follow_optix_order(level):
 @wp.kernel
 def _check_states(
   # Model:
-  mesh_faceadr: wp.array1d[int],
+  mesh_adr: wp.array1d[MeshAdr],
   mesh_facetexcoord: wp.array1d[wp.vec3i],
-  mesh_texcoord: wp.array1d[wp.vec2],
-  mesh_texcoord_adr: wp.array1d[int],
+  mesh_texcoord: wp.array1d[wp.vec2s],
   # In:
   tex: wp.Texture2D,
   layout: int,
@@ -1467,7 +969,7 @@ def _check_states(
   baked state (`wrong_out[face]`), and how many points a resolved state covers."""
   face, w = wp.tid()
   _has, uv0, uv1, uv2 = omm_kernels.face_uvs(
-    mesh_faceadr, mesh_facetexcoord, mesh_texcoord, mesh_texcoord_adr, texcoord, xform, repeat, wp.vec2(1.0), mesh, face
+    mesh_adr, mesh_facetexcoord, mesh_texcoord, texcoord, xform, repeat, wp.vec2(1.0), mesh, face
   )
   k = index[face]
   level = 6
@@ -1505,10 +1007,9 @@ def _check_bake(scene: rw.GpuScene, source: omm_sources.CutSource, tex: wp.Textu
     _check_states,
     dim=(nface, len(_WEIGHTS)),
     inputs=[
-      m.faceadr,
+      m.adr,
       m.facetexcoord,
       m.texcoord,
-      m.texcoord_adr,
       tex,
       source.layout,
       source.cutoff,
@@ -1547,10 +1048,9 @@ def test_bake_is_conservative(name):
       _check_states,
       dim=(nface, len(_WEIGHTS)),
       inputs=[
-        m.faceadr,
+        m.adr,
         m.facetexcoord,
         m.texcoord,
-        m.texcoord_adr,
         scene.textures[source.texture],
         source.layout,
         source.cutoff,
@@ -1886,11 +1386,11 @@ _CELLS_XML: Final = """
 
 
 def _bounds_rows(boxes: np.ndarray) -> wp.array:
-  """`instances.BOUNDS` rows of (n, 6) boxes (lower xyz, upper xyz) and their centres as the
-  reference positions."""
+  """`instances.BOUNDS` rows of (n, 6) boxes (lower xyz, upper xyz), their centres as the
+  reference positions, and matching shadow boxes."""
   boxes = np.asarray(boxes, np.float32).reshape(-1, 6)
   ref = 0.5 * (boxes[:, :3] + boxes[:, 3:])
-  return wp.array(np.concatenate([boxes, ref], axis=1).reshape(-1), dtype=wp.float32, device="cpu")
+  return wp.array(np.concatenate([boxes, ref, boxes], axis=1).reshape(-1), dtype=wp.float32, device="cpu")
 
 
 @wp.kernel
@@ -2173,44 +1673,6 @@ def test_a_structure_built_without_allow_update_refuses_a_refit(monkeypatch):
     accel.build(0, update=True)
 
 
-@dataclass
-class _Released:
-  """A pipeline or PTX compile stand-in recording its release (`OptixRenderer.close`)."""
-
-  log: list[str]
-  name: str
-  error: Exception | None = None
-
-  def join(self) -> None:
-    self.log.append(f"join {self.name}")
-    if self.error is not None:
-      raise self.error
-
-  def destroy(self) -> None:
-    self.log.append(f"destroy {self.name}")
-
-
-@pytest.mark.usefixtures("_cpu_device")
-def test_closing_after_a_failed_compile_still_releases_everything():
-  """`OptixRenderer.close` joins every compile and destroys every pipeline before it raises the
-  render programs' compile failure (it once raised at the first join: the GI compile was never
-  joined and the pipelines and module never released)."""
-  log: list[str] = []
-  failure = RuntimeError("NVRTC failed")
-  r = object.__new__(launch.OptixRenderer)
-  r.closed, r.device, r.module, r._ahead, r._ptx_bytes = False, CPU, None, {}, None
-  r._ptx = cast("pipeline.PtxCompile", _Released(log, "render", failure))
-  r._gi_ptx = cast("pipeline.PtxCompile", _Released(log, "gi"))
-  r._lens_ptx, r._lens_bytes, r._area_ptx = None, None, None
-  r._pipelines = {(): cast("pipeline.Pipeline", _Released(log, "pipeline"))}
-  r._gi = {(): cast("pipeline.Pipeline", _Released(log, "gi pipeline"))}
-  r._area = {}
-  with pytest.raises(RuntimeError, match="NVRTC failed"):
-    r.close()
-  assert log == ["join render", "join gi", "destroy pipeline", "destroy gi pipeline"]
-  assert r.closed and r._ptx is None and r._gi_ptx is None
-
-
 def test_a_failed_compile_keeps_its_own_errors_when_another_compile_logs():
   """A module compile attaches the errors logged since it started: a second compile on the same
   context (a build's modules created together) starting meanwhile cleared them."""
@@ -2270,7 +1732,9 @@ def test_shared_span_launches_only_rays_that_meet_the_shared_box() -> None:
   inside its slab are traced; one passing beside it, one stopping short of it, one pointing away
   are not."""
   cell = np.zeros((2 * rt_trace.CELL_SIZE + rt_trace.SHARED_BOX, 3), np.float32)
-  cell[-2:] = [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]
+  base = 2 * rt_trace.CELL_SIZE
+  cell[base + rt_trace.SHARED_LOWER] = [0.0, 0.0, 0.0]
+  cell[base + rt_trace.SHARED_UPPER] = [1.0, 1.0, 1.0]
   rays = [  # (origin, direction, reach, traced)
     ((0.5, 0.5, -1.0), (0.0, 0.0, 1.0), 1e30, True),
     ((0.5, 0.5, 0.5), (0.6, 0.0, 0.8), 1e30, True),
@@ -2292,28 +1756,256 @@ def test_shared_span_launches_only_rays_that_meet_the_shared_box() -> None:
   assert out.numpy().astype(bool).tolist() == [r[3] for r in rays]
 
 
+def test_instances_casting_no_shadow_take_the_shadow_free_mask_bit() -> None:
+  """USD `primvars:doNotCastShadows` on OptiX: a mesh or box instance casting no shadow carries
+  `trace.NO_SHADOW_BITS` instead of its world / shared bit (the shadow and occlusion rays leave it
+  out of their mask, `trace.make_any` / `make_shadow`; the closest-hit rays see it); an analytic
+  shape (a GAS identity instance's primitive) cannot and is reported."""
+  from raywarp.core.trace.optix import accel
+  from raywarp.core.trace.optix.device import trace as rt_trace
+  from raywarp.scene.model.types import InstanceFlags
+
+  b = rw.SceneBuilder()
+  m = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8)))
+  free = int(InstanceFlags.DEFAULT & ~InstanceFlags.CAST_SHADOW)
+  eye = np.eye(3)
+  b.add_instance("box", material=m, size=(0.2, 0.2, 0.2), xform=np.c_[eye, [0.0, 0.0, 0.3]], flags=free)
+  b.add_instance("box", material=m, size=(0.2, 0.2, 0.2), xform=np.c_[eye, [1.0, 0.0, 0.3]])
+  b.add_instance("sphere", material=m, size=(0.2, 0.2, 0.2), xform=np.c_[eye, [2.0, 0.0, 0.3]], flags=free)
+  with wp.ScopedDevice("cpu"):
+    gpu = rw.upload(b.build())
+  types = np.asarray(gpu.instance_type.numpy(), np.int32)
+  members = {"worlds": accel._members([0, 1, 2], types), "shared": ([], [], [])}  # noqa: SLF001
+  mask = accel._shadow_masks(gpu, np.full(3, rt_trace.WORLD_BITS, np.uint32), members)  # noqa: SLF001
+  assert mask.tolist() == [rt_trace.NO_SHADOW_BITS, rt_trace.WORLD_BITS, rt_trace.WORLD_BITS]
+  assert any("no_cast_shadow" in k for k in gpu.report.approximated)
+  assert (255 & ~rt_trace.RAY_MASK_CULL) & rt_trace.NO_SHADOW_BITS  # closest-hit rays see the instances
+
+
+def test_optix_cache_path_concurrent_create_and_reload_is_serialized(
+  monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+  """Concurrent `device_context` creation and `DeviceContext.reload_cache` never race on
+  `OPTIX_CACHE_PATH`: OptiX calls always see it unset, `_set_cache` always receives the original
+  value, and the variable is restored afterwards."""
+  import os
+  import threading
+  import time
+
+  custom = str(tmp_path / "optix_custom")
+  monkeypatch.setenv("OPTIX_CACHE_PATH", custom)
+  monkeypatch.setattr(context, "_contexts", {})
+  errors: list[str] = []
+  seen_locations: list[str] = []
+
+  class _FakeCtx:
+    def __init__(self, _identity: int, _arch: int) -> None:
+      if "OPTIX_CACHE_PATH" in os.environ:
+        errors.append("OPTIX_CACHE_PATH leaked during DeviceContext.__init__")
+      time.sleep(0.01)
+      self.location: str | None = None
+      self._reload = threading.Lock()
+
+    def set_cache_location(self, location: str) -> None:
+      if "OPTIX_CACHE_PATH" in os.environ:
+        errors.append(f"OPTIX_CACHE_PATH leaked during set_cache_location({location})")
+      seen_locations.append(location)
+      time.sleep(0.005)
+      self.location = location
+
+    def set_cache_enabled(self, _enabled: bool) -> None:
+      pass
+
+    def set_cache_sizes(self, _low: int, _high: int) -> None:
+      pass
+
+    reload_cache = context.DeviceContext.reload_cache
+
+  monkeypatch.setattr(context, "DeviceContext", _FakeCtx)
+  existing = object.__new__(_FakeCtx)
+  existing.location = custom
+  existing._reload = threading.Lock()
+  barrier = threading.Barrier(4)
+
+  def run_create(ctx_id: int) -> None:
+    barrier.wait()
+    dev = cast("wp.Device", SimpleNamespace(context=ctx_id, ordinal=0, arch=120))
+    ctx = context.device_context(dev)
+    if ctx.location != custom:
+      errors.append(f"device_context({ctx_id}) got location={ctx.location!r}, expected {custom!r}")
+
+  def run_reload() -> None:
+    barrier.wait()
+    for _ in range(3):
+      context.DeviceContext.reload_cache(cast("context.DeviceContext", existing))
+
+  threads = [
+    threading.Thread(target=run_create, args=(10,)),
+    threading.Thread(target=run_create, args=(11,)),
+    threading.Thread(target=run_reload),
+    threading.Thread(target=run_reload),
+  ]
+  for t in threads:
+    t.start()
+  for t in threads:
+    t.join()
+  assert not errors, errors
+  assert os.environ.get("OPTIX_CACHE_PATH") == custom
+  assert custom in seen_locations
+
+  # When OPTIX_CACHE_PATH is unset, _own_location does not mutate os.environ.
+  monkeypatch.delenv("OPTIX_CACHE_PATH")
+  with context._own_location() as saved:  # noqa: SLF001
+    assert saved is None
+    assert "OPTIX_CACHE_PATH" not in os.environ
+  assert "OPTIX_CACHE_PATH" not in os.environ
+
+
+def test_optix_renderer_close_releases_wavefront_and_scene(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """`OptixRenderer.close()` closes its `WavefrontRenderer` once, clears `wavefront` and `scene`,
+  and releases references so no VRAM stays alive."""
+  import weakref
+
+  closed_wf: list[int] = []
+
+  class _FakeWavefront:
+    def close(self) -> None:
+      closed_wf.append(1)
+
+  class _Hold:
+    pass
+
+  r = object.__new__(launch.OptixRenderer)
+  r.closed = False
+  r.device = CPU
+  scene_obj, wf_obj = _Hold(), _FakeWavefront()
+  w_scene, w_wf = weakref.ref(scene_obj), weakref.ref(wf_obj)
+  r.scene = cast("accel.OptixScene", scene_obj)
+  r.wavefront = cast("launch.WavefrontRenderer", wf_obj)
+  del scene_obj, wf_obj
+
+  monkeypatch.setattr(wp, "synchronize_device", lambda _d: None)
+  r.close()
+  r.close()  # idempotent
+  gc.collect()
+
+  assert r.closed
+  assert closed_wf == [1]
+  assert r.scene is None and r.wavefront is None
+  assert w_scene() is None and w_wf() is None
+
+
 @pytest.mark.usefixtures("_cpu_device")
-def test_pipeline_lookup_remembers_nothing_per_frame():
-  """A build's pipeline is found by the bound words of each launch's parameters, checked at every
-  launch: parameters that change per frame (counts, buffers) select the one pipeline and leave no
-  per-value entry behind."""
-  r = launch.OptixRenderer.__new__(launch.OptixRenderer)
-  made: list[params.BoundWords] = []
-  r.device = wp.get_device("cpu")
-  r._pipelines = {}
+def test_static_shared_scene_skips_rewrite_and_rebuild(monkeypatch):
+  """A static shared scene skips `_write_shared` and `shared.build(update=True)` after frame 0,
+  while `invalidate_shared()` forces the next frame to rewrite and update the shared IAS."""
+  from conftest import NO_GI
 
-  def new_pipeline(words: params.BoundWords) -> pipeline.Pipeline:
-    made.append(words)
-    return cast("pipeline.Pipeline", object())
+  _fake, ctx = optix_fake.install(monkeypatch)
+  b = rw.SceneBuilder()
+  mat = b.add_material(rw.Material(base_color=(0.7, 0.7, 0.7)))
+  b.add_instance("box", size=(1.0, 1.0, 0.1), material=mat, xform=np.c_[np.eye(3), [0.0, 0.0, 0.0]])
+  b.add_instance("sphere", size=(0.2, 0.2, 0.2), material=mat, xform=np.c_[np.eye(3), [0.0, 0.0, 0.4]])
+  b.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=5.0, xform=np.c_[np.eye(3), np.zeros(3)]))
+  with no_default_device():
+    r = rw.Renderer(
+      rw.upload(b.build(), "cpu"),
+      nworld=2,
+      cameras=[rw.CameraSpec(fovy=60.0)],
+      resolution=(8, 8),
+      settings=rw.RenderSettings(
+        gi=NO_GI,
+        performance=rw.settings.Performance(traversal="software"),
+      ),
+      per_world=rw.PerWorld(),
+    )
+    scene = accel.OptixScene(r.scene, r.nworld, r.layout, device=CPU, mesh_used=None)
+    writes: list[int] = []
+    orig_write = scene._write_shared  # noqa: SLF001
+    monkeypatch.setattr(scene, "_write_shared", lambda f: (writes.append(1), orig_write(f)))
+    frame = r.debug.frame(None)
+    scene.write(frame, visibility=False)
+    scene.build(optix_fake.STREAM)
+    assert len(writes) == 1 and len(ctx.builds) >= 1
+    # Frame 1: static shared tables unchanged -> neither rewrite nor shared IAS update runs.
+    builds_before = len(ctx.builds)
+    scene.write(frame, visibility=False)
+    scene.build(optix_fake.STREAM)
+    assert len(writes) == 1 and len(ctx.builds) == builds_before
+    # Explicit invalidation triggers one rewrite + shared IAS update.
+    scene.invalidate_shared()
+    scene.write(frame, visibility=False)
+    scene.build(optix_fake.STREAM)
+    assert len(writes) == 2 and len(ctx.builds) > builds_before
 
-  r._new_pipeline = new_pipeline
-  p = params.params_type(params.ParamsLayout(mesh=True))()
-  first = r._pipeline(p)
-  for n in range(1, 200):
-    p.nworld = n
-    p.face_normal = wp.zeros(n, dtype=wp.uint32, device=CPU)
-    assert r._pipeline(p) is first
-  assert len(made) == 1 and len(r._pipelines) == 1
-  p.face_normal = wp.zeros(8, dtype=wp.uint32, device=CPU)[::2]
-  with pytest.raises(ValueError, match="face_normal"):
-    r._pipeline(p)
+
+_OMM_XML = """<mujoco>
+  <custom><numeric name="raywarp:alpha_cutoff:leaf" data="0.5"/></custom>
+  <asset>
+    <texture name="leaf_tex" type="2d" builtin="checker" rgb1="1 1 1" rgb2="0 0 0" width="8" height="8"/>
+    <material name="leaf" rgba="1 1 1 0.8"><layer texture="leaf_tex" role="rgb"/><layer texture="leaf_tex" role="opacity"/></material>
+    <mesh name="tet" vertex="0 0 0 1 0 0 0 1 0 0 0 1" texcoord="0 0 1 0 0 1 1 1" face="0 1 2 0 1 3 1 2 3 2 0 3"/>
+  </asset>
+  <worldbody>
+    <geom type="mesh" mesh="tet" material="leaf"/>
+    <camera name="cam" pos="0.5 -2 0.5" xyaxes="1 0 0 0 0 1"/>
+  </worldbody>
+</mujoco>"""
+
+
+@pytest.mark.usefixtures("_cpu_device")
+def test_mujoco_omm_allowed_and_keeps_instance_flag_none(monkeypatch):
+  """BUG-844: single-row MuJoCo model slots allow OMMs unless overridden via `PerWorld`,
+  `host_tables` exposes MuJoCo's material/texture tables to `source_of`, and OMM instances keep
+  `INSTANCE_FLAG_NONE` even when `translucent_shadows=True` sets `self.clear`."""
+  from raywarp.core.trace import omm_sources
+
+  _fake, fake_ctx = optix_fake.install(monkeypatch)
+  monkeypatch.setattr(
+    fake_ctx, "micromap_sizes", lambda _build: SimpleNamespace(outputSizeInBytes=64, tempSizeInBytes=64), raising=False
+  )
+  monkeypatch.setattr(fake_ctx, "micromap_build", lambda _stream, _build, _buffers: None, raising=False)
+  s = make_scene(_OMM_XML, cam_res=(8, 8), performance=rw.settings.Performance(traversal="software"))
+  ctx = s.r.context()
+  assert omm_sources.allowed(ctx)
+  src = omm_sources.source_of(omm_sources.host_tables(s.r.scene), 0)
+  assert src is not None and src.cutoff == pytest.approx(0.5)
+
+  with no_default_device():
+    scene = accel.OptixScene(
+      s.r.scene,
+      1,
+      s.r.layout,
+      device=CPU,
+      mesh_used=None,
+      alpha_cutout=True,
+      cut_all=True,
+      translucent_shadows=True,
+      opacity_micromaps=True,
+    )
+  assert scene.has_omm
+  # The OMM instance gets handle != 0 and keeps INSTANCE_FLAG_NONE (not overwritten by self.clear).
+  assert scene.tables.handle.numpy()[0] != 0
+  assert int(scene.tables.flags.numpy()[0]) == api.INSTANCE_FLAG_NONE
+
+  # Explicit PerWorld override on an OMM-source field disables OMMs cleanly.
+  s_pw = make_scene(
+    _OMM_XML,
+    cam_res=(8, 8),
+    performance=rw.settings.Performance(traversal="software"),
+    per_world=rw.PerWorld(material=["alpha_cutoff"]),
+  )
+  assert not omm_sources.allowed(s_pw.r.context())
+
+
+@pytest.mark.usefixtures("_cpu_device")
+def test_same_surface_checks_opacity_without_shadow_transmit():
+  """`wf_common.make_is_translucent` does not depend on `instance_shadow_transmit` (which is zero
+  when `shadows.translucent="off"` in FAST) and detects translucent instances directly."""
+  from raywarp.core.kernels import wf_common
+
+  src = inspect.getsource(wf_common.make_is_translucent)
+  assert "instance_shadow_transmit" not in src
+  assert "is_translucent" in src

@@ -47,21 +47,11 @@ import numpy as np
 import warp as wp
 
 from raywarp._base.records import record_field
-from raywarp.core.kernels.abi.rays import (
-  UNBOUNDED_SHADOW_DIST,
-  GeometryFields,
-  SoftwareGeometry,
-  Trees,
-  software_geometry_type,
-)
-from raywarp.core.kernels.generic import concrete, device_generic, specialize
 from raywarp.core.pipeline.platform.device import host_copy
-from raywarp.core.shade.lights import area as area_lights
 from raywarp.core.shade.lights import flood as light_flood
 from raywarp.core.shade.lights import punctual as lights
-from raywarp.core.shade.lights.flood import MARKED, Corner, Pass, lattice_ijk
+from raywarp.core.shade.lights.flood import Corner, Pass
 from raywarp.core.shade.lights.punctual import Light, Lights
-from raywarp.core.trace.accel import query
 from raywarp.scene.images.colorspace import REC709_Y
 
 if TYPE_CHECKING:
@@ -88,9 +78,11 @@ MAX_CELLS: Final = 1 << 22
 # RTX, ~36 s on the CPU; a tiny requested cell (0.05 m over 256 lights took minutes) is grown
 # the same way.
 MAX_TESTS: Final = 1 << 29
-# Margin around the positional lights' box (the grid covers no more than that), in cells of the
-# requested size (scale-free; 2 m with the default 1 m cell, as the former fixed margin).
+# Margin around the positional lights' reach box, in cells of the requested size.
 LIGHT_MARGIN_CELLS: Final = 2.0
+# Illuminance threshold [lx] defining the effective reach of an unbounded positional light when
+# clipping far backdrop scenery out of the light grid's bounds.
+_REACH_LUX: Final = 1.0e-2
 # Far field: a positional light at least FAR_CELLS cells from a cell's centre (its direction and
 # distance vary little over the cell) may leave the cell's list, the weakest first, while those
 # that left hold at most FAR_FRACTION of the cell's estimated illuminance (every light it sees,
@@ -191,162 +183,33 @@ def wire(lit: Lights, grid: Grid) -> None:
   lit.grid_valid, lit.grid_far = grid.valid, grid.far
 
 
-def make_visit(trace_any: Callable, area: bool):
-  """The visibility test of pair i of a `Pass` with ray query `trace_any`: the pair becomes
-  -1 - pair where its light reaches its lattice point (`light_flood.spread_kernel` reads it).
-  Shared by the software kernel (`visibility_kernel`) and the OptiX program
-  (`trace.optix.device.programs`).
-  """
-  point_visible = make_point_visible(trace_any, area)
-
-  @wp.func
-  @device_generic
-  def visit[G: GeometryFields](
-    # Model:
-    geo: G,
-    lit: Lights,
-    # In:
-    g: Pass,
-    i: int,
-  ):
-    """Traces pair i of `g`."""
-    pair = g.pairs[i]
-    # Cells marked already (`light_flood.settle_kernel`): the centre ray only (it decides the flood)
-    samples = wp.where(pair >= wp.static(MARKED), 1, 5)
-    pair = pair & wp.static(MARKED - 1)
-    q = pair // g.nchunk
-    li = g.light0 + pair - q * g.nchunk
-    if not lights.fetch(lit, 0, li).active:
-      return
-    ijk = lattice_ijk(g.dims, q)
-    p = g.origin + wp.vec3(float(ijk[0]), float(ijk[1]), float(ijk[2])) * (0.5 * g.cell)
-    if point_visible(geo, lit, li, p, g.cell, samples):
-      g.pairs[i] = -1 - pair
-
-  return visit
-
-
-def make_point_visible(trace_any: Callable, area: bool):
-  """point_visible(geo, lit, li, p, cell, samples) -> whether light li of world 0 reaches point p.
-
-  Punctual lights: an unoccluded segment (directional: towards the light), in range with a cell
-  of slack; area lights (`area`): a segment to the centre or one of four extreme points, in front
-  of a rect / disk.
-  """
-
-  @wp.func
-  @device_generic
-  def area_visible[G: GeometryFields](
-    # Model:
-    geo: G,
-    lit: Lights,
-    # In:
-    li: int,
-    p: wp.vec3,
-    cell: float,
-    samples: int,
-  ) -> bool:
-    """Whether area light `li` reaches point `p`.
-
-    An unoccluded segment to its centre or (`samples` 5) one of four extreme points, in front of
-    a rect / disk, in range with a cell of slack (range 0: unbounded).
-    """
-    a = area_lights.area_of(lights.fetch(lit, 0, li))
-    one_sided = a.shape == wp.static(area_lights.SHAPE_RECT) or a.shape == wp.static(area_lights.SHAPE_DISK)
-    # Range 0: unbounded reach (no window), as for punctual lights.
-    if a.range > 0.0 and wp.length(a.center - p) > a.range + cell:
-      return False
-    if one_sided and wp.dot(p - a.center, a.normal) <= 0.0:
-      return False
-    for s in range(samples):
-      to_light = area_lights.shape_points(a, s) - p
-      dist = wp.length(to_light)
-      if dist <= 0.0 or not trace_any(geo, 0, p, to_light / dist, dist * wp.static(area_lights.SHADOW_END)):
-        return True
-    return False
-
-  @wp.func
-  @device_generic
-  def point_visible[G: GeometryFields](
-    # Model:
-    geo: G,
-    lit: Lights,
-    # In:
-    li: int,
-    p: wp.vec3,
-    cell: float,
-    samples: int,
-  ) -> bool:
-    """Whether light `li` (any form) reaches point `p` (area lights: by their first `samples`)."""
-    light = lights.fetch(lit, 0, li)
-    if wp.static(area):
-      if light.shape != wp.static(area_lights.SHAPE_NONE):
-        return area_visible(geo, lit, li, p, cell, samples)
-    if light.type == wp.static(lights.LIGHT_DIRECTIONAL):
-      return not trace_any(geo, 0, p, -light.dir, wp.static(UNBOUNDED_SHADOW_DIST))
-    to_light = light.pos - p
-    dist = wp.length(to_light)
-    # Out of range from this sample point, with a cell of slack (range 0: no falloff, any distance).
-    if light.range > 0.0 and dist > light.range + cell:
-      return False
-    return dist <= 0.0 or not trace_any(geo, 0, p, to_light / dist, dist * wp.static(area_lights.SHADOW_END))
-
-  return point_visible
-
-
-@specialize
-def visibility_kernel(
-  instance_ray_types: tuple[int, ...],
-  *,
-  area: bool,
-  trees: Trees,
-  alpha_cutout: bool,
-  live_uv: bool = False,
-  world_uv: bool = False,
-):
-  """The grid's software visibility kernel (`make_visit`), one thread per pair of a `Pass`.
-
-  Cached: `warmup` compiles the same one ahead. `trees`: whether the per-world and the
-  shared-instance BVHs hold primitives; `alpha_cutout`: the rays pass cut-out texels.
-  """
-  _, trace_any = query.unculled_queries(
-    instance_ray_types, trees=trees, alpha_cutout=alpha_cutout, live_uv=live_uv, world_uv=world_uv
-  )
-  visit = make_visit(trace_any, area)
-
-  @wp.kernel(module="unique", enable_backward=False, module_options=query.module_options(trees))
-  @concrete(geo=software_geometry_type(live_uv=live_uv))
-  def visibility(
-    # Model:
-    geo: SoftwareGeometry,
-    lit: Lights,
-    # In:
-    g: Pass,
-  ):
-    """Visibility of pair i of `g` (`make_visit`)."""
-    visit(geo, lit, g, wp.tid())
-
-  return visibility
-
-
 def _bounds[NInstance: IntVar](
   pos: Points[NInstance], radius: Values[NInstance], boxes: light_flood.Boxes, cell: float
 ) -> tuple[Corner, Corner]:
-  """Grid box: world 0's instances (centres +- bounding radii), clipped to the lights' box.
-
-  The light box gets LIGHT_MARGIN_CELLS cells of `cell`: far scenery such as a backdrop would
-  otherwise stretch the cells.
+  """Grid box: world 0's instances (centres +- bounding radii), clipped to the positional lights'
+  effective-reach box (plus LIGHT_MARGIN_CELLS cells of `cell`) so far scenery such as a backdrop
+  does not stretch the cells while floors and walls lit by overhead lights stay inside the grid.
   """
   finite = np.isfinite(radius) & (radius < 1.0e5)  # planes have an infinite bounding radius
-  if np.any(finite):
+  has_finite = bool(np.any(finite))
+  if has_finite:
     lo, hi = (pos[finite] - radius[finite, None]).min(0), (pos[finite] + radius[finite, None]).max(0)
   else:  # No bounded static instances: use the lights' box, else one cell either side of the origin
     lo, hi = np.full(3, -np.inf), np.full(3, np.inf)
   positional = ~boxes.directional
   if np.any(positional):
-    lp = boxes.centre[positional].astype(np.float32)  # the packed float32 positions
-    lo = np.maximum(lo, lp.min(0) - LIGHT_MARGIN_CELLS * cell)
-    hi = np.minimum(hi, lp.max(0) + LIGHT_MARGIN_CELLS * cell)
+    lp = boxes.centre[positional].astype(np.float64)
+    ext = boxes.extent[positional].astype(np.float64)
+    if has_finite:
+      reach = boxes.reach[positional].astype(np.float64) if boxes.reach is not None else np.zeros(len(lp), np.float64)
+      pad = np.maximum(ext + reach, LIGHT_MARGIN_CELLS * cell)
+    else:
+      # Without finite instances to bound the scene, keep the grid tight around the lights.
+      pad = ext + LIGHT_MARGIN_CELLS * cell
+    light_lo = (lp - pad[:, None]).min(0)
+    light_hi = (lp + pad[:, None]).max(0)
+    lo = np.maximum(lo, light_lo).astype(np.float32)
+    hi = np.minimum(hi, light_hi).astype(np.float32)
   lo, hi = np.where(np.isfinite(lo), lo, -cell), np.where(np.isfinite(hi), hi, cell)
   return lo, np.maximum(hi, lo + 1.0e-3 * cell)
 
@@ -420,10 +283,17 @@ def _lobe(
 
 
 def _pairs(
-  mask: np.ndarray[[int, int], np.dtype[np.bool_]], lit: Lights, *, lo: Corner, cell: float, dims: list[int]
+  mask: np.ndarray[[int, int], np.dtype[np.bool_]],
+  lit: Lights,
+  *,
+  lo: Corner,
+  cell: float,
+  dims: list[int],
+  world0: np.ndarray | None = None,
 ) -> _Pairs:
-  """The `_Pairs` of `mask` (ncell, nlight) (a host read of world 0's packed lights; float32)."""
-  world0 = host_copy(lit.lights)[0][: lit.nlight]
+  """The `_Pairs` of `mask` (ncell, nlight) (uses `world0` when given, else copies row 0 only)."""
+  if world0 is None:
+    world0 = host_copy(lit.lights[:1])[0][: lit.nlight]
   cells, ids = np.nonzero(mask)
   color = record_field(world0, "color")[ids] * record_field(world0, "intensity")[ids, None]
   directional = record_field(world0, "type")[ids] == lights.LIGHT_DIRECTIONAL
@@ -435,15 +305,22 @@ def _pairs(
   dist = np.sqrt(np.maximum(d2, 1.0e-30))
   toward = to / dist[:, None]
   toward = np.where(directional[:, None], -record_field(world0, "dir")[ids], toward)
-  # The cell's bounding sphere (radius sqrt(3) / 2 cells) as seen from the light.
-  margin = np.arcsin(np.minimum(0.87 * cell / dist, 1.0)).astype(np.float32)
+  # An emitter that is small seen from the cell (its point form is its far field).
+  size = np.linalg.norm(record_field(world0, "half")[ids], axis=1) + record_field(world0, "radius")[ids]
+  # The cell's bounding sphere (radius sqrt(3) / 2 cells) plus the emitter's extent seen from the
+  # light: guarantees `clear` holds for every point in the cell and every point on the emitter.
+  margin = np.arcsin(np.minimum((0.87 * cell + size) / dist, 1.0)).astype(np.float32)
   lobe, clear = _lobe(world0, ids, toward, margin)
+  # Pairs wholly outside a spot cone or behind a cosine emitter's horizon contribute zero anywhere
+  # in the cell: drop them before ranking so they never bloat cell lists or displace active lights.
+  live = directional | ~clear | (lobe > 0.0)
+  if not np.all(live):
+    cells, ids, color, directional = cells[live], ids[live], color[live], directional[live]
+    d2, dist, toward, size, lobe, clear = d2[live], dist[live], toward[live], size[live], lobe[live], clear[live]
   rgb = color * (lobe / np.maximum(d2, cell * cell))[:, None]
   rgb = np.where(directional[:, None], color, rgb).astype(np.float32)
   key = np.where(directional, np.inf, rgb @ _LUMA.astype(np.float32)).astype(np.float32)
   plain = np.all(record_field(world0, "attenuation")[ids] == np.array([1.0, 0.0, 0.0], np.float32), axis=1)
-  # An emitter that is small seen from the cell (its point form is its far field).
-  size = np.linalg.norm(record_field(world0, "half")[ids], axis=1) + record_field(world0, "radius")[ids]
   farable = (
     ~directional
     & np.isinf(record_field(world0, "range")[ids])
@@ -503,16 +380,41 @@ def _strongest_first(p: _Pairs, keep: np.ndarray[[int], np.dtype[np.bool_]]) -> 
   return ids[order].astype(np.int32)
 
 
-def _boxes(lit: Lights, *, flood_dark: bool) -> light_flood.Boxes:
+def _effective_reach(world0: np.ndarray) -> np.ndarray[[int], np.dtype[np.float64]]:
+  """Effective reach [m] of each positional light in `world0` (directional lights: 0)."""
+  ltype = record_field(world0, "type").astype(np.int32)
+  lrange = record_field(world0, "range").astype(np.float64)
+  color = record_field(world0, "color").astype(np.float64)
+  intensity = record_field(world0, "intensity").astype(np.float64)
+  lum = np.maximum((color * intensity[:, None]) @ _LUMA, 0.0)
+  att = record_field(world0, "attenuation").astype(np.float64)
+  a1, a2 = att[:, 1], att[:, 2]
+  # Physical lights have range > 0 (finite or inf) with 1/d^2 falloff; classic lights have
+  # range == 0 and fall off only via their polynomial attenuation (a0 + a1*d + a2*d^2).
+  inv_sq = np.sqrt(lum / _REACH_LUX)
+  poly_quad = np.sqrt(lum / np.maximum(a2 * _REACH_LUX, 1.0e-30))
+  poly_lin = lum / np.maximum(a1 * _REACH_LUX, 1.0e-30)
+  classic = np.where(a2 > 0.0, poly_quad, np.where(a1 > 0.0, poly_lin, np.where(lum > 0.0, np.inf, 0.0)))
+  has_finite_range = np.isfinite(lrange) & (lrange > 0.0)
+  reach = np.where(has_finite_range, lrange, np.where(np.isinf(lrange), inv_sq, classic))
+  return np.where(ltype == lights.LIGHT_DIRECTIONAL, 0.0, reach)
+
+
+def _boxes(lit: Lights, *, flood_dark: bool, world0: np.ndarray | None = None) -> light_flood.Boxes:
   """World 0's packed lights (row 0 of a shared table) as the flood seeds them (a host read); a
   light that emits nothing (`emits`) is not flooded unless `flood_dark`: it is listed in no cell."""
-  world0 = host_copy(lit.lights)[0][: lit.nlight]
+  if world0 is None:
+    world0 = host_copy(lit.lights[:1])[0][: lit.nlight]
   light_type, light_pos = record_field(world0, "type").astype(np.int32), record_field(world0, "pos").astype(np.float64)
-  reach = np.linalg.norm(record_field(world0, "half"), axis=1) + record_field(world0, "radius")
+  extent = np.linalg.norm(record_field(world0, "half"), axis=1) + record_field(world0, "radius")
   bright = (record_field(world0, "intensity") > 0.0) & (record_field(world0, "color").max(axis=1) > 0.0)
   on = record_field(world0, "active").astype(bool) & (bright | flood_dark)
   return light_flood.Boxes(
-    active=on, directional=light_type == lights.LIGHT_DIRECTIONAL, centre=light_pos, extent=reach.astype(np.float64)
+    active=on,
+    directional=light_type == lights.LIGHT_DIRECTIONAL,
+    centre=light_pos,
+    extent=extent.astype(np.float64),
+    reach=_effective_reach(world0),
   )
 
 
@@ -569,60 +471,37 @@ def _flood_lights(
 
 def build[NInstance: IntVar](
   *,
-  geo: SoftwareGeometry,
   lit: Lights,
-  shape_types: tuple[int, ...],
   pos: Points[NInstance],
   radius: Values[NInstance],
   cell: float,
-  area: bool,
-  trees: Trees,
-  tracer: GridTracer | None,
-  alpha_cutout: bool,
-  live_uv: bool = False,
-  world_uv: bool = False,
+  tracer: GridTracer,
   dynamic_lights: tuple[int, ...] = (),
   flood_dark: bool = False,
 ) -> Grid:
-  """The light visibility grid (`Grid`, module doc) of world 0, with cells of at least `cell` [m].
-
-  `geo` and `lit` are world 0's current kernel inputs (the scene BVH refitted, every light on),
-  `pos` / `radius` world 0's instance centres and bounding radii (infinite: not bounding the
-  grid); `shape_types`, `live_uv`, `world_uv`: the software kernel's ray queries
-  (`visibility_kernel`); `area`: area lights are compiled in (tested against their centre and
-  four extreme points, from their emitting side); directional lights are listed in every cell
-  (module doc); lights that emit nothing in world 0 (zero intensity or color: street lamps
-  authored off) in none, at no bake cost, unless `flood_dark` (lit later, they invalidate their
-  row: `check_reach`);
-  `trees`: whether the per-world and the shared-instance BVHs hold primitives (Features);
-  `tracer`: traces the pairs of a `Pass` elsewhere (the OptiX visibility program,
-  `trace.optix.launch`), None: the software kernel; `alpha_cutout`: the rays pass cut-out texels
-  (Features.alpha_cutout); `dynamic_lights`: the movable light IDs (no flood, listed once after
-  the cells' lists); `flood_dark`: the lights' emission is written later (per world, a simulator):
-  the dark ones are flooded too, so lighting one keeps its row's lists.
-  """
+  """The light visibility grid (`Grid`, module doc) of world 0, with cells of at least `cell` [m],
+  traced through Wavefront `GridTracer` `tracer`."""
   nlight = lit.nlight
-  boxes = _boxes(lit, flood_dark=flood_dark)
+  world0 = host_copy(lit.lights[:1])[0][:nlight]
+  boxes = _boxes(lit, flood_dark=flood_dark, world0=world0)
   # Skip flood work for movable lights; they are appended once at each shading point.
   boxes.active[list(dynamic_lights)] = False
   lo, hi = _bounds(pos, radius, boxes, float(cell))
   extent = np.maximum(hi - lo, 1.0e-3)
+  # Directional lights are unconditionally marked visible in every cell below; skip flooding them
+  # so bake time does not trace millions of wasted shadow rays for suns/directional lobes.
+  active_all = boxes.active.copy()
+  boxes.active[boxes.directional] = False
   nflood = int(boxes.active.sum())
   cell = _cell_size(extent, float(cell), nflood)
   dims = [max(int(math.ceil(e / cell)), 1) for e in extent]
-  if tracer is None:
-    tracer = functools.partial(
-      light_flood.software_trace,
-      visibility_kernel(shape_types, area=area, trees=trees, alpha_cutout=alpha_cutout, live_uv=live_uv, world_uv=world_uv),
-      geo,
-    )
   visible = _flood_lights(functools.partial(tracer, lit), boxes, lo=lo, cell=cell, dims=dims, device=lit.lights.device)
   mask = _fill_blind(visible, dims)
-  mask[:, boxes.directional & boxes.active] = True
+  mask[:, boxes.directional & active_all] = True
   # Movable lights (directional ones too) are evaluated once, from the movable list only.
   mask[:, list(dynamic_lights)] = False
   ncell = mask.shape[0]
-  pairs = _pairs(mask, lit, lo=lo, cell=cell, dims=dims)
+  pairs = _pairs(mask, lit, lo=lo, cell=cell, dims=dims, world0=world0)
   drop = _far_drop(pairs, ncell)
   keep = ~drop
   start = np.concatenate([[0], np.cumsum(np.bincount(pairs.cells[keep], minlength=ncell))]).astype(np.int32)
@@ -638,7 +517,7 @@ def build[NInstance: IntVar](
     far=far,
     far_members=np.unique(pairs.ids[drop]).astype(np.int32),
     nlight=nlight,
-    unflooded=np.flatnonzero(~boxes.active).astype(np.int32),  # movable ones: MOVABLE wins
+    unflooded=np.flatnonzero(~active_all).astype(np.int32),  # movable ones: MOVABLE wins
   )
 
 

@@ -59,7 +59,11 @@ type OutputKind = Literal[
   "luminance",
   "motion",
 ]
-type ToneMapperName = Literal["pbr_neutral", "aces", "clamp", "aces_rtx"]
+type ToneMapperName = Literal["pbr_neutral", "aces", "clamp", "aces_rtx", "agx"]
+type DenoiserName = Literal["off", "svgf"]
+type ReflectionMode = Literal["dominant", "vndf"]
+type AAMode = Literal["none", "fxaa", "taa"]
+type TsrMode = Literal["off", "analytic", "neural"]
 type RenderOrderName = Literal["auto", "tiled", "world", "mixed"]
 type ReflectionShadowMode = Literal["off", "sun"]
 type MissDepth = Literal["zero", "inf", "far"]
@@ -88,6 +92,10 @@ def _enum_codes(alias: typing.TypeAliasType, ids: type[enum.IntEnum]) -> dict[st
 TONE_MAPPERS: Final = _enum_codes(ToneMapperName, ToneMapper)
 RENDER_ORDERS: Final = _enum_codes(RenderOrderName, RenderOrder)
 REFLECTION_SHADOWS: Final = _ids(ReflectionShadowMode)
+REFLECTION_MODES: Final = _ids(ReflectionMode)
+DENOISERS: Final = _ids(DenoiserName)
+AA_MODES: Final = _ids(AAMode)
+TSR_MODES: Final = _ids(TsrMode)
 MISS_DEPTHS: Final = _ids(MissDepth)
 LAYOUTS: Final = _ids(ColorLayout)
 
@@ -165,7 +173,7 @@ class _FieldCheck:
 
   name: str
   kind: _Kind
-  choices: tuple[str, ...]
+  choices: tuple[object, ...]
   optional: bool
   limits: ValueRange | None
 
@@ -199,12 +207,22 @@ def _plan(cls: type) -> tuple[_FieldCheck, ...]:
   return tuple(_field_check(f, hints[f.name]) for f in dataclasses.fields(cls))
 
 
-def _same_kind(value: object, choices: tuple[object, ...]) -> bool:
-  """Whether `value` is of the kind of the `Literal` `choices`: an integer (a NumPy one included,
-  never a bool or a float equal to one) for integer choices, a string for string choices."""
-  if all(isinstance(v, int) for v in choices):
-    return isinstance(value, numbers.Integral) and not isinstance(value, bool | np.bool_)
-  return isinstance(value, str) or not all(isinstance(v, str) for v in choices)
+def _matches_choice(value: object, choices: tuple[object, ...]) -> bool:
+  """Whether `value` strictly matches one of `choices` (bool never matches int/float, int never
+  matches bool/float, str only matches str)."""
+  for choice in choices:
+    if isinstance(choice, bool):
+      if isinstance(value, bool | np.bool_) and bool(value) is choice:
+        return True
+    elif isinstance(choice, int):
+      if isinstance(value, numbers.Integral) and not isinstance(value, bool | np.bool_) and int(value) == choice:
+        return True
+    elif isinstance(choice, str):
+      if isinstance(value, str) and value == choice:
+        return True
+    elif type(value) is type(choice) and value == choice:
+      return True
+  return False
 
 
 def _type_error(c: _FieldCheck, name: str, value: object) -> str | None:
@@ -212,7 +230,7 @@ def _type_error(c: _FieldCheck, name: str, value: object) -> str | None:
   is_bool = isinstance(value, bool | np.bool_)
   if c.kind == "tri" and not (is_bool or value == "auto"):
     return f'{name} must be True, False or "auto", got {value!r}'
-  if c.kind == "choice" and not (_same_kind(value, c.choices) and value in c.choices):
+  if c.kind == "choice" and not _matches_choice(value, c.choices):
     return f"{name} must be one of {list(c.choices)}, got {value!r}"
   if c.kind == "bool" and not is_bool:
     return f"{name} must be True or False, got {value!r}"
@@ -225,8 +243,8 @@ def _type_error(c: _FieldCheck, name: str, value: object) -> str | None:
 
 def validate(group: DataclassInstance, key: str) -> None:
   """Checks every field of settings group `group` (named `key` in `RenderSettings`) against its
-  annotation and limits (ValueError naming "key.field"): the type first, then the range. A numpy
-  bool is stored as the Python bool (the resolvers compare with `is True` / `is False`)."""
+  annotation and limits (ValueError naming "key.field"): the type first, then the range. NumPy
+  bools, integers and foreign reals are normalized to Python `bool`, `int` and `float`."""
   for c in _plan(type(group)):
     name, value = f"{key}.{c.name}", field_value(group, c.name)
     if value is None and c.optional:
@@ -235,19 +253,26 @@ def validate(group: DataclassInstance, key: str) -> None:
       raise ValueError(message)
     if isinstance(value, np.bool_):
       object.__setattr__(group, c.name, bool(value))
-    elif isinstance(value, numbers.Integral) and not isinstance(value, int) and c.kind in ("int", "choice"):
+    elif isinstance(value, numbers.Integral) and not isinstance(value, bool | int) and c.kind != "float":
       object.__setattr__(group, c.name, int(value))  # a NumPy integer stored as the Python int
+    elif (
+      isinstance(value, numbers.Real)
+      and not isinstance(value, bool | np.bool_ | int)
+      and type(value) is not float
+      and (c.kind == "float" or not isinstance(value, numbers.Integral))
+    ):
+      object.__setattr__(group, c.name, float(value))  # a NumPy / foreign real stored as the Python float
     v = float(value) if isinstance(value, numbers.Real) else math.nan
     if c.limits is not None and not c.limits.holds(v):
       raise ValueError(f"{name} must be {c.limits.describe()}, got {value}")
 
 
 def is_numbers(value: object) -> TypeGuard[Sequence[object] | np.ndarray]:
-  """Whether `value` is a sequence of values (a tuple, list or 1-D NumPy array; not a string, not
-  a scalar), whose entries the caller checks."""
+  """Whether `value` is a sequence of values (a tuple, list or 1-D NumPy array; not text or bytes,
+  not a scalar), whose entries the caller checks."""
   if isinstance(value, np.ndarray):
     return value.ndim == 1
-  return isinstance(value, Sequence) and not isinstance(value, str)
+  return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
 
 
 def is_rgb(value: object) -> TypeGuard[Sequence[float] | np.ndarray[[int], np.dtype[np.floating]]]:
@@ -255,9 +280,9 @@ def is_rgb(value: object) -> TypeGuard[Sequence[float] | np.ndarray[[int], np.dt
   numbers (a NaN would reach every pixel it colors); `rgb_tuple` stores it."""
   if isinstance(value, np.ndarray):
     value = value.tolist() if value.shape == (_RGB,) else None
-  if not isinstance(value, Sequence) or isinstance(value, str) or len(value) != _RGB:
+  if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)) or len(value) != _RGB:
     return False
-  return all(isinstance(v, numbers.Real) and not isinstance(v, bool) and math.isfinite(v) for v in value)
+  return all(isinstance(v, numbers.Real) and not isinstance(v, bool | np.bool_) and math.isfinite(v) for v in value)
 
 
 def rgb_tuple(value: Sequence[float] | np.ndarray[[int], np.dtype[np.floating]]) -> tuple[float, float, float]:

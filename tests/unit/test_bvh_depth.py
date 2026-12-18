@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import warp as wp
 
-from raywarp._base.types import ShapeType
+from raywarp._base.types import NO_SHADOW, ShapeType
 from raywarp.core.kernels.abi.features import PLANES_NONE
 from raywarp.core.kernels.abi.rays import SoftwareGeometry
 from raywarp.core.trace.accel import cast, nodes, ordered, query
@@ -128,6 +128,8 @@ def _boxes(n: int, *, device: str) -> SoftwareGeometry:
   geo.instance_material = wp.full((1, n), -1, dtype=int, device=device)
   geo.instance_color = wp.array(colors, dtype=wp.vec4, device=device)
   geo.material_base_color = wp.zeros((1, 0), dtype=wp.vec4, device=device)
+  # The occlusion query reads every hit's `NO_SHADOW` bit (`rays.casts_shadow`).
+  geo.instance_twosided = wp.zeros(n, dtype=int, device=device)
   return geo
 
 
@@ -202,6 +204,31 @@ def test_depth32_sah_keeps_candidates_and_masked_box_hits(device: str, mirrored:
     np.testing.assert_array_equal(ids.numpy(), np.arange(n).astype(np.int32))
     np.testing.assert_array_equal(distances.numpy(), np.full(n, 1.5, dtype=np.float32))
     np.testing.assert_array_equal(occluded.numpy(), np.ones(n, dtype=np.int32))
+
+
+def test_occlusion_skips_the_instances_casting_no_shadow() -> None:
+  """The occlusion (shadow) query passes an instance with the `NO_SHADOW` bit (USD
+  `primvars:doNotCastShadows`, `rays.casts_shadow`) and the closest-hit query still sees it, on
+  geometry built as the traversal tests build it (every instance's bits given)."""
+  nodes.require_compatible()
+  n = 4
+  lower = wp.full(n, wp.vec3(-0.5), dtype=wp.vec3, device="cpu")
+  upper = wp.full(n, wp.vec3(0.5), dtype=wp.vec3, device="cpu")
+  tree = wp.Bvh(lower, upper, groups=wp.zeros(n, dtype=int, device="cpu"), constructor="sah")
+  info = wp.zeros(2, dtype=int, device="cpu")
+  wp.launch(_tree_info, dim=1, inputs=[tree.id], outputs=[info], device="cpu")
+  halves = PackedNodes(wp.array([tree.id], dtype=wp.uint64, device="cpu"), meshes=False)
+  geo = _boxes(n, device="cpu")
+  geo.shared_bvh_id = tree.id
+  geo.shared_nodes = wp.uint64(int(halves.host_addresses[0]))
+  geo.shared_root = int(info.numpy()[0])
+  geo.instance_twosided = wp.array([NO_SHADOW, 0, NO_SHADOW, 0], dtype=int, device="cpu")
+  ids = wp.empty(n, dtype=int, device="cpu")
+  distances = wp.empty(n, dtype=float, device="cpu")
+  occluded = wp.empty(n, dtype=int, device="cpu")
+  wp.launch(_trace_cases(nearest_first=False), dim=n, inputs=[geo], outputs=[ids, distances, occluded], device="cpu")
+  np.testing.assert_array_equal(ids.numpy(), np.arange(n))
+  np.testing.assert_array_equal(occluded.numpy(), [0, 1, 0, 1])
 
 
 def test_packing_rejects_a_tree_deeper_than_the_stacks(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -335,9 +335,11 @@ def _specular(w: Writer, found: Lobes) -> None:
   ior = w.const("ior", RGB) or (1.0,)
   eta = sum(ior) / len(ior) if found.transmission is not None and min(ior) > 1.0 else IOR_15
   w.set(specular_ior=eta)
-  tint = w.mean(f"{found.specular}.layer.tint", RGB, 1.0)
-  mean = sum(tint) / RGB or 1.0
-  w.set(specular_color=tuple(c / mean for c in tint))
+  mean = 1.0
+  if not _weightless(w, f"{found.specular}.weight"):
+    tint = w.mean(f"{found.specular}.layer.tint", RGB, 1.0)
+    mean = sum(tint) / RGB
+    w.set(specular_color=tuple(c / mean for c in tint) if mean > 0.0 else (0.0, 0.0, 0.0))
   w.field(  # a texture's mean: the core renders no specular_weight texture
     "specular_weight",
     None,
@@ -357,9 +359,18 @@ def _specular(w: Writer, found: Lobes) -> None:
       w.report("specular_grazing(fixed at 1)", approx=True)
 
 
+def _weightless(w: Writer, path: str) -> bool:
+  """Whether the scalar at `path` is a constant <= 0: what it scales is not read (no bake, no
+  texture mean reported)."""
+  value = w.const(path, 1)
+  return value is not None and value[0] <= 0.0
+
+
 def _coat(w: Writer, found: Lobes) -> None:
-  """The coat: weight x F0 / 0.04 (at most 1), roughness; glTF's (the base unchanged under it)."""
-  if found.coat is None:
+  """The coat: weight x F0 / 0.04 (at most 1), roughness; glTF's (the base unchanged under it).
+  A layer of constant zero weight or F0 is no coat (the distiller's grazing edge over an OpenPBR
+  metal: F0 0 over the metal's own, textured, roughness)."""
+  if found.coat is None or _weightless(w, f"{found.coat}.weight") or _weightless(w, f"{found.coat}.normal_reflectivity"):
     return
   q = w.mean(f"{found.coat}.normal_reflectivity", 1, F0_15)[0] / F0_15
   w.set(coat_weight=min(q * w.mean(f"{found.coat}.weight", 1, 0.0)[0], 1.0), coat_ior=IOR_15)

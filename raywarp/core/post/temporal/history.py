@@ -19,14 +19,22 @@ from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.structs import lens_coefficients
 from raywarp.core.kernels.generic import device_generic
 from raywarp.core.pipeline.frame import Frame
-from raywarp.core.post.temporal.state import PrevCamera, Temporal
+from raywarp.core.post.temporal.state import (
+  TEMPORAL_RTAO,
+  TEMPORAL_SVGF,
+  TEMPORAL_TAA,
+  TEMPORAL_TSR,
+  PrevCamera,
+  Temporal,
+  halton_jitter,
+)
 
 if TYPE_CHECKING:
   from shape_extensions import Int, IntVar
 
   from raywarp._base.dims import AnyDeviceArray
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "fast_math": True})
 
 # The frame index wraps to 0 after FRAME_WRAP frames (it stays a non-negative int32: frame % 2
 # picks the previous-depth slot).
@@ -55,21 +63,43 @@ for _dtype in (wp.vec3, wp.mat33):
 
 
 @wp.kernel
+def _keep_poses(
+  # In:
+  cur_pos: wp.array2d[wp.vec3],
+  cur_rot: wp.array2d[wp.mat33],
+  skip: wp.array1d[bool],
+  # Out:
+  prev_pos: wp.array2d[wp.vec3],
+  prev_rot: wp.array2d[wp.mat33],
+):
+  """Fused pose-history copy: copies row w of `(cur_pos, cur_rot)` into `(prev_pos, prev_rot)`
+  unless world w is skipped (`skip`: (nworld,) or (1,) for all); a table shared by every world
+  ((1, n)) is copied unless a (1,) `skip` skips all."""
+  w, i = wp.tid()
+  if (cur_pos.shape[0] == 1 and skip.shape[0] > 1) or not skip[w % skip.shape[0]]:
+    prev_pos[w, i] = cur_pos[w, i]
+    prev_rot[w, i] = cur_rot[w, i]
+
+
+@wp.kernel
 def _end_frame(
   # In / Out:
   frame: wp.array1d[int],
   count: wp.array2d[int],
+  reset_history: wp.array1d[wp.uint8],
   # In:
   skip: wp.array1d[bool],
 ):
   """One more frame of world w: frame index + 1 (wrapped at FRAME_WRAP), history length + 1
-  (capped at FRAME_WRAP); a skipped world's (`skip`: (nworld,) or (1,) for all) stay."""
+  (capped at FRAME_WRAP), and reset flag cleared; a skipped world's (`skip`: (nworld,) or (1,)
+  for all) stay."""
   w = wp.tid()
   if skip[w % skip.shape[0]]:
     return
   frame[w] = (frame[w] + 1) % wp.static(FRAME_WRAP)
   for c in range(count.shape[1]):
     count[w, c] = wp.min(count[w, c] + 1, wp.static(FRAME_WRAP))
+  reset_history[w] = wp.uint8(0)
 
 
 @wp.kernel
@@ -79,6 +109,7 @@ def _reset(
   # Out:
   frame: wp.array1d[int],
   count: wp.array2d[int],
+  reset_history: wp.array1d[wp.uint8],
 ):
   """Restarts the history of the masked worlds (all with an empty mask)."""
   w = wp.tid()
@@ -86,6 +117,95 @@ def _reset(
     frame[w] = 0
     for c in range(count.shape[1]):
       count[w, c] = 0
+    reset_history[w] = wp.uint8(1)
+
+
+@wp.kernel
+def _ids32_to_mask(
+  # In:
+  ids: wp.array1d[wp.int32],
+  # Out:
+  mask: wp.array1d[bool],
+):
+  """Scatters 1D int32 world ids into a `(nworld,)` bool reset mask on device (zero host sync)."""
+  w = ids[wp.tid()]
+  if w >= 0 and w < mask.shape[0]:
+    mask[w] = True
+
+
+@wp.kernel
+def _ids64_to_mask(
+  # In:
+  ids: wp.array1d[wp.int64],
+  # Out:
+  mask: wp.array1d[bool],
+):
+  """Scatters 1D int64 world ids into a `(nworld,)` bool reset mask on device (zero host sync)."""
+  w = int(ids[wp.tid()])
+  if w >= 0 and w < mask.shape[0]:
+    mask[w] = True
+
+
+def scatter_world_ids(
+  ids: wp.array[wp.int32, [int]] | wp.array[wp.int64, [int]],
+  mask: wp.array[bool, [int]],
+) -> None:
+  """Populates `(nworld,)` bool `mask` from a 1D int32/int64 device `ids` array (capturable)."""
+  mask.zero_()
+  if ids.shape[0] == 0:
+    return
+  kernel = _ids32_to_mask if ids.dtype == wp.int32 else _ids64_to_mask
+  wp.launch(kernel, dim=ids.shape[0], inputs=[ids], outputs=[mask], device=mask.device)
+
+
+@wp.kernel
+def _update_jitter(
+  # In:
+  frame: wp.array1d[int],
+  enabled: int,
+  # Out:
+  jitter: wp.array1d[wp.vec2],
+):
+  """Updates each world's per-frame Halton(2, 3) sub-pixel jitter (0 when TAA is off)."""
+  w = wp.tid()
+  if enabled != 0:
+    jitter[w] = halton_jitter(frame[w])
+  else:
+    jitter[w] = wp.vec2(0.0, 0.0)
+
+
+@wp.kernel
+def _detect_camera_cuts(
+  # In:
+  rot: wp.array2d[wp.mat33],
+  fovy: wp.array2d[float],
+  prev: wp.array2d[PrevCamera],
+  # In / Out:
+  frame: wp.array1d[int],
+  count: wp.array2d[int],
+  auto_valid: wp.array2d[wp.int32],
+  auto_view: wp.array1d[float],
+):
+  """Detects unambiguous single-frame camera cuts (forward axis flip >= 90 deg, up axis flip
+  >= 120 deg, or fovy jump > 2x) on device with zero host syncs (CUDA-graph capturable) and
+  restarts that view's temporal count (and auto-exposure when present)."""
+  w, c = wp.tid()
+  if count[w, c] == 0:
+    return
+  pr = prev[w, c].rot
+  cr = rot[w, c]
+  z_dot = cr[0, 2] * pr[0, 2] + cr[1, 2] * pr[1, 2] + cr[2, 2] * pr[2, 2]
+  y_dot = cr[0, 1] * pr[0, 1] + cr[1, 1] * pr[1, 1] + cr[2, 1] * pr[2, 1]
+  pf = prev[w, c].fovy
+  cf = fovy[w % fovy.shape[0], c]
+  fovy_jump = pf > 0.0 and cf > 0.0 and (cf > 2.0 * pf or pf > 2.0 * cf)
+  if z_dot <= 0.0 or y_dot <= -0.5 or fovy_jump:
+    count[w, c] = 0
+    if count.shape[1] == 1:
+      frame[w] = 0
+    if auto_valid.shape[0] == count.shape[0] and auto_valid.shape[1] == count.shape[1]:
+      auto_valid[w, c] = 0
+      auto_view[c * count.shape[0] + w] = 0.0
 
 
 @wp.kernel
@@ -123,12 +243,16 @@ def _temporal[NWorld: IntVar, NPixel: IntVar](
   motion: wp.array[wp.vec2, [NWorld, NPixel]] | None,
   *,
   status: bool,
+  svgf: bool = False,
+  rtao: bool = False,
+  tsr: bool = False,
   shape: tuple[Int[NWorld], int, int],
   device: wp.Device,
 ) -> Temporal:
   """The `Temporal` struct for `shape` (worlds, cameras, camera pixels per world), the buffers not
   used (1, ..., 1) placeholders (`motion`: the "motion" output, None without it; `status`: its
-  `flow_status` is written)."""
+  `flow_status` is written; `svgf`: allocate SVGF demodulation buffers; `rtao`: allocate packed
+  geometric normal buffer)."""
   nworld, ncam, total = shape
 
   def buffer(shape: tuple[int, ...], dtype: type, *, on: bool) -> AnyDeviceArray:
@@ -145,6 +269,15 @@ def _temporal[NWorld: IntVar, NPixel: IntVar](
   t.prev_camera = wp.zeros((nworld, ncam), dtype=PrevCamera, device=device)
   t.prev_instance_pos = _dummy(wp.vec3, 2, device)
   t.prev_instance_rot = _dummy(wp.mat33, 2, device)
+  t.reset_history = wp.zeros(nworld, dtype=wp.uint8, device=device)
+  t.jitter = wp.zeros(nworld, dtype=wp.vec2, device=device)
+  t.diffuse_irrad = buffer((nworld, total), wp.vec3, on=svgf)
+  t.specular_rad = buffer((nworld, total), wp.vec3, on=svgf)
+  t.diffuse_albedo = buffer((nworld, total), wp.vec3h, on=svgf)
+  t.refl_dist = buffer((nworld, total), wp.float16, on=svgf)
+  t.geo_normal_oct = buffer((nworld, total), wp.uint32, on=rtao)
+  t.dynamic_mask = buffer((nworld, total), wp.uint8, on=tsr)
+  t.flags = 0
   return t
 
 
@@ -163,31 +296,59 @@ class History[NWorld: IntVar]:
     motion: wp.array[wp.vec2, [NWorld, NPixel]] | None,
     status: bool,
     device: wp.Device,
+    svgf: bool = False,
+    rtao: bool = False,
+    tsr: bool = False,
   ) -> None:
     """Allocates on `device` the state of Features `f` for these worlds and cameras of
     `resolution` (width, height) each (`motion`: the "motion" output, None without it; `status`:
-    its `flow_status` output, which reads the previous depths)."""
+    its `flow_status` output, which reads the previous depths; `svgf`: allocate SVGF demodulation
+    buffers; `rtao`: allocate packed geometric normals for RTAO; `tsr`: allocate dynamic-instance
+    mask for TSR)."""
     self.features = f
     self.motion: wp.array[wp.vec2, [int, int]] | None = motion
     self.status = status
+    self.svgf = svgf
+    self.rtao = rtao
+    self.tsr = tsr
     self.nworld, self.ncam = nworld, ncam
     self.width, self.height = resolution
     self.device = device
     self.total = ncam * self.width * self.height
-    self.struct = _temporal(motion, status=status, shape=(nworld, ncam, self.total), device=device)
+    self.struct = _temporal(
+      motion, status=status, svgf=svgf, rtao=rtao, tsr=tsr, shape=(nworld, ncam, self.total), device=device
+    )
     # Before a first frame the previous cameras are its own (filled by `begin`).
     self._cameras_known = False
+    self._jitter_nonzero = False
     self._prev: dict[str, AnyDeviceArray] = {}
     self._no_mask = wp.zeros(0, dtype=bool, device=device)
     self._no_skip = wp.zeros(1, dtype=bool, device=device)
+    self._no_auto_valid = wp.zeros((0, 0), dtype=wp.int32, device=device)
+    self._no_auto_view = wp.zeros(0, dtype=float, device=device)
 
   def adopt[NPixel: IntVar](
-    self, f: Features, motion: wp.array[wp.vec2, [NWorld, NPixel]] | None, *, status: bool, resolution: tuple[int, int]
+    self,
+    f: Features,
+    motion: wp.array[wp.vec2, [NWorld, NPixel]] | None,
+    *,
+    status: bool,
+    resolution: tuple[int, int],
+    svgf: bool = False,
+    rtao: bool = False,
+    tsr: bool = False,
   ) -> bool:
     """Takes the Features `f` when this state's buffers serve them (the same "motion" output
-    `motion` and its `status`, the same `resolution` (width, height)); False: a new History is
-    needed."""
-    if motion is not self.motion or status != self.status or (self.width, self.height) != resolution:
+    `motion` and its `status`, the same `resolution` (width, height), `svgf`, `rtao` and `tsr`
+    storage); False: a new History is needed."""
+    if (
+      motion is not self.motion
+      or status != self.status
+      or svgf != self.svgf
+      or rtao != self.rtao
+      or tsr != self.tsr
+      or (self.width, self.height) != resolution
+    ):
       return False
     self.features = f
     return True
@@ -209,15 +370,58 @@ class History[NWorld: IntVar]:
     return {"instance_pos": frame.instance_pos, "instance_rot": frame.instance_rot}
 
   def begin[NCam: IntVar](
-    self, frame: Frame, camera_pos: wp.array[wp.vec3, [NWorld, NCam]], camera_rot: wp.array[wp.mat33, [NWorld, NCam]]
+    self,
+    frame: Frame,
+    camera_pos: wp.array[wp.vec3, [NWorld, NCam]],
+    camera_rot: wp.array[wp.mat33, [NWorld, NCam]],
+    *,
+    taa: bool = False,
+    svgf: bool = False,
+    rtao: bool = False,
+    tsr: bool = False,
+    auto_valid: wp.array[wp.int32, [int, int]] | None = None,
+    auto_view: wp.array[float, [int]] | None = None,
   ) -> None:
-    """Before the render: previous-pose buffers (the cameras posed for the frame: `camera_pos` /
-    `camera_rot`)."""
+    """Before the render: previous-pose buffers, automatic hard camera-cut detection, per-world
+    TAA Halton jitter and temporal flags."""
     for name, a in self._poses(frame).items():
       self._prev_of(name, a)
     if not self._cameras_known:
       # A first frame reprojects through its own cameras (no motion).
       self._store_cameras(frame, camera_pos, camera_rot, skip=self._no_skip)
+    else:
+      wp.launch(
+        _detect_camera_cuts,
+        dim=(self.nworld, self.ncam),
+        inputs=[
+          camera_rot,
+          frame.camera_fovy,
+          self.struct.prev_camera,
+          self.struct.frame,
+          self.struct.count,
+          self._no_auto_valid if auto_valid is None else auto_valid,
+          self._no_auto_view if auto_view is None else auto_view,
+        ],
+        device=self.device,
+      )
+    self.struct.flags = (
+      (TEMPORAL_SVGF if svgf else 0)
+      | (TEMPORAL_TAA if taa else 0)
+      | (TEMPORAL_RTAO if rtao else 0)
+      | (TEMPORAL_TSR if tsr else 0)
+    )
+    if taa:
+      wp.launch(
+        _update_jitter,
+        dim=self.nworld,
+        inputs=[self.struct.frame, 1],
+        outputs=[self.struct.jitter],
+        device=self.device,
+      )
+      self._jitter_nonzero = True
+    elif self._jitter_nonzero:
+      self.struct.jitter.zero_()
+      self._jitter_nonzero = False
 
   def _store_cameras[NCam: IntVar](
     self,
@@ -249,14 +453,25 @@ class History[NWorld: IntVar]:
     """After the render: poses and cameras for the next frame, frame index and history length of
     the worlds not skipped (`world_skip`: the renderer's (nworld,) or (1,) skip table)."""
     t = self.struct
-    for name, a in self._poses(frame).items():
-      if a.size:
-        wp.launch(_keep_rows, dim=a.shape, inputs=[a, world_skip], outputs=[self._prev[name]], device=self.device)
+    pos, rot = frame.instance_pos, frame.instance_rot
+    if pos.size and rot.size and pos.shape == rot.shape:
+      wp.launch(
+        _keep_poses,
+        dim=pos.shape,
+        inputs=[pos, rot, world_skip],
+        outputs=[self._prev["instance_pos"], self._prev["instance_rot"]],
+        device=self.device,
+      )
+    else:
+      for name, a in self._poses(frame).items():
+        if a.size:
+          wp.launch(_keep_rows, dim=a.shape, inputs=[a, world_skip], outputs=[self._prev[name]], device=self.device)
     self._store_cameras(frame, camera_pos, camera_rot, skip=world_skip)
-    wp.launch(_end_frame, dim=self.nworld, inputs=[t.frame, t.count, world_skip], device=self.device)
+    wp.launch(_end_frame, dim=self.nworld, inputs=[t.frame, t.count, t.reset_history, world_skip], device=self.device)
 
   def reset(self, worlds: wp.array[bool, [NWorld]] | None) -> None:
-    """Restarts the history (frame index, history length) of the masked worlds (None: all).
+    """Restarts the history (frame index, history length, reset flag) of the masked worlds
+    (None: all).
 
     Raises:
       ValueError: when `worlds` is not a (nworld,) bool array on the renderer's device.
@@ -267,4 +482,9 @@ class History[NWorld: IntVar]:
         f"got {worlds.dtype} {worlds.shape} on {worlds.device}"
       )
     mask = self._no_mask if worlds is None else worlds
-    wp.launch(_reset, dim=self.nworld, inputs=[mask, self.struct.frame, self.struct.count], device=self.device)
+    wp.launch(
+      _reset,
+      dim=self.nworld,
+      inputs=[mask, self.struct.frame, self.struct.count, self.struct.reset_history],
+      device=self.device,
+    )

@@ -53,7 +53,9 @@ from raywarp.settings.outputs import NormalOutput as NormalOutput
 from raywarp.settings.outputs import Outputs as Outputs
 from raywarp.settings.outputs import ShadowOutput as ShadowOutput
 from raywarp.settings.performance import Performance as Performance
+from raywarp.settings.render import BALANCED as BALANCED
 from raywarp.settings.render import FAST as FAST
+from raywarp.settings.render import QUALITY as QUALITY
 from raywarp.settings.render import RenderSettings as RenderSettings
 from raywarp.settings.sampling import AntiAliasing as AntiAliasing
 from raywarp.settings.sensor import Sensor as Sensor

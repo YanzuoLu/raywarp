@@ -12,7 +12,7 @@ import math
 from typing import Final, final
 
 import numpy as np
-from pxr import Sdf, Usd, UsdGeom, UsdLux, UsdShade
+from pxr import Sdf, Tf, Usd, UsdGeom, UsdLux, UsdShade
 
 from raywarp.formats.usd import util
 from raywarp.formats.usd.materials import context as shade
@@ -64,6 +64,11 @@ def _mesh_needs(material: MaterialId, needs: list[shade.MeshNeeds]) -> usd_mesh.
   if unbound and color is None:
     color = usd_mesh.DISPLAY_COLOR
   return usd_mesh.MeshNeeds(uv0=uv0, uv1=uv1, color=color, unbound=unbound, inherit=material == INHERIT)
+
+
+def _has_direct_binding(prim: Usd.Prim) -> bool:
+  """Whether `prim` authors any direct material binding relationship."""
+  return any(prim.HasRelationship(name) for name in shade.BINDINGS)
 
 
 def _binding_target(rel: Usd.Relationship) -> Sdf.Path:
@@ -172,20 +177,87 @@ class Gprims:
   time: Time
   xcache: UsdGeom.XformCache  # the reader's, at `time`
   double_sided: bool  # every gprim double-sided (`Options.double_sided`, resolved)
+  has_collection_bindings: bool = True  # narrowed by StageReader._scan when the stage has none
   cones: dict[tuple[float, float], MeshId] = dataclasses.field(default_factory=dict)
+  _bound_cache: dict[tuple[Sdf.Path, str], tuple[UsdShade.Material, Usd.Relationship]] = dataclasses.field(
+    default_factory=dict
+  )
+  _missing_api_warnings: set[str] = dataclasses.field(default_factory=set)
 
-  def material(self, prim: Usd.Prim, *, inside: bool) -> tuple[MaterialId, shade.MeshNeeds]:
-    """(material id, mesh attributes it reads) bound to `prim` (full purpose, else all purpose);
-    unbound: INHERIT inside a prototype (or for an instance), else NO_MATERIAL."""
-    material, rel = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial(UsdShade.Tokens.full)
+  def _trap_missing_api(self, trap: Tf.DiagnosticTrap) -> None:
+    """Records & suppresses repeated missing `MaterialBindingAPI` schema warnings."""
+    if not trap.HasWarnings():
+      return
+    for diag in trap.GetWarnings():
+      msg = diag.commentary
+      if "MaterialBindingAPI is not applied" in msg and msg not in self._missing_api_warnings:
+        self._missing_api_warnings.add(msg)
+        self.report.count("usd.binding.missing_api_schema")
+    trap.EraseMatching(lambda d: isinstance(d, Tf.Warning) and "MaterialBindingAPI is not applied" in d.commentary)
+
+  def precompute_bindings(self, prims: list[Usd.Prim]) -> None:
+    """Batch-resolves `full` (and fallback `preview`) material bindings for `prims` in C++ via
+    `UsdShade.MaterialBindingAPI.ComputeBoundMaterials` (which shares a single C++ `BindingsCache`
+    and `CollectionQueryCache` across all prims)."""
+    if not prims:
+      return
+    with Tf.DiagnosticTrap() as trap:
+      mats_full, rels_full = UsdShade.MaterialBindingAPI.ComputeBoundMaterials(prims, UsdShade.Tokens.full)
+      self._trap_missing_api(trap)
+    unbound: list[Usd.Prim] = []
+    for prim, mat, rel in zip(prims, mats_full, rels_full, strict=True):
+      self._bound_cache[(prim.GetPath(), UsdShade.Tokens.full)] = (mat, rel)
+      if not mat and not (rel and not _binding_target(rel).isEmpty):
+        unbound.append(prim)
+    if unbound:
+      with Tf.DiagnosticTrap() as trap:
+        mats_prev, rels_prev = UsdShade.MaterialBindingAPI.ComputeBoundMaterials(unbound, UsdShade.Tokens.preview)
+        self._trap_missing_api(trap)
+      for prim, mat, rel in zip(unbound, mats_prev, rels_prev, strict=True):
+        self._bound_cache[(prim.GetPath(), UsdShade.Tokens.preview)] = (mat, rel)
+
+  def _compute_bound(self, prim: Usd.Prim, purpose: str) -> tuple[UsdShade.Material, Usd.Relationship]:
+    """Cached `UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial(purpose)` that collapses
+    repeated missing `MaterialBindingAPI` schema warnings."""
+    if not prim.IsValid() or prim.IsPseudoRoot():
+      return UsdShade.Material(), Usd.Relationship()
+    key = (prim.GetPath(), purpose)
+    cached = self._bound_cache.get(key)
+    if cached is not None:
+      return cached
+    if not self.has_collection_bindings and not _has_direct_binding(prim):
+      res = self._compute_bound(prim.GetParent(), purpose)
+      self._bound_cache[key] = res
+      return res
+    api = UsdShade.MaterialBindingAPI(prim)
+    with Tf.DiagnosticTrap() as trap:
+      res = api.ComputeBoundMaterial(purpose)
+      self._trap_missing_api(trap)
+    self._bound_cache[key] = res
+    return res
+
+  def binding(self, prim: Usd.Prim, *, inside: bool) -> tuple[MaterialId, shade.MeshNeeds, bool]:
+    """(material id, mesh attributes it reads, strongerThanDescendants) bound to `prim` (full
+    purpose, else all purpose, falling back to preview when unbound); unbound: INHERIT inside a
+    prototype (or for an instance), else NO_MATERIAL."""
+    material, rel = self._compute_bound(prim, UsdShade.Tokens.full)
+    if not material and not (rel and not _binding_target(rel).isEmpty):
+      material, rel = self._compute_bound(prim, UsdShade.Tokens.preview)
     if material:
-      return select.material(self.shade, material)
+      mat_id, needs = select.material(self.shade, material)
+      strength = UsdShade.MaterialBindingAPI.GetMaterialBindingStrength(rel) if rel else ""
+      return mat_id, needs, strength == UsdShade.Tokens.strongerThanDescendants
     # The winning binding (USD's resolution: purposes, collections, strengths) may target a
     # material that is not a stage prim (e.g. one of a `.mtlx` document the stage references).
     target = _binding_target(rel) if rel else Sdf.Path.emptyPath
     if not target.isEmpty:
       self.report.drop("formats.usd.binding.unresolved", f"{prim.GetPath()} -> {target}")
-    return (INHERIT if inside else NO_MATERIAL), shade.MeshNeeds()
+    return (INHERIT if inside else NO_MATERIAL), shade.MeshNeeds(), False
+
+  def material(self, prim: Usd.Prim, *, inside: bool) -> tuple[MaterialId, shade.MeshNeeds]:
+    """(material id, mesh attributes it reads) bound to `prim` (`binding` without strength)."""
+    mat_id, needs, _ = self.binding(prim, inside=inside)
+    return mat_id, needs
 
   def flags(self, prim: Usd.Prim, *, double_sided: bool) -> int:
     """InstanceFlags of a gprim (double-sided, `primvars:doNotCastShadows`)."""
@@ -199,11 +271,20 @@ class Gprims:
 
   # Meshes -----------------------------------------------------------------------------------------
 
-  def mesh(
-    self, prim: Usd.Prim, local: Matrix4, suffix: str, body: str | None, *, inherited: shade.MeshNeeds | None
+  def mesh(  # noqa: PLR0913  # gprim placement plus prototype inheritance flags
+    self,
+    prim: Usd.Prim,
+    local: Matrix4,
+    suffix: str,
+    body: str | None,
+    *,
+    inherited: shade.MeshNeeds | None,
+    strong_inherited: bool = False,
+    label: str = "",
   ) -> list[Shape]:
     """The shapes of a UsdGeom.Mesh: one per materialBind part. `inherited`: inside a prototype,
-    the attributes the binding of the instance placing it reads (None: not in a prototype)."""
+    the attributes the binding of the instance placing it reads (None: not in a prototype);
+    `strong_inherited`: that binding is strongerThanDescendants (overrides the mesh's own)."""
     report = self.report
     report.count("usd.Mesh")
     inside = inherited is not None
@@ -211,22 +292,30 @@ class Gprims:
     subsets = usd_mesh.material_subsets(prim, self.time, report)
     sub_mats = [self.material(subset, inside=inside) for subset, _ in subsets]
     # A part inheriting the instance's binding reads what that material reads (vertex colors, st1).
-    parts_needs = [needs, *(n for _, n in sub_mats)]
-    if inherited is not None and INHERIT in (material, *(m for m, _ in sub_mats)):
-      parts_needs.append(inherited)
-    wanted = _mesh_needs(material, parts_needs)
-    data = usd_mesh.read_mesh(prim, self.time, wanted, report)
+    if strong_inherited and inherited is not None:
+      wanted = _mesh_needs(INHERIT, [inherited])
+    else:
+      parts_needs = [needs, *(n for _, n in sub_mats)]
+      if inherited is not None and INHERIT in (material, *(m for m, _ in sub_mats)):
+        parts_needs.append(inherited)
+      wanted = _mesh_needs(material, parts_needs)
+    is_mesh_light = prim.HasAPI(UsdLux.MeshLightAPI)
+    need_display = wanted.unbound or wanted.inherit or is_mesh_light or any(m == NO_MATERIAL for m, _ in sub_mats)
+    data = usd_mesh.read_mesh(prim, self.time, wanted, report, need_display=need_display)
     if data is None:
       return []
-    for sub, n in [(prim, needs), *((sp, n) for (sp, _), (_, n) in zip(subsets, sub_mats, strict=True))]:
-      if len(n.uv) > 1 and n.uv[1] != wanted.uv1:
-        report.drop(f"Mesh.uv_set1:{n.uv[1]}(the mesh's second set is {wanted.uv1})", sub)
+    if not strong_inherited:
+      for sub, n in [(prim, needs), *((sp, n) for (sp, _), (_, n) in zip(subsets, sub_mats, strict=True))]:
+        if n.uv and n.uv[0] != wanted.uv0:
+          report.drop(f"Mesh.uv_set0:{n.uv[0]}(the mesh's first set is {wanted.uv0})", sub)
+        if len(n.uv) > 1 and n.uv[1] != wanted.uv1:
+          report.drop(f"Mesh.uv_set1:{n.uv[1]}(the mesh's second set is {wanted.uv1})", sub)
     usd_mesh.report_attributes(prim, usd_mesh.CONSUMED_ATTRS, report)
     # An unbound mesh with per-vertex displayColor: its fallback material takes the vertex colors.
     display = Display(data.display_color, data.display_opacity, wanted.unbound and data.colors is not None)
     parts = [material] + [material if m in (NO_MATERIAL, INHERIT) else m for m, _ in sub_mats]
     ids = self._add_parts(prim, data, [faces for _, faces in subsets])
-    if prim.HasAPI(UsdLux.MeshLightAPI):
+    if is_mesh_light:
       parts = self._mesh_light(prim, data, parts, display, inside=inside)
     flags = self.flags(prim, double_sided=data.double_sided)
     return [
@@ -240,6 +329,7 @@ class Gprims:
         local=local,
         suffix=suffix,
         body=body,
+        label=label,
       )
       for mesh_id, mat in zip(ids, parts, strict=True)
       if mesh_id >= 0
@@ -297,7 +387,9 @@ class Gprims:
 
   # Primitives -------------------------------------------------------------------------------------
 
-  def primitive(self, prim: Usd.Prim, local: Matrix4, suffix: str, body: str | None, *, inside: bool) -> Shape | None:
+  def primitive(
+    self, prim: Usd.Prim, local: Matrix4, suffix: str, body: str | None, *, inside: bool, label: str = ""
+  ) -> Shape | None:
     """The shape of a UsdGeom primitive (Cube, Sphere, Cylinder, Capsule, Cone, Plane); None for
     authored dimensions out of UsdGeom's range (dropped, reported: the stage still loads)."""
     report = self.report
@@ -316,7 +408,7 @@ class Gprims:
     if material >= 0 and self.builder.material(material).textures:
       report.approx("primitive.textures_without_uv", prim)
     usd_mesh.report_attributes(prim, _PRIMITIVE_ATTRS, report)
-    display = Display(*usd_mesh.display(UsdGeom.PrimvarsAPI(prim), self.time, report))  # averaged when not constant
+    display = Display() if material >= 0 else Display(*usd_mesh.display(UsdGeom.PrimvarsAPI(prim), self.time, report))
     return Shape(
       kind=kind,
       mesh=mesh,
@@ -327,6 +419,7 @@ class Gprims:
       local=local @ rot,
       suffix=suffix,
       body=body,
+      label=label,
     )
 
   def _shape_of(self, prim: Usd.Prim, t: str, axis: str) -> tuple[InstanceKind, MeshId, tuple[float, float, float]]:
@@ -370,10 +463,10 @@ class Gprims:
   # Point instancers -------------------------------------------------------------------------------
 
   def point_instancer(
-    self, stage: Usd.Stage, prim: Usd.Prim, local: Matrix4, suffix: str, body: str | None
-  ) -> PointInstancer | None:
-    """The instances of a UsdGeom.PointInstancer (None: empty or inconsistent, reported), with the
-    binding its prototypes inherit."""
+    self, stage: Usd.Stage, prim: Usd.Prim, local: Matrix4, suffix: str, body: str | None, *, label: str = ""
+  ) -> tuple[PointInstancer, bool] | None:
+    """(the instances of a UsdGeom.PointInstancer, whether its binding is strongerThanDescendants)
+    (None: empty or inconsistent, reported), with the binding its prototypes inherit."""
     report = self.report
     pi = UsdGeom.PointInstancer(prim)
     protos = [stage.GetPrimAtPath(t) for t in pi.GetPrototypesRel().GetTargets()]
@@ -404,15 +497,19 @@ class Gprims:
       if util.authored(prim, name):
         report.drop(f"PointInstancer.{name}", prim)
     report.count("usd.PointInstancer.instances", int(keep.sum()))
-    material, needs = self.material(prim, inside=True)
-    return PointInstancer(
-      prototypes=protos,
-      indices=idx[keep],
-      xforms=xforms[keep],
-      ids=ids[keep],
-      local=local,
-      suffix=suffix,
-      material=material,
-      needs=needs,
-      body=body,
+    material, needs, strong = self.binding(prim, inside=True)
+    return (
+      PointInstancer(
+        prototypes=protos,
+        indices=idx[keep],
+        xforms=xforms[keep],
+        ids=ids[keep],
+        local=local,
+        suffix=suffix,
+        material=material,
+        needs=needs,
+        body=body,
+        label=label,
+      ),
+      strong,
     )

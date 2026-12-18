@@ -270,15 +270,30 @@ def _buried_test(scene: Scene):
   """buried(light, i): whether `light` (of instance i) sits inside another box instance (an
   emissive box's face against a wall or the floor: its light would light nothing)."""
   inst = scene.instances
-  boxes = [j for j in range(len(inst)) if int(inst.kind[j]) == InstanceKind.BOX]
-  frames = [np.linalg.pinv(inst.xform[j][:, :3].astype(np.float64) * inst.size[j].astype(np.float64)[None, :]) for j in boxes]
+  box_idx = np.flatnonzero(np.asarray(inst.kind) == int(InstanceKind.BOX))
+  if not len(box_idx):
+    return lambda _light, _i: False
+  sizes = inst.size[box_idx].astype(np.float64)
+  valid = np.all(sizes > 0.0, axis=1)
+  box_idx = box_idx[valid]
+  sizes = sizes[valid]
+  if not len(box_idx):
+    return lambda _light, _i: False
+  xforms = inst.xform[box_idx].astype(np.float64)
+  mats = xforms[:, :, :3] * sizes[:, None, :]
+  finite = np.all(np.isfinite(mats), axis=(1, 2))
+  safe_mats = np.where(finite[:, None, None], mats, np.eye(3))
+  keep = finite & (np.abs(np.linalg.det(safe_mats)) > 1e-18)
+  box_idx = box_idx[keep]
+  if not len(box_idx):
+    return lambda _light, _i: False
+  inv_frames = np.linalg.inv(mats[keep])
+  centres = xforms[keep, :, 3]
 
   def buried(light: Light, i: int) -> bool:
     p = np.asarray(light.xform, np.float64)[:, 3]
-    for j, inv in zip(boxes, frames, strict=True):
-      if j != i and np.all(np.abs(inv @ (p - inst.xform[j][:, 3])) < 1.0):
-        return True
-    return False
+    local = np.einsum("bij,bj->bi", inv_frames, p - centres)
+    return bool(np.any(np.all(np.abs(local) < 1.0, axis=1) & (box_idx != i)))
 
   return buried
 
@@ -396,6 +411,12 @@ def _fit(
     if found is not None:
       emitter = fixtures.open_sides(found[0], *fixture, offset=offset)
       out.append((emitter, np.ones(3) if uniform else p / max(found[1], 1e-30)))
+    else:
+      box_faces = shapes.mesh_box(part_points, part_tris, min_fill=limits[1], min_part_power=MIN_PART_POWER)
+      if box_faces:
+        box_area = max(float(shapes.face_areas(part_points, part_tris).sum()), 1e-30)
+        scale = np.ones(3) if uniform else p / box_area
+        out.extend((face, scale) for face in box_faces)
   return fixtures.merge_coplanar(out)
 
 
@@ -417,6 +438,8 @@ def _mesh_emitters(
   """
   world = mesh.points.astype(np.float64) @ xform[:, :3].T + xform[:, 3]
   tris = mesh.tris.astype(np.int64)
+  if float(np.linalg.det(xform[:, :3])) < 0.0:
+    tris = tris[:, [0, 2, 1]]
   uv1 = emission is not None and emission.uv_set == 1
   uvs, uv_idx = (mesh.uvs1, mesh.uv1_idx) if uv1 else (mesh.uvs, mesh.uv_idx)
   if len(tris) == 0:
@@ -610,6 +633,8 @@ def _fit_key(scene: Scene, lit: Column[np.int64], limits: _Limits) -> str:
 
   h.update(repr((_FIT_FORMAT, _fit_code(), dataclasses.astuple(limits), len(inst), len(textures))).encode())
   add(lit, inst.kind[lit], inst.xform[lit], inst.size[lit], inst.mesh[lit], inst.material[lit], inst.prim[lit], inst.body[lit])
+  boxes = np.flatnonzero(np.asarray(inst.kind) == int(InstanceKind.BOX))
+  add(boxes, inst.xform[boxes], inst.size[boxes])
   prims = np.asarray(inst.prim)[lit]
   h.update(repr([inst.paths[int(p)] if p >= 0 else "" for p in prims]).encode())
   material = np.unique(np.asarray(inst.material)[lit])

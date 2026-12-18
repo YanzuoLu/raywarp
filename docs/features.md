@@ -35,17 +35,27 @@ MuJoCo Warp, mjlab, Isaac Lab and plain USD / glTF files have a snippet like thi
 ## Why Raywarp
 
 - **Batched.** One call renders every world and camera. Static scenery is stored once for all
-  worlds. Only what moves or is randomised gets a copy per world.
-- **Fast.** OptiX on GPUs with RT cores, Raywarp's own BVH elsewhere. The simulator step and the
-  render fit in one CUDA graph. Nothing goes back to the host per frame.
-- **Physically based.** One material model, OpenPBR Surface, for every source: MJCF,
-  UsdPreviewSurface, MDL, MaterialX and glTF. Area lights, soft shadows, environment lighting,
-  glossy reflections, glass and global illumination, with real light units and auto exposure.
-- **Randomise without recompiling.** Materials, textures, lights, sky, exposure, cameras and
-  visibility vary per world. Changing a value, a scene or a settings recipe compiles nothing.
-- **Prebuilt kernels.** The GPU code ships compiled for each GPU generation. A new machine
-  downloads what it needs instead of compiling for minutes
-  ([how the kernels work](performance.md#how-the-kernels-work)).
+  worlds (12 B/v packed verts, optional HW CUDA BC1/4/5/7 textures). Only what moves or is
+  randomised gets a copy per world.
+- **Fast & zero steady-state recompile.** 100% pure-Python NVIDIA Warp split-PTX JIT (`fast_pbr`,
+  lazy `rich_{refl,glass,spp}`, `sw_fast_pbr_*`, and `thin_wavefront`) compiles once into local
+  source-hashed disk caches (`raywarp warmup`) with **0 recompiles** across scenes, resolutions,
+  AOVs, and runtime settings. OptiX on RT-core GPUs (up to 51.6k img/s at 512² × 512w), optimized
+  Software BVH on A100 / H100 / H200 (12.3k img/s at 512² × 512w). Physics + render fit in one CUDA
+  graph.
+- **Three built-in presets & two rendering tiers.** `RenderSettings.fast()`,
+  `RenderSettings.balanced()` (default noise-free PBR + **TAA-16** + **SVOPP GI & HW-3D AO** +
+  Linear Basis GI with 0 relight rays + Local Probes + Multi-Lobe HDRI + Contact AO + PBR Neutral),
+  and `RenderSettings.quality()` (**AgX** + TAA-16 + sun-shadowed reflections + Contact AO + HDR
+  bloom), plus an **Opt-In Stochastic + SVGF Tier** (RTAO, VNDF glossy reflections, Ray DoF, >32-light
+  BVH RIS) with per-world `reset_history(mask)` determinism.
+- **Physically based.** OpenPBR Surface 1.1.1 (F82 conductor Fresnel, nested dielectrics,
+  thin-walled foliage, multi-UV, procedural weathering, geometric displacement) across MJCF,
+  UsdPreviewSurface, MDL, MaterialX (with direct pxr reader), and direct stdlib glTF 2.0 / GLB.
+- **Broad robotics ecosystem.** Native adapters for Newton + USD, MuJoCo Warp (plus
+  `mujoco.from_usd`), mjlab, Isaac Lab & NVIDIA RoboLab (`patch_env_cfg`), AirSim, OpenFlyV2, and
+  CPU MuJoCo / `robosuite` / `dm_control` (unlocking RoboCasa365, LIBERO-Plus, VLA-Arena,
+  VLABench, RoboEval, MolmoSpaces, SIMPLE).
 
 ## One call, many worlds
 
@@ -56,12 +66,14 @@ Every world and camera of a batch renders together, into `(nworld, ncam, H, W)` 
 <!-- SHOWCASE: features/batch_mosaic.webp (docs/assets/SHOTS.md) -->
 [![64 worlds of one simulation, one launch](assets/features/batch_mosaic.webp)](assets/features/batch_mosaic.mp4)
 
-## Outputs
+## Outputs, LiDAR & 2D/3D bounding boxes
 
 Ask for any combination in one call: rgb, depth, instance and semantic segmentation, normals,
 albedo, HDR radiance, position, UV, material id, roughness, metallic, direct and indirect light,
-motion vectors, NOCS, point clouds and camera parameters. Channels-first and float16 layouts for
-training are written directly by the renderer
+motion vectors, NOCS, point clouds, **2D/3D bounding boxes with occlusion & truncation**
+(`r.bounding_boxes(sim)`), camera parameters, and **batched GPU LiDAR** (`rw.LidarSensor`,
+Ouster / Velodyne / Hesai / Livox presets at **1.38–1.53 billion rays/s**). Channels-first and
+float16 layouts for training are written directly by the renderer
 ([outputs](robotics.md#outputs-what-you-can-request-and-what-it-costs),
 [ground truth](randomization.md#ground-truth)).
 
@@ -70,32 +82,38 @@ training are written directly by the renderer
 
 ## Per-world randomisation
 
-Materials, textures, lights, environment maps, exposure, fog, cameras, lens distortion, visibility
+Materials, textures, live GPU `DynamicTexture` feeds, projected OBB decals (`set_decals`),
+multi-world 3D LUT banks (`set_lut`), procedural weathering, lights, environment maps, Linear Basis
+GI (`gi.basis=True`, 0 relight rays), exposure, height fog, cameras, lens distortion, visibility
 and prop poses vary per world. Nothing recompiles, and a captured CUDA graph keeps replaying
 ([domain randomisation](domain_randomisation.md)).
 
 <!-- SHOWCASE: features/randomisation.webp (docs/assets/SHOTS.md) -->
 ![One scene, eight worlds, eight looks](assets/features/randomisation.webp)
 
-## Cameras, lenses, sensors
+## Cameras, lenses, ISP & sensors
 
 Pinhole, orthographic and fisheye cameras, OpenCV and Kannala-Brandt distortion, per-pixel rays,
-and cameras mounted on a robot ([cameras](scenes.md#cameras)). Sensor noise, vignette, camera
-response, rolling shutter, motion blur and stereo depth make images look like a real camera's
-([sensor effects](robotics.md#sensor-effects-noise-vignette-response-stereo-depth-rolling-shutter-motion-blur)).
+and cameras mounted on a robot ([cameras](scenes.md#cameras)). Full camera ISP (shot/read noise,
+PRNU/DSNU fixed-pattern noise, Bayer CFA + 5x5 Malvar-He-Cutler demosaic, batched 8x8 DCT JPEG,
+vignette, PPISP response, per-scanline ray rolling shutter, linear-HDR motion blur) and stereo/ToF
+depth models ([camera ISP & sensor effects](robotics.md#sensor-effects-noise-vignette-response-stereo-depth-rolling-shutter-motion-blur)).
 
-## Lighting and materials
+## Lighting, materials & linear-HDR post
 
-Point, spot, area, sun and IES lights, HDR environment maps, global illumination and fog
-([scenes](scenes.md)). Textures, clear coat, refracting glass and translucent layers
-([materials](scenes.md#materials-and-textures)). Anti-aliasing by supersampling or FXAA. Every
-frame is deterministic: there is no accumulation over frames ([settings](settings.md)).
+Point, spot (with IES & gobos), textured rect/area lights, window portals, Light BVH (>32 lights),
+light/shadow linking, multi-lobe HDRI, Ambient Cube & Linear Basis GI, local parallax
+probes and height fog ([scenes](scenes.md)). OpenPBR Surface 1.1.1 (F82 Fresnel, nested
+dielectrics, thin-walled foliage, multi-UV, clear coat, glass, procedural weathering). Linear-HDR
+post-processing (AgX / PBR Neutral tone mapping, Bloom, Masked Burley SSS, Post/Ray DoF, 3D LUTs)
+and FXAA / TAA / SVGF denoising. Default frames are completely noise-free and deterministic; opt-in
+temporal passes reset cleanly per world via `r.reset_history(mask)` ([settings](settings.md)).
 
 ## Recording and tools
 
 MP4 files of one view or a whole batch, encoded on the GPU at render speed
-([recording](recording.md)). A web viewer (`raywarp view`) and commands to record, convert and
-manage kernels ([command line](cli.md)).
+([recording](recording.md)). A web viewer (`raywarp view`) and commands to record, convert,
+warm caches, and inspect your GPU ([command line](cli.md)).
 
 ## See also
 

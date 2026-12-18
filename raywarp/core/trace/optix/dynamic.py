@@ -28,6 +28,7 @@ import warp as wp
 from raywarp.core.kernels.abi.rays import FlexPart
 from raywarp.core.kernels.abi.tables import material_rgba
 from raywarp.core.pipeline.platform.device import stream_handle
+from raywarp.core.trace.accel import reach
 from raywarp.core.trace.accel.deformable_bvh import DeformableBvhs
 from raywarp.core.trace.optix import api, gas
 from raywarp.core.trace.optix import instances as ops
@@ -39,11 +40,10 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.gpu_scene.gpu_scene import Meshes
   from raywarp.core.trace.optix.context import DeviceContext
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
-
-
 # Threads per world of `flex_bounds` (a block: a strided min / max each, then the block's).
 FLEX_BLOCK: Final = 128
+
+wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "block_dim": FLEX_BLOCK})
 
 
 @wp.kernel
@@ -65,8 +65,16 @@ def flex_bounds(
   hi = wp.vec3(-wp.static(ops.BIG))
   for i in range(lane, per_world, lanes):
     p = points[first + i]
-    lo = wp.min(lo, p)
-    hi = wp.max(hi, p)
+    if (
+      wp.isfinite(p[0])
+      and wp.isfinite(p[1])
+      and wp.isfinite(p[2])
+      and wp.abs(p[0]) <= wp.static(reach.CELL_LIMIT)
+      and wp.abs(p[1]) <= wp.static(reach.CELL_LIMIT)
+      and wp.abs(p[2]) <= wp.static(reach.CELL_LIMIT)
+    ):
+      lo = wp.min(lo, p)
+      hi = wp.max(hi, p)
   base = worldid * wp.static(ops.BOUNDS)
   for k in range(3):
     low = wp.tile_min(wp.tile(lo[k]))
@@ -74,6 +82,8 @@ def flex_bounds(
     if lane == 0:
       bounds_out[base + k] = wp.min(bounds_out[base + k], low[0])
       bounds_out[base + 3 + k] = wp.max(bounds_out[base + 3 + k], high[0])
+      bounds_out[base + 9 + k] = wp.min(bounds_out[base + 9 + k], low[0])
+      bounds_out[base + 12 + k] = wp.max(bounds_out[base + 12 + k], high[0])
 
 
 @wp.kernel
@@ -187,5 +197,6 @@ class DeformableGases:
         dim=points.shape[0],
         inputs=[color_rule, f.material_base_color, self.bvhs.parts, part, points, per_world, cell],
         outputs=[cell_points],
+        block_dim=FLEX_BLOCK,
         device=self.device,
       )

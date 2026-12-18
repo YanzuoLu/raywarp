@@ -42,13 +42,14 @@ the frame a world's inputs change).
 
 from __future__ import annotations
 
+from raywarp.core.shade.gi.basis import BasisVolume as BasisVolume
 from raywarp.core.shade.gi.dynamic import StaticLights
 from raywarp.core.shade.gi.groups import Groups, digest, gi_slot, per_world_inputs
-from raywarp.core.shade.gi.kernels import RayHit, back_face, make_relight_kernel, make_trace_kernel, ray_hit
+from raywarp.core.shade.gi.kernels import RayHit, back_face, ray_hit
 from raywarp.core.shade.gi.probes import MISS_DISTANCE, Volume, beyond, empty_volume, irradiance
 from raywarp.core.shade.gi.rebakes import GIRebakes, Reason, RebakeLog
 from raywarp.core.shade.gi.relight import Relight
-from raywarp.core.shade.gi.schedule import ProbeKernels, Schedule, relight_kernel_of, relit_inputs
+from raywarp.core.shade.gi.schedule import Schedule, relit_inputs
 from raywarp.core.shade.gi.slots import assign as assign_slots
 from raywarp.core.shade.gi.volume import (
   GiRays,
@@ -68,7 +69,6 @@ __all__ = [
   "Groups",
   "PlacementRays",
   "ProbeInputs",
-  "ProbeKernels",
   "ProbeVolume",
   "RayHit",
   "Reason",
@@ -86,11 +86,8 @@ __all__ = [
   "free_path",
   "gi_slot",
   "irradiance",
-  "make_relight_kernel",
-  "make_trace_kernel",
   "per_world_inputs",
   "ray_hit",
-  "relight_kernel_of",
   "relit_inputs",
   "scene_bounds",
   "target_spacing",

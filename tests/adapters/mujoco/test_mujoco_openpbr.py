@@ -117,6 +117,17 @@ def test_alpha_cutoff_outside_the_unit_range_is_rejected(value):
     _materials(_XML.replace("alpha_cutoff:cut", "alpha_cutoff:nothing"))
 
 
+def test_alpha_cutoff_of_an_attached_model():
+  """A model attached with a prefix keeps its cut-outs: the numeric `P` + "raywarp:alpha_cutoff:
+  cut" names material `Pcut` (the comparison lab's foliage, glTF models attached per prop)."""
+  parent = mujoco.MjSpec()
+  frame = parent.worldbody.add_frame()
+  parent.attach(mujoco.MjSpec.from_string(_XML), prefix="prop_", frame=frame)
+  mjm = parent.compile()
+  cut = openpbr_materials(mjm, LoadReport())[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_MATERIAL, "prop_cut")]
+  assert cut.ext.alpha_mode == AlphaMode.MASK and cut.ext.alpha_cutoff == 0.25
+
+
 def _derived(mats):
   """`derive` of canonical materials `mats` (no transmission)."""
   table, extras = Materials.from_materials(mats), MaterialExtras.from_materials(mats)

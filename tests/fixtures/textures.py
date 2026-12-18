@@ -8,7 +8,7 @@ from typing import Final
 import warp as wp
 
 from raywarp.core.pipeline.textures import uploader as textures
-from raywarp.core.pipeline.textures.cache import HostLevel
+from raywarp.core.pipeline.textures.cache import UncompressedLevel
 from raywarp.core.pipeline.textures.formats import DEFAULT_STORAGE, Coverage, TextureStorage
 
 # Wrapping in u and v (`host_texture`'s default).
@@ -16,7 +16,7 @@ WRAP: Final = (wp.TextureAddressMode.WRAP, wp.TextureAddressMode.WRAP)
 
 
 def make_texture(  # noqa: PLR0913 (keyword-only build options)
-  rgba: HostLevel,
+  rgba: UncompressedLevel,
   *,
   srgb: bool,
   address: textures.Address = WRAP,

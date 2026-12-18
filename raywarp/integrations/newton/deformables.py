@@ -183,11 +183,16 @@ def _borders(tris: Triangles) -> Pairs:
 type Rgba = tuple[float, float, float, float]
 
 
-def _rgba(model: newton.Model, ids: np.ndarray[[int], np.dtype[np.intp]], report: LoadReport) -> Rgba:
+def _rgba(
+  tri_color: np.ndarray[tuple[int, ...]] | None,
+  tri_opacity: np.ndarray[tuple[int, ...]] | None,
+  ids: np.ndarray[[int], np.dtype[np.intp]],
+  report: LoadReport,
+) -> Rgba:
   """Linear color and opacity of the triangles `ids` (`model.tri_color`: display sRGB, and
   `tri_opacity`); a part has one: differing triangles give their mean (reported)."""
-  srgb = host_copy(model.tri_color)[ids] if model.tri_color is not None else np.tile(_SRGB, (len(ids), 1))
-  alpha = host_copy(model.tri_opacity)[ids] if model.tri_opacity is not None else np.ones(len(ids))
+  srgb = tri_color[ids] if tri_color is not None else np.tile(_SRGB, (len(ids), 1))
+  alpha = tri_opacity[ids] if tri_opacity is not None else np.ones(len(ids))
   if np.ptp(srgb, axis=0).max() > 0.0 or np.ptp(alpha) > 0.0:
     report.approx("newton.tri_color(per_triangle: part mean)", n=len(ids))
   r, g, b = (float(c) for c in srgb_to_linear(np.mean(srgb, axis=0).astype(np.float64)))
@@ -236,13 +241,37 @@ def _rows(model: newton.Model, used: np.ndarray[[int], np.dtype[np.int64]], *, m
   return ParticleRows(start=int(starts[0]), count=count, stride=stride, nsource=nworld)
 
 
+def _sort_rows(t: np.ndarray[[int, 3], np.dtype[np.int64]]) -> np.ndarray[[int, 3], np.dtype[np.int64]]:
+  """Rows of (n, 3) triangle indices sorted lexicographically as (v0, v1, v2) tuples (winding
+  preserved)."""
+  if not len(t):
+    return t
+  return t[np.lexsort((t[:, 2], t[:, 1], t[:, 0]))]
+
+
 def _check_repeats(tris: np.ndarray[[int, 3], np.dtype[np.int64]], rows: ParticleRows) -> None:
-  """Raises ValueError unless every world's triangles are world 0's (shifted by its block)."""
+  """Raises ValueError unless every triangle stays inside one world's particle block and every
+  world's triangles are world 0's (shifted by its block)."""
+  if not len(tris):
+    return
   local = tris - rows.start
-  world = local[:, 0] // rows.stride
-  first = np.sort(local[world == 0], axis=0)
+  if rows.stride <= 0:
+    raise ValueError("raywarp.integrations.newton: triangle particle stride must be positive")
+  tri_worlds = local // rows.stride
+  world = tri_worlds[:, 0]
+  rel = local - world[:, None] * rows.stride
+  if (
+    bool(np.any((world < 0) | (world >= rows.nsource)))
+    or bool(np.any(tri_worlds != world[:, None]))
+    or bool(np.any((rel < 0) | (rel >= rows.count)))
+  ):
+    raise ValueError(
+      "raywarp.integrations.newton: every cloth / soft-body triangle must use particles of one world's block"
+      " (merge_worlds=True)"
+    )
+  first = _sort_rows(rel[world == 0])
   for w in range(1, rows.nsource):
-    if not np.array_equal(np.sort(local[world == w] - w * rows.stride, axis=0), first):
+    if not np.array_equal(_sort_rows(rel[world == w]), first):
       raise ValueError(
         f"raywarp.integrations.newton: world {w}'s cloth / soft-body triangles differ from world 0's (merge_worlds=True)"
       )
@@ -276,7 +305,11 @@ def particle_meshes(model: newton.Model, report: LoadReport, *, merge_worlds: bo
   )
   row0: np.ndarray[[int], np.dtype[np.intp]] = np.flatnonzero(in_row)
   radius = np.asarray(radius, np.float32)
-  parts = tuple(_part(local[row0[c]], radius, _rgba(model, row0[c], report), report) for c in _components(local[row0]))
+  tri_color = host_copy(model.tri_color) if model.tri_color is not None else None
+  tri_opacity = host_copy(model.tri_opacity) if model.tri_opacity is not None else None
+  parts = tuple(
+    _part(local[row0[c]], radius, _rgba(tri_color, tri_opacity, row0[c], report), report) for c in _components(local[row0])
+  )
   q = host_copy(model.particle_q).reshape(-1, 3)
   init = np.ascontiguousarray(q[rows.start : rows.start + rows.count], np.float32)
   return ParticleMeshes(parts=parts, init_vert=init, rows=rows)

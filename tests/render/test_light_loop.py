@@ -15,16 +15,11 @@ from conftest import DOWN, required
 import raywarp as rw
 from raywarp._base.records import record_field
 from raywarp.core.kernels.abi import counters, rays
-from raywarp.core.kernels.abi.features import Features
-from raywarp.core.kernels.abi.queries import Queries
-from raywarp.core.kernels.abi.rays import GeometryFields
 from raywarp.core.kernels.generic import concrete
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.shade.lights import area as area_lights
-from raywarp.core.shade.lights import grid, loop, ltc, pack, punctual, sources
+from raywarp.core.shade.lights import evaluators, grid, ltc, pack, punctual, sources
 from raywarp.core.shade.lights.punctual import Light, Lights
-from raywarp.core.shade.shadows import budget as shadow_budget
-from raywarp.core.shade.shadows.visibility import ShadowRay, make_shadow_ray
 from raywarp.core.trace.optix.device import intrinsics as optix_device
 
 _TYPES = (punctual.LIGHT_SPOT, punctual.LIGHT_DIRECTIONAL, punctual.LIGHT_POINT, punctual.LIGHT_COSINE, punctual.LIGHT_TUBE)
@@ -42,11 +37,14 @@ def _records(n: int, rng: np.random.Generator) -> list[Light]:
     light.dir = wp.normalize(wp.vec3(*rng.normal(size=3)))
     light.color = wp.vec3(*rng.uniform(0.1, 1.0, 3))
     light.intensity = float(rng.uniform(1.0, 500.0))
+    light.color_intensity = light.color * light.intensity
     light.range = float(rng.choice([0.0, rng.uniform(1.0, 8.0)]))
+    light.inv_range_sq = 1.0 / (light.range * light.range) if light.range > 0.0 else -1.0
     light.attenuation = wp.vec3(1.0, 0.0, 0.0) if rng.random() < 0.5 else wp.vec3(*rng.uniform(0.0, 0.5, 3))
     coned = rng.random() < 0.5
     light.cos_outer = float(np.cos(rng.uniform(0.3, 1.4))) if coned else punctual.NO_CONE
     light.cone_start = float(rng.uniform(0.0, 0.3))
+    light.cos_inner = float(np.cos(light.cone_start)) if coned else 1.0
     light.cone_scale = float(rng.uniform(1.0, 10.0))
     out.append(light)
   return out
@@ -153,42 +151,13 @@ def _converter_types(flag: bool) -> None:
 
 
 def _matched_context(
-  context: loop.Context[int],
-  plain: loop.Unshadowed[int],
-  area: loop.Unshadowed[ltc.Frame],
-  visibility: loop.LightVisibilityAt,
+  context: evaluators.Context[int],
+  plain: evaluators.Unshadowed[int],
+  area: evaluators.Unshadowed[ltc.Frame],
+  visibility: evaluators.LightVisibilityAt,
 ) -> None:
-  assert_type(loop.Evaluators(context, plain, visibility, int), loop.Evaluators[int])
-  loop.Evaluators(context, area, visibility, int)  # type: ignore[bad-argument-type]  # LTC evaluator cannot consume an int context
-
-
-def _slot_shapes(visibility: loop.LightVisibilityAt) -> None:
-  budget: Literal[3] = 3
-  slots: shadow_budget.TraceSlots[Literal[3]] = shadow_budget._make_trace_slots(budget, visibility)
-  del slots
-
-
-def _slot_shape_mismatch(slots: shadow_budget.TraceSlots[Literal[3]], geo: GeometryFields, lit: punctual.Lights) -> None:
-  slots(
-    geo,
-    lit,
-    0,
-    wp.vec3i(-1),
-    wp.vec4(0.0),  # type: ignore[bad-argument-type]  # three slots require three luminances
-    wp.mat33(),
-    wp.vec3(),
-    wp.vec3(),
-    wp.vec3(),
-    0,
-    0,
-  )
-
-
-def _shadow_result(f: Features, q: Queries) -> None:
-  shadow: ShadowRay[punctual.Visibility] = make_shadow_ray(f, q)
-  del shadow
-  invalid: ShadowRay[str] = make_shadow_ray(f, q)  # type: ignore[bad-assignment]  # return is no longer a free type parameter
-  del invalid
+  assert_type(evaluators.Evaluators(context, plain, visibility, int), evaluators.Evaluators[int])
+  evaluators.Evaluators(context, area, visibility, int)  # type: ignore[bad-argument-type]  # LTC evaluator cannot consume an int context
 
 
 def _source_shapes() -> None:
@@ -273,18 +242,36 @@ def _renderer(
 
 
 @pytest.mark.parametrize("shadows,budget", [(False, 0), (True, 0), (True, 1)])
-def test_nonzero_terms_and_casters_before_shadow_selection(shadows: bool, budget: int) -> None:
+def test_nonzero_terms_and_casters_before_shadow_selection(
+  shadows: bool,
+  budget: int,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
   """Candidate entries include rejected terms; caster eligibility remains with shadows off."""
-  plain = _renderer(counted=False, shadows=shadows, budget=budget)
+  from raywarp.core.trace.optix import wavefront as wf_mod
+
+  plain_fast = _renderer(counted=False, shadows=shadows, budget=budget)
   counted = _renderer(counted=True, shadows=shadows, budget=budget)
   try:
-    for renderer in (plain, counted):
+    for renderer in (plain_fast, counted):
       assert renderer._tables.counters.dtype == wp.int64
       assert renderer._tables.counters.capacity == 2 * counters.NCOUNTER * 8
-    plain.render(seed=19)
+    plain_fast.render(seed=19)
     counted.render(seed=19)
-    np.testing.assert_array_equal(required(counted.outputs.hdr).numpy(), required(plain.outputs.hdr).numpy())
-    np.testing.assert_array_equal(required(counted.outputs.rgb).numpy(), required(plain.outputs.rgb).numpy())
+    # Inline software fast (`plain_fast`) matches Wavefront (`counted`) to 1 ULP HDR & exact RGB.
+    np.testing.assert_allclose(
+      required(counted.outputs.hdr).numpy(), required(plain_fast.outputs.hdr).numpy(), rtol=1e-6, atol=1e-6
+    )
+    np.testing.assert_array_equal(required(counted.outputs.rgb).numpy(), required(plain_fast.outputs.rgb).numpy())
+    # On the same Wavefront pipeline (bypassing inline fast), counters=True/False is bit-exact.
+    monkeypatch.setattr(wf_mod, "can_use_sw_inline_fast", lambda *_a, **_kw: False)
+    plain_wf = _renderer(counted=False, shadows=shadows, budget=budget)
+    try:
+      plain_wf.render(seed=19)
+      np.testing.assert_array_equal(required(counted.outputs.hdr).numpy(), required(plain_wf.outputs.hdr).numpy())
+      np.testing.assert_array_equal(required(counted.outputs.rgb).numpy(), required(plain_wf.outputs.rgb).numpy())
+    finally:
+      plain_wf.close()
     actual = counted.counters()
     assert actual["lights"] == 5.0
     assert actual["light_terms"] == 3.0
@@ -299,7 +286,7 @@ def test_nonzero_terms_and_casters_before_shadow_selection(shadows: bool, budget
     )
   finally:
     counted.close()
-    plain.close()
+    plain_fast.close()
 
 
 def test_glossy_hit_terms_have_separate_columns() -> None:
@@ -316,46 +303,57 @@ def test_glossy_hit_terms_have_separate_columns() -> None:
 
 @pytest.mark.parametrize("counted", [False, True])
 def test_optix_counter_increments_compile_out(counted: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-  """Generate real OptiX CUDA without a GPU; disabled builds have no counter atomics."""
-  from fixtures.optix_codegen import cuda_source, scene_flags
+  """Generate real Wavefront/OptiX CUDA without a GPU; disabled builds have no counter atomics."""
+  from fixtures.optix_codegen import cuda_source
 
-  from raywarp.core.trace.optix.device import programs
+  from raywarp.core.kernels import wf_primary
+  from raywarp.core.trace.optix.device import thin_programs
 
-  plane_only = scene_flags(has_mesh=False, has_box=False, primitive_types=(), has_world_curves=False)
   (tmp_path / "optix_device.h").write_text("")
   monkeypatch.setattr(optix_device, "INCLUDE_DIR", tmp_path)
-  renderer = _renderer(counted=counted, shadows=True, budget=0)
-  try:
-    source = cuda_source(programs.build(renderer.features, plane_only))
-    assert ("wp::atomic_add" in source) is counted
+  for kernel in (wf_primary.make_shade_primary_fast(counted=counted), wf_primary.make_shade_primary(counted=counted)):
+    source = cuda_source(kernel.module)
+    assert ("// def add[G: GeometryFields](" in source) is counted
+    assert ("wp.atomic_add(geo.counters," in source) is counted
     # `counters.term` (the light evaluators' own inline `term` is always there).
     assert ("// def term[G: GeometryFields](" in source) is counted
-  finally:
-    renderer.close()
+  thin_source = cuda_source(thin_programs.build_thin())
+  assert "wp.atomic_add(geo.counters," not in thin_source
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA/OptiX counter capture gate")
-def test_optix_counted_capture_preserves_full_output() -> None:
+def test_optix_counted_capture_preserves_full_output(monkeypatch: pytest.MonkeyPatch) -> None:
   """Same-input on/off full images and per-frame reset through actual native graph replay."""
   from raywarp.core.pipeline.platform.device import device_caps
+  from raywarp.core.trace.optix import wavefront as wf_mod
 
   if not device_caps("cuda:0").optix.available:
     pytest.skip("OptiX unavailable")
-  plain = _renderer(counted=False, shadows=True, budget=0, device="cuda:0", backend="optix")
+  plain_fast = _renderer(counted=False, shadows=True, budget=0, device="cuda:0", backend="optix")
   counted = _renderer(counted=True, shadows=True, budget=0, device="cuda:0", backend="optix")
   try:
-    plain.render(seed=19)
+    plain_fast.render(seed=19)
     graph = counted.capture(seed=19)
     graph.launch()
     first = counted.counters()
     graph.launch()
     assert counted.counters() == first
     assert first["lights"] == 5.0 and first["light_terms"] == 3.0 and first["light_casters"] == 2.0
-    np.testing.assert_array_equal(required(counted.outputs.hdr).numpy(), required(plain.outputs.hdr).numpy())
-    np.testing.assert_array_equal(required(counted.outputs.rgb).numpy(), required(plain.outputs.rgb).numpy())
+    np.testing.assert_allclose(
+      required(counted.outputs.hdr).numpy(), required(plain_fast.outputs.hdr).numpy(), rtol=1e-6, atol=1e-6
+    )
+    np.testing.assert_array_equal(required(counted.outputs.rgb).numpy(), required(plain_fast.outputs.rgb).numpy())
+    monkeypatch.setattr(wf_mod, "inline_fast_tier", lambda *_a, **_kw: "none")
+    plain_wf = _renderer(counted=False, shadows=True, budget=0, device="cuda:0", backend="optix")
+    try:
+      plain_wf.render(seed=19)
+      np.testing.assert_array_equal(required(counted.outputs.hdr).numpy(), required(plain_wf.outputs.hdr).numpy())
+      np.testing.assert_array_equal(required(counted.outputs.rgb).numpy(), required(plain_wf.outputs.rgb).numpy())
+    finally:
+      plain_wf.close()
   finally:
     counted.close()
-    plain.close()
+    plain_fast.close()
 
 
 # ---------------------------------------------------------------------------------------------

@@ -5,7 +5,7 @@ A warm takes the constructor's arguments (plus the simulator state its frame ren
 what the configuration's first frame would, keeping every result in the caches:
 
 - `renderer`: a `Renderer` of the configuration: its first frame's Warp modules load (compiled
-  into Warp's kernel cache when missing; the prebuilt kernel bundle seeded on first use) and the
+  into Warp's kernel cache when missing) and the
   OptiX modules the frame binds are created into OptiX's disk cache (`Renderer.wait_compiles`);
 - `frame`: one frame: the structures (GAS cache), the bakes (light grid, GI,
   environment prefilter: the bake cache) and the launch;
@@ -15,7 +15,7 @@ what the configuration's first frame would, keeping every result in the caches:
   frame, several at once: OptiX modules created into OptiX's disk cache from bundled or cached PTX
   only (never NVRTC), so that a later settings change binds a module OptiX serves from its cache;
   on the software traversal the Warp modules of those settings' first frames (each output set's
-  megakernel among them), fetched from the bundle or compiled into Warp's kernel cache.
+  render kernels among them), compiled into Warp's kernel cache when missing.
 
 The scene's own preparation is the setup's usual code, run before: an adapter's load converts a
 USD stage into the `.rayw` cache (`raywarp.formats.usd.load(..., cache=True)`), `upload` encodes
@@ -40,7 +40,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import dataclasses
-import functools
 import os
 import sys
 import threading
@@ -52,16 +51,12 @@ from typing import TYPE_CHECKING, Final, final
 import warp as wp
 
 from raywarp.cache.paths import cache_dir
-from raywarp.core.build.variants import nearby
-from raywarp.core.build.variants.nearby import Plan
 from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, GpuScene
-from raywarp.core.pipeline.warmup import WarpModule
 from raywarp.core.pipeline.worlds.sharing import PerWorld
-from raywarp.settings import Outputs, RenderSettings
+from raywarp.settings import RenderSettings
 
 if TYPE_CHECKING:
   from raywarp.core.pipeline.renderer import Renderer
-  from raywarp.core.trace.optix.launch import Unit
 
 # Warms running at once (their device steps take turns per device).
 WORKERS: Final = 8
@@ -106,11 +101,9 @@ class Part:
 @final
 @dataclasses.dataclass(frozen=True, slots=True)
 class Warmed:
-  """A warmed renderer configuration: its steps, in order, and the plan of its modules of the
-  settings one change away (`nearby`: None without)."""
+  """A warmed renderer configuration: its steps, in order."""
 
   parts: tuple[Part, ...]
-  nearby: Plan[Unit] | Plan[WarpModule] | None = None
 
   @property
   def seconds(self) -> float:
@@ -118,9 +111,8 @@ class Warmed:
     return sum(p.seconds for p in self.parts)
 
   def __str__(self) -> str:
-    """One line: total, then each step (and the nearby plan)."""
-    line = f"warm {self.seconds:.2f} s: " + ", ".join(str(p) for p in self.parts)
-    return line if self.nearby is None else f"{line}; nearby: {self.nearby}"
+    """One line: total, then each step."""
+    return f"warm {self.seconds:.2f} s: " + ", ".join(str(p) for p in self.parts)
 
 
 @final
@@ -128,8 +120,7 @@ class Warmed:
 class Config:
   """A warm's renderer class (`Renderer`, given by `Renderer.warm`: this module builds renderers
   without importing it, which imports this module), constructor arguments (`Renderer.__init__`),
-  its frame's simulator state and the modules of the settings one change away it creates (`nearby`:
-  at most so many, 0: none; the output sets `nearby_outputs` among them, first)."""
+  and its frame's simulator state."""
 
   renderer: type[Renderer]
   nworld: int
@@ -138,8 +129,6 @@ class Config:
   settings: RenderSettings | None
   per_world: PerWorld | None
   sim: object
-  nearby: int = 0
-  nearby_outputs: tuple[Outputs, ...] = ()
 
 
 def warm(scene: GpuScene, config: Config) -> concurrent.futures.Future[Warmed]:
@@ -204,15 +193,11 @@ def _warm(scene: GpuScene, config: Config) -> Warmed:
         wp.synchronize_device(scene.device)
 
     _, shot = _timed("frame", frame)
-    # After the frame: a build without bundled PTX has compiled its own by then (cached), and the
-    # neighbours sharing it find it (`OptixRenderer.create_modules` never compiles PTX).
-    plan = r.nearby_modules(config.nearby, config.nearby_outputs) if config.nearby > 0 else None
-    near = None if plan is None else _timed("nearby", functools.partial(plan.create_all, nearby.WORKERS))[1]
-    parts = (made, shot) if near is None else (made, shot, near)
+    parts = (made, shot)
   finally:
     with _device(scene.device):
       r.close()
-  return Warmed(parts, plan)
+  return Warmed(parts)
 
 
 @contextmanager

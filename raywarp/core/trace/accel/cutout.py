@@ -44,6 +44,30 @@ _ROLE_OPACITY: Final = int(TexRole.OPACITY)
 type CutAway = Callable[[GeometryFields, int, Hit, wp.vec3, wp.vec3], bool]
 
 
+@wp.func(inline=True)
+def mip_alpha_rejected(
+  # In:
+  tex: wp.Texture2D,
+  layout: int,
+  uv: wp.vec2,
+  cutoff: float,
+  dist: float,
+  mip_coverage: float,
+) -> bool:
+  """Distance mip-coverage alpha cutout test (`cs2.c` / Castaño coverage preservation):
+  at `mip_coverage <= 0.0` (or close range `dist * mip_coverage <= 1.0`), performs the exact LOD-0
+  alpha test; at distance, selects a clamped mip LOD and boosts sampled opacity by `1 + 0.25 * lod`
+  so 1-SPP distant foliage preserves silhouette coverage instead of dropping out."""
+  if mip_coverage <= 0.0:
+    return texture.sample_layout(tex, layout, uv, 0.0)[0] < cutoff
+  scale = dist * mip_coverage
+  if scale <= 1.0:
+    return texture.sample_layout(tex, layout, uv, 0.0)[0] < cutoff
+  lod = wp.clamp(wp.log2(scale), 0.0, 6.0)
+  alpha = texture.sample_layout(tex, layout, uv, lod)[0] * (1.0 + 0.25 * lod)
+  return alpha < cutoff
+
+
 @wp.func
 @device_generic
 def cut_material[G: GeometryFields](
@@ -106,7 +130,7 @@ def make_mesh_uv(*, live_uv: bool, bound: int):
       adr = own.texcoord
       xf = own.uv_xform
     mesh = c.mesh_adr[mesh_id]
-    has_uv, uv0, uv1, uv2 = texture.triangle_uvs(c.mesh_facetexcoord, c.mesh_texcoord, mesh.texcoord, mesh.face, adr, xf, face)
+    has_uv, uv0, uv1, uv2 = texture.triangle_uvs(c.mesh_facetexcoord, c.mesh_texcoord, mesh, adr, xf, face)
     if not has_uv:
       return wp.vec2(0.0), False
     w2 = 1.0 - bary_u - bary_v
@@ -204,7 +228,7 @@ def make_cut_away(
     if not has_uv:
       return False
     c = geo.cut
-    return texture.sample_layout(c.textures[tex_id], c.tex_layout[tex_id], uv, 0.0)[0] < cutoff
+    return mip_alpha_rejected(c.textures[tex_id], c.tex_layout[tex_id], uv, cutoff, hit.dist, c.mip_coverage)
 
   return cut_away
 
@@ -248,6 +272,7 @@ def world_cutout[G: GeometryFields](
   gi: int,
   point: wp.vec3,
   normal: wp.vec3,
+  dist: float,
 ) -> tuple[bool, bool]:
   """(handled, rejected) of a world-projected opacity map, used by OptiX triangle any-hit."""
   mat_id, cutoff, tex_id = cut_material(geo, worldid, gi)
@@ -258,7 +283,7 @@ def world_cutout[G: GeometryFields](
   if not world_projected(mapping):
     return False, False
   uv, _tangent, _bitangent, _density = world_uv_frame(mapping, point, normal, wp.identity(3, dtype=float))
-  rejected = texture.sample_layout(c.textures[tex_id], c.tex_layout[tex_id], uv, 0.0)[0] < cutoff
+  rejected = mip_alpha_rejected(c.textures[tex_id], c.tex_layout[tex_id], uv, cutoff, dist, c.mip_coverage)
   return True, rejected
 
 
@@ -286,6 +311,7 @@ def make_cut_triangle(*, has_mesh: bool, has_box: bool, live_uv: bool = False, b
     object_origin: wp.vec3,
     object_direction: wp.vec3,
     t: float,
+    world_dist: float,
   ) -> bool:
     """Whether the alpha test discards candidate triangle `face` of instance gi (OptiX any-hit)."""
     mat_id, cutoff, tex_id = cut_material(geo, worldid, gi)
@@ -319,7 +345,7 @@ def make_cut_triangle(*, has_mesh: bool, has_box: bool, live_uv: bool = False, b
         has_uv = True
     if not has_uv:
       return False
-    return texture.sample_layout(c.textures[tex_id], c.tex_layout[tex_id], uv, 0.0)[0] < cutoff
+    return mip_alpha_rejected(c.textures[tex_id], c.tex_layout[tex_id], uv, cutoff, world_dist, c.mip_coverage)
 
   return cut_triangle
 

@@ -30,6 +30,7 @@ from raywarp._base.types import (
   COAT_WEIGHT_SHIFT,
   DEFAULT_MATERIAL_PARAMS,
   TWO_SIDED,
+  LayerFlag,
   ShadingFlag,
   ShapeType,
 )
@@ -45,7 +46,7 @@ from raywarp.core.kernels.abi.rays import (
   ray_offset,
   world_entry,
 )
-from raywarp.core.kernels.abi.tables import batched, instance_rgba, material_value
+from raywarp.core.kernels.abi.tables import batched, instance_rgba, material_value, table_row
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.materials import brdf, maps, texture
 from raywarp.core.shade.materials.flex import make_flex_surface
@@ -54,8 +55,13 @@ from raywarp.core.shade.materials.material import (
   OPAQUE,
   MaterialTables,
   Surface,
+  SurfaceExt,
+  ambient_normal,
+  apply_procedural_dr,
   diffuse_parameters,
+  scalar_emission,
   specular_weight_parameter,
+  value_noise3,
 )
 from raywarp.core.shade.materials.shape_normal import face_viewer, make_shape_normal
 from raywarp.core.shade.materials.uv_frame import make_apply_maps
@@ -66,13 +72,18 @@ _SPECULAR_CURVE: Final = int(ShadingFlag.SPECULAR_CURVE)
 _TRANSMISSIVE: Final = int(ShadingFlag.TRANSMISSIVE)
 _UNLIT: Final = int(ShadingFlag.UNLIT)
 _DISPLAY_EMISSION: Final = int(ShadingFlag.DISPLAY_EMISSION)
+_EXT_THIN_WALLED: Final = int(LayerFlag.THIN_WALLED)
+_EXT_SPECULAR_COLOR: Final = int(LayerFlag.SPECULAR_COLOR)
+_EXT_PROCEDURAL_DR: Final = int(LayerFlag.PROCEDURAL_DR)
 _MESH: Final = int(ShapeType.MESH)
 _SDF: Final = int(ShapeType.SDF)
 _FLEX: Final = int(ShapeType.FLEX)
 
-# Filament's geometric specular anti-aliasing constants (screen-space variance, threshold).
+# Filament / Kaplanyan-Hill geometric specular anti-aliasing constants (screen-space variance,
+# threshold, and minimum |n.d| floor for grazing projected footprint extent).
 _SPECULAR_AA_VARIANCE: Final = 0.15
 _SPECULAR_AA_THRESHOLD: Final = 0.2
+_SPECULAR_AA_MIN_NOD: Final = 0.08
 
 
 # Instances without a material: MuJoCo's default material (shininess 0.5 ->
@@ -80,6 +91,9 @@ _SPECULAR_AA_THRESHOLD: Final = 0.2
 _NO_METALLIC: Final = DEFAULT_MATERIAL_PARAMS[0]
 _NO_ROUGHNESS: Final = DEFAULT_MATERIAL_PARAMS[1]
 _NO_REFLECTANCE: Final = DEFAULT_MATERIAL_PARAMS[2]
+
+# Re-exported from `material` for callers/tests referencing `evaluate.apply_procedural_dr`.
+_REEXPORTS: Final = (apply_procedural_dr, value_noise3, SurfaceExt)
 
 
 @wp.func
@@ -121,6 +135,7 @@ def instance_surface[G: GeometryFields, M: MaterialTables](
   # The build word, for the gates past the carrier (`toggles.bound_on`).
   surface.bits = mats.bits
   surface.bits2 = geo.bits2
+  surface.instance_id = instance_id
   surface.occlusion = 1.0
   surface.emissive = wp.vec3(0.0)
   surface.f90 = wp.vec3(1.0)
@@ -171,9 +186,13 @@ def _specular_aa(
   coated: bool,
 ) -> Surface:
   """`surface` with its roughness widened for a normal change `dn` across the footprint (Filament:
-  α² += min(2 σ², threshold)), the coat's too when `coated`."""
+  α² += min(2 σ², threshold)), the coat's too when `coated`. For anisotropic surfaces, defers
+  widening via `surface.spec_aa_var` so `_anisotropic_lobe` adds variance in quadrature to
+  `(alpha_t, alpha_b)` after `anisotropic_alpha` instead of letting `(1 - a)` crush AA."""
   kernel = wp.min(2.0 * wp.static(_SPECULAR_AA_VARIANCE) * dn * dn, wp.static(_SPECULAR_AA_THRESHOLD))
-  surface.perceptual_roughness = maps.widen_roughness(surface.perceptual_roughness, kernel)
+  surface.spec_aa_var = wp.min(surface.spec_aa_var + kernel, 1.0)
+  if surface.anisotropy == 0.0:
+    surface.perceptual_roughness = maps.widen_roughness(surface.perceptual_roughness, kernel)
   if coated:
     surface.clearcoat_roughness = maps.widen_roughness(surface.clearcoat_roughness, kernel)
   return surface
@@ -197,6 +216,7 @@ def unlit_surface(
   return surface
 
 
+@specialize
 def _make_unlit(f: Features):
   """unlit(mats, worldid, instance_id, surface) -> `surface`, as `unlit_surface` where its
   instance's material is unlit (`ShadingFlag.UNLIT`), with its emission display-relative where
@@ -261,10 +281,9 @@ def make_finish_surface(f: Features):
   ) -> Surface:
     """The parameters that depend on the textured ones (emission: 0 without a material)."""
     if emission > 0.0:
-      surface.emissive = surface.base_color * emission
+      surface.emissive = scalar_emission(mats, worldid, mat_id, surface.base_color, emission)
     bits = wp.int32(0)
-    if wp.static(clearcoat or specular_curve):
-      # The instance's shading bits (the coat's weight and roughness bytes, ShadingFlag), read once.
+    if wp.static(specular_curve):
       bits = batched(mats.instance_shading, worldid, instance_id)
 
     if wp.static(alpha_cutout):
@@ -276,16 +295,14 @@ def make_finish_surface(f: Features):
     coated = False
     if wp.static(clearcoat):
       coated = gate(surface.bits, wp.static(toggles.CLASS_COAT))
-    if coated:
-      surface.clearcoat = wp.float32((bits >> wp.static(COAT_WEIGHT_SHIFT)) & 255) * wp.static(1.0 / 255.0)
-      surface.clearcoat_roughness = wp.float32((bits >> wp.static(COAT_ROUGHNESS_SHIFT)) & 255) * wp.static(1.0 / 255.0)
 
-    if wp.static(specular_aa):  # the normal maps' Toksvig term: `uv_maps`
+    if wp.static(specular_aa):  # the normal maps' Toksvig term: `uv_maps` (loaded before `apply_maps`)
       surface = _specular_aa(surface, cone * curvature, coated)
 
     if wp.static(specular_curve):
       if gate(surface.bits, wp.static(toggles.SCENE_SPECULAR_CURVE)) and (bits & wp.static(_SPECULAR_CURVE)) != 0:
         surface.preserve_specular_coefficients = True
+        surface.has_specular_curve = True
         surface.f90 = brdf.f90_curve(surface.base_color, surface.metallic, surface.reflectance, surface.perceptual_roughness)
     if wp.static(transmissive):
       # A translucent layer of glass reflects and transmits, no diffuse lobe (translucent layers
@@ -295,7 +312,7 @@ def make_finish_surface(f: Features):
         and surface.alpha < wp.static(OPAQUE)
         and setting(geo.rt.flags, geo.bits2, wp.static(toggles.TRANSPARENCY))
       ):
-        if wp.static(not (clearcoat or specular_curve)):
+        if wp.static(not specular_curve):
           bits = batched(mats.instance_shading, worldid, instance_id)  # translucent hits only
         surface.specular_only = (bits & wp.static(_TRANSMISSIVE)) != 0
     return unlit(mats, worldid, instance_id, surface)
@@ -323,7 +340,7 @@ def front_emission[G: GeometryFields](
 
 
 @specialize
-def make_eval_surface(f: Features):  # noqa: C901, PLR0915 (one static branch and class gate per lobe / role)
+def make_eval_surface(f: Features, *, surface_ext: bool = True):  # noqa: C901, PLR0915 (one static branch and class gate per lobe / role)
   """eval_surface(geo, mats, worldid, hit, point, direction, footprint) -> (Surface, normal).
 
   Specialised on the shape types and material features of `f` (see the module docstring).
@@ -353,7 +370,7 @@ def make_eval_surface(f: Features):  # noqa: C901, PLR0915 (one static branch an
 
   @wp.func
   @device_generic
-  def eval_surface[G: GeometryFields, M: MaterialTables](  # noqa: C901 (one static branch and class gate per lobe / role)
+  def eval_surface[G: GeometryFields, M: MaterialTables](  # noqa: C901, PLR0915 (one static branch and class gate per lobe / role)
     # Model:
     geo: G,
     mats: M,
@@ -393,6 +410,13 @@ def make_eval_surface(f: Features):  # noqa: C901, PLR0915 (one static branch an
     layered_on = False
     if wp.static(layered or coat_frame):
       layered_on = gate(surface.bits, wp.static(toggles.CLASS_LAYERS))
+    if wp.static(f.clearcoat):
+      # Load clearcoat weight and roughness before `apply_maps` so coat normal-map Toksvig AA
+      # (`uv_maps.make_layer_normals`) widens the authored coat roughness instead of being lost.
+      if gate(surface.bits, wp.static(toggles.CLASS_COAT)):
+        coat_bits = batched(mats.instance_shading, worldid, instance_id)
+        surface.clearcoat = wp.float32((coat_bits >> wp.static(COAT_WEIGHT_SHIFT)) & 255) * wp.static(1.0 / 255.0)
+        surface.clearcoat_roughness = wp.float32((coat_bits >> wp.static(COAT_ROUGHNESS_SHIFT)) & 255) * wp.static(1.0 / 255.0)
     if wp.static(layered):
       if layered_on:
         surface = layer_inputs(mats, worldid, mat_id, surface)
@@ -402,7 +426,11 @@ def make_eval_surface(f: Features):  # noqa: C901, PLR0915 (one static branch an
     # what is read from its mesh vertices is scaled by s).
     gpos, frame = pose(geo, worldid, instance_id)
     scale = frame_scale(frame)
-    gmat = frame * (1.0 / scale)
+    if scale > 1.0e-12:
+      gmat = frame * (1.0 / scale)
+    else:
+      scale = 1.0
+      gmat = wp.identity(n=3, dtype=float)
     gmat_t = wp.transpose(gmat)
     local_dir, local_normal, side = facing(gmat_t, direction, hit.normal)
     is_mesh = gtype == _MESH or gtype == _SDF
@@ -440,7 +468,37 @@ def make_eval_surface(f: Features):  # noqa: C901, PLR0915 (one static branch an
 
     # Interpolated and mapped normals can face away from the viewer near silhouettes.
     shading = face_viewer(shading, -local_dir)
-    surface = finish_surface(geo, mats, worldid, instance_id, mat_id, emission, cone, curvature, surface)
+    normal = wp.normalize(gmat @ shading)
+    # Per-world / per-material `SurfaceExt` descriptor (applied before `finish_surface` so
+    # weathering and puddles receive specular AA and updated F90).
+    if wp.static(surface_ext):
+      if mats.surface_ext.shape[0] > 0 and mat_id >= 0 and mat_id < mats.surface_ext.shape[1]:
+        ext = mats.surface_ext[table_row(worldid, mats.surface_ext.shape[0]), mat_id]
+        if (ext.flags & wp.static(_EXT_SPECULAR_COLOR)) != 0 or (
+          ext.specular_color[0] != 1.0 or ext.specular_color[1] != 1.0 or ext.specular_color[2] != 1.0
+        ):
+          if surface.has_specular_color:
+            surface.specular_color = wp.cw_mul(surface.specular_color, ext.specular_color)
+          else:
+            surface.specular_color = ext.specular_color
+            surface.has_specular_color = True
+        if ext.subsurface_weight > 0.0:
+          surface.subsurface_weight = ext.subsurface_weight
+          surface.subsurface_color = ext.subsurface_color
+          surface.subsurface_radius = ext.subsurface_radius
+          surface.thin_walled = (ext.flags & wp.static(_EXT_THIN_WALLED)) != 0
+        if (
+          (ext.flags & wp.static(_EXT_PROCEDURAL_DR)) != 0
+          or ext.dirt_amount > 0.0
+          or ext.edge_wear > 0.0
+          or ext.wetness > 0.0
+        ):
+          surface, normal = apply_procedural_dr(surface, point, normal, curvature, ext)
+          normal = face_viewer(normal, -direction)
+    # Grazing-aware projected footprint extent `footprint / max(|n.d|, 0.08)` for geometric
+    # curvature AA (0 on flat surfaces where `curvature == 0`; equal to `cone` at normal incidence).
+    aa_cone = footprint / wp.max(wp.abs(wp.dot(local_normal, local_dir)), wp.static(_SPECULAR_AA_MIN_NOD))
+    surface = finish_surface(geo, mats, worldid, instance_id, mat_id, emission, aa_cone, curvature, surface)
     # A single-sided emitter emits from its front face only (USD / Mitsuba): its back is dark for
     # camera, reflection and probe rays alike, as its panel light (`scene/lighting/emissive.py`)
     # lights only the front side. Gated on the finished emissive color (an emissive map or tint sets
@@ -452,8 +510,10 @@ def make_eval_surface(f: Features):  # noqa: C901, PLR0915 (one static branch an
       surface.emissive = front_emission(geo, instance_id, side, surface.emissive)
     # Secondary-ray origin: along the geometric normal, from the lifted point.
     surface.outward = wp.normalize(gmat @ local_normal)
-    surface.origin = point + gmat @ lift + surface.outward * ray_offset(point, offset_floor(geo, instance_id))
-    normal = wp.normalize(gmat @ shading)
+    ray_eps = ray_offset(point, offset_floor(geo, instance_id))
+    surface.origin = point + gmat @ lift + surface.outward * ray_eps
+    surface.back_origin = point - surface.outward * ray_eps
+    surface.ambient_normal = ambient_normal(wp.normalize(gmat @ face_viewer(unmapped, -local_dir)), normal)
     if wp.static(coat_frame):
       if layered_on:
         surface = coat_frame_of(mats, mat_id, unmapped, shading, local_dir, gmat, normal, direction, surface)

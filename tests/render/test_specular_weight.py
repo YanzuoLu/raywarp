@@ -259,12 +259,12 @@ def test_active_carriers_add_only_weight_and_shared_models() -> None:
 
   from raywarp.core.shade.materials.material import Materials, RoughDiffuseMaterials, RoughWeightedMaterials, WeightedMaterials
 
-  # 1624 B of shading and alpha-test tables (an OptiX shaded build's carrier is its geometry's
-  # alpha-test tables; the per-mesh addresses one `MeshAdr` table since 45045475) + the general
-  # kernel's texture taps (aligned).
-  assert type_size_in_bytes(Materials) == 1624 + 8
-  assert type_size_in_bytes(WeightedMaterials) == type_size_in_bytes(Materials) + 112
-  assert type_size_in_bytes(RoughWeightedMaterials) == type_size_in_bytes(RoughDiffuseMaterials) + 112
+  # 1624 B of shading and alpha-test tables + 8 B texture_taps/bits (aligned) + 8 B `mip_coverage`
+  # (aligned) + 56 B shared `material_shading` (moved onto the base carrier) + 56 B `surface_ext`
+  # descriptor = 1752 B. Active specular-weight carriers add only 56 B `material_specular_weight`.
+  assert type_size_in_bytes(Materials) == 1624 + 8 + 8 + 56 + 56
+  assert type_size_in_bytes(WeightedMaterials) == type_size_in_bytes(Materials) + 56
+  assert type_size_in_bytes(RoughWeightedMaterials) == type_size_in_bytes(RoughDiffuseMaterials) + 56
 
 
 def _flex_response(r: rw.Renderer[None]) -> np.ndarray[tuple[int, Literal[3]], np.dtype[np.float32]]:
@@ -276,11 +276,6 @@ def _flex_response(r: rw.Renderer[None]) -> np.ndarray[tuple[int, Literal[3]], n
   from raywarp.core.trace import frame_structs
 
   try:
-    # The hand-built kernel below is specialised on the scene's own Features and declares their
-    # struct types (`WeightedMaterials`, the software geometry): the renderer must run that build,
-    # not a tier's (a complete tier compiles the layered carrier: another struct, which crashed the
-    # CPU launch when fed to this kernel).
-    r.update_settings(**{"performance.kernels": "scene"})
     ctx = r.context()
     assert ctx.features == r.features, "the frame structs must be those of the kernel's Features"
     assert (
@@ -316,7 +311,7 @@ def _flex_response(r: rw.Renderer[None]) -> np.ndarray[tuple[int, Literal[3]], n
     parts = []
     for mat in (0, 1 if r.scene.nmaterial > 1 else -1):
       part = rays.FlexPart()
-      part.rgba, part.material, part.uvadr = wp.vec4(1.0, 1.0, 1.0, 1.0), mat, -1
+      part.rgba, part.material, part.uvadr, part.normaladr = wp.vec4(1.0, 1.0, 1.0, 1.0), mat, -1, -1
       parts.append(part)
     geo.flex_part = wp.array(parts, dtype=rays.FlexPart, device="cpu")
     values = wp.empty(4, dtype=wp.vec3, device="cpu")

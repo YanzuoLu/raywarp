@@ -26,7 +26,7 @@ requires-python = ">=3.12"
 # The renderer needs only Warp and NumPy; every simulator and file format is an extra.
 dependencies = [
     "numpy",
-    "warp-lang>=1.18,<1.19",
+    "warp-lang>=1.18,<1.21",
 ]
 
 [project.urls]
@@ -70,10 +70,9 @@ usd = [
     "pillow",
     "usd-core",
 ]
-# glTF scenes are converted to USD stages.
+# Direct glTF 2.0 loading needs Pillow only (`raywarp.formats.gltf.stage` also needs `raywarp[usd]`).
 gltf = [
-    "raywarp[usd]",
-    "pygltflib>=1.16.5",
+    "pillow",
 ]
 viewer = [
     "pillow",
@@ -82,8 +81,12 @@ viewer = [
 video = [
     "pynvvideocodec; sys_platform != 'darwin'",  # no macOS build (NVENC needs an NVIDIA GPU)
 ]
+# Optional load-time mesh simplification (`SceneOptions.mesh_lod` with `ratio < 1.0`).
+meshopt = [
+    "fast-simplification>=0.1.7",
+]
 all = [
-    "raywarp[mujoco,newton,usd,gltf,viewer,video]",
+    "raywarp[mujoco,newton,usd,gltf,viewer,video,meshopt]",
 ]
 
 [[tool.uv.index]]
@@ -98,6 +101,8 @@ dev = [
     "hypothesis",
     "pillow",
     "pre-commit",
+    # Test fixture authoring in tests/adapters/gltf and tests/adapters/usd.
+    "pygltflib>=1.16.5",
     # Newton's viewer camera (the headless Newton example tests).
     "pyglet>=2.1.6,<3",
     "pyrefly>=1.4",
@@ -130,7 +135,6 @@ bench = [
     "pycollada",
     "resolve-robotics-uri-py",
     "scipy",
-    "pygltflib>=1.16.5",
     "trimesh",
     "usd-core",
 ]
@@ -266,10 +270,10 @@ project-includes = [
   "internal/tests",
   "conftest.py",
   "benchmarks",
-  # The public kernel-build and release tooling (the rest of tools/ is outside the gate).
+  # The public kernel-audit and release tooling (the rest of tools/ is outside the gate).
   "tools/native",
   "tools/release",
-  "tools/prebuilt",
+  "tools/ptx_audit.py",
   "tools/hf",
 ]
 project-excludes = ["context", "third_party", "**/.venv"]
@@ -279,8 +283,9 @@ ignore-missing-imports = [
   "newton",
   "newton.*",
   "mitsuba",
-  "pygltflib",
   "trimesh",
+  "fast_simplification",
+  "fast_simplification.*",
   "flip_evaluator",
   "pxr",
   "pxr.*",
@@ -303,13 +308,16 @@ ignore-missing-imports = [
   "MaterialX",
   "mjlab",
   "mjlab.*",
+  # benchmarks/compare_charts.py's alone (`uv run --with matplotlib`)
+  "matplotlib",
+  "matplotlib.*",
   # generated at install time (tools/native/hook.py)
   "raywarp._native.mdl.pymdlsdk",
 ]
 # usd-core ships incomplete stubs for its C++ bindings (pxr.Sdf / Gf / UsdGeom members are missing);
 # MaterialX's package star-imports its C++ bindings, which have no stubs (installed by the `usd` extra,
 # so without this entry the gate depends on the environment).
-replace-imports-with-any = ["pxr", "pxr.*", "MaterialX", "MaterialX.*"]
+replace-imports-with-any = ["pxr", "pxr.*", "MaterialX", "MaterialX.*", "fast_simplification", "fast_simplification.*"]
 
 # Stricter kinds over the `default` preset, each at 0 so they hold the line (docs/DEVELOPMENT.md
 # code-quality rules).
@@ -394,7 +402,5 @@ unknown-return-type = "error"
 [tool.setuptools.package-data]
 "*" = ["py.typed", "*.pyi", "*.npz"]
 "raywarp.viewer" = ["static/*.html", "static/*.js", "static/*.css"]
-# The pins of the prebuilt kernels (tools/release/kernels.py pin).
-"raywarp.core.build.kernel_cache" = ["kernels.json"]
 # Omniverse's MDL library (Omniverse Core Materials 2.1.4, BSD-3), read by the USD adapter.
 "raywarp.formats.usd.materials.mdl" = ["library/*.md", "library/Base/*.mdl", "library/Ue4/*.mdl", "library/mdl/*/*.mdl"]

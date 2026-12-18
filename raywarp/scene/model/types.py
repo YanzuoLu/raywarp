@@ -208,6 +208,7 @@ class LightKind(enum.IntEnum):
   # `color` is linear and display-relative (illuminance pi x color / the render's exposure).
   CAMERA = 5
   AMBIENT = 6  # constant ambient radiance: its `color` [nits], unoccluded (lights every surface)
+  PORTAL = 7  # rectangular window/skylight portal: width (local X) x height (local Y), inward -Z
 
 
 class LightFlags(enum.IntFlag):

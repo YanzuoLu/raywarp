@@ -57,6 +57,10 @@ BUILD_FLAG_PREFER_FAST_BUILD: Final = 1 << 3
 # OptixBuildOperation
 BUILD_OPERATION_BUILD: Final = 0x2161
 BUILD_OPERATION_UPDATE: Final = 0x2162
+# OptixDeviceProperty / OptixDevicePropertyShaderExecutionReorderingFlags (optix_types.h)
+DEVICE_PROPERTY_SHADER_EXECUTION_REORDERING: Final = 0x200A
+DEVICE_PROPERTY_SHADER_EXECUTION_REORDERING_FLAG_NONE: Final = 0
+DEVICE_PROPERTY_SHADER_EXECUTION_REORDERING_FLAG_STANDARD: Final = 1 << 0
 # OptixAccelPropertyType
 PROPERTY_TYPE_COMPACTED_SIZE: Final = 0x2181
 # The built (or refitted) structure's AABB: 6 floats, min xyz then max xyz (OptixAabb).
@@ -471,7 +475,7 @@ _TABLE: Final = (
   ("optixGetErrorString", "text"),
   ("optixDeviceContextCreate", (c_void_p, _p(DeviceContextOptions), _p(Handle))),
   ("optixDeviceContextDestroy", (Handle,)),
-  ("optixDeviceContextGetProperty", None),
+  ("optixDeviceContextGetProperty", (Handle, c_int, c_void_p, c_size_t)),
   ("optixDeviceContextSetLogCallback", None),
   ("optixDeviceContextSetCacheEnabled", (Handle, c_int)),
   ("optixDeviceContextSetCacheLocation", (Handle, c_char_p)),

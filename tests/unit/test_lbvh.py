@@ -112,4 +112,4 @@ def test_closed_gate_leaves_the_tree() -> None:
   roots = wp.full(1, -7, dtype=int, device="cpu")
   rebuild.rebuild(wp.zeros(1, dtype=int, device="cpu"), lower, upper, roots)
   assert int(roots.numpy()[0]) == -7  # nothing written
-  assert not rebuild._code.numpy().any()
+  assert not rebuild._sorted.numpy().any()

@@ -234,7 +234,7 @@ def test_inverse_display_transform_inverts_the_kernel():
   colors = np.array([[0.0, 0.0, 0.0], [0.02, 0.03, 0.05], [0.07, 0.5, 0.2], [0.9, 0.4, 0.1], [3.0, 1.0, 8.0]])
   for tone_mapper in ToneMapper:
     display = apply_display_transform(colors, int(tone_mapper))
-    back = apply_display_transform(color.inverse_display_transform(display, int(tone_mapper), "cpu"), int(tone_mapper))
+    back = apply_display_transform(color.inverse_display_transform(display, int(tone_mapper)), int(tone_mapper))
     np.testing.assert_allclose(back, display, atol=1e-5)
 
 

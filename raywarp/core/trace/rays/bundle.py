@@ -40,6 +40,18 @@ type RayBuffers[N: IntVar, C: IntVar] = tuple[
 
 
 @wp.kernel
+def _set_res(
+  # In:
+  width: wp.int32,
+  height: wp.int32,
+  # Out:
+  res_out: wp.array1d[wp.vec2i],
+) -> None:
+  """Updates every camera's `(width, height)` entry in `ray_res` in place (graph-capturable)."""
+  res_out[wp.tid()] = wp.vec2i(width, height)
+
+
+@wp.kernel
 def _copy_rays(
   # In:
   rays: wp.array3d[wp.vec3],
@@ -126,6 +138,8 @@ def load_camera_rays(
       wp.array(np.tile([width, height], (len(checked), 1)).astype(np.int32), dtype=wp.vec2i, device=device),
       wp.empty(total, dtype=wp.vec2, device=device),
     )
+  else:
+    wp.launch(_set_res, dim=len(checked), inputs=[width, height], outputs=[buffers[3]], device=device)
   invalid.zero_()
   for i, image in enumerate(checked):
     outputs = [buffers[0], buffers[1], invalid]
@@ -157,7 +171,7 @@ def _step(
   db = wp.normalize(db)
   width = wp.length(origin[b] - origin[a])
   if extrapolate:
-    if da[2] < 0.0 and db[2] < 0.0:
+    if da[2] < -1.0e-4 and db[2] < -1.0e-4:
       return wp.vec2(wp.length(wp.normalize(db * (-2.0 / db[2]) + da * (1.0 / da[2])) - db), width)
     return wp.vec2(wp.length(wp.normalize(db * 2.0 - da) - db), width)
   return wp.vec2(wp.length(db - da), width)
@@ -193,3 +207,94 @@ def update_cones(buffers: RayBuffers[int, int], width: int) -> None:
   wp.launch(
     _cones, dim=buffers[0].shape[0], inputs=[buffers[0], buffers[1], width], outputs=[buffers[4]], device=buffers[0].device
   )
+
+
+@wp.kernel
+def _copy_batched_rays(
+  # In:
+  origins: wp.array3d[wp.vec3],
+  directions: wp.array3d[wp.vec3],
+  cam_adr: wp.int32,
+  world_stride: wp.int32,
+  # Out:
+  origin_out: wp.array1d[wp.vec3],
+  direction_out: wp.array1d[wp.vec3],
+  invalid_out: wp.array1d[wp.int32],
+) -> None:
+  """Copies one camera's per-world `(nworld, height, width)` origin and direction arrays into the
+  flat per-world bundle buffers at `world * world_stride + cam_adr`."""
+  w, y, x = wp.tid()
+  i = w * world_stride + cam_adr + y * origins.shape[2] + x
+  origin = origins[w, y, x]
+  direction = directions[w, y, x]
+  if not (wp.isfinite(origin) and wp.isfinite(direction)):
+    origin = wp.vec3(0.0)
+    direction = wp.vec3(0.0)
+    wp.atomic_add(invalid_out, 0, 1)
+  origin_out[i] = origin
+  direction_out[i] = direction
+
+
+def allocate_batched_rays(
+  *,
+  nworld: int,
+  ncam: int,
+  width: int,
+  height: int,
+  device: wp.Device,
+) -> tuple[RayBuffers[int, int], int]:
+  """Allocates per-world ray-bundle buffers of shape `(nworld * ncam * height * width,)` and
+  returns `(buffers, ray_world_stride)` where `ray_world_stride = ncam * height * width`."""
+  npix = width * height
+  stride = npix * ncam
+  total = nworld * stride
+  buffers: RayBuffers[int, int] = (
+    wp.zeros(total, dtype=wp.vec3, device=device),
+    wp.zeros(total, dtype=wp.vec3, device=device),
+    wp.array(np.arange(ncam).astype(np.int32) * npix, dtype=int, device=device),
+    wp.array(np.tile([width, height], (ncam, 1)).astype(np.int32), dtype=wp.vec2i, device=device),
+    wp.zeros(total, dtype=wp.vec2, device=device),
+  )
+  return buffers, stride
+
+
+def load_batched_camera_rays(  # noqa: PLR0913  # bundle shape and target buffers
+  origins: Sequence[wp.array[wp.vec3, [int, int, int]]],
+  directions: Sequence[wp.array[wp.vec3, [int, int, int]]],
+  *,
+  nworld: int,
+  width: int,
+  height: int,
+  device: wp.Device,
+  invalid: wp.array[wp.int32, [1]],
+  buffers: RayBuffers[int, int] | None = None,
+) -> tuple[RayBuffers[int, int], int]:
+  """Packs per-world `(nworld, height, width)` origin and direction arrays (one pair per camera)
+  into flat per-world bundle buffers, returning `(buffers, ray_world_stride)`."""
+  ncam = len(origins)
+  if len(directions) != ncam:
+    raise ValueError(f"origins ({ncam}) and directions ({len(directions)}) must have the same camera count")
+  expected = (nworld, height, width)
+  for i, (org, dr) in enumerate(zip(origins, directions, strict=True)):
+    if tuple(org.shape) != expected or tuple(dr.shape) != expected:
+      raise ValueError(f"camera {i} batched rays must have shape {expected}, got {tuple(org.shape)} / {tuple(dr.shape)}")
+    if org.device != device or dr.device != device:
+      raise ValueError(f"camera {i} batched rays must live on {device}")
+  npix = width * height
+  stride = npix * ncam
+  total = nworld * stride
+  if buffers is None or buffers[0].shape[0] != total or buffers[2].shape[0] != ncam:
+    buffers, stride = allocate_batched_rays(nworld=nworld, ncam=ncam, width=width, height=height, device=device)
+  else:
+    wp.launch(_set_res, dim=ncam, inputs=[width, height], outputs=[buffers[3]], device=device)
+  invalid.zero_()
+  for i, (org, dr) in enumerate(zip(origins, directions, strict=True)):
+    wp.launch(
+      _copy_batched_rays,
+      dim=(nworld, height, width),
+      inputs=[org, dr, i * npix, stride],
+      outputs=[buffers[0], buffers[1], invalid],
+      device=device,
+    )
+  update_cones(buffers, width)
+  return buffers, stride

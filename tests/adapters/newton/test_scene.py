@@ -427,7 +427,9 @@ def test_shared_scenery_renders_as_per_world_copies():
   scene = _gpu(model, lighting=_lights())
 
   def shared_layout(layout: Layout) -> None:
-    assert (layout.nshared, layout.ncolumn) == (4, 4)  # 4 global shapes; box, 2 props and the ground plane
+    # The 4 global shapes and each world's 2 static props (placed alike in every world: Newton's
+    # replicas of one shape); the box and the ground plane per world.
+    assert (layout.nshared, layout.ncolumn) == (6, 2)
 
   def copied_layout(layout: Layout) -> None:
     assert layout.nshared == 0
@@ -501,8 +503,9 @@ def test_domain_randomisation_on_shared_scenery():
     p[3, 1] += np.array([0.0, 1.0, 0.0])
     pos.assign(p)
     assert intensity.shape == (nworld, 2) and pos.shape == (nworld, 2)
-    # The cylinder was declared per world: move it in world 3.
-    assert r.layout.nshared == 3
+    # The cylinder was declared per world (the other global shapes and the worlds' static props
+    # are shared): move it in world 3.
+    assert r.layout.nshared == 5
     cyl = r.per_world.columns("instance.pos", name)
     c = cyl.numpy()
     c[3, 0, 0] += 0.2

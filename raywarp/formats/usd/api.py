@@ -39,6 +39,8 @@ if TYPE_CHECKING:
   import warp as wp
   from pxr import Usd  # pxr on the first stage read only
 
+  from raywarp.core.pipeline.gpu_scene.binding import StaticPoses
+
 # Third-party distributions whose code decides a read's values (stage composition, image and EXR
 # decoding, array arithmetic, MaterialX MDL generation, MDL distillation and bakes): their versions
 # are part of the key.
@@ -74,7 +76,7 @@ def cache_key(
     adapter="usd",
     source=os.path.abspath(os.fspath(source)),
     options={**_json(adapter, options), "mips": mips, "mdl": mdl},
-    code=f"converter-{version.CONVERTER}",
+    code=f"converter-{version.CONVERTER}-{version.converter_digest()}",
     libraries={**rayw.installed_versions(*LIBRARIES), "mdl-sdk": mdl_sdk.version()},
   )
 
@@ -301,3 +303,13 @@ def bake(  # noqa: PLR0913  # the source, the destination and keyword-only optio
     dest = Path(destination)
     return _rebuild(source, dest, key, mips=mips, threads=threads, mdl_cache=mdl_cache, options=options, adapter=adapter)
   return read(source, options=options, adapter=adapter, mdl_cache=mdl_cache).build(destination, mips=mips, threads=threads)
+
+
+def binding(scene: Scene, stage: StageSource | None = None) -> StaticPoses:
+  """The binding of a USD host scene: its instances' poses (`StaticPoses`, what `upload(scene)`
+  binds by default); `stage` (the Adapter protocol's source) is not read: nothing moves a stage."""
+  from raywarp.core.pipeline.gpu_scene.binding import StaticPoses  # noqa: PLC0415
+  from raywarp.core.pipeline.upload import meshes as mesh_upload  # noqa: PLC0415
+
+  del stage  # a static source: the poses are the scene's
+  return StaticPoses(mesh_upload.instance_poses(scene))

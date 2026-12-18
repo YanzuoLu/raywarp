@@ -11,64 +11,48 @@ headlight), plus its own emission.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Final, Literal, cast, overload
+from typing import Final
 
 import warp as wp
 
-from raywarp.core.kernels import ambient
+from raywarp.core.kernels import ambient, reflections
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.rays import GeometryFields
 from raywarp.core.kernels.abi.structs import EnvironmentArrays, Params
-from raywarp.core.kernels.abi.tables import emission_radiance, exposure_at
+from raywarp.core.kernels.abi.tables import exposure_at
 from raywarp.core.kernels.ambient import horizon_fade
-from raywarp.core.kernels.first_hit import emission_term
-from raywarp.core.kernels.generic import concrete, device_generic, specialize
-from raywarp.core.kernels.lighting import DirectLighting
+from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.environment import envmap
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials import material
 from raywarp.core.shade.materials.material import Lobes, MaterialTables, Surface
-
-if TYPE_CHECKING:
-  from raywarp.core.kernels.reflections import Glossy
+from raywarp.core.shade.reflections import fade as refl_fade
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 # Floor of the environment background's mip level argument (log2 of a texel count).
 _MIN_TEXELS: Final = 1.0e-8
 
-# (Argument lists: the factories' docstrings; ruff format would put one argument type per line.)
-# fmt: off
-# shade_surface(geo, lit, env, p, worldid, mats, surface, point, normal, view, footprint, spread,
-# headlight_dir, seed, stream) -> R (`make_shade_surface`).
-type _SurfaceFunc[R] = Callable[[GeometryFields, Lights, EnvironmentArrays, Params, int, MaterialTables, Surface, wp.vec3,
-  wp.vec3, wp.vec3, float, float, wp.vec3, int, int], R]
-# fmt: on
-# -> outgoing radiance (`make_shade_surface`, `shade_unlit`).
-type ShadeSurface = _SurfaceFunc[wp.vec3]
-# Split -> (radiance, direct, indirect, emission).
-type ShadeSurfaceSplit = _SurfaceFunc[tuple[wp.vec3, wp.vec3, wp.vec3, wp.vec3]]
-
 
 @wp.func(inline=True)
 def env_lod(
   # Model:
-  p: Params,
+  radiance: wp.Texture2D,
   # In:
   spread: float,
 ) -> float:
-  """Mip level of an environment radiance map whose texels match a ray cone of angular `spread`."""
-  return wp.log2(wp.max(spread * p.inv_texel_angle, wp.static(_MIN_TEXELS)))
+  """Mip level of environment radiance map `radiance` whose texels match a ray cone of angular
+  `spread` (uses this map's width rather than the max width across a per-world bank)."""
+  return wp.log2(wp.max(spread * float(radiance.width) * wp.static(1.0 / (2.0 * wp.pi)), wp.static(_MIN_TEXELS)))
 
 
 @wp.func
 def env_radiance(
   # Model:
   env: EnvironmentArrays,
-  p: Params,
+  _p: Params,
   # In:
   worldid: int,
   direction: wp.vec3,
@@ -77,34 +61,47 @@ def env_radiance(
   """Environment radiance seen along `direction` by a ray cone of angular `spread` (the mip
   level whose texels match the cone): the background of camera and probe rays."""
   e, yaw, scale = kernel_structs.env_lookup(env, worldid)
-  return envmap.sample_radiance(env.env_radiance[e], direction, yaw, env_lod(p, spread)) * scale
+  rad = env.env_radiance[e]
+  return envmap.sample_radiance(rad, direction, yaw, env_lod(rad, spread)) * scale
+
+
+@wp.func(inline=True)
+def _wrapped_diffuse_albedo(lobes: Lobes, nov: float) -> wp.vec3:
+  """Effective diffuse albedo modulated by cloth wrap tint when `lobes.wrap > 0`."""
+  if lobes.wrap <= 0.0:
+    return lobes.diffuse_color
+  tint = lobes.wrap_tint + wp.vec3(nov)
+  tint = wp.vec3(wp.clamp(tint[0], 0.0, 1.0), wp.clamp(tint[1], 0.0, 1.0), wp.clamp(tint[2], 0.0, 1.0))
+  return wp.cw_mul(lobes.diffuse_color, tint)
 
 
 @specialize
-def make_indirect(f: Features, glossy: Glossy | None):
-  """indirect(...) -> the ambient radiance of a hit: the base lobes' diffuse + specular ambient, the
-  specular's environment term mixed with the traced glossy reflection (`glossy`; misses see the
-  unoccluded environment), under the coat and fuzz layers (`kernels/ambient.py`)."""
-  traced = glossy is not None
-  # Only the `traced` specialization calls this; Warp removes the other branch.
-  trace_glossy = cast("Glossy", glossy)
+def make_deferred_indirect(f: Features, *, traced: bool):  # noqa: C901, PLR0915 (deferred indirect + reflection setup)
+  """Trace-free indirect shading plus deferred reflection ray setup (for trace-last and wavefront).
+
+  Returns deferred_indirect(env, p, worldid, lobes, surface, point, normal, view, nov, spread,
+  seed, stream) ->
+  (indirect_env, base_w, base_dir, base_spread, base_unoccluded, base_weight,
+   coat_w, coat_dir, coat_normal, coat_spread, coat_unoccluded, coat_weight,
+   diff_irrad, diff_albedo).
+  """
   diffuse_ambient = ambient.make_diffuse_ambient(f)
   lobe_ambient = ambient.make_lobe_ambient(f)
   base_ambient = ambient.make_base_ambient(f)
-  layered_ambient = ambient.make_layered_ambient(f)
+  deferred_layered = ambient.make_deferred_layered_ambient(f)
+  prepare_dominant = reflections.make_prepare_dominant_ray(anisotropy=f.specular_anisotropy, bound=f.bound)
   layered = f.clearcoat or f.fuzz
+  layered_coat = f.coat_layer or f.coat_normal
+  clearcoat = f.clearcoat
   anisotropy = f.specular_anisotropy
+  wrapped = f.fuzz
   horizon = f.horizon_fade
-  gate = toggles.bound_on(f.bound)  # the coat and layers class bits, the horizon fade (`Lobes.bits`)
-  field = toggles.bound_on(f.bound, high=True)  # the layered lobes' field bits (`toggles.LAYER_*`)
+  gate = toggles.bound_on(f.bound)
+  field = toggles.bound_on(f.bound, high=True)
 
   @wp.func
-  @device_generic
-  def indirect[G: GeometryFields, M: MaterialTables](
+  def deferred_indirect(  # noqa: C901  # deferred indirect + smooth reflection fade setup
     # Model:
-    geo: G,
-    mats: M,
-    lit: Lights,
     env: EnvironmentArrays,
     p: Params,
     # In:
@@ -115,60 +112,131 @@ def make_indirect(f: Features, glossy: Glossy | None):
     normal: wp.vec3,
     view: wp.vec3,
     nov: float,
-    footprint: float,
     spread: float,
-    headlight_dir: wp.vec3,
     seed: int,
     stream: int,
-  ) -> wp.vec3:
-    """Image-based / ambient radiance towards `view` (stream + 1: the glossy reflection ray)."""
-    ao = surface.occlusion
-    fill, irradiance, probes, _sky_seen = diffuse_ambient(env, worldid, point, normal, surface.outward, ao)
-    # An anisotropic lobe looks its environment up about its bent normal (an approximation of the
-    # stretched lobe, `brdf.anisotropic_bent_normal`).
+  ) -> tuple[
+    wp.vec3,
+    float,
+    wp.vec3,
+    float,
+    wp.vec3,
+    wp.vec3,
+    float,
+    wp.vec3,
+    wp.vec3,
+    float,
+    wp.vec3,
+    wp.vec3,
+    wp.vec3,
+    wp.vec3,
+  ]:
+    """Non-traced ambient radiance, deferred base/coat reflection rays, and SVGF diffuse terms."""
+    ao_micro = surface.occlusion
+    mbao = (p.lighting_flags & wp.static(kernel_structs.FLAG_MULTI_BOUNCE_AO)) != 0 and ao_micro < 0.9999
+    ao_in = wp.where(mbao, 1.0, ao_micro)
+    fill, irradiance, probes, _sky_seen = diffuse_ambient(
+      env, worldid, point, surface.ambient_normal, surface.outward, ao_in
+    )
+    if mbao:
+      irradiance = wp.cw_mul(irradiance, ambient.multi_bounce_ao(ao_micro, lobes.diffuse_color))
     spec_normal = normal
     if wp.static(anisotropy):
       if gate(lobes.bits, wp.static(toggles.CLASS_LAYERS)) and field(lobes.bits2, wp.static(toggles.LAYER_ANISOTROPY)):
         spec_normal = material.bent_normal(lobes, normal, view)
     specular, unoccluded = lobe_ambient(
-      env, worldid, spec_normal, view, nov, lobes.alpha, lobes.perceptual_roughness, fill, probes, ao, spread
+      env,
+      worldid,
+      point,
+      spec_normal,
+      surface.outward,
+      view,
+      nov,
+      lobes.alpha,
+      lobes.perceptual_roughness,
+      fill,
+      probes,
+      ao_micro,
+      spread,
     )
+    base_w = float(0.0)
+    base_dir = wp.vec3(0.0)
+    base_spread = spread
+    base_shown = float(0.0)
     if wp.static(traced):
-      # The traced reflection in place of the environment's share w of the specular radiance
-      # (same split-sum weight; occluded by the material's AO only: the ray sees the scene).
-      ray, w = trace_glossy(
-        geo,
-        mats,
-        lit,
-        env,
-        p,
-        worldid,
-        lobes,
-        surface.outward,
-        surface.origin,
-        normal,
-        view,
-        nov,
-        footprint,
-        spread,
-        unoccluded,
-        headlight_dir,
-        seed,
-        stream + 1,
-      )
-      if w > 0.0:
-        shown = ambient.specular_occlusion(nov, ao, lobes.alpha) * w
-        specular = specular * (1.0 - w) + ray * shown
+      base_w, base_dir, base_spread = prepare_dominant(p, lobes, surface.outward, normal, view, spread, seed, stream)
+      if base_w > 0.0:
+        base_w = refl_fade.smooth_reflection_weight(
+          base_w,
+          lobes.perceptual_roughness,
+          p.reflection_max_roughness,
+          p.reflection_fade_roughness,
+          wp.dot(base_dir, surface.outward),
+        )
+      if base_w > 0.0:
+        base_shown = ambient.specular_occlusion(nov, ao_micro, lobes.alpha) * base_w
+        specular = specular * (1.0 - base_w)
+    h_base = float(1.0)
     if wp.static(horizon):
       if gate(lobes.bits, wp.static(toggles.SCENE_HORIZON_FADE)):
-        specular = specular * horizon_fade(view, normal, surface.outward)
-    radiance = base_ambient(lobes, nov, irradiance, specular)
+        h_base = horizon_fade(view, normal, surface.outward)
+        specular = specular * h_base
+    diff_albedo = _wrapped_diffuse_albedo(lobes, nov) if wp.static(wrapped) else lobes.diffuse_color
+    base = base_ambient(lobes, nov, irradiance, specular)
+    if lobes.thin_walled and lobes.subsurface_weight > 0.0:
+      _bfill, back_irr, _bprobes, _bsky = diffuse_ambient(
+        env, worldid, point, -surface.ambient_normal, -surface.outward, ao_micro
+      )
+      base_diff = wp.where(wp.length_sq(lobes.thin_walled_diffuse) > 0.0, lobes.thin_walled_diffuse, lobes.diffuse_color)
+      trans_tint = wp.cw_mul(base_diff, lobes.subsurface_color) * wp.clamp(lobes.subsurface_weight, 0.0, 1.0)
+      base = base + wp.cw_mul(back_irr, trans_tint)
+    base_spec_gain = wp.cw_mul(lobes.spec_albedo, lobes.energy_comp) * (base_shown * h_base)
+
+    coat_w = float(0.0)
+    coat_dir = wp.vec3(0.0)
+    coat_normal = normal
+    coat_spread = spread
+    coat_unoccluded = wp.vec3(0.0)
+    coat_weight = wp.vec3(0.0)
+    radiance = base
+    base_weight = base_spec_gain
     if wp.static(layered):
       if gate(lobes.bits, wp.static(toggles.CLASS_COAT | toggles.CLASS_LAYERS)):
-        radiance = layered_ambient(env, worldid, lobes, surface, normal, view, nov, fill, probes, spread, radiance)
-    return radiance
+        if wp.static(traced and clearcoat):
+          if gate(lobes.bits, wp.static(toggles.CLASS_COAT)) and lobes.coat > 0.0:
+            if wp.static(layered_coat):
+              if gate(lobes.bits, wp.static(toggles.CLASS_LAYERS)):
+                coat_normal = lobes.coat_normal
+            coat_w, coat_dir, coat_spread = reflections.prepare_coat_ray(p, lobes, surface.outward, coat_normal, view, spread)
+            if coat_w > 0.0:
+              coat_w = refl_fade.smooth_reflection_weight(
+                coat_w,
+                lobes.coat_roughness,
+                p.reflection_max_roughness,
+                p.reflection_fade_roughness,
+                wp.dot(coat_dir, surface.outward),
+              )
+        radiance, base_weight, coat_unoccluded, coat_weight = deferred_layered(
+          env, worldid, lobes, surface, point, normal, view, nov, fill, probes, spread, base, base_spec_gain, coat_w
+        )
+    return (
+      radiance,
+      base_w,
+      base_dir,
+      base_spread,
+      unoccluded,
+      base_weight,
+      coat_w,
+      coat_dir,
+      coat_normal,
+      coat_spread,
+      coat_unoccluded,
+      coat_weight,
+      irradiance,
+      diff_albedo,
+    )
 
-  return indirect
+  return deferred_indirect
 
 
 @wp.func
@@ -217,111 +285,3 @@ def shade_unlit[G: GeometryFields, M: MaterialTables](
     return (surface.base_color + surface.emissive) / exposure
   return surface.base_color / exposure + surface.emissive
 
-
-@overload
-def make_shade_surface(
-  f: Features, lighting: DirectLighting, glossy: Glossy | None, *, split: Literal[False] = False
-) -> ShadeSurface: ...
-
-
-@overload
-def make_shade_surface(
-  f: Features, lighting: DirectLighting, glossy: Glossy | None, *, split: Literal[True]
-) -> ShadeSurfaceSplit: ...
-
-
-@overload
-def make_shade_surface(
-  f: Features, lighting: DirectLighting, glossy: Glossy | None, *, split: bool
-) -> ShadeSurface | ShadeSurfaceSplit: ...
-
-
-@specialize
-def make_shade_surface(
-  f: Features, lighting: DirectLighting, glossy: Glossy | None, *, split: bool = False
-) -> ShadeSurface | ShadeSurfaceSplit:
-  """shade_surface(geo, lit, env, p, worldid, mats, surface, point, normal, view, footprint,
-  spread, headlight_dir, seed, stream) -> outgoing radiance (before exposure).
-
-  `glossy`: the traced glossy reflection (`reflections.make_glossy`) in place of the environment's
-  specular radiance, or None (no reflection ray). `split` (`ShadeSurfaceSplit`): also the lights'
-  part, the rest but the emission and the emission (under the coat)."""
-  shading_lobes = material.lobes_of(f)
-  indirect = make_indirect(f, glossy)
-  direct_lights = lighting.direct_lights
-  headlight = f.headlight
-  relative_emission = material.make_relative_emission(f)
-  on = toggles.on(f)
-  gate = toggles.bound_on(f.bound)  # the layers class bit (`Lobes.bits`)
-
-  @wp.func
-  @concrete(**{"return": tuple[wp.vec3, wp.vec3, wp.vec3, wp.vec3] if split else wp.vec3})
-  @device_generic
-  def shade_surface[G: GeometryFields, M: MaterialTables](
-    # Model:
-    geo: G,
-    lit: Lights,
-    env: EnvironmentArrays,
-    p: Params,
-    # In:
-    worldid: int,
-    mats: M,
-    surface: Surface,
-    point: wp.vec3,
-    normal: wp.vec3,
-    view: wp.vec3,
-    footprint: float,
-    spread: float,
-    headlight_dir: wp.vec3,
-    seed: int,
-    stream: int,
-  ) -> wp.vec3 | tuple[wp.vec3, wp.vec3, wp.vec3, wp.vec3]:
-    """Outgoing radiance towards `view` (before exposure); `footprint` / `spread`: the ray cone at
-    the point (for the glossy reflection ray)."""
-    nov = wp.max(wp.dot(normal, view), 1.0e-4)
-    lobes = shading_lobes(env.dfg_lut, surface, nov)
-    radiance = indirect(
-      geo,
-      mats,
-      lit,
-      env,
-      p,
-      worldid,
-      lobes,
-      surface,
-      point,
-      normal,
-      view,
-      nov,
-      footprint,
-      spread,
-      headlight_dir,
-      seed,
-      stream,
-    )
-    if wp.static(split):
-      indirect_part = radiance  # the light loop adds to it: the split's indirect part
-    exposure = exposure_at(env.exposure, worldid)
-    # The headlight: one more entry of the light loop (display-relative: its illuminance follows
-    # the world's exposure); zero: off.
-    head = wp.vec3(0.0)
-    if wp.static(headlight):
-      if on(geo.rt.flags, wp.static(toggles.HEADLIGHT)):
-        head = p.headlight_color * (p.headlight_intensity / exposure)
-    radiance = direct_lights(
-      geo, lit, worldid, lobes, point, normal, surface.origin, view, nov, seed, stream, headlight_dir, head, radiance
-    )
-
-    if wp.static(f.coat_layer):
-      if gate(lobes.bits, wp.static(toggles.CLASS_LAYERS)):
-        surface.emissive = coat_emission(lobes, surface.emissive)
-    relative = relative_emission(p.relative_emission, surface)
-    if wp.static(split):
-      emitted = emission_term(surface, exposure, relative)  # under the coat (`coat_emission`)
-      return radiance + emitted, radiance - indirect_part, indirect_part, emitted  # pyrefly: ignore[unbound-name]
-    else:
-      return radiance + emission_radiance(surface.emissive, exposure, relative)
-
-  # `concrete` gives Warp this exact return type; the host checker cannot narrow a
-  # callable's union return from the factory's compile-time flag.
-  return cast(ShadeSurfaceSplit, shade_surface) if split else cast(ShadeSurface, shade_surface)

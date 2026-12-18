@@ -121,6 +121,16 @@ def test_latlong_formats_read_the_file_as_it_is(tmp_path, fmt):
   [("cubeMapVerticalCross", (64, 64)), ("angular", (32, 64)), ("mirroredBall", (64, 32)), ("fisheye", (32, 64))],
   ids=["cross-not-3x4", "angular-not-square", "ball-not-square", "unknown-token"],
 )
-def test_a_dome_image_that_cannot_hold_its_format_raises(tmp_path, fmt, shape):
+def test_a_dome_image_that_cannot_hold_its_format_is_reported_non_fatal(tmp_path, fmt, shape):
+  """A DomeLight with an invalid `texture:format` or incompatible image shape drops its texture
+  and records it in `LoadReport` instead of aborting the stage load (`to_latlong` itself still
+  raises ValueError)."""
+  from raywarp.formats.usd.stage import dome_formats
+
+  image = np.full((*shape, 3), 0.5, np.float32)
   with pytest.raises(ValueError, match=f"/Dome: texture:format '{fmt}'"):
-    _dome_map(tmp_path, fmt, np.full((*shape, 3), 0.5))
+    dome_formats.to_latlong(np.ones((*shape, 4), np.float32), fmt, where="DomeLight /Dome")
+  s, texels = _dome_map(tmp_path, fmt, image)
+  assert s.nenv == 1 and texels is None
+  assert s.report.dropped["DomeLight.texture:format.invalid"] == 1
+  assert f"/Dome: texture:format '{fmt}'" in s.report.examples["DomeLight.texture:format.invalid"]

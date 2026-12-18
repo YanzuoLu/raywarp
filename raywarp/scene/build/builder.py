@@ -13,6 +13,7 @@ memory, or in the `.rayw` file).
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import os
 from collections.abc import Callable, Sequence
 from typing import Unpack, final
@@ -29,7 +30,7 @@ from raywarp.scene.images import decode as imaging
 from raywarp.scene.images.colorspace import ColorSpace, code, texel_transfer, texture_space
 from raywarp.scene.images.mips import Transfer
 from raywarp.scene.lighting import checks as light_checks
-from raywarp.scene.model import checks, lights, rayw
+from raywarp.scene.model import checks, geometry, lights, rayw
 from raywarp.scene.model.lights import Cameras, Environments, Lights
 from raywarp.scene.model.material import Displacement, Material, OpenPbrExtras
 from raywarp.scene.model.report import LoadReport
@@ -137,13 +138,19 @@ class SceneBuilder:
   # Images, textures, materials ----------------------------------------------------------------
 
   def add_image(
-    self, source: str | os.PathLike[str] | Array, *, max_size: int | None = None, transfer: Transfer = "srgb"
+    self,
+    source: str | os.PathLike[str] | Array | imaging.UdimSet,
+    *,
+    max_size: int | None = None,
+    transfer: Transfer = "srgb",
   ) -> ImageId:
-    """Registers an image (decoded at `build`); returns its id, NO_IMAGE if the file is unusable.
+    """Registers an image (decoded at `build`); returns its id, NO_IMAGE if the file (a UDIM
+    set: any tile) is unusable.
 
     Keyed by its 8-bit `transfer` too ("linear", "srgb" or a pure gamma's exponent): mips filter
     in linear space. An array is (h, w) or (h, w, 1-4) uint8 or floating point (finite), at
-    least 1 x 1.
+    least 1 x 1. A UDIM set (`images.decode.UdimSet`) is one atlas of its tiles, `max_size`
+    capping the whole atlas.
 
     Raises:
       ValueError: for a `max_size` below 1 or an array of another shape, dtype or a NaN / inf.
@@ -162,13 +169,14 @@ class SceneBuilder:
 
   def add_texture(
     self,
-    image: str | os.PathLike[str] | Array | ImageId,
+    image: str | os.PathLike[str] | Array | imaging.UdimSet | ImageId,
     *,
     colorspace: ColorSpace | str = ColorSpace.SRGB_REC709,
     wrap: tuple[int | str, int | str] = (Wrap.REPEAT, Wrap.REPEAT),
     max_size: int | None = None,
   ) -> TextureId:
-    """A sampler over an image (a path, an array or an `add_image` id); NO_TEXTURE if unusable.
+    """A sampler over an image (a path, an array, a UDIM set or an `add_image` id); NO_TEXTURE if
+    unusable.
 
     Raises:
       ValueError: for an unknown color space or wrap mode, a wrap that is not an (s, t) pair, an
@@ -201,8 +209,8 @@ class SceneBuilder:
     if material.displacement is not None:
       checks.material(material, len(self._textures))
       amount = material.displacement.amount
-      if isinstance(amount, TextureRef) and amount.scale[0] == 0.0:
-        amount = amount.bias[0]
+      if isinstance(amount, TextureRef) and amount.scale[amount.channel] == 0.0:
+        amount = amount.bias[amount.channel]
       material = dataclasses.replace(material, displacement=None if amount == 0.0 else Displacement(amount=amount))
     if material.extras == OpenPbrExtras():  # no extras: one table row less, dedup with `extras=None`
       material = dataclasses.replace(material, extras=None)
@@ -313,7 +321,7 @@ class SceneBuilder:
     transforms = checks.finite_array("xforms", xforms, where)
     if transforms.ndim != 3 or transforms.shape[1:] not in ((3, 4), (4, 4)):
       raise ValueError(f"{where}: xforms must have shape (N, 3, 4) or (N, 4, 4), got {transforms.shape}")
-    if transforms.shape[1] == 4 and not np.all(transforms[:, 3, :] == (0.0, 0.0, 0.0, 1.0)):
+    if transforms.shape[1] == 4 and not np.allclose(transforms[:, 3, :], (0.0, 0.0, 0.0, 1.0), atol=1e-5, rtol=0.0):
       raise ValueError(f"{where}: xforms must have affine last rows (0, 0, 0, 1)")
     with np.errstate(over="ignore"):
       stored = transforms[:, :3, :].astype(np.float32)
@@ -378,6 +386,33 @@ class SceneBuilder:
     """The (N, 3, 4) transforms of the instances added so far (float32, as stored)."""
     return self._instances.xforms()
 
+  def instance_paths(self) -> list[str]:
+    """Source prim paths of all instances added so far ("" for unnamed)."""
+    table = self._instances.table()
+    paths = table.paths.tolist()
+    return [paths[int(i)] if int(i) >= 0 else "" for i in table.prim]
+
+  def set_light_linking(
+    self,
+    *,
+    light_link: Sequence[int] | None = None,
+    shadow_link: Sequence[int] | None = None,
+    inst_light_link: Sequence[int] | None = None,
+    inst_shadow_link: Sequence[int] | None = None,
+  ) -> None:
+    """Sets 64-bit lightLink / shadowLink bitmasks on lights and instances (stored in `meta`)."""
+    data: dict[str, Json] = {}
+    if light_link is not None:
+      data["light_link"] = [v & 0xFFFFFFFFFFFFFFFF for v in light_link]
+    if shadow_link is not None:
+      data["shadow_link"] = [v & 0xFFFFFFFFFFFFFFFF for v in shadow_link]
+    if inst_light_link is not None:
+      data["inst_light_link"] = [v & 0xFFFFFFFFFFFFFFFF for v in inst_light_link]
+    if inst_shadow_link is not None:
+      data["inst_shadow_link"] = [v & 0xFFFFFFFFFFFFFFFF for v in inst_shadow_link]
+    if data:
+      self.meta["light_linking"] = data
+
   def _scene(self, images: Images, probed: Sequence[blob.Probed]) -> Scene:
     """The scene of every table (`images`: the image rows; its texel blob comes later)."""
     tex = np.asarray(self._textures, dtype=np.int64).reshape(-1, 4)
@@ -408,7 +443,40 @@ class SceneBuilder:
       meta=self.meta,
     )
 
-  def build(self, path: str | os.PathLike[str] | None = None, *, mips: bool = False, threads: int | None = None) -> Scene:
+  def _prepare_rayw_meshes(self, scene: Scene) -> Scene:
+    """Runs Morton mesh reordering once and precomputes exact per-mesh bound radii and raw array
+    digests into `self.meta` so warm `.rayw` uploads skip copying, sorting and rehashing."""
+    with self.report.timer("build.morton_reorder"):
+      reordered, n_morton = geometry.morton_reorder_table(scene.meshes)
+    if n_morton:
+      scene = dataclasses.replace(scene, meshes=reordered)
+      self.report.count("build.meshes_morton_reordered", n_morton)
+    self.meta["morton_reordered"] = True
+    hm = scene.meshes
+    if len(hm):
+      pts_all = hm.points
+      radii = [_mesh_radius(pts_all[int(hm.vert_adr[i]) : int(hm.vert_adr[i]) + int(hm.vert_num[i])]) for i in range(len(hm))]
+      self.meta["mesh_radii"] = radii
+      self.meta["mesh_digests"] = {
+        "points": _array_digest(np.ascontiguousarray(hm.points, np.float32).reshape(-1, 3)),
+        "tris": _array_digest(np.ascontiguousarray(hm.tris, np.int32).reshape(-1, 3)),
+      }
+    return scene
+
+  def _unfoldable_images(self) -> set[int]:
+    """Image ids whose dimensions must stay intact (Wrap.BLACK border or environment maps)."""
+    border = {int(img_id) for img_id, _cs, ws, wt in self._textures if ws == Wrap.BLACK or wt == Wrap.BLACK}
+    envs = {int(self._textures[e.texture][0]) for e in self._envs if e.texture >= 0}
+    return border | envs
+
+  def build(
+    self,
+    path: str | os.PathLike[str] | None = None,
+    *,
+    mips: bool = False,
+    threads: int | None = None,
+    compress: bool | rayw.Compression = False,
+  ) -> Scene:
     """Assembles the scene and decodes its images.
 
     Args:
@@ -416,34 +484,54 @@ class SceneBuilder:
         into the file) and return it memory-mapped from there.
       mips: store full mip chains (box filter; sRGB filtered in linear space).
       threads: image decode threads, at least 1 (None: the CPU count, at most 32).
+      compress: False (default, zero-copy mmap) or True / "auto" / "lz4" / "zlib" for
+        block-compressed `.rayw` output when `path` is given.
 
     Raises:
       ValueError: for `threads` below 1.
     """
     blob.worker_count(threads)  # validated before any work
     report = self.report
-    # Images: the reads ahead (probed, some decoded), then the blob layout.
-    layout, images, probed = self._images.layout(mips=mips)
+    fold_constant = path is not None
+    unfoldable = self._unfoldable_images() if fold_constant else set()
+    fold_flags = [i not in unfoldable for i in range(len(self._images))] if fold_constant else None
+    # Images: the reads ahead (probed, some decoded), then the blob layout (pre-decode deduped).
+    layout, images, probed, canonical = self._images.layout(mips=mips, fold_constant=fold_flags)
     with report.timer("build.tables"):
       scene = self._scene(images, probed)
     self.meta["mips"] = mips
+    if fold_constant:
+      scene = self._prepare_rayw_meshes(scene)
 
     digests = scene.images.digest
+    actual_sizes = [0] * len(scene.images) if fold_constant else None
+    folded_orig: list[tuple[int, int] | None] = [None] * len(scene.images) if fold_constant else []
 
     def decode(sink: blob.Sink) -> None:
-      """Decodes every image into `sink`, recording its content digest (`Images.digest`)."""
+      """Decodes every canonical image into `sink`, recording its content digest (`Images.digest`),
+      and propagates digests/dimensions to pre-decode byte-hash duplicates."""
 
       def digested(i: int, levels: list[Texels]) -> None:
         """Records image `i`'s content digest, then hands its levels to `sink`."""
         digests[i] = texel_digest(levels)
+        if actual_sizes is not None:
+          actual_sizes[i] = sum(lv.nbytes for lv in levels)
+        if fold_flags is not None and fold_flags[i] and len(levels) == 1 and levels[0].shape[:2] == (1, 1):
+          ow, oh = int(scene.images.width[i]), int(scene.images.height[i])
+          if ow > 1 or oh > 1:
+            folded_orig[i] = (ow, oh)
+            scene.images.width[i] = 1
+            scene.images.height[i] = 1
+            scene.images.levels[i] = 1
         sink(i, levels)
 
-      self._images.decode(layout, probed, digested, threads=threads)
+      self._images.decode(layout, probed, digested, threads=threads, fold_constant=fold_flags, canonical=canonical)
+      _propagate_duplicates(scene.images, canonical, digests, actual_sizes, folded_orig)
 
     def compact(move: Callable[[int, int, int], None]) -> int:
       """Stores each image content once (`blob.compaction`: `move(source, destination, bytes)`
       in blob order, the offsets rewritten); the compacted blob's size."""
-      plan = blob.compaction(layout, digests)
+      plan = blob.compaction(layout, digests, sizes=actual_sizes)
       for source, destination, nbytes in plan.moves:
         move(source, destination, nbytes)
       scene.images.offset[:] = plan.offsets
@@ -452,31 +540,109 @@ class SceneBuilder:
       return plan.total
 
     if path is None:
-      data = np.zeros(layout.total, np.uint8)  # the alignment padding stays 0 (deterministic files)
+      return _build_in_memory(scene, layout, digests, decode, compact)
 
-      def copy(offset: int, level: Texels) -> None:
-        """Copies a decoded level into the in-memory blob."""
-        data[offset : offset + level.nbytes] = level.reshape(-1).view(np.uint8)
-
-      def move(source: int, destination: int, nbytes: int) -> None:
-        """Moves bytes of the in-memory blob down."""
-        data[destination : destination + nbytes] = data[source : source + nbytes]
-
-      decode(layout.sink(copy))
-      total = compact(move)
-      data = data if total == len(data) else data[:total].copy()
-      # Read-only, as a loaded scene's: an in-place edit would silently differ from the digests.
-      data.setflags(write=False)
-      digests.setflags(write=False)
-      scene.images.data = data
-      return scene
+    if compress is not False and compress != "none":
+      built = _build_in_memory(scene, layout, digests, decode, compact)
+      _record_folded_images(self.meta, report, built.images, unfoldable, folded_orig)
+      built.save(path, compress=compress, threads=threads)
+      return Scene.load(path)
 
     def write_blob(writer: rayw.Writer) -> None:
       """Decodes the images straight into the file's blob, then stores each content once."""
       decode(layout.sink(lambda offset, level: writer.write("images.data", level, offset)))
+      _record_folded_images(self.meta, report, scene.images, unfoldable, folded_orig)
       writer.shrink("images.data", compact(lambda s, d, n: writer.move("images.data", s, d, n)))
 
     # The blob is written while decoding: the scene holds a zero-stride placeholder of its size.
     scene.images.data = np.broadcast_to(np.zeros(1, np.uint8), (layout.total,))
     scene.save(path, {"images.data": write_blob})
     return Scene.load(path)
+
+
+def _record_folded_images(
+  meta: dict[str, Json],
+  report: LoadReport,
+  images: Images,
+  unfoldable: set[int],
+  folded_orig: list[tuple[int, int] | None],
+) -> None:
+  """Records constant-image folding metadata in `meta` and `report`."""
+  meta["constant_images_folded"] = True
+  meta["constant_images_count"] = len(images)
+  if unfoldable:
+    unfoldable_list: list[Json] = [*sorted(unfoldable)]
+    meta["constant_images_unfoldable"] = unfoldable_list
+  folded_map: dict[str, Json] = {str(i): [sz[0], sz[1]] for i, sz in enumerate(folded_orig) if sz is not None}
+  if folded_map:
+    meta["folded_image_sizes"] = folded_map
+    report.count("images.constant_folded", len(folded_map))
+
+
+def _mesh_radius(points: Array) -> float:
+  """Exact `max |p|` over a mesh's local `(V, 3)` vertices (0 for an empty slice)."""
+  if not len(points):
+    return 0.0
+  r2 = float(np.einsum("ij,ij->i", points, points).max())
+  if np.isfinite(r2):
+    return float(np.sqrt(r2))
+  p64 = points.astype(np.float64)
+  return float(np.sqrt((p64 * p64).sum(axis=1).max()))
+
+
+def _propagate_duplicates(
+  images: Images,
+  canonical: Sequence[int],
+  digests: np.ndarray[[int, int], np.dtype[np.uint8]],
+  actual_sizes: list[int] | None,
+  folded_orig: list[tuple[int, int] | None],
+) -> None:
+  """Copies decoded digests, sizes and folded dimensions from canonical entries to duplicates."""
+  for i, canon in enumerate(canonical):
+    if canon == i:
+      continue
+    digests[i] = digests[canon]
+    if actual_sizes is not None:
+      actual_sizes[i] = actual_sizes[canon]
+    if folded_orig and folded_orig[canon] is not None:
+      folded_orig[i] = folded_orig[canon]
+      images.width[i] = images.width[canon]
+      images.height[i] = images.height[canon]
+      images.levels[i] = images.levels[canon]
+
+
+def _build_in_memory(
+  scene: Scene,
+  layout: blob.BlobLayout,
+  digests: np.ndarray[[int, int], np.dtype[np.uint8]],
+  decode: Callable[[blob.Sink], None],
+  compact: Callable[[Callable[[int, int, int], None]], int],
+) -> Scene:
+  """Decodes and compacts `scene`'s images into an in-memory read-only texel blob."""
+  data = np.zeros(layout.total, np.uint8)  # the alignment padding stays 0 (deterministic files)
+
+  def copy(offset: int, level: Texels) -> None:
+    """Copies a decoded level into the in-memory blob."""
+    data[offset : offset + level.nbytes] = level.reshape(-1).view(np.uint8)
+
+  def move(source: int, destination: int, nbytes: int) -> None:
+    """Moves bytes of the in-memory blob down."""
+    data[destination : destination + nbytes] = data[source : source + nbytes]
+
+  decode(layout.sink(copy))
+  total = compact(move)
+  data = data if total == len(data) else data[:total].copy()
+  # Read-only, as a loaded scene's: an in-place edit would silently differ from the digests.
+  data.setflags(write=False)
+  digests.setflags(write=False)
+  scene.images.data = data
+  return scene
+
+
+def _array_digest(host: Array) -> str:
+  """Content digest matching `core.pipeline.platform.bake_cache.array_digest` (NumPy-only)."""
+  a = np.ascontiguousarray(host)
+  h = hashlib.blake2b(digest_size=16)
+  h.update(repr((a.dtype.str, a.shape)).encode())
+  h.update(a.data)
+  return h.hexdigest()

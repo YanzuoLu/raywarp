@@ -49,9 +49,10 @@ rgb=obs)` writes them straight into the caller's observation tensor (`depth=` li
 from __future__ import annotations
 
 import dataclasses
+import math
 import operator
 from collections.abc import Callable, Sequence
-from typing import Final, final
+from typing import Final, cast, final
 
 import mujoco
 import mujoco_warp as mjw
@@ -177,8 +178,20 @@ def _active(mjm: mujoco.MjModel, cam_active: Sequence[bool] | Sequence[str] | Se
   return ids
 
 
+def _is_res_pair(value: object) -> bool:
+  """Whether `value` is a single `(width, height)` integer pair rather than a sequence of pairs."""
+  return (
+    isinstance(value, tuple)
+    and len(value) == 2
+    and isinstance(value[0], int | np.integer)
+    and not isinstance(value[0], bool | np.bool_)
+    and isinstance(value[1], int | np.integer)
+    and not isinstance(value[1], bool | np.bool_)
+  )
+
+
 def _resolutions(
-  mjm: mujoco.MjModel, cams: list[int], cam_res: list[tuple[int, int]] | tuple[int, int] | None
+  mjm: mujoco.MjModel, cams: list[int], cam_res: Sequence[tuple[int, int]] | tuple[int, int] | None
 ) -> list[tuple[int, int]]:
   """(width, height) per rendered camera, as MuJoCo Warp reads `cam_res` (None: `cam_resolution`).
 
@@ -187,12 +200,16 @@ def _resolutions(
   """
   if cam_res is None:
     return [(int(mjm.cam_resolution[c][0]), int(mjm.cam_resolution[c][1])) for c in cams]
-  res = [tuple(cam_res)] * len(cams) if isinstance(cam_res, tuple) else [tuple(r) for r in cam_res]
+  if _is_res_pair(cam_res):
+    w, h = cast("tuple[int, int]", cam_res)
+    res: list[tuple[int, int]] = [(w, h)] * len(cams)
+  else:
+    res = [(w, h) for w, h in cast("Sequence[tuple[int, int]]", cam_res)]
   if len(res) == 1 and len(cams) > 1:
     res = res * len(cams)
   if len(res) != len(cams):
     raise ValueError(f"Camera resolutions count ({len(res)}) does not match active camera count ({len(cams)}).")
-  return [(w, h) for w, h in res]
+  return res
 
 
 def _check_unsupported(
@@ -239,7 +256,7 @@ def _requested_outputs(
 def create_render_context(  # noqa: PLR0913, PLR0917  # MuJoCo Warp's first 7 parameters, in its order
   mjm: mujoco.MjModel,
   nworld: int = 1,
-  cam_res: list[tuple[int, int]] | tuple[int, int] | None = None,
+  cam_res: Sequence[tuple[int, int]] | tuple[int, int] | None = None,
   render_rgb: Flags = None,
   render_depth: Flags = None,
   render_seg: Flags = None,
@@ -463,12 +480,30 @@ def get_rgb(rc: RenderContext, camera_index: int, rgb_out: wp.array[wp.vec3, [in
 
 def get_depth(rc: RenderContext, camera_index: int, depth_scale: float, depth_out: wp.array[float, [int, int, int]]) -> None:
   """MuJoCo Warp's `get_depth`: camera `camera_index`'s depth / `depth_scale`, clamped to [0, 1]."""
+  scale = float(depth_scale)
+  if not (scale > 0.0 and math.isfinite(scale)):
+    raise ValueError(f"get_depth: depth_scale must be finite and > 0, got {depth_scale!r}")
   # float32: `create_render_context` requests the default DepthOutput.
   view = _rendered(_outputs(rc, camera_index).depth, "depth", depth_out)
-  wp.launch(_depth_kernel, dim=depth_out.shape, inputs=[view, float(depth_scale)], outputs=[depth_out], device=view.device)
+  wp.launch(_depth_kernel, dim=depth_out.shape, inputs=[view, scale], outputs=[depth_out], device=view.device)
 
 
 def get_segmentation(rc: RenderContext, camera_index: int, seg_out: wp.array[wp.vec2i, [int, int, int]]) -> None:
   """MuJoCo Warp's `get_segmentation`: (object id, mjtObj type) per pixel, (-1, -1) on a miss."""
   view = _rendered(_outputs(rc, camera_index).seg, "seg", seg_out)
   wp.launch(_seg_kernel, dim=seg_out.shape, inputs=[view, rc.mjm.ngeom], outputs=[seg_out], device=view.device)
+
+
+def reset_history(
+  rc: RenderContext,
+  worlds: wp.array[bool, [int]]
+  | wp.array[wp.int32, [int]]
+  | wp.array[wp.int64, [int]]
+  | np.ndarray
+  | Sequence[int]
+  | None = None,
+) -> None:
+  """Resets temporal state (motion, TAA, SVGF, RTAO, auto-exposure, sensor noise, GI relight) for
+  the selected worlds (`None`: all worlds; no-op before the first `render`)."""
+  if rc.renderer is not None:
+    rc.renderer.reset_worlds(worlds)

@@ -122,12 +122,12 @@ def test_settings_flat_and_diff_round_trip() -> None:
 def test_fields_table_metadata() -> None:
   table = {f.name: f for f in rw.RenderSettings.fields_table()}
   assert len(table) == len(rw.RenderSettings().flat())
-  assert table["aa.spp"].runtime is False and table["aa.spp"].rebuild is None and table["aa.spp"].default == 1
+  assert table["aa.spp"].runtime is True and table["aa.spp"].rebuild is None and table["aa.spp"].default == 1
   assert table["performance.rebuild_every"].runtime and table["performance.rebuild_every"].rebuild is None
   assert table["gi.spacing"].runtime and table["gi.spacing"].rebuild == "gi"
   assert not table["gi.enabled"].runtime and table["gi.enabled"].rebuild == "gi"
   assert table["lighting.light_grid_cell"].runtime and table["lighting.light_grid_cell"].rebuild == "light_grid"
-  assert not table["aa.spp"].runtime and table["exposure.ev100"].runtime
+  assert not table["shadows.enabled"].runtime and table["exposure.ev100"].runtime
 
 
 # B65: the field defaults before they became `balanced` (now the default), and each named

@@ -1,78 +1,131 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 924 304" role="img">
-  <title>From settings to a compiled kernel: resolve_features and canonical give Features (compile time, the kernel cache key) and Params (runtime values)</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 392" width="1000" height="392" role="img" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>From Presets and RenderSettings to Runtime FeatureMask and Zero-Recompile Kernel Dispatch</title>
   <style>
-    text { font-family: Inter, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; fill: #1f2937; }
-    .t { font-size: 14px; font-weight: 600; fill: #111827; }
-    .d { fill: #374151; }
-    .c { fill: #7d8590; }
-    .ct { fill: #7d8590; font-weight: 600; }
-    .m { text-anchor: middle; }
-    .e { text-anchor: end; }
-    rect, .k { stroke-width: 1.5; }
-    .b { fill: #dbeafe; stroke: #2563eb; }
-    .g { fill: #dcfce7; stroke: #16a34a; }
-    .a { fill: #fef3c7; stroke: #d97706; }
-    .v { fill: #ede9fe; stroke: #7c3aed; }
-    .r { fill: #ffe4e6; stroke: #e11d48; }
-    .n { fill: #f1f5f9; stroke: #64748b; }
-    .f { fill: none; stroke: #7d8590; stroke-dasharray: 4 4; }
-    .ln { fill: none; stroke: #7d8590; stroke-width: 1.5; }
-    .ds { stroke-dasharray: 5 4; }
-    .ah { fill: #7d8590; }
+    .bg        { fill: #ffffff; }
+    .hdr-title { font-size: 15px; font-weight: 700; fill: #1c2230; }
+    .h         { font-size: 11px; font-weight: 700; letter-spacing: 0.05em; fill: #4a5468; }
+    .t         { font-size: 12.5px; font-weight: 600; fill: #1c2230; text-anchor: middle; }
+    .s         { font-size: 10.5px; fill: #4a5468; text-anchor: middle; }
+    .cap       { font-size: 10.5px; fill: #647084; text-anchor: middle; }
+    .leg       { font-size: 10.5px; fill: #4a5468; }
+    .box       { stroke-width: 1.4; }
+    .inp       { fill: #eef1f5; stroke: #8a94a6; }
+    .res       { fill: #fff4e5; stroke: #d98a1c; }
+    .mask      { fill: #e6f0ff; stroke: #3b6fd8; }
+    .rt        { fill: #e8f6ee; stroke: #2f9e5b; }
+    .lane      { stroke: #c8ceda; stroke-width: 1; stroke-dasharray: 2 4; }
+    .line      { fill: none; stroke: #6b7486; stroke-width: 1.4; }
+    .e         { fill: none; stroke: #6b7486; stroke-width: 1.4; marker-end: url(#a); }
+    .ah        { fill: #6b7486; }
+    @media (prefers-color-scheme: dark) {
+      .bg        { fill: #0d1117; }
+      .hdr-title { fill: #e6edf3; }
+      .h         { fill: #a8b3c4; }
+      .t         { fill: #e6edf3; }
+      .s, .leg   { fill: #a8b3c4; }
+      .cap       { fill: #8b95a7; }
+      .inp       { fill: #1b2230; stroke: #7d8799; }
+      .res       { fill: #33260f; stroke: #e0a24a; }
+      .mask      { fill: #142544; stroke: #6f9bf0; }
+      .rt        { fill: #12301f; stroke: #4cc282; }
+      .lane      { stroke: #30363d; }
+      .line, .e  { stroke: #8b95a7; }
+      .ah        { fill: #8b95a7; }
+    }
   </style>
   <defs>
-    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path class="ah" d="M0,0 L10,5 L0,10 z"/>
+    <marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path class="ah" d="M0,1 L9,5 L0,9 z"/>
     </marker>
   </defs>
-  <rect class="b" x="0" y="0" width="210" height="50" rx="6"/>
-  <text class="t m" x="105" y="20.9">RenderSettings</text>
-  <text class="d m" x="105" y="39.9">groups, fields C or R</text>
-  <path class="ln" d="M210,25 L268,88" marker-end="url(#ah)"/>
-  <rect class="b" x="0" y="60" width="210" height="50" rx="6"/>
-  <text class="t m" x="105" y="80.9">RenderCaps</text>
-  <text class="d m" x="105" y="99.9">scene capabilities</text>
-  <path class="ln" d="M210,85 L268,106" marker-end="url(#ah)"/>
-  <rect class="b" x="0" y="120" width="210" height="50" rx="6"/>
-  <text class="t m" x="105" y="140.9">PerWorld</text>
-  <text class="d m" x="105" y="159.9">what varies per world</text>
-  <path class="ln" d="M210,145 L268,124" marker-end="url(#ah)"/>
-  <rect class="b" x="0" y="180" width="210" height="50" rx="6"/>
-  <text class="t m" x="105" y="200.9">DeviceCaps</text>
-  <text class="d m" x="105" y="219.9">OptiX, CUDA graphs</text>
-  <path class="ln" d="M210,205 L268,142" marker-end="url(#ah)"/>
-  <rect class="a" x="270" y="60" width="200" height="110" rx="6"/>
-  <text class="t m" x="370" y="93.9">resolve_features</text>
-  <text class="d m" x="370" y="112.9">pure host function:</text>
-  <text class="d m" x="370" y="129.9">"auto" -&gt; capabilities,</text>
-  <text class="d m" x="370" y="146.9">then canonical(f)</text>
-  <rect class="v" x="530" y="0" width="180" height="100" rx="6"/>
-  <text class="t m" x="620" y="37.4">Features (C)</text>
-  <text class="d m" x="620" y="56.4">the kernel cache key;</text>
-  <text class="d m" x="620" y="73.4">off code is not emitted</text>
-  <rect class="g" x="530" y="130" width="180" height="100" rx="6"/>
-  <text class="t m" x="620" y="158.9">Params (R)</text>
-  <text class="d m" x="620" y="177.9">runtime values and</text>
-  <text class="d m" x="620" y="194.9">per-world tables:</text>
-  <text class="d m" x="620" y="211.9">never recompile</text>
-  <path class="ln" d="M470,96 L528,58" marker-end="url(#ah)"/>
-  <path class="ln" d="M470,134 L528,170" marker-end="url(#ah)"/>
-  <rect class="v" x="760" y="0" width="160" height="48" rx="6"/>
-  <text class="t m" x="840" y="19.9">megakernel(f)</text>
-  <text class="d m" x="840" y="38.9">functools.cache</text>
-  <path class="ln" d="M710,50 L758,24" marker-end="url(#ah)"/>
-  <rect class="v" x="760" y="56" width="160" height="48" rx="6"/>
-  <text class="t m" x="840" y="75.9">Warp kernel cache</text>
-  <text class="d m" x="840" y="94.9">on disk, prebuilt</text>
-  <path class="ln" d="M710,50 L758,80" marker-end="url(#ah)"/>
-  <rect class="v" x="760" y="112" width="160" height="48" rx="6"/>
-  <text class="t m" x="840" y="131.9">OptiX build</text>
-  <text class="d m" x="840" y="150.9">keyed by spec_key</text>
-  <path class="ln" d="M710,50 L758,136" marker-end="url(#ah)"/>
-  <rect class="g" x="760" y="180" width="160" height="50" rx="6"/>
-  <text class="t m" x="840" y="200.9">next frame</text>
-  <text class="d m" x="840" y="219.9">reads new values</text>
-  <path class="ln" d="M710,195 L758,205" marker-end="url(#ah)"/>
-  <text class="c" x="0" y="262">A C field changed (update_settings): another Features, the cached kernel for it or one compile. An R field: new Params next frame.</text>
-  <text class="c" x="0" y="282">canonical() collapses values the kernel cannot see (shadow fields with shadows off, ...), so equivalent settings share one kernel.</text>
+
+  <rect class="bg" x="0" y="0" width="1000" height="392" rx="10"/>
+
+  <!-- Header & Legend -->
+  <text class="hdr-title" x="32" y="30">Settings to Zero-Recompile Dispatch</text>
+  <rect class="box inp"  x="592" y="19" width="12" height="12" rx="3"/>
+  <text class="leg" x="609" y="29">Inputs</text>
+  <rect class="box res"  x="664" y="19" width="12" height="12" rx="3"/>
+  <text class="leg" x="681" y="29">Host Resolve</text>
+  <rect class="box mask" x="770" y="19" width="12" height="12" rx="3"/>
+  <text class="leg" x="787" y="29">FeatureMask</text>
+  <rect class="box rt"   x="874" y="19" width="12" height="12" rx="3"/>
+  <text class="leg" x="891" y="29">Runtime</text>
+
+  <line class="lane" x1="32" y1="44" x2="968" y2="44"/>
+  <text class="h" x="32" y="62">PRESETS &amp; CONTEXT</text>
+  <text class="h" x="288" y="62">HOST RESOLUTION</text>
+  <text class="h" x="524" y="62">RUNTIME MASK &amp; PARAMS</text>
+  <text class="h" x="760" y="62">ZERO-RECOMPILE DISPATCH</text>
+
+  <!-- Column 1: 4 Input boxes (x=32..252, width=220, height=58, gap=14) -->
+  <rect class="box inp" x="32" y="74" width="220" height="58" rx="8"/>
+  <text class="t" x="142" y="96">Presets &amp; RenderSettings</text>
+  <text class="s" x="142" y="114">FAST · BALANCED (TAA-16) · QUALITY</text>
+
+  <rect class="box inp" x="32" y="146" width="220" height="58" rx="8"/>
+  <text class="t" x="142" y="168">RenderCaps (Scene)</text>
+  <text class="s" x="142" y="186">lights (≥17 grid), glass, textures, GI</text>
+
+  <rect class="box inp" x="32" y="218" width="220" height="58" rx="8"/>
+  <text class="t" x="142" y="240">PerWorld Declaration</text>
+  <text class="s" x="142" y="258">per-world colors, lights, env, lenses</text>
+
+  <rect class="box inp" x="32" y="290" width="220" height="58" rx="8"/>
+  <text class="t" x="142" y="312">DeviceCaps</text>
+  <text class="s" x="142" y="330">OptiX RT cores vs SW BVH / CPU</text>
+
+  <!-- Orthogonal merge into resolve_features (x=288..484) -->
+  <path class="line" d="M252,103 H270 V319 H252"/>
+  <path class="line" d="M252,175 H270"/>
+  <path class="line" d="M252,247 H270"/>
+  <path class="e" d="M270,211 H286"/>
+
+  <!-- Column 2: resolve_features (x=288..484, width=196, y=144..278, height=134) -->
+  <rect class="box res" x="288" y="144" width="196" height="134" rx="8"/>
+  <text class="t" x="386" y="182">resolve_features()</text>
+  <text class="s" x="386" y="202">Pure host function:</text>
+  <text class="s" x="386" y="218">"auto" → capabilities,</text>
+  <text class="s" x="386" y="234">canonical() collapses</text>
+  <text class="s" x="386" y="250">invisible branches</text>
+
+  <!-- Orthogonal split from x=484 to Col 3 (x=524) -->
+  <path class="e" d="M484,186 H504 V142 H522"/>
+  <path class="e" d="M484,236 H504 V280 H522"/>
+
+  <!-- Column 3: FeatureMask & Params (x=524..720, width=196) -->
+  <rect class="box mask" x="524" y="84" width="196" height="116" rx="8"/>
+  <text class="t" x="622" y="114">FeatureMask &amp; Tiers</text>
+  <text class="s" x="622" y="134">Tier switches (shadows,</text>
+  <text class="s" x="622" y="150">refl, textures, fog),</text>
+  <text class="s" x="622" y="166">output word &amp; OptiX</text>
+  <text class="s" x="622" y="182">bound values</text>
+
+  <rect class="box rt" x="524" y="222" width="196" height="116" rx="8"/>
+  <text class="t" x="622" y="252">Params &amp; Tables (R)</text>
+  <text class="s" x="622" y="272">Exposure, AgX / LUT,</text>
+  <text class="s" x="622" y="288">roughness thresholds,</text>
+  <text class="s" x="622" y="304">PerWorld GPU tables</text>
+  <text class="s" x="622" y="320">&amp; SVOPP GI params</text>
+
+  <!-- Orthogonal links Col 3 -> Col 4 (x=760..968, width=208) -->
+  <path class="e" d="M720,142 H740 V106 H758"/>
+  <path class="e" d="M720,142 H740 V178 H758"/>
+  <path class="e" d="M720,280 H758"/>
+
+  <!-- Column 4: Zero-Recompile Dispatch -->
+  <rect class="box mask" x="760" y="76" width="208" height="60" rx="8"/>
+  <text class="t" x="864" y="100">Cached Split-PTX / SW</text>
+  <text class="s" x="864" y="118">fast_pbr · rich_* · sw_fast_pbr_*</text>
+
+  <rect class="box mask" x="760" y="148" width="208" height="60" rx="8"/>
+  <text class="t" x="864" y="172">Wavefront Thin-Trace</text>
+  <text class="s" x="864" y="190">SVGF / RTAO / general fallback</text>
+
+  <rect class="box rt" x="760" y="244" width="208" height="72" rx="8"/>
+  <text class="t" x="864" y="272">Next Frame on GPU</text>
+  <text class="s" x="864" y="290">0 NVRTC recompiles;</text>
+  <text class="s" x="864" y="305">CUDA graph replays in place</text>
+
+  <text class="cap" x="500" y="374">Switching FAST / BALANCED / QUALITY or toggling AOVs and tier switches compiles nothing once warmed (raywarp warmup --rich)</text>
 </svg>

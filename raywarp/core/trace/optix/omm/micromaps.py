@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import threading
 import weakref
 from typing import TYPE_CHECKING, Final, final
 
@@ -99,6 +100,7 @@ type BakeKey = tuple[int, int, str, CutSource]
 # Built micromaps by `BakeKey`, with their level cap (only the last cap's are kept), dropped with
 # the meshes or the texture: a Renderer rebuilt for new features or world counts reuses its
 # scene's bakes, and a texture replaced under the same index is baked again.
+_CACHE_LOCK: Final = threading.RLock()
 _cache: Final[dict[BakeKey, tuple[int, Micromaps]]] = {}
 # The ids of the objects whose collection drops their entries (`_forget`), finalizers attached.
 _watched: Final[set[int]] = set()
@@ -106,16 +108,18 @@ _watched: Final[set[int]] = set()
 
 def _forget(identity: int) -> None:
   """Drops the cached micromaps of the meshes or texture whose id was `identity` (collected)."""
-  _watched.discard(identity)
-  for k in [k for k in _cache if identity in (k[0], k[1])]:
-    del _cache[k]
+  with _CACHE_LOCK:
+    _watched.discard(identity)
+    for k in [k for k in _cache if identity in (k[0], k[1])]:
+      del _cache[k]
 
 
 def _watch(obj: object) -> None:
   """Drops `obj`'s cached micromaps once it is collected (one finalizer per object)."""
-  if id(obj) not in _watched:
-    _watched.add(id(obj))
-    weakref.finalize(obj, _forget, id(obj))
+  with _CACHE_LOCK:
+    if id(obj) not in _watched:
+      _watched.add(id(obj))
+      weakref.finalize(obj, _forget, id(obj))
 
 
 def micromaps(
@@ -131,14 +135,19 @@ def micromaps(
   `cap` (baked once per scene meshes, texture, device and cap)."""
   tex = scene.textures[source.texture]
   key = (id(scene.meshes), id(tex), str(device), source)
-  found = _cache.get(key)
-  if found is not None and found[0] == cap:
-    return found[1]
-  _watch(scene.meshes)
-  _watch(tex)
+  with _CACHE_LOCK:
+    found = _cache.get(key)
+    if found is not None and found[0] == cap:
+      return found[1]
   built = build_array(ctx, bake(scene.meshes, source, tex, levels=levels, cap=cap, device=device), device=device)
-  _cache[key] = (cap, built)
-  return built
+  with _CACHE_LOCK:
+    found = _cache.get(key)
+    if found is not None and found[0] == cap:
+      return found[1]
+    _watch(scene.meshes)
+    _watch(tex)
+    _cache[key] = (cap, built)
+    return built
 
 
 @final

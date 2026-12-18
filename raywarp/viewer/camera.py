@@ -128,30 +128,57 @@ def primitive_half(kind: int, size: np.ndarray[tuple[int], np.dtype[np.float32]]
 
 def bounds(host: rw.Scene) -> tuple[Vec3, Vec3] | None:
   """(low, high) corners of the transformed primitive / mesh bounds, infinite planes excluded
-  (None: nothing bounded)."""
-  lows, highs = [], []
+  (None: nothing bounded), vectorised across all instances."""
   inst = host.instances
-  for kind, size, mesh, matrix in zip(inst.kind, inst.size, inst.mesh, inst.xform, strict=True):
-    if kind == rw.scene.InstanceKind.PLANE:
-      continue
-    if mesh >= 0:
-      box = host.meshes.aabb[mesh]
-      center, half = (box[0] + box[1]) * 0.5, (box[1] - box[0]) * 0.5
-    else:
-      center, half = np.zeros(3), primitive_half(int(kind), size)
-    lows.append(matrix[:, :3] @ center + matrix[:, 3] - np.abs(matrix[:, :3]) @ half)
-    highs.append(matrix[:, :3] @ center + matrix[:, 3] + np.abs(matrix[:, :3]) @ half)
-  if not lows:
+  if not len(inst):
     return None
-  return np.min(lows, axis=0).astype(float), np.max(highs, axis=0).astype(float)
+  kind = np.asarray(inst.kind, np.int64)
+  keep = kind != int(rw.scene.InstanceKind.PLANE)
+  if not np.any(keep):
+    return None
+  kind = kind[keep]
+  mesh = np.asarray(inst.mesh, np.int64)[keep]
+  size = np.asarray(inst.size, np.float64)[keep]
+  xform = np.asarray(inst.xform, np.float64)[keep]
+  k = len(kind)
+  center = np.zeros((k, 3), dtype=np.float64)
+  half = np.empty((k, 3), dtype=np.float64)
+  is_mesh = mesh >= 0
+  if np.any(is_mesh):
+    boxes = np.asarray(host.meshes.aabb, np.float64)[mesh[is_mesh]]
+    center[is_mesh] = (boxes[:, 0] + boxes[:, 1]) * 0.5
+    half[is_mesh] = (boxes[:, 1] - boxes[:, 0]) * 0.5
+  prim = ~is_mesh
+  if np.any(prim):
+    pk = kind[prim]
+    ps = size[prim]
+    ph = np.broadcast_to(np.maximum(ps[:, :1], 0.01), (len(pk), 3)).copy()
+    box_ell = (pk == int(rw.scene.InstanceKind.BOX)) | (pk == int(rw.scene.InstanceKind.ELLIPSOID))
+    if np.any(box_ell):
+      ph[box_ell] = ps[box_ell]
+    cyl = pk == int(rw.scene.InstanceKind.CYLINDER)
+    if np.any(cyl):
+      ph[cyl, 0] = ps[cyl, 0]
+      ph[cyl, 1] = ps[cyl, 0]
+      ph[cyl, 2] = ps[cyl, 1]
+    cap = pk == int(rw.scene.InstanceKind.CAPSULE)
+    if np.any(cap):
+      ph[cap, 0] = ps[cap, 0]
+      ph[cap, 1] = ps[cap, 0]
+      ph[cap, 2] = ps[cap, 0] + ps[cap, 1]
+    half[prim] = ph
+  rot = xform[:, :, :3]
+  world_c = np.einsum("nij,nj->ni", rot, center) + xform[:, :, 3]
+  world_h = np.einsum("nij,nj->ni", np.abs(rot), half)
+  return (world_c - world_h).min(axis=0), (world_c + world_h).max(axis=0)
 
 
-def home_view(host: rw.Scene) -> View:
-  """A view framing the scene's bounds (`bounds`)."""
-  box = bounds(host)
-  if box is None:
+def home_view(host: rw.Scene, *, box: tuple[Vec3, Vec3] | None = None) -> View:
+  """A view framing the scene's bounds (`bounds`; reuses precomputed `box` when provided)."""
+  resolved = bounds(host) if box is None else box
+  if resolved is None:
     return fit(np.zeros(3), 2.0).view()
-  lo, hi = box
+  lo, hi = resolved
   return fit((lo + hi) * 0.5, norm(hi - lo) * 0.5).view()
 
 

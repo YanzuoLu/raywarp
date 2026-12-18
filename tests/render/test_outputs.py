@@ -16,11 +16,9 @@ from fixtures.conformance import module_loads
 
 import raywarp as rw
 from raywarp._base.named import replace_named
-from raywarp.core.build.variants import registers
 from raywarp.core.kernels.abi import output_layout as ol
 from raywarp.core.kernels.abi.output_layout import OutputLayout, layout_of
 from raywarp.core.outputs.render_outputs import Buffers, RenderOutputs
-from raywarp.core.trace.optix.supersample import hi_outputs
 from raywarp.scene.model.types import AlphaMode, Slot, TextureRef
 from raywarp.settings.fields import OutputKind
 
@@ -263,8 +261,9 @@ def test_float16_outputs_match_float32(scene, device):
     for k in kinds:
       a, b = getattr(full.out, k), getattr(halved.out, k)
       assert wp.types.type_size_in_bytes(b.dtype) * 2 == wp.types.type_size_in_bytes(a.dtype), k
-      with np.errstate(over="ignore"):  # values beyond float16's range round to inf, as on the device
-        expected = a.numpy().astype(np.float16)
+      arr = a.numpy()
+      # Finite values beyond float16's range clamp to [-65504, 65504] on device (keeping inf/NaN).
+      expected = np.where(np.isfinite(arr), np.clip(arr, -65504.0, 65504.0), arr).astype(np.float16)
       np.testing.assert_array_equal(b.numpy(), expected, err_msg=k)
     np.testing.assert_array_equal(full.out.rgb.numpy(), halved.out.rgb.numpy())
 
@@ -438,27 +437,6 @@ def _cutout_scene() -> rw.Scene:
   return b.build()
 
 
-@pytest.mark.parametrize(
-  "color", [rw.settings.ColorOutput(channels=3, planar=True, dtype="float16"), rw.settings.ColorOutput(channels=3)]
-)
-def test_supersampled_layout_matches_its_kernel(color):
-  """`hi_outputs` (the supersampled buffers): a float32 hdr and the packed RGBA; the color's layout
-  and luminance are written at the output resolution only (the downsample), the first-hit outputs
-  as requested."""
-  out = rw.Outputs.of(
-    "seg",
-    "position",
-    rgb=color,
-    hdr=rw.settings.FloatOutput(dtype="float16"),
-    luminance=rw.settings.LuminanceOutput(dtype="float16"),
-  )
-  hi = hi_outputs(out)
-  word, own = layout_of(hi), layout_of(out)
-  assert not word.bits & ol.OUT_DISPLAY and word.has("rgb") and word.has("hdr") and not word.is_half("hdr")
-  assert word.bits & ol.OUT_FIRST == own.bits & ol.OUT_FIRST and word.has("seg")
-  assert hi.luminance is None and hi.rgb == rw.settings.ColorOutput() and hi.hdr == rw.settings.FloatOutput()
-
-
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="OptiX supersampling runs on CUDA")
 def test_optix_supersampled_copy(scene):
   """The OptiX supersampled render (spp 2: the downsample kernel's first-hit copy) writes
@@ -531,17 +509,15 @@ def test_lighting_split_identity_domain(scene, case):
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="OptiX runs on CUDA")
-def test_optix_geometry_build_at_its_register_cap(scene):
-  """A geometry-only OptiX build with uv and motion (the temporal state) compiles at the
-  geometry cap (64, whatever the shading cap: `FAST`'s 96) and writes consistent hit
-  outputs."""
+def test_optix_geometry_build_writes_hits_and_motion(scene):
+  """A geometry-only OptiX wavefront build with uv and motion writes consistent hit outputs."""
   outputs = dataclasses.replace(HITS, motion=rw.settings.MotionOutput())
   settings = {"performance.traversal": "optix"}
   with wp.ScopedDevice("cuda:0"):
     s = scene(XML, cam_res=(32, 24), outputs=outputs, **settings)
     if s.r.features.traversal != "optix":
       pytest.skip("OptiX is unavailable")
-    assert not s.r.features.any_rgb and registers.optix_registers(registers.register_caps(s.r.settings), s.r.features, 0) == 64
+    assert not s.r.features.any_rgb
     s.render()
     s.render()
     motion = s.out.motion.numpy()

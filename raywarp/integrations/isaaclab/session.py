@@ -487,10 +487,10 @@ class CameraGroup:
       session.prepare()
 
   def history_mask(self) -> wp.array[bool, [int]]:
-    """Reusable (nworld,) reset mask; empty for a renderer without history."""
+    """Reusable `(nworld,)` reset mask for all temporal/stateful passes (motion, TAA, SVGF, RTAO,
+    auto-exposure, sensor noise, and GI relight)."""
     if self._reset_mask is None:
-      size = self.config.nworld if self.renderer.features.history else 0
-      self._reset_mask = wp.empty(size, dtype=bool, device=self.renderer.device)
+      self._reset_mask = wp.empty(self.config.nworld, dtype=bool, device=self.renderer.device)
     return self._reset_mask
 
   def reset_worlds(self, mask: wp.array[bool, [int]]) -> None:

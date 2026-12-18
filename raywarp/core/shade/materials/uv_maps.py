@@ -13,7 +13,7 @@ from typing import Final, cast
 
 import warp as wp
 
-from raywarp._base.types import TexRole, tex_affine
+from raywarp._base.types import TexRole, tex_affine, uv_xform
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.rays import GeometryFields
@@ -55,21 +55,50 @@ type NormalMaps = Callable[
 
 
 @wp.func
+def toksvig_variance(
+  # In:
+  nts: wp.vec3,
+) -> float:
+  """Toksvig GGX slope variance `(1 - |n|) / |n|` from the shortening of a filtered tangent-space
+  normal `nts`, safely capped at `1.0`.
+
+  Normal maps are 8-bit at every mip level, so a unit texel can decode up to `_NORMAL_QUANTISATION`
+  short from rounding alone: shortening below that threshold returns `0.0` (exact invariance on
+  flat / uniform normal maps)."""
+  length = wp.clamp(wp.length(nts) + wp.static(_NORMAL_QUANTISATION), 1.0e-3, 1.0)
+  return wp.min((1.0 - length) / length, 1.0)
+
+
+@wp.func
 def _toksvig_roughness(
   # In:
   perceptual_roughness: float,
   nts: wp.vec3,
 ) -> float:
-  """Perceptual roughness widened by the shortening of a filtered tangent-space normal (Toksvig).
-
-  Mip / bilinear filtering averages normals, and their spread shortens the average: the variance
-  (1 - |n|) / |n| is added to α². Normal maps are 8-bit at every mip level, so a texel is short
-  by up to _NORMAL_QUANTISATION from rounding alone: that much is not spread and is ignored.
-  """
-  length = wp.clamp(wp.length(nts) + wp.static(_NORMAL_QUANTISATION), 1.0e-3, 1.0)
-  return maps.widen_roughness(perceptual_roughness, (1.0 - length) / length)
+  """Perceptual roughness widened by the shortening of a filtered tangent-space normal (Toksvig)."""
+  return maps.widen_roughness(perceptual_roughness, toksvig_variance(nts))
 
 
+@wp.func
+def _apply_toksvig(
+  # In:
+  surface: Surface,
+  nts: wp.vec3,
+) -> Surface:
+  """Applies Toksvig normal-map variance to `surface`: widens `perceptual_roughness` directly for
+  isotropic surfaces, or accumulates into `surface.spec_aa_var` for anisotropic surfaces so
+  `_anisotropic_lobe` adds variance in quadrature after the `(alpha_t, alpha_b)` split instead of
+  letting `(1 - a)` crush specular AA."""
+  var = toksvig_variance(nts)
+  if var > 0.0:
+    if surface.anisotropy != 0.0:
+      surface.spec_aa_var = wp.min(surface.spec_aa_var + var, 1.0)
+    else:
+      surface.perceptual_roughness = maps.widen_roughness(surface.perceptual_roughness, var)
+  return surface
+
+
+@specialize
 def make_normal_map(specular_aa: bool, scaled: bool, fetch: maps.FetchTexel):
   """normal_map(...) -> (surface, shading normal) with the tangent-space normal map applied.
 
@@ -111,14 +140,14 @@ def make_normal_map(specular_aa: bool, scaled: bool, fetch: maps.FetchTexel):
       if wp.static(specular_aa):
         if aa:
           spread = wp.vec3(raw[0], raw[1], raw[2]) * 2.0 - wp.vec3(1.0)
-          surface.perceptual_roughness = _toksvig_roughness(surface.perceptual_roughness, spread)
+          surface = _apply_toksvig(surface, spread)
       nts = wp.vec3(texel[0], texel[1], texel[2]) * 2.0 - wp.vec3(1.0)
     else:
       texel = maps.data_texel_map(affine, raw)
       nts = wp.vec3(texel[0], texel[1], texel[2]) * 2.0 - wp.vec3(1.0)
       if wp.static(specular_aa):
         if aa:
-          surface.perceptual_roughness = _toksvig_roughness(surface.perceptual_roughness, nts)
+          surface = _apply_toksvig(surface, nts)
     return surface, _mapped_normal(nts, tangent, bitangent, shading, local_normal, side)
 
   return normal_map
@@ -178,6 +207,30 @@ def reoriented_normal(
   return t * (wp.dot(t, u) / wp.max(t[2], 1.0e-6)) - u
 
 
+@wp.func
+def _transform_detail_normal(
+  # In:
+  xf: uv_xform,
+  d_nts: wp.vec3,
+) -> wp.vec3:
+  """Rotates/reflects detail tangent-space normal `d_nts` from the detail UV frame (`xf` on base
+  UVs) into the base tangent frame, unit-normalizing the 2D axes so tiling scales do not amplify
+  the normal's slope."""
+  det = xf[0, 0] * xf[1, 1] - xf[0, 1] * xf[1, 0]
+  if wp.abs(det) <= 1.0e-20:
+    return d_nts
+  sign = wp.where(det > 0.0, 1.0, -1.0)
+  ex = wp.vec2(xf[1, 1], xf[1, 0]) * sign
+  ey = wp.vec2(xf[0, 1], xf[0, 0]) * sign
+  ex_l = wp.length(ex)
+  ey_l = wp.length(ey)
+  if ex_l <= 1.0e-20 or ey_l <= 1.0e-20:
+    return d_nts
+  d_xy = (ex / ex_l) * d_nts[0] + (ey / ey_l) * d_nts[1]
+  return wp.vec3(d_xy[0], d_xy[1], d_nts[2])
+
+
+@specialize
 def make_layer_normals(specular_aa: bool, *, detail: bool, coat: bool, fetch: maps.FetchTexel):
   """layer_normals(...) -> (surface, shading normal): the base normal map with its detail map
   (Features.detail_normal: RNM, the detail's own UV transform `LayerConstants.detail_uv`) and
@@ -216,7 +269,7 @@ def make_layer_normals(specular_aa: bool, *, detail: bool, coat: bool, fetch: ma
       nts = wp.vec3(texel[0], texel[1], texel[2]) * 2.0 - wp.vec3(1.0)
       if wp.static(specular_aa):  # each map's filtered spread adds its variance to α²
         if aa:
-          surface.perceptual_roughness = _toksvig_roughness(surface.perceptual_roughness, _decoded(raw))
+          surface = _apply_toksvig(surface, _decoded(raw))
       mapped = True
     if wp.static(detail):
       tex_id = maps.optional_texture(mats, mat_world, mat_id, wp.static(_ROLE_DETAIL_NORMAL))
@@ -234,8 +287,9 @@ def make_layer_normals(specular_aa: bool, *, detail: bool, coat: bool, fetch: ma
         texel = maps.texel_map(affine, raw)
         if wp.static(specular_aa):
           if aa:
-            surface.perceptual_roughness = _toksvig_roughness(surface.perceptual_roughness, _decoded(raw))
-        nts = reoriented_normal(wp.normalize(nts), wp.normalize(wp.vec3(texel[0], texel[1], texel[2]) * 2.0 - wp.vec3(1.0)))
+            surface = _apply_toksvig(surface, _decoded(raw))
+        d_nts = _transform_detail_normal(xf, wp.vec3(texel[0], texel[1], texel[2]) * 2.0 - wp.vec3(1.0))
+        nts = reoriented_normal(wp.normalize(nts), wp.normalize(d_nts))
         mapped = True
     if mapped:
       shading = _mapped_normal(nts, tangent, bitangent, shading, local_normal, side)
@@ -286,6 +340,7 @@ def make_taps(f: Features):
   return taps
 
 
+@specialize
 def make_uv_maps(f: Features):
   """uv_maps(...) -> (surface, shading normal, emission): the material's maps at a hit whose
   texture frame is known (`uv_frame.make_apply_maps` for instances, `shade/materials/flex.py` for

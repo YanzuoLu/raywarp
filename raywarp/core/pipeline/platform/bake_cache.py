@@ -60,14 +60,16 @@ _ADDRESS: Final = re.compile(r" at 0x[0-9a-fA-F]+")
 # entries live as long as their textures).
 _textures: weakref.WeakValueDictionary[int, wp.Texture] = weakref.WeakValueDictionary()
 _digests: weakref.WeakKeyDictionary[wp.Texture, str] = weakref.WeakKeyDictionary()
+_textures_lock = threading.RLock()
 
 type Bake = dict[str, AnyHostArray]
 
 
 def register_texture[T: wp.Texture](texture: T, digest: str) -> T:
   """Records `texture`'s content digest (texels and sampling options) for bake keys; returns it."""
-  _digests[texture] = digest
-  _textures[texture.id] = texture
+  with _textures_lock:
+    _digests[texture] = digest
+    _textures[texture.id] = texture
   return texture
 
 
@@ -81,12 +83,24 @@ _arrays_lock = threading.RLock()
 
 def array_digest(host: AnyHostArray) -> str:
   """Content digest of a host array (dtype, shape, contents): what `register_array` records for
-  a device copy of it."""
-  a = np.ascontiguousarray(host)
+  a device copy of it (structured arrays repacked to strip padding)."""
+  a = np.ascontiguousarray(rfn.repack_fields(host, recurse=True) if host.dtype.names else host)
   h = hashlib.blake2b(digest_size=16)
-  h.update(repr((a.dtype.str, a.shape)).encode())
+  h.update(repr((str(a.dtype.descr) if a.dtype.names else a.dtype.str, a.shape)).encode())
   h.update(a.data)
   return h.hexdigest()
+
+
+def register_texture_array[A: wp.array](array: A, textures: tuple[wp.Texture, ...] | list[wp.Texture]) -> A:
+  """Registers a device `wp.Texture*` array from its host `textures`' registered digests (zero
+  D2H copy in `Digest.array`); no-op if any texture has no registered digest."""
+  with _textures_lock:
+    digests = [_digests.get(t) for t in textures]
+  if any(d is None for d in digests):
+    return array
+  h = hashlib.blake2b(digest_size=16)
+  h.update(repr(digests).encode())
+  return register_array(array, f"texarr:{h.hexdigest()}")
 
 
 def register_array[A: wp.array](array: A, digest: str) -> A:
@@ -109,7 +123,8 @@ def register_array[A: wp.array](array: A, digest: str) -> A:
 
 def _registered(array: wp.array) -> str | None:
   """The registered content digest of a device array (`register_array`), or None."""
-  found = _arrays.get(id(array))
+  with _arrays_lock:
+    found = _arrays.get(id(array))
   return found[1] if found is not None and found[0]() is array else None
 
 
@@ -153,8 +168,9 @@ def _texture(handle: int | wp.Texture) -> str:
   Raises:
     UncacheableError: for a texture without a registered digest.
   """
-  tex = handle if isinstance(handle, wp.Texture) else _textures.get(handle)
-  digest = None if tex is None else _digests.get(tex)
+  with _textures_lock:
+    tex = handle if isinstance(handle, wp.Texture) else _textures.get(handle)
+    digest = None if tex is None else _digests.get(tex)
   if digest is None:
     raise UncacheableError(f"texture {handle!r} has no registered digest")
   return digest

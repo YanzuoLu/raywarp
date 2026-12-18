@@ -20,16 +20,33 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, NamedTuple
 
 import numpy as np
 import warp as wp
 
 from raywarp._base.types import NLAYERED_TEXROLE, NOPENPBR_TEXROLE, NTEXROLE, TEX_IDENTITY, UV_IDENTITY, LayerFlag, TexRole
-from raywarp.core.pipeline.derive.materials import LAYERED_INPUTS, MAPPED_INPUTS, Alpha, DerivedMaterials, base_shares, derive
+from raywarp.core.pipeline.derive.materials import (
+  LAYERED_INPUTS,
+  MAPPED_INPUTS,
+  Alpha,
+  DerivedMaterials,
+  base_shares,
+  derive,
+  material_values,
+)
+from raywarp.core.pipeline.gpu_scene.gpu_scene import stage_surface_ext
 from raywarp.core.pipeline.textures.formats import DEFAULT_STORAGE, TextureStorage
-from raywarp.core.pipeline.textures.pool import ONE, Channel, Coverage, Recipe, TexturePool
+from raywarp.core.pipeline.textures.pool import (
+  ONE,
+  Channel,
+  Coverage,
+  Recipe,
+  TexturePool,
+  constant_image_texel,
+  converted_view,
+)
 from raywarp.core.pipeline.upload.optics import (
   InstanceOptics,
   MaterialOptics,
@@ -39,14 +56,32 @@ from raywarp.core.pipeline.upload.optics import (
   optics_inputs,
 )
 from raywarp.core.pipeline.upload.uv_plans import bound_slots, first_bound_slot
+from raywarp.core.post.grading.color import srgb_to_linear
+from raywarp.scene.images import colorspace
+from raywarp.scene.images.colorspace import ColorSpace, stored_as_is
 from raywarp.scene.model.material import INPUTS
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.tables import MaterialExtras, Materials
-from raywarp.scene.model.types import AlphaMode, Column, InstanceFlags, MaterialFlags, Matrices, Rows, Slot, TextureId
+from raywarp.scene.model.types import (
+  AlphaMode,
+  Column,
+  InstanceFlags,
+  Json,
+  MaterialFlags,
+  Matrices,
+  PixelType,
+  Rows,
+  Slot,
+  Texels,
+  TextureId,
+  Wrap,
+)
 
 if TYPE_CHECKING:
   from shape_extensions import Int, IntVar
+
+  from raywarp.core.shade.materials.material import SurfaceExt
 
 # Texel maps (`types.tex_affine`) of materials x slots: (m, NTEXROLE, 2, 4).
 type TexAffines[NRoles: IntVar] = np.ndarray[[int, NRoles, 2, 4], np.dtype[np.float32]]
@@ -59,6 +94,91 @@ _NEVER_PASSES: Final = 2.0
 # Condition number of a UV transform's linear part above which it has no usable inverse (a zero
 # scale): float32 UVs keep ~7 digits, so larger ratios lose the inverse's precision entirely.
 _SINGULAR: Final = 1e7
+# Max component distance from tangent-space (0, 0, 1) treated as a flat normal map: covers float
+# (0, 0, 1) and 8-bit (127..128, 127..128, 255) whose decode error is 1/255 = 0.00392.
+_FLAT_NORMAL_TOL: Final = 5.0e-3
+# Constant ORM textures with occlusion >= this fold roughness/metalness into scalar fields.
+_FLAT_OCCLUSION_MIN: Final = 0.999
+
+
+class _ConstantFolder:
+  """Detects constant non-BORDER host textures before mip/BC generation and evaluates their
+  linear 4-channel texel value so flat normal maps and constant RGB/ORM maps fold directly into
+  scalar material fields (`texid = -1`)."""
+
+  def __init__(self, scene: Scene, report: LoadReport) -> None:
+    self._scene = scene
+    self._report = report
+    self._image_const: dict[int, Texels | None] = {}
+    self._converted: dict[tuple[int, ColorSpace, bool], tuple[Texels, ColorSpace]] = {}
+    self.folded: int = 0
+
+  def _source_linear(self, texture: TextureId, *, color: bool, hdr: bool) -> np.ndarray[[4], np.dtype[np.float64]] | None:
+    """Linear float64 RGBA value of constant non-BORDER host `texture`, or None."""
+    textures = self._scene.textures
+    wrap = textures.wrap[texture]
+    if int(wrap[0]) == int(Wrap.BLACK) or int(wrap[1]) == int(Wrap.BLACK):
+      return None
+    image = int(textures.image[texture])
+    px = constant_image_texel(self._scene, image, self._image_const)
+    if px is None:
+      return None
+    space = colorspace.from_code(int(textures.colorspace[texture]))
+    if color:
+      pixel = int(self._scene.images.pixel[image])
+      if not stored_as_is(space, float_texels=pixel != PixelType.U8):
+        key = (image, space, hdr)
+        cached = self._converted.get(key)
+        if cached is None:
+          done = converted_view(px, space, hdr=hdr)
+          cached = (done.texels, done.space)
+          self._converted[key] = cached
+          where = f"texture {texture}"
+          self._report.approx(f"gpu.texture.colorspace:{space.value}(converted to Rec.709 at upload)", where)
+          if done.negative:
+            self._report.approx("gpu.texture.colorspace.gamut_clamped", where)
+          if done.clipped:
+            self._report.approx("gpu.texture.colorspace.gamut_clamped(above 1 clipped)", where)
+        px, space = cached
+      if px.dtype == np.uint8:
+        f = px[0, 0].astype(np.float64) / 255.0
+      else:
+        f = px[0, 0].astype(np.float64)
+      if space == ColorSpace.SRGB_REC709:
+        f[:3] = srgb_to_linear(f[:3].astype(np.float32)).astype(np.float64)
+      return f if np.all(np.isfinite(f)) else None
+    f = px[0, 0].astype(np.float64) / 255.0 if px.dtype == np.uint8 else px[0, 0].astype(np.float64)
+    return f if np.all(np.isfinite(f)) else None
+
+  def recipe_value(self, recipe: Recipe, *, color: bool, hdr: bool = False) -> np.ndarray[[4], np.dtype[np.float64]] | None:
+    """Linear float64 4-channel value of `recipe` when every bound source is constant and
+    non-BORDER, else None."""
+    out = np.ones(4, np.float64)
+    per_tex: dict[TextureId, np.ndarray[[4], np.dtype[np.float64]]] = {}
+    for k, (t, ch, invert) in enumerate(recipe):
+      if t < 0:
+        continue
+      vals = per_tex.get(t)
+      if vals is None:
+        vals = self._source_linear(t, color=color, hdr=hdr)
+        if vals is None:
+          return None
+        per_tex[t] = vals
+      v = float(vals[ch])
+      out[k] = 1.0 - v if invert else v
+    return out
+
+  @staticmethod
+  def is_flat_normal(val: np.ndarray[[4], np.dtype[np.float64]], rows: np.ndarray[[2, 4], np.dtype[np.float32]]) -> bool:
+    """Whether constant normal texel `val` through `normal_rows` `rows` decodes within
+    `_FLAT_NORMAL_TOL` of tangent-space `(0, 0, 1)`."""
+    mapped = rows[0, :3].astype(np.float64) * val[:3] + rows[1, :3].astype(np.float64)
+    nts = 2.0 * mapped - 1.0
+    return bool(
+      abs(float(nts[0])) <= _FLAT_NORMAL_TOL
+      and abs(float(nts[1])) <= _FLAT_NORMAL_TOL
+      and abs(float(nts[2]) - 1.0) <= _FLAT_NORMAL_TOL
+    )
 
 
 @dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
@@ -93,6 +213,7 @@ class MaterialTables[NRoles: IntVar]:
   cutoff: Column[np.float32]
   detail_uv: Matrices[np.float32, 2, 3]
   layer_flags: Column[np.int32]
+  surface_ext: wp.array[SurfaceExt, [int, int]] | None = None
 
   def scaled_normal_maps(self) -> Column[np.bool_]:
     """The normal-map mask with this table's matched texture/affine role width."""
@@ -179,6 +300,71 @@ def _mapped_rows(
   return rows
 
 
+def _register_rgb(
+  pool: TexturePool,
+  bound: _Bindings,
+  *,
+  blended: bool,
+  opacity: _Mapped | None,
+  folder: _ConstantFolder | None,
+  derived: DerivedMaterials,
+  opaque_share: np.ndarray[[3], np.dtype[np.float64]],
+  transmitted_share: np.ndarray[[3], np.dtype[np.float64]],
+) -> tuple[int, np.ndarray[[2, 4], np.dtype[np.float32]]]:
+  """Registers `TexRole.RGB`, or folds constant RGB into `derived.base` with `texid = -1`."""
+  rgb = bound.rgb(Slot.BASE_COLOR)
+  if rgb is None:
+    return -1, TEX_IDENTITY.copy()
+  rgb_recipe: Recipe = (rgb[0].channel, rgb[1].channel, rgb[2].channel, ONE)
+  rgb_rows = _mapped_rows(rgb)
+  rgb_val = None if folder is None else folder.recipe_value(rgb_recipe, color=True)
+  if rgb_val is not None:
+    i = bound.i
+    c = rgb_rows[0, :3].astype(np.float64) * rgb_val[:3] + rgb_rows[1, :3].astype(np.float64)
+    if np.any(transmitted_share > 0.0):
+      total = opaque_share + transmitted_share
+      derived.base[i, :3] = np.where(total > 0.0, opaque_share * c + transmitted_share, 0.0).astype(np.float32)
+    else:
+      derived.base[i, :3] = (derived.base[i, :3].astype(np.float64) * c).astype(np.float32)
+    # Sentinel in affine[RGB, 1, 3] marks folded RGB for per-world `tex_variation` hue rotation.
+    folded_rows = TEX_IDENTITY.copy()
+    folded_rows[1, 3] = 1.0
+    assert folder is not None
+    folder.folded += 1
+    return -1, folded_rows
+  coverage = Coverage(*opacity) if blended and opacity is not None else None
+  return pool.get(rgb_recipe, color=True, coverage=coverage), rgb_rows
+
+
+def _register_orm(
+  pool: TexturePool,
+  bound: _Bindings,
+  *,
+  folder: _ConstantFolder | None,
+  derived: DerivedMaterials,
+) -> tuple[int, np.ndarray[[2, 4], np.dtype[np.float32]]]:
+  """Registers `TexRole.ORM`, or folds constant ORM (`O >= _FLAT_OCCLUSION_MIN`) into scalars."""
+  orm = [bound.channel(s, 0) for s in (Slot.OCCLUSION, Slot.SPECULAR_ROUGHNESS, Slot.BASE_METALNESS)]
+  if not any(m is not None for m in orm):
+    return -1, TEX_IDENTITY.copy()
+  chans = [ONE if m is None else m.channel for m in orm]
+  orm_recipe: Recipe = (chans[0], chans[1], chans[2], ONE)
+  strength = float(bound.mats.ext_occlusion_strength[bound.i])
+  orm_rows = _mapped_rows(orm)
+  orm_rows[:, 0] = _mapped_rows(orm[:1], strength, 1.0 - strength)[:, 0]
+  orm_val = None if folder is None else folder.recipe_value(orm_recipe, color=False)
+  if orm_val is not None:
+    mapped_orm = np.clip(orm_rows[0, :3].astype(np.float64) * orm_val[:3] + orm_rows[1, :3].astype(np.float64), 0.0, 1.0)
+    if float(mapped_orm[0]) >= _FLAT_OCCLUSION_MIN:
+      i = bound.i
+      derived.specular_roughness[i] = np.float32(float(derived.specular_roughness[i]) * float(mapped_orm[1]))
+      derived.base_metalness[i] = np.float32(float(derived.base_metalness[i]) * float(mapped_orm[2]))
+      assert folder is not None
+      folder.folded += 1
+      return -1, TEX_IDENTITY.copy()
+  return pool.get(orm_recipe, color=False), orm_rows
+
+
 def _register_textures[NRoles: IntVar](
   pool: TexturePool,
   bound: _Bindings,
@@ -186,34 +372,42 @@ def _register_textures[NRoles: IntVar](
   nroles: Int[NRoles],
   opacity: _Mapped | None,
   tint: np.ndarray[[3], np.dtype[np.float32]] | None,
+  folder: _ConstantFolder | None,
+  derived: DerivedMaterials,
+  opaque_share: np.ndarray[[3], np.dtype[np.float64]],
+  transmitted_share: np.ndarray[[3], np.dtype[np.float64]],
 ) -> tuple[np.ndarray[[NRoles], np.dtype[np.int32]], RoleAffines[NRoles]]:
   """(core texture id per slot, texel map per slot) of a material's `bound` textures, registered
   in `pool`; `opacity`: its opacity channel (`_Bindings.opacity`); `tint`: its derived emission
-  tint (None: it emits nothing).
-  """
+  tint (None: it emits nothing). When `folder` is provided, flat normal maps and constant
+  RGB/ORM maps fold directly into `derived` with `texid = -1`."""
   mats, i, extra = bound.mats, bound.i, bound.extra
   texid = np.full(nroles, -1, np.int32)
   affine = np.tile(TEX_IDENTITY, (nroles, 1, 1))
   blended = int(mats.ext_alpha_mode[i]) != AlphaMode.OPAQUE
-  # Base color: a cut-out's or blended surface's mips weighted by its opacity map.
-  rgb = bound.rgb(Slot.BASE_COLOR)
-  if rgb is not None:
-    coverage = Coverage(*opacity) if blended and opacity is not None else None
-    texid[TexRole.RGB] = pool.get((rgb[0].channel, rgb[1].channel, rgb[2].channel, ONE), color=True, coverage=coverage)
-    affine[TexRole.RGB] = _mapped_rows(rgb)
-  # Metallic / roughness / occlusion -> ORM; occlusion o -> strength o + 1 - strength.
-  orm = [bound.channel(s, 0) for s in (Slot.OCCLUSION, Slot.SPECULAR_ROUGHNESS, Slot.BASE_METALNESS)]
-  if any(m is not None for m in orm):
-    chans = [ONE if m is None else m.channel for m in orm]
-    texid[TexRole.ORM] = pool.get((chans[0], chans[1], chans[2], ONE), color=False)
-    strength = float(mats.ext_occlusion_strength[i])
-    affine[TexRole.ORM] = _mapped_rows(orm)
-    affine[TexRole.ORM, :, 0] = _mapped_rows(orm[:1], strength, 1.0 - strength)[:, 0]
+  texid[TexRole.RGB], affine[TexRole.RGB] = _register_rgb(
+    pool,
+    bound,
+    blended=blended,
+    opacity=opacity,
+    folder=folder,
+    derived=derived,
+    opaque_share=opaque_share,
+    transmitted_share=transmitted_share,
+  )
+  texid[TexRole.ORM], affine[TexRole.ORM] = _register_orm(pool, bound, folder=folder, derived=derived)
   # Normal map (green inverted: `normal_rows`), its binding's scale / bias in the texel map.
   nrm = bound.texture(Slot.GEOMETRY_NORMAL)
   if nrm is not None:
-    texid[TexRole.NORMAL] = pool.get(_normal_recipe(nrm), color=False)
-    affine[TexRole.NORMAL] = normal_rows(mats.tex_scale[i, Slot.GEOMETRY_NORMAL], mats.tex_bias[i, Slot.GEOMETRY_NORMAL])
+    nrm_recipe = _normal_recipe(nrm)
+    nrm_rows = normal_rows(mats.tex_scale[i, Slot.GEOMETRY_NORMAL], mats.tex_bias[i, Slot.GEOMETRY_NORMAL])
+    nrm_val = None if folder is None else folder.recipe_value(nrm_recipe, color=False)
+    if nrm_val is not None and _ConstantFolder.is_flat_normal(nrm_val, nrm_rows):
+      assert folder is not None
+      folder.folded += 1
+    else:
+      texid[TexRole.NORMAL] = pool.get(nrm_recipe, color=False, normal=True)
+      affine[TexRole.NORMAL] = nrm_rows
   if tint is not None:
     texid[TexRole.EMISSIVE], affine[TexRole.EMISSIVE] = _register_emission(pool, bound, tint=tint)
   # Opacity (blend / mask only).
@@ -225,7 +419,7 @@ def _register_textures[NRoles: IntVar](
     texid[TexRole.DIFFUSE_ROUGHNESS] = pool.get((diffuse.channel(0), ONE, ONE, ONE), color=False)
     affine[TexRole.DIFFUSE_ROUGHNESS] = _mapped_rows([diffuse.mapped(0)])
   if nroles >= NLAYERED_TEXROLE:
-    _register_layers(pool, extra, texid, affine)
+    _register_layers(pool, extra, texid, affine, folder=folder)
   return texid, affine
 
 
@@ -234,6 +428,8 @@ def _register_layers(
   extra: dict[str, _Extra],
   texid: np.ndarray[[int], np.dtype[np.int32]],
   affine: RoleAffines[int],
+  *,
+  folder: _ConstantFolder | None = None,
 ) -> None:
   """The layered roles of one material (`texid` / `affine` filled in place): the anisotropy
   strength (x), the fuzz color (rgb, sRGB-decoded) and roughness (a), the coat and detail normal
@@ -253,8 +449,21 @@ def _register_layers(
   for name, role in (("geometry_coat_normal", TexRole.COAT_NORMAL), ("geometry_detail_normal", TexRole.DETAIL_NORMAL)):
     ref = extra.get(name)
     if ref is not None:
-      texid[role] = pool.get(_normal_recipe(ref.texture), color=False)
-      affine[role] = normal_rows(ref.scale, ref.bias)
+      nrm_recipe = _normal_recipe(ref.texture)
+      nrm_rows = normal_rows(ref.scale, ref.bias)
+      nrm_val = None if folder is None else folder.recipe_value(nrm_recipe, color=False)
+      if nrm_val is not None and _ConstantFolder.is_flat_normal(nrm_val, nrm_rows):
+        assert folder is not None
+        folder.folded += 1
+      else:
+        texid[role] = pool.get(nrm_recipe, color=False, normal=True)
+        affine[role] = nrm_rows
+  spec_color = extra.get("specular_color")
+  if spec_color is not None:
+    texid[TexRole.SPECULAR_COLOR] = pool.get(
+      (spec_color.channel(0), spec_color.channel(1), spec_color.channel(2), ONE), color=True
+    )
+    affine[TexRole.SPECULAR_COLOR] = _mapped_rows([spec_color.mapped(k) for k in range(3)])
 
 
 def normal_rows(
@@ -291,13 +500,15 @@ def scaled_normal_maps[NRoles: IntVar](texid: Rows[np.int32, NRoles], tex_affine
 def _register_emission(
   pool: TexturePool, bound: _Bindings, *, tint: np.ndarray[[3], np.dtype[np.float32]]
 ) -> tuple[int, np.ndarray[[2, 4], np.dtype[np.float32]]]:
-  """(core texture id, texel map) of a material's emission: its emissive texture (a 1 x 1 white
-  one for a constant color) tinted by the derived `tint` (emitted color / peak)."""
+  """(core texture id, texel map) of a material's emission: its emissive texture tinted by `tint`
+  (emitted color / peak), or `(-1, scalar_tint_rows)` when untextured (`affine[1, 3] = 1.0`
+  sentinel read by `material.scalar_emission`, avoiding a dummy 1x1 GPU texture)."""
   emissive = bound.rgb(Slot.EMISSION_COLOR)
   if emissive is None:
     rows = TEX_IDENTITY.copy()
     rows[0, :3] = tint
-    return pool.get((ONE, ONE, ONE, ONE), color=True), rows
+    rows[1, 3] = 1.0
+    return -1, rows
   texture = pool.get((emissive[0].channel, emissive[1].channel, emissive[2].channel, ONE), color=True, hdr=True)
   rows = _mapped_rows(emissive)
   rows[:, :3] *= tint
@@ -305,14 +516,21 @@ def _register_emission(
 
 
 def material_tables(
-  scene: Scene, report: LoadReport, *, device: wp.Device, storage: TextureStorage = DEFAULT_STORAGE
+  scene: Scene,
+  report: LoadReport,
+  *,
+  device: wp.Device,
+  storage: TextureStorage = DEFAULT_STORAGE,
+  fold_constant: bool = True,
 ) -> PreparedMaterials:
   """The core material tables of `scene` on `device` (`MaterialTables`): `NTEXROLE` texture roles
   wide, `NOPENPBR_TEXROLE` when a diffuse-roughness map is bound, `NLAYERED_TEXROLE` when a
   layered map is bound (`LAYERED_INPUTS`)."""
   mapped = _extra_maps(scene.material_extras, ntexture=len(scene.textures))
   inputs = {name for maps in mapped.values() for name in maps}
-  table = functools.partial(_material_tables, scene, report, device=device, storage=storage, mapped=mapped)
+  table = functools.partial(
+    _material_tables, scene, report, device=device, storage=storage, mapped=mapped, fold_constant=fold_constant
+  )
   if inputs & set(LAYERED_INPUTS):
     return table(nroles=NLAYERED_TEXROLE)
   if "base_diffuse_roughness" in inputs:
@@ -390,6 +608,7 @@ def _material_tables[NRoles: IntVar](
   storage: TextureStorage,
   nroles: Int[NRoles],
   mapped: dict[int, dict[str, _Extra]],
+  fold_constant: bool = True,
 ) -> MaterialTables[NRoles]:
   """The core material tables and textures on `device` of the host materials (`MaterialTables`;
   `storage`: how the textures are stored)."""
@@ -398,6 +617,16 @@ def _material_tables[NRoles: IntVar](
   ntex = len(scene.textures)
   optics = material_optics(scene)
   derived = derive(mats, scene.material_extras, report, volume=optics.volume)
+  if fold_constant and m:
+    # Ensure writable copies before in-place constant-texture folding into scalar material fields.
+    derived = dataclasses.replace(
+      derived,
+      base=derived.base.copy(),
+      specular_roughness=derived.specular_roughness.copy(),
+      base_metalness=derived.base_metalness.copy(),
+    )
+  opaque_shares, transmitted_shares = base_shares(mats, scene.material_extras, optics.volume)
+  folder = _ConstantFolder(scene, report) if (fold_constant and ntex > 0) else None
   pool = TexturePool(scene, report, storage, device=device)
   texid = np.full((m, nroles), -1, np.int32)
   affine = np.tile(TEX_IDENTITY, (m, nroles, 1, 1))
@@ -406,14 +635,36 @@ def _material_tables[NRoles: IntVar](
     bound = _Bindings(mats=mats, ntex=ntex, i=i, extra=mapped.get(i, {}))
     opacity = bound.opacity()
     tint = derived.emission_tint[i] if derived.emission[i] > 0.0 else None
-    texid[i], affine[i] = _register_textures(pool, bound, nroles=nroles, opacity=opacity, tint=tint)
+    texid[i], affine[i] = _register_textures(
+      pool,
+      bound,
+      nroles=nroles,
+      opacity=opacity,
+      tint=tint,
+      folder=folder,
+      derived=derived,
+      opaque_share=opaque_shares[i],
+      transmitted_share=transmitted_shares[i],
+    )
     cut = _cutoff(derived.alpha[i], opacity)
     if cut is None:  # every texel passes: an opaque surface
       affine[i, TexRole.OPACITY, :2] = [[0.0] * 4, [1.0] * 4]
     cutoff[i] = cut or 0.0
+  # Pre-register textured area/spot light maps before `pool.finish()` so the pool runs once.
+  if len(scene.lights):
+    for h_tid in np.asarray(scene.lights.texture, np.int64).tolist():
+      if 0 <= h_tid < ntex:
+        tid = TextureId(int(h_tid))
+        pool.get((Channel(tid, 0), Channel(tid, 1), Channel(tid, 2), ONE), color=True, hdr=True)
   pool.finish()
-  _fold_base_maps(affine, *base_shares(mats, scene.material_extras, optics.volume))
+  if folder is not None and folder.folded:
+    report.count("gpu.textures_folded", folder.folded)
+  _fold_base_maps(affine, opaque_shares, transmitted_shares)
   min_alpha = _min_alpha(pool, texid, affine)
+  layer_flags = _layer_flags(derived, texid)
+  surface_ext = _build_surface_ext(scene, derived, device=device)
+  if surface_ext is not None:
+    stage_surface_ext(id(layer_flags), surface_ext)
   return MaterialTables(
     derived=derived,
     pool=pool,
@@ -425,8 +676,150 @@ def _material_tables[NRoles: IntVar](
     optics=optics,
     cutoff=cutoff,
     detail_uv=_detail_uv(mats, len(scene.textures), mapped, report),
-    layer_flags=_layer_flags(derived, texid),
+    layer_flags=layer_flags,
+    surface_ext=surface_ext,
   )
+
+
+def _surface_ext_meta_rows(scene: Scene, m: int) -> dict[int, Mapping[str, Json]]:
+  """Extracts optional per-material `SurfaceExt` overrides from `scene.meta.get('surface_ext')`."""
+  raw = scene.meta.get("surface_ext")
+  if not raw:
+    return {}
+  out: dict[int, Mapping[str, Json]] = {}
+  if isinstance(raw, list):
+    for i, entry in enumerate(raw):
+      if i < m and isinstance(entry, dict) and entry:
+        out[i] = entry
+  elif isinstance(raw, dict):
+    names = scene.materials.names.tolist()
+    by_name = {name: i for i, name in enumerate(names) if name}
+    for key, entry in raw.items():
+      if not isinstance(entry, dict) or not entry:
+        continue
+      if isinstance(key, str):
+        if key.isdigit() and 0 <= int(key) < m:
+          out[int(key)] = entry
+        elif key in by_name:
+          out[by_name[key]] = entry
+  return out
+
+
+def _as_vec3(val: Json, default: tuple[float, float, float]) -> wp.vec3:
+  """Converts a 3-element numeric JSON list into `wp.vec3` (`default` if malformed)."""
+  if isinstance(val, list) and len(val) == 3 and all(isinstance(v, (int, float)) for v in val):
+    return wp.vec3(float(val[0]), float(val[1]), float(val[2]))  # pyrefly: ignore[bad-argument-type]
+  return wp.vec3(*default)
+
+
+def _as_float(val: Json, default: float = 0.0) -> float:
+  """Converts a JSON number into float (`default` if not numeric)."""
+  return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else default
+
+
+def _as_int(val: Json, default: int = 0) -> int:
+  """Converts a JSON integer into int (`default` if not an int)."""
+  return val if isinstance(val, int) and not isinstance(val, bool) else default
+
+
+def _apply_surface_ext_override(ext: SurfaceExt, ov: Mapping[str, Json], flags: int) -> int:
+  """Applies optional `scene.meta['surface_ext']` keys onto `ext`, returning updated `LayerFlag`."""
+  if "specular_color" in ov:
+    ext.specular_color = _as_vec3(ov["specular_color"], (1.0, 1.0, 1.0))
+    flags |= int(LayerFlag.SPECULAR_COLOR)
+  if "subsurface_weight" in ov:
+    ext.subsurface_weight = _as_float(ov["subsurface_weight"])
+    if ext.subsurface_weight > 0.0:
+      flags |= int(LayerFlag.SUBSURFACE)
+  if "subsurface_color" in ov:
+    ext.subsurface_color = _as_vec3(ov["subsurface_color"], (0.8, 0.8, 0.8))
+  if "subsurface_radius" in ov:
+    ext.subsurface_radius = _as_vec3(ov["subsurface_radius"], (0.0, 0.0, 0.0))
+  if ov.get("thin_walled"):
+    flags |= int(LayerFlag.THIN_WALLED)
+  if "medium_priority" in ov:
+    ext.medium_priority = _as_int(ov["medium_priority"])
+  if "role_uv_bits" in ov:
+    ext.role_uv_bits = wp.uint32(_as_int(ov["role_uv_bits"]))
+  return _apply_surface_ext_procedural(ext, ov, flags)
+
+
+def _apply_surface_ext_procedural(ext: SurfaceExt, ov: Mapping[str, Json], flags: int) -> int:
+  """Applies procedural weathering / triplanar / hex-tiling overrides onto `ext`."""
+  for attr, default in (
+    ("triplanar_scale", 1.0),
+    ("triplanar_sharpness", 4.0),
+    ("hex_tiling", 0.0),
+    ("dirt_amount", 0.0),
+    ("edge_wear", 0.0),
+    ("wetness", 0.0),
+  ):
+    if attr in ov:
+      setattr(ext, attr, _as_float(ov[attr], default))
+  if "triplanar_mode" in ov:
+    ext.triplanar_mode = _as_int(ov["triplanar_mode"])
+  if "dirt_color" in ov:
+    ext.dirt_color = _as_vec3(ov["dirt_color"], (0.12, 0.09, 0.06))
+  if "edge_wear_color" in ov:
+    ext.edge_wear_color = _as_vec3(ov["edge_wear_color"], (0.75, 0.75, 0.75))
+  if ext.dirt_amount > 0.0 or ext.edge_wear > 0.0 or ext.wetness > 0.0 or ext.triplanar_mode != 0 or ext.hex_tiling > 0.0:
+    flags |= int(LayerFlag.PROCEDURAL_DR)
+  return flags
+
+
+def _build_surface_ext(
+  scene: Scene,
+  derived: DerivedMaterials,
+  *,
+  device: wp.Device,
+) -> wp.array[SurfaceExt, [int, int]] | None:
+  """Builds a `(1, m)` device `SurfaceExt` table from uploaded `Material` properties when any
+  material uses F82/tinted `specular_color`, subsurface / thin-walled translucency, nested
+  dielectric `medium_priority`, or procedural weathering/DR; returns `None` when all materials
+  are default (zero memory and zero kernel/import overhead)."""
+  mats, extras = scene.materials, scene.material_extras
+  m = len(mats)
+  if m == 0:
+    return None
+  spec_color = np.asarray(mats.specular_color, np.float32).reshape(m, 3)
+  has_spec = np.any(np.abs(spec_color - 1.0) > 1.0e-6, axis=1)
+  sss_w = np.asarray(derived.subsurface_weight, np.float32).reshape(m)
+  has_sss = sss_w > 0.0
+  thin_walled = np.asarray(mats.geometry_thin_walled, np.uint8).reshape(m) != 0
+  meta_rows = _surface_ext_meta_rows(scene, m)
+  if not (bool(has_spec.any()) or bool(has_sss.any()) or meta_rows):
+    return None
+
+  # Lazy import: avoids pulling Warp shading modules into `import raywarp` when unused.
+  from raywarp.core.shade.materials.material import SurfaceExt, default_surface_ext  # noqa: PLC0415
+
+  sss_color = np.asarray(material_values(mats, extras, "subsurface_color"), np.float32).reshape(m, 3)
+  sss_radius = (
+    np.asarray(material_values(mats, extras, "subsurface_radius"), np.float32).reshape(m, 1)
+    * np.asarray(material_values(mats, extras, "subsurface_radius_scale"), np.float32).reshape(m, 3)
+  )
+  rows: list[SurfaceExt] = []
+  for i in range(m):
+    ext = default_surface_ext()
+    flags = 0
+    if bool(has_spec[i]):
+      sc = spec_color[i]
+      ext.specular_color = wp.vec3(float(sc[0]), float(sc[1]), float(sc[2]))
+      flags |= int(LayerFlag.SPECULAR_COLOR)
+    if bool(has_sss[i]):
+      ext.subsurface_weight = float(sss_w[i])
+      sc_s, sr = sss_color[i], sss_radius[i]
+      ext.subsurface_color = wp.vec3(float(sc_s[0]), float(sc_s[1]), float(sc_s[2]))
+      ext.subsurface_radius = wp.vec3(float(sr[0]), float(sr[1]), float(sr[2]))
+      flags |= int(LayerFlag.SUBSURFACE)
+    if bool(thin_walled[i]):
+      flags |= int(LayerFlag.THIN_WALLED)
+    ov = meta_rows.get(i)
+    if ov is not None:
+      flags = _apply_surface_ext_override(ext, ov, flags)
+    ext.flags = flags
+    rows.append(ext)
+  return wp.array(rows, dtype=SurfaceExt, device=device).reshape((1, m))
 
 
 def _min_alpha[NRoles: IntVar](

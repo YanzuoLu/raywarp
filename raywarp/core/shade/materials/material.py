@@ -22,10 +22,10 @@ from typing import Final, cast
 
 import warp as wp
 
-from raywarp._base.types import MaterialUvMapping, MeshAdr, tex_affine, uv_xform
+from raywarp._base.types import MaterialUvMapping, MeshAdr, TexRole, tex_affine, uv_xform
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
-from raywarp.core.kernels.abi.tables import material_value
+from raywarp.core.kernels.abi.tables import material_value, table_row
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.environment import ibl
 from raywarp.core.shade.materials import brdf, openpbr_lobes
@@ -38,6 +38,7 @@ OPAQUE: Final = 0.99
 
 # F0 of the clearcoat layer (a dielectric of index 1.5, glTF KHR_materials_clearcoat).
 COAT_F0: Final = 0.04
+_ROLE_EMISSIVE: Final = int(TexRole.EMISSIVE)
 
 
 @wp.struct
@@ -69,6 +70,10 @@ class Surface:
     outward: the unit geometric normal on the viewer's side. Reflection rays under it are not
       traced (a mapped or bent normal reflects grazing views under the surface, where they
       hit the surface itself and show a displaced copy of its texture).
+    ambient_normal: the unit normal the diffuse ambient (GI probes, environment irradiance) is
+      looked up about: half-way between the interpolated normal and the mapped one
+      (`evaluate.ambient_normal`). A normal map's relief shows in the ambient light at a quarter of
+      its contrast (half the tilt), not as per-pixel grain.
     bits, bits2: the build word's copy, both halves (the carrier's first, the geometry's second:
       `GeometryFields.bits2`), read by the bound gates past the carrier (`toggles.bound_on`; a
       constant once the OptiX module binds it).
@@ -76,6 +81,7 @@ class Surface:
 
   bits: wp.int32
   bits2: wp.int32
+  instance_id: wp.int32
   base_color: wp.vec3
   alpha: wp.float32
   metallic: wp.float32
@@ -83,6 +89,7 @@ class Surface:
   reflectance: wp.float32
   specular_weight: wp.float32
   preserve_specular_coefficients: bool
+  has_specular_curve: bool
   emissive: wp.vec3
   occlusion: wp.float32
   f90: wp.vec3
@@ -99,6 +106,7 @@ class Surface:
   display_emission: bool
   origin: wp.vec3
   outward: wp.vec3
+  ambient_normal: wp.vec3
   diffuse_roughness: float
   diffuse_base_weight: float
   # Layered lobes (Features.layered; zero / unread otherwise). Anisotropy a in [0, 1] stretching
@@ -126,6 +134,231 @@ class Surface:
   coat_nov: float
   # The coat normal map's normal in the shape frame (zero: no coat map), until `eval_surface`.
   coat_normal_local: wp.vec3
+  # OpenPBR specular_color (F82-tint edge color on metals / tinted dielectric F0; active when
+  # `has_specular_color` is True so zero-initialized `Surface()` stays neutral white).
+  has_specular_color: bool
+  specular_color: wp.vec3
+  # Subsurface scattering & thin-walled foliage translucency parameters.
+  subsurface_weight: wp.float32
+  subsurface_color: wp.vec3
+  subsurface_radius: wp.vec3
+  thin_walled: bool
+  # Back-side secondary ray origin (`point - outward * eps`) for thin-walled back-lit shadows.
+  back_origin: wp.vec3
+  # Deferred geometric specular AA variance `k2` applied after `anisotropic_alpha` split.
+  spec_aa_var: wp.float32
+
+
+@wp.struct
+class SurfaceExt:
+  """Packed per-material (and per-world DR) surface realism descriptor.
+
+  Packed inside `LayerConstants` and exposed as a single `wp.array2d[SurfaceExt]` descriptor on
+  `MaterialTables` so OptiX launch parameters stay strictly under `PARAMS_LIMIT` (8192 B) with
+  zero overhead when inactive.
+
+  Attributes:
+    specular_color: OpenPBR `specular_color` (F82-tint grazing color on metals, tinted dielectric
+      F0; default `(1, 1, 1)`).
+    subsurface_weight: subsurface / thin-walled translucency weight in `[0, 1]` (0: off).
+    subsurface_color: scatter / translucency tint RGB.
+    subsurface_radius: Burley SSS mean free path per channel [m].
+    role_uv_bits: packed 2-bit UV set selector per `TexRole` (16 roles x 2 bits = 32 bits,
+      selecting UV set 0..3 independently per texture map).
+    triplanar_mode: 0 off, 1 smooth 3-tap Whiteout triplanar, 2 stochastic 1-tap triplanar.
+    triplanar_scale: world-space triplanar projection scale [1/m].
+    triplanar_sharpness: blend exponent for smooth 3-tap triplanar (e.g. 4.0).
+    hex_tiling: 0 off, > 0 enables Hex-Tiling anti-tiling blend sharpness / contrast.
+    dirt_amount: procedural cavity/AO & upward-slope dirt blend in `[0, 1]`.
+    dirt_color: procedural dirt linear albedo.
+    edge_wear: procedural curvature-driven edge wear blend in `[0, 1]`.
+    edge_wear_color: procedural exposed/worn linear albedo.
+    wetness: procedural wetness / puddle intensity in `[0, 1]`.
+    medium_priority: nested dielectric priority for solid transmissive media (higher wins).
+    flags: `LayerFlag` extension bits (`THIN_WALLED`, `SPECULAR_COLOR`, `SUBSURFACE`,
+      `PROCEDURAL_DR`).
+  """
+
+  specular_color: wp.vec3
+  subsurface_weight: wp.float32
+  subsurface_color: wp.vec3
+  subsurface_radius: wp.vec3
+  role_uv_bits: wp.uint32
+  triplanar_mode: wp.int32
+  triplanar_scale: wp.float32
+  triplanar_sharpness: wp.float32
+  hex_tiling: wp.float32
+  dirt_amount: wp.float32
+  dirt_color: wp.vec3
+  edge_wear: wp.float32
+  edge_wear_color: wp.vec3
+  wetness: wp.float32
+  medium_priority: wp.int32
+  flags: wp.int32
+
+
+def default_surface_ext() -> SurfaceExt:
+  """Returns a neutral `SurfaceExt` (identity specular colour, all extensions off)."""
+  ext = SurfaceExt()
+  ext.specular_color = wp.vec3(1.0, 1.0, 1.0)
+  ext.subsurface_weight = 0.0
+  ext.subsurface_color = wp.vec3(0.8, 0.8, 0.8)
+  ext.subsurface_radius = wp.vec3(0.0, 0.0, 0.0)
+  ext.role_uv_bits = wp.uint32(0)
+  ext.triplanar_mode = 0
+  ext.triplanar_scale = 1.0
+  ext.triplanar_sharpness = 4.0
+  ext.hex_tiling = 0.0
+  ext.dirt_amount = 0.0
+  ext.dirt_color = wp.vec3(0.12, 0.09, 0.06)
+  ext.edge_wear = 0.0
+  ext.edge_wear_color = wp.vec3(0.75, 0.75, 0.75)
+  ext.wetness = 0.0
+  ext.medium_priority = 0
+  ext.flags = 0
+  return ext
+
+
+@wp.func
+def _hash3(
+  # In:
+  p: wp.vec3i,
+) -> float:
+  """Deterministic 3D integer lattice hash in `[0, 1)` for procedural DR noise."""
+  h = wp.uint32(p[0]) * wp.uint32(374761393) + wp.uint32(p[1]) * wp.uint32(668265263) + wp.uint32(p[2]) * wp.uint32(2147483647)
+  h = (h ^ (h >> wp.uint32(13))) * wp.uint32(1274126177)
+  h = h ^ (h >> wp.uint32(16))
+  return float(h & wp.uint32(0xFFFFFF)) * wp.static(1.0 / 16777216.0)
+
+
+@wp.func
+def value_noise3(
+  # In:
+  p: wp.vec3,
+) -> float:
+  """Smooth 3D trilinear value noise in `[0, 1]` for procedural dirt and puddle modulation."""
+  ix = int(wp.floor(p[0]))
+  iy = int(wp.floor(p[1]))
+  iz = int(wp.floor(p[2]))
+  fx = p[0] - float(ix)
+  fy = p[1] - float(iy)
+  fz = p[2] - float(iz)
+  ux = fx * fx * (3.0 - 2.0 * fx)
+  uy = fy * fy * (3.0 - 2.0 * fy)
+  uz = fz * fz * (3.0 - 2.0 * fz)
+  c000 = _hash3(wp.vec3i(ix, iy, iz))
+  c100 = _hash3(wp.vec3i(ix + 1, iy, iz))
+  c010 = _hash3(wp.vec3i(ix, iy + 1, iz))
+  c110 = _hash3(wp.vec3i(ix + 1, iy + 1, iz))
+  c001 = _hash3(wp.vec3i(ix, iy, iz + 1))
+  c101 = _hash3(wp.vec3i(ix + 1, iy, iz + 1))
+  c011 = _hash3(wp.vec3i(ix, iy + 1, iz + 1))
+  c111 = _hash3(wp.vec3i(ix + 1, iy + 1, iz + 1))
+  x00 = c000 + (c100 - c000) * ux
+  x10 = c010 + (c110 - c010) * ux
+  x01 = c001 + (c101 - c001) * ux
+  x11 = c011 + (c111 - c011) * ux
+  y0 = x00 + (x10 - x00) * uy
+  y1 = x01 + (x11 - x01) * uy
+  return y0 + (y1 - y0) * uz
+
+
+@wp.func
+def _apply_procedural_dr_core(
+  # In:
+  base_color: wp.vec3,
+  roughness: float,
+  metallic: float,
+  reflectance: float,
+  occlusion: float,
+  world_pos: wp.vec3,
+  world_normal: wp.vec3,
+  curvature: float,
+  ext: SurfaceExt,
+) -> tuple[wp.vec3, float, float, float, wp.vec3]:
+  """Out-of-line procedural weathering core (compact args: avoids copying full `Surface`)."""
+  out_c = base_color
+  out_r = roughness
+  out_m = metallic
+  out_ref = reflectance
+  out_n = world_normal
+  n_val = value_noise3(world_pos * 2.5)
+  if ext.dirt_amount > 0.0:
+    cavity = wp.clamp(1.0 - occlusion, 0.0, 1.0)
+    up_dust = wp.clamp(world_normal[2], 0.0, 1.0)
+    dirt_mask = wp.clamp(ext.dirt_amount * wp.clamp(0.6 * cavity + 0.4 * up_dust * up_dust + 0.35 * n_val, 0.0, 1.0), 0.0, 1.0)
+    out_c = out_c + (ext.dirt_color - out_c) * dirt_mask
+    out_r = out_r + (0.92 - out_r) * dirt_mask
+    out_m = out_m * (1.0 - dirt_mask)
+  if ext.edge_wear > 0.0:
+    curv_mask = wp.clamp((wp.abs(curvature) - 0.15) * 2.0, 0.0, 1.0)
+    wear_mask = wp.clamp(ext.edge_wear * curv_mask * (0.65 + 0.35 * n_val), 0.0, 1.0)
+    out_c = out_c + (ext.edge_wear_color - out_c) * wear_mask
+    out_r = out_r + (0.22 - out_r) * wear_mask
+    out_m = out_m + (0.85 - out_m) * wear_mask
+  if ext.wetness > 0.0:
+    wet = wp.clamp(ext.wetness, 0.0, 1.0)
+    darken = 1.0 - 0.45 * wet * (1.0 - out_m)
+    out_c = out_c * darken
+    out_r = wp.max(out_r * (1.0 - 0.65 * wet), 0.045)
+    up_pool = wp.clamp((world_normal[2] - 0.75) * 4.0, 0.0, 1.0)
+    puddle_noise = value_noise3(wp.vec3(world_pos[0] * 1.5, world_pos[1] * 1.5, 0.0))
+    puddle = wp.clamp((wet * up_pool + 0.35 * puddle_noise - 0.55) * 3.0, 0.0, 1.0) * up_pool
+    if puddle > 0.0:
+      out_r = out_r + (0.05 - out_r) * puddle
+      out_ref = out_ref + (0.354 - out_ref) * puddle
+      out_m = out_m * (1.0 - puddle)
+      out_n = wp.normalize(out_n * (1.0 - puddle) + wp.vec3(0.0, 0.0, 1.0) * puddle)
+  return out_c, out_r, out_m, out_ref, out_n
+
+
+@wp.func(inline=True)
+def apply_procedural_dr(
+  # In:
+  surface: Surface,
+  world_pos: wp.vec3,
+  world_normal: wp.vec3,
+  curvature: float,
+  ext: SurfaceExt,
+) -> tuple[Surface, wp.vec3]:
+  """Applies procedural domain-randomization weathering driven by curvature, up-vector and AO."""
+  c, r, m, ref, out_n = _apply_procedural_dr_core(
+    surface.base_color,
+    surface.perceptual_roughness,
+    surface.metallic,
+    surface.reflectance,
+    surface.occlusion,
+    world_pos,
+    world_normal,
+    curvature,
+    ext,
+  )
+  surface.base_color = c
+  surface.perceptual_roughness = r
+  surface.metallic = m
+  surface.reflectance = ref
+  return surface, out_n
+
+
+@wp.func
+def ambient_normal(
+  # In:
+  smooth: wp.vec3,
+  mapped: wp.vec3,
+) -> wp.vec3:
+  """The ambient lookup normal (`Surface.ambient_normal`) of unit interpolated and mapped normals:
+  their half vector (the mapped one where they are opposite).
+
+  Why half-way: the ambient light varies with the normal far more than a normal map's footprint
+  can show at one sample per pixel. A probe volume's (or environment's) irradiance differs by
+  direction (a floor's up face sees the lit ceiling, its side faces the walls), so a fine map's
+  per-texel tilts turn into per-pixel grain (a carpet, rough plaster): the half vector keeps the
+  relief at a quarter of its contrast (sin^2 of half the tilt) and removes the grain.
+  """
+  h = smooth + mapped
+  if wp.length_sq(h) <= 1.0e-12:
+    return mapped
+  return wp.normalize(h)
 
 
 @wp.struct
@@ -140,6 +373,7 @@ class LayerConstants:
     wrap_tint: the cloth's subsurface tint saturate(tint + NoL) (Filament's cloth model).
     detail_uv: the detail normal map's UV transform applied to the material's base UVs.
     flags: LayerFlag bits.
+    ext: packed `SurfaceExt` scalars (0 bytes added to `LaunchParams`).
   """
 
   coat_darkening: wp.float32
@@ -147,6 +381,7 @@ class LayerConstants:
   wrap_tint: wp.vec3
   detail_uv: uv_xform
   flags: wp.int32
+  ext: SurfaceExt
 
 
 @wp.struct
@@ -156,7 +391,7 @@ class Materials:
   # Model:
   mesh_adr: wp.array1d[MeshAdr]
   mesh_vert: wp.array1d[wp.vec3]
-  mesh_normal: wp.array1d[wp.vec3]
+  mesh_normal: wp.array1d[wp.uint32]
   mesh_face: wp.array1d[wp.vec3i]
   material_texture: wp.array3d[wp.int32]
   # Texel map per material and TexRole (scale * texel + bias, `types.tex_affine`).
@@ -178,10 +413,11 @@ class Materials:
   # Render context:
   mesh_facetexcoord: wp.array1d[wp.vec3i]
   mesh_facenormal: wp.array1d[wp.vec3i]
-  mesh_texcoord: wp.array1d[wp.vec2]
+  mesh_texcoord: wp.array1d[wp.vec2s]
   material_base_metalness: wp.array2d[wp.float32]
   material_specular_roughness: wp.array2d[wp.float32]
   material_reflectance: wp.array2d[wp.float32]
+  material_shading: wp.array1d[wp.int32]
   instance_shading: wp.array2d[wp.int32]
   # Light standing for each instance's emission (emissive panels turned into lights), -1 none:
   # GI probe rays and reflection rays skip that emission while the light is active.
@@ -203,11 +439,14 @@ class Materials:
   material_alpha_cutoff: wp.array2d[wp.float32]
   material_uv_mapping: wp.array1d[MaterialUvMapping]
   mesh_uv_second: wp.array1d[wp.vec2i]
+  mip_coverage: wp.float32
   # Per (world, instance), its material's optics rows (`pipeline/upload/optics.py`, (1 or nworld,
   # max(ninstance, 1), OPTICS_ROWS)):
   # Beer-Lambert extinction and refraction index, read at transmissive layers; the rows a
   # surface's ShadingFlag.OPTICS bit selects (run-time data, no kernel key).
   instance_optics: wp.array2d[wp.vec4]
+  # Packed per-world / per-material surface realism descriptor (`SurfaceExt`, (0, 0) when off).
+  surface_ext: wp.array2d[SurfaceExt]
 
 
 @wp.struct
@@ -216,7 +455,7 @@ class RoughDiffuseMaterials:
 
   mesh_adr: wp.array1d[MeshAdr]
   mesh_vert: wp.array1d[wp.vec3]
-  mesh_normal: wp.array1d[wp.vec3]
+  mesh_normal: wp.array1d[wp.uint32]
   mesh_face: wp.array1d[wp.vec3i]
   material_texture: wp.array3d[wp.int32]
   material_tex_affine: wp.array3d[tex_affine]
@@ -234,10 +473,11 @@ class RoughDiffuseMaterials:
   material_emission: wp.array2d[wp.float32]
   mesh_facetexcoord: wp.array1d[wp.vec3i]
   mesh_facenormal: wp.array1d[wp.vec3i]
-  mesh_texcoord: wp.array1d[wp.vec2]
+  mesh_texcoord: wp.array1d[wp.vec2s]
   material_base_metalness: wp.array2d[wp.float32]
   material_specular_roughness: wp.array2d[wp.float32]
   material_reflectance: wp.array2d[wp.float32]
+  material_shading: wp.array1d[wp.int32]
   instance_shading: wp.array2d[wp.int32]
   instance_emitter_light: wp.array1d[wp.int32]
   material_mirror: wp.array2d[wp.float32]
@@ -249,11 +489,13 @@ class RoughDiffuseMaterials:
   material_alpha_cutoff: wp.array2d[wp.float32]
   material_uv_mapping: wp.array1d[MaterialUvMapping]
   mesh_uv_second: wp.array1d[wp.vec2i]
+  mip_coverage: wp.float32
   # Per (world, instance), its material's optics rows (`pipeline/upload/optics.py`, (1 or nworld,
   # max(ninstance, 1), OPTICS_ROWS)):
   # Beer-Lambert extinction and refraction index, read at transmissive layers; the rows a
   # surface's ShadingFlag.OPTICS bit selects (run-time data, no kernel key).
   instance_optics: wp.array2d[wp.vec4]
+  surface_ext: wp.array2d[SurfaceExt]
   material_diffuse_roughness: wp.array2d[wp.float32]
   material_diffuse_source: wp.array1d[wp.vec2]
 
@@ -265,7 +507,7 @@ class WeightedMaterials:
   # Model:
   mesh_adr: wp.array1d[MeshAdr]
   mesh_vert: wp.array1d[wp.vec3]
-  mesh_normal: wp.array1d[wp.vec3]
+  mesh_normal: wp.array1d[wp.uint32]
   mesh_face: wp.array1d[wp.vec3i]
   material_texture: wp.array3d[wp.int32]
   # Texel map per material and TexRole (scale * texel + bias, `types.tex_affine`).
@@ -287,10 +529,11 @@ class WeightedMaterials:
   # Render context:
   mesh_facetexcoord: wp.array1d[wp.vec3i]
   mesh_facenormal: wp.array1d[wp.vec3i]
-  mesh_texcoord: wp.array1d[wp.vec2]
+  mesh_texcoord: wp.array1d[wp.vec2s]
   material_base_metalness: wp.array2d[wp.float32]
   material_specular_roughness: wp.array2d[wp.float32]
   material_reflectance: wp.array2d[wp.float32]
+  material_shading: wp.array1d[wp.int32]
   instance_shading: wp.array2d[wp.int32]
   # Light standing for each instance's emission (emissive panels turned into lights), -1 none:
   # GI probe rays and reflection rays skip that emission while the light is active.
@@ -308,13 +551,14 @@ class WeightedMaterials:
   material_alpha_cutoff: wp.array2d[wp.float32]
   material_uv_mapping: wp.array1d[MaterialUvMapping]
   mesh_uv_second: wp.array1d[wp.vec2i]
+  mip_coverage: wp.float32
   # Per (world, instance), its material's optics rows (`pipeline/upload/optics.py`, (1 or nworld,
   # max(ninstance, 1), OPTICS_ROWS)):
   # Beer-Lambert extinction and refraction index, read at transmissive layers; the rows a
   # surface's ShadingFlag.OPTICS bit selects (run-time data, no kernel key).
   instance_optics: wp.array2d[wp.vec4]
+  surface_ext: wp.array2d[SurfaceExt]
   material_specular_weight: wp.array2d[wp.float32]
-  material_specular_models: wp.array1d[wp.int32]
 
 
 @wp.struct
@@ -323,7 +567,7 @@ class RoughWeightedMaterials:
 
   mesh_adr: wp.array1d[MeshAdr]
   mesh_vert: wp.array1d[wp.vec3]
-  mesh_normal: wp.array1d[wp.vec3]
+  mesh_normal: wp.array1d[wp.uint32]
   mesh_face: wp.array1d[wp.vec3i]
   material_texture: wp.array3d[wp.int32]
   material_tex_affine: wp.array3d[tex_affine]
@@ -341,10 +585,11 @@ class RoughWeightedMaterials:
   material_emission: wp.array2d[wp.float32]
   mesh_facetexcoord: wp.array1d[wp.vec3i]
   mesh_facenormal: wp.array1d[wp.vec3i]
-  mesh_texcoord: wp.array1d[wp.vec2]
+  mesh_texcoord: wp.array1d[wp.vec2s]
   material_base_metalness: wp.array2d[wp.float32]
   material_specular_roughness: wp.array2d[wp.float32]
   material_reflectance: wp.array2d[wp.float32]
+  material_shading: wp.array1d[wp.int32]
   instance_shading: wp.array2d[wp.int32]
   instance_emitter_light: wp.array1d[wp.int32]
   material_mirror: wp.array2d[wp.float32]
@@ -356,13 +601,14 @@ class RoughWeightedMaterials:
   material_alpha_cutoff: wp.array2d[wp.float32]
   material_uv_mapping: wp.array1d[MaterialUvMapping]
   mesh_uv_second: wp.array1d[wp.vec2i]
+  mip_coverage: wp.float32
   # Per (world, instance), its material's optics rows (`pipeline/upload/optics.py`, (1 or nworld,
   # max(ninstance, 1), OPTICS_ROWS)):
   # Beer-Lambert extinction and refraction index, read at transmissive layers; the rows a
   # surface's ShadingFlag.OPTICS bit selects (run-time data, no kernel key).
   instance_optics: wp.array2d[wp.vec4]
+  surface_ext: wp.array2d[SurfaceExt]
   material_specular_weight: wp.array2d[wp.float32]
-  material_specular_models: wp.array1d[wp.int32]
   material_diffuse_roughness: wp.array2d[wp.float32]
   material_diffuse_source: wp.array1d[wp.vec2]
 
@@ -375,7 +621,7 @@ class LayeredMaterials:
 
   mesh_adr: wp.array1d[MeshAdr]
   mesh_vert: wp.array1d[wp.vec3]
-  mesh_normal: wp.array1d[wp.vec3]
+  mesh_normal: wp.array1d[wp.uint32]
   mesh_face: wp.array1d[wp.vec3i]
   material_texture: wp.array3d[wp.int32]
   material_tex_affine: wp.array3d[tex_affine]
@@ -393,10 +639,11 @@ class LayeredMaterials:
   material_emission: wp.array2d[wp.float32]
   mesh_facetexcoord: wp.array1d[wp.vec3i]
   mesh_facenormal: wp.array1d[wp.vec3i]
-  mesh_texcoord: wp.array1d[wp.vec2]
+  mesh_texcoord: wp.array1d[wp.vec2s]
   material_base_metalness: wp.array2d[wp.float32]
   material_specular_roughness: wp.array2d[wp.float32]
   material_reflectance: wp.array2d[wp.float32]
+  material_shading: wp.array1d[wp.int32]
   instance_shading: wp.array2d[wp.int32]
   instance_emitter_light: wp.array1d[wp.int32]
   material_mirror: wp.array2d[wp.float32]
@@ -408,13 +655,14 @@ class LayeredMaterials:
   material_alpha_cutoff: wp.array2d[wp.float32]
   material_uv_mapping: wp.array1d[MaterialUvMapping]
   mesh_uv_second: wp.array1d[wp.vec2i]
+  mip_coverage: wp.float32
   # Per (world, instance), its material's optics rows (`pipeline/upload/optics.py`, (1 or nworld,
   # max(ninstance, 1), OPTICS_ROWS)):
   # Beer-Lambert extinction and refraction index, read at transmissive layers; the rows a
   # surface's ShadingFlag.OPTICS bit selects (run-time data, no kernel key).
   instance_optics: wp.array2d[wp.vec4]
+  surface_ext: wp.array2d[SurfaceExt]
   material_specular_weight: wp.array2d[wp.float32]
-  material_specular_models: wp.array1d[wp.int32]
   material_diffuse_roughness: wp.array2d[wp.float32]
   material_diffuse_source: wp.array1d[wp.vec2]
   # (world, material) OpenPBR anisotropy a in [-1, 1] (a < 0: the stretch turned a quarter turn,
@@ -432,7 +680,7 @@ class LayeredMaterials:
   cloth_lut: wp.Texture2D
   # Per-vertex UV tangents (xyz, w: bitangent handedness), addressed like `mesh_normal`
   # (`MeshAdr.normal`, `mesh_facenormal`); empty without Features.specular_anisotropy.
-  mesh_tangent: wp.array1d[wp.vec4]
+  mesh_tangent: wp.array1d[wp.uint32]
 
 
 # A closed set: every callable receives the carrier selected by the same Features.
@@ -516,8 +764,8 @@ def _specular_weight[M: WeightedMaterials | RoughWeightedMaterials | LayeredMate
   """(canonical specular weight, ShadingFlag model bits) of material `mat_id` (weight 1 without a
   material; an invalid weight reads 0)."""
   flags = wp.int32(0)
-  if mat_id >= 0 and mat_id < mats.material_specular_models.shape[0]:
-    flags = mats.material_specular_models[mat_id]
+  if mat_id >= 0 and mat_id < mats.material_shading.shape[0]:
+    flags = mats.material_shading[mat_id]
   value = material_value(mats.material_specular_weight, worldid, mat_id, 1.0)
   if not wp.isfinite(value) or value < 0.0:
     return 0.0, flags  # The asynchronous range validator reports the invalid input.
@@ -571,6 +819,7 @@ class Lobes:
 
   bits: wp.int32
   bits2: wp.int32
+  instance_id: wp.int32
   perceptual_roughness: wp.float32
   alpha: wp.float32
   f0: wp.vec3
@@ -613,6 +862,17 @@ class Lobes:
   # The coat's shading normal and its NoV (Features.coat_normal; else the base's).
   coat_normal: wp.vec3
   coat_nov: float
+  # OpenPBR F82-tint grazing colour for metals (active when `has_f82_tint` is True so
+  # zero-initialized `Lobes()` stays standard Schlick) and metalness.
+  has_f82_tint: bool
+  f82_tint: wp.vec3
+  metallic: wp.float32
+  # Thin-walled foliage translucency & SSS diffusion inputs carried into light / ambient loops.
+  subsurface_weight: wp.float32
+  subsurface_color: wp.vec3
+  thin_walled: bool
+  back_origin: wp.vec3
+  thin_walled_diffuse: wp.vec3
 
 
 # shading_lobes(dfg_lut, surface, nov) -> Lobes (`make_shading_lobes`).
@@ -653,7 +913,7 @@ def make_shading_lobes(  # noqa: C901, PLR0915 (one static branch and class gate
   gate = toggles.bound_on(bound)
   field = toggles.bound_on(bound, high=True)  # the specular weight's field bit (`toggles.MAT_SPECULAR_WEIGHT`)
 
-  @wp.func
+  @wp.func(inline=not (fuzz or specular_anisotropy))
   def shading_lobes(  # noqa: C901, PLR0915 (one static branch and class gate per lobe / role)
     # Model:
     dfg_lut: wp.Texture2D,
@@ -665,6 +925,7 @@ def make_shading_lobes(  # noqa: C901, PLR0915 (one static branch and class gate
     lobes = Lobes()
     lobes.bits = surface.bits
     lobes.bits2 = surface.bits2
+    lobes.instance_id = surface.instance_id
     materials_on = False
     if wp.static(specular_weight or diffuse_roughness):
       materials_on = gate(surface.bits, wp.static(toggles.CLASS_MATERIALS))
@@ -672,20 +933,56 @@ def make_shading_lobes(  # noqa: C901, PLR0915 (one static branch and class gate
     if wp.static(specular_anisotropy or fuzz or coat_layer or coat_normal):
       layered_on = gate(surface.bits, wp.static(toggles.CLASS_LAYERS))
     pr, alpha = brdf.roughness_to_alpha(surface.perceptual_roughness)
+    if wp.static(specular_anisotropy):
+      # Widen isotropic roughness for anisotropic spec-AA BEFORE `sample_dfg` / `energy_comp` /
+      # `diffuse_color`; `_anisotropic_lobe` reads raw `surface.perceptual_roughness` for the split.
+      if layered_on and surface.anisotropy > 0.0 and surface.spec_aa_var > 0.0:
+        alpha = wp.sqrt(wp.min(alpha * alpha + surface.spec_aa_var, 1.0))
+        pr = wp.sqrt(alpha)
     lobes.perceptual_roughness = pr
     lobes.alpha = alpha
-    lobes.f0 = brdf.surface_f0(surface.base_color, surface.metallic, surface.reflectance)
-    dfg = ibl.sample_dfg(dfg_lut, nov, pr)
-    lobes.energy_comp = brdf.energy_compensation(lobes.f0, dfg)
+    lobes.metallic = surface.metallic
+    sc = surface.specular_color
+    has_tint = surface.has_specular_color and (sc[0] != 1.0 or sc[1] != 1.0 or sc[2] != 1.0)
+    if has_tint:
+      lobes.f0 = brdf.surface_f0_tinted(surface.base_color, surface.metallic, surface.reflectance, sc)
+      lobes.f82_tint = brdf.f82_tint_for_surface(surface.metallic, sc)
+      lobes.has_f82_tint = surface.metallic > 0.0
+    else:
+      lobes.f0 = brdf.surface_f0(surface.base_color, surface.metallic, surface.reflectance)
+      lobes.f82_tint = wp.vec3(1.0)
+      lobes.has_f82_tint = False
+    lobes.subsurface_weight = surface.subsurface_weight
+    lobes.subsurface_color = surface.subsurface_color
+    lobes.thin_walled = surface.thin_walled
+    lobes.back_origin = surface.back_origin
+    dfg_ms = ibl.sample_dfg_ms(dfg_lut, nov, pr)
+    dfg = wp.vec2(dfg_ms[0], dfg_ms[1])
+    f90_d = wp.vec3(1.0)
+    f0_m = surface.base_color
+    f90_m = wp.vec3(1.0)
     curve = False
     if wp.static(specular_curve):
       curve = gate(surface.bits, wp.static(toggles.SCENE_SPECULAR_CURVE))
     if curve:
       lobes.f90 = surface.f90
       lobes.spec_albedo = brdf.specular_albedo_rgb(lobes.f0, lobes.f90, dfg)
+      if surface.has_specular_curve:
+        f90_d = wp.vec3(
+          wp.min(2.0 * surface.reflectance * surface.reflectance, 1.0) * wp.max(1.0 - surface.perceptual_roughness, 0.0)
+        )
+        f90_m = surface.base_color
     else:
       lobes.f90 = wp.vec3(1.0)
       lobes.spec_albedo = brdf.specular_albedo(lobes.f0, dfg)
+    if lobes.has_f82_tint:
+      unw_albedo = wp.max(
+        lobes.spec_albedo - brdf.f82_dip(lobes.f0, lobes.f90, lobes.f82_tint, nov) * dfg[1],
+        wp.vec3(0.0),
+      )
+      lobes.energy_comp = brdf.energy_compensation_openpbr_f82(lobes.f0, lobes.f90, lobes.f82_tint, dfg_ms, unw_albedo)
+    else:
+      lobes.energy_comp = brdf.energy_compensation_openpbr(lobes.f0, lobes.f90, dfg_ms, lobes.spec_albedo)
     if wp.static(specular_weight):
       # Off in the word, the weight was never read (`evaluate.eval_surface`): the scene build's
       # unweighted lobes.
@@ -694,19 +991,39 @@ def make_shading_lobes(  # noqa: C901, PLR0915 (one static branch and class gate
         weighted_f0, weighted_f90 = brdf.weighted_fresnel(
           surface.base_color, surface.metallic, surface.reflectance, surface.specular_weight
         )
+        if has_tint:
+          d_scalar = wp.static(brdf.DIELECTRIC_F0_SCALE) * surface.reflectance * surface.reflectance
+          f0_d_t = wp.vec3(
+            wp.clamp(d_scalar * sc[0], 0.0, 1.0),
+            wp.clamp(d_scalar * sc[1], 0.0, 1.0),
+            wp.clamp(d_scalar * sc[2], 0.0, 1.0),
+          )
+          weighted_f0 = surface.base_color * (surface.metallic * surface.specular_weight) + f0_d_t * (1.0 - surface.metallic)
         lobes.f0 = weighted_f0
         lobes.f90 = weighted_f90
         lobes.spec_albedo = brdf.specular_albedo_rgb(lobes.f0, lobes.f90, dfg)
+        f90_d = wp.vec3(wp.where(surface.reflectance > 0.0, 1.0, 0.0))
+        f0_m = surface.base_color * surface.specular_weight
+        f90_m = wp.vec3(surface.specular_weight)
+    if lobes.has_f82_tint:
+      # Apply OpenPBR F82-tint grazing dip to the split-sum IBL specular directional albedo.
+      lobes.spec_albedo = wp.max(
+        lobes.spec_albedo - brdf.f82_dip(lobes.f0, lobes.f90, lobes.f82_tint, nov) * dfg[1],
+        wp.vec3(0.0),
+      )
     if wp.static(unlit_emission):
       if surface.unlit:
         lobes.f0 = wp.vec3(0.0)
         lobes.f90 = wp.vec3(0.0)
         lobes.spec_albedo = wp.vec3(0.0)
+        f90_d = wp.vec3(0.0)
+        f0_m = wp.vec3(0.0)
+        f90_m = wp.vec3(0.0)
     # Energy-conserving coupling: the diffuse lobe gets what the dielectric's compensated
     # (multiscatter) specular leaves, E_ss x the compensation (a white non-absorbing dielectric's
     # furnace albedo is exactly 1); a partly metallic surface blends its two specular albedos
     # (`_metal_mix`).
-    reflected, comp = _metal_mix(surface, lobes, dfg)
+    reflected, comp = _metal_mix(surface, lobes, dfg_ms, f90_d, f0_m, f90_m, nov)
     lobes.energy_comp = comp
     lobes.diffuse_color = brdf.coupled_diffuse(surface.base_color, surface.metallic, reflected)
     if wp.static(diffuse_roughness):
@@ -733,6 +1050,15 @@ def make_shading_lobes(  # noqa: C901, PLR0915 (one static branch and class gate
         if wp.static(diffuse_roughness):  # zero without the materials class
           lobes.diffuse_single = lobes.diffuse_single * surface.alpha
           lobes.diffuse_multi = lobes.diffuse_multi * surface.alpha
+    if surface.thin_walled and surface.subsurface_weight > 0.0:
+      # Energy conservation for thin-walled foliage: split diffuse between front reflection
+      # `(1 - w)` and back-side transmission `w` (keeping unscaled base for translucency).
+      w_sss = wp.clamp(surface.subsurface_weight, 0.0, 1.0)
+      lobes.thin_walled_diffuse = lobes.diffuse_color
+      lobes.diffuse_color = lobes.diffuse_color * (1.0 - w_sss)
+      if wp.static(diffuse_roughness):
+        lobes.diffuse_single = lobes.diffuse_single * (1.0 - w_sss)
+        lobes.diffuse_multi = lobes.diffuse_multi * (1.0 - w_sss)
     if wp.static(specular_anisotropy):
       if layered_on:
         lobes = _anisotropic_lobe(surface, lobes)
@@ -748,7 +1074,7 @@ def make_shading_lobes(  # noqa: C901, PLR0915 (one static branch and class gate
         if wp.static(coat_layer or coat_normal):
           openpbr = layered_on
         if openpbr:
-          lobes = _coat_lobe(dfg_lut, surface, nov, lobes)
+          lobes = _coat_lobe(dfg_lut, surface, lobes)
         else:
           pr_c, alpha_c = brdf.roughness_to_alpha(surface.clearcoat_roughness)
           dfg_c = ibl.sample_dfg(dfg_lut, nov, pr_c)
@@ -766,31 +1092,65 @@ def _metal_mix(
   # In:
   surface: Surface,
   lobes: Lobes,
-  dfg: wp.vec2,
+  dfg_ms: wp.vec4,
+  f90_d: wp.vec3,
+  f0_m: wp.vec3,
+  f90_m: wp.vec3,
+  nov: wp.float32,
 ) -> tuple[wp.vec3, wp.vec3]:
   """(the dielectric lobe's compensated albedo E_d ec_d: what the diffuse lobe is coupled to, the
   specular lobe's compensation) of a surface of metalness m. A metal / dielectric mix is two lobes:
   its specular albedo is (1 - m) E_d ec_d + m E_m ec_m, its diffuse (1 - m)(1 - E_d ec_d). One
   GGX lobe of the mixed F0 has the albedo E(F0) (linear in F0) but a compensation ec(F0) and a
   coupling 1 - E(F0) ec(F0) that are not: a white half-metal kept 69-76 % of a white furnace.
-  The mixed lobe keeps its shape and is compensated to the blended albedo; m = 0 and m = 1 are the
-  single lobes, unchanged."""
+  The dielectric lobe uses its own grazing `f90_d` (no metallic grazing leak) and the metal lobe
+  computes Adobe OpenPBR 1.1 multi-scatter compensation from its unweighted `surface.base_color`
+  (with OpenPBR F82 edge-tint dip applied when `lobes.has_f82_tint` so partial metals keep their
+  grazing dip in IBL) so energy conservation and `metallic -> 1.0` continuity hold under
+  `specular_weight` / `specular_curve`."""
   m = surface.metallic
-  f0_d = wp.vec3(wp.static(brdf.DIELECTRIC_F0_SCALE) * surface.reflectance * surface.reflectance)
-  reflected = wp.cw_mul(brdf.specular_albedo_rgb(f0_d, lobes.f90, dfg), brdf.energy_compensation(f0_d, dfg))
+  dfg = wp.vec2(dfg_ms[0], dfg_ms[1])
+  d_scalar = wp.static(brdf.DIELECTRIC_F0_SCALE) * surface.reflectance * surface.reflectance
+  f0_d = wp.vec3(d_scalar)
+  if surface.has_specular_color:
+    sc = surface.specular_color
+    f0_d = wp.vec3(
+      wp.clamp(d_scalar * sc[0], 0.0, 1.0),
+      wp.clamp(d_scalar * sc[1], 0.0, 1.0),
+      wp.clamp(d_scalar * sc[2], 0.0, 1.0),
+    )
+  spec_d = brdf.specular_albedo_rgb(f0_d, f90_d, dfg)
+  comp_d = brdf.energy_compensation_openpbr(f0_d, f90_d, dfg_ms, spec_d)
+  reflected = wp.cw_mul(spec_d, comp_d)
+  reflected = wp.min(wp.max(reflected, wp.vec3(0.0)), wp.vec3(1.0))
   comp = lobes.energy_comp
   if m > 0.0 and m < 1.0:
-    # The metal lobe's F0: the mixed F0 less the dielectric's share (any specular weight kept).
-    f0_m = (lobes.f0 - f0_d * (1.0 - m)) / m
-    e_m = wp.cw_mul(brdf.specular_albedo_rgb(f0_m, wp.vec3(1.0), dfg), brdf.energy_compensation(f0_m, dfg))
+    spec_m = brdf.specular_albedo_rgb(f0_m, f90_m, dfg)
+    f90_m_unw = wp.where(
+      surface.has_specular_curve and surface.preserve_specular_coefficients, surface.base_color, wp.vec3(1.0)
+    )
+    unw_m = brdf.specular_albedo_rgb(surface.base_color, f90_m_unw, dfg)
+    if lobes.has_f82_tint:
+      spec_m = wp.max(spec_m - brdf.f82_dip(f0_m, f90_m, surface.specular_color, nov) * dfg[1], wp.vec3(0.0))
+      unw_m = wp.max(
+        unw_m - brdf.f82_dip(surface.base_color, f90_m_unw, surface.specular_color, nov) * dfg[1], wp.vec3(0.0)
+      )
+      comp_m = brdf.energy_compensation_openpbr_f82(
+        surface.base_color, f90_m_unw, surface.specular_color, dfg_ms, unw_m
+      )
+    else:
+      comp_m = brdf.energy_compensation_openpbr(surface.base_color, f90_m_unw, dfg_ms, unw_m)
+    e_m = wp.cw_mul(spec_m, comp_m)
     target = reflected * (1.0 - m) + e_m * m
     albedo = lobes.spec_albedo
-    for c in range(3):
-      if albedo[c] > 1.0e-6:
-        comp[c] = target[c] / albedo[c]
+    c0 = wp.where(albedo[0] > 1.0e-6, target[0] / wp.max(albedo[0], 1.0e-6), comp[0])
+    c1 = wp.where(albedo[1] > 1.0e-6, target[1] / wp.max(albedo[1], 1.0e-6), comp[1])
+    c2 = wp.where(albedo[2] > 1.0e-6, target[2] / wp.max(albedo[2], 1.0e-6), comp[2])
+    comp = wp.vec3(c0, c1, c2)
   return reflected, comp
 
 
+@specialize
 def make_relative_emission(f: Features):
   """relative_emission(relative, surface) -> the emission mode of `surface`
   (`tables.emission_radiance`): `relative` (`Params.relative_emission`), display-relative for an
@@ -854,12 +1214,22 @@ def _anisotropic_lobe(
   lobes: Lobes,
 ) -> Lobes:
   """`lobes` with the anisotropic GGX roughness (α_t, α_b) of `surface.anisotropy` (OpenPBR's
-  mapping, `brdf.anisotropic_alpha`) in the surface's tangent frame; isotropic at 0."""
+  mapping, `brdf.anisotropic_alpha`) in the surface's tangent frame; adds deferred geometric
+  curvature variance `surface.spec_aa_var` in quadrature AFTER the split from the raw roughness so
+  `(1 - a)` never crushes AA variance."""
   if surface.anisotropy > 0.0:
-    ab = brdf.anisotropic_alpha(lobes.alpha, surface.anisotropy)
+    _raw_pr, raw_alpha = brdf.roughness_to_alpha(surface.perceptual_roughness)
+    ab = brdf.anisotropic_alpha(raw_alpha, surface.anisotropy)
+    k2 = surface.spec_aa_var
+    if k2 > 0.0:
+      lobes.alpha_t = wp.sqrt(wp.min(ab[0] * ab[0] + k2, 1.0))
+      lobes.alpha_b = wp.sqrt(wp.min(ab[1] * ab[1] + k2, 1.0))
+      lobes.alpha = wp.sqrt(wp.min(raw_alpha * raw_alpha + k2, 1.0))
+      lobes.perceptual_roughness = wp.sqrt(lobes.alpha)
+    else:
+      lobes.alpha_t = ab[0]
+      lobes.alpha_b = ab[1]
     lobes.anisotropy = surface.anisotropy
-    lobes.alpha_t = ab[0]
-    lobes.alpha_b = ab[1]
     lobes.tangent = surface.tangent
     lobes.bitangent = surface.bitangent
   return lobes
@@ -877,6 +1247,8 @@ def _fuzz_lobe(
   held at 1) and the scale 1 - F E of every layer below. Also the cloth wrap of the diffuse."""
   lobes.under_fuzz = 1.0
   lobes.fuzz_norm = 1.0
+  lobes.wrap = surface.wrap
+  lobes.wrap_tint = surface.wrap_tint
   if surface.fuzz_weight > 0.0:
     e = surface.fuzz_albedo
     lobes.fuzz_weight = surface.fuzz_weight
@@ -886,8 +1258,6 @@ def _fuzz_lobe(
     if e > 1.0:
       lobes.fuzz_norm = 1.0 / e
     lobes.under_fuzz = 1.0 - surface.fuzz_weight * lobes.fuzz_albedo
-    lobes.wrap = surface.wrap
-    lobes.wrap_tint = surface.wrap_tint
   return lobes
 
 
@@ -901,7 +1271,10 @@ def coat_transmittance(
 ) -> wp.vec3:
   """OpenPBR's coat absorption T^(1 / mu_i' + 1 / mu_o') with T² = `coat_color` (the
   transmittance at normal incidence), mu' the refracted cosines sqrt(1 - (1 - mu²) / η²)."""
-  inv_eta2 = 1.0 / (coat_ior * coat_ior)
+  if coat_color[0] >= 0.9999 and coat_color[1] >= 0.9999 and coat_color[2] >= 0.9999:
+    return wp.vec3(1.0)
+  eta = wp.max(coat_ior, 1.0e-3)
+  inv_eta2 = 1.0 / (eta * eta)
   ti = wp.sqrt(wp.max(1.0 - (1.0 - mu_i * mu_i) * inv_eta2, 1.0e-4))
   to = wp.sqrt(wp.max(1.0 - (1.0 - mu_o * mu_o) * inv_eta2, 1.0e-4))
   k = 0.5 * (1.0 / ti + 1.0 / to)
@@ -916,7 +1289,6 @@ def _coat_lobe(
   dfg_lut: wp.Texture2D,
   # In:
   surface: Surface,
-  nov: float,
   lobes: Lobes,
 ) -> Lobes:
   """`lobes` with the coat of its own IOR (Schlick F0((n - 1) / (n + 1))²), normal and, for an
@@ -937,22 +1309,26 @@ def _coat_lobe(
   lobes.coat_albedo = surface.clearcoat * (dfg_c[0] * (1.0 - f0) + dfg_c[1] * f0)
   lobes.coat_openpbr = surface.coat_openpbr
   lobes.coat_color = surface.coat_color
-  lobes.coat_ior = surface.coat_ior
+  lobes.coat_ior = wp.max(surface.coat_ior, 1.0e-3)
   lobes.coat_darkening = wp.vec3(1.0)
   if surface.coat_openpbr and surface.coat_darkening > 0.0:
-    x = 1.0 - wp.clamp(nov, 0.0, 1.0)
+    x = 1.0 - wp.clamp(surface.coat_nov, 0.0, 1.0)
     x2 = x * x
     k_s = f0 + (1.0 - f0) * (x2 * x2 * x)
     eta = wp.max(surface.coat_ior, 1.0e-3)
-    k_r = 1.0 - (1.0 - brdf.fresnel_average(eta)) / (eta * eta)
-    k = k_s + (k_r - k_s) * lobes.perceptual_roughness
+    k_r = wp.where(
+      eta >= 1.0,
+      1.0 - (1.0 - brdf.fresnel_average(eta)) / (eta * eta),
+      brdf.fresnel_average(1.0 / eta),
+    )
+    k = wp.clamp(k_s + (k_r - k_s) * lobes.perceptual_roughness, 0.0, 0.9999)
     # The base's albedo with its multiple scattering: a white non-absorbing base (E_b = 1) is
     # not darkened (with the single-scatter albedo a white rough metal under a clear coat lost up
     # to 55 % in a white furnace).
     e_b = wp.cw_mul(lobes.spec_albedo, lobes.energy_comp) + lobes.diffuse_color
     amount = surface.clearcoat * surface.coat_darkening
     for c in range(3):
-      delta = (1.0 - k) / (1.0 - wp.min(e_b[c], 1.0) * k)
+      delta = (1.0 - k) / wp.max(1.0 - wp.min(e_b[c], 1.0) * k, 1.0e-4)
       lobes.coat_darkening[c] = 1.0 + (delta - 1.0) * amount
   return lobes
 
@@ -968,8 +1344,7 @@ def coat_base_scale(
   x its darkening, T its transmittance along both directions; a glTF coat 1 - C E_coat(NoV)."""
   if lobes.coat_openpbr:
     t = coat_transmittance(lobes.coat_color, lobes.coat_ior, nol, lobes.coat_nov)
-    e = lobes.coat_albedo / lobes.coat
-    return wp.cw_mul(wp.vec3(1.0 - lobes.coat) + t * (lobes.coat * (1.0 - e)), lobes.coat_darkening)
+    return wp.cw_mul(wp.vec3(1.0 - lobes.coat) + t * (lobes.coat - lobes.coat_albedo), lobes.coat_darkening)
   return wp.vec3(1.0 - lobes.coat_albedo)
 
 
@@ -1030,3 +1405,29 @@ def make_layers(*, clearcoat: bool, layered_coat: bool, fuzz: bool, bound: int):
 def layers_of(f: Features) -> Layers:
   """`make_layers` of the layers Features `f` compiles in."""
   return make_layers(clearcoat=f.clearcoat, layered_coat=f.coat_layer or f.coat_normal, fuzz=f.fuzz, bound=f.bound)
+
+
+@wp.func(inline=True)
+@device_generic
+def scalar_emission[M: MaterialTables](
+  # Model:
+  mats: M,
+  # In:
+  worldid: wp.int32,
+  mat_id: wp.int32,
+  base_color: wp.vec3,
+  emission: wp.float32,
+) -> wp.vec3:
+  """Emitted radiance when no emissive texture was sampled (`emission > 0`).
+
+  Host materials with a constant emission color store their normalised RGB tint in
+  `material_tex_affine[w, mat_id, TexRole.EMISSIVE]` row 0 with a non-zero sentinel in
+  `affine[1][3]`, keeping `TexRole.EMISSIVE` unbound (`texid = -1`, no 1x1 white texture).
+  MuJoCo materials leave `TEX_IDENTITY` (`affine[1][3] == 0`) so emission scales `base_color`.
+  """
+  if mat_id >= 0 and mats.material_tex_affine.shape[0] > 0 and mats.material_tex_affine.shape[2] > wp.static(_ROLE_EMISSIVE):
+    affine_world = table_row(worldid, mats.material_tex_affine.shape[0])
+    affine = mats.material_tex_affine[affine_world, mat_id, wp.static(_ROLE_EMISSIVE)]
+    if affine[1][3] != 0.0:
+      return wp.vec3(affine[0][0], affine[0][1], affine[0][2]) * emission
+  return base_color * emission

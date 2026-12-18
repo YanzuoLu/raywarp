@@ -41,7 +41,7 @@ def as_xform(xform: XformLike) -> np.ndarray[[3, 4], np.dtype[np.float32]]:
   m = np.asarray(xform, dtype=np.float64)
   if m.shape not in ((3, 4), (4, 4)):
     raise ValueError(f"xform must have shape (3, 4) or (4, 4), got {m.shape}")
-  if m.shape == (4, 4) and not np.array_equal(m[3], (0.0, 0.0, 0.0, 1.0)):
+  if m.shape == (4, 4) and not np.allclose(m[3], (0.0, 0.0, 0.0, 1.0), atol=1e-5, rtol=0.0):
     raise ValueError("xform must have affine last row (0, 0, 0, 1)")
   with np.errstate(over="ignore"):
     stored = np.ascontiguousarray(m[:3, :], dtype=np.float32)

@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
   from raywarp._base.dims import Ids
   from raywarp.core.pipeline.frame import Frame
-  from raywarp.core.trace.optix.device.programs import SceneFlags
+  from raywarp.core.trace.optix.device.thin_programs import SceneFlags
   from raywarp.scene.model.types import InstanceId
 
 

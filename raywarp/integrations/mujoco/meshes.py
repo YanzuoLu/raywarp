@@ -17,6 +17,9 @@ import warp as wp
 from raywarp._base.dims import Mask
 from raywarp.core.pipeline.gpu_scene.gpu_scene import Meshes
 from raywarp.core.pipeline.platform.device import host_copy
+from raywarp.core.pipeline.upload.mesh_lod import OptimizedMesh, optimize_mesh
+from raywarp.core.pipeline.upload.options import MeshLod
+from raywarp.core.shade.materials import octahedral
 from raywarp.integrations.mujoco.hfield import HeightFields
 from raywarp.scene.model.types import MeshId
 
@@ -84,9 +87,107 @@ def _index_table(
   return face if np.array_equal(index, faces) else wp.array(index, dtype=wp.vec3i, device=device)
 
 
-def meshes(mjm: mujoco.MjModel, m: mjw.Model, hfields: HeightFields, *, device: wp.Device) -> Meshes:
+def _meshes_with_lod(
+  mjm: mujoco.MjModel, hfields: HeightFields, *, lod: MeshLod, device: wp.Device
+) -> Meshes:
+  """Core `Meshes` of a MuJoCo model with `SceneOptions.mesh_lod` applied to each mesh."""
+  pts_list: list[np.ndarray[[int, 3], np.dtype[np.float32]]] = []
+  face_list: list[np.ndarray[[int, 3], np.dtype[np.int32]]] = []
+  nrm_list: list[np.ndarray[[int, 3], np.dtype[np.float32]]] = []
+  nidx_list: list[np.ndarray[[int, 3], np.dtype[np.int32]]] = []
+  uv_list: list[np.ndarray[[int, 2], np.dtype[np.float32]]] = []
+  uidx_list: list[np.ndarray[[int, 3], np.dtype[np.int32]]] = []
+  vertadr = np.zeros(mjm.nmesh, dtype=np.int32)
+  faceadr = np.zeros(mjm.nmesh, dtype=np.int32)
+  normaladr = np.full(mjm.nmesh, -1, dtype=np.int32)
+  texadr = np.full(mjm.nmesh, -1, dtype=np.int32)
+  uv_slices: list[tuple[int, int]] = []
+  va = fa = na = ua = 0
+  for mid in range(mjm.nmesh):
+    v0, nv = int(mjm.mesh_vertadr[mid]), int(mjm.mesh_vertnum[mid])
+    f0, nf = int(mjm.mesh_faceadr[mid]), int(mjm.mesh_facenum[mid])
+    n0, nn = int(mjm.mesh_normaladr[mid]), int(mjm.mesh_normalnum[mid])
+    u0, nu = int(mjm.mesh_texcoordadr[mid]), int(mjm.mesh_texcoordnum[mid])
+    raw = OptimizedMesh(
+      points=np.ascontiguousarray(mjm.mesh_vert[v0 : v0 + nv], dtype=np.float32).reshape(-1, 3),
+      tris=np.ascontiguousarray(mjm.mesh_face[f0 : f0 + nf], dtype=np.int32).reshape(-1, 3),
+      normals=np.ascontiguousarray(mjm.mesh_normal[n0 : n0 + nn], dtype=np.float32).reshape(-1, 3) if nn > 0 else None,
+      normal_idx=np.ascontiguousarray(mjm.mesh_facenormal[f0 : f0 + nf], dtype=np.int32).reshape(-1, 3) if nn > 0 else None,
+      uvs=(
+        np.ascontiguousarray(mjm.mesh_texcoord[u0 : u0 + nu], dtype=np.float32).reshape(-1, 2) if u0 >= 0 and nu > 0 else None
+      ),
+      uv_idx=(
+        np.ascontiguousarray(mjm.mesh_facetexcoord[f0 : f0 + nf], dtype=np.int32).reshape(-1, 3) if u0 >= 0 and nu > 0 else None
+      ),
+    )
+    opt = optimize_mesh(raw, lod)
+    vertadr[mid], faceadr[mid] = va, fa
+    pts_list.append(opt.points)
+    face_list.append(opt.tris)
+    if opt.normals is not None and opt.normal_idx is not None:
+      normaladr[mid] = na
+      nrm_list.append(opt.normals)
+      nidx_list.append(opt.normal_idx)
+      na += len(opt.normals)
+    else:
+      nidx_list.append(opt.tris)
+    if opt.uvs is not None and opt.uv_idx is not None:
+      texadr[mid] = ua
+      uv_slices.append((ua, len(opt.uvs)))
+      uv_list.append(opt.uvs)
+      uidx_list.append(opt.uv_idx)
+      ua += len(opt.uvs)
+    else:
+      uv_slices.append((-1, 0))
+      uidx_list.append(opt.tris)
+    va += len(opt.points)
+    fa += len(opt.tris)
+
+  all_pts = np.concatenate(pts_list) if pts_list else np.zeros((0, 3), dtype=np.float32)
+  all_faces = np.concatenate(face_list) if face_list else np.zeros((0, 3), dtype=np.int32)
+  all_nrm = np.concatenate(nrm_list) if nrm_list else np.zeros((1, 3), dtype=np.float32)
+  all_nidx = np.concatenate(nidx_list) if nidx_list else np.zeros((0, 3), dtype=np.int32)
+  all_uv = np.concatenate(uv_list) if uv_list else np.zeros((1, 2), dtype=np.float32)
+  all_uidx = np.concatenate(uidx_list) if uidx_list else np.zeros((0, 3), dtype=np.int32)
+  packed_normals = octahedral.pack_normals_host(all_nrm)
+  packed_uvs, uv_range = octahedral.pack_uvs_host(all_uv, uv_slices)
+  face_wp = wp.array(all_faces, dtype=wp.vec3i, device=device)
+  return Meshes(
+    vertadr=wp.array(vertadr, dtype=int, device=device),
+    faceadr=wp.array(faceadr, dtype=int, device=device),
+    normaladr=wp.array(normaladr, dtype=int, device=device),
+    vert=wp.array(all_pts, dtype=wp.vec3, device=device),
+    normal=wp.array(packed_normals, dtype=wp.uint32, device=device),
+    face=face_wp,
+    facenormal=face_wp if np.array_equal(all_nidx, all_faces) else wp.array(all_nidx, dtype=wp.vec3i, device=device),
+    facetexcoord=face_wp if np.array_equal(all_uidx, all_faces) else wp.array(all_uidx, dtype=wp.vec3i, device=device),
+    texcoord=wp.array(packed_uvs, dtype=wp.vec2s, device=device),
+    texcoord_adr=wp.array(texadr, dtype=int, device=device),
+    coloradr=wp.full(max(mjm.nmesh, 1), -1, dtype=int, device=device),
+    facecolor=face_wp,
+    color=wp.ones(1, dtype=wp.vec4, device=device),
+    points=pts_list,
+    faces=face_list,
+    uv_range=uv_range,
+    hfield_bvh_id=hfields.bvh_id,
+    hfield_bounds_size=hfields.half,
+    hfield_registry=dict(zip(hfields.ids, hfields.meshes, strict=True)),
+    hfield_nodes=hfields.nodes.addresses,
+  )
+
+
+def meshes(
+  mjm: mujoco.MjModel,
+  m: mjw.Model,
+  hfields: HeightFields,
+  *,
+  device: wp.Device,
+  mesh_lod: MeshLod | None = None,
+) -> Meshes:
   """The core meshes of the model: `m`'s arrays, host copies for the BLASes, the height fields
-  (the tables MuJoCo Warp lacks on `device`, `m`'s)."""
+  (the tables MuJoCo Warp lacks on `device`, `m`'s); applies `mesh_lod` when provided."""
+  if mesh_lod is not None and mjm.nmesh > 0:
+    return _meshes_with_lod(mjm, hfields, lod=mesh_lod, device=device)
   points = [mjm.mesh_vert[a : a + n] for a, n in zip(mjm.mesh_vertadr, mjm.mesh_vertnum, strict=True)]
   faces = [mjm.mesh_face[a : a + n] for a, n in zip(mjm.mesh_faceadr, mjm.mesh_facenum, strict=True)]
   reframed = mesh_frames(mjm)
@@ -95,22 +196,26 @@ def meshes(mjm: mujoco.MjModel, m: mjw.Model, hfields: HeightFields, *, device: 
     frames = np.tile(np.eye(3, dtype=np.float32), (mjm.nmesh, 1, 1))
     for mesh_id, (rot, _) in reframed.items():
       frames[mesh_id] = rot
+  packed_normals = octahedral.pack_normals_host(np.asarray(mjm.mesh_normal, np.float32).reshape(-1, 3))
+  uv_slices = [(int(a), int(n)) for a, n in zip(mjm.mesh_texcoordadr, mjm.mesh_texcoordnum, strict=True)]
+  packed_uvs, uv_range = octahedral.pack_uvs_host(np.asarray(mjm.mesh_texcoord, np.float32).reshape(-1, 2), uv_slices)
   return Meshes(
     vertadr=m.mesh_vertadr,
     faceadr=m.mesh_faceadr,
     normaladr=m.mesh_normaladr,
     vert=m.mesh_vert,
-    normal=m.mesh_normal,
+    normal=wp.array(packed_normals, dtype=wp.uint32, device=device),
     face=m.mesh_face,
     facenormal=_index_table(mjm, mjm.mesh_facenormal, m.mesh_face, None, device),
     facetexcoord=_index_table(mjm, mjm.mesh_facetexcoord, m.mesh_face, mjm.mesh_texcoordadr, device),
-    texcoord=wp.array(mjm.mesh_texcoord, dtype=wp.vec2, device=device),
+    texcoord=wp.array(packed_uvs, dtype=wp.vec2s, device=device),
     texcoord_adr=wp.array(mjm.mesh_texcoordadr, dtype=int, device=device),
     coloradr=wp.full(max(mjm.nmesh, 1), -1, dtype=int, device=device),  # MuJoCo meshes have no vertex colors
     facecolor=m.mesh_face,
     color=wp.ones(1, dtype=wp.vec4, device=device),
     points=points,
     faces=faces,
+    uv_range=uv_range,
     frames=frames,
     framed_points={i: framed for i, (_, framed) in reframed.items()},
     hfield_bvh_id=hfields.bvh_id,

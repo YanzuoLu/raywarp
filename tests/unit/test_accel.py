@@ -40,10 +40,15 @@ def _expand_root(
   # The packed slots of the root's children: the near one is the box at x in [0, 1].
   left_near = native.packed_child(halves, 4 * root).lower[0] < 1.0
   near = wp.where(left_near, 4 * root, 4 * root + 2)
+  far = wp.where(left_near, 4 * root + 2, 4 * root)
+  far_child = native.packed_child(halves, far)
   out[0] = c.count
   out[1] = c.has_next
-  out[2] = nodes.int_at(s.node, wp.max(c.count - 1, 0))
-  out[3] = wp.where(left_near, 4 * root + 2, 4 * root)  # the far child's slot
+  out[2] = int(
+    nodes.ordered_node_at(s.node, wp.max(c.count - 1, 0))
+    == nodes.pack_ordered_ref(far_child.left, far_child.right, far_child.leaf, far)
+  )
+  out[3] = 1
   # The near child's reference (its slot range: a leaf) arrives with its box.
   out[4] = int(c.next_left == native.packed_child(halves, near).left and c.next_leaf == 1)
 

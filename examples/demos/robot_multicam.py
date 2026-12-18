@@ -1,34 +1,20 @@
 """MuJoCo Warp robot, four cameras per world: the Franka Panda scene of MuJoCo Menagerie
-(Apache-2.0, the `franka` benchmark scene), every hinge joint driven by a sine (each world its own
-phase), seen from the front, the side, above and the wrist (a free camera following the last link).
+(Apache-2.0, the `franka` benchmark scene), each world's arm picking and placing its own cube
+(`_pick_place.py`), seen from the front, the side, above and the wrist (a free camera following
+the last link).
 
   python examples/demos/robot_multicam.py --worlds 4 --size 1280x720 --out robot_multicam.mp4
 """
 
 from __future__ import annotations
 
-import math
-
 import _common
 import mujoco
-import mujoco_warp as mjw
 import numpy as np
 import warp as wp
 
 import raywarp as rw
 from raywarp.cli.record import orbit
-
-
-def hinge_targets(mjm: mujoco.MjModel, t: float, nworld: int) -> tuple[np.ndarray, np.ndarray]:
-  """(qpos addresses, (nworld, n) angles) of the hinge joints at time `t`: a sine around the middle
-  of each joint's range, world w a quarter period later than world w - 1."""
-  hinges = np.flatnonzero(mjm.jnt_type == mujoco.mjtJoint.mjJNT_HINGE)
-  lo, hi = mjm.jnt_range[hinges].T
-  limited = mjm.jnt_limited[hinges].astype(bool)
-  mid = np.where(limited, (lo + hi) / 2, 0.0)
-  amp = np.where(limited, 0.35 * (hi - lo), 0.6)
-  phase = 2 * math.pi * (0.25 * np.arange(nworld)[:, None] + t) + np.arange(hinges.size)
-  return mjm.jnt_qposadr[hinges], mid + amp * np.sin(phase)
 
 
 def wrist_poses(stage: _common.Stage, body: int) -> np.ndarray:
@@ -42,10 +28,11 @@ def wrist_poses(stage: _common.Stage, body: int) -> np.ndarray:
 
 
 def fixed_poses(view: _common.View) -> list[np.ndarray]:
-  """Front (the scene's view), side (turned 90 degrees about the target) and top poses."""
+  """Front (the scene's view), side (turned 90 degrees about its target, the model) and top
+  poses."""
   target = np.asarray(view[1])
   reach = float(np.linalg.norm(np.subtract(view[0], target)))
-  top = _common.look_at(target + np.array([0.0, -0.05 * reach, reach]), target)
+  top = _common.look_at(target + np.array([0.0, -0.05 * reach, 0.9 * reach]), target)
   return [_common.look_at(view[0], target), orbit(view, 90.0), top]
 
 
@@ -69,12 +56,8 @@ def main(
     poses = np.zeros((worlds, 4, 7), np.float32)
     poses[:, :3] = fixed_poses(stage.view)
     with _common.record(out, _common.rgb_of(r), cols) as rec:
-      for f in range(frames):
-        adr, angles = hinge_targets(stage.mjm, f / frames, worlds)
-        qpos = stage.sim.qpos.numpy()
-        qpos[:, adr] = angles
-        stage.sim.qpos.assign(qpos)
-        mjw.forward(stage.m, stage.sim)  # kinematics: the joints follow the sines exactly
+      for _ in range(frames):
+        stage.step()  # the scripted pick-and-place: kinematics, exact
         poses[:, 3] = wrist_poses(stage, wrist)
         r.camera_pose.assign(poses)
         r.render(stage.sim)

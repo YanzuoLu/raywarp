@@ -16,7 +16,7 @@ from rw_helpers import mdl_material as _shader
 
 pytest.importorskip("pxr")
 
-from pxr import Sdf
+from pxr import Sdf, UsdShade
 
 import raywarp as rw
 import raywarp.formats.usd
@@ -53,6 +53,25 @@ def test_library_material_distills_to_its_constants(tmp_path):
   assert m.emission_color == pytest.approx((1.0, 0.5, 0.25)) and m.emission_luminance == pytest.approx(100.0 / np.pi)
   assert builder.report.counts["mdl.distilled"] == 1
   assert builder.report.approximated["mdl.library_module:OmniPBR.mdl(raywarp's copy)"] == 1
+
+
+def test_an_mdl_source_asset_wins_over_a_stale_preview_info_id(tmp_path):
+  """UsdShade's rule: `info:id` names the shader only when `info:implementationSource` is "id".
+  Isaac Sim's collected robots (Go2, ANYmal C) author `info:id = "UsdPreviewSurface"` beside
+  their OmniPBR source asset: the MDL is baked (its colour), not read as an input-less preview
+  surface (0.18 grey)."""
+  stage = new_stage(tmp_path)
+  inputs = {"diffuse_color_constant": (Sdf.ValueTypeNames.Color3f, (0.6, 0.2, 0.1))}
+  mat = _shader(stage, "/Looks/P", "OmniPBR.mdl", "OmniPBR", **inputs)
+  shader = UsdShade.Shader(stage.GetPrimAtPath("/Looks/P/Shader"))
+  shader.CreateIdAttr("UsdPreviewSurface")
+  assert shader.GetImplementationSource() == "sourceAsset"
+  mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "out")  # the universal output too
+  bind(quad(stage, "/A"), mat)
+  builder = _read(stage)
+  assert _material(builder, "/Looks/P").base_color == pytest.approx((0.6, 0.2, 0.1), abs=1e-6)
+  assert builder.report.counts["mdl.distilled"] == 1
+  assert not [k for k in builder.report.dropped if k.startswith("UsdPreviewSurface.")]
 
 
 @pytest.mark.parametrize("metal", [False, True], ids=["diffuse-only", "independent-metal"])

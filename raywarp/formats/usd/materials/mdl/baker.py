@@ -94,7 +94,8 @@ class SdkBaker:
   def __init__(self, cache_dir: Path | None = None) -> None:
     """`cache_dir`: the shared disk cache of baked textures, conversions and MaterialX modules
     (`<cache_dir>/mdl/`; None: off, the modules in a directory removed on exit)."""
-    self.bakes = Bakes(cache_dir)
+    self.stats = memo.Stats()  # the read's file stats (the disk cache's dependencies)
+    self.bakes = Bakes(cache_dir, stat_cache=self.stats.taken)
     self.temporary = cache_dir is None
     self.generated = Path(tempfile.mkdtemp(prefix="raywarp_mtlx_")) if cache_dir is None else cache_dir / "mdl" / "mtlx"
     self.session: load.Session | None = None
@@ -102,7 +103,6 @@ class SdkBaker:
     self.keys: dict[Sdf.Path, tuple[str, ...]] = {}  # each converted shader's results key
     self.shadings: dict[Sdf.Path, tuple[steps.Shading, LoadReport]] = {}  # the prefetch's reads
     self.sources: set[str] = set()
-    self.stats = memo.Stats()  # the read's file stats (the disk cache's dependencies)
     self.prepared = False
     self.meters_per_unit = 1.0  # the read's stage (`state::meters_per_scene_unit`)
 
@@ -179,7 +179,10 @@ class SdkBaker:
     if is_materialx(shader):
       from raywarp.formats.usd.materials import materialx  # noqa: PLC0415  # MaterialX only for MaterialX materials
 
-      return self._generated(ctx, materialx.from_shader(shader, ctx.report), shader.GetPrim())
+      network = materialx.from_shader(shader, ctx.report, udims=ctx.udims)
+      if network.udims:
+        ctx.udim_sets.update(network.udims)
+      return self._generated(ctx, network, shader.GetPrim())
     return steps.Shading.of(ctx, shader)
 
   def _generated(self, ctx: ShadeContext, network: Network, where: Where) -> steps.Shading:
@@ -192,6 +195,10 @@ class SdkBaker:
 
     with sdk.LOCK:  # one generator context
       out = materialx.generate(network, ctx.report, where)
+    if network.udims:
+      ctx.udim_sets.update(network.udims)
+      if self.session is not None:
+        self.session.udims.update(network.udims)
     ctx.report.count("mtlx.generated")
     module = materialx.module_file(self.generated, out.source)
     return steps.Shading.generated(module, materialx.MATERIAL, list(out.inputs))
@@ -251,7 +258,6 @@ class SdkBaker:
       # No collection while the lanes run: a SWIG destructor of a handle of one lane's
       # transaction must not run on another lane's thread.
       enabled = gc.isenabled()
-      gc.collect()
       gc.disable()
       try:
         self._lanes_run(ctx, loaded)
@@ -277,12 +283,15 @@ class SdkBaker:
 
   def _load_all(self, ctx: ShadeContext, stage: Usd.Stage, api: sdk.Api) -> list[Loaded]:
     """Step 2 of every bound MDL shader and MaterialX surface that no conversion or disk cache
-    entry has (their reads kept for the read's conversions)."""
+    entry has (their reads kept for the read's conversions); grouped by module root to avoid
+    thrashing SDK search paths."""
     out: list[Loaded] = []
     shaders = steps.bound_shaders(ctx, stage)
+    session = self._session(api)
     for shader in shaders:  # every root first: each module's search paths are then the read's
       for directory in steps.layer_dirs(shader.GetPrim()):
-        self._session(api).add_root(directory)
+        session.add_root(directory)
+    pending: list[tuple[str, Usd.Prim, steps.Shading, _Conversion]] = []
     for shader in shaders:
       prim = shader.GetPrim()
       try:
@@ -290,9 +299,18 @@ class SdkBaker:
         shading = self._shading(dataclasses.replace(ctx, report=record), shader)
         self.shadings[prim.GetPath()] = shading, record
         conv = self._conversion(ctx, shading)
-        if conv.entry is None and conv.plan is None and self._load(ctx, prim, shading, conv, api):
-          out.append((prim, shading, conv))
+        if conv.entry is None and conv.plan is None:
+          ref = session.module_ref(shading.resolved, shading.authored)
+          pending.append((ref.root if ref is not None else "", prim, shading, conv))
       except MATERIAL_ERRORS:  # the read converts (and reports) it
+        continue
+    # Group by `ref.root` (stable sort) so `session.search` switches at most once per root.
+    pending.sort(key=lambda item: item[0])
+    for _, prim, shading, conv in pending:
+      try:
+        if self._load(ctx, prim, shading, conv, api):
+          out.append((prim, shading, conv))
+      except MATERIAL_ERRORS:
         continue
     return out
 
@@ -315,8 +333,11 @@ class SdkBaker:
   def _load(self, ctx: ShadeContext, prim: Where, shading: steps.Shading, conv: _Conversion, api: sdk.Api) -> bool:
     """Step 2 into `conv` (a failure reported in its record); whether it can compile."""
     rec = dataclasses.replace(ctx, report=conv.record)
+    session = self._session(api)
+    if ctx.udim_sets:
+      session.udims.update(ctx.udim_sets)
     try:
-      conv.plan = steps.load_material(rec, self._session(api), prim, shading)
+      conv.plan = steps.load_material(rec, session, prim, shading)
     except MATERIAL_ERRORS as e:  # reported, the material ERROR (counted by the corpus metric)
       steps.error_material(rec, prim, unsupported_key(e))
       conv.plan = steps.Plan(ref=None, definition="", deps=frozenset())

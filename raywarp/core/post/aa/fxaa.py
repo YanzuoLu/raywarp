@@ -13,14 +13,16 @@ from typing import Final
 
 import warp as wp
 
+from raywarp._base.types import ProjectionType
 from raywarp.core.kernels.abi.output_layout import OUT_DEPTH
-from raywarp.core.kernels.abi.structs import WANT_RGB, Cameras, OutputArrays, f16s, f32s, skipped
+from raywarp.core.kernels.abi.structs import WANT_RGB, Cameras, Lens, OutputArrays, f16s, f32s, skipped
 from raywarp.core.kernels.abi.toggles import out_half
 from raywarp.core.kernels.display import write_display
 from raywarp.core.post.sensor.inputs import SensorParams, bilinear_corner, decode_display
+from raywarp.core.trace.rays import camera
 from raywarp.settings.fields import MISS_DEPTHS
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "fast_math": True, "max_unroll": 4})
 
 # Post anti-aliasing (`aa.post`, FXAA 3.11 quality, Lottes 2011): local contrast (perceptual luma
 # range over the 4-neighbourhood) below max(_AA_EDGE_MIN, _AA_EDGE_REL x its maximum) is no edge
@@ -34,7 +36,8 @@ _AA_EDGE_MIN: Final = 0.0625
 _AA_EDGE_REL: Final = 0.125
 _AA_SUBPIX: Final = 0.75
 _AA_STEPS: Final = (1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0)
-_aa_steps = wp.constant(wp.types.vector(len(_AA_STEPS), wp.float32)(*_AA_STEPS))
+_AA_NSTEPS: Final = len(_AA_STEPS)
+_aa_steps = wp.constant(wp.types.vector(_AA_NSTEPS, wp.float32)(*_AA_STEPS))
 # The geometric edges FXAA filters (`aa_offset`): the inverse depth's bend over three pixels
 # (`bend`) above these, for a float32 / float16 depth output. A plane bends 0 (its inverse depth
 # is affine in the image), a silhouette about 1, a crease theta x |tan a - tan b| (theta: the
@@ -120,7 +123,7 @@ def edge_ends(
   end_p = float(0.0)
   done_n = bool(False)
   done_p = bool(False)
-  for k in range(wp.static(len(_AA_STEPS))):
+  for k in range(_AA_NSTEPS):
     step = _aa_steps[k]
     if not done_n:
       dn += step
@@ -130,28 +133,32 @@ def edge_ends(
       dp += step
       end_p = luma(display_bilinear(out, srgb8, worldid, cam_adr, width, height, origin + along * dp)) - pair
       done_p = wp.abs(end_p) >= gradient
+    if done_n and done_p:
+      break
   return wp.vec4(dn, dp, end_n, end_p)
 
 
 @wp.func
-def inverse_depth(
+def edge_depth(
   # In:
   out: OutputArrays,
   params: SensorParams,
-  zfar: float,
+  lens: Lens,
   worldid: int,
   adr: int,
 ) -> float:
-  """1 / the depth output at `adr`, 0 on a miss (infinitely far: the sky is one plane at
-  infinity)."""
+  """Affine-on-planes depth scalar at `adr`: linear depth `d` for orthographic cameras (`-1` on
+  miss), else `1 / d` (`0` on miss)."""
   d = float(0.0)
-  if out_half(out.half, wp.static(OUT_DEPTH)):
+  half = out_half(out.half, wp.static(OUT_DEPTH))
+  if half:
     d = float(f16s(out, out.table.depth16, 1)[worldid, adr])
   else:
     d = f32s(out, out.table.depth)[worldid, adr]
-  if not wp.isfinite(d) or d <= 0.0 or (params.miss == wp.static(MISS_DEPTHS["far"]) and d >= zfar and zfar > 0.0):
-    return 0.0
-  return 1.0 / d
+  is_ortho = lens.projection == wp.static(int(ProjectionType.ORTHOGRAPHIC))
+  if camera.is_depth_miss(d, lens, params.radial, params.miss == wp.static(MISS_DEPTHS["far"]), half):
+    return wp.where(is_ortho, -1.0, 0.0)
+  return wp.where(is_ortho, d, 1.0 / d)
 
 
 @wp.func
@@ -161,13 +168,15 @@ def bend(
   m: float,
   b: float,
 ) -> float:
-  """How far inverse depths a, m, b of three pixels in a row are from one plane, relative to the
-  nearest: |a - 2m + b| / max(a, m, b) (the inverse depth of a plane is affine in the image, so 0
-  inside a surface, about 1 across a silhouette, the slope change across a crease)."""
-  near = wp.max(wp.max(a, b), m)
-  if near <= 0.0:
+  """How far three collinear `edge_depth` samples are from one plane, relative to scale: 0 inside
+  a plane, 1 across a silhouette (or ortho hit/miss boundary), slope change across a crease."""
+  if a < 0.0 or m < 0.0 or b < 0.0:
+    # Orthographic miss sentinel (-1): silhouette if any neighbor hits, sky (0) if all miss.
+    return wp.where(a >= 0.0 or m >= 0.0 or b >= 0.0, 1.0, 0.0)
+  scale = wp.max(wp.max(a, b), m)
+  if scale <= 0.0:
     return 0.0
-  return wp.abs(a - 2.0 * m + b) / near
+  return wp.abs(a - 2.0 * m + b) / scale
 
 
 @wp.func
@@ -176,7 +185,7 @@ def aa_offset(
   out: OutputArrays,
   srgb8: wp.array1d[float],
   params: SensorParams,
-  zfar: float,
+  lens: Lens,
   worldid: int,
   cam_adr: int,
   width: int,
@@ -194,14 +203,14 @@ def aa_offset(
   long edge's stair steps become a ramp) or by the sub-pixel blend (a feature thinner than a
   pixel), the larger."""
   i = cam_adr + y * width + x
-  um = inverse_depth(out, params, zfar, worldid, i)
+  um = edge_depth(out, params, lens, worldid, i)
   bend_x = float(0.0)
   bend_y = float(0.0)
   if x > 0 and x < width - 1:
-    bend_x = bend(inverse_depth(out, params, zfar, worldid, i - 1), um, inverse_depth(out, params, zfar, worldid, i + 1))
+    bend_x = bend(edge_depth(out, params, lens, worldid, i - 1), um, edge_depth(out, params, lens, worldid, i + 1))
   if y > 0 and y < height - 1:
     bend_y = bend(
-      inverse_depth(out, params, zfar, worldid, i - width), um, inverse_depth(out, params, zfar, worldid, i + width)
+      edge_depth(out, params, lens, worldid, i - width), um, edge_depth(out, params, lens, worldid, i + width)
     )
   tolerance = wp.static(_AA_BEND)
   if out_half(out.half, wp.static(OUT_DEPTH)):
@@ -273,21 +282,31 @@ def aa_filter(
   params: SensorParams,
   cam: int,
   srgb8: wp.array1d[float],
+  first: int,
   # Out:
   color: wp.array2d[wp.vec4h],
   marked: wp.array2d[wp.uint8],
 ):
-  """The post anti-aliasing of pixel i of camera `cam` of world w, read from the display: across a
-  geometric edge (`aa_offset`) its anti-aliased color into `color`, marked for `aa_write`."""
-  w, i = wp.tid()
-  lens = cams.lens[cam]
-  if skipped(out, w) or (lens.wants & wp.static(WANT_RGB)) == 0:
+  """The post anti-aliasing of pixel `first + idx` of camera `cam` of world w (or all `-cam`
+  uniform-resolution cameras batched into 1 launch when `cam < 0`), read from the display: across
+  a geometric edge (`aa_offset`) its anti-aliased color into `color`, marked for `aa_write`."""
+  uc, idx = wp.tid()
+  unit = uc
+  c = cam
+  if cam < 0:
+    ncam = -cam
+    unit = uc // ncam
+    c = uc - unit * ncam
+  w = camera.launch_world(cams, unit)
+  i = first + idx
+  lens = cams.lens[c]
+  if w < 0 or skipped(out, w) or (lens.wants & wp.static(WANT_RGB)) == 0:
     return
-  width = cams.camera_res[cam][0]
-  height = cams.camera_res[cam][1]
+  width = cams.camera_res[c][0]
+  height = cams.camera_res[c][1]
   y = i // width
   x = i - y * width
-  offset = aa_offset(out, srgb8, params, lens.zfar, w, lens.adr, width, height, x, y)
+  offset = aa_offset(out, srgb8, params, lens, w, lens.adr, width, height, x, y)
   if offset[0] != 0.0 or offset[1] != 0.0:
     p = wp.vec2(float(x) + 0.5, float(y) + 0.5) + offset
     color[w, lens.adr + i] = wp.vec4h(display_bilinear(out, srgb8, w, lens.adr, width, height, p))
@@ -300,17 +319,29 @@ def aa_write(
   cams: Cameras,
   color: wp.array2d[wp.vec4h],
   cam: int,
+  first: int,
   # Out:
   marked: wp.array2d[wp.uint8],
   out: OutputArrays,
 ):
-  """Writes pixel i of camera `cam` of world w from `color` where `aa_filter` marked it, and clears
-  the mark."""
-  w, i = wp.tid()
-  lens = cams.lens[cam]
+  """Writes pixel `first + idx` of camera `cam` of world w (or all `-cam` uniform-resolution
+  cameras batched into 1 launch when `cam < 0`) from `color` where `aa_filter` marked it, and
+  clears the mark."""
+  uc, idx = wp.tid()
+  unit = uc
+  c = cam
+  if cam < 0:
+    ncam = -cam
+    unit = uc // ncam
+    c = uc - unit * ncam
+  w = camera.launch_world(cams, unit)
+  if w < 0:
+    return
+  i = first + idx
+  lens = cams.lens[c]
   adr = lens.adr + i
   if marked[w, adr] == wp.uint8(0):
     return
   marked[w, adr] = wp.uint8(0)
-  c = wp.vec4(color[w, adr])
-  write_display(out, w, adr, lens.adr, cams.camera_res[cam][0] * cams.camera_res[cam][1], wp.vec3(c[0], c[1], c[2]), c[3])
+  col = wp.vec4(color[w, adr])
+  write_display(out, w, adr, lens.adr, cams.camera_res[c][0] * cams.camera_res[c][1], wp.vec3(col[0], col[1], col[2]), col[3])

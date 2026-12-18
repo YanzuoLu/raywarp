@@ -1,14 +1,15 @@
 """The viewer's scenes: a built-in demo, scene files and scene directories, and their loading.
 
 A scene file is a prepared `.rayw` host scene, a USD stage (read through the `.rayw` cache, the
-`usd` extra), a glTF asset (converted to USD once and cached; lit by the studio rig) or an MJCF
-model (MuJoCo Warp at its initial state, the `mujoco` extra). Every scene is Z-up. A scene opens on
-its first authored perspective camera, else a view framing its bounds.
+`usd` extra), a glTF asset (loaded directly and cached as `.rayw`; lit by the studio rig) or an
+MJCF model (MuJoCo Warp at its initial state, the `mujoco` extra). Every scene is Z-up. A scene
+opens on its first authored perspective camera, else a view framing its bounds.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import math
 import os
 import time
 from collections.abc import Iterable
@@ -19,7 +20,7 @@ import numpy as np
 import warp as wp
 
 import raywarp as rw
-from raywarp.viewer.camera import View, as_view, authored_view, bounds, fit, home_view, norm
+from raywarp.viewer.camera import FOV_RANGE, View, as_view, authored_view, bounds, fit, home_view, norm
 
 if TYPE_CHECKING:
   import mujoco
@@ -103,8 +104,24 @@ def file_entry(text: str | os.PathLike[str], group: str = "files") -> Entry:
 
 def _listed(directory: Path) -> Iterable[Path]:
   """The scene files of `directory` and of its direct subdirectories, sorted."""
-  found = [p for p in directory.iterdir() if p.is_file()]
-  found += [p for d in sorted(directory.iterdir()) if d.is_dir() for p in d.iterdir() if p.is_file()]
+  try:
+    entries = list(directory.iterdir())
+  except OSError:
+    return []
+  found: list[Path] = []
+  for entry in entries:
+    try:
+      if entry.is_file():
+        found.append(entry)
+      elif entry.is_dir():
+        for child in entry.iterdir():
+          try:
+            if child.is_file():
+              found.append(child)
+          except OSError:
+            continue
+    except OSError:
+      continue
   return sorted((p for p in found if p.suffix.lower() in FORMATS), key=lambda p: str(p).lower())
 
 
@@ -158,23 +175,34 @@ def _host(entry: Entry) -> rw.Scene:
     import raywarp.formats.usd  # noqa: PLC0415  # the usd extra, on use
 
     return raywarp.formats.usd.load(path, cache=True)
-  import raywarp.formats.gltf  # noqa: PLC0415  # the usd extra and pygltflib, on use
+  import raywarp.formats.gltf  # noqa: PLC0415  # the gltf extra, on use
 
   # A glTF asset is usually unlit: the studio rig lights it (as the adapter's documented example).
   return raywarp.formats.gltf.load(path, cache=True, lighting=rw.Lighting.studio())
 
 
 def mjcf_views(mjm: mujoco.MjModel, data: mujoco.MjData) -> tuple[View, ...]:
-  """The views of a MuJoCo model's cameras (target 1 unit ahead), else one framing its extent."""
+  """The views of a MuJoCo model's perspective cameras (target 1 unit ahead, FOV clamped to
+  `FOV_RANGE`), else one framing its extent."""
+  import mujoco  # noqa: PLC0415  # the mujoco extra, on use
+
   views = []
+  ortho_proj = int(mujoco.mjtProjection.mjPROJ_ORTHOGRAPHIC)
+  proj = getattr(mjm, "cam_projection", None)
   for cam in range(mjm.ncam):
+    if proj is not None and int(proj[cam]) == ortho_proj:
+      continue
+    fovy = float(mjm.cam_fovy[cam])
+    if not math.isfinite(fovy) or fovy <= 0:
+      continue
     eye = np.asarray(data.cam_xpos[cam], float)
     forward = -np.asarray(data.cam_xmat[cam], float).reshape(3, 3)[:, 2]
-    views.append(as_view(eye, eye + forward, float(mjm.cam_fovy[cam])))
+    clamped = min(max(fovy, FOV_RANGE[0]), FOV_RANGE[1])
+    views.append(as_view(eye, eye + forward, clamped))
   return tuple(views) or (fit(np.asarray(mjm.stat.center, float), float(mjm.stat.extent)).view(),)
 
 
-def _load_mjcf(entry: Entry, device: wp.Device) -> Loaded:
+def _load_mjcf(entry: Entry, device: wp.Device, *, nworld: int = 1) -> Loaded:
   """An MJCF model on `device` at its initial state (MuJoCo Warp, the mujoco extra)."""
   import mujoco  # noqa: PLC0415  # the mujoco extra, on use
   import mujoco_warp as mjw  # noqa: PLC0415
@@ -188,22 +216,22 @@ def _load_mjcf(entry: Entry, device: wp.Device) -> Loaded:
   mujoco.mj_forward(mjm, data)
   with wp.ScopedDevice(device):
     m = mjw.put_model(mjm)
-    d = mjw.put_data(mjm, data)
+    d = mjw.put_data(mjm, data, nworld=nworld)
     gpu = raywarp.integrations.mujoco.scene(mjm, m, d)
   return Loaded(entry, gpu, d, mjcf_views(mjm, data)[0], max(float(mjm.stat.extent), 0.25))
 
 
-def load(entry: Entry, device: wp.DeviceLike) -> Loaded:
+def load(entry: Entry, device: wp.DeviceLike, *, nworld: int = 1) -> Loaded:
   """Loads `entry` onto `device` (the adapter's exceptions propagate: the viewer reports them)."""
   start = time.perf_counter()
   dev = wp.get_device(device)
   if entry.format == "mjcf":
-    loaded = _load_mjcf(entry, dev)
+    loaded = _load_mjcf(entry, dev, nworld=nworld)
   else:
     host = _host(entry)
     box = bounds(host)
     extent = 2.0 if box is None else max(norm(box[1] - box[0]) * 0.5, 0.25)
-    view = demo_view() if entry.path is None else authored_view(host) or home_view(host)
+    view = demo_view() if entry.path is None else authored_view(host) or home_view(host, box=box)
     loaded = Loaded(entry, rw.upload(host, dev), None, view, extent)
   wp.synchronize_device(dev)
   loaded.seconds = time.perf_counter() - start

@@ -34,7 +34,7 @@ from typing import Final, NamedTuple, Protocol, cast, final
 import numpy as np
 import warp as wp
 
-from raywarp._base.types import MaterialUvMapping, MeshAdr, ShapeType, uv_xform
+from raywarp._base.types import NO_SHADOW, MaterialUvMapping, MeshAdr, ShapeType, uv_xform
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.tables import in_table, table_row
 from raywarp.core.kernels.abi.toggles import Toggles
@@ -156,7 +156,7 @@ def frame_scale(
 ) -> float:
   """The uniform scale s of an instance frame s R (1 for a rotation, `frame_scale_sq`)."""
   s2 = frame_scale_sq(frame)
-  return wp.where(s2 == 1.0, 1.0, wp.sqrt(s2))
+  return wp.where(s2 == 1.0, 1.0, wp.sqrt(wp.max(s2, 0.0)))
 
 
 @wp.func
@@ -164,8 +164,12 @@ def frame_inverse(
   # In:
   frame: wp.mat33,
 ) -> wp.mat33:
-  """The inverse (s R)^T / s^2 of an instance frame s R (a rotation's transpose, exactly)."""
-  return wp.transpose(frame) * (1.0 / frame_scale_sq(frame))
+  """The inverse (s R)^T / s^2 of an instance frame s R (a rotation's transpose, exactly;
+  identity on degenerate zero-scale frames to avoid `0 * inf = NaN`)."""
+  s2 = frame_scale_sq(frame)
+  if s2 <= 1.0e-24:
+    return wp.identity(n=3, dtype=float)
+  return wp.transpose(frame) * (1.0 / s2)
 
 
 @wp.struct
@@ -195,13 +199,14 @@ class FlexPart:
   """A deformable part as its hits are shaded: its color, its world-space triangle mesh (every
   world's triangles grouped by world, `trace/accel/deformable_bvh.py`; 0 for a dim-1 part), material
   id (-1: none), triangles per world of its mesh, its first corner's row of `flex_uv` (-1: no
-  UVs)."""
+  UVs), and its first corner's row of `flex_normal` (-1: no smooth normals)."""
 
   rgba: wp.vec4
   mesh: wp.uint64
   material: wp.int32
   nface: wp.int32
   uvadr: wp.int32
+  normaladr: wp.int32
 
 
 @wp.struct
@@ -295,9 +300,11 @@ class Cutout:
   material_uv_world: wp.array2d[uv_xform]
   mesh_adr: wp.array1d[MeshAdr]
   mesh_facetexcoord: wp.array1d[wp.vec3i]
-  mesh_texcoord: wp.array1d[wp.vec2]
+  mesh_texcoord: wp.array1d[wp.vec2s]
   textures: wp.array1d[wp.Texture2D]
   tex_layout: wp.array1d[int]
+  # Distance mip-coverage preservation factor for 1-SPP cutout foliage (0.0: exact LOD 0).
+  mip_coverage: float
 
 
 @wp.struct
@@ -318,9 +325,11 @@ class LiveUvCutout:
   material_uv_world: wp.array2d[uv_xform]
   mesh_adr: wp.array1d[MeshAdr]
   mesh_facetexcoord: wp.array1d[wp.vec3i]
-  mesh_texcoord: wp.array1d[wp.vec2]
+  mesh_texcoord: wp.array1d[wp.vec2s]
   textures: wp.array1d[wp.Texture2D]
   tex_layout: wp.array1d[int]
+  # Distance mip-coverage preservation factor for 1-SPP cutout foliage (0.0: exact LOD 0).
+  mip_coverage: float
 
   material_uv_mapping: wp.array1d[MaterialUvMapping]
   mesh_uv_second: wp.array1d[wp.vec2i]
@@ -363,7 +372,9 @@ class GeometryFields(Protocol):
   # Features.world_optics world-major per (world, instance) (`world_entry`).
   instance_shadow_transmit: wp.array1d[wp.vec3]
   # Per instance (per world as `instance_shadow_transmit`): `TWO_SIDED` never back-face culled (USD
-  # doubleSided, Features.two_sided), plus `CLOSED_PANE` for a closed see-through pane.
+  # doubleSided, Features.two_sided), `CLOSED_PANE` for a closed see-through pane, `NO_SHADOW` for
+  # one casting no shadow. Every occlusion and shadow query reads it at each hit (`casts_shadow`):
+  # one entry per instance at least, in every geometry the queries trace.
   instance_twosided: wp.array1d[int]
   # The analytic planes' instance ids, intersected beside the backend's structures (run-time data:
   # software, the per-world planes `sharing.Layout.planes`; OptiX, every rendered plane,
@@ -393,6 +404,7 @@ class GeometryFields(Protocol):
   # (`core/shade/materials/flex.py`).
   flex_part: wp.array1d[FlexPart]
   flex_uv: wp.array1d[wp.vec2]
+  flex_normal: wp.array1d[wp.uint32]
   # Alpha test of cut-out materials (Features.alpha_cutout): a `Cutout`, or an OptiX shaded
   # build's material carrier (`optix_geometry_type(carrier=...)`), which holds the same tables.
   cut: CutoutTables | MaterialTables
@@ -550,6 +562,18 @@ def world_twosided[G: GeometryFields](
 ) -> int:
   """Instance gi's two-sided / closed-pane bits in world `worldid` (Features.world_optics)."""
   return geo.instance_twosided[world_entry(geo.instance_type.shape[0], worldid, gi)]
+
+
+@wp.func(inline=True)
+@device_generic
+def casts_shadow[G: GeometryFields](
+  # In:
+  geo: G,
+  gi: int,
+) -> bool:
+  """Whether instance gi stops shadow rays: not `NO_SHADOW` (its first entry: the bit is the same
+  in every world); a deformable (gi < 0) does."""
+  return gi < 0 or (geo.instance_twosided[gi] & wp.static(NO_SHADOW)) == 0
 
 
 @wp.func(inline=True)

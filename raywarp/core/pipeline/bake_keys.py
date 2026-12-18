@@ -46,7 +46,19 @@ WORLD_ROWS: Final = frozenset(f.name for f in dataclasses.fields(Frame)) - _SHAR
 # build word copies (`bits`, `bits2`: the serving build's, whose probe-relevant part the host key
 # holds, `probe_features`: a tier build and the settings' own bake alike).
 UNHASHED: Final = frozenset(
-  {"group_root", "flex_group_root", "counters", "hot", "mesh_bvh_id", "nmesh", "ambient", "bits", "bits2"}
+  {
+    "group_root",
+    "flex_group_root",
+    "counters",
+    "hot",
+    "mesh_bvh_id",
+    "nmesh",
+    "ambient",
+    "bits",
+    "bits2",
+    "extras",
+    "local_probes",
+  }
 )
 
 
@@ -154,6 +166,7 @@ def gi_key(
     frame_structs.probe_environment(ctx, source),
     frame_structs.lights_struct(ctx, None),
   )
+  scene = ctx.scene
   host = (
     probe_features(ctx),
     ctx.settings.gi,
@@ -162,7 +175,14 @@ def gi_key(
     ctx.settings.lighting.light_grid_cell,
     see_host,
     hidden,
-    host_copy(groups.group_digest),
+    groups.group_digest_host,
+    scene.portals,
+    scene.light_link_mask,
+    scene.shadow_link_mask,
+    scene.inst_light_link_mask,
+    scene.inst_shadow_link_mask,
+    scene.light_tex_id,
+    scene.texture_version,
     *shapes(ctx),
   )
   return bake_cache.key("gi", ctx.scene.device, trace_inputs(ctx, source), *map(world0, inputs), host=host)

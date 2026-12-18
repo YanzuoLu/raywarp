@@ -41,7 +41,6 @@ from typing import Final
 import numpy as np
 
 from raywarp.scene.images.colorspace import REC709_Y
-from raywarp.scene.images.latlong import latlong_directions, texel_solid_angles
 from raywarp.scene.lighting.blackbody import blackbody_rgb
 
 # Luminous efficacy of the dataset's radiometric radiance [lm / W].
@@ -93,15 +92,132 @@ def _cooked(turbidity: float, albedo: float, elevation: float) -> tuple[np.ndarr
   return cfg, rad
 
 
-def _sky(cfg: np.ndarray, cos_theta: np.ndarray, cos_gamma: np.ndarray) -> np.ndarray:
-  """(..., 3) relative radiance of the model's distribution (`ArHosekSkyModel_GetRadianceInternal`)
-  at view zenith cosines `cos_theta` (>= 0) and cosines to the sun `cos_gamma`."""
-  c = cfg.T  # (9, 3): c[i] broadcasts over the channels
-  ct, cg = cos_theta[..., None], cos_gamma[..., None]
-  gamma = np.arccos(np.clip(cg, -1.0, 1.0))
-  mie = (1.0 + cg * cg) / (1.0 + c[8] * c[8] - 2.0 * c[8] * cg) ** 1.5
-  first = 1.0 + c[0] * np.exp(c[1] / (ct + 0.01))
-  return first * (c[2] + c[3] * np.exp(c[4] * gamma) + c[5] * cg * cg + c[6] * mie + c[7] * np.sqrt(ct))
+@functools.cache
+def _sky_grid(
+  height: int,
+) -> tuple[
+  int,
+  np.ndarray[[int], np.dtype[np.float64]],
+  np.ndarray[[int], np.dtype[np.float64]],
+  np.ndarray[[int], np.dtype[np.float64]],
+  np.ndarray[[int], np.dtype[np.float64]],
+  np.ndarray[[int], np.dtype[np.float64]],
+  np.ndarray[[int], np.dtype[np.float64]],
+  np.ndarray[[int], np.dtype[np.float64]],
+]:
+  """Precomputed 1D zenith / azimuth trig tables and per-row solid angles for a (height, 2 height)
+  equirectangular sky map (upper hemisphere rows only for the sky evaluation)."""
+  width = 2 * height
+  theta = (np.arange(height).astype(np.float64) + 0.5) / height * math.pi
+  ct = np.cos(theta)
+  up_rows = int(np.asarray(ct > 0.0, dtype=np.int64).sum())
+  ct_u = np.ascontiguousarray(ct[:up_rows])
+  st_u = np.ascontiguousarray(np.sin(theta[:up_rows]))
+  sqrt_ct_u = np.ascontiguousarray(np.sqrt(ct_u))
+  phi = (0.5 - (np.arange(width).astype(np.float64) + 0.5) / width) * (2.0 * math.pi)
+  cp = np.ascontiguousarray(np.cos(phi))
+  sp = np.ascontiguousarray(np.sin(phi))
+  row_omega = np.ascontiguousarray(np.sin(theta) * (2.0 * math.pi / width) * (math.pi / height))
+  row_weight = np.ascontiguousarray(row_omega[:up_rows] * ct_u)
+  return up_rows, ct_u, st_u, sqrt_ct_u, cp, sp, row_omega, row_weight
+
+
+def _sky_upper(
+  cfg: np.ndarray,
+  zenith: np.ndarray,
+  ct_u: np.ndarray,
+  st_u: np.ndarray,
+  sqrt_ct_u: np.ndarray,
+  cp: np.ndarray,
+  sp: np.ndarray,
+  sun: np.ndarray,
+) -> np.ndarray[[int, int, 3], np.dtype[np.float32]]:
+  """Fast vectorized Hosek-Wilkie upper-hemisphere sky radiance [nits], hoisting 1D zenith terms
+  and reusing contiguous scratch buffers per channel."""
+  c = cfg.T  # (9, 3)
+  scale = zenith * LUMINOUS_EFFICACY
+  # 1D row-only terms: (up_rows, 3), evaluated on H/2 rows instead of H * W * 3 pixels.
+  first = (1.0 + c[0] * np.exp(c[1] / (ct_u[:, None] + 0.01))) * scale
+  row_base = c[2] + c[7] * sqrt_ct_u[:, None]
+  # 2D cos_gamma: (up_rows, width) via separable 1D outer product (no (H, W, 3) directions array).
+  az_dot = sun[0] * cp + sun[1] * sp
+  cg = st_u[:, None] * az_dot[None, :]
+  cg += ct_u[:, None] * sun[2]
+  cg = np.clip(cg, -1.0, 1.0)
+  gamma = np.arccos(cg)
+  cg2 = cg * cg
+  one_p_cg2 = 1.0 + cg2
+
+  out = np.empty((len(ct_u), len(cp), 3), dtype=np.float32)
+  buf = np.empty_like(cg)
+  acc = np.empty_like(cg)
+  for ch in range(3):
+    # Mie term: (1 + cg^2) / (1 + c8^2 - 2 c8 cg)^1.5 using x * sqrt(x) instead of pow(..., 1.5).
+    c8 = float(c[8, ch])
+    np.multiply(cg, -2.0 * c8, out=buf)
+    buf += 1.0 + c8 * c8
+    np.sqrt(buf, out=acc)
+    buf *= acc
+    np.divide(one_p_cg2, buf, out=acc)
+    acc *= float(c[6, ch])
+    # Exponential circumsolar term.
+    np.multiply(gamma, float(c[4, ch]), out=buf)
+    np.exp(buf, out=buf)
+    buf *= float(c[3, ch])
+    acc += buf
+    # Quadratic + row baseline terms.
+    np.multiply(cg2, float(c[5, ch]), out=buf)
+    acc += buf
+    acc += row_base[:, ch : ch + 1]
+    acc *= first[:, ch : ch + 1]
+    out[:, :, ch] = acc
+  return out
+
+
+def _disc_patch(
+  sun: np.ndarray,
+  elevation: float,
+  azimuth: float,
+  height: int,
+  up_rows: int,
+  row_omega: np.ndarray,
+) -> tuple[slice, np.ndarray, np.ndarray]:
+  """O(1) bounding patch (row slice, wrapped column indices, (nr, nc) coverage) of the sun disc."""
+  width = 2 * height
+  cos_sun = math.cos(SUN_RADIUS)
+  reach = SUN_RADIUS + 2.0 * math.pi / height
+  theta_s = 0.5 * math.pi - math.radians(elevation)
+  r0 = max(0, math.floor((theta_s - reach) / math.pi * height))
+  r1 = min(height, math.ceil((theta_s + reach) / math.pi * height) + 1)
+  sin_min = math.sin(max(0.0, theta_s - reach))
+  if theta_s - reach <= 0.0 or theta_s + reach >= math.pi or sin_min < 1.0e-3:
+    cols_idx = np.arange(width)
+  else:
+    dphi = math.asin(min(1.0, math.sin(reach) / sin_min))
+    az_norm = (math.radians(azimuth) + math.pi) % (2.0 * math.pi) - math.pi
+    xc = (0.5 - az_norm / (2.0 * math.pi)) * width
+    dx = dphi / (2.0 * math.pi) * width + 1.0
+    c0 = math.floor(xc - dx)
+    c1 = math.ceil(xc + dx) + 1
+    cols_idx = (c0 + np.arange(c1 - c0)) % width
+  n = DISC_SUPERSAMPLES
+  sub = (np.arange(n).astype(np.float64) + 0.5) / n
+  ys = (r0 + np.arange(r1 - r0).astype(np.float64)[:, None] + sub[None]).reshape(-1)
+  xs = (cols_idx.astype(np.float64)[:, None] + sub[None]).reshape(-1)
+  theta = ys / height * math.pi
+  phi = (0.5 - xs / width) * (2.0 * math.pi)
+  st = np.sin(theta)[:, None]
+  dot = st * (sun[0] * np.cos(phi)[None] + sun[1] * np.sin(phi)[None]) + np.cos(theta)[:, None] * sun[2]
+  coverage = (dot >= cos_sun).astype(np.float64).reshape(r1 - r0, n, len(cols_idx), n).mean(axis=(1, 3))
+  if not coverage.any():
+    th_c = (r0 + np.arange(r1 - r0).astype(np.float64) + 0.5) / height * math.pi
+    ph_c = (0.5 - (cols_idx.astype(np.float64) + 0.5) / width) * (2.0 * math.pi)
+    dot_c = np.sin(th_c)[:, None] * (sun[0] * np.cos(ph_c)[None] + sun[1] * np.sin(ph_c)[None]) + np.cos(th_c)[:, None] * sun[2]
+    coverage[np.unravel_index(np.argmax(dot_c), coverage.shape)] = 1.0
+  omega_w = row_omega[r0:r1, None]
+  coverage *= 2.0 * math.pi * (1.0 - cos_sun) / float((coverage * omega_w).sum())
+  up_w = ((r0 + np.arange(r1 - r0)) < up_rows)[:, None]
+  return slice(r0, r1), cols_idx, np.where(up_w, coverage, 0.0)
 
 
 def sun_direction(elevation: float, azimuth: float) -> np.ndarray:
@@ -122,34 +238,6 @@ def sun_radiance(elevation: float, turbidity: float) -> np.ndarray:
   color = np.asarray(blackbody_rgb(SUN_KELVIN), np.float64)
   color /= float(color @ np.asarray(REC709_Y))
   return SOLAR_ILLUMINANCE / solid_angle * color * np.exp(-airmass * depth)
-
-
-def _disc_coverage(dirs: np.ndarray, sun: np.ndarray, height: int) -> tuple[tuple[slice, slice], np.ndarray]:
-  """(rows / columns window, its texels' covered fraction by the sun disc): supersampled, then
-  scaled so that the texels hold the disc's solid angle exactly (a texel's sub-samples are not
-  equal areas near the poles; a disc no sub-sample sees: the texel nearest the sun), the part
-  below the horizon left out."""
-  cos_reach = math.cos(SUN_RADIUS + 2.0 * math.pi / height)
-  rows, cols = np.nonzero(dirs @ sun > cos_reach)
-  r0, r1, c0, c1 = int(rows.min()), int(rows.max()) + 1, int(cols.min()), int(cols.max()) + 1
-  n = DISC_SUPERSAMPLES
-  sub = (np.arange(n) + 0.5) / n
-  ys = (r0 + np.arange(r1 - r0)[:, None] + sub[None]).reshape(-1)
-  xs = (c0 + np.arange(c1 - c0)[:, None] + sub[None]).reshape(-1)
-  theta = ys / height * math.pi
-  phi = (0.5 - xs / (2 * height)) * 2.0 * math.pi
-  st = np.sin(theta)[:, None]
-  d = np.stack(np.broadcast_arrays(st * np.cos(phi)[None], st * np.sin(phi)[None], np.cos(theta)[:, None]), axis=-1)
-  inside = (d @ sun >= math.cos(SUN_RADIUS)).astype(np.float64)
-  coverage = inside.reshape(r1 - r0, n, c1 - c0, n).mean(axis=(1, 3))
-  window = (slice(r0, r1), slice(c0, c1))
-  if not coverage.any():
-    # A disc smaller than the sub-sample spacing (low heights) can fall between every sub-sample:
-    # the texel nearest the sun holds it.
-    coverage[np.unravel_index(np.argmax(dirs[window] @ sun), coverage.shape)] = 1.0
-  omega = texel_solid_angles(height, 2 * height)[window]
-  coverage *= 2.0 * math.pi * (1.0 - math.cos(SUN_RADIUS)) / float((coverage * omega).sum())
-  return window, np.where(dirs[window][..., 2] > 0.0, coverage, 0.0)
 
 
 def sun_sky(
@@ -181,18 +269,18 @@ def sun_sky(
     raise ValueError(f"sun_sky: ground_albedo must be in [0, 1], got {ground_albedo}")
   if height < 32 or not math.isfinite(azimuth):
     raise ValueError(f"sun_sky: height must be >= 32 and azimuth finite, got {height}, {azimuth}")
-  dirs = latlong_directions(height, 2 * height)
+  up_rows, ct_u, st_u, sqrt_ct_u, cp, sp, row_omega, row_weight = _sky_grid(height)
   sun = sun_direction(elevation, azimuth)
   cfg, zenith = _cooked(turbidity, ground_albedo, math.radians(elevation))
-  up = dirs[..., 2] > 0.0
-  sky = _sky(cfg, np.maximum(dirs[..., 2], 0.0), dirs @ sun) * zenith * LUMINOUS_EFFICACY
-  image = np.where(up[..., None], sky, 0.0)
+  image = np.empty((height, 2 * height, 3), dtype=np.float32)
+  upper = _sky_upper(cfg, zenith, ct_u, st_u, sqrt_ct_u, cp, sp, sun)
+  image[:up_rows] = upper
   # The ground: Lambertian under the sky's and the sun's horizontal illuminance.
-  omega = texel_solid_angles(height, 2 * height)
   sun_rgb = sun_radiance(elevation, turbidity)
-  e_sky = (image * (omega * np.maximum(dirs[..., 2], 0.0))[..., None]).sum(axis=(0, 1))
+  e_sky = (upper.astype(np.float64).sum(axis=1) * row_weight[:, None]).sum(axis=0)
   e_sun = sun_rgb * (2.0 * math.pi * (1.0 - math.cos(SUN_RADIUS))) * math.sin(math.radians(elevation))
-  image[~up] = ground_albedo * (e_sky + e_sun) / math.pi
-  window, coverage = _disc_coverage(dirs, sun, height)
-  image[window] += coverage[..., None] * sun_rgb
-  return image.astype(np.float32)
+  image[up_rows:] = (ground_albedo * (e_sky + e_sun) / math.pi).astype(np.float32)
+  rows_sl, cols_idx, coverage = _disc_patch(sun, elevation, azimuth, height, up_rows, row_omega)
+  patch = image[rows_sl, cols_idx].astype(np.float64) + coverage[..., None] * sun_rgb
+  image[rows_sl, cols_idx] = patch.astype(np.float32)
+  return image

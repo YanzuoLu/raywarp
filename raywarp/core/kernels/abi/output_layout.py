@@ -6,7 +6,7 @@ stored as float16, at their `OUT_*` bit). The kernels read the buffers from one 
 (`structs.OutputTable`: every buffer and dtype variant's address, in the launch parameters)
 through `structs.OutputArrays`, which holds the word's two copies (`bits`, `half`): an OptiX module
 binds them (`trace/optix/device/params.bound_words`: the absent stores fold away), a software
-megakernel module defines them (`toggles.out_on`). So an output change never changes the launch
+render module defines them (`toggles.out_on`). So an output change never changes the launch
 parameters, the PTX or a software build's kernels, only the word. `layout_of` is the word of a
 settings `Outputs`.
 """
@@ -267,8 +267,10 @@ def _precision(spec: OutputSpec | None) -> str:
 def check_outputs(s: RenderSettings, scene: GpuScene) -> None:
   """Raises ValueError for outputs the settings or the scene cannot produce."""
   out = s.outputs
-  if (out.direct is not None or out.indirect is not None) and s.surfaces.shading == "unlit":
-    raise ValueError('outputs.direct / outputs.indirect need lit surfaces (surfaces.shading="pbr"): unlit has no lights')
+  if (out.direct is not None or out.indirect is not None or out.shadow is not None) and s.surfaces.shading == "unlit":
+    raise ValueError(
+      'outputs.direct / outputs.indirect / outputs.shadow need lit surfaces (surfaces.shading="pbr"): unlit has no lights'
+    )
   if out.shadow is not None and scene.nlight == 0:
     raise ValueError("outputs.shadow needs a scene with at least one light")
 
@@ -288,6 +290,7 @@ def make_put[V](value: type[V], half: type):
   full_view, half_view, scalar = _views(value, half)
   one, two = cast("PlanesView[object]", half_view), cast("View[object]", half_view)
   half_type = half
+  is_vec2 = value is wp.vec2
 
   @wp.func
   @concrete(v=value)
@@ -305,49 +308,27 @@ def make_put[V](value: type[V], half: type):
     """Stores `v`."""
     if half:
       if wp.static(scalar):
-        one(out, half_buffer, 1)[worldid, adr] = half_type(v)
+        clamped = wp.where(wp.isfinite(v), wp.clamp(v, wp.static(-65504.0), wp.static(65504.0)), v)
+        one(out, half_buffer, 1)[worldid, adr] = half_type(clamped)
+      elif wp.static(is_vec2):
+        two(out, half_buffer)[worldid, adr] = half_type(
+          wp.vec2(
+            wp.where(wp.isfinite(v[0]), wp.clamp(v[0], wp.static(-65504.0), wp.static(65504.0)), v[0]),
+            wp.where(wp.isfinite(v[1]), wp.clamp(v[1], wp.static(-65504.0), wp.static(65504.0)), v[1]),
+          )
+        )
       else:
-        two(out, half_buffer)[worldid, adr] = half_type(v)
+        two(out, half_buffer)[worldid, adr] = half_type(
+          wp.vec3(
+            wp.where(wp.isfinite(v[0]), wp.clamp(v[0], wp.static(-65504.0), wp.static(65504.0)), v[0]),
+            wp.where(wp.isfinite(v[1]), wp.clamp(v[1], wp.static(-65504.0), wp.static(65504.0)), v[1]),
+            wp.where(wp.isfinite(v[2]), wp.clamp(v[2], wp.static(-65504.0), wp.static(65504.0)), v[2]),
+          )
+        )
     else:
       full_view(out, full)[worldid, adr] = v
 
   return put
-
-
-@specialize
-def make_copy(value: type, half: type):
-  """copy(hi, out, half, src_full, src_half, dst_full, dst_half, worldid, src, dst): copies an
-  element of a `value` output from `hi` to `out` (the `half` element type's variant with
-  `half`)."""
-  full_view, half_view, scalar = _views(value, half)
-  one, two = cast("PlanesView[object]", half_view), cast("View[object]", half_view)
-
-  @wp.func
-  def copy(
-    # In:
-    hi: OutputArrays,
-    # Out:
-    out: OutputArrays,
-    # In:
-    half: bool,
-    src_full: wp.uint64,
-    src_half: wp.uint64,
-    dst_full: wp.uint64,
-    dst_half: wp.uint64,
-    worldid: int,
-    src: int,
-    dst: int,
-  ):
-    """Copies element `src` of `hi` to element `dst` of `out`."""
-    if half:
-      if wp.static(scalar):
-        one(out, dst_half, 1)[worldid, dst] = one(hi, src_half, 1)[worldid, src]
-      else:
-        two(out, dst_half)[worldid, dst] = two(hi, src_half)[worldid, src]
-    else:
-      full_view(out, dst_full)[worldid, dst] = full_view(hi, src_full)[worldid, src]
-
-  return copy
 
 
 put3: Final = make_put(wp.vec3, wp.vec3h)

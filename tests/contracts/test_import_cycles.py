@@ -163,6 +163,7 @@ def test_deferred_import_cycles_are_the_allowed_ones() -> None:
 LAYERS: Final = {
   "_base": 0,
   "_native": 0,
+  "_warp_compat": 0,
   "cache": 0,
   "data": 0,
   "settings": 1,
@@ -173,6 +174,7 @@ LAYERS: Final = {
   "video": 4,
   "formats": 4,
   "integrations": 5,
+  "session": 6,
   "viewer": 6,
   "cli": 7,
 }

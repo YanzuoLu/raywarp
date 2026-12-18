@@ -15,7 +15,7 @@ from typing import Final
 
 import warp as wp
 
-from raywarp._base.types import uv_xform
+from raywarp._base.types import MeshAdr, uv_xform
 from raywarp.core.shade.materials import texture
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -104,10 +104,9 @@ def micro_triangle(
 @wp.func
 def face_uvs(
   # Model:
-  mesh_faceadr: wp.array1d[int],
+  mesh_adr: wp.array1d[MeshAdr],
   mesh_facetexcoord: wp.array1d[wp.vec3i],
-  mesh_texcoord: wp.array1d[wp.vec2],
-  mesh_texcoord_adr: wp.array1d[int],
+  mesh_texcoord: wp.array1d[wp.vec2s],
   # In:
   texcoord: wp.vec2i,
   xform: uv_xform,
@@ -118,9 +117,7 @@ def face_uvs(
 ) -> tuple[bool, wp.vec2, wp.vec2, wp.vec2]:
   """(has UVs, corner coordinates in texels) of a face as the alpha test reads it
   (`cutout.make_mesh_uv`: the instance's UVs, the material's tiling), times the texture size."""
-  has_uv, uv0, uv1, uv2 = texture.triangle_uvs(
-    mesh_facetexcoord, mesh_texcoord, mesh_texcoord_adr[mesh], mesh_faceadr[mesh], texcoord, xform, face
-  )
+  has_uv, uv0, uv1, uv2 = texture.triangle_uvs(mesh_facetexcoord, mesh_texcoord, mesh_adr[mesh], texcoord, xform, face)
   scale = wp.cw_mul(repeat, size)
   return has_uv, wp.cw_mul(uv0, scale), wp.cw_mul(uv1, scale), wp.cw_mul(uv2, scale)
 
@@ -128,10 +125,9 @@ def face_uvs(
 @wp.kernel
 def micro_levels(
   # Model:
-  mesh_faceadr: wp.array1d[int],
+  mesh_adr: wp.array1d[MeshAdr],
   mesh_facetexcoord: wp.array1d[wp.vec3i],
-  mesh_texcoord: wp.array1d[wp.vec2],
-  mesh_texcoord_adr: wp.array1d[int],
+  mesh_texcoord: wp.array1d[wp.vec2s],
   # In:
   tex: wp.Texture2D,
   texcoord: wp.vec2i,
@@ -145,9 +141,7 @@ def micro_levels(
   MAX_LEVEL; _NO_UV for a face without UVs)."""
   face = wp.tid()
   size = wp.vec2(float(tex.width), float(tex.height))
-  has_uv, p0, p1, p2 = face_uvs(
-    mesh_faceadr, mesh_facetexcoord, mesh_texcoord, mesh_texcoord_adr, texcoord, xform, repeat, size, mesh, face
-  )
+  has_uv, p0, p1, p2 = face_uvs(mesh_adr, mesh_facetexcoord, mesh_texcoord, texcoord, xform, repeat, size, mesh, face)
   if not has_uv:
     level_out[face] = wp.static(_NO_UV)
     return
@@ -201,10 +195,9 @@ def micro_state(
 @wp.kernel
 def micro_states(
   # Model:
-  mesh_faceadr: wp.array1d[int],
+  mesh_adr: wp.array1d[MeshAdr],
   mesh_facetexcoord: wp.array1d[wp.vec3i],
-  mesh_texcoord: wp.array1d[wp.vec2],
-  mesh_texcoord_adr: wp.array1d[int],
+  mesh_texcoord: wp.array1d[wp.vec2s],
   # In:
   tex: wp.Texture2D,
   layout: int,
@@ -229,9 +222,7 @@ def micro_states(
   face = faces[k]
   level = levels[k]
   size = wp.vec2(float(tex.width), float(tex.height))
-  _has_uv, p0, p1, p2 = face_uvs(
-    mesh_faceadr, mesh_facetexcoord, mesh_texcoord, mesh_texcoord_adr, texcoord, xform, repeat, size, mesh, face
-  )
+  _has_uv, p0, p1, p2 = face_uvs(mesh_adr, mesh_facetexcoord, mesh_texcoord, texcoord, xform, repeat, size, mesh, face)
   e1 = p1 - p0
   e2 = p2 - p0
   bits = int(0)

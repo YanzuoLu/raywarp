@@ -238,3 +238,27 @@ class Deformables[NDeformable: IntVar, NFlexPrim: IntVar]:
   def empty(device: wp.Device) -> Deformables:
     """No deformable (the kernels' placeholder tables of a scene without any, on `device`)."""
     return Deformables.create([], np.zeros((0, 3), np.float32), device=device)
+
+
+def to_deformable_part(
+  mesh: object,
+  *,
+  vertadr: int = 0,
+  material: MaterialId = NO_MATERIAL,
+  rgba: tuple[float, float, float, float] = (0.5, 0.5, 0.5, 1.0),
+) -> tuple[Part, np.ndarray]:
+  """Builds a closed-surface Raywarp `Part(dim=3)` and initial `(V, 3)` vertices from a
+  `raywarp.scene.LiquidMesh`."""
+  verts, tris, _norms = mesh.to_numpy()  # type: ignore[attr-defined]
+  if len(tris) == 0:
+    raise ValueError("to_deformable_part: extracted liquid mesh has zero triangles")
+  part = Part(
+    dim=CLOSED_SURFACE,
+    vertadr=vertadr,
+    vertnum=len(verts),
+    radius=0.0,
+    rgba=rgba,
+    faces=tris,
+    material=material,
+  )
+  return part, verts

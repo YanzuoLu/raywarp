@@ -108,10 +108,11 @@ def slot_power(
   # Out:
   power: wp.array2d[wp.vec3],
 ):
-  """World w's power per slot (colour x intensity of its active lights, summed per slot; the rest
-  slot, last: its environment intensity, grey). One thread per world."""
+  """World w's power per slot (colour x intensity of its active lights, summed per slot; the sky
+  slot: its environment intensity, grey; the final constant slot: 1.0 for emissive meshes and
+  `ambient_radiance`). One thread per world."""
   w = wp.tid()
-  nslot = power.shape[1] - 1
+  nslot = power.shape[1] - 2
   for k in range(nslot):
     power[w, k] = wp.vec3(0.0)
   row = w % packed.shape[0]
@@ -123,6 +124,7 @@ def slot_power(
         power[w, k] = power[w, k] + light.color * light.intensity
   e = env_intensity[w % env_intensity.shape[0]]
   power[w, nslot] = wp.vec3(e)
+  power[w, nslot + 1] = wp.vec3(1.0)
   _ = nworld
 
 

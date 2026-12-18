@@ -552,3 +552,63 @@ def test_the_source_dialect_reaches_the_stage_lights() -> None:
   legacy, spec = strengths
   assert legacy == pytest.approx(3000.0, rel=1e-4)  # RTX legacy: an unnormalised DistantLight intensity is lux
   assert spec != pytest.approx(legacy, rel=1e-2)
+
+
+def test_isaac_usd_source_warm_starts_from_rayw_cache(tmp_path, monkeypatch) -> None:
+  """File-backed Isaac Lab stage views (both file-backed root layers and anonymous stages
+  referencing file-backed assets) compute deterministic cache keys and warm-load from `.rayw`."""
+  from fixtures import isaaclab_fake as fk
+  from pxr import Gf
+
+  from raywarp.cache import paths as cache_paths
+  from raywarp.integrations.isaaclab.cameras import Cameras
+  from raywarp.integrations.isaaclab.usd_source import UsdSource
+
+  cache_dir = tmp_path / "cache"
+  monkeypatch.setenv(cache_paths.CACHE_ENV, str(cache_dir))
+
+  # Save an asset file on disk, then reference it from an anonymous Isaac Lab stage.
+  asset_path = tmp_path / "asset.usda"
+  asset = Usd.Stage.CreateNew(str(asset_path))
+  UsdGeom.SetStageUpAxis(asset, UsdGeom.Tokens.z)
+  UsdGeom.SetStageMetersPerUnit(asset, 1.0)
+  root = UsdGeom.Xform.Define(asset, "/Asset")
+  UsdGeom.Cube.Define(asset, "/Asset/Visual").CreateSizeAttr(0.4)
+  asset.SetDefaultPrim(root.GetPrim())
+  asset.GetRootLayer().Save()
+
+  def build_stage() -> Usd.Stage:
+    s = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageUpAxis(s, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(s, 1.0)
+    for w, root_path in enumerate(ROOTS):
+      env = UsdGeom.Xform.Define(s, root_path)
+      env.AddTranslateOp().Set(Gf.Vec3d(4.0 * w, 0.0, 0.0))
+      body = UsdGeom.Xform.Define(s, f"{root_path}/Body")
+      UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+      body.GetPrim().GetReferences().AddReference(str(asset_path))
+    return s
+
+  model = _model(bodies=True)
+  model.body_label = [f"{r}/Body" for r in ROOTS]
+
+  src1 = UsdSource.create(build_stage(), model, ROOTS)
+  key1 = src1.cache_key()
+  assert key1 is not None
+  cam1 = Cameras(fk.Config())
+  cam1.initialize(fk.Simulation(model, model.state(), source=src1))
+  assert "warm_load" not in cam1.scene.report.timings
+  assert list(cache_dir.glob("*.rayw"))
+  cam1.close()
+
+  # Second launch with an identical anonymous stage referencing the same file hits `.rayw`.
+  src2 = UsdSource.create(build_stage(), model, ROOTS)
+  assert src2.cache_key() == key1
+  cam2 = Cameras(fk.Config())
+  cam2.initialize(fk.Simulation(model, model.state(), source=src2))
+  assert "warm_load" in cam2.scene.report.timings
+  cam2.close()
+
+  # Purely in-memory stage with no file-backed layers yields no cache key.
+  mem_stage, mem_model = _stage(), _model(bodies=True)
+  assert UsdSource.create(mem_stage, mem_model, ROOTS).cache_key() is None

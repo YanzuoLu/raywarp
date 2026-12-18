@@ -13,6 +13,7 @@ import warp as wp
 from conftest import NO_GI, make_scene, whole_table
 
 import raywarp as rw
+import raywarp.integrations.mujoco
 from raywarp.core.pipeline import graph
 from raywarp.core.pipeline.gpu_scene.binding import StaleBinding
 from raywarp.core.pipeline.platform import tuning
@@ -386,3 +387,54 @@ def test_a_range_error_names_the_failing_field_only():
     with pytest.raises(ValueError, match=r"light\.cutoff in \[0, 180\]: world 1 has 200 \(1 values\)") as err:
       r.render()
   assert "light.strength" not in str(err.value) and "base_metalness" not in str(err.value)
+
+
+def test_validate_every_in_capture_gates_on_device(monkeypatch: pytest.MonkeyPatch):
+  """Under graph capture: `every=0` skips validation, `every=1` captures unconditionally, and
+  `every > 1` gates via `wp.capture_if` on the device cadence flag (1 in N replays)."""
+  mjm, m, d = _mj()
+  r = _renderer(mjm, m)
+  r.render(d)  # warm up
+  watch = r._watch
+  frame = r.debug.frame(d)
+  checks: list[int] = []
+  conds: list[wp.array] = []
+  monkeypatch.setattr(watch.validator, "check", lambda *a, **k: checks.append(1))
+
+  def fake_capture_if(condition, *, on_true=None, on_false=None, device=None):
+    conds.append(condition)
+    if on_true is not None and bool(condition.numpy()[0]):
+      on_true()
+
+  monkeypatch.setattr(wp, "capture_if", fake_capture_if)
+
+  watch.end(d, frame, r.features, every=0, capturing=True)
+  assert not checks and not conds
+
+  watch.end(d, frame, r.features, every=1, capturing=True)
+  assert len(checks) == 1 and not conds
+
+  checks.clear()
+  for _ in range(6):
+    watch.end(d, frame, r.features, every=3, capturing=True)
+  assert len(conds) == 6 and len(checks) == 2
+
+
+def test_fused_validator_catches_camera_pose_and_world_id():
+  """Fused `checks.validate` flags non-finite camera poses and out-of-range active world ids."""
+  with _host_renderer(rw.PerWorld()) as r:
+    r.render()
+    pose = r.camera_pose.numpy().copy()
+    pose[1, 0, 0] = np.nan
+    r.camera_pose.assign(pose)
+    r.render()
+    with pytest.raises(ValueError, match="camera"):
+      r.render()
+    pose[1, 0, 0] = 0.0
+    r.camera_pose.assign(pose)
+    r.render()
+    r.render()
+    bad_worlds = wp.array(np.array([0, 99], np.int32), dtype=wp.int32, device="cpu")
+    r.render(active=bad_worlds)
+    with pytest.raises(ValueError, match="active"):
+      r.render()

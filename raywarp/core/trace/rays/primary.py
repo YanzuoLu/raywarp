@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Final, final
+from typing import Final, final
 
 import warp as wp
 
@@ -32,23 +32,22 @@ from raywarp.core.kernels.abi.output_layout import (
   OUT_SEG_SEMANTIC,
   put1,
 )
-from raywarp.core.kernels.abi.rays import FLEX_HIT, BodyClosest, GeometryFields, Hit
+from raywarp.core.kernels.abi.rays import FLEX_HIT, GeometryFields, Hit
 from raywarp.core.kernels.abi.structs import Cameras, OutputArrays, i32s
 from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.trace.rays.camera import (
   Pixel,
+  _sample_offset,
   buffer_index,
   camera_frame_ray,
-  distorted_frame_ray,
+  distorted_frame_ray_valid,
   eye_distance,
   make_camera_ray,
   near_ray_dist,
+  thin_lens_ray,
 )
-
-if TYPE_CHECKING:
-  from raywarp.core.kernels.first_hit import FirstHitWriters
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -62,7 +61,7 @@ class CameraModel:
   """The primary rays a render program is compiled for. A renderer's cameras take one model
   (`resolve.camera_model`): on OptiX a lens model is a ray-generation program in a module of its
   own (`trace/optix/device/programs.build_lens`), linked into the pinhole build's pipeline; on the
-  software path a megakernel of its own. Not a build key: no model changes what else a build
+  software path a kernel of its own. Not a build key: no model changes what else a build
   compiles.
 
   Attributes:
@@ -107,6 +106,22 @@ def _bundle_axis(
 
 
 @wp.func
+def _bundle_axis_offset(
+  # In:
+  i: wp.int32,
+  offset: wp.float32,
+  n: wp.int32,
+  nb: wp.int32,
+) -> tuple[wp.int32, wp.int32, wp.float32]:
+  """Bundle rays (x0, x1) and weight t of sample at `(i + offset) / n` along an axis of `nb`
+  bundle rays (linearly extrapolating past the outer pixel centres)."""
+  bx = ((wp.float32(i) + offset) * wp.float32(nb)) / wp.float32(n) - 0.5
+  x0 = wp.clamp(wp.int32(wp.floor(bx)), 0, wp.max(nb - 2, 0))
+  x1 = wp.min(x0 + 1, nb - 1)
+  return x0, x1, bx - wp.float32(x0)
+
+
+@wp.func
 def _lerp(
   # In:
   a: wp.vec3,
@@ -118,6 +133,85 @@ def _lerp(
 
 
 @wp.func
+def _bundle_ray_core(
+  # Model:
+  ray_res: wp.array1d[wp.vec2i],
+  ray_adr: wp.array1d[wp.int32],
+  ray_direction: wp.array1d[wp.vec3],
+  ray_origin: wp.array1d[wp.vec3],
+  ray_world_stride: wp.int32,
+  # In:
+  camid: wp.int32,
+  worldid: wp.int32,
+  width: wp.int32,
+  height: wp.int32,
+  px: wp.int32,
+  py: wp.int32,
+  subdiv: wp.int32,
+  sx: wp.int32,
+  sy: wp.int32,
+  jitter: wp.vec2,
+) -> tuple[wp.vec3, wp.vec3]:
+  """Out-of-line ray-bundle interpolation core (compact args: avoids passing `Cameras` by value)."""
+  res = ray_res[camid]
+  adr = ray_adr[camid] + worldid * ray_world_stride
+  no_jitter = jitter[0] == 0.0 and jitter[1] == 0.0
+  if subdiv == 1 and sx == 0 and sy == 0 and no_jitter and res[0] == width and res[1] == height:
+    own = adr + py * res[0] + px
+    d = ray_direction[own]
+    if wp.length_sq(d) > 0.0:
+      d = wp.normalize(d)
+    return d, ray_origin[own]
+  if subdiv > 1:
+    jx, jy = _sample_offset(px, py, subdiv, sx, sy)
+    x0, x1, tx = _bundle_axis_offset(px * subdiv + sx, jx, width * subdiv, res[0])
+    y0, y1, ty = _bundle_axis_offset(py * subdiv + sy, jy, height * subdiv, res[1])
+  elif not no_jitter:
+    x0, x1, tx = _bundle_axis_offset(px, wp.float32(0.5) + jitter[0], width, res[0])
+    y0, y1, ty = _bundle_axis_offset(py, wp.float32(0.5) + jitter[1], height, res[1])
+  else:
+    x0, x1, tx = _bundle_axis(px * subdiv + sx, width * subdiv, res[0])
+    y0, y1, ty = _bundle_axis(py * subdiv + sy, height * subdiv, res[1])
+  r0 = adr + y0 * res[0]
+  r1 = adr + y1 * res[0]
+  if (tx == 0.0 or tx == 1.0) and (ty == 0.0 or ty == 1.0):
+    exact = wp.where(ty == 0.0, r0, r1) + wp.where(tx == 0.0, x0, x1)
+    direction = ray_direction[exact]
+    if wp.length_sq(direction) > 0.0:
+      direction = wp.normalize(direction)
+    return direction, ray_origin[exact]
+  d00 = ray_direction[r0 + x0]
+  d10 = ray_direction[r0 + x1]
+  d01 = ray_direction[r1 + x0]
+  d11 = ray_direction[r1 + x1]
+  if wp.length_sq(d00) == 0.0 or wp.length_sq(d10) == 0.0 or wp.length_sq(d01) == 0.0 or wp.length_sq(d11) == 0.0:
+    near = wp.where(ty < 0.5, r0, r1) + wp.where(tx < 0.5, x0, x1)
+    direction = ray_direction[near]
+    if wp.length_sq(direction) > 0.0:
+      direction = wp.normalize(direction)
+    return direction, ray_origin[near]
+  o00 = ray_origin[r0 + x0]
+  o10 = ray_origin[r0 + x1]
+  o01 = ray_origin[r1 + x0]
+  o11 = ray_origin[r1 + x1]
+  if d00[2] < -1.0e-4 and d10[2] < -1.0e-4 and d01[2] < -1.0e-4 and d11[2] < -1.0e-4:
+    d00 = d00 * (-1.0 / d00[2])
+    d10 = d10 * (-1.0 / d10[2])
+    d01 = d01 * (-1.0 / d01[2])
+    d11 = d11 * (-1.0 / d11[2])
+  else:
+    d00 = wp.normalize(d00)
+    d10 = wp.normalize(d10)
+    d01 = wp.normalize(d01)
+    d11 = wp.normalize(d11)
+  direction = _lerp(_lerp(d00, d10, tx), _lerp(d01, d11, tx), ty)
+  origin = _lerp(_lerp(o00, o10, tx), _lerp(o01, o11, tx), ty)
+  if wp.length_sq(direction) > 0.0:
+    direction = wp.normalize(direction)
+  return direction, origin
+
+
+@wp.func(inline=True)
 @device_generic
 def bundle_ray[C: Cameras](
   # Model:
@@ -128,59 +222,50 @@ def bundle_ray[C: Cameras](
   sx: wp.int32,
   sy: wp.int32,
 ) -> tuple[wp.vec3, wp.vec3]:
-  """(direction, origin) in the camera frame of the bundle ray through sub-pixel cell (sx, sy).
-
-  The direction is normalised, or zero where the pixel has no ray.
-  """
-  res = cams.ray_res[pix.camid]
-  adr = cams.ray_adr[pix.camid]
-  if subdiv == 1 and sx == 0 and sy == 0 and res[0] == pix.width and res[1] == pix.height:
-    # The pixel centre at the bundle's resolution: the pixel's own ray.
-    own = adr + pix.py * res[0] + pix.px
-    d = cams.ray_direction[own]
-    if wp.length_sq(d) > 0.0:
-      d = wp.normalize(d)
-    return d, cams.ray_origin[own]
-  x0, x1, tx = _bundle_axis(pix.px * subdiv + sx, pix.width * subdiv, res[0])
-  y0, y1, ty = _bundle_axis(pix.py * subdiv + sy, pix.height * subdiv, res[1])
-  r0 = adr + y0 * res[0]
-  r1 = adr + y1 * res[0]
-  if (tx == 0.0 or tx == 1.0) and (ty == 0.0 or ty == 1.0):
-    # On a bundle ray (e.g. one sample per pixel at the bundle's resolution): that ray.
-    exact = wp.where(ty == 0.0, r0, r1) + wp.where(tx == 0.0, x0, x1)
-    direction = cams.ray_direction[exact]
-    if wp.length_sq(direction) > 0.0:
-      direction = wp.normalize(direction)
-    return direction, cams.ray_origin[exact]
-  d00 = cams.ray_direction[r0 + x0]
-  d10 = cams.ray_direction[r0 + x1]
-  d01 = cams.ray_direction[r1 + x0]
-  d11 = cams.ray_direction[r1 + x1]
-  if wp.length_sq(d00) == 0.0 or wp.length_sq(d10) == 0.0 or wp.length_sq(d01) == 0.0 or wp.length_sq(d11) == 0.0:
-    # Next to a pixel without a ray: the nearest bundle ray (weights rounded), no interpolation.
-    near = wp.where(ty < 0.5, r0, r1) + wp.where(tx < 0.5, x0, x1)
-    direction = cams.ray_direction[near]
-    if wp.length_sq(direction) > 0.0:
-      direction = wp.normalize(direction)
-    return direction, cams.ray_origin[near]
-  o00 = cams.ray_origin[r0 + x0]
-  o10 = cams.ray_origin[r0 + x1]
-  o01 = cams.ray_origin[r1 + x0]
-  o11 = cams.ray_origin[r1 + x1]
-  if d00[2] < 0.0 and d10[2] < 0.0 and d01[2] < 0.0 and d11[2] < 0.0:
-    # Forward rays: interpolate on the image plane z = -1 (exact for pinhole bundles).
-    d00 = d00 * (-1.0 / d00[2])
-    d10 = d10 * (-1.0 / d10[2])
-    d01 = d01 * (-1.0 / d01[2])
-    d11 = d11 * (-1.0 / d11[2])
-  direction = _lerp(_lerp(d00, d10, tx), _lerp(d01, d11, tx), ty)
-  origin = _lerp(_lerp(o00, o10, tx), _lerp(o01, o11, tx), ty)
-  if wp.length_sq(direction) > 0.0:
-    direction = wp.normalize(direction)
-  return direction, origin
+  """(direction, origin) in the camera frame of the bundle ray through sub-pixel cell (sx, sy)."""
+  return _bundle_ray_core(
+    cams.ray_res,
+    cams.ray_adr,
+    cams.ray_direction,
+    cams.ray_origin,
+    cams.ray_world_stride,
+    pix.camid,
+    pix.worldid,
+    pix.width,
+    pix.height,
+    pix.px,
+    pix.py,
+    subdiv,
+    sx,
+    sy,
+    pix.jitter,
+  )
 
 
 @wp.func
+def _bundle_cone_core(
+  # Model:
+  ray_res: wp.array1d[wp.vec2i],
+  ray_adr: wp.array1d[wp.int32],
+  ray_cone: wp.array1d[wp.vec2],
+  ray_world_stride: wp.int32,
+  # In:
+  camid: wp.int32,
+  worldid: wp.int32,
+  width: wp.int32,
+  height: wp.int32,
+  px: wp.int32,
+  py: wp.int32,
+) -> tuple[wp.float32, wp.float32]:
+  """Out-of-line ray-bundle pixel cone core (avoids passing `Cameras` by value)."""
+  res = ray_res[camid]
+  base = ray_adr[camid] + worldid * ray_world_stride
+  b = base + ((py * res[1]) // height) * res[0] + (px * res[0]) // width
+  cone = ray_cone[b] * (wp.float32(res[0]) / wp.float32(width))
+  return cone[0], cone[1]
+
+
+@wp.func(inline=True)
 @device_generic
 def bundle_cone[C: Cameras](
   # Model:
@@ -188,17 +273,19 @@ def bundle_cone[C: Cameras](
   # In:
   pix: Pixel,
 ) -> tuple[wp.float32, wp.float32]:
-  """(spread, width) of one image pixel: ray difference to the next bundle ray along x.
-
-  As for pinhole cameras, the neighbour is the next pixel of the row (in the last column, the
-  linear extrapolation of the previous one; precomputed per bundle ray, `bundle.update_cones`).
-  Differences are scaled from bundle pixels to image pixels (the image may be rendered at a
-  multiple of the bundle's resolution).
-  """
-  res = cams.ray_res[pix.camid]
-  b = cams.ray_adr[pix.camid] + ((pix.py * res[1]) // pix.height) * res[0] + (pix.px * res[0]) // pix.width
-  cone = cams.ray_cone[b] * (wp.float32(res[0]) / wp.float32(pix.width))
-  return cone[0], cone[1]
+  """(spread, width) of one image pixel for a ray-bundle camera."""
+  return _bundle_cone_core(
+    cams.ray_res,
+    cams.ray_adr,
+    cams.ray_cone,
+    cams.ray_world_stride,
+    pix.camid,
+    pix.worldid,
+    pix.width,
+    pix.height,
+    pix.px,
+    pix.py,
+  )
 
 
 # primary_ray(cams, pix, subdiv, sx, sy) -> (world origin, world direction, max distance, depth
@@ -211,10 +298,9 @@ type GeometryOnly = Callable[[GeometryFields, Cameras, OutputArrays, Pixel, int,
 
 @specialize
 def make_pinhole_rays(*, distortion: bool):
-  """(primary_ray, pixel_cone) of the pinhole / orthographic / fisheye cameras (see
-  `make_camera_rays`), through the cameras' lens models with `distortion`."""
+  """(primary_ray, pixel_cone) of the pinhole / orthographic / fisheye / f-theta / double-sphere
+  cameras (see `make_camera_rays`), through the cameras' lens models with `distortion`."""
   camera_ray = make_camera_ray(distortion=distortion)
-  frame_ray = distorted_frame_ray if distortion else camera_frame_ray
 
   @wp.func
   @device_generic
@@ -238,9 +324,20 @@ def make_pinhole_rays(*, distortion: bool):
     # In:
     pix: Pixel,
   ) -> tuple[wp.float32, wp.float32]:
-    """(spread, width) of one pixel: the difference to the next pixel's ray."""
-    d0, o0 = frame_ray(pix, 1, 0, 0)
-    d1, o1 = frame_ray(pix, 1, 1, 0)
+    """(spread, width) of one pixel: the difference to the next pixel's ray (falling back to the
+    previous pixel when the right neighbour lies outside a wide-angle lens's valid domain)."""
+    if wp.static(distortion):
+      d0, o0, ok0 = distorted_frame_ray_valid(pix, 1, 0, 0)
+      if not ok0:
+        return wp.float32(0.0), wp.float32(0.0)
+      d1, o1, ok1 = distorted_frame_ray_valid(pix, 1, 1, 0)
+      if not ok1:
+        d1, o1, ok1 = distorted_frame_ray_valid(pix, 1, -1, 0)
+        if not ok1:
+          return wp.float32(0.0), wp.float32(0.0)
+      return wp.length(d1 - d0), wp.length(o1 - o0)
+    d0, o0 = camera_frame_ray(pix, 1, 0, 0)
+    d1, o1 = camera_frame_ray(pix, 1, 1, 0)
     return wp.length(d1 - d0), wp.length(o1 - o0)
 
   return pinhole_primary_ray, pinhole_pixel_cone
@@ -265,6 +362,8 @@ def bundle_primary_ray[C: Cameras](
   if wp.length_sq(ray_dir_cam) == 0.0:
     max_dist = 0.0
     ray_dir_cam = _ALONG_RAY
+  elif pix.lens.aperture_radius > 0.0:
+    ray_dir_cam, ray_org_cam = thin_lens_ray(pix, ray_dir_cam, ray_org_cam, subdiv, sx, sy)
   # The ray starts znear along itself: nearer hits are clipped.
   near = near_ray_dist(_ALONG_RAY, pix.lens.znear)
   origin = pix.pos + pix.rot @ (ray_org_cam + ray_dir_cam * near)
@@ -294,58 +393,6 @@ def make_camera_rays(model: CameraModel):
   if model.bundle:
     return bundle_primary_ray, bundle_cone
   return make_pinhole_rays(distortion=model.distortion)
-
-
-@specialize
-def make_center_rays(camera_rays: tuple[PrimaryRay, PixelCone], *, supersampled: bool = False):
-  """Primary rays and footprints in output-pixel coordinates: of a pixel of the OptiX supersampled
-  image (`supersampled`: n x n pixels per output pixel, n its `Lens.scale`), else the camera's."""
-  if not supersampled:
-    return camera_rays
-  primary_ray, pixel_cone = camera_rays
-
-  @wp.func
-  def output_pixel(
-    # In:
-    pix: Pixel,
-  ) -> Pixel:
-    """The low-resolution observation pixel containing this high-resolution color sample."""
-    low = pix
-    n = pix.lens.scale
-    low.width = pix.width // n
-    low.height = pix.height // n
-    low.px = pix.px // n
-    low.py = pix.py // n
-    low.pixelid = low.py * low.width + low.px
-    return low
-
-  @wp.func
-  @device_generic
-  def center_ray[C: Cameras](
-    # Model:
-    cams: C,
-    # In:
-    pix: Pixel,
-    subdiv: wp.int32,
-    sx: wp.int32,
-    sy: wp.int32,
-  ) -> tuple[wp.vec3, wp.vec3, wp.float32, wp.vec3]:
-    """The low-resolution output pixel's ray, including bundle interpolation and distortion."""
-    return primary_ray(cams, output_pixel(pix), subdiv, sx, sy)
-
-  @wp.func
-  @device_generic
-  def center_cone[C: Cameras](
-    # Model:
-    cams: C,
-    # In:
-    pix: Pixel,
-  ) -> tuple[wp.float32, wp.float32]:
-    """The ray cone of the output pixel's center (an off-center cone would change the texture and
-    specular anti-aliasing)."""
-    return pixel_cone(cams, output_pixel(pix))
-
-  return center_ray, center_cone
 
 
 @wp.func
@@ -388,35 +435,3 @@ def write_geometry(
       # along the ray for bundles, `make_camera_rays`).
       depth = wp.where(out_on(out.bits, wp.static(OUT_DEPTH_RADIAL)), dist, dist * -depth_axis[2])
     put1(out, out_half(out.half, wp.static(OUT_DEPTH)), out.table.depth, out.table.depth16, worldid, adr, depth)
-
-
-@specialize
-def make_geometry_only(*, trace_closest: BodyClosest, primary_ray: PrimaryRay, writes: FirstHitWriters):
-  """geometry_only(geo, cams, out, pix, worldid, subdiv, centre): depth / segmentation and the
-  hit outputs (`first_hit.make_write_hit`).
-
-  Traces the primary ray (`make_camera_rays`) through sub-pixel cell (centre, centre) without
-  shading, for cameras that render no RGB.
-  """
-  write_geometry, write_hit = writes.geometry, writes.hit
-
-  @wp.func
-  @device_generic
-  def geometry_only[C: Cameras, G: GeometryFields](
-    # Model:
-    geo: G,
-    cams: C,
-    out: OutputArrays,
-    # In:
-    pix: Pixel,
-    worldid: wp.int32,
-    subdiv: wp.int32,
-    centre: wp.int32,
-  ) -> None:
-    """Depth / segmentation of the pixel's ray through cell (centre, centre), unshaded."""
-    origin, direction, max_dist, depth_axis = primary_ray(cams, pix, subdiv, centre, centre)
-    hit = trace_closest(geo, worldid, origin, direction, max_dist)
-    write_geometry(out, worldid, pix, hit, depth_axis)
-    write_hit(geo, out, worldid, buffer_index(pix), hit, origin, direction)
-
-  return geometry_only

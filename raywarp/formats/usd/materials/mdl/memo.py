@@ -48,7 +48,15 @@ _STALE_DAYS: Final = 7
 def _code(version: str) -> str:
   """The code a conversion depends on: the `.rayw` key's converter version (`version.CONVERTER`) and
   MDL library digest, the SDK's `version`, the distiller target and the bake version."""
-  text = f"{usd_version.CONVERTER}|{usd_version.mdl_library_digest()}|{version}|{load.TARGET}|{BAKE_VERSION}"
+  parts = (
+    usd_version.CONVERTER,
+    usd_version.converter_digest(),
+    usd_version.mdl_library_digest(),
+    version,
+    load.TARGET,
+    BAKE_VERSION,
+  )
+  text = "|".join(str(p) for p in parts)
   return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 

@@ -159,14 +159,20 @@ def _offsets(nbytes: np.ndarray[[int], np.dtype[np.int64]]) -> np.ndarray[[int],
 
 def _store(ctx: DeviceContext, gases: list[Accel]) -> dict[str, np.ndarray]:
   """The cached form of built structures: their compacted bytes back to back (`blob`), their
-  sizes and relocation information (`optixAccelGetRelocationInfo`)."""
+  sizes and relocation information (`optixAccelGetRelocationInfo`), read back with one sync."""
   nbytes = np.asarray([g.output_bytes for g in gases], np.int64)
   at = _offsets(nbytes)
-  blob = np.zeros(int(at[-1]) // 8, np.uint64)
+  total_words = int(at[-1]) // 8
   info = np.zeros((len(gases), 4), np.uint64)
+  if total_words == 0 or not gases:
+    return {"blob": np.zeros(0, np.uint64), "nbytes": nbytes, "info": info}
+  staged = wp.zeros(total_words, dtype=wp.uint64, device=gases[0].device)
   for k, g in enumerate(gases):
-    blob[at[k] // 8 : (at[k] + nbytes[k] + 7) // 8] = host_copy(g.output)[: (nbytes[k] + 7) // 8]
+    words = (int(nbytes[k]) + 7) // 8
+    if words > 0:
+      wp.copy(staged, g.output, dest_offset=int(at[k]) // 8, src_offset=0, count=words)
     info[k] = ctx.relocation_info(g.handle)
+  blob = np.asarray(host_copy(staged), np.uint64)
   return {"blob": blob, "nbytes": nbytes, "info": info}
 
 
@@ -302,7 +308,7 @@ def _mesh_inputs(
   gas_of = np.zeros(max(nmesh, 1), np.int64)
   placeholder = -1
   for m in range(nmesh):
-    if used is not None and not used[m]:
+    if (used is not None and not used[m]) or len(meshes.points[m]) == 0 or len(meshes.faces[m]) == 0:
       if placeholder < 0:
         placeholder = len(inputs)
         empty = (wp.zeros(3, dtype=wp.vec3, device=device), wp.zeros(1, dtype=wp.vec3i, device=device))
@@ -343,9 +349,26 @@ def mesh_gases(
   nmesh = len(meshes.points) if has_mesh else 0
   rot = mesh_frames(frames, nmesh)
   faceadr = host_copy(meshes.faceadr)
-  face_mesh = np.zeros(max(int(meshes.face.shape[0]), 1), np.int32)
-  for m in range(nmesh):
-    face_mesh[int(faceadr[m]) : int(faceadr[m]) + len(meshes.faces[m])] = m
+  nface = int(meshes.face.shape[0])
+  if nmesh > 0 and nface > 0:
+    face_counts = np.array([len(f) for f in meshes.faces[:nmesh]], dtype=np.int64)
+    if (
+      int(faceadr[0]) == 0
+      and np.array_equal(faceadr[1:nmesh], faceadr[: nmesh - 1] + face_counts[:-1])
+      and int(faceadr[nmesh - 1]) + int(face_counts[-1]) == nface
+    ):
+      face_mesh = np.repeat(np.arange(nmesh, dtype=np.int32), face_counts)
+    else:
+      # Stretched / aliased meshes can share `faceadr` slices; slice assignment overwrites cleanly
+      # (unlike a prefix-sum difference array, which sums overlapping mesh IDs out of bounds).
+      face_mesh = np.zeros(nface, np.int32)
+      for m in range(nmesh):
+        c = int(face_counts[m])
+        if c > 0:
+          a = int(faceadr[m])
+          face_mesh[a : a + c] = m
+  else:
+    face_mesh = np.zeros(max(nface, 1), np.int32)
   key = bake_cache.key(
     "gas",
     device,

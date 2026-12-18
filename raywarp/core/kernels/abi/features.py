@@ -77,6 +77,10 @@ class Features:
   # IES photometric profiles (shade/lights/ies.py): some light has one (profiled area lights are
   # shaded in their point form).
   ies: bool
+  # Textured RectLights (Heitz-Hill LTC) and SpotLight gobos (`Light.tex_id >= 0`).
+  textured_lights: bool = False
+  # UsdLux 64-bit lightLink / shadowLink masks (`LightExtras.linking_active`).
+  light_linking: bool = False
   shadows: bool
   shadow_samples: int
   budget: int
@@ -124,7 +128,7 @@ class Features:
   motion: bool
   # Irradiance probe GI (core/shade/gi/).
   gi: bool
-  # Traced glossy reflections (core/kernels/reflections.py); 0: off (the megakernel without them).
+  # Traced glossy reflections (core/kernels/reflections.py); 0: off (render kernels without them).
   glossy: int
   # Shadow rays at reflection hits: 0 none, 1 directional lights (settings.REFLECTION_SHADOWS).
   reflection_shadows: int
@@ -230,12 +234,12 @@ class Features:
   switches: int
   # The bound bits (`kernels/abi/toggles.py`): what the build compiles in and reads from its build
   # word, which an OptiX module binds (`trace/optix/device/params.bound_words`) and a software
-  # megakernel module defines (`toggles.DEFINED`); 0: none.
+  # render module defines (`toggles.DEFINED`); 0: none.
   bound: int = 0
-  # A software build's word (`tiers.word`): the bound classes its megakernel modules compile on
+  # A software build's word (`tiers.word`): the bound classes its render modules compile on
   # (`toggles.preamble`; the served class set, `tiers.served`). 0 on OptiX (a value per module).
   word: int = 0
-  # A software build's output word (`output_layout.OutputLayout.word`), which its megakernel
+  # A software build's output word (`output_layout.OutputLayout.word`), which its render
   # modules define (`toggles.preamble`, `out_on`). 0 on OptiX (a value per module).
   out_word: int = 0
   # A tier build resolved without the scene (`core/build/variants/tiers.py` SCENE_FREE): its OptiX
@@ -307,6 +311,8 @@ class LightFeatures(TypedDict):
   nlight: int
   has_spot: bool
   ies: bool
+  textured_lights: bool
+  light_linking: bool
   culling: bool
   light_cap: int
   hit_light_cap: int

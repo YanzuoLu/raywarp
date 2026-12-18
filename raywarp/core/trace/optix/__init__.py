@@ -16,7 +16,7 @@ headers (github.com/NVIDIA/optix-dev) are bundled with raywarp by its build.
   programs of a build, one Warp module), `params.py` (their launch parameters), `intrinsics.py`
   (the OptiX device intrinsics' C++ preamble, registered as builtins by `core/kernels/native.py`).
 - `pipeline.py`: PTX compile, pipelines, SBTs and (chunked) launches; `modules.py`: the OptiX
-  modules, created once per machine and driver; `strides.py`: the launch parameters' stride check.
+  modules, created once per machine and driver.
 - `supersample.py`: spp > 1 as a supersampled image, downsampled.
 - `api.py`: the OptiX host API through ctypes (the driver's function table and its structs).
 - `context.py`: the OptiX device context (one per device), its objects, parallel module compile

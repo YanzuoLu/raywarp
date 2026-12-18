@@ -378,7 +378,7 @@ def test_post_aa_ramps_a_stair_stepped_silhouette_toward_its_coverage(scene: Mak
   for phase in (0.13, 0.61):
     xml = _plate(slope, phase / n)
     aliased = _color(scene(xml, **kw).render())[1]
-    smooth = _color(scene(xml, **{**kw, "aa": rw.settings.AntiAliasing(post=True)}).render())[1]
+    smooth = _color(scene(xml, **{**kw, "aa": rw.settings.AntiAliasing(mode="fxaa")}).render())[1]
     inside = (y + 0.5) / ss > slope * ((x + 0.5) / ss - n / 2) + n / 2 + phase
     lo, hi = aliased.min(), aliased.max()
     exact = lo + (hi - lo) * inside.reshape(n, ss, n, ss).mean((1, 3))
@@ -411,7 +411,7 @@ def test_post_aa_leaves_texture_edges_as_rendered(scene: MakeScene):
   s.render()
   plain = _color(s)
   depth = s.depth()[0]
-  s.r.update_settings(**{"aa.post": True})
+  s.r.update_settings(**{"aa.mode": "fxaa"})
   smooth = _color(s.render())
   jump = np.zeros(depth.shape, bool)
   for axis in (0, 1):
@@ -432,16 +432,16 @@ def test_post_aa_is_a_runtime_switch_without_a_pass_when_off(scene: MakeScene):
   s = scene(xml, cam_res=(64, 48), outputs=_RGB_DEPTH, **_UNLIT)
   plain = _color(s.render())
   assert s.r._sensor is None
-  s.r.update_settings(**{"aa.post": True})
+  s.r.update_settings(**{"aa.mode": "fxaa"})
   key = s.r.features
   smooth = _color(s.render())
   changed = np.abs(smooth - plain).max(0) > 0.01
   assert 0 < changed.mean() < 0.2 and smooth.min() >= plain.min() - 1e-3 and smooth.max() <= plain.max() + 1e-3
   with module_loads() as loads:
-    s.r.update_settings(**{"aa.post": False})
+    s.r.update_settings(**{"aa.mode": "none"})
     assert s.r._sensor is None
     np.testing.assert_array_equal(_color(s.render()), plain)
-    s.r.update_settings(**{"aa.post": True})
+    s.r.update_settings(**{"aa.mode": "fxaa"})
     np.testing.assert_array_equal(_color(s.render()), smooth)
   assert s.r.features == key and not loads, loads
 
@@ -451,8 +451,8 @@ def test_post_aa_is_a_runtime_switch_without_a_pass_when_off(scene: MakeScene):
   [
     ({"sensor.motion_blur": 0.5}, "outputs.motion"),
     ({"sensor.depth": "stereo"}, "outputs.depth"),
-    ({"aa.post": True, "outputs": rw.Outputs.of("depth")}, "outputs.rgb"),
-    ({"aa.post": True}, "outputs.depth"),
+    ({"aa.mode": "fxaa", "outputs": rw.Outputs.of("depth")}, "outputs.rgb"),
+    ({"aa.mode": "fxaa"}, "outputs.depth"),
     ({"sensor.response": (1.0, 1.0, 1.5, 1.0)}, "center"),
     ({"sensor.response": (1.0, float("nan"), 0.5, 1.0)}, "finite"),
     ({"sensor.response": (1.0, float("inf"), 0.5, 1.0)}, "finite"),
@@ -471,7 +471,26 @@ def test_post_aa_is_a_runtime_switch_without_a_pass_when_off(scene: MakeScene):
 )
 def test_invalid_sensor_settings_raise(change, message):
   with pytest.raises(ValueError, match=message):
-    rw.RenderSettings().replace(change)
+    rw.RenderSettings().replace(change).check()
+
+
+def test_an_effect_before_its_output_in_a_replace_chain():
+  """`replace` validates each group, not across groups: an effect may come before the output it
+  needs in a chain of replaces (`check` then passes)."""
+  s = rw.RenderSettings().replace({"aa.mode": "fxaa", "sensor.motion_blur": 0.5, "sensor.depth": "stereo"})
+  s.replace(outputs=rw.Outputs.of("rgb", "depth", "motion")).check()
+
+
+def test_the_renderer_checks_across_groups(scene: MakeScene):
+  """The `Renderer` refuses settings whose groups do not fit together, on construction and on
+  `update_settings` (which then keeps its previous settings)."""
+  s = scene(XML, cam_res=(16, 12), outputs=rw.Outputs.of(rgb=_PLANAR), **_UNLIT)
+  before = s.r.settings
+  with pytest.raises(ValueError, match=r"outputs\.depth"):
+    s.r.update_settings(**{"aa.mode": "fxaa"})
+  assert s.r.settings == before
+  with pytest.raises(ValueError, match=r"outputs\.motion"):
+    rw.Renderer(s.r.scene, nworld=1, resolution=(16, 12), settings=before.replace({"sensor.motion_blur": 0.5}))
 
 
 def test_depth_model_needs_perspective_cameras(scene: MakeScene):
@@ -492,3 +511,127 @@ def test_depth_model_rejects_distorted_cameras(scene: MakeScene):
       outputs=rw.Outputs.of("depth"),
       sensor=_sensor(depth="stereo"),
     )
+
+
+# A static bright foreground box at z = 0.5 in front of a fast-moving striped background at z = 0.
+_MOVING_BG = """
+<mujoco>
+  <worldbody>
+    <body name="bg" pos="0 0 -0.01">
+      <joint name="slide" type="slide" axis="1 0 0"/>
+      <geom type="box" pos="-5 0 0" size="5 5 0.01" rgba="0.05 0.05 0.05 1"/>
+      <geom type="box" pos="5 0 0" size="5 5 0.01" rgba="0.95 0.95 0.95 1"/>
+    </body>
+    <geom type="box" pos="0 0 0.5" size="0.08 0.6 0.001" rgba="0.4 0.8 0.4 1"/>
+    <camera name="top" pos="0 0 1" fovy="60"/>
+  </worldbody>
+</mujoco>
+"""
+
+
+def test_motion_blur_depth_test_stops_fast_background_smearing_over_static_foreground(scene: MakeScene):
+  """With depth available, motion blur compares sample depth against centre depth rather than
+  treating faster pixels as nearer: a fast background behind a static foreground box does not
+  smear over the foreground."""
+  s = scene(
+    _MOVING_BG,
+    cam_res=(64, 48),
+    outputs=rw.Outputs.of("motion", "depth", rgb=_PLANAR),
+    sensor=_sensor(motion_blur=1.0),
+    **_UNLIT,
+  )
+  s.render()
+  _move(s, 0.12)
+  blurred = _color(s.render())
+  depth = _array(s.out.depth)[0, 0]
+  motion = _array(s.out.motion)[0, 0]
+  fg = depth < 0.75
+  assert fg.sum() > 100 and float(np.abs(motion[~fg, 0]).max()) > 4.0
+  s.r.update_settings(**{"sensor.motion_blur": 0.0})
+  sharp = _color(s.render())
+  # Interior and edges of the static foreground stay sharp (not smeared by the moving background).
+  np.testing.assert_allclose(blurred[:, fg], sharp[:, fg], atol=0.02)
+
+
+def test_sensor_color_effects_run_in_linear_hdr_before_tonemap():
+  """When HDR is present, sensor vignette scales scene-referred linear HDR radiance before tone
+  mapping: a bright HDR highlight (> 1) retains much more than the display-linear vignette factor
+  after ACES tone mapping (whereas post-tonemap display-linear vignette would scale it linearly)."""
+  b = rw.SceneBuilder()
+  mat = b.add_material(rw.Material(base_color=(0.0, 0.0, 0.0), emission_luminance=12.0, emission_color=(1.0, 1.0, 1.0)))
+  b.add_instance("box", size=(5.0, 5.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=mat)
+  scene = rw.upload(b.build(), "cpu")
+  base_cfg = rw.RenderSettings(
+    outputs=rw.Outputs.of("hdr", rgb=_PLANAR),
+    gi=rw.settings.GI(enabled=False),
+    environment=rw.settings.Environment(enabled=False),
+    lighting=rw.settings.Lights(camera_light=False, emissive_lights=False),
+    exposure=rw.settings.Exposure(mode="manual", ev100=0.0),
+    post=rw.settings.Post(tone_mapper="aces"),
+    performance=rw.settings.Performance(traversal="software"),
+  )
+  r = rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(32, 32), settings=base_cfg)
+  try:
+    r.camera_pose.assign(np.array([[[0.0, 0.0, 1.0, *DOWN]]], np.float32))
+    r.render()
+    clean = _linear(_array(r.outputs.rgb)[0])
+    r.update_settings(sensor=_sensor(vignette=(-0.8, 0.0, 0.0)))
+    r.render()
+    vig = _linear(_array(r.outputs.rgb)[0])
+  finally:
+    r.close()
+  # At the corner (r^2 = 1), vignette factor is 1 - 0.8 = 0.2 in scene-referred HDR.
+  # Post-tonemap vignette would give ~0.2 * clean; pre-tonemap ACES compresses highlights strongly.
+  corner_ratio = float(vig[:, 0, 0].mean() / clean[:, 0, 0].mean())
+  center_ratio = float(vig[:, 16, 16].mean() / clean[:, 16, 16].mean())
+  assert center_ratio > 0.98
+  assert 0.65 < corner_ratio < 0.99, corner_ratio
+
+
+def test_chromatic_aberration_centers_on_camera_principal_point():
+  """`lens.principal_point` and `lens.channel_positions` shift radially around the camera's actual
+  `(cx, cy)` principal point rather than hardcoded `(W/2, H/2)`."""
+  from raywarp.core.post.display import lens as lens_lib
+
+  @wp.kernel
+  def _probe_lens(
+    lens: lens_lib.Lens,
+    intrinsics: wp.vec4,
+    aberration: float,
+    width: int,
+    height: int,
+    pts: wp.array[wp.vec2i],
+    out_center: wp.array[wp.vec2],
+    out_r: wp.array[wp.vec2],
+    out_b: wp.array[wp.vec2],
+  ):
+    i = wp.tid()
+    center = lens_lib.principal_point(lens, intrinsics, width, height)
+    out_center[i] = center
+    pos = lens_lib.channel_positions(pts[i][0], pts[i][1], center, aberration)
+    out_r[i] = wp.vec2(pos[0, 0], pos[0, 1])
+    out_b[i] = wp.vec2(pos[1, 0], pos[1, 1])
+
+  w, h = 64, 48
+  # Off-center principal point at pixel centre (16.5, 36.5) via sensorsize + intrinsics.
+  # In `camera_window`, top = +half_h - cy -> cy = (0.5 * h - cy_px) / h * sy.
+  cx_px, cy_px = 16.5, 36.5
+  sx, sy = 0.064, 0.048  # 1 mm per pixel -> principal offset in metres
+  off_x = (0.5 * w - cx_px) / w * sx
+  off_y = (0.5 * h - cy_px) / h * sy
+  lens = lens_lib.Lens()
+  lens.sensorsize = wp.vec2(sx, sy)
+  intrinsics = wp.vec4(0.04, 0.04, off_x, off_y)
+  pts = wp.array([[16, 36], [26, 36], [6, 36], [32, 24]], dtype=wp.vec2i, device="cpu")
+  out_c = wp.empty(4, dtype=wp.vec2, device="cpu")
+  out_r = wp.empty(4, dtype=wp.vec2, device="cpu")
+  out_b = wp.empty(4, dtype=wp.vec2, device="cpu")
+  wp.launch(_probe_lens, dim=4, inputs=[lens, intrinsics, 0.05, w, h, pts], outputs=[out_c, out_r, out_b], device="cpu")
+  np.testing.assert_allclose(out_c.numpy()[0], [cx_px, cy_px], atol=1e-4)
+  r_np, b_np = out_r.numpy(), out_b.numpy()
+  # Zero shift at the true principal point (cx, cy), non-zero shift at (W/2, H/2).
+  np.testing.assert_allclose(r_np[0], [cx_px, cy_px], atol=1e-4)
+  np.testing.assert_allclose(b_np[0], [cx_px, cy_px], atol=1e-4)
+  assert float(np.hypot(r_np[3, 0] - 32.5, r_np[3, 1] - 24.5)) > 0.5
+  # Symmetric outward shifts on opposite sides of (cx, cy).
+  np.testing.assert_allclose(r_np[1] - np.array([26.5, 36.5]), -(r_np[2] - np.array([6.5, 36.5])), atol=1e-4)

@@ -23,6 +23,9 @@ from raywarp.settings.fields import is_numbers, runtime_field, validate
 from raywarp.settings.outputs import Outputs
 
 type DepthSensor = Literal["off", "stereo", "range"]
+type BayerPattern = Literal["off", "rggb", "bggr", "grbg", "gbrg"]
+
+BAYER_PATTERNS: Final = {"off": 0, "rggb": 1, "bggr": 2, "grbg": 3, "gbrg": 4}
 
 # The camera response curve that changes nothing: (toe, shoulder, center, gamma).
 IDENTITY_RESPONSE: Final = (1.0, 1.0, 0.5, 1.0)
@@ -131,6 +134,15 @@ class Sensor:
     dropout: probability that a valid pixel is dropped, in [0, 1].
     edge_dropout: probability that an edge pixel is dropped, in [0, 1].
     edge_threshold: relative depth jump to a 4-neighbour that makes an edge pixel (> 0).
+    ray_rolling_shutter: trace per-scanline camera poses via SLERP from `Temporal.prev_camera`
+      instead of post-process motion-vector warping when `rolling_shutter > 0`.
+    prnu_sigma: photo-response non-uniformity (multiplicative fixed-pattern gain noise std,
+      locked across frames; 0: off).
+    dsnu_sigma: dark-signal non-uniformity (additive fixed-pattern offset noise std, locked
+      across frames; 0: off).
+    bayer: Bayer colour-filter-array mosaic + 5x5 Malvar-He-Cutler demosaic pattern ("off",
+      "rggb", "bggr", "grbg", "gbrg").
+    jpeg_quality: batched 8x8 DCT JPEG compression quality in 1..100 (0: off).
   """
 
   rolling_shutter: float = runtime_field(0.0, ge=0, le=1)
@@ -152,6 +164,11 @@ class Sensor:
   dropout: float = runtime_field(0.0, ge=0, le=1)
   edge_dropout: float = runtime_field(0.0, ge=0, le=1)
   edge_threshold: float = runtime_field(0.05, gt=0, lt=math.inf)
+  ray_rolling_shutter: bool = runtime_field(default=False)
+  prnu_sigma: float = runtime_field(0.0, ge=0, le=0.5)
+  dsnu_sigma: float = runtime_field(0.0, ge=0, le=0.5)
+  bayer: BayerPattern = runtime_field("off")  # noqa: RUF009  # a dataclasses.field
+  jpeg_quality: int = runtime_field(0, ge=0, le=100)
 
   def __post_init__(self) -> None:
     """Validates the group (ValueError for an invalid value)."""
@@ -181,17 +198,27 @@ class Sensor:
   def color(self) -> bool:
     """Whether a color effect is on (the settings alone; per-world fields:
     `core/post/sensor/effects.py`)."""
-    return self.reads_motion() or self.noise or self.bits > 0 or any(self.vignette) or self.response != IDENTITY_RESPONSE
+    return (
+      self.reads_motion()
+      or self.noise
+      or self.bits > 0
+      or any(self.vignette)
+      or self.response != IDENTITY_RESPONSE
+      or self.prnu_sigma > 0.0
+      or self.dsnu_sigma > 0.0
+      or self.bayer != "off"
+      or self.jpeg_quality > 0
+    )
 
   def check_outputs(self, outputs: Outputs) -> None:
     """Raises ValueError for effects whose input or output `outputs` does not request."""
     if self.color() and outputs.rgb is None and outputs.luminance is None:
       raise ValueError("the sensor's color effects need outputs.rgb or outputs.luminance")
-    if self.reads_motion() and outputs.motion is None:
+    if (self.reads_motion() or (self.ray_rolling_shutter and self.rolling_shutter > 0)) and outputs.motion is None:
       raise ValueError("sensor.rolling_shutter / sensor.motion_blur move along the motion vectors: request outputs.motion")
     if self.depth != "off" and outputs.depth is None:
       raise ValueError(f"sensor.depth={self.depth!r} needs outputs.depth")
 
   def reads_motion(self) -> bool:
-    """Whether an effect reads the motion vectors (rolling shutter, motion blur)."""
-    return self.rolling_shutter > 0 or self.motion_blur > 0
+    """Whether an effect reads the motion vectors (post rolling shutter, motion blur)."""
+    return (self.rolling_shutter > 0 and not self.ray_rolling_shutter) or self.motion_blur > 0

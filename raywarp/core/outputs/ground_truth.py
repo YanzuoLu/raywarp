@@ -16,7 +16,7 @@ Opt-in: nothing runs or is allocated until asked (`Renderer.camera_normals` / `R
 
 One launch each over (nworld, pixels) of the flat output order (camera c's pixels at its buffer
 address, row-major), no host read; with `out` (a previous result) nothing is allocated, so a
-graph can capture it. Module-level kernels (the prebuilt bundle holds them): the unprojection
+graph can capture it. Module-level kernels (compiled once on first use): the unprojection
 compiles the lens models in, exact for undistorted cameras.
 """
 
@@ -33,11 +33,12 @@ from raywarp.core.kernels.abi.structs import Lens, lens_coefficients
 from raywarp.core.kernels.abi.tables import in_table
 from raywarp.core.outputs.pointcloud import make_unproject
 from raywarp.core.trace.accel.bounds import world_aabb
+from raywarp.core.trace.rays import camera
 
 if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 _unproject = make_unproject(distortion=True)
 
@@ -219,6 +220,9 @@ def nocs(
     d = float(depth16[w, i])
   else:
     d = depth[w, i]
+  if camera.is_depth_miss(d, lens, radial, True, half):
+    out[w, i] = wp.vec3(0.0)
+    return
   point = _unproject(
     lens,
     views.fovy[w % views.fovy.shape[0], c],

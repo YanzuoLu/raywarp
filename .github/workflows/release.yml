@@ -17,8 +17,13 @@
 # unused and compile everything).
 #
 # The prebuilt GPU kernels are not in the wheels: the renderer downloads what it uses on first use
-# from their remote (raywarp/core/build/kernel_cache/store.py), published by .github/workflows/kernels.yml
-# before the tag, whose pins (raywarp/core/build/kernel_cache/kernels.json) these wheels carry.
+# from their remote (raywarp/core/build/kernel_cache/store.py). Release sequence:
+#   1. Trigger .github/workflows/kernels.yml via `workflow_dispatch` (`dry: false, publish: true`)
+#      before cutting a release tag (`kernels.yml` does NOT trigger on `v*` tags to avoid racing
+#      this workflow and publishing wheels with stale pins).
+#   2. Merge the resulting `raywarp/core/build/kernel_cache/kernels.json` pins PR into `main`.
+#   3. Cut and push the `v*` tag to trigger this workflow, which verifies `kernels.json` before
+#      building wheels that carry those pins.
 name: Release
 
 on:
@@ -46,6 +51,63 @@ jobs:
           tag="${{ inputs.tag || github.ref_name }}"
           tag="${tag#v}"
           grep -q "^version = \"$tag\"$" pyproject.toml || { echo "pyproject.toml does not have version $tag"; exit 1; }
+      - name: Verify prebuilt kernel pins match pyproject.toml's Warp constraint
+        run: |
+          python3 - <<'PY'
+          import json
+          import re
+          import tomllib
+          from pathlib import Path
+
+          pins_path = Path("raywarp/core/build/kernel_cache/kernels.json")
+          data = json.loads(pins_path.read_text())
+          assert isinstance(data, dict), "kernels.json root must be a JSON object"
+          bundles = data.get("bundles")
+          assert isinstance(bundles, dict) and bundles, "kernels.json must contain non-empty bundles"
+
+          releases = set()
+          for arch, bundle in bundles.items():
+            assert isinstance(bundle, dict), f"bundle {arch!r} must be a JSON object"
+            for field in ("content", "files", "warp"):
+              assert isinstance(bundle.get(field), str) and bundle[field], f"bundle {arch!r} missing {field!r}"
+            releases.add(bundle["warp"])
+          assert len(releases) == 1, f"bundles disagree on Warp release: {sorted(releases)}"
+          warp_ver = releases.pop()
+
+          def ver_tuple(v: str) -> tuple[int, ...]:
+            return tuple(int(p) for p in v.split("."))
+
+          def pad(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int, ...]]:
+            n = max(len(a), len(b))
+            return a + (0,) * (n - len(a)), b + (0,) * (n - len(b))
+
+          deps = tomllib.loads(Path("pyproject.toml").read_text())["project"]["dependencies"]
+          warp_deps = [d for d in deps if re.match(r"^warp-lang\b", d)]
+          assert len(warp_deps) == 1, f"expected one warp-lang dependency, got {warp_deps}"
+          spec = warp_deps[0][len("warp-lang") :].strip()
+          assert spec, "warp-lang dependency has no version constraint"
+
+          wv = ver_tuple(warp_ver)
+          ops = {
+            "==": lambda a, b: a == b,
+            "!=": lambda a, b: a != b,
+            ">=": lambda a, b: a >= b,
+            "<=": lambda a, b: a <= b,
+            ">": lambda a, b: a > b,
+            "<": lambda a, b: a < b,
+          }
+          for clause in (c.strip() for c in spec.split(",") if c.strip()):
+            m = re.match(r"^(==|!=|>=|<=|>|<)\s*(\d+(?:\.\d+)*)$", clause)
+            assert m, f"unsupported warp-lang specifier clause: {clause!r}"
+            a, b = pad(wv, ver_tuple(m.group(2)))
+            assert ops[m.group(1)](a, b), (
+              f"kernels.json warp {warp_ver!r} does not satisfy pyproject.toml {warp_deps[0]!r}"
+            )
+          print(
+            f"kernels.json OK: {len(bundles)} bundles ({', '.join(sorted(bundles))}), "
+            f"warp {warp_ver} satisfies {warp_deps[0]}"
+          )
+          PY
 
   sdist:
     needs: check-version

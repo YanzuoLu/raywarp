@@ -145,39 +145,6 @@ def test_soft_shadows_have_penumbra(scene):
   assert penumbra(soft) > 4
 
 
-def test_camera_layer_loop_is_not_unrolled():
-  """Warp force-unrolls a constant-range loop whose AST holds a `wp.static` call. The camera ray's
-  translucent-layer loop (`pixel._make_trace_body`) must not: four unrolled copies of the surface
-  shading grew the OptiX continuation stack from 320 B to 1856 B and made a scene with one
-  translucent geom 5.9x slower (PX, MJX Panda). Its body keeps the compile-time choices in the
-  layer steps, and its `break` makes Warp emit a dynamic loop. The first surface is shaded before
-  the loop, straight-line (W6-S: as the loop's first iteration the own builds ran 2-4.7x slower
-  on RTX with the same continuation stack): two shading call sites, `shade` before the loop and
-  `shade_behind` in it (the same shading inline, or the OptiX build's layer program). The one
-  `wp.static` in its body picks the blend's hit form (Features.world_optics: its range is a run-time
-  value and the loop breaks, so Warp emits a dynamic loop either way)."""
-  import ast
-  import inspect
-
-  from raywarp.core.kernels import pixel
-
-  tree = ast.parse(inspect.getsource(pixel._make_trace_body))
-  loops = [
-    n
-    for n in ast.walk(tree)
-    if isinstance(n, ast.For) and ast.unparse(n.iter) == "range(1, layer_count(p, mats.bits, geo.bits2))"
-  ]
-  assert len(loops) == 1
-  statics = [ast.unparse(n) for n in ast.walk(loops[0]) if isinstance(n, ast.Call) and ast.unparse(n.func) == "wp.static"]
-  assert statics == ["wp.static(flags.world_optics)"], statics
-  assert any(isinstance(n, ast.Break) for n in ast.walk(loops[0]))
-  body = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "trace_pixel")
-  every = [ast.unparse(n.func) for n in ast.walk(body) if isinstance(n, ast.Call)]
-  assert every.count("shade") == 1 and every.count("shade_behind") == 1 and every.count("closest") == 2, every
-  inside = [ast.unparse(n.func) for n in ast.walk(loops[0]) if isinstance(n, ast.Call)]
-  assert inside.count("shade_behind") == 1 and "shade" not in inside, inside
-
-
 def test_translucent_layers_composite_front_to_back(scene):
   """The layer loop (a dynamic loop since PX) composites `max_layers` surfaces front to back, the
   last one closing the ray with the background behind it (untraced): two black alpha-0.5 panes

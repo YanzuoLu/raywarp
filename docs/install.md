@@ -1,130 +1,84 @@
 # Install
 
-Install raywarp with the extras of your simulator or scene format, then check the machine.
+In short: install Raywarp with the extras for your simulator or scene format, check the GPU with `raywarp info`, and optionally warm the local kernel cache once with `raywarp warmup`. Every GPU kernel is 100% pure-Python NVIDIA Warp compiled locally and cached on disk—there are no external kernel downloads or opaque binary packs.
 
 ## Quick start
 
 ```bash
 pip install "raywarp[newton,usd]"   # Python >= 3.12; Newton models and USD stages
-raywarp info                        # GPU, driver, OptiX, Warp and the kernel download
+raywarp info                        # GPU, driver, OptiX, Warp and local cache paths
+raywarp warmup                      # optional: compile & cache core inline fast kernels ahead of time
 ```
 
-`raywarp info` ([CLI](cli.md)) shows the GPU, its compute capability and RT cores, the driver,
-OptiX, Warp, the traversal `"auto"` picks, and whether the kernel download answers.
+`raywarp info` ([CLI](cli.md)) prints the GPU, compute capability, RT cores, NVIDIA driver, OptiX availability, Warp release, the traversal `"auto"` picks, and the local cache directories (`~/.cache/raywarp` and `~/.cache/warp`).
 
 ## Extras
 
 | command | adds |
 | --- | --- |
-| `pip install raywarp` | the core (warp-lang 1.18 and numpy) |
-| `pip install "raywarp[newton]"` | Newton scenes and the `SensorCamera` drop-in |
-| `pip install "raywarp[usd]"` | USD stages (usd-core, pillow, materialx, openexr) |
-| `pip install "raywarp[mujoco]"` | MuJoCo Warp scenes (and mjlab) |
-| `pip install "raywarp[gltf]"` | glTF scenes (the usd extra and pygltflib) |
-| `pip install "raywarp[viewer]"` | the web viewer's image encoding (pillow) |
-| `pip install "raywarp[video]"` | NVENC recording from device memory (PyNvVideoCodec; Linux, Windows) |
+| `pip install raywarp` | the core (`warp-lang>=1.18,<1.21` and `numpy`) |
+| `pip install "raywarp[newton]"` | Newton scenes (`newton[sim]>=1.8`), Pillow, and `SensorCamera` / headless viewer drop-ins |
+| `pip install "raywarp[usd]"` | USD stages (`usd-core`, `pillow`, `materialx==1.39.5`, `openexr>=3.3`) |
+| `pip install "raywarp[mujoco]"` | MuJoCo Warp scenes (`mujoco>=3.17`, `mujoco-warp>=3.17`) and mjlab |
+| `pip install "raywarp[gltf]"` | Direct glTF 2.0 / GLB loading (`pillow` only—no `usd-core` required unless calling `gltf.stage`) |
+| `pip install "raywarp[viewer]"` | the web viewer's image encoding (`pillow`) |
+| `pip install "raywarp[video]"` | NVENC recording from device memory (`pynvvideocodec`; Linux, Windows) |
+| `pip install "raywarp[meshopt]"` | load-time mesh simplification (`fast-simplification>=0.1.7` for `MeshLod`) |
 | `pip install "raywarp[all]"` | all of the above |
 
-The wheel bundles the OptiX SDK headers and the MDL SDK. It is one `cp312-abi3` wheel per
-platform. Recording also needs the `ffmpeg` CLI on `PATH` ([recording](recording.md)). The GPU
-kernels are not in the wheel: they download on first use ([below](#prebuilt-kernels)).
+The wheel bundles the NVIDIA OptiX SDK headers and the MDL SDK (`cp312-abi3` wheel per platform). Recording also uses the `ffmpeg` CLI on `PATH` ([recording](recording.md)).
 
 ## Supported GPUs
 
-Any NVIDIA GPU with a driver serving OptiX 9.0 (R580 or newer) runs the RT-core path. These
-architectures have prebuilt kernels; others compile their kernels once on first use.
+Any NVIDIA GPU with a driver serving **OptiX 9.0** (R580 or newer) runs the hardware RT-core path (`optix`). Data-center GPUs without RT cores and CPUs run the optimized **Software BVH** inline-fast + wavefront path (`software`). Both paths are pure-Python NVIDIA Warp kernels compiled on first use and cached locally.
 
-| architecture | GPUs | traversal |
-| --- | --- | --- |
-| sm_80 | A100 | Warp BVH (no RT cores) |
-| sm_86 | A10, A40, RTX 30 | OptiX (RT cores) |
-| sm_89 | L4, L40S, RTX 40 | OptiX (RT cores) |
-| sm_90 | H100 | Warp BVH (no RT cores) |
-| sm_120 | RTX PRO 6000 Blackwell, RTX 50 | OptiX (RT cores) |
+| architecture | GPUs | traversal (`"auto"`) | kernel cache |
+| --- | --- | --- | --- |
+| `sm_80` | A100 | Software BVH (no RT cores) | Warp local disk cache (`~/.cache/warp`) |
+| `sm_86` | A10, A40, RTX 30 | OptiX (RT cores) | Source-hashed PTX + OptiX cache (`~/.cache/raywarp`) |
+| `sm_89` | L4, L40S, RTX 40 | OptiX (RT cores) | Source-hashed PTX + OptiX cache (`~/.cache/raywarp`) |
+| `sm_90` | H100, H200 | Software BVH (no RT cores) | Warp local disk cache (`~/.cache/warp`) |
+| `sm_120` | RTX PRO 6000 Blackwell, RTX 50 | OptiX (RT cores) | Source-hashed PTX + OptiX cache (`~/.cache/raywarp`) |
 
-`performance.traversal="auto"` (the default) picks OptiX on GPUs with RT cores. It picks the Warp
-BVH elsewhere, CPU included. Both paths have the same features. There is no silent fallback: where
-OptiX cannot run on an RT-core GPU, the renderer raises and names the cause
-([OptiX](performance.md#optix)). OptiX comes with the driver, so there is nothing else to install.
+`performance.traversal="auto"` (the default) picks OptiX on GPUs with RT cores and Software BVH everywhere else (A100, H100, H200, CPU, and dim-1 flex curve scenes). Both paths support the full feature set. There is no silent fallback: if OptiX cannot run on an RT-core GPU, the renderer raises and names the cause ([OptiX and Software BVH](performance.md#optix-and-non-rtx-software-bvh)). OptiX ships inside the NVIDIA driver, so nothing extra needs to be installed.
 
-## Prebuilt kernels
+## Pure-Python Warp JIT & `raywarp warmup`
 
-![Kernels on first use: download per GPU architecture, cache, warm start](img/kernels.svg)
+![Pure-Python Warp JIT compilation and source-hashed PTX caching](img/kernels.svg)
 
-You never compile the renderer. The kernels are compiled ahead, one bundle per GPU architecture,
-plus a pack of ready OptiX modules per NVIDIA driver release
-([how the kernels work](performance.md#how-the-kernels-work)).
+Raywarp compiles its fixed split-PTX OptiX modules and Software BVH kernels directly from Python using NVIDIA Warp's JIT (`NVRTC`), then caches them on disk keyed by a source-code content hash:
 
-On first use, the renderer:
+- **OptiX PTX & modules:** `$RAYWARP_CACHE_DIR/ptx/` (source-hashed PTX, versioned on kernel code digest) and `$RAYWARP_CACHE_DIR/optix/` (OptiX driver module cache).
+- **Warp device kernels:** `~/.cache/warp` (`wp.config.kernel_cache_dir`).
+- **Zero steady-state recompile:** once cached, switching scenes, resolutions, world counts, cameras, `PerWorld` tables, AOVs, or settings within a tier triggers **0 recompiles**.
 
-1. detects the GPU's architecture;
-2. downloads only what it uses (megabytes for a scene's first frame) from the public Hugging Face
-   bucket `blanchon/raywarp-kernels`;
-3. checks each file against the hashes pinned in the installed package;
-4. keeps it in a local store: `$RAYWARP_KERNELS`, default `~/.cache/raywarp/kernels`.
+### Warming a machine, container, or CI runner
 
-Later runs read the store. Another architecture, or the CPU, compiles its kernels once on first
-use, then caches them. A file that cannot be fetched warns once and compiles instead.
+Run `raywarp warmup` once per GPU architecture (for example in a container image build step or cluster bootstrap) so training jobs start immediately from warm caches:
 
-> **New in 0.4.0:** `rw.kernels.configure` and its environment variables.
-
-### Forbid downloads or compiles
-
-Two switches control this, for the process (`None` keeps the current value) or by environment
-variable (`1` / `0`, both on by default):
-
-```python
-import raywarp as rw
-
-rw.kernels.configure(download=False)  # RAYWARP_KERNELS_DOWNLOAD=0: never fetch, the local store only
-rw.kernels.configure(compile=False)  # RAYWARP_KERNELS_COMPILE=0: what is not prebuilt raises
-print(rw.kernels.current())
-rw.kernels.configure(download=True, compile=True)
+```bash
+raywarp warmup                        # warms core 1-SPP inline fast kernels for cuda:0 (auto backend)
+raywarp warmup --rich                 # also warms rich reflection / glass / multi-SPP companion kernels
+raywarp warmup --backend software     # explicitly warm Software BVH kernels (e.g. on H100 / H200)
+raywarp warmup --device cpu           # warm CPU kernels for headless CI / debugging
 ```
 
-| switch off | effect |
-| --- | --- |
-| download | Nothing is fetched. The local store is read as it is; what it lacks compiles (or raises, with compile off). |
-| compile | A configuration that is not prebuilt raises `rw.kernels.KernelsNotPrebuilt` instead of compiling. The error names it, lists the settings that leave the nearest prebuilt build, and says how to get its kernels. Use it for a fleet of training jobs. |
-
-What is not prebuilt: settings outside the prebuilt builds, `performance.kernels="scene"`, the CPU
-device, and the short list in [Zero compiles](performance.md#zero-compiles).
-
-### Run offline or mirror the kernels
-
-Fill a store on a machine with network, copy it, and turn downloads off:
-
-```python
-# docs: skip (downloads the bundle of an architecture)
-rw.kernels.fetch(120)  # the SM version (120: RTX PRO 6000 / RTX 50); no GPU needed
-# then copy $RAYWARP_KERNELS (default ~/.cache/raywarp/kernels) to the offline machine, and there:
-rw.kernels.configure(download=False)  # or RAYWARP_KERNELS_DOWNLOAD=0
-```
-
-The shell form is `raywarp kernels fetch --arch 120`.
-
-| tool | what |
-| --- | --- |
-| `rw.kernels.info()` / `raywarp kernels info` | what serves this machine: architecture, pinned bundle, local store, remote, driver, switches |
-| `RAYWARP_KERNELS_URL` | a mirror of the remote (`file://` works) |
-| `HF_TOKEN` | raises the bucket's rate limit |
+For offline or air-gapped compute nodes, run `raywarp warmup --rich` on a node with the same GPU architecture and driver, then mount or copy `$RAYWARP_CACHE_DIR` (default `~/.cache/raywarp`) and `~/.cache/warp` onto the workers. No network access is ever required at render time.
 
 ## CPU
 
-Every feature runs unchanged on Warp's CPU device (`wp.ScopedDevice("cpu")`). Images are within a
-few 1/255 of the GPU's. It is meant for debugging and tests, not throughput
-([performance](performance.md#running-on-the-cpu)).
+Every feature runs unchanged on Warp's CPU device (`wp.ScopedDevice("cpu")`), with images within a few 1/255 of the GPU (63+ dB PSNR). It is meant for debugging and tests rather than high-throughput training ([performance](performance.md#running-on-the-cpu)).
 
 ## From source
 
 ```bash
 git clone https://github.com/julien-blanchon/raywarp && cd raywarp
-uv sync --all-extras                # the native build hook fetches the pinned OptiX headers and MDL SDK
+uv sync --all-extras   # the native build hook fetches the pinned OptiX headers and MDL SDK
 ```
 
 ## See also
 
-- [Quickstart](quickstart.md): the first render
-- [Performance and kernels](performance.md): first frames, warm starts, caches
-- [Command line](cli.md): `raywarp info`, `raywarp kernels`
-- [Developer guide](DEVELOPMENT.md): the layout, the tests, adding a feature
+- [Quickstart](quickstart.md): render your first batch
+- [Performance and kernels](performance.md): split-PTX architecture, warm starts, and disk caches
+- [Command line](cli.md): `raywarp info`, `raywarp warmup`, `raywarp cache`, `raywarp view`
+- [Developer guide](DEVELOPMENT.md): repo layout, tests, and kernel architecture

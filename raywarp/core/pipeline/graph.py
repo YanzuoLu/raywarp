@@ -92,17 +92,36 @@ class Bindings:
     self.prints: Prints = ()
     self.update(arrays)
 
-  def update(self, arrays: Mapping[str, AnyDeviceArray]) -> bool:
-    """Takes `arrays` as the current ones; whether any is another object or the names differ.
-    Only the arrays of other objects are fingerprinted again."""
+  def update(self, arrays: Mapping[str, AnyDeviceArray], *, seed: AnyDeviceArray | None = None) -> bool:
+    """Takes `arrays` (and optional `seed` under `"render.seed"`) as the current ones; whether any
+    is another object or the names differ. Only the arrays of other objects are fingerprinted
+    again, without mutating `arrays`."""
     held = self._held
-    if len(arrays) == len(held) and all((h := held.get(name)) is not None and h[0] is a for name, a in arrays.items()):
-      return False
-    self._held = held = {
+    expected = len(arrays) + (1 if seed is not None else 0)
+    if expected == len(held):
+      if seed is None:
+        if all((h := held.get(name)) is not None and h[0] is a for name, a in arrays.items()):
+          return False
+      else:
+        hs = held.get("render.seed")
+        if hs is not None and hs[0] is seed and all(
+          (h := held.get(name)) is not None and h[0] is a for name, a in arrays.items()
+        ):
+          return False
+    new_held: dict[str, tuple[AnyDeviceArray, Fingerprint]] = {
       name: (a, h[1] if (h := held.get(name)) is not None and h[0] is a else fingerprint(a)) for name, a in arrays.items()
     }
-    self.prints = tuple((name, h[1]) for name, h in held.items())
+    if seed is not None:
+      hs = held.get("render.seed")
+      new_held["render.seed"] = (seed, hs[1] if hs is not None and hs[0] is seed else fingerprint(seed))
+    self._held = new_held
+    self.prints = tuple((name, h[1]) for name, h in new_held.items())
     return True
+
+  def clear(self) -> None:
+    """Drops held array references and cached fingerprints."""
+    self._held.clear()
+    self.prints = ()
 
 
 def _address(fp: Fingerprint | None) -> str:
@@ -260,18 +279,27 @@ class FrameGraphs[S]:
     self._inputs = Bindings({})
     self._graphs: list[tuple[int, Prints, Segments]] = []  # (version, inputs, graph), oldest first
     self._seen: list[tuple[int, Prints]] = []  # the inputs after the last eager frames
+    # Zero-alloc steady-state fast path: (version, arrays dict id, seed id, segments).
+    self._fast: tuple[int, Mapping[str, AnyDeviceArray], wp.array[wp.int32, [1]], Segments] | None = None
 
   def render(self, r: Recordable[S], sim: S | None, seed: wp.array[wp.int32, [1]]) -> None:
     """Enqueues renderer `r`'s frame of `sim` with seed array `seed`: replayed, recorded or
     eager."""
-    version, prints = r._graph_version(), self._prints(r, sim, seed)  # noqa: SLF001  # the renderer's graph protocol
-    segments = self._find(version, prints)
-    if segments is None and not any(v == version and _same(p, prints) for v, p in self._seen):
-      r.eager_frame(sim, seed, polled=False)
-      self._remember(r, sim, seed)
-      return
+    version = r._graph_version()  # noqa: SLF001  # the renderer's graph protocol
+    arrays = r._graph_arrays(sim)  # noqa: SLF001  # the renderer's graph protocol
+    fast = self._fast
+    if fast is not None and fast[0] == version and fast[1] is arrays and fast[2] is seed:
+      segments: Segments | None = fast[3]
+    else:
+      prints = self._prints_from(arrays, seed)
+      segments = self._find(version, prints)
+      if segments is None and not any(v == version and _same(p, prints) for v, p in self._seen):
+        r.eager_frame(sim, seed, polled=False)
+        self._remember(r, sim, seed)
+        return
     r._before_replay(sim)  # noqa: SLF001  # the renderer's graph protocol
     if r._graph_version() != version or (segments is not None and segments.stale() is not None):  # noqa: SLF001  # the renderer's graph protocol
+      self._fast = None
       self._graphs = [g for g in self._graphs if g[2] is not segments]
       r.eager_frame(sim, seed, polled=True)
       self._remember(r, sim, seed)
@@ -280,19 +308,24 @@ class FrameGraphs[S]:
       segments = self._record(r, sim, seed)
       if segments is None:
         return
+    self._fast = (version, arrays, seed, segments)
     segments.launch()
 
   def clear(self) -> None:
     """Drops every graph (`Renderer.close`)."""
     self._graphs.clear()
     self._seen.clear()
+    self._inputs.clear()
+    self._fast = None
+
+  def _prints_from(self, arrays: Mapping[str, AnyDeviceArray], seed: wp.array[wp.int32, [1]]) -> Prints:
+    """The fingerprints of `arrays` and `seed` without mutating `arrays`."""
+    self._inputs.update(arrays, seed=seed)
+    return self._inputs.prints
 
   def _prints(self, r: Recordable[S], sim: S | None, seed: wp.array[wp.int32, [1]]) -> Prints:
     """The fingerprints of the frame's inputs."""
-    arrays = r._graph_arrays(sim)  # noqa: SLF001  # the renderer's graph protocol
-    arrays["render.seed"] = seed
-    self._inputs.update(arrays)
-    return self._inputs.prints
+    return self._prints_from(r._graph_arrays(sim), seed)  # noqa: SLF001  # the renderer's graph protocol
 
   def _find(self, version: int, prints: Prints) -> Segments | None:
     """The graph recorded with these inputs, or None."""
@@ -316,6 +349,7 @@ class FrameGraphs[S]:
   def _remember(self, r: Recordable[S], sim: S | None, seed: wp.array[wp.int32, [1]]) -> None:
     """Notes the inputs after an eager frame (a next frame with them is recorded); drops the
     graphs and inputs of other versions."""
+    self._fast = None
     version, prints = r._graph_version(), self._prints(r, sim, seed)  # noqa: SLF001  # the renderer's graph protocol
     self._graphs = [g for g in self._graphs if g[0] == version]
     seen = [k for k in self._seen if k[0] == version and not _same(k[1], prints)]

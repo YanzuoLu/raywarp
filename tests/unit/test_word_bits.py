@@ -56,12 +56,19 @@ def test_every_word_bit_is_one_bit_of_its_own() -> None:
 
 
 def test_the_field_bits_are_the_second_half_s() -> None:
-  """`tiers.FIELD_BITS`: every field on a second-half bit (`toggles.high`), one field per bit."""
+  """`tiers.FIELD_BITS`: every compile-time field on a second-half bit (`toggles.high`), one field
+  per bit (excluding the four runtime-only surface-realism extension bits)."""
   from raywarp.core.build.variants import tiers
 
+  runtime_ext = {
+    toggles.SURF_EXT,
+    toggles.SURF_TRANSLUCENCY,
+    toggles.SURF_PROCEDURAL,
+    toggles.SURF_SPECULAR_COLOR,
+  }
   values = list(tiers.FIELD_BITS.values())
   assert len(set(values)) == len(values)
-  assert {b >> toggles.HIGH for b in values} == set(_high_bits().values())
+  assert {b >> toggles.HIGH for b in values} == set(_high_bits().values()) - runtime_ext
 
 
 def test_the_group_masks_are_their_bits() -> None:

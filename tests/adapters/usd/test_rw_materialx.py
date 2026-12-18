@@ -296,6 +296,27 @@ def test_textures_bind_slots_and_their_uv_set(tmp_path, uv):
   assert m.base_color == pytest.approx((1.0, 1.0, 1.0))
 
 
+def test_a_textured_metal_keeps_its_maps_and_averages_nothing(tmp_path):
+  """An OpenPBR metal with textured base colour and roughness (Blender's Classroom desk legs):
+  both maps bound as textures; the distiller's weightless layers (its F0-0 edge over the metal,
+  the dielectric of weight 0) are no coat and are not averaged (no `(texture mean)` report)."""
+  _sdk()
+  rng = np.random.default_rng(1)
+  write_png(tmp_path / "t.png", rng.integers(0, 255, (8, 8, 3), dtype=np.uint8))
+  write_png(tmp_path / "r.png", rng.integers(0, 255, (8, 8), dtype=np.uint8))
+  stage, surface = _network_stage(tmp_path, texture="t.png")
+  surface.CreateInput("base_metalness", Sdf.ValueTypeNames.Float).Set(1.0)
+  rough = UsdShade.Shader.Define(stage, "/Looks/M/Rough")
+  rough.CreateIdAttr("ND_image_float")
+  rough.CreateInput("file", Sdf.ValueTypeNames.Asset).Set("r.png")
+  surface.GetInput("specular_roughness").ConnectToSource(rough.CreateOutput("out", Sdf.ValueTypeNames.Float))
+  builder = rw.formats.usd.read(stage)
+  m = _material(builder, "/Looks/M")
+  assert m.texture(S.BASE_COLOR) is not None and m.texture(S.SPECULAR_ROUGHNESS) is not None
+  assert m.base_metalness == 1.0 and m.coat_weight == 0.0 and m.specular_color == (1.0, 1.0, 1.0)
+  assert not [k for k in builder.report.approximated if "texture mean" in k]
+
+
 def test_a_procedural_graph_is_baked(tmp_path):
   _sdk()
   stage, surface = _network_stage(tmp_path)

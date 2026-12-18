@@ -119,6 +119,7 @@ class DeriveInputs:
     from_shininess: (nmat,) the roughness is 1 - shininess (MuJoCo: roughness unset; its scene
       shininess is `values["material.shininess"]`), derived from the live shininess
       (`SHININESS_SLOT`); none elsewhere.
+    subsurface_weight: (nmat,) OpenPBR `subsurface_weight` in `[0, 1]` (per-material SSS mask).
   """
 
   diffuse_source: Rows[np.float32, 2]
@@ -133,6 +134,7 @@ class DeriveInputs:
   tint: Rows[np.float32, 3]
   base_lit: Column[np.bool_]
   from_shininess: Column[np.bool_]
+  subsurface_weight: Column[np.float32]
 
   @staticmethod
   def of(mats: Materials, derived: DerivedMaterials, texid: Column[np.int32] | None) -> DeriveInputs:
@@ -151,6 +153,7 @@ class DeriveInputs:
       ("coat_roughness", mats.coat_roughness),
       ("emission_luminance", mats.emission_luminance),
     )
+    roughenable = np.asarray(mats.tex[:, Slot.SPECULAR_ROUGHNESS]) < 0
     return DeriveInputs(
       diffuse_source=derived.diffuse_source,
       shading=derived.shading(np.asarray(mats.ext_flags, np.int32)),
@@ -159,11 +162,12 @@ class DeriveInputs:
       peak_color=peak,
       gltf_coat=(np.asarray(mats.ext_flags, np.int64) & int(MaterialFlags.COAT_GLTF)) != 0,
       thin=thin_share(mats),
-      roughenable=np.asarray(mats.tex[:, Slot.SPECULAR_ROUGHNESS]) < 0,
-      base_roughness=np.asarray(mats.specular_roughness, np.float32),
+      roughenable=roughenable,
+      base_roughness=np.where(roughenable, np.asarray(mats.specular_roughness, np.float32), derived.specular_roughness),
       tint=tint,
-      base_lit=np.zeros(len(color), bool) if texid is None else (texid < 0) & lit,
+      base_lit=np.zeros(len(color), bool) if texid is None else (texid < 0) & lit & (derived.emission <= 0.0),
       from_shininess=np.zeros(len(color), bool),
+      subsurface_weight=derived.subsurface_weight,
     )
 
 
@@ -248,7 +252,11 @@ SHININESS_SLOT: Final = DerivedSlot(
 # The user fields (each feeds the slots that list it).
 DERIVED_FIELDS: Final = tuple(dict.fromkeys(f for d in DERIVED for f in d.fields))
 # Slots always derived from one user field (never declarable): slot -> that field.
-DERIVED_SLOTS: Final = {"material.reflectance": "material.specular_weight", "material.emission": "material.emission_luminance"}
+DERIVED_SLOTS: Final = {
+  "material.reflectance": "material.specular_weight",
+  "material.emission": "material.emission_luminance",
+  "material.coat_eta": "material.coat_ior",
+}
 
 
 def slots_of(field: str) -> tuple[DerivedSlot, ...]:
@@ -310,9 +318,10 @@ def check_declared(declared: Iterable[str]) -> None:
 
 
 def emission_maps(scene: GpuScene) -> tuple[AnyDeviceArray, AnyDeviceArray] | None:
-  """The scene's `material.texture` / `material.tex_affine` tables (one row) with the emission
-  tint map of every `base_lit` material (the placeholder texture 0: white, under the texel map
-  tint), or None: no such material, or no such scene table (live ones, the binding's, warn)."""
+  """The scene's `material.texture` / `material.tex_affine` tables (one row) with the scalar
+  emission tint of every `base_lit` material (`affine[EMISSIVE, 0, :3] = tint`, sentinel
+  `affine[EMISSIVE, 1, 3] = 1.0`, leaving `texid = -1` without binding a dummy GPU texture), or
+  None: no such material, or no such scene table (live ones, the binding's, warn)."""
   inputs = scene.derive_inputs
   ids = np.flatnonzero(inputs.base_lit)
   if not len(ids):
@@ -322,11 +331,10 @@ def emission_maps(scene: GpuScene) -> tuple[AnyDeviceArray, AnyDeviceArray] | No
   if texture is None or affine is None or "material.texture" in live or "material.tex_affine" in live:
     warn_base_lit(inputs)
     return None
-  texid, rows = host_copy(texture)[:1].copy(), host_copy(affine)[:1].copy()
-  texid[0, ids, TexRole.EMISSIVE] = 0
+  rows = host_copy(affine)[:1].copy()
   rows[0, ids, TexRole.EMISSIVE, 0, :3] = inputs.tint[ids]
-  dev = texture.device
-  return wp.array(texid, dtype=texture.dtype, device=dev), wp.array(rows, dtype=affine.dtype, device=dev)
+  rows[0, ids, TexRole.EMISSIVE, 1, 3] = 1.0
+  return texture, wp.array(rows, dtype=affine.dtype, device=affine.device)
 
 
 def warn_base_lit(inputs: DeriveInputs) -> None:

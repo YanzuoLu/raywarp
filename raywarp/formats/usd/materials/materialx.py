@@ -24,6 +24,7 @@ import dataclasses
 import functools
 import hashlib
 import os
+import re
 from pathlib import Path
 from typing import Final, final
 
@@ -34,10 +35,13 @@ from pxr import Sdf, Usd, UsdShade
 
 from raywarp.cache.paths import remove_stale, tmp_name
 from raywarp.formats.usd import util
-from raywarp.formats.usd.materials.context import UV_PRIMVARS, MaterialXError, ShadeContext, set_ext
+from raywarp.formats.usd.materials import udim
+from raywarp.formats.usd.materials.context import MaterialXError, ShadeContext, set_ext, uv_primvar_set
 from raywarp.formats.usd.materials.mdl.load import Input
+from raywarp.formats.usd.options import MDL_LIBRARY
 from raywarp.scene.images import colorspace, files
 from raywarp.scene.images.colorspace import ColorSpace
+from raywarp.scene.images.decode import UdimSet
 from raywarp.scene.model import normal_map
 from raywarp.scene.model.material import Material, OpenPbrExtras
 from raywarp.scene.model.report import LoadReport
@@ -88,7 +92,7 @@ def is_surface(shader: UsdShade.Shader) -> bool:
   """Whether a shader prim is a MaterialX surface shader: its `info:id` is a surfaceshader nodedef
   of the standard libraries (OpenPBR, Standard Surface, glTF PBR, UsdPreviewSurface's MaterialX
   form, ...)."""
-  node_id = str(shader.GetIdAttr().Get() or "")
+  node_id = str(shader.GetShaderId() or "")
   if not node_id.startswith("ND_"):
     return False
   nodedef = library().getNodeDef(node_id)
@@ -99,10 +103,11 @@ def is_surface(shader: UsdShade.Shader) -> bool:
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class Network:
   """A MaterialX material: its document (over `library()`) and the name of its `surfacematerial`
-  node (file values are resolved paths)."""
+  node (file values are resolved paths; resolved UDIM sets are carried in `udims`)."""
 
   document: mx.Document
   material: str
+  udims: dict[str, UdimSet] = dataclasses.field(default_factory=dict)
 
 
 @final
@@ -142,6 +147,8 @@ class _UsdReader:
 
   doc: mx.Document
   report: LoadReport
+  udim_cache: dict[tuple[str, str], UdimSet | None] | None = None
+  udims: dict[str, UdimSet] = dataclasses.field(default_factory=dict)
   names: dict[Sdf.Path, str] = dataclasses.field(default_factory=dict)
   pending: list[Usd.Prim] = dataclasses.field(default_factory=list)
 
@@ -196,8 +203,20 @@ class _UsdReader:
       target.setColorSpace(space)
 
   def _file(self, value: Sdf.AssetPath, attr: Usd.Attribute | None) -> str:
-    """The resolved path of a file value ("" when unresolved or a UDIM set: reported)."""
-    if "<UDIM>" in value.path:
+    """The resolved path of a file value (resolved UDIM template when tiles exist, "" when
+    unresolved: reported)."""
+    if udim.is_template(value.path):
+      if attr is not None and self.udim_cache is not None:
+        layer = udim.template_layer(attr)
+        if layer is not None:
+          key = (layer.identifier, value.path)
+          if key not in self.udim_cache:
+            self.udim_cache[key] = udim.tile_set(value.path, layer, (0.0, 0.0, 0.0, 1.0))
+          tiles = self.udim_cache[key]
+          if tiles is not None:
+            self.udims[tiles.template] = tiles
+            self.report.count("mtlx.image.udim")
+            return tiles.template
       self.report.drop("mtlx.image.udim", attr)
       return ""
     if not value.resolvedPath and value.path:
@@ -241,7 +260,7 @@ def _nodedef(shader: UsdShade.Shader, report: LoadReport) -> mx.NodeDef:
   Raises:
     MaterialXError: no nodedef of the standard libraries fits.
   """
-  node_id = str(shader.GetIdAttr().Get() or "")
+  node_id = str(shader.GetShaderId() or "")
   nodedef = library().getNodeDef(node_id) if node_id.startswith("ND_") else None
   if nodedef is not None:
     return nodedef
@@ -253,7 +272,9 @@ def _nodedef(shader: UsdShade.Shader, report: LoadReport) -> mx.NodeDef:
   return fitting[0]
 
 
-def from_shader(shader: UsdShade.Shader, report: LoadReport) -> Network:
+def from_shader(
+  shader: UsdShade.Shader, report: LoadReport, *, udims: dict[tuple[str, str], UdimSet | None] | None = None
+) -> Network:
   """The network of a MaterialX surface shader prim and every shader prim it reads (connections
   through node graphs followed: `util.producing`).
 
@@ -261,14 +282,14 @@ def from_shader(shader: UsdShade.Shader, report: LoadReport) -> Network:
     MaterialXError: a shader of the network is no nodedef of the standard libraries.
   """
   doc = new_document()
-  reader = _UsdReader(doc, report)
+  reader = _UsdReader(doc, report, udim_cache=udims)
   surface = reader.node(shader.GetPrim())
   while reader.pending:
     reader.read(reader.pending.pop())
   material = doc.createValidChildName("material")
   node = doc.getNode(surface)
   doc.addMaterialNode(material, node)
-  return Network(document=doc, material=material)
+  return Network(document=doc, material=material, udims=reader.udims)
 
 
 # Documents -> MDL --------------------------------------------------------------------------------
@@ -295,19 +316,21 @@ def _linear_colors(doc: mx.Document, report: LoadReport, where: object) -> None:
 
 
 def _uv_reads(doc: mx.Document, report: LoadReport, where: object) -> None:
-  """`geompropvalue` reads of a UV primvar -> `texcoord` reads of its UV set; other geometric
-  properties are reported (the MDL bake reads them as their defaults)."""
+  """`geompropvalue` reads of any recognised UV primvar (`UV0_PRIMVARS` / `UV1_PRIMVARS`) ->
+  `texcoord` reads of its UV set; other geometric properties are reported (the MDL bake reads them
+  as their defaults)."""
   for node in [e for e in doc.traverseTree() if isinstance(e, mx.Node) and e.getCategory() == "geompropvalue"]:
     prop = node.getInputValue("geomprop")
     name = str(prop) if prop is not None else ""
-    if node.getType() != "vector2" or name not in UV_PRIMVARS:
+    uv_set = uv_primvar_set(name) if node.getType() == "vector2" else None
+    if uv_set is None:
       report.drop(f"mtlx.geomprop:{name or '?'}", where)
       continue
     for inp in node.getInputs():
       node.removeInput(inp.getName())
     node.setCategory("texcoord")
     node.setNodeDefString("ND_texcoord_vector2")
-    node.setInputValue("index", UV_PRIMVARS.index(name))
+    node.setInputValue("index", uv_set)
 
 
 def _gltf_sheen(doc: mx.Document) -> None:
@@ -337,27 +360,100 @@ def _color_file(inp: mx.Input) -> bool:
   return True
 
 
+def _scale_udim_texcoord(inp: mx.Input, tiles: UdimSet) -> None:
+  """Scales the `texcoord` of an `image` / `tiledimage` node reading UDIM atlas `tiles` by
+  `(1 / cols, 1 / rows)` so UV `(u, v)` addresses the corresponding tile in the packed atlas."""
+  cols, rows = tiles.grid
+  if cols == 1 and rows == 1:
+    return
+  parent = inp.getParent()
+  if not isinstance(parent, mx.Node):
+    return
+  graph = parent.getParent()
+  if not isinstance(graph, (mx.Document, mx.NodeGraph)):
+    return
+  tc = parent.getInput("texcoord")
+  mul_nd = library().getNodeDef("ND_multiply_vector2")
+  tc_nd = library().getNodeDef("ND_texcoord_vector2")
+  if mul_nd is None or tc_nd is None:
+    return
+  mul = graph.addNodeInstance(mul_nd, graph.createValidChildName(f"{parent.getName()}_udim_uv"))
+  in1 = mul.addInputFromNodeDef("in1")
+  in1.removeAttribute("value")
+  if tc is not None and tc.getNodeName():
+    in1.setNodeName(tc.getNodeName())
+    if tc.getOutputString():
+      in1.setOutputString(tc.getOutputString())
+  elif tc is not None and tc.hasInterfaceName():
+    in1.setInterfaceName(tc.getInterfaceName())
+  else:
+    uv_node = graph.addNodeInstance(tc_nd, graph.createValidChildName(f"{parent.getName()}_udim_tc"))
+    uv_node.setInputValue("index", 0)
+    in1.setNodeName(uv_node.getName())
+  mul.setInputValue("in2", mx.Vector2(1.0 / cols, 1.0 / rows))
+  target = tc if tc is not None else parent.addInputFromNodeDef("texcoord")
+  target.removeAttribute("value")
+  target.removeAttribute("interfacename")
+  target.removeAttribute("output")
+  target.setNodeName(mul.getName())
+
+
 def _files(network: Network, report: LoadReport, where: object) -> dict[str, tuple[str, ColorSpace | None]]:
   """The file inputs (by element path: path and color space), their values cleared (the module
   takes them as arguments). A non-color image (a normal, roughness or metalness map) is data:
-  linear, whatever color space the document or the input names; a UDIM set or a file that does
-  not exist (after the document's `fileprefix`) is reported and left unbound."""
+  linear, whatever color space the document or the input names; a resolved UDIM set scales its
+  image node's UVs onto the packed atlas, while an unresolved UDIM set or missing file is
+  reported and left unbound."""
   out: dict[str, tuple[str, ColorSpace | None]] = {}
   for inp in _own_inputs(network.document):
     if inp.getType() != "filename" or not inp.getValueString():
       continue
     name = inp.getResolvedValueString()
     inp.setValueString("")
-    if "<UDIM>" in name:
+    tiles = network.udims.get(name)
+    if tiles is not None:
+      _scale_udim_texcoord(inp, tiles)
+    elif "<UDIM>" in name:
       report.drop("mtlx.image.udim", where)
       continue
-    if not files.is_file(name):  # e.g. a `fileprefix` doubling the folder: the input's default
+    elif not files.is_file(name):  # e.g. a `fileprefix` doubling the folder: the input's default
       report.drop("mtlx.image.missing", f"{util.describe(where)}: {name}")
       continue
     color = _color_file(inp)
     space = util.colorspace_named(inp.getActiveColorSpace(), report=report, where=where) if color else ColorSpace.LIN_REC709
     out[inp.getNamePath()] = (name, space)
   return out
+
+
+@functools.cache
+def _max_vendored_mdl_minor() -> int:
+  """Highest MDL 1.<minor> stdlib bundled in `MDL_LIBRARY / 'mdl' / 'materialx'` (default 10)."""
+  mtlx_dir = MDL_LIBRARY / "mdl" / "materialx"
+  minors = [
+    int(m.group(1))
+    for p in mtlx_dir.glob("stdlib_1_*.mdl")
+    if (m := re.fullmatch(r"stdlib_1_(\d+)\.mdl", p.name)) is not None
+  ]
+  return max(minors, default=10)
+
+
+_MDL_VERSION_RE: Final = re.compile(r"^mdl 1\.(\d+);", re.MULTILINE)
+_MTLX_LIB_RE: Final = re.compile(r"(::materialx::(?:stdlib|pbrlib)_1_)(\d+)\b")
+
+
+def _clamp_mdl_version(source: str) -> str:
+  """Clamps generated MDL `1.<v>` headers and `::materialx::{stdlib,pbrlib}_1_<v>` imports to the
+  highest vendored MaterialX MDL library version when a newer `MaterialX` wheel (e.g. 1.39.6+
+  emitting `mdl 1.11` / `stdlib_1_11`) is installed."""
+  cap = _max_vendored_mdl_minor()
+  m = _MDL_VERSION_RE.search(source)
+  if m is None or int(m.group(1)) <= cap:
+    return source
+  source = _MDL_VERSION_RE.sub(f"mdl 1.{cap};", source, count=1)
+  return _MTLX_LIB_RE.sub(
+    lambda hit: f"{hit.group(1)}{cap}" if int(hit.group(2)) > cap else hit.group(0),
+    source,
+  )
 
 
 @functools.cache
@@ -408,7 +504,7 @@ def generate(network: Network, report: LoadReport, where: object) -> Generated:
       if port.getType().getName() == "filename" and found is not None and found[0]:
         path, space = found
         inputs.append(Input(name=port.getVariable(), value=Sdf.AssetPath(path, path), space=space))
-  return Generated(source=stage.getSourceCode(), inputs=tuple(inputs))
+  return Generated(source=_clamp_mdl_version(stage.getSourceCode()), inputs=tuple(inputs))
 
 
 def module_file(directory: Path, source: str) -> Path:
@@ -451,7 +547,8 @@ def extensions(ctx: ShadeContext, shader: UsdShade.Shader, mat: Material) -> Mat
       ctx.report.drop("mtlx.geometry_detail_normal(not a normal map of one image)", shader.GetPrim())
     else:
       extras = mat.extras or OpenPbrExtras()
-      textures = (*(t for t in extras.textures if t[0] != DETAIL_NORMAL), (DETAIL_NORMAL, ref))
+      items = (*(t for t in extras.textures if t[0] != DETAIL_NORMAL), (DETAIL_NORMAL, ref))
+      textures = tuple(sorted(items, key=lambda t: t[0]))
       mat = dataclasses.replace(mat, extras=dataclasses.replace(extras, textures=textures))
   return mat
 
@@ -459,7 +556,7 @@ def extensions(ctx: ShadeContext, shader: UsdShade.Shader, mat: Material) -> Mat
 def _report_unread(ctx: ShadeContext, prim: Usd.Prim, inputs: dict[str, UsdShade.Input], read: set[str]) -> None:
   """Reports the authored inputs of a detail-normal node that are not read (the map is sampled
   with REPEAT wrapping, UV set 0 and a tangent-space unpack): `mtlx.detail_normal.<node>.<name>`."""
-  node = str(UsdShade.Shader(prim).GetIdAttr().Get() or prim.GetName())
+  node = str(UsdShade.Shader(prim).GetShaderId() or prim.GetName())
   for name, inp in inputs.items():
     if name not in read and (inp.GetAttr().HasAuthoredValue() or inp.HasConnectedSource()):
       ctx.report.drop(f"mtlx.detail_normal.{node}.{name}", prim)
@@ -469,11 +566,11 @@ def _detail_normal(ctx: ShadeContext, inp: UsdShade.Input) -> TextureRef | None:
   """The detail normal map of a `normalmap` over one (tiled) image (None: another graph); the
   inputs it does not read are reported (`_report_unread`)."""
   attr = util.connected_output(inp)
-  if attr is None or not str(UsdShade.Shader(attr.GetPrim()).GetIdAttr().Get() or "").startswith("ND_normalmap"):
+  if attr is None or not str(UsdShade.Shader(attr.GetPrim()).GetShaderId() or "").startswith("ND_normalmap"):
     return None
   nm = util.shader_inputs(attr.GetPrim())
   image = util.connected_output(nm["in"]) if "in" in nm else None
-  node_id = str(UsdShade.Shader(image.GetPrim()).GetIdAttr().Get() or "") if image is not None else ""
+  node_id = str(UsdShade.Shader(image.GetPrim()).GetShaderId() or "") if image is not None else ""
   if image is None or node_id not in ("ND_image_vector3", "ND_tiledimage_vector3"):
     return None
   ins = util.shader_inputs(image.GetPrim())
@@ -489,5 +586,5 @@ def _detail_normal(ctx: ShadeContext, inp: UsdShade.Input) -> TextureRef | None:
   bias_scale = normal_map.unpack((sx, sy))
   tile = util.input_floats(ins, "uvtiling", (1.0, 1.0)) if node_id.startswith("ND_tiled") else (1.0, 1.0)
   offset = util.input_floats(ins, "uvoffset", (0.0, 0.0)) if node_id.startswith("ND_tiled") else (0.0, 0.0)
-  xform = ((tile[0], 0.0, offset[0]), (0.0, tile[1], offset[1]))
+  xform = ((tile[0], 0.0, -offset[0]), (0.0, tile[1], -offset[1]))
   return TextureRef(texture, scale=bias_scale[0], bias=bias_scale[1], uv_xform=xform)

@@ -109,6 +109,13 @@ SUN_MAX_ANGLE: Final = math.radians(5.0)
 
 SUN_MIN_SHARE: Final = 0.3
 
+# Multi-lobe HDRI extraction (`extract_lobes`, `SceneOptions.env_lobes` > 1): relaxed thresholds
+# capture studio softboxes, skylights and multi-window HDRI peaks in addition to compact suns.
+MAX_ENV_LOBES: Final = 4
+LOBE_SKY_RATIO: Final = 12.0
+LOBE_MAX_ANGLE: Final = math.radians(18.0)
+LOBE_MIN_SHARE: Final = 0.08
+
 
 # Fewest map rows to look for a sun in: a coarser texel (over 5.6 degrees) cannot tell a sun from a
 # lamp (the compactness bound grows by a texel).
@@ -146,6 +153,136 @@ def _grow(
   return out
 
 
+def _extract_one(  # noqa: PLR0913  # map buffers and lobe thresholds
+  rgb: np.ndarray[[int, int, 3], np.dtype[np.float64]],
+  dirs: np.ndarray[[int, int, 3], np.dtype[np.float64]],
+  omega: np.ndarray[[int, int], np.dtype[np.float64]],
+  excluded: np.ndarray[[int, int], np.dtype[np.bool_]],
+  searched: np.ndarray[[int, int], np.dtype[np.bool_]],
+  *,
+  sky_ratio: float,
+  max_angle: float,
+  min_share: float,
+  facing_total_rgb: np.ndarray[[int, int, 3], np.dtype[np.float64]] | None = None,
+) -> (
+  tuple[np.ndarray[[int, int], np.dtype[np.bool_]], np.ndarray[[3], np.dtype[np.float64]] | None, MapSun | None] | None
+):
+  """Inspects the single brightest remaining peak outside `excluded | searched`.
+
+  Returns `(region, fill, sun)` on a qualifying lobe, `(rejected_region, None, None)` when the peak
+  is in a non-qualifying bright region (so the caller can mask it and inspect subsequent peaks),
+  or `None` when no qualifying peak can remain.
+  """
+  h, w = rgb.shape[:2]
+  lum = rgb @ np.asarray(REC709_Y)
+  skip = excluded | searched
+  search_lum = np.where(skip, -1.0, lum)
+  y, x = divmod(int(search_lum.argmax()), lum.shape[1])
+  peak = float(search_lum[y, x])
+  if peak <= 0.0:
+    return None
+  reach = max_angle + math.pi / h  # plus one texel
+  active_lum = lum[~excluded]
+  median_lum = float(np.median(active_lum)) if active_lum.size else float(np.median(lum))
+  bright = (~skip) & (lum > max(peak * SUN_PEAK_RATIO, sky_ratio * median_lum))
+  if not bright[y, x]:
+    return None
+  cos_to_peak = dirs @ dirs[y, x]
+  region = _grow((y, x), bright & (cos_to_peak > math.cos(2.0 * reach)))
+  if np.any(region & (cos_to_peak <= math.cos(2.0 * reach - math.pi / h))):
+    return _grow((y, x), bright), None, None
+  centre = (dirs[region] * (lum[region] * omega[region])[:, None]).sum(0)
+  centre /= np.linalg.norm(centre, keepdims=True)
+  cos_to_centre = dirs @ centre
+  radius = float(np.arccos(np.clip(cos_to_centre[region].min(), -1.0, 1.0)))
+  if radius > reach:
+    return region, None, None
+  ring = (~region) & (~excluded) & (cos_to_centre > math.cos(min(2.0 * radius + _RING_MARGIN, 2.0 * reach)))
+  fill = np.median(rgb[ring], axis=0) if np.any(ring) else np.zeros(3)
+  clamped = np.minimum(rgb[region], fill)
+  excess = (rgb[region] - clamped) * omega[region][:, None]
+  excess_lum = excess @ np.asarray(REC709_Y)
+  ref_lum = (facing_total_rgb @ np.asarray(REC709_Y)) if facing_total_rgb is not None else lum
+  facing = float((ref_lum * omega * np.maximum(cos_to_centre, 0.0)).sum())
+  share = float((excess_lum * np.maximum(cos_to_centre[region], 0.0)).sum()) / max(facing, _MIN_POWER)
+  if share < min_share:
+    return region, None, None
+  direction = (dirs[region] * excess_lum[:, None]).sum(0)
+  norm = float(np.linalg.norm(direction))
+  if norm <= _MIN_POWER:
+    return region, None, None
+  direction /= norm
+  ys, xs = np.nonzero(region)
+  spread = _texel_moments(ys, xs, direction, h, w)
+  disc = math.sqrt(2.0 * float((excess_lum * spread).sum()) / max(float(excess_lum.sum()), _MIN_POWER))
+  half = _half_diagonal(ys, h, w)
+  extent = float(np.arccos(np.clip(dirs[region] @ direction, -1.0, 1.0)).max()) + half
+  sun = MapSun(direction=direction, irradiance=excess.sum(0), angle=min(disc, radius + half), extent=extent, share=share)
+  return region, fill, sun
+
+
+def extract_lobes[H: IntVar, W: IntVar, D: np.generic](
+  image: LatLong[H, W, 3, D],
+  max_lobes: int = MAX_ENV_LOBES,
+  *,
+  sky_ratio: float | None = None,
+  max_angle: float | None = None,
+  min_share: float | None = None,
+) -> tuple[LatLong[H, W, 3, D], list[MapSun]]:
+  """Iteratively cuts up to `max_lobes` compact bright lobes out of an equirectangular radiance
+  map (h, w, 3), returning `(remainder_map, lobes)`.
+
+  When `max_lobes <= 1` and thresholds are omitted, uses the strict single-sun thresholds
+  (`SUN_SKY_RATIO`, `SUN_MAX_ANGLE`, `SUN_MIN_SHARE`); when `max_lobes > 1`, defaults to the
+  relaxed multi-lobe thresholds (`LOBE_SKY_RATIO`, `LOBE_MAX_ANGLE`, `LOBE_MIN_SHARE`) suitable
+  for studio softboxes, skylights and multi-window environments. Energy is conserved: each lobe
+  holds the excess over its surrounding ring median, and the remainder map is refilled there.
+  """
+  n = min(max(max_lobes, 0), MAX_ENV_LOBES)
+  h, w = image.shape[:2]
+  if n <= 0 or h < SUN_MIN_ROWS:
+    return image, []
+  multi = n > 1
+  sr = (LOBE_SKY_RATIO if multi else SUN_SKY_RATIO) if sky_ratio is None else sky_ratio
+  ma = (LOBE_MAX_ANGLE if multi else SUN_MAX_ANGLE) if max_angle is None else max_angle
+  ms = (LOBE_MIN_SHARE if multi else SUN_MIN_SHARE) if min_share is None else min_share
+  orig_rgb = image[..., :3].astype(np.float64)
+  rgb = orig_rgb.copy()
+  dirs = latlong_directions(h, w)
+  omega = texel_solid_angles(h, w)
+  excluded = np.zeros((h, w), dtype=bool)
+  searched = np.zeros((h, w), dtype=bool)
+  out = image.copy()
+  lobes: list[MapSun] = []
+  max_attempts = max(n * 8, 16)
+  for _ in range(max_attempts):
+    if len(lobes) >= n:
+      break
+    found = _extract_one(
+      rgb,
+      dirs,
+      omega,
+      excluded,
+      searched,
+      sky_ratio=sr,
+      max_angle=ma,
+      min_share=ms,
+      facing_total_rgb=orig_rgb,
+    )
+    if found is None:
+      break
+    region, fill, sun = found
+    if fill is None or sun is None:
+      searched |= region
+      continue
+    clamped = np.minimum(rgb[region], fill)
+    rgb[region] = clamped
+    out[region, :3] = clamped.astype(image.dtype)
+    excluded |= region
+    lobes.append(sun)
+  return (out if lobes else image), lobes
+
+
 def extract_sun[H: IntVar, W: IntVar, D: np.generic](image: LatLong[H, W, 3, D]) -> tuple[LatLong[H, W, 3, D], MapSun] | None:
   """(map without the sun, the sun) of an equirectangular radiance map (h, w, 3), or None when it
   has no dominant compact source (the rule above `SUN_SKY_RATIO`).
@@ -155,54 +292,10 @@ def extract_sun[H: IntVar, W: IntVar, D: np.generic](image: LatLong[H, W, 3, D])
   rays) and its texels are refilled with the median of the ring around them; the sun holds the
   excess over that fill, so the map's power is the remainder's plus the sun's.
   """
-  h, w = image.shape[:2]
-  if h < SUN_MIN_ROWS:
+  out, lobes = extract_lobes(image, max_lobes=1)
+  if not lobes:
     return None
-  rgb = image[..., :3].astype(np.float64)
-  lum = rgb @ np.asarray(REC709_Y)
-  y, x = divmod(int(lum.argmax()), lum.shape[1])
-  peak = float(lum[y, x])
-  if peak <= 0.0:
-    return None
-  dirs = latlong_directions(h, w)
-  omega = texel_solid_angles(h, w)
-  reach = SUN_MAX_ANGLE + math.pi / h  # plus one texel
-  bright = lum > max(peak * SUN_PEAK_RATIO, SUN_SKY_RATIO * float(np.median(lum)))
-  if not bright[y, x]:
-    return None  # no texel stands out of the sky (overcast)
-  cos_to_peak = dirs @ dirs[y, x]
-  region = _grow((y, x), bright & (cos_to_peak > math.cos(2.0 * reach)))
-  if np.any(region & (cos_to_peak <= math.cos(2.0 * reach - math.pi / h))):
-    return None  # it reaches the bound: an extended source
-  centre = (dirs[region] * (lum[region] * omega[region])[:, None]).sum(0)
-  centre /= np.linalg.norm(centre, keepdims=True)
-  cos_to_centre = dirs @ centre
-  radius = float(np.arccos(np.clip(cos_to_centre[region].min(), -1.0, 1.0)))
-  if radius > reach:
-    return None
-  ring = ~region & (cos_to_centre > math.cos(min(2.0 * radius + _RING_MARGIN, 2.0 * reach)))
-  fill = np.median(rgb[ring], axis=0) if np.any(ring) else np.zeros(3)
-  excess = np.maximum(rgb[region] - fill, 0.0) * omega[region][:, None]
-  excess_lum = excess @ np.asarray(REC709_Y)
-  facing = float((lum * omega * np.maximum(cos_to_centre, 0.0)).sum())
-  share = float((excess_lum * np.maximum(cos_to_centre[region], 0.0)).sum()) / max(facing, _MIN_POWER)
-  if share < SUN_MIN_SHARE:
-    return None
-  direction = (dirs[region] * excess_lum[:, None]).sum(0)
-  direction /= np.linalg.norm(direction)
-  # Angular radius of the uniform disc with the excess power's spread about the direction
-  # (E[theta^2] = R^2 / 2), each texel's radiance spread over its own area (`_texel_moments`): the
-  # sun's size as the map resolves it, not the cut-out's (a one-texel sun: the texel's size; a sun
-  # at a pole: the cap its first rows cover).
-  ys, xs = np.nonzero(region)
-  spread = _texel_moments(ys, xs, direction, h, w)
-  disc = math.sqrt(2.0 * float((excess_lum * spread).sum()) / max(float(excess_lum.sum()), _MIN_POWER))
-  half = _half_diagonal(ys, h, w)
-  # The cut-out's reach from the sun's direction: its farthest texel centre plus a texel.
-  extent = float(np.arccos(np.clip(dirs[region] @ direction, -1.0, 1.0)).max()) + half
-  out = image.copy()
-  out[region, :3] = fill.astype(image.dtype)
-  return out, MapSun(direction=direction, irradiance=excess.sum(0), angle=min(disc, radius + half), extent=extent, share=share)
+  return out, lobes[0]
 
 
 # Sub-cells per texel side in `_texel_moments`: the residual (the sub-cells' own spread, taken as

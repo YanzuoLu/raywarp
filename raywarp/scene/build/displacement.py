@@ -15,13 +15,14 @@ from typing import TYPE_CHECKING, Literal, final
 import numpy as np
 
 from raywarp.scene.build.mesh_pool import MeshAttributes, MeshPool
-from raywarp.scene.images import decode, mips
+from raywarp.scene.images import colorspace, decode, mips
 from raywarp.scene.images.blob import Probed
+from raywarp.scene.images.mips import Transfer
 from raywarp.scene.model import geometry
 from raywarp.scene.model.material import Displacement, Material
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.tables import Instances, Meshes, MeshView
-from raywarp.scene.model.types import Column, ImageId, InstanceKind, MeshId, Rows, TextureRef, Wrap
+from raywarp.scene.model.types import NO_MESH, Column, ImageId, InstanceKind, MeshId, Rows, TextureRef, Wrap
 
 if TYPE_CHECKING:
   from shape_extensions import IntVar
@@ -163,6 +164,15 @@ def displaced_mesh(
   uv1 = mesh.uvs1[mesh.uv1_idx[keep]] if len(mesh.uvs1) else None
   colors = mesh.colors[mesh.color_idx[keep]] if len(mesh.colors) else None
   texuv = _uv(mesh, amount).reshape(-1, 3, 2)[keep] if isinstance(amount, TextureRef) else None
+  if not len(tris):
+    attributes = MeshAttributes(normals=np.zeros((0, 3), np.float32), normal_idx=tris)
+    if uv is not None:
+      attributes.update(uvs=np.zeros((0, 2), np.float32), uv_idx=tris)
+    if uv1 is not None:
+      attributes.update(uvs1=np.zeros((0, 2), np.float32), uv1_idx=tris)
+    if colors is not None:
+      attributes.update(colors=np.zeros((0, 4), np.float32), color_idx=tris)
+    return np.zeros((0, 3), np.float32), tris, attributes
   for _ in range(level):
     points, tris = _refine(points, tris)
     uv = None if uv is None else _split_corners(uv)
@@ -207,16 +217,18 @@ def _distances(  # noqa: PLR0913 (the refined mesh, then the height binding)
     return np.full(npoint, amount, np.float64)
   if height is None or texuv is None:
     raise ValueError("textured displacement requires decoded height and UV coordinates")
-  heights = sample_height(height, texuv.reshape(-1, 2), wrap) * amount.scale[0] + amount.bias[0]
+  heights = sample_height(height, texuv.reshape(-1, 2), wrap) * amount.scale[amount.channel] + amount.bias[amount.channel]
   flat = tris.reshape(-1)
   counts = np.bincount(flat, minlength=npoint)
   distance = np.bincount(flat, weights=heights, minlength=npoint) / np.maximum(counts, 1)
-  if np.any(np.abs(heights - distance[flat]) > 1e-6 * max(1.0, float(np.max(np.abs(heights))))):
+  if len(heights) and np.any(np.abs(heights - distance[flat]) > 1e-6 * max(1.0, float(np.max(np.abs(heights))))):
     report.approx("displacement.uv_seam_averaged", "incompatible heights at welded positions")
   return distance
 
 
-def _height(source: decode.ImageSource, probed: Probed, channel: int) -> Rows[np.float32, int]:
+def _height(
+  source: decode.ImageSource, probed: Probed, channel: int, *, transfer: Transfer | None = None
+) -> Rows[np.float32, int]:
   """Channel `channel` of an image as linear float32 heights (its read-ahead top level, else decoded
   now).
 
@@ -226,7 +238,7 @@ def _height(source: decode.ImageSource, probed: Probed, channel: int) -> Rows[np
   pixels, error = (probed.base, probed.error) if probed.base is not None else decode.decode_base(source, probed.info)
   if error or probed.info.error:
     raise ValueError(error or probed.info.error)
-  rgba = decode.linear_rgba(pixels, transfer=source.transfer)
+  rgba = decode.linear_rgba(pixels, transfer=source.transfer if transfer is None else transfer)
   result = rgba[..., channel].copy()
   if not np.all(np.isfinite(result)):
     raise ValueError("displacement height contains non-finite values")
@@ -273,14 +285,15 @@ class _Preparation:
   options: DisplacementOptions
   report: LoadReport
   remaining: int
-  decoded: dict[tuple[ImageId, int], Rows[np.float32, int]] = dataclasses.field(default_factory=dict)
+  decoded: dict[tuple[ImageId, int, Transfer], Rows[np.float32, int]] = dataclasses.field(default_factory=dict)
 
   def height(self, amount: TextureRef) -> tuple[Rows[np.float32, int], tuple[int, int]]:
-    """(the height map of a textured `amount`, decoded once per image and channel, its wrap)."""
-    image, _, ws, wt = self.textures[amount.texture]
-    key = (image, amount.channel)
+    """(the height map of a textured `amount`, cached per image/channel/transfer, its wrap)."""
+    image, cs_code, ws, wt = self.textures[amount.texture]
+    transfer = colorspace.texel_transfer(colorspace.from_code(cs_code))
+    key = (image, amount.channel, transfer)
     if key not in self.decoded:
-      self.decoded[key] = _height(self.sources[image], self.probed[image], amount.channel)
+      self.decoded[key] = _height(self.sources[image], self.probed[image], amount.channel, transfer=transfer)
     return self.decoded[key], (ws, wt)
 
   def variant(self, mesh_id: int, amount: float | TextureRef, name: str) -> MeshId | None:
@@ -305,7 +318,13 @@ class _Preparation:
         "displacement.subset_boundary", "parts are refined independently; boundary stitching is not implemented"
       )
     points, tris, attributes = displaced_mesh(mesh, amount, height, wrap=wrap, level=level, report=self.report)
+    if not len(tris):
+      self.report.drop("displacement.degenerate_mesh", name)
+      return None
     new_id = self.pool.add(points, tris, attributes, report=self.report)[0]
+    if new_id == NO_MESH:
+      self.report.drop("displacement.degenerate_mesh", name)
+      return None
     self.remaining -= len(tris)
     self.report.count("displacement.triangles", len(tris))
     self.report.count("displacement.mesh_variants")

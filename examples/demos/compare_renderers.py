@@ -1,7 +1,8 @@
 """Renderer comparison on one simulation and one camera: raywarp, MuJoCo Warp's own batch renderer
 and MuJoCo's OpenGL renderer (when an OpenGL context is available: `MUJOCO_GL=egl` on a GPU
-machine). Writes one synchronised raw clip per renderer (`<out>_<renderer>.mp4`) and the panels
-side by side (`<out>.mp4`).
+machine). A Franka Panda scene plays its scripted pick-and-place (`_pick_place.py`), other scenes
+step their physics. Writes one synchronised raw clip per renderer (`<out>_<renderer>.mp4`) and the
+panels side by side (`<out>.mp4`).
 
   python examples/demos/compare_renderers.py --size 1920x360 --out compare.mp4
 """
@@ -17,6 +18,7 @@ import mujoco
 import mujoco_warp as mjw
 import numpy as np
 import warp as wp
+from _pick_place import PickPlace
 
 import raywarp as rw
 import raywarp.integrations.mujoco
@@ -54,7 +56,9 @@ def mujoco_warp_panel(mjm: mujoco.MjModel, m: mjw.Model, d: mjw.Data, size: tupl
 
   def panel() -> _common.Image:
     mjw.render(m, d, rc)
-    mjw.get_rgb(rc, cam, rgb)
+    # The context's camera index (0: its only active camera), not the model's camera id: the
+    # model id read past the context's address table (CUDA error 700 on the RTX job, 2026-11-17).
+    mjw.get_rgb(rc, 0, rgb)
     return (np.clip(rgb.numpy()[0], 0.0, 1.0) * 255).astype(np.uint8)
 
   return panel
@@ -91,6 +95,9 @@ def main(
   with wp.ScopedDevice(device):
     mjm = with_camera(path, view or _common.mjcf_view(mujoco.MjModel.from_xml_path(str(path))))
     m, d = mjw.put_model(mjm), mjw.make_data(mjm, nworld=worlds)
+    motion = PickPlace(mjm, worlds) if mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "hand") >= 0 else None
+    if motion is not None:
+      motion.pose(m, d, 0.0)
     tile = (width // 3 // 2 * 2 - 4, height // 2 * 2)
     panels = {"raywarp": raywarp_panel(mjm, m, d, tile), "mujoco_warp": mujoco_warp_panel(mjm, m, d, tile)}
     if (gl := opengl_panel(mjm, d, tile)) is not None:
@@ -101,8 +108,11 @@ def main(
     with contextlib.ExitStack() as stack:
       raw = {name: stack.enter_context(_common.record(f"{stem}_{name}.mp4", c.rgb)) for name, c in canvases.items()}
       both = stack.enter_context(_common.record(out, side.rgb))
-      for _ in range(frames):
-        mjw.step(m, d)
+      for f in range(frames):
+        if motion is not None:
+          motion.pose(m, d, (f + 1) / _common.FPS)
+        else:
+          mjw.step(m, d)
         images = {name: panel() for name, panel in panels.items()}
         for name, image in images.items():
           canvases[name].show(image)

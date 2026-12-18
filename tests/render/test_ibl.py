@@ -211,7 +211,7 @@ def test_aces_rtx_is_narkowicz_at_rtx_exposure():
   want = x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14)
   got = apply_display_transform(np.full(3, 800.0 / 1024.0), int(ToneMapper.ACES_RTX))
   np.testing.assert_allclose(got, want, rtol=1e-6)
-  back = color.inverse_display_transform(got, int(ToneMapper.ACES_RTX), "cpu")
+  back = color.inverse_display_transform(got, int(ToneMapper.ACES_RTX))
   np.testing.assert_allclose(back, 800.0 / 1024.0, rtol=1e-4)
 
 

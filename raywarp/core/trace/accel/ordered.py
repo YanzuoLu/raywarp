@@ -36,10 +36,14 @@ from raywarp.core.trace.accel.nodes import (
   STACK,
   FloatStack,
   IntStack,
-  float_at,
-  float_store,
-  int_at,
-  int_store,
+  ordered_node_at,
+  ordered_node_store,
+  ordered_ref_leaf,
+  ordered_ref_left,
+  ordered_ref_right,
+  ordered_t_at,
+  ordered_t_store,
+  pack_ordered_ref,
   ray_aabb,
   reciprocal,
 )
@@ -49,12 +53,14 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 @wp.struct
 class NearStack:
-  """Pending nodes of the ordered traversal (the slot of their halves in the packed children,
-  `packed.py`) with their entry distances.
+  """Pending nodes of the ordered traversal (32-bit packed node references: inner index, inline
+  <=16-prim leaf, or indirect packed-child slot) with their entry distances.
 
-  Dynamically indexed, so it lives in local memory; the scalar state is the `Cursor`'s (registers).
-  Warp's SAH builder permits leaves at depth 32: keeping the current child in the cursor fits its
-  32 pending siblings without dropping the last far subtree.
+  CUDA blocks <= 64 keep both stacks in depth-major shared memory (16 KiB total, zero 64-bit bank
+  conflicts; blocks <= 128 keep `t` in shared memory and `node` local); larger blocks and CPU use
+  this local storage. The scalar state is the `Cursor`'s (registers). Warp's SAH builder permits
+  leaves at depth 32: keeping the current child in the cursor fits its 32 pending siblings without
+  dropping the last far subtree.
   """
 
   node: IntStack
@@ -143,8 +149,15 @@ def expand(
   far_t = wp.where(swap, ta, tb)
   if far_t >= 0.0:
     if c.count < wp.static(STACK):
-      int_store(s.node, c.count, wp.where(swap, slot, slot + 2))
-      float_store(s.t, c.count, far_t)
+      far_slot = wp.where(swap, slot, slot + 2)
+      far_ref = pack_ordered_ref(
+        wp.where(swap, a.left, b.left),
+        wp.where(swap, a.right, b.right),
+        wp.where(swap, a.leaf, b.leaf),
+        far_slot,
+      )
+      ordered_node_store(s.node, c.count, far_ref)
+      ordered_t_store(s.t, c.count, far_t)
       c.count += 1
     else:
       c.drops += 1
@@ -178,13 +191,13 @@ def next_ordered(
       if c.count == 0:
         return -1
       c.count -= 1
-      entry = float_at(s.t, c.count)
+      entry = ordered_t_at(s.t, c.count)
       # A node entered beyond the closest hit found since it was pushed is skipped unread.
       if entry < cut:
-        node = native.packed_child(c.halves, int_at(s.node, c.count))
-        left = node.left
-        right = node.right
-        leaf = node.leaf
+        ref = ordered_node_at(s.node, c.count)
+        left = ordered_ref_left(c.halves, ref)
+        right = ordered_ref_right(c.halves, ref)
+        leaf = ordered_ref_leaf(ref)
     if entry < cut:
       if leaf != 0:
         c.slot = left

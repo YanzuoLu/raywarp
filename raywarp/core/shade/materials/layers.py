@@ -23,10 +23,11 @@ from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.rays import GeometryFields, Hit
 from raywarp.core.kernels.abi.tables import batched
-from raywarp.core.kernels.generic import device_generic
+from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.environment import ibl
-from raywarp.core.shade.materials import texture
+from raywarp.core.shade.materials import brdf, texture
 from raywarp.core.shade.materials.material import LayeredMaterials, MaterialTables, Surface
+from raywarp.core.shade.materials.octahedral import unpack_tangent
 from raywarp.core.shade.materials.shape_normal import face_viewer
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -47,6 +48,7 @@ type LayerFrame = Callable[
 ]
 
 
+@specialize
 def make_layer_inputs(f: Features):
   """layer_inputs(...) -> `surface` with the material's anisotropy, fuzz, coat and cloth values
   (each compiled in with its Features flag); a hit without a material keeps the zeros."""
@@ -120,6 +122,7 @@ def _rotate_about(
   return t * wp.cos(angle) + wp.cross(n, t) * wp.sin(angle)
 
 
+@specialize
 def make_layer_frame(f: Features, *, has_mesh: bool, has_primitive: bool):
   """layer_frame(...) -> `surface` with its world tangent frame (Features.specular_anisotropy)
   and the fuzz albedo E_fuzz(NoV) (Features.fuzz), at the final shading normal."""
@@ -150,7 +153,8 @@ def make_layer_frame(f: Features, *, has_mesh: bool, has_primitive: bool):
     shading normal `normal`) and its fuzz albedo at `nov`."""
     if wp.static(fuzz):
       if field(surface.bits2, wp.static(toggles.LAYER_FUZZ)) and surface.fuzz_weight > 0.0:
-        surface.fuzz_albedo = ibl.sample_cloth(mats.cloth_lut, nov, surface.fuzz_alpha)
+        fuzz_alpha = wp.max(surface.fuzz_alpha, wp.static(brdf.MIN_CHARLIE_ALPHA))
+        surface.fuzz_albedo = ibl.sample_cloth(mats.cloth_lut, nov, fuzz_alpha)
     if wp.static(anisotropy):
       rotation = surface.tangent[0]
       a = surface.anisotropy
@@ -169,9 +173,9 @@ def make_layer_frame(f: Features, *, has_mesh: bool, has_primitive: bool):
               tri = mats.mesh_facenormal[mesh.face + hit.face_id]
               b2 = 1.0 - hit.bary_u - hit.bary_v
               t4 = (
-                mats.mesh_tangent[nadr + tri[0]] * hit.bary_u
-                + mats.mesh_tangent[nadr + tri[1]] * hit.bary_v
-                + mats.mesh_tangent[nadr + tri[2]] * b2
+                unpack_tangent(mats.mesh_tangent[nadr + tri[0]]) * hit.bary_u
+                + unpack_tangent(mats.mesh_tangent[nadr + tri[1]]) * hit.bary_v
+                + unpack_tangent(mats.mesh_tangent[nadr + tri[2]]) * b2
               )
               t = wp.vec3(t4[0], t4[1], t4[2])
         if wp.static(has_primitive):
@@ -201,6 +205,7 @@ def make_layer_frame(f: Features, *, has_mesh: bool, has_primitive: bool):
   return cast(LayerFrame, layer_frame)
 
 
+@specialize
 def make_coat_frame(f: Features):
   """coat_frame(...) -> `surface` with the coat's world normal and NoV (Features.coat_layer /
   coat_normal): its own normal map's (`uv_maps.make_layer_normals`), else the unmapped normal

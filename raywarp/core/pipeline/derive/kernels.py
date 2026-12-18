@@ -225,7 +225,7 @@ def derive_coat_eta(
   """eta[w, m]: the coat IOR of material m's own Fresnel law in world w (Features.coat_layer):
   `coat_ior`, or 1.5 for a glTF clearcoat (`derive._layers`)."""
   w, m = wp.tid()
-  ci = _read(coat_ior, coat_ior_scene, w, m, wp.static(_POSITIVE[0]), wp.static(_POSITIVE[1]))
+  ci = wp.max(_read(coat_ior, coat_ior_scene, w, m, wp.static(_POSITIVE[0]), wp.static(_POSITIVE[1])), wp.float64(1.0))
   if gltf[m]:
     ci = wp.float64(GLTF_COAT_IOR)
   eta[w, m] = wp.float32(ci)

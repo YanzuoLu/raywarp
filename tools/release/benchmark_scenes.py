@@ -19,15 +19,43 @@ needs a new converter or format version). Run by the release pipeline after the 
 from __future__ import annotations
 
 import argparse
+import lzma
+import shutil
 import subprocess
 from pathlib import Path
 
 from benchmarks.run import ASSETS_BUCKET, CAMERAS, FILES, key
 from raywarp.core.build.kernel_cache import store
-from tools.release.kernels import _compress, _published
 
-# The public assets bucket (tools/prebuilt/buckets.env's ASSETS_BUCKET), not the kernels'.
+# The public assets bucket.
 BUCKET = ASSETS_BUCKET
+
+
+def _compress(src: Path, dst: Path) -> None:
+  """`src` xz-compressed into `dst` (copied when already compressed)."""
+  dst.parent.mkdir(parents=True, exist_ok=True)
+  if src.name.endswith(".xz"):
+    shutil.copyfile(src, dst)
+    return
+  with src.open("rb") as r, lzma.open(dst, "wb", preset=9) as w:
+    shutil.copyfileobj(r, w, store.CHUNK)
+
+
+def _published(bucket: str, rel: str) -> bytes | None:
+  """The `files.json` of `rel` the bucket holds (`None` when absent)."""
+  done = subprocess.run(
+    ["hf", "buckets", "list", f"{bucket}/{rel}/{store.FILES}", "--json"], capture_output=True, text=True, check=False
+  )
+  if done.returncode:
+    raise SystemExit(f"cannot list {bucket}/{rel}: {done.stderr.strip()}")
+  if store.FILES not in done.stdout:
+    return None
+  got = subprocess.run(
+    ["hf", "buckets", "cp", f"hf://buckets/{bucket}/{rel}/{store.FILES}", "-"], capture_output=True, check=False
+  )
+  if got.returncode:
+    raise SystemExit(f"cannot read {bucket}/{rel}/{store.FILES}: {got.stderr.decode().strip()}")
+  return got.stdout
 
 
 def layout(src: Path, out: Path) -> Path:

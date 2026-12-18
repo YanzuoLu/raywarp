@@ -52,6 +52,7 @@ LAYERED_INPUTS: Final = (
   "fuzz_roughness",
   "geometry_coat_normal",
   "geometry_detail_normal",
+  "specular_color",
 )
 # Every extra input with a texture role (rendered: never reported as a dropped texture).
 MAPPED_INPUTS: Final = ("base_diffuse_roughness", *LAYERED_INPUTS)
@@ -128,6 +129,7 @@ class DerivedMaterials:
     curve: (m,) `ext.flags` has SPECULAR_CURVE.
     transmissive: (m,) `transmission_weight` > 0.
     mirror: (m,) `ext.mirror`.
+    subsurface_weight: (m,) OpenPBR `subsurface_weight` in `[0, 1]` (per-material SSS mask).
     alpha: per material, opacity / cutoff / translucency.
   """
 
@@ -145,6 +147,7 @@ class DerivedMaterials:
   curve: Column[np.bool_]
   transmissive: Column[np.bool_]
   mirror: Column[np.float32]
+  subsurface_weight: Column[np.float32]
   alpha: tuple[Alpha, ...]
   layers: Layers
 
@@ -178,13 +181,14 @@ def derive(mats: Materials, extras: MaterialExtras, report: LoadReport, *, volum
   base[:, 3] = [a.opacity for a in alpha]
   emission, tint = _emission(mats)
   ior_scale = _ior_scale(mats, coupled)
+  subsurface_weight = material_values(mats, extras, "subsurface_weight").astype(np.float32)
   _report(mats, extras, report, coupled=coupled)
   return DerivedMaterials(
     base=base,
     diffuse_source=np.column_stack(
       (
         np.asarray(mats.base_weight, np.float32),
-        (material_values(mats, extras, "subsurface_weight") == 0.0) & (np.asarray(mats.transmission_weight) == 0.0),
+        (subsurface_weight == 0.0) & (np.asarray(mats.transmission_weight) == 0.0),
       )
     ).astype(np.float32),
     base_diffuse_roughness=material_values(mats, extras, "base_diffuse_roughness").astype(np.float32),
@@ -199,6 +203,7 @@ def derive(mats: Materials, extras: MaterialExtras, report: LoadReport, *, volum
     curve=_has_flag(mats, MaterialFlags.SPECULAR_CURVE),
     transmissive=np.asarray(mats.transmission_weight) > 0.0,
     mirror=np.asarray(mats.ext_mirror, np.float32),
+    subsurface_weight=subsurface_weight,
     alpha=alpha,
     layers=_layers(mats, extras),
   )

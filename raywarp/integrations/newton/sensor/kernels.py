@@ -273,6 +273,8 @@ def color_pixel(
   want: OutputSwitches,
 ) -> wp.uint32:
   """Newton's color of a pixel the renderer shaded as `c` (its alpha: coverage of the hit)."""
+  if coverage <= 0.0:
+    return clear.color
   out = clear.color
   if want.background:
     # A visible environment map is kept (opaque).
@@ -390,7 +392,7 @@ def newton_outputs(
   if cleared:
     clear_pixel(clear, want, view, y, x, images)
     return
-  e = exposure_at(views.exposure, world)
+  e = exposure_at(views.exposure, view)
   # Shaded outputs: hit where the coverage alpha is not zero.
   hit = True
   if want.shaded:
@@ -398,7 +400,9 @@ def newton_outputs(
   if want.color:
     images.color[view, y, x] = color_pixel(images.color[view, y, x], hit, bundle.coverage[pixel], clear, want)
   if want.hdr:
-    images.hdr[view, y, x] = wp.where(hit or want.background, images.hdr[view, y, x] * e, wp.vec3(0.0))
+    images.hdr[view, y, x] = wp.where(
+      bundle.coverage[pixel] > 0.0 and (hit or want.background), images.hdr[view, y, x] * e, wp.vec3(0.0)
+    )
   if want.depth or want.forward:
     depth_pixel(bundle, clear, want, view, y, x, pixel, images)
   if want.shape:

@@ -165,9 +165,13 @@ def test_uniform_texture_is_stored_1x1_and_samples_alike(value, srgb):
   assert pool._uniform(textures.host_texture(rgba, srgb=srgb, address=(border, border), device=DEVICE)) is None
   rgba[3, 5, 0] ^= 1
   assert pool._uniform(textures.host_texture(rgba, srgb=srgb, device=DEVICE)) is None
-  # Through the pool: two images of one value are one 1 x 1 texture sampled at their own sizes.
+  # Through the pool (with constant-to-scalar folding disabled): two images of one value are one
+  # 1 x 1 texture sampled at their own sizes.
   with wp.ScopedDevice(DEVICE):
-    gpu = rw.upload(_quad_scene([np.full((8, 8, 4), 77, np.uint8), np.full((4, 16, 4), 77, np.uint8)]))
+    gpu = rw.upload(
+      _quad_scene([np.full((8, 8, 4), 77, np.uint8), np.full((4, 16, 4), 77, np.uint8)]),
+      options=rw.SceneOptions(fold_constant_textures=False),
+    )
   texid = gpu.tables["material.texture"].numpy()[0, :, int(TexRole.RGB)]
   assert gpu.textures[int(texid[0])] is gpu.textures[int(texid[1])] and gpu.textures[int(texid[0])].width == 1
   assert gpu.tex_size.numpy()[texid].tolist() == [[8.0, 8.0], [16.0, 4.0]]

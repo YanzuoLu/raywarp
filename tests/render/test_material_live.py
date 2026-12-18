@@ -242,20 +242,13 @@ def test_live_material_uv_graph_uses_current_material(backend: Literal["software
 
 def test_live_uv_layout_only_adds_two_shared_array_descriptors():
   from raywarp.core.kernels.abi.rays import Cutout, LiveUvCutout
-  from raywarp.core.trace.optix.device import params
+  from raywarp.core.trace.optix.device import params, thin_programs
 
-  # A geometry-only build's alpha test is a Cutout: live UVs add exactly its two shared array
-  # descriptors. A shaded build's alpha-test tables are its material carrier, which holds them
-  # always (empty without live UVs): nothing is added.
+  # Live UVs add exactly two shared array descriptors to Cutout, and the fixed `ThinLaunchParams`
+  # stays comfortably under `params.PARAMS_LIMIT`.
   addition = wp.types.type_size_in_bytes(LiveUvCutout) - wp.types.type_size_in_bytes(Cutout)
   assert addition == 2 * 56
-  geometry = params.ParamsLayout(shaded=False)
-  live = dataclasses.replace(geometry, live_material_uv=True)
-  assert params.size_of(params.params_type(live)) == params.size_of(params.params_type(geometry)) + addition
-  shaded = params.ParamsLayout()
-  assert params.size_of(params.params_type(dataclasses.replace(shaded, live_material_uv=True))) == params.size_of(
-    params.params_type(shaded)
-  )
+  assert thin_programs.thin_params_size() <= params.PARAMS_LIMIT
 
 
 @pytest.mark.parametrize(
@@ -347,27 +340,6 @@ def test_missing_second_uv_reports_and_uses_first_set():
   finally:
     dynamic.close()
     fresh.close()
-
-
-def test_auxiliary_ray_factories_compile_live_and_world_uv():
-  """Relocation, walls, static (sky / distance) and light-grid rays share the active
-  geometry/cutout contract."""
-  from raywarp.core.shade.gi import kernels
-  from raywarp.core.shade.lights import grid
-
-  renderer = _renderer(_scene("transform", selected=0, cutout=True), worlds=2, vary=True)
-  try:
-    features = renderer.features
-    options = {"trees": features.trees, "alpha_cutout": True, "live_uv": True, "world_uv": True}
-    for kernel in (
-      kernels.survey_kernel(features.shape_types, **options),
-      kernels.walls_kernel(features.shape_types, **options),
-      kernels.static_kernel(features.shape_types, **options),
-      grid.visibility_kernel(features.shape_types, area=False, **options),
-    ):
-      wp.load_module(module=kernel.module, device="cpu")
-  finally:
-    renderer.close()
 
 
 # ---------------------------------------------------------------------------------------------

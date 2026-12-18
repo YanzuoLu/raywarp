@@ -180,7 +180,11 @@ def test_grey_png_decodes(tmp_path, bits):
   host = b.build()
   assert not host.report.dropped
   img = host.images.level(int(host.textures.image[tex]), 0)
-  np.testing.assert_allclose(img[..., 0].astype(np.float64), ramp, atol=1.0)
+  if bits == 16:
+    assert img.dtype == np.float32
+    np.testing.assert_allclose(img[..., 0].astype(np.float64), ramp / 255.0, atol=1.0 / 65535.0)
+  else:
+    np.testing.assert_allclose(img[..., 0].astype(np.float64), ramp, atol=1.0)
 
 
 def test_transmission_of_an_opaque_mode_material_is_translucent():

@@ -8,7 +8,7 @@ __pycache__/
 # Local run outputs (reports, renders, timings). Durable evidence goes to the HF bucket; the
 # formerly tracked tree is archived at hf://buckets/blanchon/mujoco-warp-pbr/archive/repo-results-2026-11-02/.
 /results/
-/internal/results/
+/internal/
 .claude/worktrees/
 MUJOCO_LOG.TXT
 /dist/
@@ -18,3 +18,6 @@ MUJOCO_LOG.TXT
 !/raywarp/_native/mdl/
 /raywarp/_native/mdl/*
 !/raywarp/_native/mdl/__init__.py
+
+# Read-only reference repos
+context/

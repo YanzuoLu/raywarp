@@ -335,15 +335,15 @@ def _textured_slab(*, texture: bool, flags: int = 0) -> rw.Scene:
 def test_base_texture_tints_transmission_only_under_the_gltf_flag():
   """OpenPBR: a fully transmissive material's tint is `transmission_color` alone, so its
   base-color texture changes nothing (textured clear glass is as clear as untextured glass). glTF
-  (`MaterialFlags.TRANSMISSION_TINT`): the textured base color tints transmitted light at each
-  of the slab's two faces: green 0.5^2 and blue 0.25^2 of red."""
+  (`MaterialFlags.TRANSMISSION_TINT`): the textured base color tints transmitted light once on
+  entry (`0.5`, `0.25` of red; exit does not double-tint)."""
   c = RES // 2
   window = (slice(c - 2, c + 2), slice(c - 2, c + 2))
   clear = _render(_textured_slab(texture=False))[window]
   textured = _render(_textured_slab(texture=True))[window]
   np.testing.assert_allclose(textured, clear, rtol=1e-4, atol=1e-6)
   tinted = _render(_textured_slab(texture=True, flags=int(rw.scene.MaterialFlags.TRANSMISSION_TINT)))[window].mean(axis=(0, 1))
-  np.testing.assert_allclose(tinted[1:] / tinted[0], (0.25, 0.0625), rtol=0.05)
+  np.testing.assert_allclose(tinted[1:] / tinted[0], (0.5, 0.25), rtol=0.05)
   np.testing.assert_allclose(tinted[0], clear.mean(axis=(0, 1))[0], rtol=0.05)
 
 

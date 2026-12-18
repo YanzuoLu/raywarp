@@ -2,8 +2,7 @@
 web UI): the default (`RenderSettings()`), the fast field set (`rw.FAST`) and the looks of
 docs/settings.md "Recipes", each as dotted changes of the default. The library has no named
 configurations: users write these fields (docs/settings.md). `tests/unit/test_default_settings.py`
-snapshots each recipe's settings and resolved features; the zero-compile walk
-(`tools/prebuilt/zero_space.py`) starts from each and proves it served by the prebuilt tiers.
+snapshots each recipe's settings and resolved features.
 
   from tools.recipes import settings
   s = settings("quality")  # RenderSettings

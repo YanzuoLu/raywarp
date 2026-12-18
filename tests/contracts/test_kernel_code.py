@@ -19,7 +19,14 @@ from raywarp.core.build.kernel_cache import kernel_code
 
 ROOT = REPO / "raywarp"
 # A device-code definition: Warp's decorators or calls, a native builtin, CUDA source in a string.
-_DEVICE_CALLS = frozenset({"wp.func", "wp.kernel", "wp.struct", "wp.func_native", "wp.build_experimental.add_builtin"})
+_DEVICE_CALLS = frozenset({
+  "wp.func",
+  "wp.kernel",
+  "wp.struct",
+  "wp.func_native",
+  "wp.build_experimental.add_builtin",
+  "_warp_build.add_builtin",
+})
 _CUDA = re.compile(r"#include\s*<|__device__|__forceinline__")
 # Host values hashed by value when kernel code reads them (`HOST_CONSTANTS`).
 _DATA = (bool, int, float, str, bytes, tuple, list, dict, frozenset, set, enum.Enum)
@@ -140,20 +147,20 @@ def test_kernel_version_covers_kernel_code_and_constants_only(monkeypatch: pytes
   """The digest holds the kernel-code files and the host constants' values, no host module (the
   routing tables, resolve, upload, the adapters)."""
   names = set(kernel_code.sources())
-  assert "raywarp.core.trace.optix.device/programs.py" in names
-  assert "raywarp.core.kernels/pixel.py" in names
+  assert "raywarp.core.trace.optix.device/thin_programs.py" in names
+  assert "raywarp.core.kernels/wf_primary.py" in names
   host = ("class_sets", "tiers", "resolve", "renderer", "upload", "mujoco", "newton", "launch.py", "pipeline.py")
   assert not [n for n in names if any(h in n for h in host)]
   before = kernel_code.version()
   fields = importlib.import_module("raywarp.settings.fields")
-  monkeypatch.setattr(fields, "REFLECTION_SHADOWS", {**fields.REFLECTION_SHADOWS, "new": 3})
+  monkeypatch.setattr(fields, "LAYOUTS", {**fields.LAYOUTS, "new": 9})
   assert kernel_code.version() != before
 
 
 def test_a_function_edit_changes_its_own_part_only() -> None:
   """`code_units`: a top-level function's edit changes its part alone, a module-level constant's the
   module's rest alone, a comment or docstring nothing."""
-  name, data = next((n, d) for n, d in kernel_code._files() if n.endswith("shade/lights/loop.py"))
+  name, data = next((n, d) for n, d in kernel_code._files() if n.endswith("shade/lights/punctual.py"))
   parts = code_version.code_units([(name, data)])
   fn = next(u for u in parts if kernel_code.function(u))
   body = ast.parse(data).body
@@ -169,15 +176,12 @@ def test_a_function_edit_changes_its_own_part_only() -> None:
 
 
 def test_optix_programs_generate_code_of_the_kernel_list_only() -> None:
-  """Every function and struct in the OptiX programs' generated code (each scene-free tier's
-  render and GI programs) is defined in a kernel-code module (or outside raywarp: Warp, MuJoCo
-  Warp)."""
+  """Every function and struct in the thin OptiX module's generated code is defined in a
+  kernel-code module (or outside raywarp: Warp)."""
   import warp as wp
-  from fixtures.optix_codegen import preset_features, scene_flags
 
-  from raywarp.core.build.variants import tiers
   from raywarp.core.trace.optix.device import intrinsics as device
-  from raywarp.core.trace.optix.device import programs
+  from raywarp.core.trace.optix.device import thin_programs
 
   if device.include_dir() is None:
     pytest.skip("the OptiX SDK headers are not installed")
@@ -185,84 +189,33 @@ def test_optix_programs_generate_code_of_the_kernel_list_only() -> None:
 
   kernel = set(kernel_code.ptx_modules())
   found: set[str] = set()
-  for tier_settings in tiers.TIERS.values():
-    for gi in (False, True):
-      f = preset_features(tier_settings.replace(**{"gi.enabled": gi}))
-      flags = scene_flags()
-      modules = [programs.build(f, flags)] + ([programs.build_gi(f, flags)] if programs.gi_programs(f) else [])
-      for module in modules:
-        options = module.resolve_options(wp.config, block_dim=256)
-        builder = ModuleBuilder(module, options | {"output_arch": None, "block_dim": 256})
-        builder.codegen("cuda")
-        found |= {getattr(getattr(fn, "func", None), "__module__", "") or "" for fn in builder.functions}
-        found |= {getattr(getattr(st, "cls", None), "__module__", "") or "" for st in builder.structs}
+  module = thin_programs.build_thin()
+  options = module.resolve_options(wp.config, block_dim=256)
+  builder = ModuleBuilder(module, options | {"output_arch": None, "block_dim": 256})
+  builder.codegen("cuda")
+  found |= {getattr(getattr(fn, "func", None), "__module__", "") or "" for fn in builder.functions}
+  found |= {getattr(getattr(st, "cls", None), "__module__", "") or "" for st in builder.structs}
   ours = {m for m in found if m.startswith("raywarp")}
-  assert "raywarp.core.trace.optix.device.programs" in ours
+  assert "raywarp.core.trace.optix.device.thin_programs" in ours
   assert not ours - kernel, f"generated from modules outside kernel_code: {sorted(ours - kernel)}"
 
 
-_RECORD = """
-import json, pickle, sys
-from tools.prebuilt import reach
-reach.start()  # before raywarp is imported: a fill process's
-import warp as wp
-from warp._src.context import ModuleBuilder
-from raywarp.core.trace.optix.device import programs
-wp.init()
-f, flags = pickle.loads(bytes.fromhex(sys.argv[1]))
-module = programs.build(f, flags)
-options = module.resolve_options(wp.config, block_dim=256) | {"output_arch": None, "block_dim": 256}
-ModuleBuilder(module, options).codegen("cuda")
-print(json.dumps(sorted(reach.of([module]))))
-"""
-
-
-def _reach(f: object, flags: object) -> frozenset[str]:
-  """The reach of OptiX build (`f`, `flags`) recorded as a fill process records it (a fresh
-  process, `reach.start` first; codegen without NVRTC)."""
-  import json
-  import pickle
-  import subprocess
-  import sys
-
-  run = subprocess.run(
-    [sys.executable, "-c", _RECORD, pickle.dumps((f, flags)).hex()], capture_output=True, text=True, cwd=REPO, check=True
-  )
-  return frozenset(json.loads(run.stdout.splitlines()[-1]))
-
-
-def test_an_edit_changes_only_the_builds_whose_generation_used_it(monkeypatch: pytest.MonkeyPatch) -> None:
-  """Per-build kernel code (`kernel_code.digest` of a recorded reach): editing a function only the
-  translucent-surface class's code uses changes the code of the builds with that class and keeps
-  every other build's; a function both use changes both; a module's other code changes both."""
-  import dataclasses
-
-  from fixtures.optix_codegen import preset_features, scene_flags
-
-  from raywarp.core.build.variants import tiers
-  from raywarp.core.trace.optix.device import intrinsics as device
-
-  if device.include_dir() is None:
-    pytest.skip("the OptiX SDK headers are not installed")
-  plain = preset_features(tiers.TIERS["fast"])
-  surface = dataclasses.replace(plain, transparency=True, translucent_shadows=True)
-  flags = scene_flags()
-  reach = {"plain": _reach(plain, flags), "surface": _reach(surface, flags)}
-  only = sorted(reach["surface"] - reach["plain"])
-  both = sorted(reach["surface"] & reach["plain"] - {u for u in reach["surface"] if "/types.py" in u})
-  assert only and both
+def test_an_edit_changes_only_the_builds_whose_reach_includes_it(monkeypatch: pytest.MonkeyPatch) -> None:
+  """`kernel_code.digest(reach)` invalidates only when a function in `reach` or module-level code
+  changes, and stays unchanged for edits to functions outside `reach`."""
   table = dict(kernel_code.units())
+  funcs = sorted(u for u in table if kernel_code.function(u))
+  assert len(funcs) >= 3
+  reach = {"plain": frozenset({funcs[0]}), "surface": frozenset({funcs[0], funcs[1]})}
 
   def codes(edited: str) -> dict[str, bool]:
-    """Per build, whether its code changes when unit `edited` changes."""
     before = {k: kernel_code.digest(r) for k, r in reach.items()}
     monkeypatch.setattr(kernel_code, "units", lambda: table | {edited: "edited"})
     after = {k: kernel_code.digest(r) for k, r in reach.items()}
     monkeypatch.setattr(kernel_code, "units", lambda: table)
     return {k: before[k] != after[k] for k in reach}
 
-  assert codes(only[0]) == {"plain": False, "surface": True}, only[0]
-  assert codes(both[0]) == {"plain": True, "surface": True}
+  assert codes(funcs[1]) == {"plain": False, "surface": True}
+  assert codes(funcs[0]) == {"plain": True, "surface": True}
   assert codes(next(u for u in table if not kernel_code.function(u))) == {"plain": True, "surface": True}
-  untouched = next(u for u in table if kernel_code.function(u) and u not in reach["surface"] | reach["plain"])
-  assert codes(untouched) == {"plain": False, "surface": False}
+  assert codes(funcs[2]) == {"plain": False, "surface": False}

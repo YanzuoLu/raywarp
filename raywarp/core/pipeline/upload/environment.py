@@ -79,21 +79,25 @@ def cut_suns(
   report: LoadReport,
   *,
   device: wp.Device,
+  env_lobes: int = 1,
 ) -> tuple[list[np.ndarray[[int, int, 3], np.dtype[np.float32]]], EnvSuns]:
   """`_cut_suns`, cached on disk by the maps' content (`bake_cache`, kind "env_sun"): a scene
   built again from the same maps (a MuJoCo model, whose maps are not processed by a cached host
   upload) loads the cut maps and their suns instead of searching them again (15-50 ms per 1k map,
   seconds for a large bank)."""
-  key = bake_cache.key("env_sun", device, host=(tuple(bake_cache.array_digest(im) for im in images), tuple(lit), tuple(paths)))
+  key = bake_cache.key(
+    "env_sun", device, host=(tuple(bake_cache.array_digest(im) for im in images), tuple(lit), tuple(paths), env_lobes)
+  )
 
   def cut() -> tuple[_Maps, bake_cache.Bake]:
     local = LoadReport()
-    out, suns = _cut_suns(images, lit, paths, local)
-    return (out, suns, local), {f"image{i}": out[i] for i in suns.env.tolist()} | _stored(suns, local)
+    out, suns = _cut_suns(images, lit, paths, local, env_lobes=env_lobes)
+    return (out, suns, local), {f"image{i}": out[i] for i in sorted(set(suns.env.tolist()))} | _stored(suns, local)
 
   def restore(stored: bake_cache.Bake) -> _Maps:
     suns, local = _restored(stored)
-    return [stored[f"image{i}"] if i in suns.env else image for i, image in enumerate(images)], suns, local
+    cut_set = set(suns.env.tolist())
+    return [stored[f"image{i}"] if i in cut_set else image for i, image in enumerate(images)], suns, local
 
   out, suns, local = bake_cache.cached(key, cut, restore)
   report.merge(local)
@@ -118,21 +122,23 @@ def _cut_suns(
   lit: Sequence[bool],
   paths: Sequence[str],
   report: LoadReport,
+  *,
+  env_lobes: int = 1,
 ) -> tuple[list[np.ndarray[[int, int, 3], np.dtype[np.float32]]], EnvSuns]:
-  """(the maps without their suns, the suns) of equirectangular radiance maps (h, w, 3) in their
-  lookup frame (before the runtime yaw): the sun of each lighting map (`lit`) that has a dominant
-  compact one (`latlong.extract_sun`), reported per map (`paths`); background-only maps keep
-  theirs."""
+  """(the maps without their suns/lobes, the extracted lobes) of equirectangular radiance maps
+  (h, w, 3) in their lookup frame (before the runtime yaw): up to `env_lobes` dominant compact
+  lobes of each lighting map (`lit`) (`latlong.extract_lobes`), reported per map (`paths`);
+  background-only maps keep theirs."""
   out, rows = [], []
   for i, (image, on) in enumerate(zip(images, lit, strict=True)):
-    cut = latlong.extract_sun(image) if on else None
-    if cut is None:
+    if not on:
       out.append(image)
       continue
-    rest, sun = cut
+    rest, lobes = latlong.extract_lobes(image, max_lobes=env_lobes)
     out.append(rest)
-    rows.append((i, sun))
-    report.approx(f"gpu.environment.sun({100.0 * sun.share:.0f}% of the facing irradiance -> directional light)", paths[i])
+    for sun in lobes:
+      rows.append((i, sun))
+      report.approx(f"gpu.environment.sun({100.0 * sun.share:.0f}% of the facing irradiance -> directional light)", paths[i])
   if not rows:
     return out, EnvSuns.none()
   return out, EnvSuns(
@@ -162,9 +168,11 @@ def _map_radiance(scene: Scene, texture: TextureId, report: LoadReport) -> np.nd
   return f[..., :3] if f.shape[2] >= _RGB else np.repeat(f[..., :1], 3, axis=2)
 
 
-def environment(scene: Scene, report: LoadReport, *, env_sun: bool, device: wp.Device) -> GpuEnvironment:
-  """The environment maps on `device`, with `env_sun` the sun cut out of each map that has one
-  (`GpuEnvironment.suns`, lit as a directional light where a world shows that map).
+def environment(
+  scene: Scene, report: LoadReport, *, env_sun: bool, env_lobes: int = 1, device: wp.Device
+) -> GpuEnvironment:
+  """The environment maps on `device`, with `env_sun` up to `env_lobes` dominant lobes cut out of
+  each map (`GpuEnvironment.suns`, lit as directional lights where a world shows that map).
 
   The processed maps (decoded, rotated, scaled, downsampled to the radiance texture's width, sun
   cut out) and their suns are a pure function of the maps' texels and records: cached on disk by
@@ -173,11 +181,11 @@ def environment(scene: Scene, report: LoadReport, *, env_sun: bool, device: wp.D
   if not len(envs):
     return GpuEnvironment(maps=envmap_lib.empty_environments(device=device))
   yaw0, _ = _yaw_part(envs.rotation[0].astype(np.float64))
-  key = bake_cache.key("environment", device, host=(_inputs_digest(scene), env_sun))
+  key = bake_cache.key("environment", device, host=(_inputs_digest(scene), env_sun, env_lobes))
 
   def process() -> tuple[_Maps, bake_cache.Bake]:
     local = LoadReport()
-    images, suns = _processed(scene, local, yaw0=yaw0, env_sun=env_sun, device=device)
+    images, suns = _processed(scene, local, yaw0=yaw0, env_sun=env_sun, env_lobes=env_lobes, device=device)
     return (images, suns, local), {f"image{i}": im for i, im in enumerate(images)} | _stored(suns, local)
 
   def restore(stored: bake_cache.Bake) -> _Maps:
@@ -210,7 +218,7 @@ def _inputs_digest(scene: Scene) -> str:
 
 
 def _processed(
-  scene: Scene, report: LoadReport, *, yaw0: float, env_sun: bool, device: wp.Device
+  scene: Scene, report: LoadReport, *, yaw0: float, env_sun: bool, env_lobes: int = 1, device: wp.Device
 ) -> tuple[list[np.ndarray[[int, int, 3], np.dtype[np.float32]]], EnvSuns]:
   """(each map's radiance in the maps' common frame, at most MAX_RADIANCE_WIDTH wide, the suns cut
   out of them with `env_sun`)."""
@@ -237,7 +245,7 @@ def _processed(
     images.append(envmap_lib.downsample(np.ascontiguousarray(rgb, dtype=np.float32), envmap_lib.MAX_RADIANCE_WIDTH))
   if not env_sun:
     return images, EnvSuns.none()
-  return _cut_suns(images, [True] * len(images), list(envs.paths), report)
+  return _cut_suns(images, [True] * len(images), list(envs.paths), report, env_lobes=env_lobes)
 
 
 def _in_common_frame(
@@ -328,20 +336,65 @@ def _rotations(frames: Matrices[np.float64, 3, 3], names: list[str], report: Loa
   return polar(np.where(mirrored[:, None, None], frames * np.array([-1.0, 1.0, 1.0]), frames))[0]
 
 
+_USD_CAMERA_LENS_META: Final = "usd.camera_lens"
+
+
+def _lens_camera_spec(
+  entry: object, *, mount: str, znear: float, zfar: float, exposure: float, report: LoadReport
+) -> CameraSpec | None:
+  """Builds a `CameraSpec` from a `scene.meta["usd.camera_lens"]` entry (None if malformed)."""
+  if not isinstance(entry, dict):
+    return None
+  model = entry.get("model")
+  res = entry.get("resolution")
+  coeffs = entry.get("coefficients")
+  fx, fy, cx, cy = entry.get("fx"), entry.get("fy"), entry.get("cx"), entry.get("cy")
+  if (
+    model not in ("opencv_pinhole", "opencv_fisheye")
+    or not isinstance(res, list)
+    or len(res) != 2
+    or any(isinstance(v, bool) or not isinstance(v, int) for v in res)
+    or not isinstance(coeffs, list)
+    or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in coeffs)
+    or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in (fx, fy, cx, cy))
+  ):
+    report.drop("gpu.camera.lens_distortion.invalid", mount)
+    return None
+  assert isinstance(fx, (int, float)) and isinstance(fy, (int, float))
+  assert isinstance(cx, (int, float)) and isinstance(cy, (int, float))
+  k = ((float(fx), 0.0, float(cx)), (0.0, float(fy), float(cy)), (0.0, 0.0, 1.0))
+  resolution = (int(res[0]), int(res[1]))
+  dist = tuple(float(c) for c in coeffs if isinstance(c, (int, float)))
+  if model == "opencv_fisheye":
+    return CameraSpec.from_opencv_fisheye(k, resolution, d=dist, mount=mount, znear=znear, zfar=zfar, exposure=exposure)
+  return CameraSpec.from_opencv(k, resolution, distortion=dist, mount=mount, znear=znear, zfar=zfar, exposure=exposure)
+
+
 def cameras(scene: Scene, report: LoadReport) -> SceneCameras:
   """The host scene's cameras (`SceneCameras`), each with its own clipping range.
 
   The apertures meet an image of another aspect by Hydra's rule (`CameraSpec.conform="fit"`,
   CameraUtilFit: the whole aperture shows, extended along its shorter side; the centre, with its
   offsets, kept). A perspective camera with an aperture offset gets pinhole intrinsics (the
-  focal length and the offsets on its aperture); orthographic offsets are reported.
+  focal length and the offsets on its aperture); orthographic offsets are reported. Authored USD
+  `OmniLensDistortion*` parameters in `scene.meta["usd.camera_lens"]` are preserved verbatim.
   """
   cams = scene.cameras
   n = len(cams)
+  raw_lenses = scene.meta.get(_USD_CAMERA_LENS_META)
+  lenses = raw_lenses if isinstance(raw_lenses, dict) else {}
   specs: dict[str, CameraSpec] = {}
   for i in range(n):
     cam = cams.get(i)
-    name = _unique(cams.names[i] or f"camera{i}", specs)
+    raw_name = cams.names[i]
+    name = _unique(raw_name or f"camera{i}", specs)
+    if raw_name in lenses:
+      lens_spec = _lens_camera_spec(
+        lenses[raw_name], mount=name, znear=float(cam.near), zfar=float(cam.far), exposure=float(cam.exposure), report=report
+      )
+      if lens_spec is not None:
+        specs[name] = lens_spec
+        continue
     ortho = cam.projection == int(Projection.ORTHOGRAPHIC)
     offset = cam.horizontal_offset != 0.0 or cam.vertical_offset != 0.0
     if offset and ortho:

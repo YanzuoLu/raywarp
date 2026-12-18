@@ -1,10 +1,18 @@
 // raywarp viewer page: no build step, no dependency. Frames stream over one WebSocket
 // (/api/stream): the page sends its camera when it changes and acknowledges each frame it draws;
 // the server pushes frames of the newest camera (a frame: 4-byte length, info JSON, JPEG) and,
-// while it is busy, status messages (a scene load, a kernel compile, an OptiX module creation, the
-// background warm). Commands go to POST /api/command.
+// while it is busy, status messages (a scene load, a kernel compile, an OptiX module creation).
+// Commands go to POST /api/command.
 
-const token = new URLSearchParams(location.search).get('token') || '';
+function readToken() {
+  const fromHash = new URLSearchParams(location.hash.slice(1)).get('token');
+  const fromQuery = new URLSearchParams(location.search).get('token');
+  const found = fromHash || fromQuery || '';
+  if (fromHash || fromQuery) history.replaceState(null, '', location.pathname);
+  return found;
+}
+
+const token = readToken();
 const $ = (id) => document.getElementById(id);
 const SIZES = [
   [640, 360],
@@ -35,12 +43,16 @@ let lastEvent = 0; // the last compile event shown
 let speedScale = 1;
 let lastFrameAt = 0;
 let fps = 0;
+let reconnectMs = 1000;
+let reconnecting = false;
 const keys = new Set();
 
 async function api(path, body) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
   const response = await fetch(path, {
     method: body === undefined ? 'GET' : 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Viewer-Token': token },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) {
@@ -69,6 +81,11 @@ async function command(body, label) {
     if (next.message) banner(next.message, 'info');
     else if (!compileWarning()) banner('');
   } catch (e) {
+    if (state) {
+      fillScenes();
+      fillSimple();
+      fillSettings();
+    }
     banner(e.message, 'error');
   } finally {
     $('loading').hidden = true;
@@ -109,8 +126,8 @@ function fillSimple() {
   $('size').replaceChildren();
   for (const [w, h] of sizes) option($('size'), `${w}x${h}`, `${w} × ${h}`, w === state.size[0] && h === state.size[1]);
   const b = state.bundle;
-  const kernels = b.kernels ? `prebuilt kernels ${b.kernels}` : b.arch ? 'NO prebuilt kernels bundle: kernels compile' : 'CPU: kernels compile on first use';
-  $('device').textContent = `${state.device} · ${kernels}` + (b.arch ? ` · OptiX module pack: ${b.optix_modules ? 'yes' : 'no'}` : '');
+  const kernels = b.kernels ? b.kernels : 'CPU (local cache)';
+  $('device').textContent = `${state.device} · ${kernels}`;
 }
 
 function control(row) {
@@ -124,7 +141,7 @@ function control(row) {
   }
   if (row.type === 'enum') {
     const select = document.createElement('select');
-    for (const o of row.options) option(select, JSON.stringify(o), String(o), o === row.value);
+    for (const o of row.options) option(select, JSON.stringify(o), o === null ? 'none' : String(o), o === row.value);
     select.onchange = () => send(JSON.parse(select.value));
     return select;
   }
@@ -133,11 +150,23 @@ function control(row) {
   if (row.type === 'number') {
     input.type = 'number';
     input.step = 'any';
-    input.value = row.value;
-    input.onchange = () => (input.value.trim() === '' ? banner(`${row.path}: a number is required`, 'error') : send(Number(input.value)));
+    input.value = row.value ?? '';
+    if (row.nullable) input.placeholder = 'auto (none)';
+    input.onchange = () => {
+      if (input.value.trim() === '') {
+        if (row.nullable) send(null);
+        else {
+          banner(`${row.path}: a number is required`, 'error');
+          input.value = row.value ?? '';
+        }
+      } else {
+        send(Number(input.value));
+      }
+    };
   } else {
     input.value = row.value ?? '';
-    input.onchange = () => send(input.value);
+    if (row.nullable) input.placeholder = row.encoding === 'json' ? 'null' : 'none';
+    input.onchange = () => send(row.nullable && input.value.trim() === '' ? null : input.value);
   }
   return input;
 }
@@ -233,10 +262,10 @@ async function fetchEvents() {
     li.className = e.kind === 'kernel' || e.kind === 'ptx' ? 'bad' : 'warn';
     const when = new Date(e.time * 1000).toLocaleTimeString();
     li.textContent =
-      `${when} ${e.background ? 'background warm: ' : ''}${KIND_TEXT[e.kind]}: ${e.name}` + (e.seconds ? ` (${e.seconds.toFixed(2)} s)` : '');
+      `${when} ${e.background ? 'background: ' : ''}${KIND_TEXT[e.kind]}: ${e.name}` + (e.seconds ? ` (${e.seconds.toFixed(2)} s)` : '');
     list.prepend(li);
     if (e.kind === 'kernel' || e.kind === 'ptx') {
-      banner(`${KIND_TEXT[e.kind]}: ${e.name} (${e.seconds.toFixed(1)} s): this configuration is outside the prebuilt kernels`, 'error');
+      banner(`${KIND_TEXT[e.kind]}: ${e.name} (${e.seconds.toFixed(1)} s): compiling shaders for this configuration`, 'error');
       $('events-box').open = true;
     }
   }
@@ -269,16 +298,25 @@ function send(message) {
 
 function openStream() {
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-  stream = new WebSocket(`${scheme}://${location.host}/api/stream?token=${encodeURIComponent(token)}`);
+  const protocols = token ? ['raywarp', `raywarp-token.${token}`] : undefined;
+  stream = new WebSocket(`${scheme}://${location.host}/api/stream`, protocols);
   stream.binaryType = 'arraybuffer';
   stream.onopen = () => {
+    reconnectMs = 1000;
+    if (reconnecting) {
+      reconnecting = false;
+      if (!compileWarning()) banner('');
+    }
     dirty = true;
     send({ live: $('live').checked });
   };
   stream.onmessage = (e) => (typeof e.data === 'string' ? onText(JSON.parse(e.data)) : onFrame(e.data));
   stream.onclose = () => {
-    banner('frame stream closed: reconnecting…', 'error');
-    setTimeout(openStream, 1000);
+    reconnecting = true;
+    const delay = reconnectMs;
+    reconnectMs = Math.min(reconnectMs * 2, 30000);
+    banner(`frame stream closed: reconnecting in ${(delay / 1000).toFixed(0)} s…`, 'error');
+    setTimeout(openStream, delay);
   };
 }
 
@@ -346,40 +384,20 @@ const ACTIVITY = {
   other: 'compiling non-renderer module',
 };
 
-// What the server is busy with, live: the render thread's work, each compile or module creation
-// running (with its estimate), the background warm.
+// What the server is busy with, live: the render thread's work and each compile or module creation
+// running (with its estimate).
 function showStatus(status) {
   const lines = [];
   if (status.busy) lines.push(`${status.busy.what === 'frame' ? 'rendering' : status.busy.what}… ${status.busy.seconds.toFixed(1)} s`);
   for (const r of status.running) {
     const est = r.estimate ? ` (est. ${r.estimate.toFixed(0)} s)` : '';
-    lines.push(`${r.background ? 'warm: ' : ''}${ACTIVITY[r.kind]} ${r.name}: ${r.seconds.toFixed(1)} s${est}`);
+    lines.push(`${r.background ? 'background: ' : ''}${ACTIVITY[r.kind]} ${r.name}: ${r.seconds.toFixed(1)} s${est}`);
   }
   const el = $('activity');
   el.hidden = lines.length === 0;
   el.textContent = lines.join('\n');
-  showWarm(status.warm);
   showCompiles(status.compiles);
   if (status.events > lastEvent) pollEvents();
-}
-
-function showWarm(warm) {
-  const el = $('warm');
-  if (!warm || warm.scene === undefined) {
-    el.textContent = '';
-    return;
-  }
-  if (warm.running) {
-    el.className = 'warn';
-    el.textContent = `background warm (views, settings one change away): ${warm.seconds.toFixed(0)} s`;
-  } else if (warm.error) {
-    el.className = 'bad';
-    el.textContent = `background warm failed: ${warm.error}`;
-  } else {
-    el.className = 'good';
-    const modules = warm.modules === undefined ? '' : `${warm.modules} OptiX modules, `;
-    el.textContent = `warm: ${modules}views and one-change settings ready (${warm.seconds.toFixed(0)} s)`;
-  }
 }
 
 let previous = performance.now();
@@ -466,8 +484,10 @@ async function start() {
     return;
   }
   openStream(); // first: its statuses show the scene load and its compiles
-  camera = null; // the scene's own view once it is loaded
-  await command({ type: 'scene', id: state.scene }, 'loading scene…');
+  if (state.loaded === null) {
+    camera = null; // the scene's own view once it is loaded
+    await command({ type: 'scene', id: state.scene }, 'loading scene…');
+  }
   camera = camera || structuredClone(state.camera);
   dirty = true;
   await pollEvents();

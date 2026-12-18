@@ -29,6 +29,7 @@ from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.lights.ies_table import IesProfile, IesTable
 from raywarp.core.shade.lights.punctual import Light
+from raywarp.core.shade.materials.texture import tex2d_f1
 from raywarp.scene.lighting import ies_profile
 from raywarp.scene.lighting.ies_profile import IesGrid
 
@@ -80,7 +81,7 @@ def factor(
   half = wp.static(0.5 / float(OCTA))
   x = wp.clamp(uv[0], half, 1.0 - half)
   y = (float(light.ies - 1) + wp.clamp(uv[1], half, 1.0 - half)) * table.inv_rows
-  return wp.texture_sample(table.maps, wp.vec2(x, y), dtype=float)
+  return tex2d_f1(table.maps, x, y)
 
 
 def octa_directions(n: int) -> np.ndarray[[int, int], np.dtype[np.float64]]:

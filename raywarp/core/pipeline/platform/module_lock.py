@@ -24,6 +24,7 @@ import threading
 import weakref
 from typing import Final
 
+import warp as wp
 from warp._src import codegen as warp_codegen
 from warp._src import context as warp_context
 
@@ -42,10 +43,12 @@ def module_lock(module: warp_context.Module) -> threading.RLock:
     return lock
 
 
-def _load(self: warp_context.Module, *args: object, **kwargs: object) -> warp_context.ModuleExec | None:
+def _load(
+  self: warp_context.Module, device: wp.DeviceLike = None, *args: object, **kwargs: object
+) -> warp_context.ModuleExec | None:
   """`Module.load` under the module's lock."""
   with module_lock(self):
-    return _WARP_LOAD(self, *args, **kwargs)  # pyrefly: ignore[bad-argument-type]  # Warp's untyped signature
+    return _WARP_LOAD(self, device, *args, **kwargs)  # pyrefly: ignore[bad-argument-type]  # Warp's untyped signature
 
 
 def _mark_modified(self: warp_context.Module) -> None:

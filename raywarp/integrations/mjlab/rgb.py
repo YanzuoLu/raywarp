@@ -34,11 +34,14 @@ randomised placements).
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Sequence
+import hashlib
+import os
+from collections.abc import Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, NamedTuple, cast, final
 
 import mujoco
 import mujoco_warp as mjw
+import numpy as np
 import torch
 import warp as wp
 from mjlab.sensor.camera_sensor import CameraSensorCfg
@@ -46,6 +49,7 @@ from mjlab.sim.sim_data import WarpBridge
 
 import raywarp as rw
 import raywarp.integrations.mujoco
+from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS
 from raywarp.settings.render import mapped
 
 if TYPE_CHECKING:
@@ -65,12 +69,19 @@ class RaywarpCameraSensorCfg(CameraSensorCfg):
       given, they must agree with `use_shadows` / `use_textures`); outputs are the adapter's
       (module doc).
     raywarp_per_world: the mocap entities posed per world (`rw.PerWorld`), or None.
+    raywarp_lighting: optional `rw.Lighting` added to (or replacing) the MuJoCo model's lighting.
+    raywarp_scene_options: optional `rw.SceneOptions` passed to `rw.integrations.mujoco.scene`.
+    raywarp_usd_stage: optional OpenUSD stage path (or `pxr.Usd.Stage`) for full USD visual
+      fidelity driven by MuJoCo Warp physics (`rw.integrations.mujoco.from_usd`).
   """
 
   rgb_backend: str = "raywarp"
   use_shadows: bool = True  # raywarp's default shades with shadows (mjlab's default is False)
   raywarp_settings: rw.RenderSettings | None = None
   raywarp_per_world: rw.PerWorld | None = None
+  raywarp_lighting: rw.Lighting | None = None
+  raywarp_scene_options: rw.SceneOptions | None = None
+  raywarp_usd_stage: str | os.PathLike[str] | object | None = None
 
 
 def _raw[T](value: T | WarpBridge[T]) -> T:
@@ -116,6 +127,60 @@ def _per_world(cfg: CameraSensorCfg) -> rw.PerWorld | None:
   return declared
 
 
+def _lighting(cfg: CameraSensorCfg) -> rw.Lighting | None:
+  """The sensor's optional `raywarp_lighting` override.
+
+  Raises:
+    TypeError: for a value that is not a `rw.Lighting`.
+  """
+  lit = cfg.raywarp_lighting if isinstance(cfg, RaywarpCameraSensorCfg) else None
+  if lit is not None and not isinstance(lit, rw.Lighting):
+    raise TypeError(f"raywarp_lighting must be a rw.Lighting, got {type(lit).__name__}")
+  return lit
+
+
+def _scene_options(cfg: CameraSensorCfg) -> rw.SceneOptions:
+  """The sensor's `raywarp_scene_options` (defaults to `DEFAULT_SCENE_OPTIONS`).
+
+  Raises:
+    TypeError: for a value that is not a `rw.SceneOptions`.
+  """
+  opts = cfg.raywarp_scene_options if isinstance(cfg, RaywarpCameraSensorCfg) else None
+  if opts is None:
+    return DEFAULT_SCENE_OPTIONS
+  if not isinstance(opts, rw.SceneOptions):
+    raise TypeError(f"raywarp_scene_options must be a rw.SceneOptions, got {type(opts).__name__}")
+  return opts
+
+
+def _usd_stage(cfg: CameraSensorCfg) -> object | None:
+  """The sensor's optional `raywarp_usd_stage` (path or `pxr.Usd.Stage`)."""
+  return cfg.raywarp_usd_stage if isinstance(cfg, RaywarpCameraSensorCfg) else None
+
+
+def _freeze(value: object) -> Hashable:
+  """Converts a configuration value (dataclasses, sequences, numpy arrays, paths) into a
+  collision-free structural hashable key for renderer/scene grouping."""
+  if value is None or isinstance(value, (bool, int, float, str, bytes)):
+    return value
+  if isinstance(value, os.PathLike):
+    return ("path", os.fspath(value))
+  if isinstance(value, np.ndarray):
+    buf = np.ascontiguousarray(value)
+    return ("ndarray", buf.shape, buf.dtype.str, hashlib.blake2b(buf.data, digest_size=16).hexdigest())
+  if dataclasses.is_dataclass(value) and not isinstance(value, type):
+    return (type(value), tuple((f.name, _freeze(getattr(value, f.name))) for f in dataclasses.fields(value)))
+  if isinstance(value, Mapping):
+    return (type(value), tuple((_freeze(k), _freeze(v)) for k, v in value.items()))
+  if isinstance(value, Sequence):
+    return tuple(_freeze(x) for x in value)
+  if isinstance(value, (set, frozenset)):
+    return frozenset(_freeze(x) for x in value)
+  if isinstance(value, Hashable):
+    return value
+  raise TypeError(f"unhashable mjlab config value of type {type(value).__name__}")
+
+
 @final
 class MjlabRgbRenderer:
   """One Renderer for mjlab RGB cameras of one resolution and configuration (`create_groups`).
@@ -147,6 +212,7 @@ class MjlabRgbRenderer:
       raise ValueError("RGB sensors in one group must have the same resolution")
     width, height = sensors[0].cfg.width, sensors[0].cfg.height
     device = wp.get_device(scene.device)
+    self._is_cuda = device.is_cuda
     self.data = data
     self._storage = torch.empty((data.nworld, len(sensors), height, width, 3), dtype=torch.uint8, device=str(device))
     binding = cast("wp.array[wp.vec3ub, [int, int, int, int]]", wp.from_torch(self._storage, dtype=wp.vec3ub))
@@ -164,8 +230,8 @@ class MjlabRgbRenderer:
     self._pending: torch.cuda.Stream | None = None
 
   def render(self) -> None:
-    """Renders the current mjlab state into `rgb`, ordered after Torch's current stream (mjlab's
-    physics); `wait_for_rgb` orders the readers after it.
+    """Renders the current mjlab state into `rgb`, ordered after Torch's current stream on CUDA
+    (mjlab's physics); `wait_for_rgb` orders the readers after it.
 
     Raises:
       RuntimeError: when the renderer's color is no longer bound to `rgb` (rebound elsewhere).
@@ -173,17 +239,52 @@ class MjlabRgbRenderer:
     view = self.renderer.outputs.rgb
     if view is None or view.ptr != self._storage.data_ptr():
       raise RuntimeError("the raywarp mjlab RGB binding changed; recreate the sensor context")
-    stream = torch.cuda.current_stream()
-    producer = wp.get_stream(self.renderer.device)
-    producer.wait_stream(wp.stream_from_torch(stream))
-    self.renderer.render(self.data)
-    stream.wait_stream(wp.stream_to_torch(producer))
-    self._pending = stream
+    if self._is_cuda:
+      stream = torch.cuda.current_stream(self._storage.device)
+      producer = wp.get_stream(self.renderer.device)
+      producer.wait_stream(wp.stream_from_torch(stream))
+      self.renderer.render(self.data)
+      stream.wait_stream(wp.stream_to_torch(producer))
+      self._pending = stream
+    else:
+      self.renderer.render(self.data)
+
+  def reset(
+    self,
+    env_ids: torch.Tensor
+    | wp.array[bool, [int]]
+    | wp.array[wp.int32, [int]]
+    | wp.array[wp.int64, [int]]
+    | np.ndarray
+    | Sequence[int]
+    | None = None,
+  ) -> None:
+    """Resets temporal history, TAA, SVGF, RTAO, auto-exposure, sensor noise, and GI relight for
+    the reset environments (`env_ids`: `None` for all, or a Torch bool/int tensor, Warp array,
+    NumPy array, or int sequence; zero host sync on CUDA with stream ordering)."""
+    target: object = env_ids
+    if isinstance(env_ids, torch.Tensor):
+      t = env_ids.contiguous()
+      if t.dtype not in (torch.bool, torch.int32, torch.int64):
+        t = t.to(dtype=torch.int32)
+      if self._is_cuda:
+        if t.device != self._storage.device:
+          t = t.to(device=self._storage.device, non_blocking=True)
+        stream = torch.cuda.current_stream(self._storage.device)
+        producer = wp.get_stream(self.renderer.device)
+        producer.wait_stream(wp.stream_from_torch(stream))
+        self.renderer.reset_worlds(wp.from_torch(t))
+        stream.wait_stream(wp.stream_to_torch(producer))
+        return
+      if t.device.type != "cpu":
+        t = t.cpu()
+      target = wp.from_torch(t)
+    self.renderer.reset_worlds(target)  # type: ignore[arg-type]
 
   def wait_for_rgb(self) -> None:
-    """Orders the caller's Torch stream after the last `render`."""
+    """Orders the caller's Torch stream after the last `render` (a no-op on CPU)."""
     if self._pending is not None:
-      torch.cuda.current_stream().wait_stream(self._pending)
+      torch.cuda.current_stream(self._storage.device).wait_stream(self._pending)
       self._pending = None
 
   def close(self) -> None:
@@ -197,15 +298,23 @@ class MjlabRgbRenderer:
       self.renderer.close()
 
 
-class _GroupKey(NamedTuple):
-  """The sensors sharing one Renderer: geom groups, resolution and configuration (PerWorld holds
-  lists: keyed by its repr, the settings by theirs, like it)."""
+class _SceneKey(NamedTuple):
+  """The sensors sharing one GpuScene: geom groups, options, lighting and optional USD stage."""
 
   geom_groups: tuple[int, ...]
+  options: rw.SceneOptions
+  lighting: Hashable
+  usd_stage: Hashable = None
+
+
+class _GroupKey(NamedTuple):
+  """The sensors sharing one Renderer: scene, resolution and structural configuration."""
+
+  scene: _SceneKey
   width: int
   height: int
-  settings: str
-  per_world: str
+  settings: rw.RenderSettings
+  per_world: Hashable
 
 
 def create_groups(
@@ -215,9 +324,9 @@ def create_groups(
   sensors: list[CameraSensor],
   wp_device: wp.Device,
 ) -> list[MjlabRgbRenderer]:
-  """The factory of mjlab's RGB renderers (the entry point): one scene per geom-group set, one
-  `MjlabRgbRenderer` per resolution, settings and per-world declaration over it, on the device of
-  `model` (mjlab's `wp_device`).
+  """The factory of mjlab's RGB renderers (the entry point): one scene per geom-group / options /
+  lighting set, one `MjlabRgbRenderer` per resolution, settings and per-world declaration over it,
+  on the device of `model` (mjlab's `wp_device`).
 
   Raises:
     TypeError, ValueError: for invalid raywarp fields of a sensor (`RaywarpCameraSensorCfg`),
@@ -227,22 +336,33 @@ def create_groups(
   if wp.get_device(wp_device) != raw_model.geom_type.device:
     raise ValueError(f"mjlab's device {wp_device} is not the model's ({raw_model.geom_type.device})")
   groups: dict[_GroupKey, list[CameraSensor]] = {}
-  configs: dict[_GroupKey, tuple[rw.RenderSettings, rw.PerWorld | None]] = {}
+  configs: dict[_GroupKey, tuple[rw.RenderSettings, rw.PerWorld | None, rw.Lighting | None, object | None]] = {}
   for sensor in sensors:
     cfg = sensor.cfg
     settings, per_world = _settings(cfg), _per_world(cfg)
-    key = _GroupKey(tuple(sorted(set(cfg.enabled_geom_groups))), cfg.width, cfg.height, repr(settings), repr(per_world))
+    lighting, scene_options, usd_stage = _lighting(cfg), _scene_options(cfg), _usd_stage(cfg)
+    stage_key: Hashable = _freeze(usd_stage) if isinstance(usd_stage, (type(None), str, os.PathLike)) else id(usd_stage)
+    scene_key = _SceneKey(tuple(sorted(set(cfg.enabled_geom_groups))), scene_options, _freeze(lighting), stage_key)
+    key = _GroupKey(scene_key, cfg.width, cfg.height, settings, _freeze(per_world))
     groups.setdefault(key, []).append(sensor)
-    configs[key] = (settings, per_world)
-  scenes: dict[tuple[int, ...], rw.GpuScene[mjw.Data]] = {}
+    configs[key] = (settings, per_world, lighting, usd_stage)
+  scenes: dict[_SceneKey, rw.GpuScene[mjw.Data]] = {}
   renderers: list[MjlabRgbRenderer] = []
   try:
     for key, members in groups.items():
-      if key.geom_groups not in scenes:
-        adapter = rw.integrations.mujoco.Options(geom_groups=key.geom_groups)
-        scenes[key.geom_groups] = rw.integrations.mujoco.scene(mj_model, raw_model, raw_data, adapter=adapter)
-      settings, per_world = configs[key]
-      renderers.append(MjlabRgbRenderer(scenes[key.geom_groups], raw_data, members, settings=settings, per_world=per_world))
+      settings, per_world, lighting, usd_stage = configs[key]
+      if key.scene not in scenes:
+        adapter = rw.integrations.mujoco.Options(geom_groups=key.scene.geom_groups)
+        scenes[key.scene] = rw.integrations.mujoco.scene(
+          mj_model,
+          raw_model,
+          raw_data,
+          options=key.scene.options,
+          adapter=adapter,
+          lighting=lighting,
+          usd_stage=usd_stage,
+        )
+      renderers.append(MjlabRgbRenderer(scenes[key.scene], raw_data, members, settings=settings, per_world=per_world))
   except BaseException:
     for r in renderers:  # the groups built before the failure (nothing else owns them)
       r.renderer.close()

@@ -79,7 +79,7 @@ Rules:
 | appearance stays shared | colours, materials, textures, lights, cameras and the environment never copy geometry. Pose, size and mesh fields give the instance one copy per world; `visible` keeps it shared. |
 | write device arrays in a training loop | `.assign(warp_array)` copies on the device. `.assign(numpy)` uploads first. Draw values with torch or Warp, or write `wp.to_torch(table)` in place. |
 | values are checked | ids are clamped and reported. NaN, infinite or out-of-range floats raise at the next render, naming the field. The check never synchronises. |
-| episode resets | with the motion output, call `r.reset_history(mask)` for the re-randomised worlds |
+| episode resets | call `r.reset_worlds(ids_or_mask)` (or `r.reset_history(mask)`) for re-randomised worlds: resets motion, auto exposure, GI relight, sensor noise, TAA/TSR, SVGF & RTAO cleanly with zero host syncs; static material DR without motion is also protected by SVGF `prev_mat` + coherent-shift rejection ([robotics](robotics.md#reset-episode-temporal-state-rendererreset_worlds)) |
 
 To share one prepared array with a simulator or several renderers, declare the field, then
 `r.bind_per_world(field, array)`. The array must match the table's shape, dtype and device.
@@ -92,6 +92,7 @@ Rebinding makes captured graphs stale; in-place writes do not.
 | `material=[...]` | material inputs (OpenPBR names), instance colours, texture choice and placement, material assignment | `base_color`, `specular_roughness`, `base_metalness`, `color`, `texture`, `tex_variation`, `instance.material` |
 | `light=[...]` | each light's on / off, intensity, colour, position, direction, size, cone, type | `active`, `strength`, `color`, `pos`, `dir`, `radius`, `type` |
 | `env=[...]` | environment map, its rotation and intensity, exposure, ambient, fog, colour grading, sensor | `id`, `yaw`, `intensity`, `exposure`, `fog.color`, `grading.*`, `sensor.noise` |
+| `r.set_lut(...)`, `r.set_decals(...)`, `rw.DynamicTextureBank` | per-world 3D LUT banks, per-world OBB projected decals, live runtime GPU textures | `(M, N, N, N, 3)` LUT banks, `(nworld, K)` decals, zero-copy `torch.Tensor` textures |
 | `camera=[...]` | field of view, intrinsics, lens distortion | `fovy`, `intrinsics`, `distortion` |
 | `visible=[patterns]` | whether an instance is shown | `"distractor_*"` |
 | `pose=`, `size=`, `mesh=` `[patterns]` | pose, primitive size or mesh of a static instance | `"crate*"` |
@@ -209,14 +210,16 @@ rgb = ck.render(state).rgb.numpy()  # every recipe above, in one frame
 
 ### Re-randomise on episode reset
 
-Re-randomise only the worlds that reset. With the motion output, also restart their history:
+Re-randomise only the worlds that reset and call `reset_worlds(...)` (accepts a bool mask, device
+`int32`/`int64` ids with zero host syncs, or a Python list of world ids) to clear temporal state
+and GI relight cleanly for only those worlds:
 
 ```python
 done = rng.random(NWORLD) < 0.5
 tint = color.numpy()
 tint[done, :, :3] = rng.uniform(0.05, 0.95, tint[done, :, :3].shape)
 color.assign(tint)
-ck.reset_history(wp.array(done, dtype=bool))
+ck.reset_worlds(wp.array(done, dtype=bool))
 ```
 
 ### Write the tables from torch
@@ -389,6 +392,9 @@ re-computation and its reason):
 | a one-value table written in place (shared by every world) | full re-computation, a frame later | one bake; declare the field per world instead |
 | a light declared in `dynamic_lights` | nothing: direct light and shadows only | 0 |
 
+- **Linear Basis GI (`gi.basis=True`):** for fast per-frame lighting and sky DR across 64+
+  worlds, pre-bakes per-light and environment basis slabs once and recombines every world's GI in
+  `O(nbasis)` GPU FMA ops with **zero relight rays** and zero noise ([GI modes](scenes.md#indirect-light-gi-and-local-reflection-probes)).
 - **Lights that move** (a lamp on a robot, a flashlight): declare them
   `PerWorld(dynamic_lights=[i, ...])`. Raywarp warns at the first render about a MuJoCo light on
   a moving body that is not declared.
@@ -425,16 +431,20 @@ re-computation and its reason):
 
 ## Known gaps
 
-- New textures, meshes or lights at run time. A scene holds a fixed bank: swap among them per
-  world, and add every light a world may need.
+- New meshes or lights at run time. A scene holds a fixed bank of meshes and lights (swap meshes
+  with `mesh=[...]` and switch lights with `light=["active"]`). Live runtime textures are supported
+  via `rw.DynamicTexture` / `rw.DynamicTextureBank`, and runtime projected decals via
+  `Renderer.set_decals(...)`.
 - Per-world non-uniform mesh scale. A uniform scale is pose data (write `instance.rot` as s R);
   a non-uniform one is a different mesh: author it, or swap meshes with `mesh=[...]`.
 - Glass per world is slower: switching a see-through material per world gives every instance its
   own copy per world. Choosing among opaque materials keeps full sharing.
-- Per-world environment tint (use `grading.white_balance`), resolution and shadow settings.
+- Per-world environment tint (use `grading.white_balance` or a multi-world 3D LUT via
+  `Renderer.set_lut(...)`), resolution and shadow settings.
 - Newton `shape_color` written after load for shapes that had one colour in every world, and
   Isaac Lab texture, light or dome events: declare the matching `PerWorld` field instead.
-- Image-space augmentations (JPEG artefacts, random erasing, crops) belong in the training code.
+- Image-space random erasing and random crops belong in the training code (JPEG DCT artefacts,
+  Bayer ISP, PRNU/DSNU, DoF, bloom, 3D LUTs and decals are built in).
 
 ## See also
 

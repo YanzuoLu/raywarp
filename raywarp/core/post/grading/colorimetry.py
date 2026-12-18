@@ -8,6 +8,7 @@ for tests and tools (one implementation).
 
 from __future__ import annotations
 
+import math
 from typing import Final, cast
 
 import numpy as np
@@ -25,7 +26,7 @@ from raywarp.scene.lighting.photometry import (
   PLANCKIAN_V,
 )
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "fast_math": True})
 
 # Linear Rec. 709 (sRGB primaries, D65) <-> CIE XYZ (IEC 61966-2-1).
 RGB_TO_XYZ: Final = wp.constant(
@@ -127,8 +128,10 @@ def white_xy(
 ) -> wp.vec2:
   """Xy of the white of colour temperature `kelvin` moved `TINT_DUV` x tint along its isotherm
   (the locus normal in uv; tint > 0: greener)."""
-  uv = locus_uv(kelvin)
-  tangent = locus_uv(kelvin * 1.001) - locus_uv(kelvin * 0.999)
+  k_eval = wp.clamp(kelvin, wp.static(PLANCKIAN_RANGE[0]), wp.static(DAYLIGHT_RANGE[1]))
+  uv = locus_uv(k_eval)
+  k_fd = wp.clamp(k_eval, wp.static(PLANCKIAN_RANGE[0] * 1.002), wp.static(DAYLIGHT_RANGE[1] * 0.998))
+  tangent = locus_uv(k_fd * 1.001) - locus_uv(k_fd * 0.999)
   normal = wp.normalize(wp.vec2(tangent[1], -tangent[0]))
   # Rising temperature runs the locus towards lower u: (dv, -du) points to the green side (+v).
   return uv_to_xy(uv + normal * (tint * wp.static(TINT_DUV)))
@@ -196,6 +199,79 @@ def _white_points(
   k = kelvin_tint[i]
   xy_out[i] = white_xy(k[0], k[1])
   matrix_out[i] = adaptation_matrix(k[0], k[1])
+
+
+# Host float64 linear Rec. 709 <-> XYZ <-> Bradford matrices (`adaptation_matrix_host`).
+_RGB_TO_XYZ_NP: Final = np.array(
+  [[0.4124564, 0.3575761, 0.1804375], [0.2126729, 0.7151522, 0.0721750], [0.0193339, 0.1191920, 0.9503041]],
+  dtype=np.float64,
+)
+_XYZ_TO_RGB_NP: Final = np.array(
+  [[3.2404542, -1.5371385, -0.4985314], [-0.9692660, 1.8760108, 0.0415560], [0.0556434, -0.2040259, 1.0572252]],
+  dtype=np.float64,
+)
+_BRADFORD_NP: Final = np.array(
+  [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]],
+  dtype=np.float64,
+)
+_BRADFORD_INV_NP: Final = np.linalg.inv(_BRADFORD_NP)
+
+
+def _xy_to_uv_host(x: float, y: float) -> tuple[float, float]:
+  """Host equivalent of `xy_to_uv`."""
+  d = -2.0 * x + 12.0 * y + 3.0
+  return 4.0 * x / d, 6.0 * y / d
+
+
+def _uv_to_xy_host(u: float, v: float) -> tuple[float, float]:
+  """Host equivalent of `uv_to_xy`."""
+  d = 2.0 * u - 8.0 * v + 4.0
+  return 3.0 * u / d, 2.0 * v / d
+
+
+def _locus_uv_host(kelvin: float) -> tuple[float, float]:
+  """Host equivalent of `locus_uv`."""
+  tp = max(float(PLANCKIAN_RANGE[0]), min(float(PLANCKIAN_RANGE[1]), kelvin))
+  u = (PLANCKIAN_U[0] + PLANCKIAN_U[1] * tp + PLANCKIAN_U[2] * tp * tp) / (
+    1.0 + PLANCKIAN_U[3] * tp + PLANCKIAN_U[4] * tp * tp
+  )
+  v = (PLANCKIAN_V[0] + PLANCKIAN_V[1] * tp + PLANCKIAN_V[2] * tp * tp) / (
+    1.0 + PLANCKIAN_V[3] * tp + PLANCKIAN_V[4] * tp * tp
+  )
+  pu, pv = _xy_to_uv_host(*_uv_to_xy_host(u, v))
+  if kelvin <= _DAYLIGHT_START:
+    return pu, pv
+  td = max(float(DAYLIGHT_RANGE[0]), min(float(DAYLIGHT_RANGE[1]), kelvin))
+  c = DAYLIGHT_X_HIGH if td > DAYLIGHT_SPLIT else DAYLIGHT_X_LOW
+  it = 1.0e3 / td
+  dx = ((c[3] * it + c[2]) * it + c[1]) * it + c[0]
+  dy = (-3.0 * dx + 2.87) * dx - 0.275
+  du, dv = _xy_to_uv_host(dx, dy)
+  s = max(0.0, min(1.0, (kelvin - _DAYLIGHT_START) / (_DAYLIGHT_FULL - _DAYLIGHT_START)))
+  return pu + (du - pu) * s, pv + (dv - pv) * s
+
+
+def _white_xy_host(kelvin: float, tint: float) -> tuple[float, float]:
+  """Host equivalent of `white_xy`."""
+  k_eval = max(float(PLANCKIAN_RANGE[0]), min(float(DAYLIGHT_RANGE[1]), kelvin))
+  u, v = _locus_uv_host(k_eval)
+  k_fd = max(float(PLANCKIAN_RANGE[0]) * 1.002, min(float(DAYLIGHT_RANGE[1]) * 0.998, k_eval))
+  u1, v1 = _locus_uv_host(k_fd * 1.001)
+  u0, v0 = _locus_uv_host(k_fd * 0.999)
+  tx, ty = u1 - u0, v1 - v0
+  norm = math.hypot(ty, -tx)
+  nx, ny = (ty / norm, -tx / norm) if norm > 0.0 else (0.0, 0.0)
+  return _uv_to_xy_host(u + nx * (tint * TINT_DUV), v + ny * (tint * TINT_DUV))
+
+
+def adaptation_matrix_host(kelvin: float, tint: float) -> wp.mat33:
+  """Pure-CPU `adaptation_matrix(kelvin, tint)` (no Warp kernel launch or device readback)."""
+  sx, sy = _white_xy_host(float(kelvin), float(tint))
+  dx, dy = _white_xy_host(6504.0, 0.0)
+  src = _BRADFORD_NP @ np.array([sx / sy, 1.0, (1.0 - sx - sy) / sy], dtype=np.float64)
+  dst = _BRADFORD_NP @ np.array([dx / dy, 1.0, (1.0 - dx - dy) / dy], dtype=np.float64)
+  mat = (_XYZ_TO_RGB_NP @ _BRADFORD_INV_NP @ np.diag(dst / src) @ _BRADFORD_NP @ _RGB_TO_XYZ_NP).astype(np.float32)
+  return wp.mat33(*mat.ravel().tolist())
 
 
 def white_balance(

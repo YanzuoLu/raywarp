@@ -32,13 +32,17 @@ import warp as wp
 from raywarp._base.records import record_field
 from raywarp._base.types import UV_IDENTITY, UV_MESH, MaterialUvMapping, ShapeType
 from raywarp.core.pipeline.gpu_scene.binding import InstancePoses
-from raywarp.core.pipeline.gpu_scene.gpu_scene import MaterialUvTables, Meshes, MeshInstances
+from raywarp.core.pipeline.gpu_scene.gpu_scene import MaterialUvTables, Meshes, MeshInstances, pack_mesh_adr
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.upload.reporting import report_mask
+from raywarp.core.shade.materials import octahedral
+from raywarp.scene.model import geometry
+from raywarp.scene.model.geometry import MORTON_MIN_TRIS as MORTON_MIN_TRIS
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
+from raywarp.scene.model.tables import Instances as HostInstances
 from raywarp.scene.model.tables import Meshes as HostMeshes
-from raywarp.scene.model.types import Array, Column, InstanceKind, MaterialFlags, Matrices, Rows
+from raywarp.scene.model.types import AlphaMode, Array, Column, InstanceFlags, InstanceKind, MaterialFlags, Matrices, Rows
 from raywarp.scene.model.xform import Mat3, polar
 
 if TYPE_CHECKING:
@@ -50,6 +54,8 @@ _SHAPE_TYPES: Final = np.array([int(ShapeType[kind.name]) for kind in InstanceKi
 _STRETCH_TOL: Final = 1e-5
 # A stretch determinant below this flattens the mesh (it is left unscaled, reported).
 _DEGENERATE_DET: Final = 1.0e-30
+# A stretch whose largest entry is below this is a zero-scale (hidden) node kept at scale 0.
+_ZERO_SCALE_TOL: Final = 1.0e-12
 # Decimals the baked rest of a stretch (S / s, entries of order 1) is rounded to before mesh
 # copies are shared: float32 transforms carry ~7 significant digits, so equal authored stretches
 # land on one key whatever their rounding.
@@ -60,6 +66,8 @@ _PLANE_RADIUS: Final = 1.0e6
 _MIN_NORMAL_LENGTH: Final = 1e-30
 # A smooth tangent shorter than this is none (zero).
 _MIN_TANGENT_LENGTH: Final = 1.0e-12
+# Maximum triangles or vertices per merged static mesh chunk (bounds single-GAS build memory).
+_MAX_MERGED_TRIS: Final = 500_000
 
 type Paths = list[str]
 
@@ -145,11 +153,12 @@ class _Pools:
 
 
 def _uniform_scales(stretch: Matrices[np.float64, 3, 3]) -> tuple[Column[np.float64], Column[np.bool_]]:
-  """((n,) uniform part |det S|^(1/3) of each stretch S (1 where degenerate), (n,) the degenerate
-  ones: |det S| below `_DEGENERATE_DET`)."""
+  """((n,) uniform part |det S|^(1/3) of each stretch S (0 for a zero-scale hidden node, 1 for
+  another degenerate stretch), (n,) the degenerate ones: |det S| below `_DEGENERATE_DET`)."""
   det = np.abs(np.linalg.det(stretch))
   flat = det < _DEGENERATE_DET
-  return np.where(flat, 1.0, np.cbrt(det)), flat
+  zero = flat & (np.max(np.abs(stretch), axis=(1, 2)) < _ZERO_SCALE_TOL)
+  return np.where(zero, 0.0, np.where(flat, 1.0, np.cbrt(det))), flat
 
 
 def _is_mesh(scene: Scene) -> Column[np.bool_]:
@@ -175,37 +184,39 @@ def instance_poses(scene: Scene, xf: Transforms | None = None) -> InstancePoses:
   return InstancePoses(xf.pos.astype(np.float32), (xf.rot * scale[:, None, None]).astype(np.float32))
 
 
-def bake_stretches(scene: Scene, *, scaled: bool, report: LoadReport, paths: Paths) -> Scene:
-  """`scene` with every mesh instance's stretch baked into a mesh but, with `scaled`
-  (`Binding.scaled_poses`), its uniform part: an instance whose transform A = R S keeps s R
-  (s = |det S|^(1/3), `instance_poses`; without `scaled` R) and reads the copy of its mesh for
-  the rest S / s (S) when that is not the identity: one copy per distinct (mesh, shape S / s,
-  and without `scaled` s), the shape rounded to `_STRETCH_DECIMALS` and s to float32, so equal
-  authored stretches share one. A copy holds points S p / s, normals (S / s)^-T n normalised, its
-  triangles' winding reversed for a mirror (det S < 0), so that faces keep the side their normals
-  face; UVs and colors shared. A degenerate S (|det| below `_DEGENERATE_DET`) is dropped,
-  reported. The kernels read every mesh as it is, in its instance's frame (s R)."""
+def bake_stretches_with_transforms(
+  scene: Scene, *, scaled: bool, report: LoadReport, paths: Paths
+) -> tuple[Scene, Transforms]:
+  """`bake_stretches`, also returning the post-bake `Transforms` so `_shapes` reuses the single
+  SVD decomposition instead of running `split_transforms` a second time."""
   inst, hm = scene.instances, scene.meshes
-  if not len(inst):
-    return scene
   xf = split_transforms(inst.xform)
+  if not len(inst):
+    return scene, xf
   mesh = np.asarray(inst.mesh, np.int64)
   stretched = _is_mesh(scene) & ~np.all(xf.stretch == np.eye(3), axis=(1, 2))
   if not np.any(stretched):
-    return scene
+    return scene, xf
   uniform, flat = _uniform_scales(xf.stretch)
   flat &= stretched
-  report_mask(report.approx, "gpu.instance.degenerate_mesh_scale(unscaled)", flat, example=paths.__getitem__)
-  scale = np.where(scaled & stretched & ~flat & (np.abs(uniform - 1.0) > _STRETCH_TOL), uniform, 1.0)
-  shape = np.rint(xf.stretch / uniform[:, None, None] * 10.0**_STRETCH_DECIMALS) / 10.0**_STRETCH_DECIMALS
+  zero = flat & (uniform == 0.0)
+  report_mask(report.approx, "gpu.instance.degenerate_mesh_scale(unscaled)", flat & ~zero, example=paths.__getitem__)
+  scale = np.where(zero, 0.0, np.where(scaled & stretched & ~flat & (np.abs(uniform - 1.0) > _STRETCH_TOL), uniform, 1.0))
+  denom = np.where(flat, 1.0, uniform)
+  shape = np.rint(xf.stretch / denom[:, None, None] * 10.0**_STRETCH_DECIMALS) / 10.0**_STRETCH_DECIMALS
   shape[np.all(np.abs(shape - np.eye(3)) <= _STRETCH_TOL, axis=(1, 2))] = np.eye(3)
   rest = stretched & ~flat & (~np.all(shape == np.eye(3), axis=(1, 2)) if scaled else True)
   baked = np.flatnonzero(rest)
   xform = np.array(inst.xform, np.float32)
   xform[stretched, :, :3] = xf.rot[stretched] * scale[stretched, None, None]
   instances = dataclasses.replace(inst, xform=xform)
+  stretch_out = xf.stretch.copy()
+  s_out = scale[stretched]
+  s_out = np.where(np.abs(s_out - 1.0) <= _STRETCH_TOL, 1.0, s_out)
+  stretch_out[stretched] = s_out[:, None, None] * np.eye(3)
+  xf_out = Transforms(pos=xf.pos, rot=xf.rot, stretch=stretch_out)
   if not len(baked):
-    return dataclasses.replace(scene, instances=instances)
+    return dataclasses.replace(scene, instances=instances), xf_out
   size = np.zeros(len(inst)) if scaled else uniform.astype(np.float32).astype(np.float64)
   key = np.concatenate([mesh[baked, None].astype(np.float64), shape[baked].reshape(-1, 9), size[baked, None]], axis=1)
   pairs, first, inverse = np.unique(key, axis=0, return_index=True, return_inverse=True)
@@ -217,7 +228,22 @@ def bake_stretches(scene: Scene, *, scaled: bool, report: LoadReport, paths: Pat
   meshes = pools.table()
   mesh[baked] = len(hm) + inverse.reshape(-1)
   report.count("gpu.meshes_baked_stretch", len(pairs))
-  return dataclasses.replace(scene, meshes=meshes, instances=dataclasses.replace(instances, mesh=mesh.astype(np.int32)))
+  new_meta = {k: v for k, v in scene.meta.items() if k != "mesh_digests"} if "mesh_digests" in scene.meta else scene.meta
+  updated_inst = dataclasses.replace(instances, mesh=mesh.astype(np.int32))
+  return dataclasses.replace(scene, meshes=meshes, instances=updated_inst, meta=new_meta), xf_out
+
+
+def bake_stretches(scene: Scene, *, scaled: bool, report: LoadReport, paths: Paths) -> Scene:
+  """`scene` with every mesh instance's stretch baked into a mesh but, with `scaled`
+  (`Binding.scaled_poses`), its uniform part: an instance whose transform A = R S keeps s R
+  (s = |det S|^(1/3), `instance_poses`; without `scaled` R) and reads the copy of its mesh for
+  the rest S / s (S) when that is not the identity: one copy per distinct (mesh, shape S / s,
+  and without `scaled` s), the shape rounded to `_STRETCH_DECIMALS` and s to float32, so equal
+  authored stretches share one. A copy holds points S p / s, normals (S / s)^-T n normalised, its
+  triangles' winding reversed for a mirror (det S < 0), so that faces keep the side their normals
+  face; UVs and colors shared. A degenerate S (|det| below `_DEGENERATE_DET`) is dropped,
+  reported. The kernels read every mesh as it is, in its instance's frame (s R)."""
+  return bake_stretches_with_transforms(scene, scaled=scaled, report=report, paths=paths)[0]
 
 
 def _copy_rows(arrays: dict[str, Array], meshes: Column[np.int64], mirrored: Column[np.bool_]) -> dict[str, int]:
@@ -332,13 +358,25 @@ def _corner_rows(
   without the attribute -> the face rows (so a table equal to `face` is stored once,
   `_index_table`); with `second_set` the second UV set's rows follow the first's."""
   tri_adr, tri_num = np.asarray(hm.tri_adr, np.int64), np.asarray(hm.tri_num, np.int64)
+  ntri = len(face)
+  full_cover = int(tri_num.sum()) == ntri
 
   def rows_of(table: Rows[np.int32, 3], num: Column[np.int32]) -> Rows[np.int32, 3]:
-    """One attribute's table (`num`: its per-mesh count)."""
+    """One attribute's table (`num`: its per-mesh count), vectorised via prefix sums."""
+    counts = np.asarray(num)
+    if full_cover and not np.any(counts > 0):
+      return face
     out = np.where(table < 0, 0, table).astype(np.int32)
-    none = np.asarray(num) <= 0
-    for a, n in zip(tri_adr[none].tolist(), tri_num[none].tolist(), strict=True):
-      out[a : a + n] = face[a : a + n]
+    none = (counts <= 0) & (tri_num > 0)
+    if not np.any(none):
+      return out
+    starts = tri_adr[none]
+    ends = starts + tri_num[none]
+    diff = np.zeros(ntri + 1, np.int64)
+    np.add.at(diff, starts, 1)
+    np.add.at(diff, ends, -1)
+    mask = np.cumsum(diff[:-1]) > 0
+    out[mask] = face[mask]
     return out
 
   texcoord = rows_of(hm.uv_idx, hm.uv_num)
@@ -359,7 +397,7 @@ def _index_table(
   if np.array_equal(index, face):
     return face_wp
   table: wp.array[wp.vec3i, [int]] = wp.array(index, dtype=wp.vec3i, device=face_wp.device)
-  uploaded.append((index, table))
+  uploaded.append((index, table, None))
   return table
 
 
@@ -377,27 +415,29 @@ def _padded(pool: Array, width: int, value: float) -> np.ndarray[[int, int], np.
 _RADIUS_THREADS: Final = 16
 
 
-# (host array, its device copy) of the mesh tables an upload makes (`register_digests`).
-type Uploaded = list[tuple[np.ndarray, wp.array]]
+# (host array, its device copy, optional precomputed digest) of the mesh tables an upload makes.
+type Uploaded = list[tuple[np.ndarray, wp.array, str | None]]
 
 
 def register_digests(uploaded: Uploaded) -> None:
   """Registers each device table's content digest (`bake_cache.register_array`, from its host
-  array) for the bake keys: the tables are never written after the upload. Hashing releases the
-  GIL: it runs on a thread while the upload goes on."""
-  for host, device in uploaded:
-    bake_cache.register_array(device, bake_cache.array_digest(host))
+  array or precomputed `.rayw` digest) for the bake keys: the tables are never written after the
+  upload. Hashing releases the GIL: it runs on a thread while the upload goes on."""
+  for host, device, precomputed in uploaded:
+    bake_cache.register_array(device, precomputed if precomputed is not None else bake_cache.array_digest(host))
 
 
 def core_meshes(
   scene: Scene, used: Column[np.int64], *, second_set: bool, report: LoadReport, device: wp.Device
 ) -> tuple[Meshes, Uploaded]:
   """(core `Meshes` of host meshes `used` (core mesh k = host mesh used[k]) over the host pools,
-  the (host, device) pairs of its vertex and corner tables for `register_digests`).
+  the (host, device, digest) tuples of its vertex and corner tables for `register_digests`).
 
   `second_set`: an instance reads a second UV set: its corner rows follow the first set's.
   """
   hm = scene.meshes
+  raw_digests = scene.meta.get("mesh_digests")
+  precomputed = raw_digests if isinstance(raw_digests, dict) else {}
   face = np.ascontiguousarray(hm.tris, np.int32).reshape(-1, 3)
   tri_adr, tri_num = np.asarray(hm.tri_adr, np.int64), np.asarray(hm.tri_num, np.int64)
   facenormal, facetexcoord, facecolor = _corner_rows(hm, face, second_set=second_set)
@@ -414,37 +454,65 @@ def core_meshes(
   colors = _padded(hm.colors, 4, 1.0)
   uploaded: Uploaded = []
 
-  def table[T](host: np.ndarray, dtype: type[T]) -> wp.array[T, [int]]:
+  def table[T](host: np.ndarray, dtype: type[T], digest_key: str | None = None) -> wp.array[T, [int]]:
     """The device copy of a vertex / corner table (recorded in `uploaded`)."""
     host = np.ascontiguousarray(host)
     out = wp.array(host, dtype=dtype, device=device)
-    uploaded.append((host, out))
+    cached = precomputed.get(digest_key) if digest_key is not None else None
+    uploaded.append((host, out, cached if isinstance(cached, str) else None))
     return out
 
-  face_wp = table(face, wp.vec3i)
+  face_wp = table(face, wp.vec3i, "tris")
 
   def column(values: Column[np.integer]) -> wp.array[int, [int]]:
-    """A per-core-mesh int column on the device."""
-    return wp.array(np.asarray(values, np.int32), dtype=int, device=device)
+    """A per-core-mesh int column on the device (registered for zero-D2H bake keys)."""
+    host_col = np.ascontiguousarray(values, np.int32)
+    out = wp.array(host_col, dtype=int, device=device)
+    uploaded.append((host_col, out, None))
+    return out
 
+  # Pack normals into uint32 octahedral (4 B/vert) and UVs into affine int16 vec2s (4 B/vert).
+  packed_normals = octahedral.pack_normals_host(_padded(hm.normals, 3, 0.0))
+  uv_raw = _padded(hm.uvs, 2, 0.0)
+  n_used = len(used)
+  uv0_slices = [(int(hm.uv_adr[h]), int(hm.uv_num[h])) for h in used.tolist()]
+  uv1_slices = [(int(hm.uv1_adr[h]), int(hm.uv1_num[h])) for h in used.tolist()]
+  packed_uvs, all_ranges = octahedral.pack_uvs_host(uv_raw, [*uv0_slices, *uv1_slices])
+  uv_range = all_ranges[:n_used]
+  uv1_range = all_ranges[n_used:]
+
+  faceadr = tri_adr[used]
+  adr = pack_mesh_adr(
+    va,
+    faceadr,
+    normaladr,
+    coloradr,
+    texcoord_adr,
+    uv_range=uv_range,
+    uv1_range=uv1_range,
+    device=device,
+  )
   return Meshes(
     vertadr=column(va),
-    faceadr=column(tri_adr[used]),
+    faceadr=column(faceadr),
     normaladr=column(normaladr),
-    vert=table(np.ascontiguousarray(hm.points, np.float32).reshape(-1, 3), wp.vec3),
-    normal=table(_padded(hm.normals, 3, 0.0), wp.vec3),
+    vert=table(np.ascontiguousarray(hm.points, np.float32).reshape(-1, 3), wp.vec3, "points"),
+    normal=table(packed_normals, wp.uint32),
     face=face_wp,
     facenormal=_index_table(facenormal, face, face_wp, uploaded),
     facetexcoord=_index_table(facetexcoord, face, face_wp, uploaded),
-    texcoord=table(_padded(hm.uvs, 2, 0.0), wp.vec2),
+    texcoord=table(packed_uvs, wp.vec2s),
     texcoord_adr=column(texcoord_adr),
     points=points,
     faces=faces,
+    uv_range=uv_range,
+    uv1_range=uv1_range,
     hfield_bvh_id=wp.zeros(0, dtype=wp.uint64, device=device),
     hfield_bounds_size=wp.zeros(0, dtype=wp.vec3, device=device),
     coloradr=column(coloradr),
     facecolor=_index_table(facecolor, face, face_wp, uploaded),
     color=table(colors if colored else colors[-1:], wp.vec4),
+    init_adr=adr,
   ), uploaded
 
 
@@ -529,21 +597,40 @@ def mesh_instances(scene: Scene, plan: MeshPlan, *, plans: UvPlans, report: Load
 
 def mesh_radii(scene: Scene, plan: MeshPlan, scale: Column[np.float64]) -> Column[np.float32]:
   """(n,) bound radius of each mesh instance about its origin (max |p| over its mesh's points,
-  times its pose's uniform `scale`), 0 for others; one computation per core mesh."""
+  times its pose's uniform `scale`), 0 for others; one computation per core mesh (reuses
+  precomputed `.rayw` `meta["mesh_radii"]` in O(1) when present)."""
   radius = np.zeros(len(plan.core), np.float32)
   if not len(plan.used):
     return radius
   hm = scene.meshes
+  raw_radii = scene.meta.get("mesh_radii")
+  stored = raw_radii if isinstance(raw_radii, list) else ()
+  n_stored = len(stored)
+  used_list = plan.used.tolist()
+  if n_stored and all(h < n_stored for h in used_list):
+    per_mesh = np.asarray([float(stored[h]) for h in used_list], np.float32)
+  else:
 
-  def of(h: int) -> float:
-    """The radius of host mesh h."""
-    a, n = int(hm.vert_adr[h]), int(hm.vert_num[h])
-    p = np.asarray(hm.points[a : a + n], np.float64)
-    return float(np.sqrt((p * p).sum(axis=1).max())) if n else 0.0
+    def of(h: int) -> float:
+      """The radius of host mesh h."""
+      if h < n_stored:
+        return float(stored[h])
+      a, n = int(hm.vert_adr[h]), int(hm.vert_num[h])
+      if not n:
+        return 0.0
+      p = np.asarray(hm.points[a : a + n], np.float32)
+      r2 = float(np.einsum("ij,ij->i", p, p).max())
+      if np.isfinite(r2):
+        return float(np.sqrt(r2))
+      p64 = p.astype(np.float64)
+      return float(np.sqrt((p64 * p64).sum(axis=1).max()))
 
-  # NumPy releases the GIL for these array operations: the meshes run on threads.
-  with concurrent.futures.ThreadPoolExecutor(min(_RADIUS_THREADS, len(plan.used))) as pool:
-    per_mesh = np.asarray(list(pool.map(of, plan.used.tolist())), np.float32)
+    missing = [h for h in used_list if h >= n_stored]
+    if len(missing) >= 4:
+      with concurrent.futures.ThreadPoolExecutor(min(_RADIUS_THREADS, len(missing))) as pool:
+        per_mesh = np.asarray(list(pool.map(of, used_list)), np.float32)
+    else:
+      per_mesh = np.asarray([of(h) for h in used_list], np.float32)
   meshes = plan.core >= 0
   radius[meshes] = per_mesh[plan.core[meshes]] * scale[meshes]
   return radius
@@ -569,9 +656,13 @@ def material_uv_tables(scene: Scene, plan: MeshPlan, plans: UvPlans, *, device: 
     ],
     axis=1,
   ).astype(np.int32)
+  mat_wp = bake_cache.register_array(
+    wp.array(records, dtype=MaterialUvMapping, device=device), bake_cache.array_digest(records)
+  )
+  sec_wp = bake_cache.register_array(wp.array(second, dtype=wp.vec2i, device=device), bake_cache.array_digest(second))
   return MaterialUvTables(
-    material=wp.array(records, dtype=MaterialUvMapping, device=device),
-    mesh_second=wp.array(second, dtype=wp.vec2i, device=device),
+    material=mat_wp,
+    mesh_second=sec_wp,
     missing_second=tuple(int(i) for i in np.flatnonzero(second[:, 0] == UV_MESH)) if np.any(plans.uv_set == 1) else (),
   )
 
@@ -580,12 +671,12 @@ def material_uv_tables(scene: Scene, plan: MeshPlan, plans: UvPlans, *, device: 
 _UV_DET_EPS: Final = 1.0e-14
 
 
-def vertex_tangents(scene: Scene, plan: MeshPlan) -> Rows[np.float32, 4]:
-  """(nnormal + 1, 4) smooth UV tangents of the meshes `plan` uses, addressed like the core's
-  normals (`MeshAdr.normal` + the face's normal corners; the last row: none): each triangle's
-  dp/du (first UV set) normalised and area-weighted onto its corner normals, then made
-  orthogonal to them (Gram-Schmidt); w the handedness sign(dot(n x t, dp/dv)). Zero where a
-  vertex has no mapped triangle (the anisotropy then falls back to a fixed frame)."""
+def vertex_tangents(scene: Scene, plan: MeshPlan) -> np.ndarray[[int], np.dtype[np.uint32]]:
+  """(nnormal + 1,) packed uint32 octahedral smooth UV tangents + 1-bit handedness of the meshes
+  `plan` uses, addressed like the core's normals (`MeshAdr.normal` + the face's normal corners;
+  the last row: zero sentinel): each triangle's dp/du (first UV set) normalised and area-weighted
+  onto its corner normals, then made orthogonal to them (Gram-Schmidt); handedness
+  sign(dot(n x t, dp/dv))."""
   hm = scene.meshes
   face = np.ascontiguousarray(hm.tris, np.int32).reshape(-1, 3)
   facenormal, facetexcoord, _ = _corner_rows(hm, face, second_set=False)
@@ -598,6 +689,8 @@ def vertex_tangents(scene: Scene, plan: MeshPlan) -> Rows[np.float32, 4]:
     if int(hm.normal_num[k]) <= 0 or int(hm.uv_num[k]) <= 0:
       continue
     a, n = int(hm.tri_adr[k]), int(hm.tri_num[k])
+    if n <= 0:
+      continue
     p = points[int(hm.vert_adr[k]) + face[a : a + n]]
     uv = uvs[int(hm.uv_adr[k]) + facetexcoord[a : a + n]]
     e1, e2 = p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]
@@ -610,11 +703,17 @@ def vertex_tangents(scene: Scene, plan: MeshPlan) -> Rows[np.float32, 4]:
     area = 0.5 * np.linalg.norm(np.cross(e1, e2), axis=1)
     length = np.linalg.norm(t, axis=1)
     weight = np.where(ok & (length > 0.0), area / np.where(length > 0.0, length, 1.0), 0.0)[:, None]
-    corners = int(hm.normal_adr[k]) + facenormal[a : a + n]
+    local_corners = facenormal[a : a + n]
+    na = int(hm.normal_adr[k])
+    nn_local = int(local_corners.max()) + 1
     sign = np.sign(np.einsum("ij,ij->i", np.cross(np.cross(e1, e2), t), b))
+    tw = t * weight
+    sa = sign * area
     for c in range(3):
-      np.add.at(acc, corners[:, c], t * weight)
-      np.add.at(hand, corners[:, c], sign * area)
+      cc = local_corners[:, c]
+      for axis in range(3):
+        acc[na : na + nn_local, axis] += np.bincount(cc, weights=tw[:, axis], minlength=nn_local)
+      hand[na : na + nn_local] += np.bincount(cc, weights=sa, minlength=nn_local)
   nrm = np.concatenate([normals, np.zeros((1, 3))])
   acc -= nrm * np.einsum("ij,ij->i", nrm, acc)[:, None]
   length = np.linalg.norm(acc, axis=1)
@@ -622,4 +721,385 @@ def vertex_tangents(scene: Scene, plan: MeshPlan) -> Rows[np.float32, 4]:
   good = length > _MIN_TANGENT_LENGTH
   out[good, :3] = acc[good] / length[good, None]
   out[:, 3] = np.where(hand < 0.0, -1.0, 1.0)
-  return out
+  return octahedral.pack_tangents_host(out)
+
+
+def _uv_bucket(uvs: np.ndarray, adr: int, num: int) -> tuple[int, int]:
+  """Coarse scale/offset bucket of a mesh's UV slice to keep affine int16 precision."""
+  if num <= 0:
+    return (-1, -1)
+  u = np.asarray(uvs[adr : adr + num], np.float64)
+  span = float(max(np.ptp(u[:, 0]), np.ptp(u[:, 1])))
+  center = float(max(np.abs(u[:, 0].mean()), np.abs(u[:, 1].mean())))
+  if span <= 4.0 and center <= 4.0:
+    return (0, 0)
+  return (int(np.floor(np.log2(max(span, 1.0)))), int(np.floor(np.log2(max(center, 1.0)))))
+
+
+def morton_reorder_meshes(scene: Scene, *, min_tris: int = MORTON_MIN_TRIS, report: LoadReport) -> Scene:
+  """Bit-exact 30-bit Morton Z-order triangle and first-use vertex reordering for static meshes
+  with at least `min_tris` triangles.
+
+  Preserves exact geometry, winding, vertex counts, per-mesh pool addresses, and 1:1 attribute
+  index sharing (`_index_table`), improving L1/L2 cache locality during BVH/GAS build and shading.
+  """
+  reordered, count = geometry.morton_reorder_table(scene.meshes, min_tris=min_tris)
+  if not count:
+    return scene
+  report.count("gpu.meshes_morton_reordered", count)
+  new_meta = {k: v for k, v in scene.meta.items() if k != "mesh_digests"}
+  new_meta["morton_reordered"] = True
+  return dataclasses.replace(scene, meshes=reordered, meta=new_meta)
+
+
+def _light_link_lists(scene: Scene) -> tuple[list[object] | None, list[object] | None]:
+  """Optional `(inst_light_link, inst_shadow_link)` lists from `scene.meta['light_linking']`."""
+  ll_meta = scene.meta.get("light_linking")
+  if not isinstance(ll_meta, dict) or not ll_meta:
+    return None, None
+  raw_ll, raw_sl = ll_meta.get("inst_light_link"), ll_meta.get("inst_shadow_link")
+  return (raw_ll if isinstance(raw_ll, list) else None), (raw_sl if isinstance(raw_sl, list) else None)
+
+
+def _merge_groups(
+  scene: Scene,
+  inst_ll: list[object] | None,
+  inst_sl: list[object] | None,
+) -> list[list[int]]:
+  """Partitions eligible static rigid mesh instances into mergeable chunks of size >= 2."""
+  inst, hm, mats = scene.instances, scene.meshes, scene.materials
+  n, nmat = len(inst), len(mats)
+  kind = np.asarray(inst.kind, np.int64)
+  mesh_col = np.asarray(inst.mesh, np.int64)
+  mat_col = np.asarray(inst.material, np.int64)
+  flags_col = np.asarray(inst.flags, np.int64)
+  label_col = np.asarray(inst.label, np.int64)
+  body_col = np.asarray(inst.body, np.int64)
+  color_col = np.asarray(inst.color, np.float32).reshape(n, 4)
+  xform_col = np.asarray(inst.xform, np.float64).reshape(n, 3, 4)
+  panel_instances = {int(x) for x in np.asarray(scene.lights.instance, np.int64).tolist() if x >= 0}
+  alpha_mode = np.asarray(mats.ext_alpha_mode, np.int64) if nmat else np.zeros(0, np.int64)
+  trans_w = np.asarray(mats.transmission_weight, np.float64) if nmat else np.zeros(0, np.float64)
+  tri_num, vert_num = np.asarray(hm.tri_num, np.int64), np.asarray(hm.vert_num, np.int64)
+  uv_bucket_cache: dict[int, tuple[tuple[int, int], tuple[int, int]]] = {}
+  groups: dict[tuple[object, ...], list[int]] = {}
+  for i in range(n):
+    m = int(mesh_col[i])
+    if kind[i] != int(InstanceKind.MESH) or not (0 <= m < len(hm)) or tri_num[m] <= 0 or vert_num[m] <= 0:
+      continue
+    if (flags_col[i] & int(InstanceFlags.VISIBLE)) == 0 or i in panel_instances:
+      continue
+    mid = int(mat_col[i])
+    if 0 <= mid < nmat and (alpha_mode[mid] == int(AlphaMode.BLEND) or trans_w[mid] > 0.0):
+      continue
+    if abs(float(np.linalg.det(xform_col[i, :, :3]))) < _DEGENERATE_DET:
+      continue
+    buckets = uv_bucket_cache.get(m)
+    if buckets is None:
+      buckets = (
+        _uv_bucket(hm.uvs, int(hm.uv_adr[m]), int(hm.uv_num[m])),
+        _uv_bucket(hm.uvs, int(hm.uv1_adr[m]), int(hm.uv1_num[m])),
+      )
+      uv_bucket_cache[m] = buckets
+    key = (
+      mid,
+      color_col[i].tobytes(),
+      int(flags_col[i]),
+      int(label_col[i]),
+      int(body_col[i]),
+      inst_ll[i] if (inst_ll is not None and i < len(inst_ll)) else None,
+      inst_sl[i] if (inst_sl is not None and i < len(inst_sl)) else None,
+      bool(hm.normal_num[m] > 0),
+      bool(hm.uv_num[m] > 0),
+      bool(hm.uv1_num[m] > 0),
+      bool(hm.color_num[m] > 0),
+      buckets[0],
+      buckets[1],
+    )
+    groups.setdefault(key, []).append(i)
+  chunks: list[list[int]] = []
+  for members in groups.values():
+    if len(members) < 2:
+      continue
+    cur: list[int] = []
+    cur_t = cur_v = 0
+    for i in members:
+      m = int(mesh_col[i])
+      nt, nv = int(tri_num[m]), int(vert_num[m])
+      if cur and (cur_t + nt > _MAX_MERGED_TRIS or cur_v + nv > _MAX_MERGED_TRIS):
+        if len(cur) >= 2:
+          chunks.append(cur)
+        cur, cur_t, cur_v = [i], nt, nv
+      else:
+        cur.append(i)
+        cur_t += nt
+        cur_v += nv
+    if len(cur) >= 2:
+      chunks.append(cur)
+  return chunks
+
+
+def _append_mesh_row(pools: _Pools, row: tuple[int, ...], aabb: np.ndarray) -> int:
+  """Appends one per-mesh header row to `pools`; returns the new mesh index."""
+  mid_out = pools.sizes["vert_adr"]
+  names = (
+    "vert_adr",
+    "vert_num",
+    "tri_adr",
+    "tri_num",
+    "normal_adr",
+    "normal_num",
+    "uv_adr",
+    "uv_num",
+    "uv1_adr",
+    "uv1_num",
+    "color_adr",
+    "color_num",
+  )
+  for col_name, val in zip(names, row, strict=True):
+    pools.append(col_name, np.array([val], np.int32))
+  pools.append("aabb", aabb.reshape(1, 2, 3).astype(np.float32))
+  return mid_out
+
+
+def _copy_kept_meshes(pools: _Pools, hm: HostMeshes, kept_mesh_ids: list[int]) -> dict[int, int]:
+  """Copies unmerged live meshes into compacted `pools`; returns `old_mesh_id -> new_mesh_id`."""
+  mapping: dict[int, int] = {}
+  for m in kept_mesh_ids:
+    va0, vn = int(hm.vert_adr[m]), int(hm.vert_num[m])
+    ta0, tn = int(hm.tri_adr[m]), int(hm.tri_num[m])
+    na0, nn = int(hm.normal_adr[m]), int(hm.normal_num[m])
+    ua0, un = int(hm.uv_adr[m]), int(hm.uv_num[m])
+    u1a0, u1n = int(hm.uv1_adr[m]), int(hm.uv1_num[m])
+    ca0, cn = int(hm.color_adr[m]), int(hm.color_num[m])
+    va = pools.append("points", hm.points[va0 : va0 + vn])
+    ta = pools.append("tris", hm.tris[ta0 : ta0 + tn])
+    na = pools.append("normals", hm.normals[na0 : na0 + nn]) if nn > 0 else 0
+    pools.append("normal_idx", hm.normal_idx[ta0 : ta0 + tn])
+    ua = pools.append("uvs", hm.uvs[ua0 : ua0 + un]) if un > 0 else 0
+    pools.append("uv_idx", hm.uv_idx[ta0 : ta0 + tn])
+    u1a = pools.append("uvs", hm.uvs[u1a0 : u1a0 + u1n]) if u1n > 0 else 0
+    pools.append("uv1_idx", hm.uv1_idx[ta0 : ta0 + tn])
+    ca = pools.append("colors", hm.colors[ca0 : ca0 + cn]) if cn > 0 else 0
+    pools.append("color_idx", hm.color_idx[ta0 : ta0 + tn])
+    mapping[m] = _append_mesh_row(pools, (va, vn, ta, tn, na, nn, ua, un, u1a, u1n, ca, cn), np.asarray(hm.aabb[m]))
+  return mapping
+
+
+def _bake_merged_chunk(
+  pools: _Pools,
+  hm: HostMeshes,
+  chunk: list[int],
+  mesh_col: Column[np.int64],
+  xform_col: Matrices[np.float64, 3, 4],
+) -> int:
+  """Bakes one mergeable instance chunk into world-space triangles in `pools`."""
+  first_m = int(mesh_col[chunk[0]])
+  has_n, has_u0, has_u1, has_c = (
+    int(hm.normal_num[first_m]) > 0,
+    int(hm.uv_num[first_m]) > 0,
+    int(hm.uv1_num[first_m]) > 0,
+    int(hm.color_num[first_m]) > 0,
+  )
+  va_base, ta_base = pools.sizes["points"], pools.sizes["tris"]
+  na_base = pools.sizes["normals"] if has_n else 0
+  ua_base = pools.sizes["uvs"] if has_u0 else 0
+  ca_base = pools.sizes["colors"] if has_c else 0
+  v_off = n_off = u0_off = u1_off = c_off = 0
+  u1_chunks: list[np.ndarray] = []
+  bb_min, bb_max = np.full(3, np.inf, np.float64), np.full(3, -np.inf, np.float64)
+  for i in chunk:
+    m = int(mesh_col[i])
+    va0, vn = int(hm.vert_adr[m]), int(hm.vert_num[m])
+    ta0, tn = int(hm.tri_adr[m]), int(hm.tri_num[m])
+    a_mat, t_vec = xform_col[i, :, :3], xform_col[i, :, 3]
+    pts_w = np.asarray(hm.points[va0 : va0 + vn], np.float64) @ a_mat.T + t_vec
+    bb_min, bb_max = np.minimum(bb_min, pts_w.min(axis=0)), np.maximum(bb_max, pts_w.max(axis=0))
+    pools.append("points", pts_w.astype(np.float32))
+    winding = [0, 2, 1] if float(np.linalg.det(a_mat)) < 0.0 else [0, 1, 2]
+    pools.append("tris", np.asarray(hm.tris[ta0 : ta0 + tn], np.int32)[:, winding] + v_off)
+    v_off += vn
+    if has_n:
+      na0, nn = int(hm.normal_adr[m]), int(hm.normal_num[m])
+      n_w = np.asarray(hm.normals[na0 : na0 + nn], np.float64) @ np.linalg.inv(a_mat)
+      n_w /= np.maximum(np.linalg.norm(n_w, axis=1, keepdims=True), _MIN_NORMAL_LENGTH)
+      pools.append("normals", n_w.astype(np.float32))
+      pools.append("normal_idx", np.asarray(hm.normal_idx[ta0 : ta0 + tn], np.int32)[:, winding] + n_off)
+      n_off += nn
+    else:
+      pools.append("normal_idx", np.full((tn, 3), -1, np.int32))
+    if has_u0:
+      ua0, un = int(hm.uv_adr[m]), int(hm.uv_num[m])
+      pools.append("uvs", hm.uvs[ua0 : ua0 + un])
+      pools.append("uv_idx", np.asarray(hm.uv_idx[ta0 : ta0 + tn], np.int32)[:, winding] + u0_off)
+      u0_off += un
+    else:
+      pools.append("uv_idx", np.full((tn, 3), -1, np.int32))
+    if has_u1:
+      u1a0, u1n = int(hm.uv1_adr[m]), int(hm.uv1_num[m])
+      u1_chunks.append(np.asarray(hm.uvs[u1a0 : u1a0 + u1n], np.float32))
+      pools.append("uv1_idx", np.asarray(hm.uv1_idx[ta0 : ta0 + tn], np.int32)[:, winding] + u1_off)
+      u1_off += u1n
+    else:
+      pools.append("uv1_idx", np.full((tn, 3), -1, np.int32))
+    if has_c:
+      ca0, cn = int(hm.color_adr[m]), int(hm.color_num[m])
+      pools.append("colors", hm.colors[ca0 : ca0 + cn])
+      pools.append("color_idx", np.asarray(hm.color_idx[ta0 : ta0 + tn], np.int32)[:, winding] + c_off)
+      c_off += cn
+    else:
+      pools.append("color_idx", np.full((tn, 3), -1, np.int32))
+  u1a_base = pools.sizes["uvs"] if has_u1 else 0
+  for u1_part in u1_chunks:
+    pools.append("uvs", u1_part)
+  row = (
+    va_base,
+    v_off,
+    ta_base,
+    pools.sizes["tris"] - ta_base,
+    na_base,
+    n_off,
+    ua_base,
+    u0_off,
+    u1a_base,
+    u1_off,
+    ca_base,
+    c_off,
+  )
+  return _append_mesh_row(pools, row, np.stack([bb_min, bb_max]))
+
+
+def _compact_instances(
+  scene: Scene,
+  kept_insts: list[int],
+  chunks: list[list[int]],
+  old_mesh_to_new: dict[int, int],
+  chunk_mesh_ids: list[int],
+  inst_ll: list[object] | None,
+  inst_sl: list[object] | None,
+) -> tuple[HostInstances, object, dict[str, object]]:
+  """Builds compacted `Instances` plus remapped `Lights` and `meta`."""
+  inst = scene.instances
+  n = len(inst)
+  n_new = len(kept_insts) + len(chunks)
+  old_to_new = np.full(n, -1, np.int32)
+  for dst, src in enumerate(kept_insts):
+    old_to_new[src] = dst
+  for c_idx, ch in enumerate(chunks):
+    old_to_new[ch] = len(kept_insts) + c_idx
+
+  inst_arrays = {name: np.asarray(a) for name, a in inst.arrays().items()}
+  kept_arr = np.array(kept_insts, np.int64)
+  reps = np.array([ch[0] for ch in chunks], np.int64)
+  new_cols: dict[str, Array] = {}
+  for col_name in HostInstances.SCHEMA:
+    src_col = inst_arrays[col_name]
+    out_col = np.empty((n_new, *src_col.shape[1:]), src_col.dtype)
+    if len(kept_arr):
+      out_col[: len(kept_arr)] = src_col[kept_arr]
+    out_col[len(kept_arr) :] = src_col[reps]
+    new_cols[col_name] = out_col
+
+  kind = np.asarray(inst.kind, np.int64)
+  mesh_col = np.asarray(inst.mesh, np.int64)
+  for dst, src in enumerate(kept_insts):
+    if kind[src] == int(InstanceKind.MESH) and int(mesh_col[src]) in old_mesh_to_new:
+      new_cols["mesh"][dst] = old_mesh_to_new[int(mesh_col[src])]
+  ident = np.c_[np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32)]
+  for c_idx, mid_new in enumerate(chunk_mesh_ids):
+    dst = len(kept_arr) + c_idx
+    new_cols["mesh"][dst] = mid_new
+    new_cols["xform"][dst] = ident
+    new_cols["source"][dst] = -1
+  new_instances = dataclasses.replace(inst, **new_cols)
+
+  new_lights = scene.lights
+  light_inst = np.asarray(scene.lights.instance, np.int32)
+  if np.any(light_inst >= 0):
+    remapped = np.where(light_inst >= 0, old_to_new[np.maximum(light_inst, 0)], -1).astype(np.int32)
+    new_lights = dataclasses.replace(scene.lights, instance=remapped)
+  new_meta = scene.meta
+  ll_meta = scene.meta.get("light_linking")
+  if isinstance(ll_meta, dict) and ll_meta and (inst_ll is not None or inst_sl is not None):
+    ll_copy = dict(ll_meta)
+    default_mask = 0xFFFFFFFFFFFFFFFF
+    for key_name, raw_list in (("inst_light_link", inst_ll), ("inst_shadow_link", inst_sl)):
+      if raw_list is not None:
+        remapped_ll = [raw_list[i] if i < len(raw_list) else default_mask for i in kept_insts]
+        remapped_ll.extend(raw_list[ch[0]] if ch[0] < len(raw_list) else default_mask for ch in chunks)
+        ll_copy[key_name] = remapped_ll
+    new_meta = {**scene.meta, "light_linking": ll_copy}
+  return new_instances, new_lights, new_meta
+
+
+def merge_static_meshes(scene: Scene, *, report: LoadReport) -> Scene:
+  """Bit-exact Tier A static rigid mesh merging at upload time (`SceneOptions.merge_static_meshes`).
+
+  Groups visible, non-panel, opaque/mask non-transmissive static rigid triangle-mesh instances that
+  share identical `(material, color, flags, label, body, light_linking, attribute_presence,
+  uv_bucket)`, bakes each group's transforms into world-space triangles/normals (reversing winding
+  for negative-determinant mirrors), and compacts the host mesh pools so zero dead geometry is
+  uploaded. Unmerged instances (primitives, hidden, blended/transmissive, panel lights, singletons)
+  stay untouched and `Lights.instance` / `meta["light_linking"]` indices are remapped cleanly.
+  """
+  inst, hm = scene.instances, scene.meshes
+  n = len(inst)
+  if n < 2 or len(hm) == 0:
+    return scene
+  inst_ll, inst_sl = _light_link_lists(scene)
+  chunks = _merge_groups(scene, inst_ll, inst_sl)
+  if not chunks:
+    return scene
+
+  merged_set = {i for ch in chunks for i in ch}
+  kind = np.asarray(inst.kind, np.int64)
+  mesh_col = np.asarray(inst.mesh, np.int64)
+  xform_col = np.asarray(inst.xform, np.float64).reshape(n, 3, 4)
+  kept_insts = [i for i in range(n) if i not in merged_set]
+  kept_mesh_ids = sorted(
+    {int(mesh_col[i]) for i in kept_insts if kind[i] == int(InstanceKind.MESH) and 0 <= mesh_col[i] < len(hm)}
+  )
+
+  # Pre-compute exact output pool sizes and check int32 bounds before allocating.
+  all_m = [*kept_mesh_ids, *(int(mesh_col[i]) for ch in chunks for i in ch)]
+  total_v = sum(int(hm.vert_num[m]) for m in all_m)
+  total_t = sum(int(hm.tri_num[m]) for m in all_m)
+  total_n = sum(int(hm.normal_num[m]) for m in all_m)
+  total_u = sum(int(hm.uv_num[m]) + int(hm.uv1_num[m]) for m in all_m)
+  total_c = sum(int(hm.color_num[m]) for m in all_m)
+  if max(total_v, total_t, total_n, total_u, total_c) > _MAX_POOL_ROWS:
+    return scene
+
+  empty_hm: dict[str, Array] = {
+    name: np.empty((0, *np.asarray(a).shape[1:]), np.asarray(a).dtype) for name, a in hm.arrays().items()
+  }
+  pools = _Pools.grown(
+    empty_hm,
+    {
+      **dict.fromkeys(_MESH_COLUMNS, len(kept_mesh_ids) + len(chunks)),
+      "points": total_v,
+      "tris": total_t,
+      "normals": total_n,
+      "normal_idx": total_t,
+      "uvs": total_u,
+      "uv_idx": total_t,
+      "uv1_idx": total_t,
+      "colors": total_c,
+      "color_idx": total_t,
+    },
+  )
+  old_mesh_to_new = _copy_kept_meshes(pools, hm, kept_mesh_ids)
+  chunk_mesh_ids = [_bake_merged_chunk(pools, hm, ch, mesh_col, xform_col) for ch in chunks]
+  new_instances, new_lights, new_meta = _compact_instances(
+    scene, kept_insts, chunks, old_mesh_to_new, chunk_mesh_ids, inst_ll, inst_sl
+  )
+  new_meta = {k: v for k, v in new_meta.items() if k not in ("morton_reordered", "mesh_digests", "mesh_radii")}
+  report.count("gpu.instances_merged", len(merged_set) - len(chunks))
+  report.count("gpu.meshes_merged", len(chunks))
+  return dataclasses.replace(
+    scene,
+    meshes=pools.table(),
+    instances=new_instances,
+    lights=new_lights,  # type: ignore[arg-type]
+    meta=new_meta,  # type: ignore[arg-type]
+  )

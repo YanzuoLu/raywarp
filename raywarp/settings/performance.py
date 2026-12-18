@@ -17,16 +17,6 @@ class Performance:
   """How the frame is computed; never changes pixels.
 
   Attributes:
-    kernels: which build of the render kernels serves the scene (C). "prebuilt": the tier's
-      build for the scene's feature classes (`core/build/variants/tiers.py`), resolved without the
-      scene, so that a new scene, a scene change or a run-time setting compiles nothing and the
-      release's bundle (`core/build/kernel_cache/prebuilt.py`, downloaded on first use) serves it
-      with zero compiles; a build the bundle lacks warns and compiles once (cached on disk).
-      "scene": the settings' own build, specialised on this scene (its light count, kinds,
-      materials, shapes), compiled on first use and cached on disk: a few percent faster than
-      "prebuilt" on most scenes (RTX, 512 worlds, the `FAST` field set: +7-13 % for the prebuilt
-      build), at the cost of a compile (about tens of seconds to a few minutes per build) for every
-      new scene or compile-time change.
     traversal: "software" (Warp BVH), "optix" (hardware ray tracing) or "auto": OptiX on GPUs
       with RT cores, the software traversal on the CPU, on GPUs without RT cores (A100, H100) and
       for scenes with geometry OptiX does not trace (dim-1 deformables: segments). No fallback: a
@@ -47,7 +37,6 @@ class Performance:
       to float rounding at box and triangle edges (R).
   """
 
-  kernels: Literal["prebuilt", "scene"] = "prebuilt"
   traversal: Literal["auto", "software", "optix"] = "auto"
   render_order: RenderOrderName = runtime_field("auto")  # noqa: RUF009  # a dataclasses.field
   rebuild_every: int = runtime_field(64, ge=0)

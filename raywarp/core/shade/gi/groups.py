@@ -386,6 +386,35 @@ def compare_shared(
     overflow[0] = wp.static(SHARED_CHANGED)
 
 
+# Settle frames after a shared dynamic lighting change stops so adaptive DDGI hysteresis polishes
+# smoothly to steady-state before closing the gate to zero cost.
+SHARED_SETTLE_FRAMES: Final = 20
+
+
+@wp.kernel
+def advance_shared_gate(
+  # In:
+  now: wp.array2d[wp.uint32],
+  # Out:
+  baked: wp.array2d[wp.uint32],
+  settle: wp.array1d[wp.int32],
+  gate: wp.array1d[int],
+):
+  """Device-only settle gate for smooth `nworld=1` dynamic lighting/yaw probe updates: opens for
+  `SHARED_SETTLE_FRAMES` frames whenever the live shared digest changes, then closes cleanly."""
+  changed = now[0, 0] != baked[0, 0] or now[0, 1] != baked[0, 1]
+  rem = settle[0]
+  if changed:
+    baked[0, 0] = now[0, 0]
+    baked[0, 1] = now[0, 1]
+    rem = wp.static(SHARED_SETTLE_FRAMES)
+  if rem > 0:
+    gate[0] = 1
+    settle[0] = rem - 1
+  else:
+    gate[0] = 0
+
+
 @wp.kernel
 def clear_reps(
   # In:
@@ -470,13 +499,16 @@ class Groups:
       world_group, group_digest, rep = classify(digests)
     self.ngroup = len(group_digest)
     self.world_group = wp.array(world_group, dtype=wp.int32, device=device)
-    self.group_digest = wp.array(group_digest, dtype=wp.uint32, device=device)
+    self.group_digest_host = np.ascontiguousarray(group_digest, dtype=np.uint32)
+    self.group_digest = wp.array(self.group_digest_host, dtype=wp.uint32, device=device)
     self.rep = wp.array(rep, dtype=wp.int32, device=device)
     self.overflow = wp.zeros(1, dtype=wp.int32, device=device)
     self.host_overflow = wp.zeros(1, dtype=wp.int32, device="cpu", pinned=device_caps(device).pinned)
     self.digests = wp.zeros((nworld, 2), dtype=wp.uint32, device=device)
     self.shared = wp.zeros((1, 2), dtype=wp.uint32, device=device)
     self.shared_baked = wp.zeros((1, 2), dtype=wp.uint32, device=device)
+    self.shared_gate = wp.zeros(1, dtype=int, device=device)
+    self.shared_settle = wp.zeros(1, dtype=wp.int32, device=device)
     # Whether a frame was checked (`track`): no pinned read before (periodic untracked volumes).
     self._checked = False
     # The shared inputs at the bake (`bake_shared`): the live names, the arrays' identities, and
@@ -485,8 +517,9 @@ class Groups:
     self._shared_arrays: dict[str, int | None] = {}
     self._replaced = False
     self._quantum = 0.0
-    # `track`'s recorded launches, without and with the shared check.
+    # `track`'s recorded launches, without and with the shared check, plus dynamic shared gate.
     self._replays = {False: Replay(), True: Replay()}
+    self._gate_replay = Replay()
 
   @property
   def nbytes(self) -> int:
@@ -503,8 +536,44 @@ class Groups:
     self._live = live
     self._quantum = quantum
     self._replays = {False: Replay(), True: Replay()}
+    self._gate_replay = Replay()
     self._shared_arrays = {name: a.ptr for name, a in shared_inputs(frame)}
     shared_digest(frame, live, skips, self.shared_baked, quantum)
+
+  def reset_shared_overflow(self) -> None:
+    """Clears `SHARED_CHANGED` overflow and arms `shared_settle` when switching an untracked
+    volume to smooth in-place incremental probe updates (zero host syncs, zero rebake storm)."""
+    self.overflow.zero_()
+    self.host_overflow.zero_()
+    self._replaced = False
+    self.shared_settle.fill_(SHARED_SETTLE_FRAMES)
+
+  def track_shared_gate[NInstance: IntVar](self, frame: Frame, skips: Skips[NInstance]) -> None:
+    """Updates `shared_gate` on device (zero host syncs, CUDA-graph safe) whenever live shared
+    GI inputs change, keeping the gate open for a short settle window after each change."""
+    if self._gate_replay.run(frame, skips, lambda: self._gate_launches(frame, skips)):
+      cur = {name: a.ptr for name, a in shared_inputs(frame)}
+      if cur != self._shared_arrays:
+        self._shared_arrays = cur
+        self.shared_settle.fill_(SHARED_SETTLE_FRAMES)
+
+  def _gate_launches[NInstance: IntVar](self, frame: Frame, skips: Skips[NInstance]) -> list[wp.Launch]:
+    """`track_shared_gate`'s recorded device launches (hash live shared inputs + advance gate).
+    Uses exact position hashing (`quantum=0.0`) so smoothly moving lights update continuously
+    without coarse `POSITION_QUANTUM` stair-stepping."""
+    dev = self.device
+    live = [(n, a) for n, a in shared_inputs(frame) if n in self._live]
+    out = _hash_launches(frame, live, 1, skips, self.shared, 0.0)
+    out.append(
+      record(
+        advance_shared_gate,
+        1,
+        [self.shared],
+        [self.shared_baked, self.shared_settle, self.shared_gate],
+        dev,
+      )
+    )
+    return out
 
   def track[NInstance: IntVar](self, frame: Frame, skips: Skips[NInstance], *, shared: bool) -> None:
     """The frame's groups (see the module doc) and, with `shared` (a frozen bake: periodic

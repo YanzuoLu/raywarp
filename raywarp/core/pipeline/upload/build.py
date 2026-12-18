@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Final, overload
 import numpy as np
 import warp as wp
 
-from raywarp._base.types import ShapeType, TexRole, tex_affine, uv_xform
+from raywarp._base.types import NO_SHADOW, ShapeType, TexRole, tex_affine, uv_xform
 from raywarp.core.pipeline.derive.fields import DeriveInputs
 from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots, StaticPoses, merged
 from raywarp.core.pipeline.gpu_scene.gpu_scene import (
@@ -47,8 +47,11 @@ from raywarp.core.pipeline.gpu_scene.gpu_scene import (
   Meshes,
   MeshInstances,
 )
+from raywarp.core.pipeline.platform import bake_cache
+from raywarp.core.pipeline.textures.pool import ONE, Channel
 from raywarp.core.pipeline.upload import environment as env_upload
 from raywarp.core.pipeline.upload import lights as light_upload
+from raywarp.core.pipeline.upload import mesh_lod as mesh_lod_upload
 from raywarp.core.pipeline.upload import meshes as mesh_upload
 from raywarp.core.pipeline.upload.capabilities import capabilities
 from raywarp.core.pipeline.upload.materials import InstanceMaterials, PreparedMaterials, instance_materials, material_tables
@@ -56,10 +59,11 @@ from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOpt
 from raywarp.core.pipeline.upload.reporting import report_mask
 from raywarp.core.pipeline.upload.uv_plans import UvPlans, uv_plans
 from raywarp.core.shade.lights.ies import IesLights
+from raywarp.core.shade.lights.portals import HostPortals
 from raywarp.scene.lighting import emissive
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
-from raywarp.scene.model.types import Column, InstanceFlags, Rows
+from raywarp.scene.model.types import Column, InstanceFlags, LightKind, Rows, TextureId
 
 if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray
@@ -104,7 +108,9 @@ def upload[S](
       scene = emissive.add_panel_lights(scene)
   with report.timer("gpu.upload"):
     if binding is None:
-      return _upload(scene, report, dev, options=options, binding_of=StaticPoses, scaled=StaticPoses.scaled_poses)
+      return _upload(
+        scene, report, dev, options=options, binding_of=StaticPoses, scaled=StaticPoses.scaled_poses, allow_merge=True
+      )
     bound = binding
     return _upload(scene, report, dev, options=options, binding_of=lambda _poses: bound, scaled=bound.scaled_poses)
 
@@ -155,11 +161,20 @@ def _names(scene: Scene) -> list[str]:
   return [paths[p] if 0 <= p < len(paths) else "" for p in np.asarray(inst.prim).tolist()]
 
 
-def _shapes(scene: Scene, report: LoadReport, plans: UvPlans, *, paths: list[str], device: wp.Device) -> _Shapes:
+def _shapes(
+  scene: Scene,
+  report: LoadReport,
+  plans: UvPlans,
+  *,
+  paths: list[str],
+  device: wp.Device,
+  xf: mesh_upload.Transforms | None = None,
+) -> _Shapes:
   """Poses, shape types, sizes and meshes of the instances (`meshes.py`; mesh stretches but their
   uniform scale are baked into meshes before, `bake_stretches`)."""
   inst = scene.instances
-  xf = mesh_upload.split_transforms(inst.xform)
+  if xf is None:
+    xf = mesh_upload.split_transforms(inst.xform)
   poses = mesh_upload.instance_poses(scene, xf)
   plan = mesh_upload.mesh_plan(scene, plans, report=report)
   sizes = mesh_upload.primitive_sizes(inst.kind, inst.size, xf.stretch, report=report, paths=paths)
@@ -191,9 +206,18 @@ def _report_instances(scene: Scene, report: LoadReport, paths: list[str]) -> Col
   """(n,) the VISIBLE instances; reports the instance flags the core does not render."""
   flags = np.asarray(scene.instances.flags, np.int64)
   visible = (flags & int(InstanceFlags.VISIBLE)) != 0
-  for flag, name in ((InstanceFlags.CAST_SHADOW, "no_cast_shadow"), (InstanceFlags.PRIMARY_VISIBLE, "not_primary_visible")):
-    report_mask(report.drop, f"gpu.instance.{name}", visible & ((flags & int(flag)) == 0), example=paths.__getitem__)
+  hidden = visible & ((flags & int(InstanceFlags.PRIMARY_VISIBLE)) == 0)
+  report_mask(report.drop, "gpu.instance.not_primary_visible", hidden, example=paths.__getitem__)
   return visible
+
+
+def _instance_bits(scene: Scene, bits: Column[np.int32]) -> Column[np.int32]:
+  """The instances' `GpuScene.instance_twosided` bits: `bits` (two-sided, closed pane) and
+  `NO_SHADOW` where an instance lacks `InstanceFlags.CAST_SHADOW` (USD
+  `primvars:doNotCastShadows`)."""
+  flags = np.asarray(scene.instances.flags, np.int64)
+  free = (flags & int(InstanceFlags.CAST_SHADOW)) == 0
+  return (np.asarray(bits, np.int32) | np.where(free, NO_SHADOW, 0)).astype(np.int32)
 
 
 def _row[T: np.generic, D](
@@ -203,8 +227,11 @@ def _row[T: np.generic, D](
   *,
   device: wp.Device,
 ) -> wp.array[D, [int, int]]:
-  """The (1, n, ...) table of per-row `values` (one row shared by every world)."""
-  return wp.array(np.ascontiguousarray(np.asarray(values).reshape(1, -1, *shape)), dtype=dtype, device=device)
+  """The (1, n, ...) table of per-row `values` (one row shared by every world), registered with
+  its host content digest for zero-D2H bake keys."""
+  host = np.ascontiguousarray(np.asarray(values).reshape(1, -1, *shape))
+  out = wp.array(host, dtype=dtype, device=device)
+  return bake_cache.register_array(out, bake_cache.array_digest(host))
 
 
 def _tables(
@@ -219,6 +246,8 @@ def _tables(
   row = functools.partial(_row, device=device)
   derived = tables.derived
   m = len(tables.texid)
+  tex_host = np.ascontiguousarray(tables.texid.reshape(1, m, tables.texid.shape[1]))
+  aff_host = np.ascontiguousarray(tables.tex_affine.reshape(1, m, tables.texid.shape[1], 2, 4))
   return {
     "instance.mesh": row(shapes.mesh, int),
     "instance.material": row(inst.material, int),
@@ -228,11 +257,11 @@ def _tables(
     "material.base_color": row(derived.base, wp.vec4, (4,)),
     "material.emission": row(derived.emission, float),
     "material.mirror": row(derived.mirror, float),
-    "material.texture": wp.array(
-      np.ascontiguousarray(tables.texid.reshape(1, m, tables.texid.shape[1])), dtype=int, device=device
+    "material.texture": bake_cache.register_array(
+      wp.array(tex_host, dtype=int, device=device), bake_cache.array_digest(tex_host)
     ),
-    "material.tex_affine": wp.array(
-      np.ascontiguousarray(tables.tex_affine.reshape(1, m, tables.texid.shape[1], 2, 4)), dtype=tex_affine, device=device
+    "material.tex_affine": bake_cache.register_array(
+      wp.array(aff_host, dtype=tex_affine, device=device), bake_cache.array_digest(aff_host)
     ),
     "material.tex_variation": row(np.zeros((m, 4), np.float32), wp.vec4, (4,)),
     "material.tex_repeat": row(plans.repeat, wp.vec2, (2,)),
@@ -295,6 +324,9 @@ class _SceneLights:
   visible: Rows[np.int32, 2]
   is_panel: Column[np.bool_]
   ies: IesLights
+  portals: HostPortals
+  host_tex_ids: Column[np.int32]
+  emitter_indices: Column[np.int32]
 
 
 def _scene_lights(
@@ -302,8 +334,14 @@ def _scene_lights(
 ) -> _SceneLights:
   """The environment (with its suns, shaded after the emitters), the display lights and the
   light tables of `scene` (`lights.py`, `environment.py`)."""
-  environment = env_upload.environment(scene, report, env_sun=options.env_sun, device=device)
-  emitters, display = light_upload.split_display(light_upload.derive_lights(scene.lights))
+  environment = env_upload.environment(scene, report, env_sun=options.env_sun, env_lobes=options.env_lobes, device=device)
+  derived = light_upload.derive_lights(scene.lights)
+  kind = np.asarray(derived.kind, np.int64)
+  emitter_mask = (
+    (kind != int(LightKind.CAMERA)) & (kind != int(LightKind.AMBIENT)) & (kind != int(LightKind.PORTAL))
+  )
+  emitter_indices = np.flatnonzero(emitter_mask).astype(np.int32)
+  emitters, display = light_upload.split_display(derived)
   environment = dataclasses.replace(environment, ambient=display.ambient)
   arrays, info = light_upload.light_arrays(emitters)
   light_upload.report_lights(emitters, report)
@@ -312,7 +350,12 @@ def _scene_lights(
   panel_of = np.where((own >= 0) & (own < ninstance), own, -1).astype(np.int32)
   is_panel = np.zeros(ninstance, bool)
   is_panel[panel_of[panel_of >= 0]] = True
-  slots = {k: wp.array(np.ascontiguousarray(v), dtype=light_upload.DTYPES[k], device=device) for k, v in arrays.items()}
+  slots: dict[str, AnyDeviceArray] = {}
+  for k, v in arrays.items():
+    host_v = np.ascontiguousarray(v)
+    slots[k] = bake_cache.register_array(
+      wp.array(host_v, dtype=light_upload.DTYPES[k], device=device), bake_cache.array_digest(host_v)
+    )
   return _SceneLights(
     environment=environment,
     headlight=display.headlight,
@@ -323,6 +366,9 @@ def _scene_lights(
     visible=light_upload.visible_lights(emitters),
     is_panel=is_panel,
     ies=light_upload.ies_lights(emitters),
+    portals=display.portals,
+    host_tex_ids=np.asarray(emitters.texture, np.int32),
+    emitter_indices=emitter_indices,
   )
 
 
@@ -355,7 +401,9 @@ def _material_tables(scene: Scene, report: LoadReport, *, options: SceneOptions,
   is ordered after them on that stream.
   """
   with report.timer("gpu.materials"):
-    return material_tables(scene, report, device=device, storage=options.textures)
+    return material_tables(
+      scene, report, device=device, storage=options.textures, fold_constant=options.fold_constant_textures
+    )
 
 
 @dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
@@ -377,7 +425,15 @@ class _Parts:
   tables: PreparedMaterials
 
 
-def _upload_parts(scene: Scene, report: LoadReport, *, paths: list[str], options: SceneOptions, device: wp.Device) -> _Parts:
+def _upload_parts(
+  scene: Scene,
+  report: LoadReport,
+  *,
+  paths: list[str],
+  options: SceneOptions,
+  device: wp.Device,
+  xf: mesh_upload.Transforms | None = None,
+) -> _Parts:
   """The meshes, lights and materials of `scene` (its stretches baked but the mesh instances'
   uniform scales: `bake_stretches`).
 
@@ -394,7 +450,7 @@ def _upload_parts(scene: Scene, report: LoadReport, *, paths: list[str], options
     pending = worker.submit(_material_tables, scene, textured, options=options, device=device)
     with report.timer("gpu.meshes"):
       plans = uv_plans(scene, report)
-      shapes = _shapes(scene, report, plans, paths=paths, device=device)
+      shapes = _shapes(scene, report, plans, paths=paths, device=device, xf=xf)
       rendered = np.flatnonzero(_report_instances(scene, report, paths)).astype(np.int32)
     digests = worker.submit(mesh_upload.register_digests, shapes.uploaded)
     with report.timer("gpu.lights"):
@@ -407,6 +463,58 @@ def _upload_parts(scene: Scene, report: LoadReport, *, paths: list[str], options
   return _Parts(plans=plans, shapes=shapes, rendered=rendered, lights=lights, tables=tables)
 
 
+def _extract_light_linking(
+  scene: Scene, lit: _SceneLights, ninstance: int
+) -> tuple[
+  bool,
+  np.ndarray[[int], np.dtype[np.uint64]] | None,
+  np.ndarray[[int], np.dtype[np.uint64]] | None,
+  np.ndarray[[int], np.dtype[np.uint64]] | None,
+  np.ndarray[[int], np.dtype[np.uint64]] | None,
+]:
+  """Extracts optional 64-bit `lightLink` / `shadowLink` arrays from `scene.meta`."""
+  ll_meta = scene.meta.get("light_linking")
+  if not isinstance(ll_meta, dict) or not ll_meta:
+    return False, None, None, None, None
+  default_u64 = 0xFFFFFFFFFFFFFFFF
+  nl = max(lit.nlight, 1)
+  emit_idx = lit.emitter_indices.tolist()
+
+  def _parse_ints(key: str) -> list[int] | None:
+    vals = ll_meta.get(key)
+    if not isinstance(vals, list):
+      return None
+    return [int(v) & default_u64 if isinstance(v, (int, float, str)) else default_u64 for v in vals]
+
+  def _light_arr(key: str) -> np.ndarray[[int], np.dtype[np.uint64]] | None:
+    raw = _parse_ints(key)
+    if raw is None:
+      return None
+    out = [default_u64] * nl
+    for dst, src in enumerate(emit_idx):
+      if dst < nl and src < len(raw):
+        out[dst] = raw[src]
+    return np.array(out, dtype=np.uint64)
+
+  def _inst_arr(key: str) -> np.ndarray[[int], np.dtype[np.uint64]] | None:
+    raw = _parse_ints(key)
+    if raw is None:
+      return None
+    m = max(ninstance, 1)
+    out = [default_u64] * m
+    for i in range(min(len(raw), m)):
+      out[i] = raw[i]
+    return np.array(out, dtype=np.uint64)
+
+  return (
+    True,
+    _light_arr("light_link"),
+    _light_arr("shadow_link"),
+    _inst_arr("inst_light_link"),
+    _inst_arr("inst_shadow_link"),
+  )
+
+
 def _upload[S](
   scene: Scene,
   report: LoadReport,
@@ -415,18 +523,41 @@ def _upload[S](
   options: SceneOptions,
   binding_of: Callable[[InstancePoses], Binding[S]],
   scaled: bool,
+  allow_merge: bool = False,
 ) -> GpuScene[S]:
   """The upload of `upload` on `device` with its `options`; `binding_of(poses)` makes the binding of
   the poses, which carry a mesh instance's uniform scale with `scaled` (`Binding.scaled_poses`)."""
+  if options.merge_static_meshes and allow_merge:
+    scene = mesh_upload.merge_static_meshes(scene, report=report)
+  if options.morton_reorder and not scene.meta.get("morton_reordered"):
+    scene = mesh_upload.morton_reorder_meshes(scene, report=report)
   names = _names(scene)
   paths = [name or f"instance {i}" for i, name in enumerate(names)]  # report examples
-  scene = mesh_upload.bake_stretches(scene, scaled=scaled, report=report, paths=paths)
+  if options.mesh_lod is not None:
+    with report.timer("gpu.mesh_lod"):
+      scene = mesh_lod_upload.apply_mesh_lod(scene, options.mesh_lod, report)
+  scene, xf = mesh_upload.bake_stretches_with_transforms(scene, scaled=scaled, report=report, paths=paths)
   inst = scene.instances
   n, m = len(inst), len(scene.materials)
-  parts = _upload_parts(scene, report, paths=paths, options=options, device=device)
+  parts = _upload_parts(scene, report, paths=paths, options=options, device=device, xf=xf)
   shapes, tables, lit, plans, rendered = parts.shapes, parts.tables, parts.lights, parts.plans, parts.rendered
   inst_mats = instance_materials(scene, tables)
   cams = env_upload.cameras(scene, report)
+  pool = tables.pool
+  light_tex_id = np.full(max(lit.nlight, 1), -1, np.int32)
+  need_pool_finish = False
+  for i, h_tid in enumerate(lit.host_tex_ids.tolist()):
+    if h_tid >= 0:
+      tid = TextureId(int(h_tid))
+      light_tex_id[i] = pool.get((Channel(tid, 0), Channel(tid, 1), Channel(tid, 2), ONE), color=True, hdr=True)
+      need_pool_finish = True
+  if need_pool_finish:
+    pool.finish()
+
+  has_light_linking, light_link_mask, shadow_link_mask, inst_light_link_mask, inst_shadow_link_mask = _extract_light_linking(
+    scene, lit, n
+  )
+
   caps = capabilities(
     scene,
     tables,
@@ -437,16 +568,19 @@ def _upload[S](
     rendered=rendered,
     info=lit.info,
     panel=lit.is_panel,
+    has_light_linking=has_light_linking,
   )
   cameras = _camera_slots(cams, device)
   slots = merged(_tables(shapes, tables, inst_mats, plans=plans, device=device), {**lit.slots, **cameras})
-  pool = tables.pool
   report.count("gpu.textures", len({id(t) for t in pool.textures[1:]}))  # distinct GPU textures
   binding = binding_of(shapes.poses)
   segments = np.asarray(inst.segment, np.int32)[None]
   flex = binding.deformables(device)
   if flex.nprim:
     caps = dataclasses.replace(caps, shape_types=tuple(sorted({*caps.shape_types, int(ShapeType.FLEX)})))
+  inst_types_host = np.ascontiguousarray(shapes.types, np.int32)
+  tex_size_host = np.ascontiguousarray(np.asarray(pool.sizes, np.float32))
+  tex_layout_host = np.ascontiguousarray(np.asarray(pool.layouts, np.int32))
   return GpuScene(
     device=device,
     deformables=flex,
@@ -456,7 +590,9 @@ def _upload[S](
     nlight=lit.nlight,
     tables=slots,
     derive_inputs=DeriveInputs.of(scene.materials, tables.derived, tables.texid[:, TexRole.EMISSIVE]),
-    instance_type=wp.array(shapes.types, dtype=int, device=device),
+    instance_type=bake_cache.register_array(
+      wp.array(inst_types_host, dtype=int, device=device), bake_cache.array_digest(inst_types_host)
+    ),
     rendered=rendered,
     init_pose=shapes.poses,
     bound_radius=shapes.radius,
@@ -464,9 +600,15 @@ def _upload[S](
     mesh_instances=shapes.instances,
     material_uv=mesh_upload.material_uv_tables(scene, shapes.plan, plans, device=device),
     textures=pool.textures,
-    texture_array=wp.array(pool.textures, dtype=wp.Texture2D, device=device),
-    tex_size=wp.array(np.asarray(pool.sizes, np.float32), dtype=wp.vec2, device=device),
-    tex_layout=wp.array(np.asarray(pool.layouts, np.int32), dtype=int, device=device),
+    texture_array=bake_cache.register_texture_array(
+      wp.array(pool.textures, dtype=wp.Texture2D, device=device), pool.textures
+    ),
+    tex_size=bake_cache.register_array(
+      wp.array(tex_size_host, dtype=wp.vec2, device=device), bake_cache.array_digest(tex_size_host)
+    ),
+    tex_layout=bake_cache.register_array(
+      wp.array(tex_layout_host, dtype=int, device=device), bake_cache.array_digest(tex_layout_host)
+    ),
     environment=lit.environment,
     headlight=lit.headlight,
     cameras=cams.specs,
@@ -480,10 +622,16 @@ def _upload[S](
     ies=lit.ies,
     instance_shadow_transmit=inst_mats.optics.shadow,
     instance_optics=inst_mats.optics.rows,
-    instance_twosided=inst_mats.optics.twosided,
-    optics_inputs=inst_mats.inputs if inst_mats.inputs.switchable else None,
+    instance_twosided=_instance_bits(scene, inst_mats.optics.twosided),
+    optics_inputs=inst_mats.inputs,
     instance_names=names,
     instance_labels=inst.label_of() if np.any(np.asarray(inst.label) >= 0) else [],
     report=report,
     layers=_layer_tables(scene, tables, shapes, caps),
+    portals=lit.portals,
+    light_tex_id=light_tex_id,
+    light_link_mask=light_link_mask,
+    shadow_link_mask=shadow_link_mask,
+    inst_light_link_mask=inst_light_link_mask,
+    inst_shadow_link_mask=inst_shadow_link_mask,
   )

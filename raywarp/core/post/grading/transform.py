@@ -32,7 +32,7 @@ if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray
   from raywarp.settings import RenderSettings
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "fast_math": True})
 
 # Per-world fields of the look (`PerWorld(env=[...])`): name -> dtype (rows: `defaults`).
 PER_WORLD_FIELDS: Final = LOOK_FIELDS
@@ -74,7 +74,7 @@ def make_display(graded: bool):
     """Exposed scene-linear HDR -> display-linear [0, 1] (see the module doc)."""
     if wp.static(not graded):
       return color.display_transform(exposed, env.params.tone_mapper)
-    c = grade(batched1d(env.look, worldid), wp.max(exposed, wp.vec3(0.0)))
+    c = grade(batched1d(env.look, worldid), color.sanitize_hdr(exposed))
     return color.display_transform(c, env.params.tone_mapper)
 
   return display
@@ -90,11 +90,15 @@ def _prepare(
   gamma: wp.array1d[wp.vec3],
   gain: wp.array1d[wp.vec3],
   aberration: wp.array1d[float],
+  worlds: wp.array1d[int],
   # Out:
   look: wp.array1d[Look],
 ) -> None:
   """World w's look from its per-world fields (white balance matrix, CDL, aberration)."""
-  w = wp.tid()
+  unit = wp.tid()
+  w = unit if worlds.shape[0] == 0 else worlds[unit]
+  if w < 0:
+    return
   out = base
   wb = batched1d(white_balance, w)
   out.balance = gc.adaptation_matrix(wb[0], wb[1])
@@ -120,31 +124,89 @@ def defaults(settings: RenderSettings) -> dict[str, object]:
   }
 
 
+def static_look(settings: RenderSettings) -> Look:
+  """The 1-row `Look` computed on CPU from static `settings` (no per-world `LOOK_FIELDS`)."""
+  g = settings.grading
+  out = Look()
+  out.balance = gc.adaptation_matrix_host(g.kelvin, g.tint)
+  out.saturation = float(g.saturation)
+  out.offset = wp.vec3(*g.lift)
+  out.power = wp.vec3(
+    1.0 / max(float(g.gamma[0]), 1.0e-6),
+    1.0 / max(float(g.gamma[1]), 1.0e-6),
+    1.0 / max(float(g.gamma[2]), 1.0e-6),
+  )
+  out.slope = wp.vec3(*g.gain)
+  out.aberration = float(settings.sensor.aberration)
+  return out
+
+
 @final
 class Grading:
   """The look of a Renderer: the per-world `Look` rows and the per-frame prepare.
 
+  When no per-world `LOOK_FIELDS` are declared, `look` is a 1-row table computed once on CPU and
+  uploaded in place on `configure()` / `update_static()`, skipping the per-frame `_prepare` GPU
+  launch completely.
+
   Attributes:
-    look: (nworld,) prepared rows (`EnvironmentArrays.look`).
-    active: whether anything reads the rows (`configure`): `prepare` launches only then.
+    look: (1 or nworld,) prepared rows (`EnvironmentArrays.look`).
+    active: whether anything reads the rows (`configure`).
   """
 
   def __init__(self, device: wp.Device, nworld: int) -> None:
-    """Empty rows for `nworld` worlds on `device` (`configure` turns them on)."""
+    """Empty 1-row table on `device` (`configure` sizes it to `nworld` if per-world)."""
     self.device = device
     self.nworld = nworld
-    self.look: wp.array[Look, [int]] = wp.zeros(nworld, dtype=Look, device=device)
+    self.look: wp.array[Look, [int]] = wp.zeros(1, dtype=Look, device=device)
+    self._no_worlds: wp.array[int, [int]] = wp.zeros(0, dtype=int, device=device)
     self.active = False
+    self._per_world = False
+    self._static_key: tuple[object, ...] | None = None
 
-  def configure(self, settings: RenderSettings) -> None:
-    """Whether the rows are read: the grading, or the deferred display (its aberration
-    strength)."""
-    self.active = settings.grading.enabled or settings.deferred_display()
+  def configure(self, settings: RenderSettings, *, per_world: bool = False) -> None:
+    """Whether the rows are read: the grading, or the deferred display (its aberration strength).
 
-  def prepare(self, fields: Mapping[str, AnyDeviceArray]) -> None:
-    """Writes every world's row from the per-world `fields` (`PER_WORLD_FIELDS`, 1 or nworld rows
-    each); no launch when nothing reads them. Device work only (graph-capturable)."""
-    if not self.active:
+    With `per_world=False`, computes and uploads the 1-row `Look` on CPU when active so `prepare`
+    launches nothing per frame.
+    """
+    self.active = settings.grading.enabled or settings.deferred_display() or per_world
+    self._per_world = per_world
+    if per_world:
+      if self.look.shape[0] != self.nworld:
+        self.look = wp.zeros(self.nworld, dtype=Look, device=self.device)
+      self._static_key = None
       return
-    inputs = [Look(), *(fields[name] for name in PER_WORLD_FIELDS)]
-    wp.launch(_prepare, dim=self.nworld, inputs=inputs, outputs=[self.look], device=self.device)
+    if self.look.shape[0] != 1:
+      self.look = wp.zeros(1, dtype=Look, device=self.device)
+      self._static_key = None
+    if self.active:
+      self.update_static(settings)
+
+  def update_static(self, settings: RenderSettings) -> None:
+    """Recomputes and uploads the 1-row static `Look` in place (keeps `self.look`'s device
+    pointer so captured graphs stay valid)."""
+    if self._per_world or not self.active:
+      return
+    g = settings.grading
+    key: tuple[object, ...] = (g.kelvin, g.tint, g.saturation, g.lift, g.gamma, g.gain, settings.sensor.aberration)
+    if key == self._static_key:
+      return
+    self.look.assign([static_look(settings)])
+    self._static_key = key
+
+  def prepare(
+    self,
+    fields: Mapping[str, AnyDeviceArray],
+    *,
+    worlds: wp.array[int, [int]] | None = None,
+  ) -> None:
+    """Writes every active world's row from the per-world `fields` (`PER_WORLD_FIELDS`, 1 or
+    nworld rows each); no launch when nothing reads them or when static 1-row look is already
+    uploaded. Device work only (graph-capturable)."""
+    if not self.active or not self._per_world:
+      return
+    w_arr = self._no_worlds if worlds is None else worlds
+    nunit = w_arr.shape[0] or self.nworld
+    inputs = [Look(), *(fields[name] for name in PER_WORLD_FIELDS), w_arr]
+    wp.launch(_prepare, dim=nunit, inputs=inputs, outputs=[self.look], device=self.device)

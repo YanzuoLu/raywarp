@@ -1,11 +1,5 @@
-"""The OptiX trace backend: traces the camera rays on the GPU's RT cores through one Renderer's
-OptiX build, rebuilt when its spec changes (`backend.TraceBackend`).
-
-A thin owner of `launch.OptixRenderer` (acceleration structures, programs, pipelines): `prepare`
-builds it for the renderer's current spec (`launch.spec_key`) and starts a frame, `launch` traces
-the frame through it. The renderer's software ray kernels (GI probes, a light grid built inside a
-CUDA graph capture) trace a one-world software scene BVH built on first use (`software_bvh`,
-`software_meshes`).
+"""The OptiX trace backend: traces all rays on the GPU's RT cores through Wavefront thin-trace
+(`OptixRenderer` -> `WavefrontRenderer` + `OptixThinTracer`).
 
 Nothing here loads driver OptiX or the programs' modules at import time: `device_reason` reads the
 device's `DeviceCaps.optix` and `scene_reason` the scene; the rest runs only for a Renderer that
@@ -28,23 +22,24 @@ from raywarp.core.trace.accel.bvh import SceneBvh
 
 if TYPE_CHECKING:
   from raywarp.core.kernels.abi.features import Features
-  from raywarp.core.kernels.abi.rays import TraceFeatures, Tracer
   from raywarp.core.pipeline.frame import Frame
   from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
   from raywarp.core.pipeline.platform.device import DeviceCaps
   from raywarp.core.pipeline.worlds.sharing import Layout
+  from raywarp.core.shade.ao.rtao import RtaoLaunch
   from raywarp.core.shade.gi.volume import GiRays
   from raywarp.core.shade.shadows.area import AreaLaunch
   from raywarp.core.trace.backend import GridTracer
   from raywarp.core.trace.context import FrameContext
   from raywarp.core.trace.frame_structs import Inputs
   from raywarp.core.trace.optix.launch import OptixRenderer
+  from raywarp.core.trace.optix.wavefront import WavefrontRenderer
   from raywarp.core.trace.rays.primary import CameraModel
 
 
 @final
 class OptixBackend:
-  """Hardware ray tracing through OptiX (see the module doc); one per Renderer.
+  """Hardware ray tracing through Wavefront OptiX (see the module doc); one per Renderer.
 
   Attributes:
     optix: the current build (None before the first `prepare` or after `close`).
@@ -87,43 +82,42 @@ class OptixBackend:
 
   @staticmethod
   def first_frame_kernels(f: Features, model: CameraModel, caps: DeviceCaps) -> warmup.FirstFrame:  # noqa: ARG004 (TraceBackend)
-    """The Warp kernels beside the frame's programs (those `pipeline.PtxCompile` compiles: the
-    build's, and a lens model's module, `programs.build_lens`): the structures' instance, curve
-    and primitive writers (per-world and shared), their module-level kernels (instances, mesh
-    inputs, dynamic bodies, micromaps), the launch-parameter store and, supersampled, the
-    downsample: a bundle holds them, so a scene's first frame compiles none."""
-    from raywarp.core.trace.optix import accel, dynamic, instances, mesh_inputs, supersample
+    """The Warp kernels beside the fixed thin OptiX module: instance/curve/primitive writers,
+    dynamic bodies, micromaps, and launch-parameter store (active Wavefront kernels are added by
+    `warmup.first_frame`)."""
+    from raywarp.core.trace.optix import accel, dynamic, instances, mesh_inputs  # noqa: PLC0415
     from raywarp.core.trace.optix.device import params  # noqa: PLC0415
-    from raywarp.core.trace.optix.omm import kernels as omm_kernels
+    from raywarp.core.trace.optix.omm import kernels as omm_kernels  # noqa: PLC0415
 
     default = [instances.write_instances(shared=shared, world_optics=f.world_optics) for shared in (False, True)]
-    writers = (instances.write_curves, instances.write_primitive_bounds)
-    default += [w(shared=shared) for w in writers for shared in (False, True)]
+    default.append(instances.write_world_fused(world_optics=f.world_optics))
+    default.append(instances.write_world_fused_mixed(world_optics=f.world_optics))
+    shape_set = set(f.shape_types)
+    default += [instances.write_curves(shared=shared) for shared in (False, True)]
+    if shape_set & {
+      int(ShapeType.SPHERE),
+      int(ShapeType.CAPSULE),
+      int(ShapeType.ELLIPSOID),
+      int(ShapeType.CYLINDER),
+      int(ShapeType.BOX),
+    }:
+      default += [instances.write_primitive_bounds(shared=shared) for shared in (False, True)]
     if f.world_optics:
       default.append(warmup.kernel(accel.write_world_flags))  # the per-world instance flags
-    default += [k for m in (instances, mesh_inputs, dynamic, omm_kernels) for k in warmup.module_kernels(m)]
+    mods = [instances, mesh_inputs]
+    if int(ShapeType.FLEX) in shape_set:
+      mods.append(dynamic)
+    if f.alpha_cutout:
+      mods.append(omm_kernels)
+    default += [k for m in mods for k in warmup.module_kernels(m)]
     default.append(warmup.kernel(params.store_words))
-    if f.spp > 1 and f.any_rgb:
-      default.append(supersample.downsample_kernel(f))
     return warmup.FirstFrame(default=tuple(default))
 
   @staticmethod
   def hardware_probes(f: Features) -> bool:
-    """Whether the build has the GI programs (`programs.gi_programs`): they trace every probe ray,
-    a captured update's too (`launch.OptixRenderer.gi_tracer`)."""
-    from raywarp.core.trace.optix.device import programs  # noqa: PLC0415
-
-    return programs.gi_programs(f)
-
-  def tracer(self, f: TraceFeatures, cull: bool) -> Tracer:  # positional `cull`: TraceBackend's
-    """The OptiX queries of `f` over the current build's structures.
-
-    Raises:
-      RuntimeError: before the first `prepare` (no build).
-    """
-    if self.optix is None:
-      raise RuntimeError("OptixBackend.tracer needs a build (`prepare`)")
-    return self.optix.tracer(f, cull)
+    """`OptixThinTracer` serves all GI placement, probe, Basis, and Relight rays without per-scene
+    kernel compiles."""
+    return f.gi
 
   def configure(self, ctx: FrameContext) -> None:
     """No software mesh BLASes until a software ray kernel needs them (`software_meshes`)."""
@@ -131,18 +125,8 @@ class OptixBackend:
     ctx.software.rot_trace = None
 
   def prepare(self, ctx: FrameContext, *, wait: bool = True) -> None:
-    """Builds the OptiX renderer of the context's spec if needed (structures; programs compiling).
-
-    `Renderer()` calls it with `wait=False`: the programs and the first frame's Warp modules then
-    compile while the caller goes on. `Renderer.render` calls it before the frame's other work (GI
-    probes): it waits for those Warp modules (the programs' compile overlaps the GI step) and
-    starts the frame (its first `OptixRenderer.refresh` writes and builds the structures).
-
-    Raises:
-      RuntimeError: when called inside a capture other than `Renderer.capture`'s, or before the
-        first eager render (or after such a change).
-    """
-    from raywarp.core.trace.optix import graph, launch  # the OptiX stack: only for a renderer that selected OptiX
+    """Builds the OptiX renderer of the context's spec if needed (structures; thin PTX)."""
+    from raywarp.core.trace.optix import graph, launch  # noqa: PLC0415
 
     key = launch.spec_key(ctx)
     if device_caps(ctx.scene.device).capturing():
@@ -162,8 +146,6 @@ class OptixBackend:
       self.optix.close()
       self.optix = None
     if self.optix is None:
-      # The first frame's other Warp modules compile in parallel meanwhile (the programs' own
-      # compile goes on until the first trace, see `pipeline.PtxCompile`).
       self.warm = warmup.start(ctx, self, after=self.warm)
       self.optix = launch.OptixRenderer(ctx)
     self.optix.begin_frame()
@@ -175,66 +157,67 @@ class OptixBackend:
     """Nothing ahead of the frame: `launch` writes the instances and refits on the stream."""
 
   def software_bvh(self, ctx: FrameContext, frame: Frame) -> None:
-    """Builds (on first use) and refits the software scene BVH of the software ray kernels: world
-    0's for the light grid, every world's with GI (a probe group's shadow rays trace its own world:
-    `shade.gi.groups`)."""
+    """Builds (on first use) and refits a 1-world software scene BVH for world-0 AABB queries
+    (GI volume placement and auto local probes): all OptiX GI/grid rays trace via `OptixThinTracer`,
+    so `nworld > 1` software BVH copies are never needed."""
     sw = ctx.software
-    nworld = ctx.nworld if ctx.effective.gi else 1
-    if sw.bvh is None or sw.bvh.nworld != nworld:
-      sw.bvh = SceneBvh(ctx.scene, nworld, ctx.layout)
+    if sw.bvh is None or sw.bvh.nworld != 1:
+      sw.bvh = SceneBvh(ctx.scene, 1, ctx.layout)
     sw.bvh.refit(frame, ctx.settings.performance.rebuild_every)
 
   def software_meshes(self, ctx: FrameContext) -> None:
-    """Builds the mesh BLASes of the software ray kernels (on first use: cached by the scene)."""
+    """Builds the mesh BLASes if a software helper requests them (cached by the scene)."""
     ctx.software.mesh_bvh_id = ctx.scene.meshes.bvhs(tuning.MESH_BVH, used=ctx.tables.mesh_used)
 
   def grid_tracer(
     self, ctx: FrameContext, frame: Frame, see_through: bool
   ) -> GridTracer | None:  # positional `see_through`: TraceBackend's
-    """The build's light-grid visibility program, when compiled (`OptixRenderer.grid_tracer`)."""
+    """The build's Wavefront light-grid visibility tracer (`OptixRenderer.grid_tracer`)."""
     return self.optix.grid_tracer(ctx, frame, see_through) if self.optix is not None else None
 
   def gi_tracer(self, ctx: FrameContext, frame: Frame) -> GiRays | None:
-    """The GI bake's rays through the build's programs (`OptixRenderer.gi_tracer`)."""
+    """The GI bake's rays through `OptixRenderer.gi_tracer`."""
     return self.optix.gi_tracer(ctx, frame) if self.optix is not None else None
 
   def launch(self, ctx: FrameContext, frame: Frame, seed: wp.array[wp.int32, [1]]) -> Inputs | None:
-    """Traces a frame (see `Renderer.render`); None: the post passes read no software Inputs.
-
-    Inside a CUDA graph capture this needs `Renderer.capture` (see `graph.py`) and a first render
-    outside the capture, which compiles the programs and builds the acceleration structures. A
-    change of the Features, nworld, tuning.optix_max_registers or of which instances may be cut
-    out or get micromaps (`launch.spec_key`) rebuilds them at the next render;
-    performance.rebuild_every is read every frame. `Renderer.render` calls `prepare` first,
-    which starts the frame: not starting another one here keeps one structure build per frame,
-    also when the programs traced the light grid.
-    """
+    """Traces a frame through Wavefront OptiX; returns None."""
     if self.optix is None:
       raise RuntimeError("OptixBackend.launch needs a build (`prepare`)")
     self.optix.render(ctx, frame, seed)
     return None
 
-  def area_shadows(self, ctx: FrameContext, frame: Frame, launch: AreaLaunch) -> None:  # noqa: ARG002 (TraceBackend)
-    """The soft area shadows' program over every pixel of the frame just rendered, with its launch
-    parameters (`OptixRenderer.area_shadows`)."""
+  def area_shadows(self, ctx: FrameContext, frame: Frame, launch: AreaLaunch) -> None:
+    """The soft area-shadow pass through `OptixRenderer.area_shadows`."""
     if self.optix is None:
       raise RuntimeError("OptixBackend.area_shadows needs a build (`prepare`)")
-    self.optix.area_shadows(ctx, launch)
+    self.optix.area_shadows(ctx, launch, frame=frame)
+
+  def rtao(self, ctx: FrameContext, frame: Frame, launch: RtaoLaunch) -> None:
+    """The 1-spp RTAO visibility pass through `OptixRenderer.rtao`."""
+    if self.optix is None:
+      raise RuntimeError("OptixBackend.rtao needs a build (`prepare`)")
+    self.optix.rtao(ctx, frame, launch)
+
+  def capture_local_probe(
+    self, ctx: FrameContext, frame: Frame, probe_pos: wp.vec3, world: int, image: wp.array[wp.vec4, [int, int]]
+  ) -> bool:
+    """Routes local reflection probe capture through `OptixRenderer.wavefront`."""
+    return self.optix.capture_local_probe(ctx, frame, probe_pos, world, image) if self.optix is not None else False
+
+  def wavefront_renderer(self, ctx: FrameContext, frame: Frame) -> WavefrontRenderer:
+    """Refreshes OptiX acceleration structures for `frame` and returns `OptixRenderer.wavefront`."""
+    if self.optix is None:
+      raise RuntimeError("OptixBackend.wavefront_renderer needs a build (`prepare`)")
+    self.optix.refresh(ctx, frame)
+    return self.optix._open_wavefront()  # noqa: SLF001
 
   def join_background(self) -> None:
-    """Waits for the first frame's Warp modules and the build's OptiX modules created ahead
-    (`TraceBackend.join_background`)."""
+    """Waits for the first frame's Warp modules (`TraceBackend.join_background`)."""
     if self.warm is not None:
       self.warm.join()
-    if self.optix is not None:
-      self.optix.join_ahead()
 
   def close(self) -> None:
-    """Waits for the first frame's compiles and releases the build (waiting for the device).
-
-    Graphs captured with it then raise. The first frame's compile failures are raised by
-    `prepare(wait=True)`: this only joins them.
-    """
+    """Waits for the first frame's compiles and releases the build (waiting for the device)."""
     if self.warm is not None:
       self.warm.join()
       self.warm = None

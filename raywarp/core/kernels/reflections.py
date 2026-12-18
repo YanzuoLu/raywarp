@@ -45,102 +45,67 @@ keeps only the share of sky its window shows (dimmer than a shadow ray would lea
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
 import warp as wp
 
-from raywarp._base.types import MAXVAL as MJ_MAXVAL
-from raywarp.core.kernels import ambient
-from raywarp.core.kernels.abi import counters, toggles
+from raywarp.core.kernels import lighting
+from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
-from raywarp.core.kernels.abi.rays import BodyClosest, GeometryFields
-from raywarp.core.kernels.abi.structs import EnvironmentArrays, Params
-from raywarp.core.kernels.abi.tables import emission_radiance, exposure_at
+from raywarp.core.kernels.abi.rays import GeometryFields
+from raywarp.core.kernels.abi.structs import Params
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.post.grading import color
-from raywarp.core.shade.lights import punctual, sources
+from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials import brdf, material
 from raywarp.core.shade.materials.material import Lobes, MaterialTables
-
-if TYPE_CHECKING:
-  from raywarp.core.shade.lights.loop import LightLoop
-  from raywarp.core.shade.materials.evaluate import EvalSurface
+from raywarp.core.trace.rays import seeds
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 # Faded specular albedo luminance below which a traced reflection fades out (to zero at half of
-# it, skipping its ray): glossy reflections of dark or rough-faded surfaces are invisible.
-MIN_WEIGHT: Final = 0.02
+# it, skipping its ray): kept low (0.005) so dielectric puddles (F0 ~ 0.04) fade smoothly into
+# prefiltered IBL/GI without a hard binary cutout cliff while truly invisible rays still skip.
+MIN_WEIGHT: Final = 0.005
+# Golden-ratio uint32 stream mixer for VNDF Cranley-Patterson rotation (avoids int32 overflow).
+_GOLDEN_U32: Final = wp.constant(wp.uint32(0x9E3779B9))
 # The half-vector slope (tan theta_h) out to which the dominant ray stands for a GGX lobe: its
 # sharp core (`core_share`). The NDF holds half its projected mass within slope alpha, so a lobe
-# of alpha 0.05 (perceptual roughness 0.22) is half core, half the blurred environment term: a
-# chrome finish (0.05) stays a 99.8 % mirror, roughness 0.25 steel 39 %, 0.3 gold 24 % (the
-# dominant ray alone showed 0.25-0.3 metals as clear mirrors, read as glass, on tabletop, workcell,
-# warehouse and office interiors). `alpha` includes the specular
-# anti-aliasing widening (`shade/materials/evaluate._specular_aa`), so a small curved mirror far
-# from the camera is partly blurred too (a 25-pixel chrome sphere: 56 % at 256^2, 84 % at 512^2),
-# where one ray per pixel would alias.
-CORE_SLOPE: Final = 0.05
+# of alpha 0.026 (perceptual roughness 0.16) is half core, half the blurred environment term: a
+# chrome mirror (0.05) stays a 99.1 % mirror and wet puddles (0.08-0.10) keep 87-94 %, while honed
+# floors / brushed steel (0.20-0.30) blend smoothly into prefiltered IBL/GI (30 %, 15 %, 8 %)
+# instead of showing razor-sharp mirror cutouts. `alpha` includes specular anti-aliasing widening
+# (`shade/materials/evaluate._specular_aa`), so small curved mirrors far from the camera blur too.
+CORE_SLOPE: Final = 0.026
 # Reflected directions closer to the tangent plane than this are left to the environment term.
 _MIN_NOL: Final = 1.0e-4
 # A hit's sun visibility per unit of its sky fraction seen (`sun_visibility`): the inverse of the
 # least sky fraction a normal above the horizon sees over an open ground, (1 + sin(elevation)) / 2.
 SKY_TO_SUN: Final = 2.0
+# Runtime `Params.rt.glossy` code for 1-spp GGX VNDF spherical-cap sampling (`resolve.GLOSSY_VNDF`).
+GLOSSY_VNDF: Final = 2
+# Display-relative luminance ceiling for 1-spp VNDF indirect reflection firefly soft-clamp.
+VNDF_CLAMP_LUM: Final = 10.0
 
-# The functions a reflection is shaded with (producers:
-# `shade/materials/evaluate.make_eval_surface`, `light_loop.make_light_loop`,
-# `kernels/lighting.make_bsdf_eval`, `kernels/ambient`).
 
-# This module's functions.
-# shade_hit(geo, mats, lit, env, p, worldid, origin, normal, direction, footprint, spread,
-# unoccluded, headlight_dir, seed, stream) -> radiance arriving along a reflection ray.
-type ShadeHit = Callable[
-  [
-    GeometryFields,
-    MaterialTables,
-    Lights,
-    EnvironmentArrays,
-    Params,
-    int,
-    wp.vec3,
-    wp.vec3,
-    wp.vec3,
-    float,
-    float,
-    wp.vec3,
-    wp.vec3,
-    int,
-    int,
-  ],
-  wp.vec3,
-]
-# glossy(geo, mats, lit, env, p, worldid, lobes, outward, origin, normal, view, nov, footprint,
-# spread, unoccluded, headlight_dir, seed, stream) -> (L_ray, w_r) (`make_glossy`).
-type Glossy = Callable[
-  [
-    GeometryFields,
-    MaterialTables,
-    Lights,
-    EnvironmentArrays,
-    Params,
-    int,
-    Lobes,
-    wp.vec3,
-    wp.vec3,
-    wp.vec3,
-    wp.vec3,
-    float,
-    float,
-    float,
-    wp.vec3,
-    wp.vec3,
-    int,
-    int,
-  ],
-  tuple[wp.vec3, float],
-]
+@wp.func(inline=True)
+def soft_clamp_vndf(
+  # In:
+  radiance: wp.vec3,
+  exposure: float,
+) -> wp.vec3:
+  """Hue-preserving C1 luminance soft-clamp (`lum_max = VNDF_CLAMP_LUM` display-relative) for
+  1-spp VNDF indirect reflections: identity below `0.5 * lum_max`, smoothly compresses extreme
+  specular fireflies toward `lum_max` while preserving average energy."""
+  lum = color.luminance(radiance)
+  lum_max = wp.static(VNDF_CLAMP_LUM) / wp.max(exposure, 1.0e-6)
+  knee = 0.5 * lum_max
+  if lum <= knee:
+    return radiance
+  excess = lum - knee
+  clamped = knee + (knee * excess) / (knee + excess)
+  return radiance * (clamped / lum)
 
 
 @wp.func
@@ -154,32 +119,6 @@ def trace_weight(
   if span <= 0.0:
     return wp.where(perceptual_roughness < p.reflection_max_roughness, 1.0, 0.0)
   return wp.clamp((p.reflection_max_roughness - perceptual_roughness) / span, 0.0, 1.0)
-
-
-@specialize
-def make_glossy(
-  f: Features,
-  trace_closest: BodyClosest,
-  eval_surface: EvalSurface,
-  hit_lights: LightLoop,
-):
-  """The traced reflection ray of the split sum's specular term.
-
-  Returns glossy(geo, mats, lit, env, p, worldid, lobes, outward, origin, normal, view, nov,
-  footprint, spread, unoccluded, headlight_dir, seed, stream) -> (L_ray, w_r): the radiance
-  of the traced ray and its share w_r of the environment's specular term (module doc;
-  `surface.make_indirect` mixes them); `unoccluded` is what a ray that leaves the scene sees (the
-  environment and fill, `ambient.make_lobe_ambient`); `origin` is the shading point's
-  secondary-ray origin and `outward` its geometric normal (`Surface.origin` / `outward`). A
-  direction above the shading normal's horizon but under the surface is not traced (w_r 0).
-  `hit_lights` is a light loop
-  (`light_loop.make_light_loop`: geo, lit, worldid, lobes, point, normal, origin, view, nov, seed,
-  stream, sun, head_dir, head), shadowed or not, with the headlight's entry; `footprint` /
-  `spread` are the camera ray cone's width at the point and its angular spread; `seed`,
-  `stream`: the hit's shadow samples.
-  """
-  shade_hit = make_shade_hit(f, trace_closest=trace_closest, eval_surface=eval_surface, hit_lights=hit_lights)
-  return _make_dominant_glossy(shade_hit, anisotropy=f.specular_anisotropy)
 
 
 @wp.func(inline=True)
@@ -223,67 +162,115 @@ def shown_weight(
   return w
 
 
-@specialize
-def _make_dominant_glossy(shade_hit: ShadeHit, *, anisotropy: bool):
-  """glossy(...) of "dominant" (`make_glossy`'s signature): one ray along the lobe's dominant
-  direction (an anisotropic lobe's about its bent normal, as its image-based term:
-  `material.bent_normal`)."""
+@wp.func(inline=True)
+def coat_shown_weight(
+  # In:
+  p: Params,
+  lobes: Lobes,
+  share: float,
+) -> float:
+  """Traced reflection weight of the clearcoat lobe (`shown_weight` using `coat_roughness` and
+  `coat_albedo`; zero when reflections are off or `coat <= 0`)."""
+  if p.rt.glossy == 0 or lobes.coat <= 0.0:
+    return 0.0
+  w = trace_weight(p, lobes.coat_roughness) * share
+  if w <= 0.0:
+    return 0.0
+  contribution = w * lobes.coat_albedo
+  if contribution <= 0.0:
+    return 0.0
+  threshold = p.reflection_min_weight
+  if threshold > 0.0 and contribution < threshold:
+    blend = wp.clamp(2.0 * contribution / threshold - 1.0, 0.0, 1.0)
+    w *= blend * blend * (3.0 - 2.0 * blend)
+  return w
 
-  @wp.func
-  @device_generic
-  def glossy[G: GeometryFields, M: MaterialTables](
-    # Model:
-    geo: G,
-    mats: M,
-    lit: Lights,
-    env: EnvironmentArrays,
-    p: Params,
+
+@wp.func(inline=True)
+def prepare_coat_ray(
+  # In:
+  p: Params,
+  lobes: Lobes,
+  outward: wp.vec3,
+  coat_normal: wp.vec3,
+  view: wp.vec3,
+  spread: float,
+) -> tuple[float, wp.vec3, float]:
+  """(weight, ray direction, widened cone spread) for a clearcoat reflection ray (0: skip)."""
+  alpha = lobes.coat_alpha
+  w = coat_shown_weight(p, lobes, core_share(alpha))
+  if w <= 0.0:
+    return 0.0, wp.vec3(0.0), spread
+  d = brdf.dominant_direction(view, coat_normal, alpha)
+  if wp.dot(d, coat_normal) <= wp.static(_MIN_NOL) or wp.dot(d, outward) <= 0.0:
+    return 0.0, wp.vec3(0.0), spread
+  return w, d, spread + 2.0 * alpha
+
+
+@specialize
+def make_prepare_dominant_ray(*, anisotropy: bool, bound: int):
+  """prepare_dominant_ray(p, lobes, outward, normal, view, spread, seed, stream) -> (weight,
+  direction, widened cone spread) for a base glossy reflection ray (dominant or 1-spp VNDF;
+  weight 0: skip)."""
+  gate = toggles.bound_on(bound)
+  field = toggles.bound_on(bound, high=True)
+
+  @wp.func(inline=True)
+  def prepare_dominant_ray(
     # In:
-    worldid: int,
+    p: Params,
     lobes: Lobes,
     outward: wp.vec3,
-    origin: wp.vec3,
     normal: wp.vec3,
     view: wp.vec3,
-    _nov: float,
-    footprint: float,
     spread: float,
-    unoccluded: wp.vec3,
-    headlight_dir: wp.vec3,
     seed: int,
     stream: int,
-  ) -> tuple[wp.vec3, float]:
-    """(radiance of the dominant-direction ray, its weight)."""
-    w = shown_weight(p, lobes, core_share(lobes.alpha))
-    if w <= 0.0:
-      return wp.vec3(0.0), 0.0
+  ) -> tuple[float, wp.vec3, float]:
+    """(weight, ray direction, widened cone spread) for a base glossy reflection ray."""
     alpha = lobes.alpha
-    if wp.static(anisotropy):
-      d = brdf.dominant_direction(view, material.bent_normal(lobes, normal, view), alpha)
+    vndf = p.rt.glossy == wp.static(GLOSSY_VNDF)
+    share = wp.where(vndf, 1.0, core_share(alpha))
+    w = shown_weight(p, lobes, share)
+    if w <= 0.0:
+      return 0.0, wp.vec3(0.0), spread
+    d = wp.vec3(0.0)
+    cone_spread = spread + 2.0 * alpha
+    if vndf:
+      ax = alpha
+      ay = alpha
+      t = wp.vec3(0.0)
+      b = wp.vec3(0.0)
+      aniso_active = False
+      if wp.static(anisotropy):
+        aniso_active = (
+          gate(lobes.bits, wp.static(toggles.CLASS_LAYERS))
+          and field(lobes.bits2, wp.static(toggles.LAYER_ANISOTROPY))
+          and lobes.anisotropy > 0.0
+        )
+      if aniso_active:
+        t = lobes.tangent
+        b = lobes.bitangent
+        ax = lobes.alpha_t
+        ay = lobes.alpha_b
+      else:
+        t, b = brdf.orthonormal_basis(normal)
+      frame_idx = seeds.stream_frame(stream)
+      pixel_hash = wp.uint32(seed) ^ (wp.uint32(stream & wp.static(seeds.SUB_MASK)) * _GOLDEN_U32)
+      u = brdf.r2_sample_2d(pixel_hash, frame_idx)
+      d = brdf.sample_ggx_vndf_world(view, normal, t, b, ax, ay, u[0], u[1])
+      cone_spread = spread + 0.5 * alpha
     else:
-      d = brdf.dominant_direction(view, normal, alpha)
+      spec_normal = normal
+      if wp.static(anisotropy):
+        if gate(lobes.bits, wp.static(toggles.CLASS_LAYERS)) and field(lobes.bits2, wp.static(toggles.LAYER_ANISOTROPY)):
+          spec_normal = material.bent_normal(lobes, normal, view)
+      d = brdf.dominant_direction(view, spec_normal, alpha)
     if wp.dot(d, normal) <= wp.static(_MIN_NOL) or wp.dot(d, outward) <= 0.0:
-      return wp.vec3(0.0), 0.0
-    traced = shade_hit(
-      geo,
-      mats,
-      lit,
-      env,
-      p,
-      worldid,
-      origin,
-      normal,
-      d,
-      footprint,
-      spread + 2.0 * alpha,
-      unoccluded,
-      headlight_dir,
-      seed,
-      stream,
-    )
-    return traced, w
+      return 0.0, wp.vec3(0.0), spread
+    return w, d, cone_spread
 
-  return glossy
+  return prepare_dominant_ray
 
 
 @wp.func(inline=True)
@@ -315,105 +302,73 @@ def panel_light[M: MaterialTables](
   return False
 
 
+@wp.func(inline=True)
+def _blend_translucent_hit(
+  # In:
+  radiance: wp.vec3,
+  unoccluded: wp.vec3,
+  probe_irrad: wp.vec3,
+  sky_seen: float,
+  lobes: Lobes,
+  surface_alpha: float,
+  surface_base: wp.vec3,
+  specular_only: bool,
+  transmissive: bool,
+) -> wp.vec3:
+  """Blends a translucent reflection hit with the background behind it without leaking outdoor
+  skybox indoors: weights sky by the hit's GI sky visibility and indoor background by GI probe
+  irradiance."""
+  opacity = wp.clamp(surface_alpha, 0.0, 1.0)
+  if opacity >= 1.0:
+    return radiance
+  behind = unoccluded * sky_seen + probe_irrad * (1.0 - sky_seen)
+  if transmissive and specular_only:
+    reflected = wp.clamp((lobes.spec_albedo[0] + lobes.spec_albedo[1] + lobes.spec_albedo[2]) * wp.static(1.0 / 3.0), 0.0, 1.0)
+    tint = wp.vec3(
+      wp.clamp(surface_base[0], 0.0, 1.0),
+      wp.clamp(surface_base[1], 0.0, 1.0),
+      wp.clamp(surface_base[2], 0.0, 1.0),
+    )
+    return radiance + wp.cw_mul(behind, tint) * ((1.0 - opacity) * (1.0 - reflected))
+  return radiance * opacity + behind * (1.0 - opacity)
+
+
 @specialize
-def make_shade_hit(f: Features, *, trace_closest: BodyClosest, eval_surface: EvalSurface, hit_lights: LightLoop):
-  """shade_hit(geo, mats, lit, env, p, worldid, origin, normal, direction, footprint, spread,
-  unoccluded, headlight_dir, seed, stream) -> radiance arriving along a reflection ray from
-  the shading point at `origin` of shading normal `normal`.
-
-  The hit is shaded cheaply (module doc): `hit_lights` (with the headlight's entry), the camera
-  hits' ambient terms (`ambient.make_hit_ambient`) and emission; a miss returns `unoccluded`.
-  """
-  hit_ambient = ambient.make_hit_ambient(f)
-  headlight = f.headlight
-  on = toggles.on(f)
-  transparency = f.transparency
-  setting = toggles.setting_on(f)  # translucent layers: a tier build reads them at run time
+def _make_panel_emissive(f: Features):
+  """panel_emissive(geo, mats, lit, worldid, instance_id, origin, normal, emissive) -> emissive
+  zeroed when `instance_id` is an active panel light already integrated by the camera ray's LTC
+  term."""
   light_panels = f.light_panels
-  relative_emission = material.make_relative_emission(f)
+  on = toggles.on(f)
   area = toggles.bound_on(f.bound)
-  # Whether the camera rays' light loop shaded a panel's light exactly at the shading point (its
-  # LTC term then integrates the panel: the reflection skips the emission); a light the cap left
-  # to the diffuse remainder has no specular term there, so its panel shows in the mirror.
-  exact_light = sources.make_exact_test(
-    nlight=f.nlight,
-    culling=f.culling,
-    cap=f.light_cap,
-    has_spot=f.has_spot,
-    ies=f.ies,
-    bound=f.bound,
-    counts=sources.counts_of(f, sources.CAMERA_CAP),
-  )
-  counting = f.counters
-  shading_lobes = material.lobes_of(f)
+  exact_light = lighting.make_exact_test(f)
 
-  @wp.func
+  @wp.func(inline=True)
   @device_generic
-  def shade_hit[G: GeometryFields, M: MaterialTables](
+  def panel_emissive[G: GeometryFields, M: MaterialTables](
     # Model:
     geo: G,
     mats: M,
     lit: Lights,
-    env: EnvironmentArrays,
-    p: Params,
     # In:
     worldid: int,
+    instance_id: int,
     origin: wp.vec3,
     normal: wp.vec3,
-    direction: wp.vec3,
-    footprint: float,
-    spread: float,
-    unoccluded: wp.vec3,
-    headlight_dir: wp.vec3,
-    seed: int,
-    stream: int,
+    emissive: wp.vec3,
   ) -> wp.vec3:
-    """Radiance arriving at `origin` from `direction` (cheap shading of the hit)."""
-    if wp.static(counting):
-      counters.add(geo, worldid, wp.static(counters.REFLECTION), 1)
-    hit = trace_closest(geo, worldid, origin, direction, float(MJ_MAXVAL))
-    if hit.instance_id == -1:
-      return unoccluded
-    q = origin + direction * hit.dist
-    cone = footprint + spread * hit.dist
-    surface, n = eval_surface(geo, mats, worldid, hit, q, direction, cone)
-    view = -direction
-    nov = wp.max(wp.dot(n, view), 1.0e-4)
-    lobes = shading_lobes(env.dfg_lut, surface, nov)
-    ambient_radiance, sky_seen = hit_ambient(env, worldid, lobes, surface, q, n, view, nov, spread)
-    sun = sun_visibility(sky_seen)
-    exposure = exposure_at(env.exposure, worldid)
-    head = wp.vec3(0.0)  # the headlight: the light loop's last entry (zero: off)
-    if wp.static(headlight):
-      if on(geo.rt.flags, wp.static(toggles.HEADLIGHT)):
-        head = p.headlight_color * (p.headlight_intensity / exposure)
-    radiance = hit_lights(geo, lit, worldid, lobes, q, n, surface.origin, view, nov, seed, stream, sun, headlight_dir, head)
-    radiance += ambient_radiance
-    emissive = surface.emissive
+    """Zeroes `emissive` if `instance_id` is an active area panel light exact at `origin`."""
     if wp.static(light_panels):
-      # A panel that is also an area light: the shading point's LTC term already integrates its
-      # emission over the specular lobe; seeing it again here would count it twice. Not when the
-      # shading point is behind the panel light (it emits along `dir`: a double-sided panel's back,
-      # USD stages being double-sided by default, glows but lights nothing there), nor when the
-      # light cap left the light out of the exact set (`exact_light`).
-      # Only an emitting hit is looked at (nested tests, not `and`: Warp evaluates both operands):
-      # a reflection ray that meets no emitter reads nothing more.
-      if area(lit.bits, wp.static(toggles.CLASS_AREA)):  # the area class bit (Features.bound)
-        if emissive[0] + emissive[1] + emissive[2] > 0.0 and hit.instance_id >= 0:
+      if area(lit.bits, wp.static(toggles.CLASS_AREA)):
+        if emissive[0] + emissive[1] + emissive[2] > 0.0 and instance_id >= 0:
           if on(geo.rt.flags, wp.static(toggles.LIGHT_PANELS)):
-            li = mats.instance_emitter_light[hit.instance_id]
+            li = mats.instance_emitter_light[instance_id]
             if li >= 0:
               panel = punctual.fetch(lit, worldid, li)
               if panel.active and wp.dot(origin - panel.pos, panel.dir) > 0.0:
                 if exact_light(geo, lit, worldid, li, origin, normal):
-                  emissive = wp.vec3(0.0)
-    relative = relative_emission(p.relative_emission, surface)
-    radiance += emission_radiance(emissive, exposure, relative)
-    if wp.static(transparency):
-      # A translucent hit blends what is behind it, unshaded: the environment, by its opacity.
-      if setting(geo.rt.flags, geo.bits2, wp.static(toggles.TRANSPARENCY)):
-        opacity = wp.clamp(surface.alpha, 0.0, 1.0)
-        radiance = radiance * opacity + unoccluded * (1.0 - opacity)
-    return radiance
+                  return wp.vec3(0.0)
+    return emissive
 
-  return shade_hit
+  return panel_emissive
+

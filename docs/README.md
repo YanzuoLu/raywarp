@@ -14,9 +14,11 @@ Pick your simulator or format:
 | --- | --- | --- |
 | **Newton + USD** | a USD stage loaded into Newton, every world rendered with its materials and lights | [quickstart](quickstart.md#quick-start), [stage materials](quickstart.md#newton-with-the-stages-own-materials-and-lights) |
 | Newton drop-ins | `SensorCamera` and a headless viewer with Newton's own API, PBR shaded | [SensorCamera](quickstart.md#newtons-camera-sensor-sensorcamera), [examples/newton_sensor.py](../examples/newton_sensor.py) |
-| MuJoCo Warp | an MJCF model and its batched `mjw.Data`, or a drop-in for its renderer | [quickstart](quickstart.md#mujoco-warp), [examples/mujoco_render.py](../examples/mujoco_render.py) |
-| Isaac Lab | a camera renderer next to Isaac's Newton Warp and RTX renderers | [quickstart](quickstart.md#isaac-lab) |
-| mjlab | an RGB backend of mjlab's camera sensors | [quickstart](quickstart.md#mjlab) |
+| MuJoCo Warp & `from_usd` | an MJCF model + `mjw.Data`, drop-in `render_context`, or OpenUSD visuals on MuJoCo physics | [quickstart](quickstart.md#mujoco-warp), [from_usd](quickstart.md#openusd-visual-fidelity-on-mujoco-warp-mujocofrom_usd) |
+| CPU MuJoCo, `robosuite`, `dm_control` | `CpuMujocoRenderer`, `patch_robosuite`, `patch_dm_control` (RoboCasa365, LIBERO-Plus, VLA-Arena, VLABench, RoboEval, MolmoSpaces, SIMPLE) | [quickstart](quickstart.md#cpu-mujoco-robosuite--dm_control-cpumujocorenderer), [robotics](robotics.md#cpu-mujoco-robosuite--dm_control-raywarpintegrationsmujococpu) |
+| Isaac Lab & NVIDIA RoboLab | `RaywarpRendererCfg`, `robolab.patch_env_cfg`, `robolab.with_raywarp` | [quickstart](quickstart.md#isaac-lab--nvidia-robolab), [robotics](robotics.md#nvidia-robolab-raywarpintegrationsrobolab) |
+| mjlab | `RaywarpCameraSensorCfg` (with `raywarp_usd_stage`) or 5-line stock-`mjlab` wrapper | [quickstart](quickstart.md#mjlab) |
+| AirSim & OpenFlyV2 | `RaywarpAirSimClient` (NED multi-vehicle + LiDAR) and `RaywarpOpenFlyBridge` (FLU trajectories + LiDAR) | [AirSim](robotics.md#airsim-raywarpintegrationsairsim), [OpenFlyV2](robotics.md#openflyv2-raywarpintegrationsopenfly) |
 | USD / glTF files | a static stage or asset, rendered as authored | [quickstart](quickstart.md#usd-and-gltf-without-a-simulator), [examples/usd_scene.py](../examples/usd_scene.py) |
 
 See it first: the [Demo gallery](gallery.md) shows looping clips of runnable demos.
@@ -47,14 +49,14 @@ See it first: the [Demo gallery](gallery.md) shows looping clips of runnable dem
 | [Settings](settings.md) | every setting, the recipes and what each group costs |
 | [Outputs](robotics.md#outputs-what-you-can-request-and-what-it-costs) | every output: layout, dtype, meaning, cost |
 | [Cameras](scenes.md#cameras) | projections, lenses, mounts, intrinsics |
-| [Performance and kernels](performance.md) | batching, the max-speed checklist, prebuilt kernels, the first frame, multi-GPU |
-| [Install](install.md) | extras, supported GPUs and drivers, the CPU, offline machines |
-| [Command line](cli.md) | `raywarp`: view, record, convert, prepare, kernels, cache, info |
-| [Benchmark](benchmark.md) | `python -m benchmarks.run`: ms per frame, images/s, first frame |
+| [Performance and kernels](performance.md) | batching, max-speed checklist, split-PTX pure-Python Warp JIT, `raywarp warmup`, caches, multi-GPU |
+| [Install](install.md) | extras, supported GPUs and drivers, `raywarp warmup`, CPU, offline setups |
+| [Command line](cli.md) | `raywarp`: info, warmup, view, record, convert, prepare, cache |
+| [Benchmark](benchmark.md) | `python -m benchmarks.run`: ms per frame, images/s, first frame; the comparison with MuJoCo Warp, Newton, Madrona and ManiSkill |
 | [Troubleshooting](faq.md) | dark images, missing textures, slow first frames, changes that did not take effect |
 | [About](about.md) | citation, licence, acknowledgements, asset credits |
 
-Contributors: the [developer guide](DEVELOPMENT.md), the [changelog](../CHANGELOG.md) and the
+Contributors: the [developer guide](DEVELOPMENT.md), the [deferred work & restart blueprint](future_work_deferred.md), the [changelog](../CHANGELOG.md) and the
 [shot list](assets/SHOTS.md) of every image on these pages.
 
 ## See also

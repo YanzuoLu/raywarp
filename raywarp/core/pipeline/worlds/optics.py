@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Final, Literal, final
 import numpy as np
 import warp as wp
 
-from raywarp._base.types import CLOSED_PANE, OPTICS_ROWS, TWO_SIDED, ShapeType
+from raywarp._base.types import CLOSED_PANE, NO_SHADOW, OPTICS_ROWS, TWO_SIDED, ColorRule, ShapeType
 from raywarp.core.kernels.abi.rays import world_entry
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.platform.launches import CachedLaunch
@@ -39,28 +39,35 @@ wp.set_module_options({"enable_backward": False})
 TRANSLUCENT_MODES: Final = {"off": 0, "transmittance": 1, "clear": 2}
 
 
-def switched(scene: GpuScene, declared: Set[str]) -> OpticsInputs | None:
+def switched(scene: GpuScene, declared: Set[str], *, alpha: bool = False) -> OpticsInputs | None:
   """The optics inputs a renderer declaring `declared` per world recomposes per world: the scene's
   (`GpuScene.optics_inputs`: a solid, volume or see-through material or color) where it declares
-  `instance.material` (any material on any instance), or `material.specular_ior` alone with an
-  instance of a solid or transmissive material (`OpticsInputs.ior_dependent`), else None (one-row
-  tables, `Features.world_optics` off)."""
+  `instance.material` (any material on any instance), `alpha=True` with a per-world color table,
+  or `material.specular_ior` alone with an instance of a solid or transmissive material
+  (`OpticsInputs.ior_dependent`), else None (one-row tables, `Features.world_optics` off)."""
   inputs = scene.optics_inputs
-  if inputs is None or "instance.material" in declared:
+  if inputs is None:
+    return None
+  if alpha and bool(declared & {"instance.color", "material.base_color"}):
+    return inputs
+  if not inputs.switchable:
+    return None
+  if "instance.material" in declared:
     return inputs
   return inputs if "material.specular_ior" in declared and inputs.ior_dependent else None
 
 
-def switched_instances(scene: GpuScene, declared: Set[str]) -> Mask[int] | None:
+def switched_instances(scene: GpuScene, declared: Set[str], *, alpha: bool = False) -> Mask[int] | None:
   """(ninstance,) the instances whose OptiX flags (culling, any-hit) can differ between worlds,
-  per world in the layout (`sharing.decide`): every instance under `instance.material`, those of a
-  solid material under `material.specular_ior` alone (`OpticsInputs.solid`); None when `switched`
-  is off. The others keep the authored flags in the shared scenery (their tables are still read
-  per world)."""
-  inputs = switched(scene, declared)
+  per world in the layout (`sharing.decide`): every instance under `instance.material` or
+  per-world alpha variation, those of a solid material under `material.specular_ior` alone
+  (`OpticsInputs.solid`); None when `switched` is off."""
+  inputs = switched(scene, declared, alpha=alpha)
   if inputs is None:
     return None
-  return np.ones(scene.ninstance, bool) if "instance.material" in declared else inputs.solid
+  if "instance.material" in declared or (alpha and bool(declared & {"instance.color", "material.base_color"})):
+    return np.ones(scene.ninstance, bool)
+  return inputs.solid
 
 
 @wp.func
@@ -87,12 +94,15 @@ def compose_optics(
   doubled: wp.array1d[wp.int32],
   closed: wp.array1d[wp.int32],
   chord: wp.array1d[float],
+  no_shadow: wp.array1d[wp.int32],
   # Data in:
   instance_material: wp.array2d[int],
   instance_color: wp.array2d[wp.vec4],
   material_base_color: wp.array2d[wp.vec4],
   specular_ior: wp.array2d[float],
   # In:
+  color_rule: int,
+  alpha_dr: int,
   mode: int,
   # Out:
   shadow_out: wp.array1d[wp.vec3],
@@ -103,34 +113,49 @@ def compose_optics(
   material's medium row (the world's refraction index where solid), the shadow transmittance (the
   faces of a closed volume absorb over half its chord; the material's own from the world's base
   color (`optics.see_through`), or the tinted instance color's), `shadows.translucent` applied
-  (`mode`), and the TWO_SIDED / CLOSED_PANE bits."""
+  (`mode`), and the TWO_SIDED / CLOSED_PANE bits, with NO_SHADOW where `no_shadow` (USD
+  `primvars:doNotCastShadows`)."""
   w, i = wp.tid()
-  m = instance_material[wp.min(w, instance_material.shape[0] - 1), i]
-  color = instance_color[wp.min(w, instance_color.shape[0] - 1), i]
+  m = instance_material[w % instance_material.shape[0], i]
+  color = instance_color[w % instance_color.shape[0], i]
   has = m >= 0 and m < medium.shape[0]
+  is_mujoco = color_rule == wp.static(int(ColorRule.MUJOCO))
+  defer_mat = (
+    (color[0] == 0.5 and color[1] == 0.5 and color[2] == 0.5 and color[3] == 1.0)
+    if is_mujoco
+    else (color == wp.vec4(1.0))
+  )
   row = wp.vec4(0.0)
   own = wp.vec3(0.0)
   tint = color
   absorbing = False
   passed = float(1.0)
+  has_see = False
   if has:
     row = medium[m]
-    ior = specular_ior[wp.min(w, specular_ior.shape[0] - 1), m]
-    base = material_base_color[wp.min(w, material_base_color.shape[0] - 1), m]
+    ior = specular_ior[w % specular_ior.shape[0], m]
+    safe_ior = wp.where(wp.isfinite(ior) and ior > 0.0, ior, float(1.0))
+    base = material_base_color[w % material_base_color.shape[0], m]
     if row[3] > 0.0:
-      row[3] = ior
+      row[3] = safe_ior
     if transmissive[m] != 0:
-      passed = 1.0 - fresnel_average(ior)
+      passed = 1.0 - fresnel_average(safe_ior)
+    if is_mujoco:
+      tint = base if defer_mat else color
+    else:
+      tint = wp.cw_mul(tint, base)
     if see_alpha[m] >= 0.0:
-      part = wp.clamp(1.0 - base[3] * see_alpha[m], 0.0, 1.0)
-      own = wp.vec3(wp.clamp(base[0], 0.0, 1.0), wp.clamp(base[1], 0.0, 1.0), wp.clamp(base[2], 0.0, 1.0)) * part * passed
-    tint = wp.cw_mul(tint, base)
+      has_see = True
+      part = wp.clamp(1.0 - tint[3] * see_alpha[m], 0.0, 1.0)
+      own = wp.vec3(wp.clamp(tint[0], 0.0, 1.0), wp.clamp(tint[1], 0.0, 1.0), wp.clamp(tint[2], 0.0, 1.0)) * part * passed
     absorbing = volume[m] != 0 and closed[i] != 0
   half = wp.where(absorbing, 0.5 * chord[i], 0.0)
   face = wp.vec3(wp.exp(-row[0] * half), wp.exp(-row[1] * half), wp.exp(-row[2] * half))
-  white = color == wp.vec4(1.0)
   t = own
-  if not (has and white):
+  use_own = has and (defer_mat or (has_see and color[3] == 1.0 and not is_mujoco))
+  if alpha_dr != 0 and not has_see:
+    use_own = False
+  if not use_own:
     rgb = wp.vec3(wp.clamp(tint[0], 0.0, 1.0), wp.clamp(tint[1], 0.0, 1.0), wp.clamp(tint[2], 0.0, 1.0))
     t = rgb * wp.clamp(1.0 - tint[3], 0.0, 1.0)
   t = wp.cw_mul(face, t)
@@ -147,6 +172,8 @@ def compose_optics(
   shadow_out[e] = shadow_mode(t, mode)
   for k in range(wp.static(OPTICS_ROWS)):
     optics_out[e, k] = row
+  if no_shadow[i] != 0:
+    bits = bits | wp.static(NO_SHADOW)
   twosided_out[e] = bits
 
 
@@ -203,10 +230,23 @@ class WorldOptics:
   """A renderer's per-world instance optics (module doc): the composing inputs on the device and
   the (nworld, ninstance) tables they write."""
 
-  def __init__(self, inputs: OpticsInputs, nworld: int, ninstance: int, device: wp.Device) -> None:
-    """The tables of `nworld` worlds of `ninstance` instances, composed from `inputs` by `write`."""
+  def __init__(
+    self,
+    inputs: OpticsInputs,
+    no_shadow: np.ndarray[[int], np.dtype[np.bool_]],
+    nworld: int,
+    ninstance: int,
+    device: wp.Device,
+    *,
+    color_rule: int = int(ColorRule.TINT),
+    alpha: bool = False,
+  ) -> None:
+    """The tables of `nworld` worlds of `ninstance` instances, composed from `inputs` by `write`
+    (`no_shadow`: the instances that cast no shadow, `gpu_scene.shadow_free`)."""
     n = max(ninstance, 1)
     self.device = device
+    self.color_rule = int(color_rule)
+    self.alpha = int(alpha)
 
     def floats(values: np.ndarray, dtype: type) -> wp.array:
       """`values` (at least one row) as a device array of `dtype`."""
@@ -221,6 +261,7 @@ class WorldOptics:
       _ints(inputs.doubled, device),
       _ints(inputs.closed, device),
       floats(inputs.chord, float),
+      _ints(no_shadow, device),
     ]
     # An empty material table: no instance has a material (the inputs above are placeholders).
     self.nmaterial = len(inputs.medium)
@@ -240,7 +281,7 @@ class WorldOptics:
     self._launch.launch(
       compose_optics,
       (self.nworld, tables.material.shape[1]),
-      inputs=[*self.inputs, *data, TRANSLUCENT_MODES[translucent]],
+      inputs=[*self.inputs, *data, self.color_rule, self.alpha, TRANSLUCENT_MODES[translucent]],
       outputs=[self.shadow, self.optics, self.twosided],
       device=self.device,
     )

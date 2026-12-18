@@ -1,13 +1,66 @@
-"""`SceneOptions`: the options every adapter's scene shares (`rw.SceneOptions`)."""
+"""`SceneOptions` and `MeshLod`: the options every adapter's scene shares (`rw.SceneOptions`)."""
 
 from __future__ import annotations
 
 import dataclasses
+import math
 from typing import Final, final
 
 import numpy as np
 
 from raywarp.core.pipeline.textures.formats import DEFAULT_STORAGE, TextureStorage
+
+
+@final
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class MeshLod:
+  """Optional load-time mesh simplification and spatial cache reordering (`SceneOptions.mesh_lod`).
+
+  Attributes:
+    ratio: target fraction of triangles to keep in `(0, 1]` (1.0 disables decimation and applies
+      only spatial/vertex-cache reordering when `reorder=True`).
+    max_error: optional upper bound on vertex displacement relative to each mesh's bounding-box
+      diagonal (None: no cap beyond `ratio`).
+    min_triangles: meshes with fewer triangles than this threshold skip decimation (still reordered
+      when `reorder=True`).
+    preserve_border: preserve open boundaries and UV/normal seam edges during decimation.
+    reorder: spatially reorder triangles (30-bit Morton centroid Z-order) and vertices (first-use
+      order) for BVH and L2 cache locality.
+  """
+
+  ratio: float = 1.0
+  max_error: float | None = None
+  min_triangles: int = 256
+  preserve_border: bool = True
+  reorder: bool = True
+
+  def __post_init__(self) -> None:
+    """Validates every field (TypeError / ValueError naming the field)."""
+    if isinstance(self.ratio, bool) or not isinstance(self.ratio, (int, float, np.integer, np.floating)):
+      raise TypeError(f"MeshLod.ratio must be a float in (0, 1], got {self.ratio!r}")
+    ratio = float(self.ratio)
+    if not (math.isfinite(ratio) and 0.0 < ratio <= 1.0):
+      raise ValueError(f"MeshLod.ratio must be finite in (0, 1], got {ratio}")
+    object.__setattr__(self, "ratio", ratio)
+    if self.max_error is not None:
+      if isinstance(self.max_error, bool) or not isinstance(self.max_error, (int, float, np.integer, np.floating)):
+        raise TypeError(f"MeshLod.max_error must be a positive float or None, got {self.max_error!r}")
+      err = float(self.max_error)
+      if not (math.isfinite(err) and err > 0.0):
+        raise ValueError(f"MeshLod.max_error must be finite and > 0, got {err}")
+      object.__setattr__(self, "max_error", err)
+    if isinstance(self.min_triangles, bool) or not isinstance(self.min_triangles, (int, np.integer)):
+      raise TypeError(f"MeshLod.min_triangles must be an int >= 4, got {self.min_triangles!r}")
+    min_tris = int(self.min_triangles) if isinstance(self.min_triangles, np.integer) else self.min_triangles
+    if min_tris < 4:
+      raise ValueError(f"MeshLod.min_triangles must be >= 4, got {min_tris}")
+    object.__setattr__(self, "min_triangles", min_tris)
+    for name in ("preserve_border", "reorder"):
+      val = getattr(self, name)
+      if isinstance(val, np.bool_):
+        object.__setattr__(self, name, bool(val))
+      elif not isinstance(val, bool):
+        raise TypeError(f"MeshLod.{name} must be a bool, got {val!r}")
 
 
 @final
@@ -39,22 +92,28 @@ class SceneOptions:
       sun is no light of the light tables. False keeps the sun in the map (lit by the SH /
       prefiltered map and the GI, shadowed only by their occlusion), the upload-time switch (a
       run-time one would keep a second copy of every map, its prefiltered stack and SH).
+    env_lobes: number of dominant HDRI sun/light lobes extracted per environment map in `[1, 4]`.
+    mesh_lod: optional load-time mesh simplification & spatial cache reordering (`MeshLod`).
 
   Raises:
-    TypeError: for `textures` that is not a TextureStorage, an `emissive_lights` that is not
-      None / True / False (0 would fit the panels: only False skips them) or a non-bool `env_sun`.
+    TypeError: for invalid option types.
   """
 
   textures: TextureStorage = DEFAULT_STORAGE
   emissive_lights: bool | None = None
   env_sun: bool = True
+  env_lobes: int = 1
+  fold_constant_textures: bool = True
+  merge_static_meshes: bool = False
+  morton_reorder: bool = True
+  mesh_lod: MeshLod | None = None
 
   def __post_init__(self) -> None:
     """Checks the field types; stores a NumPy bool as the Python bool (`fit_emissive` compares
     with `is`)."""
     if not isinstance(self.textures, TextureStorage):
       raise TypeError(f"SceneOptions.textures must be a TextureStorage, got {type(self.textures).__name__}")
-    for name in ("emissive_lights", "env_sun"):
+    for name in ("emissive_lights", "env_sun", "fold_constant_textures", "merge_static_meshes", "morton_reorder"):
       value = getattr(self, name)
       if isinstance(value, np.bool_):
         object.__setattr__(self, name, bool(value))
@@ -62,6 +121,14 @@ class SceneOptions:
         raise TypeError(
           f"SceneOptions.{name} must be True or False{' or None' if name == 'emissive_lights' else ''}, got {value!r}"
         )
+    if isinstance(self.env_lobes, bool) or not isinstance(self.env_lobes, (int, np.integer)):
+      raise TypeError(f"SceneOptions.env_lobes must be an int in [1, 4], got {self.env_lobes!r}")
+    lobes = int(self.env_lobes) if isinstance(self.env_lobes, np.integer) else self.env_lobes
+    if not 1 <= lobes <= 4:
+      raise ValueError(f"SceneOptions.env_lobes must be in [1, 4], got {lobes}")
+    object.__setattr__(self, "env_lobes", lobes)
+    if self.mesh_lod is not None and not isinstance(self.mesh_lod, MeshLod):
+      raise TypeError(f"SceneOptions.mesh_lod must be a MeshLod or None, got {type(self.mesh_lod).__name__}")
 
   @property
   def fit_emissive(self) -> bool:

@@ -95,10 +95,11 @@ class SceneBvh:
     self.bvh: wp.Bvh | None = None
     self.bvh_id = wp.uint64(0)
     self._world_nodes: PackedNodes | None = None  # the world BVH's packed children, repacked per refit
-    total = nworld * (self.ninstance + self.nflexprim)
+    group_size = self.ninstance + self.nflexprim
+    total = nworld * group_size
     self.lower = wp.zeros(total, dtype=wp.vec3, device=device)
     self.upper = wp.zeros(total, dtype=wp.vec3, device=device)
-    self.group = wp.zeros(total, dtype=int, device=device)
+    self.group = wp.array(np.repeat(np.arange(nworld, dtype=np.int32), group_size), dtype=int, device=device)
     if total:
       self._build_world()
     # Shared instances: one static BVH, built on the first refit.
@@ -162,6 +163,7 @@ class SceneBvh:
     geo.enabled_instance_ids = self.enabled_ids
     geo.flex_bvh_id = self.deformables.ids
     geo.flex_part = self.deformables.parts
+    geo.flex_normal = self.deformables.normals
     geo.flex_nodes = self.deformables.nodes.addresses
     geo.flex_group_root = self.deformables.group_root
     geo.shared_bvh_id = self.shared_bvh_id
@@ -249,60 +251,87 @@ class SceneBvh:
           self.ninstance,
           group_size,
         ],
-        outputs=[self.lower, self.upper, self.group],
+        outputs=[self.lower, self.upper],
         device=self.scene.device,
       )
 
   def refit(self, frame: Frame, rebuild_every: int) -> None:
     """Refits the world BVH to the frame's poses, or rebuilds it from them on every
     `rebuild_every`-th call (0: never); the first call builds the shared BVH. Hidden instances
-    are points in either (`_hide`)."""
+    are points in either (`_refit_bounds`)."""
     if self.nshared and self.shared_bvh is None:
       self._build_shared(frame)
     if self.bvh is None or self._world_nodes is None:
       return
-    self._bounds(frame.instance_mesh, frame.instance_size, frame.instance_pos, frame.instance_rot, frame.flex_vert)
-    self._hide(frame)
+    self._refit_bounds(frame)
     if rebuild_every > 0 and self._rebuild is not None:
-      self._rebuild.rebuild(self._cadence.tick(rebuild_every), self.lower, self.upper, self.group_root)
+      due = self._cadence.tick(rebuild_every)
+      if self.nworld > 1 and rebuild_every > 1 and self._rebuild.can_stagger(rebuild_every):
+        self._rebuild.rebuild_staggered(self._cadence.frames, rebuild_every, self.lower, self.upper, self.group_root)
+      else:
+        self._rebuild.rebuild(due, self.lower, self.upper, self.group_root)
     self.bvh.refit()  # the bounds of the current topology (a rebuilt one's first)
     self._world_nodes.refresh()  # the packed children follow the refit or rebuilt tree
     self.deformables.refit(frame.flex_vert)
 
-  def _hide(self, frame: Frame) -> None:
-    """Shrinks the boxes of the instances hidden in their world (alpha 0, per-world visibility,
-    not drawn: `reach.drawn` at the world's `reach.reference`) to points: traversals skip them
-    unread. The shared tree, built once for every world, keeps its boxes (its instances are hidden
-    per world: the traversal tests them)."""
-    if not self.ninstance:
-      return
+  def _refit_bounds(self, frame: Frame) -> None:
+    """Updates world-BVH primitive bounds for `frame`, fusing instance box computation with hiding
+    (alpha 0, per-world visibility, not drawn: `reach.drawn` at the world's `reach.reference`).
+    The shared tree, built once for every world, keeps its boxes."""
     device = self.scene.device
-    wp.launch(
-      bounds.world_references,
-      dim=self.nworld,
-      inputs=[frame.instance_size, frame.instance_pos, frame.instance_rot, self.enabled_ids, self.enabled_cols],
-      outputs=[self._reference],
-      device=device,
-    )
-    wp.launch(
-      bounds.hide_bounds,
-      dim=(self.nworld, self.ninstance),
-      inputs=[
-        int(self.scene.color_rule),
-        frame.instance_material,
-        frame.instance_color,
-        frame.material_base_color,
-        self._visible_slot,
-        frame.instance_size,
-        frame.instance_visible,
-        frame.instance_pos,
-        frame.instance_rot,
-        int(self.layout.nvisible > 0),
-        self.ninstance + self.nflexprim,
-        self.enabled_ids,
-        self.enabled_cols,
-        self._reference,
-      ],
-      outputs=[self.lower, self.upper],
-      device=device,
-    )
+    group_size = self.ninstance + self.nflexprim
+    if self.ninstance:
+      wp.launch_tiled(
+        lbvh.world_references,
+        dim=(self.nworld,),
+        inputs=[frame.instance_size, frame.instance_pos, frame.instance_rot, self.enabled_ids, self.enabled_cols],
+        outputs=[self._reference],
+        block_dim=lbvh.REDUCE_BLOCK,
+        device=device,
+      )
+      wp.launch(
+        bounds.refit_instance_bounds,
+        dim=(self.nworld, self.ninstance),
+        inputs=[
+          self.scene.instance_type,
+          frame.instance_mesh,
+          frame.instance_size,
+          int(self.scene.color_rule),
+          frame.instance_material,
+          frame.instance_color,
+          frame.material_base_color,
+          self._visible_slot,
+          frame.instance_visible,
+          frame.instance_pos,
+          frame.instance_rot,
+          int(self.layout.nvisible > 0),
+          group_size,
+          self.enabled_ids,
+          self._mesh_centre,
+          self._mesh_half,
+          self._hfield_half,
+          self.enabled_cols,
+          self._reference,
+        ],
+        outputs=[self.lower, self.upper],
+        device=device,
+      )
+    flex = self.scene.deformables
+    if self.nflexprim:
+      wp.launch(
+        bounds.flex_bounds,
+        dim=(self.nworld, self.nflexprim),
+        inputs=[
+          flex.vertadr,
+          flex.vertnum,
+          flex.edge,
+          flex.radius,
+          frame.flex_vert,
+          flex.prim_flexid,
+          flex.prim_edgeid,
+          self.ninstance,
+          group_size,
+        ],
+        outputs=[self.lower, self.upper],
+        device=device,
+      )

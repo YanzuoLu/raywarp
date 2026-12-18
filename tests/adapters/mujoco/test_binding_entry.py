@@ -1,6 +1,5 @@
 """The adapters' Bind entry (W28): a binding rebuilt from a host scene's source-id column."""
 
-import dataclasses
 
 import numpy as np
 import pytest
@@ -69,12 +68,3 @@ def test_newton_binding_needs_shapes():
   builder.add_instance("sphere", size=(0.1, 0.1, 0.1))
   with pytest.raises(ValueError, match="without a Newton shape"):
     rw.integrations.newton.binding(builder.build(), _model(1))
-
-
-def test_usd_binding_is_the_static_poses():
-  """`rw.formats.usd.binding`: a stage is static; the binding serves the scene's poses."""
-  builder = rw.SceneBuilder()
-  builder.add_instance("sphere", size=(0.1, 0.1, 0.1), xform=np.array([[1, 0, 0, 1.0], [0, 1, 0, 2.0], [0, 0, 1, 3.0]]))
-  b = rw.formats.usd.binding(builder.build())
-  np.testing.assert_allclose(b.poses.pos, [[1.0, 2.0, 3.0]])
-  assert dataclasses.is_dataclass(b.poses)

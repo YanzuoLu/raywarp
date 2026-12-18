@@ -4,7 +4,6 @@ an encoder or an extra would be needed."""
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
 import numpy as np
@@ -13,8 +12,7 @@ import warp as wp
 
 from raywarp import cli
 from raywarp.cache import prune
-from raywarp.cli import convert, record
-from raywarp.core.build.kernel_cache import policy, store
+from raywarp.cli import convert, record, warmup
 
 
 def test_every_command_parses() -> None:
@@ -23,10 +21,20 @@ def test_every_command_parses() -> None:
   args = p.parse_args(["record", "s.rayw", "o.mp4", "--size", "64x32", "--worlds", "4", "--settings", "fast"])
   assert args.size == (64, 32) and args.worlds == 4 and args.run is record.run
   assert p.parse_args(["convert", "a.glb", "a.xml", "--normalize", "0.3"]).normalize == 0.3
-  assert p.parse_args(["kernels", "fetch", "--arch", "86"]).arch == 86
+  w_default = p.parse_args(["warmup"])
+  assert w_default.device == "cuda:0" and w_default.backend == "auto" and w_default.rich is False and w_default.run is warmup.run
+  w_rich = p.parse_args(["warmup", "--device", "cpu", "--backend", "software", "--rich"])
+  assert w_rich.device == "cpu" and w_rich.backend == "software" and w_rich.rich is True
   assert p.parse_args(["cache", "prune", "--max-gb", "2"]).max_gb == 2.0
   assert p.parse_args(["prepare", "a.usd", "-o", "b.rayw"]).out == Path("b.rayw")
-  for bad in (["warm"], ["explain"], ["record", "s", "o", "--size", "0x3"], ["cache", "prune"]):
+  for bad in (
+    ["warm"],
+    ["kernels", "info"],
+    ["warmup", "--backend", "invalid"],
+    ["explain"],
+    ["record", "s", "o", "--size", "0x3"],
+    ["cache", "prune"],
+  ):
     with pytest.raises(SystemExit):
       p.parse_args(bad)
 
@@ -45,20 +53,57 @@ def test_cache_info_and_prune(tmp_path: Path, capsys: pytest.CaptureFixture[str]
   assert not (tmp_path / "bakes" / "old.npz").exists() and (tmp_path / "kernels" / "k").exists()  # the store stays
 
 
-def test_kernels_info_reads_the_pins(
-  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-  monkeypatch.setattr(store, "PIN", tmp_path / "kernels.json")
-  store.PIN.write_text(json.dumps({"bundles": {a: {"content": f"c{a}", "files": "0" * 64} for a in ("86", "120")}}))
-  monkeypatch.setenv(store.STORE_ENV, str(tmp_path / "store"))
-  monkeypatch.setenv(policy.COMPILE_ENV, "0")
-  assert cli.main(["kernels", "info", "--arch", "86"]) == 0
+def test_warmup_help_and_paths(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+  """`raywarp warmup` supports `--help`, software/CPU path, mocked OptiX path, and validates
+  missing CUDA / incompatible `--backend optix`."""
+  with pytest.raises(SystemExit) as exc:
+    cli.parser().parse_args(["warmup", "--help"])
+  assert exc.value.code == 0
+  help_out = capsys.readouterr().out
+  assert "--device" in help_out and "--backend" in help_out and "--rich" in help_out
+
+  # Missing CUDA device fails loudly when cuda:0 is requested.
+  monkeypatch.setattr(wp, "get_cuda_device_count", lambda: 0)
+  with pytest.raises(SystemExit, match="no CUDA GPU is available"):
+    cli.main(["warmup", "--device", "cuda:0"])
+
+  # `--backend optix` on CPU fails loudly.
+  with pytest.raises(SystemExit, match="--backend optix requires a CUDA device"):
+    cli.main(["warmup", "--device", "cpu", "--backend", "optix"])
+
+  # Software / CPU path invokes `_warm_software` with mocked kernel loads.
+  sw_calls: list[tuple[str, bool]] = []
+
+  def fake_warm_sw(dev: wp.Device, *, rich: bool) -> list[tuple[str, float]]:
+    sw_calls.append((dev.alias, rich))
+    print("  sw_fast_pbr_prims    0.01s")
+    return [("sw_fast_pbr_prims", 0.01)]
+
+  monkeypatch.setattr(warmup, "_warm_software", fake_warm_sw)
+  assert cli.main(["warmup", "--device", "cpu", "--backend", "auto"]) == 0
   out = capsys.readouterr().out
-  assert "c86" in out and "sm_86, sm_120" in out and "compile        off" in out
-  assert cli.main(["kernels", "info", "--arch", "75"]) == 0
-  assert "none pinned" in capsys.readouterr().out
-  with pytest.raises(RuntimeError, match="pins no kernels bundle for sm_75"):
-    cli.main(["kernels", "fetch", "--arch", "75"])
+  assert "device=cpu backend=software rich=False" in out and "done in" in out
+  assert cli.main(["warmup", "--device", "cpu", "--backend", "software", "--rich"]) == 0
+  assert sw_calls == [("cpu", False), ("cpu", True)]
+
+  # Mocked CUDA + OptiX path invokes `_warm_optix` for both default and `--rich`.
+  optix_calls: list[tuple[str, bool]] = []
+
+  class FakeCudaDev:
+    alias = "cuda:0"
+    is_cuda = True
+
+  monkeypatch.setattr(wp, "get_cuda_device_count", lambda: 1)
+  monkeypatch.setattr(wp, "get_device", lambda _d: FakeCudaDev())
+  monkeypatch.setattr(warmup, "_resolve_backend", lambda b, _dev: "optix" if b in ("auto", "optix") else b)
+
+  def fake_warm_optix(dev: object, *, rich: bool) -> list[tuple[str, float]]:
+    optix_calls.append((getattr(dev, "alias", ""), rich))
+    return [("thin_fast", 0.02)]
+
+  monkeypatch.setattr(warmup, "_warm_optix", fake_warm_optix)
+  assert cli.main(["warmup", "--device", "cuda:0", "--backend", "optix", "--rich"]) == 0
+  assert optix_calls == [("cuda:0", True)]
 
 
 def test_info_on_a_cpu_machine(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -138,7 +183,7 @@ def test_record_renders_and_writes_each_frame(tmp_path: Path, monkeypatch: pytes
 
   loaded = scenes.Loaded(scenes.Entry("x", "x", "files"), None, None, ((2.0, 0.0, 1.0), (0.0, 0.0, 1.0), 40.0), 1.0)  # pyrefly: ignore[bad-argument-type]
   monkeypatch.setattr(scenes, "file_entry", lambda path: loaded.entry)
-  monkeypatch.setattr(scenes, "load", lambda entry, device: loaded)
+  monkeypatch.setattr(scenes, "load", lambda entry, device, *, nworld=1: loaded)
   monkeypatch.setattr(rw, "Renderer", FakeRenderer)
   monkeypatch.setattr(raywarp.video, "recorder", fake_recorder)
   assert (
@@ -149,3 +194,134 @@ def test_record_renders_and_writes_each_frame(tmp_path: Path, monkeypatch: pytes
   )
   assert seen["renderer"] == (2, (64, 32), 40.0) and seen["recorder"] == ((2, 1, 32, 64), "mosaic", 30)
   assert seen["poses"] == [(2, 1, 7)] * 3 and seen["writes"] == 3 and seen["closed"]
+
+
+def test_record_validates_fps_and_closes_renderer_on_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+  """`record` rejects `--fps < 1` and closes the renderer even when recording raises mid-run."""
+  import raywarp as rw
+  import raywarp.video
+  from raywarp.viewer import scenes
+
+  with pytest.raises(SystemExit, match="--fps"):
+    cli.main(["record", "s.rayw", str(tmp_path / "o.mp4"), "--fps", "0", "--device", "cpu"])
+  with pytest.raises(SystemExit, match="--fps"):
+    cli.main(["record", "s.rayw", str(tmp_path / "o.mp4"), "--fps", "-5", "--device", "cpu"])
+
+  closed = False
+
+  class FakeRenderer:
+    def __init__(
+      self, gpu: object, *, nworld: int, cameras: list[rw.CameraSpec], resolution: tuple[int, int], settings: object
+    ) -> None:
+      del gpu, cameras, settings
+      self.camera_pose = self
+      self.outputs = argparse.Namespace(rgb=wp.zeros((nworld, 1, resolution[1], resolution[0]), dtype=wp.vec4ub, device="cpu"))
+
+    def assign(self, pose: np.ndarray) -> None:
+      del pose
+
+    def render(self, sim: object) -> None:
+      del sim
+      raise RuntimeError("render boom")
+
+    def close(self) -> None:
+      nonlocal closed
+      closed = True
+
+  class FakeRecorder:
+    stats = "stats"
+
+    def __enter__(self) -> FakeRecorder:
+      return self
+
+    def __exit__(self, *exc: object) -> None:
+      del exc
+
+    def write(self, rgb: object) -> None:
+      del rgb
+
+  loaded = scenes.Loaded(scenes.Entry("x", "x", "files"), None, None, ((2.0, 0.0, 1.0), (0.0, 0.0, 1.0), 40.0), 1.0)  # pyrefly: ignore[bad-argument-type]
+  monkeypatch.setattr(scenes, "file_entry", lambda path: loaded.entry)
+  monkeypatch.setattr(scenes, "load", lambda entry, device, *, nworld=1: loaded)
+  monkeypatch.setattr(rw, "Renderer", FakeRenderer)
+  monkeypatch.setattr(raywarp.video, "recorder", lambda *a, **kw: FakeRecorder())
+
+  with pytest.raises(RuntimeError, match="render boom"):
+    cli.main(["record", "s.rayw", str(tmp_path / "o.mp4"), "--frames", "2", "--size", "32x16", "--device", "cpu"])
+  assert closed
+
+
+def test_cli_record_codec_and_quality_settings_preset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+  """`raywarp record` forwards `--codec {h264,hevc}` and `cli/common.py` supports
+  `--settings quality`."""
+  import raywarp as rw
+  import raywarp.video
+  from raywarp.cli import common
+  from raywarp.viewer import scenes
+
+  assert "quality" in common.SETTINGS
+  assert common.settings("quality") == rw.RenderSettings().replace(rw.QUALITY)
+
+  captured: dict[str, object] = {}
+
+  class FakeRenderer:
+    def __init__(self, gpu, *, nworld, cameras, resolution, settings) -> None:
+      del gpu, cameras
+      captured["settings"] = settings
+      self.camera_pose = self
+      self.outputs = argparse.Namespace(rgb=wp.zeros((nworld, 1, resolution[1], resolution[0]), dtype=wp.vec4ub, device="cpu"))
+
+    def assign(self, pose: np.ndarray) -> None:
+      del pose
+
+    def render(self, sim: object) -> None:
+      del sim
+
+    def close(self) -> None:
+      pass
+
+  class FakeRecorder:
+    stats = "stats"
+
+    def __enter__(self) -> FakeRecorder:
+      return self
+
+    def __exit__(self, *exc: object) -> None:
+      del exc
+
+    def write(self, rgb: object) -> None:
+      del rgb
+
+  def fake_recorder(*args: object, **kwargs: object) -> FakeRecorder:
+    del args
+    captured["codec"] = kwargs.get("codec")
+    return FakeRecorder()
+
+  loaded = scenes.Loaded(scenes.Entry("x", "x", "files"), None, None, ((2.0, 0.0, 1.0), (0.0, 0.0, 1.0), 40.0), 1.0)  # pyrefly: ignore[bad-argument-type]
+  monkeypatch.setattr(scenes, "file_entry", lambda path: loaded.entry)
+  monkeypatch.setattr(scenes, "load", lambda entry, device, *, nworld=1: loaded)
+  monkeypatch.setattr(rw, "Renderer", FakeRenderer)
+  monkeypatch.setattr(raywarp.video, "recorder", fake_recorder)
+
+  assert (
+    cli.main(
+      [
+        "record",
+        "s.rayw",
+        str(tmp_path / "o.mp4"),
+        "--frames",
+        "1",
+        "--size",
+        "32x16",
+        "--device",
+        "cpu",
+        "--codec",
+        "hevc",
+        "--settings",
+        "quality",
+      ]
+    )
+    == 0
+  )
+  assert captured["codec"] == "hevc"
+  assert captured["settings"].aa.mode == "taa"

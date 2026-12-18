@@ -29,12 +29,17 @@ class Atmosphere:
     start: distance where the linear fog starts [m] (R).
     end: distance where the linear fog is opaque [m] (R).
     haze: extinction coefficient of the exponential haze [1/m] (R).
+    height_falloff: vertical exponential decay rate [1/m] of the haze density above `base_height`
+      (0: uniform distance haze, bit-identical to pure Beer-Lambert haze) (R).
+    base_height: world Z altitude [m] where the exponential height haze equals `haze` (R).
   """
 
   color: tuple[float, float, float] = runtime_field((0.5, 0.5, 0.5))
   start: float = runtime_field(0.0, ge=0, lt=math.inf)
   end: float = runtime_field(0.0, ge=0, lt=math.inf)
   haze: float = runtime_field(0.0, ge=0, lt=math.inf)
+  height_falloff: float = runtime_field(0.0, ge=0, lt=math.inf)
+  base_height: float = runtime_field(0.0, gt=-math.inf, lt=math.inf)
 
   def __post_init__(self) -> None:
     """Validates the group (ValueError for an invalid value)."""

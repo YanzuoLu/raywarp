@@ -1,7 +1,9 @@
 # Robotics recipes
 
 Patterns for training pipelines: observations in torch with no copy, the outputs a policy can
-read, point clouds, sensor effects, one CUDA graph per step and skipping finished episodes.
+read, point clouds, batched GPU LiDAR, 2D/3D bounding boxes, camera ISP & sensor effects, lean
+simulator/benchmark adapters (AirSim, OpenFlyV2, RoboLab, CPU MuJoCo / `robosuite` / `dm_control`),
+one CUDA graph per step and skipping finished episodes.
 
 ## Quick start
 
@@ -277,6 +279,61 @@ assert r.semantic_labels == ("background", "unlabelled", "target", "ball")  # on
 The first per-world call makes captured graphs stale: call it before capturing. A call without
 `worlds` relabels every world and restarts the numbering.
 
+## Batched GPU LiDAR (`LidarSensor`)
+
+`rw.LidarSensor` traces batched 3D LiDAR scans on the geometry-only ray-bundle pipeline (zero
+shading, CUDA-graph capturable, **1.38–1.53 billion rays/s** on an RTX PRO 6000 Blackwell).
+Coordinates follow the standard ROS / Ouster / Velodyne FLU frame (`+x` forward, `+y` left, `+z` up).
+
+Built-in `rw.LidarPattern` presets:
+
+| preset | channels x horizontal | sensor class |
+| --- | --- | --- |
+| `LidarPattern.ouster_os0(64, 1024)` | 64 x 1024 (90° vFOV) | wide-angle dome spinning LiDAR |
+| `LidarPattern.ouster_os1(64, 1024)` | 64 x 1024 (45° vFOV) | mid-range robotics LiDAR |
+| `LidarPattern.velodyne_vlp16(1800)` | 16 x 1800 (±15° vFOV) | 16-beam puck |
+| `LidarPattern.hesai_xt32(1024)` | 32 x 1024 (-16°..+15° vFOV) | 32-beam robotics LiDAR |
+| `LidarPattern.livox_mid360(40, 100)` | 40 x 100 non-repetitive | solid-state hemispherical LiDAR |
+| `LidarPattern.grid(horizontal, vertical, ...)` | custom spherical grid | arbitrary H/V FOV or elevation list |
+
+```python
+pattern = rw.LidarPattern.grid(16, 4, v_fov_deg=(-20.0, 20.0))  # or LidarPattern.ouster_os1()
+cfg = rw.LidarConfig(pattern=pattern, min_range=0.1, max_range=50.0, world_points=True, segmentation=True)
+lidar = rw.LidarSensor(scene, cfg, nworld=NWORLD)
+lidar.pose.fill_(wp.transformf((0.0, -1.5, 0.5), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 1.57)))
+scan = lidar.scan(d)
+assert scan.points.shape == (NWORLD, 4, 16) and scan.hit_mask.shape == (NWORLD, 4, 16)
+lidar.close()
+```
+
+- Outputs (all `(nworld, H, W)` on the device): `ranges`, `hit_mask`, `points` (sensor FLU),
+  optional `world_points`, `intensity` (geometric + material reflectance in `[0, 1]`), and `seg`.
+- Set `rolling_shutter=True` on `LidarConfig` to distort beams over the scan interval by per-world
+  sensor motion (`scan(d, prev_pose=...)` or twist). `LidarNoise` adds additive/relative range
+  noise, random dropout, and grazing-angle dropout.
+
+## 2D & 3D bounding boxes (`Renderer.bounding_boxes`)
+
+`r.bounding_boxes(sim)` computes 2D tight & loose boxes, 3D oriented bounding boxes (world &
+OpenCV camera frame), pixel counts, occlusion, and frustum truncation directly on the GPU from the
+last render's `depth` and `seg` / `semantic` outputs. Zero compile impact on render kernels; pass
+`out=boxes` to write in place with zero allocations (CUDA-graph capturable):
+
+```python
+boxes = r.bounding_boxes(d, source="seg", occlusion="projected_box")  # or occlusion="exact"
+assert boxes.bbox_2d_tight.shape == (NWORLD, 1, len(boxes.object_ids))
+assert boxes.obb_center_cam.shape == (NWORLD, 1, len(boxes.object_ids))
+boxes = r.bounding_boxes(d, source="seg", occlusion="projected_box", out=boxes)  # in-place, graph-safe
+```
+
+- `bbox_2d_tight` (`[x_min, y_min, x_max, y_max]` from visible pixels) and `bbox_2d_loose`
+  (viewport-clipped 3D OBB projection).
+- `obb_center_world`, `obb_rot_world`, `obb_extents`, plus camera-frame `obb_center_cam`,
+  `obb_rot_cam`.
+- `occlusion` (`"projected_box"` convex-hull ratio or `"exact"` isolated per-object raycast over
+  `bbox_2d_loose`) and `truncation` in `[0, 1]`. Pass `groups={"robot": ["link_*"]}` to aggregate
+  multi-geom articulated objects.
+
 ## Randomise the look per world
 
 Declare what varies with `rw.PerWorld(...)`, then write `r.per_world[...]` tables between frames.
@@ -298,11 +355,13 @@ Every randomisable quantity, each simulator's tables, GI and costs:
 
 <a id="sensor-effects-noise-vignette-response-stereo-depth-rolling-shutter-motion-blur"></a>
 
-## Add camera sensor effects
+## Add camera ISP & sensor effects
 
-The `sensor` settings add what a real camera and depth sensor add to the images: noise,
-vignette, a response curve, stereo depth errors, rolling shutter and motion blur. Everything is
-off by default and costs nothing while off. Switching an effect never recompiles.
+The `sensor` settings model a full camera ISP and depth sensor: linear-HDR motion blur,
+rolling shutter (post warp or true per-scanline ray tracing), vignette, shot/read noise,
+fixed-pattern PRNU/DSNU noise, Bayer CFA mosaic + 5x5 Malvar-He-Cutler demosaic, ADC bits, PPISP
+response curve, batched 8x8 DCT JPEG artefacts, and stereo / ToF depth errors. Everything is off by
+default and costs nothing while off. Switching an effect never recompiles.
 
 ```python
 sim2real = (
@@ -314,9 +373,14 @@ sim2real = (
       "noise": True,
       "full_well": 4000.0,
       "read_noise": 3.0,  # Poisson shot + Gaussian read noise [e-]
+      "prnu_sigma": 0.01,
+      "dsnu_sigma": 0.002,  # fixed-pattern gain / dark offset (locked across frames)
+      "bayer": "rggb",  # Bayer mosaic + 5x5 Malvar-He-Cutler demosaic
+      "jpeg_quality": 85,  # batched 8x8 DCT JPEG compression (0: off)
       "vignette": (-0.3, 0.0, 0.0),  # 1 + a1 r^2 + a2 r^4 + a3 r^6 <= 1 (Isaac PPISP)
       "rolling_shutter": 0.5,
-      "motion_blur": 0.3,  # readout / exposure time over the frame interval
+      "ray_rolling_shutter": True,  # per-scanline SLERP ray tracing (False: motion-vector warp)
+      "motion_blur": 0.3,  # linear-HDR velocity motion blur over the frame interval
       "depth": "stereo",
       "baseline": 0.05,
       "disparity_noise": 0.08,  # RealSense D400-class active stereo
@@ -325,16 +389,17 @@ sim2real = (
 )
 ```
 
-The effects apply to the final `rgb`, `luminance` and `depth`. `hdr`, `albedo` and the other
-outputs stay clean.
+Linear-HDR `motion_blur` runs before tone mapping; the ISP and sensor effects apply to the final
+`rgb`, `luminance` and `depth`. `hdr`, `albedo` and the other AOVs stay clean.
 
 | effect | behaviour |
 | --- | --- |
-| noise | seeded by the render seed, world, pixel and frame: new noise every frame, independent of the batch size. Display white is `full_well` electrons. |
+| noise + PRNU / DSNU | shot + read noise is seeded per world, pixel and frame (`reset_history` restarts it); `prnu_sigma` (gain) and `dsnu_sigma` (offset) stay fixed across frames per pixel |
+| Bayer + JPEG ISP | `bayer` (`"rggb"`, `"bggr"`, `"grbg"`, `"gbrg"`) runs Bayer mosaicing + 5x5 Malvar-He-Cutler demosaic; `jpeg_quality` (`1..100`) applies batched 8x8 DCT JPEG quantisation |
 | response curve | `response`: toe, shoulder, centre, gamma; (1, 1, 0.5, 1) is the identity |
 | stereo depth | the camera is the left imager of a pair `baseline` metres apart. Pixels the right imager cannot see, out of range or dropped read the depth's miss value. Undistorted perspective cameras only. |
-| rolling shutter, motion blur | resample the image along each pixel's motion vector; they need the `motion` output |
-| per world | `PerWorld(env=["sensor.noise", "sensor.vignette", "sensor.response"])`, then write `r.per_world["sensor.noise"]` (full well, read noise) |
+| rolling shutter, motion blur | `motion_blur` smears in linear HDR along `outputs.motion`. `ray_rolling_shutter=True` traces true per-scanline SLERP poses; `False` warps along `outputs.motion` |
+| per world | `PerWorld(env=["sensor.noise", "sensor.vignette", "sensor.response", "sensor.aberration"])` |
 | cost | one pass over the colour and / or the depth, only while an effect is on |
 
 <!-- SHOWCASE: robotics/sensor_noise.webp (docs/assets/SHOTS.md) -->
@@ -415,6 +480,29 @@ r.render(d)  # every world again
 | temporal state | an unlisted world pauses its motion and auto exposure; listed again, it restarts fresh, so a new episode never blends the previous one |
 | errors | an id out of range or listed twice is not rendered, and the next render raises |
 
+## Reset episode temporal state (`Renderer.reset_worlds`)
+
+When worlds reset between RL episodes (or after extreme lighting/HDRI swaps), call
+`r.reset_worlds(worlds=None)` to restart motion vectors, TAA / TSR history, SVGF moments and
+history length, RTAO history, locked auto-exposure, sensor noise sequences, and GI relight state
+for **only** the selected worlds (leaving every other world's temporal state untouched):
+
+```python
+r.reset_worlds([0, 3])  # Python sequence of world ids
+r.reset_worlds(wp.array([1, 4], dtype=wp.int32))  # device int32/int64 ids: zero host sync, CUDA-graph safe
+r.reset_worlds(np.array(np.arange(NWORLD) % 4 == 0, dtype=bool))  # NumPy or Warp (nworld,) bool mask
+r.reset_worlds()  # None: reset every world
+r.render(d)
+```
+
+| capability | behaviour |
+| --- | --- |
+| accepted inputs | `None` (all worlds), Warp `(nworld,)` `bool` mask, 1D Warp `int32` / `int64` world-id array (zero-sync GPU scatter), NumPy bool/int array, or Python `Sequence[int]` |
+| CUDA-graph safe | device masks and `int32`/`int64` id arrays execute with **0 host syncs** inside `r.capture(...)` graphs, even when `exposure.adaptation="locked"` |
+| zero-sync GPU camera-cut detection | `History.begin()` automatically detects hard camera cuts (`>=90°` forward flip, `>=120°` up flip, or `>2×` `fovy` jump) on the GPU and resets that `(world, cam)`'s temporal history and auto-exposure with cold-frame parity — no manual reset call needed |
+| static-geometry DR temporal stability | when material albedo, roughness, or textures are randomized in place with zero object motion (`mv == 0`), SVGF tracks a `4 B/px` packed `prev_mat` (albedo + roughness) + 3×3 coherent radiance-shift rejection (`-70.7%` Frame-0 ghosting), TAA applies coherent lighting-change + prev-depth rejection, and RTAO rejects 3×3 coherent shifts. Call `r.reset_worlds(ids)` for exact cold Frame-0 parity on extreme 10× light/HDRI swaps |
+| simulator hooks | MuJoCo Warp: `raywarp.integrations.mujoco.reset_history(rc, worlds=None)`; Newton: `SensorCamera.reset_history(views=None)`; Isaac Lab: `RaywarpRenderer.reset(render_data, env_ids=None)`; mjlab: `MjlabRgbRenderer.reset(env_ids=None)` (zero-sync Torch CUDA stream handoff) |
+
 ## Use every CPU core
 
 A CPU render runs on one core. To use every core, give each worker thread (or process) its own
@@ -454,6 +542,84 @@ assert not errors, errors
   start without compiling or precomputing.
 - The one-time precomputations split over the process's cores. Pin worker processes to their own
   cores (`taskset -c`, `os.sched_setaffinity`).
+
+## Lean robotics & benchmark adapters
+
+Raywarp ships four zero-dependency adapters for UAV, humanoid, and manipulation benchmark suites.
+
+### CPU MuJoCo, `robosuite` & `dm_control` (`raywarp.integrations.mujoco.cpu`)
+
+Drop-in GPU ray tracing for classic CPU-MuJoCo pipelines — unlocking **RoboCasa365**,
+**LIBERO-Plus**, **VLA-Arena**, **VLABench**, **RoboEval**, **MolmoSpaces**, and **SIMPLE** with
+optional OpenUSD visual fidelity (`usd_stage=...`):
+
+- `CpuMujocoRenderer`: mirrors `mujoco.Renderer` (`update_scene`, `render`, `enable_depth_rendering`,
+  `render_rgb_depth`) plus batched `render_batch(mj_data_list)` over `N` CPU `MjData` states.
+- `feed_mjdata(mjw_data, mj_data_or_list)`: copies pose fields from 1 or `N` CPU `MjData` instances
+  into a `mjw.Data` buffer.
+- `patch_robosuite(env_or_sim, ...)` and `patch_dm_control(physics, ...)`: one-line monkey-patches
+  that redirect `sim.render(...)` / `physics.render(...)` to a resolution-cached `CpuMujocoRenderer`.
+
+```python
+from raywarp.integrations.mujoco.cpu import CpuMujocoRenderer
+
+mjd_cpu = mujoco.MjData(mjm)
+mujoco.mj_forward(mjm, mjd_cpu)
+with CpuMujocoRenderer(mjm, resolution=(32, 24), settings=rw.RenderSettings().replace(rw.FAST)) as cpu_r:
+  cpu_r.update_scene(mjd_cpu, camera="overhead")
+  rgb_u8, depth_f32 = cpu_r.render_rgb_depth()
+  assert rgb_u8.shape == (24, 32, 3) and depth_f32.shape == (24, 32)
+```
+
+### AirSim (`raywarp.integrations.airsim`)
+
+`RaywarpAirSimClient` is an in-process, zero-dependency drop-in for AirSim's multi-rotor / car
+client. It converts NED poses automatically, supports batched multi-vehicle rendering
+(`simSetVehiclePoses`, `simGetImagesBatched`, `getLidarBatch`), and serves RGB, planar/perspective
+depth, NED surface normals, segmentation, and world-NED LiDAR:
+
+```python
+from raywarp.integrations.airsim import ImageRequest, ImageType, Pose, RaywarpAirSimClient, Vector3r
+
+_b = rw.SceneBuilder()
+_mat = _b.add_material(rw.Material(base_color=(0.7, 0.7, 0.7), specular_roughness=0.8))
+_b.add_instance("box", size=(4.0, 4.0, 0.1), material=_mat, xform=np.c_[np.eye(3), [0.0, 0.0, -0.1]])
+static_scene = rw.upload(_b.build().with_lighting(rw.Lighting.studio()))
+with RaywarpAirSimClient(static_scene, vehicles=("drone0", "drone1"), resolution=(32, 24)) as client:
+  client.simSetVehiclePose(Pose(Vector3r(0.0, 0.0, -1.5)), vehicle_name="drone0")
+  resp = client.simGetImages([ImageRequest("0", ImageType.Scene, compress=False)], vehicle_name="drone0")
+  batch_bgr = client.simGetImagesBatched("0", ImageType.Scene)
+  assert len(resp) == 1 and batch_bgr.shape == (2, 24, 32, 3)
+```
+
+### OpenFlyV2 (`raywarp.integrations.openfly`)
+
+`RaywarpOpenFlyBridge` is a drop-in OpenFlyV2 camera + LiDAR bridge accepting FLU
+`[x, y, z, pitch, yaw, roll]` (degrees) poses and rendering full trajectories in GPU batches:
+
+```python
+from raywarp.integrations.openfly import RaywarpOpenFlyBridge
+
+with RaywarpOpenFlyBridge(static_scene, resolution=(32, 24), nworld=4) as bridge:
+  bridge.set_camera_pose(0.0, 0.0, 1.5, pitch=-15.0, yaw=0.0)
+  bgr = bridge.get_camera_data("color")
+  traj = bridge.render_trajectory([{"pos": [0.0, 0.0, 1.5], "yaw": 0.0}, {"pos": [1.0, 0.0, 1.5], "yaw": 10.0}])
+  assert bgr.shape == (24, 32, 3) and traj.shape == (2, 24, 32, 3)
+```
+
+### NVIDIA RoboLab (`raywarp.integrations.robolab`)
+
+Swap every top-level and nested robot camera in any RoboLab / Isaac Lab environment, robot, or
+scene config to Raywarp in one line (zero import-time Isaac Lab dependency):
+
+```python
+# docs: requires isaaclab
+from raywarp.integrations.robolab import patch_env_cfg, with_raywarp
+
+env_cfg = patch_env_cfg(env_cfg, fast=True)  # patches every camera in env_cfg.scene in place
+# Or clone a camera/robot/scene config class or instance:
+FastRobotCfg = with_raywarp(RobotCfg, fast=True, settings={"shadows.enabled": True})
+```
 
 ## Isaac Lab: renderer behaviour
 

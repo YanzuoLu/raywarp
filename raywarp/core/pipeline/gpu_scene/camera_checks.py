@@ -17,15 +17,21 @@ from raywarp.settings.outputs import Outputs, is_kind
 if TYPE_CHECKING:
   from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec
 
-_PROJECTIONS: Final = ("perspective", "orthographic", "fisheye")
+_PROJECTIONS: Final = ("perspective", "orthographic", "fisheye", "ftheta", "double_sphere")
 # Widest perspective field of view [degrees] (exclusive): a pinhole cannot see 180 degrees.
 _MAX_FOVY_DEG: Final = 180.0
-# Widest fisheye field of view [degrees] (inclusive): the image height spans theta_d up to 180
-# degrees on each side of the axis.
+# Widest fisheye / f-theta / double-sphere field of view [degrees] (inclusive).
 _MAX_FISHEYE_FOVY_DEG: Final = 360.0
 # Distortion coefficient counts: OpenCV's distortion vector of a perspective camera (4, 5, 8 or 12:
-# `cv::projectPoints` without the tilt's 14), Kannala-Brandt (k1, k2, k3, k4) of a fisheye.
-_DISTORTION_SIZES: Final = {"perspective": (4, 5, 8, 12), "fisheye": (4,)}
+# `cv::projectPoints` without the tilt's 14), Kannala-Brandt (k1, k2, k3, k4) of a fisheye,
+# 6th-order polynomial f-theta (1..7 poly terms or packed 12-tuple `(k0..k6, mode, max_angle, c, d,
+# e)`), or Double Sphere `(xi, alpha)`.
+_DISTORTION_SIZES: Final = {
+  "perspective": (4, 5, 8, 12),
+  "fisheye": (4,),
+  "ftheta": (1, 2, 3, 4, 5, 6, 7, 12),
+  "double_sphere": (2,),
+}
 # The outputs a camera selects as one: segment ids and semantic classes (`camera_outputs`).
 _SEG_OUTPUTS: Final = frozenset({"seg", "semantic"})
 # Entries of an intrinsics tuple (fx, fy, cx, cy), of a position and of a rotation matrix.
@@ -48,7 +54,7 @@ def _check_sensor(spec: CameraSpec) -> None:
   """Validates `spec`'s conform rule, intrinsics and sensor (ValueError naming the field)."""
   if spec.conform not in _CONFORMS:
     raise ValueError(f"CameraSpec.conform must be one of {_CONFORMS}, got {spec.conform!r}")
-  window = spec.conform == "fit" and spec.projection != "fisheye" and spec.intrinsics is None
+  window = spec.conform == "fit" and spec.projection not in ("fisheye", "ftheta", "double_sphere") and spec.intrinsics is None
   if spec.intrinsics is not None and spec.sensor_size is None:
     raise ValueError("CameraSpec.intrinsics and sensor_size go together (pinhole intrinsics on a sensor)")
   if spec.sensor_size is not None and spec.intrinsics is None and not window:
@@ -80,10 +86,11 @@ def check_lens(spec: CameraSpec) -> None:
   if (
     fovy <= 0.0
     or (spec.projection == "perspective" and fovy >= _MAX_FOVY_DEG)
-    or (spec.projection == "fisheye" and fovy > _MAX_FISHEYE_FOVY_DEG)
+    or (spec.projection in ("fisheye", "ftheta", "double_sphere") and fovy > _MAX_FISHEYE_FOVY_DEG)
   ):
     raise ValueError(
-      f"CameraSpec.fovy must be in (0, 180) degrees (fisheye: (0, 360]; orthographic: a view height > 0), got {fovy}"
+      "CameraSpec.fovy must be in (0, 180) degrees (fisheye/ftheta/double_sphere: (0, 360]; "
+      f"orthographic: a view height > 0), got {fovy}"
     )
   _check_sensor(spec)
   if spec.distortion is not None:
@@ -91,11 +98,25 @@ def check_lens(spec: CameraSpec) -> None:
     if len(spec.distortion) not in _DISTORTION_SIZES.get(spec.projection, ()):
       raise ValueError(
         "CameraSpec: lens distortion needs a perspective camera with OpenCV's (k1, k2, p1, p2[, k3[, k4, k5, k6[, "
-        "s1, s2, s3, s4]]]) or a "
-        f"fisheye with (k1, k2, k3, k4), got {spec.distortion} on a {spec.projection!r} camera"
+        "s1, s2, s3, s4]]]), a fisheye with (k1, k2, k3, k4), an ftheta with 1..7 or 12 coefficients, "
+        f"or a double_sphere with (xi, alpha), got {spec.distortion} on a {spec.projection!r} camera"
       )
-  if spec.rays is not None and spec.projection == "fisheye":
-    raise ValueError("CameraSpec.rays replace the projection: a fisheye camera has none (its rays are its model's)")
+    if spec.projection == "double_sphere":
+      _xi, alpha = spec.distortion
+      if not 0.0 <= alpha <= 1.0:
+        raise ValueError(f"CameraSpec.distortion[1] (double_sphere alpha) must be in [0, 1], got {alpha}")
+    if spec.projection == "ftheta" and len(spec.distortion) == 12:
+      mode, max_ang, c, d, e = spec.distortion[7:12]
+      if mode not in (0.0, 1.0):
+        raise ValueError(f"CameraSpec.distortion[7] (ftheta reference_poly mode) must be 0 or 1, got {mode}")
+      if max_ang < 0.0 or max_ang > float(np.pi) + 1.0e-6:
+        raise ValueError(f"CameraSpec.distortion[8] (ftheta max_angle) must be in [0, pi], got {max_ang}")
+      if (c != 0.0 or d != 0.0 or e != 0.0) and abs(c - d * e) <= 1.0e-8:
+        raise ValueError(f"CameraSpec.distortion[9:12] (ftheta linear_cde) is singular: {(c, d, e)}")
+  if spec.rays is not None and spec.projection in ("fisheye", "ftheta", "double_sphere"):
+    raise ValueError(
+      f"CameraSpec.rays replace the projection: a {spec.projection} camera has none (its rays are its model's)"
+    )
   if spec.outputs is not None and (
     not isinstance(spec.outputs, tuple)
     or not spec.outputs

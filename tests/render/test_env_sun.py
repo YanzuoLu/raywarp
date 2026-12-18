@@ -12,6 +12,7 @@ from conftest import default_settings, required
 from fixtures.conformance import module_loads
 
 import raywarp as rw
+import raywarp.integrations.mujoco
 from raywarp._base.records import record_field
 from raywarp.core.build.variants.resolve import GRID_MIN_LIGHTS
 from raywarp.scene.images import latlong

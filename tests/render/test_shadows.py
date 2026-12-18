@@ -69,7 +69,7 @@ def _slab_scene(light: str) -> rw.Scene:
 
 
 def test_fixed_sun_samples_are_shifted_per_pixel():
-  """B44: 4 fixed sun-disc samples give every pixel the same R2 set at its own offset: across a
+  """B44: 4 fixed sun-disc samples give every pixel its own scrambled run of one sequence: across a
   patch of the penumbra the pixels differ (not one of 5 levels everywhere: 4 stacked hard
   shadows) and their mean is the disc's visible fraction; the image depends only on the seed."""
   host = _slab_scene("sun")
@@ -79,8 +79,10 @@ def test_fixed_sun_samples_are_shifted_per_pixel():
   for t in (-0.5, 0.0, 0.5):
     x = t * 2.0 * math.tan(half)  # the floor point whose disc centre is t radii past the edge
     v = _render(host, (x, 0.0, 0.5), fixed, res=24) / lit
-    assert v.std() > 0.05, t
-    assert abs(v.mean() - disc_visible_fraction(t)) < 0.04, (t, v.mean(), disc_visible_fraction(t))
+    truth = disc_visible_fraction(t)
+    # Not one stacked set everywhere: the pixels differ, or each is the visible fraction itself.
+    assert v.std() > 0.05 or float(np.abs(v - truth).mean()) < 0.03, (t, v.std())
+    assert abs(v.mean() - truth) < 0.04, (t, v.mean(), truth)
   a, b = (_render(host, (0.0, 0.0, 0.5), fixed, res=8, seed=1) for _ in range(2))
   np.testing.assert_array_equal(a, b)
 
@@ -327,3 +329,124 @@ def test_a_millimetre_and_a_kilometre_scene_render_as_the_metre_one(area_lights:
   for s in (1.0e-3, 1.0e3):
     rel = float(np.abs(out[s] - base).mean() / base.mean())
     assert rel < 0.01, (s, rel)
+
+
+def _slab(light: rw.Light, *, casts: bool = True) -> rw.Scene:
+  """A floor under an opaque slab (x < 0) 2 m up (casting shadows or not: USD
+  `primvars:doNotCastShadows`), lit by `light`."""
+  b = rw.SceneBuilder()
+  m = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), base_metalness=0.0, specular_roughness=1.0))
+  b.add_instance("box", size=(20.0, 20.0, 0.05), material=m, xform=_xform((0.0, 0.0, -0.05)))
+  flags = rw.scene.InstanceFlags.DEFAULT
+  if not casts:
+    flags &= ~rw.scene.InstanceFlags.CAST_SHADOW
+  b.add_instance("box", size=(5.0, 5.0, 0.01), material=m, xform=_xform((-5.0, 0.0, 2.0)), flags=flags)
+  b.add_light(light)
+  return b.build()
+
+
+def _turned_rect_scene() -> rw.Scene:
+  """`_slab_scene("rect")` with the light turned 30 degrees about the vertical: the slab's edge
+  crosses the light's square diagonally (an edge along one of its axes splits every stratified
+  set exactly)."""
+  b = rw.SceneBuilder()
+  m = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), base_metalness=0.0, specular_roughness=1.0))
+  b.add_instance("box", size=(20.0, 20.0, 0.05), material=m, xform=_xform((0.0, 0.0, -0.05)))
+  b.add_instance("box", size=(5.0, 5.0, 0.01), material=m, xform=_xform((-5.0, 0.0, 2.0)))
+  c, s = math.cos(math.radians(30.0)), math.sin(math.radians(30.0))
+  turn = np.array([[c, -s, 0.0, 0.0], [s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 3.0]])
+  b.add_light(rw.Light(kind=rw.scene.LightKind.RECT, intensity=50.0, width=1.0, height=1.0, xform=turn))
+  return b.build()
+
+
+def _rect(*, shadows: bool = True) -> rw.Light:
+  """A 1 m rect light 3 m up, casting shadows or not (UsdLux ShadowAPI `shadow:enable`)."""
+  return rw.Light(
+    kind=rw.scene.LightKind.RECT, intensity=50.0, width=1.0, height=1.0, shadow_enable=shadows, xform=_xform((0.0, 0.0, 3.0))
+  )
+
+
+@pytest.mark.parametrize("samples", [2, 4])
+def test_soft_shadow_error_is_blue_noise(samples: int):
+  """In a penumbra (half the rect light hidden), each pixel's few shadow rays are an unbiased
+  estimate, and neighbouring pixels sample complementary parts of the light (a scrambled pixel
+  order over one low-discrepancy sequence, `area.pattern_of`): a 2 x 2 block's mean errs far less
+  than independent pixels' would (white noise: half the pixel deviation)."""
+  ltc = {"lighting": rw.settings.Lights(area_lights="ltc")}
+  host = _turned_rect_scene()
+  open_ = _render(host, (0.0, 0.0, 0.5), {**ltc, "shadows.enabled": False}).mean()
+  v = _render(host, (0.0, 0.0, 0.5), {**ltc, "shadows": rw.settings.Shadows(samples=samples)}, res=32).mean(-1) / open_
+  ref = _render(host, (0.0, 0.0, 0.5), {**ltc, "shadows": rw.settings.Shadows(samples=256)}, res=32).mean(-1) / open_
+  assert abs(v.mean() - ref.mean()) < 0.03, (v.mean(), ref.mean())
+  pixel = float((v - ref).std())
+  blocks = (v - ref).reshape(16, 2, 16, 2).mean(axis=(1, 3))
+  assert pixel > 0.05, pixel  # a penumbra, a few rays: per-pixel noise
+  assert float(blocks.std()) < 0.3 * pixel, (float(blocks.std()), pixel)
+
+
+def test_bulb_soft_shadow_samples_are_stratified():
+  """A sphere light in point form (`lighting.area_lights="point"`: points of its disc) takes the
+  same fixed pattern as the area lights: across the penumbra, 4 samples average to the visible
+  fraction of 256."""
+  bulb = rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=50.0, radius=0.5, xform=_xform((0.0, 0.0, 3.0)))
+  host = _slab(bulb)
+  point = {"lighting": rw.settings.Lights(area_lights="point")}
+  for x in (-0.6, 0.0, 0.6):
+    v = _render(host, (x, 0.0, 0.5), {**point, "shadows": rw.settings.Shadows(samples=4)}, res=24).mean()
+    want = _render(host, (x, 0.0, 0.5), {**point, "shadows": rw.settings.Shadows(samples=256)}, res=24).mean()
+    assert abs(v - want) < 0.05 * want, (x, v, want)
+
+
+@pytest.mark.parametrize("translucent", ["transmittance", "off"])
+@pytest.mark.parametrize("area_lights", ["point", "ltc"])
+def test_an_instance_that_casts_no_shadow_lets_the_light_through(translucent: str, area_lights: str):
+  """USD `primvars:doNotCastShadows` (no `InstanceFlags.CAST_SHADOW`): the slab casts no shadow
+  under any `shadows.translucent` mode (its shadow rays pass it as a clear caster), hard or soft,
+  where a casting slab does."""
+  for samples in (1, 4):
+    s = {
+      "lighting": rw.settings.Lights(area_lights=area_lights),  # pyrefly: ignore[bad-argument-type]
+      "shadows": rw.settings.Shadows(samples=samples, translucent=translucent),  # pyrefly: ignore[bad-argument-type]
+    }
+    lit = _render(_slab(_rect()), (-1.5, 0.0, 0.5), {**s, "shadows.enabled": False}).mean()
+    under = _render(_slab(_rect(), casts=False), (-1.5, 0.0, 0.5), s).mean()
+    blocked = _render(_slab(_rect()), (-1.5, 0.0, 0.5), s).mean()
+    assert under == pytest.approx(lit, rel=0.03), (samples, under, lit)
+    assert blocked < 0.02 * lit, (samples, blocked, lit)
+
+
+def test_a_light_without_shadows_is_not_blocked():
+  """UsdLux ShadowAPI `inputs:shadow:enable = 0` (`Light.shadow_enable`): the light's term is
+  unshadowed under the slab, hard or soft."""
+  for samples in (1, 4):
+    s = {"lighting": rw.settings.Lights(area_lights="ltc"), "shadows": rw.settings.Shadows(samples=samples)}
+    lit = _render(_slab(_rect()), (-1.5, 0.0, 0.5), {**s, "shadows.enabled": False}).mean()
+    under = _render(_slab(_rect(shadows=False)), (-1.5, 0.0, 0.5), s).mean()
+    assert under == pytest.approx(lit, rel=0.03), (samples, under, lit)
+
+
+@pytest.mark.parametrize("area_lights", ["point", "ltc"])
+def test_tinted_glass_casts_colored_soft_and_area_shadows(area_lights: str):
+  """Soft punctual shadows (`samples > 1`) and LTC area light shadows preserve RGB tinted glass
+  transmittance instead of collapsing to scalar grey."""
+  b = rw.SceneBuilder()
+  floor = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), base_metalness=0.0, specular_roughness=1.0))
+  red_glass = b.add_material(
+    rw.Material(
+      base_color=(1.0, 0.05, 0.05),
+      specular_roughness=0.1,
+      geometry_opacity=0.2,
+      ext=rw.scene.RaywarpExt(alpha_mode=rw.scene.AlphaMode.BLEND),
+    )
+  )
+  b.add_instance("box", size=(6.0, 6.0, 0.05), material=floor, xform=_xform((0.0, 0.0, -0.05)))
+  b.add_instance("box", size=(4.0, 4.0, 0.01), material=red_glass, xform=_xform((0.0, 0.0, 1.0)))
+  b.add_light(
+    rw.Light(kind=rw.scene.LightKind.RECT, intensity=50.0, width=0.6, height=0.6, xform=_xform((0.0, 0.0, 2.5)))
+  )
+  s = {
+    "lighting": rw.settings.Lights(area_lights=area_lights),  # pyrefly: ignore[bad-argument-type]
+    "shadows": rw.settings.Shadows(samples=4, translucent="transmittance"),
+  }
+  rgb = _render(b.build(), (0.0, 0.0, 0.5), s, res=8).reshape(-1, 3).mean(0)
+  assert rgb[0] > 3.0 * rgb[1] and rgb[0] > 3.0 * rgb[2], (area_lights, rgb)

@@ -847,7 +847,10 @@ def test_capped_selection_and_remainder_include_movable_light_once() -> None:
   record_field(packed, "type")[:] = lights.LIGHT_POINT
   record_field(packed, "color")[:] = 1.0
   record_field(packed, "intensity")[:] = [1.0, 10.0, 0.0, 0.0]
+  record_field(packed, "color_intensity")[:] = np.asarray([1.0, 10.0, 0.0, 0.0], np.float32)[None, :, None]
   record_field(packed, "range")[:] = 100.0
+  record_field(packed, "inv_range_sq")[:] = 1.0 / (100.0 * 100.0)
+  record_field(packed, "cos_inner")[:] = 1.0
   record_field(packed, "attenuation")[:] = (1.0, 0.0, 0.0)
   lit = Lights()
   lit.lights = wp.array(packed, dtype=Light, device="cpu")

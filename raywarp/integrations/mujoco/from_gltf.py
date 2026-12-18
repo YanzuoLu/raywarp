@@ -57,10 +57,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 import numpy as np
-import pygltflib
 from PIL import Image
 
-from raywarp.formats.gltf.reader import TRIANGLES, Gltf, Matrix4
+from raywarp.formats.gltf import schema
+from raywarp.formats.gltf.reader import TRIANGLES, Gltf, Matrix4, convert_pil_image
 from raywarp.formats.gltf.values import Object, TextureInfo, num, nums, obj
 from raywarp.integrations.mujoco.materials import ALPHA_CUTOFF_PREFIX, WEIGHT_PER_LEVEL2
 from raywarp.scene.model.material import Material, RaywarpExt
@@ -122,13 +122,13 @@ def _write_obj[N: IntVar](
   path.write_text("\n".join(lines) + "\n")
 
 
-def _canonical(index: int, mat: pygltflib.Material, rgba: list[float], *, emissive: bool) -> Material:
+def _canonical(index: int, mat: schema.Material, rgba: list[float], *, emissive: bool) -> Material:
   """The canonical OpenPBR material of glTF material `index`'s constants as the MJCF material
   carries them: `rgba` is the base color with the opacity left after the alpha mode and the
   transmission approximation; with an emissive layer (factor baked in) the luminance is
   KHR_materials_emissive_strength; KHR_materials_ior / the specularFactor of
   KHR_materials_specular set the dielectric reflectance."""
-  pbr = mat.pbrMetallicRoughness or pygltflib.PbrMetallicRoughness()
+  pbr = mat.pbrMetallicRoughness or schema.PbrMetallicRoughness()
   extensions = mat.extensions or {}
   specular = obj(extensions, "KHR_materials_specular")
   if "specularColorFactor" in specular or "specularColorTexture" in specular or "specularTexture" in specular:
@@ -220,7 +220,7 @@ class _Converter:
     print(f"  {message}")
     self.notes.append(message)
 
-  def _check_material(self, index: int, mat: pygltflib.Material, infos: list[TextureInfo]) -> None:
+  def _check_material(self, index: int, mat: schema.Material, infos: list[TextureInfo]) -> None:
     """Notes the material's sidedness, its textures' non-repeating wrap modes and an emissive
     strength (MuJoCo's emission is display-relative)."""
     if mat.doubleSided:
@@ -255,7 +255,7 @@ class _Converter:
     """The glTF image index of texture `texture_index`."""
     return None if texture_index is None else self.gltf.doc.textures[texture_index].source
 
-  def _orm_texture(self, index: int, mat: pygltflib.Material) -> str | None:
+  def _orm_texture(self, index: int, mat: schema.Material) -> str | None:
     """The packed ORM texture of material `index` (None without occlusion and metallic-roughness
     textures)."""
     pbr = mat.pbrMetallicRoughness
@@ -267,8 +267,8 @@ class _Converter:
 
     def make() -> Image.Image:
       """The packed ORM image (R occlusion, G roughness, B metallic)."""
-      mr_img = np.asarray(self.gltf.image(mr.index).convert("RGB")) if mr else None
-      occ_img = np.asarray(self.gltf.image(occ.index).convert("RGB")) if occ else None
+      mr_img = np.asarray(convert_pil_image(self.gltf.image(mr.index), "RGB")) if mr else None
+      occ_img = np.asarray(convert_pil_image(self.gltf.image(occ.index), "RGB")) if occ else None
       shape = next(img for img in (mr_img, occ_img) if img is not None).shape
       orm = np.full(shape, 255, dtype=np.uint8)
       if mr_img is not None:
@@ -282,7 +282,7 @@ class _Converter:
     key = ("orm", self._source(mr.index if mr else None), self._source(occ.index if occ else None), strength)
     return self._texture(key, f"mat{index}_orm", make, "linear")
 
-  def _emissive_texture(self, index: int, mat: pygltflib.Material) -> str | None:
+  def _emissive_texture(self, index: int, mat: schema.Material) -> str | None:
     """The emissive texture of material `index`, factor baked in (None for a black factor)."""
     factor = np.array(mat.emissiveFactor or [0.0, 0.0, 0.0], dtype=np.float32)
     if not factor.any():
@@ -292,7 +292,7 @@ class _Converter:
     def make() -> Image.Image:
       """The emissive texture with the factor (<= 1, glTF) baked in."""
       if texture is not None:
-        img = np.asarray(self.gltf.image(texture).convert("RGB"), dtype=np.float32) / 255.0
+        img = np.asarray(convert_pil_image(self.gltf.image(texture), "RGB"), dtype=np.float32) / 255.0
       else:
         img = np.ones((1, 1, 3), dtype=np.float32)
       # Bake the factor in sRGB space via linear: decode, scale, re-encode.
@@ -310,11 +310,14 @@ class _Converter:
     if index in self.materials:
       return f"mat{index}"
     mat = self.gltf.doc.materials[index]
-    pbr = mat.pbrMetallicRoughness or pygltflib.PbrMetallicRoughness()
+    pbr = mat.pbrMetallicRoughness or schema.PbrMetallicRoughness()
     rgba = list(pbr.baseColorFactor or [1.0, 1.0, 1.0, 1.0])
     alpha_mode = mat.alphaMode or "OPAQUE"
-    if alpha_mode in ("OPAQUE", "MASK"):
+    cutoff = float(mat.alphaCutoff if mat.alphaCutoff is not None else 0.5)
+    if alpha_mode == "OPAQUE":
       rgba[3] = 1.0
+    elif alpha_mode == "MASK":
+      rgba[3] = 0.0 if pbr.baseColorTexture is None and rgba[3] < cutoff else 1.0
     extensions = mat.extensions or {}
     transmission = num(obj(extensions, "KHR_materials_transmission"), "transmissionFactor", 0.0)
     if transmission > 0.0:
@@ -333,7 +336,10 @@ class _Converter:
       normal = mat.normalTexture.index
       key = ("normal", self._source(normal))
       layers.append(
-        (self._texture(key, f"mat{index}_normal", lambda: self.gltf.image(normal).convert("RGB"), "linear"), "normal")
+        (
+          self._texture(key, f"mat{index}_normal", lambda: convert_pil_image(self.gltf.image(normal), "RGB"), "linear"),
+          "normal",
+        )
       )
     orm = self._orm_texture(index, mat)
     if orm is not None:
@@ -343,14 +349,14 @@ class _Converter:
       layers.append((emissive, "emissive"))
 
     canonical = _canonical(index, mat, rgba, emissive=emissive is not None)
-    if canonical.ext.alpha_mode == AlphaMode.MASK:
+    if canonical.ext.alpha_mode == AlphaMode.MASK and pbr.baseColorTexture is not None:
       self.cutoffs[f"mat{index}"] = canonical.ext.alpha_cutoff
     attrs = _mjcf_attributes(index, canonical)
     body = "".join(f'\n      <layer texture="{tex}" role="{role}"/>' for tex, role in layers)
     self.materials[index] = f"    <material {attrs}>{body}\n    </material>" if body else f"    <material {attrs}/>"
     return f"mat{index}"
 
-  def _base_layers(self, index: int, pbr: pygltflib.PbrMetallicRoughness, alpha_mode: str) -> list[tuple[str, str]]:
+  def _base_layers(self, index: int, pbr: schema.PbrMetallicRoughness, alpha_mode: str) -> list[tuple[str, str]]:
     """The (texture, role) layers of material `index`'s base color texture (none without one):
     rgb (rgba when blended) and, for MASK, the opacity layer (factor alpha x texel alpha, tested
     against the cutoff)."""
@@ -361,7 +367,10 @@ class _Converter:
     base = pbr.baseColorTexture.index
     source = self._source(base)
     color = self._texture(
-      ("basecolor", source, mode), f"mat{index}_basecolor", lambda: self.gltf.image(base).convert(mode), "sRGB"
+      ("basecolor", source, mode),
+      f"mat{index}_basecolor",
+      lambda: convert_pil_image(self.gltf.image(base), mode),
+      "sRGB",
     )
     if alpha_mode != "MASK":
       return [(color, role)]
@@ -369,13 +378,13 @@ class _Converter:
 
     def opacity() -> Image.Image:
       """The opacity layer: texel alpha x factor alpha."""
-      alpha = np.asarray(self.gltf.image(base).convert("RGBA"), np.float32)[..., 3] * factor_alpha
-      return Image.fromarray((alpha + 0.5).astype(np.uint8), "L")
+      alpha = np.asarray(convert_pil_image(self.gltf.image(base), "RGBA"), np.float32)[..., 3] * factor_alpha
+      return Image.fromarray(np.clip(alpha + 0.5, 0.0, 255.0).astype(np.uint8), "L")
 
     mask = self._texture(("opacity", source, factor_alpha), f"mat{index}_opacity", opacity, "linear")
     return [(color, role), (mask, "opacity")]
 
-  def primitive(self, mesh_index: int, prim_index: int, prim: pygltflib.Primitive, world: Matrix4) -> None:
+  def primitive(self, mesh_index: int, prim_index: int, prim: schema.Primitive, world: Matrix4) -> None:
     """Converts one mesh primitive at node matrix `world` (non-triangle primitives skipped)."""
     if (prim.mode if prim.mode is not None else TRIANGLES) != TRIANGLES:
       print(f"  skipping mesh {mesh_index} primitive {prim_index}: mode {prim.mode} is not TRIANGLES")
@@ -387,15 +396,26 @@ class _Converter:
     normal = self.gltf.accessor(attr.NORMAL).astype(np.float64) if attr.NORMAL is not None else None
     uv = self.gltf.accessor(attr.TEXCOORD_0).astype(np.float64) if attr.TEXCOORD_0 is not None else None
     if prim.indices is not None:
-      faces = self.gltf.accessor(prim.indices).astype(np.int64).reshape(-1, 3)
+      raw_idx = self.gltf.accessor(prim.indices).astype(np.int64).reshape(-1)
     else:
-      faces = np.arange(len(pos)).reshape(-1, 3)
+      raw_idx = np.arange(len(pos)).astype(np.int64)
+    ntri = len(raw_idx) // 3
+    if ntri == 0:
+      return
+    faces = raw_idx[: ntri * 3].reshape(ntri, 3)
 
     pos = (np.c_[pos, np.ones(len(pos))] @ world.T)[:, :3] * self.scale
+    det = float(np.linalg.det(world[:3, :3]))
     if normal is not None:
-      normal = normal @ np.linalg.inv(world[:3, :3])  # inverse transpose, row vectors.
-      normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-12)
-    if np.linalg.det(world[:3, :3]) < 0.0:
+      if abs(det) > 1e-12:
+        try:
+          normal = normal @ np.linalg.inv(world[:3, :3])  # inverse transpose, row vectors.
+          normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-12)
+        except np.linalg.LinAlgError:
+          normal = None
+      else:
+        normal = None
+    if det < 0.0:
       faces = faces[:, ::-1]
 
     mat = self.material(prim.material)
@@ -411,24 +431,31 @@ class _Converter:
     mat_attr = f' material="{mat}"' if mat else ""
     self.geoms.append(f'    <geom type="mesh" mesh="{name}"{mat_attr} contype="0" conaffinity="0" group="1" mass="0"/>')
 
-  def node(self, node_index: int, parent: Matrix4) -> None:
+  def node(self, node_index: int, parent: Matrix4, visiting: set[int] | None = None) -> None:
     """Converts node `node_index` and its subtree (`parent`: its parent's world matrix)."""
-    node = self.gltf.doc.nodes[node_index]
-    world = parent @ self.gltf.node_matrix(node)
-    if node.mesh is not None:
-      for prim_index, prim in enumerate(self.gltf.doc.meshes[node.mesh].primitives):
-        self.primitive(node.mesh, prim_index, prim, world)
-    light = obj(node.extensions or {}, "KHR_lights_punctual").get("light")
-    if light is not None:
-      lights = obj(self.gltf.doc.extensions or {}, "KHR_lights_punctual").get("lights")
-      if not isinstance(lights, list) or not isinstance(light, int) or not 0 <= light < len(lights):
-        raise ValueError(f"node {node_index}: KHR_lights_punctual light {light!r} is not one of the document's lights")
-      spec = lights[light]
-      if not isinstance(spec, dict):
-        raise ValueError(f"KHR_lights_punctual light {light} must be an object, got {spec!r}")
-      self.lights.append((world, spec))
-    for child in node.children or []:
-      self.node(child, world)
+    seen = set() if visiting is None else visiting
+    if node_index in seen:
+      raise ValueError(f"{self.gltf.path}: cyclic node graph at node {node_index}")
+    seen.add(node_index)
+    try:
+      node = self.gltf.doc.nodes[node_index]
+      world = parent @ self.gltf.node_matrix(node)
+      if node.mesh is not None:
+        for prim_index, prim in enumerate(self.gltf.doc.meshes[node.mesh].primitives):
+          self.primitive(node.mesh, prim_index, prim, world)
+      light = obj(node.extensions or {}, "KHR_lights_punctual").get("light")
+      if light is not None:
+        lights = obj(self.gltf.doc.extensions or {}, "KHR_lights_punctual").get("lights")
+        if not isinstance(lights, list) or not isinstance(light, int) or not 0 <= light < len(lights):
+          raise ValueError(f"node {node_index}: KHR_lights_punctual light {light!r} is not one of the document's lights")
+        spec = lights[light]
+        if not isinstance(spec, dict):
+          raise ValueError(f"KHR_lights_punctual light {light} must be an object, got {spec!r}")
+        self.lights.append((world, spec))
+      for child in node.children or []:
+        self.node(child, world, seen)
+    finally:
+      seen.discard(node_index)
 
   def _light(self, index: int, world: Matrix4, light: Object, offset: np.ndarray, factor: float) -> str:
     """The MJCF <light> of a KHR_lights_punctual light at its node's world matrix (a glTF light
@@ -441,7 +468,7 @@ class _Converter:
     pos = (world[:3, 3] * self.scale + offset) * factor
     direction = world[:3, :3] @ np.array([0.0, 0.0, -1.0])
     length = math.hypot(*(float(c) for c in direction.tolist()))
-    return _light_element(index, kind, pos, direction / max(length, 1e-12), light)
+    return _light_element(index, kind, pos, direction / max(length, 1e-12), light, range_scale=self.scale * factor)
 
   def _notes_comment(self) -> str:
     """The MJCF header comment listing the notes (empty without notes)."""
@@ -453,9 +480,10 @@ class _Converter:
   def run(self) -> Path:
     """Converts the default scene and writes the MJCF file (returned), its meshes and textures."""
     doc = self.gltf.doc
-    scene = doc.scenes[doc.scene if doc.scene is not None else 0]
-    for node_index in scene.nodes or []:
-      self.node(node_index, _Y_UP_TO_Z_UP)
+    if doc.scenes:
+      scene = doc.scenes[doc.scene if doc.scene is not None else 0]
+      for node_index in scene.nodes or []:
+        self.node(node_index, _Y_UP_TO_Z_UP, set())
 
     offset, factor = np.zeros(3), 1.0
     if self.normalize is not None and self.primitives:
@@ -497,7 +525,9 @@ class _Converter:
     return out
 
 
-def _light_element(index: int, kind: str, pos: np.ndarray, direction: np.ndarray, light: Object) -> str:
+def _light_element(
+  index: int, kind: str, pos: np.ndarray, direction: np.ndarray, light: Object, *, range_scale: float = 1.0
+) -> str:
   """An MJCF <light> of glTF punctual light `light` at world `pos`, shining along `direction`."""
   color = nums(light, "color", [1.0, 1.0, 1.0])
   attrs = (
@@ -506,7 +536,7 @@ def _light_element(index: int, kind: str, pos: np.ndarray, direction: np.ndarray
     f' diffuse="{" ".join(f"{c:.6g}" for c in color)}" intensity="{num(light, "intensity", 1.0):.6g}"'
   )
   if light.get("range") is not None:
-    attrs += f' range="{num(light, "range", 0.0):.6g}"'
+    attrs += f' range="{num(light, "range", 0.0) * range_scale:.6g}"'
   if kind == "spot":
     outer = num(obj(light, "spot"), "outerConeAngle", math.pi / 4.0)
     attrs += f' cutoff="{math.degrees(outer):.6g}"'

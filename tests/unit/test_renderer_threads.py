@@ -274,34 +274,6 @@ def test_probe_lights_read_the_grid_current_when_called(monkeypatch) -> None:
     lights()
 
 
-def test_a_software_warm_loads_every_output_view_s_modules(monkeypatch: pytest.MonkeyPatch) -> None:
-  """On the software traversal each output set is its own megakernel module (its output word):
-  `Renderer.warm(nearby=..., nearby_outputs=...)` plans the sets' first-frame Warp modules first
-  and loads them, so a renderer of each set then finds every module of its first frame loaded."""
-  from raywarp.core.pipeline import warmup
-
-  scene = rw.upload(_scene("sun", (0.8, 0.2, 0.1)), "cpu")
-  settings, cams = recipe("fast"), [rw.CameraSpec(fovy=50.0)]
-  sets = [rw.Outputs.of("rgb", "albedo"), rw.Outputs.of("depth")]
-  config = {"nworld": 1, "cameras": cams, "resolution": SIZE}
-  plan = rw.Renderer.warm(scene, **config, settings=settings, nearby=6, nearby_outputs=sets).result().nearby
-  assert plan is not None and plan.kind == "warp"
-  assert [c for c, _, _ in plan.modules[:2]] == ["outputs='albedo,rgb'", "outputs='depth'"]
-  cold: list[str] = []
-  load = warmup._load_module  # the loads, recorded: a module without a loaded exec compiles
-
-  def recorded(device: wp.DeviceLike, module: wp.Module, block_dim: int | None) -> None:
-    if not module.execs:
-      cold.append(module.name)
-    load(device, module, block_dim)
-
-  monkeypatch.setattr(warmup, "_load_module", recorded)
-  for o in sets:
-    with rw.Renderer(scene, **config, settings=settings.replace(outputs=o)) as r:
-      r.wait_compiles()
-  assert not cold
-
-
 def test_a_gi_build_with_the_settings_gi_off_lists_no_relight_kernel() -> None:
   """An OptiX tier build compiles GI in whatever the settings (`Features.gi`); with GI off in the
   settings there is no relight build (`FrameContext.relight` None): a renderer of per-world light

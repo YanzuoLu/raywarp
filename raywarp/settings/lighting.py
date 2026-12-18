@@ -20,9 +20,10 @@ class Shadows:
     enabled: trace shadow rays for shadow-casting lights (C; off collapses the rest).
     samples: shadow rays per light; > 1 gives soft shadows from the light radius (C). Area lights
       and directional lights with an angular size (UsdLux DistantLight `angle`, an
-      environment sun's disc: `SceneOptions.env_sun`) get soft shadows from points on the light:
-      a fixed low-discrepancy set shifted per pixel and light (one sample: the hard shadow of its
-      center; deterministic per pixel and seed).
+      environment sun's disc: `SceneOptions.env_sun`) and bulbs get soft shadows from points on
+      the light: each pixel its own run of one low-discrepancy sequence, neighbouring pixels
+      complementary ones (screen-space blue noise; one sample: the hard shadow of its center;
+      deterministic per pixel and seed).
     max_casters: shadow rays only for the K strongest shadow casters per shading point (None:
       every light; at most 16) (C). The casters beyond K: scaled by the mean of 1 and the traced
       ones' contribution-weighted visibility, the strongest of them traced too and blended in by
@@ -45,7 +46,7 @@ class Shadows:
       (`aa.spp=1`). Off it costs nothing (the render's kernels are those of the setting off); on,
       the render writes the position (float32) and normal outputs it reads (those not requested)
       and the deferred display shows the image. Run time (R): turning it on creates (OptiX) the
-      modules of the new output word, or compiles (software) its megakernel, once.
+      modules of the new output word, or compiles (software) its render kernel, once.
   """
 
   enabled: bool = True
@@ -53,6 +54,8 @@ class Shadows:
   max_casters: int | None = setting(4, ge=1, le=16)
   translucent: Literal["off", "transmittance", "clear"] = "transmittance"
   area_rays: int = runtime_field(0, ge=0, le=64)
+  filter: Literal["off", "penumbra"] = runtime_field("off")
+  temporal_compaction: bool = runtime_field(False)
 
   def __post_init__(self) -> None:
     """Validates the group (ValueError for an invalid value)."""
@@ -71,7 +74,7 @@ class Lights:
       `shadows.samples` points on the light (compiled in when the scene has area lights or
       `light.shape` is declared per world) (C).
     light_grid: shade only the lights visible from the point's cell of a static light visibility
-      grid built on the first render; "auto" = on from `resolve.GRID_MIN_LIGHTS` (8) lights,
+      grid built on the first render; "auto" = on from `resolve.GRID_MIN_LIGHTS` (17) lights,
       where culling pays for the grid's lookup (C).
     light_grid_cell: cell size of the light visibility grid [m], a minimum: a large scene's cell
       grows to bound the grid's cells and its bake's cost (lattice points x lights,
@@ -117,8 +120,19 @@ class Lights:
       grows with the moving instances near what the pixels see (none: only the depth output). It
       reconstructs view-space points as a pinhole camera's (an orthographic, fisheye or distorted
       camera gets an approximate occlusion). Run time (R), but turning it on without a requested
-      depth adds that output: on the software path a megakernel of the new output word compiles
+      depth adds that output: on the software path a render kernel of the new output word compiles
       once, on OptiX a module of it is created.
+    rtao: 1-spp ray-traced ambient occlusion pass (`shade/ao/rtao.py`) modulating indirect diffuse
+      and specular occlusion (R).
+    rtao_radius: maximum ray length [m] for short RTAO occlusion rays (R).
+    rtao_strength: occlusion modulation strength in [0, 2] for RTAO (R).
+    multi_bounce_ao: multi-bounce diffuse ambient occlusion approximation recovering colored
+      indirect bounce energy in occluded crevices (R).
+    directional_specular_ao: bent-cone directional specular ambient occlusion on environment and
+      reflection lobes (R).
+    light_bvh: hierarchical Light BVH traversal for scenes with many lights
+      (`core/shade/lights/bvh.py`): "auto" (on above `LIGHT_BVH_MIN_LIGHTS`), True (always on),
+      or False (off) (C).
   """
 
   area_lights: Literal["point", "ltc"] = "ltc"
@@ -131,6 +145,12 @@ class Lights:
   max_exact: int | None = setting(4, ge=1, le=16)
   visible_lights: bool = runtime_field(True)
   contact_ao: float = runtime_field(0.0, ge=0, le=1)
+  rtao: bool = runtime_field(False)
+  rtao_radius: float = runtime_field(0.5, gt=0.0, lt=math.inf)
+  rtao_strength: float = runtime_field(1.0, ge=0.0, le=2.0)
+  multi_bounce_ao: bool = runtime_field(True)
+  directional_specular_ao: bool = runtime_field(True)
+  light_bvh: Tri = "auto"
 
   def __post_init__(self) -> None:
     """Validates the group (ValueError for an invalid value)."""

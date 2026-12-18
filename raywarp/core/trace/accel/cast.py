@@ -19,8 +19,8 @@ from __future__ import annotations
 import warp as wp
 
 from raywarp.core.kernels import native
-from raywarp.core.kernels.abi import counters
-from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, no_hit, world_transmit
+from raywarp.core.kernels.abi import counters, toggles
+from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, casts_shadow, no_hit, world_transmit
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.trace.accel.instances import (
   SHARED_TREE,
@@ -255,7 +255,8 @@ def _stack_cast(candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree
           # Any-hit queries keep the exact bound (their meshes test it directly).
           hit = candidate(geo, worldid, tree, prim, ray, wp.where(wp.static(first_hit), best.dist, cut))
           if wp.static(first_hit):
-            if hit.dist >= 0.0 and hit.dist < best.dist:
+            # Shadow / occlusion rays pass the instances casting no shadow (`types.NO_SHADOW`).
+            if hit.dist >= 0.0 and hit.dist < best.dist and casts_shadow(geo, hit.instance_id):
               if wp.static(counted):
                 count_walk(geo, worldid, column, walk.nodes, ncandidate, walk.drops)
               return hit
@@ -280,6 +281,7 @@ def make_shadow_cast(  # noqa: C901 (the walk's compile-time forms: counted, wor
   cut_away: CutAway | None,
   bound: int = 0,
   world_optics: bool = False,
+  switch_translucent: bool = False,
 ):
   """cast_shadow(geo, worldid, ray) -> RGB transmittance: the any-hit walk of `make_cast_ray`
   whose translucent candidates (`instances.translucent_caster`) multiply their shadow transmittance
@@ -333,7 +335,12 @@ def make_shadow_cast(  # noqa: C901 (the walk's compile-time forms: counted, wor
           if wp.static(counted):
             ncandidate += 1
           hit = candidate(geo, worldid, tree, prim, ray, ray.max_dist)
-          if hit.dist >= 0.0 and hit.dist < ray.max_dist:
+          if hit.dist >= 0.0 and hit.dist < ray.max_dist and casts_shadow(geo, hit.instance_id):
+            if wp.static(switch_translucent):
+              if (geo.rt.flags & wp.static(toggles.TRANSLUCENT_SHADOWS)) == 0:
+                if wp.static(counted):
+                  count_walk(geo, worldid, column, walk.nodes, ncandidate, walk.drops)
+                return wp.vec3(0.0)
             if wp.static(world_optics):
               # The world's transmittance read once (the per-instance form's two reads measured
               # slower with per-world entries on A100).

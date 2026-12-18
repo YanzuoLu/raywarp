@@ -22,10 +22,12 @@ def register(sub: Sub) -> None:
 
 def run(args: argparse.Namespace) -> int:
   """Bakes; prints the scene's counts."""
-  import raywarp.formats.usd  # noqa: PLC0415  # the usd extra
-
+  if args.threads is not None and args.threads < 1:
+    raise SystemExit(f"raywarp prepare: --threads must be >= 1, got {args.threads}")
   out = args.out or args.source.with_suffix(".rayw")
-  if out.suffix != ".rayw":
+  if out.suffix.lower() != ".rayw":
     raise SystemExit(f"raywarp prepare: {out}: the output is a .rayw file")
-  print(f"{out}: {raywarp.formats.usd.bake(args.source, out, threads=args.threads)}")
+  from raywarp.formats import usd  # noqa: PLC0415  # the usd extra
+
+  print(f"{out}: {usd.bake(args.source, out, threads=args.threads)}")
   return 0

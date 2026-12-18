@@ -30,6 +30,7 @@ from raywarp.viewer.scenes import mjcf_views
 if TYPE_CHECKING:
   import mujoco
   import mujoco_warp as mjw
+  from _pick_place import PickPlace
   from shape_extensions import IntVar
 
 REPO: Final = Path(__file__).resolve().parents[2]
@@ -96,6 +97,9 @@ class Stage:
     mjm: the MuJoCo model (MJCF scenes).
     m: the MuJoCo Warp model (MJCF scenes).
     extent: the scene's bounding radius (world units).
+    motion: a Franka Panda scene's scripted pick-and-place (`_pick_place.py`), played instead of
+      the physics.
+    frame: the frames stepped so far.
   """
 
   gpu: rw.GpuScene
@@ -104,13 +108,21 @@ class Stage:
   sim: mjw.Data | None = None
   mjm: mujoco.MjModel | None = None
   m: mjw.Model | None = None
+  motion: PickPlace | None = None
+  frame: int = 0
 
   def step(self) -> None:
-    """Advances the simulation one step (nothing for a static scene)."""
-    if self.m is not None and self.sim is not None:
-      import mujoco_warp as mjw  # noqa: PLC0415  # the mujoco extra, MJCF scenes only
+    """Advances the scene one frame: the scripted motion, else one simulation step (nothing for
+    a static scene)."""
+    if self.m is None or self.sim is None:
+      return
+    self.frame += 1
+    if self.motion is not None:
+      self.motion.pose(self.m, self.sim, self.frame / FPS)
+      return
+    import mujoco_warp as mjw  # noqa: PLC0415  # the mujoco extra, MJCF scenes only
 
-      mjw.step(self.m, self.sim)
+    mjw.step(self.m, self.sim)
 
 
 def load_scene(scene: str, nworld: int, lighting: rw.Lighting | None = None) -> Stage:
@@ -141,17 +153,33 @@ def host_scene(path: Path) -> rw.Scene:
 
 
 def _load_mjcf(path: Path, nworld: int, view: View | None) -> Stage:
-  """An MJCF model in `nworld` worlds of MuJoCo Warp, at rest."""
+  """An MJCF model in `nworld` worlds of MuJoCo Warp, at rest; a Franka Panda scene (a `hand`
+  body) plays a scripted pick-and-place per world (`_pick_place.py`) instead of the physics."""
   import mujoco  # noqa: PLC0415  # the mujoco extra, on use
   import mujoco_warp as mjw  # noqa: PLC0415
+  from _pick_place import PickPlace  # noqa: PLC0415  # the mujoco extra, on use
 
   import raywarp.integrations.mujoco  # noqa: PLC0415
 
   mjm = mujoco.MjModel.from_xml_path(str(path))
   m, d = mjw.put_model(mjm), mjw.make_data(mjm, nworld=nworld)
+  motion = PickPlace(mjm, nworld) if mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "hand") >= 0 else None
+  if motion is not None:
+    motion.pose(m, d, 0.0)
   mjw.forward(m, d)
   gpu = raywarp.integrations.mujoco.scene(mjm, m, d)
-  return Stage(gpu, view or mjcf_view(mjm), float(mjm.stat.extent), d, mjm, m)
+  view = pivoted(view or mjcf_view(mjm), mjm.stat.center)
+  return Stage(gpu, view, float(mjm.stat.extent), d, mjm, m, motion)
+
+
+def pivoted(view: View, centre: Sequence[float] | np.ndarray) -> View:
+  """`view` with its target moved along its line of sight to the point nearest `centre`: the
+  same picture, but orbits (`orbit_pose`) turn about the model instead of a point beside it."""
+  eye = np.asarray(view[0], float)
+  ahead = np.asarray(view[1], float) - eye
+  ahead /= np.linalg.norm(ahead)
+  target = eye + ahead * max(float(np.dot(np.asarray(centre, float) - eye, ahead)), 0.1)
+  return (view[0], (float(target[0]), float(target[1]), float(target[2])), view[2])
 
 
 def mjcf_view(mjm: mujoco.MjModel) -> View:

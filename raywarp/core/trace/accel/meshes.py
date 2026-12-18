@@ -72,7 +72,7 @@ def quat_z2vec(
   vec: wp.vec3,
 ) -> wp.quat:
   """MuJoCo quaternion of the shortest rotation taking the z axis to `vec`."""
-  quat = wp.quat(0.0, 0.0, 0.0, 1.0)
+  quat = wp.quat(1.0, 0.0, 0.0, 0.0)
 
   # normalize vector; if too small, no rotation
   norm = wp.length(vec)
@@ -87,7 +87,7 @@ def quat_z2vec(
   if a < MJ_MINVAL:
     # opposite: 180 deg rotation around x axis
     if vec[2] < 0.0:
-      quat = wp.quat(1.0, 0.0, 0.0, 0.0)
+      quat = wp.quat(0.0, 1.0, 0.0, 0.0)
     return quat
 
   # make quaternion from angle and axis

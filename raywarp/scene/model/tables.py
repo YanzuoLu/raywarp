@@ -24,6 +24,7 @@ from raywarp.scene.model.types import (
   PixelType,
   Rows,
   TextureRef,
+  pixel_itemsize,
 )
 
 
@@ -569,8 +570,10 @@ class Images(Table):
         break
       offset -= len(blob)
       blob = tail
-    # Images start and end ALIGN-aligned in the blob: the rest of it is whole texels.
-    texels = blob[offset:].view(PIXEL_DTYPES[PixelType(int(self.pixel[i]))])
+    pixel = PixelType(int(self.pixel[i]))
+    dtype = PIXEL_DTYPES[pixel]
     start = sum(max(1, h >> lv) * max(1, w >> lv) * c for lv in range(level))
     hl, wl = max(1, h >> level), max(1, w >> level)
+    total_nbytes = (start + hl * wl * c) * pixel_itemsize(pixel)
+    texels = blob[offset : offset + total_nbytes].view(dtype)
     return texels[start : start + hl * wl * c].reshape(hl, wl, c)

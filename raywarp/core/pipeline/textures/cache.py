@@ -31,15 +31,22 @@ from raywarp.core.pipeline.textures.formats import Level, level_shapes
 from raywarp.scene.images import mips
 from raywarp.scene.model.types import Json
 
-# A host image level: (h, w, channels) uint8 / float16 texels.
-type HostLevel = Level[np.uint8] | Level[np.float16]
+# Stored block-compression format ("none": uncompressed).
+type StoredCompression = Literal["none", "bc1", "bc4", "bc5", "bc7"]
+# An uncompressed host image level: (h, w, channels) uint8 / float16 texels.
+type UncompressedLevel = Level[np.uint8] | Level[np.float16]
+# A block-compressed host image level: flat 1D uint8 BC blocks.
+type CompressedLevel = np.ndarray[[int], np.dtype[np.uint8]]
+# A host image level: uncompressed texels or flat 1D uint8 BC blocks.
+type HostLevel = UncompressedLevel | CompressedLevel
 
 # Bumped when a texel file's layout or an entry's fields change.
-TEXEL_FORMAT: Final = 2
+TEXEL_FORMAT: Final = 1
 # A content digest (hexadecimal: it names a texel file).
 _HEX: Final = re.compile(r"[0-9a-f]+")
 _DTYPES: Final = {"uint8": np.uint8, "float16": np.float16}
 _ITEMSIZE: Final = {"uint8": 1, "float16": 2}
+_COMPRESSIONS: Final = ("none", "bc1", "bc4", "bc5", "bc7")
 
 
 @final
@@ -51,9 +58,10 @@ class TexelFile(NamedTuple):
       bake caches' texture digest, `bake_cache.register_texture`).
     shape: level 0's (h, w, channels).
     dtype: "uint8" or "float16".
-    srgb8: 8-bit sRGB RGBA or one-channel levels, decoded by the texture unit before filtering
-      (CUDA).
+    srgb8: 8-bit sRGB RGBA or one-channel levels (or BC1/BC7 sRGB), decoded by the texture unit
+      before filtering (CUDA).
     address: (u, v) address modes (`wp.TextureAddressMode` values).
+    compression: "none" (uncompressed) or block-compressed format ("bc1", "bc4", "bc5", "bc7").
   """
 
   digest: str
@@ -61,6 +69,7 @@ class TexelFile(NamedTuple):
   dtype: Literal["uint8", "float16"]
   srgb8: bool
   address: tuple[int, int]
+  compression: StoredCompression = "none"
 
 
 @final
@@ -75,9 +84,13 @@ class Entry(NamedTuple):
 @functools.cache
 def _code() -> str:
   """`code_digest` of the modules deciding a texture's host levels (`uploader` imported here:
-  it imports this module)."""
+  it imports this module; `compressed.py` read from disk without importing Warp BC kernels)."""
   modules = (importlib.import_module("raywarp.core.pipeline.textures.uploader"), formats, mips)
-  return code_digest((f"{m.__name__}.py", Path(m.__file__).read_bytes()) for m in modules if m.__file__ is not None)
+  sources = [(f"{m.__name__}.py", Path(m.__file__).read_bytes()) for m in modules if m.__file__ is not None]
+  sources.insert(
+    1, ("raywarp.core.pipeline.textures.compressed.py", Path(__file__).with_name("compressed.py").read_bytes())
+  )
+  return code_digest(sources)
 
 
 def _texel_path(cache: Path, digest: str) -> Path:
@@ -85,18 +98,61 @@ def _texel_path(cache: Path, digest: str) -> Path:
   return cache / f"{digest}-t{TEXEL_FORMAT}-{_code()}.npy"
 
 
-def save_levels(cache: Path, levels: Sequence[HostLevel], texels: TexelFile) -> None:
-  """Writes `levels` (one flat array, level after level) to their texel file, unless it exists."""
+def save_levels(cache: Path, levels: Sequence[object], texels: TexelFile) -> None:
+  """Writes `levels` (one flat array, level after level) to their texel file, unless it exists.
+  Device-resident BC block arrays (`wp.array`) are copied to host only on a cache miss."""
   path = _texel_path(cache, texels.digest)
   if path.exists():
     return
-  flat = np.concatenate([lv.reshape(-1) for lv in levels])
+  host_levels: list[np.ndarray] = []
+  for lv in levels:
+    if isinstance(lv, np.ndarray):
+      host_levels.append(lv.reshape(-1))
+    else:
+      from raywarp.core.pipeline.platform.device import host_copy  # noqa: PLC0415
+
+      host_levels.append(host_copy(lv).view(np.uint8).reshape(-1))  # pyrefly: ignore[bad-argument-type]
+  flat = np.concatenate(host_levels)
   write_atomic(path, lambda f: np.save(f, flat, allow_pickle=False), "texture cache")
+
+
+# Supported block-compressed texture formats ("none": uncompressed).
+type BCFormat = Literal["bc1", "bc4", "bc5", "bc7"]
+BC_FORMATS: Final = ("bc1", "bc4", "bc5", "bc7")
+_BLOCK_BYTES: Final[dict[BCFormat, int]] = {"bc1": 8, "bc4": 8, "bc5": 16, "bc7": 16}
+
+
+def bc_level_shapes(width: int, height: int) -> list[tuple[int, int, int]]:
+  """Mip level `(w, h, 1)` shapes for a 4-aligned BC texture, stopping before any level `< 4x4`
+  or not divisible by 4 so every level maps exactly to CUDA block dimensions `(w // 4, h // 4)`."""
+  shapes: list[tuple[int, int, int]] = []
+  for lw, lh, d in level_shapes(width, height):
+    if lw < 4 or lh < 4 or lw % 4 != 0 or lh % 4 != 0:
+      break
+    shapes.append((lw, lh, d))
+  return shapes
+
+
+def compressed_level_bytes(fmt: BCFormat, width: int, height: int) -> int:
+  """Encoded byte size of one `(width, height)` mip level in format `fmt`."""
+  bx = (max(width, 1) + 3) // 4
+  by = (max(height, 1) + 3) // 4
+  return bx * by * _BLOCK_BYTES[fmt]
+
+
+def compressed_chain_bytes(fmt: BCFormat, width: int, height: int, nlevels: int | None = None) -> int:
+  """Total encoded byte size across `nlevels` BC mip levels (None: all `bc_level_shapes`)."""
+  shapes = bc_level_shapes(width, height)
+  if nlevels is not None:
+    shapes = shapes[:nlevels]
+  return sum(compressed_level_bytes(fmt, lw, lh) for lw, lh, _ in shapes)
 
 
 def level_bytes(texels: TexelFile) -> int:
   """Bytes of every host level of `texels` (its texel file's payload)."""
   h, w, c = texels.shape
+  if texels.compression != "none":
+    return compressed_chain_bytes(texels.compression, w, h)
   return sum(lw * lh * c for lw, lh, _ in level_shapes(w, h)) * _ITEMSIZE[texels.dtype]
 
 
@@ -112,9 +168,19 @@ def load_levels(
   0.73-0.74 s."""
   path = _texel_path(cache, texels.digest)
   h, w, c = texels.shape
-  shapes = level_shapes(w, h)
-  total = sum(lw * lh * c for lw, lh, _ in shapes)
-  dtype = _DTYPES[texels.dtype]
+  comp = texels.compression
+  if comp != "none":
+    shapes = bc_level_shapes(w, h)
+    sizes = [compressed_level_bytes(comp, lw, lh) for lw, lh, _ in shapes]
+    total = sum(sizes)
+    dtype: type[np.uint8] | type[np.float16] = np.uint8
+    itemsize = 1
+  else:
+    shapes = level_shapes(w, h)
+    sizes = [lw * lh * c for lw, lh, _ in shapes]
+    total = sum(sizes)
+    dtype = _DTYPES[texels.dtype]
+    itemsize = _ITEMSIZE[texels.dtype]
   try:
     with path.open("rb") as f:
       version = np.lib.format.read_magic(f)
@@ -125,7 +191,7 @@ def load_levels(
       if into is None:
         flat = np.fromfile(f, dtype=dtype, count=total)
       else:
-        target = into[: total * _ITEMSIZE[texels.dtype]]
+        target = into[: total * itemsize]
         flat = target.view(dtype) if f.readinto(memoryview(target)) == target.nbytes else np.empty(0, dtype)
   except FileNotFoundError:
     return None
@@ -136,9 +202,14 @@ def load_levels(
     return None
   levels: list[HostLevel] = []
   at = 0
-  for lw, lh, _ in shapes:
-    levels.append(cast("HostLevel", flat[at : at + lw * lh * c].reshape(lh, lw, c)))
-    at += lw * lh * c
+  if comp != "none":
+    for nbytes in sizes:
+      levels.append(cast("HostLevel", flat[at : at + nbytes]))
+      at += nbytes
+  else:
+    for (lw, lh, _), count in zip(shapes, sizes, strict=True):
+      levels.append(cast("HostLevel", flat[at : at + count].reshape(lh, lw, c)))
+      at += count
   return levels
 
 
@@ -182,11 +253,15 @@ def _texel_file(fields: Json) -> TexelFile:
   """
   if not isinstance(fields, list) or len(fields) != len(TexelFile._fields):
     raise ValueError(f"texels {fields!r}")
-  digest, shape, dtype, srgb8, address = fields
+  digest, shape, dtype, srgb8, address, comp = fields
   if not (isinstance(digest, str) and _HEX.fullmatch(digest)) or not isinstance(srgb8, bool):
     raise ValueError(f"texels {fields!r}")
   if dtype not in ("uint8", "float16"):
     raise ValueError(f"texels {fields!r}")
+  if not isinstance(comp, str) or comp not in _COMPRESSIONS:
+    raise ValueError(f"texels {fields!r}")
   h, w, c = _ints(shape, 3)
   u, v = _ints(address, 2)
-  return TexelFile(digest, (h, w, c), "uint8" if dtype == "uint8" else "float16", srgb8, (u, v))
+  return TexelFile(
+    digest, (h, w, c), "uint8" if dtype == "uint8" else "float16", srgb8, (u, v), cast("StoredCompression", comp)
+  )

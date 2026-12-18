@@ -35,6 +35,7 @@ from raywarp.core.kernels.abi.rays import FlexPart
 from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.pipeline.gpu_scene.deformables import surface_triangles
 from raywarp.core.pipeline.platform.device import host_copy
+from raywarp.core.shade.materials.octahedral import pack_unit
 from raywarp.core.trace.accel.packed import PackedNodes
 
 if TYPE_CHECKING:
@@ -60,6 +61,7 @@ def part_table(
   material: wp.array[int],
   nface: wp.array[int],
   uvadr: wp.array[int],
+  normaladr: wp.array[int],
   mesh: wp.array[wp.uint64],
   # Out:
   part_out: wp.array[FlexPart],
@@ -72,6 +74,7 @@ def part_table(
   out.material = material[p]
   out.nface = nface[p]
   out.uvadr = uvadr[p]
+  out.normaladr = normaladr[p]
   part_out[p] = out
 
 
@@ -106,13 +109,15 @@ def face_normals(
   # Out:
   normal_out: wp.array2d[wp.vec3],
 ):
-  """Unit normal of thick-surface triangle f in world w."""
+  """Unit normal of surface triangle f in world w (zero for degenerate triangles)."""
   worldid, f = wp.tid()
   face = faces[f]
   v0 = batched(vert_in, worldid, face[0])
   v1 = batched(vert_in, worldid, face[1])
   v2 = batched(vert_in, worldid, face[2])
-  normal_out[worldid, f] = wp.normalize(wp.cross(v1 - v0, v2 - v0))
+  c = wp.cross(v1 - v0, v2 - v0)
+  c_len = wp.length(c)
+  normal_out[worldid, f] = c / c_len if c_len > 1.0e-12 else wp.vec3(0.0)
 
 
 @wp.kernel
@@ -131,7 +136,8 @@ def vertex_normals(
   n = wp.vec3(0.0)
   for k in range(vert_faceadr[v], vert_faceadr[v + 1]):
     n += face_normal[worldid, vert_face[k]]
-  normal_out[worldid, v] = wp.normalize(n)
+  n_len = wp.length(n)
+  normal_out[worldid, v] = n / n_len if n_len > 1.0e-12 else wp.vec3(0.0, 0.0, 1.0)
 
 
 @wp.kernel
@@ -145,11 +151,14 @@ def thick_surface_points(
   # In:
   normal_in: wp.array2d[wp.vec3],
   nface: int,
+  normaladr: int,
   # Out:
   point_out: wp.array[wp.vec3],
+  normal_out: wp.array[wp.uint32],
 ):
-  """Triangle pair `workid` of world w (dim 2): a face's two offset copies, or a border's side
-  wall."""
+  """Triangle pair `workid` of world w (dim 2): a face's two offset copies with smooth corner
+  normals (respecting the bottom copy's `(0, 2, 1)` winding swap), or a border's side wall with
+  flat rim normals so sheet edges stay crisp."""
   worldid, workid = wp.tid()
   nelem = faces.shape[0]
   world_face_offset = worldid * nface
@@ -165,26 +174,51 @@ def thick_surface_points(
     point_out[base0 + 0] = v0 + radius * n0
     point_out[base0 + 1] = v1 + radius * n1
     point_out[base0 + 2] = v2 + radius * n2
+    normal_out[normaladr + base0 + 0] = pack_unit(n0)
+    normal_out[normaladr + base0 + 1] = pack_unit(n1)
+    normal_out[normaladr + base0 + 2] = pack_unit(n2)
     base1 = (world_face_offset + 2 * workid + 1) * 3
     point_out[base1 + 0] = v0 - radius * n0
     point_out[base1 + 1] = v1 - radius * n1
     point_out[base1 + 2] = v2 - radius * n2
+    # Bottom copy indices are wound `(base1 + 0, base1 + 2, base1 + 1)` -> corners (0, 2, 1).
+    normal_out[normaladr + base1 + 0] = pack_unit(-n0)
+    normal_out[normaladr + base1 + 1] = pack_unit(-n2)
+    normal_out[normaladr + base1 + 2] = pack_unit(-n1)
   else:
-    # Side wall of a boundary edge: two triangles spanning -radius..+radius.
+    # Side wall of a boundary edge: two triangles spanning -radius..+radius with flat rim normals.
     shellid = workid - nelem
     edge = borders[shellid]
     v0 = batched(vert_in, worldid, edge[0])
     v1 = batched(vert_in, worldid, edge[1])
     n0 = batched(normal_in, worldid, edge[0])
     n1 = batched(normal_in, worldid, edge[1])
+    p00 = v0 + radius * n0
+    p01 = v1 - radius * n1
+    p02 = v1 + radius * n1
     base0 = (world_face_offset + 2 * nelem + 2 * shellid) * 3
-    point_out[base0 + 0] = v0 + radius * n0
-    point_out[base0 + 1] = v1 - radius * n1
-    point_out[base0 + 2] = v1 + radius * n1
+    point_out[base0 + 0] = p00
+    point_out[base0 + 1] = p01
+    point_out[base0 + 2] = p02
+    c0 = wp.cross(p01 - p00, p02 - p00)
+    c0_len = wp.length(c0)
+    fn0 = pack_unit(c0 / c0_len if c0_len > 1.0e-12 else wp.vec3(0.0, 0.0, 1.0))
+    normal_out[normaladr + base0 + 0] = fn0
+    normal_out[normaladr + base0 + 1] = fn0
+    normal_out[normaladr + base0 + 2] = fn0
+    p10 = v1 - radius * n1
+    p11 = v0 + radius * n0
+    p12 = v0 - radius * n0
     base1 = (world_face_offset + 2 * nelem + 2 * shellid + 1) * 3
-    point_out[base1 + 0] = v1 - radius * n1
-    point_out[base1 + 1] = v0 + radius * n0
-    point_out[base1 + 2] = v0 - radius * n0
+    point_out[base1 + 0] = p10
+    point_out[base1 + 1] = p11
+    point_out[base1 + 2] = p12
+    c1 = wp.cross(p11 - p10, p12 - p10)
+    c1_len = wp.length(c1)
+    fn1 = pack_unit(c1 / c1_len if c1_len > 1.0e-12 else wp.vec3(0.0, 0.0, 1.0))
+    normal_out[normaladr + base1 + 0] = fn1
+    normal_out[normaladr + base1 + 1] = fn1
+    normal_out[normaladr + base1 + 2] = fn1
 
 
 @wp.kernel
@@ -193,16 +227,23 @@ def surface_points(
   faces: wp.array[wp.vec3i],
   # Data in:
   vert_in: wp.array2d[wp.vec3],
+  # In:
+  normal_in: wp.array2d[wp.vec3],
+  normaladr: int,
   # Out:
   point_out: wp.array[wp.vec3],
+  normal_out: wp.array[wp.uint32],
 ):
-  """Triangle f of world w of a closed surface (dim 3), as it is."""
+  """Triangle f of world w of a closed surface (dim 3), with smooth packed corner normals."""
   worldid, f = wp.tid()
   face = faces[f]
   base = (worldid * faces.shape[0] + f) * 3
   point_out[base + 0] = batched(vert_in, worldid, face[0])
   point_out[base + 1] = batched(vert_in, worldid, face[1])
   point_out[base + 2] = batched(vert_in, worldid, face[2])
+  normal_out[normaladr + base + 0] = pack_unit(batched(normal_in, worldid, face[0]))
+  normal_out[normaladr + base + 1] = pack_unit(batched(normal_in, worldid, face[1]))
+  normal_out[normaladr + base + 2] = pack_unit(batched(normal_in, worldid, face[2]))
 
 
 @wp.kernel
@@ -234,13 +275,14 @@ def _vertex_faces(faces: Triangles, nvert: int) -> tuple[Ids[int], Ids[int]]:
 class _Surface:
   """One part's triangle mesh over every world (see the module doc)."""
 
-  def __init__(self, d: Deformables, part: int, *, nworld: int, radius: float) -> None:
+  def __init__(self, d: Deformables, part: int, *, nworld: int, radius: float, normaladr: int) -> None:
     """Device topology of part `part` (of thickness `radius`) over `nworld` worlds; the mesh itself
     is made by `DeformableBvhs`."""
     device = d.radius.device
     self.dim = int(d.dim[part])
     self.radius = radius
     self.nworld = nworld
+    self.normaladr = normaladr
     self.faces = wp.array(d.faces[part], dtype=wp.vec3i, device=device)
     self.borders = wp.array(d.borders[part].reshape(-1, 2), dtype=wp.vec2i, device=device)
     self.nelem, nborder = len(d.faces[part]), len(d.borders[part])
@@ -256,15 +298,32 @@ class _Surface:
       bottom[:, :, [1, 2]] = bottom[:, :, [2, 1]]
     return index.reshape(-1)
 
-  def write[NRow: IntVar, NVert: IntVar](self, vert: Table[wp.vec3, NRow, NVert], normal: Table[wp.vec3, NRow, NVert]) -> None:
-    """Rewrites the triangles of every world from `vert` and its vertex normals `normal` (1 or
-    nworld rows)."""
+  def write[NRow: IntVar, NVert: IntVar](
+    self,
+    vert: Table[wp.vec3, NRow, NVert],
+    normal: Table[wp.vec3, NRow, NVert],
+    corner_normals: wp.array1d[wp.uint32],
+  ) -> None:
+    """Rewrites the triangles and packed octahedral corner normals of every world from `vert` and
+    its vertex normals `normal` (1 or nworld rows)."""
     device = self.points.device
     if self.dim == THICK_SURFACE:
-      inputs = [self.faces, self.borders, self.radius, vert, normal, self.nface]
-      wp.launch(thick_surface_points, dim=(self.nworld, self.nface // 2), inputs=inputs, outputs=[self.points], device=device)
+      inputs = [self.faces, self.borders, self.radius, vert, normal, self.nface, self.normaladr]
+      wp.launch(
+        thick_surface_points,
+        dim=(self.nworld, self.nface // 2),
+        inputs=inputs,
+        outputs=[self.points, corner_normals],
+        device=device,
+      )
     else:
-      wp.launch(surface_points, dim=(self.nworld, self.nface), inputs=[self.faces, vert], outputs=[self.points], device=device)
+      wp.launch(
+        surface_points,
+        dim=(self.nworld, self.nface),
+        inputs=[self.faces, vert, normal, self.normaladr],
+        outputs=[self.points, corner_normals],
+        device=device,
+      )
 
 
 @final
@@ -290,9 +349,18 @@ class DeformableBvhs[NWorld: IntVar, NDeformable: IntVar]:
     nvert = len(d.init_vert)
     self.group_root: wp.array[int, [NWorld, NDeformable]] = wp.full((nworld, n), -1, dtype=int, device=device)
     radius = host_copy(d.radius)  # one copy to the host for every part
-    self._surfaces = {i: _Surface(d, i, nworld=nworld, radius=float(radius[i])) for i in range(n) if d.dim[i] != 1}
-    thick = [d.faces[i] for i in self._surfaces if d.dim[i] == THICK_SURFACE]
-    faces = np.concatenate(thick) if thick else np.zeros((0, 3), np.int32)
+    normaladr_host = [-1] * n
+    self._surfaces: dict[int, _Surface] = {}
+    corner_cursor = 0
+    for i in range(n):
+      if d.dim[i] != 1:
+        s = _Surface(d, i, nworld=nworld, radius=float(radius[i]), normaladr=corner_cursor)
+        self._surfaces[i] = s
+        normaladr_host[i] = corner_cursor
+        corner_cursor += nworld * s.nface * 3
+    self.normals: wp.array1d[wp.uint32] = wp.zeros(max(corner_cursor, 1), dtype=wp.uint32, device=device)
+    surf_faces = [d.faces[i] for i in self._surfaces if len(d.faces[i])]
+    faces = np.concatenate(surf_faces) if surf_faces else np.zeros((0, 3), np.int32)
     adr, adjacent = _vertex_faces(faces, nvert)
     self._faces = wp.array(faces, dtype=wp.vec3i, device=device)
     self._vert_faceadr = wp.array(adr, dtype=int, device=device)
@@ -313,7 +381,8 @@ class DeformableBvhs[NWorld: IntVar, NDeformable: IntVar]:
     self.ids: wp.array[wp.uint64, [NDeformable]] = wp.array(ids, dtype=wp.uint64, device=device)
     self.parts = wp.zeros(max(n, 1), dtype=FlexPart, device=device)
     if n:
-      inputs = [d.rgba, d.material, d.nface, d.uvadr, self.ids]
+      normaladr_dev = wp.array(np.asarray(normaladr_host, np.int32), dtype=int, device=device)
+      inputs = [d.rgba, d.material, d.nface, d.uvadr, normaladr_dev, self.ids]
       wp.launch(part_table, dim=n, inputs=inputs, outputs=[self.parts], device=device)
     self.nodes = PackedNodes(self.ids, meshes=True)  # repacked after every refit
 
@@ -321,7 +390,8 @@ class DeformableBvhs[NWorld: IntVar, NDeformable: IntVar]:
     self, vert: Table[wp.vec3, NRow, NVert], normal: Table[wp.vec3, NRow, NVert] | None = None
   ) -> None:
     """Vertex normals (into `normal`, `vert`'s row count; None: the BVHs' own buffer) and every
-    surface's triangles from `vert`, without refitting (the OptiX backend refits its GASes)."""
+    surface's triangles + packed corner normals from `vert`, without refitting (the OptiX backend
+    refits its GASes)."""
     if normal is None:
       normal = self._normal[: vert.shape[0]]
     rows, nface = vert.shape[0], self._faces.shape[0]
@@ -335,7 +405,7 @@ class DeformableBvhs[NWorld: IntVar, NDeformable: IntVar]:
         device=self.device,
       )
     for s in self._surfaces.values():
-      s.write(vert, normal)
+      s.write(vert, normal, self.normals)
 
   def refit[NRow: IntVar, NVert: IntVar](self, vert: Table[wp.vec3, NRow, NVert]) -> None:
     """Rewrites the triangles from the (1 or nworld, nvert) vertices `vert` ("flex.vert") and

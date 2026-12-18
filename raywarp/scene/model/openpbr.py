@@ -68,7 +68,7 @@ COVERAGE: Final = {
     Status.APPROXIMATED,
     "weighted dielectric F0 with index-match zero; whole metal lobe scaled; Schlick and mixed-metal compensation approximate",
   ),
-  "specular_color": Coverage(Status.MISSING, "carried: the dielectric tint and the metal edge tint are not rendered"),
+  "specular_color": Coverage(Status.SUPPORTED, "dielectric F0 tint and metallic F82 edge tint"),
   "specular_roughness": Coverage(Status.SUPPORTED, "GGX alpha = r^2, roughened under an OpenPBR coat"),
   "specular_ior": Coverage(Status.SUPPORTED, "F0 (the ratio to `coat_ior` under an OpenPBR coat), Schlick Fresnel"),
   "specular_roughness_anisotropy": Coverage(
@@ -98,8 +98,12 @@ COVERAGE: Final = {
   ),
   "subsurface_weight": Coverage(Status.APPROXIMATED, "`subsurface_color` blended into the base color (the spec's LOD rule)"),
   "subsurface_color": Coverage(Status.APPROXIMATED, "the diffuse color under `subsurface_weight`"),
-  "subsurface_radius": Coverage(Status.MISSING, "no subsurface transport", ("subsurface_weight",)),
-  "subsurface_radius_scale": Coverage(Status.MISSING, "no subsurface transport", ("subsurface_weight",)),
+  "subsurface_radius": Coverage(
+    Status.APPROXIMATED, "screen-space Burley diffusion mean free path scale [m]", ("subsurface_weight",)
+  ),
+  "subsurface_radius_scale": Coverage(
+    Status.APPROXIMATED, "per-channel Burley diffusion mean free path multiplier", ("subsurface_weight",)
+  ),
   "subsurface_scatter_anisotropy": Coverage(Status.MISSING, "no subsurface transport", ("subsurface_weight",)),
   "fuzz_weight": Coverage(
     Status.APPROXIMATED,

@@ -48,6 +48,7 @@ import warp as wp
 
 from raywarp._base.types import ColorRule
 from raywarp.core.pipeline.gpu_scene.deformables import Deformables
+from raywarp.core.pipeline.platform import bake_cache
 
 if TYPE_CHECKING:
   from shape_extensions import Int, IntVar
@@ -413,5 +414,9 @@ class StaticPoses(Binding[None]):
     self, ids: Ids[NShared], *, pos: wp.array[wp.vec3, [NShared]], rot: wp.array[wp.mat33, [NShared]], sim: None
   ) -> None:
     """The shared instances' poses."""
-    pos.assign(self.poses.pos[ids])  # fancy indexing: a contiguous copy
-    rot.assign(self.poses.rot[ids])
+    p = np.ascontiguousarray(self.poses.pos[ids])
+    r = np.ascontiguousarray(self.poses.rot[ids])
+    pos.assign(p)
+    rot.assign(r)
+    bake_cache.register_array(pos, bake_cache.array_digest(p))
+    bake_cache.register_array(rot, bake_cache.array_digest(r))

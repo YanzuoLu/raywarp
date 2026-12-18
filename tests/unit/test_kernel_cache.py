@@ -5,8 +5,6 @@ import pytest
 from fixtures.conformance import module_loads
 
 import raywarp as rw
-from raywarp.core.kernels import pixel
-from raywarp.core.trace.rays.primary import PINHOLE
 
 XML = """
 <mujoco>
@@ -26,7 +24,7 @@ CHANGES = [
   ("performance.render_order", "world", False),
   ("post.tone_mapper", "aces", False),
   ("shadows.enabled", False, True),
-  ("aa.spp", 2, True),
+  ("aa.spp", 2, False),
   ("exposure.ev100", 14.0, False),
   ("reflections.max_roughness", 0.3, False),
   # Run-time switches of the deferred display: on under manual exposure they add its HDR / depth
@@ -42,15 +40,13 @@ def test_change_after_first_render(scene, field, value, compiled):
   opts = {"nworld": 2, "cam_res": (24, 16), "outputs": rw.Outputs.of("rgb", "seg")}
   s = scene(XML, **opts).render()
   features = s.r.features
-  kernel = pixel.megakernel(features, PINHOLE)
   s.r.update_settings(**{field: value})
   s.render()
   expected = scene(XML, **opts, **{field: value}).render()
   np.testing.assert_allclose(s.rgb(), expected.rgb(), atol=1.5 / 255)
   np.testing.assert_array_equal(s.seg(), expected.seg())
-  # Compile-time settings switch kernels; runtime ones keep the same Features and kernel.
+  # Compile-time settings update Features; runtime ones keep the same Features.
   assert (s.r.features != features) == compiled
-  assert (pixel.megakernel(s.r.features, PINHOLE) is not kernel) == compiled
 
 
 def test_same_features_share_a_kernel(scene):

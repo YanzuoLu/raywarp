@@ -124,7 +124,10 @@ def semantic_ids(
   """Semantic = the class of each pixel's segment (`classes[seg]`; background where seg < 0)."""
   w, p = wp.tid()
   s = seg[w, p]
-  semantic[w, p] = wp.where(s < 0, BACKGROUND_ID, classes[s])
+  if s < 0 or s >= classes.shape[0]:
+    semantic[w, p] = BACKGROUND_ID
+  else:
+    semantic[w, p] = classes[s]
 
 
 @wp.kernel

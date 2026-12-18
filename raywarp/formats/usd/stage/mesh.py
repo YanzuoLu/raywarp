@@ -25,6 +25,7 @@ from raywarp.scene.model.report import LoadReport
 
 # UV primvar names tried when the material names none (Omniverse / Maya / Blender exports).
 UV_NAMES: Final = ("st", "st0", "st_0", "UVMap", "uv", "map1", "UVW")
+UV1_NAMES: Final = ("st1", "st_1", "UVMap.001", "uv1", "uv_1", "map2")
 # Primvars read here or elsewhere (materials, flags); every other authored primvar is reported.
 _CONSUMED_PRIMVARS: Final = {"normals", "displayColor", "displayOpacity", "doNotCastShadows"}
 DISPLAY_COLOR: Final = "displayColor"
@@ -161,7 +162,7 @@ def _corner_index(interp: str, indices: Faces | None, nvalues: int, topo: Topolo
 
 
 def _primvar(api: UsdGeom.PrimvarsAPI, name: str, time: Time) -> Primvar | None:
-  """An authored, non-empty primvar (values reshaped to (n, components))."""
+  """An authored, non-empty primvar (values reshaped to (n, components) in float32)."""
   pv = api.GetPrimvar(name)
   if not pv or not pv.HasAuthoredValue():
     return None
@@ -169,23 +170,30 @@ def _primvar(api: UsdGeom.PrimvarsAPI, name: str, time: Time) -> Primvar | None:
   if values is None or len(values) == 0:
     return None
   indices = pv.GetIndices(time) if pv.IsIndexed() else None
-  v = np.asarray(values, np.float64)
+  v = np.asarray(values, np.float32)
   return Primvar(v.reshape(len(v), -1), pv.GetInterpolation(), None if indices is None else np.asarray(indices, dtype=np.int64))
 
 
 def material_subsets(prim: Usd.Prim, time: Time, report: LoadReport) -> list[tuple[Usd.Prim, Faces]]:
   """(GeomSubset prim, face indices) of the materialBind subsets of a mesh. A binding on a subset
   of another family is not a per-face binding (USD's and Hydra's rule): reported."""
-  for subset in UsdGeom.Subset.GetAllGeomSubsets(UsdGeom.Mesh(prim)):
-    sub = subset.GetPrim()
-    bound = any(r.GetName().startswith("material:binding") for r in sub.GetRelationships())
-    if bound and subset.GetFamilyNameAttr().Get() != "materialBind":
-      report.drop("GeomSubset.binding_outside_materialBind_family", sub)
-  subsets = []
-  for subset in UsdGeom.Subset.GetGeomSubsets(UsdGeom.Mesh(prim), UsdGeom.Tokens.face, "materialBind"):
+  subset_prims = [child for child in prim.GetChildren() if child.GetTypeName() == "GeomSubset"]
+  if not subset_prims:
+    return []
+  subsets: list[tuple[Usd.Prim, Faces]] = []
+  for sub in subset_prims:
+    subset = UsdGeom.Subset(sub)
+    family = subset.GetFamilyNameAttr().Get()
+    if family != "materialBind":
+      if any(n.startswith("material:binding") for n in sub.GetAuthoredPropertyNames()):
+        report.drop("GeomSubset.binding_outside_materialBind_family", sub)
+      continue
+    elem = subset.GetElementTypeAttr().Get()
+    if elem and elem != UsdGeom.Tokens.face:
+      continue
     faces = subset.GetIndicesAttr().Get(time)
     if faces is not None and len(faces):
-      subsets.append((subset.GetPrim(), np.asarray(faces, dtype=np.int64)))
+      subsets.append((sub, np.asarray(faces, dtype=np.int64)))
   return subsets
 
 
@@ -255,9 +263,12 @@ def _topology(mesh: UsdGeom.Mesh, time: Time, prim: Usd.Prim, report: LoadReport
     report.drop("Mesh.empty", prim)
     return None
   p = np.asarray(points, dtype=np.float32)
+  if not (np.isfinite(p.min()) and np.isfinite(p.max())):
+    report.drop("Mesh.points.non_finite", prim)
+    return None
   c = np.asarray(counts, dtype=np.int64)
   idx = np.asarray(indices, dtype=np.int64)
-  if int(c.sum()) != len(idx) or (len(idx) and (int(idx.max()) >= len(p) or int(idx.min()) < 0)):
+  if np.any(c < 0) or int(c.sum()) != len(idx) or (len(idx) and (int(idx.max()) >= len(p) or int(idx.min()) < 0)):
     report.drop("Mesh.invalid_topology", prim)
     return None
   if any(a.ValueMightBeTimeVarying() for a in (mesh.GetPointsAttr(), mesh.GetFaceVertexIndicesAttr())):
@@ -284,13 +295,13 @@ def _normals(read: _Read, mesh: UsdGeom.Mesh, p: Points) -> tuple[Normals | None
   if pv is None:
     n = mesh.GetNormalsAttr().Get(time)
     if n is not None and len(n):
-      pv = Primvar(np.asarray(n, np.float64).reshape(-1, 3), mesh.GetNormalsInterpolation(), None)
+      pv = Primvar(np.asarray(n, np.float32).reshape(-1, 3), mesh.GetNormalsInterpolation(), None)
   if pv is not None:
     idx = _corner_index(pv.interpolation, pv.indices, len(pv.values), topo)
     if idx is None:
       report.drop("Mesh.normals.size_mismatch", prim)
     else:
-      normals, normal_idx = pv.values.astype(np.float32).reshape(-1, 3), idx.astype(np.int32)
+      normals, normal_idx = np.ascontiguousarray(pv.values, dtype=np.float32).reshape(-1, 3), idx.astype(np.int32)
   scheme = mesh.GetSubdivisionSchemeAttr().Get()
   if scheme != UsdGeom.Tokens.none:
     report.approx(f"Mesh.subdivisionScheme.{scheme}(cage)", prim)
@@ -312,7 +323,7 @@ def display(
   color = opacity = None
   dc = _primvar(api, DISPLAY_COLOR, time)
   if dc is not None and len(dc.values):
-    mean = dc.values[:, :3].mean(axis=0)
+    mean = dc.values[:, :3].mean(axis=0, dtype=np.float64)
     if not np.isfinite(mean).all():
       report.drop("Mesh.primvars:displayColor.non_finite", prim)
     else:
@@ -324,7 +335,7 @@ def display(
       report.approx("Mesh.primvars:displayColor.averaged(prototype fallback)", prim)
   do = _primvar(api, "displayOpacity", time)
   if do is not None and len(do.values):
-    value = float(do.values.mean())
+    value = float(do.values.mean(dtype=np.float64))
     if not math.isfinite(value):
       report.drop("Mesh.primvars:displayOpacity.non_finite", prim)
     elif not 0.0 <= value <= 1.0:
@@ -346,7 +357,9 @@ def _report_primvars(api: UsdGeom.PrimvarsAPI, read: set[str | None], prim: Usd.
     report.approx("Mesh.skinning(bind_pose)", prim)
 
 
-def read_mesh(prim: Usd.Prim, time: Time, wanted: MeshNeeds, report: LoadReport) -> MeshData | None:
+def read_mesh(
+  prim: Usd.Prim, time: Time, wanted: MeshNeeds, report: LoadReport, *, need_display: bool = True
+) -> MeshData | None:
   """Reads and triangulates a UsdGeom.Mesh (None when it has no faces)."""
   mesh = UsdGeom.Mesh(prim)
   topology = _topology(mesh, time, prim, report)
@@ -360,11 +373,16 @@ def read_mesh(prim: Usd.Prim, time: Time, wanted: MeshNeeds, report: LoadReport)
   uvs, uv_idx, used_uv = _uv_set(read, names0)
   uvs1 = uv1_idx = used_uv1 = None
   if wanted.uv1 and wanted.uv1 != used_uv:
-    uvs1, uv1_idx, used_uv1 = _uv_set(read, (wanted.uv1,))
+    extra1 = tuple(n for n in UV1_NAMES if n != wanted.uv1 and n != used_uv)
+    names1 = (wanted.uv1, *extra1) if wanted.uv1 in UV1_NAMES else (wanted.uv1,)
+    uvs1, uv1_idx, used_uv1 = _uv_set(read, names1)
     if uvs1 is None:
       report.drop(f"Mesh.primvars:{wanted.uv1}.missing(second UV set)", prim)
   colors, color_idx = _colors(read, wanted)
-  display_color, display_opacity = display(api, time, report, prototype=wanted.inherit)
+  if need_display:
+    display_color, display_opacity = display(api, time, report, prototype=wanted.inherit)
+  else:
+    display_color = display_opacity = None
   _report_primvars(api, {used_uv, used_uv1, wanted.color}, prim, report)
   return MeshData(
     points=p,

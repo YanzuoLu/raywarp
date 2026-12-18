@@ -110,13 +110,13 @@ def test_subsurface_lod_and_gated_extras():
   """The subsurface color replaces the base color at weight 1 (the spec's LOD rule, reported);
   extras of a lobe that is off (fuzz color at fuzz weight 0) are not reported."""
   extras = OpenPbrExtras(
-    subsurface_weight=1.0, subsurface_color=(0.1, 0.2, 0.3), subsurface_radius=2.0, fuzz_color=(0.5, 0.5, 0.5)
+    subsurface_weight=1.0, subsurface_color=(0.1, 0.2, 0.3), subsurface_scatter_anisotropy=0.5, fuzz_color=(0.5, 0.5, 0.5)
   )
   d, report = _derive(Material(base_color=(0.9, 0.9, 0.9), extras=extras), Material())
   np.testing.assert_allclose(d.base[0, :3], [0.1, 0.2, 0.3], rtol=1e-7)
   assert tuple(d.base[1, :3]) == tuple(np.asarray((0.8, 0.8, 0.8), np.float32))
   assert report.approximated == {"gpu.material.subsurface_weight(subsurface_color as the diffuse color)": 1}
-  assert report.dropped == {"gpu.material.subsurface_radius": 1}
+  assert report.dropped == {"gpu.material.subsurface_scatter_anisotropy": 1}
 
 
 def test_emission_peak_and_tint():

@@ -72,8 +72,19 @@ def _solid(mats: Materials, extras: MaterialExtras) -> Column[np.bool_]:
   """(m,) solid glass: fully transmissive (a partial weight blends a dielectric into another base,
   e.g. MDL tinted plastics: its continuation ray stays straight, as the transmissive layers'
   blend treats it) and not thin-walled."""
-  full = material_values(mats, extras, "transmission_weight") >= _FULL_TRANSMISSION
-  return full & (np.asarray(mats.geometry_thin_walled) == 0)
+  tw = material_values(mats, extras, "transmission_weight")
+  not_thin = np.asarray(mats.geometry_thin_walled) == 0
+  partial = (tw > 0.5) & (tw < _FULL_TRANSMISSION) & not_thin
+  if np.any(partial):
+    import warnings
+
+    warnings.warn(
+      f"raywarp: {int(np.sum(partial))} non-thin-walled material(s) have 0.5 < transmission_weight < 0.999 "
+      "(rendered as straight-ray translucent plastic; set transmission_weight=1.0 for solid Snell refraction)",
+      RuntimeWarning,
+      stacklevel=3,
+    )
+  return (tw >= _FULL_TRANSMISSION) & not_thin
 
 
 def material_optics(scene: Scene) -> MaterialOptics:

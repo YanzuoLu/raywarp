@@ -245,6 +245,15 @@ class MjwBinding(Binding[mjw.Data]):
       out["light.attenuation"] = self.m.light_attenuation
     return out
 
+  def omm_static_slots(self) -> frozenset[str]:
+    """Model slots whose `mjw.Model` table is single-row (not batched across worlds): safe for
+    OptiX opacity micromap baking (`core/trace/omm_sources.py`) unless overridden via `PerWorld`."""
+    return frozenset(
+      slot
+      for slot, table in self._model_tables().items()
+      if table.ndim < BATCHED_NDIM or table.shape[0] <= 1
+    )
+
   @override
   def write_tables(self, sim: mjw.Data | None) -> None:
     """Tiles every batched K-row table of `m` (1 < K < nworld: MuJoCo Warp's domain

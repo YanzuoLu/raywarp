@@ -9,14 +9,15 @@ port: an SSH port forward carries it.
 
 Routes: GET `/` (the page) and its static files; GET `/api/state`; GET `/api/events?since=N` (the
 compile events after event N); GET `/api/stream` (the WebSocket); POST `/api/command` {type, ...}.
-The API needs the session token (`X-Viewer-Token` header, or `?token=` on the page URL, which the
-page passes on; the WebSocket, which cannot carry a header from a browser, takes `?token=`),
-unless the server was started without one.
+The API requires the session token (`Authorization: Bearer`, `X-Raywarp-Token`, `X-Viewer-Token`,
+an `HttpOnly` session cookie set on first header exchange, or `Sec-WebSocket-Protocol` on the
+WebSocket upgrade) unless the server was started without one, and rejects cross-origin requests.
 """
 
 from __future__ import annotations
 
 import concurrent.futures
+import http.cookies
 import http.server
 import json
 import secrets
@@ -24,6 +25,7 @@ import socket
 import socketserver
 import threading
 import time
+import typing
 import urllib.parse
 from collections.abc import Callable
 from importlib import resources
@@ -42,7 +44,16 @@ STATIC: Final = {
 }
 # Largest request body accepted [bytes] (a settings patch or a camera).
 MAX_BODY: Final = 1 << 20
+# Maximum concurrent client connections accepted by `ViewerServer`.
+MAX_CONNECTIONS: Final = 64
+# Socket read timeout for HTTP requests [s].
+REQUEST_TIMEOUT_S: Final = 30.0
 TOKEN_HEADER: Final = "X-Viewer-Token"
+RAYWARP_TOKEN_HEADER: Final = "X-Raywarp-Token"
+TOKEN_COOKIE: Final = "rw_viewer_token"
+WS_PROTOCOL: Final = "raywarp"
+WS_TOKEN_PREFIX: Final = "raywarp-token."
+_TOO_BUSY: Final = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 
 
 class RenderThread:
@@ -55,6 +66,7 @@ class RenderThread:
     self._pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="rw_viewer_render")
     self._lock = threading.Lock()
     self._busy: tuple[str, float] | None = None
+    self._closed = False
 
   def submit[T](self, work: Callable[[Session], T], what: str) -> concurrent.futures.Future[T]:
     """Queues `work(session)` (`what`: what `busy` calls it); its future."""
@@ -69,7 +81,10 @@ class RenderThread:
         with self._lock:
           self._busy = None
 
-    return self._pool.submit(run, self.session)
+    with self._lock:
+      if self._closed:
+        raise RuntimeError("viewer render thread is closed")
+      return self._pool.submit(run, self.session)
 
   def run[T](self, work: Callable[[Session], T], what: str) -> T:
     """`work(session)` on the render thread (waits; re-raises its exception)."""
@@ -82,9 +97,16 @@ class RenderThread:
     return None if busy is None else (busy[0], time.monotonic() - busy[1])
 
   def close(self) -> None:
-    """Releases the renderer and stops the thread."""
-    self.run(Session.close, "close")
-    self._pool.shutdown(wait=True)
+    """Releases the renderer and stops the thread (idempotent)."""
+    with self._lock:
+      if self._closed:
+        return
+      self._closed = True
+      future = self._pool.submit(Session.close, self.session)
+    try:
+      future.result()
+    finally:
+      self._pool.shutdown(wait=True)
 
 
 def _static(name: str) -> bytes:
@@ -97,16 +119,37 @@ def _events(since: int) -> list[dict[str, object]]:
   return [e.json() for e in WATCH.since(since)]
 
 
+def _same_host(origin_netloc: str, host_header: str, scheme: str) -> bool:
+  """Whether `origin_netloc` and `host_header` match in host and effective port."""
+  default_port = 443 if scheme == "https" else 80
+  try:
+    a = urllib.parse.urlsplit(f"{scheme}://{origin_netloc}")
+    b = urllib.parse.urlsplit(f"{scheme}://{host_header}")
+    if a.username is not None or a.password is not None or b.username is not None or b.password is not None:
+      return False
+    return (a.hostname or "").lower() == (b.hostname or "").lower() and (a.port or default_port) == (b.port or default_port)
+  except ValueError:
+    return False
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
   """One request (the server's `render` and `token` attributes)."""
 
   protocol_version = "HTTP/1.1"
+  _auth_set_cookie: str | None = None
+  _ws_protocol: str | None = None
 
   def _viewer(self) -> ViewerServer:
     """The server (a `ViewerServer`)."""
     if not isinstance(self.server, ViewerServer):
       raise TypeError("Handler serves a ViewerServer")
     return self.server
+
+  @typing.override
+  def setup(self) -> None:
+    """Applies the HTTP socket timeout after initializing request streams."""
+    super().setup()
+    self.connection.settimeout(self._viewer().request_timeout)
 
   def log_message(self, format: str, *args: object) -> None:  # the base class's signature
     """Quiet: the frames would flood the terminal (errors go to the browser)."""
@@ -121,6 +164,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
       self.send_header("Connection", "close")
       self.close_connection = True
     self.send_header("Cache-Control", "no-store")
+    if status < 400 and self._auth_set_cookie:
+      self.send_header("Set-Cookie", self._auth_set_cookie)
+      self._auth_set_cookie = None
     for k, v in (headers or {}).items():
       self.send_header(k, v)
     self.end_headers()
@@ -130,15 +176,85 @@ class Handler(http.server.BaseHTTPRequestHandler):
     """A JSON response."""
     self._send(status, json.dumps(value).encode(), "application/json")
 
-  def _authorized(self, query: str = "") -> bool:
-    """Whether the request carries the session token, in its header or (`query`: the URL's query,
-    the WebSocket's) `?token=` (always, without one)."""
+  def _origin_allowed(self) -> bool:
+    """Rejects cross-origin browser requests; allows missing `Origin` or same-origin `Host`."""
+    origin = self.headers.get("Origin")
+    if origin is None:
+      return True
+    parsed = urllib.parse.urlsplit(origin)
+    host = (self.headers.get("Host") or "").strip()
+    if (
+      parsed.scheme not in ("http", "https")
+      or not parsed.netloc
+      or parsed.path
+      or parsed.query
+      or parsed.fragment
+      or not host
+      or not _same_host(parsed.netloc, host, parsed.scheme)
+    ):
+      self._json(403, {"error": "cross-origin request rejected"})
+      return False
+    return True
+
+  def _header_token(self) -> str:
+    """The token from `Authorization: Bearer`, `X-Raywarp-Token` or `X-Viewer-Token`."""
+    auth = (self.headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+      return auth[7:].strip()
+    return (self.headers.get(RAYWARP_TOKEN_HEADER) or self.headers.get(TOKEN_HEADER) or "").strip()
+
+  def _cookie_token(self) -> str:
+    """The token from the `HttpOnly` session cookie, if present."""
+    raw = self.headers.get("Cookie")
+    if not raw:
+      return ""
+    jar: http.cookies.SimpleCookie = http.cookies.SimpleCookie()
+    try:
+      jar.load(raw)
+    except http.cookies.CookieError:
+      return ""
+    morsel = jar.get(TOKEN_COOKIE)
+    return morsel.value if morsel is not None else ""
+
+  def _ws_protocol_token(self) -> tuple[str, str | None]:
+    """(token, safe protocol to echo) extracted from `Sec-WebSocket-Protocol`.
+    Never echoes a `raywarp-token.<SECRET>` subprotocol back to the client."""
+    raw = self.headers.get("Sec-WebSocket-Protocol") or ""
+    offered = [part.strip() for part in raw.split(",") if part.strip()]
+    selected = WS_PROTOCOL if WS_PROTOCOL in offered else None
+    for proto in offered:
+      if proto.startswith(WS_TOKEN_PREFIX):
+        return proto[len(WS_TOKEN_PREFIX) :], selected
+    return "", selected
+
+  def _authorized(self, *, websocket_upgrade: bool = False) -> bool:
+    """Whether the request carries the session token via header, `HttpOnly` cookie or WebSocket
+    subprotocol."""
+    self._auth_set_cookie = None
+    self._ws_protocol = None
     token = self._viewer().token
     if not token:
+      if websocket_upgrade:
+        _, self._ws_protocol = self._ws_protocol_token()
       return True
-    given = self.headers.get(TOKEN_HEADER) or urllib.parse.parse_qs(query).get("token", [""])[0]
-    if secrets.compare_digest(given.encode(), token.encode()):
+    expected = token.encode()
+    header_tok = self._header_token()
+    if header_tok and secrets.compare_digest(header_tok.encode(), expected):
+      if websocket_upgrade:
+        _, self._ws_protocol = self._ws_protocol_token()
+      else:
+        self._auth_set_cookie = f"{TOKEN_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/api"
       return True
+    cookie_tok = self._cookie_token()
+    if cookie_tok and secrets.compare_digest(cookie_tok.encode(), expected):
+      if websocket_upgrade:
+        _, self._ws_protocol = self._ws_protocol_token()
+      return True
+    if websocket_upgrade:
+      ws_tok, ws_proto = self._ws_protocol_token()
+      if ws_tok and secrets.compare_digest(ws_tok.encode(), expected):
+        self._ws_protocol = ws_proto
+        return True
     self._json(403, {"error": "missing or wrong viewer token: open the URL the server printed"})
     return False
 
@@ -155,6 +271,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
   def do_GET(self) -> None:  # the base class's dispatch name
     """The page, its files, the state and the events."""
+    self._auth_set_cookie = None
+    self._ws_protocol = None
     url = urllib.parse.urlsplit(self.path)
     name = "index.html" if url.path == "/" else url.path.lstrip("/")
     if name in STATIC:
@@ -166,9 +284,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     if not url.path.startswith("/api/"):
       self._json(404, {"error": f"no such page {url.path!r}"})
       return
-    if not self._authorized(url.query if url.path == "/api/stream" else ""):
+    if not self._origin_allowed():
       return
-    if url.path == "/api/stream":
+    is_stream = url.path == "/api/stream"
+    if not self._authorized(websocket_upgrade=is_stream):
+      return
+    if is_stream:
       self._stream()
     elif url.path == "/api/state":
       self._reply(lambda s: s.state(), "state")
@@ -185,7 +306,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
   def do_POST(self) -> None:  # the base class's dispatch name
     """A command."""
+    self._auth_set_cookie = None
+    self._ws_protocol = None
     path = urllib.parse.urlsplit(self.path).path
+    if not self._origin_allowed():
+      return
     if not self._authorized():
       return
     try:
@@ -219,26 +344,117 @@ class Handler(http.server.BaseHTTPRequestHandler):
     self.send_header("Upgrade", "websocket")
     self.send_header("Connection", "Upgrade")
     self.send_header("Sec-WebSocket-Accept", websocket.accept_key(key))
+    if self._ws_protocol and not self._ws_protocol.startswith(WS_TOKEN_PREFIX):
+      self.send_header("Sec-WebSocket-Protocol", self._ws_protocol)
     self.end_headers()
     self.wfile.flush()
     self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # acks and small frames go at once
+    # Blocking WS reads avoid poisoning SocketIO on idle timeouts; `close_handlers` wakes on stop.
+    self.connection.settimeout(None)
     viewer = self._viewer()
-    Stream(self.rfile, self.wfile, viewer.render, viewer.stopping).run()
+    Stream(self.rfile, self.wfile, viewer.render, viewer.stopping, sock=self.connection).run()
     self.close_connection = True
 
 
 class ViewerServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-  """The HTTP server: a thread per connection, the device work on `render`'s single thread."""
+  """The HTTP server: a bounded pool of handler threads, the device work on `render`'s single
+  thread."""
 
   daemon_threads = True
   allow_reuse_address = True
 
-  def __init__(self, address: tuple[str, int], render: RenderThread, token: str) -> None:
-    """Binds `address` (port 0: any free port)."""
+  def __init__(
+    self,
+    address: tuple[str, int],
+    render: RenderThread,
+    token: str,
+    *,
+    max_connections: int = MAX_CONNECTIONS,
+    request_timeout: float = REQUEST_TIMEOUT_S,
+  ) -> None:
+    """Binds `address` (port 0: any free port; selects AF_INET6 for IPv6 hosts)."""
+    if ":" in address[0]:
+      self.address_family = socket.AF_INET6
     super().__init__(address, Handler)
     self.render = render
     self.token = token
+    self.request_timeout = request_timeout
     self.stopping = threading.Event()  # ends the streams
+    self._conn_slots = threading.BoundedSemaphore(max(1, max_connections))
+    self._active_lock = threading.Lock()
+    self._active_cond = threading.Condition(self._active_lock)
+    self._active_count = 0
+    self._active_sockets: set[socket.socket] = set()
+
+  @typing.override
+  def process_request(self, request: socket.socket | tuple[bytes, socket.socket], client_address: object) -> None:
+    """Spawns a handler thread up to `max_connections`; rejects excess connections immediately."""
+    if not self._conn_slots.acquire(blocking=False):
+      if isinstance(request, socket.socket):
+        try:
+          request.setblocking(False)
+          request.send(_TOO_BUSY)
+        except OSError:
+          pass
+      self.shutdown_request(request)
+      return
+    sock = request if isinstance(request, socket.socket) else None
+    with self._active_lock:
+      if self.stopping.is_set():
+        self._conn_slots.release()
+        self.shutdown_request(request)
+        return
+      self._active_count += 1
+      if sock is not None:
+        self._active_sockets.add(sock)
+    try:
+      super().process_request(request, client_address)
+    except BaseException:
+      with self._active_lock:
+        if sock is not None:
+          self._active_sockets.discard(sock)
+        self._active_count -= 1
+        self._active_cond.notify_all()
+      self._conn_slots.release()
+      raise
+
+  @typing.override
+  def process_request_thread(self, request: socket.socket | tuple[bytes, socket.socket], client_address: object) -> None:
+    """Runs the handler thread and unregisters its active socket and slot on exit."""
+    sock = request if isinstance(request, socket.socket) else None
+    try:
+      super().process_request_thread(request, client_address)
+    finally:
+      with self._active_lock:
+        if sock is not None:
+          self._active_sockets.discard(sock)
+        self._active_count -= 1
+        self._active_cond.notify_all()
+      self._conn_slots.release()
+
+  def close_handlers(self, timeout: float = 5.0) -> None:
+    """Signals streams to stop, wakes blocked client sockets, and waits for handler threads."""
+    self.stopping.set()
+    with self._active_lock:
+      sockets = list(self._active_sockets)
+    for sock in sockets:
+      try:
+        sock.shutdown(socket.SHUT_RDWR)
+      except OSError:
+        pass
+    deadline = time.monotonic() + timeout
+    with self._active_cond:
+      while self._active_count > 0:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+          break
+        self._active_cond.wait(remaining)
+
+  @typing.override
+  def server_close(self) -> None:
+    """Stops active handlers before closing the socket so `render.close()` is race-free."""
+    self.close_handlers()
+    super().server_close()
 
 
 def serve(server: ViewerServer, stop: threading.Event | None = None) -> None:

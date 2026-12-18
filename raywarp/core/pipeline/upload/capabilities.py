@@ -27,6 +27,7 @@ def capabilities(  # noqa: PLR0913  # the upload's parts, keyword-only
   rendered: Column[np.int32],
   info: LightInfo,
   panel: Column[np.bool_],
+  has_light_linking: bool = False,
 ) -> Capabilities:
   """What the `rendered` instances, their materials and the lights use (`Capabilities`).
 
@@ -40,6 +41,7 @@ def capabilities(  # noqa: PLR0913  # the upload's parts, keyword-only
     rendered: (k,) the rendered instances.
     info: what the lights use.
     panel: (n,) the instances some light stands for.
+    has_light_linking: whether the scene authors 64-bit light/shadow linking masks.
   """
   matid = inst.material[rendered]
   rendered_mats = np.unique(matid[matid >= 0]).astype(np.int64)
@@ -66,6 +68,8 @@ def capabilities(  # noqa: PLR0913  # the upload's parts, keyword-only
     clearcoat=bool(np.any(inst.coat[rendered] > 0.0)),
     sun_disc=info.sun_disc,
     has_ies=info.has_ies,
+    has_textured_lights=info.has_textured_lights,
+    has_light_linking=has_light_linking,
     light_panels=bool(np.any(panel[rendered])),
     alpha_cutout=bool(np.any(tables.cutoff[rendered_mats] > 0.0)),
     vertex_colors=colored,

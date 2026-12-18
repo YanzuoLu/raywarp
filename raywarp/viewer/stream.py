@@ -13,9 +13,9 @@ echoed by the frame rendered from it), `live` (render continuously, else only fo
 `refresh`), `refresh` (one frame: after a command), `ack` (the last frame shown: every frame up to
 it is acknowledged). Server -> page: a frame is a binary message, a 4-byte big-endian length, the
 frame's info (JSON) and the JPEG; a status is a text message `{"type": "status", ...}`: what the
-render thread is busy with, the compiles and module creations running (`watch.running`) and the
-background warm, sent every `STATUS_S` while any of it runs (a render thread blocked by a compile
-or a module creation is never a black screen); an error is `{"type": "error", "error": ...}`.
+render thread is busy with and the compiles and module creations running (`watch.running`), sent
+every `STATUS_S` while any of it runs (a render thread blocked by a compile or a module creation is
+never a black screen); an error is `{"type": "error", "error": ...}`.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from __future__ import annotations
 import collections
 import json
 import math
+import socket
 import struct
 import threading
 import time
@@ -54,7 +55,6 @@ class Status(TypedDict):
     running: the compiles and module creations running (`CompileWatch.running`).
     compiles: the compile counts per kind so far.
     events: the compile events so far.
-    warm: the background warm (`Warmer.status`).
   """
 
   type: str
@@ -62,7 +62,6 @@ class Status(TypedDict):
   running: list[dict[str, object]]
   compiles: dict[Kind, int]
   events: int
-  warm: dict[str, object]
 
 
 class Window:
@@ -159,10 +158,15 @@ class Stream:
   caller's thread rendering and sending (`run`)."""
 
   def __init__(
-    self, rfile: websocket.ByteStream, wfile: websocket.ByteStream, render: RenderThread, stop: threading.Event
+    self,
+    rfile: websocket.ByteStream,
+    wfile: websocket.ByteStream,
+    render: RenderThread,
+    stop: threading.Event,
+    sock: socket.socket | None = None,
   ) -> None:
     """A stream over an opened WebSocket (`rfile` / `wfile`)."""
-    self._rfile, self._wfile, self._render, self._stop = rfile, wfile, render, stop
+    self._rfile, self._wfile, self._render, self._stop, self._sock = rfile, wfile, render, stop, sock
     self._cond = threading.Condition()
     self._send_lock = threading.Lock()
     self.window = Window()
@@ -177,11 +181,24 @@ class Stream:
 
   # Page -> server --------------------------------------------------------------------------------
 
+  def _control(self, opcode: int, payload: bytes) -> None:
+    """Answers an interleaved control frame (`PING` -> `PONG`)."""
+    if opcode == websocket.PING:
+      self._send(websocket.PONG, payload)
+
   def _read(self) -> None:
     """The reader thread: the page's messages until it closes."""
     try:
-      while True:
-        opcode, payload = websocket.read(self._rfile)
+      while not self._ending():
+        try:
+          opcode, payload = websocket.read(
+            self._rfile,
+            max_message=websocket.MAX_CLIENT_MESSAGE,
+            require_masked=True,
+            on_control=self._control,
+          )
+        except TimeoutError:
+          continue
         if opcode == websocket.CLOSE:
           self._send(websocket.CLOSE, payload[:2])
           break
@@ -225,7 +242,7 @@ class Stream:
     if now - self._status_at < STATUS_S and not force:
       return
     status = status_json(self._render)
-    shown = bool(status["busy"] or status["running"] or status["warm"].get("running"))
+    shown = bool(status["busy"] or status["running"])
     if shown or self._status_shown or force:
       self._send(websocket.TEXT, json.dumps(status).encode())
       self._status_at = now
@@ -251,10 +268,10 @@ class Stream:
   def _frame(self, camera: object, seq: int) -> None:
     """Renders one frame from `camera` and sends it (statuses meanwhile); a failed frame is an
     error message and waits for the next camera or refresh (no retry loop)."""
-    future = self._render.submit(lambda s: s.render(camera), "frame")
+    future = self._render.submit(lambda s: s.render_raw(camera), "frame")
     while True:
       try:
-        image, info = future.result(STATUS_S)
+        view, data, settings, info = future.result(STATUS_S)
         break
       except TimeoutError:
         self._status()
@@ -264,6 +281,7 @@ class Stream:
         self._send(websocket.TEXT, json.dumps({"type": "error", "error": f"frame failed: {type(e).__name__}: {e}"}).encode())
         return
     start = time.perf_counter()
+    image = display.view_image(view, data, settings)
     jpeg = display.encode(np.ascontiguousarray(image), "jpeg", JPEG_QUALITY)
     self._frames += 1
     w = self.window
@@ -272,6 +290,20 @@ class Stream:
     with self._cond:
       w.sent(self._frames, time.monotonic())
     self._send(websocket.BINARY, frame_message(info, jpeg))
+
+  def _shutdown_read(self) -> None:
+    """Wakes the reader thread when the send side exited first (avoids stalling teardown)."""
+    sock = self._sock
+    if sock is None:
+      raw = getattr(self._rfile, "raw", self._rfile)
+      candidate = getattr(raw, "_sock", None)
+      if isinstance(candidate, socket.socket):
+        sock = candidate
+    if sock is not None:
+      try:
+        sock.shutdown(socket.SHUT_RD)
+      except OSError:
+        pass
 
   def run(self) -> None:
     """Streams until the page closes or the server stops."""
@@ -286,10 +318,16 @@ class Stream:
         self._status()
     except OSError:  # the page went away mid-send
       pass
+    finally:
+      with self._cond:
+        self._closed = True
+        self._cond.notify_all()
+      self._shutdown_read()
+      reader.join(timeout=2.0)
 
 
 def status_json(render: RenderThread) -> Status:
-  """The status message of `render`'s thread, its compiles and its background warm (`Status`)."""
+  """The status message of `render`'s thread and its compiles (`Status`)."""
   busy = render.busy()
   return {
     "type": "status",
@@ -297,5 +335,4 @@ def status_json(render: RenderThread) -> Status:
     "running": WATCH.running(SHOW_AFTER_S),
     "compiles": WATCH.counts(),
     "events": WATCH.total(),
-    "warm": render.session.warmer.status(),
   }

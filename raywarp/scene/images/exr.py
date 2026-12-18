@@ -21,8 +21,8 @@ from raywarp.scene.images import files
 if TYPE_CHECKING:
   import OpenEXR
 
-# Channel name orders picked, in preference order (RGB(A), then grey).
-_WANTED: Final = (("R", "G", "B", "A"), ("R", "G", "B"), ("Y", "A"), ("Y",))
+# Channel name orders picked, in preference order (RGB(A), RG, then grey).
+_WANTED: Final = (("R", "G", "B", "A"), ("R", "G", "B"), ("R", "G"), ("Y", "A"), ("Y",))
 _MAX_CHANNELS: Final = 4
 _HALF: Final = "HALF"
 
@@ -49,7 +49,7 @@ def _selected(names: list[str]) -> list[str]:
   for n in names:
     layer, _, component = n.rpartition(".")
     layers.setdefault(layer, {})[component.upper()] = n
-  for wanted in _WANTED[:2]:
+  for wanted in _WANTED[:3]:
     for components in layers.values():
       if all(w in components for w in wanted):
         return [components[w] for w in wanted]
@@ -91,6 +91,8 @@ def read_header(path: str) -> Header:
     raise ValueError(f"{path}: dataWindow must have positive width and height, got {width} x {height}")
   channels = header["channels"]
   selected = _selected(sorted(channels))
+  if not selected:
+    raise ValueError(f"{path}: EXR file has no channels")
   for name in selected:
     if (channels[name].xSampling, channels[name].ySampling) != (1, 1):
       raise ValueError(f"{path}: sub-sampled channel {name!r} (unsupported)")
@@ -105,8 +107,12 @@ def decode(path: str) -> np.ndarray[[int, int, int], np.dtype[np.float32]]:
   import OpenEXR  # noqa: PLC0415 (optional dependency: the usd extra)
 
   with OpenEXR.File(_source(path), separate_channels=True) as f:
+    if not f.parts:
+      raise ValueError(f"{path}: EXR file has no parts")
     found = f.parts[0].channels
     selected = _selected(sorted(found))
+    if not selected:
+      raise ValueError(f"{path}: EXR file has no channels")
     planes = [_plane(found, name) for name in selected]
   return np.stack([np.asarray(p, np.float32) for p in planes], axis=2)
 

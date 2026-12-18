@@ -172,11 +172,11 @@ def test_the_cut_is_cached_by_the_maps_content(monkeypatch, tmp_path):
   first = LoadReport()
   out, suns = environment.cut_suns(maps, lit, paths, first, device=cpu)
 
-  def boom(*_args: object) -> None:
+  def boom(*_args: object, **_kwargs: object) -> None:
     raise AssertionError("searched again")
 
   with monkeypatch.context() as m:
-    m.setattr(latlong, "extract_sun", boom)
+    m.setattr(latlong, "extract_lobes", boom)
     again = LoadReport()
     out2, suns2 = environment.cut_suns(maps, lit, paths, again, device=cpu)
   for a, b in zip(
@@ -188,6 +188,6 @@ def test_the_cut_is_cached_by_the_maps_content(monkeypatch, tmp_path):
   assert again.to_dict() == first.to_dict()
   assert len(suns) == 1
   with monkeypatch.context() as m:
-    m.setattr(latlong, "extract_sun", boom)
+    m.setattr(latlong, "extract_lobes", boom)
     with pytest.raises(AssertionError, match="searched again"):
       environment.cut_suns([sunny * 2.0], [True], ["brighter"], LoadReport(), device=cpu)

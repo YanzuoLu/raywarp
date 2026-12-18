@@ -28,7 +28,7 @@ import warp as wp
 from raywarp._base.named import construct_named, field_value
 from raywarp._base.types import LightType
 from raywarp.core.kernels.abi import structs as kernel_structs
-from raywarp.core.kernels.abi.output_layout import BUFFER_BITS, OUT_HDR_SQRT, BufferKind, FlowStatus, layout_of
+from raywarp.core.kernels.abi.output_layout import BUFFER_BITS, OUT_HDR, OUT_HDR_SQRT, BufferKind, FlowStatus, layout_of
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.scene.images.colorspace import REC709_Y, ColorSpace
 from raywarp.scene.model.types import LightId
@@ -364,6 +364,8 @@ class Buffers[NWorld: IntVar]:
     self.layout = layout_of(outputs)
     self.device = device
     self.sizes = list(sizes)
+    if not self.sizes:
+      raise ValueError("Buffers requires at least one camera size")
     self.adr = [sum(w * h for w, h in self.sizes[:c]) for c in range(len(self.sizes))]
     total = sum(w * h for w, h in self.sizes)
     w0, h0 = self.sizes[0]
@@ -497,7 +499,8 @@ class Buffers[NWorld: IntVar]:
     out = kernel_structs.OutputArrays()
     out.table = self._table_of(tables)
     out.rows, out.row = self._flat
-    out.bits, out.half = self.layout.bits, self.layout.half
+    bits = self.layout.bits & ~(OUT_HDR | OUT_HDR_SQRT) if tables.skip_hdr else self.layout.bits
+    out.bits, out.half = bits, self.layout.half
     # The buffers the table points to stay referenced by their owners (`flat`, the bound arrays).
     self._struct = (key, out)
     return out
@@ -536,6 +539,8 @@ class OutputTables:
     world_skip: worlds left untouched.
     semantic_id, semantic_flex: the class id table and the deformables' class (semantic buffer).
     shadow_light: the shadow output's light.
+    skip_hdr: True when locked inline auto-exposure (`skip_display == 2`) bypasses internal HDR
+      writes (masks `OUT_HDR | OUT_HDR_SQRT` off `OutputArrays.bits`).
   """
 
   segment_id: wp.array[int, [int, int]]
@@ -544,6 +549,7 @@ class OutputTables:
   semantic_id: wp.array[int, [int, int]]
   semantic_flex: int
   shadow_light: LightId
+  skip_hdr: bool = False
 
 
 def shadow_light[S](scene: GpuScene[S], shadow: ShadowOutput | None) -> LightId:
@@ -561,9 +567,11 @@ def shadow_light[S](scene: GpuScene[S], shadow: ShadowOutput | None) -> LightId:
   light, n = shadow.light, scene.nlight
   if n == 0:
     raise ValueError("outputs.shadow needs a scene with at least one light")
+  if isinstance(light, bool):
+    raise TypeError(f"outputs.shadow.light must be 'sun', 'strongest', or a non-negative int, got bool ({light!r})")
   if isinstance(light, int):
-    if light >= n:
-      raise ValueError(f"outputs.shadow.light {light} is out of range: the scene has {n} lights")
+    if not 0 <= light < n:
+      raise ValueError(f"outputs.shadow.light {light} is out of range [0, {n})")
     return LightId(light)
   tables = {**scene.tables, **scene.binding.slots(None)}
   env = scene.environment

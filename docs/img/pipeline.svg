@@ -1,72 +1,162 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 924 254" role="img">
-  <title>Render pipeline: scene source, host Scene, GpuScene and Renderer once; every render(sim) refits, traces, shades, post-processes and writes device arrays</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 544" width="1000" height="544" role="img" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Raywarp Pipeline: Scene Ingestion, SVOPP GI Bake, Adaptive Zero-Recompile Dispatch, Linear-HDR Post, and Zero-Copy Outputs</title>
   <style>
-    text { font-family: Inter, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; fill: #1f2937; }
-    .t { font-size: 14px; font-weight: 600; fill: #111827; }
-    .d { fill: #374151; }
-    .c { fill: #7d8590; }
-    .ct { fill: #7d8590; font-weight: 600; }
-    .m { text-anchor: middle; }
-    .e { text-anchor: end; }
-    rect, .k { stroke-width: 1.5; }
-    .b { fill: #dbeafe; stroke: #2563eb; }
-    .g { fill: #dcfce7; stroke: #16a34a; }
-    .a { fill: #fef3c7; stroke: #d97706; }
-    .v { fill: #ede9fe; stroke: #7c3aed; }
-    .r { fill: #ffe4e6; stroke: #e11d48; }
-    .n { fill: #f1f5f9; stroke: #64748b; }
-    .f { fill: none; stroke: #7d8590; stroke-dasharray: 4 4; }
-    .ln { fill: none; stroke: #7d8590; stroke-width: 1.5; }
-    .ds { stroke-dasharray: 5 4; }
-    .ah { fill: #7d8590; }
+    .bg        { fill: #ffffff; }
+    .hdr-title { font-size: 15px; font-weight: 700; fill: #1c2230; }
+    .h         { font-size: 11px; font-weight: 700; letter-spacing: 0.05em; fill: #4a5468; }
+    .t         { font-size: 12.5px; font-weight: 600; fill: #1c2230; text-anchor: middle; }
+    .s         { font-size: 10.5px; fill: #4a5468; text-anchor: middle; }
+    .cap       { font-size: 10.5px; fill: #647084; text-anchor: middle; }
+    .elbl      { font-size: 10px; font-style: italic; fill: #4a5468; }
+    .leg       { font-size: 10.5px; fill: #4a5468; }
+    .box       { stroke-width: 1.4; }
+    .ingest    { fill: #eef1f5; stroke: #8a94a6; }
+    .dispatch  { fill: #e6f0ff; stroke: #3b6fd8; }
+    .post      { fill: #fff4e5; stroke: #d98a1c; }
+    .out       { fill: #e8f6ee; stroke: #2f9e5b; }
+    .lane      { stroke: #c8ceda; stroke-width: 1; stroke-dasharray: 2 4; }
+    .e         { fill: none; stroke: #6b7486; stroke-width: 1.4; marker-end: url(#a); }
+    .br        { fill: none; stroke: #9aa3b2; stroke-width: 1.2; }
+    .ah        { fill: #6b7486; }
+    @media (prefers-color-scheme: dark) {
+      .bg        { fill: #0d1117; }
+      .hdr-title { fill: #e6edf3; }
+      .h         { fill: #a8b3c4; }
+      .t         { fill: #e6edf3; }
+      .s, .leg, .elbl { fill: #a8b3c4; }
+      .cap       { fill: #8b95a7; }
+      .ingest    { fill: #1b2230; stroke: #7d8799; }
+      .dispatch  { fill: #142544; stroke: #6f9bf0; }
+      .post      { fill: #33260f; stroke: #e0a24a; }
+      .out       { fill: #12301f; stroke: #4cc282; }
+      .lane      { stroke: #30363d; }
+      .e, .br    { stroke: #8b95a7; }
+      .ah        { fill: #8b95a7; }
+    }
   </style>
   <defs>
-    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path class="ah" d="M0,0 L10,5 L0,10 z"/>
+    <marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path class="ah" d="M0,1 L9,5 L0,9 z"/>
     </marker>
   </defs>
-  <text class="ct" x="0" y="12">once, when the scene loads</text>
-  <rect class="b" x="0" y="22" width="191" height="56" rx="6"/>
-  <text class="t m" x="95.5" y="45.9">scene source</text>
-  <text class="d m" x="95.5" y="64.9">Newton, USD, MJCF, glTF</text>
-  <rect class="a" x="243" y="22" width="191" height="56" rx="6"/>
-  <text class="t m" x="338.5" y="45.9">host Scene</text>
-  <text class="d m" x="338.5" y="64.9">NumPy, .rayw cache file</text>
-  <path class="ln" d="M191,50 H241" marker-end="url(#ah)"/>
-  <rect class="g" x="486" y="22" width="191" height="56" rx="6"/>
-  <text class="t m" x="581.5" y="45.9">GpuScene</text>
-  <text class="d m" x="581.5" y="64.9">rw.upload: device arrays</text>
-  <path class="ln" d="M434,50 H484" marker-end="url(#ah)"/>
-  <rect class="g" x="729" y="22" width="191" height="56" rx="6"/>
-  <text class="t m" x="824.5" y="45.9">Renderer</text>
-  <text class="d m" x="824.5" y="64.9">nworld, cameras, settings</text>
-  <path class="ln" d="M677,50 H727" marker-end="url(#ah)"/>
-  <rect class="f" x="0" y="104" width="920" height="140" rx="8"/>
-  <path class="ln" d="M824,78 V102" marker-end="url(#ah)"/>
-  <text class="c" x="832" y="96">render(sim)</text>
-  <text class="ct" x="14" y="126">every render(sim) call: all worlds and cameras in one launch</text>
-  <rect class="g" x="14" y="138" width="164" height="68" rx="6"/>
-  <text class="t m" x="96" y="167.9">refit BVH</text>
-  <text class="d m" x="96" y="186.9">acceleration structures</text>
-  <rect class="g" x="196" y="138" width="164" height="68" rx="6"/>
-  <text class="t m" x="278" y="167.9">trace</text>
-  <text class="d m" x="278" y="186.9">OptiX or Warp BVH</text>
-  <path class="ln" d="M178,172 H194" marker-end="url(#ah)"/>
-  <rect class="g" x="378" y="138" width="164" height="68" rx="6"/>
-  <text class="t m" x="460" y="159.4">shade</text>
-  <text class="d m" x="460" y="178.4">materials, lights,</text>
-  <text class="d m" x="460" y="195.4">shadows, reflections</text>
-  <path class="ln" d="M360,172 H376" marker-end="url(#ah)"/>
-  <rect class="g" x="560" y="138" width="164" height="68" rx="6"/>
-  <text class="t m" x="642" y="159.4">post</text>
-  <text class="d m" x="642" y="178.4">exposure, tone map,</text>
-  <text class="d m" x="642" y="195.4">AA, sensor</text>
-  <path class="ln" d="M542,172 H558" marker-end="url(#ah)"/>
-  <rect class="b" x="742" y="138" width="164" height="68" rx="6"/>
-  <text class="t m" x="824" y="159.4">outputs</text>
-  <text class="d m" x="824" y="178.4">device arrays</text>
-  <text class="d m" x="824" y="195.4">(nworld, ncam, H, W)</text>
-  <path class="ln" d="M724,172 H740" marker-end="url(#ah)"/>
-  <path class="ln" d="M196,214 v6 H542 v-6"/>
-  <text class="c m" x="369" y="236">one GPU kernel (OptiX or Warp)</text>
+
+  <rect class="bg" x="0" y="0" width="1000" height="544" rx="10"/>
+
+  <!-- Header & Legend -->
+  <text class="hdr-title" x="32" y="30">Raywarp Pipeline</text>
+  <rect class="box ingest"   x="584" y="19" width="12" height="12" rx="3"/>
+  <text class="leg" x="601" y="29">Ingest &amp; Bake</text>
+  <rect class="box dispatch" x="692" y="19" width="12" height="12" rx="3"/>
+  <text class="leg" x="709" y="29">Adaptive Trace</text>
+  <rect class="box post"     x="804" y="19" width="12" height="12" rx="3"/>
+  <text class="leg" x="821" y="29">HDR Post</text>
+  <rect class="box out"      x="888" y="19" width="12" height="12" rx="3"/>
+  <text class="leg" x="905" y="29">Zero-Copy</text>
+
+  <!-- LANE 1: SCENE INGESTION & GPU BAKE (x=32..968, width=936: 4 boxes of 216, gap 24) -->
+  <line class="lane" x1="32" y1="44" x2="968" y2="44"/>
+  <text class="h" x="32" y="62">1. SCENE INGESTION, UPLOAD &amp; ONE-TIME GPU BAKE</text>
+
+  <rect class="box ingest" x="32" y="72" width="216" height="56" rx="8"/>
+  <text class="t" x="140" y="95">Scene Sources</text>
+  <text class="s" x="140" y="113">USD, MaterialX, glTF, MJCF, Newton</text>
+
+  <path class="e" d="M248,100 H270"/>
+
+  <rect class="box ingest" x="272" y="72" width="216" height="56" rx="8"/>
+  <text class="t" x="380" y="95">Host Scene</text>
+  <text class="s" x="380" y="113">OpenPBR 1.1.1, disp., .rayw cache</text>
+
+  <path class="e" d="M488,100 H510"/>
+
+  <rect class="box ingest" x="512" y="72" width="216" height="56" rx="8"/>
+  <text class="t" x="620" y="95">GpuScene (rw.upload)</text>
+  <text class="s" x="620" y="113">12 B/v verts, HW BCn, LightBVH</text>
+
+  <path class="e" d="M728,100 H750"/>
+
+  <rect class="box ingest" x="752" y="72" width="216" height="56" rx="8"/>
+  <text class="t" x="860" y="95">Renderer &amp; GPU Bake</text>
+  <text class="s" x="860" y="113">SVOPP GI, HW-3D AO, Light Grid</text>
+
+  <!-- Connector Lane 1 -> Lane 2 -->
+  <path class="e" d="M860,128 V146 H16 V260 H30"/>
+  <text class="elbl" x="850" y="142" text-anchor="end">render(sim) · 0 host syncs</text>
+
+  <!-- LANE 2: ADAPTIVE DISPATCH (x=32..968) -->
+  <line class="lane" x1="32" y1="158" x2="968" y2="158"/>
+  <text class="h" x="32" y="176">2. ADAPTIVE ZERO-RECOMPILE DISPATCH (PURE-PYTHON WARP JIT · ALL WORLDS IN ONE LAUNCH)</text>
+
+  <!-- Left box: Refit & Router -->
+  <rect class="box dispatch" x="32" y="220" width="168" height="80" rx="8"/>
+  <text class="t" x="116" y="246">Refit &amp; Route</text>
+  <text class="s" x="116" y="264">TLAS / BVH refit,</text>
+  <text class="s" x="116" y="280">FeatureMask + Backend</text>
+
+  <!-- Orthogonal fan-out from x=200, y=260 to 3 tiers at x=244 -->
+  <path class="e" d="M200,260 H220 V214 H242"/>
+  <path class="e" d="M200,260 H242"/>
+  <path class="e" d="M200,260 H220 V306 H242"/>
+
+  <!-- 3 Tier boxes stacked at x=244..720 (width=476, height=40 each, y=194, 240, 286) -->
+  <rect class="box dispatch" x="244" y="194" width="476" height="40" rx="8"/>
+  <text class="t" x="482" y="211">OptiX Inline Fast &amp; Rich (RT Cores: RTX PRO 6000 / L4 / RTX 40–50)</text>
+  <text class="s" x="482" y="226">fast_pbr (0 B .local, 51.6k img/s) · lazy rich_{refl, glass, spp}</text>
+
+  <rect class="box dispatch" x="244" y="240" width="476" height="40" rx="8"/>
+  <text class="t" x="482" y="257">Software Inline Fast (Non-RTX: H200 / H100 / A100 / CPU)</text>
+  <text class="s" x="482" y="272">sw_fast_pbr_{prims, mesh, tex, refl, glass} · 6.4 KiB smem BVH (12.3k img/s)</text>
+
+  <rect class="box dispatch" x="244" y="286" width="476" height="40" rx="8"/>
+  <text class="t" x="482" y="303">Wavefront Thin-Trace (General Fallback: SVGF, RTAO, Dim-1 Flex)</text>
+  <text class="s" x="482" y="318">thin_wavefront (0 B .local) · decoupled queues · ~256 MiB chunked scratch</text>
+
+  <!-- Orthogonal fan-in to Linear HDR + AOVs box (x=764..968, width=204) -->
+  <path class="e" d="M720,214 H742 V260 H762"/>
+  <path class="e" d="M720,260 H762"/>
+  <path class="e" d="M720,306 H742 V260 H762"/>
+
+  <rect class="box dispatch" x="764" y="220" width="204" height="80" rx="8"/>
+  <text class="t" x="866" y="246">Shaded Buffers</text>
+  <text class="s" x="866" y="264">Linear HDR, depth, seg,</text>
+  <text class="s" x="866" y="280">normals, motion, AOVs</text>
+
+  <path class="br" d="M244,334 v5 H720 v-5"/>
+  <text class="cap" x="482" y="354">CUDA-graph capturable · 0 steady-state recompiles · 60–90 dB OptiX / Software parity</text>
+
+  <!-- Connector Lane 2 -> Lane 3 -->
+  <path class="e" d="M866,300 V372 H16 V456 H30"/>
+  <text class="elbl" x="856" y="368" text-anchor="end">linear HDR + G-buffer</text>
+
+  <!-- LANE 3: POST, DISPLAY & ZERO-COPY OUTPUTS (x=32..968: 4 boxes of 216, gap 24) -->
+  <line class="lane" x1="32" y1="384" x2="968" y2="384"/>
+  <text class="h" x="32" y="402">3. LINEAR-HDR POST, TAA-16, DISPLAY TRANSFORM &amp; ZERO-COPY OUTPUTS</text>
+
+  <rect class="box post" x="32" y="416" width="216" height="80" rx="8"/>
+  <text class="t" x="140" y="440">Linear-HDR Post</text>
+  <text class="s" x="140" y="458">SVGF / RTAO, Burley SSS,</text>
+  <text class="s" x="140" y="474">DoF, Bloom, Motion Blur, Decals</text>
+
+  <path class="e" d="M248,456 H270"/>
+
+  <rect class="box post" x="272" y="416" width="216" height="80" rx="8"/>
+  <text class="t" x="380" y="440">TAA-16 &amp; Exposure</text>
+  <text class="s" x="380" y="458">16-tap Halton(2,3) jitter,</text>
+  <text class="s" x="380" y="474">Catmull-Rom + YCoCg, Auto EV</text>
+
+  <path class="e" d="M488,456 H510"/>
+
+  <rect class="box post" x="512" y="416" width="216" height="80" rx="8"/>
+  <text class="t" x="620" y="440">Tone Map &amp; Camera ISP</text>
+  <text class="s" x="620" y="458">AgX / PBR Neutral, 3D LUTs,</text>
+  <text class="s" x="620" y="474">FXAA, Bayer, PRNU/DSNU, JPEG</text>
+
+  <path class="e" d="M728,456 H750"/>
+
+  <rect class="box out" x="752" y="416" width="216" height="80" rx="8"/>
+  <text class="t" x="860" y="440">Zero-Copy Outputs</text>
+  <text class="s" x="860" y="458">(nworld, ncam, H, W) on GPU:</text>
+  <text class="s" x="860" y="474">PyTorch · JAX · Warp · NVENC</text>
+
+  <text class="cap" x="500" y="524">Post passes cost 0 ms when off · FAST bypasses deferred HDR straight to display / CHW tensor</text>
 </svg>

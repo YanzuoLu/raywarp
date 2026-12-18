@@ -18,11 +18,12 @@ from raywarp.scene.model import rayw
 from raywarp.scene.model.types import ALIGN, Json
 
 
-def _file(path: Path, arrays: dict[str, Json], *, meta: dict[str, Json] | None = None) -> None:
+def _file(path: Path, arrays: dict[str, Json], *, meta: dict[str, Json] | None = None, bin_version: int = rayw.VERSION) -> None:
   """Write a controlled cache header over a 256-byte array region."""
   data = json.dumps({"version": rayw.VERSION, "arrays": arrays, "meta": meta}).encode()
+  head = rayw.MAGIC + struct.pack("<I", bin_version)
   path.write_bytes(
-    rayw.MAGIC + bytes(2 * ALIGN - len(rayw.MAGIC)) + data + struct.pack("<QQ8s", 2 * ALIGN, len(data), rayw.END)
+    head + bytes(2 * ALIGN - len(head)) + data + struct.pack("<QQ8s", 2 * ALIGN, len(data), rayw.END)
   )
 
 
@@ -61,6 +62,7 @@ def test_load_keeps_one_generation_during_atomic_replace(tmp_path: Path, monkeyp
     ["u1", [1], 2 * ALIGN],  # header bytes, not array storage
     ["u1", [ALIGN + 1], ALIGN],
     ["u1", [1 << 65], ALIGN],
+    ["u1", [0, 1 << 50], ALIGN],
     ["O", [1], ALIGN],
     ["V0", [1], ALIGN],
     ["not-a-dtype", [1], ALIGN],
@@ -327,3 +329,94 @@ def test_mdl_cache_write_leaves_no_temporary_file(tmp_path: Path) -> None:
   os.umask(umask)
   assert [p.name for p in tmp_path.iterdir()] == ["entry.npy"]
   assert (tmp_path / "entry.npy").stat().st_mode & 0o777 == 0o666 & ~umask
+
+
+def test_binary_header_version_mismatch_is_rejected(tmp_path: Path) -> None:
+  """Binary header version bytes [4:8] must match `VERSION`, not only the JSON trailer."""
+  path, source = tmp_path / "scene.rayw", tmp_path / "source"
+  source.write_text("ok")
+  key = _key(source)
+  meta: dict[str, Json] = {}
+  rayw.record(meta, key, [str(source)])
+  _file(path, {}, meta=meta, bin_version=rayw.VERSION - 1)
+  with pytest.raises(ValueError, match="version"):
+    rayw.read_header(path)
+  with pytest.raises(ValueError, match="version"):
+    rayw.load(path)
+  assert not rayw.fresh(path, key)
+  assert rayw.load_fresh(path, key) is None
+
+
+def test_load_fresh_returns_none_on_corrupt_views(tmp_path: Path) -> None:
+  """A fresh `.rayw` whose array layout is corrupt triggers a rebuild (`load_fresh` -> None)
+  instead of crashing."""
+  path, source = tmp_path / "scene.rayw", tmp_path / "source"
+  source.write_text("ok")
+  key = _key(source)
+  meta: dict[str, Json] = {}
+  rayw.record(meta, key, [str(source)])
+  _file(path, {"a": ["u1", [ALIGN + 1], ALIGN]}, meta=meta)
+  assert rayw.load_fresh(path, key) is None
+
+
+def _valid_scene_file(tmp_path: Path) -> tuple[Path, rayw.CacheKey, dict[str, np.ndarray], dict[str, Json]]:
+  """Builds a small valid Scene, writes it with a fresh CacheKey, and returns its path, key, raw
+  arrays and header."""
+  import raywarp as rw
+
+  source = tmp_path / "src.usda"
+  source.write_text("x")
+  key = _key(source)
+  b = rw.SceneBuilder()
+  tex = b.add_texture(np.full((2, 2, 4), 128, np.uint8))
+  mat = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5), textures=((rw.scene.Slot.BASE_COLOR, rw.scene.TextureRef(tex)),)))
+  mesh = b.add_mesh(np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32), np.array([[0, 1, 2]], np.int32))
+  b.add_instance("mesh", mesh=mesh, material=mat, path="/M")
+  rayw.record(b.meta, key, [str(source)])
+  path = tmp_path / "valid.rayw"
+  b.build(path)
+  arrays, header = rayw.load(path)
+  return path, key, {k: np.array(v, copy=True) for k, v in arrays.items()}, header
+
+
+@pytest.mark.parametrize(
+  "corrupt",
+  [
+    lambda a: a.pop("instances.mesh"),
+    lambda a: a.__setitem__("instances.mesh", a["instances.mesh"].astype(np.int64)),
+    lambda a: a.__setitem__("instances.size", np.zeros((1, 2), np.float32)),
+    lambda a: a.__setitem__("instances.mesh", np.array([0, 0], np.int32)),
+    lambda a: a.__setitem__("instances.mesh", np.array([99], np.int32)),
+    lambda a: a.__setitem__("meshes.vert_adr", np.array([99], np.int32)),
+    lambda a: a.__setitem__("meshes.tri_adr", np.array([-1], np.int32)),
+    lambda a: a.__setitem__("images.offset", np.array([1 << 30], np.int64)),
+    lambda a: a.__setitem__("instances.paths.offsets", np.array([2, 1], np.int64)),
+    lambda a: a.__setitem__("instances.paths.offsets", np.array([0, 9999], np.int64)),
+  ],
+  ids=[
+    "missing-col",
+    "bad-dtype",
+    "bad-trailing-shape",
+    "row-count-mismatch",
+    "fk-instances-mesh",
+    "range-meshes-vert-adr",
+    "range-meshes-tri-adr",
+    "range-images-offset",
+    "string-offsets-non-monotonic",
+    "string-offsets-oob",
+  ],
+)
+def test_corrupt_scene_tables_rejected_and_load_fresh_rebuilds(tmp_path: Path, corrupt: object) -> None:
+  """Schema, string-table, row-count and foreign-key corruptions raise ValueError in `Scene.load`
+  and cleanly return None in `Scene.load_fresh`."""
+  from raywarp.scene.model.scene import Scene
+
+  path, key, arrays, header = _valid_scene_file(tmp_path)
+  assert Scene.load_fresh(path, key) is not None
+  assert callable(corrupt)
+  corrupt(arrays)
+  bad = tmp_path / "bad.rayw"
+  rayw.save(bad, arrays, lambda: {"report": header.get("report", {}), "meta": header.get("meta", {})})
+  with pytest.raises(ValueError):
+    Scene.load(bad)
+  assert Scene.load_fresh(bad, key) is None

@@ -31,12 +31,14 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import importlib
 import json
 import math
 import os
 import stat
 import struct
 import sys
+import threading
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import BinaryIO, Final, Literal, final
@@ -48,19 +50,8 @@ from raywarp.scene.model.types import ALIGN, Array, Json, itemsize
 
 MAGIC: Final = b"RAYW"
 END: Final = b"RAYWEND\0"
-# 2: Lights.instance; 3: second UV set, vertex colors; 4: meta["cache"] (key + dependencies),
-# emissive panel lights no longer stored (added after the load); 5: Instances.source;
-# 6: Cameras.exposure, Instances.label / labels (UsdSemantics); 7: canonical OpenPBR materials
-# (Materials: the OpenPBR inputs, ext_*, extras; MaterialExtras); 8: Lights / Environments: the
-# UsdLux inputs; 9: Materials.ext_normal_scale removed (normal-map
-# strengths and flips are the GEOMETRY_NORMAL binding's scale / bias: scene/model/normal_map.py);
-# 10: IES profiles (Lights shaping IES fields); 11: Environments.illuminance;
-# 12: Images.digest (content digests of the images), the cache key's libraries, dependencies
-# recorded relative to the source's directory; 13: Lights.visible_in_primary_ray; 14: images of
-# equal content share their bytes (`Images.offset`), the texel blob is the last array, and the
-# optional corner indices (`Meshes.uv1_idx` / `color_idx`) keep the rows of the meshes with them;
-# 15: the Raywarp names (suffix `.rayw`, magic RAYW / RAYWEND; older files are not read).
-VERSION: Final = 15
+# Format version of `.rayw` files; bumped whenever the on-disk layout or schema changes.
+VERSION: Final = 1
 # The file name suffix.
 SUFFIX: Final = ".rayw"
 _TRAILER: Final = struct.Struct("<QQ8s")
@@ -68,11 +59,29 @@ _TRAILER: Final = struct.Struct("<QQ8s")
 _MOVE_CHUNK: Final = 64 << 20
 # Parallel stats of a freshness check (network file systems serve several at a time).
 STAT_THREADS: Final = 32
+# Independent block size for optional compressed `.rayw` arrays (32 MiB, matching ClaudeView).
+BLOCK_SIZE: Final = 32 << 20
+# Arrays smaller than this stay uncompressed zero-copy views even when `compress=True`.
+MIN_COMPRESS_BYTES: Final = 4096
+# Safety caps on compressed `.rayw` allocations (guards against corrupt/malicious headers).
+_MAX_DECOMPRESS_BLOCK_BYTES: Final = 256 << 20
+_MAX_DECOMPRESS_RATIO: Final = 2048
+_MAX_DECOMPRESS_TOTAL_BYTES: Final = 16 << 30
+# Header codec identifiers stored in `header["compressed"][name]["codec"]`.
+CODEC_LZ4: Final = "lz4-32m"
+CODEC_ZLIB: Final = "zlib-32m"
+_MAX_CODEC_THREADS: Final = 32
 
 # What a freshness check compares with the files now: every dependency or the source (`fresh`).
 type Verify = Literal["files", "source"]
+# Opt-in block compression mode for `save` ("auto" / True uses lz4.block if installed, else zlib).
+type Compression = Literal["none", "auto", "lz4", "zlib"]
 # Array layout of a file: name -> [dtype string, shape, byte offset].
 type Layout = dict[str, tuple[str, list[int], int]]
+# Block descriptor of a compressed array: (file_offset, stored_bytes, raw_bytes, compressed_flag).
+type _BlockDesc = tuple[int, int, int, int]
+# Parsed entry of `header["compressed"]`: (dtype, shape, nbytes, codec, blocks).
+type _CompressedEntry = tuple[np.dtype, list[int], int, str, list[_BlockDesc]]
 
 
 def align(n: int) -> int:
@@ -104,7 +113,9 @@ class Writer:
       self.layout[name] = (a.dtype.str, list(a.shape), offset)
       offset = align(offset + a.nbytes)
     self.end = offset
-    self.fd = os.open(self.tmp, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+    self._io_lock = threading.Lock()
+    flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    self.fd = os.open(self.tmp, flags, 0o644)
     try:
       self.pwrite(MAGIC + struct.pack("<I", VERSION) + bytes(8), 0)
       os.ftruncate(self.fd, self.end)
@@ -128,11 +139,19 @@ class Writer:
     base = self.offset(name)
     done = 0
     while done < nbytes:
-      chunk = os.pread(self.fd, min(_MOVE_CHUNK, nbytes - done), base + source + done)
+      chunk = self._pread(min(_MOVE_CHUNK, nbytes - done), base + source + done)
       if not chunk:
         raise OSError(f"{self.tmp}: read past the end at byte {base + source + done}")
       self.pwrite(chunk, base + destination + done)
       done += len(chunk)
+
+  def _pread(self, size: int, offset: int) -> bytes:
+    """Reads up to `size` bytes at file `offset`."""
+    if hasattr(os, "pread"):
+      return os.pread(self.fd, size, offset)
+    with self._io_lock:
+      os.lseek(self.fd, offset, os.SEEK_SET)
+      return os.read(self.fd, size)
 
   def shrink(self, name: str, nbytes: int) -> None:
     """Cuts the last array `name` (one dimension) to its first `nbytes` bytes."""
@@ -148,11 +167,20 @@ class Writer:
   def pwrite(self, data: Array | bytes, offset: int) -> None:
     """Writes all of `data` at file `offset`."""
     view = memoryview(data).cast("B")
-    while len(view):
-      n = os.pwrite(self.fd, view, offset)
-      if n == 0:
-        raise OSError(f"{self.tmp}: write made no progress at byte {offset}")
-      view, offset = view[n:], offset + n
+    if hasattr(os, "pwrite"):
+      while len(view):
+        n = os.pwrite(self.fd, view, offset)
+        if n == 0:
+          raise OSError(f"{self.tmp}: write made no progress at byte {offset}")
+        view, offset = view[n:], offset + n
+      return
+    with self._io_lock:
+      while len(view):
+        os.lseek(self.fd, offset, os.SEEK_SET)
+        n = os.write(self.fd, view)
+        if n == 0:
+          raise OSError(f"{self.tmp}: write made no progress at byte {offset}")
+        view, offset = view[n:], offset + n
 
   def close(self, header: Mapping[str, Json]) -> None:
     """Appends the JSON header (plus the version and the array layout) and moves the file into
@@ -175,20 +203,239 @@ class Writer:
     self.tmp.unlink(missing_ok=True)
 
 
+def _pwrite_fd(fd: int, path: Path, data: Array | bytes | memoryview, offset: int, lock: threading.Lock | None = None) -> None:
+  """Writes all of `data` at file `offset` on descriptor `fd`."""
+  view = memoryview(data).cast("B")
+  if hasattr(os, "pwrite"):
+    while len(view):
+      n = os.pwrite(fd, view, offset)
+      if n == 0:
+        raise OSError(f"{path}: write made no progress at byte {offset}")
+      view, offset = view[n:], offset + n
+    return
+  ctx = lock if lock is not None else contextlib.nullcontext()
+  with ctx:
+    while len(view):
+      os.lseek(fd, offset, os.SEEK_SET)
+      n = os.write(fd, view)
+      if n == 0:
+        raise OSError(f"{path}: write made no progress at byte {offset}")
+      view, offset = view[n:], offset + n
+
+
+def _lz4_block_fns() -> tuple[Callable[..., bytes], Callable[..., bytes]] | None:
+  """Returns `(compress, decompress)` from `lz4.block` when installed, else None."""
+  try:
+    mod = importlib.import_module("lz4.block")
+  except ModuleNotFoundError:
+    return None
+  comp = getattr(mod, "compress", None)
+  decomp = getattr(mod, "decompress", None)
+  if callable(comp) and callable(decomp):
+    return comp, decomp
+  return None
+
+
+def _resolve_codec(compress: bool | Compression) -> str | None:
+  """Resolves `compress` to a header codec tag (`CODEC_LZ4` / `CODEC_ZLIB`) or None."""
+  if compress is False or compress == "none":
+    return None
+  if compress is True or compress == "auto":
+    return CODEC_LZ4 if _lz4_block_fns() is not None else CODEC_ZLIB
+  if compress == "lz4":
+    if _lz4_block_fns() is None:
+      raise ImportError(
+        "lz4 is required for compress='lz4': install with `pip install lz4` or `uv add lz4` "
+        "(or pass compress=True / compress='zlib' for stdlib zlib chunked compression)"
+      )
+    return CODEC_LZ4
+  if compress == "zlib":
+    return CODEC_ZLIB
+  raise ValueError(f"rayw.save: invalid compress mode {compress!r} (expected bool or 'none'/'auto'/'lz4'/'zlib')")
+
+
+def _codec_workers(threads: int | None, ntasks: int) -> int:
+  """Worker thread count for parallel block compression / decompression."""
+  if threads is not None:
+    if threads < 1:
+      raise ValueError(f"rayw: threads must be >= 1, got {threads}")
+    return min(threads, ntasks)
+  return min(_MAX_CODEC_THREADS, os.cpu_count() or 1, ntasks)
+
+
+def _compress_chunk(raw: memoryview, codec: str) -> tuple[bytes | memoryview, int, int]:
+  """Compresses one block; falls back to raw bytes when compression does not shrink it."""
+  raw_size = len(raw)
+  if codec == CODEC_LZ4:
+    fns = _lz4_block_fns()
+    if fns is None:
+      raise ImportError("lz4 is required for lz4-32m compression: install with `pip install lz4`")
+    comp = fns[0](raw, store_size=False)
+  else:
+    import zlib  # noqa: PLC0415  # lazy so uncompressed path avoids importing zlib
+
+    comp = zlib.compress(raw, level=1)
+  if len(comp) < raw_size:
+    return comp, raw_size, 1
+  return raw, raw_size, 0
+
+
+def _decompress_chunk(src: memoryview, raw_size: int, flag: int, codec: str) -> bytes | memoryview:
+  """Decompresses one block (`flag=0` returns raw slice directly) and validates its raw length."""
+  if flag == 0:
+    if len(src) != raw_size:
+      raise ValueError(f"raw block size mismatch: stored {len(src)} != expected {raw_size}")
+    return src
+  if codec == CODEC_LZ4:
+    fns = _lz4_block_fns()
+    if fns is None:
+      raise ImportError(
+        "Cannot load lz4-32m compressed .rayw without `lz4`: install with `pip install lz4` or `uv add lz4`"
+      )
+    try:
+      out = fns[1](src, uncompressed_size=raw_size)
+    except Exception as exc:  # lz4.block.LZ4BlockError -> ValueError for load_fresh
+      raise ValueError(f"corrupt lz4 block: {exc}") from exc
+  elif codec == CODEC_ZLIB:
+    import zlib  # noqa: PLC0415
+
+    try:
+      out = zlib.decompress(src)
+    except zlib.error as exc:
+      raise ValueError(f"corrupt zlib block: {exc}") from exc
+  else:
+    raise ValueError(f"unsupported .rayw block codec {codec!r}")
+  if len(out) != raw_size:
+    raise ValueError(f"decompressed block size {len(out)} != expected {raw_size}")
+  return out
+
+
+def _encode_compressed_arrays(
+  arrays: Mapping[str, Array],
+  *,
+  codec: str,
+  block_size: int,
+  threads: int | None,
+) -> tuple[Layout, dict[str, Json], list[tuple[int, Array | bytes | memoryview]], int]:
+  """Compresses eligible arrays into `block_size`-byte blocks and lays out the file payloads."""
+  contig: dict[str, Array] = {}
+  block_jobs: list[tuple[str, memoryview]] = []
+  for name in sorted(arrays):
+    arr = np.ascontiguousarray(arrays[name])
+    contig[name] = arr
+    if arr.nbytes >= MIN_COMPRESS_BYTES:
+      mv = memoryview(arr).cast("B")
+      for start in range(0, arr.nbytes, block_size):
+        block_jobs.append((name, mv[start : start + block_size]))
+  compressed_results: dict[str, list[tuple[bytes | memoryview, int, int]]] = {}
+  if block_jobs:
+    workers = _codec_workers(threads, len(block_jobs))
+    if workers > 1:
+      with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        encoded = list(pool.map(lambda job: _compress_chunk(job[1], codec), block_jobs))
+    else:
+      encoded = [_compress_chunk(job[1], codec) for job in block_jobs]
+    for (name, _mv), res in zip(block_jobs, encoded, strict=True):
+      compressed_results.setdefault(name, []).append(res)
+  layout: Layout = {}
+  compressed_meta: dict[str, Json] = {}
+  payloads: list[tuple[int, Array | bytes | memoryview]] = []
+  offset = ALIGN
+  for name in sorted(contig):
+    arr = contig[name]
+    blocks = compressed_results.get(name)
+    if blocks is not None and any(flag == 1 for _, _, flag in blocks):
+      entries: list[Json] = []
+      for data, raw_size, flag in blocks:
+        payloads.append((offset, data))
+        stored = len(data)
+        entries.append([offset, stored, raw_size, flag])
+        offset += stored
+      offset = align(offset)
+      compressed_meta[name] = {
+        "dtype": arr.dtype.str,
+        "shape": list(arr.shape),
+        "codec": codec,
+        "block_size": block_size,
+        "blocks": entries,
+      }
+    else:
+      layout[name] = (arr.dtype.str, list(arr.shape), offset)
+      if arr.nbytes:
+        payloads.append((offset, arr))
+      offset = align(offset + arr.nbytes)
+  return layout, compressed_meta, payloads, offset
+
+
+def _save_compressed(
+  path: str | os.PathLike[str],
+  arrays: Mapping[str, Array],
+  header: Callable[[], Mapping[str, Json]],
+  *,
+  codec: str,
+  block_size: int,
+  threads: int | None,
+) -> None:
+  """Atomically saves `arrays` with independent `block_size`-byte compressed blocks."""
+  if block_size < 1:
+    raise ValueError(f"rayw.save: block_size must be >= 1, got {block_size}")
+  dst = Path(path)
+  dst.parent.mkdir(parents=True, exist_ok=True)
+  remove_stale(dst)
+  tmp = dst.with_name(tmp_name(dst))
+  layout, compressed_meta, payloads, end = _encode_compressed_arrays(
+    arrays, codec=codec, block_size=block_size, threads=threads
+  )
+  flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+  fd = os.open(tmp, flags, 0o644)
+  try:
+    _pwrite_fd(fd, tmp, MAGIC + struct.pack("<I", VERSION) + bytes(8), 0)
+    os.ftruncate(fd, end)
+    for blk_off, data in payloads:
+      _pwrite_fd(fd, tmp, data, blk_off)
+    hdr_dict: dict[str, object] = {**header(), "version": VERSION, "arrays": layout}
+    if compressed_meta:
+      hdr_dict["compressed"] = compressed_meta
+    hdr_bytes = json.dumps(hdr_dict, separators=(",", ":")).encode()
+    _pwrite_fd(fd, tmp, hdr_bytes + _TRAILER.pack(end, len(hdr_bytes), END), end)
+    os.close(fd)
+    fd = -1
+    tmp.replace(dst)
+  except BaseException:
+    if fd >= 0:
+      with contextlib.suppress(OSError):
+        os.close(fd)
+    tmp.unlink(missing_ok=True)
+    raise
+  finally:
+    tmp.unlink(missing_ok=True)
+
+
 def save(
   path: str | os.PathLike[str],
   arrays: Mapping[str, Array],
   header: Callable[[], Mapping[str, Json]],
   *,
   write: Mapping[str, Callable[[Writer], None]] | None = None,
+  compress: bool | Compression = False,
+  block_size: int = BLOCK_SIZE,
+  threads: int | None = None,
 ) -> None:
   """Writes `arrays` and the JSON `header()` (called once the arrays are written) to `path`.
 
   `write`: arrays the caller writes itself, name -> `fn(writer)` (e.g. the texel blob, decoded
   straight into the file); `arrays` holds them as placeholders of their final dtype and shape
-  (the first one's at most: it is laid out last and may `Writer.shrink`). The partial file is
-  deleted on error.
+  (the first one's at most: it is laid out last and may `Writer.shrink`). `compress`: False /
+  "none" writes uncompressed 256-byte aligned zero-copy mmap arrays (default); True / "auto"
+  writes independent `block_size`-byte blocks with `lz4.block` when installed else stdlib `zlib`
+  level 1; "lz4" / "zlib" force a specific codec. The partial file is deleted on error.
   """
+  codec = _resolve_codec(compress)
+  if codec is not None:
+    if write is not None:
+      raise ValueError("rayw.save: compress cannot be combined with streaming write callbacks")
+    _save_compressed(path, arrays, header, codec=codec, block_size=block_size, threads=threads)
+    return
   callers = {} if write is None else write
   writer = Writer(path, arrays, last=next(iter(callers), None))
   try:
@@ -207,19 +454,22 @@ def read_header(path: str | os.PathLike[str]) -> dict[str, Json]:
   """The JSON header of a `.rayw` file (raises ValueError if it is not a complete one of this
   format version)."""
   with Path(path).open("rb") as file:
-    header, _ = _any_header(file)
-  if header.get("version") != VERSION:
-    raise ValueError(f"{path}: .rayw version {header.get('version')} (expected {VERSION})")
+    header, _, bin_version = _any_header(file)
+  if bin_version != VERSION or header.get("version") != VERSION:
+    raise ValueError(f"{path}: .rayw version ({bin_version}, {header.get('version')}) (expected {VERSION})")
   return header
 
 
-def _any_header(file: BinaryIO) -> tuple[dict[str, Json], int]:
-  """JSON header and array-region end of an open `.rayw`, any format version (else ValueError).
+def _any_header(file: BinaryIO) -> tuple[dict[str, Json], int, int]:
+  """(JSON header, array-region end, binary header version) of an open `.rayw`, any format version
+  (else ValueError).
 
   Read and map the same descriptor: an atomic replacement of its path must not mix generations.
   """
-  if file.read(4) != MAGIC:
+  head = file.read(8)
+  if len(head) < 8 or head[:4] != MAGIC:
     raise ValueError(f"{file.name}: not a .rayw file")
+  (bin_version,) = struct.unpack("<I", head[4:8])
   size = file.seek(0, os.SEEK_END)
   if size < ALIGN + _TRAILER.size:
     raise ValueError(f"{file.name}: truncated .rayw file")
@@ -231,7 +481,7 @@ def _any_header(file: BinaryIO) -> tuple[dict[str, Json], int]:
   header = json.loads(file.read(length))
   if not isinstance(header, dict):
     raise ValueError(f"{file.name}: malformed .rayw header")
-  return header, offset
+  return header, offset, bin_version
 
 
 def _layout(header: Mapping[str, Json]) -> Layout:
@@ -250,46 +500,169 @@ def _layout(header: Mapping[str, Json]) -> Layout:
   return layout
 
 
-def load(path: str | os.PathLike[str]) -> tuple[dict[str, Array], dict[str, Json]]:
-  """(arrays, header) of a `.rayw` file: one memory map, one zero-copy view per array."""
+def load(path: str | os.PathLike[str], *, threads: int | None = None) -> tuple[dict[str, Array], dict[str, Json]]:
+  """(arrays, header) of a `.rayw` file: one memory map, one zero-copy view per uncompressed
+  array, and parallel block decompression for any compressed arrays."""
   with Path(path).open("rb") as file:
-    header, data_end = _any_header(file)
-    if header.get("version") != VERSION:
-      raise ValueError(f"{path}: .rayw version {header.get('version')} (expected {VERSION})")
+    header, data_end, bin_version = _any_header(file)
+    if bin_version != VERSION or header.get("version") != VERSION:
+      raise ValueError(f"{path}: .rayw version ({bin_version}, {header.get('version')}) (expected {VERSION})")
     mm = np.memmap(file, dtype=np.uint8, mode="r")
-  return _views(path, header, data_end, mm), header
+  return _load_arrays(path, header, data_end, mm, threads=threads), header
 
 
 def load_fresh(
-  path: str | os.PathLike[str], key: CacheKey, *, verify: Verify = "files"
+  path: str | os.PathLike[str], key: CacheKey, *, verify: Verify = "files", threads: int | None = None
 ) -> tuple[dict[str, Array], dict[str, Json]] | None:
   """`load` of `.rayw` file `path` when it is `fresh` for `key` (`verify`: see `fresh`), else
   None: the header is read and parsed once, the file mapped through the descriptor read from."""
   try:
     with Path(path).open("rb") as file:
-      header, data_end = _any_header(file)
-      if header.get("version") != VERSION or not _fresh_meta(header.get("meta"), key, verify):
+      header, data_end, bin_version = _any_header(file)
+      if bin_version != VERSION or header.get("version") != VERSION or not _fresh_meta(header.get("meta"), key, verify):
         return None
       mm = np.memmap(file, dtype=np.uint8, mode="r")
-  except (OSError, ValueError):
+    return _load_arrays(path, header, data_end, mm, threads=threads), header
+  except (OSError, ValueError, KeyError, struct.error):
     return None
-  return _views(path, header, data_end, mm), header
+
+
+# Upper bound on the product of non-zero dimensions of a zero-element array (rejects absurd
+# shapes like (0, 1 << 60) that pass nbytes == 0 <= data_end).
+_MAX_EMPTY_STRIDE: Final = 1 << 30
+
+
+def _validate_dtype_shape(path: str | os.PathLike[str], name: str, dtype_str: str, shape: list[int]) -> tuple[np.dtype, int]:
+  """Validates an array's dtype string and shape; returns `(dtype, nbytes)`."""
+  try:
+    dtype = np.dtype(dtype_str)
+  except TypeError as exc:
+    raise ValueError(f"{path}: invalid dtype {dtype_str!r} of array {name}") from exc
+  size = itemsize(dtype)
+  if any(n > sys.maxsize for n in shape):
+    raise ValueError(f"{path}: invalid shape {shape} of array {name}")
+  nbytes = math.prod(shape) * size
+  if nbytes == 0 and math.prod((n for n in shape if n > 0), start=1) > _MAX_EMPTY_STRIDE:
+    raise ValueError(f"{path}: invalid empty shape {shape} of array {name}")
+  hasobject = dtype.hasobject  # pyrefly: ignore[missing-attribute]  # numpy stubs omit this dtype flag
+  if hasobject or size == 0:
+    raise ValueError(f"{path}: invalid dtype of array {name}")
+  return dtype, nbytes
 
 
 def _views(path: str | os.PathLike[str], header: Mapping[str, Json], data_end: int, mm: Array) -> dict[str, Array]:
   """One zero-copy view per array of a header's layout into the file's memory map `mm`."""
   arrays: dict[str, Array] = {}
   for name, (dtype_str, shape, offset) in _layout(header).items():
-    try:
-      dtype = np.dtype(dtype_str)
-    except TypeError as exc:
-      raise ValueError(f"{path}: invalid dtype {dtype_str!r} of array {name}") from exc
-    size = itemsize(dtype)
-    nbytes = math.prod(shape) * size
-    hasobject = dtype.hasobject  # pyrefly: ignore[missing-attribute]  # numpy stubs omit this dtype flag
-    if hasobject or size == 0 or offset < ALIGN or offset % ALIGN or offset + nbytes > data_end:
-      raise ValueError(f"{path}: invalid dtype or byte range of array {name}")
+    dtype, nbytes = _validate_dtype_shape(path, name, dtype_str, shape)
+    if offset < ALIGN or offset % ALIGN or offset + nbytes > data_end:
+      raise ValueError(f"{path}: invalid byte range of array {name}")
     arrays[name] = mm[offset : offset + nbytes].view(dtype).reshape(shape)
+  return arrays
+
+
+def _parse_compressed(
+  path: str | os.PathLike[str], header: Mapping[str, Json], data_end: int, existing: Mapping[str, Array]
+) -> dict[str, _CompressedEntry]:
+  """Validates `header['compressed']` entries and block bounds against `[ALIGN, data_end]`."""
+  raw_map = header.get("compressed")
+  if raw_map is None:
+    return {}
+  if not isinstance(raw_map, dict):
+    raise ValueError(f"{path}: malformed compressed table in .rayw header")
+  entries: dict[str, _CompressedEntry] = {}
+  max_file_raw = min(_MAX_DECOMPRESS_TOTAL_BYTES, max(data_end * _MAX_DECOMPRESS_RATIO, 64 << 20))
+  grand_total_raw = 0
+  for name, spec in raw_map.items():
+    if name in existing:
+      raise ValueError(f"{path}: duplicate array {name!r} in arrays and compressed tables")
+    if not isinstance(spec, dict):
+      raise ValueError(f"{path}: malformed compressed entry {name!r}")
+    dtype_str, shape_raw, codec, blocks_raw = spec.get("dtype"), spec.get("shape"), spec.get("codec"), spec.get("blocks")
+    if (
+      not isinstance(dtype_str, str)
+      or not isinstance(shape_raw, list)
+      or not all(type(n) is int and n >= 0 for n in shape_raw)
+      or codec not in (CODEC_LZ4, CODEC_ZLIB)
+      or not isinstance(blocks_raw, list)
+    ):
+      raise ValueError(f"{path}: malformed compressed metadata for array {name!r}")
+    shape = [n for n in shape_raw if isinstance(n, int)]
+    dtype, nbytes = _validate_dtype_shape(path, name, dtype_str, shape)
+    if nbytes > max_file_raw or grand_total_raw + nbytes > max_file_raw:
+      raise ValueError(f"{path}: compressed array {name!r} size {nbytes} exceeds safety limit {max_file_raw}")
+    blocks: list[_BlockDesc] = []
+    total_raw = 0
+    for blk in blocks_raw:
+      match blk:
+        case [int(off), int(stored), int(raw), int(flag)] if (
+          type(off) is int
+          and type(stored) is int
+          and type(raw) is int
+          and type(flag) is int
+          and flag in (0, 1)
+          and off >= ALIGN
+          and stored >= 0
+          and raw >= 0
+          and off + stored <= data_end
+          and (flag == 0 or raw <= _MAX_DECOMPRESS_BLOCK_BYTES)
+          and (flag == 1 or stored == raw)
+        ):
+          blocks.append((off, stored, raw, flag))
+          total_raw += raw
+        case _:
+          raise ValueError(f"{path}: malformed compressed block entry for array {name!r}")
+    if total_raw != nbytes:
+      raise ValueError(f"{path}: compressed block total {total_raw} != array size {nbytes} for {name!r}")
+    grand_total_raw += total_raw
+    entries[name] = (dtype, shape, nbytes, codec, blocks)
+  return entries
+
+
+def _load_arrays(
+  path: str | os.PathLike[str],
+  header: Mapping[str, Json],
+  data_end: int,
+  mm: Array,
+  *,
+  threads: int | None = None,
+) -> dict[str, Array]:
+  """Zero-copy views for uncompressed arrays plus parallel block decode for compressed arrays."""
+  arrays = _views(path, header, data_end, mm)
+  if "compressed" not in header:
+    return arrays
+  entries = _parse_compressed(path, header, data_end, arrays)
+  if not entries:
+    return arrays
+  mm_view = memoryview(mm).cast("B")
+  buffers: dict[str, tuple[np.ndarray[[int], np.dtype[np.uint8]], np.dtype, list[int]]] = {}
+  tasks: list[tuple[memoryview, int, int, int, int, int, str]] = []
+  for name, (dtype, shape, nbytes, codec, blocks) in entries.items():
+    buf = np.empty(nbytes, dtype=np.uint8)
+    dst_mv = memoryview(buf).cast("B")
+    buffers[name] = (buf, dtype, shape)
+    dst_off = 0
+    for blk_off, stored, raw, flag in blocks:
+      tasks.append((dst_mv, dst_off, blk_off, stored, raw, flag, codec))
+      dst_off += raw
+
+  def _decode_one(task: tuple[memoryview, int, int, int, int, int, str]) -> None:
+    dst_mv, dst_off, blk_off, stored, raw, flag, codec = task
+    decoded = _decompress_chunk(mm_view[blk_off : blk_off + stored], raw, flag, codec)
+    dst_mv[dst_off : dst_off + raw] = decoded
+
+  if tasks:
+    workers = _codec_workers(threads, len(tasks))
+    if workers > 1:
+      with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        list(pool.map(_decode_one, tasks))
+    else:
+      for task in tasks:
+        _decode_one(task)
+  for name, (buf, dtype, shape) in buffers.items():
+    view = buf.view(dtype).reshape(shape)
+    view.setflags(write=False)
+    arrays[name] = view
   return arrays
 
 
@@ -399,7 +772,10 @@ class Dependency:
   def to_json(self, root: Path) -> list[Json]:
     """[path, mtime_ns, size]: the path relative to `root` for a file under it, else absolute (a
     file outside the source's tree is the same file wherever the tree is mounted)."""
-    relative = os.path.relpath(self.path, root)
+    try:
+      relative = os.path.relpath(self.path, root)
+    except ValueError:
+      return [self.path, self.mtime_ns, self.size]
     inside = relative != os.pardir and not relative.startswith(os.pardir + os.sep)
     return [relative if inside else self.path, self.mtime_ns, self.size]
 
@@ -471,9 +847,9 @@ def stale_dependencies(path: str | os.PathLike[str], root: Path) -> list[Depende
   version (none when it is missing or holds no record): what a rebuild of it will read again."""
   try:
     with Path(path).open("rb") as file:
-      header, _ = _any_header(file)
+      header, _, _ = _any_header(file)
     meta = header.get("meta")
-  except (OSError, ValueError):
+  except (OSError, ValueError, struct.error):
     return []
   return recorded_dependencies(meta, root) if isinstance(meta, dict) else []
 

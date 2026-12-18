@@ -569,23 +569,29 @@ def make_intersect(
         cull = cull and (world_twosided(geo, worldid, gi) & wp.static(TWO_SIDED)) == 0
       else:
         cull = cull and (geo.instance_twosided[gi] & wp.static(TWO_SIDED)) == 0
-    size = batched(geo.instance_size, worldid, gi)
-    d, n = analytic(gtype, pos, rot, size, ray)
-    if wp.static(alpha and has_analytic):
-      # Only a hit instance within the bound reads its material. Any-hit queries test the
-      # crossings unculled (as their confirmations did, and OptiX's wrapped any-hit queries).
-      if d >= 0.0 and d < max_t:
-        if cut_out(geo, worldid, gi):
-          d, n = cut_analytic(geo, worldid, gi, gtype, pos, rot, size, ray, cull and not wp.static(first_hit), d, n)
-          if wp.static(first_hit):
-            n = wp.vec3(0.0)
+    d = float(-1.0)
+    n = wp.vec3(0.0)
+    is_blas = False
     if wp.static(has_blas):
       if gtype == ShapeType.MESH or gtype == ShapeType.SDF or gtype == ShapeType.HFIELD:
+        is_blas = True
         d, n, bu, bv, face, mesh_id = blas_hit(geo, worldid, gi, gtype, pos, rot, ray, max_t, cull)
         hit.bary_u = bu
         hit.bary_v = bv
         hit.face_id = face
         hit.mesh_id = mesh_id
+    if wp.static(has_analytic):
+      if not is_blas:
+        size = batched(geo.instance_size, worldid, gi)
+        d, n = analytic(gtype, pos, rot, size, ray)
+        if wp.static(alpha):
+          # Only a hit instance within the bound reads its material. Any-hit queries test the
+          # crossings unculled (as their confirmations did, and OptiX's wrapped any-hit queries).
+          if d >= 0.0 and d < max_t:
+            if cut_out(geo, worldid, gi):
+              d, n = cut_analytic(geo, worldid, gi, gtype, pos, rot, size, ray, cull and not wp.static(first_hit), d, n)
+              if wp.static(first_hit):
+                n = wp.vec3(0.0)
     hit.dist = culled(ray.direction, cull, d, n)
     hit.normal = n
     return hit
@@ -733,9 +739,13 @@ def closer(
   Within the tie window the higher instance index wins, like MuJoCo's GL depth test (a deformable
   hit, instance FLEX_HIT, loses every tie).
   """
+  if best.instance_id == -1:
+    if hit.dist >= 0.0 and hit.dist < best.dist:
+      best = hit
+    return
   tol = RAY_TOL_REL * wp.max(best.dist, 1.0)
   nearer = (hit.dist < best.dist - tol) or (
-    wp.abs(hit.dist - best.dist) <= tol and (best.instance_id < 0 or hit.instance_id > best.instance_id)
+    wp.abs(hit.dist - best.dist) <= tol and hit.instance_id > best.instance_id
   )
   if hit.dist >= 0.0 and nearer:
     best = hit

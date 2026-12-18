@@ -178,7 +178,14 @@ def version() -> str:
 
 
 def messages(context: IMdl_execution_context) -> str:
-  """The context's first error message, without its file location prefix."""
-  if not context.get_error_messages_count():
+  """The context's error messages, each without its file location prefix, joined with '; '."""
+  count = context.get_error_messages_count()
+  if not count:
     return ""
-  return context.get_error_message(0).get_string().rpartition("): ")[2]
+  parts: list[str] = []
+  for i in range(count):
+    text = context.get_error_message(i).get_string()
+    msg = text.rpartition("): ")[2] or text
+    if msg and msg not in parts:
+      parts.append(msg)
+  return "; ".join(parts)

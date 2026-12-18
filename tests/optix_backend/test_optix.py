@@ -13,13 +13,11 @@ from conftest import MjScene, caster_transmittance, make_scene, optix_build, pan
 
 import raywarp as rw
 import raywarp.integrations.mujoco
-from raywarp.core.kernels.abi.features import software_view
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.pipeline.platform.device import device_caps
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.lights.sources import make_cell
 from raywarp.core.trace.frame_structs import lights_struct
-from raywarp.core.trace.optix.device import params as params_lib
 from raywarp.core.trace.optix.device import programs
 from raywarp.core.trace.optix.device import trace as rt_trace
 from raywarp.core.trace.optix.graph import Segments
@@ -227,7 +225,7 @@ def test_per_world_visibility_matches_software():
     vis.assign(shown)
     s.render()
     out[traversal] = _outputs(s)
-  scene = optix_build(s.r).scene
+  scene = required(optix_build(s.r).scene)
   assert scene.shared_visible and scene.visible_curves and scene.shared.tri_ids and scene.shared_primitive_types
   (rs, ds, ss), (ro, do, so) = out["software"], out["optix"]
   assert np.mean(ss == so) > 0.998
@@ -244,7 +242,7 @@ def test_diverged_world_leaves_the_other_worlds_unchanged():
   the shared world cell ignores them (every primitive kind per world, in free bodies)."""
   free = re.sub(r'(<geom type="(?:sphere|box|capsule|cylinder|ellipsoid)"[^>]*/>)', r"<body><freejoint/>\1</body>", _XML)
   s = _setup(free, 3, cam_res=(48, 40), outputs=rw.Outputs.of(*_ALL))
-  rt = optix_build(s.r).scene
+  rt = required(optix_build(s.r).scene)
   assert rt.worlds.tri_ids and rt.has_world_curves and rt.primitive_types
   s.render()
   before = _outputs(s)
@@ -408,13 +406,8 @@ def test_graph_capture_of_a_physics_step():
 
 
 def test_a_captured_gi_update_traces_the_gi_programs():
-  """A periodic GI update inside `Renderer.capture` traces the build's GI programs (cut out of the
-  graph like the render; every launch tests the update's gate), never the software probe-ray
-  kernel: its module is neither in the warm-up nor loaded (a bundle need not hold it), and the
-  replays keep the cadence (update_every=2: one update every second replay)."""
-  from raywarp.core.kernels import probe
-  from raywarp.core.pipeline import warmup
-
+  """A periodic GI update inside `Renderer.capture` traces the Wavefront GI pass and preserves
+  the cadence (update_every=2: one update every second replay)."""
   gi = rw.settings.GI(enabled=True, max_probes=64, rays=32, bake_updates=2, update_every=2)
   s = _setup(_XML, 2, cam_res=(16, 16), outputs=rw.Outputs.of(*_ALL), gi=gi)
   graph = s.r.capture(sim=s.d)  # the eager render bakes, then the capture
@@ -424,11 +417,6 @@ def test_a_captured_gi_update_traces_the_gi_programs():
     graph.launch(s.d)
   wp.synchronize()
   assert int(vol.updates.numpy()[0]) == before + 2
-  ctx = s.r.context()
-  software = probe.probe_kernel(software_view(ctx.features, ctx.effective)).module
-  assert not software.execs  # never loaded
-  default, render = warmup.first_frame(ctx, s.r._backend).modules()
-  assert software.name not in {m.name for m in (*default, *render)}
   assert np.isfinite(_outputs(s)[0]).all()
 
 
@@ -478,7 +466,7 @@ def test_primitive_layout():
   assert np.mean(diff > 2) < 0.005
 
   s = _setup(xml, 1, cam_res=(8, 8)).render()
-  scene = optix_build(s.r).scene
+  scene = required(optix_build(s.r).scene)
   types = s.mjm.geom_type
   # Static geoms: shared by every world, in the shared IAS's static curve / custom GASes.
   assert not (scene.worlds.curve_ids or scene.worlds.tri_ids or scene.worlds.prim_ids)
@@ -615,7 +603,7 @@ def test_translucent_shadows_match_software():
     r.camera_pose.assign(np.tile(np.array([0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0], np.float32), (2, 1, 1)))
     r.render()
     if traversal == "optix":
-      assert optix_build(r).scene.translucent_triangles
+      assert required(optix_build(r).scene).translucent_triangles
     out[traversal] = required(r.outputs.hdr).numpy()[..., :3]
   np.testing.assert_allclose(out["optix"], out["software"], rtol=1e-3, atol=1e-5)
   img = out["optix"][0, 0].reshape(16, 16, 3).mean(-1)
@@ -923,7 +911,8 @@ def test_one_pixel_camera_supersampled():
     ).render()
     out[traversal] = (s.depth(), s.seg())
     if traversal == "optix":
-      assert required(optix_build(s.r).supersampling).hi.flat["depth"].shape[1] == 4
+      hi = required(optix_build(s.r).supersampling).hi
+      assert hi.flat["hdr"].shape[1] == 4 and "depth" not in hi.flat and "seg" not in hi.flat
   np.testing.assert_allclose(out["optix"][0], out["software"][0], rtol=2e-4, atol=1e-5)
   np.testing.assert_array_equal(out["optix"][1], out["software"][1])
 
@@ -940,7 +929,7 @@ def test_cell_follows_the_frame_after_a_far_move():
   d.qpos.assign(far.astype(np.float32))
   mjw.forward(m, d)
   s.render()  # frame 0: built
-  scene = optix_build(s.r).scene
+  scene = required(optix_build(s.r).scene)
 
   def upper_x() -> float:
     return float(scene.tables.cell.numpy()[rt_trace.CELL_UPPER][0])
@@ -969,9 +958,10 @@ def test_light_grid_rebuild_keeps_the_rebuild_schedule(monkeypatch, moving):
   s = make_scene(xml, nworld=2, cam_res=(8, 8), lighting=rw.settings.Lights(light_grid=True), performance=perf)
   s.render()
   optix = optix_build(s.r)
+  optix_scene = required(optix.scene)
   assert optix.visibility
   builds, apart = [], []
-  real, real_apart = type(optix.scene).build, type(optix.scene).build_apart
+  real, real_apart = type(optix_scene).build, type(optix_scene).build_apart
 
   def build(scene, stream):
     builds.append(scene.stale or scene.rebuild_due())
@@ -981,9 +971,9 @@ def test_light_grid_rebuild_keeps_the_rebuild_schedule(monkeypatch, moving):
     apart.append(True)
     real_apart(scene, *args, **kwargs)
 
-  monkeypatch.setattr(type(optix.scene), "build", build)
-  monkeypatch.setattr(type(optix.scene), "build_apart", build_apart)
-  frames = optix.scene.frames
+  monkeypatch.setattr(type(optix_scene), "build", build)
+  monkeypatch.setattr(type(optix_scene), "build_apart", build_apart)
+  frames = optix_scene.frames
   s.r.rebuild_light_grid()
   s.render()  # frame 1: one refit (static), a rebuild after the grid's apart build (moving)
   s.render()  # frame 2: a rebuild frame, as without the grid rebuild
@@ -991,7 +981,7 @@ def test_light_grid_rebuild_keeps_the_rebuild_schedule(monkeypatch, moving):
   assert len(builds) == 2
   if moving:  # a static scene has no per-world group: no schedule
     assert builds == [True, True]
-    assert optix.scene.frames == frames + 2
+    assert optix_scene.frames == frames + 2
 
 
 # A spot light over a floor, under a slab of moving bodies (box, capsule, cylinder, mesh): the grid
@@ -1088,14 +1078,11 @@ def test_cold_build_traces_the_light_grid_with_its_programs(monkeypatch):
   """B67: a build whose PTX was not cached traced its first light grid with the software kernel
   (whose grid differs from the programs' in a few (cell, light) pairs: the image depended on the
   kernel cache; Office: 6.2 s on L4 instead of 0.1 s). It waits for the programs instead."""
-  from raywarp.core.build.kernel_cache import prebuilt
   from raywarp.core.shade.lights import grid
   from raywarp.core.trace.optix import pipeline
 
-  # A cold build: no PTX cache and no bundle (both served the PTX at once, `PtxCompile.ready`; the
-  # empty cache directory also leaves no stored grid, so the grid build runs).
+  # A cold build: empty cache directory leaves no cached PTX or stored grid, so both compile/build.
   monkeypatch.setenv("RAYWARP_CACHE_DIR", "")
-  monkeypatch.setattr(prebuilt, "ptx", lambda *_, **__: None)
   traced = []
   build = grid.build
 
@@ -1141,43 +1128,15 @@ def test_shared_alpha_follows_every_frame():
   np.testing.assert_array_equal(out["optix"], out["software"])
 
 
-def test_one_pipeline_binds_the_element_strides() -> None:
-  """A build has one pipeline, binding the innermost stride of every launch-parameter array (its
-  element size): words that do not depend on the scene or the batch, so another world count or
-  table size never compiles a module."""
-  s = _lifetime_setup(cam_res=(32, 24)).render()
-  build = optix_build(s.r)
-  pipeline = required(build.pipeline)
-  ref = required(s.out.rgb).numpy().copy()
-  p = build.params
-  bound = tuple((offset, bytes.fromhex(value)) for offset, value in pipeline.record.bound)
-  assert bound == params_lib.bound_words(p) and bound
-  struct = params_lib._struct_of(p)  # the launch parameters' Warp struct type
-  words = {*params_lib.word_offsets(struct).values(), *params_lib.output_offsets(struct).values()}
-  strides = [v for offset, v in bound if offset not in words]  # the rest: the arrays' element sizes
-  assert strides and all(int.from_bytes(v, "little") > 0 for v in strides)
-  kept = p.nworld
-  p.nworld = kept + 5
-  try:
-    assert params_lib.bound_words(p) == bound
-  finally:
-    p.nworld = kept
-  s.render()
-  assert build.pipeline is pipeline
-  np.testing.assert_array_equal(required(s.out.rgb).numpy(), ref)
-
-
-def test_graph_replays_the_build_s_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
-  """A graph replays the build's one pipeline after eager frames; once the build is closed the
-  replay raises before any segment runs."""
+def test_graph_replays_the_wavefront_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
+  """A graph replays the Wavefront thin OptiX pipeline after eager frames; once the build is
+  closed the replay raises before any segment runs."""
   s = _lifetime_setup(cam_res=(16, 16)).render()
   graph = s.r.capture(sim=s.d)
   graph.launch(s.d)
   build = optix_build(s.r)
-  captured = required(build.pipeline)
   ref = required(s.out.rgb).numpy().copy()
   s.render()
-  assert build.pipeline is captured
   graph.launch(s.d)
   np.testing.assert_array_equal(required(s.out.rgb).numpy(), ref)
   build.close()

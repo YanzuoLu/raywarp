@@ -20,6 +20,7 @@ from raywarp._base.dims import AnyHostArray
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.scene.images.colorspace import REC709_Y
 from raywarp.settings.fields import exposure_from_ev100
+from raywarp.settings.outputs import OutputSpec
 
 # A display image: (H, W, 3) uint8 sRGB.
 type Image = np.ndarray[tuple[int, int, int], np.dtype[np.uint8]]
@@ -40,7 +41,10 @@ DEBUG_OUTPUTS: Final = (
   "direct",
   "indirect",
   "seg",
+  "semantic",
   "material",
+  "shadow",
+  "luminance",
   "motion",
 )
 
@@ -73,15 +77,25 @@ EV_COLORS: Final = np.array(
 
 
 def with_outputs(settings: rw.RenderSettings, outputs: list[str]) -> rw.RenderSettings:
-  """`settings` with the display colour (RGBA bytes, the layout `read` takes) plus exactly the
-  outputs the views named need (`needed`; ValueError for an unknown view)."""
-  names = sorted({"rgb", *(n for o in outputs for n in needed(o))})
+  """`settings` with the display colour (3-channel RGB bytes, the layout `read` takes) plus
+  exactly the outputs the views named need (`needed`; ValueError for an unknown view) and any
+  internal outputs required by enabled AA / sensor settings (`depth`, `motion`)."""
+  names_set = {"rgb", *(n for o in outputs for n in needed(o))}
+  if settings.aa.fxaa_enabled() or settings.sensor.depth != "off":
+    names_set.add("depth")
+  if settings.sensor.reads_motion() or (settings.sensor.ray_rolling_shutter and settings.sensor.rolling_shutter > 0):
+    names_set.add("motion")
+  names = sorted(names_set)
   wanted, current = rw.Outputs.parse(names), settings.outputs
-  specs = {f"outputs.{n}": getattr(current, n) or getattr(wanted, n) for n in names}
-  rgb = specs["outputs.rgb"]
-  if not isinstance(rgb, rw.settings.ColorOutput) or rgb.channels != 4:
-    specs["outputs.rgb"] = rw.settings.ColorOutput()  # the viewer reads RGBA bytes
-  return settings.replace(specs)
+  specs: dict[str, OutputSpec] = {}
+  for n in names:
+    spec = getattr(current, n) or getattr(wanted, n)
+    if n == "rgb" and (
+      not isinstance(spec, rw.settings.ColorOutput) or spec.channels != 3 or spec.planar or spec.dtype != "uint8"
+    ):
+      spec = rw.settings.ColorOutput(channels=3)  # the viewer reads 3-channel RGB bytes directly
+    specs[n] = spec
+  return settings.replace(outputs=rw.Outputs.of(**specs))
 
 
 def written(settings: rw.RenderSettings) -> list[str]:
@@ -99,7 +113,7 @@ def read(renderer: rw.Renderer, names: tuple[str, ...], cam: int = 0) -> Outputs
     if array is None:
       raise ValueError(f"the renderer does not write {name!r}")
     host = host_copy(array[0, cam])
-    result[name] = host[..., :3] if name == "rgb" else host
+    result[name] = host[..., :3] if name == "rgb" and host.shape[-1] > 3 else host
   return result
 
 
@@ -170,15 +184,21 @@ def view_image(view: str, data: Outputs, settings: rw.RenderSettings) -> Image:
   if view == "albedo":
     return srgb(value)
   if view == "normal":
-    return (np.clip(value * 0.5 + 0.5, 0, 1) * 255).astype(np.uint8)
+    n = np.nan_to_num(value, nan=0.0, posinf=1.0, neginf=-1.0)
+    return (np.clip(n * 0.5 + 0.5, 0.0, 1.0) * 255).astype(np.uint8)
   if view == "depth":
     return _depth(value)
   if view in {"position", "motion"}:
     return _spread(value)
   if view == "uv":
-    frac = np.mod(value, 1.0)
+    u = np.nan_to_num(value, nan=0.0, posinf=0.0, neginf=0.0)
+    frac = np.clip(np.mod(u, 1.0), 0.0, 1.0)
     return (np.concatenate([frac, np.zeros_like(frac[..., :1])], axis=-1) * 255).astype(np.uint8)
-  if view in {"roughness", "metallic"}:
+  if view in {"roughness", "metallic", "shadow"}:
+    return gray(value, 0.0, 1.0)
+  if view == "luminance":
+    if value.dtype == np.uint8:
+      return np.repeat(value[..., None], 3, axis=-1)
     return gray(value, 0.0, 1.0)
   return id_colors(value)
 
@@ -208,8 +228,12 @@ def _spread(value: AnyHostArray) -> Image:
   channels = []
   for c in range(value.shape[-1]):
     v = value[..., c]
-    lo, hi = np.percentile(v, [1, 99])
-    channels.append(gray(v, float(lo), float(hi))[..., 0])
+    finite = v[np.isfinite(v)]
+    if finite.size:
+      lo, hi = np.percentile(finite, [1, 99])
+      channels.append(gray(v, float(lo), float(hi))[..., 0])
+    else:
+      channels.append(np.zeros(v.shape, np.uint8))
   while len(channels) < 3:
     channels.append(np.zeros_like(channels[0]))
   return np.stack(channels, axis=-1)

@@ -64,7 +64,7 @@ class Hemisphere:
     a = 0.5 * (sky + ground)
     b = 0.75 * (sky - ground)
     directions = latlong_directions(height, 2 * height)
-    return (a + b * directions[..., up_axis : up_axis + 1]).astype(np.float32)
+    return np.maximum(a + b * directions[..., up_axis : up_axis + 1], 0.0).astype(np.float32)
 
 
 @final

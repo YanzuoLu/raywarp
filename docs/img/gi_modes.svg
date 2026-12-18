@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 676 456" width="676" height="456" role="img" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Global Illumination Modes: Ambient Cube vs Linear Basis GI</title>
+  <style>
+    .bg    { fill: #ffffff; }
+    .title { font-size: 15px; font-weight: 700; fill: #111827; }
+    .sub   { font-size: 11px; fill: #4b5563; }
+    .col   { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.4; }
+    .col-t { font-size: 14px; font-weight: 700; fill: #111827; text-anchor: middle; }
+    .code  { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; fill: #4b5563; text-anchor: middle; }
+    .pill-t { font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-anchor: middle; }
+    .p-g   { fill: #dcfce7; stroke: #16a34a; stroke-width: 1.2; }
+    .pt-g  { fill: #166534; }
+    .p-a   { fill: #fef3c7; stroke: #d97706; stroke-width: 1.2; }
+    .pt-a  { fill: #92400e; }
+    .p-v   { fill: #ede9fe; stroke: #7c3aed; stroke-width: 1.2; }
+    .pt-v  { fill: #5b21b6; }
+    .box   { stroke-width: 1.4; }
+    .bg-g  { fill: #ecfdf5; stroke: #16a34a; }
+    .bg-a  { fill: #fffbeb; stroke: #d97706; }
+    .bg-v  { fill: #f5f3ff; stroke: #7c3aed; }
+    .t     { font-size: 12px; font-weight: 600; fill: #111827; text-anchor: middle; }
+    .s     { font-size: 10.5px; fill: #374151; text-anchor: middle; }
+    .m-box { fill: #ffffff; stroke: #e2e8f0; stroke-width: 1.2; }
+    .mk    { font-size: 10.5px; font-weight: 600; fill: #4b5563; }
+    .mv    { font-size: 10.5px; fill: #111827; }
+    .mv-b  { font-size: 10.5px; font-weight: 700; fill: #111827; }
+    .e     { fill: none; stroke: #6b7280; stroke-width: 1.5; marker-end: url(#a); }
+    .ah    { fill: #6b7280; }
+    @media (prefers-color-scheme: dark) {
+      .bg    { fill: #0d1117; }
+      .title, .col-t, .t, .mv, .mv-b { fill: #f3f4f6; }
+      .sub, .code, .mk { fill: #94a3b8; }
+      .s     { fill: #cbd5e1; }
+      .col   { fill: #161b22; stroke: #30363d; }
+      .m-box { fill: #0d1117; stroke: #30363d; }
+      .p-g   { fill: #12301f; stroke: #4ade80; }
+      .pt-g  { fill: #86efac; }
+      .p-a   { fill: #33250c; stroke: #f59e0b; }
+      .pt-a  { fill: #fde68a; }
+      .p-v   { fill: #241744; stroke: #a78bfa; }
+      .pt-v  { fill: #ddd6fe; }
+      .bg-g  { fill: #11261a; stroke: #4ade80; }
+      .bg-a  { fill: #291e0b; stroke: #f59e0b; }
+      .bg-v  { fill: #1e1436; stroke: #a78bfa; }
+      .e     { stroke: #8b949e; }
+      .ah    { fill: #8b949e; }
+    }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path class="ah" d="M0,1 L9,5 L0,9 z"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="676" height="456" rx="10"/>
+
+  <!-- Header -->
+  <text class="title" x="24" y="30">Global Illumination Modes: Ambient Cube vs Linear Basis GI</text>
+  <text class="sub" x="24" y="48">Both GI modes belong to the Noise-Free Fast Robotics Tier: deterministic, zero render-time rays.</text>
+
+  <!-- ==================== COLUMN 1: AMBIENT CUBE ==================== -->
+  <rect class="col" x="24" y="64" width="304" height="372" rx="10"/>
+  <rect class="p-g" x="76" y="76" width="200" height="22" rx="11"/>
+  <text class="pill-t pt-g" x="176" y="91">NOISE-FREE • DEFAULT</text>
+  <text class="col-t" x="176" y="118">Ambient Cube</text>
+  <text class="code" x="176" y="134">gi.mode="ambient_cube"</text>
+
+  <rect class="box bg-g" x="38" y="148" width="276" height="46" rx="7"/>
+  <text class="t" x="176" y="167">1. Static Probe Bake</text>
+  <text class="s" x="176" y="183">~0.5 m spacing, 256 rays, disk-cached</text>
+
+  <path class="e" d="M176,194 V208"/>
+
+  <rect class="box bg-g" x="38" y="210" width="276" height="46" rx="7"/>
+  <text class="t" x="176" y="229">2. 6-Axis Ambient Cube 3D Tex</text>
+  <text class="s" x="176" y="245">Wall-safe visibility, float16 trilinear</text>
+
+  <path class="e" d="M176,256 V270"/>
+
+  <rect class="box bg-g" x="38" y="272" width="276" height="46" rx="7"/>
+  <text class="t" x="176" y="291">3. Single Texture Lookup / Pixel</text>
+  <text class="s" x="176" y="307">Zero rays at render time, bit-deterministic</text>
+
+  <rect class="m-box" x="38" y="330" width="276" height="92" rx="7"/>
+  <text class="mk" x="50" y="349">Noise:</text>
+  <text class="mv-b" x="116" y="349">Zero (noise-free)</text>
+  <text class="mk" x="50" y="369">Relight:</text>
+  <text class="mv" x="116" y="369">0 rays (static) / ~65k (mat DR)</text>
+  <text class="mk" x="50" y="389">Dynamic:</text>
+  <text class="mv" x="116" y="389">Static scenery (+ Contact AO)</text>
+  <text class="mk" x="50" y="409">Best for:</text>
+  <text class="mv-b" x="116" y="409">FAST &amp; default RL training</text>
+
+  <!-- ==================== COLUMN 2: LINEAR BASIS GI ==================== -->
+  <rect class="col" x="348" y="64" width="304" height="372" rx="10"/>
+  <rect class="p-a" x="394" y="76" width="212" height="22" rx="11"/>
+  <text class="pill-t pt-a" x="500" y="91">NOISE-FREE • 64w FAST DR</text>
+  <text class="col-t" x="500" y="118">Linear Basis GI</text>
+  <text class="code" x="500" y="134">gi.basis=True</text>
+
+  <rect class="box bg-a" x="362" y="148" width="276" height="46" rx="7"/>
+  <text class="t" x="500" y="167">1. Pre-Bake Per-Light Basis Slabs</text>
+  <text class="s" x="500" y="183">Unit bounce slab per light &amp; env map</text>
+
+  <path class="e" d="M500,194 V208"/>
+
+  <rect class="box bg-a" x="362" y="210" width="276" height="46" rx="7"/>
+  <text class="t" x="500" y="229">2. Per-World Linear Combine</text>
+  <text class="s" x="500" y="245">O(nbasis) GPU FMA — 0 relight rays</text>
+
+  <path class="e" d="M500,256 V270"/>
+
+  <rect class="box bg-a" x="362" y="272" width="276" height="46" rx="7"/>
+  <text class="t" x="500" y="291">3. Exact Multi-Bounce per World</text>
+  <text class="s" x="500" y="307">Independent light colour / power / on-off</text>
+
+  <rect class="m-box" x="362" y="330" width="276" height="92" rx="7"/>
+  <text class="mk" x="374" y="349">Noise:</text>
+  <text class="mv-b" x="440" y="349">Zero (noise-free)</text>
+  <text class="mk" x="374" y="369">Relight:</text>
+  <text class="mv-b" x="440" y="369">0 rays/frame (64w DR)</text>
+  <text class="mk" x="374" y="389">Dynamic:</text>
+  <text class="mv" x="440" y="389">Static geom, live lights &amp; sky</text>
+  <text class="mk" x="374" y="409">Best for:</text>
+  <text class="mv-b" x="440" y="409">Per-frame lighting &amp; sky DR</text>
+</svg>

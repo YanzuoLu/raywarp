@@ -34,8 +34,8 @@ def no_scoped_device(monkeypatch):
 
 
 def test_inverse_display_transform_names_its_device(no_scoped_device):
-  """The inverse tone mapping runs on the device it names (it entered no `wp.ScopedDevice`)."""
-  x = color.inverse_display_transform(np.full((2, 3), 0.5), int(ToneMapper.PBR_NEUTRAL), "cpu")
+  """The inverse tone mapping runs purely on the host (it entered no `wp.ScopedDevice`)."""
+  x = color.inverse_display_transform(np.full((2, 3), 0.5), int(ToneMapper.PBR_NEUTRAL))
   assert x.shape == (2, 3) and np.all(np.isfinite(x))
 
 

@@ -26,6 +26,7 @@ from raywarp.core.pipeline.derive.fields import DERIVED_FIELDS, DERIVED_SLOTS, S
 from raywarp.core.pipeline.frame import Frame
 from raywarp.core.pipeline.gpu_scene import binding as bind
 from raywarp.core.pipeline.gpu_scene.binding import SLOTS
+from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_free
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.worlds import sharing
 from raywarp.core.pipeline.worlds.optics import OpticsTables, WorldOptics, every_closed, switched
@@ -173,10 +174,13 @@ TABLE_RANGES: Final = {
   "light.size": _NON_NEGATIVE,
   "camera.fovy": _POSITIVE,
   "camera.intrinsics": _FINITE,
+  "camera.distortion": _FINITE,
   "ambient": _NON_NEGATIVE,
   "env.intensity": _NON_NEGATIVE,
   "env.yaw": _FINITE,
   "fog.color": _NON_NEGATIVE,
+  "fog.range": _NON_NEGATIVE,
+  "instance.size": _NON_NEGATIVE,
 }
 
 
@@ -284,15 +288,15 @@ def _keep_hidden(
   """Instance i's color in world w: the per-world table's `color`, its alpha 0 where the
   binding's `live` color hides the instance (`Binding.hides_by_color`; rows 1 or nworld)."""
   w, i = wp.tid()
-  c = color[wp.min(w, color.shape[0] - 1), i]
-  if live[wp.min(w, live.shape[0] - 1), i][3] == 0.0:
+  c = color[w % color.shape[0], i]
+  if live[w % live.shape[0], i][3] == 0.0:
     c = wp.vec4(c[0], c[1], c[2], 0.0)
   shown_out[w, i] = c
 
 
 # The dtypes of the instance tables `InstanceColumns` views (ids, scalars and the derived fields'
 # floats, sizes and positions, colors, rotations): `_scatter` / `_gather` are declared for each
-# here, so their module is one fixed module (the prebuilt bundle holds it) and a write never
+# here, so their module is one fixed module (compiled once per device) and a write never
 # compiles an overload.
 COLUMN_DTYPES: Final = (wp.int32, wp.float32, wp.vec3, wp.vec4, wp.mat33)
 
@@ -522,6 +526,7 @@ class PerWorldTables:
     declared: frozenset[str],
     defaults: Defaults,
     mount: Ids[int],
+    alpha: bool = False,
   ) -> PerWorldTables:
     """The tables of a renderer of `scene` on the scene's device: its binding's pose buffers
     (`Binding.allocate`), the shared pose table (compact layouts), the visibility table
@@ -546,9 +551,17 @@ class PerWorldTables:
       if len(layout.shared):
         binding.write_shared(layout.shared, pos=pos, rot=rot, sim=None)
     t.panels_off = _panels_off(scene)
-    inputs = switched(scene, declared)
+    inputs = switched(scene, declared, alpha=alpha)
     if inputs is not None:
-      t.optics = WorldOptics(every_closed(scene, inputs), nworld, scene.ninstance, dev)
+      t.optics = WorldOptics(
+        every_closed(scene, inputs),
+        shadow_free(scene),
+        nworld,
+        scene.ninstance,
+        dev,
+        color_rule=int(scene.color_rule),
+        alpha=alpha,
+      )
     if "instance.color" in declared and binding.hides_by_color:
       t.shown_color = wp.zeros((nworld, scene.ninstance), dtype=wp.vec4, device=dev)
     if np.any(np.asarray(mount) >= 0) and binding.cameras(None):

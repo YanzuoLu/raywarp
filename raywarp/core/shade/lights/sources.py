@@ -33,10 +33,11 @@ from raywarp.core.kernels.abi.features import RUNTIME_LIGHTS, Features
 from raywarp.core.kernels.abi.rays import GeometryFields
 from raywarp.core.kernels.generic import concrete, device_generic, specialize
 from raywarp.core.post.grading import color
+from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import ies as ies_lib
 from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.lights.punctual import Light, Lights
-from raywarp.core.shade.materials import brdf
+from raywarp.core.shade.materials import brdf, material
 from raywarp.core.shade.materials.material import Lobes
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -319,7 +320,8 @@ def make_exact_test(
       if gate(lit.bits, wp.static(toggles.CLASS_IES)):
         rank, _e = ies_estimate(lit, worldid, li, point, normal)
         return color.luminance(rank)
-    return color.luminance(estimate(lit, worldid, li, point, normal))
+    rank, _e = estimate(lit, worldid, li, point, normal)
+    return color.luminance(rank)
 
   @wp.func
   @device_generic
@@ -510,13 +512,36 @@ def lobe_remainder(
   lobes: Lobes,
 ) -> wp.vec3:
   """The irradiance left over (the capped-out lights', the light grid's far field) through the
-  diffuse lobe (the coupled diffuse albedo) and the specular one spread over the hemisphere: the
-  flux the specular lobe reflects of an irradiance E is E x its albedo (spec_albedo x the
-  multiscatter compensation), returned as uniform radiance E x albedo / pi. Its highlights are
-  lost (no direction), not its energy: a glossy floor under capped-out lamps kept 0.934 of the
-  all-exact mean with the diffuse lobe alone."""
+  diffuse lobe (the coupled diffuse albedo) and the specular one spread over the hemisphere, under
+  any coat (`coat_base_scale` + `coat_albedo`) and fuzz (`under_fuzz` + `fuzz_albedo`) layers:
+  returned as uniform radiance E x albedo / pi."""
   albedo = lobes.diffuse_color + wp.cw_mul(lobes.spec_albedo, lobes.energy_comp)
+  if lobes.coat > 0.0:
+    albedo = wp.cw_mul(albedo, material.coat_base_scale(lobes, lobes.coat_nov)) + wp.vec3(lobes.coat_albedo)
+  if lobes.fuzz_weight > 0.0:
+    albedo = albedo * lobes.under_fuzz + lobes.fuzz_color * (lobes.fuzz_weight * lobes.fuzz_albedo)
   return wp.cw_mul(wp.max(rest, wp.vec3(0.0)), albedo) * brdf.diffuse_lambert()
+
+
+@wp.func
+def lobe_remainder_split(
+  # In:
+  rest: wp.vec3,
+  lobes: Lobes,
+) -> tuple[wp.vec3, wp.vec3]:
+  """`(diffuse, specular)` split of `lobe_remainder`: the diffuse lobe under any coat and fuzz,
+  and the specular, coat and fuzz lobes."""
+  diff_a = lobes.diffuse_color
+  spec_a = wp.cw_mul(lobes.spec_albedo, lobes.energy_comp)
+  if lobes.coat > 0.0:
+    scale = material.coat_base_scale(lobes, lobes.coat_nov)
+    diff_a = wp.cw_mul(diff_a, scale)
+    spec_a = wp.cw_mul(spec_a, scale) + wp.vec3(lobes.coat_albedo)
+  if lobes.fuzz_weight > 0.0:
+    diff_a = diff_a * lobes.under_fuzz
+    spec_a = spec_a * lobes.under_fuzz + lobes.fuzz_color * (lobes.fuzz_weight * lobes.fuzz_albedo)
+  r = wp.max(rest, wp.vec3(0.0)) * brdf.diffuse_lambert()
+  return wp.cw_mul(r, diff_a), wp.cw_mul(r, spec_a)
 
 
 @specialize
@@ -573,9 +598,13 @@ def _uncapped(cell_range: CellRange, cell_light: CellLight, column: int, *, cull
 
 @specialize
 def _make_estimate(*, has_spot: bool, bound: int):
-  """estimate(lit, worldid, li, point, normal) -> the cheap irradiance that ranks the lights of
-  `_capped`, from the lights' hot records (`punctual.LightHot`; `bound`: Features.bound, the spot
-  cones' bit)."""
+  """estimate(lit, worldid, li, point, normal) -> `(ranking irradiance, front remainder irradiance)`
+  that ranks the lights of `_capped`, from the lights' hot records (`punctual.LightHot`; `bound`:
+  Features.bound, the spot cones' bit).
+
+  Back-lit lights (`nol < 0`) keep `remainder = 0` (no back-side leak on opaque surfaces) while
+  receiving a small positive ranking weight (`1e-4 * (-nol)`) so thin-walled foliage and wrapped
+  cloth still select the strongest back-lit lights instead of dropping them as zero."""
   gate = toggles.bound_on(bound)
 
   @wp.func
@@ -587,17 +616,21 @@ def _make_estimate(*, has_spot: bool, bound: int):
     li: int,
     point: wp.vec3,
     normal: wp.vec3,
-  ) -> wp.vec3:
-    """Unshadowed irradiance of light `li`'s punctual form at the point (0: off, behind, out of
-    range)."""
+  ) -> tuple[wp.vec3, wp.vec3]:
+    """`(ranking irradiance, front-hemisphere remainder irradiance)` of light `li`."""
     hot = punctual.fetch_hot(lit, worldid, li)
     # Evaluated whatever the active bit (selected after): no branch between the record's loads.
     spotted = False
     if wp.static(has_spot):
       spotted = gate(lit.bits, wp.static(toggles.SCENE_SPOT))
     l, _dist, scale = punctual.eval_hot(lit, worldid, li, hot, spotted, point)
-    e = scale * wp.max(wp.dot(normal, l), 0.0)
-    return wp.where((hot.flags & wp.static(punctual.HOT_ACTIVE)) != 0, e, wp.vec3(0.0))
+    active = (hot.flags & wp.static(punctual.HOT_ACTIVE)) != 0
+    nol = wp.dot(normal, l)
+    front_e = wp.where(active, scale * wp.max(nol, 0.0), wp.vec3(0.0))
+    back_ok = (lit.bits & wp.static(toggles.CLASS_LAYERS | toggles.CLASS_GLASS)) != 0
+    rank_cos = wp.where(nol > 0.0, nol, wp.where(back_ok, -nol * 1.0e-4, 0.0))
+    rank_e = wp.where(active, scale * rank_cos, wp.vec3(0.0))
+    return rank_e, front_e
 
   return estimate
 
@@ -621,19 +654,24 @@ def _make_ies_estimate(*, has_spot: bool, bound: int):
     point: wp.vec3,
     normal: wp.vec3,
   ) -> tuple[wp.vec3, wp.vec3]:
-    """(bound-weighted, mean-weighted) unshadowed irradiance of light `li`'s punctual form."""
+    """`(ranking, front remainder)` unshadowed irradiance of light `li` (IES-weighted)."""
     hot = punctual.fetch_hot(lit, worldid, li)
     spotted = False
     if wp.static(has_spot):
       spotted = gate(lit.bits, wp.static(toggles.SCENE_SPOT))
     l, _dist, scale = punctual.eval_hot(lit, worldid, li, hot, spotted, point)
-    e = wp.where((hot.flags & wp.static(punctual.HOT_ACTIVE)) != 0, scale * wp.max(wp.dot(normal, l), 0.0), wp.vec3(0.0))
+    active = (hot.flags & wp.static(punctual.HOT_ACTIVE)) != 0
+    nol = wp.dot(normal, l)
+    front_e = wp.where(active, scale * wp.max(nol, 0.0), wp.vec3(0.0))
+    back_ok = (lit.bits & wp.static(toggles.CLASS_LAYERS | toggles.CLASS_GLASS)) != 0
+    rank_cos = wp.where(nol > 0.0, nol, wp.where(back_ok, -nol * 1.0e-4, 0.0))
+    rank_e = wp.where(active, scale * rank_cos, wp.vec3(0.0))
     instance = hot.flags >> wp.static(punctual.HOT_IES_SHIFT)
     # A tube's nadir is not in the hot record: its peak bounds it (and estimates its remainder).
     if instance == 0 or (hot.flags & wp.static(punctual.HOT_TYPE_MASK)) == wp.static(punctual.LIGHT_TUBE):
-      return e, e
+      return rank_e, front_e
     w = ies_lib.coarse(lit.ies, instance, wp.dot(-l, hot.dir))
-    return e * w[0], e * w[1]
+    return rank_e * w[0], front_e * w[1]
 
   return estimate
 
@@ -664,9 +702,268 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
   ies_estimate = _make_ies_estimate(has_spot=has_spot, bound=bound)
 
   @wp.func
+  def rank_light(
+    # Model:
+    lit: Lights,
+    # In:
+    worldid: int,
+    li: int,
+    point: wp.vec3,
+    normal: wp.vec3,
+    profiled: bool,
+  ) -> tuple[float, wp.vec3]:
+    """`(ranking luminance, remainder irradiance)` for light `li`."""
+    if profiled:
+      rank, e = ies_estimate(lit, worldid, li, point, normal)
+      return color.luminance(rank), e
+    rank, e = estimate(lit, worldid, li, point, normal)
+    return color.luminance(rank), e
+
+  @wp.func
+  @concrete(
+    top=Ids,
+    top_y=Lums,
+    top_r=Lums,
+    top_g=Lums,
+    top_b=Lums,
+    **{"return": tuple[Ids, Lums, Lums, Lums, Lums, int, float]},
+  )
+  def insert_top[M: int](
+    # In:
+    top: wp.Vector[int, M],
+    top_y: wp.Vector[float, N],
+    top_r: wp.Vector[float, N],
+    top_g: wp.Vector[float, N],
+    top_b: wp.Vector[float, N],
+    weakest: int,
+    li: int,
+    y: float,
+    e: wp.vec3,
+  ) -> tuple[
+    wp.Vector[int, M],
+    wp.Vector[float, N],
+    wp.Vector[float, N],
+    wp.Vector[float, N],
+    wp.Vector[float, N],
+    int,
+    float,
+  ]:
+    """Replaces slot `weakest` with `(li, y, e)` and finds the new weakest slot and luminance."""
+    for k in range(wp.static(cap)):
+      if k == weakest:
+        top_y[k] = y
+        top[k] = li
+        top_r[k] = e[0]
+        top_g[k] = e[1]
+        top_b[k] = e[2]
+    next_weak = int(0)
+    next_y = top_y[0]
+    for k in range(1, wp.static(cap)):
+      if top_y[k] < next_y:
+        next_weak = k
+        next_y = top_y[k]
+    return top, top_y, top_r, top_g, top_b, next_weak, next_y
+
+  @wp.func
+  @concrete(**{"return": tuple[Ids, int, wp.vec3, int]})
+  def _rank_bvh_cut(  # noqa: C901, PLR0915  # stackless Barnes-Hut LightBVH cut (0 B .local)
+    # Model:
+    lit: Lights,
+    # In:
+    worldid: int,
+    k_cap: int,
+    point: wp.vec3,
+    normal: wp.vec3,
+    profiled: bool,
+  ) -> tuple[wp.Vector[int, N], int, wp.vec3, int]:
+    """Deterministic stackless Barnes-Hut / Lightcuts traversal over the pre-order Light BVH
+    (`nlight > RIS_MIN_LIGHTS`): selects exact top-`k_cap` near lights and accumulates all
+    remaining lights smoothly via analytic cluster irradiance (0 noise, 0 B `.local`)."""
+    top = Ids(-1)
+    top_y = Lums(0.0)
+    top_r, top_g, top_b = Lums(0.0), Lums(0.0), Lums(0.0)
+    weakest = int(0)
+    weak_y = float(0.0)
+    k_eff = wp.where(k_cap > 0, wp.min(k_cap, wp.static(cap)), wp.min(wp.static(cap), 4))
+    if wp.static(reads):
+      for k in range(1, wp.static(cap)):
+        if k >= k_eff:
+          top_y[k] = 3.4e38
+    extras = lit.extras[0]
+    total = wp.vec3(0.0)
+    n_cheap = int(0)
+    for di in range(extras.bvh_ndir):
+      li = extras.bvh_dir_lights[di]
+      y, e = rank_light(lit, worldid, li, point, normal, profiled)
+      n_cheap += 1
+      if y > 0.0:
+        total += e
+        if y > weak_y:
+          top, top_y, top_r, top_g, top_b, weakest, weak_y = insert_top(
+            top, top_y, top_r, top_g, top_b, weakest, li, y, e
+          )
+
+    if extras.bvh_nnode > 0:
+      # 1. Greedy O(log N) descent to the highest-importance leaf to seed `weak_y` immediately
+      #    before the stackless pass so distant clusters collapse on first touch.
+      seed_leaf = int(0)
+      for _depth in range(wp.static(bvh_lib._MAX_DEPTH)):
+        snode = extras.bvh_nodes[seed_leaf]
+        if snode.left_or_first < 0:
+          break
+        l_ch = snode.left_or_first
+        r_ch = snode.right_or_count
+        if l_ch == r_ch:
+          seed_leaf = l_ch
+        else:
+          wl = bvh_lib._node_importance(extras.bvh_nodes[l_ch], point, normal)
+          wr = bvh_lib._node_importance(extras.bvh_nodes[r_ch], point, normal)
+          seed_leaf = wp.where(wl >= wr, l_ch, r_ch)
+
+      sleaf = extras.bvh_nodes[seed_leaf]
+      if sleaf.left_or_first < 0:
+        s_first = -(sleaf.left_or_first + 1)
+        s_count = wp.max(sleaf.right_or_count, 1)
+        for k in range(s_count):
+          li = extras.bvh_order[s_first + k]
+          y, e = rank_light(lit, worldid, li, point, normal, profiled)
+          n_cheap += 1
+          if y > 0.0:
+            total += e
+            if y > weak_y:
+              top, top_y, top_r, top_g, top_b, weakest, weak_y = insert_top(
+                top, top_y, top_r, top_g, top_b, weakest, li, y, e
+              )
+      else:
+        seed_leaf = -1
+
+      # 2. Single stackless pre-order pass using `bvh_miss_next` (0 stack array, 0 B .local).
+      #    Ancestors of `seed_leaf` never collapse (preventing double-counting); `seed_leaf` itself
+      #    is skipped when encountered. Every light is partitioned exactly once.
+      back_ok = (lit.bits & wp.static(toggles.CLASS_LAYERS | toggles.CLASS_GLASS)) != 0
+      can_cluster = extras.bvh_rgb_exact != 0 and not profiled
+      inv_theta2 = float(3.61)  # dist > 1.9 * radius -> < 3% cluster error
+      leaf_budget = wp.where(k_eff <= 2, 8, wp.where(k_eff <= 4, 16, 24))
+      n_leaf_evals = int(0)
+      idx = int(0)
+      while idx >= 0:
+        if idx == seed_leaf:
+          idx = extras.bvh_miss_next[idx]
+          continue
+        node = extras.bvh_nodes[idx]
+        mn = extras.bvh_miss_next[idx]
+        if node.left_or_first < 0:
+          first = -(node.left_or_first + 1)
+          count = wp.max(node.right_or_count, 1)
+          for k in range(count):
+            li = extras.bvh_order[first + k]
+            y, e = rank_light(lit, worldid, li, point, normal, profiled)
+            n_cheap += 1
+            n_leaf_evals += 1
+            if y > 0.0:
+              total += e
+              if y > weak_y:
+                top, top_y, top_r, top_g, top_b, weakest, weak_y = insert_top(
+                  top, top_y, top_r, top_g, top_b, weakest, li, y, e
+                )
+          idx = mn
+          continue
+
+        if node.flux <= 0.0:
+          idx = mn
+          continue
+
+        contains_seed = seed_leaf >= 0 and idx <= seed_leaf and (mn < 0 or seed_leaf < mn)
+        if not contains_seed:
+          center = (node.bounds_min + node.bounds_max) * 0.5
+          half = (node.bounds_max - node.bounds_min) * 0.5
+          radius_sq = wp.length_sq(half)
+          to_c = center - point
+          dist_sq = wp.length_sq(to_c)
+          nrange = extras.bvh_node_range[idx]
+          max_r = nrange[0]
+          if max_r > 0.0:
+            lim = max_r + wp.sqrt(radius_sq)
+            if dist_sq >= lim * lim:
+              idx = mn
+              continue
+          if not back_ok and dist_sq > radius_sq:
+            if wp.dot(normal, to_c) <= -wp.sqrt(radius_sq):
+              idx = mn
+              continue
+          if can_cluster and nrange[1] >= 0.0:
+            collapse = False
+            if dist_sq > radius_sq * inv_theta2:
+              min_d2 = wp.max(dist_sq - radius_sq, lit.falloff_floor)
+              if (nrange[2] / min_d2) <= weak_y or n_leaf_evals >= leaf_budget:
+                collapse = True
+            elif n_leaf_evals >= leaf_budget * 2 and dist_sq > radius_sq * 2.56:
+              collapse = True
+            if collapse:
+              total += bvh_lib.cluster_irradiance(extras, idx, point, normal, lit.falloff_floor)
+              idx = mn
+              continue
+        idx = idx + 1
+
+    n = int(0)
+    top_sum = wp.vec3(0.0)
+    for k in range(wp.static(cap)):
+      if top[k] >= 0:
+        top_sum += wp.vec3(top_r[k], top_g[k], top_b[k])
+        n += 1
+    rem = wp.max(total - top_sum, wp.vec3(0.0))
+    return top, n, rem, n_cheap  # pyrefly: ignore[bad-return]  # a dual source: cap + 1 slots
+
+  @wp.func
+  @concrete(**{"return": tuple[Ids, int, wp.vec3, int]})
+  def _rank_capped(
+    # Model:
+    lit: Lights,
+    # In:
+    worldid: int,
+    cell: int,
+    first: int,
+    last: int,
+    k_cap: int,
+    far: wp.vec3,
+    point: wp.vec3,
+    normal: wp.vec3,
+    profiled: bool,
+  ) -> tuple[wp.Vector[int, N], int, wp.vec3, int]:
+    """Out-of-line capped light ranking + deterministic Light-BVH cut dispatch (isolates the
+    80-reg `Lums` arrays from the hot uncapped path)."""
+    if lit.extras.shape[0] > 0 and lit.extras[0].bvh_active != 0 and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS):
+      return _rank_bvh_cut(lit, worldid, k_cap, point, normal, profiled)
+    top = Ids(-1)
+    top_y = Lums(0.0)
+    top_r, top_g, top_b = Lums(0.0), Lums(0.0), Lums(0.0)
+    weakest = int(0)
+    weak_y = float(0.0)
+    total = far
+    if wp.static(reads):
+      for k in range(1, wp.static(cap)):
+        if k >= k_cap:
+          top_y[k] = 3.4e38
+    for j in range(first, last):
+      li = cell_light(lit, cell, j)
+      y, e = rank_light(lit, worldid, li, point, normal, profiled)
+      if y > 0.0:
+        total += e
+        if y > weak_y:
+          top, top_y, top_r, top_g, top_b, weakest, weak_y = insert_top(
+            top, top_y, top_r, top_g, top_b, weakest, li, y, e
+          )
+    n = int(0)
+    for k in range(wp.static(cap)):
+      if top[k] >= 0:
+        total -= wp.vec3(top_r[k], top_g[k], top_b[k])
+        n += 1
+    return top, n, total, last - first  # pyrefly: ignore[bad-return]  # a dual source: cap + 1 slots
+
+  @wp.func
   @device_generic
   @concrete(**{"return": tuple[Ids, int, int, wp.vec3]})
-  def begin[G: GeometryFields](  # noqa: C901  # compile-time branches: IES ranking, run-time cap
+  def begin[G: GeometryFields](
     # Model:
     geo: G,
     lit: Lights,
@@ -675,40 +972,31 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
     point: wp.vec3,
     normal: wp.vec3,
   ) -> tuple[wp.Vector[int, N], int, int, wp.vec3]:
-    """(the slots' light ids, 0, occupied slots, the others' estimated irradiance).
-
-    The slots are indexed by constants only (unrolled loops over the `cap` slots, the weakest
-    slot's luminance kept as a scalar): a dynamically indexed slot vector lives in local memory
-    on the GPU (as `shadows.budget`'s). Empty slots (luminance 0) are the weakest, the first of
-    them first: the occupied slots are a prefix, in the order they were filled.
-    """
+    """(the slots' light ids, 0, occupied slots, the others' estimated irradiance)."""
     top = Ids(-1)
-    top_y = Lums(0.0)
-    # Each slot's estimate (by channel): subtracted from the total without a second fetch.
-    top_r, top_g, top_b = Lums(0.0), Lums(0.0), Lums(0.0)
-    weakest = int(0)  # the first slot of the smallest luminance
-    weak_y = float(0.0)  # top_y[weakest]
-    total = wp.vec3(0.0)
-    cell, first, last, far = cell_range(lit, worldid, point, normal)
     k_cap = int(wp.static(cap))
     if wp.static(reads):
       k_cap = run_cap(geo.rt, geo.bits2)
+    bvh_on = lit.extras.shape[0] > 0 and lit.extras[0].bvh_active != 0 and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS)
+    if bvh_on:
+      # LightBVH covers all non-directional lights directly via deterministic Barnes-Hut cut
+      # (bypassing light-grid cells & far-field to avoid grid seams and double-counting).
+      profiled = bool(False)
+      if wp.static(ies):
+        profiled = gate(lit.bits, wp.static(toggles.CLASS_IES))
+      top, n, rem, n_cheap = _rank_bvh_cut(lit, worldid, k_cap, point, normal, profiled)
+      if wp.static(cheap_col >= 0):
+        counters.add(geo, worldid, wp.static(cheap_col), n_cheap)
+        counters.add(geo, worldid, wp.static(exact_col), n)
+      return top, 0, n, rem
+    cell, first, last, far = cell_range(lit, worldid, point, normal)
     if wp.static(dual):
       if k_cap == 0:
-        # Every light of the cell: the slots hold the cell (`light_of`), the far field is left.
         top[wp.static(cap)] = cell
         if wp.static(exact_col >= 0):
           counters.add(geo, worldid, wp.static(exact_col), last - first)
         return top, first, last, far  # pyrefly: ignore[bad-return]  # a dual source: cap + 1 slots
-    if wp.static(reads):
-      # Slots past the run-time cap never take a light (never the weakest).
-      for k in range(1, wp.static(cap)):
-        if k >= k_cap:
-          top_y[k] = 3.4e38
     if last - first <= k_cap:
-      # The cap selects nothing: every light of the cell, in its order, as the uncapped source
-      # (none dropped by the cheap estimate: an area light's punctual form can rank 0 where its
-      # LTC form lights the point; a scene's own build has no cap then).
       n = last - first
       for k in range(wp.static(cap)):
         if k < n:
@@ -716,45 +1004,14 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
       if wp.static(exact_col >= 0):
         counters.add(geo, worldid, wp.static(exact_col), n)
       return top, 0, n, far  # pyrefly: ignore[bad-return]  # a dual source: cap + 1 slots
-    total += far
-    for j in range(first, last):
-      li = cell_light(lit, cell, j)
-      profiled = False
-      if wp.static(ies):
-        profiled = gate(lit.bits, wp.static(toggles.CLASS_IES))
-      if profiled:
-        # Ranked by the profile's bound, the remainder by its mean (`_make_ies_estimate`).
-        rank, e = ies_estimate(lit, worldid, li, point, normal)
-        y = color.luminance(rank)
-      else:
-        e = estimate(lit, worldid, li, point, normal)
-        y = color.luminance(e)
-      if y > 0.0:
-        total += e
-        if y > weak_y:
-          for k in range(wp.static(cap)):
-            if k == weakest:
-              top_y[k] = y
-              top[k] = li
-              top_r[k] = e[0]
-              top_g[k] = e[1]
-              top_b[k] = e[2]
-          weakest = int(0)
-          weak_y = top_y[0]
-          for k in range(1, wp.static(cap)):
-            if top_y[k] < weak_y:
-              weakest = k
-              weak_y = top_y[k]
-    # The occupied prefix: the loop's trip count; the others' irradiance is what is left.
-    n = int(0)
-    for k in range(wp.static(cap)):
-      if top[k] >= 0:
-        total -= wp.vec3(top_r[k], top_g[k], top_b[k])
-        n += 1
+    profiled = bool(False)
+    if wp.static(ies):
+      profiled = gate(lit.bits, wp.static(toggles.CLASS_IES))
+    top, n, rem, n_cheap = _rank_capped(lit, worldid, cell, first, last, k_cap, far, point, normal, profiled)
     if wp.static(cheap_col >= 0):
-      counters.add(geo, worldid, wp.static(cheap_col), last - first)
+      counters.add(geo, worldid, wp.static(cheap_col), n_cheap)
       counters.add(geo, worldid, wp.static(exact_col), n)
-    return top, 0, n, total  # pyrefly: ignore[bad-return]  # a dual source: cap + 1 slots
+    return top, 0, n, rem
 
   @wp.func
   @device_generic

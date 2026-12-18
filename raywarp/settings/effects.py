@@ -7,7 +7,18 @@ import dataclasses
 import math
 from typing import Final, Literal, final
 
-from raywarp.settings.fields import Box, ReflectionShadowMode, Tri, rebuild_field, runtime_field, setting, validate
+from raywarp._base.arguments import is_number
+from raywarp.settings.fields import (
+  Box,
+  ReflectionMode,
+  ReflectionShadowMode,
+  Tri,
+  is_numbers,
+  rebuild_field,
+  runtime_field,
+  setting,
+  validate,
+)
 
 # Coordinates of a `gi.bounds` corner.
 _XYZ: Final = 3
@@ -35,12 +46,20 @@ class Reflections:
       light unshadowed) (C).
     max_exact: at reflection hits, shade at most this many lights exactly (the strongest), the
       rest without a highlight (`lighting.max_exact`); None: every light of the cell (C).
+    mode: reflection ray direction model: "dominant" (deterministic GGX dominant direction) or
+      "vndf" (1-spp stochastic Dupuy-Benyoub spherical-cap GGX VNDF sampling with temporal
+      low-discrepancy seeding) (R).
+    local_probes: parallax-corrected local specular reflection cubemap probes
+      (`core/shade/reflections/local_probes.py`): False (off, the default), True (on), or "auto"
+      (R).
   """
 
   enabled: bool = True
   max_roughness: float = runtime_field(0.5, ge=0, le=1)
   shadows: ReflectionShadowMode = "off"
   max_exact: int | None = setting(2, ge=1, le=16)
+  mode: ReflectionMode = runtime_field("dominant")  # noqa: RUF009  # a dataclasses.field
+  local_probes: Tri = runtime_field(False)  # noqa: RUF009  # a dataclasses.field
 
   def __post_init__(self) -> None:
     """Validates the group (ValueError for an invalid value)."""
@@ -90,6 +109,8 @@ class GI:
       visibility (the default: against path-traced references it cut the mean FLIP of
       window-lit, closed and open tabletop rooms by 47-83 % for no measurable frame cost); off:
       split-sum IBL, the environment unoccluded (C; rebuilds the volume).
+    basis: full-resolution additive light-group basis GI attached to the probe volume for instant
+      relighting across light groups (`core/shade/gi/basis.py`) (R; rebuilds the volume).
     spacing: target probe spacing [m]; None (the default): derived from the scene, the median
       over survey points of their harmonic mean free distance to the geometry, divided by
       `shade.gi.volume.FREE_PATH_CELLS`: about 0.5 m in a furnished room (where a fixed 0.5 m cut
@@ -108,7 +129,7 @@ class GI:
     update_every: 0 = bake once at the first render (frozen); N = one more update every N
       renders (R).
     bake_updates: bounces of the initial bake: its first update traces the rays, each other one
-      lights their hits again from the previous one (no ray traced) (R).
+      lights their hits again from the previous one (no ray traced) (R; rebuilds the volume).
     relight: when a world of continuous randomisation (one shared volume tinted per world) whose
       GI inputs changed is re-lit by rays: "on_change" (the default) on the frame of the change;
       "on_request" only once `Renderer.request_gi_relight` names it (e.g. at each episode reset of
@@ -118,13 +139,14 @@ class GI:
   """
 
   enabled: bool = rebuild_field(default=True, rebuild="gi")
+  basis: bool = runtime_field(False, rebuild="gi")
   spacing: float | None = runtime_field(None, rebuild="gi", gt=0, lt=math.inf)
   max_probes: int = runtime_field(32768, rebuild="gi", ge=1)
   bounds: Box | None = runtime_field(None, rebuild="gi")  # noqa: RUF009  # a dataclasses.field
   rays: int = runtime_field(256, rebuild="gi", ge=1)
   normal_bias: float = runtime_field(0.1, rebuild="gi", ge=0, lt=math.inf)
   update_every: int = runtime_field(0, ge=0)
-  bake_updates: int = runtime_field(8, ge=1)
+  bake_updates: int = runtime_field(8, rebuild="gi", ge=1)
   relight: GIRelight = runtime_field("on_change")  # noqa: RUF009  # a dataclasses.field
 
   def __post_init__(self) -> None:
@@ -134,17 +156,34 @@ class GI:
       object.__setattr__(self, "bounds", _box(self.bounds))
 
 
+def _corner(corner: object) -> tuple[float, ...] | None:
+  """A 3-number corner as finite floats, or None if malformed (rejects strings, bytes, bools)."""
+  if not is_numbers(corner):
+    return None
+  items = tuple(corner)
+  if len(items) != _XYZ:
+    return None
+  out = tuple(float(v) for v in items if is_number(v))
+  if len(out) != _XYZ or not all(math.isfinite(v) for v in out):
+    return None
+  return out
+
+
 def _box(bounds: Box) -> Box:
   """`gi.bounds` as float corners ((x0, y0, z0), (x1, y1, z1)).
 
   Raises:
     ValueError: for anything but two finite corners of 3 numbers with x0 < x1, y0 < y1, z0 < z1.
   """
-  try:
-    lo, hi = (tuple(float(v) for v in c) for c in bounds)  # any user value: malformed ones raise here
-  except (TypeError, ValueError):
-    lo = hi = ()
-  finite = all(math.isfinite(v) for v in (*lo, *hi))
-  if not (finite and len(lo) == len(hi) == _XYZ and all(a < b for a, b in zip(lo, hi, strict=True))):
+  lo: tuple[float, ...] | None = None
+  hi: tuple[float, ...] | None = None
+  if not isinstance(bounds, (str, bytes, bytearray)):
+    try:
+      c0, c1 = bounds
+    except (TypeError, ValueError):
+      pass
+    else:
+      lo, hi = _corner(c0), _corner(c1)
+  if lo is None or hi is None or not all(a < b for a, b in zip(lo, hi, strict=True)):
     raise ValueError(f"gi.bounds must be finite ((x0, y0, z0), (x1, y1, z1)) with x0 < x1 ..., got {bounds!r}")
   return (lo[0], lo[1], lo[2]), (hi[0], hi[1], hi[2])

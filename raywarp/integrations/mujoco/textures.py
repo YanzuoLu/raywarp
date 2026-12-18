@@ -58,7 +58,7 @@ PREPARE_THREADS: Final = min(8, os.cpu_count() or 1)
 
 _DATA_ROLES: Final = tuple(r for r in range(NTEXROLE) if r not in COLOR_ROLES)
 # The disk entries' format (`_Entry`) and the address mode of MuJoCo textures (they wrap).
-_ENTRY_FORMAT: Final = 2
+_ENTRY_FORMAT: Final = 1
 _WRAP: Final = (wp.TextureAddressMode.WRAP, wp.TextureAddressMode.WRAP)
 
 # An explicit `colorspace` -> whether the texels are sRGB ("auto": by the role read, `srgb`).
@@ -126,6 +126,9 @@ def rgba_texels(data: Level[np.uint8]) -> Level[np.uint8]:
   rgba = np.full((h, w, 4), OPAQUE_U8, dtype=np.uint8)
   if nc == 1:
     rgba[..., :3] = data
+  elif nc == 2:
+    rgba[..., :3] = data[..., :1]
+    rgba[..., 3] = data[..., 1]
   else:
     rgba[..., :nc] = data
   return rgba
