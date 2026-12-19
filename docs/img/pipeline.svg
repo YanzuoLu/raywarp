@@ -59,25 +59,25 @@
 
   <rect class="box ingest" x="32" y="72" width="216" height="56" rx="8"/>
   <text class="t" x="140" y="95">Scene Sources</text>
-  <text class="s" x="140" y="113">USD, MaterialX, glTF, MJCF, Newton</text>
+  <text class="s" x="140" y="113">USD, MaterialX, MDL, glTF, MJCF</text>
 
   <path class="e" d="M248,100 H270"/>
 
   <rect class="box ingest" x="272" y="72" width="216" height="56" rx="8"/>
   <text class="t" x="380" y="95">Host Scene</text>
-  <text class="s" x="380" y="113">OpenPBR 1.1.1, disp., .rayw cache</text>
+  <text class="s" x="380" y="113">OpenPBR 1.1.1, liquid, .rayw cache</text>
 
   <path class="e" d="M488,100 H510"/>
 
   <rect class="box ingest" x="512" y="72" width="216" height="56" rx="8"/>
   <text class="t" x="620" y="95">GpuScene (rw.upload)</text>
-  <text class="s" x="620" y="113">12 B/v verts, HW BCn, LightBVH</text>
+  <text class="s" x="620" y="113">12 B/v, HW BCn, GPU LightBVH</text>
 
   <path class="e" d="M728,100 H750"/>
 
   <rect class="box ingest" x="752" y="72" width="216" height="56" rx="8"/>
   <text class="t" x="860" y="95">Renderer &amp; GPU Bake</text>
-  <text class="s" x="860" y="113">SVOPP GI, HW-3D AO, Light Grid</text>
+  <text class="s" x="860" y="113">SVOPP / Basis GI, HW-3D AO, Grid</text>
 
   <!-- Connector Lane 1 -> Lane 2 -->
   <path class="e" d="M860,128 V146 H16 V260 H30"/>
@@ -90,8 +90,8 @@
   <!-- Left box: Refit & Router -->
   <rect class="box dispatch" x="32" y="220" width="168" height="80" rx="8"/>
   <text class="t" x="116" y="246">Refit &amp; Route</text>
-  <text class="s" x="116" y="264">TLAS / BVH refit,</text>
-  <text class="s" x="116" y="280">FeatureMask + Backend</text>
+  <text class="s" x="116" y="264">TLAS / LightBVH refit,</text>
+  <text class="s" x="116" y="280">FeatureMask + 6-GPU arch</text>
 
   <!-- Orthogonal fan-out from x=200, y=260 to 3 tiers at x=244 -->
   <path class="e" d="M200,260 H220 V214 H242"/>
@@ -100,16 +100,16 @@
 
   <!-- 3 Tier boxes stacked at x=244..720 (width=476, height=40 each, y=194, 240, 286) -->
   <rect class="box dispatch" x="244" y="194" width="476" height="40" rx="8"/>
-  <text class="t" x="482" y="211">OptiX Inline Fast &amp; Rich (RT Cores: RTX PRO 6000 / L4 / RTX 40–50)</text>
-  <text class="s" x="482" y="226">fast_pbr (0 B .local, 51.6k img/s) · lazy rich_{refl, glass, spp}</text>
+  <text class="t" x="482" y="211">OptiX Inline Fast &amp; Rich (sm_75..120 · Per-Arch Max Regs)</text>
+  <text class="s" x="482" y="226">fast_pbr + lazy alpha · K030 2-launch glass (1.47–2.08×) · 0 B .local</text>
 
   <rect class="box dispatch" x="244" y="240" width="476" height="40" rx="8"/>
   <text class="t" x="482" y="257">Software Inline Fast (Non-RTX: H200 / H100 / A100 / CPU)</text>
-  <text class="s" x="482" y="272">sw_fast_pbr_{prims, mesh, tex, refl, glass} · 6.4 KiB smem BVH (12.3k img/s)</text>
+  <text class="s" x="482" y="272">sw_fast_pbr_* (&lt;=3 variants/family) · block_dim=256 full L1 (12.4k img/s)</text>
 
   <rect class="box dispatch" x="244" y="286" width="476" height="40" rx="8"/>
-  <text class="t" x="482" y="303">Wavefront Thin-Trace (General Fallback: SVGF, RTAO, Dim-1 Flex)</text>
-  <text class="s" x="482" y="318">thin_wavefront (0 B .local) · decoupled queues · ~256 MiB chunked scratch</text>
+  <text class="t" x="482" y="303">Wavefront Thin-Trace (Fallback: SVGF, RTAO, max_casters, Flex)</text>
+  <text class="s" x="482" y="318">thin_wavefront (0 B .local) · unified shade_* · &gt;16.7M multi-chunk</text>
 
   <!-- Orthogonal fan-in to Linear HDR + AOVs box (x=764..968, width=204) -->
   <path class="e" d="M720,214 H742 V260 H762"/>
@@ -118,8 +118,8 @@
 
   <rect class="box dispatch" x="764" y="220" width="204" height="80" rx="8"/>
   <text class="t" x="866" y="246">Shaded Buffers</text>
-  <text class="s" x="866" y="264">Linear HDR, depth, seg,</text>
-  <text class="s" x="866" y="280">normals, motion, AOVs</text>
+  <text class="s" x="866" y="264">Linear HDR (HDR_SQRT16),</text>
+  <text class="s" x="866" y="280">depth, seg, 18 AOVs, motion</text>
 
   <path class="br" d="M244,334 v5 H720 v-5"/>
   <text class="cap" x="482" y="354">CUDA-graph capturable · 0 steady-state recompiles · 60–90 dB OptiX / Software parity</text>
@@ -130,33 +130,33 @@
 
   <!-- LANE 3: POST, DISPLAY & ZERO-COPY OUTPUTS (x=32..968: 4 boxes of 216, gap 24) -->
   <line class="lane" x1="32" y1="384" x2="968" y2="384"/>
-  <text class="h" x="32" y="402">3. LINEAR-HDR POST, TAA-16, DISPLAY TRANSFORM &amp; ZERO-COPY OUTPUTS</text>
+  <text class="h" x="32" y="402">3. PRE-TAA CONTACT AO, NEURAL TSR / TAA-16, DISPLAY &amp; ZERO-COPY OUTPUTS</text>
 
   <rect class="box post" x="32" y="416" width="216" height="80" rx="8"/>
-  <text class="t" x="140" y="440">Linear-HDR Post</text>
-  <text class="s" x="140" y="458">SVGF / RTAO, Burley SSS,</text>
-  <text class="s" x="140" y="474">DoF, Bloom, Motion Blur, Decals</text>
+  <text class="t" x="140" y="440">Pre-TAA &amp; HDR Post</text>
+  <text class="s" x="140" y="458">Pre-TAA Contact AO, SVGF,</text>
+  <text class="s" x="140" y="474">K007 Fused Bloom, SSS, DoF</text>
 
   <path class="e" d="M248,456 H270"/>
 
   <rect class="box post" x="272" y="416" width="216" height="80" rx="8"/>
-  <text class="t" x="380" y="440">TAA-16 &amp; Exposure</text>
-  <text class="s" x="380" y="458">16-tap Halton(2,3) jitter,</text>
-  <text class="s" x="380" y="474">Catmull-Rom + YCoCg, Auto EV</text>
+  <text class="t" x="380" y="440">TAA-16 / Neural TSR</text>
+  <text class="s" x="380" y="458">16-tap Halton TAA or Opt-In TSR</text>
+  <text class="s" x="380" y="474">(2,384 B FP16, 0.5×), Auto EV</text>
 
   <path class="e" d="M488,456 H510"/>
 
   <rect class="box post" x="512" y="416" width="216" height="80" rx="8"/>
   <text class="t" x="620" y="440">Tone Map &amp; Camera ISP</text>
-  <text class="s" x="620" y="458">AgX / PBR Neutral, 3D LUTs,</text>
+  <text class="s" x="620" y="458">AgX Punchy / PBR Neutral, LUTs,</text>
   <text class="s" x="620" y="474">FXAA, Bayer, PRNU/DSNU, JPEG</text>
 
   <path class="e" d="M728,456 H750"/>
 
   <rect class="box out" x="752" y="416" width="216" height="80" rx="8"/>
-  <text class="t" x="860" y="440">Zero-Copy Outputs</text>
+  <text class="t" x="860" y="440">Zero-Copy &amp; Pinned Out</text>
   <text class="s" x="860" y="458">(nworld, ncam, H, W) on GPU:</text>
-  <text class="s" x="860" y="474">PyTorch · JAX · Warp · NVENC</text>
+  <text class="s" x="860" y="474">PyTorch · JAX · NVENC · 56 GB/s</text>
 
-  <text class="cap" x="500" y="524">Post passes cost 0 ms when off · FAST bypasses deferred HDR straight to display / CHW tensor</text>
+  <text class="cap" x="500" y="524">Post passes cost 0 ms when off · FAST bypasses deferred HDR straight to display / CHW tensor · 0 host syncs</text>
 </svg>

@@ -63,7 +63,7 @@
   <rect class="p-g" x="76" y="76" width="200" height="22" rx="11"/>
   <text class="pill-t pt-g" x="176" y="91">NOISE-FREE • DEFAULT</text>
   <text class="col-t" x="176" y="118">Ambient Cube</text>
-  <text class="code" x="176" y="134">gi.mode="ambient_cube"</text>
+  <text class="code" x="176" y="134">gi.basis=False (default)</text>
 
   <rect class="box bg-g" x="38" y="148" width="276" height="46" rx="7"/>
   <text class="t" x="176" y="167">1. Static Probe Bake</text>
@@ -72,8 +72,8 @@
   <path class="e" d="M176,194 V208"/>
 
   <rect class="box bg-g" x="38" y="210" width="276" height="46" rx="7"/>
-  <text class="t" x="176" y="229">2. 6-Axis Ambient Cube 3D Tex</text>
-  <text class="s" x="176" y="245">Wall-safe visibility, float16 trilinear</text>
+  <text class="t" x="176" y="229">2. 6-Axis SVOPP + HW-3D AO</text>
+  <text class="s" x="176" y="245">Wall-safe dual-cell plane, float16 trilinear</text>
 
   <path class="e" d="M176,256 V270"/>
 

@@ -71,14 +71,20 @@ In short: two Wave-3 research tracks (`W3-2` SmartImposter / Blackwell OptiX 9.0
 
 ---
 
-## 3. Planned Wave-4 Tracks (Pointer)
+## 3. Completed Wave-4 & Wave-5 Tracks + Remaining Future Opportunities
 
-Wave-4 builds directly on the post-Wave-3 codebase along four concrete tracks:
+All four post-Wave-3 tracks **shipped** in Waves 4 & 5:
 
-1. **90-Candidate Kernel Fusion & Split Program (`K001–K090`):** systematic pass-fusion and DRAM-traffic reduction across `raywarp/core/` (SVGF shared-memory tiling & pass fusion cutting `~6.9 KB/px` DRAM traffic, Bloom pyramid fusion, Contact AO 4-launch setup fusion, locked-exposure zero-launch skip, Wavefront buffer-zeroing fusion, and zero-`idiv` post-pass indexing).
-2. **Cold NVRTC Compile Splitting & Parallelization:** trimming first-run compile times on fresh machines across rich OptiX and Software BVH modules while preserving `0` steady-state recompiles.
-3. **Multi-GPU Architecture Tuning:** dedicated register-cap, tile-size, and occupancy sweeps across `sm_80` (A100), `sm_89` (L4 / RTX 4090), `sm_90` (H100 / H200), and `sm_120` (RTX PRO 6000 Blackwell).
-4. **Full Multi-Resolution `Renderer` Wiring for `aa.scale < 1.0`:** wiring full LR-trace -> HR-display buffer splits inside `Renderer` to complement the pure-Warp `Tsr` pass (`V2-half`, `2,384 B` FP16) shipped in Wave-3.
+1. **Kernel Fusion, Split & ABBA Program (`K030`, `K007`, `K065`/`K047`/`K046`/`K045`/`K004`/`K055`):** `K030` 2-launch opaque-first glass split (`1.47×` sm_120 `220 FPS` / `2.08×` L4, `99.9 dB`), `K007` fused bloom turnaround (`-6.8%` to `-7.0%`, `MAE=0.0`), Wave-4B Sponza 1080p `BAL 2.812 ms (355 FPS, 1.52×)` & `QUAL 4.161 ms (240 FPS, 1.44×)`, Pre-TAA Contact AO, zero-sync GPU `LightBVH.refit`, and pinned D2H staging (`56.4 GB/s`, `30.8×` at 64 MB). (`K003` and `K036` failed ABBA and were cleanly deleted.)
+2. **Cold Compile Slashing & AST-Scoped PTX Keys:** `thin_fast_glass` bound cold compile slashed `308–472 s → 1.73 s` (`-220.8 KB` PTX, all 9 OptiX PTX `0 B .local / 0 vprintf / 0 call.uni`), `thin_fast` opaque-only `-30.8%` + lazy alpha tail, `sw_fast_pbr` $2^{15} \to \le 3$ (`1.93×`), unified `wf_primary`/`wf_secondary` (`1.87×`), and AST-scoped `program_digest(scope)`.
+3. **6-GPU Multi-Architecture Profiling & Tuning (`sm_75`..`sm_120`):** per-arch `max_registers` (`+19.11%` L4 Franka `FAST`, `+13.38%` L4 Sponza `BAL`, `+4.95%` RTX PRO 6000 → `15,893 img/s`) and full-L1 `SW_FAST_BLOCK_DIM = 256` (`+26.1%` H200 / `+16.4%` A100).
+4. **End-to-End `Renderer(aa.scale, aa.tsr)` Wiring:** pure-Warp Neural TSR (`2,384 B` FP16) hitting `1,627 FPS` (`45.40 dB`) on `apartment` 1080p and `12,397 img/s` (`2.39×`) on Franka `512² × 512w`.
+
+### Remaining follow-up candidates (post-Wave-5)
+
+1. **Inline SVGF guide-buffer export from `thin_fast_refl`:** emitting `albedo`/`normal`/`depth` directly from `thin_fast_refl` would keep `QUALITY+SVGF` off the multi-kernel Wavefront fallback (~`7.4 ms` vs `9.9 ms` on `sm_120` and skipping `~3.9 min` cold Wavefront compile).
+2. **`K049` FP16 Motion Vectors (`vec2h`):** halving `outputs.motion` bandwidth across `buffers.py`, `tsr.py`, and `svgf.py`.
+3. **Compact / FP16 TAA history for bandwidth-limited GPUs (`L4`, `T4`):** reducing the `10.6–11.1 GB` multi-world `BALANCED`/`QUALITY` footprint on `512w × 512²`.
 
 ## See also
 

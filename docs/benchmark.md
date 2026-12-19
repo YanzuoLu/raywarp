@@ -1,6 +1,6 @@
 # Benchmark
 
-In short: measure Raywarp on your GPU with `python -m benchmarks.run`, or inspect the verified **RTX PRO 6000 Blackwell (`sm_120`, OptiX)** and **NVIDIA H200 (`sm_90`, Software BVH)** results and cross-renderer comparisons below.
+In short: measure Raywarp on your GPU with `python -m benchmarks.run`, or inspect the verified **6-GPU Multi-Architecture Matrix** (`sm_75` Turing → `sm_120` Blackwell), Wave-4/5 compile-time & kernel optimization results, and cross-renderer comparisons below.
 
 ## Quick start
 
@@ -85,6 +85,46 @@ Measured on the pure-Python NVIDIA Warp split-PTX architecture (`raywarp warmup`
 | `shadows_soft_4` | 16 × 512² | `QUALITY` (`shadows.samples=4`) | `sw_inline_fast` | **4.67 ms** | 4.67 ms | **3.43k img/s** | 0.90 | 128 regs / 25% occ | 0.11 s |
 | `quality_1w_glass` | 1 × 512² | `QUALITY` (2-pass glass) | `sw_inline_fast` | **0.748 ms** | 0.75 ms | **1.34k img/s** | 0.35 | 128 regs / 25% occ | **1.07×** vs `5bcf` |
 | `gi_ambient_cube` | 1 × 512² | `BALANCED` (SVOPP GI) | `sw_inline_fast` | **0.288 ms** | 0.29 ms | **3.47k img/s** | 0.91 | 128 regs / 25% occ | 0.11 s |
+
+### Wave-4 & Wave-5 Verified Speedups, Compile-Time Slashing & Readback (`sm_120` & `sm_89`)
+
+Strict interleaved **ABBA** measurements on NVIDIA RTX PRO 6000 Blackwell (`sm_120`, Driver `620.73.04`, CUDA `13.4`, Warp `1.18.0`, OptiX `9.1`) and NVIDIA L4 (`sm_89`). All 9 OptiX PTX modules verify **`0 B .local` / `0 vprintf` / `0 external call.uni`** with `FastLaunchParams = 7,272 B` and `RichLaunchParams = 7,456 B <= 7,680 B`, and **`0` host syncs**:
+
+| Track | Workload / Scope | Baseline | After Wave-4/5 | Gain / Parity |
+| --- | --- | ---: | ---: | --- |
+| **`K030` 2-Launch Opaque-First Glass** | `robot_interior` 1080p `BAL` (`sm_120` / `sm_89`) | `6.72 ms` / `116.70 ms` | **`4.56 ms` (`219 FPS`) / `56.18 ms` (`17.8 FPS`)** | **`1.47×` (`sm_120`) / `2.08×` (`sm_89`)**; `99.9 dB`, `MAE = 0.0000` |
+| **`K030` + Wave-4/5 Temporal Stability** | `robot_interior` 1080p `BAL` (24f TAA + 16f std) | `6.60 ms` (`151.6 FPS`) | **`4.58 ms` (`218.5 FPS`, `1.44×`)** | **`7.3×`** cleaner glass (`0.558`), **`12.9×`** cleaner walls (`0.123`), **`15.2×`** full-frame |
+| **Wave-4B Fused Pipeline (Sponza 1080p)** | `BALANCED` / `QUALITY` (CUDA Graph, `sm_120`) | `4.273 ms` / `6.001 ms` | **`2.812 ms` (`355 FPS`) / `4.161 ms` (`240 FPS`)** | **`1.52×` (`-34.2%`)** `BAL` / **`1.44×` (`-30.7%`)** `QUAL` |
+| **End-to-End Neural TSR (`0.5×`)** | `apartment` 1080p `BAL` · Franka `512²×512w` `BAL` | `1.118 ms` / `98.72 ms` | **`0.615 ms` (`1,627 FPS`) / `41.30 ms` (`12,397 img/s`)** | **`1.82×` (`45.40 dB`)** / **`2.39×` (`33.65 dB`)**; `+3.5–4.5 dB` over Analytic TSR |
+| **`>16.7M`-Thread Multi-Chunk `BALANCED`** | `512² × 128w` (`33.55M` threads, 2 chunks) | chunk-1 clobber | **`25.24 ms` (`5,071 img/s`)** | Chunk 0 vs Chunk 1 (`w=0 / 64 / 127`) bit-consistent (`51.7 dB` vs 1w ref) |
+| **`thin_fast_glass` Cold Compile Slash** | Bound `BALANCED` (`255`-reg) / `robot_interior` | `308–472 s` prior | **`1.73 s` (`warm 2.2 ms`) / `6.1 s + 6.3 s`** | **`-220.8 KB`** PTX (`2,690 → 2,470 KB`), `5 → 2` in-loop `optixTrace`, `0 B .local` |
+| **`thin_fast` Alpha Split & SW/WF Collapse** | `thin_fast` opaque · `sw_fast_pbr` · `wf_primary/sec` | `2,947 KB` · `47.6 s` · `57.8 s` | **`2,039 KB` (`-30.8%`) · `24.6 s` (`<=3`) · `30.9 s`** | **`1.93×`** SW cold compile ($2^{15} \to \le 3$); **`1.87×`** (`-46.5%`) WF compile |
+| **`K007` Fused Bloom Bottom Turnaround** | `1080p 1w` / `4×512²` (4/4 ABBA, integrated) | `0.269 / 0.264 ms` | **`0.233 ms` / `0.224 ms`** | **`-6.81%` / `-6.97%`** (`100.0 dB`, `MAE = 0.000000`) |
+| **Pinned D2H Staging (`device.py`)** | `1080p` (`8.3 MB`) · `64w×512²` (`64 MB`) | `15.5 / 1.83 GB/s` | **`52.3 GB/s` (`0.159 ms`) / `56.4 GB/s` (`1.189 ms`)** | **`3.37×` / `30.8×`** via `pinned_host_copy`; `host_copy` auto-stages `>=16 MiB` (`1.43×`) |
+
+*(Two candidates — `K003` fused soft-shadow + motion and `K036` 16×16 tiled soft-shadow filter — regressed `+0.24%` to `+3.69%` in ABBA testing and were cleanly deleted to preserve one fast code path.)*
+
+### 6-GPU Multi-Architecture Profiling Matrix
+
+Measured across **6 distinct NVIDIA GPU architectures** spanning 5 hardware generations (**Turing → Ampere → Ada → Hopper → Blackwell**), CUDA events (`0` host syncs everywhere):
+
+| Workload | Preset | RTX PRO 6000 (`sm_120`, OptiX) | H200 (`sm_90`, SW-BVH) | L4 (`sm_89`, OptiX) | A10G (`sm_86`, OptiX) | A100 (`sm_80`, SW-BVH) | T4 (`sm_75`, OptiX) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Hardware** | SMs / L2 / BW | 188 / 128 MB / 1.60 TB/s | 132 / 60 MB / 4.81 TB/s | 58 / 48 MB / 300 GB/s | 80 / 6 MB / 600 GB/s | 108 / 40 MB / 2.04 TB/s | 40 / 4 MB / 320 GB/s |
+| **Franka `512²×512w`** | `FAST` | **32.22 ms** (`15,893 img/s`, tuned) | **263.19 ms** (`1,945 img/s`) | **185.98 ms** (`2,753 img/s`, tuned) | **153.83 ms** (`3,328 img/s`) | **432.02 ms** (`1,185 img/s`) | **514.66 ms** (`995 img/s`) |
+| **Franka `512²×512w`** | `BALANCED` | **143.17 ms** (`3,576 img/s`) | **315.65 ms** (`1,622 img/s`) | **570.86 ms** (`897 img/s`) | — | **522.22 ms** (`980 img/s`) | **1,368.44 ms** (`374 img/s`) |
+| **Franka `512²×512w`** | `QUALITY` | **191.58 ms** (`2,673 img/s`) | **432.12 ms** (`1,185 img/s`) | **816.01 ms** (`627 img/s`) | — | **702.57 ms** (`729 img/s`) | — |
+| **Franka `128²×512w`** | `FAST` | **4.26 ms** (`120,261 img/s`) | **25.25 ms** (`20,281 img/s`) | **23.26 ms** (`22,011 img/s`) | — | **41.94 ms** (`12,207 img/s`) | — |
+| **Franka `128²×512w`** | `BALANCED` | **16.37 ms** (`31,281 img/s`) | **29.21 ms** (`17,530 img/s`) | **63.36 ms** (`8,080 img/s`) | — | **48.77 ms** (`10,498 img/s`) | — |
+| **Sponza `1080p×1w`** | `FAST` | **0.78 ms** graph (`1,287 FPS`, `1.40×`) | **6.91 ms** (`145 FPS`) | **4.35 ms** (`230 FPS`) | — | **11.41 ms** (`88 FPS`) | — |
+| **Sponza `1080p×1w`** | `BALANCED` | **1.39 ms** graph (`720 FPS`, `1.34×`) | **8.53 ms** (`117 FPS`) | **6.52 ms** (`153.5 FPS`, tuned) | — | **13.93 ms** (`72 FPS`) | — |
+| **Sponza `1080p×1w`** | `QUALITY` | **1.82 ms** graph (`548 FPS`, `1.20×`) | **11.26 ms** (`89 FPS`) | **10.26 ms** (`97 FPS`) | — | **18.90 ms** (`53 FPS`) | — |
+| **Glass `512²×64w`** | `BALANCED` | **74.07 ms** (`863 img/s`) | **169.10 ms** (`378 img/s`) | — | — | **259.59 ms** (`246 img/s`) | — |
+
+**Key multi-architecture takeaways:**
+- **Opposite per-arch OptiX register optima (auto-selected in `device.py`):** Ada (`sm_89`, L4) wins **`+19.11%`** on `Franka 512²×512w FAST` (`4/4` ABBA, bit-exact `0` diff) at `96` regs and **`+13.38%`** on `Sponza 1080p BALANCED` at `128` regs, while Blackwell (`sm_120`, RTX PRO 6000) wins **`+4.95%`** (`15,893 img/s`) by *lowering* uncoated `thin_fast` to `64` regs (`66.7%` occupancy).
+- **RT cores vs HBM3e bandwidth crossover:** A 72 W **L4** beats a 700 W **H200** (`16×` more DRAM bandwidth) on `Sponza 1080p` across all presets (`1.59×` `FAST`, `1.14×` `BALANCED`, `1.10×` `QUALITY`), whereas on heavy multi-world `Franka 512²×512w BALANCED`/`QUALITY` (`10.6–11.1 GB` TAA/HDR traffic) **H200** beats L4 by **`1.81×`–`1.89×`** and **A100** also beats L4!
+- **SW-BVH L1 dominance (`sm_80` / `sm_90`):** Keeping `SW_FAST_BLOCK_DIM = 256` (zero SMEM BVH stack, returning 100% of the unified 192–256 KiB SMEM/L1 to L1 cache) beats `block_dim = 64` by **`+26.1%` on H200** and **`+16.4%` on A100**.
 
 ### Wave-3 Verified Optimization Highlights (RTX PRO 6000 `sm_120`, H200 `sm_90`, 8-Core CPU)
 

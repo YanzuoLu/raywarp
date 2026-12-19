@@ -1,7 +1,6 @@
 # Scenes: lights, environments, materials, cameras
 
-Load a scene, light it, check its materials and set up its cameras. USD stages and Newton models
-are the main path; MuJoCo models and Python-built scenes work the same way.
+In short: load USD, MaterialX, MDL, glTF 2.0, Newton, or MuJoCo scenes into a format-neutral OpenPBR 1.1.1 representation, light them with physical lights & HDRIs (with zero-sync GPU `LightBVH.refit` and SVOPP / Linear Basis GI), and configure pinhole, OpenCV, fisheye, F-Theta, or Double Sphere cameras.
 
 ## Quick start
 
@@ -206,8 +205,10 @@ also take `spot_mode`, and the sun, point and spot a colour `temperature` and `i
 
 **Many lights, gobos, linking, and portals:**
 
-- **Light BVH (>32 lights):** `lighting.light_bvh="auto"` builds a hierarchical Light BVH with
-  importance sampling (RIS) so scenes with dozens or hundreds of fixtures stay fast.
+- **Light BVH (zero-sync GPU `LightBVH.refit`):** `lighting.light_bvh="auto"` builds a deterministic
+  stackless hierarchical Light BVH (activating from `128` lights) with zero-sync in-place GPU refit
+  when lights move or change intensity, keeping 100–500+ light scenes fast and free of salt-and-pepper
+  grain.
 - **Textured RectLights & SpotLight gobos:** bind `Light(texture=tex_id)` to project mip-filtered
   images from rect area lights (TV screens, stained glass, softboxes) or cookie/gobo masks from
   spotlights.
@@ -218,7 +219,7 @@ also take `spot_mode`, and the sun, point and spot a colour `temperature` and `i
   window-lit interiors.
 
 <!-- SHOWCASE: scenes/lights.webp (docs/assets/SHOTS.md) -->
-![Point, spot, rect area and IES lights](assets/scenes/lights.webp)
+![Sun & Sky, LTC Area Lights, IES Architectural Sconces, and Multi-Light Showcase](assets/scenes/lights.webp)
 
 Under `lighting.area_lights="ltc"` (the default) lights with a size are true area lights: soft
 highlights, and soft shadows from `shadows.samples` points on the light. `"point"` (as in `FAST`)
@@ -267,8 +268,8 @@ downlights) needs GI. Raywarp offers two noise-free GI modes:
 
 | Mode | Setting | Tier | Best for |
 | --- | --- | --- | --- |
-| **Ambient Cube** (default) | `gi.mode="ambient_cube"` | Noise-Free Fast Robotics | Baked ~0.5 m static probes, wall-safe trilinear lookup, zero render-time rays |
-| **Linear Basis GI** | `gi.basis=True` | Noise-Free Fast Robotics | Pre-baked per-light & env basis slabs combined per world via GPU FMA (**0 relight rays** for 64+ world lighting DR) |
+| **Ambient Cube** (default) | `gi.basis=False` | Noise-Free Fast Robotics | Baked ~0.5 m SVOPP static probes + HW-3D AO, wall-safe trilinear lookup, zero render-time rays |
+| **Linear Basis GI** | `gi.basis=True` | Noise-Free Fast Robotics | Pre-baked unit per-light & env basis slabs combined per world via GPU FMA (**0 relight rays** for 64+ world lighting DR) |
 
 ```python
 fast_with_gi = (
@@ -498,15 +499,15 @@ out = r.render()
 ```
 
 <!-- SHOWCASE: scenes/materials.webp (docs/assets/SHOTS.md) -->
-![OpenPBR: metalness, roughness, coat, sheen, transmission](assets/scenes/materials.webp)
+![Studio-lit 4K HDRI OpenPBR 1.1.1 materials: metals, roughness, coat, sheen, transmission](assets/scenes/materials.webp)
 
 ### The material: OpenPBR Surface
 
 The core renders OpenPBR Surface 1.1.1 with a GGX specular lobe (alpha = roughness², Schlick +
-OpenPBR F82-tint grazing conductor Fresnel), EON/Lambert diffuse base, anisotropic GGX, Charlie
-fuzz, optional GGX clear coat, refracting/nested dielectrics, thin-walled foliage translucency,
-emission and opacity. Device values are derived from the record once, at upload. A `rw.Material`
-holds:
+OpenPBR F82-tint grazing conductor Fresnel), EON/Lambert diffuse base, anisotropic GGX with
+anisotropic specular AA, Charlie fuzz, optional GGX clear coat with `coat_darkening`, refracting
+and submerged nested dielectrics, thin-walled & volumetric subsurface scattering, emission, and
+opacity. Device values are derived from the record once, at upload. A `rw.Material` holds:
 
 | part | what |
 | --- | --- |
@@ -517,24 +518,29 @@ holds:
 
 **Key OpenPBR & shader capabilities:**
 
-- **F82-tint conductor Fresnel:** `specular_color` applies the OpenPBR 1.1 7th-order grazing-angle
-  dip (`f_schlick_f82` at `cos(theta) = 1/7`) on metals for realistic copper, gold and brushed
-  alloys, and tints dielectric F0 when non-white.
-- **Nested dielectrics:** overlapping solid transmissive volumes (e.g. liquid inside a glass cup)
-  resolve interface IORs cleanly via `medium_priority` (higher priority wins).
-- **Thin-walled foliage:** `geometry_thin_walled=True` with `subsurface_weight > 0` adds back-lit
-  diffuse transmission (`(-NoL) / pi * weight * subsurface_color`) for leaves, fabric and paper.
-- **Multi-UV per texture role:** up to 4 independent UV sets (`0..3`) packed into a 32-bit
-  `role_uv_bits` mask, plus world-space projection (`UV_SET_WORLD`), allowing decals, lightmaps,
-  detail normals and base albedo to sample distinct UV channels.
-- **Procedural DR weathering:** noise-free runtime triplanar / hex-tiling anti-tiling plus
-  curvature-driven `edge_wear`, cavity/upward-slope `dirt_amount`, and `wetness` puddles
-  (`SurfaceExt` / `LayerFlag.PROCEDURAL_DR`), zero cost when inactive.
+- **F82-tint conductor Fresnel & `coat_darkening`:** `specular_color` applies the OpenPBR 1.1
+  7th-order grazing-angle dip (`f_schlick_f82` at `cos(theta) = 1/7`) on metals for realistic
+  copper, gold, and brushed alloys, while `coat_darkening` accurately darkens rough bases beneath
+  high-IOR clear coats.
+- **Nested & submerged dielectrics + batched liquid meshing:** overlapping solid transmissive
+  volumes (e.g., liquid inside a glass cup) resolve relative interface Fresnel IORs cleanly via
+  `medium_priority` (with equal-priority dielectric handling), and `raywarp.scene.liquid` provides
+  watertight `-X/-Y/-Z` boundary faces, volume-conserving anisotropy, and batched `nworld` liquid
+  meshing.
+- **Thin-walled & volumetric SSS:** `geometry_thin_walled=True` with `subsurface_weight > 0` adds
+  back-lit diffuse transmission (`(-NoL) / pi * weight * subsurface_color`, including area lights)
+  for leaves, fabric, and paper without double-applying Burley screen-space SSS.
+- **MDL & MaterialX fidelity:** MDL preserves tinted clearcoats, Beer-Lambert absorption, HDR
+  emission, UDIM tiles, and safe normal decoding; direct MaterialX (`mtlx_direct.py`) supports
+  textured sheen and zero orphan textures.
+- **Procedural DR weathering:** noise-free runtime curvature-driven `edge_wear`, cavity/upward-slope
+  `dirt_amount`, and `wetness` puddles (`SurfaceExt` / `LayerFlag.PROCEDURAL_DR`), zero cost when
+  inactive.
 
 What each OpenPBR input renders as: [the coverage table](#openpbr-inputs).
 
 <!-- SHOWCASE: scenes/glass.webp (docs/assets/SHOTS.md) -->
-![Glass: a refracting solid, a thin-walled pane, tinted absorption](assets/scenes/glass.webp)
+![Optical glass, frosted GGX transmission, nested liquid, and colored translucent shadows](assets/scenes/glass.webp)
 
 **Coats.** OpenPBR, Standard Surface and other coupled sources use OpenPBR's coat: the base
 reflects at `specular_ior` / `coat_ior` under the coat, the coat roughens the base, and the coat
@@ -729,7 +735,7 @@ out = r.render(d)
 ```
 
 <!-- SHOWCASE: scenes/camera_models.webp (docs/assets/SHOTS.md) -->
-![Pinhole, orthographic, fisheye 180 deg, OpenCV distortion](assets/scenes/camera_models.webp)
+![Camera models: Pinhole, OpenCV distortion, 180 deg Fisheye, Double Sphere / F-Theta](assets/scenes/camera_models.webp)
 
 ### Camera models
 
@@ -738,11 +744,16 @@ out = r.render(d)
 | pinhole | `CameraSpec(fovy=...)`, or `intrinsics=` + `sensor_size=` | planar or radial (`DepthOutput`) | none; never compiles |
 | orthographic | `CameraSpec(projection="orthographic", fovy=view_height_in_m)` | planar | |
 | OpenCV distortion | `CameraSpec.from_opencv(K, (width, height), distortion=...)` | planar | lens camera: compiles once on first use ([note](#use-fisheye-and-opencv-cameras)) |
-| fisheye | `CameraSpec(projection="fisheye", fovy=220.0)` or `CameraSpec.from_opencv_fisheye(...)` | along the ray | lens camera; no ray bundle on a fisheye |
+| fisheye (Kannala-Brandt) | `CameraSpec(projection="fisheye", fovy=220.0)` or `CameraSpec.from_opencv_fisheye(...)` | along the ray | lens camera; supports thin-lens DoF (`post.dof_mode="ray"`) |
+| F-Theta | `CameraSpec(projection="ftheta", ...)` (polynomial radial fisheye, Omniverse / autonomous vehicles) | along the ray | lens camera; supports thin-lens DoF (`post.dof_mode="ray"`) |
+| Double Sphere | `CameraSpec(projection="double_sphere", distortion=(xi, alpha, ...))` (Usenko et al. wide-FoV) | along the ray | lens camera; supports thin-lens DoF (`post.dof_mode="ray"`) |
 | ray bundle | `CameraSpec(rays=...)`: one camera-frame ray per pixel | along the ray | lens camera; all-or-none per Renderer, one resolution, no motion vectors |
 
-Pinhole, orthographic and fisheye cameras mix in one Renderer. There is no thin lens (depth of
-field): defocus at 1 sample per pixel is noise.
+Pinhole, orthographic, OpenCV, fisheye, F-Theta, and Double Sphere cameras mix freely in one
+Renderer. For optical depth of field, enable noise-free post-process bokeh (`post.dof_mode="post"`,
+`post.dof_aperture > 0`) or thin-lens ray-traced bokeh (`post.dof_mode="ray"` — supported across
+pinhole, fisheye, F-Theta, and Double Sphere cameras, paired with `aa.mode="taa"` or
+`post.denoiser="svgf"`).
 
 ### Use fisheye and OpenCV cameras
 

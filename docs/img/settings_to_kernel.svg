@@ -61,19 +61,19 @@
   <!-- Column 1: 4 Input boxes (x=32..252, width=220, height=58, gap=14) -->
   <rect class="box inp" x="32" y="74" width="220" height="58" rx="8"/>
   <text class="t" x="142" y="96">Presets &amp; RenderSettings</text>
-  <text class="s" x="142" y="114">FAST · BALANCED (TAA-16) · QUALITY</text>
+  <text class="s" x="142" y="114">FAST · BALANCED · QUALITY + TSR</text>
 
   <rect class="box inp" x="32" y="146" width="220" height="58" rx="8"/>
   <text class="t" x="142" y="168">RenderCaps (Scene)</text>
-  <text class="s" x="142" y="186">lights (≥17 grid), glass, textures, GI</text>
+  <text class="s" x="142" y="186">lights (≥17 grid), glass, tex, GI</text>
 
   <rect class="box inp" x="32" y="218" width="220" height="58" rx="8"/>
   <text class="t" x="142" y="240">PerWorld Declaration</text>
-  <text class="s" x="142" y="258">per-world colors, lights, env, lenses</text>
+  <text class="s" x="142" y="258">materials, lights, env, lenses, LUTs</text>
 
   <rect class="box inp" x="32" y="290" width="220" height="58" rx="8"/>
-  <text class="t" x="142" y="312">DeviceCaps</text>
-  <text class="s" x="142" y="330">OptiX RT cores vs SW BVH / CPU</text>
+  <text class="t" x="142" y="312">DeviceCaps (6 GPU Archs)</text>
+  <text class="s" x="142" y="330">Per-arch OptiX regs vs SW BVH</text>
 
   <!-- Orthogonal merge into resolve_features (x=288..484) -->
   <path class="line" d="M252,103 H270 V319 H252"/>
@@ -96,15 +96,15 @@
   <!-- Column 3: FeatureMask & Params (x=524..720, width=196) -->
   <rect class="box mask" x="524" y="84" width="196" height="116" rx="8"/>
   <text class="t" x="622" y="114">FeatureMask &amp; Tiers</text>
-  <text class="s" x="622" y="134">Tier switches (shadows,</text>
-  <text class="s" x="622" y="150">refl, textures, fog),</text>
+  <text class="s" x="622" y="134">Tier switches, max_casters,</text>
+  <text class="s" x="622" y="150">aa.scale/tsr, gi.basis,</text>
   <text class="s" x="622" y="166">output word &amp; OptiX</text>
   <text class="s" x="622" y="182">bound values</text>
 
   <rect class="box rt" x="524" y="222" width="196" height="116" rx="8"/>
   <text class="t" x="622" y="252">Params &amp; Tables (R)</text>
   <text class="s" x="622" y="272">Exposure, AgX / LUT,</text>
-  <text class="s" x="622" y="288">roughness thresholds,</text>
+  <text class="s" x="622" y="288">Contact AO, shadow filter,</text>
   <text class="s" x="622" y="304">PerWorld GPU tables</text>
   <text class="s" x="622" y="320">&amp; SVOPP GI params</text>
 
@@ -116,11 +116,11 @@
   <!-- Column 4: Zero-Recompile Dispatch -->
   <rect class="box mask" x="760" y="76" width="208" height="60" rx="8"/>
   <text class="t" x="864" y="100">Cached Split-PTX / SW</text>
-  <text class="s" x="864" y="118">fast_pbr · rich_* · sw_fast_pbr_*</text>
+  <text class="s" x="864" y="118">fast_pbr · K030 rich_* · sw (&lt;=3)</text>
 
   <rect class="box mask" x="760" y="148" width="208" height="60" rx="8"/>
   <text class="t" x="864" y="172">Wavefront Thin-Trace</text>
-  <text class="s" x="864" y="190">SVGF / RTAO / general fallback</text>
+  <text class="s" x="864" y="190">SVGF / RTAO / max_casters / flex</text>
 
   <rect class="box rt" x="760" y="244" width="208" height="72" rx="8"/>
   <text class="t" x="864" y="272">Next Frame on GPU</text>

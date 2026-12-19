@@ -1,7 +1,6 @@
 # Concepts
 
-The mental model behind the API: a scene, a renderer, worlds, cameras, settings and per-world
-randomisation. Each section is short and links to the page with the details.
+In short: Raywarp separates a format-neutral **Scene** (geometry, OpenPBR materials, lights), a **Renderer** (worlds, cameras, presets, per-world randomisation tables), and zero-copy device outputs — rendering thousands of worlds in one launch with zero steady-state recompiles. Each section below links to the full reference page.
 
 ## Quick start
 
@@ -132,19 +131,20 @@ s = rw.RenderSettings().replace({"outputs": rw.Outputs.of("rgb", "depth", "seg")
 r.update_settings(**{"exposure.ev100": 12.0})  # on a live renderer
 ```
 
-Three starting points:
+Three built-in presets (plus opt-in Neural TSR):
 
-| recipe | use it for |
+| preset | use it for |
 | --- | --- |
-| `rw.FAST` | training: point lights, 2 shadow casters, no reflection rays |
-| the default, `rw.RenderSettings()` | training that needs reflections and soft lighting, evaluation |
-| quality (2 x 2 samples per pixel, soft shadows, more exact lights) | datasets, demos, high-resolution policies |
+| `rw.RenderSettings.fast()` (`rw.FAST`) | max-throughput RL training: point lights, 2 shadow casters, no reflection rays |
+| `rw.RenderSettings.balanced()` (`rw.BALANCED`) | evaluation, rollouts, video: full OpenPBR 1.1.1, LTC area lights, 1-ray `penumbra`, Pre-TAA Contact AO, compacted 2-pass reflections, **TAA-16**, SVOPP GI |
+| `rw.RenderSettings.quality()` (`rw.QUALITY`) | lookdev & photorealistic datasets: **AgX Punchy**, TAA-16, 2-ray `penumbra`, sun-shadowed reflections, **`K007` fused HDR bloom** |
+| Opt-in Neural TSR (`aa.scale=0.5, aa.tsr="neural"`) | 1.8–2.8× speedup & lower VRAM over native TAA (`2,384 B` FP16 pure-Warp, zero PyTorch/ONNX dependency) |
 
 <!-- SHOWCASE: concepts/recipes.webp (docs/assets/SHOTS.md) -->
-![FAST, default and quality on one scene](assets/concepts/recipes.webp)
+![Four presets on one scene: FAST, BALANCED, BALANCED + Neural TSR 0.5x, QUALITY](assets/concepts/recipes.webp)
 
-Every recipe is deterministic per frame. The other recipes and what each group costs:
-[settings](settings.md#recipes).
+Every preset is deterministic per frame. Full preset details, Neural TSR, and cost breakdown:
+[settings](settings.md#presets--default).
 
 ## Per-world randomisation
 
@@ -167,15 +167,11 @@ How to: [domain randomisation](domain_randomisation.md). Every knob for dataset 
 
 ## Kernels and first use
 
-The GPU code is compiled ahead of time for each supported GPU. The first renderer on a machine
-downloads only what its settings use, then keeps it on disk. Scenes, setting values and
-per-world tables are data, so changing them compiles nothing.
+Every GPU kernel is 100% pure-Python NVIDIA Warp compiled locally once per GPU architecture and cached on disk (`~/.cache/raywarp/{ptx,optix}` with AST-scoped `program_digest(scope)` keys, plus `~/.cache/warp`). Run `raywarp warmup` (or `raywarp warmup --rich`) once per machine or container; steady-state scenes, resolutions, world counts, AOVs, and `PerWorld` tables are runtime data and trigger **0 recompiles**.
 
-The first frame still prepares the scene once (upload, one-time precomputations).
-`rw.Renderer.warm(...)` does that ahead, in the background ([quickstart](quickstart.md#warm-up-before-the-first-frame)).
+The first frame of a scene still prepares one-time bakes (SVOPP GI, light grid, environment prefilter), also cached on disk. `rw.Renderer.warm(...)` warms kernels and bakes ahead in the background ([quickstart](quickstart.md#warm-up-before-the-first-frame)).
 
-Rays are traced with OptiX on GPUs with RT cores, and with Raywarp's own BVH on GPUs without
-them (A100, H100) and on the CPU. Details: [how the kernels work](performance.md#how-the-kernels-work).
+Rays are traced with **OptiX** on RT-core GPUs (`sm_75`..`sm_120`, with per-arch register tuning and `K030` 2-launch opaque+glass) and with Raywarp's **Software BVH** (`<=3` uber-variants, `block_dim=256` full L1) on compute GPUs (`A100`, `H100`, `H200`) and CPU. Details: [how the kernels work](performance.md#how-the-kernels-work).
 
 ## See also
 

@@ -32,13 +32,14 @@ The wheel bundles the NVIDIA OptiX SDK headers and the MDL SDK (`cp312-abi3` whe
 
 Any NVIDIA GPU with a driver serving **OptiX 9.0** (R580 or newer) runs the hardware RT-core path (`optix`). Data-center GPUs without RT cores and CPUs run the optimized **Software BVH** inline-fast + wavefront path (`software`). Both paths are pure-Python NVIDIA Warp kernels compiled on first use and cached locally.
 
-| architecture | GPUs | traversal (`"auto"`) | kernel cache |
+| architecture | GPUs | traversal (`"auto"`) | kernel cache & arch tuning |
 | --- | --- | --- | --- |
-| `sm_80` | A100 | Software BVH (no RT cores) | Warp local disk cache (`~/.cache/warp`) |
-| `sm_86` | A10, A40, RTX 30 | OptiX (RT cores) | Source-hashed PTX + OptiX cache (`~/.cache/raywarp`) |
-| `sm_89` | L4, L40S, RTX 40 | OptiX (RT cores) | Source-hashed PTX + OptiX cache (`~/.cache/raywarp`) |
-| `sm_90` | H100, H200 | Software BVH (no RT cores) | Warp local disk cache (`~/.cache/warp`) |
-| `sm_120` | RTX PRO 6000 Blackwell, RTX 50 | OptiX (RT cores) | Source-hashed PTX + OptiX cache (`~/.cache/raywarp`) |
+| `sm_75` | Tesla T4, RTX 20 | OptiX (1st-gen RT) | AST-scoped PTX + OptiX cache (`~/.cache/raywarp`) |
+| `sm_80` | A100 | Software BVH (no RT cores) | Warp cache (`~/.cache/warp`), `block_dim=256` full L1 |
+| `sm_86` | A10G, A40, RTX 30 | OptiX (2nd-gen RT) | AST-scoped PTX + OptiX cache (`~/.cache/raywarp`) |
+| `sm_89` | L4, L40S, RTX 40 | OptiX (3rd-gen RT) | AST-scoped PTX + `96/128`-reg arch tuning (`+19.1%` / `+13.4%`) |
+| `sm_90` | H100, H200 | Software BVH (no RT cores) | Warp cache (`~/.cache/warp`), `block_dim=256` full L1 (`+26.1%`) |
+| `sm_120` | RTX PRO 6000 Blackwell, RTX 50 | OptiX (4th-gen RT) | AST-scoped PTX + `64/96`-reg arch tuning (`+4.95%`) |
 
 `performance.traversal="auto"` (the default) picks OptiX on GPUs with RT cores and Software BVH everywhere else (A100, H100, H200, CPU, and dim-1 flex curve scenes). Both paths support the full feature set. There is no silent fallback: if OptiX cannot run on an RT-core GPU, the renderer raises and names the cause ([OptiX and Software BVH](performance.md#optix-and-non-rtx-software-bvh)). OptiX ships inside the NVIDIA driver, so nothing extra needs to be installed.
 
@@ -48,9 +49,9 @@ Any NVIDIA GPU with a driver serving **OptiX 9.0** (R580 or newer) runs the hard
 
 Raywarp compiles its fixed split-PTX OptiX modules and Software BVH kernels directly from Python using NVIDIA Warp's JIT (`NVRTC`), then caches them on disk keyed by a source-code content hash:
 
-- **OptiX PTX & modules:** `$RAYWARP_CACHE_DIR/ptx/` (source-hashed PTX, versioned on kernel code digest) and `$RAYWARP_CACHE_DIR/optix/` (OptiX driver module cache).
-- **Warp device kernels:** `~/.cache/warp` (`wp.config.kernel_cache_dir`).
-- **Zero steady-state recompile:** once cached, switching scenes, resolutions, world counts, cameras, `PerWorld` tables, AOVs, or settings within a tier triggers **0 recompiles**.
+- **OptiX PTX & modules:** `$RAYWARP_CACHE_DIR/ptx/` (AST-scoped `program_digest(scope)` keys — comments, formatting, and plain-Warp post edits never bust PTX) and `$RAYWARP_CACHE_DIR/optix/` (POSIX `flock`-safe OptiX driver module cache; bound glass compiles cold in **`1.73 s`**).
+- **Warp device kernels:** `~/.cache/warp` (`wp.config.kernel_cache_dir`, transitive callee tracking).
+- **Zero steady-state recompile:** once cached, switching scenes, resolutions, `>16.7M`-thread multi-chunk world counts, cameras, `PerWorld` tables, 18 AOVs, or settings within a tier triggers **0 recompiles**.
 
 ### Warming a machine, container, or CI runner
 

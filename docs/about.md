@@ -1,6 +1,6 @@
 # About: citation, licence, credits
 
-How to cite Raywarp, its licence, and the projects and assets it builds on.
+In short: BibTeX citation, Apache-2.0 licence details, upstream libraries (Warp, OptiX, MDL, MuJoCo, Newton, OpenUSD, MaterialX, OpenPBR), and documentation asset attributions.
 
 ## Quick start
 

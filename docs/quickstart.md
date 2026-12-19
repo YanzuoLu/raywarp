@@ -1,8 +1,6 @@
 # Quickstart
 
-Render your first batch of images. Newton with a USD stage comes first; MuJoCo Warp, mjlab,
-Isaac Lab and plain USD / glTF files follow. Every snippet runs as is on the CPU; on a GPU
-machine the same code runs on `cuda:0`.
+In short: install the extra for your simulator or format and render a first multi-world batch in ~15 lines. Newton + USD comes first; MuJoCo Warp, `mujoco.from_usd`, CPU MuJoCo / `robosuite` / `dm_control`, mjlab, Isaac Lab / RoboLab, and standalone USD / glTF files follow. Every snippet runs on CPU in `tests/tooling/test_docs.py` and identically on `cuda:0`.
 
 ![Raywarp takes scenes from Newton, USD, MuJoCo Warp, mjlab, Isaac Lab and glTF and renders them into device arrays](img/integrations.svg)
 
@@ -104,7 +102,7 @@ camera.update(state, views, rays, color_image=color, depth_image=depth)
 | supported API | `compute_camera_rays_*`, `world_indices` with `WorldRenderFlag`, `ClearData`, `RenderConfig`, `allocate_image_*`, `create_default_light`, `set_ambient_light`, `assign_checkerboard_material` |
 | extra options | `lighting=rw.Lighting(...)` ([lighting a scene](scenes.md#lighting-a-scene)) and any dotted settings field |
 | CUDA graph | `graph = camera.capture(lambda: camera.update(...))`, then `graph.launch()` |
-| cloth and soft bodies | rendered from `state.particle_q`; on OptiX the first use compiles the scene's own kernels (tens of minutes, then cached: [performance](performance.md)) |
+| cloth and soft bodies | rendered from `state.particle_q`; refitted as OptiX triangle GASes on RT-core GPUs ([performance](performance.md)) |
 | different shapes per world | supported: each world shows its own |
 | no lights given | a key and a fill light |
 

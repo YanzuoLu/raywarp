@@ -1,7 +1,6 @@
 # Domain randomisation
 
-Give every world of a batch its own look: colours, textures, lights, sky, camera, distractors and
-sensor noise. You declare once what varies, then write new values every step. Nothing recompiles.
+In short: declare per-world tables once with `rw.PerWorld(...)`, then update materials, textures, lights (with zero-sync GPU `LightBVH.refit` & `gi.basis=True` zero-ray GI), HDRI skies, 3D LUT banks, decals, cameras, and sensor noise in place every step with **0 recompiles** and uninterrupted CUDA-graph replay.
 
 ## Quick start
 
@@ -66,6 +65,8 @@ rgb = r.render(state).rgb.numpy()  # 3. render: each world its own look
 
 <!-- SHOWCASE: domain_randomisation/grid.webp (docs/assets/SHOTS.md) -->
 [![16 worlds re-randomised every 0.5 s, nothing recompiles](assets/domain_randomisation/grid.webp)](assets/domain_randomisation/grid.mp4)
+
+For a 1080p studio-lit multi-world showcase combining PBR material, lighting, HDRI, and LUT randomisation, see [High-Quality Domain Randomisation (1080p MP4)](assets/gallery/domain_randomisation_hq.mp4) ([preview](assets/gallery/domain_randomisation_hq.webp)).
 
 Rules:
 
