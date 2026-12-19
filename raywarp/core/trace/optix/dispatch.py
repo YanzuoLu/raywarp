@@ -682,10 +682,10 @@ def build_wavefront_structs(  # noqa: PLR0915 (populates all Wavefront frame str
   toggles.store(geo, word)
   geo.rt = rt
   if scene_obj is not None:
-    geo.rt_handle = wp.uint64(scene_obj.worlds.handle)
+    geo.rt_handle = wp.uint64(scene_obj.worlds.handle if scene_obj.worlds is not None else 0)
     geo.rt_cell = scene_obj.tables.cell
     geo.rt_grid = scene_obj.tables.grid
-    geo.rt_shared = wp.uint64(scene_obj.shared.handle)
+    geo.rt_shared = wp.uint64(scene_obj.shared.handle if scene_obj.shared is not None else 0)
     geo.plane_ids = scene_obj.plane_table
     geo.flex_part = scene_obj.flex_part
     geo.flex_normal = scene_obj.flex_normal
@@ -817,7 +817,7 @@ def can_use_sw_inline_fast(  # noqa: C901 (feature/output dispatch gate for inli
     return False
   if not eff.any_rgb:
     return True
-  has_light_grid = bool(eff.culling)
+  has_light_grid = eff.culling
   if ctx.scene.nlight > SW_FAST_MAX_LIGHTS and not has_light_grid:
     return False
   if (
@@ -863,7 +863,7 @@ def can_use_sw_inline_fast(  # noqa: C901 (feature/output dispatch gate for inli
   mode, _, _ = sw_fast_mode(ctx, has_reflective=has_reflective, out_bits=out_bits)
   if mode in ("refl", "glass"):
     # `SDF` and `HFIELD` are omitted from `refl`/`glass` BVH loops to keep NVRTC fast.
-    if any(int(t) in _SW_FAST_EXOTIC_MESH_TYPES for t in eff.shape_types):
+    if any(t in _SW_FAST_EXOTIC_MESH_TYPES for t in eff.shape_types):
       return False
   return True
 
@@ -1182,7 +1182,7 @@ def _software_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of can
   if not eff.any_rgb:
     return tuple(reasons)
 
-  has_light_grid = bool(eff.culling)
+  has_light_grid = eff.culling
   if ctx.scene.nlight > SW_FAST_MAX_LIGHTS and not has_light_grid:
     reasons.append(f"light_count (nlight={ctx.scene.nlight} > {SW_FAST_MAX_LIGHTS}, no light_grid)")
   if (
@@ -1240,7 +1240,7 @@ def _software_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of can
       f"max_rays_per_caster ({max_rays_per_caster} > {thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES})"
     )
   mode, _, _ = sw_fast_mode(ctx, has_reflective=has_reflective, out_bits=out_bits)
-  if mode in ("refl", "glass") and any(int(t) in _SW_FAST_EXOTIC_MESH_TYPES for t in eff.shape_types):
+  if mode in ("refl", "glass") and any(t in _SW_FAST_EXOTIC_MESH_TYPES for t in eff.shape_types):
     reasons.append("sw_rich_exotic_shapes")
   return tuple(reasons)
 

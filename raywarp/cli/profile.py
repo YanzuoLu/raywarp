@@ -1,7 +1,7 @@
 """`raywarp profile`: profile a scene file, audit OptiX PTX spills, or diff saved profile JSONs.
 
 Usage examples:
-  raywarp profile SCENE [--settings fast|default|quality] [--size 512x512] [--worlds 1]
+  raywarp profile SCENE [--settings fast|default|balanced|quality] [--size 512x512] [--worlds 1]
   raywarp profile --diff BEFORE.json AFTER.json [--markdown] [--json OUT.json]
   raywarp profile --ptx
 """
@@ -10,22 +10,36 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from typing import Final
 
 from raywarp.cli.common import SETTINGS, Sub, settings, size
+
+_PROFILE_SETTINGS: Final = (*SETTINGS, "balanced")
 
 
 def register(sub: Sub) -> None:
   """Adds `profile`."""
-  p = sub.add_parser("profile", help="profile a scene, audit PTX spills, or diff two saved profile JSONs", description=__doc__)
+  p = sub.add_parser(
+    "profile",
+    help="profile a scene, audit PTX spills, or diff two saved profile JSONs",
+    description=__doc__,
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+  )
   p.add_argument("scene", nargs="?", type=Path, help="a scene file (.rayw, USD, glTF, or MJCF)")
   p.add_argument("--diff", nargs=2, metavar=("BEFORE_JSON", "AFTER_JSON"), type=Path, help="diff two saved profile JSON files")
-  p.add_argument("--settings", choices=SETTINGS, default="default", help="default, fast (rw.FAST), or quality (rw.QUALITY)")
+  p.add_argument(
+    "--settings",
+    choices=_PROFILE_SETTINGS,
+    default="default",
+    help="default/balanced (RenderSettings()), fast (rw.FAST), or quality (rw.QUALITY)",
+  )
   p.add_argument("--size", type=size, default=(512, 512), help="WIDTHxHEIGHT (default: 512x512)")
   p.add_argument("--worlds", type=int, default=1, help="worlds rendered per frame (default: 1)")
   p.add_argument("--device", default="cuda", help="Warp device (default: cuda)")
   p.add_argument("--warmup", type=int, default=1, help="warmup frames before timing (default: 1)")
   p.add_argument("--repeats", type=int, default=3, help="measured frames averaged (default: 3)")
   p.add_argument("--attribute", action="store_true", help="run controlled feature-level ablation ladder")
+  p.add_argument("--utilization", action="store_true", default=None, help="collect raw scene & pixel utilization counters")
   p.add_argument("--ptx", action="store_true", help="include OptiX PTX .local spill & LaunchParams budget audit")
   p.add_argument("--graph", action="store_true", help="measure CUDA graph replay & host launch overhead (CUDA only)")
   p.add_argument("--json", dest="json_out", type=Path, default=None, help="write JSON report or diff to path")
@@ -67,19 +81,20 @@ def run(args: argparse.Namespace) -> int:
   import warp as wp  # noqa: PLC0415
 
   import raywarp as rw  # noqa: PLC0415
-  from raywarp.viewer.camera import as_view, view_camera  # noqa: PLC0415
+  from raywarp.viewer.camera import view_camera  # noqa: PLC0415
   from raywarp.viewer.scenes import file_entry, load  # noqa: PLC0415
 
   width, height = args.size
+  preset = "default" if args.settings == "balanced" else args.settings
   with wp.ScopedDevice(args.device):
     loaded = load(file_entry(args.scene), args.device, nworld=args.worlds)
-    pose = view_camera(as_view(loaded.view[0], loaded.view[1], loaded.view[2])).pose()
+    pose = view_camera(loaded.view).pose()
     r = rw.Renderer(
       loaded.gpu,
       nworld=args.worlds,
       cameras=[rw.CameraSpec(fovy=loaded.view[2])],
       resolution=(width, height),
-      settings=settings(args.settings),
+      settings=settings(preset),
     )
     try:
       r.camera_pose.assign(np.tile(pose, (args.worlds, 1, 1)))
@@ -88,6 +103,7 @@ def run(args: argparse.Namespace) -> int:
         warmup=args.warmup,
         repeats=args.repeats,
         attribute=args.attribute,
+        utilization=args.utilization,
         ptx=args.ptx,
         graph=args.graph,
       )

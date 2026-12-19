@@ -53,7 +53,7 @@
   <rect class="box input" x="30" y="72" width="196" height="84" rx="8"/>
   <text class="t" x="46" y="96">Renderer.profile(...)</text>
   <text class="s" x="46" y="116">warmup, repeats, attribute</text>
-  <text class="s" x="46" y="134">ptx, graph, active, seed</text>
+  <text class="s" x="46" y="134">utilization, ptx, graph, seed</text>
 
   <rect class="box core" x="262" y="72" width="212" height="84" rx="8"/>
   <text class="t" x="278" y="96">Stage Timer &amp; Launches</text>
@@ -90,9 +90,9 @@
   <text class="s" x="372" y="282">taa_tsr, refl_glass, penumbra, gbuf, outputs</text>
 
   <rect class="box diag" x="680" y="220" width="290" height="84" rx="8"/>
-  <text class="t" x="696" y="244">Bottleneck Advisor</text>
-  <text class="s" x="696" y="264">Ranked [HIGH / MED / LOW] hints:</text>
-  <text class="s" x="696" y="282">fallbacks, penumbra, BC7, queues, graphs, PTX</text>
+  <text class="t" x="696" y="244">Pixel Utilization Telemetry</text>
+  <text class="s" x="696" y="264">sky / opaque / refl / translucent %</text>
+  <text class="s" x="696" y="282">scene caps, active lights &amp; casters</text>
 
   <!-- Cross-lane connectors (Lane 1 -> Lane 2, horizontal bus above header at y=170) -->
   <path class="e" d="M 368 156 L 368 170 L 296 170 L 296 218"/>

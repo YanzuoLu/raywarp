@@ -1,4 +1,4 @@
-"""Advanced profiling analysis: PTX spill & LaunchParams audit, bottleneck advisor, profile diff,
+"""Advanced profiling analysis: PTX spill & LaunchParams audit, profile diff,
 multi-scene fleet sweep, and power-law / cliff scaling reports.
 
 Designed as an acyclic companion imported by `raywarp.core.pipeline.profiler` with zero overhead
@@ -17,29 +17,32 @@ import types
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal, final
+from typing import TYPE_CHECKING, Final, Literal, final
 
 from raywarp.cache.paths import cache_dir
 
 if TYPE_CHECKING:
-  from raywarp.core.kernels.abi.features import Features
-  from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
+  import warp as wp
+
   from raywarp.core.pipeline.profiler import RenderProfile
   from raywarp.core.pipeline.renderer import Renderer
-  from raywarp.settings import RenderSettings
 
 _MIB: Final[float] = 1024.0 * 1024.0
 # Safety budget strictly below OptiX's 8,192 B constant-memory LaunchParams local-copy cliff.
 LAUNCH_PARAMS_BUDGET_BYTES: Final[int] = 7680
 OPTIX_PARAMS_HARD_LIMIT_BYTES: Final[int] = 8192
 
-_SEVERITY_RANK: Final[dict[str, int]] = {"high": 0, "medium": 1, "low": 2}
-
 # PTX lexical patterns (run on comment-stripped text).
 _PTX_BLOCK_COMMENT: Final = re.compile(r"/\*.*?\*/", re.DOTALL)
 _PTX_LINE_COMMENT: Final = re.compile(r"//[^\n]*")
 _PTX_FUNC_HEADER: Final = re.compile(r"(?m)^\s*(?:\.visible\s+)?\.(?:entry|func)\b")
 _PTX_ENTRY: Final = re.compile(r"(?m)^\s*(?:\.visible\s+)?\.entry\b")
+_PTX_RAYGEN_ENTRY: Final = re.compile(r"(?m)^\s*(?:\.visible\s+)?\.entry\s+__raygen__([A-Za-z0-9_]+)\b")
+_PTX_PROGRAM_ENTRY: Final = re.compile(
+  r"(?m)^\s*(?:\.visible\s+)?\.entry\s+__(?:closesthit|anyhit|miss|intersection)__([A-Za-z0-9_]+)\b"
+)
+_PTX_HASH_SUFFIX: Final = re.compile(r"_[0-9a-f]{8}$")
+_HEX_HASH: Final = re.compile(r"^[0-9a-fA-F]{16,}$")
 _PTX_LOCAL_ARRAY: Final = re.compile(
   r"\.local(?:\s+\.align\s+\d+)?\s+\.([a-z]+\d+)\s+[\w$.]+\s*\[\s*(\d+)\s*\]"
 )
@@ -50,6 +53,61 @@ _PTX_VPRINTF: Final = re.compile(r"\bvprintf\b")
 _PTX_CALL_UNI: Final = re.compile(r"\bcall\.uni\b")
 _PTX_MAXNREG: Final = re.compile(r"\.maxnreg\s+(\d+)")
 _PTX_TYPE_BITS: Final = re.compile(r"^[a-z]+(\d+)$")
+
+
+def _as_int(value: object, default: int = 0) -> int:
+  """Strictly converts a JSON-loaded numeric value to `int`."""
+  if isinstance(value, bool):
+    return int(value)
+  if isinstance(value, int):
+    return value
+  if isinstance(value, float | str):
+    return int(value)
+  return default
+
+
+def _as_seq(value: object) -> Sequence[object]:
+  """Returns `value` when it is a non-string sequence, else an empty tuple."""
+  if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
+    return value
+  return ()
+
+
+def _ptx_module_label(ptx: bytes | str, fallback_stem: str) -> str:
+  """Derives a human-readable module label from PTX entry points plus a short hash tag."""
+  text = ptx.decode("utf-8", errors="ignore") if isinstance(ptx, bytes) else ptx
+  clean = _strip_ptx_comments(text)
+  raygens = [_PTX_HASH_SUFFIX.sub("", m.group(1)) for m in _PTX_RAYGEN_ENTRY.finditer(clean)]
+  base = ""
+  if raygens:
+    rg_set = set(raygens)
+    if any(r.startswith("fast_pbr") for r in raygens):
+      base = "thin_fast"
+    elif "fast_alpha_tail" in rg_set:
+      base = "thin_fast_alpha"
+    elif "fast_refl_bounce" in rg_set:
+      base = "thin_fast_bounce"
+    elif "fast_glass_bounce" in rg_set:
+      base = "thin_fast_glass_bounce"
+    elif "fast_glass" in rg_set:
+      base = "thin_fast_glass"
+    elif "fast_refl" in rg_set or "fast_glass_opaque" in rg_set:
+      base = "thin_fast_refl"
+    elif "fast_spp" in rg_set:
+      base = "thin_fast_spp"
+    elif rg_set & {"primary", "primary_distortion", "primary_bundle", "trace_closest_batch", "trace_shadow_batch"}:
+      base = "thin_wavefront"
+    else:
+      base = raygens[0]
+  else:
+    prog = _PTX_PROGRAM_ENTRY.search(clean)
+    if prog is not None:
+      base = _PTX_HASH_SUFFIX.sub("", prog.group(1))
+  if not base:
+    return fallback_stem
+  if _HEX_HASH.match(fallback_stem):
+    return f"{base} ({fallback_stem[:8]})"
+  return base
 
 
 def _ptx_elem_bytes(ptx_type: str) -> int:
@@ -163,13 +221,13 @@ class PtxModuleReport:
     max_reg = data.get("max_registers")
     return cls(
       name=str(data["name"]),
-      ptx_bytes=int(data["ptx_bytes"]),  # type: ignore[arg-type]
-      local_bytes=int(data["local_bytes"]),  # type: ignore[arg-type]
-      max_func_local_bytes=int(data.get("max_func_local_bytes", data["local_bytes"])),  # type: ignore[arg-type]
-      vprintf_count=int(data["vprintf_count"]),  # type: ignore[arg-type]
-      call_uni_count=int(data["call_uni_count"]),  # type: ignore[arg-type]
-      entry_count=int(data.get("entry_count", 0)),  # type: ignore[arg-type]
-      max_registers=None if max_reg is None else int(max_reg),  # type: ignore[arg-type]
+      ptx_bytes=_as_int(data["ptx_bytes"]),
+      local_bytes=_as_int(data["local_bytes"]),
+      max_func_local_bytes=_as_int(data.get("max_func_local_bytes", data["local_bytes"])),
+      vprintf_count=_as_int(data["vprintf_count"]),
+      call_uni_count=_as_int(data["call_uni_count"]),
+      entry_count=_as_int(data.get("entry_count", 0)),
+      max_registers=None if max_reg is None else _as_int(max_reg),
       cache_status=str(data.get("cache_status", "unknown")),
     )
 
@@ -220,18 +278,17 @@ class PtxAudit:
   @classmethod
   def from_dict(cls, data: Mapping[str, object]) -> PtxAudit:
     """Reconstructs a `PtxAudit` from a serialised dictionary."""
-    raw_lps = data.get("launch_params", ())
-    raw_mods = data.get("modules", ())
     lps = tuple(
       LaunchParamsEntry(
         name=str(lp["name"]),
-        size_bytes=int(lp["size_bytes"]),
-        budget_bytes=int(lp.get("budget_bytes", LAUNCH_PARAMS_BUDGET_BYTES)),
-        hard_limit_bytes=int(lp.get("hard_limit_bytes", OPTIX_PARAMS_HARD_LIMIT_BYTES)),
+        size_bytes=_as_int(lp["size_bytes"]),
+        budget_bytes=_as_int(lp.get("budget_bytes", LAUNCH_PARAMS_BUDGET_BYTES), LAUNCH_PARAMS_BUDGET_BYTES),
+        hard_limit_bytes=_as_int(lp.get("hard_limit_bytes", OPTIX_PARAMS_HARD_LIMIT_BYTES), OPTIX_PARAMS_HARD_LIMIT_BYTES),
       )
-      for lp in raw_lps  # type: ignore[union-attr]
+      for lp in _as_seq(data.get("launch_params", ()))
+      if isinstance(lp, Mapping)
     )
-    mods = tuple(PtxModuleReport.from_dict(m) for m in raw_mods)  # type: ignore[union-attr]
+    mods = tuple(PtxModuleReport.from_dict(m) for m in _as_seq(data.get("modules", ())) if isinstance(m, Mapping))
     return cls(
       available=bool(data.get("available", bool(mods))),
       status=str(data.get("status", "")),
@@ -251,14 +308,15 @@ class PtxAudit:
           f"{lp.name:<24} {lp.size_bytes:>10,d} {lp.budget_bytes:>11,d} {lp.headroom_bytes:>+10,d} {status:>8}"
         )
     if self.modules:
+      name_w = max(26, max(len(m.name) for m in self.modules) + 2)
       lines.append("")
       lines.append(
-        f"{'PTX Module':<26} {'Size (KiB)':>10} {'.local (B)':>10} {'vprintf':>8} {'call.uni':>9} {'Cache':>11}"
+        f"{'PTX Module':<{name_w}} {'Size (KiB)':>10} {'.local (B)':>10} {'vprintf':>8} {'call.uni':>9} {'Cache':>11}"
       )
-      lines.append("-" * 78)
+      lines.append("-" * (name_w + 52))
       for m in self.modules:
         lines.append(
-          f"{m.name:<26} {m.ptx_kb:>10.1f} {m.local_bytes:>10,d} {m.vprintf_count:>8d} "
+          f"{m.name:<{name_w}} {m.ptx_kb:>10.1f} {m.local_bytes:>10,d} {m.vprintf_count:>8d} "
           f"{m.call_uni_count:>9d} {m.cache_status:>11}"
         )
     else:
@@ -389,14 +447,14 @@ def profile_ptx(
     ptx_dir = root / "ptx" if root is not None else None
     if ptx_dir is not None and ptx_dir.is_dir():
       for ptx_file in sorted(ptx_dir.glob("*.ptx")):
-        label = ptx_file.stem
-        if label in seen_names:
-          continue
         try:
           raw = ptx_file.read_bytes()
         except OSError:
           continue
         if raw:
+          label = _ptx_module_label(raw, ptx_file.stem)
+          if label in seen_names:
+            continue
           seen_names.add(label)
           reports.append(analyze_ptx(raw, label, cache_status="disk_hit"))
 
@@ -411,343 +469,6 @@ def profile_ptx(
     launch_params=launch_params,
     modules=(),
   )
-
-
-# --- Actionable Bottleneck Advisor ---------------------------------------------------------------
-
-
-@final
-@dataclasses.dataclass(frozen=True, slots=True)
-class Recommendation:
-  """One ranked, actionable performance or VRAM tuning recommendation."""
-
-  severity: Literal["high", "medium", "low"]
-  category: str
-  title: str
-  detail: str
-  action: str
-  impact_estimate: str = ""
-
-  def one_liner(self) -> str:
-    """Compact single-line summary for terminal output and `profile.hints`."""
-    tag = self.severity.upper()
-    est = f" [{self.impact_estimate}]" if self.impact_estimate else ""
-    return f"[{tag}] {self.title}: {self.detail} -> {self.action}{est}"
-
-  def to_dict(self) -> dict[str, object]:
-    """Serialises this recommendation into a JSON-compatible dictionary."""
-    return {
-      "severity": self.severity,
-      "category": self.category,
-      "title": self.title,
-      "detail": self.detail,
-      "action": self.action,
-      "impact_estimate": self.impact_estimate,
-    }
-
-  @classmethod
-  def from_dict(cls, data: Mapping[str, object]) -> Recommendation:
-    """Reconstructs a `Recommendation` from a serialised dictionary."""
-    sev = str(data.get("severity", "medium"))
-    severity: Literal["high", "medium", "low"] = sev if sev in ("high", "medium", "low") else "medium"  # type: ignore[assignment]
-    return cls(
-      severity=severity,
-      category=str(data.get("category", "general")),
-      title=str(data["title"]),
-      detail=str(data["detail"]),
-      action=str(data["action"]),
-      impact_estimate=str(data.get("impact_estimate", "")),
-    )
-
-
-def _fmt_mem(nbytes: int) -> str:
-  """Human-readable MiB or GiB string."""
-  mib = nbytes / _MIB
-  if mib >= 1024.0:
-    return f"{mib / 1024.0:.2f} GiB"
-  return f"{mib:.1f} MiB"
-
-
-def advise_profile(  # noqa: C901, PLR0915 (synthesises ranked tuning advice across subsystems)
-  profile: RenderProfile,
-  *,
-  settings: RenderSettings | None = None,
-  features: Features | None = None,
-  scene: GpuScene[Any] | None = None,
-) -> tuple[Recommendation, ...]:
-  """Synthesises concrete, ranked tuning recommendations from a `RenderProfile`."""
-  recs: list[Recommendation] = []
-  total_ms = profile.total_ms
-  attr_map = {a.name: a for a in profile.attribution}
-  vram_cats = profile.memory.detailed_categories()
-  vram_total = max(profile.memory.total_bytes, 1)
-
-  # 1. Execution tier & Wavefront fallback cliffs
-  disp = profile.dispatch
-  if disp is not None and disp.is_wavefront_fallback and disp.fallback_reasons:
-    reasons = disp.fallback_reasons
-    joined = ", ".join(reasons)
-    if any(r == "unlit" for r in reasons):
-      recs.append(
-        Recommendation(
-          severity="high",
-          category="dispatch",
-          title="Unlit shading triggered Wavefront fallback",
-          detail="surfaces.shading='unlit' currently falls back from inline fast to multi-stage Wavefront.",
-          action="Compare against unshadowed PBR (shadows.enabled=False, reflections.enabled=False) on inline_fast.",
-          impact_estimate="up to 2-4x faster",
-        )
-      )
-    budget_reasons = [r for r in reasons if r.startswith("shadow_budget")]
-    if budget_reasons:
-      recs.append(
-        Recommendation(
-          severity="high",
-          category="dispatch",
-          title="Shadow caster budget triggered Wavefront fallback",
-          detail=f"Wavefront fallback triggered by {budget_reasons[0]}.",
-          action="Set shadows.max_casters=None (uncapped) or >= scene caster count to stay on inline_fast/inline_rich.",
-          impact_estimate="up to 2x faster",
-        )
-      )
-    other_fb = [r for r in reasons if r != "unlit" and not r.startswith("shadow_budget")]
-    if other_fb:
-      recs.append(
-        Recommendation(
-          severity="high" if disp.backend == "optix" else "medium",
-          category="dispatch",
-          title="Wavefront fallback active",
-          detail=f"Inline fast/rich was disqualified by: {', '.join(other_fb)} (all reasons: {joined}).",
-          action="Disable or simplify the listed feature(s) if maximum inline throughput is required.",
-          impact_estimate="1.5-4x potential speedup",
-        )
-      )
-
-  # 2. Feature-level frame-time hotspots (ablation or pass buckets)
-  soft_pen = attr_map.get("soft_penumbra")
-  if soft_pen is not None and soft_pen.share >= 0.20 and soft_pen.ms > 0.0:
-    recs.append(
-      Recommendation(
-        severity="high" if soft_pen.share >= 0.30 else "medium",
-        category="time",
-        title="Soft Penumbra dominates frame time",
-        detail=f"Soft Penumbra accounts for {soft_pen.share * 100.0:.1f}% ({soft_pen.ms:.2f} ms).",
-        action="Set shadows.filter='off' (or shadows.samples=1) if soft contact shadows are not critical.",
-        impact_estimate=f"saves ~{soft_pen.ms:.2f} ms/frame",
-      )
-    )
-
-  hard_sh = attr_map.get("hard_shadows")
-  if hard_sh is not None and hard_sh.share >= 0.20 and hard_sh.ms > 0.0:
-    recs.append(
-      Recommendation(
-        severity="medium",
-        category="time",
-        title="Hard Shadows take a large share of frame time",
-        detail=f"Hard Shadows account for {hard_sh.share * 100.0:.1f}% ({hard_sh.ms:.2f} ms).",
-        action="Disable cast_shadow on secondary fill lights or set shadows.enabled=False for RL training.",
-        impact_estimate=f"saves up to {hard_sh.ms:.2f} ms/frame",
-      )
-    )
-
-  cao = attr_map.get("contact_ao")
-  taa = attr_map.get("taa_and_display")
-  cao_ms = cao.ms if cao is not None else 0.0
-  taa_ms = taa.ms if taa is not None else 0.0
-  cao_share = cao.share if cao is not None else 0.0
-  taa_share = taa.share if taa is not None else 0.0
-  if (cao_share + taa_share) >= 0.25 and (cao_ms + taa_ms) > 0.0:
-    comb_pct = (cao_share + taa_share) * 100.0
-    recs.append(
-      Recommendation(
-        severity="high" if comb_pct >= 35.0 else "medium",
-        category="time",
-        title="Contact AO + TAA/Display dominate frame time",
-        detail=f"Contact AO + TAA/Display account for {comb_pct:.1f}% ({cao_ms + taa_ms:.2f} ms).",
-        action="Set lighting.contact_ao=0.0 and/or aa.mode='none', or enable Neural TSR (aa.scale=0.5, aa.tsr='neural').",
-        impact_estimate="1.5-2.3x faster",
-      )
-    )
-  elif "imaging_and_post" in attr_map and attr_map["imaging_and_post"].share >= 0.30:
-    img_a = attr_map["imaging_and_post"]
-    recs.append(
-      Recommendation(
-        severity="medium",
-        category="time",
-        title="Post-processing & display take a large share",
-        detail=f"Imaging/post stages account for {img_a.share * 100.0:.1f}% ({img_a.ms:.2f} ms).",
-        action="Run r.profile(attribute=True) to separate Contact AO, TAA, Bloom, and SVGF costs.",
-      )
-    )
-
-  refl = attr_map.get("reflections")
-  glass = attr_map.get("glass_transmission")
-  rg_ms = (refl.ms if refl is not None else 0.0) + (glass.ms if glass is not None else 0.0)
-  rg_share = (refl.share if refl is not None else 0.0) + (glass.share if glass is not None else 0.0)
-  if rg_share >= 0.25 and rg_ms > 0.0:
-    recs.append(
-      Recommendation(
-        severity="high" if rg_share >= 0.40 else "medium",
-        category="time",
-        title="Reflections & Glass dominate frame time",
-        detail=f"Reflections + Glass transmission account for {rg_share * 100.0:.1f}% ({rg_ms:.2f} ms).",
-        action=(
-          "Disable reflections.enabled=False or transparency.enabled=False when exact bounce layers are unneeded."
-        ),
-        impact_estimate=f"saves up to {rg_ms:.2f} ms/frame",
-      )
-    )
-
-  svgf = attr_map.get("svgf")
-  if svgf is not None and svgf.share >= 0.15 and svgf.ms > 0.0:
-    recs.append(
-      Recommendation(
-        severity="high",
-        category="time",
-        title="SVGF denoiser adds substantial latency",
-        detail=f"SVGF denoising accounts for {svgf.share * 100.0:.1f}% ({svgf.ms:.2f} ms) and forces Wavefront fallback.",
-        action="Set post.denoiser='off' and rely on TAA or Neural TSR for interactive frame rates.",
-        impact_estimate=f"saves ~{svgf.ms:.2f} ms/frame",
-      )
-    )
-
-  # 3. Host launch overhead (eager vs CUDA graph)
-  if profile.host_overhead_ms is not None and total_ms > 0.0:
-    ovhd = profile.host_overhead_ms
-    ovhd_share = ovhd / total_ms
-    if ovhd >= 0.30 and ovhd_share >= 0.20:
-      recs.append(
-        Recommendation(
-          severity="high" if ovhd_share >= 0.40 else "medium",
-          category="launch",
-          title="High eager host launch overhead",
-          detail=f"Host launch overhead is {ovhd:.2f} ms ({ovhd_share * 100.0:.1f}% of eager frame time).",
-          action="Capture the render (or physics+render+policy loop) with r.capture() CUDA Graphs.",
-          impact_estimate=f"saves ~{ovhd:.2f} ms/frame",
-        )
-      )
-
-  # 4. VRAM category hotspots
-  rq_bytes = vram_cats.get("refl_glass_queues", 0)
-  rq_share = rq_bytes / vram_total
-  if rq_share >= 0.30 and rq_bytes >= 256 * int(_MIB):
-    recs.append(
-      Recommendation(
-        severity="high" if rq_bytes >= 1024 * int(_MIB) else "medium",
-        category="vram",
-        title="Reflection/Glass queues dominate VRAM",
-        detail=f"Reflection/Glass queues consume {_fmt_mem(rq_bytes)} ({rq_share * 100.0:.1f}% VRAM).",
-        action="Use RenderSettings.fast() or set reflections.enabled=False and transparency.enabled=False on large batches.",
-        impact_estimate=f"saves ~{_fmt_mem(rq_bytes)}",
-      )
-    )
-
-  tex_bytes = vram_cats.get("textures", 0)
-  tex_share = tex_bytes / vram_total
-  tex_uncompressed = True
-  if scene is not None:
-    tex_storage = getattr(scene, "texture_storage", None)
-    if tex_storage is not None and getattr(tex_storage, "compression", "none") != "none":
-      tex_uncompressed = False
-  if tex_uncompressed and tex_share >= 0.35 and tex_bytes >= 128 * int(_MIB):
-    recs.append(
-      Recommendation(
-        severity="high" if tex_bytes >= 512 * int(_MIB) else "medium",
-        category="vram",
-        title="Uncompressed textures dominate VRAM",
-        detail=f"Uncompressed textures consume {_fmt_mem(tex_bytes)} ({tex_share * 100.0:.1f}% VRAM).",
-        action="Upload with SceneOptions(textures=TextureStorage(compression='auto')) for hardware BC7/BC5 compression.",
-        impact_estimate=f"saves ~{_fmt_mem(int(tex_bytes * 0.70))} (~70%)",
-      )
-    )
-
-  hist_bytes = vram_cats.get("taa_tsr_history", 0)
-  hist_share = hist_bytes / vram_total
-  if hist_share >= 0.25 and hist_bytes >= 256 * int(_MIB):
-    recs.append(
-      Recommendation(
-        severity="medium",
-        category="vram",
-        title="Temporal TAA/TSR history uses significant VRAM",
-        detail=f"Temporal history buffers consume {_fmt_mem(hist_bytes)} ({hist_share * 100.0:.1f}% VRAM).",
-        action="Set aa.mode='none' when training RL batches that do not need temporal anti-aliasing.",
-        impact_estimate=f"saves ~{_fmt_mem(hist_bytes)}",
-      )
-    )
-
-  pen_bytes = vram_cats.get("penumbra_bufs", 0)
-  pen_share = pen_bytes / vram_total
-  if pen_share >= 0.15 and pen_bytes >= 256 * int(_MIB):
-    recs.append(
-      Recommendation(
-        severity="medium",
-        category="vram",
-        title="Penumbra filter buffers use significant VRAM",
-        detail=f"Penumbra buffers consume {_fmt_mem(pen_bytes)} ({pen_share * 100.0:.1f}% VRAM).",
-        action="Switch shadows.filter='off' to release the 12 B/px penumbra scratch buffers.",
-        impact_estimate=f"saves ~{_fmt_mem(pen_bytes)}",
-      )
-    )
-
-  # 5. AOV-only outputs with shading/lighting still active
-  if settings is not None:
-    out = settings.outputs
-    has_color = out.rgb is not None or out.hdr is not None or out.luminance is not None
-    has_gbuf_aovs = any(
-      getattr(out, k, None) is not None for k in ("albedo", "normal", "roughness", "metallic", "position", "uv")
-    )
-    lighting_on = settings.shadows.enabled or settings.reflections.enabled or settings.gi.enabled
-    if not has_color and has_gbuf_aovs and lighting_on:
-      recs.append(
-        Recommendation(
-          severity="high",
-          category="time",
-          title="AOV-only outputs with lighting still enabled",
-          detail="G-buffer AOV outputs are requested without rgb/hdr/luminance while shadows/reflections/GI remain on.",
-          action="Disable shadows.enabled=False, reflections.enabled=False, gi.enabled=False for pure G-buffer passes.",
-          impact_estimate="2-10x faster AOV passes",
-        )
-      )
-
-  # 6. PTX spill & LaunchParams budget checks
-  if profile.ptx is not None:
-    for lp in profile.ptx.launch_params:
-      if not lp.within_budget:
-        recs.append(
-          Recommendation(
-            severity="high",
-            category="ptx",
-            title=f"{lp.name} exceeds LaunchParams budget",
-            detail=(
-            f"{lp.name} is {lp.size_bytes:,d} B vs {lp.budget_bytes:,d} B budget "
-            f"({lp.hard_limit_bytes:,d} B OptiX cliff)."
-          ),
-            action="Move cold table pointers into an indirection buffer so LaunchParams stays <= 7,680 B.",
-          )
-        )
-    for mod in profile.ptx.modules:
-      if not mod.is_clean:
-        issues: list[str] = []
-        if mod.local_bytes > 0:
-          issues.append(f".local={mod.local_bytes} B")
-        if mod.vprintf_count > 0:
-          issues.append(f"vprintf={mod.vprintf_count}")
-        if mod.call_uni_count > 0:
-          issues.append(f"call.uni={mod.call_uni_count}")
-        recs.append(
-          Recommendation(
-            severity="high",
-            category="ptx",
-            title=f"PTX spill or indirect call in {mod.name}",
-            detail=f"Detected {', '.join(issues)} in {mod.name}.",
-            action="Eliminate local array indexing / device prints / uninlined calls to restore 0 B .local spill.",
-          )
-        )
-
-  # Suppress unused parameter warning while keeping extension point clean.
-  del features
-  recs.sort(key=lambda r: (_SEVERITY_RANK[r.severity], r.category, r.title))
-  return tuple(recs)
 
 
 # --- Before / After Profile Diff -----------------------------------------------------------------
@@ -1018,15 +739,15 @@ def compare_profiles(
 
 @final
 @dataclasses.dataclass(frozen=True, slots=True)
-class WorkloadSpec:
+class WorkloadSpec[S]:
   """One workload definition passed to `profile_sweep`."""
 
   name: str
   config: str
-  renderer: Renderer[Any] | Callable[[], Renderer[Any]]
-  sim: Any = None
-  seed: int = 0
-  active: Any = None
+  renderer: Renderer[S] | Callable[[], Renderer[S]]
+  sim: S | None = None
+  seed: int | wp.array[wp.int32, [1]] = 0
+  active: wp.array[wp.int32, [int]] | None = None
   close_renderer: bool = False
 
 
@@ -1122,29 +843,6 @@ class ProfileSuite:
       for name, ms in ranked
     ]
 
-  def fleet_recommendations(self) -> list[dict[str, object]]:
-    """Deduplicates recommendations across workloads, ranked by severity and affected count."""
-    grouped: dict[tuple[str, str], dict[str, object]] = {}
-    for e in self.entries:
-      for r in e.profile.recommendations:
-        key = (r.severity, r.title)
-        slot = grouped.get(key)
-        if slot is None:
-          grouped[key] = {
-            "severity": r.severity,
-            "category": r.category,
-            "title": r.title,
-            "action": r.action,
-            "workloads": [e.label],
-          }
-        else:
-          wl = slot["workloads"]
-          assert isinstance(wl, list)
-          wl.append(e.label)
-    items = list(grouped.values())
-    items.sort(key=lambda x: (_SEVERITY_RANK[str(x["severity"])], -len(x["workloads"]), str(x["title"])))  # type: ignore[arg-type]
-    return items
-
   def to_dict(self) -> dict[str, object]:
     """Serialises the complete fleet sweep into a JSON-compatible dictionary."""
     return {
@@ -1162,7 +860,6 @@ class ProfileSuite:
       "fallback_cliffs": [
         {"workload": lbl, "backend": be, "reasons": list(reasons)} for lbl, be, reasons in self.fallback_cliffs()
       ],
-      "fleet_recommendations": self.fleet_recommendations(),
     }
 
   def to_json(self, path: str | Path | None = None, *, indent: int = 2) -> str:
@@ -1190,14 +887,6 @@ class ProfileSuite:
       lines.append("Wavefront Fallback Cliffs:")
       for lbl, be, reasons in cliffs:
         lines.append(f"  - {lbl} ({be}): {', '.join(reasons) or 'wavefront'}")
-    recs = self.fleet_recommendations()
-    if recs:
-      lines.append("")
-      lines.append("Top Fleet Recommendations:")
-      for r in recs[:8]:
-        wl = r["workloads"]
-        assert isinstance(wl, list)
-        lines.append(f"  - [{str(r['severity']).upper()}] ({len(wl)}x) {r['title']} -> {r['action']}")
     return "\n".join(lines)
 
   def to_markdown(self, path: str | Path | None = None) -> str:
@@ -1222,13 +911,6 @@ class ProfileSuite:
       lines.extend(["", "## Wavefront Fallback Cliffs", ""])
       for lbl, be, reasons in cliffs:
         lines.append(f"- **`{lbl}`** (`{be}`): `{', '.join(reasons) or 'wavefront'}`")
-    recs = self.fleet_recommendations()
-    if recs:
-      lines.extend(["", "## Ranked Fleet Recommendations", ""])
-      for r in recs:
-        wl = r["workloads"]
-        assert isinstance(wl, list)
-        lines.append(f"- **[{str(r['severity']).upper()}]** ({len(wl)} workload(s)) **{r['title']}** — {r['action']}")
     return _write_text_if_path("\n".join(lines) + "\n", path)
 
   def __str__(self) -> str:
@@ -1236,13 +918,14 @@ class ProfileSuite:
     return self.summary()
 
 
-def profile_sweep(
-  workloads: Iterable[WorkloadSpec | tuple[str, str, Renderer[Any]]],
+def profile_sweep[S](
+  workloads: Iterable[WorkloadSpec[S] | tuple[str, str, Renderer[S]]],
   *,
   warmup: int = 1,
   repeats: int = 2,
   attribute: bool = False,
   attribution: Literal["none", "passes", "ablation"] | None = None,
+  utilization: bool | None = None,
   ptx: bool = False,
   graph: bool = False,
 ) -> ProfileSuite:
@@ -1265,6 +948,7 @@ def profile_sweep(
         repeats=repeats,
         attribute=attribute,
         attribution=attribution,
+        utilization=utilization,
         ptx=ptx,
         graph=graph,
       )
@@ -1524,15 +1208,16 @@ def analyze_scaling(
   )
 
 
-def profile_scaling[T: (int, float)](
+def profile_scaling[T: (int, float), S](
   name: str,
   values: Sequence[T],
-  build_fn: Callable[[T], Renderer[Any] | tuple[Renderer[Any], Any]],
+  build_fn: Callable[[T], Renderer[S] | tuple[Renderer[S], S | None]],
   *,
   warmup: int = 0,
   repeats: int = 1,
   attribute: bool = False,
   attribution: Literal["none", "passes", "ablation"] | None = None,
+  utilization: bool | None = None,
   ptx: bool = False,
   graph: bool = False,
   cliff_factor: float = 1.5,
@@ -1556,6 +1241,7 @@ def profile_scaling[T: (int, float)](
         repeats=repeats,
         attribute=attribute,
         attribution=attribution,
+        utilization=utilization,
         ptx=ptx,
         graph=graph,
       )

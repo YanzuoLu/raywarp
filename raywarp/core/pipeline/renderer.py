@@ -1495,10 +1495,12 @@ class Renderer[S](RendererControls[S]):
     repeats: int = 1,
     attribute: bool = False,
     attribution: profiler.AttributionMode | None = None,
+    utilization: bool | None = None,
     ptx: bool = False,
     graph: bool = False,
   ) -> profiler.RenderProfile:
-    """Profiles per-pass frame timings, dispatch tier, feature attribution, VRAM, and PTX spills.
+    """Profiles per-pass frame timings, dispatch tier, utilization, feature attribution, VRAM, and
+    PTX spills.
 
     Executes `warmup` unmeasured frames followed by `repeats` measured eager frames, timing each
     pipeline stage via CUDA events on GPU or wall-clock `perf_counter` on CPU. Normal `render()`
@@ -1513,6 +1515,9 @@ class Renderer[S](RendererControls[S]):
       attribute: shorthand for `attribution="ablation"` (runs a controlled incremental feature
         ablation ladder and restores exact caller settings/outputs afterwards).
       attribution: `"passes"` (zero extra renders, default), `"ablation"`, or `"none"`.
+      utilization: when True, collects raw scene & per-pixel utilization counts (`sky`, `opaque`,
+        `reflective`, `translucent`, scene caps, lights). Defaults to True when `attribute=True`,
+        False otherwise.
       ptx: when True, audits OptiX PTX `.local` stack spills, `vprintf`, `call.uni`, and
         `LaunchParams` struct sizes.
       graph: when True on CUDA, captures and times a CUDA Graph replay to measure host launch
@@ -1520,9 +1525,9 @@ class Renderer[S](RendererControls[S]):
 
     Returns:
       `profiler.RenderProfile` with per-pass timings, launch counts, execution tier & fallback
-      reasons, deduplicated 10-category VRAM breakdown, feature attribution, ranked tuning
-      recommendations, `.summary()`, `.to_dict()`, `.to_json()`, `.to_chrome_trace()`, and
-      `.diff()`.
+      reasons, optional pixel utilization telemetry, deduplicated 10-category VRAM breakdown,
+      feature attribution, optional PTX audit, `.summary()`, `.to_dict()`, `.to_json()`,
+      `.to_chrome_trace()`, and `.diff()`.
     """
     return profiler.profile_renderer(
       self,
@@ -1533,15 +1538,10 @@ class Renderer[S](RendererControls[S]):
       repeats=repeats,
       attribute=attribute,
       attribution=attribution,
+      utilization=utilization,
       ptx=ptx,
       graph=graph,
     )
-
-  def explain_dispatch(self) -> profiler.DispatchExplanation:
-    """Returns the resolved execution tier (`inline_fast`, `inline_rich`, `wavefront`,
-    `software_fast`, or `software_rich`) and exact Wavefront fallback reasons without rendering."""
-    self._check_open("explain_dispatch")
-    return profiler.explain_dispatch(self.context(), backend=self.features.traversal)
 
   @staticmethod
   def profile_ptx(*, include_disk_cache: bool = True) -> profiler.PtxAudit:

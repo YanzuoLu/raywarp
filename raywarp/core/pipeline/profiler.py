@@ -1,17 +1,18 @@
 """Built-in per-pass GPU/CPU profiler, feature attribution, deduplicated VRAM breakdown,
-Wavefront fallback diagnosis, PTX spill audit, and bottleneck advisor (`Renderer.profile`).
+pixel-utilization telemetry, Wavefront fallback diagnosis, and PTX spill audit (`Renderer.profile`).
 
 Measures every stage of a frame with zero overhead on normal `Renderer.render()` calls:
 - On CUDA devices, each stage span is bracketed by `wp.Event(enable_timing=True)` pairs and
   resolved after the measured repeats via `wp.get_event_elapsed_time` (no mid-frame sync).
 - On CPU devices, each stage span is timed with `time.perf_counter()`.
 - Per-stage kernel launch counts are collected only while `profile()` is active via a scoped
-  wrapper around `wp.launch`, `wp.launch_tiled`, `wp.Launch.launch`, and (when loaded) OptiX
-  pipeline launches.
+  wrapper around `wp.launch`, `wp.launch_tiled`, `wp.Launch.launch` (including multi-core CPU
+  `launch_bands` workers), and OptiX pipeline `_trace_slot` launches.
 - Device memory is deduplicated with half-open address-interval merging (`_IntervalSet`) so slice
   views inside a shared backing blob (e.g. warm-cached relocated GAS allocations) are never
   double-counted, and attributed across 10 fine-grained VRAM categories plus top-N buffers.
-- Optional controlled feature ablation (`attribute=True`), CUDA Graph host-overhead measurement
+- Optional controlled feature ablation (`attribute=True`), scene/pixel utilization counters
+  (`utilization=True` or automatic with `attribute=True`), CUDA Graph host-overhead measurement
   (`graph=True`), PTX `.local` spill & `LaunchParams` audit (`ptx=True`), Chrome/Perfetto trace
   export (`to_chrome_trace`), before/after diffs (`diff` / `compare_profiles`), fleet sweeps
   (`ProfileSuite` / `profile_sweep`), and power-law scaling reports (`profile_scaling`).
@@ -31,13 +32,15 @@ import time
 import types
 from collections.abc import Callable, Generator, Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal, cast, final
+from typing import TYPE_CHECKING, Final, Literal, cast, final
 
+import numpy as np
 import warp as wp
 
 from raywarp import _warp_compat
 from raywarp._base import arguments
-from raywarp.core.pipeline.platform.device import device_caps
+from raywarp.core.pipeline.platform import device as platform_device
+from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.pipeline.platform.tuning import current as current_tuning
 from raywarp.core.pipeline.profiler_analysis import (
   LAUNCH_PARAMS_BUDGET_BYTES,
@@ -50,12 +53,12 @@ from raywarp.core.pipeline.profiler_analysis import (
   PtxAudit,
   PtxDeltaRow,
   PtxModuleReport,
-  Recommendation,
   ScalingCliff,
   ScalingPoint,
   ScalingReport,
   WorkloadSpec,
-  advise_profile,
+  _as_int,
+  _as_seq,
   analyze_ptx,
   analyze_scaling,
   ascii_bar,
@@ -65,10 +68,19 @@ from raywarp.core.pipeline.profiler_analysis import (
   profile_sweep,
 )
 from raywarp.core.post.grading import transform
-from raywarp.core.trace.optix.dispatch import DispatchExplanation, explain_dispatch
+from raywarp.core.trace.optix.dispatch import (
+  DispatchExplanation,
+  ExecutionTier,
+  _cached_static_scene_caps,
+  _derive_scene_caps,
+  explain_dispatch,
+)
 from raywarp.settings import (
   GI,
   AntiAliasing,
+  DepthOutput,
+  FloatOutput,
+  IdOutput,
   Outputs,
   Reflections,
   RenderSettings,
@@ -92,19 +104,18 @@ __all__ = [
   "LaunchParamsEntry",
   "MemoryBreakdown",
   "PassTiming",
+  "PixelUtilization",
   "ProfileDiff",
   "ProfileSuite",
   "PtxAudit",
   "PtxDeltaRow",
   "PtxModuleReport",
-  "Recommendation",
   "RenderProfile",
   "ScalingCliff",
   "ScalingPoint",
   "ScalingReport",
   "VramBufferEntry",
   "WorkloadSpec",
-  "advise_profile",
   "analyze_ptx",
   "analyze_scaling",
   "compare_profiles",
@@ -117,6 +128,28 @@ __all__ = [
 ]
 
 _MIB: Final[float] = 1024.0 * 1024.0
+
+
+def _as_float(value: object, default: float = 0.0) -> float:
+  """Strictly converts a JSON-loaded numeric value to `float`."""
+  if isinstance(value, bool):
+    return float(value)
+  if isinstance(value, int | float | str):
+    return float(value)
+  return default
+
+
+def _parse_tier(value: str) -> ExecutionTier:
+  """Narrows a serialised tier string into a strict `ExecutionTier` literal."""
+  if value == "inline_fast":
+    return "inline_fast"
+  if value == "inline_rich":
+    return "inline_rich"
+  if value == "software_fast":
+    return "software_fast"
+  if value == "software_rich":
+    return "software_rich"
+  return "wavefront"
 
 # Canonical frame stage order reported by `RenderProfile.passes`.
 STAGES: Final[tuple[str, ...]] = (
@@ -183,9 +216,9 @@ class PassTiming:
     """Reconstructs a `PassTiming` from a serialised dictionary."""
     return cls(
       name=str(data["name"]),
-      ms=float(data["ms"]),  # type: ignore[arg-type]
-      launches=int(data["launches"]),  # type: ignore[arg-type]
-      share=float(data.get("share", 0.0)),  # type: ignore[arg-type]
+      ms=_as_float(data["ms"]),
+      launches=_as_int(data["launches"]),
+      share=_as_float(data.get("share", 0.0)),
     )
 
 
@@ -219,8 +252,8 @@ class FeatureAttribution:
     mode: Literal["passes", "ablation"] = "ablation" if raw_mode == "ablation" else "passes"
     return cls(
       name=str(data["name"]),
-      ms=float(data["ms"]),  # type: ignore[arg-type]
-      share=float(data.get("share", 0.0)),  # type: ignore[arg-type]
+      ms=_as_float(data["ms"]),
+      share=_as_float(data.get("share", 0.0)),
       enabled=bool(data.get("enabled", True)),
       mode=mode,
       notes=str(data.get("notes", "")),
@@ -257,12 +290,11 @@ class VramBufferEntry:
   @classmethod
   def from_dict(cls, data: Mapping[str, object]) -> VramBufferEntry:
     """Reconstructs a `VramBufferEntry` from a serialised dictionary."""
-    raw_shape = data.get("shape", ())
     return cls(
       label=str(data["label"]),
       category=str(data["category"]),
-      nbytes=int(data["nbytes"]),  # type: ignore[arg-type]
-      shape=tuple(int(x) for x in raw_shape),  # type: ignore[union-attr]
+      nbytes=_as_int(data["nbytes"]),
+      shape=tuple(_as_int(x) for x in _as_seq(data.get("shape", ()))),
       dtype=str(data.get("dtype", "")),
     )
 
@@ -359,7 +391,7 @@ class MemoryBreakdown:
   def detailed_categories(self) -> dict[str, int]:
     """Fine-grained 10-category VRAM attribution mapping (`VRAM_CATEGORIES`) to byte counts."""
     if self.detailed_bytes is not None:
-      return {k: int(self.detailed_bytes.get(k, 0)) for k in VRAM_CATEGORIES}
+      return {k: self.detailed_bytes.get(k, 0) for k in VRAM_CATEGORIES}
     # Synthesise a consistent 10-category mapping when constructed with only the 6 coarse fields.
     return {
       "geometry": self.geometry_bvh_bytes,
@@ -405,22 +437,26 @@ class MemoryBreakdown:
   @classmethod
   def from_dict(cls, data: Mapping[str, object]) -> MemoryBreakdown:
     """Reconstructs a `MemoryBreakdown` from a serialised dictionary."""
-    cats = cast(Mapping[str, Any], data["categories_bytes"])
+    raw_cats = data["categories_bytes"]
+    cats: Mapping[str, object] = raw_cats if isinstance(raw_cats, Mapping) else {}
     raw_det = data.get("detailed_bytes")
-    detailed = {k: int(raw_det[k]) for k in VRAM_CATEGORIES if k in raw_det} if isinstance(raw_det, Mapping) else None
-    raw_top = data.get("top_buffers", ())
-    top = tuple(VramBufferEntry.from_dict(b) for b in raw_top)  # type: ignore[union-attr]
+    detailed = (
+      {k: _as_int(raw_det[k]) for k in VRAM_CATEGORIES if k in raw_det} if isinstance(raw_det, Mapping) else None
+    )
+    top = tuple(
+      VramBufferEntry.from_dict(b) for b in _as_seq(data.get("top_buffers", ())) if isinstance(b, Mapping)
+    )
     mp_used = data.get("mempool_used_bytes")
     mp_res = data.get("mempool_reserved_bytes")
     return cls(
-      geometry_bvh_bytes=int(cats["geometry_bvh"]),
-      textures_bytes=int(cats["textures"]),
-      gi_bakes_bytes=int(cats["gi_bakes"]),
-      outputs_bytes=int(cats["outputs"]),
-      per_world_tables_bytes=int(cats["per_world_tables"]),
-      scratch_other_bytes=int(cats["scratch_other"]),
-      mempool_used_bytes=None if mp_used is None else int(mp_used),  # type: ignore[arg-type]
-      mempool_reserved_bytes=None if mp_res is None else int(mp_res),  # type: ignore[arg-type]
+      geometry_bvh_bytes=_as_int(cats.get("geometry_bvh", 0)),
+      textures_bytes=_as_int(cats.get("textures", 0)),
+      gi_bakes_bytes=_as_int(cats.get("gi_bakes", 0)),
+      outputs_bytes=_as_int(cats.get("outputs", 0)),
+      per_world_tables_bytes=_as_int(cats.get("per_world_tables", 0)),
+      scratch_other_bytes=_as_int(cats.get("scratch_other", 0)),
+      mempool_used_bytes=None if mp_used is None else _as_int(mp_used),
+      mempool_reserved_bytes=None if mp_res is None else _as_int(mp_res),
       detailed_bytes=detailed,
       top_buffers=top,
     )
@@ -428,8 +464,106 @@ class MemoryBreakdown:
 
 @final
 @dataclasses.dataclass(frozen=True, slots=True)
+class PixelUtilization:
+  """Raw scene and per-pixel utilization telemetry from a diagnostic pass.
+
+  Attributes:
+    total_pixels: total evaluated pixels (`active_worlds * ncam * H * W`).
+    sky_pixels: background / miss pixels (`depth <= 0`, non-finite, or `seg < 0`).
+    opaque_pixels: hit pixels on opaque materials.
+    reflective_pixels: hit pixels with surface roughness `<= reflections.max_roughness`.
+    translucent_pixels: hit pixels on translucent or transmissive materials.
+    scene_has_translucent: whether the scene contains any translucent/transmissive material.
+    scene_has_reflective: whether the scene contains any reflective surface under current settings.
+    active_lights: active punctual/area light count (including headlight when active).
+    shadow_casters: active shadow-casting light count.
+  """
+
+  total_pixels: int
+  sky_pixels: int
+  opaque_pixels: int
+  reflective_pixels: int
+  translucent_pixels: int
+  scene_has_translucent: bool
+  scene_has_reflective: bool
+  active_lights: int
+  shadow_casters: int
+
+  @property
+  def sky_pct(self) -> float:
+    """Percentage of evaluated pixels that missed geometry (`[0.0, 100.0]`)."""
+    return (self.sky_pixels / self.total_pixels * 100.0) if self.total_pixels > 0 else 0.0
+
+  @property
+  def opaque_pct(self) -> float:
+    """Percentage of evaluated pixels hitting opaque geometry (`[0.0, 100.0]`)."""
+    return (self.opaque_pixels / self.total_pixels * 100.0) if self.total_pixels > 0 else 0.0
+
+  @property
+  def reflective_pct(self) -> float:
+    """Percentage of evaluated pixels hitting reflective surfaces (`[0.0, 100.0]`)."""
+    return (self.reflective_pixels / self.total_pixels * 100.0) if self.total_pixels > 0 else 0.0
+
+  @property
+  def translucent_pct(self) -> float:
+    """Percentage of evaluated pixels hitting translucent/transmissive geometry (`[0.0, 100.0]`)."""
+    return (self.translucent_pixels / self.total_pixels * 100.0) if self.total_pixels > 0 else 0.0
+
+  def to_dict(self) -> dict[str, object]:
+    """Serialises the pixel-utilization record into a JSON-compatible dictionary."""
+    return {
+      "total_pixels": self.total_pixels,
+      "sky_pixels": self.sky_pixels,
+      "sky_pct": self.sky_pct,
+      "opaque_pixels": self.opaque_pixels,
+      "opaque_pct": self.opaque_pct,
+      "reflective_pixels": self.reflective_pixels,
+      "reflective_pct": self.reflective_pct,
+      "translucent_pixels": self.translucent_pixels,
+      "translucent_pct": self.translucent_pct,
+      "scene_has_translucent": self.scene_has_translucent,
+      "scene_has_reflective": self.scene_has_reflective,
+      "active_lights": self.active_lights,
+      "shadow_casters": self.shadow_casters,
+    }
+
+  @classmethod
+  def from_dict(cls, data: Mapping[str, object]) -> PixelUtilization:
+    """Reconstructs a `PixelUtilization` from a serialised dictionary."""
+    return cls(
+      total_pixels=_as_int(data["total_pixels"]),
+      sky_pixels=_as_int(data["sky_pixels"]),
+      opaque_pixels=_as_int(data["opaque_pixels"]),
+      reflective_pixels=_as_int(data["reflective_pixels"]),
+      translucent_pixels=_as_int(data["translucent_pixels"]),
+      scene_has_translucent=bool(data["scene_has_translucent"]),
+      scene_has_reflective=bool(data["scene_has_reflective"]),
+      active_lights=_as_int(data["active_lights"]),
+      shadow_casters=_as_int(data["shadow_casters"]),
+    )
+
+  def summary(self) -> str:
+    """Compact two-line raw utilization block."""
+    return "\n".join(
+      [
+        f"Utilization ({self.total_pixels:,d} px): "
+        f"sky={self.sky_pct:.1f}% ({self.sky_pixels:,d}) | "
+        f"opaque={self.opaque_pct:.1f}% ({self.opaque_pixels:,d}) | "
+        f"refl={self.reflective_pct:.1f}% ({self.reflective_pixels:,d}) | "
+        f"translucent={self.translucent_pct:.1f}% ({self.translucent_pixels:,d})",
+        f"Scene caps: translucent={self.scene_has_translucent} | "
+        f"reflective={self.scene_has_reflective} | "
+        f"active_lights={self.active_lights} | "
+        f"shadow_casters={self.shadow_casters}",
+      ]
+    )
+
+
+@final
+@dataclasses.dataclass(frozen=True, slots=True)
 class RenderProfile:
-  """Complete performance, dispatch, attribution, VRAM, and PTX profile from `Renderer.profile()`.
+  """Complete performance, dispatch, utilization, attribution, VRAM, and PTX profile from
+  `Renderer.profile()`.
 
   Attributes:
     device: Warp device string (e.g. `"cuda:0"` or `"cpu"`).
@@ -443,13 +577,13 @@ class RenderProfile:
     passes: per-stage `PassTiming` entries in canonical `STAGES` order.
     memory: deduplicated, categorised device memory breakdown (`MemoryBreakdown`).
     dispatch: active execution tier and exact Wavefront fallback reasons (`DispatchExplanation`).
+    utilization: raw scene and pixel-utilization telemetry (`PixelUtilization`, when enabled).
     attribution: feature-level frame-time attribution entries (`passes` or `ablation`).
     attribution_mode: how `attribution` was produced (`"none"`, `"passes"`, or `"ablation"`).
     eager_wall_ms: wall-clock eager frame time in ms (host overhead reference).
     graph_ms: CUDA-graph replay time in ms when `graph=True` on CUDA (`None` on CPU).
     host_overhead_ms: `eager_wall_ms - graph_ms` in ms (`None` when `graph_ms` is `None`).
     ptx: OptiX PTX spill and `LaunchParams` budget audit when `ptx=True` (`None` otherwise).
-    recommendations: ranked actionable tuning suggestions synthesised from this profile.
   """
 
   device: str
@@ -463,13 +597,13 @@ class RenderProfile:
   passes: tuple[PassTiming, ...]
   memory: MemoryBreakdown
   dispatch: DispatchExplanation | None = None
+  utilization: PixelUtilization | None = None
   attribution: tuple[FeatureAttribution, ...] = ()
   attribution_mode: AttributionMode = "none"
   eager_wall_ms: float | None = None
   graph_ms: float | None = None
   host_overhead_ms: float | None = None
   ptx: PtxAudit | None = None
-  recommendations: tuple[Recommendation, ...] = ()
 
   @property
   def total_launches(self) -> int:
@@ -485,11 +619,6 @@ class RenderProfile:
   def images_per_sec(self) -> float:
     """Total images rendered per second (`fps * nworld * ncam`)."""
     return self.fps * self.nworld * self.ncam
-
-  @property
-  def hints(self) -> tuple[str, ...]:
-    """One-line formatted strings for every recommendation in `recommendations`."""
-    return tuple(r.one_liner() for r in self.recommendations)
 
   def pass_map(self) -> dict[str, PassTiming]:
     """Stage name -> `PassTiming` dictionary."""
@@ -538,12 +667,12 @@ class RenderProfile:
       "graph_ms": self.graph_ms,
       "host_overhead_ms": self.host_overhead_ms,
       "dispatch": None if self.dispatch is None else self.dispatch.to_dict(),
+      "utilization": None if self.utilization is None else self.utilization.to_dict(),
       "passes": [p.to_dict() for p in self.passes],
       "attribution_mode": self.attribution_mode,
       "attribution": [a.to_dict() for a in self.attribution],
       "memory": self.memory.to_dict(),
       "ptx": None if self.ptx is None else self.ptx.to_dict(),
-      "recommendations": [r.to_dict() for r in self.recommendations],
     }
 
   def to_json(self, path: str | Path | None = None, *, indent: int = 2) -> str:
@@ -558,49 +687,53 @@ class RenderProfile:
   @classmethod
   def from_dict(cls, data: Mapping[str, object]) -> RenderProfile:
     """Reconstructs a `RenderProfile` from a dictionary produced by `to_dict()`."""
-    res = cast(list[int], data["resolution"])
+    res_seq = _as_seq(data["resolution"])
+    resolution = (_as_int(res_seq[0]), _as_int(res_seq[1])) if len(res_seq) >= 2 else (0, 0)
     raw_disp = data.get("dispatch")
     dispatch: DispatchExplanation | None = None
     if isinstance(raw_disp, Mapping):
-      tier_val = str(raw_disp["tier"])
       dispatch = DispatchExplanation(
         backend=str(raw_disp["backend"]),
-        tier=tier_val,  # type: ignore[arg-type]
-        fallback_reasons=tuple(str(x) for x in raw_disp.get("fallback_reasons", ())),  # type: ignore[union-attr]
-        rich_reasons=tuple(str(x) for x in raw_disp.get("rich_reasons", ())),  # type: ignore[union-attr]
+        tier=_parse_tier(str(raw_disp["tier"])),
+        fallback_reasons=tuple(str(x) for x in _as_seq(raw_disp.get("fallback_reasons", ()))),
+        rich_reasons=tuple(str(x) for x in _as_seq(raw_disp.get("rich_reasons", ()))),
       )
-    raw_passes = data.get("passes", ())
-    passes = tuple(PassTiming.from_dict(p) for p in raw_passes)  # type: ignore[union-attr]
-    raw_attr = data.get("attribution", ())
-    attribution = tuple(FeatureAttribution.from_dict(a) for a in raw_attr)  # type: ignore[union-attr]
+    raw_util = data.get("utilization")
+    utilization = PixelUtilization.from_dict(raw_util) if isinstance(raw_util, Mapping) else None
+    passes = tuple(PassTiming.from_dict(p) for p in _as_seq(data.get("passes", ())) if isinstance(p, Mapping))
+    attribution = tuple(
+      FeatureAttribution.from_dict(a) for a in _as_seq(data.get("attribution", ())) if isinstance(a, Mapping)
+    )
     raw_mode = str(data.get("attribution_mode", "none"))
-    attr_mode: AttributionMode = raw_mode if raw_mode in ("none", "passes", "ablation") else "none"  # type: ignore[assignment]
+    attr_mode: AttributionMode = (
+      "ablation" if raw_mode == "ablation" else ("passes" if raw_mode == "passes" else "none")
+    )
     raw_ptx = data.get("ptx")
     ptx = PtxAudit.from_dict(raw_ptx) if isinstance(raw_ptx, Mapping) else None
-    raw_recs = data.get("recommendations", ())
-    recs = tuple(Recommendation.from_dict(r) for r in raw_recs)  # type: ignore[union-attr]
+    raw_mem = data["memory"]
+    memory = MemoryBreakdown.from_dict(raw_mem if isinstance(raw_mem, Mapping) else {})
     ew = data.get("eager_wall_ms")
     gm = data.get("graph_ms")
     ho = data.get("host_overhead_ms")
     return cls(
       device=str(data["device"]),
       backend=str(data["backend"]),
-      nworld=int(data["nworld"]),  # type: ignore[arg-type]
-      ncam=int(data["ncam"]),  # type: ignore[arg-type]
-      resolution=(int(res[0]), int(res[1])),
-      warmup=int(data["warmup"]),  # type: ignore[arg-type]
-      repeats=int(data["repeats"]),  # type: ignore[arg-type]
-      total_ms=float(data["total_ms"]),  # type: ignore[arg-type]
+      nworld=_as_int(data["nworld"]),
+      ncam=_as_int(data["ncam"]),
+      resolution=resolution,
+      warmup=_as_int(data["warmup"]),
+      repeats=_as_int(data["repeats"]),
+      total_ms=_as_float(data["total_ms"]),
       passes=passes,
-      memory=MemoryBreakdown.from_dict(cast(Mapping[str, object], data["memory"])),
+      memory=memory,
       dispatch=dispatch,
+      utilization=utilization,
       attribution=attribution,
       attribution_mode=attr_mode,
-      eager_wall_ms=None if ew is None else float(ew),  # type: ignore[arg-type]
-      graph_ms=None if gm is None else float(gm),  # type: ignore[arg-type]
-      host_overhead_ms=None if ho is None else float(ho),  # type: ignore[arg-type]
+      eager_wall_ms=None if ew is None else _as_float(ew),
+      graph_ms=None if gm is None else _as_float(gm),
+      host_overhead_ms=None if ho is None else _as_float(ho),
       ptx=ptx,
-      recommendations=recs,
     )
 
   @classmethod
@@ -694,7 +827,7 @@ class RenderProfile:
 
   def summary(self) -> str:
     """Formats aligned ASCII tables with horizontal `%` bars for stages, attribution, VRAM,
-    dispatch tier, PTX spill audit, and ranked recommendations."""
+    dispatch tier, pixel utilization, and PTX spill audit."""
     w, h = self.resolution
     tier_tag = self.dispatch.tier if self.dispatch is not None else self.backend
     lines = [
@@ -703,6 +836,8 @@ class RenderProfile:
     ]
     if self.dispatch is not None:
       lines.append(f"Dispatch: {self.dispatch.summary()}")
+    if self.utilization is not None:
+      lines.append(self.utilization.summary())
     if self.graph_ms is not None and self.host_overhead_ms is not None:
       eager_ref = self.eager_wall_ms if self.eager_wall_ms is not None else self.total_ms
       ovhd_pct = (self.host_overhead_ms / eager_ref * 100.0) if eager_ref > 0.0 else 0.0
@@ -781,13 +916,6 @@ class RenderProfile:
       lines.append("")
       lines.append(self.ptx.summary())
 
-    # 5. Actionable Recommendations
-    if self.recommendations:
-      lines.append("")
-      lines.append("Recommendations:")
-      for r in self.recommendations:
-        lines.append(f"  - {r.one_liner()}")
-
     return "\n".join(lines)
 
   def __str__(self) -> str:
@@ -800,6 +928,7 @@ class RenderProfile:
 _COUNTER_LOCK = threading.Lock()
 _COUNTER_REFCOUNT = 0
 _COUNTER_SAVED: list[tuple[object, str, object]] = []
+_ACTIVE_COUNTERS: tuple[_LaunchCounter, ...] = ()
 _COUNTER_LOCAL = threading.local()
 
 
@@ -824,8 +953,16 @@ def _install_wrapper(target: object, attr: str, *, skip_recorded: bool = False) 
   @functools.wraps(fn)
   def wrapped(*args: object, **kwargs: object) -> object:
     if not (skip_recorded and kwargs.get("record_cmd", False)):
-      for counter in _thread_counters():
-        counter.count += 1
+      counters = _thread_counters()
+      if counters:
+        for counter in counters:
+          counter.count += 1
+      elif platform_device._BAND.inside:  # noqa: SLF001
+        active = _ACTIVE_COUNTERS
+        if active:
+          with _COUNTER_LOCK:
+            for counter in active:
+              counter.count += 1
     return fn(*args, **kwargs)
 
   _COUNTER_SAVED.append((target, attr, orig))
@@ -839,7 +976,7 @@ class _LaunchCounter:
     self.count = 0
 
   def __enter__(self) -> _LaunchCounter:
-    global _COUNTER_REFCOUNT
+    global _COUNTER_REFCOUNT, _ACTIVE_COUNTERS
     with _COUNTER_LOCK:
       _install_wrapper(wp, "launch", skip_recorded=True)
       _install_wrapper(wp, "launch_tiled", skip_recorded=True)
@@ -849,19 +986,21 @@ class _LaunchCounter:
         for cls_name in ("OptixThinPipeline", "OptixThinFastPipeline", "OptixThinFastRichPipeline"):
           pipeline_cls = getattr(optix_mod, cls_name, None)
           if isinstance(pipeline_cls, type):
-            _install_wrapper(pipeline_cls, "trace")
+            _install_wrapper(pipeline_cls, "_trace_slot")
+      _ACTIVE_COUNTERS = (*_ACTIVE_COUNTERS, self)
       _COUNTER_REFCOUNT += 1
     _thread_counters().append(self)
     return self
 
   def __exit__(self, *_: object) -> None:
-    global _COUNTER_REFCOUNT
+    global _COUNTER_REFCOUNT, _ACTIVE_COUNTERS
     stack = _thread_counters()
     for i in range(len(stack) - 1, -1, -1):
       if stack[i] is self:
         del stack[i]
         break
     with _COUNTER_LOCK:
+      _ACTIVE_COUNTERS = tuple(c for c in _ACTIVE_COUNTERS if c is not self)
       _COUNTER_REFCOUNT -= 1
       if _COUNTER_REFCOUNT == 0:
         for target, attr, orig in reversed(_COUNTER_SAVED):
@@ -1150,7 +1289,7 @@ def _collect_bytes(  # noqa: C901 (walks containers, Warp arrays, and textures w
   return total
 
 
-def _backend_subcomponents(renderer: Renderer[Any]) -> tuple[object | None, object | None, object | None]:
+def _backend_subcomponents[S](renderer: Renderer[S]) -> tuple[object | None, object | None, object | None]:
   """Returns `(optix_scene, wavefront, tracer)` from `renderer._backend` without importing OptiX."""
   backend = renderer._backend  # noqa: SLF001
   optix_r = getattr(backend, "optix", None)
@@ -1540,6 +1679,147 @@ def _apply_full_settings[S](renderer: Renderer[S], target: RenderSettings) -> No
   renderer.update_settings(**{f.name: getattr(target, f.name) for f in dataclasses.fields(target)})
 
 
+def _scene_feature_presence[S](renderer: Renderer[S]) -> tuple[bool, bool, int, int]:
+  """Returns `(scene_has_translucent, scene_has_reflective, active_lights, shadow_casters)`."""
+  ctx = renderer.context()
+  eff = ctx.effective
+  sc = ctx.scene.capabilities
+  static_caps = _cached_static_scene_caps(ctx)
+  caps = _derive_scene_caps(ctx, static_caps)
+  tx = ctx.scene.instance_shadow_transmit
+  has_tx = tx.size > 0 and bool(np.any(tx > 0.0))
+  per_world_alpha = "instance.color" in ctx.per_world_fields or "material.base_color" in ctx.per_world_fields
+  scene_has_translucent = sc.has_alpha or sc.transmissive or sc.alpha_map or has_tx or per_world_alpha
+  max_r = renderer.settings.reflections.max_roughness
+  scene_has_reflective = (
+    caps.has_reflective
+    or eff.orm_map
+    or sc.has_mirror
+    or sc.clearcoat
+    or static_caps.has_mirror
+    or static_caps.min_roughness < max_r
+    or (0.5 < max_r and static_caps.has_default_mat)
+  )
+  active_lights = ctx.scene.nlight + (1 if eff.headlight else 0)
+  shadow_casters = caps.n_casters if renderer.settings.shadows.enabled else 0
+  return scene_has_translucent, scene_has_reflective, active_lights, shadow_casters
+
+
+def _measure_utilization[S](
+  renderer: Renderer[S],
+  sim: S | None,
+  seed: wp.array[wp.int32, [1]],
+  active: wp.array[wp.int32, [int]] | None,
+) -> PixelUtilization:
+  """Collects raw scene and per-pixel utilization counts without mutating caller outputs."""
+  scene_has_translucent, scene_has_reflective, active_lights, shadow_casters = _scene_feature_presence(renderer)
+  orig_settings = renderer.settings
+  orig_bound = dict(renderer._buffers.bound)  # noqa: SLF001
+  orig_renders = renderer._renders  # noqa: SLF001
+
+  reuse_outputs = (
+    orig_settings.outputs.depth is not None
+    and orig_settings.outputs.roughness is not None
+    and orig_settings.outputs.seg is not None
+    and renderer.outputs.depth is not None
+    and renderer.outputs.roughness is not None
+    and renderer.outputs.seg is not None
+  )
+
+  try:
+    if not reuse_outputs:
+      probe_cfg = RenderSettings(
+        outputs=Outputs(
+          depth=DepthOutput(miss="zero"),
+          roughness=FloatOutput(),
+          seg=IdOutput(),
+        ),
+        aa=AntiAliasing(spp=1, mode="none", tsr="off", scale=1.0),
+        shadows=Shadows(enabled=False, filter="off", samples=1, area_rays=0),
+        lighting=dataclasses.replace(orig_settings.lighting, contact_ao=0.0, rtao=False),
+        environment=orig_settings.environment,
+        reflections=Reflections(enabled=False),
+        transparency=Transparency(enabled=False),
+        gi=GI(enabled=False),
+        openpbr=orig_settings.openpbr,
+        surfaces=orig_settings.surfaces,
+        post=dataclasses.replace(
+          orig_settings.post,
+          bloom_strength=0.0,
+          denoiser="off",
+          sss_strength=0.0,
+          dof_aperture=0.0,
+        ),
+        atmosphere=orig_settings.atmosphere,
+        exposure=dataclasses.replace(orig_settings.exposure, mode="manual"),
+        grading=dataclasses.replace(orig_settings.grading, enabled=False, lut=None),
+        sensor=Sensor(),
+        performance=orig_settings.performance,
+      )
+      _apply_full_settings(renderer, probe_cfg)
+      renderer.eager_frame(sim, seed, polled=False)
+
+    out_depth = renderer.outputs.depth
+    out_rough = renderer.outputs.roughness
+    out_seg = renderer.outputs.seg
+    if out_depth is None or out_rough is None or out_seg is None:
+      return PixelUtilization(
+        total_pixels=0,
+        sky_pixels=0,
+        opaque_pixels=0,
+        reflective_pixels=0,
+        translucent_pixels=0,
+        scene_has_translucent=scene_has_translucent,
+        scene_has_reflective=scene_has_reflective,
+        active_lights=active_lights,
+        shadow_casters=shadow_casters,
+      )
+
+    depth_np = np.asarray(host_copy(out_depth), dtype=np.float32)
+    rough_np = np.asarray(host_copy(out_rough), dtype=np.float32)
+    seg_np = np.asarray(host_copy(out_seg), dtype=np.int32)
+    if active is not None:
+      ids = np.asarray(host_copy(active), dtype=np.int64).reshape(-1)
+      valid_ids = ids[(ids >= 0) & (ids < depth_np.shape[0])]
+      depth_np = depth_np[valid_ids]
+      rough_np = rough_np[valid_ids]
+      seg_np = seg_np[valid_ids]
+
+    total_pixels = depth_np.size
+    hit = np.isfinite(depth_np) & (depth_np > 0.0) & (seg_np >= 0)
+    sky_pixels = total_pixels - int(hit.sum().item())
+
+    tx = renderer.scene.instance_shadow_transmit
+    inst_translucent = np.any(tx > 0.0, axis=-1) if tx.size > 0 else np.zeros((0,), dtype=bool)
+    is_translucent = np.zeros_like(hit)
+    if inst_translucent.size > 0:
+      valid_seg = hit & (seg_np >= 0) & (seg_np < inst_translucent.size)
+      is_translucent[valid_seg] = inst_translucent[seg_np[valid_seg]]
+
+    translucent_pixels = int(is_translucent.sum().item())
+    opaque_pixels = int((hit & ~is_translucent).sum().item())
+    max_r = float(orig_settings.reflections.max_roughness)
+    reflective_pixels = int((hit & np.isfinite(rough_np) & (rough_np < max_r)).sum().item())
+  finally:
+    if not reuse_outputs:
+      _apply_full_settings(renderer, orig_settings)
+      if orig_bound:
+        renderer.bind_outputs(**orig_bound)
+      renderer._renders = orig_renders  # noqa: SLF001
+
+  return PixelUtilization(
+    total_pixels=total_pixels,
+    sky_pixels=sky_pixels,
+    opaque_pixels=opaque_pixels,
+    reflective_pixels=reflective_pixels,
+    translucent_pixels=translucent_pixels,
+    scene_has_translucent=scene_has_translucent,
+    scene_has_reflective=scene_has_reflective,
+    active_lights=active_lights,
+    shadow_casters=shadow_casters,
+  )
+
+
 def _run_ablation_attribution[S](  # noqa: C901, PLR0915 (controlled multi-step feature ladder)
   renderer: Renderer[S],
   sim: S | None,
@@ -1552,14 +1832,27 @@ def _run_ablation_attribution[S](  # noqa: C901, PLR0915 (controlled multi-step 
 ) -> tuple[FeatureAttribution, ...]:
   """Runs a controlled incremental ablation ladder isolating each active feature's marginal ms.
 
-  Guaranteed to restore the caller's exact `settings`, `outputs`, bound external output arrays,
-  and render counter inside `try / finally`.
+  Skips features absent from the scene (e.g. 0 translucent materials, 0 reflective materials,
+  0 shadow casters) so ablation deltas contain zero absent-feature timing noise. Guaranteed to
+  restore the caller's exact `settings`, `outputs`, bound external output arrays, and render
+  counter inside `try / finally`.
   """
   orig_settings = renderer.settings
   orig_bound = dict(renderer._buffers.bound)  # noqa: SLF001
   orig_renders = renderer._renders  # noqa: SLF001
   ab_warmup = max(warmup, 1) if renderer.device.is_cuda else warmup
   ab_repeats = max(repeats, 1)
+
+  scene_has_translucent, scene_has_reflective, _, shadow_casters = _scene_feature_presence(renderer)
+  has_area_lights = renderer.scene.capabilities.has_area_lights
+  has_shadows = orig_settings.shadows.enabled and shadow_casters > 0
+  has_soft_penumbra = has_shadows and (
+    orig_settings.shadows.filter == "penumbra"
+    or orig_settings.shadows.samples > 1
+    or (orig_settings.shadows.area_rays > 0 and has_area_lights)
+  )
+  has_refl = orig_settings.reflections.enabled and scene_has_reflective
+  has_glass = orig_settings.transparency.enabled and scene_has_translucent
 
   tlas_ms = next((p.ms for p in baseline_passes if p.name == "accel_update"), 0.0)
   denom = baseline_ms if baseline_ms > 0.0 else 1.0
@@ -1574,15 +1867,17 @@ def _run_ablation_attribution[S](  # noqa: C901, PLR0915 (controlled multi-step 
     )
   ]
 
-  # Minimal valid base configuration with every optional feature turned off.
+  # Minimal valid base configuration with every active optional feature turned off.
+  # Features absent from the scene retain their original settings so they neither execute as
+  # separate noisy steps nor trigger a spurious `post_other` fallback step.
   base_minimal = RenderSettings(
     outputs=Outputs.of("depth"),
     aa=AntiAliasing(spp=1, mode="none", tsr="off", scale=1.0),
-    shadows=Shadows(enabled=False, filter="off", samples=1, area_rays=0),
+    shadows=Shadows(enabled=False, filter="off", samples=1, area_rays=0) if has_shadows else orig_settings.shadows,
     lighting=dataclasses.replace(orig_settings.lighting, contact_ao=0.0, rtao=False),
     environment=orig_settings.environment,
-    reflections=Reflections(enabled=False),
-    transparency=Transparency(enabled=False),
+    reflections=Reflections(enabled=False) if has_refl else orig_settings.reflections,
+    transparency=Transparency(enabled=False) if has_glass else orig_settings.transparency,
     gi=GI(enabled=False),
     openpbr=orig_settings.openpbr,
     surfaces=orig_settings.surfaces,
@@ -1600,7 +1895,7 @@ def _run_ablation_attribution[S](  # noqa: C901, PLR0915 (controlled multi-step 
     performance=orig_settings.performance,
   )
 
-  # Build ordered ablation ladder (only activating features that are enabled in `orig_settings`).
+  # Build ordered ablation ladder (only features enabled in settings AND present in the scene).
   steps: list[tuple[str, RenderSettings, str]] = [
     ("geometry_traversal", base_minimal, "depth-only primary traversal"),
   ]
@@ -1611,8 +1906,8 @@ def _run_ablation_attribution[S](  # noqa: C901, PLR0915 (controlled multi-step 
     cur = dataclasses.replace(cur, outputs=Outputs.of("rgb"))
     steps.append(("materials_and_direct", cur, "unshadowed shading + direct lights"))
 
-    # Step 2: Hard Shadows (1-ray, filter="none").
-    if orig_settings.shadows.enabled:
+    # Step 2: Hard Shadows (1-ray, filter="off").
+    if has_shadows:
       hard_sh = dataclasses.replace(
         orig_settings.shadows,
         enabled=True,
@@ -1624,11 +1919,7 @@ def _run_ablation_attribution[S](  # noqa: C901, PLR0915 (controlled multi-step 
       steps.append(("hard_shadows", cur, f"1-ray hard shadows (max_casters={hard_sh.max_casters})"))
 
       # Step 3: Soft Penumbra / multi-sample / area shadows.
-      if (
-        orig_settings.shadows.filter != "off"
-        or orig_settings.shadows.samples > 1
-        or orig_settings.shadows.area_rays > 0
-      ):
+      if has_soft_penumbra:
         cur = dataclasses.replace(cur, shadows=orig_settings.shadows)
         steps.append(
           (
@@ -1637,19 +1928,21 @@ def _run_ablation_attribution[S](  # noqa: C901, PLR0915 (controlled multi-step 
             f"filter={orig_settings.shadows.filter}, samples={orig_settings.shadows.samples}",
           )
         )
+      else:
+        cur = dataclasses.replace(cur, shadows=orig_settings.shadows)
 
     # Step 4: Probe GI.
     if orig_settings.gi.enabled:
       cur = dataclasses.replace(cur, gi=orig_settings.gi)
       steps.append(("gi", cur, "SVOPP GI / probe irradiance"))
 
-    # Step 5: Reflections.
-    if orig_settings.reflections.enabled:
+    # Step 5: Reflections (only when scene has reflective surfaces).
+    if has_refl:
       cur = dataclasses.replace(cur, reflections=orig_settings.reflections)
       steps.append(("reflections", cur, f"mode={orig_settings.reflections.mode}"))
 
-    # Step 6: Glass / Transparency.
-    if orig_settings.transparency.enabled:
+    # Step 6: Glass / Transparency (only when scene has translucent/transmissive surfaces).
+    if has_glass:
       cur = dataclasses.replace(cur, transparency=orig_settings.transparency)
       steps.append(("glass_transmission", cur, f"max_layers={orig_settings.transparency.max_layers}"))
 
@@ -1793,6 +2086,7 @@ def profile_renderer[S](
   repeats: int = 1,
   attribute: bool = False,
   attribution: AttributionMode | None = None,
+  utilization: bool | None = None,
   ptx: bool = False,
   graph: bool = False,
 ) -> RenderProfile:
@@ -1808,6 +2102,9 @@ def profile_renderer[S](
     attribute: shorthand for `attribution="ablation"` (runs controlled incremental ablation ladder).
     attribution: `"passes"` (zero extra renders, default), `"ablation"` (marginal feature deltas),
       or `"none"`.
+    utilization: when True, collects raw scene & per-pixel utilization counts (`sky`, `opaque`,
+      `reflective`, `translucent`, scene caps, lights). Defaults to True when `attribute=True`,
+      False otherwise.
     ptx: when True, audits OptiX PTX `.local` stack spills, `vprintf`, `call.uni`, and
       `LaunchParams` struct sizes.
     graph: when True on CUDA, captures and times a CUDA Graph replay to measure host launch
@@ -1815,8 +2112,9 @@ def profile_renderer[S](
 
   Returns:
     `RenderProfile` with per-pass timings, launch counts, execution tier & fallback reasons,
-    deduplicated 10-category VRAM breakdown, feature attribution, optional PTX audit, ranked
-    recommendations, `.summary()`, `.to_dict()`, `.to_json()`, `.to_chrome_trace()`, and `.diff()`.
+    optional pixel utilization telemetry, deduplicated 10-category VRAM breakdown, feature
+    attribution, optional PTX audit, `.summary()`, `.to_dict()`, `.to_json()`,
+    `.to_chrome_trace()`, and `.diff()`.
   """
   renderer._check_open("profile")  # noqa: SLF001
   warmup = arguments.check_int("warmup", warmup, low=0)
@@ -1830,6 +2128,8 @@ def profile_renderer[S](
       raise ValueError("attribute=True conflicts with attribution='none'")
     attr_mode = attribution
 
+  measure_util = (attr_mode == "ablation") if utilization is None else utilization
+
   seed_array = renderer._seed_array(seed)  # noqa: SLF001
   renderer._check_sim(sim)  # noqa: SLF001
   renderer._use_active(active)  # noqa: SLF001
@@ -1839,6 +2139,9 @@ def profile_renderer[S](
     renderer._renders += 1  # noqa: SLF001
   if warmup > 0 and renderer.device.is_cuda:
     wp.synchronize_device(renderer.device)
+
+  # Ensure backend modules (e.g. `thin_optix`) are loaded before `_LaunchCounter` hooks them.
+  renderer._backend.prepare(renderer.context())  # noqa: SLF001
 
   t_wall0 = time.perf_counter()
   with _LaunchCounter() as counter:
@@ -1852,7 +2155,7 @@ def profile_renderer[S](
   # Execution tier & Wavefront fallback reasons (zero extra launches).
   dispatch = explain_dispatch(renderer.context(), backend=renderer.features.traversal)
 
-  # True deduplicated VRAM breakdown (before ablation mutates any temporary allocations).
+  # True deduplicated VRAM breakdown (before diagnostic / ablation passes mutate buffers).
   memory = measure_memory(renderer)
 
   # Optional CUDA graph timing & host dispatch overhead.
@@ -1862,6 +2165,9 @@ def profile_renderer[S](
     else None
   )
   host_overhead_ms = (eager_wall_ms - graph_ms) if graph_ms is not None else None
+
+  # Optional raw scene / pixel utilization counters (restores exact caller state).
+  util_report = _measure_utilization(renderer, sim, seed_array, active) if measure_util else None
 
   # Feature-level attribution.
   if attr_mode == "ablation":
@@ -1882,7 +2188,7 @@ def profile_renderer[S](
   # Optional PTX spill & LaunchParams audit.
   ptx_audit = profile_ptx(renderer) if ptx else None
 
-  base_profile = RenderProfile(
+  return RenderProfile(
     device=str(renderer.device),
     backend=renderer.features.traversal,
     nworld=renderer.nworld,
@@ -1894,6 +2200,7 @@ def profile_renderer[S](
     passes=passes,
     memory=memory,
     dispatch=dispatch,
+    utilization=util_report,
     attribution=feature_attr,
     attribution_mode=attr_mode,
     eager_wall_ms=eager_wall_ms,
@@ -1901,13 +2208,6 @@ def profile_renderer[S](
     host_overhead_ms=host_overhead_ms,
     ptx=ptx_audit,
   )
-  recs = advise_profile(
-    base_profile,
-    settings=renderer.settings,
-    features=renderer.features,
-    scene=renderer.scene,
-  )
-  return dataclasses.replace(base_profile, recommendations=recs)
 
 
 def _main(argv: list[str] | None = None) -> int:

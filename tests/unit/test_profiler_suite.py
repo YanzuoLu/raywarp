@@ -1,6 +1,7 @@
 """Unit tests for the built-in Raywarp profiler suite: interval VRAM deduplication, `@wp.struct`
-walking, dispatch/fallback explanation, feature ablation + state restoration, PTX spill parsing,
-bottleneck advisor, exports, profile diffs, fleet sweeps, scaling/cliff reports, and CLI."""
+walking, dispatch/fallback explanation, feature ablation + state restoration, PTX spill parsing &
+readable names, pixel utilization telemetry, exports, profile diffs, fleet sweeps, scaling/cliff
+reports, and CLI."""
 
 from __future__ import annotations
 
@@ -25,13 +26,13 @@ from raywarp.core.pipeline.profiler import (
   LaunchParamsEntry,
   MemoryBreakdown,
   PassTiming,
+  PixelUtilization,
   ProfileSuite,
   PtxAudit,
   PtxModuleReport,
   RenderProfile,
   ScalingPoint,
   WorkloadSpec,
-  advise_profile,
   analyze_ptx,
   analyze_scaling,
   compare_profiles,
@@ -39,6 +40,7 @@ from raywarp.core.pipeline.profiler import (
   profile_scaling,
   profile_sweep,
 )
+from raywarp.core.pipeline.profiler_analysis import _ptx_module_label
 from raywarp.core.trace.optix.dispatch import DispatchExplanation, explain_dispatch, explain_fallback
 
 
@@ -210,9 +212,10 @@ def test_explain_dispatch_and_fallback_across_major_gates(cpu_scene: rw.GpuScene
     assert d_optix.fallback_reasons == ()
     assert not d_optix.is_wavefront_fallback
 
-    d_sw = r.explain_dispatch()
+    d_sw = explain_dispatch(base_ctx, backend="software")
     assert d_sw.tier == "software_fast"
     assert d_sw.fallback_reasons == ()
+    assert not hasattr(r, "explain_dispatch")
 
     # Rich tier trigger (reflections).
     ctx_refl = dataclasses.replace(base_ctx, effective=dataclasses.replace(base_ctx.effective, glossy=1))
@@ -288,11 +291,20 @@ def test_profile_ablation_end_to_end_and_restores_caller_state(cpu_scene: rw.Gpu
     assert r.outputs.rgb is not None and r.outputs.depth is not None
     assert r.outputs.rgb.ptr == ext_rgb.ptr
 
-    # Ablation entries populated for active features.
+    # Ablation covers active features; absent features (0 translucent materials) are skipped.
     assert prof.attribution_mode == "ablation"
     attr_names = {a.name for a in prof.attribution}
     assert {"tlas_refit", "geometry_traversal", "materials_and_direct", "hard_shadows", "reflections"} <= attr_names
+    assert "glass_transmission" not in attr_names
     assert all(a.mode == "ablation" for a in prof.attribution)
+
+    # Pixel utilization automatically collected when `attribute=True`.
+    assert prof.utilization is not None
+    assert prof.utilization.total_pixels == 2 * 16 * 16
+    assert prof.utilization.scene_has_translucent is False
+    assert prof.utilization.scene_has_reflective is True
+    assert prof.utilization.active_lights == 3
+    assert prof.utilization.shadow_casters == 3
 
     # Graceful CPU handling of CUDA Graph & PTX audit.
     assert prof.graph_ms is None
@@ -304,6 +316,97 @@ def test_profile_ablation_end_to_end_and_restores_caller_state(cpu_scene: rw.Gpu
     # Normal render still succeeds cleanly into the bound buffer after profiling.
     out = r.render()
     assert out.rgb is not None and out.rgb.ptr == ext_rgb.ptr
+
+
+def test_multicore_cpu_launch_counter_and_utilization_telemetry() -> None:
+  """Multi-core CPU `launch_bands` launches are counted accurately in `primary_trace`, and
+  `PixelUtilization` reports exact sky/opaque/reflective/translucent counts without mutating
+  externally bound user outputs."""
+  b = rw.SceneBuilder()
+  m_matte = b.add_material(rw.Material(base_color=(0.7, 0.3, 0.2), specular_roughness=0.85))
+  m_refl = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=0.1, base_metalness=1.0))
+  m_glass = b.add_material(rw.Material(base_color=(0.8, 0.9, 1.0), specular_roughness=0.05, transmission_weight=1.0))
+  b.add_instance("box", material=m_matte, size=(0.45, 0.45, 0.45), xform=np.c_[np.eye(3), [-0.85, 0.0, 0.0]])
+  b.add_instance("box", material=m_refl, size=(0.45, 0.45, 0.45), xform=np.c_[np.eye(3), [0.0, 0.0, 0.0]])
+  b.add_instance("box", material=m_glass, size=(0.45, 0.45, 0.45), xform=np.c_[np.eye(3), [0.85, 0.0, 0.0]])
+  b.add_light(
+    rw.Light(
+      kind=rw.scene.LightKind.SPHERE,
+      treat_as_point=True,
+      intensity=10.0,
+      xform=np.c_[np.eye(3), [1.5, -1.5, 3.0]],
+    )
+  )
+  b.add_camera("cam", rw.scene.Camera(xform=np.c_[np.eye(3), [0.0, 0.0, 3.5]]))
+
+  with wp.ScopedDevice("cpu"):
+    mixed_gpu = rw.upload(b.build())
+  settings = rw.RenderSettings().replace(rw.FAST).replace(**{"performance.traversal": "software"})
+  # 64x64 = 4,096 pixels > _SW_FAST_CPU_BAND (1,024), exercising multi-core `launch_bands` threads.
+  with rw.Renderer(mixed_gpu, nworld=1, resolution=(64, 64), settings=settings) as r:
+    ext_rgb = wp.zeros((1, 1, 64, 64), dtype=wp.vec4ub, device=r.device)
+    r.bind_outputs(rgb=ext_rgb)
+
+    prof = r.profile(warmup=0, repeats=1, utilization=True)
+    assert prof.stage("primary_trace").launches > 0
+    assert prof.utilization is not None
+    u = prof.utilization
+    assert u.total_pixels == 64 * 64
+    assert u.sky_pixels > 0
+    assert u.opaque_pixels > 0
+    assert u.reflective_pixels > 0
+    assert u.translucent_pixels > 0
+    assert u.sky_pixels + u.opaque_pixels + u.translucent_pixels == u.total_pixels
+    assert u.scene_has_translucent is True
+    assert u.scene_has_reflective is True
+    assert u.active_lights == 1
+    assert u.shadow_casters == 1
+    assert "Utilization (4,096 px):" in prof.summary()
+    assert "Scene caps: translucent=True" in prof.summary()
+    assert r.outputs.rgb is not None and r.outputs.rgb.ptr == ext_rgb.ptr
+
+    # Default `r.profile()` without `attribute=True` or `utilization=True` skips utilization pass.
+    prof_fast = r.profile(warmup=0, repeats=1)
+    assert prof_fast.utilization is None
+    assert prof_fast.stage("primary_trace").launches > 0
+
+
+def test_ablation_skips_absent_reflections_and_glass() -> None:
+  """A matte-only, 0-translucent scene skips both `reflections` and `glass_transmission` ablation
+  steps even when those settings are enabled."""
+  b = rw.SceneBuilder()
+  matte = b.add_material(rw.Material(base_color=(0.6, 0.5, 0.4), specular_roughness=0.9))
+  b.add_instance("box", material=matte, size=(0.5, 0.5, 0.5), xform=np.c_[np.eye(3), [0.0, 0.0, 0.0]])
+  b.add_light(
+    rw.Light(
+      kind=rw.scene.LightKind.SPHERE,
+      treat_as_point=True,
+      intensity=10.0,
+      xform=np.c_[np.eye(3), [1.0, -1.0, 3.0]],
+    )
+  )
+  b.add_camera("cam", rw.scene.Camera(xform=np.c_[np.eye(3), [0.0, 0.0, 3.0]]))
+  with wp.ScopedDevice("cpu"):
+    matte_gpu = rw.upload(b.build())
+  settings = (
+    rw.RenderSettings()
+    .replace(
+      **{
+        "performance.traversal": "software",
+        "reflections.enabled": True,
+        "transparency.enabled": True,
+      }
+    )
+  )
+  with rw.Renderer(matte_gpu, nworld=1, resolution=(16, 16), settings=settings) as r:
+    prof = r.profile(warmup=0, repeats=1, attribute=True)
+    attr_names = {a.name for a in prof.attribution}
+    assert "reflections" not in attr_names
+    assert "glass_transmission" not in attr_names
+    assert "post_other" not in attr_names
+    assert prof.utilization is not None
+    assert prof.utilization.scene_has_translucent is False
+    assert prof.utilization.scene_has_reflective is False
 
 
 # --- 5. PTX static spill / vprintf / call.uni parser & LaunchParams audit ------------------------
@@ -360,6 +463,20 @@ def test_ptx_parser_detects_local_spills_vprintf_and_call_uni() -> None:
   assert rep_dirty.max_registers == 96
   assert not rep_dirty.is_clean
 
+  # Human-readable PTX module names parsed from entry points + short cache hash.
+  assert (
+    _ptx_module_label(".visible .entry __raygen__fast_refl_9dadef29()\n{ ret; }", "af5952fd079d2d31338012ac329b4db0")
+    == "thin_fast_refl (af5952fd)"
+  )
+  assert (
+    _ptx_module_label(".visible .entry __raygen__fast_pbr_notex_11223344()\n{ ret; }", "deadbeef0123456789abcdef")
+    == "thin_fast (deadbeef)"
+  )
+  assert (
+    _ptx_module_label(".visible .entry __raygen__custom_prog()\n{ ret; }", "1234567890abcdef")
+    == "custom_prog (12345678)"
+  )
+
   audit = profile_ptx(include_disk_cache=False)
   assert isinstance(audit, PtxAudit)
   assert len(audit.launch_params) == 3
@@ -367,7 +484,7 @@ def test_ptx_parser_detects_local_spills_vprintf_and_call_uni() -> None:
     assert 0 < lp.size_bytes <= LAUNCH_PARAMS_BUDGET_BYTES
 
 
-# --- 6. Actionable Bottleneck Advisor, Exports, Diff, Fleet Sweep & Scaling ----------------------
+# --- 6. Exports, Diff, Fleet Sweep & Scaling -----------------------------------------------------
 
 
 def _synthetic_profile(
@@ -424,7 +541,18 @@ def _synthetic_profile(
     modules=(PtxModuleReport("thin_fast", 50_000, ptx_local_bytes, ptx_local_bytes, 0, 0),),
   )
   disp = DispatchExplanation(backend="optix", tier=tier, fallback_reasons=fallback)  # type: ignore[arg-type]
-  prof = RenderProfile(
+  util = PixelUtilization(
+    total_pixels=1920 * 1080,
+    sky_pixels=500_000,
+    opaque_pixels=1_500_000,
+    reflective_pixels=250_000,
+    translucent_pixels=73_600,
+    scene_has_translucent=True,
+    scene_has_reflective=True,
+    active_lights=4,
+    shadow_casters=2,
+  )
+  return RenderProfile(
     device="cuda:0",
     backend="optix",
     nworld=1,
@@ -436,6 +564,7 @@ def _synthetic_profile(
     passes=passes,
     memory=mem,
     dispatch=disp,
+    utilization=util,
     attribution=attr,
     attribution_mode="ablation",
     eager_wall_ms=total_ms,
@@ -443,12 +572,11 @@ def _synthetic_profile(
     host_overhead_ms=host_ovhd_ms,
     ptx=ptx,
   )
-  return dataclasses.replace(prof, recommendations=advise_profile(prof))
 
 
-def test_advisor_exports_chrome_trace_and_json_roundtrip(tmp_path: Path) -> None:
-  """Advisor synthesises ranked hints across time, VRAM, dispatch, launch overhead, and PTX; JSON
-  and Chrome/Perfetto trace exports round-trip cleanly."""
+def test_exports_chrome_trace_and_json_roundtrip(tmp_path: Path) -> None:
+  """`RenderProfile` exposes structured raw telemetry (no canned prose recommendations) and
+  round-trips cleanly through JSON and Chrome/Perfetto trace exports."""
   prof = _synthetic_profile(
     total_ms=6.0,
     tier="wavefront",
@@ -459,21 +587,17 @@ def test_advisor_exports_chrome_trace_and_json_roundtrip(tmp_path: Path) -> None
     host_ovhd_ms=2.0,
     ptx_local_bytes=64,
   )
-  titles = [r.title for r in prof.recommendations]
-  assert any("Shadow caster budget" in t for t in titles)
-  assert any("Soft Penumbra" in t for t in titles)
-  assert any("Reflection/Glass queues" in t for t in titles)
-  assert any("Uncompressed textures" in t for t in titles)
-  assert any("host launch overhead" in t for t in titles)
-  assert any("PTX spill" in t for t in titles)
-  assert len(prof.hints) == len(prof.recommendations)
+  assert not hasattr(prof, "recommendations")
+  assert not hasattr(prof, "hints")
+  assert not hasattr(profiler, "advise_profile")
 
-  # Summary & str contain ASCII bars, VRAM categories, PTX audit, and recommendations.
+  # Summary contains ASCII bars, utilization block, VRAM categories, and PTX audit (no advisor).
   text = str(prof)
+  assert "Utilization (2,073,600 px):" in text
   assert "Feature Attribution (ablation):" in text
   assert "refl_glass_queues" in text
   assert "PTX & LaunchParams Audit" in text
-  assert "Recommendations:" in text
+  assert "Recommendations:" not in text
 
   # JSON round-trip.
   json_path = tmp_path / "prof.json"
@@ -482,8 +606,8 @@ def test_advisor_exports_chrome_trace_and_json_roundtrip(tmp_path: Path) -> None
   assert reloaded.total_ms == pytest.approx(prof.total_ms)
   assert reloaded.memory.detailed_categories() == prof.memory.detailed_categories()
   assert reloaded.dispatch == prof.dispatch
+  assert reloaded.utilization == prof.utilization
   assert reloaded.ptx == prof.ptx
-  assert len(reloaded.recommendations) == len(prof.recommendations)
 
   # Chrome Trace Event Format / Perfetto export.
   trace_path = tmp_path / "trace.json"
@@ -607,9 +731,37 @@ def test_cli_profile_parser_ptx_and_diff(tmp_path: Path, capsys: pytest.CaptureF
   """`raywarp profile` parses all flags, runs `--ptx` standalone, and diffs saved JSON files."""
   p = cli.parser()
   parsed = p.parse_args(
-    ["profile", "scene.rayw", "--settings", "fast", "--size", "64x32", "--worlds", "2", "--attribute", "--ptx", "--graph"]
+    [
+      "profile",
+      "scene.rayw",
+      "--settings",
+      "balanced",
+      "--size",
+      "64x32",
+      "--worlds",
+      "2",
+      "--attribute",
+      "--utilization",
+      "--ptx",
+      "--graph",
+    ]
   )
-  assert parsed.size == (64, 32) and parsed.worlds == 2 and parsed.attribute and parsed.ptx and parsed.graph
+  assert (
+    parsed.settings == "balanced"
+    and parsed.size == (64, 32)
+    and parsed.worlds == 2
+    and parsed.attribute
+    and parsed.utilization
+    and parsed.ptx
+    and parsed.graph
+  )
+
+  # `--help` preserves multiline usage examples via RawDescriptionHelpFormatter.
+  with pytest.raises(SystemExit) as help_exc:
+    p.parse_args(["profile", "--help"])
+  assert help_exc.value.code == 0
+  help_out = capsys.readouterr().out
+  assert "Usage examples:\n  raywarp profile SCENE" in help_out
 
   # Missing scene / --diff / --ptx fails loudly.
   with pytest.raises(SystemExit, match="provide a SCENE"):

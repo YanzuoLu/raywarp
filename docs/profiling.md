@@ -6,7 +6,7 @@ In short: Raywarp ships a zero-overhead built-in profiler (`Renderer.profile`) t
 
 ## Quick start
 
-Call `r.profile(...)` on any open `Renderer` to get a `RenderProfile` with aligned ASCII `%` tables, dispatch diagnosis, deduplicated VRAM breakdown, and ranked tuning advice:
+Call `r.profile(...)` on any open `Renderer` to get a `RenderProfile` with aligned ASCII `%` tables, dispatch tier diagnosis, scene/pixel utilization telemetry, and deduplicated VRAM breakdown:
 
 ```python
 import numpy as np
@@ -22,8 +22,7 @@ gpu_scene = rw.upload(b.build())
 r = rw.Renderer(gpu_scene, nworld=2, resolution=(16, 16), settings=rw.RenderSettings().replace(rw.FAST))
 report = r.profile(warmup=1, repeats=2, attribute=True, ptx=True)
 print(report.summary())
-for hint in report.hints:
-  print(hint)
+assert report.utilization is not None and report.utilization.total_pixels == 2 * 16 * 16
 ```
 
 Key flags on `Renderer.profile(...)`:
@@ -31,8 +30,9 @@ Key flags on `Renderer.profile(...)`:
 | flag | default | what it does |
 | --- | --- | --- |
 | `warmup`, `repeats` | `0`, `1` | unmeasured warmup frames followed by measured eager frames averaged via CUDA events (GPU) or `perf_counter` (CPU) |
-| `attribute=True` | `False` | shorthand for `attribution="ablation"`; isolates marginal `ms` and `%` cost of each active feature and restores exact caller settings/outputs in `try/finally` |
+| `attribute=True` | `False` | shorthand for `attribution="ablation"`; isolates marginal `ms` and `%` cost of each active feature present in the scene and restores exact caller settings/outputs in `try/finally` |
 | `attribution="passes"` | `"passes"` | zero extra re-renders; groups the 13 timed pipeline stages into high-level buckets (`"none"` disables attribution) |
+| `utilization=True` | `None` (`True` when `attribute=True`) | collects raw scene & per-pixel utilization counts (`sky`, `opaque`, `reflective`, `translucent`, scene caps, lights, shadow casters) without mutating caller outputs |
 | `ptx=True` | `False` | audits compiled/cached OptiX PTX modules for `.local` spills, `vprintf`, `call.uni`, and `LaunchParams` struct byte budgets (`<= 7,680 B`) |
 | `graph=True` | `False` | on CUDA, captures a temporary CUDA Graph to measure `graph_ms` and host dispatch overhead (`eager_wall_ms - graph_ms`); gracefully `None` on CPU |
 
@@ -40,10 +40,11 @@ Key flags on `Renderer.profile(...)`:
 
 ### 1. Execution tier & Wavefront fallback diagnosis
 
-Inspect which execution tier serves your configuration (`inline_fast`, `inline_rich`, `wavefront`, `software_fast`, or `software_rich`) and every active gate that triggered a Wavefront fallback — either via `report.dispatch` or zero-frame `r.explain_dispatch()`:
+Inspect which execution tier serves your configuration (`inline_fast`, `inline_rich`, `wavefront`, `software_fast`, or `software_rich`) and every active gate that triggered a Wavefront fallback via `report.dispatch`:
 
 ```python
-disp = r.explain_dispatch()
+disp = report.dispatch
+assert disp is not None
 print(disp.summary())
 assert disp.tier in ("inline_fast", "inline_rich", "wavefront", "software_fast", "software_rich")
 ```
@@ -58,9 +59,25 @@ Common silent fallback traps surfaced immediately in `disp.fallback_reasons`:
 | `ies_profiles` / `light_bvh` | photometric IES lights or many-light LightBVH | expected on many-light interiors; disable reflections or cap reflection lighting if bottlenecked |
 | `svgf` / `rtao` | SVGF denoiser or 1-spp RTAO | disable `post.denoiser="off"` and use TAA or Neural TSR (`aa.scale=0.5, aa.tsr="neural"`) for interactive speed |
 
-### 2. Feature-level frame-time attribution
+### 2. Scene & pixel utilization telemetry
 
-With `attribution="passes"` (default), Raywarp groups the 13 timed stages at zero extra cost. With `attribute=True` (`attribution="ablation"`), Raywarp runs a controlled incremental ladder on your live scene — starting from depth-only traversal and turning on only the features active in your `RenderSettings` — then restores your exact `settings`, `outputs`, and bound external buffers inside `try/finally`:
+Enable `utilization=True` (enabled automatically with `attribute=True`) to collect raw scene and per-pixel utilization counts (`PixelUtilization`) via a single unshadowed probe pass (zero overhead when off, zero mutation of caller outputs):
+
+| field | meaning |
+| --- | --- |
+| `total_pixels` | total evaluated pixels (`active_worlds * ncam * H * W`) |
+| `sky_pixels` / `sky_pct` | background miss pixels (`depth <= 0`, non-finite, or `seg < 0`) |
+| `opaque_pixels` / `opaque_pct` | hit pixels on opaque instances |
+| `reflective_pixels` / `reflective_pct` | hit pixels with surface roughness `<= reflections.max_roughness` |
+| `translucent_pixels` / `translucent_pct` | hit pixels on translucent or transmissive materials |
+| `scene_has_translucent`, `scene_has_reflective` | static/active scene feature presence flags |
+| `active_lights`, `shadow_casters` | active light count and active shadow-casting light count |
+
+This surfaces immediately when heavy features (reflections, glass transmission, shadows) are enabled on scenes with `0%` off-screen or `<1%` tiny-object pixel coverage, or when frames are mostly sky.
+
+### 3. Feature-level frame-time attribution
+
+With `attribution="passes"` (default), Raywarp groups the 13 timed stages at zero extra cost. With `attribute=True` (`attribution="ablation"`), Raywarp runs a controlled incremental ladder on your live scene — starting from depth-only traversal, activating only features enabled in `RenderSettings` AND present in the scene (skipping absent features like glass on 0-translucent scenes), and restoring your exact `settings`, `outputs`, and bound external buffers inside `try/finally`:
 
 - `tlas_refit` (acceleration-structure refit from `accel_update`)
 - `geometry_traversal` (depth-only primary ray traversal)
@@ -71,7 +88,7 @@ With `attribution="passes"` (default), Raywarp groups the 13 timed stages at zer
 - `reflections` & `glass_transmission`
 - `contact_ao`, `taa_and_display`, `tsr` (negative delta = net speedup), `bloom`, and `svgf`
 
-### 3. True deduplicated VRAM breakdown
+### 4. True deduplicated VRAM breakdown
 
 `measure_memory(renderer)` walks all device arrays, Warp `@wp.struct` fields (`Temporal`, `Proxies`, `VisBuffer`, ...), and textures using half-open address-interval merging (`[ptr, ptr + capacity)`). Warm-cached slice views sharing a single backing blob (such as relocated OptiX GAS buffers) are never double-counted.
 
@@ -90,7 +107,7 @@ Allocations are split into 10 categories plus the top-N individual buffers (`rep
 | `user_outputs` | outputs explicitly requested in `settings.outputs` |
 | `other` | per-world tables, camera rigs, active-world tables, validation |
 
-### 4. PTX stack spill & `LaunchParams` budget audit
+### 5. PTX stack spill & `LaunchParams` budget audit
 
 Check that all OptiX PTX modules remain at **`0 B .local` / `0 vprintf` / `0 call.uni`** and every `LaunchParams` struct stays within the `7,680 B` safety budget (below OptiX's `8,192 B` constant-memory cliff):
 
@@ -155,7 +172,7 @@ suite.to_json("fleet.json")
 suite.to_markdown("fleet.md")
 ```
 
-`ProfileSuite` ranks workloads by frame time and VRAM, lists every Wavefront fallback cliff across the fleet, and deduplicates top recommendations by severity and occurrence count.
+`ProfileSuite` ranks workloads by frame time and VRAM, aggregates cross-fleet stage/feature totals, and lists every Wavefront fallback cliff across the fleet.
 
 ## Scaling sweeps & cliff detection (`ScalingReport`)
 
@@ -180,8 +197,8 @@ r.close()
 Profile scenes, inspect PTX spill budgets, or diff two saved profile JSONs straight from the terminal:
 
 ```bash
-raywarp profile scene.rayw --settings default --size 1920x1080 --warmup 2 --repeats 5 --attribute --ptx --graph
-raywarp profile scene.rayw --settings fast --worlds 64 --size 512x512 --json before.json --chrome-trace trace.json
+raywarp profile scene.rayw --settings balanced --size 1920x1080 --warmup 2 --repeats 5 --attribute --ptx --graph
+raywarp profile scene.rayw --settings fast --worlds 64 --size 512x512 --utilization --json before.json --chrome-trace trace.json
 raywarp profile --diff before.json after.json --markdown
 raywarp profile --ptx
 ```
