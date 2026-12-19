@@ -108,9 +108,11 @@ def test_oracle_handles_hdr_sqrt_and_planar_rgb() -> None:
   lx = np.c_[np.eye(3, dtype=np.float32), np.array([0.0, -2.0, 2.5], dtype=np.float32)]
   b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=2500.0, radius=0.15, xform=lx))
   gpu = rw.upload(b.build(), "cpu")
+  from raywarp.settings.outputs import internal_sqrt_hdr
+
   settings = _fast_cpu_settings(
     rgb=rw.settings.ColorOutput(channels=3, planar=True, dtype="float16"),
-    hdr=rw.settings.FloatOutput(dtype="float16", sqrt=True),
+    hdr=internal_sqrt_hdr(),
     depth=rw.settings.DepthOutput(),
     seg=rw.settings.IdOutput(),
   )

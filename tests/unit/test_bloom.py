@@ -214,9 +214,11 @@ def test_bloom_exposed_hdr_non_mutating_all_kinds_and_active_worlds(scene) -> No
   # Raw outputs.hdr must NOT be mutated in-place by bloom.
   np.testing.assert_allclose(run.r.outputs.hdr.numpy(), ref_hdr, rtol=1e-5, atol=1e-6)
 
+  from raywarp.settings.outputs import internal_sqrt_hdr
+
   for half_hdr in (
     rw.settings.FloatOutput(dtype="float16"),
-    rw.settings.FloatOutput(dtype="float16", sqrt=True),
+    internal_sqrt_hdr(),
   ):
     run_h = scene(
       xml,

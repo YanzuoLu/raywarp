@@ -101,8 +101,9 @@ def test_horizon_fallback_point_above_tangent_plane(shape: int, want_y: float) -
 
 
 def test_optix_trace_flags_bits_are_disjoint() -> None:
-  """All `THIN_*`, `FAST_*`, and `RICH_*` trace_flags bit masks occupy disjoint bits within signed
-  int32 (`0..30`), except the explicit `RICH_CENTRED_FIRST == THIN_CENTRED_FIRST` alias."""
+  """All `trace_flags` bit masks occupy disjoint bits within signed int32 (`0..30`) per launch
+  pipeline (`Fast`: `THIN_*` + `FAST_*`; `Rich`: `THIN_*` without Wavefront-only
+  `THIN_DIRECT_SHADOW` + shared `FAST_*` + `RICH_*`)."""
   non_flags = {
     "FAST_MAX_REGISTERS",
     "RICH_MAX_REGISTERS",
@@ -111,31 +112,41 @@ def test_optix_trace_flags_bits_are_disjoint() -> None:
     "RICH_CAM_OPENCV",
     "RICH_CAM_FTHETA",
   }
-  flags: dict[str, int] = {}
-  for mod, prefix in (
-    (wf_common, "THIN_"),
-    (thin_fast_programs, "FAST_"),
-    (thin_fast_rich_programs, "RICH_"),
-  ):
+
+  def _collect(mod: object, prefix: str) -> dict[str, int]:
+    out: dict[str, int] = {}
     for name in dir(mod):
       if not name.startswith(prefix) or name in non_flags:
         continue
       val = getattr(mod, name)
       if isinstance(val, int) and val > 0 and (val & (val - 1)) == 0:
-        if name == "RICH_CENTRED_FIRST":
-          assert val == wf_common.THIN_CENTRED_FIRST
-          continue
-        flags[name] = val
+        out[name] = val
+    return out
 
-  seen: dict[int, str] = {}
-  for name, bit in flags.items():
-    assert bit <= (1 << 30), f"{name} exceeds signed int32 bit 30"
-    assert bit not in seen, f"trace_flags bit collision: {name} collides with {seen[bit]} (bit {bit.bit_length() - 1})"
-    seen[bit] = name
-  assert "RICH_SOFT_SHADOWS" in flags
-  assert "RICH_ROLLING_SHUTTER" in flags
-  assert "FAST_UNIFORM_MULTICAM" in flags
-  assert "FAST_FLEX" in flags
+  thin = _collect(wf_common, "THIN_")
+  fast = _collect(thin_fast_programs, "FAST_")
+  rich = _collect(thin_fast_rich_programs, "RICH_")
+  assert rich.pop("RICH_CENTRED_FIRST") == thin["THIN_CENTRED_FIRST"]
+
+  def _check_disjoint(label: str, group: dict[str, int]) -> None:
+    seen: dict[int, str] = {}
+    for name, bit in group.items():
+      assert bit <= (1 << 30), f"{label}: {name} exceeds signed int32 bit 30"
+      assert bit not in seen, (
+        f"{label} trace_flags bit collision: {name} collides with {seen[bit]} (bit {bit.bit_length() - 1})"
+      )
+      seen[bit] = name
+
+  _check_disjoint("Fast", {**thin, **fast})
+  rich_thin = {k: v for k, v in thin.items() if k != "THIN_DIRECT_SHADOW"}
+  rich_fast = {k: v for k, v in fast.items() if k != "FAST_ALPHA_BLEND"}
+  _check_disjoint("Rich", {**rich_thin, **rich_fast, **rich})
+
+  assert "RICH_SOFT_SHADOWS" in rich
+  assert "RICH_ROLLING_SHUTTER" in rich
+  assert "FAST_UNIFORM_MULTICAM" in fast
+  assert "FAST_FLEX" in fast
+  assert "FAST_ALPHA_BLEND" in fast
 
 
 def test_horizon_straddling_area_light_no_self_shadow_darkening() -> None:

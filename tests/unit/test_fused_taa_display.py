@@ -55,7 +55,9 @@ def test_balanced_uses_sqrt16_internal_hdr_and_single_fused_display_launch() -> 
   `HDR_SQRT16` internal HDR and fuses TAA + display into 1 kernel launch (no `taa_write_back`)."""
   s = rw.RenderSettings.balanced(gi=NO_GI, performance=rw.settings.Performance(traversal="software"))
   written = s.written_outputs()
-  assert written.hdr == rw.settings.FloatOutput(dtype="float16", sqrt=True)
+  from raywarp.settings.outputs import internal_sqrt_hdr
+
+  assert written.hdr == internal_sqrt_hdr()
 
   with wp.ScopedDevice("cpu"):
     gpu = rw.upload(_scene())
