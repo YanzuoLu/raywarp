@@ -21,11 +21,11 @@ import warp as wp
 
 from raywarp._base.types import ProjectionType
 from raywarp.core.kernels.abi import structs as kernel_structs
-from raywarp.core.kernels.abi.output_layout import OUT_ALPHA, OUT_HDR
+from raywarp.core.kernels.abi.output_layout import OUT_ALPHA, OUT_DEPTH, OUT_DEPTH_RADIAL, OUT_HDR
 from raywarp.core.kernels.abi.rays import no_hit
-from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays, u32s
+from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays, f16s, f32s, u32s
 from raywarp.core.kernels.abi.tables import exposure_at
-from raywarp.core.kernels.abi.toggles import out_on
+from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.display import coverage as display_coverage
 from raywarp.core.kernels.display import inline_exposure, store_hdr, write_display
 from raywarp.core.kernels.generic import concrete
@@ -60,8 +60,9 @@ def make_zero_optix_refl_queue() -> wp.Kernel:
 @functools.cache
 def make_resolve_glass_refl() -> wp.Kernel:
   """Compacted Pass 3 resolve kernel for reflective glass pixels: reads `(rad, covered)` from
-  `glass_accum` for ONLY the `count[1]` reflective pixels emitted by `__raygen__fast_glass`,
-  writes HDR/display, and self-zeroes each consumed `glass_accum` slot."""
+  `r_slot`-indexed chunked `glass_accum` sequentially (100% coalesced) for ONLY the `count[1]`
+  reflective pixels emitted by `__raygen__fast_glass`/`__raygen__fast_glass_opaque`, writes
+  HDR/display, and self-zeroes each consumed slot."""
   display_fn = make_display(graded=False)
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
@@ -69,10 +70,9 @@ def make_resolve_glass_refl() -> wp.Kernel:
     cams: Cameras,
     env: EnvironmentArrays,
     count: wp.array1d[int],
-    resolve_pix: wp.array1d[wp.vec3i],
+    resolve_pix: wp.array1d[wp.vec2ui],
     glass_accum: wp.array1d[wp.float32],
     res_cap: int,
-    nray: int,
     out: OutputArrays,
   ):
     n_res = wp.min(count[1], res_cap)
@@ -82,10 +82,10 @@ def make_resolve_glass_refl() -> wp.Kernel:
     ep = env.params
     ncam = cams.lens.shape[0]
     pid = resolve_pix[idx]
-    worldid = pid[0]
-    adr = pid[1]
-    camid = pid[2]
-    base = (worldid * nray + adr) * 4
+    worldid = int(pid[0] & wp.uint32(0x3FFFFF))
+    camid = int(pid[0] >> wp.uint32(22))
+    adr = int(pid[1])
+    base = idx * 4
     rad = wp.vec3(glass_accum[base + 0], glass_accum[base + 1], glass_accum[base + 2])
     cov = glass_accum[base + 3]
     glass_accum[base + 0] = 0.0
@@ -230,8 +230,12 @@ def make_finalize_spp_accum() -> wp.Kernel:
 
 @functools.cache
 def make_write_rich_motion() -> wp.Kernel:
-  """Tiny Warp motion/history kernel for `thin_fast_rich` TAA frames (reads primary
-  `(vis_inst, vis_t)` indexed by `worldid * nray + adr`)."""
+  """Tiny Warp motion/history kernel for `thin_fast_rich` TAA frames.
+
+  Supports both whole-world chunked `vis_inst` (`unit_offset >= 0`, indexed by
+  `local_unit * nray + adr`) and legacy unchunked `vis_inst` (`unit_offset < 0`, indexed by
+  `worldid * nray + adr`). When `vis_t` is empty (`vis_t.shape[0] == 0`), recovers exact
+  `hit.dist` directly from `out.depth` so `_rich_vis_t` (`-512 MiB` @ 512w) is never allocated."""
   motion_f = dataclasses.replace(WAVEFRONT_FEATURES, motion=True)
   wh_pinhole = temporal_state.make_write_history(motion_f, primary.PINHOLE)
   wh_dist = temporal_state.make_write_history(motion_f, primary.DISTORTION)
@@ -253,10 +257,12 @@ def make_write_rich_motion() -> wp.Kernel:
     single_w: int,
     single_h: int,
     cam_model: int,
+    unit_offset: int,
     out: OutputArrays,
     tmp: temporal_state.Temporal,
   ):
-    unit, rayid = wp.tid()
+    local_unit, rayid = wp.tid()
+    unit = local_unit + unit_offset if unit_offset >= 0 else local_unit
     worldid = camera.launch_world(cams, unit)
     if worldid < 0:
       return
@@ -273,9 +279,9 @@ def make_write_rich_motion() -> wp.Kernel:
         return
       pix = camera.pixel_at(cams, out, True, worldid, loc[0], loc[1], loc[2])
     adr = camera.buffer_index(pix)
-    slot = worldid * nray + adr
-    hit = no_hit(vis_t[slot])
-    hit.instance_id = vis_inst[slot]
+    buf_row = local_unit if unit_offset >= 0 else worldid
+    slot = buf_row * nray + adr
+    inst_id = vis_inst[slot]
     ray_pix = pix
     if rs_stride > 0 and rs_pos.shape[0] > 0:
       rslot = (worldid * rs_ncam + pix.camid) * rs_stride + pix.py
@@ -285,13 +291,25 @@ def make_write_rich_motion() -> wp.Kernel:
       ray_pix.jitter = tmp.jitter[worldid]
     if cam_model != 0:
       origin, direction, max_dist, depth_axis = dist_ray(cams, ray_pix, 1, 0, 0)
-      if hit.instance_id == -1 and max_dist <= 0.0:
-        direction = wp.vec3(0.0)
-      wh_dist(geo, out, tmp, ray_pix, worldid, adr, hit, origin, direction, depth_axis)
     else:
       origin, direction, max_dist, depth_axis = pinhole_ray(cams, ray_pix, 1, 0, 0)
-      if hit.instance_id == -1 and max_dist <= 0.0:
-        direction = wp.vec3(0.0)
+    if inst_id == -1 and max_dist <= 0.0:
+      direction = wp.vec3(0.0)
+    hit_dist = float(0.0)
+    if vis_t.shape[0] > 0:
+      hit_dist = vis_t[slot]
+    elif inst_id != -1 and out_on(out.bits, wp.static(OUT_DEPTH)):
+      if out_half(out.half, wp.static(OUT_DEPTH)):
+        d_raw = float(f16s(out, out.table.depth16, 1)[worldid, adr])
+      else:
+        d_raw = f32s(out, out.table.depth)[worldid, adr]
+      eye_d = d_raw if out_on(out.bits, wp.static(OUT_DEPTH_RADIAL)) else d_raw / wp.max(-depth_axis[2], 1.0e-6)
+      hit_dist = wp.max(eye_d - camera.near_ray_dist(depth_axis, ray_pix.lens.znear), 0.0)
+    hit = no_hit(hit_dist)
+    hit.instance_id = inst_id
+    if cam_model != 0:
+      wh_dist(geo, out, tmp, ray_pix, worldid, adr, hit, origin, direction, depth_axis)
+    else:
       wh_pinhole(geo, out, tmp, ray_pix, worldid, adr, hit, origin, direction, depth_axis)
 
   return write_rich_motion
@@ -329,6 +347,7 @@ def make_filter_soft_shadows() -> wp.Kernel:  # noqa: C901, PLR0915 (edge-only p
     height: int,
     nray: int,
     filter_samples: int,
+    unit_offset: int,
     out: OutputArrays,
   ):
     uc, ty, tx, lane = wp.tid()
@@ -336,20 +355,22 @@ def make_filter_soft_shadows() -> wp.Kernel:  # noqa: C901, PLR0915 (edge-only p
     y = ty * 4 + (lane >> 3)
     if x >= width or y >= height:
       return
-    unit = uc
+    local_unit = uc
     c = cam
     c_adr = cam_adr
     if cam < 0:
       ncam = -cam
-      unit = uc // ncam
-      c = uc - unit * ncam
+      local_unit = uc // ncam
+      c = uc - local_unit * ncam
       c_adr = cams.lens[c].adr
+    unit = local_unit + unit_offset if unit_offset >= 0 else local_unit
     worldid = camera.launch_world(cams, unit)
     if worldid < 0 or (cams.lens[c].wants & wp.static(kernel_structs.WANT_RGB)) == 0:
       return
     i = y * width + x
     adr = c_adr + i
-    w_base = worldid * nray + c_adr
+    buf_row = local_unit if unit_offset >= 0 else worldid
+    w_base = buf_row * nray + c_adr
     m0 = soft_meta[w_base + i]
     st0 = int((m0 >> wp.uint32(30)) & wp.uint32(3))
     if st0 == 0:
@@ -531,10 +552,17 @@ def launch_filter_soft_shadows(
   soft_meta: wp.array1d[wp.uint32],
   sf_samples: int,
   device: wp.Device,
+  *,
+  unit_offset: int = -1,
+  nunit: int | None = None,
 ) -> None:
-  """Launches `make_filter_soft_shadows()` across all rendered cameras on `device` (CUDA or CPU)."""
+  """Launches `make_filter_soft_shadows()` across all rendered cameras on `device` (CUDA or CPU).
+
+  `unit_offset >= 0` indexes chunked `(nunit, nray)` buffers by `local_unit`; `unit_offset < 0`
+  indexes legacy unchunked `(nworld, nray)` buffers by `worldid`."""
   ncam = cams.nrender
-  if ncam <= 0:
+  launch_units = ctx.nunit if nunit is None else nunit
+  if ncam <= 0 or launch_units <= 0:
     return
   k_filt = make_filter_soft_shadows()
   uniform_tiled = len(ctx.cameras.sizes) == ncam and len(set(ctx.cameras.sizes)) == 1
@@ -544,8 +572,8 @@ def launch_filter_soft_shadows(
     ty0 = (h0 + 3) // 4
     wp.launch(
       k_filt,
-      dim=(ctx.nunit * ncam, ty0, tx0, 32),
-      inputs=[cams, soft_buf, unsh_buf, soft_meta, -ncam, 0, w0, h0, ctx.nray, sf_samples],
+      dim=(launch_units * ncam, ty0, tx0, 32),
+      inputs=[cams, soft_buf, unsh_buf, soft_meta, -ncam, 0, w0, h0, ctx.nray, sf_samples, unit_offset],
       outputs=[out],
       device=device,
     )
@@ -555,8 +583,8 @@ def launch_filter_soft_shadows(
       tyc = (hc + 3) // 4
       wp.launch(
         k_filt,
-        dim=(ctx.nunit, tyc, txc, 32),
-        inputs=[cams, soft_buf, unsh_buf, soft_meta, ci, ctx.cameras.adr[ci], wc, hc, ctx.nray, sf_samples],
+        dim=(launch_units, tyc, txc, 32),
+        inputs=[cams, soft_buf, unsh_buf, soft_meta, ci, ctx.cameras.adr[ci], wc, hc, ctx.nray, sf_samples, unit_offset],
         outputs=[out],
         device=device,
       )

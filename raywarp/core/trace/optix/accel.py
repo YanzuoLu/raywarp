@@ -214,6 +214,15 @@ class OptixScene:
     self.shared_bounds_members = bool(shared_ids)
     self.shared_bounds_ids = device_ids(shared_ids, device)
     self.shared_bounds_cols = device_ids([int(slots[g]) for g in shared_ids], device)
+    self._init_translucent_aabb(
+      scene,
+      len(instance_type),
+      per_world_ids,
+      shared_ids,
+      cols,
+      slots,
+      translucent_shadows=translucent_shadows,
+    )
     total_world_members = len(self.worlds.tri_ids) + len(self.worlds.curve_ids) + len(self.worlds.prim_ids)
     self._can_fuse_world_setup = (
       not self.worlds.empty
@@ -222,6 +231,34 @@ class OptixScene:
       and total_world_members <= ops.FUSED_SETUP_MAX_WORLD_INSTANCES
       and self.nworld <= ops.FUSED_SETUP_MAX_WORLDS
     )
+
+  def _init_translucent_aabb(
+    self,
+    scene: GpuScene,
+    ninst: int,
+    per_world_ids: list[InstanceId],
+    shared_ids: list[InstanceId],
+    cols: Ids[int],
+    slots: Ids[int],
+    *,
+    translucent_shadows: bool,
+  ) -> None:
+    """Initializes merged translucent-caster AABB tables for the `AR-6` slab bypass."""
+    sh_free = shadow_free(scene) if ninst else np.zeros(0, bool)
+    clear_caster = self.clear[:ninst] & ~sh_free[:ninst] if ninst else np.zeros(0, bool)
+    tw_ids = [g for g in per_world_ids if clear_caster[g]]
+    ts_ids = [g for g in shared_ids if clear_caster[g]]
+    dev = self.device
+    self._trans_world_ids = device_ids(tw_ids, dev) if tw_ids else None
+    self._trans_world_cols = device_ids([int(cols[g]) for g in tw_ids], dev) if tw_ids else None
+    self._trans_shared_ids = device_ids(ts_ids, dev) if ts_ids else None
+    self._trans_shared_cols = device_ids([int(slots[g]) for g in ts_ids], dev) if ts_ids else None
+    self.translucent_aabb: wp.array1d[wp.vec3] | None = None
+    if translucent_shadows and self.optics is None and self.deformables is None:
+      ta_init = np.empty((self.nworld * 2 + 2, 3), dtype=np.float32)
+      ta_init[0::2] = ops.BIG
+      ta_init[1::2] = -ops.BIG
+      self.translucent_aabb = wp.array(ta_init, dtype=wp.vec3, device=dev)
 
   def _tables(
     self,
@@ -485,6 +522,32 @@ class OptixScene:
         block_dim=ops.BOUNDS_BLOCK,
         device=self.device,
       )
+    if (
+      self.translucent_aabb is not None
+      and self._trans_shared_ids is not None
+      and self._trans_shared_cols is not None
+    ):
+      m = self.tables.meshes
+      wp.launch(
+        ops.shared_translucent_bounds,
+        dim=1,
+        inputs=[
+          self.tables.instance_type,
+          f.instance_mesh,
+          m.lower,
+          m.upper,
+          m.frame_t,
+          self.tables.hfield_half,
+          f.instance_size,
+          shared_pos,
+          shared_rot,
+          self._trans_shared_ids,
+          self._trans_shared_cols,
+          self.nworld * 2,
+        ],
+        outputs=[self.translucent_aabb],
+        device=self.device,
+      )
 
   def write(self, f: Frame, *, visibility: bool, poses_unchanged: bool = False) -> None:
     """Writes the cell and both groups' build inputs from frame `f` (Warp kernels).
@@ -529,6 +592,34 @@ class OptixScene:
     if can_skip_worlds:
       self._worlds_needs_build = False
       return
+    if (
+      self.translucent_aabb is not None
+      and self._trans_world_ids is not None
+      and self._trans_world_cols is not None
+    ):
+      m_t = self.tables.meshes
+      wp.launch(
+        ops.world_translucent_bounds,
+        dim=self.nworld,
+        inputs=[
+          self.tables.instance_type,
+          f.instance_mesh,
+          m_t.lower,
+          m_t.upper,
+          m_t.frame_t,
+          self.tables.hfield_half,
+          f.instance_size,
+          f.instance_pos,
+          f.instance_rot,
+          f.instance_visible,
+          self.tables.visible_slot,
+          visibility,
+          self._trans_world_ids,
+          self._trans_world_cols,
+        ],
+        outputs=[self.translucent_aabb],
+        device=self.device,
+      )
     m, flex = self.tables.meshes, self.deformables
     if self._can_fuse_world_setup:
       t = self.tables

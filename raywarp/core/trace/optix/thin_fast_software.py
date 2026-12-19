@@ -775,7 +775,7 @@ class SoftwareInlineFastRenderer:
     wp.launch(
       self._k_write_motion,
       dim=(ctx.nunit, ctx.nray),
-      inputs=[wf_geo, cams, vis_inst, vis_t, rs_pos, rs_rot, 0, ncam, ctx.nray, sw0, sh0, cam_model],
+      inputs=[wf_geo, cams, vis_inst, vis_t, rs_pos, rs_rot, 0, ncam, ctx.nray, sw0, sh0, cam_model, -1],
       outputs=[out, ctx.history.struct],
       device=self.device,
     )
@@ -791,6 +791,7 @@ class SoftwareInlineFastRenderer:
     out: OutputArrays,
     *,
     has_reflective: bool | None = None,
+    has_soft_casters: bool = True,
     seed: wp.array1d[wp.int32] | None = None,
     wf_geo: WavefrontGeo | None = None,
   ) -> None:
@@ -805,6 +806,7 @@ class SoftwareInlineFastRenderer:
       ctx.settings.soft_shadow_filter()
       and ctx.effective.any_rgb
       and ctx.effective.shadows
+      and has_soft_casters
       and ctx.settings.aa.spp == 1
       and int(cams.nrender) > 0
     )

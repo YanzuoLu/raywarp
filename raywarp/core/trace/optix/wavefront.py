@@ -1308,7 +1308,17 @@ class WavefrontRenderer:
     out_bits = out.bits
     if self._sw_inline_fast is not None and can_use_sw_inline_fast(ctx, caps, out_bits):
       self._sw_inline_fast.render(
-        ctx, frame, mats, lit, cams, env, out, has_reflective=caps.has_reflective, seed=seed, wf_geo=geo
+        ctx,
+        frame,
+        mats,
+        lit,
+        cams,
+        env,
+        out,
+        has_reflective=caps.has_reflective,
+        has_soft_casters=caps.has_soft_casters,
+        seed=seed,
+        wf_geo=geo,
       )
       return
     eff = ctx.effective
@@ -1352,14 +1362,10 @@ class WavefrontRenderer:
       if tier == "rich":
         centred_first = spp > 1 and bool(out_bits & (_SHADING_AOV_BITS | OUT_FIRST | OUT_DEPTH | OUT_SEG))
         trace_flags = _wavefront_trace_flags(ctx, self.scene, centred=centred_first)
-        has_glass = eff.any_rgb and (
-          eff.transparency
-          or eff.transmissive
-          or eff.refraction
-          or eff.glass_shapes
-          or eff.translucent_shadows
-          or eff.tinted_shadows
+        has_primary_glass = eff.any_rgb and (
+          eff.transparency or eff.transmissive or eff.refraction or eff.glass_shapes
         )
+        has_glass = has_primary_glass or (eff.any_rgb and eff.shadows and (eff.translucent_shadows or eff.tinted_shadows))
         has_light_grid = eff.any_rgb and eff.culling and ctx.light_grid is not None
         has_light_cap = eff.any_rgb and eff.light_cap > 0 and (has_light_grid or ctx.scene.nlight > eff.light_cap)
         has_hit_light_cap = (
@@ -1369,7 +1375,13 @@ class WavefrontRenderer:
           and has_reflective
           and (has_light_grid or ctx.scene.nlight > eff.hit_light_cap)
         )
-        has_soft_filter = ctx.settings.soft_shadow_filter() and eff.any_rgb and eff.shadows and spp == 1
+        has_soft_filter = (
+          ctx.settings.soft_shadow_filter()
+          and eff.any_rgb
+          and eff.shadows
+          and caps.has_soft_casters
+          and spp == 1
+        )
         has_shadow_compact = (
           ctx.settings.shadow_temporal_compaction()
           and eff.any_rgb
@@ -1381,6 +1393,7 @@ class WavefrontRenderer:
           (not has_soft_filter)
           and eff.any_rgb
           and eff.shadows
+          and caps.has_soft_casters
           and (eff.shadow_samples > 1 or max_rays_per_caster > 1)
         )
         has_ray_rs = ctx.settings.sensor.ray_rolling_shutter and ctx.settings.sensor.rolling_shutter > 0.0
@@ -1398,6 +1411,8 @@ class WavefrontRenderer:
           spp=spp,
           reflections=eff.any_rgb and eff.glossy > 0 and has_reflective,
           glass=has_glass,
+          has_primary_glass=has_primary_glass,
+          has_reflective_translucent=caps.has_reflective_translucent,
           area_lights=eff.any_rgb and eff.area_lights,
           cam_model=_rich_cam_model_id(ctx),
           centred_first=centred_first,
@@ -1449,6 +1464,7 @@ class WavefrontRenderer:
       and eff.any_rgb
       and not eff.unlit
       and need_shadows
+      and caps.has_soft_casters
       and spp == 1
       and int(cams.nrender) > 0
     )
@@ -1529,7 +1545,7 @@ class WavefrontRenderer:
       need_svgf=need_svgf,
       need_linking=need_linking,
       need_soft=use_soft_filter,
-      soft_frame_npix=ctx.nworld * ctx.nray if use_soft_filter else 0,
+      soft_frame_npix=max_chunk_worlds * ctx.nray if use_soft_filter else 0,
       shadow_mult=shadow_mult,
       refl_mult=refl_mult,
     )
@@ -1912,17 +1928,19 @@ class WavefrontRenderer:
             counted=False,
           )
 
-    if use_soft_filter:
-      rich_post.launch_filter_soft_shadows(
-        ctx,
-        cams,
-        out,
-        sc.soft_buf,
-        sc.unsh_buf,
-        sc.soft_meta,
-        sf_samples,
-        dev,
-      )
+      if use_soft_filter:
+        rich_post.launch_filter_soft_shadows(
+          ctx,
+          cams,
+          out,
+          sc.soft_buf,
+          sc.unsh_buf,
+          sc.soft_meta,
+          sf_samples,
+          dev,
+          unit_offset=w0,
+          nunit=w_cnt,
+        )
 
   def close(self) -> None:
     """Releases tracer pipelines, scratch VRAM, and drops references."""

@@ -193,20 +193,16 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
   ):
     return "none"
 
-  has_full_glass = (
-    eff.transmissive
-    or eff.refraction
-    or eff.glass_shapes
-    or eff.translucent_shadows
-    or eff.tinted_shadows
-    or eff.world_optics
-  )
+  has_full_glass = eff.transmissive or eff.refraction or eff.glass_shapes or eff.world_optics
   has_glass = has_full_glass or eff.transparency
   # Multi-SPP + translucent/glass layers stays in Wavefront so `__raygen__fast_spp` stays 0-spill.
   if s.aa.spp > 1 and has_glass:
     return "none"
 
-  has_soft_shadows = eff.shadows and (eff.shadow_samples > 1 or max_rays_per_caster > 1 or s.soft_shadow_filter())
+  soft_casters = _derive_scene_caps(ctx, _cached_static_scene_caps(ctx)).has_soft_casters
+  has_soft_shadows = (
+    eff.shadows and soft_casters and (eff.shadow_samples > 1 or max_rays_per_caster > 1 or s.soft_shadow_filter())
+  )
   need_refl = (
     (eff.glossy > 0 and has_reflective)
     or ctx.local_probes is not None
@@ -224,6 +220,7 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
     or eff.flex_materials
     or has_cutout
     or has_soft_shadows
+    or (eff.shadows and (eff.translucent_shadows or eff.tinted_shadows))
   )
   # Simple non-refractive alpha-blended geoms (`eff.transparency` without refraction/transmission/
   # opacity_map/translucent shadows) stay in `"fast"` via bound-folded `FAST_ALPHA_BLEND` so a
@@ -513,6 +510,8 @@ class _SceneCaps(NamedTuple):
   has_reflective: bool
   max_rays_per_caster: int
   n_dir_casters: int
+  has_reflective_translucent: bool = True
+  has_soft_casters: bool = True
 
 
 class _StaticSceneCaps(NamedTuple):
@@ -521,9 +520,14 @@ class _StaticSceneCaps(NamedTuple):
   n_casters: int
   n_dir_casters: int
   has_light_radius: bool
+  has_non_dir_light_radius: bool
   min_roughness: float
   has_mirror: bool
   has_default_mat: bool
+  min_trans_roughness: float
+  has_trans_mirror: bool
+  trans_has_default_mat: bool
+  trans_refl_live: bool
 
 
 _STATIC_CAPS_CACHE: Final[
@@ -549,6 +553,90 @@ def _cached_static_scene_caps(ctx: FrameContext) -> _StaticSceneCaps:
   return cached
 
 
+def _static_translucent_refl_caps(  # noqa: C901, PLR0915 (one-time host translucent reflectivity scan)
+  ctx: FrameContext,
+  live: frozenset[str] | set[str],
+  mat_arr: np.ndarray | None,
+  rough_arr: np.ndarray | None,
+  mirror_arr: np.ndarray | None,
+) -> tuple[float, bool, bool, bool]:
+  """One-time host scan for `has_reflective_translucent` (`AR-1` C3 1.0x vs 1.25x ray cap)."""
+  trans_live_fields = _REFLECTIVE_FIELDS | {
+    "instance.color",
+    "material.base_color",
+    "material.transmission_weight",
+  }
+  if live & trans_live_fields:
+    return float("inf"), False, False, True
+  min_trans_rough = float("inf")
+  has_trans_mirror = False
+  trans_has_default = False
+  ninst = ctx.scene.ninstance
+  if ninst <= 0:
+    return min_trans_rough, has_trans_mirror, trans_has_default, False
+  is_trans = np.zeros(ninst, dtype=bool)
+  sh_t = ctx.scene.instance_shadow_transmit
+  if len(sh_t) >= ninst:
+    is_trans |= (sh_t[:ninst].reshape(ninst, 3) > 0.0).any(axis=1)
+  opt = ctx.scene.instance_optics
+  if opt.shape[0] >= ninst and opt.size > 0:
+    is_trans |= np.any(opt[:ninst] != 0.0, axis=tuple(range(1, opt.ndim)))
+  icol_tbl = ctx.scene.tables.get("instance.color")
+  if icol_tbl is not None and icol_tbl.size > 0:
+    icol = np.asarray(host_copy(icol_tbl), dtype=np.float32)
+    if icol.ndim >= 2 and icol.shape[-1] == 4:
+      is_trans |= np.any(icol.reshape(-1, icol.shape[-2], 4)[:, :ninst, 3] < 1.0, axis=0)
+  if mat_arr is not None:
+    m_2d = mat_arr.reshape(-1, mat_arr.shape[-1])[:, :ninst]
+    bcol_tbl = ctx.scene.tables.get("material.base_color")
+    tw_tbl = ctx.scene.tables.get("material.transmission_weight")
+    mat_trans: np.ndarray | None = None
+    if bcol_tbl is not None and bcol_tbl.size > 0:
+      bc = np.asarray(host_copy(bcol_tbl), dtype=np.float32)
+      if bc.ndim >= 2 and bc.shape[-1] == 4:
+        mat_trans = np.any(bc.reshape(-1, bc.shape[-2], 4)[:, :, 3] < 1.0, axis=0)
+    if isinstance(tw_tbl, wp.array) and tw_tbl.size > 0:
+      tw_mask = np.any(np.asarray(host_copy(tw_tbl), dtype=np.float32).reshape(-1, tw_tbl.shape[-1]) > 0.0, axis=0)
+      mat_trans = tw_mask if mat_trans is None else (mat_trans[: len(tw_mask)] | tw_mask)
+    if mat_trans is not None and len(mat_trans) > 0:
+      valid_m = (m_2d >= 0) & (m_2d < len(mat_trans))
+      is_trans |= np.any(valid_m & mat_trans[np.where(valid_m, m_2d, 0)], axis=0)
+  if not np.any(is_trans):
+    return min_trans_rough, has_trans_mirror, trans_has_default, False
+  if mat_arr is None:
+    return min_trans_rough, has_trans_mirror, True, False
+  m_2d = mat_arr.reshape(-1, mat_arr.shape[-1])[:, :ninst]
+  trans_mats = m_2d[:, is_trans]
+  trans_has_default = bool(np.any(trans_mats < 0))
+  used_m = np.unique(trans_mats[trans_mats >= 0])
+  if len(used_m) > 0:
+    if rough_arr is not None:
+      r_2d = rough_arr.reshape(-1, rough_arr.shape[-1])
+      valid_u = used_m[used_m < r_2d.shape[1]]
+      if len(valid_u) > 0:
+        min_trans_rough = min(min_trans_rough, float(np.min(r_2d[:, valid_u])))
+    if mirror_arr is not None:
+      mr_2d = mirror_arr.reshape(-1, mirror_arr.shape[-1])
+      valid_u = used_m[used_m < mr_2d.shape[1]]
+      if len(valid_u) > 0:
+        has_trans_mirror = bool(np.any(mr_2d[:, valid_u] > 0.0))
+    cw_tbl = ctx.scene.tables.get("material.coat_weight")
+    cr_tbl = ctx.scene.tables.get("material.coat_roughness")
+    if isinstance(cw_tbl, wp.array) and cw_tbl.size > 0:
+      cw_2d = np.asarray(host_copy(cw_tbl), dtype=np.float32).reshape(-1, cw_tbl.shape[-1])
+      valid_u = used_m[used_m < cw_2d.shape[1]]
+      if len(valid_u) > 0 and bool(np.any(cw_2d[:, valid_u] > 0.0)):
+        if isinstance(cr_tbl, wp.array) and cr_tbl.size > 0:
+          cr_2d = np.asarray(host_copy(cr_tbl), dtype=np.float32).reshape(-1, cr_tbl.shape[-1])
+          coat_m = valid_u[np.any(cw_2d[:, valid_u] > 0.0, axis=0)]
+          coat_m = coat_m[coat_m < cr_2d.shape[1]]
+          if len(coat_m) > 0:
+            min_trans_rough = min(min_trans_rough, float(np.min(cr_2d[:, coat_m])))
+        else:
+          min_trans_rough = 0.0
+  return min_trans_rough, has_trans_mirror, trans_has_default, False
+
+
 def _static_scene_caps(ctx: FrameContext) -> _StaticSceneCaps:
   """Reads immutable `ctx.scene.tables` once per `(scene, nlight, per_world, binding)`."""
   n_casters = _count_casters_raw(ctx)
@@ -556,20 +644,69 @@ def _static_scene_caps(ctx: FrameContext) -> _StaticSceneCaps:
   live = ctx.per_world_fields | set(ctx.scene.binding.slots(None))
   if "light.radius" in live or "light.shape" in live:
     has_light_radius = True
+    has_non_dir_light_radius = True
   else:
     rad_tbl = ctx.scene.tables.get("light.radius")
-    has_light_radius = rad_tbl is not None and bool(np.any(np.asarray(host_copy(rad_tbl), dtype=np.float32) > 0.0))
+    if rad_tbl is not None and rad_tbl.size > 0:
+      rads = np.asarray(host_copy(rad_tbl), dtype=np.float32)
+      has_light_radius = bool(np.any(rads > 0.0))
+      if not has_light_radius:
+        has_non_dir_light_radius = False
+      elif "light.type" in live or "light.cast_shadow" in live:
+        has_non_dir_light_radius = True
+      else:
+        type_tbl = ctx.scene.tables.get("light.type")
+        if type_tbl is None:
+          has_non_dir_light_radius = True
+        else:
+          ltypes = np.asarray(host_copy(type_tbl), dtype=np.int32)
+          rad_2d = rads.reshape(-1, rads.shape[-1])
+          non_dir_2d = (ltypes != punctual.LIGHT_DIRECTIONAL).reshape(-1, ltypes.shape[-1])
+          n_l = min(rad_2d.shape[1], non_dir_2d.shape[1])
+          has_rad_col = np.any(rad_2d[:, :n_l] > 0.0, axis=0)
+          is_non_dir_col = np.any(non_dir_2d[:, :n_l], axis=0)
+          cast_tbl = ctx.scene.tables.get("light.cast_shadow")
+          if cast_tbl is not None:
+            casts_col = np.any(np.asarray(host_copy(cast_tbl), dtype=bool).reshape(-1, cast_tbl.shape[-1])[:, :n_l], axis=0)
+          else:
+            casts_col = np.ones(n_l, dtype=bool)
+          has_non_dir_light_radius = bool(np.any(has_rad_col & is_non_dir_col & casts_col))
+    else:
+      has_light_radius = False
+      has_non_dir_light_radius = False
+
   min_rough = float("inf")
+  rough_arr: np.ndarray | None = None
   rough_tbl = ctx.scene.tables.get("material.specular_roughness")
   if rough_tbl is not None and rough_tbl.size > 0:
-    min_rough = float(np.min(np.asarray(host_copy(rough_tbl), dtype=np.float32)))
+    rough_arr = np.asarray(host_copy(rough_tbl), dtype=np.float32)
+    min_rough = float(np.min(rough_arr))
+  mirror_arr: np.ndarray | None = None
   mirror_tbl = ctx.scene.tables.get("material.mirror")
-  has_mirror = mirror_tbl is not None and mirror_tbl.size > 0 and bool(
-    np.any(np.asarray(host_copy(mirror_tbl), dtype=np.float32) > 0.0)
-  )
+  if mirror_tbl is not None and mirror_tbl.size > 0:
+    mirror_arr = np.asarray(host_copy(mirror_tbl), dtype=np.float32)
+  has_mirror = mirror_arr is not None and bool(np.any(mirror_arr > 0.0))
+  mat_arr: np.ndarray | None = None
   mat_tbl = ctx.scene.tables.get("instance.material")
-  has_default_mat = mat_tbl is None or bool(np.any(np.asarray(host_copy(mat_tbl), dtype=np.int32) < 0))
-  return _StaticSceneCaps(n_casters, n_dir, has_light_radius, min_rough, has_mirror, has_default_mat)
+  if mat_tbl is not None and mat_tbl.size > 0:
+    mat_arr = np.asarray(host_copy(mat_tbl), dtype=np.int32)
+  has_default_mat = mat_arr is None or bool(np.any(mat_arr < 0))
+  min_trans_rough, has_trans_mirror, trans_has_default, trans_refl_live = _static_translucent_refl_caps(
+    ctx, live, mat_arr, rough_arr, mirror_arr
+  )
+  return _StaticSceneCaps(
+    n_casters,
+    n_dir,
+    has_light_radius,
+    has_non_dir_light_radius,
+    min_rough,
+    has_mirror,
+    has_default_mat,
+    min_trans_rough,
+    has_trans_mirror,
+    trans_has_default,
+    trans_refl_live,
+  )
 
 
 def _derive_scene_caps(ctx: FrameContext, static: _StaticSceneCaps) -> _SceneCaps:
@@ -584,16 +721,38 @@ def _derive_scene_caps(ctx: FrameContext, static: _StaticSceneCaps) -> _SceneCap
   else:
     max_rays = 1
 
+  max_r = ctx.params.reflection_max_roughness
   if not (eff.any_rgb and not eff.unlit and eff.glossy > 0):
     has_refl = False
+    has_refl_trans = False
   elif eff.reflection or eff.clearcoat or eff.orm_map:
     has_refl = True
+    has_refl_trans = (
+      static.trans_refl_live
+      or eff.reflection
+      or eff.orm_map
+      or static.min_trans_roughness < max_r
+      or static.has_trans_mirror
+      or (0.5 < max_r and static.trans_has_default_mat)
+    )
   elif (ctx.per_world_fields | set(ctx.scene.binding.slots(None))) & _REFLECTIVE_FIELDS:
     has_refl = True
+    has_refl_trans = True
   else:
-    max_r = ctx.params.reflection_max_roughness
     has_refl = static.min_roughness < max_r or static.has_mirror or (0.5 < max_r and static.has_default_mat)
-  return _SceneCaps(n_casters, has_refl, max_rays, static.n_dir_casters)
+    has_refl_trans = has_refl and (
+      static.trans_refl_live
+      or static.min_trans_roughness < max_r
+      or static.has_trans_mirror
+      or (0.5 < max_r and static.trans_has_default_mat)
+    )
+
+  has_soft_casters = (
+    eff.shadows
+    and n_casters > 0
+    and (eff.area_lights or static.has_non_dir_light_radius or (eff.sun_disc and static.has_light_radius))
+  )
+  return _SceneCaps(n_casters, has_refl, max_rays, static.n_dir_casters, has_refl_trans, has_soft_casters)
 
 
 def _count_casters_raw(ctx: FrameContext) -> int:
@@ -1039,14 +1198,7 @@ def _optix_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of inline
   if ctx.tables.surface_ext is not None:
     reasons.append("surface_ext")
 
-  has_full_glass = (
-    eff.transmissive
-    or eff.refraction
-    or eff.glass_shapes
-    or eff.translucent_shadows
-    or eff.tinted_shadows
-    or eff.world_optics
-  )
+  has_full_glass = eff.transmissive or eff.refraction or eff.glass_shapes or eff.world_optics
   has_glass = has_full_glass or eff.transparency
   if s.aa.spp > 1 and has_glass:
     reasons.append("multi_spp_glass")
@@ -1086,16 +1238,11 @@ def _optix_rich_reasons(  # noqa: C901 (exhaustive mirror of inline_fast_tier ri
 
   if s.aa.spp > 1:
     reasons.append(f"multi_spp (spp={s.aa.spp})")
-  has_full_glass = (
-    eff.transmissive
-    or eff.refraction
-    or eff.glass_shapes
-    or eff.translucent_shadows
-    or eff.tinted_shadows
-    or eff.world_optics
-  )
+  has_full_glass = eff.transmissive or eff.refraction or eff.glass_shapes or eff.world_optics
   if has_full_glass:
     reasons.append("glass_transmission")
+  if eff.shadows and (eff.translucent_shadows or eff.tinted_shadows):
+    reasons.append("translucent_shadows")
   if (
     (eff.glossy > 0 and has_reflective)
     or ctx.local_probes is not None
@@ -1120,7 +1267,8 @@ def _optix_rich_reasons(  # noqa: C901 (exhaustive mirror of inline_fast_tier ri
     reasons.append(f"anisotropic_textures ({eff.anisotropy}x)")
   if eff.flex_materials:
     reasons.append("flex_materials")
-  if eff.shadows and (eff.shadow_samples > 1 or max_rays_per_caster > 1 or s.soft_shadow_filter()):
+  soft_casters = _derive_scene_caps(ctx, _cached_static_scene_caps(ctx)).has_soft_casters
+  if eff.shadows and soft_casters and (eff.shadow_samples > 1 or max_rays_per_caster > 1 or s.soft_shadow_filter()):
     reasons.append(f"soft_shadows (filter={s.shadows.filter}, samples={eff.shadow_samples})")
   if has_motion:
     reasons.append("taa_or_motion")

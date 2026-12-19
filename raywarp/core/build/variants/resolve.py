@@ -44,7 +44,7 @@ from raywarp.core.kernels.abi.features import (
 )
 from raywarp.core.kernels.abi.output_layout import check_outputs, layout_of
 from raywarp.core.pipeline.derive.fields import COAT_FIELDS
-from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_transmit
+from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_free, shadow_transmit
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.upload.optics import OpticsInputs
@@ -759,6 +759,10 @@ def _shadows(
   budget = (sh.max_casters or 0) if "budget" in free else _cap(sh.max_casters, casters)
   shaded = s.outputs.shaded
   transmit = shadow_transmit(scene)
+  free_sh = shadow_free(scene)
+  if len(free_sh) and len(transmit) >= len(free_sh):
+    transmit = transmit.copy()
+    transmit[: len(free_sh)][free_sh] = 0.0
   switched = _switched_optics(scene, declared, alpha=alpha)
   see = bool(np.any(transmit > 0.0)) or bool(np.any(switched.see > 0.0) or np.any(switched.base[:, 3] < 1.0))
   translucent = (

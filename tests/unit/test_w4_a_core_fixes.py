@@ -433,7 +433,7 @@ def test_k030_split_contract_and_soft_filter_edge_only() -> None:
       wp.launch(
         k_base,
         dim=(1, (h + 3) // 4, (w + 7) // 8, 32),
-        inputs=[cams1, soft_w, unsh_w, meta_w, -1, 0, w, h, nray, 1],
+        inputs=[cams1, soft_w, unsh_w, meta_w, -1, 0, w, h, nray, 1, 0],
         outputs=[out1],
         device=CPU,
       )
