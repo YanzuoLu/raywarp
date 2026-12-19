@@ -149,10 +149,8 @@ class PtxCompile:
     self._future: concurrent.futures.Future[bytes] | None = None
     self._raised = False  # `result` raised the compile's failure
     if self._bytes is None:
-      self.module = build()
       fut: concurrent.futures.Future[bytes] = concurrent.futures.Future()
       self._future = fut
-      mod = self.module
       path = self._path
       code = self._code
 
@@ -160,9 +158,14 @@ class PtxCompile:
         if not fut.set_running_or_notify_cancel():
           return
         try:
+          mod = build()
+          self.module = mod
           fut.set_result(self._compile(mod, arch, path, code))
         except BaseException as exc:  # noqa: BLE001
           fut.set_exception(exc)
+        finally:
+          # Release the Warp Module AST graph once NVRTC finishes so background caches never pin it.
+          self.module = None
 
       self._thread = threading.Thread(target=_worker, name="rw_optix_ptx", daemon=True)
       self._thread.start()
@@ -181,6 +184,11 @@ class PtxCompile:
     """The PTX when it was read (cache or bundle), None while it compiles."""
     return self._bytes if self._thread is None else None
 
+  @property
+  def failed(self) -> bool:
+    """Whether the background compile finished with an exception."""
+    return self._future is not None and self._future.done() and self._future.exception() is not None
+
   def result(self) -> bytes:
     """The PTX (waits; re-raises a compile error)."""
     if self._bytes is not None:
@@ -190,7 +198,7 @@ class PtxCompile:
     try:
       self._bytes = self._future.result()
       return self._bytes
-    except Exception:
+    except BaseException:
       self._raised = True
       raise
     finally:

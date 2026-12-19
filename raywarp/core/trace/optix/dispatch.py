@@ -89,6 +89,36 @@ _REFLECTIVE_FIELDS: Final = frozenset(
 )
 
 
+# Light fields blocking Light BVH auto-selection when per-world (matches `baked.GRID_FIELDS`).
+_BVH_BLOCK_FIELDS: Final = frozenset(
+  {
+    "light.pos",
+    "light.dir",
+    "light.range",
+    "light.type",
+    "light.cutoff",
+    "light.cone_inner",
+    "light.shape",
+    "light.axis",
+    "light.size",
+  }
+)
+
+
+def will_use_light_bvh(ctx: FrameContext) -> bool:
+  """Whether this frame has or will build the SAOH Light BVH (matches `BakedState.grid_for`)."""
+  if ctx.light_bvh is not None:
+    return True
+  from raywarp.core.shade.lights import bvh as bvh_lib  # noqa: PLC0415
+
+  nlight = 0 if ctx.effective.nlight == 0 else ctx.scene.nlight
+  if nlight <= 0:
+    return False
+  bvh_opt = ctx.settings.lighting.light_bvh
+  dr_blocks_bvh = bool(ctx.per_world_fields & _BVH_BLOCK_FIELDS) and bvh_opt is not True
+  return not dr_blocks_bvh and ((bvh_opt is True) or (bvh_opt == "auto" and nlight > bvh_lib.LIGHT_BVH_MIN_LIGHTS))
+
+
 def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
   ctx: FrameContext,
   *,
@@ -96,6 +126,7 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
   has_reflective: bool = False,
   max_rays_per_caster: int = 1,
   has_optix_tracer: bool = True,
+  has_light_bvh: bool | None = None,
 ) -> Literal["none", "fast", "rich"]:
   """Classifies `ctx` into the 2-module OptiX inline fast path:
   - `"fast"`: core 1-SPP opaque pinhole PBR or geometry-only depth/seg (`raywarp_optix_thin_fast`)
@@ -155,9 +186,10 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
     ):
       return "none"
   has_light_grid = not eff.unlit and eff.culling
-  has_light_bvh = not eff.unlit and ctx.light_bvh is not None
+  bvh_active = (ctx.light_bvh is not None) if has_light_bvh is None else has_light_bvh
+  has_light_bvh_eff = not eff.unlit and bvh_active
   has_light_linking = not eff.unlit and (eff.light_linking or ctx.tables.linking_active)
-  if not eff.unlit and ctx.scene.nlight > thin_fast_programs.MAX_FAST_LIGHTS and not has_light_grid and not has_light_bvh:
+  if not eff.unlit and ctx.scene.nlight > thin_fast_programs.MAX_FAST_LIGHTS and not has_light_grid and not has_light_bvh_eff:
     return "none"
   if (
     not eff.unlit
@@ -165,7 +197,7 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
       eff.light_cap > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX
       or eff.hit_light_cap > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX
     )
-    and (has_light_grid or has_light_bvh or ctx.scene.nlight > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX)
+    and (has_light_grid or has_light_bvh_eff or ctx.scene.nlight > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX)
   ):
     return "none"
 
@@ -212,7 +244,7 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
         or eff.diffuse_roughness
         or eff.ies
         or has_light_grid
-        or has_light_bvh
+        or has_light_bvh_eff
         or has_light_linking
         or (0 < eff.light_cap < ctx.scene.nlight)
         or eff.light_panels

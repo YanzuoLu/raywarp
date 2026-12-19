@@ -605,8 +605,12 @@ def test_thin_fast_sm86_ptx_zero_local_zero_vprintf():
   }
   for rg in thin_fast_programs.FAST_CORE_RAYGENS:
     body = by_name[entries[rg]]
-    # 1 primary closest + 2 shadow any (hardware any + shared any_world); bound-folds to 2 traces!
-    assert len(re.findall(r"_optix_trace_typed", body)) == 3, f"{rg} expected 3 raw inline optixTrace sites"
+    # 1 primary closest (`_optix_trace_typed`) + 4 OptiX 9.0 `optixTraverse` shadow sites
+    # (2 hardware `any`/`any_world` sites × direct & budgeted paths; bound-folds at runtime).
+    assert len(re.findall(r"_optix_trace_typed", body)) == 1, f"{rg} expected 1 primary optixTrace site"
+    assert len(re.findall(r"_optix_hitobject_traverse", body)) == 4, (
+      f"{rg} expected 4 inline optixTraverse shadow sites"
+    )
     non_optix_calls = [
       line.strip()
       for line in body.splitlines()
@@ -812,16 +816,8 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
         assert tracer._rich_pipeline is None, f"{label}: core FAST must never create _rich_pipeline!"
 
         if expect_new_mod:
-          prelinks = (
-            settings.auto_exposure()
-            and settings.exposure.adaptation == "locked"
-            and not settings.deferred_without_auto()
-            and settings.outputs.hdr is None
-            and ctx.params.skip_display == 1
-          )
-          expected_delta = 2 if prelinks else 1
-          assert fake_ctx.module_creates == mods_before + expected_delta, (
-            f"{label}: expected {expected_delta} new bound module(s)"
+          assert fake_ctx.module_creates == mods_before + 1, (
+            f"{label}: expected 1 new bound module (no redundant locked-exposure double-compile)"
           )
           rec = fake_ctx.module_records[-1]
           assert rec.max_registers == expected_regs
@@ -848,10 +844,9 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
         r.close()
 
     # After ALL core FAST variants: 1 `thin_fast` PTX compile, ZERO `thin_fast_rich` PTX compiles!
-    # 4 auto-exposure RGB variants pre-link both skip_display=1 and locked skip_display=2 (+2 each)
-    # plus 1 depth-only variant (+1) = 9 bound modules total.
+    # 4 RGB variants + 1 depth-only variant = 5 bound modules (zero redundant Frame-1 prelinks!).
     assert thin_optix.thin_fast_ptx_compile_count() == 1
-    assert thin_optix.thin_fast_compile_count() == 9
+    assert thin_optix.thin_fast_compile_count() == 5
     assert thin_optix.thin_fast_rich_ptx_compile_count() == 0
     assert thin_optix.thin_fast_rich_compile_count() == 0
 
@@ -980,15 +975,7 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
           assert tracer._spp_accum is not None, f"{label}: thread-per-sample spp={spp} must allocate spp_accum!"
 
         if expect_new_mod:
-          prelinks = (
-            settings.auto_exposure()
-            and settings.exposure.adaptation == "locked"
-            and not settings.deferred_without_auto()
-            and settings.outputs.hdr is None
-            and ctx.params.skip_display == 1
-          )
-          per_pass = 2 if prelinks else 1
-          expected_delta = per_pass * (2 if is_2pass else 1)
+          expected_delta = 2 if is_2pass else 1
           assert fake_ctx.module_creates == mods_before + expected_delta, (
             f"{label}: expected {expected_delta} new rich bound module(s)"
           )
@@ -1163,11 +1150,10 @@ def test_fast_srgb8_and_specular_occlusion_accuracy():
 
 
 def test_auto_exposure_lock_during_cuda_graph_capture(monkeypatch: pytest.MonkeyPatch):
-  """Warming up with `auto_exposure=True` (`skip_display=1`, `OUT_HDR=1`) outside capture pre-links
-  the locked exposure companion (`skip_display=2`, `OUT_HDR=0`) on both `OptixThinFastPipeline`
-  and `OptixThinFastRichPipeline`, so locking on a captured frame NEVER raises `must be linked
-  outside a capture first`."""
-  table, _fake_ctx = _install_full_fake(monkeypatch)
+  """Frame 1 (`skip_display=1`) performs 1 `optixModuleCreate` per pass (no redundant locked
+  prelink), eager Frame 2 links locked `skip_display=2` lazily outside capture, and subsequent
+  captured locked frames replay cleanly without compiling inside capture."""
+  table, fake_ctx = _install_full_fake(monkeypatch)
   capturing_flag = [False]
   real_caps = thin_optix.device_caps(CPU)
 
@@ -1199,26 +1185,30 @@ def test_auto_exposure_lock_during_cuda_graph_capture(monkeypatch: pytest.Monkey
         wf = WavefrontRenderer(CPU, tracer, scene=optix_scene)
         seed = wp.zeros(1, dtype=wp.int32, device=CPU)
 
-        # Warmup frame outside capture (`skip_display=1`) pre-links the locked companion (2).
+        # Frame 1 outside capture (`skip_display=1`): 1 module create per pass (no prelink).
+        expected_n = 1 if label.startswith("fast") else 2
+        mods_before = fake_ctx.module_creates
         wf.render(ctx, frame, seed)
+        assert fake_ctx.module_creates == mods_before + expected_n
         pipe = tracer._fast_pipeline if label.startswith("fast") else tracer._rich_pipeline
         assert pipe is not None
         tok_unlocked = pipe.last_token
         assert tok_unlocked is not None
 
-        # Simulate AutoExposure locking (`skip_display=2`, `skip_hdr=True`) before capture!
+        # Simulate AutoExposure locking (`skip_display=2`, `skip_hdr=True`) on eager Frame 2.
         r._exposure_locked = True  # noqa: SLF001
         r._sync_skip_display()  # noqa: SLF001
         r._changed()  # noqa: SLF001
         ctx_locked = r.context()
         assert ctx_locked.params.skip_display == 2
+        wf.render(ctx_locked, frame, seed)
 
+        # Captured replay on locked frame launches cleanly with zero module compiles.
         capturing_flag[0] = True
         before = len(table.launches)
         wf.render(ctx_locked, frame, seed)
         capturing_flag[0] = False
 
-        expected_n = 1 if label.startswith("fast") else 2
         assert len(table.launches) - before == expected_n, f"{label}: captured locked frame should launch cleanly"
         tok_locked = pipe.last_token
         assert tok_locked is not None and tok_locked != tok_unlocked

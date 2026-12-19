@@ -47,7 +47,7 @@ def python_units(source: bytes) -> dict[str, str]:
   return {name: _tree_digest(ast.Module(body=nodes, type_ignores=[])) for name, nodes in parts.items()}
 
 
-def _stripped(source: bytes) -> ast.Module:
+def strip_docstrings(source: bytes) -> ast.Module:
   """The syntax tree of a Python source without docstrings."""
   tree = ast.parse(source)
   for node in ast.walk(tree):
@@ -58,11 +58,15 @@ def _stripped(source: bytes) -> ast.Module:
   return tree
 
 
-def _tree_digest(tree: ast.AST) -> str:
+def tree_digest(tree: ast.AST) -> str:
   """Digest of a syntax tree's text (`_dump`)."""
   out: list[str] = []
   _dump(tree, out)
   return hashlib.blake2b(NORMALIZATION + "".join(out).encode(), digest_size=16).hexdigest()
+
+
+_stripped = strip_docstrings
+_tree_digest = tree_digest
 
 
 def _dump(node: object, out: list[str]) -> None:

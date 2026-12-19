@@ -21,16 +21,13 @@ from typing import TYPE_CHECKING, Final, final
 import numpy as np
 import warp as wp
 
+from raywarp._base.types import ShapeType
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.trace import omm_sources
 from raywarp.core.trace.optix import accel, graph
 from raywarp.core.trace.optix.context import address
-from raywarp.core.trace.optix.thin_optix import (
-  start_thin_fast_alpha_ptx_compile,
-  start_thin_fast_ptx_compile,
-  start_thin_fast_rich_ptx_compile,
-  start_thin_ptx_compile,
-)
+from raywarp.core.trace.optix.dispatch import will_use_light_bvh
+from raywarp.core.trace.optix.thin_optix import precompile_ptx
 from raywarp.core.trace.optix.wavefront import OptixThinTracer, WavefrontRenderer, inline_fast_tier
 
 if TYPE_CHECKING:
@@ -123,46 +120,91 @@ class OptixRenderer:
     caps = device_caps(self.device)
     if caps.kind == "cuda" and not caps.capturing():
       # Kick off ONLY the OptiX PTX module(s) this frame will actually execute BEFORE
-      # `OptixScene(...)` so NVRTC overlaps with mesh GAS builds and compaction.
+      # `OptixScene(...)` so NVRTC overlaps with mesh GAS builds and compaction. Thread exact
+      # `(caps, aniso, ies, light_bvh, light_linking)` gates so Frame 1 NEVER misses its cache key.
       eff = ctx.effective
+      shape_set = set(eff.shape_types)
+      scene_caps = (
+        bool(shape_set & {int(ShapeType.SPHERE), int(ShapeType.CAPSULE)}),
+        bool(shape_set & {int(ShapeType.ELLIPSOID), int(ShapeType.CYLINDER)}),
+        self.key.micromaps,
+      )
+      use_aniso = eff.any_rgb and eff.textures and eff.anisotropy > 1
+      use_ies = eff.any_rgb and not eff.unlit and eff.ies
+      use_light_bvh = eff.any_rgb and not eff.unlit and will_use_light_bvh(ctx)
+      use_light_linking = eff.any_rgb and not eff.unlit and (eff.light_linking or ctx.tables.linking_active)
       tier = inline_fast_tier(
         ctx,
         out_bits=ctx.buffers.layout.bits,
         has_reflective=eff.glossy > 0,
+        has_light_bvh=use_light_bvh,
       )
-      need_wavefront_ptx = (
-        tier == "none"
-        or eff.gi
-        or eff.culling
-        or ctx.settings.area_rays()
-      )
+      need_wavefront_ptx = tier == "none" or eff.gi or eff.culling or ctx.settings.area_rays()
       if need_wavefront_ptx:
-        start_thin_ptx_compile(self.device)
+        precompile_ptx(self.device, "thin", caps=scene_caps)
       if tier == "fast":
-        start_thin_fast_ptx_compile(self.device)
+        precompile_ptx(self.device, "fast", caps=scene_caps)
         if eff.transparency:
-          start_thin_fast_alpha_ptx_compile(self.device)
+          precompile_ptx(self.device, "fast_alpha", caps=scene_caps)
       elif tier == "rich":
         from raywarp.core.trace.optix.device import thin_fast_rich_programs  # noqa: PLC0415
 
-        has_primary_glass = eff.transparency or eff.transmissive or eff.refraction or eff.glass_shapes
-        has_glass = has_primary_glass or (eff.shadows and (eff.translucent_shadows or eff.tinted_shadows))
-        if has_glass and not has_primary_glass and ctx.settings.aa.spp == 1:
-          start_thin_fast_rich_ptx_compile(self.device, thin_fast_rich_programs.RICH_KIND_GLASS_OPAQUE)
+        has_primary_glass = eff.any_rgb and (
+          eff.transparency or eff.transmissive or eff.refraction or eff.glass_shapes
+        )
+        has_glass = has_primary_glass or (eff.any_rgb and eff.shadows and (eff.translucent_shadows or eff.tinted_shadows))
+        spp = ctx.settings.aa.spp if eff.any_rgb else 1
+        if has_glass and not has_primary_glass and spp == 1:
+          precompile_ptx(
+            self.device,
+            "rich",
+            kind=thin_fast_rich_programs.RICH_KIND_GLASS_OPAQUE,
+            aniso=use_aniso,
+            ies=use_ies,
+            light_bvh=use_light_bvh,
+            light_linking=use_light_linking,
+            caps=scene_caps,
+          )
         else:
-          prog = thin_fast_rich_programs.rich_raygen_name(spp=ctx.settings.aa.spp, glass=has_glass)
+          prog = thin_fast_rich_programs.rich_raygen_name(spp=spp, glass=has_glass)
           kind = thin_fast_rich_programs.RICH_KIND_BY_RAYGEN[prog]
-          start_thin_fast_rich_ptx_compile(self.device, kind)
-          if has_primary_glass and ctx.settings.aa.spp == 1:
-            start_thin_fast_rich_ptx_compile(self.device, thin_fast_rich_programs.RICH_KIND_GLASS_OPAQUE)
+          precompile_ptx(
+            self.device,
+            "rich",
+            kind=kind,
+            aniso=use_aniso,
+            ies=use_ies,
+            light_bvh=use_light_bvh,
+            light_linking=use_light_linking,
+            caps=scene_caps,
+          )
+          if has_primary_glass and spp == 1:
+            precompile_ptx(
+              self.device,
+              "rich",
+              kind=thin_fast_rich_programs.RICH_KIND_GLASS_OPAQUE,
+              aniso=use_aniso,
+              ies=use_ies,
+              light_bvh=use_light_bvh,
+              light_linking=use_light_linking,
+              caps=scene_caps,
+            )
         # Overlap Pass-2 compacted reflection bounce PTX compile in parallel with Pass 1!
-        if eff.glossy > 0 and ctx.settings.aa.spp == 1:
+        if eff.any_rgb and not eff.unlit and eff.glossy > 0 and spp == 1:
           bounce_kind = (
             thin_fast_rich_programs.RICH_KIND_GLASS_BOUNCE
             if has_glass
             else thin_fast_rich_programs.RICH_KIND_BOUNCE
           )
-          start_thin_fast_rich_ptx_compile(self.device, bounce_kind)
+          precompile_ptx(
+            self.device,
+            "rich",
+            kind=bounce_kind,
+            ies=use_ies,
+            light_bvh=use_light_bvh,
+            light_linking=use_light_linking,
+            caps=scene_caps,
+          )
     scene = ctx.scene
     alpha_varies = self.key.world_optics or bool(
       (set(scene.binding.slots(None)) | ctx.per_world_fields) & {"instance.color", "material.base_color"}

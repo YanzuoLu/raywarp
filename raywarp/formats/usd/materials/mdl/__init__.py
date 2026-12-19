@@ -11,4 +11,20 @@ material), `memo` (the disk cache of conversions), `baker` (per-shader conversio
 searched after the stage's own.
 """
 
-from raywarp.formats.usd.materials.mdl.baker import SdkBaker as SdkBaker
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+  from raywarp.formats.usd.materials.mdl.baker import SdkBaker as SdkBaker
+
+
+def __getattr__(name: str) -> object:
+  """Lazily imports `SdkBaker` (which imports `pxr`) so warm `.rayw` cache key checks importing
+  `raywarp.formats.usd.materials.mdl.sdk` never trigger `import pxr`."""
+  if name == "SdkBaker":
+    from raywarp.formats.usd.materials.mdl.baker import SdkBaker  # noqa: PLC0415
+
+    globals()["SdkBaker"] = SdkBaker
+    return SdkBaker
+  raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

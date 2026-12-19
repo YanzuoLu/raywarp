@@ -18,13 +18,14 @@ import hashlib
 import sys
 import threading
 import warnings
-from typing import TYPE_CHECKING, Final, final
+from typing import TYPE_CHECKING, Final, Literal, final
 
 import numpy as np
 import warp as wp
 
 from raywarp.core.build.kernel_cache import kernel_code
 from raywarp.core.kernels.abi import structs as kernel_structs
+from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_HDR, OUT_HDR_SQRT
 from raywarp.core.kernels.wf_common import (
   CAM_PINHOLE,
@@ -121,6 +122,7 @@ from raywarp.core.trace.optix.device.thin_fast_rich_programs import (
   rich_module_record,
   rich_ptx_key,
   rich_raygen_name,
+  rich_variant_suffix,
 )
 from raywarp.core.trace.optix.device.thin_programs import (
   THIN_CLOSEST_BATCH,
@@ -205,6 +207,7 @@ class _OptixReflQueueBufs:
 type ThinPipelineLike = OptixThinPipeline | OptixThinFastPipeline | OptixThinFastRichPipeline
 type BoundEntries = tuple[tuple[int, str], ...]
 type SceneCaps = tuple[bool, bool, bool]  # (has_curves, has_custom, opacity_micromaps)
+type PtxTarget = Literal["thin", "fast", "fast_alpha", "rich"]
 
 # Process-wide PTX, in-flight compile job, and OptiX module caches. Kept as module-level dicts so
 # `profiler_analysis.py` and test monkeypatches inspect/reset them directly.
@@ -278,14 +281,25 @@ class _PtxModuleCache:
     key_str: str,
     code_version: str,
   ) -> PtxCompile | None:
-    """Starts compiling PTX for `pkey` in the background (idempotent; None if cached)."""
+    """Starts compiling PTX for `pkey` in the background (idempotent; None if cached or disk hit).
+    Evicts failed background jobs so subsequent attempts retry cleanly."""
     with self._lock:
-      if pkey in self._ptx_dict():
+      cache = self._ptx_dict()
+      if pkey in cache:
         return None
       jobs = self._jobs_dict()
       job = jobs.get(pkey)
+      if job is not None and getattr(job, "failed", False):
+        jobs.pop(pkey, None)
+        job = None
       if job is None:
         job = PtxCompile(build, arch, key_str, code_version=code_version)
+        ready = getattr(job, "ready", None)
+        if ready is not None:
+          cache[pkey] = ready
+          if self._ptx_counter is not None:
+            self._ptx_counter[0] += 1
+          return None
         jobs[pkey] = job
       return job
 
@@ -304,6 +318,9 @@ class _PtxModuleCache:
       if ptx is None:
         jobs = self._jobs_dict()
         job = jobs.get(pkey)
+        if job is not None and getattr(job, "failed", False):
+          jobs.pop(pkey, None)
+          job = None
         if job is None:
           job = PtxCompile(build, arch, key_str, code_version=code_version)
           jobs[pkey] = job
@@ -436,49 +453,107 @@ def reset_thin_fast_rich_ptx_compile_count() -> None:
   _RICH_PTX_COMPILE_COUNT[0] = 0
 
 
-def _rich_ptx_cache_key(arch: int, kind: RichKind, *, aniso: bool = False) -> tuple[object, ...]:
+def _rich_ptx_cache_key(
+  arch: int,
+  kind: RichKind,
+  *,
+  aniso: bool = False,
+  ies: bool = False,
+  light_bvh: bool = False,
+  light_linking: bool = False,
+) -> tuple[object, ...]:
   """Cache key for `_RICH_PTX_CACHE` (`k[0] == arch`, `k[1] == kind` for `profiler_analysis.py`)."""
   use_aniso = aniso and kind not in (RICH_KIND_BOUNCE, RICH_KIND_GLASS_BOUNCE)
-  return (arch, kind, True) if use_aniso else (arch, kind)
+  if not (use_aniso or ies or light_bvh or light_linking):
+    return (arch, kind)
+  return (arch, kind, use_aniso, ies, light_bvh, light_linking)
 
 
-def _rich_builder(kind: RichKind, *, aniso: bool) -> Callable[[], wp.Module]:
-  """Returns the module builder for `(kind, aniso)` (`RICH_BUILDERS[kind]` when isotropic)."""
-  if not aniso:
+def _rich_builder(
+  kind: RichKind,
+  *,
+  aniso: bool = False,
+  ies: bool = False,
+  light_bvh: bool = False,
+  light_linking: bool = False,
+) -> Callable[[], wp.Module]:
+  """Returns the module builder for `(kind, aniso, ies, light_bvh, light_linking)`."""
+  if not (aniso or ies or light_bvh or light_linking):
     return RICH_BUILDERS[kind]
 
-  def _build_aniso() -> wp.Module:
-    return build_thin_fast_rich_kind(kind, aniso=True)
+  def _build_variant() -> wp.Module:
+    return build_thin_fast_rich_kind(kind, aniso=aniso, ies=ies, light_bvh=light_bvh, light_linking=light_linking)
 
-  _build_aniso.rich_kind = kind  # pyrefly: ignore[missing-attribute]  # metadata for test stubs
-  return _build_aniso
+  _build_variant.rich_kind = kind  # pyrefly: ignore[missing-attribute]  # metadata for test stubs
+  return _build_variant
 
 
-def start_thin_fast_rich_ptx_compile(
-  device: wp.Device, kind: RichKind = RICH_KIND_REFL, *, aniso: bool = False
+def precompile_ptx(
+  device: wp.Device,
+  target: PtxTarget,
+  *,
+  kind: RichKind = RICH_KIND_REFL,
+  aniso: bool = False,
+  ies: bool = False,
+  light_bvh: bool = False,
+  light_linking: bool = False,
+  caps: SceneCaps | None = None,
 ) -> PtxCompile | None:
-  """Starts compiling split lazy rich companion OptiX PTX `kind` for `device` in the background."""
+  """Unified background NVRTC PTX pre-compiler for `target` (`"thin"`, `"fast"`, `"fast_alpha"`,
+  or `"rich"`). Threads exact rich compile-time gates `(aniso, ies, light_bvh, light_linking)` so
+  background compiles match Frame 1's exact lookup key with zero wasted mismatches.
+
+  `caps` (`(has_curves, has_custom, opacity_micromaps)`) is accepted for callers forwarding scene
+  capabilities alongside the PTX gates (OptiX specializes `caps` at `optixModuleCreate` time).
+  """
+  _ = caps
   arch = ptx_arch(device)
-  use_aniso = aniso and kind not in (RICH_KIND_BOUNCE, RICH_KIND_GLASS_BOUNCE)
-  return _RICH_CACHE.start_ptx(
-    _rich_ptx_cache_key(arch, kind, aniso=use_aniso),
-    _rich_builder(kind, aniso=use_aniso),
-    arch,
-    rich_ptx_key(arch, kind, aniso=use_aniso),
-    kernel_code.program_digest("rich"),
-  )
+  if target == "thin":
+    return _THIN_CACHE.start_ptx(
+      arch, thin_programs.build_thin, arch, thin_ptx_key(arch), kernel_code.program_digest("thin")
+    )
+  if target == "fast":
+    return _FAST_CACHE.start_ptx(
+      arch, thin_fast_programs.build_thin_fast, arch, fast_ptx_key(arch), kernel_code.program_digest("fast")
+    )
+  if target == "fast_alpha":
+    return _FAST_ALPHA_CACHE.start_ptx(
+      arch,
+      thin_fast_programs.build_thin_fast_alpha,
+      arch,
+      fast_ptx_key(arch, alpha_tail=True),
+      kernel_code.program_digest("fast"),
+    )
+  if target == "rich":
+    use_aniso = aniso and kind not in (RICH_KIND_BOUNCE, RICH_KIND_GLASS_BOUNCE)
+    return _RICH_CACHE.start_ptx(
+      _rich_ptx_cache_key(arch, kind, aniso=use_aniso, ies=ies, light_bvh=light_bvh, light_linking=light_linking),
+      _rich_builder(kind, aniso=use_aniso, ies=ies, light_bvh=light_bvh, light_linking=light_linking),
+      arch,
+      rich_ptx_key(arch, kind, aniso=use_aniso, ies=ies, light_bvh=light_bvh, light_linking=light_linking),
+      kernel_code.rich_program_digest(kind, ies=ies, light_bvh=light_bvh, light_linking=light_linking),
+    )
+  raise ValueError(f"unknown OptiX PTX target: {target!r}")
 
 
-def _get_thin_fast_rich_ptx(device: wp.Device, kind: RichKind = RICH_KIND_REFL, *, aniso: bool = False) -> bytes:
-  """Returns the process-cached split lazy rich companion PTX for `(device, kind, aniso)`."""
+def _get_thin_fast_rich_ptx(
+  device: wp.Device,
+  kind: RichKind = RICH_KIND_REFL,
+  *,
+  aniso: bool = False,
+  ies: bool = False,
+  light_bvh: bool = False,
+  light_linking: bool = False,
+) -> bytes:
+  """Returns process-cached split lazy rich PTX for `(device, kind, aniso, ies, bvh, link)`."""
   arch = ptx_arch(device)
   use_aniso = aniso and kind not in (RICH_KIND_BOUNCE, RICH_KIND_GLASS_BOUNCE)
   return _RICH_CACHE.get_ptx(
-    _rich_ptx_cache_key(arch, kind, aniso=use_aniso),
-    _rich_builder(kind, aniso=use_aniso),
+    _rich_ptx_cache_key(arch, kind, aniso=use_aniso, ies=ies, light_bvh=light_bvh, light_linking=light_linking),
+    _rich_builder(kind, aniso=use_aniso, ies=ies, light_bvh=light_bvh, light_linking=light_linking),
     arch,
-    rich_ptx_key(arch, kind, aniso=use_aniso),
-    kernel_code.program_digest("rich"),
+    rich_ptx_key(arch, kind, aniso=use_aniso, ies=ies, light_bvh=light_bvh, light_linking=light_linking),
+    kernel_code.rich_program_digest(kind, ies=ies, light_bvh=light_bvh, light_linking=light_linking),
   )
 
 
@@ -489,26 +564,32 @@ def _get_thin_fast_rich_module(
   *,
   kind: RichKind = RICH_KIND_REFL,
   aniso: bool = False,
+  ies: bool = False,
+  light_bvh: bool = False,
+  light_linking: bool = False,
   caps: SceneCaps = (True, True, True),
   max_registers: int = RICH_MAX_REGISTERS,
   bound: BoundEntries = (),
 ) -> OptixObject:
-  """Returns cached split lazy rich OptiX module for `(ctx, arch, kind, aniso, caps, bound)`."""
+  """Returns cached split lazy rich OptiX module for `(ctx, arch, kind, gates, caps, bound)`."""
   arch = ptx_arch(device)
   use_aniso = aniso and kind not in (RICH_KIND_BOUNCE, RICH_KIND_GLASS_BOUNCE)
-  mod_key = (getattr(ctx, "handle", id(ctx)), arch, kind, use_aniso, caps, max_registers, bound)
+  mod_key = (
+    getattr(ctx, "handle", id(ctx)),
+    arch,
+    kind,
+    use_aniso,
+    ies,
+    light_bvh,
+    light_linking,
+    caps,
+    max_registers,
+    bound,
+  )
   record = rich_module_record(
     max_registers=max_registers, bound=bound, has_curves=caps[0], has_custom=caps[1], opacity_micromaps=caps[2]
   )
   return _RICH_CACHE.get_module(mod_key, ctx, ptx, record)
-
-
-def start_thin_fast_ptx_compile(device: wp.Device) -> PtxCompile | None:
-  """Starts compiling the single fixed inline fast-path OptiX PTX for `device` in the background."""
-  arch = ptx_arch(device)
-  return _FAST_CACHE.start_ptx(
-    arch, thin_fast_programs.build_thin_fast, arch, fast_ptx_key(arch), kernel_code.program_digest("fast")
-  )
 
 
 def _get_thin_fast_ptx(device: wp.Device) -> bytes:
@@ -516,18 +597,6 @@ def _get_thin_fast_ptx(device: wp.Device) -> bytes:
   arch = ptx_arch(device)
   return _FAST_CACHE.get_ptx(
     arch, thin_fast_programs.build_thin_fast, arch, fast_ptx_key(arch), kernel_code.program_digest("fast")
-  )
-
-
-def start_thin_fast_alpha_ptx_compile(device: wp.Device) -> PtxCompile | None:
-  """Starts compiling the lazy `FAST_ALPHA_TAIL` companion OptiX PTX for `device` in background."""
-  arch = ptx_arch(device)
-  return _FAST_ALPHA_CACHE.start_ptx(
-    arch,
-    thin_fast_programs.build_thin_fast_alpha,
-    arch,
-    fast_ptx_key(arch, alpha_tail=True),
-    kernel_code.program_digest("fast"),
   )
 
 
@@ -574,14 +643,6 @@ def _get_thin_fast_ptx_and_module(
   ptx = _get_thin_fast_ptx(device)
   mod = _get_thin_fast_module(ctx, device, ptx, caps=caps, max_registers=max_registers, bound=bound)
   return ptx, mod
-
-
-def start_thin_ptx_compile(device: wp.Device) -> PtxCompile | None:
-  """Starts compiling the single fixed thin OptiX PTX for `device` in the background."""
-  arch = ptx_arch(device)
-  return _THIN_CACHE.start_ptx(
-    arch, thin_programs.build_thin, arch, thin_ptx_key(arch), kernel_code.program_digest("thin")
-  )
 
 
 def _get_thin_ptx_and_module(
@@ -1188,7 +1249,7 @@ class OptixThinFastPipeline(_OptixBoundPipelineBase):
     *,
     max_registers: int = FAST_MAX_REGISTERS,
     bound: BoundEntries | None = None,
-    prelink_locked_exposure: bool = True,
+    prelink_locked_exposure: bool = False,
   ) -> None:
     """Stores direct `__constant__` `FastLaunchParams` (cached when unchanged) and launches."""
     if count <= 0:
@@ -1219,20 +1280,30 @@ class OptixThinFastRichPipeline(_OptixBoundPipelineBase):
   def __init__(self, scene: accel.OptixScene, device: wp.Device) -> None:
     """Initializes the lazy per-kind rich companion pipeline (compiles ZERO PTX until launched)."""
     super().__init__(scene, device, thin_fast_rich_programs.rich_params_size())
-    self._ptx_by_kind: dict[tuple[RichKind, bool], bytes] = {}
-    self._entries_by_kind: dict[tuple[RichKind, bool], dict[str, str]] = {}
+    self._ptx_by_kind: dict[tuple[RichKind, bool, bool, bool, bool], bytes] = {}
+    self._entries_by_kind: dict[tuple[RichKind, bool, bool, bool, bool], dict[str, str]] = {}
 
-  def _ensure_kind(self, kind: RichKind, *, aniso: bool = False) -> tuple[bytes, dict[str, str]]:
-    """Lazily compiles/caches the split PTX and parses its entry names for `(kind, aniso)`."""
+  def _ensure_kind(
+    self,
+    kind: RichKind,
+    *,
+    aniso: bool = False,
+    ies: bool = False,
+    light_bvh: bool = False,
+    light_linking: bool = False,
+  ) -> tuple[bytes, dict[str, str]]:
+    """Lazily compiles/caches split PTX and entry names for `(kind, aniso, ies, bvh, link)`."""
     use_aniso = aniso and kind not in (RICH_KIND_BOUNCE, RICH_KIND_GLASS_BOUNCE)
-    kkey = (kind, use_aniso)
+    kkey = (kind, use_aniso, ies, light_bvh, light_linking)
     ptx = self._ptx_by_kind.get(kkey)
     entries = self._entries_by_kind.get(kkey)
     if ptx is not None and entries is not None:
       return ptx, entries
     if device_caps(self.device).capturing():
       raise RuntimeError(f"lazy rich OptiX PTX ({kind}) must be compiled outside a capture first")
-    ptx = _get_thin_fast_rich_ptx(self.device, kind, aniso=use_aniso)
+    ptx = _get_thin_fast_rich_ptx(
+      self.device, kind, aniso=use_aniso, ies=ies, light_bvh=light_bvh, light_linking=light_linking
+    )
     custom_shadows = (False, True)
     required = [RICH_RAYGEN_BY_KIND[kind], "__miss__render", "__closesthit__triangle", "__closesthit__custom"]
     for shared, hkind in HitGroups.of(self.scene).members():
@@ -1247,22 +1318,35 @@ class OptixThinFastRichPipeline(_OptixBoundPipelineBase):
     return ptx, entries
 
   def _ensure_module_bundle(
-    self, kind: RichKind, max_registers: int, bound: BoundEntries, *, aniso: bool = False
+    self,
+    kind: RichKind,
+    max_registers: int,
+    bound: BoundEntries,
+    *,
+    aniso: bool = False,
+    ies: bool = False,
+    light_bvh: bool = False,
+    light_linking: bool = False,
   ) -> _FastModuleBundle:
     use_aniso = aniso and kind not in (RICH_KIND_BOUNCE, RICH_KIND_GLASS_BOUNCE)
-    mkey = (kind, use_aniso, max_registers, bound)
+    mkey = (kind, use_aniso, ies, light_bvh, light_linking, max_registers, bound)
     bundle = self._mod_bundles.get(mkey)
     if bundle is not None:
       return bundle
     if device_caps(self.device).capturing():
       raise RuntimeError("lazy rich OptiX module bundle must be built outside a capture first")
-    ptx, entries = self._ensure_kind(kind, aniso=use_aniso)
+    ptx, entries = self._ensure_kind(
+      kind, aniso=use_aniso, ies=ies, light_bvh=light_bvh, light_linking=light_linking
+    )
     mod = _get_thin_fast_rich_module(
       self._ctx,
       self.device,
       ptx,
       kind=kind,
       aniso=use_aniso,
+      ies=ies,
+      light_bvh=light_bvh,
+      light_linking=light_linking,
       caps=self._caps,
       max_registers=max_registers,
       bound=bound,
@@ -1285,16 +1369,33 @@ class OptixThinFastRichPipeline(_OptixBoundPipelineBase):
     return bundle
 
   def _ensure_pipeline(
-    self, program: str, max_registers: int, bound: BoundEntries, *, aniso: bool = False
+    self,
+    program: str,
+    max_registers: int,
+    bound: BoundEntries,
+    *,
+    aniso: bool = False,
+    ies: bool = False,
+    light_bvh: bool = False,
+    light_linking: bool = False,
   ) -> str:
     kind = rich_kind_for_program(program)
     use_aniso = aniso and kind not in (RICH_KIND_BOUNCE, RICH_KIND_GLASS_BOUNCE)
-    token = self.variant_token(program, max_registers, bound, suffix="aniso" if use_aniso else "")
+    suffix = rich_variant_suffix(kind, aniso=use_aniso, ies=ies, light_bvh=light_bvh, light_linking=light_linking)
+    token = self.variant_token(program, max_registers, bound, suffix=suffix)
     if token not in self.pipelines:
       if device_caps(self.device).capturing():
         raise RuntimeError(f"lazy rich OptiX pipeline {program} must be linked outside a capture first")
-      bundle = self._ensure_module_bundle(kind, max_registers, bound, aniso=use_aniso)
-      self._link_bound_token(token, program, bundle, self._entries_by_kind[(kind, use_aniso)])
+      bundle = self._ensure_module_bundle(
+        kind,
+        max_registers,
+        bound,
+        aniso=use_aniso,
+        ies=ies,
+        light_bvh=light_bvh,
+        light_linking=light_linking,
+      )
+      self._link_bound_token(token, program, bundle, self._entries_by_kind[(kind, use_aniso, ies, light_bvh, light_linking)])
     return token
 
   def launch(
@@ -1306,8 +1407,11 @@ class OptixThinFastRichPipeline(_OptixBoundPipelineBase):
     *,
     max_registers: int = RICH_MAX_REGISTERS,
     bound: BoundEntries | None = None,
-    prelink_locked_exposure: bool = True,
+    prelink_locked_exposure: bool = False,
     aniso: bool = False,
+    ies: bool = False,
+    light_bvh: bool = False,
+    light_linking: bool = False,
   ) -> None:
     """Stores direct `__constant__` `RichLaunchParams` (cached when unchanged) and launches."""
     if count <= 0:
@@ -1321,7 +1425,15 @@ class OptixThinFastRichPipeline(_OptixBoundPipelineBase):
       max_registers=max_registers,
       eff_bound=eff_bound,
       bound_fn=rich_bound_entries,
-      ensure_fn=lambda prog, regs, bnd: self._ensure_pipeline(prog, regs, bnd, aniso=aniso),
+      ensure_fn=lambda prog, regs, bnd: self._ensure_pipeline(
+        prog,
+        regs,
+        bnd,
+        aniso=aniso,
+        ies=ies,
+        light_bvh=light_bvh,
+        light_linking=light_linking,
+      ),
       prelink_locked_exposure=prelink_locked_exposure,
     )
 
@@ -1888,12 +2000,9 @@ class OptixThinTracer:
     prog = fast_raygen_name(textured=textured, coated=coated)
     arch = int(getattr(device_caps(self.device), "arch", 0))
     max_regs = fast_max_registers(coated=coated, arch=arch)
-    prelink_locked = bool(
-      ctx.settings.auto_exposure()
-      and ctx.settings.exposure.adaptation == "locked"
-      and not ctx.settings.deferred_without_auto()
-      and ctx.settings.outputs.hdr is None
-    )
+    # Skip redundant Frame-1 locked-exposure double `optixModuleCreate`: `Renderer.capture()`
+    # disables `_exposure_locked` (`_capture_disable_exposure_lock=True`), and eager Frame 2
+    # compiles `skip_display=2` lazily outside capture if exposure actually locks.
     pipe.launch(
       prog,
       p,
@@ -1901,7 +2010,7 @@ class OptixThinTracer:
       self.cut_fn,
       max_registers=max_regs,
       bound=bound,
-      prelink_locked_exposure=prelink_locked,
+      prelink_locked_exposure=False,
     )
     if alpha_blend:
       pipe.launch(
@@ -1911,7 +2020,7 @@ class OptixThinTracer:
         self.cut_fn,
         max_registers=112,
         bound=bound,
-        prelink_locked_exposure=prelink_locked,
+        prelink_locked_exposure=False,
       )
 
   def render_inline_rich(  # noqa: C901, PLR0915 (populates/caches direct __constant__ RichLaunchParams)
@@ -1942,6 +2051,7 @@ class OptixThinTracer:
     light_panels: bool = False,
     light_linking: bool = False,
     light_bvh: bool = False,
+    ies: bool | None = None,
     aniso: bool = False,
     soft_shadows: bool = False,
     soft_filter: bool = False,
@@ -2298,6 +2408,7 @@ class OptixThinTracer:
       bound = rich_bound_entries(p)
       self._rich_params_cache = (rich_key, p, bound, total_threads, (geo, mats, lit, cams, env, out))
 
+    use_ies = bool(lit.bits & toggles.CLASS_IES) if ies is None else ies
     prog = RICH_GLASS_OPAQUE if use_glass_opaque_only else rich_raygen_name(spp=spp, glass=glass)
     arch = int(getattr(device_caps(self.device), "arch", 0))
     textured = bool(ctx.effective.textures)
@@ -2309,12 +2420,6 @@ class OptixThinTracer:
       light_grid=light_grid,
       arch=arch,
       textured=textured,
-    )
-    prelink_locked = bool(
-      ctx.settings.auto_exposure()
-      and ctx.settings.exposure.adaptation == "locked"
-      and not ctx.settings.deferred_without_auto()
-      and ctx.settings.outputs.hdr is None
     )
     sw0 = ctx.cameras.sizes[0][0] if uniform_tiled else 0
     sh0 = ctx.cameras.sizes[0][1] if uniform_tiled else 0
@@ -2371,8 +2476,11 @@ class OptixThinTracer:
               self.cut_fn,
               max_registers=opaque_regs,
               bound=bound,
-              prelink_locked_exposure=prelink_locked,
+              prelink_locked_exposure=False,
               aniso=aniso,
+              ies=use_ies,
+              light_bvh=light_bvh,
+              light_linking=light_linking,
             )
           pipe.launch(
             prog,
@@ -2381,8 +2489,11 @@ class OptixThinTracer:
             self.cut_fn,
             max_registers=max_regs,
             bound=bound,
-            prelink_locked_exposure=prelink_locked,
+            prelink_locked_exposure=False,
             aniso=aniso,
+            ies=use_ies,
+            light_bvh=light_bvh,
+            light_linking=light_linking,
           )
           if use_2pass_refl:
             assert rq is not None
@@ -2395,7 +2506,10 @@ class OptixThinTracer:
               self.cut_fn,
               max_registers=bounce_regs,
               bound=bound,
-              prelink_locked_exposure=prelink_locked,
+              prelink_locked_exposure=False,
+              ies=use_ies,
+              light_bvh=light_bvh,
+              light_linking=light_linking,
             )
             if glass:
               assert k_res_glass is not None
@@ -2440,8 +2554,11 @@ class OptixThinTracer:
         self.cut_fn,
         max_registers=max_regs,
         bound=bound,
-        prelink_locked_exposure=prelink_locked,
+        prelink_locked_exposure=False,
         aniso=aniso,
+        ies=use_ies,
+        light_bvh=light_bvh,
+        light_linking=light_linking,
       )
       if use_spp_accum:
         wp.launch(

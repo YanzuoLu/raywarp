@@ -184,6 +184,9 @@ from raywarp.core.trace.optix.thin_optix import (
   _get_thin_ptx_and_module as _get_thin_ptx_and_module,
 )
 from raywarp.core.trace.optix.thin_optix import (
+  precompile_ptx as precompile_ptx,
+)
+from raywarp.core.trace.optix.thin_optix import (
   reset_thin_compile_count as reset_thin_compile_count,
 )
 from raywarp.core.trace.optix.thin_optix import (
@@ -197,15 +200,6 @@ from raywarp.core.trace.optix.thin_optix import (
 )
 from raywarp.core.trace.optix.thin_optix import (
   reset_thin_fast_rich_ptx_compile_count as reset_thin_fast_rich_ptx_compile_count,
-)
-from raywarp.core.trace.optix.thin_optix import (
-  start_thin_fast_ptx_compile as start_thin_fast_ptx_compile,
-)
-from raywarp.core.trace.optix.thin_optix import (
-  start_thin_fast_rich_ptx_compile as start_thin_fast_rich_ptx_compile,
-)
-from raywarp.core.trace.optix.thin_optix import (
-  start_thin_ptx_compile as start_thin_ptx_compile,
 )
 from raywarp.core.trace.optix.thin_optix import (
   thin_compile_count as thin_compile_count,
@@ -1347,6 +1341,7 @@ class WavefrontRenderer:
           light_panels=eff.any_rgb and not eff.unlit and eff.light_panels,
           light_linking=eff.any_rgb and not eff.unlit and (eff.light_linking or ctx.tables.linking_active),
           light_bvh=has_light_bvh,
+          ies=eff.any_rgb and not eff.unlit and eff.ies,
           aniso=eff.any_rgb and eff.textures and eff.anisotropy > 1,
           soft_shadows=has_soft_shadows,
           soft_filter=has_soft_filter,

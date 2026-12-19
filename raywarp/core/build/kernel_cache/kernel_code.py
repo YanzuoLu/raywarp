@@ -13,13 +13,16 @@ names by a content hash of their generated code: nothing needs an external diges
 
 from __future__ import annotations
 
+import ast
 import functools
 import hashlib
 import importlib
 import importlib.util
+import sys
 from pathlib import Path
 from typing import Final, Literal
 
+from raywarp.cache.code_digest import strip_docstrings, tree_digest
 from raywarp.cache.code_version import CODE_SUFFIXES, code_digest, code_files
 
 # Packages whose every module is OptiX-reachable kernel code (device functions, their factories
@@ -209,17 +212,24 @@ def sources(scope: OptixProgramScope = "all") -> dict[str, Path]:
   `PTX_MODULES`): its path."""
   out: dict[str, Path] = {}
   for package in PTX_PACKAGES:
-    spec = importlib.util.find_spec(package)
-    roots = None if spec is None else spec.submodule_search_locations
+    mod = sys.modules.get(package)
+    roots = getattr(mod, "__path__", None) if mod is not None else None
+    if not roots:
+      spec = importlib.util.find_spec(package)
+      roots = None if spec is None else spec.submodule_search_locations
     if not roots:
       raise ModuleNotFoundError(f"{package} (kernel_code.PTX_PACKAGES) is not a package")
     for root in map(Path, roots):
       out |= {f"{package}/{f.relative_to(root).as_posix()}": f for f in sorted(root.rglob("*")) if _code(f)}
   for name in PTX_MODULES:
-    spec = importlib.util.find_spec(name)
-    if spec is None or spec.origin is None:
+    mod = sys.modules.get(name)
+    origin = getattr(mod, "__file__", None) if mod is not None else None
+    if origin is None:
+      spec = importlib.util.find_spec(name)
+      origin = None if spec is None else spec.origin
+    if origin is None:
       raise ModuleNotFoundError(f"{name} (kernel_code.PTX_MODULES) is not a module")
-    out[name.replace(".", "/") + ".py"] = Path(spec.origin)
+    out[name.replace(".", "/") + ".py"] = Path(origin)
   excludes = _SCOPE_EXCLUDES[scope]
   if not excludes:
     return out
@@ -257,6 +267,114 @@ def program_digest(scope: OptixProgramScope = "all") -> str:
   (`"thin"`, `"fast"`, `"rich"`, or `"all"`)."""
   h = hashlib.blake2b(digest_size=12)
   h.update(_sources_digest(scope).encode())
+  h.update(b"\0")
+  for name, value in _constants():
+    h.update(f"{name}\0".encode() + value + b"\0")
+  return h.hexdigest()
+
+
+_RICH_SRC_KEY: Final = "raywarp.core.trace.optix.device/thin_fast_rich_programs.py"
+
+
+def _eval_rich_kind_guard(node: ast.expr, env: dict[str, bool]) -> bool | None:
+  """Evaluates a boolean guard over known `build_thin_fast_rich_kind` kind flags, or `None`."""
+  if isinstance(node, ast.Name):
+    return env.get(node.id)
+  if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+    val = _eval_rich_kind_guard(node.operand, env)
+    return None if val is None else not val
+  if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
+    vals = [_eval_rich_kind_guard(v, env) for v in node.values]
+    if any(v is None for v in vals):
+      return None
+    return all(vals) if isinstance(node.op, ast.And) else any(vals)
+  return None
+
+
+def _prune_rich_kind_ast(data: bytes, kind: str) -> str:
+  """Returns canonical docstring-stripped AST digest of `thin_fast_rich_programs.py` with
+  top-level branches inside `build_thin_fast_rich_kind` statically unreachable for `kind`
+  stripped (editing `bounce` never invalidates `refl`/`glass`/`spp` PTX caches)."""
+  is_refl = kind == "refl"
+  is_glass = kind == "glass"
+  is_glass_opaque = kind == "glass_opaque"
+  is_spp = kind == "spp"
+  is_bounce = kind == "bounce"
+  is_glass_bounce = kind == "glass_bounce"
+  is_any_bounce = is_bounce or is_glass_bounce
+  is_any_glass = is_glass or is_glass_opaque or is_glass_bounce
+  need_bounce_shader = is_spp or is_any_bounce
+  env = {
+    "is_refl": is_refl,
+    "is_glass": is_glass,
+    "is_glass_opaque": is_glass_opaque,
+    "is_spp": is_spp,
+    "is_bounce": is_bounce,
+    "is_glass_bounce": is_glass_bounce,
+    "is_any_bounce": is_any_bounce,
+    "is_any_glass": is_any_glass,
+    "need_bounce_shader": need_bounce_shader,
+  }
+  tree = strip_docstrings(data)
+  for stmt in tree.body:
+    if isinstance(stmt, ast.FunctionDef) and stmt.name == "build_thin_fast_rich_kind":
+      new_body: list[ast.stmt] = []
+      for sub in stmt.body:
+        if isinstance(sub, ast.If):
+          cond = _eval_rich_kind_guard(sub.test, env)
+          if cond is True:
+            new_body.extend(sub.body)
+            continue
+          if cond is False:
+            new_body.extend(sub.orelse)
+            continue
+        new_body.append(sub)
+      stmt.body = new_body or [ast.Pass()]
+      break
+  return tree_digest(tree)
+
+
+@functools.cache
+def _rich_kind_sources_digest(kind: str, ies: bool, light_bvh: bool, light_linking: bool) -> str:
+  """Cached per-kind, per-feature AST-normalized digest for split rich OptiX PTX."""
+  is_any_glass = kind in ("glass", "glass_opaque", "glass_bounce")
+  excludes: list[str] = []
+  if not ies:
+    excludes.extend(("raywarp.core.shade/lights/ies.py", "raywarp.core.shade/lights/ies_table.py"))
+  if not light_bvh and not light_linking:
+    excludes.append("raywarp.core.shade/lights/bvh.py")
+  if not is_any_glass:
+    excludes.append("raywarp.core.kernels/layer.py")
+  if kind not in ("refl", "glass_opaque"):
+    excludes.append("raywarp.core.shade/shadows/compaction.py")
+  files: list[tuple[str, bytes]] = []
+  rich_part = ""
+  for name, path in sorted(sources("rich").items()):
+    if any(name == ex or name.startswith(ex) for ex in excludes):
+      continue
+    if name == _RICH_SRC_KEY:
+      rich_part = _prune_rich_kind_ast(path.read_bytes(), kind)
+    else:
+      files.append((name, path.read_bytes()))
+  h = hashlib.blake2b(digest_size=12)
+  h.update(code_digest(files).encode())
+  h.update(b"\0")
+  h.update(rich_part.encode())
+  return h.hexdigest()
+
+
+def rich_program_digest(
+  kind: str,
+  *,
+  ies: bool = False,
+  light_bvh: bool = False,
+  light_linking: bool = False,
+) -> str:
+  """Per-kind, per-feature AST-normalized digest for split rich OptiX PTX so editing one rich
+  kind (e.g. `bounce`) or an unused feature (`ies`, `bvh`, `layer`) never invalidates other
+  rich PTX caches."""
+  h = hashlib.blake2b(digest_size=12)
+  h.update(_rich_kind_sources_digest(kind, ies, light_bvh, light_linking).encode())
   h.update(b"\0")
   for name, value in _constants():
     h.update(f"{name}\0".encode() + value + b"\0")
