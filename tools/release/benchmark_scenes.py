@@ -1,5 +1,5 @@
 """The public benchmark's scene files on the public assets bucket (`blanchon/raywarp-assets`,
-tools/prebuilt/buckets.env's ASSETS_BUCKET; `benchmarks/run.py` downloads them), one directory per
+`benchmarks.run.ASSETS_BUCKET`; `benchmarks/run.py` downloads them), one directory per
 scene-file version (`benchmarks/<key>/`, `benchmarks.run.key()`: v<.rayw format>-c<USD converter>).
 
   python -m tools.release.benchmark_scenes layout SRC OUT    # SRC: franka.tar, showcase.rayw,
@@ -9,11 +9,10 @@ scene-file version (`benchmarks/<key>/`, `benchmarks.run.key()`: v<.rayw format>
 
 `layout`: SRC's scene files and their cameras (built by the development repository's
 public-scenes script) become `OUT/benchmarks/<key>/`: each xz-compressed and
-`files.json` (their sha256 and size decompressed), the layout the kernel store reads
+`files.json` (their sha256 and size decompressed), the layout the asset store reads
 (`raywarp/core/build/kernel_cache/store.py`). `publish`: uploads it, files.json last, and refuses
 a key the bucket already holds (a published version is never written again: new scene content
-needs a new converter or format version). Run by the release pipeline after the kernels'
-(`.github/workflows/kernels.yml`), never by hand without the user's go.
+needs a new converter or format version). Never run `publish` without the user's go.
 """
 
 from __future__ import annotations

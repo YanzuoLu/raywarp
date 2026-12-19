@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.4.0 (unreleased)
+## 0.4.0
+
+### Highlights
+
+- **Split-PTX pure-Python Warp / OptiX engine**: replaced the legacy prebuilt-kernel bundle pipeline with locally cached split-PTX OptiX programs, inline OptiX fast/rich gates (unlit, `coat_normal`, `shadow_budget <= 4`, hardware any-hit `light_linking`, IES profiles, stackless cone-bounded `LightBVH`), OptiX 9.0 `optixTraverse` shadows, and unified CPU/SW/Wavefront paths with multi-core CPU banding.
+- **Performance & VRAM**: default quality-first BC7/BC5/BC4 texture compression, chunked reflection/glass/penumbra and Neural TSR VRAM reductions, zero-spill half-res Contact AO, shared-memory-tiled `R11G11B10F` TAA with pre-TAA Bloom fusion, inline SVGF guide export, FP16 internal motion vectors, AOV-only light bypass, and Pareto-tuned `FAST`/`BALANCED`/`QUALITY` presets.
+- **Built-in profiler SDK**: per-stage GPU/CPU attribution, interval VRAM tracking, fallback/PTX audit, pixel utilization, launch counters, diffing, sweeps, and scaling diagnostics (`raywarp.profiler`).
+- **Temporal, GI & robotics stability**: camera-cut detection, deformable motion vectors, analytic TSR 0.5x stability, scale invariance (`1e-4..1e4 m`), static slanted-wall TAA occlusion fix, periodic GI preparation before end-to-end physics + render + policy CUDA graph capture, and P0/P1 GPU/CPU memory-safety hardening (UAF, OOB, int32 overflow, and VRAM leak fixes).
+- **CI & packaging**: `pillow` promoted to core dependencies, optional `meshopt` extra, CPU GitHub CI (`ruff`, `pyrefly`, contract tests, fast unit tests), and streamlined PyPI wheel/sdist release workflow with MDL smoke tests.
 
 ### Breaking changes
 
@@ -62,9 +70,6 @@
 - **`tools/video` is the library module `raywarp.video`** (`from raywarp.video import
   recorder`, unchanged API; NVENC through the new `video` extra); `tools/gltf_to_usd.py` and
   `tools/gltf_to_mjcf.py` are `raywarp convert` and the module `raywarp.integrations.mujoco.from_gltf`.
-- **No lint / test / type-check workflows in GitHub CI** (`.github/workflows/ci.yml` removed):
-  the gates are run by developers (docs/DEVELOPMENT.md section 4.3); the release workflow builds
-  and publishes the wheels.
 
 - **Packaging: `dev` and `bench` are dependency groups (PEP 735), no longer extras.** `pip install
   "raywarp[dev]"` / `uv sync --extra dev` become `uv sync` (the `dev` group is uv's default) and
