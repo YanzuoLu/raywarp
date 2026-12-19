@@ -28,7 +28,16 @@ import warp as wp
 from raywarp._base.named import construct_named, field_value
 from raywarp._base.types import LightType
 from raywarp.core.kernels.abi import structs as kernel_structs
-from raywarp.core.kernels.abi.output_layout import BUFFER_BITS, OUT_HDR, OUT_HDR_SQRT, BufferKind, FlowStatus, layout_of
+from raywarp.core.kernels.abi.output_layout import (
+  BUFFER_BITS,
+  OUT_HDR,
+  OUT_HDR_SQRT,
+  OUT_RGBA,
+  BufferKind,
+  FlowStatus,
+  OutputLayout,
+  layout_of,
+)
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.scene.images.colorspace import REC709_Y, ColorSpace
 from raywarp.scene.model.types import LightId
@@ -358,10 +367,15 @@ class Buffers[NWorld: IntVar]:
     sizes: Sequence[tuple[int, int]],
     device: wp.Device,
     arrays: Mapping[str, AnyDeviceArray] | None = None,
+    skip_rgb: bool = False,
   ) -> None:
     """Allocates (or binds, `arrays`) the buffers of `outputs` for cameras of `sizes`
-    ((width, height) each) on `device`, and the kernels' table of them."""
-    self.layout = layout_of(outputs)
+    ((width, height) each) on `device`, and the kernels' table of them (`skip_rgb`: drop dead LR
+    `rgb` allocation when deferred display writes HR display outputs directly)."""
+    layout = layout_of(outputs)
+    if skip_rgb:
+      layout = OutputLayout(bits=layout.bits & ~OUT_RGBA, half=layout.half)
+    self.layout = layout
     self.device = device
     self.sizes = list(sizes)
     if not self.sizes:
@@ -371,7 +385,11 @@ class Buffers[NWorld: IntVar]:
     w0, h0 = self.sizes[0]
     self.shape = (nworld, len(self.sizes), h0, w0) if len(set(self.sizes)) == 1 else None
     self._flat = (nworld, total)
-    self._specs = {b.name: b for b in buffer_specs(outputs)}
+    specs = {b.name: b for b in buffer_specs(outputs)}
+    if skip_rgb and "rgb" in specs:
+      rgb_spec = specs["rgb"]
+      specs["rgb"] = dataclasses.replace(rgb_spec, on=False, view=None)
+    self._specs = specs
     self._bindable = self.bindable(outputs)
     self._own: dict[str, AnyDeviceArray] = {}
     self._struct: tuple[tuple[object, ...], kernel_structs.OutputArrays] | None = None

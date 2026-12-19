@@ -23,6 +23,7 @@ from raywarp._base.types import CameraSlot, RenderOrder
 from raywarp.core.build.kernel_cache import module_hash
 from raywarp.core.build.variants.resolve import RenderCaps, resolve_features
 from raywarp.core.kernels.abi import structs as kernel_structs
+from raywarp.core.kernels.abi.output_layout import OUT_RGBA, OutputLayout, layout_of
 from raywarp.core.outputs import first_image
 from raywarp.core.outputs.render_outputs import Buffers, RenderOutputs, camera_view, shadow_light
 from raywarp.core.pipeline import bake_keys, graph, profiler
@@ -378,7 +379,7 @@ class Renderer[S](RendererControls[S]):
     binding = scene.binding
     self._rig = CameraRig(scene, self.cameras, nworld=self.nworld, width=self.width, height=self.height)
     bound = dict(output_arrays) if output_arrays is not None else None
-    self._buffers = self._new_buffers(self._written_outputs(self.settings), bound)
+    self._buffers = self._new_buffers(self._hr_outputs(self.settings), bound)
     scene.deformables.check_materials(scene.nmaterial)
     self._names = sharing.instance_names(scene)
     binding_slots = binding.slots(None)
@@ -558,6 +559,7 @@ class Renderer[S](RendererControls[S]):
       or new.grading.enabled != old.grading.enabled
       or (self._exposure_locked and (new.deferred_without_auto() or new.grading.enabled))
       or self._written_outputs(new) != self._written_outputs(old)
+      or self._hr_outputs(new) != self._hr_outputs(old)
     ):
       return False
     self.settings = new
@@ -597,8 +599,8 @@ class Renderer[S](RendererControls[S]):
     """Switches from settings `old` to `new`: their output buffers (`buffers` when given, else new
     ones keeping the bindings of the buffers that stay on), the default exposure, the Features."""
     self.settings = new
-    kinds = self._written_outputs(new)
-    if new.outputs != old.outputs or kinds != self._written_outputs(old):
+    kinds = self._hr_outputs(new)
+    if new.outputs != old.outputs or kinds != self._hr_outputs(old):
       if buffers is None:
         on = Buffers.bindable(kinds)
         buffers = self._new_buffers(kinds, {k: a for k, a in self._buffers.bound.items() if k in on})
@@ -754,9 +756,13 @@ class Renderer[S](RendererControls[S]):
         self._lr_buffers = None
       else:
         self._lr_rig.set_outputs(s.outputs, depth_with_rgb=s.depth_with_rgb(), seg_with_rgb=s.seg_with_rgb())
-      kinds = self._written_outputs(s)
-      if self._lr_buffers is None or self._lr_buffers.layout != self._buffers.layout or self._lr_buffers.sizes != lr_sizes:
-        self._lr_buffers = Buffers(kinds, nworld=self.nworld, sizes=lr_sizes, device=self.device)
+      lr_kinds = self._lr_outputs(s)
+      lr_skip_rgb = lr_kinds.rgb is None
+      lr_layout = layout_of(lr_kinds)
+      if lr_skip_rgb:
+        lr_layout = OutputLayout(bits=lr_layout.bits & ~OUT_RGBA, half=lr_layout.half)
+      if self._lr_buffers is None or self._lr_buffers.layout != lr_layout or self._lr_buffers.sizes != lr_sizes:
+        self._lr_buffers = Buffers(lr_kinds, nworld=self.nworld, sizes=lr_sizes, device=self.device, skip_rgb=lr_skip_rgb)
     else:
       self._lr_rig = None
       self._lr_buffers = None
@@ -1007,7 +1013,7 @@ class Renderer[S](RendererControls[S]):
       if input_space is not None
       else (self._lut.input_space if self._lut is not None else self.settings.grading.lut_input_space)
     )
-    if effective_space == "log_hdr" and lut is not None and not self._buffers.layout.has("hdr"):
+    if effective_space == "log_hdr" and lut is not None and not self._trace_buffers().layout.has("hdr"):
       raise ValueError(
         "log_hdr LUT input_space requires an HDR render pass "
         "(e.g. Grading(lut=..., lut_input_space='log_hdr'), auto exposure, grading.enabled=True, or Outputs including 'hdr')"
@@ -1793,6 +1799,31 @@ class Renderer[S](RendererControls[S]):
     """Whether projected screen-space decals are currently installed."""
     return self._decals is not None and self._decals.shape[1] > 0
 
+  def _hr_outputs(self, settings: RenderSettings) -> Outputs:
+    """Outputs allocated at HR in `self._buffers`. When `aa.scale < 1.0` (TSR upsampling), tracing
+    writes internal G-buffers (`hdr`, `depth`, `motion`, `flow_status`) into `self._lr_buffers`, so
+    HR `self._buffers` allocates ONLY user-requested outputs (saving ~2.4 GiB dead VRAM at 512w)
+    unless an HR effect (`sss`, post-DoF, decals, motion blur) requires HR internal G-buffers."""
+    if (
+      settings.tsr_enabled()
+      and float(settings.aa.scale) < 1.0
+      and not self._decals_active()
+      and settings.post.sss_strength <= 0.0
+      and not (settings.post.dof_aperture > 0.0 and settings.post.dof_mode == "post")
+      and settings.sensor.motion_blur <= 0.0
+    ):
+      return settings.outputs
+    return self._written_outputs(settings)
+
+  def _lr_outputs(self, settings: RenderSettings) -> Outputs:
+    """Outputs allocated at LR in `self._lr_buffers` when `aa.scale < 1.0`: skips dead LR `rgb`
+    and `luminance` buffers when deferred display writes HR display outputs directly (and coverage
+    alpha is not needed during LR tracing)."""
+    written = self._written_outputs(settings)
+    if settings.deferred_display() and (settings.outputs.rgb is None or not settings.outputs.rgb.alpha):
+      return dataclasses.replace(written, rgb=None, luminance=None)
+    return written
+
   def _written_outputs(self, settings: RenderSettings) -> Outputs:
     """Outputs written by the render kernels: `settings.written_outputs()` plus internal HDR for
     per-world grading/aberration and linear float32 `hdr`, `position`, and `normal` while
@@ -1971,7 +2002,7 @@ class Renderer[S](RendererControls[S]):
 
   def _reconfigure_decals(self, old_written: Outputs) -> None:
     """Rebuilds output buffers (if needed) and reconfigures imaging/backend when decals toggle."""
-    new_written = self._written_outputs(self.settings)
+    new_written = self._hr_outputs(self.settings)
     if new_written != old_written:
       on = Buffers.bindable(new_written)
       self._buffers = self._new_buffers(new_written, {k: a for k, a in self._buffers.bound.items() if k in on})
@@ -2367,6 +2398,60 @@ class Renderer[S](RendererControls[S]):
       taa_frame=tmp.frame,
     )
 
+  def _run_tsr_display(
+    self,
+    lr_out: kernel_structs.OutputArrays,
+    hr_out: kernel_structs.OutputArrays,
+    frame: Frame,
+    env: kernel_structs.EnvironmentArrays,
+    lut_table: wp.array[wp.vec3, [int, int]],
+    lut_indices: wp.array[int, [int]],
+    lut_params: wp.array[lut_lib.Lut3DParams, [1]],
+    graded_flag: int,
+    *,
+    ao: tuple[float, contact.Proxies] | None = None,
+    write_hr_hdr: bool = False,
+  ) -> None:
+    """Runs optional pre-TSR Contact AO + 32-world L2-chunked `Tsr.run(..., display=...)`, fusing
+    grading/tonemap/LUT/display directly into `tsr_resolve_hr_display` (`-1.35 ms`)."""
+    tsr = self._tsr
+    im = self._imaging
+    if tsr is None or self._history is None or im is None:
+      return
+    trace_rig = self._trace_rig()
+    tmp = self._history.struct
+    auto_scale = im.auto.scale if im.auto is not None else im.ones
+    nunit = self._tables.launch_worlds.shape[0] or self.nworld
+    if ao is not None:
+      sizes_wp = self._lr_sizes_wp if self._lr_sizes_wp is not None else im._sizes  # noqa: SLF001
+      contact.bin_proxies(ao[1], trace_rig.lens, sizes_wp, self.device)
+      contact.apply_hdr(
+        lr_out,
+        tmp,
+        ao[1],
+        trace_rig.lens,
+        trace_rig.sizes,
+        trace_rig.adr,
+        frame.exposure,
+        auto_scale,
+        ao[0],
+        self._tables.launch_worlds,
+        nunit,
+        self.device,
+      )
+    tsr.run(
+      lr_out,
+      tmp,
+      frame.exposure,
+      trace_rig.lens,
+      self._rig.lens,
+      hr_out=hr_out,
+      auto_scale=auto_scale,
+      worlds=self._tables.launch_worlds,
+      write_hr_hdr=write_hr_hdr,
+      display=(env, lut_table, lut_indices, lut_params, graded_flag),
+    )
+
   def _sss_mask(self) -> wp.array[wp.uint8, [int, int]] | None:
     """Compact per-pixel uint8 SSS mask written by the active Wavefront backend (None when off)."""
     wf = getattr(self._backend, "_wavefront", None)
@@ -2511,7 +2596,7 @@ class Renderer[S](RendererControls[S]):
       self._imaging_src_cache = (key, src)
     return src
 
-  def _run_imaging(self, frame: Frame, *, ctx: FrameContext[S] | None = None) -> None:
+  def _run_imaging(self, frame: Frame, *, ctx: FrameContext[S] | None = None) -> None:  # noqa: PLR0915 (deferred imaging orchestrator)
     """The deferred display over the frame's HDR image (`core/post/display/deferred.py`; none
     when off). When locked auto-exposure is the sole deferred stage, frame 0 meters and locks
     then flips `Params.skip_display = 2` so later frames write display RGB inline with zero
@@ -2580,13 +2665,38 @@ class Renderer[S](RendererControls[S]):
       sensor_pixel_on=sensor_pixel_on,
       per_world_aberration="sensor.aberration" in self.per_world_fields,
     )
+    can_fuse_tsr = deferred.can_fuse_tsr(
+      s,
+      has_tsr=self._tsr is not None,
+      has_history=self._history is not None,
+      sensor_pixel_on=sensor_pixel_on,
+      per_world_aberration="sensor.aberration" in self.per_world_fields,
+    )
     pre_display: Callable[[], deferred.Source | None] | None = None
     pre_display_applied_ao = False
     fused_taa: tuple[taa_lib.Taa, history_lib.Temporal] | None = None
+    fused_tsr: (
+      Callable[
+        [
+          kernel_structs.EnvironmentArrays,
+          wp.array[wp.vec3, [int, int]],
+          wp.array[int, [int]],
+          wp.array[lut_lib.Lut3DParams, [1]],
+          int,
+        ],
+        None,
+      ]
+      | None
+    ) = None
     if self._tsr is not None and self._history is not None:
-      pre_display = functools.partial(
-        self._run_tsr, lr_out, hr_out, frame, ao=ao, write_hr_hdr=(s.outputs.hdr is not None)
-      )
+      if can_fuse_tsr:
+        fused_tsr = functools.partial(
+          self._run_tsr_display, lr_out, hr_out, frame, ao=ao, write_hr_hdr=(s.outputs.hdr is not None)
+        )
+      else:
+        pre_display = functools.partial(
+          self._run_tsr, lr_out, hr_out, frame, ao=ao, write_hr_hdr=(s.outputs.hdr is not None)
+        )
       pre_display_applied_ao = ao is not None
     elif can_fuse_taa and self._taa is not None and self._history is not None:
       fused_taa = (self._taa, self._history.struct)
@@ -2609,6 +2719,7 @@ class Renderer[S](RendererControls[S]):
       pre_display=pre_display,
       pre_display_applied_ao=pre_display_applied_ao,
       fused_taa=fused_taa,
+      fused_tsr=fused_tsr,
       lut=self._lut if fuse_lut else None,
       handoff_lut=self._lut if sensor_handles_lut else None,
       force_graded=has_grading_pw,

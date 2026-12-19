@@ -402,7 +402,7 @@ def test_p1_2_auto_exposure_per_world_params_gen_and_key_remeter() -> None:
   src.kind = exposure_source.HDR
   src.hdr = hdr
   src.hdr16 = wp.zeros((1, 1), dtype=wp.vec3h, device=dev)
-  src.taa_history = wp.zeros((1, 1, 1), dtype=wp.vec4h, device=dev)
+  src.taa_history = wp.zeros((1, 1, 1), dtype=wp.uint32, device=dev)
   src.taa_frame = wp.zeros(1, dtype=int, device=dev)
   src.exposure = exp
   src.lens = lens_arr

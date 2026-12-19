@@ -44,6 +44,7 @@ from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.display import store_hdr
 from raywarp.core.post.display.helpers import read_hdr as _read_hdr
 from raywarp.core.post.display.helpers import unit_world as _unit_world
+from raywarp.core.post.exposure.source import pack_r11g11b10f_sqrt, unpack_r11g11b10f_sqrt
 from raywarp.core.post.grading import color
 from raywarp.core.post.temporal.state import HALF_MAX, Temporal, read_motion
 from raywarp.core.shade.ao import contact
@@ -161,24 +162,23 @@ def _clip_aabb(
 
 
 @wp.func
-def _prev_depth_consistent(
+def _prev_depth_consistent_z(
   # In:
   tmp: Temporal,
   w: int,
-  cur_slot: int,
   prev_slot: int,
   c_adr: int,
   width: int,
   height: int,
-  adr: int,
+  cur_z: float,
   px_prev: int,
   py_prev: int,
 ) -> bool:
   """Rejects history on visibility/scale pop-ins and sky<->foreground transitions while tolerating
-  sub-pixel Halton jitter across silhouettes via a 3x3 previous-depth fallback."""
+  sub-pixel Halton jitter across silhouettes via a 3x3 previous-depth fallback (uses already-loaded
+  `cur_z` instead of re-reading `tmp.gz[w, cur_slot, adr]`)."""
   if tmp.gz.shape[1] != 2:
     return True
-  cur_z = float(tmp.gz[w, cur_slot, adr])
   prev_z = float(tmp.gz[w, prev_slot, c_adr + py_prev * width + px_prev])
   if cur_z == 0.0 and prev_z == 0.0:
     return True
@@ -211,12 +211,13 @@ def _neighborhood_stats(
   lens: Lens,
   cur_tm: wp.vec3,
   ao_att: wp.vec3,
-) -> tuple[int, wp.vec3, wp.vec3, bool]:
-  """Returns `(closest_depth_adr, ycocg_mean, ycocg_stddev, is_depth_edge)` over the 3x3 window in
-  compressed YCoCg space (unweighted moments over tone-compressed samples, reusing `cur_tm` and
-  applying pre-TAA contact AO attenuation `ao_att`)."""
+) -> tuple[int, wp.vec3, wp.vec3, bool, float]:
+  """Returns `(closest_depth_adr, ycocg_mean, ycocg_stddev, is_depth_edge, center_z_clamped)` over
+  the 3x3 window in compressed YCoCg space (unweighted moments over tone-compressed samples,
+  reusing `cur_tm` and applying pre-TAA contact AO attenuation `ao_att`)."""
   best_z = float(1.0e30)
   max_z = float(0.0)
+  center_z = float(0.0)
   any_hit = bool(False)
   any_miss = bool(False)
   best_adr = cam_adr + y * width + x
@@ -248,6 +249,7 @@ def _neighborhood_stats(
       else:
         any_miss = True
       if kx == 0 and ky == 0:
+        center_z = wp.where(is_hit, wp.min(nz, wp.static(HALF_MAX)), 0.0)
         nycc = rgb_to_ycocg(cur_tm)
       elif hdr_sqrt:
         s = wp.vec3(vec3hs(out, out.table.hdr16)[w, nadr])
@@ -268,54 +270,47 @@ def _neighborhood_stats(
     wp.sqrt(wp.max(m2[2] * inv_n - mu[2] * mu[2], 0.0)),
   )
   is_depth_edge = (any_hit and any_miss) or (any_hit and (max_z - best_z) > 0.10 * wp.max(best_z, 1.0e-3))
-  return best_adr, mu, sigma, is_depth_edge
+  return best_adr, mu, sigma, is_depth_edge, center_z
 
 
 @wp.func(inline=True)
 def _pack_hdr(
   # In:
   c: wp.vec3,
-) -> wp.vec4h:
-  """Sanitizes and packs linear HDR as `sqrt(c)` in 64-bit aligned float16 `vec4h` (8 B/px; covers
-  `[3.6e-15, 4.29e9]` without clipping >65,504 nits or underflowing dark interiors, enabling
-  single `LDG.E.64` / `STG.E.64` transactions across 5-tap Catmull-Rom fetches)."""
-  s = color.sanitize_hdr(c)
-  return wp.vec4h(
-    wp.float16(wp.min(wp.sqrt(s[0]), wp.static(HALF_MAX))),
-    wp.float16(wp.min(wp.sqrt(s[1]), wp.static(HALF_MAX))),
-    wp.float16(wp.min(wp.sqrt(s[2]), wp.static(HALF_MAX))),
-    wp.float16(0.0),
-  )
+) -> wp.uint32:
+  """Sanitizes and packs linear HDR as `sqrt(c)` in unsigned `R11G11B10F` (`uint32`, 4 B/px;
+  covers `[3.6e-12, 4.16e9]` nits, halving TAA/TSR history VRAM and Catmull-Rom bandwidth vs
+  `vec4h`)."""
+  return pack_r11g11b10f_sqrt(c)
 
 
 @wp.func(inline=True)
 def _unpack_hdr(
   # In:
-  h: wp.vec4h,
+  h: wp.uint32,
 ) -> wp.vec3:
-  """Decodes sqrt-encoded 64-bit FP16 `vec4h` TAA history back to linear HDR."""
-  v = wp.vec3(float(h[0]), float(h[1]), float(h[2]))
-  return wp.cw_mul(v, v)
+  """Decodes `R11G11B10F` `sqrt(HDR)` (`uint32`, 4 B/px) TAA/TSR history back to linear HDR."""
+  return unpack_r11g11b10f_sqrt(h)
 
 
 @wp.func(inline=True)
 def _fetch_compressed(
   # In:
-  history: wp.array3d[wp.vec4h],
+  history: wp.array3d[wp.uint32],
   w: int,
   slot: int,
   idx: int,
   exp_s: float,
 ) -> wp.vec3:
-  """Fetches one sqrt-FP16 history texel into exposure-normalized log-luminance compressed space
-  (history was sanitized when packed, skipping redundant per-tap NaN/Inf sanitization)."""
+  """Fetches one R11G11B10F sqrt(HDR) history texel into exposure-normalized log-luminance
+  compressed space (history was sanitized when packed, skipping redundant sanitization)."""
   return _hdr_compress_clean(_unpack_hdr(history[w, slot, idx]) * exp_s)
 
 
 @wp.func
 def _sample_catmull_rom_5tap(
   # In:
-  history: wp.array3d[wp.vec4h],
+  history: wp.array3d[wp.uint32],
   w: int,
   slot: int,
   cam_adr: int,
@@ -392,66 +387,53 @@ def _taa_reset(
   # In:
   mask: wp.array1d[bool],
   # Out:
-  history: wp.array3d[wp.vec4h],
+  history: wp.array3d[wp.uint32],
   hist_len: wp.array3d[wp.uint8],
 ):
   """Zeroes TAA history buffers and lengths only for masked worlds (empty mask: all)."""
   w, i = wp.tid()
   if mask.shape[0] == 0 or mask[w]:
-    zero = wp.vec4h(wp.float16(0.0), wp.float16(0.0), wp.float16(0.0), wp.float16(0.0))
-    history[w, 0, i] = zero
-    history[w, 1, i] = zero
+    history[w, 0, i] = wp.uint32(0)
+    history[w, 1, i] = wp.uint32(0)
     hist_len[w, 0, i] = wp.uint8(0)
     hist_len[w, 1, i] = wp.uint8(0)
 
 
 @wp.func(inline=True)
-def resolve_pixel(  # noqa: PLR0915 (TAA resolve with variance clipping & coherent shadow rejection)
+def resolve_from_stats(
   # In:
   out: OutputArrays,
   tmp: Temporal,
-  lens: Lens,
   w: int,
-  c: int,
   c_adr: int,
-  i: int,
+  x: int,
+  y: int,
+  adr: int,
   width: int,
   height: int,
   exp_s: float,
   disp_exp: float,
-  ao_att: wp.vec3,
+  cur_hdr: wp.vec3,
+  cur_tm: wp.vec3,
+  cur_ycc: wp.vec3,
+  best_adr: int,
+  mu: wp.vec3,
+  sigma: wp.vec3,
+  is_depth_edge: bool,
+  cur_z_planar: float,
   # In / Out:
-  history: wp.array3d[wp.vec4h],
+  history: wp.array3d[wp.uint32],
   hist_len: wp.array3d[wp.uint8],
 ) -> wp.vec3:
-  """Resolves pixel `i` of camera `c` in world `w` with 5-tap Catmull-Rom history +
-  exposure-normalized log-luminance YCoCg 3x3 variance clipping (with optional pre-TAA contact AO
-  attenuation `ao_att`), writes ping-pong FP16 `history[w, cur_slot, adr]` and
-  `hist_len[w, cur_slot, adr]`, and returns the resolved exposed linear HDR (`resolved_hdr *
-  disp_exp`) for immediate display/grading without a write-back pass."""
-  adr = c_adr + i
+  """Resolves pixel `(x, y)` from precomputed 3x3 neighborhood stats (shared by scalar
+  `resolve_pixel` and 16x16 smem-tiled `deferred_taa_display`), writing `R11G11B10F` `history`
+  and `hist_len` and returning exposed linear HDR."""
   cur_slot = tmp.frame[w] % 2
   prev_slot = 1 - cur_slot
-  cur_hdr = wp.cw_mul(color.sanitize_hdr(_read_hdr(out, w, adr)), ao_att)
-  cur_tm = _hdr_compress_clean(cur_hdr * exp_s)
-
-  is_reset = tmp.reset_history[w] != wp.uint8(0) or tmp.count[w, c] == 0
-  if is_reset:
-    history[w, cur_slot, adr] = _pack_hdr(cur_hdr)
-    hist_len[w, cur_slot, adr] = wp.uint8(1)
-    return cur_hdr * disp_exp
-
-  y = i // width
-  x = i - y * width
-  best_adr, mu, sigma, is_depth_edge = _neighborhood_stats(
-    out, w, c_adr, x, y, width, height, exp_s, lens, cur_tm, ao_att
-  )
   mv = read_motion(tmp, w, best_adr)
   status = int(u8s(out, out.table.flow_status, 1)[w, best_adr])
   p_prev = wp.vec2(float(x) + 0.5, float(y) + 0.5) + mv
   in_bounds = p_prev[0] >= 0.0 and p_prev[1] >= 0.0 and p_prev[0] < float(width) and p_prev[1] < float(height)
-  # Sub-pixel Halton jitter across silhouettes marks edge pixels as `OCCLUDED` even when static;
-  # let YCoCg 3x3 variance AABB clipping handle disocclusions instead of resetting history on edges.
   valid_status = (
     status != wp.static(int(FlowStatus.UNKNOWN))
     and status != wp.static(int(FlowStatus.OUT_OF_FRAME))
@@ -460,7 +442,10 @@ def resolve_pixel(  # noqa: PLR0915 (TAA resolve with variance clipping & cohere
   px_prev = wp.clamp(int(wp.floor(p_prev[0])), 0, width - 1)
   py_prev = wp.clamp(int(wp.floor(p_prev[1])), 0, height - 1)
   prev_n = int(hist_len[w, prev_slot, c_adr + py_prev * width + px_prev])
-  depth_ok = _prev_depth_consistent(tmp, w, cur_slot, prev_slot, c_adr, width, height, adr, px_prev, py_prev)
+  cur_gz = cur_z_planar
+  if out_on(out.bits, wp.static(OUT_DEPTH_RADIAL)) and tmp.gz.shape[1] == 2:
+    cur_gz = float(tmp.gz[w, cur_slot, adr])
+  depth_ok = _prev_depth_consistent_z(tmp, w, prev_slot, c_adr, width, height, cur_gz, px_prev, py_prev)
   if not in_bounds or not valid_status or prev_n <= 0 or not depth_ok:
     history[w, cur_slot, adr] = _pack_hdr(cur_hdr)
     hist_len[w, cur_slot, adr] = wp.uint8(1)
@@ -469,16 +454,8 @@ def resolve_pixel(  # noqa: PLR0915 (TAA resolve with variance clipping & cohere
   gamma = wp.where(is_static, wp.static(_TAA_GAMMA_STATIC), wp.static(_TAA_GAMMA_MOVING))
   hist_tm = _sample_catmull_rom_5tap(history, w, prev_slot, c_adr, width, height, p_prev, exp_s)
   hist_ycc = rgb_to_ycocg(hist_tm)
-  # Coherent lighting/shadow disocclusion on continuous surfaces (`mv == 0` moving shadows):
-  # On static glass/specular rims, converged `hist_ycc` tracks the local mean `mu` (`d_mu` stays
-  # within `~1.3 * sigma_y` and `cur_ycc` bounces around `mu`), whereas a sweeping shadow shifts
-  # the entire 3x3 neighborhood coherently so `hist_ycc` is stranded far outside `mu` on the
-  # opposite side from `cur_ycc` (`d_mu > max(0.14, 1.3 * sigma_y)` AND `d_mu > 1.5 * d_cur_mu`).
-  # Gate strictly on this stranded-history condition so glass & glossy rims get `react == 0` and
-  # converge cleanly, while moving shadows across flat floors stay ghost-free.
   react = float(0.0)
   if not is_depth_edge:
-    cur_ycc = rgb_to_ycocg(cur_tm)
     d_cur = (
       wp.abs(hist_ycc[0] - cur_ycc[0])
       + 0.5 * (wp.abs(hist_ycc[1] - cur_ycc[1]) + wp.abs(hist_ycc[2] - cur_ycc[2]))
@@ -494,9 +471,6 @@ def resolve_pixel(  # noqa: PLR0915 (TAA resolve with variance clipping & cohere
   gamma = gamma * (1.0 - react) + 0.50 * react
   clipped_ycc, max_unit = _clip_aabb(mu - sigma * gamma, mu + sigma * gamma, hist_ycc)
   clipped_tm = wp.max(ycocg_to_rgb(clipped_ycc), wp.vec3(0.0))
-  # Decay history length when the reprojected sample lies far outside the current neighborhood's
-  # variance box (static DR color/lighting swaps or disoccluded shadows), while softening static
-  # pixel resets to `min(prev_n, 4)` so stochastic Fresnel / glass rims never stipple.
   clip_err = wp.length(hist_ycc - clipped_ycc)
   if max_unit > 4.0 and clip_err > 0.08:
     new_n = wp.where(is_static, wp.min(prev_n, 4), 1)
@@ -519,6 +493,71 @@ def resolve_pixel(  # noqa: PLR0915 (TAA resolve with variance clipping & cohere
   return resolved_hdr * disp_exp
 
 
+@wp.func(inline=True)
+def resolve_pixel(
+  # In:
+  out: OutputArrays,
+  tmp: Temporal,
+  lens: Lens,
+  w: int,
+  c: int,
+  c_adr: int,
+  i: int,
+  width: int,
+  height: int,
+  exp_s: float,
+  disp_exp: float,
+  ao_att: wp.vec3,
+  # In / Out:
+  history: wp.array3d[wp.uint32],
+  hist_len: wp.array3d[wp.uint8],
+) -> wp.vec3:
+  """Resolves pixel `i` of camera `c` in world `w` with 5-tap Catmull-Rom history +
+  exposure-normalized log-luminance YCoCg 3x3 variance clipping (with optional pre-TAA contact AO
+  attenuation `ao_att`), writes ping-pong `R11G11B10F` `history[w, cur_slot, adr]` and
+  `hist_len[w, cur_slot, adr]`, and returns the resolved exposed linear HDR (`resolved_hdr *
+  disp_exp`) for immediate display/grading without a write-back pass."""
+  adr = c_adr + i
+  cur_slot = tmp.frame[w] % 2
+  cur_hdr = wp.cw_mul(color.sanitize_hdr(_read_hdr(out, w, adr)), ao_att)
+  cur_tm = _hdr_compress_clean(cur_hdr * exp_s)
+
+  is_reset = tmp.reset_history[w] != wp.uint8(0) or tmp.count[w, c] == 0
+  if is_reset:
+    history[w, cur_slot, adr] = _pack_hdr(cur_hdr)
+    hist_len[w, cur_slot, adr] = wp.uint8(1)
+    return cur_hdr * disp_exp
+
+  y = i // width
+  x = i - y * width
+  best_adr, mu, sigma, is_depth_edge, center_z = _neighborhood_stats(
+    out, w, c_adr, x, y, width, height, exp_s, lens, cur_tm, ao_att
+  )
+  return resolve_from_stats(
+    out,
+    tmp,
+    w,
+    c_adr,
+    x,
+    y,
+    adr,
+    width,
+    height,
+    exp_s,
+    disp_exp,
+    cur_hdr,
+    cur_tm,
+    rgb_to_ycocg(cur_tm),
+    best_adr,
+    mu,
+    sigma,
+    is_depth_edge,
+    center_z,
+    history,
+    hist_len,
+  )
+
+
 @wp.kernel
 def taa_resolve(
   # In:
@@ -533,7 +572,7 @@ def taa_resolve(
   height: int,
   worlds: wp.array1d[int],
   # In / Out:
-  history: wp.array3d[wp.vec4h],
+  history: wp.array3d[wp.uint32],
   hist_len: wp.array3d[wp.uint8],
 ):
   """Resolves linear HDR with 5-tap Catmull-Rom history + exposure-normalized log-luminance
@@ -583,7 +622,7 @@ def make_resolve_ao() -> wp.Kernel:
     height: int,
     worlds: wp.array1d[int],
     # In / Out:
-    history: wp.array3d[wp.vec4h],
+    history: wp.array3d[wp.uint32],
     hist_len: wp.array3d[wp.uint8],
   ):
     """Pre-TAA contact AO + 5-tap Catmull-Rom TAA resolve (`cam < 0`: batch `-cam` cameras)."""
@@ -618,7 +657,7 @@ def make_resolve_ao() -> wp.Kernel:
 def taa_write_back(
   # In:
   tmp: Temporal,
-  history: wp.array3d[wp.vec4h],
+  history: wp.array3d[wp.uint32],
   lens: wp.array1d[Lens],
   cam: int,
   cam_adr: int,
@@ -647,18 +686,19 @@ def taa_write_back(
 
 @final
 class Taa[NWorld: IntVar]:
-  """Pre-allocated 1-spp TAA pass (`aa.mode="taa"`), double-buffered in aligned FP16 (`vec4h`)."""
+  """Pre-allocated 1-spp TAA pass (`aa.mode="taa"`), double-buffered in `R11G11B10F` `sqrt(HDR)`
+  (`uint32`, 4 B/px)."""
 
-  history: wp.array[wp.vec4h, [NWorld, 2, int]]
+  history: wp.array[wp.uint32, [NWorld, 2, int]]
   hist_len: wp.array[wp.uint8, [NWorld, 2, int]]
 
   def __init__(self, device: wp.Device, nworld: Int[NWorld], sizes: Sequence[tuple[int, int]], adr: Sequence[int]) -> None:
-    """Allocates double-buffered FP16 linear HDR history and history-length buffers on `device`."""
+    """Allocates double-buffered R11G11B10F linear HDR history and history-length buffers."""
     self.device, self.nworld = device, nworld
     self.cameras = list(zip(adr, sizes, strict=True))
     npix = sum(w * h for w, h in sizes)
     self.npix = npix
-    self.history = wp.zeros((nworld, 2, npix), dtype=wp.vec4h, device=device)
+    self.history = wp.zeros((nworld, 2, npix), dtype=wp.uint32, device=device)
     self.hist_len = wp.zeros((nworld, 2, npix), dtype=wp.uint8, device=device)
     self._no_mask = wp.zeros(0, dtype=bool, device=device)
     self._no_worlds: wp.array[int, [int]] = wp.zeros(0, dtype=int, device=device)

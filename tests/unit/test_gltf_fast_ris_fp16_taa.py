@@ -21,7 +21,7 @@ from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_HDR, FlowStatu
 from raywarp.core.kernels.abi.structs import WANT_RGB, Lens, OutputArrays, OutputTable
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.post.aa import taa as taa_lib
-from raywarp.core.post.temporal.state import HALF_MAX, TEMPORAL_TAA, Temporal
+from raywarp.core.post.temporal.state import TEMPORAL_TAA, Temporal
 from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.trace.rays import seeds as ray_seeds
 from raywarp.formats.gltf import reader as gltf_reader
@@ -499,9 +499,9 @@ def test_taa_fp16_history_halves_vram_clamps_half_max_and_stays_stable() -> None
   npix = w * h
   taa = taa_lib.Taa(dev, nworld, [(w, h)], [0])
 
-  # 1. Packed FP16 vec4h history (8 B/px * 2 = 16 B/px vs 24 B/px FP32 vec3, 8-B coalesced).
-  assert taa.history.dtype == wp.vec4h
-  assert taa.history.capacity == nworld * 2 * npix * 8
+  # 1. Packed R11G11B10F uint32 history (4 B/px * 2 = 8 B/px vs 16 B/px vec4h / 24 B/px vec3).
+  assert taa.history.dtype == wp.uint32
+  assert taa.history.capacity == nworld * 2 * npix * 4
 
   # 2. Multi-frame stability + HALF_MAX clamping on extreme HDR (> 65504) and NaN/Inf inputs.
   hdr_grid = np.full((nworld, h, w, 3), 0.5, dtype=np.float32)
@@ -550,14 +550,13 @@ def test_taa_fp16_history_halves_vram_clamps_half_max_and_stays_stable() -> None
 
   hist_np = taa.history.numpy()
   out_np = hdr.numpy()
-  assert np.isfinite(hist_np).all()
+  assert hist_np.dtype == np.uint32
   assert np.isfinite(out_np).all()
-  assert float(hist_np.max()) <= HALF_MAX
-  # Sqrt-encoded FP16 history preserves > HALF_MAX (100,000 nits) AND 50,000-nit patches accurately!
+  # Sqrt-encoded R11G11B10F history preserves > HALF_MAX (100,000 nits) AND 50,000-nit patches!
   out_grid = out_np.reshape(nworld, h, w, 3)
-  assert out_grid[0, 1, 1, 0] == pytest.approx(100000.0, rel=2e-3)
-  assert out_grid[0, 8, 8, 0] == pytest.approx(50000.0, rel=2e-3)
-  assert out_grid[0, 8, 8, 1] == pytest.approx(47500.0, rel=2e-3)
-  assert out_grid[0, 8, 8, 2] == pytest.approx(42500.0, rel=2e-3)
-  # Uniform 0.5 region has zero FP16 quantization drift over 16 frames.
-  np.testing.assert_allclose(out_np[1], 0.5, atol=1e-3)
+  assert out_grid[0, 1, 1, 0] == pytest.approx(100000.0, rel=2e-2)
+  assert out_grid[0, 8, 8, 0] == pytest.approx(50000.0, rel=2e-2)
+  assert out_grid[0, 8, 8, 1] == pytest.approx(47500.0, rel=2e-2)
+  assert out_grid[0, 8, 8, 2] == pytest.approx(42500.0, rel=4e-2)
+  # Uniform 0.5 region stays accurate with zero drift over 16 frames.
+  np.testing.assert_allclose(out_np[1], 0.5, atol=2e-2)

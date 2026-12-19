@@ -265,7 +265,7 @@ def test_p0_3_taa_sqrt_fp16_dynamic_range_and_no_ringing_halo() -> None:
 
   # Sub-pixel Catmull-Rom fetch right next to the 200,000-nit highlight must NOT ring down to 0!
   @wp.kernel
-  def _probe(hist: wp.array3d[wp.vec4h], out_v: wp.array1d[wp.vec3]):
+  def _probe(hist: wp.array3d[wp.uint32], out_v: wp.array1d[wp.vec3]):
     out_v[0] = taa_lib._sample_catmull_rom_5tap(hist, 0, 1, 0, 12, 12, wp.vec2(4.75, 2.5), 1.0)
 
   probe_out = wp.zeros(1, dtype=wp.vec3, device=dev)

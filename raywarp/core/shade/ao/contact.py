@@ -133,12 +133,15 @@ class Proxies:
   BIN - 1, every group is tested); `tiles_x` (ncam,) the tiles per image row of each camera."""
 
   centre: wp.array2d[wp.vec3]
+  centre_reach2: wp.array2d[wp.vec4]
   axes: wp.array2d[wp.mat33]
   half: wp.array2d[wp.vec3]
   ellipsoid_r: wp.array2d[float]
   kind: wp.array2d[int]
   count: int
   groups: wp.array2d[wp.vec4]
+  group_min: wp.array2d[wp.vec3]
+  group_max: wp.array2d[wp.vec3]
   group_rects: wp.array2d[wp.vec4]
   ngroup: int
   bins: wp.array2d[int]
@@ -205,6 +208,7 @@ def gather_kernel(
   count: int,
   # Out:
   centre_out: wp.array2d[wp.vec3],
+  centre_reach2_out: wp.array2d[wp.vec4],
   axes_out: wp.array2d[wp.mat33],
   half_out: wp.array2d[wp.vec3],
   ellipsoid_r_out: wp.array2d[float],
@@ -238,11 +242,14 @@ def gather_kernel(
     half = wp.vec3(0.0)
   view = wp.transpose(camera_rot[w, c])
   i = c * count + k
-  centre_out[w, i] = view @ (pos + frame @ local - camera_pos[w, c])
+  c_view = view @ (pos + frame @ local - camera_pos[w, c])
+  centre_out[w, i] = c_view
   # Rows: the instance's axes in view space.
   axes_out[w, i] = wp.transpose(view @ rot)
   half_scaled = half * scale
   half_out[w, i] = half_scaled
+  reach2 = wp.static(REACH * REACH) * wp.dot(half_scaled, half_scaled)
+  centre_reach2_out[w, i] = wp.vec4(c_view[0], c_view[1], c_view[2], reach2)
   er = float(0.0)
   if kind == wp.static(KIND_ELLIPSOID):
     semi = half_scaled * wp.static(1.0 / ROUND)
@@ -331,17 +338,26 @@ def group_kernel(
   proxies: Proxies,
   # Out:
   groups: wp.array2d[wp.vec4],
+  group_min: wp.array2d[wp.vec3],
+  group_max: wp.array2d[wp.vec3],
 ) -> None:
-  """Group g of camera c of world w: the bounding sphere of its proxies' reach (REACH x their
-  bounding radius; radius 0: no visible proxy)."""
+  """Group g of camera c of world w: the bounding sphere and tight view-space AABB of its proxies'
+  reach (REACH x their bounding radius; radius 0: no visible proxy)."""
   w, c, g = wp.tid()
   first = c * proxies.count
   end = wp.min((g + 1) * wp.static(GROUP), proxies.count)
   centre = wp.vec3(0.0)
+  gmin = wp.vec3(1.0e30, 1.0e30, 1.0e30)
+  gmax = wp.vec3(-1.0e30, -1.0e30, -1.0e30)
   n = float(0.0)
   for k in range(g * wp.static(GROUP), end):
-    if wp.length_sq(proxies.half[w, first + k]) > 0.0:
-      centre += proxies.centre[w, first + k]
+    half = proxies.half[w, first + k]
+    if wp.length_sq(half) > 0.0:
+      ck = proxies.centre[w, first + k]
+      reach = wp.static(REACH) * wp.length(half)
+      centre += ck
+      gmin = wp.min(gmin, ck - wp.vec3(reach))
+      gmax = wp.max(gmax, ck + wp.vec3(reach))
       n += 1.0
   radius = float(0.0)
   if n > 0.0:
@@ -351,7 +367,10 @@ def group_kernel(
       if wp.length_sq(half) > 0.0:
         reach = wp.static(REACH) * wp.length(half)
         radius = wp.max(radius, wp.length(proxies.centre[w, first + k] - centre) + reach)
-  groups[w, c * proxies.ngroup + g] = wp.vec4(centre[0], centre[1], centre[2], radius)
+  slot = c * proxies.ngroup + g
+  groups[w, slot] = wp.vec4(centre[0], centre[1], centre[2], radius)
+  group_min[w, slot] = gmin
+  group_max[w, slot] = gmax
 
 
 @wp.kernel
@@ -486,6 +505,7 @@ class ProxySet:
     self._mesh_boxes = scene.meshes.local_boxes()
     self.proxies = Proxies()
     self.proxies.centre = wp.zeros((nworld, ncam * n), dtype=wp.vec3, device=device)
+    self.proxies.centre_reach2 = wp.zeros((nworld, ncam * n), dtype=wp.vec4, device=device)
     self.proxies.axes = wp.zeros((nworld, ncam * n), dtype=wp.mat33, device=device)
     self.proxies.half = wp.zeros((nworld, ncam * n), dtype=wp.vec3, device=device)
     self.proxies.ellipsoid_r = wp.zeros((nworld, ncam * n), dtype=float, device=device)
@@ -497,6 +517,8 @@ class ProxySet:
     self.proxies.count = self.count
     self.proxies.ngroup = ngroup = -(-n // GROUP)
     self.proxies.groups = wp.zeros((nworld, ncam * ngroup), dtype=wp.vec4, device=device)
+    self.proxies.group_min = wp.zeros((nworld, ncam * ngroup), dtype=wp.vec3, device=device)
+    self.proxies.group_max = wp.zeros((nworld, ncam * ngroup), dtype=wp.vec3, device=device)
     self.proxies.group_rects = wp.zeros((nworld, ncam * ngroup), dtype=wp.vec4, device=device)
     self.proxies.bins = wp.zeros((nworld, ncam * max_tiles * BIN), dtype=int, device=device)
     self.proxies.tiles_x = wp.array([tx for tx, _ in tiles], dtype=int, device=device)
@@ -539,11 +561,15 @@ class ProxySet:
           self._columns,
           self.count,
         ],
-        outputs=[p.centre, p.axes, p.half, p.ellipsoid_r, p.kind],
+        outputs=[p.centre, p.centre_reach2, p.axes, p.half, p.ellipsoid_r, p.kind],
         device=scene.device,
       )
       wp.launch(
-        group_kernel, dim=(p.centre.shape[0], self._ncam, p.ngroup), inputs=[p], outputs=[p.groups], device=scene.device
+        group_kernel,
+        dim=(p.centre.shape[0], self._ncam, p.ngroup),
+        inputs=[p],
+        outputs=[p.groups, p.group_min, p.group_max],
+        device=scene.device,
       )
     return self.proxies
 
@@ -658,7 +684,18 @@ def _step(
   return wp.where(da <= db, a - p, p - b)
 
 
-@wp.func
+@wp.func(inline=True)
+def _fast_acos(x: float) -> float:
+  """4-term Abramowitz & Stegun 4.4.45 minimax `acos` (`6.8e-5 rad` max error over `[-1, 1]`,
+  zero transcendental `acos` instructions)."""
+  neg = wp.where(x < 0.0, 1.0, 0.0)
+  ax = wp.clamp(wp.abs(x), 0.0, 1.0)
+  r = ((-0.0187293 * ax + 0.0742610) * ax - 0.2121144) * ax + 1.5707288
+  r = r * wp.sqrt(1.0 - ax)
+  return wp.where(neg > 0.5, wp.static(math.pi) - r, r)
+
+
+@wp.func(inline=True)
 def _edge(
   # In:
   n: wp.vec3,
@@ -671,24 +708,21 @@ def _edge(
   len_cr = wp.length(cr)
   if len_cr <= 1.0e-12:
     return 0.0
-  return wp.dot(n, cr) / len_cr * wp.acos(wp.clamp(wp.dot(a, b), -1.0, 1.0))
+  return wp.dot(n, cr) / len_cr * _fast_acos(wp.dot(a, b))
 
 
-_HexVerts = wp.types.matrix(shape=(6, 3), dtype=float)
-
-
-@wp.func
-def _clipped_edge(
+@wp.func(inline=True)
+def _clipped_edge_d(
   # In:
   n: wp.vec3,
   a: wp.vec3,
   b: wp.vec3,
+  da: float,
+  db: float,
   w: float,
 ) -> tuple[float, wp.vec3, bool, wp.vec3, bool]:
-  """Clips unit-sphere edge (a, b) to the upper hemisphere `n . v >= 0`: returns (signed edge
-  integral * `w`, exit point, has_exit, enter point, has_enter)."""
-  da = wp.dot(n, a)
-  db = wp.dot(n, b)
+  """Clips unit-sphere edge `(a, b)` with precomputed `(da, db) = (n . a, n . b)` to the upper
+  hemisphere `n . v >= 0`: returns `(signed integral * w, exit, has_exit, enter, has_enter)`."""
   zero = wp.vec3(0.0)
   ea = zero
   eb = zero
@@ -742,7 +776,8 @@ def box_occlusion(
 ) -> float:
   """The form factor of the box of `half` extents about the origin seen from point p (outside it)
   with normal n, both in the box frame: its silhouette hexagon clipped to the tangent-plane
-  hemisphere `n . v >= 0` (exact projected solid angle / pi, no horizon leak)."""
+  hemisphere `n . v >= 0` (exact projected solid angle / pi, no horizon leak). Fully unrolled in
+  registers (0 B `.local` stack spills) with an above-horizon fast path and 4-term minimax acos."""
   f = wp.vec3(
     half[0] * wp.where(p[0] >= 0.0, 1.0, -1.0),
     half[1] * wp.where(p[1] >= 0.0, 1.0, -1.0),
@@ -759,33 +794,64 @@ def box_occlusion(
   v3 = wp.normalize(wp.cw_mul(wp.vec3(s[2], s[2], 1.0), f) - p)
   v4 = wp.normalize(wp.cw_mul(wp.vec3(-1.0, 1.0, 1.0), f) - p)
   v5 = wp.normalize(wp.cw_mul(wp.vec3(s[1], 1.0, s[1]), f) - p)
-  verts = _HexVerts(
-    v0[0], v0[1], v0[2],
-    v1[0], v1[1], v1[2],
-    v2[0], v2[1], v2[2],
-    v3[0], v3[1], v3[2],
-    v4[0], v4[1], v4[2],
-    v5[0], v5[1], v5[2],
+
+  neg_p = -p
+  orient = (
+    wp.dot(neg_p, wp.cross(v0, v1))
+    + wp.dot(neg_p, wp.cross(v1, v2))
+    + wp.dot(neg_p, wp.cross(v2, v3))
+    + wp.dot(neg_p, wp.cross(v3, v4))
+    + wp.dot(neg_p, wp.cross(v4, v5))
+    + wp.dot(neg_p, wp.cross(v5, v0))
   )
-  orient = float(0.0)
-  nedges = int(6)
-  for k in range(nedges):
-    orient += wp.dot(-p, wp.cross(verts[k], verts[(k + 1) % nedges]))
   w = wp.where(orient >= 0.0, 1.0, -1.0)
-  total = float(0.0)
+
+  d0 = wp.dot(n, v0)
+  d1 = wp.dot(n, v1)
+  d2 = wp.dot(n, v2)
+  d3 = wp.dot(n, v3)
+  d4 = wp.dot(n, v4)
+  d5 = wp.dot(n, v5)
+
+  # Fast path: entire silhouette hexagon lies strictly above the tangent plane (zero clipping).
+  if d0 > 0.0 and d1 > 0.0 and d2 > 0.0 and d3 > 0.0 and d4 > 0.0 and d5 > 0.0:
+    total = w * (
+      _edge(n, v0, v1)
+      + _edge(n, v1, v2)
+      + _edge(n, v2, v3)
+      + _edge(n, v3, v4)
+      + _edge(n, v4, v5)
+      + _edge(n, v5, v0)
+    )
+    return wp.max(total, 0.0) * wp.static(_INV_TWO_PI)
+
+  # Straddling horizon: explicitly unrolled 6 edges in registers (no mat_t<6,3> dynamic indexing).
+  t0, ex0, hx0, en0, hn0 = _clipped_edge_d(n, v0, v1, d0, d1, w)
+  t1, ex1, hx1, en1, hn1 = _clipped_edge_d(n, v1, v2, d1, d2, w)
+  t2, ex2, hx2, en2, hn2 = _clipped_edge_d(n, v2, v3, d2, d3, w)
+  t3, ex3, hx3, en3, hn3 = _clipped_edge_d(n, v3, v4, d3, d4, w)
+  t4, ex4, hx4, en4, hn4 = _clipped_edge_d(n, v4, v5, d4, d5, w)
+  t5, ex5, hx5, en5, hn5 = _clipped_edge_d(n, v5, v0, d5, d0, w)
+
+  total = t0 + t1 + t2 + t3 + t4 + t5
   c_exit = wp.vec3(0.0)
   c_enter = wp.vec3(0.0)
-  has_exit = bool(False)
-  has_enter = bool(False)
-  for k in range(nedges):
-    t, ex, hx, en, hn = _clipped_edge(n, verts[k], verts[(k + 1) % nedges], w)
-    total += t
-    c_exit = wp.where(hx, ex, c_exit)
-    has_exit = has_exit or hx
-    c_enter = wp.where(hn, en, c_enter)
-    has_enter = has_enter or hn
+  c_exit = wp.where(hx0, ex0, c_exit)
+  c_exit = wp.where(hx1, ex1, c_exit)
+  c_exit = wp.where(hx2, ex2, c_exit)
+  c_exit = wp.where(hx3, ex3, c_exit)
+  c_exit = wp.where(hx4, ex4, c_exit)
+  c_exit = wp.where(hx5, ex5, c_exit)
+  c_enter = wp.where(hn0, en0, c_enter)
+  c_enter = wp.where(hn1, en1, c_enter)
+  c_enter = wp.where(hn2, en2, c_enter)
+  c_enter = wp.where(hn3, en3, c_enter)
+  c_enter = wp.where(hn4, en4, c_enter)
+  c_enter = wp.where(hn5, en5, c_enter)
+  has_exit = hx0 or hx1 or hx2 or hx3 or hx4 or hx5
+  has_enter = hn0 or hn1 or hn2 or hn3 or hn4 or hn5
   if has_exit and has_enter:
-    total += wp.acos(wp.clamp(wp.dot(c_exit, c_enter), -1.0, 1.0))
+    total += _fast_acos(wp.dot(c_exit, c_enter))
   return wp.max(total, 0.0) * wp.static(_INV_TWO_PI)
 
 
@@ -864,6 +930,140 @@ def _inside(
 
 
 @wp.func
+def _eval_group_proxies(
+  # In:
+  proxies: Proxies,
+  world: int,
+  first: int,
+  g: int,
+  p: wp.vec3,
+  n: wp.vec3,
+  visible: float,
+) -> float:
+  """Accumulates proxy visibility for group `g` using packed `centre_reach2` early distance cull."""
+  has_cr2 = proxies.centre_reach2.shape[0] > 0
+  end_k = wp.min((g + 1) * wp.static(GROUP), proxies.count)
+  for k in range(g * wp.static(GROUP), end_k):
+    i = first + k
+    if has_cr2:
+      cr = proxies.centre_reach2[world, i]
+      reach2 = cr[3]
+      if reach2 <= 0.0:
+        continue
+      d = wp.vec3(cr[0], cr[1], cr[2]) - p
+      l2 = wp.dot(d, d)
+      if l2 >= reach2:
+        continue
+      half = proxies.half[world, i]
+    else:
+      half = proxies.half[world, i]
+      d = proxies.centre[world, i] - p
+      r2 = wp.dot(half, half)
+      l2 = wp.dot(d, d)
+      reach2 = wp.static(REACH * REACH) * r2
+      if l2 >= reach2 or r2 <= 0.0:
+        continue
+    axes = proxies.axes[world, i]
+    local = -(axes @ d)  # p in the proxy's frame
+    kind = proxies.kind[world, i]
+    if _inside(kind, local, half):
+      continue
+    # The proxy's support along n: entirely below the tangent plane, it covers nothing.
+    an = axes @ n
+    if wp.dot(n, d) + wp.abs(an[0]) * half[0] + wp.abs(an[1]) * half[1] + wp.abs(an[2]) * half[2] <= 0.0:
+      continue
+    occ = float(0.0)
+    if kind == wp.static(KIND_SPHERE):
+      occ = sphere_occlusion(d, n, half[0])
+    elif kind == wp.static(KIND_ELLIPSOID):
+      occ = _ellipsoid_occlusion_r(local, an, half * wp.static(1.0 / ROUND), proxies.ellipsoid_r[world, i])
+    else:
+      occ = box_occlusion(local, an, half)
+    visible *= 1.0 - wp.clamp(occ, 0.0, 1.0) * (1.0 - l2 / reach2)
+  return visible
+
+
+@wp.func(inline=True)
+def _group_contains(
+  # In:
+  proxies: Proxies,
+  world: int,
+  slot: int,
+  p: wp.vec3,
+) -> bool:
+  """Tests point `p` against group `slot`'s tight view-space AABB (if present) and reach sphere."""
+  if proxies.group_min.shape[0] > 0:
+    gmin = proxies.group_min[world, slot]
+    gmax = proxies.group_max[world, slot]
+    if (
+      p[0] < gmin[0]
+      or p[0] > gmax[0]
+      or p[1] < gmin[1]
+      or p[1] > gmax[1]
+      or p[2] < gmin[2]
+      or p[2] > gmax[2]
+    ):
+      return False
+  sphere = proxies.groups[world, slot]
+  return wp.length_sq(wp.vec3(sphere[0], sphere[1], sphere[2]) - p) < sphere[3] * sphere[3]
+
+
+@wp.func
+def _hit_groups_mask(
+  # In:
+  proxies: Proxies,
+  world: int,
+  cam: int,
+  base_bin: int,
+  listed: int,
+  p: wp.vec3,
+) -> int:
+  """Single-pass group-reach test returning a bitmask over `bins` entries (`0`: no group in reach;
+  `-1`: overflow bin `listed < 0` with at least one group in reach)."""
+  gbase = cam * proxies.ngroup
+  if listed < 0:
+    for g in range(proxies.ngroup):
+      if _group_contains(proxies, world, gbase + g, p):
+        return -1
+    return 0
+  mask = int(0)
+  for j in range(listed):
+    g = proxies.bins[world, base_bin + 1 + j]
+    if _group_contains(proxies, world, gbase + g, p):
+      mask = mask | (1 << j)
+  return mask
+
+
+@wp.func
+def _proxy_visibility_masked(
+  # In:
+  proxies: Proxies,
+  world: int,
+  cam: int,
+  base_bin: int,
+  listed: int,
+  hit_mask: int,
+  p: wp.vec3,
+  n: wp.vec3,
+) -> float:
+  """Evaluates proxy visibility only for groups accepted by `_hit_groups_mask` (zero duplicate
+  `bins`/`groups` sphere tests)."""
+  visible = float(1.0)
+  first = cam * proxies.count
+  gbase = cam * proxies.ngroup
+  if hit_mask < 0:
+    for g in range(proxies.ngroup):
+      if _group_contains(proxies, world, gbase + g, p):
+        visible = _eval_group_proxies(proxies, world, first, g, p, n, visible)
+    return visible
+  for j in range(listed):
+    if (hit_mask & (1 << j)) != 0:
+      g = proxies.bins[world, base_bin + 1 + j]
+      visible = _eval_group_proxies(proxies, world, first, g, p, n, visible)
+  return visible
+
+
+@wp.func
 def proxy_visibility(
   # In:
   proxies: Proxies,
@@ -877,46 +1077,15 @@ def proxy_visibility(
   """The visible fraction (1: open) of view-space point p with normal n of camera pixel (x, y)
   under the proxies of its tile's bin (module doc); 1 for a point inside a proxy (on a dynamic
   object)."""
-  visible = float(1.0)
-  first = cam * proxies.count
   tile = (y // wp.static(TILE)) * proxies.tiles_x[cam] + x // wp.static(TILE)
-  base = (cam * proxies.max_tiles + tile) * wp.static(BIN)
-  listed = proxies.bins[world, base]
-  total = wp.where(listed < 0, proxies.ngroup, listed)
-  for j in range(total):
-    g = j
-    if listed >= 0:
-      g = proxies.bins[world, base + 1 + j]
-    sphere = proxies.groups[world, cam * proxies.ngroup + g]
-    if wp.length_sq(wp.vec3(sphere[0], sphere[1], sphere[2]) - p) >= sphere[3] * sphere[3]:
-      continue
-    for k in range(g * wp.static(GROUP), wp.min((g + 1) * wp.static(GROUP), proxies.count)):
-      i = first + k
-      half = proxies.half[world, i]
-      d = proxies.centre[world, i] - p
-      r2 = wp.dot(half, half)
-      l2 = wp.dot(d, d)
-      reach2 = wp.static(REACH * REACH) * r2
-      if l2 >= reach2 or r2 <= 0.0:
-        continue
-      axes = proxies.axes[world, i]
-      local = -(axes @ d)  # p in the proxy's frame
-      kind = proxies.kind[world, i]
-      if _inside(kind, local, half):
-        continue
-      # The proxy's support along n: entirely below the tangent plane, it covers nothing.
-      an = axes @ n
-      if wp.dot(n, d) + wp.abs(an[0]) * half[0] + wp.abs(an[1]) * half[1] + wp.abs(an[2]) * half[2] <= 0.0:
-        continue
-      occ = float(0.0)
-      if kind == wp.static(KIND_SPHERE):
-        occ = sphere_occlusion(d, n, half[0])
-      elif kind == wp.static(KIND_ELLIPSOID):
-        occ = _ellipsoid_occlusion_r(local, an, half * wp.static(1.0 / ROUND), proxies.ellipsoid_r[world, i])
-      else:
-        occ = box_occlusion(local, an, half)
-      visible *= 1.0 - wp.clamp(occ, 0.0, 1.0) * (1.0 - l2 / reach2)
-  return visible
+  base_bin = (cam * proxies.max_tiles + tile) * wp.static(BIN)
+  listed = proxies.bins[world, base_bin]
+  if listed == 0:
+    return 1.0
+  mask = _hit_groups_mask(proxies, world, cam, base_bin, listed, p)
+  if mask == 0:
+    return 1.0
+  return _proxy_visibility_masked(proxies, world, cam, base_bin, listed, mask, p, n)
 
 
 @wp.func
@@ -1009,6 +1178,59 @@ def _indirect_share(
   return wp.vec3(wp.where(lum > wp.static(AMBIENT_LEVEL), wp.static(AMBIENT_LEVEL) / wp.max(lum, 1.0e-30), 1.0))
 
 
+@wp.func(inline=True)
+def _pinhole_point(
+  # In:
+  out: OutputArrays,
+  world: int,
+  base: int,
+  width: int,
+  height: int,
+  x: int,
+  y: int,
+  sx: float,
+  bx: float,
+  sy: float,
+  by: float,
+) -> tuple[wp.vec3, bool]:
+  """Fast 4-op undistorted perspective planar-depth unprojection for pixel `(x, y)`."""
+  if x < 0 or x >= width or y < 0 or y >= height:
+    return wp.vec3(0.0), False
+  z = depth_at(out, world, base + y * width + x)
+  if z <= 0.0:
+    return wp.vec3(0.0), False
+  return wp.vec3((float(x) * sx + bx) * z, (float(y) * sy + by) * z, -z), True
+
+
+@wp.func(inline=True)
+def _normal_from_neighbors(
+  # In:
+  p: wp.vec3,
+  px1: wp.vec3,
+  ok_x1: bool,
+  px0: wp.vec3,
+  ok_x0: bool,
+  py0: wp.vec3,
+  ok_y0: bool,
+  py1: wp.vec3,
+  ok_y1: bool,
+  is_ortho: bool,
+) -> tuple[wp.vec3, bool]:
+  """Computes camera-facing surface normal from 4 already-unprojected neighbor view-space points."""
+  if not (ok_x1 or ok_x0) or not (ok_y0 or ok_y1):
+    return wp.vec3(0.0), False
+  dx = _step(p, px1, ok_x1, px0, ok_x0)
+  dy = _step(p, py0, ok_y0, py1, ok_y1)
+  n = wp.cross(dx, dy)
+  if wp.length_sq(n) <= 0.0:
+    return wp.vec3(0.0), False
+  n = wp.normalize(n)
+  view = wp.where(is_ortho, wp.vec3(0.0, 0.0, 1.0), -p)
+  if wp.dot(n, view) < 0.0:
+    n = -n
+  return n, True
+
+
 @wp.func
 def _normal_from_point(
   # In:
@@ -1026,19 +1248,8 @@ def _normal_from_point(
   px0, ok_x0 = _point(out, world, base, pix, x - 1, y)
   py0, ok_y0 = _point(out, world, base, pix, x, y - 1)
   py1, ok_y1 = _point(out, world, base, pix, x, y + 1)
-  if not (ok_x1 or ok_x0) or not (ok_y0 or ok_y1):
-    return wp.vec3(0.0), False
-  dx = _step(p, px1, ok_x1, px0, ok_x0)
-  dy = _step(p, py0, ok_y0, py1, ok_y1)
-  n = wp.cross(dx, dy)
-  if wp.length_sq(n) <= 0.0:
-    return wp.vec3(0.0), False
-  n = wp.normalize(n)
-  # Face toward the camera ray (orthographic: +z; perspective / fisheye: -p).
-  view = wp.where(pix.lens.projection == wp.static(int(ProjectionType.ORTHOGRAPHIC)), wp.vec3(0.0, 0.0, 1.0), -p)
-  if wp.dot(n, view) < 0.0:
-    n = -n
-  return n, True
+  is_ortho = pix.lens.projection == wp.static(int(ProjectionType.ORTHOGRAPHIC))
+  return _normal_from_neighbors(p, px1, ok_x1, px0, ok_x0, py0, ok_y0, py1, ok_y1, is_ortho)
 
 
 @wp.func
@@ -1061,26 +1272,97 @@ def surface(
 
 
 @wp.func
-def _any_group_in_reach(
+def pixel_visibility(
   # In:
+  out: OutputArrays,
   proxies: Proxies,
+  lens: Lens,
   world: int,
   cam: int,
-  base_bin: int,
-  listed: int,
-  p: wp.vec3,
-) -> bool:
-  """True iff view-space point `p` lies inside any proxy group's reach sphere in its tile."""
-  total = wp.where(listed < 0, proxies.ngroup, listed)
-  gbase = cam * proxies.ngroup
-  for j in range(total):
-    g = j
-    if listed >= 0:
-      g = proxies.bins[world, base_bin + 1 + j]
-    sphere = proxies.groups[world, gbase + g]
-    if wp.length_sq(wp.vec3(sphere[0], sphere[1], sphere[2]) - p) < sphere[3] * sphere[3]:
-      return True
-  return False
+  base: int,
+  x: int,
+  y: int,
+  width: int,
+  height: int,
+  jitter: wp.vec2,
+) -> float:
+  """Raw geometric contact AO visibility in `[0, 1]` (`1.0`: unoccluded / sky / outside reach)
+  at pixel `(x, y)` with sky early-out, fast affine pinhole unprojection, tight group AABB culling,
+  and single-loop `bins`/`groups` traversal."""
+  if proxies.count == 0 or not out_on(out.bits, wp.static(OUT_DEPTH)):
+    return 1.0
+  # Early-out on empty screen tiles BEFORE any depth reads or camera unprojections.
+  tile = (y // wp.static(TILE)) * proxies.tiles_x[cam] + x // wp.static(TILE)
+  base_bin = (cam * proxies.max_tiles + tile) * wp.static(BIN)
+  listed = proxies.bins[world, base_bin]
+  if listed == 0:
+    return 1.0
+  # Early-out on sky / miss pixels BEFORE constructing camera projection parameters.
+  z_center = depth_at(out, world, base + y * width + x)
+  if z_center <= 0.0:
+    return 1.0
+  fovy = batched(proxies.fovy, world, cam)
+  intr = batched(proxies.intrinsics, world, cam)
+  dist = batched(proxies.distortion, world, cam)
+  fast_pinhole = (
+    lens.projection == wp.static(int(ProjectionType.PERSPECTIVE))
+    and wp.length_sq(dist) == 0.0
+    and not out_on(out.bits, wp.static(OUT_DEPTH_RADIAL))
+  )
+  if fast_pinhole:
+    znear = camera.image_plane(lens)
+    win = camera.camera_window(lens.projection, fovy, lens.sensorsize, intr, width, height, znear)
+    inv_z = 1.0 / znear
+    inv_w = 1.0 / float(width)
+    inv_h = 1.0 / float(height)
+    dx_w = (win[1] - win[0]) * inv_w
+    dy_w = (win[3] - win[2]) * inv_h
+    sx = dx_w * inv_z
+    bx = (win[0] + dx_w * (0.5 + jitter[0])) * inv_z
+    sy = dy_w * inv_z
+    by = (win[2] + dy_w * (0.5 + jitter[1])) * inv_z
+    p = wp.vec3((float(x) * sx + bx) * z_center, (float(y) * sy + by) * z_center, -z_center)
+    hit_mask = _hit_groups_mask(proxies, world, cam, base_bin, listed, p)
+    if hit_mask == 0:
+      return 1.0
+    px1, ok_x1 = _pinhole_point(out, world, base, width, height, x + 1, y, sx, bx, sy, by)
+    px0, ok_x0 = _pinhole_point(out, world, base, width, height, x - 1, y, sx, bx, sy, by)
+    py0, ok_y0 = _pinhole_point(out, world, base, width, height, x, y - 1, sx, bx, sy, by)
+    py1, ok_y1 = _pinhole_point(out, world, base, width, height, x, y + 1, sx, bx, sy, by)
+    n, n_ok = _normal_from_neighbors(p, px1, ok_x1, px0, ok_x0, py0, ok_y0, py1, ok_y1, False)
+    if not n_ok:
+      return 1.0
+    return _proxy_visibility_masked(proxies, world, cam, base_bin, listed, hit_mask, p, n)
+
+  pix = _camera_pixel(lens, fovy, intr, dist, x, y, width, height, jitter)
+  p, ok = _point(out, world, base, pix, x, y)
+  if not ok:
+    return 1.0
+  hit_mask = _hit_groups_mask(proxies, world, cam, base_bin, listed, p)
+  if hit_mask == 0:
+    return 1.0
+  n, n_ok = _normal_from_point(out, world, base, pix, x, y, p)
+  if not n_ok:
+    return 1.0
+  return _proxy_visibility_masked(proxies, world, cam, base_bin, listed, hit_mask, p, n)
+
+
+@wp.func(inline=True)
+def vis_to_attenuation(
+  # In:
+  c: wp.vec3,
+  out: OutputArrays,
+  world: int,
+  adr: int,
+  visible: float,
+  strength: float,
+) -> wp.vec3:
+  """Converts scalar contact AO visibility `visible in [0, 1]` to per-channel attenuation in
+  `(0, 1]` using `_indirect_share` (zero proxy or geometry code; safe inside tiled TAA)."""
+  if strength <= 0.0 or visible >= 1.0:
+    return wp.vec3(1.0)
+  share = _indirect_share(c, out, world, adr)
+  return wp.vec3(1.0) - share * (strength * (1.0 - visible))
 
 
 @wp.func
@@ -1102,39 +1384,10 @@ def factor(
 ) -> wp.vec3:
   """Per-channel contact AO multiplier in `(0, 1]` for exposed color `c` at camera pixel `(x, y)`
   with sub-pixel `jitter` (`wp.vec3(1.0)` when unoccluded, outside reach, or AO off)."""
-  if strength <= 0.0 or proxies.count == 0 or not out_on(out.bits, wp.static(OUT_DEPTH)):
+  if strength <= 0.0:
     return wp.vec3(1.0)
-  # Early-out on empty screen tiles BEFORE any depth reads or camera unprojections.
-  tile = (y // wp.static(TILE)) * proxies.tiles_x[cam] + x // wp.static(TILE)
-  base_bin = (cam * proxies.max_tiles + tile) * wp.static(BIN)
-  listed = proxies.bins[world, base_bin]
-  if listed == 0:
-    return wp.vec3(1.0)
-  pix = _camera_pixel(
-    lens,
-    batched(proxies.fovy, world, cam),
-    batched(proxies.intrinsics, world, cam),
-    batched(proxies.distortion, world, cam),
-    x,
-    y,
-    width,
-    height,
-    jitter,
-  )
-  p, ok = _point(out, world, base, pix, x, y)
-  if not ok:
-    return wp.vec3(1.0)
-  # Early-out before 4-neighbour depth unprojection + normal reconstruction outside reach spheres.
-  if not _any_group_in_reach(proxies, world, cam, base_bin, listed, p):
-    return wp.vec3(1.0)
-  n, n_ok = _normal_from_point(out, world, base, pix, x, y, p)
-  if not n_ok:
-    return wp.vec3(1.0)
-  visible = proxy_visibility(proxies, world, cam, x, y, p, n)
-  if visible >= 1.0:
-    return wp.vec3(1.0)
-  share = _indirect_share(c, out, world, base + y * width + x)
-  return wp.vec3(1.0) - share * (strength * (1.0 - visible))
+  visible = pixel_visibility(out, proxies, lens, world, cam, base, x, y, width, height, jitter)
+  return vis_to_attenuation(c, out, world, base + y * width + x, visible, strength)
 
 
 @wp.func
@@ -1160,6 +1413,88 @@ def apply(
 
 
 @wp.kernel
+def half_res_vis_kernel(
+  # In:
+  out: OutputArrays,
+  tmp: Temporal,
+  proxies: Proxies,
+  lens: wp.array1d[Lens],
+  cam: int,
+  cam_adr: int,
+  half_adr: int,
+  width: int,
+  height: int,
+  hw: int,
+  hh: int,
+  worlds: wp.array1d[int],
+  # Out:
+  vis_out: wp.array2d[wp.uint8],
+) -> None:
+  """Decoupled half-resolution (`hw x hh`) contact AO visibility pass writing `uint8` visibility
+  in `[0, 255]` (`255`: open) for depth-aware bilateral 2x2 upsampling inside tiled TAA display."""
+  uc, hi = wp.tid()
+  if cam < 0:
+    ncam = -cam
+    unit = uc // ncam
+    c_id = uc - unit * ncam
+    c_adr = lens[c_id].adr
+    h_adr = c_id * (hw * hh)
+  else:
+    unit = uc
+    c_id = cam
+    c_adr = cam_adr
+    h_adr = half_adr
+  w = _unit_world(worlds, unit)
+  if w < 0 or skipped(out, w) or (lens[c_id].wants & wp.static(WANT_RGB)) == 0:
+    return
+  hy = hi // hw
+  hx = hi - hy * hw
+  fx = wp.min(hx * 2, width - 1)
+  fy = wp.min(hy * 2, height - 1)
+  vis = pixel_visibility(out, proxies, lens[c_id], w, c_id, c_adr, fx, fy, width, height, tmp.jitter[w])
+  vis_out[w, h_adr + hi] = wp.uint8(wp.clamp(wp.round(vis * 255.0), 0.0, 255.0))
+
+
+def run_half_res_vis(
+  out: OutputArrays,
+  tmp: Temporal,
+  proxies: Proxies,
+  lens: wp.array[Lens, [int]],
+  sizes: list[tuple[int, int]],
+  half_sizes: list[tuple[int, int]],
+  adr: list[int],
+  half_adr: list[int],
+  worlds: wp.array[int, [int]],
+  nunit: int,
+  vis_out: wp.array[wp.uint8, [int, int]],
+  device: wp.Device,
+) -> None:
+  """Runs decoupled half-resolution contact AO visibility across all cameras (CUDA-graph safe)."""
+  if proxies.count <= 0:
+    return
+  ncam = len(sizes)
+  if ncam >= 2 and all(sz == sizes[0] for sz in sizes):
+    width, height = sizes[0]
+    hw, hh = half_sizes[0]
+    wp.launch(
+      half_res_vis_kernel,
+      dim=(nunit * ncam, hw * hh),
+      inputs=[out, tmp, proxies, lens, -ncam, 0, 0, width, height, hw, hh, worlds],
+      outputs=[vis_out],
+      device=device,
+    )
+    return
+  for c, ((width, height), (hw, hh), c_adr, h_adr) in enumerate(zip(sizes, half_sizes, adr, half_adr, strict=True)):
+    wp.launch(
+      half_res_vis_kernel,
+      dim=(nunit, hw * hh),
+      inputs=[out, tmp, proxies, lens, c, c_adr, h_adr, width, height, hw, hh, worlds],
+      outputs=[vis_out],
+      device=device,
+    )
+
+
+@wp.kernel
 def apply_hdr_kernel(
   # In:
   tmp: Temporal,
@@ -1177,7 +1512,7 @@ def apply_hdr_kernel(
   out: OutputArrays,
 ) -> None:
   """Pre-TSR in-place jitter-matched contact AO on unexposed `out.hdr` (early-outs on empty
-  tiles; `cam < 0`: batch `-cam` uniform-resolution cameras)."""
+  tiles and unoccluded pixels before reading `out.hdr`; `cam < 0`: batch `-cam` cameras)."""
   uc, i = wp.tid()
   if cam < 0:
     ncam = -cam
@@ -1193,16 +1528,15 @@ def apply_hdr_kernel(
     return
   y = i // width
   x = i - y * width
-  tile = (y // wp.static(TILE)) * proxies.tiles_x[c_id] + x // wp.static(TILE)
-  base_bin = (c_id * proxies.max_tiles + tile) * wp.static(BIN)
-  if proxies.bins[w, base_bin] == 0:
+  visible = pixel_visibility(out, proxies, lens[c_id], w, c_id, c_adr, x, y, width, height, tmp.jitter[w])
+  if visible >= 1.0:
     return
   adr = c_adr + i
   cur_hdr = color.sanitize_hdr(_read_hdr(out, w, adr))
   a_scale = auto_scale[w % auto_scale.shape[0], c_id % auto_scale.shape[1]]
   manual_exp = exposure_at(exposure, w) * lens[c_id].exposure
   exp_s = wp.max(manual_exp * wp.where(a_scale > 0.0, a_scale, 1.0), 1.0e-12)
-  att = factor(cur_hdr * exp_s, out, proxies, lens[c_id], w, c_id, c_adr, x, y, width, height, strength, tmp.jitter[w])
+  att = vis_to_attenuation(cur_hdr * exp_s, out, w, adr, visible, strength)
   if att[0] < 1.0 or att[1] < 1.0 or att[2] < 1.0:
     store_hdr(out, w, adr, wp.cw_mul(cur_hdr, att))
 

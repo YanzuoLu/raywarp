@@ -195,7 +195,7 @@ def test_svgf_without_rtao_no_oob_and_nan_inf_sanitized() -> None:
 
 @wp.kernel
 def _eval_catmull_rom(
-  history: wp.array3d[wp.vec4h],
+  history: wp.array3d[wp.uint32],
   width: int,
   height: int,
   pts: wp.array1d[wp.vec2],
@@ -204,6 +204,18 @@ def _eval_catmull_rom(
 ):
   i = wp.tid()
   out[i] = taa_lib._sample_catmull_rom_5tap(history, 0, 0, 0, width, height, pts[i], exp_s)
+
+
+@wp.kernel
+def _pack_unpack_hist(
+  src: wp.array1d[wp.vec3],
+  packed: wp.array3d[wp.uint32],
+  unpacked: wp.array1d[wp.vec3],
+):
+  i = wp.tid()
+  p = taa_lib._pack_hdr(src[i])
+  packed[0, 0, i] = p
+  unpacked[i] = taa_lib._unpack_hdr(p)
 
 
 def _ref_catmull_rom_5tap_np(img: np.ndarray, px: float, py: float) -> np.ndarray:
@@ -249,14 +261,14 @@ def test_taa_catmull_rom_12texel_matches_reference() -> None:
   w, h = 10, 8
   exp_s = 1.5
   img_lin = rng.uniform(0.1, 5.0, size=(h, w, 3)).astype(np.float32)
-  img_sqrt_h = np.sqrt(img_lin).astype(np.float16)
-  img_unpacked = (img_sqrt_h.astype(np.float32) ** 2) * exp_s
+  src_wp = wp.array(img_lin.reshape(w * h, 3), dtype=wp.vec3, device="cpu")
+  hist = wp.zeros((1, 1, w * h), dtype=wp.uint32, device="cpu")
+  unpacked_wp = wp.zeros(w * h, dtype=wp.vec3, device="cpu")
+  wp.launch(_pack_unpack_hist, dim=w * h, inputs=[src_wp], outputs=[hist, unpacked_wp], device="cpu")
+  img_unpacked = unpacked_wp.numpy().reshape(h, w, 3) * exp_s
   lum = 0.2126 * img_unpacked[..., 0] + 0.7152 * img_unpacked[..., 1] + 0.0722 * img_unpacked[..., 2]
   scale = np.where(lum > 1e-4, np.log(1.0 + lum) / np.maximum(lum, 1e-4), 1.0 - 0.5 * lum + (1.0 / 3.0) * lum * lum)
   img_tm = img_unpacked * scale[..., None]
-  hist = wp.zeros((1, 1, w * h), dtype=wp.vec4h, device="cpu")
-  img_sqrt_h4 = np.concatenate([img_sqrt_h, np.zeros((h, w, 1), dtype=np.float16)], axis=-1)
-  hist.assign(img_sqrt_h4.reshape(1, 1, w * h, 4))
   coords = [
     (0.1, 0.2),
     (0.5, 0.5),

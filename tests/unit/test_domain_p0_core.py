@@ -442,7 +442,7 @@ def test_taa_rejects_flow_status_unknown() -> None:
   """`taa_resolve` resets history when `FlowStatus.UNKNOWN`."""
   with wp.ScopedDevice("cpu"):
     taa = taa_lib.Taa("cpu", 1, [(2, 2)], [0])
-    taa.history.fill_(wp.vec4h(wp.float16(0.9), wp.float16(0.1), wp.float16(0.1), wp.float16(0.0)))
+    taa.history.fill_(wp.uint32(0x000003C0))
     taa.hist_len.fill_(wp.uint8(8))
     hdr = wp.full((1, 4), wp.vec3(0.1, 0.8, 0.2), dtype=wp.vec3)
     depth = wp.full((1, 4), 2.0, dtype=float)
