@@ -486,10 +486,25 @@ def _bind_material_textures(
   return tuple(bindings), tuple(extra_bindings), has_alpha
 
 
+def _forward_diagnostics(builder: SceneBuilder, spec: Mapping[str, object]) -> None:
+  """Forwards exported `dropped` / `approximated` diagnostic entries into `builder.report`."""
+  for field, record in (("dropped", builder.report.drop), ("approximated", builder.report.approx)):
+    items = spec.get(field)
+    if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+      continue
+    for entry in items:
+      if isinstance(entry, Mapping):
+        key = entry.get("key")
+        if isinstance(key, str) and key:
+          where = entry.get("where")
+          record(key, str(where) if where is not None else None)
+
+
 def _parse_material(
   builder: SceneBuilder, spec: Mapping[str, object], export_root: Path, *, max_size: int | None
 ) -> MaterialId:
   """Converts one exported Principled BSDF material dictionary into a canonical OpenPBR Material."""
+  _forward_diagnostics(builder, spec)
   name = str(spec.get("name", ""))
   tex_raw = spec.get("textures")
   tex_keys = set(tex_raw.keys()) if isinstance(tex_raw, Mapping) else set()
@@ -924,6 +939,7 @@ def parse_export(
     builder.meta["source"] = os.path.abspath(os.fspath(source))
   if isinstance(manifest.get("blender_version"), str):
     builder.meta["blender_version"] = manifest["blender_version"]
+  _forward_diagnostics(builder, manifest)
 
   materials_raw = manifest.get("materials", [])
   mat_ids: list[MaterialId] = []

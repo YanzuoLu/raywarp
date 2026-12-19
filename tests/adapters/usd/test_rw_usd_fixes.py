@@ -539,13 +539,16 @@ def test_missing_material_binding_api_warning_collapsed_and_cached(tmp_path):
   assert builder.report.counts.get("usd.binding.missing_api_schema", 0) >= 1
 
 
-def test_mdl_failure_falls_back_to_preview_surface_and_authored_inputs(tmp_path):
-  """When an MDL surface shader fails to compile, material selection falls back to a sibling
-  `UsdPreviewSurface` first, or to authored MDL color/roughness inputs instead of magenta."""
+def test_mdl_failure_returns_visible_error_material_without_silent_fallback(tmp_path):
+  """When an MDL surface shader fails to compile, material selection visibly returns `baker.ERROR`
+  magenta instead of silently masking broken shaders with sibling `UsdPreviewSurface` or scraped
+  MDL parameter guesses."""
   from pxr import UsdShade
 
+  from raywarp.formats.usd.materials.mdl.baker import ERROR as MDL_ERROR
+
   stage = new_stage(tmp_path)
-  # Case 1: broken MDL + sibling UsdPreviewSurface -> preview surface wins.
+  # Case 1: broken MDL + sibling UsdPreviewSurface -> visible ERROR (not silently masked).
   m1 = UsdShade.Material.Define(stage, "/Looks/MdlWithPreview")
   mdl1 = UsdShade.Shader.Define(stage, "/Looks/MdlWithPreview/Mdl")
   mdl1.SetSourceAsset(Sdf.AssetPath("nonexistent_broken.mdl"), "mdl")
@@ -557,7 +560,7 @@ def test_mdl_failure_falls_back_to_preview_surface_and_authored_inputs(tmp_path)
   m1.CreateSurfaceOutput().ConnectToSource(prev.ConnectableAPI(), "surface")
   bind(quad(stage, "/Q1"), m1)
 
-  # Case 2: broken MDL only, with authored diffuse_color_constant -> salvaged instead of magenta.
+  # Case 2: broken MDL only, with authored diffuse_color_constant -> visible ERROR (not guessed).
   m2 = UsdShade.Material.Define(stage, "/Looks/MdlAuthoredOnly")
   mdl2 = UsdShade.Shader.Define(stage, "/Looks/MdlAuthoredOnly/Mdl")
   mdl2.SetSourceAsset(Sdf.AssetPath("nonexistent_broken.mdl"), "mdl")
@@ -572,8 +575,10 @@ def test_mdl_failure_falls_back_to_preview_surface_and_authored_inputs(tmp_path)
     s.instances.paths[int(s.instances.prim[i])]: s.materials.base_color[int(s.instances.material[i])]
     for i in range(s.ninstance)
   }
-  assert tuple(by_path["/Q1"]) == pytest.approx((0.2, 0.4, 0.8), abs=1e-4)
-  assert tuple(by_path["/Q2"]) == pytest.approx((0.7, 0.5, 0.1), abs=1e-4)
+  assert tuple(by_path["/Q1"]) == pytest.approx(MDL_ERROR.base_color, abs=1e-4)
+  assert tuple(by_path["/Q2"]) == pytest.approx(MDL_ERROR.base_color, abs=1e-4)
+  assert "material.mdl_fallback_surface" not in s.report.approximated
+  assert "material.mdl_fallback_inputs" not in s.report.approximated
 
 
 def test_mdl_under_allows_hyphenated_dirs_and_sdk_messages_joins_all_errors(tmp_path):

@@ -57,14 +57,13 @@ def test_exr_grey_channel(tmp_path):
 
 
 def test_exr_without_the_openexr_package_is_rejected_at_probe(tmp_path, monkeypatch):
-  """Without OpenEXR: the probe fails (no decode scheduled) with its own report key, naming the
-  package."""
+  """Without OpenEXR: probing an EXR raises ImportError loudly naming OpenEXR and raywarp[usd]
+  (never silently turns the texture into a 1x1 mid-grey fallback)."""
   path = write_exr(tmp_path / "y.exr", np.ones((2, 2), np.float32), compression=3, names="Y")
   find_spec = importlib.util.find_spec
   monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == "OpenEXR" else find_spec(name, *a))
-  info = imaging.probe(imaging.ImageSource(path=str(path)))
-  assert imaging.report_key(info.error) == "texture.exr.openexr_missing"
-  assert "pip install openexr" in info.error
+  with pytest.raises(ImportError, match=r"OpenEXR.*raywarp\[usd\]"):
+    imaging.probe(imaging.ImageSource(path=str(path)))
 
 
 def _openexr_piz(path, pixels: np.ndarray) -> None:

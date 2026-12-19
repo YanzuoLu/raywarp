@@ -330,10 +330,9 @@ def _bind_broken_mdl(stage: Usd.Stage, path: str, mdl_name: str, inputs: dict[st
   UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(mat)
 
 
-def test_p0_9_mdl_fallback_salvages_omniglass_and_omnisurface_without_magenta(tmp_path) -> None:
-  """Failed OmniGlass / OmniSurface MDL shaders with authored glass/surface inputs salvage into
-  realistic fallback materials instead of `#FF00FF` `baker.ERROR`, while unauthored broken MDL
-  shaders still report `baker.ERROR`."""
+def test_p0_9_broken_mdl_returns_visible_magenta_error_without_silent_guess(tmp_path) -> None:
+  """Failed MDL shaders (whether or not inputs are authored) visibly return `#FF00FF`
+  `baker.ERROR` instead of silently masking broken compiles with scraped parameter guesses."""
   stage_path = tmp_path / "mdl_fallback_p0_9.usda"
   stage = Usd.Stage.CreateNew(str(stage_path))
   _bind_broken_mdl(
@@ -363,21 +362,10 @@ def test_p0_9_mdl_fallback_salvages_omniglass_and_omnisurface_without_magenta(tm
   builder = rw.formats.usd.read(stage_path)
   mats = {m.name: m for m in builder._materials}
 
-  glass = mats["/Looks/CanisterGlass"]
-  assert glass.base_color != MDL_ERROR.base_color
-  assert glass.transmission_weight == pytest.approx(1.0)
-  assert glass.specular_ior == pytest.approx(1.52)
-  assert glass.specular_roughness == pytest.approx(0.08)
-  assert glass.geometry_thin_walled is True
-  np.testing.assert_allclose(glass.transmission_color, (0.85, 0.92, 0.90), atol=1e-5)
-
-  surf = mats["/Looks/BrushedSurface"]
-  assert surf.base_color != MDL_ERROR.base_color
-  np.testing.assert_allclose(surf.base_color, (0.3, 0.35, 0.4), atol=1e-5)
-  assert surf.specular_roughness == pytest.approx(0.25)
-  assert surf.base_metalness == pytest.approx(0.9)
-
+  assert mats["/Looks/CanisterGlass"].base_color == MDL_ERROR.base_color
+  assert mats["/Looks/BrushedSurface"].base_color == MDL_ERROR.base_color
   assert mats["/Looks/EmptyBroken"].base_color == MDL_ERROR.base_color
+  assert "material.mdl_fallback_inputs" not in builder.report.approximated
 
 
 # ---------------------------------------------------------------------------

@@ -88,6 +88,18 @@ def _uv_xform_from_mapping(node):
   return [[sx * c, -sy * s, tx], [sx * s, sy * c, ty]]
 
 
+def _record_drop(diag, key, where):
+  """Appends a dropped feature entry to `diag['dropped']` when `diag` is active."""
+  if diag is not None:
+    diag["dropped"].append({"key": key, "where": where})
+
+
+def _record_approx(diag, key, where):
+  """Appends an approximated feature entry to `diag['approximated']` when `diag` is active."""
+  if diag is not None:
+    diag["approximated"].append({"key": key, "where": where})
+
+
 def _compose_tex_affine(tex, mul_s, add_b):
   """Composes scalar affine `x' = mul_s * x + add_b` onto texture dict `tex`'s `scale`/`bias`."""
   out = dict(tex)
@@ -98,10 +110,10 @@ def _compose_tex_affine(tex, mul_s, add_b):
   return out
 
 
-def _trace_separate_color(node, link, tex_dir, exported_images, depth):
+def _trace_separate_color(node, link, tex_dir, exported_images, depth, diag=None, where=""):
   """Extracts channel index from Cycles `SEPARATE_COLOR` / `SEPARATE_RGB` (ORM packed maps)."""
   sock = node.inputs.get("Color") or node.inputs.get("Image") or (node.inputs[0] if len(node.inputs) > 0 else None)
-  val, tex = _trace_socket(sock, tex_dir, exported_images, depth + 1)
+  val, tex = _trace_socket(sock, tex_dir, exported_images, depth + 1, diag=diag, where=where)
   out_name = str(getattr(link.from_socket, "name", "Red")).lower()
   ch_map = {"red": 0, "r": 0, "green": 1, "g": 1, "blue": 2, "b": 2, "alpha": 3, "a": 3}
   ch = ch_map.get(out_name, 0)
@@ -114,12 +126,12 @@ def _trace_separate_color(node, link, tex_dir, exported_images, depth):
   return val, None
 
 
-def _trace_invert(node, tex_dir, exported_images, depth):
+def _trace_invert(node, tex_dir, exported_images, depth, diag=None, where=""):
   """Evaluates or composes affine scale/bias for a Cycles `INVERT` node (`lerp(x, 1-x, fac)`)."""
-  fac_v, _ = _trace_socket(node.inputs.get("Fac"), tex_dir, exported_images, depth + 1)
+  fac_v, _ = _trace_socket(node.inputs.get("Fac"), tex_dir, exported_images, depth + 1, diag=diag, where=where)
   fac = float(fac_v) if isinstance(fac_v, (int, float)) else 1.0
   col_in = node.inputs.get("Color") or (node.inputs[1] if len(node.inputs) > 1 else None)
-  val, tex = _trace_socket(col_in, tex_dir, exported_images, depth + 1)
+  val, tex = _trace_socket(col_in, tex_dir, exported_images, depth + 1, diag=diag, where=where)
   mul_s = 1.0 - 2.0 * fac
   add_b = fac
   if tex is not None:
@@ -131,13 +143,13 @@ def _trace_invert(node, tex_dir, exported_images, depth):
   return None, None
 
 
-def _trace_map_range(node, tex_dir, exported_images, depth):
+def _trace_map_range(node, tex_dir, exported_images, depth, diag=None, where=""):
   """Evaluates or composes affine scale/bias for a Cycles `MAP_RANGE` node."""
-  val, tex = _trace_socket(node.inputs.get("Value"), tex_dir, exported_images, depth + 1)
-  f0, _ = _trace_socket(node.inputs.get("From Min"), tex_dir, exported_images, depth + 1)
-  f1, _ = _trace_socket(node.inputs.get("From Max"), tex_dir, exported_images, depth + 1)
-  t0, _ = _trace_socket(node.inputs.get("To Min"), tex_dir, exported_images, depth + 1)
-  t1, _ = _trace_socket(node.inputs.get("To Max"), tex_dir, exported_images, depth + 1)
+  val, tex = _trace_socket(node.inputs.get("Value"), tex_dir, exported_images, depth + 1, diag=diag, where=where)
+  f0, _ = _trace_socket(node.inputs.get("From Min"), tex_dir, exported_images, depth + 1, diag=diag, where=where)
+  f1, _ = _trace_socket(node.inputs.get("From Max"), tex_dir, exported_images, depth + 1, diag=diag, where=where)
+  t0, _ = _trace_socket(node.inputs.get("To Min"), tex_dir, exported_images, depth + 1, diag=diag, where=where)
+  t1, _ = _trace_socket(node.inputs.get("To Max"), tex_dir, exported_images, depth + 1, diag=diag, where=where)
   from_min = float(f0) if isinstance(f0, (int, float)) else 0.0
   from_max = float(f1) if isinstance(f1, (int, float)) else 1.0
   to_min = float(t0) if isinstance(t0, (int, float)) else 0.0
@@ -158,7 +170,7 @@ def _trace_map_range(node, tex_dir, exported_images, depth):
   return None, None
 
 
-def _trace_tex_image(node, link, tex_dir, exported_images):
+def _trace_tex_image(node, link, tex_dir, exported_images, diag=None, where=""):
   """Extracts texture metadata from a Cycles `TEX_IMAGE` node."""
   path = _save_image_file(node.image, tex_dir, exported_images)
   if path is None:
@@ -169,7 +181,11 @@ def _trace_tex_image(node, link, tex_dir, exported_images):
   uv_xform = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
   vec_in = node.inputs.get("Vector")
   if vec_in and vec_in.is_linked:
-    uv_xform = _uv_xform_from_mapping(vec_in.links[0].from_node)
+    uv_node = vec_in.links[0].from_node
+    if uv_node.type == "MAPPING":
+      uv_xform = _uv_xform_from_mapping(uv_node)
+    elif uv_node.type not in ("TEX_COORD", "UVMAP", "REROUTE"):
+      _record_drop(diag, f"blend.uv_node.{uv_node.type}", where)
   from_sock = getattr(link.from_socket, "name", "Color")
   return None, {
     "path": path,
@@ -181,18 +197,20 @@ def _trace_tex_image(node, link, tex_dir, exported_images):
   }
 
 
-def _trace_mix(node, tex_dir, exported_images, depth):
+def _trace_mix(node, tex_dir, exported_images, depth, diag=None, where=""):
   """Constant-folds or passes through a Cycles `MIX` / `MIX_RGB` node."""
   a_sock = node.inputs.get("A") or node.inputs.get("Color1") or (node.inputs[6] if len(node.inputs) > 6 else None)
   b_sock = node.inputs.get("B") or node.inputs.get("Color2") or (node.inputs[7] if len(node.inputs) > 7 else None)
   f_sock = node.inputs.get("Factor") or node.inputs.get("Fac") or (node.inputs[0] if len(node.inputs) > 0 else None)
-  va, ta = _trace_socket(a_sock, tex_dir, exported_images, depth + 1)
-  vb, tb = _trace_socket(b_sock, tex_dir, exported_images, depth + 1)
+  va, ta = _trace_socket(a_sock, tex_dir, exported_images, depth + 1, diag=diag, where=where)
+  vb, tb = _trace_socket(b_sock, tex_dir, exported_images, depth + 1, diag=diag, where=where)
   if ta is not None:
+    _record_approx(diag, f"blend.node.{node.type}(texture_passthrough)", where)
     return va, ta
   if tb is not None:
+    _record_approx(diag, f"blend.node.{node.type}(texture_passthrough)", where)
     return vb, tb
-  fac, _ = _trace_socket(f_sock, tex_dir, exported_images, depth + 1)
+  fac, _ = _trace_socket(f_sock, tex_dir, exported_images, depth + 1, diag=diag, where=where)
   fac = float(fac) if isinstance(fac, (int, float)) else 0.5
   if isinstance(va, list) and isinstance(vb, list) and len(va) == len(vb):
     return [a * (1.0 - fac) + b * fac for a, b in zip(va, vb, strict=True)], None
@@ -201,11 +219,12 @@ def _trace_mix(node, tex_dir, exported_images, depth):
   return va if va is not None else vb, None
 
 
-def _trace_hue_sat(node, tex_dir, exported_images, depth):
+def _trace_hue_sat(node, tex_dir, exported_images, depth, diag=None, where=""):
   """Evaluates Value scaling on a Cycles `HUE_SAT` node."""
   col_in = node.inputs.get("Color")
-  val, tex = _trace_socket(col_in, tex_dir, exported_images, depth + 1)
+  val, tex = _trace_socket(col_in, tex_dir, exported_images, depth + 1, diag=diag, where=where)
   if tex is not None:
+    _record_approx(diag, "blend.node.HUE_SAT(texture_passthrough)", where)
     return val, tex
   if isinstance(val, list) and len(val) >= 3:
     v_fac = float(node.inputs["Value"].default_value) if "Value" in node.inputs else 1.0
@@ -213,30 +232,30 @@ def _trace_hue_sat(node, tex_dir, exported_images, depth):
   return val, None
 
 
-def _trace_group(node, link, tex_dir, exported_images, depth):
+def _trace_group(node, link, tex_dir, exported_images, depth, diag=None, where=""):
   """Follows a Cycles `GROUP` output back into its internal `GROUP_OUTPUT` socket."""
   out_name = link.from_socket.name
   for inner in node.node_tree.nodes:
     if inner.type == "GROUP_OUTPUT":
       sock = inner.inputs.get(out_name)
       if sock is not None:
-        return _trace_socket(sock, tex_dir, exported_images, depth + 1)
+        return _trace_socket(sock, tex_dir, exported_images, depth + 1, diag=diag, where=where)
   return None, None
 
 
-def _trace_bump(node, tex_dir, exported_images, depth):
+def _trace_bump(node, tex_dir, exported_images, depth, diag=None, where=""):
   """Extracts a chained `NORMAL_MAP` or `Height` bump texture from a Cycles `BUMP` node."""
   norm_in = node.inputs.get("Normal")
   if norm_in is not None and norm_in.is_linked:
-    _, ntex = _trace_socket(norm_in, tex_dir, exported_images, depth + 1)
+    _, ntex = _trace_socket(norm_in, tex_dir, exported_images, depth + 1, diag=diag, where=where)
     if ntex is not None:
       return None, ntex
   height_in = node.inputs.get("Height")
   if height_in is not None and height_in.is_linked:
-    _, htex = _trace_socket(height_in, tex_dir, exported_images, depth + 1)
+    _, htex = _trace_socket(height_in, tex_dir, exported_images, depth + 1, diag=diag, where=where)
     if htex is not None:
-      s_val, _ = _trace_socket(node.inputs.get("Strength"), tex_dir, exported_images, depth + 1)
-      d_val, _ = _trace_socket(node.inputs.get("Distance"), tex_dir, exported_images, depth + 1)
+      s_val, _ = _trace_socket(node.inputs.get("Strength"), tex_dir, exported_images, depth + 1, diag=diag, where=where)
+      d_val, _ = _trace_socket(node.inputs.get("Distance"), tex_dir, exported_images, depth + 1, diag=diag, where=where)
       out_tex = dict(htex)
       out_tex["bump"] = True
       out_tex["strength"] = float(s_val) if isinstance(s_val, (int, float)) else 1.0
@@ -274,9 +293,12 @@ def _uses_vertex_color(socket, depth=0):
   return False
 
 
-def _trace_socket(socket, tex_dir, exported_images, depth=0):  # noqa: C901  # Cycles node dispatch
+def _trace_socket(socket, tex_dir, exported_images, depth=0, diag=None, where=""):  # noqa: C901  # Cycles node dispatch
   """Walks upstream Cycles nodes (Reroute, Group, ColorRamp, Mix, HueSat, TexImage, Bump)."""
-  if socket is None or depth > 16:
+  if socket is None:
+    return None, None
+  if depth > 16:
+    _record_drop(diag, "blend.node.max_depth", where)
     return None, None
   if not socket.is_linked:
     val = socket.default_value
@@ -285,42 +307,45 @@ def _trace_socket(socket, tex_dir, exported_images, depth=0):  # noqa: C901  # C
   node = link.from_node
   ntype = node.type
   if ntype == "REROUTE":
-    return _trace_socket(node.inputs[0], tex_dir, exported_images, depth + 1)
+    return _trace_socket(node.inputs[0], tex_dir, exported_images, depth + 1, diag=diag, where=where)
   if ntype == "TEX_IMAGE":
-    return _trace_tex_image(node, link, tex_dir, exported_images)
+    return _trace_tex_image(node, link, tex_dir, exported_images, diag=diag, where=where)
   if ntype in ("VERTEX_COLOR", "ATTRIBUTE"):
     return [1.0, 1.0, 1.0, 1.0], None
   if ntype == "VALTORGB":
     elems = list(node.color_ramp.elements)
     if elems:
+      _record_approx(diag, "blend.node.VALTORGB(midpoint_constant)", where)
       mid = elems[len(elems) // 2].color
       return [float(mid[0]), float(mid[1]), float(mid[2]), float(mid[3])], None
+    _record_drop(diag, "blend.node.VALTORGB(empty)", where)
     return None, None
   if ntype in ("MIX", "MIX_RGB"):
-    return _trace_mix(node, tex_dir, exported_images, depth)
+    return _trace_mix(node, tex_dir, exported_images, depth, diag=diag, where=where)
   if ntype == "HUE_SAT":
-    return _trace_hue_sat(node, tex_dir, exported_images, depth)
+    return _trace_hue_sat(node, tex_dir, exported_images, depth, diag=diag, where=where)
   if ntype in ("SEPARATE_COLOR", "SEPARATE_RGB"):
-    return _trace_separate_color(node, link, tex_dir, exported_images, depth)
+    return _trace_separate_color(node, link, tex_dir, exported_images, depth, diag=diag, where=where)
   if ntype == "INVERT":
-    return _trace_invert(node, tex_dir, exported_images, depth)
+    return _trace_invert(node, tex_dir, exported_images, depth, diag=diag, where=where)
   if ntype == "MAP_RANGE":
-    return _trace_map_range(node, tex_dir, exported_images, depth)
+    return _trace_map_range(node, tex_dir, exported_images, depth, diag=diag, where=where)
   if ntype == "NORMAL_MAP":
-    _, tex = _trace_socket(node.inputs.get("Color"), tex_dir, exported_images, depth + 1)
+    _, tex = _trace_socket(node.inputs.get("Color"), tex_dir, exported_images, depth + 1, diag=diag, where=where)
     if tex is not None:
       s_in = node.inputs.get("Strength")
       tex["strength"] = float(s_in.default_value) if s_in else 1.0
     return None, tex
   if ntype == "BUMP":
-    return _trace_bump(node, tex_dir, exported_images, depth)
+    return _trace_bump(node, tex_dir, exported_images, depth, diag=diag, where=where)
   if ntype == "GROUP" and getattr(node, "node_tree", None) is not None:
-    return _trace_group(node, link, tex_dir, exported_images, depth)
+    return _trace_group(node, link, tex_dir, exported_images, depth, diag=diag, where=where)
   if ntype == "VALUE":
     return float(node.outputs[0].default_value), None
   if ntype == "RGB":
     c = node.outputs[0].default_value
     return [float(c[0]), float(c[1]), float(c[2]), float(c[3])], None
+  _record_drop(diag, f"blend.node.{ntype}", where)
   return None, None
 
 
@@ -345,7 +370,7 @@ def _find_surface_node(node_tree):
   return None
 
 
-def _extract_alpha_math(mnode, out, tex_dir, exported_images):
+def _extract_alpha_math(mnode, out, tex_dir, exported_images, diag=None, where=""):
   """Extracts `GREATER_THAN` / `LESS_THAN` / `ROUND` Cycles Math nodes wired to BSDF Alpha."""
   op = getattr(mnode, "operation", "")
   if op not in ("GREATER_THAN", "LESS_THAN", "ROUND"):
@@ -353,7 +378,7 @@ def _extract_alpha_math(mnode, out, tex_dir, exported_images):
   out["alpha_mode"] = "MASK"
   if op == "ROUND":
     out["alpha_cutoff"] = 0.5
-    val, tex = _trace_socket(mnode.inputs[0], tex_dir, exported_images)
+    val, tex = _trace_socket(mnode.inputs[0], tex_dir, exported_images, diag=diag, where=where)
     if tex is None and isinstance(val, (int, float)):
       val = 1.0 if float(val) >= 0.5 else 0.0
     return val, tex
@@ -364,7 +389,7 @@ def _extract_alpha_math(mnode, out, tex_dir, exported_images):
   thresh_sock = in0 if swapped else in1
   threshold = float(thresh_sock.default_value) if (thresh_sock is not None and not thresh_sock.is_linked) else 0.5
   invert = (op == "LESS_THAN" and not swapped) or (op == "GREATER_THAN" and swapped)
-  val, tex = _trace_socket(tex_sock, tex_dir, exported_images)
+  val, tex = _trace_socket(tex_sock, tex_dir, exported_images, diag=diag, where=where)
   if invert:
     out["alpha_cutoff"] = max(1e-4, min(1.0, 1.0 - threshold))
     if tex is not None:
@@ -423,14 +448,15 @@ _COLOR_TEX_FIELDS = {
 }
 
 
-def _extract_bsdf_scalar(sock, field, out, tex_dir, exported_images):
+def _extract_bsdf_scalar(sock, field, out, tex_dir, exported_images, diag=None):
   """Extracts one scalar BSDF input (`field`) and any supported texture binding into `out`."""
+  where = f"{out.get('name', '?')}.{field}"
   math_res = (
-    _extract_alpha_math(sock.links[0].from_node, out, tex_dir, exported_images)
+    _extract_alpha_math(sock.links[0].from_node, out, tex_dir, exported_images, diag=diag, where=where)
     if (field == "alpha" and sock.is_linked and sock.links[0].from_node.type == "MATH")
     else None
   )
-  val, tex = math_res if math_res is not None else _trace_socket(sock, tex_dir, exported_images)
+  val, tex = math_res if math_res is not None else _trace_socket(sock, tex_dir, exported_images, diag=diag, where=where)
   if isinstance(val, (int, float)):
     out[field] = float(val)
     return
@@ -443,17 +469,19 @@ def _extract_bsdf_scalar(sock, field, out, tex_dir, exported_images):
       tex["channel"] = 3 if tex.get("from_socket") == "Alpha" else 0
     out["textures"][field] = tex
     return
+  _record_drop(diag, f"blend.material.texture_unsupported:{field}", where)
   default = getattr(sock, "default_value", None)
   if isinstance(default, (int, float)):
     out[field] = float(default)
 
 
-def _extract_principled_bsdf(surf_node, out, tex_dir, exported_images):
+def _extract_principled_bsdf(surf_node, out, tex_dir, exported_images, diag=None):
   """Populates `out` from a Cycles `BSDF_PRINCIPLED` shader node."""
+  mat_name = out.get("name", "?")
   for field, names in _SCALAR_BSDF_FIELDS:
     sock = _get_input(surf_node, *names)
     if sock is not None:
-      _extract_bsdf_scalar(sock, field, out, tex_dir, exported_images)
+      _extract_bsdf_scalar(sock, field, out, tex_dir, exported_images, diag=diag)
 
   for field, names in _COLOR_BSDF_FIELDS:
     sock = _get_input(surf_node, *names)
@@ -461,7 +489,7 @@ def _extract_principled_bsdf(surf_node, out, tex_dir, exported_images):
       continue
     if field == "base_color" and _uses_vertex_color(sock):
       out["use_vertex_color"] = True
-    val, tex = _trace_socket(sock, tex_dir, exported_images)
+    val, tex = _trace_socket(sock, tex_dir, exported_images, diag=diag, where=f"{mat_name}.{field}")
     if isinstance(val, list) and len(val) >= 3:
       out[field] = val[:3]
     elif tex is not None:
@@ -472,13 +500,14 @@ def _extract_principled_bsdf(surf_node, out, tex_dir, exported_images):
 
   norm_sock = surf_node.inputs.get("Normal")
   if norm_sock is not None and norm_sock.is_linked:
-    _, tex = _trace_socket(norm_sock, tex_dir, exported_images)
+    _, tex = _trace_socket(norm_sock, tex_dir, exported_images, diag=diag, where=f"{mat_name}.normal")
     if tex is not None:
       out["textures"]["normal"] = tex
 
 
-def _extract_material(mat, tex_dir, exported_images):
+def _extract_material(mat, tex_dir, exported_images, diag=None):
   """Extracts a Blender material (Principled BSDF, Emission, or basic shader) into a dict."""
+  local_diag = diag if diag is not None else {"dropped": [], "approximated": []}
   bm = getattr(mat, "blend_method", None)
   srm = getattr(mat, "surface_render_method", None)
   alpha_mode_init = "MASK" if bm == "CLIP" else ("BLEND" if (bm == "BLEND" or srm == "BLENDED") else "OPAQUE")
@@ -501,34 +530,50 @@ def _extract_material(mat, tex_dir, exported_images):
     "double_sided": not bool(getattr(mat, "use_backface_culling", False)),
     "textures": {},
   }
-  if not mat.use_nodes or mat.node_tree is None:
+
+  def _finish():
+    if diag is None:
+      if local_diag["dropped"]:
+        out["dropped"] = local_diag["dropped"]
+      if local_diag["approximated"]:
+        out["approximated"] = local_diag["approximated"]
     return out
+
+  if not mat.use_nodes or mat.node_tree is None:
+    return _finish()
   surf_node = _find_surface_node(mat.node_tree)
   if surf_node is None:
-    return out
+    return _finish()
   if surf_node.type == "EMISSION":
-    val, tex = _trace_socket(surf_node.inputs.get("Color"), tex_dir, exported_images)
+    val, tex = _trace_socket(
+      surf_node.inputs.get("Color"), tex_dir, exported_images, diag=local_diag, where=f"{mat.name}.emission_color"
+    )
     if isinstance(val, list) and len(val) >= 3:
       out["emission_color"] = val[:3]
     elif tex is not None:
       out["emission_color"] = [1.0, 1.0, 1.0]
     if tex:
       out["textures"]["emission"] = tex
-    sv, _ = _trace_socket(surf_node.inputs.get("Strength"), tex_dir, exported_images)
+    sv, _ = _trace_socket(
+      surf_node.inputs.get("Strength"), tex_dir, exported_images, diag=local_diag, where=f"{mat.name}.emission_strength"
+    )
     out["emission_strength"] = float(sv) if isinstance(sv, (int, float)) else 1.0
     out["base_color"] = [0.0, 0.0, 0.0]
-    return out
+    return _finish()
   if surf_node.type != "BSDF_PRINCIPLED":
-    val, tex = _trace_socket(surf_node.inputs.get("Color"), tex_dir, exported_images)
+    _record_drop(local_diag, f"blend.shader.{surf_node.type}", mat.name)
+    val, tex = _trace_socket(
+      surf_node.inputs.get("Color"), tex_dir, exported_images, diag=local_diag, where=f"{mat.name}.Color"
+    )
     if isinstance(val, list) and len(val) >= 3:
       out["base_color"] = val[:3]
     elif tex is not None:
       out["base_color"] = [1.0, 1.0, 1.0]
     if tex:
       out["textures"]["base_color"] = tex
-    return out
-  _extract_principled_bsdf(surf_node, out, tex_dir, exported_images)
-  return out
+    return _finish()
+  _extract_principled_bsdf(surf_node, out, tex_dir, exported_images, diag=local_diag)
+  return _finish()
 
 
 def _write_pfm(path, img_rgb):
@@ -755,6 +800,7 @@ def main():
   exported_images = {}
   mat_index_by_ptr = {}
   materials_out = []
+  diag = {"dropped": [], "approximated": []}
 
   def _reg_material(mat):
     if mat is None:
@@ -762,7 +808,7 @@ def main():
     ptr = mat.as_pointer()
     if ptr not in mat_index_by_ptr:
       mat_index_by_ptr[ptr] = len(materials_out)
-      materials_out.append(_extract_material(mat, tex_dir, exported_images))
+      materials_out.append(_extract_material(mat, tex_dir, exported_images, diag=diag))
     return mat_index_by_ptr[ptr]
 
   mesh_id_by_key = {}
@@ -814,6 +860,8 @@ def main():
     "lights": lights_out,
     "cameras": cameras_out,
     "world": world_out,
+    "dropped": diag["dropped"],
+    "approximated": diag["approximated"],
   }
   (out_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 

@@ -458,7 +458,8 @@ def _add_mtlx_surface(stage, mat, shader_id: str, color=(0.1, 0.9, 0.1)):
 
   shader = UsdShade.Shader.Define(stage, f"{mat.GetPath()}/Mtlx")
   shader.CreateIdAttr(shader_id)
-  shader.CreateInput("base_color", Sdf.ValueTypeNames.Color3f).Set(color)
+  color_input = "emission_color" if shader_id.startswith("ND_surface_unlit") else "base_color"
+  shader.CreateInput(color_input, Sdf.ValueTypeNames.Color3f).Set(color)
   mat.CreateSurfaceOutput("mtlx").ConnectToSource(shader.CreateOutput("out", Sdf.ValueTypeNames.Token))
   return shader
 

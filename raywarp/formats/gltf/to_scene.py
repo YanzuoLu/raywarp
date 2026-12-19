@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOptions
 from raywarp.formats.gltf import schema
 from raywarp.formats.gltf.reader import (
+  SUPPORTED_EXTENSIONS,
   TRIANGLES,
   Gltf,
   convert_pil_image,
@@ -654,6 +655,7 @@ class _SceneReader:
         d_arr = self._load_rgba_array(diff_info) if diff_info is not None else None
         s_arr = self._load_rgba_array(sg_info) if sg_info is not None else None
       except (OSError, ValueError):
+        self.report.drop("gltf.KHR_materials_pbrSpecularGlossiness.bake_failed", name)
         return mat
       has_diff = d_arr is not None
       h = max(d_arr.shape[0] if d_arr is not None else 1, s_arr.shape[0] if s_arr is not None else 1)
@@ -758,6 +760,9 @@ class _SceneReader:
   ) -> tuple[Material, OpenPbrExtras, list[tuple[str, TextureRef]], MaterialFlags, float]:
     """Maps glTF KHR material extensions to canonical OpenPBR inputs and `OpenPbrExtras`."""
     aniso_rot = 0.0
+    for ext_name in ext:
+      if ext_name not in SUPPORTED_EXTENSIONS:
+        self.report.drop(f"gltf.material.extension.unsupported:{ext_name}", name)
     if "KHR_materials_ior" in ext:
       ior = num(obj(ext, "KHR_materials_ior"), "ior", 1.5)
       if ior == 0.0:
@@ -940,6 +945,7 @@ class _SceneReader:
       try:
         rgba = self._load_rgba_array(sr_info)
       except (OSError, ValueError):
+        self.report.drop("gltf.KHR_materials_sheen.sheenRoughnessTexture", name)
         rgba = None
       if rgba is not None:
         # glTF stores perceptual sheenRoughness in alpha; square to Charlie roughness alpha.
@@ -1246,6 +1252,9 @@ class _SceneReader:
             flags=int(flags),
             path=f"{path}/mesh/prim{p}",
           )
+      for ext_name in node.extensions or {}:
+        if ext_name not in SUPPORTED_EXTENSIONS:
+          self.report.drop(f"gltf.node.extension.unsupported:{ext_name}", path)
       light = obj(node.extensions or {}, "KHR_lights_punctual")
       if light:
         self._add_light(int(num(light, "light", -1)), world, f"{path}/light")
@@ -1258,6 +1267,9 @@ class _SceneReader:
 
   def run(self) -> SceneBuilder:
     """Reads the default scene (or first scene) of `self.gltf` into `self.builder`."""
+    for ext_name in self.doc.extensionsUsed or []:
+      if ext_name not in SUPPORTED_EXTENSIONS:
+        self.report.drop(f"gltf.extension.unsupported:{ext_name}", str(self.gltf.path))
     if not self.doc.scenes:
       return self.builder
     self._prefetch_images_and_spec_gloss()

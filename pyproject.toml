@@ -23,9 +23,10 @@ classifiers = [
     "Typing :: Typed",
 ]
 requires-python = ">=3.12"
-# The renderer needs only Warp and NumPy; every simulator and file format is an extra.
+# The renderer needs Warp, NumPy and Pillow; every simulator and optional file format is an extra.
 dependencies = [
     "numpy",
+    "pillow",
     "warp-lang>=1.18,<1.21",
 ]
 
@@ -58,7 +59,6 @@ mujoco = [
 # pyglet: Newton's viewer camera (no display needed).
 newton = [
     "newton[sim]>=1.8",
-    "pillow",
     "pyglet>=2.1.6,<3",
 ]
 # OpenEXR decodes the EXR compressions scene/images/exr.py does not (PIZ, PXR24, B44, DWA, tiled,
@@ -67,16 +67,13 @@ newton = [
 usd = [
     "materialx==1.39.5",
     "openexr>=3.3",
-    "pillow",
     "usd-core",
 ]
-# Direct glTF 2.0 loading needs Pillow only (`raywarp.formats.gltf.stage` also needs `raywarp[usd]`).
-gltf = [
-    "pillow",
-]
-viewer = [
-    "pillow",
-]
+# Direct glTF 2.0 loading uses core dependencies (extra kept for backwards compatibility;
+# `raywarp.formats.gltf.stage` also needs `raywarp[usd]`).
+gltf = []
+# Web viewer uses core dependencies (extra kept for backwards compatibility).
+viewer = []
 # NVENC recording from device memory (`raywarp.video`; without it: CPU encoding, the ffmpeg CLI).
 video = [
     "pynvvideocodec; sys_platform != 'darwin'",  # no macOS build (NVENC needs an NVIDIA GPU)
