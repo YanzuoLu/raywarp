@@ -62,27 +62,89 @@ def _resolve_backend(backend: str, dev: wp.Device) -> str:
   return backend
 
 
+def _canonical_fast_bound() -> tuple[tuple[int, str], ...]:
+  """Canonical bound-value words for a typical 1-SPP opaque pinhole `FAST` frame so `raywarp warmup`
+  populates the exact OptiX module cache entry frame 1 uses (never `bound=()`)."""
+  from raywarp.core.kernels.abi import toggles  # noqa: PLC0415
+  from raywarp.core.kernels.wf_common import THIN_MESH, THIN_SINGLE_CAM, THIN_WORLD  # noqa: PLC0415
+  from raywarp.core.trace.optix.device import thin_fast_programs  # noqa: PLC0415
+
+  p = thin_fast_programs.FastLaunchParams()
+  p.trace_flags = THIN_MESH | THIN_WORLD | THIN_SINGLE_CAM
+  p.geo.bits = toggles.SHADOWS
+  p.geo.bits2 = toggles.SHADOWS
+  p.geo.rt.flags = toggles.SHADOWS
+  p.geo.rt.shadow_samples = 1
+  return thin_fast_programs.fast_bound_entries(p)
+
+
+def _canonical_rich_bound(kind: str) -> tuple[tuple[int, str], ...]:
+  """Canonical bound-value words for split lazy rich OptiX companion `kind`."""
+  from raywarp.core.kernels.abi import toggles  # noqa: PLC0415
+  from raywarp.core.kernels.wf_common import THIN_MESH, THIN_REFLECT, THIN_SINGLE_CAM, THIN_WORLD  # noqa: PLC0415
+  from raywarp.core.trace.optix.device import thin_fast_rich_programs as tfrp  # noqa: PLC0415
+
+  p = tfrp.RichLaunchParams()
+  flags = THIN_MESH | THIN_WORLD | THIN_SINGLE_CAM | tfrp.RICH_TAA_MOTION
+  if kind != tfrp.RICH_KIND_SPP:
+    flags |= THIN_REFLECT
+  p.trace_flags = flags
+  p.spp = 2 if kind == tfrp.RICH_KIND_SPP else 1
+  p.geo.bits = toggles.SHADOWS
+  p.geo.bits2 = toggles.SHADOWS
+  p.geo.rt.flags = toggles.SHADOWS
+  p.geo.rt.shadow_samples = 1
+  return tfrp.rich_bound_entries(p)
+
+
 def _warm_optix(dev: wp.Device, *, rich: bool) -> list[tuple[str, float]]:
-  """Compiles & caches the fixed inline fast OptiX PTX + module(s) for `dev`."""
+  """Compiles & caches the fixed OptiX PTX + modules (`thin_wavefront`, `thin_fast`, and
+  optionally `--rich` companions) using real arch register caps and canonical bound words."""
+  from raywarp.core.pipeline.platform.device import device_caps  # noqa: PLC0415
   from raywarp.core.trace.optix import context, thin_optix  # noqa: PLC0415
+  from raywarp.core.trace.optix.device import thin_fast_programs, thin_fast_rich_programs  # noqa: PLC0415
 
   ctx = context.device_context(dev)
+  arch = device_caps(dev).arch
   timings: list[tuple[str, float]] = []
+
+  # Overlap NVRTC PTX compilations across modules before creating OptiX driver modules.
+  thin_optix.start_thin_ptx_compile(dev)
+  thin_optix.start_thin_fast_ptx_compile(dev)
+  if rich:
+    for kind in thin_fast_rich_programs.RICH_KINDS:
+      thin_optix.start_thin_fast_rich_ptx_compile(dev, kind)
+
+  t0 = time.perf_counter()
+  thin_optix._get_thin_ptx_and_module(ctx, dev)  # noqa: SLF001
+  elapsed = time.perf_counter() - t0
+  print(f"  thin_wavefront   {elapsed:6.2f}s", flush=True)
+  timings.append(("thin_wavefront", elapsed))
 
   t0 = time.perf_counter()
   ptx = thin_optix._get_thin_fast_ptx(dev)  # noqa: SLF001
-  thin_optix._get_thin_fast_module(ctx, dev, ptx)  # noqa: SLF001
+  fast_regs = thin_fast_programs.fast_max_registers(coated=False, arch=arch)
+  thin_optix._get_thin_fast_module(  # noqa: SLF001
+    ctx, dev, ptx, max_registers=fast_regs, bound=_canonical_fast_bound()
+  )
   elapsed = time.perf_counter() - t0
   print(f"  thin_fast        {elapsed:6.2f}s", flush=True)
   timings.append(("thin_fast", elapsed))
 
   if rich:
-    from raywarp.core.trace.optix.device import thin_fast_rich_programs  # noqa: PLC0415
-
     for kind in thin_fast_rich_programs.RICH_KINDS:
       t0 = time.perf_counter()
       rich_ptx = thin_optix._get_thin_fast_rich_ptx(dev, kind)  # noqa: SLF001
-      thin_optix._get_thin_fast_rich_module(ctx, dev, rich_ptx, kind=kind)  # noqa: SLF001
+      prog = thin_fast_rich_programs.RICH_RAYGEN_BY_KIND[kind]
+      rich_regs = thin_fast_rich_programs.rich_max_registers(
+        program=prog,
+        coated=False,
+        reflections=kind != thin_fast_rich_programs.RICH_KIND_SPP,
+        arch=arch,
+      )
+      thin_optix._get_thin_fast_rich_module(  # noqa: SLF001
+        ctx, dev, rich_ptx, kind=kind, max_registers=rich_regs, bound=_canonical_rich_bound(kind)
+      )
       elapsed = time.perf_counter() - t0
       label = f"thin_fast_{kind}"
       print(f"  {label:<16s} {elapsed:6.2f}s", flush=True)
@@ -92,7 +154,12 @@ def _warm_optix(dev: wp.Device, *, rich: bool) -> list[tuple[str, float]]:
 
 
 def _warm_software(dev: wp.Device, *, rich: bool) -> list[tuple[str, float]]:
-  """Compiles & caches the fixed inline fast software Warp kernels for `dev`."""
+  """Compiles & caches the fixed inline fast software Warp kernels for `dev` in parallel."""
+  from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+  import warp as wp  # noqa: PLC0415
+
+  from raywarp.core.pipeline.platform.device import process_cores  # noqa: PLC0415
   from raywarp.core.trace.optix import thin_fast_software as tfs  # noqa: PLC0415
   from raywarp.core.trace.optix import thin_fast_software_rich as tfs_rich  # noqa: PLC0415
   from raywarp.core.trace.optix.thin_software import SW_FAST_BLOCK_DIM  # noqa: PLC0415
@@ -109,14 +176,17 @@ def _warm_software(dev: wp.Device, *, rich: bool) -> list[tuple[str, float]]:
       ("sw_fast_pbr_aov", tfs_rich.make_sw_fast_pbr_aov()),
     ])
 
-  timings: list[tuple[str, float]] = []
-  for label, kernel in targets:
+  def _compile_one(item: tuple[str, wp.Kernel]) -> tuple[str, float]:
+    label, kernel = item
     t0 = time.perf_counter()
-    kernel.module.load(dev, block_dim=SW_FAST_BLOCK_DIM)
+    wp.force_load(device=dev, modules=[kernel.module], block_dim=SW_FAST_BLOCK_DIM, max_workers=0)
     elapsed = time.perf_counter() - t0
     print(f"  {label:<18s} {elapsed:6.2f}s", flush=True)
-    timings.append((label, elapsed))
-  return timings
+    return (label, elapsed)
+
+  workers = max(1, min(len(targets), process_cores()))
+  with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="rw_warmup_sw") as pool:
+    return list(pool.map(_compile_one, targets))
 
 
 def run(args: argparse.Namespace) -> int:

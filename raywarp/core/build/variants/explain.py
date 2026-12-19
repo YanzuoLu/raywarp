@@ -48,8 +48,8 @@ class Explanation:
       (`cost_class`).
     cost_why: the features that put the frame in that class.
     rows: every feature, in pipeline order.
-    kernels: the kernel tier serving the settings and the switches they turn off at run time, or
-      why they compile kernels of their own (`kernels_line`).
+    kernels: the kernel pipeline serving the settings ("geometry (fixed kernels)" or
+      "wavefront (fixed kernels)").
   """
 
   cost: str

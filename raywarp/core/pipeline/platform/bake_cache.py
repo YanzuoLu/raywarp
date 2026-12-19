@@ -51,8 +51,20 @@ if TYPE_CHECKING:
 
 # Bumped when the stored layout of a bake changes.
 FORMAT: Final = 1
-# The packages whose code keys every bake: the renderer core, the shared types and the settings.
-CODE_PACKAGES: Final = ("raywarp.core", "raywarp._base", "raywarp.settings")
+# The packages whose code keys every bake (GI probes, light grid, environment prefilter):
+# shading, traversal, kernels, shared types and settings. Post-processing, outputs, sensors, and
+# build/cache plumbing live outside this set so editing them never invalidates bakes.
+CODE_PACKAGES: Final = (
+  "raywarp.core.shade",
+  "raywarp.core.trace",
+  "raywarp.core.kernels",
+  "raywarp._base",
+  "raywarp.settings",
+)
+# Struct field names / suffixes carrying opaque GPU/BVH/OptiX handles (`wp.uint64` pointer/id
+# arrays whose numeric addresses change across runs, unlike data masks such as `light_link`).
+_HANDLE_ARRAY_FIELDS: Final = frozenset({"rt_handle", "rt_shared", "mesh", "ids", "addresses", "handle", "handles"})
+_HANDLE_ARRAY_SUFFIXES: Final = ("_id", "_ids", "_bvh", "_nodes", "_handle", "_handles", "_ptr", "_ptrs")
 # A repr that names an object by its address (`<... object at 0x...>`, `<function f at 0x...>`):
 # not a value (another process, or another object later at the same address, would share a key).
 _ADDRESS: Final = re.compile(r" at 0x[0-9a-fA-F]+")
@@ -245,8 +257,10 @@ class Digest:
     self._h.update(text.encode())
     self._h.update(b"\0")
 
-  def array(self, a: AnyHostArray | AnyDeviceArray) -> Digest:
-    """Hashes an array's dtype, shape and contents (texture arrays: their textures' digests)."""
+  def array(self, a: AnyHostArray | AnyDeviceArray, *, handles: bool = False) -> Digest:
+    """Hashes an array's dtype, shape and contents (texture arrays: their textures' digests;
+    `handles=True` skips opaque `uint64` BVH/OptiX handle arrays while still hashing real `uint64`
+    data such as light/shadow linking masks)."""
     if isinstance(a, wp.array):
       registered = _registered(a)
       if registered is not None:  # its creator's content digest: no host copy, no rehash
@@ -258,8 +272,8 @@ class Digest:
         records = np.ascontiguousarray(host_copy(a)).reshape(-1)
         ids = np.frombuffer(records.tobytes(), np.uint64).reshape(len(records), -1)[:, 0]
         return self.add([_texture(int(i)) for i in ids])
-      if a.dtype == wp.uint64:
-        return self.add("handles", a.shape)  # BVH ids: derived from hashed arrays
+      if handles and a.dtype == wp.uint64:
+        return self.add("handles", a.shape)  # BVH / OptiX ids: derived from hashed arrays
       a = host_copy(a)
     # Struct records by their fields' bytes: the padding between fields is not a value (a kernel
     # that stores a local struct copies whatever its stack held there).
@@ -274,7 +288,8 @@ class Digest:
       value = getattr(s, name)
       self.add(name)
       if isinstance(value, wp.array):
-        self.array(value)
+        is_handle = name in _HANDLE_ARRAY_FIELDS or name.endswith(_HANDLE_ARRAY_SUFFIXES)
+        self.array(value, handles=is_handle)
       elif isinstance(value, wp.Texture):
         self.add(_texture(value))
       elif wp.types.is_struct(value):

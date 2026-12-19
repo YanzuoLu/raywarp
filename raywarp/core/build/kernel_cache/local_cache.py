@@ -48,7 +48,7 @@ class ModuleRecord:
 def optix_cache_dir(user: Path) -> Path:
   """OptiX's module cache directory under raywarp's cache directory `user`: `OPTIX_CACHE_PATH`,
   else `user / "optix"`."""
-  return Path(os.environ.get(OPTIX_CACHE_ENV) or user / "optix")
+  return Path(os.environ.get(OPTIX_CACHE_ENV) or user / "optix").expanduser()
 
 
 def driver_version() -> str:

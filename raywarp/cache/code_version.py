@@ -29,6 +29,10 @@ CODE_SUFFIXES: Final = (".py", ".mdl")
 SHIPPED: Final = Path(__file__).with_name("code_memo")
 
 
+# Maximum entries kept in a disk code-digest memo so repeated edits never grow it unboundedly.
+_MAX_MEMO_ENTRIES: Final = 8192
+
+
 @final
 class _Memo[T: (str, dict[str, str])]:
   """Raw file digest -> `compute(file)`, kept in `<cache dir>/<kind>-<normalization>-<python>.json`
@@ -59,13 +63,21 @@ class _Memo[T: (str, dict[str, str])]:
     if found is None:
       found = self.known[raw] = self.compute(data)
       self.added = True
+    else:
+      # Refresh recency so bounded pruning evicts stale historical digests first.
+      del self.known[raw]
+      self.known[raw] = found
     return found
 
   def save(self) -> None:
     """Writes the memo when it grew (`write_atomic`: a failed write warns and only loses the
-    memo)."""
+    memo), keeping at most `_MAX_MEMO_ENTRIES` most-recently-used entries."""
     if self.path is None or not self.added:
       return
+    if len(self.known) > _MAX_MEMO_ENTRIES:
+      excess = len(self.known) - _MAX_MEMO_ENTRIES
+      for k in list(self.known)[:excess]:
+        del self.known[k]
     text = json.dumps(self.known, separators=(",", ":")).encode()
     write_atomic(self.path, lambda f: f.write(text), "code digest memo")
 

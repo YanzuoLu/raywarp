@@ -183,6 +183,7 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
     or eff.light_linking
     or ctx.tables.linking_active
     or ctx.light_bvh is not None
+    or (eff.shadows and eff.budget > 0)
     or eff.shadow_samples > thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES
     or max_rays_per_caster > thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES
     or ctx.tables.surface_ext is not None
@@ -846,6 +847,7 @@ def can_use_sw_inline_fast(  # noqa: C901 (feature/output dispatch gate for inli
     or eff.layered_maps
     or eff.glossy > 1
     or eff.reflection_shadows > 1
+    or (eff.shadows and eff.budget > 0)
     or eff.shadow_samples > thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES
   ):
     return False

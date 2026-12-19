@@ -30,7 +30,6 @@ import dataclasses
 import functools
 import hashlib
 from collections.abc import Callable
-from pathlib import Path
 from typing import Final, cast
 
 import warp as wp
@@ -533,46 +532,25 @@ def fast_module_record(
   )
 
 
-@functools.cache
-def optix_device_source_digest() -> str:
-  """Content digest of all Raywarp device Python sources inlined into OptiX PTX modules so any
-  edit to device code (GI, LTC, cameras, materials, tracing, or OptiX programs) automatically
-  invalidates cached PTX without manual version bumps."""
-  root = Path(__file__).resolve().parents[4]  # raywarp package root
-  h = hashlib.blake2b(digest_size=16)
-  subdirs = (
-    "_base/types.py",
-    "core/kernels",
-    "core/shade",
-    "core/trace/accel",
-    "core/trace/rays",
-    "core/trace/optix/device",
-    "core/post/grading",
-  )
-  paths = sorted(
-    p
-    for sub in subdirs
-    for p in ((root / sub,) if (root / sub).is_file() else (root / sub).rglob("*.py"))
-    if p.is_file()
-  )
-  for path in paths:
-    rel = path.relative_to(root).as_posix()
-    h.update(rel.encode())
-    h.update(b"\0")
-    h.update(path.read_bytes())
-    h.update(b"\0")
-  return h.hexdigest()
+def optix_device_source_digest(scope: str = "fast") -> str:
+  """Cached AST-normalized digest of Raywarp device sources scoped to OptiX program `scope`
+  (`"thin"`, `"fast"`, `"rich"`, or `"all"`), so comment edits and unrelated post/host edits never
+  invalidate cached OptiX PTX."""
+  from raywarp.core.build.kernel_cache import kernel_code  # noqa: PLC0415
+
+  return kernel_code.program_digest(scope)  # pyrefly: ignore[bad-argument-type]
 
 
 def fast_ptx_key(arch: int, *, alpha_tail: bool = False) -> str:
   """Cache key of the fixed core 1-SPP inline fast-path OptiX PTX (`alpha_tail=False`) or its
   lazy alpha-blend tail companion (`alpha_tail=True`) for target `arch` (invariant to scenes,
-  settings, outputs, resolutions, and `nworld`, and invalidated on device source changes)."""
+  settings, outputs, resolutions, and `nworld`, and invalidated on AST-normalized device source
+  changes)."""
   inc = intrinsics.include_dir()
   parts = (
     "thin_fast_alpha_optix_v2" if alpha_tail else "thin_fast_optix_v2",
     arch,
-    optix_device_source_digest(),
+    optix_device_source_digest("fast"),
     wp.config.version,
     (wp.config.mode, wp.config.optimization_level, wp.config.verify_fp, wp.config.verify_cuda, wp.config.lineinfo),
     intrinsics.header_version(inc) if inc is not None else None,

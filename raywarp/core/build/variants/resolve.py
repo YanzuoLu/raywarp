@@ -16,6 +16,7 @@ reconfigures.
 from __future__ import annotations
 
 import dataclasses
+import weakref
 from typing import TYPE_CHECKING, Final, NamedTuple, final
 
 import numpy as np
@@ -190,6 +191,56 @@ def relight_build(
 _GLASS_SHAPE_TYPES: Final = tuple(
   int(t) for t in (ShapeType.SPHERE, ShapeType.BOX, ShapeType.CAPSULE, ShapeType.ELLIPSOID, ShapeType.CYLINDER)
 )
+_GLASS_SHAPE_SET: Final = frozenset(_GLASS_SHAPE_TYPES)
+# Per-GpuScene weak caches (keyed by `id(scene)` since `GpuScene` is an unhashable dataclass) for
+# immutable device arrays so repeated `resolve_features` / `relight_build` / `settings.replace`
+# calls never stall on redundant GPU->CPU `host_copy` syncs.
+_INSTANCE_TYPE_CACHE: Final[dict[int, tuple[weakref.ref[object], np.ndarray]]] = {}
+_FOLDED_RGB_CACHE: Final[dict[int, tuple[weakref.ref[object], bool]]] = {}
+
+
+def _cache_get[T](table: dict[int, tuple[weakref.ref[object], T]], scene: object) -> T | None:
+  found = table.get(id(scene))
+  if found is not None and found[0]() is scene:
+    return found[1]
+  return None
+
+
+def _cache_put[T](table: dict[int, tuple[weakref.ref[object], T]], scene: object, value: T) -> T:
+  key = id(scene)
+
+  def _forget(ref: weakref.ref[object]) -> None:
+    if table.get(key, (None,))[0] is ref:
+      table.pop(key, None)
+
+  try:
+    ref = weakref.ref(scene, _forget)
+  except TypeError:
+    return value
+  table[key] = (ref, value)
+  return value
+
+
+def _instance_types_host(scene: GpuScene) -> np.ndarray:
+  """Cached host view of immutable `scene.instance_type` (at most one D2H per GpuScene)."""
+  cached = _cache_get(_INSTANCE_TYPE_CACHE, scene)
+  if cached is None:
+    cached = _cache_put(_INSTANCE_TYPE_CACHE, scene, np.asarray(host_copy(scene.instance_type)))
+  return cached
+
+
+def _has_folded_rgb(scene: GpuScene) -> bool:
+  """Cached check for folded constant-RGB texture sentinel (`tex_affine[RGB, 1, 3] != 0.0`)."""
+  cached = _cache_get(_FOLDED_RGB_CACHE, scene)
+  if cached is not None:
+    return cached
+  affine_rows = scene.tables.get("material.tex_affine")
+  result = (
+    affine_rows is not None
+    and affine_rows.shape[2] > int(TexRole.RGB)
+    and bool(np.any(host_copy(affine_rows)[:1, :, int(TexRole.RGB), 1, 3] != 0.0))
+  )
+  return _cache_put(_FOLDED_RGB_CACHE, scene, result)
 # The layered lobes off (unlit and unshaded renders read none of them).
 NO_LAYERS: Final[LayerFeatures] = {
   "specular_anisotropy": False,
@@ -524,13 +575,17 @@ def _switched_optics(scene: GpuScene, declared: frozenset[str], *, alpha: bool =
 def _glass_shapes(scene: GpuScene, declared: frozenset[str], *, alpha: bool = False) -> bool:
   """Whether a rendered analytic primitive can be solid glass (`Features.glass_shapes`): one has
   a medium row, or a per-world material choice composes one (`_switched_optics`) on a scene with
-  primitives. Reads the instance types (one host copy) only for a scene with solid glass."""
+  primitives. Fast-paths mesh-only and switched-all scenes with zero GPU->CPU sync."""
+  if not (_GLASS_SHAPE_SET & set(scene.capabilities.shape_types)):
+    return False
   solid = np.any(scene.instance_optics[scene.rendered, ROW_MEDIUM] != 0.0, axis=-1)
   if np.any(_switched_optics(scene, declared, alpha=alpha).medium != 0.0):
-    solid = np.ones_like(solid)  # any material on any instance, per world
+    return True
   if not solid.any():
     return False
-  shapes = np.isin(host_copy(scene.instance_type)[scene.rendered], _GLASS_SHAPE_TYPES)
+  if solid.all():
+    return True
+  shapes = np.isin(_instance_types_host(scene)[scene.rendered], _GLASS_SHAPE_TYPES)
   return bool(np.any(shapes & solid))
 
 
@@ -702,15 +757,10 @@ def _surfaces(
   if "maps" in free:
     t = dataclasses.replace(t, normal=True, orm=True, emissive=True, opacity=True, diffuse_roughness=True)
   texture_rows = scene.tables.get("material.texture")
-  affine_rows = scene.tables.get("material.tex_affine")
   # Folded constant RGB textures keep `texid = -1` and mark `tex_affine[RGB, 1, 3] = 1.0` so
-  # per-world `tex_variation` hue rotation still applies when declared.
-  folded_rgb = (
-    "material.tex_variation" in declared
-    and affine_rows is not None
-    and affine_rows.shape[2] > int(TexRole.RGB)
-    and bool(np.any(host_copy(affine_rows)[:1, :, int(TexRole.RGB), 1, 3] != 0.0))
-  )
+  # per-world `tex_variation` hue rotation still applies when declared (short-circuited when
+  # `t.base_color` is already on and cached per immutable `GpuScene` to avoid GPU->CPU syncs).
+  folded_rgb = (not t.base_color) and ("material.tex_variation" in declared) and _has_folded_rgb(scene)
   prepared_diffuse = texture_rows is not None and texture_rows.shape[2] > int(TexRole.DIFFUSE_ROUGHNESS)
   declared_diffuse = "material.base_diffuse_roughness" in declared and bool(
     declared & {"material.texture", "material.tex_affine"}

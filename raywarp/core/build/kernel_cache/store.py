@@ -100,10 +100,18 @@ def remote_name(path: str) -> str:
 
 
 def listing(local: Path, url: str, sha256: str | None) -> Listing:
-  """The listing of remote directory `url` cached at `local / FILES`."""
+  """The listing of remote directory `url` cached at `local / FILES` (re-downloads automatically
+  if a stale or damaged local copy fails `sha256` verification or JSON parsing)."""
   path = local / FILES
-  if not path.is_file():
-    _download(f"{url}/{FILES}", path, sha256, compressed=False)
+  if path.is_file():
+    try:
+      data = path.read_bytes()
+      if sha256 is None or hashlib.sha256(data).hexdigest() == sha256:
+        return Listing.parse(data)
+    except (OSError, ValueError, KeyError, TypeError):
+      pass
+    path.unlink(missing_ok=True)
+  _download(f"{url}/{FILES}", path, sha256, compressed=False)
   data = path.read_bytes()
   if sha256 is not None and hashlib.sha256(data).hexdigest() != sha256:
     path.unlink(missing_ok=True)
@@ -111,6 +119,7 @@ def listing(local: Path, url: str, sha256: str | None) -> Listing:
   try:
     return Listing.parse(data)
   except (ValueError, KeyError, TypeError) as e:
+    path.unlink(missing_ok=True)
     raise FetchError(f"{path} is damaged ({e})") from e
 
 

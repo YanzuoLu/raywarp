@@ -125,40 +125,67 @@ def record_options(record: local_cache.ModuleRecord, *, calls: tuple[str, ...] =
 @final
 class PtxCompile:
   """The programs' PTX for `arch`: read from raywarp's local PTX cache, else compiled on a
-  background thread and stored in the cache (`compile_once`).
+  daemon background thread and stored in the cache (`compile_once`).
 
   Attributes:
     module: the programs' Warp module (None: the PTX came from the cache).
   """
 
-  def __init__(self, build: Callable[[], wp.Module], arch: int, key: str) -> None:
+  def __init__(
+    self,
+    build: Callable[[], wp.Module],
+    arch: int,
+    key: str,
+    *,
+    code_version: str | None = None,
+  ) -> None:
     """Reads the cached PTX of `key` (`read_ptx`), else defines the programs (`build`) and starts
     compiling."""
+    self._code = kernel_code.version() if code_version is None else code_version
     self._path = _ptx_path(key)
-    self._bytes = read_ptx(key)
+    self._bytes = read_ptx(key, code_version=self._code)
     self.module: wp.Module | None = None
-    self._pool: concurrent.futures.ThreadPoolExecutor | None = None
+    self._thread: threading.Thread | None = None
+    self._future: concurrent.futures.Future[bytes] | None = None
     self._raised = False  # `result` raised the compile's failure
     if self._bytes is None:
       self.module = build()
-      self._pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="rw_optix_ptx")
-      self._future = self._pool.submit(self._compile, self.module, arch, self._path)
+      fut: concurrent.futures.Future[bytes] = concurrent.futures.Future()
+      self._future = fut
+      mod = self.module
+      path = self._path
+      code = self._code
+
+      def _worker() -> None:
+        if not fut.set_running_or_notify_cancel():
+          return
+        try:
+          fut.set_result(self._compile(mod, arch, path, code))
+        except BaseException as exc:  # noqa: BLE001
+          fut.set_exception(exc)
+
+      self._thread = threading.Thread(target=_worker, name="rw_optix_ptx", daemon=True)
+      self._thread.start()
 
   @staticmethod
-  def _compile(module: wp.Module, arch: int, path: Path | None) -> bytes:
+  def _compile(module: wp.Module, arch: int, path: Path | None, code: str) -> bytes:
     """NVRTC compile of the PTX for `arch` (releases the GIL), stored at `path` (atomically)."""
-    return compile_once(path, lambda: wp.compile_aot_module(module, arch=arch, use_ptx=True)[0].read_bytes())
+    return compile_once(
+      path,
+      lambda: wp.compile_aot_module(module, arch=arch, use_ptx=True)[0].read_bytes(),
+      code_version=code,
+    )
 
   @property
   def ready(self) -> bytes | None:
     """The PTX when it was read (cache or bundle), None while it compiles."""
-    return self._bytes if self._pool is None else None
+    return self._bytes if self._thread is None else None
 
   def result(self) -> bytes:
     """The PTX (waits; re-raises a compile error)."""
     if self._bytes is not None:
       return self._bytes
-    if self._pool is None:
+    if self._future is None:
       raise RuntimeError("PtxCompile without a compile")
     try:
       self._bytes = self._future.result()
@@ -167,14 +194,18 @@ class PtxCompile:
       self._raised = True
       raise
     finally:
-      self._pool.shutdown(wait=False)
+      if self._thread is not None:
+        self._thread.join(timeout=5.0)
+        self._thread = None
 
   def join(self) -> None:
     """Waits for the compile to end (a release). Raises its failure only when `result` never did."""
-    if self._pool is None:
+    if self._future is None:
       return
     concurrent.futures.wait([self._future])
-    self._pool.shutdown(wait=False)
+    if self._thread is not None:
+      self._thread.join(timeout=5.0)
+      self._thread = None
     error = self._future.exception()
     if error is not None and not self._raised:
       self._raised = True
@@ -185,9 +216,9 @@ class PtxCompile:
 MAX_CACHED_PTX: Final = 256
 
 
-def read_ptx(key: str) -> bytes | None:
+def read_ptx(key: str, *, code_version: str | None = None) -> bytes | None:
   """The cached PTX of `key` from raywarp's local PTX cache (`None` on cache miss). No compile."""
-  return _read(_ptx_path(key))
+  return _read(_ptx_path(key), code_version=code_version)
 
 
 def _ptx_path(key: str) -> Path | None:
@@ -196,28 +227,35 @@ def _ptx_path(key: str) -> Path | None:
   return None if root is None else root / "ptx" / f"{key}.ptx"
 
 
-def compile_once(path: Path | None, compile_ptx: Callable[[], bytes]) -> bytes:
+def compile_once(
+  path: Path | None,
+  compile_ptx: Callable[[], bytes],
+  *,
+  code_version: str | None = None,
+) -> bytes:
   """The PTX of cache file `path`: compiled (`compile_ptx`) and stored by one process at a time
   (a lock beside it), so that a process starting the same build meanwhile waits and reads it
   (None: no cache, compiled)."""
   if path is None:
     return compile_ptx()
+  code = kernel_code.version() if code_version is None else code_version
   with local_cache.locked(path.with_suffix(".lock")):
-    ptx = _read(path)
+    ptx = _read(path, code_version=code)
     if ptx is None:
       ptx = compile_ptx()
-      _store(path, ptx)
+      _store(path, ptx, code_version=code)
     return ptx
 
 
-def _read(path: Path | None) -> bytes | None:
+def _read(path: Path | None, *, code_version: str | None = None) -> bytes | None:
   """The cached PTX at `path` (its use time refreshed), None when absent, unreadable or stale."""
   if path is None:
     return None
+  expected = kernel_code.version() if code_version is None else code_version
   try:
     meta = json.loads(path.with_suffix(".json").read_text())
     code = meta.get("code") if isinstance(meta, dict) else None
-    data = path.read_bytes() if code == kernel_code.version() else None
+    data = path.read_bytes() if code == expected else None
     if data is None:
       return None
     os.utime(path)
@@ -230,20 +268,29 @@ def _read(path: Path | None) -> bytes | None:
   return data
 
 
-def _store(path: Path, ptx: bytes) -> None:
+def _store(path: Path, ptx: bytes, *, code_version: str | None = None) -> None:
   """Stores `ptx` at `path` with its `<key>.json` code-version metadata, pruning old entries
-  beyond `MAX_CACHED_PTX`."""
+  beyond `MAX_CACHED_PTX` without ever unlinking POSIX `.lock` files."""
   partial = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.partial")
-  meta = {"code": kernel_code.version()}
+  meta = {"code": kernel_code.version() if code_version is None else code_version}
   try:
     path.parent.mkdir(parents=True, exist_ok=True)
     partial.write_bytes(ptx)
     partial.replace(path)
     partial.write_text(json.dumps(meta))
     partial.replace(path.with_suffix(".json"))
-    cached = sorted(path.parent.glob("*.ptx"), key=lambda p: p.stat().st_mtime)
-    for old in cached[: max(0, len(cached) - MAX_CACHED_PTX)]:
-      for suffix in (".ptx", ".json", ".lock"):
+    entries: list[tuple[float, Path]] = []
+    for p in path.parent.glob("*.ptx"):
+      try:
+        entries.append((p.stat().st_mtime, p))
+      except FileNotFoundError:
+        continue
+    entries.sort(key=lambda item: item[0])
+    for _, old in entries[: max(0, len(entries) - MAX_CACHED_PTX)]:
+      if old == path:
+        continue
+      # Never unlink `.lock`: unlinking a POSIX flock file breaks mutual exclusion across processes.
+      for suffix in (".ptx", ".json"):
         old.with_suffix(suffix).unlink(missing_ok=True)
   except OSError as e:
     partial.unlink(missing_ok=True)

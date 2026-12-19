@@ -1,27 +1,14 @@
 """The raywarp code a prebuilt OptiX program depends on: the one list of kernel-generating code.
 
-A build's PTX is valid for the code it was generated from: `digest(reach)` of the kernel-code
-functions its generation used (`Reach`) plus every kernel-code module's other code (imports,
-constants, classes, module-level code) and the host constants kernel code reads (`HOST_CONSTANTS`,
-by value). A local PTX cache entry carries its code digest (`version()`); an entry whose digest
-differs from the installed code's is invalidated and recompiled. The kernel code: the modules whose
-code reaches the OptiX programs' PTX (`PTX_PACKAGES`, `PTX_MODULES`: the render and GI kernels,
-shading, the light loop, the traversal, the programs and their launch parameters, the device
-preamble). Everything else is host code:
-routing data (`class_sets.py`, `tiers.py`), resolve, upload, the scene loaders, the adapters,
-settings beyond those constants. Its edits keep every entry, so a host fix or a new class set keeps
-the bundle. What a build's code depends on beyond the code (its Features, scene flags, output scale,
-target, the Warp / MuJoCo Warp releases) is in its key (`programs.ptx_key`).
+A build's PTX is valid for the code it was generated from: an AST-normalized digest
+(`program_digest` / `version`) of the kernel-code modules it depends on and the host constants
+kernel code reads (`HOST_CONSTANTS`, by value). Comment, docstring, and formatting edits never
+invalidate cached PTX, and editing plain Warp post-processing modules (`bloom.py`, `auto.py`,
+`history.py`, `deferred.py`, `lut.py`, ...) never invalidates OptiX PTX.
 
-The other modules that define device code (`WARP_MODULES`: structure builds, uploads, sensors, the
-adapters' bindings) compile as plain Warp modules, which Warp's kernel cache names by a content
-hash of their generated code: a bundled entry serves exactly its code, nothing needs a digest.
-
-`tests/contracts/test_kernel_code.py` keeps the list whole: every module defining device code
-(`wp.func`, `wp.kernel`, `wp.struct`, a native builtin, CUDA source) is in the PTX list or in
-`WARP_MODULES`; every name a PTX module imports from another raywarp module is in `HOST_CONSTANTS`
-(data, hashed by value) or `HOST_ONLY` (functions and classes used on the host); the OptiX
-programs' generated code calls functions of the PTX list only.
+The other modules that define device code (`WARP_MODULES`: structure builds, uploads, post-process
+passes, sensors, the adapters' bindings) compile as plain Warp modules, which Warp's kernel cache
+names by a content hash of their generated code: nothing needs an external digest.
 """
 
 from __future__ import annotations
@@ -31,27 +18,33 @@ import hashlib
 import importlib
 import importlib.util
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
-from raywarp.cache.code_version import CODE_SUFFIXES, code_files, code_units
+from raywarp.cache.code_version import CODE_SUFFIXES, code_digest, code_files
 
-# The packages whose every module is kernel code (device functions, their factories and constants),
-# subpackages included: the device band of `core` (tracing, shading, the display passes in the
-# kernels, the megakernel assembly and its ABI).
+# Packages whose every module is OptiX-reachable kernel code (device functions, their factories
+# and constants). Plain Warp post-processing modules (`bloom`, `auto`, `history`, `deferred`,
+# `dof`, `sss`, `lut`) stay in `WARP_MODULES` so editing them never invalidates OptiX PTX.
 PTX_PACKAGES: Final = (
   "raywarp.core.kernels",
-  "raywarp.core.post.display",
-  "raywarp.core.post.exposure",
-  "raywarp.core.post.grading",
-  "raywarp.core.post.temporal",
   "raywarp.core.shade",
   "raywarp.core.trace.accel",
   "raywarp.core.trace.optix.device",
   "raywarp.core.trace.rays",
 )
-# Kernel-code modules outside those packages: the shape and Warp types.
-PTX_MODULES: Final = ("raywarp._base.types", "raywarp._base.warp_types")
-# Modules with device code that never reaches the OptiX programs: plain Warp modules, named in
+# Kernel-code modules outside those packages: shape/Warp types and the small shared post helpers
+# imported by OptiX / shading device code.
+PTX_MODULES: Final = (
+  "raywarp._base.types",
+  "raywarp._base.warp_types",
+  "raywarp.core.post.display.helpers",
+  "raywarp.core.post.grading.color",
+  "raywarp.core.post.grading.colorimetry",
+  "raywarp.core.post.grading.look",
+  "raywarp.core.post.grading.transform",
+  "raywarp.core.post.temporal.state",
+)
+# Modules with device code that never reach the OptiX programs: plain Warp modules, named in
 # Warp's kernel cache by their generated code's hash.
 WARP_MODULES: Final = frozenset({
   "raywarp.core.outputs.bboxes",
@@ -73,9 +66,18 @@ WARP_MODULES: Final = frozenset({
   "raywarp.core.post.aa.tsr",
   "raywarp.core.post.decals",
   "raywarp.core.post.denoise.svgf",
+  "raywarp.core.post.display.bloom",
+  "raywarp.core.post.display.deferred",
+  "raywarp.core.post.display.dof",
+  "raywarp.core.post.display.lens",
+  "raywarp.core.post.display.sss",
+  "raywarp.core.post.exposure.auto",
+  "raywarp.core.post.exposure.source",
+  "raywarp.core.post.grading.lut",
   "raywarp.core.post.sensor.effects",
   "raywarp.core.post.sensor.inputs",
   "raywarp.core.post.sensor.isp",
+  "raywarp.core.post.temporal.history",
   "raywarp.core.sensors.lidar",
   "raywarp.core.sensors.radar",
   "raywarp.core.sensors.ultrasonic",
@@ -118,7 +120,6 @@ HOST_CONSTANTS: Final = {
     "PLANCKIAN_V",
   ),
   "raywarp.settings.fields": ("LAYOUTS", "MISS_DEPTHS"),
-  "raywarp.settings.imaging": ("ADAPTATION", "METERING"),
 }
 # Host objects (functions, classes, modules) that kernel-code modules import and use on the host
 # only (bakes, caches, launch helpers, device queries, the settings types an output word is
@@ -128,13 +129,19 @@ HOST_ONLY: Final = {
   "raywarp._base.records": ("record_field",),
   "raywarp._base.warp_structs": ("struct_mirror", "warp_struct"),
   "raywarp._native": ("OPTIX_INCLUDE_DIR",),
+  "raywarp.core.build.kernel_cache.kernel_code": ("*",),
   "raywarp.core.build.kernel_cache.local_cache": ("ModuleRecord",),
   "raywarp.core.build.variants.tiers": ("*",),
-  "raywarp.core.pipeline.frame": ("Frame",),
   "raywarp.core.pipeline.gpu_scene.deformables": ("surface_triangles",),
   "raywarp.core.pipeline.platform.bake_cache": ("*",),
   "raywarp.core.pipeline.platform.cadence": ("Cadence",),
-  "raywarp.core.pipeline.platform.device": ("device_caps", "host_copy", "launch_bands"),
+  "raywarp.core.pipeline.platform.device": (
+    "device_caps",
+    "host_copy",
+    "launch_bands",
+    "optix_fast_max_registers",
+    "optix_rich_max_registers",
+  ),
   "raywarp.core.pipeline.platform.launches": ("CachedLaunch",),
   "raywarp.core.pipeline.textures.uploader": ("MipTexture2D", "box_chain"),
   "raywarp.core.trace.optix.api": ("*",),
@@ -153,6 +160,39 @@ HOST_ONLY: Final = {
   ),
 }
 
+type OptixProgramScope = Literal["all", "thin", "fast", "rich"]
+
+# Wavefront-only Warp kernel modules never inlined into any OptiX PTX.
+_WAVEFRONT_ONLY_SUFFIXES: Final = (
+  "raywarp.core.kernels/wf_primary.py",
+  "raywarp.core.kernels/wf_secondary.py",
+  "raywarp.core.kernels/wf_finalize.py",
+  "raywarp.core.kernels/wf_gi.py",
+)
+# Per-OptiX-program exclusions over `sources()` so editing one OptiX program (or wavefront/post
+# helpers it does not call) never invalidates unrelated OptiX PTX caches.
+_SCOPE_EXCLUDES: Final[dict[OptixProgramScope, tuple[str, ...]]] = {
+  "all": (),
+  "thin": (
+    *_WAVEFRONT_ONLY_SUFFIXES,
+    "raywarp.core.trace.optix.device/thin_fast_programs.py",
+    "raywarp.core.trace.optix.device/thin_fast_rich_programs.py",
+    "raywarp/core/post/display/helpers.py",
+    "raywarp.core.shade/ao/",
+  ),
+  "fast": (
+    *_WAVEFRONT_ONLY_SUFFIXES,
+    "raywarp.core.trace.optix.device/thin_fast_rich_programs.py",
+    "raywarp/core/post/display/helpers.py",
+    "raywarp.core.shade/ao/",
+    "raywarp.core.shade/shadows/compaction.py",
+  ),
+  "rich": (
+    *_WAVEFRONT_ONLY_SUFFIXES,
+    "raywarp.core.shade/ao/",
+  ),
+}
+
 
 def ptx_modules() -> tuple[str, ...]:
   """Every kernel-code module (`PTX_PACKAGES`' modules, `PTX_MODULES`): dotted names, sorted."""
@@ -164,15 +204,9 @@ def ptx_modules() -> tuple[str, ...]:
   return tuple(sorted(dotted))
 
 
-# The kernel-code functions a build's code generation used, as `units` names
-# ("<file>:<function>"); `ALL`: every function (a build compiled at run time records no reach).
-type Reach = frozenset[str]
-ALL: Final[Reach] = frozenset({"*"})
-
-
-def sources() -> dict[str, Path]:
-  """Every kernel-code file by name (`code_files`' names: "<package>/<path>" of the packages'
-  files, "<module path>.py" of `PTX_MODULES`): its path."""
+def sources(scope: OptixProgramScope = "all") -> dict[str, Path]:
+  """Kernel-code files for `scope` by name (`"<package>/<path>"` for packages, `"<module>.py"` for
+  `PTX_MODULES`): its path."""
   out: dict[str, Path] = {}
   for package in PTX_PACKAGES:
     spec = importlib.util.find_spec(package)
@@ -186,7 +220,10 @@ def sources() -> dict[str, Path]:
     if spec is None or spec.origin is None:
       raise ModuleNotFoundError(f"{name} (kernel_code.PTX_MODULES) is not a module")
     out[name.replace(".", "/") + ".py"] = Path(spec.origin)
-  return out
+  excludes = _SCOPE_EXCLUDES[scope]
+  if not excludes:
+    return out
+  return {k: v for k, v in out.items() if not any(k == ex or k.startswith(ex) for ex in excludes)}
 
 
 def _code(file: Path) -> bool:
@@ -194,9 +231,9 @@ def _code(file: Path) -> bool:
   return file.suffix in CODE_SUFFIXES and "__pycache__" not in file.parts and file.is_file()
 
 
-def _files() -> list[tuple[str, bytes]]:
-  """(name, content) of the kernel-code files (`sources`)."""
-  return [(name, path.read_bytes()) for name, path in sorted(sources().items())]
+def _files(scope: OptixProgramScope = "all") -> list[tuple[str, bytes]]:
+  """(name, content) of the kernel-code files (`sources(scope)`)."""
+  return [(name, path.read_bytes()) for name, path in sorted(sources(scope).items())]
 
 
 def _constants() -> list[tuple[str, bytes]]:
@@ -209,40 +246,23 @@ def _constants() -> list[tuple[str, bytes]]:
 
 
 @functools.cache
-def units() -> dict[str, str]:
-  """The kernel code's parts and their digests (`code_units` of `sources`: comments, docstrings
-  and formatting do not count): "<file>:<function>" of each top-level function, "<file>:" of the
-  rest of each module, the other files whole."""
-  return code_units(_files())
+def _sources_digest(scope: OptixProgramScope) -> str:
+  """Cached AST-normalized digest of the kernel-code sources for `scope` (comments, docstrings,
+  and formatting edits never invalidate it)."""
+  return code_digest(_files(scope))
 
 
-def function(unit: str) -> bool:
-  """Whether `units` name `unit` is a top-level function (a part a reach selects)."""
-  return not unit.endswith(":") and ":" in unit
-
-
-def scope(reach: Reach, table: dict[str, str]) -> list[str]:
-  """The parts of code `table` (`units`) a build of reach `reach` depends on: the functions in it
-  (`ALL`: every one) and every other part."""
-  every = reach == ALL
-  return sorted(u for u in table if every or not function(u) or u in reach)
-
-
-def digest(reach: Reach, table: dict[str, str] | None = None) -> str:
-  """The digest of the kernel code a build of reach `reach` depends on: its `scope` of the
-  installed code's parts (`table`: another tree's, `units` of its files), a function no longer
-  defined counting as gone, and the host constants' values."""
-  table = units() if table is None else table
-  parts = [(u, table[u]) for u in scope(reach, table)]
-  gone = [] if reach == ALL else sorted(u for u in reach if u not in table)
+def program_digest(scope: OptixProgramScope = "all") -> str:
+  """AST-normalized digest of the kernel code and `HOST_CONSTANTS` values for OptiX `scope`
+  (`"thin"`, `"fast"`, `"rich"`, or `"all"`)."""
   h = hashlib.blake2b(digest_size=12)
-  for name, part in [*parts, *((u, "gone") for u in gone)]:
-    h.update(f"{name}\0{part}\0".encode())
+  h.update(_sources_digest(scope).encode())
+  h.update(b"\0")
   for name, value in _constants():
     h.update(f"{name}\0".encode() + value + b"\0")
   return h.hexdigest()
 
 
 def version() -> str:
-  """The digest of all the kernel code (`digest(ALL)`)."""
-  return digest(ALL)
+  """AST-normalized digest of all OptiX-reachable kernel code (`program_digest("all")`)."""
+  return program_digest("all")
