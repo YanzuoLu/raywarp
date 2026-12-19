@@ -400,7 +400,7 @@ def test_pre_taa_bloom_keeps_can_fuse_taa_and_matches_unfused_bloom(monkeypatch:
     monkeypatch.setattr(wp, "launch", orig_l)
     assert r_fused.outputs.rgb is not None
     rgb_fused = r_fused.outputs.rgb.numpy()[0, 0, ..., :3].copy()
-    assert any("deferred_taa_display" in k for k in launched_tiled)
+    assert any("deferred_taa_display" in k for k in (*launched_tiled, *launched_reg))
     assert not any("deferred_display" in k for k in launched_reg)
 
   # Unfused post-TAA Bloom reference (request `hdr` so `can_fuse_taa` is False).

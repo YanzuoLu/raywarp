@@ -1193,14 +1193,20 @@ def _make_sw_fast_pbr_cached(  # noqa: C901, PLR0915 (single-pass inline softwar
   lean = lean_shared and not aov
   use_aniso = (textures or aov) and aniso
   if aov:
-    f = dataclasses.replace(_SW_FAST_TEX_FEATURES, anisotropy=toggles.TAPS_CAPACITY if use_aniso else 1)
+    f = dataclasses.replace(
+      _SW_FAST_TEX_FEATURES,
+      anisotropy=toggles.TAPS_CAPACITY if use_aniso else 1,
+      switches=_SW_FAST_TEX_FEATURES.switches | (toggles.ANISOTROPY if use_aniso else 0),
+    )
     shapes = _SW_FAST_ALL_SHAPES
     k_name = "sw_fast_pbr_aov_aniso" if use_aniso else "sw_fast_pbr_aov"
     use_ordered = False
   elif textures:
     f = _SW_FAST_TEX_FEATURES
     if use_aniso:
-      f = dataclasses.replace(f, anisotropy=toggles.TAPS_CAPACITY)
+      f = dataclasses.replace(
+        f, anisotropy=toggles.TAPS_CAPACITY, switches=f.switches | toggles.ANISOTROPY
+      )
     aniso_sfx = "_aniso" if use_aniso else ""
     if has_exotic:
       shapes = _SW_FAST_ALL_SHAPES

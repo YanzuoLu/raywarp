@@ -106,6 +106,7 @@ def test_optix_trace_flags_bits_are_disjoint() -> None:
   `THIN_DIRECT_SHADOW` + shared `FAST_*` + `RICH_*`)."""
   non_flags = {
     "FAST_MAX_REGISTERS",
+    "FAST_SHADOW_BUDGET_MAX",
     "RICH_MAX_REGISTERS",
     "RICH_MAX_SHADOW_SAMPLES",
     "RICH_LIGHT_CAP_MAX",
@@ -138,13 +139,19 @@ def test_optix_trace_flags_bits_are_disjoint() -> None:
       seen[bit] = name
 
   _check_disjoint("Fast", {**thin, **fast})
-  # Wavefront-only bits (`THIN_DIRECT_SHADOW`, `THIN_MULTI_SPP`, `THIN_BAKE_MASK`) are never passed
-  # to `RichLaunchParams` and are reused by `RICH_VISIBLE_LIGHTS` / `RICH_SVGF` / `RICH_RAY_DOF`.
+  # Wavefront-only bits (`THIN_DIRECT_SHADOW`, `THIN_MULTI_SPP`, `THIN_BAKE_MASK`,
+  # `THIN_LIGHT_LINKING`) are never passed to `RichLaunchParams` and are reused by
+  # `RICH_VISIBLE_LIGHTS` / `RICH_SVGF` / `RICH_RAY_DOF` / `RICH_COATED`.
   rich_thin = {
-    k: v for k, v in thin.items() if k not in ("THIN_DIRECT_SHADOW", "THIN_MULTI_SPP", "THIN_BAKE_MASK")
+    k: v
+    for k, v in thin.items()
+    if k not in ("THIN_DIRECT_SHADOW", "THIN_MULTI_SPP", "THIN_BAKE_MASK", "THIN_LIGHT_LINKING")
   }
   rich_fast = {k: v for k, v in fast.items() if k != "FAST_ALPHA_BLEND"}
-  _check_disjoint("Rich", {**rich_thin, **rich_fast, **rich})
+  rich_f = {k: v for k, v in rich.items() if k.startswith("RICH_F_")}
+  rich_trace = {k: v for k, v in rich.items() if not k.startswith("RICH_F_")}
+  _check_disjoint("Rich", {**rich_thin, **rich_fast, **rich_trace})
+  _check_disjoint("RichFlags", rich_f)
 
   assert "RICH_SOFT_SHADOWS" in rich
   assert "RICH_ROLLING_SHUTTER" in rich

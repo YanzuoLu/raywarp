@@ -161,13 +161,14 @@ OLD_DEFAULTS = {
 _COARSE_GI = {"gi.enabled": True}
 _FINE_GI = {"gi.enabled": True}
 _BALANCED_OLD = {
-  "shadows.max_casters": 4,
+  "shadows.max_casters": 8,  # R2-A6 Pareto preset upgrade (4 -> 8)
   "shadows.translucent": "transmittance",
   "lighting.area_lights": "ltc",
   "lighting.light_grid": "auto",  # robotics defaults: on from 8 lights
   "reflections.enabled": True,
-  "surfaces.anisotropy": 8,  # B66 follow-up (user): anisotropic filtering in balanced and above
-  "lighting.max_exact": 4,  # M5 lane 1: the light caps in balanced and quality
+  "reflections.shadows": "sun",  # R2-A6 Pareto preset upgrade ("off" -> "sun")
+  "surfaces.anisotropy": 4,  # R2-A6 Pareto preset upgrade (8 -> 4, 0.00 dB loss)
+  "lighting.max_exact": 8,  # R2-A6 Pareto preset upgrade (4 -> 8)
   "reflections.max_exact": 2,
   **_COARSE_GI,
 }
@@ -210,7 +211,7 @@ OLD_PRESETS = {
     "gi.enabled": True,
     "gi.normal_bias": 0.3,
     "post.tone_mapper": "aces_rtx",
-    "surfaces.anisotropy": 8,
+    "surfaces.anisotropy": 4,
   },
   "reference": {
     **_QUALITY_OLD,

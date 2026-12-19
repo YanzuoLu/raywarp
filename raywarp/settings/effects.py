@@ -53,7 +53,7 @@ class Reflections:
 
   enabled: bool = True
   max_roughness: float = runtime_field(0.5, ge=0, le=1)
-  shadows: ReflectionShadowMode = "off"
+  shadows: ReflectionShadowMode = "sun"
   max_exact: int | None = setting(2, ge=1, le=16)
   mode: ReflectionMode = runtime_field("dominant")  # noqa: RUF009  # a dataclasses.field
 

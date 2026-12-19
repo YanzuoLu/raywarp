@@ -78,10 +78,12 @@ from raywarp.core.trace.rays import primary
 if TYPE_CHECKING:
   from raywarp.core.pipeline.frame import Frame
   from raywarp.core.trace.context import FrameContext
+  from raywarp.core.trace.optix.thin_fast_software_rich import SwReflQueue
 
 wp.set_module_options(dict(WF_MODULE_OPTIONS))
 
 _SW_FAST_CPU_BAND: Final = 1024
+_SW_FAST_CPU_BOUNCE_BAND: Final = 64
 _SW_FAST_CPU_BANDS_PER_CORE: Final = 4
 _SW_FAST_MAX_LAUNCH: Final = 1 << 30
 _SHADING_AOV_BITS: Final = shading_outputs(WAVEFRONT_FEATURES)
@@ -492,7 +494,7 @@ class SoftwareInlineFastRenderer:
     self._spp_cov: wp.array[wp.float32, [int]] | None = None
     self._dummy_hdr: wp.array[wp.vec3, [int]] | None = None
     self._dummy_cov: wp.array[wp.float32, [int]] | None = None
-    self._rq_cache: tuple[int, bool, bool, object] | None = None
+    self._rq_cache: tuple[int, bool, bool, SwReflQueue] | None = None
     self._vis_inst: wp.array[wp.int32, [int]] | None = None
     self._vis_t: wp.array[wp.float32, [int]] | None = None
     self._dummy_rs_pos: wp.array[wp.vec3, [int]] | None = None
@@ -530,7 +532,7 @@ class SoftwareInlineFastRenderer:
       self._dummy_rs_rot = wp.empty(0, dtype=wp.mat33, device=self.device)
     return self._dummy_rs_pos, self._dummy_rs_rot
 
-  def _ensure_refl_queue(self, needed: int, *, clearcoat: bool, use_panels: bool) -> object:
+  def _ensure_refl_queue(self, needed: int, *, clearcoat: bool, use_panels: bool) -> SwReflQueue:
     """Returns reusable `SwReflQueue` of capacity >= `needed` (coat/panel arrays allocated only
     when enabled; zero steady-state allocations for CUDA-graph compatibility)."""
     from raywarp.core.trace.optix import thin_fast_software_rich as rich
@@ -924,35 +926,39 @@ class SoftwareInlineFastRenderer:
     while offset < sample_threads:
       n_chunk = min(chunk_lim, sample_threads - offset)
       wp.launch(self._k_zero_rq, dim=1, inputs=[rq.count], device=self.device)
+      self._launch_kernel(
+        k_prim,
+        n_chunk,
+        [sw_geo, mats, lit, cams, env, disp, wp.int64(offset)],
+        [out, accum_hdr, accum_cov, rq],
+      )
       if self._is_cpu:
-        wp.launch(
-          k_prim,
-          dim=n_chunk,
-          inputs=[sw_geo, mats, lit, cams, env, disp, wp.int64(offset)],
-          outputs=[out, accum_hdr, accum_cov, rq],
-          device=self.device,
-        )
+        n_refl = min(int(rq.count.numpy()[0]), int(rq.capacity))
+        if n_refl > 0:
+
+          def _bounce_band(a: int, b: int, n_items: int = n_refl) -> None:
+            wp.launch(
+              k_bounce,
+              dim=b - a,
+              inputs=[sw_geo, mats, lit, cams, env, disp, rq, n_items, a],
+              outputs=[out, accum_hdr],
+              device=self.device,
+            )
+
+          launch_bands(
+            k_bounce.module,
+            device=self.device,
+            n=n_refl,
+            launch=_bounce_band,
+            min_band=_SW_FAST_CPU_BOUNCE_BAND,
+            per_core=_SW_FAST_CPU_BANDS_PER_CORE,
+          )
       else:
-        self._launch_kernel(
-          k_prim,
-          n_chunk,
-          [sw_geo, mats, lit, cams, env, disp, wp.int64(offset)],
-          [out, accum_hdr, accum_cov, rq],
-        )
-      b_stride = min(n_chunk, 4096 if self._is_cpu else _SW_REFL_BOUNCE_STRIDE)
-      if self._is_cpu:
+        b_stride = min(n_chunk, _SW_REFL_BOUNCE_STRIDE)
         wp.launch(
           k_bounce,
           dim=b_stride,
-          inputs=[sw_geo, mats, lit, cams, env, disp, rq, b_stride],
-          outputs=[out, accum_hdr],
-          device=self.device,
-        )
-      else:
-        wp.launch(
-          k_bounce,
-          dim=b_stride,
-          inputs=[sw_geo, mats, lit, cams, env, disp, rq, b_stride],
+          inputs=[sw_geo, mats, lit, cams, env, disp, rq, b_stride, 0],
           outputs=[out, accum_hdr],
           block_dim=SW_FAST_BLOCK_DIM,
           device=self.device,

@@ -1397,6 +1397,9 @@ def measure_memory[S](renderer: Renderer[S], *, top_n: int = 12) -> MemoryBreakd
         ("optix.glass_queue_slots", getattr(tracer, "_glass_queue_slots", None)),
         ("optix.glass_queue_count", getattr(tracer, "_glass_queue_count", None)),
         ("optix.glass_queue_ptrs", getattr(tracer, "_glass_queue_ptrs", None)),
+        ("optix.rich_vis_inst", getattr(tracer, "_rich_vis_inst", None)),
+        ("optix.rich_vis_t", getattr(tracer, "_rich_vis_t", None)),
+        ("optix.spp_accum", getattr(tracer, "_spp_accum", None)),
       ]
     )
   if wavefront is not None:
@@ -1416,7 +1419,7 @@ def measure_memory[S](renderer: Renderer[S], *, top_n: int = 12) -> MemoryBreakd
         ("optix.penumbra.soft_buf", getattr(tracer, "_soft_buf", None)),
         ("optix.penumbra.unsh_buf", getattr(tracer, "_unsh_buf", None)),
         ("optix.penumbra.soft_meta", getattr(tracer, "_soft_meta", None)),
-        ("optix.shadow_compaction", getattr(tracer, "_shadow_compaction", None)),
+        ("optix.shadow_compact", getattr(tracer, "_shadow_compact", None)),
       ]
     )
   penumbra_bytes = collect("penumbra_bufs", pen_roots)
