@@ -912,8 +912,42 @@ def svopp_bias_point(
   ), q_surf
 
 
+@wp.func(inline=True)
+def _svopp_axis_flip(
+  cube: Cube,
+  anchor_cell: wp.vec3,
+  axis: int,
+  b: int,
+  t_a: float,
+  out_a: float,
+  raw_a: int,
+  bits: int,
+  unsighted: bool,
+  c0_a: int,
+) -> bool:
+  """Whether non-planar SVOPP anchor corner `b` flips across `axis`, keeping 90-deg creases on
+  the sighted room side instead of stepping into unsighted solid wall-interior texels."""
+  tol = wp.static(1.0 / float(WALL_STEPS))
+  crease_tol = float(0.05)
+  pos = b == 0
+  dist = t_a if pos else (1.0 - t_a)
+  d = free_distance(raw_a, pos)
+  ahead = ((bits >> (wp.static(SOLID_SHIFT) + 2 * axis + (0 if pos else 1))) & 1) != 0
+  flip = 1.0 if pos else -1.0
+  if d >= 1.0 or ahead or flip * out_a < -0.05:
+    return False
+  across = float(c0_a + (1 - b)) + 0.5
+  if dist > d + tol:
+    if unsighted or dist > d + crease_tol:
+      return True
+    return sighted(cube, anchor_cell, axis, across)
+  if unsighted and dist > d - crease_tol:
+    return sighted(cube, anchor_cell, axis, across)
+  return False
+
+
 @wp.func
-def _svopp_corner_mask(
+def _svopp_corner_mask(  # noqa: C901 (planar + wall-aware 90-deg crease corner mask)
   cube: Cube,
   c0: wp.vec3i,
   t: wp.vec3,
@@ -930,53 +964,43 @@ def _svopp_corner_mask(
     n_q = _svopp_decode_oct(int((desc >> wp.uint32(12)) & wp.uint32(0xFFF)))
     d_q = _svopp_decode_d(int((desc >> wp.uint32(24)) & wp.uint32(0x7F)))
     s_q = wp.dot(n_q, t - wp.vec3(0.5, 0.5, 0.5)) - d_q
-    if wp.abs(s_q) < 0.015:
-      # If `q_surf` is strictly on one side of this plane, it is an opposing wall ahead of `q_surf`:
-      # stay on `q_surf`'s side (`s_surf`); only use `dot(n_q, outward)` for the surface's own wall.
-      center = wp.vec3(float(c0[0]) + 1.0, float(c0[1]) + 1.0, float(c0[2]) + 1.0)
-      s_surf = wp.dot(n_q, q_surf - center) - d_q
-      s_q = s_surf if wp.abs(s_surf) > 0.05 else wp.dot(n_q, outward)
-    mask = int(0)
-    for m in range(8):
-      cm = wp.vec3(float(m & 1) - 0.5, float((m >> 1) & 1) - 0.5, float((m >> 2) & 1) - 0.5)
-      if s_q * (wp.dot(n_q, cm) - d_q) > 0.0:
-        mask = mask | (1 << m)
-    if mask != 0:
-      return mask
+    n_dot_out = wp.dot(n_q, outward)
+    # Near a perpendicular 90-deg corner crease (`|dot(n_q, outward)| < 0.2`), 7-bit `d_q`
+    # quantization (±0.007 texels) or grazing corner intersection precision can place `t` across
+    # the quantized plane into a solid wall-interior corner (`inside=1, sight=0`, holding bright
+    # dilated exterior sky). Hand points within `0.05` texels of a perpendicular wall plane to
+    # the higher-precision 8-bit `walls` + crease-sight anchor below.
+    if not (wp.abs(n_dot_out) < 0.2 and wp.abs(s_q) < 0.05):
+      if wp.abs(s_q) < 0.015:
+        # If `q_surf` is strictly on one side of this plane, it is an opposing wall ahead of
+        # `q_surf`: stay on `q_surf`'s side; use `dot(n_q, outward)` for the surface's own wall.
+        center = wp.vec3(float(c0[0]) + 1.0, float(c0[1]) + 1.0, float(c0[2]) + 1.0)
+        s_surf = wp.dot(n_q, q_surf - center) - d_q
+        s_q = s_surf if wp.abs(s_surf) > 0.05 else n_dot_out
+      mask = int(0)
+      for m in range(8):
+        cm = wp.vec3(float(m & 1) - 0.5, float((m >> 1) & 1) - 0.5, float((m >> 2) & 1) - 0.5)
+        if s_q * (wp.dot(n_q, cm) - d_q) > 0.0:
+          mask = mask | (1 << m)
+      if mask != 0:
+        return mask
   # Non-planar crease / L-corner / tight wavy fold:
   # 1. Sub-voxel axis-wise wall-aware anchor from nearest corner `b_near` (1 walls fetch):
-  #    prevents the `u = 0.5` midpoint wall-jump leak at L-corners (`T1`).
+  #    prevents the `u = 0.5` midpoint wall-jump leak at L-corners (`T1`) and keeps 90-deg corner
+  #    creases on the sighted room side instead of stepping into unsighted solid wall texels.
   bx = 1 if t[0] >= 0.5 else 0
   by = 1 if t[1] >= 0.5 else 0
   bz = 1 if t[2] >= 0.5 else 0
-  w = tex3d_f4(cube.walls, float(c0[0] + bx) + 0.5, float(c0[1] + by) + 0.5, float(c0[2] + bz) + 0.5)
+  anchor_cell = wp.vec3(float(c0[0] + bx) + 0.5, float(c0[1] + by) + 0.5, float(c0[2] + bz) + 0.5)
+  w = tex3d_f4(cube.walls, anchor_cell[0], anchor_cell[1], anchor_cell[2])
   bits = int(wp.round(w[3] * 65535.0))
+  unsighted = (bits & wp.static(SIGHT_MASK)) == 0
   if not clamped and ((bits >> wp.static(COMPACT_BIT)) & 1) == 0 and ((bits >> wp.static(SOLID_SHIFT)) & 0x3F) == 0:
-    tol = wp.static(1.0 / float(WALL_STEPS))
-    # Axis 0 (X): allow forward/perpendicular wall-crossing flips (`flip_dir * outward >= -0.05`),
-    # but never flip backward against `outward` through a thin curtain pleat into exterior space.
-    pos_x = bx == 0
-    dist_x = t[0] if pos_x else (1.0 - t[0])
-    dx = free_distance(int(wp.round(w[0] * 65535.0)), pos_x)
-    ahead_x = ((bits >> (wp.static(SOLID_SHIFT) + (0 if pos_x else 1))) & 1) != 0
-    flip_x = 1.0 if pos_x else -1.0
-    if dx < 1.0 and not ahead_x and dist_x > dx + tol and flip_x * outward[0] >= -0.05:
+    if _svopp_axis_flip(cube, anchor_cell, 0, bx, t[0], outward[0], int(wp.round(w[0] * 65535.0)), bits, unsighted, c0[0]):
       bx = 1 - bx
-    # Axis 1 (Y)
-    pos_y = by == 0
-    dist_y = t[1] if pos_y else (1.0 - t[1])
-    dy = free_distance(int(wp.round(w[1] * 65535.0)), pos_y)
-    ahead_y = ((bits >> (wp.static(SOLID_SHIFT) + 2 + (0 if pos_y else 1))) & 1) != 0
-    flip_y = 1.0 if pos_y else -1.0
-    if dy < 1.0 and not ahead_y and dist_y > dy + tol and flip_y * outward[1] >= -0.05:
+    if _svopp_axis_flip(cube, anchor_cell, 1, by, t[1], outward[1], int(wp.round(w[1] * 65535.0)), bits, unsighted, c0[1]):
       by = 1 - by
-    # Axis 2 (Z)
-    pos_z = bz == 0
-    dist_z = t[2] if pos_z else (1.0 - t[2])
-    dz = free_distance(int(wp.round(w[2] * 65535.0)), pos_z)
-    ahead_z = ((bits >> (wp.static(SOLID_SHIFT) + 4 + (0 if pos_z else 1))) & 1) != 0
-    flip_z = 1.0 if pos_z else -1.0
-    if dz < 1.0 and not ahead_z and dist_z > dz + tol and flip_z * outward[2] >= -0.05:
+    if _svopp_axis_flip(cube, anchor_cell, 2, bz, t[2], outward[2], int(wp.round(w[2] * 65535.0)), bits, unsighted, c0[2]):
       bz = 1 - bz
   anchor = bx | (by << 1) | (bz << 2)
   # 2. Front-facing normal guard: if `anchor` is strictly behind the surface plane AND not
