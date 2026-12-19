@@ -33,7 +33,7 @@ from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.rays import GeometryFields, Hit, instance_pose
 from raywarp.core.kernels.abi.tables import batched, in_table, material_id, texture_id
 from raywarp.core.kernels.generic import device_generic, specialize
-from raywarp.core.shade.materials import texture
+from raywarp.core.shade.materials import maps, texture
 from raywarp.core.shade.materials.uv_frame import live_uv_address, world_projected, world_uv_frame
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -45,6 +45,20 @@ type CutAway = Callable[[GeometryFields, int, Hit, wp.vec3, wp.vec3], bool]
 
 
 @wp.func(inline=True)
+def vary_cutout_uv(
+  # In:
+  uv: wp.vec2,
+  variation: wp.vec4,
+) -> wp.vec2:
+  """Applies per-world DR UV offset & rotation `variation = (du, dv, rot, hue)` identically to
+  `maps.vary_uv` so alpha-cutout silhouettes stay locked to domain-randomized albedo UVs."""
+  if variation[0] == 0.0 and variation[1] == 0.0 and variation[2] == 0.0:
+    return uv
+  out_uv, _t, _b = maps.vary_uv(variation, uv, wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 1.0, 0.0))
+  return out_uv
+
+
+@wp.func(inline=True)
 def mip_alpha_rejected(
   # In:
   tex: wp.Texture2D,
@@ -53,18 +67,29 @@ def mip_alpha_rejected(
   cutoff: float,
   dist: float,
   mip_coverage: float,
+  scale: float = 1.0,
+  bias: float = 0.0,
 ) -> bool:
   """Distance mip-coverage alpha cutout test (`cs2.c` / Castaño coverage preservation):
   at `mip_coverage <= 0.0` (or close range `dist * mip_coverage <= 1.0`), performs the exact LOD-0
-  alpha test; at distance, selects a clamped mip LOD and boosts sampled opacity by `1 + 0.25 * lod`
-  so 1-SPP distant foliage preserves silhouette coverage instead of dropping out."""
+  alpha test; at distance, selects a clamped mip LOD and boosts post-affine opacity by
+  `min(alpha * (1 + 0.25 * lod), 1.0)` so 1-SPP distant foliage preserves silhouette coverage
+  without letting `_NEVER_PASSES` (`cutoff > 1.0`) or biased maps falsely pass."""
+  if cutoff > 1.0:
+    return True
   if mip_coverage <= 0.0:
-    return texture.sample_layout(tex, layout, uv, 0.0)[0] < cutoff
-  scale = dist * mip_coverage
-  if scale <= 1.0:
-    return texture.sample_layout(tex, layout, uv, 0.0)[0] < cutoff
-  lod = wp.clamp(wp.log2(scale), 0.0, 6.0)
-  alpha = texture.sample_layout(tex, layout, uv, lod)[0] * (1.0 + 0.25 * lod)
+    raw = texture.sample_layout(tex, layout, uv, 0.0)[0]
+    a = wp.clamp(raw * scale + bias, 0.0, 1.0) if (scale != 1.0 or bias != 0.0) else raw
+    return a < cutoff
+  mip_scale = dist * mip_coverage
+  if mip_scale <= 1.0:
+    raw = texture.sample_layout(tex, layout, uv, 0.0)[0]
+    a = wp.clamp(raw * scale + bias, 0.0, 1.0) if (scale != 1.0 or bias != 0.0) else raw
+    return a < cutoff
+  lod = wp.clamp(wp.log2(mip_scale), 0.0, 6.0)
+  raw = texture.sample_layout(tex, layout, uv, lod)[0]
+  a = wp.clamp(raw * scale + bias, 0.0, 1.0)
+  alpha = wp.min(a * (1.0 + 0.25 * lod), 1.0)
   return alpha < cutoff
 
 

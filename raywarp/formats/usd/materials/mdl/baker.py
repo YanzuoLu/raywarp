@@ -321,8 +321,14 @@ class SdkBaker:
     out: list[tuple[Dag, list[Request]]] = []
     for prim, _, conv in loaded:
       if conv.distilled is not None:
-        dag = conv.distilled[1]
-        out.append((dag, _guarded(plan, Writer(scratch, dag, prim, self.bakes)) or []))
+        original, dag = conv.distilled
+        sheen_w = None if original is None else Writer(scratch, original, prim, self.bakes)
+        planned = _guarded(lambda w, sw=sheen_w: plan(w, sheen=sw), Writer(scratch, dag, prim, self.bakes))
+        if planned is not None:
+          dist_reqs, sheen_reqs = planned
+          out.append((dag, dist_reqs))
+          if original is not None and sheen_reqs:
+            out.append((original, sheen_reqs))
     return out
 
   def _session(self, api: sdk.Api) -> load.Session:
@@ -402,6 +408,8 @@ class SdkBaker:
       record.count("mdl.distilled")
       ctx.report.merge(record)
       self.bakes.forget(dag)
+      if original is not None:
+        self.bakes.forget(original)
       if conv.file is not None and conv.plan is not None and conv.plan.ref is not None:  # the disk cache entry
         record.merge(conv.record)
         memo.save(conv.file, (mat, writer.needs()), writer.rec, record, conv.deps, list(conv.plan.paths), self.stats)
@@ -417,7 +425,7 @@ class SdkBaker:
         conv.file.unlink(missing_ok=True)
       return None
     deps = data.get("deps")
-    self.sources |= {str(d[0]) for d in deps if isinstance(d, list)} if isinstance(deps, list) else set()
+    self.sources |= {str(d[0]) for d in deps if isinstance(d, list) and d} if isinstance(deps, list) else set()
     ctx.report.count("mdl.disk_cached")
     return result
 

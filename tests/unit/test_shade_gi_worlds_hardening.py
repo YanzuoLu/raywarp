@@ -159,8 +159,10 @@ def test_thin_walled_foliage_energy_conservation_and_backlit_shadow() -> None:
   front = wp.zeros(1, dtype=wp.vec3, device=dev)
   base = wp.zeros(1, dtype=wp.vec3, device=dev)
   wp.launch(_check_lobes, dim=1, inputs=[dfg, 0.75], outputs=[front, base], device=dev)
-  np.testing.assert_allclose(front.numpy()[0], base.numpy()[0] * 0.25, atol=1e-5)
-  assert np.all(base.numpy()[0] > 0.1)
+  # `thin_walled_diffuse` stores dielectric transmission coupling `(1 - metallic) * (1 - E_spec)`
+  # (not multiplied by `base_color`); `diffuse_color` is `(1 - sss_w) * coupling * base_color`.
+  np.testing.assert_allclose(front.numpy()[0], base.numpy()[0] * np.array([0.5, 0.8, 0.2], dtype=np.float32) * 0.25, atol=1e-5)
+  assert np.all(base.numpy()[0] > 0.9)
 
   # Full render with 1 back-lit directional light (uses `_make_small_loop` -> `_entry_evaluators`):
   # a thin leaf between camera and sun must transmit non-zero radiance (not self-shadow!).

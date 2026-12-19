@@ -36,7 +36,6 @@ from raywarp.core.pipeline.derive.materials import (
   derive,
   material_values,
 )
-from raywarp.core.pipeline.gpu_scene.gpu_scene import stage_surface_ext
 from raywarp.core.pipeline.textures.formats import DEFAULT_STORAGE, TextureStorage
 from raywarp.core.pipeline.textures.pool import (
   ONE,
@@ -174,7 +173,7 @@ class _ConstantFolder:
     `_FLAT_NORMAL_TOL` of tangent-space `(0, 0, 1)`."""
     mapped = rows[0, :3].astype(np.float64) * val[:3] + rows[1, :3].astype(np.float64)
     nts = 2.0 * mapped - 1.0
-    return bool(
+    return (
       abs(float(nts[0])) <= _FLAT_NORMAL_TOL
       and abs(float(nts[1])) <= _FLAT_NORMAL_TOL
       and abs(float(nts[2]) - 1.0) <= _FLAT_NORMAL_TOL
@@ -357,8 +356,19 @@ def _register_orm(
     mapped_orm = np.clip(orm_rows[0, :3].astype(np.float64) * orm_val[:3] + orm_rows[1, :3].astype(np.float64), 0.0, 1.0)
     if float(mapped_orm[0]) >= _FLAT_OCCLUSION_MIN:
       i = bound.i
-      derived.specular_roughness[i] = np.float32(float(derived.specular_roughness[i]) * float(mapped_orm[1]))
-      derived.base_metalness[i] = np.float32(float(derived.base_metalness[i]) * float(mapped_orm[2]))
+      r_eff = float(derived.specular_roughness[i]) * float(mapped_orm[1])
+      # If SPECULAR_ROUGHNESS was bound as a constant texture under a coupled OpenPBR coat,
+      # `derive` skipped coat roughening expecting a textured lookup; apply it on the folded scalar.
+      if (
+        int(bound.mats.tex[i, Slot.SPECULAR_ROUGHNESS]) >= 0
+        and float(bound.mats.coat_weight[i]) > 0.0
+        and (int(bound.mats.ext_flags[i]) & int(MaterialFlags.COAT_GLTF)) == 0
+      ):
+        c_r = float(bound.mats.coat_roughness[i])
+        under = min(1.0, 2.0 * c_r**4 + r_eff**4) ** 0.25
+        r_eff = r_eff + (under - r_eff) * float(bound.mats.coat_weight[i])
+      derived.specular_roughness[i] = r_eff
+      derived.base_metalness[i] = float(derived.base_metalness[i]) * float(mapped_orm[2])
       assert folder is not None
       folder.folded += 1
       return -1, TEX_IDENTITY.copy()
@@ -662,9 +672,7 @@ def _material_tables[NRoles: IntVar](
   _fold_base_maps(affine, opaque_shares, transmitted_shares)
   min_alpha = _min_alpha(pool, texid, affine)
   layer_flags = _layer_flags(derived, texid)
-  surface_ext = _build_surface_ext(scene, derived, device=device)
-  if surface_ext is not None:
-    stage_surface_ext(id(layer_flags), surface_ext)
+  surface_ext = _build_surface_ext(scene, texid, device=device)
   return MaterialTables(
     derived=derived,
     pool=pool,
@@ -722,8 +730,16 @@ def _as_int(val: Json, default: int = 0) -> int:
   return val if isinstance(val, int) and not isinstance(val, bool) else default
 
 
+_UNWIRED_SURFACE_EXT_KEYS: Final = frozenset(
+  {"role_uv_bits", "triplanar_mode", "triplanar_scale", "triplanar_sharpness", "hex_tiling"}
+)
+
+
 def _apply_surface_ext_override(ext: SurfaceExt, ov: Mapping[str, Json], flags: int) -> int:
   """Applies optional `scene.meta['surface_ext']` keys onto `ext`, returning updated `LayerFlag`."""
+  for bad_key in _UNWIRED_SURFACE_EXT_KEYS:
+    if bad_key in ov:
+      raise ValueError(f"surface_ext override {bad_key!r} is unsupported and not wired into the renderer")
   if "specular_color" in ov:
     ext.specular_color = _as_vec3(ov["specular_color"], (1.0, 1.0, 1.0))
     flags |= int(LayerFlag.SPECULAR_COLOR)
@@ -739,51 +755,52 @@ def _apply_surface_ext_override(ext: SurfaceExt, ov: Mapping[str, Json], flags: 
     flags |= int(LayerFlag.THIN_WALLED)
   if "medium_priority" in ov:
     ext.medium_priority = _as_int(ov["medium_priority"])
-  if "role_uv_bits" in ov:
-    ext.role_uv_bits = wp.uint32(_as_int(ov["role_uv_bits"]))
   return _apply_surface_ext_procedural(ext, ov, flags)
 
 
 def _apply_surface_ext_procedural(ext: SurfaceExt, ov: Mapping[str, Json], flags: int) -> int:
-  """Applies procedural weathering / triplanar / hex-tiling overrides onto `ext`."""
+  """Applies procedural weathering overrides (dirt, edge wear, wetness) onto `ext`."""
   for attr, default in (
-    ("triplanar_scale", 1.0),
-    ("triplanar_sharpness", 4.0),
-    ("hex_tiling", 0.0),
     ("dirt_amount", 0.0),
     ("edge_wear", 0.0),
     ("wetness", 0.0),
   ):
     if attr in ov:
       setattr(ext, attr, _as_float(ov[attr], default))
-  if "triplanar_mode" in ov:
-    ext.triplanar_mode = _as_int(ov["triplanar_mode"])
   if "dirt_color" in ov:
     ext.dirt_color = _as_vec3(ov["dirt_color"], (0.12, 0.09, 0.06))
   if "edge_wear_color" in ov:
     ext.edge_wear_color = _as_vec3(ov["edge_wear_color"], (0.75, 0.75, 0.75))
-  if ext.dirt_amount > 0.0 or ext.edge_wear > 0.0 or ext.wetness > 0.0 or ext.triplanar_mode != 0 or ext.hex_tiling > 0.0:
+  if ext.dirt_amount > 0.0 or ext.edge_wear > 0.0 or ext.wetness > 0.0:
     flags |= int(LayerFlag.PROCEDURAL_DR)
   return flags
 
 
-def _build_surface_ext(
+def _build_surface_ext[NRoles: IntVar](
   scene: Scene,
-  derived: DerivedMaterials,
+  texid: Rows[np.int32, NRoles],
   *,
   device: wp.Device,
 ) -> wp.array[SurfaceExt, [int, int]] | None:
   """Builds a `(1, m)` device `SurfaceExt` table from uploaded `Material` properties when any
-  material uses F82/tinted `specular_color`, subsurface / thin-walled translucency, nested
-  dielectric `medium_priority`, or procedural weathering/DR; returns `None` when all materials
-  are default (zero memory and zero kernel/import overhead)."""
+  material uses F82/tinted `specular_color` (scalar or textured), subsurface / thin-walled
+  translucency, nested dielectric `medium_priority`, or procedural weathering/DR; returns `None`
+  when all materials are default (zero memory and zero kernel/import overhead)."""
   mats, extras = scene.materials, scene.material_extras
   m = len(mats)
   if m == 0:
     return None
   spec_color = np.asarray(mats.specular_color, np.float32).reshape(m, 3)
-  has_spec = np.any(np.abs(spec_color - 1.0) > 1.0e-6, axis=1)
-  sss_w = np.asarray(derived.subsurface_weight, np.float32).reshape(m)
+  has_spec_scalar = np.any(np.abs(spec_color - 1.0) > 1.0e-6, axis=1)
+  has_spec_tex = (
+    np.asarray(texid[:, TexRole.SPECULAR_COLOR]) >= 0
+    if texid.shape[1] > int(TexRole.SPECULAR_COLOR)
+    else np.zeros(m, dtype=np.bool_)
+  )
+  has_spec = has_spec_scalar | has_spec_tex
+  # Read authored subsurface_weight directly (thin-walled foliage zeroes `derived.subsurface_weight`
+  # to exclude screen-space Burley SSS, but still needs `SurfaceExt` for back-lit translucency).
+  sss_w = np.asarray(material_values(mats, extras, "subsurface_weight"), np.float32).reshape(m)
   has_sss = sss_w > 0.0
   thin_walled = np.asarray(mats.geometry_thin_walled, np.uint8).reshape(m) != 0
   meta_rows = _surface_ext_meta_rows(scene, m)

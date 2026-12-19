@@ -340,15 +340,21 @@ def _is_binary_opacity_mask(tex: UvTexture, factor: float) -> bool:
   pixels, err = imaging.decode_base(source, info)
   if err or pixels.size == 0 or pixels.ndim != 3:
     return False
-  ch = tex.channel if tex.channel >= 0 else 0
-  ch = min(ch, pixels.shape[2] - 1)
+  req_ch = tex.channel if tex.channel >= 0 else 0
+  if req_ch == 3:
+    if pixels.shape[2] in (1, 3):
+      # USD `outputs:a` on 1-ch greyscale / 3-ch RGB (no alpha channel) is constant 1.0.
+      return False
+    ch = 1 if pixels.shape[2] == 2 else 3
+  else:
+    ch = min(req_ch, pixels.shape[2] - 1)
   raw = pixels[..., ch]
   if np.issubdtype(raw.dtype, np.integer):
     alpha = raw.astype(np.float32) * (1.0 / float(np.iinfo(raw.dtype).max))
   else:
     alpha = raw.astype(np.float32)
-  scale_c = tex.scale[ch] if ch < len(tex.scale) else 1.0
-  bias_c = tex.bias[ch] if ch < len(tex.bias) else 0.0
+  scale_c = tex.scale[req_ch] if req_ch < len(tex.scale) else 1.0
+  bias_c = tex.bias[req_ch] if req_ch < len(tex.bias) else 0.0
   alpha = np.clip(alpha * scale_c + bias_c, 0.0, 1.0) * factor
   frac_zero = float(np.mean(alpha <= 0.05))
   frac_one = float(np.mean(alpha >= 0.95))

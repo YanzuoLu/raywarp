@@ -22,7 +22,6 @@ import numpy as np
 import warp as wp
 
 from raywarp.core.kernels.abi.structs import WANT_RGB, Lens
-from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.post.display.helpers import focal_length_y_px as _focal_length_y_px
 from raywarp.core.post.display.helpers import unit_world as _unit_world
 
@@ -270,6 +269,18 @@ def _sss_pass_flat(  # noqa: PLR0915 (separable Burley SSS kernel with batched c
 FLAT_KERNELS: Final[tuple[wp.Kernel, ...]] = (_sss_pass_flat,)
 
 
+@wp.kernel
+def _quantize_mask_u8(
+  # In:
+  src: wp.array2d[float],
+  # Out:
+  dst: wp.array2d[wp.uint8],
+):
+  """Quantizes a float `[0, 1]` SSS mask to uint8 `[0, 255]` directly on-device (zero D2H sync)."""
+  w, i = wp.tid()
+  dst[w, i] = wp.uint8(wp.rint(wp.clamp(src[w, i], 0.0, 1.0) * 255.0))
+
+
 @final
 class SeparableSSS:
   """Pre-allocated, CUDA-graph-capturable 2-pass (H+V, 11-tap) separable Burley SSS filter."""
@@ -295,6 +306,7 @@ class SeparableSSS:
     self._no_skip: wp.array[bool, [int]] = wp.zeros(1, dtype=bool, device=self.device)
     self._falloff: tuple[float, float, float] | None = None
     self._kernel_w: wp.array[wp.vec4, [int]] = wp.zeros(SSS_TAPS, dtype=wp.vec4, device=self.device)
+    self._mask_u8: wp.array[wp.uint8, [int, int]] | None = None
 
   def _ensure_kernel(self, falloff: tuple[float, float, float]) -> wp.array[wp.vec4, [int]]:
     """Uploads the 11-tap Burley kernel weights when `falloff` changes."""
@@ -323,8 +335,17 @@ class SeparableSSS:
     flat_shape = (self.nworld, self.height * self.width)
     mask_u8: wp.array[wp.uint8, [int, int]] | None = None
     if mask is not None:
-      u8_np = np.rint(np.clip(host_copy(mask), 0.0, 1.0) * 255.0).astype(np.uint8).reshape(flat_shape)
-      mask_u8 = wp.array(u8_np, dtype=wp.uint8, device=self.device)
+      if self._mask_u8 is None:
+        self._mask_u8 = wp.empty(flat_shape, dtype=wp.uint8, device=self.device)
+      src_mask = mask if mask.device == self.device else mask.to(self.device)
+      wp.launch(
+        _quantize_mask_u8,
+        dim=flat_shape,
+        inputs=[src_mask.reshape(flat_shape)],
+        outputs=[self._mask_u8],
+        device=self.device,
+      )
+      mask_u8 = self._mask_u8
     self.apply_flat(
       hdr.reshape(flat_shape),
       depth.reshape(flat_shape),

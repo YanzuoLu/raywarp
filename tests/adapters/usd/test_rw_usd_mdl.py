@@ -263,7 +263,8 @@ def test_world_space_lookup_becomes_a_world_projection(tmp_path, mpu):
   bind(quad(stage, "/A"), _shader(stage, "/Looks/W", "World.mdl", "World", S=(F, 200.0)))
   ref = _material(_read(stage), "/Looks/W").texture(S.SPECULAR_ROUGHNESS)
   assert ref is not None and ref.uv_set == rw.scene.model.types.UV_SET_WORLD
-  np.testing.assert_allclose(ref.uv_xform, ((-0.5, 0.0, 0.0), (0.0, 0.5, 1.0)), atol=1e-6)
+  # Canonicalized positive bake window `min <= max` flips negative `u = -0.5 x` -> `u' = 0.5 x + 1`.
+  np.testing.assert_allclose(ref.uv_xform, ((0.5, 0.0, 1.0), (0.0, 0.5, 1.0)), atol=1e-6)
 
 
 # A road's world-projected detail (period 0.5 m) under a stain noise of an incommensurate period
@@ -297,7 +298,8 @@ def test_incommensurate_world_lookups_bake_the_finest_world_window(tmp_path):
   builder = _read(stage)
   ref = _material(builder, "/Looks/R").texture(S.BASE_COLOR)
   assert ref is not None and ref.uv_set == rw.scene.model.types.UV_SET_WORLD
-  np.testing.assert_allclose(ref.uv_xform, ((2.0, 0.0, 0.0), (0.0, -2.0, 1.0)), atol=1e-6)
+  # Canonicalized positive bake window `min <= max` flips negative `v = 1 - 2 y` -> `v' = 2 y`.
+  np.testing.assert_allclose(ref.uv_xform, ((2.0, 0.0, 0.0), (0.0, 2.0, 0.0)), atol=1e-6)
   assert any(k.startswith("mdl.baked_world_window.base_color") for k in builder.report.approximated)
   assert not any(k.startswith("mdl.baked_position") for k in builder.report.approximated)
 

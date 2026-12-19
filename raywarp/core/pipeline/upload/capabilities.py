@@ -7,7 +7,13 @@ from __future__ import annotations
 import numpy as np
 
 from raywarp._base.types import LayerFlag, ShadingFlag, TexRole
-from raywarp.core.pipeline.gpu_scene.gpu_scene import Capabilities, LayerUse, PreparedMaterialCapabilities, TextureSlots
+from raywarp.core.pipeline.gpu_scene.gpu_scene import (
+  Capabilities,
+  LayerUse,
+  PreparedMaterialCapabilities,
+  TextureSlots,
+  _set_pending_surface_ext,
+)
 from raywarp.core.pipeline.upload.lights import LightInfo
 from raywarp.core.pipeline.upload.materials import InstanceMaterials, PreparedMaterials
 from raywarp.core.pipeline.upload.meshes import MeshPlan
@@ -45,6 +51,7 @@ def capabilities(  # noqa: PLR0913  # the upload's parts, keyword-only
   """
   matid = inst.material[rendered]
   rendered_mats = np.unique(matid[matid >= 0]).astype(np.int64)
+  _set_pending_surface_ext(tables.layer_flags, tables.surface_ext)
   colored_instances = rendered[plan.vertex_colors[rendered]]
   colored = bool(len(colored_instances))
   vertex_alpha = colored and _translucent_colors(scene, plan, colored_instances)
@@ -150,6 +157,7 @@ def _texture_slots(tables: PreparedMaterials, ids: Column[np.int64]) -> TextureS
     layered=used.shape[1] > int(TexRole.FUZZ) and has(TexRole.ANISOTROPY, TexRole.FUZZ),
     coat_normal=used.shape[1] > int(TexRole.COAT_NORMAL) and has(TexRole.COAT_NORMAL),
     detail_normal=used.shape[1] > int(TexRole.DETAIL_NORMAL) and has(TexRole.DETAIL_NORMAL),
+    specular_color=used.shape[1] > int(TexRole.SPECULAR_COLOR) and has(TexRole.SPECULAR_COLOR),
     scaled_normal=bool(np.any(tables.scaled_normal_maps()[ids])),
   )
 

@@ -186,7 +186,8 @@ class MipTexture2D(wp.Texture2D):
     """Allocates a CUDA array / mipmapped array, queues async mip copies, and creates the sRGB
     `CUtexObject` ONCE with `CU_TRSF_SRGB` (skipping Warp's linear create + destroy churn)."""
     base = levels[0]
-    height, width, channels = int(base.shape[0]), int(base.shape[1]), int(base.shape[2])
+    shape = tuple(int(s) for s in base.shape)
+    height, width, channels = shape[0], shape[1], shape[2]
     shapes = level_shapes(width, height)
     if [lv.shape[1::-1] for lv in levels] != [s[:2] for s in shapes]:
       raise ValueError(f"host levels {[lv.shape for lv in levels]} do not match the texture's {shapes}")
@@ -491,6 +492,11 @@ class HostTexture(NamedTuple):
     return (float(w), float(h))
 
 
+# Serializes GPU BC encoding launches across `TexturePool` worker threads so concurrent host
+# mip-builders never race on the CUDA device's default stream.
+_BC_ENCODE_LOCK: Final = threading.Lock()
+
+
 def host_texture(  # noqa: PLR0913 (keyword-only build options)
   rgba: UncompressedLevel,
   *,
@@ -525,14 +531,17 @@ def host_texture(  # noqa: PLR0913 (keyword-only build options)
   kept, layout = pack_channels(rgba, border=border, alpha_apart=srgb or coverage is not None)
   comp: StoredCompression = "none"
   height, width = rgba.shape[:2]
+  # CUDA BC mipmapped arrays halve block dimensions `(W // 4, H // 4)` at each level; non-PoT
+  # dimensions truncate mips as soon as `(W >> k) % 4 != 0`, so require power-of-two `>= 4x4`
+  # dimensions for BC compression while keeping full uncompressed mip chains for non-PoT textures.
   if (
     storage.compression != "none"
     and rgba.dtype == np.uint8
     and not border
     and width >= 4
     and height >= 4
-    and width % 4 == 0
-    and height % 4 == 0
+    and (width & (width - 1)) == 0
+    and (height & (height - 1)) == 0
   ):
     from raywarp.core.pipeline.textures import compressed as bc_lib  # noqa: PLC0415
 
@@ -544,8 +553,9 @@ def host_texture(  # noqa: PLR0913 (keyword-only build options)
       nchannels=len(kept),
       opaque_alpha=opaque_alpha,
     )
-  if comp == "bc5" and normal:
-    kept = (0, 1)
+  bc5_normal = comp == "bc5" and normal
+  if bc5_normal:
+    kept = (0, 1, 2) if rgba.shape[2] >= NCOLOR else (0, 1)
     layout = TEX_LAYOUT_IDENTITY | TEX_LAYOUT_BC5_NORMAL
   elif comp in ("bc1", "bc7"):
     alpha = TEX_LAYOUT_ONE if bool(np.all(rgba[..., NCOLOR] == 255)) else NCOLOR
@@ -577,11 +587,14 @@ def host_texture(  # noqa: PLR0913 (keyword-only build options)
     from raywarp.core.pipeline.textures import compressed as bc_lib  # noqa: PLC0415
 
     bc_shapes = bc_lib.bc_level_shapes(width, height)
-    # Encode directly into device-resident uint32 blocks (zero GPU->CPU->GPU round-trip).
-    bc_levels: Sequence[BcDeviceBlocks] = bc_lib.encode_chain_gpu(levels[: len(bc_shapes)], comp, device=device)
+    # Serialize GPU BC encoding across `TexturePool` worker threads so concurrent launches stay
+    # ordered on `device`'s stream with zero GPU->CPU->GPU round-trip.
+    with _BC_ENCODE_LOCK:
+      bc_levels: Sequence[BcDeviceBlocks] = bc_lib.encode_chain_gpu(levels[: len(bc_shapes)], comp, device=device)
+    stored_shape = (height, width, 2) if bc5_normal else texels.shape
     return HostTexture(
       bc_levels,
-      texels._replace(digest=digest, address=(int(address[0]), int(address[1])), compression=comp),
+      texels._replace(shape=stored_shape, digest=digest, address=(int(address[0]), int(address[1])), compression=comp),
       layout,
     )
   return HostTexture(levels, texels._replace(digest=digest, address=(int(address[0]), int(address[1]))), layout)

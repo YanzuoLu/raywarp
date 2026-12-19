@@ -108,14 +108,30 @@ def _refine(points: Rows[np.float32, 3], tris: Rows[np.int32, 3]) -> tuple[Rows[
 
 def _uv(mesh: MeshView, ref: TextureRef) -> Rows[np.float32, 2]:
   """Per-corner texture coordinates in the authored binding's frame."""
+  if ref.uv_set not in (0, 1):
+    raise ValueError(f"displacement supports UV sets 0 and 1, got {ref.uv_set}")
   values, indices = (mesh.uvs, mesh.uv_idx) if ref.uv_set == 0 else (mesh.uvs1, mesh.uv1_idx)
   if not len(values):
     raise ValueError(f"displacement requires UV set {ref.uv_set}")
+  if np.any(indices < 0) or np.any(indices >= len(values)):
+    raise ValueError(f"displacement UV set {ref.uv_set} contains missing or out-of-range indices")
   transform = np.asarray(ref.uv_xform, np.float32)
   mapped = values[indices].reshape(-1, 2) @ transform[:, :2].T + transform[:, 2]
   if not np.all(np.isfinite(mapped)):
     raise ValueError("displacement UV transform exceeds finite float32 values")
   return mapped
+
+
+def _gather_corners(
+  values: np.ndarray, idx: Rows[np.int32, 3], fill: tuple[float, ...]
+) -> np.ndarray[[int, 3, int], np.dtype[np.float32]]:
+  """Gathers per-corner attributes while substituting `fill` for missing `-1` corner indices."""
+  if not np.any(idx < 0):
+    return values[idx]
+  safe = np.where(idx >= 0, idx, 0)
+  out = values[safe].copy()
+  out[idx < 0] = np.asarray(fill, dtype=values.dtype)
+  return out
 
 
 def _replaces_authored_normals(mesh: MeshView, points: Rows[np.float32, 3], tris: Rows[np.int32, 3]) -> bool:
@@ -160,9 +176,9 @@ def displaced_mesh(
   # when the surface moves (a hole at the pole).
   keep = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 2] != tris[:, 0])
   tris = tris[keep]
-  uv = mesh.uvs[mesh.uv_idx[keep]] if len(mesh.uvs) else None
-  uv1 = mesh.uvs1[mesh.uv1_idx[keep]] if len(mesh.uvs1) else None
-  colors = mesh.colors[mesh.color_idx[keep]] if len(mesh.colors) else None
+  uv = _gather_corners(mesh.uvs, mesh.uv_idx[keep], (0.0, 0.0)) if len(mesh.uvs) else None
+  uv1 = _gather_corners(mesh.uvs1, mesh.uv1_idx[keep], (0.0, 0.0)) if len(mesh.uvs1) else None
+  colors = _gather_corners(mesh.colors, mesh.color_idx[keep], (1.0, 1.0, 1.0, 1.0)) if len(mesh.colors) else None
   texuv = _uv(mesh, amount).reshape(-1, 3, 2)[keep] if isinstance(amount, TextureRef) else None
   if not len(tris):
     attributes = MeshAttributes(normals=np.zeros((0, 3), np.float32), normal_idx=tris)

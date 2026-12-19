@@ -605,6 +605,7 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
     other_maps = False
     if wp.static(orm_map or opacity_map or emissive_map or f.diffuse_roughness_map):
       other_maps = gate(surface.bits, wp.static(toggles.CLASS_MAPS))
+    base_sampled = False
     if wp.static(base_color_map):
       if gate(surface.bits, wp.static(toggles.CLASS_BASE_MAP)):
         role = _ROLE_RGB
@@ -617,9 +618,10 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
           texel = color_texel_map(affine, hue, fetch(mats, tex_id, uv, fp, uv_per_length))
           surface.base_color = wp.cw_mul(surface.base_color, wp.vec3(texel[0], texel[1], texel[2]))
           surface.alpha = surface.alpha * texel[3]
-        elif hue != 0.0:
-          if mats.material_tex_affine[affine_world, mat_id, _ROLE_RGB][1][3] != 0.0:
-            surface.base_color = rotate_hue(surface.base_color, hue)
+          base_sampled = True
+    if not base_sampled and hue != 0.0:
+      if mats.material_tex_affine[affine_world, mat_id, _ROLE_RGB][1][3] != 0.0:
+        surface.base_color = rotate_hue(surface.base_color, hue)
 
     if wp.static(orm_map):
       if other_maps and field(surface.bits2, wp.static(toggles.MAP_ORM)):
@@ -672,7 +674,14 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
           surface.emissive = wp.vec3(texel[0], texel[1], texel[2]) * emission
           emission = 0.0
 
-    surface = spec_color_map(mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, hue, surface)
+    # Gate `spec_color_map` on register-only table/flag checks so scenes without a specular_color
+    # texture skip the per-pixel global `material_texture` load entirely.
+    if (
+      mats.material_texture.shape[2] > wp.static(_ROLE_SPECULAR_COLOR)
+      and mats.surface_ext.shape[0] > 0
+      and field(surface.bits2, wp.static(toggles.SURF_SPECULAR_COLOR))
+    ):
+      surface = spec_color_map(mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, hue, surface)
     return surface, emission
 
   return sample_maps

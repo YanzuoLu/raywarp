@@ -109,9 +109,19 @@ def save_levels(cache: Path, levels: Sequence[object], texels: TexelFile) -> Non
     if isinstance(lv, np.ndarray):
       host_levels.append(lv.reshape(-1))
     else:
-      from raywarp.core.pipeline.platform.device import host_copy  # noqa: PLC0415
+      import warp as wp  # noqa: PLC0415
 
-      host_levels.append(host_copy(lv).view(np.uint8).reshape(-1))  # pyrefly: ignore[bad-argument-type]
+      arr = cast("wp.array", lv)
+      dev = wp.get_device(arr.device)
+      if not dev.is_cuda:
+        host_levels.append(np.asarray(arr).view(np.uint8).reshape(-1))
+      else:
+        stream = wp.get_stream(dev)
+        out = wp.empty(arr.shape, dtype=arr.dtype, device="cpu")
+        if arr.ptr:
+          wp.copy(out, arr, stream=stream)
+          wp.synchronize_stream(stream)
+        host_levels.append(np.asarray(out).view(np.uint8).reshape(-1))
   flat = np.concatenate(host_levels)
   write_atomic(path, lambda f: np.save(f, flat, allow_pickle=False), "texture cache")
 

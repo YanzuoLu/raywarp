@@ -66,11 +66,31 @@ if TYPE_CHECKING:
   from raywarp.settings.fields import OutputKind
 
 
-# Thread-safe staging from `upload/materials.py` into `GpuScene.__post_init__` (keyed by
-# `id(LayerTables.flags)` so `upload/build.py` carries `SurfaceExt` with zero overhead when off).
-_SURFACE_EXT_LOCK: Final = threading.Lock()
-_SURFACE_EXT_STAGING: dict[int, wp.array[SurfaceExt, [int, int]]] = {}
-_SURFACE_EXT_LIMIT: Final = 64
+# Thread-local single-slot handoff from `capabilities()` into `GpuScene.__post_init__` (same
+# thread inside `upload/build.py::_upload`). Holds a live reference to `LayerTables.flags` and
+# checks object identity (`is`) rather than recycled integer `id()` keys in a global dict.
+_PENDING_SURFACE_EXT = threading.local()
+
+
+def _set_pending_surface_ext(
+  flags: np.ndarray[[int], np.dtype[np.int32]],
+  ext: wp.array[SurfaceExt, [int, int]] | None,
+) -> None:
+  """Records `ext` for the immediately following `GpuScene(...)` call on this thread."""
+  _PENDING_SURFACE_EXT.entry = None if ext is None else (flags, ext)
+
+
+def _consume_pending_surface_ext(
+  flags: np.ndarray[[int], np.dtype[np.int32]],
+) -> wp.array[SurfaceExt, [int, int]] | None:
+  """Consumes the thread-local `SurfaceExt` table when `flags` is the exact pending array."""
+  entry: tuple[np.ndarray[[int], np.dtype[np.int32]], wp.array[SurfaceExt, [int, int]]] | None = getattr(
+    _PENDING_SURFACE_EXT, "entry", None
+  )
+  _PENDING_SURFACE_EXT.entry = None
+  if entry is not None and entry[0] is flags:
+    return entry[1]
+  return None
 
 # Optional scoped in-memory mesh BLAS cache (per device string), active only during a session
 # rebuild (`use_blas_cache`): unchanged meshes reuse their `wp.Mesh` BLAS across scene reloads
@@ -123,20 +143,6 @@ def _mesh_geometry_digest(
   if f.nbytes:
     h.update(memoryview(f).cast("B"))
   return h.digest()
-
-
-def stage_surface_ext(key: int, ext: wp.array[SurfaceExt, [int, int]]) -> None:
-  """Stages an uploaded `(1, nmaterial)` `SurfaceExt` table for `GpuScene.__post_init__`."""
-  with _SURFACE_EXT_LOCK:
-    if len(_SURFACE_EXT_STAGING) >= _SURFACE_EXT_LIMIT:
-      _SURFACE_EXT_STAGING.pop(next(iter(_SURFACE_EXT_STAGING)))
-    _SURFACE_EXT_STAGING[key] = ext
-
-
-def _take_surface_ext(key: int) -> wp.array[SurfaceExt, [int, int]] | None:
-  """Pops and returns the staged `SurfaceExt` table for `key`, if any."""
-  with _SURFACE_EXT_LOCK:
-    return _SURFACE_EXT_STAGING.pop(key, None)
 
 
 @final
@@ -426,6 +432,7 @@ class TextureSlots:
   layered: bool = False  # an anisotropy strength or fuzz map (TexRole.ANISOTROPY / FUZZ)
   coat_normal: bool = False  # a coat normal map (TexRole.COAT_NORMAL)
   detail_normal: bool = False  # a detail normal map (TexRole.DETAIL_NORMAL)
+  specular_color: bool = False  # an OpenPBR F82/specular tint map (TexRole.SPECULAR_COLOR)
 
 
 @final
@@ -1059,9 +1066,9 @@ class GpuScene[S]:
   texture_version: int = 0
 
   def __post_init__(self) -> None:
-    """Attaches any `SurfaceExt` table staged during `upload/materials.py`."""
+    """Attaches any thread-local `SurfaceExt` table prepared for `self.layers.flags`."""
     if self.surface_ext is None and self.layers is not None:
-      self.surface_ext = _take_surface_ext(id(self.layers.flags))
+      self.surface_ext = _consume_pending_surface_ext(self.layers.flags)
 
   @property
   def source_lights(self) -> int:

@@ -31,6 +31,7 @@ from raywarp.formats.usd.materials.context import (
   with_flags,
 )
 from raywarp.scene.images import colorspace
+from raywarp.scene.images import decode as imaging
 from raywarp.scene.images.colorspace import ColorSpace
 from raywarp.scene.images.decode import UdimSet
 from raywarp.scene.model import normal_map, openpbr
@@ -494,6 +495,9 @@ class _Builder:
     self.uv1: str | None = None
     self.used_uv1 = False
     self.ok = True
+    # Defer `ctx.texture(...)` / derived-image registration until `self.ok` is confirmed so failed
+    # direct conversions leave zero orphan images/textures in `ctx.builder`.
+    self._pending_tex: list[tuple[Slot, _MtlxTex, str | None, float | None]] = []
 
   def _record_uv(self, tex: _MtlxTex) -> None:
     """Records mesh UV primvar requirements from `tex`."""
@@ -504,20 +508,77 @@ class _Builder:
     elif tex.uv_name and self.uv0 is None:
       self.uv0 = tex.uv_name
 
-  def _bind(self, slot: Slot, tex: _MtlxTex, *, extra: str | None = None) -> bool:
-    """Registers `tex` on `slot` (or `OpenPbrExtras.textures[extra]`)."""
-    tex_id = self.ctx.texture(tex.path, slot, tex.colorspace, tex.wrap, image=tex.tiles)
-    if tex_id == NO_TEXTURE:
-      return False
-    self._record_uv(tex)
-    ref = TextureRef(tex_id, channel=tex.channel, scale=tex.scale, bias=tex.bias, uv_xform=uv_rows(tex.uv), uv_set=tex.uv_set)
+  def has_texture(self, slot: Slot, *, extra: str | None = None) -> bool:
+    """Whether `slot` (or extra input `extra`) has a bound or pending texture."""
+    if any(s == slot and ex == extra for s, _t, ex, _p in self._pending_tex):
+      return True
     if extra is None:
-      self.mat = self.mat.with_texture(slot, ref)
-    else:
-      extras = self.mat.extras or OpenPbrExtras()
-      items = (*(t for t in extras.textures if t[0] != extra), (extra, ref))
-      self.mat = dataclasses.replace(self.mat, extras=dataclasses.replace(extras, textures=tuple(sorted(items))))
+      return self.mat.texture(slot) is not None
+    return self.mat.extras is not None and any(k == extra for k, _ in self.mat.extras.textures)
+
+  def _bind(self, slot: Slot, tex: _MtlxTex, *, extra: str | None = None, power: float | None = None) -> bool:
+    """Queues `tex` for registration on `slot` (or `OpenPbrExtras.textures[extra]`) upon commit."""
+    if not tex.path:
+      return False
+    self._pending_tex.append((slot, tex, extra, power))
     return True
+
+  def commit_textures(self) -> None:
+    """Materializes queued texture bindings into `ctx.builder` and attaches them to `self.mat`."""
+    for slot, tex, extra, power in self._pending_tex:
+      if power is not None:
+        if tex.tiles is not None:
+          self.ok = False
+          return
+        ch = tex.channel if tex.channel >= 0 else 0
+        sc = tex.scale[ch] if ch < len(tex.scale) else 1.0
+        bi = tex.bias[ch] if ch < len(tex.bias) else 0.0
+        src = imaging.ImageSource(path=tex.path, max_size=self.ctx.max_texture_size, transfer="linear")
+
+        def _pow_fn(
+          inputs: list[np.ndarray], *, _ch: int = ch, _sc: float = sc, _bi: float = bi, _p: float = power
+        ) -> np.ndarray:
+          arr = inputs[0]
+          c = min(_ch, arr.shape[2] - 1) if arr.ndim == 3 else 0
+          plane = arr[..., c] if arr.ndim == 3 else arr
+          return np.power(np.clip(plane.astype(np.float32) * _sc + _bi, 0.0, 1.0), _p).astype(np.float32)[..., None]
+
+        img_id = self.ctx.builder.add_derived_image(
+          imaging.Derived(
+            sources=(src,),
+            fn=_pow_fn,
+            channels=1,
+            encoding="linear",
+            key=("mtlx_pow", tex.path, ch, sc, bi, power, self.ctx.max_texture_size),
+          )
+        )
+        if img_id < 0:
+          continue
+        tex_id = self.ctx.builder.add_texture(img_id, colorspace=ColorSpace.LIN_REC709, wrap=tex.wrap)
+        self._record_uv(tex)
+        ref = TextureRef(
+          tex_id,
+          channel=0,
+          scale=(1.0, 1.0, 1.0, 1.0),
+          bias=(0.0, 0.0, 0.0, 0.0),
+          uv_xform=uv_rows(tex.uv),
+          uv_set=tex.uv_set,
+        )
+      else:
+        tex_id = self.ctx.texture(tex.path, slot, tex.colorspace, tex.wrap, image=tex.tiles)
+        if tex_id == NO_TEXTURE:
+          continue
+        self._record_uv(tex)
+        ref = TextureRef(
+          tex_id, channel=tex.channel, scale=tex.scale, bias=tex.bias, uv_xform=uv_rows(tex.uv), uv_set=tex.uv_set
+        )
+      if extra is None:
+        self.mat = self.mat.with_texture(slot, ref)
+      else:
+        extras = self.mat.extras or OpenPbrExtras()
+        items = (*(t for t in extras.textures if t[0] != extra), (extra, ref))
+        self.mat = dataclasses.replace(self.mat, extras=dataclasses.replace(extras, textures=tuple(sorted(items))))
+    self._pending_tex.clear()
 
   def _set(self, **fields: float | bool | tuple[float, float, float]) -> None:
     """Updates fields on `self.mat`."""
@@ -715,7 +776,9 @@ def _read_standard_surface_layers(b: _Builder) -> None:
   if not sr.ok:
     b.ok = False
   elif sr.tex is not None:
-    if b._bind(Slot.SPECULAR_ROUGHNESS, sr.tex, extra="fuzz_roughness"):  # noqa: SLF001
+    if sr.tex.tiles is not None:
+      b.ok = False
+    elif b._bind(Slot.SPECULAR_ROUGHNESS, sr.tex, extra="fuzz_roughness", power=0.4):  # noqa: SLF001
       b._set_extra(fuzz_roughness=1.0)  # noqa: SLF001
   elif sr.const is not None:
     b._set_extra(fuzz_roughness=max(sr.const[0], 0.0) ** 0.4)  # noqa: SLF001
@@ -735,7 +798,7 @@ def _read_standard_surface(b: _Builder) -> None:
   b.scalar("metalness", "base_metalness", Slot.BASE_METALNESS)
   # In Standard Surface `specular` does not scale pure metals; only force `specular_weight=1.0`
   # when untextured `base_metalness >= 0.999` so dielectric mask pixels keep `specular`.
-  if b.mat.base_metalness >= 0.999 and b.mat.texture(Slot.BASE_METALNESS) is None:
+  if b.mat.base_metalness >= 0.999 and not b.has_texture(Slot.BASE_METALNESS):
     b._set(specular_weight=1.0)  # noqa: SLF001
   else:
     b.scalar("specular", "specular_weight", Slot.SPECULAR_WEIGHT)
@@ -802,6 +865,9 @@ def convert(ctx: ShadeContext, shader: UsdShade.Shader) -> tuple[Material, MeshN
     _read_unlit(b)
   else:
     return None
+  if not b.ok:
+    return None
+  b.commit_textures()
   if not b.ok:
     return None
   ctx.report.count("mtlx.direct")

@@ -33,6 +33,7 @@ from raywarp._base.types import (
   LayerFlag,
   ShadingFlag,
   ShapeType,
+  TexRole,
 )
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
@@ -190,8 +191,9 @@ def _specular_aa(
   widening via `surface.spec_aa_var` so `_anisotropic_lobe` adds variance in quadrature to
   `(alpha_t, alpha_b)` after `anisotropic_alpha` instead of letting `(1 - a)` crush AA."""
   kernel = wp.min(2.0 * wp.static(_SPECULAR_AA_VARIANCE) * dn * dn, wp.static(_SPECULAR_AA_THRESHOLD))
-  surface.spec_aa_var = wp.min(surface.spec_aa_var + kernel, 1.0)
-  if surface.anisotropy == 0.0:
+  if surface.anisotropy != 0.0:
+    surface.spec_aa_var = wp.min(surface.spec_aa_var + kernel, 1.0)
+  else:
     surface.perceptual_roughness = maps.widen_roughness(surface.perceptual_roughness, kernel)
   if coated:
     surface.clearcoat_roughness = maps.widen_roughness(surface.clearcoat_roughness, kernel)
@@ -211,6 +213,9 @@ def unlit_surface(
   surface.metallic = 0.0
   surface.reflectance = 0.0
   surface.clearcoat = 0.0
+  surface.fuzz_weight = 0.0
+  surface.subsurface_weight = 0.0
+  surface.wrap = 0.0
   surface.unlit = True
   surface.display_emission = True
   return surface
@@ -442,6 +447,7 @@ def make_eval_surface(f: Features, *, surface_ext: bool = True):  # noqa: C901, 
     unmapped = shading  # the coat's normal without its own map (OpenPBR / glTF default)
     local = gmat_t @ (point - gpos)
 
+    did_maps = False
     if wp.static(textures):
       if gate(surface.bits, wp.static(any_map)) and mat_id >= 0:
         surface, shading, emission = apply_maps(
@@ -465,6 +471,13 @@ def make_eval_surface(f: Features, *, surface_ext: bool = True):  # noqa: C901, 
           surface,
           emission,
         )
+        did_maps = True
+    if not did_maps and mat_id >= 0 and mats.material_tex_variation.shape[0] > 0:
+      hue = batched(mats.material_tex_variation, worldid, mat_id)[3]
+      if hue != 0.0 and mats.material_tex_affine.shape[0] > 0:
+        affine_world = table_row(worldid, mats.material_tex_affine.shape[0])
+        if mats.material_tex_affine[affine_world, mat_id, wp.static(int(TexRole.RGB))][1][3] != 0.0:
+          surface.base_color = maps.rotate_hue(surface.base_color, hue)
 
     # Interpolated and mapped normals can face away from the viewer near silhouettes.
     shading = face_viewer(shading, -local_dir)

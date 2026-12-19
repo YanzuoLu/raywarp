@@ -162,13 +162,19 @@ def lossy(dag: Dag) -> dict[str, str]:
   return found
 
 
-def plan(w: Writer) -> list[Request]:
-  """The bakes the mapping of the writer's material asks for (a pass that binds nothing and
-  reports nothing)."""
-  planner = Writer(dataclasses.replace(w.ctx, report=LoadReport()), w.dag, w.prim, w.bakes)
+def plan(w: Writer, *, sheen: Writer | None = None) -> tuple[list[Request], list[Request]]:
+  """The `(distilled_requests, sheen_requests)` bakes the mapping of the writer's material asks
+  for (a pass that binds nothing and reports nothing)."""
+  scratch = dataclasses.replace(w.ctx, report=LoadReport())
+  planner = Writer(scratch, w.dag, w.prim, w.bakes)
   planner.requests = []
-  material(planner, sheen=None)
-  return planner.requests
+  sheen_reqs: list[Request] = []
+  sheen_planner: Writer | None = None
+  if sheen is not None:
+    sheen_planner = Writer(scratch, sheen.dag, sheen.prim, sheen.bakes)
+    sheen_planner.requests = sheen_reqs
+  material(planner, sheen=sheen_planner)
+  return planner.requests, sheen_reqs
 
 
 def material(w: Writer, *, sheen: Writer | None) -> Material:
@@ -181,9 +187,10 @@ def material(w: Writer, *, sheen: Writer | None) -> Material:
     w.report(f"distilled_lobe.{name}", approx=True)
   share = 1.0
   recovered = False
-  if sheen is not None and _fuzz(w, sheen):
+  sheen_path = None if sheen is None else next((p for n, p in lossy(sheen.dag).items() if n in SHEENS), None)
+  if sheen is not None and sheen_path is not None and _fuzz(w, sheen, sheen_path):
     distilled = found.diffuse is not None
-    if (distilled or _base_dropped(w)) and _sheen_base(w, sheen, allow_varying=not distilled):
+    if (distilled or _base_dropped(w)) and _sheen_base(w, sheen, sheen_path, allow_varying=not distilled):
       recovered = True
       found.metal = found.metal_weight = None
     elif distilled:
@@ -200,12 +207,12 @@ def material(w: Writer, *, sheen: Writer | None) -> Material:
   if not recovered:
     _specular(w, found)
   _coat(w, found)
+  thin = w.const("thin_walled", 1)
+  w.set(geometry_thin_walled=bool(thin and thin[0]))
   _transmission(w, found)
   _normal(w, found.normal)
   _emission(w)
   _opacity(w)
-  thin = w.const("thin_walled", 1)
-  w.set(geometry_thin_walled=bool(thin and thin[0]))
   for note in sorted(w.dag.notes):
     w.report(note, approx=True)
   return w.mat
@@ -250,6 +257,10 @@ def _base(w: Writer, found: Lobes) -> None:
   else:
     w.field("base_metalness", Slot.BASE_METALNESS, found.metal_weight, kind="scalar")
   glossy = f"{found.specular}.layer" if found.specular is not None else found.metal
+  if glossy is None and found.transmission is not None:
+    t_alpha = w.const(_roughness(w.dag, found.transmission), 1)
+    if t_alpha is None or t_alpha[0] < DIFFUSE_ALPHA:
+      glossy = found.transmission
   if glossy is not None:
     w.field("specular_roughness", Slot.SPECULAR_ROUGHNESS, _roughness(w.dag, glossy), kind="roughness")
     _anisotropy(w, glossy)
@@ -463,14 +474,13 @@ def _base_dropped(w: Writer) -> bool:
   return e.get_interface(w.dag.api.bindings.IExpression_constant).get_value().get_kind().name == "VK_INVALID_DF"
 
 
-def _sheen_base(w: Writer, sheen: Writer, *, allow_varying: bool) -> bool:
+def _sheen_base(w: Writer, sheen: Writer, path: str, *, allow_varying: bool) -> bool:
   """The base under the compiled material's first sheen: the diffuse tint and the dielectric
   layer's roughness and level (means), the sheen's GGX dropped (the core renders the fuzz). Read
   where the distillation dropped the base (`_base_dropped`, `allow_varying`: a varying tint as
   its mean) or folded the sheen's tint into it (a distilled diffuse beside the sheen's GGX: only
   for a constant tint, a varying one keeps the distilled maps). False, nothing set, when that
   base has no diffuse lobe or (not `allow_varying`) a varying tint."""
-  path = next(p for n, p in lossy(sheen.dag).items() if n in SHEENS)
   parent, _, member = path.rpartition(".")
   if member == "layer" and "base" in sheen.dag.node(parent)[1]:
     under = f"{parent}.base"  # a weighted layer over its base
@@ -495,11 +505,10 @@ def _sheen_base(w: Writer, sheen: Writer, *, allow_varying: bool) -> bool:
   return True
 
 
-def _fuzz(w: Writer, sheen: Writer) -> bool:
+def _fuzz(w: Writer, sheen: Writer, path: str) -> bool:
   """OpenPBR fuzz from the compiled material's first sheen: its enclosing layer's weight, its
   tint and roughness (means when they vary); False, nothing set, for a sheen below
   `MIN_FUZZ`."""
-  path = next(p for n, p in lossy(sheen.dag).items() if n in SHEENS)
   parent, _, member = path.rpartition(".")
   args = sheen.dag.node(parent)[1]
   weight = sheen.mean(args["weight"], 1, 0.0)[0] if member == "layer" and "weight" in args else 1.0
@@ -530,6 +539,8 @@ def _transmission(w: Writer, found: Lobes) -> None:
   sigma = w.const("volume.absorption_coefficient", RGB) or (0.0,) * RGB
   tint = w.mean(f"{ggx}.tint", RGB, 1.0)
   w.set(transmission_color=tuple(c * math.exp(-a * GLASS_DEPTH) for c, a in zip(tint, sigma, strict=True)))
+  if not w.mat.geometry_thin_walled and any(a > 0.0 for a in sigma):
+    w.set_extras(transmission_depth=GLASS_DEPTH)
 
 
 def _volume_albedo(w: Writer) -> tuple[float, ...]:
@@ -575,7 +586,10 @@ def _emission(w: Writer) -> None:
   value = w.const(path, RGB)
   if value is not None and max(value) <= 0.0:
     return
-  mode = w.dag.value("surface.emission.mode")
+  try:
+    mode = w.dag.value("surface.emission.mode")
+  except UnsupportedError:
+    mode = "unknown"
   if mode != "intensity_radiant_exitance":
     w.report(f"emission.{mode}(as radiant exitance)", approx=True)
   if value is not None:

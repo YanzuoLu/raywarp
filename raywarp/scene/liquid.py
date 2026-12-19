@@ -62,7 +62,8 @@ def _flat_idx(i: int, j: int, k: int, ny: int, nz: int) -> int:
 
 @wp.func
 def _sample_field(
-  field: wp.array1d[float],
+  field: wp.array2d[float],
+  w: int,
   nx: int,
   ny: int,
   nz: int,
@@ -70,16 +71,17 @@ def _sample_field(
   j: int,
   k: int,
 ) -> float:
-  """Clamped scalar-field read at integer voxel `(i, j, k)`."""
+  """Clamped scalar-field read at integer voxel `(i, j, k)` for world `w`."""
   ci = wp.clamp(i, 0, nx - 1)
   cj = wp.clamp(j, 0, ny - 1)
   ck = wp.clamp(k, 0, nz - 1)
-  return field[_flat_idx(ci, cj, ck, ny, nz)]
+  return field[w, _flat_idx(ci, cj, ck, ny, nz)]
 
 
 @wp.func
 def _trilinear_value(
-  field: wp.array1d[float],
+  field: wp.array2d[float],
+  w: int,
   nx: int,
   ny: int,
   nz: int,
@@ -87,21 +89,21 @@ def _trilinear_value(
   gy: float,
   gz: float,
 ) -> float:
-  """Trilinear sample of `field` at continuous grid coordinates `(gx, gy, gz)`."""
+  """Trilinear sample of `field[w]` at continuous grid coordinates `(gx, gy, gz)`."""
   i0 = wp.clamp(int(wp.floor(gx)), 0, nx - 2)
   j0 = wp.clamp(int(wp.floor(gy)), 0, ny - 2)
   k0 = wp.clamp(int(wp.floor(gz)), 0, nz - 2)
   fx = wp.clamp(gx - float(i0), 0.0, 1.0)
   fy = wp.clamp(gy - float(j0), 0.0, 1.0)
   fz = wp.clamp(gz - float(k0), 0.0, 1.0)
-  c000 = field[_flat_idx(i0, j0, k0, ny, nz)]
-  c100 = field[_flat_idx(i0 + 1, j0, k0, ny, nz)]
-  c010 = field[_flat_idx(i0, j0 + 1, k0, ny, nz)]
-  c110 = field[_flat_idx(i0 + 1, j0 + 1, k0, ny, nz)]
-  c001 = field[_flat_idx(i0, j0, k0 + 1, ny, nz)]
-  c101 = field[_flat_idx(i0 + 1, j0, k0 + 1, ny, nz)]
-  c011 = field[_flat_idx(i0, j0 + 1, k0 + 1, ny, nz)]
-  c111 = field[_flat_idx(i0 + 1, j0 + 1, k0 + 1, ny, nz)]
+  c000 = field[w, _flat_idx(i0, j0, k0, ny, nz)]
+  c100 = field[w, _flat_idx(i0 + 1, j0, k0, ny, nz)]
+  c010 = field[w, _flat_idx(i0, j0 + 1, k0, ny, nz)]
+  c110 = field[w, _flat_idx(i0 + 1, j0 + 1, k0, ny, nz)]
+  c001 = field[w, _flat_idx(i0, j0, k0 + 1, ny, nz)]
+  c101 = field[w, _flat_idx(i0 + 1, j0, k0 + 1, ny, nz)]
+  c011 = field[w, _flat_idx(i0, j0 + 1, k0 + 1, ny, nz)]
+  c111 = field[w, _flat_idx(i0 + 1, j0 + 1, k0 + 1, ny, nz)]
   c00 = c000 + (c100 - c000) * fx
   c10 = c010 + (c110 - c010) * fx
   c01 = c001 + (c101 - c001) * fx
@@ -113,7 +115,8 @@ def _trilinear_value(
 
 @wp.func
 def _trilinear_grad(
-  field: wp.array1d[float],
+  field: wp.array2d[float],
+  w: int,
   nx: int,
   ny: int,
   nz: int,
@@ -121,7 +124,7 @@ def _trilinear_grad(
   gy: float,
   gz: float,
 ) -> wp.vec3:
-  """Smooth central-difference gradient of `field` at continuous grid coordinates `(gx, gy, gz)`."""
+  """Smooth central-difference gradient of `field[w]` at grid coordinates `(gx, gy, gz)`."""
   i0 = wp.clamp(int(wp.floor(gx)), 0, nx - 2)
   j0 = wp.clamp(int(wp.floor(gy)), 0, ny - 2)
   k0 = wp.clamp(int(wp.floor(gz)), 0, nz - 2)
@@ -139,11 +142,17 @@ def _trilinear_grad(
       for dx in range(2):
         wx = fx if dx == 1 else (1.0 - fx)
         ii = i0 + dx
-        w = wx * wy * wz
-        dfx = 0.5 * (_sample_field(field, nx, ny, nz, ii + 1, jj, kk) - _sample_field(field, nx, ny, nz, ii - 1, jj, kk))
-        dfy = 0.5 * (_sample_field(field, nx, ny, nz, ii, jj + 1, kk) - _sample_field(field, nx, ny, nz, ii, jj - 1, kk))
-        dfz = 0.5 * (_sample_field(field, nx, ny, nz, ii, jj, kk + 1) - _sample_field(field, nx, ny, nz, ii, jj, kk - 1))
-        grad += wp.vec3(dfx, dfy, dfz) * w
+        wt = wx * wy * wz
+        dfx = 0.5 * (
+          _sample_field(field, w, nx, ny, nz, ii + 1, jj, kk) - _sample_field(field, w, nx, ny, nz, ii - 1, jj, kk)
+        )
+        dfy = 0.5 * (
+          _sample_field(field, w, nx, ny, nz, ii, jj + 1, kk) - _sample_field(field, w, nx, ny, nz, ii, jj - 1, kk)
+        )
+        dfz = 0.5 * (
+          _sample_field(field, w, nx, ny, nz, ii, jj, kk + 1) - _sample_field(field, w, nx, ny, nz, ii, jj, kk - 1)
+        )
+        grad += wp.vec3(dfx, dfy, dfz) * wt
   return grad
 
 
@@ -166,7 +175,7 @@ def _outer_sym(d: wp.vec3) -> wp.mat33:
 @wp.kernel
 def _bin_particles(
   # In:
-  positions: wp.array1d[wp.vec3],
+  positions: wp.array2d[wp.vec3],
   n_particles: int,
   origin: wp.vec3,
   inv_bin_size: float,
@@ -174,25 +183,26 @@ def _bin_particles(
   by: int,
   bz: int,
   # Out:
-  bin_head: wp.array1d[int],
-  particle_next: wp.array1d[int],
+  bin_head: wp.array2d[int],
+  particle_next: wp.array2d[int],
 ):
   """Inserts particles into a coarse 3D linked-list bin grid via `atomic_exch`."""
-  p = wp.tid()
+  w, p = wp.tid()
   if p >= n_particles:
     return
-  pos = positions[p]
+  pos = positions[w, p]
   ix = wp.clamp(int(wp.floor((pos[0] - origin[0]) * inv_bin_size)), 0, bx - 1)
   iy = wp.clamp(int(wp.floor((pos[1] - origin[1]) * inv_bin_size)), 0, by - 1)
   iz = wp.clamp(int(wp.floor((pos[2] - origin[2]) * inv_bin_size)), 0, bz - 1)
   bidx = _flat_idx(ix, iy, iz, by, bz)
-  prev = wp.atomic_exch(bin_head, bidx, p)
-  particle_next[p] = prev
+  prev = wp.atomic_exch(bin_head, w, bidx, p)
+  particle_next[w, p] = prev
 
 
 @wp.func
 def _neighbor_mean(
-  positions: wp.array1d[wp.vec3],
+  positions: wp.array2d[wp.vec3],
+  w: int,
   xp: wp.vec3,
   inv_ha2: float,
   ix: int,
@@ -202,8 +212,8 @@ def _neighbor_mean(
   bx: int,
   by: int,
   bz: int,
-  bin_head: wp.array1d[int],
-  particle_next: wp.array1d[int],
+  bin_head: wp.array2d[int],
+  particle_next: wp.array2d[int],
 ) -> tuple[wp.vec3, float, int]:
   """Weighted neighbor sum `(x_sum, w_sum, count)` over the `(2*reach+1)^3` bin neighborhood."""
   w_sum = float(0.0)
@@ -221,24 +231,25 @@ def _neighbor_mean(
         cx = ix + dx
         if cx < 0 or cx >= bx:
           continue
-        q = bin_head[_flat_idx(cx, cy, cz, by, bz)]
+        q = bin_head[w, _flat_idx(cx, cy, cz, by, bz)]
         while q >= 0:
-          xq = positions[q]
+          xq = positions[w, q]
           diff = xq - xp
           q2 = wp.dot(diff, diff) * inv_ha2
           if q2 < 1.0:
             om = 1.0 - q2
-            w = om * om * om
-            w_sum += w
-            x_sum += xq * w
+            wt = om * om * om
+            w_sum += wt
+            x_sum += xq * wt
             nbr_count += 1
-          q = particle_next[q]
+          q = particle_next[w, q]
   return x_sum, w_sum, nbr_count
 
 
 @wp.func
 def _neighbor_covariance(
-  positions: wp.array1d[wp.vec3],
+  positions: wp.array2d[wp.vec3],
+  w: int,
   xp: wp.vec3,
   x_bar: wp.vec3,
   inv_ha2: float,
@@ -249,8 +260,8 @@ def _neighbor_covariance(
   bx: int,
   by: int,
   bz: int,
-  bin_head: wp.array1d[int],
-  particle_next: wp.array1d[int],
+  bin_head: wp.array2d[int],
+  particle_next: wp.array2d[int],
 ) -> wp.mat33:
   """Unnormalized weighted neighbor covariance around `x_bar` over the `(2*reach+1)^3` bins."""
   cov = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -266,24 +277,24 @@ def _neighbor_covariance(
         cx = ix + dx
         if cx < 0 or cx >= bx:
           continue
-        q = bin_head[_flat_idx(cx, cy, cz, by, bz)]
+        q = bin_head[w, _flat_idx(cx, cy, cz, by, bz)]
         while q >= 0:
-          xq = positions[q]
+          xq = positions[w, q]
           diff = xq - xp
           q2 = wp.dot(diff, diff) * inv_ha2
           if q2 < 1.0:
             om = 1.0 - q2
-            w = om * om * om
-            cov = cov + _outer_sym(xq - x_bar) * w
-          q = particle_next[q]
+            wt = om * om * om
+            cov = cov + _outer_sym(xq - x_bar) * wt
+          q = particle_next[w, q]
   return cov
 
 
 @wp.kernel
 def _compute_anisotropy(
   # In:
-  positions: wp.array1d[wp.vec3],
-  radii: wp.array1d[float],
+  positions: wp.array2d[wp.vec3],
+  radii: wp.array2d[float],
   use_per_radius: int,
   default_radius: float,
   support_scale: float,
@@ -293,21 +304,23 @@ def _compute_anisotropy(
   bx: int,
   by: int,
   bz: int,
-  bin_head: wp.array1d[int],
-  particle_next: wp.array1d[int],
+  bin_head: wp.array2d[int],
+  particle_next: wp.array2d[int],
   aniso_lambda: float,
   aniso_kr: float,
   aniso_ne: int,
   # Out:
-  smooth_pos: wp.array1d[wp.vec3],
-  aniso_g: wp.array1d[wp.mat33],
+  smooth_pos: wp.array2d[wp.vec3],
+  aniso_g: wp.array2d[wp.mat33],
 ):
   """Computes Yu & Turk (2013) smoothed positions and volume-preserving inverse stretch `G_p`."""
-  p = wp.tid()
+  w, p = wp.tid()
   if p >= n_particles:
     return
-  xp = positions[p]
-  rp = radii[p] if use_per_radius != 0 else default_radius
+  xp = positions[w, p]
+  rp = default_radius
+  if use_per_radius != 0:
+    rp = radii[w, p]
   h = wp.max(rp * support_scale, wp.static(_EPS))
   ha = 2.0 * h
   inv_ha2 = 1.0 / (ha * ha)
@@ -317,18 +330,20 @@ def _compute_anisotropy(
   iz = wp.clamp(int(wp.floor((xp[2] - origin[2]) * inv_bin_size)), 0, bz - 1)
   reach = wp.clamp(int(wp.ceil(ha * inv_bin_size)), 1, 4)
 
-  x_sum, w_sum, nbr_count = _neighbor_mean(positions, xp, inv_ha2, ix, iy, iz, reach, bx, by, bz, bin_head, particle_next)
+  x_sum, w_sum, nbr_count = _neighbor_mean(
+    positions, w, xp, inv_ha2, ix, iy, iz, reach, bx, by, bz, bin_head, particle_next
+  )
   x_bar = x_sum / w_sum if w_sum > wp.static(_EPS) else xp
-  smooth_pos[p] = (1.0 - aniso_lambda) * xp + aniso_lambda * x_bar
+  smooth_pos[w, p] = (1.0 - aniso_lambda) * xp + aniso_lambda * x_bar
 
   inv_h = 1.0 / h
   iso_g = wp.mat33(inv_h, 0.0, 0.0, 0.0, inv_h, 0.0, 0.0, 0.0, inv_h)
   if nbr_count < aniso_ne or w_sum <= wp.static(_EPS):
-    aniso_g[p] = iso_g
+    aniso_g[w, p] = iso_g
     return
 
   cov = _neighbor_covariance(
-    positions, xp, x_bar, inv_ha2, ix, iy, iz, reach, bx, by, bz, bin_head, particle_next
+    positions, w, xp, x_bar, inv_ha2, ix, iy, iz, reach, bx, by, bz, bin_head, particle_next
   ) * (1.0 / w_sum)
   u_mat = wp.mat33()
   sv = wp.vec3()
@@ -336,26 +351,37 @@ def _compute_anisotropy(
   wp.svd3(cov, u_mat, sv, v_mat)
   s0 = wp.max(sv[0], 0.0)
   if s0 <= 1.0e-12:
-    aniso_g[p] = iso_g
+    aniso_g[w, p] = iso_g
     return
 
   min_ratio = 1.0 / wp.max(aniso_kr, 1.0)
   r0 = float(1.0)
   r1 = wp.max(wp.sqrt(wp.max(sv[1], 0.0) / s0), min_ratio)
   r2 = wp.max(wp.sqrt(wp.max(sv[2], 0.0) / s0), min_ratio)
-  gmean = wp.pow(r0 * r1 * r2, 1.0 / 3.0)
-  a0 = wp.clamp(r0 / gmean, 1.0 / wp.static(_MAX_ANISO_STRETCH), wp.static(_MAX_ANISO_STRETCH))
-  a1 = wp.clamp(r1 / gmean, 1.0 / wp.static(_MAX_ANISO_STRETCH), wp.static(_MAX_ANISO_STRETCH))
-  a2 = wp.clamp(r2 / gmean, 1.0 / wp.static(_MAX_ANISO_STRETCH), wp.static(_MAX_ANISO_STRETCH))
+  # Volume-preserving log-space clamp: enforces both det(diag(a0, a1, a2)) == 1 and
+  # 1 / _MAX_ANISO_STRETCH <= a_i <= _MAX_ANISO_STRETCH so splat AABBs stay exact.
+  log_max = wp.log(wp.static(_MAX_ANISO_STRETCH))
+  l0 = wp.log(r0)
+  l1 = wp.log(r1)
+  l2 = wp.log(r2)
+  l_mean = (l0 + l1 + l2) * (1.0 / 3.0)
+  u0 = l0 - l_mean
+  u1 = l1 - l_mean
+  u2 = l2 - l_mean
+  u_max = wp.max(wp.max(wp.abs(u0), wp.abs(u1)), wp.abs(u2))
+  scale = log_max / u_max if u_max > log_max else 1.0
+  a0 = wp.exp(u0 * scale)
+  a1 = wp.exp(u1 * scale)
+  a2 = wp.exp(u2 * scale)
   diag_inv = wp.mat33(inv_h / a0, 0.0, 0.0, 0.0, inv_h / a1, 0.0, 0.0, 0.0, inv_h / a2)
-  aniso_g[p] = u_mat @ diag_inv @ wp.transpose(u_mat)
+  aniso_g[w, p] = u_mat @ diag_inv @ wp.transpose(u_mat)
 
 
 @wp.kernel
 def _splat_isotropic(
   # In:
-  positions: wp.array1d[wp.vec3],
-  radii: wp.array1d[float],
+  positions: wp.array2d[wp.vec3],
+  radii: wp.array2d[float],
   use_per_radius: int,
   default_radius: float,
   support_scale: float,
@@ -366,14 +392,16 @@ def _splat_isotropic(
   ny: int,
   nz: int,
   # Out:
-  field: wp.array1d[float],
+  field: wp.array2d[float],
 ):
   """Splats particles isotropically with `(1 - q^2)^3` into `field`."""
-  p = wp.tid()
+  w, p = wp.tid()
   if p >= n_particles:
     return
-  pos = positions[p]
-  rp = radii[p] if use_per_radius != 0 else default_radius
+  pos = positions[w, p]
+  rp = default_radius
+  if use_per_radius != 0:
+    rp = radii[w, p]
   h = wp.max(rp * support_scale, wp.static(_EPS))
   inv_h2 = 1.0 / (h * h)
   inv_v = 1.0 / voxel_size
@@ -399,15 +427,15 @@ def _splat_isotropic(
         q2 = (dxy2 + dz * dz) * inv_h2
         if q2 < 1.0:
           om = 1.0 - q2
-          wp.atomic_add(field, _flat_idx(i, j, k, ny, nz), om * om * om)
+          wp.atomic_add(field, w, _flat_idx(i, j, k, ny, nz), om * om * om)
 
 
 @wp.kernel
 def _splat_anisotropic(
   # In:
-  smooth_pos: wp.array1d[wp.vec3],
-  aniso_g: wp.array1d[wp.mat33],
-  radii: wp.array1d[float],
+  smooth_pos: wp.array2d[wp.vec3],
+  aniso_g: wp.array2d[wp.mat33],
+  radii: wp.array2d[float],
   use_per_radius: int,
   default_radius: float,
   support_scale: float,
@@ -418,15 +446,17 @@ def _splat_anisotropic(
   ny: int,
   nz: int,
   # Out:
-  field: wp.array1d[float],
+  field: wp.array2d[float],
 ):
   """Splats particles anisotropically using `(1 - ||G_p (x - x_p)||^2)^3` into `field`."""
-  p = wp.tid()
+  w, p = wp.tid()
   if p >= n_particles:
     return
-  pos = smooth_pos[p]
-  g_mat = aniso_g[p]
-  rp = radii[p] if use_per_radius != 0 else default_radius
+  pos = smooth_pos[w, p]
+  g_mat = aniso_g[w, p]
+  rp = default_radius
+  if use_per_radius != 0:
+    rp = radii[w, p]
   h_max = wp.max(rp * support_scale, wp.static(_EPS)) * wp.static(_MAX_ANISO_STRETCH)
   inv_v = 1.0 / voxel_size
 
@@ -449,37 +479,37 @@ def _splat_anisotropic(
         q2 = wp.dot(u, u)
         if q2 < 1.0:
           om = 1.0 - q2
-          wp.atomic_add(field, _flat_idx(i, j, k, ny, nz), om * om * om)
+          wp.atomic_add(field, w, _flat_idx(i, j, k, ny, nz), om * om * om)
 
 
 @wp.kernel
 def _blur_axis(
   # In:
-  src: wp.array1d[float],
+  src: wp.array2d[float],
   nx: int,
   ny: int,
   nz: int,
   axis: int,
   # Out:
-  dst: wp.array1d[float],
+  dst: wp.array2d[float],
 ):
   """Separable `[0.25, 0.5, 0.25]` 1D binomial filter along `axis` (0: X, 1: Y, 2: Z) with
   Dirichlet-0 outer boundary clamping so extracted iso-surfaces stay closed/watertight."""
-  i, j, k = wp.tid()
+  w, i, j, k = wp.tid()
   if i == 0 or i == nx - 1 or j == 0 or j == ny - 1 or k == 0 or k == nz - 1:
-    dst[_flat_idx(i, j, k, ny, nz)] = 0.0
+    dst[w, _flat_idx(i, j, k, ny, nz)] = 0.0
     return
-  center = _sample_field(src, nx, ny, nz, i, j, k)
+  center = _sample_field(src, w, nx, ny, nz, i, j, k)
   if axis == 0:
-    lo = _sample_field(src, nx, ny, nz, i - 1, j, k)
-    hi = _sample_field(src, nx, ny, nz, i + 1, j, k)
+    lo = _sample_field(src, w, nx, ny, nz, i - 1, j, k)
+    hi = _sample_field(src, w, nx, ny, nz, i + 1, j, k)
   elif axis == 1:
-    lo = _sample_field(src, nx, ny, nz, i, j - 1, k)
-    hi = _sample_field(src, nx, ny, nz, i, j + 1, k)
+    lo = _sample_field(src, w, nx, ny, nz, i, j - 1, k)
+    hi = _sample_field(src, w, nx, ny, nz, i, j + 1, k)
   else:
-    lo = _sample_field(src, nx, ny, nz, i, j, k - 1)
-    hi = _sample_field(src, nx, ny, nz, i, j, k + 1)
-  dst[_flat_idx(i, j, k, ny, nz)] = 0.25 * lo + 0.5 * center + 0.25 * hi
+    lo = _sample_field(src, w, nx, ny, nz, i, j, k - 1)
+    hi = _sample_field(src, w, nx, ny, nz, i, j, k + 1)
+  dst[w, _flat_idx(i, j, k, ny, nz)] = 0.25 * lo + 0.5 * center + 0.25 * hi
 
 
 @wp.func
@@ -507,7 +537,7 @@ def _edge_accum(
 @wp.kernel
 def _extract_vertices(  # noqa: PLR0915
   # In:
-  field: wp.array1d[float],
+  field: wp.array2d[float],
   nx: int,
   ny: int,
   nz: int,
@@ -516,25 +546,25 @@ def _extract_vertices(  # noqa: PLR0915
   iso: float,
   max_verts: int,
   # Out:
-  cell_to_vert: wp.array1d[int],
+  cell_to_vert: wp.array2d[int],
   vert_count: wp.array1d[int],
-  vertices: wp.array1d[wp.vec3],
-  normals: wp.array1d[wp.vec3],
+  vertices: wp.array2d[wp.vec3],
+  normals: wp.array2d[wp.vec3],
 ):
   """Extracts one Surface Nets vertex & analytical gradient normal per sign-changing cell."""
-  i, j, k = wp.tid()
+  w, i, j, k = wp.tid()
   cidx = _flat_idx(i, j, k, ny, nz)
-  cell_to_vert[cidx] = -1
+  cell_to_vert[w, cidx] = -1
 
   # Keep a 1-voxel outer border empty so closed droplets stay strictly interior to the grid.
-  s000 = field[_flat_idx(i, j, k, ny, nz)]
-  s100 = field[_flat_idx(i + 1, j, k, ny, nz)]
-  s010 = field[_flat_idx(i, j + 1, k, ny, nz)]
-  s110 = field[_flat_idx(i + 1, j + 1, k, ny, nz)]
-  s001 = field[_flat_idx(i, j, k + 1, ny, nz)]
-  s101 = field[_flat_idx(i + 1, j, k + 1, ny, nz)]
-  s011 = field[_flat_idx(i, j + 1, k + 1, ny, nz)]
-  s111 = field[_flat_idx(i + 1, j + 1, k + 1, ny, nz)]
+  s000 = field[w, _flat_idx(i, j, k, ny, nz)]
+  s100 = field[w, _flat_idx(i + 1, j, k, ny, nz)]
+  s010 = field[w, _flat_idx(i, j + 1, k, ny, nz)]
+  s110 = field[w, _flat_idx(i + 1, j + 1, k, ny, nz)]
+  s001 = field[w, _flat_idx(i, j, k + 1, ny, nz)]
+  s101 = field[w, _flat_idx(i + 1, j, k + 1, ny, nz)]
+  s011 = field[w, _flat_idx(i, j + 1, k + 1, ny, nz)]
+  s111 = field[w, _flat_idx(i + 1, j + 1, k + 1, ny, nz)]
 
   mask = int(0)
   if s000 >= iso:
@@ -592,109 +622,107 @@ def _extract_vertices(  # noqa: PLR0915
   gy = float(j) + local[1]
   gz = float(k) + local[2]
 
-  vid = wp.atomic_add(vert_count, 0, 1)
+  vid = wp.atomic_add(vert_count, w, 1)
   if vid >= max_verts:
     return
 
-  cell_to_vert[cidx] = vid
-  vertices[vid] = origin + wp.vec3(gx, gy, gz) * voxel_size
+  cell_to_vert[w, cidx] = vid
+  vertices[w, vid] = origin + wp.vec3(gx, gy, gz) * voxel_size
   # Outward normal points from inside (`phi >= iso`) to outside (`phi < iso`), i.e. `-grad(phi)`.
-  g = _trilinear_grad(field, nx, ny, nz, gx, gy, gz)
+  g = _trilinear_grad(field, w, nx, ny, nz, gx, gy, gz)
   g_len = wp.length(g)
   if g_len > 1.0e-12:
-    normals[vid] = -g / g_len
+    normals[w, vid] = -g / g_len
   else:
-    normals[vid] = wp.vec3(0.0, 0.0, 1.0)
+    normals[w, vid] = wp.vec3(0.0, 0.0, 1.0)
 
 
 @wp.func
 def _emit_quad(
+  w: int,
   v0: int,
   v1: int,
   v2: int,
   v3: int,
   flip: bool,
-  vertices: wp.array1d[wp.vec3],
+  vertices: wp.array2d[wp.vec3],
   max_tris: int,
   tri_count: wp.array1d[int],
-  triangles: wp.array1d[wp.vec3i],
+  triangles: wp.array2d[wp.vec3i],
 ):
   """Emits two outward-wound triangles for quad `(v0, v1, v2, v3)` split on the shorter diagonal."""
   if v0 < 0 or v1 < 0 or v2 < 0 or v3 < 0:
     return
-  tid = wp.atomic_add(tri_count, 0, 2)
+  tid = wp.atomic_add(tri_count, w, 2)
   if tid + 1 >= max_tris:
     return
-  d02 = wp.length_sq(vertices[v2] - vertices[v0])
-  d13 = wp.length_sq(vertices[v3] - vertices[v1])
+  d02 = wp.length_sq(vertices[w, v2] - vertices[w, v0])
+  d13 = wp.length_sq(vertices[w, v3] - vertices[w, v1])
   if d02 <= d13:
     if not flip:
-      triangles[tid] = wp.vec3i(v0, v1, v2)
-      triangles[tid + 1] = wp.vec3i(v0, v2, v3)
+      triangles[w, tid] = wp.vec3i(v0, v1, v2)
+      triangles[w, tid + 1] = wp.vec3i(v0, v2, v3)
     else:
-      triangles[tid] = wp.vec3i(v0, v2, v1)
-      triangles[tid + 1] = wp.vec3i(v0, v3, v2)
+      triangles[w, tid] = wp.vec3i(v0, v2, v1)
+      triangles[w, tid + 1] = wp.vec3i(v0, v3, v2)
   else:
     if not flip:
-      triangles[tid] = wp.vec3i(v0, v1, v3)
-      triangles[tid + 1] = wp.vec3i(v1, v2, v3)
+      triangles[w, tid] = wp.vec3i(v0, v1, v3)
+      triangles[w, tid + 1] = wp.vec3i(v1, v2, v3)
     else:
-      triangles[tid] = wp.vec3i(v0, v3, v1)
-      triangles[tid + 1] = wp.vec3i(v1, v3, v2)
+      triangles[w, tid] = wp.vec3i(v0, v3, v1)
+      triangles[w, tid + 1] = wp.vec3i(v1, v3, v2)
 
 
 @wp.kernel
 def _extract_triangles(
   # In:
-  field: wp.array1d[float],
-  cell_to_vert: wp.array1d[int],
-  vertices: wp.array1d[wp.vec3],
-  nx: int,
+  field: wp.array2d[float],
+  cell_to_vert: wp.array2d[int],
+  vertices: wp.array2d[wp.vec3],
   ny: int,
   nz: int,
   iso: float,
   max_tris: int,
   # Out:
   tri_count: wp.array1d[int],
-  triangles: wp.array1d[wp.vec3i],
+  triangles: wp.array2d[wp.vec3i],
 ):
-  """Emits outward-wound triangles for the 3 minimal edges at interior corner `(i, j, k)`."""
-  ii, jj, kk = wp.tid()
-  i = ii + 1
-  j = jj + 1
-  k = kk + 1
-  s0 = field[_flat_idx(i, j, k, ny, nz)]
+  """Emits outward-wound triangles for all sign-changing grid edges, including `-X/-Y/-Z` boundary
+  edges `(0, j, k)->(1, j, k)`, `(i, 0, k)->(i, 1, k)`, `(i, j, 0)->(i, j, 1)`."""
+  w, i, j, k = wp.tid()
+  s0 = field[w, _flat_idx(i, j, k, ny, nz)]
   in0 = s0 >= iso
 
-  # +X edge: (i, j, k) -> (i+1, j, k); outward +X when in0 and not in_x.
-  if i < nx - 1:
-    in_x = field[_flat_idx(i + 1, j, k, ny, nz)] >= iso
+  # +X edge: (i, j, k) -> (i+1, j, k), i in [0, nx-2], j in [1, ny-2], k in [1, nz-2].
+  if j >= 1 and k >= 1:
+    in_x = field[w, _flat_idx(i + 1, j, k, ny, nz)] >= iso
     if in0 != in_x:
-      v0 = cell_to_vert[_flat_idx(i, j - 1, k - 1, ny, nz)]
-      v1 = cell_to_vert[_flat_idx(i, j, k - 1, ny, nz)]
-      v2 = cell_to_vert[_flat_idx(i, j, k, ny, nz)]
-      v3 = cell_to_vert[_flat_idx(i, j - 1, k, ny, nz)]
-      _emit_quad(v0, v1, v2, v3, not in0, vertices, max_tris, tri_count, triangles)
+      v0 = cell_to_vert[w, _flat_idx(i, j - 1, k - 1, ny, nz)]
+      v1 = cell_to_vert[w, _flat_idx(i, j, k - 1, ny, nz)]
+      v2 = cell_to_vert[w, _flat_idx(i, j, k, ny, nz)]
+      v3 = cell_to_vert[w, _flat_idx(i, j - 1, k, ny, nz)]
+      _emit_quad(w, v0, v1, v2, v3, not in0, vertices, max_tris, tri_count, triangles)
 
-  # +Y edge: (i, j, k) -> (i, j+1, k); outward +Y when in0 and not in_y.
-  if j < ny - 1:
-    in_y = field[_flat_idx(i, j + 1, k, ny, nz)] >= iso
+  # +Y edge: (i, j, k) -> (i, j+1, k), i in [1, nx-2], j in [0, ny-2], k in [1, nz-2].
+  if i >= 1 and k >= 1:
+    in_y = field[w, _flat_idx(i, j + 1, k, ny, nz)] >= iso
     if in0 != in_y:
-      v0 = cell_to_vert[_flat_idx(i - 1, j, k - 1, ny, nz)]
-      v1 = cell_to_vert[_flat_idx(i - 1, j, k, ny, nz)]
-      v2 = cell_to_vert[_flat_idx(i, j, k, ny, nz)]
-      v3 = cell_to_vert[_flat_idx(i, j, k - 1, ny, nz)]
-      _emit_quad(v0, v1, v2, v3, not in0, vertices, max_tris, tri_count, triangles)
+      v0 = cell_to_vert[w, _flat_idx(i - 1, j, k - 1, ny, nz)]
+      v1 = cell_to_vert[w, _flat_idx(i - 1, j, k, ny, nz)]
+      v2 = cell_to_vert[w, _flat_idx(i, j, k, ny, nz)]
+      v3 = cell_to_vert[w, _flat_idx(i, j, k - 1, ny, nz)]
+      _emit_quad(w, v0, v1, v2, v3, not in0, vertices, max_tris, tri_count, triangles)
 
-  # +Z edge: (i, j, k) -> (i, j, k+1); outward +Z when in0 and not in_z.
-  if k < nz - 1:
-    in_z = field[_flat_idx(i, j, k + 1, ny, nz)] >= iso
+  # +Z edge: (i, j, k) -> (i, j, k+1), i in [1, nx-2], j in [1, ny-2], k in [0, nz-2].
+  if i >= 1 and j >= 1:
+    in_z = field[w, _flat_idx(i, j, k + 1, ny, nz)] >= iso
     if in0 != in_z:
-      v0 = cell_to_vert[_flat_idx(i - 1, j - 1, k, ny, nz)]
-      v1 = cell_to_vert[_flat_idx(i, j - 1, k, ny, nz)]
-      v2 = cell_to_vert[_flat_idx(i, j, k, ny, nz)]
-      v3 = cell_to_vert[_flat_idx(i - 1, j, k, ny, nz)]
-      _emit_quad(v0, v1, v2, v3, not in0, vertices, max_tris, tri_count, triangles)
+      v0 = cell_to_vert[w, _flat_idx(i - 1, j - 1, k, ny, nz)]
+      v1 = cell_to_vert[w, _flat_idx(i, j - 1, k, ny, nz)]
+      v2 = cell_to_vert[w, _flat_idx(i, j, k, ny, nz)]
+      v3 = cell_to_vert[w, _flat_idx(i - 1, j, k, ny, nz)]
+      _emit_quad(w, v0, v1, v2, v3, not in0, vertices, max_tris, tri_count, triangles)
 
 
 @wp.kernel
@@ -702,13 +730,13 @@ def _clear_tail(
   # In:
   tri_count: wp.array1d[int],
   # Out:
-  triangles: wp.array1d[wp.vec3i],
+  triangles: wp.array2d[wp.vec3i],
 ):
-  """Collapses unused tail triangles `triangles[tri_count[0]:]` to `(0, 0, 0)` (launched strictly
-  after `_clamp_counts_only` so `tri_count[0]` is read-only with zero GPU data race)."""
-  t = wp.tid()
-  if t >= tri_count[0]:
-    triangles[t] = wp.vec3i(0, 0, 0)
+  """Collapses unused tail triangles `triangles[w, tri_count[w]:]` to `(0, 0, 0)` (launched strictly
+  after `_clamp_counts_only` so `tri_count` is read-only with zero GPU data race)."""
+  w, t = wp.tid()
+  if t >= tri_count[w]:
+    triangles[w, t] = wp.vec3i(0, 0, 0)
 
 
 @wp.kernel
@@ -720,42 +748,43 @@ def _clamp_counts_only(
 ):
   """Clamps device vertex and triangle counters to buffer capacities (even triangle count because
   `_emit_quad` always emits pairs and skips the trailing odd slot)."""
-  if vert_count[0] > max_verts:
-    vert_count[0] = max_verts
+  w = wp.tid()
+  if vert_count[w] > max_verts:
+    vert_count[w] = max_verts
   even_tris = max_tris - (max_tris & 1)
-  if tri_count[0] > even_tris:
-    tri_count[0] = even_tris
+  if tri_count[w] > even_tris:
+    tri_count[w] = even_tris
 
 
 @wp.kernel
 def _accum_laplacian(
   # In:
-  vertices: wp.array1d[wp.vec3],
-  triangles: wp.array1d[wp.vec3i],
+  vertices: wp.array2d[wp.vec3],
+  triangles: wp.array2d[wp.vec3i],
   tri_count: wp.array1d[int],
   # Out:
-  nbr_sum: wp.array1d[wp.vec3],
-  nbr_deg: wp.array1d[int],
+  nbr_sum: wp.array2d[wp.vec3],
+  nbr_deg: wp.array2d[int],
 ):
   """Accumulates 1-ring neighbor vertex sums and degrees per triangle for Taubin smoothing."""
-  t = wp.tid()
-  if t >= tri_count[0]:
+  w, t = wp.tid()
+  if t >= tri_count[w]:
     return
-  tri = triangles[t]
+  tri = triangles[w, t]
   i0 = tri[0]
   i1 = tri[1]
   i2 = tri[2]
   if i0 == i1 or i1 == i2 or i2 == i0:
     return
-  v0 = vertices[i0]
-  v1 = vertices[i1]
-  v2 = vertices[i2]
-  wp.atomic_add(nbr_sum, i0, v1 + v2)
-  wp.atomic_add(nbr_deg, i0, 2)
-  wp.atomic_add(nbr_sum, i1, v0 + v2)
-  wp.atomic_add(nbr_deg, i1, 2)
-  wp.atomic_add(nbr_sum, i2, v0 + v1)
-  wp.atomic_add(nbr_deg, i2, 2)
+  v0 = vertices[w, i0]
+  v1 = vertices[w, i1]
+  v2 = vertices[w, i2]
+  wp.atomic_add(nbr_sum, w, i0, v1 + v2)
+  wp.atomic_add(nbr_deg, w, i0, 2)
+  wp.atomic_add(nbr_sum, w, i1, v0 + v2)
+  wp.atomic_add(nbr_deg, w, i1, 2)
+  wp.atomic_add(nbr_sum, w, i2, v0 + v1)
+  wp.atomic_add(nbr_deg, w, i2, 2)
 
 
 @wp.kernel
@@ -764,26 +793,26 @@ def _apply_taubin_step(
   vert_count: wp.array1d[int],
   factor: float,
   # Out:
-  vertices: wp.array1d[wp.vec3],
-  nbr_sum: wp.array1d[wp.vec3],
-  nbr_deg: wp.array1d[int],
+  vertices: wp.array2d[wp.vec3],
+  nbr_sum: wp.array2d[wp.vec3],
+  nbr_deg: wp.array2d[int],
 ):
   """Applies one Taubin displacement step `v += factor * (mean(nbrs) - v)` and clears scratch."""
-  i = wp.tid()
-  if i < vert_count[0]:
-    deg = nbr_deg[i]
+  w, i = wp.tid()
+  if i < vert_count[w]:
+    deg = nbr_deg[w, i]
     if deg > 0:
-      v = vertices[i]
-      mean = nbr_sum[i] * (1.0 / float(deg))
-      vertices[i] = v + (mean - v) * factor
-  nbr_sum[i] = wp.vec3(0.0)
-  nbr_deg[i] = 0
+      v = vertices[w, i]
+      mean = nbr_sum[w, i] * (1.0 / float(deg))
+      vertices[w, i] = v + (mean - v) * factor
+  nbr_sum[w, i] = wp.vec3(0.0)
+  nbr_deg[w, i] = 0
 
 
 @wp.kernel
 def _project_iso_and_normals(
   # In:
-  field: wp.array1d[float],
+  field: wp.array2d[float],
   nx: int,
   ny: int,
   nz: int,
@@ -792,19 +821,19 @@ def _project_iso_and_normals(
   iso: float,
   vert_count: wp.array1d[int],
   # Out:
-  vertices: wp.array1d[wp.vec3],
-  normals: wp.array1d[wp.vec3],
+  vertices: wp.array2d[wp.vec3],
+  normals: wp.array2d[wp.vec3],
 ):
   """Projects smoothed vertices back onto the `phi = iso` surface via 1 clamped Newton step and
   re-evaluates analytic outward normals `-grad(phi) / ||grad(phi)||`."""
-  i = wp.tid()
-  if i >= vert_count[0]:
+  w, i = wp.tid()
+  if i >= vert_count[w]:
     return
   inv_v = 1.0 / voxel_size
-  v = vertices[i]
+  v = vertices[w, i]
   g = (v - origin) * inv_v
-  val = _trilinear_value(field, nx, ny, nz, g[0], g[1], g[2])
-  grad = _trilinear_grad(field, nx, ny, nz, g[0], g[1], g[2])
+  val = _trilinear_value(field, w, nx, ny, nz, g[0], g[1], g[2])
+  grad = _trilinear_grad(field, w, nx, ny, nz, g[0], g[1], g[2])
   g2 = wp.dot(grad, grad)
   if g2 > 1.0e-12:
     step = grad * ((iso - val) / g2)
@@ -812,17 +841,17 @@ def _project_iso_and_normals(
     if step_len > 0.5:
       step = step * (0.5 / step_len)
     g = g + step
-    vertices[i] = origin + g * voxel_size
-  grad2 = _trilinear_grad(field, nx, ny, nz, g[0], g[1], g[2])
+    vertices[w, i] = origin + g * voxel_size
+  grad2 = _trilinear_grad(field, w, nx, ny, nz, g[0], g[1], g[2])
   g_len = wp.length(grad2)
   if g_len > 1.0e-12:
-    normals[i] = -grad2 / g_len
+    normals[w, i] = -grad2 / g_len
 
 
 @wp.kernel
 def _copy_to_flex_vertices(
   # In:
-  vertices: wp.array1d[wp.vec3],
+  vertices: wp.array2d[wp.vec3],
   vert_count: wp.array1d[int],
   worldid: int,
   vertadr: int,
@@ -833,41 +862,11 @@ def _copy_to_flex_vertices(
   i = wp.tid()
   n = vert_count[0]
   if i < n:
-    flex_vert[worldid, vertadr + i] = vertices[i]
+    flex_vert[worldid, vertadr + i] = vertices[0, i]
   elif n > 0:
-    flex_vert[worldid, vertadr + i] = vertices[0]
+    flex_vert[worldid, vertadr + i] = vertices[0, 0]
   else:
     flex_vert[worldid, vertadr + i] = wp.vec3(0.0)
-
-
-@wp.kernel
-def _copy_world_mesh(
-  # In:
-  src_verts: wp.array1d[wp.vec3],
-  src_norms: wp.array1d[wp.vec3],
-  src_tris: wp.array1d[wp.vec3i],
-  src_vc: wp.array1d[int],
-  src_tc: wp.array1d[int],
-  worldid: int,
-  max_verts: int,
-  max_tris: int,
-  # Out:
-  dst_verts: wp.array2d[wp.vec3],
-  dst_norms: wp.array2d[wp.vec3],
-  dst_tris: wp.array2d[wp.vec3i],
-  dst_vc: wp.array1d[int],
-  dst_tc: wp.array1d[int],
-):
-  """Copies one world's extracted mesh into batched output arrays without host sync."""
-  idx = wp.tid()
-  if idx == 0:
-    dst_vc[worldid] = src_vc[0]
-    dst_tc[worldid] = src_tc[0]
-  if idx < max_verts:
-    dst_verts[worldid, idx] = src_verts[idx]
-    dst_norms[worldid, idx] = src_norms[idx]
-  if idx < max_tris:
-    dst_tris[worldid, idx] = src_tris[idx]
 
 
 @final
@@ -1036,6 +1035,28 @@ def add_liquid_mesh(
 
 
 @final
+@dataclasses.dataclass(slots=True)
+class _MesherBuffers:
+  """Preallocated 2D `(nworld, ...)` scratch and mesh output buffers for `LiquidMesher`."""
+
+  nworld: int
+  field_a: wp.array2d[float]
+  field_b: wp.array2d[float]
+  cell_to_vert: wp.array2d[int]
+  vert_count: wp.array1d[int]
+  tri_count: wp.array1d[int]
+  vertices: wp.array2d[wp.vec3]
+  normals: wp.array2d[wp.vec3]
+  triangles: wp.array2d[wp.vec3i]
+  smooth_sum: wp.array2d[wp.vec3]
+  smooth_deg: wp.array2d[int]
+  bin_head: wp.array2d[int]
+  particle_next: wp.array2d[int]
+  smooth_pos: wp.array2d[wp.vec3]
+  aniso_g: wp.array2d[wp.mat33]
+
+
+@final
 class LiquidMesher:
   """Zero-sync pure-Warp SPH/MPM liquid mesher with preallocated scratch & output buffers."""
 
@@ -1061,33 +1082,40 @@ class LiquidMesher:
     self.max_vertices = max(c.max_vertices if c.max_vertices is not None else surf_est, 16)
     self.max_triangles = max(c.max_triangles if c.max_triangles is not None else 2 * self.max_vertices, 32)
 
-    dev = self.device
-    self._field_a = wp.zeros(self.ncell, dtype=float, device=dev)
-    self._field_b = wp.zeros(self.ncell, dtype=float, device=dev)
-    self._cell_to_vert = wp.full(self.ncell, -1, dtype=int, device=dev)
-    self._vert_count = wp.zeros(1, dtype=int, device=dev)
-    self._tri_count = wp.zeros(1, dtype=int, device=dev)
-    self._vertices = wp.zeros(self.max_vertices, dtype=wp.vec3, device=dev)
-    self._normals = wp.zeros(self.max_vertices, dtype=wp.vec3, device=dev)
-    self._triangles = wp.zeros(self.max_triangles, dtype=wp.vec3i, device=dev)
-    self._smooth_sum = wp.zeros(self.max_vertices, dtype=wp.vec3, device=dev)
-    self._smooth_deg = wp.zeros(self.max_vertices, dtype=int, device=dev)
-    self._dummy_radii = wp.zeros(1, dtype=float, device=dev)
-
     # Coarse 3D bin grid for O(N) Yu & Turk anisotropic neighbor lookup (cell width = 2 * h).
     bin_size = max(2.0 * c.particle_radius * c.support_scale, c.voxel_size)
     self._inv_bin_size = 1.0 / bin_size
     self._bx = max(math.ceil(span[0] / bin_size) + 1, 1)
     self._by = max(math.ceil(span[1] / bin_size) + 1, 1)
     self._bz = max(math.ceil(span[2] / bin_size) + 1, 1)
-    self._bin_head = wp.full(self._bx * self._by * self._bz, -1, dtype=int, device=dev)
-    self._particle_next = wp.full(c.max_particles, -1, dtype=int, device=dev)
-    self._smooth_pos = wp.zeros(c.max_particles, dtype=wp.vec3, device=dev)
-    self._aniso_g = wp.zeros(c.max_particles, dtype=wp.mat33, device=dev)
+    self._dummy_radii = wp.zeros((1, 1), dtype=float, device=self.device)
 
+    self._single = self._alloc_buffers(1)
     # Optional lazy batched buffers (allocated once for a given `nworld`).
-    self._batched_nworld = 0
+    self._batched_bufs: _MesherBuffers | None = None
     self._batched: BatchedLiquidMesh | None = None
+
+  def _alloc_buffers(self, nworld: int) -> _MesherBuffers:
+    """Allocates 2D `(nworld, ...)` scratch and Surface Nets output buffers on `self.device`."""
+    dev = self.device
+    c = self.config
+    return _MesherBuffers(
+      nworld=nworld,
+      field_a=wp.zeros((nworld, self.ncell), dtype=float, device=dev),
+      field_b=wp.zeros((nworld, self.ncell), dtype=float, device=dev),
+      cell_to_vert=wp.full((nworld, self.ncell), -1, dtype=int, device=dev),
+      vert_count=wp.zeros(nworld, dtype=int, device=dev),
+      tri_count=wp.zeros(nworld, dtype=int, device=dev),
+      vertices=wp.zeros((nworld, self.max_vertices), dtype=wp.vec3, device=dev),
+      normals=wp.zeros((nworld, self.max_vertices), dtype=wp.vec3, device=dev),
+      triangles=wp.zeros((nworld, self.max_triangles), dtype=wp.vec3i, device=dev),
+      smooth_sum=wp.zeros((nworld, self.max_vertices), dtype=wp.vec3, device=dev),
+      smooth_deg=wp.zeros((nworld, self.max_vertices), dtype=int, device=dev),
+      bin_head=wp.full((nworld, self._bx * self._by * self._bz), -1, dtype=int, device=dev),
+      particle_next=wp.full((nworld, c.max_particles), -1, dtype=int, device=dev),
+      smooth_pos=wp.zeros((nworld, c.max_particles), dtype=wp.vec3, device=dev),
+      aniso_g=wp.zeros((nworld, c.max_particles), dtype=wp.mat33, device=dev),
+    )
 
   @property
   def grid_shape(self) -> tuple[int, int, int]:
@@ -1097,12 +1125,13 @@ class LiquidMesher:
   @property
   def mesh(self) -> LiquidMesh:
     """View over the preallocated single-world mesh device buffers."""
+    b = self._single
     return LiquidMesh(
-      vertices=self._vertices,
-      normals=self._normals,
-      triangles=self._triangles,
-      vertex_count=self._vert_count,
-      triangle_count=self._tri_count,
+      vertices=b.vertices[0],
+      normals=b.normals[0],
+      triangles=b.triangles[0],
+      vertex_count=b.vert_count,
+      triangle_count=b.tri_count,
     )
 
   def _as_positions(self, positions: wp.array | np.ndarray) -> wp.array1d[wp.vec3]:
@@ -1116,19 +1145,185 @@ class LiquidMesher:
     pts = np.ascontiguousarray(np.asarray(arr, dtype=np.float32).reshape(-1, 3))
     return wp.array(pts, dtype=wp.vec3, device=self.device)
 
-  def _as_radii(self, radii: wp.array | np.ndarray | None, n_particles: int) -> tuple[wp.array1d[float], int]:
-    """Returns `(radii_array, use_per_radius)` on `self.device`."""
+  def _as_radii(self, radii: wp.array | np.ndarray | None, n_particles: int) -> tuple[wp.array2d[float], int]:
+    """Returns `(radii_2d, use_per_radius)` of shape `(1, N)` on `self.device`."""
     if radii is None:
       return self._dummy_radii, 0
     if isinstance(radii, wp.array):
       arr = radii if radii.device == self.device else radii.to(self.device)
       if arr.shape[0] < n_particles:
         raise ValueError(f"radii length {arr.shape[0]} < particle count {n_particles}")
-      return arr, 1
+      return cast(wp.array2d[float], arr.reshape((1, arr.shape[0]))), 1
     host = np.ascontiguousarray(np.asarray(radii, dtype=np.float32).reshape(-1))
     if host.shape[0] < n_particles:
       raise ValueError(f"radii length {host.shape[0]} < particle count {n_particles}")
-    return wp.array(host, dtype=float, device=self.device), 1
+    return wp.array(host[None], dtype=float, device=self.device), 1
+
+  def _run_worlds(
+    self,
+    bufs: _MesherBuffers,
+    pos_2d: wp.array2d[wp.vec3],
+    rad_2d: wp.array2d[float],
+    use_per_r: int,
+    count: int,
+  ) -> None:
+    """Runs the batched `(nworld, ...)` splat -> blur -> Surface Nets -> Taubin pipeline."""
+    c = self.config
+    dev = self.device
+    nworld = bufs.nworld
+
+    bufs.field_a.zero_()
+    bufs.vert_count.zero_()
+    bufs.tri_count.zero_()
+
+    if count > 0:
+      if c.anisotropy:
+        if count > bufs.particle_next.shape[1]:
+          raise ValueError(
+            f"particle count {count} exceeds LiquidMesherConfig.max_particles={bufs.particle_next.shape[1]}"
+          )
+        bufs.bin_head.fill_(-1)
+        wp.launch(
+          _bin_particles,
+          dim=(nworld, count),
+          inputs=[pos_2d, count, self.origin, self._inv_bin_size, self._bx, self._by, self._bz],
+          outputs=[bufs.bin_head, bufs.particle_next],
+          device=dev,
+        )
+        wp.launch(
+          _compute_anisotropy,
+          dim=(nworld, count),
+          inputs=[
+            pos_2d,
+            rad_2d,
+            use_per_r,
+            c.particle_radius,
+            c.support_scale,
+            count,
+            self.origin,
+            self._inv_bin_size,
+            self._bx,
+            self._by,
+            self._bz,
+            bufs.bin_head,
+            bufs.particle_next,
+            c.anisotropy_lambda,
+            c.anisotropy_kr,
+            c.anisotropy_ne,
+          ],
+          outputs=[bufs.smooth_pos, bufs.aniso_g],
+          device=dev,
+        )
+        wp.launch(
+          _splat_anisotropic,
+          dim=(nworld, count),
+          inputs=[
+            bufs.smooth_pos,
+            bufs.aniso_g,
+            rad_2d,
+            use_per_r,
+            c.particle_radius,
+            c.support_scale,
+            count,
+            self.origin,
+            c.voxel_size,
+            self.nx,
+            self.ny,
+            self.nz,
+          ],
+          outputs=[bufs.field_a],
+          device=dev,
+        )
+      else:
+        wp.launch(
+          _splat_isotropic,
+          dim=(nworld, count),
+          inputs=[
+            pos_2d,
+            rad_2d,
+            use_per_r,
+            c.particle_radius,
+            c.support_scale,
+            count,
+            self.origin,
+            c.voxel_size,
+            self.nx,
+            self.ny,
+            self.nz,
+          ],
+          outputs=[bufs.field_a],
+          device=dev,
+        )
+
+    active_field = bufs.field_a
+    scratch_field = bufs.field_b
+    for _ in range(c.smooth_passes):
+      for axis in range(3):
+        wp.launch(
+          _blur_axis,
+          dim=(nworld, self.nx, self.ny, self.nz),
+          inputs=[active_field, self.nx, self.ny, self.nz, axis],
+          outputs=[scratch_field],
+          device=dev,
+        )
+        active_field, scratch_field = scratch_field, active_field
+
+    wp.launch(
+      _extract_vertices,
+      dim=(nworld, self.nx - 1, self.ny - 1, self.nz - 1),
+      inputs=[active_field, self.nx, self.ny, self.nz, self.origin, c.voxel_size, c.iso_level, self.max_vertices],
+      outputs=[bufs.cell_to_vert, bufs.vert_count, bufs.vertices, bufs.normals],
+      device=dev,
+    )
+    wp.launch(
+      _extract_triangles,
+      dim=(nworld, self.nx - 1, self.ny - 1, self.nz - 1),
+      inputs=[active_field, bufs.cell_to_vert, bufs.vertices, self.ny, self.nz, c.iso_level, self.max_triangles],
+      outputs=[bufs.tri_count, bufs.triangles],
+      device=dev,
+    )
+    wp.launch(
+      _clamp_counts_only,
+      dim=nworld,
+      inputs=[self.max_vertices, self.max_triangles],
+      outputs=[bufs.vert_count, bufs.tri_count],
+      device=dev,
+    )
+    # 2-pass volume-preserving GPU Taubin smoothing (lambda=0.5, mu=-0.53) + 1 Newton
+    # iso-projection step + analytic `-grad(phi) / ||grad(phi)||` normal re-evaluation.
+    bufs.smooth_sum.zero_()
+    bufs.smooth_deg.zero_()
+    for _ in range(2):
+      for factor in (0.5, -0.53):
+        wp.launch(
+          _accum_laplacian,
+          dim=(nworld, self.max_triangles),
+          inputs=[bufs.vertices, bufs.triangles, bufs.tri_count],
+          outputs=[bufs.smooth_sum, bufs.smooth_deg],
+          device=dev,
+        )
+        wp.launch(
+          _apply_taubin_step,
+          dim=(nworld, self.max_vertices),
+          inputs=[bufs.vert_count, factor],
+          outputs=[bufs.vertices, bufs.smooth_sum, bufs.smooth_deg],
+          device=dev,
+        )
+    wp.launch(
+      _project_iso_and_normals,
+      dim=(nworld, self.max_vertices),
+      inputs=[active_field, self.nx, self.ny, self.nz, self.origin, c.voxel_size, c.iso_level, bufs.vert_count],
+      outputs=[bufs.vertices, bufs.normals],
+      device=dev,
+    )
+    if c.clear_tail:
+      wp.launch(
+        _clear_tail,
+        dim=(nworld, self.max_triangles),
+        inputs=[bufs.tri_count],
+        outputs=[bufs.triangles],
+        device=dev,
+      )
 
   def update(
     self,
@@ -1145,160 +1340,9 @@ class LiquidMesher:
     count = int(pos_arr.shape[0]) if n_particles is None else n_particles
     if count < 0 or count > pos_arr.shape[0]:
       raise ValueError(f"n_particles={count} outside [0, {pos_arr.shape[0]}]")
-    rad_arr, use_per_r = self._as_radii(radii, count)
-    c = self.config
-    dev = self.device
-
-    self._field_a.zero_()
-    self._vert_count.zero_()
-    self._tri_count.zero_()
-
-    if count > 0:
-      if c.anisotropy:
-        if count > self._particle_next.shape[0]:
-          raise ValueError(f"particle count {count} exceeds LiquidMesherConfig.max_particles={self._particle_next.shape[0]}")
-        self._bin_head.fill_(-1)
-        wp.launch(
-          _bin_particles,
-          dim=count,
-          inputs=[pos_arr, count, self.origin, self._inv_bin_size, self._bx, self._by, self._bz],
-          outputs=[self._bin_head, self._particle_next],
-          device=dev,
-        )
-        wp.launch(
-          _compute_anisotropy,
-          dim=count,
-          inputs=[
-            pos_arr,
-            rad_arr,
-            use_per_r,
-            c.particle_radius,
-            c.support_scale,
-            count,
-            self.origin,
-            self._inv_bin_size,
-            self._bx,
-            self._by,
-            self._bz,
-            self._bin_head,
-            self._particle_next,
-            c.anisotropy_lambda,
-            c.anisotropy_kr,
-            c.anisotropy_ne,
-          ],
-          outputs=[self._smooth_pos, self._aniso_g],
-          device=dev,
-        )
-        wp.launch(
-          _splat_anisotropic,
-          dim=count,
-          inputs=[
-            self._smooth_pos,
-            self._aniso_g,
-            rad_arr,
-            use_per_r,
-            c.particle_radius,
-            c.support_scale,
-            count,
-            self.origin,
-            c.voxel_size,
-            self.nx,
-            self.ny,
-            self.nz,
-          ],
-          outputs=[self._field_a],
-          device=dev,
-        )
-      else:
-        wp.launch(
-          _splat_isotropic,
-          dim=count,
-          inputs=[
-            pos_arr,
-            rad_arr,
-            use_per_r,
-            c.particle_radius,
-            c.support_scale,
-            count,
-            self.origin,
-            c.voxel_size,
-            self.nx,
-            self.ny,
-            self.nz,
-          ],
-          outputs=[self._field_a],
-          device=dev,
-        )
-
-    active_field = self._field_a
-    scratch_field = self._field_b
-    for _ in range(c.smooth_passes):
-      for axis in range(3):
-        wp.launch(
-          _blur_axis,
-          dim=(self.nx, self.ny, self.nz),
-          inputs=[active_field, self.nx, self.ny, self.nz, axis],
-          outputs=[scratch_field],
-          device=dev,
-        )
-        active_field, scratch_field = scratch_field, active_field
-
-    wp.launch(
-      _extract_vertices,
-      dim=(self.nx - 1, self.ny - 1, self.nz - 1),
-      inputs=[active_field, self.nx, self.ny, self.nz, self.origin, c.voxel_size, c.iso_level, self.max_vertices],
-      outputs=[self._cell_to_vert, self._vert_count, self._vertices, self._normals],
-      device=dev,
-    )
-    wp.launch(
-      _extract_triangles,
-      dim=(self.nx - 2, self.ny - 2, self.nz - 2),
-      inputs=[active_field, self._cell_to_vert, self._vertices, self.nx, self.ny, self.nz, c.iso_level, self.max_triangles],
-      outputs=[self._tri_count, self._triangles],
-      device=dev,
-    )
-    wp.launch(
-      _clamp_counts_only,
-      dim=1,
-      inputs=[self.max_vertices, self.max_triangles],
-      outputs=[self._vert_count, self._tri_count],
-      device=dev,
-    )
-    # 2-pass volume-preserving GPU Taubin smoothing (lambda=0.5, mu=-0.53) + 1 Newton
-    # iso-projection step + analytic `-grad(phi) / ||grad(phi)||` normal re-evaluation.
-    self._smooth_sum.zero_()
-    self._smooth_deg.zero_()
-    for _ in range(2):
-      for factor in (0.5, -0.53):
-        wp.launch(
-          _accum_laplacian,
-          dim=self.max_triangles,
-          inputs=[self._vertices, self._triangles, self._tri_count],
-          outputs=[self._smooth_sum, self._smooth_deg],
-          device=dev,
-        )
-        wp.launch(
-          _apply_taubin_step,
-          dim=self.max_vertices,
-          inputs=[self._vert_count, factor],
-          outputs=[self._vertices, self._smooth_sum, self._smooth_deg],
-          device=dev,
-        )
-    wp.launch(
-      _project_iso_and_normals,
-      dim=self.max_vertices,
-      inputs=[active_field, self.nx, self.ny, self.nz, self.origin, c.voxel_size, c.iso_level, self._vert_count],
-      outputs=[self._vertices, self._normals],
-      device=dev,
-    )
-    if c.clear_tail:
-      wp.launch(
-        _clear_tail,
-        dim=self.max_triangles,
-        inputs=[self._tri_count],
-        outputs=[self._triangles],
-        device=dev,
-      )
+    rad_2d, use_per_r = self._as_radii(radii, count)
+    pos_2d = cast(wp.array2d[wp.vec3], pos_arr.reshape((1, pos_arr.shape[0])))
+    self._run_worlds(self._single, pos_2d, rad_2d, use_per_r, count)
     return self.mesh
 
   def update_batched(
@@ -1306,10 +1350,11 @@ class LiquidMesher:
     positions: wp.array | np.ndarray,
     radii: wp.array | np.ndarray | None = None,
   ) -> BatchedLiquidMesh:
-    """Extracts watertight liquid meshes for batched `(B, N, 3)` worlds with zero D2H syncs."""
+    """Extracts watertight liquid meshes for batched `(B, N, 3)` worlds in one batched launch pass
+    with zero D2H syncs."""
     if isinstance(positions, wp.array):
       if positions.ndim == 2 and positions.dtype == wp.vec3:
-        pos_2d = positions if positions.device == self.device else positions.to(self.device)
+        pos_2d = cast(wp.array2d[wp.vec3], positions if positions.device == self.device else positions.to(self.device))
       else:
         host = np.ascontiguousarray(np.asarray(_host_copy(positions), dtype=np.float32))
         if host.ndim != 3 or host.shape[2] != 3:
@@ -1322,52 +1367,33 @@ class LiquidMesher:
       pos_2d = wp.array(host, dtype=wp.vec3, device=self.device)
 
     nworld = int(pos_2d.shape[0])
-    rad_2d: wp.array2d[float] | None = None
-    if radii is not None:
-      if isinstance(radii, wp.array) and radii.ndim == 2:
-        rad_2d = radii if radii.device == self.device else radii.to(self.device)
-      else:
-        r_host = np.ascontiguousarray(np.asarray(_host_copy(radii) if isinstance(radii, wp.array) else radii, dtype=np.float32))
-        rad_2d = wp.array(r_host, dtype=float, device=self.device)
+    count = int(pos_2d.shape[1])
+    if radii is None:
+      rad_2d, use_per_r = self._dummy_radii, 0
+    elif isinstance(radii, wp.array) and radii.ndim == 2:
+      rad_2d = cast(wp.array2d[float], radii if radii.device == self.device else radii.to(self.device))
+      if rad_2d.shape[0] != nworld or rad_2d.shape[1] < count:
+        raise ValueError(f"batched radii shape {rad_2d.shape} incompatible with ({nworld}, {count})")
+      use_per_r = 1
+    else:
+      r_host = np.ascontiguousarray(np.asarray(_host_copy(radii) if isinstance(radii, wp.array) else radii, dtype=np.float32))
+      if r_host.ndim != 2 or r_host.shape[0] != nworld or r_host.shape[1] < count:
+        raise ValueError(f"batched radii shape {r_host.shape} incompatible with ({nworld}, {count})")
+      rad_2d = wp.array(r_host, dtype=float, device=self.device)
+      use_per_r = 1
 
-    if self._batched is None or self._batched_nworld != nworld:
-      dev = self.device
-      self._batched_nworld = nworld
+    if self._batched_bufs is None or self._batched_bufs.nworld != nworld or self._batched is None:
+      bufs = self._alloc_buffers(nworld)
+      self._batched_bufs = bufs
       self._batched = BatchedLiquidMesh(
-        vertices=wp.zeros((nworld, self.max_vertices), dtype=wp.vec3, device=dev),
-        normals=wp.zeros((nworld, self.max_vertices), dtype=wp.vec3, device=dev),
-        triangles=wp.zeros((nworld, self.max_triangles), dtype=wp.vec3i, device=dev),
-        vertex_count=wp.zeros(nworld, dtype=int, device=dev),
-        triangle_count=wp.zeros(nworld, dtype=int, device=dev),
+        vertices=bufs.vertices,
+        normals=bufs.normals,
+        triangles=bufs.triangles,
+        vertex_count=bufs.vert_count,
+        triangle_count=bufs.tri_count,
       )
 
-    copy_dim = max(self.max_vertices, self.max_triangles)
-    for w in range(nworld):
-      row_pos = cast(wp.array1d[wp.vec3], pos_2d[w])
-      row_rad = None if rad_2d is None else cast(wp.array1d[float], rad_2d[w])
-      self.update(row_pos, row_rad)
-      wp.launch(
-        _copy_world_mesh,
-        dim=copy_dim,
-        inputs=[
-          self._vertices,
-          self._normals,
-          self._triangles,
-          self._vert_count,
-          self._tri_count,
-          w,
-          self.max_vertices,
-          self.max_triangles,
-        ],
-        outputs=[
-          self._batched.vertices,
-          self._batched.normals,
-          self._batched.triangles,
-          self._batched.vertex_count,
-          self._batched.triangle_count,
-        ],
-        device=self.device,
-      )
+    self._run_worlds(self._batched_bufs, pos_2d, rad_2d, use_per_r, count)
     return self._batched
 
   def write_flex_vertices(
@@ -1378,12 +1404,28 @@ class LiquidMesher:
     vertadr: int = 0,
     vertnum: int | None = None,
   ) -> None:
-    """Copies the latest extracted vertices into a Raywarp `flex.vert` slot without host sync."""
+    """Copies the latest single-world extracted vertices into a Raywarp `flex.vert` slot without
+    host sync.
+
+    Topology invariant: Raywarp `Deformables` hold a static triangle topology built once at
+    `to_deformable_part()` time, whereas Surface Nets can change vertex indexing whenever fluid
+    particles cross cell boundaries. Only use `write_flex_vertices` when the target deformable
+    topology matches the current extraction (or pair with a topology refresh when surface
+    connectivity changes).
+    """
     count = self.max_vertices if vertnum is None else vertnum
+    if worldid < 0 or worldid >= flex_vert.shape[0]:
+      raise ValueError(f"worldid={worldid} out of range [0, {flex_vert.shape[0]})")
+    if vertadr < 0 or count < 0 or vertadr + count > flex_vert.shape[1]:
+      raise ValueError(f"flex_vert slice [{vertadr}:{vertadr + count}] out of bounds for width {flex_vert.shape[1]}")
+    if count > self.max_vertices:
+      raise ValueError(f"vertnum={count} exceeds LiquidMesher.max_vertices={self.max_vertices}")
+    if count == 0:
+      return
     wp.launch(
       _copy_to_flex_vertices,
       dim=count,
-      inputs=[self._vertices, self._vert_count, worldid, vertadr],
+      inputs=[self._single.vertices, self._single.vert_count, worldid, vertadr],
       outputs=[flex_vert],
       device=self.device,
     )

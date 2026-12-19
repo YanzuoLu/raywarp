@@ -350,6 +350,9 @@ def make_flex_surface(f: Features):  # noqa: C901, PLR0915 (one static branch an
             surface.metallic = 0.0
             surface.reflectance = 0.0
             surface.clearcoat = 0.0
+            surface.fuzz_weight = 0.0
+            surface.subsurface_weight = 0.0
+            surface.wrap = 0.0
             surface.unlit = True
             surface.display_emission = True
           elif (model & wp.static(int(ShadingFlag.DISPLAY_EMISSION))) != 0:

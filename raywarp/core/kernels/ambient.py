@@ -632,27 +632,15 @@ def make_hit_ambient(f: Features):
       if gate(lobes.bits, wp.static(toggles.SCENE_HORIZON_FADE)):
         specular = specular * horizon_fade(view, normal, surface.outward)
     radiance = base_ambient(lobes, nov, irradiance, specular)
-    if lobes.subsurface_weight > 0.0:
-      if lobes.thin_walled:
-        # Back-side IBL / GI query for thin-walled foliage in secondary reflections.
-        _bfill, back_irr, _bprobes, _bsky = diffuse_ambient(env, worldid, point, -surface.ambient_normal, -surface.outward, ao)
-        base_diff = wp.where(wp.length_sq(lobes.thin_walled_diffuse) > 0.0, lobes.thin_walled_diffuse, lobes.diffuse_color)
-        trans_tint = wp.cw_mul(base_diff, lobes.subsurface_color) * wp.clamp(lobes.subsurface_weight, 0.0, 1.0)
-        radiance = radiance + wp.cw_mul(back_irr, trans_tint)
-      else:
-        # Energy-conserving diffuse IBL blend for volumetric SSS in secondary reflections
-        # (screen-space SSS cannot diffuse secondary hits; blends diffuse toward subsurface tint
-        # without adding energy on top).
-        w_sss = wp.clamp(lobes.subsurface_weight, 0.0, 1.0)
-        sub_col = wp.vec3(
-          wp.clamp(lobes.subsurface_color[0], 0.0, 1.0),
-          wp.clamp(lobes.subsurface_color[1], 0.0, 1.0),
-          wp.clamp(lobes.subsurface_color[2], 0.0, 1.0),
-        )
-        radiance = wp.max(
-          radiance + wp.cw_mul(irradiance, wp.cw_mul(lobes.diffuse_color, sub_col - wp.vec3(1.0))) * w_sss,
-          wp.vec3(0.0),
-        )
+    if lobes.thin_walled and lobes.subsurface_weight > 0.0:
+      # Back-side IBL / GI query for thin-walled foliage in secondary reflections
+      # (volumetric SSS already folds `subsurface_color` into `diffuse_color` during derive).
+      _bfill, back_irr, _bprobes, _bsky = diffuse_ambient(env, worldid, point, -surface.ambient_normal, -surface.outward, ao)
+      trans_coupling = wp.where(
+        wp.length_sq(lobes.thin_walled_diffuse) > 0.0, lobes.thin_walled_diffuse, wp.vec3(1.0 - lobes.metallic)
+      )
+      trans_tint = wp.cw_mul(trans_coupling, lobes.subsurface_color) * wp.clamp(lobes.subsurface_weight, 0.0, 1.0)
+      radiance = radiance + wp.cw_mul(back_irr, trans_tint)
     if wp.static(layered):
       if gate(lobes.bits, wp.static(toggles.CLASS_COAT | toggles.CLASS_LAYERS)):
         radiance = layered_ambient(env, worldid, lobes, surface, point, normal, view, nov, fill, probes, spread, radiance)

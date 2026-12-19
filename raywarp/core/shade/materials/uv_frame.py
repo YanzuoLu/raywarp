@@ -522,8 +522,6 @@ def make_apply_maps(f: Features, *, has_mesh: bool, has_primitive: bool):
   taps = make_taps(f)
   mapped = make_mapped(f)
 
-  base_color_map = f.base_color_map
-
   @wp.func
   @device_generic
   def apply_maps[G: GeometryFields, M: MaterialTables](
@@ -559,13 +557,12 @@ def make_apply_maps(f: Features, *, has_mesh: bool, has_primitive: bool):
       # No map: surface, normal and emission as they are (every role's code reads a bound id).
       # If a constant RGB texture was folded into `base_color` (`tex_affine[RGB][1][3] != 0`)
       # and per-world `tex_variation` rotates hue, apply Oklab hue rotation without a texture fetch.
-      if wp.static(base_color_map):
-        if mats.material_tex_variation.shape[0] > 0:
-          hue = batched(mats.material_tex_variation, worldid, mat_id)[3]
-          if hue != 0.0:
-            affine_world = table_row(worldid, mats.material_tex_affine.shape[0])
-            if mats.material_tex_affine[affine_world, mat_id, wp.static(_ROLE_RGB)][1][3] != 0.0:
-              surface.base_color = maps.rotate_hue(surface.base_color, hue)
+      if mats.material_tex_variation.shape[0] > 0:
+        hue = batched(mats.material_tex_variation, worldid, mat_id)[3]
+        if hue != 0.0:
+          affine_world = table_row(worldid, mats.material_tex_affine.shape[0])
+          if mats.material_tex_affine[affine_world, mat_id, wp.static(_ROLE_RGB)][1][3] != 0.0:
+            surface.base_color = maps.rotate_hue(surface.base_color, hue)
       return surface, shading, emission
     repeat = batched(mats.material_tex_repeat, worldid, mat_id)
     uniform = batched(mats.material_tex_uniform, worldid, mat_id)

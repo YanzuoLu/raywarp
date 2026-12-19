@@ -181,7 +181,8 @@ def derive(mats: Materials, extras: MaterialExtras, report: LoadReport, *, volum
   base[:, 3] = [a.opacity for a in alpha]
   emission, tint = _emission(mats)
   ior_scale = _ior_scale(mats, coupled)
-  subsurface_weight = material_values(mats, extras, "subsurface_weight").astype(np.float32)
+  thin = np.asarray(mats.geometry_thin_walled, np.bool_)
+  subsurface_weight = np.where(thin, 0.0, material_values(mats, extras, "subsurface_weight")).astype(np.float32)
   _report(mats, extras, report, coupled=coupled)
   return DerivedMaterials(
     base=base,
@@ -215,8 +216,11 @@ def _layers(mats: Materials, extras: MaterialExtras) -> Layers:
   (not COAT_GLTF), whatever its authored weight: a per-world coat weight on a material authored
   without a coat is OpenPBR's coat, as a fresh upload of that coat is."""
   fuzz_weight = material_values(mats, extras, "fuzz_weight")
+  coat_color_raw = material_values(mats, extras, "coat_color")
   openpbr = ~_has_flag(mats, MaterialFlags.COAT_GLTF)
-  flags = np.where(openpbr, int(LayerFlag.COAT_OPENPBR), 0).astype(np.int64)
+  tinted_coat = np.any(np.abs(coat_color_raw - 1.0) > 1.0e-4, axis=1)
+  coat_absorb = openpbr | tinted_coat
+  flags = np.where(coat_absorb, int(LayerFlag.COAT_OPENPBR), 0).astype(np.int64)
   flags |= np.where(_has_flag(mats, MaterialFlags.COAT_BASE_NORMAL), int(LayerFlag.COAT_BASE_NORMAL), 0)
   white = np.ones((len(mats), 3))
   cloth = fuzz_weight > 0.0
@@ -227,7 +231,7 @@ def _layers(mats: Materials, extras: MaterialExtras) -> Layers:
     ).astype(np.float32),
     fuzz=np.column_stack((fuzz_weight, material_values(mats, extras, "fuzz_roughness"))).astype(np.float32),
     fuzz_color=material_values(mats, extras, "fuzz_color").astype(np.float32),
-    coat_color=np.where(openpbr[:, None], material_values(mats, extras, "coat_color"), white).astype(np.float32),
+    coat_color=np.where(coat_absorb[:, None], coat_color_raw, white).astype(np.float32),
     coat_ior=np.where(openpbr, np.asarray(mats.coat_ior, np.float64), GLTF_COAT_IOR).astype(np.float32),
     coat_darkening=np.where(openpbr, material_values(mats, extras, "coat_darkening"), 0.0).astype(np.float32),
     wrap=np.where(cloth, np.asarray(mats.ext_wrap, np.float64), 0.0).astype(np.float32),
@@ -266,8 +270,11 @@ def _base_rgb(mats: Materials, extras: MaterialExtras, volume: Column[np.bool_])
 
 
 def _subsurface(mats: Materials, extras: MaterialExtras) -> tuple[Rows[np.float64, 3], Column[np.float64]]:
-  """((m, 3) `subsurface_color`, (m,) `subsurface_weight`)."""
-  return material_values(mats, extras, "subsurface_color"), material_values(mats, extras, "subsurface_weight")
+  """((m, 3) `subsurface_color`, (m,) volumetric `subsurface_weight` — zero for thin-walled mats,
+  whose front reflection keeps `base_color` and back transmission uses `subsurface_color`)."""
+  thin = np.asarray(mats.geometry_thin_walled, np.bool_)
+  w = np.where(thin, 0.0, material_values(mats, extras, "subsurface_weight"))
+  return material_values(mats, extras, "subsurface_color"), w
 
 
 def _tint(mats: Materials, volume: Column[np.bool_]) -> Rows[np.float64, 3]:
@@ -310,7 +317,8 @@ def base_color_affine(
   `volume` material's is white (its color is in its static extinction, `pipeline/upload/optics.py`):
   a live transmission color does not reach it.
   """
-  subsurface = material_values(mats, extras, "subsurface_weight")
+  thin = np.asarray(mats.geometry_thin_walled, np.bool_)
+  subsurface = np.where(thin, 0.0, material_values(mats, extras, "subsurface_weight"))
   transmission = np.asarray(mats.transmission_weight, np.float64)
   weight = np.asarray(mats.base_weight, np.float64)
   tinted = _has_flag(mats, MaterialFlags.TRANSMISSION_TINT)

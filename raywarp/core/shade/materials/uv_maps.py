@@ -289,7 +289,9 @@ def make_layer_normals(specular_aa: bool, *, detail: bool, coat: bool, fetch: ma
           if aa:
             surface = _apply_toksvig(surface, _decoded(raw))
         d_nts = _transform_detail_normal(xf, wp.vec3(texel[0], texel[1], texel[2]) * 2.0 - wp.vec3(1.0))
-        nts = reoriented_normal(wp.normalize(nts), wp.normalize(d_nts))
+        n_base = wp.normalize(nts) if wp.length_sq(nts) > 1.0e-12 else wp.vec3(0.0, 0.0, 1.0)
+        n_detail = wp.normalize(d_nts) if wp.length_sq(d_nts) > 1.0e-12 else wp.vec3(0.0, 0.0, 1.0)
+        nts = reoriented_normal(n_base, n_detail)
         mapped = True
     if mapped:
       shading = _mapped_normal(nts, tangent, bitangent, shading, local_normal, side)

@@ -161,13 +161,15 @@ def domain(lookups: Lookups, frame: StageFrame, limit: int | None) -> Domain:
   cap = min(limit or PROCEDURAL_SIZE, PROCEDURAL_SIZE)
   maps, side = lookups.maps or frozenset(), max(lookups.sizes, default=0)
   tiled = None if lookups.uv_read or lookups.maps is None else _tiling(maps)
-  read = rows_of(tiled[0], frame) if tiled is not None else None
-  if tiled is not None and read is not None:
-    return Domain(_window(tiled[0]), read[0], read[1], min(side * tiled[1] or PROCEDURAL_SIZE, cap), exact=True)
+  tiled_uv = None if tiled is None else _positive_uv(tiled[0])
+  read = rows_of(tiled_uv, frame) if tiled_uv is not None else None
+  if tiled is not None and tiled_uv is not None and read is not None:
+    return Domain(_window(tiled_uv), read[0], read[1], min(side * tiled[1] or PROCEDURAL_SIZE, cap), exact=True)
   cover = None if lookups.maps is None else _world_cover(maps, cap)
-  read = rows_of(cover[0], frame) if cover is not None else None
-  if cover is not None and read is not None:
-    return Domain(_window(cover[0]), read[0], read[1], min(side * cover[1] or PROCEDURAL_SIZE, cap), exact=False)
+  cover_uv = None if cover is None else _positive_uv(cover[0])
+  read = rows_of(cover_uv, frame) if cover_uv is not None else None
+  if cover is not None and cover_uv is not None and read is not None:
+    return Domain(_window(cover_uv), read[0], read[1], min(side * cover[1] or PROCEDURAL_SIZE, cap), exact=False)
   tiling = max((abs(x) for uv in maps for x in (uv.rows[0], uv.rows[4])), default=1.0)
   size = min(max(PROCEDURAL_SIZE, side * math.ceil(max(tiling, 1.0))), cap)
   identity = all(uv.uv_set >= 0 and uv.rows == (1.0, 0.0, 0.0, 0.0, 1.0, 0.0) for uv in maps)
@@ -177,10 +179,24 @@ def domain(lookups: Lookups, frame: StageFrame, limit: int | None) -> Domain:
   return Domain((0.0, 1.0, 0.0, 1.0), uv_set, _IDENTITY_ROWS, size, exact, position=position)
 
 
+def _positive_uv(uv: UvMap) -> UvMap:
+  """Canonicalizes axis-aligned `uv` to positive `(a, e)` so baked SDK windows keep `min < max`
+  without double-flipping V-flipped or U-flipped coordinates."""
+  a, b, c, d, e, f = uv.rows
+  if a < 0.0:
+    a, c = -a, 1.0 - c
+  if e < 0.0:
+    e, f = -e, 1.0 - f
+  return UvMap(uv.uv_set, (a, b, c, d, e, f))
+
+
 def _window(uv: UvMap) -> tuple[float, float, float, float]:
-  """The SDK texture-space window that axis-aligned map `uv` sends to [0, 1]^2."""
+  """The SDK texture-space window `(min_u, max_u, min_v, max_v)` that axis-aligned map `uv` sends
+  to `[0, 1]^2`, always ordered with `min_u <= max_u` and `min_v <= max_v`."""
   a, _, c, _, e, f = uv.rows
-  return (-c / a, (1.0 - c) / a, -f / e, (1.0 - f) / e)
+  u0, u1 = -c / a, (1.0 - c) / a
+  v0, v1 = -f / e, (1.0 - f) / e
+  return (min(u0, u1), max(u0, u1), min(v0, v1), max(v0, v1))
 
 
 def _world_cover(maps: frozenset[UvMap], cap: int) -> tuple[UvMap, int] | None:
@@ -377,7 +393,14 @@ def _finish(job: _Job, data: Stored) -> Baked:
   """The bake of a job's texels: a constant (one float64 texel), else texels (an emission's
   divided by their peak)."""
   if data.dtype == np.float64:
-    return Baked(domain=job.domain, key=job.key, const=tuple(float(x) for x in data.reshape(-1)), gamuts=job.gamuts)
+    vals = tuple(float(x) for x in data.reshape(-1))
+    if job.kind == "emission":
+      peak = max(vals, default=0.0)
+      if peak > 0.0:
+        vals = tuple(x / peak for x in vals)
+        return Baked(domain=job.domain, key=job.key, const=vals, peak=peak, gamuts=job.gamuts)
+      return Baked(domain=job.domain, key=job.key, const=vals, peak=0.0, gamuts=job.gamuts)
+    return Baked(domain=job.domain, key=job.key, const=vals, gamuts=job.gamuts)
   binary = job.kind == "scalar" and data.dtype == np.uint8 and not bool(((data > 0) & (data < 255)).any())
   peak = float(data.max()) if job.kind == "emission" else 1.0
   if peak > 0.0 and peak != 1.0:

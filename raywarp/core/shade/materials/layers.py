@@ -195,6 +195,10 @@ def make_layer_frame(f: Features, *, has_mesh: bool, has_primitive: bool):
           world = world - normal * wp.dot(normal, world)
         if wp.length_sq(world) <= 1.0e-12:
           surface.anisotropy = 0.0
+          if surface.spec_aa_var > 0.0:
+            r2 = surface.perceptual_roughness * surface.perceptual_roughness
+            surface.perceptual_roughness = wp.sqrt(wp.sqrt(wp.min(r2 * r2 + surface.spec_aa_var, 1.0)))
+            surface.spec_aa_var = 0.0
           return surface
         t = _rotate_about(wp.normalize(world), normal, rotation)
         surface.tangent = t

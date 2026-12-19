@@ -272,6 +272,9 @@ def test_volumetric_sss_hit_ambient_and_gi_lobe_ambient_energy_conservation() ->
     lobes.subsurface_weight = 1.0
     lobes.subsurface_color = wp.vec3(1.0, 1.0, 1.0)
     r_white, _s0, _p0 = hit_amb(env_in, 0, lobes, surf, wp.vec3(0.0), n, n, 1.0, 0.0)
+    # Volumetric SSS already folds `subsurface_color` into `diffuse_color` in `derive`;
+    # `hit_ambient` must NOT multiply by `subsurface_color` a second time (no squaring).
+    lobes.diffuse_color = wp.vec3(0.8, 0.2, 0.1)
     lobes.subsurface_color = wp.vec3(0.8, 0.2, 0.1)
     r_tinted, _s1, _p1 = hit_amb(env_in, 0, lobes, surf, wp.vec3(0.0), n, n, 1.0, 0.0)
     out_sss[0] = r_white

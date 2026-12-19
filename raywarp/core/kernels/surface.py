@@ -187,8 +187,10 @@ def make_deferred_indirect(f: Features, *, traced: bool):  # noqa: C901, PLR0915
       _bfill, back_irr, _bprobes, _bsky = diffuse_ambient(
         env, worldid, point, -surface.ambient_normal, -surface.outward, ao_micro
       )
-      base_diff = wp.where(wp.length_sq(lobes.thin_walled_diffuse) > 0.0, lobes.thin_walled_diffuse, lobes.diffuse_color)
-      trans_tint = wp.cw_mul(base_diff, lobes.subsurface_color) * wp.clamp(lobes.subsurface_weight, 0.0, 1.0)
+      trans_coupling = wp.where(
+        wp.length_sq(lobes.thin_walled_diffuse) > 0.0, lobes.thin_walled_diffuse, wp.vec3(1.0 - lobes.metallic)
+      )
+      trans_tint = wp.cw_mul(trans_coupling, lobes.subsurface_color) * wp.clamp(lobes.subsurface_weight, 0.0, 1.0)
       base = base + wp.cw_mul(back_irr, trans_tint)
     base_spec_gain = wp.cw_mul(lobes.spec_albedo, lobes.energy_comp) * (base_shown * h_base)
 

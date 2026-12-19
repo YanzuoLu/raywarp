@@ -20,7 +20,7 @@ from raywarp.core.kernels.abi.tables import instance_rgba, material_value
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.environment import ibl
 from raywarp.core.shade.materials import brdf
-from raywarp.core.shade.materials.material import COAT_F0, Surface
+from raywarp.core.shade.materials.material import COAT_F0, Lobes, Surface, coat_transmittance
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -189,8 +189,9 @@ def _push_medium(
   sigma: wp.vec3,
   prio: int,
 ) -> MediumStack:
-  """Inserts `(inst, ior, sigma, prio)` while keeping slot 0 as the active medium (strictly higher
-  priority displaces slot 0 into slot 1; equal or lower priority enters slot 1)."""
+  """Inserts `(inst, ior, sigma, prio)` while keeping slot 0 as the active medium (higher or equal
+  priority displaces slot 0 into slot 1 so equal-priority nested dielectrics stay visible; strictly
+  lower priority enters slot 1 as an overridden medium)."""
   out = stack
   if out.inst0 == inst:
     out.ior0 = ior
@@ -198,7 +199,7 @@ def _push_medium(
     out.prio0 = prio
     return out
   if out.inst1 == inst:
-    if prio > out.prio0:
+    if prio >= out.prio0:
       out.inst1 = out.inst0
       out.ior1 = out.ior0
       out.sigma1 = out.sigma0
@@ -218,7 +219,7 @@ def _push_medium(
     out.sigma0 = sigma
     out.prio0 = prio
     return out
-  if prio > out.prio0:
+  if prio >= out.prio0:
     out.inst1 = out.inst0
     out.ior1 = out.ior0
     out.sigma1 = out.sigma0
@@ -317,7 +318,7 @@ def nested_dielectric_step_tir(
   n_in, _s_in, p_in, active_inst = active_medium(stack)
   if entering:
     pushed = _push_medium(stack, instance_id, ior_hit, sigma_hit, prio_hit)
-    if active_inst >= 0 and prio_hit <= p_in:
+    if active_inst >= 0 and (prio_hit < p_in or active_inst == instance_id):
       return pushed, direction, spread, False, False
     eta = n_in / ior_hit
     cosi = -wp.dot(normal, direction)
@@ -408,8 +409,68 @@ def _folded[G: GeometryFields](
   return alpha
 
 
+@wp.func(inline=True)
+def _relative_reflectance(refl: float, n_in: float) -> float:
+  """Converts air reflectance `refl` (F0 = 0.16 * refl^2) to relative interface reflectance against
+  incident medium `n_in` (fixes submerged dielectric over-Fresnel)."""
+  if n_in == 1.0:
+    return refl
+  sqrt_f0 = wp.min(0.4 * refl, 0.9999)
+  n_surf = (1.0 + sqrt_f0) / wp.max(1.0 - sqrt_f0, 1.0e-4)
+  r_rel = wp.abs(n_surf - n_in) / wp.max(n_surf + n_in, 1.0e-4)
+  return r_rel * 2.5
+
+
+@wp.func(inline=True)
+def _coat_coverage(
+  env: EnvironmentArrays,
+  surface: Surface,
+  nov: float,
+  cnov: float,
+  coat_f0: float,
+  e: wp.vec3,
+  trans_color: wp.vec3,
+  layered_openpbr: bool,
+) -> tuple[wp.vec3, wp.vec3]:
+  """Applies clearcoat reflection and OpenPBR `coat_color` transmittance to `(e, trans_color)`."""
+  if layered_openpbr:
+    coat_t = coat_transmittance(surface.coat_color, surface.coat_ior, nov, cnov)
+    trans_color = wp.cw_mul(trans_color, wp.vec3(1.0 - surface.clearcoat) + coat_t * surface.clearcoat)
+  if surface.clearcoat_roughness <= 0.05:
+    om_c = 1.0 - wp.clamp(cnov, 0.0, 1.0)
+    om_c5 = om_c * om_c * om_c * om_c * om_c
+    coat_e = surface.clearcoat * (coat_f0 + (1.0 - coat_f0) * om_c5)
+  else:
+    pr_c, _alpha_c = brdf.roughness_to_alpha(surface.clearcoat_roughness)
+    dfg_c = ibl.sample_dfg(env.dfg_lut, cnov, pr_c)
+    coat_e = surface.clearcoat * (dfg_c[0] * (1.0 - coat_f0) + dfg_c[1] * coat_f0)
+  return e * (1.0 - coat_e) + wp.vec3(coat_e), trans_color
+
+
+@wp.func(inline=True)
+def _base_fresnel_coverage(
+  env: EnvironmentArrays,
+  surface: Surface,
+  nov: float,
+  f0: wp.vec3,
+  f90: wp.vec3,
+  f0_unw: wp.vec3,
+  f90_unw: wp.vec3,
+) -> wp.vec3:
+  """Directional specular albedo for transmissive coverage (analytic Schlick for smooth glass)."""
+  if surface.perceptual_roughness <= 0.05 and surface.metallic == 0.0:
+    om = 1.0 - wp.clamp(nov, 0.0, 1.0)
+    om5 = om * om * om * om * om
+    return f0 + (f90 - f0) * om5
+  pr, _alpha = brdf.roughness_to_alpha(surface.perceptual_roughness)
+  dfg_ms = ibl.sample_dfg_ms(env.dfg_lut, nov, pr)
+  dfg = wp.vec2(dfg_ms[0], dfg_ms[1])
+  comp = brdf.energy_compensation_openpbr(f0_unw, f90_unw, dfg_ms, brdf.specular_albedo_rgb(f0_unw, f90_unw, dfg))
+  return wp.cw_mul(brdf.specular_albedo_rgb(f0, f90, dfg), comp)
+
+
 @specialize
-def make_coverage(f: Features, *, fold: bool):
+def make_coverage(f: Features, *, fold: bool):  # noqa: C901
   """coverage(geo, env, surface, normal, direction, hit) -> the `Coverage` of the layer `surface`
   at `hit` seen along `direction` (shading normal `normal`): Features.transmissive's
   transmission terms; `fold`: closed panes folded (`_folded`: camera rays, their back faces
@@ -435,8 +496,11 @@ def make_coverage(f: Features, *, fold: bool):
     normal: wp.vec3,
     direction: wp.vec3,
     hit: rays.Hit,
+    n_in: float = 1.0,
   ) -> Coverage:
-    """The layer's coverage terms (`Coverage`)."""
+    """The layer's coverage terms (`Coverage`), accounting for submerged relative Fresnel when
+    `n_in != 1.0`, `specular_color` F0 tint, OpenPBR `coat_color` transmittance, and fast analytic
+    Schlick Fresnel for smooth interfaces (skipping redundant `ibl.sample_dfg*` fetches)."""
     c = Coverage()
     alpha = surface.alpha
     if wp.static(fold_panes):
@@ -449,41 +513,89 @@ def make_coverage(f: Features, *, fold: bool):
     if wp.static(transmissive):
       if surface.specular_only:
         nov = wp.max(wp.dot(normal, -direction), 1.0e-4)
-        pr, _alpha = brdf.roughness_to_alpha(surface.perceptual_roughness)
-        dfg_ms = ibl.sample_dfg_ms(env.dfg_lut, nov, pr)
-        dfg = wp.vec2(dfg_ms[0], dfg_ms[1])
-        f0 = brdf.surface_f0(surface.base_color, surface.metallic, surface.reflectance)
+        refl = _relative_reflectance(surface.reflectance, n_in)
+        sc = surface.specular_color
+        has_tint = surface.has_specular_color and (sc[0] != 1.0 or sc[1] != 1.0 or sc[2] != 1.0)
+        f0 = (
+          brdf.surface_f0_tinted(surface.base_color, surface.metallic, refl, sc)
+          if has_tint
+          else brdf.surface_f0(surface.base_color, surface.metallic, refl)
+        )
         f90 = wp.vec3(1.0)
         if wp.static(specular_curve):
           if gate(surface.bits, wp.static(toggles.SCENE_SPECULAR_CURVE)):
             f90 = surface.f90
-        comp = brdf.energy_compensation_openpbr(f0, f90, dfg_ms, brdf.specular_albedo_rgb(f0, f90, dfg))
+        f0_unw, f90_unw = f0, f90
         if wp.static(specular_weight):
           weighted = gate(surface.bits, wp.static(toggles.CLASS_MATERIALS)) and field(
             surface.bits2, wp.static(toggles.MAT_SPECULAR_WEIGHT)
           )
           if weighted and not surface.preserve_specular_coefficients:
-            f0, f90 = brdf.weighted_fresnel(surface.base_color, surface.metallic, surface.reflectance, surface.specular_weight)
-        e = wp.cw_mul(brdf.specular_albedo_rgb(f0, f90, dfg), comp)
+            f0, f90 = brdf.weighted_fresnel(surface.base_color, surface.metallic, refl, surface.specular_weight)
+            if has_tint:
+              d_scalar = wp.static(brdf.DIELECTRIC_F0_SCALE) * refl * refl
+              f0_d_t = wp.vec3(
+                wp.clamp(d_scalar * sc[0], 0.0, 1.0),
+                wp.clamp(d_scalar * sc[1], 0.0, 1.0),
+                wp.clamp(d_scalar * sc[2], 0.0, 1.0),
+              )
+              f0 = surface.base_color * (surface.metallic * surface.specular_weight) + f0_d_t * (1.0 - surface.metallic)
+        e = _base_fresnel_coverage(env, surface, nov, f0, f90, f0_unw, f90_unw)
+        b = surface.base_color
+        trans_color = wp.vec3(wp.clamp(b[0], 0.0, 1.0), wp.clamp(b[1], 0.0, 1.0), wp.clamp(b[2], 0.0, 1.0))
         if wp.static(clearcoat):
           if gate(surface.bits, wp.static(toggles.CLASS_COAT)) and surface.clearcoat > 0.0:
-            pr_c, _alpha_c = brdf.roughness_to_alpha(surface.clearcoat_roughness)
             cnov = nov
             coat_f0 = wp.static(COAT_F0)
+            layered_openpbr = False
             if wp.static(layered_coat):
               if gate(surface.bits, wp.static(toggles.CLASS_LAYERS)):
                 cnov = surface.coat_nov
                 if surface.coat_openpbr:
                   coat_f0 = brdf.dielectric_f0(surface.coat_ior)
-            dfg_c = ibl.sample_dfg(env.dfg_lut, cnov, pr_c)
-            coat_e = surface.clearcoat * (dfg_c[0] * (1.0 - coat_f0) + dfg_c[1] * coat_f0)
-            e = e * (1.0 - coat_e) + wp.vec3(coat_e)
+                  layered_openpbr = True
+            e, trans_color = _coat_coverage(env, surface, nov, cnov, coat_f0, e, trans_color, layered_openpbr)
         c.reflected = wp.clamp((e[0] + e[1] + e[2]) * wp.static(1.0 / 3.0), 0.0, 1.0)
-        b = surface.base_color
-        c.color = wp.vec3(wp.clamp(b[0], 0.0, 1.0), wp.clamp(b[1], 0.0, 1.0), wp.clamp(b[2], 0.0, 1.0))
+        c.color = trans_color
     return c
 
   return coverage
+
+
+@wp.func(inline=True)
+@device_generic
+def coverage_from_lobes[G: GeometryFields](
+  # Model:
+  geo: G,
+  # In:
+  surface: Surface,
+  lobes: Lobes,
+  hit: rays.Hit,
+  nov: float,
+  fold: bool,
+) -> Coverage:
+  """Zero-LUT-fetch `Coverage` reusing `lobes.spec_albedo`, `lobes.energy_comp`, and
+  `lobes.coat_albedo` already computed by `shading_lobes`."""
+  c = Coverage()
+  alpha = surface.alpha
+  if fold:
+    alpha = _folded(geo, hit.instance_id, alpha, surface.specular_only)
+  c.opacity = wp.clamp(alpha, 0.0, 1.0)
+  c.specular_only = surface.specular_only
+  c.roughness = surface.perceptual_roughness
+  c.base_color = surface.base_color
+  if surface.specular_only:
+    e = wp.cw_mul(lobes.spec_albedo, lobes.energy_comp)
+    b = surface.base_color
+    trans_color = wp.vec3(wp.clamp(b[0], 0.0, 1.0), wp.clamp(b[1], 0.0, 1.0), wp.clamp(b[2], 0.0, 1.0))
+    if lobes.coat > 0.0:
+      if lobes.coat_openpbr:
+        coat_t = coat_transmittance(lobes.coat_color, lobes.coat_ior, nov, lobes.coat_nov)
+        trans_color = wp.cw_mul(trans_color, wp.vec3(1.0 - lobes.coat) + coat_t * lobes.coat)
+      e = e * (1.0 - lobes.coat_albedo) + wp.vec3(lobes.coat_albedo)
+    c.reflected = wp.clamp((e[0] + e[1] + e[2]) * wp.static(1.0 / 3.0), 0.0, 1.0)
+    c.color = trans_color
+  return c
 
 
 @wp.func(inline=True)
@@ -512,7 +624,9 @@ def exit_solid_coverage[G: GeometryFields](
   rgba, mat_id = instance_rgba(
     geo.color_rule, geo.instance_material, geo.instance_color, geo.material_base_color, worldid, gi
   )
-  c.opacity = wp.clamp(rgba[3], 0.0, 1.0)
+  # Exit faces of a solid dielectric do not re-apply surface opacity `(1 - opacity)` (already paid
+  # upon entry): only internal Fresnel reflectance `c.reflected` attenuates the exiting ray.
+  c.opacity = 0.0
   c.specular_only = True
   c.roughness = material_value(material_specular_roughness, worldid, mat_id, wp.static(_NO_ROUGHNESS))
   col = wp.vec3(wp.clamp(rgba[0], 0.0, 1.0), wp.clamp(rgba[1], 0.0, 1.0), wp.clamp(rgba[2], 0.0, 1.0))

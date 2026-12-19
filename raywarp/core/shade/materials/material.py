@@ -163,12 +163,6 @@ class SurfaceExt:
     subsurface_weight: subsurface / thin-walled translucency weight in `[0, 1]` (0: off).
     subsurface_color: scatter / translucency tint RGB.
     subsurface_radius: Burley SSS mean free path per channel [m].
-    role_uv_bits: packed 2-bit UV set selector per `TexRole` (16 roles x 2 bits = 32 bits,
-      selecting UV set 0..3 independently per texture map).
-    triplanar_mode: 0 off, 1 smooth 3-tap Whiteout triplanar, 2 stochastic 1-tap triplanar.
-    triplanar_scale: world-space triplanar projection scale [1/m].
-    triplanar_sharpness: blend exponent for smooth 3-tap triplanar (e.g. 4.0).
-    hex_tiling: 0 off, > 0 enables Hex-Tiling anti-tiling blend sharpness / contrast.
     dirt_amount: procedural cavity/AO & upward-slope dirt blend in `[0, 1]`.
     dirt_color: procedural dirt linear albedo.
     edge_wear: procedural curvature-driven edge wear blend in `[0, 1]`.
@@ -183,11 +177,6 @@ class SurfaceExt:
   subsurface_weight: wp.float32
   subsurface_color: wp.vec3
   subsurface_radius: wp.vec3
-  role_uv_bits: wp.uint32
-  triplanar_mode: wp.int32
-  triplanar_scale: wp.float32
-  triplanar_sharpness: wp.float32
-  hex_tiling: wp.float32
   dirt_amount: wp.float32
   dirt_color: wp.vec3
   edge_wear: wp.float32
@@ -204,11 +193,6 @@ def default_surface_ext() -> SurfaceExt:
   ext.subsurface_weight = 0.0
   ext.subsurface_color = wp.vec3(0.8, 0.8, 0.8)
   ext.subsurface_radius = wp.vec3(0.0, 0.0, 0.0)
-  ext.role_uv_bits = wp.uint32(0)
-  ext.triplanar_mode = 0
-  ext.triplanar_scale = 1.0
-  ext.triplanar_sharpness = 4.0
-  ext.hex_tiling = 0.0
   ext.dirt_amount = 0.0
   ext.dirt_color = wp.vec3(0.12, 0.09, 0.06)
   ext.edge_wear = 0.0
@@ -934,9 +918,10 @@ def make_shading_lobes(  # noqa: C901, PLR0915 (one static branch and class gate
       layered_on = gate(surface.bits, wp.static(toggles.CLASS_LAYERS))
     pr, alpha = brdf.roughness_to_alpha(surface.perceptual_roughness)
     if wp.static(specular_anisotropy):
-      # Widen isotropic roughness for anisotropic spec-AA BEFORE `sample_dfg` / `energy_comp` /
-      # `diffuse_color`; `_anisotropic_lobe` reads raw `surface.perceptual_roughness` for the split.
-      if layered_on and surface.anisotropy > 0.0 and surface.spec_aa_var > 0.0:
+      # Widen isotropic roughness for deferred spec-AA BEFORE `sample_dfg` / `energy_comp` /
+      # `diffuse_color` (including degenerate-tangent fallback where `anisotropy == 0`);
+      # `_anisotropic_lobe` reads raw `surface.perceptual_roughness` for the `(at, ab)` split.
+      if surface.spec_aa_var > 0.0:
         alpha = wp.sqrt(wp.min(alpha * alpha + surface.spec_aa_var, 1.0))
         pr = wp.sqrt(alpha)
     lobes.perceptual_roughness = pr
@@ -1016,6 +1001,7 @@ def make_shading_lobes(  # noqa: C901, PLR0915 (one static branch and class gate
         lobes.f0 = wp.vec3(0.0)
         lobes.f90 = wp.vec3(0.0)
         lobes.spec_albedo = wp.vec3(0.0)
+        lobes.subsurface_weight = 0.0
         f90_d = wp.vec3(0.0)
         f0_m = wp.vec3(0.0)
         f90_m = wp.vec3(0.0)
@@ -1050,11 +1036,12 @@ def make_shading_lobes(  # noqa: C901, PLR0915 (one static branch and class gate
         if wp.static(diffuse_roughness):  # zero without the materials class
           lobes.diffuse_single = lobes.diffuse_single * surface.alpha
           lobes.diffuse_multi = lobes.diffuse_multi * surface.alpha
-    if surface.thin_walled and surface.subsurface_weight > 0.0:
-      # Energy conservation for thin-walled foliage: split diffuse between front reflection
-      # `(1 - w)` and back-side transmission `w` (keeping unscaled base for translucency).
-      w_sss = wp.clamp(surface.subsurface_weight, 0.0, 1.0)
-      lobes.thin_walled_diffuse = lobes.diffuse_color
+    if surface.thin_walled and lobes.subsurface_weight > 0.0:
+      # OpenPBR 1.1 thin-walled foliage energy conservation: front reflection gets `(1 - w) * base`;
+      # back-side translucency uses `w * subsurface_color` coupled by `(1 - metallic)*(1 - E_spec)`
+      # (stored in `thin_walled_diffuse` so `base_color` never multiplies `subsurface_color`).
+      w_sss = wp.clamp(lobes.subsurface_weight, 0.0, 1.0)
+      lobes.thin_walled_diffuse = brdf.coupled_diffuse(wp.vec3(1.0), surface.metallic, reflected)
       lobes.diffuse_color = lobes.diffuse_color * (1.0 - w_sss)
       if wp.static(diffuse_roughness):
         lobes.diffuse_single = lobes.diffuse_single * (1.0 - w_sss)
@@ -1064,12 +1051,18 @@ def make_shading_lobes(  # noqa: C901, PLR0915 (one static branch and class gate
         lobes = _anisotropic_lobe(surface, lobes)
     if wp.static(fuzz):
       if layered_on:
-        lobes = _fuzz_lobe(surface, lobes)
+        if wp.static(unlit_emission) and surface.unlit:
+          lobes.under_fuzz = 1.0
+          lobes.fuzz_norm = 1.0
+          lobes.fuzz_weight = 0.0
+          lobes.wrap = 0.0
+        else:
+          lobes = _fuzz_lobe(surface, lobes)
     coated = False
     if wp.static(clearcoat):
       coated = gate(surface.bits, wp.static(toggles.CLASS_COAT))
     if coated:
-      if surface.clearcoat > 0.0:
+      if surface.clearcoat > 0.0 and not (wp.static(unlit_emission) and surface.unlit):
         openpbr = False
         if wp.static(coat_layer or coat_normal):
           openpbr = layered_on
@@ -1222,8 +1215,10 @@ def _anisotropic_lobe(
     ab = brdf.anisotropic_alpha(raw_alpha, surface.anisotropy)
     k2 = surface.spec_aa_var
     if k2 > 0.0:
-      lobes.alpha_t = wp.sqrt(wp.min(ab[0] * ab[0] + k2, 1.0))
-      lobes.alpha_b = wp.sqrt(wp.min(ab[1] * ab[1] + k2, 1.0))
+      max_at = wp.max(ab[0], 1.0)
+      max_ab = wp.max(ab[1], 1.0)
+      lobes.alpha_t = wp.min(wp.sqrt(ab[0] * ab[0] + k2), max_at)
+      lobes.alpha_b = wp.min(wp.sqrt(ab[1] * ab[1] + k2), max_ab)
       lobes.alpha = wp.sqrt(wp.min(raw_alpha * raw_alpha + k2, 1.0))
       lobes.perceptual_roughness = wp.sqrt(lobes.alpha)
     else:
@@ -1321,11 +1316,15 @@ def _coat_lobe(
       1.0 - (1.0 - brdf.fresnel_average(eta)) / (eta * eta),
       brdf.fresnel_average(1.0 / eta),
     )
-    k = wp.clamp(k_s + (k_r - k_s) * lobes.perceptual_roughness, 0.0, 0.9999)
-    # The base's albedo with its multiple scattering: a white non-absorbing base (E_b = 1) is
-    # not darkened (with the single-scatter albedo a white rough metal under a clear coat lost up
-    # to 55 % in a white furnace).
-    e_b = wp.cw_mul(lobes.spec_albedo, lobes.energy_comp) + lobes.diffuse_color
+    # OpenPBR 1.1 coat darkening: interpolate between specular internal reflection K_s and
+    # Lambertian TIR K_r by the diffuse-weighted base roughness (smooth dielectrics scatter
+    # hemispherically with roughness 1.0, while metals follow perceptual_roughness).
+    e_spec = wp.cw_mul(lobes.spec_albedo, lobes.energy_comp)
+    e_b = e_spec + lobes.diffuse_color
+    spec_lum = wp.clamp((e_spec[0] + e_spec[1] + e_spec[2]) * wp.static(1.0 / 3.0), 0.0, 1.0)
+    diff_share = (1.0 - surface.metallic) * (1.0 - spec_lum) * wp.where(surface.specular_only, surface.alpha, 1.0)
+    base_roughness = lobes.perceptual_roughness + (1.0 - lobes.perceptual_roughness) * diff_share
+    k = wp.clamp(k_s + (k_r - k_s) * base_roughness, 0.0, 0.9999)
     amount = surface.clearcoat * surface.coat_darkening
     for c in range(3):
       delta = (1.0 - k) / wp.max(1.0 - wp.min(e_b[c], 1.0) * k, 1.0e-4)

@@ -265,16 +265,17 @@ def test_nested_dielectric_water_in_glass_in_air() -> None:
   np.testing.assert_allclose(absorb.numpy()[2], np.exp(-np.array([0.4, 0.1, 0.05]) * 1.0), atol=1e-5)
   np.testing.assert_allclose(absorb.numpy()[3], [1.0, 1.0, 1.0], atol=1e-5)
 
-  # Equal-priority overlapping media never permanently bend rays under either exit order.
+  # Equal-priority overlapping media keep the inner dielectric visible (`prio >= active`) and
+  # never permanently bend rays under either exit order (exact Snell restoration to 0.5 in air).
   sin_a = wp.zeros(4, dtype=float, device=dev)
   real_a = wp.zeros(4, dtype=int, device=dev)
   sin_b = wp.zeros(4, dtype=float, device=dev)
   real_b = wp.zeros(4, dtype=int, device=dev)
   wp.launch(_eval_nested_equal_priority, dim=1, inputs=[], outputs=[sin_a, real_a, sin_b, real_b], device=dev)
-  np.testing.assert_allclose(sin_a.numpy(), [0.5 / 1.5, 0.5 / 1.5, 0.5 / 1.5, 0.5], atol=1e-4)
-  np.testing.assert_array_equal(real_a.numpy(), [1, 0, 0, 1])
-  np.testing.assert_allclose(sin_b.numpy(), [0.5 / 1.5, 0.5 / 1.5, 0.5 / 1.333, 0.5], atol=1e-4)
-  np.testing.assert_array_equal(real_b.numpy(), [1, 0, 1, 1])
+  np.testing.assert_allclose(sin_a.numpy(), [0.5 / 1.5, 0.5 / 1.333, 0.5 / 1.5, 0.5], atol=1e-4)
+  np.testing.assert_array_equal(real_a.numpy(), [1, 1, 1, 1])
+  np.testing.assert_allclose(sin_b.numpy(), [0.5 / 1.5, 0.5 / 1.333, 0.5 / 1.333, 0.5], atol=1e-4)
+  np.testing.assert_array_equal(real_b.numpy(), [1, 1, 0, 1])
 
 
 # ---------------------------------------------------------------------------

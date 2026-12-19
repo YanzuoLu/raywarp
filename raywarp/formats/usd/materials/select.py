@@ -81,6 +81,8 @@ _MDL_TRANSMISSION_INPUTS: Final = ("specular_transmission_weight", "transmission
 _MDL_IOR_INPUTS: Final = ("glass_ior", "specular_reflection_ior", "ior", "specular_ior")
 _MDL_THIN_WALLED_INPUTS: Final = ("thin_walled", "geometry_thin_walled")
 _MDL_EMISSIVE_INPUTS: Final = ("emissive_color", "emission_color", "emissiveColor")
+_MDL_EMISSIVE_INTENSITY_INPUTS: Final = ("emissive_intensity", "emission_intensity", "emission_luminance", "emission")
+_MDL_ENABLE_EMISSION_INPUTS: Final = ("enable_emission",)
 
 
 def _is_mdl(shader: UsdShade.Shader) -> bool:
@@ -288,8 +290,19 @@ def _mdl_fallback_inputs(ctx: ShadeContext, shader: UsdShade.Shader) -> tuple[Ma
   ior = _first_float(shader, _MDL_IOR_INPUTS, 1.0, 4.0)
   thin_walled = _first_bool(shader, _MDL_THIN_WALLED_INPUTS)
   emissive = _first_rgb(shader, _MDL_EMISSIVE_INPUTS, clamp_hi=None)
+  enable_emission = _first_bool(shader, _MDL_ENABLE_EMISSION_INPUTS)
+  emissive_intensity = _first_float(shader, _MDL_EMISSIVE_INTENSITY_INPUTS, 0.0, 1.0e9)
+  if enable_emission is False or (emissive_intensity is not None and emissive_intensity <= 0.0):
+    emissive = None
   if emissive is not None and max(emissive) <= 0.0:
     emissive = None
+  emit_color = (0.0, 0.0, 0.0)
+  emit_lum = 0.0
+  if emissive is not None:
+    peak = max(emissive)
+    scale = emissive_intensity if emissive_intensity is not None else 1.0
+    emit_color = (emissive[0] / peak, emissive[1] / peak, emissive[2] / peak)
+    emit_lum = peak * scale
   if (
     base_color is None
     and glass_color is None
@@ -321,9 +334,9 @@ def _mdl_fallback_inputs(ctx: ShadeContext, shader: UsdShade.Shader) -> tuple[Ma
       transmission_weight=transmission if transmission is not None else 1.0,
       transmission_color=trans_color,
       geometry_opacity=op,
-      geometry_thin_walled=bool(thin_walled) if thin_walled is not None else False,
-      emission_color=emissive if emissive is not None else (0.0, 0.0, 0.0),
-      emission_luminance=1.0 if emissive is not None else 0.0,
+      geometry_thin_walled=thin_walled if thin_walled is not None else False,
+      emission_color=emit_color,
+      emission_luminance=emit_lum,
       textures=textures,
       ext=ext,
     )
@@ -335,8 +348,8 @@ def _mdl_fallback_inputs(ctx: ShadeContext, shader: UsdShade.Shader) -> tuple[Ma
     specular_roughness=roughness if roughness is not None else 0.5,
     specular_ior=ior if ior is not None else 1.5,
     geometry_opacity=op,
-    emission_color=emissive if emissive is not None else (0.0, 0.0, 0.0),
-    emission_luminance=1.0 if emissive is not None else 0.0,
+    emission_color=emit_color,
+    emission_luminance=emit_lum,
     textures=textures,
     ext=ext,
   )

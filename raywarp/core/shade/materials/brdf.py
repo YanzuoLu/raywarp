@@ -567,15 +567,19 @@ def wrap_diffuse(
 @wp.func
 def thin_walled_translucency(
   # In:
-  diffuse_color: wp.vec3,
+  trans_coupling: wp.vec3,
   subsurface_color: wp.vec3,
   subsurface_weight: wp.float32,
   nol: wp.float32,
 ) -> wp.vec3:
-  """Thin-walled foliage back-lit diffuse transmission `(-NoL) / pi * weight * sss_color *
-  diffuse_color` for light arriving from behind the surface (`nol < 0`)."""
+  """Thin-walled foliage back-lit diffuse transmission `(-NoL) / pi * weight * subsurface_color *
+  trans_coupling` for light arriving from behind the surface (`nol < 0`), where `trans_coupling`
+  is the dielectric transmission coupling `(1 - metallic) * (1 - E_spec)` (OpenPBR 1.1: translucent
+  albedo is `subsurface_color`, never `base_color * subsurface_color`)."""
   back_cos = wp.max(-nol, 0.0)
-  return wp.cw_mul(diffuse_color, subsurface_color) * (subsurface_weight * back_cos * wp.static(1.0 / wp.pi))
+  return wp.cw_mul(trans_coupling, subsurface_color) * (
+    wp.clamp(subsurface_weight, 0.0, 1.0) * back_cos * wp.static(1.0 / wp.pi)
+  )
 
 
 @wp.func
