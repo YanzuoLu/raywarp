@@ -407,7 +407,10 @@ def test_p0_21_p1_1_sw_inline_fast_dispatch_gates() -> None:
     )
   gpu = rw.upload(b.build(), device="cpu")
 
-  fast_cfg = rw.RenderSettings.fast(gi=NO_GI).replace(performance=rw.settings.Performance(traversal="software"))
+  fast_cfg = rw.RenderSettings.fast(gi=NO_GI).replace(
+    performance=rw.settings.Performance(traversal="software"),
+    shadows=rw.settings.Shadows(max_casters=None),
+  )
   with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(8, 8), settings=fast_cfg) as r:
     assert wf_dispatch.can_use_sw_inline_fast(r.context()) is True
 

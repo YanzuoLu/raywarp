@@ -130,7 +130,7 @@ def _test_cmj_lens_kernel(subdiv: wp.int32, out: wp.array[wp.vec2]):
   i = wp.tid()
   sx = i % subdiv
   sy = i // subdiv
-  out[i] = camera._lens_sample_uv(17, 29, subdiv, sx, sy)
+  out[i] = camera._lens_sample_uv(17, 29, subdiv, sx, sy, wp.uint32(0))
 
 
 def test_opencv_undistort_valid_rejects_fold_and_cmj_lens_stratified() -> None:

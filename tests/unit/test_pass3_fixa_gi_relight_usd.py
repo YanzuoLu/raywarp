@@ -660,6 +660,7 @@ def test_openpbr_coverage_warmup_aov_and_sky_dead_code_cleanup(monkeypatch: pyte
   monkeypatch.setattr(tfs_rich, "make_sw_fast_pbr_refl", lambda: _FakeKernel("refl"))
   monkeypatch.setattr(tfs_rich, "make_sw_fast_pbr_glass", lambda: _FakeKernel("glass"))
   monkeypatch.setattr(tfs_rich, "make_sw_fast_pbr_aov", lambda: _FakeKernel("aov"))
+  monkeypatch.setattr(wp, "force_load", lambda **_kw: None)
 
   timings = warmup._warm_software(wp.get_device("cpu"), rich=True)  # noqa: SLF001
   loaded = [label for label, _ in timings]

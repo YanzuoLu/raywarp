@@ -630,6 +630,7 @@ def test_local_probes_overlap_and_keepalive_and_misc_guards() -> None:
   c_out = wp.zeros((1, 1), dtype=wp.vec3, device=dev)
   a_out = wp.zeros((1, 1), dtype=wp.mat33, device=dev)
   h_out = wp.zeros((1, 1), dtype=wp.vec3, device=dev)
+  r_out = wp.zeros((1, 1), dtype=float, device=dev)
   k_out = wp.zeros((1, 1), dtype=int, device=dev)
   wp.launch(
     contact_ao.gather_kernel,
@@ -657,7 +658,7 @@ def test_local_probes_overlap_and_keepalive_and_misc_guards() -> None:
       wp.zeros(1, dtype=int, device=dev),
       1,
     ],
-    outputs=[c_out, a_out, h_out, k_out],
+    outputs=[c_out, a_out, h_out, r_out, k_out],
     device=dev,
   )
   assert np.all(np.isfinite(a_out.numpy())) and np.all(h_out.numpy() == 0.0)

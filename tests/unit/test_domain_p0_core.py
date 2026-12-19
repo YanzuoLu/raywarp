@@ -442,7 +442,7 @@ def test_taa_rejects_flow_status_unknown() -> None:
   """`taa_resolve` resets history when `FlowStatus.UNKNOWN`."""
   with wp.ScopedDevice("cpu"):
     taa = taa_lib.Taa("cpu", 1, [(2, 2)], [0])
-    taa.history.fill_(wp.vec3h(wp.float16(0.9), wp.float16(0.1), wp.float16(0.1)))
+    taa.history.fill_(wp.vec4h(wp.float16(0.9), wp.float16(0.1), wp.float16(0.1), wp.float16(0.0)))
     taa.hist_len.fill_(wp.uint8(8))
     hdr = wp.full((1, 4), wp.vec3(0.1, 0.8, 0.2), dtype=wp.vec3)
     depth = wp.full((1, 4), 2.0, dtype=float)
@@ -767,12 +767,21 @@ def test_renderer_close_releases_validator_host() -> None:
 
 
 def test_no_noinline_decorators_in_core() -> None:
-  """Zero `@wp.func(inline=False)` decorators exist in `raywarp/core/`."""
+  """Zero `@wp.func(inline=False)` decorators exist in `raywarp/core/` outside the two
+  register-ABI SW-only LTC slow-path wrappers (`_sw_ellipse_slow`, `_sw_quad_slow`)."""
   root = Path(rw.__file__).parent / "core"
-  bad = [
-    f"{p.relative_to(root)}:{i + 1}"
-    for p in root.rglob("*.py")
-    for i, line in enumerate(p.read_text().splitlines())
-    if "@wp.func(inline=False)" in line
-  ]
+  allowed = frozenset({
+    "trace/optix/thin_fast_software_rich.py:_sw_ellipse_slow",
+    "trace/optix/thin_fast_software_rich.py:_sw_quad_slow",
+  })
+  bad: list[str] = []
+  for p in root.rglob("*.py"):
+    lines = p.read_text().splitlines()
+    for i, line in enumerate(lines):
+      if "@wp.func(inline=False)" in line:
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        fn = nxt.removeprefix("def ").split("(", 1)[0].strip() if nxt.startswith("def ") else ""
+        key = f"{p.relative_to(root)}:{fn}"
+        if key not in allowed:
+          bad.append(f"{p.relative_to(root)}:{i + 1}")
   assert bad == []

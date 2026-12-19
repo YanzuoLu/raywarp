@@ -24,7 +24,7 @@ from raywarp.scene import (
   Slot,
   TextureRef,
 )
-from raywarp.settings import GI, FloatOutput, Outputs, Post, RenderSettings, Sensor
+from raywarp.settings import GI, Outputs, Post, RenderSettings, Sensor
 from raywarp.settings import AntiAliasing as AA
 
 
@@ -164,11 +164,13 @@ def test_h2_sw_inline_fast_balanced_quality_taa_visible_lights_and_glass(monkeyp
 def test_h4_taa_sqrt16_writeback_skip_and_sensor_safety(monkeypatch: pytest.MonkeyPatch) -> None:
   """H4: TAA uses HDR_SQRT16 internal HDR, skips taa_write_back when outputs.hdr is not needed
   (< 0.001 sRGB parity vs FP32), and keeps write-back when outputs.hdr or sensor needs it."""
+  from raywarp.settings.outputs import internal_sqrt_hdr
+
   s_taa = RenderSettings(aa=AA(mode="taa"))
-  assert s_taa.written_outputs().hdr == FloatOutput(dtype="float16", sqrt=True)
+  assert s_taa.written_outputs().hdr == internal_sqrt_hdr()
 
   s_ssf = RenderSettings().replace({"shadows.filter": "penumbra", "shadows.samples": 2})
-  assert s_ssf.written_outputs().hdr == FloatOutput(dtype="float16", sqrt=True)
+  assert s_ssf.written_outputs().hdr == internal_sqrt_hdr()
 
   gpu = rw.upload(_test_scene(ncam=1, textured=True), device="cpu")
   launched: list[str] = []

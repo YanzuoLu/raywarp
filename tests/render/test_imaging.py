@@ -340,7 +340,9 @@ def test_internal_hdr_is_float16_square_root(scene):
   xml = CARD.format(rgba="0.3 0.2 0.1 1", emission=1.0e4, spot="0.0 0.0", half=0.2)
   compact = scene(xml, nworld=1, cam_res=RES, cameras=["cam"], outputs=rw.Outputs.of("rgb"), **{**BASE, **AUTO})
   compact.render()
-  assert compact.r.settings.written_outputs().hdr == rw.settings.FloatOutput(dtype="float16", sqrt=True)
+  from raywarp.settings.outputs import internal_sqrt_hdr
+
+  assert compact.r.settings.written_outputs().hdr == internal_sqrt_hdr()
   assert compact.r.outputs.hdr is None
   a = np.asarray(full.rgb()[0], np.int32)
   b = np.asarray(compact.rgb()[0], np.int32)
@@ -375,5 +377,7 @@ def test_internal_hdr_square_root_through_the_motion_body(scene):
   for _ in range(2):
     full.render()
     compact.render()
-  assert compact.r.settings.written_outputs().hdr == rw.settings.FloatOutput(dtype="float16", sqrt=True)
+  from raywarp.settings.outputs import internal_sqrt_hdr
+
+  assert compact.r.settings.written_outputs().hdr == internal_sqrt_hdr()
   assert np.abs(np.asarray(full.rgb()[0], np.int32) - np.asarray(compact.rgb()[0], np.int32)).max() <= 1

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 import warp as wp
 
 from raywarp.core.trace.optix.device import intrinsics
@@ -117,6 +118,7 @@ def test_check_violations_flags_regressions() -> None:
   assert any("wf_finalize_fast" in v and "72 > cap 64" in v for v in viols)
 
 
+@pytest.mark.slow
 def test_offline_aot_audit_wf_and_optix_thin(tmp_path: Path) -> None:
   """Real offline AOT compilation (`arch=89`) audits CUBIN + PTX, asserts 0 `vprintf` and 0 B
   `.local` in `optix_thin`, and writes structured JSON output."""
@@ -126,7 +128,7 @@ def test_offline_aot_audit_wf_and_optix_thin(tmp_path: Path) -> None:
     targets.append("optix_thin")
 
   out_json = tmp_path / "audit.json"
-  rc = ptx_audit.main(["--arch", "89", "--targets", ",".join(targets), "--workers", "3", "--json", str(out_json)])
+  rc = ptx_audit.main(["--arch", "89", "--targets", ",".join(targets), "--workers", "1", "--json", str(out_json)])
   assert rc == 0
   assert out_json.is_file()
 

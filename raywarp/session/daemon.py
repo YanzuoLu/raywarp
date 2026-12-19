@@ -110,7 +110,8 @@ def serialize_settings(settings: RenderSettings | None) -> dict[str, object]:
   out: dict[str, object] = {}
   for key, val in diff.items():
     if dataclasses.is_dataclass(val) and not isinstance(val, type):
-      out[key] = {"__spec__": type(val).__name__, **dataclasses.asdict(val)}
+      fields = {f.name: getattr(val, f.name) for f in dataclasses.fields(val) if f.init}
+      out[key] = {"__spec__": type(val).__name__, **{k: list(v) if isinstance(v, tuple) else v for k, v in fields.items()}}
     elif isinstance(val, tuple):
       out[key] = list(val)
     else:
@@ -127,7 +128,8 @@ def deserialize_settings(payload: object) -> RenderSettings:
   for key, val in payload.items():
     if isinstance(val, dict) and "__spec__" in val:
       cls = _OUTPUT_SPECS[str(val["__spec__"])]
-      kwargs = {k: tuple(v) if isinstance(v, list) else v for k, v in val.items() if k != "__spec__"}
+      init_names = {f.name for f in dataclasses.fields(cls) if f.init}
+      kwargs = {k: tuple(v) if isinstance(v, list) else v for k, v in val.items() if k in init_names}
       changes[str(key)] = cls(**kwargs)
     elif isinstance(val, list):
       changes[str(key)] = tuple(val)

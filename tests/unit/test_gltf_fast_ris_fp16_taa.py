@@ -499,9 +499,9 @@ def test_taa_fp16_history_halves_vram_clamps_half_max_and_stays_stable() -> None
   npix = w * h
   taa = taa_lib.Taa(dev, nworld, [(w, h)], [0])
 
-  # 1. Exact 2x VRAM reduction: 6 B/px * 2 buffers = 12 B/px (vs 24 B/px for FP32 vec3).
-  assert taa.history.dtype == wp.vec3h
-  assert taa.history.capacity == nworld * 2 * npix * 6
+  # 1. Packed FP16 vec4h history (8 B/px * 2 = 16 B/px vs 24 B/px FP32 vec3, 8-B coalesced).
+  assert taa.history.dtype == wp.vec4h
+  assert taa.history.capacity == nworld * 2 * npix * 8
 
   # 2. Multi-frame stability + HALF_MAX clamping on extreme HDR (> 65504) and NaN/Inf inputs.
   hdr_grid = np.full((nworld, h, w, 3), 0.5, dtype=np.float32)

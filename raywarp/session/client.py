@@ -249,7 +249,8 @@ def _serialize_settings(settings: RenderSettings | None) -> dict[str, object]:
   out: dict[str, object] = {}
   for key, val in diff.items():
     if dataclasses.is_dataclass(val) and not isinstance(val, type):
-      out[key] = {"__spec__": type(val).__name__, **dataclasses.asdict(val)}
+      fields = {f.name: getattr(val, f.name) for f in dataclasses.fields(val) if f.init}
+      out[key] = {"__spec__": type(val).__name__, **{k: list(v) if isinstance(v, tuple) else v for k, v in fields.items()}}
     elif isinstance(val, tuple):
       out[key] = list(val)
     else:

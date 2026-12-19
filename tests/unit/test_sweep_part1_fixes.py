@@ -100,12 +100,13 @@ def test_relight_store_linear_preserves_traced_delta_when_authored_nonzero() -> 
   power = wp.array([[[20.0, 20.0, 20.0]]], dtype=wp.vec3, device="cpu")
   linear = wp.array([gi_relight.TRACED], dtype=wp.int32, device="cpu")
   gate = wp.zeros(1, dtype=int, device="cpu")
+  ref_e = wp.zeros(n, dtype=wp.vec3, device="cpu")
   texels = wp.zeros((n, 1, 1, 4), dtype=wp.float16, device="cpu")
   delta_texels = wp.zeros((n, 1, 1, 4), dtype=wp.float16, device="cpu")
   wp.launch(
     gi_relight.store_linear,
     dim=(1, n),
-    inputs=[field, ratio, traced_delta, power, base_power, authored_power, linear, gate],
+    inputs=[field, ratio, ref_e, traced_delta, power, base_power, authored_power, linear, gate, 1.0],
     outputs=[texels, delta_texels],
     device="cpu",
   )

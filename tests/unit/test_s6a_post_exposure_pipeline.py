@@ -265,7 +265,7 @@ def test_p0_3_taa_sqrt_fp16_dynamic_range_and_no_ringing_halo() -> None:
 
   # Sub-pixel Catmull-Rom fetch right next to the 200,000-nit highlight must NOT ring down to 0!
   @wp.kernel
-  def _probe(hist: wp.array3d[wp.vec3h], out_v: wp.array1d[wp.vec3]):
+  def _probe(hist: wp.array3d[wp.vec4h], out_v: wp.array1d[wp.vec3]):
     out_v[0] = taa_lib._sample_catmull_rom_5tap(hist, 0, 1, 0, 12, 12, wp.vec2(4.75, 2.5), 1.0)
 
   probe_out = wp.zeros(1, dtype=wp.vec3, device=dev)
@@ -302,6 +302,7 @@ def test_p0_7_p1_1_locked_auto_exposure_empty_world_and_runtime_tweaks() -> None
   runtime compensation / key / min_ev / max_ev changes immediately without re-metering."""
   empty_gpu = rw.upload(_simple_card_scene(light_intensity=0.0, with_geo=False), device="cpu")
   cfg = rw.RenderSettings(
+    aa=rw.settings.AntiAliasing(mode="none"),
     exposure=rw.settings.Exposure(mode="auto", adaptation="locked"),
     gi=NO_GI,
     environment=rw.settings.Environment(enabled=False, background=False),
@@ -311,8 +312,9 @@ def test_p0_7_p1_1_locked_auto_exposure_empty_world_and_runtime_tweaks() -> None
     r.camera_pose.assign(_cam_pose_z2())
     r.render()
     assert r._imaging is not None and r._imaging.auto is not None  # noqa: SLF001
-    assert int(r._imaging.auto.valid.numpy()[0, 0]) != 0  # noqa: SLF001
-    assert r._exposure_locked is True  # noqa: SLF001
+    # Empty/black frame records fallback state `2` and stays unlocked so later lit frames meter.
+    assert int(r._imaging.auto.valid.numpy()[0, 0]) == 2  # noqa: SLF001
+    assert r._exposure_locked is False  # noqa: SLF001
 
   # Lit card: runtime compensation tweak applies immediately in locked mode without re-metering.
   lit_gpu = rw.upload(_simple_card_scene(light_intensity=50.0, with_geo=True), device="cpu")
