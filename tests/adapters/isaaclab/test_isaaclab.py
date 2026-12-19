@@ -532,12 +532,18 @@ def test_color_input_provenance_distinguishes_glass_transmission_tint() -> None:
 
 
 def test_live_glass_color_of_volume_glass_is_reported() -> None:
-  """Solid glass on closed shapes is volume glass: its color is a static extinction
-  (`pipeline/upload/optics.py`), so a live glass color leaves its row and is reported."""
+  """Solid glass with authored `transmission_depth > 0` is volume glass: its color is a static
+  extinction (`pipeline/upload/optics.py`), so a live glass color leaves its row and is reported."""
   from raywarp.integrations.isaaclab.materials import MaterialLayout, MaterialWriter, PreparedColors
 
   builder = rw.SceneBuilder()
-  material = builder.add_material(rw.Material(transmission_color=(0.7, 0, 0), transmission_weight=1))
+  material = builder.add_material(
+    rw.Material(
+      transmission_color=(0.7, 0, 0),
+      transmission_weight=1,
+      extras=rw.scene.OpenPbrExtras(transmission_depth=0.5),
+    )
+  )
   builder.add_instance("sphere", material=material, size=(1, 0, 0))
   host = builder.build()
   layout = MaterialLayout.prepare(host, (("/A/Glass",),))

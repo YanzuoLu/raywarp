@@ -36,6 +36,7 @@ from raywarp.scene.images.colorspace import ColorSpace
 from raywarp.scene.images.decode import UdimSet
 from raywarp.scene.model import normal_map, openpbr
 from raywarp.scene.model.material import Material, OpenPbrExtras
+from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.types import (
   CHANNEL_RGB,
   NO_TEXTURE,
@@ -45,6 +46,12 @@ from raywarp.scene.model.types import (
   TextureRef,
   Wrap,
 )
+
+# raywarp's extension inputs on a MaterialX surface shader prim (applied after conversion).
+EXT_INPUTS: Final = ("ext:wrap", "ext:anisotropy_rotation")
+DETAIL_NORMAL: Final = "geometry_detail_normal"
+# Marker UdimSet used during read-only `can_convert` probing without touching disk.
+_PROBE_UDIM: Final = UdimSet(template="<probe>", tiles=(((0, 0), "<probe>"),), fill=(0.0, 0.0, 0.0, 1.0))
 
 # MaterialX surface shader prefixes handled directly by this reader.
 _OPEN_PBR_PREFIX: Final = "ND_open_pbr_surface_surfaceshader"
@@ -154,20 +161,21 @@ def _pad4(vals: tuple[float, ...], fill: float = 1.0) -> Vec4:
 
 
 def _to_linear_color(
-  vals: tuple[float, ...], attr: Usd.Attribute | None, ctx: ShadeContext, where: Usd.Prim
+  vals: tuple[float, ...], attr: Usd.Attribute | None, ctx: ShadeContext | None, where: Usd.Prim
 ) -> tuple[float, ...]:
   """Converts a color constant from its authored USD colorSpace to linear Rec.709."""
   space_name = util.colorspace_name(attr)
   if not space_name or space_name in ("lin_rec709", "linear") or len(vals) < 3:
     return vals
-  space = util.colorspace_named(space_name, report=ctx.report, where=where)
+  report = ctx.report if ctx is not None else LoadReport()
+  space = util.colorspace_named(space_name, report=report, where=where)
   if space is None:
     return vals
   r, g, b = colorspace.to_lin_rec709((vals[0], vals[1], vals[2]), space)
   return (r, g, b, *vals[3:])
 
 
-def _read_uv(ctx: ShadeContext, prim: Usd.Prim, depth: int) -> tuple[UvMatrix, int, str | None] | None:
+def _read_uv(ctx: ShadeContext | None, prim: Usd.Prim, depth: int) -> tuple[UvMatrix, int, str | None] | None:
   """Walks `texcoord` / `place2d` / `geompropvalue` upstream of an image node.
   Returns `None` when `ND_place2d` uses `operationorder == 1` (TRS), deferring to full MaterialX."""
   if depth > _MAX_DEPTH:
@@ -179,7 +187,8 @@ def _read_uv(ctx: ShadeContext, prim: Usd.Prim, depth: int) -> tuple[UvMatrix, i
     name = str(prop) if prop is not None else ""
     idx = uv_primvar_set(name)
     if idx is None:
-      ctx.report.drop(f"mtlx.geomprop:{name or '?'}", prim)
+      if ctx is not None:
+        ctx.report.drop(f"mtlx.geomprop:{name or '?'}", prim)
       return _IDENTITY_UV, 0, None
     return _IDENTITY_UV, idx, name
   if node_id.startswith("ND_texcoord"):
@@ -231,7 +240,7 @@ def _resolve_udim(ctx: ShadeContext, prim: Usd.Prim, template: str, attr: Usd.At
   return tiles
 
 
-def _eval_image(ctx: ShadeContext, prim: Usd.Prim, node_id: str, *, color: bool) -> _Eval:
+def _eval_image(ctx: ShadeContext | None, prim: Usd.Prim, node_id: str, *, color: bool) -> _Eval:
   """Reads an `ND_image_*` or `ND_tiledimage_*` node into a `_MtlxTex`."""
   ins = util.shader_inputs(prim)
   path, tiles, file_attr = "", None, None
@@ -239,10 +248,15 @@ def _eval_image(ctx: ShadeContext, prim: Usd.Prim, node_id: str, *, color: bool)
     v, file_attr = util.producing(ins["file"])
     path = util.asset_path(v)
     if isinstance(v, Sdf.AssetPath) and file_attr is not None and udim.is_template(v.path):
-      tiles = _resolve_udim(ctx, prim, v.path, file_attr)
-      path = tiles.template if tiles is not None else ""
+      if ctx is None:
+        tiles = _PROBE_UDIM
+        path = v.path
+      else:
+        tiles = _resolve_udim(ctx, prim, v.path, file_attr)
+        path = tiles.template if tiles is not None else ""
     elif isinstance(v, Sdf.AssetPath) and v.path and not path:
-      ctx.report.drop("mtlx.image.missing", prim)
+      if ctx is not None:
+        ctx.report.drop("mtlx.image.missing", prim)
   if not path:
     default = util.input_floats(ins, "default", (0.0,))
     return _Eval(const=default)
@@ -266,7 +280,8 @@ def _eval_image(ctx: ShadeContext, prim: Usd.Prim, node_id: str, *, color: bool)
   ws = _WRAPS.get(str(util.input_value(ins, "uaddressmode") or ""), Wrap.REPEAT)
   wt = _WRAPS.get(str(util.input_value(ins, "vaddressmode") or ""), Wrap.REPEAT)
   is_color_node = color and ("color3" in node_id or "color4" in node_id)
-  space = util.colorspace_of(file_attr, report=ctx.report, where=prim) if is_color_node else ColorSpace.LIN_REC709
+  report = ctx.report if ctx is not None else LoadReport()
+  space = util.colorspace_of(file_attr, report=report, where=prim) if is_color_node else ColorSpace.LIN_REC709
   channel = 0 if node_id.endswith("_float") else CHANNEL_RGB
   return _Eval(
     tex=_MtlxTex(
@@ -303,7 +318,7 @@ def _bias_tex(tex: _MtlxTex, offset: tuple[float, ...]) -> _MtlxTex:
   )
 
 
-def _eval_binary(ctx: ShadeContext, ins: dict[str, UsdShade.Input], *, op: str, color: bool, depth: int) -> _Eval:
+def _eval_binary(ctx: ShadeContext | None, ins: dict[str, UsdShade.Input], *, op: str, color: bool, depth: int) -> _Eval:
   """Evaluates `multiply` or `add` when at least one side is constant."""
   a = _eval_input(ctx, ins.get("in1"), color=color, depth=depth + 1)
   b = _eval_input(ctx, ins.get("in2"), color=color, depth=depth + 1)
@@ -321,7 +336,7 @@ def _eval_binary(ctx: ShadeContext, ins: dict[str, UsdShade.Input], *, op: str, 
   return _Eval(ok=False)
 
 
-def _eval_channel(ctx: ShadeContext, ins: dict[str, UsdShade.Input], ch: int, depth: int) -> _Eval:
+def _eval_channel(ctx: ShadeContext | None, ins: dict[str, UsdShade.Input], ch: int, depth: int) -> _Eval:
   """Extracts channel `ch` from a constant or `_MtlxTex` input."""
   inner = _eval_input(ctx, ins.get("in"), color=False, depth=depth + 1)
   if not inner.ok:
@@ -334,7 +349,7 @@ def _eval_channel(ctx: ShadeContext, ins: dict[str, UsdShade.Input], ch: int, de
   return _Eval(ok=False)
 
 
-def _eval_atan2(ctx: ShadeContext, ins: dict[str, UsdShade.Input], depth: int) -> _Eval:
+def _eval_atan2(ctx: ShadeContext | None, ins: dict[str, UsdShade.Input], depth: int) -> _Eval:
   """Evaluates `ND_atan2_*`, supporting both MaterialX 1.39 (`iny`/`inx`) and 1.38 (`in1`/`in2`)."""
   y_inp = ins.get("iny") if "iny" in ins else ins.get("in1")
   x_inp = ins.get("inx") if "inx" in ins else ins.get("in2")
@@ -349,7 +364,7 @@ def _eval_atan2(ctx: ShadeContext, ins: dict[str, UsdShade.Input], depth: int) -
   return _Eval(const=tuple(math.atan2(yv[i], xv[i]) for i in range(n)))
 
 
-def _eval_swizzle(ctx: ShadeContext, ins: dict[str, UsdShade.Input], *, color: bool, depth: int) -> _Eval:
+def _eval_swizzle(ctx: ShadeContext | None, ins: dict[str, UsdShade.Input], *, color: bool, depth: int) -> _Eval:
   """Evaluates MaterialX 1.38 `ND_swizzle_*` on constants or single-channel / identity textures."""
   raw_ch = util.input_value(ins, "channels")
   ch_str = str(raw_ch).strip().lower() if raw_ch is not None else ""
@@ -400,7 +415,7 @@ def _eval_swizzle(ctx: ShadeContext, ins: dict[str, UsdShade.Input], *, color: b
   return _Eval(ok=False)
 
 
-def _eval_normalmap(ctx: ShadeContext, ins: dict[str, UsdShade.Input], depth: int) -> _Eval:
+def _eval_normalmap(ctx: ShadeContext | None, ins: dict[str, UsdShade.Input], depth: int) -> _Eval:
   """Evaluates a tangent-space `ND_normalmap*` node, composing with any upstream texture affine."""
   if str(util.input_value(ins, "space") or "tangent") == "object":
     return _Eval(ok=False)
@@ -421,7 +436,7 @@ def _eval_normalmap(ctx: ShadeContext, ins: dict[str, UsdShade.Input], depth: in
   return _Eval(tex=dataclasses.replace(inner.tex, channel=CHANNEL_RGB, scale=comp_s, bias=comp_b))
 
 
-def _eval_abs(ctx: ShadeContext, ins: dict[str, UsdShade.Input], *, color: bool, depth: int) -> _Eval:
+def _eval_abs(ctx: ShadeContext | None, ins: dict[str, UsdShade.Input], *, color: bool, depth: int) -> _Eval:
   """Evaluates `ND_absval_*` (1.38) or `ND_abs_*` (1.39) on constants."""
   inner = _eval_input(ctx, ins.get("in"), color=color, depth=depth + 1)
   if not inner.ok or inner.const is None:
@@ -429,7 +444,7 @@ def _eval_abs(ctx: ShadeContext, ins: dict[str, UsdShade.Input], *, color: bool,
   return _Eval(const=tuple(abs(v) for v in inner.const))
 
 
-def _eval_node(ctx: ShadeContext, attr: Usd.Attribute, *, color: bool, depth: int) -> _Eval:
+def _eval_node(ctx: ShadeContext | None, attr: Usd.Attribute, *, color: bool, depth: int) -> _Eval:
   """Evaluates a MaterialX shader output attribute."""
   if depth > _MAX_DEPTH:
     return _Eval(ok=False)
@@ -463,7 +478,7 @@ def _eval_node(ctx: ShadeContext, attr: Usd.Attribute, *, color: bool, depth: in
   return _Eval(ok=False)
 
 
-def _eval_input(ctx: ShadeContext, inp: UsdShade.Input | None, *, color: bool, depth: int = 0) -> _Eval:
+def _eval_input(ctx: ShadeContext | None, inp: UsdShade.Input | None, *, color: bool, depth: int = 0) -> _Eval:
   """Evaluates a UsdShade.Input (constant or connected MaterialX graph)."""
   if inp is None:
     return _Eval()
@@ -484,7 +499,7 @@ def _eval_input(ctx: ShadeContext, inp: UsdShade.Input | None, *, color: bool, d
 class _Builder:
   """Accumulates an OpenPBR `Material` from a direct MaterialX surface shader."""
 
-  def __init__(self, ctx: ShadeContext, shader: UsdShade.Shader, base: Material) -> None:
+  def __init__(self, ctx: ShadeContext | None, shader: UsdShade.Shader, base: Material) -> None:
     """Starts from `base` defaults."""
     self.ctx = ctx
     self.shader = shader
@@ -525,6 +540,8 @@ class _Builder:
 
   def commit_textures(self) -> None:
     """Materializes queued texture bindings into `ctx.builder` and attaches them to `self.mat`."""
+    ctx = self.ctx
+    assert ctx is not None
     for slot, tex, extra, power in self._pending_tex:
       if power is not None:
         if tex.tiles is not None:
@@ -533,7 +550,7 @@ class _Builder:
         ch = tex.channel if tex.channel >= 0 else 0
         sc = tex.scale[ch] if ch < len(tex.scale) else 1.0
         bi = tex.bias[ch] if ch < len(tex.bias) else 0.0
-        src = imaging.ImageSource(path=tex.path, max_size=self.ctx.max_texture_size, transfer="linear")
+        src = imaging.ImageSource(path=tex.path, max_size=ctx.max_texture_size, transfer="linear")
 
         def _pow_fn(
           inputs: list[np.ndarray], *, _ch: int = ch, _sc: float = sc, _bi: float = bi, _p: float = power
@@ -543,18 +560,18 @@ class _Builder:
           plane = arr[..., c] if arr.ndim == 3 else arr
           return np.power(np.clip(plane.astype(np.float32) * _sc + _bi, 0.0, 1.0), _p).astype(np.float32)[..., None]
 
-        img_id = self.ctx.builder.add_derived_image(
+        img_id = ctx.builder.add_derived_image(
           imaging.Derived(
             sources=(src,),
             fn=_pow_fn,
             channels=1,
             encoding="linear",
-            key=("mtlx_pow", tex.path, ch, sc, bi, power, self.ctx.max_texture_size),
+            key=("mtlx_pow", tex.path, ch, sc, bi, power, ctx.max_texture_size),
           )
         )
         if img_id < 0:
           continue
-        tex_id = self.ctx.builder.add_texture(img_id, colorspace=ColorSpace.LIN_REC709, wrap=tex.wrap)
+        tex_id = ctx.builder.add_texture(img_id, colorspace=ColorSpace.LIN_REC709, wrap=tex.wrap)
         self._record_uv(tex)
         ref = TextureRef(
           tex_id,
@@ -565,7 +582,7 @@ class _Builder:
           uv_set=tex.uv_set,
         )
       else:
-        tex_id = self.ctx.texture(tex.path, slot, tex.colorspace, tex.wrap, image=tex.tiles)
+        tex_id = ctx.texture(tex.path, slot, tex.colorspace, tex.wrap, image=tex.tiles)
         if tex_id == NO_TEXTURE:
           continue
         self._record_uv(tex)
@@ -850,9 +867,8 @@ def _read_unlit(b: _Builder) -> None:
   b.mat = with_flags(b.mat, MaterialFlags.UNLIT)
 
 
-def convert(ctx: ShadeContext, shader: UsdShade.Shader) -> tuple[Material, MeshNeeds] | None:
-  """Directly converts a supported MaterialX surface shader to `(Material, MeshNeeds)`, or `None`
-  if the shader or an upstream node requires the full MaterialX/MDL compiler."""
+def _populate(ctx: ShadeContext | None, shader: UsdShade.Shader) -> _Builder | None:
+  """Builds an uncommitted `_Builder` for `shader`, or `None` when not directly convertible."""
   node_id = str(shader.GetShaderId() or "")
   if node_id.startswith(_OPEN_PBR_PREFIX):
     b = _Builder(ctx, shader, Material())
@@ -865,7 +881,20 @@ def convert(ctx: ShadeContext, shader: UsdShade.Shader) -> tuple[Material, MeshN
     _read_unlit(b)
   else:
     return None
-  if not b.ok:
+  return b if b.ok else None
+
+
+def can_convert(shader: UsdShade.Shader) -> bool:
+  """Whether `shader` and its upstream MaterialX graph can be converted directly without MDL
+  compilation (pure read-only probe, zero mutations or disk I/O)."""
+  return is_direct_surface(shader) and _populate(None, shader) is not None
+
+
+def convert(ctx: ShadeContext, shader: UsdShade.Shader) -> tuple[Material, MeshNeeds] | None:
+  """Directly converts a supported MaterialX surface shader to `(Material, MeshNeeds)`, or `None`
+  if the shader or an upstream node requires the full MaterialX/MDL compiler."""
+  b = _populate(ctx, shader)
+  if b is None:
     return None
   b.commit_textures()
   if not b.ok:
@@ -873,3 +902,67 @@ def convert(ctx: ShadeContext, shader: UsdShade.Shader) -> tuple[Material, MeshN
   ctx.report.count("mtlx.direct")
   mat = openpbr.clamp_material(b.mat, report=ctx.report, where=b.prim)
   return mat, b.needs()
+
+
+# raywarp's extension inputs (pxr-only: shared by direct and SDK MaterialX paths) -----------------
+
+
+def extensions(ctx: ShadeContext, shader: UsdShade.Shader, mat: Material) -> Material:
+  """`mat` (a MaterialX surface's conversion) with raywarp's extension inputs of the surface
+  prim: `ext:wrap` / `ext:anisotropy_rotation` constants (RaywarpExt), and `geometry_detail_normal`
+  when it is a normal map of one image (`ND_normalmap*` over `ND_image_vector3` /
+  `ND_tiledimage_vector3`: the core's detail normal, combined by RNM); another graph is reported."""
+  inputs = {i.GetBaseName(): i for i in shader.GetInputs()}
+  for key in EXT_INPUTS:
+    value = util.producing(inputs[key])[0] if key in inputs else None
+    if value is not None:
+      field = key.removeprefix("ext:")
+      x = util.as_float(value)
+      mat = set_ext(mat, **{field: min(max(x, 0.0), 1.0) if field == "wrap" else x})
+  if DETAIL_NORMAL in inputs:
+    ref = _detail_normal(ctx, inputs[DETAIL_NORMAL])
+    if ref is None:
+      ctx.report.drop("mtlx.geometry_detail_normal(not a normal map of one image)", shader.GetPrim())
+    else:
+      extras = mat.extras or OpenPbrExtras()
+      items = (*(t for t in extras.textures if t[0] != DETAIL_NORMAL), (DETAIL_NORMAL, ref))
+      textures = tuple(sorted(items, key=lambda t: t[0]))
+      mat = dataclasses.replace(mat, extras=dataclasses.replace(extras, textures=textures))
+  return mat
+
+
+def _report_unread_detail(ctx: ShadeContext, prim: Usd.Prim, inputs: dict[str, UsdShade.Input], read: set[str]) -> None:
+  """Reports the authored inputs of a detail-normal node that are not read (the map is sampled
+  with REPEAT wrapping, UV set 0 and a tangent-space unpack): `mtlx.detail_normal.<node>.<name>`."""
+  node = str(UsdShade.Shader(prim).GetShaderId() or prim.GetName())
+  for name, inp in inputs.items():
+    if name not in read and (inp.GetAttr().HasAuthoredValue() or inp.HasConnectedSource()):
+      ctx.report.drop(f"mtlx.detail_normal.{node}.{name}", prim)
+
+
+def _detail_normal(ctx: ShadeContext, inp: UsdShade.Input) -> TextureRef | None:
+  """The detail normal map of a `normalmap` over one (tiled) image (None: another graph); the
+  inputs it does not read are reported (`_report_unread_detail`)."""
+  attr = util.connected_output(inp)
+  if attr is None or not str(UsdShade.Shader(attr.GetPrim()).GetShaderId() or "").startswith("ND_normalmap"):
+    return None
+  nm = util.shader_inputs(attr.GetPrim())
+  image = util.connected_output(nm["in"]) if "in" in nm else None
+  node_id = str(UsdShade.Shader(image.GetPrim()).GetShaderId() or "") if image is not None else ""
+  if image is None or node_id not in ("ND_image_vector3", "ND_tiledimage_vector3"):
+    return None
+  ins = util.shader_inputs(image.GetPrim())
+  path = util.asset_path(util.input_value(ins, "file"))
+  texture = ctx.texture(path, Slot.GEOMETRY_NORMAL, ColorSpace.LIN_REC709, (Wrap.REPEAT, Wrap.REPEAT)) if path else NO_TEXTURE
+  if texture == NO_TEXTURE:
+    return None
+  read = {"file", "uvtiling", "uvoffset"} if node_id.startswith("ND_tiled") else {"file"}
+  _report_unread_detail(ctx, image.GetPrim(), ins, read)
+  _report_unread_detail(ctx, attr.GetPrim(), nm, {"in", "scale"})
+  scale = util.input_floats(nm, "scale", (1.0,))
+  sx, sy = (scale[0], scale[0]) if len(scale) == 1 else (scale[0], scale[1])
+  bias_scale = normal_map.unpack((sx, sy))
+  tile = util.input_floats(ins, "uvtiling", (1.0, 1.0)) if node_id.startswith("ND_tiled") else (1.0, 1.0)
+  offset = util.input_floats(ins, "uvoffset", (0.0, 0.0)) if node_id.startswith("ND_tiled") else (0.0, 0.0)
+  xform = ((tile[0], 0.0, -offset[0]), (0.0, tile[1], -offset[1]))
+  return TextureRef(texture, scale=bias_scale[0], bias=bias_scale[1], uv_xform=xform)

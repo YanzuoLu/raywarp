@@ -363,24 +363,71 @@ def _add_exported_texture(
   return builder.add_texture(file_path, colorspace=cs, wrap=(wrap_s, wrap_t), max_size=max_size)
 
 
+def _add_bump_texture(
+  builder: SceneBuilder,
+  spec: Mapping[str, object],
+  export_root: Path,
+  *,
+  max_size: int | None,
+) -> TextureId:
+  """Converts a Cycles `BUMP` height map texture into a tangent-space normal map."""
+  from PIL import Image
+
+  raw_path = spec.get("path")
+  if not isinstance(raw_path, str) or not raw_path:
+    return NO_TEXTURE
+  file_path = _resolve_asset_path(raw_path, export_root)
+  if not file_path.is_file():
+    builder.report.drop("blend.texture.missing", str(file_path))
+    return NO_TEXTURE
+  wrap_s = _WRAP_MAP.get(str(spec.get("wrap_s", "REPEAT")).upper(), Wrap.REPEAT)
+  wrap_t = _WRAP_MAP.get(str(spec.get("wrap_t", "REPEAT")).upper(), Wrap.REPEAT)
+  builder.dependencies.add(os.path.abspath(os.fspath(file_path)))
+  with Image.open(file_path) as img:
+    raw = np.asarray(img.convert("F"), dtype=np.float32)
+    h_map = (raw / 255.0).astype(np.float32) if img.mode not in ("F", "I") else raw
+  strength = max(0.0, _as_float(spec.get("strength"), 1.0))
+  distance = _as_float(spec.get("distance"), 1.0)
+  scale = float(strength * distance * (-1.0 if bool(spec.get("invert", False)) else 1.0))
+  if wrap_s == Wrap.REPEAT:
+    dh_du = 0.5 * (np.roll(h_map, -1, axis=1) - np.roll(h_map, 1, axis=1))
+  else:
+    p = np.pad(h_map, ((0, 0), (1, 1)), mode="edge")
+    dh_du = 0.5 * (p[:, 2:] - p[:, :-2])
+  if wrap_t == Wrap.REPEAT:
+    dh_dv = 0.5 * (np.roll(h_map, -1, axis=0) - np.roll(h_map, 1, axis=0))
+  else:
+    p = np.pad(h_map, ((1, 1), (0, 0)), mode="edge")
+    dh_dv = 0.5 * (p[2:, :] - p[:-2, :])
+  nx = (-dh_du * scale).astype(np.float32)
+  ny = (dh_dv * scale).astype(np.float32)
+  nz = np.ones_like(h_map, dtype=np.float32)
+  inv_len = (1.0 / np.sqrt(nx * nx + ny * ny + nz * nz)).astype(np.float32)
+  nrm = np.stack([nx * inv_len, ny * inv_len, nz * inv_len], axis=-1)
+  nrm_u8 = np.ascontiguousarray(np.clip((0.5 * nrm + 0.5) * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8))
+  return builder.add_texture(nrm_u8, colorspace=ColorSpace.LIN_REC709, wrap=(wrap_s, wrap_t), max_size=max_size)
+
+
 def _bind_material_textures(
   builder: SceneBuilder,
   spec: Mapping[str, object],
   export_root: Path,
   *,
   max_size: int | None,
-) -> tuple[tuple[tuple[Slot, TextureRef], ...], bool]:
-  """Builds sorted `(Slot, TextureRef)` bindings for a Blender material spec; returns
-  `(bindings, has_alpha_tex)`."""
+) -> tuple[tuple[tuple[Slot, TextureRef], ...], tuple[tuple[str, TextureRef], ...], bool]:
+  """Builds sorted `(Slot, TextureRef)` and extra OpenPBR texture bindings for a Blender material
+  spec; returns `(bindings, extra_bindings, has_alpha_tex)`."""
   tex_map = spec.get("textures")
   if not isinstance(tex_map, Mapping):
-    return (), False
+    return (), (), False
   bindings: list[tuple[Slot, TextureRef]] = []
+  extra_bindings: list[tuple[str, TextureRef]] = []
   has_alpha = False
   slot_table: tuple[tuple[str, Slot, ColorSpace, int], ...] = (
     ("base_color", Slot.BASE_COLOR, ColorSpace.SRGB_REC709, CHANNEL_RGB),
     ("metallic", Slot.BASE_METALNESS, ColorSpace.LIN_REC709, CHANNEL_R),
     ("roughness", Slot.SPECULAR_ROUGHNESS, ColorSpace.LIN_REC709, CHANNEL_R),
+    ("transmission", Slot.TRANSMISSION_WEIGHT, ColorSpace.LIN_REC709, CHANNEL_R),
     ("emission", Slot.EMISSION_COLOR, ColorSpace.SRGB_REC709, CHANNEL_RGB),
     ("alpha", Slot.GEOMETRY_OPACITY, ColorSpace.LIN_REC709, CHANNEL_A),
     ("normal", Slot.GEOMETRY_NORMAL, ColorSpace.LIN_REC709, CHANNEL_RGB),
@@ -389,13 +436,18 @@ def _bind_material_textures(
     entry = tex_map.get(key)
     if not isinstance(entry, Mapping):
       continue
-    tid = _add_exported_texture(builder, entry, export_root, default_colorspace=default_cs, max_size=max_size)
+    is_bump = slot == Slot.GEOMETRY_NORMAL and bool(entry.get("bump", False))
+    tid = (
+      _add_bump_texture(builder, entry, export_root, max_size=max_size)
+      if is_bump
+      else _add_exported_texture(builder, entry, export_root, default_colorspace=default_cs, max_size=max_size)
+    )
     if tid == NO_TEXTURE:
       continue
     uv_xform = _as_uv_xform(entry.get("uv_xform"))
     uv_set = int(_as_float(entry.get("uv_set"), 0.0))
     if slot == Slot.GEOMETRY_NORMAL:
-      strength = max(0.0, _as_float(entry.get("strength"), 1.0))
+      strength = 1.0 if is_bump else max(0.0, _as_float(entry.get("strength"), 1.0))
       scale, bias = normal_map.unpack((strength, strength))
       bindings.append((slot, TextureRef(tid, channel=CHANNEL_RGB, scale=scale, bias=bias, uv_xform=uv_xform, uv_set=uv_set)))
     else:
@@ -405,8 +457,33 @@ def _bind_material_textures(
       if slot == Slot.GEOMETRY_OPACITY:
         has_alpha = True
       bindings.append((slot, TextureRef(tid, channel=ch, scale=scale, bias=bias, uv_xform=uv_xform, uv_set=uv_set)))
+  extra_table: tuple[tuple[str, str, ColorSpace, int], ...] = (
+    ("coat_weight", "coat_weight", ColorSpace.LIN_REC709, CHANNEL_R),
+    ("coat_roughness", "coat_roughness", ColorSpace.LIN_REC709, CHANNEL_R),
+    ("subsurface_weight", "subsurface_weight", ColorSpace.LIN_REC709, CHANNEL_R),
+    ("sheen_weight", "fuzz_weight", ColorSpace.LIN_REC709, CHANNEL_R),
+    ("sheen_roughness", "fuzz_roughness", ColorSpace.LIN_REC709, CHANNEL_R),
+    ("sheen_tint", "fuzz_color", ColorSpace.SRGB_REC709, CHANNEL_RGB),
+    ("anisotropic", "specular_roughness_anisotropy", ColorSpace.LIN_REC709, CHANNEL_R),
+  )
+  for key, extra_name, default_cs, default_ch in extra_table:
+    entry = tex_map.get(key)
+    if not isinstance(entry, Mapping):
+      continue
+    tid = _add_exported_texture(builder, entry, export_root, default_colorspace=default_cs, max_size=max_size)
+    if tid == NO_TEXTURE:
+      continue
+    uv_xform = _as_uv_xform(entry.get("uv_xform"))
+    uv_set = int(_as_float(entry.get("uv_set"), 0.0))
+    ch = int(_as_float(entry.get("channel"), float(default_ch)))
+    scale = _as_vec4(entry.get("scale"), (1.0, 1.0, 1.0, 1.0))
+    bias = _as_vec4(entry.get("bias"), (0.0, 0.0, 0.0, 0.0))
+    extra_bindings.append(
+      (extra_name, TextureRef(tid, channel=ch, scale=scale, bias=bias, uv_xform=uv_xform, uv_set=uv_set))
+    )
   bindings.sort(key=lambda item: int(item[0]))
-  return tuple(bindings), has_alpha
+  extra_bindings.sort(key=lambda item: item[0])
+  return tuple(bindings), tuple(extra_bindings), has_alpha
 
 
 def _parse_material(
@@ -424,15 +501,15 @@ def _parse_material(
   ior = max(1.0, _as_float(spec.get("ior"), 1.5))
   spec_level = max(0.0, _as_float(spec.get("specular_ior_level"), 0.5))
   spec_weight = min(2.0, 2.0 * spec_level)
-  transmission = min(1.0, max(0.0, _as_float(spec.get("transmission"), 0.0)))
-  coat_weight = min(1.0, max(0.0, _as_float(spec.get("coat_weight"), 0.0)))
-  coat_roughness = min(1.0, max(0.0, _as_float(spec.get("coat_roughness"), 0.03)))
+  transmission = min(1.0, max(0.0, _as_float(spec.get("transmission"), 1.0 if "transmission" in tex_keys else 0.0)))
+  coat_weight = min(1.0, max(0.0, _as_float(spec.get("coat_weight"), 1.0 if "coat_weight" in tex_keys else 0.0)))
+  coat_roughness = min(1.0, max(0.0, _as_float(spec.get("coat_roughness"), 1.0 if "coat_roughness" in tex_keys else 0.03)))
   coat_ior = max(1.0, _as_float(spec.get("coat_ior"), 1.5))
   em_default = (1.0, 1.0, 1.0) if "emission" in tex_keys else (0.0, 0.0, 0.0)
   emission_color = _as_rgb(spec.get("emission_color"), em_default)
   emission_strength = max(0.0, _as_float(spec.get("emission_strength"), 0.0))
   opacity = min(1.0, max(0.0, _as_float(spec.get("alpha"), 1.0)))
-  textures, has_alpha_tex = _bind_material_textures(builder, spec, export_root, max_size=max_size)
+  textures, extra_textures, has_alpha_tex = _bind_material_textures(builder, spec, export_root, max_size=max_size)
 
   alpha_mode_str = str(spec.get("alpha_mode", "OPAQUE")).upper()
   alpha_cutoff = min(1.0, max(1e-4, _as_float(spec.get("alpha_cutoff"), 0.5)))
@@ -464,6 +541,7 @@ def _parse_material(
     fuzz_weight=sheen_w,
     fuzz_roughness=sheen_r,
     fuzz_color=sheen_tint,
+    textures=extra_textures,
   )
   mat = Material(
     base_color=base_color,

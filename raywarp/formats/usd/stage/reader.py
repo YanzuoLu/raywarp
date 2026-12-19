@@ -196,6 +196,7 @@ class StageReader:
       time=self.time,
       xcache=self.xcache,
       double_sided=options.double_sided if options.double_sided is not None else not _layer_face_culling(stage),
+      double_sided_explicit=options.double_sided,
     )
     # Prototype items by (prototype path, inherited mesh needs, strong, purpose, render_invisible):
     # instances binding materials that read other mesh attributes or with different inherited

@@ -96,8 +96,11 @@ class ScalarWriter:
       # Authored constants were blended into prepared maps; assigning a runtime factor would
       # change even an unchanged input. Omit until the original affine map provenance exists.
       textures = host_copy(scene.tables["material.texture"])
+      affines = host_copy(scene.tables["material.tex_affine"])
       role = TexRole.ROUGHNESS if spec.roughness else TexRole.METALLIC
-      blocked = np.any((textures[:, :, role] >= 0) | (textures[:, :, TexRole.ORM] >= 0), axis=0)
+      orm_ch = 1 if spec.roughness else 2
+      folded_orm = (affines[:, :, TexRole.ORM, 1, 3] != 0.0) & (affines[:, :, TexRole.ORM, 1, orm_ch] != 0.0)
+      blocked = np.any((textures[:, :, role] >= 0) | (textures[:, :, TexRole.ORM] >= 0) | folded_orm, axis=0)
     targets = MaterialTargets.create(
       layout=layout, paths=material_paths, names=input_names, accepted=spec.inputs, report=scene.report, blocked=blocked
     )

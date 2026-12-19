@@ -26,7 +26,7 @@ from raywarp.scene.build.mesh_pool import MeshAttributes, finite_attributes
 from raywarp.scene.lighting import emitter_shapes
 from raywarp.scene.model import geometry
 from raywarp.scene.model.report import LoadReport
-from raywarp.scene.model.types import NO_MATERIAL, NO_MESH, InstanceFlags, InstanceKind, MaterialId, MeshId
+from raywarp.scene.model.types import NO_MATERIAL, NO_MESH, InstanceFlags, InstanceKind, MaterialId, MeshId, Slot
 
 PRIMITIVES: Final = {"Cube", "Sphere", "Cylinder", "Capsule", "Cone", "Plane", "Cylinder_1", "Capsule_1"}
 
@@ -177,6 +177,7 @@ class Gprims:
   time: Time
   xcache: UsdGeom.XformCache  # the reader's, at `time`
   double_sided: bool  # every gprim double-sided (`Options.double_sided`, resolved)
+  double_sided_explicit: bool | None = None  # caller's `Options.double_sided` (None: stage default)
   has_collection_bindings: bool = True  # narrowed by StageReader._scan when the stage has none
   cones: dict[tuple[float, float], MeshId] = dataclasses.field(default_factory=dict)
   _bound_cache: dict[tuple[Sdf.Path, str], tuple[UsdShade.Material, Usd.Relationship]] = dataclasses.field(
@@ -259,10 +260,23 @@ class Gprims:
     mat_id, needs, _ = self.binding(prim, inside=inside)
     return mat_id, needs
 
-  def flags(self, prim: Usd.Prim, *, double_sided: bool) -> int:
-    """InstanceFlags of a gprim (double-sided, `primvars:doNotCastShadows`)."""
+  def _is_emissive(self, mat: MaterialId) -> bool:
+    """Whether `mat` emits light (positive luminance with non-zero color or an emission map)."""
+    if mat < 0:
+      return False
+    m = self.builder.material(mat)
+    return m.emission_luminance > 0.0 and (
+      any(c > 0.0 for c in m.emission_color) or m.texture(Slot.EMISSION_COLOR) is not None
+    )
+
+  def flags(self, prim: Usd.Prim, *, double_sided: bool, emissive: bool = False) -> int:
+    """InstanceFlags of a gprim (double-sided, `primvars:doNotCastShadows`).
+
+    When `Options.double_sided` is None (stage default), single-sided emissives keep their
+    authored `doubleSided` (USD default False) so emissive panels do not glow from behind.
+    """
     flags = int(InstanceFlags.DEFAULT)
-    if double_sided or self.double_sided:
+    if self.double_sided_explicit is True or double_sided or (self.double_sided and not emissive):
       flags |= InstanceFlags.DOUBLE_SIDED
     attr = prim.GetAttribute("primvars:doNotCastShadows")
     if attr and attr.Get(self.time):
@@ -317,7 +331,6 @@ class Gprims:
     ids = self._add_parts(prim, data, [faces for _, faces in subsets])
     if is_mesh_light:
       parts = self._mesh_light(prim, data, parts, display, inside=inside)
-    flags = self.flags(prim, double_sided=data.double_sided)
     return [
       Shape(
         kind=InstanceKind.MESH,
@@ -325,7 +338,7 @@ class Gprims:
         material=mat,
         display=display,
         size=(0.0, 0.0, 0.0),
-        flags=flags,
+        flags=self.flags(prim, double_sided=data.double_sided, emissive=self._is_emissive(mat)),
         local=local,
         suffix=suffix,
         body=body,
@@ -399,7 +412,11 @@ class Gprims:
       report.drop(f"{t}.invalid_size", prim)
       return None
     material, _ = self.material(prim, inside=inside)
-    flags = self.flags(prim, double_sided=util.bool_value(prim, "doubleSided", default=False, time=self.time))
+    flags = self.flags(
+      prim,
+      double_sided=util.bool_value(prim, "doubleSided", default=False, time=self.time),
+      emissive=self._is_emissive(material),
+    )
     axis = util.token_value(prim, "axis", "Z", self.time)
     rot = np.eye(4)
     rot[:3, :3] = geometry.axis_rotation(axis)

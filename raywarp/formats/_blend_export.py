@@ -224,8 +224,58 @@ def _trace_group(node, link, tex_dir, exported_images, depth):
   return None, None
 
 
+def _trace_bump(node, tex_dir, exported_images, depth):
+  """Extracts a chained `NORMAL_MAP` or `Height` bump texture from a Cycles `BUMP` node."""
+  norm_in = node.inputs.get("Normal")
+  if norm_in is not None and norm_in.is_linked:
+    _, ntex = _trace_socket(norm_in, tex_dir, exported_images, depth + 1)
+    if ntex is not None:
+      return None, ntex
+  height_in = node.inputs.get("Height")
+  if height_in is not None and height_in.is_linked:
+    _, htex = _trace_socket(height_in, tex_dir, exported_images, depth + 1)
+    if htex is not None:
+      s_val, _ = _trace_socket(node.inputs.get("Strength"), tex_dir, exported_images, depth + 1)
+      d_val, _ = _trace_socket(node.inputs.get("Distance"), tex_dir, exported_images, depth + 1)
+      out_tex = dict(htex)
+      out_tex["bump"] = True
+      out_tex["strength"] = float(s_val) if isinstance(s_val, (int, float)) else 1.0
+      out_tex["distance"] = float(d_val) if isinstance(d_val, (int, float)) else 1.0
+      out_tex["invert"] = bool(getattr(node, "invert", False))
+      return None, out_tex
+  return None, None
+
+
+def _uses_vertex_color(socket, depth=0):
+  """Returns True if `socket` depends on a Cycles `VERTEX_COLOR` or `ATTRIBUTE` node."""
+  if socket is None or depth > 16 or not socket.is_linked:
+    return False
+  link = socket.links[0]
+  node = link.from_node
+  ntype = node.type
+  if ntype in ("VERTEX_COLOR", "ATTRIBUTE"):
+    return True
+  if ntype == "REROUTE":
+    return _uses_vertex_color(node.inputs[0], depth + 1)
+  if ntype in ("MIX", "MIX_RGB"):
+    a_sock = node.inputs.get("A") or node.inputs.get("Color1") or (node.inputs[6] if len(node.inputs) > 6 else None)
+    b_sock = node.inputs.get("B") or node.inputs.get("Color2") or (node.inputs[7] if len(node.inputs) > 7 else None)
+    return _uses_vertex_color(a_sock, depth + 1) or _uses_vertex_color(b_sock, depth + 1)
+  if ntype in ("HUE_SAT", "INVERT"):
+    col_in = node.inputs.get("Color") or (node.inputs[1] if len(node.inputs) > 1 else None)
+    return _uses_vertex_color(col_in, depth + 1)
+  if ntype == "GROUP" and getattr(node, "node_tree", None) is not None:
+    out_name = link.from_socket.name
+    for inner in node.node_tree.nodes:
+      if inner.type == "GROUP_OUTPUT":
+        sock = inner.inputs.get(out_name)
+        if sock is not None:
+          return _uses_vertex_color(sock, depth + 1)
+  return False
+
+
 def _trace_socket(socket, tex_dir, exported_images, depth=0):  # noqa: C901  # Cycles node dispatch
-  """Walks upstream Cycles nodes (Reroute, Group, ColorRamp, Mix, HueSat, TexImage)."""
+  """Walks upstream Cycles nodes (Reroute, Group, ColorRamp, Mix, HueSat, TexImage, Bump)."""
   if socket is None or depth > 16:
     return None, None
   if not socket.is_linked:
@@ -238,6 +288,8 @@ def _trace_socket(socket, tex_dir, exported_images, depth=0):  # noqa: C901  # C
     return _trace_socket(node.inputs[0], tex_dir, exported_images, depth + 1)
   if ntype == "TEX_IMAGE":
     return _trace_tex_image(node, link, tex_dir, exported_images)
+  if ntype in ("VERTEX_COLOR", "ATTRIBUTE"):
+    return [1.0, 1.0, 1.0, 1.0], None
   if ntype == "VALTORGB":
     elems = list(node.color_ramp.elements)
     if elems:
@@ -260,6 +312,8 @@ def _trace_socket(socket, tex_dir, exported_images, depth=0):  # noqa: C901  # C
       s_in = node.inputs.get("Strength")
       tex["strength"] = float(s_in.default_value) if s_in else 1.0
     return None, tex
+  if ntype == "BUMP":
+    return _trace_bump(node, tex_dir, exported_images, depth)
   if ntype == "GROUP" and getattr(node, "node_tree", None) is not None:
     return _trace_group(node, link, tex_dir, exported_images, depth)
   if ntype == "VALUE":
@@ -314,9 +368,7 @@ def _extract_alpha_math(mnode, out, tex_dir, exported_images):
   if invert:
     out["alpha_cutoff"] = max(1e-4, min(1.0, 1.0 - threshold))
     if tex is not None:
-      tex = dict(tex)
-      tex["scale"] = [-1.0, -1.0, -1.0, -1.0]
-      tex["bias"] = [1.0, 1.0, 1.0, 1.0]
+      tex = _compose_tex_affine(tex, -1.0, 1.0)
     elif isinstance(val, (int, float)):
       val = 1.0 if float(val) < threshold else 0.0
   else:
@@ -351,39 +403,72 @@ _COLOR_BSDF_FIELDS = (
 )
 
 
+_SCALAR_TEX_FIELDS = frozenset({
+  "metallic",
+  "roughness",
+  "alpha",
+  "transmission",
+  "coat_weight",
+  "coat_roughness",
+  "subsurface_weight",
+  "sheen_weight",
+  "sheen_roughness",
+  "anisotropic",
+})
+
+_COLOR_TEX_FIELDS = {
+  "base_color": "base_color",
+  "emission_color": "emission",
+  "sheen_tint": "sheen_tint",
+}
+
+
+def _extract_bsdf_scalar(sock, field, out, tex_dir, exported_images):
+  """Extracts one scalar BSDF input (`field`) and any supported texture binding into `out`."""
+  math_res = (
+    _extract_alpha_math(sock.links[0].from_node, out, tex_dir, exported_images)
+    if (field == "alpha" and sock.is_linked and sock.links[0].from_node.type == "MATH")
+    else None
+  )
+  val, tex = math_res if math_res is not None else _trace_socket(sock, tex_dir, exported_images)
+  if isinstance(val, (int, float)):
+    out[field] = float(val)
+    return
+  if tex is None:
+    return
+  if field in _SCALAR_TEX_FIELDS:
+    out[field] = 1.0
+    if field == "alpha" and "channel" not in tex:
+      tex = dict(tex)
+      tex["channel"] = 3 if tex.get("from_socket") == "Alpha" else 0
+    out["textures"][field] = tex
+    return
+  default = getattr(sock, "default_value", None)
+  if isinstance(default, (int, float)):
+    out[field] = float(default)
+
+
 def _extract_principled_bsdf(surf_node, out, tex_dir, exported_images):
   """Populates `out` from a Cycles `BSDF_PRINCIPLED` shader node."""
   for field, names in _SCALAR_BSDF_FIELDS:
     sock = _get_input(surf_node, *names)
-    if sock is None:
-      continue
-    math_res = (
-      _extract_alpha_math(sock.links[0].from_node, out, tex_dir, exported_images)
-      if (field == "alpha" and sock.is_linked and sock.links[0].from_node.type == "MATH")
-      else None
-    )
-    val, tex = math_res if math_res is not None else _trace_socket(sock, tex_dir, exported_images)
-    if isinstance(val, (int, float)):
-      out[field] = float(val)
-    elif tex is not None:
-      out[field] = 1.0
-    if tex is not None and field in ("metallic", "roughness", "alpha"):
-      if field == "alpha" and "channel" not in tex:
-        tex = dict(tex)
-        tex["channel"] = 3 if tex.get("from_socket") == "Alpha" else 0
-      out["textures"][field] = tex
+    if sock is not None:
+      _extract_bsdf_scalar(sock, field, out, tex_dir, exported_images)
 
   for field, names in _COLOR_BSDF_FIELDS:
     sock = _get_input(surf_node, *names)
     if sock is None:
       continue
+    if field == "base_color" and _uses_vertex_color(sock):
+      out["use_vertex_color"] = True
     val, tex = _trace_socket(sock, tex_dir, exported_images)
     if isinstance(val, list) and len(val) >= 3:
       out[field] = val[:3]
     elif tex is not None:
-      out[field] = [1.0, 1.0, 1.0]
-    if tex is not None and field in ("base_color", "emission_color"):
-      out["textures"]["emission" if field == "emission_color" else "base_color"] = tex
+      tex_key = _COLOR_TEX_FIELDS.get(field)
+      if tex_key is not None:
+        out[field] = [1.0, 1.0, 1.0]
+        out["textures"][tex_key] = tex
 
   norm_sock = surf_node.inputs.get("Normal")
   if norm_sock is not None and norm_sock.is_linked:

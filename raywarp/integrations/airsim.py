@@ -175,6 +175,16 @@ class RaywarpAirSimClient[S]:
     Raywarp's `CameraSpec`)."""
     if not (math.isfinite(fov) and 0.0 < fov < 180.0):
       raise ValueError(f"fov must be in (0, 180) degrees, got {fov}")
+    if (
+      len(resolution) != 2
+      or isinstance(resolution[0], bool)
+      or isinstance(resolution[1], bool)
+      or not isinstance(resolution[0], int)
+      or not isinstance(resolution[1], int)
+      or resolution[0] <= 0
+      or resolution[1] <= 0
+    ):
+      raise ValueError(f"resolution must be positive (width, height) integers, got {resolution!r}")
     self._vehicles: tuple[str, ...] = tuple(vehicles) or ("",)
     self._cameras: tuple[str, ...] = tuple(cameras) if cameras else ("0",)
     self._vmap: dict[str, int] = {name: i for i, name in enumerate(self._vehicles)}
