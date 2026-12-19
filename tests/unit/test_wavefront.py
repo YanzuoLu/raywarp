@@ -688,10 +688,8 @@ def test_wavefront_r3_module_options_and_register_caps():
   ]
   regs_uncapped = [
     wf_primary.make_shade_primary(),
-    wf_primary.make_shade_primary_budgeted(),
     wf_secondary.make_shade_reflection(),
     wf_secondary.make_shade_layer(),
-    wf_secondary.make_shade_layer_budgeted(),
   ]
   regs_96 = [
     wf_secondary.make_area_shade_emit(),

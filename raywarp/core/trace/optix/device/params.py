@@ -42,16 +42,21 @@ def store_words(
   out: wp.array2d[wp.uint32],
 ):
   """Copy i of a struct's `nword` words (`offset_word`: a launch-parameter struct's `int64`
-  `offset` field, set to i * chunk across words `offset_word` and `offset_word + 1`; -1: none):
-  one kernel for every layout, compiled once."""
+  `offset` field; when `chunk != 0`, set to `base_offset + i * chunk` across words `offset_word`
+  and `offset_word + 1`, preserving any incoming `params.offset`; -1: none): one kernel for every
+  layout, compiled once."""
   i, j = wp.tid()
   if j < nword:
     v = words[j]
-    if offset_word >= 0:
+    if offset_word >= 0 and chunk != wp.int64(0):
+      base_lo = wp.uint64(words[offset_word])
+      base_hi = wp.uint64(words[offset_word + 1])
+      base = wp.int64(base_lo | (base_hi << wp.uint64(32)))
+      off = wp.uint64(base + wp.int64(i) * chunk)
       if j == offset_word:
-        v = wp.uint32(wp.uint64(wp.int64(i) * chunk) & wp.uint64(0xFFFFFFFF))
+        v = wp.uint32(off & wp.uint64(0xFFFFFFFF))
       elif j == offset_word + 1:
-        v = wp.uint32(wp.uint64(wp.int64(i) * chunk) >> wp.uint64(32))
+        v = wp.uint32(off >> wp.uint64(32))
     out[i, j] = v
 
 

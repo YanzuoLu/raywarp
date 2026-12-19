@@ -82,6 +82,39 @@ def ser_coherence_hint(
   low = wp.uint32(wp.where(mat_id >= 0, mat_id & 0x7F, 0))
   return (wp.uint32(1) << wp.uint32(9)) | (cls << wp.uint32(7)) | low
 
+@wp.func_native("""
+#if defined(__CUDACC__) && defined(RAYWARP_OPTIX_DEVICE)
+return mjpbr_optix::trace_shadow_t(handle, o, d, tmin, tmax, ray_flags, mask, world, t);
+#else
+return wp::vec4(t[0], t[1], t[2], -1.0f);
+#endif
+""")
+def optix_trace_shadow_t(
+  handle: wp.uint64,
+  o: wp.vec3,
+  d: wp.vec3,
+  tmin: float,
+  tmax: float,
+  ray_flags: wp.uint32,
+  mask: wp.uint32,
+  world: int,
+  t: wp.vec3,
+) -> wp.vec4:
+  """Shadow trace through translucent casters returning `(t.r, t.g, t.b, t_blocker)` where
+  `t_blocker >= 0` on opaque blocker hit (with `t = 0`), or `< 0` when unoccluded/translucent."""
+  ...
+
+
+@wp.func_native("""
+#if defined(__CUDACC__) && defined(RAYWARP_OPTIX_DEVICE)
+mjpbr_optix::closesthit_shadow_t();
+#endif
+""")
+def optix_closesthit_shadow_t() -> None:
+  """Writes opaque blocker hit distance `optixGetRayTmax()` into shadow payload `p3`."""
+  ...
+
+
 # OptixPayloadSemantics bits (optix_types.h): (read, write) of the trace caller and the closest-hit,
 # miss, any-hit and intersection programs.
 _CALLER_R: Final = 1 << 0
@@ -119,14 +152,14 @@ def payload_semantics() -> tuple[int, ...]:
 
 
 def shadow_payload_semantics() -> tuple[int, ...]:
-  """Payload semantics of the shadow traces' type (type 1, `trace_shadow`; no closest-hit
-  program runs)."""
+  """Payload semantics of the shadow traces' type (type 1, `trace_shadow` / `trace_shadow_t`;
+  `__closesthit__shadow_t` writes opaque blocker `t_max` into `p3` when CH is enabled)."""
   attenuated = _CALLER_RW | _AH_R | _AH_W | _IS_R | _IS_W  # the transmittance so far
   return (
     _CALLER_RW | _MS_W,  # p0: the occlusion flag the miss program clears
     _CALLER_W | _AH_R | _IS_R,  # p1: the ray's world
     _CALLER_W | _AH_R | _AH_W | _IS_R | _IS_W,  # p2: the last attenuating instance
-    attenuated,
+    attenuated | _CH_W,  # p3: transmittance.r (or opaque blocker t_max on hit)
     attenuated,
     attenuated,
   )
@@ -237,6 +270,24 @@ __device__ inline wp::vec3 trace_shadow(wp::uint64 handle, wp::vec3 o, wp::vec3 
              p0, p1, p2, p3, p4, p5);
   if (p0 != 0u) return wp::vec3(0.0f);
   return wp::vec3(__uint_as_float(p3), __uint_as_float(p4), __uint_as_float(p5));
+}
+
+// Translucent-aware shadow trace returning `(t.r, t.g, t.b, t_blocker)` where `t_blocker >= 0`
+// on opaque hit (`__closesthit__shadow_t` writes `optixGetRayTmax()` into `p3`) and `< 0` on miss.
+__device__ inline wp::vec4 trace_shadow_t(wp::uint64 handle, wp::vec3 o, wp::vec3 d, float tmin, float tmax,
+                                          wp::uint32 ray_flags, wp::uint32 mask, int world, wp::vec3 t) {
+  unsigned int p0 = 1u, p1 = (unsigned int)world, p2 = 0xffffffffu;
+  unsigned int p3 = __float_as_uint(t[0]), p4 = __float_as_uint(t[1]), p5 = __float_as_uint(t[2]);
+  optixTrace(OPTIX_PAYLOAD_TYPE_ID_1, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
+             make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
+             ray_flags | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, 1u, 2u, 1u,
+             p0, p1, p2, p3, p4, p5);
+  if (p0 != 0u) return wp::vec4(0.0f, 0.0f, 0.0f, __uint_as_float(p3));
+  return wp::vec4(__uint_as_float(p3), __uint_as_float(p4), __uint_as_float(p5), -1.0f);
+}
+
+__device__ inline void closesthit_shadow_t() {
+  optixSetPayload_3(__float_as_uint(optixGetRayTmax()));
 }
 
 // A translucent candidate of `instance` (transmittance `t`) on a shadow trace: its transmittance

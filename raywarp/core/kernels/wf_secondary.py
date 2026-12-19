@@ -433,9 +433,9 @@ def make_shade_reflection(*, counted: bool = False) -> wp.Kernel:  # noqa: C901,
   return shade_reflection
 
 
-def _build_shade_layer(*, budgeted: bool, counted: bool = False) -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C Warp kernel factory)
-  """Builds either the non-budgeted (`budgeted=False`) or dedicated top-K budgeted
-  (`budgeted=True`) Stage 3C translucent layer shading kernel (grid-stride)."""
+def _build_shade_layer(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified factory)
+  """Builds the unified Stage 3C translucent layer shading kernel (grid-stride, handling both
+  non-budgeted and top-K budgeted shadows via runtime `geo.rt.budget > 0`)."""
   f = WAVEFRONT_FEATURES
   counting = counted
   eval_surface = make_eval_surface(f)
@@ -449,9 +449,8 @@ def _build_shade_layer(*, budgeted: bool, counted: bool = False) -> wp.Kernel:  
   write_hit = first_hit.make_write_hit(f)
   eval_primary_ray, _eval_pixel_cone = make_camera_dispatch()
   shade_direct_lean, shade_direct_budgeted, _shade_hit = make_direct_shapers(counted=counting)
-  k_name = "shade_layer_budgeted" if budgeted else "shade_layer"
 
-  @wp.kernel(name=k_name, **wf_kernel_options(max_registers=None))
+  @wp.kernel(name="shade_layer", **wf_kernel_options(max_registers=None))
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
   def shade_layer(  # noqa: C901, PLR0915  # full translucent layer step
     # Model:
@@ -681,7 +680,7 @@ def _build_shade_layer(*, budgeted: bool, counted: bool = False) -> wp.Kernel:  
               head = wp.vec3(0.0)
               if (geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0:
                 head = p.headlight_color * (p.headlight_intensity / world_exp)
-              if wp.static(budgeted):
+              if geo.rt.budget > 0:
                 direct_imm = shade_direct_budgeted(
                   geo,
                   lit,
@@ -816,14 +815,9 @@ def _build_shade_layer(*, budgeted: bool, counted: bool = False) -> wp.Kernel:  
 
 @functools.cache
 def make_shade_layer(*, counted: bool = False) -> wp.Kernel:
-  """Stage 3C non-budgeted translucent layer shading kernel (zero `_Budget*` local frames)."""
-  return _build_shade_layer(budgeted=False, counted=counted)
-
-
-@functools.cache
-def make_shade_layer_budgeted(*, counted: bool = False) -> wp.Kernel:
-  """Stage 3C dedicated top-K shadow-budget translucent layer shading kernel (lazy on demand)."""
-  return _build_shade_layer(budgeted=True, counted=counted)
+  """Stage 3C unified translucent layer shading kernel (supports both non-budgeted and top-K
+  budgeted shadow paths at runtime, eliminating the duplicate `shade_layer_budgeted` module)."""
+  return _build_shade_layer(counted=counted)
 
 
 @functools.cache

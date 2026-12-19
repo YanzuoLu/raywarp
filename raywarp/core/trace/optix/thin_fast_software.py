@@ -233,147 +233,45 @@ _SW_REFL_BOUNCE_STRIDE: Final = 131_072
 
 
 def _sw_aov_spec(ctx: FrameContext | None) -> dict[str, bool]:
-  """Specialization for `sw_fast_pbr_aov` (anisotropic textures, visible area lights)."""
+  """2-variant specialization (`iso` / `aniso`) for `sw_fast_pbr_aov`."""
   if ctx is None:
-    return {"aniso": False, "vis_lights": False}
+    return {"aniso": False}
   eff = ctx.effective
-  return {
-    "aniso": bool(eff.textures and eff.anisotropy > 1),
-    "vis_lights": bool(eff.visible_lights and ctx.settings.lighting.visible_lights),
-  }
+  return {"aniso": bool(eff.textures and eff.anisotropy > 1)}
 
 
 def _sw_refl_spec(ctx: FrameContext | None, *, out_bits: int | None = None) -> dict[str, bool]:
-  """Compact orthogonal feature specialization for Pass 1 `sw_fast_pbr_refl*` (eliminates dead
-  texture, mesh `__noinline__` ABI, LTC area, soft-shadow, LightGrid, clearcoat, diffuse-roughness,
-  multi-SPP, anisotropy, visible-lights, distortion, AOV, and GI/IBL bloat)."""
+  """3-variant uber spec (`notex` / `tex` / `tex_aniso`) for Pass 1 `sw_fast_pbr_refl*`."""
+  del out_bits
   if ctx is None:
-    return {
-      "textures": True,
-      "has_meshes": True,
-      "area_lights": True,
-      "soft_shadows": True,
-      "light_grid": False,
-      "light_cap_8": False,
-      "light_panels": True,
-      "clearcoat": True,
-      "diffuse_roughness": True,
-      "spp_multi": True,
-      "lean_shared": False,
-      "aniso": False,
-      "vis_lights": False,
-      "distortion": False,
-      "extra_aovs": False,
-    }
+    return {"textures": True, "aniso": False}
   eff = ctx.effective
-  bits = ctx.buffers.layout.bits if out_bits is None else out_bits
-  shape_set = set(eff.shape_types)
-  has_grid = bool(eff.culling) or (0 < eff.light_cap < ctx.scene.nlight) or (ctx.scene.nlight > SW_FAST_MAX_LIGHTS)
   use_tex = bool(eff.textures or eff.vertex_colors)
   return {
     "textures": use_tex,
-    "has_meshes": bool(shape_set & _SW_FAST_MESH_TYPES),
-    "area_lights": bool(eff.area_lights),
-    "soft_shadows": bool(eff.shadows and (eff.shadow_samples > 1 or eff.sun_disc)),
-    "light_grid": has_grid,
-    "light_cap_8": has_grid and eff.light_cap > 4,
-    "light_panels": bool(eff.light_panels),
-    "clearcoat": bool(eff.clearcoat),
-    "diffuse_roughness": bool(eff.diffuse_roughness),
-    "spp_multi": ctx.settings.aa.spp > 1,
-    "lean_shared": _is_lean_shared_core(ctx),
     "aniso": bool(use_tex and eff.textures and eff.anisotropy > 1),
-    "vis_lights": bool(eff.visible_lights and ctx.settings.lighting.visible_lights),
-    "distortion": ctx.camera_model != primary.PINHOLE,
-    "extra_aovs": bool(bits & OUT_RICH_AOVS),
   }
 
 
 def _sw_bounce_spec(ctx: FrameContext | None, *, glass: bool, use_accum: bool) -> dict[str, bool]:
-  """Compact orthogonal feature specialization for Pass 2 `sw_fast_pbr_refl_bounce*`."""
+  """3-variant uber spec (`notex` / `tex` / `glass`) for Pass 2 `sw_fast_pbr_refl_bounce*`."""
+  del use_accum
+  if glass:
+    return {"textures": True, "glass": True}
   if ctx is None:
-    return {
-      "textures": not glass,
-      "has_meshes": True,
-      "area_lights": True,
-      "light_grid": False,
-      "light_cap_8": False,
-      "light_panels": True,
-      "clearcoat": True,
-      "diffuse_roughness": True,
-      "refl_shadows": False,
-      "use_accum": use_accum,
-      "glass": glass,
-      "lean_shared": False,
-      "aniso": False,
-    }
+    return {"textures": True, "glass": False}
   eff = ctx.effective
-  shape_set = set(eff.shape_types)
-  has_grid = bool(eff.culling) or (0 < eff.light_cap < ctx.scene.nlight) or (ctx.scene.nlight > SW_FAST_MAX_LIGHTS)
   use_tex = bool(eff.textures or eff.vertex_colors)
-  return {
-    "textures": use_tex,
-    "has_meshes": bool(shape_set & _SW_FAST_MESH_TYPES),
-    "area_lights": bool(eff.area_lights),
-    "light_grid": has_grid,
-    "light_cap_8": has_grid and eff.hit_light_cap > 4,
-    "light_panels": bool(eff.light_panels),
-    "clearcoat": bool(eff.clearcoat),
-    "diffuse_roughness": bool(eff.diffuse_roughness),
-    "refl_shadows": bool(eff.shadows and eff.reflection_shadows != 0),
-    "use_accum": use_accum,
-    "glass": glass,
-    "lean_shared": _is_lean_shared_core(ctx),
-    # Secondary reflections already widen ray cones; isotropic trilinear avoids ~100 s compile
-    # bloat and ~2.3 KB extra stack while preserving < 0.002 sRGB parity vs Wavefront.
-    "aniso": False,
-  }
+  return {"textures": use_tex, "glass": False}
 
 
 def _sw_glass_spec(ctx: FrameContext | None, *, out_bits: int | None = None) -> dict[str, bool]:
-  """Compact orthogonal feature specialization for Pass 1 `sw_fast_pbr_glass*`."""
+  """2-variant uber specialization (`notex` / `tex`) for Pass 1 `sw_fast_pbr_glass*`."""
+  del out_bits
   if ctx is None:
-    return {
-      "textures": False,
-      "has_meshes": True,
-      "area_lights": True,
-      "soft_shadows": True,
-      "light_grid": False,
-      "light_cap_8": False,
-      "light_panels": True,
-      "clearcoat": True,
-      "diffuse_roughness": True,
-      "spp_multi": True,
-      "lean_shared": False,
-      "aniso": False,
-      "vis_lights": False,
-      "distortion": False,
-      "extra_aovs": False,
-    }
+    return {"textures": False}
   eff = ctx.effective
-  bits = ctx.buffers.layout.bits if out_bits is None else out_bits
-  shape_set = set(eff.shape_types)
-  has_grid = bool(eff.culling) or (0 < eff.light_cap < ctx.scene.nlight) or (ctx.scene.nlight > SW_FAST_MAX_LIGHTS)
-  use_tex = bool(eff.textures or eff.vertex_colors)
-  return {
-    "textures": use_tex,
-    "has_meshes": bool(shape_set & _SW_FAST_MESH_TYPES),
-    "area_lights": bool(eff.area_lights),
-    "soft_shadows": bool(eff.shadows and (eff.shadow_samples > 1 or eff.sun_disc)),
-    "light_grid": has_grid,
-    "light_cap_8": has_grid and eff.light_cap > 4,
-    "light_panels": bool(eff.light_panels),
-    "clearcoat": bool(eff.clearcoat),
-    "diffuse_roughness": bool(eff.diffuse_roughness),
-    "spp_multi": ctx.settings.aa.spp > 1,
-    "lean_shared": _is_lean_shared_core(ctx),
-    # Multi-layer glass loop inlines `eval_surface` inside `for _layer`; isotropic trilinear cuts
-    # cold compile from ~172 s to ~20 s and stack from 7.7 KB to ~2.5 KB with < 0.002 sRGB parity.
-    "aniso": False,
-    "vis_lights": bool(eff.visible_lights and ctx.settings.lighting.visible_lights),
-    "distortion": ctx.camera_model != primary.PINHOLE,
-    "extra_aovs": bool(bits & OUT_RICH_AOVS),
-  }
+  return {"textures": bool(eff.textures or eff.vertex_colors)}
 
 
 @functools.cache

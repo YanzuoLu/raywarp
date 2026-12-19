@@ -520,10 +520,10 @@ def _adaptive_ddgi_blend(
   peak_new = wp.max(new_rgb[0], wp.max(new_rgb[1], new_rgb[2]))
   peak_max = wp.max(peak_old, wp.max(peak_new, 1.0e-7))
   rel = max_diff / peak_max
-  if rel > 0.24:
-    t_drop = wp.clamp((rel - 0.24) / 0.22, 0.0, 1.0)
+  if rel > 0.45:
+    t_drop = wp.clamp((rel - 0.45) / 0.40, 0.0, 1.0)
     s_drop = t_drop * t_drop * (3.0 - 2.0 * t_drop)
-    h = h * (1.0 - s_drop) + 0.05 * s_drop
+    h = h * (1.0 - s_drop) + 0.35 * s_drop
   h_sky = wp.max(hysteresis, 0.98)
   mixed_rgb = new_rgb * (1.0 - h) + wp.vec3(old[0], old[1], old[2]) * h
   mixed_sky = new_sky * (1.0 - h_sky) + old[3] * h_sky

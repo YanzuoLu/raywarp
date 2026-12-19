@@ -125,6 +125,10 @@ def optix_rich_max_registers(
     if reflections or area_lights or light_grid:
       return 128
     return 96 if coated else 80
+  if program == "__raygen__fast_glass_opaque":
+    if area_lights or light_grid or coated or (arch == _ADA_ARCH and textured):
+      return 128
+    return 96
   if program in ("__raygen__fast_refl_bounce", "__raygen__fast_glass_bounce"):
     if area_lights or light_grid or coated or program == "__raygen__fast_glass_bounce":
       return 128

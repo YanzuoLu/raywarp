@@ -822,17 +822,15 @@ def _sw_store_primary_vis(cams: Cameras, disp: FastSwDispatch, worldid: int, adr
 
 
 @functools.cache
-def make_sw_fast_pbr_aov(  # noqa: C901, PLR0915 (lean 1-SPP inline AOV + distortion PBR kernel factory)
-  *, aniso: bool = False, vis_lights: bool = False
+def make_sw_fast_pbr_aov(  # noqa: C901, PLR0915 (2-variant inline AOV + distortion PBR factory)
+  *, aniso: bool = False
 ) -> wp.Kernel:
-  """Cached factory for `sw_fast_pbr_aov`: lean 1-SPP no-reflection, no-glass, no-LTC kernel
-  supporting inline extra AOVs (`normal`, `albedo`, `position`, `uv`, `roughness`, `metallic`,
-  `emission`, `semantic`, `material`), `distortion`/`fisheye` cameras, TAA jitter/motion,
-  anisotropic textures, and visible area lights (1 single launch/frame, zero scratch)."""
+  """Cached factory for `sw_fast_pbr_aov`: 2-variant (`iso`/`aniso`) 1-SPP no-reflection,
+  no-glass, no-LTC kernel supporting inline extra AOVs, `distortion`/`fisheye` cameras, TAA
+  jitter/motion, anisotropic textures, and visible area lights (1 single launch/frame)."""
   _record_sw_fast_compile()
   f = dataclasses.replace(_SW_FAST_TEX_FEATURES, anisotropy=toggles.TAPS_CAPACITY if aniso else 1)
-  k_tag = ("_aniso" if aniso else "") + ("_vl" if vis_lights else "")
-  k_name = f"sw_fast_pbr_aov{k_tag}"
+  k_name = "sw_fast_pbr_aov_aniso" if aniso else "sw_fast_pbr_aov"
   closest_fn, any_fn = query.make_trace(
     types=_SW_FAST_ALL_SHAPES,
     cull_backfaces=True,
@@ -953,16 +951,15 @@ def make_sw_fast_pbr_aov(  # noqa: C901, PLR0915 (lean 1-SPP inline AOV + distor
     rad = wp.vec3(0.0)
     covered = float(0.0)
     saw_vl = bool(False)
-    if wp.static(vis_lights):
-      if lit.nvisible > 0:
-        vl_lim = wp.where(hit.instance_id == -1, max_dist, hit.dist)
-        s_res = visible_lights.closest(lit.lights, lit.visible, lit.nvisible, worldid, origin, direction, vl_lim)
-        if s_res[3] > 0.0:
-          rad = wp.vec3(s_res[0], s_res[1], s_res[2])
-          covered = 1.0
-          saw_vl = True
-          if out_on(out.bits, wp.static(OUT_RICH_AOVS)):
-            _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, rad)
+    if lit.nvisible > 0:
+      vl_lim = wp.where(hit.instance_id == -1, max_dist, hit.dist)
+      s_res = visible_lights.closest(lit.lights, lit.visible, lit.nvisible, worldid, origin, direction, vl_lim)
+      if s_res[3] > 0.0:
+        rad = wp.vec3(s_res[0], s_res[1], s_res[2])
+        covered = 1.0
+        saw_vl = True
+        if out_on(out.bits, wp.static(OUT_RICH_AOVS)):
+          _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, rad)
 
     if not saw_vl and hit.instance_id == -1:
       if out_on(out.bits, wp.static(OUT_RICH_AOVS)):
@@ -1701,33 +1698,20 @@ def _make_sw_eval_area_with_base(  # noqa: C901, PLR0915 (compact 1-site LTC eva
   return _sw_eval_area_with_base
 
 
-def _sw_rich_features(
-  *,
-  textures: bool,
-  has_meshes: bool,
-  area_lights: bool,
-  light_panels: bool,
-  clearcoat: bool,
-  diffuse_roughness: bool,
-  lean_shared: bool,
-  refl_shadows: bool = True,
-  glass: bool = False,
-  aniso: bool = False,
-):
-  """Builds the specialized `Features` shared by Pass 1 (`refl`/`glass`) and Pass 2 (`bounce`)."""
-  shapes = _SW_FAST_MESH_SHAPES if has_meshes else _SW_FAST_PRIM_SHAPES
-  use_ordered = has_meshes
-  use_panels = light_panels and area_lights
-  base_f = _SW_FAST_TEX_FEATURES if textures else (_SW_FAST_MESH_FEATURES if has_meshes else _SW_FAST_PRIMS_FEATURES)
-  switches = _SW_FAST_BASE_SWITCHES | (toggles.LIGHT_PANELS if use_panels else 0)
+def _sw_rich_features(*, textures: bool, glass: bool = False, aniso: bool = False):
+  """Builds the lean uber-variant `Features` shared by Pass 1 (`refl`/`glass`) and Pass 2."""
+  shapes = _SW_FAST_MESH_SHAPES
+  use_ordered = True
+  base_f = _SW_FAST_TEX_FEATURES if textures else _SW_FAST_MESH_FEATURES
+  switches = _SW_FAST_BASE_SWITCHES | toggles.LIGHT_PANELS
   bound = (
     (_SW_FAST_TEX_BOUND if textures else _SW_FAST_BASE_BOUND)
-    | (toggles.CLASS_AREA if area_lights else 0)
+    | toggles.CLASS_AREA
     | toggles.CLASS_MATERIALS
     | toggles.high(
       toggles.MAT_REFLECTION
-      | (toggles.REFLECTION_SHADOWS if refl_shadows else 0)
-      | (toggles.MAT_DIFFUSE_ROUGHNESS if diffuse_roughness else 0)
+      | toggles.REFLECTION_SHADOWS
+      | toggles.MAT_DIFFUSE_ROUGHNESS
       | toggles.MAT_SPECULAR_WEIGHT
     )
   )
@@ -1751,15 +1735,15 @@ def _sw_rich_features(
     light_cap=0,
     hit_light_cap=0,
     run_counts=False,
-    area_lights=area_lights,
-    light_panels=use_panels,
-    clearcoat=clearcoat,
-    coat_normal=textures and clearcoat,
+    area_lights=True,
+    light_panels=True,
+    clearcoat=True,
+    coat_normal=textures,
     specular_weight=True,
-    diffuse_roughness=diffuse_roughness,
+    diffuse_roughness=True,
     reflection=True,
     glossy=1,
-    reflection_shadows=1 if refl_shadows else 0,
+    reflection_shadows=1,
     transparency=glass,
     transmissive=glass,
     refraction=glass,
@@ -1769,8 +1753,6 @@ def _sw_rich_features(
     switches=switches,
     bound=bound,
   )
-  if lean_shared:
-    f = dataclasses.replace(f, gi=False, env_lit=False, env_background=False)
   return f, shapes, use_ordered
 
 
@@ -1809,88 +1791,35 @@ def _sw_make_trace_pair(*, shapes: tuple[int, ...], use_ordered: bool, lean_shar
 def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primary kernel factory)
   *,
   textures: bool = True,
-  has_meshes: bool = True,
-  area_lights: bool = True,
-  soft_shadows: bool = True,
-  light_grid: bool = False,
-  light_cap_8: bool = False,
-  light_panels: bool = True,
-  clearcoat: bool = True,
-  diffuse_roughness: bool = True,
-  spp_multi: bool = True,
-  lean_shared: bool = False,
   aniso: bool = False,
-  vis_lights: bool = False,
-  distortion: bool = False,
-  extra_aovs: bool = False,
 ) -> wp.Kernel:
-  """Cached factory for Pass 1 (`sw_fast_pbr_refl*`): zero-reflection primary shading with
-  hoisted 13-float `_SwLtcBase`, fast scalar LightGrid, and compacted reflection queue emission."""
+  """Cached factory for Pass 1 (`sw_fast_pbr_refl*`): 3-variant uber specialization (`notex` /
+  `tex` / `tex_aniso`) with hoisted 13-float `_SwLtcBase`, runtime LightGrid + `light_cap` up to 8,
+  hard/soft shadow split, and compacted reflection queue emission."""
   _record_sw_fast_compile()
   use_aniso = textures and aniso
-  is_default = (
-    textures
-    and has_meshes
-    and area_lights
-    and soft_shadows
-    and not light_grid
-    and not light_cap_8
-    and light_panels
-    and clearcoat
-    and diffuse_roughness
-    and spp_multi
-    and not lean_shared
-    and not use_aniso
-    and not vis_lights
-    and not distortion
-    and not extra_aovs
-  )
-  if is_default:
+  if textures and not use_aniso:
     k_name = "sw_fast_pbr_refl"
+  elif textures:
+    k_name = "sw_fast_pbr_refl_aniso"
   else:
-    tag = (
-      ("t" if textures else "")
-      + ("n" if use_aniso else "")
-      + ("m" if has_meshes else "p")
-      + ("a" if area_lights else "")
-      + ("s" if soft_shadows else "")
-      + ("g8" if (light_grid and light_cap_8) else ("g" if light_grid else ""))
-      + ("e" if (light_panels and area_lights) else "")
-      + ("c" if clearcoat else "")
-      + ("d" if diffuse_roughness else "")
-      + ("x" if spp_multi else "")
-      + ("v" if vis_lights else "")
-      + ("k" if distortion else "")
-      + ("o" if extra_aovs else "")
-      + ("_lean" if lean_shared else "")
-    )
-    k_name = f"sw_fast_pbr_refl_{tag}"
+    k_name = "sw_fast_pbr_refl_notex"
 
-  f, shapes, use_ordered = _sw_rich_features(
-    textures=textures,
-    has_meshes=has_meshes,
-    area_lights=area_lights,
-    light_panels=light_panels,
-    clearcoat=clearcoat,
-    diffuse_roughness=diffuse_roughness,
-    lean_shared=lean_shared,
-    aniso=use_aniso,
-  )
-  use_area = area_lights
-  use_panels = light_panels and area_lights
-  closest, any_hit = _sw_make_trace_pair(shapes=shapes, use_ordered=use_ordered, lean_shared=lean_shared)
-  cam_ray, cam_cone = primary.make_camera_rays(primary.DISTORTION if distortion else primary.PINHOLE)
+  f, shapes, use_ordered = _sw_rich_features(textures=textures, glass=False, aniso=use_aniso)
+  closest, any_hit = _sw_make_trace_pair(shapes=shapes, use_ordered=use_ordered, lean_shared=False)
+  pinhole_ray, pinhole_cone = primary.make_camera_rays(primary.PINHOLE)
+  dist_ray, dist_cone = primary.make_camera_rays(primary.DISTORTION)
   eval_surface = make_eval_surface(f)
   shading_lobes = material.lobes_of(f)
   diffuse_ambient = ambient.make_diffuse_ambient(f)
   lobe_ambient = ambient.make_lobe_ambient(f)
   base_ambient = ambient.make_base_ambient(f)
-  deferred_layered = ambient.make_deferred_layered_ambient(f) if clearcoat else None
+  deferred_layered = ambient.make_deferred_layered_ambient(f)
   prepare_dominant = reflections.make_prepare_dominant_ray(anisotropy=False, bound=f.bound)
-  write_hit = first_hit.make_write_hit(f) if extra_aovs else None
+  write_hit = first_hit.make_write_hit(f)
   bg_fn = make_background(f)
   bsdf_eval = lighting.make_bsdf_eval(f)
-  eval_area_base = _make_sw_eval_area_with_base(f.bound, clearcoat, textures and clearcoat) if use_area else None
+  eval_area_base = _make_sw_eval_area_with_base(f.bound, True, textures)
   relative_emission = material.make_relative_emission(f)
   display_fn = make_display(graded=False)
   mod_opts = _sw_fast_module_options()
@@ -1911,11 +1840,11 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     world_exp: float,
     head_dir: wp.vec3,
   ) -> wp.vec3:
-    """Primary direct lighting: fast LightGrid + hoisted 13-float `_SwLtcBase` + hard shadows."""
+    """Primary direct lighting: runtime LightGrid/cap + hoisted `_SwLtcBase` + hard shadows."""
     p = env.params
     shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
     spotted = (lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
-    area_on = wp.static(use_area) and (lit.bits & wp.static(toggles.CLASS_AREA)) != 0
+    area_on = (lit.bits & wp.static(toggles.CLASS_AREA)) != 0
     head_on = (
       (geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0
       and p.headlight_intensity > 0.0
@@ -1923,32 +1852,24 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     )
 
     direct = wp.vec3(0.0)
-    cell = int(-1)
-    loop_start = int(0)
-    loop_end = lit.nlight
+    cell, loop_start, loop_end, far = _sw_cell_range(lit, worldid, point, normal)
     use_top = bool(False)
     top = _SwTopIds(-1)
-    rem_irrad = wp.vec3(0.0)
-    track_vis = wp.static(light_grid) and shadowed
+    rem_irrad = far
+    k_cap = wp.min(geo.rt.light_cap, wp.static(_SW_LIGHT_CAP_MAX))
+    if k_cap > 0 and (loop_end - loop_start) > k_cap:
+      if k_cap <= 4:
+        top, n_top, rem = _sw_rank_top4(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
+      else:
+        top, n_top, rem = _sw_rank_top8(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
+      rem_irrad = rem
+      use_top = True
+      loop_start = 0
+      loop_end = n_top
+    has_rem = use_top or cell != -1
+    track_vis = has_rem and shadowed
     shad_sum = wp.vec3(0.0)
     unsh_sum = wp.vec3(0.0)
-    if wp.static(light_grid):
-      cell, loop_start, loop_end, far = _sw_cell_range(lit, worldid, point, normal)
-      k_cap = wp.min(geo.rt.light_cap, wp.static(_SW_LIGHT_CAP_MAX if light_cap_8 else 4))
-      if k_cap > 0 and (loop_end - loop_start) > k_cap:
-        if wp.static(light_cap_8):
-          if k_cap <= 4:
-            top, n_top, rem = _sw_rank_top4(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
-          else:
-            top, n_top, rem = _sw_rank_top8(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
-        else:
-          top, n_top, rem = _sw_rank_top4(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
-        rem_irrad = rem
-        use_top = True
-        loop_start = 0
-        loop_end = n_top
-      else:
-        rem_irrad = far
 
     if head_on:
       h_light = punctual.headlight(p.headlight_color, p.headlight_intensity / world_exp, head_dir)
@@ -1960,9 +1881,7 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     has_ltc = bool(False)
     base_ltc = _SwLtcBase()
     for idx in range(loop_start, loop_end):
-      li = idx
-      if wp.static(light_grid):
-        li = _sw_top_light(top, idx) if use_top else _sw_cell_light(lit, cell, idx)
+      li = _sw_top_light(top, idx) if use_top else _sw_cell_light(lit, cell, idx)
       light = punctual.fetch(lit, worldid, li)
       if not light.active:
         continue
@@ -1971,57 +1890,53 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
       sh_dir = wp.vec3(0.0)
       sh_dist = float(0.0)
       did_area = False
-      if wp.static(use_area):
-        if area_on and light.shape != wp.static(area_lib.SHAPE_NONE):
-          did_area = True
-          # Check horizon/range window & hard shadow BEFORE building LTC frame or running
-          # `ellipse_integral`/`solve_cubic`: skips LTC on back-facing & shadowed pixels and
-          # keeps `c` off the live register set during `any_hit` BVH traversal.
-          al = area_lib.area_of(light)
-          win = area_lib.range_window(al, point, normal)
-          if win <= 0.0:
-            continue
-          if track_vis and light.cast_shadow:
-            if not wp.static(textures and clearcoat) and not has_ltc:
-              base_ltc = _sw_build_ltc_base(lit, lobes, normal, view, nov)
-              has_ltc = True
-            c_area = eval_area_base(lit, light, base_ltc, lobes, point, normal, view, nov, win)  # pyrefly: ignore[not-callable]
-            if wp.length_sq(c_area) == 0.0:
-              continue
-            unsh_sum += c_area
-            to_target = light.pos - sh_origin
-            d = wp.length(to_target)
-            if d > 0.0:
-              if wp.dot(to_target, normal) <= 0.0:
-                to_target = area_lib.horizon_fallback_point(al, normal) - sh_origin
-                d = wp.length(to_target)
-              if (
-                d > 0.0
-                and wp.dot(to_target, normal) > 0.0
-                and any_hit(geo, worldid, sh_origin, to_target / d, d * wp.static(area_lib.SHADOW_END))
-              ):
-                continue
-            direct += c_area
-            shad_sum += c_area
-            continue
-          if shadowed and light.cast_shadow:
-            to_target = light.pos - sh_origin
-            d = wp.length(to_target)
-            if d > 0.0:
-              if wp.dot(to_target, normal) <= 0.0:
-                to_target = area_lib.horizon_fallback_point(al, normal) - sh_origin
-                d = wp.length(to_target)
-              if (
-                d > 0.0
-                and wp.dot(to_target, normal) > 0.0
-                and any_hit(geo, worldid, sh_origin, to_target / d, d * wp.static(area_lib.SHADOW_END))
-              ):
-                continue
-          if not wp.static(textures and clearcoat) and not has_ltc:
+      if area_on and light.shape != wp.static(area_lib.SHAPE_NONE):
+        did_area = True
+        al = area_lib.area_of(light)
+        win = area_lib.range_window(al, point, normal)
+        if win <= 0.0:
+          continue
+        if track_vis and light.cast_shadow:
+          if not wp.static(textures) and not has_ltc:
             base_ltc = _sw_build_ltc_base(lit, lobes, normal, view, nov)
             has_ltc = True
-          direct += eval_area_base(lit, light, base_ltc, lobes, point, normal, view, nov, win)  # pyrefly: ignore[not-callable]
+          c_area = eval_area_base(lit, light, base_ltc, lobes, point, normal, view, nov, win)
+          if wp.length_sq(c_area) == 0.0:
+            continue
+          unsh_sum += c_area
+          to_target = light.pos - sh_origin
+          d = wp.length(to_target)
+          if d > 0.0:
+            if wp.dot(to_target, normal) <= 0.0:
+              to_target = area_lib.horizon_fallback_point(al, normal) - sh_origin
+              d = wp.length(to_target)
+            if (
+              d > 0.0
+              and wp.dot(to_target, normal) > 0.0
+              and any_hit(geo, worldid, sh_origin, to_target / d, d * wp.static(area_lib.SHADOW_END))
+            ):
+              continue
+          direct += c_area
+          shad_sum += c_area
           continue
+        if shadowed and light.cast_shadow:
+          to_target = light.pos - sh_origin
+          d = wp.length(to_target)
+          if d > 0.0:
+            if wp.dot(to_target, normal) <= 0.0:
+              to_target = area_lib.horizon_fallback_point(al, normal) - sh_origin
+              d = wp.length(to_target)
+            if (
+              d > 0.0
+              and wp.dot(to_target, normal) > 0.0
+              and any_hit(geo, worldid, sh_origin, to_target / d, d * wp.static(area_lib.SHADOW_END))
+            ):
+              continue
+        if not wp.static(textures) and not has_ltc:
+          base_ltc = _sw_build_ltc_base(lit, lobes, normal, view, nov)
+          has_ltc = True
+        direct += eval_area_base(lit, light, base_ltc, lobes, point, normal, view, nov, win)
+        continue
       if not did_area:
         l, dist, scale = punctual.eval_light(light, spotted, point, lit.falloff_floor)
         if wp.length_sq(scale) == 0.0:
@@ -2047,10 +1962,13 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
         direct += c
         if track_vis and light.cast_shadow:
           shad_sum += c
-    if wp.static(light_grid):
+    if has_rem:
       rem_rad = _sw_far_remainder(rem_irrad, lobes)
       if shadowed:
-        rem_rad = rem_rad * shadow_budget.visible_share(shad_sum, unsh_sum)
+        vis_share = wp.static(shadow_budget.BUDGET_REMAINDER_FLOOR) + wp.static(
+          1.0 - shadow_budget.BUDGET_REMAINDER_FLOOR
+        ) * shadow_budget.visible_share(shad_sum, unsh_sum)
+        rem_rad = rem_rad * vis_share
       direct += rem_rad
     return direct
 
@@ -2076,7 +1994,7 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     p = env.params
     shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
     spotted = (lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
-    area_on = wp.static(use_area) and (lit.bits & wp.static(toggles.CLASS_AREA)) != 0
+    area_on = (lit.bits & wp.static(toggles.CLASS_AREA)) != 0
     head_on = (
       (geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0
       and p.headlight_intensity > 0.0
@@ -2084,32 +2002,24 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     )
 
     direct = wp.vec3(0.0)
-    cell = int(-1)
-    loop_start = int(0)
-    loop_end = lit.nlight
+    cell, loop_start, loop_end, far = _sw_cell_range(lit, worldid, point, normal)
     use_top = bool(False)
     top = _SwTopIds(-1)
-    rem_irrad = wp.vec3(0.0)
-    track_vis = wp.static(light_grid) and shadowed
+    rem_irrad = far
+    k_cap = wp.min(geo.rt.light_cap, wp.static(_SW_LIGHT_CAP_MAX))
+    if k_cap > 0 and (loop_end - loop_start) > k_cap:
+      if k_cap <= 4:
+        top, n_top, rem = _sw_rank_top4(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
+      else:
+        top, n_top, rem = _sw_rank_top8(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
+      rem_irrad = rem
+      use_top = True
+      loop_start = 0
+      loop_end = n_top
+    has_rem = use_top or cell != -1
+    track_vis = has_rem and shadowed
     shad_sum = wp.vec3(0.0)
     unsh_sum = wp.vec3(0.0)
-    if wp.static(light_grid):
-      cell, loop_start, loop_end, far = _sw_cell_range(lit, worldid, point, normal)
-      k_cap = wp.min(geo.rt.light_cap, wp.static(_SW_LIGHT_CAP_MAX if light_cap_8 else 4))
-      if k_cap > 0 and (loop_end - loop_start) > k_cap:
-        if wp.static(light_cap_8):
-          if k_cap <= 4:
-            top, n_top, rem = _sw_rank_top4(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
-          else:
-            top, n_top, rem = _sw_rank_top8(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
-        else:
-          top, n_top, rem = _sw_rank_top4(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
-        rem_irrad = rem
-        use_top = True
-        loop_start = 0
-        loop_end = n_top
-      else:
-        rem_irrad = far
 
     if head_on:
       h_light = punctual.headlight(p.headlight_color, p.headlight_intensity / world_exp, head_dir)
@@ -2121,87 +2031,84 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     has_ltc = bool(False)
     base_ltc = _SwLtcBase()
     for idx in range(loop_start, loop_end):
-      li = idx
-      if wp.static(light_grid):
-        li = _sw_top_light(top, idx) if use_top else _sw_cell_light(lit, cell, idx)
+      li = _sw_top_light(top, idx) if use_top else _sw_cell_light(lit, cell, idx)
       light = punctual.fetch(lit, worldid, li)
       if not light.active:
         continue
       c = wp.vec3(0.0)
       did_area = False
-      if wp.static(use_area):
-        if area_on and light.shape != wp.static(area_lib.SHAPE_NONE):
-          did_area = True
-          if not wp.static(textures and clearcoat) and not has_ltc:
-            base_ltc = _sw_build_ltc_base(lit, lobes, normal, view, nov)
-            has_ltc = True
-          c = eval_area_base(lit, light, base_ltc, lobes, point, normal, view, nov, -1.0)  # pyrefly: ignore[not-callable]
-          if wp.length_sq(c) == 0.0:
-            continue
-          if shadowed and light.cast_shadow:
-            if track_vis:
-              unsh_sum += c
-            al = area_lib.area_of(light)
-            ns_sh = wp.max(geo.rt.shadow_samples, 1)
-            contrib = wp.vec3(0.0)
-            if ns_sh == 1:
-              to_target = al.center - sh_origin
+      if area_on and light.shape != wp.static(area_lib.SHAPE_NONE):
+        did_area = True
+        if not wp.static(textures) and not has_ltc:
+          base_ltc = _sw_build_ltc_base(lit, lobes, normal, view, nov)
+          has_ltc = True
+        c = eval_area_base(lit, light, base_ltc, lobes, point, normal, view, nov, -1.0)
+        if wp.length_sq(c) == 0.0:
+          continue
+        if shadowed and light.cast_shadow:
+          if track_vis:
+            unsh_sum += c
+          al = area_lib.area_of(light)
+          ns_sh = wp.max(geo.rt.shadow_samples, 1)
+          contrib = wp.vec3(0.0)
+          if ns_sh == 1:
+            to_target = al.center - sh_origin
+            d = wp.length(to_target)
+            if d > 0.0 and wp.dot(to_target, normal) <= 0.0:
+              to_target = area_lib.horizon_fallback_point(al, normal) - sh_origin
               d = wp.length(to_target)
-              if d > 0.0 and wp.dot(to_target, normal) <= 0.0:
-                to_target = area_lib.horizon_fallback_point(al, normal) - sh_origin
-                d = wp.length(to_target)
-              if (
-                d <= 0.0
-                or wp.dot(to_target, normal) <= 0.0
-                or not any_hit(geo, worldid, sh_origin, to_target / d, d * wp.static(area_lib.SHADOW_END))
-              ):
-                contrib = c
-            else:
-              pat = area_lib.pattern_of(sh_seed, sh_stream, lit.nlight, li, ns_sh)
-              is_rect = al.shape == wp.static(area_lib.SHAPE_RECT)
-              base_v = al.center - sh_origin
-              r_ax = al.axis_x * al.half[0]
-              r_ay = al.axis_y * al.half[1]
-              d2_ref = wp.max(wp.dot(base_v, base_v), 1.0e-8)
-              vis = float(0.0)
-              w_sum = float(0.0)
-              for s_i in range(ns_sh):
-                u_s = area_lib.pattern_point(pat, s_i)
-                to_t = (
-                  base_v + r_ax * (2.0 * u_s[0] - 1.0) + r_ay * (2.0 * u_s[1] - 1.0)
-                  if is_rect
-                  else area_lib.sample_curved(al, sh_origin, u_s) - sh_origin
-                )
-                d2 = wp.dot(to_t, to_t)
-                if d2 <= 0.0:
-                  vis += 1.0
-                  w_sum += 1.0
-                else:
-                  d = wp.sqrt(d2)
-                  r_dir = to_t / d
-                  cos_r = wp.dot(r_dir, normal)
-                  if cos_r > 0.0:
-                    ray_w = cos_r
-                    if is_rect:
-                      s_d = d2_ref / wp.max(d2, 1.0e-12)
-                      ray_w = cos_r * s_d * wp.sqrt(s_d)
-                    w_sum += ray_w
-                    if not any_hit(geo, worldid, sh_origin, r_dir, d * wp.static(area_lib.SHADOW_END)):
-                      vis += ray_w
-              if w_sum > 0.0:
-                contrib = c * (vis / w_sum)
-              else:
-                to_fb = area_lib.horizon_fallback_point(al, normal) - sh_origin
-                d_fb = wp.length(to_fb)
-                if d_fb <= 0.0 or wp.dot(to_fb, normal) <= 0.0:
-                  contrib = c
-                elif not any_hit(geo, worldid, sh_origin, to_fb / d_fb, d_fb * wp.static(area_lib.SHADOW_END)):
-                  contrib = c
-            direct += contrib
-            if track_vis:
-              shad_sum += contrib
+            if (
+              d <= 0.0
+              or wp.dot(to_target, normal) <= 0.0
+              or not any_hit(geo, worldid, sh_origin, to_target / d, d * wp.static(area_lib.SHADOW_END))
+            ):
+              contrib = c
           else:
-            direct += c
+            pat = area_lib.pattern_of(sh_seed, sh_stream, lit.nlight, li, ns_sh)
+            is_rect = al.shape == wp.static(area_lib.SHAPE_RECT)
+            base_v = al.center - sh_origin
+            r_ax = al.axis_x * al.half[0]
+            r_ay = al.axis_y * al.half[1]
+            d2_ref = wp.max(wp.dot(base_v, base_v), 1.0e-8)
+            vis = float(0.0)
+            w_sum = float(0.0)
+            for s_i in range(ns_sh):
+              u_s = area_lib.pattern_point(pat, s_i)
+              to_t = (
+                base_v + r_ax * (2.0 * u_s[0] - 1.0) + r_ay * (2.0 * u_s[1] - 1.0)
+                if is_rect
+                else area_lib.sample_curved(al, sh_origin, u_s) - sh_origin
+              )
+              d2 = wp.dot(to_t, to_t)
+              if d2 <= 0.0:
+                vis += 1.0
+                w_sum += 1.0
+              else:
+                d = wp.sqrt(d2)
+                r_dir = to_t / d
+                cos_r = wp.dot(r_dir, normal)
+                if cos_r > 0.0:
+                  ray_w = cos_r
+                  if is_rect:
+                    s_d = d2_ref / wp.max(d2, 1.0e-12)
+                    ray_w = cos_r * s_d * wp.sqrt(s_d)
+                  w_sum += ray_w
+                  if not any_hit(geo, worldid, sh_origin, r_dir, d * wp.static(area_lib.SHADOW_END)):
+                    vis += ray_w
+            if w_sum > 0.0:
+              contrib = c * (vis / w_sum)
+            else:
+              to_fb = area_lib.horizon_fallback_point(al, normal) - sh_origin
+              d_fb = wp.length(to_fb)
+              if d_fb <= 0.0 or wp.dot(to_fb, normal) <= 0.0:
+                contrib = c
+              elif not any_hit(geo, worldid, sh_origin, to_fb / d_fb, d_fb * wp.static(area_lib.SHADOW_END)):
+                contrib = c
+          direct += contrib
+          if track_vis:
+            shad_sum += contrib
+        else:
+          direct += c
       if not did_area:
         l, dist, scale = punctual.eval_light(light, spotted, point, lit.falloff_floor)
         if wp.length_sq(scale) == 0.0:
@@ -2263,10 +2170,13 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
             shad_sum += contrib
         else:
           direct += c
-    if wp.static(light_grid):
+    if has_rem:
       rem_rad = _sw_far_remainder(rem_irrad, lobes)
       if shadowed:
-        rem_rad = rem_rad * shadow_budget.visible_share(shad_sum, unsh_sum)
+        vis_share = wp.static(shadow_budget.BUDGET_REMAINDER_FLOOR) + wp.static(
+          1.0 - shadow_budget.BUDGET_REMAINDER_FLOOR
+        ) * shadow_budget.visible_share(shad_sum, unsh_sum)
+        rem_rad = rem_rad * vis_share
       direct += rem_rad
     return direct
 
@@ -2298,43 +2208,50 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     """Pass 1 inline primary shader: matte/sky pixels finish immediately; reflective pixels emit
     a compacted entry into `rq` for Pass 2 (`sw_fast_pbr_refl_bounce*`)."""
     slot = start_offset + wp.tid()
-    n_aa = wp.max(disp.spp, 1) if wp.static(spp_multi) else 1
-    if wp.static(spp_multi):
+    n_aa = wp.max(disp.spp, 1)
+    is_multi = n_aa > 1
+    want_rich = out_on(out.bits, wp.static(OUT_RICH_AOVS))
+    if is_multi:
       if slot >= disp.total_threads * n_aa * n_aa:
         return
-      worldid, pix, sub, sx, sy = _decode_sample_slot(cams, out, disp, slot, wp.static(extra_aovs))
+      worldid, pix, sub, sx, sy = _decode_sample_slot(cams, out, disp, slot, want_rich)
     else:
       if slot >= disp.total_threads:
         return
-      worldid, pix = _decode_pixel_slot(cams, out, disp, slot, wp.static(extra_aovs))
+      worldid, pix = _decode_pixel_slot(cams, out, disp, slot, want_rich)
       sub = 0
       sx = 0
       sy = 0
     if worldid < 0:
       return
-    if wp.static(spp_multi) and not pix.want_rgb and sub > 0:
+    if is_multi and not pix.want_rgb and sub > 0:
       return
-    if not wp.static(spp_multi):
+    if not is_multi:
       pix = _sw_apply_taa_jitter(cams, disp, worldid, pix)
 
-    if wp.static(spp_multi):
-      if sub == 0 and n_aa > 1 and disp.centred == 0 and pix.want_rgb and out_on(out.bits, wp.static(OUT_DEPTH | OUT_SEG)):
-        co, cd, cm, cax = cam_ray(cams, pix, 1, 0, 0)
+    is_dist = disp.cam_model == wp.static(CAM_DISTORTION)
+    if is_multi:
+      if sub == 0 and disp.centred == 0 and pix.want_rgb and out_on(out.bits, wp.static(OUT_DEPTH | OUT_SEG)):
+        if is_dist:
+          co, cd, cm, cax = dist_ray(cams, pix, 1, 0, 0)
+        else:
+          co, cd, cm, cax = pinhole_ray(cams, pix, 1, 0, 0)
         ch = closest(geo, worldid, co, cd, cm)
         primary.write_geometry(out, worldid, pix, ch, cax)
 
-    if wp.static(spp_multi):
-      if sub == 0 and (n_aa == 1 or disp.centred != 0 or not pix.want_rgb):
-        sd, rx, ry = 1, 0, 0
-      else:
-        sd, rx, ry = n_aa, sx, sy
+    if is_multi and not (sub == 0 and (disp.centred != 0 or not pix.want_rgb)):
+      sd, rx, ry = n_aa, sx, sy
     else:
       sd, rx, ry = 1, 0, 0
 
-    origin, direction, max_dist, depth_axis = cam_ray(cams, pix, sd, rx, ry)
-    pixel_spread, pixel_width = cam_cone(cams, pix)
+    if is_dist:
+      origin, direction, max_dist, depth_axis = dist_ray(cams, pix, sd, rx, ry)
+      pixel_spread, pixel_width = dist_cone(cams, pix)
+    else:
+      origin, direction, max_dist, depth_axis = pinhole_ray(cams, pix, sd, rx, ry)
+      pixel_spread, pixel_width = pinhole_cone(cams, pix)
 
-    if wp.static(spp_multi) and n_aa > 1 and sub > 0:
+    if is_multi and sub > 0:
       inv_aa = 1.0 / float(n_aa)
       prim_spread = pixel_spread * inv_aa
       prim_width = pixel_width * inv_aa
@@ -2344,81 +2261,75 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
 
     adr = camera.buffer_index(pix)
     head_dir = camera.headlight_dir(pix)
+    use_soft_sh = geo.rt.shadow_samples > 1 or geo.rt.sun_disc != 0
     sh_seed = int(0)
     sh_stream = int(0)
-    if wp.static(soft_shadows):
+    if use_soft_sh:
       sh_seed, sh_stream = _sw_shadow_seed_stream(cams, disp, worldid, pix, sub)
     p = env.params
 
     # Primary ray trace (ZERO reflection state live across BVH traversal!).
     hit = closest(geo, worldid, origin, direction, max_dist)
-    if not wp.static(spp_multi):
+    if not is_multi:
       _sw_store_primary_vis(cams, disp, worldid, adr, hit)
     if sub == 0:
-      if (not wp.static(spp_multi) or n_aa == 1 or disp.centred != 0 or not pix.want_rgb) and out_on(
-        out.bits, wp.static(OUT_DEPTH | OUT_SEG)
-      ):
+      if (not is_multi or disp.centred != 0 or not pix.want_rgb) and out_on(out.bits, wp.static(OUT_DEPTH | OUT_SEG)):
         primary.write_geometry(out, worldid, pix, hit, depth_axis)
-      if wp.static(extra_aovs):
-        if out_on(out.bits, wp.static(OUT_RICH_AOVS)):
-          write_hit(geo, out, worldid, adr, hit, origin, direction)  # pyrefly: ignore[not-callable]
+      if want_rich:
+        write_hit(geo, out, worldid, adr, hit, origin, direction)
       if not pix.want_rgb:
-        if wp.static(extra_aovs):
-          if out_on(out.bits, wp.static(OUT_RICH_AOVS)):
-            if hit.instance_id == -1:
-              _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
-            else:
-              pt_a = origin + direction * hit.dist
-              cn_a = prim_width + prim_spread * hit.dist
-              sf_a, nm_a = eval_surface(geo, mats, worldid, hit, pt_a, direction, cn_a)
-              em_a = emission_radiance(
-                sf_a.emissive, exposure_at(env.exposure, worldid), relative_emission(p.relative_emission, sf_a)
-              )
-              _write_rich_surface_aovs(
-                out, worldid, adr, sf_a.base_color, nm_a, sf_a.perceptual_roughness, sf_a.metallic, em_a
-              )
+        if want_rich:
+          if hit.instance_id == -1:
+            _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
+          else:
+            pt_a = origin + direction * hit.dist
+            cn_a = prim_width + prim_spread * hit.dist
+            sf_a, nm_a = eval_surface(geo, mats, worldid, hit, pt_a, direction, cn_a)
+            em_a = emission_radiance(
+              sf_a.emissive, exposure_at(env.exposure, worldid), relative_emission(p.relative_emission, sf_a)
+            )
+            _write_rich_surface_aovs(
+              out, worldid, adr, sf_a.base_color, nm_a, sf_a.perceptual_roughness, sf_a.metallic, em_a
+            )
         return
 
-    if wp.static(vis_lights):
-      if lit.nvisible > 0:
-        vl_lim = wp.where(hit.instance_id == -1, max_dist, hit.dist)
-        s_res = visible_lights.closest(lit.lights, lit.visible, lit.nvisible, worldid, origin, direction, vl_lim)
-        if s_res[3] > 0.0:
-          vl_rad = wp.vec3(s_res[0], s_res[1], s_res[2])
-          if wp.static(extra_aovs):
-            if sub == 0 and out_on(out.bits, wp.static(OUT_RICH_AOVS)):
-              _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, vl_rad)
-          if wp.static(spp_multi) and n_aa > 1:
-            acc_idx = worldid * disp.npix_world + adr
-            _atomic_add_vec3(accum_hdr, acc_idx, vl_rad)
-            if out_on(out.bits, wp.static(OUT_ALPHA)):
-              _atomic_add_f32(accum_cov, acc_idx, 1.0)
-            return
-          if out_on(out.bits, wp.static(OUT_HDR)):
-            store_hdr(out, worldid, adr, vl_rad)
-          if p.skip_display != 1:
-            exposure = inline_exposure(
-              p.skip_display,
-              env.view_exposure,
-              cams.lens.shape[0],
-              worldid,
-              pix.camid,
-              pix.lens.exposure,
-              exposure_at(env.exposure, worldid) * pix.lens.exposure,
-            )
-            shown = display_fn(env, worldid, vl_rad * exposure)
-            write_display(out, worldid, adr, pix.lens.adr, pix.width * pix.height, shown, display_coverage(out, 1.0, 1.0))
-          elif out_on(out.bits, wp.static(OUT_ALPHA)):
-            alpha = display_coverage(out, 1.0, 1.0)
-            u32s(out, out.table.rgb)[worldid, adr] = wp.uint32(int(wp.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24)
+    if lit.nvisible > 0:
+      vl_lim = wp.where(hit.instance_id == -1, max_dist, hit.dist)
+      s_res = visible_lights.closest(lit.lights, lit.visible, lit.nvisible, worldid, origin, direction, vl_lim)
+      if s_res[3] > 0.0:
+        vl_rad = wp.vec3(s_res[0], s_res[1], s_res[2])
+        if want_rich and sub == 0:
+          _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, vl_rad)
+        if is_multi:
+          acc_idx = worldid * disp.npix_world + adr
+          _atomic_add_vec3(accum_hdr, acc_idx, vl_rad)
+          if out_on(out.bits, wp.static(OUT_ALPHA)):
+            _atomic_add_f32(accum_cov, acc_idx, 1.0)
           return
+        if out_on(out.bits, wp.static(OUT_HDR)):
+          store_hdr(out, worldid, adr, vl_rad)
+        if p.skip_display != 1:
+          exposure = inline_exposure(
+            p.skip_display,
+            env.view_exposure,
+            cams.lens.shape[0],
+            worldid,
+            pix.camid,
+            pix.lens.exposure,
+            exposure_at(env.exposure, worldid) * pix.lens.exposure,
+          )
+          shown = display_fn(env, worldid, vl_rad * exposure)
+          write_display(out, worldid, adr, pix.lens.adr, pix.width * pix.height, shown, display_coverage(out, 1.0, 1.0))
+        elif out_on(out.bits, wp.static(OUT_ALPHA)):
+          alpha = display_coverage(out, 1.0, 1.0)
+          u32s(out, out.table.rgb)[worldid, adr] = wp.uint32(int(wp.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24)
+        return
 
     if hit.instance_id == -1:
-      if wp.static(extra_aovs):
-        if sub == 0 and out_on(out.bits, wp.static(OUT_RICH_AOVS)):
-          _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
+      if want_rich and sub == 0:
+        _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
       rad = bg_fn(env, p, worldid, direction, prim_spread, True)
-      if wp.static(spp_multi) and n_aa > 1:
+      if is_multi:
         _atomic_add_vec3(accum_hdr, worldid * disp.npix_world + adr, rad)
         return
       if out_on(out.bits, wp.static(OUT_HDR)):
@@ -2450,15 +2361,13 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     world_exp = exposure_at(env.exposure, worldid)
 
     emissive_val = surf.emissive
-    if wp.static(clearcoat):
-      if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
-        emissive_val = coat_emission(lobes, emissive_val)
+    if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
+      emissive_val = coat_emission(lobes, emissive_val)
     rad = emission_radiance(emissive_val, world_exp, relative_emission(p.relative_emission, surf))
-    if wp.static(extra_aovs):
-      if sub == 0 and out_on(out.bits, wp.static(OUT_RICH_AOVS)):
-        _write_rich_surface_aovs(out, worldid, adr, surf.base_color, normal, surf.perceptual_roughness, surf.metallic, rad)
+    if want_rich and sub == 0:
+      _write_rich_surface_aovs(out, worldid, adr, surf.base_color, normal, surf.perceptual_roughness, surf.metallic, rad)
 
-    if wp.static(soft_shadows):
+    if use_soft_sh:
       rad += _eval_direct_soft(
         geo, lit, env, worldid, lobes, point, normal, surf.origin, view, nov, world_exp, head_dir, sh_seed, sh_stream
       )
@@ -2515,34 +2424,31 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     coat_spread = float(0.0)
     coat_open = wp.vec3(0.0)
     coat_weight = wp.vec3(0.0)
-    if wp.static(clearcoat):
-      if (lobes.bits & wp.static(toggles.CLASS_COAT | toggles.CLASS_LAYERS)) != 0:
-        cw = float(0.0)
-        if (lobes.bits & wp.static(toggles.CLASS_COAT)) != 0 and lobes.coat > 0.0:
-          cn = lobes.coat_normal if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0 else normal
-          cw, cdir, cspr = reflections.prepare_coat_ray(p, lobes, surf.outward, cn, view, prim_spread)
-          if cw > 0.0:
-            cw = refl_fade.smooth_reflection_weight(
-              cw,
-              lobes.coat_roughness,
-              p.reflection_max_roughness,
-              p.reflection_fade_roughness,
-              wp.dot(cdir, surf.outward),
-            )
-          if cw > 0.0:
-            coat_dir = cdir
-            coat_spread = cspr
-        indirect, b_wt, c_open, c_wt = deferred_layered(  # pyrefly: ignore[not-callable]
-          env, worldid, lobes, surf, point, normal, view, nov, fill, probes, prim_spread, base, base_spec_gain, cw
-        )
-        base_weight = b_wt if bw > 0.0 else wp.vec3(0.0)
-        coat_open = c_open
-        coat_weight = c_wt if cw > 0.0 else wp.vec3(0.0)
+    if (lobes.bits & wp.static(toggles.CLASS_COAT | toggles.CLASS_LAYERS)) != 0:
+      cw = float(0.0)
+      if (lobes.bits & wp.static(toggles.CLASS_COAT)) != 0 and lobes.coat > 0.0:
+        cn = lobes.coat_normal if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0 else normal
+        cw, cdir, cspr = reflections.prepare_coat_ray(p, lobes, surf.outward, cn, view, prim_spread)
+        if cw > 0.0:
+          cw = refl_fade.smooth_reflection_weight(
+            cw,
+            lobes.coat_roughness,
+            p.reflection_max_roughness,
+            p.reflection_fade_roughness,
+            wp.dot(cdir, surf.outward),
+          )
+        if cw > 0.0:
+          coat_dir = cdir
+          coat_spread = cspr
+      indirect, b_wt, c_open, c_wt = deferred_layered(
+        env, worldid, lobes, surf, point, normal, view, nov, fill, probes, prim_spread, base, base_spec_gain, cw
+      )
+      base_weight = b_wt if bw > 0.0 else wp.vec3(0.0)
+      coat_open = c_open
+      coat_weight = c_wt if cw > 0.0 else wp.vec3(0.0)
     rad += indirect
 
-    need_refl = wp.length_sq(base_weight) > 0.0
-    if wp.static(clearcoat):
-      need_refl = need_refl or wp.length_sq(coat_weight) > 0.0
+    need_refl = wp.length_sq(base_weight) > 0.0 or wp.length_sq(coat_weight) > 0.0
 
     if need_refl:
       slot_q = wp.atomic_add(rq.count, 0, 1)
@@ -2552,7 +2458,7 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
         rq.cam_lens[slot_q] = wp.vec3i(pix.camid, pix.lens.adr, pix.width * pix.height)
         rq.prim_rad[slot_q] = rad
         rq.refl_origin[slot_q] = surf.origin
-        if wp.static(use_panels):
+        if slot_q < rq.prim_point.shape[0]:
           rq.prim_point[slot_q] = point
           rq.prim_normal[slot_q] = pack_unit(normal)
         rq.head_dir[slot_q] = pack_unit(head_dir)
@@ -2560,12 +2466,12 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
         rq.ray_dir[slot_q] = bdir
         rq.open_rgb[slot_q] = unoccluded
         rq.weight[slot_q] = base_weight
-        if wp.static(clearcoat):
+        if slot_q < rq.coat_weight.shape[0]:
           rq.coat_dir[slot_q] = coat_dir
           rq.coat_spread[slot_q] = coat_spread
           rq.coat_open[slot_q] = coat_open
           rq.coat_weight[slot_q] = coat_weight
-        if wp.static(spp_multi) and n_aa > 1:
+        if is_multi:
           acc_idx = worldid * disp.npix_world + adr
           _atomic_add_vec3(accum_hdr, acc_idx, rad)
           if out_on(out.bits, wp.static(OUT_ALPHA)):
@@ -2573,7 +2479,7 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
         return
       rad += wp.cw_mul(unoccluded, base_weight) + wp.cw_mul(coat_open, coat_weight)
 
-    if wp.static(spp_multi) and n_aa > 1:
+    if is_multi:
       acc_idx = worldid * disp.npix_world + adr
       _atomic_add_vec3(accum_hdr, acc_idx, rad)
       if out_on(out.bits, wp.static(OUT_ALPHA)):
@@ -2605,92 +2511,36 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
 def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compacted reflection bounce factory)
   *,
   textures: bool = True,
-  has_meshes: bool = True,
-  area_lights: bool = True,
-  light_grid: bool = False,
-  light_cap_8: bool = False,
-  light_panels: bool = True,
-  clearcoat: bool = True,
-  diffuse_roughness: bool = True,
-  refl_shadows: bool = False,
-  use_accum: bool = False,
   glass: bool = False,
-  lean_shared: bool = False,
-  aniso: bool = False,
 ) -> wp.Kernel:
-  """Cached factory for Pass 2 (`sw_fast_pbr_refl_bounce*`): 100%-coherent compacted reflection
-  tracing & hit shading shared by `sw_fast_pbr_refl*` and `sw_fast_pbr_glass*`.
-
-  When `refl_shadows=False` (default `BALANCED`/`QUALITY`), zero `any_hit` shadow BVH code is
-  compiled into Pass 2.
-  """
+  """Cached factory for Pass 2 (`sw_fast_pbr_refl_bounce*`): 3-variant uber specialization
+  (`notex` / `tex` / `glass`) shared by `sw_fast_pbr_refl*` and `sw_fast_pbr_glass*`."""
   _record_sw_fast_compile()
-  use_aniso = textures and aniso
-  is_default = (
-    textures
-    and has_meshes
-    and area_lights
-    and not light_grid
-    and not light_cap_8
-    and light_panels
-    and clearcoat
-    and diffuse_roughness
-    and not refl_shadows
-    and not use_accum
-    and not glass
-    and not lean_shared
-    and not use_aniso
-  )
-  if is_default:
+  if glass:
+    k_name = "sw_fast_pbr_refl_bounce_glass"
+  elif textures:
     k_name = "sw_fast_pbr_refl_bounce"
   else:
-    tag = (
-      ("t" if textures else "")
-      + ("n" if use_aniso else "")
-      + ("m" if has_meshes else "p")
-      + ("a" if area_lights else "")
-      + ("g8" if (light_grid and light_cap_8) else ("g" if light_grid else ""))
-      + ("e" if (light_panels and area_lights) else "")
-      + ("c" if clearcoat else "")
-      + ("d" if diffuse_roughness else "")
-      + ("r" if refl_shadows else "")
-      + ("u" if use_accum else "")
-      + ("l" if glass else "")
-      + ("_lean" if lean_shared else "")
-    )
-    k_name = f"sw_fast_pbr_refl_bounce_{tag}"
+    k_name = "sw_fast_pbr_refl_bounce_notex"
 
-  f, shapes, use_ordered = _sw_rich_features(
-    textures=textures,
-    has_meshes=has_meshes,
-    area_lights=area_lights,
-    light_panels=light_panels,
-    clearcoat=clearcoat,
-    diffuse_roughness=diffuse_roughness,
-    lean_shared=lean_shared,
-    refl_shadows=refl_shadows,
-    glass=glass,
-    aniso=use_aniso,
-  )
-  use_area = area_lights
-  use_panels = light_panels and area_lights
-  closest, any_hit = _sw_make_trace_pair(shapes=shapes, use_ordered=use_ordered, lean_shared=lean_shared)
+  f, shapes, use_ordered = _sw_rich_features(textures=textures, glass=glass, aniso=False)
+  closest, any_hit = _sw_make_trace_pair(shapes=shapes, use_ordered=use_ordered, lean_shared=False)
   shadow_fn = (
     query.widen(
       query.make_shadow(
         types=shapes,
-        trees=_SW_FAST_SHARED_TREES if lean_shared else _SW_FAST_TREES,
+        trees=_SW_FAST_TREES,
         cull_backfaces=True,
-        two_sided=not lean_shared,
+        two_sided=True,
         counted=False,
         alpha=None,
-        switches=0 if lean_shared else toggles.BACKFACE_CULLING,
-        bound=0 if lean_shared else (toggles.GEO_ALL | toggles.SCENE_TWO_SIDED),
+        switches=toggles.BACKFACE_CULLING,
+        bound=toggles.GEO_ALL | toggles.SCENE_TWO_SIDED,
         world_optics=False,
         switch_translucent=True,
       )
     )
-    if (glass and refl_shadows)
+    if glass
     else None
   )
   eval_surface = make_eval_surface(f)
@@ -2698,11 +2548,10 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
   diffuse_ambient = ambient.make_diffuse_ambient(f)
   lobe_ambient = ambient.make_lobe_ambient(f)
   base_ambient = ambient.make_base_ambient(f)
-  layered_ambient = ambient.make_layered_ambient(f) if clearcoat else None
+  layered_ambient = ambient.make_layered_ambient(f)
   bsdf_eval = lighting.make_bsdf_eval(f)
-  eval_area_base = _make_sw_eval_area_with_base(f.bound, clearcoat, textures and clearcoat) if use_area else None
+  eval_area_base = _make_sw_eval_area_with_base(f.bound, True, textures)
   relative_emission = material.make_relative_emission(f)
-  panel_emissive = reflections._make_panel_emissive(f) if (use_panels and not light_grid) else None
   display_fn = make_display(graded=False)
   mod_opts = _sw_fast_module_options()
 
@@ -2723,7 +2572,7 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
     prim_normal: wp.vec3,
     head_dir: wp.vec3,
   ) -> wp.vec3:
-    """Traces and shades one reflection ray (zero `any_hit` compiled when `refl_shadows=False`)."""
+    """Traces and shades one reflection ray."""
     hit = closest(geo, worldid, refl_org, refl_dir, float(MJ_MAXVAL))
     if hit.instance_id == -1:
       return open_rgb
@@ -2737,20 +2586,24 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
     world_exp = exposure_at(env.exposure, worldid)
 
     emissive_val = surf.emissive
-    if wp.static(use_panels):
-      if wp.static(light_grid):
-        if (lit.bits & wp.static(toggles.CLASS_AREA)) != 0 and (p.rt.flags & wp.static(toggles.LIGHT_PANELS)) != 0:
-          if hit.instance_id >= 0 and hit.instance_id < mats.instance_emitter_light.shape[0]:
-            eli = mats.instance_emitter_light[hit.instance_id]
-            if eli >= 0 and _sw_light_is_exact(geo, lit, worldid, eli, prim_point, prim_normal):
-              emissive_val = wp.vec3(0.0)
-      else:
-        emissive_val = panel_emissive(  # pyrefly: ignore[not-callable]
-          geo, mats, lit, worldid, hit.instance_id, prim_point, prim_normal, emissive_val
-        )
-    if wp.static(clearcoat):
-      if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
-        emissive_val = coat_emission(lobes, emissive_val)
+    if (
+      (lit.bits & wp.static(toggles.CLASS_AREA)) != 0
+      and (p.rt.flags & wp.static(toggles.LIGHT_PANELS)) != 0
+      and emissive_val[0] + emissive_val[1] + emissive_val[2] > 0.0
+      and hit.instance_id >= 0
+      and hit.instance_id < mats.instance_emitter_light.shape[0]
+    ):
+      eli = mats.instance_emitter_light[hit.instance_id]
+      if eli >= 0:
+        panel = punctual.fetch(lit, worldid, eli)
+        if (
+          panel.active
+          and wp.dot(prim_point - panel.pos, panel.dir) > 0.0
+          and _sw_light_is_exact(geo, lit, worldid, eli, prim_point, prim_normal)
+        ):
+          emissive_val = wp.vec3(0.0)
+    if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
+      emissive_val = coat_emission(lobes, emissive_val)
     emitted = emission_radiance(emissive_val, world_exp, relative_emission(p.relative_emission, surf))
 
     ao_micro = surf.occlusion
@@ -2778,14 +2631,13 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
     if (lobes.bits & wp.static(toggles.SCENE_HORIZON_FADE)) != 0:
       specular = specular * ambient.horizon_fade(view, normal, surf.outward)
     indirect = base_ambient(lobes, nov, irradiance, specular)
-    if wp.static(clearcoat):
-      if (lobes.bits & wp.static(toggles.CLASS_COAT)) != 0 and lobes.coat > 0.0:
-        indirect = layered_ambient(  # pyrefly: ignore[not-callable]
-          env, worldid, lobes, surf, point, normal, view, nov, fill, probes, refl_spread, indirect
-        )
+    if (lobes.bits & wp.static(toggles.CLASS_COAT)) != 0 and lobes.coat > 0.0:
+      indirect = layered_ambient(
+        env, worldid, lobes, surf, point, normal, view, nov, fill, probes, refl_spread, indirect
+      )
 
     spotted = (lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
-    area_on = wp.static(use_area) and (lit.bits & wp.static(toggles.CLASS_AREA)) != 0
+    area_on = (lit.bits & wp.static(toggles.CLASS_AREA)) != 0
     head_on = (
       (geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0
       and p.headlight_intensity > 0.0
@@ -2793,36 +2645,25 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
     )
     shadows_on = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
     sun = reflections.sun_visibility(sky_seen)
-    sun_shadow = False
-    tinted_sh = False
-    if wp.static(refl_shadows):
-      sun_shadow = geo.rt.reflection_shadows != 0 and shadows_on
-      if wp.static(glass):
-        tinted_sh = (geo.rt.flags & wp.static(THIN_TINTED_SHADOWS)) != 0
+    sun_shadow = geo.rt.reflection_shadows != 0 and shadows_on
+    tinted_sh = wp.static(glass) and (geo.rt.flags & wp.static(THIN_TINTED_SHADOWS)) != 0
 
     direct = wp.vec3(0.0)
-    cell = int(-1)
-    loop_start = int(0)
-    loop_end = lit.nlight
+    cell, loop_start, loop_end, far = _sw_cell_range(lit, worldid, point, normal)
     use_top = bool(False)
     top = _SwTopIds(-1)
-    if wp.static(light_grid):
-      cell, loop_start, loop_end, far = _sw_cell_range(lit, worldid, point, normal)
-      k_cap = wp.min(geo.rt.hit_light_cap, wp.static(_SW_LIGHT_CAP_MAX if light_cap_8 else 4))
-      if k_cap > 0 and (loop_end - loop_start) > k_cap:
-        if wp.static(light_cap_8):
-          if k_cap <= 4:
-            top, n_top, rem = _sw_rank_top4(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
-          else:
-            top, n_top, rem = _sw_rank_top8(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
-        else:
-          top, n_top, rem = _sw_rank_top4(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
-        direct += _sw_far_remainder(rem, lobes)
-        use_top = True
-        loop_start = 0
-        loop_end = n_top
+    k_cap = wp.min(geo.rt.hit_light_cap, wp.static(_SW_LIGHT_CAP_MAX))
+    if k_cap > 0 and (loop_end - loop_start) > k_cap:
+      if k_cap <= 4:
+        top, n_top, rem = _sw_rank_top4(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
       else:
-        direct += _sw_far_remainder(far, lobes)
+        top, n_top, rem = _sw_rank_top8(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
+      direct += _sw_far_remainder(rem, lobes)
+      use_top = True
+      loop_start = 0
+      loop_end = n_top
+    elif cell != -1:
+      direct += _sw_far_remainder(far, lobes)
 
     if head_on:
       h_light = punctual.headlight(p.headlight_color, p.headlight_intensity / world_exp, head_dir)
@@ -2834,20 +2675,17 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
     has_ltc = bool(False)
     base_ltc = _SwLtcBase()
     for idx in range(loop_start, loop_end):
-      li = idx
-      if wp.static(light_grid):
-        li = _sw_top_light(top, idx) if use_top else _sw_cell_light(lit, cell, idx)
+      li = _sw_top_light(top, idx) if use_top else _sw_cell_light(lit, cell, idx)
       light = punctual.fetch(lit, worldid, li)
       if not light.active:
         continue
       did_area = False
-      if wp.static(use_area):
-        if area_on and light.shape != wp.static(area_lib.SHAPE_NONE):
-          did_area = True
-          if not wp.static(textures and clearcoat) and not has_ltc:
-            base_ltc = _sw_build_ltc_base(lit, lobes, normal, view, nov)
-            has_ltc = True
-          direct += eval_area_base(lit, light, base_ltc, lobes, point, normal, view, nov, -1.0)  # pyrefly: ignore[not-callable]
+      if area_on and light.shape != wp.static(area_lib.SHAPE_NONE):
+        did_area = True
+        if not wp.static(textures) and not has_ltc:
+          base_ltc = _sw_build_ltc_base(lit, lobes, normal, view, nov)
+          has_ltc = True
+        direct += eval_area_base(lit, light, base_ltc, lobes, point, normal, view, nov, -1.0)
       if not did_area:
         l, dist, scale = punctual.eval_light(light, spotted, point, lit.falloff_floor)
         if wp.length_sq(scale) == 0.0:
@@ -2860,15 +2698,12 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
         if wp.length_sq(c) == 0.0:
           continue
         if shadows_on and light.cast_shadow and light.type == wp.static(punctual.LIGHT_DIRECTIONAL):
-          if wp.static(refl_shadows):
-            if sun_shadow:
-              if wp.static(glass):
-                vis_sh = shadow_fn(geo, worldid, surf.origin, l, wp.static(UNBOUNDED_SHADOW_DIST))  # pyrefly: ignore[not-callable]
-                direct += wp.cw_mul(c, vis_sh if tinted_sh else wp.vec3(vis_sh[0]))
-              elif not any_hit(geo, worldid, surf.origin, l, wp.static(UNBOUNDED_SHADOW_DIST)):
-                direct += c
-            else:
-              direct += c * sun
+          if sun_shadow:
+            if wp.static(glass):
+              vis_sh = shadow_fn(geo, worldid, surf.origin, l, wp.static(UNBOUNDED_SHADOW_DIST))  # pyrefly: ignore[not-callable]
+              direct += wp.cw_mul(c, vis_sh if tinted_sh else wp.vec3(vis_sh[0]))
+            elif not any_hit(geo, worldid, surf.origin, l, wp.static(UNBOUNDED_SHADOW_DIST)):
+              direct += c
           else:
             direct += c * sun
         else:
@@ -2916,6 +2751,9 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
     """Pass 2 grid-stride reflection bounce kernel: 100% compacted, CUDA-graph safe."""
     n = wp.min(rq.count[0], rq.capacity)
     step = wp.max(stride, 1)
+    use_accum = wp.static(glass) or disp.spp > 1
+    pan_len = rq.prim_point.shape[0]
+    coat_len = rq.coat_weight.shape[0]
     i = wp.tid()
     while i < n:
       worldid = rq.worldid[i]
@@ -2928,8 +2766,8 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
       cs = rq.cone_spread[i]
       prim_cone = cs[0]
       base_spread = cs[1]
-      prim_point = rq.prim_point[i] if wp.static(use_panels) else wp.vec3(0.0)
-      prim_normal = unpack_unit(rq.prim_normal[i]) if wp.static(use_panels) else wp.vec3(0.0, 0.0, 1.0)
+      prim_point = rq.prim_point[i] if i < pan_len else wp.vec3(0.0)
+      prim_normal = unpack_unit(rq.prim_normal[i]) if i < pan_len else wp.vec3(0.0, 0.0, 1.0)
       head_dir = unpack_unit(rq.head_dir[i])
       base_w = rq.weight[i]
       refl_rad = wp.vec3(0.0)
@@ -2950,7 +2788,7 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
           head_dir,
         )
         refl_rad += wp.cw_mul(hit_rad, base_w)
-      if wp.static(clearcoat):
+      if i < coat_len:
         coat_w = rq.coat_weight[i]
         if wp.length_sq(coat_w) > 0.0:
           coat_rad = _shade_bounce_ray(
@@ -2970,7 +2808,7 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
           )
           refl_rad += wp.cw_mul(coat_rad, coat_w)
 
-      if wp.static(use_accum):
+      if use_accum:
         _atomic_add_vec3(accum_hdr, worldid * disp.npix_world + adr, refl_rad)
       else:
         rad = rq.prim_rad[i] + refl_rad
@@ -3002,145 +2840,55 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
 def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass/translucent kernel factory)
   *,
   textures: bool = False,
-  has_meshes: bool = True,
-  area_lights: bool = True,
-  soft_shadows: bool = True,
-  light_grid: bool = False,
-  light_cap_8: bool = False,
-  light_panels: bool = True,
-  clearcoat: bool = True,
-  diffuse_roughness: bool = True,
-  spp_multi: bool = True,
-  lean_shared: bool = False,
-  aniso: bool = False,
-  vis_lights: bool = False,
-  distortion: bool = False,
-  extra_aovs: bool = False,
 ) -> wp.Kernel:
-  """Cached factory for Pass 1 (`sw_fast_pbr_glass*`): translucent & solid glass layers +
-  Beer-Lambert + tinted/soft shadows, emitting reflections to `sw_fast_pbr_refl_bounce*`."""
+  """Cached factory for Pass 1 (`sw_fast_pbr_glass*`): 2-variant uber specialization (`notex` /
+  `tex`) for translucent & solid glass layers + Beer-Lambert + tinted/soft shadows, emitting
+  reflections to `sw_fast_pbr_refl_bounce_glass`."""
   _record_sw_fast_compile()
-  use_aniso = textures and aniso
-  is_default = (
-    not textures
-    and has_meshes
-    and area_lights
-    and soft_shadows
-    and not light_grid
-    and not light_cap_8
-    and light_panels
-    and clearcoat
-    and diffuse_roughness
-    and spp_multi
-    and not lean_shared
-    and not use_aniso
-    and not vis_lights
-    and not distortion
-    and not extra_aovs
-  )
-  if is_default:
-    k_name = "sw_fast_pbr_glass"
-  else:
-    tag = (
-      ("t" if textures else "")
-      + ("n" if use_aniso else "")
-      + ("m" if has_meshes else "p")
-      + ("a" if area_lights else "")
-      + ("s" if soft_shadows else "")
-      + ("g8" if (light_grid and light_cap_8) else ("g" if light_grid else ""))
-      + ("e" if (light_panels and area_lights) else "")
-      + ("c" if clearcoat else "")
-      + ("d" if diffuse_roughness else "")
-      + ("x" if spp_multi else "")
-      + ("v" if vis_lights else "")
-      + ("k" if distortion else "")
-      + ("o" if extra_aovs else "")
-      + ("_lean" if lean_shared else "")
-    )
-    k_name = f"sw_fast_pbr_glass_{tag}"
+  k_name = "sw_fast_pbr_glass_tex" if textures else "sw_fast_pbr_glass"
 
-  f, shapes, use_ordered = _sw_rich_features(
-    textures=textures,
-    has_meshes=has_meshes,
-    area_lights=area_lights,
-    light_panels=light_panels,
-    clearcoat=clearcoat,
-    diffuse_roughness=diffuse_roughness,
-    lean_shared=lean_shared,
-    glass=True,
-    aniso=use_aniso,
+  f, shapes, use_ordered = _sw_rich_features(textures=textures, glass=True, aniso=False)
+  closest_fn, _ = query.make_trace(
+    types=shapes,
+    cull_backfaces=True,
+    ordered=use_ordered,
+    trees=_SW_FAST_TREES,
+    two_sided=True,
+    counted=False,
+    alpha=None,
+    switches=toggles.BACKFACE_CULLING,
+    bound=toggles.GEO_ALL | toggles.SCENE_TWO_SIDED,
+    world_optics=False,
   )
-  use_area = area_lights
-  use_panels = light_panels and area_lights
-  if lean_shared:
-    closest_fn, _ = query.make_trace(
+  shadow_fn = query.widen(
+    query.make_shadow(
       types=shapes,
-      cull_backfaces=True,
-      ordered=use_ordered,
-      trees=_SW_FAST_SHARED_TREES,
-      two_sided=False,
-      counted=False,
-      alpha=None,
-      switches=0,
-      bound=0,
-      world_optics=False,
-    )
-    shadow_fn = query.widen(
-      query.make_shadow(
-        types=shapes,
-        trees=_SW_FAST_SHARED_TREES,
-        cull_backfaces=True,
-        two_sided=False,
-        counted=False,
-        alpha=None,
-        switches=0,
-        bound=0,
-        world_optics=False,
-        switch_translucent=True,
-      )
-    )
-    pose_fn = instance_pose(compact=True, bound=0)
-  else:
-    closest_fn, _ = query.make_trace(
-      types=shapes,
-      cull_backfaces=True,
-      ordered=use_ordered,
       trees=_SW_FAST_TREES,
+      cull_backfaces=True,
       two_sided=True,
       counted=False,
       alpha=None,
       switches=toggles.BACKFACE_CULLING,
       bound=toggles.GEO_ALL | toggles.SCENE_TWO_SIDED,
       world_optics=False,
+      switch_translucent=True,
     )
-    shadow_fn = query.widen(
-      query.make_shadow(
-        types=shapes,
-        trees=_SW_FAST_TREES,
-        cull_backfaces=True,
-        two_sided=True,
-        counted=False,
-        alpha=None,
-        switches=toggles.BACKFACE_CULLING,
-        bound=toggles.GEO_ALL | toggles.SCENE_TWO_SIDED,
-        world_optics=False,
-        switch_translucent=True,
-      )
-    )
-    pose_fn = instance_pose(compact=True, bound=toggles.GEO_ALL)
+  )
+  pose_fn = instance_pose(compact=True, bound=toggles.GEO_ALL)
   closest = query.widen(closest_fn)
-  cam_ray, cam_cone = primary.make_camera_rays(primary.DISTORTION if distortion else primary.PINHOLE)
+  pinhole_ray, pinhole_cone = primary.make_camera_rays(primary.PINHOLE)
+  dist_ray, dist_cone = primary.make_camera_rays(primary.DISTORTION)
   eval_surface = make_eval_surface(f)
   shading_lobes = material.lobes_of(f)
   diffuse_ambient = ambient.make_diffuse_ambient(f)
   lobe_ambient = ambient.make_lobe_ambient(f)
   base_ambient = ambient.make_base_ambient(f)
-  deferred_layered = ambient.make_deferred_layered_ambient(f) if clearcoat else None
+  deferred_layered = ambient.make_deferred_layered_ambient(f)
   prepare_dominant = reflections.make_prepare_dominant_ray(anisotropy=False, bound=f.bound)
-  write_hit = first_hit.make_write_hit(f) if extra_aovs else None
+  write_hit = first_hit.make_write_hit(f)
   bg_fn = make_background(f)
   bsdf_eval = lighting.make_bsdf_eval(f)
-  eval_area_base = _make_sw_eval_area_with_base(f.bound, clearcoat, textures and clearcoat) if use_area else None
+  eval_area_base = _make_sw_eval_area_with_base(f.bound, True, textures)
   relative_emission = material.make_relative_emission(f)
   cover_fn = layer.make_coverage(f, fold=True)
   mod_opts = _sw_fast_module_options()
@@ -3168,7 +2916,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
     tinted_sh = (geo.rt.flags & wp.static(THIN_TINTED_SHADOWS)) != 0
     spotted = (lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
-    area_on = wp.static(use_area) and (lit.bits & wp.static(toggles.CLASS_AREA)) != 0
+    area_on = (lit.bits & wp.static(toggles.CLASS_AREA)) != 0
     head_on = (
       (geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0
       and p.headlight_intensity > 0.0
@@ -3176,32 +2924,24 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     )
 
     direct = wp.vec3(0.0)
-    cell = int(-1)
-    loop_start = int(0)
-    loop_end = lit.nlight
+    cell, loop_start, loop_end, far = _sw_cell_range(lit, worldid, point, normal)
     use_top = bool(False)
     top = _SwTopIds(-1)
-    rem_irrad = wp.vec3(0.0)
-    track_vis = wp.static(light_grid) and shadowed
+    rem_irrad = far
+    k_cap = wp.min(geo.rt.light_cap, wp.static(_SW_LIGHT_CAP_MAX))
+    if k_cap > 0 and (loop_end - loop_start) > k_cap:
+      if k_cap <= 4:
+        top, n_top, rem = _sw_rank_top4(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
+      else:
+        top, n_top, rem = _sw_rank_top8(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
+      rem_irrad = rem
+      use_top = True
+      loop_start = 0
+      loop_end = n_top
+    has_rem = use_top or cell != -1
+    track_vis = has_rem and shadowed
     shad_sum = wp.vec3(0.0)
     unsh_sum = wp.vec3(0.0)
-    if wp.static(light_grid):
-      cell, loop_start, loop_end, far = _sw_cell_range(lit, worldid, point, normal)
-      k_cap = wp.min(geo.rt.light_cap, wp.static(_SW_LIGHT_CAP_MAX if light_cap_8 else 4))
-      if k_cap > 0 and (loop_end - loop_start) > k_cap:
-        if wp.static(light_cap_8):
-          if k_cap <= 4:
-            top, n_top, rem = _sw_rank_top4(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
-          else:
-            top, n_top, rem = _sw_rank_top8(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
-        else:
-          top, n_top, rem = _sw_rank_top4(lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal)
-        rem_irrad = rem
-        use_top = True
-        loop_start = 0
-        loop_end = n_top
-      else:
-        rem_irrad = far
 
     if head_on:
       h_light = punctual.headlight(p.headlight_color, p.headlight_intensity / world_exp, head_dir)
@@ -3213,9 +2953,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     has_ltc = bool(False)
     base_ltc = _SwLtcBase()
     for idx in range(loop_start, loop_end):
-      li = idx
-      if wp.static(light_grid):
-        li = _sw_top_light(top, idx) if use_top else _sw_cell_light(lit, cell, idx)
+      li = _sw_top_light(top, idx) if use_top else _sw_cell_light(lit, cell, idx)
       light = punctual.fetch(lit, worldid, li)
       if not light.active:
         continue
@@ -3224,76 +2962,75 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       sh_dir = wp.vec3(0.0)
       sh_dist = float(0.0)
       did_area = False
-      if wp.static(use_area):
-        if area_on and light.shape != wp.static(area_lib.SHAPE_NONE):
-          did_area = True
-          if not wp.static(textures and clearcoat) and not has_ltc:
-            base_ltc = _sw_build_ltc_base(lit, lobes, normal, view, nov)
-            has_ltc = True
-          c = eval_area_base(lit, light, base_ltc, lobes, point, normal, view, nov, -1.0)  # pyrefly: ignore[not-callable]
-          if wp.length_sq(c) == 0.0:
-            continue
-          if shadowed and light.cast_shadow:
-            if track_vis:
-              unsh_sum += c
-            al = area_lib.area_of(light)
-            ns_sh = wp.max(geo.rt.shadow_samples, 1) if wp.static(soft_shadows) else 1
-            if wp.static(soft_shadows) and ns_sh > 1:
-              pat = area_lib.pattern_of(sh_seed, sh_stream, lit.nlight, li, ns_sh)
-              is_rect = al.shape == wp.static(area_lib.SHAPE_RECT)
-              base_v = al.center - sh_origin
-              r_ax = al.axis_x * al.half[0]
-              r_ay = al.axis_y * al.half[1]
-              d2_ref = wp.max(wp.dot(base_v, base_v), 1.0e-8)
-              vis_v = wp.vec3(0.0)
-              w_sum = float(0.0)
-              for s_i in range(ns_sh):
-                u_s = area_lib.pattern_point(pat, s_i)
-                to_t = (
-                  base_v + r_ax * (2.0 * u_s[0] - 1.0) + r_ay * (2.0 * u_s[1] - 1.0)
-                  if is_rect
-                  else area_lib.sample_curved(al, sh_origin, u_s) - sh_origin
-                )
-                d2 = wp.dot(to_t, to_t)
-                if d2 <= 0.0:
-                  vis_v += wp.vec3(1.0)
-                  w_sum += 1.0
-                else:
-                  d = wp.sqrt(d2)
-                  r_dir = to_t / d
-                  cos_r = wp.dot(r_dir, normal)
-                  if cos_r > 0.0:
-                    ray_w = cos_r
-                    if is_rect:
-                      s_d = d2_ref / wp.max(d2, 1.0e-12)
-                      ray_w = cos_r * s_d * wp.sqrt(s_d)
-                    w_sum += ray_w
-                    vis_sh = shadow_fn(geo, worldid, sh_origin, r_dir, d * wp.static(area_lib.SHADOW_END))
-                    vis_v += (vis_sh if tinted_sh else wp.vec3(vis_sh[0])) * ray_w
-              contrib_a = wp.vec3(0.0)
-              if w_sum > 0.0:
-                contrib_a = wp.cw_mul(c, vis_v * (1.0 / w_sum))
+      if area_on and light.shape != wp.static(area_lib.SHAPE_NONE):
+        did_area = True
+        if not wp.static(textures) and not has_ltc:
+          base_ltc = _sw_build_ltc_base(lit, lobes, normal, view, nov)
+          has_ltc = True
+        c = eval_area_base(lit, light, base_ltc, lobes, point, normal, view, nov, -1.0)
+        if wp.length_sq(c) == 0.0:
+          continue
+        if shadowed and light.cast_shadow:
+          if track_vis:
+            unsh_sum += c
+          al = area_lib.area_of(light)
+          ns_sh = wp.max(geo.rt.shadow_samples, 1)
+          if ns_sh > 1:
+            pat = area_lib.pattern_of(sh_seed, sh_stream, lit.nlight, li, ns_sh)
+            is_rect = al.shape == wp.static(area_lib.SHAPE_RECT)
+            base_v = al.center - sh_origin
+            r_ax = al.axis_x * al.half[0]
+            r_ay = al.axis_y * al.half[1]
+            d2_ref = wp.max(wp.dot(base_v, base_v), 1.0e-8)
+            vis_v = wp.vec3(0.0)
+            w_sum = float(0.0)
+            for s_i in range(ns_sh):
+              u_s = area_lib.pattern_point(pat, s_i)
+              to_t = (
+                base_v + r_ax * (2.0 * u_s[0] - 1.0) + r_ay * (2.0 * u_s[1] - 1.0)
+                if is_rect
+                else area_lib.sample_curved(al, sh_origin, u_s) - sh_origin
+              )
+              d2 = wp.dot(to_t, to_t)
+              if d2 <= 0.0:
+                vis_v += wp.vec3(1.0)
+                w_sum += 1.0
               else:
-                to_fb = area_lib.horizon_fallback_point(al, normal) - sh_origin
-                d_fb = wp.length(to_fb)
-                if d_fb <= 0.0 or wp.dot(to_fb, normal) <= 0.0:
-                  contrib_a = c
-                else:
-                  vis_fb = shadow_fn(geo, worldid, sh_origin, to_fb / d_fb, d_fb * wp.static(area_lib.SHADOW_END))
-                  contrib_a = wp.cw_mul(c, vis_fb if tinted_sh else wp.vec3(vis_fb[0]))
-              direct += contrib_a
-              if track_vis:
-                shad_sum += contrib_a
-              continue
-            to_target = light.pos - sh_origin
+                d = wp.sqrt(d2)
+                r_dir = to_t / d
+                cos_r = wp.dot(r_dir, normal)
+                if cos_r > 0.0:
+                  ray_w = cos_r
+                  if is_rect:
+                    s_d = d2_ref / wp.max(d2, 1.0e-12)
+                    ray_w = cos_r * s_d * wp.sqrt(s_d)
+                  w_sum += ray_w
+                  vis_sh = shadow_fn(geo, worldid, sh_origin, r_dir, d * wp.static(area_lib.SHADOW_END))
+                  vis_v += (vis_sh if tinted_sh else wp.vec3(vis_sh[0])) * ray_w
+            contrib_a = wp.vec3(0.0)
+            if w_sum > 0.0:
+              contrib_a = wp.cw_mul(c, vis_v * (1.0 / w_sum))
+            else:
+              to_fb = area_lib.horizon_fallback_point(al, normal) - sh_origin
+              d_fb = wp.length(to_fb)
+              if d_fb <= 0.0 or wp.dot(to_fb, normal) <= 0.0:
+                contrib_a = c
+              else:
+                vis_fb = shadow_fn(geo, worldid, sh_origin, to_fb / d_fb, d_fb * wp.static(area_lib.SHADOW_END))
+                contrib_a = wp.cw_mul(c, vis_fb if tinted_sh else wp.vec3(vis_fb[0]))
+            direct += contrib_a
+            if track_vis:
+              shad_sum += contrib_a
+            continue
+          to_target = light.pos - sh_origin
+          d = wp.length(to_target)
+          if d > 0.0 and wp.dot(to_target, normal) <= 0.0:
+            to_target = area_lib.horizon_fallback_point(al, normal) - sh_origin
             d = wp.length(to_target)
-            if d > 0.0 and wp.dot(to_target, normal) <= 0.0:
-              to_target = area_lib.horizon_fallback_point(al, normal) - sh_origin
-              d = wp.length(to_target)
-            if d > 0.0 and wp.dot(to_target, normal) > 0.0:
-              need_sh = True
-              sh_dir = to_target / d
-              sh_dist = d * wp.static(area_lib.SHADOW_END)
+          if d > 0.0 and wp.dot(to_target, normal) > 0.0:
+            need_sh = True
+            sh_dir = to_target / d
+            sh_dist = d * wp.static(area_lib.SHADOW_END)
       if not did_area:
         l, dist, scale = punctual.eval_light(light, spotted, point, lit.falloff_floor)
         if wp.length_sq(scale) == 0.0:
@@ -3309,8 +3046,8 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
           if track_vis:
             unsh_sum += c
           if light.type == wp.static(punctual.LIGHT_DIRECTIONAL):
-            ns_sh = wp.max(geo.rt.shadow_samples, 1) if wp.static(soft_shadows) else 1
-            if wp.static(soft_shadows) and geo.rt.sun_disc != 0 and light.radius > 0.0:
+            ns_sh = wp.max(geo.rt.shadow_samples, 1)
+            if geo.rt.sun_disc != 0 and light.radius > 0.0:
               t1_s, t2_s = texture.orthonormal_basis(l)
               one_m_cos = 1.0 - wp.cos(light.radius)
               pat = area_lib.pattern_of(sh_seed, sh_stream, lit.nlight, li, ns_sh)
@@ -3334,7 +3071,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
             need_sh = True
             sh_dir = l
             sh_dist = wp.static(UNBOUNDED_SHADOW_DIST)
-          elif wp.static(soft_shadows) and geo.rt.shadow_samples > 1 and light.radius > 0.0:
+          elif geo.rt.shadow_samples > 1 and light.radius > 0.0:
             ns_sh = geo.rt.shadow_samples
             axis = wp.where(light.type == wp.static(punctual.LIGHT_COSINE), light.dir, l)
             t1_s, t2_s = texture.orthonormal_basis(axis)
@@ -3369,10 +3106,13 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
         direct += contrib_s
         if track_vis and light.cast_shadow:
           shad_sum += contrib_s
-    if wp.static(light_grid):
+    if has_rem:
       rem_rad = _sw_far_remainder(rem_irrad, lobes)
       if shadowed:
-        rem_rad = rem_rad * shadow_budget.visible_share(shad_sum, unsh_sum)
+        vis_share = wp.static(shadow_budget.BUDGET_REMAINDER_FLOOR) + wp.static(
+          1.0 - shadow_budget.BUDGET_REMAINDER_FLOOR
+        ) * shadow_budget.visible_share(shad_sum, unsh_sum)
+        rem_rad = rem_rad * vis_share
       direct += rem_rad
     return direct
 
@@ -3402,46 +3142,52 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     rq: SwReflQueue,
   ):
     """Pass 1 glass/translucent layer tracer: traces layers, emits Fresnel/glossy reflections
-    to `rq` for Pass 2 (`sw_fast_pbr_refl_bounce*`), and accumulates radiance to `accum_hdr`."""
+    to `rq` for Pass 2 (`sw_fast_pbr_refl_bounce_glass`), and accumulates into `accum_hdr`."""
     slot = start_offset + wp.tid()
-    n_aa = wp.max(disp.spp, 1) if wp.static(spp_multi) else 1
-    if wp.static(spp_multi):
+    n_aa = wp.max(disp.spp, 1)
+    is_multi = n_aa > 1
+    want_rich = out_on(out.bits, wp.static(OUT_RICH_AOVS))
+    if is_multi:
       if slot >= disp.total_threads * n_aa * n_aa:
         return
-      worldid, pix, sub, sx, sy = _decode_sample_slot(cams, out, disp, slot, wp.static(extra_aovs))
+      worldid, pix, sub, sx, sy = _decode_sample_slot(cams, out, disp, slot, want_rich)
     else:
       if slot >= disp.total_threads:
         return
-      worldid, pix = _decode_pixel_slot(cams, out, disp, slot, wp.static(extra_aovs))
+      worldid, pix = _decode_pixel_slot(cams, out, disp, slot, want_rich)
       sub = 0
       sx = 0
       sy = 0
     if worldid < 0:
       return
-    if wp.static(spp_multi) and not pix.want_rgb and sub > 0:
+    if is_multi and not pix.want_rgb and sub > 0:
       return
-    if not wp.static(spp_multi):
+    if not is_multi:
       pix = _sw_apply_taa_jitter(cams, disp, worldid, pix)
 
-    # P0-3: centered `depth`/`seg` for `aa.spp > 1` so AOVs never alias to sub-sample (0, 0).
-    if wp.static(spp_multi):
-      if sub == 0 and n_aa > 1 and disp.centred == 0 and pix.want_rgb and out_on(out.bits, wp.static(OUT_DEPTH | OUT_SEG)):
-        co, cd, cm, cax = cam_ray(cams, pix, 1, 0, 0)
+    is_dist = disp.cam_model == wp.static(CAM_DISTORTION)
+    if is_multi:
+      if sub == 0 and disp.centred == 0 and pix.want_rgb and out_on(out.bits, wp.static(OUT_DEPTH | OUT_SEG)):
+        if is_dist:
+          co, cd, cm, cax = dist_ray(cams, pix, 1, 0, 0)
+        else:
+          co, cd, cm, cax = pinhole_ray(cams, pix, 1, 0, 0)
         ch = closest(geo, worldid, co, cd, cm)
         primary.write_geometry(out, worldid, pix, ch, cax)
 
-    if wp.static(spp_multi):
-      if sub == 0 and (n_aa == 1 or disp.centred != 0 or not pix.want_rgb):
-        sd, rx, ry = 1, 0, 0
-      else:
-        sd, rx, ry = n_aa, sx, sy
+    if is_multi and not (sub == 0 and (disp.centred != 0 or not pix.want_rgb)):
+      sd, rx, ry = n_aa, sx, sy
     else:
       sd, rx, ry = 1, 0, 0
 
-    cur_org, cur_dir, max_dist, depth_axis = cam_ray(cams, pix, sd, rx, ry)
-    pixel_spread, pixel_width = cam_cone(cams, pix)
+    if is_dist:
+      cur_org, cur_dir, max_dist, depth_axis = dist_ray(cams, pix, sd, rx, ry)
+      pixel_spread, pixel_width = dist_cone(cams, pix)
+    else:
+      cur_org, cur_dir, max_dist, depth_axis = pinhole_ray(cams, pix, sd, rx, ry)
+      pixel_spread, pixel_width = pinhole_cone(cams, pix)
 
-    if wp.static(spp_multi) and n_aa > 1 and sub > 0:
+    if is_multi and sub > 0:
       inv_aa = 1.0 / float(n_aa)
       cur_spread = pixel_spread * inv_aa
       footprint = pixel_width * inv_aa
@@ -3453,7 +3199,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     head_dir = camera.headlight_dir(pix)
     sh_seed = int(0)
     sh_stream = int(0)
-    if wp.static(soft_shadows):
+    if geo.rt.shadow_samples > 1 or geo.rt.sun_disc != 0:
       sh_seed, sh_stream = _sw_shadow_seed_stream(cams, disp, worldid, pix, sub)
     p = env.params
     rad = wp.vec3(0.0)
@@ -3470,7 +3216,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     aov_written = bool(False)
     want_geom_aov = (
       sub == 0
-      and (not wp.static(spp_multi) or n_aa == 1 or disp.centred != 0 or not pix.want_rgb)
+      and (not is_multi or disp.centred != 0 or not pix.want_rgb)
       and out_on(out.bits, wp.static(OUT_DEPTH | OUT_SEG))
     )
 
@@ -3480,40 +3226,37 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       else:
         hit = closest(geo, worldid, cur_org, cur_dir, cur_rem)
 
-      if not wp.static(spp_multi) and layer_idx == 0:
+      if not is_multi and layer_idx == 0:
         _sw_store_primary_vis(cams, disp, worldid, adr, hit)
 
-      if wp.static(vis_lights):
-        if lit.nvisible > 0:
-          vl_lim = wp.where(hit.instance_id == -1, cur_rem, hit.dist)
-          s_res = visible_lights.closest(lit.lights, lit.visible, lit.nvisible, worldid, cur_org, cur_dir, vl_lim)
-          if s_res[3] > 0.0:
-            vl_rad = wp.vec3(s_res[0], s_res[1], s_res[2])
-            if not aov_written:
-              if want_geom_aov:
-                primary.write_geometry(out, worldid, pix, no_hit(0.0), depth_axis)
-              if wp.static(extra_aovs):
-                if sub == 0 and out_on(out.bits, wp.static(OUT_RICH_AOVS)):
-                  write_hit(geo, out, worldid, adr, no_hit(0.0), cur_org, cur_dir)  # pyrefly: ignore[not-callable]
-                  _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, vl_rad)
-              aov_written = True
-            covered = 1.0
-            if not pix.want_rgb:
-              return
-            if (geo.bits2 & wp.static(toggles.SURF_TRANSMISSIVE)) != 0:
-              rad += wp.cw_mul(vl_rad, tint) * throughput
-            else:
-              rad += vl_rad * throughput
-            break
+      if lit.nvisible > 0:
+        vl_lim = wp.where(hit.instance_id == -1, cur_rem, hit.dist)
+        s_res = visible_lights.closest(lit.lights, lit.visible, lit.nvisible, worldid, cur_org, cur_dir, vl_lim)
+        if s_res[3] > 0.0:
+          vl_rad = wp.vec3(s_res[0], s_res[1], s_res[2])
+          if not aov_written:
+            if want_geom_aov:
+              primary.write_geometry(out, worldid, pix, no_hit(0.0), depth_axis)
+            if want_rich and sub == 0:
+              write_hit(geo, out, worldid, adr, no_hit(0.0), cur_org, cur_dir)
+              _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, vl_rad)
+            aov_written = True
+          covered = 1.0
+          if not pix.want_rgb:
+            return
+          if (geo.bits2 & wp.static(toggles.SURF_TRANSMISSIVE)) != 0:
+            rad += wp.cw_mul(vl_rad, tint) * throughput
+          else:
+            rad += vl_rad * throughput
+          break
 
       if hit.instance_id == -1:
         if not aov_written:
           if want_geom_aov:
             primary.write_geometry(out, worldid, pix, hit, depth_axis)
-          if wp.static(extra_aovs):
-            if sub == 0 and out_on(out.bits, wp.static(OUT_RICH_AOVS)):
-              write_hit(geo, out, worldid, adr, hit, cur_org, cur_dir)  # pyrefly: ignore[not-callable]
-              _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
+          if want_rich and sub == 0:
+            write_hit(geo, out, worldid, adr, hit, cur_org, cur_dir)
+            _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
           aov_written = True
           if not pix.want_rgb:
             return
@@ -3552,16 +3295,12 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
         surf, normal = eval_surface(geo, mats, worldid, hit, point, cur_dir, cone)
 
       if exiting_solid:
-        if wp.static(has_meshes):
-          _epos, emat = pose_fn(geo, worldid, hit.instance_id)
-          exit_nrm = _wf_smooth_exit_normal(mats, hit, emat)
-          exit_out = -exit_nrm
-          exit_cov_n = wp.where(
-            wp.dot(exit_out, hit.normal) > 0.0 and wp.dot(exit_out, cur_dir) > 0.0, exit_out, hit.normal
-          )
-        else:
-          exit_nrm = -hit.normal
-          exit_cov_n = hit.normal
+        _epos, emat = pose_fn(geo, worldid, hit.instance_id)
+        exit_nrm = _wf_smooth_exit_normal(mats, hit, emat)
+        exit_out = -exit_nrm
+        exit_cov_n = wp.where(
+          wp.dot(exit_out, hit.normal) > 0.0 and wp.dot(exit_out, cur_dir) > 0.0, exit_out, hit.normal
+        )
         cover = layer.exit_solid_coverage(
           geo,
           mats.material_specular_roughness,
@@ -3589,18 +3328,17 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
         obs_hit.dist = travelled + hit.dist
         if want_geom_aov:
           primary.write_geometry(out, worldid, pix, obs_hit, depth_axis)
-        if wp.static(extra_aovs):
-          if sub == 0 and out_on(out.bits, wp.static(OUT_RICH_AOVS)):
-            write_hit(geo, out, worldid, adr, hit, cur_org, cur_dir)  # pyrefly: ignore[not-callable]
-            if exiting_solid:
-              _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), normal, 0.0, 0.0, wp.vec3(0.0))
-            else:
-              em_g = emission_radiance(
-                surf.emissive, exposure_at(env.exposure, worldid), relative_emission(p.relative_emission, surf)
-              )
-              _write_rich_surface_aovs(
-                out, worldid, adr, surf.base_color, normal, surf.perceptual_roughness, surf.metallic, em_g
-              )
+        if want_rich and sub == 0:
+          write_hit(geo, out, worldid, adr, hit, cur_org, cur_dir)
+          if exiting_solid:
+            _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), normal, 0.0, 0.0, wp.vec3(0.0))
+          else:
+            em_g = emission_radiance(
+              surf.emissive, exposure_at(env.exposure, worldid), relative_emission(p.relative_emission, surf)
+            )
+            _write_rich_surface_aovs(
+              out, worldid, adr, surf.base_color, normal, surf.perceptual_roughness, surf.metallic, em_g
+            )
         aov_written = True
         covered = 1.0
         if not pix.want_rgb:
@@ -3669,9 +3407,8 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
         lobes = shading_lobes(env.dfg_lut, surf, nov)
         world_exp = exposure_at(env.exposure, worldid)
         emissive_val = surf.emissive
-        if wp.static(clearcoat):
-          if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
-            emissive_val = coat_emission(lobes, emissive_val)
+        if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
+          emissive_val = coat_emission(lobes, emissive_val)
         step_rad = emission_radiance(emissive_val, world_exp, relative_emission(p.relative_emission, surf))
         step_rad += _eval_glass_direct(
           geo, lit, env, worldid, lobes, point, normal, surf.origin, view, nov, world_exp, head_dir, sh_seed, sh_stream
@@ -3725,35 +3462,32 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
         coat_spread = float(0.0)
         coat_open = wp.vec3(0.0)
         coat_weight = wp.vec3(0.0)
-        if wp.static(clearcoat):
-          if (lobes.bits & wp.static(toggles.CLASS_COAT | toggles.CLASS_LAYERS)) != 0:
-            cw = float(0.0)
-            if (lobes.bits & wp.static(toggles.CLASS_COAT)) != 0 and lobes.coat > 0.0:
-              cn = lobes.coat_normal if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0 else normal
-              cw, cdir, cspr = reflections.prepare_coat_ray(p, lobes, surf.outward, cn, view, cur_spread)
-              if cw > 0.0:
-                cw = refl_fade.smooth_reflection_weight(
-                  cw,
-                  lobes.coat_roughness,
-                  p.reflection_max_roughness,
-                  p.reflection_fade_roughness,
-                  wp.dot(cdir, surf.outward),
-                )
-              if cw > 0.0:
-                coat_dir = cdir
-                coat_spread = cspr
-            indirect, b_wt, c_open, c_wt = deferred_layered(  # pyrefly: ignore[not-callable]
-              env, worldid, lobes, surf, point, normal, view, nov, fill, probes, cur_spread, base, base_spec_gain, cw
-            )
-            base_weight = wp.cw_mul(b_wt, l_scale) if bw > 0.0 else wp.vec3(0.0)
-            coat_open = c_open
-            coat_weight = wp.cw_mul(c_wt, l_scale) if cw > 0.0 else wp.vec3(0.0)
+        if (lobes.bits & wp.static(toggles.CLASS_COAT | toggles.CLASS_LAYERS)) != 0:
+          cw = float(0.0)
+          if (lobes.bits & wp.static(toggles.CLASS_COAT)) != 0 and lobes.coat > 0.0:
+            cn = lobes.coat_normal if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0 else normal
+            cw, cdir, cspr = reflections.prepare_coat_ray(p, lobes, surf.outward, cn, view, cur_spread)
+            if cw > 0.0:
+              cw = refl_fade.smooth_reflection_weight(
+                cw,
+                lobes.coat_roughness,
+                p.reflection_max_roughness,
+                p.reflection_fade_roughness,
+                wp.dot(cdir, surf.outward),
+              )
+            if cw > 0.0:
+              coat_dir = cdir
+              coat_spread = cspr
+          indirect, b_wt, c_open, c_wt = deferred_layered(
+            env, worldid, lobes, surf, point, normal, view, nov, fill, probes, cur_spread, base, base_spec_gain, cw
+          )
+          base_weight = wp.cw_mul(b_wt, l_scale) if bw > 0.0 else wp.vec3(0.0)
+          coat_open = c_open
+          coat_weight = wp.cw_mul(c_wt, l_scale) if cw > 0.0 else wp.vec3(0.0)
         step_rad += indirect
         rad += wp.cw_mul(step_rad, l_scale)
 
-        need_refl = wp.length_sq(base_weight) > 0.0
-        if wp.static(clearcoat):
-          need_refl = need_refl or wp.length_sq(coat_weight) > 0.0
+        need_refl = wp.length_sq(base_weight) > 0.0 or wp.length_sq(coat_weight) > 0.0
         if need_refl:
           slot_q = wp.atomic_add(rq.count, 0, 1)
           if slot_q < rq.capacity:
@@ -3762,7 +3496,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
             rq.cam_lens[slot_q] = wp.vec3i(pix.camid, pix.lens.adr, pix.width * pix.height)
             rq.prim_rad[slot_q] = wp.vec3(0.0)
             rq.refl_origin[slot_q] = surf.origin
-            if wp.static(use_panels):
+            if slot_q < rq.prim_point.shape[0]:
               rq.prim_point[slot_q] = point
               rq.prim_normal[slot_q] = pack_unit(normal)
             rq.head_dir[slot_q] = pack_unit(head_dir)
@@ -3770,7 +3504,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
             rq.ray_dir[slot_q] = bdir
             rq.open_rgb[slot_q] = unoccluded
             rq.weight[slot_q] = base_weight
-            if wp.static(clearcoat):
+            if slot_q < rq.coat_weight.shape[0]:
               rq.coat_dir[slot_q] = coat_dir
               rq.coat_spread[slot_q] = coat_spread
               rq.coat_open[slot_q] = coat_open
@@ -3794,10 +3528,9 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     if not aov_written:
       if want_geom_aov:
         primary.write_geometry(out, worldid, pix, no_hit(0.0), depth_axis)
-      if wp.static(extra_aovs):
-        if sub == 0 and out_on(out.bits, wp.static(OUT_RICH_AOVS)):
-          write_hit(geo, out, worldid, adr, no_hit(0.0), cur_org, cur_dir)  # pyrefly: ignore[not-callable]
-          _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
+      if want_rich and sub == 0:
+        write_hit(geo, out, worldid, adr, no_hit(0.0), cur_org, cur_dir)
+        _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
       if not pix.want_rgb:
         return
 

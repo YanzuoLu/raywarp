@@ -1,11 +1,11 @@
 """Wavefront Stage 2 primary shading kernels in independent Warp modules (`module="unique"`):
 - `make_shade_primary_fast`: lean static `Materials` kernel for standard opaque PBR scenes
   (no clearcoat/fuzz/aniso/glass/layers/budget/area/IES/culling/flex/visible-lights/unlit)
-- `make_shade_primary`: full non-budgeted Stage 2 shading kernel (zero `_Budget*` local frames)
-- `make_shade_primary_budgeted`: dedicated top-K shadow-budget Stage 2 kernel (lazy on demand).
+- `make_shade_primary`: unified full Stage 2 shading kernel (runtime `geo.rt.budget > 0` branch
+  handles both budgeted and non-budgeted shadow lighting without compiling a duplicate module).
 
 All kernels compile with `fast_math=True`, `max_unroll=MAX_UNROLL`, and zero `inline=False` ABI
-stack spills (`shade_primary_fast` capped at 128 registers; full/budgeted primary uncapped to avoid
+stack spills (`shade_primary_fast` capped at 128 registers; full primary uncapped to avoid
 local-memory stack spills).
 """
 
@@ -597,9 +597,9 @@ def make_shade_primary_fast(*, counted: bool = False) -> wp.Kernel:  # noqa: C90
   return shade_primary_fast
 
 
-def _build_shade_primary(*, budgeted: bool, counted: bool = False) -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 full/budgeted factory)
-  """Builds either the full non-budgeted (`budgeted=False`) or dedicated top-K budgeted
-  (`budgeted=True`) Stage 2 primary shading kernel in its own `module="unique"` Warp module."""
+def _build_shade_primary(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified factory)
+  """Builds the unified full Stage 2 primary shading kernel (handling both non-budgeted and top-K
+  budgeted shadow paths via runtime `geo.rt.budget > 0`) in its own `module="unique"` module."""
   f = WAVEFRONT_FEATURES
   counting = counted
   eval_surface = make_eval_surface(f)
@@ -613,9 +613,8 @@ def _build_shade_primary(*, budgeted: bool, counted: bool = False) -> wp.Kernel:
   is_translucent = make_is_translucent(f)
   eval_primary_ray, eval_pixel_cone = make_camera_dispatch()
   shade_direct_lean, shade_direct_budgeted, _shade_hit_direct = make_direct_shapers(counted=counting)
-  k_name = "shade_primary_budgeted" if budgeted else "shade_primary"
 
-  @wp.kernel(name=k_name, **wf_kernel_options(max_registers=None))
+  @wp.kernel(name="shade_primary", **wf_kernel_options(max_registers=None))
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
   def shade_primary(  # noqa: C901, PLR0915  # full Stage 2 primary shading kernel
     # Model:
@@ -1016,7 +1015,7 @@ def _build_shade_primary(*, budgeted: bool, counted: bool = False) -> wp.Kernel:
       if want_direct:
         sh_aov_flags = sh_aov_flags | wp.static(SH_FLAG_DIRECT)
 
-      if wp.static(budgeted):
+      if geo.rt.budget > 0:
         direct_imm = shade_direct_budgeted(
           geo,
           lit,
@@ -1211,14 +1210,9 @@ def _build_shade_primary(*, budgeted: bool, counted: bool = False) -> wp.Kernel:
 
 @functools.cache
 def make_shade_primary(*, counted: bool = False) -> wp.Kernel:
-  """Stage 2 full non-budgeted primary shading kernel (zero `_Budget*` local frames)."""
-  return _build_shade_primary(budgeted=False, counted=counted)
-
-
-@functools.cache
-def make_shade_primary_budgeted(*, counted: bool = False) -> wp.Kernel:
-  """Stage 2 dedicated top-K shadow-budget primary shading kernel (compiled lazily on demand)."""
-  return _build_shade_primary(budgeted=True, counted=counted)
+  """Stage 2 unified full primary shading kernel (supports both non-budgeted and top-K budgeted
+  shadow paths at runtime, eliminating the duplicate `shade_primary_budgeted` module compile)."""
+  return _build_shade_primary(counted=counted)
 
 
 @functools.cache
