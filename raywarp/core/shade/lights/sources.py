@@ -44,6 +44,11 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 # Counters columns of a source: (evaluator candidate entries, lights ranked cheaply); -1: none.
 type Columns = tuple[int, int]
+# Barnes-Hut opening-angle criteria (`dist > theta_inv * radius`, stored as `inv_theta2`):
+# primary hits keep <3% cluster error (`1.9^2 = 3.61`), secondary reflection hits use a coarser
+# cut (`1.2^2 = 1.44`) with a tighter leaf budget (`_rank_bvh_cut`, `make_bvh_local_irradiance`).
+BVH_PRIMARY_INV_THETA2: Final = 3.61
+BVH_REFLECTION_INV_THETA2: Final = 1.44
 
 # cell_range(lit, worldid, point, normal) -> (cell, first, last, far field); cell_light(lit, cell,
 # j) -> light id (`make_cell`).
@@ -587,24 +592,41 @@ def lobe_remainder(
   return wp.cw_mul(wp.max(rest, wp.vec3(0.0)), albedo) * brdf.diffuse_lambert()
 
 
+@wp.func(inline=True)
+def _node_cone_culls(
+  # In:
+  axis_cone: wp.vec3,
+  to_c: wp.vec3,
+  radius: float,
+  dist_sq: float,
+  inv_dist: float,
+) -> bool:
+  """Whether every light in a node sphere `(center, radius)` with encoded emission cone
+  `axis_cone` (`len = 0.5 + 0.5 * cos(theta_o)` in `[0.5, 1]`) misses `point`
+  (`to_c = center - point`)."""
+  ax_sq = wp.length_sq(axis_cone)
+  if ax_sq <= 1.0e-8 or dist_sq <= radius * radius:
+    return False
+  ax_len = wp.sqrt(ax_sq)
+  axis = axis_cone / ax_len
+  cos_o = wp.clamp(2.0 * ax_len - 1.0, 0.0, 1.0)
+  sin_o = wp.sqrt(wp.max(0.0, 1.0 - cos_o * cos_o))
+  sin_u = wp.min(radius * inv_dist, 1.0)
+  cos_u = wp.sqrt(wp.max(0.0, 1.0 - sin_u * sin_u))
+  cos_e = wp.dot(axis, -to_c) * inv_dist
+  return cos_e <= cos_o * cos_u - sin_o * sin_u
+
+
 @specialize
-def _uncapped(  # noqa: C901, PLR0915  # stackless LightBVH Barnes-Hut fallback for large light tables
-  cell_range: CellRange,
-  cell_light: CellLight,
-  column: int,
+def make_bvh_local_irradiance(
   *,
-  culling: bool,
   has_spot: bool = False,
   ies: bool = False,
   bound: int = 0,
-) -> Source[int]:
-  """Every light of the cell, exactly, and its far field (`culling`; `bound`: Features.bound, the
-  far field added with the build word's culling bit on, `Source.far`). When a large scene uses
-  the SAOH Light BVH (`nlight > LIGHT_BVH_MIN_LIGHTS`, bypassing the light grid), uncapped callers
-  (GI probes, transparent layers) evaluate directional lights exactly and accumulate all local
-  lights in O(log N) via stackless Barnes-Hut cluster irradiance into `rest` instead of looping
-  over 10,000+ lights brute-force."""
-  gate = toggles.bound_on(bound)
+  inv_theta2: float = BVH_PRIMARY_INV_THETA2,
+):
+  """Returns `_bvh_local_irradiance(lit, worldid, point, normal, profiled) -> (irradiance, n_eval)`
+  for O(log N) stackless cone-culled Barnes-Hut local-light irradiance over the Light BVH."""
   estimate = _make_estimate(has_spot=has_spot, bound=bound)
   ies_estimate = _make_ies_estimate(has_spot=has_spot, bound=bound)
 
@@ -617,15 +639,16 @@ def _uncapped(  # noqa: C901, PLR0915  # stackless LightBVH Barnes-Hut fallback 
     point: wp.vec3,
     normal: wp.vec3,
     profiled: bool,
-  ) -> wp.vec3:
-    """O(log N) stackless Barnes-Hut local-light irradiance over the pre-order Light BVH."""
+  ) -> tuple[wp.vec3, int]:
+    """`(irradiance, n_leaf_evals)` via O(log N) stackless Barnes-Hut over the Light BVH."""
     extras = lit.extras[0]
     if extras.bvh_nnode <= 0:
-      return wp.vec3(0.0)
+      return wp.vec3(0.0), 0
     total = wp.vec3(0.0)
+    n_eval = int(0)
     back_ok = (lit.bits & wp.static(toggles.CLASS_LAYERS | toggles.CLASS_GLASS)) != 0
     can_cluster = extras.bvh_rgb_exact != 0
-    inv_theta2 = float(3.61)  # dist > 1.9 * radius -> < 3% cluster error
+    theta2 = float(wp.static(inv_theta2))
     idx = int(0)
     while idx >= 0:
       node = extras.bvh_nodes[idx]
@@ -635,11 +658,12 @@ def _uncapped(  # noqa: C901, PLR0915  # stackless LightBVH Barnes-Hut fallback 
         count = wp.max(node.right_or_count, 1)
         for k in range(count):
           li = extras.bvh_order[first + k]
-          if profiled:
+          if wp.static(ies) and profiled:
             _r, e = ies_estimate(lit, worldid, li, point, normal)
           else:
             _r, e = estimate(lit, worldid, li, point, normal)
           total += e
+          n_eval += 1
         idx = mn
         continue
       if node.flux <= 0.0:
@@ -662,12 +686,42 @@ def _uncapped(  # noqa: C901, PLR0915  # stackless LightBVH Barnes-Hut fallback 
         if wp.dot(normal, to_c) <= -radius:
           idx = mn
           continue
-      if can_cluster and nrange[1] >= 0.0 and dist_sq > radius_sq * inv_theta2:
+      if dist_sq > radius_sq:
+        inv_dist = 1.0 / wp.sqrt(dist_sq)
+        if _node_cone_culls(node.axis_cone, to_c, radius, dist_sq, inv_dist):
+          idx = mn
+          continue
+      if can_cluster and nrange[1] >= 0.0 and dist_sq > radius_sq * theta2:
         total += bvh_lib.cluster_irradiance(extras, idx, point, normal, lit.falloff_floor)
         idx = mn
         continue
       idx = idx + 1
-    return total
+    return total, n_eval
+
+  return _bvh_local_irradiance
+
+
+@specialize
+def _uncapped(  # stackless LightBVH Barnes-Hut fallback for large light tables
+  cell_range: CellRange,
+  cell_light: CellLight,
+  column: int,
+  *,
+  culling: bool,
+  has_spot: bool = False,
+  ies: bool = False,
+  bound: int = 0,
+) -> Source[int]:
+  """Every light of the cell, exactly, and its far field (`culling`; `bound`: Features.bound, the
+  far field added with the build word's culling bit on, `Source.far`). When a large scene uses
+  the SAOH Light BVH (`nlight > LIGHT_BVH_MIN_LIGHTS`, bypassing the light grid), uncapped callers
+  (GI probes, transparent layers) evaluate directional lights exactly and accumulate all local
+  lights in O(log N) via stackless Barnes-Hut cluster irradiance into `rest` instead of looping
+  over 10,000+ lights brute-force."""
+  gate = toggles.bound_on(bound)
+  _bvh_local_irradiance = make_bvh_local_irradiance(
+    has_spot=has_spot, ies=ies, bound=bound, inv_theta2=BVH_PRIMARY_INV_THETA2
+  )
 
   @wp.func
   def far_on(
@@ -706,7 +760,7 @@ def _uncapped(  # noqa: C901, PLR0915  # stackless LightBVH Barnes-Hut fallback 
         profiled = bool(False)
         if wp.static(ies):
           profiled = gate(lit.bits, wp.static(toggles.CLASS_IES))
-        local_e = _bvh_local_irradiance(lit, worldid, point, normal, profiled)
+        local_e, _n_eval = _bvh_local_irradiance(lit, worldid, point, normal, profiled)
         if wp.static(column >= 0):
           counters.add(geo, worldid, wp.static(column), extras.bvh_ndir)
         return -3, 0, extras.bvh_ndir, local_e
@@ -836,6 +890,7 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
   cap's strongest (slots past it never take a light); `dual`: every light of the cell at a run-time
   cap 0 (the slots then hold the cell, `Ids[cap]`, and `top[0]` is -1)."""
   dual, reads = counts.dual, counts.reads()
+  is_reflection = counts.toggle == HIT_CAP
   run_cap = _make_run_cap(cap, toggle=counts.toggle, dual=dual, switches=counts.switches, bound=bound)
   gate = toggles.bound_on(bound)  # the IES class bit (`bound`: Features.bound)
   Ids = wp.types.vector(length=cap + 1 if dual else cap, dtype=int)
@@ -980,11 +1035,13 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
       #    Ancestors of `seed_leaf` never collapse (preventing double-counting); `seed_leaf` itself
       #    is skipped when encountered. Every light is partitioned exactly once.
       back_ok = (lit.bits & wp.static(toggles.CLASS_LAYERS | toggles.CLASS_GLASS)) != 0
-      # IES lights are quarantined into `nrange[1] < 0` subtrees in `LightBVH`, so non-IES subtrees
-      # can still cluster cleanly even when `profiled` is True on the scene.
       can_cluster = extras.bvh_rgb_exact != 0
-      inv_theta2 = float(3.61)  # dist > 1.9 * radius -> < 3% cluster error
-      leaf_budget = wp.where(k_eff <= 2, 16, wp.where(k_eff <= 4, 32, 48))
+      inv_theta2 = float(wp.static(BVH_REFLECTION_INV_THETA2 if is_reflection else BVH_PRIMARY_INV_THETA2))
+      if wp.static(is_reflection):
+        leaf_budget = wp.where(k_eff <= 2, 6, wp.where(k_eff <= 4, 10, 16))
+      else:
+        leaf_budget = wp.where(k_eff <= 2, 16, wp.where(k_eff <= 4, 32, 48))
+      tie_mult = float(wp.static(2.0 if is_reflection else 1.25))
       n_leaf_evals = int(0)
       idx = int(0)
       while idx >= 0:
@@ -1033,14 +1090,27 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
             if wp.dot(normal, to_c) <= -radius:
               idx = mn
               continue
+          dist = wp.sqrt(dist_sq)
+          inv_dist = 1.0 / wp.max(dist, 1.0e-12)
+          if _node_cone_culls(node.axis_cone, to_c, radius, dist_sq, inv_dist):
+            idx = mn
+            continue
           if can_cluster and nrange[1] >= 0.0 and dist_sq > radius_sq * inv_theta2:
-            d_min = wp.max(wp.sqrt(dist_sq) - radius, 0.0)
+            d_min = wp.max(dist - radius, 0.0)
             min_d2 = wp.max(d_min * d_min, lit.falloff_floor)
-            max_y = nrange[2] / min_d2
+            cos_surf_max = float(1.0)
+            if not back_ok and dist_sq > radius_sq:
+              sin_u = wp.min(radius * inv_dist, 1.0)
+              cos_u = wp.sqrt(wp.max(0.0, 1.0 - sin_u * sin_u))
+              cos_i = wp.dot(normal, to_c) * inv_dist
+              if cos_i < cos_u:
+                sin_i = wp.sqrt(wp.max(0.0, 1.0 - cos_i * cos_i))
+                cos_surf_max = wp.max(0.0, cos_i * cos_u + sin_i * sin_u)
+            max_y = (nrange[2] * cos_surf_max) / min_d2
             # Exact symmetric collapse when no light in cluster can beat `weak_y`; soft tie-break
             # valve only when `weak_y > 0` and cluster bound is close to `weak_y` (never starves
             # bright right-subtree lights).
-            collapse = max_y <= weak_y or (weak_y > 0.0 and n_leaf_evals >= leaf_budget and max_y <= weak_y * 1.25)
+            collapse = max_y <= weak_y or (weak_y > 0.0 and n_leaf_evals >= leaf_budget and max_y <= weak_y * tie_mult)
             if collapse:
               total += bvh_lib.cluster_irradiance(extras, idx, point, normal, lit.falloff_floor)
               idx = mn

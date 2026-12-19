@@ -283,10 +283,7 @@ class Baked:
     ci_act = np.where(act_all[:, :, None], np.maximum(ci_all, 0.0), 0.0).astype(np.float32)
     lum_all = 0.2126 * col_all[:, :, 0] + 0.7152 * col_all[:, :, 1] + 0.0722 * col_all[:, :, 2]
     flux = np.max(np.where(act_all, np.maximum(lum_all * int_all, 0.0), 0.0), axis=0).astype(np.float32)
-    flux_rgb = ci_act[0]
     per_world_emission = nrows > 1 and bool(ctx.per_world_fields & bake_keys.EMISSION_FIELDS)
-    if per_world_emission:
-      flux = np.where(flux > 0.0, flux, 1.0).astype(np.float32)
     # For `nrows == 1`, GPU `LightBVH.refit()` keeps `node_flux_rgb` exact on every frame/graph
     # replay even when live emission slots vary; disable clustering only when worlds differ in RGB.
     rgb_exact = (not per_world_emission) and (
@@ -301,12 +298,20 @@ class Baked:
       | (np.abs(att_all[:, :, 2]) > 1.0e-6),
       axis=0,
     )
-    has_ies = np.any(ies_all != 0, axis=0)
-    inv_range_sq = np.where(is_classic | has_ies, -1.0, inv_r2_all[0]).astype(np.float32)
-    if nrows > 1 and not np.allclose(inv_r2_all, inv_r2_all[:1], rtol=1.0e-4, atol=1.0e-6):
-      inv_range_sq = np.where(
-        np.any(np.abs(inv_r2_all - inv_r2_all[:1]) > 1.0e-5, axis=0), -1.0, inv_range_sq
-      ).astype(np.float32)
+    ies_ids = ies_all[0]
+    has_ies = ies_ids > 0
+    ies_bounds = ctx.tables.light_pack.ies_bounds
+    ies_safe_idx = np.clip(ies_ids - 1, 0, max(len(ies_bounds) - 1, 0))
+    ies_cos_outer = np.where(has_ies, ies_bounds[ies_safe_idx, 0], -1.0).astype(np.float32)
+    ies_cone_mean = np.where(has_ies, ies_bounds[ies_safe_idx, 1], 1.0).astype(np.float32)
+    ies_max_bound = np.where(has_ies, ies_bounds[ies_safe_idx, 2], 1.0).astype(np.float32)
+    ies_sph_mean = np.where(has_ies, ies_bounds[ies_safe_idx, 3], 1.0).astype(np.float32)
+    # Keep `flux` (`max_fl`) conservative via peak IES bound while weighting cluster `flux_rgb`
+    # by the IES cone/sphere mean so Barnes-Hut far-field irradiance conserves energy.
+    flux = (flux * ies_max_bound).astype(np.float32)
+    if per_world_emission:
+      flux = np.where(flux > 0.0, flux, 1.0).astype(np.float32)
+
     pos_min = pos_all.min(axis=0)
     pos_max = pos_all.max(axis=0)
     pos = (0.5 * (pos_min + pos_max)).astype(np.float32)
@@ -326,9 +331,32 @@ class Baked:
     )
     cos_all = np.where(one_sided, np.maximum(cos_all, 0.0), cos_all)
     cos_outer = cos_all.min(axis=0).astype(np.float32)
+    dir_varies = (
+      np.any(np.abs(dir_all - dir_all[:1]) > 1.0e-5, axis=(0, 2))
+      if nrows > 1
+      else np.zeros(n, dtype=bool)
+    )
+    is_tube = np.any(type_all == int(LightType.TUBE), axis=0)
+    can_ies_cone = has_ies & (~is_tube) & (~dir_varies) & (ies_cos_outer >= 0.0)
+    cos_outer = np.where(can_ies_cone, np.maximum(cos_outer, ies_cos_outer), cos_outer).astype(np.float32)
     if nrows > 1:
-      dir_varies = np.any(np.abs(dir_all - dir_all[:1]) > 1.0e-5, axis=(0, 2))
       cos_outer = np.where(dir_varies, -3.0, cos_outer).astype(np.float32)
+    ies_rgb_scale = np.where(has_ies, np.where(can_ies_cone, ies_cone_mean, ies_sph_mean), 1.0).astype(np.float32)
+    flux_rgb = (ci_act[0] * ies_rgb_scale[:, None]).astype(np.float32)
+
+    inv_range_sq = np.where(is_classic, -1.0, inv_r2_all[0]).astype(np.float32)
+    if nrows > 1 and not np.allclose(inv_r2_all, inv_r2_all[:1], rtol=1.0e-4, atol=1.0e-6):
+      inv_range_sq = np.where(
+        np.any(np.abs(inv_r2_all - inv_r2_all[:1]) > 1.0e-5, axis=0), -1.0, inv_range_sq
+      ).astype(np.float32)
+    # Preserve authored finite `inv_range_sq > 0` for IES lights and derive a conservative
+    # effective range for physically unbounded (`inv_range_sq == 0`) IES lights instead of
+    # poisoning them with `-1.0`.
+    eff_ies_ir2 = np.minimum(
+      bvh_lib.IES_RANGE_EPS / np.maximum(flux, 1.0e-12),
+      bvh_lib.IES_MAX_INV_RANGE_SQ,
+    ).astype(np.float32)
+    inv_range_sq = np.where(has_ies & (inv_range_sq == 0.0), eff_ies_ir2, inv_range_sq).astype(np.float32)
     ltype = type_all[0].reshape(n)
     return bvh_lib.LightBVH(
       pos,
@@ -340,6 +368,7 @@ class Baked:
       flux_rgb=flux_rgb,
       inv_range_sq=inv_range_sq,
       rgb_exact=rgb_exact,
+      ies_profiles=ctx.tables.light_pack.ies.profiles,
       device=wp.get_device(ctx.scene.device),
     )
 
