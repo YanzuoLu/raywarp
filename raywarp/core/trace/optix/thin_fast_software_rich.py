@@ -24,7 +24,7 @@ from typing import Final
 import warp as wp
 
 from raywarp._base.types import MAXVAL as MJ_MAXVAL
-from raywarp._base.types import MEDIUM_IOR, ROW_MEDIUM, RenderOrder, ShapeType
+from raywarp._base.types import MEDIUM_IOR, NO_SHADOW, ROW_MEDIUM, RenderOrder, ShapeType
 from raywarp.core.kernels import ambient, first_hit, layer, lighting, reflections
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
@@ -82,6 +82,7 @@ from raywarp.core.shade.materials.material import LayeredMaterials, Lobes
 from raywarp.core.shade.materials.octahedral import pack_unit, unpack_unit
 from raywarp.core.shade.reflections import fade as refl_fade
 from raywarp.core.shade.shadows import budget as shadow_budget
+from raywarp.core.shade.shadows import penumbra as shadow_penumbra
 from raywarp.core.trace.accel import query
 from raywarp.core.trace.optix.thin_software import (
   _SW_FAST_ALL_SHAPES,
@@ -230,6 +231,61 @@ def _write_rich_surface_aovs(
     put3(
       out, out_half(half, wp.static(OUT_EMISSION)), out.table.emission, out.table.emission16, worldid, adr, emitted
     )
+
+
+@wp.func(inline=True)
+def _sw_soft_tframe(cams: Cameras, disp: FastSwDispatch, worldid: int) -> int:
+  """Temporal frame counter + render seed for penumbra blue-noise jitter."""
+  if disp.soft_filter == 0:
+    return 0
+  tf = int(0)
+  if disp.temporal_frame_ptr != wp.uint64(0):
+    tf = wp.array(ptr=disp.temporal_frame_ptr, dtype=wp.int32, shape=(cams.camera_pos.shape[0],))[worldid]
+  if disp.seed_ptr != wp.uint64(0):
+    tf = tf + wp.array(ptr=disp.seed_ptr, dtype=wp.int32, shape=(1,))[0]
+  return tf & 1023
+
+
+@wp.func(inline=True)
+def _sw_clear_soft_buf(cams: Cameras, disp: FastSwDispatch, worldid: int, adr: int) -> None:
+  """Marks pixel as having no filtered soft shadow (`state = 0`) when `soft_filter` is on."""
+  if disp.soft_filter != 0 and disp.soft_meta_ptr != wp.uint64(0):
+    n_slots = cams.camera_pos.shape[0] * disp.nray
+    wp.array(ptr=disp.soft_meta_ptr, dtype=wp.uint32, shape=(n_slots,))[worldid * disp.nray + adr] = wp.uint32(0)
+
+
+@wp.func(inline=True)
+def _sw_store_soft_buf(
+  cams: Cameras,
+  disp: FastSwDispatch,
+  worldid: int,
+  adr: int,
+  soft_sum: wp.vec3,
+  unsh_sum: wp.vec3,
+  pen_px: float,
+  hit_dist: float,
+  normal: wp.vec3,
+  soft_state: int,
+) -> None:
+  """Writes compact 12 B/px `(soft_buf, unsh_buf, soft_meta)` matching `_rich_store_soft_buf`."""
+  if disp.soft_filter == 0 or disp.soft_meta_ptr == wp.uint64(0):
+    return
+  n_slots = cams.camera_pos.shape[0] * disp.nray
+  slot = worldid * disp.nray + adr
+  if soft_state == 0:
+    wp.array(ptr=disp.soft_meta_ptr, dtype=wp.uint32, shape=(n_slots,))[slot] = wp.uint32(0)
+    return
+  geom = shadow_penumbra.pack_geom_meta(normal, hit_dist)
+  meta = shadow_penumbra.pack_soft_meta(geom, pen_px, soft_state)
+  if soft_state == 3:
+    vr = wp.where(unsh_sum[0] > 1.0e-12, wp.clamp(soft_sum[0] / wp.max(unsh_sum[0], 1.0e-12), 0.0, 1.0), 1.0)
+    vg = wp.where(unsh_sum[1] > 1.0e-12, wp.clamp(soft_sum[1] / wp.max(unsh_sum[1], 1.0e-12), 0.0, 1.0), 1.0)
+    vb = wp.where(unsh_sum[2] > 1.0e-12, wp.clamp(soft_sum[2] / wp.max(unsh_sum[2], 1.0e-12), 0.0, 1.0), 1.0)
+    wp.array(ptr=disp.soft_buf_ptr, dtype=wp.uint32, shape=(n_slots,))[slot] = shadow_penumbra.pack_vis_rgb8(
+      wp.vec3(vr, vg, vb)
+    )
+  wp.array(ptr=disp.unsh_buf_ptr, dtype=wp.uint32, shape=(n_slots,))[slot] = shadow_penumbra.pack_rgb9e5(unsh_sum)
+  wp.array(ptr=disp.soft_meta_ptr, dtype=wp.uint32, shape=(n_slots,))[slot] = meta
 
 
 @wp.func(inline=True)
@@ -640,14 +696,7 @@ def _make_sw_fast_pbr_spp_cached(  # noqa: C901, PLR0915 (1-thread-per-sample SP
           return
 
     if msaa2:
-      same_surface = bool(True)
-      for k in range(1, 4):
-        ok, dk, mk, _axk = pinhole_ray(cams, pix, 2, k & 1, k >> 1)
-        hk = closest(geo, worldid, ok, dk, mk)
-        if not _sw_same_surface(hit0, hk):
-          same_surface = False
-          break
-      n_iters = 1 if same_surface else 4
+      n_iters = 4
 
     pixel_spread, pixel_width = pinhole_cone(cams, pix)
     p = env.params
@@ -1965,19 +2014,52 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     if has_rem:
       rem_rad = _sw_far_remainder(rem_irrad, lobes)
       if shadowed:
-        vis_share = wp.static(shadow_budget.BUDGET_REMAINDER_FLOOR) + wp.static(
-          1.0 - shadow_budget.BUDGET_REMAINDER_FLOOR
-        ) * shadow_budget.visible_share(shad_sum, unsh_sum)
-        rem_rad = rem_rad * vis_share
+        rem_rad = rem_rad * shadow_budget.visible_share(shad_sum, unsh_sum)
       direct += rem_rad
     return direct
 
+  @wp.func(inline=True)
+  @concrete(geo=FastSwGeo)
+  def _sw_soft_sample_opaque(
+    geo: SoftwareGeometry,
+    worldid: int,
+    area_on: bool,
+    is_area: bool,
+    is_dir: bool,
+    light: punctual.Light,
+    al: area_lib.AreaLight,
+    sh_origin: wp.vec3,
+    normal: wp.vec3,
+    l_dir: wp.vec3,
+    u0: float,
+    u1: float,
+    hit_cone: float,
+  ) -> tuple[wp.vec3, float, float, float]:
+    """Traces one blue-noise opaque blocker-distance shadow ray for `shadows.filter="penumbra"`."""
+    do_r, r_dir, r_max_d, d_lit, r_l, ray_w = shadow_penumbra.soft_sample_ray(
+      area_on, is_area, is_dir, light, al, sh_origin, normal, l_dir, u0, u1
+    )
+    if ray_w <= 0.0:
+      return wp.vec3(0.0), 0.0, 0.0, 0.0
+    vis_k = wp.vec3(1.0)
+    t_blk = float(-1.0)
+    if do_r and any_hit(geo, worldid, sh_origin, r_dir, r_max_d):
+      vis_k = wp.vec3(0.0)
+      hb = closest(geo, worldid, sh_origin, r_dir, r_max_d)
+      if hb.instance_id != -1:
+        if hb.instance_id == wp.static(FLEX_HIT) or (geo.instance_twosided[hb.instance_id] & wp.static(NO_SHADOW)) == 0:
+          t_blk = hb.dist
+    pen_px, occ_w = shadow_penumbra.penumbra_px(vis_k, t_blk, is_dir, d_lit, r_l, hit_cone)
+    return vis_k * ray_w, ray_w, pen_px, occ_w
+
   @wp.func
   @concrete(geo=FastSwGeo)
-  def _eval_direct_soft(  # noqa: C901, PLR0915 (scoped soft-shadow direct lighting)
+  def _eval_direct_soft(  # noqa: C901, PLR0915 (scoped soft-shadow + penumbra direct lighting)
     geo: SoftwareGeometry,
     lit: Lights,
+    cams: Cameras,
     env: EnvironmentArrays,
+    disp: FastSwDispatch,
     worldid: int,
     lobes: Lobes,
     point: wp.vec3,
@@ -1989,8 +2071,15 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     head_dir: wp.vec3,
     sh_seed: int,
     sh_stream: int,
+    px: int,
+    py: int,
+    tframe: int,
+    hit_cone: float,
+    hit_dist: float,
+    adr: int,
+    write_soft: bool,
   ) -> wp.vec3:
-    """Primary direct lighting with hoisted `_SwLtcBase` + inline soft area/sun shadows."""
+    """Primary direct lighting with hoisted `_SwLtcBase` + inline soft/penumbra shadows."""
     p = env.params
     shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
     spotted = (lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
@@ -2000,6 +2089,14 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
       and p.headlight_intensity > 0.0
       and wp.length_sq(p.headlight_color) > 0.0
     )
+    filt_on = write_soft and disp.soft_filter != 0
+    soft_acc = wp.vec3(0.0)
+    soft_unsh = wp.vec3(0.0)
+    pen_num = float(0.0)
+    pen_w_sum = float(0.0)
+    any_soft = bool(False)
+    saw_lit = bool(False)
+    saw_dark = bool(False)
 
     direct = wp.vec3(0.0)
     cell, loop_start, loop_end, far = _sw_cell_range(lit, worldid, point, normal)
@@ -2049,61 +2146,116 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
           if track_vis:
             unsh_sum += c
           al = area_lib.area_of(light)
-          ns_sh = wp.max(geo.rt.shadow_samples, 1)
           contrib = wp.vec3(0.0)
-          if ns_sh == 1:
-            to_target = al.center - sh_origin
-            d = wp.length(to_target)
-            if d > 0.0 and wp.dot(to_target, normal) <= 0.0:
-              to_target = area_lib.horizon_fallback_point(al, normal) - sh_origin
-              d = wp.length(to_target)
-            if (
-              d <= 0.0
-              or wp.dot(to_target, normal) <= 0.0
-              or not any_hit(geo, worldid, sh_origin, to_target / d, d * wp.static(area_lib.SHADOW_END))
-            ):
-              contrib = c
-          else:
-            pat = area_lib.pattern_of(sh_seed, sh_stream, lit.nlight, li, ns_sh)
-            is_rect = al.shape == wp.static(area_lib.SHAPE_RECT)
-            base_v = al.center - sh_origin
-            r_ax = al.axis_x * al.half[0]
-            r_ay = al.axis_y * al.half[1]
-            d2_ref = wp.max(wp.dot(base_v, base_v), 1.0e-8)
-            vis = float(0.0)
-            w_sum = float(0.0)
-            for s_i in range(ns_sh):
-              u_s = area_lib.pattern_point(pat, s_i)
-              to_t = (
-                base_v + r_ax * (2.0 * u_s[0] - 1.0) + r_ay * (2.0 * u_s[1] - 1.0)
-                if is_rect
-                else area_lib.sample_curved(al, sh_origin, u_s) - sh_origin
+          if filt_on:
+            u0, u1 = shadow_penumbra.ign_blue_noise_uv(px, py, li, tframe)
+            c_lum = wp.max(grading_color.luminance(c), 1.0e-6)
+            vis_w, w_tot, pen1, occ1 = _sw_soft_sample_opaque(
+              geo, worldid, True, True, False, light, al, sh_origin, normal, wp.vec3(0.0), u0, u1, hit_cone
+            )
+            if occ1 > 0.001:
+              pw1 = c_lum * occ1
+              pen_num += pen1 * pw1
+              pen_w_sum += pw1
+            if disp.soft_filter == 2:
+              u0s = u0 + 0.5
+              u1s = u1 + 0.5
+              vis_w2, w2, pen2, occ2 = _sw_soft_sample_opaque(
+                geo,
+                worldid,
+                True,
+                True,
+                False,
+                light,
+                al,
+                sh_origin,
+                normal,
+                wp.vec3(0.0),
+                u0s - wp.floor(u0s),
+                u1s - wp.floor(u1s),
+                hit_cone,
               )
-              d2 = wp.dot(to_t, to_t)
-              if d2 <= 0.0:
-                vis += 1.0
-                w_sum += 1.0
-              else:
-                d = wp.sqrt(d2)
-                r_dir = to_t / d
-                cos_r = wp.dot(r_dir, normal)
-                if cos_r > 0.0:
-                  ray_w = cos_r
-                  if is_rect:
-                    s_d = d2_ref / wp.max(d2, 1.0e-12)
-                    ray_w = cos_r * s_d * wp.sqrt(s_d)
-                  w_sum += ray_w
-                  if not any_hit(geo, worldid, sh_origin, r_dir, d * wp.static(area_lib.SHADOW_END)):
-                    vis += ray_w
-            if w_sum > 0.0:
-              contrib = c * (vis / w_sum)
+              if occ2 > 0.001:
+                pw2 = c_lum * occ2
+                pen_num += pen2 * pw2
+                pen_w_sum += pw2
+              vis_w += vis_w2
+              w_tot += w2
+            if w_tot > 0.0:
+              vis_v = vis_w * (1.0 / w_tot)
             else:
               to_fb = area_lib.horizon_fallback_point(al, normal) - sh_origin
               d_fb = wp.length(to_fb)
-              if d_fb <= 0.0 or wp.dot(to_fb, normal) <= 0.0:
+              if d_fb > 1.0e-6 and wp.dot(to_fb, normal) > 0.0 and any_hit(
+                geo, worldid, sh_origin, to_fb / d_fb, d_fb * wp.static(area_lib.SHADOW_END)
+              ):
+                vis_v = wp.vec3(0.0)
+              else:
+                vis_v = wp.vec3(1.0)
+            vis_hi = wp.max(vis_v[0], wp.max(vis_v[1], vis_v[2]))
+            any_soft = True
+            if vis_hi < 0.999:
+              saw_dark = True
+            if vis_hi > 0.001:
+              saw_lit = True
+            contrib = wp.cw_mul(c, vis_v)
+            soft_acc += contrib
+            soft_unsh += c
+          else:
+            ns_sh = wp.max(geo.rt.shadow_samples, 1)
+            if ns_sh == 1:
+              to_target = al.center - sh_origin
+              d = wp.length(to_target)
+              if d > 0.0 and wp.dot(to_target, normal) <= 0.0:
+                to_target = area_lib.horizon_fallback_point(al, normal) - sh_origin
+                d = wp.length(to_target)
+              if (
+                d <= 0.0
+                or wp.dot(to_target, normal) <= 0.0
+                or not any_hit(geo, worldid, sh_origin, to_target / d, d * wp.static(area_lib.SHADOW_END))
+              ):
                 contrib = c
-              elif not any_hit(geo, worldid, sh_origin, to_fb / d_fb, d_fb * wp.static(area_lib.SHADOW_END)):
-                contrib = c
+            else:
+              pat = area_lib.pattern_of(sh_seed, sh_stream, lit.nlight, li, ns_sh)
+              is_rect = al.shape == wp.static(area_lib.SHAPE_RECT)
+              base_v = al.center - sh_origin
+              r_ax = al.axis_x * al.half[0]
+              r_ay = al.axis_y * al.half[1]
+              d2_ref = wp.max(wp.dot(base_v, base_v), 1.0e-8)
+              vis = float(0.0)
+              w_sum = float(0.0)
+              for s_i in range(ns_sh):
+                u_s = area_lib.pattern_point(pat, s_i)
+                to_t = (
+                  base_v + r_ax * (2.0 * u_s[0] - 1.0) + r_ay * (2.0 * u_s[1] - 1.0)
+                  if is_rect
+                  else area_lib.sample_curved(al, sh_origin, u_s) - sh_origin
+                )
+                d2 = wp.dot(to_t, to_t)
+                if d2 <= 0.0:
+                  vis += 1.0
+                  w_sum += 1.0
+                else:
+                  d = wp.sqrt(d2)
+                  r_dir = to_t / d
+                  cos_r = wp.dot(r_dir, normal)
+                  if cos_r > 0.0:
+                    ray_w = cos_r
+                    if is_rect:
+                      s_d = d2_ref / wp.max(d2, 1.0e-12)
+                      ray_w = cos_r * s_d * wp.sqrt(s_d)
+                    w_sum += ray_w
+                    if not any_hit(geo, worldid, sh_origin, r_dir, d * wp.static(area_lib.SHADOW_END)):
+                      vis += ray_w
+              if w_sum > 0.0:
+                contrib = c * (vis / w_sum)
+              else:
+                to_fb = area_lib.horizon_fallback_point(al, normal) - sh_origin
+                d_fb = wp.length(to_fb)
+                if d_fb <= 0.0 or wp.dot(to_fb, normal) <= 0.0:
+                  contrib = c
+                elif not any_hit(geo, worldid, sh_origin, to_fb / d_fb, d_fb * wp.static(area_lib.SHADOW_END)):
+                  contrib = c
           direct += contrib
           if track_vis:
             shad_sum += contrib
@@ -2124,7 +2276,56 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
           if track_vis:
             unsh_sum += c
           contrib = wp.vec3(0.0)
-          if light.type == wp.static(punctual.LIGHT_DIRECTIONAL):
+          is_dir_p = light.type == wp.static(punctual.LIGHT_DIRECTIONAL)
+          is_soft_p = filt_on and (
+            (is_dir_p and geo.rt.sun_disc != 0 and light.radius > 0.0) or ((not is_dir_p) and light.radius > 0.0)
+          )
+          if is_soft_p:
+            u0, u1 = shadow_penumbra.ign_blue_noise_uv(px, py, li, tframe)
+            c_lum = wp.max(grading_color.luminance(c), 1.0e-6)
+            empty_al = area_lib.AreaLight()
+            vis_w, w_tot, pen1, occ1 = _sw_soft_sample_opaque(
+              geo, worldid, False, False, is_dir_p, light, empty_al, sh_origin, normal, l, u0, u1, hit_cone
+            )
+            if occ1 > 0.001:
+              pw1 = c_lum * occ1
+              pen_num += pen1 * pw1
+              pen_w_sum += pw1
+            if disp.soft_filter == 2:
+              u0s = u0 + 0.5
+              u1s = u1 + 0.5
+              vis_w2, w2, pen2, occ2 = _sw_soft_sample_opaque(
+                geo,
+                worldid,
+                False,
+                False,
+                is_dir_p,
+                light,
+                empty_al,
+                sh_origin,
+                normal,
+                l,
+                u0s - wp.floor(u0s),
+                u1s - wp.floor(u1s),
+                hit_cone,
+              )
+              if occ2 > 0.001:
+                pw2 = c_lum * occ2
+                pen_num += pen2 * pw2
+                pen_w_sum += pw2
+              vis_w += vis_w2
+              w_tot += w2
+            vis_v = vis_w * (1.0 / w_tot) if w_tot > 0.0 else wp.vec3(1.0)
+            vis_hi = wp.max(vis_v[0], wp.max(vis_v[1], vis_v[2]))
+            any_soft = True
+            if vis_hi < 0.999:
+              saw_dark = True
+            if vis_hi > 0.001:
+              saw_lit = True
+            contrib = wp.cw_mul(c, vis_v)
+            soft_acc += contrib
+            soft_unsh += c
+          elif is_dir_p:
             ns_sh = wp.max(geo.rt.shadow_samples, 1)
             if geo.rt.sun_disc != 0 and light.radius > 0.0:
               t1_s, t2_s = texture.orthonormal_basis(l)
@@ -2173,11 +2374,19 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     if has_rem:
       rem_rad = _sw_far_remainder(rem_irrad, lobes)
       if shadowed:
-        vis_share = wp.static(shadow_budget.BUDGET_REMAINDER_FLOOR) + wp.static(
-          1.0 - shadow_budget.BUDGET_REMAINDER_FLOOR
-        ) * shadow_budget.visible_share(shad_sum, unsh_sum)
-        rem_rad = rem_rad * vis_share
+        rem_rad = rem_rad * shadow_budget.visible_share(shad_sum, unsh_sum)
       direct += rem_rad
+    if filt_on:
+      st_s = int(0)
+      if any_soft:
+        if saw_lit and saw_dark:
+          st_s = 3
+        elif saw_lit:
+          st_s = 1
+        else:
+          st_s = 2
+      pen_out = wp.where(pen_w_sum > 1.0e-9, pen_num / wp.max(pen_w_sum, 1.0e-9), 0.0)
+      _sw_store_soft_buf(cams, disp, worldid, adr, soft_acc, soft_unsh, pen_out, hit_dist, normal, st_s)
     return direct
 
   @wp.kernel(
@@ -2260,6 +2469,8 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
       prim_width = pixel_width
 
     adr = camera.buffer_index(pix)
+    if not is_multi:
+      _sw_clear_soft_buf(cams, disp, worldid, adr)
     head_dir = camera.headlight_dir(pix)
     use_soft_sh = geo.rt.shadow_samples > 1 or geo.rt.sun_disc != 0
     sh_seed = int(0)
@@ -2297,6 +2508,8 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
       vl_lim = wp.where(hit.instance_id == -1, max_dist, hit.dist)
       s_res = visible_lights.closest(lit.lights, lit.visible, lit.nvisible, worldid, origin, direction, vl_lim)
       if s_res[3] > 0.0:
+        if not is_multi:
+          _sw_clear_soft_buf(cams, disp, worldid, adr)
         vl_rad = wp.vec3(s_res[0], s_res[1], s_res[2])
         if want_rich and sub == 0:
           _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, vl_rad)
@@ -2326,6 +2539,8 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
         return
 
     if hit.instance_id == -1:
+      if not is_multi:
+        _sw_clear_soft_buf(cams, disp, worldid, adr)
       if want_rich and sub == 0:
         _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
       rad = bg_fn(env, p, worldid, direction, prim_spread, True)
@@ -2367,9 +2582,32 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     if want_rich and sub == 0:
       _write_rich_surface_aovs(out, worldid, adr, surf.base_color, normal, surf.perceptual_roughness, surf.metallic, rad)
 
-    if use_soft_sh:
+    if use_soft_sh or ((not is_multi) and disp.soft_filter != 0):
+      tframe_s = _sw_soft_tframe(cams, disp, worldid) if ((not is_multi) and disp.soft_filter != 0) else 0
       rad += _eval_direct_soft(
-        geo, lit, env, worldid, lobes, point, normal, surf.origin, view, nov, world_exp, head_dir, sh_seed, sh_stream
+        geo,
+        lit,
+        cams,
+        env,
+        disp,
+        worldid,
+        lobes,
+        point,
+        normal,
+        surf.origin,
+        view,
+        nov,
+        world_exp,
+        head_dir,
+        sh_seed,
+        sh_stream,
+        pix.px,
+        pix.py,
+        tframe_s,
+        cone,
+        hit.dist,
+        adr,
+        not is_multi,
       )
     else:
       rad += _eval_direct_hard(
@@ -2893,12 +3131,51 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
   cover_fn = layer.make_coverage(f, fold=True)
   mod_opts = _sw_fast_module_options()
 
+  @wp.func(inline=True)
+  @concrete(geo=FastSwGeo)
+  def _sw_soft_sample_glass(
+    geo: SoftwareGeometry,
+    worldid: int,
+    tinted_sh: bool,
+    area_on: bool,
+    is_area: bool,
+    is_dir: bool,
+    light: punctual.Light,
+    al: area_lib.AreaLight,
+    sh_origin: wp.vec3,
+    normal: wp.vec3,
+    l_dir: wp.vec3,
+    u0: float,
+    u1: float,
+    hit_cone: float,
+  ) -> tuple[wp.vec3, float, float, float]:
+    """Traces one blue-noise translucent-aware blocker-distance shadow ray for glass scenes."""
+    do_r, r_dir, r_max_d, d_lit, r_l, ray_w = shadow_penumbra.soft_sample_ray(
+      area_on, is_area, is_dir, light, al, sh_origin, normal, l_dir, u0, u1
+    )
+    if ray_w <= 0.0:
+      return wp.vec3(0.0), 0.0, 0.0, 0.0
+    vis_k = wp.vec3(1.0)
+    t_blk = float(-1.0)
+    if do_r:
+      vis_raw = shadow_fn(geo, worldid, sh_origin, r_dir, r_max_d)
+      vis_k = vis_raw if tinted_sh else wp.vec3(vis_raw[0])
+      if wp.max(vis_k[0], wp.max(vis_k[1], vis_k[2])) <= 0.001:
+        hb = closest(geo, worldid, sh_origin, r_dir, r_max_d)
+        if hb.instance_id != -1:
+          if hb.instance_id == wp.static(FLEX_HIT) or (geo.instance_twosided[hb.instance_id] & wp.static(NO_SHADOW)) == 0:
+            t_blk = hb.dist
+    pen_px, occ_w = shadow_penumbra.penumbra_px(vis_k, t_blk, is_dir, d_lit, r_l, hit_cone)
+    return vis_k * ray_w, ray_w, pen_px, occ_w
+
   @wp.func
   @concrete(geo=FastSwGeo)
   def _eval_glass_direct(  # noqa: C901, PLR0915 (scoped direct + tinted/soft shadow evaluator)
     geo: SoftwareGeometry,
     lit: Lights,
+    cams: Cameras,
     env: EnvironmentArrays,
+    disp: FastSwDispatch,
     worldid: int,
     lobes: Lobes,
     point: wp.vec3,
@@ -2910,6 +3187,13 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     head_dir: wp.vec3,
     sh_seed: int,
     sh_stream: int,
+    px: int,
+    py: int,
+    tframe: int,
+    hit_cone: float,
+    hit_dist: float,
+    adr: int,
+    write_soft: bool,
   ) -> wp.vec3:
     """Scoped direct lighting for glass/translucent layers with hoisted `_SwLtcBase`."""
     p = env.params
@@ -2922,6 +3206,14 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       and p.headlight_intensity > 0.0
       and wp.length_sq(p.headlight_color) > 0.0
     )
+    filt_on = write_soft and disp.soft_filter != 0
+    soft_acc = wp.vec3(0.0)
+    soft_unsh = wp.vec3(0.0)
+    pen_num = float(0.0)
+    pen_w_sum = float(0.0)
+    any_soft = bool(False)
+    saw_lit = bool(False)
+    saw_dark = bool(False)
 
     direct = wp.vec3(0.0)
     cell, loop_start, loop_end, far = _sw_cell_range(lit, worldid, point, normal)
@@ -2974,6 +3266,64 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
           if track_vis:
             unsh_sum += c
           al = area_lib.area_of(light)
+          if filt_on:
+            u0, u1 = shadow_penumbra.ign_blue_noise_uv(px, py, li, tframe)
+            c_lum = wp.max(grading_color.luminance(c), 1.0e-6)
+            vis_w, w_tot, pen1, occ1 = _sw_soft_sample_glass(
+              geo, worldid, tinted_sh, True, True, False, light, al, sh_origin, normal, wp.vec3(0.0), u0, u1, hit_cone
+            )
+            if occ1 > 0.001:
+              pw1 = c_lum * occ1
+              pen_num += pen1 * pw1
+              pen_w_sum += pw1
+            if disp.soft_filter == 2:
+              u0s = u0 + 0.5
+              u1s = u1 + 0.5
+              vis_w2, w2, pen2, occ2 = _sw_soft_sample_glass(
+                geo,
+                worldid,
+                tinted_sh,
+                True,
+                True,
+                False,
+                light,
+                al,
+                sh_origin,
+                normal,
+                wp.vec3(0.0),
+                u0s - wp.floor(u0s),
+                u1s - wp.floor(u1s),
+                hit_cone,
+              )
+              if occ2 > 0.001:
+                pw2 = c_lum * occ2
+                pen_num += pen2 * pw2
+                pen_w_sum += pw2
+              vis_w += vis_w2
+              w_tot += w2
+            if w_tot > 0.0:
+              vis_v = vis_w * (1.0 / w_tot)
+            else:
+              to_fb = area_lib.horizon_fallback_point(al, normal) - sh_origin
+              d_fb = wp.length(to_fb)
+              if d_fb > 1.0e-6 and wp.dot(to_fb, normal) > 0.0:
+                vis_fb = shadow_fn(geo, worldid, sh_origin, to_fb / d_fb, d_fb * wp.static(area_lib.SHADOW_END))
+                vis_v = vis_fb if tinted_sh else wp.vec3(vis_fb[0])
+              else:
+                vis_v = wp.vec3(1.0)
+            vis_hi = wp.max(vis_v[0], wp.max(vis_v[1], vis_v[2]))
+            any_soft = True
+            if vis_hi < 0.999:
+              saw_dark = True
+            if vis_hi > 0.001:
+              saw_lit = True
+            contrib_a = wp.cw_mul(c, vis_v)
+            soft_acc += contrib_a
+            soft_unsh += c
+            direct += contrib_a
+            if track_vis:
+              shad_sum += contrib_a
+            continue
           ns_sh = wp.max(geo.rt.shadow_samples, 1)
           if ns_sh > 1:
             pat = area_lib.pattern_of(sh_seed, sh_stream, lit.nlight, li, ns_sh)
@@ -3045,7 +3395,61 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
         if shadowed and light.cast_shadow:
           if track_vis:
             unsh_sum += c
-          if light.type == wp.static(punctual.LIGHT_DIRECTIONAL):
+          is_dir_g = light.type == wp.static(punctual.LIGHT_DIRECTIONAL)
+          is_soft_g = filt_on and (
+            (is_dir_g and geo.rt.sun_disc != 0 and light.radius > 0.0) or ((not is_dir_g) and light.radius > 0.0)
+          )
+          if is_soft_g:
+            u0, u1 = shadow_penumbra.ign_blue_noise_uv(px, py, li, tframe)
+            c_lum = wp.max(grading_color.luminance(c), 1.0e-6)
+            empty_al = area_lib.AreaLight()
+            vis_w, w_tot, pen1, occ1 = _sw_soft_sample_glass(
+              geo, worldid, tinted_sh, False, False, is_dir_g, light, empty_al, sh_origin, normal, l, u0, u1, hit_cone
+            )
+            if occ1 > 0.001:
+              pw1 = c_lum * occ1
+              pen_num += pen1 * pw1
+              pen_w_sum += pw1
+            if disp.soft_filter == 2:
+              u0s = u0 + 0.5
+              u1s = u1 + 0.5
+              vis_w2, w2, pen2, occ2 = _sw_soft_sample_glass(
+                geo,
+                worldid,
+                tinted_sh,
+                False,
+                False,
+                is_dir_g,
+                light,
+                empty_al,
+                sh_origin,
+                normal,
+                l,
+                u0s - wp.floor(u0s),
+                u1s - wp.floor(u1s),
+                hit_cone,
+              )
+              if occ2 > 0.001:
+                pw2 = c_lum * occ2
+                pen_num += pen2 * pw2
+                pen_w_sum += pw2
+              vis_w += vis_w2
+              w_tot += w2
+            vis_v = vis_w * (1.0 / w_tot) if w_tot > 0.0 else wp.vec3(1.0)
+            vis_hi = wp.max(vis_v[0], wp.max(vis_v[1], vis_v[2]))
+            any_soft = True
+            if vis_hi < 0.999:
+              saw_dark = True
+            if vis_hi > 0.001:
+              saw_lit = True
+            contrib_g = wp.cw_mul(c, vis_v)
+            soft_acc += contrib_g
+            soft_unsh += c
+            direct += contrib_g
+            if track_vis:
+              shad_sum += contrib_g
+            continue
+          if is_dir_g:
             ns_sh = wp.max(geo.rt.shadow_samples, 1)
             if geo.rt.sun_disc != 0 and light.radius > 0.0:
               t1_s, t2_s = texture.orthonormal_basis(l)
@@ -3109,11 +3513,19 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     if has_rem:
       rem_rad = _sw_far_remainder(rem_irrad, lobes)
       if shadowed:
-        vis_share = wp.static(shadow_budget.BUDGET_REMAINDER_FLOOR) + wp.static(
-          1.0 - shadow_budget.BUDGET_REMAINDER_FLOOR
-        ) * shadow_budget.visible_share(shad_sum, unsh_sum)
-        rem_rad = rem_rad * vis_share
+        rem_rad = rem_rad * shadow_budget.visible_share(shad_sum, unsh_sum)
       direct += rem_rad
+    if filt_on:
+      st_s = int(0)
+      if any_soft:
+        if saw_lit and saw_dark:
+          st_s = 3
+        elif saw_lit:
+          st_s = 1
+        else:
+          st_s = 2
+      pen_out = wp.where(pen_w_sum > 1.0e-9, pen_num / wp.max(pen_w_sum, 1.0e-9), 0.0)
+      _sw_store_soft_buf(cams, disp, worldid, adr, soft_acc, soft_unsh, pen_out, hit_dist, normal, st_s)
     return direct
 
   @wp.kernel(
@@ -3196,6 +3608,8 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       footprint = pixel_width
 
     adr = camera.buffer_index(pix)
+    if not is_multi:
+      _sw_clear_soft_buf(cams, disp, worldid, adr)
     head_dir = camera.headlight_dir(pix)
     sh_seed = int(0)
     sh_stream = int(0)
@@ -3410,8 +3824,32 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
         if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
           emissive_val = coat_emission(lobes, emissive_val)
         step_rad = emission_radiance(emissive_val, world_exp, relative_emission(p.relative_emission, surf))
+        write_soft_g = (not is_multi) and disp.soft_filter != 0 and layer_idx == 0 and has_next == 0
+        tframe_g = _sw_soft_tframe(cams, disp, worldid) if write_soft_g else 0
         step_rad += _eval_glass_direct(
-          geo, lit, env, worldid, lobes, point, normal, surf.origin, view, nov, world_exp, head_dir, sh_seed, sh_stream
+          geo,
+          lit,
+          cams,
+          env,
+          disp,
+          worldid,
+          lobes,
+          point,
+          normal,
+          surf.origin,
+          view,
+          nov,
+          world_exp,
+          head_dir,
+          sh_seed,
+          sh_stream,
+          pix.px,
+          pix.py,
+          tframe_g,
+          cone,
+          hit.dist,
+          adr,
+          write_soft_g,
         )
 
         ao_micro = surf.occlusion

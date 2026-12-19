@@ -300,12 +300,6 @@ AUX_PTRS_LEN: Final = 26
 # Cosine threshold for Base + Clearcoat Single-Ray Merge (`dot(base_dir, coat_dir) > 0.999`,
 # < 2.56 deg; exact sky-miss radiance preserved, < 0.002 sRGB parity on coated hits).
 COAT_MERGE_COS: Final = 0.999
-# Rough-adaptive reflection hit area-light thresholds: smooth mirror reflections hitting smooth
-# surfaces evaluate full LTC polygon integration; rough reflections (`r_spread > 0.08`) or rough
-# hit surfaces (`perceptual_roughness > 0.35`) use exact point-equivalent emitters
-# (`punctual.eval_light`, -1.3% to -3.1% extra frame time on RTX PRO 6000, 52-58 dB parity).
-REFL_LTC_SPREAD_MAX: Final = 0.08
-REFL_LTC_HIT_ROUGH_MAX: Final = 0.35
 
 # Bound-folded single-projection `cam_model` constants (disjoint from PINHOLE=0 / DISTORTION=1).
 # Binding the active projection lets OptiX LLVM fold away the other 3 distortion models completely.
@@ -3832,9 +3826,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
       rem_rad = _rich_far_remainder(rem_irrad, lobes, coated)
       vis_k = float(1.0)
       if shadowed:
-        vis_k = wp.static(shadow_budget.BUDGET_REMAINDER_FLOOR) + wp.static(
-          1.0 - shadow_budget.BUDGET_REMAINDER_FLOOR
-        ) * shadow_budget.visible_share(shad_sum, unsh_sum)
+        vis_k = shadow_budget.visible_share(shad_sum, unsh_sum)
       res_k = acc + rem_rad * vis_k
       if has_next != 0:
         margin = wp.clamp((rank_weak_y - rank_next_y) / wp.max(rank_weak_y, 1.0e-30), 0.0, 1.0)
@@ -3842,9 +3834,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
         rem_more_rad = _rich_far_remainder(rem_more_irrad, lobes, coated)
         vis_k1 = float(1.0)
         if shadowed:
-          vis_k1 = wp.static(shadow_budget.BUDGET_REMAINDER_FLOOR) + wp.static(
-            1.0 - shadow_budget.BUDGET_REMAINDER_FLOOR
-          ) * shadow_budget.visible_share(shad_sum + next_contrib, unsh_sum + next_c)
+          vis_k1 = shadow_budget.visible_share(shad_sum + next_contrib, unsh_sum + next_c)
         res_k1 = (acc + next_contrib) + rem_more_rad * vis_k1
         acc = res_k1 + (res_k - res_k1) * margin
       else:
@@ -4036,26 +4026,22 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
                   if not rlight.active:
                     continue
                   if r_area_on and rlight.shape != wp.static(area_lights.SHAPE_NONE):
-                    if (
-                      r_spread <= wp.static(REFL_LTC_SPREAD_MAX)
-                      and r_lobes.perceptual_roughness <= wp.static(REFL_LTC_HIT_ROUGH_MAX)
-                    ):
-                      if not r_has_ltc:
-                        r_ltc_t1, r_ltc_m, r_ltc_spec = _rich_ltc_base(p.lit, r_lobes, r_normal, r_view, r_nov)
-                        r_has_ltc = True
-                      r_rad = r_rad + _rich_eval_area_light_compact(
-                        p.lit,
-                        area_lights.area_of(rlight),
-                        r_ltc_t1,
-                        r_ltc_m,
-                        r_ltc_spec,
-                        r_normal,
-                        r_nov,
-                        r_lobes,
-                        r_pt,
-                        coated,
-                      )
-                      continue
+                    if not r_has_ltc:
+                      r_ltc_t1, r_ltc_m, r_ltc_spec = _rich_ltc_base(p.lit, r_lobes, r_normal, r_view, r_nov)
+                      r_has_ltc = True
+                    r_rad = r_rad + _rich_eval_area_light_compact(
+                      p.lit,
+                      area_lights.area_of(rlight),
+                      r_ltc_t1,
+                      r_ltc_m,
+                      r_ltc_spec,
+                      r_normal,
+                      r_nov,
+                      r_lobes,
+                      r_pt,
+                      coated,
+                    )
+                    continue
                   r_cast = rlight.cast_shadow
                   r_is_dir = rlight.type == wp.static(punctual.LIGHT_DIRECTIONAL)
                   rl_dir, rl_dist, rl_scale = punctual.eval_light(

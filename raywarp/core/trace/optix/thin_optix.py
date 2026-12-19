@@ -627,7 +627,13 @@ class OptixThinPipeline:
     record = thin_module_record()
     options = record_options(record, calls=())
     anyhit = thin_anyhit_programs()
-    required = [*THIN_RAYGENS, "__miss__render", "__closesthit__triangle", "__closesthit__custom"]
+    required = [
+      *THIN_RAYGENS,
+      "__miss__render",
+      "__closesthit__triangle",
+      "__closesthit__custom",
+      "__closesthit__shadow_t",
+    ]
     for shared, kind in HitGroups.of(scene).members():
       if kind == CURVES:
         required.append("__closesthit__curve" + ("_shared" if shared else ""))
@@ -649,11 +655,13 @@ class OptixThinPipeline:
     def ah(name: str):
       return (mod_h, entries[name]) if name in anyhit else None
 
+    sh_ch = (mod_h, entries["__closesthit__shadow_t"])
+
     def pair(ch, *, base: str | None, is_=None):
       cam_ah, sh_ah = (None, None) if base is None else (ah(base), ah(base + "_shadow"))
       return [
         self._group(ctx, _hitgroup(ch, ah=cam_ah, is_=is_[0] if is_ else None), types[0]),
-        self._group(ctx, _hitgroup(None, ah=sh_ah, is_=is_[1] if is_ else None), types[1]),
+        self._group(ctx, _hitgroup(sh_ch, ah=sh_ah, is_=is_[1] if is_ else None), types[1]),
       ]
 
     hitgroups = pair((mod_h, entries["__closesthit__triangle"]), base="__anyhit__triangle")

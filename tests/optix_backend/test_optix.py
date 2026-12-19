@@ -18,7 +18,7 @@ from raywarp.core.pipeline.platform.device import device_caps
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.lights.sources import make_cell
 from raywarp.core.trace.frame_structs import lights_struct
-from raywarp.core.trace.optix.device import programs
+from raywarp.core.trace.optix.device import thin_programs
 from raywarp.core.trace.optix.device import trace as rt_trace
 from raywarp.core.trace.optix.graph import Segments
 from raywarp.core.trace.optix_backend import OptixBackend
@@ -1163,5 +1163,5 @@ def test_light_grid_and_render_bind_the_same_words(monkeypatch: pytest.MonkeyPat
     mjw.forward(s.m, s.d)
   s.render()
   assert build.pipeline is first
-  assert any(program == programs.VISIBILITY for program, _chunks in first.params)  # the programs traced the grid
+  assert any(program == thin_programs.THIN_SHADOW_BATCH for program, _chunks in first.params)  # the programs traced the grid
   wp.synchronize()

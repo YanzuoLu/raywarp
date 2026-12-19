@@ -263,7 +263,7 @@ def _canonical_surfaces(f: Features) -> Features:
   if not f.refraction:
     f = dataclasses.replace(f, glass_shapes=False)
   if not f.glossy:
-    f = dataclasses.replace(f, hit_light_cap=0, reflection=False)
+    f = dataclasses.replace(f, hit_light_cap=0)
   if not f.normal_map:
     f = dataclasses.replace(f, scaled_normal_map=False)
   if not (f.normal_map or f.detail_normal):

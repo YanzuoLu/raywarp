@@ -143,6 +143,15 @@ class _GiScratch:
     sq.budget_vis = wp.zeros(1, dtype=wp.vec3, device=dev)
     sq.shadow_aov = wp.zeros(ray_cap, dtype=wp.float32, device=dev)
     sq.primary_scale = wp.zeros(1, dtype=wp.float32, device=dev)
+    sq.soft_filter = 0
+    sq.soft_pen_param = wp.zeros(1, dtype=wp.vec4, device=dev)
+    sq.soft_pix_dst = wp.zeros(1, dtype=wp.int32, device=dev)
+    sq.soft_accum = wp.zeros(1, dtype=wp.vec3, device=dev)
+    sq.soft_unsh = wp.zeros(1, dtype=wp.vec3, device=dev)
+    sq.soft_pen_acc = wp.zeros(1, dtype=wp.vec2, device=dev)
+    sq.soft_state_bits = wp.zeros(1, dtype=wp.uint32, device=dev)
+    sq.soft_geom = wp.zeros(1, dtype=wp.uint32, device=dev)
+    sq.soft_pix_info = wp.zeros(1, dtype=wp.vec4, device=dev)
     return sq
 
   def ensure(

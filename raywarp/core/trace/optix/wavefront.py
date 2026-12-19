@@ -45,6 +45,7 @@ from raywarp.core.kernels.wf_common import (
   reset_queues_kernel,
   shading_outputs,
   zero_float_kernel,
+  zero_soft_chunk_kernel,
   zero_vec3_kernel,
 )
 from raywarp.core.pipeline.platform import tuning
@@ -56,6 +57,7 @@ from raywarp.core.pipeline.platform.device import (
 )
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials.material import LayeredMaterials, Materials
+from raywarp.core.shade.shadows import penumbra as shadow_penumbra
 from raywarp.core.trace.optix.dispatch import (
   _INLINE_SPLIT_AOV_BITS as _INLINE_SPLIT_AOV_BITS,
 )
@@ -395,6 +397,9 @@ class WavefrontScratch:
     self.has_shadow_aov = False
     self.has_center = False
     self.has_svgf = False
+    self.has_soft = False
+    self.soft_sh_cap = 0
+    self.soft_frame_cap = 0
 
     self.primary_vis = _alloc_vis(1, device)
     self.center_vis = _alloc_vis(1, device)
@@ -405,6 +410,17 @@ class WavefrontScratch:
     self.primary_scale = wp.zeros(1, dtype=wp.float32, device=device)
     self.shadow_aov = wp.zeros(1, dtype=wp.float32, device=device)
     self.budget_vis = wp.zeros(2, dtype=wp.vec3, device=device)
+    self.soft_pen_param = wp.zeros(1, dtype=wp.vec4, device=device)
+    self.soft_pix_dst = wp.zeros(1, dtype=wp.int32, device=device)
+    self.soft_accum = wp.zeros(1, dtype=wp.vec3, device=device)
+    self.soft_unsh = wp.zeros(1, dtype=wp.vec3, device=device)
+    self.soft_pen_acc = wp.zeros(1, dtype=wp.vec2, device=device)
+    self.soft_state_bits = wp.zeros(1, dtype=wp.uint32, device=device)
+    self.soft_geom = wp.zeros(1, dtype=wp.uint32, device=device)
+    self.soft_pix_info = wp.zeros(1, dtype=wp.vec4, device=device)
+    self.soft_buf = wp.zeros(1, dtype=wp.uint32, device=device)
+    self.unsh_buf = wp.zeros(1, dtype=wp.uint32, device=device)
+    self.soft_meta = wp.zeros(1, dtype=wp.uint32, device=device)
     self.shadow_batch = self._make_shadow_batch(1)
     self.reflect_queue = _alloc_reflect_queue(1, device)
     self.reflect_cb = _alloc_closest_batch(1, device, count=self.reflect_queue.count)
@@ -431,9 +447,18 @@ class WavefrontScratch:
     sq.budget_vis = self.budget_vis
     sq.shadow_aov = self.shadow_aov
     sq.primary_scale = self.primary_scale
+    sq.soft_filter = 0
+    sq.soft_pen_param = self.soft_pen_param
+    sq.soft_pix_dst = self.soft_pix_dst
+    sq.soft_accum = self.soft_accum
+    sq.soft_unsh = self.soft_unsh
+    sq.soft_pen_acc = self.soft_pen_acc
+    sq.soft_state_bits = self.soft_state_bits
+    sq.soft_geom = self.soft_geom
+    sq.soft_pix_info = self.soft_pix_info
     return sq
 
-  def trim(
+  def trim(  # noqa: PLR0915 (resets optional feature scratch buffers when toggled off)
     self,
     *,
     need_reflect: bool,
@@ -445,6 +470,7 @@ class WavefrontScratch:
     need_center: bool,
     need_svgf: bool = False,
     need_linking: bool = False,
+    need_soft: bool = False,
   ) -> None:
     """Frees optional feature scratch buffers when those features are toggled off (outside CUDA
     graph capture)."""
@@ -488,11 +514,34 @@ class WavefrontScratch:
       self.shadow_light_idx = wp.zeros(1, dtype=wp.int32, device=dev)
       self.linked_st = _alloc_linked_shadow_state(1, dev)
       self.linked_cb = _alloc_closest_batch(1, dev)
+    if not need_soft and (self.has_soft or self.soft_sh_cap > 0 or self.soft_frame_cap > 0):
+      self.has_soft = False
+      self.soft_sh_cap = 0
+      self.soft_frame_cap = 0
+      self.soft_pen_param = wp.zeros(1, dtype=wp.vec4, device=dev)
+      self.soft_pix_dst = wp.zeros(1, dtype=wp.int32, device=dev)
+      self.soft_accum = wp.zeros(1, dtype=wp.vec3, device=dev)
+      self.soft_unsh = wp.zeros(1, dtype=wp.vec3, device=dev)
+      self.soft_pen_acc = wp.zeros(1, dtype=wp.vec2, device=dev)
+      self.soft_state_bits = wp.zeros(1, dtype=wp.uint32, device=dev)
+      self.soft_geom = wp.zeros(1, dtype=wp.uint32, device=dev)
+      self.soft_pix_info = wp.zeros(1, dtype=wp.vec4, device=dev)
+      self.soft_buf = wp.zeros(1, dtype=wp.uint32, device=dev)
+      self.unsh_buf = wp.zeros(1, dtype=wp.uint32, device=dev)
+      self.soft_meta = wp.zeros(1, dtype=wp.uint32, device=dev)
     self.shadow_batch.accum_direct = self.accum_direct
     self.shadow_batch.accum_indirect = self.accum_indirect
     self.shadow_batch.budget_vis = self.budget_vis
     self.shadow_batch.shadow_aov = self.shadow_aov
     self.shadow_batch.primary_scale = self.primary_scale
+    self.shadow_batch.soft_pen_param = self.soft_pen_param
+    self.shadow_batch.soft_pix_dst = self.soft_pix_dst
+    self.shadow_batch.soft_accum = self.soft_accum
+    self.shadow_batch.soft_unsh = self.soft_unsh
+    self.shadow_batch.soft_pen_acc = self.soft_pen_acc
+    self.shadow_batch.soft_state_bits = self.soft_state_bits
+    self.shadow_batch.soft_geom = self.soft_geom
+    self.shadow_batch.soft_pix_info = self.soft_pix_info
 
   def release(self) -> None:
     """Releases all scratch VRAM back to minimal 1-element placeholders (called on `close`)."""
@@ -510,6 +559,9 @@ class WavefrontScratch:
     self.has_shadow_aov = False
     self.has_center = False
     self.has_svgf = False
+    self.has_soft = False
+    self.soft_sh_cap = 0
+    self.soft_frame_cap = 0
     self.primary_vis = _alloc_vis(1, dev)
     self.center_vis = _alloc_vis(1, dev)
     self.accum_hdr = wp.zeros(1, dtype=wp.vec3, device=dev)
@@ -519,6 +571,17 @@ class WavefrontScratch:
     self.primary_scale = wp.zeros(1, dtype=wp.float32, device=dev)
     self.shadow_aov = wp.zeros(1, dtype=wp.float32, device=dev)
     self.budget_vis = wp.zeros(2, dtype=wp.vec3, device=dev)
+    self.soft_pen_param = wp.zeros(1, dtype=wp.vec4, device=dev)
+    self.soft_pix_dst = wp.zeros(1, dtype=wp.int32, device=dev)
+    self.soft_accum = wp.zeros(1, dtype=wp.vec3, device=dev)
+    self.soft_unsh = wp.zeros(1, dtype=wp.vec3, device=dev)
+    self.soft_pen_acc = wp.zeros(1, dtype=wp.vec2, device=dev)
+    self.soft_state_bits = wp.zeros(1, dtype=wp.uint32, device=dev)
+    self.soft_geom = wp.zeros(1, dtype=wp.uint32, device=dev)
+    self.soft_pix_info = wp.zeros(1, dtype=wp.vec4, device=dev)
+    self.soft_buf = wp.zeros(1, dtype=wp.uint32, device=dev)
+    self.unsh_buf = wp.zeros(1, dtype=wp.uint32, device=dev)
+    self.soft_meta = wp.zeros(1, dtype=wp.uint32, device=dev)
     self.shadow_batch = self._make_shadow_batch(1)
     self.reflect_queue = _alloc_reflect_queue(1, dev)
     self.reflect_cb = _alloc_closest_batch(1, dev, count=self.reflect_queue.count)
@@ -531,7 +594,7 @@ class WavefrontScratch:
     self.linked_st = _alloc_linked_shadow_state(1, dev)
     self.linked_cb = _alloc_closest_batch(1, dev)
 
-  def ensure(  # noqa: PLR0915  # monotonically grows Wavefront per-chunk scratch buffers
+  def ensure(  # noqa: C901, PLR0915  # monotonically grows Wavefront per-chunk scratch buffers
     self,
     *,
     p_batch: int,
@@ -545,6 +608,8 @@ class WavefrontScratch:
     need_center: bool,
     need_svgf: bool = False,
     need_linking: bool = False,
+    need_soft: bool = False,
+    soft_frame_npix: int = 0,
     shadow_mult: int = 2,
     refl_mult: int = 1,
   ) -> None:
@@ -560,6 +625,7 @@ class WavefrontScratch:
       need_center=need_center,
       need_svgf=need_svgf,
       need_linking=need_linking,
+      need_soft=need_soft,
     )
     dev = self.device
     if p_batch > self.p_batch:
@@ -574,6 +640,7 @@ class WavefrontScratch:
       self.has_center = False
       self.has_primary_scale = False
       self.has_shadow_aov = False
+      self.has_soft = False
 
     want_sh = max(p_batch * shadow_mult, 4096)
     if want_sh > self.sh_cap:
@@ -623,6 +690,26 @@ class WavefrontScratch:
       self.shadow_light_idx = wp.zeros(cap, dtype=wp.int32, device=dev)
       self.linked_st = _alloc_linked_shadow_state(cap, dev)
       self.linked_cb = _alloc_closest_batch(cap, dev)
+    if need_soft:
+      if not self.has_soft:
+        self.soft_accum = wp.zeros(self.pix_1x, dtype=wp.vec3, device=dev)
+        self.soft_unsh = wp.zeros(self.pix_1x, dtype=wp.vec3, device=dev)
+        self.soft_pen_acc = wp.zeros(self.pix_1x, dtype=wp.vec2, device=dev)
+        self.soft_state_bits = wp.zeros(self.pix_1x, dtype=wp.uint32, device=dev)
+        self.soft_geom = wp.zeros(self.pix_1x, dtype=wp.uint32, device=dev)
+        self.soft_pix_info = wp.zeros(self.pix_1x, dtype=wp.vec4, device=dev)
+        self.has_soft = True
+      if self.soft_sh_cap < self.sh_cap:
+        cap = max(self.sh_cap, 4096)
+        self.soft_sh_cap = cap
+        self.soft_pen_param = wp.zeros(cap, dtype=wp.vec4, device=dev)
+        self.soft_pix_dst = wp.zeros(cap, dtype=wp.int32, device=dev)
+      want_frame = max(soft_frame_npix, 1)
+      if self.soft_frame_cap < want_frame:
+        self.soft_frame_cap = want_frame
+        self.soft_buf = wp.zeros(want_frame, dtype=wp.uint32, device=dev)
+        self.unsh_buf = wp.zeros(want_frame, dtype=wp.uint32, device=dev)
+        self.soft_meta = wp.zeros(want_frame, dtype=wp.uint32, device=dev)
 
     # Refresh accumulator aliases inside `shadow_batch`.
     self.shadow_batch.accum_hdr = self.accum_hdr
@@ -631,6 +718,14 @@ class WavefrontScratch:
     self.shadow_batch.budget_vis = self.budget_vis
     self.shadow_batch.shadow_aov = self.shadow_aov
     self.shadow_batch.primary_scale = self.primary_scale
+    self.shadow_batch.soft_pen_param = self.soft_pen_param
+    self.shadow_batch.soft_pix_dst = self.soft_pix_dst
+    self.shadow_batch.soft_accum = self.soft_accum
+    self.shadow_batch.soft_unsh = self.soft_unsh
+    self.shadow_batch.soft_pen_acc = self.soft_pen_acc
+    self.shadow_batch.soft_state_bits = self.soft_state_bits
+    self.shadow_batch.soft_geom = self.soft_geom
+    self.shadow_batch.soft_pix_info = self.soft_pix_info
 
   def vram_bytes(self) -> int:
     """Total allocated scratch memory in bytes (deduplicating aliased arrays)."""
@@ -673,6 +768,9 @@ class WavefrontScratch:
       self.shadow_aov,
       self.budget_vis,
       self.shadow_light_idx,
+      self.soft_buf,
+      self.unsh_buf,
+      self.soft_meta,
     ):
       _add(arr)
     return total
@@ -1345,6 +1443,15 @@ class WavefrontRenderer:
     need_budget = need_shadows and ((eff.budget > 0 and n_casters > eff.budget) or has_rem_queue)
     need_reflect = has_reflective
     need_layers = eff.any_rgb and eff.transparency and ctx.params.max_layers > 1
+    use_soft_filter = (
+      ctx.settings.soft_shadow_filter()
+      and eff.any_rgb
+      and not eff.unlit
+      and need_shadows
+      and spp == 1
+      and int(cams.nrender) > 0
+    )
+    sf_samples = int(ctx.settings.shadows.samples) if use_soft_filter else 0
     direct_shadow = (
       need_shadows
       and n_casters <= 1
@@ -1352,6 +1459,7 @@ class WavefrontRenderer:
       and not need_shadow_aov
       and not need_budget
       and not need_linking
+      and not use_soft_filter
     )
 
     refl_mult = ((2 if eff.clearcoat else 1) * (max(ctx.params.max_layers, 1) if need_layers else 1)) if need_reflect else 1
@@ -1419,6 +1527,8 @@ class WavefrontRenderer:
       need_center=need_center,
       need_svgf=need_svgf,
       need_linking=need_linking,
+      need_soft=use_soft_filter,
+      soft_frame_npix=ctx.nworld * ctx.nray if use_soft_filter else 0,
       shadow_mult=shadow_mult,
       refl_mult=refl_mult,
     )
@@ -1467,6 +1577,7 @@ class WavefrontRenderer:
       and not eff.world_optics
       and ctx.tables.surface_ext is None
       and not need_svgf
+      and not use_soft_filter
       and ctx.settings.reflections.mode != "vndf"
     )
     fused_display = (
@@ -1474,6 +1585,7 @@ class WavefrontRenderer:
       and not use_budget_primary
       and spp == 1
       and not need_shadows
+      and not use_soft_filter
       and not need_reflect
       and not need_layers
       and not eff.transparency
@@ -1563,6 +1675,13 @@ class WavefrontRenderer:
         chunk.fused_display = int(fused_display)
         chunk.fog_height_falloff = fog_falloff
         chunk.fog_base_height = fog_base
+        chunk.soft_filter = sf_samples
+        chunk.nray_world = ctx.nray
+        if use_soft_filter:
+          chunk.soft_buf = sc.soft_buf
+          chunk.unsh_buf = sc.unsh_buf
+          chunk.soft_meta = sc.soft_meta
+        sc.shadow_batch.soft_filter = sf_samples
 
         n_samples = w_cnt * r_cnt * spp2
         n_pix = w_cnt * r_cnt
@@ -1592,6 +1711,14 @@ class WavefrontRenderer:
           wp.launch(zero_float_kernel, dim=n_pix, inputs=[], outputs=[sc.primary_scale], device=dev)
         if need_shadow_aov:
           wp.launch(zero_float_kernel, dim=n_pix, inputs=[], outputs=[sc.shadow_aov], device=dev)
+        if use_soft_filter:
+          wp.launch(
+            zero_soft_chunk_kernel,
+            dim=n_pix,
+            inputs=[],
+            outputs=[sc.soft_accum, sc.soft_unsh, sc.soft_pen_acc, sc.soft_state_bits, sc.soft_geom],
+            device=dev,
+          )
 
         # Stage 1: Primary visibility rays (+ optional 1x center ray for obs/motion).
         self.tracer.trace_primary(ctx, frame, geo, cams, chunk, sc.primary_vis, spp)
@@ -1795,6 +1922,18 @@ class WavefrontRenderer:
             counted=False,
           )
 
+    if use_soft_filter:
+      shadow_penumbra.launch_filter_soft_shadows(
+        ctx,
+        cams,
+        out,
+        sc.soft_buf,
+        sc.unsh_buf,
+        sc.soft_meta,
+        sf_samples,
+        dev,
+      )
+
   def close(self) -> None:
     """Releases tracer pipelines, scratch VRAM, and drops references."""
     if self._sw_inline_fast is not None:
@@ -1843,6 +1982,10 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
       from raywarp.core.trace.optix.device import thin_fast_rich_programs  # noqa: PLC0415
 
       out.append(thin_fast_rich_programs.make_write_rich_motion())
+    if ctx.settings.soft_shadow_filter() and ctx.settings.aa.spp == 1:
+      from raywarp.core.trace.optix.device import thin_fast_rich_programs  # noqa: PLC0415
+
+      out.append(thin_fast_rich_programs.make_filter_soft_shadows())
     if culling:
       out.extend((wf_gi.make_grid_emit(), wf_gi.make_grid_finish()))
     if gi:
@@ -2013,8 +2156,13 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
     and not eff.world_optics
     and ctx.tables.surface_ext is None
     and not need_svgf
+    and not (ctx.settings.soft_shadow_filter() and ctx.settings.aa.spp == 1)
     and ctx.settings.reflections.mode != "vndf"
   )
+  if ctx.settings.soft_shadow_filter() and ctx.settings.aa.spp == 1:
+    from raywarp.core.trace.optix.device import thin_fast_rich_programs  # noqa: PLC0415
+
+    out.append(thin_fast_rich_programs.make_filter_soft_shadows())
   if geometry_only:
     out.append(wf_primary.make_shade_geometry_only())
   elif use_fast_primary:

@@ -52,8 +52,6 @@ from raywarp.core.kernels.wf_common import (
   SH_FLAG_DIRECT,
   SH_FLAG_INDIRECT,
   SH_FLAG_SHADOW_AOV,
-  SHARED,
-  SHARED_COS,
   THIN_CENTRED_FIRST,
   WAVEFRONT_FAST_FEATURES,
   WAVEFRONT_FEATURES,
@@ -79,17 +77,13 @@ from raywarp.core.kernels.wf_common import (
   _wf_track_inside,
   decode_vis_hit,
   decode_vis_hit_raw,
-  decode_vis_normal_raw,
   fast_div,
   load_vis_raw,
   make_camera_dispatch,
   make_direct_shapers,
   make_fast_direct_shaper,
-  make_is_translucent,
   store_vis_t,
   vis_gi,
-  vis_prim,
-  vis_t,
   wf_kernel_options,
   write_primary_surface_aovs,
 )
@@ -103,6 +97,7 @@ from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials import material
 from raywarp.core.shade.materials.evaluate import make_eval_surface
 from raywarp.core.shade.materials.material import LayeredMaterials, Materials, SurfaceExt
+from raywarp.core.shade.shadows import penumbra as shadow_penumbra
 from raywarp.core.trace.optix.device import trace as rt_trace
 from raywarp.core.trace.rays import camera, primary, seeds
 
@@ -346,18 +341,6 @@ def make_shade_primary_fast(*, counted: bool = False) -> wp.Kernel:  # noqa: C90
 
     centred = n_aa > 1 and (chunk.trace_flags & wp.static(THIN_CENTRED_FIRST)) != 0
 
-    # Fast co-planar mesh pre-check BEFORE ray reconstruction or cone evaluation (opaque only).
-    if pix.want_rgb and n_aa > 1 and sub > 0 and gi >= 0 and pix.lens.aperture_radius <= 0.0:
-      slot0 = pix_idx * spp2
-      v0 = load_vis_raw(vis, slot0)
-      if gi == vis_gi(v0):
-        prim = vis_prim(v_cur)
-        if prim >= 0 and prim == vis_prim(v0):
-          sq.accum_hdr[i] = wp.vec3(wp.static(SHARED))
-          if chunk.direct_shadow != 0:
-            _clear_direct_shadow_slot(sq, i)
-          return
-
     if sub == 0 and (n_aa == 1 or centred or not pix.want_rgb):
       sd, rx, ry = 1, 0, 0
     else:
@@ -378,28 +361,6 @@ def make_shade_primary_fast(*, counted: bool = False) -> wp.Kernel:  # noqa: C90
       return
 
     pixel_spread, pixel_width = eval_pixel_cone(cams, chunk.cam_model, pix)
-
-    # General L2-resident same-surface check for sub > 0 (opaque, no visible lights).
-    if n_aa > 1 and sub > 0 and gi >= 0 and pix.lens.aperture_radius <= 0.0:
-      slot0 = pix_idx * spp2
-      v0 = load_vis_raw(vis, slot0)
-      if gi == vis_gi(v0):
-        prim = vis_prim(v_cur)
-        prim0 = vis_prim(v0)
-        n_cur = decode_vis_normal_raw(geo, mats, v_cur, worldid, gi, prim)
-        n0 = decode_vis_normal_raw(geo, mats, v0, worldid, gi, prim0)
-        if wp.dot(n_cur, n0) >= wp.static(SHARED_COS):
-          sd0 = 1 if centred else n_aa
-          origin0, dir0, _m0, _a0 = eval_primary_ray(cams, chunk.cam_model, pix, sd0, 0, 0)
-          t_cur = vis_t(v_cur)
-          t0 = vis_t(v0)
-          fp0 = pixel_width + pixel_spread * t0
-          step = wp.dot(origin + direction * t_cur - (origin0 + dir0 * t0), n0)
-          if wp.abs(step) <= fp0:
-            sq.accum_hdr[i] = wp.vec3(wp.static(SHARED))
-            if chunk.direct_shadow != 0:
-              _clear_direct_shadow_slot(sq, i)
-            return
 
     p = env.params
     if n_aa > 1 and sub == 0:
@@ -631,7 +592,6 @@ def _build_shade_primary(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, 
   relative_emission = material.make_relative_emission(f)
   write_hit = first_hit.make_write_hit(f)
   display_fn = make_display(graded=False)
-  is_translucent = make_is_translucent(f)
   eval_primary_ray, eval_pixel_cone = make_camera_dispatch()
   shade_direct_lean, shade_direct_budgeted, _shade_hit_direct = make_direct_shapers(counted=counting)
 
@@ -718,19 +678,6 @@ def _build_shade_primary(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, 
     centred = n_aa > 1 and (chunk.trace_flags & wp.static(THIN_CENTRED_FIRST)) != 0
     has_vis_lights = (lit.bits & wp.static(toggles.SCENE_VISIBLE_LIGHTS)) != 0 and lit.nvisible > 0
 
-    # Fast co-planar mesh pre-check BEFORE any ray reconstruction or cone evaluation.
-    if pix.want_rgb and n_aa > 1 and sub > 0 and gi >= 0 and pix.lens.aperture_radius <= 0.0:
-      slot0 = pix_idx * spp2
-      v0 = load_vis_raw(vis, slot0)
-      if gi == vis_gi(v0):
-        prim = vis_prim(v_cur)
-        if prim >= 0 and prim == vis_prim(v0) and not has_vis_lights:
-          if not is_translucent(geo, mats, worldid, _minimal_inst_hit(gi)):
-            sq.accum_hdr[i] = wp.vec3(wp.static(SHARED))
-            if chunk.direct_shadow != 0:
-              _clear_direct_shadow_slot(sq, i)
-            return
-
     # Single primary-ray + pixel-cone evaluation for the current sample.
     if sub == 0 and (n_aa == 1 or centred or not pix.want_rgb):
       sd, rx, ry = 1, 0, 0
@@ -753,41 +700,6 @@ def _build_shade_primary(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, 
       return
 
     pixel_spread, pixel_width = eval_pixel_cone(cams, chunk.cam_model, pix)
-
-    # General L2-resident same-surface check for sub > 0 (reuses primary ray & pixel cone).
-    if n_aa > 1 and sub > 0 and gi >= 0 and pix.lens.aperture_radius <= 0.0:
-      slot0 = pix_idx * spp2
-      v0 = load_vis_raw(vis, slot0)
-      gi0 = vis_gi(v0)
-      if gi == gi0:
-        prim = vis_prim(v_cur)
-        prim0 = vis_prim(v0)
-        n_cur = decode_vis_normal_raw(geo, mats, v_cur, worldid, gi, prim)
-        n0 = decode_vis_normal_raw(geo, mats, v0, worldid, gi0, prim0)
-        if wp.dot(n_cur, n0) >= wp.static(SHARED_COS):
-          sd0 = 1 if centred else n_aa
-          origin0, dir0, _m0, _a0 = eval_primary_ray(cams, chunk.cam_model, pix, sd0, 0, 0)
-          t_cur = vis_t(v_cur)
-          t0 = vis_t(v0)
-          fp0 = pixel_width + pixel_spread * t0
-          step = wp.dot(origin + direction * t_cur - (origin0 + dir0 * t0), n0)
-          if wp.abs(step) <= fp0 and not is_translucent(geo, mats, worldid, _minimal_inst_hit(gi)):
-            seen_cur = False
-            seen0 = False
-            if has_vis_lights:
-              s_c = visible_lights.closest_textured(
-                lit.lights, lit.visible, lit.nvisible, lit.extras, worldid, origin, direction, t_cur
-              )
-              s_0 = visible_lights.closest_textured(
-                lit.lights, lit.visible, lit.nvisible, lit.extras, worldid, origin0, dir0, t0
-              )
-              seen_cur = s_c[3] > 0.0
-              seen0 = s_0[3] > 0.0
-            if not (seen_cur or seen0):
-              sq.accum_hdr[i] = wp.vec3(wp.static(SHARED))
-              if chunk.direct_shadow != 0:
-                _clear_direct_shadow_slot(sq, i)
-              return
 
     p = env.params
 
@@ -1084,6 +996,16 @@ def _build_shade_primary(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, 
       sh_aov_flags = int(0)
       if want_direct:
         sh_aov_flags = sh_aov_flags | wp.static(SH_FLAG_DIRECT)
+
+      if (
+        chunk.soft_filter != 0
+        and n_aa == 1
+        and layer.throughput_below_min(next_t, next_tint)
+        and layer_scale[0] >= 0.999
+      ):
+        tf_s = (chunk.temporal_frame[worldid] if chunk.temporal_frame.shape[0] > 0 else 0) + seed[0]
+        sq.soft_geom[i] = shadow_penumbra.pack_geom_meta(normal, hit.dist) | wp.uint32(1 << 22)
+        sq.soft_pix_info[i] = wp.vec4(float(pix.px), float(pix.py), float(tf_s & 1023), cone)
 
       if geo.rt.budget > 0:
         direct_imm = shade_direct_budgeted(
