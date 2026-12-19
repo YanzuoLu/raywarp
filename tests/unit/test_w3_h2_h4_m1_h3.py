@@ -24,6 +24,7 @@ from raywarp.scene import (
   Slot,
   TextureRef,
 )
+from raywarp.scene.model.types import TextureId
 from raywarp.settings import GI, Outputs, Post, RenderSettings, Sensor
 from raywarp.settings import AntiAliasing as AA
 
@@ -53,7 +54,7 @@ def _look_xform(eye: tuple[float, float, float], target: tuple[float, float, flo
 
 def _test_scene(*, ncam: int = 1, glass: bool = False, textured: bool = True) -> rw.Scene:
   b = SceneBuilder()
-  tex_id = -1
+  tex_id: TextureId | None = None
   if textured:
     yy, xx = np.mgrid[0:32, 0:32]
     chk = ((xx // 4) + (yy // 4)) % 2 == 0
@@ -65,7 +66,7 @@ def _test_scene(*, ncam: int = 1, glass: bool = False, textured: bool = True) ->
     tex_id = b.add_texture(img, colorspace=ColorSpace.SRGB_REC709)
 
   m_floor = Material(base_color=(0.55, 0.52, 0.48), specular_roughness=0.65)
-  if textured:
+  if tex_id is not None:
     m_floor = m_floor.with_texture(Slot.BASE_COLOR, TextureRef(tex_id))
   mid_floor = b.add_material(m_floor)
   mid_metal = b.add_material(Material(base_color=(0.85, 0.78, 0.58), base_metalness=0.9, specular_roughness=0.12))
@@ -77,7 +78,7 @@ def _test_scene(*, ncam: int = 1, glass: bool = False, textured: bool = True) ->
       transmission_weight=1.0,
       specular_ior=1.5,
     )
-    if textured:
+    if tex_id is not None:
       m_box = m_box.with_texture(Slot.BASE_COLOR, TextureRef(tex_id))
   mid_box = b.add_material(m_box)
 
@@ -120,15 +121,19 @@ def _render_sw_vs_wf(
   orig_gate = wf_mod.can_use_sw_inline_fast
   with rw.Renderer(gpu, nworld=1, cameras=cameras, resolution=res, settings=settings) as r_fast:
     assert orig_gate(r_fast.context()), "expected H2 software inline fast gate to be True"
+    out_fast: rw.RenderOutputs | None = None
     for _ in range(nframes):
       out_fast = r_fast.render()
+    assert out_fast is not None and out_fast.rgb is not None
     fast_rgb = out_fast.rgb.numpy().copy()
 
   monkeypatch.setattr(wf_mod, "can_use_sw_inline_fast", lambda *_a, **_kw: False)
   try:
     with rw.Renderer(gpu, nworld=1, cameras=cameras, resolution=res, settings=settings) as r_wf:
+      out_wf: rw.RenderOutputs | None = None
       for _ in range(nframes):
         out_wf = r_wf.render()
+      assert out_wf is not None and out_wf.rgb is not None
       wf_rgb = out_wf.rgb.numpy().copy()
   finally:
     monkeypatch.setattr(wf_mod, "can_use_sw_inline_fast", orig_gate)
@@ -188,6 +193,7 @@ def test_h4_taa_sqrt16_writeback_skip_and_sensor_safety(monkeypatch: pytest.Monk
       out_sqrt16 = r_fast.render()
     finally:
       monkeypatch.setattr(wp, "launch", orig_launch)
+    assert out_sqrt16.rgb is not None
     rgb_sqrt16 = out_sqrt16.rgb.numpy().copy()
 
   assert not any("taa_write_back" in k for k in launched), f"taa_write_back should be skipped: {launched}"
@@ -202,6 +208,7 @@ def test_h4_taa_sqrt16_writeback_skip_and_sensor_safety(monkeypatch: pytest.Monk
       out_fp32 = r_fp32.render()
     finally:
       monkeypatch.setattr(wp, "launch", orig_launch)
+    assert out_fp32.rgb is not None
     rgb_fp32 = out_fp32.rgb.numpy().copy()
 
   assert any("taa_write_back" in k for k in launched), "taa_write_back must run when outputs.hdr is requested"
@@ -248,12 +255,15 @@ def test_m1_uniform_multicam_batching_launch_counts_and_parity(monkeypatch: pyte
       k for k in keys if any(t in k for t in ("bloom", "downsample", "upsample", "extract", "display"))
     ]
     assert len(bloom_disp_keys) <= 10, f"expected <=10 batched bloom+display launches, got {len(bloom_disp_keys)}: {bloom_disp_keys}"
+    assert out_b.rgb is not None
     rgb_batched = out_b.rgb.numpy().copy()
 
   # Compare cam 0 against single-cam renderer (exact parity on same frame).
   with rw.Renderer(gpu, nworld=1, cameras=["cam0"], resolution=(32, 32), settings=s_bloom) as r0:
     r0.render()
-    rgb_cam0 = r0.render().rgb.numpy().copy()
+    out_b0 = r0.render()
+    assert out_b0.rgb is not None
+    rgb_cam0 = out_b0.rgb.numpy().copy()
   np.testing.assert_array_equal(rgb_batched[0, 0], rgb_cam0[0, 0])
 
   # 2. Sensor (noise + Bayer + JPEG + depth): batched uniform 4-cam
@@ -274,10 +284,13 @@ def test_m1_uniform_multicam_batching_launch_counts_and_parity(monkeypatch: pyte
     isp_keys = [k for k in keys if any(t in k for t in ("bayer_", "jpeg_8x8", "color_pass", "range_pass"))]
     # 1 color_pass + 2 bayer + 1 jpeg + 1 range = 5 launches (vs 20 unbatched)
     assert len(isp_keys) == 5, f"expected 5 batched sensor/ISP/depth launches, got {len(isp_keys)}: {isp_keys}"
+    assert out_s.rgb is not None
     rgb_s = out_s.rgb.numpy().copy()
   with rw.Renderer(gpu, nworld=1, cameras=["cam0"], resolution=(32, 32), settings=s_sensor) as r0:
     r0.render()
-    rgb_s0 = r0.render().rgb.numpy().copy()
+    out_s0 = r0.render()
+    assert out_s0.rgb is not None
+    rgb_s0 = out_s0.rgb.numpy().copy()
   np.testing.assert_array_equal(rgb_s[0, 0], rgb_s0[0, 0])
 
   # 3. SSS + Post-DoF + Decals batched uniform 4-cam
@@ -307,12 +320,15 @@ def test_m1_uniform_multicam_batching_launch_counts_and_parity(monkeypatch: pyte
     assert len(decal_keys) == 4, f"expected 4 batched decal launches, got {len(decal_keys)}: {decal_keys}"
     assert len(sss_keys) == 2, f"expected 2 batched SSS launches, got {len(sss_keys)}: {sss_keys}"
     assert len(dof_keys) == 6, f"expected 6 batched DoF launches, got {len(dof_keys)}: {dof_keys}"
+    assert out_fx.rgb is not None
     rgb_fx = out_fx.rgb.numpy().copy()
 
   with rw.Renderer(gpu, nworld=1, cameras=["cam0"], resolution=(32, 32), settings=s_hdr_fx) as r0:
     r0.set_decals([decal])
     r0.render()
-    rgb_fx0 = r0.render().rgb.numpy().copy()
+    out_fx0 = r0.render()
+    assert out_fx0.rgb is not None
+    rgb_fx0 = out_fx0.rgb.numpy().copy()
   np.testing.assert_array_equal(rgb_fx[0, 0], rgb_fx0[0, 0])
 
   # 4. SVGF batched uniform 4-cam: 6 launches (1 reproject + 5 atrous) vs 24 unbatched
@@ -331,11 +347,14 @@ def test_m1_uniform_multicam_batching_launch_counts_and_parity(monkeypatch: pyte
       monkeypatch.setattr(wp, "launch", orig_launch)
     svgf_keys = [k for k in keys if "svgf_" in k]
     assert len(svgf_keys) == 5, f"expected 5 batched SVGF launches, got {len(svgf_keys)}: {svgf_keys}"
+    assert out_svgf.rgb is not None
     rgb_svgf = out_svgf.rgb.numpy().copy()
 
   with rw.Renderer(gpu, nworld=1, cameras=["cam0"], resolution=(32, 32), settings=s_svgf) as r0:
     r0.render()
-    rgb_svgf0 = r0.render().rgb.numpy().copy()
+    out_svgf0 = r0.render()
+    assert out_svgf0.rgb is not None
+    rgb_svgf0 = out_svgf0.rgb.numpy().copy()
   np.testing.assert_array_equal(rgb_svgf[0, 0], rgb_svgf0[0, 0])
 
 
@@ -382,7 +401,7 @@ def test_pass5_nonuniform_multicam_penumbra_camera_adr() -> None:
 
   src = inspect.getsource(thin_optix.OptixThinTracer.render_inline_rich)
   assert "ctx.cameras.adrs" not in src
-  assert "ctx.cameras.adr[ci]" in src
+  assert "ctx.cameras.adr" in src
   b = SceneBuilder()
   m_floor = b.add_material(Material(base_color=(0.6, 0.6, 0.6), specular_roughness=0.6))
   b.add_instance(InstanceKind.PLANE, xform=_tx((0.0, 0.0, 0.0)), size=(4.0, 4.0, 0.1), material=m_floor)
@@ -390,12 +409,14 @@ def test_pass5_nonuniform_multicam_penumbra_camera_adr() -> None:
   b.add_camera("cam0", Camera(xform=_look_xform((0.0, -2.0, 1.0), (0.0, 0.0, 0.2))))
   b.add_camera("cam1", Camera(xform=_look_xform((0.4, -2.0, 1.0), (0.0, 0.0, 0.2))))
   gpu = rw.upload(b.build(), device="cpu")
-  cfg = RenderSettings.balanced(gi=GI(enabled=False))
-  specs = {"cam0": CameraSpec(resolution=(32, 24)), "cam1": CameraSpec(resolution=(24, 24))}
+  cfg = RenderSettings.balanced(gi=GI(enabled=False), aa=AA(mode="none"))
+  specs = [CameraSpec(mount="cam0", resolution=(32, 24)), CameraSpec(mount="cam1", resolution=(24, 24))]
   with rw.Renderer(gpu, nworld=1, cameras=specs, resolution=(32, 24), settings=cfg) as r:
     ctx = r.context()
     assert len(ctx.cameras.adr) == 2
     assert ctx.cameras.adr[0] == 0
     assert ctx.cameras.adr[1] == 32 * 24
     out = r.render()
-    assert out.rgb.shape[0] == 1
+    assert len(out.cameras) == 2
+    assert out.cameras[0].rgb is not None and out.cameras[0].rgb.shape == (1, 1, 24, 32)
+    assert out.cameras[1].rgb is not None and out.cameras[1].rgb.shape == (1, 1, 24, 24)

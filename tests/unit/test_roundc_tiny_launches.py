@@ -107,11 +107,13 @@ def test_grading_static_skips_prepare_launch_and_updates_in_place(monkeypatch: p
     monkeypatch.setattr(wp, "launch", counted)
     r.render()
     r.render()
+    from raywarp._base.records import record_field
+
     assert launches == []
-    assert float(g.look.numpy()[0]["saturation"]) == pytest.approx(0.5)
+    assert float(record_field(g.look.numpy(), "saturation")[0]) == pytest.approx(0.5)
     r.update_settings(**{"grading.saturation": 0.25})
     assert g.look.ptr == ptr0
-    assert float(g.look.numpy()[0]["saturation"]) == pytest.approx(0.25)
+    assert float(record_field(g.look.numpy(), "saturation")[0]) == pytest.approx(0.25)
     r.render()
     assert launches == []
 
@@ -241,7 +243,7 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
   hfield_handle = wp.zeros(1, dtype=wp.uint64, device="cpu")
   hfield_half = wp.zeros(1, dtype=wp.vec3, device="cpu")
   flags_len = nworld * ninst if world_optics else ninst
-  flags = wp.array(np.arange(1, flags_len + 1, dtype=np.uint32), dtype=wp.uint32, device="cpu")
+  flags = wp.array((np.arange(flags_len) + 1).astype(np.uint32), dtype=wp.uint32, device="cpu")
   inst_handle = wp.zeros(ninst, dtype=wp.uint64, device="cpu")
   grid = wp.vec3i(2, 2, 1)
 

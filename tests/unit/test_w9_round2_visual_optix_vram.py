@@ -756,8 +756,8 @@ def test_p0_cached_gi_update_every_prepares_pipeline_and_scratch() -> None:
     chunk = 1
     nprobe = 64
     rays = 32
-    relight = None
-    basis = None
+    relight: object = None
+    basis: object = None
 
     def prepare_update(self) -> None:
       nonlocal prepared_vol

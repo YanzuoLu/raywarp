@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Literal, final
+from typing import TYPE_CHECKING, Final, Literal, cast, final
 
 import numpy as np
 import warp as wp
@@ -1227,7 +1227,7 @@ def pack_tsr_weights(
   device: wp.Device | str = "cuda:0",
 ) -> TsrPackedWeights:
   """Packs `(w1, b1, w2, b2)` matrices into flat `wp.vec4h` FP16 device arrays."""
-  param_count = int(w1.size + b1.size + w2.size + b2.size)
+  param_count = w1.size + b1.size + w2.size + b2.size
   return TsrPackedWeights(
     w1=wp.array(_pad_last(w1, 4).reshape(-1, 4), dtype=wp.vec4h, device=device),
     b1=wp.array(_pad_last(b1, 4).reshape(-1, 4), dtype=wp.vec4h, device=device),
@@ -1277,7 +1277,7 @@ class Tsr[NWorld: IntVar]:
     self.nworld = nworld
     self.variant: TsrVariant = variant
     self.neural = variant == "v2"
-    self.half_lr = bool(half_lr and self.neural)
+    self.half_lr = half_lr and self.neural
     self.lr_sizes = list(lr_sizes)
     self.hr_sizes = list(hr_sizes)
     self.pred_sizes = [
@@ -1602,9 +1602,9 @@ class Tsr[NWorld: IntVar]:
     else:
       out_buf = hr_out
     lr_tbl = OutputTable()
-    lr_tbl.hdr = wp.uint64(lr_hdr.ptr)
-    lr_tbl.depth = wp.uint64(lr_depth.ptr)
-    lr_tbl.flow_status = wp.uint64(lr_flow_status.ptr)
+    lr_tbl.hdr = wp.uint64(lr_hdr.ptr or 0)
+    lr_tbl.depth = wp.uint64(lr_depth.ptr or 0)
+    lr_tbl.flow_status = wp.uint64(lr_flow_status.ptr or 0)
     lr_tbl.world_skip = self._no_skip
     lr_arr = OutputArrays()
     lr_arr.table = lr_tbl
@@ -1613,7 +1613,7 @@ class Tsr[NWorld: IntVar]:
     lr_arr.half = 0
 
     hr_tbl = OutputTable()
-    hr_tbl.hdr = wp.uint64(out_buf.ptr)
+    hr_tbl.hdr = wp.uint64(out_buf.ptr or 0)
     hr_tbl.world_skip = self._no_skip
     hr_arr = OutputArrays()
     hr_arr.table = hr_tbl
@@ -1626,8 +1626,8 @@ class Tsr[NWorld: IntVar]:
     tmp.count = self._step_count
     tmp.gz = lr_prev_gz
     is_m16 = wp.types.types_equal(lr_motion.dtype, wp.vec2h)
-    tmp.motion = self._dummy_motion32 if is_m16 else lr_motion
-    tmp.motion16 = lr_motion if is_m16 else self._dummy_motion16
+    tmp.motion = self._dummy_motion32 if is_m16 else cast("wp.array[wp.vec2, [int, int]]", lr_motion)
+    tmp.motion16 = cast("wp.array[wp.vec2h, [int, int]]", lr_motion) if is_m16 else self._dummy_motion16
     tmp.reset_history = reset_flag
     tmp.jitter = jitter
     tmp.dynamic_mask = lr_dynamic

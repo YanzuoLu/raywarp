@@ -32,7 +32,7 @@ def _make_inputs(
 ) -> dict[str, wp.array]:
   """Builds deterministic LR inputs with moving edges, dynamic masks, and sub-pixel jitter."""
   rng = np.random.default_rng(1000 + frame)
-  yy, xx = np.meshgrid(np.arange(rh, dtype=np.float32), np.arange(rw, dtype=np.float32), indexing="ij")
+  yy, xx = np.meshgrid(np.arange(rh).astype(np.float32), np.arange(rw).astype(np.float32), indexing="ij")
   shift_x = 0.65 * frame
   shift_y = -0.35 * frame
   stripe = 0.5 + 0.5 * np.sin(0.8 * (xx - shift_x) + 0.5 * (yy - shift_y))
@@ -124,7 +124,7 @@ def test_embedded_v2_weights_shape_and_footprint() -> None:
   assert b2.shape == (V2_OUT,)
   for arr in (w1, b1, w2, b2):
     assert np.all(np.isfinite(arr))
-  assert float(np.linalg.norm(w2)) > 0.1
+  assert float(np.sqrt(np.sum(w2 * w2))) > 0.1
 
   packed = default_tsr_weights(device="cpu")
   assert packed.param_count == 1192

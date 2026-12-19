@@ -45,9 +45,9 @@ def _pose(eye: tuple[float, float, float], target: tuple[float, float, float]) -
   """Camera pose `[x, y, z, qx, qy, qz, qw]` looking from `eye` to `target` (+Z up)."""
   e = np.asarray(eye, dtype=np.float64)
   fwd = np.asarray(target, dtype=np.float64) - e
-  fwd /= np.linalg.norm(fwd)
+  fwd = fwd / math.sqrt(float(np.sum(fwd * fwd)))
   right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
-  right /= np.linalg.norm(right)
+  right = right / math.sqrt(float(np.sum(right * right)))
   up = np.cross(right, fwd)
   rot = np.column_stack([right, up, -fwd])
   tr = rot[0, 0] + rot[1, 1] + rot[2, 2]
@@ -511,9 +511,9 @@ def test_taa_fp16_history_halves_vram_clamps_half_max_and_stays_stable() -> None
   tbl = OutputTable()
   tbl.wants = WANT_RGB
   tbl.world_skip = world_skip
-  tbl.hdr = wp.uint64(hdr.ptr)
-  tbl.depth = wp.uint64(depth.ptr)
-  tbl.flow_status = wp.uint64(status.ptr)
+  tbl.hdr = wp.uint64(hdr.ptr or 0)
+  tbl.depth = wp.uint64(depth.ptr or 0)
+  tbl.flow_status = wp.uint64(status.ptr or 0)
   out = OutputArrays()
   out.table = tbl
   out.rows = nworld

@@ -39,11 +39,12 @@ from raywarp.core.pipeline.upload.reporting import report_mask
 from raywarp.core.shade.materials import octahedral
 from raywarp.scene.model import geometry
 from raywarp.scene.model.geometry import MORTON_MIN_TRIS as MORTON_MIN_TRIS
+from raywarp.scene.model.lights import Lights as HostLights
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.tables import Instances as HostInstances
 from raywarp.scene.model.tables import Meshes as HostMeshes
-from raywarp.scene.model.types import AlphaMode, Array, Column, InstanceFlags, InstanceKind, MaterialFlags, Matrices, Rows
+from raywarp.scene.model.types import AlphaMode, Array, Column, InstanceFlags, InstanceKind, Json, MaterialFlags, Matrices, Rows
 from raywarp.scene.model.xform import Mat3, polar
 
 if TYPE_CHECKING:
@@ -626,17 +627,21 @@ def mesh_radii(scene: Scene, plan: MeshPlan, scale: Column[np.float64]) -> Colum
     return radius
   hm = scene.meshes
   raw_radii = scene.meta.get("mesh_radii")
-  stored = raw_radii if isinstance(raw_radii, list) else ()
+  stored = (
+    [float(x) for x in raw_radii if isinstance(x, (int, float))]
+    if isinstance(raw_radii, list) and all(isinstance(x, (int, float)) for x in raw_radii)
+    else []
+  )
   n_stored = len(stored)
   used_list = plan.used.tolist()
   if n_stored and all(h < n_stored for h in used_list):
-    per_mesh = np.asarray([float(stored[h]) for h in used_list], np.float32)
+    per_mesh = np.asarray([stored[h] for h in used_list], np.float32)
   else:
 
     def of(h: int) -> float:
       """The radius of host mesh h."""
       if h < n_stored:
-        return float(stored[h])
+        return stored[h]
       a, n = int(hm.vert_adr[h]), int(hm.vert_num[h])
       if not n:
         return 0.0
@@ -774,7 +779,7 @@ def morton_reorder_meshes(scene: Scene, *, min_tris: int = MORTON_MIN_TRIS, repo
   return dataclasses.replace(scene, meshes=reordered, meta=new_meta)
 
 
-def _light_link_lists(scene: Scene) -> tuple[list[object] | None, list[object] | None]:
+def _light_link_lists(scene: Scene) -> tuple[list[Json] | None, list[Json] | None]:
   """Optional `(inst_light_link, inst_shadow_link)` lists from `scene.meta['light_linking']`."""
   ll_meta = scene.meta.get("light_linking")
   if not isinstance(ll_meta, dict) or not ll_meta:
@@ -785,8 +790,8 @@ def _light_link_lists(scene: Scene) -> tuple[list[object] | None, list[object] |
 
 def _merge_groups(
   scene: Scene,
-  inst_ll: list[object] | None,
-  inst_sl: list[object] | None,
+  inst_ll: list[Json] | None,
+  inst_sl: list[Json] | None,
 ) -> list[list[int]]:
   """Partitions eligible static rigid mesh instances into mergeable chunks of size >= 2."""
   inst, hm, mats = scene.instances, scene.meshes, scene.materials
@@ -997,9 +1002,9 @@ def _compact_instances(
   chunks: list[list[int]],
   old_mesh_to_new: dict[int, int],
   chunk_mesh_ids: list[int],
-  inst_ll: list[object] | None,
-  inst_sl: list[object] | None,
-) -> tuple[HostInstances, object, dict[str, object]]:
+  inst_ll: list[Json] | None,
+  inst_sl: list[Json] | None,
+) -> tuple[HostInstances, HostLights, dict[str, Json]]:
   """Builds compacted `Instances` plus remapped `Lights` and `meta`."""
   inst = scene.instances
   n = len(inst)
@@ -1043,11 +1048,11 @@ def _compact_instances(
   new_meta = scene.meta
   ll_meta = scene.meta.get("light_linking")
   if isinstance(ll_meta, dict) and ll_meta and (inst_ll is not None or inst_sl is not None):
-    ll_copy = dict(ll_meta)
-    default_mask = 0xFFFFFFFFFFFFFFFF
+    ll_copy: dict[str, Json] = dict(ll_meta)
+    default_mask: Json = 0xFFFFFFFFFFFFFFFF
     for key_name, raw_list in (("inst_light_link", inst_ll), ("inst_shadow_link", inst_sl)):
       if raw_list is not None:
-        remapped_ll = [raw_list[i] if i < len(raw_list) else default_mask for i in kept_insts]
+        remapped_ll: list[Json] = [raw_list[i] if i < len(raw_list) else default_mask for i in kept_insts]
         remapped_ll.extend(raw_list[ch[0]] if ch[0] < len(raw_list) else default_mask for ch in chunks)
         ll_copy[key_name] = remapped_ll
     new_meta = {**scene.meta, "light_linking": ll_copy}
@@ -1122,6 +1127,6 @@ def merge_static_meshes(scene: Scene, *, report: LoadReport) -> Scene:
     scene,
     meshes=pools.table(),
     instances=new_instances,
-    lights=new_lights,  # type: ignore[arg-type]
-    meta=new_meta,  # type: ignore[arg-type]
+    lights=new_lights,
+    meta=new_meta,
   )

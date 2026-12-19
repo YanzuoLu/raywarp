@@ -99,7 +99,7 @@ class SceneBvh:
     total = nworld * group_size
     self.lower = wp.zeros(total, dtype=wp.vec3, device=device)
     self.upper = wp.zeros(total, dtype=wp.vec3, device=device)
-    self.group = wp.array(np.repeat(np.arange(nworld, dtype=np.int32), group_size), dtype=int, device=device)
+    self.group = wp.array(np.repeat(np.arange(nworld).astype(np.int32), group_size), dtype=int, device=device)
     if total:
       self._build_world()
     # Shared instances: one static BVH, built on the first refit.

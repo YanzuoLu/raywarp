@@ -266,11 +266,15 @@ def test_usd_mirrored_light_and_dome_pole_axis_and_light_linking(tmp_path: Path)
 
   # Light linking masks: Lamp and Other lit by MirroredRect, Chair excluded.
   paths = scene.instances.paths.tolist()
-  inst_masks = scene.meta["light_linking"]["inst_light_link"]
-  light_masks = scene.meta["light_linking"]["light_link"]
+  ll = scene.meta["light_linking"]
+  assert isinstance(ll, dict)
+  inst_masks = ll["inst_light_link"]
+  light_masks = ll["light_link"]
+  assert isinstance(inst_masks, list) and isinstance(light_masks, list)
   rect_idx = next(i for i, p in enumerate(scene.lights.paths.tolist()) if p == "/World/MirroredRect")
   bit = light_masks[rect_idx]
-  by_path = dict(zip(paths, inst_masks, strict=True))
+  assert isinstance(bit, int)
+  by_path = {p: int(m) for p, m in zip(paths, inst_masks, strict=True) if isinstance(m, int)}
   assert bool(by_path["/World/Room/Lamp"] & bit) is True
   assert bool(by_path["/World/Other"] & bit) is True
   assert bool(by_path["/World/Room/Chair"] & bit) is False

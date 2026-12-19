@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 
 import numpy as np
 import pytest
@@ -31,9 +32,9 @@ def _look_at(eye: tuple[float, float, float], target: tuple[float, float, float]
   e = np.asarray(eye, dtype=np.float64)
   t = np.asarray(target, dtype=np.float64)
   fwd = t - e
-  fwd /= np.linalg.norm(fwd)
+  fwd = fwd / math.sqrt(float(np.sum(fwd * fwd)))
   right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
-  right /= np.linalg.norm(right)
+  right = right / math.sqrt(float(np.sum(right * right)))
   up = np.cross(right, fwd)
   rot = np.column_stack((right, up, -fwd))
   trace = rot[0, 0] + rot[1, 1] + rot[2, 2]
@@ -112,8 +113,12 @@ def test_locked_auto_exposure_switches_to_skip_display_2_and_matches_deferred(mo
     assert ev_cam0 > ev_cam1 + 1.0, f"expected distinct per-camera EVs, got {(ev_cam0, ev_cam1)}"
 
     # Frame 1 & Frame 2: zero AutoExposure/deferred_display calls, matching RGB for BOTH cameras.
-    rgb1 = host_copy(r.render().rgb).copy()
-    rgb2 = host_copy(r.render().rgb).copy()
+    out1 = r.render().rgb
+    assert out1 is not None
+    rgb1 = host_copy(out1).copy()
+    out2 = r.render().rgb
+    assert out2 is not None
+    rgb2 = host_copy(out2).copy()
     assert im_calls == 1 and ae_calls == 1
     assert int(np.max(np.abs(rgb1.astype(np.int32) - rgb0.astype(np.int32)))) <= 1
     np.testing.assert_array_equal(rgb1, rgb2)
@@ -122,7 +127,9 @@ def test_locked_auto_exposure_switches_to_skip_display_2_and_matches_deferred(mo
     r.reset_history()
     assert not r._exposure_locked  # noqa: SLF001
     assert r._params.skip_display == 1  # noqa: SLF001
-    rgb3 = host_copy(r.render().rgb).copy()
+    out3 = r.render().rgb
+    assert out3 is not None
+    rgb3 = host_copy(out3).copy()
     assert im_calls == 2 and ae_calls == 2
     assert r._exposure_locked and r._params.skip_display == 2  # noqa: SLF001
     np.testing.assert_array_equal(rgb3, rgb0)
@@ -221,7 +228,7 @@ def test_visible_lights_false_keeps_effective_visible_lights_false() -> None:
     build = r.context().features
 
     r.update_settings(**{"lighting.visible_lights": True})
-    assert r.features.visible_lights is True
+    assert r.features.visible_lights
     assert dataclasses.replace(r.context().features, visible_lights=False) == build
 
     r.update_settings(**{"lighting.visible_lights": False})
@@ -254,7 +261,9 @@ def test_multicam_post_passes_batch_uniform_and_fallback_nonuniform(monkeypatch:
   for p in cam_poses:
     with rw.Renderer(gpu, nworld=2, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(16, 16), settings=cfg) as r1:
       r1.camera_pose.assign(np.broadcast_to(p, (2, 1, 7)).copy())
-      refs.append(host_copy(r1.render().rgb)[:, 0].copy())
+      rgb_r1 = r1.render().rgb
+      assert rgb_r1 is not None
+      refs.append(host_copy(rgb_r1)[:, 0].copy())
 
   # Uniform 4-camera rig: 1 launch per post pass, bit-for-bit identical RGB.
   counts = {"meter": 0, "display": 0, "lut": 0}
@@ -279,7 +288,9 @@ def test_multicam_post_passes_batch_uniform_and_fallback_nonuniform(monkeypatch:
   cams4 = [rw.CameraSpec(fovy=60.0) for _ in range(4)]
   with rw.Renderer(gpu, nworld=2, cameras=cams4, resolution=(16, 16), settings=cfg) as r4:
     r4.camera_pose.assign(np.broadcast_to(np.stack(cam_poses, axis=0), (2, 4, 7)).copy())
-    got = host_copy(r4.render().rgb).copy()
+    rgb_r4 = r4.render().rgb
+    assert rgb_r4 is not None
+    got = host_copy(rgb_r4).copy()
     # Fused 3D LUT inside `deferred_display` eliminates the standalone `_apply_lut_3d_outputs` pass!
     assert counts == {"meter": 1, "display": 1, "lut": 0}
     for ci, ref in enumerate(refs):

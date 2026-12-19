@@ -12,6 +12,7 @@ import math
 import numpy as np
 import pytest
 import warp as wp
+from conftest import required
 
 import raywarp as rw
 from raywarp.core.build.kernel_cache import kernel_code
@@ -645,7 +646,7 @@ def test_sw_inline_fast_parity_spp2_and_balanced_reflections(monkeypatch: pytest
     rf = rw.Renderer(gpu_f, nworld=1, resolution=(48, 36), settings=cfg)
     try:
       assert orig_gate(rf.context()), f"{label}: expected sw_inline_fast gate to activate"
-      f1 = rf.render().rgb.numpy().copy()
+      f1 = required(rf.render().rgb).numpy().copy()
       ff = rf.render()  # second frame proves self-zeroing accumulation buffer
       fast_out = {k: getattr(ff, k).numpy().copy() for k in keys}
       np.testing.assert_array_equal(fast_out["rgb"], f1)

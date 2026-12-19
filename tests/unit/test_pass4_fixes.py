@@ -106,6 +106,7 @@ def test_p0_2_sw_glass_blend_transparent_aov_passthrough() -> None:
   with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=cfg) as r:
     r.camera_pose.assign(pose)
     r.render()
+    assert r.outputs.seg is not None and r.outputs.depth is not None
     seg = int(r.outputs.seg.numpy()[0, 0, 8, 8])
     dep = float(r.outputs.depth.numpy()[0, 0, 8, 8])
   assert seg == 1, f"expected opaque wall behind transparent blend plane (seg=1), got {seg}"
@@ -319,7 +320,7 @@ def test_p0_12_p1_8_rayw_corrupt_block_load_fresh_and_size_guard(tmp_path: Path)
   """`rayw.load_fresh` returns None on corrupt compressed blocks (never leaks `zlib.error`), and
   `_parse_compressed` rejects absurdly oversized decompressed block headers."""
   path = tmp_path / "corrupt.rayw"
-  arr = np.repeat(np.arange(1024, dtype=np.float32), 64)
+  arr = np.repeat(np.arange(1024).astype(np.float32), 64)
   key = rayw.CacheKey(adapter="test", source=str(path), options={}, code="1")
   rayw.save(
     path,
@@ -335,7 +336,7 @@ def test_p0_12_p1_8_rayw_corrupt_block_load_fresh_and_size_guard(tmp_path: Path)
   path.write_bytes(bytes(raw))
   with pytest.raises(ValueError, match="corrupt zlib"):
     rayw.load(path)
-  assert rayw.load_fresh(path, key, verify="none") is None
+  assert rayw.load_fresh(path, key, verify="source") is None
 
   # Malicious oversized header claims 100 GiB from a tiny file -> rejected before allocation.
   bomb = tmp_path / "bomb.rayw"

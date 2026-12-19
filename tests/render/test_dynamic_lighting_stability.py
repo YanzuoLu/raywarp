@@ -13,6 +13,7 @@ from raywarp.core.shade.gi import groups as gi_groups
 from raywarp.core.shade.gi import kernels as gi_kernels
 from raywarp.core.shade.gi import volume as gi_volume
 from raywarp.scene.model.lights import EnvironmentLight, Light
+from raywarp.scene.model.types import MaterialId
 from raywarp.scene.model.xform import quat_from_matrix
 
 
@@ -20,17 +21,17 @@ def _look_at(eye: tuple[float, float, float], target: tuple[float, float, float]
   e = np.asarray(eye, np.float64)
   t = np.asarray(target, np.float64)
   fwd = t - e
-  fwd /= np.linalg.norm(fwd)
+  fwd = fwd / math.sqrt(float(np.sum(fwd * fwd)))
   right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
-  right /= np.linalg.norm(right)
+  right = right / math.sqrt(float(np.sum(right * right)))
   up = np.cross(right, fwd)
   q = quat_from_matrix(np.column_stack([right, up, -fwd]))
   return np.array([e[0], e[1], e[2], q[0], q[1], q[2], q[3]], dtype=np.float32)
 
 
-def _add_box(b: rw.SceneBuilder, lo: tuple[float, float, float], hi: tuple[float, float, float], mat: int) -> None:
+def _add_box(b: rw.SceneBuilder, lo: tuple[float, float, float], hi: tuple[float, float, float], mat: MaterialId) -> None:
   lo_a, hi_a = np.asarray(lo, np.float64), np.asarray(hi, np.float64)
-  xf = np.eye(3, 4, dtype=np.float32)
+  xf = np.c_[np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32)]
   xf[:, 3] = (lo_a + hi_a) * 0.5
   b.add_instance("box", size=tuple(((hi_a - lo_a) * 0.5).tolist()), xform=xf, material=mat)
 
@@ -48,7 +49,8 @@ def test_super_fibonacci_rotations_orthonormal_and_well_spread() -> None:
   np.testing.assert_allclose(dets, np.ones(gi_volume.ROTATIONS, np.float32), atol=1e-5)
   # Consecutive 16 rotations should cover all octants cleanly (mean rotated +Z near origin).
   z_dirs = rots[:16, :, 2]
-  assert float(np.linalg.norm(z_dirs.mean(axis=0))) < 0.35
+  z_mean = z_dirs.mean(axis=0)
+  assert math.sqrt(float(np.sum(z_mean * z_mean))) < 0.35
 
 
 def test_adaptive_ddgi_blend_smooth_vs_switch() -> None:
@@ -128,7 +130,7 @@ def test_dynamic_shared_sun_sweep_and_switch_convergence() -> None:
   """Smooth sun sweep activates `_dynamic_shared` without extra rebakes and keeps wall GI
   temporally smooth; a sudden Off->On switch converges rapidly without getting stuck dark."""
   b = rw.SceneBuilder()
-  wall = int(b.add_material(rw.Material(base_color=(0.75, 0.75, 0.75), specular_roughness=0.9, specular_weight=0.1)))
+  wall = b.add_material(rw.Material(base_color=(0.75, 0.75, 0.75), specular_roughness=0.9, specular_weight=0.1))
   _add_box(b, (-1.6, -1.6, -0.1), (1.6, 1.6, 0.0), wall)
   _add_box(b, (-1.6, -1.6, 2.2), (1.6, 1.6, 2.3), wall)
   _add_box(b, (-1.6, 1.5, 0.0), (1.6, 1.6, 2.2), wall)
@@ -162,7 +164,7 @@ def test_dynamic_shared_sun_sweep_and_switch_convergence() -> None:
     for t in range(12):
       az = math.radians(-10.0 + 20.0 * (t / 11.0))
       d = np.array([-math.cos(0.6) * math.cos(az), math.cos(0.6) * math.sin(az), -math.sin(0.6)], np.float32)
-      d /= np.linalg.norm(d)
+      d = d / math.sqrt(float(np.sum(d * d)))
       r.per_world["light.dir"].assign(d.reshape(1, 1, 3))
       r.render()
       wp.synchronize()
@@ -178,18 +180,22 @@ def test_dynamic_shared_sun_sweep_and_switch_convergence() -> None:
     for _ in range(4):
       r.render()
       wp.synchronize()
+    assert r.outputs.hdr is not None
     off_mean = float(r.outputs.hdr.numpy()[0, 0].mean())
     r.per_world["light.active"].assign(np.array([[True]], dtype=bool))
     for _ in range(3):
       r.render()
       wp.synchronize()
+    assert r.outputs.hdr is not None
     on_3f = float(r.outputs.hdr.numpy()[0, 0].mean())
     r.render()
     wp.synchronize()
+    assert r.outputs.hdr is not None
     on_4f = float(r.outputs.hdr.numpy()[0, 0].mean())
     for _ in range(10):
       r.render()
       wp.synchronize()
+    assert r.outputs.hdr is not None
     on_ss = float(r.outputs.hdr.numpy()[0, 0].mean())
     assert on_ss > off_mean * 1.5
     # Within 3-4 frames of switching ON, multi-bounce GI must reach >= 80% (3f) and >= 85% (4f)
@@ -203,8 +209,8 @@ def test_taa_moving_shadow_has_no_trailing_ghost() -> None:
   """When a sharp shadow sweeps rapidly across a static floor (`mv == 0`), TAA rejects stale
   lighting history so moving shadows neither vanish nor leave dark multi-frame ghost trails."""
   b = rw.SceneBuilder()
-  floor = int(b.add_material(rw.Material(base_color=(0.75, 0.75, 0.75), specular_roughness=0.85)))
-  bar = int(b.add_material(rw.Material(base_color=(0.15, 0.15, 0.15), specular_roughness=0.8)))
+  floor = b.add_material(rw.Material(base_color=(0.75, 0.75, 0.75), specular_roughness=0.85))
+  bar = b.add_material(rw.Material(base_color=(0.15, 0.15, 0.15), specular_roughness=0.8))
   _add_box(b, (-3.0, -3.0, -0.1), (3.0, 3.0, 0.0), floor)
   # Overhead narrow blocker bar casting a crisp moving shadow band across the static floor.
   _add_box(b, (-0.08, -2.5, 1.2), (0.08, 2.5, 1.35), bar)
@@ -231,6 +237,7 @@ def test_taa_moving_shadow_has_no_trailing_ghost() -> None:
         r.per_world["light.dir"].assign(d.reshape(1, 1, 3))
         r.render()
         wp.synchronize()
+      assert r.outputs.rgb is not None
       raw = r.outputs.rgb.numpy()
       rgba = raw.view(np.uint8).reshape(1, 1, 48, 64, 4) if raw.dtype == np.uint32 else raw.reshape(1, 1, 48, 64, -1)
       return rgba[0, 0, 14:34, 8:56, :3].astype(np.float32)

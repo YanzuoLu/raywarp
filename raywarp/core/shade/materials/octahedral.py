@@ -216,26 +216,26 @@ def _oct_encode_f32(d: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
   """Vectorized float32 octahedral encoding of `(N, 3)` vectors -> `(u, v, valid_mask)`."""
   x, y, z = d[:, 0], d[:, 1], d[:, 2]
   l1 = np.abs(x) + np.abs(y) + np.abs(z)
-  valid = l1 > np.float32(1.0e-12)
-  inv = np.where(valid, np.float32(1.0) / np.where(valid, l1, np.float32(1.0)), np.float32(0.0))
+  valid = l1 > 1.0e-12
+  inv = np.where(valid, 1.0 / np.where(valid, l1, 1.0), 0.0).astype(np.float32)
   u = x * inv
   v = y * inv
-  neg = z < np.float32(0.0)
+  neg = z < 0.0
   if np.any(neg):
     un, vn = u[neg], v[neg]
-    u[neg] = (np.float32(1.0) - np.abs(vn)) * np.where(un >= np.float32(0.0), np.float32(1.0), np.float32(-1.0))
-    v[neg] = (np.float32(1.0) - np.abs(un)) * np.where(vn >= np.float32(0.0), np.float32(1.0), np.float32(-1.0))
-  np.clip(u, np.float32(-1.0), np.float32(1.0), out=u)
-  np.clip(v, np.float32(-1.0), np.float32(1.0), out=v)
+    u[neg] = (1.0 - np.abs(vn)) * np.where(un >= 0.0, 1.0, -1.0)
+    v[neg] = (1.0 - np.abs(un)) * np.where(vn >= 0.0, 1.0, -1.0)
+  u = np.clip(u, -1.0, 1.0)
+  v = np.clip(v, -1.0, 1.0)
   return u, v, valid
 
 
 def _pack_normals_chunk(d: np.ndarray, out: np.ndarray) -> None:
   """Packs a `(K, 3)` float32 chunk of normals into preallocated `(K,)` uint32 `out`."""
   u, v, valid = _oct_encode_f32(d)
-  qu = (np.rint(u * np.float32(_SNORM16)).astype(np.int32) & 0xFFFF).astype(np.uint32)
-  qv = (np.rint(v * np.float32(_SNORM16)).astype(np.int32) & 0xFFFF).astype(np.uint32)
-  np.copyto(out, np.where(valid, qu | (qv << np.uint32(16)), np.uint32(PACKED_ZERO)))
+  qu = (np.rint(u * _SNORM16).astype(np.int32) & 0xFFFF).astype(np.uint32)
+  qv = (np.rint(v * _SNORM16).astype(np.int32) & 0xFFFF).astype(np.uint32)
+  np.copyto(out, np.where(valid, qu | (qv << 16), PACKED_ZERO).astype(np.uint32))
 
 
 def pack_normals_host(normals: np.ndarray) -> np.ndarray:
@@ -258,12 +258,12 @@ def pack_normals_host(normals: np.ndarray) -> np.ndarray:
 def _pack_tangents_chunk(t: np.ndarray, out: np.ndarray) -> None:
   """Packs a `(K, 4)` float32 chunk of tangents into preallocated `(K,)` uint32 `out`."""
   u, v, valid = _oct_encode_f32(t[:, :3])
-  qu = (np.rint(u * np.float32(_SNORM16)).astype(np.int32) & 0xFFFF).astype(np.uint32)
-  qv = (np.rint(v * np.float32(_SNORM15)).astype(np.int32) & 0x7FFF).astype(np.uint32)
-  sign = np.where(t[:, 3] < np.float32(0.0), np.uint32(_HANDEDNESS_BIT), np.uint32(0))
-  packed = qu | (qv << np.uint32(16)) | sign
-  zero = np.uint32(_ZERO_LO16) | sign
-  np.copyto(out, np.where(valid, packed, zero))
+  qu = (np.rint(u * _SNORM16).astype(np.int32) & 0xFFFF).astype(np.uint32)
+  qv = (np.rint(v * _SNORM15).astype(np.int32) & 0x7FFF).astype(np.uint32)
+  sign = np.where(t[:, 3] < 0.0, _HANDEDNESS_BIT, 0).astype(np.uint32)
+  packed = qu | (qv << 16) | sign
+  zero = _ZERO_LO16 | sign
+  np.copyto(out, np.where(valid, packed, zero).astype(np.uint32))
 
 
 def pack_tangents_host(tangents: np.ndarray) -> np.ndarray:
@@ -288,7 +288,7 @@ def _encode_uv_segment(seg: np.ndarray, dst: np.ndarray) -> np.ndarray:
   lo = seg.min(axis=0)
   hi = seg.max(axis=0)
   if not (np.isfinite(lo).all() and np.isfinite(hi).all()):
-    safe = np.where(np.isfinite(seg), seg, np.float32(0.0))
+    safe = np.where(np.isfinite(seg), seg, 0.0).astype(np.float32)
     lo = safe.min(axis=0)
     hi = safe.max(axis=0)
   else:
@@ -298,9 +298,9 @@ def _encode_uv_segment(seg: np.ndarray, dst: np.ndarray) -> np.ndarray:
   center = 0.5 * (lo64 + hi64)
   half = np.maximum(0.5 * (hi64 - lo64), 1.0e-6)
   scale = half / _SNORM16
-  inv_scale = (np.float64(_SNORM16) / half).astype(np.float32)
+  inv_scale = (float(_SNORM16) / half).astype(np.float32)
   c32 = center.astype(np.float32)
-  encoded = np.rint(np.clip((safe - c32) * inv_scale, np.float32(-_SNORM16), np.float32(_SNORM16))).astype(np.int16)
+  encoded = np.rint(np.clip((safe - c32) * inv_scale, -float(_SNORM16), float(_SNORM16))).astype(np.int16)
   np.copyto(dst, encoded)
   return np.array([center[0], center[1], scale[0], scale[1]], dtype=np.float32)
 

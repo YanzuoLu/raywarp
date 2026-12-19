@@ -237,10 +237,12 @@ class SensorCamera:
       for v in self._scene.renderers.values():
         v.r.reset_worlds(None)
       return
-    is_mask = (isinstance(views, wp.array) and views.dtype == wp.bool) or (
+    if (isinstance(views, wp.array) and views.dtype == wp.bool) or (
       isinstance(views, np.ndarray) and views.dtype == np.bool_
-    )
-    target_n = int(views.shape[0]) if is_mask else (self._renderer.nworld if self._renderer is not None else None)
+    ):
+      target_n: int | None = int(views.shape[0])
+    else:
+      target_n = self._renderer.nworld if self._renderer is not None else None
     matched = [v.r for v in self._scene.renderers.values() if target_n is None or v.r.nworld == target_n]
     if matched:
       for r in matched:

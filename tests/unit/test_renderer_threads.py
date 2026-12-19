@@ -122,6 +122,7 @@ _PROCESS_WIDE = {
     "core/pipeline/graph.py",
     "video/recorder.py",
     "video/worker.py",
+    "cli/profile.py",
     "cli/record.py",
   },
   "set_stream": set(),

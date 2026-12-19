@@ -248,9 +248,9 @@ def test_p0_5_half_float_stores_clamp_finite_values() -> None:
   out.half = output_layout.OUT_HDR
   out.rows = 1
   out.row = 1
-  out.table.hdr16 = wp.uint64(hdr16.ptr)
-  out.table.albedo16 = wp.uint64(alb16.ptr)
-  out.table.uv16 = wp.uint64(uv16.ptr)
+  out.table.hdr16 = wp.uint64(hdr16.ptr or 0)
+  out.table.albedo16 = wp.uint64(alb16.ptr or 0)
+  out.table.uv16 = wp.uint64(uv16.ptr or 0)
   wp.launch(_k_half_clamp, dim=1, inputs=[], outputs=[out], device="cpu")
   h = hdr16.numpy()[0, 0].astype(np.float32)
   a = alb16.numpy()[0, 0].astype(np.float32)

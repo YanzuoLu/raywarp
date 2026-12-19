@@ -145,7 +145,7 @@ class ImagePool:
     canonical: list[int] = []
     for i, (src, p) in enumerate(zip(self.sources, probed, strict=True)):
       if p.raw_digest and not p.info.error and not p.error:
-        fold_i = bool(fold_constant[i]) if fold_constant is not None else False
+        fold_i = fold_constant[i] if fold_constant is not None else False
         raw_key = (
           p.raw_digest,
           src.max_size,

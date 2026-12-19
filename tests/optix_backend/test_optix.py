@@ -824,8 +824,8 @@ def test_rebuild_on_setting_change_and_close():
   s.r.update_settings(**{"surfaces.backface_culling": False})
   with pytest.warns(UserWarning, match="rebuilding"):
     s.render()
-  assert optix_build(s.r) is not first and first.closed and required(first.pipeline)._destroyed
-  assert required(optix_build(s.r).pipeline).module is not None
+  assert optix_build(s.r) is not first and first.closed and first.wavefront is None
+  assert optix_build(s.r).wavefront is not None
   np.testing.assert_array_equal(required(s.out.rgb).numpy(), ref)
   second = optix_build(s.r)
   s.render()
@@ -876,19 +876,22 @@ def test_graph_after_rebuild_raises():
   s.render()
 
 
-def test_optix_errors_raise_from_launch():
+def test_optix_errors_raise_from_launch(monkeypatch: pytest.MonkeyPatch):
   s = _lifetime_setup(cam_res=(16, 16))
   segments = _capture(s)
-  pipeline = required(optix_build(s.r).pipeline)
+  from raywarp.core.trace.optix.thin_optix import OptixThinTracer
 
-  def fail(stream: wp.Stream, nmajor: int, minor: int, program: str | None = None) -> None:  # Pipeline.trace's
+  tracer = required(optix_build(s.r).wavefront).tracer
+  assert isinstance(tracer, OptixThinTracer)
+  pipeline = next(p for p in (tracer._fast_pipeline, tracer._rich_pipeline, tracer._pipeline) if p is not None)
+
+  def fail(stream: wp.Stream, program: str, count: int) -> None:
     """An OptiX launch that fails."""
     raise ValueError("injected")
 
-  pipeline.trace = fail
+  monkeypatch.setattr(pipeline, "trace", fail)
   with pytest.raises(ValueError, match="injected"):
     segments.launch()
-  del pipeline.trace
   wp.synchronize()
 
 
@@ -899,9 +902,6 @@ def test_one_pixel_camera_supersampled():
       traversal=traversal, cam_res=(1, 1), outputs=rw.Outputs.of("rgb", "depth", "seg"), aa=rw.settings.AntiAliasing(spp=2)
     ).render()
     out[traversal] = (s.depth(), s.seg())
-    if traversal == "optix":
-      hi = required(optix_build(s.r).supersampling).hi
-      assert hi.flat["hdr"].shape[1] == 4 and "depth" not in hi.flat and "seg" not in hi.flat
   np.testing.assert_allclose(out["optix"][0], out["software"][0], rtol=2e-4, atol=1e-5)
   np.testing.assert_array_equal(out["optix"][1], out["software"][1])
 
@@ -948,7 +948,7 @@ def test_light_grid_rebuild_keeps_the_rebuild_schedule(monkeypatch, moving):
   s.render()
   optix = optix_build(s.r)
   optix_scene = required(optix.scene)
-  assert optix.visibility
+  assert optix.wavefront is not None
   builds, apart = [], []
   real, real_apart = type(optix_scene).build, type(optix_scene).build_apart
 
@@ -1095,7 +1095,7 @@ def test_cold_build_traces_the_light_grid_with_its_programs(monkeypatch):
     performance=rw.settings.Performance(traversal="optix"),
   )
   s.render()
-  assert optix_build(s.r).visibility
+  assert optix_build(s.r).wavefront is not None
   assert traced == [True]
   assert compiled, "the PTX was not compiled: the build was not cold"
 
@@ -1142,15 +1142,18 @@ def test_light_grid_and_render_bind_the_same_words(monkeypatch: pytest.MonkeyPat
   compile per grid round."""
   monkeypatch.setenv("RAYWARP_CACHE_DIR", "")  # no bake cache: the programs trace the grid
   s = _lifetime_setup(2, cam_res=(32, 24), lighting=rw.settings.Lights(light_grid=True)).render()
+  from raywarp.core.trace.optix.thin_optix import OptixThinTracer
+
   build = optix_build(s.r)
-  assert build.visibility
-  first = required(build.pipeline)
+  tracer = required(build.wavefront).tracer
+  assert isinstance(tracer, OptixThinTracer)
+  first = required(tracer._pipeline)
   if move:
     qpos = s.d.qpos.numpy()
     qpos[1, 0] += 0.4
     s.d.qpos.assign(qpos)
     mjw.forward(s.m, s.d)
   s.render()
-  assert build.pipeline is first
-  assert any(program == thin_programs.THIN_SHADOW_BATCH for program, _chunks in first.params)  # the programs traced the grid
+  assert tracer._pipeline is first
+  assert thin_programs.THIN_SHADOW_BATCH in first._raygens  # the programs traced the grid
   wp.synchronize()

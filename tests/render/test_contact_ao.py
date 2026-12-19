@@ -118,12 +118,12 @@ def _sphere_points(n: int = 400) -> np.ndarray:
 
 
 def test_round_meshes_tell_round_shapes_from_boxes():
-  cube = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], np.float64) * (0.3, 0.1, 0.2)
+  cube = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], np.float64) * np.array((0.3, 0.1, 0.2))
   angle = np.linspace(0.0, 2.0 * np.pi, 48, endpoint=False)
   rim = np.stack([np.cos(angle), np.sin(angle)], -1)
   cylinder = np.concatenate([np.c_[rim, np.full(48, z)] for z in (-1.0, 1.0)])
   flat = np.c_[rim, np.zeros(48)]
-  flags = contact.round_meshes([_sphere_points() * (0.05, 0.08, 0.03), cube, cylinder, flat, np.zeros((0, 3))])
+  flags = contact.round_meshes([_sphere_points() * np.array((0.05, 0.08, 0.03)), cube, cylinder, flat, np.zeros((0, 3))])
   np.testing.assert_array_equal(flags, [1, 0, 1, 0, 0])
 
 
@@ -149,7 +149,7 @@ def test_a_round_mesh_occludes_a_disc_not_its_box():
     ratio[round(c + dy * r / np.sqrt(2)), round(c + dx * r / np.sqrt(2))] for dx, dy in ((1, 1), (-1, 1), (1, -1), (-1, -1))
   ]
   assert max(axes) < 0.97 and max(diag) < 0.97  # darkened all round
-  assert abs(np.mean(axes) - np.mean(diag)) < 0.03
+  assert abs(float(np.mean(np.asarray(axes))) - float(np.mean(np.asarray(diag)))) < 0.03
   assert seg is not None
 
 

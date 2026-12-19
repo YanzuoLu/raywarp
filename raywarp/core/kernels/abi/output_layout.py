@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Final, Literal, cast, final
 import warp as wp
 
 from raywarp.core.kernels.abi.structs import OutputCore, PlanesView, View, buffer_view, planes_view
-from raywarp.core.kernels.generic import concrete, device_generic, specialize
+from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.settings.fields import LAYOUTS, MISS_DEPTHS
 from raywarp.settings.outputs import (
   DepthOutput,
@@ -285,18 +285,14 @@ def _views(value: type, half: type) -> tuple[View[object], View[object] | Planes
 
 
 @specialize
-def make_put[V](value: type[V], half: type):
-  """put(out, half, full, half_buffer, worldid, adr, v): stores `v` (a `value`) into its output
-  (the `half` element type's variant with `half`: the word's bit; `full` / `half_buffer`: the two
-  variants' addresses in the table, `structs.OutputTable`)."""
-  full_view, half_view, scalar = _views(value, half)
-  one, two = cast("PlanesView[object]", half_view), cast("View[object]", half_view)
+def _make_put1(half: type):
+  """`put1`: stores a scalar float into a float32 or float16 output buffer."""
+  full_view, half_view, _ = _views(float, half)
+  one = cast("PlanesView[object]", half_view)
   half_type = half
-  is_vec2 = value is wp.vec2
 
   @wp.func
   @device_generic
-  @concrete(v=value)
   def put[O: OutputCore](
     # Out:
     out: O,
@@ -306,34 +302,87 @@ def make_put[V](value: type[V], half: type):
     half_buffer: wp.uint64,
     worldid: int,
     adr: int,
-    v: V,
+    v: float,
   ):
     """Stores `v`."""
     if half:
-      if wp.static(scalar):
-        clamped = wp.where(wp.isfinite(v), wp.clamp(v, wp.static(-65504.0), wp.static(65504.0)), v)
-        one(out, half_buffer, 1)[worldid, adr] = half_type(clamped)
-      elif wp.static(is_vec2):
-        two(out, half_buffer)[worldid, adr] = half_type(
-          wp.vec2(
-            wp.where(wp.isfinite(v[0]), wp.clamp(v[0], wp.static(-65504.0), wp.static(65504.0)), v[0]),
-            wp.where(wp.isfinite(v[1]), wp.clamp(v[1], wp.static(-65504.0), wp.static(65504.0)), v[1]),
-          )
-        )
-      else:
-        two(out, half_buffer)[worldid, adr] = half_type(
-          wp.vec3(
-            wp.where(wp.isfinite(v[0]), wp.clamp(v[0], wp.static(-65504.0), wp.static(65504.0)), v[0]),
-            wp.where(wp.isfinite(v[1]), wp.clamp(v[1], wp.static(-65504.0), wp.static(65504.0)), v[1]),
-            wp.where(wp.isfinite(v[2]), wp.clamp(v[2], wp.static(-65504.0), wp.static(65504.0)), v[2]),
-          )
-        )
+      clamped = wp.where(wp.isfinite(v), wp.clamp(v, wp.static(-65504.0), wp.static(65504.0)), v)
+      one(out, half_buffer, 1)[worldid, adr] = half_type(clamped)
     else:
       full_view(out, full)[worldid, adr] = v
 
   return put
 
 
-put3: Final = make_put(wp.vec3, wp.vec3h)
-put2: Final = make_put(wp.vec2, wp.vec2h)
-put1: Final = make_put(float, wp.float16)
+@specialize
+def _make_put2(half: type):
+  """`put2`: stores a `wp.vec2` into a vec2 or vec2h output buffer."""
+  full_view, half_view, _ = _views(wp.vec2, half)
+  two = cast("View[object]", half_view)
+  half_type = half
+
+  @wp.func
+  @device_generic
+  def put[O: OutputCore](
+    # Out:
+    out: O,
+    # In:
+    half: bool,
+    full: wp.uint64,
+    half_buffer: wp.uint64,
+    worldid: int,
+    adr: int,
+    v: wp.vec2,
+  ):
+    """Stores `v`."""
+    if half:
+      two(out, half_buffer)[worldid, adr] = half_type(
+        wp.vec2(
+          wp.where(wp.isfinite(v[0]), wp.clamp(v[0], wp.static(-65504.0), wp.static(65504.0)), v[0]),
+          wp.where(wp.isfinite(v[1]), wp.clamp(v[1], wp.static(-65504.0), wp.static(65504.0)), v[1]),
+        )
+      )
+    else:
+      full_view(out, full)[worldid, adr] = v
+
+  return put
+
+
+@specialize
+def _make_put3(half: type):
+  """`put3`: stores a `wp.vec3` into a vec3 or vec3h output buffer."""
+  full_view, half_view, _ = _views(wp.vec3, half)
+  two = cast("View[object]", half_view)
+  half_type = half
+
+  @wp.func
+  @device_generic
+  def put[O: OutputCore](
+    # Out:
+    out: O,
+    # In:
+    half: bool,
+    full: wp.uint64,
+    half_buffer: wp.uint64,
+    worldid: int,
+    adr: int,
+    v: wp.vec3,
+  ):
+    """Stores `v`."""
+    if half:
+      two(out, half_buffer)[worldid, adr] = half_type(
+        wp.vec3(
+          wp.where(wp.isfinite(v[0]), wp.clamp(v[0], wp.static(-65504.0), wp.static(65504.0)), v[0]),
+          wp.where(wp.isfinite(v[1]), wp.clamp(v[1], wp.static(-65504.0), wp.static(65504.0)), v[1]),
+          wp.where(wp.isfinite(v[2]), wp.clamp(v[2], wp.static(-65504.0), wp.static(65504.0)), v[2]),
+        )
+      )
+    else:
+      full_view(out, full)[worldid, adr] = v
+
+  return put
+
+
+put3: Final = _make_put3(wp.vec3h)
+put2: Final = _make_put2(wp.vec2h)
+put1: Final = _make_put1(wp.float16)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Self, cast
 
@@ -279,10 +280,11 @@ class Renderer[S](RendererControls[S]):
       nworld=self.nworld,
       npix=rig.nray,
     )
-    alpha_decl = bool(per_world is not None and per_world.alpha)
+    alpha_decl = per_world is not None and per_world.alpha
     accel_fields = _WORLD_ACCEL_FIELDS | (_COLOR_ACCEL_FIELDS if alpha_decl else frozenset())
+    poses = self._per_world.poses
     self._static_scene_poses = (
-      (self._per_world.poses is None or self._per_world.poses.pos.shape[1] == 0)
+      (poses is None or poses.pos.shape[1] == 0)
       and not (self.per_world_fields & accel_fields)
       and not any(self.layout.groups[g].any() for g in ("pose", "size", "mesh", "visible"))
       and not self.scene.binding.slots(None)
@@ -379,7 +381,7 @@ class Renderer[S](RendererControls[S]):
     scene.deformables.check_materials(scene.nmaterial)
     self._names = sharing.instance_names(scene)
     binding_slots = binding.slots(None)
-    alpha = bool(per_world is not None and per_world.alpha)
+    alpha = per_world is not None and per_world.alpha
     self.layout = layout = sharing.decide(
       scene,
       binding,
@@ -428,7 +430,7 @@ class Renderer[S](RendererControls[S]):
     r = rad[valid]
     lo = (p - r[:, None]).min(axis=0)
     hi = (p + r[:, None]).max(axis=0)
-    span = float(np.linalg.norm(hi - lo))
+    span = math.sqrt(float(np.sum((hi - lo) ** 2)))
     return min(max(2.5, 0.25 * span), 6.0)
 
   def _trace_rig(self) -> CameraRig:
@@ -1199,7 +1201,7 @@ class Renderer[S](RendererControls[S]):
     for idx in worlds:
       if isinstance(idx, bool) or not isinstance(idx, (int, np.integer)):
         raise TypeError(f"reset_worlds(worlds): sequence entries must be int, got {type(idx).__name__}")
-      w = int(idx)
+      w = idx.__index__()
       if w < 0 or w >= self.nworld:
         raise ValueError(f"reset_worlds(worlds): world id {w} out of [0, {self.nworld})")
       host_mask[w] = True

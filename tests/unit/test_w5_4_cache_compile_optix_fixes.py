@@ -6,8 +6,10 @@ from __future__ import annotations
 import gc
 import hashlib
 import inspect
+import math
 import os
 from pathlib import Path
+from typing import TypeGuard
 
 import numpy as np
 import pytest
@@ -40,9 +42,9 @@ def _look_xform(eye: tuple[float, float, float], target: tuple[float, float, flo
   e = np.asarray(eye, dtype=np.float64)
   t = np.asarray(target, dtype=np.float64)
   fwd = t - e
-  fwd /= np.linalg.norm(fwd)
+  fwd = fwd / math.sqrt(float(np.sum(fwd * fwd)))
   right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
-  right /= np.linalg.norm(right)
+  right = right / math.sqrt(float(np.sum(right * right)))
   up = np.cross(right, fwd)
   m = np.zeros((3, 4), dtype=np.float32)
   m[:, 0], m[:, 1], m[:, 2], m[:, 3] = right, up, -fwd, e
@@ -116,9 +118,11 @@ def test_module_hash_invalidates_caller_when_transitive_callee_gains_overload() 
   def _w5_4_leaf(x: float) -> float:
     return x + 1.0
 
+  _w5_4_leaf_f = _w5_4_leaf
+
   @wp.func(module=mod_a)
   def _w5_4_mid(x: float) -> float:
-    return _w5_4_leaf(x) * 2.0
+    return _w5_4_leaf_f(x) * 2.0
 
   @wp.kernel(module=mod_b)
   def _w5_4_top(out: wp.array[float]):
@@ -262,7 +266,10 @@ def test_local_cache_expanduser_and_prune_mdl_code_json(tmp_path: Path, monkeypa
 def test_code_version_memo_bounds_size(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
   monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
   monkeypatch.setattr(code_version, "_MAX_MEMO_ENTRIES", 4)
-  memo = code_version._Memo("test-cap", lambda b: b.decode(), lambda v: isinstance(v, str))  # noqa: SLF001
+  def _is_str(v: object) -> TypeGuard[str]:
+    return isinstance(v, str)
+
+  memo = code_version._Memo("test-cap", lambda b: b.decode(), _is_str)  # noqa: SLF001
   for i in range(10):
     memo.get(f"item-{i}".encode())
   memo.save()
@@ -391,9 +398,9 @@ def test_pipeline_warmup_includes_tsr_decals_and_cli_warmup_uses_real_bounds() -
 
 
 def test_pinned_host_copy_cpu_exactness() -> None:
-  arr_f = wp.array(np.arange(24, dtype=np.float32).reshape(4, 6), device="cpu")
+  arr_f = wp.array(np.arange(24).astype(np.float32).reshape(4, 6), device="cpu")
   np.testing.assert_array_equal(device_lib.pinned_host_copy(arr_f), arr_f.numpy())
-  arr_v = wp.array(np.arange(12, dtype=np.float32).reshape(4, 3), dtype=wp.vec3, device="cpu")
+  arr_v = wp.array(np.arange(12).astype(np.float32).reshape(4, 3), dtype=wp.vec3, device="cpu")
   np.testing.assert_array_equal(device_lib.pinned_host_copy(arr_v), arr_v.numpy())
 
 

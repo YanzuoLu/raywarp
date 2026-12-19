@@ -3,6 +3,8 @@ horizon-clamped area visibility, and disjoint OptiX `trace_flags` bit assignment
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 import warp as wp
@@ -59,7 +61,7 @@ def test_area_pattern_temporal_stratification_and_frame0_invariance() -> None:
   assert not np.array_equal(ranks_per_frame[1], ranks_per_frame[2])
   # Across 4 frames of count=4 (16 samples/pixel), pixel 0 covers unique points in [0, 1)^2.
   p0_16 = np.concatenate([pts[0] for pts in pts_per_frame[:4]], axis=0)
-  assert len(np.unique(np.round(p0_16, 5), axis=0)) == 16
+  assert len(np.unique(np.round(p0_16 * 1e5), axis=0)) == 16
   # Cycle >= 64 applies digital shift so frame 64 differs from frame 0.
   assert not np.allclose(pts_per_frame[0], pts_per_frame[4])
 
@@ -176,9 +178,10 @@ def test_horizon_straddling_area_light_no_self_shadow_darkening() -> None:
   # Camera at (0, 2.0, 0.5) looking -y at front face (0, 0.2, 0.5)
   eye = np.array([0.0, 2.0, 0.5], dtype=np.float64)
   tgt = np.array([0.0, 0.2, 0.5], dtype=np.float64)
-  fwd = (tgt - eye) / np.linalg.norm(tgt - eye)
-  right = np.cross(fwd, [0.0, 0.0, 1.0])
-  right /= np.linalg.norm(right)
+  diff = tgt - eye
+  fwd = diff / math.sqrt(float(np.sum(diff * diff)))
+  right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
+  right = right / math.sqrt(float(np.sum(right * right)))
   up = np.cross(right, fwd)
   rot = np.column_stack([right, up, -fwd])
   q = wp.quat_from_matrix(wp.mat33(*rot.ravel().tolist()))
@@ -200,6 +203,7 @@ def test_horizon_straddling_area_light_no_self_shadow_darkening() -> None:
     with rw.Renderer(gpu, nworld=1, cameras=cam, resolution=(32, 32), settings=cfg) as r:
       r.camera_pose.assign(pose)
       r.render()
+      assert r.outputs.hdr is not None
       return r.outputs.hdr.numpy()[0, 0]
 
   unshadowed = _render(False)

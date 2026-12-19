@@ -85,7 +85,9 @@ def _render_pair_cpu(
   gpu_inline = rw.upload(scene, device="cpu")
   r_inline = rw.Renderer(gpu_inline, nworld=nworld, resolution=res, settings=cfg)
   try:
-    rgb_inline = r_inline.render().rgb.numpy().copy()
+    out_inline = r_inline.render()
+    assert out_inline.rgb is not None
+    rgb_inline = out_inline.rgb.numpy().copy()
   finally:
     r_inline.close()
 
@@ -93,7 +95,9 @@ def _render_pair_cpu(
   gpu_wf = rw.upload(scene, device="cpu")
   r_wf = rw.Renderer(gpu_wf, nworld=nworld, resolution=res, settings=cfg)
   try:
-    rgb_wf = r_wf.render().rgb.numpy().copy()
+    out_wf = r_wf.render()
+    assert out_wf.rgb is not None
+    rgb_wf = out_wf.rgb.numpy().copy()
   finally:
     r_wf.close()
   return rgb_inline, rgb_wf

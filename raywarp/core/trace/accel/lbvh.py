@@ -689,7 +689,7 @@ def stagger_morton_codes(
     u = wp.cw_mul(c - low[local_w], inv[local_w])
     code = (_part1by2(_cell(u[2])) << 2) | (_part1by2(_cell(u[1])) << 1) | _part1by2(_cell(u[0]))
   keys_out[tid] = (wp.uint64(local_w) << wp.uint64(30)) | wp.uint64(code)
-  vals_out[tid] = wp.int32(i)
+  vals_out[tid] = i
 
 
 @wp.kernel

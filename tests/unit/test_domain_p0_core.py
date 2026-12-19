@@ -83,7 +83,7 @@ def test_fp16_depth_clamps_finite_hits_and_preserves_inf() -> None:
     out.rows = 1
     out.row = 4
     out.table = OutputTable()
-    out.table.depth16 = wp.uint64(buf16.ptr)
+    out.table.depth16 = wp.uint64(buf16.ptr or 0)
     vals = wp.array(np.array([10.0, 70000.0, 100000.0, np.inf], dtype=np.float32), dtype=float)
     wp.launch(_k, dim=4, inputs=[out, vals])
     res = buf16.numpy()[0].astype(np.float32)
@@ -114,7 +114,7 @@ def test_is_depth_miss_radial_far_corner() -> None:
 
   with wp.ScopedDevice("cpu"):
     zfar = 100.3
-    zfar_f16 = float(np.float16(zfar))
+    zfar_f16 = float(np.array([zfar], dtype=np.float16)[0])
     ds = wp.array(np.array([0.0, np.inf, 5.0, zfar, 120.0, zfar_f16], dtype=np.float32), dtype=float)
     out = wp.zeros(6, dtype=bool)
     # Pinhole + radial + miss="far" + float32: d=120.0 is a valid far-corner hit!
@@ -293,7 +293,7 @@ def test_specular_color_in_layered_inputs_and_uploads() -> None:
   assert "specular_color" in LAYERED_INPUTS
   b = rw.SceneBuilder()
   tex = b.add_texture(b.add_image(np.full((4, 4, 3), 200, dtype=np.uint8)))
-  b.add_material(
+  mat_id = b.add_material(
     Material(
       base_color=(0.5, 0.5, 0.5),
       base_metalness=1.0,
@@ -301,7 +301,7 @@ def test_specular_color_in_layered_inputs_and_uploads() -> None:
       extras=OpenPbrExtras(textures=(("specular_color", TextureRef(texture=tex)),)),
     )
   )
-  b.add_instance("box", size=(1.0, 1.0, 1.0), xform=_xform((0.0, 0.0, -3.0)), material=0)
+  b.add_instance("box", size=(1.0, 1.0, 1.0), xform=_xform((0.0, 0.0, -3.0)), material=mat_id)
   with wp.ScopedDevice("cpu"):
     gpu = rw.upload(b.build())
     tex_tbl = gpu.tables["material.texture"].numpy()
@@ -441,7 +441,7 @@ def test_lut_3d_nan_safe() -> None:
 def test_taa_rejects_flow_status_unknown() -> None:
   """`taa_resolve` resets history when `FlowStatus.UNKNOWN`."""
   with wp.ScopedDevice("cpu"):
-    taa = taa_lib.Taa("cpu", 1, [(2, 2)], [0])
+    taa = taa_lib.Taa(wp.get_device("cpu"), 1, [(2, 2)], [0])
     taa.history.fill_(wp.uint32(0x000003C0))
     taa.hist_len.fill_(wp.uint8(8))
     hdr = wp.full((1, 4), wp.vec3(0.1, 0.8, 0.2), dtype=wp.vec3)
@@ -453,9 +453,9 @@ def test_taa_rejects_flow_status_unknown() -> None:
     out.row = 4
     out.table = OutputTable()
     out.table.world_skip = wp.zeros(1, dtype=bool)
-    out.table.hdr = wp.uint64(hdr.ptr)
-    out.table.depth = wp.uint64(depth.ptr)
-    out.table.flow_status = wp.uint64(status.ptr)
+    out.table.hdr = wp.uint64(hdr.ptr or 0)
+    out.table.depth = wp.uint64(depth.ptr or 0)
+    out.table.flow_status = wp.uint64(status.ptr or 0)
     tmp = Temporal()
     tmp.frame = wp.array([1], dtype=int)
     tmp.count = wp.array([[2]], dtype=int)
@@ -476,7 +476,7 @@ def test_taa_rejects_flow_status_unknown() -> None:
 def test_auto_exposure_skips_non_rgb_camera_and_zero_exposure() -> None:
   """`AutoExposure` skips non-RGB cameras and guards `manual >= 1e-12`."""
   with wp.ScopedDevice("cpu"):
-    ae = auto_lib.AutoExposure("cpu", 1, 2)
+    ae = auto_lib.AutoExposure(wp.get_device("cpu"), 1, 2)
     ae.configure(rw.settings.Exposure(mode="auto"))
     hdr = wp.full((1, 8), wp.vec3(2.0, 2.0, 2.0), dtype=wp.vec3)
     l0 = Lens()
@@ -566,7 +566,7 @@ def test_omm_sources_allowed_blocks_per_world_mesh_and_tex_variation() -> None:
   mesh = b.add_mesh(
     np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32),
     np.array([[0, 1, 2]], dtype=np.int32),
-    uv=np.array([[0, 0], [1, 0], [0, 1]], dtype=np.float32),
+    uvs=np.array([[0, 0], [1, 0], [0, 1]], dtype=np.float32),
   )
   b.add_instance("mesh", mesh=mesh, xform=_xform((0.0, 0.0, -3.0)), material=m0, path="leaf")
   b.add_camera("cam", Camera(xform=_xform((0.0, 0.0, 0.0))))
@@ -618,6 +618,7 @@ def test_per_world_sensor_noise_grading_aberration_auto_enabled() -> None:
       assert r._sensor is not None and r._sensor.params.noise is True  # noqa: SLF001
       r.per_world["sensor.noise"].assign(np.array([[1.0e8, 0.0], [50.0, 10.0]], dtype=np.float32))
       r.render(seed=1)
+      assert r.outputs.rgb is not None
       rgb = r.outputs.rgb.numpy()
       assert not np.array_equal(rgb[0], rgb[1])
 
@@ -626,6 +627,7 @@ def test_per_world_sensor_noise_grading_aberration_auto_enabled() -> None:
       assert r._imaging is not None and r._tables.grading.active  # noqa: SLF001
       r.per_world["grading.saturation"].assign(np.array([1.0, 0.0], dtype=np.float32))
       r.render()
+      assert r.outputs.rgb is not None
       rgb = r.outputs.rgb.numpy()
       # World 1 is desaturated (R == G == B), world 0 retains color.
       w1 = rgb[1, 0]
@@ -637,6 +639,7 @@ def test_per_world_sensor_noise_grading_aberration_auto_enabled() -> None:
       assert r._imaging is not None and r._tables.grading.active  # noqa: SLF001
       r.per_world["sensor.aberration"].assign(np.array([0.0, 0.15], dtype=np.float32))
       r.render()
+      assert r.outputs.rgb is not None
       rgb = r.outputs.rgb.numpy()
       assert not np.array_equal(rgb[0], rgb[1])
 
@@ -674,11 +677,13 @@ def test_pc8_active_compaction_sensor_grading_lights() -> None:
     pw = rw.PerWorld(env=["sensor.noise", "grading.saturation"], light=["strength"])
     with rw.Renderer(gpu, nworld=3, resolution=(8, 8), per_world=pw) as r:
       r.render(seed=1)
+      assert r.outputs.rgb is not None
       before = r.outputs.rgb.numpy().copy()
       r.per_world["grading.saturation"].assign(np.array([0.0, 0.0, 0.0], dtype=np.float32))
       r.per_world["light.strength"].assign(np.array([[20.0], [20.0], [20.0]], dtype=np.float32))
       active = wp.array(np.array([0], dtype=np.int32), dtype=int)
       r.render(seed=2, active=active)
+      assert r.outputs.rgb is not None
       after = r.outputs.rgb.numpy()
       assert not np.array_equal(after[0], before[0])
       np.testing.assert_array_equal(after[1], before[1])
@@ -698,13 +703,27 @@ def test_zero_scale_frame_and_analytic_normal_finite() -> None:
     zero_m = wp.mat33(0.0)
     out_inv[0] = frame_inverse(zero_m)
     out_n[0] = wf_common._analytic_normal_core(
-      int(ShapeType.SPHERE), wp.vec3(1.0), wp.identity(n=3, dtype=float), wp.vec3(1.0), wp.vec3(1.0), wp.uint32(0)
+      int(ShapeType.SPHERE),
+      wp.vec3(1.0),
+      wp.identity(n=3, dtype=float),
+      wp.vec3(1.0),
+      wp.vec3(1.0),
+      wp.vec3(0.0),
+      0.0,
+      wp.uint32(0),
     )
     out_n[1] = wf_common._analytic_normal_core(
-      int(ShapeType.PLANE), wp.vec3(0.0), zero_m, wp.vec3(1.0), wp.vec3(0.0), wp.uint32(0)
+      int(ShapeType.PLANE), wp.vec3(0.0), zero_m, wp.vec3(1.0), wp.vec3(0.0), wp.vec3(0.0), 0.0, wp.uint32(0)
     )
     out_n[2] = wf_common._analytic_normal_core(
-      int(ShapeType.CYLINDER), wp.vec3(0.0), wp.identity(n=3, dtype=float), wp.vec3(1.0), wp.vec3(0.0), wp.uint32(0)
+      int(ShapeType.CYLINDER),
+      wp.vec3(0.0),
+      wp.identity(n=3, dtype=float),
+      wp.vec3(1.0),
+      wp.vec3(0.0),
+      wp.vec3(0.0),
+      0.0,
+      wp.uint32(0),
     )
 
   with wp.ScopedDevice("cpu"):
@@ -745,10 +764,12 @@ def test_empty_zero_vertex_mesh_gas_inputs() -> None:
       self.faceadr = wp.array([0], dtype=int, device="cpu")
       self.face = wp.zeros(1, dtype=wp.vec3i, device="cpu")
 
+  from raywarp.core.pipeline.gpu_scene.gpu_scene import Meshes
+
   with wp.ScopedDevice("cpu"):
     rot = np.eye(3, dtype=np.float32)[None]
     inputs, gas_of, lo, hi = optix_gas._mesh_inputs(  # noqa: SLF001
-      cast("object", _EmptyMeshes()), rot, nmesh=1, used=None, has_box=False, device=wp.get_device("cpu")
+      cast("Meshes[int, int, int]", _EmptyMeshes()), rot, nmesh=1, used=None, has_box=False, device=wp.get_device("cpu")
     )
     assert len(inputs) == 1
     assert int(gas_of[0]) == 0

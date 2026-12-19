@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import importlib.util
 import json
@@ -11,7 +12,6 @@ import subprocess
 import sys
 import types
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pytest
@@ -251,7 +251,7 @@ def test_p1_camera_thin_lens_wide_angle_and_offset_preservation() -> None:
   d_np = d_out.numpy()[0]
   o_np = o_out.numpy()[0]
   assert np.all(np.isfinite(d_np)) and np.all(np.isfinite(o_np))
-  assert np.linalg.norm(o_np) > 0.0
+  assert math.sqrt(float(np.sum(o_np * o_np))) > 0.0
   # Aperture offset is orthogonal to wide_dir and shifted ray intersects focal point at t ~= 3.0.
   assert abs(float(np.dot(o_np, np.array([wide_dir[0], wide_dir[1], wide_dir[2]])))) < 1e-4
 
@@ -330,7 +330,7 @@ def test_p1_bboxes_stale_table_key_and_hidden_instances() -> None:
     # Object 0 (hidden) has zero extents & zero exact unoccluded pixels; object 1 is visible.
     np.testing.assert_allclose(ext[0], 0.0, atol=1e-6)
     assert int(unocc[0]) == 0
-    assert float(np.linalg.norm(ext[1])) > 0.5
+    assert math.sqrt(float(np.sum(ext[1] * ext[1]))) > 0.5
 
 
 def test_p1_render_outputs_bindable_motion_and_watch_dynamic_textures() -> None:
@@ -348,7 +348,7 @@ def test_p1_render_outputs_bindable_motion_and_watch_dynamic_textures() -> None:
   with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(8, 8), settings=cfg) as r:
     assert r._watch is not None  # noqa: SLF001
     old_n = r._watch.validator.watched.ntexture  # noqa: SLF001
-    gpu.texture_array = wp.zeros(old_n + 3, dtype=wp.uint64, device="cpu")
+    gpu.texture_array = wp.zeros(old_n + 3, dtype=wp.Texture2D, device="cpu")
     r._watch._sync_ntexture()  # noqa: SLF001
     assert r._watch.validator.watched.ntexture == old_n + 3  # noqa: SLF001
 
@@ -464,7 +464,7 @@ def test_p1_cli_session_no_pipe_and_recorder_multi_drain(tmp_path: Path, monkeyp
   from raywarp.cli import session as cli_session  # noqa: PLC0415
   from raywarp.video.recorder import Recorder  # noqa: PLC0415
 
-  captured_kwargs: dict[str, Any] = {}
+  captured_kwargs: dict[str, object] = {}
 
   class _FakeProc:
     returncode = 0
@@ -475,13 +475,13 @@ def test_p1_cli_session_no_pipe_and_recorder_multi_drain(tmp_path: Path, monkeyp
     def terminate(self) -> None:
       pass
 
-  def _fake_popen(_cmd: Any, **kwargs: Any) -> _FakeProc:
+  def _fake_popen(_cmd: object, **kwargs: object) -> _FakeProc:
     captured_kwargs.update(kwargs)
     return _FakeProc()
 
   calls = 0
 
-  def _fake_ping(_name: str) -> dict[str, Any] | None:
+  def _fake_ping(_name: str) -> dict[str, object] | None:
     nonlocal calls
     calls += 1
     return None if calls == 1 else {"pid": 123, "device": "cpu"}
@@ -490,7 +490,7 @@ def test_p1_cli_session_no_pipe_and_recorder_multi_drain(tmp_path: Path, monkeyp
   monkeypatch.setattr(cli_session, "_ping", _fake_ping)
   monkeypatch.setattr("raywarp.session.protocol.socket_path", lambda name: tmp_path / f"{name}.sock")
   rc = cli_session._run_start(  # noqa: SLF001
-    types.SimpleNamespace(name="test_sess", foreground=False, device="cpu", spare_lights=0)
+    argparse.Namespace(name="test_sess", foreground=False, device="cpu", spare_lights=0)
   )
   assert rc == 0
   assert captured_kwargs["stderr"] is not subprocess.PIPE
@@ -507,7 +507,7 @@ def test_p1_cli_session_no_pipe_and_recorder_multi_drain(tmp_path: Path, monkeyp
   wk = _FakeWorker()
 
   class _FakeSelector:
-    def select(self, _timeout: float) -> list[tuple[Any, int]]:
+    def select(self, _timeout: float) -> list[tuple[object, int]]:
       if tokens:
         return [(types.SimpleNamespace(data=wk), selectors.EVENT_READ)]
       return []
@@ -547,26 +547,26 @@ def test_p1_blend_export_nodes_and_host_camera_cache(tmp_path: Path) -> None:
 
   # Build synthetic node chain: TEX_IMAGE -> SEPARATE_COLOR (Green) -> INVERT -> MAP_RANGE.
   class _Sock:
-    def __init__(self, name: str, default: Any = 0.0, link: Any = None) -> None:
+    def __init__(self, name: str, default: object = 0.0, link: object = None) -> None:
       self.name = name
       self.default_value = default
       self.links = [link] if link is not None else []
       self.is_linked = bool(self.links)
 
   class _Link:
-    def __init__(self, from_node: Any, from_socket: Any) -> None:
+    def __init__(self, from_node: object, from_socket: object) -> None:
       self.from_node = from_node
       self.from_socket = from_socket
 
   class _Node:
-    def __init__(self, ntype: str, inputs: dict[str, Any], **extra: Any) -> None:
+    def __init__(self, ntype: str, inputs: dict[str, object], **extra: object) -> None:
       self.type = ntype
       self.inputs = inputs
       for k, v in extra.items():
         setattr(self, k, v)
 
   # Stub _save_image_file to avoid bpy.path calls.
-  mod._save_image_file = lambda _img, _dir, _exp: "textures/orm.png"  # noqa: SLF001
+  mod.__dict__["_save_image_file"] = lambda _img, _dir, _exp: "textures/orm.png"
 
   tex_node = _Node(
     "TEX_IMAGE",
@@ -612,7 +612,7 @@ def test_p1_blend_export_nodes_and_host_camera_cache(tmp_path: Path) -> None:
 
   # Host parser: shift_y uses max(h_ap, v_ap), sensor_fit VERTICAL, negative-det xform -> det=+1!
   b = SceneBuilder()
-  mirror_xf = np.diag([-1.0, 1.0, 1.0, 1.0]).tolist()
+  mirror_xf = np.diag(np.array([-1.0, 1.0, 1.0, 1.0])).tolist()
   blend_fmt._parse_camera(  # noqa: SLF001
     b,
     {
@@ -775,13 +775,13 @@ def test_p1_mujoco_normal_storage_sdf_geoms_lod_frames_and_shininess_tiling() ->
   seen_normal: list[bool] = []
   orig_host_tex = mj_tex.host_texture
 
-  def _spy_host_tex(*args: Any, **kwargs: Any) -> Any:
+  def _spy_host_tex(*args: object, **kwargs: object) -> object:
     seen_normal.append(bool(kwargs.get("normal", False)))
-    return orig_host_tex(*args, **kwargs)
+    return orig_host_tex(*args, **kwargs)  # type: ignore[arg-type]
 
   old_cache = mj_tex.cache_dir
-  mj_tex.host_texture = _spy_host_tex  # type: ignore[assignment]
-  mj_tex.cache_dir = lambda: None  # type: ignore[assignment]
+  mj_tex.host_texture = _spy_host_tex  # pyrefly: ignore[bad-assignment]
+  mj_tex.cache_dir = lambda: None
   try:
     mj_tex.upload_textures(mjm, m.mat_texid.numpy(), np.array([0], dtype=np.int64), device=wp.get_device("cpu"))
   finally:
@@ -834,7 +834,7 @@ def test_p1_newton_light_alignment_world_indices_and_headless_camera_preserved()
   nb.colors = types.SimpleNamespace(shape_color=None, ids=np.array([0], dtype=np.int32))  # type: ignore[assignment]
   nb._color_inputs = types.SimpleNamespace()  # type: ignore[assignment]  # noqa: SLF001
   nb._color_tables = {4: wp.zeros((4, 1), dtype=wp.vec4, device="cpu")}  # noqa: SLF001
-  nb._staging = {}  # noqa: SLF001
+  nb.__dict__["_staging"] = {}
   bad_view = types.SimpleNamespace(world_indices=wp.zeros(2, dtype=wp.int32, device="cpu"))
   with pytest.raises(ValueError, match="world_indices"):
     nb._write_colors(bad_view, nworld=4)  # type: ignore[arg-type]  # noqa: SLF001

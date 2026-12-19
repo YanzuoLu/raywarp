@@ -114,9 +114,9 @@ def test_p0_2_capped_overflow_lights_do_not_bleed_through_solid_wall() -> None:
       geo = wf_common.WavefrontGeo()
       geo.rt = frame_structs.environment(ctx, frame).params.rt
       geo.rt.light_cap = 2
-      geo.rt.flags = int(geo.rt.flags) | int(k_toggles.SHADOWS)
-      geo.bits = int(frame_structs.word(ctx))
-      geo.bits2 = int(k_toggles.SHADOWS)
+      geo.rt.flags = geo.rt.flags | k_toggles.SHADOWS
+      geo.bits = frame_structs.word(ctx)
+      geo.bits2 = k_toggles.SHADOWS
 
       sq = wf_common.ShadowBatch()
       sq.capacity = 16
@@ -204,7 +204,7 @@ def test_p0_2_light_grid_drops_strictly_out_of_cone_spot_and_cosine_pairs() -> N
   for c in (c_in_spot, c_out_spot, c_behind_spot):
     mask[c, :] = True
 
-  pairs = light_grid._pairs(mask, lit, lo=(0.0, 0.0, -5.0), cell=1.0, dims=dims)
+  pairs = light_grid._pairs(mask, lit, lo=np.array((0.0, 0.0, -5.0), dtype=np.float64), cell=1.0, dims=dims)
   kept = set(zip(pairs.cells.tolist(), pairs.ids.tolist(), strict=True))
   assert (c_in_spot, 0) in kept
   assert (c_out_spot, 0) not in kept

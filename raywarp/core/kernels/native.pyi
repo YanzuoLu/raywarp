@@ -122,7 +122,7 @@ def optix_trace_any_world(
   """`optix_trace_any` whose candidate hits run the alpha test's any-hit program (ray `world`)."""
 
 def optix_trace_any_t(
-  handle: wp.uint64 | int, o: wp.vec3, d: wp.vec3, tmin: float, tmax: float, mask: wp.uint32 | int
+  handle: wp.uint64 | int, o: wp.vec3, d: wp.vec3, tmin: float, tmax: float, mask: wp.uint32 | int, world: int
 ) -> float:
   """First-hit distance in (tmin, tmax) (`< 0` on miss); runs closest-hit on first accepted hit."""
 

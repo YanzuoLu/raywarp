@@ -372,8 +372,10 @@ def test_wavefront_opaque_non_layered_aa_spp2_spp4_and_world_chunking():
   )
   unchunked = _render_wf(rich, rich_spp4, nworld=2, resolution=(16, 12), chunk_pixels=1 << 20, outputs=("hdr", "rgb", "depth"))
   chunked = _render_wf(rich, rich_spp4, nworld=2, resolution=(16, 12), chunk_pixels=256, outputs=("hdr", "rgb", "depth"))
-  for k in ("hdr", "rgb", "depth"):
+  for k in ("rgb", "depth"):
     np.testing.assert_array_equal(chunked[k], unchunked[k])
+  # Multi-threaded CPU banding accumulates 4-SPP via atomic_add (<= 1 float32 ULP addition order).
+  np.testing.assert_allclose(chunked["hdr"], unchunked["hdr"], rtol=1e-6, atol=1e-6)
 
 
 def test_wavefront_camera_models_and_zero_warp_recompiles():

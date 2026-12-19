@@ -25,6 +25,7 @@ from raywarp.core.pipeline.upload import meshes as mesh_upload
 from raywarp.core.shade.materials import octahedral
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.types import AlphaMode, InstanceFlags, Slot, TextureRef
+from raywarp.settings.fields import OutputKind
 
 QUAD = np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], np.float32)
 QUAD_TRIS = np.array([[0, 1, 2], [0, 2, 3]], np.int32)
@@ -49,7 +50,7 @@ def _render_scene(
   options: rw.SceneOptions | None = None,
   eye: tuple[float, float, float] = (0.0, 0.0, 4.0),
   res: int = 32,
-  kinds: frozenset[str] = frozenset({"hdr", "normal", "albedo", "depth"}),
+  kinds: frozenset[OutputKind] = frozenset({"hdr", "normal", "albedo", "depth"}),
 ) -> tuple[rw.GpuScene, dict[str, np.ndarray]]:
   opts = rw.SceneOptions() if options is None else options
   with wp.ScopedDevice("cpu"):
@@ -64,7 +65,7 @@ def _render_scene(
     try:
       r.camera_pose.assign(np.array([[[*eye, 0.0, 0.0, 0.0, 1.0]]], np.float32))
       r.render(seed=7)
-      out = {k: required(getattr(r.outputs, k)).numpy()[0, 0].copy() for k in kinds}
+      out: dict[str, np.ndarray] = {k: required(getattr(r.outputs, k)).numpy()[0, 0].copy() for k in kinds}
     finally:
       r.close()
   return gpu, out
@@ -248,8 +249,8 @@ def test_merge_static_meshes_is_bit_exact_and_preserves_unmergeable_instances() 
   rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], np.float32)
   xforms_a = [
     np.c_[0.35 * np.eye(3, dtype=np.float32), [-1.4, -0.7, 0.0]],
-    np.c_[rot @ np.diag([0.4, 0.25, 0.35]).astype(np.float32), [-0.5, -0.7, 0.0]],
-    np.c_[np.diag([-0.3, 0.35, 0.3]).astype(np.float32), [0.4, -0.7, 0.0]],  # mirrored!
+    np.c_[rot @ np.diag(np.array([0.4, 0.25, 0.35], np.float32)), [-0.5, -0.7, 0.0]],
+    np.c_[np.diag(np.array([-0.3, 0.35, 0.3], np.float32)), [0.4, -0.7, 0.0]],  # mirrored!
     np.c_[0.3 * np.eye(3, dtype=np.float32), [1.3, -0.7, 0.0]],
     np.c_[0.28 * rot, [-1.0, 0.3, 0.0]],
     np.c_[0.32 * np.eye(3, dtype=np.float32), [0.0, 0.3, 0.0]],
@@ -314,9 +315,9 @@ def test_vertex_tangents_bincount_matches_add_at_bit_exact() -> None:
   b = rw.SceneBuilder()
   m0 = b.add_mesh(pts, tris, normals=nrm, uvs=uv)
   # Second mesh with split seams (distinct normal_idx / uv_idx)
-  b.add_mesh(pts * 1.5, tris, normals=nrm, normal_idx=tris, uvs=uv, uv_idx=tris)
+  m1 = b.add_mesh(pts * 1.5, tris, normals=nrm, normal_idx=tris, uvs=uv, uv_idx=tris)
   b.add_instance("mesh", mesh=m0, material=b.add_material(rw.Material()))
-  b.add_instance("mesh", mesh=1, material=b.add_material(rw.Material()))
+  b.add_instance("mesh", mesh=m1, material=b.add_material(rw.Material()))
   host = b.build()
   plan = mesh_upload.mesh_plan(host, rw.core.pipeline.upload.uv_plans.uv_plans(host, LoadReport()), report=LoadReport())
   got = mesh_upload.vertex_tangents(host, plan)

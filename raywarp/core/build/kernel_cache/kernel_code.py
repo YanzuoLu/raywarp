@@ -134,6 +134,7 @@ HOST_ONLY: Final = {
   "raywarp.core.build.kernel_cache.kernel_code": ("*",),
   "raywarp.core.build.kernel_cache.local_cache": ("ModuleRecord",),
   "raywarp.core.build.variants.tiers": ("*",),
+  "raywarp.core.pipeline.cameras": ("bundle_rays_for_lens",),
   "raywarp.core.pipeline.gpu_scene.deformables": ("surface_triangles",),
   "raywarp.core.pipeline.platform.bake_cache": ("*",),
   "raywarp.core.pipeline.platform.cadence": ("Cadence",),

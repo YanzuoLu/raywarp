@@ -131,7 +131,7 @@ def piecewise_linear_hemisphere_avg(row: np.ndarray[[int], np.dtype[np.float64]]
   h = 1.0 / float(n - 1)
   a = row[:-1]
   b = row[1:]
-  i = np.arange(n - 1, dtype=np.float64)
+  i = np.arange(n - 1).astype(np.float64)
   return float(np.sum(h * (i * h * (a + b) + h * (a + 2.0 * b) / 3.0)))
 
 
@@ -144,9 +144,9 @@ def _alpha1_dfg_row(nov_grid: np.ndarray[[int], np.dtype[np.float64]]) -> tuple[
   nv_safe = np.maximum(nov_grid, 1.0e-12)
   y = np.where(nov_grid > 0.0, 1.0 - nv_safe * np.log1p(1.0 / nv_safe), 1.0)
   m_l, m_p = 64, 32
-  nol_q = ((np.arange(m_l, dtype=np.float64) + 0.5) / float(m_l))[:, None, None]
+  nol_q = ((np.arange(m_l).astype(np.float64) + 0.5) / float(m_l))[:, None, None]
   sin_l = np.sqrt(1.0 - nol_q * nol_q)
-  phi_q = ((np.arange(m_p, dtype=np.float64) + 0.5) / float(m_p) * np.pi)[None, :, None]
+  phi_q = ((np.arange(m_p).astype(np.float64) + 0.5) / float(m_p) * np.pi)[None, :, None]
   cos_p = np.cos(phi_q)
   nv = nov_grid[None, None, :]
   sv = np.sqrt(np.maximum(1.0 - nv * nv, 0.0))

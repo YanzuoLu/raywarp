@@ -223,9 +223,7 @@ def encode_srgb8(linear: Level[np.float32], srgb: Callable[[int], bool]) -> Leve
     if srgb(c):
       out[..., c] = linear_to_srgb_u8(linear[..., c])
     else:
-      out[..., c] = np.clip(np.rint(linear[..., c] * np.float32(255.0)), np.float32(0.0), np.float32(255.0)).astype(
-        np.uint8
-      )
+      out[..., c] = np.clip(np.rint(linear[..., c] * 255.0), 0.0, 255.0).astype(np.uint8)
   return out
 
 
@@ -295,14 +293,14 @@ def normal_mip_chain[T: (np.uint8, np.float16)](
   if len(shapes) <= 1:
     return levels
   is_u8 = base.dtype == np.uint8
-  vec = base.astype(np.float32) * np.float32(1.0 / 255.0) if is_u8 else base.astype(np.float32)
-  vec[..., :NCOLOR] = vec[..., :NCOLOR] * np.float32(2.0) - np.float32(1.0)
+  vec = base.astype(np.float32) * (1.0 / 255.0) if is_u8 else base.astype(np.float32)
+  vec[..., :NCOLOR] = vec[..., :NCOLOR] * 2.0 - 1.0
   for w, h, _ in shapes[1:]:
     vec = halve_pairs(vec, w, h)
     enc = vec.copy()
-    enc[..., :NCOLOR] = enc[..., :NCOLOR] * np.float32(0.5) + np.float32(0.5)
+    enc[..., :NCOLOR] = enc[..., :NCOLOR] * 0.5 + 0.5
     if is_u8:
-      levels.append(np.clip(np.rint(enc * np.float32(255.0)), np.float32(0.0), np.float32(255.0)).astype(base.dtype))
+      levels.append(np.clip(np.rint(enc * 255.0), 0.0, 255.0).astype(base.dtype))
     else:
       levels.append(to_float16(enc).astype(base.dtype))
   return levels

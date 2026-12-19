@@ -34,7 +34,7 @@ import threading
 import warnings
 import weakref
 import zipfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, final
 
@@ -103,7 +103,7 @@ def array_digest(host: AnyHostArray) -> str:
   return h.hexdigest()
 
 
-def register_texture_array[A: wp.array](array: A, textures: tuple[wp.Texture, ...] | list[wp.Texture]) -> A:
+def register_texture_array[A: wp.array](array: A, textures: Sequence[wp.Texture]) -> A:
   """Registers a device `wp.Texture*` array from its host `textures`' registered digests (zero
   D2H copy in `Digest.array`); no-op if any texture has no registered digest."""
   with _textures_lock:

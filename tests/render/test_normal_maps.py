@@ -301,7 +301,7 @@ def test_normal_mip_chain_preserves_flat_and_toksvig_length():
   checker_mips = formats.normal_mip_chain(checker, shapes)
   # Coarser mip averages +-30 deg -> (0, 0, cos(30)): length ~ 0.866 -> non-zero Toksvig variance.
   coarse_n = checker_mips[2][0, 0].astype(np.float64) / 255.0 * 2.0 - 1.0
-  assert float(np.linalg.norm(coarse_n)) == pytest.approx(math.cos(math.pi / 6), abs=0.01)
+  assert math.sqrt(float(np.sum(coarse_n * coarse_n))) == pytest.approx(math.cos(math.pi / 6), abs=0.01)
 
   @wp.kernel(module="unique")
   def _check_toksvig(vecs: wp.array[wp.vec3], out_v: wp.array[float]):

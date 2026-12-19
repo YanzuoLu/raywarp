@@ -1397,9 +1397,9 @@ class WavefrontRenderer:
       and need_shadows
       and caps.has_soft_casters
       and spp == 1
-      and int(cams.nrender) > 0
+      and cams.nrender > 0
     )
-    sf_samples = int(ctx.settings.shadows.samples) if use_soft_filter else 0
+    sf_samples = ctx.settings.shadows.samples if use_soft_filter else 0
     direct_shadow = (
       need_shadows
       and n_casters <= 1

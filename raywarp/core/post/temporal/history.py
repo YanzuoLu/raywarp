@@ -11,7 +11,7 @@ rendered again.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final, final
+from typing import TYPE_CHECKING, Final, cast, final
 
 import warp as wp
 
@@ -269,8 +269,16 @@ def _temporal[NWorld: IntVar, NPixel: IntVar](
   # `MotionOutput(status=True)`).
   t.gz = buffer((nworld, 2, total), wp.float16, on=status)
   is_half = motion is not None and wp.types.types_equal(motion.dtype, wp.vec2h)
-  t.motion = motion if (motion is not None and not is_half) else _dummy(wp.vec2, 2, device)
-  t.motion16 = motion if (motion is not None and is_half) else _dummy(wp.vec2h, 2, device)
+  t.motion = (
+    cast("wp.array[wp.vec2, [int, int]]", motion)
+    if (motion is not None and not is_half)
+    else cast("wp.array[wp.vec2, [int, int]]", _dummy(wp.vec2, 2, device))
+  )
+  t.motion16 = (
+    cast("wp.array[wp.vec2h, [int, int]]", motion)
+    if (motion is not None and is_half)
+    else cast("wp.array[wp.vec2h, [int, int]]", _dummy(wp.vec2h, 2, device))
+  )
   t.prev_camera = wp.zeros((nworld, ncam), dtype=PrevCamera, device=device)
   t.prev_instance_pos = _dummy(wp.vec3, 2, device)
   t.prev_instance_rot = _dummy(wp.mat33, 2, device)

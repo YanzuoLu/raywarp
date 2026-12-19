@@ -282,12 +282,16 @@ def test_rich_ptx_gating_excludes_dead_features_in_default_and_includes_in_speci
   for dead in ("trace_shadow_linked", "payload_shadow_light", "bvh_local_irradiance", "rank_bvh_cut", "ies_lib", "bvh_lib"):
     assert dead not in src_def, f"default rich_refl leaked {dead}"
 
-  # Specialized `refl` includes all three and passes CUDA codegen.
+  # Specialized `refl` includes IES/LightBVH (`rank_bvh_cut`)/light-linking and passes CUDA codegen;
+  # specialized `bounce` includes `bvh_local_irradiance`.
   m_spec = thin_fast_rich_programs.build_thin_fast_rich_kind("refl", ies=True, light_bvh=True, light_linking=True)
   src_spec = ModuleBuilder(m_spec, m_spec.options).codegen("cuda")
-  for live in ("trace_shadow_linked", "payload_shadow_light", "bvh_local_irradiance", "rank_bvh_cut", "ies_lib", "bvh_lib"):
+  for live in ("trace_shadow_linked", "payload_shadow_light", "rank_bvh_cut", "ies_lib", "bvh_lib"):
     assert live in src_spec, f"specialized rich_refl missing {live}"
   assert len(src_def) < len(src_spec) - 100_000
+  m_bounce_bvh = thin_fast_rich_programs.build_thin_fast_rich_kind("bounce", light_bvh=True)
+  src_bounce_bvh = ModuleBuilder(m_bounce_bvh, m_bounce_bvh.options).codegen("cuda")
+  assert "bvh_local_irradiance" in src_bounce_bvh
 
   # Per-kind AST pruning isolates `is_any_bounce` edits from `refl`/`glass`/`spp`.
   rich_path = kernel_code.sources("rich")[kernel_code._RICH_SRC_KEY]  # noqa: SLF001

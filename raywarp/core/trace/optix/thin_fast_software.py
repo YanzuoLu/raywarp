@@ -48,7 +48,7 @@ from raywarp.core.kernels.wf_common import (
   WavefrontGeo,
   shading_outputs,
 )
-from raywarp.core.pipeline.platform.device import device_caps, launch_bands
+from raywarp.core.pipeline.platform.device import device_caps, host_copy, launch_bands
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials.material import LayeredMaterials
 from raywarp.core.trace import frame_structs
@@ -113,11 +113,11 @@ def sw_fast_mode(
   has_rich_aovs = bool(bits & OUT_RICH_AOVS)
   has_distortion = ctx.camera_model != primary.PINHOLE
   has_motion = ctx.history is not None or eff.motion
-  has_vis_lights = bool(eff.visible_lights and ctx.settings.lighting.visible_lights)
+  has_vis_lights = eff.visible_lights and ctx.settings.lighting.visible_lights
   has_flex = ctx.scene.deformables.count > 0
-  has_light_grid = bool(eff.culling) or (0 < eff.light_cap < ctx.scene.nlight) or (ctx.scene.nlight > SW_FAST_MAX_LIGHTS)
-  has_light_panels = bool(eff.light_panels)
-  has_soft_shadows = bool(eff.shadows and (eff.shadow_samples > 1 or ctx.settings.soft_shadow_filter()))
+  has_light_grid = eff.culling or (0 < eff.light_cap < ctx.scene.nlight) or (ctx.scene.nlight > SW_FAST_MAX_LIGHTS)
+  has_light_panels = eff.light_panels
+  has_soft_shadows = eff.shadows and (eff.shadow_samples > 1 or ctx.settings.soft_shadow_filter())
   shape_set = set(eff.shape_types)
   has_exotic_mesh = bool(shape_set & _SW_FAST_EXOTIC_MESH_TYPES)
   use_tex = eff.textures or eff.vertex_colors or has_exotic_mesh
@@ -207,7 +207,7 @@ def _sw_aov_spec(ctx: FrameContext | None) -> dict[str, bool]:
   if ctx is None:
     return {"aniso": False}
   eff = ctx.effective
-  return {"aniso": bool(eff.textures and eff.anisotropy > 1)}
+  return {"aniso": eff.textures and eff.anisotropy > 1}
 
 
 def _sw_refl_spec(ctx: FrameContext | None, *, out_bits: int | None = None) -> dict[str, bool]:
@@ -216,10 +216,10 @@ def _sw_refl_spec(ctx: FrameContext | None, *, out_bits: int | None = None) -> d
   if ctx is None:
     return {"textures": True, "aniso": False}
   eff = ctx.effective
-  use_tex = bool(eff.textures or eff.vertex_colors)
+  use_tex = eff.textures or eff.vertex_colors
   return {
     "textures": use_tex,
-    "aniso": bool(use_tex and eff.textures and eff.anisotropy > 1),
+    "aniso": use_tex and eff.textures and eff.anisotropy > 1,
   }
 
 
@@ -231,7 +231,7 @@ def _sw_bounce_spec(ctx: FrameContext | None, *, glass: bool, use_accum: bool) -
   if ctx is None:
     return {"textures": True, "glass": False}
   eff = ctx.effective
-  use_tex = bool(eff.textures or eff.vertex_colors)
+  use_tex = eff.textures or eff.vertex_colors
   return {"textures": use_tex, "glass": False}
 
 
@@ -241,7 +241,7 @@ def _sw_glass_spec(ctx: FrameContext | None, *, out_bits: int | None = None) -> 
   if ctx is None:
     return {"textures": False}
   eff = ctx.effective
-  return {"textures": bool(eff.textures or eff.vertex_colors)}
+  return {"textures": eff.textures or eff.vertex_colors}
 
 
 def make_sw_fast_pbr(
@@ -283,8 +283,8 @@ def sw_fast_kernels_for_mode(
   """Returns the active inline software fast kernel(s) for `mode` (lazy-importing `rich` only when
   `mode != "core"`)."""
   has_exotic = bool(ctx is not None and (set(ctx.effective.shape_types) & _SW_FAST_EXOTIC_MESH_TYPES))
-  has_coat = bool(ctx is None or ctx.effective.clearcoat)
-  has_aniso = bool(ctx is not None and ctx.effective.textures and ctx.effective.anisotropy > 1)
+  has_coat = ctx is None or ctx.effective.clearcoat
+  has_aniso = ctx is not None and ctx.effective.textures and ctx.effective.anisotropy > 1
   if mode == "core":
     return [
       make_sw_fast_pbr(
@@ -416,7 +416,7 @@ def _build_dispatch(  # noqa: PLR0915 (populates compact Barrett dispatch descri
   disp.cam_model = CAM_DISTORTION if ctx.camera_model == primary.DISTORTION else CAM_PINHOLE
   disp.centred = 1 if (spp > 1 and bool(out_bits & (_SHADING_AOV_BITS | OUT_RICH_AOVS))) else 0
   disp.npix_world = sum(w * h for w, h in ctx.buffers.sizes)
-  ncam = int(cams.nrender)
+  ncam = cams.nrender
   uniform_tiled = ncam >= 1 and len(ctx.cameras.sizes) == ncam and len(set(ctx.cameras.sizes)) == 1
   if uniform_tiled:
     width, height = ctx.cameras.sizes[0]
@@ -730,7 +730,7 @@ class SoftwareInlineFastRenderer:
         self._k_rich_cache[key] = k
       return k
     if mode == "spp":
-      has_aniso = bool(ctx is not None and ctx.effective.textures and ctx.effective.anisotropy > 1)
+      has_aniso = ctx is not None and ctx.effective.textures and ctx.effective.anisotropy > 1
       return self._select_spp_kernel(use_tex=use_tex, has_meshes=has_meshes, lean_shared=lean_shared, aniso=has_aniso)
     if mode == "refl":
       spec = _sw_refl_spec(ctx, out_bits=out_bits)
@@ -776,7 +776,7 @@ class SoftwareInlineFastRenderer:
 
       self._k_write_motion = rich_post.make_write_rich_motion()
     rs_pos, rs_rot = self._ensure_dummy_rs()
-    ncam = int(cams.nrender)
+    ncam = cams.nrender
     uniform_tiled = ncam >= 1 and len(ctx.cameras.sizes) == ncam and len(set(ctx.cameras.sizes)) == 1
     sw0 = ctx.cameras.sizes[0][0] if uniform_tiled else 0
     sh0 = ctx.cameras.sizes[0][1] if uniform_tiled else 0
@@ -817,7 +817,7 @@ class SoftwareInlineFastRenderer:
       and ctx.effective.shadows
       and has_soft_casters
       and ctx.settings.aa.spp == 1
-      and int(cams.nrender) > 0
+      and cams.nrender > 0
     )
     sf_samples = min(max(ctx.settings.shadows.samples, 1), 2) if use_soft_filter else 0
     soft_buf: wp.array1d[wp.uint32] | None = None
@@ -849,8 +849,8 @@ class SoftwareInlineFastRenderer:
         has_meshes=has_meshes,
         lean_shared=_is_lean_shared_core(ctx) and not has_exotic,
         has_exotic=has_exotic,
-        clearcoat=bool(ctx.effective.clearcoat),
-        aniso=bool(ctx.effective.textures and ctx.effective.anisotropy > 1),
+        clearcoat=ctx.effective.clearcoat,
+        aniso=ctx.effective.textures and ctx.effective.anisotropy > 1,
       )
       self._launch_kernel(kernel, int(disp.total_threads), [sw_geo, mats, lit, cams, env, disp, wp.int64(0)], [out])
       return
@@ -918,8 +918,8 @@ class SoftwareInlineFastRenderer:
     chunk_cap = min(sample_threads, chunk_lim) * (2 if is_glass else 1)
     rq = self._ensure_refl_queue(
       chunk_cap,
-      clearcoat=bool(ctx.effective.clearcoat),
-      use_panels=bool(ctx.effective.light_panels and ctx.effective.area_lights),
+      clearcoat=ctx.effective.clearcoat,
+      use_panels=ctx.effective.light_panels and ctx.effective.area_lights,
     )
 
     offset = 0
@@ -933,7 +933,7 @@ class SoftwareInlineFastRenderer:
         [out, accum_hdr, accum_cov, rq],
       )
       if self._is_cpu:
-        n_refl = min(int(rq.count.numpy()[0]), int(rq.capacity))
+        n_refl = min(int(host_copy(rq.count)[0]), rq.capacity)
         if n_refl > 0:
 
           def _bounce_band(a: int, b: int, n_items: int = n_refl) -> None:

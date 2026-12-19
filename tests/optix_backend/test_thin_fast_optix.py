@@ -1028,9 +1028,9 @@ def test_capture_skips_redundant_store_words_and_restores_on_conflict(monkeypatc
   real_caps = thin_optix.device_caps
 
   class _FakeCaps:
-    def __init__(self, base):
+    def __init__(self, base: object) -> None:
       self._base = base
-      self.kind = base.kind
+      self.kind: str = str(getattr(base, "kind", ""))
 
     def capturing(self) -> bool:
       return capturing_flag[0]
@@ -1049,7 +1049,7 @@ def test_capture_skips_redundant_store_words_and_restores_on_conflict(monkeypatc
       optix_scene = accel.OptixScene(gpu, 2, ctx.layout, device=CPU, mesh_used=ctx.tables.mesh_used)
       optix_scene.write(frame, visibility=False)
       optix_scene.build(optix_fake.STREAM)
-      captured_cuts: list[tuple[object, str, int]] = []
+      captured_cuts: list[tuple[thin_optix.OptixThinPipeline | thin_optix.OptixThinFastPipeline | thin_optix.OptixThinFastRichPipeline, str, int]] = []
       tracer = thin_optix.OptixThinTracer(optix_scene, CPU, cut_fn=lambda p, tok, cnt: captured_cuts.append((p, tok, cnt)))
       wf = WavefrontRenderer(CPU, tracer, scene=optix_scene)
       seed = wp.zeros(1, dtype=wp.int32, device=CPU)
@@ -1074,6 +1074,7 @@ def test_capture_skips_redundant_store_words_and_restores_on_conflict(monkeypatc
       assert store_calls[0] == 1
       assert len(table.launches) - before_launches == 2
       # 5. If `buf` is dirtied (e.g. eager frame), next replay restores once then stays cached!
+      assert isinstance(pipe, (thin_optix.OptixThinFastPipeline, thin_optix.OptixThinFastRichPipeline))
       pipe._stored[(tok, 1)] = None
       pipe.trace(optix_fake.STREAM, tok, cnt)
       assert store_calls[0] == 2
@@ -1373,8 +1374,8 @@ def test_glass_tinted_shadows_bound_toggle_and_sky_sh_parity():
     try:
       ctx = r.context()
       env = frame_structs.environment(ctx, r.debug.frame(None))
-      env.bits = int(env.bits) | int(k_toggles.SETTING_GI | k_toggles.SETTING_ENV_LIT)
-      env.params.rt.flags = int(env.params.rt.flags) | int(k_toggles.GI | k_toggles.ENV_LIT)
+      env.bits = env.bits | (k_toggles.SETTING_GI | k_toggles.SETTING_ENV_LIT)
+      env.params.rt.flags = env.params.rt.flags | (k_toggles.GI | k_toggles.ENV_LIT)
       probes_np = np.array(
         [
           [0.4, 0.3, 0.2, 0.0],

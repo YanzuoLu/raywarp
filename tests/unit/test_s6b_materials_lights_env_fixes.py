@@ -448,9 +448,11 @@ def test_light_bvh_back_hemisphere_support_and_area_aabb_extent() -> None:
     r.render()
     bvh_built = r._baked.light_bvh  # noqa: SLF001
     assert bvh_built is not None
+    from raywarp._base.records import record_field
+
     nodes_np = bvh_built.nodes.numpy()
-    bmin = np.asarray(nodes_np[0]["bounds_min"], dtype=np.float32)
-    bmax = np.asarray(nodes_np[0]["bounds_max"], dtype=np.float32)
+    bmin = np.asarray(record_field(nodes_np, "bounds_min")[0], dtype=np.float32)
+    bmax = np.asarray(record_field(nodes_np, "bounds_max")[0], dtype=np.float32)
     half_ext = 0.5 * (bmax - bmin)
     assert float(half_ext.min()) >= math.hypot(2.0, 2.0) - 1e-3
 
@@ -675,7 +677,9 @@ def test_misc_guards() -> None:
   sb = rw.SceneBuilder()
   liquid_lib.add_liquid_mesh(sb, mesh, material=rw.Material(transmission_weight=1.0), medium_priority=3, name="fluid")
   ext_meta = sb.meta.get("surface_ext")
-  assert isinstance(ext_meta, dict) and ext_meta["fluid_liquid_mat"]["medium_priority"] == 3
+  assert isinstance(ext_meta, dict)
+  fluid_ext = ext_meta.get("fluid_liquid_mat")
+  assert isinstance(fluid_ext, dict) and fluid_ext["medium_priority"] == 3
 
 
 def test_sources_backlit_ranking_and_bvh_ris_unbiased_single_bright_light() -> None:
@@ -770,14 +774,23 @@ def test_evaluators_wrapped_backlit_flip_and_lifted_shadow_no_overshoot() -> Non
     geo.rec_dist[li] = dist
     return wp.vec3(1.0)
 
+  from collections.abc import Callable
+  from typing import TYPE_CHECKING, cast
+
+  if TYPE_CHECKING:
+    from raywarp.core.kernels.lighting import BsdfEval
+
   ev = evaluators.make_punctual(
     has_spot=False,
-    bsdf_eval=_stub_bsdf,
-    light_visibility=_record_vis,
+    bsdf_eval=cast("BsdfEval", _stub_bsdf),
+    light_visibility=cast("evaluators.LightVisibility[punctual.Visibility]", _record_vis),
     wrapped=True,
     bound=0,
   )
-  vis_fn = ev.visibility
+  vis_fn = cast(
+    "Callable[[_RecGeo, punctual.Lights, int, punctual.Light, int, wp.vec3, wp.vec3, wp.vec3, int, int], wp.vec3]",
+    ev.visibility,
+  )
 
   # Light 0: front-side point light at z=1.0, shaded from z=0.0 with Hanika lift +0.25 ->
   # dist must be 0.75 (NOT 1.0).

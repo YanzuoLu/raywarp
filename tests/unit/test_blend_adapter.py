@@ -38,14 +38,14 @@ def _write_synthetic_export(export_dir: Path, *, world_format: str = "pfm", big_
   n = 26 if big_mesh else 3  # 26x26 -> 1250 tris; 3x3 -> 8 tris
   gx, gy = np.meshgrid(np.linspace(-2.0, 2.0, n, dtype=np.float32), np.linspace(-2.0, 2.0, n, dtype=np.float32))
   pts = np.stack([gx.ravel(), gy.ravel(), np.zeros_like(gx.ravel())], axis=1).astype(np.float32)
-  idx = np.arange(n * n, dtype=np.int32).reshape(n, n)
+  idx = np.arange(n * n).astype(np.int32).reshape(n, n)
   t0 = np.stack([idx[:-1, :-1], idx[:-1, 1:], idx[1:, 1:]], axis=2).reshape(-1, 3)
   t1 = np.stack([idx[:-1, :-1], idx[1:, 1:], idx[1:, :-1]], axis=2).reshape(-1, 3)
   tris = np.concatenate([t0, t1], axis=0)
   normals = np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float32), (len(pts), 1))
   uvs = np.stack([(gx.ravel() + 2.0) * 0.25, (gy.ravel() + 2.0) * 0.25], axis=1).astype(np.float32)
   colors = np.full((len(pts), 4), [1.0, 0.9, 0.8, 1.0], dtype=np.float32)
-  tri_part = (np.arange(len(tris), dtype=np.int32) >= len(tris) // 2).astype(np.int32)
+  tri_part = (np.arange(len(tris)).astype(np.int32) >= len(tris) // 2).astype(np.int32)
   np.savez(
     mesh_dir / "mesh_00000.npz",
     points=pts,
@@ -166,7 +166,7 @@ def test_find_blender_missing_gives_clear_error(tmp_path: Path, monkeypatch: pyt
 
 
 def test_pfm_roundtrip_and_validation(tmp_path: Path) -> None:
-  img = np.arange(4 * 6 * 3, dtype=np.float32).reshape(4, 6, 3) * 0.25 + 0.1
+  img = np.arange(4 * 6 * 3).astype(np.float32).reshape(4, 6, 3) * 0.25 + 0.1
   pfm = tmp_path / "env.pfm"
   blend.write_pfm(pfm, img)
   loaded = blend.read_pfm(pfm)
@@ -266,7 +266,7 @@ def test_exporter_script_node_folding_and_world_bake_with_mock_bpy(tmp_path: Pat
       self.is_linked = link is not None
 
   class _Node:
-    def __init__(self, ntype: str, inputs: dict[str, _Socket] | None = None, **extra: object) -> None:
+    def __init__(self, ntype: str, inputs: dict[str | int, _Socket] | None = None, **extra: object) -> None:
       self.type = ntype
       self.inputs = inputs or {}
       for k, v in extra.items():

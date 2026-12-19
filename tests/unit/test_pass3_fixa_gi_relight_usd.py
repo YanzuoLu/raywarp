@@ -377,7 +377,7 @@ def test_blend_irradiance_firefly_clamp_preserves_furnace_and_suppresses_spike()
   irr_spike = pv.struct.irradiance.numpy()[0, :, :3].astype(np.float32)
   assert float(irr_spike.max()) < 2.5, f"Firefly spike was not clamped: max={float(irr_spike.max())}"
   # Hue preserved: R > G > B where the candle contributed.
-  bright_t = int(np.argmax(irr_spike[:, 0]))
+  bright_t = int(np.asarray(np.argmax(irr_spike[:, 0])).item())
   assert irr_spike[bright_t, 0] > irr_spike[bright_t, 1] > irr_spike[bright_t, 2]
   _ = vol
 
@@ -391,6 +391,7 @@ def test_directional_ao_uses_wall_clamped_lookup_point_with_ao_tex() -> None:
   walls_np = np.zeros((4, 4, 4, 4), dtype=np.uint8)
   walls_np[1, 1, 1, 0] = 0  # 0 wall distance along +x from cell (1, 1, 1) -> wall right at boundary
   walls_np[1, 1, 1, 3] = 255
+  assert ct.walls is not None
   ct.walls.assign(walls_np)
   ct.set_walls()
   # AO volume: cell (1, 1, 1) is open (255), cell (2, 1, 1) behind wall is pitch-dark (0).

@@ -137,7 +137,7 @@ def test_rayw_morton_preordered_and_warm_upload_skips_reorder_and_duplicate_svd(
   b = rw.SceneBuilder()
   mat = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5)))
   mesh = b.add_mesh(pts, shuffled_tris, normals=nrm, uvs=uv)
-  b.add_instance("mesh", mesh=mesh, material=mat, xform=np.c_[np.diag([2.0, 2.0, 2.0]).astype(np.float32), [1.0, 0.0, 0.0]])
+  b.add_instance("mesh", mesh=mesh, material=mat, xform=np.c_[np.diag(np.array([2.0, 2.0, 2.0], np.float32)), [1.0, 0.0, 0.0]])
   rayw_path = tmp_path / "morton.rayw"
   built = b.build(rayw_path)
 
@@ -190,7 +190,7 @@ def test_srgb_16bit_lut_exact_parity() -> None:
   got_f32 = mips.linear_to_srgb_u8(grid.astype(np.float32))
   assert int(np.max(np.abs(got_f32.astype(np.int32) - ref.astype(np.int32)))) == 0
   # Exact round-trip of every 8-bit sRGB code through SRGB_TO_LINEAR -> linear_to_srgb_u8.
-  codes = np.arange(256, dtype=np.uint8)
+  codes = np.arange(256).astype(np.uint8)
   np.testing.assert_array_equal(mips.linear_to_srgb_u8(mips.SRGB_TO_LINEAR), codes)
   # `textures.formats.encode_srgb8` matches `mips.linear_to_srgb_u8` identically.
   rgb = np.stack([mips.SRGB_TO_LINEAR, mips.SRGB_TO_LINEAR, mips.SRGB_TO_LINEAR, np.linspace(0, 1, 256, dtype=np.float32)], -1)
@@ -233,12 +233,12 @@ def test_mip_texture_srgb8_creates_single_cuda_tex_object(monkeypatch: pytest.Mo
   calls: list[tuple[str, int]] = []
 
   class _FakeDriver:
-    def cuMipmappedArrayCreate(self, out_ptr: object, _desc: object, nlevel: int) -> int:
+    def cuMipmappedArrayCreate(self, out_ptr: ctypes.c_void_p | int, _desc: object, nlevel: int) -> int:
       ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value = 0x1111
       calls.append(("cuMipmappedArrayCreate", nlevel))
       return 0
 
-    def cuMipmappedArrayGetLevel(self, out_ptr: object, _arr: object, level: int) -> int:
+    def cuMipmappedArrayGetLevel(self, out_ptr: ctypes.c_void_p | int, _arr: object, level: int) -> int:
       ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value = 0x2000 + level
       return 0
 
@@ -246,18 +246,20 @@ def test_mip_texture_srgb8_creates_single_cuda_tex_object(monkeypatch: pytest.Mo
       calls.append(("cuMemcpy2DAsync_v2", 1))
       return 0
 
-    def cuTexObjectCreate(self, out_ptr: object, _res: object, tex_ptr: object, _view: object) -> int:
+    def cuTexObjectCreate(self, out_ptr: ctypes.c_void_p | int, _res: object, tex_ptr: ctypes.c_void_p | int, _view: object) -> int:
       tex_desc = ctypes.cast(tex_ptr, ctypes.POINTER(tex_uploader._TextureDesc)).contents
       calls.append(("cuTexObjectCreate", int(tex_desc.flags)))
       ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_uint64)).contents.value = 0x9999
       return 0
 
-    def cuTexObjectDestroy(self, handle: object) -> int:
-      calls.append(("cuTexObjectDestroy", int(getattr(handle, "value", handle))))
+    def cuTexObjectDestroy(self, handle: ctypes.c_uint64 | int) -> int:
+      val = handle.value if isinstance(handle, ctypes.c_uint64) else handle
+      calls.append(("cuTexObjectDestroy", val))
       return 0
 
-    def cuMipmappedArrayDestroy(self, handle: object) -> int:
-      calls.append(("cuMipmappedArrayDestroy", int(getattr(handle, "value", handle))))
+    def cuMipmappedArrayDestroy(self, handle: ctypes.c_void_p | int) -> int:
+      val = handle.value if isinstance(handle, ctypes.c_void_p) else handle
+      calls.append(("cuMipmappedArrayDestroy", val or 0))
       return 0
 
   class _NullGuard:
@@ -483,7 +485,7 @@ def test_viewer_camera_bounds_vectorized_matches_scalar() -> None:
   mat = b.add_material(rw.Material())
   mesh = b.add_mesh(QUAD * 2.0, QUAD_TRIS)
   b.add_instance("plane", material=mat, size=(10.0, 10.0, 0.0))  # excluded
-  b.add_instance("mesh", mesh=mesh, material=mat, xform=np.c_[np.diag([1.5, 0.5, 2.0]), [3.0, -2.0, 1.0]])
+  b.add_instance("mesh", mesh=mesh, material=mat, xform=np.c_[np.diag(np.array([1.5, 0.5, 2.0])), [3.0, -2.0, 1.0]])
   b.add_instance("box", material=mat, size=(0.5, 1.0, 2.0), xform=np.c_[np.eye(3), [-4.0, 1.0, 0.5]])
   b.add_instance("sphere", material=mat, size=(0.75, 0.0, 0.0), xform=np.c_[np.eye(3), [0.0, 5.0, -1.0]])
   b.add_instance("cylinder", material=mat, size=(0.3, 1.2, 0.0), xform=np.c_[np.eye(3), [2.0, 2.0, 3.0]])

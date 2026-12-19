@@ -31,7 +31,7 @@ def _make_spread_out_mesh(n_clusters: int = 8, grid_n: int = 81) -> tuple[np.nda
   all_parts: list[np.ndarray] = []
 
   v_offset = 0
-  idx = np.arange(grid_n * grid_n, dtype=np.int32).reshape(grid_n, grid_n)
+  idx = np.arange(grid_n * grid_n).astype(np.int32).reshape(grid_n, grid_n)
   base_t0 = np.stack([idx[:-1, :-1], idx[:-1, 1:], idx[1:, 1:]], axis=2).reshape(-1, 3)
   base_t1 = np.stack([idx[:-1, :-1], idx[1:, 1:], idx[1:, :-1]], axis=2).reshape(-1, 3)
   base_tris = np.concatenate([base_t0, base_t1], axis=0)
@@ -153,7 +153,7 @@ def test_cache_optimization_improves_acmr_on_scrambled_mesh() -> None:
   n = 40
   gx, gy = np.meshgrid(np.linspace(0.0, 10.0, n, dtype=np.float32), np.linspace(0.0, 10.0, n, dtype=np.float32))
   pts = np.stack([gx.ravel(), gy.ravel(), np.zeros_like(gx.ravel())], axis=1).astype(np.float32)
-  idx = np.arange(n * n, dtype=np.int32).reshape(n, n)
+  idx = np.arange(n * n).astype(np.int32).reshape(n, n)
   t0 = np.stack([idx[:-1, :-1], idx[:-1, 1:], idx[1:, 1:]], axis=2).reshape(-1, 3)
   t1 = np.stack([idx[:-1, :-1], idx[1:, 1:], idx[1:, :-1]], axis=2).reshape(-1, 3)
   tris = np.concatenate([t0, t1], axis=0)

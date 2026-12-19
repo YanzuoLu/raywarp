@@ -8,6 +8,7 @@ selected this backend.
 
 from __future__ import annotations
 
+import types
 import warnings
 from typing import TYPE_CHECKING, ClassVar, final
 
@@ -103,7 +104,7 @@ class OptixBackend:
       default += [instances.write_primitive_bounds(shared=shared) for shared in (False, True)]
     if f.world_optics:
       default.append(warmup.kernel(accel.write_world_flags))  # the per-world instance flags
-    mods = [instances, mesh_inputs]
+    mods: list[types.ModuleType] = [instances, mesh_inputs]
     if int(ShapeType.FLEX) in shape_set:
       mods.append(dynamic)
     if f.alpha_cutout:

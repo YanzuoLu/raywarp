@@ -44,7 +44,7 @@ def _make_synthetic_scene_builder() -> rw.SceneBuilder:
   gz = np.sin(gx * 2.0) * np.cos(gy * 2.0) * 0.25
   pts = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1).astype(np.float32)
   uvs = np.stack([(gx.ravel() + 2.0) * 0.25, (gy.ravel() + 2.0) * 0.25], axis=1).astype(np.float32)
-  idx = np.arange(n * n, dtype=np.int32).reshape(n, n)
+  idx = np.arange(n * n).astype(np.int32).reshape(n, n)
   t0 = np.stack([idx[:-1, :-1], idx[:-1, 1:], idx[1:, 1:]], axis=2).reshape(-1, 3)
   t1 = np.stack([idx[:-1, :-1], idx[1:, 1:], idx[1:, :-1]], axis=2).reshape(-1, 3)
   tris = np.concatenate([t0, t1], axis=0)
@@ -58,7 +58,7 @@ def _make_synthetic_scene_builder() -> rw.SceneBuilder:
 
 def test_default_uncompressed_stays_zero_copy_mmap(tmp_path: Path) -> None:
   path = tmp_path / "plain.rayw"
-  arr = np.arange(8192, dtype=np.float32)
+  arr = np.arange(8192).astype(np.float32)
   rayw.save(path, {"a": arr}, lambda: {"tag": "plain"})
   hdr = rayw.read_header(path)
   assert "compressed" not in hdr
@@ -68,7 +68,7 @@ def test_default_uncompressed_stays_zero_copy_mmap(tmp_path: Path) -> None:
 
 
 def test_compressed_multi_block_parallel_roundtrip(tmp_path: Path) -> None:
-  big = np.repeat(np.arange(1024, dtype=np.float32), 256)  # 1 MiB compressible
+  big = np.repeat(np.arange(1024).astype(np.float32), 256)  # 1 MiB compressible
   small = np.array([1, 2, 3, 4], dtype=np.int32)  # < MIN_COMPRESS_BYTES -> stays uncompressed mmap
   empty = np.empty((0, 3), dtype=np.float32)
   raw_path = tmp_path / "raw.rayw"
@@ -86,15 +86,17 @@ def test_compressed_multi_block_parallel_roundtrip(tmp_path: Path) -> None:
 
   assert cmp_path.stat().st_size < raw_path.stat().st_size * 0.25
   hdr = rayw.read_header(cmp_path)
-  assert "compressed" in hdr and isinstance(hdr["compressed"], dict)
-  assert "big" in hdr["compressed"]
-  assert "small" not in hdr["compressed"]
-  assert len(hdr["compressed"]["big"]["blocks"]) == 16
+  compressed = hdr.get("compressed")
+  assert isinstance(compressed, dict)
+  assert "big" in compressed
+  assert "small" not in compressed
+  big_entry = compressed["big"]
+  assert isinstance(big_entry, dict) and isinstance(big_entry["blocks"], list) and len(big_entry["blocks"]) == 16
 
   loaded, loaded_hdr = rayw.load(cmp_path, threads=4)
   assert loaded_hdr["k"] == "v"
   assert isinstance(loaded["small"], np.memmap)
-  assert not loaded["big"].flags.writeable
+  assert not loaded["big"].flags["WRITEABLE"]
   np.testing.assert_array_equal(loaded["big"], big)
   np.testing.assert_array_equal(loaded["small"], small)
   assert loaded["empty"].shape == (0, 3)
@@ -121,8 +123,13 @@ def test_mixed_compressible_and_incompressible_blocks_in_one_array(tmp_path: Pat
   path = tmp_path / "mixed.rayw"
   rayw.save(path, {"mixed": mixed}, dict, compress="zlib", block_size=16_384, threads=2)
   hdr = rayw.read_header(path)
-  blocks = hdr["compressed"]["mixed"]["blocks"]
-  flags = [b[3] for b in blocks]
+  compressed = hdr.get("compressed")
+  assert isinstance(compressed, dict)
+  mixed_entry = compressed["mixed"]
+  assert isinstance(mixed_entry, dict)
+  blocks = mixed_entry["blocks"]
+  assert isinstance(blocks, list)
+  flags = [b[3] for b in blocks if isinstance(b, list)]
   assert flags == [1, 0, 1]
   loaded, _ = rayw.load(path, threads=2)
   np.testing.assert_array_equal(loaded["mixed"], mixed)
@@ -157,7 +164,7 @@ def test_load_fresh_works_with_compressed_rayw(tmp_path: Path) -> None:
   meta: dict[str, Json] = {}
   rayw.record(meta, key, [str(src)])
   path = tmp_path / "cached.rayw"
-  data = np.tile(np.arange(256, dtype=np.float32), 64)
+  data = np.tile(np.arange(256).astype(np.float32), 64)
   rayw.save(path, {"a": data}, lambda: {"meta": meta}, compress=True, block_size=16_384)
   found = rayw.load_fresh(path, key)
   assert found is not None
@@ -198,11 +205,14 @@ def test_lz4_codec_path_and_missing_install_hint(tmp_path: Path, monkeypatch: py
   monkeypatch.setitem(sys.modules, "lz4", fake_pkg)
   monkeypatch.setitem(sys.modules, "lz4.block", fake_block)
 
-  arr = np.repeat(np.arange(1024, dtype=np.int32), 64)
+  arr = np.repeat(np.arange(1024).astype(np.int32), 64)
   lz4_path = tmp_path / "lz4.rayw"
   rayw.save(lz4_path, {"arr": arr}, dict, compress="lz4", block_size=65_536, threads=2)
   hdr = rayw.read_header(lz4_path)
-  assert hdr["compressed"]["arr"]["codec"] == rayw.CODEC_LZ4
+  lz4_cmp = hdr.get("compressed")
+  assert isinstance(lz4_cmp, dict)
+  arr_entry = lz4_cmp["arr"]
+  assert isinstance(arr_entry, dict) and arr_entry["codec"] == rayw.CODEC_LZ4
   loaded, _ = rayw.load(lz4_path, threads=2)
   np.testing.assert_array_equal(loaded["arr"], arr)
   assert any(kind == "compress" for kind, _ in calls)

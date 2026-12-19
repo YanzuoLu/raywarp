@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import warp as wp
-from conftest import NO_GI
+from conftest import NO_GI, required
 
 import raywarp as rw
 from raywarp.core.kernels import layer
@@ -70,17 +70,17 @@ def test_live_grading_update_with_manual_hdr_and_locked_auto_exposure() -> None:
   )
   with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=cfg_manual) as r:
     r.camera_pose.assign(_cam_pose())
-    rgb0 = r.render().rgb.numpy()[0, 0, 8, 8, :3].astype(np.int32)
+    rgb0 = required(r.render().rgb).numpy()[0, 0, 8, 8, :3].astype(np.int32)
     assert int(rgb0[0]) - int(rgb0[2]) > 40, f"expected red card, got {rgb0}"
 
     # Turn grading on & desaturate; must build `_imaging` and apply grading!
     r.update_settings(**{"grading.enabled": True, "grading.saturation": 0.0})
-    rgb1 = r.render().rgb.numpy()[0, 0, 8, 8, :3].astype(np.int32)
+    rgb1 = required(r.render().rgb).numpy()[0, 0, 8, 8, :3].astype(np.int32)
     assert abs(int(rgb1[0]) - int(rgb1[2])) <= 2, f"expected grayscale after saturation=0, got {rgb1}"
 
     # Live in-place scalar edit while grading stays on (0.0 -> 1.0) must also take effect.
     r.update_settings(**{"grading.saturation": 1.0})
-    rgb2 = r.render().rgb.numpy()[0, 0, 8, 8, :3].astype(np.int32)
+    rgb2 = required(r.render().rgb).numpy()[0, 0, 8, 8, :3].astype(np.int32)
     assert int(rgb2[0]) - int(rgb2[2]) > 40, f"expected red restored at saturation=1, got {rgb2}"
 
   # Case B: Locked auto-exposure (locks on frame 0 with skip_display=2), then live grading update.
@@ -93,15 +93,15 @@ def test_live_grading_update_with_manual_hdr_and_locked_auto_exposure() -> None:
   )
   with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=cfg_auto) as r:
     r.camera_pose.assign(_cam_pose())
-    rgb0 = r.render().rgb.numpy()[0, 0, 8, 8, :3].astype(np.int32)
+    rgb0 = required(r.render().rgb).numpy()[0, 0, 8, 8, :3].astype(np.int32)
     assert r._exposure_locked is True  # noqa: SLF001
     assert r._params.skip_display == 2  # noqa: SLF001
     assert int(rgb0[0]) - int(rgb0[2]) > 40
 
     r.update_settings(**{"grading.enabled": True, "grading.saturation": 0.0})
-    assert r._exposure_locked is False  # noqa: SLF001
+    assert not r._exposure_locked  # noqa: SLF001
     assert r._params.skip_display == 1  # noqa: SLF001
-    rgb1 = r.render().rgb.numpy()[0, 0, 8, 8, :3].astype(np.int32)
+    rgb1 = required(r.render().rgb).numpy()[0, 0, 8, 8, :3].astype(np.int32)
     assert abs(int(rgb1[0]) - int(rgb1[2])) <= 2, f"locked auto-exposure dropped grading edit: {rgb1}"
 
 
@@ -125,7 +125,7 @@ def test_rgb_alpha_deferred_uses_skip_display_1_and_preserves_coverage() -> None
     r.camera_pose.assign(_cam_pose())
     assert r._unlocked_skip_display() == 1  # noqa: SLF001
     assert r._params.skip_display == 1  # noqa: SLF001
-    rgba = r.render().rgb.numpy()[0, 0]
+    rgba = required(r.render().rgb).numpy()[0, 0]
     assert int(rgba[8, 8, 3]) == 255
     assert int(rgba[0, 0, 3]) == 0
 
@@ -156,7 +156,7 @@ def test_bound_light_cast_shadow_is_conservative_and_cached(monkeypatch: pytest.
   cast_arr = wp.array([[False]], dtype=bool, device="cpu")
   orig_slots = gpu.binding.slots
 
-  def _bound_slots(sim: object) -> dict[str, object]:
+  def _bound_slots(sim: None) -> dict[str, object]:
     d = dict(orig_slots(sim))
     d["light.cast_shadow"] = cast_arr
     return d
@@ -266,9 +266,12 @@ def test_wavefront_sss_mask_reuse_weight_tracking_and_refl_mult() -> None:
     environment=rw.settings.Environment(enabled=False),
     performance=rw.settings.Performance(traversal="software"),
   )
+  from raywarp.core.trace.software_backend import SoftwareBackend
+
   with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=cfg) as r:
     r.camera_pose.assign(_cam_pose())
     r.render()
+    assert isinstance(r._backend, SoftwareBackend)
     wf = r._backend._wavefront  # noqa: SLF001
     assert wf is not None and wf.sss_mask is not None
     ptr0 = wf.sss_mask.ptr
@@ -317,6 +320,7 @@ def test_wavefront_sss_mask_reuse_weight_tracking_and_refl_mult() -> None:
   with rw.Renderer(gpu2, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=cfg2) as r2:
     r2.camera_pose.assign(_cam_pose())
     r2.render()
+    assert isinstance(r2._backend, SoftwareBackend)
     wf2 = r2._backend._wavefront  # noqa: SLF001
     assert wf2 is not None
     # 16x16 = 256 samples, clearcoat (2) * max_layers (4) = 8x -> capacity >= 256 * 8 = 2048.
@@ -357,7 +361,7 @@ def test_reflection_directional_light_not_attenuated_when_shadows_disabled() -> 
     gpu, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(16, 16), settings=rw.RenderSettings(gi=NO_GI, **base)
   ) as r_nogi:
     r_nogi.camera_pose.assign(pose)
-    hdr_nogi = r_nogi.render().hdr.numpy()[0, 0]
+    hdr_nogi = required(r_nogi.render().hdr).numpy()[0, 0]
 
   with rw.Renderer(
     gpu,
@@ -367,7 +371,7 @@ def test_reflection_directional_light_not_attenuated_when_shadows_disabled() -> 
     settings=rw.RenderSettings(gi=rw.settings.GI(enabled=True, spacing=0.6, rays=16), **base),
   ) as r_gi:
     r_gi.camera_pose.assign(pose)
-    hdr_gi = r_gi.render().hdr.numpy()[0, 0]
+    hdr_gi = required(r_gi.render().hdr).numpy()[0, 0]
 
   # With shadows disabled, GI can only ADD bounce light; it must never DARKEN reflected direct sun!
   assert float(hdr_gi.mean()) >= float(hdr_nogi.mean()) * 0.98
@@ -583,9 +587,9 @@ def test_blend_alpha_zero_holes_pass_through_aovs_while_solid_glass_keeps_aovs()
   with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(32, 32), settings=cfg) as r:
     r.camera_pose.assign(_cam_pose((0.0, 0.0, 2.0)))
     out = r.render()
-    seg = out.seg.numpy()[0, 0]
-    depth = out.depth.numpy()[0, 0]
-    normal = out.normal.numpy()[0, 0]
+    seg = required(out.seg).numpy()[0, 0]
+    depth = required(out.depth).numpy()[0, 0]
+    normal = required(out.normal).numpy()[0, 0]
 
   # Left side (col 10, fence hole): must see backdrop (instance 0, depth ~2.95), NOT fence (1).
   assert int(seg[16, 10]) == 0, f"expected backdrop instance 0 through fence hole, got {seg[16, 10]}"
@@ -609,8 +613,8 @@ def test_blend_alpha_zero_holes_pass_through_aovs_while_solid_glass_keeps_aovs()
   with rw.Renderer(gpu2, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=cfg) as r2:
     r2.camera_pose.assign(_cam_pose((0.0, 0.0, 2.0)))
     out2 = r2.render()
-    assert int(out2.seg.numpy()[0, 0, 8, 8]) == 1
-    assert float(out2.depth.numpy()[0, 0, 8, 8]) == pytest.approx(1.9, abs=0.05)
+    assert int(required(out2.seg).numpy()[0, 0, 8, 8]) == 1
+    assert float(required(out2.depth).numpy()[0, 0, 8, 8]) == pytest.approx(1.9, abs=0.05)
 
 
 # ---------------------------------------------------------------------------

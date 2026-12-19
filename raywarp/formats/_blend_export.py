@@ -6,8 +6,8 @@ import os
 import pathlib
 import sys
 
-import bpy
-import mathutils
+import bpy  # pyrefly: ignore[missing-import]
+import mathutils  # pyrefly: ignore[missing-import]
 import numpy as np
 
 
@@ -702,11 +702,11 @@ def _export_mesh_npz(mesh, npz_path):
   tri_part = np.empty(n_tris, dtype=np.int32)
   mesh.loop_triangles.foreach_get("material_index", tri_part)
 
-  payload = {"points": pts, "tris": tris, "tri_part": tri_part}
+  payload: dict[str, np.ndarray] = {"points": pts, "tris": tris, "tri_part": tri_part}
   split_n = np.empty(n_tris * 9, dtype=np.float32)
   mesh.loop_triangles.foreach_get("split_normals", split_n)
   payload["normals"] = split_n.reshape(n_tris * 3, 3)
-  payload["normal_idx"] = np.arange(n_tris * 3, dtype=np.int32).reshape(n_tris, 3)
+  payload["normal_idx"] = np.arange(n_tris * 3).astype(np.int32).reshape(n_tris, 3)
 
   uv_layers = list(mesh.uv_layers)
   if uv_layers:
@@ -735,7 +735,7 @@ def _export_mesh_npz(mesh, npz_path):
       payload["color_idx"] = tris
 
   npz_path.parent.mkdir(parents=True, exist_ok=True)
-  np.savez(npz_path, **payload)
+  np.savez(npz_path, allow_pickle=False, **payload)
   return True
 
 

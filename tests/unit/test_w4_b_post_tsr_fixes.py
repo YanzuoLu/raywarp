@@ -3,11 +3,14 @@ and Tier-S Post Kernel Fusions (`K065`, `K047`, `K046`, `K045`, `K004`)."""
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 import warp as wp
 
 import raywarp as rw
+from raywarp._base.records import record_field
 from raywarp.core.post import decals as decals_lib
 from raywarp.core.post.display import bloom as bloom_lib
 from raywarp.core.post.display import deferred
@@ -16,6 +19,7 @@ from raywarp.core.post.display import sss as sss_lib
 from raywarp.core.post.exposure import auto as exposure_lib
 from raywarp.core.post.exposure import source as exposure_source
 from raywarp.scene.model.lights import EnvironmentLight, Light
+from raywarp.scene.model.types import MaterialId
 from raywarp.scene.model.xform import quat_from_matrix
 
 NO_GI = rw.settings.GI(enabled=False)
@@ -25,29 +29,29 @@ def _look_at(eye: tuple[float, float, float], target: tuple[float, float, float]
   e = np.asarray(eye, np.float64)
   t = np.asarray(target, np.float64)
   fwd = t - e
-  fwd /= np.linalg.norm(fwd)
+  fwd = fwd / math.sqrt(float(np.sum(fwd * fwd)))
   right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
-  right /= np.linalg.norm(right)
+  right = right / math.sqrt(float(np.sum(right * right)))
   up = np.cross(right, fwd)
   q = quat_from_matrix(np.column_stack([right, up, -fwd]))
   return np.array([e[0], e[1], e[2], q[0], q[1], q[2], q[3]], dtype=np.float32)
 
 
-def _add_box(b: rw.SceneBuilder, lo: tuple[float, float, float], hi: tuple[float, float, float], mat: int) -> None:
+def _add_box(b: rw.SceneBuilder, lo: tuple[float, float, float], hi: tuple[float, float, float], mat: MaterialId) -> None:
   lo_a, hi_a = np.asarray(lo, np.float64), np.asarray(hi, np.float64)
-  xf = np.eye(3, 4, dtype=np.float32)
+  xf = np.c_[np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32)]
   xf[:, 3] = (lo_a + hi_a) * 0.5
   b.add_instance("box", size=tuple(((hi_a - lo_a) * 0.5).tolist()), xform=xf, material=mat)
 
 
 def _make_room_scene(n_lights: int = 1) -> rw.GpuScene:
   b = rw.SceneBuilder()
-  floor = int(b.add_material(rw.Material(base_color=(0.65, 0.62, 0.58), specular_roughness=0.8)))
-  wall = int(b.add_material(rw.Material(base_color=(0.75, 0.72, 0.68), specular_roughness=0.85)))
-  accent = int(b.add_material(rw.Material(base_color=(0.85, 0.25, 0.20), specular_roughness=0.4)))
+  floor = b.add_material(rw.Material(base_color=(0.65, 0.62, 0.58), specular_roughness=0.8))
+  wall = b.add_material(rw.Material(base_color=(0.75, 0.72, 0.68), specular_roughness=0.85))
+  accent = b.add_material(rw.Material(base_color=(0.85, 0.25, 0.20), specular_roughness=0.4))
   _add_box(b, (-3.0, -3.0, -0.1), (3.0, 3.0, 0.0), floor)
   _add_box(b, (-3.0, 1.2, 0.0), (3.0, 1.4, 2.5), wall)
-  xf = np.eye(3, 4, dtype=np.float32)
+  xf = np.c_[np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32)]
   xf[:, 3] = (0.0, 0.15, 0.35)
   b.add_instance("box", size=(0.35, 0.35, 0.35), xform=xf, material=accent, path="dyn")
   if n_lights >= 1:
@@ -56,7 +60,8 @@ def _make_room_scene(n_lights: int = 1) -> rw.GpuScene:
   return rw.upload(b.build(), device="cpu")
 
 
-def _rgba_u8(out_rgb: wp.array, nworld: int, ncam: int, h: int, w: int) -> np.ndarray:
+def _rgba_u8(out_rgb: wp.array | None, nworld: int, ncam: int, h: int, w: int) -> np.ndarray:
+  assert out_rgb is not None
   raw = out_rgb.numpy()
   if raw.dtype == np.uint32:
     return raw.view(np.uint8).reshape(nworld, ncam, h, w, 4)[..., :3].astype(np.float32)
@@ -176,17 +181,15 @@ def test_p0_3_taa_glass_and_glossy_converge_without_stipple() -> None:
   """Static glass and glossy metal spheres converge cleanly under 1-spp Halton TAA without
   high-frequency stipple or frame-to-frame flicker."""
   b = rw.SceneBuilder()
-  floor = int(b.add_material(rw.Material(base_color=(0.6, 0.6, 0.6), specular_roughness=0.7)))
-  glass = int(
-    b.add_material(
-      rw.Material(base_color=(0.95, 0.98, 1.0), transmission_weight=1.0, specular_ior=1.5, specular_roughness=0.05)
-    )
+  floor = b.add_material(rw.Material(base_color=(0.6, 0.6, 0.6), specular_roughness=0.7))
+  glass = b.add_material(
+    rw.Material(base_color=(0.95, 0.98, 1.0), transmission_weight=1.0, specular_ior=1.5, specular_roughness=0.05)
   )
-  metal = int(b.add_material(rw.Material(base_color=(0.9, 0.8, 0.5), base_metalness=1.0, specular_roughness=0.08)))
+  metal = b.add_material(rw.Material(base_color=(0.9, 0.8, 0.5), base_metalness=1.0, specular_roughness=0.08))
   _add_box(b, (-3.0, -3.0, -0.1), (3.0, 3.0, 0.0), floor)
-  xf1 = np.eye(3, 4, dtype=np.float32)
+  xf1 = np.c_[np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32)]
   xf1[:, 3] = (-0.55, 0.0, 0.45)
-  xf2 = np.eye(3, 4, dtype=np.float32)
+  xf2 = np.c_[np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32)]
   xf2[:, 3] = (0.55, 0.0, 0.45)
   b.add_instance("sphere", size=(0.45, 0.45, 0.45), xform=xf1, material=glass)
   b.add_instance("sphere", size=(0.45, 0.45, 0.45), xform=xf2, material=metal)
@@ -272,8 +275,8 @@ def test_p0_4_locked_auto_exposure_with_motion_survives_gpu_camera_cut() -> None
   """Locked auto-exposure + `outputs.motion` (no TAA) must NOT flip `_exposure_locked=True` and
   stay black/blown-out after a 180-deg GPU camera cut."""
   b = rw.SceneBuilder()
-  bright = int(b.add_material(rw.Material(base_color=(0.9, 0.9, 0.9), emission_luminance=200.0)))
-  dim = int(b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5), emission_luminance=2.0)))
+  bright = b.add_material(rw.Material(base_color=(0.9, 0.9, 0.9), emission_luminance=200.0))
+  dim = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5), emission_luminance=2.0))
   _add_box(b, (-3.0, 2.0, -2.0), (3.0, 2.2, 2.0), bright)
   _add_box(b, (-3.0, -2.2, -2.0), (3.0, -2.0, 2.0), dim)
   scene = rw.upload(b.build(), device="cpu")
@@ -293,6 +296,7 @@ def test_p0_4_locked_auto_exposure_with_motion_survives_gpu_camera_cut() -> None
     for _ in range(3):
       r.render()
     wp.synchronize()
+    assert r._imaging is not None and r._imaging.auto is not None  # noqa: SLF001
     ev_bright = float(r._imaging.auto.ev.numpy()[0, 0])  # noqa: SLF001
     # 180-degree cut to dim wall WITHOUT calling reset_history():
     r.camera_pose.assign(p_dim)
@@ -371,6 +375,7 @@ def test_p0_6_empty_reset_worlds_noop_and_int64_supported() -> None:
     r.reset_worlds(np.array([False, False, False], dtype=np.bool_))
     assert r._version == v0  # noqa: SLF001
     # wp.int64 indices must reset the targeted world cleanly without TypeError.
+    assert r._taa is not None  # noqa: SLF001
     w2_before = r._taa.hist_len.numpy()[2].copy()  # noqa: SLF001
     r.reset_worlds(wp.array([0], dtype=wp.int64, device="cpu"))
     wp.synchronize()
@@ -391,8 +396,8 @@ def test_p1_2_auto_exposure_per_world_params_gen_and_key_remeter() -> None:
   hdr = wp.full((nworld, w * h), wp.vec3(2.0, 2.0, 2.0), dtype=wp.vec3, device=dev)
   lens_arr = wp.zeros(1, dtype=dof_lib.Lens, device=dev)
   l_np = lens_arr.numpy()
-  l_np[0]["wants"] = 1  # WANT_RGB
-  l_np[0]["exposure"] = 1.0
+  record_field(l_np, "wants")[0] = 1  # WANT_RGB
+  record_field(l_np, "exposure")[0] = 1.0
   lens_arr.assign(l_np)
   exp = wp.ones(nworld, dtype=float, device=dev)
   no_skip = wp.zeros(nworld, dtype=bool, device=dev)
@@ -446,6 +451,7 @@ def test_p1_3_translation_teleport_triggers_camera_cut() -> None:
     for _ in range(4):
       r.render()
     wp.synchronize()
+    assert r._history is not None  # noqa: SLF001
     assert int(r._history.struct.count.numpy()[0, 0]) >= 3  # noqa: SLF001
     # Pure translation teleport (identical orientation quaternion, +100 m jump).
     p_jump = p0.copy()
@@ -471,6 +477,7 @@ def test_p1_4_runtime_toggle_environment_resets_temporal_history() -> None:
     for _ in range(3):
       r.render()
     wp.synchronize()
+    assert r._taa is not None  # noqa: SLF001
     assert int(r._taa.hist_len.numpy().max()) > 1  # noqa: SLF001
     r.update_settings(**{"environment.enabled": False})
     wp.synchronize()

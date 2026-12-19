@@ -130,6 +130,10 @@ class OptixScene:
       bake's): the next `build` rebuilds them.
   """
 
+  worlds: InstanceGroup
+  shared: InstanceGroup
+  hfields: dynamic.HeightFieldGases
+
   def __init__(
     self,
     scene: GpuScene,
@@ -159,7 +163,7 @@ class OptixScene:
     self.nworld, self.layout = nworld, layout
     self.rebuild_every, self.frames = 0, 0
     self.stale = False
-    self._shared_tables = _SHARED_TABLES if alpha_varies else _SHARED_GEOM_TABLES
+    self._shared_tables: tuple[tuple[str, str], ...] = _SHARED_TABLES if alpha_varies else _SHARED_GEOM_TABLES
     self._static_tables = {slot: scene.tables.get(slot) for slot, _ in self._shared_tables}
     self._shared_written_key: tuple[int, ...] | None = None
     self._shared_needs_build = True
@@ -812,10 +816,8 @@ class OptixScene:
   def close(self) -> None:
     """Drops GAS, IAS, and device-buffer references held by this `OptixScene`. Idempotent."""
     self._static_tables.clear()
-    self.worlds = None  # type: ignore[assignment]
-    self.shared = None  # type: ignore[assignment]
+    self.__dict__.update(worlds=None, shared=None, hfields=None)
     self.deformables = None
-    self.hfields = None  # type: ignore[assignment]
     self.cut_gases = None
     self.optics = None
     self.tables = None  # type: ignore[assignment]

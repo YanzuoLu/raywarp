@@ -28,9 +28,9 @@ def _look_at(eye: tuple[float, float, float], target: tuple[float, float, float]
   e = np.array(eye, dtype=np.float32)
   t = np.array(target, dtype=np.float32)
   f = t - e
-  f /= np.linalg.norm(f)
+  f = f / math.sqrt(float(np.sum(f * f)))
   right = np.cross(f, np.array([0.0, 0.0, 1.0], dtype=np.float32))
-  right /= np.linalg.norm(right)
+  right = right / math.sqrt(float(np.sum(right * right)))
   up = np.cross(right, f)
   rot = np.column_stack([right, up, -f])
   tr = float(np.trace(rot))
@@ -113,7 +113,7 @@ def test_defect2_ltc_table_no_grazing_backward_energy_leak() -> None:
     m00, m02, m11, m20 = (float(minv[63, ix, k]) for k in range(4))
     m_mat = np.array([[m00, 0.0, m02], [0.0, m11, 0.0], [m20, 0.0, 1.0]], dtype=np.float64)
     o = m_mat @ l_back
-    ol = float(np.linalg.norm(o))
+    ol = math.sqrt(float(np.sum(o * o)))
     d_back = max(o[2] / ol, 0.0) / math.pi * abs(float(np.linalg.det(m_mat))) / (ol**3)
     assert d_back < 0.08, f"grazing backward LTC leak at iy=63, ix={ix}: D_back={d_back:.4f}"
 
@@ -157,7 +157,9 @@ def test_defect4_fast_simple_alpha_stays_in_fast_tier() -> None:
   )
   b.add_instance("box", size=(2.0, 2.0, 0.1), xform=np.c_[np.eye(3), [0.0, 0.0, -0.1]], material=opaque)
   b.add_instance("box", size=(0.02, 0.02, 0.02), xform=np.c_[np.eye(3), [0.0, 0.0, 0.1]], material=debug_cube)
-  b.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=2.0, xform=np.eye(3, 4, dtype=np.float32)))
+  b.add_light(
+    rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=2.0, xform=np.c_[np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32)])
+  )
   scene = b.build()
 
   with wp.ScopedDevice("cpu"):

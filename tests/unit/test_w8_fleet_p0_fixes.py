@@ -41,10 +41,10 @@ def _look_xform(eye: tuple[float, float, float], target: tuple[float, float, flo
   e = np.asarray(eye, dtype=np.float64)
   t = np.asarray(target, dtype=np.float64)
   fwd = t - e
-  fwd /= np.linalg.norm(fwd)
+  fwd = fwd / float(np.sqrt(np.sum(fwd * fwd)))
   up_ref = np.array([0.0, 0.0, 1.0]) if abs(fwd[2]) < 0.98 else np.array([0.0, 1.0, 0.0])
   right = np.cross(fwd, up_ref)
-  right /= np.linalg.norm(right)
+  right = right / float(np.sqrt(np.sum(right * right)))
   up = np.cross(right, fwd)
   xf = np.zeros((3, 4), dtype=np.float32)
   xf[:3, 0] = right

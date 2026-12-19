@@ -183,7 +183,7 @@ def test_white_furnace_rough_metals_openpbr_multiscatter_conservation():
   # 1. Exact piecewise-linear hemispherical average check at alpha = 1.0.
   ms_lut = ibl.dfg_multiscatter_table()
   mu_hi = np.linspace(1.0e-7, 1.0, 50000)
-  exact_eavg_r1 = float(np.trapezoid(2.0 * mu_hi * (1.0 - mu_hi * np.log1p(1.0 / mu_hi)), mu_hi))
+  exact_eavg_r1 = float(np.asarray(np.trapezoid(2.0 * mu_hi * (1.0 - mu_hi * np.log1p(1.0 / mu_hi)), mu_hi)).item())
   assert float(ms_lut[-1, 0, 2]) == pytest.approx(exact_eavg_r1, abs=1e-4)
 
   # 2. Direct-light & IBL white-furnace conservation on rough white metals (r = 0.3..1.0) < 0.5%.

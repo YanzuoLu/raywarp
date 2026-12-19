@@ -145,17 +145,19 @@ def axis_rotation(axis: str) -> np.ndarray[[3, 3], np.dtype[np.float64]]:
 
 MORTON_MIN_TRIS: Final = 256
 _MORTON_THREADS: Final = 16
-_MAX_POOL_ROWS: Final = int(np.iinfo(np.int32).max)
+_MAX_POOL_ROWS: Final = np.iinfo(np.int32).max
 
 
 def _build_morton_lut() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
   """Precomputed 10-bit -> 30-bit Morton bit-spread lookup tables for X, Y, Z axes."""
-  v = np.arange(1024, dtype=np.uint32)
-  x = (v | (v << np.uint32(16))) & np.uint32(0x030000FF)
-  x = (x | (x << np.uint32(8))) & np.uint32(0x0300F00F)
-  x = (x | (x << np.uint32(4))) & np.uint32(0x030C30C3)
-  z = ((x | (x << np.uint32(2))) & np.uint32(0x09249249)).astype(np.uint32)
-  return (z << np.uint32(2)).astype(np.uint32), (z << np.uint32(1)).astype(np.uint32), z
+  lut_z: list[int] = []
+  for v in range(1024):
+    x = (v | (v << 16)) & 0x030000FF
+    x = (x | (x << 8)) & 0x0300F00F
+    x = (x | (x << 4)) & 0x030C30C3
+    lut_z.append((x | (x << 2)) & 0x09249249)
+  z = np.array(lut_z, dtype=np.uint32)
+  return np.array([v << 2 for v in lut_z], dtype=np.uint32), np.array([v << 1 for v in lut_z], dtype=np.uint32), z
 
 
 _MORTON_LUT_X, _MORTON_LUT_Y, _MORTON_LUT_Z = _build_morton_lut()
@@ -184,10 +186,10 @@ def _first_use_order(indices: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarra
   flat = indices.reshape(-1)
   idx_dtype = np.int32 if flat.size < _MAX_POOL_ROWS else np.int64
   first_idx = np.full(n, flat.size, dtype=idx_dtype)
-  first_idx[flat[::-1]] = np.arange(flat.size - 1, -1, -1, dtype=idx_dtype)
+  first_idx[flat[::-1]] = np.arange(flat.size).astype(idx_dtype)[::-1]
   order = np.argsort(first_idx, kind="quicksort")
   inv = np.empty(n, dtype=np.int32)
-  inv[order] = np.arange(n, dtype=np.int32)
+  inv[order] = np.arange(n).astype(np.int32)
   return order, inv
 
 
@@ -200,8 +202,8 @@ def _morton_tri_order(pts: np.ndarray, tri: np.ndarray) -> np.ndarray | None:
   span = c.max(axis=0) - lo
   if float(span.max()) <= 1.0e-12:
     return None
-  scale = np.float32(1023.0) / np.maximum(span, np.float32(1.0e-12))
-  q = np.clip((c - lo) * scale, np.float32(0.0), np.float32(1023.0)).astype(np.uint32)
+  scale = 1023.0 / np.maximum(span, 1.0e-12)
+  q = np.clip((c - lo) * scale, 0.0, 1023.0).astype(np.uint32)
   code = _MORTON_LUT_X[q[:, 0]] | _MORTON_LUT_Y[q[:, 1]] | _MORTON_LUT_Z[q[:, 2]]
   return np.argsort(code, kind="quicksort")
 

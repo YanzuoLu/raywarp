@@ -19,7 +19,7 @@ import logging
 import re
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Final, cast
+from typing import Final, cast
 
 import mujoco_warp as mjw
 import numpy as np
@@ -52,9 +52,6 @@ from raywarp.core.trace.optix.omm import bake as omm_bake
 from raywarp.core.trace.optix.omm import kernels as omm_kernels
 from raywarp.core.trace.optix.omm import micromaps as omm
 from raywarp.scene.model.types import AlphaMode, InstanceId, Slot, TextureRef
-
-if TYPE_CHECKING:
-  import feature_scenes as fs  # development repository only (`internal_module`)
 
 _XML = """
   <mujoco>
@@ -328,6 +325,7 @@ def test_gas_buffers_are_words_above_the_int32_byte_limit(monkeypatch):
   ctx.given = []
   with no_default_device():
     a = gas.Accel(ctx, api.BuildInput(), 0, device=CPU)  # pyrefly: ignore[bad-argument-type]
+  assert a.temp is not None and a.output is not None
   assert a.temp.dtype is wp.uint64 and a.output.dtype is wp.uint64
   assert a.temp.capacity == 16 and a.output.capacity == 1008
   a.build(optix_fake.STREAM.cuda_stream)
@@ -1085,7 +1083,7 @@ _GPU = pytest.mark.skipif(not _gpu_optix(), reason="needs CUDA and driver OptiX"
 _CUT = {"glass": "/World/Leaf*", "cutouts": "/World/Leaf*"}
 
 
-def _renderer(name: str, recipe_name: str, *, per_world: rw.PerWorld | None, **settings: object) -> fs.Rig:
+def _renderer(name: str, recipe_name: str, *, per_world: rw.PerWorld | None, **settings: object):
   """A 2-world 128^2 OptiX Renderer of feature scene `name` at recipe `recipe_name` (with the
   scene's settings and `settings` over it)."""
   fs = internal_module("feature_scenes")
@@ -1105,7 +1103,7 @@ def _renderer(name: str, recipe_name: str, *, per_world: rw.PerWorld | None, **s
   return rig
 
 
-def _sequence(rig: fs.Rig, name: str) -> list[tuple[np.ndarray, np.ndarray]]:
+def _sequence(rig, name: str) -> list[tuple[np.ndarray, np.ndarray]]:
   """(rgb, hdr) of four steps: the views; the camera moved along the scene's path; the cut-out
   instances moved in world 1 only; back to the views (the instances reset)."""
   fs = internal_module("feature_scenes")
@@ -1777,7 +1775,7 @@ def test_instances_casting_no_shadow_take_the_shadow_free_mask_bit() -> None:
   with wp.ScopedDevice("cpu"):
     gpu = rw.upload(b.build())
   types = np.asarray(gpu.instance_type.numpy(), np.int32)
-  members = {"worlds": accel._members([0, 1, 2], types), "shared": ([], [], [])}  # noqa: SLF001
+  members = {"worlds": accel._members([InstanceId(0), InstanceId(1), InstanceId(2)], types), "shared": ([], [], [])}  # noqa: SLF001
   mask = accel._shadow_masks(gpu, np.full(3, rt_trace.WORLD_BITS, np.uint32), members)  # noqa: SLF001
   assert mask.tolist() == [rt_trace.NO_SHADOW_BITS, rt_trace.WORLD_BITS, rt_trace.WORLD_BITS]
   assert any("no_cast_shadow" in k for k in gpu.report.approximated)

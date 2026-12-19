@@ -324,4 +324,6 @@ def test_cli_record_codec_and_quality_settings_preset(tmp_path: Path, monkeypatc
     == 0
   )
   assert captured["codec"] == "hevc"
-  assert captured["settings"].aa.mode == "taa"
+  settings = captured["settings"]
+  assert isinstance(settings, rw.RenderSettings)
+  assert settings.aa.mode == "taa"

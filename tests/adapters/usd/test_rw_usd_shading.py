@@ -611,10 +611,10 @@ def test_float_udim_set_is_one_half_float_atlas_in_its_color_space(tmp_path):
   assert rw.scene.PixelType(int(images.pixel[tex_image])) == rw.scene.PixelType.F16
   start = int(images.offset[tex_image])
   atlas = images.data[start : start + 8 * 8 * 4 * 2].view(np.float16).reshape(8, 8, 4)
-  np.testing.assert_array_equal(atlas[7, 0, :3], np.float16(values[1001]))  # u 0, v 0: bottom left
-  np.testing.assert_array_equal(atlas[0, 4, :3], np.float16(values[1012]))  # u 1, v 1: top right
-  np.testing.assert_array_equal(atlas[0, 0], np.float16((0.0, 0.0, 0.0, 1.0)))  # 1011: the fallback
-  np.testing.assert_array_equal(atlas[7, 7], np.float16((0.0, 0.0, 0.0, 1.0)))  # 1002: other.* is not a tile
+  np.testing.assert_array_equal(atlas[7, 0, :3], np.asarray(values[1001], np.float16))  # u 0, v 0: bottom left
+  np.testing.assert_array_equal(atlas[0, 4, :3], np.asarray(values[1012], np.float16))  # u 1, v 1: top right
+  np.testing.assert_array_equal(atlas[0, 0], np.asarray((0.0, 0.0, 0.0, 1.0), np.float16))  # 1011: the fallback
+  np.testing.assert_array_equal(atlas[7, 7], np.asarray((0.0, 0.0, 0.0, 1.0), np.float16))  # 1002: other.* is not a tile
 
 
 def test_udim_atlas_fits_the_texture_size_cap(tmp_path):

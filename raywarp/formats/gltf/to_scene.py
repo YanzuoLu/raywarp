@@ -179,10 +179,11 @@ def _specular_to_metallic(
   return metallic, (float(base[0]), float(base[1]), float(base[2]))
 
 
+_SRGB_U8_GRID = np.arange(256).astype(np.float32) / 255.0
 _SRGB_TO_LIN_U8_LUT: Final = np.where(
-  (np.arange(256, dtype=np.float32) / 255.0) <= 0.04045,
-  (np.arange(256, dtype=np.float32) / 255.0) / 12.92,
-  (((np.arange(256, dtype=np.float32) / 255.0) + 0.055) / 1.055) ** 2.4,
+  _SRGB_U8_GRID <= 0.04045,
+  _SRGB_U8_GRID / 12.92,
+  ((_SRGB_U8_GRID + 0.055) / 1.055) ** 2.4,
 ).astype(np.float32)
 
 
@@ -191,21 +192,21 @@ def _specular_to_metallic_arrays[H: IntVar, W: IntVar](
   specular: np.ndarray[[H, W, 3], np.dtype[np.float32]],
 ) -> tuple[np.ndarray[[H, W], np.dtype[np.float32]], np.ndarray[[H, W, 3], np.dtype[np.float32]]]:
   """Per-texel Khronos KHR_materials_pbrSpecularGlossiness -> (metallic, base_color)."""
-  d = np.clip(diffuse, np.float32(0.0), np.float32(1.0))
-  sp = np.clip(specular, np.float32(0.0), np.float32(1.0))
-  f0 = np.float32(_DIELECTRIC_F0)
-  inv_one_minus_f0 = np.float32(1.0 / (1.0 - _DIELECTRIC_F0))
-  bd = np.sqrt(np.float32(0.299) * d[..., 0] ** 2 + np.float32(0.587) * d[..., 1] ** 2 + np.float32(0.114) * d[..., 2] ** 2)
-  bs = np.sqrt(np.float32(0.299) * sp[..., 0] ** 2 + np.float32(0.587) * sp[..., 1] ** 2 + np.float32(0.114) * sp[..., 2] ** 2)
-  one_minus = np.float32(1.0) - sp.max(axis=-1)
-  b = bd * one_minus * inv_one_minus_f0 + bs - np.float32(2.0) * f0
+  d = np.clip(diffuse, 0.0, 1.0)
+  sp = np.clip(specular, 0.0, 1.0)
+  f0 = _DIELECTRIC_F0
+  inv_one_minus_f0 = 1.0 / (1.0 - _DIELECTRIC_F0)
+  bd = np.sqrt(0.299 * d[..., 0] ** 2 + 0.587 * d[..., 1] ** 2 + 0.114 * d[..., 2] ** 2)
+  bs = np.sqrt(0.299 * sp[..., 0] ** 2 + 0.587 * sp[..., 1] ** 2 + 0.114 * sp[..., 2] ** 2)
+  one_minus = 1.0 - sp.max(axis=-1)
+  b = bd * one_minus * inv_one_minus_f0 + bs - 2.0 * f0
   c = f0 - bs
-  root = (-b + np.sqrt(np.maximum(b * b - np.float32(4.0) * f0 * c, np.float32(0.0)))) / (np.float32(2.0) * f0)
-  metallic = np.where(bs >= f0, np.clip(root, np.float32(0.0), np.float32(1.0)), np.float32(0.0))
-  from_diffuse = d * (one_minus * inv_one_minus_f0 / np.maximum(np.float32(1.0) - metallic, np.float32(1e-6)))[..., None]
-  from_specular = (sp - f0 * (np.float32(1.0) - metallic)[..., None]) / np.maximum(metallic, np.float32(1e-6))[..., None]
+  root = (-b + np.sqrt(np.maximum(b * b - 4.0 * f0 * c, 0.0))) / (2.0 * f0)
+  metallic = np.where(bs >= f0, np.clip(root, 0.0, 1.0), 0.0).astype(np.float32)
+  from_diffuse = d * (one_minus * inv_one_minus_f0 / np.maximum(1.0 - metallic, 1e-6))[..., None]
+  from_specular = (sp - f0 * (1.0 - metallic)[..., None]) / np.maximum(metallic, 1e-6)[..., None]
   t = (metallic * metallic)[..., None]
-  base = np.clip(from_diffuse * (np.float32(1.0) - t) + from_specular * t, np.float32(0.0), np.float32(1.0))
+  base = np.clip(from_diffuse * (1.0 - t) + from_specular * t, 0.0, 1.0).astype(np.float32)
   return metallic, base
 
 
@@ -220,13 +221,13 @@ def _linear_to_srgb_u8[H: IntVar, W: IntVar, C: IntVar](
   arr: np.ndarray[[H, W, C], np.dtype[np.float32]],
 ) -> np.ndarray[[H, W, C], np.dtype[np.uint8]]:
   """Encodes linear [0, 1] float32 texels to uint8 sRGB."""
-  x = np.clip(arr, np.float32(0.0), np.float32(1.0))
+  x = np.clip(arr, 0.0, 1.0)
   enc = np.where(
-    x <= np.float32(0.0031308),
-    x * np.float32(12.92),
-    np.float32(1.055) * (x ** np.float32(1.0 / 2.4)) - np.float32(0.055),
+    x <= 0.0031308,
+    x * 12.92,
+    1.055 * (x ** (1.0 / 2.4)) - 0.055,
   )
-  return np.clip(enc * np.float32(255.0) + np.float32(0.5), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
+  return np.clip(enc * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
 
 
 @final
@@ -355,9 +356,7 @@ class _SceneReader:
       s_lin = np.broadcast_to(np.asarray(spec[:3], np.float32), (h, w, 3)).copy()
     metallic, base = _specular_to_metallic_arrays(d_lin, s_lin)
     base_rgba = np.ascontiguousarray(np.concatenate([_linear_to_srgb_u8(base), alpha], axis=2), np.uint8)
-    metal_u8 = np.ascontiguousarray(
-      np.clip(metallic * np.float32(255.0) + np.float32(0.5), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
-    )
+    metal_u8 = np.ascontiguousarray(np.clip(metallic * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8))
     return m_idx, base_rgba, metal_u8
 
   def _prefetch_images_and_spec_gloss(self) -> None:
@@ -676,9 +675,7 @@ class _SceneReader:
         s_lin = np.broadcast_to(np.asarray(spec[:3], np.float32), (h, w, 3)).copy()
       metallic, base = _specular_to_metallic_arrays(d_lin, s_lin)
       base_rgba = np.ascontiguousarray(np.concatenate([_linear_to_srgb_u8(base), alpha], axis=2), np.uint8)
-      metal_u8 = np.ascontiguousarray(
-        np.clip(metallic * np.float32(255.0) + np.float32(0.5), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
-      )
+      metal_u8 = np.ascontiguousarray(np.clip(metallic * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8))
     uv_set, uv_xform = self._uv_props(ref_info, where=f"{name}.specGloss")
     wrap = self._sampler_wrap(ref_index)
     base_tex = self.builder.add_texture(base_rgba, colorspace=ColorSpace.SRGB_REC709, wrap=wrap, max_size=self.max_texture_size)
@@ -949,10 +946,8 @@ class _SceneReader:
         rgba = None
       if rgba is not None:
         # glTF stores perceptual sheenRoughness in alpha; square to Charlie roughness alpha.
-        a_f = rgba[..., 3].astype(np.float32) * np.float32(1.0 / 255.0)
-        sq_u8 = np.ascontiguousarray(
-          np.clip((a_f * a_f) * np.float32(255.0) + np.float32(0.5), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
-        )
+        a_f = rgba[..., 3].astype(np.float32) * (1.0 / 255.0)
+        sq_u8 = np.ascontiguousarray(np.clip((a_f * a_f) * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8))
         ws, wt = self._sampler_wrap(sr_idx)
         tex_id = self.builder.add_texture(
           sq_u8, colorspace=ColorSpace.LIN_REC709, wrap=(ws, wt), max_size=self.max_texture_size
@@ -1119,7 +1114,7 @@ class _SceneReader:
       colored = attrs.get("colors") is not None
       mesh_id = self.builder.add_mesh(pos, tris, **attrs)
       mat_id = self.material(prim.material, vertex_color=colored)
-      double_sided = bool(self.doc.materials[prim.material].doubleSided) if prim.material is not None else False
+      double_sided = self.doc.materials[prim.material].doubleSided if prim.material is not None else False
       entries.append(_PrimEntry(mesh=mesh_id, material=mat_id, double_sided=double_sided))
     self._meshes[mesh_index] = entries
     return entries

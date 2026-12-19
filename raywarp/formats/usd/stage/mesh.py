@@ -323,7 +323,7 @@ def display(
   color = opacity = None
   dc = _primvar(api, DISPLAY_COLOR, time)
   if dc is not None and len(dc.values):
-    mean = dc.values[:, :3].mean(axis=0, dtype=np.float64)
+    mean = dc.values[:, :3].astype(np.float64).mean(axis=0)
     if not np.isfinite(mean).all():
       report.drop("Mesh.primvars:displayColor.non_finite", prim)
     else:
@@ -335,7 +335,7 @@ def display(
       report.approx("Mesh.primvars:displayColor.averaged(prototype fallback)", prim)
   do = _primvar(api, "displayOpacity", time)
   if do is not None and len(do.values):
-    value = float(do.values.mean(dtype=np.float64))
+    value = float(do.values.astype(np.float64).mean())
     if not math.isfinite(value):
       report.drop("Mesh.primvars:displayOpacity.non_finite", prim)
     elif not 0.0 <= value <= 1.0:

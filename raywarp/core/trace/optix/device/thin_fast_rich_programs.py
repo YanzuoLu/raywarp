@@ -27,7 +27,7 @@ import dataclasses
 import functools
 import hashlib
 from collections.abc import Callable
-from typing import Final, Literal, cast
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 import warp as wp
 
@@ -533,7 +533,14 @@ class RichMaterials:
 
 # Concrete OptiX geometry carrying `RichMaterials` once as `geo.cut` (zero duplicated tables,
 # slim: omits unread `enabled_instance_ids`, -56 B).
-RichOptixGeometry = optix_geometry_type(live_uv=True, carrier=RichMaterials, slim=True)
+if TYPE_CHECKING:
+
+  class _RichOptixGeometry(OptixFields, Protocol):
+    cut: RichMaterials  # pyrefly: ignore[bad-override-mutable-attribute]
+
+  RichOptixGeometry: type[_RichOptixGeometry]
+else:
+  RichOptixGeometry = optix_geometry_type(live_uv=True, carrier=RichMaterials, slim=True)
 
 
 def _rich_mats_from(mats: LayeredMaterials) -> RichMaterials:
@@ -551,11 +558,11 @@ def _rich_mats_from(mats: LayeredMaterials) -> RichMaterials:
   return rm
 
 
-def rich_geo_from(geo: WavefrontGeo, mats: LayeredMaterials) -> OptixFields:
+def rich_geo_from(geo: WavefrontGeo, mats: LayeredMaterials) -> RichOptixGeometry:
   """Packs `geo` (`WavefrontGeo`) and `mats` (`LayeredMaterials`) into one `RichOptixGeometry`."""
   rg = RichOptixGeometry()
   _common.copy_fields(rg, geo, _common.COMMON_GEO_FIELDS)
-  rg.cut = cast(material.MaterialTables, _rich_mats_from(mats))
+  rg.cut = _rich_mats_from(mats)
   return rg
 
 
@@ -4122,13 +4129,14 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
   # Raygen 1 / 1B: `__raygen__fast_refl` / `__raygen__fast_glass_opaque` (K030)
   # =========================================================================
   if is_refl or is_glass_opaque:
+    assert _rich_eval_surface is not None
     prim_name = RICH_GLASS_OPAQUE if is_glass_opaque else RICH_REFL
 
     @_rich_program(module, prim_name)
     def raygen_fast_refl(p: RichLaunchParams):  # noqa: C901, PLR0915 (straight-line primary + separate reflection pass)
       """1-SPP opaque rich raygen (also K030 Pass 1A for glass scenes: shades 90-98% opaque hits
       at 96-128 regs and compacts translucent/glass hits into `AUX_GLASS_QUEUE_PTR`)."""
-      local_tid = int(native.optix_launch_index())
+      local_tid = native.optix_launch_index()
       tid = int(p.offset + wp.int64(local_tid))
       if tid >= p.total_threads:
         return
@@ -4227,7 +4235,7 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
           gcnt = wp.array(ptr=gptrs[wp.static(GQ_COUNT)], dtype=int, shape=(1,))
           gslot = wp.atomic_add(gcnt, 0, 1)
           if gslot < gcap:
-            wp.array(ptr=gptrs[wp.static(GQ_SLOTS)], dtype=wp.int32, shape=(gcap,))[gslot] = wp.int32(local_tid)
+            wp.array(ptr=gptrs[wp.static(GQ_SLOTS)], dtype=wp.int32, shape=(gcap,))[gslot] = local_tid
           return
 
       point = origin + direction * hit.dist
@@ -4249,7 +4257,7 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
             gcnt = wp.array(ptr=gptrs[wp.static(GQ_COUNT)], dtype=int, shape=(1,))
             gslot = wp.atomic_add(gcnt, 0, 1)
             if gslot < gcap:
-              wp.array(ptr=gptrs[wp.static(GQ_SLOTS)], dtype=wp.int32, shape=(gcap,))[gslot] = wp.int32(local_tid)
+              wp.array(ptr=gptrs[wp.static(GQ_SLOTS)], dtype=wp.int32, shape=(gcap,))[gslot] = local_tid
             return
         if want_depth or want_seg or want_hit_aovs:
           _rich_write_geometry(p, worldid, adr, want_depth, want_seg, near_d, zfar, depth_z, hit, origin, direction)
@@ -4397,6 +4405,8 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
   # Raygen 2: `__raygen__fast_glass` (ONLY compiled in `raywarp_optix_thin_fast_glass`)
   # =========================================================================
   if is_glass:
+    assert _rich_eval_surface is not None
+    assert cover_fn is not None
 
     @_rich_program(module, RICH_GLASS)
     def raygen_fast_glass(p: RichLaunchParams):  # noqa: C901, PLR0915 (clean layer loop + separate reflection pass)
@@ -4409,10 +4419,10 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
         gptrs = wp.array(ptr=gq_ptr, dtype=wp.uint64, shape=(wp.static(GQ_PTRS_LEN),))
         gcap = int(gptrs[wp.static(GQ_CAPACITY)])
         n_g = wp.min(wp.array(ptr=gptrs[wp.static(GQ_COUNT)], dtype=int, shape=(1,))[0], gcap)
-        q_idx = int(native.optix_launch_index())
+        q_idx = native.optix_launch_index()
         if q_idx >= n_g:
           return
-        local_g = int(wp.array(ptr=gptrs[wp.static(GQ_SLOTS)], dtype=wp.int32, shape=(gcap,))[q_idx])
+        local_g = wp.array(ptr=gptrs[wp.static(GQ_SLOTS)], dtype=wp.int32, shape=(gcap,))[q_idx]
         tid = int(p.offset + wp.int64(local_g))
       else:
         tid = int(p.offset + wp.int64(native.optix_launch_index()))
@@ -4815,7 +4825,7 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
       ptrs = wp.array(ptr=refl_queue_ptr, dtype=wp.uint64, shape=(wp.static(RQ_PTRS_LEN),))
       cap = int(ptrs[wp.static(RQ_CAPACITY)])
       n_q = wp.min(wp.array(ptr=ptrs[wp.static(RQ_COUNT)], dtype=int, shape=(2,))[0], cap)
-      idx = int(native.optix_launch_index())
+      idx = native.optix_launch_index()
       if idx >= n_q:
         return
       coated = (p.trace_flags & wp.static(RICH_COATED)) != 0
@@ -4900,6 +4910,7 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
   # Raygen 3: `__raygen__fast_spp` (ONLY compiled in `raywarp_optix_thin_fast_spp`)
   # =========================================================================
   if is_spp:
+    assert _rich_eval_surface is not None
 
     @_rich_program(module, RICH_SPP)
     def raygen_fast_spp(p: RichLaunchParams):  # noqa: C901, PLR0915 (straight-line thread-per-sample multi-SPP)

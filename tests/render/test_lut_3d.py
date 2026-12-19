@@ -63,10 +63,10 @@ def test_cube_roundtrip_r_fastest_and_domain(tmp_path) -> None:
   for bi, bv in enumerate(t):
     for gi, gv in enumerate(t):
       for ri, rv in enumerate(t):
-        out_r = np.float32(0.15 + 0.55 * rv + 0.20 * gv)
-        out_g = np.float32(0.05 + 0.10 * rv + 0.65 * gv + 0.15 * bv)
-        out_b = np.float32(0.25 + 0.15 * rv + 0.50 * bv)
-        expected[bi, gi, ri] = (out_r, out_g, out_b)
+        out_r = float(0.15 + 0.55 * rv + 0.20 * gv)
+        out_g = float(0.05 + 0.10 * rv + 0.65 * gv + 0.15 * bv)
+        out_b = float(0.25 + 0.15 * rv + 0.50 * bv)
+        expected[bi, gi, ri] = np.array([out_r, out_g, out_b], dtype=np.float32)
         lines.append(f"{out_r:.6f} {out_g:.6f} {out_b:.6f}")
 
   p = tmp_path / "asym.cube"

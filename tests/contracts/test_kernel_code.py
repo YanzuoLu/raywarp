@@ -217,8 +217,10 @@ def test_scoped_program_digest_isolates_optix_programs_and_ignores_comments(monk
   orig_files = kernel_code._files
   before = {s: kernel_code.program_digest(s) for s in ("thin", "fast", "rich")}
 
+  from typing import Literal
+
   def _with_edit(target_suffix: str, append: bytes):
-    def _patched(scope="all"):
+    def _patched(scope: Literal["all", "fast", "rich", "thin"] = "all"):
       return [(n, d + append if n.endswith(target_suffix) else d) for n, d in orig_files(scope)]
 
     return _patched

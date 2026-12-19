@@ -246,11 +246,15 @@ def test_explain_dispatch_and_fallback_across_major_gates(cpu_scene: rw.GpuScene
     assert "ies_profiles" in d_ies.rich_reasons
     assert "ies_profiles" in explain_fallback(ctx_ies, backend="software")
 
-    # Coat normal: geometric `coat_normal` is inlined; dedicated `coat_normal_map` falls back.
+    # Coat normal: `coat_normal` and `coat_normal_map` are inlined on OptiX (fallback on software).
     ctx_coat = dataclasses.replace(base_ctx, effective=dataclasses.replace(base_ctx.effective, coat_normal=True))
     assert explain_fallback(ctx_coat, backend="optix") == ()
     ctx_coat_map = dataclasses.replace(base_ctx, effective=dataclasses.replace(base_ctx.effective, coat_normal_map=True))
-    assert "coat_normal_map" in explain_fallback(ctx_coat_map, backend="optix")
+    d_coat_map = explain_dispatch(ctx_coat_map, backend="optix")
+    assert d_coat_map.tier == "inline_rich"
+    assert "coat_normal_map" in d_coat_map.rich_reasons
+    assert explain_fallback(ctx_coat_map, backend="optix") == ()
+    assert "coat_normal_map" in explain_fallback(ctx_coat_map, backend="software")
 
     # SVGF gate.
     s_svgf = fast_s.replace(**{"post.denoiser": "svgf"})
@@ -265,7 +269,7 @@ def test_explain_dispatch_and_fallback_across_major_gates(cpu_scene: rw.GpuScene
       effective=dataclasses.replace(base_ctx.effective, fog=True, fuzz=True, coat_normal_map=True),
     )
     multi = explain_fallback(ctx_multi, backend="optix")
-    assert {"svgf", "fog", "fuzz", "coat_normal_map"} <= set(multi)
+    assert {"svgf", "fog", "fuzz"} <= set(multi)
 
 
 # --- 4. Controlled feature ablation + strict state restoration -----------------------------------

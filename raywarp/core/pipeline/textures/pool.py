@@ -753,7 +753,10 @@ def _uniform(host: HostTexture) -> HostTexture | None:
   level0 = cast("np.ndarray[[int, int, int], np.dtype[np.uint8 | np.float16]]", host.levels[0])
   texel = level0[:1, :1]
   bits = f"u{texel.itemsize}"  # bitwise: -0 and NaN texels compare as stored
-  if not all(np.array_equal(lv.view(bits), np.broadcast_to(texel.view(bits), lv.shape)) for lv in host.levels):
+  if not all(
+    isinstance(lv, np.ndarray) and np.array_equal(lv.view(bits), np.broadcast_to(texel.view(bits), lv.shape))
+    for lv in host.levels
+  ):
     return None
   one = np.ascontiguousarray(texel)
   texels = host.texels

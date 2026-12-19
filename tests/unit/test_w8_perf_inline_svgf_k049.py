@@ -71,10 +71,10 @@ def _look_at(eye: tuple[float, float, float], target: tuple[float, float, float]
   e = np.asarray(eye, dtype=np.float64)
   t = np.asarray(target, dtype=np.float64)
   fwd = t - e
-  fwd /= np.linalg.norm(fwd)
+  fwd = fwd / math.sqrt(float(np.sum(fwd * fwd)))
   up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
   right = np.cross(fwd, up)
-  right /= np.linalg.norm(right)
+  right = right / math.sqrt(float(np.sum(right * right)))
   cam_up = np.cross(right, fwd)
   # Camera local frame: +X right, +Y up, -Z forward.
   r = np.stack([right, cam_up, -fwd], axis=1)
@@ -93,7 +93,7 @@ def _look_at(eye: tuple[float, float, float], target: tuple[float, float, float]
     qz = (r[0, 2] + r[2, 0]) / s
   pose = np.zeros((1, 1, 7), dtype=np.float32)
   pose[0, 0, :3] = e.astype(np.float32)
-  pose[0, 0, 3:] = [qw, qx, qy, qz]
+  pose[0, 0, 3:] = np.array([qw, qx, qy, qz], dtype=np.float32)
   return pose
 
 

@@ -493,7 +493,7 @@ def test_blend_chunked_mesh_cached_across_many_instances(tmp_path: Path, monkeyp
   n = 26
   gx, gy = np.meshgrid(np.linspace(-2.0, 2.0, n, dtype=np.float32), np.linspace(-2.0, 2.0, n, dtype=np.float32))
   pts = np.stack([gx.ravel(), gy.ravel(), np.zeros_like(gx.ravel())], axis=1).astype(np.float32)
-  idx = np.arange(n * n, dtype=np.int32).reshape(n, n)
+  idx = np.arange(n * n).astype(np.int32).reshape(n, n)
   t0 = np.stack([idx[:-1, :-1], idx[:-1, 1:], idx[1:, 1:]], axis=2).reshape(-1, 3)
   t1 = np.stack([idx[:-1, :-1], idx[1:, 1:], idx[1:, :-1]], axis=2).reshape(-1, 3)
   tris = np.concatenate([t0, t1], axis=0)
@@ -536,7 +536,7 @@ def test_blend_chunked_mesh_cached_across_many_instances(tmp_path: Path, monkeyp
 def test_blend_square_and_disk_area_lights_apply_both_sx_and_sy(tmp_path: Path) -> None:
   export_dir = tmp_path / "area_scale"
   export_dir.mkdir(parents=True)
-  xform = np.diag([1.0, 4.0, 1.0, 1.0]).tolist()  # sx=1.0, sy=4.0
+  xform = np.diag(np.array([1.0, 4.0, 1.0, 1.0])).tolist()  # sx=1.0, sy=4.0
   manifest = {
     "format": "raywarp-blend-v1",
     "materials": [],

@@ -1930,7 +1930,7 @@ class OptixThinTracer:
     self.trim(need_alpha_tile=alpha_blend)
     pipe = self.fast_pipeline()
     sc = self.scene
-    ncam = int(cams.nrender)
+    ncam = cams.nrender
     uniform_tiled = ncam >= 1 and len(ctx.cameras.sizes) == ncam and len(set(ctx.cameras.sizes)) == 1
     flags = trace_flags
     if uniform_tiled:
@@ -2129,7 +2129,7 @@ class OptixThinTracer:
     module. Caches steady-state `RichLaunchParams` across unchanged eager frames."""
     pipe = self.rich_pipeline()
     sc = self.scene
-    ncam = int(cams.nrender)
+    ncam = cams.nrender
     uniform_tiled = ncam >= 1 and len(ctx.cameras.sizes) == ncam and len(set(ctx.cameras.sizes)) == 1
     need_motion = ctx.history is not None
     use_svgf = svgf and spp == 1 and ctx.history is not None
@@ -2272,7 +2272,7 @@ class OptixThinTracer:
     comp: ShadowCompactionState | None = None
     sh_compact_ptr = 0
     if use_compact and ctx.history is not None and frame is not None:
-      comp = self._ensure_shadow_compaction(ctx, frame, ncam, int(lit.nlight))
+      comp = self._ensure_shadow_compaction(ctx, frame, ncam, lit.nlight)
       tmp_c = ctx.history.struct
       comp.prepare(cams=cams, tmp=tmp_c, lit_lights=lit.lights, frame=frame, static_poses=ctx.static_poses)
       sh_compact_ptr = int(comp.ptrs.ptr or 0)
@@ -2487,7 +2487,7 @@ class OptixThinTracer:
     use_ies = bool(lit.bits & toggles.CLASS_IES) if ies is None else ies
     prog = RICH_GLASS_OPAQUE if use_glass_opaque_only else rich_raygen_name(spp=spp, glass=glass)
     arch = int(getattr(device_caps(self.device), "arch", 0))
-    textured = bool(ctx.effective.textures)
+    textured = ctx.effective.textures
     max_regs = rich_max_registers(
       program=prog,
       coated=coated,

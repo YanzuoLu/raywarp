@@ -95,7 +95,7 @@ def _outputs() -> tuple[SoftwareGeometry, wp.array[wp.vec3, [int]]]:
 @pytest.mark.parametrize("nlight", [1, 2, 3, 4])
 def test_small_loop_source_is_full_authored_table(nlight: int) -> None:
   """Every eligible uncapped, non-grid source starts at zero and retains authored indices."""
-  source = sources._uncapped(*sources.make_cell(nlight, culling=False), -1, culling=False)
+  source = sources._uncapped(*sources.make_cell(nlight, culling=False), culling=False)
   lit = _inputs(nlight)
   geo, _ = _outputs()
   result = wp.full(nlight + 2, -9, dtype=int, device="cpu")

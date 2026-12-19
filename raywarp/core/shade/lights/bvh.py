@@ -25,6 +25,7 @@ if TYPE_CHECKING:
   from shape_extensions import IntVar
 
   from raywarp._base.dims import AnyDeviceArray
+  from raywarp.core.shade.lights.punctual import Light as PackedLight
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -752,16 +753,18 @@ def _merge_subtrees(
     order_off = len(cur_order)
     merged_order = np.concatenate([cur_order, next_order])
     merged = np.empty(1 + n_l + n_r, dtype=node_dtype)
-    l_root = cur_nodes[0]
-    r_root = next_nodes[0]
-    record_field(merged, "bounds_min")[0] = np.minimum(l_root["bounds_min"], r_root["bounds_min"])
-    record_field(merged, "bounds_max")[0] = np.maximum(l_root["bounds_max"], r_root["bounds_max"])
-    fl_l = float(l_root["flux"])
-    fl_r = float(r_root["flux"])
-    record_field(merged, "flux")[0] = np.float32(fl_l + fl_r)
+    record_field(merged, "bounds_min")[0] = np.minimum(
+      record_field(cur_nodes, "bounds_min")[0], record_field(next_nodes, "bounds_min")[0]
+    )
+    record_field(merged, "bounds_max")[0] = np.maximum(
+      record_field(cur_nodes, "bounds_max")[0], record_field(next_nodes, "bounds_max")[0]
+    )
+    fl_l = float(record_field(cur_nodes, "flux")[0])
+    fl_r = float(record_field(next_nodes, "flux")[0])
+    record_field(merged, "flux")[0] = fl_l + fl_r
     ax_m = _merge_cones(
-      np.asarray(l_root["axis_cone"], dtype=np.float32).reshape(1, 3),
-      np.asarray(r_root["axis_cone"], dtype=np.float32).reshape(1, 3),
+      np.asarray(record_field(cur_nodes, "axis_cone")[0], dtype=np.float32).reshape(1, 3),
+      np.asarray(record_field(next_nodes, "axis_cone")[0], dtype=np.float32).reshape(1, 3),
       np.array([fl_l], dtype=np.float32),
       np.array([fl_r], dtype=np.float32),
     )
@@ -864,7 +867,7 @@ class LightBVH:
     self.nnode: int = len(nodes_host)
     self.nlight: int = n
     self.ndir: int = len(dir_ids)
-    self.rgb_exact: bool = bool(rgb_exact)
+    self.rgb_exact: bool = rgb_exact
     self.nodes: wp.array[LightBVHNode, [int]] = (
       wp.array(nodes_host, dtype=LightBVHNode, device=device)
       if self.nnode > 0
@@ -1026,7 +1029,7 @@ def _make_refit_leaves_kernel(packed_dtype: type) -> wp.Kernel:  # noqa: C901, P
   @wp.kernel
   @concrete(packed=wp.array2d[packed_dtype])
   def _refit_bvh_leaves(  # noqa: C901, PLR0915 (in-place multi-row LightBVH leaf refit)
-    packed: wp.array2d[wp.float32],
+    packed: wp.array2d[PackedLight],
     order: wp.array1d[wp.int32],
     refit_order: wp.array1d[wp.int32],
     floor_dark: int,

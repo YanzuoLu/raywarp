@@ -132,10 +132,12 @@ def test_locked_auto_exposure_metering_mode_change_remeters() -> None:
   with rw.Renderer(scene, nworld=1, cameras=["main"], resolution=(48, 36), settings=cfg) as r:
     r.render(d)
     assert r._exposure_locked  # noqa: SLF001
+    assert r._imaging is not None and r._imaging.auto is not None  # noqa: SLF001
     ev_avg = float(r._imaging.auto.ev.numpy()[0, 0])  # noqa: SLF001
     r.update_settings(**{"exposure.metering": "spot"})
     assert not r._exposure_locked  # noqa: SLF001
     r.render(d)
+    assert r._imaging is not None and r._imaging.auto is not None  # noqa: SLF001
     ev_spot = float(r._imaging.auto.ev.numpy()[0, 0])  # noqa: SLF001
     assert ev_spot > ev_avg + 0.5, f"locked spot metering did not re-meter: avg={ev_avg}, spot={ev_spot}"
 
@@ -161,6 +163,7 @@ def test_locked_auto_exposure_empty_frame0_does_not_permanently_lock() -> None:
     la[1, :] = False
     r.per_world["light.active"].assign(la)
     r.render(d)
+    assert r._imaging is not None and r._imaging.auto is not None  # noqa: SLF001
     valid = r._imaging.auto.valid.numpy()  # noqa: SLF001
     assert int(valid[0, 0]) == 1 and int(valid[1, 0]) == 2
     assert not r._exposure_locked  # noqa: SLF001
@@ -202,6 +205,7 @@ def test_hard_180_camera_cut_resets_temporal_and_exposure() -> None:
     r.camera_pose.assign(pose)
     r.render(d, seed=7)
     got = _u8(r.outputs.rgb)[0, 0].copy()
+    assert r.outputs.motion is not None
     mv = r.outputs.motion.numpy()[0, 0]
     assert float(np.abs(mv).max()) == 0.0
 
@@ -242,8 +246,10 @@ def test_partial_world_reset_gi_and_temporal_zero_lag() -> None:
     r.render(d, seed=3)
     got0 = _u8(r.outputs.rgb)[0, 0].copy()
     assert r.debug.gi_volume is not None and r.debug.gi_volume.relight is not None
-    assert int(r.debug.history_length.numpy()[0, 0]) == 1
-    assert int(r.debug.history_length.numpy()[1, 0]) == 4
+    hl = r.debug.history_length
+    assert hl is not None
+    assert int(hl.numpy()[0, 0]) == 1
+    assert int(hl.numpy()[1, 0]) == 4
 
   # Compare against a fresh cold render of the same post-reset state.
   _, _, d_gt, sc_gt = _build_mj(4, "cpu")
@@ -304,32 +310,34 @@ def test_reset_worlds_api_input_types_and_mujoco_hook() -> None:
   with rw.Renderer(scene, nworld=4, cameras=["main"], resolution=(16, 16), settings=cfg) as r:
     r.render(d)
     r.render(d)
-    assert r.debug.history_length.numpy().reshape(-1).tolist() == [2, 2, 2, 2]
+    hl = r.debug.history_length
+    assert hl is not None
+    assert hl.numpy().reshape(-1).tolist() == [2, 2, 2, 2]
 
     # Python list of world IDs
     r.reset_worlds([0, 2])
     r.render(d)
-    assert r.debug.history_length.numpy().reshape(-1).tolist() == [1, 3, 1, 3]
+    assert hl.numpy().reshape(-1).tolist() == [1, 3, 1, 3]
 
     # Warp int32 IDs (zero host sync on CUDA)
     r.reset_worlds(wp.array([1], dtype=wp.int32, device="cpu"))
     r.render(d)
-    assert r.debug.history_length.numpy().reshape(-1).tolist() == [2, 1, 2, 4]
+    assert hl.numpy().reshape(-1).tolist() == [2, 1, 2, 4]
 
     # Warp int64 IDs
     r.reset_worlds(wp.array([3], dtype=wp.int64, device="cpu"))
     r.render(d)
-    assert r.debug.history_length.numpy().reshape(-1).tolist() == [3, 2, 3, 1]
+    assert hl.numpy().reshape(-1).tolist() == [3, 2, 3, 1]
 
     # NumPy bool mask & int array
     r.reset_worlds(np.array([True, False, False, False], dtype=np.bool_))
     r.render(d)
-    assert r.debug.history_length.numpy().reshape(-1).tolist() == [1, 3, 4, 2]
+    assert hl.numpy().reshape(-1).tolist() == [1, 3, 4, 2]
 
     # None resets all
     r.reset_worlds(None)
     r.render(d)
-    assert r.debug.history_length.numpy().reshape(-1).tolist() == [1, 1, 1, 1]
+    assert hl.numpy().reshape(-1).tolist() == [1, 1, 1, 1]
 
     # Validation checks
     with pytest.raises(ValueError, match="reset_worlds"):
@@ -348,7 +356,9 @@ def test_reset_worlds_api_input_types_and_mujoco_hook() -> None:
   assert rc.renderer is not None
   mjr.reset_history(rc, [1])
   mjr.render(m, d2, rc)
-  assert rc.renderer.debug.history_length.numpy().reshape(-1).tolist() == [3, 1]
+  rc_hl = rc.renderer.debug.history_length
+  assert rc_hl is not None
+  assert rc_hl.numpy().reshape(-1).tolist() == [3, 1]
   rc.renderer.close()
 
 
@@ -386,12 +396,14 @@ def test_gi_dynamic_shared_smooth_sweep_vs_sudden_switch() -> None:
     assert max(sweep_deltas) < 1.0, f"smooth sweep GI boiled: sRGB deltas={sweep_deltas}"
 
     # Sudden light-off switch: adaptive hysteresis drops indirect irradiance within 3 frames!
+    assert r.outputs.indirect is not None
     ind_before_off = float(r.outputs.indirect.numpy().mean())
     ls = r.per_world["light.strength"].numpy().copy()
     ls[0, 0] = 0.0
     r.per_world["light.strength"].assign(ls)
     for _ in range(4):
       r.render(d, seed=1)
+    assert r.outputs.indirect is not None
     ind_after_off = float(r.outputs.indirect.numpy().mean())
     assert ind_after_off < 0.70 * ind_before_off, (
       f"adaptive hysteresis did not react to sudden light-off: before={ind_before_off:.4f}, after={ind_after_off:.4f}"

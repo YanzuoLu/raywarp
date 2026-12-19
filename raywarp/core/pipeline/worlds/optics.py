@@ -252,7 +252,7 @@ class WorldOptics:
     (`no_shadow`: the instances that cast no shadow, `gpu_scene.shadow_free`)."""
     n = max(ninstance, 1)
     self.device = device
-    self.color_rule = int(color_rule)
+    self.color_rule = color_rule
     self.alpha = int(alpha)
 
     def floats(values: np.ndarray, dtype: type) -> wp.array:

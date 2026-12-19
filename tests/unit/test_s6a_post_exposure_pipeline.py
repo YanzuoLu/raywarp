@@ -99,8 +99,8 @@ def test_p0_1_sensor_noise_independent_channel_rng_streams() -> None:
     tbl = OutputTable()
     tbl.wants = WANT_RGB
     tbl.world_skip = skip
-    tbl.hdr = wp.uint64(hdr.ptr)
-    tbl.rgb = wp.uint64(rgb.ptr)
+    tbl.hdr = wp.uint64(hdr.ptr or 0)
+    tbl.rgb = wp.uint64(rgb.ptr or 0)
     out = OutputArrays()
     out.table = tbl
     out.rows = 1
@@ -170,7 +170,7 @@ def test_p0_2_p0_4_log_hdr_lut_with_sensor_and_set_lut_sync(monkeypatch: pytest.
 
     r.set_lut("identity", input_space="log_hdr")
     assert r._imaging is not None  # noqa: SLF001
-    assert r._sensor.deferred_on is True  # noqa: SLF001
+    assert r._sensor.deferred_on  # noqa: SLF001
     assert r._params.skip_display == 1  # noqa: SLF001
 
     # Verify `_apply_lut_3d_outputs` is NEVER launched; LUT fuses inside `color_pass_hdr`.
@@ -186,11 +186,13 @@ def test_p0_2_p0_4_log_hdr_lut_with_sensor_and_set_lut_sync(monkeypatch: pytest.
     monkeypatch.setattr(wp, "launch", orig_launch)
     assert r._lut_fused is True  # noqa: SLF001
     assert not any("_apply_lut_3d_outputs" in k for k in launched), launched
+    assert r.outputs.rgb is not None
     ev0_center = int(r.outputs.rgb.numpy()[0, 0, 8, 8, 0])
 
     # Raise exposure by +3 stops -> log_hdr separates bright >1.0 HDR even with clamp + Sensor!
     r.update_settings(**{"exposure.ev100": 1.0})
     r.render()
+    assert r.outputs.rgb is not None
     ev1_center = int(r.outputs.rgb.numpy()[0, 0, 8, 8, 0])
     assert ev1_center > ev0_center + 20, f"log_hdr + sensor failed to separate +3 EV: {ev0_center} vs {ev1_center}"
 
@@ -233,9 +235,9 @@ def test_p0_3_taa_sqrt_fp16_dynamic_range_and_no_ringing_halo() -> None:
   tbl = OutputTable()
   tbl.wants = WANT_RGB
   tbl.world_skip = skip
-  tbl.hdr = wp.uint64(hdr.ptr)
-  tbl.depth = wp.uint64(depth.ptr)
-  tbl.flow_status = wp.uint64(status.ptr)
+  tbl.hdr = wp.uint64(hdr.ptr or 0)
+  tbl.depth = wp.uint64(depth.ptr or 0)
+  tbl.flow_status = wp.uint64(status.ptr or 0)
   out = OutputArrays()
   out.table = tbl
   out.rows = 1
@@ -321,16 +323,18 @@ def test_p0_7_p1_1_locked_auto_exposure_empty_world_and_runtime_tweaks() -> None
     r.camera_pose.assign(_cam_pose_z2())
     r.render()
     assert r._exposure_locked is True  # noqa: SLF001
+    assert r._imaging is not None and r._imaging.auto is not None and r.outputs.rgb is not None  # noqa: SLF001
     ev0 = float(r._imaging.auto.ev.numpy()[0, 0])  # noqa: SLF001
     rgb0 = float(r.outputs.rgb.numpy()[0, 0, 8, 8, 0])
 
     r.update_settings(**{"exposure.compensation": 1.0})
     r.render()
+    assert r._imaging is not None and r._imaging.auto is not None and r.outputs.rgb is not None  # noqa: SLF001
     ev1 = float(r._imaging.auto.ev.numpy()[0, 0])  # noqa: SLF001
     rgb1 = float(r.outputs.rgb.numpy()[0, 0, 8, 8, 0])
     assert ev1 == pytest.approx(ev0 - 1.0, abs=1e-4)
     assert rgb1 > rgb0 + 15.0
-    assert r._exposure_locked is True  # noqa: SLF001
+    assert r._exposure_locked  # noqa: SLF001
 
 
 # ---------------------------------------------------------------------------
@@ -397,8 +401,8 @@ def test_p0_9_p1_2_svgf_active_worlds_want_rgb_and_ortho() -> None:
   tbl = OutputTable()
   tbl.wants = WANT_RGB | WANT_DEPTH
   tbl.world_skip = skip
-  tbl.hdr, tbl.depth, tbl.normal, tbl.position = (wp.uint64(a.ptr) for a in (hdr, depth, normal, pos))
-  tbl.roughness, tbl.seg, tbl.flow_status = (wp.uint64(a.ptr) for a in (rough, seg, status))
+  tbl.hdr, tbl.depth, tbl.normal, tbl.position = (wp.uint64(a.ptr or 0) for a in (hdr, depth, normal, pos))
+  tbl.roughness, tbl.seg, tbl.flow_status = (wp.uint64(a.ptr or 0) for a in (rough, seg, status))
   out = OutputArrays()
   out.table, out.rows, out.row = tbl, nworld, total
   out.bits = OUT_HDR | OUT_DEPTH | OUT_NORMAL | OUT_POSITION | OUT_ROUGHNESS | OUT_SEG | OUT_FLOW_STATUS

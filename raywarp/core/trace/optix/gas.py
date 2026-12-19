@@ -460,7 +460,7 @@ def mesh_gases(
       and np.array_equal(faceadr[1:nmesh], faceadr[: nmesh - 1] + face_counts[:-1])
       and int(faceadr[nmesh - 1]) + int(face_counts[-1]) == nface
     ):
-      face_mesh = np.repeat(np.arange(nmesh, dtype=np.int32), face_counts)
+      face_mesh = np.repeat(np.arange(nmesh).astype(np.int32), face_counts)
     else:
       # Stretched / aliased meshes can share `faceadr` slices; slice assignment overwrites cleanly
       # (unlike a prefix-sum difference array, which sums overlapping mesh IDs out of bounds).

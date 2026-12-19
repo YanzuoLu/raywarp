@@ -455,7 +455,9 @@ class SceneBuilder:
     hm = scene.meshes
     if len(hm):
       pts_all = hm.points
-      radii = [_mesh_radius(pts_all[int(hm.vert_adr[i]) : int(hm.vert_adr[i]) + int(hm.vert_num[i])]) for i in range(len(hm))]
+      radii: list[Json] = [
+        _mesh_radius(pts_all[int(hm.vert_adr[i]) : int(hm.vert_adr[i]) + int(hm.vert_num[i])]) for i in range(len(hm))
+      ]
       self.meta["mesh_radii"] = radii
       self.meta["mesh_digests"] = {
         "points": _array_digest(np.ascontiguousarray(hm.points, np.float32).reshape(-1, 3)),

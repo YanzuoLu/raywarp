@@ -9,9 +9,9 @@ import importlib.util
 import json
 import sys
 import types
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pytest
@@ -152,7 +152,7 @@ def test_usd_converter_version_matches_golden() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _minimal_gltf_dict() -> dict[str, Any]:
+def _minimal_gltf_dict() -> dict[str, object]:
   import base64
 
   pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32).tobytes()
@@ -186,11 +186,15 @@ def test_gltf_iridescence_supported_and_specgloss_3elem_diffuse(tmp_path: Path) 
   doc = _minimal_gltf_dict()
   doc["extensionsUsed"] = ["KHR_materials_iridescence", "KHR_materials_pbrSpecularGlossiness"]
   doc["extensionsRequired"] = ["KHR_materials_iridescence"]
-  doc["materials"][0]["extensions"] = {
+  materials = doc["materials"]
+  assert isinstance(materials, list)
+  mat0 = materials[0]
+  assert isinstance(mat0, dict)
+  mat0["extensions"] = {
     "KHR_materials_iridescence": {"iridescenceFactor": 0.7, "iridescenceIor": 1.4, "iridescenceThicknessMaximum": 350.0},
     "KHR_materials_pbrSpecularGlossiness": {"diffuseFactor": [0.8, 0.2, 0.1], "specularFactor": [0.04, 0.04, 0.04]},
   }
-  doc["materials"][0]["alphaMode"] = "BLEND"
+  mat0["alphaMode"] = "BLEND"
   path = tmp_path / "irid_sg.gltf"
   path.write_text(json.dumps(doc))
 
@@ -213,7 +217,9 @@ def test_gltf_iridescence_supported_and_specgloss_3elem_diffuse(tmp_path: Path) 
     (lambda d: d.__setitem__("scene", 5), "scene index 5"),
   ],
 )
-def test_gltf_out_of_range_indices_raise_value_error(tmp_path: Path, patch_fn: Any, match: str) -> None:
+def test_gltf_out_of_range_indices_raise_value_error(
+  tmp_path: Path, patch_fn: Callable[[dict[str, object]], object], match: str
+) -> None:
   pytest.importorskip("pygltflib")
   doc = _minimal_gltf_dict()
   patch_fn(doc)
@@ -226,8 +232,14 @@ def test_gltf_out_of_range_indices_raise_value_error(tmp_path: Path, patch_fn: A
 def test_gltf_reports_dropped_skin_and_morph_targets(tmp_path: Path) -> None:
   pytest.importorskip("pygltflib")
   doc = _minimal_gltf_dict()
-  doc["nodes"][0]["skin"] = 0
-  doc["meshes"][0]["primitives"][0]["targets"] = [{"POSITION": 0}]
+  nodes = doc["nodes"]
+  meshes = doc["meshes"]
+  assert isinstance(nodes, list) and isinstance(nodes[0], dict)
+  assert isinstance(meshes, list) and isinstance(meshes[0], dict)
+  prims = meshes[0]["primitives"]
+  assert isinstance(prims, list) and isinstance(prims[0], dict)
+  nodes[0]["skin"] = 0
+  prims[0]["targets"] = [{"POSITION": 0}]
   path = tmp_path / "rigged.gltf"
   path.write_text(json.dumps(doc))
   builder = gltf_to_scene.read(path)
@@ -240,7 +252,7 @@ def test_gltf_reports_dropped_skin_and_morph_targets(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _load_blend_export_mod() -> Any:
+def _load_blend_export_mod() -> types.ModuleType:
   fake_bpy = types.ModuleType("bpy")
   fake_bpy.path = types.SimpleNamespace(abspath=lambda p: p)  # type: ignore[attr-defined]
   fake_mathutils = types.ModuleType("mathutils")
@@ -265,7 +277,7 @@ def _load_blend_export_mod() -> Any:
 
 
 class _FakeSock:
-  def __init__(self, name: str, default: Any = 0.0, link: Any = None) -> None:
+  def __init__(self, name: str, default: object = 0.0, link: object = None) -> None:
     self.name = name
     self.default_value = default
     self.links = [link] if link is not None else []
@@ -273,20 +285,20 @@ class _FakeSock:
 
 
 class _FakeLink:
-  def __init__(self, from_node: Any, from_socket: Any) -> None:
+  def __init__(self, from_node: object, from_socket: object) -> None:
     self.from_node = from_node
     self.from_socket = from_socket
 
 
-class _FakeInputs(dict):
-  def __getitem__(self, key: Any) -> Any:
+class _FakeInputs(dict[str, _FakeSock]):
+  def __getitem__(self, key: str | int) -> _FakeSock:  # type: ignore[override]
     if isinstance(key, int):
       return list(self.values())[key]
     return super().__getitem__(key)
 
 
 class _FakeNode:
-  def __init__(self, ntype: str, inputs: dict[str, _FakeSock] | None = None, **extra: Any) -> None:
+  def __init__(self, ntype: str, inputs: dict[str, _FakeSock] | None = None, **extra: object) -> None:
     self.type = ntype
     self.inputs = _FakeInputs(inputs or {})
     for k, v in extra.items():
@@ -296,7 +308,7 @@ class _FakeNode:
 class _FakeImage:
   def __init__(self, path: Path, cs: str = "Non-Color") -> None:
     self.filepath = str(path)
-    self.packed_file = None
+    self.packed_file: object = None
     self.colorspace_settings = types.SimpleNamespace(name=cs)
 
   def as_pointer(self) -> int:
@@ -359,24 +371,25 @@ def test_blend_export_preserves_pbr_textures_bump_vcolor_and_alpha_affine(tmp_pa
       "Normal": _FakeSock("Normal", [0.0, 0.0, 1.0], link=_FakeLink(bump_node, _FakeSock("Normal"))),
     },
   )
-  out: dict[str, Any] = {"name": "PBR", "ior": 1.5, "textures": {}}
-  mod._extract_principled_bsdf(bsdf, out, tmp_path, {})  # noqa: SLF001
+  textures: dict[str, dict[str, object]] = {}
+  out: dict[str, object] = {"name": "PBR", "ior": 1.5, "textures": textures}
+  mod.__dict__["_extract_principled_bsdf"](bsdf, out, tmp_path, {})
 
   # Unsupported scalar texture (IOR) must NOT be forced to 1.0.
   assert out["ior"] == pytest.approx(1.45)
-  assert "ior" not in out["textures"]
+  assert "ior" not in textures
   # Supported PBR scalar textures must be exported (not dropped).
   for key in ("transmission", "coat_weight", "subsurface_weight", "sheen_weight", "anisotropic"):
-    assert key in out["textures"], key
+    assert key in textures, key
   # Vertex color node sets use_vertex_color=True.
   assert out.get("use_vertex_color") is True
   # Bump node exports bump texture with strength & distance.
-  assert out["textures"]["normal"]["bump"] is True
-  assert out["textures"]["normal"]["strength"] == pytest.approx(0.8)
-  assert out["textures"]["normal"]["distance"] == pytest.approx(0.5)
+  assert textures["normal"]["bump"] is True
+  assert textures["normal"]["strength"] == pytest.approx(0.8)
+  assert textures["normal"]["distance"] == pytest.approx(0.5)
   # Alpha LESS_THAN composes with upstream MAP_RANGE instead of overwriting.
-  assert out["textures"]["alpha"]["scale"] == pytest.approx([-0.6, -0.6, -0.6, -0.6])
-  assert out["textures"]["alpha"]["bias"] == pytest.approx([0.8, 0.8, 0.8, 0.8])
+  assert textures["alpha"]["scale"] == pytest.approx([-0.6, -0.6, -0.6, -0.6])
+  assert textures["alpha"]["bias"] == pytest.approx([0.8, 0.8, 0.8, 0.8])
 
   # End-to-end into blend._parse_material: transmission, extra maps, bump normal & VERTEX_COLOR.
   builder = rw.SceneBuilder()
@@ -491,7 +504,7 @@ def test_robolab_patch_env_cfg_deep_nesting_and_cycles(monkeypatch: pytest.Monke
 
 
 @pytest.mark.parametrize("bad_res", [(0, 64), (64, 0), (-16, 64), (64, -16), (True, 64)])
-def test_airsim_and_openfly_reject_non_positive_resolution(bad_res: tuple[Any, Any]) -> None:
+def test_airsim_and_openfly_reject_non_positive_resolution(bad_res: tuple[int, int]) -> None:
   b = rw.SceneBuilder()
   b.add_instance("box", size=(1.0, 1.0, 1.0), material=b.add_material(rw.Material()))
   gpu = rw.upload(b.build(), "cpu")

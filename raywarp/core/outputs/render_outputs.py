@@ -394,7 +394,7 @@ class Buffers[NWorld: IntVar]:
     self._own: dict[str, AnyDeviceArray] = {}
     self._struct: tuple[tuple[object, ...], kernel_structs.OutputArrays] | None = None
     self._has_motion = outputs.motion is not None
-    self._motion_half = bool(outputs.motion is not None and outputs.motion.half)
+    self._motion_half = outputs.motion is not None and outputs.motion.half
     self._motion_dtype: type = wp.vec2h if self._motion_half else wp.vec2
     self.motion: Flat[wp.vec2, NWorld] | Flat[wp.vec2h, NWorld] | None = None
     seg = outputs.seg is not None or outputs.semantic is not None

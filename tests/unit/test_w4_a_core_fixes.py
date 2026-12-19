@@ -16,12 +16,14 @@
 from __future__ import annotations
 
 import inspect
+from typing import cast
 
 import numpy as np
 import pytest
 import warp as wp
 
 import raywarp as rw
+from raywarp._base.records import record_field
 from raywarp.core.kernels import wf_common, wf_primary, wf_secondary
 from raywarp.core.shade.gi import kernels as gi_kernels
 from raywarp.core.shade.lights import bvh as light_bvh
@@ -195,14 +197,15 @@ def test_light_bvh_mixed_bounded_unbounded_and_classic_partition() -> None:
     light_types=light_types,
     flux_rgb=flux_rgb,
     inv_range_sq=inv_range_sq,
-    device=CPU,
+    device=wp.get_device(CPU),
   )
   assert bvh.nnode > 0
   # `node_range[node][0]` stores avg_inv_range_sq (0=unbounded, >0=bounded, -1=unclusterable/mixed).
   nrange = bvh.node_range.numpy()
   nodes = bvh.nodes.numpy()
+  right_or_count = record_field(nodes, "right_or_count")
   internal_clusterable = [
-    i for i in range(bvh.nnode) if int(nodes[i]["right_or_count"]) > 0 and float(nrange[i, 0]) >= 0.0
+    i for i in range(bvh.nnode) if int(right_or_count[i]) > 0 and float(nrange[i, 0]) >= 0.0
   ]
   assert len(internal_clusterable) >= 2, f"Classic/unbounded lights poisoned all internal nodes: nr={nrange[:, 0]}"
 
@@ -247,25 +250,31 @@ def test_light_bvh_kcap_zero_and_right_subtree_bright_light() -> None:
         has_spot=False,
         counts=light_sources.Counts(toggle=light_sources.CAMERA_CAP, dual=True, run=True),
       )
-      begin_fn = src.begin
-      light_of_fn = src.light_of
-      is_capped_fn = src.is_capped
+      def _make_check_bvh[S](s: light_sources.Source[S]) -> wp.Kernel:
+        begin_fn = s.begin
+        light_of_fn = s.light_of
+        is_capped_fn = s.is_capped
+        assert is_capped_fn is not None
 
-      @wp.kernel(enable_backward=False)
-      def _check_bvh(
-        g: wf_common.WavefrontGeo,
-        l: light_punctual.Lights,
-        out_ids: wp.array1d[int],
-        out_flags: wp.array1d[int],
-      ):
-        pt = wp.vec3(0.0, 0.0, 0.0)
-        n = wp.vec3(0.0, 0.0, 1.0)
-        top, first, last, _rem = begin_fn(g, l, 0, pt, n)
-        for k in range(4):
-          out_ids[k] = light_of_fn(l, top, first + k) if first + k < last else -1
-        out_flags[0] = 1 if exact_fn(g, l, 0, 47, pt, n) else 0
-        out_flags[1] = 1 if is_capped_fn(top) else 0
-        out_flags[2] = last - first
+        @wp.kernel(enable_backward=False)
+        def _check_bvh(
+          g: wf_common.WavefrontGeo,
+          l: light_punctual.Lights,
+          out_ids: wp.array1d[int],
+          out_flags: wp.array1d[int],
+        ):
+          pt = wp.vec3(0.0, 0.0, 0.0)
+          n = wp.vec3(0.0, 0.0, 1.0)
+          top, first, last, _rem = begin_fn(g, l, 0, pt, n)
+          for k in range(4):
+            out_ids[k] = light_of_fn(l, top, first + k) if first + k < last else -1
+          out_flags[0] = 1 if exact_fn(g, l, 0, 47, pt, n) else 0
+          out_flags[1] = 1 if is_capped_fn(top) else 0
+          out_flags[2] = last - first
+
+        return _check_bvh
+
+      _check_bvh = _make_check_bvh(cast("light_sources.Source[wp.vec4i]", src))
 
       out_ids = wp.zeros(4, dtype=int, device=CPU)
       out_flags = wp.zeros(3, dtype=int, device=CPU)
@@ -391,7 +400,7 @@ def test_k030_split_contract_and_soft_filter_edge_only() -> None:
 
   oct_up = (31 & 63) | ((31 & 63) << 6)
   logz_d2 = int(round((np.log2(2.5) + 10.0) * (1023.0 / 24.0))) & 1023
-  pen_code = int(round(1.8 * (255.0 / 4.0))) & 255
+  pen_code = round(1.8 * (255.0 / 4.0)) & 255
   meta = np.zeros(nray, dtype=np.uint32)
   soft = np.zeros(nray, dtype=np.uint32)
   unsh = np.full(nray, 0x78007C00, dtype=np.uint32)
@@ -404,9 +413,9 @@ def test_k030_split_contract_and_soft_filter_edge_only() -> None:
         st = 2
       else:
         st = 3 if (x + y) % 2 == 0 else (1 if x == 16 else 2)
-      meta[idx] = np.uint32(oct_up | (logz_d2 << 12) | (pen_code << 22) | (st << 30))
+      meta[idx] = oct_up | (logz_d2 << 12) | (pen_code << 22) | (st << 30)
       if st == 3:
-        soft[idx] = np.uint32(128 | (128 << 8) | (128 << 16))
+        soft[idx] = 128 | (128 << 8) | (128 << 16)
 
   with wp.ScopedDevice(CPU):
     gpu = rw.upload(sc, device=CPU)
@@ -432,7 +441,7 @@ def test_k030_split_contract_and_soft_filter_edge_only() -> None:
       wp.launch(
         k_base,
         dim=(1, (h + 3) // 4, (w + 7) // 8, 32),
-        inputs=[cams1, soft_w, unsh_w, meta_w, -1, 0, w, h, nray, 1, 0],
+        inputs=[cams1, soft_w, unsh_w, meta_w, -1, 0, w, h, nray, 1, 0, 0],
         outputs=[out1],
         device=CPU,
       )

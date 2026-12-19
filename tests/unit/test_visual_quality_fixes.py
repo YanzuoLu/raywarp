@@ -228,12 +228,15 @@ def test_deformable_smooth_normals_dim2_and_dim3() -> None:
   dev = wp.get_device("cpu")
   deforms = Deformables.create(parts_spec, verts, device=dev)
   bvhs = DeformableBvhs(deforms, 1, device=dev)
+  from raywarp._base.records import record_field
+
   parts = bvhs.parts.numpy()
-  assert int(parts[0]["normaladr"]) == 0
-  assert int(parts[1]["normaladr"]) > 0
+  normaladr = record_field(parts, "normaladr")
+  assert int(normaladr[0]) == 0
+  assert int(normaladr[1]) > 0
   packed = bvhs.normals.numpy()
   # Unpack corner normal of dim=3 octahedron apex (vertex 0): smooth normal should be (0, 0, 1).
-  oct_adr = int(parts[1]["normaladr"])
+  oct_adr = int(normaladr[1])
   tmp = wp.zeros(1, dtype=wp.vec3, device=dev)
   wp.launch(_unpack_one, dim=1, inputs=[bvhs.normals, oct_adr], outputs=[tmp], device=dev)
   np.testing.assert_allclose(tmp.numpy()[0], [0.0, 0.0, 1.0], atol=1e-2)
@@ -287,7 +290,8 @@ def test_anisotropic_aa_after_split_bent_normal_and_vndf_clamp() -> None:
   # Geometric variance k2 = 2 * 0.15 * 0.25 = 0.075 -> sqrt(k2) ≈ 0.2738 > 0.25 on BOTH axes!
   assert ab > 0.25, f"Narrow anisotropic axis AA was crushed: alpha_b={ab}"
   assert at >= ab
-  np.testing.assert_allclose(np.linalg.norm(out_bent.numpy()[0]), 1.0, atol=1e-5)
+  bent0 = out_bent.numpy()[0]
+  np.testing.assert_allclose(float(np.sqrt(np.sum(bent0 * bent0))), 1.0, atol=1e-5)
   np.testing.assert_allclose(out_clamp.numpy()[0], [2.0, 2.0, 2.0], atol=1e-5)
   firefly = out_clamp.numpy()[1]
   lum = 0.2126 * firefly[0] + 0.7152 * firefly[1] + 0.0722 * firefly[2]

@@ -17,7 +17,7 @@ from __future__ import annotations
 import ctypes
 import sys
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final, Literal, Protocol, cast
 
 from . import pymdlsdk
 
@@ -36,6 +36,14 @@ PLUGINS: Final = ("nv_openimageio", "dds", "mdl_distiller")
 type LogLevel = Literal["fatal", "error", "warning", "info", "verbose", "debug"]
 
 
+class _LoggingConfig(Protocol):
+  def set_log_level_value(self, severity: int) -> int: ...
+
+
+class _MdlConfig(Protocol):
+  def add_mdl_path(self, path: str) -> int: ...
+
+
 def set_log_level(neuray: pymdlsdk.INeuray, log_level: LogLevel) -> None:
   """Set the SDK's log level (messages less severe are dropped; they go to stderr; before or after
   `start()`).
@@ -45,7 +53,7 @@ def set_log_level(neuray: pymdlsdk.INeuray, log_level: LogLevel) -> None:
   """
   severity = getattr(pymdlsdk._pymdlsdk, f"MESSAGE_SEVERITY_{log_level.upper()}")
   with neuray.get_api_component(pymdlsdk.ILogging_configuration) as logging:
-    if logging.set_log_level_value(severity) != 0:
+    if cast("_LoggingConfig", logging).set_log_level_value(severity) != 0:
       raise RuntimeError(f"the MDL SDK refused the log level {log_level!r}")
 
 
@@ -79,6 +87,6 @@ def load_neuray(log_level: LogLevel = "warning") -> pymdlsdk.INeuray:
     if not pymdlsdk.load_plugin(neuray, str(LIB_DIR / plugin)):
       raise RuntimeError(f"failed to load the MDL SDK plugin {plugin} from {LIB_DIR}")
   with neuray.get_api_component(pymdlsdk.IMdl_configuration) as cfg:
-    if cfg.add_mdl_path(str(MDL_DIR)) != 0:
+    if cast("_MdlConfig", cfg).add_mdl_path(str(MDL_DIR)) != 0:
       raise RuntimeError(f"failed to add the MDL search path {MDL_DIR}")
   return neuray

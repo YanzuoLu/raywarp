@@ -760,7 +760,7 @@ def _ds_unproject_np(
   k_matrix: np.ndarray, xi: float, alpha: float, res: tuple[int, int]
 ) -> tuple[np.ndarray, np.ndarray]:
   """Closed-form float64 Double Sphere unprojection in OpenGL frame (+X right, +Y up, -Z fwd)."""
-  u, v = np.meshgrid(np.arange(res[0], dtype=np.float64), np.arange(res[1], dtype=np.float64))
+  u, v = np.meshgrid(np.arange(res[0]).astype(np.float64), np.arange(res[1]).astype(np.float64))
   mx = (u - k_matrix[0, 2]) / k_matrix[0, 0]
   my = -(v - k_matrix[1, 2]) / k_matrix[1, 1]
   r2 = mx * mx + my * my
