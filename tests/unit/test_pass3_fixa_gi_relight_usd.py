@@ -504,11 +504,11 @@ def test_cache_keys_usd_digest_gi_key_and_light_bvh_invalidation(tmp_path: Path)
       bvh1 = r._baked.light_bvh  # noqa: SLF001
       assert bvh1 is not None
       aabb1 = np.asarray(record_field(bvh1.nodes.numpy(), "bounds_min")[0], dtype=np.float32).copy()
-      # In-place DR update of light position -> LightBVH must rebuild with updated bounds.
+      # In-place DR update of light position -> LightBVH refits on GPU in-place with updated bounds.
       r.per_world["light.pos"].assign(np.array([[[10.0, 0.0, 2.0]]], np.float32))
       r.render()
       bvh2 = r._baked.light_bvh  # noqa: SLF001
-      assert bvh2 is not None and bvh2 is not bvh1
+      assert bvh2 is bvh1
       aabb2 = np.asarray(record_field(bvh2.nodes.numpy(), "bounds_min")[0], dtype=np.float32)
       assert aabb2[0] > aabb1[0] + 5.0
 

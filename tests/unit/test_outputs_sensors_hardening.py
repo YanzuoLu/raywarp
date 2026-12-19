@@ -120,7 +120,7 @@ def test_buffers_rejects_empty_sizes() -> None:
 def test_nocs_guards_dropped_inf_nan_zero_and_zfar_depth() -> None:
   gpu = _two_box_scene()
   cam = rw.CameraSpec(fovy=60.0, znear=0.1, zfar=10.0)
-  settings = rw.RenderSettings(outputs=Outputs.of("seg", depth=DepthOutput(convention="planar", miss="zero")))
+  settings = rw.RenderSettings(outputs=Outputs.of("seg", depth=DepthOutput(convention="planar", miss="far")))
   with rw.Renderer(gpu, nworld=1, cameras=[cam], resolution=(16, 16), settings=settings) as r:
     r.render()
     assert r.outputs.depth is not None and r.outputs.seg is not None
