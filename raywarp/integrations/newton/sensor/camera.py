@@ -237,7 +237,15 @@ class SensorCamera:
       for v in self._scene.renderers.values():
         v.r.reset_worlds(None)
       return
-    if self._renderer is not None:
+    is_mask = (isinstance(views, wp.array) and views.dtype == wp.bool) or (
+      isinstance(views, np.ndarray) and views.dtype == np.bool_
+    )
+    target_n = int(views.shape[0]) if is_mask else (self._renderer.nworld if self._renderer is not None else None)
+    matched = [v.r for v in self._scene.renderers.values() if target_n is None or v.r.nworld == target_n]
+    if matched:
+      for r in matched:
+        r.reset_worlds(views)
+    elif self._renderer is not None:
       self._renderer.reset_worlds(views)
 
   def allocate_image[D](self, view_count: int, width: int, height: int, dtype: type[D]) -> wp.array[D, [int, int, int]]:

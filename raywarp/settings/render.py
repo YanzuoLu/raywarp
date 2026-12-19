@@ -51,6 +51,7 @@ from raywarp.settings.outputs import (
   MotionOutput,
   NormalOutput,
   Outputs,
+  internal_sqrt_hdr,
 )
 from raywarp.settings.performance import Performance
 from raywarp.settings.sampling import AntiAliasing
@@ -174,6 +175,15 @@ class RenderSettings:
       # The contact AO places points from planar depth (`shade/ao/contact.py`).
       raise ValueError('lighting.contact_ao > 0 needs a planar depth output (outputs.depth.convention="planar")')
     post_dof = self.post.dof_aperture > 0.0 and self.post.dof_mode == "post"
+    if self.aa.scale < 1.0:
+      unsupported = self.outputs.kinds - {"rgb", "hdr", "luminance"}
+      if unsupported:
+        raise ValueError(
+          f"aa.scale < 1.0 only supports rgb, hdr, and luminance outputs (got {sorted(unsupported)}); "
+          'use aa.scale=1.0 with aa.tsr="analytic"|"neural" for native-resolution AOVs'
+        )
+      if self.post.sss_strength > 0.0 or post_dof:
+        raise ValueError("aa.scale < 1.0 does not support screen-space SSS or post DoF (use aa.scale=1.0)")
     if (self.post.sss_strength > 0.0 or post_dof) and self.outputs.hdr is not None:
       if self.outputs.hdr.dtype != "float32" or self.outputs.hdr.sqrt:
         raise ValueError("linear-HDR post effects (sss, post dof) need a float32 linear outputs.hdr")
@@ -290,7 +300,7 @@ class RenderSettings:
     post_dof = self.post.dof_aperture > 0.0 and self.post.dof_mode == "post"
     if self.deferred_display() and "hdr" not in kinds:
       need_f32 = self.post.sss_strength > 0.0 or post_dof or svgf or rtao
-      added["hdr"] = FloatOutput() if need_f32 else FloatOutput(dtype="float16", sqrt=True)
+      added["hdr"] = FloatOutput() if need_f32 else internal_sqrt_hdr()
     if (
       self.contact_ao() or self.post.sss_strength > 0.0 or post_dof or svgf or rtao or taa
     ) and "depth" not in kinds:

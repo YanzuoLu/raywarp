@@ -28,7 +28,27 @@ import warp as wp
 if TYPE_CHECKING:
   from shape_extensions import Int, IntVar
 
-from raywarp.core.kernels.abi.output_layout import FlowStatus
+from raywarp.core.kernels.abi.output_layout import (
+  OUT_DEPTH,
+  OUT_DEPTH_RADIAL,
+  OUT_FLOW_STATUS,
+  OUT_HDR,
+  OUT_MISS_FAR,
+  FlowStatus,
+)
+from raywarp.core.kernels.abi.structs import (
+  WANT_RGB,
+  Lens,
+  OutputArrays,
+  OutputTable,
+  f16s,
+  f32s,
+  skipped,
+  u8s,
+)
+from raywarp.core.kernels.abi.tables import exposure_at
+from raywarp.core.kernels.abi.toggles import out_half, out_on
+from raywarp.core.kernels.display import store_hdr
 from raywarp.core.post.aa.taa import (
   _hdr_compress,
   _hdr_uncompress,
@@ -38,8 +58,11 @@ from raywarp.core.post.aa.taa import (
   ycocg_to_rgb,
 )
 from raywarp.core.post.aa.tsr_weights import load_v2_half_lr_weights
+from raywarp.core.post.display.helpers import read_hdr as _read_hdr
+from raywarp.core.post.display.helpers import unit_world as _unit_world
 from raywarp.core.post.grading import color
-from raywarp.core.post.temporal.state import HALF_MAX
+from raywarp.core.post.temporal.state import HALF_MAX, Temporal
+from raywarp.core.trace.rays import camera
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "fast_math": True})
 
@@ -310,18 +333,32 @@ def _aniso_lanczos_weight(dx: float, dy: float, aniso: float, e2x: float, e2y: f
   return _lanczos2_approx_sq(d2)
 
 
+@wp.func(inline=True)
+def _read_depth_lr(out: OutputArrays, w: int, adr: int) -> float:
+  """Reads LR pixel depth (float32 or float16)."""
+  if out_half(out.half, wp.static(OUT_DEPTH)):
+    return float(f16s(out, out.table.depth16, 1)[w, adr])
+  return f32s(out, out.table.depth)[w, adr]
+
+
+@wp.func(inline=True)
+def _view_exp(exposure: wp.array1d[float], auto_scale: wp.array2d[float], lens: Lens, w: int, c: int) -> float:
+  """Per-view exposure scale (`world_exp * lens.exposure * auto_scale[w, c]`, floored at 1e-12)."""
+  a_scale = auto_scale[w % auto_scale.shape[0], c % auto_scale.shape[1]]
+  manual_exp = exposure_at(exposure, w) * lens.exposure
+  return wp.max(manual_exp * wp.where(a_scale > 0.0, a_scale, 1.0), 1.0e-12)
+
+
 @wp.kernel
 def tsr_analysis_lr(  # noqa: PLR0915
   # In:
-  lr_hdr: wp.array2d[wp.vec3],
-  lr_depth: wp.array2d[float],
-  lr_motion: wp.array2d[wp.vec2],
-  lr_flow_status: wp.array2d[wp.uint8],
-  lr_prev_gz: wp.array3d[wp.float16],
-  lr_dynamic: wp.array2d[wp.uint8],
-  frame_idx: wp.array1d[int],
-  reset_flag: wp.array1d[wp.uint8],
-  exp_scale: wp.array1d[float],
+  lr_out: OutputArrays,
+  tmp: Temporal,
+  exposure: wp.array1d[float],
+  auto_scale: wp.array2d[float],
+  lr_lens: wp.array1d[Lens],
+  worlds: wp.array1d[int],
+  cam: int,
   cam_adr_lr: int,
   rw: int,
   rh: int,
@@ -334,40 +371,55 @@ def tsr_analysis_lr(  # noqa: PLR0915
   lr_struct: wp.array2d[wp.vec4h],
   lr_flags: wp.array2d[wp.vec4h],
 ):
-  """LR analysis: foreground MV dilation, Karis YCoCg moments, structure tensor, ridge & instab."""
-  w, i = wp.tid()
+  """LR analysis: foreground MV dilation, Karis YCoCg moments, structure tensor, ridge & instab.
+  Supports `HDR`/`HDR16`/`HDR_SQRT16`, `depth16`/`OUT_DEPTH_RADIAL`/`OUT_MISS_FAR`, active `worlds`,
+  `skipped`, `WANT_RGB`, and batched uniform-res multi-cam (`cam < 0`)."""
+  uc, i = wp.tid()
+  if cam < 0:
+    ncam = -cam
+    unit = uc // ncam
+    c_id = uc - unit * ncam
+    c_adr = lr_lens[c_id].adr
+  else:
+    unit = uc
+    c_id = cam
+    c_adr = cam_adr_lr
+  w = _unit_world(worlds, unit)
+  if w < 0 or skipped(lr_out, w) or (lr_lens[c_id].wants & wp.static(WANT_RGB)) == 0:
+    return
   y = i // rw
   x = i - y * rw
-  adr = cam_adr_lr + i
-  cur_slot = frame_idx[w] % 2
+  adr = c_adr + i
+  cur_slot = tmp.frame[w] % 2
   prev_slot = 1 - cur_slot
-  exp_s = wp.max(exp_scale[w], 1.0e-12)
-  is_reset = reset_flag[w] != wp.uint8(0)
+  lens = lr_lens[c_id]
+  exp_s = _view_exp(exposure, auto_scale, lens, w, c_id)
+  is_reset = tmp.reset_history[w] != wp.uint8(0) or tmp.count[w, c_id] == 0
 
   xm = wp.max(x - 1, 0)
   xp = wp.min(x + 1, rw - 1)
   ym = wp.max(y - 1, 0)
   yp = wp.min(y + 1, rh - 1)
 
-  a00 = cam_adr_lr + ym * rw + xm
-  a01 = cam_adr_lr + ym * rw + x
-  a02 = cam_adr_lr + ym * rw + xp
-  a10 = cam_adr_lr + y * rw + xm
+  a00 = c_adr + ym * rw + xm
+  a01 = c_adr + ym * rw + x
+  a02 = c_adr + ym * rw + xp
+  a10 = c_adr + y * rw + xm
   a11 = adr
-  a12 = cam_adr_lr + y * rw + xp
-  a20 = cam_adr_lr + yp * rw + xm
-  a21 = cam_adr_lr + yp * rw + x
-  a22 = cam_adr_lr + yp * rw + xp
+  a12 = c_adr + y * rw + xp
+  a20 = c_adr + yp * rw + xm
+  a21 = c_adr + yp * rw + x
+  a22 = c_adr + yp * rw + xp
 
-  c00 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(lr_hdr[w, a00]) * exp_s))
-  c01 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(lr_hdr[w, a01]) * exp_s))
-  c02 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(lr_hdr[w, a02]) * exp_s))
-  c10 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(lr_hdr[w, a10]) * exp_s))
-  c11 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(lr_hdr[w, a11]) * exp_s))
-  c12 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(lr_hdr[w, a12]) * exp_s))
-  c20 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(lr_hdr[w, a20]) * exp_s))
-  c21 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(lr_hdr[w, a21]) * exp_s))
-  c22 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(lr_hdr[w, a22]) * exp_s))
+  c00 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(_read_hdr(lr_out, w, a00)) * exp_s))
+  c01 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(_read_hdr(lr_out, w, a01)) * exp_s))
+  c02 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(_read_hdr(lr_out, w, a02)) * exp_s))
+  c10 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(_read_hdr(lr_out, w, a10)) * exp_s))
+  c11 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(_read_hdr(lr_out, w, a11)) * exp_s))
+  c12 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(_read_hdr(lr_out, w, a12)) * exp_s))
+  c20 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(_read_hdr(lr_out, w, a20)) * exp_s))
+  c21 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(_read_hdr(lr_out, w, a21)) * exp_s))
+  c22 = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(_read_hdr(lr_out, w, a22)) * exp_s))
 
   w00 = _karis_weight(c00[0])
   w01 = _karis_weight(c01[0])
@@ -403,24 +455,29 @@ def tsr_analysis_lr(  # noqa: PLR0915
 
   best_z = float(1.0e30)
   best_adr = a11
+  radial = out_on(lr_out.bits, wp.static(OUT_DEPTH_RADIAL))
+  miss_far = out_on(lr_out.bits, wp.static(OUT_MISS_FAR))
+  half_z = out_half(lr_out.half, wp.static(OUT_DEPTH))
   for ky in range(-1, 2):
     ny = wp.clamp(y + ky, 0, rh - 1)
     for kx in range(-1, 2):
       nx = wp.clamp(x + kx, 0, rw - 1)
-      nadr = cam_adr_lr + ny * rw + nx
-      nz = lr_depth[w, nadr]
-      if nz > 0.0 and nz < best_z:
+      nadr = c_adr + ny * rw + nx
+      nz = _read_depth_lr(lr_out, w, nadr)
+      if not camera.is_depth_miss(nz, lens, radial, miss_far, half_z) and nz < best_z:
         best_z = nz
         best_adr = nadr
 
-  mv_dil = lr_motion[w, best_adr]
-  status_dil = int(lr_flow_status[w, best_adr])
-  dyn_dil = wp.where(int(lr_dynamic[w, best_adr]) > 0, 1.0, 0.0)
+  mv_dil = tmp.motion[w, best_adr]
+  status_dil = int(u8s(lr_out, lr_out.table.flow_status, 1)[w, best_adr])
+  dyn_dil = float(0.0)
+  if tmp.dynamic_mask.shape[1] > best_adr and int(tmp.dynamic_mask[w, best_adr]) > 0:
+    dyn_dil = 1.0
 
-  dv0 = wp.length(lr_motion[w, a01] - mv_dil)
-  dv1 = wp.length(lr_motion[w, a21] - mv_dil)
-  dv2 = wp.length(lr_motion[w, a10] - mv_dil)
-  dv3 = wp.length(lr_motion[w, a12] - mv_dil)
+  dv0 = wp.length(tmp.motion[w, a01] - mv_dil)
+  dv1 = wp.length(tmp.motion[w, a21] - mv_dil)
+  dv2 = wp.length(tmp.motion[w, a10] - mv_dil)
+  dv3 = wp.length(tmp.motion[w, a12] - mv_dil)
   mv_div = wp.clamp(wp.max(wp.max(dv0, dv1), wp.max(dv2, dv3)) / (wp.length(mv_dil) + 1.0), 0.0, 1.0)
 
   st = _structure_tensor_2x2(c00[0], c01[0], c02[0], c10[0], c11[0], c12[0], c20[0], c21[0], c22[0])
@@ -439,8 +496,8 @@ def tsr_analysis_lr(  # noqa: PLR0915
   if invalid_flag > 0.5:
     depth_disocc = 1.0
   else:
-    if best_z < 1.0e20:
-      zr = _prev_depth_range_lr(lr_prev_gz, w, prev_slot, cam_adr_lr, rw, rh, p_prev)
+    if best_z < 1.0e20 and tmp.gz.shape[1] == 2:
+      zr = _prev_depth_range_lr(tmp.gz, w, prev_slot, c_adr, rw, rh, p_prev)
       if zr[1] > 0.0 and zr[1] < 1.0e19:
         zc = wp.min(best_z, wp.static(HALF_MAX))
         excess = zc - zr[1] - (zr[1] - zr[0])
@@ -450,7 +507,7 @@ def tsr_analysis_lr(  # noqa: PLR0915
 
   instab_ema = float(0.0)
   if invalid_flag < 0.5:
-    prev_st = _sample_vec4h_bilinear(lr_instab, w, prev_slot, cam_adr_lr, rw, rh, p_prev)
+    prev_st = _sample_vec4h_bilinear(lr_instab, w, prev_slot, c_adr, rw, rh, p_prev)
     dt = wp.abs(c11[0] - prev_st[0]) + 1.25 * (wp.abs(c11[1] - prev_st[1]) + wp.abs(c11[2] - prev_st[2]))
     da0 = wp.abs(c01[0] - c11[0])
     da1 = wp.abs(c21[0] - c11[0])
@@ -481,16 +538,20 @@ def tsr_analysis_lr(  # noqa: PLR0915
 @wp.kernel
 def tsr_predict_v2(  # noqa: PLR0915
   # In:
-  lr_hdr: wp.array2d[wp.vec3],
+  lr_out: OutputArrays,
   lr_sigma: wp.array2d[wp.vec3h],
   lr_mv_dil: wp.array2d[wp.vec2h],
   lr_struct: wp.array2d[wp.vec4h],
   lr_flags: wp.array2d[wp.vec4h],
-  history: wp.array3d[wp.vec3h],
+  history: wp.array3d[wp.vec4h],
   hist_len: wp.array3d[wp.uint8],
-  jitter: wp.array1d[wp.vec2],
-  frame_idx: wp.array1d[int],
-  exp_scale: wp.array1d[float],
+  tmp: Temporal,
+  exposure: wp.array1d[float],
+  auto_scale: wp.array2d[float],
+  lr_lens: wp.array1d[Lens],
+  hr_lens: wp.array1d[Lens],
+  worlds: wp.array1d[int],
+  cam: int,
   cam_adr_lr: int,
   cam_adr_pred: int,
   cam_adr_hr: int,
@@ -512,21 +573,37 @@ def tsr_predict_v2(  # noqa: PLR0915
   pred2: wp.array2d[wp.vec4h],
 ):
   """2,384 B FP16 `28 -> 32 -> 8` Arm-NSS-Lite recurrent predictor (half-LR or full-LR)."""
-  w, i = wp.tid()
+  uc, i = wp.tid()
+  if cam < 0:
+    ncam = -cam
+    unit = uc // ncam
+    c_id = uc - unit * ncam
+    c_adr_lr = lr_lens[c_id].adr
+    c_adr_pred = c_id * (pw * ph)
+    c_adr_hr = hr_lens[c_id].adr
+  else:
+    unit = uc
+    c_id = cam
+    c_adr_lr = cam_adr_lr
+    c_adr_pred = cam_adr_pred
+    c_adr_hr = cam_adr_hr
+  w = _unit_world(worlds, unit)
+  if w < 0 or skipped(lr_out, w) or (lr_lens[c_id].wants & wp.static(WANT_RGB)) == 0:
+    return
   py = i // pw
   px = i - py * pw
-  p_adr = cam_adr_pred + i
-  cur_slot = frame_idx[w] % 2
+  p_adr = c_adr_pred + i
+  cur_slot = tmp.frame[w] % 2
   prev_slot = 1 - cur_slot
-  exp_s = wp.max(exp_scale[w], 1.0e-12)
+  exp_s = _view_exp(exposure, auto_scale, lr_lens[c_id], w, c_id)
 
   fx_lr = (float(px) + 0.5) * (float(rw) / float(pw))
   fy_lr = (float(py) + 0.5) * (float(rh) / float(ph))
   lx = wp.clamp(int(wp.floor(fx_lr)), 0, rw - 1)
   ly = wp.clamp(int(wp.floor(fy_lr)), 0, rh - 1)
-  l_adr = cam_adr_lr + ly * rw + lx
+  l_adr = c_adr_lr + ly * rw + lx
 
-  c_ycc = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(lr_hdr[w, l_adr]) * exp_s))
+  c_ycc = rgb_to_ycocg(_hdr_compress(color.sanitize_hdr(_read_hdr(lr_out, w, l_adr)) * exp_s))
   sig = wp.vec3(lr_sigma[w, l_adr])
   mv = wp.vec2(lr_mv_dil[w, l_adr])
   st = wp.vec4(lr_struct[w, l_adr])
@@ -550,9 +627,9 @@ def tsr_predict_v2(  # noqa: PLR0915
   if in_hr_prev:
     hx = wp.clamp(int(wp.floor(p_prev_hr[0])), 0, ow - 1)
     hy = wp.clamp(int(wp.floor(p_prev_hr[1])), 0, oh - 1)
-    hn = float(hist_len[w, prev_slot, cam_adr_hr + hy * ow + hx])
+    hn = float(hist_len[w, prev_slot, c_adr_hr + hy * ow + hx])
     if hn > 0.0:
-      h_tm = _sample_catmull_rom_5tap(history, w, prev_slot, cam_adr_hr, ow, oh, p_prev_hr, exp_s)
+      h_tm = _sample_catmull_rom_5tap(history, w, prev_slot, c_adr_hr, ow, oh, p_prev_hr, exp_s)
       h_ycc = rgb_to_ycocg(h_tm)
 
   fb_tm1 = wp.vec4(0.0, 0.0, 0.0, 0.0)
@@ -565,9 +642,9 @@ def tsr_predict_v2(  # noqa: PLR0915
       p_prev_pred[0] >= 0.0 and p_prev_pred[1] >= 0.0 and p_prev_pred[0] < float(pw) and p_prev_pred[1] < float(ph)
     )
     if in_pred_prev:
-      fb_tm1 = _sample_vec4h_bilinear(lr_feedback, w, prev_slot, cam_adr_pred, pw, ph, p_prev_pred)
+      fb_tm1 = _sample_vec4h_bilinear(lr_feedback, w, prev_slot, c_adr_pred, pw, ph, p_prev_pred)
 
-  jit = jitter[w]
+  jit = tmp.jitter[w]
   sig_c = wp.sqrt(sig[1] * sig[1] + sig[2] * sig[2])
 
   x0 = wp.vec4(
@@ -676,7 +753,7 @@ def tsr_predict_v2(  # noqa: PLR0915
 @wp.kernel
 def tsr_resolve_hr(  # noqa: PLR0915
   # In:
-  lr_hdr: wp.array2d[wp.vec3],
+  lr_out: OutputArrays,
   lr_mu: wp.array2d[wp.vec3h],
   lr_sigma: wp.array2d[wp.vec3h],
   lr_mv_dil: wp.array2d[wp.vec2h],
@@ -684,11 +761,15 @@ def tsr_resolve_hr(  # noqa: PLR0915
   lr_flags: wp.array2d[wp.vec4h],
   pred1: wp.array2d[wp.vec4h],
   pred2: wp.array2d[wp.vec4h],
-  jitter: wp.array1d[wp.vec2],
-  frame_idx: wp.array1d[int],
-  reset_flag: wp.array1d[wp.uint8],
-  exp_scale: wp.array1d[float],
+  tmp: Temporal,
+  exposure: wp.array1d[float],
+  auto_scale: wp.array2d[float],
+  lr_lens: wp.array1d[Lens],
+  hr_lens: wp.array1d[Lens],
+  worlds: wp.array1d[int],
   neural_on: int,
+  write_hr_hdr: int,
+  cam: int,
   cam_adr_lr: int,
   cam_adr_pred: int,
   cam_adr_hr: int,
@@ -699,27 +780,45 @@ def tsr_resolve_hr(  # noqa: PLR0915
   ow: int,
   oh: int,
   # In / Out:
-  history: wp.array3d[wp.vec3h],
+  history: wp.array3d[wp.vec4h],
   hist_len: wp.array3d[wp.uint8],
   # Out:
-  hr_out: wp.array2d[wp.vec3],
+  hr_out: OutputArrays,
 ):
-  """HR temporal super-resolution resolve (`ow x oh`) for analytic `v0` and neural `v2`."""
-  w, i = wp.tid()
+  """HR temporal super-resolution resolve (`ow x oh`) for analytic `v0` and neural `v2`. Writes
+  unexposed scene-linear HDR into sqrt-FP16 `history` (and optionally into `hr_out` when
+  `write_hr_hdr != 0`)."""
+  uc, i = wp.tid()
+  if cam < 0:
+    ncam = -cam
+    unit = uc // ncam
+    c_id = uc - unit * ncam
+    c_adr_lr = lr_lens[c_id].adr
+    c_adr_pred = c_id * (pw * ph)
+    c_adr_hr = hr_lens[c_id].adr
+  else:
+    unit = uc
+    c_id = cam
+    c_adr_lr = cam_adr_lr
+    c_adr_pred = cam_adr_pred
+    c_adr_hr = cam_adr_hr
+  w = _unit_world(worlds, unit)
+  if w < 0 or skipped(lr_out, w) or (lr_lens[c_id].wants & wp.static(WANT_RGB)) == 0:
+    return
   hy = i // ow
   hx = i - hy * ow
-  hr_adr = cam_adr_hr + i
-  cur_slot = frame_idx[w] % 2
+  hr_adr = c_adr_hr + i
+  cur_slot = tmp.frame[w] % 2
   prev_slot = 1 - cur_slot
-  exp_s = wp.max(exp_scale[w], 1.0e-12)
-  is_reset = reset_flag[w] != wp.uint8(0)
+  exp_s = _view_exp(exposure, auto_scale, lr_lens[c_id], w, c_id)
+  is_reset = tmp.reset_history[w] != wp.uint8(0) or tmp.count[w, c_id] == 0
 
   sx = float(rw) / float(ow)
   sy = float(rh) / float(oh)
   p_lr = wp.vec2((float(hx) + 0.5) * sx, (float(hy) + 0.5) * sy)
   lx = wp.clamp(int(wp.floor(p_lr[0])), 0, rw - 1)
   ly = wp.clamp(int(wp.floor(p_lr[1])), 0, rh - 1)
-  l_adr = cam_adr_lr + ly * rw + lx
+  l_adr = c_adr_lr + ly * rw + lx
 
   mu = wp.vec3(lr_mu[w, l_adr])
   sigma = wp.vec3(lr_sigma[w, l_adr])
@@ -745,12 +844,12 @@ def tsr_resolve_hr(  # noqa: PLR0915
 
   if neural_on != 0:
     if pw == rw and ph == rh:
-      p1 = wp.vec4(pred1[w, cam_adr_pred + ly * pw + lx])
-      p2 = wp.vec4(pred2[w, cam_adr_pred + ly * pw + lx])
+      p1 = wp.vec4(pred1[w, c_adr_pred + ly * pw + lx])
+      p2 = wp.vec4(pred2[w, c_adr_pred + ly * pw + lx])
     else:
       p_pred = wp.vec2(p_lr[0] * (float(pw) / float(rw)), p_lr[1] * (float(ph) / float(rh)))
-      p1 = _sample_vec4h_2d_bilinear(pred1, w, cam_adr_pred, pw, ph, p_pred)
-      p2 = _sample_vec4h_2d_bilinear(pred2, w, cam_adr_pred, pw, ph, p_pred)
+      p1 = _sample_vec4h_2d_bilinear(pred1, w, c_adr_pred, pw, ph, p_pred)
+      p2 = _sample_vec4h_2d_bilinear(pred2, w, c_adr_pred, pw, ph, p_pred)
     alpha_scale = p1[0]
     gamma_y_scale = p1[1]
     wiener_scale = p1[2]
@@ -759,7 +858,7 @@ def tsr_resolve_hr(  # noqa: PLR0915
     alpha_hf_bias = p2[1]
     sharp_delta = p2[2]
 
-  jit = jitter[w]
+  jit = tmp.jitter[w]
   bias = wp.where(depth_disocc > 0.25 or is_reset, 1.0, wp.min(1.45, 1.0 / wp.max(wp.min(sx, sy), 0.5)))
 
   c_acc = wp.vec3(0.0)
@@ -773,7 +872,7 @@ def tsr_resolve_hr(  # noqa: PLR0915
     for kx in range(-1, 2):
       nx = wp.clamp(lx + kx, 0, rw - 1)
       dx = float(lx + kx) + 0.5 + jit[0] - p_lr[0]
-      tap_tm = _hdr_compress(color.sanitize_hdr(lr_hdr[w, cam_adr_lr + ny * rw + nx]) * exp_s)
+      tap_tm = _hdr_compress(color.sanitize_hdr(_read_hdr(lr_out, w, c_adr_lr + ny * rw + nx)) * exp_s)
       c_min = wp.min(c_min, tap_tm)
       c_max = wp.max(c_max, tap_tm)
       wk = _karis_weight(rgb_to_ycocg(tap_tm)[0])
@@ -785,7 +884,7 @@ def tsr_resolve_hr(  # noqa: PLR0915
   c_spatial = wp.where(
     wp.abs(w_acc) > 1.0e-5,
     wp.min(wp.max(c_acc / wp.where(wp.abs(w_acc) > 1.0e-5, w_acc, 1.0), c_min), c_max),
-    _hdr_compress(color.sanitize_hdr(lr_hdr[w, l_adr]) * exp_s),
+    _hdr_compress(color.sanitize_hdr(_read_hdr(lr_out, w, l_adr)) * exp_s),
   )
 
   dcx = float(lx) + 0.5 + jit[0] - p_lr[0]
@@ -802,7 +901,7 @@ def tsr_resolve_hr(  # noqa: PLR0915
   if not is_reset and invalid_flag < 0.5 and in_hr:
     px_h = wp.clamp(int(wp.floor(p_prev_hr[0])), 0, ow - 1)
     py_h = wp.clamp(int(wp.floor(p_prev_hr[1])), 0, oh - 1)
-    prev_n = int(hist_len[w, prev_slot, cam_adr_hr + py_h * ow + px_h])
+    prev_n = int(hist_len[w, prev_slot, c_adr_hr + py_h * ow + px_h])
 
   mu_rgb = wp.max(ycocg_to_rgb(mu), wp.vec3(0.0))
 
@@ -811,10 +910,11 @@ def tsr_resolve_hr(  # noqa: PLR0915
     res_hdr = _hdr_uncompress(res_tm) / exp_s
     history[w, cur_slot, hr_adr] = _pack_hdr(res_hdr)
     hist_len[w, cur_slot, hr_adr] = wp.uint8(1)
-    hr_out[w, hr_adr] = res_hdr
+    if write_hr_hdr != 0:
+      store_hdr(hr_out, w, hr_adr, res_hdr)
     return
 
-  hist_tm = _sample_catmull_rom_5tap(history, w, prev_slot, cam_adr_hr, ow, oh, p_prev_hr, exp_s)
+  hist_tm = _sample_catmull_rom_5tap(history, w, prev_slot, c_adr_hr, ow, oh, p_prev_hr, exp_s)
   hist_ycc = rgb_to_ycocg(hist_tm)
 
   mot_fac = wp.clamp(wp.length(mv_dil) * 0.125 + depth_disocc + 0.35 * is_dyn, 0.0, 1.0)
@@ -852,13 +952,14 @@ def tsr_resolve_hr(  # noqa: PLR0915
   new_n = wp.min(prev_n + 1, wp.static(_TSR_MAX_HIST))
   history[w, cur_slot, hr_adr] = _pack_hdr(res_hdr)
   hist_len[w, cur_slot, hr_adr] = wp.uint8(new_n)
-  hr_out[w, hr_adr] = res_hdr
+  if write_hr_hdr != 0:
+    store_hdr(hr_out, w, hr_adr, res_hdr)
 
 
 @wp.kernel
 def _tsr_reset_kernel(
   mask: wp.array1d[bool],
-  history: wp.array3d[wp.vec3h],
+  history: wp.array3d[wp.vec4h],
   hist_len: wp.array3d[wp.uint8],
   lr_instab: wp.array3d[wp.vec4h],
   lr_feedback: wp.array3d[wp.vec4h],
@@ -867,9 +968,9 @@ def _tsr_reset_kernel(
   w, i = wp.tid()
   if mask.shape[0] == 0 or mask[w]:
     if i < history.shape[2]:
-      z3 = wp.vec3h(wp.float16(0.0), wp.float16(0.0), wp.float16(0.0))
-      history[w, 0, i] = z3
-      history[w, 1, i] = z3
+      z4 = wp.vec4h(wp.float16(0.0), wp.float16(0.0), wp.float16(0.0), wp.float16(0.0))
+      history[w, 0, i] = z4
+      history[w, 1, i] = z4
       hist_len[w, 0, i] = wp.uint8(0)
       hist_len[w, 1, i] = wp.uint8(0)
     if i < lr_instab.shape[2]:
@@ -880,6 +981,14 @@ def _tsr_reset_kernel(
       z4 = wp.vec4h(wp.float16(0.0), wp.float16(0.0), wp.float16(0.0), wp.float16(0.0))
       lr_feedback[w, 0, i] = z4
       lr_feedback[w, 1, i] = z4
+
+
+TSR_KERNELS: Final[tuple[wp.Kernel, ...]] = (
+  tsr_analysis_lr,
+  tsr_predict_v2,
+  tsr_resolve_hr,
+  _tsr_reset_kernel,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -984,7 +1093,7 @@ class Tsr[NWorld: IntVar]:
     self.pred_npix = pred_tot
     self.hr_npix = hr_tot
 
-    self.history = wp.zeros((nworld, 2, hr_tot), dtype=wp.vec3h, device=device)
+    self.history = wp.zeros((nworld, 2, hr_tot), dtype=wp.vec4h, device=device)
     self.hist_len = wp.zeros((nworld, 2, hr_tot), dtype=wp.uint8, device=device)
     self.lr_instab = wp.zeros((nworld, 2, lr_tot), dtype=wp.vec4h, device=device)
     fb_pix = pred_tot if self.neural else 1
@@ -1001,6 +1110,25 @@ class Tsr[NWorld: IntVar]:
     self.pred2 = wp.zeros((nworld, p_pix), dtype=wp.vec4h, device=device)
     self.hr_out = wp.zeros((nworld, hr_tot), dtype=wp.vec3, device=device)
     self._no_mask = wp.zeros(0, dtype=bool, device=device)
+    self._no_worlds: wp.array[int, [int]] = wp.zeros(0, dtype=int, device=device)
+    self._no_skip: wp.array[bool, [int]] = wp.zeros(1, dtype=bool, device=device)
+    self._ones: wp.array[float, [int, int]] = wp.ones((1, 1), dtype=float, device=device)
+    self._step_count: wp.array[int, [int, int]] = wp.ones((nworld, max(len(self.lr_sizes), 1)), dtype=int, device=device)
+    lr_lenses: list[Lens] = []
+    hr_lenses: list[Lens] = []
+    for adr_l, adr_h in zip(self.lr_adr, self.hr_adr, strict=True):
+      ll = Lens()
+      ll.adr = adr_l
+      ll.exposure = 1.0
+      ll.wants = WANT_RGB
+      lr_lenses.append(ll)
+      hl = Lens()
+      hl.adr = adr_h
+      hl.exposure = 1.0
+      hl.wants = WANT_RGB
+      hr_lenses.append(hl)
+    self._step_lr_lens: wp.array[Lens, [int]] = wp.array(lr_lenses, dtype=Lens, device=device)
+    self._step_hr_lens: wp.array[Lens, [int]] = wp.array(hr_lenses, dtype=Lens, device=device)
 
     self.weights: TsrPackedWeights | None = (
       (weights if weights is not None else default_tsr_weights(device=device)) if self.neural else None
@@ -1043,24 +1171,119 @@ class Tsr[NWorld: IntVar]:
       device=self.device,
     )
 
-  def step(
+  def run(
     self,
+    lr_out: OutputArrays,
+    tmp: Temporal,
+    exposure: wp.array[float, [int]],
+    lr_lens: wp.array[Lens, [int]],
+    hr_lens: wp.array[Lens, [int]],
     *,
-    lr_hdr: wp.array[wp.vec3, [int, int]],
-    lr_depth: wp.array[float, [int, int]],
-    lr_motion: wp.array[wp.vec2, [int, int]],
-    lr_flow_status: wp.array[wp.uint8, [int, int]],
-    lr_prev_gz: wp.array[wp.float16, [int, int, int]],
-    lr_dynamic: wp.array[wp.uint8, [int, int]],
-    jitter: wp.array[wp.vec2, [int]],
-    frame_idx: wp.array[int, [int]],
-    reset_flag: wp.array[wp.uint8, [int]],
-    exp_scale: wp.array[float, [int]],
-    hr_out: wp.array[wp.vec3, [int, int]] | None = None,
-  ) -> wp.array[wp.vec3, [int, int]]:
-    """Executes one TSR frame across all cameras and worlds (0 host syncs, CUDA-graph safe)."""
-    out_buf = self.hr_out if hr_out is None else hr_out
-    for c in range(len(self.lr_sizes)):
+    hr_out: OutputArrays | None = None,
+    auto_scale: wp.array[float, [int, int]] | None = None,
+    worlds: wp.array[int, [int]] | None = None,
+    write_hr_hdr: bool = False,
+  ) -> None:
+    """Executes one TSR frame over `lr_out` and `tmp` into `self.history` (and optionally
+    `hr_out` when `write_hr_hdr=True`). Uniform-resolution multi-camera rigs batch into 1 launch
+    per stage (zero host syncs, 100% CUDA-graph capturable)."""
+    scale = self._ones if auto_scale is None else auto_scale
+    w_arr = self._no_worlds if worlds is None else worlds
+    nunit = w_arr.shape[0] or self.nworld
+    ncam = len(self.lr_sizes)
+    hr_target = lr_out if hr_out is None else hr_out
+    write_flag = 1 if (write_hr_hdr and hr_out is not None) else 0
+    uniform = (
+      ncam >= 2
+      and all(sz == self.lr_sizes[0] for sz in self.lr_sizes)
+      and all(sz == self.hr_sizes[0] for sz in self.hr_sizes)
+    )
+    if uniform:
+      rw, rh = self.lr_sizes[0]
+      pw, ph = self.pred_sizes[0]
+      ow, oh = self.hr_sizes[0]
+      n_rows = nunit * ncam
+      wp.launch(
+        tsr_analysis_lr,
+        dim=(n_rows, rw * rh),
+        inputs=[lr_out, tmp, exposure, scale, lr_lens, w_arr, -ncam, 0, rw, rh],
+        outputs=[self.lr_instab, self.lr_mu, self.lr_sigma, self.lr_mv_dil, self.lr_struct, self.lr_flags],
+        device=self.device,
+      )
+      if self.neural:
+        assert self.weights is not None
+        wp.launch(
+          tsr_predict_v2,
+          dim=(n_rows, pw * ph),
+          inputs=[
+            lr_out,
+            self.lr_sigma,
+            self.lr_mv_dil,
+            self.lr_struct,
+            self.lr_flags,
+            self.history,
+            self.hist_len,
+            tmp,
+            exposure,
+            scale,
+            lr_lens,
+            hr_lens,
+            w_arr,
+            -ncam,
+            0,
+            0,
+            0,
+            rw,
+            rh,
+            pw,
+            ph,
+            ow,
+            oh,
+            self.weights.w1,
+            self.weights.b1,
+            self.weights.w2,
+            self.weights.b2,
+          ],
+          outputs=[self.lr_feedback, self.pred1, self.pred2],
+          device=self.device,
+        )
+      wp.launch(
+        tsr_resolve_hr,
+        dim=(n_rows, ow * oh),
+        inputs=[
+          lr_out,
+          self.lr_mu,
+          self.lr_sigma,
+          self.lr_mv_dil,
+          self.lr_struct,
+          self.lr_flags,
+          self.pred1,
+          self.pred2,
+          tmp,
+          exposure,
+          scale,
+          lr_lens,
+          hr_lens,
+          w_arr,
+          1 if self.neural else 0,
+          write_flag,
+          -ncam,
+          0,
+          0,
+          0,
+          rw,
+          rh,
+          pw,
+          ph,
+          ow,
+          oh,
+        ],
+        outputs=[self.history, self.hist_len, hr_target],
+        device=self.device,
+      )
+      return
+
+    for c in range(ncam):
       rw, rh = self.lr_sizes[c]
       pw, ph = self.pred_sizes[c]
       ow, oh = self.hr_sizes[c]
@@ -1070,21 +1293,8 @@ class Tsr[NWorld: IntVar]:
 
       wp.launch(
         tsr_analysis_lr,
-        dim=(self.nworld, rw * rh),
-        inputs=[
-          lr_hdr,
-          lr_depth,
-          lr_motion,
-          lr_flow_status,
-          lr_prev_gz,
-          lr_dynamic,
-          frame_idx,
-          reset_flag,
-          exp_scale,
-          adr_lr,
-          rw,
-          rh,
-        ],
+        dim=(nunit, rw * rh),
+        inputs=[lr_out, tmp, exposure, scale, lr_lens, w_arr, c, adr_lr, rw, rh],
         outputs=[self.lr_instab, self.lr_mu, self.lr_sigma, self.lr_mv_dil, self.lr_struct, self.lr_flags],
         device=self.device,
       )
@@ -1093,18 +1303,22 @@ class Tsr[NWorld: IntVar]:
         assert self.weights is not None
         wp.launch(
           tsr_predict_v2,
-          dim=(self.nworld, pw * ph),
+          dim=(nunit, pw * ph),
           inputs=[
-            lr_hdr,
+            lr_out,
             self.lr_sigma,
             self.lr_mv_dil,
             self.lr_struct,
             self.lr_flags,
             self.history,
             self.hist_len,
-            jitter,
-            frame_idx,
-            exp_scale,
+            tmp,
+            exposure,
+            scale,
+            lr_lens,
+            hr_lens,
+            w_arr,
+            c,
             adr_lr,
             adr_pred,
             adr_hr,
@@ -1125,9 +1339,9 @@ class Tsr[NWorld: IntVar]:
 
       wp.launch(
         tsr_resolve_hr,
-        dim=(self.nworld, ow * oh),
+        dim=(nunit, ow * oh),
         inputs=[
-          lr_hdr,
+          lr_out,
           self.lr_mu,
           self.lr_sigma,
           self.lr_mv_dil,
@@ -1135,11 +1349,15 @@ class Tsr[NWorld: IntVar]:
           self.lr_flags,
           self.pred1,
           self.pred2,
-          jitter,
-          frame_idx,
-          reset_flag,
-          exp_scale,
+          tmp,
+          exposure,
+          scale,
+          lr_lens,
+          hr_lens,
+          w_arr,
           1 if self.neural else 0,
+          write_flag,
+          c,
           adr_lr,
           adr_pred,
           adr_hr,
@@ -1150,7 +1368,65 @@ class Tsr[NWorld: IntVar]:
           ow,
           oh,
         ],
-        outputs=[self.history, self.hist_len, out_buf],
+        outputs=[self.history, self.hist_len, hr_target],
         device=self.device,
       )
+
+  def step(
+    self,
+    *,
+    lr_hdr: wp.array[wp.vec3, [int, int]],
+    lr_depth: wp.array[float, [int, int]],
+    lr_motion: wp.array[wp.vec2, [int, int]],
+    lr_flow_status: wp.array[wp.uint8, [int, int]],
+    lr_prev_gz: wp.array[wp.float16, [int, int, int]],
+    lr_dynamic: wp.array[wp.uint8, [int, int]],
+    jitter: wp.array[wp.vec2, [int]],
+    frame_idx: wp.array[int, [int]],
+    reset_flag: wp.array[wp.uint8, [int]],
+    exp_scale: wp.array[float, [int]],
+    hr_out: wp.array[wp.vec3, [int, int]] | None = None,
+  ) -> wp.array[wp.vec3, [int, int]]:
+    """Standalone tensor wrapper executing the production `run()` kernels on raw Warp arrays."""
+    out_buf = self.hr_out if hr_out is None else hr_out
+    lr_tbl = OutputTable()
+    lr_tbl.hdr = wp.uint64(lr_hdr.ptr)
+    lr_tbl.depth = wp.uint64(lr_depth.ptr)
+    lr_tbl.flow_status = wp.uint64(lr_flow_status.ptr)
+    lr_tbl.world_skip = self._no_skip
+    lr_arr = OutputArrays()
+    lr_arr.table = lr_tbl
+    lr_arr.rows, lr_arr.row = lr_hdr.shape[0], lr_hdr.shape[1]
+    lr_arr.bits = OUT_HDR | OUT_DEPTH | OUT_FLOW_STATUS
+    lr_arr.half = 0
+
+    hr_tbl = OutputTable()
+    hr_tbl.hdr = wp.uint64(out_buf.ptr)
+    hr_tbl.world_skip = self._no_skip
+    hr_arr = OutputArrays()
+    hr_arr.table = hr_tbl
+    hr_arr.rows, hr_arr.row = out_buf.shape[0], out_buf.shape[1]
+    hr_arr.bits = OUT_HDR
+    hr_arr.half = 0
+
+    tmp = Temporal()
+    tmp.frame = frame_idx
+    tmp.count = self._step_count
+    tmp.gz = lr_prev_gz
+    tmp.motion = lr_motion
+    tmp.reset_history = reset_flag
+    tmp.jitter = jitter
+    tmp.dynamic_mask = lr_dynamic
+    tmp.flags = 0
+
+    self.run(
+      lr_arr,
+      tmp,
+      exp_scale,
+      self._step_lr_lens,
+      self._step_hr_lens,
+      hr_out=hr_arr,
+      auto_scale=self._ones,
+      write_hr_hdr=True,
+    )
     return out_buf

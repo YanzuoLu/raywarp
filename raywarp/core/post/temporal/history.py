@@ -177,9 +177,12 @@ def _update_jitter(
 @wp.kernel
 def _detect_camera_cuts(
   # In:
+  pos: wp.array2d[wp.vec3],
   rot: wp.array2d[wp.mat33],
   fovy: wp.array2d[float],
   prev: wp.array2d[PrevCamera],
+  skip: wp.array1d[bool],
+  cut_dist_sq: float,
   # In / Out:
   frame: wp.array1d[int],
   count: wp.array2d[int],
@@ -187,10 +190,11 @@ def _detect_camera_cuts(
   auto_view: wp.array1d[float],
 ):
   """Detects unambiguous single-frame camera cuts (forward axis flip >= 90 deg, up axis flip
-  >= 120 deg, or fovy jump > 2x) on device with zero host syncs (CUDA-graph capturable) and
-  restarts that view's temporal count (and auto-exposure when present)."""
+  >= 120 deg, fovy jump > 2x, or scale-aware translation teleport when `cut_dist_sq > 0`) on device
+  with zero host syncs (CUDA-graph capturable), skipping `skip[w]` worlds, and restarts that view's
+  temporal count (and auto-exposure when present)."""
   w, c = wp.tid()
-  if count[w, c] == 0:
+  if skip[w % skip.shape[0]] or count[w, c] == 0:
     return
   pr = prev[w, c].rot
   cr = rot[w, c]
@@ -199,7 +203,8 @@ def _detect_camera_cuts(
   pf = prev[w, c].fovy
   cf = fovy[w % fovy.shape[0], c]
   fovy_jump = pf > 0.0 and cf > 0.0 and (cf > 2.0 * pf or pf > 2.0 * cf)
-  if z_dot <= 0.0 or y_dot <= -0.5 or fovy_jump:
+  pos_jump = cut_dist_sq > 0.0 and wp.length_sq(pos[w, c] - prev[w, c].pos) > cut_dist_sq
+  if z_dot <= 0.0 or y_dot <= -0.5 or fovy_jump or pos_jump:
     count[w, c] = 0
     if count.shape[1] == 1:
       frame[w] = 0
@@ -381,6 +386,9 @@ class History[NWorld: IntVar]:
     tsr: bool = False,
     auto_valid: wp.array[wp.int32, [int, int]] | None = None,
     auto_view: wp.array[float, [int]] | None = None,
+    world_skip: wp.array[bool, [int]] | None = None,
+    cut_dist: float = 0.0,
+    static_cameras: bool = False,
   ) -> None:
     """Before the render: previous-pose buffers, automatic hard camera-cut detection, per-world
     TAA Halton jitter and temporal flags."""
@@ -389,14 +397,18 @@ class History[NWorld: IntVar]:
     if not self._cameras_known:
       # A first frame reprojects through its own cameras (no motion).
       self._store_cameras(frame, camera_pos, camera_rot, skip=self._no_skip)
-    else:
+    elif not static_cameras:
+      skip = self._no_skip if world_skip is None else world_skip
       wp.launch(
         _detect_camera_cuts,
         dim=(self.nworld, self.ncam),
         inputs=[
+          camera_pos,
           camera_rot,
           frame.camera_fovy,
           self.struct.prev_camera,
+          skip,
+          float(cut_dist * cut_dist) if cut_dist > 0.0 else 0.0,
           self.struct.frame,
           self.struct.count,
           self._no_auto_valid if auto_valid is None else auto_valid,

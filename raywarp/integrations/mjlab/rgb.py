@@ -264,21 +264,26 @@ class MjlabRgbRenderer:
     NumPy array, or int sequence; zero host sync on CUDA with stream ordering)."""
     target: object = env_ids
     if isinstance(env_ids, torch.Tensor):
+      if env_ids.is_floating_point() or env_ids.is_complex():
+        raise TypeError(f"reset(env_ids): expected bool or integer tensor, got {env_ids.dtype}")
       t = env_ids.contiguous()
       if t.dtype not in (torch.bool, torch.int32, torch.int64):
         t = t.to(dtype=torch.int32)
       if self._is_cuda:
         if t.device != self._storage.device:
           t = t.to(device=self._storage.device, non_blocking=True)
-        stream = torch.cuda.current_stream(self._storage.device)
-        producer = wp.get_stream(self.renderer.device)
-        producer.wait_stream(wp.stream_from_torch(stream))
-        self.renderer.reset_worlds(wp.from_torch(t))
-        stream.wait_stream(wp.stream_to_torch(producer))
-        return
-      if t.device.type != "cpu":
-        t = t.cpu()
-      target = wp.from_torch(t)
+        target = wp.from_torch(t)
+      else:
+        if t.device.type != "cpu":
+          t = t.cpu()
+        target = wp.from_torch(t)
+    if self._is_cuda:
+      stream = torch.cuda.current_stream(self._storage.device)
+      producer = wp.get_stream(self.renderer.device)
+      producer.wait_stream(wp.stream_from_torch(stream))
+      self.renderer.reset_worlds(target)  # type: ignore[arg-type]
+      stream.wait_stream(wp.stream_to_torch(producer))
+      return
     self.renderer.reset_worlds(target)  # type: ignore[arg-type]
 
   def wait_for_rgb(self) -> None:

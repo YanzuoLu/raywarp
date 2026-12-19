@@ -111,21 +111,25 @@ class FloatOutput:
 
   Attributes:
     dtype: "float32" or "float16" (half the bytes; values beyond 65504 become inf).
-    sqrt: float16 storing sqrt(value) per channel (needs dtype "float16"): the deferred display's
-      internal HDR image when "hdr" is not requested (`RenderSettings.written_outputs`; never a
-      user view). 3.7e-9 .. 4.3e9 at 2^-10 relative precision whatever the exposure, half the
-      bytes of float32.
   """
 
   dtype: Precision = "float32"
-  sqrt: bool = False
+  # Internal-only flag set by `internal_sqrt_hdr()` for the deferred display's internal sqrt-FP16
+  # HDR buffer (`OUT_HDR_SQRT`): never exposed as a public constructor parameter.
+  sqrt: bool = dataclasses.field(default_factory=lambda: False, init=False, repr=False)
 
   def __post_init__(self) -> None:
     """Validates the fields (ValueError; `Outputs.parse` names the output, a spec built directly
     is named by its type: it serves every float output)."""
     validate(self, "FloatOutput")
-    if self.sqrt and self.dtype != "float16":
-      raise ValueError('FloatOutput(sqrt=True) needs dtype="float16"')
+
+
+def internal_sqrt_hdr() -> FloatOutput:
+  """Internal sqrt-FP16 HDR spec (`OUT_HDR_SQRT`) used by deferred display when user `outputs.hdr`
+  is not requested (3.7e-9 .. 4.3e9 at 2^-10 relative precision, half the bytes of float32)."""
+  spec = FloatOutput(dtype="float16")
+  object.__setattr__(spec, "sqrt", True)
+  return spec
 
 
 @final

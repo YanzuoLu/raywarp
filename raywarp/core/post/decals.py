@@ -51,7 +51,6 @@ class Decal:
       are rejected).
     color: linear RGB colour and alpha opacity `(r, g, b, a)`.
     roughness: target perceptual roughness in `[0, 1]` (`< 0`: leave surface roughness unchanged).
-    metallic: target metalness in `[0, 1]` (`< 0`: leave surface metalness unchanged).
     angle_cos: minimum `dot(surface_normal, forward)` required for projection.
     fade_edge: feather width along OBB boundaries in `[0, 0.5]`.
   """
@@ -64,7 +63,6 @@ class Decal:
   forward: wp.vec3
   color: wp.vec4
   roughness: wp.float32
-  metallic: wp.float32
   angle_cos: wp.float32
   fade_edge: wp.float32
 
@@ -76,13 +74,12 @@ def make_decal(
   *,
   rot: Floats[[3, 3]] | None = None,
   roughness: float = -1.0,
-  metallic: float = -1.0,
   angle_deg: float = 60.0,
   fade_edge: float = 0.05,
 ) -> Decal:
   """Builds a `Decal` struct from world position `pos`, full OBB extents `size = (sx, sy, sz)`,
   rotation matrix `rot` (3x3, defaults to identity where `+Z` is the projection normal), linear
-  RGBA `color`, optional roughness/metallic override, angle cutoff [deg], and edge feather."""
+  RGBA `color`, optional roughness override, angle cutoff [deg], and edge feather."""
   r = np.eye(3, dtype=np.float64) if rot is None else np.asarray(rot, dtype=np.float64).reshape(3, 3)
   sx, sy, sz = (max(float(s), 1.0e-5) for s in size)
   p = np.asarray(pos, dtype=np.float64).reshape(3)
@@ -104,7 +101,6 @@ def make_decal(
   d.forward = wp.vec3(float(fwd[0]), float(fwd[1]), float(fwd[2]))
   d.color = wp.vec4(float(color[0]), float(color[1]), float(color[2]), float(color[3]))
   d.roughness = float(roughness)
-  d.metallic = float(metallic)
   d.angle_cos = float(math.cos(math.radians(angle_deg)))
   d.fade_edge = float(max(min(fade_edge, 0.5), 0.0))
   return d
@@ -403,10 +399,10 @@ def _sort_tiles(
   if w < 0:
     return
   row = w * ncam + c_id if ncam > 1 else w
-  count = wp.min(tile_counts[row, tidx], wp.static(MAX_DECALS_PER_TILE))
-  if count <= 1:
+  raw_count = tile_counts[row, tidx]
+  if raw_count <= 1 or raw_count > wp.static(MAX_DECALS_PER_TILE):
     return
-  for i in range(1, count):
+  for i in range(1, raw_count):
     key = tile_ids[row, tidx, i]
     j = i - 1
     while j >= 0 and tile_ids[row, tidx, j] > key:
@@ -441,9 +437,11 @@ def _apply_decals(
   if use_skip != 0 and world_skip[w % world_skip.shape[0]]:
     return
   tidx = (y // wp.static(DECAL_TILE)) * tiles_x + (x // wp.static(DECAL_TILE))
-  count = wp.min(tile_counts[w, tidx], wp.static(MAX_DECALS_PER_TILE))
-  if count <= 0:
+  raw_count = tile_counts[w, tidx]
+  if raw_count <= 0:
     return
+  overflow = raw_count > wp.static(MAX_DECALS_PER_TILE)
+  count = decals.shape[1] if overflow else raw_count
   nrm = normal[w, y, x]
   if wp.length_sq(nrm) < 1.0e-6:
     return
@@ -454,7 +452,7 @@ def _apply_decals(
   if write_roughness != 0:
     r = roughness_buf[w, y, x]
   for k in range(count):
-    di = tile_ids[w, tidx, k]
+    di = k if overflow else tile_ids[w, tidx, k]
     d = decals[w % decals.shape[0], di]
     hit, _uv, alpha = eval_decal_at(d, pos, nrm)
     if hit:
@@ -498,9 +496,11 @@ def _apply_decals_flat_batched(
     return
   row = w * ncam + c_id
   tidx = (y // wp.static(DECAL_TILE)) * tiles_x + (x // wp.static(DECAL_TILE))
-  count = wp.min(tile_counts[row, tidx], wp.static(MAX_DECALS_PER_TILE))
-  if count <= 0:
+  raw_count = tile_counts[row, tidx]
+  if raw_count <= 0:
     return
+  overflow = raw_count > wp.static(MAX_DECALS_PER_TILE)
+  count = decals.shape[1] if overflow else raw_count
   adr = lens[c_id].adr + y * width + x
   nrm = normal[w, adr]
   if wp.length_sq(nrm) < 1.0e-6:
@@ -512,7 +512,7 @@ def _apply_decals_flat_batched(
   if write_roughness != 0:
     r = roughness_buf[w, adr]
   for k in range(count):
-    di = tile_ids[row, tidx, k]
+    di = k if overflow else tile_ids[row, tidx, k]
     d = decals[w % decals.shape[0], di]
     hit, _uv, alpha = eval_decal_at(d, pos, nrm)
     if hit:

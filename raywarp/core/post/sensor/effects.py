@@ -1052,7 +1052,7 @@ def range_pass(
     state = wp.rand_init(seeds.pixel_seed(frame_seed(seed, frame, w), w, adr), wp.static(_DEPTH_STREAM))
     zn = z + wp.randn(state) * range_sigma(params.range_noise, z)
     y = i // width
-    drop, state = dropped(params, clean_depth, w, lens.adr, i - y * width, y, width, cams.camera_res[cam][1], state)
+    drop, state = dropped(params, clean_depth, w, lens.adr, i - y * width, y, width, cams.camera_res[c_id][1], state)
     if (
       not drop
       and z >= params.min_depth

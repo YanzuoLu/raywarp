@@ -21,7 +21,7 @@ from typing import Final, final
 import numpy as np
 import warp as wp
 
-from raywarp.core.kernels.abi.structs import Lens
+from raywarp.core.kernels.abi.structs import WANT_RGB, Lens
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.post.display.helpers import focal_length_y_px as _focal_length_y_px
 from raywarp.core.post.display.helpers import unit_world as _unit_world
@@ -156,6 +156,7 @@ def _sss_pass_flat(  # noqa: PLR0915 (separable Burley SSS kernel with batched c
   intrinsics: wp.array2d[wp.vec4],
   kernel_w: wp.array1d[wp.vec4],
   worlds: wp.array1d[int],
+  world_skip: wp.array1d[bool],
   src_adr: int,
   dst_adr: int,
   depth_adr: int,
@@ -194,7 +195,9 @@ def _sss_pass_flat(  # noqa: PLR0915 (separable Burley SSS kernel with batched c
     d_adr = dst_adr
     z_adr = depth_adr
   w = _unit_world(worlds, unit)
-  if w < 0:
+  if w < 0 or (world_skip.shape[0] > 0 and world_skip[w % world_skip.shape[0]]):
+    return
+  if (cam < 0 or use_lens != 0) and (lens[c_id].wants & wp.static(WANT_RGB)) == 0:
     return
   pix = y * width + x
   sidx = s_adr + pix
@@ -289,6 +292,7 @@ class SeparableSSS:
     self._no_lens: wp.array[Lens, [int]] = wp.zeros(1, dtype=Lens, device=self.device)
     self._no_intrinsics: wp.array[wp.vec4, [int, int]] = wp.zeros((1, 1), dtype=wp.vec4, device=self.device)
     self._no_worlds: wp.array[int, [int]] = wp.zeros(0, dtype=int, device=self.device)
+    self._no_skip: wp.array[bool, [int]] = wp.zeros(1, dtype=bool, device=self.device)
     self._falloff: tuple[float, float, float] | None = None
     self._kernel_w: wp.array[wp.vec4, [int]] = wp.zeros(SSS_TAPS, dtype=wp.vec4, device=self.device)
 
@@ -352,6 +356,7 @@ class SeparableSSS:
     fy_px: float | None = None,
     depth_tol: float = 0.02,
     worlds: wp.array[int, [int]] | None = None,
+    world_skip: wp.array[bool, [int]] | None = None,
     nunit: int | None = None,
   ) -> None:
     """Applies 2-pass (H+V, 11-tap) separable Burley SSS in-place to flat 2D linear HDR `hdr`."""
@@ -365,6 +370,7 @@ class SeparableSSS:
     lens_arr = self._no_lens if lens is None else lens
     intr_arr = self._no_intrinsics if intrinsics is None else intrinsics
     w_arr = self._no_worlds if worlds is None else worlds
+    skip_arr = self._no_skip if world_skip is None else world_skip
     n_u = (w_arr.shape[0] or self.nworld) if nunit is None else nunit
     use_seg = 0 if seg is None else 1
     use_mask = 0 if mask is None else 1
@@ -390,6 +396,7 @@ class SeparableSSS:
         intr_arr,
         kw,
         w_arr,
+        skip_arr,
         p1_src_adr,
         p1_dst_adr,
         adr,
@@ -424,6 +431,7 @@ class SeparableSSS:
         intr_arr,
         kw,
         w_arr,
+        skip_arr,
         p2_src_adr,
         p2_dst_adr,
         adr,

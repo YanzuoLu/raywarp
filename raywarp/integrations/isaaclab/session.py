@@ -322,7 +322,9 @@ class CameraSession:
     if array.shape != (self.config.nworld,) or array.dtype != dtype:
       raise ValueError(f"{name} must have shape ({self.config.nworld},) and dtype {dtype}, got {array.shape} {array.dtype}")
 
-  def reset(self, env_ids: Sequence[int] | wp.array[wp.int32, [int]] | None = None) -> None:
+  def reset(
+    self, env_ids: Sequence[int] | wp.array[wp.int32, [int]] | wp.array[wp.int64, [int]] | None = None
+  ) -> None:
     """Reset the selected environments' histories (of every camera of the group: an environment
     resets as a whole). Device ids are Isaac-validated, out-of-range ids skipped, never
     downloaded; host sequences are bounds-checked."""
@@ -333,13 +335,11 @@ class CameraSession:
     selected = self.group.history_mask()
     if isinstance(env_ids, wp.array):
       check_device(r.device, env_ids=env_ids)
-      if env_ids.ndim != 1 or env_ids.dtype != wp.int32:
-        raise ValueError("reset env_ids must be a one-dimensional int32 array")
-      if selected.size:
-        selected.zero_()
-        if env_ids.size:
-          wp.launch(kernels.reset_mask, dim=env_ids.size, inputs=[env_ids], outputs=[selected], device=r.device)
-        r.reset_history(selected)
+      if env_ids.ndim != 1 or env_ids.dtype not in (wp.int32, wp.int64):
+        raise ValueError("reset env_ids must be a one-dimensional int32 or int64 array")
+      if env_ids.size == 0 or not selected.size:
+        return
+      r.reset_worlds(env_ids)
       return
     ids = [arguments.check_int("env_id", i, low=0, high=self.config.nworld - 1) for i in env_ids]
     if ids and selected.size:
