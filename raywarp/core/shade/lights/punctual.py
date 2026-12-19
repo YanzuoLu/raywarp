@@ -184,7 +184,7 @@ class LightCore(Protocol):
 
 
 class RichLightFields(LightCore, Protocol):
-  """Light fields read by inline rich shading (`Lights` / `RichLights`, omitting `ies`/`extras`)."""
+  """Light fields read by inline rich shading (`Lights` / `RichLights`, plus `ies`/`extras`)."""
 
   hot: wp.array2d[LightHot]
   grid_origin: wp.vec3
@@ -196,8 +196,10 @@ class RichLightFields(LightCore, Protocol):
   grid_far: wp.array[wp.vec3]
   ltc_minv: wp.Texture2D
   ltc_mag: wp.Texture2D
+  ies: IesTable
   visible: wp.array[wp.vec2i]
   nvisible: wp.int32
+  extras: wp.array1d[LightExtras]
 
 
 def falloff_floor(scale: float) -> float:
