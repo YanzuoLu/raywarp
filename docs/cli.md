@@ -42,9 +42,6 @@ raywarp warmup --backend software     # force Software BVH warmup on an RT-core 
 
 `raywarp view` serves an interactive viewer from the GPU machine. Pick a scene, change any setting live, fly around, and inspect frame times and kernel activity.
 
-<!-- SHOWCASE: cli/viewer.webp (docs/assets/SHOTS.md) -->
-![raywarp view in a browser](assets/cli/viewer.webp)
-
 ```bash
 pip install "raywarp[viewer,usd,gltf,mujoco]"
 raywarp view office.usd robot/scene.xml helmet.glb --scenes-dir ~/scenes   # any .rayw / USD / glTF / MJCF

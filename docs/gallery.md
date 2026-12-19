@@ -81,6 +81,4 @@ Cut from the release video's footage (1920x1080, recorded on an RTX PRO 6000; la
 
 - **mjlab**: raywarp is an RGB backend of mjlab's camera sensors (`RaywarpCameraSensorCfg`, [quickstart](quickstart.md#mjlab)); no demo here (it needs a CUDA device and mjlab).
 - **Isaac Lab**: pick raywarp as a camera's renderer with `RaywarpRendererCfg` ([quickstart](quickstart.md#isaac-lab)); no demo (it needs an Isaac Lab install).
-- **Web viewer**: `raywarp view SCENE` opens any scene in the browser ([CLI](cli.md)); the clip is a screen recording.
-
-[![The web viewer](assets/gallery/web_viewer.webp)](assets/gallery/web_viewer.mp4)
+- **Web viewer**: `raywarp view SCENE` opens any scene interactively in the browser with live settings, camera navigation, and kernel timing ([CLI](cli.md)).
