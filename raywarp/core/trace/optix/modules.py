@@ -15,6 +15,7 @@ import hashlib
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Generator
 from typing import TYPE_CHECKING, Final
 
@@ -26,8 +27,9 @@ if TYPE_CHECKING:
   from raywarp.core.trace.optix.context import DeviceContext, OptixObject
 
 _LOCK: Final = threading.Lock()
-# The in-process lock of each module being created (by `digest`).
-_CREATING: Final[dict[str, threading.Lock]] = {}
+# The in-process lock of each module currently being created (by `digest`); weak so unused locks
+# are collected automatically instead of growing unboundedly over long processes.
+_CREATING: Final[weakref.WeakValueDictionary[str, threading.Lock]] = weakref.WeakValueDictionary()
 # Seconds between two tries of a held module lock while a creation can be cancelled.
 _POLL_S: Final = 0.05
 _PROGRESS_FIRST_S: Final = 3.0
@@ -87,7 +89,10 @@ def _exclusive(name: str, stop: threading.Event | None) -> Generator[None]:
   cache directory; none with caching off). A set `stop` ends the wait for another holder
   (RuntimeError): a cancelled creation does not wait out another process's."""
   with _LOCK:
-    lock = _CREATING.setdefault(name, threading.Lock())
+    lock = _CREATING.get(name)
+    if lock is None:
+      lock = threading.Lock()
+      _CREATING[name] = lock
   while not lock.acquire(timeout=_POLL_S):
     _check(stop)
   try:

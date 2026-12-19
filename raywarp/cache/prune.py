@@ -32,7 +32,7 @@ from typing import Final, final
 from raywarp.cache.paths import cache_dir
 
 # The pruned caches: directory -> whether an entry is one of its sub-directories (else its files).
-CACHES: Final = {"bakes": False, "textures": False, "ptx": False, "emissive": False, "gltf": True}
+CACHES: Final = {"bakes": False, "textures": False, "ptx": False, "emissive": False, "mdl": False, "gltf": True}
 _SKIPPED: Final = (".lock", ".partial", ".tmp")
 _GB: Final = 1 << 30
 
@@ -109,8 +109,10 @@ def _remove(p: Path) -> bool:
 
 
 def entries_of(root: Path) -> Iterator[Entry]:
-  """The entries of the pruned caches under `root` (`CACHES`, plus the `.rayw` files in `root`)."""
+  """The entries of the pruned caches under `root` (`CACHES`, plus `.rayw` and `code-*.json`
+  files in `root`)."""
   yield from (_entry((p,)) for p in _files(root, "*.rayw"))
+  yield from (_entry((p,)) for p in _files(root, "code-*.json"))
   for name, directories in CACHES.items():
     folder = root / name
     if directories:

@@ -759,12 +759,12 @@ def rich_module_record(
 
 def rich_ptx_key(arch: int, kind: RichKind = RICH_KIND_REFL) -> str:
   """Cache key of split lazy rich companion OptiX PTX (`refl`/`bounce`/`glass`/`glass_bounce`/`spp`)
-  for `arch` (automatically invalidated whenever any device source changes)."""
+  for `arch` (automatically invalidated on AST-normalized rich device source changes)."""
   inc = intrinsics.include_dir()
   parts = (
     f"thin_fast_{kind}_optix_v6",
     arch,
-    optix_device_source_digest(),
+    optix_device_source_digest("rich"),
     wp.config.version,
     (wp.config.mode, wp.config.optimization_level, wp.config.verify_fp, wp.config.verify_cuda, wp.config.lineinfo),
     intrinsics.header_version(inc) if inc is not None else None,
@@ -3372,8 +3372,8 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
     area_on = (p.lit.bits & wp.static(toggles.CLASS_AREA)) != 0
     coated = (p.trace_flags & wp.static(RICH_COATED)) != 0
     soft_on = (p.trace_flags & wp.static(RICH_SOFT_SHADOWS)) != 0
-    filt_on = (not wp.static(is_spp)) and (p.soft_filter != 0)
-    compact_on = (not wp.static(is_spp)) and (p.shadow_compact != 0)
+    filt_on = wp.static((not is_spp) and (not is_glass)) and (p.soft_filter != 0)
+    compact_on = wp.static((not is_spp) and (not is_glass)) and (p.shadow_compact != 0)
     ltc_t1 = wp.vec3(0.0)
     ltc_m = wp.vec4(0.0)
     ltc_spec = wp.vec3(0.0)
@@ -3493,7 +3493,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
         unsh_sum = unsh_sum + c
 
       # `iso-native` shadow-edge temporal compaction: skip settled unanimous interior casters!
-      if wp.static(not is_spp):
+      if wp.static((not is_spp) and (not is_glass)):
         if compact_on and write_soft and (not is_next) and j < wp.static(shadow_compaction.COMPACT_MAX_LIGHTS):
           j_bit = wp.uint32(1) << wp.uint32(j)
           s_lit = (settled_packed & j_bit) != wp.uint32(0)
@@ -3545,9 +3545,9 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
               continue
 
       # Bound-folded 1- or 2-ray IGN blue-noise + blocker-distance contact-hardening (1 or 2).
-      # Gated on `write_soft` so non-filterable glass / refracted layers never receive raw
-      # unfiltered 1-SPP blue-noise shadow stipple (Issue A).
-      if filt_on and write_soft and not is_next:
+      # Gated statically on `not (is_spp or is_glass)` so non-filterable glass / refracted layers
+      # never compile or run 1-SPP shadow-filter code or carry extra `optixTrace` continuations.
+      if wp.static((not is_spp) and (not is_glass)) and filt_on and write_soft and not is_next:
         is_soft_1 = bool(False)
         if is_area:
           is_soft_1 = True
@@ -3632,7 +3632,12 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
             vis = wp.vec3(1.0)
           vis_hi = wp.max(vis[0], wp.max(vis[1], vis[2]))
           vis_lo = wp.min(vis[0], wp.min(vis[1], vis[2]))
-          if compact_on and write_soft and j < wp.static(shadow_compaction.COMPACT_MAX_LIGHTS):
+          if (
+          wp.static((not is_spp) and (not is_glass))
+          and compact_on
+          and write_soft
+          and j < wp.static(shadow_compaction.COMPACT_MAX_LIGHTS)
+        ):
             j_bit = wp.uint32(1) << wp.uint32(j)
             if vis_lo >= 0.999:
               cur_lit_mask = cur_lit_mask | j_bit
@@ -3669,6 +3674,13 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
         sh_dist = wp.static(UNBOUNDED_SHADOW_DIST)
         if area_on and is_area:
           to_c = al.center - sh_origin
+          if wp.dot(to_c, normal) <= 0.0:
+            to_c = area_lights.horizon_fallback_point(al, normal) - sh_origin
+            if wp.dot(to_c, normal) <= 0.0:
+              acc = acc + c
+              if track_vis:
+                shad_sum = shad_sum + c
+              continue
           d = wp.length(to_c)
           if d <= 0.0:
             acc = acc + c
@@ -3688,7 +3700,12 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
           sh_dir = to_t / wp.max(d, 1.0e-12)
           sh_dist = d * wp.static(area_lights.SHADOW_END)
         vis_h = _rich_vis_ray(p, worldid, sh_origin, sh_dir, sh_dist, use_translucent_shadow)
-        if compact_on and write_soft and j < wp.static(shadow_compaction.COMPACT_MAX_LIGHTS):
+        if (
+          wp.static((not is_spp) and (not is_glass))
+          and compact_on
+          and write_soft
+          and j < wp.static(shadow_compaction.COMPACT_MAX_LIGHTS)
+        ):
           j_bit = wp.uint32(1) << wp.uint32(j)
           if wp.min(vis_h[0], wp.min(vis_h[1], vis_h[2])) >= 0.999:
             cur_lit_mask = cur_lit_mask | j_bit
@@ -3797,7 +3814,12 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
       if is_next:
         next_contrib = contrib
       else:
-        if compact_on and write_soft and j < wp.static(shadow_compaction.COMPACT_MAX_LIGHTS):
+        if (
+          wp.static((not is_spp) and (not is_glass))
+          and compact_on
+          and write_soft
+          and j < wp.static(shadow_compaction.COMPACT_MAX_LIGHTS)
+        ):
           j_bit = wp.uint32(1) << wp.uint32(j)
           if wp.min(vis_avg[0], wp.min(vis_avg[1], vis_avg[2])) >= 0.999:
             cur_lit_mask = cur_lit_mask | j_bit
@@ -3827,26 +3849,27 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
         acc = res_k1 + (res_k - res_k1) * margin
       else:
         acc = res_k
-    sh_compact_ptr = _rich_aux(p, wp.static(AUX_SH_COMPACT_PTR))
-    if compact_on and write_soft and sh_compact_ptr != wp.uint64(0):
-      ptrs_w = wp.array(ptr=sh_compact_ptr, dtype=wp.uint64, shape=(wp.static(shadow_compaction.PTR_COUNT),))
-      n_slots = p.cams.camera_pos.shape[0] * p.nray
-      wp.array(ptr=ptrs_w[wp.static(shadow_compaction.PTR_CUR_MASK)], dtype=wp.uint32, shape=(n_slots,))[
-        worldid * p.nray + adr
-      ] = cur_lit_mask | (cur_dark_mask << wp.uint32(16))
-    if filt_on and write_soft:
-      st_s = int(0)
-      if any_soft:
-        if saw_lit and saw_dark:
-          st_s = 3
-        elif saw_lit:
-          st_s = 1
-        else:
-          st_s = 2
-      pen_out = wp.where(pen_w_sum > 1.0e-9, pen_num / wp.max(pen_w_sum, 1.0e-9), 0.0)
-      _rich_store_soft_buf(
-        p, worldid, adr, soft_acc, soft_unsh, pen_out, hit_dist, normal, st_s
-      )
+    if wp.static((not is_spp) and (not is_glass)):
+      sh_compact_ptr = _rich_aux(p, wp.static(AUX_SH_COMPACT_PTR))
+      if compact_on and write_soft and sh_compact_ptr != wp.uint64(0):
+        ptrs_w = wp.array(ptr=sh_compact_ptr, dtype=wp.uint64, shape=(wp.static(shadow_compaction.PTR_COUNT),))
+        n_slots = p.cams.camera_pos.shape[0] * p.nray
+        wp.array(ptr=ptrs_w[wp.static(shadow_compaction.PTR_CUR_MASK)], dtype=wp.uint32, shape=(n_slots,))[
+          worldid * p.nray + adr
+        ] = cur_lit_mask | (cur_dark_mask << wp.uint32(16))
+      if filt_on and write_soft:
+        st_s = int(0)
+        if any_soft:
+          if saw_lit and saw_dark:
+            st_s = 3
+          elif saw_lit:
+            st_s = 1
+          else:
+            st_s = 2
+        pen_out = wp.where(pen_w_sum > 1.0e-9, pen_num / wp.max(pen_w_sum, 1.0e-9), 0.0)
+        _rich_store_soft_buf(
+          p, worldid, adr, soft_acc, soft_unsh, pen_out, hit_dist, normal, st_s
+        )
     return acc
 
   if need_bounce_shader:
@@ -3936,9 +3959,25 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
                   pli = p.geo.cut.instance_emitter_light[r_hit.instance_id]
                   if pli >= 0:
                     panel = punctual.fetch(p.lit, worldid, pli)
-                    if panel.active and wp.dot(sh_origin - panel.pos, panel.dir) > 0.0:
+                    is_planar = panel.shape == wp.static(area_lights.SHAPE_RECT) or panel.shape == wp.static(
+                      area_lights.SHAPE_DISK
+                    )
+                    emits_toward = (not is_planar) or wp.dot(sh_origin - panel.pos, panel.dir) > 0.0
+                    if panel.active and emits_toward:
                       if _rich_light_is_exact(p, worldid, pli, sh_origin, src_normal):
                         r_emissive = wp.vec3(0.0)
+                    elif is_planar and pli > 0:
+                      # Two-sided panels emit adjacent opposite-facing lights `(pli - 1, pli)`
+                      # mapped onto `instance_emitter_light[inst] = pli`; check sibling `pli - 1`.
+                      prev_panel = punctual.fetch(p.lit, worldid, pli - 1)
+                      if (
+                        prev_panel.active
+                        and prev_panel.shape == panel.shape
+                        and wp.dot(prev_panel.dir, panel.dir) < -0.99
+                        and wp.dot(sh_origin - prev_panel.pos, prev_panel.dir) > 0.0
+                      ):
+                        if _rich_light_is_exact(p, worldid, pli - 1, sh_origin, src_normal):
+                          r_emissive = wp.vec3(0.0)
               r_emitted = emission_radiance(r_emissive, world_exp, ep.relative_emission)
               if coated:
                 r_emitted = surface.coat_emission(r_lobes, r_emitted)
@@ -3965,9 +4004,9 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
                 r_far = wp.vec3(0.0)
                 if r_grid_on:
                   r_cell, r_start, r_end, r_far = _rich_cell_range(p.lit, worldid, r_pt, r_normal)
-                r_kcap = wp.where(r_cap_on, wp.min(p.geo.rt.hit_light_cap, 4), 0)
+                r_kcap = wp.where(r_cap_on, wp.min(p.geo.rt.hit_light_cap, wp.static(RICH_LIGHT_CAP_MAX)), 0)
                 if r_kcap > 0 and (r_end - r_start) > r_kcap:
-                  r_top, r_ntop, r_rem, _r_nli, _r_wy, _r_ny = _rich_rank_top4(
+                  r_top, r_ntop, r_rem, _r_nli, _r_wy, _r_ny = _rich_rank_top(
                     p.lit, worldid, r_cell, r_start, r_end, r_kcap, r_far, r_pt, r_normal
                   )
                   r_rad = r_rad + _rich_far_remainder(r_rem, r_lobes, coated)
@@ -4438,11 +4477,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
       adr = camera.buffer_index(pix)
       cam_adr_sh = wp.where((p.trace_flags & wp.static(RICH_SOFT_SHADOWS)) != 0, pix.lens.adr, 0)
       cam_w_sh = wp.where((p.trace_flags & wp.static(RICH_SOFT_SHADOWS)) != 0, pix.width, 0)
-      need_px = (
-        p.soft_filter != 0
-        or p.shadow_compact != 0
-        or (p.trace_flags & wp.static(RICH_SOFT_SHADOWS | RICH_TAA_MOTION)) != 0
-      )
+      need_px = (p.trace_flags & wp.static(RICH_SOFT_SHADOWS)) != 0
       px_py = wp.where(need_px, (pix.py << 16) | (pix.px & 0xFFFF), 0)
       want_rgb = has_color and pix.want_rgb
       want_depth = pix.want_depth and out_on(p.out.bits, wp.static(OUT_DEPTH))
@@ -4611,9 +4646,11 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
               )
             if want_surf_aovs:
               emitted_aov = emitted
-              if coated and out_on(p.out.bits, wp.static(OUT_EMISSION)):
+              if coated and out_on(p.out.bits, wp.static(OUT_EMISSION)) and surf.clearcoat > 0.0 and surf.coat_openpbr:
                 nov_aov = wp.max(wp.dot(normal, -cur_dir), 1.0e-4)
-                emitted_aov = surface.coat_emission(lobes_fn(p.env.dfg_lut, surf, nov_aov), emitted_aov)
+                t2 = material.coat_transmittance(surf.coat_color, wp.max(surf.coat_ior, 1.0e-3), nov_aov, nov_aov)
+                single = wp.vec3(wp.sqrt(t2[0]), wp.sqrt(t2[1]), wp.sqrt(t2[2]))
+                emitted_aov = wp.cw_mul(emitted_aov, wp.vec3(1.0 - surf.clearcoat) + single * surf.clearcoat)
               _rich_write_surface_aovs(
                 p.out, worldid, adr, surf.base_color, normal, surf.perceptual_roughness, surf.metallic, emitted_aov
               )
@@ -4671,11 +4708,6 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
           px_s = px_py & 0xFFFF
           py_s = px_py >> 16
           sh_seed, sh_stream = _rich_shadow_seed_stream(p, worldid, cam_adr_sh, px_s, py_s, cam_w_sh, 0)
-          soft_tf = _rich_soft_tframe(p, worldid)
-          is_primary_opaque = step == 0 and throughput > 0.999 and inside < 0
-          settled_pk = wp.uint32(0)
-          if is_primary_opaque:
-            settled_pk = _rich_load_settled_packed(p, worldid, camid, px_s, py_s, adr, hit, point, normal)
           l_rad = emitted + _rich_direct_lights(
             p,
             worldid,
@@ -4692,12 +4724,12 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
             use_translucent_sh,
             px_s,
             py_s,
-            soft_tf,
+            0,
             cone,
             hit.dist,
             adr,
-            is_primary_opaque,
-            settled_pk,
+            False,
+            wp.uint32(0),
           )
           (
             ind_rad,
@@ -5903,3 +5935,4 @@ def make_filter_soft_shadows() -> wp.Kernel:  # noqa: C901, PLR0915 (edge-only p
     store_hdr(out, worldid, adr, hdr1)
 
   return filter_soft_shadows
+

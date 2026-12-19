@@ -39,7 +39,10 @@ from raywarp.core.pipeline.platform import cadence
 from raywarp.core.pipeline.platform.device import device_caps, process_cores
 from raywarp.core.pipeline.worlds import optics, validator_kernels
 from raywarp.core.pipeline.worlds import tables as per_world
+from raywarp.core.post import decals as decals_lib
+from raywarp.core.post.aa import fxaa as fxaa_lib
 from raywarp.core.post.aa import taa as taa_lib
+from raywarp.core.post.aa import tsr as tsr_lib
 from raywarp.core.post.denoise import svgf as svgf_lib
 from raywarp.core.post.display import deferred
 from raywarp.core.post.sensor import effects
@@ -208,7 +211,7 @@ def first_frame(ctx: FrameContext, backend: TraceBackend | type[TraceBackend]) -
 
 
 def _post_kernels(ctx: FrameContext) -> list[wp.Kernel]:
-  """Deferred display, area shadow, RTAO, SVGF and TAA kernels for `first_frame`."""
+  """Deferred display, area shadow, RTAO, SVGF, TAA, FXAA, TSR, and decal kernels."""
   s = ctx.settings
   out = list(deferred.first_frame_kernels(s)) if s.deferred_display() else []
   if s.area_rays():
@@ -219,6 +222,12 @@ def _post_kernels(ctx: FrameContext) -> list[wp.Kernel]:
     out.extend(module_kernels(svgf_lib))
   if s.taa_enabled():
     out.extend(module_kernels(taa_lib))
+  if s.aa.fxaa_enabled():
+    out.extend(module_kernels(fxaa_lib))
+  if s.tsr_enabled():
+    out.extend(tsr_lib.TSR_KERNELS)
+  if ctx.buffers.layout.has("hdr") and ctx.buffers.layout.has("position") and ctx.buffers.layout.has("normal"):
+    out.extend(module_kernels(decals_lib))
   return out
 
 

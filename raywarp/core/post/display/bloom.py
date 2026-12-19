@@ -26,7 +26,7 @@ from typing import Final, final
 import warp as wp
 
 from raywarp.core.kernels.abi.structs import WANT_RGB, Lens
-from raywarp.core.pipeline.platform.device import launch_bands
+from raywarp.core.pipeline.platform.device import device_caps, launch_bands
 from raywarp.core.post.display.helpers import unit_world as _unit_world
 from raywarp.core.post.exposure import source as exposure_source
 from raywarp.core.post.exposure.source import Source
@@ -41,6 +41,19 @@ _MIN_SIDE: Final = 2
 # Fewest image rows per CPU band for bloom kernels (`device.launch_bands`; single launch on GPU).
 _BLOOM_ROW_BAND: Final = 8
 _BLOOM_BANDS_PER_CORE: Final = 2
+# K007 fused bottom-mip turnaround (downsample L-2 -> L-1 + upsample-add L-1 -> L-2 in 1 block/row).
+_TURNAROUND_BLOCK: Final = 256
+_TURNAROUND_MAX_PIXELS: Final = 16384
+
+
+@wp.func_native("""
+#ifdef __CUDA_ARCH__
+__syncthreads();
+#endif
+""")
+def _block_sync() -> None:
+  """Block barrier for CUDA fused bottom-mip turnaround (no-op on CPU)."""
+  ...
 
 
 @wp.func
@@ -419,7 +432,77 @@ def _upsample_add(
   high[row, y, x] = _pack_bloom(_unpack_bloom(high[row, y, x]) + _tent3x3(low, row, u, v, radius, radius))
 
 
-PYRAMID_KERNELS: Final[tuple[wp.Kernel, ...]] = (_downsample, _upsample_add)
+@wp.kernel
+def _bottom_turnaround(
+  # In:
+  worlds: wp.array1d[int],
+  world_skip: wp.array1d[bool],
+  lens: wp.array1d[Lens],
+  cam: int,
+  radius: float,
+  # In/Out:
+  mip_hi: wp.array3d[wp.vec4h],
+  mip_lo: wp.array3d[wp.vec4h],
+) -> None:
+  """K007 fused bottom-mip turnaround: downsamples `mip_hi -> mip_lo` and upsample-adds
+  `mip_lo -> mip_hi` within one 256-thread block per `(world, cam)` slice (eliminates 1 launch
+  and keeps `mip_lo` hot in L1/L2)."""
+  uc, tid = wp.tid()
+  bdim = wp.static(_TURNAROUND_BLOCK)
+  if cam <= -2:
+    ncam = -cam
+    unit = uc // ncam
+    c = uc - unit * ncam
+    world = _unit_world(worlds, unit)
+    if (
+      world < 0
+      or (world_skip.shape[0] > 0 and world_skip[world % world_skip.shape[0]])
+      or (lens[c].wants & wp.static(WANT_RGB)) == 0
+    ):
+      return
+    row = world * ncam + c
+  else:
+    world = _unit_world(worlds, uc)
+    if (
+      world < 0
+      or (world_skip.shape[0] > 0 and world_skip[world % world_skip.shape[0]])
+      or (cam >= 0 and (lens[cam].wants & wp.static(WANT_RGB)) == 0)
+    ):
+      return
+    row = world
+
+  lo_h = mip_lo.shape[1]
+  lo_w = mip_lo.shape[2]
+  hi_h = mip_hi.shape[1]
+  hi_w = mip_hi.shape[2]
+  n_lo = lo_h * lo_w
+  sx = float(hi_w) / float(lo_w)
+  sy = float(hi_h) / float(lo_h)
+  i = tid
+  while i < n_lo:
+    y = i // lo_w
+    x = i - y * lo_w
+    u = (float(x) + 0.5) * sx
+    v = (float(y) + 0.5) * sy
+    mip_lo[row, y, x] = _pack_bloom(_tent3x3(mip_hi, row, u, v, 1.0, 1.0))
+    i = i + bdim
+  _block_sync()
+
+  n_hi = hi_h * hi_w
+  isx = float(lo_w) / float(hi_w)
+  isy = float(lo_h) / float(hi_h)
+  j = tid
+  while j < n_hi:
+    y = j // hi_w
+    x = j - y * hi_w
+    u = (float(x) + 0.5) * isx
+    v = (float(y) + 0.5) * isy
+    cur = _unpack_bloom(mip_hi[row, y, x])
+    mip_hi[row, y, x] = _pack_bloom(cur + _tent3x3(mip_lo, row, u, v, radius, radius))
+    j = j + bdim
+
+
+PYRAMID_KERNELS: Final[tuple[wp.Kernel, ...]] = (_downsample, _upsample_add, _bottom_turnaround)
 
 
 @wp.kernel
@@ -535,10 +618,26 @@ class Bloom:
     """Downsample mip 0 -> mip L-1, then progressively upsample-add back to mip 0."""
     lens_arr = self._no_lens if lens is None else lens
     skip_arr = self._no_skip if world_skip is None else world_skip
-    for k in range(self.levels - 1):
+    fuse_bottom = (
+      self.levels >= 2
+      and device_caps(self.device).parallel_launch
+      and self.mips[-2].shape[1] * self.mips[-2].shape[2] <= _TURNAROUND_MAX_PIXELS
+    )
+    down_end = self.levels - 2 if fuse_bottom else self.levels - 1
+    for k in range(down_end):
       src, dst = self.mips[k], self.mips[k + 1]
       self._launch_rows(_downsample, nunit, dst.shape[1], dst.shape[2], [src, worlds, skip_arr, lens_arr, cam], [dst])
-    for k in range(self.levels - 2, -1, -1):
+    if fuse_bottom:
+      wp.launch(
+        _bottom_turnaround,
+        dim=(nunit, _TURNAROUND_BLOCK),
+        block_dim=_TURNAROUND_BLOCK,
+        inputs=[worlds, skip_arr, lens_arr, cam, float(radius)],
+        outputs=[self.mips[-2], self.mips[-1]],
+        device=self.device,
+      )
+    up_start = self.levels - 3 if fuse_bottom else self.levels - 2
+    for k in range(up_start, -1, -1):
       low, high = self.mips[k + 1], self.mips[k]
       self._launch_rows(
         _upsample_add,

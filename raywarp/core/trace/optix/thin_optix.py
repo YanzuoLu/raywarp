@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Final, final
 import numpy as np
 import warp as wp
 
+from raywarp.core.build.kernel_cache import kernel_code
 from raywarp.core.kernels.abi.output_layout import OUT_HDR, OUT_HDR_SQRT
 from raywarp.core.kernels.wf_common import (
   CAM_PINHOLE,
@@ -285,7 +286,9 @@ def start_thin_fast_rich_ptx_compile(device: wp.Device, kind: RichKind = RICH_KI
       return None
     job = _RICH_PTX_JOBS.get(pkey)
     if job is None:
-      job = PtxCompile(RICH_BUILDERS[kind], arch, rich_ptx_key(arch, kind))
+      job = PtxCompile(
+        RICH_BUILDERS[kind], arch, rich_ptx_key(arch, kind), code_version=kernel_code.program_digest("rich")
+      )
       _RICH_PTX_JOBS[pkey] = job
     return job
 
@@ -301,7 +304,9 @@ def _get_thin_fast_rich_ptx(device: wp.Device, kind: RichKind = RICH_KIND_REFL) 
     if ptx is None:
       job = _RICH_PTX_JOBS.get(pkey)
       if job is None:
-        job = PtxCompile(RICH_BUILDERS[kind], arch, rich_ptx_key(arch, kind))
+        job = PtxCompile(
+          RICH_BUILDERS[kind], arch, rich_ptx_key(arch, kind), code_version=kernel_code.program_digest("rich")
+        )
         _RICH_PTX_JOBS[pkey] = job
   if ptx is None:
     assert job is not None
@@ -363,7 +368,9 @@ def start_thin_fast_ptx_compile(device: wp.Device) -> PtxCompile | None:
       return None
     job = _FAST_PTX_JOBS.get(arch)
     if job is None:
-      job = PtxCompile(thin_fast_programs.build_thin_fast, arch, fast_ptx_key(arch))
+      job = PtxCompile(
+        thin_fast_programs.build_thin_fast, arch, fast_ptx_key(arch), code_version=kernel_code.program_digest("fast")
+      )
       _FAST_PTX_JOBS[arch] = job
     return job
 
@@ -378,7 +385,9 @@ def _get_thin_fast_ptx(device: wp.Device) -> bytes:
     if ptx is None:
       job = _FAST_PTX_JOBS.get(arch)
       if job is None:
-        job = PtxCompile(thin_fast_programs.build_thin_fast, arch, fast_ptx_key(arch))
+        job = PtxCompile(
+          thin_fast_programs.build_thin_fast, arch, fast_ptx_key(arch), code_version=kernel_code.program_digest("fast")
+        )
         _FAST_PTX_JOBS[arch] = job
   if ptx is None:
     assert job is not None
@@ -411,7 +420,10 @@ def start_thin_fast_alpha_ptx_compile(device: wp.Device) -> PtxCompile | None:
     job = _FAST_ALPHA_PTX_JOBS.get(arch)
     if job is None:
       job = PtxCompile(
-        thin_fast_programs.build_thin_fast_alpha, arch, fast_ptx_key(arch, alpha_tail=True)
+        thin_fast_programs.build_thin_fast_alpha,
+        arch,
+        fast_ptx_key(arch, alpha_tail=True),
+        code_version=kernel_code.program_digest("fast"),
       )
       _FAST_ALPHA_PTX_JOBS[arch] = job
     return job
@@ -427,7 +439,10 @@ def _get_thin_fast_alpha_ptx(device: wp.Device) -> bytes:
       job = _FAST_ALPHA_PTX_JOBS.get(arch)
       if job is None:
         job = PtxCompile(
-          thin_fast_programs.build_thin_fast_alpha, arch, fast_ptx_key(arch, alpha_tail=True)
+          thin_fast_programs.build_thin_fast_alpha,
+          arch,
+          fast_ptx_key(arch, alpha_tail=True),
+          code_version=kernel_code.program_digest("fast"),
         )
         _FAST_ALPHA_PTX_JOBS[arch] = job
   if ptx is None:
@@ -503,7 +518,9 @@ def start_thin_ptx_compile(device: wp.Device) -> PtxCompile | None:
       return None
     job = _THIN_PTX_JOBS.get(arch)
     if job is None:
-      job = PtxCompile(thin_programs.build_thin, arch, thin_ptx_key(arch))
+      job = PtxCompile(
+        thin_programs.build_thin, arch, thin_ptx_key(arch), code_version=kernel_code.program_digest("thin")
+      )
       _THIN_PTX_JOBS[arch] = job
     return job
 
@@ -519,7 +536,9 @@ def _get_thin_ptx_and_module(ctx: DeviceContext, device: wp.Device) -> tuple[byt
     if ptx is None:
       job = _THIN_PTX_JOBS.get(arch)
       if job is None:
-        job = PtxCompile(thin_programs.build_thin, arch, thin_ptx_key(arch))
+        job = PtxCompile(
+          thin_programs.build_thin, arch, thin_ptx_key(arch), code_version=kernel_code.program_digest("thin")
+        )
         _THIN_PTX_JOBS[arch] = job
   if ptx is None:
     assert job is not None
