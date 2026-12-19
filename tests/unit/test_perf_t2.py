@@ -669,13 +669,22 @@ def test_bc_alignment_guard_chunked_bc7_and_cuda_resource_view_abi(monkeypatch: 
     ht = tex_uploader.host_texture(img, srgb=True, storage=storage, device=dev)
     assert ht.texels.compression == "none", f"{w}x{h} should skip BC compression"
 
-  # 4-aligned >= 4x4 texture compresses and stops its BC mip chain at >= 4x4 (16, 8, 4 -> 3 levels).
+  # 4-aligned >= 4x4 texture compresses under explicit BC1 (16, 8, 4 -> 3 levels).
   rng = np.random.default_rng(13)
   img16 = rng.integers(0, 256, size=(16, 16, 4), dtype=np.uint8)
   img16[..., 3] = 255
-  ht16 = tex_uploader.host_texture(img16, srgb=True, storage=storage, device=dev)
+  ht16 = tex_uploader.host_texture(img16, srgb=True, storage=TextureStorage(compression="bc1"), device=dev)
   assert ht16.texels.compression == "bc1"
   assert len(ht16.levels) == 3
+
+  # Under `"auto"`, < 128x128 textures stay uncompressed; >= 128x128 PoT opaque sRGB uses BC7.
+  ht16_auto = tex_uploader.host_texture(img16, srgb=True, storage=storage, device=dev)
+  assert ht16_auto.texels.compression == "none"
+  img128 = rng.integers(0, 256, size=(128, 128, 4), dtype=np.uint8)
+  img128[..., 3] = 255
+  ht128 = tex_uploader.host_texture(img128, srgb=True, storage=storage, device=dev)
+  assert ht128.texels.compression == "bc7"
+  assert len(ht128.levels) == 6  # 128, 64, 32, 16, 8, 4
 
   # Chunked BC7 across > 4096 blocks (256x288 = 4608 blocks -> 2 chunks).
   ch, cw = 256, 288

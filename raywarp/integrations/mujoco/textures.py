@@ -154,9 +154,13 @@ class _Request:
 @functools.cache
 def _entry_code() -> str:
   """`code_digest` of the modules deciding what a texture's texels become (this one's padding and
-  coverage, the formats, mips and layouts)."""
+  coverage, the formats, mips, layouts, and `compressed.py` read without importing Warp kernels)."""
   modules = (sys.modules[__name__], core_textures, formats, shade_color, mips, core_types)
-  return code_digest((f"{m.__name__}.py", Path(m.__file__).read_bytes()) for m in modules if m.__file__ is not None)
+  sources = [(f"{m.__name__}.py", Path(m.__file__).read_bytes()) for m in modules if m.__file__ is not None]
+  if core_textures.__file__ is not None:
+    compressed_path = Path(core_textures.__file__).with_name("compressed.py")
+    sources.insert(2, ("raywarp.core.pipeline.textures.compressed.py", compressed_path.read_bytes()))
+  return code_digest(sources)
 
 
 def _entry_key(texels: Level[np.uint8], request: _Request, storage: TextureStorage) -> str:

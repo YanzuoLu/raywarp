@@ -197,7 +197,7 @@ def test_pool_pre_mip_uniform_skips_bc_compression(monkeypatch: pytest.MonkeyPat
   mat = rw.Material(base_color=(1.0, 1.0, 1.0)).with_texture(Slot.BASE_COLOR, TextureRef(tex))
   b.add_instance("mesh", mesh=b.add_mesh(QUAD, QUAD_TRIS, uvs=QUAD_UV), material=b.add_material(mat))
   monkeypatch.setattr(bc, "encode_chain", lambda *a, **kw: pytest.fail("BC encode should be skipped for constant image"))
-  storage = TextureStorage(compression="bc7")
+  storage = TextureStorage(compression="auto")
   gpu = rw.upload(b.build(), "cpu", options=rw.SceneOptions(textures=storage, fold_constant_textures=False))
   tid = int(gpu.tables["material.texture"].numpy()[0, 0, int(TexRole.RGB)])
   assert tid >= 1

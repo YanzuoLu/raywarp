@@ -369,7 +369,7 @@ class TexturePool:
     textures are stored), building on `device`."""
     self.scene = scene
     self.report = report
-    self.storage = storage
+    self.storage = storage.on(srgb8=device_caps(device).device_textures)
     self.device = device
     self.textures: list[wp.Texture2D] = [placeholder_texture(device)]
     self.sizes: list[tuple[float, float]] = [(1.0, 1.0)]
@@ -547,8 +547,15 @@ class TexturePool:
 
   def _entry_key(self, item: _Request) -> str:
     """The digest of a request's every input (the module docstring): its disk entry's name."""
-    storage = self.storage.on(srgb8=device_caps(self.device).device_textures)
-    parts: list[object] = [_ENTRY_FORMAT, _entry_code(), repr(storage), item.color, item.red_range, item.hdr, item.normal]
+    parts: list[object] = [
+      _ENTRY_FORMAT,
+      _entry_code(),
+      repr(self.storage),
+      item.color,
+      item.red_range,
+      item.hdr,
+      item.normal,
+    ]
     parts += [self._source_key(c) for c in item.recipe]
     if item.coverage is not None:
       parts += [self._source_key(item.coverage.channel), item.coverage.scale, item.coverage.bias]

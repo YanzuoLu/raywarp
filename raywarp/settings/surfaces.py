@@ -13,7 +13,8 @@ from raywarp.settings.fields import DenoiserName, ToneMapperName, Tri, is_rgb, r
 # How 8-bit sRGB color is stored: "float16" linear RGBA (exact), or "srgb8" 8-bit sRGB RGBA.
 type ColorStorage = Literal["float16", "srgb8"]
 _COLOR: Final = ("float16", "srgb8")
-# Block-compression mode on CUDA GPUs ("none": uncompressed; CPU always transparently uncompressed).
+# Block-compression mode on CUDA GPUs ("auto": quality-first BC7/BC5/BC4 on CUDA and uncompressed
+# on CPU; "bc7" / "bc1": explicit GPU compression, rejected on CPU; "none": uncompressed).
 type CompressionMode = Literal["auto", "bc7", "bc1", "none"]
 _COMPRESSION: Final = ("auto", "bc7", "bc1", "none")
 # Largest texture side [texels] of every adapter by default.
@@ -37,13 +38,16 @@ class TextureStorage:
       until they fit, as if their finest mip levels were dropped (default `MAX_TEXTURE_SIZE`, the
       adapters' load-time cap too; 0: no cap; any size >= 1, a power of two not required: halving
       stops at the first size within it).
-    compression: GPU block compression mode (`"auto" | "bc7" | "bc1" | "none"`; CPU devices
-      transparently store textures uncompressed).
+    compression: GPU block compression mode (`"auto" | "bc7" | "bc1" | "none"`). `"auto"` (the
+      default) uses quality-first hardware BC7/BC5/BC4 on CUDA GPUs for eligible textures (`uint8`,
+      power-of-two `>= 128x128`, non-`BORDER`, excluding 1-ch greyscale sRGB, 3-ch uncorrelated
+      linear ORM, and packed RGBA with varying alpha) and stores textures uncompressed on CPU
+      devices. Explicit `"bc7"` and `"bc1"` require a CUDA device (`ValueError` on CPU).
   """
 
   color: ColorStorage = "srgb8"
   max_size: int = MAX_TEXTURE_SIZE
-  compression: CompressionMode = "none"
+  compression: CompressionMode = "auto"
 
   def __post_init__(self) -> None:
     """Rejects an unknown color format, compression mode, or negative/non-integer size cap."""
@@ -59,14 +63,19 @@ class TextureStorage:
 
   def on(self, *, srgb8: bool) -> TextureStorage:
     """The storage used on a device with (`srgb8`) or without the texture unit's sRGB decode:
-    float16 uncompressed color without it (`max_size` kept)."""
+    float16 uncompressed color without it (`max_size` kept). `"auto"` compression adapts to
+    `"none"` on CPU; explicit GPU compression modes (`"bc7"`, `"bc1"`) raise `ValueError`."""
     if srgb8:
       return self
+    if self.compression not in ("auto", "none"):
+      raise ValueError(
+        f"TextureStorage.compression={self.compression!r} requires a CUDA device; use 'auto' or 'none' on CPU"
+      )
     return dataclasses.replace(self, color="float16", compression="none")
 
 
 DEFAULT_STORAGE: Final = TextureStorage()
-EXACT_STORAGE: Final = TextureStorage(color="float16")
+EXACT_STORAGE: Final = TextureStorage(color="float16", compression="none")
 
 
 @final

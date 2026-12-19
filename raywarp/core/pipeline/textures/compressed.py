@@ -142,11 +142,19 @@ def select_bc_format(
 
   - `"none"`: uncompressed.
   - Normal maps (`normal=True`): always `"bc5"` (two-channel XY + Z reconstruction).
-  - Single-channel data (`nchannels == 1`): `"bc4"` (0.5 B/texel).
-  - Two-channel data (`nchannels == 2`): `"bc5"` (1.0 B/texel).
+  - Single-channel linear data (`nchannels == 1, not srgb`): `"bc4"` (0.5 B/texel, zero bleed).
+  - Two-channel linear data (`nchannels == 2, not srgb`): `"bc5"` (1.0 B/texel, zero bleed).
   - `"bc1"`: `"bc1"` for opaque RGB / sRGB (0.5 B/texel), `"bc7"` if alpha varies.
   - `"bc7"`: `"bc7"` (1.0 B/texel).
-  - `"auto"`: `"bc1"` for opaque sRGB/RGB when no alpha channel is needed, else `"bc7"`.
+  - `"auto"` (quality-first):
+    - Opaque multi-channel sRGB color (`srgb and nchannels >= 2 and opaque_alpha`): `"bc7"`
+      (1.0 B/texel, -75% VRAM, +5.5 to +12.5 dB over BC1).
+    - 1-ch greyscale sRGB (`srgb and nchannels == 1`): `"none"` (`R8_SRGB` is already 1 B/texel
+      and lossless; inflating to BC7 saves 0%).
+    - Packed RGBA with varying alpha (`not opaque_alpha`): `"none"` (prevents BC7 Mode 6
+      cross-channel RGB/alpha bleed on sharp cutouts).
+    - 3+/4-ch linear data (`not srgb and nchannels >= 3`, e.g. 3-ch uncorrelated ORM): `"none"`
+      (prevents BC7 Mode 6 cross-channel roughness/AO bleed).
   """
   if mode == "none":
     return "none"
@@ -160,10 +168,11 @@ def select_bc_format(
     return "bc1" if opaque_alpha else "bc7"
   if mode == "bc7":
     return "bc7"
-  # mode == "auto"
-  if srgb and opaque_alpha:
-    return "bc1"
-  return "bc7"
+  # mode == "auto": quality-first selection (BC7 for opaque multi-channel sRGB; skip 1-ch sRGB,
+  # 3+/4-ch uncorrelated linear data like ORM, and packed RGBA with varying alpha).
+  if srgb and nchannels >= 2 and opaque_alpha:
+    return "bc7"
+  return "none"
 
 
 # --- Pure Python Warp GPU block encoders (1 thread per 4x4 block) --------------------------------

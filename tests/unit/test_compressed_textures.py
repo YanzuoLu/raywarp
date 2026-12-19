@@ -295,9 +295,9 @@ def test_uploader_forwards_device_to_bc_encode_chain_gpu(monkeypatch: pytest.Mon
   monkeypatch.setattr(bc, "encode_chain_gpu", _spy_encode_chain_gpu)
   dev = wp.get_device("cpu")
   rng = np.random.default_rng(19)
-  img = rng.integers(0, 256, size=(16, 16, 4), dtype=np.uint8)
+  img = rng.integers(0, 256, size=(128, 128, 4), dtype=np.uint8)
   img[..., 3] = 255
   ht = tex_uploader.host_texture(img, srgb=True, storage=TextureStorage(compression="auto"), device=dev)
-  assert ht.texels.compression == "bc1"
+  assert ht.texels.compression == "bc7"
   assert seen_devices == [dev]
   assert all(isinstance(lv, wp.array) and lv.dtype == wp.uint32 for lv in ht.levels)

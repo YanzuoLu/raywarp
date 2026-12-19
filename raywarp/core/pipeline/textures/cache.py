@@ -17,6 +17,7 @@ import functools
 import importlib
 import json
 import re
+import threading
 import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -98,31 +99,97 @@ def _texel_path(cache: Path, digest: str) -> Path:
   return cache / f"{digest}-t{TEXEL_FORMAT}-{_code()}.npy"
 
 
+# Serializes CUDA default-stream BC encoding, D2H cache readback, and D2A texture copies
+# across `TexturePool` worker threads and the uploading thread so concurrent operations never
+# race on `device`'s default stream.
+BC_STREAM_LOCK: Final = threading.Lock()
+
+
+def _readback_cuda_levels(
+  cuda_entries: Sequence[tuple[int, object, object]],
+  total_levels: int,
+  host_parts: list[np.ndarray | None],
+) -> np.ndarray | None:
+  """Reads back CUDA device mip levels into host memory under `BC_STREAM_LOCK` with a single
+  `wp.synchronize_stream` per device. Returns a contiguous flat uint8 array directly when every
+  level in the chain came from one homogeneous CUDA staging buffer, else populates `host_parts`."""
+  import warp as wp  # noqa: PLC0415
+
+  typed_entries = [(idx, cast("wp.array", arr), cast("wp.Device", dev)) for idx, arr, dev in cuda_entries]
+  first_dev = typed_entries[0][2]
+  first_dtype = typed_entries[0][1].dtype
+  if all(dev == first_dev and arr.dtype == first_dtype and arr.is_contiguous for _, arr, dev in typed_entries):
+    total = sum(arr.size for _, arr, _ in typed_entries)
+    staged = wp.empty(total, dtype=first_dtype, device="cpu")
+    with BC_STREAM_LOCK:
+      stream = wp.get_stream(first_dev)
+      offset = 0
+      for _, arr, _ in typed_entries:
+        if arr.ptr and arr.size:
+          wp.copy(staged, arr, dest_offset=offset, count=arr.size, stream=stream)
+        offset += arr.size
+      wp.synchronize_stream(stream)
+    staged_u8 = np.asarray(staged).view(np.uint8).reshape(-1)
+    if len(typed_entries) == total_levels:
+      return staged_u8
+    itemsize = staged_u8.size // total if total else 1
+    offset = 0
+    for idx, arr, _ in typed_entries:
+      nbytes = arr.size * itemsize
+      host_parts[idx] = staged_u8[offset : offset + nbytes]
+      offset += nbytes
+    return None
+
+  staged_per_idx: list[tuple[int, wp.array]] = []
+  with BC_STREAM_LOCK:
+    streams: dict[str, wp.Stream] = {}
+    for idx, arr, dev in typed_entries:
+      stream = streams.setdefault(str(dev), wp.get_stream(dev))
+      out = wp.empty(arr.shape, dtype=arr.dtype, device="cpu")
+      if arr.ptr and arr.size:
+        wp.copy(out, arr, stream=stream)
+      staged_per_idx.append((idx, out))
+    for stream in streams.values():
+      wp.synchronize_stream(stream)
+  for idx, out in staged_per_idx:
+    host_parts[idx] = np.asarray(out).view(np.uint8).reshape(-1)
+  return None
+
+
 def save_levels(cache: Path, levels: Sequence[object], texels: TexelFile) -> None:
   """Writes `levels` (one flat array, level after level) to their texel file, unless it exists.
-  Device-resident BC block arrays (`wp.array`) are copied to host only on a cache miss."""
+  Device-resident BC block arrays (`wp.array`) are copied to host in a single locked batch
+  readback per texture only on a cache miss."""
   path = _texel_path(cache, texels.digest)
   if path.exists():
     return
-  host_levels: list[np.ndarray] = []
-  for lv in levels:
-    if isinstance(lv, np.ndarray):
-      host_levels.append(lv.reshape(-1))
-    else:
-      import warp as wp  # noqa: PLC0415
+  if all(isinstance(lv, np.ndarray) for lv in levels):
+    flat = np.concatenate([cast("np.ndarray", lv).reshape(-1) for lv in levels])
+    write_atomic(path, lambda f: np.save(f, flat, allow_pickle=False), "texture cache")
+    return
 
+  import warp as wp  # noqa: PLC0415
+
+  cuda_entries: list[tuple[int, object, object]] = []
+  host_parts: list[np.ndarray | None] = [None] * len(levels)
+  for idx, lv in enumerate(levels):
+    if isinstance(lv, np.ndarray):
+      host_parts[idx] = lv.reshape(-1)
+    else:
       arr = cast("wp.array", lv)
       dev = wp.get_device(arr.device)
       if not dev.is_cuda:
-        host_levels.append(np.asarray(arr).view(np.uint8).reshape(-1))
+        host_parts[idx] = np.asarray(arr).view(np.uint8).reshape(-1)
       else:
-        stream = wp.get_stream(dev)
-        out = wp.empty(arr.shape, dtype=arr.dtype, device="cpu")
-        if arr.ptr:
-          wp.copy(out, arr, stream=stream)
-          wp.synchronize_stream(stream)
-        host_levels.append(np.asarray(out).view(np.uint8).reshape(-1))
-  flat = np.concatenate(host_levels)
+        cuda_entries.append((idx, arr, dev))
+
+  if cuda_entries:
+    direct = _readback_cuda_levels(cuda_entries, len(levels), host_parts)
+    if direct is not None:
+      write_atomic(path, lambda f: np.save(f, direct, allow_pickle=False), "texture cache")
+      return
+
+  flat = np.concatenate([p for p in host_parts if p is not None])
   write_atomic(path, lambda f: np.save(f, flat, allow_pickle=False), "texture cache")
 
 

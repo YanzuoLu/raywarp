@@ -20,6 +20,7 @@ converting, packing, filtering or hashing a source texel.
 from __future__ import annotations
 
 import atexit
+import collections
 import concurrent.futures
 import ctypes
 import itertools
@@ -414,9 +415,15 @@ class HostTexture(NamedTuple):
     return (float(w), float(h))
 
 
-# Serializes GPU BC encoding launches across `TexturePool` worker threads so concurrent host
-# mip-builders never race on the CUDA device's default stream.
-_BC_ENCODE_LOCK: Final = threading.Lock()
+# Serializes GPU BC encoding, cache readback, and D2A texture copies across `TexturePool` worker
+# threads and the uploading thread so concurrent operations never race on `device`'s default stream.
+_BC_ENCODE_LOCK: Final = texture_cache.BC_STREAM_LOCK
+# Minimum side length [texels] for `"auto"` block compression (tiny `< 128x128` textures keep
+# their `2x2`/`1x1` mip tail exact; compressing them saves < 16 KiB per texture).
+_AUTO_BC_MIN_SIDE: Final = 128
+# Maximum transient device BC block bytes retained in-flight by `TextureUploader` before waiting
+# on the oldest copy event (bounds peak cold-cache transient VRAM without stalling recent copies).
+_MAX_PENDING_DEVICE_BYTES: Final = 32 << 20  # 32 MiB
 
 
 def host_texture(  # noqa: PLR0913 (keyword-only build options)
@@ -456,12 +463,15 @@ def host_texture(  # noqa: PLR0913 (keyword-only build options)
   # CUDA BC mipmapped arrays halve block dimensions `(W // 4, H // 4)` at each level; non-PoT
   # dimensions truncate mips as soon as `(W >> k) % 4 != 0`, so require power-of-two `>= 4x4`
   # dimensions for BC compression while keeping full uncompressed mip chains for non-PoT textures.
+  # Under `"auto"`, also require `>= 128x128` so tiny textures keep their `2x2`/`1x1` mip tail
+  # exact (compressing `< 128x128` saves < 16 KiB per texture).
+  min_bc_side = _AUTO_BC_MIN_SIDE if storage.compression == "auto" else 4
   if (
     storage.compression != "none"
     and rgba.dtype == np.uint8
     and not border
-    and width >= 4
-    and height >= 4
+    and width >= min_bc_side
+    and height >= min_bc_side
     and (width & (width - 1)) == 0
     and (height & (height - 1)) == 0
   ):
@@ -537,24 +547,45 @@ class TextureUploader:
     """An uploader to `device`."""
     self.device = device
     self._built: dict[str, wp.Texture2D] = {}
-    self._pending_device: list[Sequence[object]] = []
+    self._pending_device: collections.deque[tuple[wp.Event, Sequence[object], int]] = collections.deque()
+    self._pending_device_bytes = 0
+
+  def _drain_pending_device(self, *, budget: int) -> None:
+    """Releases oldest in-flight device BC block buffers once their queued D2A copies complete."""
+    while self._pending_device and self._pending_device_bytes > budget:
+      done, _levels, nbytes = self._pending_device.popleft()
+      wp.synchronize_event(done)
+      self._pending_device_bytes -= nbytes
 
   def finish(self) -> None:
     """Waits for every queued copy (one synchronisation): the textures are then complete for any
     stream, not only for later work on the device's stream."""
     if self.device.is_cuda:
-      wp.synchronize_stream(wp.get_stream(self.device))
+      with _BC_ENCODE_LOCK:
+        wp.synchronize_stream(wp.get_stream(self.device))
       self._pending_device.clear()
+      self._pending_device_bytes = 0
 
   def add(self, host: HostTexture) -> CoreTexture:
     """The GPU texture of `host` (registered with its content digest for the bake caches)."""
     texels = host.texels
     texture = self._built.get(texels.digest)
     if texture is None:
-      texture = bake_cache.register_texture(_texture(host.levels, texels, self.device), texels.digest)
+      has_device_bc = (
+        self.device.is_cuda and texels.compression != "none" and any(isinstance(lv, wp.array) for lv in host.levels)
+      )
+      if has_device_bc:
+        with _BC_ENCODE_LOCK:
+          raw = _texture(host.levels, texels, self.device)
+          done = wp.get_stream(self.device).record_event()
+        texture = bake_cache.register_texture(raw, texels.digest)
+        nbytes = texture_cache.level_bytes(texels)
+        self._pending_device.append((done, host.levels, nbytes))
+        self._pending_device_bytes += nbytes
+        self._drain_pending_device(budget=_MAX_PENDING_DEVICE_BYTES)
+      else:
+        texture = bake_cache.register_texture(_texture(host.levels, texels, self.device), texels.digest)
       self._built[texels.digest] = texture
-      if self.device.is_cuda and texels.compression != "none":
-        self._pending_device.append(host.levels)
     return CoreTexture(texture, host.layout, host.size)
 
 
