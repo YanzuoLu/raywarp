@@ -409,8 +409,7 @@ Linear-HDR `motion_blur` runs before tone mapping; the ISP and sensor effects ap
 
 ## Step and render in one CUDA graph
 
-`r.capture(step, sim)` runs the simulator step and the render once, then records both in one
-CUDA graph. Each step is then one launch, with no host synchronisation.
+`r.capture(step, sim)` runs one eager warmup pass and then captures **`step()` (physics) + `render(sim)` + optional `after()` (policy / action writeback)** into a single reusable `RenderGraph`. Every iteration of your RL loop becomes one `graph.launch(sim)` call with **zero host synchronisation** and zero Python launch overhead.
 
 ```python
 # docs: requires cuda
@@ -423,11 +422,43 @@ with wp.ScopedDevice("cuda:0"):
   )
   graph = gr.capture(lambda: mjw.step(gm, gd), sim=gd)
   for _ in range(100):
-    graph.launch(gd)  # physics + render
+    graph.launch(gd)  # physics + render in one graph
   obs = gr.outputs.rgb
 ```
 
-A captured render reads its random seed from a device `int32` array of shape `(1,)`:
+### Fuse physics + rendering + policy (`after` & `arrays`)
+
+Pass `after=` to run a capture-safe Warp or PyTorch policy directly on `gr.outputs.rgb` and write actions back into the simulator before the next replay, all on the same CUDA stream. Pass `arrays=` (a callable returning `{name: array}`) so the graph retains external owners and validates addresses, shapes, strides, dtypes, and devices on every replay:
+
+```python
+# docs: requires cuda torch
+import torch
+
+# Preallocate capture-safe policy tensors on the same CUDA device & stream.
+actions = torch.zeros((4096, mjm.nu), device="cuda:0", dtype=torch.float32)
+ctrl = wp.to_torch(gd.ctrl)
+
+
+def policy_step() -> None:
+  obs_t = gr.outputs.rgb.torch()  # zero-copy view written by render(gd)
+  # Replace with any CUDA-graph-safe policy forward pass writing `actions` in place.
+  actions.zero_()
+  ctrl.copy_(actions)
+
+
+graph = gr.capture(
+  lambda: mjw.step(gm, gd),
+  sim=gd,
+  after=policy_step,
+  arrays=lambda: {"actions": actions, "ctrl": gd.ctrl},
+)
+for _ in range(1000):
+  graph.launch(gd)  # physics -> render -> policy -> ctrl in one captured replay
+```
+
+### Seeds, active masks, OptiX segmentation & safety rules
+
+A captured render reads its random seed from a device `int32` array of shape `(1,)` (and `active` world ids from a device `int32` array):
 
 ```python
 # docs: requires cuda
@@ -437,17 +468,15 @@ seed.fill_(23)  # or update it inside your captured step
 graph.launch(gd)
 ```
 
-- Between launches you can write per-world tables, the `active` world ids and the model's
-  arrays in place.
-- `r.render(sim)` alone already replays its own graph from the second frame. Only the simulator
-  step stays outside it.
-- The seed defaults to 0 and never advances on its own. An integer seed also works:
-  `r.render(state, seed=23)`.
-- `graph.launch` raises `rw.StaleBinding` when an array differs from the captured one (another
-  `mjw.Data`, a re-bound output) or the renderer changed (`update_settings`, `bind_outputs`,
-  `set_camera_rays`). Capture again.
-- Newton swaps `state_0` / `state_1`: capture an even number of substeps, or use
-  `SensorCamera.capture(lambda: ...)`.
+- **How OptiX vs Software BVH capture works:**
+  - On `traversal="software"` (H200 / H100 / A100), `step() + render() + after()` records as **one monolithic CUDA graph**.
+  - On `traversal="optix"` (RTX PRO 6000 / L4 / A10G / T4), `optixLaunch` cannot be recorded directly inside CUDA stream capture, so `Renderer.capture` automatically splits capture into **segmented CUDA graphs around the OptiX calls** (`core/trace/optix/graph.py`) — still with zero host syncs and full `step` + `after` fusion. (Do not wrap an OptiX `r.render()` inside your own `wp.ScopedCapture`; always pass your step callback to `r.capture(step, sim)` instead.)
+- **In-place mutations stay valid:** Between launches you can update simulator state, `PerWorld` tables, `camera_pose`, `active` world ids, and the device `seed` in place without recapturing.
+- **Locked auto-exposure stays graph-safe:** `exposure.adaptation="locked"` locks cleanly before capture and replays with zero host syncs.
+- **Automatic staleness checks:** `graph.launch` raises `rw.StaleBinding` if any bound simulator array, output buffer, or `arrays=` entry changes address/shape/stride, or if renderer settings change (`update_settings`, `bind_outputs`, `set_camera_rays`) — recapture when that happens.
+- **Standalone `r.render(sim)`:** Even without `r.capture()`, `r.render(sim)` already captures and replays its own render graph from the second frame (only the simulator step stays outside it).
+- **Newton ping-pong states:** Newton swaps `state_0` / `state_1` each step; capture an even number of substeps so the final state lands back on the same buffer, or use `SensorCamera.capture(lambda: ...)`.
+- **Warmup note:** `r.capture()` executes `step()` + `render()` + `after()` once eagerly to warm caches before recording — restore initial simulator state/history if comparing exact eager vs replayed trajectories.
 
 <a id="selected-worlds-only"></a>
 
