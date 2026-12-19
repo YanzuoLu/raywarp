@@ -601,6 +601,255 @@ def deferred_taa_display(  # noqa: C901, PLR0915 (16x16 smem-tiled fused TAA + A
     p += lanes
 
 
+@wp.func(inline=True)
+def _cpu_hdr_with_ao(
+  out: OutputArrays,
+  ao_vis: wp.array2d[wp.uint8],
+  ao_strength: float,
+  ao_base: int,
+  ao_hw: int,
+  ao_hh: int,
+  lens_c: Lens,
+  radial: bool,
+  miss_far: bool,
+  depth_half: bool,
+  world: int,
+  c_adr: int,
+  width: int,
+  height: int,
+  gx: int,
+  gy: int,
+  exp_s: float,
+) -> wp.vec3:
+  """Reads linear HDR at `(gx, gy)` and applies decoupled half-res bilateral Contact AO."""
+  gadr = c_adr + gy * width + gx
+  raw_hdr = color.sanitize_hdr(_read_hdr(out, world, gadr))
+  if ao_strength > 0.0:
+    hx0 = gx >> 1
+    hy0 = gy >> 1
+    ox = (gx & 1) != 0 and (hx0 + 1) < ao_hw
+    oy = (gy & 1) != 0 and (hy0 + 1) < ao_hh
+    gxm = wp.max(gx - 1, 0)
+    gxp = wp.min(gx + 1, width - 1)
+    gym = wp.max(gy - 1, 0)
+    gyp = wp.min(gy + 1, height - 1)
+    r0 = c_adr + gym * width
+    r1 = c_adr + gy * width
+    r2 = c_adr + gyp * width
+    vis = _upsample_ao_vis_taps(
+      ao_vis,
+      world,
+      ao_base,
+      ao_hw,
+      hx0,
+      hy0,
+      ox,
+      oy,
+      taa_lib._read_depth(out, world, r1 + gx),
+      taa_lib._read_depth(out, world, r1 + gxm),
+      taa_lib._read_depth(out, world, r1 + gxp),
+      taa_lib._read_depth(out, world, r0 + gx),
+      taa_lib._read_depth(out, world, r2 + gx),
+      taa_lib._read_depth(out, world, r0 + gxm),
+      taa_lib._read_depth(out, world, r0 + gxp),
+      taa_lib._read_depth(out, world, r2 + gxm),
+      taa_lib._read_depth(out, world, r2 + gxp),
+      lens_c,
+      radial,
+      miss_far,
+      depth_half,
+    )
+    if vis < 1.0:
+      raw_hdr = wp.cw_mul(raw_hdr, contact.vis_to_attenuation(raw_hdr * exp_s, out, world, gadr, vis, ao_strength))
+  return raw_hdr
+
+
+@wp.kernel(module="unique", enable_backward=False, module_options=_DISPLAY_OPTS)
+def deferred_taa_display_cpu(  # noqa: PLR0915 (non-tiled CPU-banded fused TAA + AO + Bloom + Display)
+  # In:
+  src: Source,
+  env: EnvironmentArrays,
+  scale: wp.array2d[float],
+  tmp: Temporal,
+  ao_vis: wp.array2d[wp.uint8],
+  ao_strength: float,
+  ao_hw: int,
+  ao_hh: int,
+  ao_adr: int,
+  bloom_mip: wp.array3d[wp.vec4h],
+  bloom_scale: float,
+  lut_table: wp.array2d[wp.vec3],
+  lut_indices: wp.array1d[int],
+  lut_params: wp.array1d[lut_lib.Lut3DParams],
+  graded: int,
+  cam: int,
+  width: int,
+  height: int,
+  y_off: int,
+  # Out / In-Out:
+  out: OutputArrays,
+  exposed_out: wp.array2d[wp.vec3],
+  history: wp.array3d[wp.uint32],
+  hist_len: wp.array3d[wp.uint8],
+):
+  """Thread-safe non-tiled CPU fused TAA + bilateral Contact AO + Bloom + Display kernel.
+
+  Avoids Warp's process-global CPU tile shared-memory arena (`wp.launch_tiled`), allowing
+  `launch_bands` to scale linearly across all CPU cores with exact parity to
+  `deferred_taa_display`."""
+  row_id, dy_band, x = wp.tid()
+  y = y_off + dy_band
+  if cam < 0:
+    ncam = -cam
+    unit = row_id // ncam
+    c_id = row_id - unit * ncam
+    ao_base = c_id * (ao_hw * ao_hh)
+  else:
+    unit = row_id
+    c_id = cam
+    ao_base = ao_adr
+  world = exposure_source.unit_world(src, unit)
+  if world < 0 or skipped(out, world) or (src.lens[c_id].wants & wp.static(WANT_RGB)) == 0:
+    return
+
+  a_scale = scale[world % scale.shape[0], c_id % scale.shape[1]]
+  manual_exp = exposure_source.manual_exposure(src, world, c_id)
+  disp_exp = manual_exp * a_scale
+  exp_s = wp.max(manual_exp * wp.where(a_scale > 0.0, a_scale, 1.0), 1.0e-12)
+  lens_c = src.lens[c_id]
+  c_adr = lens_c.adr
+  cur_slot = tmp.frame[world] % 2
+  is_reset = tmp.reset_history[world] != wp.uint8(0) or tmp.count[world, c_id] == 0
+  radial = out_on(out.bits, wp.static(OUT_DEPTH_RADIAL))
+  miss_far = out_on(out.bits, wp.static(OUT_MISS_FAR))
+  depth_half = out_half(out.half, wp.static(OUT_DEPTH))
+  i = y * width + x
+  adr = c_adr + i
+
+  if is_reset:
+    cur_hdr = _cpu_hdr_with_ao(
+      out,
+      ao_vis,
+      ao_strength,
+      ao_base,
+      ao_hw,
+      ao_hh,
+      lens_c,
+      radial,
+      miss_far,
+      depth_half,
+      world,
+      c_adr,
+      width,
+      height,
+      x,
+      y,
+      exp_s,
+    )
+    history[world, cur_slot, adr] = taa_lib._pack_hdr(cur_hdr)
+    hist_len[world, cur_slot, adr] = wp.uint8(1)
+    c_disp = cur_hdr * disp_exp
+    if bloom_scale > 0.0:
+      u = (float(x) + 0.5) * float(bloom_mip.shape[2]) / float(width)
+      v = (float(y) + 0.5) * float(bloom_mip.shape[1]) / float(height)
+      b_row = world * (-cam) + c_id if cam < 0 else world
+      c_disp = c_disp + bloom_lib.sample_bilinear(bloom_mip, b_row, u, v) * bloom_scale
+    _write(src, env, lut_table, lut_indices, lut_params, world, c_id, i, width, height, c_disp, graded, out, exposed_out)
+    return
+
+  inv_n = wp.static(1.0 / 9.0)
+  best_z = float(1.0e30)
+  max_z = float(0.0)
+  center_z = float(0.0)
+  any_hit = bool(False)
+  any_miss = bool(False)
+  best_adr = adr
+  m1 = wp.vec3(0.0)
+  m2 = wp.vec3(0.0)
+  cur_ycc = wp.vec3(0.0)
+  for dy in range(-1, 2):
+    ny = wp.clamp(y + dy, 0, height - 1)
+    g_row = c_adr + ny * width
+    for dx in range(-1, 2):
+      nx = wp.clamp(x + dx, 0, width - 1)
+      nadr = g_row + nx
+      nz = taa_lib._read_depth(out, world, nadr)
+      is_hit = not camera.is_depth_miss(nz, lens_c, radial, miss_far, depth_half)
+      if is_hit:
+        any_hit = True
+        if nz < best_z:
+          best_z = nz
+          best_adr = nadr
+        if nz > max_z:
+          max_z = nz
+      else:
+        any_miss = True
+      if dx == 0 and dy == 0:
+        center_z = wp.where(is_hit, wp.min(nz, wp.static(HALF_MAX)), 0.0)
+      raw_hdr = _cpu_hdr_with_ao(
+        out,
+        ao_vis,
+        ao_strength,
+        ao_base,
+        ao_hw,
+        ao_hh,
+        lens_c,
+        radial,
+        miss_far,
+        depth_half,
+        world,
+        c_adr,
+        width,
+        height,
+        nx,
+        ny,
+        exp_s,
+      )
+      nycc = taa_lib.rgb_to_ycocg(taa_lib._hdr_compress_clean(raw_hdr * exp_s))
+      if dx == 0 and dy == 0:
+        cur_ycc = nycc
+      m1 += nycc
+      m2 += wp.cw_mul(nycc, nycc)
+  mu = m1 * inv_n
+  sigma = wp.vec3(
+    wp.sqrt(wp.max(m2[0] * inv_n - mu[0] * mu[0], 0.0)),
+    wp.sqrt(wp.max(m2[1] * inv_n - mu[1] * mu[1], 0.0)),
+    wp.sqrt(wp.max(m2[2] * inv_n - mu[2] * mu[2], 0.0)),
+  )
+  is_depth_edge = (any_hit and any_miss) or (any_hit and (max_z - best_z) > 0.10 * wp.max(best_z, 1.0e-3))
+  cur_tm = wp.max(taa_lib.ycocg_to_rgb(cur_ycc), wp.vec3(0.0))
+  cur_hdr = taa_lib._hdr_uncompress(cur_tm) / exp_s
+  c_disp = taa_lib.resolve_from_stats(
+    out,
+    tmp,
+    world,
+    c_adr,
+    x,
+    y,
+    adr,
+    width,
+    height,
+    exp_s,
+    disp_exp,
+    cur_hdr,
+    cur_tm,
+    cur_ycc,
+    best_adr,
+    mu,
+    sigma,
+    is_depth_edge,
+    center_z,
+    history,
+    hist_len,
+  )
+  if bloom_scale > 0.0:
+    u = (float(x) + 0.5) * float(bloom_mip.shape[2]) / float(width)
+    v = (float(y) + 0.5) * float(bloom_mip.shape[1]) / float(height)
+    b_row = world * (-cam) + c_id if cam < 0 else world
+    c_disp = c_disp + bloom_lib.sample_bilinear(bloom_mip, b_row, u, v) * bloom_scale
+  _write(src, env, lut_table, lut_indices, lut_params, world, c_id, i, width, height, c_disp, graded, out, exposed_out)
+
+
 @functools.cache
 def make_taa_display(*, ao: bool = False) -> wp.Kernel:
   """Returns the single 16x16 shared-memory-tiled fused TAA + display kernel (Contact AO is
@@ -1112,6 +1361,46 @@ class Imaging:
     self.handoff = handoff
     return handoff
 
+  def _launch_fused_taa_pass(
+    self,
+    n_rows: int,
+    width: int,
+    height: int,
+    inputs_base: list[object],
+    taa_outputs: list[object],
+  ) -> None:
+    """Launches CPU-banded `deferred_taa_display_cpu` or GPU smem-tiled `deferred_taa_display`."""
+    if self.device.is_cpu:
+
+      def _band(a: int, b: int) -> None:
+        wp.launch(
+          deferred_taa_display_cpu,
+          dim=(n_rows, b - a, width),
+          inputs=[*inputs_base, a],
+          outputs=taa_outputs,
+          device=self.device,
+        )
+
+      launch_bands(
+        deferred_taa_display_cpu.module,
+        device=self.device,
+        n=height,
+        launch=_band,
+        min_band=max(8, 2048 // max(width, 1)),
+        per_core=2,
+      )
+      return
+    tx = (width + _TAA_TILE - 1) // _TAA_TILE
+    ty = (height + _TAA_TILE - 1) // _TAA_TILE
+    wp.launch_tiled(
+      deferred_taa_display,
+      dim=(n_rows, ty, tx),
+      inputs=inputs_base,
+      outputs=taa_outputs,
+      block_dim=_TAA_BLOCK_DIM,
+      device=self.device,
+    )
+
   def _run_fused_taa(  # noqa: PLR0913  # fused TAA + half-res AO + pre-TAA Bloom + display
     self,
     src: Source,
@@ -1188,20 +1477,18 @@ class Imaging:
             )
           )
 
-    # 3. 16x16 shared-memory-tiled fused TAA + bilateral AO + Bloom composite + Display.
-    taa_outputs = [out, self.exposed, taa_pass.history, taa_pass.hist_len]
+    # 3. 16x16 shared-memory-tiled (GPU) or row-banded (CPU) fused TAA + AO + Bloom + Display.
+    taa_outputs: list[object] = [out, self.exposed, taa_pass.history, taa_pass.hist_len]
     if self._uniform_cams and (not bloom_active or bloom_batched_mip is not None):
       width, height = self.sizes[0]
       hw, hh = self._ao_half_sizes[0]
-      tx = (width + _TAA_TILE - 1) // _TAA_TILE
-      ty = (height + _TAA_TILE - 1) // _TAA_TILE
       if bloom_active and bloom_batched_mip is not None and self._bloom_batched is not None:
         bmip = bloom_batched_mip
         bscale = float(s.post.bloom_strength) / float(self._bloom_batched.levels)
       else:
         bmip = self.placeholders.bloom
         bscale = 0.0
-      inputs = [
+      inputs_base: list[object] = [
         src,
         env,
         scale,
@@ -1221,27 +1508,18 @@ class Imaging:
         width,
         height,
       ]
-      wp.launch_tiled(
-        deferred_taa_display,
-        dim=(nunit * ncam, ty, tx),
-        inputs=inputs,
-        outputs=taa_outputs,
-        block_dim=_TAA_BLOCK_DIM,
-        device=self.device,
-      )
+      self._launch_fused_taa_pass(nunit * ncam, width, height, inputs_base, taa_outputs)
     else:
       for cam, (width, height) in enumerate(self.sizes):
         hw, hh = self._ao_half_sizes[cam]
         ao_adr = self._ao_half_adr[cam] if ao_active else 0
-        tx = (width + _TAA_TILE - 1) // _TAA_TILE
-        ty = (height + _TAA_TILE - 1) // _TAA_TILE
         if bloom_active and self._bloom is not None:
           bmip = bloom_mips[cam]
           bscale = float(s.post.bloom_strength) / float(self._bloom[cam].levels)
         else:
           bmip = self.placeholders.bloom
           bscale = 0.0
-        inputs = [
+        inputs_cam: list[object] = [
           src,
           env,
           scale,
@@ -1261,14 +1539,7 @@ class Imaging:
           width,
           height,
         ]
-        wp.launch_tiled(
-          deferred_taa_display,
-          dim=(nunit, ty, tx),
-          inputs=inputs,
-          outputs=taa_outputs,
-          block_dim=_TAA_BLOCK_DIM,
-          device=self.device,
-        )
+        self._launch_fused_taa_pass(nunit, width, height, inputs_cam, taa_outputs)
     handoff = DeferredHandoff(
       exposed=self.exposed,
       exposure=src.exposure,

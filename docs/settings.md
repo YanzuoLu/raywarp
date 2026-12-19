@@ -613,7 +613,7 @@ The table is generated from the field metadata, so it is the source of truth. Ki
 | `aa.tsr` | `'off'` | runtime |  |
 | `shadows.enabled` | `True` | tier switch |  |
 | `shadows.samples` | `1` | compiled in |  |
-| `shadows.max_casters` | `4` | compiled in |  |
+| `shadows.max_casters` | `8` | compiled in |  |
 | `shadows.translucent` | `'transmittance'` | compiled in |  |
 | `shadows.area_rays` | `0` | runtime |  |
 | `shadows.filter` | `'off'` | runtime |  |
@@ -625,7 +625,7 @@ The table is generated from the field metadata, so it is the source of truth. Ki
 | `lighting.fill` | `0.0` | runtime |  |
 | `lighting.fill_color` | `(1.0, 1.0, 1.0)` | runtime |  |
 | `lighting.emissive_lights` | `True` | tier switch |  |
-| `lighting.max_exact` | `4` | compiled in |  |
+| `lighting.max_exact` | `8` | compiled in |  |
 | `lighting.visible_lights` | `True` | runtime |  |
 | `lighting.contact_ao` | `0.0` | runtime |  |
 | `lighting.multi_bounce_ao` | `True` | runtime |  |
@@ -636,7 +636,7 @@ The table is generated from the field metadata, so it is the source of truth. Ki
 | `environment.background_color` | `(0.0, 0.0, 0.0)` | runtime |  |
 | `reflections.enabled` | `True` | tier switch |  |
 | `reflections.max_roughness` | `0.5` | runtime |  |
-| `reflections.shadows` | `'off'` | compiled in |  |
+| `reflections.shadows` | `'sun'` | compiled in |  |
 | `reflections.max_exact` | `2` | compiled in |  |
 | `reflections.mode` | `'dominant'` | runtime |  |
 | `transparency.enabled` | `'auto'` | tier switch |  |
@@ -655,7 +655,7 @@ The table is generated from the field metadata, so it is the source of truth. Ki
 | `openpbr.layers` | `'auto'` | compiled in |  |
 | `surfaces.textures` | `'auto'` | tier switch |  |
 | `surfaces.backface_culling` | `True` | tier switch |  |
-| `surfaces.anisotropy` | `8` | compiled in |  |
+| `surfaces.anisotropy` | `4` | compiled in |  |
 | `surfaces.shading` | `'pbr'` | compiled in |  |
 | `surfaces.foliage_mip_coverage` | `0.0` | runtime |  |
 | `post.tone_mapper` | `'pbr_neutral'` | runtime |  |

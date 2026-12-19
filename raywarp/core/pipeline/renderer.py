@@ -53,6 +53,7 @@ from raywarp.core.post.grading import color, transform
 from raywarp.core.post.grading import lut as lut_lib
 from raywarp.core.post.sensor import effects as sensor_pass
 from raywarp.core.post.temporal import history as history_lib
+from raywarp.core.shade import gi as gi_lib
 from raywarp.core.shade.ao import contact
 from raywarp.core.shade.shadows import area as area_shadows
 from raywarp.core.trace import backend as trace_backend
@@ -214,6 +215,7 @@ class Renderer[S](RendererControls[S]):
     self.settings = settings if settings is not None else RenderSettings()
     self.settings.check()
     self.per_world_fields = frozenset(per_world.fields()) if per_world is not None else frozenset()
+    self._has_per_world_gi = any(gi_lib.gi_slot(name) for name in self.per_world_fields)
     self._dynamic_lights = per_world.light_ids(scene.source_lights) if per_world is not None else ()
     self._per_world_decl = per_world
     self._backend: TraceBackend = SoftwareBackend()
@@ -226,6 +228,7 @@ class Renderer[S](RendererControls[S]):
     self._exposure_locked_gen = -1
     self._auto_locked = False
     self._auto_locked_gen = -1
+    self._exposure_reset_unlocks = 0
     self._free_camera_epoch = 0
     self._last_render_camera_epoch = -1
     self._free_camera_static = False
@@ -835,6 +838,9 @@ class Renderer[S](RendererControls[S]):
       # Per-world optics (`worlds/optics.py`): written every frame, `shadows.translucent` applied.
       self._tables.shadow_transmit, self._tables.optics, self._tables.twosided = optics.shadow, optics.optics, optics.twosided
     self._configure_history()
+    if not self.features.gi and self._baked.gi is not None:
+      self._baked.drop_probes(gi_lib.Reason.SETTINGS)
+      self._baked.generation += 1
     if self._exposure_locked and not self._inline_locked_auto_eligible():
       self._exposure_locked = False
     self._sync_skip_display()
@@ -1251,6 +1257,21 @@ class Renderer[S](RendererControls[S]):
       self._backend.prepare(self.context())
     self._reset_worlds(mask)
 
+  def _unlock_exposure_on_reset(self, worlds: wp.array[bool, [int]] | None) -> None:
+    """Unlocks host-cached exposure on reset and suppresses re-lock thrashing after repeated or
+    partial multi-world resets so `FrameGraphs` stays valid across RL reset loops."""
+    if not (self._exposure_locked or self._auto_locked):
+      return
+    self._exposure_reset_unlocks += 1
+    if worlds is not None and self.nworld > 1:
+      self._exposure_reset_unlocks = max(self._exposure_reset_unlocks, 2)
+    if self._exposure_locked:
+      self._exposure_locked = False
+      self._sync_skip_display()
+    else:
+      self._auto_locked = False
+    self._changed()
+
   def _reset_worlds(self, worlds: wp.array[bool, [int]] | None) -> None:
     """Restarts the masked worlds' temporal state (None: all): history, SVGF moments/hist_len,
     TAA/TSR history, metered exposure, GI relight, and sensor noise sequence (device work only,
@@ -1274,13 +1295,7 @@ class Renderer[S](RendererControls[S]):
       if not capturing:
         self._baked.mark_reset()
     if not capturing:
-      if self._exposure_locked:
-        self._exposure_locked = False
-        self._sync_skip_display()
-        self._changed()
-      elif self._auto_locked:
-        self._auto_locked = False
-        self._changed()
+      self._unlock_exposure_on_reset(worlds)
     if self._sensor is not None:
       self._sensor.reset(worlds)
 
@@ -1449,7 +1464,9 @@ class Renderer[S](RendererControls[S]):
     if not capturing:
       if self._baked.needs_dynamic_shared_reset():
         self._changed()
-      elif self._baked.needs_reset_check() and self._baked.check_reset_overflow(self._frame(sim), self.device):
+      elif self._baked.needs_reset_check(has_per_world_gi=self._has_per_world_gi) and self._baked.check_reset_overflow(
+        self._frame(sim), self.device
+      ):
         self._changed()
     if graphs is None or capturing:
       self.eager_frame(sim, seed_array, polled=False)
@@ -2539,10 +2556,12 @@ class Renderer[S](RendererControls[S]):
       skip_auto=skip_auto,
     )
     capturing = device_caps(self.device).capturing()
+    can_relock = self._exposure_reset_unlocks < 2
     if (
       im.auto is not None
       and not capturing
       and not self._capture_reset_seen
+      and can_relock
       and self._inline_locked_auto_eligible()
       and self._all_rgb_views_locked(im.auto)
     ):
@@ -2554,6 +2573,7 @@ class Renderer[S](RendererControls[S]):
       im.auto is not None
       and not capturing
       and not self._auto_locked
+      and can_relock
       and self._auto_skip_eligible()
       and self._all_rgb_views_locked(im.auto)
     ):
@@ -2849,6 +2869,7 @@ class Renderer[S](RendererControls[S]):
     self._exposure_locked_gen = -1
     self._auto_locked = False
     self._auto_locked_gen = -1
+    self._exposure_reset_unlocks = 0
     self._imaging_env_cache = None
     self._imaging_src_cache = None
     self._imaging_meter_src_cache = None

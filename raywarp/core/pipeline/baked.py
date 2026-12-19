@@ -212,11 +212,13 @@ class Baked:
       and self.gi.basis is None
     )
 
-  def needs_reset_check(self) -> bool:
+  def needs_reset_check(self, *, has_per_world_gi: bool = True) -> bool:
     """Whether an explicit reset occurred while GI is on a tracked multi-world static group volume
-    (may transition K=1 -> Relight on Frame 0 outside captured graph replay)."""
+    with declared per-world GI DR fields (may transition K=1 -> Relight on Frame 0 outside captured
+    graph replay; skips host sync when no per-world GI fields exist)."""
     return (
-      self._reset_pending
+      has_per_world_gi
+      and self._reset_pending
       and self.gi is not None
       and self._skips is not None
       and self.gi.relight is None
@@ -242,6 +244,7 @@ class Baked:
     if self.gi is not None:
       self._reason = reason
     self.gi = None
+    self.schedule = None
     self._static_colors = None
     self._static_mask = None
     self._skips = None
@@ -413,6 +416,10 @@ class Baked:
       self.bvh_built_for = ()
       self.generation += 1
     if not ctx.effective.culling or (ctx.per_world_fields & GRID_FIELDS and not ctx.dynamic_lights):
+      if self.grid is not None:
+        self.grid = None
+        self.grid_built_for = ()
+        self.generation += 1
       return None
     key = (bake_keys.grid_key(ctx), _variable_opacity(ctx, frame))
     if self.grid is None or self.grid_built_for != key:
@@ -484,7 +491,8 @@ class Baked:
 
   def _consume_reset_pending(self, ctx: FrameContext, frame: Frame) -> bool:
     """Consumes an explicit reset flag (outside capture); only synchronizes group digests when a
-    tracked multi-world static group volume may transition K=1 -> Relight on Frame 0."""
+    tracked multi-world static group volume with declared per-world GI fields may transition
+    K=1 -> Relight on Frame 0."""
     if not self._reset_pending or device_caps(ctx.scene.device).capturing():
       return False
     self._reset_pending = False
@@ -494,6 +502,7 @@ class Baked:
       and self.gi.relight is None
       and self.gi.basis is None
       and self.gi.groups.tracked
+      and any(gi_lib.gi_slot(name) for name in ctx.per_world_fields)
     ):
       self.gi.groups.track(frame, self._skips, shared=True)
       wp.synchronize_device(ctx.scene.device)

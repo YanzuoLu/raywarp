@@ -88,7 +88,7 @@ class Surfaces:
     backface_culling: drop hits whose normal faces away from the ray (C).
     anisotropy: texture taps along the footprint's major axis at grazing angles, at most (1:
       one isotropic tap sized by the footprint's geometric mean; N: up to N taps, each sized by
-      the minor axis, against moiré towards the horizon; 8 by default) (C).
+      the minor axis, against moiré towards the horizon; 4 by default) (C).
     shading: "pbr" (lights, shadows, environment, reflections, GI) or "unlit": the base color
       (material x instance x vertex colors x base-color texture) shown as is, display-relative
       (through the tone mapper), plus the emission (lamps stay visible), no light, shadow,
@@ -103,7 +103,7 @@ class Surfaces:
 
   textures: Tri = "auto"
   backface_culling: bool = True
-  anisotropy: int = setting(8, ge=1, le=16)
+  anisotropy: int = setting(4, ge=1, le=16)
   shading: Literal["pbr", "unlit"] = "pbr"
   foliage_mip_coverage: float = runtime_field(0.0, ge=0.0, le=4.0)
 

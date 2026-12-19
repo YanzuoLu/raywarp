@@ -30,6 +30,7 @@ from raywarp.core.kernels.display import coverage as display_coverage
 from raywarp.core.kernels.display import inline_exposure, store_hdr, write_display
 from raywarp.core.kernels.generic import concrete
 from raywarp.core.kernels.wf_common import WAVEFRONT_FEATURES, WavefrontGeo, wf_kernel_options
+from raywarp.core.pipeline.platform.device import launch_bands
 from raywarp.core.post.display.helpers import read_hdr as _read_hdr
 from raywarp.core.post.grading.transform import make_display
 from raywarp.core.post.temporal import state as temporal_state
@@ -348,11 +349,12 @@ def make_filter_soft_shadows() -> wp.Kernel:  # noqa: C901, PLR0915 (edge-only p
     nray: int,
     filter_samples: int,
     unit_offset: int,
+    ty_offset: int,
     out: OutputArrays,
   ):
     uc, ty, tx, lane = wp.tid()
     x = tx * 8 + (lane & 7)
-    y = ty * 4 + (lane >> 3)
+    y = (ty + ty_offset) * 4 + (lane >> 3)
     if x >= width or y >= height:
       return
     local_unit = uc
@@ -570,21 +572,38 @@ def launch_filter_soft_shadows(
     w0, h0 = ctx.cameras.sizes[0]
     tx0 = (w0 + 7) // 8
     ty0 = (h0 + 3) // 4
-    wp.launch(
-      k_filt,
-      dim=(launch_units * ncam, ty0, tx0, 32),
-      inputs=[cams, soft_buf, unsh_buf, soft_meta, -ncam, 0, w0, h0, ctx.nray, sf_samples, unit_offset],
-      outputs=[out],
-      device=device,
-    )
+
+    def _band_all(a: int, b: int) -> None:
+      wp.launch(
+        k_filt,
+        dim=(launch_units * ncam, b - a, tx0, 32),
+        inputs=[cams, soft_buf, unsh_buf, soft_meta, -ncam, 0, w0, h0, ctx.nray, sf_samples, unit_offset, a],
+        outputs=[out],
+        device=device,
+      )
+
+    launch_bands(k_filt.module, device=device, n=ty0, launch=_band_all, min_band=2, per_core=2)
   else:
     for ci, (wc, hc) in enumerate(ctx.cameras.sizes[:ncam]):
       txc = (wc + 7) // 8
       tyc = (hc + 3) // 4
-      wp.launch(
-        k_filt,
-        dim=(launch_units, tyc, txc, 32),
-        inputs=[cams, soft_buf, unsh_buf, soft_meta, ci, ctx.cameras.adr[ci], wc, hc, ctx.nray, sf_samples, unit_offset],
-        outputs=[out],
-        device=device,
-      )
+      cam_adr_c = ctx.cameras.adr[ci]
+
+      def _band_cam(
+        a: int,
+        b: int,
+        ci_c: int = ci,
+        adr_c: int = cam_adr_c,
+        wc_c: int = wc,
+        hc_c: int = hc,
+        txc_c: int = txc,
+      ) -> None:
+        wp.launch(
+          k_filt,
+          dim=(launch_units, b - a, txc_c, 32),
+          inputs=[cams, soft_buf, unsh_buf, soft_meta, ci_c, adr_c, wc_c, hc_c, ctx.nray, sf_samples, unit_offset, a],
+          outputs=[out],
+          device=device,
+        )
+
+      launch_bands(k_filt.module, device=device, n=tyc, launch=_band_cam, min_band=2, per_core=2)

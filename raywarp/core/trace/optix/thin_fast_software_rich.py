@@ -61,6 +61,7 @@ from raywarp.core.kernels.wf_common import (
   _wf_blend_smooth,
   _wf_layer_count,
   _wf_smooth_exit_normal,
+  warp_atomic_alloc,
 )
 from raywarp.core.post.grading import color as grading_color
 from raywarp.core.post.grading.transform import make_display
@@ -473,7 +474,9 @@ def _make_sw_fast_pbr_spp_cached(  # noqa: C901, PLR0915 (1-thread-per-sample SP
   if textures:
     f = _SW_FAST_TEX_FEATURES
     if use_aniso:
-      f = dataclasses.replace(f, anisotropy=toggles.TAPS_CAPACITY)
+      f = dataclasses.replace(
+        f, anisotropy=toggles.TAPS_CAPACITY, switches=f.switches | toggles.ANISOTROPY
+      )
     k_name = "sw_fast_pbr_spp_tex_aniso" if use_aniso else "sw_fast_pbr_spp_tex"
     shapes = _SW_FAST_ALL_SHAPES
     use_ordered = False
@@ -1114,6 +1117,8 @@ def _sw_rich_features(*, textures: bool, glass: bool = False, aniso: bool = Fals
         toggles.TRANSPARENCY | toggles.SURF_TRANSMISSIVE | toggles.TRANSLUCENT_SHADOWS | toggles.GLASS_SHAPES
       )
     )
+  if textures and aniso:
+    switches = switches | toggles.ANISOTROPY
   f = dataclasses.replace(
     base_f,
     shape_types=shapes,
@@ -2112,7 +2117,7 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     need_refl = wp.length_sq(base_weight) > 0.0 or wp.length_sq(coat_weight) > 0.0
 
     if need_refl:
-      slot_q = wp.atomic_add(rq.count, 0, 1)
+      slot_q = warp_atomic_alloc(rq.count)
       if slot_q < rq.capacity:
         rq.worldid[slot_q] = worldid
         rq.adr[slot_q] = adr
@@ -2403,6 +2408,7 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
     disp: FastSwDispatch,
     rq: SwReflQueue,
     stride: int,
+    offset: int,
     # Out:
     out: OutputArrays,
     accum_hdr: wp.array1d[wp.vec3],
@@ -2413,7 +2419,7 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
     use_accum = wp.static(glass) or disp.spp > 1
     pan_len = rq.prim_point.shape[0]
     coat_len = rq.coat_weight.shape[0]
-    i = wp.tid()
+    i = offset + wp.tid()
     while i < n:
       worldid = rq.worldid[i]
       adr = rq.adr[i]
@@ -2959,7 +2965,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
 
         need_refl = wp.length_sq(base_weight) > 0.0 or wp.length_sq(coat_weight) > 0.0
         if need_refl:
-          slot_q = wp.atomic_add(rq.count, 0, 1)
+          slot_q = warp_atomic_alloc(rq.count)
           if slot_q < rq.capacity:
             rq.worldid[slot_q] = worldid
             rq.adr[slot_q] = adr

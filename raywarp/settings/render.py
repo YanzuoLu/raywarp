@@ -495,24 +495,25 @@ FAST: Final[Mapping[str, object]] = types.MappingProxyType(
   }
 )
 
-# Balanced preset (`RenderSettings().replace(BALANCED)`): full PBR lighting/reflections, 2-ray
-# temporally stratified soft shadows, analytic dynamic contact AO, and 1-spp temporal anti-aliasing
-# (`aa.mode="taa"`, `aa.spp=1`) for crisp rollout / video sequences.
+# Balanced preset (`RenderSettings().replace(BALANCED)`): Pareto-optimal full PBR lighting &
+# reflections (`8` shadow casters / exact lights, sun-shadowed reflections, `4`-tap anisotropy,
+# hard 1-ray shadows without the dead 1-spp penumbra pass), analytic dynamic contact AO, and 1-spp
+# temporal anti-aliasing (`aa.mode="taa"`, `aa.spp=1`) for crisp rollout / video sequences.
 BALANCED: Final[Mapping[str, object]] = types.MappingProxyType(
   {
     "lighting.area_lights": "ltc",
-    "lighting.max_exact": 4,
+    "lighting.max_exact": 8,
     "lighting.visible_lights": True,
     "lighting.contact_ao": 0.35,
     "shadows.samples": 1,
-    "shadows.filter": "penumbra",
-    "shadows.max_casters": 4,
+    "shadows.filter": "off",
+    "shadows.max_casters": 8,
     "shadows.translucent": "transmittance",
     "reflections.enabled": True,
-    "reflections.shadows": "off",
+    "reflections.shadows": "sun",
     "reflections.max_exact": 2,
     "transparency.max_layers": 4,
-    "surfaces.anisotropy": 8,
+    "surfaces.anisotropy": 4,
     "aa.spp": 1,
     "aa.mode": "taa",
     "post.tone_mapper": "pbr_neutral",
@@ -522,7 +523,8 @@ BALANCED: Final[Mapping[str, object]] = types.MappingProxyType(
 
 # Noise-free lookdev / synthetic-data preset (`RenderSettings().replace(QUALITY)`): AgX tone
 # mapping, 1-spp TAA, 2-ray blue-noise blocker-distance penumbra soft shadows, sun-shadowed
-# reflections, 8 shadow casters / exact lights, analytic contact AO and subtle HDR bloom.
+# reflections, 8 shadow casters / exact lights, 4-tap anisotropy, analytic contact AO and subtle
+# balanced HDR bloom (`0.03`).
 QUALITY: Final[Mapping[str, object]] = types.MappingProxyType(
   {
     "post.tone_mapper": "agx",
@@ -534,7 +536,8 @@ QUALITY: Final[Mapping[str, object]] = types.MappingProxyType(
     "shadows.max_casters": 8,
     "lighting.max_exact": 8,
     "lighting.contact_ao": 0.5,
-    "post.bloom_strength": 0.08,
+    "surfaces.anisotropy": 4,
+    "post.bloom_strength": 0.03,
   }
 )
 

@@ -81,7 +81,7 @@ def test_presets_mapping_proxy_and_classmethods() -> None:
       cast("MutableMapping[str, object]", preset)["aa.spp"] = 2
 
   assert rw.RenderSettings().replace(rw.BALANCED) == rw.RenderSettings().replace(
-    {"aa.mode": "taa", "shadows.samples": 1, "shadows.filter": "penumbra", "lighting.contact_ao": 0.35}
+    {"aa.mode": "taa", "shadows.samples": 1, "shadows.filter": "off", "lighting.contact_ao": 0.35}
   )
   assert rw.RenderSettings.balanced() == rw.RenderSettings().replace(rw.BALANCED)
   assert rw.RenderSettings.fast() == rw.RenderSettings().replace(rw.FAST)
@@ -99,7 +99,11 @@ def test_presets_mapping_proxy_and_classmethods() -> None:
   assert b.aa.mode == "taa"
   assert b.aa.spp == 1
   assert b.shadows.samples == 1
-  assert b.shadows.filter == "penumbra"
+  assert b.shadows.filter == "off"
+  assert b.shadows.max_casters == 8
+  assert b.lighting.max_exact == 8
+  assert b.reflections.shadows == "sun"
+  assert b.surfaces.anisotropy == 4
   assert b.lighting.contact_ao == pytest.approx(0.35)
 
   q = rw.RenderSettings.quality()
@@ -118,7 +122,8 @@ def test_presets_mapping_proxy_and_classmethods() -> None:
   assert q.shadows.max_casters == 8
   assert q.lighting.max_exact == 8
   assert q.lighting.contact_ao == pytest.approx(0.5)
-  assert q.post.bloom_strength == pytest.approx(0.08)
+  assert q.surfaces.anisotropy == 4
+  assert q.post.bloom_strength == pytest.approx(0.03)
   # Noise-free: stochastic VNDF and SVGF stay off.
   assert q.reflections.mode == "dominant"
   assert q.post.denoiser == "off"

@@ -51,7 +51,7 @@ class Shadows:
 
   enabled: bool = True
   samples: int = setting(1, ge=1)
-  max_casters: int | None = setting(4, ge=1, le=16)
+  max_casters: int | None = setting(8, ge=1, le=16)
   translucent: Literal["off", "transmittance", "clear"] = "transmittance"
   area_rays: int = runtime_field(0, ge=0, le=64)
   filter: Literal["off", "penumbra"] = runtime_field("off")
@@ -138,7 +138,7 @@ class Lights:
   fill: float = runtime_field(0.0, ge=0, le=0.1)
   fill_color: tuple[float, float, float] = runtime_field((1.0, 1.0, 1.0))
   emissive_lights: bool = True
-  max_exact: int | None = setting(4, ge=1, le=16)
+  max_exact: int | None = setting(8, ge=1, le=16)
   visible_lights: bool = runtime_field(True)
   contact_ao: float = runtime_field(0.0, ge=0, le=1)
   multi_bounce_ao: bool = runtime_field(True)
