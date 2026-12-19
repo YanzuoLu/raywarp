@@ -60,12 +60,13 @@ from raywarp.core.kernels.abi.structs import WANT_RGB, Lens, OutputArrays, f16s,
 from raywarp.core.kernels.abi.tables import batched, exposure_at, instance_rgba, instance_shown
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.display import store_hdr
+from raywarp.core.pipeline.cameras import bundle_rays_for_lens
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.post.display.helpers import unit_world as _unit_world
 from raywarp.core.post.grading import color
 from raywarp.core.post.temporal.state import Temporal
 from raywarp.core.trace.accel import lbvh, reach
-from raywarp.core.trace.rays import camera
+from raywarp.core.trace.rays import camera, primary
 
 if TYPE_CHECKING:
   from raywarp.core.pipeline.frame import Frame
@@ -158,6 +159,12 @@ class Proxies:
   fovy: wp.array2d[float]
   intrinsics: wp.array2d[wp.vec4]
   distortion: wp.array2d[lens_coefficients]
+  ray_origin: wp.array1d[wp.vec3]
+  ray_direction: wp.array1d[wp.vec3]
+  ray_adr: wp.array1d[int]
+  ray_res: wp.array1d[wp.vec2i]
+  ray_world_stride: int
+  is_bundle: int
 
 
 @wp.func
@@ -640,6 +647,11 @@ def group_rect_kernel(
     group_rects[w, slot] = wp.vec4(1.0e30, 1.0e30, -1.0e30, -1.0e30)
     return
   width, height = sizes[c][0], sizes[c][1]
+  if proxies.is_bundle != 0:
+    # Arbitrary ray-bundle cameras (e.g. 360-degree equirectangular) can image behind -z or beyond
+    # any pinhole frustum: cover the viewport so per-pixel 3D group AABB/sphere tests cull cleanly.
+    group_rects[w, slot] = wp.vec4(0.0, 0.0, float(width), float(height))
+    return
   pix = _camera_pixel(
     lens[c],
     batched(proxies.fovy, w, c),
@@ -719,6 +731,17 @@ def bin_proxies(
   """Bins each camera's proxy groups into screen tiles using the cameras' `lens` projection."""
   if proxies.count <= 0:
     return
+  bundle_info = bundle_rays_for_lens(lens)
+  if bundle_info is not None:
+    rays, ray_world_stride = bundle_info
+    proxies.ray_origin = rays[0]
+    proxies.ray_direction = rays[1]
+    proxies.ray_adr = rays[2]
+    proxies.ray_res = rays[3]
+    proxies.ray_world_stride = ray_world_stride
+    proxies.is_bundle = 1
+  else:
+    proxies.is_bundle = 0
   nworld = proxies.centre.shape[0]
   ncam = sizes.shape[0]
   wp.launch(
@@ -827,12 +850,25 @@ class ProxySet:
     self.proxies.fovy = wp.zeros((1, ncam), dtype=float, device=device)
     self.proxies.intrinsics = wp.zeros((1, ncam), dtype=wp.vec4, device=device)
     self.proxies.distortion = wp.zeros((1, ncam), dtype=lens_coefficients, device=device)
+    self._init_bundle_placeholders(device)
     self._hist = (
       wp.zeros((nworld, ncam, _SCORE_BUCKETS), dtype=wp.int32, device=device) if self.raw_count > MAX_PROXIES else None
     )
     self._cutoff = wp.zeros((nworld, ncam), dtype=wp.vec2i, device=device) if self.raw_count > MAX_PROXIES else None
     self._write_idx = wp.zeros((nworld, ncam), dtype=wp.int32, device=device) if self.raw_count > MAX_PROXIES else None
     self._init_reach(scene, layout, nworld, types.astype(np.int32), pad, device)
+
+  def _init_bundle_placeholders(self, device: wp.Device) -> None:
+    """Initializes zero-cost placeholder ray-bundle arrays on `self.proxies` (`is_bundle = 0`)."""
+    self._bundle_dummy_vec3 = wp.zeros(1, dtype=wp.vec3, device=device)
+    self._bundle_dummy_adr = wp.zeros(1, dtype=int, device=device)
+    self._bundle_dummy_res = wp.zeros(1, dtype=wp.vec2i, device=device)
+    self.proxies.ray_origin = self._bundle_dummy_vec3
+    self.proxies.ray_direction = self._bundle_dummy_vec3
+    self.proxies.ray_adr = self._bundle_dummy_adr
+    self.proxies.ray_res = self._bundle_dummy_res
+    self.proxies.ray_world_stride = 0
+    self.proxies.is_bundle = 0
 
   def _init_reach(
     self,
@@ -1043,6 +1079,49 @@ def depth_at(
   if not (z > 0.0 and z < 1.0e30):
     return 0.0
   return z
+
+
+@wp.func
+def _bundle_point(
+  # In:
+  out: OutputArrays,
+  proxies: Proxies,
+  world: int,
+  cam: int,
+  base: int,
+  width: int,
+  height: int,
+  x: int,
+  y: int,
+  jitter: wp.vec2,
+) -> tuple[wp.vec3, wp.vec3, bool]:
+  """(view-space point, view-space ray direction, valid) of ray-bundle camera pixel `(x, y)`
+  from radial depth (`primary.bundle_ray_core`)."""
+  if x < 0 or x >= width or y < 0 or y >= height:
+    return wp.vec3(0.0), wp.vec3(0.0), False
+  z = depth_at(out, world, base + y * width + x)
+  if z <= 0.0:
+    return wp.vec3(0.0), wp.vec3(0.0), False
+  ray_dir, ray_org = primary.bundle_ray_core(
+    proxies.ray_res,
+    proxies.ray_adr,
+    proxies.ray_direction,
+    proxies.ray_origin,
+    proxies.ray_world_stride,
+    cam,
+    world,
+    width,
+    height,
+    x,
+    y,
+    1,
+    0,
+    0,
+    jitter,
+  )
+  if wp.length_sq(ray_dir) <= 0.0:
+    return wp.vec3(0.0), wp.vec3(0.0), False
+  return ray_org + ray_dir * z, ray_dir, True
 
 
 @wp.func
@@ -1721,11 +1800,30 @@ def pixel_visibility(
   z_center = depth_at(out, world, base + y * width + x)
   if z_center <= 0.0:
     return 1.0
+  is_bundle = proxies.is_bundle != 0
+  if is_bundle:
+    p, ray_dir, ok = _bundle_point(out, proxies, world, cam, base, width, height, x, y, jitter)
+    if not ok:
+      return 1.0
+    hit_mask = _hit_groups_mask(proxies, world, cam, base_bin, listed, p)
+    if hit_mask == 0:
+      return 1.0
+    px1, _d1, ok_x1 = _bundle_point(out, proxies, world, cam, base, width, height, x + 1, y, jitter)
+    px0, _d0, ok_x0 = _bundle_point(out, proxies, world, cam, base, width, height, x - 1, y, jitter)
+    py0, _dy0, ok_y0 = _bundle_point(out, proxies, world, cam, base, width, height, x, y - 1, jitter)
+    py1, _dy1, ok_y1 = _bundle_point(out, proxies, world, cam, base, width, height, x, y + 1, jitter)
+    n, n_ok = _normal_from_neighbors(p, px1, ok_x1, px0, ok_x0, py0, ok_y0, py1, ok_y1, False)
+    if not n_ok:
+      return 1.0
+    if wp.dot(n, -ray_dir) < 0.0:
+      n = -n
+    return _proxy_visibility_masked(proxies, world, cam, base_bin, listed, hit_mask, p, n)
   fovy = batched(proxies.fovy, world, cam)
   intr = batched(proxies.intrinsics, world, cam)
   dist = batched(proxies.distortion, world, cam)
   fast_pinhole = (
-    lens.projection == wp.static(int(ProjectionType.PERSPECTIVE))
+    not is_bundle
+    and lens.projection == wp.static(int(ProjectionType.PERSPECTIVE))
     and wp.length_sq(dist) == 0.0
     and not out_on(out.bits, wp.static(OUT_DEPTH_RADIAL))
   )

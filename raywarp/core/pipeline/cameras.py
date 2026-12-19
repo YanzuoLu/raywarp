@@ -13,8 +13,9 @@ view, intrinsics and lens coefficients are per-world fields ("camera.fovy", "cam
 from __future__ import annotations
 
 import math
+import weakref
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Final, final
+from typing import TYPE_CHECKING, Any, Final, final
 
 import numpy as np
 import warp as wp
@@ -74,6 +75,22 @@ def _pose_cameras(
 
 
 _ORDER_BLOCK: Final = 128
+# Weak registry mapping ray-bundle `CameraRig` lens tables -> their owning `CameraRig`, so
+# downstream passes receiving only `(proxies, lens)` (e.g. Contact AO) can unproject bundle rays.
+_BUNDLE_LENS_RIGS: weakref.WeakKeyDictionary[wp.array[kernel_structs.Lens, [int]], CameraRig[Any]] = (
+  weakref.WeakKeyDictionary()
+)
+
+
+def bundle_rays_for_lens(
+  lens: wp.array[kernel_structs.Lens, [int]],
+) -> tuple[bundle.RayBuffers[int, int], int] | None:
+  """Returns `(ray_buffers, ray_world_stride)` when `lens` belongs to a ray-bundle `CameraRig`,
+  else `None`."""
+  rig = _BUNDLE_LENS_RIGS.get(lens)
+  if rig is None or rig.rays is None:
+    return None
+  return rig.rays, rig.ray_world_stride
 
 
 @wp.kernel(
@@ -361,6 +378,7 @@ class CameraRig[NWorld: IntVar]:
     if images:
       width, height = self.sizes[0]
       self.rays = bundle.load_camera_rays(images, width=width, height=height, device=device, invalid=self.invalid_rays)
+      _BUNDLE_LENS_RIGS[self.lens] = self
 
   def _tables(self, scene: GpuScene, specs: list[CameraSpec]) -> None:
     """The per-camera device tables: default fovy / intrinsics / lens coefficients, resolutions,
@@ -510,6 +528,8 @@ class CameraRig[NWorld: IntVar]:
       raise ValueError(f"scaled_lens: the supersampling factor must be >= 1, got {n}")
     if n not in self._scaled:
       self._scaled[n] = self._table(n)
+      if self.rays is not None:
+        _BUNDLE_LENS_RIGS[self._scaled[n]] = self
     return self._scaled[n]
 
   def _locals(self, specs: list[CameraSpec]) -> None:

@@ -72,8 +72,9 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "
 
 type TsrVariant = Literal["v0", "v2"]
 
-_TSR_MAX_HIST: Final = 16
+_TSR_MAX_HIST: Final = 64
 _TSR_MIN_ALPHA: Final = 0.05
+_TSR_STATIC_MIN_ALPHA: Final = 0.02
 _TSR_GAMMA_STATIC: Final = 1.45
 _TSR_GAMMA_MOVING: Final = 0.95
 _TSR_CHROMA_RATIO: Final = 1.25
@@ -921,17 +922,31 @@ def _resolve_hr_pixel(  # noqa: PLR0915
   theta = _sharpen_theta(wp.clamp(p0_v0 + d_theta, 0.0, 1.0)) * (1.0 - depth_disocc)
   rect_tm = clamped_tm * (1.0 - theta) + hist_tm * theta
 
-  n_eff = wp.min(float(prev_n), float(wp.static(_TSR_MAX_HIST)))
+  # Scale effective HR history count: under motion, cap at 16 frames scaled by `area_ratio` so
+  # moving/disoccluded edges stay responsive; on converged static pixels (`mot_fac == 0`), grow
+  # full HR coverage smoothly up to `_TSR_MAX_HIST` so steady `alpha_lf` decays toward ~0.02-0.06
+  # instead of stalling at ~0.20 forever.
+  max_n = wp.static(float(_TSR_MAX_HIST)) * (1.0 - 0.75 * mot_fac)
+  n_eff = wp.min(float(prev_n), max_n)
   area_ratio = sx * sy
-  alpha_lf_base = wp.clamp(wp.max(wp.static(_TSR_MIN_ALPHA), w_hit / (n_eff * area_ratio + w_hit)), 0.05, 1.0)
-  alpha_lf = wp.clamp(alpha_lf_base * alpha_scale, 0.04, 1.0)
+  static_settle = wp.clamp((n_eff - 4.0) / 12.0, 0.0, 1.0) * (1.0 - mot_fac)
+  eff_ratio = area_ratio + (1.0 - area_ratio) * static_settle
+  min_alpha = wp.static(_TSR_MIN_ALPHA) * mot_fac + wp.static(_TSR_STATIC_MIN_ALPHA) * (1.0 - mot_fac)
+  alpha_lf_base = wp.clamp(wp.max(min_alpha, w_hit / (n_eff * eff_ratio + w_hit)), min_alpha, 1.0)
+  alpha_lf = wp.clamp(alpha_lf_base * alpha_scale, 0.02, 1.0)
 
+  # Gate the 2-band Wiener HF boost by genuine motion / disocclusion / static lighting jumps so
+  # jittered 0.5x LR edge taps never overwrite ~90 % of converged static HR history every frame.
   c_hf = c_spatial - mu_rgb
   h_hf = rect_tm - mu_rgb
   hf_diff = c_hf - h_hf
   hf_diff_sq = wp.dot(hf_diff, hf_diff)
   k_w = wp.static(_TSR_BASE_WIENER_K) * wiener_scale
-  a_hf = hf_diff_sq / (hf_diff_sq + k_w * sigma[0] * sigma[0] + 1.0e-4)
+  a_hf_raw = hf_diff_sq / (hf_diff_sq + k_w * sigma[0] * sigma[0] + 1.0e-4)
+  clip_err = wp.length(hist_tm - clamped_tm)
+  static_light_jump = wp.clamp((clip_err - 0.06) * 4.0, 0.0, 1.0) * wp.clamp(1.0 - sigma[0] * 6.0, 0.0, 1.0)
+  hf_gate = wp.clamp(mot_fac + static_light_jump, 0.0, 1.0)
+  a_hf = a_hf_raw * hf_gate
   alpha_hf = wp.clamp(alpha_lf + (1.0 - alpha_lf) * a_hf + alpha_hf_bias, alpha_lf, 1.0)
 
   resolved_tm = wp.max(

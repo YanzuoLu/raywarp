@@ -19,6 +19,10 @@ ROUGHNESS_FADE_BAND: Final = 0.10
 # Geometric-horizon fade width on `dot(reflected_dir, outward)` so normal-mapped grazing floors
 # never snap discontinuously from full reflection to zero at `dot(d, outward) == 0`.
 HORIZON_FADE_WIDTH: Final = 0.08
+# Post-fade minimum traced reflection weight (matching `reflections.MIN_WEIGHT`): below this
+# threshold, near-zero fade-tail rays (e.g. VNDF at `r = 0.49` where `smoothstep(0.04) = 0.0047`)
+# fold smoothly into ambient specular over `[cutoff, 2 * cutoff]` and cull before ray queuing.
+MIN_TRACE_WEIGHT: Final = 0.005
 
 
 @wp.func(inline=True)
@@ -88,3 +92,29 @@ def smooth_reflection_weight(
     # smoothstep(t_new) / t_old = (span_old / span_new) * t_new * (3 - 2 * t_new).
     factor = (span_old / span_new) * t_new * (3.0 - 2.0 * t_new)
   return wp.clamp(linear_weight * factor * h, 0.0, 1.0)
+
+
+@wp.func(inline=True)
+def cull_low_weight(
+  # In:
+  weight: float,
+  spec_lum: float,
+  min_weight: float,
+) -> float:
+  """C1 smoothstep post-fade gate culling near-zero reflection weights before ray queuing.
+
+  Returns `0.0` when `weight * min(spec_lum, 1.0) <= cutoff` (with `cutoff = max(min_weight,
+  MIN_TRACE_WEIGHT)`), ramps C1-smoothly back to `weight` over `[cutoff, 2 * cutoff]`, and leaves
+  `weight` unchanged above `2 * cutoff` or when `min_weight <= 0`."""
+  if weight <= 0.0:
+    return 0.0
+  if min_weight <= 0.0:
+    return weight
+  cutoff = wp.max(min_weight, wp.static(MIN_TRACE_WEIGHT))
+  eff = weight * wp.min(spec_lum, 1.0)
+  if eff <= cutoff:
+    return 0.0
+  if eff >= 2.0 * cutoff:
+    return weight
+  t = (eff - cutoff) / cutoff
+  return weight * t * t * (3.0 - 2.0 * t)

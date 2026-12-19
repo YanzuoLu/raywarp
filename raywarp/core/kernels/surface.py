@@ -24,6 +24,7 @@ from raywarp.core.kernels.abi.structs import EnvFields, EnvironmentArrays, Param
 from raywarp.core.kernels.abi.tables import exposure_at
 from raywarp.core.kernels.ambient import horizon_fade
 from raywarp.core.kernels.generic import device_generic, specialize
+from raywarp.core.post.grading import color
 from raywarp.core.shade.environment import envmap
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials import material
@@ -174,6 +175,12 @@ def make_deferred_indirect(f: Features, *, traced: bool):  # noqa: C901, PLR0915
           p.reflection_fade_roughness,
           wp.dot(base_dir, surface.outward),
         )
+        if base_w > 0.0:
+          base_w = refl_fade.cull_low_weight(
+            base_w,
+            color.luminance(wp.cw_mul(lobes.spec_albedo, lobes.energy_comp)),
+            p.reflection_min_weight,
+          )
       if base_w > 0.0:
         base_shown = ambient.specular_occlusion(nov, ao_micro, lobes.alpha) * base_w
         specular = specular * (1.0 - base_w)
@@ -219,6 +226,8 @@ def make_deferred_indirect(f: Features, *, traced: bool):  # noqa: C901, PLR0915
                 p.reflection_fade_roughness,
                 wp.dot(coat_dir, surface.outward),
               )
+              if coat_w > 0.0:
+                coat_w = refl_fade.cull_low_weight(coat_w, lobes.coat_albedo, p.reflection_min_weight)
         radiance, base_weight, coat_unoccluded, coat_weight = deferred_layered(
           env, worldid, lobes, surface, point, normal, view, nov, fill, probes, spread, base, base_spec_gain, coat_w
         )

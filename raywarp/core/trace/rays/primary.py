@@ -211,6 +211,10 @@ def _bundle_ray_core(
   return direction, origin
 
 
+# Public alias for non-primary passes (e.g. Contact AO) unprojecting bundle-camera depth.
+bundle_ray_core: Final = _bundle_ray_core
+
+
 @wp.func(inline=True)
 @device_generic
 def bundle_ray[C: Cameras](
