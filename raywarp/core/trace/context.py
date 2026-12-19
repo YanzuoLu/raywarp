@@ -21,7 +21,7 @@ import warp as wp
 from raywarp._base.types import OPTICS_ROWS, UV_IDENTITY, TexRole, uv_xform
 from raywarp.core.kernels.abi import counters
 from raywarp.core.kernels.abi.output_layout import OUT_SEG_SEMANTIC
-from raywarp.core.kernels.abi.rays import ray_floors, scene_scale
+from raywarp.core.kernels.abi.rays import ray_floors, scene_extent
 from raywarp.core.outputs.render_outputs import OutputTables
 from raywarp.core.outputs.semantic_classes import UNLABELLED, Semantics
 from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_transmit
@@ -33,7 +33,7 @@ from raywarp.core.shade.environment import ibl
 from raywarp.core.shade.lights.bvh import DEFAULT_LINK_MASK, LightBVH, LightExtras, build_light_extras
 from raywarp.core.shade.lights.pack import LightPack, sun_discs
 from raywarp.core.shade.lights.portals import PortalTable, upload_portals
-from raywarp.core.shade.lights.punctual import falloff_floor
+from raywarp.core.shade.lights.punctual import falloff_floor_for_extent
 from raywarp.core.shade.materials.material import LayerConstants, SurfaceExt, default_surface_ext
 from raywarp.core.shade.reflections.local_probes import LocalProbeSet, LocalProbeTable, no_local_probes
 from raywarp.scene.model.types import LightId
@@ -323,7 +323,7 @@ class RendererTables:
       no_surface_ext=wp.zeros((0, 0), dtype=SurfaceExt, device=device),
       no_hfields=wp.zeros(0, dtype=wp.uint64, device=device),
       ray_floor=wp.array(ray_floors(scene.bound_radius, scene.init_pose.pos, types), dtype=float, device=device),
-      falloff_floor=falloff_floor(scene_scale(scene.bound_radius, scene.init_pose.pos, types)),
+      falloff_floor=falloff_floor_for_extent(scene_extent(scene.bound_radius, scene.init_pose.pos, types)),
       no_gi=gi_lib.empty_volume(device),
       no_local_probes=no_local_probes(device),
       portals=upload_portals(scene.portals, device),

@@ -224,6 +224,7 @@ def refit_instance_bounds(
   hfield_half: wp.array[wp.vec3],
   pose_cols: wp.array[int],
   reference: wp.array[wp.vec3],
+  reach_limits: wp.vec3,
   # Out:
   lower_out: wp.array[wp.vec3],
   upper_out: wp.array[wp.vec3],
@@ -232,7 +233,7 @@ def refit_instance_bounds(
 
   Combines `instance_bounds` and per-world visibility/reach hiding into one pass: an instance the
   world does not draw
-  (`reach.drawn`: diverged, or beyond `reach.NEAR_RADIUS` of the world's reference) shrinks to the
+  (`reach.drawn_in`: diverged, or beyond `reach_limits[0]` of the world's reference) shrinks to the
   reference point without computing its AABB; one hidden by colour (alpha 0) or per-world
   visibility shrinks to its box centre in registers before writing `lower_out` / `upper_out` once.
   """
@@ -244,7 +245,7 @@ def refit_instance_bounds(
   size = batched(instance_size, worldid, gi)
   out = worldid * group_size + k
   ref = reference[worldid]
-  if not reach.drawn(ref, pos, rot, size):
+  if not reach.drawn_in(ref, pos, rot, size, reach_limits):
     lower_out[out] = ref
     upper_out[out] = ref
     return

@@ -51,6 +51,7 @@ def flex_bounds(
   # In:
   points: wp.array1d[wp.vec3],
   per_world: int,
+  cell_limit: float,
   # Out:
   bounds_out: wp.array1d[float],
 ):
@@ -69,9 +70,9 @@ def flex_bounds(
       wp.isfinite(p[0])
       and wp.isfinite(p[1])
       and wp.isfinite(p[2])
-      and wp.abs(p[0]) <= wp.static(reach.CELL_LIMIT)
-      and wp.abs(p[1]) <= wp.static(reach.CELL_LIMIT)
-      and wp.abs(p[2]) <= wp.static(reach.CELL_LIMIT)
+      and wp.abs(p[0]) <= cell_limit
+      and wp.abs(p[1]) <= cell_limit
+      and wp.abs(p[2]) <= cell_limit
     ):
       lo = wp.min(lo, p)
       hi = wp.max(hi, p)
@@ -188,7 +189,7 @@ class DeformableGases:
         )
       )
 
-  def write_world(self, f: Frame, bounds: wp.array[float, [int]]) -> None:
+  def write_world(self, f: Frame, bounds: wp.array[float, [int]], *, cell_limit: float = reach.CELL_LIMIT) -> None:
     """Writes the frame's world-space triangles and widens each world's cell box in `bounds`
     (`instances.world_bounds`' output) by them."""
     self.bvhs.write(f.flex_vert)
@@ -198,7 +199,7 @@ class DeformableGases:
       wp.launch_tiled(
         flex_bounds,
         dim=(points.shape[0] // per_world,),
-        inputs=[points, per_world],
+        inputs=[points, per_world, float(cell_limit)],
         outputs=[bounds],
         block_dim=FLEX_BLOCK,
         device=self.device,

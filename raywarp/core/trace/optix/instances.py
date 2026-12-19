@@ -130,6 +130,7 @@ def _make_pose(*, shared: bool):
     worldid: int,
     col: int,
     size: wp.vec3,
+    reach_limits: wp.vec3,
   ) -> tuple[wp.vec3, wp.mat33, bool]:
     """(position, rotation, placed) of the instance at column / slot `col` of size `size` (see
     `_make_pose`). A per-world instance outside the cell collapses to the cell's centre with a
@@ -138,7 +139,7 @@ def _make_pose(*, shared: bool):
       return shared_pos_in[col], shared_rot_in[col], True
     pos = wp.vec3(instance_pos_in[worldid, col])
     rot = wp.mat33(instance_rot_in[worldid, col])
-    if reach.drawn(rt_trace.world_reference(cell, worldid), pos, rot, size):
+    if reach.drawn_in(rt_trace.world_reference(cell, worldid), pos, rot, size, reach_limits):
       return rt_trace.to_cell(cell, worldid, pos), rot, True
     return rt_trace.cell_offset(cell, worldid), wp.mat33(0.0), False
 
@@ -245,6 +246,7 @@ def write_instances(*, shared: bool, world_optics: bool = False):
     ids: wp.array1d[int],
     cols: wp.array1d[int],
     cell: wp.array1d[wp.vec3],
+    reach_limits: wp.vec3,
     # Out:
     instances_out: wp.array1d[OptixInstance],
   ):
@@ -254,7 +256,9 @@ def write_instances(*, shared: bool, world_optics: bool = False):
     col = cols[k]
     rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
     size = batched(instance_size, worldid, gi)
-    pos, rot, ok = pose(instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size)
+    pos, rot, ok = pose(
+      instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size, reach_limits
+    )
     visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)
     scale = 1.0 if wp.static(shared) else rt_trace.world_scale(cell, worldid)
     instances_out[worldid * ids.shape[0] + k] = build_tri(
@@ -311,6 +315,7 @@ def write_curves(*, shared: bool):
     ids: wp.array1d[int],
     cols: wp.array1d[int],
     cell: wp.array1d[wp.vec3],
+    reach_limits: wp.vec3,
     # Out:
     vertices_out: wp.array1d[wp.vec3],
     widths_out: wp.array1d[float],
@@ -321,7 +326,9 @@ def write_curves(*, shared: bool):
     col = cols[k]
     rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
     size = batched(instance_size, worldid, gi)
-    center, rot, ok = pose(instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size)
+    center, rot, ok = pose(
+      instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size, reach_limits
+    )
     if wp.static(not shared):
       size = size * rt_trace.world_scale(cell, worldid)
     axis = wp.vec3(0.0)
@@ -388,6 +395,7 @@ def write_primitive_bounds(*, shared: bool):
     ids: wp.array1d[int],
     cols: wp.array1d[int],
     cell: wp.array1d[wp.vec3],
+    reach_limits: wp.vec3,
     # Out:
     aabbs_out: wp.array1d[Aabb],
     code_out: wp.array2d[int],
@@ -398,7 +406,9 @@ def write_primitive_bounds(*, shared: bool):
     col = cols[k]
     rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
     size = batched(instance_size, worldid, gi)
-    center, rot, ok = pose(instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size)
+    center, rot, ok = pose(
+      instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size, reach_limits
+    )
     if wp.static(not shared):
       size = size * rt_trace.world_scale(cell, worldid)
     visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)
@@ -493,16 +503,20 @@ def _reduce_world_bounds(
   worldid: int,
   lane: int,
   lanes: int,
+  reach_limits: wp.vec3,
 ) -> tuple[wp.vec3, wp.vec3, wp.vec3, wp.vec3, wp.vec3]:
   """Block-wide tiled reduction of `ref`, drawn bounds `(w_lo, w_hi)`, and caster-only shadow
   bounds `(ws_lo, ws_hi)` for `worldid` across `n` entries in `ids` / `cols`."""
+  near_radius = reach_limits[0]
+  cell_limit = reach_limits[1]
+  median_res = reach_limits[2]
   p_lo = wp.vec3(wp.static(BIG))
   p_hi = wp.vec3(-wp.static(BIG))
   cnt = int(0)
   for k in range(lane, n, lanes):
     col = cols[k]
     pos = wp.vec3(instance_pos_in[worldid, col])
-    if reach.placed(pos, wp.mat33(instance_rot_in[worldid, col]), batched(instance_size, worldid, ids[k])):
+    if reach.placed_in(pos, wp.mat33(instance_rot_in[worldid, col]), batched(instance_size, worldid, ids[k]), cell_limit):
       p_lo = wp.min(p_lo, pos)
       p_hi = wp.max(p_hi, pos)
       cnt += 1
@@ -512,21 +526,23 @@ def _reduce_world_bounds(
   ref = wp.vec3(0.0)
   if total > 0:
     extent = r_hi - r_lo
-    if wp.max(wp.max(extent[0], extent[1]), extent[2]) <= wp.static(reach.NEAR_RADIUS):
+    if wp.max(wp.max(extent[0], extent[1]), extent[2]) <= near_radius:
       ref = 0.5 * (r_lo + r_hi)
     else:
       half = (total + 1) // 2
       for axis in range(3):
         a = r_lo[axis]
         b = r_hi[axis]
-        while b - a > wp.static(reach.MEDIAN_RESOLUTION):
+        while b - a > median_res:
           mid = 0.5 * (a + b)
           c = int(0)
           for k in range(lane, n, lanes):
             col = cols[k]
             pos = wp.vec3(instance_pos_in[worldid, col])
             if (
-              reach.placed(pos, wp.mat33(instance_rot_in[worldid, col]), batched(instance_size, worldid, ids[k]))
+              reach.placed_in(
+                pos, wp.mat33(instance_rot_in[worldid, col]), batched(instance_size, worldid, ids[k]), cell_limit
+              )
               and pos[axis] <= mid
             ):
               c += 1
@@ -545,7 +561,7 @@ def _reduce_world_bounds(
     pos = wp.vec3(instance_pos_in[worldid, col])
     rot = wp.mat33(instance_rot_in[worldid, col])
     size = batched(instance_size, worldid, gi)
-    if reach.drawn(ref, pos, rot, size):
+    if reach.drawn_in(ref, pos, rot, size, reach_limits):
       lower, upper = _member_aabb(
         instance_type, instance_mesh, mesh_lower, mesh_upper, mesh_frame_t, hfield_half, worldid, gi, pos, rot, size
       )
@@ -587,12 +603,13 @@ def world_bounds(
   use_visible: bool,
   ids: wp.array1d[int],
   cols: wp.array1d[int],
+  reach_limits: wp.vec3,
   # Out:
   bounds_out: wp.array1d[float],
 ):
   """This world's `BOUNDS` entries in this frame (one block of `BOUNDS_BLOCK` threads per world:
-  tiled block reduction; empty: lower > upper): the box of its drawn instances (`reach.drawn` at
-  its `reach.reference`; the others are hidden), the reference, and the caster-only shadow box
+  tiled block reduction; empty: lower > upper): the box of its drawn instances (`reach.drawn_in` at
+  its `reach.reference_in`; the others are hidden), the reference, and the caster-only shadow box
   (skipping `NO_SHADOW_BITS` and hidden instances)."""
   worldid, lane = wp.tid()
   ref, w_lo, w_hi, ws_lo, ws_hi = _reduce_world_bounds(
@@ -619,6 +636,7 @@ def world_bounds(
     worldid,
     lane,
     wp.block_dim(),
+    reach_limits,
   )
   if lane == 0:
     base = worldid * wp.static(BOUNDS)
@@ -919,6 +937,7 @@ def write_world_fused(*, world_optics: bool = False):
     ids: wp.array1d[int],
     cols: wp.array1d[int],
     grid: wp.vec3i,
+    reach_limits: wp.vec3,
     # Out:
     cell_out: wp.array1d[wp.vec3],
     instances_out: wp.array1d[OptixInstance],
@@ -951,6 +970,7 @@ def write_world_fused(*, world_optics: bool = False):
       worldid,
       lane,
       lanes,
+      reach_limits,
     )
     center, scale, offset = _write_cell_out(ref, w_lo, w_hi, ws_lo, ws_hi, grid, worldid, lane, cell_out)
     for k in range(lane, n, lanes):
@@ -960,7 +980,7 @@ def write_world_fused(*, world_optics: bool = False):
       size = batched(instance_size, worldid, gi)
       pos = wp.vec3(instance_pos_in[worldid, col])
       rot = wp.mat33(instance_rot_in[worldid, col])
-      ok = reach.drawn(ref, pos, rot, size)
+      ok = reach.drawn_in(ref, pos, rot, size, reach_limits)
       cpos = wp.where(ok, (pos - center) * scale + offset, offset)
       crot = rot if ok else wp.mat33(0.0)
       visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)
@@ -1038,6 +1058,7 @@ def write_world_fused_mixed(*, world_optics: bool = False):
     ncurve: int,
     nprim: int,
     grid: wp.vec3i,
+    reach_limits: wp.vec3,
     # Out:
     cell_out: wp.array1d[wp.vec3],
     instances_out: wp.array1d[OptixInstance],
@@ -1074,6 +1095,7 @@ def write_world_fused_mixed(*, world_optics: bool = False):
       worldid,
       lane,
       lanes,
+      reach_limits,
     )
     center, scale, offset = _write_cell_out(ref, w_lo, w_hi, ws_lo, ws_hi, grid, worldid, lane, cell_out)
     for k in range(lane, n, lanes):
@@ -1083,7 +1105,7 @@ def write_world_fused_mixed(*, world_optics: bool = False):
       size = batched(instance_size, worldid, gi)
       pos = wp.vec3(instance_pos_in[worldid, col])
       rot = wp.mat33(instance_rot_in[worldid, col])
-      ok = reach.drawn(ref, pos, rot, size)
+      ok = reach.drawn_in(ref, pos, rot, size, reach_limits)
       cpos = wp.where(ok, (pos - center) * scale + offset, offset)
       crot = rot if ok else wp.mat33(0.0)
       visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)

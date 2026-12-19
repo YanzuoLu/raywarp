@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import warp as wp
 
+from raywarp.core.trace.accel import reach
 from raywarp.core.trace.optix import dynamic
 from raywarp.core.trace.optix import instances as ops
 
@@ -23,7 +24,7 @@ def test_block_bounds_are_the_points_min_max(device: str, per_world: int) -> Non
   wp.launch_tiled(
     dynamic.flex_bounds,
     dim=(nworld,),
-    inputs=[wp.array(points, dtype=wp.vec3, device=device), per_world],
+    inputs=[wp.array(points, dtype=wp.vec3, device=device), per_world, reach.CELL_LIMIT],
     outputs=[out],
     block_dim=dynamic.FLEX_BLOCK,
     device=device,

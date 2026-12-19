@@ -24,7 +24,7 @@ import warp as wp
 
 from raywarp.core.pipeline.platform.cadence import Cadence
 from raywarp.core.pipeline.platform.device import host_copy
-from raywarp.core.trace.accel import bounds, lbvh
+from raywarp.core.trace.accel import bounds, lbvh, reach
 from raywarp.core.trace.accel.deformable_bvh import DeformableBvhs
 from raywarp.core.trace.accel.packed import PackedNodes
 
@@ -116,6 +116,7 @@ class SceneBvh:
     self._shared_slots = wp.array(_shared_slots(layout), dtype=int, device=device)
     self._visible_slot = _ids_array(np.asarray(layout.visible_slot, np.int32), device)
     self._reference = wp.zeros(nworld, dtype=wp.vec3, device=device)  # per world, `_hide`
+    self._reach_limits = reach.scene_limits(scene.bound_radius, scene.init_pose.pos, host_copy(scene.instance_type))
 
   @staticmethod
   def _world_instances(scene: GpuScene, layout: Layout) -> Ids[int]:
@@ -286,7 +287,14 @@ class SceneBvh:
       wp.launch_tiled(
         lbvh.world_references,
         dim=(self.nworld,),
-        inputs=[frame.instance_size, frame.instance_pos, frame.instance_rot, self.enabled_ids, self.enabled_cols],
+        inputs=[
+          frame.instance_size,
+          frame.instance_pos,
+          frame.instance_rot,
+          self.enabled_ids,
+          self.enabled_cols,
+          self._reach_limits,
+        ],
         outputs=[self._reference],
         block_dim=lbvh.REDUCE_BLOCK,
         device=device,
@@ -314,6 +322,7 @@ class SceneBvh:
           self._hfield_half,
           self.enabled_cols,
           self._reference,
+          self._reach_limits,
         ],
         outputs=[self.lower, self.upper],
         device=device,

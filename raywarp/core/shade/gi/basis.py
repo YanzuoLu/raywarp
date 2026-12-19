@@ -121,7 +121,7 @@ def _copy_struct[S](s: S, **changes: object) -> S:
 
 def _unit_area_radiance_host(shape: int, radius: float, half: tuple[float, float]) -> tuple[float, float, float]:
   """Host equivalent of `pack.area_radiance(shape, radius, half, (1, 1, 1), 1.0)`."""
-  r = max(radius, 1.0e-4)
+  r = max(radius, area_lights.MIN_AREA_RADIUS)
   if shape == area_lights.SHAPE_RECT:
     if half[0] <= 0.0 or half[1] <= 0.0:
       return (0.0, 0.0, 0.0)
@@ -132,7 +132,7 @@ def _unit_area_radiance_host(shape: int, radius: float, half: tuple[float, float
     area = 4.0 * r * half[0]
   else:
     area = r * r * math.pi
-  rad = 1.0 / max(area, 1.0e-12)
+  rad = 1.0 / max(area, area_lights.MIN_AREA)
   return (rad, rad, rad)
 
 

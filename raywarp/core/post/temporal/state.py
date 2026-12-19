@@ -356,6 +356,20 @@ def _previous_depth_range(
   x1 = wp.clamp(int(wp.ceil(q[0])), 0, width - 1)
   y0 = wp.clamp(int(wp.floor(q[1])), 0, height - 1)
   y1 = wp.clamp(int(wp.ceil(q[1])), 0, height - 1)
+  # When `q` falls outside the outermost pixel sample centres (e.g. TAA jitter at image borders),
+  # include the adjacent inward pixel so planar slope extrapolation keeps `(r[1] - r[0])` valid.
+  if q[0] < 0.0 and width > 1:
+    x0 = 0
+    x1 = 1
+  elif q[0] > float(width - 1) and width > 1:
+    x0 = width - 2
+    x1 = width - 1
+  if q[1] < 0.0 and height > 1:
+    y0 = 0
+    y1 = 1
+  elif q[1] > float(height - 1) and height > 1:
+    y0 = height - 2
+    y1 = height - 1
   lo = float(wp.inf)
   hi = float(0.0)
   for k in range(4):
@@ -389,8 +403,21 @@ def occluded(
   within its corners' range widened by that range (a plane or a convex surface stays within the
   range; a concave crease exceeds it by at most a pixel's depth change), while an occluder hides
   the point behind all four corners.
+
+  Under TAA Halton jitter, the current ray was traced at `(px + 0.5, py + 0.5) + pix.jitter` and
+  previous depth texels `(ix, iy)` were sampled at `(ix + 0.5, iy + 0.5) + prev_jitter`, so the
+  query point in the previous sample lattice is shifted by `pix.jitter - prev_jitter`. This keeps
+  the sample strictly inside the 2x2 bracket of previous depth samples on static and moving
+  slanted surfaces without widening disocclusion tolerance on moving edges.
   """
-  p = wp.vec2(float(pix.px) + 0.5, float(pix.py) + 0.5) + mv
+  jitter_delta = wp.vec2(0.0, 0.0)
+  if (
+    (tmp.flags & wp.static(TEMPORAL_TAA)) != 0
+    and (pix.jitter[0] != 0.0 or pix.jitter[1] != 0.0)
+    and tmp.frame.shape[0] > 0
+  ):
+    jitter_delta = pix.jitter - halton_jitter(tmp.frame[worldid] - 1)
+  p = wp.vec2(float(pix.px) + 0.5, float(pix.py) + 0.5) + mv + jitter_delta
   r = _previous_depth_range(tmp, worldid, slot, pix.lens.adr, pix.width, pix.height, p)
   z = wp.min(zexp, wp.static(HALF_MAX))
   return z > r[1] + (r[1] - r[0]) + r[1] * wp.static(OCCLUSION_TOLERANCE)

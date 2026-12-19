@@ -26,6 +26,7 @@ from raywarp.core.shade.materials import material, octahedral, shape_normal, tex
 from raywarp.core.shade.materials.material import Lobes, Surface
 from raywarp.core.shade.reflections import fade as refl_fade
 from raywarp.core.shade.reflections import local_probes
+from raywarp.core.trace.accel import reach
 from raywarp.scene import liquid as liquid_lib
 from raywarp.scene.images import latlong
 
@@ -628,6 +629,7 @@ def test_local_probes_overlap_and_keepalive_and_misc_guards() -> None:
   # 5. `contact_ao.gather_kernel` zero-scale guard produces finite zeros.
   zero_rot = wp.zeros((1, 1), dtype=wp.mat33, device=dev)
   c_out = wp.zeros((1, 1), dtype=wp.vec3, device=dev)
+  cr2_out = wp.zeros((1, 1), dtype=wp.vec4, device=dev)
   a_out = wp.zeros((1, 1), dtype=wp.mat33, device=dev)
   h_out = wp.zeros((1, 1), dtype=wp.vec3, device=dev)
   r_out = wp.zeros((1, 1), dtype=float, device=dev)
@@ -657,8 +659,10 @@ def test_local_probes_overlap_and_keepalive_and_misc_guards() -> None:
       wp.zeros(1, dtype=int, device=dev),
       wp.zeros(1, dtype=int, device=dev),
       1,
+      wp.zeros(1, dtype=wp.vec3, device=dev),
+      reach.default_limits(),
     ],
-    outputs=[c_out, a_out, h_out, r_out, k_out],
+    outputs=[c_out, cr2_out, a_out, h_out, r_out, k_out],
     device=dev,
   )
   assert np.all(np.isfinite(a_out.numpy())) and np.all(h_out.numpy() == 0.0)

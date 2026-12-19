@@ -47,6 +47,7 @@ from raywarp.core.kernels.abi.rays import FlexPart, world_entry
 from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_free
 from raywarp.core.pipeline.platform.device import host_copy, stream_handle
 from raywarp.core.trace import omm_sources
+from raywarp.core.trace.accel import reach
 from raywarp.core.trace.optix import api, dynamic, gas
 from raywarp.core.trace.optix import instances as ops
 from raywarp.core.trace.optix.context import address, device_context
@@ -345,6 +346,7 @@ class OptixScene:
       cell=wp.array(cell_init, dtype=wp.vec3, device=dev),
       grid=wp.vec3i(*self.grid),
       world_flags=self.optics is not None,
+      reach_limits=reach.scene_limits(scene.bound_radius, scene.init_pose.pos, instance_type),
     )
 
   def _micromaps(
@@ -653,6 +655,7 @@ class OptixScene:
             self.worlds.tri_instance,
             self.worlds.tri_cols,
             t.grid,
+            t.reach_limits,
           ],
           outputs=[t.cell, self.worlds.instances],
           block_dim=ops.BOUNDS_BLOCK,
@@ -691,6 +694,7 @@ class OptixScene:
             len(self.worlds.curve_ids),
             len(self.worlds.prim_ids),
             t.grid,
+            t.reach_limits,
           ],
           outputs=[
             t.cell,
@@ -732,13 +736,14 @@ class OptixScene:
           visibility,
           self.bounds_ids,
           self.bounds_cols,
+          self.tables.reach_limits,
         ],
         outputs=[self.bounds],
         block_dim=ops.BOUNDS_BLOCK,
         device=self.device,
       )
     if flex is not None:
-      flex.write_world(f, self.bounds)
+      flex.write_world(f, self.bounds, cell_limit=float(self.tables.reach_limits[1]))
     wp.launch(
       ops.update_cell, dim=self.nworld, inputs=[self.bounds, self.tables.grid], outputs=[self.tables.cell], device=self.device
     )

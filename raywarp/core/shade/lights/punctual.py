@@ -58,10 +58,11 @@ GRID_SURFACE_OFFSET: Final = 1.0e-3
 _DIRECTIONAL_DISTANCE: Final = MAXVAL
 # Floor of the light distance a direction is normalised by [m] (a point on the light).
 _MIN_LIGHT_DISTANCE: Final = 1.0e-9
-# Floor of the distance of the windowed inverse-square falloff [m] in a scene of 10 cm or more
-# (`kernels.abi.rays.SCENE_REFERENCE`), its share of a smaller one (`falloff_floor`: a fixed 1 cm
-# clamped every light of a millimetre-scale room, 20 % dark).
+# Floor of the distance of the windowed inverse-square falloff [m] in large rooms, and its
+# proportional share of smaller scenes (`falloff_floor_for_extent`: 0.2% of scene extent, matching
+# MIN_FALLOFF_DISTANCE at a 5 m room so micro-scale scenes stay scale-invariant).
 MIN_FALLOFF_DISTANCE: Final = 1.0e-2
+FALLOFF_EXTENT_RATIO: Final = 2.0e-3
 # MuJoCo Warp's safe_div uses mjMINVAL for a zero classic attenuation denominator.
 _MIN_CLASSIC_ATTENUATION: Final = 1.0e-15
 # `LightHot.flags`: the light type in the low bits, then one bit each for: on (`Light.active`),
@@ -203,9 +204,20 @@ class RichLightFields(LightCore, Protocol):
 
 
 def falloff_floor(scale: float) -> float:
-  """`Lights.falloff_floor` of a scene of floor scale `scale` (`kernels.abi.rays.scene_scale`):
-  (MIN_FALLOFF_DISTANCE x scale)^2."""
-  d = MIN_FALLOFF_DISTANCE * scale
+  """`Lights.falloff_floor` of a scene of floor scale `scale`: (MIN_FALLOFF_DISTANCE x scale)^2,
+  floored at `_MIN_LIGHT_DISTANCE^2`."""
+  d = max(MIN_FALLOFF_DISTANCE * scale, _MIN_LIGHT_DISTANCE)
+  return d * d
+
+
+def falloff_floor_for_extent(extent: float) -> float:
+  """`Lights.falloff_floor` for a scene of largest extent `extent` [m] (`rays.scene_extent`):
+  `min(MIN_FALLOFF_DISTANCE, FALLOFF_EXTENT_RATIO * extent)^2` (or `MIN_FALLOFF_DISTANCE^2` when
+  `extent <= 0`). Decouples punctual falloff from `rays.SCENE_REFERENCE` so micro scenes (`< 0.1 m`)
+  keep a smooth 0.2% extent ratio instead of jumping to 10% of the room."""
+  if extent <= 0.0:
+    return MIN_FALLOFF_DISTANCE * MIN_FALLOFF_DISTANCE
+  d = max(min(MIN_FALLOFF_DISTANCE, FALLOFF_EXTENT_RATIO * extent), _MIN_LIGHT_DISTANCE)
   return d * d
 
 

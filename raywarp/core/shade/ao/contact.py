@@ -64,6 +64,7 @@ from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.post.display.helpers import unit_world as _unit_world
 from raywarp.core.post.grading import color
 from raywarp.core.post.temporal.state import Temporal
+from raywarp.core.trace.accel import lbvh, reach
 from raywarp.core.trace.rays import camera
 
 if TYPE_CHECKING:
@@ -213,6 +214,8 @@ def gather_kernel(
   ids: wp.array[int],
   columns: wp.array[int],
   count: int,
+  reference: wp.array[wp.vec3],
+  reach_limits: wp.vec3,
   # Out:
   centre_out: wp.array2d[wp.vec3],
   centre_reach2_out: wp.array2d[wp.vec4],
@@ -222,13 +225,14 @@ def gather_kernel(
   kind_out: wp.array2d[int],
 ) -> None:
   """Proxy k of world w in camera c's view space (camera frame: x right, y up, -z forward) and its
-  kind (`kinds`, the ellipsoid of a round mesh: `mesh_round`); a hidden instance (alpha 0, or
-  hidden in its world: `instance_shown`) gets no extent."""
+  kind (`kinds`, the ellipsoid of a round mesh: `mesh_round`); a hidden instance (alpha 0, hidden in
+  its world: `instance_shown`, or culled by `reach.drawn_in`) gets no extent."""
   w, c, k = wp.tid()
   gi = ids[k]
   col = columns[k]
   pos = instance_pos[w, col]
   frame = instance_rot[w, col]  # a mesh instance's: s R (its box scaled by s)
+  size = instance_size[w % instance_size.shape[0], gi]
   scale = frame_scale(frame)
   if scale > 1.0e-12:
     rot = frame * (1.0 / scale)
@@ -238,14 +242,16 @@ def gather_kernel(
   mesh = instance_mesh[w % instance_mesh.shape[0], gi]
   if mesh >= mesh_half.shape[0]:
     mesh = -1
-  local, half = _local_box(instance_type[gi], instance_size[w % instance_size.shape[0], gi], mesh, mesh_centre, mesh_half)
+  local, half = _local_box(instance_type[gi], size, mesh, mesh_centre, mesh_half)
   kind = kinds[k]
   if mesh >= 0 and (instance_type[gi] == ShapeType.MESH or instance_type[gi] == ShapeType.SDF):
     if mesh_round[mesh] != 0:
       kind = wp.static(KIND_ELLIPSOID)
       half = half * wp.static(ROUND)  # the ellipsoid kind's extents (`_inside`)
   rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, w, gi)
-  if not instance_shown(visible_slot, instance_visible, rgba, use_visible != 0, w, gi):
+  if not instance_shown(visible_slot, instance_visible, rgba, use_visible != 0, w, gi) or not reach.drawn_in(
+    reference[w], pos, frame, size, reach_limits
+  ):
     half = wp.vec3(0.0)
   view = wp.transpose(camera_rot[w, c])
   i = c * count + k
@@ -307,6 +313,8 @@ def score_proxies_kernel(  # noqa: PLR0913  # mirrors gather_kernel inputs for l
   use_visible: int,
   ids: wp.array[int],
   columns: wp.array[int],
+  reference: wp.array[wp.vec3],
+  reach_limits: wp.vec3,
   # Out:
   hist: wp.array3d[wp.int32],
 ) -> None:
@@ -317,8 +325,11 @@ def score_proxies_kernel(  # noqa: PLR0913  # mirrors gather_kernel inputs for l
   col = columns[k]
   pos = instance_pos[w, col]
   frame = instance_rot[w, col]
+  size = instance_size[w % instance_size.shape[0], gi]
   scale = frame_scale(frame)
   if scale <= 1.0e-12:
+    return
+  if not reach.drawn_in(reference[w], pos, frame, size, reach_limits):
     return
   rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, w, gi)
   if not instance_shown(visible_slot, instance_visible, rgba, use_visible != 0, w, gi):
@@ -326,7 +337,7 @@ def score_proxies_kernel(  # noqa: PLR0913  # mirrors gather_kernel inputs for l
   mesh = instance_mesh[w % instance_mesh.shape[0], gi]
   if mesh >= mesh_half.shape[0]:
     mesh = -1
-  local, half = _local_box(instance_type[gi], instance_size[w % instance_size.shape[0], gi], mesh, mesh_centre, mesh_half)
+  local, half = _local_box(instance_type[gi], size, mesh, mesh_centre, mesh_half)
   if mesh >= 0 and (instance_type[gi] == ShapeType.MESH or instance_type[gi] == ShapeType.SDF):
     if mesh_round[mesh] != 0:
       half = half * wp.static(ROUND)
@@ -394,6 +405,8 @@ def gather_compact_kernel(  # noqa: PLR0913  # mirrors gather_kernel with top-K 
   columns: wp.array[int],
   cap: int,
   cutoff: wp.array2d[wp.vec2i],
+  reference: wp.array[wp.vec3],
+  reach_limits: wp.vec3,
   # In / Out:
   write_idx: wp.array2d[wp.int32],
   # Out:
@@ -410,8 +423,11 @@ def gather_compact_kernel(  # noqa: PLR0913  # mirrors gather_kernel with top-K 
   col = columns[k]
   pos = instance_pos[w, col]
   frame = instance_rot[w, col]
+  size = instance_size[w % instance_size.shape[0], gi]
   scale = frame_scale(frame)
   if scale <= 1.0e-12:
+    return
+  if not reach.drawn_in(reference[w], pos, frame, size, reach_limits):
     return
   rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, w, gi)
   if not instance_shown(visible_slot, instance_visible, rgba, use_visible != 0, w, gi):
@@ -419,7 +435,7 @@ def gather_compact_kernel(  # noqa: PLR0913  # mirrors gather_kernel with top-K 
   mesh = instance_mesh[w % instance_mesh.shape[0], gi]
   if mesh >= mesh_half.shape[0]:
     mesh = -1
-  local, half = _local_box(instance_type[gi], instance_size[w % instance_size.shape[0], gi], mesh, mesh_centre, mesh_half)
+  local, half = _local_box(instance_type[gi], size, mesh, mesh_centre, mesh_half)
   kind = kinds[k]
   if mesh >= 0 and (instance_type[gi] == ShapeType.MESH or instance_type[gi] == ShapeType.SDF):
     if mesh_round[mesh] != 0:
@@ -805,6 +821,28 @@ class ProxySet:
     )
     self._cutoff = wp.zeros((nworld, ncam), dtype=wp.vec2i, device=device) if self.raw_count > MAX_PROXIES else None
     self._write_idx = wp.zeros((nworld, ncam), dtype=wp.int32, device=device) if self.raw_count > MAX_PROXIES else None
+    self._init_reach(scene, layout, nworld, types.astype(np.int32), pad, device)
+
+  def _init_reach(
+    self,
+    scene: GpuScene,
+    layout: Layout,
+    nworld: int,
+    types: np.ndarray,
+    pad: np.ndarray,
+    device: wp.Device,
+  ) -> None:
+    """Sets up per-world reach reference tables matching traversal (`reach.drawn_in`)."""
+    per_world = np.asarray(layout.per_world, bool).copy()
+    per_world[np.asarray(layout.planes, np.int64)] = False
+    rendered_ids = np.asarray(scene.rendered, np.int32)
+    world_ids = rendered_ids[per_world[rendered_ids]]
+    world_cols = np.asarray(layout.pose_slot, np.int32)[world_ids] if layout.compact else world_ids
+    self._nworld_inst = len(world_ids)
+    self._world_ids = wp.array(world_ids if self._nworld_inst else pad, dtype=int, device=device)
+    self._world_cols = wp.array(world_cols if self._nworld_inst else pad, dtype=int, device=device)
+    self._reference = wp.zeros(nworld, dtype=wp.vec3, device=device)
+    self._reach_limits = reach.scene_limits(scene.bound_radius, scene.init_pose.pos, types)
 
   def gather(self, frame: Frame, camera_pos: wp.array2d[wp.vec3], camera_rot: wp.array2d[wp.mat33]) -> Proxies:
     """The frame's proxies in each camera's view space and their groups' spheres (tile binning runs
@@ -816,6 +854,22 @@ class ProxySet:
     if self.count:
       scene = self._scene
       nworld = p.centre.shape[0]
+      if self._nworld_inst > 0:
+        wp.launch_tiled(
+          lbvh.world_references,
+          dim=(nworld,),
+          inputs=[
+            frame.instance_size,
+            frame.instance_pos,
+            frame.instance_rot,
+            self._world_ids,
+            self._world_cols,
+            self._reach_limits,
+          ],
+          outputs=[self._reference],
+          block_dim=lbvh.REDUCE_BLOCK,
+          device=scene.device,
+        )
       if self.raw_count > MAX_PROXIES and self._hist is not None and self._cutoff is not None and self._write_idx is not None:
         self._hist.zero_()
         self._write_idx.zero_()
@@ -843,6 +897,8 @@ class ProxySet:
             self._use_visible,
             self._ids,
             self._columns,
+            self._reference,
+            self._reach_limits,
           ],
           outputs=[self._hist],
           device=scene.device,
@@ -879,6 +935,8 @@ class ProxySet:
             self._columns,
             self.count,
             self._cutoff,
+            self._reference,
+            self._reach_limits,
             self._write_idx,
           ],
           outputs=[p.centre, p.centre_reach2, p.axes, p.half, p.ellipsoid_r, p.kind],
@@ -909,6 +967,8 @@ class ProxySet:
             self._ids,
             self._columns,
             self.count,
+            self._reference,
+            self._reach_limits,
           ],
           outputs=[p.centre, p.centre_reach2, p.axes, p.half, p.ellipsoid_r, p.kind],
           device=scene.device,

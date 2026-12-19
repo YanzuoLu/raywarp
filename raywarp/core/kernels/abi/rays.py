@@ -90,21 +90,33 @@ def _sized(
   return np.isfinite(radius) & (radius > 0.0) & (np.asarray(types) != int(ShapeType.PLANE))
 
 
+def scene_extent(
+  radius: np.ndarray[[int], np.dtype[np.float32]],
+  pos: np.ndarray[[int, 3], np.dtype[np.float32]],
+  types: np.ndarray[[int], np.dtype[np.int32]],
+) -> float:
+  """Largest side [m] of the bounding box around the scene's sized instances (`_sized`: finite
+  bound radius > 0, not a plane) at initial positions `pos`; 0.0 when none exist."""
+  r = np.asarray(radius, np.float64)
+  sized = _sized(r, types)
+  if not sized.any():
+    return 0.0
+  p = np.asarray(pos, np.float64)[sized]
+  lo, hi = (p - r[sized, None]).min(axis=0), (p + r[sized, None]).max(axis=0)
+  return float((hi - lo).max())
+
+
 def scene_scale(
   radius: np.ndarray[[int], np.dtype[np.float32]],
   pos: np.ndarray[[int, 3], np.dtype[np.float32]],
   types: np.ndarray[[int], np.dtype[np.int32]],
 ) -> float:
-  """The share of the metre-scale floors a scene keeps (`ray_floors`, `punctual.falloff_floor`):
-  the largest side of the box around its sized instances (`_sized`: bound radius `radius` about
-  their initial positions `pos`, types `types`) over SCENE_REFERENCE, at most 1 (none: 1)."""
-  r = np.asarray(radius, np.float64)
-  sized = _sized(r, types)
-  if not sized.any():
+  """The share of the metre-scale ray-offset floor a scene keeps (`ray_floors`): the largest side
+  of the box around its sized instances (`scene_extent`) over SCENE_REFERENCE, at most 1."""
+  ext = scene_extent(radius, pos, types)
+  if ext <= 0.0:
     return 1.0
-  p = np.asarray(pos, np.float64)[sized]
-  lo, hi = (p - r[sized, None]).min(axis=0), (p + r[sized, None]).max(axis=0)
-  return min(float((hi - lo).max()) / SCENE_REFERENCE, 1.0)
+  return min(ext / SCENE_REFERENCE, 1.0)
 
 
 def ray_floors(

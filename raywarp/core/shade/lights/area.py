@@ -73,6 +73,12 @@ class AreaLight:
   tex_id: int
 
 
+# Degenerate zero-radius / zero-area guards for area-light packing and LTC evaluation: small enough
+# to preserve micro-scale lights down to 1e-6 m while keeping float32 divisions finite.
+MIN_AREA_RADIUS: Final = 1.0e-7
+MIN_AREA: Final = 1.0e-20
+
+
 @wp.func
 def area_of(
   # In:
@@ -87,7 +93,7 @@ def area_of(
   a.axis_x = light.axis_x
   a.axis_y = light.axis_y
   a.half = light.half
-  a.radius = wp.max(light.radius, 1.0e-4)
+  a.radius = wp.max(light.radius, wp.static(MIN_AREA_RADIUS))
   a.range = light.range
   a.radiance = light.radiance
   a.tex_id = light.tex_id
@@ -105,7 +111,7 @@ def facing_axes(
   w = light.center - point
   if light.shape == wp.static(SHAPE_SPHERE):
     d2 = wp.length_sq(w)
-    if d2 <= 1.0e-12:
+    if d2 <= 1.0e-20:
       return light.center, light.axis_x * light.radius, light.axis_y * light.radius
     r2 = light.radius * light.radius
     # The disk at the centre that subtends the sphere's cone: r d / sqrt(d^2 - r^2).
@@ -114,7 +120,7 @@ def facing_axes(
     return light.center, u * rd, v * rd
   # Tube: the silhouette rect, across = perpendicular to the axis and the view of the axis.
   across = wp.cross(light.axis_x, w)
-  if wp.length_sq(across) < 1.0e-12:
+  if wp.length_sq(across) < 1.0e-20:
     t1, _t2 = texture.orthonormal_basis(light.axis_x)
     across = t1
   return light.center, light.axis_x * light.half[0], wp.normalize(across) * light.radius

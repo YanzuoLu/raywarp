@@ -83,8 +83,8 @@ def area_radiance(
   color: wp.vec3,
   intensity: float,
 ) -> wp.vec3:
-  """Uniform surface radiance of an area light of point-light `intensity` [cd] (radius >= 1e-4)."""
-  r = wp.max(radius, 1.0e-4)
+  """Uniform surface radiance of an area light of point-light `intensity` [cd]."""
+  r = wp.max(radius, wp.static(area_lights.MIN_AREA_RADIUS))
   area = r * r * wp.pi
   if shape == wp.static(area_lights.SHAPE_RECT):
     if half[0] <= 0.0 or half[1] <= 0.0:
@@ -94,7 +94,7 @@ def area_radiance(
     if half[0] <= 0.0:
       return wp.vec3(0.0)
     area = 4.0 * r * half[0]
-  return color * (intensity / wp.max(area, 1.0e-12))
+  return color * (intensity / wp.max(area, wp.static(area_lights.MIN_AREA)))
 
 
 @wp.struct

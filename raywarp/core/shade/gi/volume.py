@@ -56,8 +56,12 @@ RELOCATE_ITERATIONS: Final = 4
 # rays in each distance texel's power-50 lobe (~0.12 sr of 4 pi: N / 105 rays), where the
 # updates' gi.rays left < 1 and the Chebyshev test became a random step.
 STATIC_RAYS: Final = 1024
-# Default bounds: instances larger than this along an axis [m] are unbounded (skyboxes, terrain).
+# Default bounds: minimum absolute cutoff [m] and scale-relative outlier ratio for unbounded
+# backdrops (skyboxes, infinite terrain). Normal metre-scale scenes keep `UNBOUNDED_EXTENT_M`,
+# while km-scale scenes (where legitimate walls are 10-50 km) only drop instances exceeding
+# `_UNBOUNDED_EXTENT_RATIO` times the lower-median scene instance extent.
 UNBOUNDED_EXTENT_M: Final = 1.0e4
+_UNBOUNDED_EXTENT_RATIO: Final = 100.0
 # Ray rotations drawn per volume (update k uses entry k % ROTATIONS).
 ROTATIONS: Final = 256
 # Fewest probes per CPU band of a launch (`device.launch_bands`).
@@ -276,9 +280,20 @@ def _bounded[N: IntVar](
   types: np.ndarray[[N], np.dtype[np.int32]],
 ) -> tuple[np.ndarray[[int, 3], np.dtype[np.float32]], np.ndarray[[int, 3], np.dtype[np.float32]]]:
   """(lower, upper) of the instances that bound the probes: planes, ground planes authored as
-  meshes (`_ground_meshes`) and unbounded instances (larger than UNBOUNDED_EXTENT_M) left out,
-  unless nothing else is left."""
-  ok = np.all(np.isfinite(lower), axis=1) & np.all(upper - lower < UNBOUNDED_EXTENT_M, axis=1)
+  meshes (`_ground_meshes`) and unbounded backdrops (exceeding both `UNBOUNDED_EXTENT_M` and
+  `_UNBOUNDED_EXTENT_RATIO` times the lower-median non-plane instance extent) left out, unless
+  nothing else is left."""
+  finite = np.all(np.isfinite(lower), axis=1) & np.all(np.isfinite(upper), axis=1)
+  non_plane = finite & (types != int(ShapeType.PLANE))
+  cand = non_plane & ~_ground_meshes(lower, upper, non_plane)
+  cutoff = UNBOUNDED_EXTENT_M
+  if np.any(cand):
+    ext = np.max(upper[cand] - lower[cand], axis=1)
+    pos_ext = ext[ext > 0.0]
+    if len(pos_ext):
+      ref_ext = float(np.sort(pos_ext)[(len(pos_ext) - 1) // 2])
+      cutoff = max(UNBOUNDED_EXTENT_M, _UNBOUNDED_EXTENT_RATIO * ref_ext)
+  ok = finite & np.all(upper - lower < cutoff, axis=1)
   keep = ok & (types != int(ShapeType.PLANE))
   keep &= ~_ground_meshes(lower, upper, keep)
   if not np.any(keep):

@@ -93,6 +93,7 @@ class InstanceTables:
   cell: wp.array[wp.vec3, [int]]
   grid: wp.vec3i
   world_flags: bool
+  reach_limits: wp.vec3
 
 
 # The poses the instance writers read: per-world (nworld, ncolumn) positions and rotations, then
@@ -258,8 +259,8 @@ class InstanceGroup:
     use_visible = visibility and not self.shared
 
     def data(ids: wp.array[int, [int]], cols: wp.array[int, [int]]) -> list[object]:
-      """The writers' data and member inputs (poses, visibility, members `ids` at `cols`, cell)."""
-      return [*poses, f.instance_visible, t.visible_slot, use_visible, ids, cols, t.cell]
+      """The writers' data and member inputs (poses, visibility, `ids`/`cols`, cell, reach)."""
+      return [*poses, f.instance_visible, t.visible_slot, use_visible, ids, cols, t.cell, t.reach_limits]
 
     if self.curve_ids:
       wp.launch(

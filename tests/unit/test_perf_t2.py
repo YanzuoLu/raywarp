@@ -43,6 +43,7 @@ from raywarp.core.pipeline.textures import uploader as tex_uploader
 from raywarp.core.pipeline.textures.formats import TextureStorage
 from raywarp.core.shade.materials import octahedral
 from raywarp.core.shade.materials import texture as mat_tex
+from raywarp.core.trace.accel import reach
 from raywarp.core.trace.optix import accel, api
 from raywarp.core.trace.optix import instances as ops
 from raywarp.core.trace.optix.context import DeviceContext
@@ -339,7 +340,7 @@ def test_world_bounds_skips_no_shadow_and_fused_matches_unfused() -> None:
     inputs=[
       instance_type, instance_mesh, 0, instance_material, instance_size, instance_color, material_base_color,
       mask, mesh_lower, mesh_upper, mesh_frame_t, hfield_half,
-      instance_pos, instance_rot, instance_visible, visible_slot, True, ids, cols,
+      instance_pos, instance_rot, instance_visible, visible_slot, True, ids, cols, reach.default_limits(),
     ],
     outputs=[bounds],
     block_dim=ops.BOUNDS_BLOCK,
@@ -361,6 +362,7 @@ def test_world_bounds_skips_no_shadow_and_fused_matches_unfused() -> None:
       instance_type, instance_mesh, 0, instance_material, instance_size, instance_color, material_base_color,
       mesh_handle, mesh_frame_t, wp.uint64(42), hfield_handle, flags, inst_handle, mask,
       instance_pos, instance_rot, shared_pos, shared_rot, instance_visible, visible_slot, True, ids, cols, cell_ref,
+      reach.default_limits(),
     ],
     outputs=[inst_ref],
     device="cpu",
@@ -376,7 +378,7 @@ def test_world_bounds_skips_no_shadow_and_fused_matches_unfused() -> None:
       instance_type, instance_mesh, 0, instance_material, instance_size, instance_color, material_base_color,
       mesh_handle, mesh_lower, mesh_upper, mesh_frame_t, wp.uint64(42), hfield_handle, hfield_half,
       flags, inst_handle, mask,
-      instance_pos, instance_rot, instance_visible, visible_slot, True, ids, cols, grid,
+      instance_pos, instance_rot, instance_visible, visible_slot, True, ids, cols, grid, reach.default_limits(),
     ],
     outputs=[cell_fused, inst_fused],
     block_dim=ops.BOUNDS_BLOCK,

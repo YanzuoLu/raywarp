@@ -10,7 +10,7 @@ import raywarp as rw
 from raywarp._base.types import RenderOrder, ShapeType
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.post.grading import colorimetry, transform
-from raywarp.core.trace.accel import lbvh
+from raywarp.core.trace.accel import lbvh, reach
 from raywarp.core.trace.optix import instances as ops
 from raywarp.core.trace.optix.device import trace as rt_trace
 
@@ -253,7 +253,7 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
     inputs=[
       instance_type, instance_mesh, 0, instance_material, instance_size, instance_color, material_base_color,
       mask, mesh_lower, mesh_upper, mesh_frame_t, hfield_half,
-      instance_pos, instance_rot, instance_visible, visible_slot, True, all_ids, all_ids,
+      instance_pos, instance_rot, instance_visible, visible_slot, True, all_ids, all_ids, reach.default_limits(),
     ],
     outputs=[bounds],
     block_dim=ops.BOUNDS_BLOCK,
@@ -270,6 +270,7 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
       instance_type, instance_mesh, 0, instance_material, instance_size, instance_color, material_base_color,
       mesh_handle, mesh_frame_t, wp.uint64(99), hfield_handle, flags, inst_handle, mask,
       instance_pos, instance_rot, shared_pos, shared_rot, instance_visible, visible_slot, True, tri_ids, tri_ids, cell_ref,
+      reach.default_limits(),
     ],
     outputs=[inst_ref],
     device="cpu",
@@ -282,6 +283,7 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
     inputs=[
       instance_type, 0, instance_material, instance_size, instance_color, material_base_color,
       instance_pos, instance_rot, shared_pos, shared_rot, instance_visible, visible_slot, True, curve_ids, curve_ids, cell_ref,
+      reach.default_limits(),
     ],
     outputs=[cvert_ref, cwid_ref],
     device="cpu",
@@ -294,6 +296,7 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
     inputs=[
       instance_type, 0, instance_material, instance_size, instance_color, material_base_color,
       instance_pos, instance_rot, shared_pos, shared_rot, instance_visible, visible_slot, True, prim_ids, prim_ids, cell_ref,
+      reach.default_limits(),
     ],
     outputs=[paabb_ref, pcode_ref],
     device="cpu",
@@ -314,7 +317,7 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
       mesh_handle, mesh_lower, mesh_upper, mesh_frame_t, wp.uint64(99), hfield_handle, hfield_half,
       flags, inst_handle, mask,
       instance_pos, instance_rot, instance_visible, visible_slot, True,
-      all_ids, all_ids, ntri, ncurve, nprim, grid,
+      all_ids, all_ids, ntri, ncurve, nprim, grid, reach.default_limits(),
     ],
     outputs=[cell_f, inst_f, cvert_f, cwid_f, paabb_f, pcode_f],
     block_dim=ops.BOUNDS_BLOCK,

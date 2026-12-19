@@ -389,21 +389,27 @@ def world_references(
   # In:
   enabled_instance_ids: wp.array[int],
   pose_cols: wp.array[int],
+  reach_limits: wp.vec3,
   # Out:
   reference_out: wp.array[wp.vec3],
 ):
-  """World w's reference position (`reach.reference`) over its world-tree instances, reduced across
-  one block per world (`REDUCE_BLOCK` threads)."""
+  """World w's reference position (`reach.reference_in`) over its world-tree instances, reduced
+  across one block per world (`REDUCE_BLOCK` threads)."""
   worldid, lane = wp.tid()
   lanes = wp.block_dim()
   n = enabled_instance_ids.shape[0]
+  near_radius = reach_limits[0]
+  cell_limit = reach_limits[1]
+  median_res = reach_limits[2]
   lo = wp.vec3(wp.static(_BIG))
   hi = wp.vec3(-wp.static(_BIG))
   cnt = int(0)
   for k in range(lane, n, lanes):
     col = pose_cols[k]
     pos = wp.vec3(instance_pos_in[worldid, col])
-    if reach.placed(pos, wp.mat33(instance_rot_in[worldid, col]), batched(instance_size, worldid, enabled_instance_ids[k])):
+    if reach.placed_in(
+      pos, wp.mat33(instance_rot_in[worldid, col]), batched(instance_size, worldid, enabled_instance_ids[k]), cell_limit
+    ):
       lo = wp.min(lo, pos)
       hi = wp.max(hi, pos)
       cnt += 1
@@ -421,21 +427,24 @@ def world_references(
   ref = wp.vec3(0.0)
   if total > 0:
     extent = r_hi - r_lo
-    if wp.max(wp.max(extent[0], extent[1]), extent[2]) <= wp.static(reach.NEAR_RADIUS):
+    if wp.max(wp.max(extent[0], extent[1]), extent[2]) <= near_radius:
       ref = 0.5 * (r_lo + r_hi)
     else:
       half = (total + 1) // 2
       for axis in range(3):
         a = r_lo[axis]
         b = r_hi[axis]
-        while b - a > wp.static(reach.MEDIAN_RESOLUTION):
+        while b - a > median_res:
           mid = 0.5 * (a + b)
           c = int(0)
           for k in range(lane, n, lanes):
             col = pose_cols[k]
             pos = wp.vec3(instance_pos_in[worldid, col])
-            if reach.placed(
-              pos, wp.mat33(instance_rot_in[worldid, col]), batched(instance_size, worldid, enabled_instance_ids[k])
+            if reach.placed_in(
+              pos,
+              wp.mat33(instance_rot_in[worldid, col]),
+              batched(instance_size, worldid, enabled_instance_ids[k]),
+              cell_limit,
             ):
               if pos[axis] <= mid:
                 c += 1
