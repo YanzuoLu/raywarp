@@ -408,9 +408,6 @@ class GeometryFields(Protocol):
   # Alpha test of cut-out materials (Features.alpha_cutout): a `Cutout`, or an OptiX shaded
   # build's material carrier (`optix_geometry_type(carrier=...)`), which holds the same tables.
   cut: CutoutTables | MaterialTables
-  # Light-cost counters (nworld, kernels/abi/counters.NCOUNTER), written only by Features.counters
-  # builds.
-  counters: wp.array2d[wp.int64]
   # The secondary rays' origin offset floor per instance, then the scene's (`ray_floors`,
   # `offset_floor`).
   ray_floor: wp.array1d[float]
@@ -474,12 +471,11 @@ def _geometry_struct[F: GeometryFields](
 ) -> type[F]:
   """The Warp struct `name` of the common fields plus `part`'s own (`GeometryFields` subclass);
   `cut`: the type of its alpha-test tables (default: `Cutout` / `LiveUvCutout`); `slim`: omit
-  `enabled_instance_ids` and `counters` (`-112 B` for inline OptiX launch params)."""
+  `enabled_instance_ids` (`-56 B` for inline OptiX launch params)."""
   fields = {**inspect.get_annotations(GeometryFields, eval_str=True), **inspect.get_annotations(part, eval_str=True)}
   fields["cut"] = cut if cut is not None else LiveUvCutout if live_uv else Cutout
   if slim:
     fields.pop("enabled_instance_ids", None)
-    fields.pop("counters", None)
   attrs = {"__annotations__": fields, "__module__": __name__, "__qualname__": name, "__doc__": doc}
   # A Warp `Struct` is used as a type (annotations, constructor) whose instances hold `part`'s
   # fields.
@@ -509,7 +505,7 @@ def optix_geometry_type(*, live_uv: bool, carrier: type | None = None, slim: boo
   shaded build's material carrier (`shade.materials.material`), which then holds the alpha test's
   tables (`cut`) instead of a `Cutout`: the launch parameters hold the shared texture / UV tables
   once (`trace/optix/device/params.py`; the carrier has the live-UV tables too). `slim`: omit
-  unread `enabled_instance_ids` and `counters` descriptors (`-112 B`)."""
+  unread `enabled_instance_ids` descriptor (`-56 B`)."""
   if carrier is not None:
     return _carrier_geometry(carrier, slim=slim)
   return LiveUvOptixGeometry if live_uv else OptixGeometry
@@ -747,11 +743,6 @@ class TraceFeatures(Protocol):
     ...
 
   @property
-  def counters(self) -> bool:
-    """Diagnostic trace counts in a counter-enabled render build."""
-    ...
-
-  @property
   def bound(self) -> int:
     """The bound bits read from the build word (`Features.bound`; an OptiX build's)."""
     ...
@@ -782,7 +773,6 @@ class ProbeFeatures:
   alpha_cutout: bool = False
   live_material_uv: bool = False
   world_uv: bool = False
-  counters: bool = False
   bound: int = 0
   switches: int = 0
 

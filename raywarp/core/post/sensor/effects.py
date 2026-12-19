@@ -1,8 +1,7 @@
 """The sensor pass: what a real camera and depth sensor add to the final images
 (`settings.Sensor`: rolling shutter, motion blur, vignetting, shot / read noise, ADC
 quantisation, the response curve; active-stereo or range depth noise, dropouts and edge
-dropouts), and the post anti-aliasing (`aa.post`: FXAA across the geometric edges of the final
-color, the image each color effect starts from).
+dropouts).
 
 It runs after every other pass (the display is final) and only when an effect is on: no launch
 and no memory otherwise. All its parameters are runtime (`SensorParams`, the per-world tables),
@@ -10,17 +9,13 @@ so turning an effect on or off never recompiles; its kernels read the output wor
 (one set for every output layout).
 
 Per frame, per camera:
-1. `aa_filter`, `aa_write` (only with `aa.post`; `fxaa.py`): FXAA 3.11 (quality) on the display
-   where the depth output shows a geometric edge (`aa_offset`), read in place: the anti-aliased
-   colors of those pixels go to the pass's buffer and are marked, then written over the display
-   (two launches, no copy of the image: a pixel off the edges costs its depth reads and one mark).
-2. `refresh`: the clean image (what the render wrote this frame) is copied into the pass's own
+1. `refresh`: the clean image (what the render wrote this frame) is copied into the pass's own
    buffers. A skipped world's views keep their earlier clean copy, so the effects never compound
    frame over frame. Skipped when no effect reads a neighbour: the color pass then reads each
    pixel in place.
-3. `tiles` (only while rolling shutter or motion blur is on): the fastest motion vector of each
+2. `tiles` (only while rolling shutter or motion blur is on): the fastest motion vector of each
    `MOTION_TILE`-square tile, then of its 3 x 3 tiles (`neighbour_max`).
-4. `color`: each pixel resamples the clean image along the motion (rolling shutter, motion blur;
+3. `color`: each pixel resamples the clean image along the motion (rolling shutter, motion blur;
    `exposure_sample`), then vignette, noise, quantisation and response, written through the
    color layout's writer (the luminance output follows). `stereo`: one thread per image row
    scans it right to left (the occlusion: the running minimum of x - d(x)) and adds disparity
@@ -57,7 +52,6 @@ from raywarp.core.kernels.abi.tables import exposure_at
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.display import write_display
 from raywarp.core.pipeline.platform.device import launch_bands
-from raywarp.core.post.aa.fxaa import aa_filter, aa_filter_hdr, aa_write, aa_write_hdr
 from raywarp.core.post.display import deferred
 from raywarp.core.post.grading import color, transform
 from raywarp.core.post.grading import lut as lut_lib
@@ -1155,13 +1149,11 @@ class Sensor:
     self._no_clean: wp.array[wp.vec4h, [int, int]] = wp.zeros((1, 1), dtype=wp.vec4h, device=device)
     self._no_clean_hdr: wp.array[wp.vec4, [int, int]] = wp.zeros((1, 1), dtype=wp.vec4, device=device)
     self._no_clean_depth: wp.array[float, [int, int]] = wp.zeros((1, 1), dtype=float, device=device)
-    self._no_marked: wp.array[wp.uint8, [int, int]] = wp.zeros((1, 1), dtype=wp.uint8, device=device)
     self._no_cfa: wp.array[float, [int, int]] = wp.zeros((1, 1), dtype=float, device=device)
     self._no_jpeg_buf: wp.array[wp.vec3, [int, int]] = wp.zeros((1, 1), dtype=wp.vec3, device=device)
     self.clean: wp.array[wp.vec4h, [int, int]] = self._no_clean
     self.clean_hdr: wp.array[wp.vec4, [int, int]] = self._no_clean_hdr
     self.clean_depth: wp.array[float, [int, int]] = self._no_clean_depth
-    self.marked: wp.array[wp.uint8, [int, int]] = self._no_marked
     self._cfa: wp.array[float, [int, int]] = self._no_cfa
     self._jpeg_buf: wp.array[wp.vec3, [int, int]] = self._no_jpeg_buf
     self._q_luma: wp.array[float, [int]] | None = None
@@ -1186,7 +1178,6 @@ class Sensor:
     self.isp_on = False
     self.has_hdr = False
     self.reads_motion = False
-    self.antialias = False
     self.depth_on = False
     self.deferred_on = False
     self.lut_fused = False
@@ -1221,7 +1212,6 @@ class Sensor:
     )
     self.isp_on = s.bayer != "off" or s.jpeg_quality > 0
     self.color_on = self.pixel_color_on or self.isp_on
-    self.antialias = settings.aa.fxaa_enabled()
     self.depth_on = s.depth != "off"
     self.deferred_on = settings.deferred_display() if deferred_on is None else deferred_on
     self.has_hdr = self.deferred_on or (settings.written_outputs().hdr is not None)
@@ -1240,19 +1230,14 @@ class Sensor:
         self.clean_depth = wp.zeros(shape, dtype=float, device=self.device)
     else:
       self.clean_depth = self._no_clean_depth
-    if self.pixel_color_on and self.has_hdr and (self.reads_motion or self.antialias):
+    if self.pixel_color_on and self.has_hdr and self.reads_motion:
       self._clean_hdr()
     else:
       self.clean_hdr = self._no_clean_hdr
-    if self.antialias or (self.pixel_color_on and self.reads_motion and not self.has_hdr):
+    if self.pixel_color_on and self.reads_motion and not self.has_hdr:
       self._clean()
     else:
       self.clean = self._no_clean
-    if self.antialias:
-      if self.marked is self._no_marked or self.marked.shape != shape:
-        self.marked = wp.zeros(shape, dtype=wp.uint8, device=self.device)
-    else:
-      self.marked = self._no_marked
     if self.params.bayer > 0:
       if self._cfa is self._no_cfa or self._cfa.shape != shape:
         self._cfa = wp.zeros(shape, dtype=float, device=self.device)
@@ -1391,7 +1376,7 @@ class Sensor:
         ]
         self._launch_pix(_make_color(), n_rows, npix, color_inputs, [out])
 
-  def run(  # noqa: C901, PLR0913, PLR0915  # sensor & FXAA pass orchestrator
+  def run(  # noqa: PLR0913  # sensor pass orchestrator
     self,
     out: OutputArrays,
     cams: Cameras,
@@ -1413,32 +1398,6 @@ class Sensor:
     active_handoff = handoff if use_hdr and self.deferred_on else None
     self.lut_fused = False
     ncam = len(self.sizes)
-    batched_aa = self.antialias and ncam >= 2 and all(sz == self.sizes[0] for sz in self.sizes)
-
-    if self.antialias:
-      if self.pixel_color_on and use_hdr and active_handoff is not None and active_handoff.exposed.shape[0] > 0:
-        self._clean_hdr()
-        if batched_aa:
-          self._run_batched_aa_hdr(out, cams, active_handoff.exposed, nunit, ncam)
-        else:
-          for cam, (width, height) in enumerate(self.sizes):
-            npix = width * height
-            self._launch_pix(
-              aa_filter_hdr,
-              nunit,
-              npix,
-              [out, cams, p, active_handoff.exposed, cam, self.srgb8],
-              [self.clean_hdr, self.marked],
-            )
-            self._launch_pix(aa_write_hdr, nunit, npix, [cams, self.clean_hdr, cam], [self.marked, active_handoff.exposed])
-      elif not (self.pixel_color_on and use_hdr):
-        if batched_aa:
-          self._run_batched_aa(out, cams, nunit, ncam)
-        else:
-          for cam, (width, height) in enumerate(self.sizes):
-            npix = width * height
-            self._launch_pix(aa_filter, nunit, npix, [out, cams, p, cam, self.srgb8], [self.clean, self.marked])
-            self._launch_pix(aa_write, nunit, npix, [cams, self.clean, cam], [self.marked, out])
 
     if self.pixel_color_on:
       per_world = [world[name] for name in PER_WORLD_FIELDS]
@@ -1453,14 +1412,6 @@ class Sensor:
         nunit=nunit,
         use_hdr=use_hdr,
       )
-      if self.antialias and use_hdr and (active_handoff is None or active_handoff.exposed.shape[0] == 0):
-        if batched_aa:
-          self._run_batched_aa(out, cams, nunit, ncam)
-        else:
-          for cam, (width, height) in enumerate(self.sizes):
-            npix = width * height
-            self._launch_pix(aa_filter, nunit, npix, [out, cams, p, cam, self.srgb8], [self.clean, self.marked])
-            self._launch_pix(aa_write, nunit, npix, [cams, self.clean, cam], [self.marked, out])
 
     if self.isp_on or self.depth_on:
       uniform = ncam >= 2 and all(sz == self.sizes[0] for sz in self.sizes)
@@ -1495,57 +1446,8 @@ class Sensor:
               self._launch_pix(range_pass, nunit, npix, depth_inputs, [out])
     wp.launch(_advance, dim=self.nworld, inputs=[skip], outputs=[self.frame], device=dev)
 
-  def _run_batched_aa(self, out: OutputArrays, cams: Cameras, nunit: int, ncam: int) -> None:
-    """Runs FXAA across all `ncam` uniform-resolution cameras in 1 filter + 1 write launch."""
-    w0, h0 = self.sizes[0]
-    npix0 = w0 * h0
-    n_uc = nunit * ncam
-    p, dev = self.params, self.device
-
-    def _launch_all(kernel: wp.Kernel, inputs: list[object], outputs: list[object]) -> None:
-      def band(a: int, b: int) -> None:
-        wp.launch(kernel, dim=(n_uc, b - a), inputs=[*inputs, a], outputs=outputs, device=dev)
-
-      launch_bands(
-        kernel.module,
-        device=dev,
-        n=npix0,
-        launch=band,
-        min_band=_SENSOR_BAND,
-        per_core=_SENSOR_BANDS_PER_CORE,
-      )
-
-    _launch_all(aa_filter, [out, cams, p, -ncam, self.srgb8], [self.clean, self.marked])
-    _launch_all(aa_write, [cams, self.clean, -ncam], [self.marked, out])
-
-  def _run_batched_aa_hdr(
-    self, out: OutputArrays, cams: Cameras, exposed: wp.array[wp.vec3, [int, int]], nunit: int, ncam: int
-  ) -> None:
-    """Runs pre-sensor HDR FXAA over all `ncam` uniform-res cameras in 1 filter + 1 write."""
-    w0, h0 = self.sizes[0]
-    npix0 = w0 * h0
-    n_uc = nunit * ncam
-    p, dev = self.params, self.device
-
-    def _launch_all(kernel: wp.Kernel, inputs: list[object], outputs: list[object]) -> None:
-      def band(a: int, b: int) -> None:
-        wp.launch(kernel, dim=(n_uc, b - a), inputs=[*inputs, a], outputs=outputs, device=dev)
-
-      launch_bands(
-        kernel.module,
-        device=dev,
-        n=npix0,
-        launch=band,
-        min_band=_SENSOR_BAND,
-        per_core=_SENSOR_BANDS_PER_CORE,
-      )
-
-    _launch_all(aa_filter_hdr, [out, cams, p, exposed, -ncam, self.srgb8], [self.clean_hdr, self.marked])
-    _launch_all(aa_write_hdr, [cams, self.clean_hdr, -ncam], [self.marked, exposed])
-
   def _clean(self) -> None:
-    """Allocates the clean color on its first use (the color effects' copy, the post
-    anti-aliasing's colors: one buffer, `aa_write` done before the copy)."""
+    """Allocates the clean color on its first use (the color effects' copy)."""
     if self.clean is self._no_clean or self.clean.shape != (self.nworld, self.total):
       self.clean = wp.zeros((self.nworld, self.total), dtype=wp.vec4h, device=self.device)
 

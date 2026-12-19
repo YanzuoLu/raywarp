@@ -108,7 +108,7 @@
   <text class="s" x="482" y="272">sw_fast_pbr_* (&lt;=3 variants/family) · block_dim=256 full L1 (12.4k img/s)</text>
 
   <rect class="box dispatch" x="244" y="286" width="476" height="40" rx="8"/>
-  <text class="t" x="482" y="303">Wavefront Thin-Trace (Fallback: SVGF, RTAO, max_casters, Flex)</text>
+  <text class="t" x="482" y="303">Wavefront Thin-Trace (Fallback: SVGF, max_casters, Flex)</text>
   <text class="s" x="482" y="318">thin_wavefront (0 B .local) · unified shade_* · &gt;16.7M multi-chunk</text>
 
   <!-- Orthogonal fan-in to Linear HDR + AOVs box (x=764..968, width=204) -->
@@ -149,7 +149,7 @@
   <rect class="box post" x="512" y="416" width="216" height="80" rx="8"/>
   <text class="t" x="620" y="440">Tone Map &amp; Camera ISP</text>
   <text class="s" x="620" y="458">AgX Punchy / PBR Neutral, LUTs,</text>
-  <text class="s" x="620" y="474">FXAA, Bayer, PRNU/DSNU, JPEG</text>
+  <text class="s" x="620" y="474">Bayer, PRNU/DSNU, JPEG</text>
 
   <path class="e" d="M728,456 H750"/>
 

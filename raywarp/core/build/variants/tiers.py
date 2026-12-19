@@ -37,13 +37,11 @@ BOUND_FIELDS: Final = {
   "visible_lights": toggles.SCENE_VISIBLE_LIGHTS,
   "has_spot": toggles.SCENE_SPOT,
   "two_sided": toggles.SCENE_TWO_SIDED,
-  "specular_curve": toggles.SCENE_SPECULAR_CURVE,
   "horizon_fade": toggles.SCENE_HORIZON_FADE,
 }
 
 # Per-field bits inside the bound classes (high half of the build word).
 FIELD_BITS: Final = {
-  "reflection": toggles.high(toggles.MAT_REFLECTION),
   "diffuse_roughness": toggles.high(toggles.MAT_DIFFUSE_ROUGHNESS),
   "specular_weight": toggles.high(toggles.MAT_SPECULAR_WEIGHT),
   "vertex_colors": toggles.high(toggles.MAT_VERTEX_COLORS),
@@ -82,10 +80,8 @@ SCENE_FREE: frozenset[str] = frozenset({
   "scaled_normal_map",
   "uv_maps",
   "world_uv",
-  "reflection",
   "diffuse_roughness",
   "specular_weight",
-  "specular_curve",
   "vertex_colors",
   "unlit_emission",
   "light_panels",
@@ -123,7 +119,7 @@ CLASSES: Final = {
   "layer_maps": ("layer_maps",),
   "base_map": ("textures",),
   "maps": ("maps", "scaled_normal_map", "uv_maps", "world_uv"),
-  "materials": ("reflection", "diffuse_roughness", "specular_weight", "vertex_colors", "unlit_emission"),
+  "materials": ("diffuse_roughness", "specular_weight", "vertex_colors", "unlit_emission"),
   "glass": ("refraction", "glass_shapes"),
   "env": ("env_lit", "env_background"),
   "headlight": ("headlight",),
@@ -162,7 +158,7 @@ def _uses(f: Features, name: str) -> bool:
   if name == "maps":
     return f.normal_map or f.orm_map or f.emissive_map or f.opacity_map or f.diffuse_roughness_map
   if name == "layer_maps":
-    return f.coat_normal_map or f.detail_normal or f.layered_maps
+    return f.coat_normal_map or f.layered_maps
   if name == "textures":
     return f.base_color_map
   return bool(getattr(f, name))

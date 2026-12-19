@@ -5,7 +5,7 @@ Camera poses, rays, clip distances, caller output buffers, the segmentation /
 semantic tables, the world skip mask and rebuild requests of baked structures (light grid, GI / sky
 probes). Each change bumps the renderer's struct generation (and, unless it is written in place, the
 graph version: captured graphs become stale). Also the read-only views of its runtime state (pose
-buffers, history length, GI volume, outputs, cost counters), the point clouds of its depth
+buffers, history length, GI volume, outputs), the point clouds of its depth
 output (`point_cloud`), the ground truth computed from its outputs (`camera_normals`, `nocs`) and
 its cameras' export (`camera_info`). `Renderer` inherits them; the attributes below are set by its
 constructor.
@@ -23,7 +23,6 @@ from raywarp._base import arguments
 from raywarp._base.types import CameraSlot
 from raywarp.core.build.variants import explain as explain_lib
 from raywarp.core.build.variants.explain import Explanation
-from raywarp.core.kernels.abi import counters as counters_lib
 from raywarp.core.outputs import bboxes as bboxes_lib
 from raywarp.core.outputs import camera_export, ground_truth, pointcloud
 from raywarp.core.outputs import semantic_classes as semantics_lib
@@ -49,7 +48,6 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.worlds.watch import Watch
   from raywarp.core.post.temporal.history import History
   from raywarp.core.shade import gi as gi_lib
-  from raywarp.core.shade.reflections.local_probes import LocalProbeSet
   from raywarp.core.trace.context import RendererTables
   from raywarp.core.trace.rays.bundle import RayImageInput
   from raywarp.settings import RenderSettings
@@ -73,7 +71,6 @@ class RendererControls[S]:
   _baked: Baked
   _per_world: PerWorldTables
   _history: History | None
-  _local_probes: LocalProbeSet | None
   _watch: Watch[S]
   # Counters: captured graphs are stale when `_version` or `Baked.generation` changed; kernel
   # structs are rebuilt when `_generation` changed (with `Baked.generation`).
@@ -593,10 +590,8 @@ class RendererControls[S]:
     self._changed()
 
   def rebuild_gi(self) -> None:
-    """Rebuilds and re-bakes the probe volume (GI) and local reflection probes on the next render
-    (after moving walls)."""
+    """Rebuilds and re-bakes the probe volume (GI) on the next render (after moving walls)."""
     self._baked.drop_probes()
-    self._local_probes = None
     self._changed()
 
   def request_gi_relight(self, worlds: wp.array[bool, [int]]) -> None:
@@ -643,21 +638,6 @@ class RendererControls[S]:
     it and why it is on or off, the frame's cost class and the kernel tier serving it
     (`core/build/variants/explain.py`; `print` it)."""
     return explain_lib.explain(self.settings, self.features)
-
-  def counters(self) -> dict[str, float]:
-    """Per-pixel means of the last frame's light-cost counters (`kernels/abi/counters.py`; a host
-    read).
-
-    Raises:
-      ValueError: for a Renderer not built under
-      `core.pipeline.platform.tuning.override(counters=True)`.
-    """
-    if not self.features.counters:
-      raise ValueError(
-        "Renderer.counters needs a counters build: create it under "
-        "raywarp.core.pipeline.platform.tuning.override(counters=True)"
-      )
-    return counters_lib.per_pixel(self._tables.counters, self._rig.nray)
 
   def _gi_volume(self) -> gi_lib.ProbeVolume | None:
     """The GI probe volume (None before the first render or without GI;

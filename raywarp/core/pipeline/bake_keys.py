@@ -49,7 +49,6 @@ UNHASHED: Final = frozenset(
   {
     "group_root",
     "flex_group_root",
-    "counters",
     "hot",
     "mesh_bvh_id",
     "nmesh",
@@ -57,7 +56,6 @@ UNHASHED: Final = frozenset(
     "bits",
     "bits2",
     "extras",
-    "local_probes",
   }
 )
 

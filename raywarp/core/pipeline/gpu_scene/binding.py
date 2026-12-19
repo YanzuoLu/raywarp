@@ -77,7 +77,6 @@ Slots = TypedDict(
     "shared.rot": "wp.array[wp.mat33, [int]]",  # S
     "material.base_color": "Table[wp.vec4, int, int]",  # B
     "material.emission": "Table[float, int, int]",  # B: emission strength x base color
-    "material.mirror": "Table[float, int, int]",  # B: mirror reflectance
     "material.texture": "wp.array[int, [int, int, int]]",  # B (nmat, prepared roles): texture id per TexRole, -1 none
     "material.tex_affine": "wp.array[tex_affine, [int, int, int]]",  # B (nmat, prepared roles): texel map per TexRole
     "material.tex_variation": "Table[wp.vec4, int, int]",  # B: texture variation (u, v offset, UV rotation, hue)

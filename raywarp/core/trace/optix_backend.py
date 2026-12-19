@@ -26,7 +26,6 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
   from raywarp.core.pipeline.platform.device import DeviceCaps
   from raywarp.core.pipeline.worlds.sharing import Layout
-  from raywarp.core.shade.ao.rtao import RtaoLaunch
   from raywarp.core.shade.gi.volume import GiRays
   from raywarp.core.shade.shadows.area import AreaLaunch
   from raywarp.core.trace.backend import GridTracer
@@ -191,18 +190,6 @@ class OptixBackend:
     if self.optix is None:
       raise RuntimeError("OptixBackend.area_shadows needs a build (`prepare`)")
     self.optix.area_shadows(ctx, launch, frame=frame)
-
-  def rtao(self, ctx: FrameContext, frame: Frame, launch: RtaoLaunch) -> None:
-    """The 1-spp RTAO visibility pass through `OptixRenderer.rtao`."""
-    if self.optix is None:
-      raise RuntimeError("OptixBackend.rtao needs a build (`prepare`)")
-    self.optix.rtao(ctx, frame, launch)
-
-  def capture_local_probe(
-    self, ctx: FrameContext, frame: Frame, probe_pos: wp.vec3, world: int, image: wp.array[wp.vec4, [int, int]]
-  ) -> bool:
-    """Routes local reflection probe capture through `OptixRenderer.wavefront`."""
-    return self.optix.capture_local_probe(ctx, frame, probe_pos, world, image) if self.optix is not None else False
 
   def wavefront_renderer(self, ctx: FrameContext, frame: Frame) -> WavefrontRenderer:
     """Refreshes OptiX acceleration structures for `frame` and returns `OptixRenderer.wavefront`."""

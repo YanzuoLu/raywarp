@@ -34,11 +34,10 @@ HALF_MAX: Final = 65504.0
 # Motion status: relative depth precision of the occlusion test, 2 x the float16 rounding of the
 # stored previous depth (2^-11 relative): equal depths never read as occluded.
 OCCLUSION_TOLERANCE: Final = 2.0**-10
-# `Temporal.flags` bits: write SVGF demodulated channels; apply TAA jitter; pack RTAO geo normals;
+# `Temporal.flags` bits: write SVGF demodulated channels; apply TAA jitter;
 # write TSR dynamic-instance mask (`not instance_static`); store internal motion in FP16 (`vec2h`).
 TEMPORAL_SVGF: Final = 1
 TEMPORAL_TAA: Final = 2
-TEMPORAL_RTAO: Final = 4
 TEMPORAL_TSR: Final = 8
 TEMPORAL_MOTION16: Final = 16
 # 16-tap Halton(2, 3) sub-pixel jitter sequence (1-indexed, centered in [-0.5, 0.5)).
@@ -127,10 +126,9 @@ class Temporal:
     specular_rad: (nworld, npix) separate specular radiance E_spec for SVGF (placeholder off).
     diffuse_albedo: (nworld, npix) coupled diffuse albedo for SVGF remodulation (placeholder off).
     refl_dist: (nworld, npix) glossy reflection hit distance t_refl [m] (placeholder off).
-    geo_normal_oct: (nworld, npix) octahedral-packed outward geometric normal for RTAO (off: dummy).
     dynamic_mask: (nworld, npix) uint8 flag (`1` when `not instance_static` or flex hit, `0` static;
       allocated only when `TEMPORAL_TSR` is active, placeholder off).
-    flags: bitmask of `TEMPORAL_SVGF`, `TEMPORAL_TAA`, `TEMPORAL_RTAO`, and `TEMPORAL_TSR`.
+    flags: bitmask of `TEMPORAL_SVGF`, `TEMPORAL_TAA`, `TEMPORAL_TSR`, and `TEMPORAL_MOTION16`.
   """
 
   frame: wp.array1d[int]
@@ -147,7 +145,6 @@ class Temporal:
   specular_rad: wp.array2d[wp.vec3]
   diffuse_albedo: wp.array2d[wp.vec3h]
   refl_dist: wp.array2d[wp.float16]
-  geo_normal_oct: wp.array2d[wp.uint32]
   dynamic_mask: wp.array2d[wp.uint8]
   flags: int
 

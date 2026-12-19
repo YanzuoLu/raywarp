@@ -20,7 +20,6 @@ from raywarp.core.kernels.abi.toggles import Toggles
 from raywarp.core.kernels.generic import concrete, device_generic, specialize
 from raywarp.core.post.grading.look import Look
 from raywarp.core.shade.gi.probes import Volume, VolumeFields
-from raywarp.core.shade.reflections.local_probes import LocalProbeTable
 from raywarp.core.trace.accel import query
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -34,7 +33,6 @@ WANT_SEG: Final = 4
 # `Params.lighting_flags` bits (runtime toggles for lighting & GI upgrades).
 FLAG_MULTI_BOUNCE_AO: Final = 1 << 0
 FLAG_DIR_SPEC_AO: Final = 1 << 1
-FLAG_LOCAL_PROBES: Final = 1 << 4
 
 
 @wp.struct
@@ -208,7 +206,6 @@ class EnvironmentArrays:
   # ambient fill's (`ambient.display_exposure`).
   view_exposure: wp.array1d[float]
   gi: Volume
-  local_probes: wp.array1d[LocalProbeTable]
   params: Params
   # The build word's environment copy (`trace/frame_structs.word`: the GI bit and the classes
   # the ambient code reads; an OptiX module binds it, `trace/optix/device/params.bound_words`).

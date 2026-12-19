@@ -3,7 +3,7 @@
 `Material` holds 16 OpenPBR inputs (the ones the core renders or derives from, and the carried
 `specular_color` / `geometry_thin_walled`), with the spec's names and
 defaults; `OpenPbrExtras` the other OpenPBR inputs (sparse: None when all are at their default);
-`RaywarpExt` the documented raywarp extensions (glTF alpha modes, occlusion, the MuJoCo mirror,
+`RaywarpExt` the documented raywarp extensions (glTF alpha modes, occlusion,
 flags, anisotropy rotation, cloth wrap). Every adapter writes OpenPBR values; the device table is
 derived from them at upload (`core.pipeline.derive.materials`), the one place where conversions
 happen. Colors are linear Rec.709.
@@ -45,9 +45,7 @@ class RaywarpExt:
       GEOMETRY_OPACITY texture) requires BLEND or MASK.
     alpha_cutoff: MASK threshold on the opacity, in (0, 1].
     occlusion_strength: blend of the OCCLUSION map (glTF AO), in [0, 1].
-    mirror: MuJoCo's mirror reflectance `mat_reflectance` in [0, 1] (one extra ray,
-      `Features.reflection`); host scenes: 0.
-    flags: MaterialFlags: TWO_SIDED, UNLIT, UV_WORLD, SPECULAR_CURVE, VERTEX_COLOR, COAT_GLTF
+    flags: MaterialFlags: TWO_SIDED, UNLIT, UV_WORLD, VERTEX_COLOR, COAT_GLTF
       (a coat that leaves the base unchanged: glTF / UsdPreviewSurface / OmniPBR / OmniSurface),
       DIELECTRIC_SPECULAR_LEVEL (MuJoCo's specular level: dielectric F0 only),
       COAT_BASE_NORMAL (the coat shares the base's mapped normal: UsdPreviewSurface),
@@ -64,7 +62,6 @@ class RaywarpExt:
   alpha_mode: AlphaMode = AlphaMode.OPAQUE
   alpha_cutoff: float = 0.5
   occlusion_strength: float = 1.0
-  mirror: float = 0.0
   flags: int = 0
   anisotropy_rotation: float = 0.0
   wrap: float = 0.0
@@ -203,19 +200,14 @@ class Material:
 # Fields of the records that are not OpenPBR inputs.
 _NOT_INPUTS: Final = frozenset({"textures", "extras", "ext", "displacement", "name"})
 # OpenPBR's vector inputs defaulting to the geometry's own frame (a normal map is their only form).
-# `geometry_detail_normal` is the raywarp extension's detail normal map: a second tangent-space
-# normal map combined with `geometry_normal` by reoriented normal mapping at the hit (its own
-# TextureRef UV transform: an independent tiling), the base layer of OmniPBR's
-# `detail_normalmap_texture` / MDL `add_detail_normal`.
 GEOMETRY_INPUTS: Final = (
   "geometry_normal",
   "geometry_coat_normal",
   "geometry_tangent",
   "geometry_coat_tangent",
-  "geometry_detail_normal",
 )
 # Every OpenPBR 1.1.1 input name, in a fixed order: `Material`'s, `OpenPbrExtras`', then the
-# geometry vectors (with the detail normal extension; `MaterialExtras.tex_input` indexes it).
+# geometry vectors (`MaterialExtras.tex_input` indexes it).
 INPUTS: Final = (
   *(f.name for f in dataclasses.fields(Material) if f.name not in _NOT_INPUTS),
   *(f.name for f in dataclasses.fields(OpenPbrExtras) if f.name not in _NOT_INPUTS),

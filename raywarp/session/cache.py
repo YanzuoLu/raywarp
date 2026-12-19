@@ -49,7 +49,6 @@ _MUTABLE_MAT_COLS: Final = (
   "coat_ior",
   "emission_luminance",
   "ext_alpha_cutoff",
-  "ext_mirror",
 )
 # Material columns that affect shader capabilities, texture slots, or optics topology.
 _TOPOLOGY_MAT_COLS: Final = (

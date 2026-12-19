@@ -29,7 +29,6 @@ from raywarp.core.pipeline.textures.formats import TextureStorage
 from raywarp.core.post.display.sss import SeparableSSS
 from raywarp.core.shade.environment import ibl as ibl_lib
 from raywarp.core.shade.materials import brdf, evaluate, maps, material, uv_maps
-from raywarp.core.shade.reflections import local_probes
 from raywarp.core.trace.accel import cutout
 from raywarp.formats.usd.materials import mtlx_direct, preview, select
 from raywarp.formats.usd.materials.context import MeshNeeds, ShadeContext, StageFrame
@@ -220,7 +219,7 @@ def test_p0_m2_thin_walled_and_volumetric_sss_no_squaring() -> None:
   # `thin_walled_diffuse` so backlit translucency equals `w * coupling * subsurface_color`.
   dfg = ibl_lib.dfg_texture(CPU)
   lobes_fn = material.make_shading_lobes(
-    specular_curve=False, clearcoat=False, specular_layers=False, specular_weight=False, diffuse_roughness=False
+    clearcoat=False, specular_layers=False, specular_weight=False, diffuse_roughness=False
   )
   f_amb = _make_features(shape_types=(0,), env_lit=False, gi=False)
   hit_amb = ambient.make_hit_ambient(f_amb)
@@ -229,7 +228,6 @@ def test_p0_m2_thin_walled_and_volumetric_sss_no_squaring() -> None:
   env.env_id = wp.zeros(1, dtype=int, device=CPU)
   env.exposure = wp.ones(1, dtype=float, device=CPU)
   env.view_exposure = wp.zeros(0, dtype=float, device=CPU)
-  env.local_probes = local_probes.no_local_probes(CPU)
   env.params = Params()
 
   @wp.kernel
@@ -354,7 +352,6 @@ def test_p1_openpbr_coat_darkening_aniso_aa_unlit_and_detail_nan() -> None:
   fallback, UNLIT lobe zeroing, and zero-decoded detail normal NaN guard."""
   dfg = ibl_lib.dfg_texture(CPU)
   lobes_fn = material.make_shading_lobes(
-    specular_curve=False,
     clearcoat=True,
     specular_layers=False,
     specular_weight=False,
@@ -565,7 +562,6 @@ def test_p1_non_pot_bc_skipped_layer_glass_cutout_and_sss(monkeypatch: pytest.Mo
     transmissive=True,
     clearcoat=True,
     coat_layer=True,
-    specular_curve=False,
     specular_weight=False,
     bound=0,
   )

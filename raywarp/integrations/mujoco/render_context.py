@@ -506,7 +506,7 @@ def reset_history(
   | Sequence[int]
   | None = None,
 ) -> None:
-  """Resets temporal state (motion, TAA, SVGF, RTAO, auto-exposure, sensor noise, GI relight) for
+  """Resets temporal state (motion, TAA, SVGF, auto-exposure, sensor noise, GI relight) for
   the selected worlds (`None`: all worlds; no-op before the first `render`)."""
   if rc.renderer is not None:
     rc.renderer.reset_worlds(worlds)

@@ -27,7 +27,7 @@ print(rw.RenderSettings().diff(fast))  # the fields that differ, as "group.field
 > **Two rendering tiers:** By default, Raywarp runs in its **Noise-Free Fast Robotics Tier** —
 > deterministic per pixel and seed, zero Monte Carlo noise, zero frame-to-frame temporal carry-over.
 > For 1-spp stochastic effects, opt into the **Stochastic + SVGF Tier**
-> (`post.denoiser="svgf"`, `aa.mode="taa"`, `lighting.rtao=True`,
+> (`post.denoiser="svgf"`, `aa.mode="taa"`,
 > `reflections.mode="vndf"`, `post.dof_mode="ray"`) and call per-world
 > `r.reset_worlds(ids)` (or `r.reset_history(mask)`) on episode resets to keep reset worlds
 > bit-deterministic.
@@ -36,8 +36,8 @@ print(rw.RenderSettings().diff(fast))  # the fields that differ, as "group.field
 
 | Tier | Features | Determinism & noise | Best for |
 | --- | --- | --- | --- |
-| **Noise-Free Fast Robotics Tier** (default) | Ambient Cube GI (`gi.basis=False`), Linear Basis GI (`gi.basis=True`), Local Parallax Probes, Multi-Lobe HDRI, Pre-TAA Contact AO, FXAA / TAA-16 / Neural TSR, AgX Punchy & PBR Neutral tone mapping, `K007` Fused HDR Bloom, Height Fog, Masked Burley SSS, Thin-Walled Foliage, OpenPBR 1.1.1 (F82 + `coat_darkening`), Nested Dielectrics, Procedural Weathering & OBB Decals, Post DoF, Linear-HDR Motion Blur, 3D LUTs, HW CUDA BCn textures, LiDAR, 2D/3D BBoxes, `DynamicTexture` | Deterministic, noise-free (0 temporal bleed when `aa.mode!="taa"`) | RL / VLA training, high-FPS sim-to-real, batched data gen |
-| **Opt-In Stochastic + SVGF Tier** | 1-spp RTAO (`lighting.rtao=True`), VNDF Glossy Reflections (`reflections.mode="vndf"`), Thin-Lens Ray DoF (`post.dof_mode="ray"`), SVGF temporal-spatial denoiser (`post.denoiser="svgf"`) | Per-world `r.reset_worlds(ids)` resets SVGF, TAA/TSR, RTAO, exposure, GI relight & sensor noise cleanly | Cinematic evals, photoreal demos |
+| **Noise-Free Fast Robotics Tier** (default) | Ambient Cube GI (`gi.basis=False`), Linear Basis GI (`gi.basis=True`), Multi-Lobe HDRI, Pre-TAA Contact AO, TAA-16 / Neural TSR, AgX Punchy & PBR Neutral tone mapping, `K007` Fused HDR Bloom, Height Fog, Masked Burley SSS, Thin-Walled Foliage, OpenPBR 1.1.1 (F82 + `coat_darkening`), Nested Dielectrics, OBB Decals, Post DoF, Linear-HDR Motion Blur, 3D LUTs, HW CUDA BCn textures, LiDAR, 2D/3D BBoxes, `DynamicTexture` | Deterministic, noise-free (0 temporal bleed when `aa.mode!="taa"`) | RL / VLA training, high-FPS sim-to-real, batched data gen |
+| **Opt-In Stochastic + SVGF Tier** | VNDF Glossy Reflections (`reflections.mode="vndf"`), Thin-Lens Ray DoF (`post.dof_mode="ray"`), SVGF temporal-spatial denoiser (`post.denoiser="svgf"`) | Per-world `r.reset_worlds(ids)` resets SVGF, TAA/TSR, exposure, GI relight & sensor noise cleanly | Cinematic evals, photoreal demos |
 
 ## Choose settings for your task
 
@@ -266,15 +266,11 @@ motion), the render takes the geometry-only kernel. What each output holds and c
   128 x 128.
 - Specular anti-aliasing is always on. It widens roughness by the normal variance in the pixel,
   which keeps glints from flickering.
-- `aa.mode` (run time, default `"none"`): selects post or temporal anti-aliasing:
-  - `"fxaa"` (or `aa.post=True`, off by default): runs FXAA 3.11 on geometric edges only
-    (silhouettes, sky edge, thin wires, cut-outs, creases). Texture and shadow edges stay as
-    rendered. Needs a `depth` output (float32 finds shallower creases than float16) and `rgb` or
-    `luminance`. Off, it costs nothing.
+- `aa.mode` (run time, default `"none"`): selects temporal anti-aliasing:
   - `"taa"`: 1-spp temporal anti-aliasing with 16-tap Halton(2, 3) sub-pixel jitter and
     Catmull-Rom + YCoCg variance clipping on linear HDR (`HDR_SQRT16` internal buffer, fused into
     one `TAA -> Exposure -> Contact AO -> Grading -> Tone-Map -> LUT -> sRGB` display launch when
-    no HDR/bloom/SSS/DoF/aberration pass intervenes). Mutually exclusive with `aa.post=True`.
+    no HDR/bloom/SSS/DoF/aberration pass intervenes).
     Call per-world `r.reset_worlds(ids)` on episode resets to clear TAA history deterministically;
     hard camera cuts (`>=90°` flip or `>2×` `fovy` jump) are also detected and reset automatically
     on the GPU with zero host syncs.
@@ -379,7 +375,6 @@ transmittance once. It is free where a ray meets none.
 | `camera_light` | MuJoCo's headlight, a camera-attached light (`"auto"`: as the model says) |
 | `fill`, `fill_color` | a run-time ambient fill ([dark interiors](faq.md#dark-interiors)) |
 | `contact_ao` | analytic, noise-free contact shadows under moving objects (below) |
-| `rtao`, `rtao_radius`, `rtao_strength` | opt-in 1-spp ray-traced ambient occlusion modulating indirect light (pair with `post.denoiser="svgf"` and `r.reset_worlds(ids)`) |
 | `multi_bounce_ao`, `directional_specular_ao` | energy-preserving multi-bounce diffuse AO and bent-normal specular occlusion (on by default) |
 
 <!-- SHOWCASE: settings/contact_ao.webp (docs/assets/SHOTS.md) -->
@@ -410,9 +405,6 @@ surface unoccluded; the GI probes keep the sky out of rooms.
 - `mode="dominant"` (default): deterministic, noise-free ray along the GGX dominant direction.
   `mode="vndf"`: opt-in 1-spp stochastic spherical-cap GGX VNDF sampling (pair with
   `post.denoiser="svgf"`).
-- `local_probes` (`False`, `True`, or `"auto"`): Lagarde (2012) parallax-corrected local box
-  reflection probes (`Renderer.set_local_probes(...)`, ~640 KB per probe) for noise-free indoor
-  glossy reflections ([scenes](scenes.md#local-reflection-probes)).
 - `shadows="sun"` keeps sunlight out of indoor reflections. `max_exact` caps lights at hits.
 - The traced ray stands for the lobe's sharp core only (99.8 % of chrome at roughness 0.05, 39 %
   at 0.25). The rest is the blurred environment / GI term, so rough metals do not read as mirrors.
@@ -636,9 +628,6 @@ The table is generated from the field metadata, so it is the source of truth. Ki
 | `lighting.max_exact` | `4` | compiled in |  |
 | `lighting.visible_lights` | `True` | runtime |  |
 | `lighting.contact_ao` | `0.0` | runtime |  |
-| `lighting.rtao` | `False` | runtime |  |
-| `lighting.rtao_radius` | `0.5` | runtime |  |
-| `lighting.rtao_strength` | `1.0` | runtime |  |
 | `lighting.multi_bounce_ao` | `True` | runtime |  |
 | `lighting.directional_specular_ao` | `True` | runtime |  |
 | `lighting.light_bvh` | `'auto'` | compiled in |  |
@@ -650,7 +639,6 @@ The table is generated from the field metadata, so it is the source of truth. Ki
 | `reflections.shadows` | `'off'` | compiled in |  |
 | `reflections.max_exact` | `2` | compiled in |  |
 | `reflections.mode` | `'dominant'` | runtime |  |
-| `reflections.local_probes` | `False` | runtime |  |
 | `transparency.enabled` | `'auto'` | tier switch |  |
 | `transparency.max_layers` | `4` | runtime | rebuilds the GI probe volume |
 | `gi.enabled` | `True` | compiled in | rebuilds the GI probe volume |
@@ -743,9 +731,9 @@ The runtime fields, by group:
 <!-- runtime-fields:begin (generated by tools/settings_table.py; do not edit) -->
 - `aa`: `spp`, `mode`, `scale`, `tsr`
 - `shadows`: `area_rays`, `filter`, `temporal_compaction`
-- `lighting`: `light_grid_cell` (rebuilds), `fill`, `fill_color`, `visible_lights`, `contact_ao`, `rtao`, `rtao_radius`, `rtao_strength`, `multi_bounce_ao`, `directional_specular_ao`
+- `lighting`: `light_grid_cell` (rebuilds), `fill`, `fill_color`, `visible_lights`, `contact_ao`, `multi_bounce_ao`, `directional_specular_ao`
 - `environment`: `background_color`
-- `reflections`: `max_roughness`, `mode`, `local_probes`
+- `reflections`: `max_roughness`, `mode`
 - `transparency`: `max_layers` (rebuilds)
 - `gi`: `basis` (rebuilds), `spacing` (rebuilds), `max_probes` (rebuilds), `bounds` (rebuilds), `rays` (rebuilds), `normal_bias` (rebuilds), `update_every`, `bake_updates` (rebuilds), `relight`
 - `surfaces`: `foliage_mip_coverage`

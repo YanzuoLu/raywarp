@@ -161,7 +161,6 @@ TABLE_RANGES: Final = {
   "material.base_diffuse_roughness": _UNIT,
   "material.base_metalness": _UNIT,
   "material.specular_roughness": _UNIT,
-  "material.mirror": _UNIT,
   "material.tex_variation": _FINITE,
   "light.strength": _NON_NEGATIVE,
   "light.color": _NON_NEGATIVE,

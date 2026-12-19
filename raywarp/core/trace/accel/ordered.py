@@ -17,10 +17,8 @@ from __future__ import annotations
 import warp as wp
 
 from raywarp.core.kernels import native
-from raywarp.core.kernels.abi import counters
 from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, no_hit
 from raywarp.core.kernels.generic import device_generic, specialize
-from raywarp.core.trace.accel.cast import count_walk
 from raywarp.core.trace.accel.instances import (
   SHARED_TREE,
   WORLD_TREE,
@@ -215,7 +213,6 @@ def make_ordered_cast(
   types: tuple[int, ...],
   trees: BvhTrees,
   two_sided: bool,
-  counted: bool,
   cut_away: CutAway | None,
   bound: int = 0,
   world_optics: bool = False,
@@ -233,7 +230,6 @@ def make_ordered_cast(
     first_hit=False,
     trees=trees,
     two_sided=two_sided,
-    counted=counted,
     cut_away=cut_away,
     bound=bound,
     world_optics=world_optics,
@@ -255,7 +251,6 @@ def make_ordered_cast(
     # traversal up to 70% slower).
     s = NearStack()
     c = Cursor()
-    ncandidate = int(0)
     # A runtime loop over the trees: one inlined copy of the traversal and its candidate (a
     # `range(wp.static(...))` loop is unrolled: one copy per tree).
     k = int(0)
@@ -271,11 +266,7 @@ def make_ordered_cast(
         prim = next_ordered(c, s, ray.origin, rcp_dir, cut)
         if prim < 0:
           break
-        if wp.static(counted):
-          ncandidate += 1
         closer(best, candidate(geo, worldid, tree, prim, ray, cut))
-    if wp.static(counted):
-      count_walk(geo, worldid, wp.static(counters.SCENE_CLOSEST_WALKS), c.nodes, ncandidate, c.drops)
     return best
 
   return cast_ray

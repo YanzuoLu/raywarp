@@ -203,13 +203,14 @@ def test_lighting_split_sums_to_hdr(scene, device):
   """direct + indirect + emission = hdr at spp 1 on opaque surfaces without fog; the emissive
   sphere's emission is non-zero, the box's zero; direct is zero in the box's shadow."""
   outputs = rw.Outputs.of("rgb", "hdr", "direct", "indirect", "emission", "seg", "shadow")
-  # The emissive sphere is a mirror too (its reflectance is its specular F0): emission unattenuated.
-  xml = XML.replace('emission="2"', 'emission="2" reflectance="0.5"')
+  # The emissive sphere is metallic/smooth too: reflections trace it while emission stays
+  # unattenuated.
+  xml = XML.replace('emission="2"', 'emission="2" metallic="1" roughness="0.1"')
   with wp.ScopedDevice(device):
     # No headlight: the sun is the only direct light.
     s = scene(xml, cam_res=RES, outputs=outputs, **{"aa.spp": 1, "lighting.camera_light": False, "reflections.enabled": True})
     s.render()
-    assert s.r.features.reflection
+    assert s.r.features.glossy > 0
     hdr, direct, indirect, emission = (
       s.out.hdr.numpy()[0, 0],
       s.out.direct.numpy()[0, 0],
@@ -502,7 +503,7 @@ def test_lighting_split_identity_domain(scene, case):
   xml, kw, holds = _CASES[case]
   s = scene(xml, cam_res=(32, 24), outputs=_SPLIT, **{"aa.spp": 1, **kw}).render()
   f = s.r.features
-  assert {"gi": f.gi, "reflections": f.reflection}.get(case, True)
+  assert {"gi": f.gi, "reflections": f.glossy > 0}.get(case, True)
   assert {"environment": f.env_lit, "fog": f.fog, "transparency": f.transparency}.get(case, True)
   out = s.out
   hdr, direct, indirect, emission = (

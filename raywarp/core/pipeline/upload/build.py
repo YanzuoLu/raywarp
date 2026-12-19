@@ -256,7 +256,6 @@ def _tables(
     "instance.shading": row(inst.shading, int),
     "material.base_color": row(derived.base, wp.vec4, (4,)),
     "material.emission": row(derived.emission, float),
-    "material.mirror": row(derived.mirror, float),
     "material.texture": bake_cache.register_array(
       wp.array(tex_host, dtype=int, device=device), bake_cache.array_digest(tex_host)
     ),
@@ -292,7 +291,6 @@ def _layer_tables(scene: Scene, tables: PreparedMaterials, shapes: _Shapes, caps
     coat_darkening=layers.coat_darkening,
     wrap=layers.wrap,
     wrap_tint=layers.wrap_tint,
-    detail_uv=tables.detail_uv,
     flags=tables.layer_flags,
     mesh_tangent=mesh_upload.vertex_tangents(scene, shapes.plan) if anisotropic else None,
   )

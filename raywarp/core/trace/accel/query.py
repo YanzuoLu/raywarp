@@ -391,7 +391,6 @@ def make_trace(
   ordered: bool,
   trees: Trees,
   two_sided: bool,
-  counted: bool = False,
   alpha: AlphaTest | None = None,
   switches: int = 0,
   bound: int = 0,
@@ -405,8 +404,7 @@ def make_trace(
   hit, so sorting children buys no pruning and costs a second box test per inner node. `trees`:
   `Features.trees` (`trace.Trees`: the BVHs, and the planes' loop form).
   `two_sided`: culling skips the instances flagged in `GeometryFields.instance_twosided`
-  (Features.two_sided; `world_optics`: the world's flags, Features.world_optics). `counted`: the
-  traversals count their work (Features.counters). `alpha`:
+  (Features.two_sided; `world_optics`: the world's flags, Features.world_optics). `alpha`:
   every candidate surface is alpha-tested where the traversal finds it (Features.alpha_cutout:
   `instances.make_intersect`), so the queries pass cut-out texels in one walk; None: no test.
   `switches` (Features.switches): culling a run-time switch (`make_culls`). `bound`
@@ -421,7 +419,6 @@ def make_trace(
     "types": types,
     "trees": _bvh_trees(trees),
     "two_sided": two_sided,
-    "counted": counted,
     "cut_away": cut_away,
     "bound": bound,
     "world_optics": world_optics,
@@ -517,7 +514,6 @@ def make_shadow(
   trees: Trees,
   cull_backfaces: bool,
   two_sided: bool,
-  counted: bool = False,
   alpha: AlphaTest | None = None,
   switches: int = 0,
   bound: int = 0,
@@ -537,7 +533,6 @@ def make_shadow(
     types=types,
     trees=bvh,
     two_sided=two_sided,
-    counted=counted,
     cut_away=cut_away,
     bound=bound,
     world_optics=world_optics,
@@ -592,7 +587,6 @@ def software_tracer(f: TraceFeatures, *, cull: bool) -> Tracer:
     "types": f.shape_types,
     "ordered": f.ordered_traversal,
     "trees": f.trees,
-    "counted": f.counters,
     "alpha": alpha,
     "bound": f.bound & toggles.GEO_ALL,
     "world_optics": f.world_optics,
@@ -605,7 +599,6 @@ def software_tracer(f: TraceFeatures, *, cull: bool) -> Tracer:
       trees=f.trees,
       cull_backfaces=cull,
       two_sided=f.two_sided,
-      counted=f.counters,
       alpha=alpha,
       switches=f.switches,
       bound=f.bound & toggles.GEO_ALL,

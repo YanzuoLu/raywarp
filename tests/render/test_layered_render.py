@@ -159,7 +159,7 @@ def test_transmissive_pane_keeps_its_specular():
 def test_absent_lobes_compile_out(anisotropy: float):
   _out, r = _render(_plane(_metal(anisotropy)))
   f = r.features
-  assert not (f.layered or f.fuzz or f.coat_layer or f.coat_normal or f.detail_normal or f.horizon_fade)
+  assert not (f.layered or f.fuzz or f.coat_layer or f.coat_normal or f.horizon_fade)
 
 
 def test_transmissive_pane_tints_what_is_behind_it():

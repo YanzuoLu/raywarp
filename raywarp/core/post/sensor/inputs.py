@@ -1,4 +1,4 @@
-"""What the sensor pass (`sensor/effects.py`) and the post anti-aliasing (`aa/fxaa.py`) share: the
+"""Shared helpers for the sensor pass (`sensor/effects.py`): the
 pass's runtime parameters (`SensorParams`) and the display they read (`decode_display`: a pixel's
 display color decoded to display-linear, by table for the 8-bit layouts), with the bilinear
 lookup's corner.

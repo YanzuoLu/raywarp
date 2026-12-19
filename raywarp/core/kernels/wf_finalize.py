@@ -36,20 +36,16 @@ from raywarp.core.kernels.wf_common import (
   _apply_jitter,
   _apply_rolling_shutter,
   decode_vis_id_dist_raw,
-  decode_vis_normal_raw,
   fast_div,
   load_vis_raw,
   make_camera_dispatch,
   vis_gi,
-  vis_prim,
   vis_t,
   wf_kernel_options,
 )
 from raywarp.core.post.grading.transform import make_display
 from raywarp.core.post.temporal import state as temporal_state
 from raywarp.core.shade.environment.fog import make_apply_fog
-from raywarp.core.shade.materials import octahedral
-from raywarp.core.shade.materials.material import LayeredMaterials
 from raywarp.core.shade.shadows import penumbra as shadow_penumbra
 from raywarp.core.trace.optix.device import trace as rt_trace
 from raywarp.core.trace.rays import camera, primary
@@ -333,11 +329,10 @@ def make_write_motion() -> wp.Kernel:
   eval_primary_ray, _eval_cone = make_camera_dispatch()
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
-  @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
+  @concrete(geo=WavefrontGeo)
   def write_motion(
     # Model:
     geo: WavefrontGeo,
-    mats: LayeredMaterials,
     cams: Cameras,
     # In:
     chunk: WavefrontChunk,
@@ -349,8 +344,8 @@ def make_write_motion() -> wp.Kernel:
     out: OutputArrays,
     tmp: temporal_state.Temporal,
   ):
-    """Computes exact unjittered motion vectors, flow status, previous-frame depth, RTAO geometric
-    normals, and SVGF specular/reflection-distance channels for each chunk pixel (0-idiv)."""
+    """Computes exact unjittered motion vectors, flow status, previous-frame depth, and SVGF
+    specular/reflection-distance channels for each chunk pixel (0-idiv)."""
     pix_idx = start_offset + wp.tid()
     if chunk.chunk_worlds <= 1:
       w_local = 0
@@ -385,13 +380,6 @@ def make_write_motion() -> wp.Kernel:
       wh_dist(geo, out, tmp, ray_pix, worldid, adr, hit, origin, direction, depth_axis)
     else:
       wh_bundle(geo, out, tmp, ray_pix, worldid, adr, hit, origin, direction, depth_axis)
-    if (tmp.flags & wp.static(temporal_state.TEMPORAL_RTAO)) != 0:
-      if hit.instance_id == -1:
-        tmp.geo_normal_oct[worldid, adr] = wp.uint32(0)
-      else:
-        n_geo = decode_vis_normal_raw(geo, mats, v_hit, worldid, vis_gi(v_hit), vis_prim(v_hit))
-        ng = wp.where(wp.dot(n_geo, direction) > 0.0, -n_geo, n_geo)
-        tmp.geo_normal_oct[worldid, adr] = octahedral.pack_unit(ng)
     if (tmp.flags & wp.static(temporal_state.TEMPORAL_SVGF)) != 0:
       _write_svgf_temporal(chunk, sq, worldid, adr, pix_idx, base, hit.instance_id, pix.want_rgb, tmp)
 

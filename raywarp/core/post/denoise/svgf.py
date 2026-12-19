@@ -1,6 +1,6 @@
 """Batched Warp SVGF temporal-spatial denoiser (`post.denoiser="svgf"`): Schied et al. (2017)
-with demodulated diffuse irradiance (`E_diff`), separate specular radiance (`E_spec`) with
-virtual-point parallax reprojection (`t_refl`), and joint RTAO scalar filtering.
+with demodulated diffuse irradiance (`E_diff`) and separate specular radiance (`E_spec`) with
+virtual-point parallax reprojection (`t_refl`).
 
 Pipeline per frame and camera (100 % CUDA-graph capturable, zero host sync):
 1. `svgf_reproject`: temporal reprojection using `motion`, `flow_status`, `prev_seg`, `prev_depth`,
@@ -11,7 +11,7 @@ Pipeline per frame and camera (100 % CUDA-graph capturable, zero host sync):
    B-spline a-trous passes with fused pass-0 spatial variance bootstrap (executed only when
    `hist_len < 4` or `spec_len < 4` on rough surfaces, skipping smooth mirrors `roughness <= 0.08`
    and avoiding any steady-state full-screen copy), pass-1 history feedback, and fused final-pass
-   remodulation + RTAO modulation + signed residual preservation directly into `out.hdr`.
+   remodulation + signed residual preservation directly into `out.hdr`.
 """
 
 from __future__ import annotations
@@ -26,11 +26,9 @@ if TYPE_CHECKING:
   from shape_extensions import Int, IntVar
 
 from raywarp._base.types import ProjectionType
-from raywarp.core.kernels import ambient
 from raywarp.core.kernels.abi.output_layout import (
   OUT_ALPHA,
   OUT_DEPTH,
-  OUT_DIRECT,
   OUT_NORMAL,
   OUT_POSITION,
   OUT_ROUGHNESS,
@@ -53,7 +51,7 @@ from raywarp.core.post.display.helpers import read_scalar as _read_scalar
 from raywarp.core.post.display.helpers import read_vec3 as _read_vec3
 from raywarp.core.post.grading import color, transform
 from raywarp.core.post.temporal.state import Temporal, previous_pixel, read_motion
-from raywarp.core.shade.materials import brdf, octahedral
+from raywarp.core.shade.materials import octahedral
 from raywarp.core.trace.rays import camera
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "fast_math": True, "max_unroll": 4})
@@ -102,11 +100,10 @@ def _pow128(x: float) -> float:
 
 @wp.struct
 class _ReprojSample:
-  """2x2 bilinear reprojection accumulators for diffuse, specular, RTAO and moments."""
+  """2x2 bilinear reprojection accumulators for diffuse, specular and moments."""
 
   diff: wp.vec3
   spec: wp.vec3
-  ao: float
   m_diff: wp.vec2
   m_spec: wp.vec2
   hlen: float
@@ -126,11 +123,10 @@ class _SpecReproj:
 
 @wp.struct
 class _AtrousResult:
-  """Filtered diffuse, specular, RTAO and propagated variances from one a-trous pass."""
+  """Filtered diffuse, specular and propagated variances from one a-trous pass."""
 
   diff: wp.vec3
   spec: wp.vec3
-  ao: float
   var_diff: float
   var_spec: float
 
@@ -227,12 +223,10 @@ def _sample_surface_history(
   cur_mat: wp.uint32,
   prev_diff: wp.array2d[wp.vec4],
   prev_spec: wp.array2d[wp.vec3],
-  prev_ao: wp.array2d[wp.float16],
   prev_m_diff: wp.array2d[wp.vec2],
   prev_m_spec: wp.array2d[wp.vec2],
   prev_hist_len: wp.array2d[wp.uint8],
   prev_geom: wp.array2d[wp.vec4ui],
-  rtao_on: int,
 ) -> _ReprojSample:
   """2x2 bilinear tap-consistent fetch of surface-point history (128-bit coalesced)."""
   r = _ReprojSample()
@@ -259,8 +253,6 @@ def _sample_surface_history(
             bw = wx * wy
             r.diff += _v4_rgb(pd4) * bw
             r.spec += prev_spec[w, tadr] * bw
-            if rtao_on != 0:
-              r.ao += float(prev_ao[w, tadr]) * bw
             r.m_diff += prev_m_diff[w, tadr] * bw
             r.m_spec += prev_m_spec[w, tadr] * bw
             r.hlen += float(tlen) * bw
@@ -348,8 +340,6 @@ def _spatial_3x3_means(
   # In:
   out: OutputArrays,
   tmp: Temporal,
-  rtao_raw: wp.array2d[wp.float16],
-  rtao_on: int,
   w: int,
   cam_adr: int,
   x: int,
@@ -357,12 +347,11 @@ def _spatial_3x3_means(
   width: int,
   height: int,
   seg: int,
-) -> tuple[wp.vec3, wp.vec3, float, float]:
-  """3x3 same-segment current-frame averages `(diff_mean, spec_mean, ao_mean, count)` for coherent
+) -> tuple[wp.vec3, wp.vec3, float]:
+  """3x3 same-segment current-frame averages `(diff_mean, spec_mean, count)` for coherent
   lighting/DR/shadow-disocclusion history rejection (immune to single-pixel 1-spp MC noise)."""
   sd = wp.vec3(0.0)
   ss = wp.vec3(0.0)
-  sao = float(0.0)
   cnt = float(0.0)
   for ky in range(-1, 2):
     ny = wp.clamp(y + ky, 0, height - 1)
@@ -372,11 +361,9 @@ def _spatial_3x3_means(
       if i32s(out, out.table.seg)[w, nadr] == seg:
         sd += color.sanitize_hdr(tmp.diffuse_irrad[w, nadr])
         ss += color.sanitize_hdr(tmp.specular_rad[w, nadr])
-        if rtao_on != 0:
-          sao += float(rtao_raw[w, nadr])
         cnt += 1.0
   inv = 1.0 / wp.max(cnt, 1.0)
-  return sd * inv, ss * inv, sao * inv, cnt
+  return sd * inv, ss * inv, cnt
 
 
 @wp.func(inline=True)
@@ -407,23 +394,21 @@ def _radiance_shifted(
 def _blend_diffuse(
   # In:
   diff_cur: wp.vec3,
-  ao_cur: float,
   surf: _ReprojSample,
   svgf_alpha: float,
-) -> tuple[wp.vec3, float, wp.vec2, float, int]:
-  """Temporally blends current diffuse irradiance, RTAO and luminance moments with history."""
+) -> tuple[wp.vec3, wp.vec2, float, int]:
+  """Temporally blends current diffuse irradiance and luminance moments with history."""
   l_d = wp.clamp(color.luminance(diff_cur), 0.0, 1.0e9)
   m_d_cur = wp.vec2(l_d, l_d * l_d)
   if surf.w_sum <= 1.0e-4:
-    return diff_cur, ao_cur, m_d_cur, 0.0, 1
+    return diff_cur, m_d_cur, 0.0, 1
   inv_w = 1.0 / surf.w_sum
   hlen = wp.min(int(wp.floor(surf.hlen * inv_w + 0.5)) + 1, wp.static(_MAX_HIST_LEN))
   a_c = wp.max(svgf_alpha, 1.0 / float(hlen))
   a_m = wp.max(wp.static(_MOMENT_ALPHA_FLOOR), 1.0 / float(hlen))
   d_val = (surf.diff * inv_w) * (1.0 - a_c) + diff_cur * a_c
-  ao_val = (surf.ao * inv_w) * (1.0 - a_c) + ao_cur * a_c
   m_d = (surf.m_diff * inv_w) * (1.0 - a_m) + m_d_cur * a_m
-  return d_val, ao_val, m_d, wp.max(m_d[1] - m_d[0] * m_d[0], 0.0), hlen
+  return d_val, m_d, wp.max(m_d[1] - m_d[0] * m_d[0], 0.0), hlen
 
 
 @wp.func
@@ -488,11 +473,9 @@ def _resolve_spec_temporal(
 def _svgf_reset(
   # In:
   mask: wp.array1d[bool],
-  rtao_on: int,
   # Out:
   prev_diff: wp.array2d[wp.vec4],
   prev_spec: wp.array2d[wp.vec3],
-  prev_ao: wp.array2d[wp.float16],
   prev_m_diff: wp.array2d[wp.vec2],
   prev_m_spec: wp.array2d[wp.vec2],
   prev_hist_len: wp.array2d[wp.uint8],
@@ -503,8 +486,6 @@ def _svgf_reset(
   if mask.shape[0] == 0 or mask[w]:
     prev_diff[w, i] = wp.vec4(0.0)
     prev_spec[w, i] = wp.vec3(0.0)
-    if rtao_on != 0:
-      prev_ao[w, i] = wp.float16(1.0)
     prev_m_diff[w, i] = wp.vec2(0.0)
     prev_m_spec[w, i] = wp.vec2(0.0)
     prev_hist_len[w, i] = wp.uint8(0)
@@ -517,11 +498,9 @@ def _clear_miss_reproj(
   w: int,
   adr: int,
   hdr_cur: wp.vec3,
-  rtao_on: int,
   # Out:
   diff_out: wp.array2d[wp.vec4],
   spec_out: wp.array2d[wp.vec4],
-  ao_out: wp.array2d[wp.float32],
   moments_out: wp.array2d[wp.vec4],
   hist_len_out: wp.array2d[wp.uint8],
   spec_len_out: wp.array2d[wp.uint8],
@@ -530,8 +509,6 @@ def _clear_miss_reproj(
   """Zeroes temporal outputs and preserves background radiance in `residual_out` on sky misses."""
   diff_out[w, adr] = wp.vec4(0.0)
   spec_out[w, adr] = wp.vec4(0.0)
-  if rtao_on != 0:
-    ao_out[w, adr] = 1.0
   moments_out[w, adr] = wp.vec4(0.0)
   hist_len_out[w, adr] = wp.uint8(0)
   spec_len_out[w, adr] = wp.uint8(0)
@@ -539,16 +516,13 @@ def _clear_miss_reproj(
 
 
 @wp.kernel
-def svgf_reproject(  # noqa: PLR0915 (batched temporal reprojection kernel)
+def svgf_reproject(
   # In:
   out: OutputArrays,
   tmp: Temporal,
   cams: Cameras,
-  rtao_raw: wp.array2d[wp.float16],
-  rtao_on: int,
   prev_diff: wp.array2d[wp.vec4],
   prev_spec: wp.array2d[wp.vec3],
-  prev_ao: wp.array2d[wp.float16],
   prev_m_diff: wp.array2d[wp.vec2],
   prev_m_spec: wp.array2d[wp.vec2],
   prev_hist_len: wp.array2d[wp.uint8],
@@ -561,15 +535,14 @@ def svgf_reproject(  # noqa: PLR0915 (batched temporal reprojection kernel)
   # Out:
   diff_out: wp.array2d[wp.vec4],
   spec_out: wp.array2d[wp.vec4],
-  ao_out: wp.array2d[wp.float32],
   moments_out: wp.array2d[wp.vec4],
   hist_len_out: wp.array2d[wp.uint8],
   spec_len_out: wp.array2d[wp.uint8],
   residual_out: wp.array2d[wp.vec3],
 ):
   """SVGF stage 1: temporal reprojection of demodulated diffuse irradiance, separate specular
-  radiance (with virtual-point parallax reprojection via `t_refl`), RTAO scalar, and luminance
-  moments with 2x2 tap consistency and per-world RL reset (`cam < 0`: `-cam` uniform cams)."""
+  radiance (with virtual-point parallax reprojection via `t_refl`), and luminance moments with 2x2
+  tap consistency and per-world RL reset (`cam < 0`: `-cam` uniform cams)."""
   uc, i = wp.tid()
   if cam < 0:
     ncam = -cam
@@ -592,10 +565,8 @@ def svgf_reproject(  # noqa: PLR0915 (batched temporal reprojection kernel)
       w,
       adr,
       hdr_cur,
-      rtao_on,
       diff_out,
       spec_out,
-      ao_out,
       moments_out,
       hist_len_out,
       spec_len_out,
@@ -609,9 +580,6 @@ def svgf_reproject(  # noqa: PLR0915 (batched temporal reprojection kernel)
   albedo_d = wp.vec3(tmp.diffuse_albedo[w, adr])
   rough_cur = _read_scalar(out, wp.static(OUT_ROUGHNESS), out.table.roughness, out.table.roughness16, w, adr)
   cur_mat = _pack_mat(albedo_d, rough_cur)
-  ao_cur = float(1.0)
-  if rtao_on != 0:
-    ao_cur = float(rtao_raw[w, adr])
   # Signed residual keeps emission, alpha-blended translucency (opacity < 1), and fog attenuation.
   residual_out[w, adr] = hdr_cur - (wp.cw_mul(diff_cur, albedo_d) + spec_cur)
 
@@ -634,17 +602,15 @@ def svgf_reproject(  # noqa: PLR0915 (batched temporal reprojection kernel)
       cur_mat,
       prev_diff,
       prev_spec,
-      prev_ao,
       prev_m_diff,
       prev_m_spec,
       prev_hist_len,
       prev_geom,
-      rtao_on,
     )
 
-  sp_diff, sp_spec, sp_ao, sp_cnt = diff_cur, spec_cur, ao_cur, float(0.0)
+  sp_diff, sp_spec, sp_cnt = diff_cur, spec_cur, float(0.0)
   if surf.w_sum > 1.0e-4:
-    sp_diff, sp_spec, sp_ao, sp_cnt = _spatial_3x3_means(out, tmp, rtao_raw, rtao_on, w, c_adr, x, y, width, height, seg)
+    sp_diff, sp_spec, sp_cnt = _spatial_3x3_means(out, tmp, w, c_adr, x, y, width, height, seg)
     inv_w0 = 1.0 / surf.w_sum
     if (
       surf.hlen * inv_w0 >= float(wp.static(_BOOTSTRAP_LEN))
@@ -652,14 +618,8 @@ def svgf_reproject(  # noqa: PLR0915 (batched temporal reprojection kernel)
       and _radiance_shifted(diff_cur, sp_diff, surf.diff * inv_w0, surf.m_diff * inv_w0, 0.45, 3.5)
     ):
       surf.w_sum = 0.0
-  d_val, ao_val, m_d, v_d, hlen = _blend_diffuse(diff_cur, ao_cur, surf, svgf_alpha)
-  if rtao_on != 0 and surf.w_sum > 1.0e-4 and sp_cnt >= 3.0:
-    prev_ao_v = surf.ao / surf.w_sum
-    if wp.min(wp.abs(ao_cur - prev_ao_v), wp.abs(sp_ao - prev_ao_v)) > 0.35:
-      ao_val = ao_cur
+  d_val, m_d, v_d, hlen = _blend_diffuse(diff_cur, surf, svgf_alpha)
   diff_out[w, adr] = _pack_v4(d_val, v_d)
-  if rtao_on != 0:
-    ao_out[w, adr] = ao_val
   hist_len_out[w, adr] = wp.uint8(hlen)
 
   virt = _SpecReproj()
@@ -686,7 +646,7 @@ def svgf_reproject(  # noqa: PLR0915 (batched temporal reprojection kernel)
       prev_geom,
     )
   if virt.w_sum > 1.0e-4 and sp_cnt < 3.0:
-    sp_diff, sp_spec, sp_ao, sp_cnt = _spatial_3x3_means(out, tmp, rtao_raw, rtao_on, w, c_adr, x, y, width, height, seg)
+    sp_diff, sp_spec, sp_cnt = _spatial_3x3_means(out, tmp, w, c_adr, x, y, width, height, seg)
   s_val, m_s, v_s, slen = _resolve_spec_temporal(spec_cur, sp_spec, sp_cnt, virt, surf, svgf_alpha)
   spec_out[w, adr] = _pack_v4(s_val, v_s)
   moments_out[w, adr] = wp.vec4(m_d[0], m_d[1], m_s[0], m_s[1])
@@ -699,7 +659,6 @@ def _bootstrap_window(
   out: OutputArrays,
   diff_in: wp.array2d[wp.vec4],
   spec_in: wp.array2d[wp.vec4],
-  ao_in: wp.array2d[wp.float32],
   moments_in: wp.array2d[wp.vec4],
   w: int,
   cam_adr: int,
@@ -710,7 +669,6 @@ def _bootstrap_window(
   seg: int,
   depth: float,
   n: wp.vec3,
-  rtao_on: int,
 ) -> _ReprojSample:
   """5x5 bilateral spatial moment and color sums for cold/disoccluded pixels (fused into a-trous
   pass 0)."""
@@ -735,8 +693,6 @@ def _bootstrap_window(
       wt = w_z * w_n
       r.diff += _v4_rgb(diff_in[w, nadr]) * wt
       r.spec += _v4_rgb(spec_in[w, nadr]) * wt
-      if rtao_on != 0:
-        r.ao += float(ao_in[w, nadr]) * wt
       mm = moments_in[w, nadr]
       r.m_diff += wp.vec2(mm[0], mm[1]) * wt
       r.m_spec += wp.vec2(mm[2], mm[3]) * wt
@@ -822,7 +778,6 @@ def _atrous_tap_filter(  # noqa: PLR0915 (5x5 variance-guided a-trous filter)
   out: OutputArrays,
   diff_in: wp.array2d[wp.vec4],
   spec_in: wp.array2d[wp.vec4],
-  ao_in: wp.array2d[wp.float32],
   w: int,
   cam_adr: int,
   x: int,
@@ -834,7 +789,6 @@ def _atrous_tap_filter(  # noqa: PLR0915 (5x5 variance-guided a-trous filter)
   depth: float,
   n: wp.vec3,
   roughness: float,
-  rtao_on: int,
 ) -> _AtrousResult:
   """5x5 variance-guided a-trous tap accumulation using 128-bit coalesced `(rgb, var)` buffers."""
   adr = cam_adr + y * width + x
@@ -866,8 +820,6 @@ def _atrous_tap_filter(  # noqa: PLR0915 (5x5 variance-guided a-trous filter)
   sum_s = c_s * w0
   sum_vs = cs4[3] * (w0 * w0)
   sum_ws = w0
-  sum_ao = float(ao_in[w, adr]) * w0 if rtao_on != 0 else w0
-  sum_wao = w0
 
   for ky in range(-2, 3):
     ny = y + ky * step
@@ -898,10 +850,6 @@ def _atrous_tap_filter(  # noqa: PLR0915 (5x5 variance-guided a-trous filter)
       sum_vd += nd4[3] * (wd * wd)
       sum_wd += wd
 
-      if rtao_on != 0:
-        sum_ao += float(ao_in[w, nadr]) * w_g_d
-        sum_wao += w_g_d
-
       if spec_scale > 0.0:
         ns4 = spec_in[w, nadr]
         ns = _v4_rgb(ns4)
@@ -916,109 +864,22 @@ def _atrous_tap_filter(  # noqa: PLR0915 (5x5 variance-guided a-trous filter)
   res.var_diff = sum_vd / wp.max(sum_wd * sum_wd, 1.0e-12)
   res.spec = sum_s / wp.max(sum_ws, 1.0e-6)
   res.var_spec = sum_vs / wp.max(sum_ws * sum_ws, 1.0e-12)
-  res.ao = sum_ao / wp.max(sum_wao, 1.0e-6) if rtao_on != 0 else 1.0
   return res
-
-
-@wp.func
-def _denoised_direct_luma(
-  # In:
-  out: OutputArrays,
-  tmp: Temporal,
-  diff_in: wp.array2d[wp.vec4],
-  spec_in: wp.array2d[wp.vec4],
-  w: int,
-  cam_adr: int,
-  x: int,
-  y: int,
-  width: int,
-  height: int,
-  seg: int,
-  depth: float,
-  n: wp.vec3,
-  den_l: float,
-) -> float:
-  """Geometry- and denoised-luminance-guided 3x3 direct luminance estimate for RTAO `ind_frac`."""
-  d_sum = float(0.0)
-  w_sum = float(0.0)
-  phi = 0.25 * den_l + 1.0e-4
-  for ky in range(-1, 2):
-    ny = y + ky
-    if ny < 0 or ny >= height:
-      continue
-    for kx in range(-1, 2):
-      nx = x + kx
-      if nx < 0 or nx >= width:
-        continue
-      nadr = cam_adr + ny * width + nx
-      if i32s(out, out.table.seg)[w, nadr] != seg:
-        continue
-      nz = _read_scalar(out, wp.static(OUT_DEPTH), out.table.depth, out.table.depth16, w, nadr)
-      if nz <= 0.0:
-        continue
-      nn = _unit_normal(out, w, nadr)
-      w_z = wp.exp(-wp.abs(depth - nz) / (0.05 * depth + 1.0e-3))
-      w_n = _pow32(wp.max(0.0, wp.dot(n, nn)))
-      n_den = wp.cw_mul(_v4_rgb(diff_in[w, nadr]), wp.vec3(tmp.diffuse_albedo[w, nadr])) + _v4_rgb(spec_in[w, nadr])
-      n_den_l = wp.max(color.luminance(n_den), 0.0)
-      w_l = wp.exp(-wp.abs(den_l - n_den_l) / phi)
-      wt = w_z * w_n * w_l
-      dir_l = wp.max(
-        color.luminance(_read_vec3(out, wp.static(OUT_DIRECT), out.table.direct, out.table.direct16, w, nadr)), 0.0
-      )
-      d_sum += dir_l * wt
-      w_sum += wt
-  return d_sum / wp.max(w_sum, 1.0e-6)
 
 
 @wp.func
 def _remodulate_hdr(
   # In:
-  out: OutputArrays,
   tmp: Temporal,
-  cams: Cameras,
-  diff_in: wp.array2d[wp.vec4],
-  spec_in: wp.array2d[wp.vec4],
   w: int,
-  cam: int,
-  cam_adr: int,
-  x: int,
-  y: int,
-  width: int,
-  height: int,
   adr: int,
-  seg: int,
-  depth: float,
-  n: wp.vec3,
-  roughness: float,
   f_d: wp.vec3,
   f_s: wp.vec3,
-  f_ao: float,
   residual: wp.vec3,
-  rtao_strength: float,
 ) -> wp.vec3:
-  """Fused final-pass remodulation with optional RTAO diffuse + specular occlusion (using denoised
-  total/indirect luminance fraction) and signed emission/translucency/fog residual."""
+  """Fused final-pass remodulation with signed emission/translucency/fog residual."""
   d_mod = wp.cw_mul(f_d, wp.vec3(tmp.diffuse_albedo[w, adr]))
-  s_mod = f_s
-  if rtao_strength > 0.0:
-    ao_d = wp.clamp(1.0 - rtao_strength * (1.0 - wp.clamp(f_ao, 0.0, 1.0)), 0.0, 1.0)
-    if cams.lens[cam].projection == wp.static(int(ProjectionType.ORTHOGRAPHIC)):
-      rot = cams.camera_rot[w, cam]
-      view_dir = wp.vec3(rot[0, 2], rot[1, 2], rot[2, 2])
-    else:
-      pos = _read_vec3(out, wp.static(OUT_POSITION), out.table.position, out.table.position16, w, adr)
-      view_dir = wp.normalize(cams.camera_pos[w, cam] - pos)
-    nov = wp.max(wp.dot(n, view_dir), 1.0e-4)
-    _pr, alpha = brdf.roughness_to_alpha(roughness)
-    ao_s = ambient.specular_occlusion(nov, ao_d, alpha)
-    den_l = wp.max(color.luminance(d_mod + s_mod), 0.0)
-    dir_l = _denoised_direct_luma(out, tmp, diff_in, spec_in, w, cam_adr, x, y, width, height, seg, depth, n, den_l)
-    ind_l = wp.max(den_l - dir_l, 0.0)
-    ind_frac = wp.clamp(ind_l / wp.max(den_l, 1.0e-6), 0.0, 1.0)
-    d_mod = d_mod * (1.0 - ind_frac + ind_frac * ao_d)
-    s_mod = s_mod * (1.0 - ind_frac + ind_frac * ao_s)
-  return wp.max(d_mod + s_mod + residual, wp.vec3(0.0))
+  return wp.max(d_mod + f_s + residual, wp.vec3(0.0))
 
 
 @wp.func
@@ -1027,7 +888,6 @@ def _atrous_step(
   out: OutputArrays,
   diff_in: wp.array2d[wp.vec4],
   spec_in: wp.array2d[wp.vec4],
-  ao_in: wp.array2d[wp.float32],
   moments_in: wp.array2d[wp.vec4],
   hlen: int,
   slen: int,
@@ -1043,7 +903,6 @@ def _atrous_step(
   depth: float,
   n: wp.vec3,
   roughness: float,
-  rtao_on: int,
 ) -> _AtrousResult:
   """One a-trous pass with fused pass-0 variance bootstrap for cold/disoccluded pixels (skipping
   specular spatial blur on smooth mirrors `roughness <= _MIRROR_ROUGHNESS`)."""
@@ -1058,7 +917,6 @@ def _atrous_step(
       out,
       diff_in,
       spec_in,
-      ao_in,
       w,
       cam_adr,
       x,
@@ -1070,17 +928,13 @@ def _atrous_step(
       depth,
       n,
       roughness,
-      rtao_on,
     )
   if need_d or need_s:
-    s = _bootstrap_window(
-      out, diff_in, spec_in, ao_in, moments_in, w, cam_adr, x, y, width, height, seg, depth, n, rtao_on
-    )
+    s = _bootstrap_window(out, diff_in, spec_in, moments_in, w, cam_adr, x, y, width, height, seg, depth, n)
     inv_w = 1.0 / wp.max(s.w_sum, 1.0e-6)
     if need_d:
       md = s.m_diff * inv_w
       res.diff = s.diff * inv_w
-      res.ao = s.ao * inv_w if rtao_on != 0 else 1.0
       res.var_diff = wp.max(md[1] - md[0] * md[0], 0.0) * (float(wp.static(_BOOTSTRAP_LEN)) / float(wp.max(hlen, 1)))
     if need_s:
       ms = s.m_spec * inv_w
@@ -1101,7 +955,6 @@ def svgf_atrous_pass0(
   cams: Cameras,
   diff_in: wp.array2d[wp.vec4],
   spec_in: wp.array2d[wp.vec4],
-  ao_in: wp.array2d[wp.float32],
   moments_in: wp.array2d[wp.vec4],
   hist_len_in: wp.array2d[wp.uint8],
   spec_len_in: wp.array2d[wp.uint8],
@@ -1111,15 +964,11 @@ def svgf_atrous_pass0(
   width: int,
   height: int,
   final_pass: int,
-  rtao_on: int,
-  rtao_strength: float,
   # Out:
   diff_out: wp.array2d[wp.vec4],
   spec_out: wp.array2d[wp.vec4],
-  ao_out: wp.array2d[wp.float32],
   prev_diff: wp.array2d[wp.vec4],
   prev_spec: wp.array2d[wp.vec3],
-  prev_ao: wp.array2d[wp.float16],
   prev_m_diff: wp.array2d[wp.vec2],
   prev_m_spec: wp.array2d[wp.vec2],
   prev_hist_len: wp.array2d[wp.uint8],
@@ -1146,12 +995,8 @@ def svgf_atrous_pass0(
   if seg == -1 or not (depth > 0.0) or not wp.isfinite(depth):
     diff_out[w, adr] = wp.vec4(0.0)
     spec_out[w, adr] = wp.vec4(0.0)
-    if rtao_on != 0:
-      ao_out[w, adr] = 1.0
     prev_diff[w, adr] = wp.vec4(0.0)
     prev_spec[w, adr] = wp.vec3(0.0)
-    if rtao_on != 0:
-      prev_ao[w, adr] = wp.float16(1.0)
     prev_m_diff[w, adr] = wp.vec2(0.0)
     prev_m_spec[w, adr] = wp.vec2(0.0)
     prev_hist_len[w, adr] = wp.uint8(0)
@@ -1166,7 +1011,6 @@ def svgf_atrous_pass0(
     out,
     diff_in,
     spec_in,
-    ao_in,
     moments_in,
     int(hist_len_in[w, adr]),
     int(spec_len_in[w, adr]),
@@ -1182,18 +1026,13 @@ def svgf_atrous_pass0(
     depth,
     n,
     roughness,
-    rtao_on,
   )
   if final_pass == 0:
     diff_out[w, adr] = _pack_v4(res.diff, res.var_diff)
     spec_out[w, adr] = _pack_v4(res.spec, res.var_spec)
-    if rtao_on != 0:
-      ao_out[w, adr] = res.ao
 
   prev_diff[w, adr] = _pack_v4(res.diff, depth)
   prev_spec[w, adr] = res.spec
-  if rtao_on != 0:
-    prev_ao[w, adr] = wp.float16(wp.clamp(res.ao, 0.0, 1.0))
   mm = moments_in[w, adr]
   prev_m_diff[w, adr] = wp.vec2(mm[0], mm[1])
   prev_m_spec[w, adr] = wp.vec2(mm[2], mm[3])
@@ -1206,30 +1045,7 @@ def svgf_atrous_pass0(
   )
 
   if final_pass != 0:
-    hdr_final = _remodulate_hdr(
-      out,
-      tmp,
-      cams,
-      diff_in,
-      spec_in,
-      w,
-      c_id,
-      c_adr,
-      x,
-      y,
-      width,
-      height,
-      adr,
-      seg,
-      depth,
-      n,
-      roughness,
-      res.diff,
-      res.spec,
-      res.ao,
-      residual[w, adr],
-      rtao_strength,
-    )
+    hdr_final = _remodulate_hdr(tmp, w, adr, res.diff, res.spec, residual[w, adr])
     store_hdr(out, w, adr, hdr_final)
 
 
@@ -1241,7 +1057,6 @@ def svgf_atrous(
   cams: Cameras,
   diff_in: wp.array2d[wp.vec4],
   spec_in: wp.array2d[wp.vec4],
-  ao_in: wp.array2d[wp.float32],
   residual: wp.array2d[wp.vec3],
   cam: int,
   cam_adr: int,
@@ -1249,15 +1064,12 @@ def svgf_atrous(
   height: int,
   step: int,
   final_pass: int,
-  rtao_on: int,
-  rtao_strength: float,
   # Out:
   diff_out: wp.array2d[wp.vec4],
   spec_out: wp.array2d[wp.vec4],
-  ao_out: wp.array2d[wp.float32],
 ):
   """SVGF stage 3 (passes 1..N-1): 5x5 variance-guided a-trous wavelet pass on 128-bit packed
-  diffuse `(rgb, var)`, specular `(rgb, var)`, and RTAO (`cam < 0`: `-cam` uniform cams)."""
+  diffuse `(rgb, var)` and specular `(rgb, var)` (`cam < 0`: `-cam` uniform cams)."""
   uc, i = wp.tid()
   if cam < 0:
     ncam = -cam
@@ -1278,8 +1090,6 @@ def svgf_atrous(
     if final_pass == 0:
       diff_out[w, adr] = wp.vec4(0.0)
       spec_out[w, adr] = wp.vec4(0.0)
-      if rtao_on != 0:
-        ao_out[w, adr] = 1.0
     return
 
   n = _unit_normal(out, w, adr)
@@ -1290,7 +1100,6 @@ def svgf_atrous(
     out,
     diff_in,
     spec_in,
-    ao_in,
     w,
     c_adr,
     x,
@@ -1302,38 +1111,12 @@ def svgf_atrous(
     depth,
     n,
     roughness,
-    rtao_on,
   )
   if final_pass == 0:
     diff_out[w, adr] = _pack_v4(res.diff, res.var_diff)
     spec_out[w, adr] = _pack_v4(res.spec, res.var_spec)
-    if rtao_on != 0:
-      ao_out[w, adr] = res.ao
   else:
-    hdr_final = _remodulate_hdr(
-      out,
-      tmp,
-      cams,
-      diff_in,
-      spec_in,
-      w,
-      c_id,
-      c_adr,
-      x,
-      y,
-      width,
-      height,
-      adr,
-      seg,
-      depth,
-      n,
-      roughness,
-      res.diff,
-      res.spec,
-      res.ao,
-      residual[w, adr],
-      rtao_strength,
-    )
+    hdr_final = _remodulate_hdr(tmp, w, adr, res.diff, res.spec, residual[w, adr])
     store_hdr(out, w, adr, hdr_final)
 
 
@@ -1358,15 +1141,12 @@ def make_atrous_display() -> wp.Kernel:
     graded: int,
     diff_in: wp.array2d[wp.vec4],
     spec_in: wp.array2d[wp.vec4],
-    ao_in: wp.array2d[wp.float32],
     residual: wp.array2d[wp.vec3],
     cam: int,
     cam_adr: int,
     width: int,
     height: int,
     step: int,
-    rtao_on: int,
-    rtao_strength: float,
   ):
     """Fused final SVGF a-trous + remodulation + display transform into `out.rgb`."""
     uc, i = wp.tid()
@@ -1396,7 +1176,6 @@ def make_atrous_display() -> wp.Kernel:
         out,
         diff_in,
         spec_in,
-        ao_in,
         w,
         c_adr,
         x,
@@ -1408,32 +1187,8 @@ def make_atrous_display() -> wp.Kernel:
         depth,
         n,
         roughness,
-        rtao_on,
       )
-      hdr_final = _remodulate_hdr(
-        out,
-        tmp,
-        cams,
-        diff_in,
-        spec_in,
-        w,
-        c_id,
-        c_adr,
-        x,
-        y,
-        width,
-        height,
-        adr,
-        seg,
-        depth,
-        n,
-        roughness,
-        res.diff,
-        res.spec,
-        res.ao,
-        residual[w, adr],
-        rtao_strength,
-      )
+      hdr_final = _remodulate_hdr(tmp, w, adr, res.diff, res.spec, residual[w, adr])
     a_scale = auto_scale[w % auto_scale.shape[0], c_id % auto_scale.shape[1]]
     exp_s = exposure_at(exposure, w) * cams.lens[c_id].exposure * a_scale
     exposed = hdr_final * exp_s
@@ -1453,11 +1208,10 @@ def make_atrous_display() -> wp.Kernel:
 @final
 class SvgfDenoiser[NWorld: IntVar]:
   """Pre-allocated batched Warp SVGF temporal-spatial denoiser (`post.denoiser="svgf"`),
-  using 128-bit coalesced `vec4`/`vec4ui` packed buffers and FP16 RTAO ping-pong."""
+  using 128-bit coalesced `vec4`/`vec4ui` packed buffers."""
 
   prev_diff: wp.array[wp.vec4, [NWorld, int]]
   prev_spec: wp.array[wp.vec3, [NWorld, int]]
-  prev_ao: wp.array[wp.float16, [NWorld, int]]
   prev_m_diff: wp.array[wp.vec2, [NWorld, int]]
   prev_m_spec: wp.array[wp.vec2, [NWorld, int]]
   prev_hist_len: wp.array[wp.uint8, [NWorld, int]]
@@ -1466,8 +1220,6 @@ class SvgfDenoiser[NWorld: IntVar]:
   diff_b: wp.array[wp.vec4, [NWorld, int]]
   spec_a: wp.array[wp.vec4, [NWorld, int]]
   spec_b: wp.array[wp.vec4, [NWorld, int]]
-  ao_a: wp.array[wp.float32, [NWorld, int]]
-  ao_b: wp.array[wp.float32, [NWorld, int]]
   moments: wp.array[wp.vec4, [NWorld, int]]
   hist_len: wp.array[wp.uint8, [NWorld, int]]
   spec_len: wp.array[wp.uint8, [NWorld, int]]
@@ -1479,22 +1231,15 @@ class SvgfDenoiser[NWorld: IntVar]:
     nworld: Int[NWorld],
     sizes: Sequence[tuple[int, int]],
     adr: Sequence[int],
-    *,
-    rtao: bool = False,
   ) -> None:
-    """Allocates SVGF packed history and a-trous ping-pong buffers on `device` (AO buffers only
-    when `rtao=True`)."""
+    """Allocates SVGF packed history and a-trous ping-pong buffers on `device`."""
     self.device, self.nworld = device, nworld
     self.cameras = list(zip(adr, sizes, strict=True))
     npix = sum(w * h for w, h in sizes)
     self.npix = npix
-    self._no_ao_f16: wp.array[wp.float16, [int, int]] = wp.ones((1, 1), dtype=wp.float16, device=device)
-    self._no_ao_f32: wp.array[wp.float32, [int, int]] = wp.ones((1, 1), dtype=wp.float32, device=device)
-    self._rtao_allocated: bool = rtao
     # Temporal history buffers (updated on pass 0 of a-trous; 128-bit coalesced).
     self.prev_diff = wp.zeros((nworld, npix), dtype=wp.vec4, device=device)
     self.prev_spec = wp.zeros((nworld, npix), dtype=wp.vec3, device=device)
-    self.prev_ao = wp.ones((nworld, npix), dtype=wp.float16, device=device) if rtao else self._no_ao_f16
     self.prev_m_diff = wp.zeros((nworld, npix), dtype=wp.vec2, device=device)
     self.prev_m_spec = wp.zeros((nworld, npix), dtype=wp.vec2, device=device)
     self.prev_hist_len = wp.zeros((nworld, npix), dtype=wp.uint8, device=device)
@@ -1504,43 +1249,23 @@ class SvgfDenoiser[NWorld: IntVar]:
     self.diff_b = wp.zeros((nworld, npix), dtype=wp.vec4, device=device)
     self.spec_a = wp.zeros((nworld, npix), dtype=wp.vec4, device=device)
     self.spec_b = wp.zeros((nworld, npix), dtype=wp.vec4, device=device)
-    self.ao_a = wp.ones((nworld, npix), dtype=wp.float32, device=device) if rtao else self._no_ao_f32
-    self.ao_b = wp.ones((nworld, npix), dtype=wp.float32, device=device) if rtao else self._no_ao_f32
     self.moments = wp.zeros((nworld, npix), dtype=wp.vec4, device=device)
     self.hist_len = wp.zeros((nworld, npix), dtype=wp.uint8, device=device)
     self.spec_len = wp.zeros((nworld, npix), dtype=wp.uint8, device=device)
     self.residual = wp.zeros((nworld, npix), dtype=wp.vec3, device=device)
-    self._dummy_ao = wp.ones((1, 1), dtype=wp.float16, device=device)
     self._no_mask = wp.zeros(0, dtype=bool, device=device)
-
-  def ensure_ao(self, rtao: bool) -> None:
-    """Allocates AO buffers when `rtao=True` and releases them back to `(1, 1)` when `False`."""
-    shape = (self.nworld, self.npix)
-    if rtao:
-      if not self._rtao_allocated or self.prev_ao.shape != shape:
-        self.prev_ao = wp.ones(shape, dtype=wp.float16, device=self.device)
-        self.ao_a = wp.ones(shape, dtype=wp.float32, device=self.device)
-        self.ao_b = wp.ones(shape, dtype=wp.float32, device=self.device)
-        self._rtao_allocated = True
-    else:
-      self.prev_ao = self._no_ao_f16
-      self.ao_a = self._no_ao_f32
-      self.ao_b = self._no_ao_f32
-      self._rtao_allocated = False
 
   def reset(self, worlds: wp.array[bool, [NWorld]] | wp.array[bool, [int]] | None) -> None:
     """Zeroes SVGF moments, history length and temporal buffers only for masked worlds
     (None: all)."""
     mask = self._no_mask if worlds is None else worlds
-    rtao_on = 1 if self._rtao_allocated else 0
     wp.launch(
       _svgf_reset,
       dim=(self.nworld, self.npix),
-      inputs=[mask, rtao_on],
+      inputs=[mask],
       outputs=[
         self.prev_diff,
         self.prev_spec,
-        self.prev_ao,
         self.prev_m_diff,
         self.prev_m_spec,
         self.prev_hist_len,
@@ -1557,8 +1282,6 @@ class SvgfDenoiser[NWorld: IntVar]:
     *,
     passes: int,
     alpha: float,
-    rtao_raw: wp.array[wp.float16, [NWorld, int]] | wp.array[wp.float16, [int, int]] | None = None,
-    rtao_strength: float = 0.0,
     display: tuple[EnvironmentArrays, wp.array[float, [int]], wp.array[float, [int, int]], int] | None = None,
   ) -> None:
     """Runs SVGF reprojection, variance bootstrap, and `passes` a-trous iterations with fused
@@ -1566,11 +1289,6 @@ class SvgfDenoiser[NWorld: IntVar]:
     `passes >= 2`, skipping `out.hdr` write+read and `deferred_display`)."""
     if passes < 1:
       raise ValueError(f"SVGF passes must be >= 1, got {passes}")
-    if rtao_raw is not None:
-      self.ensure_ao(True)
-    ao_raw = self._dummy_ao if rtao_raw is None else rtao_raw
-    ao_on = 1 if rtao_raw is not None else 0
-    ao_str = float(rtao_strength) if rtao_raw is not None else 0.0
     nunit = (cams.worlds.shape[0] if cams.worlds is not None else 0) or self.nworld
     ncam = len(self.cameras)
     uniform = ncam >= 2 and all(sz == self.cameras[0][1] for _, sz in self.cameras)
@@ -1588,11 +1306,8 @@ class SvgfDenoiser[NWorld: IntVar]:
           out,
           tmp,
           cams,
-          ao_raw,
-          ao_on,
           self.prev_diff,
           self.prev_spec,
-          self.prev_ao,
           self.prev_m_diff,
           self.prev_m_spec,
           self.prev_hist_len,
@@ -1606,7 +1321,6 @@ class SvgfDenoiser[NWorld: IntVar]:
         outputs=[
           self.diff_a,
           self.spec_a,
-          self.ao_a,
           self.moments,
           self.hist_len,
           self.spec_len,
@@ -1616,7 +1330,6 @@ class SvgfDenoiser[NWorld: IntVar]:
       )
       src_d, dst_d = self.diff_a, self.diff_b
       src_s, dst_s = self.spec_a, self.spec_b
-      src_ao, dst_ao = self.ao_a, self.ao_b
       for p in range(passes):
         step = 1 << p
         if p == 0:
@@ -1629,7 +1342,6 @@ class SvgfDenoiser[NWorld: IntVar]:
               cams,
               src_d,
               src_s,
-              src_ao,
               self.moments,
               self.hist_len,
               self.spec_len,
@@ -1639,16 +1351,12 @@ class SvgfDenoiser[NWorld: IntVar]:
               width,
               height,
               int(p == passes - 1),
-              ao_on,
-              ao_str,
             ],
             outputs=[
               dst_d,
               dst_s,
-              dst_ao,
               self.prev_diff,
               self.prev_spec,
-              self.prev_ao,
               self.prev_m_diff,
               self.prev_m_spec,
               self.prev_hist_len,
@@ -1671,15 +1379,12 @@ class SvgfDenoiser[NWorld: IntVar]:
               graded_d,
               src_d,
               src_s,
-              src_ao,
               self.residual,
               cam,
               cam_adr,
               width,
               height,
               step,
-              ao_on,
-              ao_str,
             ],
             device=self.device,
           )
@@ -1693,7 +1398,6 @@ class SvgfDenoiser[NWorld: IntVar]:
               cams,
               src_d,
               src_s,
-              src_ao,
               self.residual,
               cam,
               cam_adr,
@@ -1701,16 +1405,12 @@ class SvgfDenoiser[NWorld: IntVar]:
               height,
               step,
               int(p == passes - 1),
-              ao_on,
-              ao_str,
             ],
             outputs=[
               dst_d,
               dst_s,
-              dst_ao,
             ],
             device=self.device,
           )
         src_d, dst_d = dst_d, src_d
         src_s, dst_s = dst_s, src_s
-        src_ao, dst_ao = dst_ao, src_ao

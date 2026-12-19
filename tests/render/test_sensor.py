@@ -365,94 +365,11 @@ def _ortho(n: int) -> np.ndarray:
   return np.stack([origin, direction], axis=2).astype(np.float32)
 
 
-@pytest.mark.parametrize("slope", [1 / 8, 1 / 3, 5.0])
-def test_post_aa_ramps_a_stair_stepped_silhouette_toward_its_coverage(scene: MakeScene, slope: float):
-  """`aa.post` on 1-spp images of a straight silhouette: the pixels' error to their exact coverage
-  (16 x 16 supersampled), summed over two sub-pixel phases of the edge, at least halves (stair
-  steps become ramps; phases off the pixel centres: a centre on the edge is a tie)."""
-  n, ss = 64, 16
-  y, x = np.mgrid[0 : n * ss, 0 : n * ss]
-  kw = {"cam_res": (n, n), "outputs": _RGB_DEPTH, "rays": [_ortho(n)], **_UNLIT}
-  inner = (slice(8, n - 8), slice(8, n - 8))
-  before = after = 0.0
-  for phase in (0.13, 0.61):
-    xml = _plate(slope, phase / n)
-    aliased = _color(scene(xml, **kw).render())[1]
-    smooth = _color(scene(xml, **{**kw, "aa": rw.settings.AntiAliasing(mode="fxaa")}).render())[1]
-    inside = (y + 0.5) / ss > slope * ((x + 0.5) / ss - n / 2) + n / 2 + phase
-    lo, hi = aliased.min(), aliased.max()
-    exact = lo + (hi - lo) * inside.reshape(n, ss, n, ss).mean((1, 3))
-    before += np.abs(aliased - exact)[inner].sum()
-    after += np.abs(smooth - exact)[inner].sum()
-  assert after < 0.5 * before, (before, after)
-
-
-CHECKER = """
-<mujoco>
-  <asset>
-    <texture name="grid" type="2d" builtin="checker" rgb1="0.1 0.1 0.1" rgb2="0.9 0.9 0.9" width="64" height="64"/>
-    <material name="grid" texture="grid" texrepeat="5 5"/>
-  </asset>
-  <worldbody>
-    <geom type="plane" pos="0 0 0" euler="0 0 17" size="2 2 0.1" material="grid"/>
-    <geom type="box" pos="0.1 0 0.3" euler="0 0 30" size="0.12 0.12 0.001" rgba="0.5 0.5 0.5 1"/>
-    <camera name="top" pos="0 0 1" fovy="60"/>
-  </worldbody>
-</mujoco>
-"""
-
-
-def test_post_aa_leaves_texture_edges_as_rendered(scene: MakeScene):
-  """A tilted checker floor (stair-stepped texture edges of full contrast) under a plate: `aa.post`
-  changes pixels only next to the plate's silhouette (its depth jump), every texture edge's
-  pixel is as rendered."""
-  kw = {"cam_res": (64, 64), "outputs": _RGB_DEPTH, **_UNLIT}
-  s = scene(CHECKER, **kw)
-  s.render()
-  plain = _color(s)
-  depth = s.depth()[0]
-  s.r.update_settings(**{"aa.mode": "fxaa"})
-  smooth = _color(s.render())
-  jump = np.zeros(depth.shape, bool)
-  for axis in (0, 1):
-    step = np.abs(np.diff(depth, axis=axis)) > 0.1
-    lo = [slice(None)] * 2
-    hi = [slice(None)] * 2
-    lo[axis], hi[axis] = slice(None, -1), slice(1, None)
-    jump[tuple(lo)] |= step
-    jump[tuple(hi)] |= step
-  changed = np.abs(smooth - plain).max(0) > 0
-  assert changed.any() and not (changed & ~jump).any(), np.argwhere(changed & ~jump)[:8]
-
-
-def test_post_aa_is_a_runtime_switch_without_a_pass_when_off(scene: MakeScene):
-  """`aa.post` on smooths a tilted box's silhouette (some pixels change, none far from the 1-spp
-  image's range); off again the pass is gone and the image is the plain one; no recompile."""
-  xml = MOVING_BAR.replace('size="0.08 0.6 0.001"', 'size="0.08 0.6 0.001" euler="0 0 17"')
-  s = scene(xml, cam_res=(64, 48), outputs=_RGB_DEPTH, **_UNLIT)
-  plain = _color(s.render())
-  assert s.r._sensor is None
-  s.r.update_settings(**{"aa.mode": "fxaa"})
-  key = s.r.features
-  smooth = _color(s.render())
-  changed = np.abs(smooth - plain).max(0) > 0.01
-  assert 0 < changed.mean() < 0.2 and smooth.min() >= plain.min() - 1e-3 and smooth.max() <= plain.max() + 1e-3
-  with module_loads() as loads:
-    s.r.update_settings(**{"aa.mode": "none"})
-    assert s.r._sensor is None
-    np.testing.assert_array_equal(_color(s.render()), plain)
-    s.r.update_settings(**{"aa.mode": "fxaa"})
-    np.testing.assert_array_equal(_color(s.render()), smooth)
-  assert s.r.features == key and not loads, loads
-
-
 @pytest.mark.parametrize(
   ("change", "message"),
   [
     ({"sensor.motion_blur": 0.5}, "outputs.motion"),
     ({"sensor.depth": "stereo"}, "outputs.depth"),
-    ({"aa.mode": "fxaa", "outputs": rw.Outputs.of("depth")}, "outputs.rgb"),
-    ({"aa.mode": "fxaa"}, "outputs.depth"),
     ({"sensor.response": (1.0, 1.0, 1.5, 1.0)}, "center"),
     ({"sensor.response": (1.0, float("nan"), 0.5, 1.0)}, "finite"),
     ({"sensor.response": (1.0, float("inf"), 0.5, 1.0)}, "finite"),
@@ -477,7 +394,7 @@ def test_invalid_sensor_settings_raise(change, message):
 def test_an_effect_before_its_output_in_a_replace_chain():
   """`replace` validates each group, not across groups: an effect may come before the output it
   needs in a chain of replaces (`check` then passes)."""
-  s = rw.RenderSettings().replace({"aa.mode": "fxaa", "sensor.motion_blur": 0.5, "sensor.depth": "stereo"})
+  s = rw.RenderSettings().replace({"sensor.motion_blur": 0.5, "sensor.depth": "stereo"})
   s.replace(outputs=rw.Outputs.of("rgb", "depth", "motion")).check()
 
 
@@ -487,7 +404,7 @@ def test_the_renderer_checks_across_groups(scene: MakeScene):
   s = scene(XML, cam_res=(16, 12), outputs=rw.Outputs.of(rgb=_PLANAR), **_UNLIT)
   before = s.r.settings
   with pytest.raises(ValueError, match=r"outputs\.depth"):
-    s.r.update_settings(**{"aa.mode": "fxaa"})
+    s.r.update_settings(**{"sensor.depth": "stereo"})
   assert s.r.settings == before
   with pytest.raises(ValueError, match=r"outputs\.motion"):
     rw.Renderer(s.r.scene, nworld=1, resolution=(16, 12), settings=before.replace({"sensor.motion_blur": 0.5}))

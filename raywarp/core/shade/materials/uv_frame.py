@@ -341,7 +341,6 @@ def map_roles(f: Features, classes: int = -1) -> int:
     ((base or other) and f.textures, (TexRole.SPECULAR_COLOR,)),
     (layer and f.layered_maps, (TexRole.ANISOTROPY, TexRole.FUZZ, TexRole.SPECULAR_COLOR)),
     (layer and f.coat_normal_map, (TexRole.COAT_NORMAL,)),
-    (layer and f.detail_normal, (TexRole.DETAIL_NORMAL,)),
   )
   return sum({1 << int(r) for on, rs in roles if on for r in rs})
 

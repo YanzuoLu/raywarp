@@ -461,7 +461,6 @@ class SessionDaemon:
       "material.specular_weight": np.ascontiguousarray(mats.specular_weight, np.float32)[None],
       "material.specular_ior": np.ascontiguousarray(mats.specular_ior, np.float32)[None],
       "material.emission_luminance": np.ascontiguousarray(mats.emission_luminance, np.float32)[None],
-      "material.mirror": np.ascontiguousarray(derived.mirror, np.float32)[None],
       "material.alpha_cutoff": np.ascontiguousarray(mats.ext_alpha_cutoff, np.float32)[None],
       "material.coat_weight": np.ascontiguousarray(mats.coat_weight, np.float32)[None],
       "material.coat_roughness": np.ascontiguousarray(mats.coat_roughness, np.float32)[None],

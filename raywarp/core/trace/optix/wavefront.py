@@ -26,7 +26,6 @@ import numpy as np
 import warp as wp
 
 from raywarp.core.kernels import layer, wf_common, wf_finalize, wf_gi, wf_primary, wf_secondary
-from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_DIRECT, OUT_FIRST, OUT_INDIRECT, OUT_SEG, OUT_SHADOW
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays
 from raywarp.core.kernels.wf_common import (
@@ -238,7 +237,6 @@ if TYPE_CHECKING:
   from collections.abc import Callable
 
   from raywarp.core.pipeline.frame import Frame
-  from raywarp.core.shade.ao.rtao import RtaoLaunch
   from raywarp.core.shade.lights import flood
   from raywarp.core.shade.shadows.area import AreaLaunch
   from raywarp.core.trace.context import FrameContext
@@ -893,14 +891,13 @@ class WavefrontRenderer:
     *,
     inputs: list[object],
     outputs: list[object],
-    counted: bool = False,
   ) -> None:
-    """Launches a 1D Wavefront kernel whose last input is `start_offset`: single launch on CUDA
-    (and when `counted` is True), banded across all CPU cores via `device.launch_bands` on CPU."""
+    """Launches a 1D Wavefront kernel whose last input is `start_offset`: single launch on CUDA,
+    banded across all CPU cores via `device.launch_bands` on CPU."""
     if n <= 0:
       return
     dev = self.device
-    if not self._is_cpu or counted or n < _WF_CPU_BAND:
+    if not self._is_cpu or n < _WF_CPU_BAND:
       wp.launch(kernel, dim=n, inputs=[*inputs, 0], outputs=outputs, device=dev)
       return
 
@@ -926,7 +923,6 @@ class WavefrontRenderer:
     inputs_before_stride: list[object],
     inputs_after_stride: list[object] = (),  # type: ignore[assignment]
     outputs: list[object],
-    counted: bool = False,
   ) -> None:
     """Launches a compacted grid-stride Stage 3 kernel (`stride`, ..., `start_offset`):
     - On CUDA: single fixed-shape `wp.launch` with zero host syncs (CUDA-graph-safe).
@@ -950,7 +946,7 @@ class WavefrontRenderer:
     if active <= 0:
       return
     launch_dim = min(active, _BATCH_LAUNCH_CAP)
-    if counted or launch_dim < _WF_CPU_BAND:
+    if launch_dim < _WF_CPU_BAND:
       wp.launch(
         kernel,
         dim=launch_dim,
@@ -1027,16 +1023,12 @@ class WavefrontRenderer:
       self._k_geometry_only = wf_primary.make_shade_geometry_only()
     return self._k_geometry_only
 
-  def _primary_fast_kernel(self, *, counted: bool = False) -> wp.Kernel:
-    if counted:
-      return wf_primary.make_shade_primary_fast(counted=True)
+  def _primary_fast_kernel(self) -> wp.Kernel:
     if self._k_primary_fast is None:
       self._k_primary_fast = wf_primary.make_shade_primary_fast()
     return self._k_primary_fast
 
-  def _primary_kernel(self, *, counted: bool = False) -> wp.Kernel:
-    if counted:
-      return wf_primary.make_shade_primary(counted=True)
+  def _primary_kernel(self) -> wp.Kernel:
     if self._k_primary is None:
       self._k_primary = wf_primary.make_shade_primary()
     return self._k_primary
@@ -1051,23 +1043,17 @@ class WavefrontRenderer:
       self._k_resolve = wf_secondary.make_resolve_budget()
     return self._k_resolve
 
-  def _reflect_fast_kernel(self, *, counted: bool = False) -> wp.Kernel:
-    if counted:
-      return wf_secondary.make_shade_reflection_fast(counted=True)
+  def _reflect_fast_kernel(self) -> wp.Kernel:
     if self._k_reflect_fast is None:
       self._k_reflect_fast = wf_secondary.make_shade_reflection_fast()
     return self._k_reflect_fast
 
-  def _reflect_kernel(self, *, counted: bool = False) -> wp.Kernel:
-    if counted:
-      return wf_secondary.make_shade_reflection(counted=True)
+  def _reflect_kernel(self) -> wp.Kernel:
     if self._k_reflect is None:
       self._k_reflect = wf_secondary.make_shade_reflection()
     return self._k_reflect
 
-  def _layer_kernel(self, *, counted: bool = False) -> wp.Kernel:
-    if counted:
-      return wf_secondary.make_shade_layer(counted=True)
+  def _layer_kernel(self) -> wp.Kernel:
     if self._k_layer is None:
       self._k_layer = wf_secondary.make_shade_layer()
     return self._k_layer
@@ -1129,55 +1115,6 @@ class WavefrontRenderer:
         outputs=[linked_st, sq],
         device=dev,
       )
-
-  def capture_local_probe(
-    self,
-    ctx: FrameContext,
-    frame: Frame,
-    probe_pos: wp.vec3,
-    world: int,
-    image: wp.array2d[wp.vec4],
-  ) -> None:
-    """Captures one equirectangular local box-projected reflection probe via `self.tracer` +
-    `wf_gi` (zero monolithic `capture_local_probe_kernel` CUDA compiles)."""
-    h, w = int(image.shape[0]), int(image.shape[1])
-    total = w * h
-    if total <= 0:
-      return
-    geo, mats, lit, cams, env, _out = self._get_structs(ctx, frame)
-    eff = ctx.effective
-    caps = self._cached_caps(ctx)
-    sh_mult = max(1, max(caps.n_casters, 1) * caps.max_rays_per_caster)
-    gs = self._gi_scratch()
-    gs.ensure(total, total * sh_mult, need_probe=True)
-    chunk = _new_chunk(self.device)
-    chunk.spp = 1
-    chunk.trace_flags = _wavefront_trace_flags(ctx, self.scene, centred=False, bake=True)
-    dev = self.device
-    nlayer = (3 * ctx.params.max_layers) if eff.transparency else 1
-    spread = float(np.pi) / max(float(h), 1.0)
-
-    k_init = wf_gi.make_local_probe_init()
-    k_emit = wf_gi.make_local_probe_emit()
-    k_shade = wf_gi.make_local_probe_shade_step()
-    k_write = wf_gi.make_local_probe_write()
-
-    wp.launch(k_init, dim=total, inputs=[probe_pos, w, h], outputs=[gs.probe, gs.sq], device=dev)
-    for _step in range(nlayer):
-      wp.launch(k_emit, dim=total, inputs=[gs.probe, world, total], outputs=[gs.cb_fwd], device=dev)
-      wp.launch(_set_count_kernel, dim=1, inputs=[gs.cb_fwd.count, total], device=dev)
-      self.tracer.trace_closest_batch(ctx, frame, geo, cams, chunk, gs.cb_fwd, max_count=total)
-      wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[gs.sq.count], device=dev)
-      wp.launch(
-        k_shade,
-        dim=total,
-        inputs=[geo, mats, lit, env, gs.cb_fwd, world, spread, total],
-        outputs=[gs.probe, gs.sq],
-        device=dev,
-      )
-      if eff.shadows and caps.n_casters > 0:
-        self.tracer.trace_shadow_batch(ctx, frame, geo, cams, chunk, gs.sq, max_count=total * sh_mult)
-    wp.launch(k_write, dim=total, inputs=[gs.probe, gs.sq, w, h], outputs=[image], device=dev)
 
   def grid_tracer(
     self,
@@ -1274,29 +1211,6 @@ class WavefrontRenderer:
       )
       self.tracer.trace_shadow_batch(ctx, frame, geo, cams, chunk, sq, max_count=sh_cap)
       wp.launch(k_red, dim=cnt, inputs=[pq, iq, sq], outputs=[launch], device=dev)
-
-  def rtao(self, ctx: FrameContext, frame: Frame, launch: RtaoLaunch) -> None:
-    """Executes the 1-spp RTAO visibility pass (`lighting.rtao`) in chunks via `self.tracer`
-    with zero new OptiX compiles (reuses `THIN_SHADOW_BATCH` direct mode)."""
-    total_units = ctx.nworld * launch.npix
-    if total_units <= 0:
-      return
-    geo, _mats, _lit, cams, _env, out = self._get_structs(ctx, frame)
-    dev = self.device
-    chunk = _new_chunk(dev)
-    chunk.spp = 1
-    chunk.trace_flags = _wavefront_trace_flags(ctx, self.scene, centred=False)
-    batch = min(total_units, 1 << 18)
-    gs = self._gi_scratch()
-    gs.ensure(batch, batch)
-    sq = gs.sq
-    k_emit = wf_secondary.make_rtao_emit()
-    k_red = wf_secondary.make_rtao_reduce()
-    for first in range(0, total_units, batch):
-      cnt = min(batch, total_units - first)
-      wp.launch(k_emit, dim=cnt, inputs=[out, launch, first, cnt], outputs=[sq], device=dev)
-      self.tracer.trace_shadow_batch(ctx, frame, geo, cams, chunk, sq, max_count=cnt, direct=True)
-      wp.launch(k_red, dim=cnt, inputs=[out, sq, first, cnt], outputs=[launch], device=dev)
 
   def render(  # noqa: C901, PLR0915 (chunked multi-stage Wavefront orchestrator)
     self, ctx: FrameContext, frame: Frame, seed: wp.array[wp.int32, [1]]
@@ -1567,7 +1481,6 @@ class WavefrontRenderer:
     n_layer_iters = (2 * ctx.params.max_layers if eff.refraction else ctx.params.max_layers) if need_layers else 0
     need_compacted_queues = (need_shadows and not direct_shadow) or need_reflect or need_layers or need_budget
     use_budget_primary = int(need_shadows and eff.budget > 0 and n_casters > eff.budget)
-    stage6_ext_flags = kernel_structs.FLAG_LOCAL_PROBES
     use_fast_primary = (
       eff.any_rgb
       and not eff.unlit
@@ -1576,18 +1489,15 @@ class WavefrontRenderer:
       and not need_shadow_aov
       and ctx.light_grid is None
       and ctx.light_bvh is None
-      and ctx.local_probes is None
       and not need_linking
       and not eff.light_linking
       and not eff.textured_lights
-      and (ctx.params.lighting_flags & stage6_ext_flags) == 0
       and not (eff.light_cap > 0 and ctx.scene.nlight > eff.light_cap)
       and ctx.scene.deformables.count == 0
       and not eff.ies
       and not eff.area_lights
       and not eff.diffuse_roughness
       and not eff.diffuse_roughness_map
-      and not eff.specular_curve
       and not eff.specular_weight
       and not eff.light_panels
       and not eff.visible_lights
@@ -1601,7 +1511,6 @@ class WavefrontRenderer:
       and not eff.fuzz
       and not eff.coat_normal
       and not eff.coat_normal_map
-      and not eff.detail_normal
       and not eff.layered_maps
       and not eff.world_optics
       and ctx.tables.surface_ext is None
@@ -1646,15 +1555,14 @@ class WavefrontRenderer:
       sss_mask_arr = _dummy_u8_2d(dev_str)
       mat_sss_arr = _dummy_f32_1d(dev_str)
     sc = self.scratch
-    counted = eff.counters
     if geometry_only:
       k_primary = self._geometry_only_kernel()
       fast_mats = self._fast_materials()
     elif use_fast_primary:
-      k_primary = self._primary_fast_kernel(counted=counted)
+      k_primary = self._primary_fast_kernel()
       fast_mats = self._fast_materials()
     else:
-      k_primary = self._primary_kernel(counted=counted)
+      k_primary = self._primary_kernel()
       fast_mats = None
     use_fast_reflect = (
       use_fast_primary
@@ -1668,9 +1576,9 @@ class WavefrontRenderer:
       else (self._finalize_fast_kernel() if not eff.fog else self._finalize_kernel())
     )
     k_resolve = self._resolve_kernel() if need_budget else None
-    k_layer = self._layer_kernel(counted=counted) if need_layers else None
+    k_layer = self._layer_kernel() if need_layers else None
     k_reflect = (
-      (self._reflect_fast_kernel(counted=counted) if use_fast_reflect else self._reflect_kernel(counted=counted))
+      (self._reflect_fast_kernel() if use_fast_reflect else self._reflect_kernel())
       if need_reflect
       else None
     )
@@ -1759,7 +1667,6 @@ class WavefrontRenderer:
             n_pix,
             inputs=[geo, mats, lit, cams, env, seed, chunk, sc.center_vis, mat_sss_arr],
             outputs=[out, sc.shadow_batch, sss_mask_arr],
-            counted=counted,
           )
 
         # Stage 2: Primary shading & queue compaction (or ultra-lean geometry-only LiDAR pass).
@@ -1770,7 +1677,6 @@ class WavefrontRenderer:
             n_samples,
             inputs=[geo, fast_mats, cams, chunk, sc.primary_vis],
             outputs=[out],
-            counted=False,
           )
         elif use_fast_primary:
           self._launch_1d(
@@ -1778,7 +1684,6 @@ class WavefrontRenderer:
             n_samples,
             inputs=[geo, mats, lit, cams, env, seed, chunk, sc.primary_vis, mat_sss_arr],
             outputs=[out, sc.shadow_batch, sc.reflect_queue, sc.reflect_cb, sss_mask_arr],
-            counted=counted,
           )
         else:
           self._launch_1d(
@@ -1795,7 +1700,6 @@ class WavefrontRenderer:
               sc.budget_queue,
               sss_mask_arr,
             ],
-            counted=counted,
           )
 
         # Stage 3A: Primary shadow batch (gated on `need_shadows`) + shadow budget resolve.
@@ -1841,7 +1745,6 @@ class WavefrontRenderer:
             min(sc.bq_cap, n_samples),
             inputs_before_stride=[sc.budget_queue],
             outputs=[sc.shadow_batch],
-            counted=counted,
           )
 
         # Stage 3C: Iterative translucent layers (ping-pong A/B; skipped on opaque scenes).
@@ -1868,7 +1771,6 @@ class WavefrontRenderer:
             inputs_before_stride=[geo, mats, lit, cams, env, chunk, lq_in, cb_in],
             inputs_after_stride=[chunk.shadow_light_idx, int(_step == n_layer_iters - 1)],
             outputs=[out, sc.shadow_batch, sc.reflect_queue, sc.reflect_cb, lq_out, cb_out, sc.budget_queue],
-            counted=counted,
           )
           if need_shadows:
             layer_sh_dim = min(sc.shadow_batch.capacity, n_samples * shadow_mult)
@@ -1909,7 +1811,6 @@ class WavefrontRenderer:
               min(sc.bq_cap, n_samples),
               inputs_before_stride=[sc.budget_queue],
               outputs=[sc.shadow_batch],
-              counted=counted,
             )
           lq_in, cb_in, lq_out, cb_out = lq_out, cb_out, lq_in, cb_in
 
@@ -1926,7 +1827,6 @@ class WavefrontRenderer:
             refl_dim,
             inputs_before_stride=[geo, mats, lit, env, chunk, sc.reflect_queue, sc.reflect_cb],
             outputs=[sc.shadow_batch],
-            counted=counted,
           )
           if need_refl_shadows:
             refl_sh_dim = min(sc.shadow_batch.capacity, refl_dim * caps.n_dir_casters * max_rays_per_caster)
@@ -1967,7 +1867,6 @@ class WavefrontRenderer:
             n_pix,
             inputs=[cams, env, chunk, sc.primary_vis, sc.shadow_batch],
             outputs=[out],
-            counted=False,
           )
 
         # Optional dedicated motion output pass when `outputs.motion` is requested.
@@ -1975,9 +1874,8 @@ class WavefrontRenderer:
           self._launch_1d(
             k_motion,
             n_pix,
-            inputs=[geo, mats, cams, chunk, sc.primary_vis, sc.center_vis, sc.shadow_batch],
+            inputs=[geo, cams, chunk, sc.primary_vis, sc.center_vis, sc.shadow_batch],
             outputs=[out, ctx.history.struct],
-            counted=False,
           )
 
       if use_soft_filter:
@@ -2018,7 +1916,7 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
   need_relight: bool,
 ) -> list[wp.Kernel]:
   """Returns all Wavefront Warp kernels active for `ctx`'s first frame (matching
-  `WavefrontRenderer.render`, `area_shadows`, `rtao`, `capture_local_probe`, and
+  `WavefrontRenderer.render`, `area_shadows`, and
   `WavefrontGiRays` predicates) so `warmup.start` compiles them in parallel."""
   eff = ctx.effective
   out: list[wp.Kernel] = [
@@ -2165,12 +2063,6 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
   need_reflect = has_reflective
   need_layers = eff.any_rgb and eff.transparency and ctx.params.max_layers > 1
   use_budget_primary = need_shadows and eff.budget > 0 and n_casters > eff.budget
-  stage6_ext_flags = kernel_structs.FLAG_LOCAL_PROBES
-  local_probes_on = (
-    eff.any_rgb
-    and not eff.unlit
-    and (ctx.local_probes is not None or ctx.settings.reflections.local_probes is not False)
-  )
   use_fast_primary = (
     eff.any_rgb
     and not eff.unlit
@@ -2180,18 +2072,15 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
     and ctx.light_grid is None
     and not culling
     and ctx.light_bvh is None
-    and not local_probes_on
     and not need_linking
     and not eff.light_linking
     and not eff.textured_lights
-    and (ctx.params.lighting_flags & stage6_ext_flags) == 0
     and not (eff.light_cap > 0 and ctx.scene.nlight > eff.light_cap)
     and ctx.scene.deformables.count == 0
     and not eff.ies
     and not eff.area_lights
     and not eff.diffuse_roughness
     and not eff.diffuse_roughness_map
-    and not eff.specular_curve
     and not eff.specular_weight
     and not eff.light_panels
     and not eff.visible_lights
@@ -2205,7 +2094,6 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
     and not eff.fuzz
     and not eff.coat_normal
     and not eff.coat_normal_map
-    and not eff.detail_normal
     and not eff.layered_maps
     and not eff.world_optics
     and ctx.tables.surface_ext is None
@@ -2263,17 +2151,6 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
         wf_secondary.make_area_primary_emit(),
         wf_secondary.make_area_shade_emit(),
         wf_secondary.make_area_reduce(),
-      )
-    )
-  if eff.any_rgb and ctx.settings.rtao_enabled():
-    out.extend((wf_secondary.make_rtao_emit(), wf_secondary.make_rtao_reduce()))
-  if local_probes_on:
-    out.extend(
-      (
-        wf_gi.make_local_probe_init(),
-        wf_gi.make_local_probe_emit(),
-        wf_gi.make_local_probe_shade_step(),
-        wf_gi.make_local_probe_write(),
       )
     )
   if culling:

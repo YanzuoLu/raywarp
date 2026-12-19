@@ -122,10 +122,6 @@ class Lights:
       camera gets an approximate occlusion). Run time (R), but turning it on without a requested
       depth adds that output: on the software path a render kernel of the new output word compiles
       once, on OptiX a module of it is created.
-    rtao: 1-spp ray-traced ambient occlusion pass (`shade/ao/rtao.py`) modulating indirect diffuse
-      and specular occlusion (R).
-    rtao_radius: maximum ray length [m] for short RTAO occlusion rays (R).
-    rtao_strength: occlusion modulation strength in [0, 2] for RTAO (R).
     multi_bounce_ao: multi-bounce diffuse ambient occlusion approximation recovering colored
       indirect bounce energy in occluded crevices (R).
     directional_specular_ao: bent-cone directional specular ambient occlusion on environment and
@@ -145,9 +141,6 @@ class Lights:
   max_exact: int | None = setting(4, ge=1, le=16)
   visible_lights: bool = runtime_field(True)
   contact_ao: float = runtime_field(0.0, ge=0, le=1)
-  rtao: bool = runtime_field(False)
-  rtao_radius: float = runtime_field(0.5, gt=0.0, lt=math.inf)
-  rtao_strength: float = runtime_field(1.0, ge=0.0, le=2.0)
   multi_bounce_ao: bool = runtime_field(True)
   directional_specular_ao: bool = runtime_field(True)
   light_bvh: Tri = "auto"

@@ -14,7 +14,7 @@ Covers:
      thread-per-sample `aa.spp > 1`, `DISTORTION`/fisheye cameras, and extra AOVs (`normal`,
      `albedo`, `position`, `uv`, `roughness`, `metallic`, `emission`, `semantic`, `material`).
    - `"none"`: seamless Wavefront fallback for `vndf`, local probes, split AOVs (`direct`/
-     `indirect`/`shadow`), textured `anisotropy > 1`, `nlight > 16`, fog, SSS, SVGF, RTAO, etc.
+     `indirect`/`shadow`), textured `anisotropy > 1`, `nlight > 16`, fog, SSS, SVGF, etc.
 4. Offline `sm_86` PTX compilation of lean `thin_fast_programs.build_thin_fast()`: `0 B .local`,
    `0 vprintf`, `0` non-OptiX calls, 3 raw `_optix_trace_typed` sites per raygen (NO reflection or
    multi-SPP bloat), and `__constant__` (`ld.const`) broadcast loads.
@@ -540,26 +540,17 @@ def test_inline_fast_tier_routing_matrix():
     ctx, _bits = _ctx_for(_build_scene(), fast, cameras=[cam_spec])
     assert _rich_cam_model_id(ctx) == expected_id
 
-  # Wavefront fallback (`"none"`): split-lighting AOVs, FXAA+spp>1, spp>1+glass, VNDF, local probes,
+  # Wavefront fallback (`"none"`): split-lighting AOVs, spp>1+glass, VNDF,
   # nlight > 16 without light_grid, fog, SSS, gi.basis
   for aov in ("direct", "indirect", "shadow"):
     ctx, bits = _ctx_for(_build_scene(), fast.replace(outputs=rw.Outputs.of("rgb", aov)))
     assert inline_fast_tier(ctx, out_bits=bits) == "none", f"Split AOV {aov!r} should fall back to Wavefront"
-
-  ctx, bits = _ctx_for(
-    _build_scene(), fast.replace({"aa.spp": 2, "aa.mode": "fxaa", "outputs": rw.Outputs.of("rgb", "depth")})
-  )
-  assert inline_fast_tier(ctx, out_bits=bits) == "none"
 
   ctx, bits = _ctx_for(_build_scene(glass=True), balanced.replace({"aa.spp": 2}))
   assert inline_fast_tier(ctx, out_bits=bits) == "none"
 
   ctx, bits = _ctx_for(_build_scene(reflective=True), balanced.replace({"reflections.mode": "vndf"}))
   assert inline_fast_tier(ctx, out_bits=bits, has_reflective=True) == "none"
-  ctx, bits = _ctx_for(_build_scene(reflective=True), balanced.replace({"reflections.local_probes": True}))
-  assert inline_fast_tier(ctx, out_bits=bits, has_reflective=True) == "rich"
-  ctx, bits = _ctx_for(_build_scene(reflective=True), balanced.replace({"reflections.local_probes": "auto"}))
-  assert inline_fast_tier(ctx, out_bits=bits, has_reflective=True) == "rich"
 
   ctx, bits = _ctx_for(_build_scene(nlight=17), fast.replace({"lighting.light_grid": False}))
   assert inline_fast_tier(ctx, out_bits=bits) == "none"
@@ -579,13 +570,18 @@ def test_inline_fast_tier_routing_matrix():
 def test_thin_fast_sm86_ptx_zero_local_zero_vprintf():
   """Compiling lean core `thin_fast_programs.build_thin_fast()` offline to `sm_86` PTX produces
   `0 B .local`, `0 vprintf`, `0` non-OptiX calls, and strictly 3 raw `_optix_trace_typed` sites
-  per raygen (1 primary + 2 shadow `any`/`any_world`, NO reflection or multi-SPP bloat)."""
+  per core raygen (1 primary + 2 shadow `any`/`any_world`, NO reflection or multi-SPP bloat)."""
   if intrinsics.include_dir() is None:
     pytest.skip("OptiX SDK headers are not installed")
   mod = thin_fast_programs.build_thin_fast()
-  with tempfile.TemporaryDirectory(prefix="rw_test_thin_fast_sm86_") as td:
-    out = wp.compile_aot_module(mod, arch=86, use_ptx=True, module_dir=Path(td))
-    ptx = out[0].read_bytes().decode()
+  prev_pch = wp.config.use_precompiled_headers
+  wp.config.use_precompiled_headers = False
+  try:
+    with tempfile.TemporaryDirectory(prefix="rw_test_thin_fast_sm86_") as td:
+      out = wp.compile_aot_module(mod, arch=86, use_ptx=True, module_dir=Path(td))
+      ptx = out[0].read_bytes().decode()
+  finally:
+    wp.config.use_precompiled_headers = prev_pch
 
   local_lines = [line.strip() for line in ptx.splitlines() if ".local" in line]
   assert local_lines == [], f"Unexpected .local memory in thin_fast PTX: {local_lines[:5]}"
@@ -594,7 +590,7 @@ def test_thin_fast_sm86_ptx_zero_local_zero_vprintf():
   entries = pipeline.entry_names(
     ptx.encode(),
     [
-      *thin_fast_programs.FAST_RAYGENS,
+      *thin_fast_programs.FAST_CORE_RAYGENS,
       "__miss__render",
       "__closesthit__triangle",
       "__closesthit__custom",
@@ -607,7 +603,7 @@ def test_thin_fast_sm86_ptx_zero_local_zero_vprintf():
   by_name = {
     m.group(1): blk for blk in blocks if (m := re.match(r"\.visible\s+\.entry\s+([A-Za-z0-9_]+)", blk)) is not None
   }
-  for rg in thin_fast_programs.FAST_RAYGENS:
+  for rg in thin_fast_programs.FAST_CORE_RAYGENS:
     body = by_name[entries[rg]]
     # 1 primary closest + 2 shadow any (hardware any + shared any_world); bound-folds to 2 traces!
     assert len(re.findall(r"_optix_trace_typed", body)) == 3, f"{rg} expected 3 raw inline optixTrace sites"
@@ -1365,7 +1361,7 @@ def test_glass_tinted_shadows_bound_toggle_and_sky_sh_parity():
       fenv, 0, n, v, nov, 0.16, 0.4, fill, pr, bounce, 0.9, ao_macro, 0.01
     )
     ri_occ, _ri_un = thin_fast_rich_programs._rich_lobe_ambient_bounce(
-      renv, 0, pt, n, v, nov, 0.16, 0.4, fill, pr, bounce, 0.9, ao_macro, 0.01
+      renv, 0, n, v, nov, 0.16, 0.4, fill, pr, bounce, 0.9, ao_macro, 0.01
     )
     ref_out[i] = r_occ
     fast_out[i] = f_occ

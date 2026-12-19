@@ -396,26 +396,6 @@ def coupled_diffuse(
 
 
 @wp.func
-def f90_curve(
-  # In:
-  base_color: wp.vec3,
-  metallic: wp.float32,
-  reflectance: wp.float32,
-  perceptual_roughness: wp.float32,
-) -> wp.vec3:
-  """F90 of the Unreal / OmniUe4Base specular (ShadingFlag.SPECULAR_CURVE).
-
-  The dielectric layer is df::custom_curve_layer(weight: s, normal_reflectivity: 0.08,
-  grazing_reflectivity: 1 - roughness): F0 = 0.08 s, F90 = s (1 - roughness), with the specular
-  level s = 2 reflectance^2 (F0 = 0.16 reflectance^2). The metallic lobe is GGX tinted by the
-  base color without a Fresnel curve: F90 = F0 = base color.
-  """
-  # The level s at most 1 (a MuJoCo mirror's reflectance can exceed the curve's range).
-  dielectric = wp.min(2.0 * reflectance * reflectance, 1.0) * wp.max(1.0 - perceptual_roughness, 0.0)
-  return wp.vec3(dielectric * (1.0 - metallic)) + base_color * metallic
-
-
-@wp.func
 def dominant_direction(
   # In:
   view: wp.vec3,

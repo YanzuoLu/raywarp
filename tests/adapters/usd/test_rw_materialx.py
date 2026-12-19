@@ -240,38 +240,13 @@ def test_a_preview_stage_never_imports_materialx(tmp_path):
 
 
 def test_extension_inputs_survive_the_generator():
-  """raywarp's extensions authored on open_pbr_surface (not MaterialX inputs): the detail normal
-  map and the wrapped diffuse are carried past the MDL conversion, not reported."""
+  """raywarp's extensions authored on open_pbr_surface (not MaterialX inputs): the wrapped
+  diffuse is carried past the MDL conversion, not reported."""
   _sdk()
   scenes = DATA.parents[1] / "tests" / "data" / "scenes"
-  detail = rw.formats.usd.read(str(scenes / "layered_detail.usda"))
-  on = _material(detail, "/World/Looks/PlaneDetailOn")
-  assert on.extras is not None and "geometry_detail_normal" in dict(on.extras.textures)
-  ref = dict(on.extras.textures)["geometry_detail_normal"]
-  assert ref.uv_xform[0][0] == pytest.approx(8.0)
   fuzz = rw.formats.usd.read(str(scenes / "layered_fuzz.usda"))
   assert _material(fuzz, "/World/Looks/WrapR05").ext.wrap == pytest.approx(0.5)
-  for b in (detail, fuzz):
-    assert not [k for k in b.report.dropped if k.startswith("mtlx.")], b.report.dropped
-
-
-def test_unread_detail_normal_inputs_are_reported():
-  """The detail normal map's image address modes / texcoord and the normalmap's space are not
-  read (REPEAT, UV set 0, tangent space): authored, they are reported, not silently dropped."""
-  _sdk()
-  from pxr import Usd
-
-  stage = Usd.Stage.Open(str(DATA.parents[1] / "tests" / "data" / "scenes" / "layered_detail.usda"))
-  stage.SetEditTarget(stage.GetSessionLayer())
-  looks = "/World/Looks/PlaneDetailOn"
-  tex = UsdShade.Shader(stage.GetPrimAtPath(f"{looks}/Tex_geometry_detail_normal"))
-  tex.CreateInput("uaddressmode", Sdf.ValueTypeNames.String).Set("clamp")
-  UsdShade.Shader(stage.GetPrimAtPath(f"{looks}/Normal_geometry_detail_normal")).CreateInput(
-    "space", Sdf.ValueTypeNames.String
-  ).Set("object")
-  dropped = rw.formats.usd.read(stage).report.dropped
-  assert any(k.startswith("mtlx.detail_normal.") and k.endswith(".uaddressmode") for k in dropped), dict(dropped)
-  assert any(k.startswith("mtlx.detail_normal.") and k.endswith(".space") for k in dropped), dict(dropped)
+  assert not [k for k in fuzz.report.dropped if k.startswith("mtlx.")], fuzz.report.dropped
 
 
 def test_constants_convert_through_the_mdl_sdk(tmp_path):

@@ -10,7 +10,6 @@
                            (a batched live m.mat_shininess: per world, `shininess_inputs`)
   mat_roughness / metallic specular_roughness / base_metalness (-1, unset: `unset_*`, else
                            1 - shininess / 0, glTF)
-  mat_reflectance          ext.mirror (MuJoCo's mirror reflection)
   mat_emission e           emission_luminance = e in MuJoCo's display-relative unit
                            (`Capabilities.physical_emission` False); emission_color = rgb with the
                            base texture (the core scales the textured base color), or the
@@ -31,7 +30,7 @@
                            ignored; without an opacity layer the surface is opaque: both reported)
 
 `m.mat_rgba`, `mat_specular`, `mat_emission`, `mat_texid`, `mat_texrepeat` and `mat_texuniform`
-stay aliased (their live meaning is the derived one); metalness, roughness, mirror and the cutoff
+stay aliased (their live meaning is the derived one); metalness, roughness and the cutoff
 are derived from these materials (`build.py`).
 """
 
@@ -195,7 +194,7 @@ def _material(
   flags = int(MaterialFlags.DIELECTRIC_SPECULAR_LEVEL)
   if mjm.mat_texuniform[i]:
     flags |= int(MaterialFlags.UV_WORLD)
-  ext = RaywarpExt(mirror=float(mjm.mat_reflectance[i]), flags=flags)
+  ext = RaywarpExt(flags=flags)
   if cutoff is not None:
     ext = dataclasses.replace(ext, alpha_mode=AlphaMode.MASK, alpha_cutoff=cutoff)
   elif a < 1.0 or Slot.GEOMETRY_OPACITY in textures:

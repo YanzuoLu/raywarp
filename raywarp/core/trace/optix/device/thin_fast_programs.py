@@ -241,7 +241,6 @@ _FAST_NOTEX_FEATURES: Final = dataclasses.replace(
   live_material_uv=False,
   world_uv=False,
   vertex_colors=False,
-  reflection=False,
   glossy=0,
   reflection_shadows=0,
   translucent_shadows=False,
@@ -304,7 +303,6 @@ class FastCoatMaterials:
   material_base_metalness: wp.array2d[wp.float32]
   material_specular_roughness: wp.array2d[wp.float32]
   material_reflectance: wp.array2d[wp.float32]
-  material_mirror: wp.array2d[wp.float32]
   instance_shading: wp.array2d[wp.int32]
   textures: wp.array1d[wp.Texture2D]
   tex_size: wp.array1d[wp.vec2]
@@ -320,7 +318,7 @@ class FastCoatMaterials:
 
 
 # Concrete OptiX geometry carrying `FastCoatMaterials` once as `geo.cut` (zero duplicated tables,
-# slim: omits unread `enabled_instance_ids` and `counters`, -112 B).
+# slim: omits unread `enabled_instance_ids`, -56 B).
 FastOptixGeometry = optix_geometry_type(live_uv=True, carrier=FastCoatMaterials, slim=True)
 
 
@@ -879,8 +877,6 @@ def _build_thin_fast_module(*, alpha_tail: bool) -> wp.Module:  # noqa: C901, PL
           fsurf.coat_nov = wp.max(wp.dot(fshading, -direction), 1.0e-4)
         return fsurf, fshading
       surf, mat_id, emission = evaluate.instance_surface(geo, mats, worldid, gi)
-      if (surf.bits2 & wp.static(toggles.MAT_REFLECTION)) != 0 and mat_id >= 0:
-        surf.reflectance = evaluate.mirror_reflectance(mats, worldid, mat_id, surf.reflectance)
       coat_active = False
       if wp.static(coated):
         if (surf.bits & wp.static(toggles.CLASS_COAT)) != 0:

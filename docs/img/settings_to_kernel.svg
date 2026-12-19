@@ -120,7 +120,7 @@
 
   <rect class="box mask" x="760" y="148" width="208" height="60" rx="8"/>
   <text class="t" x="864" y="172">Wavefront Thin-Trace</text>
-  <text class="s" x="864" y="190">SVGF / RTAO / max_casters / flex</text>
+  <text class="s" x="864" y="190">SVGF / max_casters / flex</text>
 
   <rect class="box rt" x="760" y="244" width="208" height="72" rx="8"/>
   <text class="t" x="864" y="272">Next Frame on GPU</text>

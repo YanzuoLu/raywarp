@@ -42,13 +42,6 @@ def test_reflectance_is_exact_for_a_level(s, ior):
   assert d.reflectance[0] == np.asarray(min(s * (5.0 * abs(ior64 - 1.0) / (ior64 + 1.0)), 2.5), np.float32)
 
 
-@given(s=f32s)
-def test_reflectance_of_the_unreal_curve_is_exact(s):
-  """SPECULAR_CURVE with w = 2 s at ior 1.5: r = sqrt(s / 2), the Unreal curve, exactly."""
-  d, _ = _derive(Material(specular_weight=2.0 * s, ext=RaywarpExt(flags=F.SPECULAR_CURVE)))
-  assert d.reflectance[0] == np.asarray(min(math.sqrt(s / 2.0), 2.5), np.float32)
-
-
 @given(base=st.tuples(units, units, units), tint=st.tuples(units, units, units))
 def test_full_transmission_takes_the_transmission_color_exactly(base, tint):
   """t == 1: the derived base color is `transmission_color` exactly (not a lerp)."""

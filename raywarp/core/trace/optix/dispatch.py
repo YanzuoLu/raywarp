@@ -17,7 +17,6 @@ import warp as wp
 
 from raywarp.core.build.variants import tiers
 from raywarp.core.kernels import wf_secondary
-from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.output_layout import (
   OUT_DEPTH,
@@ -83,7 +82,6 @@ _RICH_EXTRA_AOV_BITS: Final = (OUT_FIRST | OUT_FLOW_STATUS) & ~_INLINE_SPLIT_AOV
 _REFLECTIVE_FIELDS: Final = frozenset(
   {
     "material.specular_roughness",
-    "material.mirror",
     "material.coat_weight",
     "material.coat_roughness",
     "instance.material",
@@ -106,7 +104,7 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
     cameras, extra AOVs (`normal`/`albedo`/`position`/`uv`/`roughness`/`metallic`/`emission`/
     `semantic`/`material`), or 1-SPP TAA/motion
   - `"none"`: seamless Wavefront fallback (volumetric fog, area/IES/linked/visible lights,
-    `nlight > 16`, VNDF/local-probe reflections, SVGF/RTAO/SSS, alpha-cutout, deformables, etc.).
+    `nlight > 16`, VNDF reflections, SVGF/SSS, alpha-cutout, deformables, etc.).
   """
   if not has_optix_tracer:
     return "none"
@@ -119,7 +117,7 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
     return "none"
   has_ray_rs = s.sensor.ray_rolling_shutter and s.sensor.rolling_shutter > 0.0
   has_dof_ray = s.post.dof_mode == "ray" and s.post.dof_aperture > 0.0
-  if eff.world_optics or eff.counters:
+  if eff.world_optics:
     return "none"
   if (out_bits & _INLINE_SPLIT_AOV_BITS) != 0:
     return "none"
@@ -137,9 +135,9 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
       return "rich"
     return "fast"
 
-  if s.aa.spp < 1 or (s.aa.spp > 1 and s.aa.fxaa_enabled()):
+  if s.aa.spp < 1:
     return "none"
-  if s.post.sss_strength > 0.0 or s.rtao_enabled():
+  if s.post.sss_strength > 0.0:
     return "none"
   has_svgf = s.svgf_enabled()
   if has_svgf and (has_dof_ray or not has_motion):
@@ -178,10 +176,8 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
     or eff.fuzz
     or eff.specular_anisotropy
     or eff.coat_normal_map
-    or eff.detail_normal
     or eff.layered_maps
     or eff.diffuse_roughness_map
-    or eff.specular_curve
     or eff.unlit_emission
     or (eff.area_lights and s.shadows.area_rays > 0)
     or eff.textured_lights
@@ -205,11 +201,7 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
     and soft_casters
     and (eff.shadow_samples > 1 or max_rays_per_caster > 1 or s.soft_shadow_filter())
   )
-  need_refl = not eff.unlit and (
-    (eff.glossy > 0 and has_reflective)
-    or ctx.local_probes is not None
-    or (ctx.params.lighting_flags & kernel_structs.FLAG_LOCAL_PROBES) != 0
-  )
+  need_refl = not eff.unlit and eff.glossy > 0 and has_reflective
   need_rich_lighting = (
     (
       not eff.unlit
@@ -455,9 +447,7 @@ def _wavefront_word(ctx: FrameContext, scene_flags: SceneFlags | None) -> int:
     word = tiers.word(WAVEFRONT_FEATURES, eff) | (geo & WAVEFRONT_FEATURES.bound)
   word |= toggles.high(toggles.SOFT_SHADOWS | toggles.ANISOTROPY)
   if ctx.tables.surface_ext is not None:
-    word |= toggles.high(
-      toggles.SURF_EXT | toggles.SURF_TRANSLUCENCY | toggles.SURF_PROCEDURAL | toggles.SURF_SPECULAR_COLOR
-    )
+    word |= toggles.high(toggles.SURF_EXT | toggles.SURF_TRANSLUCENCY | toggles.SURF_SPECULAR_COLOR)
   return word
 
 
@@ -532,10 +522,8 @@ class _StaticSceneCaps(NamedTuple):
   has_light_radius: bool
   has_non_dir_light_radius: bool
   min_roughness: float
-  has_mirror: bool
   has_default_mat: bool
   min_trans_roughness: float
-  has_trans_mirror: bool
   trans_has_default_mat: bool
   trans_refl_live: bool
 
@@ -563,13 +551,12 @@ def _cached_static_scene_caps(ctx: FrameContext) -> _StaticSceneCaps:
   return cached
 
 
-def _static_translucent_refl_caps(  # noqa: C901, PLR0915 (one-time host translucent reflectivity scan)
+def _static_translucent_refl_caps(  # noqa: C901 (one-time host translucent reflectivity scan)
   ctx: FrameContext,
   live: frozenset[str] | set[str],
   mat_arr: np.ndarray | None,
   rough_arr: np.ndarray | None,
-  mirror_arr: np.ndarray | None,
-) -> tuple[float, bool, bool, bool]:
+) -> tuple[float, bool, bool]:
   """One-time host scan for `has_reflective_translucent` (`AR-1` C3 1.0x vs 1.25x ray cap)."""
   trans_live_fields = _REFLECTIVE_FIELDS | {
     "instance.color",
@@ -577,13 +564,12 @@ def _static_translucent_refl_caps(  # noqa: C901, PLR0915 (one-time host translu
     "material.transmission_weight",
   }
   if live & trans_live_fields:
-    return float("inf"), False, False, True
+    return float("inf"), False, True
   min_trans_rough = float("inf")
-  has_trans_mirror = False
   trans_has_default = False
   ninst = ctx.scene.ninstance
   if ninst <= 0:
-    return min_trans_rough, has_trans_mirror, trans_has_default, False
+    return min_trans_rough, trans_has_default, False
   is_trans = np.zeros(ninst, dtype=bool)
   sh_t = ctx.scene.instance_shadow_transmit
   if len(sh_t) >= ninst:
@@ -612,9 +598,9 @@ def _static_translucent_refl_caps(  # noqa: C901, PLR0915 (one-time host translu
       valid_m = (m_2d >= 0) & (m_2d < len(mat_trans))
       is_trans |= np.any(valid_m & mat_trans[np.where(valid_m, m_2d, 0)], axis=0)
   if not np.any(is_trans):
-    return min_trans_rough, has_trans_mirror, trans_has_default, False
+    return min_trans_rough, trans_has_default, False
   if mat_arr is None:
-    return min_trans_rough, has_trans_mirror, True, False
+    return min_trans_rough, True, False
   m_2d = mat_arr.reshape(-1, mat_arr.shape[-1])[:, :ninst]
   trans_mats = m_2d[:, is_trans]
   trans_has_default = bool(np.any(trans_mats < 0))
@@ -625,11 +611,6 @@ def _static_translucent_refl_caps(  # noqa: C901, PLR0915 (one-time host translu
       valid_u = used_m[used_m < r_2d.shape[1]]
       if len(valid_u) > 0:
         min_trans_rough = min(min_trans_rough, float(np.min(r_2d[:, valid_u])))
-    if mirror_arr is not None:
-      mr_2d = mirror_arr.reshape(-1, mirror_arr.shape[-1])
-      valid_u = used_m[used_m < mr_2d.shape[1]]
-      if len(valid_u) > 0:
-        has_trans_mirror = bool(np.any(mr_2d[:, valid_u] > 0.0))
     cw_tbl = ctx.scene.tables.get("material.coat_weight")
     cr_tbl = ctx.scene.tables.get("material.coat_roughness")
     if isinstance(cw_tbl, wp.array) and cw_tbl.size > 0:
@@ -644,7 +625,7 @@ def _static_translucent_refl_caps(  # noqa: C901, PLR0915 (one-time host translu
             min_trans_rough = min(min_trans_rough, float(np.min(cr_2d[:, coat_m])))
         else:
           min_trans_rough = 0.0
-  return min_trans_rough, has_trans_mirror, trans_has_default, False
+  return min_trans_rough, trans_has_default, False
 
 
 def _static_scene_caps(ctx: FrameContext) -> _StaticSceneCaps:
@@ -691,29 +672,20 @@ def _static_scene_caps(ctx: FrameContext) -> _StaticSceneCaps:
   if rough_tbl is not None and rough_tbl.size > 0:
     rough_arr = np.asarray(host_copy(rough_tbl), dtype=np.float32)
     min_rough = float(np.min(rough_arr))
-  mirror_arr: np.ndarray | None = None
-  mirror_tbl = ctx.scene.tables.get("material.mirror")
-  if mirror_tbl is not None and mirror_tbl.size > 0:
-    mirror_arr = np.asarray(host_copy(mirror_tbl), dtype=np.float32)
-  has_mirror = mirror_arr is not None and bool(np.any(mirror_arr > 0.0))
   mat_arr: np.ndarray | None = None
   mat_tbl = ctx.scene.tables.get("instance.material")
   if mat_tbl is not None and mat_tbl.size > 0:
     mat_arr = np.asarray(host_copy(mat_tbl), dtype=np.int32)
   has_default_mat = mat_arr is None or bool(np.any(mat_arr < 0))
-  min_trans_rough, has_trans_mirror, trans_has_default, trans_refl_live = _static_translucent_refl_caps(
-    ctx, live, mat_arr, rough_arr, mirror_arr
-  )
+  min_trans_rough, trans_has_default, trans_refl_live = _static_translucent_refl_caps(ctx, live, mat_arr, rough_arr)
   return _StaticSceneCaps(
     n_casters,
     n_dir,
     has_light_radius,
     has_non_dir_light_radius,
     min_rough,
-    has_mirror,
     has_default_mat,
     min_trans_rough,
-    has_trans_mirror,
     trans_has_default,
     trans_refl_live,
   )
@@ -735,25 +707,22 @@ def _derive_scene_caps(ctx: FrameContext, static: _StaticSceneCaps) -> _SceneCap
   if not (eff.any_rgb and not eff.unlit and eff.glossy > 0):
     has_refl = False
     has_refl_trans = False
-  elif eff.reflection or eff.clearcoat or eff.orm_map:
+  elif eff.clearcoat or eff.orm_map:
     has_refl = True
     has_refl_trans = (
       static.trans_refl_live
-      or eff.reflection
       or eff.orm_map
       or static.min_trans_roughness < max_r
-      or static.has_trans_mirror
       or (0.5 < max_r and static.trans_has_default_mat)
     )
   elif (ctx.per_world_fields | set(ctx.scene.binding.slots(None))) & _REFLECTIVE_FIELDS:
     has_refl = True
     has_refl_trans = True
   else:
-    has_refl = static.min_roughness < max_r or static.has_mirror or (0.5 < max_r and static.has_default_mat)
+    has_refl = static.min_roughness < max_r or (0.5 < max_r and static.has_default_mat)
     has_refl_trans = has_refl and (
       static.trans_refl_live
       or static.min_trans_roughness < max_r
-      or static.has_trans_mirror
       or (0.5 < max_r and static.trans_has_default_mat)
     )
 
@@ -893,7 +862,6 @@ def build_wavefront_structs(  # noqa: PLR0915 (populates all Wavefront frame str
   mats.material_base_metalness = frame.material_base_metalness
   mats.material_specular_roughness = frame.material_specular_roughness
   mats.material_reflectance = frame.material_reflectance
-  mats.material_mirror = frame.material_mirror
   mats.instance_emitter_light = tables.emitter_light
   mats.textures = ctx.scene.texture_array
   mats.tex_size = ctx.scene.tex_size
@@ -945,8 +913,8 @@ def can_use_sw_inline_fast(  # noqa: C901 (feature/output dispatch gate for inli
     + refraction + tinted shadows + LTC area lights).
 
   Complex features (VNDF reflections, local reflection probes, fog, soft `shadows.area_rays > 0`,
-  IES/textured/linked lights, ray-traced DoF, GI basis, `spp > 1` + FXAA, deformables, bundle
-  cameras, temporal history/TAA/SVGF/RTAO, SSS, alpha cutout, world optics,
+  IES/textured/linked lights, ray-traced DoF, GI basis, deformables, bundle
+  cameras, temporal history/TAA/SVGF, SSS, alpha cutout, world optics,
   `direct`/`indirect`/`shadow`/`motion` AOVs, or `nlight > 16`) fall through to `WavefrontRenderer`.
   """
   eff = ctx.effective
@@ -964,17 +932,9 @@ def can_use_sw_inline_fast(  # noqa: C901 (feature/output dispatch gate for inli
     return False
   if s.aa.spp < 1 or ctx.camera_model not in (primary.PINHOLE, primary.DISTORTION):
     return False
-  if s.aa.spp > 1 and s.aa.fxaa_enabled():
+  if s.gi.basis or s.svgf_enabled():
     return False
-  if s.gi.basis or s.svgf_enabled() or s.rtao_enabled():
-    return False
-  if eff.counters:
-    return False
-  if ctx.local_probes is not None or ctx.tables.surface_ext is not None:
-    return False
-  if s.reflections.local_probes is not False:
-    return False
-  if (ctx.params.lighting_flags & kernel_structs.FLAG_LOCAL_PROBES) != 0:
+  if ctx.tables.surface_ext is not None:
     return False
   if s.post.sss_strength > 0.0:
     return False
@@ -1009,12 +969,10 @@ def can_use_sw_inline_fast(  # noqa: C901 (feature/output dispatch gate for inli
     or eff.textured_lights
     or eff.light_linking
     or eff.diffuse_roughness_map
-    or eff.specular_curve
     or eff.unlit_emission
     or eff.specular_anisotropy
     or eff.fuzz
     or eff.coat_normal_map
-    or eff.detail_normal
     or eff.layered_maps
     or eff.glossy > 1
     or eff.reflection_shadows > 1
@@ -1112,8 +1070,6 @@ def _optix_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of inline
     reasons.append("flex_1d_curves")
   if eff.world_optics:
     reasons.append("world_optics")
-  if eff.counters:
-    reasons.append("counters")
   if (out_bits & _INLINE_SPLIT_AOV_BITS) != 0:
     split_names: list[str] = []
     if out_bits & OUT_DIRECT:
@@ -1134,15 +1090,11 @@ def _optix_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of inline
 
   if s.aa.spp < 1:
     reasons.append(f"invalid_spp (spp={s.aa.spp})")
-  if s.aa.spp > 1 and s.aa.fxaa_enabled():
-    reasons.append("multi_spp_fxaa")
   if s.post.sss_strength > 0.0:
     reasons.append("sss")
   has_dof_ray = s.post.dof_mode == "ray" and s.post.dof_aperture > 0.0
   if s.svgf_enabled() and (has_dof_ray or not has_motion):
     reasons.append("svgf")
-  if s.rtao_enabled():
-    reasons.append("rtao")
   if has_motion and s.aa.spp > 1:
     reasons.append("motion_multi_spp")
   if s.gi.basis:
@@ -1179,14 +1131,10 @@ def _optix_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of inline
     reasons.append("specular_anisotropy")
   if eff.coat_normal_map:
     reasons.append("coat_normal_map")
-  if eff.detail_normal:
-    reasons.append("detail_normal")
   if eff.layered_maps:
     reasons.append("layered_maps")
   if eff.diffuse_roughness_map:
     reasons.append("diffuse_roughness_map")
-  if eff.specular_curve:
-    reasons.append("specular_curve")
   if eff.unlit_emission:
     reasons.append("unlit_emission")
   if eff.area_lights and s.shadows.area_rays > 0:
@@ -1249,11 +1197,7 @@ def _optix_rich_reasons(  # noqa: C901 (exhaustive mirror of inline_fast_tier ri
     reasons.append("glass_transmission")
   if eff.shadows and (eff.translucent_shadows or eff.tinted_shadows):
     reasons.append("translucent_shadows")
-  if (
-    (eff.glossy > 0 and has_reflective)
-    or ctx.local_probes is not None
-    or (ctx.params.lighting_flags & kernel_structs.FLAG_LOCAL_PROBES) != 0
-  ):
+  if eff.glossy > 0 and has_reflective:
     reasons.append("reflections")
   if eff.area_lights:
     reasons.append("area_lights")
@@ -1314,20 +1258,10 @@ def _software_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of can
     reasons.append(f"invalid_spp (spp={s.aa.spp})")
   if ctx.camera_model not in (primary.PINHOLE, primary.DISTORTION):
     reasons.append("bundle_camera")
-  if s.aa.spp > 1 and s.aa.fxaa_enabled():
-    reasons.append("multi_spp_fxaa")
   if s.gi.basis:
     reasons.append("gi_basis")
   if s.svgf_enabled():
     reasons.append("svgf")
-  if s.rtao_enabled():
-    reasons.append("rtao")
-  if eff.counters:
-    reasons.append("counters")
-  if ctx.local_probes is not None or s.reflections.local_probes is not False or (
-    ctx.params.lighting_flags & kernel_structs.FLAG_LOCAL_PROBES
-  ) != 0:
-    reasons.append("local_probes")
   if ctx.tables.surface_ext is not None:
     reasons.append("surface_ext")
   if s.post.sss_strength > 0.0:
@@ -1372,8 +1306,6 @@ def _software_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of can
     reasons.append("textured_lights")
   if eff.diffuse_roughness_map:
     reasons.append("diffuse_roughness_map")
-  if eff.specular_curve:
-    reasons.append("specular_curve")
   if eff.unlit_emission:
     reasons.append("unlit_emission")
   if eff.specular_anisotropy:
@@ -1382,8 +1314,6 @@ def _software_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of can
     reasons.append("fuzz")
   if eff.coat_normal_map:
     reasons.append("coat_normal_map")
-  if eff.detail_normal:
-    reasons.append("detail_normal")
   if eff.layered_maps:
     reasons.append("layered_maps")
   if eff.glossy > 1:

@@ -1,4 +1,4 @@
-"""Sprint-6A regression tests for Post, AA/TAA/FXAA, Exposure, Grading, Sensor, Decals, SVGF,
+"""Sprint-6A regression tests for Post, AA/TAA, Exposure, Grading, Sensor, Decals, SVGF,
 Settings, and Renderer pipeline fixes (P0-1..P0-12, P1-1..P1-9, P2)."""
 
 from __future__ import annotations
@@ -30,7 +30,6 @@ from raywarp.core.kernels.abi.structs import (
   OutputTable,
   lens_coefficients,
 )
-from raywarp.core.post.aa import fxaa as fxaa_lib
 from raywarp.core.post.aa import taa as taa_lib
 from raywarp.core.post.decals import Decal, DecalPass, make_decal
 from raywarp.core.post.denoise import svgf as svgf_lib
@@ -373,22 +372,17 @@ def test_p0_8_p1_3_decals_broadcast_skip_and_active_worlds() -> None:
 
 
 # ---------------------------------------------------------------------------
-# P0-9 & P1-2: SVGF lazy AO, active worlds, WANT_RGB, ortho/bundle projection
+# P0-9 & P1-2: SVGF active worlds, WANT_RGB, ortho/bundle projection
 # ---------------------------------------------------------------------------
 
 
-def test_p0_9_p1_2_svgf_lazy_ao_active_worlds_want_rgb_and_ortho() -> None:
-  """SVGF allocates AO buffers lazily, respects `cams.worlds` and `WANT_RGB`, and handles
-  orthographic virtual specular reprojection cleanly."""
+def test_p0_9_p1_2_svgf_active_worlds_want_rgb_and_ortho() -> None:
+  """SVGF respects `cams.worlds` and `WANT_RGB`, and handles orthographic virtual specular
+  reprojection cleanly."""
   dev = wp.get_device("cpu")
   nworld, w, h = 2, 8, 8
   npix = w * h
-  den = svgf_lib.SvgfDenoiser(dev, nworld, [(w, h), (w, h)], [0, npix], rtao=False)
-  assert den.prev_ao.shape == (1, 1) and den.ao_a.shape == (1, 1) and den.ao_b.shape == (1, 1)
-  den.ensure_ao(True)
-  assert den.prev_ao.shape == (nworld, 2 * npix) and den.ao_a.shape == (nworld, 2 * npix)
-  den.ensure_ao(False)
-  assert den.prev_ao.shape == (1, 1)
+  den = svgf_lib.SvgfDenoiser(dev, nworld, [(w, h), (w, h)], [0, npix])
 
   total = 2 * npix
   hdr = wp.full((nworld, total), wp.vec3(0.9, 0.9, 0.9), dtype=wp.vec3, device=dev)
@@ -427,7 +421,6 @@ def test_p0_9_p1_2_svgf_lazy_ao_active_worlds_want_rgb_and_ortho() -> None:
   tmp.specular_rad = wp.full((nworld, total), wp.vec3(0.1, 0.1, 0.1), dtype=wp.vec3, device=dev)
   tmp.diffuse_albedo = wp.full((nworld, total), wp.vec3h(0.5, 0.5, 0.5), dtype=wp.vec3h, device=dev)
   tmp.refl_dist = wp.full((nworld, total), wp.float16(1.5), dtype=wp.float16, device=dev)
-  tmp.geo_normal_oct = wp.zeros((nworld, total), dtype=wp.uint32, device=dev)
   tmp.flags = temporal_state.TEMPORAL_SVGF
 
   # Cam 0: ortho + WANT_RGB; Cam 1: depth-only (WANT_RGB == 0). Active worlds: only [1].
@@ -470,23 +463,22 @@ def test_p0_10_gi_bake_updates_rebuild_gi() -> None:
   assert s1.rebuild_inputs("gi") != s2.rebuild_inputs("gi")
 
 
-def test_p0_11_p1_4_sensor_fxaa_keeps_hdr_and_isp_only_skips_color_pass(monkeypatch: pytest.MonkeyPatch) -> None:
-  """FXAA + Sensor + log_hdr keeps `color_pass_hdr`; ISP-only skips `color_pass`."""
+def test_p0_11_p1_4_sensor_keeps_hdr_and_isp_only_skips_color_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+  """Sensor + log_hdr keeps `color_pass_hdr`; ISP-only skips `color_pass`."""
   gpu = rw.upload(_simple_card_scene(light_intensity=400.0), device="cpu")
 
-  # 1. FXAA + Sensor + log_hdr LUT stays on linear HDR path (does not silently drop log_hdr).
-  cfg_fxaa = rw.RenderSettings(
+  # 1. Sensor + log_hdr LUT stays on linear HDR path (does not silently drop log_hdr).
+  cfg_sensor = rw.RenderSettings(
     outputs=rw.Outputs.of("rgb", "depth"),
     exposure=rw.settings.Exposure(mode="manual", ev100=0.0),
     post=rw.settings.Post(tone_mapper="clamp"),
     gi=NO_GI,
     environment=rw.settings.Environment(enabled=False),
-    aa=rw.settings.AntiAliasing(mode="fxaa"),
     grading=rw.settings.Grading(lut="identity", lut_input_space="log_hdr"),
     sensor=rw.settings.Sensor(vignette=(-0.1, 0.0, 0.0)),
     performance=rw.settings.Performance(traversal="software"),
   )
-  with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=cfg_fxaa) as r:
+  with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=cfg_sensor) as r:
     r.camera_pose.assign(_cam_pose_z2())
     r.render()
     assert r._lut_fused is True  # noqa: SLF001
@@ -526,27 +518,6 @@ def test_p0_12_renderer_close_releases_all_tables() -> None:
   for attr in ("_per_world", "_tables", "_rig", "_software", "_absent", "_active", "_seed", "_buffers"):
     assert getattr(r, attr) is None, attr
   r.close()  # idempotent
-
-
-def test_p1_5_fxaa_ortho_bend_zero_on_tilted_plane_and_one_on_silhouette() -> None:
-  """On orthographic cameras, linear depth is affine on tilted planes (bend == 0), while a
-  hit/miss silhouette gives bend == 1."""
-
-  @wp.kernel
-  def _check_ortho_bend(out_bends: wp.array1d[float]):
-    # Tilted plane in ortho: linear depths 2.0, 2.5, 3.0 -> bend == 0.0
-    out_bends[0] = fxaa_lib.bend(2.0, 2.5, 3.0)
-    # Ortho silhouette: hit (2.0) next to miss (-1.0) -> bend == 1.0
-    out_bends[1] = fxaa_lib.bend(2.0, 2.0, -1.0)
-    # Ortho sky: all misses (-1.0) -> bend == 0.0
-    out_bends[2] = fxaa_lib.bend(-1.0, -1.0, -1.0)
-
-  out = wp.zeros(3, dtype=float, device="cpu")
-  wp.launch(_check_ortho_bend, dim=1, inputs=[], outputs=[out], device="cpu")
-  b = out.numpy()
-  assert b[0] == pytest.approx(0.0, abs=1e-6)
-  assert b[1] == pytest.approx(1.0, abs=1e-6)
-  assert b[2] == pytest.approx(0.0, abs=1e-6)
 
 
 def test_p1_6_p1_7_p1_8_p1_9_p2_checks() -> None:

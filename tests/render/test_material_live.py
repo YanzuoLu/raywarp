@@ -346,7 +346,7 @@ def test_missing_second_uv_reports_and_uses_first_set():
 # Prepared material selection must preserve its shading capabilities and instance coupling.
 
 
-type Effect = Literal["vertex_color", "vertex_alpha", "curve", "coat", "mirror", "transmission"]
+type Effect = Literal["vertex_color", "vertex_alpha", "coat", "transmission"]
 
 
 def _swap_scene(effect: Effect, *, selected: int, coat: float | None = None, colors: bool = True) -> rw.Scene:
@@ -354,14 +354,10 @@ def _swap_scene(effect: Effect, *, selected: int, coat: float | None = None, col
   plain = rw.Material(base_color=(0.6, 0.6, 0.6), specular_weight=0.2, specular_roughness=0.6)
   if effect in ("vertex_color", "vertex_alpha"):
     changed = dataclasses.replace(plain, ext=rw.scene.RaywarpExt(flags=rw.scene.MaterialFlags.VERTEX_COLOR))
-  elif effect == "curve":
-    changed = dataclasses.replace(plain, ext=rw.scene.RaywarpExt(flags=rw.scene.MaterialFlags.SPECULAR_CURVE))
   elif effect == "coat":
     changed = dataclasses.replace(plain, coat_weight=1.0, coat_roughness=0.2)
-  elif effect == "transmission":
-    changed = dataclasses.replace(plain, transmission_weight=0.8)
   else:
-    changed = dataclasses.replace(plain, ext=rw.scene.RaywarpExt(mirror=1.0))
+    changed = dataclasses.replace(plain, transmission_weight=0.8)
   if coat is not None:
     changed = dataclasses.replace(changed, coat_weight=coat)
   materials = [builder.add_material(material) for material in (plain, changed)]
@@ -371,9 +367,6 @@ def _swap_scene(effect: Effect, *, selected: int, coat: float | None = None, col
     colors=[[0.05, 1.0, 0.1, 0.25 if effect == "vertex_alpha" else 1.0]] * 4 if colors else None,
   )
   builder.add_instance("mesh", mesh=mesh, material=materials[selected])
-  if effect == "mirror":
-    glow = builder.add_material(rw.Material(emission_luminance=100.0, emission_color=(1.0, 0.01, 0.01)))
-    builder.add_instance("sphere", material=glow, size=(1.0, 1.0, 1.0), xform=np.c_[np.eye(3), [0, 0, 4]])
   builder.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=1000.0))
   return builder.build()
 
@@ -407,7 +400,7 @@ def _swap_renderer(
   return renderer
 
 
-@pytest.mark.parametrize("effect", ["vertex_color", "vertex_alpha", "curve", "coat", "mirror", "transmission"])
+@pytest.mark.parametrize("effect", ["vertex_color", "vertex_alpha", "coat", "transmission"])
 def test_prepared_unused_shading_matches_fresh_selection(effect: Effect):
   dynamic = _swap_renderer(_swap_scene(effect, selected=0), worlds=2, vary=True)
   fresh = _swap_renderer(_swap_scene(effect, selected=1), worlds=1, vary=False)
@@ -432,7 +425,7 @@ def test_prepared_unused_shading_matches_fresh_selection(effect: Effect):
     fresh.close()
 
 
-@pytest.mark.parametrize("effect", ["vertex_color", "curve"])
+@pytest.mark.parametrize("effect", ["vertex_color"])
 def test_selected_material_composes_live_coat_fields(effect: Effect):
   dynamic = _swap_renderer(_swap_scene(effect, selected=0), worlds=2, vary=True, fields=("coat_weight",))
   fresh = _swap_renderer(_swap_scene(effect, selected=1, coat=0.4), worlds=1, vary=False)
@@ -454,7 +447,7 @@ def test_selected_material_composes_live_coat_fields(effect: Effect):
 
 
 def test_explicit_shading_override_wins_over_selected_material():
-  renderer = _swap_renderer(_swap_scene("curve", selected=0), worlds=2, vary=True, fields=("instance.shading",))
+  renderer = _swap_renderer(_swap_scene("coat", selected=0), worlds=2, vary=True, fields=("instance.shading",))
   try:
     renderer.render(seed=17)
     before = required(renderer.outputs.hdr).numpy().copy()
@@ -467,7 +460,7 @@ def test_explicit_shading_override_wins_over_selected_material():
     renderer.close()
 
 
-@pytest.mark.parametrize("effect", ["mirror", "vertex_color"])
+@pytest.mark.parametrize("effect", ["vertex_color"])
 def test_material_selection_without_used_shading_flags_has_no_derived_storage(effect: Effect):
   renderer = _swap_renderer(_swap_scene(effect, selected=0, colors=False), worlds=2, vary=True)
   try:

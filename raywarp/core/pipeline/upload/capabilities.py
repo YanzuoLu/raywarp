@@ -68,8 +68,6 @@ def capabilities(  # noqa: PLR0913  # the upload's parts, keyword-only
     uv_maps=bool(np.any(plan.own_uvs[rendered])),
     world_uv=bool(np.any(plans.world[rendered_mats])),
     physical_emission=True,
-    has_mirror=bool(np.any(tables.derived.mirror[rendered_mats] > 0.0)),
-    specular_curve=bool(np.any(inst.curve[rendered])),
     transmissive=bool(np.any(inst.transmissive[rendered])),
     diffuse_roughness=bool(np.any(tables.derived.base_diffuse_roughness[rendered_mats] > 0.0)),
     clearcoat=bool(np.any(inst.coat[rendered] > 0.0)),
@@ -99,8 +97,6 @@ def _prepared_capabilities(
     alpha_cutout=bool(np.any(tables.cutoff > 0.0)),
     alpha_map=bool(np.any(tables.alpha_map)),
     has_alpha=bool(np.any((derived.base[:, 3] > 0.0) & (derived.base[:, 3] < 1.0))) or vertex_alpha,
-    has_mirror=bool(np.any(derived.mirror > 0.0)),
-    specular_curve=bool(np.any(derived.curve)),
     clearcoat=bool(np.any(derived.coat > 0.0)),
     transmissive=bool(np.any(derived.transmissive)),
     vertex_colors=colored,
@@ -156,7 +152,6 @@ def _texture_slots(tables: PreparedMaterials, ids: Column[np.int64]) -> TextureS
     diffuse_roughness=used.shape[1] > int(TexRole.DIFFUSE_ROUGHNESS) and has(TexRole.DIFFUSE_ROUGHNESS),
     layered=used.shape[1] > int(TexRole.FUZZ) and has(TexRole.ANISOTROPY, TexRole.FUZZ),
     coat_normal=used.shape[1] > int(TexRole.COAT_NORMAL) and has(TexRole.COAT_NORMAL),
-    detail_normal=used.shape[1] > int(TexRole.DETAIL_NORMAL) and has(TexRole.DETAIL_NORMAL),
     specular_color=used.shape[1] > int(TexRole.SPECULAR_COLOR) and has(TexRole.SPECULAR_COLOR),
     scaled_normal=bool(np.any(tables.scaled_normal_maps()[ids])),
   )
@@ -169,8 +164,6 @@ def _layer_use(tables: PreparedMaterials, ids: Column[np.int64]) -> LayerUse:
   coated = tables.derived.coat[ids] > 0.0
   mapped = tables.texid.shape[1] > int(TexRole.ANISOTROPY) and bool(np.any(tables.texid[ids, TexRole.ANISOTROPY] >= 0))
   has_base_nmap = tables.texid[ids, int(TexRole.NORMAL)] >= 0
-  if tables.texid.shape[1] > int(TexRole.DETAIL_NORMAL):
-    has_base_nmap = has_base_nmap | (tables.texid[ids, int(TexRole.DETAIL_NORMAL)] >= 0)
   return LayerUse(
     anisotropy=bool(np.any(layers.anisotropy[ids, 0] != 0.0)) or mapped,
     fuzz=bool(np.any(layers.fuzz[ids, 0] > 0.0)),

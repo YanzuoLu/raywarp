@@ -45,7 +45,6 @@ from raywarp.core.kernels.wf_common import (
   wf_kernel_options,
 )
 from raywarp.core.shade import gi as gi_lib
-from raywarp.core.shade.environment import latlong
 from raywarp.core.shade.gi import basis as gi_basis
 from raywarp.core.shade.gi import kernels as gi_kernels
 from raywarp.core.shade.gi.cube import FACES, INSIDE_BIT, WALL_STEPS
@@ -791,7 +790,7 @@ def make_probe_emit() -> wp.Kernel:
 @functools.cache
 def _make_probe_hit_stepper():  # noqa: C901, PLR0915 (shared probe + relight + local-probe step helper)
   """Returns the shared lean single-layer probe shading `@wp.func` (`WAVEFRONT_GI_FEATURES`)
-  used by `probe_shade_step`, `relight_shade_step`, and `local_probe_shade_step`."""
+  used by `probe_shade_step` and `relight_shade_step`."""
   f = WAVEFRONT_GI_FEATURES
   eval_surface = make_eval_surface(f)
   shading_lobes = material.lobes_of(f)
@@ -1892,128 +1891,3 @@ def make_basis_scatter() -> wp.Kernel:
   return basis_scatter
 
 
-# ---------------------------------------------------------------------------
-# Wavefront Local Box-Projected Reflection Probe Capture (via `ThinTracer`)
-# ---------------------------------------------------------------------------
-
-
-@functools.cache
-def make_local_probe_init() -> wp.Kernel:
-  """Initializes `h x w` equirectangular local reflection probe rays into `ProbeChunkState`."""
-
-  @wp.kernel(**wf_kernel_options(max_registers=64))
-  def local_probe_init(
-    # In:
-    probe_pos: wp.vec3,
-    w: int,
-    h: int,
-    # Out:
-    st: ProbeChunkState,
-    sq: ShadowBatch,
-  ):
-    """Seeds one equirectangular probe ray per texel `tid`."""
-    local = wp.tid()
-    if local >= w * h:
-      return
-    y = local // w
-    x = local - y * w
-    uv = wp.vec2((float(x) + 0.5) / float(w), (float(y) + 0.5) / float(h))
-    st.origin[local] = probe_pos
-    st.direction[local] = latlong.uv_to_direction(uv)
-    st.travelled[local] = 0.0
-    st.throughput[local] = 1.0
-    st.tint[local] = wp.vec3(1.0)
-    st.dist[local] = wp.static(MISS_DISTANCE)
-    st.sky[local] = 0.0
-    st.weight[local] = wp.vec3(0.0)
-    st.at[local] = -1.0
-    st.normals[local] = wp.vec2ui(wp.uint32(0), wp.uint32(0))
-    st.flags[local] = 1
-    sq.accum_hdr[local] = wp.vec3(0.0)
-    sq.accum_direct[local] = wp.vec3(0.0)
-
-  return local_probe_init
-
-
-@functools.cache
-def make_local_probe_emit() -> wp.Kernel:
-  """Emits active local-probe rays from `ProbeChunkState` into `ClosestBatch`."""
-
-  @wp.kernel(**wf_kernel_options(max_registers=64))
-  def local_probe_emit(
-    # In:
-    st: ProbeChunkState,
-    world: int,
-    count: int,
-    # Out:
-    cb: ClosestBatch,
-  ):
-    """Pushes active local reflection probe rays into `cb` (unculled)."""
-    local = wp.tid()
-    if local >= count:
-      return
-    if (st.flags[local] & 1) == 0:
-      cb.ray0[local] = wp.vec4(0.0, 0.0, 0.0, -1.0)
-      return
-    _push_closest_ray(
-      cb, local, st.origin[local], st.direction[local], float(MJ_MAXVAL), _pack_wf(world, wp.static(CL_FLAG_UNCULLED)), -1
-    )
-
-  return local_probe_emit
-
-
-@functools.cache
-def make_local_probe_shade_step() -> wp.Kernel:
-  """Shades one layer hit for local reflection probe capture reusing `_make_probe_hit_stepper`."""
-  step_probe_ray = _make_probe_hit_stepper()
-
-  @wp.kernel(**wf_kernel_options(max_registers=96))
-  @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
-  def local_probe_shade_step(
-    # Model:
-    geo: WavefrontGeo,
-    mats: LayeredMaterials,
-    lit: Lights,
-    env: EnvironmentArrays,
-    # In:
-    cb: ClosestBatch,
-    world: int,
-    spread: float,
-    count: int,
-    # Out:
-    st: ProbeChunkState,
-    sq: ShadowBatch,
-  ):
-    """Shades one layer hit for local probe texel `tid`."""
-    local = wp.tid()
-    if local >= count:
-      return
-    step_probe_ray(geo, mats, lit, env, cb, local, world, world, st.direction[local], spread, 1337, local, 1, st, sq)
-
-  return local_probe_shade_step
-
-
-@functools.cache
-def make_local_probe_write() -> wp.Kernel:
-  """Writes finished local reflection probe radiance + distance into `(h, w)` `vec4` image."""
-
-  @wp.kernel(**wf_kernel_options(max_registers=64))
-  def local_probe_write(
-    # In:
-    st: ProbeChunkState,
-    sq: ShadowBatch,
-    w: int,
-    h: int,
-    # Out:
-    image: wp.array2d[wp.vec4],
-  ):
-    """Writes `(r, g, b, dist)` to `image[y, x]`."""
-    local = wp.tid()
-    if local >= w * h:
-      return
-    y = local // w
-    x = local - y * w
-    rad = sq.accum_hdr[local]
-    image[y, x] = wp.vec4(wp.max(rad[0], 0.0), wp.max(rad[1], 0.0), wp.max(rad[2], 0.0), st.dist[local])
-
-  return local_probe_write

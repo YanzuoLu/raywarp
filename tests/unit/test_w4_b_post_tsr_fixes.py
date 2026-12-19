@@ -15,7 +15,6 @@ from raywarp.core.post.display import dof as dof_lib
 from raywarp.core.post.display import sss as sss_lib
 from raywarp.core.post.exposure import auto as exposure_lib
 from raywarp.core.post.exposure import source as exposure_source
-from raywarp.core.shade.ao import rtao as rtao_lib
 from raywarp.scene.model.lights import EnvironmentLight, Light
 from raywarp.scene.model.xform import quat_from_matrix
 
@@ -489,9 +488,3 @@ def test_p2_public_float_output_rejects_sqrt_and_decal_has_no_dead_metallic() ->
   bl = bloom_lib.Bloom("cpu", nworld=1, width=32, height=32)
   assert bl.mips[0].dtype == wp.vec4h
   assert deferred.can_fuse_taa(rw.RenderSettings.balanced()) is True
-
-
-def test_p2_rtao_multicam_batched_and_fp16_pingpong() -> None:
-  """RTAO allocates FP16 ping-pong buffers (`K055`) and supports batched multi-cam."""
-  r = rtao_lib.Rtao(wp.get_device("cpu"), 2, [(16, 16), (16, 16)], [0, 256])
-  assert r.ao_ping.dtype == wp.float16 and r.ao_pong.dtype == wp.float16

@@ -79,7 +79,6 @@ def _common[G: rays.GeometryFields](
   geo.nmesh = ctx.software.mesh_bvh_id.shape[0]
   geo.flex_uv = scene.deformables.corner_uv
   geo.cut = cutout_struct(ctx, f, live_uv=live_uv) if cut is None else cut
-  geo.counters = ctx.tables.counters
   geo.ray_floor = ctx.tables.ray_floor
   return geo
 
@@ -186,13 +185,12 @@ def materials(ctx: FrameContext, f: Frame) -> material.MaterialTables:
   mats.mesh_facenormal = meshes.facenormal
   mats.mesh_texcoord = meshes.texcoord
   mats.material_shading = ctx.tables.material_shading
-  mats.instance_shading = f.instance_shading  # read only with specular_curve / clearcoat
+  mats.instance_shading = f.instance_shading  # read only with clearcoat / transmissive / unlit / vertex_colors
   mats.material_base_metalness, mats.material_specular_roughness, mats.material_reflectance = (
     f.material_base_metalness,
     f.material_specular_roughness,
     f.material_reflectance,
   )
-  mats.material_mirror = f.material_mirror
   mats.instance_emitter_light = ctx.tables.emitter_light
   mats.textures = ctx.scene.texture_array
   mats.tex_size = ctx.scene.tex_size
@@ -329,7 +327,6 @@ def environment(ctx: FrameContext, f: Frame) -> kernel_structs.EnvironmentArrays
   env.look = ctx.tables.grading.look
   env.view_exposure = ctx.view_exposure if ctx.view_exposure is not None else ctx.tables.no_view
   env.gi = ctx.gi.struct if ctx.gi is not None else ctx.tables.no_gi
-  env.local_probes = ctx.local_probes.table_buf if ctx.local_probes is not None else ctx.tables.no_local_probes
   env.params = ctx.params
   return env
 

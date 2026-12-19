@@ -40,9 +40,6 @@ class Tuning:
     small_workload_software_max_pixels: when > 0 and `performance.traversal="auto"`, routes tiny
       workloads (`nworld * total_pixels <= threshold`) to the single-graph software backend instead
       of OptiX to avoid multi-segment launch overhead (0 disables).
-    counters: debug builds counting, per world, what each frame's shading does (camera samples,
-      shaded layers, lights evaluated exactly / cheaply, reflection and shadow rays:
-      `Renderer.counters`); slower (atomics), same pixels, compiled by design.
     wavefront_chunk_pixels: target sample batch size per wavefront chunk (bounds scratch VRAM to
       O(1) regardless of world count or supersampling factor).
   """
@@ -53,7 +50,6 @@ class Tuning:
   opacity_micromaps: bool = True
   validate_every: int = 1
   small_workload_software_max_pixels: int = 0
-  counters: bool = False
   wavefront_chunk_pixels: int = 1 << 20
 
   def __post_init__(self) -> None:

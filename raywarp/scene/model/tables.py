@@ -312,7 +312,6 @@ class Materials(Table):
     "ext_alpha_mode": (U8, ()),
     "ext_alpha_cutoff": (F32, ()),
     "ext_occlusion_strength": (F32, ()),
-    "ext_mirror": (F32, ()),
     "ext_flags": (U32, ()),
     "ext_anisotropy_rotation": (F32, ()),
     "ext_wrap": (F32, ()),
@@ -344,7 +343,6 @@ class Materials(Table):
   ext_alpha_mode: Column[np.uint8]
   ext_alpha_cutoff: Column[np.float32]
   ext_occlusion_strength: Column[np.float32]
-  ext_mirror: Column[np.float32]
   ext_flags: Column[np.uint32]
   ext_anisotropy_rotation: Column[np.float32]
   ext_wrap: Column[np.float32]

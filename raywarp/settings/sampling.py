@@ -15,8 +15,7 @@ class AntiAliasing:
 
   Attributes:
     spp: stratified sub-pixel samples per axis, spp x spp per pixel (R).
-    mode: post/temporal anti-aliasing mode: "none" (default), "fxaa" (FXAA 3.11 quality filter on
-      geometric edges using `outputs.depth` + `outputs.rgb` or `outputs.luminance`), or "taa"
+    mode: temporal anti-aliasing mode: "none" (default) or "taa"
       (1-spp temporal anti-aliasing with 16-tap Halton(2, 3) sub-pixel jitter and Catmull-Rom +
       YCoCg variance clipping on linear HDR) (R).
     scale: internal render-scale factor in `(0, 1]` for opt-in Temporal Super-Resolution (`1.0`
@@ -37,10 +36,6 @@ class AntiAliasing:
   def __post_init__(self) -> None:
     """Validates the group (ValueError for an invalid value)."""
     validate(self, "aa")
-
-  def fxaa_enabled(self) -> bool:
-    """Whether FXAA post anti-aliasing runs."""
-    return self.mode == "fxaa"
 
   def taa_enabled(self) -> bool:
     """Whether 1-spp temporal anti-aliasing (TAA) runs."""

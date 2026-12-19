@@ -245,7 +245,6 @@ def test_light_bvh_kcap_zero_and_right_subtree_bright_light() -> None:
         culling=False,
         cap=4,
         has_spot=False,
-        columns=(-1, -1),
         counts=light_sources.Counts(toggle=light_sources.CAMERA_CAP, dual=True, run=True),
       )
       begin_fn = src.begin

@@ -25,7 +25,6 @@ from raywarp.core.shade.lights import grid as light_grid
 from raywarp.core.shade.materials import material, octahedral, shape_normal, texture
 from raywarp.core.shade.materials.material import Lobes, Surface
 from raywarp.core.shade.reflections import fade as refl_fade
-from raywarp.core.shade.reflections import local_probes
 from raywarp.scene import liquid as liquid_lib
 from raywarp.scene.images import latlong
 
@@ -220,7 +219,6 @@ def test_volumetric_sss_hit_ambient_and_gi_lobe_ambient_energy_conservation() ->
   env.ambient_radiance = wp.zeros(1, dtype=wp.vec3, device=dev)
   env.exposure = wp.ones(1, dtype=float, device=dev)
   env.view_exposure = wp.zeros(0, dtype=float, device=dev)
-  env.local_probes = local_probes.no_local_probes(dev)
   env.bits = toggles.SETTING_ENV_LIT | toggles.SETTING_GI
   p = Params()
   p.rt.flags = toggles.ENV_LIT | toggles.GI
@@ -298,7 +296,7 @@ def test_area_light_thin_walled_translucency_and_sample_rect_center_guard() -> N
   dev = wp.get_device("cpu")
   eval_area = area_lights.make_eval_area_light(clearcoat=False)
   ltc_minv, ltc_mag = ltc.ltc_textures(dev)
-  make_fr = ltc.make_frame_func(specular_curve=False, clearcoat=False)
+  make_fr = ltc.make_frame_func(clearcoat=False)
 
   @wp.kernel
   def _check_area(holder: _LtcHolder, out_rad: wp.array[wp.vec3], out_pt: wp.array[wp.vec3]):
@@ -351,7 +349,7 @@ def test_area_light_thin_walled_translucency_and_sample_rect_center_guard() -> N
 
 
 # -------------------------------------------------------------------------------------------------
-# 5. Portal MIS unbiased zero weight on coplanar portal, Envmap, LatLong, LocalProbes, Liquid
+# 5. Portal MIS unbiased zero weight on coplanar portal, Envmap, LatLong, Liquid
 # -------------------------------------------------------------------------------------------------
 
 
@@ -492,9 +490,9 @@ def test_f82_tint_in_ibl_and_ltc_and_coat_zero_safe() -> None:
   dfg_lut = ibl.dfg_texture(dev)
   ltc_minv, ltc_mag = ltc.ltc_textures(dev)
   shading_lobes = material.make_shading_lobes(
-    specular_curve=False, clearcoat=False, specular_layers=False, specular_weight=True
+    clearcoat=False, specular_layers=False, specular_weight=True
   )
-  make_fr = ltc.make_frame_func(specular_curve=False, clearcoat=False, specular_weight=True)
+  make_fr = ltc.make_frame_func(clearcoat=False, specular_weight=True)
 
   @wp.kernel
   def _check_f82(dfg: wp.Texture2D, holder: _LtcHolder, out: wp.array[wp.vec3]):
@@ -588,20 +586,13 @@ def test_visible_rect_light_textured_camera_ray() -> None:
   assert res[3] == pytest.approx(2.0, abs=1e-5)
 
 
-def test_local_probes_overlap_and_keepalive_and_misc_guards() -> None:
-  """Verifies `local_probes` interior overlap + keepalive cache, `texture_lod` geometric mean,
-  flat cylinder caps, `octahedral.pack_uvs_host` empty-group fallback, `contact_ao` zero-scale
-  guard, and `liquid` even-clamp + unnamed material `medium_priority`."""
+def test_misc_guards() -> None:
+  """Verifies `texture_lod` geometric mean, flat cylinder caps, `octahedral.pack_uvs_host`
+  empty-group fallback, `contact_ao` zero-scale guard, and `liquid` even-clamp + unnamed
+  material `medium_priority`."""
   dev = wp.get_device("cpu")
-  # 1. Local probes keepalive & interior box overlap (no zero-weight seam at midpoint x=0).
-  buf1 = local_probes.no_local_probes(dev)
-  buf2 = local_probes.no_local_probes(dev)
-  assert buf1 is buf2
-  specs = local_probes.auto_place_probes((-4.0, -2.0, 0.0), (4.0, 2.0, 3.0), max_probes=2)
-  assert len(specs) == 2
-  assert specs[0].box_max[0] > 0.0 and specs[1].box_min[0] < 0.0
 
-  # 2. `texture_lod` uses geometric mean sqrt(w * h) instead of max(w, h).
+  # 1. `texture_lod` uses geometric mean sqrt(w * h) instead of max(w, h).
   # 3. Cylinder end cap curvature is 0.0, side curvature is 1 / radius.
   @wp.kernel
   def _check_misc(geo: _CurvGeo, out: wp.array[float]):

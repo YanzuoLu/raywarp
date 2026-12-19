@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple
 import numpy as np
 import warp as wp
 
-from raywarp._base.types import NLAYERED_TEXROLE, NOPENPBR_TEXROLE, NTEXROLE, TEX_IDENTITY, UV_IDENTITY, LayerFlag, TexRole
+from raywarp._base.types import NLAYERED_TEXROLE, NOPENPBR_TEXROLE, NTEXROLE, TEX_IDENTITY, LayerFlag, TexRole
 from raywarp.core.pipeline.derive.materials import (
   LAYERED_INPUTS,
   MAPPED_INPUTS,
@@ -54,7 +54,6 @@ from raywarp.core.pipeline.upload.optics import (
   material_optics,
   optics_inputs,
 )
-from raywarp.core.pipeline.upload.uv_plans import bound_slots, first_bound_slot
 from raywarp.core.post.grading.color import srgb_to_linear
 from raywarp.scene.images import colorspace
 from raywarp.scene.images.colorspace import ColorSpace, stored_as_is
@@ -68,7 +67,6 @@ from raywarp.scene.model.types import (
   InstanceFlags,
   Json,
   MaterialFlags,
-  Matrices,
   PixelType,
   Rows,
   Slot,
@@ -197,7 +195,6 @@ class MaterialTables[NRoles: IntVar]:
       `optics.see_through` of it and their base color.
     optics: the materials' optics (`optics.py`: refraction, volume absorption).
     cutoff: (m,) alpha-test cutoff on the opacity texture's texel (before its texel map; 0: none).
-    detail_uv: (m, 2, 3) each detail normal map's UV transform on the material's base UVs.
     layer_flags: (m,) LayerFlag bits (`derive.Layers.flags` and the bound layered maps).
   """
 
@@ -210,7 +207,6 @@ class MaterialTables[NRoles: IntVar]:
   see_alpha: Column[np.float32]
   optics: MaterialOptics
   cutoff: Column[np.float32]
-  detail_uv: Matrices[np.float32, 2, 3]
   layer_flags: Column[np.int32]
   surface_ext: wp.array[SurfaceExt, [int, int]] | None = None
 
@@ -464,18 +460,17 @@ def _register_layers(
     if rough is not None:
       rows[:, 3] = _mapped_rows([rough.mapped(0)])[:, 0]
     affine[TexRole.FUZZ] = rows
-  for name, role in (("geometry_coat_normal", TexRole.COAT_NORMAL), ("geometry_detail_normal", TexRole.DETAIL_NORMAL)):
-    ref = extra.get(name)
-    if ref is not None:
-      nrm_recipe = _normal_recipe(ref.texture)
-      nrm_rows = normal_rows(ref.scale, ref.bias)
-      nrm_val = None if folder is None else folder.recipe_value(nrm_recipe, color=False)
-      if nrm_val is not None and _ConstantFolder.is_flat_normal(nrm_val, nrm_rows):
-        assert folder is not None
-        folder.folded += 1
-      else:
-        texid[role] = pool.get(nrm_recipe, color=False, normal=True)
-        affine[role] = nrm_rows
+  coat_normal = extra.get("geometry_coat_normal")
+  if coat_normal is not None:
+    nrm_recipe = _normal_recipe(coat_normal.texture)
+    nrm_rows = normal_rows(coat_normal.scale, coat_normal.bias)
+    nrm_val = None if folder is None else folder.recipe_value(nrm_recipe, color=False)
+    if nrm_val is not None and _ConstantFolder.is_flat_normal(nrm_val, nrm_rows):
+      assert folder is not None
+      folder.folded += 1
+    else:
+      texid[TexRole.COAT_NORMAL] = pool.get(nrm_recipe, color=False, normal=True)
+      affine[TexRole.COAT_NORMAL] = nrm_rows
   spec_color = extra.get("specular_color")
   if spec_color is not None:
     texid[TexRole.SPECULAR_COLOR] = pool.get(
@@ -691,7 +686,6 @@ def _material_tables[NRoles: IntVar](
     see_alpha=_see_alpha(derived, min_alpha),
     optics=optics,
     cutoff=cutoff,
-    detail_uv=_detail_uv(mats, len(scene.textures), mapped, report),
     layer_flags=layer_flags,
     surface_ext=surface_ext,
   )
@@ -739,7 +733,18 @@ def _as_int(val: Json, default: int = 0) -> int:
 
 
 _UNWIRED_SURFACE_EXT_KEYS: Final = frozenset(
-  {"role_uv_bits", "triplanar_mode", "triplanar_scale", "triplanar_sharpness", "hex_tiling"}
+  {
+    "role_uv_bits",
+    "triplanar_mode",
+    "triplanar_scale",
+    "triplanar_sharpness",
+    "hex_tiling",
+    "dirt_amount",
+    "dirt_color",
+    "edge_wear",
+    "edge_wear_color",
+    "wetness",
+  }
 )
 
 
@@ -763,24 +768,6 @@ def _apply_surface_ext_override(ext: SurfaceExt, ov: Mapping[str, Json], flags: 
     flags |= int(LayerFlag.THIN_WALLED)
   if "medium_priority" in ov:
     ext.medium_priority = _as_int(ov["medium_priority"])
-  return _apply_surface_ext_procedural(ext, ov, flags)
-
-
-def _apply_surface_ext_procedural(ext: SurfaceExt, ov: Mapping[str, Json], flags: int) -> int:
-  """Applies procedural weathering overrides (dirt, edge wear, wetness) onto `ext`."""
-  for attr, default in (
-    ("dirt_amount", 0.0),
-    ("edge_wear", 0.0),
-    ("wetness", 0.0),
-  ):
-    if attr in ov:
-      setattr(ext, attr, _as_float(ov[attr], default))
-  if "dirt_color" in ov:
-    ext.dirt_color = _as_vec3(ov["dirt_color"], (0.12, 0.09, 0.06))
-  if "edge_wear_color" in ov:
-    ext.edge_wear_color = _as_vec3(ov["edge_wear_color"], (0.75, 0.75, 0.75))
-  if ext.dirt_amount > 0.0 or ext.edge_wear > 0.0 or ext.wetness > 0.0:
-    flags |= int(LayerFlag.PROCEDURAL_DR)
   return flags
 
 
@@ -792,8 +779,8 @@ def _build_surface_ext[NRoles: IntVar](
 ) -> wp.array[SurfaceExt, [int, int]] | None:
   """Builds a `(1, m)` device `SurfaceExt` table from uploaded `Material` properties when any
   material uses F82/tinted `specular_color` (scalar or textured), subsurface / thin-walled
-  translucency, nested dielectric `medium_priority`, or procedural weathering/DR; returns `None`
-  when all materials are default (zero memory and zero kernel/import overhead)."""
+  translucency, or nested dielectric `medium_priority`; returns `None` when all materials are
+  default (zero memory and zero kernel/import overhead)."""
   mats, extras = scene.materials, scene.material_extras
   m = len(mats)
   if m == 0:
@@ -873,40 +860,11 @@ def _see_alpha(derived: DerivedMaterials, min_alpha: Column[np.float32]) -> Colu
 
 
 def _layer_flags[NRoles: IntVar](derived: DerivedMaterials, texid: Rows[np.int32, NRoles]) -> Column[np.int32]:
-  """(m,) LayerFlag bits: the derived ones and the bound coat / detail normal maps (layered
-  tables only)."""
+  """(m,) LayerFlag bits: the derived ones and the bound coat normal map (layered tables only)."""
   flags = derived.layers.flags
   if texid.shape[1] >= NLAYERED_TEXROLE:
     flags = flags | np.where(texid[:, TexRole.COAT_NORMAL] >= 0, int(LayerFlag.COAT_NORMAL_MAP), 0)
-    flags |= np.where(texid[:, TexRole.DETAIL_NORMAL] >= 0, int(LayerFlag.DETAIL_NORMAL), 0)
   return flags.astype(np.int32)
-
-
-def _detail_uv(
-  mats: Materials, ntex: int, mapped: dict[int, dict[str, _Extra]], report: LoadReport
-) -> Matrices[np.float32, 2, 3]:
-  """(m, 2, 3) the detail normal map's UV transform relative to its material's base UVs: D B^-1,
-  D the detail binding's transform, B the material's (its base color slot's, else its first bound
-  slot's of the `ntex` textures: `uv_plans.first_bound_slot`), as affine 3 x 3 maps (identity
-  without a detail map). A singular B (a zero UV scale: every base UV one point) has no inverse:
-  the detail map reads the base UVs (reported)."""
-  out = np.tile(UV_IDENTITY, (len(mats), 1, 1))
-  bound = bound_slots(np.asarray(mats.tex), ntex)
-  first = first_bound_slot(bound)
-  for i, maps in mapped.items():
-    ref = maps.get("geometry_detail_normal")
-    if ref is None:
-      continue
-    base = np.eye(3)
-    if bound[i].any():
-      base[:2] = np.asarray(mats.uv_xform[i, first[i]], np.float64)
-    detail = np.eye(3)
-    detail[:2] = ref.uv_xform
-    if not np.less(np.linalg.cond(base[:2, :2]), _SINGULAR):  # inf for a zero scale
-      report.approx("gpu.material.detail_uv(singular base UV transform: the base's UVs)", mats.names[i])
-      continue
-    out[i] = (detail @ np.linalg.inv(base))[:2]
-  return out.astype(np.float32)
 
 
 @dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
@@ -918,8 +876,7 @@ class InstanceMaterials:
     rgba: (n, 4) instance color, the tint of the material's color (`ColorRule.TINT`: the kernels
       multiply it by the live material table, so `material.base_color` overrides apply).
     alpha: (n,) effective alpha.
-    shading: (n,) ShadingFlag bits (specular curve, clearcoat bytes).
-    curve: (n,) the Unreal specular curve.
+    shading: (n,) ShadingFlag bits (clearcoat bytes, transmissive, unlit, vertex color).
     transmissive: (n,) the material transmits light (ShadingFlag.TRANSMISSIVE).
     coat: (n,) clearcoat weight.
     optics: their shadow transmittance, optics rows and two-sided bits (`optics.compose`).
@@ -930,7 +887,6 @@ class InstanceMaterials:
   rgba: Rows[np.float32, 4]
   alpha: Column[np.float32]
   shading: Column[np.int32]
-  curve: Column[np.bool_]
   transmissive: Column[np.bool_]
   coat: Column[np.float64]
   optics: InstanceOptics
@@ -954,7 +910,6 @@ def instance_materials(scene: Scene, tables: PreparedMaterials) -> InstanceMater
     """The instances' material values (`default` without a material)."""
     return np.where(has_mat, np.asarray(values, np.float64)[mid] if m else 0.0, default)
 
-  curve = has_mat & (per_material(derived.curve, 0.0) != 0.0)
   transmissive = has_mat & (per_material(derived.transmissive, 0.0) != 0.0)
   coat = per_material(derived.coat, 0.0)
   canonical_shading = derived.shading(np.asarray(scene.materials.ext_flags, np.int32))
@@ -970,7 +925,6 @@ def instance_materials(scene: Scene, tables: PreparedMaterials) -> InstanceMater
     rgba=color,
     alpha=shown[:, 3],
     shading=shading,
-    curve=curve,
     transmissive=transmissive,
     coat=coat,
     optics=compose(inputs, matid, ior),

@@ -106,7 +106,6 @@ _EVERY_FIELD = rw.PerWorld(
   material=[
     "base_color",
     "emission_luminance",
-    "mirror",
     "base_metalness",
     "specular_roughness",
     "specular_weight",

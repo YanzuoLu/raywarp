@@ -27,7 +27,6 @@ from raywarp.core.kernels import ambient as ambient_lib
 from raywarp.core.pipeline.upload.options import SceneOptions
 from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import portals as portals_lib
-from raywarp.core.shade.reflections import local_probes as lp_lib
 from raywarp.core.trace.optix.device import params as optix_params
 from raywarp.scene.images import latlong as latlong_img
 from raywarp.scene.images.colorspace import ColorSpace
@@ -354,54 +353,7 @@ def test_usdlux_portal_light_import_and_mis_sampling(tmp_path: Path) -> None:
 
 
 # -------------------------------------------------------------------------------------------------
-# 7. Local Box-Projected Reflection Probes
-# -------------------------------------------------------------------------------------------------
-
-
-def test_local_box_projected_reflection_probe() -> None:
-  """Local box-projected reflection probe captures `128x64x6` GGX prefilter stack and reflects
-  the indoor red ceiling onto a glossy floor with Lagarde parallax correction."""
-  b = rw.SceneBuilder()
-  floor_mat = b.add_material(rw.Material(base_color=(0.9, 0.9, 0.9), base_metalness=1.0, specular_roughness=0.15))
-  ceil_mat = b.add_material(rw.Material(base_color=(0.9, 0.1, 0.1), emission_color=(1.0, 0.05, 0.05), emission_luminance=40.0))
-  wall_mat = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5), specular_roughness=0.9))
-  b.add_instance("box", size=(1.5, 1.5, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=floor_mat)
-  b.add_instance("box", size=(1.5, 1.5, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, 2.05]], material=ceil_mat)
-  b.add_instance("box", size=(0.05, 1.5, 1.1), xform=np.c_[np.eye(3), [-1.5, 0.0, 1.0]], material=wall_mat)
-  b.add_instance("box", size=(0.05, 1.5, 1.1), xform=np.c_[np.eye(3), [1.5, 0.0, 1.0]], material=wall_mat)
-  scene = rw.upload(b.build(), device="cpu")
-  settings = rw.RenderSettings(
-    gi=rw.settings.GI(enabled=False),
-    environment=rw.settings.Environment(enabled=False),
-    reflections=rw.settings.Reflections(enabled=False, local_probes=True),
-    outputs=rw.Outputs.of("hdr"),
-    performance=rw.settings.Performance(traversal="software"),
-  )
-  with wp.ScopedDevice("cpu"):
-    r = rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(16, 16), settings=settings)
-    _set_pose(r, (0.0, -1.0, 0.8), (0.0, 0.4, 0.0))
-    r.set_local_probes(
-      [lp_lib.LocalProbeSpec(pos=(0.0, 0.0, 1.0), box_min=(-1.5, -1.5, -0.2), box_max=(1.5, 1.5, 2.2), blend_margin=0.2)]
-    )
-    r.render()
-    hdr_on = required(r.outputs.hdr).numpy().copy()
-    assert r._local_probes is not None
-    assert r._local_probes.maps.maps[0].prefiltered.depth == 6
-    assert r._local_probes.maps.maps[0].width == 128
-
-    r.update_settings(**{"reflections.local_probes": False})
-    r.render()
-    hdr_off = required(r.outputs.hdr).numpy().copy()
-  assert np.isfinite(hdr_on).all()
-  # Local probe reflects the red emissive ceiling strongly onto the glossy metal floor.
-  mean_on = hdr_on[0, 0].mean(axis=(0, 1))
-  mean_off = hdr_off[0, 0].mean(axis=(0, 1))
-  assert mean_on[0] > 0.5 and mean_on[0] > 3.0 * mean_on[2], f"local probe did not reflect red ceiling: {mean_on}"
-  assert mean_on[0] > mean_off[0] + 0.5
-
-
-# -------------------------------------------------------------------------------------------------
-# 8. 1,000-Light SAOH Light BVH + RIS (No OOM)
+# 7. 1,000-Light SAOH Light BVH + RIS (No OOM)
 # -------------------------------------------------------------------------------------------------
 
 

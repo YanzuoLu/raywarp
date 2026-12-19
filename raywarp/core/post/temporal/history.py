@@ -21,7 +21,6 @@ from raywarp.core.kernels.generic import device_generic
 from raywarp.core.pipeline.frame import Frame
 from raywarp.core.post.temporal.state import (
   TEMPORAL_MOTION16,
-  TEMPORAL_RTAO,
   TEMPORAL_SVGF,
   TEMPORAL_TAA,
   TEMPORAL_TSR,
@@ -250,15 +249,13 @@ def _temporal[NWorld: IntVar, NPixel: IntVar](
   *,
   status: bool,
   svgf: bool = False,
-  rtao: bool = False,
   tsr: bool = False,
   shape: tuple[Int[NWorld], int, int],
   device: wp.Device,
 ) -> Temporal:
   """The `Temporal` struct for `shape` (worlds, cameras, camera pixels per world), the buffers not
   used (1, ..., 1) placeholders (`motion`: the "motion" output, None without it; `status`: its
-  `flow_status` is written; `svgf`: allocate SVGF demodulation buffers; `rtao`: allocate packed
-  geometric normal buffer)."""
+  `flow_status` is written; `svgf`: allocate SVGF demodulation buffers)."""
   nworld, ncam, total = shape
 
   def buffer(shape: tuple[int, ...], dtype: type, *, on: bool) -> AnyDeviceArray:
@@ -283,7 +280,6 @@ def _temporal[NWorld: IntVar, NPixel: IntVar](
   t.specular_rad = buffer((nworld, total), wp.vec3, on=svgf)
   t.diffuse_albedo = buffer((nworld, total), wp.vec3h, on=svgf)
   t.refl_dist = buffer((nworld, total), wp.float16, on=svgf)
-  t.geo_normal_oct = buffer((nworld, total), wp.uint32, on=rtao)
   t.dynamic_mask = buffer((nworld, total), wp.uint8, on=tsr)
   t.flags = 0
   return t
@@ -305,27 +301,24 @@ class History[NWorld: IntVar]:
     status: bool,
     device: wp.Device,
     svgf: bool = False,
-    rtao: bool = False,
     tsr: bool = False,
   ) -> None:
     """Allocates on `device` the state of Features `f` for these worlds and cameras of
     `resolution` (width, height) each (`motion`: the "motion" output, None without it; `status`:
     its `flow_status` output, which reads the previous depths; `svgf`: allocate SVGF demodulation
-    buffers; `rtao`: allocate packed geometric normals for RTAO; `tsr`: allocate dynamic-instance
-    mask for TSR)."""
+    buffers; `tsr`: allocate dynamic-instance mask for TSR)."""
     self.features = f
     self.motion: wp.array[wp.vec2, [int, int]] | wp.array[wp.vec2h, [int, int]] | None = motion
     self.motion_half = bool(motion is not None and wp.types.types_equal(motion.dtype, wp.vec2h))
     self.status = status
     self.svgf = svgf
-    self.rtao = rtao
     self.tsr = tsr
     self.nworld, self.ncam = nworld, ncam
     self.width, self.height = resolution
     self.device = device
     self.total = ncam * self.width * self.height
     self.struct = _temporal(
-      motion, status=status, svgf=svgf, rtao=rtao, tsr=tsr, shape=(nworld, ncam, self.total), device=device
+      motion, status=status, svgf=svgf, tsr=tsr, shape=(nworld, ncam, self.total), device=device
     )
     # Before a first frame the previous cameras are its own (filled by `begin`).
     self._cameras_known = False
@@ -344,17 +337,15 @@ class History[NWorld: IntVar]:
     status: bool,
     resolution: tuple[int, int],
     svgf: bool = False,
-    rtao: bool = False,
     tsr: bool = False,
   ) -> bool:
     """Takes the Features `f` when this state's buffers serve them (the same "motion" output
-    `motion` and its `status`, the same `resolution` (width, height), `svgf`, `rtao` and `tsr`
+    `motion` and its `status`, the same `resolution` (width, height), `svgf` and `tsr`
     storage); False: a new History is needed."""
     if (
       motion is not self.motion
       or status != self.status
       or svgf != self.svgf
-      or rtao != self.rtao
       or tsr != self.tsr
       or (self.width, self.height) != resolution
     ):
@@ -386,7 +377,6 @@ class History[NWorld: IntVar]:
     *,
     taa: bool = False,
     svgf: bool = False,
-    rtao: bool = False,
     tsr: bool = False,
     auto_valid: wp.array[wp.int32, [int, int]] | None = None,
     auto_view: wp.array[float, [int]] | None = None,
@@ -423,7 +413,6 @@ class History[NWorld: IntVar]:
     self.struct.flags = (
       (TEMPORAL_SVGF if svgf else 0)
       | (TEMPORAL_TAA if taa else 0)
-      | (TEMPORAL_RTAO if rtao else 0)
       | (TEMPORAL_TSR if tsr else 0)
       | (TEMPORAL_MOTION16 if self.motion_half else 0)
     )

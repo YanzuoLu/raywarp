@@ -1057,21 +1057,6 @@ def ordered_ref_leaf(
   ...
 
 
-@wp.func_native(
-  "return (wp::uint64)counters.data + (wp::uint64)((worldid % counters.shape[0]) * counters.strides[0]"
-  " + column * counters.strides[1]);"
-)
-def counter_address(
-  # In:
-  counters: wp.array2d[wp.int64],
-  worldid: int,
-  column: int,
-) -> wp.uint64:
-  """Address of world `worldid`'s counter `column` (`kernels/abi/counters.py`), what a counted mesh
-  query adds its counts to."""
-  ...
-
-
 @wp.func
 def ray_aabb(
   # In:

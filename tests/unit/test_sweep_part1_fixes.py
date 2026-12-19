@@ -7,7 +7,6 @@ import warp as wp
 from conftest import whole_table
 
 import raywarp as rw
-from raywarp._base.types import uv_xform
 from raywarp.core.post.display import deferred
 from raywarp.core.post.grading import color
 from raywarp.core.post.sensor import effects as sensor_effects
@@ -18,7 +17,7 @@ from raywarp.core.shade.lights import flood as light_flood
 from raywarp.core.shade.lights import grid as light_grid
 from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.lights import visible as visible_lights
-from raywarp.core.shade.materials import maps, material, octahedral, texture, uv_maps
+from raywarp.core.shade.materials import maps, material, octahedral, texture
 from raywarp.core.trace.accel import meshes as accel_meshes
 from raywarp.core.trace.rays import camera
 
@@ -216,32 +215,6 @@ def test_quat_z2vec_mujoco_wxyz_convention() -> None:
   np.testing.assert_allclose(m_np[2], [0.0, 0.0, 1.0], atol=1e-6)
   np.testing.assert_allclose(m_np[3], [1.0, 0.0, 0.0], atol=1e-6)
   np.testing.assert_allclose(m_np[4], [0.0, np.sqrt(0.5), -np.sqrt(0.5)], atol=1e-6)
-
-
-def test_detail_normal_transform_rotates_and_reflects_without_scaling() -> None:
-  """`_transform_detail_normal` transforms detail `(x, y)` under rotation and mirror while keeping
-  uniform tiling scale invariant."""
-
-  @wp.kernel
-  def run(out: wp.array1d[wp.vec3]) -> None:
-    d = wp.vec3(0.6, 0.2, 0.7745967)
-    # 0: uniform 8x tiling -> unchanged
-    out[0] = uv_maps._transform_detail_normal(uv_xform(8.0, 0.0, 0.0, 0.0, 8.0, 0.0), d)
-    # 1: 90 deg rotation u'=-v, v'=u -> (-d_y, d_x, d_z)
-    out[1] = uv_maps._transform_detail_normal(uv_xform(0.0, -1.0, 0.0, 1.0, 0.0, 0.0), d)
-    # 2: horizontal mirror u'=-u, v'=v -> (-d_x, d_y, d_z)
-    out[2] = uv_maps._transform_detail_normal(uv_xform(-1.0, 0.0, 0.0, 0.0, 1.0, 0.0), d)
-    # 3: singular transform -> unchanged, finite
-    out[3] = uv_maps._transform_detail_normal(uv_xform(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), d)
-
-  out = wp.zeros(4, dtype=wp.vec3, device="cpu")
-  wp.launch(run, dim=1, inputs=[], outputs=[out], device="cpu")
-  got = out.numpy()
-  assert np.isfinite(got).all()
-  np.testing.assert_allclose(got[0], [0.6, 0.2, 0.7745967], atol=1e-6)
-  np.testing.assert_allclose(got[1], [-0.2, 0.6, 0.7745967], atol=1e-6)
-  np.testing.assert_allclose(got[2], [-0.6, 0.2, 0.7745967], atol=1e-6)
-  np.testing.assert_allclose(got[3], [0.6, 0.2, 0.7745967], atol=1e-6)
 
 
 def test_degenerate_ellipsoid_distort_spherical_rect_and_oct_encode() -> None:

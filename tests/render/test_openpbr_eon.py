@@ -258,7 +258,7 @@ def test_live_roughness_replays_without_rebinding(backend):
     renderer.close()
 
 
-_diffuse_lobes = make_shading_lobes(specular_curve=False, clearcoat=False, specular_layers=True, diffuse_roughness=True)
+_diffuse_lobes = make_shading_lobes(clearcoat=False, specular_layers=True, diffuse_roughness=True)
 
 
 @wp.kernel
@@ -302,7 +302,6 @@ def test_no_diffuse_substrate_has_no_eon_lobe(metallic, specular_only, roughness
 
 
 _full_lobes = make_shading_lobes(
-  specular_curve=True,
   clearcoat=True,
   specular_layers=True,
   specular_weight=True,
@@ -319,7 +318,6 @@ def _probe_metal_mix(
   metallics: wp.array[float],
   spec_weight: float,
   reflectance: float,
-  has_curve: bool,
   out_diffuse: wp.array[wp.vec3],
   out_f0: wp.array[wp.vec3],
   out_f90: wp.array[wp.vec3],
@@ -328,19 +326,13 @@ def _probe_metal_mix(
 ):
   i = wp.tid()
   s = Surface()
-  s.bits = (
-    abi_toggles.CLASS_MATERIALS
-    | abi_toggles.CLASS_COAT
-    | abi_toggles.CLASS_LAYERS
-    | (abi_toggles.SCENE_SPECULAR_CURVE if has_curve else 0)
-  )
+  s.bits = abi_toggles.CLASS_MATERIALS | abi_toggles.CLASS_COAT | abi_toggles.CLASS_LAYERS
   s.bits2 = abi_toggles.MAT_SPECULAR_WEIGHT
   s.base_color = wp.vec3(0.95, 0.75, 0.35)
   s.perceptual_roughness = 0.5
   s.reflectance = reflectance
   s.specular_weight = spec_weight
   s.metallic = metallics[i]
-  s.has_specular_curve = has_curve
   s.f90 = wp.vec3(1.0)
   s.alpha = 1.0
   s.diffuse_base_weight = 1.0
@@ -354,8 +346,7 @@ def _probe_metal_mix(
 
 
 @pytest.mark.parametrize("spec_weight", [0.0, 0.5, 1.0])
-@pytest.mark.parametrize("has_curve", [False, True])
-def test_metal_mix_fresnel_energy_conservation_and_continuity(spec_weight: float, has_curve: bool):
+def test_metal_mix_fresnel_energy_conservation_and_continuity(spec_weight: float):
   """`_metal_mix` computes dielectric albedo with its own `f90_d` (no metallic grazing leak) and
   passes unweighted metal `f0_m` to `energy_compensation`, so `metallic -> 1` is continuous and
   compensated specular albedo scales linearly with `specular_weight` on pure metals."""
@@ -370,7 +361,7 @@ def test_metal_mix_fresnel_energy_conservation_and_continuity(spec_weight: float
   wp.launch(
     _probe_metal_mix,
     dim=4,
-    inputs=[ibl.dfg_texture(device), ms, spec_weight, reflectance, has_curve],
+    inputs=[ibl.dfg_texture(device), ms, spec_weight, reflectance],
     outputs=[diff, f0, f90, ec, spec],
     device=device,
   )
@@ -420,7 +411,6 @@ def test_material_lighting_and_layer_bugfixes():
     r.features,
     specular_anisotropy=True,
     clearcoat=True,
-    specular_curve=True,
     specular_weight=True,
     fuzz=True,
     coat_layer=True,
@@ -522,7 +512,7 @@ def test_material_lighting_and_layer_bugfixes():
 
     # 6. make_coverage includes specular_weight and clearcoat in reflected coverage.
     s_hi = Surface()
-    s_hi.bits = toggles.CLASS_MATERIALS | toggles.CLASS_COAT | toggles.CLASS_LAYERS | toggles.SCENE_SPECULAR_CURVE
+    s_hi.bits = toggles.CLASS_MATERIALS | toggles.CLASS_COAT | toggles.CLASS_LAYERS
     s_hi.bits2 = toggles.MAT_SPECULAR_WEIGHT
     s_hi.base_color = wp.vec3(0.5)
     s_hi.perceptual_roughness = 0.2

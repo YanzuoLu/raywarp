@@ -196,8 +196,10 @@ def test_vram_10_category_breakdown_shares_and_top_buffers(cpu_scene: rw.GpuScen
 
 
 def test_explain_dispatch_and_fallback_across_major_gates(cpu_scene: rw.GpuScene[None]) -> None:
-  """`explain_dispatch` and `explain_fallback` classify inline tiers and enumerate every active
-  Wavefront fallback gate (`unlit`, `shadow_budget`, `ies_profiles`, `svgf`, `coat_normal`)."""
+  """`explain_dispatch` and `explain_fallback` classify inline tiers (including AR3-inlined
+  `unlit`, `coat_normal`, `ies_profiles`, and `shadow_budget<=4` on OptiX) and enumerate every
+  active Wavefront fallback gate (`shadow_budget>4`, `coat_normal_map`, `fog`, `svgf`, and
+  software `unlit`/`ies_profiles`)."""
   fast_s = (
     rw.RenderSettings()
     .replace(rw.FAST)
@@ -224,23 +226,31 @@ def test_explain_dispatch_and_fallback_across_major_gates(cpu_scene: rw.GpuScene
     assert "reflections" in d_rich.rich_reasons
     assert d_rich.fallback_reasons == ()
 
-    # Unlit gate.
+    # Unlit gate: inlined on OptiX (`inline_fast`), Wavefront fallback on Software.
     ctx_unlit = dataclasses.replace(base_ctx, effective=dataclasses.replace(base_ctx.effective, unlit=True))
-    fb_unlit = explain_fallback(ctx_unlit, backend="optix")
-    assert "unlit" in fb_unlit
+    assert explain_dispatch(ctx_unlit, backend="optix").tier == "inline_fast"
+    assert explain_fallback(ctx_unlit, backend="optix") == ()
+    assert "unlit" in explain_fallback(ctx_unlit, backend="software")
 
-    # Shadow budget gate (3 casters > max=2).
-    ctx_budget = dataclasses.replace(base_ctx, effective=dataclasses.replace(base_ctx.effective, shadows=True, budget=2))
-    fb_budget = explain_fallback(ctx_budget, backend="optix")
-    assert any(reason.startswith("shadow_budget") for reason in fb_budget)
+    # Shadow budget gate: budget <= 4 is inlined on OptiX; budget > 4 falls back to Wavefront.
+    ctx_budget_in = dataclasses.replace(base_ctx, effective=dataclasses.replace(base_ctx.effective, shadows=True, budget=2))
+    assert explain_fallback(ctx_budget_in, backend="optix") == ()
+    assert any(reason.startswith("shadow_budget") for reason in explain_fallback(ctx_budget_in, backend="software"))
+    ctx_budget_wf = dataclasses.replace(base_ctx, effective=dataclasses.replace(base_ctx.effective, shadows=True, budget=5))
+    assert any(reason.startswith("shadow_budget") for reason in explain_fallback(ctx_budget_wf, backend="optix"))
 
-    # IES profiles gate.
+    # IES profiles: inlined into `inline_rich` on OptiX, Wavefront fallback on Software.
     ctx_ies = dataclasses.replace(base_ctx, effective=dataclasses.replace(base_ctx.effective, ies=True))
-    assert "ies_profiles" in explain_fallback(ctx_ies, backend="optix")
+    d_ies = explain_dispatch(ctx_ies, backend="optix")
+    assert d_ies.tier == "inline_rich"
+    assert "ies_profiles" in d_ies.rich_reasons
+    assert "ies_profiles" in explain_fallback(ctx_ies, backend="software")
 
-    # Coat normal gate.
+    # Coat normal: geometric `coat_normal` is inlined; dedicated `coat_normal_map` falls back.
     ctx_coat = dataclasses.replace(base_ctx, effective=dataclasses.replace(base_ctx.effective, coat_normal=True))
-    assert "coat_normal" in explain_fallback(ctx_coat, backend="optix")
+    assert explain_fallback(ctx_coat, backend="optix") == ()
+    ctx_coat_map = dataclasses.replace(base_ctx, effective=dataclasses.replace(base_ctx.effective, coat_normal_map=True))
+    assert "coat_normal_map" in explain_fallback(ctx_coat_map, backend="optix")
 
     # SVGF gate.
     s_svgf = fast_s.replace(**{"post.denoiser": "svgf"})
@@ -252,10 +262,10 @@ def test_explain_dispatch_and_fallback_across_major_gates(cpu_scene: rw.GpuScene
     ctx_multi = dataclasses.replace(
       base_ctx,
       settings=s_svgf,
-      effective=dataclasses.replace(base_ctx.effective, ies=True, coat_normal=True, unlit=True),
+      effective=dataclasses.replace(base_ctx.effective, fog=True, fuzz=True, coat_normal_map=True),
     )
     multi = explain_fallback(ctx_multi, backend="optix")
-    assert {"unlit", "svgf", "ies_profiles", "coat_normal"} <= set(multi)
+    assert {"svgf", "fog", "fuzz", "coat_normal_map"} <= set(multi)
 
 
 # --- 4. Controlled feature ablation + strict state restoration -----------------------------------

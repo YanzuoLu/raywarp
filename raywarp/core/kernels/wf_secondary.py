@@ -14,9 +14,9 @@ from typing import cast
 import warp as wp
 
 from raywarp.core.kernels import ambient, first_hit, layer, reflections, surface
-from raywarp.core.kernels.abi import counters, toggles
+from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import RUNTIME_LIGHTS
-from raywarp.core.kernels.abi.output_layout import OUT_NORMAL, OUT_POSITION
+from raywarp.core.kernels.abi.output_layout import OUT_POSITION
 from raywarp.core.kernels.abi.rays import FLEX_HIT, Hit, casts_shadow, instance_pose, offset_floor, ray_offset
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays, skipped, vec3hs, vec3s
 from raywarp.core.kernels.abi.tables import batched1d, emission_radiance, exposure_at
@@ -79,7 +79,6 @@ from raywarp.core.kernels.wf_common import (
   write_primary_surface_aovs,
 )
 from raywarp.core.post.grading import color
-from raywarp.core.shade.ao import rtao as rtao_lib
 from raywarp.core.shade.environment.background import make_background
 from raywarp.core.shade.environment.fog import fog_exposure, height_fog_amount
 from raywarp.core.shade.lights import area as area_lights
@@ -87,14 +86,14 @@ from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import ltc, punctual, sources
 from raywarp.core.shade.lights import visible as visible_lights
 from raywarp.core.shade.lights.punctual import Lights
-from raywarp.core.shade.materials import brdf, material
+from raywarp.core.shade.materials import material
 from raywarp.core.shade.materials.evaluate import make_eval_surface
 from raywarp.core.shade.materials.material import LayeredMaterials
-from raywarp.core.shade.materials.octahedral import pack_unit, unpack_unit
+from raywarp.core.shade.materials.octahedral import unpack_unit
 from raywarp.core.shade.shadows import area as area_lib
 from raywarp.core.shade.shadows import budget as shadow_budget
 from raywarp.core.trace.optix.device import trace as rt_trace
-from raywarp.core.trace.rays import camera, primary, seeds
+from raywarp.core.trace.rays import camera, primary
 
 wp.set_module_options(dict(WF_MODULE_OPTIONS))
 
@@ -177,7 +176,7 @@ def make_resolve_budget() -> wp.Kernel:
 
 
 @functools.cache
-def _make_shade_reflection(*, fast: bool, counted: bool = False) -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3B reflection kernel factory)
+def _make_shade_reflection(*, fast: bool) -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3B reflection kernel factory)
   """Unified Stage 3B reflection shading kernel factory (`fast=True`: lean opaque no-fog PBR at
   128 regs; `fast=False`: full fog, translucency, light panels, SVGF reflection distance)."""
   f = WAVEFRONT_FAST_FEATURES if fast else WAVEFRONT_FEATURES
@@ -187,9 +186,9 @@ def _make_shade_reflection(*, fast: bool, counted: bool = False) -> wp.Kernel:  
   relative_emission = material.make_relative_emission(f)
   panel_emissive = None if fast else reflections._make_panel_emissive(f)
   if fast:
-    shade_hit_direct = make_fast_hit_direct_shaper(counted=counted)
+    shade_hit_direct = make_fast_hit_direct_shaper()
   else:
-    _lean, _budgeted, shade_hit_direct = make_direct_shapers(counted=counted)
+    _lean, _budgeted, shade_hit_direct = make_direct_shapers()
   k_name = "shade_reflection_fast" if fast else "shade_reflection"
   max_regs = 128 if fast else None
 
@@ -341,23 +340,22 @@ def _make_shade_reflection(*, fast: bool, counted: bool = False) -> wp.Kernel:  
   return shade_reflection
 
 
-def make_shade_reflection_fast(*, counted: bool = False) -> wp.Kernel:
+def make_shade_reflection_fast() -> wp.Kernel:
   """Lean Stage 3B reflection shading kernel for standard opaque no-fog PBR scenes (`Materials`,
   `WAVEFRONT_FAST_FEATURES`, punctual + headlight direct lighting only, grid-stride)."""
-  return _make_shade_reflection(fast=True, counted=counted)
+  return _make_shade_reflection(fast=True)
 
 
-def make_shade_reflection(*, counted: bool = False) -> wp.Kernel:
+def make_shade_reflection() -> wp.Kernel:
   """Stage 3B reflection shading kernel: shades hits from `ReflectQueue` + `ClosestBatch.vis`
   with single-pass distance/height fog evaluation (grid-stride)."""
-  return _make_shade_reflection(fast=False, counted=counted)
+  return _make_shade_reflection(fast=False)
 
 
-def _build_shade_layer(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified factory)
+def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified factory)
   """Builds the unified Stage 3C translucent layer shading kernel (grid-stride, handling both
   non-budgeted and top-K budgeted shadows via runtime `geo.rt.budget > 0`)."""
   f = WAVEFRONT_FEATURES
-  counting = counted
   eval_surface = make_eval_surface(f)
   shading_lobes = material.lobes_of(f)
   deferred_indirect = surface.make_deferred_indirect(f, traced=True)
@@ -368,7 +366,7 @@ def _build_shade_layer(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, PL
   relative_emission = material.make_relative_emission(f)
   write_hit = first_hit.make_write_hit(f)
   eval_primary_ray, _eval_pixel_cone = make_camera_dispatch()
-  shade_direct_lean, shade_direct_budgeted, _shade_hit = make_direct_shapers(counted=counting)
+  shade_direct_lean, shade_direct_budgeted, _shade_hit = make_direct_shapers()
 
   @wp.kernel(name="shade_layer", **wf_kernel_options(max_registers=None))
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
@@ -456,8 +454,6 @@ def _build_shade_layer(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, PL
         done = True
 
       if not done:
-        if wp.static(counting):
-          counters.add(geo, worldid, wp.static(counters.LAYERS), 1)
         point = origin + direction * hit.dist
         opt_hit = _optics_hit(geo, worldid, hit)
         prio = _wf_medium_priority(geo, mats, worldid, hit.instance_id)
@@ -649,8 +645,6 @@ def _build_shade_layer(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, PL
               if base_w > 0.0:
                 w_base = wp.cw_mul(base_weight, layer_scale)
                 if wp.length_sq(w_base) > 0.0:
-                  if wp.static(counting):
-                    counters.add(geo, worldid, wp.static(counters.REFLECTION), 1)
                   _push_reflect_ray(
                     rq,
                     refl_cb,
@@ -671,8 +665,6 @@ def _build_shade_layer(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, PL
               if coat_w > 0.0:
                 w_coat = wp.cw_mul(coat_weight, layer_scale)
                 if wp.length_sq(w_coat) > 0.0:
-                  if wp.static(counting):
-                    counters.add(geo, worldid, wp.static(counters.REFLECTION), 1)
                   _push_reflect_ray(
                     rq,
                     refl_cb,
@@ -734,10 +726,10 @@ def _build_shade_layer(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, PL
 
 
 @functools.cache
-def make_shade_layer(*, counted: bool = False) -> wp.Kernel:
+def make_shade_layer() -> wp.Kernel:
   """Stage 3C unified translucent layer shading kernel (supports both non-budgeted and top-K
   budgeted shadow paths at runtime, eliminating the duplicate `shade_layer_budgeted` module)."""
-  return _build_shade_layer(counted=counted)
+  return _build_shade_layer()
 
 
 @functools.cache
@@ -747,7 +739,7 @@ def make_area_primary_emit() -> wp.Kernel:
   cell_source = cast(
     "sources.Source[int]",
     sources.make_source(
-      nlight=RUNTIME_LIGHTS, culling=True, cap=0, has_spot=True, ies=True, columns=(-1, -1), bound=f.bound
+      nlight=RUNTIME_LIGHTS, culling=True, cap=0, has_spot=True, ies=True, bound=f.bound
     ),
   )
   cell_begin, cell_light_of = cell_source.begin, cell_source.light_of
@@ -1100,101 +1092,6 @@ def make_area_reduce() -> wp.Kernel:
     area_lib.write_sums(launch, worldid, adr, soft, hard, total, state)
 
   return area_reduce
-
-
-@functools.cache
-def make_rtao_emit() -> wp.Kernel:
-  """Emits 1-spp cosine-weighted short hemisphere RTAO rays into `ShadowBatch` (direct mode)."""
-
-  @wp.kernel(**wf_kernel_options(max_registers=64))
-  def rtao_emit(
-    # In:
-    out: OutputArrays,
-    launch: rtao_lib.RtaoLaunch,
-    first: int,
-    cnt: int,
-    # Out:
-    sq: ShadowBatch,
-  ):
-    """Packs one 1-spp RTAO visibility ray per pixel for direct `trace_shadow_batch`."""
-    i = wp.tid()
-    if i >= cnt:
-      return
-    unit = first + i
-    worldid = unit // launch.npix
-    adr = unit - worldid * launch.npix
-    if skipped(out, worldid):
-      sq.ray0[i] = wp.vec4(0.0)
-      sq.accum_hdr[i] = wp.vec3(1.0)
-      return
-    normal = rtao_lib._read_vec3(out, wp.static(OUT_NORMAL), out.table.normal, out.table.normal16, worldid, adr)
-    n2 = wp.length_sq(normal)
-    if n2 <= 1.0e-12:
-      sq.ray0[i] = wp.vec4(0.0)
-      sq.accum_hdr[i] = wp.vec3(1.0)
-      return
-    n = normal * (1.0 / wp.sqrt(n2))
-    pos = rtao_lib._read_vec3(out, wp.static(OUT_POSITION), out.table.position, out.table.position16, worldid, adr)
-    ng = n
-    if launch.geo_normal_oct.shape[1] == launch.npix:
-      oct_val = launch.geo_normal_oct[worldid, adr]
-      if oct_val != wp.uint32(0):
-        ng = unpack_unit(oct_val)
-    t, b = brdf.orthonormal_basis(n)
-    pixel_hash = wp.uint32(seeds.pixel_seed(launch.seed[0], worldid, adr))
-    frame_idx = launch.frame[worldid % launch.frame.shape[0]]
-    u = brdf.r2_sample_2d(pixel_hash, frame_idx)
-    phi = wp.static(2.0 * wp.pi) * u[0]
-    cos_theta = wp.sqrt(wp.clamp(1.0 - u[1], 0.0, 1.0))
-    sin_theta = wp.sqrt(wp.clamp(u[1], 0.0, 1.0))
-    direction = wp.normalize(t * (sin_theta * wp.cos(phi)) + b * (sin_theta * wp.sin(phi)) + n * cos_theta)
-    d_ng = wp.dot(direction, ng)
-    if d_ng < 0.0:
-      direction = direction - ng * (2.0 * d_ng)
-      d_ng = -d_ng
-    if d_ng < 0.02:
-      direction = wp.normalize(direction + ng * (0.02 - d_ng))
-    pos_scale = 1.0 + wp.length(pos)
-    eps = wp.where(
-      out_half(out.half, wp.static(OUT_POSITION)),
-      wp.max(2.5e-3, 2.5e-3 * pos_scale),
-      wp.max(1.0e-4, 1.0e-4 * pos_scale),
-    )
-    org = pos + ng * eps
-    sq.accum_hdr[i] = wp.vec3(0.0)
-    sq.ray0[i] = wp.vec4(org[0], org[1], org[2], launch.radius)
-    sq.weight[i] = wp.vec3(1.0, 0.0, 0.0)
-    sq.meta[i] = wp.vec3i(worldid & wp.static(WORLD_MASK), i, wp.cast(pack_unit(direction), wp.int32))
-
-  return rtao_emit
-
-
-@functools.cache
-def make_rtao_reduce() -> wp.Kernel:
-  """Copies 1-spp RTAO visibility from `ShadowBatch.accum_hdr` into `RtaoLaunch.raw_ao`."""
-
-  @wp.kernel(**wf_kernel_options(max_registers=64))
-  def rtao_reduce(
-    # In:
-    out: OutputArrays,
-    sq: ShadowBatch,
-    first: int,
-    cnt: int,
-    # Out:
-    launch: rtao_lib.RtaoLaunch,
-  ):
-    """Stores direct-mode binary visibility (1 = unoccluded, 0 = occluded) into `launch.raw_ao`."""
-    i = wp.tid()
-    if i >= cnt:
-      return
-    unit = first + i
-    worldid = unit // launch.npix
-    adr = unit - worldid * launch.npix
-    if skipped(out, worldid):
-      return
-    launch.raw_ao[worldid, adr] = wp.float16(sq.accum_hdr[i][0])
-
-  return rtao_reduce
 
 
 # ---------------------------------------------------------------------------

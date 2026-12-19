@@ -10,7 +10,6 @@
   luminaire diffusers to `(1, 1, 1)` while preserving physical RGB transmittance on regular glass.
 - W7-1 P0-2 & W7-2 BUG-P2-2: capped light remainder uses pure `visible_share` (zero 0.5 floor
   ghost-light bleed through opaque walls), matching between SW Inline Rich and Wavefront.
-- W7-4 P1-2: `RaywarpExt(mirror=1.0)` preserves mirror reflectance when `reflections.enabled=False`.
 - W7-4 P1-4 & W7-2 BUG-P2-1: `aa.spp=2` renders all 4 sub-pixel samples symmetrically on SW Inline
   and Wavefront (zero 0.5-px shift / aliasing on coplanar textured interiors).
 - W7-4 P1-8: `tests/optix_backend/test_optix.py` imports cleanly against `thin_programs`.
@@ -312,41 +311,6 @@ def test_w7_1_p0_2_and_p2_2_capped_remainder_no_wall_bleed_parity(monkeypatch: p
   assert float(rgb_wf[..., :3].mean()) < 15.0, f"ghost wall bleed on Wavefront: mean={rgb_wf[..., :3].mean():.1f}"
   max_diff = int(np.abs(rgb_inline.astype(np.int32) - rgb_wf.astype(np.int32)).max())
   assert max_diff <= 2, f"SW Inline vs Wavefront remainder parity mismatch: max={max_diff}"
-
-
-def test_w7_4_p1_2_mirror_reflectance_when_reflections_disabled() -> None:
-  """`RaywarpExt(mirror=1.0)` raises direct specular F0 even when `reflections.enabled=False`."""
-
-  def _render_sphere(mirror: float) -> np.ndarray:
-    b = SceneBuilder()
-    mat = Material(base_color=(0.35, 0.35, 0.4), specular_roughness=0.25, ext=RaywarpExt(mirror=mirror))
-    mid = b.add_material(mat)
-    b.add_instance(InstanceKind.SPHERE, xform=_tx((0.0, 0.0, 0.5)), size=(0.4, 0.4, 0.4), material=mid)
-    b.add_camera("cam", Camera(xform=_look_xform((0.0, -2.0, 0.6), (0.0, 0.0, 0.5)), focal_length=24.0))
-    scene = b.build()
-    cfg = rw.RenderSettings().replace(
-      {
-        "aa.mode": "none",
-        "aa.spp": 1,
-        "gi.enabled": False,
-        "reflections.enabled": False,
-        "lighting.camera_light": True,
-        "exposure.mode": "manual",
-        "exposure.ev100": 1.0,
-        "performance.traversal": "software",
-      }
-    )
-    gpu = rw.upload(scene, device="cpu")
-    r = rw.Renderer(gpu, nworld=1, resolution=(32, 32), settings=cfg)
-    try:
-      return r.render().rgb.numpy().copy()
-    finally:
-      r.close()
-
-  diffuse = _render_sphere(0.0)
-  mirror = _render_sphere(1.0)
-  max_diff = int(np.abs(mirror.astype(np.int32) - diffuse.astype(np.int32)).max())
-  assert max_diff > 10, f"mirror=1.0 should visibly boost specular F0 with reflections off (diff={max_diff})"
 
 
 def test_w7_4_p1_4_and_p2_1_spp2_sw_inline_vs_wavefront_parity(monkeypatch: pytest.MonkeyPatch) -> None:

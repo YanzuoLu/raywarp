@@ -1373,7 +1373,6 @@ def measure_memory[S](renderer: Renderer[S], *, top_n: int = 12) -> MemoryBreakd
   gi_roots: list[tuple[str, object]] = [
     ("baked", renderer._baked),  # noqa: SLF001
     ("tables.no_gi", renderer._tables.no_gi),  # noqa: SLF001
-    ("local_probes", renderer._local_probes),  # noqa: SLF001
   ]
   if wavefront is not None:
     gi_roots.append(("wavefront.gi_buf", getattr(wavefront, "_gi_buf", None)))
@@ -1427,7 +1426,6 @@ def measure_memory[S](renderer: Renderer[S], *, top_n: int = 12) -> MemoryBreakd
     ("imaging", renderer._imaging),  # noqa: SLF001
     ("contact_ao.proxies", renderer._proxies),  # noqa: SLF001
     ("area_shadows", renderer._area),  # noqa: SLF001
-    ("rtao", renderer._rtao),  # noqa: SLF001
     ("svgf", renderer._svgf),  # noqa: SLF001
     ("decals", renderer._decals),  # noqa: SLF001
     ("sensor", renderer._sensor),  # noqa: SLF001
@@ -1574,7 +1572,6 @@ def _run_profiled_frame[S](
           renderer._rig.rot,  # noqa: SLF001
           taa=renderer.settings.taa_enabled(),
           svgf=renderer.settings.svgf_enabled(),
-          rtao=renderer.settings.rtao_enabled(),
         )
 
     with timer.stage("accel_update"):
@@ -1583,18 +1580,14 @@ def _run_profiled_frame[S](
 
     with timer.stage("gi_bakes"):
       ctx = renderer._bake(ctx, frame)  # noqa: SLF001
-      ctx = renderer._ensure_local_probes(ctx, frame)  # noqa: SLF001
 
     with timer.stage("primary_trace"):
-      if renderer.features.counters:
-        renderer._tables.counters.zero_()  # noqa: SLF001
       backend.launch(ctx, frame, seed)
 
     with timer.stage("area_shadows"):
       renderer._run_area(ctx, frame, seed)  # noqa: SLF001
 
     with timer.stage("imaging_display"):
-      renderer._run_rtao(ctx, frame, seed)  # noqa: SLF001
       renderer._run_svgf(ctx, frame)  # noqa: SLF001
       renderer._run_decals(frame)  # noqa: SLF001
       renderer._run_imaging(frame)  # noqa: SLF001
@@ -1694,9 +1687,7 @@ def _scene_feature_presence[S](renderer: Renderer[S]) -> tuple[bool, bool, int, 
   scene_has_reflective = (
     caps.has_reflective
     or eff.orm_map
-    or sc.has_mirror
     or sc.clearcoat
-    or static_caps.has_mirror
     or static_caps.min_roughness < max_r
     or (0.5 < max_r and static_caps.has_default_mat)
   )
@@ -1736,7 +1727,7 @@ def _measure_utilization[S](
         ),
         aa=AntiAliasing(spp=1, mode="none", tsr="off", scale=1.0),
         shadows=Shadows(enabled=False, filter="off", samples=1, area_rays=0),
-        lighting=dataclasses.replace(orig_settings.lighting, contact_ao=0.0, rtao=False),
+        lighting=dataclasses.replace(orig_settings.lighting, contact_ao=0.0),
         environment=orig_settings.environment,
         reflections=Reflections(enabled=False),
         transparency=Transparency(enabled=False),
@@ -1876,7 +1867,7 @@ def _run_ablation_attribution[S](  # noqa: C901, PLR0915 (controlled multi-step 
     outputs=Outputs.of("depth"),
     aa=AntiAliasing(spp=1, mode="none", tsr="off", scale=1.0),
     shadows=Shadows(enabled=False, filter="off", samples=1, area_rays=0) if has_shadows else orig_settings.shadows,
-    lighting=dataclasses.replace(orig_settings.lighting, contact_ao=0.0, rtao=False),
+    lighting=dataclasses.replace(orig_settings.lighting, contact_ao=0.0),
     environment=orig_settings.environment,
     reflections=Reflections(enabled=False) if has_refl else orig_settings.reflections,
     transparency=Transparency(enabled=False) if has_glass else orig_settings.transparency,
@@ -1948,11 +1939,10 @@ def _run_ablation_attribution[S](  # noqa: C901, PLR0915 (controlled multi-step 
       cur = dataclasses.replace(cur, transparency=orig_settings.transparency)
       steps.append(("glass_transmission", cur, f"max_layers={orig_settings.transparency.max_layers}"))
 
-    # Step 7: Contact AO / RTAO.
-    if orig_settings.lighting.contact_ao > 0.0 or orig_settings.lighting.rtao:
+    # Step 7: Contact AO.
+    if orig_settings.lighting.contact_ao > 0.0:
       cur = dataclasses.replace(cur, lighting=orig_settings.lighting)
-      ao_tag = "RTAO + Contact AO" if orig_settings.lighting.rtao else f"contact_ao={orig_settings.lighting.contact_ao:.2f}"
-      steps.append(("contact_ao", cur, ao_tag))
+      steps.append(("contact_ao", cur, f"contact_ao={orig_settings.lighting.contact_ao:.2f}"))
 
     # Step 8: AA (non-TSR) + Auto-Exposure + Grading + Sensor + Full Outputs.
     need_display_step = (
@@ -1966,8 +1956,6 @@ def _run_ablation_attribution[S](  # noqa: C901, PLR0915 (controlled multi-step 
     if need_display_step:
       aa_no_tsr = dataclasses.replace(orig_settings.aa, tsr="off", scale=1.0)
       step_outputs = orig_settings.outputs
-      if aa_no_tsr.fxaa_enabled() and step_outputs.depth is None:
-        step_outputs = dataclasses.replace(step_outputs, depth=orig_settings.outputs.depth)
       cur = dataclasses.replace(
         cur,
         aa=aa_no_tsr,

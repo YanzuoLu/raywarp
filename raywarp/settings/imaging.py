@@ -178,13 +178,12 @@ def deferred(
   sss: float = 0.0,
   dof: float = 0.0,
   denoiser: bool = False,
-  rtao: bool = False,
   taa: bool = False,
   soft_filter: bool = False,
 ) -> bool:
   """Whether these settings read the frame's HDR image (the deferred display pass): automatic
   exposure, chromatic aberration, the grading, the contact AO, the soft area shadows, HDR bloom,
-  screen-space SSS, post linear-HDR DoF, temporal denoising (SVGF), ray-traced AO (RTAO), TAA or
+  screen-space SSS, post linear-HDR DoF, temporal denoising (SVGF), TAA or
   1-ray blocker-distance penumbra filtering (the render kernels' display is the plain transform: a
   look change compiles no render kernel)."""
   return (
@@ -198,7 +197,6 @@ def deferred(
     or sss > 0.0
     or dof > 0.0
     or denoiser
-    or rtao
     or taa
     or soft_filter
   )

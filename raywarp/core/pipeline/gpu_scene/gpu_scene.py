@@ -49,7 +49,6 @@ from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.shade.environment import envmap as envmap_lib
 from raywarp.core.shade.lights.ies import IesLights
 from raywarp.core.shade.lights.portals import HostPortals
-from raywarp.core.shade.reflections.local_probes import LocalProbeSpec
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.types import NO_ENVIRONMENT, EnvironmentId, MeshId
 
@@ -431,7 +430,6 @@ class TextureSlots:
   diffuse_roughness: bool = False
   layered: bool = False  # an anisotropy strength or fuzz map (TexRole.ANISOTROPY / FUZZ)
   coat_normal: bool = False  # a coat normal map (TexRole.COAT_NORMAL)
-  detail_normal: bool = False  # a detail normal map (TexRole.DETAIL_NORMAL)
   specular_color: bool = False  # an OpenPBR F82/specular tint map (TexRole.SPECULAR_COLOR)
 
 
@@ -445,7 +443,6 @@ class LayerTables:
     coat_darkening: (m,) OpenPBR coat darkening (0: none).
     wrap: (m,) cloth wrapped-diffuse width.
     wrap_tint: (m, 3) the cloth's subsurface tint.
-    detail_uv: (m, 2, 3) the detail normal map's UV transform on the base UVs.
     flags: (m,) LayerFlag bits.
     mesh_tangent: (nnormal + 1,) packed uint32 octahedral per-vertex UV tangents + 1-bit handedness
       addressed like the meshes' normals, or None (no anisotropic material).
@@ -454,7 +451,6 @@ class LayerTables:
   coat_darkening: np.ndarray[[int], np.dtype[np.float32]]
   wrap: np.ndarray[[int], np.dtype[np.float32]]
   wrap_tint: np.ndarray[[int, 3], np.dtype[np.float32]]
-  detail_uv: np.ndarray[[int, 2, 3], np.dtype[np.float32]]
   flags: np.ndarray[[int], np.dtype[np.int32]]
   mesh_tangent: np.ndarray[[int], np.dtype[np.uint32]] | None = None
 
@@ -498,8 +494,6 @@ class PreparedMaterialCapabilities:
   alpha_cutout: bool
   alpha_map: bool
   has_alpha: bool
-  has_mirror: bool
-  specular_curve: bool
   clearcoat: bool
   transmissive: bool
   vertex_colors: bool
@@ -520,7 +514,6 @@ class Capabilities:
       when "instance.material" is declared per world (None: no prepared superset).
     has_alpha: a rendered instance, material or deformable is translucent (0 < alpha < 1).
     alpha_map: a base color or opacity texture of a rendered material has texels with alpha < 1.
-    has_mirror: a rendered material has mirror reflectance > 0 (`ext.mirror`, `mat_reflectance`).
     has_spot: the scene has spot lights.
     has_area_lights: a light has a `light.shape` (lighting.area_lights="ltc").
     visible_lights: an area light has no geometry of its own (camera rays see its surface:
@@ -530,7 +523,6 @@ class Capabilities:
     world_uv: a rendered material projects its UVs from the world position (`material.uv_world`).
     physical_emission: material emission is radiance [nits] (host scenes), not display-relative
       (MuJoCo: emission 1 shows the base color at full brightness whatever the exposure).
-    specular_curve: a rendered instance has ShadingFlag.SPECULAR_CURVE (Unreal specular).
     transmissive: a rendered instance has ShadingFlag.TRANSMISSIVE (`transmission_weight` > 0).
     light_panels: a rendered instance's emission is also a light (`light_instance`).
     alpha_cutout: a rendered material has a cutoff on an opacity map ("material.alpha_cutoff").
@@ -549,7 +541,6 @@ class Capabilities:
   prepared_materials: PreparedMaterialCapabilities | None = None
   has_alpha: bool = False
   alpha_map: bool = False
-  has_mirror: bool = False
   has_spot: bool = False
   has_area_lights: bool = False
   visible_lights: bool = False
@@ -557,7 +548,6 @@ class Capabilities:
   uv_maps: bool = False
   world_uv: bool = False
   physical_emission: bool = False
-  specular_curve: bool = False
   transmissive: bool = False
   light_panels: bool = False
   alpha_cutout: bool = False
@@ -1056,7 +1046,6 @@ class GpuScene[S]:
   layers: LayerTables | None = None
   dynamic_textures: DynamicTextureBank | None = None
   portals: HostPortals = dataclasses.field(default_factory=HostPortals.empty)
-  local_probes: tuple[LocalProbeSpec, ...] = ()
   light_tex_id: np.ndarray[[int], np.dtype[np.int32]] | None = None
   light_link_mask: np.ndarray[[int], np.dtype[np.uint64]] | None = None
   shadow_link_mask: np.ndarray[[int], np.dtype[np.uint64]] | None = None

@@ -51,7 +51,6 @@ LAYERED_INPUTS: Final = (
   "fuzz_color",
   "fuzz_roughness",
   "geometry_coat_normal",
-  "geometry_detail_normal",
   "specular_color",
 )
 # Every extra input with a texture role (rendered: never reported as a dropped texture).
@@ -126,9 +125,7 @@ class DerivedMaterials:
       packing.
     coat_roughness: (m,) `coat_roughness`.
     layers: the layered lobes' values (`Layers`).
-    curve: (m,) `ext.flags` has SPECULAR_CURVE.
     transmissive: (m,) `transmission_weight` > 0.
-    mirror: (m,) `ext.mirror`.
     subsurface_weight: (m,) OpenPBR `subsurface_weight` in `[0, 1]` (per-material SSS mask).
     alpha: per material, opacity / cutoff / translucency.
   """
@@ -144,17 +141,14 @@ class DerivedMaterials:
   emission_tint: Rows[np.float32, 3]
   coat: Column[np.float64]
   coat_roughness: Column[np.float64]
-  curve: Column[np.bool_]
   transmissive: Column[np.bool_]
-  mirror: Column[np.float32]
   subsurface_weight: Column[np.float32]
   alpha: tuple[Alpha, ...]
   layers: Layers
 
   def shading(self, flags: Column[np.int32]) -> Column[np.int32]:
     """Canonical per-material shading bits, including independently selectable vertex colors."""
-    bits = np.where(self.curve, int(ShadingFlag.SPECULAR_CURVE), 0).astype(np.int64)
-    bits |= np.where(self.transmissive, int(ShadingFlag.TRANSMISSIVE), 0)
+    bits = np.where(self.transmissive, int(ShadingFlag.TRANSMISSIVE), 0).astype(np.int64)
     bits |= np.where((flags & int(MaterialFlags.DIELECTRIC_SPECULAR_LEVEL)) != 0, int(ShadingFlag.DIELECTRIC_SPECULAR_LEVEL), 0)
     bits |= np.where((flags & int(MaterialFlags.VERTEX_COLOR)) != 0, int(ShadingFlag.VERTEX_COLOR), 0)
     bits |= np.where((flags & int(MaterialFlags.UNLIT)) != 0, int(ShadingFlag.UNLIT), 0)
@@ -201,9 +195,7 @@ def derive(mats: Materials, extras: MaterialExtras, report: LoadReport, *, volum
     emission_tint=tint,
     coat=np.clip(np.asarray(mats.coat_weight, np.float64), 0.0, 1.0),
     coat_roughness=np.asarray(mats.coat_roughness, np.float64),
-    curve=_has_flag(mats, MaterialFlags.SPECULAR_CURVE),
     transmissive=np.asarray(mats.transmission_weight) > 0.0,
-    mirror=np.asarray(mats.ext_mirror, np.float32),
     subsurface_weight=subsurface_weight,
     alpha=alpha,
     layers=_layers(mats, extras),
@@ -387,8 +379,7 @@ def _reflectance(weight: Array, ior_scale: Column[np.float64]) -> Column[np.floa
   """(m,) the dielectric reflectance r = min(sqrt(w / 4) x ior_scale, 2.5) of `specular_weight` w
   (float64, rounded once; `core/pipeline/derive/fields.py`'s kernel computes the same).
 
-  sqrt(w / 4) is exactly the level s of w = 4 s^2 (MuJoCo, OmniPBR), and with SPECULAR_CURVE
-  (eta = 1.5, IOR factor exactly 1) the Unreal curve sqrt(s / 2) of w = 2 s."""
+  sqrt(w / 4) is the level s of w = 4 s^2 (MuJoCo, OmniPBR)."""
   return np.minimum(np.sqrt(weight / 4.0) * ior_scale, MAX_REFLECTANCE).astype(np.float32)
 
 
@@ -461,13 +452,12 @@ def _report(mats: Materials, extras: MaterialExtras, report: LoadReport, *, coup
 
 
 def _report_specular_weight(mats: Materials, report: LoadReport) -> None:
-  """Reports the approximations of a `specular_weight` other than 0 or 1 under neither the
-  SPECULAR_CURVE nor the DIELECTRIC_SPECULAR_LEVEL law."""
+  """Reports the approximations of a `specular_weight` other than 0 or 1 outside the
+  DIELECTRIC_SPECULAR_LEVEL law."""
   w = np.asarray(mats.specular_weight, np.float64)
   metal = np.asarray(mats.base_metalness)
   mapped_metal = np.asarray(mats.tex[:, Slot.BASE_METALNESS]) >= 0
-  laws = MaterialFlags.SPECULAR_CURVE | MaterialFlags.DIELECTRIC_SPECULAR_LEVEL
-  weighted = (w != 1.0) & (w > 0.0) & ~_has_flag(mats, laws)
+  weighted = (w != 1.0) & (w > 0.0) & ~_has_flag(mats, MaterialFlags.DIELECTRIC_SPECULAR_LEVEL)
   _flag(
     mats,
     report,

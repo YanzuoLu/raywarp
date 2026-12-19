@@ -235,8 +235,8 @@ _TAA_APRON: Final = 18
 _TAA_APRON_N: Final = 324
 _TAA_BLOCK_DIM: Final = 256
 # 2 * _TAA_BLOCK_DIM so every cooperative `while k < _TAA_SMEM_N` fill runs the exact
-# same iteration count on all 256 CUDA lanes (Warp's `tile_element_assign` emits
-# `WP_TILE_SYNC()` on every write, so a non-multiple-of-256 loop deadlocks CUDA!).
+# same iteration count on all 256 CUDA lanes (Warp's `tile_element_assign` emits a
+# block-wide tile sync on every write, so a non-multiple-of-256 loop deadlocks CUDA!).
 _TAA_SMEM_N: Final = 512
 
 
@@ -462,7 +462,7 @@ def deferred_taa_display(  # noqa: C901, PLR0915 (16x16 smem-tiled fused TAA + A
     return
 
   # Phase 2: cooperative load of 18x18 HDR -> optional bilateral AO -> log-compress -> YCoCg smem.
-  # 100% block-uniform loop (`_TAA_SMEM_N = 2 * _TAA_BLOCK_DIM`) so Warp's per-write `WP_TILE_SYNC`
+  # 100% block-uniform loop (`_TAA_SMEM_N = 2 * _TAA_BLOCK_DIM`) so Warp's per-write tile barrier
   # never executes under divergent lane masks on CUDA.
   k = lane
   while k < wp.static(_TAA_SMEM_N):

@@ -125,7 +125,7 @@ def test_renderer_profile_tracks_active_worlds_and_optional_passes(gpu_scene: rw
       **{
         "performance.traversal": "software",
         "outputs": rw.Outputs.of("rgb", "depth", "motion"),
-        "aa.mode": "fxaa",
+        "sensor.noise": True,
       }
     )
   )

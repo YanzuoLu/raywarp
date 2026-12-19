@@ -61,7 +61,6 @@ WARP_MODULES: Final = frozenset({
   "raywarp.core.pipeline.worlds.optics",
   "raywarp.core.pipeline.worlds.tables",
   "raywarp.core.pipeline.worlds.validator_kernels",
-  "raywarp.core.post.aa.fxaa",
   "raywarp.core.post.aa.taa",
   "raywarp.core.post.aa.tsr",
   "raywarp.core.post.decals",

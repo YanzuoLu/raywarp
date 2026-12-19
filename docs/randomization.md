@@ -111,7 +111,6 @@ trip, and a captured CUDA graph keeps replaying.
 | texture swap, UV offset / rotation, hue, contrast, repeat | `material=["texture", "tex_variation", "tex_affine", "tex_repeat"]`, `rw.randomize` | W F | among the scene's textures; no texture copy |
 | live runtime GPU textures | `rw.DynamicTexture`, `rw.DynamicTextureBank` | R F | in-place `wp.array` / zero-copy `torch.Tensor` updates with GPU mipmaps (CUDA-graph safe) |
 | projected OBB decals | `rw.make_decal`, `r.set_decals(decals)` | W F | 16x16 tile-binned linear-HDR decals: `(K,)` shared or `(nworld, K)` per world, in-place graph-safe |
-| procedural weathering | `SurfaceExt` (`dirt_amount`, `edge_wear`, `wetness`) | R | noise-free curvature/cavity/slope weathering (`LayerFlag.PROCEDURAL_DR`, zero cost when inactive) |
 
 ### Lighting and scene
 
@@ -160,7 +159,7 @@ r.render(sim)
 
 Worlds not requested keep their GI. Their light colours, strengths, on / off and environment
 intensity still follow every frame, without rays. When re-randomising static geometry/materials
-between episodes, call `r.reset_worlds(ids_or_mask)` to clear motion, TAA/TSR, SVGF, RTAO,
+between episodes, call `r.reset_worlds(ids_or_mask)` to clear motion, TAA/TSR, SVGF,
 locked auto-exposure, sensor noise, and GI relight in one zero-sync call (even without an explicit
 reset, SVGF `prev_mat` + coherent-shift rejection and zero-sync GPU camera-cut detection suppress
 temporal ghosting; see [resetting temporal state](robotics.md#reset-episode-temporal-state-rendererreset_worlds)).
