@@ -374,6 +374,34 @@ class WavefrontGiRays:
     self._prepare_structures = prepare_structures
     self._last_prepared: tuple[int, int, int] | None = None
 
+  def prepare(self, n_rays: int) -> None:
+    """Eagerly builds the thin OptiX pipeline, allocates probe scratch, and loads GI probe
+    Warp modules outside a CUDA graph capture (when a disk-cached GI bake skips `probe()` on
+    Frame 0 while periodic `gi.update_every > 0` or dynamic shared GI will run inside capture)."""
+    if n_rays <= 0:
+      return
+    if hasattr(self.wf.tracer, "pipeline"):
+      self.wf.tracer.pipeline()
+    caps = self.wf._cached_caps(self.ctx)
+    bvh = self.ctx.light_bvh
+    light_cap = self.ctx.effective.light_cap
+    if bvh is not None and self.ctx.scene.nlight > 128:
+      probe_casters = min(caps.n_casters, bvh.ndir + wf_gi.GI_BVH_RIS_SAMPLES)
+    else:
+      probe_casters = min(caps.n_casters, light_cap) if light_cap > 0 else caps.n_casters
+    sh_mult = max(1, probe_casters)
+    batch = max(1, min(n_rays, (1 << 17) // max(1, sh_mult // 4)))
+    self.wf._gi_scratch().ensure(batch, batch * sh_mult, need_probe=True)
+    for k in (
+      wf_gi.make_probe_init(),
+      wf_gi.make_probe_emit(),
+      wf_gi.make_probe_shade_step(),
+      wf_gi.make_probe_write_out(),
+      _set_count_kernel,
+      reset_counter_kernel,
+    ):
+      wp.load_module(k.module, device=self.wf.device)
+
   def _ensure_structures(self, source: Frame, colors: wp.array[wp.vec4, [int, int]]) -> None:
     """Prepares backend acceleration structures once per `(source, colors)` pair within this
     `WavefrontGiRays` lifetime (avoids redundant IAS rebuilds across relight/slot loops)."""

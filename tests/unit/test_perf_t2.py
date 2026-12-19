@@ -804,6 +804,7 @@ def test_optix_scene_static_pose_skip() -> None:
   sc._worlds_hfield_rev = 0
   sc._can_fuse_world_setup = False
   sc.bounds_members = False
+  sc.translucent_aabb = None
 
   writes = 0
   builds = 0

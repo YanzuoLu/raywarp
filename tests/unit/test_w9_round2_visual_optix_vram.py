@@ -738,3 +738,55 @@ def test_p0_coat_normal_map_routes_to_inline_rich() -> None:
         assert info.tier == "inline_rich", f"{preset_name} fell back: {info}"
         assert info.fallback_reasons == ()
         assert "coat_normal_map" in info.rich_reasons
+
+
+def test_p0_cached_gi_update_every_prepares_pipeline_and_scratch() -> None:
+  """Restoring a cached GI volume with `gi.update_every > 0` eagerly allocates update buffers
+  and calls `rays.prepare(...)` outside capture so Frame 1 inside `r.capture()` cannot crash
+  trying to lazily build the wavefront OptiX pipeline or allocate scratch buffers."""
+  from types import SimpleNamespace
+
+  from raywarp.core.pipeline.baked import Baked
+
+  prepared_rays: list[int] = []
+  prepared_vol = False
+  probed_geo = False
+
+  class _FakeVol:
+    chunk = 1
+    nprobe = 64
+    rays = 32
+    relight = None
+    basis = None
+
+    def prepare_update(self) -> None:
+      nonlocal prepared_vol
+      prepared_vol = True
+
+    def release(self) -> None:
+      raise AssertionError("periodic GI volume must not release update buffers")
+
+  class _FakeRays:
+    def prepare(self, n_rays: int) -> None:
+      prepared_rays.append(n_rays)
+
+  baked = Baked()
+
+  def _fake_probe_geo(*_args: object, **_kwargs: object) -> None:
+    nonlocal probed_geo
+    probed_geo = True
+
+  baked._probe_geometry = _fake_probe_geo  # type: ignore[method-assign]
+  ctx = SimpleNamespace(settings=SimpleNamespace(gi=SimpleNamespace(update_every=1)))
+  baked._finalize_baked_volume(
+    ctx,  # type: ignore[arg-type]
+    SimpleNamespace(),  # type: ignore[arg-type]
+    SimpleNamespace(),  # type: ignore[arg-type]
+    _FakeVol(),  # type: ignore[arg-type]
+    geo=None,
+    tracked=False,
+    rays=_FakeRays(),  # type: ignore[arg-type]
+  )
+  assert probed_geo, "disk-cached periodic GI must eagerly prepare probe geometry"
+  assert prepared_vol, "disk-cached periodic GI must eagerly allocate update buffers & load kernels"
+  assert prepared_rays == [1 * 64 * 32], f"expected rays.prepare(2048), got {prepared_rays}"

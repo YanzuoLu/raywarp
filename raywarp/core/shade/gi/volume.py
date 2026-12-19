@@ -602,6 +602,15 @@ class ProbeVolume:
       self._far_buf = wp.empty_like(self.struct.irradiance)
     return self._near_buf, self._far_buf
 
+  def prepare_update(self) -> None:
+    """Eagerly allocates periodic-update scratch buffers and loads GI update Warp modules
+    outside a CUDA graph capture (needed when a disk-cached GI bake skips `bake()` on Frame 0)."""
+    self.ray_buffers()
+    self.cascade_buffers()
+    self.cube.staging()
+    wp.load_module(kernels.rotate_rays.module, device=self.device)
+    wp.load_module(cube_lib.build_svopp.module, device=self.device)
+
   def _persistent(self) -> dict[str, AnyDeviceArray]:
     """The placed, baked device state by name: maps, relocation offsets, active flags, update
     counter, the cube's walls."""

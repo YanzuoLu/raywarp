@@ -845,7 +845,7 @@ class Baked:
       vol.relight = gi_lib.Relight(vol, digests, self.log.counter(ctx.nworld, wp.get_device(ctx.scene.device)), slot_of, nslot)
       vol.relight.adopt(frame, skips, source)
       vol.relight.bake(gi_lib.relit_inputs(self._probe_inputs(ctx, frame, geo, backend)))
-    self._finalize_baked_volume(ctx, frame, backend, vol, geo=geo, tracked=tracked)
+    self._finalize_baked_volume(ctx, frame, backend, vol, geo=geo, tracked=tracked, rays=rays)
     has_live_shared = any(name in live for name, _ in gi_groups.shared_inputs(frame))
     self._static_gi_ok = (
       ctx.nworld == 1
@@ -870,23 +870,28 @@ class Baked:
     *,
     geo: trace.SoftwareGeometry | None,
     tracked: bool,
+    rays: gi_lib.GiRays | None = None,
   ) -> None:
     """Keeps or releases probe staging buffers after `_bake` depending on update & capture mode."""
     if self._capture_dynamic_shared and not tracked and vol.relight is None and vol.basis is None:
       # Captured `nworld=1` graph with per-world GI fields: keep staging/ray buffers allocated
       # and arm device-gated dynamic updates before graph recording starts.
-      vol.ray_buffers()
-      vol.cascade_buffers()
-      vol.cube.staging()
+      vol.prepare_update()
       self._dynamic_shared = True
       if geo is None:
         self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
+        if rays is not None and hasattr(rays, "prepare"):
+          rays.prepare(vol.chunk * vol.nprobe * vol.rays)
     elif ctx.settings.gi.update_every <= 0:
       vol.release()
     elif geo is None:
       # Restored from disk cache with periodic GI updates enabled: prepare the probe geometry /
-      # BVH eagerly on frame 1 so frame 2 inside a CUDA graph capture does not trigger host_copy.
+      # BVH, staging/ray buffers, and Wavefront OptiX pipeline eagerly on frame 0 so frame 1
+      # inside a CUDA graph capture does not trigger host_copy, allocations, or pipeline builds.
       self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
+      vol.prepare_update()
+      if rays is not None and hasattr(rays, "prepare"):
+        rays.prepare(vol.chunk * vol.nprobe * vol.rays)
 
   def _probe_inputs(
     self, ctx: FrameContext, frame: Frame, geo: trace.SoftwareGeometry, backend: TraceBackend
