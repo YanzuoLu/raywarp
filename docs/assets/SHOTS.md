@@ -116,3 +116,40 @@ Cut by `internal/tools/video/montage.py` from the release video's footage (`PHAS
 | `gallery/montage_scene_tours.mp4` | Classroom, Old Attic, Lobby, ALab, one cut per bar | scenes.md, top; datagen.md | showcase clips `<scene>_master.mp4` + `<scene>.json` | Classroom: Christophe Seux CC0; Old Attic, Residential Lobby: NVIDIA; Canary Wharf: Poly Haven CC0; Netflix Animation Studios ALab Copyright 2025 Netflix, Inc. All rights reserved. | lower third per cut: name, ms per 4K frame, images/s at 512² × 64 (`scenes`) |
 | `gallery/montage_daylight.mp4` | sunrise to sunset, shadows sweeping | scenes.md, Environment maps | `python examples/demos/daylight_timelapse.py --out daylight_sponza.mp4`; `--scene shadows --out daylight_shadows.mp4` | Intel New Sponza, CC BY 4.0; fixture `shadows`, Apache-2.0 | the two clips back to back, 12 s (`daylight`) |
 | `gallery/montage_robotics.mp4` | G1, Go2, ANYmal C walking in the scenes, then 16 worlds | robotics.md, top | robot clips `<shot>_master.mp4` + `<shot>_record.json` | Unitree G1 / Go2: Unitree Robotics BSD-3-Clause; ANYmal C: ANYbotics AG BSD-3-Clause; policies: Newton Apache-2.0 | lower third per cut (`robots`) |
+
+## Wave-6 Studio Photorealistic Showcase (`docs_v2`)
+
+Rendered on NVIDIA RTX PRO 6000 Blackwell (`sm_120`) from `core-refactor @ 5c5bbd996` (+ `maps.py:681` `FastCoatMaterials` fix). Full-resolution lossless PNG masters and high-bitrate CRF-16 1080p MP4 masters are archived at:
+
+- **Master Archive Bucket:** `hf://buckets/blanchon/raywarp-assets/docs_v2/` (`masters/stills/*.png`, `masters/videos/*.mp4`, `final_head_benchmarks.json`)
+
+Committed copies under `docs/assets/` are web-optimized for instant GitHub rendering: WebP stills `< 350 KB`, H.264 `yuv420p +faststart` MP4s `< 2.5 MB`, and looping animated WebP previews `< 650 KB`.
+
+### Upgraded Studio Stills (`12` stills)
+
+| file | size (px) | web size | master (`docs_v2/masters/stills/`) | scene, lighting & credits |
+| --- | --- | ---: | --- | --- |
+| `readme/hero.webp` | 1920×1080 | 325 KB | `readme__hero.png` (2.9 MB) | 2×2 flagship showcase: Franka Panda sunlit atelier (`robot_interior`), Unitree G1 + Go2 in Blender Classroom (CC0), 64-world parallel RL DR batch, OpenPBR 1.1 optical glass studio |
+| `concepts/recipes.webp` | 1920×540 | 283 KB | `concepts__recipes.png` (1.8 MB) | Intel New Sponza (CC BY 4.0): `FAST` (`1.50 ms · 665 FPS`), `BALANCED` (`3.56 ms · 281 FPS`), `BALANCED + Neural TSR 0.5×` (`1.56 ms · 641 FPS`), `QUALITY` (`5.40 ms · 185 FPS`) |
+| `settings/recipes.webp` | 1920×540 | 213 KB | `settings__recipes.png` (1.6 MB) | Blender Classroom (Christophe Seux, CC0): 4-preset strip with measured `ms / FPS / VRAM` badges |
+| `settings/tsr_compare_zoom.webp` | 1920×1080 | 307 KB | `settings__tsr_compare_zoom.png` (1.4 MB) | Intel New Sponza 1080p + 4× nearest-neighbor detail crops: `Native BALANCED TAA-16` (`281 FPS`) vs `Neural TSR 0.5×` (`641 FPS, 2.28×, 27.7 dB`) vs `Analytic TSR 0.5×` (`666 FPS, 2.37×, 23.7 dB`) |
+| `settings/aa.webp` | 1920×820 | 111 KB | `settings__aa.png` (662 KB) | Sunlit Franka Panda atelier close-up + 3× zoom: `1 SPP (No AA)` \| `TAA-16` \| `Neural TSR 0.5×` \| `2×2 SPP` |
+| `settings/gi.webp` | 1920×540 | 202 KB | `settings__gi.png` (1.5 MB) | Blender Classroom (CC0) at locked fixed EV 8.9: `Direct Only (GI Off)` vs `SVOPP Global Illumination On` |
+| `settings/reflections.webp` | 1920×540 | 71 KB | `settings__reflections.png` (1.0 MB) | Poly Haven `marble_01` floor + chrome sphere, satin copper cylinder, cobalt torus (`canary_wharf_4k.hdr`): `Reflections Off` vs `2-Pass Compacted Reflections On` |
+| `scenes/materials.webp` | 1920×1080 | 173 KB | `scenes__materials.png` (2.4 MB) | OpenPBR 1.1 studio gallery on Poly Haven `wood_table_001` & `concrete_floor_02` (`brown_photostudio_02_1k.hdr`): Brushed Gold, Anodized Titanium, Car-Paint Clearcoat, Royal Velvet Fuzz, Burley SSS Jade, Cobalt Ceramic, Satin Copper (F82), Oiled Oak (2K PBR) |
+| `scenes/glass.webp` | 1920×1080 | 164 KB | `scenes__glass.png` (2.3 MB) | OpenPBR 1.1 optical glass on Poly Haven `oak_veneer_01` & `painted_plaster_wall` (`kloofendal_48d_partly_cloudy_puresky_1k.hdr`): Crystal IOR 1.52 orb & carafe, nested Amber Liquid IOR 1.36, Frosted GGX cylinder, Emerald/Ruby/Cobalt Beer-Lambert tumblers |
+| `scenes/lights.webp` | 1920×420 | 42 KB | `scenes__lights.png` (714 KB) | 4-panel Poly Haven plaster & parquet architectural gallery: Golden-Hour Sun & Sky \| Soft LTC Rect & Disk Lights \| Real IES Architectural Sconces (`wallwash_2002.ies`, `bilateral_2019.ies`, `downlight_1995.ies`) \| Multi-Light Colored Gallery |
+| `scenes/camera_models.webp` | 1920×420 | 159 KB | `scenes__camera_models.png` (1.2 MB) | Intel New Sponza from one camera mount: `Pinhole (60°)` \| `OpenCV Distortion` \| `180° Fisheye` \| `Double Sphere` |
+| `robotics/outputs.webp` | 1920×1080 | 178 KB | `robotics__outputs.png` (1.0 MB) | 4×3 12-AOV perception & material showcase on moving Franka Panda sunlit atelier: `RGB`, `Depth`, `Normals`, `Instance Seg`, `Semantic`, `Albedo`, `Roughness`, `Metallic`, `Direct`, `Indirect GI`, `Shadow`, `Motion` |
+
+### New Wave-6 1080p Edited Showcase Videos (`7` videos + animated WebPs)
+
+| files (`docs/assets/gallery/`) | length | web MP4 | web WebP | master (`docs_v2/masters/videos/`) | content & credits |
+| --- | ---: | ---: | ---: | --- | --- |
+| `hero_showcase_reel.mp4` + `.webp` | 10.6 s | 2.36 MB | 481 KB | `hero_showcase_reel.mp4` (18.8 MB) | Flagship 5-cut montage reel: Franka sunlit atelier, Unitree G1 + Go2 locomotion, 16-world DR grid, dynamic Sponza daylight & SVOPP GI, 3×2 perception AOVs |
+| `robot_atelier_action.mp4` + `.webp` | 8.0 s | 2.41 MB | 540 KB | `robot_atelier_action.mp4` (7.9 MB) | Articulated 7-DOF Franka Emika Panda (Apache-2.0) minimum-jerk pick-and-place on sunlit walnut-and-glass workbench with OpenPBR glass carafe/liquid, orbiting camera, and live SVOPP GI relight |
+| `multi_robot_showcase.mp4` + `.webp` | 8.8 s | 2.35 MB | 474 KB | `multi_robot_showcase.mp4` (14.5 MB) | 3-scene crossfaded locomotion reel: Unitree G1 + Go2 in Blender Classroom (CC0), Unitree G1 + dual Go2 in Residential Lobby, ANYmal C + dual Go2 in Attic (Unitree/ANYbotics BSD-3-Clause; Newton policies Apache-2.0) |
+| `configs_compare_1080p.mp4` + `.webp` | 7.0 s | 2.41 MB | 526 KB | `configs_compare_1080p.mp4` (32.1 MB) | Synchronized 2×2 Intel New Sponza flythrough comparing `FAST` (`644 FPS`), `BALANCED` (`274 FPS`), `BALANCED + Neural TSR 0.5×` (`617 FPS`), and `QUALITY` (`182 FPS`) |
+| `dynamic_lighting_gi_1080p.mp4` + `.webp` | 7.0 s | 2.03 MB | 546 KB | `dynamic_lighting_gi_1080p.mp4` (17.1 MB) | Intel New Sponza sweeping golden-hour daylight + orbiting warm/cool practical lights with real-time SVOPP GI relight and zero-boiling soft shadows |
+| `multicam_outputs_1080p.mp4` + `.webp` | 7.0 s | 0.91 MB | 456 KB | `multicam_outputs_1080p.mp4` (6.2 MB) | Synchronized 3×2 moving Franka Panda perception grid: `RGB Main` \| `Depth` \| `Normals` \| `Instance Seg` \| `Optical Flow` \| `RGB Overhead Cam` |
+| `domain_randomisation_hq.mp4` + `.webp` | 7.0 s | 2.39 MB | 564 KB | `domain_randomisation_hq.mp4` (9.3 MB) | 4×4 (16-world) parallel photorealistic sunlit ateliers with live per-world material, roughness/metalness, HDRI yaw, light color/strength, and camera jitter randomization (`Recompiles: 0`) |
