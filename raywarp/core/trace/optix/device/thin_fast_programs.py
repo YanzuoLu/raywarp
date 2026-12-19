@@ -132,18 +132,23 @@ from raywarp.core.trace.optix.device import trace as rt_trace
 from raywarp.core.trace.optix.device.thin_programs import intersection_name
 from raywarp.core.trace.rays import camera, primary
 
-# Semantic names of the four fixed core 1-SPP inline fast-path ray-generation programs.
+# Semantic names of the four fixed core 1-SPP inline fast-path ray-generation programs, plus the
+# separate lazy alpha-blend companion (`FAST_ALPHA_MODULE_NAME`, never compiled on opaque `FAST`).
 FAST_MODULE_NAME: Final = "raywarp_optix_thin_fast"
+FAST_ALPHA_MODULE_NAME: Final = "raywarp_optix_thin_fast_alpha"
 FAST_PBR_NOTEX: Final = "__raygen__fast_pbr_notex"
 FAST_PBR_COAT_NOTEX: Final = "__raygen__fast_pbr_coat_notex"
 FAST_PBR_TEX: Final = "__raygen__fast_pbr_tex"
 FAST_PBR_COAT_TEX: Final = "__raygen__fast_pbr_coat_tex"
 FAST_ALPHA_TAIL: Final = "__raygen__fast_alpha_tail"
-FAST_RAYGENS: Final = (
+FAST_CORE_RAYGENS: Final = (
   FAST_PBR_NOTEX,
   FAST_PBR_COAT_NOTEX,
   FAST_PBR_TEX,
   FAST_PBR_COAT_TEX,
+)
+FAST_RAYGENS: Final = (
+  *FAST_CORE_RAYGENS,
   FAST_ALPHA_TAIL,
 )
 # Default register cap for the core fast module (80 uncoated / 96 coated via `fast_max_registers`).
@@ -557,13 +562,13 @@ def optix_device_source_digest() -> str:
   return h.hexdigest()
 
 
-def fast_ptx_key(arch: int) -> str:
-  """Cache key of the single fixed core 1-SPP inline fast-path OptiX PTX for target `arch`
-  (invariant to scenes, settings, outputs, resolutions, and `nworld`, and automatically invalidated
-  whenever any device source changes)."""
+def fast_ptx_key(arch: int, *, alpha_tail: bool = False) -> str:
+  """Cache key of the fixed core 1-SPP inline fast-path OptiX PTX (`alpha_tail=False`) or its
+  lazy alpha-blend tail companion (`alpha_tail=True`) for target `arch` (invariant to scenes,
+  settings, outputs, resolutions, and `nworld`, and invalidated on device source changes)."""
   inc = intrinsics.include_dir()
   parts = (
-    "thin_fast_optix_v1",
+    "thin_fast_alpha_optix_v2" if alpha_tail else "thin_fast_optix_v2",
     arch,
     optix_device_source_digest(),
     wp.config.version,
@@ -794,10 +799,10 @@ def _fast_coat_row(ncolumn: int, mat_id: int) -> int:
   return 0
 
 
-def build_thin_fast() -> wp.Module:  # noqa: C901, PLR0915 (single fixed core 1-SPP inline OptiX module)
-  """Defines the ONE fixed zero-recompile core 1-SPP inline fast-path OptiX module (4 lean PBR
-  raygens + miss + triangle/curve/custom hit/anyhit/IS programs, 0 non-OptiX calls, 0 B .local)."""
-  module = wp.Module(FAST_MODULE_NAME, None)
+def _build_thin_fast_module(*, alpha_tail: bool) -> wp.Module:  # noqa: C901, PLR0915 (core vs lazy alpha-tail module)
+  """Defines either the core 4-raygen opaque 1-SPP module (`alpha_tail=False`) or the lazy
+  alpha-blend tail companion (`alpha_tail=True`, 0 compile cost on opaque `FAST`)."""
+  module = wp.Module(FAST_ALPHA_MODULE_NAME if alpha_tail else FAST_MODULE_NAME, None)
   geo_bound = _FAST_NOTEX_BOUND
 
   # Shared shading & traversal helpers (inlined cleanly into the 4 raygens with 0 non-OptiX calls).
@@ -1603,11 +1608,13 @@ def build_thin_fast() -> wp.Module:  # noqa: C901, PLR0915 (single fixed core 1-
 
       _fast_write_pixel(p.env, p.out, p.cams.lens.shape[0], worldid, camid, adr, cam_adr, npix, lens_exp, acc_rad, covered)
 
-  _define_fast_raygen(FAST_PBR_NOTEX, textured=False, coated=False)
-  _define_fast_raygen(FAST_PBR_COAT_NOTEX, textured=False, coated=True)
-  _define_fast_raygen(FAST_PBR_TEX, textured=True, coated=False)
-  _define_fast_raygen(FAST_PBR_COAT_TEX, textured=True, coated=True)
-  _define_fast_alpha_tail()
+  if alpha_tail:
+    _define_fast_alpha_tail()
+  else:
+    _define_fast_raygen(FAST_PBR_NOTEX, textured=False, coated=False)
+    _define_fast_raygen(FAST_PBR_COAT_NOTEX, textured=False, coated=True)
+    _define_fast_raygen(FAST_PBR_TEX, textured=True, coated=False)
+    _define_fast_raygen(FAST_PBR_COAT_TEX, textured=True, coated=True)
 
   # --- Fixed miss and closest-hit programs (reading ONLY __constant__ FastLaunchParams) ---
   @_fast_program(module, "__miss__render")
@@ -1747,3 +1754,15 @@ def build_thin_fast() -> wp.Module:  # noqa: C901, PLR0915 (single fixed core 1-
     module,
   )
   return module
+
+
+def build_thin_fast() -> wp.Module:
+  """Defines the core 4-raygen opaque 1-SPP inline fast-path OptiX module (zero `FAST_ALPHA_TAIL`
+  compile cost on 100% opaque `FAST` scenes)."""
+  return _build_thin_fast_module(alpha_tail=False)
+
+
+def build_thin_fast_alpha() -> wp.Module:
+  """Defines the lazy companion OptiX module containing `FAST_ALPHA_TAIL` (compiled on demand
+  only when a `FAST` scene enables `alpha_blend`)."""
+  return _build_thin_fast_module(alpha_tail=True)

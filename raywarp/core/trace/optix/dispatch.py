@@ -829,6 +829,8 @@ def can_use_sw_inline_fast(  # noqa: C901 (feature/output dispatch gate for inli
     return False
   if s.shadows.area_rays > 0:
     return False
+  if s.shadow_temporal_compaction():
+    return False
   if (
     eff.fog
     or eff.ies

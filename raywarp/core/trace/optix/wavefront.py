@@ -755,13 +755,11 @@ class WavefrontRenderer:
     self._k_geometry_only: wp.Kernel | None = None
     self._k_primary_fast: wp.Kernel | None = None
     self._k_primary: wp.Kernel | None = None
-    self._k_primary_budgeted: wp.Kernel | None = None
     self._k_center_obs: wp.Kernel | None = None
     self._k_resolve: wp.Kernel | None = None
     self._k_reflect_fast: wp.Kernel | None = None
     self._k_reflect: wp.Kernel | None = None
     self._k_layer: wp.Kernel | None = None
-    self._k_layer_budgeted: wp.Kernel | None = None
     self._k_finalize_fast: wp.Kernel | None = None
     self._k_finalize: wp.Kernel | None = None
     self._k_motion: wp.Kernel | None = None
@@ -945,13 +943,6 @@ class WavefrontRenderer:
       self._k_primary = wf_primary.make_shade_primary()
     return self._k_primary
 
-  def _primary_budgeted_kernel(self, *, counted: bool = False) -> wp.Kernel:
-    if counted:
-      return wf_primary.make_shade_primary_budgeted(counted=True)
-    if self._k_primary_budgeted is None:
-      self._k_primary_budgeted = wf_primary.make_shade_primary_budgeted()
-    return self._k_primary_budgeted
-
   def _center_obs_kernel(self) -> wp.Kernel:
     if self._k_center_obs is None:
       self._k_center_obs = wf_primary.make_shade_center_obs()
@@ -982,13 +973,6 @@ class WavefrontRenderer:
     if self._k_layer is None:
       self._k_layer = wf_secondary.make_shade_layer()
     return self._k_layer
-
-  def _layer_budgeted_kernel(self, *, counted: bool = False) -> wp.Kernel:
-    if counted:
-      return wf_secondary.make_shade_layer_budgeted(counted=True)
-    if self._k_layer_budgeted is None:
-      self._k_layer_budgeted = wf_secondary.make_shade_layer_budgeted()
-    return self._k_layer_budgeted
 
   def _finalize_fast_kernel(self) -> wp.Kernel:
     if self._k_finalize_fast is None:
@@ -1528,9 +1512,6 @@ class WavefrontRenderer:
     elif use_fast_primary:
       k_primary = self._primary_fast_kernel(counted=counted)
       fast_mats = self._fast_materials()
-    elif use_budget_primary:
-      k_primary = self._primary_budgeted_kernel(counted=counted)
-      fast_mats = None
     else:
       k_primary = self._primary_kernel(counted=counted)
       fast_mats = None
@@ -1546,11 +1527,7 @@ class WavefrontRenderer:
       else (self._finalize_fast_kernel() if not eff.fog else self._finalize_kernel())
     )
     k_resolve = self._resolve_kernel() if need_budget else None
-    k_layer = (
-      (self._layer_budgeted_kernel(counted=counted) if use_budget_primary else self._layer_kernel(counted=counted))
-      if need_layers
-      else None
-    )
+    k_layer = self._layer_kernel(counted=counted) if need_layers else None
     k_reflect = (
       (self._reflect_fast_kernel(counted=counted) if use_fast_reflect else self._reflect_kernel(counted=counted))
       if need_reflect
@@ -2042,8 +2019,6 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
     out.append(wf_primary.make_shade_geometry_only())
   elif use_fast_primary:
     out.append(wf_primary.make_shade_primary_fast())
-  elif use_budget_primary:
-    out.append(wf_primary.make_shade_primary_budgeted())
   else:
     out.append(wf_primary.make_shade_primary())
   if not geometry_only:
@@ -2065,7 +2040,7 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
   if need_budget:
     out.append(wf_secondary.make_resolve_budget())
   if need_layers:
-    out.append(wf_secondary.make_shade_layer_budgeted() if use_budget_primary else wf_secondary.make_shade_layer())
+    out.append(wf_secondary.make_shade_layer())
   if need_reflect:
     use_fast_reflect = (
       use_fast_primary

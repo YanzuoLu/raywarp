@@ -322,11 +322,10 @@ def cluster_irradiance(
     ax_len = wp.sqrt(ax_sq)
     axis = node.axis_cone / ax_len
     cos_e = wp.dot(axis, -dir_c)
-    if cos_e < ax_len:
-      if cos_e <= 0.0:
-        return wp.vec3(0.0)
-      t = wp.clamp(cos_e / wp.max(ax_len, 1.0e-4), 0.0, 1.0)
-      cone_f = t * t * (3.0 - 2.0 * t)
+    if cos_e <= ax_len:
+      return wp.vec3(0.0)
+    t = wp.clamp((cos_e - ax_len) / wp.max(0.15 * (1.0 - ax_len), 1.0e-4), 0.0, 1.0)
+    cone_f = t * t * (3.0 - 2.0 * t)
   return extras.bvh_node_flux_rgb[idx] * (att * nol * cone_f)
 
 
@@ -660,6 +659,7 @@ def _build_cut_tables(
   w_sum = np.zeros(nnode, dtype=np.float64)
   w_inv_r2 = np.zeros(nnode, dtype=np.float64)
   has_unbounded = np.zeros(nnode, dtype=bool)
+  has_bounded = np.zeros(nnode, dtype=bool)
   has_nofalloff = np.zeros(nnode, dtype=bool)
   max_r = np.zeros(nnode, dtype=np.float32)
   max_fl = np.zeros(nnode, dtype=np.float32)
@@ -677,6 +677,8 @@ def _build_cut_tables(
       ir_i = inv_range_sq[ids]
       if np.any(ir_i < 0.0):
         has_nofalloff[i] = True
+      if np.any(ir_i > 0.0):
+        has_bounded[i] = True
       if np.any(ir_i <= 0.0):
         has_unbounded[i] = True
       else:
@@ -690,6 +692,7 @@ def _build_cut_tables(
       w_inv_r2[i] = w_inv_r2[lf] + w_inv_r2[rc]
       max_fl[i] = max(float(max_fl[lf]), float(max_fl[rc]))
       has_unbounded[i] = has_unbounded[lf] or has_unbounded[rc]
+      has_bounded[i] = has_bounded[lf] or has_bounded[rc]
       has_nofalloff[i] = has_nofalloff[lf] or has_nofalloff[rc]
       if not has_unbounded[i]:
         max_r[i] = max(float(max_r[lf]), float(max_r[rc]))
@@ -697,9 +700,69 @@ def _build_cut_tables(
 
   node_range[:, 0] = np.where(has_unbounded, 0.0, max_r).astype(np.float32)
   avg_ir2 = np.where(w_sum > 0.0, w_inv_r2 / np.maximum(w_sum, 1.0e-12), 0.0)
-  node_range[:, 1] = np.where(has_nofalloff, -1.0, avg_ir2).astype(np.float32)
+  # Pure unbounded nodes keep `inv_r2 == 0.0` (never extinguished); mixed bounded+unbounded or
+  # classic-attenuation nodes mark `-1.0` so traversal descends into pure subtrees cleanly.
+  mixed_bound = has_bounded & has_unbounded
+  node_range[:, 1] = np.where(has_nofalloff | mixed_bound, -1.0, np.where(has_unbounded, 0.0, avg_ir2)).astype(
+    np.float32
+  )
   node_range[:, 2] = max_fl
   return miss_next, node_rgb, node_range
+
+
+def _merge_subtrees(
+  subtrees: list[tuple[np.ndarray[[int], np.dtype[np.void]], np.ndarray[[int], np.dtype[np.int32]]]],
+) -> tuple[np.ndarray[[int], np.dtype[np.void]], np.ndarray[[int], np.dtype[np.int32]]]:
+  """Joins 1..3 disjoint pre-order BVH subtrees (bounded / unbounded / classic) under minimal
+  top-level internal nodes so classic or unbounded lights never poison clustering in sibling
+  physical subtrees."""
+  if len(subtrees) == 0:
+    node_dtype = np.dtype(warp_struct(LightBVHNode).ctype)
+    return np.zeros(0, dtype=node_dtype), np.zeros(0, dtype=np.int32)
+  if len(subtrees) == 1:
+    return subtrees[0]
+  node_dtype = subtrees[0][0].dtype
+  cur_nodes, cur_order = subtrees[0]
+  for next_nodes, next_order in subtrees[1:]:
+    n_l = len(cur_nodes)
+    n_r = len(next_nodes)
+    order_off = len(cur_order)
+    merged_order = np.concatenate([cur_order, next_order])
+    merged = np.empty(1 + n_l + n_r, dtype=node_dtype)
+    l_root = cur_nodes[0]
+    r_root = next_nodes[0]
+    record_field(merged, "bounds_min")[0] = np.minimum(l_root["bounds_min"], r_root["bounds_min"])
+    record_field(merged, "bounds_max")[0] = np.maximum(l_root["bounds_max"], r_root["bounds_max"])
+    fl_l = float(l_root["flux"])
+    fl_r = float(r_root["flux"])
+    record_field(merged, "flux")[0] = np.float32(fl_l + fl_r)
+    ax_m = _merge_cones(
+      np.asarray(l_root["axis_cone"], dtype=np.float32).reshape(1, 3),
+      np.asarray(r_root["axis_cone"], dtype=np.float32).reshape(1, 3),
+      np.array([fl_l], dtype=np.float32),
+      np.array([fl_r], dtype=np.float32),
+    )
+    record_field(merged, "axis_cone")[0] = ax_m[0]
+    record_field(merged, "left_or_first")[0] = 1
+    record_field(merged, "right_or_count")[0] = 1 + n_l
+    # Shift left subtree child pointers by +1.
+    merged[1 : 1 + n_l] = cur_nodes
+    l_lf = record_field(merged, "left_or_first")[1 : 1 + n_l]
+    l_rc = record_field(merged, "right_or_count")[1 : 1 + n_l]
+    l_int = l_lf >= 0
+    l_lf[l_int] += 1
+    l_rc[l_int] += 1
+    # Shift right subtree child pointers by +(1 + n_l) and leaf order offsets by +order_off.
+    merged[1 + n_l :] = next_nodes
+    r_lf = record_field(merged, "left_or_first")[1 + n_l :]
+    r_rc = record_field(merged, "right_or_count")[1 + n_l :]
+    r_int = r_lf >= 0
+    r_leaf = ~r_int
+    r_lf[r_int] += 1 + n_l
+    r_rc[r_int] += 1 + n_l
+    r_lf[r_leaf] -= order_off
+    cur_nodes, cur_order = merged, merged_order
+  return cur_nodes, cur_order
 
 
 @final
@@ -731,15 +794,6 @@ class LightBVH:
     else:
       dir_ids = np.zeros(0, dtype=np.int32)
       local_ids = np.arange(n).astype(np.int32)
-    rad_local = None if radius is None else np.asarray(radius, dtype=np.float32)[local_ids]
-    nodes_host, order_host = build_light_bvh_host(
-      np.asarray(pos, dtype=np.float32)[local_ids],
-      np.asarray(direction, dtype=np.float32)[local_ids],
-      np.asarray(flux, dtype=np.float32)[local_ids],
-      np.asarray(cos_outer, dtype=np.float32)[local_ids],
-      rad_local,
-      indices=local_ids,
-    )
     flux_all = np.maximum(np.asarray(flux, dtype=np.float32), 0.0)
     rgb_all = (
       np.repeat(flux_all[:, None], 3, axis=1)
@@ -751,6 +805,31 @@ class LightBVH:
       if inv_range_sq is None
       else np.asarray(inv_range_sq, dtype=np.float32).reshape(n)
     )
+    pos_arr = np.asarray(pos, dtype=np.float32)
+    dir_arr = np.asarray(direction, dtype=np.float32)
+    cos_arr = np.asarray(cos_outer, dtype=np.float32)
+    rad_arr = None if radius is None else np.asarray(radius, dtype=np.float32)
+    # Partition local lights into disjoint (bounded, unbounded, classic) subtrees so classic or
+    # unbounded lights never disable clustering or cause range extinction in physical subtrees.
+    ir_local = inv_r2_all[local_ids] if len(local_ids) > 0 else np.zeros(0, dtype=np.float32)
+    buckets = [
+      local_ids[ir_local > 0.0],
+      local_ids[ir_local == 0.0],
+      local_ids[ir_local < 0.0],
+    ]
+    subtrees = [
+      build_light_bvh_host(
+        pos_arr[ids],
+        dir_arr[ids],
+        flux_all[ids],
+        cos_arr[ids],
+        None if rad_arr is None else rad_arr[ids],
+        indices=ids,
+      )
+      for ids in buckets
+      if len(ids) > 0
+    ]
+    nodes_host, order_host = _merge_subtrees(subtrees)
     miss_host, node_rgb_host, node_range_host = _build_cut_tables(nodes_host, order_host, flux_all, rgb_all, inv_r2_all)
 
     self.nnode: int = len(nodes_host)

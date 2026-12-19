@@ -26,6 +26,7 @@ from raywarp.core.trace import omm_sources
 from raywarp.core.trace.optix import accel, graph
 from raywarp.core.trace.optix.context import address
 from raywarp.core.trace.optix.thin_optix import (
+  start_thin_fast_alpha_ptx_compile,
   start_thin_fast_ptx_compile,
   start_thin_fast_rich_ptx_compile,
   start_thin_ptx_compile,
@@ -141,6 +142,8 @@ class OptixRenderer:
         start_thin_ptx_compile(self.device)
       if tier == "fast":
         start_thin_fast_ptx_compile(self.device)
+        if eff.transparency:
+          start_thin_fast_alpha_ptx_compile(self.device)
       elif tier == "rich":
         from raywarp.core.trace.optix.device import thin_fast_rich_programs  # noqa: PLC0415
 
@@ -155,6 +158,16 @@ class OptixRenderer:
         prog = thin_fast_rich_programs.rich_raygen_name(spp=ctx.settings.aa.spp, glass=has_glass)
         kind = thin_fast_rich_programs.RICH_KIND_BY_RAYGEN[prog]
         start_thin_fast_rich_ptx_compile(self.device, kind)
+        if has_glass and ctx.settings.aa.spp == 1:
+          start_thin_fast_rich_ptx_compile(self.device, thin_fast_rich_programs.RICH_KIND_GLASS_OPAQUE)
+        # Overlap Pass-2 compacted reflection bounce PTX compile in parallel with Pass 1!
+        if eff.glossy > 0 and ctx.settings.aa.spp == 1:
+          bounce_kind = (
+            thin_fast_rich_programs.RICH_KIND_GLASS_BOUNCE
+            if has_glass
+            else thin_fast_rich_programs.RICH_KIND_BOUNCE
+          )
+          start_thin_fast_rich_ptx_compile(self.device, bounce_kind)
     scene = ctx.scene
     alpha_varies = self.key.world_optics or bool(
       (set(scene.binding.slots(None)) | ctx.per_world_fields) & {"instance.color", "material.base_color"}

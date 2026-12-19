@@ -281,7 +281,7 @@ def make_source(
 
 
 @specialize
-def make_exact_test(
+def make_exact_test(  # noqa: C901, PLR0915 (specializes grid + BVH exact-cut test)
   *,
   nlight: int,
   culling: bool,
@@ -325,7 +325,7 @@ def make_exact_test(
 
   @wp.func
   @device_generic
-  def exact[G: GeometryFields](
+  def exact[G: GeometryFields](  # noqa: C901 (stackless LightBVH + grid exact test)
     # Model:
     geo: G,
     lit: Lights,
@@ -339,6 +339,62 @@ def make_exact_test(
     k_cap = int(wp.static(max(cap, 0)))  # pyrefly: ignore[unnecessary-type-conversion]  # a variable (reassigned below), not a constant
     if wp.static(reads):
       k_cap = run_cap(geo.rt, geo.bits2)
+    bvh_on = (
+      k_cap > 0
+      and lit.extras.shape[0] > 0
+      and lit.extras[0].bvh_active != 0
+      and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS)
+    )
+    if bvh_on:
+      # LightBVH path: check if `li` ranks within the top-`k_cap` lights of the scene (matching
+      # `_rank_bvh_cut`, bypassing empty/unused `cell_range`).
+      y = rank_y(lit, worldid, li, point, normal)
+      if y <= 0.0:
+        return False
+      above = int(0)
+      extras = lit.extras[0]
+      for di in range(extras.bvh_ndir):
+        other = extras.bvh_dir_lights[di]
+        if other != li and rank_y(lit, worldid, other, point, normal) > y:
+          above += 1
+          if above >= k_cap:
+            return False
+      if extras.bvh_nnode > 0:
+        idx = int(0)
+        while idx >= 0:
+          node = extras.bvh_nodes[idx]
+          mn = extras.bvh_miss_next[idx]
+          if node.left_or_first < 0:
+            first = -(node.left_or_first + 1)
+            count = wp.max(node.right_or_count, 1)
+            for k in range(count):
+              other = extras.bvh_order[first + k]
+              if other != li and rank_y(lit, worldid, other, point, normal) > y:
+                above += 1
+                if above >= k_cap:
+                  return False
+            idx = mn
+            continue
+          if node.flux <= 0.0:
+            idx = mn
+            continue
+          center = (node.bounds_min + node.bounds_max) * 0.5
+          half = (node.bounds_max - node.bounds_min) * 0.5
+          radius = wp.sqrt(wp.length_sq(half))
+          to_c = center - point
+          dist = wp.sqrt(wp.length_sq(to_c))
+          nrange = extras.bvh_node_range[idx]
+          max_r = nrange[0]
+          if max_r > 0.0 and dist >= max_r + radius:
+            idx = mn
+            continue
+          d_min = wp.max(dist - radius, 0.0)
+          min_d2 = wp.max(d_min * d_min, lit.falloff_floor)
+          if nrange[1] >= 0.0 and (nrange[2] / min_d2) <= y:
+            idx = mn
+            continue
+          idx = idx + 1
+      return True
     cell, first, last, _far = cell_range(lit, worldid, point, normal)
     found = bool(False)
     # A cell within the cap shades every light exactly (`_capped`); past it, only lights of a
@@ -784,7 +840,7 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
     top_r, top_g, top_b = Lums(0.0), Lums(0.0), Lums(0.0)
     weakest = int(0)
     weak_y = float(0.0)
-    k_eff = wp.where(k_cap > 0, wp.min(k_cap, wp.static(cap)), wp.min(wp.static(cap), 4))
+    k_eff = wp.clamp(k_cap, 1, wp.static(cap))
     if wp.static(reads):
       for k in range(1, wp.static(cap)):
         if k >= k_eff:
@@ -843,7 +899,7 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
       back_ok = (lit.bits & wp.static(toggles.CLASS_LAYERS | toggles.CLASS_GLASS)) != 0
       can_cluster = extras.bvh_rgb_exact != 0 and not profiled
       inv_theta2 = float(3.61)  # dist > 1.9 * radius -> < 3% cluster error
-      leaf_budget = wp.where(k_eff <= 2, 8, wp.where(k_eff <= 4, 16, 24))
+      leaf_budget = wp.where(k_eff <= 2, 16, wp.where(k_eff <= 4, 32, 48))
       n_leaf_evals = int(0)
       idx = int(0)
       while idx >= 0:
@@ -878,27 +934,30 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
           center = (node.bounds_min + node.bounds_max) * 0.5
           half = (node.bounds_max - node.bounds_min) * 0.5
           radius_sq = wp.length_sq(half)
+          radius = wp.sqrt(radius_sq)
           to_c = center - point
           dist_sq = wp.length_sq(to_c)
           nrange = extras.bvh_node_range[idx]
           max_r = nrange[0]
           if max_r > 0.0:
-            lim = max_r + wp.sqrt(radius_sq)
+            lim = max_r + radius
             if dist_sq >= lim * lim:
               idx = mn
               continue
           if not back_ok and dist_sq > radius_sq:
-            if wp.dot(normal, to_c) <= -wp.sqrt(radius_sq):
+            if wp.dot(normal, to_c) <= -radius:
               idx = mn
               continue
-          if can_cluster and nrange[1] >= 0.0:
-            collapse = False
-            if dist_sq > radius_sq * inv_theta2:
-              min_d2 = wp.max(dist_sq - radius_sq, lit.falloff_floor)
-              if (nrange[2] / min_d2) <= weak_y or n_leaf_evals >= leaf_budget:
-                collapse = True
-            elif n_leaf_evals >= leaf_budget * 2 and dist_sq > radius_sq * 2.56:
-              collapse = True
+          if can_cluster and nrange[1] >= 0.0 and dist_sq > radius_sq * inv_theta2:
+            d_min = wp.max(wp.sqrt(dist_sq) - radius, 0.0)
+            min_d2 = wp.max(d_min * d_min, lit.falloff_floor)
+            max_y = nrange[2] / min_d2
+            # Exact symmetric collapse when no light in cluster can beat `weak_y`; soft tie-break
+            # valve only when `weak_y > 0` and cluster bound is close to `weak_y` (never starves
+            # bright right-subtree lights).
+            collapse = max_y <= weak_y or (
+              weak_y > 0.0 and n_leaf_evals >= leaf_budget and max_y <= weak_y * 1.25
+            )
             if collapse:
               total += bvh_lib.cluster_irradiance(extras, idx, point, normal, lit.falloff_floor)
               idx = mn
@@ -963,7 +1022,7 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
   @wp.func
   @device_generic
   @concrete(**{"return": tuple[Ids, int, int, wp.vec3]})
-  def begin[G: GeometryFields](
+  def begin[G: GeometryFields](  # noqa: C901 (cell/bvh/brute ranked light selector)
     # Model:
     geo: G,
     lit: Lights,
@@ -977,7 +1036,12 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
     k_cap = int(wp.static(cap))
     if wp.static(reads):
       k_cap = run_cap(geo.rt, geo.bits2)
-    bvh_on = lit.extras.shape[0] > 0 and lit.extras[0].bvh_active != 0 and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS)
+    bvh_on = (
+      k_cap > 0
+      and lit.extras.shape[0] > 0
+      and lit.extras[0].bvh_active != 0
+      and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS)
+    )
     if bvh_on:
       # LightBVH covers all non-directional lights directly via deterministic Barnes-Hut cut
       # (bypassing light-grid cells & far-field to avoid grid seams and double-counting).
@@ -985,6 +1049,8 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
       if wp.static(ies):
         profiled = gate(lit.bits, wp.static(toggles.CLASS_IES))
       top, n, rem, n_cheap = _rank_bvh_cut(lit, worldid, k_cap, point, normal, profiled)
+      if wp.static(dual):
+        top[wp.static(cap)] = -3
       if wp.static(cheap_col >= 0):
         counters.add(geo, worldid, wp.static(cheap_col), n_cheap)
         counters.add(geo, worldid, wp.static(exact_col), n)
@@ -1001,6 +1067,8 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
       for k in range(wp.static(cap)):
         if k < n:
           top[k] = cell_light(lit, cell, first + k)
+      if wp.static(dual):
+        top[wp.static(cap)] = -3
       if wp.static(exact_col >= 0):
         counters.add(geo, worldid, wp.static(exact_col), n)
       return top, 0, n, far  # pyrefly: ignore[bad-return]  # a dual source: cap + 1 slots
@@ -1008,6 +1076,8 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
     if wp.static(ies):
       profiled = gate(lit.bits, wp.static(toggles.CLASS_IES))
     top, n, rem, n_cheap = _rank_capped(lit, worldid, cell, first, last, k_cap, far, point, normal, profiled)
+    if wp.static(dual):
+      top[wp.static(cap)] = -3
     if wp.static(cheap_col >= 0):
       counters.add(geo, worldid, wp.static(cheap_col), n_cheap)
       counters.add(geo, worldid, wp.static(exact_col), n)
@@ -1025,10 +1095,10 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
   ) -> int:
     """Light of slot `j` (picked by constant indices, as `begin`'s; a dual source at cap 0: cell
     entry `j`)."""
-    li = slots[0]
     if wp.static(dual):
-      if li < 0:
+      if slots[wp.static(cap)] != -3:
         return cell_light(lit, slots[wp.static(cap)], j)
+    li = slots[0]
     for i in range(1, wp.static(cap)):
       if j == i:
         li = slots[i]
@@ -1041,7 +1111,7 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
     slots: wp.Vector[int, N],
   ) -> bool:
     """Whether the slots hold the strongest lights (else the cell's every light, or none)."""
-    return slots[0] >= 0
+    return slots[wp.static(cap)] == -3
 
   return Source(
     begin=begin,

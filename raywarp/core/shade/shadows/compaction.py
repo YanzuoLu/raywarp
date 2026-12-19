@@ -282,7 +282,7 @@ def _classify_shadow_settled(  # noqa: C901, PLR0915 (8x4 warp-tile 13-tap shado
   out: OutputArrays,
   cur_mask: wp.array1d[wp.uint32],
   geom_buf: wp.array1d[wp.vec2ui],
-  unanimous_buf: wp.array1d[wp.uint32],
+  unanimous_buf: wp.array1d[wp.vec2ui],
   light_dirty: wp.array1d[wp.uint32],
   cam: int,
   cam_adr: int,
@@ -292,10 +292,10 @@ def _classify_shadow_settled(  # noqa: C901, PLR0915 (8x4 warp-tile 13-tap shado
   n_slots: int,
   settled_out: wp.array1d[wp.uint32],
 ):
-  """8x4 warp-coherent shadow-edge classifier (`settled_next = unanimous_now & prev_unanimous`).
+  """8x4 warp-coherent shadow-edge classifier (`settled_next = u1 & prev_u2`, 3-frame settle).
 
-  Runs after `write_rich_motion` so reprojected `prev_unanimous` is gated by `FlowStatus.VALID`
-  and instance/depth/normal agreement, requiring >= 2 consecutive frames of 13-tap same-surface
+  Runs after `write_rich_motion` so reprojected `prev_(u1, u2)` is gated by `FlowStatus.VALID`
+  and instance/depth/normal agreement, requiring >= 3 consecutive frames of 17-tap same-surface
   unanimity per light before entering `SETTLED`.
   """
   uc, ty, tx, lane = wp.tid()
@@ -327,7 +327,7 @@ def _classify_shadow_settled(  # noqa: C901, PLR0915 (8x4 warp-tile 13-tap shado
   inst0 = g0[0]
   if inst0 == wp.uint32(0xFFFFFFFF) or tmp.reset_history[worldid] != wp.uint8(0):
     settled_out[slot] = wp.uint32(0)
-    unanimous_buf[cur_off + slot] = wp.uint32(0)
+    unanimous_buf[cur_off + slot] = wp.vec2ui(wp.uint32(0), wp.uint32(0))
     return
 
   m0 = cur_mask[slot]
@@ -335,7 +335,7 @@ def _classify_shadow_settled(  # noqa: C901, PLR0915 (8x4 warp-tile 13-tap shado
   and_dark = (m0 >> wp.uint32(16)) & wp.uint32(0xFFFF)
   if (and_lit | and_dark) == wp.uint32(0):
     settled_out[slot] = wp.uint32(0)
-    unanimous_buf[cur_off + slot] = wp.uint32(0)
+    unanimous_buf[cur_off + slot] = wp.vec2ui(wp.uint32(0), wp.uint32(0))
     return
 
   n0 = _unpack_oct12(g0[1])
@@ -407,14 +407,15 @@ def _classify_shadow_settled(  # noqa: C901, PLR0915 (8x4 warp-tile 13-tap shado
         and_dark = wp.uint32(0)
 
   unanimous_now = and_lit | (and_dark << wp.uint32(16))
-  unanimous_buf[cur_off + slot] = unanimous_now
-
   if tf == 0 or unanimous_now == wp.uint32(0):
+    unanimous_buf[cur_off + slot] = wp.vec2ui(unanimous_now, wp.uint32(0))
     settled_out[slot] = wp.uint32(0)
     return
 
-  # Require >= 2 consecutive unanimous frames (26+ same-surface samples at s=1, 52+ at s=2).
-  prev_u = wp.uint32(0)
+  # Require >= 3 consecutive unanimous frames (`u1=now`, `u2=now&prev_u1`, `u3=now&prev_u2`)
+  # so outer penumbra tails with sparse blocker hits never prematurely enter `SETTLED`.
+  prev_u1 = wp.uint32(0)
+  prev_u2 = wp.uint32(0)
   st = int(u8s(out, out.table.flow_status, 1)[worldid, adr])
   if st == wp.static(int(FlowStatus.VALID)):
     mv = tmp.motion[worldid, adr]
@@ -424,11 +425,15 @@ def _classify_shadow_settled(  # noqa: C901, PLR0915 (8x4 warp-tile 13-tap shado
       p_slot = w_base + py_p * width + px_p
       gp = geom_buf[prev_off + p_slot]
       if gp[0] == inst0 and wp.abs(_unpack_logz16(gp[1]) - z0) < 0.05 and wp.dot(n0, _unpack_oct12(gp[1])) > 0.92:
-        prev_u = unanimous_buf[prev_off + p_slot]
+        pu = unanimous_buf[prev_off + p_slot]
+        prev_u1 = pu[0]
+        prev_u2 = pu[1]
 
   keep = (~light_dirty[worldid]) & wp.uint32(0xFFFF)
   keep32 = keep | (keep << wp.uint32(16))
-  settled_out[slot] = unanimous_now & prev_u & keep32
+  u2_now = unanimous_now & prev_u1 & keep32
+  unanimous_buf[cur_off + slot] = wp.vec2ui(unanimous_now, u2_now)
+  settled_out[slot] = unanimous_now & prev_u2 & keep32
 
 
 def _dynamic_caster_spheres(scene: GpuScene, layout: Layout, frame: Frame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -510,7 +515,7 @@ class ShadowCompactionState:
     self.settled_mask = wp.zeros(self.n_slots, dtype=wp.uint32, device=device)
     self.cur_mask = wp.zeros(self.n_slots, dtype=wp.uint32, device=device)
     self.geom_buf = wp.zeros(2 * self.n_slots, dtype=wp.vec2ui, device=device)
-    self.unanimous_buf = wp.zeros(2 * self.n_slots, dtype=wp.uint32, device=device)
+    self.unanimous_buf = wp.zeros(2 * self.n_slots, dtype=wp.vec2ui, device=device)
     self.light_dirty = wp.full(nworld, 0xFFFFFFFF, dtype=wp.uint32, device=device)
     self.prev_lights = wp.zeros((nworld, max(self.nlight, 1)), dtype=Light, device=device)
     self.cam_static = wp.zeros(max(nworld * self.ncam, 1), dtype=wp.uint8, device=device)

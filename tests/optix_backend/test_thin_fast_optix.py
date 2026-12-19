@@ -167,8 +167,8 @@ def test_fast_and_rich_launch_params_size_and_module_records():
   and module records preserve bound entries cleanly."""
   fast_sz = thin_fast_programs.fast_params_size()
   rich_sz = thin_fast_rich_programs.rich_params_size()
-  assert 0 < fast_sz <= thin_fast_programs.FAST_PARAMS_LIMIT <= 7800 < params.PARAMS_LIMIT
-  assert 0 < rich_sz <= thin_fast_programs.FAST_PARAMS_LIMIT <= 7800 < params.PARAMS_LIMIT
+  assert 0 < fast_sz <= 7680 < params.PARAMS_LIMIT
+  assert 0 < rich_sz <= 7550 <= 7680 < params.PARAMS_LIMIT
   assert fast_sz % 4 == 0
   assert rich_sz % 4 == 0
   assert not hasattr(thin_fast_programs, "FastFrameData")
@@ -224,6 +224,8 @@ def test_fast_and_rich_launch_params_size_and_module_records():
 
   assert thin_fast_programs.fast_ptx_key(86) == thin_fast_programs.fast_ptx_key(86)
   assert thin_fast_programs.fast_ptx_key(86) != thin_fast_programs.fast_ptx_key(89)
+  assert thin_fast_programs.fast_ptx_key(86, alpha_tail=False) != thin_fast_programs.fast_ptx_key(86, alpha_tail=True)
+  assert thin_fast_programs.FAST_ALPHA_TAIL not in thin_fast_programs.FAST_CORE_RAYGENS
   assert thin_fast_rich_programs.rich_ptx_key(86) != thin_fast_programs.fast_ptx_key(86)
   assert thin_fast_rich_programs.rich_ptx_key(86, "refl") != thin_fast_rich_programs.rich_ptx_key(86, "glass")
   assert thin_fast_rich_programs.rich_ptx_key(86, "refl") != thin_fast_rich_programs.rich_ptx_key(86, "spp")
@@ -291,7 +293,7 @@ def test_fast_and_rich_bound_entries_determinism_and_invariance():
   rp.single_cam_h = 720
   rp.nunit = 128
   rp.lit.nlight = 8
-  rp.vis_inst_ptr = wp.uint64(0x1000)
+  rp.aux_ptrs = wp.uint64(0x1000)
   assert thin_fast_rich_programs.rich_bound_entries(rp) == rb1
   rp.cam_model = CAM_DISTORTION
   assert thin_fast_rich_programs.rich_bound_entries(rp) != rb1
@@ -1285,73 +1287,10 @@ def test_optix_uniform_multicam_8x4_tile_dispatch(monkeypatch: pytest.MonkeyPatc
 # ---------------------------------------------------------------------------
 
 
-def test_rich_rough_transmit_dir_stratified_and_hemisphere_safe():
-  """`_rich_rough_transmit_dir` is identity at `delta_spread <= 0`, stays unit-length, caps spread
-  at `0.35`, preserves hemisphere across BOTH `geo_normal` and smooth `normal` even at extreme
-  grazing angles, and stratifies across 16 TAA Halton frames with decorrelated even/odd bounces."""
-  from raywarp.core.post.temporal import state as temporal_state
-
-  @wp.kernel(enable_backward=False)
-  def _eval_rough(
-    jitters: wp.array1d[wp.vec2],
-    step: int,
-    delta: float,
-    geo_n: wp.vec3,
-    smooth_n: wp.vec3,
-    next_d: wp.vec3,
-    out: wp.array1d[wp.vec3],
-  ):
-    i = wp.tid()
-    out[i] = thin_fast_rich_programs._rich_rough_transmit_dir(jitters[i], 17, 23, step, delta, geo_n, smooth_n, next_d)
-
-  @wp.kernel(enable_backward=False)
-  def _fill_halton(out: wp.array1d[wp.vec2]):
-    i = wp.tid()
-    out[i] = temporal_state.halton_jitter(i)
-
-  with wp.ScopedDevice("cpu"):
-    jitters = wp.empty(16, dtype=wp.vec2, device=CPU)
-    wp.launch(_fill_halton, dim=16, inputs=[], outputs=[jitters], device=CPU)
-    out = wp.empty(16, dtype=wp.vec3, device=CPU)
-
-    # Zero delta_spread is exact identity.
-    nd = wp.normalize(wp.vec3(0.2, -0.3, -0.9))
-    gn = wp.vec3(0.0, 0.0, 1.0)
-    wp.launch(_eval_rough, dim=16, inputs=[jitters, 0, 0.0, gn, gn, nd], outputs=[out], device=CPU)
-    got0 = out.numpy()
-    np.testing.assert_allclose(got0, np.broadcast_to(np.array([nd[0], nd[1], nd[2]], np.float32), (16, 3)), atol=1e-6)
-
-    # Frosted glass (r=0.28, delta ~ 0.04 rad): 16 distinct unit vectors; step 0 != step 1.
-    wp.launch(_eval_rough, dim=16, inputs=[jitters, 0, 0.04, gn, gn, nd], outputs=[out], device=CPU)
-    d_step0 = out.numpy().copy()
-    wp.launch(_eval_rough, dim=16, inputs=[jitters, 1, 0.04, gn, gn, nd], outputs=[out], device=CPU)
-    d_step1 = out.numpy().copy()
-    np.testing.assert_allclose(np.linalg.norm(d_step0, axis=1), 1.0, atol=1e-5)
-    np.testing.assert_allclose(np.linalg.norm(d_step1, axis=1), 1.0, atol=1e-5)
-    assert len({tuple(np.round(v, 5)) for v in d_step0}) == 16
-    assert not np.allclose(d_step0, d_step1, atol=1e-3)
-    angles = np.arccos(np.clip(d_step0 @ np.array([nd[0], nd[1], nd[2]], np.float32), -1.0, 1.0))
-    assert 0.01 < float(np.mean(angles)) < 0.12
-
-    # Extreme spread capped to atan(0.35) (~0.337 rad), zero 2.58x heavy-tail spikes.
-    wp.launch(_eval_rough, dim=16, inputs=[jitters, 0, 2.0, gn, gn, nd], outputs=[out], device=CPU)
-    d_big = out.numpy()
-    big_angles = np.arccos(np.clip(d_big @ np.array([nd[0], nd[1], nd[2]], np.float32), -1.0, 1.0))
-    assert float(np.max(big_angles)) <= np.arctan(0.35) + 1e-4
-
-    # Extreme grazing incidence (entering & exiting): NEVER flips across geo or smooth normal.
-    tilted_n = wp.normalize(wp.vec3(0.15, 0.0, 0.988686))
-    for sign in (-1.0, 1.0):
-      grazing = wp.normalize(wp.vec3(0.0, 1.0, sign * 0.01))
-      wp.launch(_eval_rough, dim=16, inputs=[jitters, 0, 0.15, gn, tilted_n, grazing], outputs=[out], device=CPU)
-      dg = out.numpy()
-      np.testing.assert_allclose(np.linalg.norm(dg, axis=1), 1.0, atol=1e-5)
-      ref_geo = float(grazing[2])
-      ref_sm = float(np.dot(np.array([grazing[0], grazing[1], grazing[2]], np.float32), np.array([tilted_n[0], tilted_n[1], tilted_n[2]], np.float32)))
-      assert np.all(dg[:, 2] * ref_geo > 0.0), f"Grazing sign={sign} flipped across geometric plane!"
-      assert np.all((dg @ np.array([tilted_n[0], tilted_n[1], tilted_n[2]], np.float32)) * ref_sm > 0.0), (
-        f"Grazing sign={sign} flipped across smooth normal plane!"
-      )
+def test_rich_rough_transmit_dir_removed_for_zero_glass_stipple():
+  """Issue A: `_rich_rough_transmit_dir` (1-SPP IGN jitter on refracted glass) is removed so
+  OptiX matches Wavefront/SW cleanly without unfiltered glass stipple."""
+  assert not hasattr(thin_fast_rich_programs, "_rich_rough_transmit_dir")
 
 
 def test_glass_tinted_shadows_bound_toggle_and_sky_sh_parity():

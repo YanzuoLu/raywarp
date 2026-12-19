@@ -451,9 +451,17 @@ class Baked:
       if frozen and vol.relight is None:
         return
     if frozen and not tracked and not self._dynamic_shared:
-      # A frozen bake: only the check of the shared inputs (a light switched on re-bakes).
+      # A frozen bake: check shared inputs; react immediately on the same frame (0-frame lag,
+      # 0 extra CUDA syncs) whenever a host-replaced table or CPU in-place digest changed.
       if vol is not None and self._skips is not None:
         vol.groups.track(frame, self._skips, shared=True)
+        changed_now = vol.groups._replaced or (
+          device_caps(vol.device).kind == "cpu" and vol.groups.overflow_code() == gi_groups.SHARED_CHANGED
+        )
+        if changed_now and vol.relight is None and vol.basis is None:
+          vol.groups.reset_shared_overflow()
+          self._dynamic_shared = True
+          self._step_dynamic_shared(ctx, frame, backend, reset_now=reset_now)
       return
     if frozen and not tracked and self._dynamic_shared and vol is not None and self._skips is not None:
       self._step_dynamic_shared(ctx, frame, backend, reset_now=reset_now)
