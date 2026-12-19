@@ -306,6 +306,8 @@ class _Surface:
   ) -> None:
     """Rewrites the triangles and packed octahedral corner normals of every world from `vert` and
     its vertex normals `normal` (1 or nworld rows)."""
+    if self.nface == 0:
+      return
     device = self.points.device
     if self.dim == THICK_SURFACE:
       inputs = [self.faces, self.borders, self.radius, vert, normal, self.nface, self.normaladr]
@@ -353,7 +355,7 @@ class DeformableBvhs[NWorld: IntVar, NDeformable: IntVar]:
     self._surfaces: dict[int, _Surface] = {}
     corner_cursor = 0
     for i in range(n):
-      if d.dim[i] != 1:
+      if d.dim[i] != 1 and surface_triangles(int(d.dim[i]), len(d.faces[i]), len(d.borders[i])) > 0:
         s = _Surface(d, i, nworld=nworld, radius=float(radius[i]), normaladr=corner_cursor)
         self._surfaces[i] = s
         normaladr_host[i] = corner_cursor

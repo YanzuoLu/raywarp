@@ -269,8 +269,8 @@ def make_reproject(f: Features, model: primary.CameraModel):
     pmat = gmat
     col = column(geo, g)
     if wp.static(not compact) or col >= 0:
-      ppos = tmp.prev_instance_pos[worldid, col]
-      pmat = tmp.prev_instance_rot[worldid, col]
+      ppos = tmp.prev_instance_pos[worldid % tmp.prev_instance_pos.shape[0], col]
+      pmat = tmp.prev_instance_rot[worldid % tmp.prev_instance_rot.shape[0], col]
     instance_static = ppos == gpos and pmat == gmat
     is_dyn = wp.where(instance_static, 0, 1)
     if camera_static and instance_static:
@@ -386,7 +386,11 @@ def make_write_history(f: Features, model: primary.CameraModel) -> WriteHistory:
     if wp.static(f.motion):
       depth = float(0.0)
       if hit.instance_id != -1:
-        depth = camera.eye_distance(hit.dist, depth_axis, pix.lens.znear) * -depth_axis[2]
+        if wp.static(model.bundle):
+          depth = camera.eye_distance(hit.dist, depth_axis, pix.lens.znear) * -depth_axis[2]
+        else:
+          pc = wp.transpose(pix.rot) @ (origin + direction * hit.dist - pix.pos)
+          depth = camera.view_depth(pix.lens, pc)
       # Depth slots by frame parity: this frame writes one, reads the other.
       dslot = tmp.frame[worldid] % 2
       mv, zexp, status, is_dyn = reproject(geo, tmp, pix, worldid, hit, origin, direction, depth)

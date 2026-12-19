@@ -516,9 +516,10 @@ class Imaging:
     self._sss_batched: sss_lib.SeparableSSS | None = None
     self._dof: list[dof_lib.TiledDoF] | None = None
     self._dof_batched: dof_lib.TiledDoF | None = None
+    self._hdr_fx_scratch: wp.array[wp.vec3, [int, int]] | None = None
     self.settings: RenderSettings | None = None
 
-  def configure(self, settings: RenderSettings, *, need_exposed: bool | None = None) -> None:  # noqa: C901 (allocates deferred post stages)
+  def configure(self, settings: RenderSettings, *, need_exposed: bool | None = None) -> None:  # noqa: C901, PLR0915 (allocates deferred post stages)
     """(Re)allocates what the settings use; kept state survives runtime changes."""
     if not settings.auto_exposure():
       self.auto = None
@@ -574,6 +575,12 @@ class Imaging:
     else:
       self._dof = None
       self._dof_batched = None
+    need_hdr_fx = settings.post.sss_strength > 0.0 or (settings.post.dof_aperture > 0.0 and settings.post.dof_mode == "post")
+    if need_hdr_fx and settings.outputs.hdr is not None:
+      if self._hdr_fx_scratch is None or self._hdr_fx_scratch.shape != (self.nworld, self.total):
+        self._hdr_fx_scratch = wp.zeros((self.nworld, self.total), dtype=wp.vec3, device=self.device)
+    else:
+      self._hdr_fx_scratch = None
     self.settings = settings
 
   def reset(self, worlds: wp.array[bool, [int]] | None) -> None:
@@ -656,8 +663,25 @@ class Imaging:
         raise ValueError("linear-HDR post effects (SSS, post DoF) require a float32 linear HDR buffer")
       if depth is None:
         raise ValueError("linear-HDR post effects (SSS, post DoF) require a float32 planar depth buffer")
+      hdr_target = src.hdr
+      if s.outputs.hdr is not None:
+        if self._hdr_fx_scratch is None or self._hdr_fx_scratch.shape != src.hdr.shape:
+          self._hdr_fx_scratch = wp.zeros(src.hdr.shape, dtype=wp.vec3, device=self.device)
+        wp.copy(self._hdr_fx_scratch, src.hdr)
+        hdr_target = self._hdr_fx_scratch
+        src_copy = Source()
+        src_copy.kind = src.kind
+        src_copy.hdr = hdr_target
+        src_copy.hdr16 = src.hdr16
+        src_copy.taa_history = src.taa_history
+        src_copy.taa_frame = src.taa_frame
+        src_copy.exposure = src.exposure
+        src_copy.lens = src.lens
+        src_copy.worlds = src.worlds
+        src_copy.world_skip = src.world_skip
+        src = src_copy
       self._run_hdr_effects(
-        src.hdr,
+        hdr_target,
         fovy,
         lens_table=src.lens,
         intrinsics=cam_intrinsics,
@@ -875,6 +899,7 @@ class Imaging:
           )
           adr += width * height
     if p.dof_aperture > 0.0 and p.dof_mode == "post" and depth is not None:
+      miss_far = s.outputs.depth is not None and s.outputs.depth.miss == "far"
       if self._dof_batched is not None and self._uniform_cams and lens_table is not None:
         self._dof_batched.apply_flat(
           hdr,
@@ -890,6 +915,7 @@ class Imaging:
           worlds=worlds,
           world_skip=world_skip,
           nunit=nunit,
+          miss_far=miss_far,
         )
       elif self._dof is not None:
         adr = 0
@@ -908,6 +934,7 @@ class Imaging:
             worlds=worlds,
             world_skip=world_skip,
             nunit=nunit,
+            miss_far=miss_far,
           )
           adr += width * height
 

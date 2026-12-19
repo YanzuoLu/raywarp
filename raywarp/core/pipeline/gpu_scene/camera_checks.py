@@ -74,7 +74,7 @@ def _check_sensor(spec: CameraSpec) -> None:
       raise ValueError(f"CameraSpec needs fx, fy > 0 on a sensor of positive size, got {spec.intrinsics} on {spec.sensor_size}")
 
 
-def check_lens(spec: CameraSpec) -> None:
+def check_lens(spec: CameraSpec) -> None:  # noqa: C901  # validates all projection / distortion variants
   """Validates the projection fields of `spec` (fovy, intrinsics, sensor, distortion).
 
   Raises:
@@ -102,9 +102,17 @@ def check_lens(spec: CameraSpec) -> None:
         f"or a double_sphere with (xi, alpha), got {spec.distortion} on a {spec.projection!r} camera"
       )
     if spec.projection == "double_sphere":
-      _xi, alpha = spec.distortion
+      xi, alpha = spec.distortion
+      if xi <= -1.0:
+        raise ValueError(f"CameraSpec.distortion[0] (double_sphere xi) must be > -1.0, got {xi}")
       if not 0.0 <= alpha <= 1.0:
         raise ValueError(f"CameraSpec.distortion[1] (double_sphere alpha) must be in [0, 1], got {alpha}")
+    if spec.projection == "ftheta":
+      poly = spec.distortion[:7] if len(spec.distortion) == 12 else spec.distortion
+      if all(v == 0.0 for v in poly):
+        raise ValueError(
+          f"CameraSpec.distortion (ftheta polynomial) must have at least one non-zero coefficient, got {spec.distortion}"
+        )
     if spec.projection == "ftheta" and len(spec.distortion) == 12:
       mode, max_ang, c, d, e = spec.distortion[7:12]
       if mode not in (0.0, 1.0):

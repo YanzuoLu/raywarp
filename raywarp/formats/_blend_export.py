@@ -60,9 +60,11 @@ def _save_image_file(image, tex_dir, exported_images):
 
 
 def _uv_xform_from_mapping(node):
-  """Extracts a 2x3 affine UV transform matrix from a Cycles `MAPPING` node."""
+  """Extracts a 2x3 affine UV transform matrix from a Cycles `MAPPING` node (respecting
+  `vector_type`: `POINT`, `TEXTURE`, `VECTOR`, `NORMAL`)."""
   if node is None or node.type != "MAPPING":
     return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+  vtype = str(getattr(node, "vector_type", "POINT")).upper()
   loc = node.inputs.get("Location")
   rot = node.inputs.get("Rotation")
   scl = node.inputs.get("Scale")
@@ -70,7 +72,90 @@ def _uv_xform_from_mapping(node):
   rz = float(rot.default_value[2]) if rot else 0.0
   sx, sy = (float(scl.default_value[0]), float(scl.default_value[1])) if scl else (1.0, 1.0)
   c, s = math.cos(rz), math.sin(rz)
+  if vtype == "VECTOR":
+    return [[sx * c, -sy * s, 0.0], [sx * s, sy * c, 0.0]]
+  if vtype == "NORMAL":
+    isx = (1.0 / sx) if abs(sx) > 1e-12 else 0.0
+    isy = (1.0 / sy) if abs(sy) > 1e-12 else 0.0
+    return [[isx * c, -isy * s, 0.0], [isx * s, isy * c, 0.0]]
+  if vtype == "TEXTURE":
+    isx = (1.0 / sx) if abs(sx) > 1e-12 else 0.0
+    isy = (1.0 / sy) if abs(sy) > 1e-12 else 0.0
+    return [
+      [isx * c, isx * s, -isx * (c * tx + s * ty)],
+      [-isy * s, isy * c, -isy * (-s * tx + c * ty)],
+    ]
   return [[sx * c, -sy * s, tx], [sx * s, sy * c, ty]]
+
+
+def _compose_tex_affine(tex, mul_s, add_b):
+  """Composes scalar affine `x' = mul_s * x + add_b` onto texture dict `tex`'s `scale`/`bias`."""
+  out = dict(tex)
+  old_s = list(out.get("scale", [1.0, 1.0, 1.0, 1.0]))
+  old_b = list(out.get("bias", [0.0, 0.0, 0.0, 0.0]))
+  out["scale"] = [float(s) * mul_s for s in old_s]
+  out["bias"] = [float(b) * mul_s + add_b for b in old_b]
+  return out
+
+
+def _trace_separate_color(node, link, tex_dir, exported_images, depth):
+  """Extracts channel index from Cycles `SEPARATE_COLOR` / `SEPARATE_RGB` (ORM packed maps)."""
+  sock = node.inputs.get("Color") or node.inputs.get("Image") or (node.inputs[0] if len(node.inputs) > 0 else None)
+  val, tex = _trace_socket(sock, tex_dir, exported_images, depth + 1)
+  out_name = str(getattr(link.from_socket, "name", "Red")).lower()
+  ch_map = {"red": 0, "r": 0, "green": 1, "g": 1, "blue": 2, "b": 2, "alpha": 3, "a": 3}
+  ch = ch_map.get(out_name, 0)
+  if tex is not None:
+    out_tex = dict(tex)
+    out_tex["channel"] = ch
+    return None, out_tex
+  if isinstance(val, list) and ch < len(val):
+    return float(val[ch]), None
+  return val, None
+
+
+def _trace_invert(node, tex_dir, exported_images, depth):
+  """Evaluates or composes affine scale/bias for a Cycles `INVERT` node (`lerp(x, 1-x, fac)`)."""
+  fac_v, _ = _trace_socket(node.inputs.get("Fac"), tex_dir, exported_images, depth + 1)
+  fac = float(fac_v) if isinstance(fac_v, (int, float)) else 1.0
+  col_in = node.inputs.get("Color") or (node.inputs[1] if len(node.inputs) > 1 else None)
+  val, tex = _trace_socket(col_in, tex_dir, exported_images, depth + 1)
+  mul_s = 1.0 - 2.0 * fac
+  add_b = fac
+  if tex is not None:
+    return None, _compose_tex_affine(tex, mul_s, add_b)
+  if isinstance(val, list):
+    return [float(c) * mul_s + add_b for c in val], None
+  if isinstance(val, (int, float)):
+    return float(val) * mul_s + add_b, None
+  return None, None
+
+
+def _trace_map_range(node, tex_dir, exported_images, depth):
+  """Evaluates or composes affine scale/bias for a Cycles `MAP_RANGE` node."""
+  val, tex = _trace_socket(node.inputs.get("Value"), tex_dir, exported_images, depth + 1)
+  f0, _ = _trace_socket(node.inputs.get("From Min"), tex_dir, exported_images, depth + 1)
+  f1, _ = _trace_socket(node.inputs.get("From Max"), tex_dir, exported_images, depth + 1)
+  t0, _ = _trace_socket(node.inputs.get("To Min"), tex_dir, exported_images, depth + 1)
+  t1, _ = _trace_socket(node.inputs.get("To Max"), tex_dir, exported_images, depth + 1)
+  from_min = float(f0) if isinstance(f0, (int, float)) else 0.0
+  from_max = float(f1) if isinstance(f1, (int, float)) else 1.0
+  to_min = float(t0) if isinstance(t0, (int, float)) else 0.0
+  to_max = float(t1) if isinstance(t1, (int, float)) else 1.0
+  span = from_max - from_min
+  if abs(span) <= 1e-12:
+    return to_min, None
+  slope = (to_max - to_min) / span
+  intercept = to_min - from_min * slope
+  if tex is not None:
+    return None, _compose_tex_affine(tex, slope, intercept)
+  if isinstance(val, (int, float)):
+    res = float(val) * slope + intercept
+    if getattr(node, "clamp", False):
+      lo, hi = (to_min, to_max) if to_min <= to_max else (to_max, to_min)
+      res = max(lo, min(hi, res))
+    return res, None
+  return None, None
 
 
 def _trace_tex_image(node, link, tex_dir, exported_images):
@@ -139,7 +224,7 @@ def _trace_group(node, link, tex_dir, exported_images, depth):
   return None, None
 
 
-def _trace_socket(socket, tex_dir, exported_images, depth=0):
+def _trace_socket(socket, tex_dir, exported_images, depth=0):  # noqa: C901  # Cycles node dispatch
   """Walks upstream Cycles nodes (Reroute, Group, ColorRamp, Mix, HueSat, TexImage)."""
   if socket is None or depth > 16:
     return None, None
@@ -163,6 +248,12 @@ def _trace_socket(socket, tex_dir, exported_images, depth=0):
     return _trace_mix(node, tex_dir, exported_images, depth)
   if ntype == "HUE_SAT":
     return _trace_hue_sat(node, tex_dir, exported_images, depth)
+  if ntype in ("SEPARATE_COLOR", "SEPARATE_RGB"):
+    return _trace_separate_color(node, link, tex_dir, exported_images, depth)
+  if ntype == "INVERT":
+    return _trace_invert(node, tex_dir, exported_images, depth)
+  if ntype == "MAP_RANGE":
+    return _trace_map_range(node, tex_dir, exported_images, depth)
   if ntype == "NORMAL_MAP":
     _, tex = _trace_socket(node.inputs.get("Color"), tex_dir, exported_images, depth + 1)
     if tex is not None:
@@ -277,7 +368,7 @@ def _extract_principled_bsdf(surf_node, out, tex_dir, exported_images):
     elif tex is not None:
       out[field] = 1.0
     if tex is not None and field in ("metallic", "roughness", "alpha"):
-      if field == "alpha":
+      if field == "alpha" and "channel" not in tex:
         tex = dict(tex)
         tex["channel"] = 3 if tex.get("from_socket") == "Alpha" else 0
       out["textures"][field] = tex
@@ -540,17 +631,18 @@ def _light_entry(obj, inst):
   }
 
 
-def _camera_entry(obj, inst, active_cam):
+def _camera_entry(obj, inst, active_cam, scene=None):
   """Serializes one Blender `CAMERA` object into a manifest dictionary."""
   cd = obj.data
   dof = getattr(cd, "dof", None)
-  return {
+  entry = {
     "name": obj.name,
     "type": cd.type,
     "xform": _mat4_list(inst.matrix_world),
     "lens": float(cd.lens),
     "sensor_width": float(cd.sensor_width),
     "sensor_height": float(cd.sensor_height),
+    "sensor_fit": str(getattr(cd, "sensor_fit", "AUTO")),
     "ortho_scale": float(cd.ortho_scale),
     "shift_x": float(cd.shift_x),
     "shift_y": float(cd.shift_y),
@@ -561,6 +653,10 @@ def _camera_entry(obj, inst, active_cam):
     "focus_distance": float(dof.focus_distance) if dof else 10.0,
     "is_active": bool(active_cam is not None and obj.original == active_cam),
   }
+  if scene is not None and getattr(scene, "render", None) is not None:
+    entry["res_x"] = int(scene.render.resolution_x)
+    entry["res_y"] = int(scene.render.resolution_y)
+  return entry
 
 
 def main():
@@ -621,7 +717,7 @@ def main():
     elif obj.type == "LIGHT":
       lights_out.append(_light_entry(obj, inst))
     elif obj.type == "CAMERA" and not inst.is_instance:
-      cameras_out.append(_camera_entry(obj, inst, active_cam))
+      cameras_out.append(_camera_entry(obj, inst, active_cam, scene))
 
   world_out = _extract_world(scene, out_dir, tex_dir, exported_images, opts)
   manifest = {

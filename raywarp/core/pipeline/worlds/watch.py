@@ -9,6 +9,7 @@ compiled-out feature) and records a new shadow caster (the Renderer re-resolves 
 
 from __future__ import annotations
 
+import dataclasses
 import fnmatch
 import os
 from collections.abc import Callable
@@ -172,6 +173,12 @@ class Watch[S]:
     ids = self.layout.shared_ids
     return self.scene.binding.shared_motion(sim, ids) if len(ids) else None
 
+  def _sync_ntexture(self) -> None:
+    """Keeps `validator.watched.ntexture` in sync when `DynamicTextureBank.add()` grows textures."""
+    ntex = int(self.scene.texture_array.shape[0])
+    if ntex != self.validator.watched.ntexture:
+      self.validator.watched = dataclasses.replace(self.validator.watched, ntexture=ntex)
+
   def poll(self, sim: S | None, frame: Callable[[], Frame], features: Features) -> None:
     """Acts on an earlier frame's word (pinned memory, no synchronisation); `frame()` gives the
     call's frame (resolved only when the word reports a moved shared instance, to name it).
@@ -182,6 +189,7 @@ class Watch[S]:
         data needing a compiled-out feature, or shared scenery that moved or changed since the
         first frame (shared scenery is static).
     """
+    self._sync_ntexture()
     v = self.validator
     flags = v.poll()
     if not flags.any():
@@ -211,6 +219,7 @@ class Watch[S]:
     """After the frame's work: the first frame snapshots the shared scenery, every `every`-th frame
     checks (`every <= 0`: off; captured frames with `every > 1` gate on the device via `Cadence`
     and `wp.capture_if` instead of running unconditionally on every replay)."""
+    self._sync_ntexture()
     if not self.built and self.layout.nshared:
       self.built = True
       self.validator.snap(self.source(sim), frame)

@@ -42,13 +42,15 @@ def compute_coc(
   focus_dist: float,
   fy_px: float,
   max_coc: float,
+  miss_far: float = 0.0,
 ) -> float:
   """Signed thin-lens circle-of-confusion radius [pixels]: negative in near field, 0 at
-  `focus_dist`, positive in far field (clamped to `[-max_coc, max_coc]`)."""
+  `focus_dist`, positive in far field (clamped to `[-max_coc, max_coc]`). When `miss_far > 0`,
+  depths `>= miss_far` are treated as sky misses (`z = +inf`)."""
   if aperture <= 0.0 or max_coc <= 0.0:
     return 0.0
   fd = wp.max(focus_dist, 1.0e-4)
-  if not wp.isfinite(depth) or depth <= 0.0:
+  if not wp.isfinite(depth) or depth <= 0.0 or (miss_far > 0.0 and depth >= miss_far):
     return wp.clamp(aperture * fy_px / fd, -max_coc, max_coc)
   z = wp.max(depth, 1.0e-4)
   coc = aperture * fy_px * (z - fd) / (z * fd)
@@ -101,6 +103,7 @@ def _coc_pixel_flat(
   use_lens: int,
   cam: int,
   max_coc: float,
+  miss_far_flag: int,
   # Out:
   coc_out: wp.array3d[float],
 ):
@@ -130,7 +133,8 @@ def _coc_pixel_flat(
   else:
     half_rad = wp.clamp(fovy, 1.0, 179.0) * wp.static(0.5 * math.pi / 180.0)
     fy_px = 0.5 * float(height) / wp.max(wp.tan(half_rad), 1.0e-4)
-  coc_out[row, y, x] = compute_coc(depth[w, c_adr + y * width + x], aperture, focus_dist, fy_px, max_coc)
+  far_cutoff = lens[c_id].zfar if (miss_far_flag != 0 and (cam < 0 or use_lens != 0)) else 0.0
+  coc_out[row, y, x] = compute_coc(depth[w, c_adr + y * width + x], aperture, focus_dist, fy_px, max_coc, far_cutoff)
 
 
 @wp.kernel
@@ -602,6 +606,7 @@ class TiledDoF:
     worlds: wp.array[int, [int]] | None = None,
     world_skip: wp.array[bool, [int]] | None = None,
     nunit: int | None = None,
+    miss_far: bool = False,
   ) -> None:
     """Applies tiled linear-HDR DoF in place on camera `cam`'s slice at `adr`."""
     if aperture <= 0.0 or max_coc <= 0.0:
@@ -632,6 +637,7 @@ class TiledDoF:
         use_lens,
         cam,
         float(max_coc),
+        int(miss_far),
       ],
       outputs=[self._coc],
       device=self.device,

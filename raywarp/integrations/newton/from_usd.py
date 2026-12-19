@@ -38,7 +38,7 @@ from raywarp.integrations.newton.types import DEFAULT_OPTIONS, Options
 from raywarp.scene.build.builder import SceneBuilder
 from raywarp.scene.lighting.rig import Lighting
 from raywarp.scene.model import rayw, xform
-from raywarp.scene.model.lights import Cameras, Environments
+from raywarp.scene.model.lights import Cameras, Environments, Lights
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.tables import Images, Instances, MaterialExtras, Materials, Meshes, Textures
@@ -485,18 +485,21 @@ def _load_stage(
   return host
 
 
-def _apply_import_to_stage_env_and_cameras(
+def _apply_import_to_stage_env_and_cameras(  # noqa: C901, PLR0913  # stage counts and import placements
   host: Scene,
   nusd_env: int,
   nusd_cam: int,
   placements: dict[int, list[xf.Pose]],
   world_local_roots: Sequence[str] | None,
+  *,
+  nusd_light: int = 0,
 ) -> Scene:
-  """Applies Newton's import transform (`placements[home][0]`) to stage DomeLight rotations and
-  UsdGeom.Camera poses (leaving any user-added `lighting` envmaps untouched)."""
+  """Applies Newton's import transform (`placements[home][0]`) to stage DomeLight rotations,
+  UsdLux light poses, and UsdGeom.Camera poses (leaving any user-added `lighting` untouched)."""
   home_set = sorted(placements)
   envs = host.environments
   cams = host.cameras
+  lights = host.lights
   changed = False
   if nusd_env > 0:
     rot = np.asarray(envs.rotation, np.float32).copy()
@@ -514,6 +517,26 @@ def _apply_import_to_stage_env_and_cameras(
       arrays = envs.arrays()
       arrays["rotation"] = rot
       envs = Environments.from_arrays(arrays)
+      changed = True
+  if nusd_light > 0:
+    lxf = np.asarray(lights.xform, np.float32).copy()
+    light_changed = False
+    for i in range(nusd_light):
+      home = _home(lights.paths[i], world_local_roots, home_set)
+      if home < 0:
+        continue
+      pose = placements[home][0]
+      if np.allclose(pose, xf.IDENTITY, atol=1e-7):
+        continue
+      r = xform.quat_to_matrix(pose[3:])
+      t = pose[:3]
+      lxf[i, :, :3] = (r @ lxf[i, :, :3].astype(np.float64)).astype(np.float32)
+      lxf[i, :, 3] = (r @ lxf[i, :, 3].astype(np.float64) + t).astype(np.float32)
+      light_changed = True
+    if light_changed:
+      arrays = lights.arrays()
+      arrays["xform"] = lxf
+      lights = Lights.from_arrays(arrays)
       changed = True
   if nusd_cam > 0:
     xf_arr = np.asarray(cams.xform, np.float32).copy()
@@ -535,7 +558,7 @@ def _apply_import_to_stage_env_and_cameras(
       arrays["xform"] = xf_arr
       cams = Cameras.from_arrays(arrays)
       changed = True
-  return dataclasses.replace(host, environments=envs, cameras=cams) if changed else host
+  return dataclasses.replace(host, environments=envs, lights=lights, cameras=cams) if changed else host
 
 
 def load_usd(  # noqa: PLR0913  # the model, its stage and keyword-only options
@@ -597,6 +620,7 @@ def load_usd(  # noqa: PLR0913  # the model, its stage and keyword-only options
   host = _load_stage(stage, options=options, usd=usd, cache=cache, cache_key=cache_key)
   nusd = host.ninstance
   nusd_env = host.nenv
+  nusd_light = len(host.lights)
   nusd_cam = host.ncamera
   tinted: list[int] = []
   if rows.shape[1] > 0:
@@ -618,7 +642,9 @@ def load_usd(  # noqa: PLR0913  # the model, its stage and keyword-only options
     model, stage, bodies, matches, host.report if world_local_roots is None else None
   )
   placements = _placements(model, stage, import_tf, world_local_roots, homes)
-  host = _apply_import_to_stage_env_and_cameras(host, nusd_env, nusd_cam, placements, world_local_roots)
+  host = _apply_import_to_stage_env_and_cameras(
+    host, nusd_env, nusd_cam, placements, world_local_roots, nusd_light=nusd_light
+  )
   tables = usd_tables(
     model,
     host,

@@ -212,6 +212,9 @@ class MjlabRgbRenderer:
       raise ValueError("RGB sensors in one group must have the same resolution")
     width, height = sensors[0].cfg.width, sensors[0].cfg.height
     device = wp.get_device(scene.device)
+    cam_indices = [sensor.camera_idx for sensor in sensors]
+    if len(set(cam_indices)) != len(cam_indices):
+      raise ValueError(f"mjlab RGB sensors must have distinct camera_idx values, got {cam_indices}")
     self._is_cuda = device.is_cuda
     self.data = data
     self._storage = torch.empty((data.nworld, len(sensors), height, width, 3), dtype=torch.uint8, device=str(device))
@@ -219,7 +222,7 @@ class MjlabRgbRenderer:
     self.renderer = rw.Renderer(
       scene,
       nworld=data.nworld,
-      cameras=[sensor.camera_idx for sensor in sensors],
+      cameras=cam_indices,
       resolution=(width, height),
       settings=settings,
       per_world=per_world,
@@ -263,6 +266,7 @@ class MjlabRgbRenderer:
     the reset environments (`env_ids`: `None` for all, or a Torch bool/int tensor, Warp array,
     NumPy array, or int sequence; zero host sync on CUDA with stream ordering)."""
     target: object = env_ids
+    keep_tensor: torch.Tensor | None = None
     if isinstance(env_ids, torch.Tensor):
       if env_ids.is_floating_point() or env_ids.is_complex():
         raise TypeError(f"reset(env_ids): expected bool or integer tensor, got {env_ids.dtype}")
@@ -272,6 +276,7 @@ class MjlabRgbRenderer:
       if self._is_cuda:
         if t.device != self._storage.device:
           t = t.to(device=self._storage.device, non_blocking=True)
+        keep_tensor = t
         target = wp.from_torch(t)
       else:
         if t.device.type != "cpu":
@@ -281,6 +286,8 @@ class MjlabRgbRenderer:
       stream = torch.cuda.current_stream(self._storage.device)
       producer = wp.get_stream(self.renderer.device)
       producer.wait_stream(wp.stream_from_torch(stream))
+      if keep_tensor is not None:
+        keep_tensor.record_stream(wp.stream_to_torch(producer))
       self.renderer.reset_worlds(target)  # type: ignore[arg-type]
       stream.wait_stream(wp.stream_to_torch(producer))
       return

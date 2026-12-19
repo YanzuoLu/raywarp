@@ -351,7 +351,9 @@ def _binding(  # noqa: PLR0913  # the model, its rendered geoms and keyword-only
     moving=moving_lights(mjm, m, d),
     hfields=hfields,
     rendered=np.flatnonzero(rendered).astype(np.int32),
-    mesh_geoms=geoms(mujoco.mjtGeom.mjGEOM_MESH),
+    mesh_geoms=np.flatnonzero(
+      rendered & ((mjm.geom_type == mujoco.mjtGeom.mjGEOM_MESH) | (mjm.geom_type == mujoco.mjtGeom.mjGEOM_SDF))
+    ).astype(np.int32),
     hfield_geoms=geoms(mujoco.mjtGeom.mjGEOM_HFIELD),
     meshes=meshes,
     scanned=scanned,

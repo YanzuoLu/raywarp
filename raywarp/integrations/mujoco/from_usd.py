@@ -15,6 +15,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import re
+import weakref
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, Final, cast, final, override
 
@@ -299,6 +300,10 @@ class UsdBridge:
   usd_camera_body: np.ndarray[[int], np.dtype[np.int32]]
   usd_camera_local_pos: np.ndarray[[int, 3], np.dtype[np.float32]]
   usd_camera_local_rot: np.ndarray[[int, 3, 3], np.dtype[np.float32]]
+  mjd0_xpos: np.ndarray[[int, 3], np.dtype[np.float64]] | None = None
+  mjd0_xmat: np.ndarray[[int, 3, 3], np.dtype[np.float64]] | None = None
+  mjd0_cam_xpos: np.ndarray[[int, 3], np.dtype[np.float32]] | None = None
+  mjd0_cam_xmat: np.ndarray[[int, 3, 3], np.dtype[np.float32]] | None = None
 
 
 def _apply_rigid_xform[N: IntVar](
@@ -576,6 +581,10 @@ def load_usd(  # noqa: PLR0913, PLR0915  # stage ingest, matching and coordinate
     usd_camera_body=cam_body,
     usd_camera_local_pos=cam_lpos,
     usd_camera_local_rot=cam_lrot,
+    mjd0_xpos=np.asarray(mjd0.xpos, dtype=np.float64).copy(),
+    mjd0_xmat=np.asarray(mjd0.xmat, dtype=np.float64).reshape(mjm.nbody, 3, 3).copy(),
+    mjd0_cam_xpos=np.asarray(mjd0.cam_xpos, dtype=np.float32).copy() if mjm.ncam > 0 else None,
+    mjd0_cam_xmat=np.asarray(mjd0.cam_xmat, dtype=np.float32).reshape(mjm.ncam, 3, 3).copy() if mjm.ncam > 0 else None,
   )
   return aligned_host, bridge
 
@@ -606,6 +615,34 @@ def _mjw_usd_poses(
   else:
     out_pos[w, c] = local_pos[inst]
     out_rot[w, c] = local_rot[inst]
+
+
+@wp.kernel
+def _mjw_usd_shared_poses(
+  # Data in:
+  body_xpos: wp.array2d[wp.vec3],
+  body_xmat: wp.array2d[wp.mat33],
+  # Model:
+  ids: wp.array1d[wp.int32],
+  inst_body: wp.array1d[wp.int32],
+  local_pos: wp.array1d[wp.vec3],
+  local_rot: wp.array1d[wp.mat33],
+  # Out:
+  out_pos: wp.array1d[wp.vec3],
+  out_rot: wp.array1d[wp.mat33],
+) -> None:
+  """Writes shared `(nshared,)` USD instance poses from world 0 of MuJoCo Warp body transforms."""
+  k = wp.tid()
+  inst = ids[k]
+  b = inst_body[inst]
+  if b >= 0:
+    bp = body_xpos[0, b]
+    br = body_xmat[0, b]
+    out_pos[k] = bp + br @ local_pos[inst]
+    out_rot[k] = br @ local_rot[inst]
+  else:
+    out_pos[k] = local_pos[inst]
+    out_rot[k] = local_rot[inst]
 
 
 @wp.kernel
@@ -687,7 +724,7 @@ class MjwUsdBinding(Binding[mjw.Data]):
   scaled_poses: ClassVar[bool] = False
   color_rule: ClassVar[ColorRule] = ColorRule.TINT
 
-  def __init__(
+  def __init__(  # noqa: PLR0915  # device binding table setup
     self,
     mjm: mujoco.MjModel,
     m: mjw.Model,
@@ -709,12 +746,18 @@ class MjwUsdBinding(Binding[mjw.Data]):
     self._inst_lpos = wp.array(bridge.instance_local_pos, dtype=wp.vec3, device=device)
     self._inst_lrot = wp.array(bridge.instance_local_rot, dtype=wp.mat33, device=device)
 
-    mjd0 = mujoco.MjData(mjm)
-    mujoco.mj_forward(mjm, mjd0)
-    self._mjd0_xpos: np.ndarray[[int, 3], np.dtype[np.float64]] = np.asarray(mjd0.xpos, dtype=np.float64).copy()
-    self._mjd0_xmat: np.ndarray[[int, 3, 3], np.dtype[np.float64]] = (
-      np.asarray(mjd0.xmat, dtype=np.float64).reshape(mjm.nbody, 3, 3).copy()
-    )
+    if bridge.mjd0_xpos is not None and bridge.mjd0_xmat is not None:
+      self._mjd0_xpos: np.ndarray[[int, 3], np.dtype[np.float64]] = bridge.mjd0_xpos
+      self._mjd0_xmat: np.ndarray[[int, 3, 3], np.dtype[np.float64]] = bridge.mjd0_xmat
+      cam_xpos0 = bridge.mjd0_cam_xpos
+      cam_xmat0 = bridge.mjd0_cam_xmat
+    else:
+      mjd0 = mujoco.MjData(mjm)
+      mujoco.mj_forward(mjm, mjd0)
+      self._mjd0_xpos = np.asarray(mjd0.xpos, dtype=np.float64).copy()
+      self._mjd0_xmat = np.asarray(mjd0.xmat, dtype=np.float64).reshape(mjm.nbody, 3, 3).copy()
+      cam_xpos0 = np.asarray(mjd0.cam_xpos, dtype=np.float32).copy() if mjm.ncam > 0 else None
+      cam_xmat0 = np.asarray(mjd0.cam_xmat, dtype=np.float32).reshape(mjm.ncam, 3, 3).copy() if mjm.ncam > 0 else None
 
     self._light_body_host: np.ndarray[[int], np.dtype[np.int32]] = bridge.light_body
     self._moving_light_ids: tuple[int, ...] = ()
@@ -748,9 +791,9 @@ class MjwUsdBinding(Binding[mjw.Data]):
     if ncam_total > 0:
       cpos0 = np.zeros((1, ncam_total, 3), dtype=np.float32)
       crot0 = np.broadcast_to(np.eye(3, dtype=np.float32), (1, ncam_total, 3, 3)).copy()
-      if self._ncam_mjm > 0:
-        cpos0[0, : self._ncam_mjm] = np.asarray(mjd0.cam_xpos, dtype=np.float32)
-        crot0[0, : self._ncam_mjm] = np.asarray(mjd0.cam_xmat, dtype=np.float32).reshape(self._ncam_mjm, 3, 3)
+      if self._ncam_mjm > 0 and cam_xpos0 is not None and cam_xmat0 is not None:
+        cpos0[0, : self._ncam_mjm] = cam_xpos0
+        crot0[0, : self._ncam_mjm] = cam_xmat0
       for u in range(self._ncam_usd):
         c = self._ncam_mjm + u
         b = int(bridge.usd_camera_body[u])
@@ -959,7 +1002,9 @@ class MjwUsdBinding(Binding[mjw.Data]):
       pos.assign(np.broadcast_to(self.bridge.instance_world_pos[cols], (int(nworld), ncol, 3)).copy())
       rot.assign(np.broadcast_to(self.bridge.instance_world_rot[cols], (int(nworld), ncol, 3, 3)).copy())
     bufs = PoseBuffers(pos=pos, rot=rot)
-    self._col_arrays[id(bufs)] = wp.array(cols, dtype=wp.int32, device=device)
+    key = id(bufs)
+    self._col_arrays[key] = wp.array(cols, dtype=wp.int32, device=device)
+    weakref.finalize(bufs.pos, self._col_arrays.pop, key, None)
     return bufs
 
   @override
@@ -1010,25 +1055,19 @@ class MjwUsdBinding(Binding[mjw.Data]):
   def write_shared[NShared: IntVar](
     self, ids: Ids[NShared], *, pos: wp.array[wp.vec3, [NShared]], rot: wp.array[wp.mat33, [NShared]], sim: mjw.Data | None
   ) -> None:
-    """Writes static / shared USD instances' world poses."""
+    """Writes static / shared USD instances' world poses (device kernel when `sim` is given)."""
     idx = np.asarray(ids, dtype=np.int32)
     if len(idx) == 0:
       return
     if sim is not None:
-      bpos = host_copy(sim.xpos)[0]
-      bmat = host_copy(sim.xmat)[0]
-      p_out = np.empty((len(idx), 3), dtype=np.float32)
-      r_out = np.empty((len(idx), 3, 3), dtype=np.float32)
-      for k, i in enumerate(idx.tolist()):
-        b = int(self.bridge.instance_body[i])
-        if b >= 0:
-          p_out[k] = bpos[b] + bmat[b] @ self.bridge.instance_local_pos[i]
-          r_out[k] = bmat[b] @ self.bridge.instance_local_rot[i]
-        else:
-          p_out[k] = self.bridge.instance_local_pos[i]
-          r_out[k] = self.bridge.instance_local_rot[i]
-      pos.assign(p_out)
-      rot.assign(r_out)
+      ids_dev = wp.array(idx, dtype=wp.int32, device=self.device)
+      wp.launch(
+        _mjw_usd_shared_poses,
+        dim=len(idx),
+        inputs=[sim.xpos, sim.xmat, ids_dev, self._inst_body, self._inst_lpos, self._inst_lrot],
+        outputs=[pos, rot],
+        device=self.device,
+      )
     else:
       pos.assign(self.bridge.instance_world_pos[idx])
       rot.assign(self.bridge.instance_world_rot[idx])

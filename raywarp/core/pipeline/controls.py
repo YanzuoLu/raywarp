@@ -290,6 +290,7 @@ class RendererControls[S]:
     table = semantics.ids
     mask = None if worlds is None else semantics_lib.world_mask(worlds, self.nworld)
     labels = semantics.assign(rules, mask)  # written in place, but on a first per-world call
+    self._label_table_version = getattr(self, "_label_table_version", 0) + 1
     if semantics.ids is not table:
       self._changed()
     return labels
@@ -322,6 +323,7 @@ class RendererControls[S]:
         raise ValueError(f"the segment table is on {table.device}, the renderer renders on {self.device}")
     if table is not self._tables.segment_id:
       self._tables.segment_id = table
+      self._label_table_version = getattr(self, "_label_table_version", 0) + 1
       self._changed()
 
   def point_cloud(  # noqa: PLR0913  # keyword-only options of one request
@@ -464,6 +466,7 @@ class RendererControls[S]:
       halved,
       half,
       spec.convention == "radial",
+      spec.miss == "far",
       seg[1],
       self._instance_of(),
       self._tables.world_skip,
@@ -499,6 +502,11 @@ class RendererControls[S]:
     self._check_open("bounding_boxes")
     seg_table = host_copy(self._tables.segment_id) if out is None else None
     sem_table = host_copy(self._tables.semantics.ids) if out is None else None
+    table_version = (
+      id(self._tables.segment_id),
+      id(self._tables.semantics.ids),
+      getattr(self, "_label_table_version", 0),
+    )
     return bboxes_lib.compute(
       scene=self.scene,
       rig=self._rig,
@@ -512,6 +520,7 @@ class RendererControls[S]:
       occlusion=occlusion,
       groups=groups,
       out=out,
+      table_version=table_version,
     )
 
   def _instance_of(self) -> wp.array[int, [int]]:
@@ -542,6 +551,12 @@ class RendererControls[S]:
     inst.pose_slot, inst.compact = self._tables.pose_slot, self.layout.compact
     inst.pos, inst.rot = frame.instance_pos, frame.instance_rot
     inst.shared_pos, inst.shared_rot = frame.shared_pos, frame.shared_rot
+    inst.visible_slot = self._tables.visible_slot
+    inst.visible = frame.instance_visible
+    inst.color_rule = int(self.scene.color_rule)
+    inst.instance_material = frame.instance_material
+    inst.instance_color = frame.instance_color
+    inst.material_base_color = frame.material_base_color
     return inst
 
   @property

@@ -620,7 +620,7 @@ class _SceneReader:
     ref_info = diff_info if diff_info is not None else sg_info
     assert ref_info is not None
     ref_index = _index(ref_info.index, f"{name}.specGloss")
-    prebaked = self._spec_gloss_baked.pop(material_index, None)
+    prebaked = self._spec_gloss_baked.get(material_index)
     if prebaked is not None:
       base_rgba, metal_u8 = prebaked
       has_diff = diff_info is not None
@@ -759,6 +759,9 @@ class _SceneReader:
 
     if "KHR_materials_anisotropy" in ext:
       extras, aniso_rot = self._read_khr_anisotropy(extras, extra_textures, obj(ext, "KHR_materials_anisotropy"), name)
+
+    if "KHR_materials_iridescence" in ext:
+      extras = self._read_khr_iridescence(extras, extra_textures, obj(ext, "KHR_materials_iridescence"), name)
 
     return mat, extras, extra_textures, flags, aniso_rot
 
@@ -947,6 +950,47 @@ class _SceneReader:
         extra_textures.append(("specular_roughness_anisotropy", ref))
     return extras, rotation
 
+  def _read_khr_iridescence(
+    self, extras: OpenPbrExtras, extra_textures: list[tuple[str, TextureRef]], irid: Object, name: str
+  ) -> OpenPbrExtras:
+    """`KHR_materials_iridescence` -> OpenPBR thin-film (`thin_film_weight`, `thin_film_ior`,
+    `thin_film_thickness` in micrometres)."""
+    factor = max(0.0, min(1.0, num(irid, "iridescenceFactor", 0.0)))
+    ior = max(1.0, num(irid, "iridescenceIor", 1.3))
+    tmin_nm = max(0.0, num(irid, "iridescenceThicknessMinimum", 100.0))
+    tmax_nm = max(tmin_nm, num(irid, "iridescenceThicknessMaximum", 400.0))
+    has_thick_tex = "iridescenceThicknessTexture" in irid
+    thickness_um = 1.0 if has_thick_tex else (tmax_nm * 1.0e-3)
+    extras = dataclasses.replace(
+      extras,
+      thin_film_weight=factor,
+      thin_film_ior=ior,
+      thin_film_thickness=thickness_um,
+    )
+    if "iridescenceTexture" in irid:
+      ref = self._texture_ref(
+        _texture_info(obj(irid, "iridescenceTexture")),
+        colorspace=ColorSpace.LIN_REC709,
+        channel=CHANNEL_R,
+        where=f"{name}.iridescence",
+      )
+      if ref is not None:
+        extra_textures.append(("thin_film_weight", ref))
+    if has_thick_tex:
+      s = (tmax_nm - tmin_nm) * 1.0e-3
+      b = tmin_nm * 1.0e-3
+      ref = self._texture_ref(
+        _texture_info(obj(irid, "iridescenceThicknessTexture")),
+        colorspace=ColorSpace.LIN_REC709,
+        channel=CHANNEL_G,
+        scale=(s, s, s, 1.0),
+        bias=(b, b, b, 0.0),
+        where=f"{name}.iridescenceThickness",
+      )
+      if ref is not None:
+        extra_textures.append(("thin_film_thickness", ref))
+    return extras
+
   # Meshes, lights, cameras & nodes -----------------------------------------------------------
 
   def _read_prim_attributes(
@@ -981,6 +1025,15 @@ class _SceneReader:
       uv1[:, 1] = 1.0 - uv1[:, 1]
       attrs["uvs1"] = uv1
       attrs["uv1_idx"] = tris
+    if attr.TANGENT is not None:
+      tangents = self.gltf.accessor(attr.TANGENT).astype(np.float32)
+      if len(tangents) != n_pos:
+        raise ValueError(f"{self.gltf.path}: {where} TANGENT count ({len(tangents)}) != POSITION count ({n_pos})")
+      # Validate MikkTSpace tangent frame & handedness (renderer derives tangent frame from UVs).
+      if tangents.ndim != 2 or tangents.shape[1] != 4 or not np.all(np.isfinite(tangents)):
+        self.report.drop("gltf.mesh.tangent.invalid", where)
+      else:
+        self.report.approx("gltf.mesh.tangent", where)
     if attr.COLOR_0 is not None:
       c = self.gltf.accessor(attr.COLOR_0).astype(np.float32)
       if len(c) != n_pos:

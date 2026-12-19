@@ -151,6 +151,12 @@ def _meshes_with_lod(
   all_uidx = np.concatenate(uidx_list) if uidx_list else np.zeros((0, 3), dtype=np.int32)
   packed_normals = octahedral.pack_normals_host(all_nrm)
   packed_uvs, uv_range = octahedral.pack_uvs_host(all_uv, uv_slices)
+  reframed = mesh_frames(mjm)
+  frames = None
+  if reframed:
+    frames = np.tile(np.eye(3, dtype=np.float32), (mjm.nmesh, 1, 1))
+    for mesh_id, (rot, _) in reframed.items():
+      frames[mesh_id] = rot
   face_wp = wp.array(all_faces, dtype=wp.vec3i, device=device)
   return Meshes(
     vertadr=wp.array(vertadr, dtype=int, device=device),
@@ -169,6 +175,7 @@ def _meshes_with_lod(
     points=pts_list,
     faces=face_list,
     uv_range=uv_range,
+    frames=frames,
     hfield_bvh_id=hfields.bvh_id,
     hfield_bounds_size=hfields.half,
     hfield_registry=dict(zip(hfields.ids, hfields.meshes, strict=True)),

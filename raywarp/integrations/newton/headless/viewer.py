@@ -92,6 +92,7 @@ class ViewerRaywarpHeadless(ViewerNull):
       benchmark_start_frame=benchmark_start_frame,
     )
     self.camera = Camera(width=width, height=height, up_axis="Z")
+    self._camera_set = False
     self.seed = 0
     self._last_state: newton.State | None = None
 
@@ -102,7 +103,13 @@ class ViewerRaywarpHeadless(ViewerNull):
     if model is not None:
       up_axis = int(newton.Axis.from_any(model.up_axis))
       if up_axis != self.camera.up_axis:
-        self.camera = Camera(width=self.camera.width, height=self.camera.height, up_axis=up_axis)
+        prev_cam = self.camera
+        self.camera = Camera(width=prev_cam.width, height=prev_cam.height, up_axis=up_axis)
+        if self._camera_set:
+          self.camera.pos = prev_cam.pos
+          self.camera.pitch = prev_cam.pitch
+          self.camera.yaw = prev_cam.yaw
+          self.camera.sync_pivot_to_view()
     self.pbr.set_model(model)
 
   @override
@@ -123,6 +130,7 @@ class ViewerRaywarpHeadless(ViewerNull):
     if yaw is not None:
       self.camera.yaw = (yaw + 180.0) % 360.0 - 180.0
     self.camera.sync_pivot_to_view()
+    self._camera_set = True
 
   @override
   def log_state(self, state: newton.State) -> None:

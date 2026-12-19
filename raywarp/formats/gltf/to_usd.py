@@ -478,7 +478,7 @@ class _Converter:
       double_sided = False
       if mat is not None:
         UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(mat)
-        double_sided = bool(self.doc.materials[_index(prim.material, "a primitive's material")].doubleSided)
+        double_sided = self.doc.materials[_index(prim.material, "a primitive's material")].doubleSided
       mesh.CreateDoubleSidedAttr(double_sided)
       self.counts["meshes"] += 1
       self.counts["triangles"] += len(faces)
@@ -562,27 +562,37 @@ class _Converter:
       cam.CreateClippingRangeAttr(Gf.Vec2f(spec.orthographic.znear or _NEAR_M, spec.orthographic.zfar or _FAR_M))
       self.counts["cameras"] += 1
 
-  def node(self, index: int, parent: Sdf.Path, world: Matrix4) -> None:
+  def node(self, index: int, parent: Sdf.Path, world: Matrix4, visiting: set[int] | None = None) -> None:
     """Node `index` (and its subtree) as an Xform under `parent`; `world`: the parent's world
     transform. A mesh used by several nodes is collected for `instancers` instead."""
-    node = self.doc.nodes[index]
-    local = self.gltf.node_matrix(node)
-    world = world @ local
-    path = parent.AppendChild(_name("node", index, node.name))
-    xform = UsdGeom.Xform.Define(self.stage, path)
-    xform.AddTransformOp().Set(Gf.Matrix4d(*local.T.flatten().tolist()))
-    if node.mesh is not None:
-      if node.mesh in self.instanced:
-        self.uses.setdefault(node.mesh, []).append(world)
-      else:
-        self.mesh(path.AppendChild("mesh"), node.mesh)
-    light = obj(node.extensions or {}, "KHR_lights_punctual")
-    if light:
-      self.light(path.AppendChild("light"), int(num(light, "light", -1)))
-    if node.camera is not None:
-      self.camera(path.AppendChild("camera"), node.camera)
-    for child in node.children or []:
-      self.node(child, path, world)
+    if visiting is None:
+      visiting = set()
+    if index in visiting:
+      raise ValueError(f"{self.gltf.path}: cyclic node graph at node {index}")
+    if not 0 <= index < len(self.doc.nodes):
+      raise ValueError(f"{self.gltf.path}: node index {index} out of range ({len(self.doc.nodes)} nodes)")
+    visiting.add(index)
+    try:
+      node = self.doc.nodes[index]
+      local = self.gltf.node_matrix(node)
+      world = world @ local
+      path = parent.AppendChild(_name("node", index, node.name))
+      xform = UsdGeom.Xform.Define(self.stage, path)
+      xform.AddTransformOp().Set(Gf.Matrix4d(*local.T.flatten().tolist()))
+      if node.mesh is not None:
+        if node.mesh in self.instanced:
+          self.uses.setdefault(node.mesh, []).append(world)
+        else:
+          self.mesh(path.AppendChild("mesh"), node.mesh)
+      light = obj(node.extensions or {}, "KHR_lights_punctual")
+      if light:
+        self.light(path.AppendChild("light"), int(num(light, "light", -1)))
+      if node.camera is not None:
+        self.camera(path.AppendChild("camera"), node.camera)
+      for child in node.children or []:
+        self.node(child, path, world, visiting)
+    finally:
+      visiting.discard(index)
 
   def instancers(self) -> None:
     """One PointInstancer per mesh used by several nodes (world transforms)."""
@@ -605,11 +615,15 @@ class _Converter:
   def run(self) -> dict[str, int]:
     """Converts the document's default scene (else its first), writes the images and saves the
     stage; returns the counts of what was converted."""
-    scene = self.doc.scenes[self.doc.scene if self.doc.scene is not None else 0]
-    users = collections.Counter(n.mesh for n in self.doc.nodes if n.mesh is not None)
-    self.instanced = {m for m, n in users.items() if n > 1}
-    for index in scene.nodes or []:
-      self.node(index, self.world.GetPath(), np.eye(4))
+    if self.doc.scenes:
+      scene_idx = self.doc.scene if self.doc.scene is not None else 0
+      if not 0 <= scene_idx < len(self.doc.scenes):
+        raise ValueError(f"{self.gltf.path}: scene index {scene_idx} out of range ({len(self.doc.scenes)} scenes)")
+      scene = self.doc.scenes[scene_idx]
+      users = collections.Counter(n.mesh for n in self.doc.nodes if n.mesh is not None)
+      self.instanced = {m for m, n in users.items() if n > 1}
+      for index in scene.nodes or []:
+        self.node(index, self.world.GetPath(), np.eye(4), set())
     self.instancers()
     self.write_images()
     self.stage.GetRootLayer().customLayerData = {"source": self.gltf.path.name, "converter": "raywarp.formats.gltf"}

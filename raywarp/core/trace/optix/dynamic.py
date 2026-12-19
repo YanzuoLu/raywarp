@@ -114,11 +114,17 @@ def flex_cell_points(
 
 
 def _triangles(
-  ctx: DeviceContext, points: wp.array[wp.vec3, [int]], indices: wp.array[wp.int32, [int]], *, device: wp.Device
+  ctx: DeviceContext,
+  points: wp.array[wp.vec3, [int]],
+  indices: wp.array[wp.int32, [int]],
+  *,
+  device: wp.Device,
+  disable_anyhit: bool = True,
 ) -> gas.Accel:
-  """Refittable triangle GAS (no any-hit) over `points` and the flat triangle `indices`."""
+  """Refittable triangle GAS over `points` and the flat triangle `indices`."""
   tri = wp.array(ptr=indices.ptr, dtype=wp.vec3i, shape=(indices.shape[0] // 3,), device=device)
-  build_input = gas.triangles(points, tri, api.GEOMETRY_FLAG_DISABLE_ANYHIT)
+  flags = api.GEOMETRY_FLAG_DISABLE_ANYHIT if disable_anyhit else api.GEOMETRY_FLAG_NONE
+  build_input = gas.triangles(points, tri, flags)
   return gas.Accel(ctx, build_input, gas.dynamic_build_flags(), device=device, keep=(points, indices, tri))
 
 
@@ -170,15 +176,25 @@ class DeformableGases:
     self.parts: list[tuple[int, wp.array[wp.vec3, [int]], wp.array[wp.vec3, [int]], int]] = []
     self.gases: list[tuple[gas.Accel, int]] = []
     for part, mesh in self.bvhs.meshes:
+      per_world = mesh.points.shape[0] // nworld
+      if per_world <= 0:
+        continue
       cell_points = wp.zeros_like(mesh.points)
-      self.parts.append((part, mesh.points, cell_points, mesh.points.shape[0] // nworld))
-      self.gases.append((_triangles(ctx, cell_points, mesh.indices, device=device), rt_trace.FLEX_INSTANCE + part))
+      self.parts.append((part, mesh.points, cell_points, per_world))
+      self.gases.append(
+        (
+          _triangles(ctx, cell_points, mesh.indices, device=device, disable_anyhit=not d.has_material),
+          rt_trace.FLEX_INSTANCE + part,
+        )
+      )
 
   def write_world(self, f: Frame, bounds: wp.array[float, [int]]) -> None:
     """Writes the frame's world-space triangles and widens each world's cell box in `bounds`
     (`instances.world_bounds`' output) by them."""
     self.bvhs.write(f.flex_vert)
     for _part, points, _cell_points, per_world in self.parts:
+      if per_world <= 0 or points.shape[0] == 0:
+        continue
       wp.launch_tiled(
         flex_bounds,
         dim=(points.shape[0] // per_world,),
@@ -192,6 +208,8 @@ class DeformableGases:
     """Writes the GASes' cell-space points from the world-space ones (after the cells' update;
     `color_rule`: the scene's, with `f`'s material colors: hidden parts)."""
     for part, points, cell_points, per_world in self.parts:
+      if per_world <= 0 or points.shape[0] == 0:
+        continue
       wp.launch(
         flex_cell_points,
         dim=points.shape[0],

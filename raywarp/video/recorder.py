@@ -181,7 +181,10 @@ class _Worker:
     return None
 
   def _close_pipes(self) -> None:
-    for f in (self.proc.stdin, self.proc.stdout):
+    proc = getattr(self, "proc", None)
+    if proc is None:
+      return
+    for f in (proc.stdin, proc.stdout):
       if f is not None:
         try:
           f.close()
@@ -275,17 +278,34 @@ class Recorder:
       self._cleanup(terminate=True)
       raise
 
+  def _stop_workers(self, *, terminate: bool) -> None:
+    """Signals EOF (or terminates) every worker first, then joins them on one shared deadline."""
+    procs: list[subprocess.Popen[bytes]] = []
+    for wk in self.workers:
+      proc: subprocess.Popen[bytes] | None = getattr(wk, "proc", None)
+      if proc is None:
+        (wk.terminate if terminate else wk.close)()
+        continue
+      wk._close_pipes()  # noqa: SLF001  # signal EOF to every worker before joining concurrently
+      if terminate and proc.poll() is None:
+        proc.terminate()
+      procs.append(proc)
+    deadline = time.monotonic() + 5.0
+    for proc in procs:
+      try:
+        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+      except subprocess.TimeoutExpired:
+        if proc.poll() is None:
+          proc.kill()
+          proc.wait()
+
   def _cleanup(self, *, terminate: bool = False) -> None:
     """Closes or terminates all workers and unlinks any shared-memory ring file."""
     self._closed = True
     if self._selector is not None:
       self._selector.close()
       self._selector = None
-    for wk in self.workers:
-      if terminate:
-        wk.terminate()
-      else:
-        wk.close()
+    self._stop_workers(terminate=terminate)
     if hasattr(self, "launches"):
       self.launches.clear()
     if hasattr(self, "ring"):
@@ -359,22 +379,25 @@ class Recorder:
           raise RuntimeError(f"video encoder process sent nothing for {TIMEOUT_S} s (killed)")
         self._notify.wait(timeout=remaining)
       for wk in ready_workers:
-        slot = wk.receive()
-        self.pending[slot] -= 1
-        if self.pending[slot] == 0:
-          self.free.append(slot)
+        while wk.has_message():
+          slot = wk.receive()
+          self.pending[slot] -= 1
+          if self.pending[slot] == 0:
+            self.free.append(slot)
       return
     assert self._selector is not None
     events = self._selector.select(TIMEOUT_S if block else 0)
     if block and not events:
       self._cleanup(terminate=True)
       raise RuntimeError(f"video encoder process sent nothing for {TIMEOUT_S} s (killed)")
-    for key, _mask in events:
-      wk: _Worker = key.data
-      slot = wk.receive()
-      self.pending[slot] -= 1
-      if self.pending[slot] == 0:
-        self.free.append(slot)
+    while events:
+      for key, _mask in events:
+        wk: _Worker = key.data
+        slot = wk.receive()
+        self.pending[slot] -= 1
+        if self.pending[slot] == 0:
+          self.free.append(slot)
+      events = self._selector.select(0)
 
   def _launches(self, rgb: Rgb) -> list[colour.Launch]:
     """The recorded conversion of `rgb` into each ring slot (bounded LRU: a renderer reuses the
@@ -406,9 +429,20 @@ class Recorder:
             error = RuntimeError(f"video encoder process failed:\n{detail}" if detail else f"video encoder pipe failed: {e}")
       if error is not None:
         raise error
-      for wk in self.workers:
-        while wk.receive() != protocol.DONE:
-          pass
+      if self._selector is not None and len(self.workers) > 1:
+        pending_done = set(self.workers)
+        while pending_done:
+          events = self._selector.select(TIMEOUT_S)
+          if not events:
+            raise RuntimeError(f"video encoder process sent nothing for {TIMEOUT_S} s (killed)")
+          for key, _mask in events:
+            wk: _Worker = key.data
+            if wk in pending_done and wk.receive() == protocol.DONE:
+              pending_done.discard(wk)
+      else:
+        for wk in self.workers:
+          while wk.receive() != protocol.DONE:
+            pass
     except BaseException:
       self._cleanup(terminate=True)
       raise

@@ -99,13 +99,16 @@ def _run_start(args: argparse.Namespace) -> int:
     "--spare-lights",
     str(args.spare_lights),
   ]
-  proc = subprocess.Popen(
-    cmd,
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.PIPE,
-    start_new_session=True,
-  )
+  log_path = sock.with_suffix(".log")
+  log_path.parent.mkdir(parents=True, exist_ok=True)
+  with log_path.open("wb") as log_fp:
+    proc = subprocess.Popen(
+      cmd,
+      stdin=subprocess.DEVNULL,
+      stdout=subprocess.DEVNULL,
+      stderr=log_fp,
+      start_new_session=True,
+    )
   deadline = time.monotonic() + _READY_TIMEOUT_S
   while time.monotonic() < deadline:
     info = _ping(args.name)
@@ -113,7 +116,7 @@ def _run_start(args: argparse.Namespace) -> int:
       print(f"session {args.name!r} started (pid={info['pid']}, device={info['device']}, socket={sock})")
       return 0
     if proc.poll() is not None:
-      err = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr is not None else ""
+      err = log_path.read_text(encoding="utf-8", errors="replace").strip() if log_path.is_file() else ""
       raise SystemExit(f"session daemon exited early (code={proc.returncode}): {err}")
     time.sleep(0.05)
   proc.terminate()
