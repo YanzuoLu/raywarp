@@ -51,9 +51,7 @@ _PUT_BATCH_MAX_BLOBS: Final = MAX_BLOBS - 32
 _PUT_BATCH_MAX_BYTES: Final = MAX_FRAME_BYTES // 4
 
 # Scoped active session name (`rw.session.use(...)`), overriding `RAYWARP_SESSION`.
-_ACTIVE_SESSION: Final[contextvars.ContextVar[str | None]] = contextvars.ContextVar(
-  "raywarp_active_session", default=None
-)
+_ACTIVE_SESSION: Final[contextvars.ContextVar[str | None]] = contextvars.ContextVar("raywarp_active_session", default=None)
 _DISPATCH_LOCK: Final = threading.Lock()
 _DISPATCH_INSTALLED: bool = False
 
@@ -241,8 +239,8 @@ def _serialize_camera(cam: object) -> dict[str, object]:
   return out
 
 
-def _serialize_settings(settings: RenderSettings | None) -> dict[str, object]:
-  """Serializes non-default fields of `settings` without importing Warp."""
+def serialize_settings(settings: RenderSettings | None) -> dict[str, object]:
+  """Serializes non-default fields of `settings` into a JSON-safe dict without importing Warp."""
   if settings is None:
     return {}
   diff = RenderSettings().diff(settings)
@@ -256,6 +254,9 @@ def _serialize_settings(settings: RenderSettings | None) -> dict[str, object]:
     else:
       out[key] = val
   return out
+
+
+_serialize_settings = serialize_settings
 
 
 def _enabled_output_names(settings: RenderSettings) -> list[str]:
@@ -519,13 +520,15 @@ class SessionClient:
     camera: int = 0,
   ) -> OracleReport:
     """Evaluates the ~100-token Render Oracle on the daemon's last rendered frame."""
-    resp, _ = self._call({
-      "op": "oracle",
-      "target_object": target_object,
-      "top_k": top_k,
-      "world": world,
-      "camera": camera,
-    })
+    resp, _ = self._call(
+      {
+        "op": "oracle",
+        "target_object": target_object,
+        "top_k": top_k,
+        "world": world,
+        "camera": camera,
+      }
+    )
     out = resp["oracle"]
     if not isinstance(out, dict):
       raise RuntimeError("malformed oracle response from session daemon")

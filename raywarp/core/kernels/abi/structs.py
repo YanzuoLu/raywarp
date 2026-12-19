@@ -8,7 +8,6 @@ specialised kernel. Continuous settings reach the kernel through `Params` (a fie
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Callable
 from typing import Final, Literal, TypedDict
 
@@ -398,12 +397,6 @@ def module_options(f: Features, *, outputs: bool = False) -> ModuleOptions:
     base = options.get("extra_build_options")
     options["extra_build_options"] = base.merged(defined) if isinstance(base, wp.ModuleBuildOptions) else defined
   return options
-
-
-def words_free(f: Features) -> Features:
-  """`f` without its words (`Features.word`, `out_word`): what its device functions are built from
-  (the words are module preamble literals, `toggles.preamble`, never read by a factory)."""
-  return dataclasses.replace(f, word=0, out_word=0)
 
 
 class KernelOptions(TypedDict, total=False):

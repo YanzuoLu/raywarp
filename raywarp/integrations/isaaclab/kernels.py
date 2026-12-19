@@ -219,16 +219,3 @@ def changed_worlds(
   """Convert atomic change flags to the renderer's world history-reset mask."""
   world = wp.tid()
   changed[world] = dirty[world] != 0
-
-
-@wp.kernel
-def reset_mask(
-  # In:
-  ids: wp.array1d[wp.int32],
-  # Out:
-  mask: wp.array1d[bool],
-) -> None:
-  """Mark Isaac's validated reset ids, without downloading a CUDA tensor to the host."""
-  i = ids[wp.tid()]
-  if i >= 0 and i < mask.shape[0]:
-    mask[i] = True

@@ -32,6 +32,7 @@ from raywarp.core.pipeline.upload.build import upload
 from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOptions
 from raywarp.formats.usd import api as usd_api
 from raywarp.formats.usd import options as usd_options
+from raywarp.integrations.mujoco._cameras import mjm_cameras
 from raywarp.integrations.mujoco.binding import moving_bodies
 from raywarp.scene.lighting.rig import Lighting
 from raywarp.scene.model import xform
@@ -304,22 +305,6 @@ class UsdBridge:
   mjd0_xmat: np.ndarray[[int, 3, 3], np.dtype[np.float64]] | None = None
   mjd0_cam_xpos: np.ndarray[[int, 3], np.dtype[np.float32]] | None = None
   mjd0_cam_xmat: np.ndarray[[int, 3, 3], np.dtype[np.float32]] | None = None
-
-
-def _apply_rigid_xform[N: IntVar](
-  xforms: np.ndarray[[N, 3, 4], np.dtype[np.float32]],
-  tf: np.ndarray[[7], np.dtype[np.float64]],
-) -> np.ndarray[[N, 3, 4], np.dtype[np.float32]]:
-  """Left-multiplies `(n, 3, 4)` affine matrices by rigid transform `tf` (preserving any scale)."""
-  if len(xforms) == 0:
-    return xforms
-  r = _quat_to_mat3(tf[3:])
-  t = tf[:3]
-  m = xforms.astype(np.float64)
-  out = np.empty_like(m)
-  out[:, :, :3] = np.einsum("ij,njk->nik", r, m[:, :, :3])
-  out[:, :, 3] = np.einsum("ij,nj->ni", r, m[:, :, 3]) + t[None, :]
-  return out.astype(np.float32)
 
 
 def _match_instances(
@@ -1073,34 +1058,9 @@ class MjwUsdBinding(Binding[mjw.Data]):
       rot.assign(self.bridge.instance_world_rot[idx])
 
 
-def _mjm_cameras(mjm: mujoco.MjModel) -> dict[str, CameraSpec]:
-  """Builds `CameraSpec` entries for MuJoCo cameras `0..mjm.ncam-1` in id order."""
-  names = [mujoco.mj_id2name(mjm, mujoco.mjtObj.mjOBJ_CAMERA, i) or "" for i in range(mjm.ncam)]
-  taken = set(names)
-  cams: dict[str, CameraSpec] = {}
-  for i in range(mjm.ncam):
-    name = names[i]
-    if not name:
-      name = f"camera{i}"
-      while name in taken:
-        name += "#"
-      taken.add(name)
-    ortho = int(mjm.cam_projection[i]) == int(mujoco.mjtProjection.mjPROJ_ORTHOGRAPHIC)
-    fx, fy, cx, cy = (float(v) for v in mjm.cam_intrinsic[i])
-    sw, sh = (float(v) for v in mjm.cam_sensorsize[i])
-    cams[name] = CameraSpec(
-      fovy=float(mjm.cam_fovy[i]),
-      intrinsics=(fx, fy, cx, cy),
-      sensor_size=(sw, sh),
-      projection="orthographic" if ortho else "perspective",
-      mount=name,
-    )
-  return cams
-
-
 def _merge_cameras(mjm: mujoco.MjModel, usd_cameras: Mapping[str, CameraSpec]) -> dict[str, CameraSpec]:
   """Merges MuJoCo cameras (`0..mjm.ncam-1`) with non-colliding USD cameras (suffixed if needed)."""
-  merged: dict[str, CameraSpec] = _mjm_cameras(mjm)
+  merged: dict[str, CameraSpec] = mjm_cameras(mjm)
   for name, spec in usd_cameras.items():
     key = name
     while key in merged:

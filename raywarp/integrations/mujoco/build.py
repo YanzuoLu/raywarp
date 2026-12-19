@@ -24,7 +24,7 @@ from raywarp.core.pipeline.derive.fields import DeriveInputs
 from raywarp.core.pipeline.derive.materials import DerivedMaterials, derive
 from raywarp.core.pipeline.gpu_scene.binding import InstancePoses, Slots
 from raywarp.core.pipeline.gpu_scene.deformables import Deformables
-from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, Capabilities, EnvSuns, GpuScene, Meshes, MeshInstances
+from raywarp.core.pipeline.gpu_scene.gpu_scene import Capabilities, EnvSuns, GpuScene, Meshes, MeshInstances
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.textures.formats import TextureStorage
 from raywarp.core.pipeline.upload.optics import OpticsInputs, see_through
@@ -33,6 +33,7 @@ from raywarp.integrations.mujoco import flex as mj_flex
 from raywarp.integrations.mujoco import lights as mj_lights
 from raywarp.integrations.mujoco import materials as mj_materials
 from raywarp.integrations.mujoco import meshes as mj_meshes
+from raywarp.integrations.mujoco._cameras import mjm_cameras
 from raywarp.integrations.mujoco.binding import BATCHED_NDIM, MjwBinding, dynamic_geoms, moving_lights
 from raywarp.integrations.mujoco.capabilities import Content, content
 from raywarp.integrations.mujoco.environment import environment
@@ -76,35 +77,6 @@ def _derive(mats: tuple[Material, ...], report: LoadReport) -> tuple[DerivedMate
     np.where(mask, table.ext_alpha_cutoff, 0.0).astype(np.float32),
     DeriveInputs.of(table, derived, None),
   )
-
-
-def _cameras(mjm: mujoco.MjModel) -> dict[str, CameraSpec]:
-  """The model's cameras in id order, each mounted on itself (`camera.pos` / `camera.rot` from `d`).
-
-  An unnamed camera i is "camera<i>", suffixed with "#" until no other camera has that name:
-  one entry per camera, so `GpuScene.camera_names[i]` is camera i.
-  """
-  names = [mujoco.mj_id2name(mjm, mujoco.mjtObj.mjOBJ_CAMERA, i) or "" for i in range(mjm.ncam)]
-  taken = set(names)
-  cams = {}
-  for i in range(mjm.ncam):
-    name = names[i]
-    if not name:
-      name = f"camera{i}"
-      while name in taken:
-        name += "#"
-      taken.add(name)
-    ortho = int(mjm.cam_projection[i]) == int(mujoco.mjtProjection.mjPROJ_ORTHOGRAPHIC)
-    fx, fy, cx, cy = (float(v) for v in mjm.cam_intrinsic[i])
-    sw, sh = (float(v) for v in mjm.cam_sensorsize[i])
-    cams[name] = CameraSpec(
-      fovy=float(mjm.cam_fovy[i]),
-      intrinsics=(fx, fy, cx, cy),
-      sensor_size=(sw, sh),
-      projection="orthographic" if ortho else "perspective",
-      mount=name,
-    )
-  return cams
 
 
 @final
@@ -435,7 +407,7 @@ def _scene(mjm: mujoco.MjModel, m: mjw.Model, rendered: Column[np.bool_], opts: 
     tex_layout=wp.array(pack.layouts, dtype=int, device=device),
     environment=env,
     headlight=mj_lights.headlight(mjm, opts.lighting.headlight, off=opts.lighting.replace),
-    cameras=_cameras(mjm),
+    cameras=mjm_cameras(mjm),
     clip=(float(mjm.vis.map.znear * extent), float(mjm.vis.map.zfar * extent)),
     capabilities=_capabilities(
       mjm,

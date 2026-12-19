@@ -20,29 +20,8 @@ from raywarp.scene import Camera
 from raywarp.scene.liquid import LiquidMesher, LiquidMesherConfig
 
 
-@wp.kernel
-def _test_clamp_axis_kernel(
-  walls: wp.vec4,
-  cell_a: float,
-  axis: int,
-  q_s: float,
-  q_b: float,
-  out: wp.array[float],
-):
-  out[0] = gi_cube._clamp_axis(walls, cell_a, axis, q_s, q_b)
-
-
-def test_gi_clamp_axis_never_backs_behind_q_s() -> None:
-  """`_clamp_axis` step 2 must never teleport `q_out` backwards past `q_s` into solid interior."""
-  # Encode d_back = 0.2 (low byte for +sign) and d_fwd = 1.0 (high byte = 255) on axis 2.
-  raw_z = (255 << 8) | int(round(0.2 * gi_cube.WALL_STEPS))
-  walls = wp.vec4(1.0, 1.0, float(raw_z) / 65535.0, 0.0)
-  out = wp.zeros(1, dtype=float, device="cpu")
-  # Sloped sofa / curtain geometry: q_s = 17.17 -> q_b = 18.14, cell_a = 17.5 -> wall_pos = 17.3.
-  wp.launch(_test_clamp_axis_kernel, dim=1, inputs=[walls, 17.5, 2, 17.17, 18.14], outputs=[out], device="cpu")
-  q_out = float(out.numpy()[0])
-  assert q_out >= 17.17, f"_clamp_axis pushed backwards past q_s=17.17: got {q_out}"
-  assert q_out < 17.3, f"_clamp_axis failed to stop before wall_pos=17.3: got {q_out}"
+def test_gi_min_front_threshold() -> None:
+  """GI front-facing visibility threshold stays at the calibrated `0.30` value."""
   assert gi_kernels.MIN_FRONT == 0.30
 
 

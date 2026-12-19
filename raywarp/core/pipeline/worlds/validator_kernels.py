@@ -259,6 +259,8 @@ def check_caster(
   if w < light_cast_shadow.shape[0] and k < light_cast_shadow.shape[1]:
     if light_cast_shadow[w, k] and not casters[k]:
       raise_flag(wp.int32(Word.CASTERS), flags)
+
+
 @wp.func
 def check_camera_pose(
   # In:
@@ -280,86 +282,6 @@ def check_camera_pose(
       finite = finite and wp.isfinite(r[i, j])
   if not finite:
     raise_flag(wp.static(int(Word.CAMERA)), flags)
-
-
-@wp.kernel
-def validate(
-  # In:
-  rows_pos: wp.array2d[wp.vec3],
-  rows_rot: wp.array2d[wp.mat33],
-  transforms: wp.array1d[wp.transformf],
-  pose_ids: wp.array1d[int],
-  rows: bool,
-  npose: int,
-  snap_pos: wp.array1d[wp.vec3],
-  snap_rot: wp.array1d[wp.mat33],
-  snap_tf: wp.array1d[wp.transformf],
-  instance_size: wp.array2d[wp.vec3],
-  instance_mesh: wp.array2d[int],
-  shape_ids: wp.array1d[int],
-  nshape: int,
-  snap_size: wp.array1d[wp.vec3],
-  snap_mesh: wp.array1d[int],
-  env_id: wp.array1d[int],
-  nenv: int,
-  instance_type: wp.array1d[int],
-  check_mesh: bool,
-  nmesh: int,
-  nhfield: int,
-  instance_material: wp.array2d[int],
-  check_material: bool,
-  nmaterial: int,
-  material_texture: wp.array3d[int],
-  check_texture: bool,
-  ntexture: int,
-  exposure: wp.array1d[float],
-  check_exposure: bool,
-  instance_color: wp.array2d[wp.vec4],
-  material_base_color: wp.array2d[wp.vec4],
-  check_colors: bool,
-  cam_pos: wp.array2d[wp.vec3],
-  cam_rot: wp.array2d[wp.mat33],
-  check_camera: bool,
-  invalid_rays: wp.array1d[wp.int32],
-  check_rays: bool,
-  world_ids: wp.array1d[wp.int32],
-  check_world_ids: bool,
-  light_cast_shadow: wp.array2d[bool],
-  casters: wp.array1d[bool],
-  check_casters: bool,
-  epoch: wp.array1d[wp.int32],
-  # Out:
-  flags: wp.array1d[wp.int32],
-):
-  """One frame's checks (see the module docstring); thread (w, k): world w, entry k."""
-  w, k = wp.tid()
-  if w == 0 and k == 0:
-    check_scalar_flags(epoch, invalid_rays, check_rays, world_ids, check_world_ids, flags)
-  if k < npose:
-    check_pose(rows_pos, rows_rot, transforms, pose_ids, rows, snap_pos, snap_rot, snap_tf, w, k, flags)
-  if k < nshape:
-    check_shape(instance_size, instance_mesh, shape_ids, snap_size, snap_mesh, w, k, flags)
-  if k == 0 and w < env_id.shape[0]:
-    e = env_id[w]
-    if e < 0 or e >= nenv:
-      raise_flag(wp.int32(Word.ENV_ID), flags)
-  if check_exposure and k == 0 and w < exposure.shape[0]:
-    x = exposure[w]
-    if not (x > 0.0 and wp.isfinite(x)):
-      raise_flag(wp.int32(Word.EXPOSURE), flags)
-  if check_mesh:
-    check_mesh_id(instance_type, instance_mesh, nmesh, nhfield, w, k, flags)
-  if check_material:
-    check_material_id(instance_material, nmaterial, w, k, flags)
-  if check_texture:
-    check_texture_id(material_texture, ntexture, w, k, flags)
-  if check_colors:
-    check_color(instance_color, w, k, flags)
-    check_color(material_base_color, w, k, flags)
-  if check_camera:
-    check_camera_pose(cam_pos, cam_rot, w, k, flags)
-  if check_casters:
-    check_caster(light_cast_shadow, casters, w, k, flags)
 
 
 @wp.func
@@ -434,6 +356,104 @@ def _validate_entry(
     check_camera_pose(cam_pos, cam_rot, w, k, flags)
   if check_casters:
     check_caster(light_cast_shadow, casters, w, k, flags)
+
+
+@wp.kernel
+def validate(
+  # In:
+  rows_pos: wp.array2d[wp.vec3],
+  rows_rot: wp.array2d[wp.mat33],
+  transforms: wp.array1d[wp.transformf],
+  pose_ids: wp.array1d[int],
+  rows: bool,
+  npose: int,
+  snap_pos: wp.array1d[wp.vec3],
+  snap_rot: wp.array1d[wp.mat33],
+  snap_tf: wp.array1d[wp.transformf],
+  instance_size: wp.array2d[wp.vec3],
+  instance_mesh: wp.array2d[int],
+  shape_ids: wp.array1d[int],
+  nshape: int,
+  snap_size: wp.array1d[wp.vec3],
+  snap_mesh: wp.array1d[int],
+  env_id: wp.array1d[int],
+  nenv: int,
+  instance_type: wp.array1d[int],
+  check_mesh: bool,
+  nmesh: int,
+  nhfield: int,
+  instance_material: wp.array2d[int],
+  check_material: bool,
+  nmaterial: int,
+  material_texture: wp.array3d[int],
+  check_texture: bool,
+  ntexture: int,
+  exposure: wp.array1d[float],
+  check_exposure: bool,
+  instance_color: wp.array2d[wp.vec4],
+  material_base_color: wp.array2d[wp.vec4],
+  check_colors: bool,
+  cam_pos: wp.array2d[wp.vec3],
+  cam_rot: wp.array2d[wp.mat33],
+  check_camera: bool,
+  invalid_rays: wp.array1d[wp.int32],
+  check_rays: bool,
+  world_ids: wp.array1d[wp.int32],
+  check_world_ids: bool,
+  light_cast_shadow: wp.array2d[bool],
+  casters: wp.array1d[bool],
+  check_casters: bool,
+  epoch: wp.array1d[wp.int32],
+  # Out:
+  flags: wp.array1d[wp.int32],
+):
+  """One frame's checks (see the module docstring); thread (w, k): world w, entry k."""
+  w, k = wp.tid()
+  if w == 0 and k == 0:
+    check_scalar_flags(epoch, invalid_rays, check_rays, world_ids, check_world_ids, flags)
+  _validate_entry(
+    rows_pos,
+    rows_rot,
+    transforms,
+    pose_ids,
+    rows,
+    npose,
+    snap_pos,
+    snap_rot,
+    snap_tf,
+    instance_size,
+    instance_mesh,
+    shape_ids,
+    nshape,
+    snap_size,
+    snap_mesh,
+    env_id,
+    nenv,
+    instance_type,
+    check_mesh,
+    nmesh,
+    nhfield,
+    instance_material,
+    check_material,
+    nmaterial,
+    material_texture,
+    check_texture,
+    ntexture,
+    exposure,
+    check_exposure,
+    instance_color,
+    material_base_color,
+    check_colors,
+    cam_pos,
+    cam_rot,
+    check_camera,
+    light_cast_shadow,
+    casters,
+    check_casters,
+    w,
+    k,
+    flags,
+  )
 
 
 @wp.kernel(

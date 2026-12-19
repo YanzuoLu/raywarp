@@ -18,8 +18,6 @@ Provides:
 from __future__ import annotations
 
 import ctypes
-import functools
-import sys
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final, cast, final
 
@@ -27,6 +25,27 @@ import numpy as np
 import warp as wp
 
 from raywarp.core.pipeline.platform.device import host_copy, stream_handle
+from raywarp.core.pipeline.textures._cuda_driver import (
+  Array3DDesc as _Array3DDesc,
+)
+from raywarp.core.pipeline.textures._cuda_driver import (
+  Memcpy2D as _Memcpy2D,
+)
+from raywarp.core.pipeline.textures._cuda_driver import (
+  ResourceDesc as _ResourceDesc,
+)
+from raywarp.core.pipeline.textures._cuda_driver import (
+  ResourceViewDesc as _ResourceViewDesc,
+)
+from raywarp.core.pipeline.textures._cuda_driver import (
+  TextureDesc as _TextureDesc,
+)
+from raywarp.core.pipeline.textures._cuda_driver import (
+  check_cu as _check_cu,
+)
+from raywarp.core.pipeline.textures._cuda_driver import (
+  cuda_driver as _cuda_driver,
+)
 from raywarp.core.pipeline.textures.cache import (
   _BLOCK_BYTES,
   StoredCompression,
@@ -859,9 +878,7 @@ def encode_level_gpu(
   device: wp.DeviceLike = None,
 ) -> BcDeviceBlocks:
   """Encodes one `(H, W, C)` uint8 mip level directly into packed uint32 BC blocks on `device`."""
-  inp: RawU8Input = (
-    level if isinstance(level, wp.array) else cast("RawU8Input", level.astype(np.uint8, copy=False))
-  )
+  inp: RawU8Input = level if isinstance(level, wp.array) else cast("RawU8Input", level.astype(np.uint8, copy=False))
   if fmt == "bc1":
     return encode_bc1_gpu(inp, device=device)
   if fmt == "bc4":
@@ -916,115 +933,6 @@ def encode_chain(
 # --- CUDA Driver API bindings for CompressedTexture2D --------------------------------------------
 
 
-class _Array3DDesc(ctypes.Structure):
-  """CUDA_ARRAY3D_DESCRIPTOR."""
-
-  _fields_ = (
-    ("Width", ctypes.c_size_t),
-    ("Height", ctypes.c_size_t),
-    ("Depth", ctypes.c_size_t),
-    ("Format", ctypes.c_uint),
-    ("NumChannels", ctypes.c_uint),
-    ("Flags", ctypes.c_uint),
-  )
-
-
-class _Memcpy2D(ctypes.Structure):
-  """CUDA_MEMCPY2D (64-bit layout)."""
-
-  _fields_ = (
-    ("srcXInBytes", ctypes.c_size_t),
-    ("srcY", ctypes.c_size_t),
-    ("srcMemoryType", ctypes.c_uint),
-    ("srcHost", ctypes.c_void_p),
-    ("srcDevice", ctypes.c_uint64),
-    ("srcArray", ctypes.c_void_p),
-    ("srcPitch", ctypes.c_size_t),
-    ("dstXInBytes", ctypes.c_size_t),
-    ("dstY", ctypes.c_size_t),
-    ("dstMemoryType", ctypes.c_uint),
-    ("dstHost", ctypes.c_void_p),
-    ("dstDevice", ctypes.c_uint64),
-    ("dstArray", ctypes.c_void_p),
-    ("dstPitch", ctypes.c_size_t),
-    ("WidthInBytes", ctypes.c_size_t),
-    ("Height", ctypes.c_size_t),
-  )
-
-
-class _ResourceDesc(ctypes.Structure):
-  """CUDA_RESOURCE_DESC."""
-
-  _fields_ = (
-    ("resType", ctypes.c_uint),
-    ("handle", ctypes.c_void_p),
-    ("reserved", ctypes.c_int * 30),
-    ("flags", ctypes.c_uint),
-  )
-
-
-class _TextureDesc(ctypes.Structure):
-  """CUDA_TEXTURE_DESC (104 bytes on x86_64 LP64)."""
-
-  _fields_ = (
-    ("addressMode", ctypes.c_uint * 3),
-    ("filterMode", ctypes.c_uint),
-    ("flags", ctypes.c_uint),
-    ("maxAnisotropy", ctypes.c_uint),
-    ("mipmapFilterMode", ctypes.c_uint),
-    ("mipmapLevelBias", ctypes.c_float),
-    ("minMipmapLevelClamp", ctypes.c_float),
-    ("maxMipmapLevelClamp", ctypes.c_float),
-    ("borderColor", ctypes.c_float * 4),
-    ("reserved", ctypes.c_int * 12),
-  )
-
-
-class _ResourceViewDesc(ctypes.Structure):
-  """CUDA_RESOURCE_VIEW_DESC (112 bytes on x86_64 LP64)."""
-
-  _fields_ = (
-    ("format", ctypes.c_uint),
-    ("width", ctypes.c_size_t),
-    ("height", ctypes.c_size_t),
-    ("depth", ctypes.c_size_t),
-    ("firstMipmapLevel", ctypes.c_uint),
-    ("lastMipmapLevel", ctypes.c_uint),
-    ("firstLayer", ctypes.c_uint),
-    ("lastLayer", ctypes.c_uint),
-    ("reserved", ctypes.c_uint * 16),
-  )
-
-
-@functools.cache
-def _cuda_driver() -> ctypes.CDLL:
-  """Loads the CUDA driver library and configures signatures for mipmapped BC texture creation."""
-  lib = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
-  ptr = ctypes.POINTER
-  lib.cuGetErrorString.argtypes = (ctypes.c_int, ptr(ctypes.c_char_p))
-  lib.cuMipmappedArrayCreate.argtypes = (ptr(ctypes.c_void_p), ptr(_Array3DDesc), ctypes.c_uint)
-  lib.cuMipmappedArrayGetLevel.argtypes = (ptr(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint)
-  lib.cuMipmappedArrayDestroy.argtypes = (ctypes.c_void_p,)
-  lib.cuMemcpy2DAsync_v2.argtypes = (ptr(_Memcpy2D), ctypes.c_void_p)
-  lib.cuTexObjectCreate.argtypes = (
-    ptr(ctypes.c_uint64),
-    ptr(_ResourceDesc),
-    ptr(_TextureDesc),
-    ptr(_ResourceViewDesc),
-  )
-  lib.cuTexObjectDestroy.argtypes = (ctypes.c_uint64,)
-  return lib
-
-
-def _check_cu(lib: ctypes.CDLL, result: int, op: str) -> None:
-  """Raises RuntimeError with the CUDA driver's error string when `result != 0`."""
-  if result == 0:
-    return
-  text = ctypes.c_char_p()
-  lib.cuGetErrorString(result, ctypes.byref(text))
-  raise RuntimeError(f"CUDA driver {op} failed with error {result}: {(text.value or b'?').decode()}")
-
-
 def _upload_bc_levels(  # noqa: PLR0913  # CUDA driver upload parameters
   lib: ctypes.CDLL,
   arr_handle: ctypes.c_void_p,
@@ -1062,9 +970,7 @@ def _upload_bc_levels(  # noqa: PLR0913  # CUDA driver upload parameters
         dev_blocks = encode_level_gpu(cast("RawU8Input", buf), fmt, device=device)
         keep_alive.append(dev_blocks)
       else:
-        raise ValueError(
-          f"BC mip level {lv} ({lw}x{lh} {fmt}): unsupported wp.array dtype={buf.dtype} shape={buf.shape}"
-        )
+        raise ValueError(f"BC mip level {lv} ({lw}x{lh} {fmt}): unsupported wp.array dtype={buf.dtype} shape={buf.shape}")
       if dev_blocks.ptr is None:
         raise RuntimeError(f"BC mip level {lv} device buffer has null pointer")
       cp = _Memcpy2D(

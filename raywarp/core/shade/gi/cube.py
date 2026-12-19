@@ -276,72 +276,6 @@ def wall_aware(
   return out
 
 
-@wp.func
-def _clamp_wall(
-  # In:
-  q_s: float,
-  q_b: float,
-  sign: float,
-  wall_pos: float,
-  tol: float,
-  margin: float,
-) -> float:
-  """Clamps `q_b` back to the `q_s` side of `wall_pos` when `wall_pos` lies strictly ahead of `q_s`
-  along `sign` and `q_b` approaches or crosses it."""
-  if (wall_pos - q_s) * sign > tol and (q_b - wall_pos) * sign > -margin:
-    stopped = wall_pos - sign * margin
-    # Never push backwards past the surface point `q_s`.
-    if (stopped - q_s) * sign < 0.0:
-      return q_s
-    return stopped
-  return q_b
-
-
-@wp.func
-def _clamp_axis(
-  # In:
-  walls: wp.vec4,
-  cell_a: float,
-  a: int,
-  q_s: float,
-  q_b: float,
-) -> float:
-  """Stops the normal-bias step `q_s -> q_b` along axis `a` before it punches through a
-  non-compact wall (e.g. a thin floor beneath a curved sphere) lying strictly ahead of `q_s`,
-  using the pre-fetched walls texel `walls` at coordinate `cell_a` along axis `a`.
-
-  Checks both wall directions from `cell_a` (`pos` and `not pos`):
-  1. Looking forward (`pos`) from a non-compact cell, stops before any non-compact wall ahead.
-  2. Looking backward (`not pos`) from a non-compact cell, catches a thin wall sitting between
-     `q_s` and `cell_a` (even when the neighbouring texel on `q_s`'s side lies inside a compact
-     object like a sphere resting on the floor) and returns the texel centre on `q_s`'s side."""
-  diff = q_b - q_s
-  if wp.abs(diff) <= 1.0e-6:
-    return q_b
-  pos = diff > 0.0
-  sign = wp.where(pos, 1.0, -1.0)
-  bits = int(wp.round(walls[3] * 65535.0))
-  inside = (bits >> wp.static(COMPACT_BIT)) & 1 != 0
-  if inside:
-    return q_b
-  raw = int(wp.round(walls[a] * 65535.0))
-  tol = wp.static(2.0 / float(WALL_STEPS))
-  margin = wp.static(3.0 / float(WALL_STEPS))
-  # 1. Wall from `cell_a` in direction `sign` (`pos`).
-  ahead_fwd = (bits >> (wp.static(SOLID_SHIFT) + 2 * a + wp.where(pos, 0, 1))) & 1 != 0
-  d_fwd = free_distance(raw, pos)
-  if d_fwd < 1.0 and not ahead_fwd:
-    q_b = _clamp_wall(q_s, q_b, sign, cell_a + sign * d_fwd, tol, margin)
-  # 2. Wall from `cell_a` in direction `-sign` (`not pos`): a wall strictly between `q_s` and
-  #    `cell_a` separates the opposing room / void from `q_s`, even if the neighbour on `q_s`'s
-  #    side is inside a compact solid resting on that wall (e.g. a sphere on a thin floor).
-  d_back = free_distance(raw, not pos)
-  if d_back < 1.0:
-    wall_pos = cell_a - sign * d_back
-    q_b = _clamp_wall(q_s, q_b, sign, wall_pos, tol, margin)
-  return q_b
-
-
 @wp.func(inline=True)
 def _fetch_tex(
   tex: wp.Texture3D,
@@ -734,10 +668,7 @@ def build_svopp(  # noqa: C901, PLR0915 (unrolled 12-edge dual-cell plane fitter
         ok = int(0)
   if ok != 0:
     svopp[k0, j0, i0] = (
-      (wp.uint32(1) << wp.uint32(31))
-      | (wp.uint32(q_d) << wp.uint32(24))
-      | (wp.uint32(q_oct) << wp.uint32(12))
-      | wp.uint32(e12)
+      (wp.uint32(1) << wp.uint32(31)) | (wp.uint32(q_d) << wp.uint32(24)) | (wp.uint32(q_oct) << wp.uint32(12)) | wp.uint32(e12)
     )
   else:
     svopp[k0, j0, i0] = wp.uint32(e12)
@@ -1027,68 +958,6 @@ def _svopp_corner_mask(  # noqa: C901 (planar + wall-aware 90-deg crease corner 
           best_m = m
     anchor = best_m
   return _svopp_bfs(1 << anchor, e12)
-
-
-@wp.func
-def _sample_svopp_slab(
-  tex: wp.Texture3D,
-  counts: wp.vec3i,
-  tiles: int,
-  c0: wp.vec3i,
-  t: wp.vec3,
-  mask: int,
-  slab: int,
-) -> wp.vec4:
-  """Smooth zero-leak reconstruction of `slab` over active corners `mask` of dual cell `c0`.
-  Uses 1 HW fetch when `mask` is separable (open / axis walls / 90 deg edges), 2-3 Z-filtered HW
-  fetches on vertical diagonal walls (45 deg / 18 deg), and masked corner blend otherwise."""
-  if mask == 0xFF:
-    q = wp.vec3(float(c0[0]) + 0.5 + t[0], float(c0[1]) + 0.5 + t[1], float(c0[2]) + 0.5 + t[2])
-    return _fetch_tex(tex, counts, tiles, q, slab)
-  # Separability test: M == (bx & by & bz).
-  bx = (1 if (mask & 0x55) != 0 else 0) | (2 if (mask & 0xAA) != 0 else 0)
-  by = (1 if (mask & 0x33) != 0 else 0) | (2 if (mask & 0xCC) != 0 else 0)
-  bz = (1 if (mask & 0x0F) != 0 else 0) | (2 if (mask & 0xF0) != 0 else 0)
-  mx = (0x55 if (bx & 1) != 0 else 0) | (0xAA if (bx & 2) != 0 else 0)
-  my = (0x33 if (by & 1) != 0 else 0) | (0xCC if (by & 2) != 0 else 0)
-  mz = (0x0F if (bz & 1) != 0 else 0) | (0xF0 if (bz & 2) != 0 else 0)
-  if mask == (mx & my & mz):
-    tx = 0.0 if bx == 1 else (1.0 if bx == 2 else t[0])
-    ty = 0.0 if by == 1 else (1.0 if by == 2 else t[1])
-    tz = 0.0 if bz == 1 else (1.0 if bz == 2 else t[2])
-    q = wp.vec3(float(c0[0]) + 0.5 + tx, float(c0[1]) + 0.5 + ty, float(c0[2]) + 0.5 + tz)
-    return _fetch_tex(tex, counts, tiles, q, slab)
-  # 1-axis Z-symmetry factorization (vertical 45 deg & 18 deg walls): HW-filter along Z.
-  if (mask & 0x0F) == (mask >> 4):
-    zf = float(c0[2]) + 0.5 + t[2]
-    acc = wp.vec4(0.0)
-    wsum = float(0.0)
-    for xy in range(4):
-      if ((mask >> xy) & 1) != 0:
-        wx = t[0] if (xy & 1) != 0 else (1.0 - t[0])
-        wy = t[1] if (xy & 2) != 0 else (1.0 - t[1])
-        w = wx * wy + 1.0e-5
-        q = wp.vec3(float(c0[0] + (xy & 1)) + 0.5, float(c0[1] + ((xy >> 1) & 1)) + 0.5, zf)
-        acc += _fetch_tex(tex, counts, tiles, q, slab) * w
-        wsum += w
-    return acc / wp.max(wsum, 1.0e-6)
-  # General 3D diagonal corner blend (all 8 corners share one L1 texture cache line).
-  acc = wp.vec4(0.0)
-  wsum = float(0.0)
-  for m in range(8):
-    if ((mask >> m) & 1) != 0:
-      wx = t[0] if (m & 1) != 0 else (1.0 - t[0])
-      wy = t[1] if (m & 2) != 0 else (1.0 - t[1])
-      wz = t[2] if (m & 4) != 0 else (1.0 - t[2])
-      w = wx * wy * wz + 1.0e-5
-      q = wp.vec3(
-        float(c0[0] + (m & 1)) + 0.5,
-        float(c0[1] + ((m >> 1) & 1)) + 0.5,
-        float(c0[2] + ((m >> 2) & 1)) + 0.5,
-      )
-      acc += _fetch_tex(tex, counts, tiles, q, slab) * w
-      wsum += w
-  return acc / wp.max(wsum, 1.0e-6)
 
 
 @wp.func

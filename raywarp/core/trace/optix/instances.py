@@ -146,6 +146,65 @@ def _make_pose(*, shared: bool):
 
 
 @specialize
+def _make_tri_instance(*, world_optics: bool, scale_rot: bool = True):
+  """`@wp.func` building an `OptixInstance` record for triangle instance `gi`."""
+
+  @wp.func
+  def build_tri_instance(
+    instance_type: wp.array1d[int],
+    instance_mesh: wp.array2d[int],
+    mesh_handle: wp.array1d[wp.uint64],
+    mesh_frame_t: wp.array1d[wp.mat33],
+    cube_handle: wp.uint64,
+    hfield_handle: wp.array1d[wp.uint64],
+    instance_flags: wp.array1d[wp.uint32],
+    instance_handle: wp.array1d[wp.uint64],
+    instance_mask: wp.array1d[wp.uint32],
+    worldid: int,
+    gi: int,
+    gtype: int,
+    size: wp.vec3,
+    pos: wp.vec3,
+    rot: wp.mat33,
+    scale: float,
+    ok: bool,
+    visible: bool,
+  ) -> OptixInstance:
+    handle = cube_handle
+    if gtype == int(ShapeType.MESH) or gtype == int(ShapeType.SDF):
+      meshid = batched(instance_mesh, worldid, gi)
+      nmesh = mesh_handle.shape[0]
+      visible = visible and meshid >= 0 and meshid < nmesh
+      handle = mesh_handle[wp.clamp(meshid, 0, nmesh - 1)]
+      # A cut-out mesh with opacity micromaps has a GAS of its own (`omm/micromaps.py`; the same
+      # mesh in every world).
+      if instance_handle[gi] != wp.uint64(0):
+        handle = instance_handle[gi]
+      rot = gas_frame(mesh_frame_t, gtype, meshid, rot)
+    elif gtype == int(ShapeType.HFIELD):
+      # Its GAS holds the grid in the height field's frame (`dynamic.HeightFieldGases`).
+      hid = batched(instance_mesh, worldid, gi)
+      handle = hfield_handle[wp.clamp(hid, 0, hfield_handle.shape[0] - 1)]
+      visible = visible and hid >= 0 and hid < hfield_handle.shape[0] and handle != wp.uint64(0)
+    elif ok:
+      rot = rot @ wp.diag(size)
+    if wp.static(scale_rot):
+      rot = rot * scale
+    inst = transform_rows(rot, pos, OptixInstance())
+    inst.instance_id = wp.uint32(gi)
+    inst.sbt_offset = wp.uint32(0)
+    inst.visibility_mask = wp.where(visible, instance_mask[gi], wp.uint32(0))
+    if wp.static(world_optics):
+      inst.flags = instance_flags[world_entry(instance_type.shape[0], worldid, gi)]
+    else:
+      inst.flags = instance_flags[gi]
+    inst.handle = handle
+    return inst
+
+  return build_tri_instance
+
+
+@specialize
 def write_instances(*, shared: bool, world_optics: bool = False):
   """Kernel writing the triangle instance of (world, k): mesh or box instance `ids[k]` (see the
   module doc); `world_optics` (Features.world_optics): the instance flags are the world's
@@ -155,6 +214,7 @@ def write_instances(*, shared: bool, world_optics: bool = False):
   own, `instance_handle`); a box instance scales the unit cube to the box's half sizes.
   """
   pose = _make_pose(shared=shared)
+  build_tri = _make_tri_instance(world_optics=world_optics, scale_rot=not shared)
 
   @wp.kernel(module="unique", enable_backward=False)
   def triangle_instances(
@@ -196,37 +256,27 @@ def write_instances(*, shared: bool, world_optics: bool = False):
     size = batched(instance_size, worldid, gi)
     pos, rot, ok = pose(instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size)
     visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)
-    handle = cube_handle
-    gtype = instance_type[gi]
-    if gtype == int(ShapeType.MESH) or gtype == int(ShapeType.SDF):
-      meshid = batched(instance_mesh, worldid, gi)
-      nmesh = mesh_handle.shape[0]
-      visible = visible and meshid >= 0 and meshid < nmesh
-      handle = mesh_handle[wp.clamp(meshid, 0, nmesh - 1)]
-      # A cut-out mesh with opacity micromaps has a GAS of its own (`omm/micromaps.py`; the same
-      # mesh in every world).
-      if instance_handle[gi] != wp.uint64(0):
-        handle = instance_handle[gi]
-      rot = gas_frame(mesh_frame_t, gtype, meshid, rot)
-    elif gtype == int(ShapeType.HFIELD):
-      # Its GAS holds the grid in the height field's frame (`dynamic.HeightFieldGases`).
-      hid = batched(instance_mesh, worldid, gi)
-      handle = hfield_handle[wp.clamp(hid, 0, hfield_handle.shape[0] - 1)]
-      visible = visible and hid >= 0 and hid < hfield_handle.shape[0] and handle != wp.uint64(0)
-    elif ok:
-      rot = rot @ wp.diag(size)
-    if wp.static(not shared):
-      rot = rot * rt_trace.world_scale(cell, worldid)
-    inst = transform_rows(rot, pos, OptixInstance())
-    inst.instance_id = wp.uint32(gi)
-    inst.sbt_offset = wp.uint32(0)
-    inst.visibility_mask = wp.where(visible, instance_mask[gi], wp.uint32(0))
-    if wp.static(world_optics):
-      inst.flags = instance_flags[world_entry(instance_type.shape[0], worldid, gi)]
-    else:
-      inst.flags = instance_flags[gi]
-    inst.handle = handle
-    instances_out[worldid * ids.shape[0] + k] = inst
+    scale = 1.0 if wp.static(shared) else rt_trace.world_scale(cell, worldid)
+    instances_out[worldid * ids.shape[0] + k] = build_tri(
+      instance_type,
+      instance_mesh,
+      mesh_handle,
+      mesh_frame_t,
+      cube_handle,
+      hfield_handle,
+      instance_flags,
+      instance_handle,
+      instance_mask,
+      worldid,
+      gi,
+      instance_type[gi],
+      size,
+      pos,
+      rot,
+      scale,
+      ok,
+      visible,
+    )
 
   return triangle_instances
 
@@ -418,9 +468,8 @@ def _member_aabb(
   return world_aabb(gtype, center, rot, size)
 
 
-@wp.kernel
-def world_bounds(  # noqa: C901, PLR0915 (tiled block reduction + shadow bounds in one launch)
-  # Model:
+@wp.func
+def _reduce_world_bounds(
   instance_type: wp.array1d[int],
   instance_mesh: wp.array2d[int],
   color_rule: int,
@@ -433,26 +482,20 @@ def world_bounds(  # noqa: C901, PLR0915 (tiled block reduction + shadow bounds 
   mesh_upper: wp.array1d[wp.vec3],
   mesh_frame_t: wp.array1d[wp.mat33],
   hfield_half: wp.array1d[wp.vec3],
-  # Data in:
   instance_pos_in: wp.array2d[wp.vec3],
   instance_rot_in: wp.array2d[wp.mat33],
   instance_visible_in: wp.array2d[int],
   visible_slot: wp.array1d[int],
-  # In:
   use_visible: bool,
   ids: wp.array1d[int],
   cols: wp.array1d[int],
-  # Out:
-  bounds_out: wp.array1d[float],
-):
-  """This world's `BOUNDS` entries in this frame (one block of `BOUNDS_BLOCK` threads per world:
-  tiled block reduction; empty: lower > upper): the box of its drawn instances (`reach.drawn` at
-  its `reach.reference`; the others are hidden), the reference, and the caster-only shadow box
-  (skipping `NO_SHADOW_BITS` and hidden instances)."""
-  worldid, lane = wp.tid()
-  lanes = wp.block_dim()
-  n = ids.shape[0]
-  # Tiled `reach.reference`: bounds and count of placed instances, then bisection only if wide.
+  n: int,
+  worldid: int,
+  lane: int,
+  lanes: int,
+) -> tuple[wp.vec3, wp.vec3, wp.vec3, wp.vec3, wp.vec3]:
+  """Block-wide tiled reduction of `ref`, drawn bounds `(w_lo, w_hi)`, and caster-only shadow
+  bounds `(ws_lo, ws_hi)` for `worldid` across `n` entries in `ids` / `cols`."""
   p_lo = wp.vec3(wp.static(BIG))
   p_hi = wp.vec3(-wp.static(BIG))
   cnt = int(0)
@@ -513,18 +556,78 @@ def world_bounds(  # noqa: C901, PLR0915 (tiled block reduction + shadow bounds 
         if instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi):
           s_lo = wp.min(s_lo, lower)
           s_hi = wp.max(s_hi, upper)
-  base = worldid * wp.static(BOUNDS)
-  for i in range(3):
-    low = wp.tile_min(wp.tile(lo[i]))
-    high = wp.tile_max(wp.tile(hi[i]))
-    slow = wp.tile_min(wp.tile(s_lo[i]))
-    shigh = wp.tile_max(wp.tile(s_hi[i]))
-    if lane == 0:
-      bounds_out[base + i] = low[0]
-      bounds_out[base + 3 + i] = high[0]
+  w_lo = wp.vec3(wp.tile_min(wp.tile(lo[0]))[0], wp.tile_min(wp.tile(lo[1]))[0], wp.tile_min(wp.tile(lo[2]))[0])
+  w_hi = wp.vec3(wp.tile_max(wp.tile(hi[0]))[0], wp.tile_max(wp.tile(hi[1]))[0], wp.tile_max(wp.tile(hi[2]))[0])
+  ws_lo = wp.vec3(wp.tile_min(wp.tile(s_lo[0]))[0], wp.tile_min(wp.tile(s_lo[1]))[0], wp.tile_min(wp.tile(s_lo[2]))[0])
+  ws_hi = wp.vec3(wp.tile_max(wp.tile(s_hi[0]))[0], wp.tile_max(wp.tile(s_hi[1]))[0], wp.tile_max(wp.tile(s_hi[2]))[0])
+  return ref, w_lo, w_hi, ws_lo, ws_hi
+
+
+@wp.kernel
+def world_bounds(
+  # Model:
+  instance_type: wp.array1d[int],
+  instance_mesh: wp.array2d[int],
+  color_rule: int,
+  instance_material: wp.array2d[int],
+  instance_size: wp.array2d[wp.vec3],
+  instance_color: wp.array2d[wp.vec4],
+  material_base_color: wp.array2d[wp.vec4],
+  instance_mask: wp.array1d[wp.uint32],
+  mesh_lower: wp.array1d[wp.vec3],
+  mesh_upper: wp.array1d[wp.vec3],
+  mesh_frame_t: wp.array1d[wp.mat33],
+  hfield_half: wp.array1d[wp.vec3],
+  # Data in:
+  instance_pos_in: wp.array2d[wp.vec3],
+  instance_rot_in: wp.array2d[wp.mat33],
+  instance_visible_in: wp.array2d[int],
+  visible_slot: wp.array1d[int],
+  # In:
+  use_visible: bool,
+  ids: wp.array1d[int],
+  cols: wp.array1d[int],
+  # Out:
+  bounds_out: wp.array1d[float],
+):
+  """This world's `BOUNDS` entries in this frame (one block of `BOUNDS_BLOCK` threads per world:
+  tiled block reduction; empty: lower > upper): the box of its drawn instances (`reach.drawn` at
+  its `reach.reference`; the others are hidden), the reference, and the caster-only shadow box
+  (skipping `NO_SHADOW_BITS` and hidden instances)."""
+  worldid, lane = wp.tid()
+  ref, w_lo, w_hi, ws_lo, ws_hi = _reduce_world_bounds(
+    instance_type,
+    instance_mesh,
+    color_rule,
+    instance_material,
+    instance_size,
+    instance_color,
+    material_base_color,
+    instance_mask,
+    mesh_lower,
+    mesh_upper,
+    mesh_frame_t,
+    hfield_half,
+    instance_pos_in,
+    instance_rot_in,
+    instance_visible_in,
+    visible_slot,
+    use_visible,
+    ids,
+    cols,
+    ids.shape[0],
+    worldid,
+    lane,
+    wp.block_dim(),
+  )
+  if lane == 0:
+    base = worldid * wp.static(BOUNDS)
+    for i in range(3):
+      bounds_out[base + i] = w_lo[i]
+      bounds_out[base + 3 + i] = w_hi[i]
       bounds_out[base + 6 + i] = ref[i]
-      bounds_out[base + 9 + i] = slow[0]
-      bounds_out[base + 12 + i] = shigh[0]
+      bounds_out[base + 9 + i] = ws_lo[i]
+      bounds_out[base + 12 + i] = ws_hi[i]
 
 
 @wp.kernel
@@ -604,6 +707,56 @@ def no_bounds(
     bounds_out[base + 12 + i] = -BIG
 
 
+@wp.func
+def _write_cell_out(
+  ref: wp.vec3,
+  w_lo: wp.vec3,
+  w_hi: wp.vec3,
+  ws_lo: wp.vec3,
+  ws_hi: wp.vec3,
+  grid: wp.vec3i,
+  worldid: int,
+  lane: int,
+  cell_out: wp.array1d[wp.vec3],
+) -> tuple[wp.vec3, float, wp.vec3]:
+  """Computes cell `(center, scale, offset)` from reduced world + shadow bounds and writes
+  `cell_out` on `lane == 0`."""
+  c_lo = w_lo
+  c_hi = w_hi
+  if c_lo[0] > c_hi[0]:
+    c_lo = wp.vec3(0.0)
+    c_hi = wp.vec3(0.0)
+  c_ext = c_hi - c_lo
+  largest = wp.max(wp.max(c_ext[0], c_ext[1]), c_ext[2])
+  pad = wp.static(rt_trace.CELL_PAD_REL) * largest + wp.static(rt_trace.CELL_PAD_ABS)
+  span = largest + 4.0 * pad
+  scale = float(1.0)
+  while scale * span > 1.0:
+    scale = 0.5 * scale
+  while 2.0 * scale * span <= 1.0:
+    scale = 2.0 * scale
+  center = 0.5 * (c_lo + c_hi)
+  offset = rt_trace.world_offset(grid, worldid)
+  if lane == 0:
+    slot = worldid * wp.static(rt_trace.CELL_SIZE)
+    cell_out[slot + wp.static(rt_trace.CELL_LOWER)] = c_lo - wp.vec3(pad)
+    cell_out[slot + wp.static(rt_trace.CELL_UPPER)] = c_hi + wp.vec3(pad)
+    cell_out[slot + wp.static(rt_trace.CELL_SCALE)] = wp.vec3(scale)
+    cell_out[slot + wp.static(rt_trace.CELL_CENTER)] = center
+    cell_out[slot + wp.static(rt_trace.CELL_OFFSET)] = offset
+    cell_out[slot + wp.static(rt_trace.CELL_REF)] = ref
+    if ws_lo[0] <= ws_hi[0]:
+      s_ext = ws_hi - ws_lo
+      s_largest = wp.max(wp.max(s_ext[0], s_ext[1]), s_ext[2])
+      s_pad = wp.static(rt_trace.CELL_PAD_REL) * s_largest + wp.static(rt_trace.CELL_PAD_ABS)
+      cell_out[slot + wp.static(rt_trace.CELL_SHADOW_LOWER)] = ws_lo - wp.vec3(s_pad)
+      cell_out[slot + wp.static(rt_trace.CELL_SHADOW_UPPER)] = ws_hi + wp.vec3(s_pad)
+    else:
+      cell_out[slot + wp.static(rt_trace.CELL_SHADOW_LOWER)] = wp.vec3(wp.static(BIG))
+      cell_out[slot + wp.static(rt_trace.CELL_SHADOW_UPPER)] = wp.vec3(-wp.static(BIG))
+  return center, scale, offset
+
+
 @wp.kernel
 def update_cell(
   # In:
@@ -620,51 +773,26 @@ def update_cell(
   base = worldid * BOUNDS
   lo = wp.vec3(bounds[base], bounds[base + 1], bounds[base + 2])
   hi = wp.vec3(bounds[base + 3], bounds[base + 4], bounds[base + 5])
-  slot = worldid * rt_trace.CELL_SIZE
-  if lo[0] > hi[0]:
-    lo = wp.vec3(0.0)
-    hi = wp.vec3(0.0)
-  extent = hi - lo
-  largest = wp.max(wp.max(extent[0], extent[1]), extent[2])
-  pad = wp.static(rt_trace.CELL_PAD_REL) * largest + wp.static(rt_trace.CELL_PAD_ABS)
-  cell_out[slot + rt_trace.CELL_LOWER] = lo - wp.vec3(pad)
-  cell_out[slot + rt_trace.CELL_UPPER] = hi + wp.vec3(pad)
-  span = largest + 4.0 * pad
-  scale = float(1.0)
-  while scale * span > 1.0:
-    scale = 0.5 * scale
-  while 2.0 * scale * span <= 1.0:
-    scale = 2.0 * scale
-  cell_out[slot + rt_trace.CELL_SCALE] = wp.vec3(scale)
-  cell_out[slot + rt_trace.CELL_CENTER] = 0.5 * (lo + hi)
-  cell_out[slot + rt_trace.CELL_OFFSET] = rt_trace.world_offset(grid, worldid)
-  cell_out[slot + rt_trace.CELL_REF] = wp.vec3(bounds[base + 6], bounds[base + 7], bounds[base + 8])
+  ref = wp.vec3(bounds[base + 6], bounds[base + 7], bounds[base + 8])
   s_lo = wp.vec3(bounds[base + 9], bounds[base + 10], bounds[base + 11])
   s_hi = wp.vec3(bounds[base + 12], bounds[base + 13], bounds[base + 14])
-  if s_lo[0] <= s_hi[0]:
-    s_ext = s_hi - s_lo
-    s_largest = wp.max(wp.max(s_ext[0], s_ext[1]), s_ext[2])
-    s_pad = wp.static(rt_trace.CELL_PAD_REL) * s_largest + wp.static(rt_trace.CELL_PAD_ABS)
-    cell_out[slot + rt_trace.CELL_SHADOW_LOWER] = s_lo - wp.vec3(s_pad)
-    cell_out[slot + rt_trace.CELL_SHADOW_UPPER] = s_hi + wp.vec3(s_pad)
-  else:
-    cell_out[slot + rt_trace.CELL_SHADOW_LOWER] = wp.vec3(wp.static(BIG))
-    cell_out[slot + rt_trace.CELL_SHADOW_UPPER] = wp.vec3(-wp.static(BIG))
+  _write_cell_out(ref, lo, hi, s_lo, s_hi, grid, worldid, 0, cell_out)
 
 
 @specialize
-def write_world_fused(*, world_optics: bool = False):  # noqa: C901, PLR0915 (fused bounds + cell + instances megakernel)
+def write_world_fused(*, world_optics: bool = False):
   """Single-launch fused per-world setup kernel for triangle-only scenes (`ntri <=
   FUSED_SETUP_MAX_WORLD_INSTANCES` and `nworld <= FUSED_SETUP_MAX_WORLDS`): computes world bounds,
   caster-only shadow bounds, cell transform (`update_cell`), and per-world `OptixInstance` records
   (`write_instances`) in one block per world."""
+  build_tri = _make_tri_instance(world_optics=world_optics)
 
   @wp.kernel(
     module="unique",
     enable_backward=False,
     module_options={"default_grid_stride": False, "block_dim": BOUNDS_BLOCK},
   )
-  def fused_world_setup(  # noqa: C901, PLR0915 (single-launch fused bounds + cell + instances)
+  def fused_world_setup(
     # Model:
     instance_type: wp.array1d[int],
     instance_mesh: wp.array2d[int],
@@ -701,103 +829,32 @@ def write_world_fused(*, world_optics: bool = False):  # noqa: C901, PLR0915 (fu
     worldid, lane = wp.tid()
     lanes = wp.block_dim()
     n = ids.shape[0]
-    p_lo = wp.vec3(wp.static(BIG))
-    p_hi = wp.vec3(-wp.static(BIG))
-    cnt = int(0)
-    for k in range(lane, n, lanes):
-      col = cols[k]
-      pos = wp.vec3(instance_pos_in[worldid, col])
-      if reach.placed(pos, wp.mat33(instance_rot_in[worldid, col]), batched(instance_size, worldid, ids[k])):
-        p_lo = wp.min(p_lo, pos)
-        p_hi = wp.max(p_hi, pos)
-        cnt += 1
-    r_lo = wp.vec3(wp.tile_min(wp.tile(p_lo[0]))[0], wp.tile_min(wp.tile(p_lo[1]))[0], wp.tile_min(wp.tile(p_lo[2]))[0])
-    r_hi = wp.vec3(wp.tile_max(wp.tile(p_hi[0]))[0], wp.tile_max(wp.tile(p_hi[1]))[0], wp.tile_max(wp.tile(p_hi[2]))[0])
-    total = wp.tile_sum(wp.tile(cnt))[0]
-    ref = wp.vec3(0.0)
-    if total > 0:
-      extent = r_hi - r_lo
-      if wp.max(wp.max(extent[0], extent[1]), extent[2]) <= wp.static(reach.NEAR_RADIUS):
-        ref = 0.5 * (r_lo + r_hi)
-      else:
-        half = (total + 1) // 2
-        for axis in range(3):
-          a = r_lo[axis]
-          b = r_hi[axis]
-          while b - a > wp.static(reach.MEDIAN_RESOLUTION):
-            mid = 0.5 * (a + b)
-            c = int(0)
-            for k in range(lane, n, lanes):
-              col = cols[k]
-              pos = wp.vec3(instance_pos_in[worldid, col])
-              if (
-                reach.placed(pos, wp.mat33(instance_rot_in[worldid, col]), batched(instance_size, worldid, ids[k]))
-                and pos[axis] <= mid
-              ):
-                c += 1
-            if wp.tile_sum(wp.tile(c))[0] >= half:
-              b = mid
-            else:
-              a = mid
-          ref[axis] = b
-    lo = wp.vec3(wp.static(BIG))
-    hi = wp.vec3(-wp.static(BIG))
-    s_lo = wp.vec3(wp.static(BIG))
-    s_hi = wp.vec3(-wp.static(BIG))
-    for k in range(lane, n, lanes):
-      gi = ids[k]
-      col = cols[k]
-      pos = wp.vec3(instance_pos_in[worldid, col])
-      rot = wp.mat33(instance_rot_in[worldid, col])
-      size = batched(instance_size, worldid, gi)
-      if reach.drawn(ref, pos, rot, size):
-        lower, upper = _member_aabb(
-          instance_type, instance_mesh, mesh_lower, mesh_upper, mesh_frame_t, hfield_half, worldid, gi, pos, rot, size
-        )
-        lo = wp.min(lo, lower)
-        hi = wp.max(hi, upper)
-        if (instance_mask[gi] & wp.uint32(rt_trace.NO_SHADOW_BITS)) == wp.uint32(0):
-          rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
-          if instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi):
-            s_lo = wp.min(s_lo, lower)
-            s_hi = wp.max(s_hi, upper)
-    w_lo = wp.vec3(wp.tile_min(wp.tile(lo[0]))[0], wp.tile_min(wp.tile(lo[1]))[0], wp.tile_min(wp.tile(lo[2]))[0])
-    w_hi = wp.vec3(wp.tile_max(wp.tile(hi[0]))[0], wp.tile_max(wp.tile(hi[1]))[0], wp.tile_max(wp.tile(hi[2]))[0])
-    ws_lo = wp.vec3(wp.tile_min(wp.tile(s_lo[0]))[0], wp.tile_min(wp.tile(s_lo[1]))[0], wp.tile_min(wp.tile(s_lo[2]))[0])
-    ws_hi = wp.vec3(wp.tile_max(wp.tile(s_hi[0]))[0], wp.tile_max(wp.tile(s_hi[1]))[0], wp.tile_max(wp.tile(s_hi[2]))[0])
-    c_lo = w_lo
-    c_hi = w_hi
-    if c_lo[0] > c_hi[0]:
-      c_lo = wp.vec3(0.0)
-      c_hi = wp.vec3(0.0)
-    c_ext = c_hi - c_lo
-    largest = wp.max(wp.max(c_ext[0], c_ext[1]), c_ext[2])
-    pad = wp.static(rt_trace.CELL_PAD_REL) * largest + wp.static(rt_trace.CELL_PAD_ABS)
-    span = largest + 4.0 * pad
-    scale = float(1.0)
-    while scale * span > 1.0:
-      scale = 0.5 * scale
-    while 2.0 * scale * span <= 1.0:
-      scale = 2.0 * scale
-    center = 0.5 * (c_lo + c_hi)
-    offset = rt_trace.world_offset(grid, worldid)
-    if lane == 0:
-      slot = worldid * wp.static(rt_trace.CELL_SIZE)
-      cell_out[slot + wp.static(rt_trace.CELL_LOWER)] = c_lo - wp.vec3(pad)
-      cell_out[slot + wp.static(rt_trace.CELL_UPPER)] = c_hi + wp.vec3(pad)
-      cell_out[slot + wp.static(rt_trace.CELL_SCALE)] = wp.vec3(scale)
-      cell_out[slot + wp.static(rt_trace.CELL_CENTER)] = center
-      cell_out[slot + wp.static(rt_trace.CELL_OFFSET)] = offset
-      cell_out[slot + wp.static(rt_trace.CELL_REF)] = ref
-      if ws_lo[0] <= ws_hi[0]:
-        s_ext = ws_hi - ws_lo
-        s_largest = wp.max(wp.max(s_ext[0], s_ext[1]), s_ext[2])
-        s_pad = wp.static(rt_trace.CELL_PAD_REL) * s_largest + wp.static(rt_trace.CELL_PAD_ABS)
-        cell_out[slot + wp.static(rt_trace.CELL_SHADOW_LOWER)] = ws_lo - wp.vec3(s_pad)
-        cell_out[slot + wp.static(rt_trace.CELL_SHADOW_UPPER)] = ws_hi + wp.vec3(s_pad)
-      else:
-        cell_out[slot + wp.static(rt_trace.CELL_SHADOW_LOWER)] = wp.vec3(wp.static(BIG))
-        cell_out[slot + wp.static(rt_trace.CELL_SHADOW_UPPER)] = wp.vec3(-wp.static(BIG))
+    ref, w_lo, w_hi, ws_lo, ws_hi = _reduce_world_bounds(
+      instance_type,
+      instance_mesh,
+      color_rule,
+      instance_material,
+      instance_size,
+      instance_color,
+      material_base_color,
+      instance_mask,
+      mesh_lower,
+      mesh_upper,
+      mesh_frame_t,
+      hfield_half,
+      instance_pos_in,
+      instance_rot_in,
+      instance_visible_in,
+      visible_slot,
+      use_visible,
+      ids,
+      cols,
+      n,
+      worldid,
+      lane,
+      lanes,
+    )
+    center, scale, offset = _write_cell_out(ref, w_lo, w_hi, ws_lo, ws_hi, grid, worldid, lane, cell_out)
     for k in range(lane, n, lanes):
       gi = ids[k]
       col = cols[k]
@@ -809,39 +866,32 @@ def write_world_fused(*, world_optics: bool = False):  # noqa: C901, PLR0915 (fu
       cpos = wp.where(ok, (pos - center) * scale + offset, offset)
       crot = rot if ok else wp.mat33(0.0)
       visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)
-      handle = cube_handle
-      gtype = instance_type[gi]
-      if gtype == int(ShapeType.MESH) or gtype == int(ShapeType.SDF):
-        meshid = batched(instance_mesh, worldid, gi)
-        nmesh = mesh_handle.shape[0]
-        visible = visible and meshid >= 0 and meshid < nmesh
-        handle = mesh_handle[wp.clamp(meshid, 0, nmesh - 1)]
-        if instance_handle[gi] != wp.uint64(0):
-          handle = instance_handle[gi]
-        crot = gas_frame(mesh_frame_t, gtype, meshid, crot)
-      elif gtype == int(ShapeType.HFIELD):
-        hid = batched(instance_mesh, worldid, gi)
-        handle = hfield_handle[wp.clamp(hid, 0, hfield_handle.shape[0] - 1)]
-        visible = visible and hid >= 0 and hid < hfield_handle.shape[0] and handle != wp.uint64(0)
-      elif ok:
-        crot = crot @ wp.diag(size)
-      crot = crot * scale
-      inst = transform_rows(crot, cpos, OptixInstance())
-      inst.instance_id = wp.uint32(gi)
-      inst.sbt_offset = wp.uint32(0)
-      inst.visibility_mask = wp.where(visible, instance_mask[gi], wp.uint32(0))
-      if wp.static(world_optics):
-        inst.flags = instance_flags[world_entry(instance_type.shape[0], worldid, gi)]
-      else:
-        inst.flags = instance_flags[gi]
-      inst.handle = handle
-      instances_out[worldid * n + k] = inst
+      instances_out[worldid * n + k] = build_tri(
+        instance_type,
+        instance_mesh,
+        mesh_handle,
+        mesh_frame_t,
+        cube_handle,
+        hfield_handle,
+        instance_flags,
+        instance_handle,
+        instance_mask,
+        worldid,
+        gi,
+        instance_type[gi],
+        size,
+        cpos,
+        crot,
+        scale,
+        ok,
+        visible,
+      )
 
   return fused_world_setup
 
 
 @specialize
-def write_world_fused_mixed(*, world_optics: bool = False):  # noqa: C901, PLR0915 (fused bounds + cell + tri/curve/prim)
+def write_world_fused_mixed(*, world_optics: bool = False):
   """Single-launch fused per-world setup kernel for scenes with any mix of triangle (mesh/SDF/
   hfield/box), linear-curve (sphere/capsule), and custom-primitive (ellipsoid/cylinder) instances
   (`ntri + ncurve + nprim <= FUSED_SETUP_MAX_WORLD_INSTANCES` and `nworld <=
@@ -851,13 +901,14 @@ def write_world_fused_mixed(*, world_optics: bool = False):  # noqa: C901, PLR09
 
   `ids` and `cols` hold `tri_ids + curve_ids + prim_ids` in exact group order (`ntri`, `ncurve`,
   `nprim`)."""
+  build_tri = _make_tri_instance(world_optics=world_optics)
 
   @wp.kernel(
     module="unique",
     enable_backward=False,
     module_options={"default_grid_stride": False, "block_dim": BOUNDS_BLOCK},
   )
-  def fused_world_setup_mixed(  # noqa: C901, PLR0915 (single-launch fused bounds + cell + tri/curve/prim)
+  def fused_world_setup_mixed(
     # Model:
     instance_type: wp.array1d[int],
     instance_mesh: wp.array2d[int],
@@ -901,103 +952,32 @@ def write_world_fused_mixed(*, world_optics: bool = False):  # noqa: C901, PLR09
     worldid, lane = wp.tid()
     lanes = wp.block_dim()
     n = ntri + ncurve + nprim
-    p_lo = wp.vec3(wp.static(BIG))
-    p_hi = wp.vec3(-wp.static(BIG))
-    cnt = int(0)
-    for k in range(lane, n, lanes):
-      col = cols[k]
-      pos = wp.vec3(instance_pos_in[worldid, col])
-      if reach.placed(pos, wp.mat33(instance_rot_in[worldid, col]), batched(instance_size, worldid, ids[k])):
-        p_lo = wp.min(p_lo, pos)
-        p_hi = wp.max(p_hi, pos)
-        cnt += 1
-    r_lo = wp.vec3(wp.tile_min(wp.tile(p_lo[0]))[0], wp.tile_min(wp.tile(p_lo[1]))[0], wp.tile_min(wp.tile(p_lo[2]))[0])
-    r_hi = wp.vec3(wp.tile_max(wp.tile(p_hi[0]))[0], wp.tile_max(wp.tile(p_hi[1]))[0], wp.tile_max(wp.tile(p_hi[2]))[0])
-    total = wp.tile_sum(wp.tile(cnt))[0]
-    ref = wp.vec3(0.0)
-    if total > 0:
-      extent = r_hi - r_lo
-      if wp.max(wp.max(extent[0], extent[1]), extent[2]) <= wp.static(reach.NEAR_RADIUS):
-        ref = 0.5 * (r_lo + r_hi)
-      else:
-        half = (total + 1) // 2
-        for axis in range(3):
-          a = r_lo[axis]
-          b = r_hi[axis]
-          while b - a > wp.static(reach.MEDIAN_RESOLUTION):
-            mid = 0.5 * (a + b)
-            c = int(0)
-            for k in range(lane, n, lanes):
-              col = cols[k]
-              pos = wp.vec3(instance_pos_in[worldid, col])
-              if (
-                reach.placed(pos, wp.mat33(instance_rot_in[worldid, col]), batched(instance_size, worldid, ids[k]))
-                and pos[axis] <= mid
-              ):
-                c += 1
-            if wp.tile_sum(wp.tile(c))[0] >= half:
-              b = mid
-            else:
-              a = mid
-          ref[axis] = b
-    lo = wp.vec3(wp.static(BIG))
-    hi = wp.vec3(-wp.static(BIG))
-    s_lo = wp.vec3(wp.static(BIG))
-    s_hi = wp.vec3(-wp.static(BIG))
-    for k in range(lane, n, lanes):
-      gi = ids[k]
-      col = cols[k]
-      pos = wp.vec3(instance_pos_in[worldid, col])
-      rot = wp.mat33(instance_rot_in[worldid, col])
-      size = batched(instance_size, worldid, gi)
-      if reach.drawn(ref, pos, rot, size):
-        lower, upper = _member_aabb(
-          instance_type, instance_mesh, mesh_lower, mesh_upper, mesh_frame_t, hfield_half, worldid, gi, pos, rot, size
-        )
-        lo = wp.min(lo, lower)
-        hi = wp.max(hi, upper)
-        if (instance_mask[gi] & wp.uint32(rt_trace.NO_SHADOW_BITS)) == wp.uint32(0):
-          rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
-          if instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi):
-            s_lo = wp.min(s_lo, lower)
-            s_hi = wp.max(s_hi, upper)
-    w_lo = wp.vec3(wp.tile_min(wp.tile(lo[0]))[0], wp.tile_min(wp.tile(lo[1]))[0], wp.tile_min(wp.tile(lo[2]))[0])
-    w_hi = wp.vec3(wp.tile_max(wp.tile(hi[0]))[0], wp.tile_max(wp.tile(hi[1]))[0], wp.tile_max(wp.tile(hi[2]))[0])
-    ws_lo = wp.vec3(wp.tile_min(wp.tile(s_lo[0]))[0], wp.tile_min(wp.tile(s_lo[1]))[0], wp.tile_min(wp.tile(s_lo[2]))[0])
-    ws_hi = wp.vec3(wp.tile_max(wp.tile(s_hi[0]))[0], wp.tile_max(wp.tile(s_hi[1]))[0], wp.tile_max(wp.tile(s_hi[2]))[0])
-    c_lo = w_lo
-    c_hi = w_hi
-    if c_lo[0] > c_hi[0]:
-      c_lo = wp.vec3(0.0)
-      c_hi = wp.vec3(0.0)
-    c_ext = c_hi - c_lo
-    largest = wp.max(wp.max(c_ext[0], c_ext[1]), c_ext[2])
-    pad = wp.static(rt_trace.CELL_PAD_REL) * largest + wp.static(rt_trace.CELL_PAD_ABS)
-    span = largest + 4.0 * pad
-    scale = float(1.0)
-    while scale * span > 1.0:
-      scale = 0.5 * scale
-    while 2.0 * scale * span <= 1.0:
-      scale = 2.0 * scale
-    center = 0.5 * (c_lo + c_hi)
-    offset = rt_trace.world_offset(grid, worldid)
-    if lane == 0:
-      slot = worldid * wp.static(rt_trace.CELL_SIZE)
-      cell_out[slot + wp.static(rt_trace.CELL_LOWER)] = c_lo - wp.vec3(pad)
-      cell_out[slot + wp.static(rt_trace.CELL_UPPER)] = c_hi + wp.vec3(pad)
-      cell_out[slot + wp.static(rt_trace.CELL_SCALE)] = wp.vec3(scale)
-      cell_out[slot + wp.static(rt_trace.CELL_CENTER)] = center
-      cell_out[slot + wp.static(rt_trace.CELL_OFFSET)] = offset
-      cell_out[slot + wp.static(rt_trace.CELL_REF)] = ref
-      if ws_lo[0] <= ws_hi[0]:
-        s_ext = ws_hi - ws_lo
-        s_largest = wp.max(wp.max(s_ext[0], s_ext[1]), s_ext[2])
-        s_pad = wp.static(rt_trace.CELL_PAD_REL) * s_largest + wp.static(rt_trace.CELL_PAD_ABS)
-        cell_out[slot + wp.static(rt_trace.CELL_SHADOW_LOWER)] = ws_lo - wp.vec3(s_pad)
-        cell_out[slot + wp.static(rt_trace.CELL_SHADOW_UPPER)] = ws_hi + wp.vec3(s_pad)
-      else:
-        cell_out[slot + wp.static(rt_trace.CELL_SHADOW_LOWER)] = wp.vec3(wp.static(BIG))
-        cell_out[slot + wp.static(rt_trace.CELL_SHADOW_UPPER)] = wp.vec3(-wp.static(BIG))
+    ref, w_lo, w_hi, ws_lo, ws_hi = _reduce_world_bounds(
+      instance_type,
+      instance_mesh,
+      color_rule,
+      instance_material,
+      instance_size,
+      instance_color,
+      material_base_color,
+      instance_mask,
+      mesh_lower,
+      mesh_upper,
+      mesh_frame_t,
+      hfield_half,
+      instance_pos_in,
+      instance_rot_in,
+      instance_visible_in,
+      visible_slot,
+      use_visible,
+      ids,
+      cols,
+      n,
+      worldid,
+      lane,
+      lanes,
+    )
+    center, scale, offset = _write_cell_out(ref, w_lo, w_hi, ws_lo, ws_hi, grid, worldid, lane, cell_out)
     for k in range(lane, n, lanes):
       gi = ids[k]
       col = cols[k]
@@ -1011,32 +991,26 @@ def write_world_fused_mixed(*, world_optics: bool = False):  # noqa: C901, PLR09
       visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)
       gtype = instance_type[gi]
       if k < ntri:
-        handle = cube_handle
-        if gtype == int(ShapeType.MESH) or gtype == int(ShapeType.SDF):
-          meshid = batched(instance_mesh, worldid, gi)
-          nmesh = mesh_handle.shape[0]
-          visible = visible and meshid >= 0 and meshid < nmesh
-          handle = mesh_handle[wp.clamp(meshid, 0, nmesh - 1)]
-          if instance_handle[gi] != wp.uint64(0):
-            handle = instance_handle[gi]
-          crot = gas_frame(mesh_frame_t, gtype, meshid, crot)
-        elif gtype == int(ShapeType.HFIELD):
-          hid = batched(instance_mesh, worldid, gi)
-          handle = hfield_handle[wp.clamp(hid, 0, hfield_handle.shape[0] - 1)]
-          visible = visible and hid >= 0 and hid < hfield_handle.shape[0] and handle != wp.uint64(0)
-        elif ok:
-          crot = crot @ wp.diag(size)
-        crot = crot * scale
-        inst = transform_rows(crot, cpos, OptixInstance())
-        inst.instance_id = wp.uint32(gi)
-        inst.sbt_offset = wp.uint32(0)
-        inst.visibility_mask = wp.where(visible, instance_mask[gi], wp.uint32(0))
-        if wp.static(world_optics):
-          inst.flags = instance_flags[world_entry(instance_type.shape[0], worldid, gi)]
-        else:
-          inst.flags = instance_flags[gi]
-        inst.handle = handle
-        instances_out[worldid * ntri + k] = inst
+        instances_out[worldid * ntri + k] = build_tri(
+          instance_type,
+          instance_mesh,
+          mesh_handle,
+          mesh_frame_t,
+          cube_handle,
+          hfield_handle,
+          instance_flags,
+          instance_handle,
+          instance_mask,
+          worldid,
+          gi,
+          gtype,
+          size,
+          cpos,
+          crot,
+          scale,
+          ok,
+          visible,
+        )
       elif k < ntri + ncurve:
         ck = k - ntri
         csize = size * scale

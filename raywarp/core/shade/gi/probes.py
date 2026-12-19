@@ -493,24 +493,6 @@ def group_row(
   return vol.world_group[table_row(worldid, vol.world_group.shape[0])] * vol.nprobe
 
 
-@wp.func(inline=True)
-def _basis_fetch(
-  # Model:
-  tex: wp.Texture3D,
-  counts: wp.vec3i,
-  tiles: int,
-  # In:
-  q: wp.vec3,
-  slab: int,
-) -> wp.vec4:
-  """Trilinear sample of basis `slab` from `tex` at wall-aware texel coordinates `q`."""
-  y0 = (slab // tiles) * counts[1]
-  z0 = (slab % tiles) * counts[2]
-  y = float(y0) + cube_lib.snap(wp.clamp(q[1], 0.5, float(counts[1]) - 0.5))
-  z = float(z0) + cube_lib.snap(wp.clamp(q[2], 0.5, float(counts[2]) - 0.5))
-  return tex3d_f4(tex, cube_lib.snap(q[0]), y, z)
-
-
 @wp.func
 def _basis_irradiance(
   # Model:

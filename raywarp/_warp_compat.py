@@ -166,14 +166,6 @@ def drop_user_module(module: wp.Module) -> None:
     registry.pop(module.name, None)
 
 
-def release_module(module: wp.Module) -> None:
-  """Unloads `module`, detaches its module-graph back-references, and evicts it from
-  `user_modules`."""
-  module.unload()
-  detach_module_references(module)
-  drop_user_module(module)
-
-
 def codegen_lock_owned() -> bool:
   """Whether the current thread owns Warp's internal codegen lock (`_codegen_lock`).
 
@@ -205,10 +197,3 @@ def warp_runtime(*, init: bool = False) -> WarpRuntime:
   if runtime is None:
     raise RuntimeError("Warp runtime is not initialised; call wp.init() first")
   return cast(WarpRuntime, runtime)
-
-
-def warp_toolkit_version() -> tuple[int, ...]:
-  """Returns Warp's CUDA toolkit `(major, minor)` version tuple (empty when unavailable)."""
-  rt = warp_runtime(init=True)
-  version = rt.toolkit_version
-  return tuple(version) if version else ()

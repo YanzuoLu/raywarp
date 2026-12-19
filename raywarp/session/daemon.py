@@ -53,6 +53,7 @@ from raywarp.session.cache import (
   diff_fingerprints,
   pad_spare_lights,
 )
+from raywarp.session.client import serialize_settings as serialize_settings
 from raywarp.session.oracle import oracle as compute_oracle
 from raywarp.session.protocol import (
   DEFAULT_DAEMON_TIMEOUT,
@@ -88,35 +89,20 @@ _OUTPUT_SPECS: Final[dict[str, type]] = {
   "ShadowOutput": ShadowOutput,
 }
 # Material slots that are texture-derived or derived per-frame from other fields.
-_SKIP_MAT_SLOTS: Final = frozenset({
-  "material.texture",
-  "material.tex_affine",
-  "material.tex_uniform",
-  "material.reflectance",
-  "material.emission",
-  "material.coat_eta",
-})
+_SKIP_MAT_SLOTS: Final = frozenset(
+  {
+    "material.texture",
+    "material.tex_affine",
+    "material.tex_uniform",
+    "material.reflectance",
+    "material.emission",
+    "material.coat_eta",
+  }
+)
 # Non-heavy scene table names transferred in every manifest.
 _MANIFEST_TABLES: Final = ("instances", "materials", "material_extras", "textures", "lights", "environments", "cameras")
 # Maximum distinct file paths retained in `SessionDaemon._file_cache` (LRU).
 _MAX_FILE_CACHE: Final = 8
-
-
-def serialize_settings(settings: RenderSettings | None) -> dict[str, object]:
-  """Serializes non-default fields of `settings` into a compact JSON-safe dictionary."""
-  if settings is None:
-    return {}
-  diff = RenderSettings().diff(settings)
-  out: dict[str, object] = {}
-  for key, val in diff.items():
-    if dataclasses.is_dataclass(val) and not isinstance(val, type):
-      fields = {f.name: getattr(val, f.name) for f in dataclasses.fields(val) if f.init}
-      out[key] = {"__spec__": type(val).__name__, **{k: list(v) if isinstance(v, tuple) else v for k, v in fields.items()}}
-    elif isinstance(val, tuple):
-      out[key] = list(val)
-    else:
-      out[key] = val
-  return out
 
 
 def deserialize_settings(payload: object) -> RenderSettings:
@@ -593,11 +579,7 @@ class SessionDaemon:
       ),
       resolution,
     )
-    need_rebuild = (
-      self._renderer is None
-      or self._renderer_key != cam_key
-      or (diff is not None and diff.reuse == "rebuilt")
-    )
+    need_rebuild = self._renderer is None or self._renderer_key != cam_key or (diff is not None and diff.reuse == "rebuilt")
     cache_stats: dict[str, int] = {}
     if need_rebuild:
       cache_stats = self._rebuild_renderer(scene, cameras, resolution, settings)
@@ -713,9 +695,7 @@ class SessionDaemon:
     meta: dict[str, Json] = dict(meta_raw) if isinstance(meta_raw, dict) else {}
     if m_keys:
       meta["mesh_digests"] = [d.hex() for d in m_keys]
-    reuse_heavy = (
-      self._host_scene is not None and m_tuple == self._last_mesh_keys and i_tuple == self._last_image_keys
-    )
+    reuse_heavy = self._host_scene is not None and m_tuple == self._last_mesh_keys and i_tuple == self._last_image_keys
     if reuse_heavy and self._host_scene is not None:
       scene = _replace_light_tables(self._host_scene, tables_raw, meta)
     else:
