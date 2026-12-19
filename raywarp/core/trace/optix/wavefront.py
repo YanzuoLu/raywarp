@@ -620,14 +620,15 @@ class WavefrontScratch:
       need_soft=need_soft,
     )
     dev = self.device
-    if p_batch > self.p_batch:
+    capturing = device_caps(dev).capturing()
+    if p_batch > self.p_batch or (not capturing and p_batch < self.p_batch // 2):
       self.p_batch = p_batch
       self.primary_vis = _alloc_vis(p_batch, dev)
       self.accum_hdr = wp.zeros(p_batch, dtype=wp.vec3, device=dev)
       self.has_direct = False
       self.has_indirect = False
       self.has_svgf = False
-    if pix_1x > self.pix_1x:
+    if pix_1x > self.pix_1x or (not capturing and pix_1x < self.pix_1x // 2):
       self.pix_1x = pix_1x
       self.has_center = False
       self.has_primary_scale = False
@@ -635,7 +636,7 @@ class WavefrontScratch:
       self.has_soft = False
 
     want_sh = max(p_batch * shadow_mult, 4096)
-    if want_sh > self.sh_cap:
+    if want_sh > self.sh_cap or (not capturing and want_sh < self.sh_cap // 2):
       self.sh_cap = want_sh
       self.shadow_batch = self._make_shadow_batch(want_sh)
 
@@ -658,30 +659,29 @@ class WavefrontScratch:
       self.svgf_refl_dist_slot = wp.zeros(self.p_batch, dtype=wp.float32, device=dev)
       self.has_svgf = True
 
-    want_rq = p_batch * max(refl_mult, 1)
-    if need_reflect and self.rq_cap < want_rq:
-      cap = max(want_rq, 1024)
-      self.rq_cap = cap
-      self.reflect_queue = _alloc_reflect_queue(cap, dev)
-      self.reflect_cb = _alloc_closest_batch(cap, dev, count=self.reflect_queue.count)
-    if need_layers and self.lq_cap < p_batch:
-      cap = max(p_batch, 1024)
-      self.lq_cap = cap
-      self.layer_queue_a = _alloc_layer_queue(cap, dev)
-      self.layer_cb_a = _alloc_closest_batch(cap, dev, count=self.layer_queue_a.count)
-      self.layer_queue_b = _alloc_layer_queue(cap, dev)
-      self.layer_cb_b = _alloc_closest_batch(cap, dev, count=self.layer_queue_b.count)
-    if need_budget and self.bq_cap < p_batch:
-      cap = max(p_batch, 1024)
-      self.bq_cap = cap
-      self.budget_queue = _alloc_budget_queue(cap, dev)
-      self.budget_vis = wp.zeros(2 * cap, dtype=wp.vec3, device=dev)
-    if need_linking and self.link_cap < self.sh_cap:
-      cap = max(self.sh_cap, 4096)
-      self.link_cap = cap
-      self.shadow_light_idx = wp.zeros(cap, dtype=wp.int32, device=dev)
-      self.linked_st = _alloc_linked_shadow_state(cap, dev)
-      self.linked_cb = _alloc_closest_batch(cap, dev)
+    want_rq = max(p_batch * max(refl_mult, 1), 1024)
+    if need_reflect and (self.rq_cap < want_rq or (not capturing and want_rq < self.rq_cap // 2)):
+      self.rq_cap = want_rq
+      self.reflect_queue = _alloc_reflect_queue(want_rq, dev)
+      self.reflect_cb = _alloc_closest_batch(want_rq, dev, count=self.reflect_queue.count)
+    want_lq = max(p_batch, 1024)
+    if need_layers and (self.lq_cap < want_lq or (not capturing and want_lq < self.lq_cap // 2)):
+      self.lq_cap = want_lq
+      self.layer_queue_a = _alloc_layer_queue(want_lq, dev)
+      self.layer_cb_a = _alloc_closest_batch(want_lq, dev, count=self.layer_queue_a.count)
+      self.layer_queue_b = _alloc_layer_queue(want_lq, dev)
+      self.layer_cb_b = _alloc_closest_batch(want_lq, dev, count=self.layer_queue_b.count)
+    want_bq = max(p_batch, 1024)
+    if need_budget and (self.bq_cap < want_bq or (not capturing and want_bq < self.bq_cap // 2)):
+      self.bq_cap = want_bq
+      self.budget_queue = _alloc_budget_queue(want_bq, dev)
+      self.budget_vis = wp.zeros(2 * want_bq, dtype=wp.vec3, device=dev)
+    want_link = max(self.sh_cap, 4096)
+    if need_linking and (self.link_cap < want_link or (not capturing and want_link < self.link_cap // 2)):
+      self.link_cap = want_link
+      self.shadow_light_idx = wp.zeros(want_link, dtype=wp.int32, device=dev)
+      self.linked_st = _alloc_linked_shadow_state(want_link, dev)
+      self.linked_cb = _alloc_closest_batch(want_link, dev)
     if need_soft:
       if not self.has_soft:
         self.soft_accum = wp.zeros(self.pix_1x, dtype=wp.vec3, device=dev)
@@ -691,13 +691,13 @@ class WavefrontScratch:
         self.soft_geom = wp.zeros(self.pix_1x, dtype=wp.uint32, device=dev)
         self.soft_pix_info = wp.zeros(self.pix_1x, dtype=wp.vec4, device=dev)
         self.has_soft = True
-      if self.soft_sh_cap < self.sh_cap:
-        cap = max(self.sh_cap, 4096)
-        self.soft_sh_cap = cap
-        self.soft_pen_param = wp.zeros(cap, dtype=wp.vec4, device=dev)
-        self.soft_pix_dst = wp.zeros(cap, dtype=wp.int32, device=dev)
+      want_soft_sh = max(self.sh_cap, 4096)
+      if self.soft_sh_cap < want_soft_sh or (not capturing and want_soft_sh < self.soft_sh_cap // 2):
+        self.soft_sh_cap = want_soft_sh
+        self.soft_pen_param = wp.zeros(want_soft_sh, dtype=wp.vec4, device=dev)
+        self.soft_pix_dst = wp.zeros(want_soft_sh, dtype=wp.int32, device=dev)
       want_frame = max(soft_frame_npix, 1)
-      if self.soft_frame_cap < want_frame:
+      if self.soft_frame_cap < want_frame or (not capturing and want_frame < self.soft_frame_cap // 2):
         self.soft_frame_cap = want_frame
         self.soft_buf = wp.zeros(want_frame, dtype=wp.uint32, device=dev)
         self.unsh_buf = wp.zeros(want_frame, dtype=wp.uint32, device=dev)
@@ -1214,7 +1214,13 @@ class WavefrontRenderer:
     geo, mats, lit, cams, env, out = self._get_structs(ctx, frame)
     caps = self._cached_caps(ctx)
     out_bits = out.bits
+    eff = ctx.effective
+    capturing = self._device_caps.capturing()
+    if not capturing and not eff.gi and self._gi_buf is not None:
+      self._gi_buf = None
     if self._sw_inline_fast is not None and can_use_sw_inline_fast(ctx, caps, out_bits):
+      if not capturing and self.scratch.p_batch > 0:
+        self.scratch.release()
       self._sw_inline_fast.render(
         ctx,
         frame,
@@ -1229,7 +1235,6 @@ class WavefrontRenderer:
         wf_geo=geo,
       )
       return
-    eff = ctx.effective
     geometry_only = not eff.any_rgb
     spp = ctx.settings.aa.spp if eff.any_rgb else 1
     spp2 = spp * spp
@@ -1251,6 +1256,8 @@ class WavefrontRenderer:
         has_optix_tracer=True,
       )
       if tier == "fast":
+        if not capturing and self.scratch.p_batch > 0:
+          self.scratch.release()
         trace_flags = _wavefront_trace_flags(ctx, self.scene, centred=False)
         self.tracer.render_inline_fast(
           ctx,
@@ -1268,6 +1275,8 @@ class WavefrontRenderer:
         )
         return
       if tier == "rich":
+        if not capturing and self.scratch.p_batch > 0:
+          self.scratch.release()
         centred_first = spp > 1 and bool(out_bits & (_SHADING_AOV_BITS | OUT_FIRST | OUT_DEPTH | OUT_SEG))
         trace_flags = _wavefront_trace_flags(ctx, self.scene, centred=centred_first)
         has_primary_glass = eff.any_rgb and (
@@ -1352,6 +1361,7 @@ class WavefrontRenderer:
           seed=seed,
         )
         return
+      self.tracer.trim()
 
     centred = spp > 1 and bool(out_bits & _SHADING_AOV_BITS)
     need_motion = ctx.history is not None

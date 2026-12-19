@@ -478,6 +478,7 @@ def build[NInstance: IntVar](
   tracer: GridTracer,
   dynamic_lights: tuple[int, ...] = (),
   flood_dark: bool = False,
+  allow_far: bool = True,
 ) -> Grid:
   """The light visibility grid (`Grid`, module doc) of world 0, with cells of at least `cell` [m],
   traced through Wavefront `GridTracer` `tracer`."""
@@ -502,10 +503,10 @@ def build[NInstance: IntVar](
   mask[:, list(dynamic_lights)] = False
   ncell = mask.shape[0]
   pairs = _pairs(mask, lit, lo=lo, cell=cell, dims=dims, world0=world0)
-  # When emission varies per world (`flood_dark`), skip baking lights into a static world-0 far
-  # field so varying/dark-at-bake lights stay in their culled per-cell lists without invalidating
-  # reach or vanishing when lit in other worlds.
-  drop = np.zeros(len(pairs.cells), dtype=bool) if flood_dark else _far_drop(pairs, ncell)
+  # When emission varies per world (`flood_dark`) or light linking is active (`not allow_far`),
+  # skip baking lights into a static unlinked far field so per-world emission and per-instance
+  # `lightLink` masks stay exact on every cell light without color bleed.
+  drop = np.zeros(len(pairs.cells), dtype=bool) if (flood_dark or not allow_far) else _far_drop(pairs, ncell)
   keep = ~drop
   start = np.concatenate([[0], np.cumsum(np.bincount(pairs.cells[keep], minlength=ncell))]).astype(np.int32)
   far = np.stack(_far_fields(pairs, drop, ncell), axis=1).reshape(-1, 3) if drop.any() else np.zeros((0, 3), np.float32)

@@ -413,6 +413,10 @@ class Baked:
       self.bvh_built_for = ()
       self.generation += 1
     if not ctx.effective.culling or (ctx.per_world_fields & GRID_FIELDS and not ctx.dynamic_lights):
+      if self.grid is not None and not device_caps(ctx.scene.device).capturing():
+        self.grid = None
+        self.grid_built_for = ()
+        self.generation += 1
       return None
     key = (bake_keys.grid_key(ctx), _variable_opacity(ctx, frame))
     if self.grid is None or self.grid_built_for != key:
@@ -450,7 +454,15 @@ class Baked:
     radius = np.asarray(scene.bound_radius, dtype=np.float32).copy()
     unbounded = host_copy(scene.instance_type)[: scene.ninstance] == int(ShapeType.PLANE)
     radius[unbounded | dynamic] = np.inf
-    host = (bake_keys.grid_key(ctx), f.traversal, tracer is not None, pos, radius, *bake_keys.shapes(ctx))
+    host = (
+      bake_keys.grid_key(ctx),
+      f.traversal,
+      tracer is not None,
+      ctx.tables.linking_active,
+      pos,
+      radius,
+      *bake_keys.shapes(ctx),
+    )
     key = bake_cache.key("light_grid", scene.device, bake_keys.trace_inputs(ctx, grid_frame), bake_keys.world0(lit), host=host)
 
     def trace_grid() -> tuple[light_grid.Grid, bake_cache.Bake]:
@@ -480,6 +492,7 @@ class Baked:
       tracer=tracer,
       dynamic_lights=ctx.dynamic_lights,
       flood_dark=ctx.emission_varies,
+      allow_far=not ctx.tables.linking_active,
     )
 
   def _consume_reset_pending(self, ctx: FrameContext, frame: Frame) -> bool:
@@ -980,8 +993,31 @@ class Baked:
       dev = ctx.scene.device
       self._static_mask = wp.array(hidden.astype(np.int32), dtype=wp.int32, device=dev)
       self._hidden_host = hidden
-      self._skips = gi_groups.Skips(self._static_mask, self._probe_lights(ctx).mask, wp.zeros(0, dtype=wp.int32, device=dev))
+      motion_mask = self._motion_light_skip_mask(ctx)
+      self._skips = gi_groups.Skips(
+        self._static_mask,
+        self._probe_lights(ctx).mask,
+        wp.zeros(0, dtype=wp.int32, device=dev),
+        motion_mask,
+      )
     return hidden
+
+  def _motion_light_skip_mask(self, ctx: FrameContext) -> wp.array[wp.int32, [int]]:
+    """Per-light skip mask for per-world (`rows > 1`) `light_pos`/`light_dir` digests: skips
+    `ctx.dynamic_lights` plus simulator-driven tracking lights (`Binding.moving_lights()`, e.g.
+    MuJoCo `mode="track"` / `trackcom`) when the caller did not declare per-world `light.pos` or
+    `light.dir` DR, so physics-step light motion across quantization cells never triggers a
+    synchronous multi-world GI probe / `Relight` rebuild while keeping Frame-0 GI intact."""
+    n = ctx.scene.nlight
+    mask = np.zeros(n, dtype=np.int32)
+    for li in ctx.dynamic_lights:
+      if 0 <= li < n:
+        mask[li] = 1
+    if ctx.nworld > 1 and "light.pos" not in ctx.per_world_fields and "light.dir" not in ctx.per_world_fields:
+      for li in ctx.scene.binding.moving_lights():
+        if 0 <= li < n:
+          mask[li] = 1
+    return wp.array(mask, dtype=wp.int32, device=ctx.scene.device)
 
   def _probe_geometry(
     self, ctx: FrameContext, frame: Frame, backend: TraceBackend, *, traverse: bool, refit: bool = True
@@ -1214,7 +1250,14 @@ def _has_nonlinear_gi_dr(ctx: FrameContext, frame: Frame) -> bool:
   for name in ctx.per_world_fields:
     if gi_lib.gi_slot(name) and name not in linear_slots:
       return True
-  return any(name not in linear_fields for name, _ in gi_lib.per_world_inputs(frame))
+  ignore_motion = (
+    ctx.nworld > 1
+    and bool(ctx.scene.binding.moving_lights())
+    and "light.pos" not in ctx.per_world_fields
+    and "light.dir" not in ctx.per_world_fields
+  )
+  skip_fields = linear_fields | (frozenset({"light_pos", "light_dir"}) if ignore_motion else frozenset())
+  return any(name not in skip_fields for name, _ in gi_lib.per_world_inputs(frame))
 
 
 def _allow_dynamic_shared(ctx: FrameContext) -> bool:

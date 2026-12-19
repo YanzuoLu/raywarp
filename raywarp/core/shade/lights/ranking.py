@@ -128,11 +128,11 @@ def hot_estimate_pair[L: RichLightFields](
     return wp.vec3(0.0), wp.vec3(0.0)
   inv_d = 1.0 / wp.sqrt(wp.max(d2, 1.0e-12))
   nol = nd * inv_d
-  att = 1.0 / (d2 + falloff * falloff)
-  if inv_r2 > 0.0:
+  att = float(1.0)
+  if inv_r2 >= 0.0:
     x = d2 * inv_r2
-    w = wp.max(1.0 - x * x, 0.0)
-    att = att * (w * w)
+    w = wp.clamp(1.0 - x * x, 0.0, 1.0)
+    att = (w * w) / wp.max(d2, falloff)
   if (flags & wp.static(punctual.HOT_CLASSIC)) != 0:
     att = punctual._classic(att, punctual.fetch(lit, worldid, li).attenuation, d2 * inv_d)
   b = punctual._hot_quad(lit.hot, hot_row, li, 1)
@@ -191,11 +191,11 @@ def hot_estimate[L: RichLightFields](
     return wp.vec3(0.0)
   inv_d = 1.0 / wp.sqrt(wp.max(d2, 1.0e-12))
   nol = nd * inv_d
-  att = 1.0 / (d2 + falloff * falloff)
-  if inv_r2 > 0.0:
+  att = float(1.0)
+  if inv_r2 >= 0.0:
     x = d2 * inv_r2
-    w = wp.max(1.0 - x * x, 0.0)
-    att = att * (w * w)
+    w = wp.clamp(1.0 - x * x, 0.0, 1.0)
+    att = (w * w) / wp.max(d2, falloff)
   if (flags & wp.static(punctual.HOT_CLASSIC)) != 0:
     att = punctual._classic(att, punctual.fetch(lit, worldid, li).attenuation, d2 * inv_d)
   b = punctual._hot_quad(lit.hot, hot_row, li, 1)
@@ -600,7 +600,12 @@ def bvh_local_irradiance[L: RichLightFields](
       if _bvh_cone_culls(node.axis_cone, to_c, radius, dist_sq, inv_dist):
         idx = mn
         continue
-    if can_cluster and nrange[1] >= 0.0 and dist_sq > radius_sq * inv_theta2:
+    if (
+      can_cluster
+      and nrange[1] >= 0.0
+      and dist_sq > radius_sq * inv_theta2
+      and sources._can_collapse_node(extras, node)
+    ):
       total = total + bvh_lib.cluster_irradiance(extras, idx, point, normal, falloff)
       idx = mn
       continue
@@ -822,7 +827,12 @@ def rank_bvh_cut4[L: RichLightFields](  # noqa: C901, PLR0915 (stackless scalar-
         if _bvh_cone_culls(node.axis_cone, to_c, radius, dist_sq, inv_dist):
           idx = mn
           continue
-        if can_cluster and nrange[1] >= 0.0 and dist_sq > radius_sq * inv_theta2:
+        if (
+          can_cluster
+          and nrange[1] >= 0.0
+          and dist_sq > radius_sq * inv_theta2
+          and sources._can_collapse_node(extras, node)
+        ):
           d_min = wp.max(dist - radius, 0.0)
           min_d2 = wp.max(d_min * d_min, falloff)
           cos_surf_max = float(1.0)
@@ -1125,7 +1135,12 @@ def rank_bvh_cut8[L: RichLightFields](  # noqa: C901, PLR0915 (stackless scalar-
         if _bvh_cone_culls(node.axis_cone, to_c, radius, dist_sq, inv_dist):
           idx = mn
           continue
-        if can_cluster and nrange[1] >= 0.0 and dist_sq > radius_sq * inv_theta2:
+        if (
+          can_cluster
+          and nrange[1] >= 0.0
+          and dist_sq > radius_sq * inv_theta2
+          and sources._can_collapse_node(extras, node)
+        ):
           d_min = wp.max(dist - radius, 0.0)
           min_d2 = wp.max(d_min * d_min, falloff)
           cos_surf_max = float(1.0)

@@ -203,6 +203,30 @@ def _set_count_if_any_kernel(count: wp.array1d[wp.int32], value: int, any_active
     count[0] = value
 
 
+@wp.kernel(enable_backward=False)
+def _set_relight_chunk_count_kernel(
+  count: wp.array1d[wp.int32],
+  cnt_r: int,
+  first_s: int,
+  base_samples: int,
+  nray: int,
+  any_active: wp.array1d[wp.int32],
+  dirty_count: wp.array1d[wp.int32],
+):
+  """Sets `count[0]` to the active compacted rays in chunk `[first_s, first_s + cnt_r // nray)`."""
+  if any_active.shape[0] > 0 and any_active[0] == 0 and any_active[1] == 0:
+    count[0] = 0
+    return
+  if dirty_count.shape[0] > 0:
+    active_samples = dirty_count[0] * base_samples - first_s
+    if active_samples <= 0:
+      count[0] = 0
+      return
+    count[0] = wp.min(cnt_r, active_samples * nray)
+  else:
+    count[0] = cnt_r
+
+
 @final
 class WavefrontPlacement:
   """GI placement rays (`survey`, `static`, `walls`, `ao`) executed via `ThinTracer`."""
@@ -393,7 +417,11 @@ class WavefrontGiRays:
 
     eff = self.ctx.effective
     caps = self.wf._cached_caps(self.ctx)
-    probe_casters = min(caps.n_casters, geo.rt.light_cap) if geo.rt.light_cap > 0 else caps.n_casters
+    bvh = self.ctx.light_bvh
+    if bvh is not None and self.ctx.scene.nlight > 128:
+      probe_casters = min(caps.n_casters, bvh.ndir + wf_gi.GI_BVH_RIS_SAMPLES)
+    else:
+      probe_casters = min(caps.n_casters, geo.rt.light_cap) if geo.rt.light_cap > 0 else caps.n_casters
     sh_mult = max(1, probe_casters)
     batch = max(1, min(n, (1 << 17) // max(1, sh_mult // 4)))
     gs = self.wf._gi_scratch()
@@ -546,7 +574,11 @@ class WavefrontGiRays:
 
       eff = self.ctx.effective
       caps = self.wf._cached_caps(self.ctx)
-      sh_mult = max(1, caps.n_casters)
+      bvh = self.ctx.light_bvh
+      if bvh is not None and self.ctx.scene.nlight > 128:
+        sh_mult = max(1, min(caps.n_casters, bvh.ndir + wf_gi.GI_BVH_RIS_SAMPLES))
+      else:
+        sh_mult = max(1, caps.n_casters)
       # Coarse relight probe rays only need at most 2 layers (glass pass-through + opaque hit),
       # and only when at least one *static* (non-dynamic) instance is translucent/transmissive:
       # dynamic instances are masked to alpha=0 for GI rays and skipped in a single closest-hit ray.
@@ -563,13 +595,11 @@ class WavefrontGiRays:
       # Opaque fast path: ALL `rows` worlds trace the exact same `base_rays <= 32,768` static
       # world-0 closest-hit rays! Trace them ONCE instead of `rows` times.
       if nlayer == 1:
-        has_moving_lights = bool(self.ctx.scene.binding.moving_lights())
-        shared_light_pos = src.light_pos.shape[0] <= 1 or (
-          not has_moving_lights and "light.pos" not in self.ctx.per_world_fields
-        )
-        shared_light_dir = src.light_dir.shape[0] <= 1 or (
-          not has_moving_lights and "light.dir" not in self.ctx.per_world_fields
-        )
+        # Undeclared simulator tracking lights (e.g. MuJoCo `mode="track"`) are skipped in GI
+        # motion digests so their authored Frame-0 geometry is shared across worlds unless the
+        # caller explicitly randomized `light.pos` / `light.dir` via `PerWorld`.
+        shared_light_pos = src.light_pos.shape[0] <= 1 or "light.pos" not in self.ctx.per_world_fields
+        shared_light_dir = src.light_dir.shape[0] <= 1 or "light.dir" not in self.ctx.per_world_fields
         shared_light_geom = (
           shared_light_pos
           and shared_light_dir
@@ -660,7 +690,12 @@ class WavefrontGiRays:
         wp.launch(k_init, dim=cnt_r, inputs=[env_use, launch, first_s, cnt_s], outputs=[gs.probe, gs.sq], device=dev)
         for _step in range(nlayer):
           wp.launch(k_emit, dim=cnt_r, inputs=[launch, gs.probe, cnt_r], outputs=[gs.cb_fwd], device=dev)
-          wp.launch(_set_count_if_any_kernel, dim=1, inputs=[gs.cb_fwd.count, cnt_r, launch.any_active], device=dev)
+          wp.launch(
+            _set_relight_chunk_count_kernel,
+            dim=1,
+            inputs=[gs.cb_fwd.count, cnt_r, first_s, base_samples, nray, launch.any_active, launch.dirty_count],
+            device=dev,
+          )
           self.wf.tracer.trace_closest_batch(self.ctx, src, geo, cams, chunk, gs.cb_fwd, max_count=cnt_r)
           wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[gs.sq.count], device=dev)
           wp.launch(

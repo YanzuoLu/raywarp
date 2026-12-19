@@ -824,7 +824,8 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
   shading_lobes = material.lobes_of(f)
   area_eval, cam_source, _hit_src, _head = make_light_evaluators()
   ctx_fn, unshadowed_fn = area_eval.context, area_eval.unshadowed
-  cam_begin, cam_light_of = cam_source.begin, cam_source.light_of
+  cam_begin = cam_source.begin_for or cam_source.begin
+  cam_light_of = cam_source.light_of
 
   @wp.func
   def _area_eval_surface(
@@ -858,8 +859,9 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
     worldid: int,
     point: wp.vec3,
     normal: wp.vec3,
+    inst_id: int,
   ):
-    return cam_begin(geo, lit, worldid, point, normal)
+    return cam_begin(geo, lit, worldid, point, normal, inst_id)  # pyrefly: ignore[bad-argument-count]
 
   @wp.kernel(**wf_kernel_options(max_registers=96))
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
@@ -904,7 +906,7 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
     ctx = ctx_fn(lit, lobes, normal, view, nov)
     origin = surf.origin
 
-    slots, first_li, last_li, _rest = _area_cam_begin(geo, lit, worldid, point, normal)
+    slots, first_li, last_li, _rest = _area_cam_begin(geo, lit, worldid, point, normal, lobes.instance_id)
     # Unified 3-phase pass (0: survey thresholds, 1: count qualifying lights, 2: emit items and
     # shadow rays) sharing a single `unshadowed_fn` call site to avoid triplicating LTC+BRDF code.
     lum = float(0.0)

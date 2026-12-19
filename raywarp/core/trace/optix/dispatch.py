@@ -207,7 +207,6 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
     or eff.fog
     or eff.fuzz
     or eff.specular_anisotropy
-    or eff.coat_normal_map
     or eff.layered_maps
     or eff.diffuse_roughness_map
     or eff.unlit_emission
@@ -253,6 +252,7 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
       )
     )
     or (eff.textures and eff.anisotropy > 1)
+    or eff.coat_normal_map
     or eff.flex_materials
     or has_cutout
   )
@@ -1161,8 +1161,6 @@ def _optix_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of inline
     reasons.append("fuzz")
   if eff.specular_anisotropy:
     reasons.append("specular_anisotropy")
-  if eff.coat_normal_map:
-    reasons.append("coat_normal_map")
   if eff.layered_maps:
     reasons.append("layered_maps")
   if eff.diffuse_roughness_map:
@@ -1191,7 +1189,7 @@ def _optix_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of inline
   return tuple(reasons)
 
 
-def _optix_rich_reasons(  # noqa: C901 (exhaustive mirror of inline_fast_tier rich triggers)
+def _optix_rich_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of inline_fast_tier rich triggers)
   ctx: FrameContext,
   *,
   out_bits: int,
@@ -1254,6 +1252,8 @@ def _optix_rich_reasons(  # noqa: C901 (exhaustive mirror of inline_fast_tier ri
     reasons.append("light_panels")
   if eff.textures and eff.anisotropy > 1:
     reasons.append(f"anisotropic_textures ({eff.anisotropy}x)")
+  if eff.coat_normal_map:
+    reasons.append("coat_normal_map")
   if eff.flex_materials:
     reasons.append("flex_materials")
   soft_casters = _derive_scene_caps(ctx, _cached_static_scene_caps(ctx)).has_soft_casters
