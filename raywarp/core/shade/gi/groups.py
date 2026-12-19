@@ -386,9 +386,9 @@ def compare_shared(
     overflow[0] = wp.static(SHARED_CHANGED)
 
 
-# Settle frames after a shared dynamic lighting change stops so adaptive DDGI hysteresis polishes
-# smoothly to steady-state before closing the gate to zero cost.
-SHARED_SETTLE_FRAMES: Final = 20
+# Settle frames after a shared dynamic lighting change stops so high-hysteresis (0.93) GI polishes
+# even small <=24% lighting deltas to >=98% convergence (`1 - 0.93**56 = 98.3%`) before closing.
+SHARED_SETTLE_FRAMES: Final = 56
 
 
 @wp.kernel
@@ -514,6 +514,7 @@ class Groups:
     # The shared inputs at the bake (`bake_shared`): the live names, the arrays' identities, and
     # whether one was replaced since.
     self._live: frozenset[str] = frozenset()
+    self._ignore_shared: frozenset[str] = frozenset()
     self._shared_arrays: dict[str, int | None] = {}
     self._replaced = False
     self._quantum = 0.0
@@ -528,17 +529,33 @@ class Groups:
     return int(sum(a.capacity for a in arrays))
 
   def bake_shared[NInstance: IntVar](
-    self, frame: Frame, live: frozenset[str], skips: Skips[NInstance], *, quantum: float
+    self,
+    frame: Frame,
+    live: frozenset[str],
+    skips: Skips[NInstance],
+    *,
+    quantum: float,
+    ignore: frozenset[str] = frozenset(),
   ) -> None:
     """Records the inputs every world shares at the bake: the identities of their arrays, and the
     digest of the `live` ones (written in place: `shared_digest`, light positions in cells of
-    `quantum` [m]; device launches)."""
+    `quantum` [m]; device launches). `ignore`: shared field names excluded from pointer-replacement
+    invalidation (e.g. `LINEAR_INPUTS` under `gi.basis=True`)."""
     self._live = live
+    self._ignore_shared = ignore
     self._quantum = quantum
     self._replays = {False: Replay(), True: Replay()}
     self._gate_replay = Replay()
-    self._shared_arrays = {name: a.ptr for name, a in shared_inputs(frame)}
+    self._shared_arrays = {name: a.ptr for name, a in shared_inputs(frame) if name not in ignore}
     shared_digest(frame, live, skips, self.shared_baked, quantum)
+
+  def sync_shared_baked[NInstance: IntVar](self, frame: Frame, skips: Skips[NInstance]) -> None:
+    """Updates `shared_baked` to `frame`'s current live digest after a full in-place rebake and
+    closes the settle gate immediately (0 wasted settle updates)."""
+    shared_digest(frame, self._live, skips, self.shared_baked, 0.0)
+    self._shared_arrays = {name: a.ptr for name, a in shared_inputs(frame) if name not in self._ignore_shared}
+    self.shared_settle.zero_()
+    self.shared_gate.zero_()
 
   def reset_shared_overflow(self) -> None:
     """Clears `SHARED_CHANGED` overflow and arms `shared_settle` when switching an untracked
@@ -550,12 +567,14 @@ class Groups:
 
   def track_shared_gate[NInstance: IntVar](self, frame: Frame, skips: Skips[NInstance]) -> None:
     """Updates `shared_gate` on device (zero host syncs, CUDA-graph safe) whenever live shared
-    GI inputs change, keeping the gate open for a short settle window after each change."""
+    GI inputs change, keeping the gate open for a settle window after each change (0-frame lag on
+    pointer replacement)."""
     if self._gate_replay.run(frame, skips, lambda: self._gate_launches(frame, skips)):
-      cur = {name: a.ptr for name, a in shared_inputs(frame)}
+      cur = {name: a.ptr for name, a in shared_inputs(frame) if name not in self._ignore_shared}
       if cur != self._shared_arrays:
         self._shared_arrays = cur
-        self.shared_settle.fill_(SHARED_SETTLE_FRAMES)
+        self.shared_gate.fill_(1)
+        self.shared_settle.fill_(max(SHARED_SETTLE_FRAMES - 1, 0))
 
   def _gate_launches[NInstance: IntVar](self, frame: Frame, skips: Skips[NInstance]) -> list[wp.Launch]:
     """`track_shared_gate`'s recorded device launches (hash live shared inputs + advance gate).
@@ -586,7 +605,7 @@ class Groups:
     if replay.run(frame, skips, lambda: self._launches(frame, skips, shared=shared)) and shared:
       # An array replaced (another identity) is seen on the host; one written in place by its
       # digest (only the live ones: an upload's tables are not written in place).
-      if {name: a.ptr for name, a in shared_inputs(frame)} != self._shared_arrays:
+      if {name: a.ptr for name, a in shared_inputs(frame) if name not in self._ignore_shared} != self._shared_arrays:
         self._replaced = True
     wp.copy(self.host_overflow, self.overflow)
 

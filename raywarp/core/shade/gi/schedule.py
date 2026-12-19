@@ -51,7 +51,9 @@ class Schedule:
     for _ in range(count):
       vol.update(inputs, lit, step=UpdateStep(hysteresis=HYSTERESIS))
     if vol.relight is not None:
-      vol.relight.step(relit_inputs(inputs), vol.always)
+      r_in = relit_inputs(inputs)
+      vol.relight.refresh_slots(r_in, vol.always)
+      vol.relight.step(r_in, vol.always)
 
   def step(self, inputs: ProbeInputs) -> None:
     """A frame after the bake: one update every gi.update_every frames, decided on the device, and
@@ -70,7 +72,10 @@ class Schedule:
       vol.update(inputs, lit, step=step, gate=due, counted=False)
       vol.count(due)
     if vol.relight is not None:
-      vol.relight.step(relit_inputs(inputs), due)
+      r_in = relit_inputs(inputs)
+      if every > 0:
+        vol.relight.refresh_slots(r_in, due)
+      vol.relight.step(r_in, due)
 
 
 def relit_inputs(inputs: ProbeInputs) -> ProbeInputs:

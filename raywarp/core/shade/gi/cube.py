@@ -1639,6 +1639,7 @@ class CubeTexture:
     cell: float | None = None,
     passes: tuple[int, int] = (DILATE_PASSES, 0),
     shared_walls: Cube | None = None,
+    slab_budget: int | None = None,
   ) -> None:
     """Allocates the staging texels, the walls (no wall anywhere, or reused from `shared_walls`
     without allocating duplicate walls/ao textures) and the textures; `struct` is the lookup's
@@ -1651,13 +1652,14 @@ class CubeTexture:
       nx, ny, nz = shared_walls.counts[0], shared_walls.counts[1], shared_walls.counts[2]
       self.subdiv = max(1, nx // max(probes[0], 1))
       tiles, height, depth = layout((nx, ny, nz), nslab)
-      if max(nx, height, depth) > MAX_SIDE:
+      if nx * ny * nz * nslab > budget or max(nx, height, depth) > MAX_SIDE:
         raise ValueError(
           f"shared-walls ambient cube ({nx}x{ny}x{nz} x {nslab} slabs -> {nx}x{height}x{depth}) "
-          f"exceeds texture side limit {MAX_SIDE}: lower gi.max_probes"
+          f"exceeds budget {budget} texels or side limit {MAX_SIDE}: lower gi.max_probes"
         )
     else:
-      self.subdiv = subdivision(probes, spacing, nslab, budget, cell)
+      budget_slabs = max(nslab, slab_budget) if slab_budget is not None else nslab
+      self.subdiv = subdivision(probes, spacing, budget_slabs, budget, cell)
       nx, ny, nz = (p * self.subdiv for p in probes)
       tiles, height, depth = layout((nx, ny, nz), nslab)
     self._texel_shape = (depth, height, nx, 4)

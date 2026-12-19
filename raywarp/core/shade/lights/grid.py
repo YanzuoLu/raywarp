@@ -502,7 +502,10 @@ def build[NInstance: IntVar](
   mask[:, list(dynamic_lights)] = False
   ncell = mask.shape[0]
   pairs = _pairs(mask, lit, lo=lo, cell=cell, dims=dims, world0=world0)
-  drop = _far_drop(pairs, ncell)
+  # When emission varies per world (`flood_dark`), skip baking lights into a static world-0 far
+  # field so varying/dark-at-bake lights stay in their culled per-cell lists without invalidating
+  # reach or vanishing when lit in other worlds.
+  drop = np.zeros(len(pairs.cells), dtype=bool) if flood_dark else _far_drop(pairs, ncell)
   keep = ~drop
   start = np.concatenate([[0], np.cumsum(np.bincount(pairs.cells[keep], minlength=ncell))]).astype(np.int32)
   far = np.stack(_far_fields(pairs, drop, ncell), axis=1).reshape(-1, 3) if drop.any() else np.zeros((0, 3), np.float32)
@@ -581,6 +584,8 @@ def same_reach(
     and current.pos == built.pos
     and current.dir == built.dir
     and current.range == built.range
+    and current.inv_range_sq == built.inv_range_sq
+    and current.attenuation == built.attenuation
     and current.radius == built.radius
     and current.cos_outer == built.cos_outer
     and current.cone_start == built.cone_start
@@ -609,13 +614,15 @@ def check_reach(
   # In:
   current: wp.array2d[lights.Light],
   dynamic_mask: wp.array[wp.int32],
+  has_far: bool,
   # Out:
   valid: wp.array[wp.int32],
 ):
   """One thread per (light row, light): a static light whose reach changed, or an unflooded one
   (dark at the bake, listed nowhere) that emits, invalidates its row (undeclared motion uses every
-  light, including on graph replay), a far-field light whose emission changed its row's far fields
-  (`Grid.valid`'s second half); `valid` starts at 1."""
+  light, including on graph replay), a far-field light whose emission changed invalidates its row's
+  far fields (`Grid.valid`'s second half) and, when far-field lights were dropped (`has_far`),
+  invalidates reach too so mutated far-field lights never vanish; `valid` starts at 1."""
   row, light = wp.tid()
   kind = dynamic_mask[light]
   if kind != wp.static(MOVABLE) and not same_reach(current[row, light], snapshot[0, light]):
@@ -624,6 +631,8 @@ def check_reach(
     valid[row] = wp.int32(0)
   if kind == wp.static(FAR_MEMBER) and not same_power(current[row, light], snapshot[0, light]):
     valid[current.shape[0] + row] = wp.int32(0)
+    if has_far:
+      valid[row] = wp.int32(0)
 
 
 def checked(grid: Grid, current: wp.array[Light, [int, int]], nlight: int) -> Grid:
@@ -638,7 +647,7 @@ def checked(grid: Grid, current: wp.array[Light, [int, int]], nlight: int) -> Gr
     wp.launch(
       check_reach,
       dim=(rows, nlight),
-      inputs=[grid.snapshot, current, grid.dynamic_mask],
+      inputs=[grid.snapshot, current, grid.dynamic_mask, grid.far.shape[0] > 0],
       outputs=[grid.valid],
       device=current.device,
     )

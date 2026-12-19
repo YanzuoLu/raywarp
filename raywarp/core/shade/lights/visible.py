@@ -158,7 +158,7 @@ def _emitted_radiance(
 # a large office) rendered 26 %, 9 % and 2 % slower than inlined, the raygen otherwise within 0.2 %
 # of its instructions (fast, RTX PRO 6000, 512^2 x 512 worlds); a scene without one pays
 # the branch on `nvisible` (`kernels/pixel._make_see_light`).
-@wp.func
+@wp.func(inline=True)
 def closest(
   # Model:
   table: wp.array2d[Light],

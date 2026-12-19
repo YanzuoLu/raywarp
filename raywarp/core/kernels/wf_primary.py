@@ -15,6 +15,7 @@ import functools
 
 import warp as wp
 
+from raywarp._base.types import LayerFlag
 from raywarp.core.kernels import first_hit, layer, surface
 from raywarp.core.kernels.abi import counters, toggles
 from raywarp.core.kernels.abi.output_layout import (
@@ -94,6 +95,7 @@ from raywarp.core.kernels.wf_common import (
 )
 from raywarp.core.post.grading.transform import make_display
 from raywarp.core.shade.environment.background import make_background
+from raywarp.core.shade.lights import area as area_lights
 from raywarp.core.shade.lights import ies as ies_lib
 from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.lights import visible as visible_lights
@@ -156,13 +158,30 @@ def _emit_shadow_aov(
 ):
   """Computes or queues visibility for the `OUT_SHADOW` AOV matching `first_hit.make_shadow`."""
   light = punctual.fetch(lit, worldid, li)
-  spotted = (lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
-  l, _dist, scale = punctual.eval_light(light, spotted, point, lit.falloff_floor)
-  if (lit.bits & wp.static(toggles.CLASS_IES)) != 0:
-    scale = scale * ies_lib.factor(lit.ies, light, l)
-  if wp.dot(normal, l) <= 0.0 or wp.length_sq(scale) == 0.0:
+  if not light.active:
     sq.shadow_aov[pix_idx] = 0.0
     return
+  is_area = (lit.bits & wp.static(toggles.CLASS_AREA)) != 0 and light.shape != wp.static(area_lights.SHAPE_NONE)
+  if is_area:
+    al = area_lights.area_of(light)
+    win = area_lights._emitter_range_window(al, point)
+    if win <= 0.0 or wp.length_sq(al.radiance) == 0.0 or not area_lights.above_horizon(al, point, normal):
+      sq.shadow_aov[pix_idx] = 0.0
+      return
+    if (lit.bits & wp.static(toggles.CLASS_IES)) != 0 and light.ies != 0:
+      to_c = al.center - point
+      d_c = wp.length(to_c)
+      if d_c > 1.0e-6 and ies_lib.factor(lit.ies, light, to_c / d_c) <= 0.0:
+        sq.shadow_aov[pix_idx] = 0.0
+        return
+  else:
+    spotted = (lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
+    l, _dist, scale = punctual.eval_light(light, spotted, point, lit.falloff_floor)
+    if (lit.bits & wp.static(toggles.CLASS_IES)) != 0:
+      scale = scale * ies_lib.factor(lit.ies, light, l)
+    if wp.dot(normal, l) <= 0.0 or wp.length_sq(scale) == 0.0:
+      sq.shadow_aov[pix_idx] = 0.0
+      return
   shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
   if not (light.cast_shadow and shadowed):
     sq.shadow_aov[pix_idx] = 1.0
@@ -217,9 +236,11 @@ def _hit_sss_mask(
   if mat < mat_sss_weight.shape[0]:
     w = mat_sss_weight[mat]
   if surface_ext.shape[0] > 0 and mat < surface_ext.shape[1]:
-    ext_w = surface_ext[table_row(worldid, surface_ext.shape[0]), mat].subsurface_weight
-    if ext_w > 0.0:
-      w = ext_w
+    ext = surface_ext[table_row(worldid, surface_ext.shape[0]), mat]
+    if (ext.flags & wp.static(int(LayerFlag.THIN_WALLED))) != 0:
+      return wp.uint8(0)
+    if ext.subsurface_weight > 0.0:
+      w = ext.subsurface_weight
   return _encode_sss_weight(w)
 
 
@@ -976,6 +997,55 @@ def _build_shade_primary(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, 
           if chunk.need_svgf != 0:
             chunk.svgf_diff_irrad[worldid, adr] = wp.vec3(0.0)
             chunk.svgf_diff_albedo[worldid, adr] = wp.vec3h(0.0)
+    elif wp.length_sq(layer_scale) <= 0.0:
+      # Zero-contribution primary hit (e.g. alpha=0 invisible layer or skipped exit): bypass full
+      # BSDF, GI, shadow, and reflection work while keeping primary AOVs and continuation layers.
+      if chunk.fused_display != 0:
+        adr = camera.buffer_index(pix)
+        store_hdr(out, worldid, adr, wp.vec3(0.0))
+        if p.skip_display != 1:
+          shown = display_fn(env, worldid, wp.vec3(0.0))
+          write_display(out, worldid, adr, pix.lens.adr, pix.width * pix.height, shown, display_coverage(out, 1.0, 1.0))
+        elif out_on(out.bits, wp.static(OUT_ALPHA)):
+          alpha = display_coverage(out, 1.0, 1.0)
+          u32s(out, out.table.rgb)[worldid, adr] = wp.uint32(int(wp.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24)
+      else:
+        sq.accum_hdr[i] = wp.vec3(0.0)
+        want_direct = obs_here and (out_on(out.bits, wp.static(OUT_DIRECT)) or chunk.need_svgf != 0)
+        want_indirect = obs_here and (out_on(out.bits, wp.static(OUT_INDIRECT)) or chunk.need_svgf != 0)
+        if want_direct or want_indirect:
+          sq.primary_scale[pix_idx] = 1.0
+        if want_direct:
+          sq.accum_direct[i] = wp.vec3(0.0)
+        if want_indirect:
+          sq.accum_indirect[i] = wp.vec3(0.0)
+      if chunk.direct_shadow != 0:
+        _clear_direct_shadow_slot(sq, i)
+      if obs_here:
+        adr = camera.buffer_index(pix)
+        if invisible_blend:
+          miss_h = no_hit(0.0)
+          primary.write_geometry(out, worldid, pix, miss_h, depth_axis)
+          write_hit(geo, out, worldid, adr, miss_h, origin, direction)
+          _clear_primary_surface_aovs(out, worldid, adr, wp.vec3(0.0))
+          if sss_mask.shape[0] > 0:
+            sss_mask[worldid, adr] = wp.uint8(0)
+          if chunk.need_svgf != 0:
+            chunk.svgf_diff_irrad[worldid, adr] = wp.vec3(0.0)
+            chunk.svgf_diff_albedo[worldid, adr] = wp.vec3h(0.0)
+          if out_on(out.bits, wp.static(OUT_SHADOW)):
+            sq.shadow_aov[pix_idx] = 1.0
+        else:
+          primary.write_geometry(out, worldid, pix, hit, depth_axis)
+          write_hit(geo, out, worldid, adr, hit, origin, direction)
+          _write_primary_surface_aovs(out, worldid, adr, cover.base_color, normal, surf, wp.vec3(0.0))
+          if sss_mask.shape[0] > 0:
+            sss_mask[worldid, adr] = _hit_sss_mask(geo, mats.surface_ext, mat_sss_weight, worldid, hit)
+          if chunk.need_svgf != 0:
+            chunk.svgf_diff_irrad[worldid, adr] = wp.vec3(0.0)
+            chunk.svgf_diff_albedo[worldid, adr] = wp.vec3h(0.0)
+          if out_on(out.bits, wp.static(OUT_SHADOW)):
+            sq.shadow_aov[pix_idx] = 1.0
     else:
       view = -direction
       nov = wp.max(wp.dot(normal, view), 1.0e-4)

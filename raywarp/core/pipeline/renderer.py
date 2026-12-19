@@ -2018,16 +2018,57 @@ class Renderer[S](RendererControls[S]):
     return local_probes_lib.auto_place_probes(lo, hi, max_probes=1)
 
   def _ensure_local_probes(self, ctx: FrameContext[S], frame: Frame) -> FrameContext[S]:
-    """Captures and GGX-prefilters local box-projected reflection probes when enabled."""
+    """Captures and GGX-prefilters local box-projected reflection probes when enabled, invalidating
+    cleanly when lights, environment, exposure, or GI change (0 syncs under CUDA graph capture)."""
     setting = self.settings.reflections.local_probes
     enabled = setting is True or (setting == "auto" and bool(self._local_probe_specs))
     if not enabled:
       if self._local_probes is not None:
         self._local_probes = None
+        self._local_probes_key: tuple[object, ...] | None = None
+        self._local_probes_world0: tuple[bytes, int, float, float, bytes] | None = None
         self._changed()
         return self.context()
       return ctx
-    if self._local_probes is not None:
+    capturing = device_caps(self.device).capturing()
+    if self._local_probes is not None and capturing:
+      return ctx
+    struct_key: tuple[object, ...] = (
+      tuple(self._local_probe_specs) if self._local_probe_specs is not None else (),
+      self._baked.generation,
+      self._baked.log.bakes,
+      self._baked.log.updates,
+      self.settings.environment,
+      self.settings.exposure.render_ev100(),
+      self.settings.gi.enabled,
+      id(frame.env_id),
+      id(frame.env_intensity),
+      id(frame.env_yaw),
+      id(frame.ambient),
+      id(frame.material_base_color),
+      id(frame.material_emission),
+      id(frame.instance_color),
+    )
+    prev_key = getattr(self, "_local_probes_key", None)
+    prev_pack_ver = getattr(self, "_local_probes_pack_ver", -1)
+    prev_w0 = getattr(self, "_local_probes_world0", None)
+    cur_pack_ver = ctx.tables.light_pack.pack_version
+    is_cpu = device_caps(self.device).kind == "cpu"
+    env_live = bool(
+      {"env.id", "env.intensity", "env.yaw", "ambient"} & (set(self.per_world_fields) | set(ctx.scene.binding.slots(None)))
+    )
+    need_snapshot = self._local_probes is None or prev_key != struct_key or cur_pack_ver != prev_pack_ver or env_live or is_cpu
+    cur_w0: tuple[bytes, int, float, float, bytes] | None = None
+    if need_snapshot:
+      cur_w0 = (
+        np.asarray(host_copy(ctx.tables.light_pack.lights[:1])).tobytes(),
+        int(host_copy(frame.env_id[:1])[0]) if frame.env_id.size else 0,
+        float(host_copy(frame.env_intensity[:1])[0]) if frame.env_intensity.size else 0.0,
+        float(host_copy(frame.env_yaw[:1])[0]) if frame.env_yaw.size else 0.0,
+        np.asarray(host_copy(frame.ambient[:1])).tobytes() if frame.ambient.size else b"",
+      )
+    if self._local_probes is not None and prev_key == struct_key and (not need_snapshot or cur_w0 == prev_w0):
+      self._local_probes_pack_ver = cur_pack_ver
       return ctx
     auto_placed = not self._local_probe_specs
     specs = list(self._local_probe_specs) if self._local_probe_specs else self._auto_local_probe_specs(ctx, frame)
@@ -2063,6 +2104,9 @@ class Renderer[S](RendererControls[S]):
       final_specs.append(best_sp)
       images.append(best_rgba[:, :, :3].copy())
     self._local_probes = local_probes_lib.LocalProbeSet(final_specs, images, device=self.device)
+    self._local_probes_key = struct_key
+    self._local_probes_pack_ver = cur_pack_ver
+    self._local_probes_world0 = cur_w0
     self._changed()
     return self.context()
 

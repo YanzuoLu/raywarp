@@ -423,6 +423,7 @@ class ProbeVolume:
     device: wp.Device,
     groups: Groups | None = None,
     portals: portals_lib.PortalTable | None = None,
+    basis_groups: int = 0,
   ) -> None:
     """Sizes the grid over [lo, hi] and allocates every buffer of the volume."""
     lo = np.asarray(lo, dtype=np.float64)
@@ -438,6 +439,9 @@ class ProbeVolume:
     self.device = device
     self.groups = groups if groups is not None else Groups(1, digests=None, device=device)
     self.ngroup = self.groups.ngroup
+    # Budget ambient-cube subdivision for `FACES * nbasis` when `gi.basis=True` so `BasisVolume`
+    # shares `vol.cube.walls` 1:1 without exceeding `MAX_TEXELS` or `MAX_SIDE`.
+    self._basis_groups = basis_groups if basis_groups > 0 else (9 if settings.basis else 0)
     # Groups traced per launch: their ray results fit RAY_BUDGET rays.
     self.chunk = max(1, min(self.ngroup, RAY_BUDGET // max(self.nprobe * self.rays, 1)))
     self.struct = self._volume(lo, step, normal_bias=settings.normal_bias, scale=scale)
@@ -503,6 +507,7 @@ class ProbeVolume:
       budget=MAX_TEXELS,
       cell=self.cell,
       passes=(CONTACT_PASSES, CONTACT_PASSES),
+      slab_budget=FACES * self._basis_groups if self._basis_groups > 0 else None,
     )
     vol.cube = self.cube.struct
     vol.relight = no_relight(dev)

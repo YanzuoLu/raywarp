@@ -133,9 +133,76 @@ def _check_lights_dirty(
     or wp.length_sq(c.axis_y - p.axis_y) > 1.0e-10
     or wp.abs(c.cos_outer - p.cos_outer) > 1.0e-5
     or wp.abs(c.cos_inner - p.cos_inner) > 1.0e-5
+    or wp.abs(c.inv_range_sq - p.inv_range_sq) > 1.0e-7
+    or (c.range != p.range and (c.inv_range_sq > 0.0 or p.inv_range_sq > 0.0))
+    or wp.length_sq(c.attenuation - p.attenuation) > 1.0e-10
+    or c.tex_id != p.tex_id
+    or c.ies != p.ies
   )
   if changed:
     wp.atomic_or(light_dirty, w, wp.uint32(1) << wp.uint32(j))
+
+
+@wp.kernel(**wf_kernel_options(max_registers=48))
+def _check_instance_casters_dirty(
+  cur_vis: wp.array2d[int],
+  prev_vis: wp.array2d[int],
+  cur_size: wp.array2d[wp.vec3],
+  prev_size: wp.array2d[wp.vec3],
+  cur_mesh: wp.array2d[int],
+  prev_mesh: wp.array2d[int],
+  cur_color: wp.array2d[wp.vec4],
+  prev_color: wp.array2d[wp.vec4],
+  light_dirty: wp.array1d[wp.uint32],
+  moving_count: wp.array1d[wp.int32],
+):
+  """Invalidates compacted shadows for world `w` whenever any instance's visibility, size, mesh,
+  or alpha opacity changed since the previous frame (0 D2H syncs, graph-safe)."""
+  w, gi = wp.tid()
+  changed = bool(False)
+  if cur_vis.shape[0] > 0 and gi < cur_vis.shape[1] and gi < prev_vis.shape[1]:
+    if cur_vis[w % cur_vis.shape[0], gi] != prev_vis[w % prev_vis.shape[0], gi]:
+      changed = True
+  if not changed and cur_size.shape[0] > 0 and gi < cur_size.shape[1] and gi < prev_size.shape[1]:
+    if wp.length_sq(cur_size[w % cur_size.shape[0], gi] - prev_size[w % prev_size.shape[0], gi]) > 1.0e-10:
+      changed = True
+  if not changed and cur_mesh.shape[0] > 0 and gi < cur_mesh.shape[1] and gi < prev_mesh.shape[1]:
+    if cur_mesh[w % cur_mesh.shape[0], gi] != prev_mesh[w % prev_mesh.shape[0], gi]:
+      changed = True
+  if not changed and cur_color.shape[0] > 0 and gi < cur_color.shape[1] and gi < prev_color.shape[1]:
+    if wp.abs(cur_color[w % cur_color.shape[0], gi][3] - prev_color[w % prev_color.shape[0], gi][3]) > 1.0e-5:
+      changed = True
+  if changed:
+    light_dirty[w] = wp.uint32(0xFFFFFFFF)
+    moving_count[w] = -1
+
+
+@wp.kernel(**wf_kernel_options(max_registers=48))
+def _check_material_opacity_dirty(
+  cur_mat: wp.array2d[wp.vec4],
+  prev_mat: wp.array2d[wp.vec4],
+  light_dirty: wp.array1d[wp.uint32],
+  moving_count: wp.array1d[wp.int32],
+):
+  """Invalidates compacted shadows for world `w` whenever any material's base alpha changed."""
+  w, mi = wp.tid()
+  if wp.abs(cur_mat[w % cur_mat.shape[0], mi][3] - prev_mat[w % prev_mat.shape[0], mi][3]) > 1.0e-5:
+    light_dirty[w] = wp.uint32(0xFFFFFFFF)
+    moving_count[w] = -1
+
+
+@wp.kernel(**wf_kernel_options(max_registers=48))
+def _check_flex_dirty(
+  cur_vert: wp.array2d[wp.vec3],
+  prev_vert: wp.array2d[wp.vec3],
+  light_dirty: wp.array1d[wp.uint32],
+  moving_count: wp.array1d[wp.int32],
+):
+  """Invalidates compacted shadows for world `w` whenever deformable flex vertices moved."""
+  w, vi = wp.tid()
+  if wp.length_sq(cur_vert[w % cur_vert.shape[0], vi] - prev_vert[w % prev_vert.shape[0], vi]) > 1.0e-10:
+    light_dirty[w] = wp.uint32(0xFFFFFFFF)
+    moving_count[w] = -1
 
 
 @wp.kernel(**wf_kernel_options(max_registers=48))
@@ -450,12 +517,12 @@ def _dynamic_caster_spheres(scene: GpuScene, layout: Layout, frame: Frame) -> tu
     return np.zeros(0, np.int32), np.zeros((0, 3), np.float32), np.zeros(0, np.float32)
 
   cols = np.asarray(layout.pose_slot, np.int32)[ids]
-  sizes = host_copy(frame.instance_size)
-  if sizes.ndim == 3:
-    sizes = sizes[0]
-  meshes = host_copy(frame.instance_mesh)
-  if meshes.ndim == 2:
-    meshes = meshes[0]
+  sizes_all = np.asarray(host_copy(frame.instance_size), np.float32)
+  if sizes_all.ndim == 2:
+    sizes_all = sizes_all[None, :, :]
+  meshes_all = np.asarray(host_copy(frame.instance_mesh), np.int32)
+  if meshes_all.ndim == 1:
+    meshes_all = meshes_all[None, :]
   mc_arr, mh_arr = scene.meshes.local_boxes()
   mc = host_copy(mc_arr) if mc_arr.shape[0] > 0 else np.zeros((0, 3), np.float32)
   mh = host_copy(mh_arr) if mh_arr.shape[0] > 0 else np.zeros((0, 3), np.float32)
@@ -464,22 +531,30 @@ def _dynamic_caster_spheres(scene: GpuScene, layout: Layout, frame: Frame) -> tu
   local_r = np.zeros(len(ids), np.float32)
   for k, gi in enumerate(ids):
     gt = int(types[gi])
-    sz = sizes[gi]
+    sz_rows = sizes_all[:, gi, :]
     if gt in (int(ShapeType.MESH), int(ShapeType.SDF)):
-      m = int(meshes[gi])
-      if 0 <= m < len(mh):
-        local_c[k] = mc[m]
-        local_r[k] = float(np.linalg.norm(mh[m]))
+      ms = np.unique(meshes_all[:, gi])
+      valid_ms = [int(m) for m in ms if 0 <= int(m) < len(mh)]
+      if len(valid_ms) == 1:
+        m0 = valid_ms[0]
+        local_c[k] = mc[m0]
+        local_r[k] = float(np.sqrt(np.sum(mh[m0] * mh[m0])))
+      elif len(valid_ms) > 1:
+        lo_m = np.min(mc[valid_ms] - mh[valid_ms], axis=0)
+        hi_m = np.max(mc[valid_ms] + mh[valid_ms], axis=0)
+        local_c[k] = 0.5 * (lo_m + hi_m)
+        diff_m = hi_m - lo_m
+        local_r[k] = 0.5 * float(np.sqrt(np.sum(diff_m * diff_m)))
     elif gt == int(ShapeType.SPHERE):
-      local_r[k] = float(sz[0])
+      local_r[k] = float(np.max(sz_rows[:, 0]))
     elif gt == int(ShapeType.CAPSULE):
-      local_r[k] = float(np.hypot(sz[0], sz[1] + sz[0]))
+      local_r[k] = float(np.max(np.hypot(sz_rows[:, 0], sz_rows[:, 1] + sz_rows[:, 0])))
     elif gt == int(ShapeType.CYLINDER):
-      local_r[k] = float(np.hypot(sz[0], sz[1]))
+      local_r[k] = float(np.max(np.hypot(sz_rows[:, 0], sz_rows[:, 1])))
     elif gt in (int(ShapeType.BOX), int(ShapeType.ELLIPSOID)):
-      local_r[k] = float(np.linalg.norm(sz))
+      local_r[k] = float(np.max(np.linalg.norm(sz_rows, axis=1)))
     else:
-      local_r[k] = float(max(np.linalg.norm(sz), 0.1))
+      local_r[k] = float(max(float(np.max(np.linalg.norm(sz_rows, axis=1))), 0.1))
   # Keep only columns with valid per-world pose slots (`col >= 0`).
   keep = cols >= 0
   return cols[keep], local_c[keep], local_r[keep]
@@ -535,6 +610,17 @@ class ShadowCompactionState:
       self._dyn_cols = wp.zeros(1, dtype=wp.int32, device=device)
       self._dyn_local_c = wp.zeros(1, dtype=wp.vec3, device=device)
       self._dyn_local_r = wp.zeros(1, dtype=wp.float32, device=device)
+
+    # Device snapshots for zero-sync invalidation of visibility, size, mesh, opacity, and flex.
+    self._prev_visible = wp.clone(frame.instance_visible)
+    self._prev_size = wp.clone(frame.instance_size)
+    self._prev_mesh = wp.clone(frame.instance_mesh)
+    self._prev_inst_color = wp.clone(frame.instance_color)
+    self._prev_mat_color = wp.clone(frame.material_base_color)
+    self._prev_flex_vert = (
+      wp.clone(frame.flex_vert) if frame.flex_vert.size > 0 else wp.zeros((1, 0), dtype=wp.vec3, device=device)
+    )
+    self._last_frame: Frame | None = None
 
   def matches(self, *, nworld: int, nray: int, sizes: list[tuple[int, int]], nlight: int) -> bool:
     """Whether allocated buffer dimensions match `(nworld, nray, sizes, nlight)`."""
@@ -627,6 +713,60 @@ class ShadowCompactionState:
         device=dev,
       )
 
+    # Zero-sync invalidation on visibility, size, mesh, opacity, or deformable flex vertex changes.
+    self._last_frame = frame
+    shape_mismatch = (
+      frame.instance_visible.shape != self._prev_visible.shape
+      or frame.instance_size.shape != self._prev_size.shape
+      or frame.instance_mesh.shape != self._prev_mesh.shape
+      or frame.instance_color.shape != self._prev_inst_color.shape
+      or frame.material_base_color.shape != self._prev_mat_color.shape
+      or (frame.flex_vert.size > 0 and frame.flex_vert.shape != self._prev_flex_vert.shape)
+    )
+    if shape_mismatch:
+      self.light_dirty.fill_(0xFFFFFFFF)
+      self.moving_count.fill_(-1)
+    else:
+      ninst_chk = max(
+        frame.instance_visible.shape[1],
+        frame.instance_size.shape[1],
+        frame.instance_mesh.shape[1],
+        frame.instance_color.shape[1],
+      )
+      if ninst_chk > 0:
+        wp.launch(
+          _check_instance_casters_dirty,
+          dim=(self.nworld, ninst_chk),
+          inputs=[
+            frame.instance_visible,
+            self._prev_visible,
+            frame.instance_size,
+            self._prev_size,
+            frame.instance_mesh,
+            self._prev_mesh,
+            frame.instance_color,
+            self._prev_inst_color,
+          ],
+          outputs=[self.light_dirty, self.moving_count],
+          device=dev,
+        )
+      if frame.material_base_color.shape[0] > 0 and frame.material_base_color.shape[1] > 0:
+        wp.launch(
+          _check_material_opacity_dirty,
+          dim=(self.nworld, frame.material_base_color.shape[1]),
+          inputs=[frame.material_base_color, self._prev_mat_color],
+          outputs=[self.light_dirty, self.moving_count],
+          device=dev,
+        )
+      if frame.flex_vert.size > 0:
+        wp.launch(
+          _check_flex_dirty,
+          dim=(self.nworld, frame.flex_vert.shape[1]),
+          inputs=[frame.flex_vert, self._prev_flex_vert],
+          outputs=[self.light_dirty, self.moving_count],
+          device=dev,
+        )
+
   def classify(
     self,
     *,
@@ -700,3 +840,30 @@ class ShadowCompactionState:
         outputs=[self.prev_lights],
         device=dev,
       )
+    f_snap = self._last_frame
+    if f_snap is not None:
+      if self._prev_visible.shape == f_snap.instance_visible.shape:
+        wp.copy(self._prev_visible, f_snap.instance_visible)
+      else:
+        self._prev_visible = wp.clone(f_snap.instance_visible)
+      if self._prev_size.shape == f_snap.instance_size.shape:
+        wp.copy(self._prev_size, f_snap.instance_size)
+      else:
+        self._prev_size = wp.clone(f_snap.instance_size)
+      if self._prev_mesh.shape == f_snap.instance_mesh.shape:
+        wp.copy(self._prev_mesh, f_snap.instance_mesh)
+      else:
+        self._prev_mesh = wp.clone(f_snap.instance_mesh)
+      if self._prev_inst_color.shape == f_snap.instance_color.shape:
+        wp.copy(self._prev_inst_color, f_snap.instance_color)
+      else:
+        self._prev_inst_color = wp.clone(f_snap.instance_color)
+      if self._prev_mat_color.shape == f_snap.material_base_color.shape:
+        wp.copy(self._prev_mat_color, f_snap.material_base_color)
+      else:
+        self._prev_mat_color = wp.clone(f_snap.material_base_color)
+      if f_snap.flex_vert.size > 0:
+        if self._prev_flex_vert.shape == f_snap.flex_vert.shape:
+          wp.copy(self._prev_flex_vert, f_snap.flex_vert)
+        else:
+          self._prev_flex_vert = wp.clone(f_snap.flex_vert)

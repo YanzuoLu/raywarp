@@ -57,6 +57,7 @@ from raywarp.core.kernels.wf_common import (
   _push_layer_ray,
   _push_reflect_ray,
   _push_shadow_ray,
+  _thin_shadow_origin_normal,
   _wf_blend_smooth,
   _wf_medium_priority,
   _wf_smooth_exit_normal,
@@ -247,6 +248,7 @@ def make_shade_reflection_fast(*, counted: bool = False) -> wp.Kernel:  # noqa: 
         pixel_seed = ss[0]
         stream = ss[1]
 
+        vndf_exp = exposure if p.rt.glossy == wp.static(reflections.GLOSSY_VNDF) else 0.0
         direct_imm = shade_hit_direct_fast(
           geo,
           lit,
@@ -266,6 +268,7 @@ def make_shade_reflection_fast(*, counted: bool = False) -> wp.Kernel:  # noqa: 
           weight,
           dst,
           aov_flags,
+          vndf_exp,
         )
         emissive_val = surf.emissive
         if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
@@ -381,6 +384,7 @@ def make_shade_reflection(*, counted: bool = False) -> wp.Kernel:  # noqa: C901,
           )
           shadow_scale = shadow_scale * fog_t
 
+        vndf_exp = exposure if p.rt.glossy == wp.static(reflections.GLOSSY_VNDF) else 0.0
         direct_imm = shade_hit_direct_and_queue(
           geo,
           lit,
@@ -401,6 +405,7 @@ def make_shade_reflection(*, counted: bool = False) -> wp.Kernel:  # noqa: C901,
           shadow_scale,
           dst,
           aov_flags,
+          vndf_exp,
         )
         emissive = panel_emissive(geo, mats, lit, worldid, hit.instance_id, origin, src_normal, surf.emissive)
         if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
@@ -1041,16 +1046,17 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
           else:
             fade = angle_fade * wp.where(least > 0.0, wp.clamp(share / wp.max(least, 1.0e-30) - 1.0, 0.0, 1.0), 1.0)
             al = area_lights.area_of(light)
+            sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, origin)
             rect = area_lights.SphericalRect()
             if al.shape == wp.static(area_lights.SHAPE_RECT):
-              rect = area_lights.rect_of(al, origin)
+              rect = area_lights.rect_of(al, sh_org)
             pat = area_lib.light_pattern(worldid, li)
             wsum = float(0.0)
             for s_i in range(launch.rays):
-              to_t = area_lib.light_point(al, rect, origin, area_lights.pattern_point(pat, first + s_i)) - origin
+              to_t = area_lib.light_point(al, rect, sh_org, area_lights.pattern_point(pat, first + s_i)) - sh_org
               d = wp.length(to_t)
               if d > 0.0:
-                cos = wp.dot(to_t / d, normal)
+                cos = wp.dot(to_t / d, sh_n)
                 if cos > 0.0:
                   wsum += cos
             iq.c_fade[cur] = c * fade
@@ -1061,15 +1067,15 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
             if wsum > 0.0:
               if shadowed:
                 for s_i in range(launch.rays):
-                  to_t = area_lib.light_point(al, rect, origin, area_lights.pattern_point(pat, first + s_i)) - origin
+                  to_t = area_lib.light_point(al, rect, sh_org, area_lights.pattern_point(pat, first + s_i)) - sh_org
                   d = wp.length(to_t)
                   if d > 0.0:
                     ray_d = to_t / d
-                    cos = wp.dot(ray_d, normal)
+                    cos = wp.dot(ray_d, sh_n)
                     if cos > 0.0:
                       _push_shadow_ray(
                         sq,
-                        origin,
+                        sh_org,
                         ray_d,
                         d * wp.static(area_lights.SHADOW_END),
                         wp.vec3(cos * inv_w),
@@ -1078,6 +1084,24 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
                         2 * cur,
                       )
               else:
+                sq.accum_hdr[2 * cur] = wp.vec3(1.0)
+            else:
+              to_fb = area_lights.horizon_fallback_point(al, sh_n) - sh_org
+              d_fb = wp.length(to_fb)
+              if shadowed and d_fb > 0.0 and wp.dot(to_fb, sh_n) > 0.0:
+                iq.v_weight[cur] = 1.0
+                _push_shadow_ray(
+                  sq,
+                  sh_org,
+                  to_fb / d_fb,
+                  d_fb * wp.static(area_lights.SHADOW_END),
+                  wp.vec3(1.0),
+                  worldid,
+                  sh_flags,
+                  2 * cur,
+                )
+              elif not shadowed:
+                iq.v_weight[cur] = 1.0
                 sq.accum_hdr[2 * cur] = wp.vec3(1.0)
             if shadowed:
               _emit_light_shadows(
@@ -1088,8 +1112,8 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
                 light,
                 li,
                 point,
-                normal,
-                origin,
+                sh_n,
+                sh_org,
                 key,
                 wp.static(area_lib._STREAM),
                 wp.vec3(1.0),
@@ -1424,7 +1448,8 @@ def make_linked_shadow_step() -> wp.Kernel:  # noqa: C901, PLR0915 (64-bit shado
                   vis_next = st.vis[i]
                 else:
                   st.last_inst[i] = wp.vec2i(gi, seen[0])
-                  vis_next = wp.cw_mul(st.vis[i], tr if (flags & wp.static(SH_FLAG_TINTED)) != 0 else wp.vec3(tr[0]))
+                  tr_eff = tr if (flags & wp.static(SH_FLAG_TINTED)) != 0 else wp.vec3(color.luminance(tr))
+                  vis_next = wp.cw_mul(st.vis[i], tr_eff)
                 if wp.length_sq(vis_next) > 1.0e-6:
                   d = st.direction[i]
                   hit_p = st.origin[i] + d * t_hit

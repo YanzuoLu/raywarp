@@ -569,9 +569,10 @@ def filter_irradiance_cascade(
   sky_out = own_far[3]
   if beta0 > 1.0e-5:
     lum = own_far[0] + own_far[1] + own_far[2]
-    total = wp.vec3(own_far[0], own_far[1], own_far[2]) * 8.0
-    sky_acc = own_far[3] * 8.0
-    wsum = float(8.0)
+    w0 = 8.0 * beta0
+    total = wp.vec3(own_far[0], own_far[1], own_far[2]) * w0
+    sky_acc = own_far[3] * w0
+    wsum = w0
     for k in range(27):
       d = wp.vec3i(k % 3 - 1, (k // 3) % 3 - 1, k // 9 - 1)
       w = float((2 - wp.abs(d[0])) * (2 - wp.abs(d[1])) * (2 - wp.abs(d[2])))

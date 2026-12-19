@@ -318,7 +318,7 @@ def _apply_rtao_hdr(
   if ao_d >= 1.0:
     return
   pos = _read_vec3(out, wp.static(OUT_POSITION), out.table.position, out.table.position16, w, adr)
-  to_cam = camera_pos[w, cam] - pos
+  to_cam = camera_pos[w % camera_pos.shape[0], cam] - pos
   cam_d = wp.length(to_cam)
   view = wp.where(cam_d > 1.0e-6, to_cam / wp.max(cam_d, 1.0e-6), n)
   nov = wp.max(wp.dot(n, view), 1.0e-4)
@@ -327,13 +327,17 @@ def _apply_rtao_hdr(
   _pr, alpha = brdf.roughness_to_alpha(roughness)
   ao_s = ambient.specular_occlusion(nov, ao_d, alpha)
   # Smooth mirrors rely on traced reflection rays that already resolve crevice occlusion; fade
-  # specular AO out toward 1.0 below roughness 0.25 so mirror reflections are not double-darkened.
+  # specular AO out toward 1.0 below roughness 0.25 and protect sharp mirror reflections (including
+  # dielectric / `mirror > 0` surfaces with `metallic == 0`) from diffuse RTAO double-darkening.
   mirror_t = wp.clamp(roughness * 4.0, 0.0, 1.0)
   mirror_t = mirror_t * mirror_t * (3.0 - 2.0 * mirror_t)
   ao_s = 1.0 + (ao_s - 1.0) * mirror_t
   om = 1.0 - nov
   f_diel = 0.04 + 0.96 * (om * om * om * om * om)
   spec_share = wp.clamp(metallic + (1.0 - metallic) * f_diel, 0.0, 1.0)
+  sharp_t = wp.clamp(roughness * 20.0, 0.0, 1.0)
+  sharp_mirror = 1.0 - sharp_t * sharp_t * (3.0 - 2.0 * sharp_t)
+  spec_share = wp.max(spec_share, sharp_mirror)
   eff_ao = ao_d * (1.0 - spec_share) + ao_s * spec_share
   ind = _read_vec3(out, wp.static(OUT_INDIRECT), out.table.indirect, out.table.indirect16, w, adr)
   hdr = _read_hdr(out, w, adr)

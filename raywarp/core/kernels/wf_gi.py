@@ -857,6 +857,7 @@ def _make_probe_hit_stepper():  # noqa: C901, PLR0915 (shared probe + relight + 
     cb: ClosestBatch,
     local: int,
     world: int,
+    geo_world: int,
     d: wp.vec3,
     spread: float,
     update_seed: int,
@@ -874,7 +875,7 @@ def _make_probe_hit_stepper():  # noqa: C901, PLR0915 (shared probe + relight + 
     throughput = st.throughput[local]
     tint = st.tint[local]
 
-    hit = decode_vis_hit(geo, mats, cb.vis, 0, local, st.origin[local], d)
+    hit = decode_vis_hit(geo, mats, cb.vis, geo_world, local, st.origin[local], d)
     if hit.instance_id == -1:
       amb = env.ambient_radiance[table_row(world, env.ambient_radiance.shape[0])]
       if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (p.rt.flags & wp.static(toggles.ENV_LIT)) != 0:
@@ -1030,7 +1031,7 @@ def make_probe_shade_step() -> wp.Kernel:
     world = q.rep[g]
     update_seed = wp.static(gi_kernels.SEED_STRIDE) * q.updates[0]
     stream = probe * q.nray + r
-    step_probe_ray(geo, mats, lit, env, cb, local, world, st.direction[local], q.spread, update_seed, stream, 1, st, sq)
+    step_probe_ray(geo, mats, lit, env, cb, local, world, 0, st.direction[local], q.spread, update_seed, stream, 1, st, sq)
 
   return probe_shade_step
 
@@ -1211,7 +1212,7 @@ def make_relight_shade_step() -> wp.Kernel:
     s = rem - c * q.nsample
     w = q.fixed_world if q.fixed_world >= 0 else row
     stream = (c * q.nsample + s) * nray + r
-    step_probe_ray(geo, mats, lit, env, cb, local, w, q.dirs[r], q.spread, 0, stream, 0, st, sq)
+    step_probe_ray(geo, mats, lit, env, cb, local, w, 0, q.dirs[r], q.spread, 0, stream, 0, st, sq)
 
   return relight_shade_step
 
@@ -1318,7 +1319,7 @@ def make_relight_base_emit() -> wp.Kernel:
 
 
 @functools.cache
-def make_relight_base_shadows() -> wp.Kernel:
+def make_relight_base_shadows() -> wp.Kernel:  # noqa: C901 (shared relight base-shadow emission)
   """Emits shared world-0 shadow rays once per `(base_ray, light)` when light geometry is shared."""
   f = WAVEFRONT_GI_FEATURES
   eval_surface = make_eval_surface(f)
@@ -1371,6 +1372,30 @@ def make_relight_base_shadows() -> wp.Kernel:
       light = punctual.fetch(lit, 0, li)
       if not light.cast_shadow:
         continue
+      any_active = light.active
+      if not any_active and lit.lights.shape[0] > 1:
+        for rw in range(1, lit.lights.shape[0]):
+          if lit.lights[rw, li].active:
+            any_active = True
+            break
+      if not any_active:
+        continue
+      is_area = (lit.bits & wp.static(toggles.CLASS_AREA)) != 0 and light.shape != wp.static(area_lights.SHAPE_NONE)
+      can_back = lobes.thin_walled and lobes.subsurface_weight > 0.0
+      if is_area:
+        al = area_lights.area_of(light)
+        front_ok = area_lights.above_horizon(al, point, normal)
+        if not front_ok and (not can_back or not area_lights.above_horizon(al, point, -normal)):
+          continue
+      else:
+        l_dir = (
+          -light.dir
+          if light.type == wp.static(punctual.LIGHT_DIRECTIONAL)
+          else (light.pos - point)
+        )
+        nol = wp.dot(normal, l_dir)
+        if not can_back and nol <= -lobes.wrap * wp.length(l_dir):
+          continue
       sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
       _emit_light_shadows(
         geo,
@@ -1817,6 +1842,9 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
         light.color = wp.vec3(1.0, 1.0, 1.0)
         light.intensity = 1.0
         light.color_intensity = wp.vec3(1.0, 1.0, 1.0)
+        # Clear stale frame-0 auto-range so dim/dark frame-0 lights do not clip when raised later.
+        light.range = 0.0
+        light.inv_range_sq = 0.0
         if light.shape != wp.static(area_lights.SHAPE_NONE):
           light.radiance = light_pack.area_radiance(light.shape, light.radius, light.half, wp.vec3(1.0, 1.0, 1.0), 1.0)
       elif not light.active:
@@ -1960,7 +1988,7 @@ def make_local_probe_shade_step() -> wp.Kernel:
     local = wp.tid()
     if local >= count:
       return
-    step_probe_ray(geo, mats, lit, env, cb, local, world, st.direction[local], spread, 1337, local, 1, st, sq)
+    step_probe_ray(geo, mats, lit, env, cb, local, world, world, st.direction[local], spread, 1337, local, 1, st, sq)
 
   return local_probe_shade_step
 
