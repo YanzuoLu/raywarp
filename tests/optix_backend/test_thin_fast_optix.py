@@ -231,7 +231,7 @@ def test_fast_and_rich_launch_params_size_and_module_records():
   assert thin_fast_rich_programs.rich_ptx_key(86, "refl") != thin_fast_rich_programs.rich_ptx_key(86, "spp")
   assert thin_fast_rich_programs.rich_ptx_key(86, "glass") != thin_fast_rich_programs.rich_ptx_key(86, "spp")
   digest = thin_fast_programs.optix_device_source_digest()
-  assert len(digest) == 32 and all(ch in "0123456789abcdef" for ch in digest)
+  assert len(digest) == 24 and all(ch in "0123456789abcdef" for ch in digest)
 
 
 def test_fast_and_rich_bound_entries_determinism_and_invariance():
@@ -473,7 +473,7 @@ def test_inline_fast_tier_routing_matrix():
 
   # Lazy `"rich"`: light_grid (> 16 lights), textured anisotropy > 1, alpha_cutout, light_panels,
   # and bound-folded per-projection camera models (`OPENCV`, `FISHEYE`, `FTHETA`, `DOUBLE_SPHERE`).
-  ctx, bits = _ctx_for(_build_scene(nlight=24), fast.replace({"lighting.light_grid": True}))
+  ctx, bits = _ctx_for(_build_scene(nlight=24), fast.replace({"lighting.light_grid": True, "shadows.max_casters": None}))
   assert ctx.effective.culling
   assert inline_fast_tier(ctx, out_bits=bits) == "rich"
   ctx, bits = _ctx_for(_build_scene(textured=True), fast.replace({"surfaces.anisotropy": 4}))
@@ -690,7 +690,8 @@ class _FakePipelineContext(optix_fake.FakeContext):
 class _FakePtxCompile:
   """Stub `PtxCompile` returning synthetic PTX matching the requested build function."""
 
-  def __init__(self, build, _arch: int, _key: str) -> None:
+  def __init__(self, build, _arch: int, _key: str, *, code_version: str | None = None) -> None:
+    _ = code_version
     if build is thin_fast_rich_programs.build_thin_fast_refl:
       self._ptx = _fake_ptx_bytes(
         (thin_fast_rich_programs.RICH_REFL,),

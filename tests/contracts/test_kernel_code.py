@@ -162,7 +162,7 @@ def test_a_function_edit_changes_its_own_part_only() -> None:
   module's rest alone, a comment or docstring nothing."""
   name, data = next((n, d) for n, d in kernel_code._files() if n.endswith("shade/lights/punctual.py"))
   parts = code_version.code_units([(name, data)])
-  fn = next(u for u in parts if kernel_code.function(u))
+  fn = next(u for u in parts if u.split(":", 1)[1])
   body = ast.parse(data).body
   node = next(n for n in body if isinstance(n, ast.FunctionDef) and f"{name}:{n.name}" == fn)
   lines = data.decode().splitlines(keepends=True)
@@ -200,22 +200,39 @@ def test_optix_programs_generate_code_of_the_kernel_list_only() -> None:
   assert not ours - kernel, f"generated from modules outside kernel_code: {sorted(ours - kernel)}"
 
 
-def test_an_edit_changes_only_the_builds_whose_reach_includes_it(monkeypatch: pytest.MonkeyPatch) -> None:
-  """`kernel_code.digest(reach)` invalidates only when a function in `reach` or module-level code
-  changes, and stays unchanged for edits to functions outside `reach`."""
-  table = dict(kernel_code.units())
-  funcs = sorted(u for u in table if kernel_code.function(u))
-  assert len(funcs) >= 3
-  reach = {"plain": frozenset({funcs[0]}), "surface": frozenset({funcs[0], funcs[1]})}
+def test_scoped_program_digest_isolates_optix_programs_and_ignores_comments(monkeypatch: pytest.MonkeyPatch) -> None:
+  """`kernel_code.program_digest(scope)` invalidates only the OptiX programs whose scope includes
+  the edited module, and ignores comments/whitespace via AST normalization."""
+  thin_srcs = kernel_code.sources("thin")
+  fast_srcs = kernel_code.sources("fast")
+  rich_srcs = kernel_code.sources("rich")
+  assert "raywarp.core.trace.optix.device/thin_fast_rich_programs.py" in rich_srcs
+  assert "raywarp.core.trace.optix.device/thin_fast_rich_programs.py" not in fast_srcs
+  assert "raywarp.core.trace.optix.device/thin_fast_rich_programs.py" not in thin_srcs
+  assert "raywarp.core.trace.optix.device/thin_fast_programs.py" in fast_srcs
+  assert "raywarp.core.trace.optix.device/thin_fast_programs.py" not in thin_srcs
+  for scope in ("thin", "fast", "rich"):
+    assert "raywarp.core.kernels/wf_primary.py" not in kernel_code.sources(scope)
 
-  def codes(edited: str) -> dict[str, bool]:
-    before = {k: kernel_code.digest(r) for k, r in reach.items()}
-    monkeypatch.setattr(kernel_code, "units", lambda: table | {edited: "edited"})
-    after = {k: kernel_code.digest(r) for k, r in reach.items()}
-    monkeypatch.setattr(kernel_code, "units", lambda: table)
-    return {k: before[k] != after[k] for k in reach}
+  orig_files = kernel_code._files
+  before = {s: kernel_code.program_digest(s) for s in ("thin", "fast", "rich")}
 
-  assert codes(funcs[1]) == {"plain": False, "surface": True}
-  assert codes(funcs[0]) == {"plain": True, "surface": True}
-  assert codes(next(u for u in table if not kernel_code.function(u))) == {"plain": True, "surface": True}
-  assert codes(funcs[2]) == {"plain": False, "surface": False}
+  def _with_edit(target_suffix: str, append: bytes):
+    def _patched(scope="all"):
+      return [(n, d + append if n.endswith(target_suffix) else d) for n, d in orig_files(scope)]
+
+    return _patched
+
+  # Comment edit to rich_programs changes nothing in any scope.
+  kernel_code._sources_digest.cache_clear()
+  monkeypatch.setattr(kernel_code, "_files", _with_edit("thin_fast_rich_programs.py", b"\n# pure comment\n"))
+  assert {s: kernel_code.program_digest(s) for s in ("thin", "fast", "rich")} == before
+
+  # Semantic edit to rich_programs invalidates only "rich", not "thin" or "fast".
+  kernel_code._sources_digest.cache_clear()
+  monkeypatch.setattr(kernel_code, "_files", _with_edit("thin_fast_rich_programs.py", b"\n_W5_SENTINEL = 1\n"))
+  after = {s: kernel_code.program_digest(s) for s in ("thin", "fast", "rich")}
+  assert after["thin"] == before["thin"]
+  assert after["fast"] == before["fast"]
+  assert after["rich"] != before["rich"]
+  kernel_code._sources_digest.cache_clear()

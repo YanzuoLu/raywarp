@@ -429,12 +429,12 @@ def test_can_use_sw_inline_fast_gate() -> None:
   assert _gate(sc_plain, rw.RenderSettings.fast(outputs=rw.Outputs.of("depth", "seg")))
   assert _gate(sc_plain, rw.RenderSettings.fast(outputs=rw.Outputs.of("rgb", "albedo", "normal", "position", "uv", "roughness", "metallic")))
   assert _gate(sc_plain, rw.RenderSettings.fast(exposure=rw.settings.Exposure(mode="manual")))
-  assert _gate(sc_4lights, rw.RenderSettings.fast().replace({"lighting.light_grid": True}))  # inline LightGrid
+  assert _gate(sc_4lights, rw.RenderSettings.fast().replace({"lighting.light_grid": True, "shadows.max_casters": None}))  # inline LightGrid
   assert _gate(sc_4lights, bal_notaa)  # nlight=4 <= 16 relaxes budget/light_cap
   assert _gate(sc_plain, rw.RenderSettings.fast(), cameras=cam_dist)
   assert _gate(sc_plain, rw.RenderSettings.fast(), cameras=cam_fisheye)
   assert _gate(sc_tex, rw.RenderSettings.fast().replace({"surfaces.anisotropy": 8}))  # H2: aniso>1 unlocked
-  assert _gate(sc_many, rw.RenderSettings.fast().replace({"lighting.light_grid": True}))  # inline scalar top-K grid
+  assert _gate(sc_many, rw.RenderSettings.fast().replace({"lighting.light_grid": True, "shadows.max_casters": None}))  # inline scalar top-K grid
   assert _gate(sc_area_cornell, bal_notaa.replace({"shadows.samples": 4}))
   assert not _gate(sc_plain, rw.RenderSettings.fast().replace({"post.dof_mode": "ray", "post.dof_aperture": 0.05}))  # ray DoF -> wf
   assert _gate(sc_glass, rw.RenderSettings.balanced().replace({"aa.mode": "none", "lighting.light_grid": True}))  # H2: glass + grid unlocked
