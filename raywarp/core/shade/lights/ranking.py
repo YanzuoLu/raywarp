@@ -1,0 +1,438 @@
+"""Shared light-grid cell lookup and scalar-register top-K light ranking (`@wp.func(inline=True)`).
+
+Single source of truth used by both OptiX inline rich (`thin_fast_rich_programs.py`) and software
+BVH inline rich (`thin_fast_software_rich.py`):
+- Pre-hoists `hot_row`, `spotted`, `falloff`, and cell bounds before the cell loop,
+- Early-culls inactive, back-facing, and out-of-range lights BEFORE `sqrt`/`div` and color loads,
+- Keeps top-4 / top-8 heaps strictly in scalar registers (`0 B .local`, `0 call.uni`),
+- Returns `(next_li, weak_y, next_y)` for C0 continuous `(K+1)`-th margin handoff across rank swaps.
+"""
+
+from __future__ import annotations
+
+from typing import Final
+
+import warp as wp
+
+from raywarp.core.kernels.abi import toggles
+from raywarp.core.kernels.generic import device_generic
+from raywarp.core.post.grading import color as grading_color
+from raywarp.core.shade.lights import punctual, sources
+from raywarp.core.shade.lights.punctual import RichLightFields
+from raywarp.core.shade.materials import brdf, material
+from raywarp.core.shade.materials.material import Lobes
+
+wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+
+# Maximum top-K exact lights ranked inline in OptiX & SW rich (`BALANCED=4`, `QUALITY=8`, `refl=2`).
+LIGHT_CAP_MAX: Final = 8
+TopLightIds = wp.types.vector(length=LIGHT_CAP_MAX, dtype=int)
+
+
+@wp.func(inline=True)
+@device_generic
+def cell_range[L: RichLightFields](
+  lit: L,
+  worldid: int,
+  point: wp.vec3,
+  normal: wp.vec3,
+) -> tuple[int, int, int, wp.vec3]:
+  """Inline light-grid cell lookup matching `sources.make_cell` (0 non-OptiX calls)."""
+  zero = wp.vec3(0.0)
+  rows = lit.grid_valid.shape[0] // 2
+  if rows == 0 or lit.grid_valid[worldid % rows] == 0:
+    return -1, 0, lit.nlight, zero
+  q = (point - lit.grid_origin) * lit.grid_inv_cell
+  if (
+    q[0] < 0.0
+    or q[1] < 0.0
+    or q[2] < 0.0
+    or q[0] >= float(lit.grid_dims[0])
+    or q[1] >= float(lit.grid_dims[1])
+    or q[2] >= float(lit.grid_dims[2])
+  ):
+    return -1, 0, lit.nlight, zero
+  c = punctual.cell_of(lit.grid_origin, lit.grid_inv_cell, lit.grid_dims, point, normal)
+  far = sources.far_field(lit, worldid, c, normal)
+  ncell = lit.grid_dims[0] * lit.grid_dims[1] * lit.grid_dims[2]
+  ndynamic = lit.grid_start[ncell + 1] - lit.grid_start[ncell]
+  if ndynamic == 0:
+    return -2, lit.grid_start[c], lit.grid_start[c + 1], far
+  count = lit.grid_start[c + 1] - lit.grid_start[c]
+  return c, 0, count + ndynamic, far
+
+
+@wp.func(inline=True)
+@device_generic
+def cell_light[L: RichLightFields](lit: L, cell: int, j: int) -> int:
+  """Light id of grid slot `j` matching `sources.make_cell`."""
+  if cell == -2:
+    return lit.grid_lights[j]
+  if cell >= 0:
+    start = lit.grid_start[cell]
+    count = lit.grid_start[cell + 1] - start
+    if j >= count:
+      ncell = lit.grid_dims[0] * lit.grid_dims[1] * lit.grid_dims[2]
+      return lit.grid_lights[lit.grid_start[ncell] + j - count]
+    return lit.grid_lights[start + j]
+  return j
+
+
+@wp.func(inline=True)
+def far_remainder(rest: wp.vec3, lobes: Lobes, coated: bool) -> wp.vec3:
+  """Irradiance remainder (light-grid far field + capped-out lights) matching
+  `sources.lobe_remainder`."""
+  albedo = lobes.diffuse_color + wp.cw_mul(lobes.spec_albedo, lobes.energy_comp)
+  if coated and (lobes.bits & wp.static(toggles.CLASS_COAT)) != 0 and lobes.coat > 0.0:
+    albedo = wp.cw_mul(albedo, material.coat_base_scale(lobes, lobes.coat_nov)) + wp.vec3(lobes.coat_albedo)
+  return wp.cw_mul(wp.max(rest, wp.vec3(0.0)), albedo) * brdf.diffuse_lambert()
+
+
+@wp.func(inline=True)
+@device_generic
+def hot_estimate[L: RichLightFields](
+  lit: L,
+  hot_row: int,
+  worldid: int,
+  li: int,
+  spotted: bool,
+  falloff: float,
+  point: wp.vec3,
+  normal: wp.vec3,
+) -> wp.vec3:
+  """Hot-record irradiance estimate with pre-hoisted `hot_row`/`spotted`/`falloff` and early range &
+  horizon culling BEFORE `sqrt`, `div`, and loading `color_intensity`."""
+  c = punctual._hot_quad(lit.hot, hot_row, li, 2)
+  flags = punctual._bits(c[3])
+  if (flags & wp.static(punctual.HOT_ACTIVE)) == 0:
+    return wp.vec3(0.0)
+  ltype = flags & wp.static(punctual.HOT_TYPE_MASK)
+  if ltype == wp.static(punctual.LIGHT_DIRECTIONAL):
+    nol = wp.dot(normal, wp.vec3(-c[0], -c[1], -c[2]))
+    if nol <= 0.0:
+      return wp.vec3(0.0)
+    b = punctual._hot_quad(lit.hot, hot_row, li, 1)
+    return wp.vec3(b[0], b[1], b[2]) * nol
+  a = punctual._hot_quad(lit.hot, hot_row, li, 0)
+  d = wp.vec3(a[0], a[1], a[2]) - point
+  nd = wp.dot(normal, d)
+  if nd <= 0.0:
+    return wp.vec3(0.0)
+  d2 = wp.length_sq(d)
+  inv_r2 = a[3]
+  if inv_r2 > 0.0 and d2 * inv_r2 >= 1.0:
+    return wp.vec3(0.0)
+  inv_d = 1.0 / wp.sqrt(wp.max(d2, 1.0e-12))
+  nol = nd * inv_d
+  att = 1.0 / (d2 + falloff * falloff)
+  if inv_r2 > 0.0:
+    x = d2 * inv_r2
+    w = wp.max(1.0 - x * x, 0.0)
+    att = att * (w * w)
+  if (flags & wp.static(punctual.HOT_CLASSIC)) != 0:
+    att = punctual._classic(att, punctual.fetch(lit, worldid, li).attenuation, d2 * inv_d)
+  b = punctual._hot_quad(lit.hot, hot_row, li, 1)
+  if spotted:
+    cos_theta = -wp.dot(d, wp.vec3(c[0], c[1], c[2])) * inv_d
+    att = punctual._lobe(att, ltype, cos_theta)
+    if (flags & wp.static(punctual.HOT_CONED)) != 0 and cos_theta <= b[3]:
+      att = att * punctual.cone_factor(punctual.fetch(lit, worldid, li), cos_theta)
+  return wp.vec3(b[0], b[1], b[2]) * (att * nol)
+
+
+@wp.func(inline=True)
+@device_generic
+def light_estimate[L: RichLightFields](
+  lit: L,
+  worldid: int,
+  li: int,
+  point: wp.vec3,
+  normal: wp.vec3,
+) -> wp.vec3:
+  """Convenience wrapper around `hot_estimate` for single-light lookups."""
+  hot_row = punctual.table_row(worldid, lit.hot.shape[0])
+  spotted = (lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
+  return hot_estimate(lit, hot_row, worldid, li, spotted, lit.falloff_floor, point, normal)
+
+
+@wp.func(inline=True)
+def top_light(top: TopLightIds, idx: int) -> int:
+  """Constant-indexed read of `top[idx]` (`0 B .local` even with `MAX_UNROLL=6`)."""
+  if idx == 0:
+    return top[0]
+  if idx == 1:
+    return top[1]
+  if idx == 2:
+    return top[2]
+  if idx == 3:
+    return top[3]
+  if idx == 4:
+    return top[4]
+  if idx == 5:
+    return top[5]
+  if idx == 6:
+    return top[6]
+  return top[7]
+
+
+@wp.func(inline=True)
+@device_generic
+def rank_top4[L: RichLightFields](  # noqa: C901, PLR0915 (scalar-register 4-slot heap, 0 B .local)
+  lit: L,
+  worldid: int,
+  cell: int,
+  first: int,
+  last: int,
+  k_cap: int,
+  far: wp.vec3,
+  point: wp.vec3,
+  normal: wp.vec3,
+) -> tuple[TopLightIds, int, wp.vec3, int, float, float]:
+  """4-slot scalar-register top-K (`<= 4`, 8 scalar regs, `0 B .local`) light ranking with
+  pre-hoisted cell/hot descriptors plus `(next_li, weak_y, next_y)` for C0 `(K+1)`-th handoff."""
+  i0 = int(-1)
+  i1 = int(-1)
+  i2 = int(-1)
+  i3 = int(-1)
+  y0 = float(0.0)
+  y1 = wp.where(1 >= k_cap, 3.4e38, 0.0)
+  y2 = wp.where(2 >= k_cap, 3.4e38, 0.0)
+  y3 = wp.where(3 >= k_cap, 3.4e38, 0.0)
+  weakest = int(0)
+  weak_y = float(0.0)
+  next_li = int(-1)
+  next_y = float(0.0)
+  total = far
+  hot_row = punctual.table_row(worldid, lit.hot.shape[0])
+  spotted = (lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
+  falloff = lit.falloff_floor
+  c_start = int(0)
+  c_count = int(0)
+  dyn_start = int(0)
+  if cell >= 0:
+    c_start = lit.grid_start[cell]
+    c_count = lit.grid_start[cell + 1] - c_start
+    ncell = lit.grid_dims[0] * lit.grid_dims[1] * lit.grid_dims[2]
+    dyn_start = lit.grid_start[ncell]
+  for j in range(first, last):
+    if cell == -2:
+      li = lit.grid_lights[j]
+    elif cell >= 0:
+      li = lit.grid_lights[dyn_start + j - c_count] if j >= c_count else lit.grid_lights[c_start + j]
+    else:
+      li = j
+    e = hot_estimate(lit, hot_row, worldid, li, spotted, falloff, point, normal)
+    y = grading_color.luminance(e)
+    if y > 0.0:
+      total = total + e
+      if y > weak_y:
+        ev_li = i0
+        if weakest == 0:
+          ev_li = i0
+          y0, i0 = y, li
+        elif weakest == 1:
+          ev_li = i1
+          y1, i1 = y, li
+        elif weakest == 2:
+          ev_li = i2
+          y2, i2 = y, li
+        else:
+          ev_li = i3
+          y3, i3 = y, li
+        if ev_li >= 0 and weak_y > next_y:
+          next_y = weak_y
+          next_li = ev_li
+        weakest, weak_y = 0, y0
+        if y1 < weak_y:
+          weakest, weak_y = 1, y1
+        if y2 < weak_y:
+          weakest, weak_y = 2, y2
+        if y3 < weak_y:
+          weakest, weak_y = 3, y3
+      elif y > next_y:
+        next_y = y
+        next_li = li
+  top = TopLightIds(i0, i1, i2, i3, -1, -1, -1, -1)
+  n = wp.where(i0 >= 0, 1, 0) + wp.where(i1 >= 0, 1, 0) + wp.where(i2 >= 0, 1, 0) + wp.where(i3 >= 0, 1, 0)
+  for k in range(n):
+    total = total - hot_estimate(lit, hot_row, worldid, top_light(top, k), spotted, falloff, point, normal)
+  return top, n, total, next_li, weak_y, next_y
+
+
+@wp.func(inline=True)
+@device_generic
+def rank_top8[L: RichLightFields](  # noqa: C901, PLR0915 (scalar top-8 heap for 0 B .local)
+  lit: L,
+  worldid: int,
+  cell: int,
+  first: int,
+  last: int,
+  k_cap: int,
+  far: wp.vec3,
+  point: wp.vec3,
+  normal: wp.vec3,
+) -> tuple[TopLightIds, int, wp.vec3, int, float, float]:
+  """8-slot scalar-register top-K (`5..8`, `0 B .local`) light ranking plus `(next_li, weak_y,
+  next_y)` for C0 `(K+1)`-th margin handoff across rank swaps."""
+  i0 = int(-1)
+  i1 = int(-1)
+  i2 = int(-1)
+  i3 = int(-1)
+  i4 = int(-1)
+  i5 = int(-1)
+  i6 = int(-1)
+  i7 = int(-1)
+  y0 = float(0.0)
+  y1 = float(0.0)
+  y2 = float(0.0)
+  y3 = float(0.0)
+  y4 = float(0.0)
+  y5 = wp.where(5 >= k_cap, 3.4e38, 0.0)
+  y6 = wp.where(6 >= k_cap, 3.4e38, 0.0)
+  y7 = wp.where(7 >= k_cap, 3.4e38, 0.0)
+  weakest = int(0)
+  weak_y = float(0.0)
+  next_li = int(-1)
+  next_y = float(0.0)
+  total = far
+  hot_row = punctual.table_row(worldid, lit.hot.shape[0])
+  spotted = (lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
+  falloff = lit.falloff_floor
+  c_start = int(0)
+  c_count = int(0)
+  dyn_start = int(0)
+  if cell >= 0:
+    c_start = lit.grid_start[cell]
+    c_count = lit.grid_start[cell + 1] - c_start
+    ncell = lit.grid_dims[0] * lit.grid_dims[1] * lit.grid_dims[2]
+    dyn_start = lit.grid_start[ncell]
+  for j in range(first, last):
+    if cell == -2:
+      li = lit.grid_lights[j]
+    elif cell >= 0:
+      li = lit.grid_lights[dyn_start + j - c_count] if j >= c_count else lit.grid_lights[c_start + j]
+    else:
+      li = j
+    e = hot_estimate(lit, hot_row, worldid, li, spotted, falloff, point, normal)
+    y = grading_color.luminance(e)
+    if y > 0.0:
+      total = total + e
+      if y > weak_y:
+        ev_li = i0
+        if weakest == 0:
+          ev_li = i0
+          y0, i0 = y, li
+        elif weakest == 1:
+          ev_li = i1
+          y1, i1 = y, li
+        elif weakest == 2:
+          ev_li = i2
+          y2, i2 = y, li
+        elif weakest == 3:
+          ev_li = i3
+          y3, i3 = y, li
+        elif weakest == 4:
+          ev_li = i4
+          y4, i4 = y, li
+        elif weakest == 5:
+          ev_li = i5
+          y5, i5 = y, li
+        elif weakest == 6:
+          ev_li = i6
+          y6, i6 = y, li
+        else:
+          ev_li = i7
+          y7, i7 = y, li
+        if ev_li >= 0 and weak_y > next_y:
+          next_y = weak_y
+          next_li = ev_li
+        weakest, weak_y = 0, y0
+        if y1 < weak_y:
+          weakest, weak_y = 1, y1
+        if y2 < weak_y:
+          weakest, weak_y = 2, y2
+        if y3 < weak_y:
+          weakest, weak_y = 3, y3
+        if y4 < weak_y:
+          weakest, weak_y = 4, y4
+        if y5 < weak_y:
+          weakest, weak_y = 5, y5
+        if y6 < weak_y:
+          weakest, weak_y = 6, y6
+        if y7 < weak_y:
+          weakest, weak_y = 7, y7
+      elif y > next_y:
+        next_y = y
+        next_li = li
+  top = TopLightIds(i0, i1, i2, i3, i4, i5, i6, i7)
+  n = (
+    wp.where(i0 >= 0, 1, 0)
+    + wp.where(i1 >= 0, 1, 0)
+    + wp.where(i2 >= 0, 1, 0)
+    + wp.where(i3 >= 0, 1, 0)
+    + wp.where(i4 >= 0, 1, 0)
+    + wp.where(i5 >= 0, 1, 0)
+    + wp.where(i6 >= 0, 1, 0)
+    + wp.where(i7 >= 0, 1, 0)
+  )
+  for k in range(n):
+    total = total - hot_estimate(lit, hot_row, worldid, top_light(top, k), spotted, falloff, point, normal)
+  return top, n, total, next_li, weak_y, next_y
+
+
+@wp.func(inline=True)
+@device_generic
+def rank_top[L: RichLightFields](
+  lit: L,
+  worldid: int,
+  cell: int,
+  first: int,
+  last: int,
+  k_cap: int,
+  far: wp.vec3,
+  point: wp.vec3,
+  normal: wp.vec3,
+) -> tuple[TopLightIds, int, wp.vec3, int, float, float]:
+  """Dispatches `k_cap <= 4` to `rank_top4` (8 scalar regs) and `5..8` to `rank_top8`."""
+  if k_cap <= 4:
+    return rank_top4(lit, worldid, cell, first, last, k_cap, far, point, normal)
+  return rank_top8(lit, worldid, cell, first, last, k_cap, far, point, normal)
+
+
+@wp.func(inline=True)
+@device_generic
+def light_is_exact[L: RichLightFields](
+  lit: L,
+  worldid: int,
+  li: int,
+  point: wp.vec3,
+  normal: wp.vec3,
+  k_cap: int,
+  use_grid: bool,
+) -> bool:
+  """Whether camera-ray direct lighting evaluates light `li` exactly (for `panel_emissive`
+  double-count suppression under LightGrid + `light_cap`)."""
+  cell = int(-1)
+  first = int(0)
+  last = lit.nlight
+  if use_grid:
+    cell, first, last, _far = cell_range(lit, worldid, point, normal)
+  cap = wp.min(k_cap, wp.static(LIGHT_CAP_MAX))
+  ranked = cap > 0 and (last - first) > cap
+  hot_row = punctual.table_row(worldid, lit.hot.shape[0])
+  spotted = (lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
+  falloff = lit.falloff_floor
+  y = float(0.0)
+  if ranked:
+    y = grading_color.luminance(hot_estimate(lit, hot_row, worldid, li, spotted, falloff, point, normal))
+  found = bool(False)
+  above = int(0)
+  for j in range(first, last):
+    other = cell_light(lit, cell, j)
+    if other == li:
+      found = True
+    elif ranked and above < cap:
+      other_y = grading_color.luminance(hot_estimate(lit, hot_row, worldid, other, spotted, falloff, point, normal))
+      if other_y > y or (other_y == y and not found):
+        above += 1
+  return found and (not ranked or (y > 0.0 and above < cap))

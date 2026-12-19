@@ -33,7 +33,7 @@ from raywarp.core.kernels.abi.output_layout import (
   put1,
 )
 from raywarp.core.kernels.abi.rays import FLEX_HIT, GeometryFields, Hit
-from raywarp.core.kernels.abi.structs import Cameras, OutputArrays, i32s
+from raywarp.core.kernels.abi.structs import CameraFields, Cameras, OutputArrays, i32s
 from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.generic import device_generic, specialize
@@ -297,14 +297,15 @@ type GeometryOnly = Callable[[GeometryFields, Cameras, OutputArrays, Pixel, int,
 
 
 @specialize
-def make_pinhole_rays(*, distortion: bool):
+def make_pinhole_rays(*, distortion: bool, ray_dof: bool = True):
   """(primary_ray, pixel_cone) of the pinhole / orthographic / fisheye / f-theta / double-sphere
-  cameras (see `make_camera_rays`), through the cameras' lens models with `distortion`."""
-  camera_ray = make_camera_ray(distortion=distortion)
+  cameras (see `make_camera_rays`), through the cameras' lens models with `distortion`;
+  `ray_dof=False` compiles out `thin_lens_ray` completely."""
+  camera_ray = make_camera_ray(distortion=distortion, ray_dof=ray_dof)
 
   @wp.func
   @device_generic
-  def pinhole_primary_ray[C: Cameras](
+  def pinhole_primary_ray[C: CameraFields](
     # Model:
     _cams: C,
     # In:
@@ -318,7 +319,7 @@ def make_pinhole_rays(*, distortion: bool):
 
   @wp.func
   @device_generic
-  def pinhole_pixel_cone[C: Cameras](
+  def pinhole_pixel_cone[C: CameraFields](
     # Model:
     _cams: C,
     # In:
@@ -343,37 +344,48 @@ def make_pinhole_rays(*, distortion: bool):
   return pinhole_primary_ray, pinhole_pixel_cone
 
 
-@wp.func
-@device_generic
-def bundle_primary_ray[C: Cameras](
-  # Model:
-  cams: C,
-  # In:
-  pix: Pixel,
-  subdiv: wp.int32,
-  sx: wp.int32,
-  sy: wp.int32,
-) -> tuple[wp.vec3, wp.vec3, wp.float32, wp.vec3]:
-  """The interpolated bundle ray through sub-pixel cell (sx, sy) (see `make_camera_rays`)."""
-  ray_dir_cam, ray_org_cam = bundle_ray(cams, pix, subdiv, sx, sy)
-  max_dist = wp.float32(MJ_MAXVAL)
-  if pix.lens.zfar > 0.0:
-    max_dist = pix.lens.zfar
-  if wp.length_sq(ray_dir_cam) == 0.0:
-    max_dist = 0.0
-    ray_dir_cam = _ALONG_RAY
-  elif pix.lens.aperture_radius > 0.0:
-    ray_dir_cam, ray_org_cam = thin_lens_ray(pix, ray_dir_cam, ray_org_cam, subdiv, sx, sy)
-  # The ray starts znear along itself: nearer hits are clipped.
-  near = near_ray_dist(_ALONG_RAY, pix.lens.znear)
-  origin = pix.pos + pix.rot @ (ray_org_cam + ray_dir_cam * near)
-  return origin, pix.rot @ ray_dir_cam, wp.max(max_dist - near, 0.0), _ALONG_RAY
+@specialize
+def make_bundle_primary_ray(*, ray_dof: bool = True):
+  """Interpolated bundle primary ray; `ray_dof=False` compiles out `thin_lens_ray`."""
+
+  @wp.func
+  @device_generic
+  def _bundle_primary_ray[C: Cameras](
+    # Model:
+    cams: C,
+    # In:
+    pix: Pixel,
+    subdiv: wp.int32,
+    sx: wp.int32,
+    sy: wp.int32,
+  ) -> tuple[wp.vec3, wp.vec3, wp.float32, wp.vec3]:
+    """The interpolated bundle ray through sub-pixel cell (sx, sy) (see `make_camera_rays`)."""
+    ray_dir_cam, ray_org_cam = bundle_ray(cams, pix, subdiv, sx, sy)
+    max_dist = wp.float32(MJ_MAXVAL)
+    if pix.lens.zfar > 0.0:
+      max_dist = pix.lens.zfar
+    if wp.length_sq(ray_dir_cam) == 0.0:
+      max_dist = 0.0
+      ray_dir_cam = _ALONG_RAY
+    elif wp.static(ray_dof):
+      if pix.lens.aperture_radius > 0.0:
+        ray_dir_cam, ray_org_cam = thin_lens_ray(pix, ray_dir_cam, ray_org_cam, subdiv, sx, sy)
+    # The ray starts znear along itself: nearer hits are clipped.
+    near = near_ray_dist(_ALONG_RAY, pix.lens.znear)
+    origin = pix.pos + pix.rot @ (ray_org_cam + ray_dir_cam * near)
+    return origin, pix.rot @ ray_dir_cam, wp.max(max_dist - near, 0.0), _ALONG_RAY
+
+  return _bundle_primary_ray
+
+
+bundle_primary_ray: Final = make_bundle_primary_ray(ray_dof=True)
 
 
 @specialize
-def make_camera_rays(model: CameraModel):
+def make_camera_rays(model: CameraModel, *, ray_dof: bool = True):
   """(primary_ray, pixel_cone) funcs of camera model `model`: the pinhole cameras' (through their
-  lens models with `model.distortion`), or a ray bundle's (`model.bundle`).
+  lens models with `model.distortion`), or a ray bundle's (`model.bundle`). `ray_dof=False`
+  compiles out thin-lens DoF (`thin_lens_ray`) completely.
 
   primary_ray(cams, pix, subdiv, sx, sy) -> (world origin, world direction, max distance,
   depth axis): the ray through sub-pixel cell (sx, sy) of the pixel divided into subdiv × subdiv
@@ -391,8 +403,8 @@ def make_camera_rays(model: CameraModel):
   no `cams` field).
   """
   if model.bundle:
-    return bundle_primary_ray, bundle_cone
-  return make_pinhole_rays(distortion=model.distortion)
+    return make_bundle_primary_ray(ray_dof=ray_dof), bundle_cone
+  return make_pinhole_rays(distortion=model.distortion, ray_dof=ray_dof)
 
 
 @wp.func

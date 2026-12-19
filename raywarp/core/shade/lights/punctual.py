@@ -24,13 +24,13 @@ the cold fields are read only for the lights whose flags need them.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Final, Literal, cast, overload
+from typing import Final, Literal, Protocol, cast, overload
 
 import warp as wp
 
 from raywarp._base.types import MAXVAL, LightType
 from raywarp.core.kernels.abi.tables import batched, table_row
-from raywarp.core.kernels.generic import specialize
+from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.lights.bvh import LightExtras
 from raywarp.core.shade.lights.ies_table import IesTable
 
@@ -173,6 +173,33 @@ class Lights:
   extras: wp.array1d[LightExtras]
 
 
+class LightCore(Protocol):
+  """Minimal light fields read by `fetch` and inline fast shading (`Lights` / `FastLights`)."""
+
+  lights: wp.array2d[Light]
+  nlight: wp.int32
+  bits: wp.int32
+  bits2: wp.int32
+  falloff_floor: wp.float32
+
+
+class RichLightFields(LightCore, Protocol):
+  """Light fields read by inline rich shading (`Lights` / `RichLights`, omitting `ies`/`extras`)."""
+
+  hot: wp.array2d[LightHot]
+  grid_origin: wp.vec3
+  grid_inv_cell: wp.float32
+  grid_dims: wp.vec3i
+  grid_start: wp.array[wp.int32]
+  grid_lights: wp.array[wp.int32]
+  grid_valid: wp.array[wp.int32]
+  grid_far: wp.array[wp.vec3]
+  ltc_minv: wp.Texture2D
+  ltc_mag: wp.Texture2D
+  visible: wp.array[wp.vec2i]
+  nvisible: wp.int32
+
+
 def falloff_floor(scale: float) -> float:
   """`Lights.falloff_floor` of a scene of floor scale `scale` (`kernels.abi.rays.scene_scale`):
   (MIN_FALLOFF_DISTANCE x scale)^2."""
@@ -181,9 +208,10 @@ def falloff_floor(scale: float) -> float:
 
 
 @wp.func
-def fetch(
+@device_generic
+def fetch[L: LightCore](
   # Model:
-  lit: Lights,
+  lit: L,
   # In:
   worldid: wp.int32,
   li: wp.int32,
@@ -245,9 +273,10 @@ def inv_range_sq_of(
 
 
 @wp.func
-def fetch_hot(
+@device_generic
+def fetch_hot[L: RichLightFields](
   # Model:
-  lit: Lights,
+  lit: L,
   # In:
   worldid: wp.int32,
   li: wp.int32,
@@ -414,9 +443,10 @@ HEADLIGHT: Final = -1
 
 
 @wp.func(inline=True)
-def light_at(
+@device_generic
+def light_at[L: LightCore](
   # Model:
-  lit: Lights,
+  lit: L,
   # In:
   worldid: wp.int32,
   li: wp.int32,
@@ -544,9 +574,10 @@ def eval_light(
 
 
 @wp.func
-def eval_hot(
+@device_generic
+def eval_hot[L: LightCore](
   # Model:
-  lit: Lights,
+  lit: L,
   # In:
   worldid: wp.int32,
   li: wp.int32,

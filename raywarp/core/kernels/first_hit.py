@@ -22,7 +22,7 @@ from raywarp.core.kernels.abi.output_layout import (
   put3,
 )
 from raywarp.core.kernels.abi.rays import FLEX_HIT, GeometryFields, Hit
-from raywarp.core.kernels.abi.structs import OutputArrays, i32s
+from raywarp.core.kernels.abi.structs import OutputRich, i32s
 from raywarp.core.kernels.abi.tables import batched, emission_radiance, material_id
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.generic import device_generic, specialize
@@ -85,11 +85,11 @@ def make_write_hit(f: Features):
 
   @wp.func
   @device_generic
-  def write_hit[G: GeometryFields](
+  def write_hit[G: GeometryFields, O: OutputRich](
     # Model:
     geo: G,
     # Out:
-    out: OutputArrays,
+    out: O,
     # In:
     worldid: int,
     adr: int,

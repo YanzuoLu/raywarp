@@ -464,12 +464,22 @@ class OptixFields(GeometryFields, Protocol):
 
 
 def _geometry_struct[F: GeometryFields](
-  name: str, part: type[F], *, doc: str, live_uv: bool = False, cut: type | None = None
+  name: str,
+  part: type[F],
+  *,
+  doc: str,
+  live_uv: bool = False,
+  cut: type | None = None,
+  slim: bool = False,
 ) -> type[F]:
   """The Warp struct `name` of the common fields plus `part`'s own (`GeometryFields` subclass);
-  `cut`: the type of its alpha-test tables (default: `Cutout` / `LiveUvCutout`)."""
+  `cut`: the type of its alpha-test tables (default: `Cutout` / `LiveUvCutout`); `slim`: omit
+  `enabled_instance_ids` and `counters` (`-112 B` for inline OptiX launch params)."""
   fields = {**inspect.get_annotations(GeometryFields, eval_str=True), **inspect.get_annotations(part, eval_str=True)}
   fields["cut"] = cut if cut is not None else LiveUvCutout if live_uv else Cutout
+  if slim:
+    fields.pop("enabled_instance_ids", None)
+    fields.pop("counters", None)
   attrs = {"__annotations__": fields, "__module__": __name__, "__qualname__": name, "__doc__": doc}
   # A Warp `Struct` is used as a type (annotations, constructor) whose instances hold `part`'s
   # fields.
@@ -494,21 +504,24 @@ def software_geometry_type(*, live_uv: bool) -> type[SoftwareFields]:
   return LiveUvSoftwareGeometry if live_uv else SoftwareGeometry
 
 
-def optix_geometry_type(*, live_uv: bool, carrier: type | None = None) -> type[OptixFields]:
+def optix_geometry_type(*, live_uv: bool, carrier: type | None = None, slim: bool = False) -> type[OptixFields]:
   """The OptiX geometry struct of a build (`live_uv` as `software_geometry_type`). `carrier`: a
   shaded build's material carrier (`shade.materials.material`), which then holds the alpha test's
   tables (`cut`) instead of a `Cutout`: the launch parameters hold the shared texture / UV tables
-  once (`trace/optix/device/params.py`; the carrier has the live-UV tables too)."""
+  once (`trace/optix/device/params.py`; the carrier has the live-UV tables too). `slim`: omit
+  unread `enabled_instance_ids` and `counters` descriptors (`-112 B`)."""
   if carrier is not None:
-    return _carrier_geometry(carrier)
+    return _carrier_geometry(carrier, slim=slim)
   return LiveUvOptixGeometry if live_uv else OptixGeometry
 
 
 @functools.cache
-def _carrier_geometry(carrier: type) -> type[OptixFields]:
+def _carrier_geometry(carrier: type, *, slim: bool = False) -> type[OptixFields]:
   """The OptiX geometry struct whose alpha-test tables are the material carrier `carrier`."""
-  name = f"Optix{carrier.__name__}Geometry"
-  return _geometry_struct(name, OptixFields, doc=f"OptiX geometry with `{carrier.__name__}` as its tables.", cut=carrier)
+  name = f"Optix{carrier.__name__}{'Slim' if slim else ''}Geometry"
+  return _geometry_struct(
+    name, OptixFields, doc=f"OptiX geometry with `{carrier.__name__}` as its tables.", cut=carrier, slim=slim
+  )
 
 
 # (world_tree, shared, compact_poses, visibility, planes) of `Features.trees`: which BVHs hold

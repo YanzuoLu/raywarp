@@ -19,8 +19,8 @@ from typing import TYPE_CHECKING, Final, Literal, cast, final
 
 import warp as wp
 
-from raywarp.core.kernels.abi.structs import OutputArrays, PlanesView, View, buffer_view, planes_view
-from raywarp.core.kernels.generic import concrete, specialize
+from raywarp.core.kernels.abi.structs import OutputCore, PlanesView, View, buffer_view, planes_view
+from raywarp.core.kernels.generic import concrete, device_generic, specialize
 from raywarp.settings.fields import LAYOUTS, MISS_DEPTHS
 from raywarp.settings.outputs import (
   DepthOutput,
@@ -295,10 +295,11 @@ def make_put[V](value: type[V], half: type):
   is_vec2 = value is wp.vec2
 
   @wp.func
+  @device_generic
   @concrete(v=value)
-  def put(
+  def put[O: OutputCore](
     # Out:
-    out: OutputArrays,
+    out: O,
     # In:
     half: bool,
     full: wp.uint64,

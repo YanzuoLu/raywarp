@@ -4,15 +4,13 @@ Provides the single source of truth for:
 - IGN spatial blue-noise + temporal R2 sample coordinates (`ign_blue_noise_uv`),
 - Solid-angle weighted area / sun-disc / finite-bulb shadow ray generation (`soft_sample_ray`),
 - Blocker-distance screen-space penumbra radius calculation (`penumbra_px`),
-- Compact 12 B/px buffer bit-packing (`pack_vis_rgb8`, `pack_rgb9e5`, `pack_geom_meta`,
-  `pack_soft_meta`) matching `make_filter_soft_shadows()`, and
-- Uniform / multi-camera launch of `make_filter_soft_shadows()` across OptiX Inline Rich,
-  Software BVH Inline, and Wavefront backends.
+- Compact 12 B/px buffer bit-packing (`pack_vis_rgb8`, `unpack_vis_rgb8`, `pack_rgb9e5`,
+  `unpack_rgb9e5`, `pack_geom_meta`, `pack_soft_meta`) matching `rich_post`.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
 import warp as wp
 
@@ -21,10 +19,6 @@ from raywarp.core.shade.lights import area as area_lights
 from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.materials import texture
 from raywarp.core.shade.materials.octahedral import oct_encode
-
-if TYPE_CHECKING:
-  from raywarp.core.kernels.abi.structs import Cameras, OutputArrays
-  from raywarp.core.trace.context import FrameContext
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -44,6 +38,16 @@ def pack_vis_rgb8(v: wp.vec3) -> wp.uint32:
 
 
 @wp.func(inline=True)
+def unpack_vis_rgb8(u: wp.uint32) -> wp.vec3:
+  """Unpacks 24-bit RGB8 visibility to `[0, 1]^3`."""
+  return wp.vec3(
+    float(u & wp.uint32(255)) * wp.static(1.0 / 255.0),
+    float((u >> wp.uint32(8)) & wp.uint32(255)) * wp.static(1.0 / 255.0),
+    float((u >> wp.uint32(16)) & wp.uint32(255)) * wp.static(1.0 / 255.0),
+  )
+
+
+@wp.func(inline=True)
 def pack_rgb9e5(v: wp.vec3) -> wp.uint32:
   """Packs non-negative HDR RGB into OpenGL `RGB9_E5` (`uint32`, range `[0, 65408]`)."""
   r = wp.clamp(v[0], 0.0, 65408.0)
@@ -53,12 +57,27 @@ def pack_rgb9e5(v: wp.vec3) -> wp.uint32:
   if mx <= 1.0e-12:
     return wp.uint32(0)
   e = wp.clamp(int(wp.floor(wp.log2(mx))) + 16, 0, 31)
-  denom = wp.exp(float(e - 24) * wp.static(0.6931471805599453))
-  inv = 1.0 / wp.max(denom, 1.0e-30)
+  inv = wp.exp(float(24 - e) * wp.static(0.6931471805599453))
+  if int(mx * inv + 0.5) >= 512 and e < 31:
+    e = e + 1
+    inv = inv * 0.5
   mr = wp.uint32(wp.clamp(int(r * inv + 0.5), 0, 511))
   mg = wp.uint32(wp.clamp(int(g * inv + 0.5), 0, 511))
   mb = wp.uint32(wp.clamp(int(b * inv + 0.5), 0, 511))
   return mr | (mg << wp.uint32(9)) | (mb << wp.uint32(18)) | (wp.uint32(e) << wp.uint32(27))
+
+
+@wp.func(inline=True)
+def unpack_rgb9e5(u: wp.uint32) -> wp.vec3:
+  """Unpacks shared-exponent RGB9E5 (`uint32`) to linear HDR `vec3`."""
+  if u == wp.uint32(0):
+    return wp.vec3(0.0)
+  e = int((u >> wp.uint32(27)) & wp.uint32(31))
+  scale = wp.exp(float(e - 24) * wp.static(0.6931471805599453))
+  mr = float(u & wp.uint32(511))
+  mg = float((u >> wp.uint32(9)) & wp.uint32(511))
+  mb = float((u >> wp.uint32(18)) & wp.uint32(511))
+  return wp.vec3(mr * scale, mg * scale, mb * scale)
 
 
 @wp.func(inline=True)
@@ -194,45 +213,3 @@ def penumbra_px(
     w_pen = wp.where(is_dir, t_blk * r_l, r_l * t_blk / wp.max(d_lit - t_blk, 0.08 * d_lit))
     pen = wp.clamp(w_pen / wp.max(hit_cone, 1.0e-5), 0.0, 4.0)
   return pen, occ_w
-
-
-def launch_filter_soft_shadows(
-  ctx: FrameContext,
-  cams: Cameras,
-  out: OutputArrays,
-  soft_buf: wp.array1d[wp.uint32],
-  unsh_buf: wp.array1d[wp.uint32],
-  soft_meta: wp.array1d[wp.uint32],
-  sf_samples: int,
-  device: wp.Device,
-) -> None:
-  """Launches `make_filter_soft_shadows()` across all rendered cameras on `device` (CUDA or CPU)."""
-  from raywarp.core.trace.optix.device.thin_fast_rich_programs import make_filter_soft_shadows  # noqa: PLC0415
-
-  ncam = int(cams.nrender)
-  if ncam <= 0:
-    return
-  k_filt = make_filter_soft_shadows()
-  uniform_tiled = len(ctx.cameras.sizes) == ncam and len(set(ctx.cameras.sizes)) == 1
-  if uniform_tiled:
-    w0, h0 = ctx.cameras.sizes[0]
-    tx0 = (w0 + 7) // 8
-    ty0 = (h0 + 3) // 4
-    wp.launch(
-      k_filt,
-      dim=(ctx.nunit * ncam, ty0, tx0, 32),
-      inputs=[cams, soft_buf, unsh_buf, soft_meta, -ncam, 0, w0, h0, ctx.nray, sf_samples],
-      outputs=[out],
-      device=device,
-    )
-  else:
-    for ci, (wc, hc) in enumerate(ctx.cameras.sizes[:ncam]):
-      txc = (wc + 7) // 8
-      tyc = (hc + 3) // 4
-      wp.launch(
-        k_filt,
-        dim=(ctx.nunit, tyc, txc, 32),
-        inputs=[cams, soft_buf, unsh_buf, soft_meta, ci, ctx.cameras.adr[ci], wc, hc, ctx.nray, sf_samples],
-        outputs=[out],
-        device=device,
-      )

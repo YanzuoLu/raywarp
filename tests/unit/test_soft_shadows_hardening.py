@@ -138,7 +138,11 @@ def test_optix_trace_flags_bits_are_disjoint() -> None:
       seen[bit] = name
 
   _check_disjoint("Fast", {**thin, **fast})
-  rich_thin = {k: v for k, v in thin.items() if k != "THIN_DIRECT_SHADOW"}
+  # Wavefront-only bits (`THIN_DIRECT_SHADOW`, `THIN_MULTI_SPP`, `THIN_BAKE_MASK`) are never passed
+  # to `RichLaunchParams` and are reused by `RICH_VISIBLE_LIGHTS` / `RICH_SVGF` / `RICH_RAY_DOF`.
+  rich_thin = {
+    k: v for k, v in thin.items() if k not in ("THIN_DIRECT_SHADOW", "THIN_MULTI_SPP", "THIN_BAKE_MASK")
+  }
   rich_fast = {k: v for k, v in fast.items() if k != "FAST_ALPHA_BLEND"}
   _check_disjoint("Rich", {**rich_thin, **rich_fast, **rich})
 

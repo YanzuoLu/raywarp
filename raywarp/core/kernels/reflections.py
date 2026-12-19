@@ -53,7 +53,7 @@ from raywarp.core.kernels import lighting
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.rays import GeometryFields
-from raywarp.core.kernels.abi.structs import Params
+from raywarp.core.kernels.abi.structs import ReflectParamsFields
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.post.grading import color
 from raywarp.core.shade.lights import area as area_lights
@@ -110,9 +110,10 @@ def soft_clamp_vndf(
 
 
 @wp.func
-def trace_weight(
+@device_generic
+def trace_weight[P: ReflectParamsFields](
   # In:
-  p: Params,
+  p: P,
   perceptual_roughness: float,
 ) -> float:
   """w_r: 1 below the fade roughness, 0 above the maximum, linear in between."""
@@ -135,9 +136,10 @@ def core_share(
 
 
 @wp.func(inline=True)
-def shown_weight(
+@device_generic
+def shown_weight[P: ReflectParamsFields](
   # In:
-  p: Params,
+  p: P,
   lobes: Lobes,
   share: float,
 ) -> float:
@@ -164,9 +166,10 @@ def shown_weight(
 
 
 @wp.func(inline=True)
-def coat_shown_weight(
+@device_generic
+def coat_shown_weight[P: ReflectParamsFields](
   # In:
-  p: Params,
+  p: P,
   lobes: Lobes,
   share: float,
 ) -> float:
@@ -188,9 +191,10 @@ def coat_shown_weight(
 
 
 @wp.func(inline=True)
-def prepare_coat_ray(
+@device_generic
+def prepare_coat_ray[P: ReflectParamsFields](
   # In:
-  p: Params,
+  p: P,
   lobes: Lobes,
   outward: wp.vec3,
   coat_normal: wp.vec3,
@@ -217,9 +221,10 @@ def make_prepare_dominant_ray(*, anisotropy: bool, bound: int):
   field = toggles.bound_on(bound, high=True)
 
   @wp.func(inline=True)
-  def prepare_dominant_ray(
+  @device_generic
+  def prepare_dominant_ray[P: ReflectParamsFields](
     # In:
-    p: Params,
+    p: P,
     lobes: Lobes,
     outward: wp.vec3,
     normal: wp.vec3,

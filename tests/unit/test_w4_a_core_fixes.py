@@ -427,7 +427,9 @@ def test_k030_split_contract_and_soft_filter_edge_only() -> None:
       unsh_w = wp.array(unsh, dtype=wp.uint32, device=CPU)
       meta_w = wp.array(meta, dtype=wp.uint32, device=CPU)
 
-      k_base = thin_fast_rich_programs.make_filter_soft_shadows()
+      from raywarp.core.trace.optix import rich_post
+
+      k_base = rich_post.make_filter_soft_shadows()
       wp.launch(
         k_base,
         dim=(1, (h + 3) // 4, (w + 7) // 8, 32),

@@ -27,8 +27,9 @@ from raywarp.core.kernels.abi.output_layout import (
   OUT_RGB8,
   OUT_RGBA,
 )
-from raywarp.core.kernels.abi.structs import OutputArrays, f16s, rgb8s, u8s, u32s, vec3hs, vec3s
+from raywarp.core.kernels.abi.structs import OutputCore, f16s, rgb8s, u8s, u32s, vec3hs, vec3s
 from raywarp.core.kernels.abi.toggles import out_half, out_on
+from raywarp.core.kernels.generic import device_generic
 from raywarp.core.post.grading import color
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -62,9 +63,10 @@ def inline_exposure(
 
 
 @wp.func
-def write_display(
+@device_generic
+def write_display[O: OutputCore](
   # Out:
-  out: OutputArrays,
+  out: O,
   # In:
   worldid: int,
   adr: int,
@@ -115,9 +117,10 @@ def sqrt16(
 
 
 @wp.func
-def store_hdr(
+@device_generic
+def store_hdr[O: OutputCore](
   # Out:
-  out: OutputArrays,
+  out: O,
   # In:
   worldid: int,
   adr: int,
@@ -141,9 +144,10 @@ def store_hdr(
 
 
 @wp.func
-def coverage(
+@device_generic
+def coverage[O: OutputCore](
   # In:
-  out: OutputArrays,
+  out: O,
   covered: float,
   inv_samples: float,
 ) -> float:

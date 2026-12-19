@@ -268,8 +268,51 @@ def thin_geo_from(geo: WavefrontGeo) -> ThinGeo:
 
 
 @wp.struct
+class ThinShadowBatch:
+  """Slim shadow-batch struct embedded in `ThinLaunchParams` (`-228 B` vs `ShadowBatch`: omits
+  host/filter-only `primary_scale`, `soft_filter`, `soft_unsh`, `soft_geom`, `soft_pix_info`)."""
+
+  ray0: wp.array1d[wp.vec4]
+  weight: wp.array1d[wp.vec3]
+  meta: wp.array1d[wp.vec3i]
+  count: wp.array1d[wp.int32]
+  capacity: wp.int32
+  accum_hdr: wp.array1d[wp.vec3]
+  accum_direct: wp.array1d[wp.vec3]
+  accum_indirect: wp.array1d[wp.vec3]
+  budget_vis: wp.array1d[wp.vec3]
+  shadow_aov: wp.array1d[wp.float32]
+  soft_pen_param: wp.array1d[wp.vec4]
+  soft_pix_dst: wp.array1d[wp.int32]
+  soft_accum: wp.array1d[wp.vec3]
+  soft_pen_acc: wp.array1d[wp.vec2]
+  soft_state_bits: wp.array1d[wp.uint32]
+
+
+def thin_shadow_batch_from(sq: ShadowBatch) -> ThinShadowBatch:
+  """Copies the trace-side shadow queue fields from `ShadowBatch` into `ThinShadowBatch`."""
+  ts = ThinShadowBatch()
+  ts.ray0 = sq.ray0
+  ts.weight = sq.weight
+  ts.meta = sq.meta
+  ts.count = sq.count
+  ts.capacity = sq.capacity
+  ts.accum_hdr = sq.accum_hdr
+  ts.accum_direct = sq.accum_direct
+  ts.accum_indirect = sq.accum_indirect
+  ts.budget_vis = sq.budget_vis
+  ts.shadow_aov = sq.shadow_aov
+  ts.soft_pen_param = sq.soft_pen_param
+  ts.soft_pix_dst = sq.soft_pix_dst
+  ts.soft_accum = sq.soft_accum
+  ts.soft_pen_acc = sq.soft_pen_acc
+  ts.soft_state_bits = sq.soft_state_bits
+  return ts
+
+
+@wp.struct
 class ThinLaunchParams:
-  """Fixed `__constant__` launch parameters (~4.0 KB, well below OptiX's 8192 B cliff) shared by
+  """Fixed `__constant__` launch parameters (~4.1 KB, well below OptiX's 8192 B cliff) shared by
   every thin-trace OptiX program with zero global-memory struct indirection."""
 
   geo: ThinGeo
@@ -284,7 +327,7 @@ class ThinLaunchParams:
   face_normal: wp.array1d[wp.uint32]
   vis: VisBuffer
   closest_batch: ClosestBatch
-  shadow_batch: ShadowBatch
+  shadow_batch: ThinShadowBatch
   offset: wp.int64
   world_offset: int
   chunk_worlds: int
@@ -310,13 +353,19 @@ def thin_raygen_name(model: primary.CameraModel) -> str:
   return THIN_PRIMARY
 
 
-def thin_module_record() -> ModuleRecord:
-  """The single fixed `ModuleRecord` for the thin OptiX module (zero bound values, all primitive
-  types and opacity micromaps enabled once per driver)."""
+def thin_module_record(
+  *,
+  has_curves: bool = True,
+  has_custom: bool = True,
+  opacity_micromaps: bool = True,
+) -> ModuleRecord:
+  """`ModuleRecord` for the thin OptiX module specialized to scene primitive capabilities
+  (`has_curves`, `has_custom`, `opacity_micromaps`) so triangle-only scenes unlock pure-triangle
+  OptiX RT-core traversal."""
   return ModuleRecord(
-    has_curves=True,
-    has_custom=True,
-    opacity_micromaps=True,
+    has_curves=has_curves,
+    has_custom=has_custom,
+    opacity_micromaps=opacity_micromaps,
     max_registers=THIN_MAX_REGISTERS,
     bound=(),
   )
@@ -971,7 +1020,7 @@ def build_thin() -> wp.Module:  # noqa: C901, PLR0915  # single fixed OptiX modu
 
   @wp.func(inline=True)
   def _thin_scatter_soft(
-    sq: ShadowBatch, idx: int, weight: wp.vec3, vis: wp.vec3, t_blk: float
+    sq: ThinShadowBatch, idx: int, weight: wp.vec3, vis: wp.vec3, t_blk: float
   ):
     """OptiX-safe atomic scatter into Wavefront penumbra per-pixel accumulators."""
     if idx >= sq.soft_pix_dst.shape[0]:

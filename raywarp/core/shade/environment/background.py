@@ -16,9 +16,9 @@ import warp as wp
 
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
-from raywarp.core.kernels.abi.structs import EnvironmentArrays, Params, env_lookup
+from raywarp.core.kernels.abi.structs import EnvFields, EnvironmentArrays, Params, ParamsFields, env_lookup
 from raywarp.core.kernels.abi.tables import batched1d, exposure_at
-from raywarp.core.kernels.generic import specialize
+from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.kernels.surface import env_lod, env_radiance
 from raywarp.core.shade.environment import envmap
 from raywarp.core.shade.lights.pack import MAX_ENV_LOBES
@@ -30,9 +30,10 @@ type Background = Callable[[EnvironmentArrays, Params, int, wp.vec3, float, bool
 
 
 @wp.func
-def sun_disc(
+@device_generic
+def sun_disc[E: EnvFields](
   # Model:
-  env: EnvironmentArrays,
+  env: E,
   # In:
   worldid: int,
   direction: wp.vec3,
@@ -68,10 +69,11 @@ def make_background(f: Features):
   on = toggles.on(f)
 
   @wp.func
-  def background(
+  @device_generic
+  def background[E: EnvFields, P: ParamsFields](
     # Model:
-    env: EnvironmentArrays,
-    p: Params,
+    env: E,
+    p: P,
     # In:
     worldid: int,
     direction: wp.vec3,
