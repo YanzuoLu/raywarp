@@ -403,6 +403,8 @@ def probe(source: ImageSource, data: bytes | None = None) -> ImageInfo:
     if source.udim is not None:
       return _probe_udim(source, source.udim)
     return _probe_file(source, data)
+  except ImportError:
+    raise
   except Exception as e:  # noqa: BLE001 (any unreadable file becomes a reported 1x1 fallback)
     return _failed(f"{type(e).__name__}: {e}")
 
@@ -641,6 +643,8 @@ def decode_base(source: ImageSource, info: ImageInfo, data: bytes | None = None)
   if not error:
     try:
       base = _stored(_decode_pixels(source, info, data), shape, dtype)
+    except ImportError:
+      raise
     except Exception as e:  # noqa: BLE001 (any decode failure becomes a reported mid-grey image)
       error = f"{type(e).__name__}: {e}"
   if base is None:

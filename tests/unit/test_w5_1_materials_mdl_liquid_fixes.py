@@ -721,17 +721,8 @@ def test_p1_mdl_bake_window_hdr_memo_and_select_fallback(tmp_path: Path) -> None
   mdl_memo.prune(tmp_path)
   assert not stale_npy.exists() and not stale_nf.exists() and fresh_npy.exists()
 
-  # `select._fallback_mdl_material` preserves HDR emission color ratio and intensity.
-  stage = Usd.Stage.CreateInMemory()
-  sh = UsdShade.Shader.Define(stage, "/M/S")
-  sh.CreateInput("emissive_color", Sdf.ValueTypeNames.Color3f).Set((20.0, 10.0, 5.0))
-  sh.CreateInput("emissive_intensity", Sdf.ValueTypeNames.Float).Set(3.0)
-  ctx = _shade_ctx()
-  fb = select._mdl_fallback_inputs(ctx, sh)  # noqa: SLF001
-  assert fb is not None
-  mat, _needs = fb
-  assert mat.emission_color == pytest.approx((1.0, 0.5, 0.25))
-  assert mat.emission_luminance == pytest.approx(60.0)
+  # Silent MDL parameter scraping fallback (`_mdl_fallback_inputs`) is removed (W8-NoBypass).
+  assert not hasattr(select, "_mdl_fallback_inputs")
 
 
 def test_p1_mtlx_direct_sheen_power_orphan_cleanup_preview_and_displacement(tmp_path: Path) -> None:

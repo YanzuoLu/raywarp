@@ -1,10 +1,11 @@
 """Direct pxr-only reader for MaterialX `open_pbr_surface`, `standard_surface`, and `surface_unlit`.
 
-Converts common MaterialX USD shader networks (constants, image / tiledimage textures, UDIMs,
+Converts supported MaterialX USD shader networks (constants, image / tiledimage textures, UDIMs,
 normal maps, UV primvar / texcoord / place2d transforms, channel splits, and affine scale/bias)
 directly to canonical OpenPBR `Material` without requiring the `MaterialX` Python package or the
-MDL SDK. Used automatically when `MaterialX` is not installed or when MDL compilation fails on a
-supported MaterialX surface shader.
+MDL SDK. Soundness invariant: `can_convert(shader)` returns `True` only when every authored input
+and upstream node is handled without silent drops; otherwise it returns `False` so the full
+`materialx.py` + MDL SDK pipeline handles or validates the shader.
 """
 
 from __future__ import annotations
@@ -175,35 +176,48 @@ def _to_linear_color(
   return (r, g, b, *vals[3:])
 
 
-def _read_uv(ctx: ShadeContext | None, prim: Usd.Prim, depth: int) -> tuple[UvMatrix, int, str | None] | None:
+def _has_connected_input(ins: dict[str, UsdShade.Input], *names: str) -> bool:
+  """Whether any input in `names` is connected to a shader output."""
+  return any(k in ins and util.connected_output(ins[k]) is not None for k in names)
+
+
+def _read_uv(prim: Usd.Prim, depth: int) -> tuple[UvMatrix, int, str | None] | None:
   """Walks `texcoord` / `place2d` / `geompropvalue` upstream of an image node.
-  Returns `None` when `ND_place2d` uses `operationorder == 1` (TRS), deferring to full MaterialX."""
+  Returns `None` on exceeded depth, unrecognized UV nodes, `texcoord` index >= 2, unrecognized
+  `geompropvalue`, dynamic `place2d` parameters, or `place2d` `operationorder != 0`, deferring
+  to full MaterialX."""
   if depth > _MAX_DEPTH:
-    return _IDENTITY_UV, 0, None
+    return None
   node_id = str(UsdShade.Shader(prim).GetShaderId() or "")
   ins = util.shader_inputs(prim)
   if node_id.startswith("ND_geompropvalue"):
+    if _has_connected_input(ins, "geomprop"):
+      return None
     prop = util.input_value(ins, "geomprop")
     name = str(prop) if prop is not None else ""
     idx = uv_primvar_set(name)
     if idx is None:
-      if ctx is not None:
-        ctx.report.drop(f"mtlx.geomprop:{name or '?'}", prim)
-      return _IDENTITY_UV, 0, None
+      return None
     return _IDENTITY_UV, idx, name
   if node_id.startswith("ND_texcoord"):
+    if _has_connected_input(ins, "index"):
+      return None
     raw_idx = util.input_value(ins, "index")
     idx = int(util.as_float(raw_idx)) if raw_idx is not None else 0
-    return _IDENTITY_UV, 1 if idx == 1 else 0, None
+    if idx not in (0, 1):
+      return None
+    return _IDENTITY_UV, idx, None
   if node_id.startswith("ND_place2d"):
+    if _has_connected_input(ins, "operationorder", "scale", "rotate", "offset", "pivot"):
+      return None
     op_order = util.input_value(ins, "operationorder")
-    if op_order is not None and int(util.as_float(op_order)) == 1:
+    if op_order is not None and int(util.as_float(op_order)) != 0:
       return None
     uv, uv_set, uv_name = _IDENTITY_UV, 0, None
     if "texcoord" in ins:
       src = util.connected_output(ins["texcoord"])
       if src is not None:
-        upstream = _read_uv(ctx, src.GetPrim(), depth + 1)
+        upstream = _read_uv(src.GetPrim(), depth + 1)
         if upstream is None:
           return None
         uv, uv_set, uv_name = upstream
@@ -219,7 +233,7 @@ def _read_uv(ctx: ShadeContext | None, prim: Usd.Prim, depth: int) -> tuple[UvMa
     if px != 0.0 or py != 0.0:
       xf = compose_uv(uv_matrix((1.0, 1.0), 0.0, (px, py)), compose_uv(xf, uv_matrix((1.0, 1.0), 0.0, (-px, -py))))
     return compose_uv(xf, uv), uv_set, uv_name
-  return _IDENTITY_UV, 0, None
+  return None
 
 
 def _resolve_udim(ctx: ShadeContext, prim: Usd.Prim, template: str, attr: Usd.Attribute) -> UdimSet | None:
@@ -240,9 +254,40 @@ def _resolve_udim(ctx: ShadeContext, prim: Usd.Prim, template: str, attr: Usd.At
   return tiles
 
 
+def _image_wrap(ins: dict[str, UsdShade.Input]) -> tuple[int, int] | None:
+  """Reads `uaddressmode`/`vaddressmode`; returns `None` for any unrecognized or dynamic mode."""
+  if _has_connected_input(ins, "uaddressmode", "vaddressmode"):
+    return None
+  u_raw = util.input_value(ins, "uaddressmode")
+  v_raw = util.input_value(ins, "vaddressmode")
+  u_mode = str(u_raw) if u_raw is not None else ""
+  v_mode = str(v_raw) if v_raw is not None else ""
+  if (u_mode and u_mode not in _WRAPS) or (v_mode and v_mode not in _WRAPS):
+    return None
+  return (_WRAPS[u_mode] if u_mode else Wrap.REPEAT, _WRAPS[v_mode] if v_mode else Wrap.REPEAT)
+
+
+def _tiledimage_uv(ins: dict[str, UsdShade.Input], uv: UvMatrix) -> UvMatrix | None:
+  """Applies `ND_tiledimage_*` `uvtiling` / `uvoffset` to `uv`; returns `None` on dynamic inputs
+  or non-default `realworldimagesize` / `realworldtilesize`."""
+  if _has_connected_input(ins, "uvtiling", "uvoffset", "realworldimagesize", "realworldtilesize"):
+    return None
+  for rw_key in ("realworldimagesize", "realworldtilesize"):
+    rw_val = util.input_value(ins, rw_key)
+    if rw_val is not None and util.floats(rw_val) != (1.0, 1.0):
+      return None
+  tile = util.input_floats(ins, "uvtiling", (1.0, 1.0))
+  offset = util.input_floats(ins, "uvoffset", (0.0, 0.0))
+  tx, ty = (tile[0], tile[1]) if len(tile) >= 2 else (tile[0], tile[0])
+  ox, oy = (-offset[0], -offset[1]) if len(offset) >= 2 else (0.0, 0.0)
+  return compose_uv(uv_matrix((tx, ty), 0.0, (ox, oy)), uv)
+
+
 def _eval_image(ctx: ShadeContext | None, prim: Usd.Prim, node_id: str, *, color: bool) -> _Eval:
   """Reads an `ND_image_*` or `ND_tiledimage_*` node into a `_MtlxTex`."""
   ins = util.shader_inputs(prim)
+  if _has_connected_input(ins, "layer") or str(util.input_value(ins, "layer") or ""):
+    return _Eval(ok=False)
   path, tiles, file_attr = "", None, None
   if "file" in ins:
     v, file_attr = util.producing(ins["file"])
@@ -264,21 +309,21 @@ def _eval_image(ctx: ShadeContext | None, prim: Usd.Prim, node_id: str, *, color
   if "texcoord" in ins:
     src = util.connected_output(ins["texcoord"])
     if src is not None:
-      uv_res = _read_uv(ctx, src.GetPrim(), 1)
+      uv_res = _read_uv(src.GetPrim(), 1)
       if uv_res is None:
         return _Eval(ok=False)
       uv, uv_set, uv_name = uv_res
   if node_id.startswith("ND_tiledimage"):
-    tile = util.input_floats(ins, "uvtiling", (1.0, 1.0))
-    offset = util.input_floats(ins, "uvoffset", (0.0, 0.0))
-    tx, ty = (tile[0], tile[1]) if len(tile) >= 2 else (tile[0], tile[0])
-    ox, oy = (-offset[0], -offset[1]) if len(offset) >= 2 else (0.0, 0.0)
-    uv = compose_uv(uv_matrix((tx, ty), 0.0, (ox, oy)), uv)
+    tiled_uv = _tiledimage_uv(ins, uv)
+    if tiled_uv is None:
+      return _Eval(ok=False)
+    uv = tiled_uv
   if tiles is not None:
     cols, rows = tiles.grid
     uv = compose_uv(uv_matrix((1.0 / cols, 1.0 / rows)), uv)
-  ws = _WRAPS.get(str(util.input_value(ins, "uaddressmode") or ""), Wrap.REPEAT)
-  wt = _WRAPS.get(str(util.input_value(ins, "vaddressmode") or ""), Wrap.REPEAT)
+  wrap = _image_wrap(ins)
+  if wrap is None:
+    return _Eval(ok=False)
   is_color_node = color and ("color3" in node_id or "color4" in node_id)
   report = ctx.report if ctx is not None else LoadReport()
   space = util.colorspace_of(file_attr, report=report, where=prim) if is_color_node else ColorSpace.LIN_REC709
@@ -289,7 +334,7 @@ def _eval_image(ctx: ShadeContext | None, prim: Usd.Prim, node_id: str, *, color
       channel=channel,
       scale=(1.0, 1.0, 1.0, 1.0),
       bias=(0.0, 0.0, 0.0, 0.0),
-      wrap=(ws, wt),
+      wrap=wrap,
       colorspace=space,
       uv=uv,
       uv_set=uv_set,
@@ -417,7 +462,9 @@ def _eval_swizzle(ctx: ShadeContext | None, ins: dict[str, UsdShade.Input], *, c
 
 def _eval_normalmap(ctx: ShadeContext | None, ins: dict[str, UsdShade.Input], depth: int) -> _Eval:
   """Evaluates a tangent-space `ND_normalmap*` node, composing with any upstream texture affine."""
-  if str(util.input_value(ins, "space") or "tangent") == "object":
+  if _has_connected_input(ins, "space", "scale", "normal", "tangent"):
+    return _Eval(ok=False)
+  if str(util.input_value(ins, "space") or "tangent") != "tangent":
     return _Eval(ok=False)
   inner = _eval_input(ctx, ins.get("in"), color=False, depth=depth + 1)
   if not inner.ok or inner.tex is None or inner.tex.channel != CHANNEL_RGB:
@@ -456,7 +503,10 @@ def _eval_node(ctx: ShadeContext | None, attr: Usd.Attribute, *, color: bool, de
   if node_id.startswith("ND_normalmap"):
     return _eval_normalmap(ctx, ins, depth)
   if node_id.startswith(("ND_separate3_", "ND_separate4_")):
-    return _eval_channel(ctx, ins, _OUT_CHANNELS.get(attr.GetBaseName(), 0), depth)
+    ch = _OUT_CHANNELS.get(attr.GetBaseName())
+    if ch is None:
+      return _Eval(ok=False)
+    return _eval_channel(ctx, ins, ch, depth)
   if node_id.startswith("ND_extract_"):
     idx_val = util.input_value(ins, "index")
     ch = int(util.as_float(idx_val)) if idx_val is not None else 0
@@ -673,6 +723,10 @@ class _Builder:
     if ev.tex is not None:
       if normal_map.outward(ev.tex.scale, ev.tex.bias):
         self._bind(Slot.GEOMETRY_NORMAL, ev.tex, extra=extra)
+      else:
+        self.ok = False
+    elif ev.const is not None:
+      self.ok = False
 
   def opacity(self, name: str) -> None:
     """Reads scalar or color3 opacity and sets `AlphaMode.BLEND` when `< 1` or textured."""
@@ -867,17 +921,125 @@ def _read_unlit(b: _Builder) -> None:
   b.mat = with_flags(b.mat, MaterialFlags.UNLIT)
 
 
+# Exact MaterialX inputs handled by each direct surface reader (any other authored/connected
+# non-`ext:` / non-`DETAIL_NORMAL` input causes `can_convert` to return `False` so `materialx.py`
+# handles or validates & reports it with zero silent ignores).
+_OPEN_PBR_HANDLED: Final = frozenset({
+  "base_weight",
+  "base_color",
+  "base_diffuse_roughness",
+  "base_metalness",
+  "specular_weight",
+  "specular_color",
+  "specular_roughness",
+  "specular_ior",
+  "specular_roughness_anisotropy",
+  "transmission_weight",
+  "transmission_color",
+  "transmission_depth",
+  "transmission_scatter",
+  "transmission_scatter_anisotropy",
+  "transmission_dispersion_scale",
+  "transmission_dispersion_abbe_number",
+  "subsurface_weight",
+  "subsurface_color",
+  "subsurface_radius",
+  "subsurface_radius_scale",
+  "subsurface_scatter_anisotropy",
+  "coat_weight",
+  "coat_color",
+  "coat_roughness",
+  "coat_ior",
+  "coat_darkening",
+  "thin_film_weight",
+  "thin_film_thickness",
+  "thin_film_ior",
+  "fuzz_weight",
+  "fuzz_color",
+  "fuzz_roughness",
+  "emission_color",
+  "emission_luminance",
+  "geometry_opacity",
+  "geometry_thin_walled",
+  "geometry_normal",
+  "geometry_coat_normal",
+})
+
+_STANDARD_SURFACE_HANDLED: Final = frozenset({
+  "base",
+  "base_color",
+  "diffuse_roughness",
+  "metalness",
+  "specular",
+  "specular_color",
+  "specular_roughness",
+  "specular_IOR",
+  "specular_anisotropy",
+  "specular_rotation",
+  "transmission",
+  "transmission_color",
+  "transmission_depth",
+  "transmission_scatter",
+  "transmission_scatter_anisotropy",
+  "transmission_dispersion",
+  "subsurface",
+  "subsurface_color",
+  "subsurface_scale",
+  "subsurface_radius",
+  "subsurface_anisotropy",
+  "coat",
+  "coat_color",
+  "coat_roughness",
+  "coat_IOR",
+  "coat_affect_color",
+  "thin_film_thickness",
+  "thin_film_IOR",
+  "sheen",
+  "sheen_color",
+  "sheen_roughness",
+  "emission_color",
+  "emission",
+  "opacity",
+  "thin_walled",
+  "normal",
+  "coat_normal",
+})
+
+_UNLIT_HANDLED: Final = frozenset({
+  "emission_color",
+  "emission",
+  "opacity",
+})
+
+
+def _has_unhandled_inputs(inputs: dict[str, UsdShade.Input], handled: frozenset[str]) -> bool:
+  """Whether `inputs` contains any authored/connected MaterialX input outside `handled` and
+  raywarp's `ext:*` / `DETAIL_NORMAL` extension inputs."""
+  for name, inp in inputs.items():
+    if name in handled or name == DETAIL_NORMAL or name.startswith("ext:"):
+      continue
+    if inp.GetAttr().HasAuthoredValue() or inp.HasConnectedSource():
+      return True
+  return False
+
+
 def _populate(ctx: ShadeContext | None, shader: UsdShade.Shader) -> _Builder | None:
   """Builds an uncommitted `_Builder` for `shader`, or `None` when not directly convertible."""
   node_id = str(shader.GetShaderId() or "")
   if node_id.startswith(_OPEN_PBR_PREFIX):
     b = _Builder(ctx, shader, Material())
+    if _has_unhandled_inputs(b.inputs, _OPEN_PBR_HANDLED):
+      return None
     _read_open_pbr(b)
   elif node_id.startswith(_STANDARD_SURFACE_PREFIX):
     b = _Builder(ctx, shader, _STANDARD_SURFACE_DEFAULT)
+    if _has_unhandled_inputs(b.inputs, _STANDARD_SURFACE_HANDLED):
+      return None
     _read_standard_surface(b)
   elif node_id.startswith(MTLX_UNLIT):
     b = _Builder(ctx, shader, Material())
+    if _has_unhandled_inputs(b.inputs, _UNLIT_HANDLED):
+      return None
     _read_unlit(b)
   else:
     return None

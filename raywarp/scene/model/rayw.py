@@ -74,7 +74,7 @@ _MAX_CODEC_THREADS: Final = 32
 
 # What a freshness check compares with the files now: every dependency or the source (`fresh`).
 type Verify = Literal["files", "source"]
-# Opt-in block compression mode for `save` ("auto" / True uses lz4.block if installed, else zlib).
+# Opt-in block compression mode for `save` ("auto" / True always uses portable stdlib zlib).
 type Compression = Literal["none", "auto", "lz4", "zlib"]
 # Array layout of a file: name -> [dtype string, shape, byte offset].
 type Layout = dict[str, tuple[str, list[int], int]]
@@ -241,8 +241,8 @@ def _resolve_codec(compress: bool | Compression) -> str | None:
   """Resolves `compress` to a header codec tag (`CODEC_LZ4` / `CODEC_ZLIB`) or None."""
   if compress is False or compress == "none":
     return None
-  if compress is True or compress == "auto":
-    return CODEC_LZ4 if _lz4_block_fns() is not None else CODEC_ZLIB
+  if compress is True or compress in ("auto", "zlib"):
+    return CODEC_ZLIB
   if compress == "lz4":
     if _lz4_block_fns() is None:
       raise ImportError(
@@ -250,8 +250,6 @@ def _resolve_codec(compress: bool | Compression) -> str | None:
         "(or pass compress=True / compress='zlib' for stdlib zlib chunked compression)"
       )
     return CODEC_LZ4
-  if compress == "zlib":
-    return CODEC_ZLIB
   raise ValueError(f"rayw.save: invalid compress mode {compress!r} (expected bool or 'none'/'auto'/'lz4'/'zlib')")
 
 
@@ -427,9 +425,9 @@ def save(
   `write`: arrays the caller writes itself, name -> `fn(writer)` (e.g. the texel blob, decoded
   straight into the file); `arrays` holds them as placeholders of their final dtype and shape
   (the first one's at most: it is laid out last and may `Writer.shrink`). `compress`: False /
-  "none" writes uncompressed 256-byte aligned zero-copy mmap arrays (default); True / "auto"
-  writes independent `block_size`-byte blocks with `lz4.block` when installed else stdlib `zlib`
-  level 1; "lz4" / "zlib" force a specific codec. The partial file is deleted on error.
+  "none" writes uncompressed 256-byte aligned zero-copy mmap arrays (default); True / "auto" /
+  "zlib" writes independent `block_size`-byte blocks with portable stdlib `zlib` level 1; "lz4"
+  forces `lz4.block` (requires `lz4`). The partial file is deleted on error.
   """
   codec = _resolve_codec(compress)
   if codec is not None:

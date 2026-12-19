@@ -3,8 +3,8 @@ extra): every layout and compression it reads (scan-line, tiled, multi-part: the
 
 The image is the data window. Channels: R, G, B (A) -> RGB(A), Y -> grey, else the first
 channels in the file's (alphabetical) order. A file whose decoded channels are all HALF is stored
-as float16 (it holds them exactly), else float32. Without the package an EXR is rejected at
-probe, reported `texture.exr.openexr_missing`.
+as float16 (it holds them exactly), else float32. Without the package an EXR raises `ImportError`
+at probe or decode.
 """
 
 from __future__ import annotations
@@ -60,10 +60,10 @@ def _require() -> None:
   """Raises without the OpenEXR package.
 
   Raises:
-    ValueError: `texture.exr.openexr_missing: ...`.
+    ImportError: when the `OpenEXR` package is not installed.
   """
   if importlib.util.find_spec("OpenEXR") is None:
-    raise ValueError("texture.exr.openexr_missing: EXR images are decoded by the OpenEXR package (pip install openexr)")
+    raise ImportError("OpenEXR is required to decode EXR images (install raywarp[usd] or pip install openexr)")
 
 
 def _source(path: str) -> str | io.BytesIO:
@@ -75,7 +75,8 @@ def read_header(path: str) -> Header:
   """The header of EXR file `path` (its first part).
 
   Raises:
-    ValueError: without the OpenEXR package, for a sub-sampled channel or an empty data window.
+    ImportError: without the OpenEXR package.
+    ValueError: for a sub-sampled channel or an empty data window.
   """
   _require()
   import OpenEXR  # noqa: PLC0415 (optional dependency: the usd extra)
