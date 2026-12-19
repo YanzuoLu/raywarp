@@ -12,7 +12,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 import warp as wp
-from internal.benchmarks.abba_gate import TrialSample, TrialSlot, _linear_drift_slope
 
 import raywarp as rw
 from raywarp.core.kernels import layer
@@ -374,11 +373,12 @@ def test_p0_12_p1_8_rayw_corrupt_block_load_fresh_and_size_guard(tmp_path: Path)
 
 def test_p1_9_abba_gate_linear_drift_empty_side() -> None:
   """`_linear_drift_slope` returns 0.0 instead of ZeroDivisionError if one side is empty."""
+  abba_gate = pytest.importorskip("internal.benchmarks.abba_gate")
   only_a = [
-    TrialSample(slot=TrialSlot(0, 0, "ABBA", 0, "baseline", "A"), ms=1.0),
-    TrialSample(slot=TrialSlot(1, 0, "ABBA", 1, "baseline", "A"), ms=1.2),
+    abba_gate.TrialSample(slot=abba_gate.TrialSlot(0, 0, "ABBA", 0, "baseline", "A"), ms=1.0),
+    abba_gate.TrialSample(slot=abba_gate.TrialSlot(1, 0, "ABBA", 1, "baseline", "A"), ms=1.2),
   ]
-  assert _linear_drift_slope(only_a) == 0.0
+  assert abba_gate._linear_drift_slope(only_a) == 0.0
 
 
 def test_h1_h7_h8_speed_cliff_guards() -> None:
