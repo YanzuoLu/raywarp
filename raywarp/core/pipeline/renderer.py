@@ -1473,8 +1473,12 @@ class Renderer[S](RendererControls[S]):
     active: wp.array[wp.int32, [int]] | None = None,
     warmup: int = 0,
     repeats: int = 1,
+    attribute: bool = False,
+    attribution: profiler.AttributionMode | None = None,
+    ptx: bool = False,
+    graph: bool = False,
   ) -> profiler.RenderProfile:
-    """Profiles per-pass frame timings, launch counts, and VRAM hierarchy.
+    """Profiles per-pass frame timings, dispatch tier, feature attribution, VRAM, and PTX spills.
 
     Executes `warmup` unmeasured frames followed by `repeats` measured eager frames, timing each
     pipeline stage via CUDA events on GPU or wall-clock `perf_counter` on CPU. Normal `render()`
@@ -1486,12 +1490,44 @@ class Renderer[S](RendererControls[S]):
       active: optional active world id list (as in `render`).
       warmup: number of unmeasured warmup frames (>= 0).
       repeats: number of measured frames averaged into the returned profile (>= 1).
+      attribute: shorthand for `attribution="ablation"` (runs a controlled incremental feature
+        ablation ladder and restores exact caller settings/outputs afterwards).
+      attribution: `"passes"` (zero extra renders, default), `"ablation"`, or `"none"`.
+      ptx: when True, audits OptiX PTX `.local` stack spills, `vprintf`, `call.uni`, and
+        `LaunchParams` struct sizes.
+      graph: when True on CUDA, captures and times a CUDA Graph replay to measure host launch
+        overhead (`eager_wall_ms - graph_ms`). Gracefully ignored (`None`) on CPU.
 
     Returns:
-      `profiler.RenderProfile` with per-pass timings, launch counts, VRAM breakdown, `.to_dict()`,
-      and `.summary()`.
+      `profiler.RenderProfile` with per-pass timings, launch counts, execution tier & fallback
+      reasons, deduplicated 10-category VRAM breakdown, feature attribution, ranked tuning
+      recommendations, `.summary()`, `.to_dict()`, `.to_json()`, `.to_chrome_trace()`, and
+      `.diff()`.
     """
-    return profiler.profile_renderer(self, sim, seed=seed, active=active, warmup=warmup, repeats=repeats)
+    return profiler.profile_renderer(
+      self,
+      sim,
+      seed=seed,
+      active=active,
+      warmup=warmup,
+      repeats=repeats,
+      attribute=attribute,
+      attribution=attribution,
+      ptx=ptx,
+      graph=graph,
+    )
+
+  def explain_dispatch(self) -> profiler.DispatchExplanation:
+    """Returns the resolved execution tier (`inline_fast`, `inline_rich`, `wavefront`,
+    `software_fast`, or `software_rich`) and exact Wavefront fallback reasons without rendering."""
+    self._check_open("explain_dispatch")
+    return profiler.explain_dispatch(self.context(), backend=self.features.traversal)
+
+  @staticmethod
+  def profile_ptx(*, include_disk_cache: bool = True) -> profiler.PtxAudit:
+    """Audits loaded/cached OptiX PTX `.local` spills, `vprintf`, `call.uni`, and `LaunchParams`
+    constant-memory struct budgets (gracefully reports CPU / unavailable status)."""
+    return profiler.profile_ptx(include_disk_cache=include_disk_cache)
 
   def _replayed(self) -> None:
     """Counts a frame of a `capture` graph's replay (`graph.Replayable`; `camera_info`'s frame

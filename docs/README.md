@@ -51,7 +51,8 @@ See it first: the [Demo gallery](gallery.md) features 1080p photorealistic studi
 | [Settings](settings.md) | `FAST` / `BALANCED` / `QUALITY` presets, Opt-In Neural TSR, Pre-TAA Contact AO, `shadows.max_casters`, and every field |
 | [Outputs](robotics.md#outputs-what-you-can-request-and-what-it-costs) | all 18 AOVs: layout, dtype, meaning, cost |
 | [Cameras](scenes.md#cameras) | pinhole, orthographic, OpenCV, fisheye, F-Theta, Double Sphere, thin-lens DoF, mounts |
-| [Performance and kernels](performance.md) | 6-GPU arch tuning, `K030` 2-launch glass, AST-scoped PTX caches, pinned D2H, `raywarp warmup`, profiling |
+| [Performance and kernels](performance.md) | 6-GPU arch tuning, `K030` 2-launch glass, AST-scoped PTX caches, pinned D2H, `raywarp warmup` |
+| [Profiling & bottleneck analysis](profiling.md) | `r.profile(attribute=True, ptx=True, graph=True)`, deduplicated VRAM, fallback reasons, diffs, fleet & scaling sweeps |
 | [Install](install.md) | extras, all 6 supported GPU architectures (`sm_75..120`), `raywarp warmup`, CPU, offline setups |
 | [Command line](cli.md) | `raywarp`: `info`, `warmup`, `view`, `record`, `convert`, `prepare`, `cache` |
 | [Benchmark](benchmark.md) | `python -m benchmarks.run`, 6-GPU architecture matrix, Wave-4/5 speedups, and cross-renderer comparisons |

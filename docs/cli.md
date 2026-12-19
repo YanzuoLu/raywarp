@@ -20,6 +20,7 @@ raywarp view helmet.rayw                                        # prints the vie
 | --- | --- |
 | `raywarp info [--device cuda]` | prints the GPU, compute capability, RT cores, NVIDIA driver, OptiX status, Warp version, the traversal `"auto"` picks, and cache paths |
 | `raywarp warmup [--device cuda:0 --backend auto\|optix\|software --rich]` | compiles and caches `thin_wavefront`, `thin_fast`, post kernels (`fxaa`, `tsr`, `decals`), and (with `--rich`) `rich_refl` / `K030` `rich_glass` / `rich_spp` (or parallelized `sw_fast_pbr_*`) with canonical bound words and per-arch register caps into `~/.cache/raywarp` and `~/.cache/warp` |
+| `raywarp profile [SCENE \| --diff A.json B.json \| --ptx]` | profiles per-stage timings, feature attribution (`--attribute`), deduplicated VRAM, PTX spills (`--ptx`), CUDA graph host overhead (`--graph`), Chrome/Perfetto traces (`--chrome-trace`), and before/after diffs ([profiling](profiling.md)) |
 | `raywarp view [SCENE ...] [--scenes-dir DIR]` | launches the [web viewer](#web-viewer) for `.rayw`, USD, glTF, and MJCF files |
 | `raywarp record SCENE OUT.mp4 [--frames 150 --fps 30 --size 1024x576 --worlds 1 --orbit 360 --settings default\|fast]` | renders an MP4 with the camera orbiting the scene's opening view; multiple worlds render as a mosaic ([recording](recording.md)) |
 | `raywarp convert IN.gltf OUT.usdc` | converts a glTF 2.0 asset (`.gltf` / `.glb`) to a USD stage (`.usd` / `.usda` / `.usdc`) for external USD tools (needs `raywarp[gltf,usd]`; direct loading via `rw.formats.gltf.load` reads glTF directly without USD) |
@@ -81,4 +82,5 @@ Frames stream as JPEGs over one WebSocket on the same port. Throughput tracks th
 - [Install](install.md): extras, supported GPUs, and `raywarp warmup`
 - [Recording video](recording.md): `raywarp record` and GPU NVENC recording from Python
 - [Performance and kernels](performance.md): split-PTX architecture, caches, and first frames
+- [Profiling and bottleneck analysis](profiling.md): `Renderer.profile`, `raywarp profile`, attribution, VRAM, and diffs
 - [Scenes](scenes.md): supported scene formats and material mapping

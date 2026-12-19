@@ -7,9 +7,10 @@ focused, acyclic module shared by both `wavefront.py` and `gi_rays.py`.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import weakref
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, final
 
 import numpy as np
 import warp as wp
@@ -877,3 +878,459 @@ def can_use_sw_inline_fast(  # noqa: C901 (feature/output dispatch gate for inli
     if any(int(t) in _SW_FAST_EXOTIC_MESH_TYPES for t in eff.shape_types):
       return False
   return True
+
+
+# --- Execution tier & Wavefront fallback explainer (zero hot-path overhead) ----------------------
+
+type ExecutionTier = Literal["inline_fast", "inline_rich", "wavefront", "software_fast", "software_rich"]
+
+
+@final
+@dataclasses.dataclass(frozen=True, slots=True)
+class DispatchExplanation:
+  """Selected execution tier and active gate reasons for a `FrameContext`.
+
+  Attributes:
+    backend: active traversal backend (`"optix"` or `"software"`).
+    tier: resolved execution tier (`"inline_fast"`, `"inline_rich"`, `"wavefront"`,
+      `"software_fast"`, or `"software_rich"`).
+    fallback_reasons: every active gate that disqualified inline fast/rich execution (empty unless
+      `tier == "wavefront"`).
+    rich_reasons: every active feature that promoted execution from `"inline_fast"` /
+      `"software_fast"` into `"inline_rich"` / `"software_rich"`.
+  """
+
+  backend: str
+  tier: ExecutionTier
+  fallback_reasons: tuple[str, ...] = ()
+  rich_reasons: tuple[str, ...] = ()
+
+  @property
+  def is_wavefront_fallback(self) -> bool:
+    """Whether the frame fell back to multi-stage Wavefront execution."""
+    return self.tier == "wavefront"
+
+  def to_dict(self) -> dict[str, object]:
+    """Serialises the dispatch explanation into a JSON-compatible dictionary."""
+    return {
+      "backend": self.backend,
+      "tier": self.tier,
+      "is_wavefront_fallback": self.is_wavefront_fallback,
+      "fallback_reasons": list(self.fallback_reasons),
+      "rich_reasons": list(self.rich_reasons),
+    }
+
+  def summary(self) -> str:
+    """One-line human-readable tier and fallback summary."""
+    if self.fallback_reasons:
+      reasons = ", ".join(self.fallback_reasons)
+      return f"{self.tier} (backend={self.backend}; wavefront fallback: {reasons})"
+    if self.rich_reasons:
+      reasons = ", ".join(self.rich_reasons)
+      return f"{self.tier} (backend={self.backend}; rich triggers: {reasons})"
+    return f"{self.tier} (backend={self.backend})"
+
+
+def _optix_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of inline_fast_tier gates)
+  ctx: FrameContext,
+  *,
+  out_bits: int,
+  max_rays_per_caster: int,
+  n_casters: int,
+  has_optix_tracer: bool,
+) -> tuple[str, ...]:
+  """Collects every active gate in `inline_fast_tier` that disqualifies OptiX inline execution."""
+  reasons: list[str] = []
+  if not has_optix_tracer:
+    reasons.append("no_optix_tracer")
+  eff = ctx.effective
+  s = ctx.settings
+  if ctx.camera_model == primary.BUNDLE:
+    reasons.append("bundle_camera")
+  has_flex = ctx.scene.deformables.count > 0
+  if has_flex and any(int(d) == 1 for d in ctx.scene.deformables.dim):
+    reasons.append("flex_1d_curves")
+  if eff.world_optics:
+    reasons.append("world_optics")
+  if eff.counters:
+    reasons.append("counters")
+  if (out_bits & _INLINE_SPLIT_AOV_BITS) != 0:
+    split_names: list[str] = []
+    if out_bits & OUT_DIRECT:
+      split_names.append("direct")
+    if out_bits & OUT_INDIRECT:
+      split_names.append("indirect")
+    if out_bits & OUT_SHADOW:
+      split_names.append("shadow")
+    reasons.append(f"split_lighting_aovs ({','.join(split_names)})")
+
+  has_motion = ctx.history is not None or eff.motion
+  if not eff.any_rgb:
+    if has_motion:
+      reasons.append("geometry_only_motion")
+    if s.aa.spp != 1:
+      reasons.append(f"geometry_only_spp (spp={s.aa.spp})")
+    return tuple(reasons)
+
+  if eff.unlit:
+    reasons.append("unlit")
+  if s.aa.spp < 1:
+    reasons.append(f"invalid_spp (spp={s.aa.spp})")
+  if s.aa.spp > 1 and s.aa.fxaa_enabled():
+    reasons.append("multi_spp_fxaa")
+  if s.post.sss_strength > 0.0:
+    reasons.append("sss")
+  if s.svgf_enabled():
+    reasons.append("svgf")
+  if s.rtao_enabled():
+    reasons.append("rtao")
+  if has_motion and s.aa.spp > 1:
+    reasons.append("motion_multi_spp")
+  if s.gi.basis:
+    reasons.append("gi_basis")
+  if s.reflections.enabled:
+    if s.reflections.mode != "dominant":
+      reasons.append(f"reflections_mode ({s.reflections.mode})")
+    if s.reflections.shadows not in ("off", "sun"):
+      reasons.append(f"reflections_shadows ({s.reflections.shadows})")
+  if eff.glossy > 1:
+    reasons.append(f"glossy_bounces ({eff.glossy})")
+  if eff.reflection_shadows > 1:
+    reasons.append("reflection_shadows_all")
+  has_light_grid = eff.culling
+  if ctx.scene.nlight > thin_fast_programs.MAX_FAST_LIGHTS and not has_light_grid:
+    reasons.append(f"light_count (nlight={ctx.scene.nlight} > {thin_fast_programs.MAX_FAST_LIGHTS}, no light_grid)")
+  if (
+    eff.light_cap > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX
+    or eff.hit_light_cap > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX
+  ) and (has_light_grid or ctx.scene.nlight > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX):
+    reasons.append(
+      f"light_cap (cap={eff.light_cap}, hit_cap={eff.hit_light_cap} > {thin_fast_rich_programs.RICH_LIGHT_CAP_MAX})"
+    )
+  if eff.fog:
+    reasons.append("fog")
+  if eff.fuzz:
+    reasons.append("fuzz")
+  if eff.specular_anisotropy:
+    reasons.append("specular_anisotropy")
+  if eff.coat_normal:
+    reasons.append("coat_normal")
+  if eff.coat_normal_map:
+    reasons.append("coat_normal_map")
+  if eff.detail_normal:
+    reasons.append("detail_normal")
+  if eff.layered_maps:
+    reasons.append("layered_maps")
+  if eff.diffuse_roughness_map:
+    reasons.append("diffuse_roughness_map")
+  if eff.specular_curve:
+    reasons.append("specular_curve")
+  if eff.unlit_emission:
+    reasons.append("unlit_emission")
+  if eff.area_lights and s.shadows.area_rays > 0:
+    reasons.append(f"area_shadow_rays ({s.shadows.area_rays})")
+  if eff.ies:
+    reasons.append("ies_profiles")
+  if eff.textured_lights:
+    reasons.append("textured_lights")
+  if eff.light_linking or ctx.tables.linking_active:
+    reasons.append("light_linking")
+  if ctx.light_bvh is not None:
+    reasons.append("light_bvh")
+  if eff.shadows and eff.budget > 0:
+    reasons.append(f"shadow_budget (casters={n_casters} > max={eff.budget})")
+  if eff.shadow_samples > thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES:
+    reasons.append(f"shadow_samples ({eff.shadow_samples} > {thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES})")
+  if max_rays_per_caster > thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES:
+    reasons.append(
+      f"max_rays_per_caster ({max_rays_per_caster} > {thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES})"
+    )
+  if ctx.tables.surface_ext is not None:
+    reasons.append("surface_ext")
+
+  has_full_glass = (
+    eff.transmissive
+    or eff.refraction
+    or eff.glass_shapes
+    or eff.translucent_shadows
+    or eff.tinted_shadows
+    or eff.world_optics
+  )
+  has_glass = has_full_glass or eff.transparency
+  if s.aa.spp > 1 and has_glass:
+    reasons.append("multi_spp_glass")
+  return tuple(reasons)
+
+
+def _optix_rich_reasons(  # noqa: C901 (exhaustive mirror of inline_fast_tier rich triggers)
+  ctx: FrameContext,
+  *,
+  out_bits: int,
+  has_reflective: bool,
+  max_rays_per_caster: int,
+) -> tuple[str, ...]:
+  """Collects every active trigger that routes OptiX inline execution to `inline_rich`."""
+  eff = ctx.effective
+  s = ctx.settings
+  reasons: list[str] = []
+  is_dist = ctx.camera_model == primary.DISTORTION
+  has_extra_aovs = (out_bits & _RICH_EXTRA_AOV_BITS) != 0
+  has_motion = ctx.history is not None or eff.motion
+  has_cutout = eff.alpha_cutout or eff.opacity_map
+  has_ray_rs = s.sensor.ray_rolling_shutter and s.sensor.rolling_shutter > 0.0
+  has_dof_ray = s.post.dof_mode == "ray" and s.post.dof_aperture > 0.0
+
+  if is_dist:
+    reasons.append("distortion_camera")
+  if has_extra_aovs:
+    reasons.append("extra_aovs")
+  if has_cutout:
+    reasons.append("alpha_cutout")
+  if has_ray_rs:
+    reasons.append("ray_rolling_shutter")
+  if has_dof_ray:
+    reasons.append("ray_dof")
+  if not eff.any_rgb:
+    return tuple(reasons)
+
+  if s.aa.spp > 1:
+    reasons.append(f"multi_spp (spp={s.aa.spp})")
+  has_full_glass = (
+    eff.transmissive
+    or eff.refraction
+    or eff.glass_shapes
+    or eff.translucent_shadows
+    or eff.tinted_shadows
+    or eff.world_optics
+  )
+  if has_full_glass:
+    reasons.append("glass_transmission")
+  if (
+    (eff.glossy > 0 and has_reflective)
+    or ctx.local_probes is not None
+    or (ctx.params.lighting_flags & kernel_structs.FLAG_LOCAL_PROBES) != 0
+  ):
+    reasons.append("reflections")
+  if eff.area_lights:
+    reasons.append("area_lights")
+  if eff.visible_lights and s.lighting.visible_lights:
+    reasons.append("visible_lights")
+  if eff.specular_weight:
+    reasons.append("specular_weight")
+  if eff.diffuse_roughness:
+    reasons.append("diffuse_roughness")
+  if eff.culling:
+    reasons.append("light_grid")
+  if 0 < eff.light_cap < ctx.scene.nlight:
+    reasons.append(f"light_cap ({eff.light_cap}/{ctx.scene.nlight})")
+  if eff.light_panels:
+    reasons.append("light_panels")
+  if eff.textures and eff.anisotropy > 1:
+    reasons.append(f"anisotropic_textures ({eff.anisotropy}x)")
+  if eff.flex_materials:
+    reasons.append("flex_materials")
+  if eff.shadows and (eff.shadow_samples > 1 or max_rays_per_caster > 1 or s.soft_shadow_filter()):
+    reasons.append(f"soft_shadows (filter={s.shadows.filter}, samples={eff.shadow_samples})")
+  if has_motion:
+    reasons.append("taa_or_motion")
+  return tuple(reasons)
+
+
+def _software_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of can_use_sw_inline_fast gates)
+  ctx: FrameContext,
+  *,
+  out_bits: int,
+  n_casters: int,
+  has_reflective: bool,
+  max_rays_per_caster: int,
+) -> tuple[str, ...]:
+  """Collects every active gate in `can_use_sw_inline_fast` that disqualifies software inline."""
+  eff = ctx.effective
+  s = ctx.settings
+  reasons: list[str] = []
+  if ctx.scene.deformables.count > 0:
+    reasons.append("deformables")
+  if s.post.dof_mode == "ray" and s.post.dof_aperture > 0.0:
+    reasons.append("ray_dof")
+  if s.sensor.ray_rolling_shutter and s.sensor.rolling_shutter > 0.0:
+    reasons.append("ray_rolling_shutter")
+  if eff.any_rgb and eff.unlit:
+    reasons.append("unlit")
+  if not eff.any_rgb and (out_bits & (OUT_DEPTH | OUT_SEG | OUT_RICH_AOVS)) == 0:
+    reasons.append("unsupported_geometry_only_outputs")
+  if s.aa.spp < 1:
+    reasons.append(f"invalid_spp (spp={s.aa.spp})")
+  if ctx.camera_model not in (primary.PINHOLE, primary.DISTORTION):
+    reasons.append("bundle_camera")
+  if s.aa.spp > 1 and s.aa.fxaa_enabled():
+    reasons.append("multi_spp_fxaa")
+  if s.gi.basis:
+    reasons.append("gi_basis")
+  if s.svgf_enabled():
+    reasons.append("svgf")
+  if s.rtao_enabled():
+    reasons.append("rtao")
+  if eff.counters:
+    reasons.append("counters")
+  if ctx.local_probes is not None or s.reflections.local_probes is not False or (
+    ctx.params.lighting_flags & kernel_structs.FLAG_LOCAL_PROBES
+  ) != 0:
+    reasons.append("local_probes")
+  if ctx.tables.surface_ext is not None:
+    reasons.append("surface_ext")
+  if s.post.sss_strength > 0.0:
+    reasons.append("sss")
+  if (out_bits & (OUT_DIRECT | OUT_INDIRECT | OUT_SHADOW)) != 0:
+    reasons.append("split_lighting_aovs")
+  has_motion = ctx.history is not None or eff.motion
+  if has_motion and (s.aa.spp > 1 or not eff.any_rgb or ctx.history is None):
+    reasons.append("unsupported_motion_mode")
+  if (out_bits & OUT_FLOW_STATUS) != 0 and ctx.history is None:
+    reasons.append("flow_status_without_history")
+  if eff.alpha_cutout or eff.opacity_map:
+    reasons.append("alpha_cutout")
+  if eff.world_optics:
+    reasons.append("world_optics")
+  if not eff.any_rgb:
+    return tuple(reasons)
+
+  has_light_grid = bool(eff.culling)
+  if ctx.scene.nlight > SW_FAST_MAX_LIGHTS and not has_light_grid:
+    reasons.append(f"light_count (nlight={ctx.scene.nlight} > {SW_FAST_MAX_LIGHTS}, no light_grid)")
+  if (
+    eff.light_cap > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX
+    or eff.hit_light_cap > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX
+  ) and (has_light_grid or ctx.scene.nlight > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX):
+    reasons.append(
+      f"light_cap (cap={eff.light_cap}, hit_cap={eff.hit_light_cap} > {thin_fast_rich_programs.RICH_LIGHT_CAP_MAX})"
+    )
+  if ctx.light_bvh is not None:
+    reasons.append("light_bvh")
+  if ctx.tables.linking_active or eff.light_linking:
+    reasons.append("light_linking")
+  if s.shadows.area_rays > 0:
+    reasons.append(f"area_shadow_rays ({s.shadows.area_rays})")
+  if s.shadow_temporal_compaction():
+    reasons.append("shadow_temporal_compaction")
+  if eff.fog:
+    reasons.append("fog")
+  if eff.ies:
+    reasons.append("ies_profiles")
+  if eff.textured_lights:
+    reasons.append("textured_lights")
+  if eff.diffuse_roughness_map:
+    reasons.append("diffuse_roughness_map")
+  if eff.specular_curve:
+    reasons.append("specular_curve")
+  if eff.unlit_emission:
+    reasons.append("unlit_emission")
+  if eff.specular_anisotropy:
+    reasons.append("specular_anisotropy")
+  if eff.fuzz:
+    reasons.append("fuzz")
+  if eff.coat_normal_map:
+    reasons.append("coat_normal_map")
+  if eff.detail_normal:
+    reasons.append("detail_normal")
+  if eff.layered_maps:
+    reasons.append("layered_maps")
+  if eff.glossy > 1:
+    reasons.append(f"glossy_bounces ({eff.glossy})")
+  if eff.reflection_shadows > 1:
+    reasons.append("reflection_shadows_all")
+  if eff.shadows and eff.budget > 0:
+    reasons.append(f"shadow_budget (casters={n_casters} > max={eff.budget})")
+  if eff.shadow_samples > thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES:
+    reasons.append(f"shadow_samples ({eff.shadow_samples} > {thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES})")
+  if s.reflections.enabled:
+    if s.reflections.mode != "dominant":
+      reasons.append(f"reflections_mode ({s.reflections.mode})")
+    if s.reflections.shadows not in ("off", "sun"):
+      reasons.append(f"reflections_shadows ({s.reflections.shadows})")
+  if eff.shadows and n_casters > 0 and max_rays_per_caster > thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES:
+    reasons.append(
+      f"max_rays_per_caster ({max_rays_per_caster} > {thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES})"
+    )
+  mode, _, _ = sw_fast_mode(ctx, has_reflective=has_reflective, out_bits=out_bits)
+  if mode in ("refl", "glass") and any(int(t) in _SW_FAST_EXOTIC_MESH_TYPES for t in eff.shape_types):
+    reasons.append("sw_rich_exotic_shapes")
+  return tuple(reasons)
+
+
+def explain_fallback(
+  ctx: FrameContext,
+  *,
+  backend: str | None = None,
+  out_bits: int | None = None,
+  has_reflective: bool | None = None,
+  max_rays_per_caster: int | None = None,
+  has_optix_tracer: bool | None = None,
+) -> tuple[str, ...]:
+  """Returns the exact list of active gates disqualifying inline fast/rich execution for `ctx`.
+
+  An empty tuple means `ctx` runs on an inline fast/rich tier without falling back to Wavefront.
+  """
+  return explain_dispatch(
+    ctx,
+    backend=backend,
+    out_bits=out_bits,
+    has_reflective=has_reflective,
+    max_rays_per_caster=max_rays_per_caster,
+    has_optix_tracer=has_optix_tracer,
+  ).fallback_reasons
+
+
+def explain_dispatch(
+  ctx: FrameContext,
+  *,
+  backend: str | None = None,
+  out_bits: int | None = None,
+  has_reflective: bool | None = None,
+  max_rays_per_caster: int | None = None,
+  has_optix_tracer: bool | None = None,
+) -> DispatchExplanation:
+  """Classifies `ctx`'s execution tier (`inline_fast`, `inline_rich`, `wavefront`, `software_fast`,
+  or `software_rich`) and returns every active fallback or rich-tier trigger reason."""
+  active_backend = ctx.effective.traversal if backend is None else backend
+  bits = ctx.buffers.layout.bits if out_bits is None else out_bits
+  caps = _derive_scene_caps(ctx, _cached_static_scene_caps(ctx))
+  refl = caps.has_reflective if has_reflective is None else has_reflective
+  max_rays = caps.max_rays_per_caster if max_rays_per_caster is None else max_rays_per_caster
+
+  if active_backend == "optix":
+    use_optix = True if has_optix_tracer is None else has_optix_tracer
+    raw_tier = inline_fast_tier(
+      ctx,
+      out_bits=bits,
+      has_reflective=refl,
+      max_rays_per_caster=max_rays,
+      has_optix_tracer=use_optix,
+    )
+    if raw_tier == "none":
+      fb = _optix_fallback_reasons(
+        ctx,
+        out_bits=bits,
+        max_rays_per_caster=max_rays,
+        n_casters=caps.n_casters,
+        has_optix_tracer=use_optix,
+      )
+      return DispatchExplanation(backend="optix", tier="wavefront", fallback_reasons=fb)
+    if raw_tier == "rich":
+      rr = _optix_rich_reasons(ctx, out_bits=bits, has_reflective=refl, max_rays_per_caster=max_rays)
+      return DispatchExplanation(backend="optix", tier="inline_rich", rich_reasons=rr)
+    return DispatchExplanation(backend="optix", tier="inline_fast")
+
+  sw_ok = can_use_sw_inline_fast(ctx, caps=caps, out_bits=bits)
+  if not sw_ok:
+    fb = _software_fallback_reasons(
+      ctx,
+      out_bits=bits,
+      n_casters=caps.n_casters,
+      has_reflective=refl,
+      max_rays_per_caster=max_rays,
+    )
+    return DispatchExplanation(backend=active_backend, tier="wavefront", fallback_reasons=fb)
+  mode, _, _ = sw_fast_mode(ctx, has_reflective=refl, out_bits=bits)
+  if mode == "core":
+    return DispatchExplanation(backend=active_backend, tier="software_fast")
+  return DispatchExplanation(backend=active_backend, tier="software_rich", rich_reasons=(f"sw_mode={mode}",))
