@@ -234,6 +234,10 @@ _TAA_TILE: Final = 16
 _TAA_APRON: Final = 18
 _TAA_APRON_N: Final = 324
 _TAA_BLOCK_DIM: Final = 256
+# 2 * _TAA_BLOCK_DIM so every cooperative `while k < _TAA_SMEM_N` fill runs the exact
+# same iteration count on all 256 CUDA lanes (Warp's `tile_element_assign` emits
+# `WP_TILE_SYNC()` on every write, so a non-multiple-of-256 loop deadlocks CUDA!).
+_TAA_SMEM_N: Final = 512
 
 
 @wp.func_native(
@@ -366,10 +370,10 @@ def deferred_taa_display(  # noqa: C901, PLR0915 (16x16 smem-tiled fused TAA + A
   if world < 0 or skipped(out, world) or (src.lens[c_id].wants & wp.static(WANT_RGB)) == 0:
     return
 
-  sm_z = wp.tile_zeros(shape=(324,), dtype=float, storage="shared")
-  sm_y0 = wp.tile_zeros(shape=(324,), dtype=float, storage="shared")
-  sm_y1 = wp.tile_zeros(shape=(324,), dtype=float, storage="shared")
-  sm_y2 = wp.tile_zeros(shape=(324,), dtype=float, storage="shared")
+  sm_z = wp.tile_zeros(shape=(512,), dtype=float, storage="shared")
+  sm_y0 = wp.tile_zeros(shape=(512,), dtype=float, storage="shared")
+  sm_y1 = wp.tile_zeros(shape=(512,), dtype=float, storage="shared")
+  sm_y2 = wp.tile_zeros(shape=(512,), dtype=float, storage="shared")
 
   a_scale = scale[world % scale.shape[0], c_id % scale.shape[1]]
   manual_exp = exposure_source.manual_exposure(src, world, c_id)
@@ -387,14 +391,17 @@ def deferred_taa_display(  # noqa: C901, PLR0915 (16x16 smem-tiled fused TAA + A
   bx0 = tile_x * wp.static(_TAA_TILE)
   by0 = tile_y * wp.static(_TAA_TILE)
 
-  # Phase 1: cooperative load of 18x18 depth apron (coalesced).
+  # Phase 1: cooperative load of 18x18 depth apron (coalesced, 100% block-uniform loop).
   k = lane
-  while k < wp.static(_TAA_APRON_N):
-    ly = k // wp.static(_TAA_APRON)
-    lx = k - ly * wp.static(_TAA_APRON)
-    gx = wp.clamp(bx0 + lx - 1, 0, width - 1)
-    gy = wp.clamp(by0 + ly - 1, 0, height - 1)
-    sm_z[k] = taa_lib._read_depth(out, world, c_adr + gy * width + gx)
+  while k < wp.static(_TAA_SMEM_N):
+    z_val = float(0.0)
+    if k < wp.static(_TAA_APRON_N):
+      ly = k // wp.static(_TAA_APRON)
+      lx = k - ly * wp.static(_TAA_APRON)
+      gx = wp.clamp(bx0 + lx - 1, 0, width - 1)
+      gy = wp.clamp(by0 + ly - 1, 0, height - 1)
+      z_val = taa_lib._read_depth(out, world, c_adr + gy * width + gx)
+    sm_z[k] = z_val
     k += lanes
   _block_sync()
 
@@ -455,49 +462,53 @@ def deferred_taa_display(  # noqa: C901, PLR0915 (16x16 smem-tiled fused TAA + A
     return
 
   # Phase 2: cooperative load of 18x18 HDR -> optional bilateral AO -> log-compress -> YCoCg smem.
+  # 100% block-uniform loop (`_TAA_SMEM_N = 2 * _TAA_BLOCK_DIM`) so Warp's per-write `WP_TILE_SYNC`
+  # never executes under divergent lane masks on CUDA.
   k = lane
-  while k < wp.static(_TAA_APRON_N):
-    ly = k // wp.static(_TAA_APRON)
-    lx = k - ly * wp.static(_TAA_APRON)
-    gx = wp.clamp(bx0 + lx - 1, 0, width - 1)
-    gy = wp.clamp(by0 + ly - 1, 0, height - 1)
-    gadr = c_adr + gy * width + gx
-    raw_hdr = color.sanitize_hdr(_read_hdr(out, world, gadr))
-    if ao_strength > 0.0:
-      hx0 = gx >> 1
-      hy0 = gy >> 1
-      ox = (gx & 1) != 0 and (hx0 + 1) < ao_hw and lx > 0 and lx < 17
-      oy = (gy & 1) != 0 and (hy0 + 1) < ao_hh and ly > 0 and ly < 17
-      lxm = wp.max(lx - 1, 0)
-      lxp = wp.min(lx + 1, 17)
-      lym = wp.max(ly - 1, 0)
-      lyp = wp.min(ly + 1, 17)
-      vis = _upsample_ao_vis_taps(
-        ao_vis,
-        world,
-        ao_base,
-        ao_hw,
-        hx0,
-        hy0,
-        ox,
-        oy,
-        sm_z[ly * 18 + lx],
-        sm_z[ly * 18 + lxm],
-        sm_z[ly * 18 + lxp],
-        sm_z[lym * 18 + lx],
-        sm_z[lyp * 18 + lx],
-        sm_z[lym * 18 + lxm],
-        sm_z[lym * 18 + lxp],
-        sm_z[lyp * 18 + lxm],
-        sm_z[lyp * 18 + lxp],
-        lens_c,
-        radial,
-        miss_far,
-        depth_half,
-      )
-      if vis < 1.0:
-        raw_hdr = wp.cw_mul(raw_hdr, contact.vis_to_attenuation(raw_hdr * exp_s, out, world, gadr, vis, ao_strength))
-    ycc = taa_lib.rgb_to_ycocg(taa_lib._hdr_compress_clean(raw_hdr * exp_s))
+  while k < wp.static(_TAA_SMEM_N):
+    ycc = wp.vec3(0.0)
+    if k < wp.static(_TAA_APRON_N):
+      ly = k // wp.static(_TAA_APRON)
+      lx = k - ly * wp.static(_TAA_APRON)
+      gx = wp.clamp(bx0 + lx - 1, 0, width - 1)
+      gy = wp.clamp(by0 + ly - 1, 0, height - 1)
+      gadr = c_adr + gy * width + gx
+      raw_hdr = color.sanitize_hdr(_read_hdr(out, world, gadr))
+      if ao_strength > 0.0:
+        hx0 = gx >> 1
+        hy0 = gy >> 1
+        ox = (gx & 1) != 0 and (hx0 + 1) < ao_hw and lx > 0 and lx < 17
+        oy = (gy & 1) != 0 and (hy0 + 1) < ao_hh and ly > 0 and ly < 17
+        lxm = wp.max(lx - 1, 0)
+        lxp = wp.min(lx + 1, 17)
+        lym = wp.max(ly - 1, 0)
+        lyp = wp.min(ly + 1, 17)
+        vis = _upsample_ao_vis_taps(
+          ao_vis,
+          world,
+          ao_base,
+          ao_hw,
+          hx0,
+          hy0,
+          ox,
+          oy,
+          sm_z[ly * 18 + lx],
+          sm_z[ly * 18 + lxm],
+          sm_z[ly * 18 + lxp],
+          sm_z[lym * 18 + lx],
+          sm_z[lyp * 18 + lx],
+          sm_z[lym * 18 + lxm],
+          sm_z[lym * 18 + lxp],
+          sm_z[lyp * 18 + lxm],
+          sm_z[lyp * 18 + lxp],
+          lens_c,
+          radial,
+          miss_far,
+          depth_half,
+        )
+        if vis < 1.0:
+          raw_hdr = wp.cw_mul(raw_hdr, contact.vis_to_attenuation(raw_hdr * exp_s, out, world, gadr, vis, ao_strength))
+      ycc = taa_lib.rgb_to_ycocg(taa_lib._hdr_compress_clean(raw_hdr * exp_s))
     sm_y0[k] = ycc[0]
     sm_y1[k] = ycc[1]
     sm_y2[k] = ycc[2]
