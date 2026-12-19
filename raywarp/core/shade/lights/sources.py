@@ -16,9 +16,7 @@ A light loop (`loop.py`, `shadows/budget.py`) asks its `Source` for the lights t
 `begin(geo, lit, worldid, point, normal) -> (slots, first, last, rest)`: the loop runs entries
 first..last-1 (`light_of(lit, slots, j)` -> light id); `rest` is the irradiance left to
 `remainder(rest, lobes)` (the far field; capped, plus the capped-out lights'); `Source.rest`
-says whether the loop adds it (capped or culled). With counters (`kernels/abi/counters.py`) `begin`
-counts ranking entries and evaluator candidates, before the evaluator rejects inactive,
-out-of-range, back-facing or zero terms. These are not counts of actual BRDF/LTC executions.
+says whether the loop adds it (capped or culled).
 """
 
 from __future__ import annotations
@@ -28,7 +26,7 @@ from typing import Final, NamedTuple, final
 
 import warp as wp
 
-from raywarp.core.kernels.abi import counters, toggles
+from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import RUNTIME_LIGHTS, Features
 from raywarp.core.kernels.abi.rays import GeometryFields
 from raywarp.core.kernels.generic import concrete, device_generic, specialize
@@ -263,7 +261,6 @@ def make_source(
   culling: bool,
   cap: int,
   has_spot: bool,
-  columns: Columns,
   ies: bool = False,
   counts: Counts = STATIC,
   bound: int = 0,
@@ -281,10 +278,8 @@ def make_source(
   read the build word's bits (`toggles.CLASS_IES`, `SCENE_SPOT`, `CLASS_CULLING`)."""
   cell_range, cell_light = make_cell(nlight, culling=culling, bound=bound)
   if cap <= 0:
-    return _uncapped(
-      cell_range, cell_light, columns[0], culling=culling, has_spot=has_spot, ies=ies, bound=bound
-    )
-  return _capped(cell_range, cell_light, cap=cap, has_spot=has_spot, columns=columns, ies=ies, counts=counts, bound=bound)
+    return _uncapped(cell_range, cell_light, culling=culling, has_spot=has_spot, ies=ies, bound=bound)
+  return _capped(cell_range, cell_light, cap=cap, has_spot=has_spot, ies=ies, counts=counts, bound=bound)
 
 
 @specialize
@@ -706,7 +701,6 @@ def make_bvh_local_irradiance(
 def _uncapped(  # stackless LightBVH Barnes-Hut fallback for large light tables
   cell_range: CellRange,
   cell_light: CellLight,
-  column: int,
   *,
   culling: bool,
   has_spot: bool = False,
@@ -743,7 +737,7 @@ def _uncapped(  # stackless LightBVH Barnes-Hut fallback for large light tables
   @device_generic
   def begin[G: GeometryFields](
     # Model:
-    geo: G,
+    _geo: G,
     lit: Lights,
     # In:
     worldid: int,
@@ -762,12 +756,8 @@ def _uncapped(  # stackless LightBVH Barnes-Hut fallback for large light tables
         if wp.static(ies):
           profiled = gate(lit.bits, wp.static(toggles.CLASS_IES))
         local_e, _n_eval = _bvh_local_irradiance(lit, worldid, point, normal, profiled)
-        if wp.static(column >= 0):
-          counters.add(geo, worldid, wp.static(column), extras.bvh_ndir)
         return -3, 0, extras.bvh_ndir, local_e
     cell, first, last, far = cell_range(lit, worldid, point, normal)
-    if wp.static(column >= 0):
-      counters.add(geo, worldid, wp.static(column), last - first)
     return cell, first, last, far
 
   @wp.func
@@ -881,7 +871,6 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
   *,
   cap: N,
   has_spot: bool,
-  columns: Columns,
   ies: bool = False,
   counts: Counts = STATIC,
   bound: int = 0,
@@ -896,7 +885,6 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
   gate = toggles.bound_on(bound)  # the IES class bit (`bound`: Features.bound)
   Ids = wp.types.vector(length=cap + 1 if dual else cap, dtype=int)
   Lums = wp.types.vector(length=cap, dtype=float)
-  exact_col, cheap_col = columns
   estimate = _make_estimate(has_spot=has_spot, bound=bound)
   ies_estimate = _make_ies_estimate(has_spot=has_spot, bound=bound)
 
@@ -1174,7 +1162,7 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
   @wp.func
   @device_generic
   @concrete(**{"return": tuple[Ids, int, int, wp.vec3]})
-  def begin[G: GeometryFields](  # noqa: C901 (cell/bvh/brute ranked light selector)
+  def begin[G: GeometryFields](
     # Model:
     geo: G,
     lit: Lights,
@@ -1206,19 +1194,14 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
       profiled = bool(False)
       if wp.static(ies):
         profiled = gate(lit.bits, wp.static(toggles.CLASS_IES))
-      top, n, rem, n_cheap = _rank_bvh_cut(lit, worldid, k_bvh, point, normal, profiled)
+      top, n, rem, _n_cheap = _rank_bvh_cut(lit, worldid, k_bvh, point, normal, profiled)
       if wp.static(dual):
         top[wp.static(cap)] = -3
-      if wp.static(cheap_col >= 0):
-        counters.add(geo, worldid, wp.static(cheap_col), n_cheap)
-        counters.add(geo, worldid, wp.static(exact_col), n)
       return top, 0, n, rem
     cell, first, last, far = cell_range(lit, worldid, point, normal)
     if wp.static(dual):
       if k_cap == 0:
         top[wp.static(cap)] = cell
-        if wp.static(exact_col >= 0):
-          counters.add(geo, worldid, wp.static(exact_col), last - first)
         return top, first, last, far  # pyrefly: ignore[bad-return]  # a dual source: cap + 1 slots
     if last - first <= k_cap:
       n = last - first
@@ -1227,18 +1210,13 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
           top[k] = cell_light(lit, cell, first + k)
       if wp.static(dual):
         top[wp.static(cap)] = -3
-      if wp.static(exact_col >= 0):
-        counters.add(geo, worldid, wp.static(exact_col), n)
       return top, 0, n, far  # pyrefly: ignore[bad-return]  # a dual source: cap + 1 slots
     profiled = bool(False)
     if wp.static(ies):
       profiled = gate(lit.bits, wp.static(toggles.CLASS_IES))
-    top, n, rem, n_cheap = _rank_capped(lit, worldid, cell, first, last, k_cap, far, point, normal, profiled)
+    top, n, rem, _n_cheap = _rank_capped(lit, worldid, cell, first, last, k_cap, far, point, normal, profiled)
     if wp.static(dual):
       top[wp.static(cap)] = -3
-    if wp.static(cheap_col >= 0):
-      counters.add(geo, worldid, wp.static(cheap_col), n_cheap)
-      counters.add(geo, worldid, wp.static(exact_col), n)
     return top, 0, n, rem
 
   @wp.func

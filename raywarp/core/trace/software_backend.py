@@ -29,7 +29,6 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.platform.device import DeviceCaps
   from raywarp.core.pipeline.warmup import FirstFrame, Warmup
   from raywarp.core.pipeline.worlds.sharing import Layout
-  from raywarp.core.shade.ao.rtao import RtaoLaunch
   from raywarp.core.shade.gi.volume import GiRays
   from raywarp.core.shade.shadows.area import AreaLaunch
   from raywarp.core.trace.backend import GridTracer
@@ -97,13 +96,13 @@ class SoftwareBackend:
     default: list[wp.Kernel] = [warmup.kernel(bounds.instance_bounds)]
     if f.mesh_frames:
       default.append(warmup.kernel(trace.mesh_trace_frames))
-    default.append(thin_software._make_primary_kernel(f.alpha_cutout, f.counters, f.world_optics))  # noqa: SLF001
+    default.append(thin_software._make_primary_kernel(f.alpha_cutout, f.world_optics))  # noqa: SLF001
     if f.any_rgb:
       if f.glossy > 0 or f.transparency or f.gi:
-        default.append(thin_software._make_closest_kernel(f.alpha_cutout, f.counters, f.world_optics))  # noqa: SLF001
+        default.append(thin_software._make_closest_kernel(f.alpha_cutout, f.world_optics))  # noqa: SLF001
       if f.shadows or f.culling or f.gi:
         default.append(
-          thin_software._make_shadow_kernel(f.alpha_cutout, f.counters, f.translucent_shadows, f.world_optics)  # noqa: SLF001
+          thin_software._make_shadow_kernel(f.alpha_cutout, f.translucent_shadows, f.world_optics)  # noqa: SLF001
         )
     return warmup.FirstFrame(default=tuple(default))
 
@@ -213,17 +212,6 @@ class SoftwareBackend:
   def area_shadows(self, ctx: FrameContext, frame: Frame, launch: AreaLaunch) -> None:
     """Traces the soft area-shadow pass through `WavefrontRenderer`."""
     self._get_wavefront(ctx.scene.device).area_shadows(ctx, frame, launch)
-
-  def rtao(self, ctx: FrameContext, frame: Frame, launch: RtaoLaunch) -> None:
-    """Traces the 1-spp RTAO visibility pass through `WavefrontRenderer`."""
-    self._get_wavefront(ctx.scene.device).rtao(ctx, frame, launch)
-
-  def capture_local_probe(
-    self, ctx: FrameContext, frame: Frame, probe_pos: wp.vec3, world: int, image: wp.array[wp.vec4, [int, int]]
-  ) -> bool:
-    """Routes local reflection probe capture through `WavefrontRenderer`."""
-    self._get_wavefront(ctx.scene.device).capture_local_probe(ctx, frame, probe_pos, world, image)
-    return True
 
   def wavefront_renderer(self, ctx: FrameContext, frame: Frame) -> WavefrontRenderer:  # noqa: ARG002 (TraceBackend)
     """Returns the software `WavefrontRenderer` ready to trace against `frame`."""

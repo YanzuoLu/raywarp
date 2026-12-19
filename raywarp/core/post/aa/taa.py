@@ -3,7 +3,7 @@ sub-pixel jitter stored on `Temporal` (0 bytes in OptiX `LaunchParams`), unjitte
 vectors, 5-tap Catmull-Rom bicubic history sampling, and log-luminance exposure-normalized
 YCoCg 3x3 variance clipping on linear HDR.
 
-Mutually exclusive with FXAA (`aa.post` / `aa.mode="fxaa"`). Every buffer is pre-allocated and
+Every buffer is pre-allocated and
 indexed by `Temporal.frame[w] % 2`, so every launch has fixed addresses (100 % CUDA-graph
 capturable, zero host sync) and per-world RL episode resets (`Temporal.reset_history[w]`) clear
 only reset worlds without disturbing other worlds.

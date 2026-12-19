@@ -1,5 +1,5 @@
 """Tier 2 Track 4 tests: per-world RL episode reset, batched SVGF denoiser, 1-spp VNDF glossy
-reflections, 1-spp RTAO, and lightweight 1-spp TAA."""
+reflections, and lightweight 1-spp TAA."""
 
 from __future__ import annotations
 
@@ -82,17 +82,6 @@ def _glossy_metal_scene() -> rw.Scene:
   return b.build().with_lighting(rw.Lighting(envmap=sky, envmap_intensity=1.0))
 
 
-def _rtao_corner_scene() -> rw.Scene:
-  """Diffuse grey floor with a large box sitting on it under uniform white dome (indirect only)."""
-  b = rw.SceneBuilder()
-  grey = b.add_material(rw.Material(base_color=(0.7, 0.7, 0.7), specular_roughness=0.85))
-  wall = b.add_material(rw.Material(base_color=(0.6, 0.6, 0.6), specular_roughness=0.85))
-  b.add_instance("plane", size=(10.0, 10.0, 0.0), material=grey)
-  b.add_instance("box", size=(1.5, 0.4, 0.6), xform=np.c_[np.eye(3), [0.0, 0.4, 0.6]], material=wall)
-  sky = np.full((8, 16, 3), 1.0, dtype=np.float32)
-  return b.build().with_lighting(rw.Lighting(envmap=sky, envmap_intensity=1.0))
-
-
 def _diagonal_edge_scene() -> rw.Scene:
   """High-contrast rotated dark box over a bright floor for static-edge TAA PSNR measurement."""
   b = rw.SceneBuilder()
@@ -116,12 +105,8 @@ def test_optix_launch_params_stay_within_limit() -> None:
 
 
 def test_aa_mode_helpers() -> None:
-  """`aa.mode` selects FXAA or TAA via one unified setting."""
-  assert rw.settings.AntiAliasing(mode="fxaa").fxaa_enabled()
-  assert not rw.settings.AntiAliasing(mode="fxaa").taa_enabled()
+  """`aa.mode` selects none or TAA via one unified setting."""
   assert rw.settings.AntiAliasing(mode="taa").taa_enabled()
-  assert not rw.settings.AntiAliasing(mode="taa").fxaa_enabled()
-  assert not rw.settings.AntiAliasing().fxaa_enabled()
   assert not rw.settings.AntiAliasing().taa_enabled()
 
 
@@ -242,81 +227,6 @@ def test_svgf_reduces_variance_on_vndf_glossy_metal_and_preserves_emission() -> 
     emis_mask = raw_emis[..., 1] > 1.0
     assert emis_mask.any(), "expected emissive marker box in frame"
     np.testing.assert_allclose(den_hdr[emis_mask], raw_hdr[emis_mask], rtol=1e-2, atol=1e-2)
-
-
-def test_rtao_darkens_corners_and_svgf_reduces_rtao_variance() -> None:
-  """1-spp RTAO darkens the floor-wall crease relative to open floor, and SVGF jointly filters
-  RTAO to reduce spatial variance on the floor."""
-  with wp.ScopedDevice("cpu"):
-    scene = rw.upload(_rtao_corner_scene())
-    cam = rw.CameraSpec(fovy=50.0)
-    pose = _pose((0.0, -1.6, 0.9), (0.0, 0.1, 0.2)).reshape(1, 1, 7)
-
-    base_settings = rw.RenderSettings(
-      gi=NO_GI,
-      outputs=rw.Outputs.of("rgb", "hdr", "seg"),
-      exposure=rw.settings.Exposure(mode="manual", ev100=0.0),
-      lighting=rw.settings.Lights(rtao=False),
-      performance=rw.settings.Performance(traversal="software"),
-    )
-    rtao_settings = base_settings.replace(
-      lighting=rw.settings.Lights(rtao=True, rtao_radius=0.6, rtao_strength=1.0),
-    )
-    svgf_rtao_settings = rtao_settings.replace(
-      post=rw.settings.Post(denoiser="svgf", svgf_passes=4, svgf_alpha=0.05),
-    )
-
-    with rw.Renderer(scene, nworld=1, cameras=[cam], resolution=(48, 48), settings=base_settings) as r_base:
-      r_base.camera_pose.assign(pose)
-      r_base.render()
-      base_hdr = required(r_base.outputs.hdr).numpy()[0, 0].copy()
-      seg = required(r_base.outputs.seg).numpy()[0, 0].copy()
-
-    with rw.Renderer(scene, nworld=1, cameras=[cam], resolution=(48, 48), settings=rtao_settings) as r_ao:
-      r_ao.camera_pose.assign(pose)
-      for _ in range(6):
-        r_ao.render()
-      ao_hdr = required(r_ao.outputs.hdr).numpy()[0, 0].copy()
-      assert r_ao._rtao is not None
-      raw_ao = r_ao._rtao.launch.raw_ao.numpy().reshape(48, 48).astype(np.float32)
-
-    with rw.Renderer(scene, nworld=1, cameras=[cam], resolution=(48, 48), settings=svgf_rtao_settings) as r_svgf:
-      r_svgf.camera_pose.assign(pose)
-      for _ in range(6):
-        r_svgf.render()
-      svgf_hdr = required(r_svgf.outputs.hdr).numpy()[0, 0].copy()
-      assert r_svgf._svgf is not None
-      filt_ao = r_svgf._svgf.prev_ao.numpy().reshape(48, 48).astype(np.float32)
-
-    # Identify floor pixels near the wall crease vs open foreground floor.
-    floor_id = int(seg[44, 24])
-    wall_id = int(seg[18, 24])
-    assert floor_id != wall_id and floor_id >= 0 and wall_id >= 0
-    wall_rows = np.nonzero(seg[:, 24] == wall_id)[0]
-    crease_y = int(wall_rows.max()) + 2
-    crease_patch_base = base_hdr[crease_y : crease_y + 4, 16:32].mean()
-    crease_patch_ao = ao_hdr[crease_y : crease_y + 4, 16:32].mean()
-    crease_patch_svgf = svgf_hdr[crease_y : crease_y + 4, 16:32].mean()
-    open_patch_base = base_hdr[42:46, 16:32].mean()
-    open_patch_ao = ao_hdr[42:46, 16:32].mean()
-
-    assert crease_patch_ao < 0.85 * crease_patch_base, (
-      f"expected standalone RTAO to darken floor-wall crease: ao={crease_patch_ao:.4f} vs base={crease_patch_base:.4f}"
-    )
-    assert crease_patch_svgf < 0.85 * crease_patch_base, (
-      f"expected SVGF+RTAO to darken floor-wall crease: svgf={crease_patch_svgf:.4f} vs base={crease_patch_base:.4f}"
-    )
-    # Open foreground floor stays bright (little to no occlusion).
-    assert open_patch_ao > 0.90 * open_patch_base
-
-    # SVGF filtering reduces spatial variance of the RTAO channel vs raw 1-spp binary visibility.
-    floor_zone = seg[crease_y : crease_y + 10, 14:34] == floor_id
-    raw_ao_zone = raw_ao[crease_y : crease_y + 10, 14:34][floor_zone]
-    filt_ao_zone = filt_ao[crease_y : crease_y + 10, 14:34][floor_zone]
-    raw_var = float(np.mean((raw_ao_zone - np.mean(raw_ao_zone)) ** 2))
-    filt_var = float(np.mean((filt_ao_zone - np.mean(filt_ao_zone)) ** 2))
-    assert raw_var > 0.02
-    assert filt_var < 0.35 * raw_var, f"expected SVGF to denoise RTAO: raw_var={raw_var:.4f}, filt_var={filt_var:.4f}"
 
 
 def test_taa_improves_static_edge_psnr_and_has_zero_static_motion() -> None:

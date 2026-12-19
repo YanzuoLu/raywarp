@@ -135,7 +135,7 @@ def sw_fast_mode(
   )
   if has_glass:
     return "glass", use_tex, has_meshes
-  use_refl = (eff.glossy > 0 or eff.reflection) if has_reflective is None else (has_reflective or eff.reflection)
+  use_refl = (eff.glossy > 0) if has_reflective is None else has_reflective
   if (
     use_refl
     or eff.area_lights

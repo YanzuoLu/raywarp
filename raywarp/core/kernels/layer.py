@@ -1,9 +1,7 @@
 """The color of one surface a camera ray meets, and how translucent layers stack up front to back.
 
 Translucent and solid-dielectric layer coverage (`make_coverage`, `exit_solid_coverage`), nested
-dielectric media (`MediumStack`), and front-to-back compositing (`composite`). A MuJoCo
-`reflectance` is the specular lobe's F0 (`evaluate.mirror_reflectance`): its reflection is the
-glossy reflection of every specular lobe (`kernels/reflections.py`)."""
+dielectric media (`MediumStack`), and front-to-back compositing (`composite`)."""
 
 from __future__ import annotations
 
@@ -472,14 +470,13 @@ def _base_fresnel_coverage[E: EnvFields](
 
 
 @specialize
-def make_coverage(f: Features, *, fold: bool):  # noqa: C901
+def make_coverage(f: Features, *, fold: bool):
   """coverage(geo, env, surface, normal, direction, hit) -> the `Coverage` of the layer `surface`
   at `hit` seen along `direction` (shading normal `normal`): Features.transmissive's
   transmission terms; `fold`: closed panes folded (`_folded`: camera rays, their back faces
   culled, where a tier build's culling switch is on; probe rays meet both faces)."""
   transmissive = f.transparency and f.transmissive
   fold_panes = fold
-  specular_curve = f.specular_curve
   specular_weight = f.specular_weight
   clearcoat = f.clearcoat
   layered_coat = f.coat_layer or f.coat_normal
@@ -524,9 +521,6 @@ def make_coverage(f: Features, *, fold: bool):  # noqa: C901
           else brdf.surface_f0(surface.base_color, surface.metallic, refl)
         )
         f90 = wp.vec3(1.0)
-        if wp.static(specular_curve):
-          if gate(surface.bits, wp.static(toggles.SCENE_SPECULAR_CURVE)):
-            f90 = surface.f90
         f0_unw, f90_unw = f0, f90
         if wp.static(specular_weight):
           weighted = gate(surface.bits, wp.static(toggles.CLASS_MATERIALS)) and field(

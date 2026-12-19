@@ -54,8 +54,6 @@ from raywarp.core.post.grading import lut as lut_lib
 from raywarp.core.post.sensor import effects as sensor_pass
 from raywarp.core.post.temporal import history as history_lib
 from raywarp.core.shade.ao import contact
-from raywarp.core.shade.ao import rtao as rtao_lib
-from raywarp.core.shade.reflections import local_probes as local_probes_lib
 from raywarp.core.shade.shadows import area as area_shadows
 from raywarp.core.trace import backend as trace_backend
 from raywarp.core.trace import frame_structs, queries
@@ -222,10 +220,6 @@ class Renderer[S](RendererControls[S]):
     self._closed = False
     self._first_image_checked = False  # `first_image.check` ran (the first render outside a capture)
     self._baked = Baked()
-    self._local_probes: local_probes_lib.LocalProbeSet | None = None
-    self._local_probe_specs: tuple[local_probes_lib.LocalProbeSpec, ...] | None = (
-      scene.local_probes if scene.local_probes else None
-    )
     self._history: history_lib.History | None = None
     self._imaging: deferred.Imaging | None = None
     self._exposure_locked = False
@@ -246,7 +240,6 @@ class Renderer[S](RendererControls[S]):
     self._reset_id_mask: wp.array[bool, [int]] | None = None
     self._handoff: deferred.DeferredHandoff | None = None
     self._area: area_shadows.AreaShadows | None = None
-    self._rtao: rtao_lib.Rtao | None = None
     self._svgf: svgf_lib.SvgfDenoiser | None = None
     self._taa: taa_lib.Taa | None = None
     self._tsr: tsr_lib.Tsr | None = None
@@ -607,7 +600,7 @@ class Renderer[S](RendererControls[S]):
       else:
         self._shadow_light = shadow_light(self.scene, kinds.shadow)
       self._buffers = buffers
-    # Also when only the contact AO, FXAA, SVGF, RTAO or TAA changed: depth/seg ride on RGB cameras.
+    # Also when only the contact AO, SVGF or TAA changed: depth/seg ride on RGB cameras.
     self._rig.set_outputs(new.outputs, depth_with_rgb=new.depth_with_rgb(), seg_with_rgb=new.seg_with_rgb())
     if new.exposure.render_ev100() != old.exposure.render_ev100():
       # Written in place (the default exposure row keeps its identity: no new Frame field).
@@ -628,8 +621,6 @@ class Renderer[S](RendererControls[S]):
         self._tsr.reset(None)
       if self._svgf is not None:
         self._svgf.reset(None)
-      if self._rtao is not None:
-        self._rtao.reset(None)
     if new.gi.enabled != old.gi.enabled or new.environment.enabled != old.environment.enabled:
       if self._imaging is not None:
         self._imaging.reset(None)
@@ -820,12 +811,8 @@ class Renderer[S](RendererControls[S]):
     self._configure_sensor()
     self._configure_imaging()
     self._configure_area()
-    self._configure_rtao()
     self._configure_svgf()
     self._configure_taa()
-    lp_setting = self.settings.reflections.local_probes
-    if not (lp_setting is True or (lp_setting == "auto" and bool(self._local_probe_specs))):
-      self._local_probes = None
     post = self.settings.post
     sensor = self.settings.sensor
     self._rig.set_lens_optics(
@@ -1063,26 +1050,14 @@ class Renderer[S](RendererControls[S]):
     if self._area is None or [sz for _, sz in self._area.cameras] != rig.sizes:
       self._area = area_shadows.AreaShadows(self.device, self.nworld, rig.sizes, rig.adr)
 
-  def _configure_rtao(self) -> None:
-    """(Re)builds the 1-spp RTAO pass while `lighting.rtao` is enabled."""
-    if not self.settings.rtao_enabled():
-      self._rtao = None
-      return
-    rig = self._trace_rig()
-    if self._rtao is None or [sz for _, sz in self._rtao.cameras] != rig.sizes:
-      self._rtao = rtao_lib.Rtao(self.device, self.nworld, rig.sizes, rig.adr)
-
   def _configure_svgf(self) -> None:
     """(Re)builds the batched SVGF denoiser while `post.denoiser == 'svgf'`."""
     if not self.settings.svgf_enabled():
       self._svgf = None
       return
-    rtao = self.settings.rtao_enabled()
     rig = self._trace_rig()
     if self._svgf is None or [sz for _, sz in self._svgf.cameras] != rig.sizes:
-      self._svgf = svgf_lib.SvgfDenoiser(self.device, self.nworld, rig.sizes, rig.adr, rtao=rtao)
-    else:
-      self._svgf.ensure_ao(rtao)
+      self._svgf = svgf_lib.SvgfDenoiser(self.device, self.nworld, rig.sizes, rig.adr)
 
   def _configure_taa(self) -> None:
     """(Re)builds the 1-spp TAA pass while `aa.mode == 'taa'` and TSR is off."""
@@ -1092,9 +1067,8 @@ class Renderer[S](RendererControls[S]):
       self._taa = taa_lib.Taa(self.device, self.nworld, self._rig.sizes, self._rig.adr)
 
   def _configure_sensor(self) -> None:
-    """Writes the sensor's per-world defaults and (re)configures its pass while an effect or the
-    post anti-aliasing (`aa.post` / `aa.mode='fxaa'`) is on (`core/post/sensor/effects.py`; none
-    otherwise)."""
+    """Writes the sensor's per-world defaults and (re)configures its pass while an effect is on
+    (`core/post/sensor/effects.py`; none otherwise)."""
     s = self.settings
     # A rectified pinhole pair: no ray bundle, orthographic, fisheye or distorted camera.
     pinhole = self._rig.rays is None and not self._rig.distortion and "camera.distortion" not in self.per_world_fields
@@ -1105,7 +1079,7 @@ class Renderer[S](RendererControls[S]):
       raise ValueError("per-world sensor fields act on the color: request outputs.rgb or outputs.luminance")
     for name, value in sensor_pass.defaults(s).items():
       self._per_world.renderer_default(name).assign([value])
-    if not (s.sensor.color() or s.aa.fxaa_enabled() or declared or s.sensor.depth != "off"):
+    if not (s.sensor.color() or declared or s.sensor.depth != "off"):
       self._sensor = None
       return
     if self._sensor is None:
@@ -1127,9 +1101,8 @@ class Renderer[S](RendererControls[S]):
     size, motion, h = rig.sizes[0], bufs.motion, self._history
     status = bufs.layout.has("flow_status")
     svgf = self.settings.svgf_enabled()
-    rtao = self.settings.rtao_enabled()
     tsr = self.settings.tsr_enabled()
-    if h is not None and h.adopt(f, motion, status=status, resolution=size, svgf=svgf, rtao=rtao, tsr=tsr):
+    if h is not None and h.adopt(f, motion, status=status, resolution=size, svgf=svgf, tsr=tsr):
       return
     self._history = history_lib.History(
       f,
@@ -1140,7 +1113,6 @@ class Renderer[S](RendererControls[S]):
       status=status,
       device=self.device,
       svgf=svgf,
-      rtao=rtao,
       tsr=tsr,
     )
 
@@ -1241,7 +1213,7 @@ class Renderer[S](RendererControls[S]):
     Accepts `None` (all worlds), a contiguous `(nworld,)` Warp `bool` mask, a 1D Warp `int32` or
     `int64` world-id array (zero host sync, CUDA-graph capturable), a NumPy bool mask or integer
     id array, or a Python sequence of integer world ids (e.g. `[0, 5, 11]`). Resets motion
-    history, TAA, SVGF, RTAO, auto-exposure, sensor noise sequence, and GI relight state for only
+    history, TAA, SVGF, auto-exposure, sensor noise sequence, and GI relight state for only
     the selected worlds.
 
     Raises:
@@ -1280,15 +1252,13 @@ class Renderer[S](RendererControls[S]):
     self._reset_worlds(mask)
 
   def _reset_worlds(self, worlds: wp.array[bool, [int]] | None) -> None:
-    """Restarts the masked worlds' temporal state (None: all): history, RTAO, SVGF moments/hist_len,
+    """Restarts the masked worlds' temporal state (None: all): history, SVGF moments/hist_len,
     TAA/TSR history, metered exposure, GI relight, and sensor noise sequence (device work only,
     graph-capturable)."""
     if self._in_capture:
       self._capture_reset_seen = True
     if self._history is not None:
       self._history.reset(worlds)
-    if self._rtao is not None:
-      self._rtao.reset(worlds)
     if self._svgf is not None:
       self._svgf.reset(worlds)
     if self._taa is not None:
@@ -1409,7 +1379,6 @@ class Renderer[S](RendererControls[S]):
       light_grid=b.grid,
       light_bvh=b.light_bvh,
       gi=b.gi,
-      local_probes=self._local_probes,
       background=self._background,
       per_world_fields=self.per_world_fields,
       dynamic_lights=self._dynamic_lights,
@@ -1628,7 +1597,6 @@ class Renderer[S](RendererControls[S]):
         self._rig.rot,
         taa=self.settings.taa_enabled(),
         svgf=self.settings.svgf_enabled(),
-        rtao=self.settings.rtao_enabled(),
         tsr=self.settings.tsr_enabled(),
         auto_valid=auto.valid if auto is not None else None,
         auto_view=auto.view if auto is not None else None,
@@ -1639,12 +1607,8 @@ class Renderer[S](RendererControls[S]):
     ctx = self.context()  # after the validation's refits
     backend.refit(ctx, frame)
     ctx = self._bake(ctx, frame)
-    ctx = self._ensure_local_probes(ctx, frame)
-    if self.features.counters:
-      self._tables.counters.zero_()
     backend.launch(ctx, frame, seed)
     self._run_area(ctx, frame, seed)
-    self._run_rtao(ctx, frame, seed)
     self._run_svgf(ctx, frame)
     self._run_decals(frame)
     self._run_imaging(frame, ctx=ctx)
@@ -1791,13 +1755,6 @@ class Renderer[S](RendererControls[S]):
     """History bookkeeping of the motion output (poses for the next frame, frame index)."""
     if self._history is not None:
       self._history.end(frame, self._rig.pos, self._rig.rot, world_skip=self._tables.world_skip)
-
-  def set_local_probes(self, specs: Sequence[local_probes_lib.LocalProbeSpec] | None) -> None:
-    """Sets or clears authored local box-projected reflection probes for the next render."""
-    self._check_open("set_local_probes")
-    self._local_probe_specs = tuple(specs) if specs else None
-    self._local_probes = None
-    self._changed()
 
   def _decals_active(self) -> bool:
     """Whether projected screen-space decals are currently installed."""
@@ -2088,128 +2045,6 @@ class Renderer[S](RendererControls[S]):
         worlds=self._tables.launch_worlds,
       )
 
-  def _auto_local_probe_specs(self, ctx: FrameContext[S], frame: Frame) -> list[local_probes_lib.LocalProbeSpec]:
-    """Auto-places local reflection probe(s) inside the bounded interior cavity."""
-    if ctx.gi is not None:
-      # Undo the GI volume's +1 spacing exterior padding so auto-placed boxes sit inside walls.
-      pad = ctx.gi.spacing
-      ext_gi = ctx.gi.box[1] - ctx.gi.box[0]
-      lo = np.where(ext_gi > 2.2 * pad, ctx.gi.box[0] + pad, ctx.gi.box[0] + 0.1 * ext_gi)
-      hi = np.where(ext_gi > 2.2 * pad, ctx.gi.box[1] - pad, ctx.gi.box[1] - 0.1 * ext_gi)
-    else:
-      self._backend.software_bvh(ctx, frame)
-      bvh = ctx.software.bvh
-      if bvh is not None and bvh.ninstance + bvh.nshared > 0:
-        lower = host_copy(bvh.lower)[: bvh.ninstance + bvh.nshared]
-        upper = host_copy(bvh.upper)[: bvh.ninstance + bvh.nshared]
-        finite = np.all(np.isfinite(lower), axis=1) & np.all(np.isfinite(upper), axis=1)
-        if np.any(finite):
-          lo = lower[finite].min(axis=0)
-          hi = upper[finite].max(axis=0)
-          inset = np.minimum(0.05 * (hi - lo), 0.1)
-          lo = lo + inset
-          hi = hi - inset
-        else:
-          lo = np.array([-2.0, -2.0, 0.0], np.float32)
-          hi = np.array([2.0, 2.0, 3.0], np.float32)
-      else:
-        lo = np.array([-2.0, -2.0, 0.0], np.float32)
-        hi = np.array([2.0, 2.0, 3.0], np.float32)
-    return local_probes_lib.auto_place_probes(lo, hi, max_probes=1)
-
-  def _ensure_local_probes(self, ctx: FrameContext[S], frame: Frame) -> FrameContext[S]:
-    """Captures and GGX-prefilters local box-projected reflection probes when enabled, invalidating
-    cleanly when lights, environment, exposure, or GI change (0 syncs under CUDA graph capture)."""
-    setting = self.settings.reflections.local_probes
-    enabled = setting is True or (setting == "auto" and bool(self._local_probe_specs))
-    if not enabled:
-      if self._local_probes is not None:
-        self._local_probes = None
-        self._local_probes_key: tuple[object, ...] | None = None
-        self._local_probes_world0: tuple[bytes, int, float, float, bytes] | None = None
-        self._changed()
-        return self.context()
-      return ctx
-    capturing = device_caps(self.device).capturing()
-    if self._local_probes is not None and capturing:
-      return ctx
-    struct_key: tuple[object, ...] = (
-      tuple(self._local_probe_specs) if self._local_probe_specs is not None else (),
-      self._baked.generation,
-      self._baked.log.bakes,
-      self._baked.log.updates,
-      self.settings.environment,
-      self.settings.exposure.render_ev100(),
-      self.settings.gi.enabled,
-      id(frame.env_id),
-      id(frame.env_intensity),
-      id(frame.env_yaw),
-      id(frame.ambient),
-      id(frame.material_base_color),
-      id(frame.material_emission),
-      id(frame.instance_color),
-    )
-    prev_key = getattr(self, "_local_probes_key", None)
-    prev_pack_ver = getattr(self, "_local_probes_pack_ver", -1)
-    prev_w0 = getattr(self, "_local_probes_world0", None)
-    cur_pack_ver = ctx.tables.light_pack.pack_version
-    is_cpu = device_caps(self.device).kind == "cpu"
-    env_live = bool(
-      {"env.id", "env.intensity", "env.yaw", "ambient"} & (set(self.per_world_fields) | set(ctx.scene.binding.slots(None)))
-    )
-    need_snapshot = self._local_probes is None or prev_key != struct_key or cur_pack_ver != prev_pack_ver or env_live or is_cpu
-    cur_w0: tuple[bytes, int, float, float, bytes] | None = None
-    if need_snapshot:
-      cur_w0 = (
-        np.asarray(host_copy(ctx.tables.light_pack.lights[:1])).tobytes(),
-        int(host_copy(frame.env_id[:1])[0]) if frame.env_id.size else 0,
-        float(host_copy(frame.env_intensity[:1])[0]) if frame.env_intensity.size else 0.0,
-        float(host_copy(frame.env_yaw[:1])[0]) if frame.env_yaw.size else 0.0,
-        np.asarray(host_copy(frame.ambient[:1])).tobytes() if frame.ambient.size else b"",
-      )
-    if self._local_probes is not None and prev_key == struct_key and (not need_snapshot or cur_w0 == prev_w0):
-      self._local_probes_pack_ver = cur_pack_ver
-      return ctx
-    auto_placed = not self._local_probe_specs
-    specs = list(self._local_probe_specs) if self._local_probe_specs else self._auto_local_probe_specs(ctx, frame)
-    if not specs:
-      return ctx
-    w_p, h_p = local_probes_lib.LOCAL_PROBE_WIDTH, local_probes_lib.LOCAL_PROBE_HEIGHT
-    buf = wp.empty((h_p, w_p), dtype=wp.vec4, device=self.device)
-
-    def _capture_at(pos: tuple[float, float, float]) -> np.ndarray[[int, int, 4], np.dtype[np.float32]]:
-      if not self._backend.capture_local_probe(ctx, frame, wp.vec3(*pos), 0, buf):
-        raise RuntimeError(f"{type(self._backend).__name__} did not handle capture_local_probe")
-      return host_copy(buf).astype(np.float32, copy=False)
-
-    final_specs: list[local_probes_lib.LocalProbeSpec] = []
-    images: list[np.ndarray[[int, int, 3], np.dtype[np.float32]]] = []
-    for sp in specs:
-      rgba = _capture_at(sp.pos)
-      best_sp = sp
-      best_rgba = rgba
-      if auto_placed:
-        best_back = float(np.mean(rgba[:, :, 3] < 0.0))
-        if best_back > 0.25:
-          for cand in local_probes_lib.candidate_positions(sp):
-            cand_rgba = _capture_at(cand)
-            cand_back = float(np.mean(cand_rgba[:, :, 3] < 0.0))
-            if cand_back < best_back:
-              best_back = cand_back
-              best_rgba = cand_rgba
-              best_sp = dataclasses.replace(sp, pos=cand)
-              if best_back <= 0.1:
-                break
-        best_sp = local_probes_lib.clamp_probe_box(best_sp, best_rgba[:, :, 3])
-      final_specs.append(best_sp)
-      images.append(best_rgba[:, :, :3].copy())
-    self._local_probes = local_probes_lib.LocalProbeSet(final_specs, images, device=self.device)
-    self._local_probes_key = struct_key
-    self._local_probes_pack_ver = cur_pack_ver
-    self._local_probes_world0 = cur_w0
-    self._changed()
-    return self.context()
-
   def _run_area(self, ctx: FrameContext[S], frame: Frame, seed: wp.array[wp.int32, [1]]) -> None:
     """The soft area shadows' pass over the frame's HDR image of render seed `seed`
     (`shade/shadows/area.py`; none when off)."""
@@ -2219,29 +2054,6 @@ class Renderer[S](RendererControls[S]):
     out = self._trace_buffers().struct(ctx.output_tables())
     casters = self.settings.shadows.max_casters or 0
     area.run(self.settings.area_rays(), casters, functools.partial(self._backend.area_shadows, ctx, frame), out, seed)
-
-  def _run_rtao(self, ctx: FrameContext[S], frame: Frame, seed: wp.array[wp.int32, [1]]) -> None:
-    """The 1-spp RTAO pass (`shade/ao/rtao.py`; raw trace only when SVGF filters it jointly)."""
-    rtao = self._rtao
-    if rtao is None or self._history is None:
-      return
-    trace_pass = functools.partial(self._backend.rtao, ctx, frame)
-    radius = self.settings.lighting.rtao_radius
-    if self._svgf is not None:
-      rtao.trace_only(radius, trace_pass, seed, self._history.struct.frame, self._history.struct.geo_normal_oct)
-      return
-    out = self._trace_buffers().struct(ctx.output_tables())
-    rtao.run(
-      radius,
-      self.settings.lighting.rtao_strength,
-      trace_pass,
-      out,
-      self._history.struct,
-      self._rig.pos,
-      seed,
-      lens=self._trace_rig().lens,
-      worlds=self._tables.launch_worlds,
-    )
 
   def _can_fuse_svgf_display(self) -> bool:
     """K004: whether final SVGF a-trous pass can fuse exposure + tone-map + `write_display`
@@ -2277,8 +2089,6 @@ class Renderer[S](RendererControls[S]):
       return
     out = self._trace_buffers().struct(ctx.output_tables())
     cams = ctx.camera_struct(frame)
-    rtao_raw = self._rtao.launch.raw_ao if self._rtao is not None else None
-    rtao_strength = self.settings.lighting.rtao_strength if self._rtao is not None else 0.0
     display = None
     if self._can_fuse_svgf_display():
       im = self._imaging
@@ -2296,8 +2106,6 @@ class Renderer[S](RendererControls[S]):
       cams,
       passes=self.settings.post.svgf_passes,
       alpha=self.settings.post.svgf_alpha,
-      rtao_raw=rtao_raw,
-      rtao_strength=rtao_strength,
       display=display,
     )
 
@@ -2551,7 +2359,6 @@ class Renderer[S](RendererControls[S]):
       id(ctx.tables.grading.look),
       id(ctx.view_exposure),
       id(ctx.gi),
-      id(ctx.local_probes),
       id(ctx.background),
     )
     cached = self._imaging_env_cache
@@ -3051,7 +2858,6 @@ class Renderer[S](RendererControls[S]):
     self._proxies_sizes = None
     self._sensor = None
     self._svgf = None
-    self._rtao = None
     self._taa = None
     self._tsr = None
     self._lr_rig = None
@@ -3060,7 +2866,6 @@ class Renderer[S](RendererControls[S]):
     self._last_sim = None
     self._area = None
     self._lut = None
-    self._local_probes = None
     self._history = None
     self._cached_static_arrays = None
     self._cached_sim_arrays.clear()

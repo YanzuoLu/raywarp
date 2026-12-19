@@ -89,7 +89,7 @@ raywarp/
       grading/       (device) display transform: tone mappers, sRGB, colorimetry, grading, Look
       display/       (device) the deferred display pass, chromatic aberration
       temporal/      (device) the motion output's history, state and per-pixel body
-      aa/            FXAA (a plain Warp module)
+      aa/            TAA & Neural TSR (plain Warp modules)
       sensor/        the sensor pass (rolling shutter, motion blur, noise, depth models) and its
                      inputs (plain Warp modules)
     outputs/         RenderOutputs, ground truth, point clouds, camera export, semantic classes
@@ -109,7 +109,7 @@ raywarp/
                      `wf_secondary`, `wf_finalize`, `wf_gi`, `surface`, `lighting`, `reflections`,
                      `ambient`, `layer`, `first_hit`, `display`, `probe`; `@device_generic`
                      (`generic.py`), native C++ builtins (`native.py`)
-      abi/           Features, toggles, structs, output layout, tables, queries, counters
+      abi/           Features, toggles, structs, output layout, tables, queries
   integrations/      simulators and frameworks (each needs its extra)
     mujoco/          aliased mjw Model / Data, MuJoCo Warp's render API, `from_usd`, CPU / MJX
     newton/          scenes bound to bodies; drop-ins sensor.SensorCamera,
@@ -320,7 +320,7 @@ list of runtime fields: the tables of `docs/settings.md` and `README.md` are gen
 
 **How**: `resolve_features(settings, caps, per_world, device) -> (Features, Params)` is a pure
 host function. "auto" values resolve against `GpuScene.capabilities` and the `PerWorld`
-declaration (a per-world `material.mirror` enables mirror reflectance). Then `canonical(f)`
+declaration (a per-world `material.coat_weight` enables clearcoat). Then `canonical(f)`
 collapses values the kernel cannot see (shading fields of a depth / segmentation-only render,
 shadow fields with shadows off, a shadow budget covering every light, layer count without
 transparency, mesh fields without meshes), so equivalent settings share one dispatch plan
@@ -356,15 +356,15 @@ built from the same shared `core/shade/` and `core/kernels/` building blocks (`s
 - **Wavefront Thin-Trace** (`core/kernels/wf_primary.py`, `wf_secondary.py`, `wf_finalize.py`,
   `wf_gi.py`, `thin_programs.py`): unified `shade_primary`/`shade_layer` (`-46.5%` compile),
   general chunked fallback (`~256 MiB` scratch budget, `>16.7M`-thread multi-chunk safe) for SVGF,
-  RTAO, budgeted `shadows.max_casters`, `spp > 1` + glass, and dim-1 flex.
+  budgeted `shadows.max_casters`, `spp > 1` + glass, and dim-1 flex.
 
 **How**: factories (`make_*`) compose `@wp.func` shading primitives across `shade/materials/`
 (OpenPBR 1.1.1 BRDF, layers, texture maps), `trace/rays/` (camera models, projections, ray
 bundles), `shade/environment/` (IBL, envmap, fog, background), `shade/lights/` (punctual, LTC
 area lights, light grid, Light BVH, light pack), `shade/shadows/` (visibility, shadow budget,
 area shadows), `shade/gi/` (SVOPP probe volume, ambient cube, HW-3D AO, linear basis GI),
-`post/` (TAA, FXAA, SVGF, exposure, AgX / PBR Neutral / ACES tone mapping, bloom, SSS, DoF,
-3D LUTs, camera ISP), and `kernels/abi/` (`Features`, structs, toggles, counters).
+`post/` (TAA, Neural TSR, SVGF, exposure, AgX / PBR Neutral / ACES tone mapping, bloom, SSS, DoF,
+3D LUTs, camera ISP), and `kernels/abi/` (`Features`, structs, toggles).
 
 **Why**: keeping the fast and rich inline kernels separate from the general wavefront fallback
 gives 1-launch RL throughput with zero steady-state recompiles and clean register / stack budgets.

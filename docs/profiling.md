@@ -57,7 +57,7 @@ Common silent fallback traps surfaced immediately in `disp.fallback_reasons`:
 | `unlit` | `surfaces.shading="unlit"` routes to Wavefront | benchmark against unshadowed PBR (`shadows.enabled=False, reflections.enabled=False`) on `inline_fast` |
 | `coat_normal` / `layered_maps` | coated/layered normal-map materials trigger Wavefront | omit coat normal maps where inline throughput matters |
 | `ies_profiles` / `light_bvh` | photometric IES lights or many-light LightBVH | expected on many-light interiors; disable reflections or cap reflection lighting if bottlenecked |
-| `svgf` / `rtao` | SVGF denoiser or 1-spp RTAO | disable `post.denoiser="off"` and use TAA or Neural TSR (`aa.scale=0.5, aa.tsr="neural"`) for interactive speed |
+| `svgf` | SVGF denoiser | disable `post.denoiser="off"` and use TAA or Neural TSR (`aa.scale=0.5, aa.tsr="neural"`) for interactive speed |
 
 ### 2. Scene & pixel utilization telemetry
 

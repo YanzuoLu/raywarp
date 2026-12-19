@@ -8,7 +8,7 @@ A pure function (host values only, nothing allocated on a device): the Renderer 
 its settings change, and anything that needs to know what a configuration compiles (the OptiX
 backend's build key, the Newton adapters) reads its result instead of the Renderer's state.
 "auto" settings resolve against what the scene uses (`GpuScene.capabilities`) and what the
-`PerWorld` declaration randomizes (a per-world `material.mirror` compiles its reflectance in, ...):
+`PerWorld` declaration randomizes (a per-world `material.coat_weight` compiles clearcoat in, ...):
 per-world fields come only from that declaration, so writing a per-world table never
 reconfigures.
 """
@@ -249,7 +249,6 @@ NO_LAYERS: Final[LayerFeatures] = {
   "coat_layer": False,
   "coat_normal": False,
   "coat_normal_map": False,
-  "detail_normal": False,
   "layered_maps": False,
   "horizon_fade": False,
 }
@@ -266,13 +265,11 @@ def _canonical_surfaces(f: Features) -> Features:
   if not f.glossy:
     f = dataclasses.replace(f, hit_light_cap=0)
   if not f.normal_map:
-    f = dataclasses.replace(f, scaled_normal_map=False)
-  if not (f.normal_map or f.detail_normal):
-    f = dataclasses.replace(f, horizon_fade=False)
+    f = dataclasses.replace(f, scaled_normal_map=False, horizon_fade=False)
   if not f.clearcoat:
     f = dataclasses.replace(f, coat_layer=False, coat_normal=False, coat_normal_map=False)
   if not f.textures:
-    f = dataclasses.replace(f, coat_normal_map=False, detail_normal=False, layered_maps=False)
+    f = dataclasses.replace(f, coat_normal_map=False, layered_maps=False)
   if not (f.specular_anisotropy or f.fuzz):
     f = dataclasses.replace(f, layered_maps=False)
   if not {int(ShapeType.MESH), int(ShapeType.SDF)} & set(f.shape_types):
@@ -325,7 +322,6 @@ def _unlit(f: Features) -> Features:
     orm_map=False,
     specular_aa=False,
     vertex_normals=False,
-    reflection=False,
     light_panels=False,
     gi=False,
     glossy=0,
@@ -335,7 +331,6 @@ def _unlit(f: Features) -> Features:
     sun_disc=False,
     diffuse_roughness=False,
     clearcoat=False,
-    specular_curve=False,
     specular_weight=False,
     unlit_emission=False,
     **NO_LAYERS,
@@ -360,7 +355,6 @@ def _unshaded(f: Features) -> Features:
     anisotropy=1,
     specular_aa=False,
     vertex_normals=False,
-    reflection=False,
     transparency=False,
     light_panels=False,
     transmissive=False,
@@ -377,7 +371,6 @@ def _surface_aovs_only(f: Features, out: Outputs) -> Features:
   exact material evaluation for `albedo`, shading `normal`, `roughness`, `metallic`, and `emission`
   (including `visible_lights` and clearcoat attenuation when `emission` is requested)."""
   want_emission = out.emission is not None
-  want_detail = (out.normal is not None and out.normal.frame == "shading") or out.roughness is not None
   return dataclasses.replace(
     _no_lights(f),
     visible_lights=f.visible_lights if want_emission else False,
@@ -386,7 +379,6 @@ def _surface_aovs_only(f: Features, out: Outputs) -> Features:
     env_background=False,
     gi=False,
     glossy=0,
-    reflection=False,
     reflection_shadows=0,
     light_panels=False,
     translucent_shadows=False,
@@ -398,7 +390,6 @@ def _surface_aovs_only(f: Features, out: Outputs) -> Features:
     glass_shapes=False,
     diffuse_roughness=False,
     diffuse_roughness_map=False,
-    specular_curve=False,
     specular_weight=False,
     clearcoat=f.clearcoat if want_emission else False,
     unlit_emission=f.unlit_emission if want_emission else False,
@@ -407,7 +398,6 @@ def _surface_aovs_only(f: Features, out: Outputs) -> Features:
     coat_layer=f.coat_layer if want_emission else False,
     coat_normal=False,
     coat_normal_map=False,
-    detail_normal=f.detail_normal if want_detail else False,
     layered_maps=False,
     horizon_fade=False,
   )
@@ -468,7 +458,6 @@ def _resolve(
     compact_poses="compact_poses" in free or layout.compact,
     visibility="visibility" in free or layout.nvisible > 0,
     planes=PLANES_SOME if "planes" in free else plane_form(backend.analytic_planes(scene, layout)),
-    counters=tuning.current().counters and shaded and not free,
     run_sampling=False,
     switches=0,
     scene_free=bool(free),
@@ -651,13 +640,8 @@ def _materials(
   resolved without the scene, every field in `free` (`glossy`, `area_lights`: the build's)."""
   sc, shaded = scene.capabilities, s.outputs.shaded
   prepared = _prepared(scene, declared)
-  flex_curve = scene.deformables.has_material and bool(np.any(scene.derive_inputs.shading & int(ShadingFlag.SPECULAR_CURVE)))
   live_shading = "instance.shading" in declared
   return {
-    "reflection": shaded
-    and (
-      "reflection" in free or sc.has_mirror or (prepared is not None and prepared.has_mirror) or "material.mirror" in declared
-    ),
     "uv_maps": "uv_maps" in free or sc.uv_maps,
     # An OptiX tier build compiles the live UV address in, read from its word (`tiers.BOUND_FREE`).
     "live_material_uv": "live_material_uv" in free or (scene.material_uv is not None and "instance.material" in declared),
@@ -678,15 +662,7 @@ def _materials(
       or bool(declared & set(COAT_FIELDS))
     ),
     "specular_weight": shaded
-    and ("specular_weight" in free or _specular_weight(scene, declared) or live_shading or flex_curve),
-    "specular_curve": shaded
-    and (
-      "specular_curve" in free
-      or sc.specular_curve
-      or (prepared is not None and prepared.specular_curve)
-      or live_shading
-      or flex_curve
-    ),
+    and ("specular_weight" in free or _specular_weight(scene, declared) or live_shading),
     "transmissive": shaded
     and s.transparency.enabled
     and ("transmissive" in free or sc.transmissive or (prepared is not None and prepared.transmissive) or live_shading),
@@ -734,7 +710,7 @@ def _specular_weight(scene: GpuScene, declared: frozenset[str]) -> bool:
   a specular weight other than 1 or a zero IOR scale, or can get one per world (a declared
   specular weight or IOR field)."""
   inputs = scene.derive_inputs
-  canonical_specular = (inputs.shading & int(ShadingFlag.SPECULAR_CURVE | ShadingFlag.DIELECTRIC_SPECULAR_LEVEL)) == 0
+  canonical_specular = (inputs.shading & int(ShadingFlag.DIELECTRIC_SPECULAR_LEVEL)) == 0
   return (
     bool(np.any(canonical_specular & (inputs.values["material.specular_weight"] != 1.0)))
     or bool(np.any(canonical_specular & (inputs.ior_scale == 0.0)))
@@ -819,7 +795,7 @@ def _surfaces(
   diffuse = s.openpbr.diffuse_roughness is not False and (
     t.diffuse_roughness or declared_diffuse or (prepared_diffuse and bool(declared & {"instance.material", "instance.visible"}))
   )
-  layered = t.layered or t.coat_normal or t.detail_normal
+  layered = t.layered or t.coat_normal
   declared_textures = "material.texture" in declared
   on = (
     (
@@ -906,7 +882,7 @@ def _layers(
   if "layers" in free:
     layers = dataclasses.replace(layers, anisotropy=True, fuzz=True, coat=True, coat_own_normal=True)
   if "layer_maps" in free:
-    t = dataclasses.replace(t, coat_normal=True, detail_normal=True, layered=True)
+    t = dataclasses.replace(t, coat_normal=True, layered=True)
   maps = surfaces["textures"]
   coated = (
     "layers" in free
@@ -930,9 +906,8 @@ def _layers(
     "coat_normal": coat_map
     or (shaded and coated and surfaces["normal_map"] and layers.coat_own_normal and ("layers" in free or t.normal)),
     "coat_normal_map": coat_map,
-    "detail_normal": shaded and maps and t.detail_normal,
     "layered_maps": shaded and maps and t.layered,
-    "horizon_fade": shaded and (surfaces["normal_map"] or (maps and t.detail_normal)),
+    "horizon_fade": shaded and surfaces["normal_map"],
   }
 
 
@@ -981,7 +956,5 @@ def _params(s: RenderSettings, caps: RenderCaps) -> kernel_structs.Params:
     flags |= kernel_structs.FLAG_MULTI_BOUNCE_AO
   if s.lighting.directional_specular_ao:
     flags |= kernel_structs.FLAG_DIR_SPEC_AO
-  if s.reflections.local_probes is not False:
-    flags |= kernel_structs.FLAG_LOCAL_PROBES
   p.lighting_flags = flags
   return p

@@ -262,7 +262,7 @@ class MjlabRgbRenderer:
     | Sequence[int]
     | None = None,
   ) -> None:
-    """Resets temporal history, TAA, SVGF, RTAO, auto-exposure, sensor noise, and GI relight for
+    """Resets temporal history, TAA, SVGF, auto-exposure, sensor noise, and GI relight for
     the reset environments (`env_ids`: `None` for all, or a Torch bool/int tensor, Warp array,
     NumPy array, or int sequence; zero host sync on CUDA with stream ordering)."""
     target: object = env_ids

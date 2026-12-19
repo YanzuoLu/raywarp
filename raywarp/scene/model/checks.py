@@ -226,7 +226,7 @@ COLOR_RANGES: Final = {
   ),
   **dict.fromkeys(("emission_color", "transmission_scatter", "subsurface_radius_scale"), _NON_NEGATIVE),
 }
-# The index of refraction the Unreal specular curve (SPECULAR_CURVE) and a COAT_GLTF coat assume.
+# The index of refraction a COAT_GLTF coat assumes.
 FIXED_IOR: Final = 1.5
 
 
@@ -268,7 +268,6 @@ def _ext(ext: RaywarpExt, where: str) -> None:
   if not (math.isfinite(ext.alpha_cutoff) and 0.0 < ext.alpha_cutoff <= 1.0):
     raise ValueError(f"{where}: ext.alpha_cutoff must be in (0, 1], got {ext.alpha_cutoff}")
   in_range("ext.occlusion_strength", ext.occlusion_strength, where, low=0.0, high=1.0)
-  in_range("ext.mirror", ext.mirror, where, low=0.0, high=1.0)
   in_range("ext.wrap", ext.wrap, where, low=0.0, high=1.0)
   finite("ext.anisotropy_rotation", ext.anisotropy_rotation, where)
   flags("ext.flags", ext.flags, MaterialFlags, where=where)
@@ -342,12 +341,8 @@ def material(mat: Material, ntexture: int) -> None:
   opacity_map = mat.texture(Slot.GEOMETRY_OPACITY) is not None
   if (mat.geometry_opacity < 1.0 or opacity_map) and mat.ext.alpha_mode == AlphaMode.OPAQUE:
     raise ValueError(f"{where}: geometry_opacity < 1 or an opacity texture needs ext.alpha_mode BLEND or MASK")
-  for flag, ior, field in (
-    (MaterialFlags.SPECULAR_CURVE, mat.specular_ior, "specular_ior"),
-    (MaterialFlags.COAT_GLTF, mat.coat_ior, "coat_ior"),
-  ):
-    if mat.ext.flags & flag and ior != FIXED_IOR:
-      raise ValueError(f"{where}: {flag.name} needs {field} {FIXED_IOR}, got {ior}")
+  if mat.ext.flags & MaterialFlags.COAT_GLTF and mat.coat_ior != FIXED_IOR:
+    raise ValueError(f"{where}: COAT_GLTF needs coat_ior {FIXED_IOR}, got {mat.coat_ior}")
   slots = [s for s, _ in mat.textures]
   if slots != sorted(set(slots)):
     raise ValueError(f"{where}: textures must be sorted by slot, one per slot, got {slots}")

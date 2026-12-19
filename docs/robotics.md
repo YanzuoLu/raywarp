@@ -512,7 +512,7 @@ r.render(d)  # every world again
 
 When worlds reset between RL episodes (or after extreme lighting/HDRI swaps), call
 `r.reset_worlds(worlds=None)` to restart motion vectors, TAA / TSR history, SVGF moments and
-history length, RTAO history, locked auto-exposure, sensor noise sequences, and GI relight state
+history length, locked auto-exposure, sensor noise sequences, and GI relight state
 for **only** the selected worlds (leaving every other world's temporal state untouched):
 
 ```python
@@ -528,7 +528,7 @@ r.render(d)
 | accepted inputs | `None` (all worlds), Warp `(nworld,)` `bool` mask, 1D Warp `int32` / `int64` world-id array (zero-sync GPU scatter), NumPy bool/int array, or Python `Sequence[int]` |
 | CUDA-graph safe | device masks and `int32`/`int64` id arrays execute with **0 host syncs** inside `r.capture(...)` graphs, even when `exposure.adaptation="locked"` |
 | zero-sync GPU camera-cut detection | `History.begin()` automatically detects hard camera cuts (`>=90°` forward flip, `>=120°` up flip, or `>2×` `fovy` jump) on the GPU and resets that `(world, cam)`'s temporal history and auto-exposure with cold-frame parity — no manual reset call needed |
-| static-geometry DR temporal stability | when material albedo, roughness, or textures are randomized in place with zero object motion (`mv == 0`), SVGF tracks a `4 B/px` packed `prev_mat` (albedo + roughness) + 3×3 coherent radiance-shift rejection (`-70.7%` Frame-0 ghosting), TAA applies coherent lighting-change + prev-depth rejection, and RTAO rejects 3×3 coherent shifts. Call `r.reset_worlds(ids)` for exact cold Frame-0 parity on extreme 10× light/HDRI swaps |
+| static-geometry DR temporal stability | when material albedo, roughness, or textures are randomized in place with zero object motion (`mv == 0`), SVGF tracks a `4 B/px` packed `prev_mat` (albedo + roughness) + 3×3 coherent radiance-shift rejection (`-70.7%` Frame-0 ghosting), and TAA applies coherent lighting-change + prev-depth rejection. Call `r.reset_worlds(ids)` for exact cold Frame-0 parity on extreme 10× light/HDRI swaps |
 | simulator hooks | MuJoCo Warp: `raywarp.integrations.mujoco.reset_history(rc, worlds=None)`; Newton: `SensorCamera.reset_history(views=None)`; Isaac Lab: `RaywarpRenderer.reset(render_data, env_ids=None)`; mjlab: `MjlabRgbRenderer.reset(env_ids=None)` (zero-sync Torch CUDA stream handoff) |
 
 ## Use every CPU core

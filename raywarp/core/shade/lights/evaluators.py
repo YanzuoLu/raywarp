@@ -464,7 +464,6 @@ def make_area_evaluators(  # noqa: C901  # compile-time branches for LTC, IES, t
   ies: bool,
   shadow_samples: int,
   shadow_pass: ShadowPass,
-  specular_curve: bool,
   tinted: bool,
   clearcoat: bool,
   specular_weight: bool = False,
@@ -482,7 +481,7 @@ def make_area_evaluators(  # noqa: C901  # compile-time branches for LTC, IES, t
 
   `punctual`: `make_punctual`'s evaluators; `shadow_samples`, `shadow_pass`: the area shadow rays
   (`make_area_visibility`); `tinted`: the visibility is an RGB transmittance (tinted shadows,
-  `lights.visibility_ops`); `specular_curve`, `clearcoat`, `specular_weight` and `layers`
+  `lights.visibility_ops`); `clearcoat`, `specular_weight` and `layers`
   (Features specular_anisotropy, fuzz, coat_normal, coat_layer): the lobes of the LTC frame and
   integrals (`ltc.make_frame_func`, `area_lights.make_eval_area_light`). A profiled area light is
   shaded in its point form (the punctual evaluators). `switches`: the build's run-time switches
@@ -494,7 +493,6 @@ def make_area_evaluators(  # noqa: C901  # compile-time branches for LTC, IES, t
   # The material class bits (`bound`) of the area lights' lobes read the word's material copy
   # (`Lobes.bits`).
   ltc_frame = ltc.make_frame_func(
-    specular_curve=specular_curve,
     clearcoat=clearcoat,
     specular_weight=specular_weight,
     anisotropy=anisotropy,

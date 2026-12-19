@@ -285,22 +285,6 @@ r = rw.Renderer(rw.integrations.mujoco.scene(mjm, m), nworld=2, cameras=["front"
 - Per-world randomised materials, lights or environments: `gi.basis=True` gives exact multi-bounce
   recombination with zero relight rays; details in [settings](settings.md#what-each-group-does).
 
-### Local reflection probes
-
-For noise-free glossy reflections inside rooms without tracing multi-bounce reflection rays, enable
-Lagarde (2012) **parallax-corrected box reflection probes** (`reflections.local_probes=True`, ~640 KB
-per `128x64x6` GGX prefiltered probe). Place probes automatically (`reflections.local_probes="auto"`)
-or author explicit room boxes via `Renderer.set_local_probes(...)`:
-
-```python
-from raywarp.core.shade.reflections.local_probes import LocalProbeSpec
-
-r.update_settings(**{"reflections.local_probes": True})
-r.set_local_probes([LocalProbeSpec(pos=(0.0, 0.0, 1.2), box_min=(-2.0, -2.0, 0.0), box_max=(2.0, 2.0, 3.0))])
-r.render(d)
-r.set_local_probes(None)
-```
-
 ### A closed room lit by an environment map
 
 An environment map lights what sees the sky. The GI probes keep it out of enclosed spaces: a closed
@@ -533,9 +517,6 @@ opacity. Device values are derived from the record once, at upload. A `rw.Materi
 - **MDL & MaterialX fidelity:** MDL preserves tinted clearcoats, Beer-Lambert absorption, HDR
   emission, UDIM tiles, and safe normal decoding; direct MaterialX (`mtlx_direct.py`) supports
   textured sheen and zero orphan textures.
-- **Procedural DR weathering:** noise-free runtime curvature-driven `edge_wear`, cavity/upward-slope
-  `dirt_amount`, and `wetness` puddles (`SurfaceExt` / `LayerFlag.PROCEDURAL_DR`), zero cost when
-  inactive.
 
 What each OpenPBR input renders as: [the coverage table](#openpbr-inputs).
 
@@ -581,8 +562,7 @@ A strength above 1 decodes beyond [-1, 1]. A binding whose decoded z is never po
 | --- | --- |
 | `alpha_mode`, `alpha_cutoff` | glTF `AlphaMode`: OPAQUE, BLEND (needed for `geometry_opacity` < 1 or an opacity texture), MASK (a cut-out at the cutoff) |
 | `occlusion_strength` | blend of the `Slot.OCCLUSION` map (glTF AO) |
-| `mirror` | MuJoCo's mirror reflectance (`mat_reflectance`: one extra ray) |
-| `flags` | `MaterialFlags`: `TWO_SIDED`; `UNLIT` (glTF KHR_materials_unlit, MaterialX `surface_unlit`: base color plus emission, display-relative); `UV_WORLD` (texture repeat per metre, MuJoCo `texuniform`); `SPECULAR_CURVE` (Unreal / OmniUe4 specular); `VERTEX_COLOR`; `COAT_GLTF`; `DIELECTRIC_SPECULAR_LEVEL` (weight changes dielectric F0 only) |
+| `flags` | `MaterialFlags`: `TWO_SIDED`; `UNLIT` (glTF KHR_materials_unlit, MaterialX `surface_unlit`: base color plus emission, display-relative); `UV_WORLD` (texture repeat per metre, MuJoCo `texuniform`); `VERTEX_COLOR`; `COAT_GLTF`; `DIELECTRIC_SPECULAR_LEVEL` (weight changes dielectric F0 only) |
 
 ### Per-world materials
 
@@ -592,7 +572,7 @@ Declare `rw.PerWorld(material=[...])`, then write `Renderer.per_world["material.
 | kind | names |
 | --- | --- |
 | OpenPBR inputs | `base_color` (RGB unless `PerWorld(alpha=True)`), `base_metalness`, `specular_roughness`, `specular_weight`, `specular_ior`, `coat_weight`, `coat_ior`, `coat_roughness`, `emission_luminance`, `base_diffuse_roughness` |
-| extensions | `mirror`, `texture`, `tex_affine`, `tex_variation`, `tex_repeat`, `alpha_cutoff`, `uv_world` |
+| extensions | `texture`, `tex_affine`, `tex_variation`, `tex_repeat`, `alpha_cutoff`, `uv_world` |
 | per instance | `color`, `shading` (packed material flags and coat), `instance.material` |
 
 - The tables start at the scene's values (MuJoCo: the live `m.mat_specular` / `m.mat_emission`).
@@ -910,7 +890,6 @@ Every OpenPBR input, where it lives, its default and how the core renders it:
 | `geometry_coat_normal` | `extras.textures` |  | supported | the coat's own normal map (unbound: the unmapped normal; COAT_BASE_NORMAL: the base's) |
 | `geometry_tangent` | `extras.textures` |  | missing | the mesh's UV tangent (per vertex) or the primitive's |
 | `geometry_coat_tangent` | `extras.textures` |  | missing | isotropic coat: no tangent needed |
-| `geometry_detail_normal` | `extras.textures` |  | supported | raywarp extension: a detail normal map combined with geometry_normal by RNM, own UV transform |
 <!-- openpbr-inputs:end -->
 
 ### MuJoCo materials
@@ -924,7 +903,6 @@ How each MuJoCo material field maps to `rw.Material`:
 | `mat_specular s` | specular_weight = 4 s^2 at specular_ior 1.5 (F0 = 0.16 s^2, exact): the device reflectance r is s. MuJoCo metals ignore s, and s = 0 keeps F90: ext.flags DIELECTRIC_SPECULAR_LEVEL preserves these native semantics |
 | `mat_shininess` | specular_roughness = 1 - shininess, clipped, when roughness is unset (a batched live m.mat_shininess: per world, `shininess_inputs`) |
 | `mat_roughness / metallic` | specular_roughness / base_metalness (-1, unset: `unset_*`, else 1 - shininess / 0, glTF) |
-| `mat_reflectance` | ext.mirror (MuJoCo's mirror reflection) |
 | `mat_emission e` | emission_luminance = e in MuJoCo's display-relative unit (`Capabilities.physical_emission` False); emission_color = rgb with the base texture (the core scales the textured base color), or the role="emissive" texture (white constant) |
 | `mat_texid[role]` | rgb -> BASE_COLOR (wins over rgba); rgba -> BASE_COLOR + GEOMETRY_OPACITY (alpha); opacity -> GEOMETRY_OPACITY (red; with an rgba layer the device multiplies both: reported); orm -> OCCLUSION / SPECULAR_ROUGHNESS / BASE_METALNESS (red / green / blue; wins over the separate layers, read red); normal -> GEOMETRY_NORMAL (the plain unpack 2 t - 1, +Y up: the device's own decode of MuJoCo's top-left UVs); emissive -> EMISSION_COLOR |
 | `mat_texrepeat` | each TextureRef's uv_xform scale |

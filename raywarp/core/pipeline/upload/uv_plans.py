@@ -121,8 +121,8 @@ def _uv_bindings(scene: Scene, report: LoadReport) -> tuple[_FirstBinding, Colum
   set_differs = (bound & (slot_set != uv_set[:, None])).any(axis=1)
   bindings = bound.any(axis=1)
   extras = scene.material_extras
-  # The extra inputs read through the material's UVs (the detail normal has its own transform).
-  shared = {INPUTS.index(n) for n in MAPPED_INPUTS if n != "geometry_detail_normal"}
+  # The extra inputs read through the material's UVs.
+  shared = {INPUTS.index(n) for n in MAPPED_INPUTS}
   extra_rows: dict[int, list[int]] = {}
   for r in range(len(extras.tex_input)):
     if int(extras.tex_input[r]) in shared and 0 <= int(extras.tex[r]) < ntex:

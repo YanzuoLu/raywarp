@@ -49,9 +49,6 @@ class Reflections:
     mode: reflection ray direction model: "dominant" (deterministic GGX dominant direction) or
       "vndf" (1-spp stochastic Dupuy-Benyoub spherical-cap GGX VNDF sampling with temporal
       low-discrepancy seeding) (R).
-    local_probes: parallax-corrected local specular reflection cubemap probes
-      (`core/shade/reflections/local_probes.py`): False (off, the default), True (on), or "auto"
-      (R).
   """
 
   enabled: bool = True
@@ -59,7 +56,6 @@ class Reflections:
   shadows: ReflectionShadowMode = "off"
   max_exact: int | None = setting(2, ge=1, le=16)
   mode: ReflectionMode = runtime_field("dominant")  # noqa: RUF009  # a dataclasses.field
-  local_probes: Tri = runtime_field(False)  # noqa: RUF009  # a dataclasses.field
 
   def __post_init__(self) -> None:
     """Validates the group (ValueError for an invalid value)."""

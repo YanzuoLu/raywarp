@@ -1,7 +1,7 @@
 """Zero-recompile universal software BVH `ThinTracer` (`SoftwareThinTracer`) for non-RTX GPUs
 (A100, H100, H200, Blackwell datacenter, Jetson Orin/Thor) and multi-core CPUs.
 
-Compiles at most 2 fixed universal variants keyed on `(alpha_cutout: bool, counters: bool)`
+Compiles at most 2 fixed universal variants keyed on `(alpha_cutout: bool, world_optics: bool)`
 (plus a lazy translucent shadow kernel and rare `world_optics=True` per-world optics variant)
 using `LiveUvSoftwareGeometry`, all `ShapeType`s (including deformables), runtime `GEO_ALL`
 structure gates, and runtime `BACKFACE_CULLING` switching — triggering 0 recompiles across
@@ -25,7 +25,6 @@ import warp as wp
 
 from raywarp._base.types import NO_SHADOW, RenderOrder, ShapeType
 from raywarp.core.kernels import ambient, first_hit, lighting
-from raywarp.core.kernels.abi import counters as counters_lib
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import PLANES_SOME
@@ -247,9 +246,9 @@ def _pixel_to_rayid(rows: int, px: int, py: int, width: int, height: int) -> int
 
 @functools.cache
 def _make_primary_kernel(  # noqa: C901, PLR0915  # universal primary trace + 8x4 tile dispatch
-  alpha_cutout: bool, counters: bool, world_optics: bool = False
+  alpha_cutout: bool, world_optics: bool = False
 ) -> wp.Kernel:
-  """Builds the universal Stage 1 software primary visibility kernel for `(alpha_cutout, counters,
+  """Builds the universal Stage 1 software primary visibility kernel for `(alpha_cutout,
   world_optics)` (`block_dim=64`, `cuda_max_registers=128`, 8x4 warp-coherent pixel-tile dispatch
   with zero extra `idiv`, and `start_offset` for CPU multi-core)."""
   _SW_THIN_COMPILE_COUNT[0] += 1
@@ -260,7 +259,6 @@ def _make_primary_kernel(  # noqa: C901, PLR0915  # universal primary trace + 8x
     ordered=True,
     trees=_UNIVERSAL_TREES,
     two_sided=True,
-    counted=counters,
     alpha=alpha,
     switches=toggles.BACKFACE_CULLING,
     bound=_UNIVERSAL_BOUND,
@@ -411,8 +409,6 @@ def _make_primary_kernel(  # noqa: C901, PLR0915  # universal primary trace + 8x
       origin, direction, max_dist, _axis = dist_ray(cams, pix, sd, sx, sy)
     else:
       origin, direction, max_dist, _axis = bundle_ray(cams, pix, sd, sx, sy)
-    if wp.static(counters):
-      counters_lib.add(geo, worldid, wp.static(counters_lib.CLOSEST), 1)
     hit = closest(geo, worldid, origin, direction, max_dist)
     encode_vis_hit(vis, slot, hit)
 
@@ -420,9 +416,9 @@ def _make_primary_kernel(  # noqa: C901, PLR0915  # universal primary trace + 8x
 
 
 @functools.cache
-def _make_closest_kernel(alpha_cutout: bool, counters: bool, world_optics: bool = False) -> wp.Kernel:
+def _make_closest_kernel(alpha_cutout: bool, world_optics: bool = False) -> wp.Kernel:
   """Builds the universal Stage 3B/3C/GI/Area software closest-hit batch kernel for
-  `(alpha_cutout, counters, world_optics)` (`block_dim=64`, `cuda_max_registers=128`)."""
+  `(alpha_cutout, world_optics)` (`block_dim=64`, `cuda_max_registers=128`)."""
   _SW_THIN_COMPILE_COUNT[0] += 1
   alpha = AlphaTest(live_uv=True, world_uv=True) if alpha_cutout else None
   closest_fn, _any = query.make_trace(
@@ -431,7 +427,6 @@ def _make_closest_kernel(alpha_cutout: bool, counters: bool, world_optics: bool 
     ordered=True,
     trees=_UNIVERSAL_TREES,
     two_sided=True,
-    counted=counters,
     alpha=alpha,
     switches=toggles.BACKFACE_CULLING,
     bound=_UNIVERSAL_BOUND,
@@ -443,7 +438,6 @@ def _make_closest_kernel(alpha_cutout: bool, counters: bool, world_optics: bool 
     ordered=True,
     trees=_UNIVERSAL_TREES,
     two_sided=False,
-    counted=counters,
     alpha=alpha,
     switches=0,
     bound=_UNIVERSAL_BOUND,
@@ -483,8 +477,6 @@ def _make_closest_kernel(alpha_cutout: bool, counters: bool, world_optics: bool 
         wf = cb.meta[i][0]
         worldid = wf & wp.static(WORLD_MASK)
         flags = (wf >> wp.static(FLAG_SHIFT)) & 0xFF
-        if wp.static(counters):
-          counters_lib.add(geo, worldid, wp.static(counters_lib.CLOSEST), 1)
         if (flags & wp.static(CL_FLAG_UNCULLED)) != 0:
           hit = closest_unculled(geo, worldid, origin, direction, max_dist)
         else:
@@ -497,10 +489,10 @@ def _make_closest_kernel(alpha_cutout: bool, counters: bool, world_optics: bool 
 
 @functools.cache
 def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow batch kernel factory)
-  alpha_cutout: bool, counters: bool, translucent: bool, world_optics: bool = False
+  alpha_cutout: bool, translucent: bool, world_optics: bool = False
 ) -> wp.Kernel:
   """Builds the universal Stage 3A/GI/Grid/Area software shadow batch kernel for `(alpha_cutout,
-  counters, translucent, world_optics)` (`block_dim=64`, `cuda_max_registers=80`). Both opaque
+  translucent, world_optics)` (`block_dim=64`, `cuda_max_registers=80`). Both opaque
   `any_hit` and translucent `shadow_fn` honor runtime `BACKFACE_CULLING` (set from `THIN_CULL`)."""
   _SW_THIN_COMPILE_COUNT[0] += 1
   alpha = AlphaTest(live_uv=True, world_uv=True) if alpha_cutout else None
@@ -510,7 +502,6 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
     ordered=False,
     trees=_UNIVERSAL_TREES,
     two_sided=True,
-    counted=counters,
     alpha=alpha,
     switches=toggles.BACKFACE_CULLING,
     bound=_UNIVERSAL_BOUND,
@@ -525,7 +516,6 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
         trees=_UNIVERSAL_TREES,
         cull_backfaces=True,
         two_sided=True,
-        counted=counters,
         alpha=alpha,
         switches=toggles.BACKFACE_CULLING,
         bound=_UNIVERSAL_BOUND,
@@ -542,8 +532,6 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
   def _sw_shadow_eval_vis(
     geo: SoftwareGeometry, worldid: int, flags: int, origin: wp.vec3, direction: wp.vec3, max_dist: float
   ) -> wp.vec3:
-    if wp.static(counters):
-      counters_lib.add(geo, worldid, wp.static(counters_lib.SHADOW), 1)
     vis = wp.vec3(0.0)
     did_translucent = False
     if wp.static(translucent):
@@ -740,9 +728,9 @@ class SoftwareThinTracer:
     self._geo_cache[slot] = (frame, key, sw_geo)
     return sw_geo
 
-  def _use_bands(self, ctx: FrameContext) -> bool:
-    """Whether to fan launches across CPU cores (serial when CUDA or when CPU counters are on)."""
-    return self._is_cpu and not ctx.effective.counters
+  def _use_bands(self) -> bool:
+    """Whether to fan launches across CPU cores."""
+    return self._is_cpu
 
   def trace_primary(
     self,
@@ -776,9 +764,9 @@ class SoftwareThinTracer:
     alpha_cutout = bool(chunk.trace_flags & THIN_ALPHA_CUTOUT)
     bake = bool(chunk.trace_flags & THIN_BAKE_MASK)
     cull = bool(chunk.trace_flags & THIN_CULL)
-    k_prim = _make_primary_kernel(alpha_cutout, eff.counters, eff.world_optics)
+    k_prim = _make_primary_kernel(alpha_cutout, eff.world_optics)
     sw_geo = self._sw_geo(ctx, frame, bake=bake, cull=cull)
-    if self._use_bands(ctx):
+    if self._use_bands():
 
       def _band(a: int, b: int) -> None:
         wp.launch(k_prim, dim=b - a, inputs=[sw_geo, cams, chunk, spp, a, td, vis], device=self.device)
@@ -817,9 +805,9 @@ class SoftwareThinTracer:
     launch_n = min(cap, cap_limit)
     if launch_n <= 0:
       return
-    k_closest = _make_closest_kernel(alpha_cutout, eff.counters, eff.world_optics)
+    k_closest = _make_closest_kernel(alpha_cutout, eff.world_optics)
     sw_geo = self._sw_geo(ctx, frame, bake=bake, cull=cull)
-    if self._use_bands(ctx):
+    if self._use_bands():
 
       def _band(a: int, b: int) -> None:
         wp.launch(k_closest, dim=b - a, inputs=[sw_geo, cb, a, launch_n], device=self.device)
@@ -865,10 +853,10 @@ class SoftwareThinTracer:
     launch_n = cap if direct else min(cap, cap_limit)
     if launch_n <= 0:
       return
-    k_shadow = _make_shadow_kernel(alpha_cutout, eff.counters, translucent, eff.world_optics)
+    k_shadow = _make_shadow_kernel(alpha_cutout, translucent, eff.world_optics)
     sw_geo = self._sw_geo(ctx, frame, bake=bake, cull=cull)
     direct_i = int(direct)
-    if self._use_bands(ctx):
+    if self._use_bands():
 
       def _band(a: int, b: int) -> None:
         wp.launch(k_shadow, dim=b - a, inputs=[sw_geo, sq, direct_i, a, launch_n], device=self.device)
@@ -977,7 +965,6 @@ _SW_FAST_MESH_FEATURES: Final = dataclasses.replace(
   sun_disc=False,
   translucent_shadows=False,
   tinted_shadows=False,
-  reflection=False,
   glossy=0,
   reflection_shadows=0,
   clearcoat=True,
@@ -1247,7 +1234,6 @@ def _make_sw_fast_pbr_cached(  # noqa: C901, PLR0915 (single-pass inline softwar
       ordered=use_ordered,
       trees=_SW_FAST_SHARED_TREES,
       two_sided=False,
-      counted=False,
       alpha=None,
       switches=0,
       bound=0,
@@ -1260,7 +1246,6 @@ def _make_sw_fast_pbr_cached(  # noqa: C901, PLR0915 (single-pass inline softwar
       ordered=use_ordered,
       trees=_SW_FAST_TREES,
       two_sided=True,
-      counted=False,
       alpha=None,
       switches=toggles.BACKFACE_CULLING,
       bound=toggles.GEO_ALL | toggles.SCENE_TWO_SIDED,

@@ -18,7 +18,6 @@ from raywarp._base.records import record_field
 from raywarp._base.types import LayerFlag
 from raywarp.core.pipeline import graph as graph_lib
 from raywarp.core.post import decals as decals_lib
-from raywarp.core.shade.reflections import local_probes as lp_lib
 from raywarp.scene.model.types import Json
 
 
@@ -120,10 +119,9 @@ def test_presets_mapping_proxy_and_classmethods() -> None:
   assert q.lighting.max_exact == 8
   assert q.lighting.contact_ao == pytest.approx(0.5)
   assert q.post.bloom_strength == pytest.approx(0.08)
-  # Noise-free: stochastic VNDF, SVGF, and RTAO stay off.
+  # Noise-free: stochastic VNDF and SVGF stay off.
   assert q.reflections.mode == "dominant"
   assert q.post.denoiser == "off"
-  assert not q.lighting.rtao
 
   # Cross-preset replacements (including from `aa.spp=2`) never raise ValueError on `check()`.
   for base in (
@@ -199,7 +197,7 @@ def test_surface_ext_auto_wiring_default_vs_material_properties() -> None:
   b.add_instance("sphere", size=(0.3, 0.3, 0.3), xform=np.c_[np.eye(3), [-1.0, 0.0, 0.5]], material=glass)
   b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=60.0, xform=np.c_[np.eye(3), [0.0, -2.0, 2.0]]))
   sc = b.build()
-  sc.meta["surface_ext"] = {"glass": {"medium_priority": 3, "wetness": 0.4}}
+  sc.meta["surface_ext"] = {"glass": {"medium_priority": 3}}
 
   gpu = rw.upload(sc, device="cpu")
   assert gpu.surface_ext is not None
@@ -210,7 +208,6 @@ def test_surface_ext_auto_wiring_default_vs_material_properties() -> None:
   sss_w = record_field(ext_np, "subsurface_weight")
   sss_col = record_field(ext_np, "subsurface_color")
   prio = record_field(ext_np, "medium_priority")
-  wet = record_field(ext_np, "wetness")
 
   # Copper row: SPECULAR_COLOR bit + exact specular_color.
   assert int(flags[copper]) & int(LayerFlag.SPECULAR_COLOR)
@@ -222,10 +219,8 @@ def test_surface_ext_auto_wiring_default_vs_material_properties() -> None:
   assert float(sss_w[leaf]) == pytest.approx(0.75)
   np.testing.assert_allclose(sss_col[leaf], [0.6, 0.9, 0.2], atol=1e-6)
 
-  # Glass row: medium_priority=3 + wetness=0.4 + PROCEDURAL_DR bit.
+  # Glass row: medium_priority=3.
   assert int(prio[glass]) == 3
-  assert float(wet[glass]) == pytest.approx(0.4)
-  assert int(flags[glass]) & int(LayerFlag.PROCEDURAL_DR)
 
   # Renderer wires gpu.surface_ext into _tables.surface_ext and renders cleanly.
   with rw.Renderer(
@@ -367,39 +362,24 @@ def test_graph_arrays_reuses_sim_dict_and_tracks_textures(monkeypatch: pytest.Mo
 
 
 # -------------------------------------------------------------------------------------------------
-# 6. VRAM cleanup on toggle-off & close() + local_probes cleanup
+# 6. VRAM cleanup on toggle-off & close()
 # -------------------------------------------------------------------------------------------------
 
 
 def test_vram_cleanup_on_toggle_off_and_close() -> None:
-  """`set_decals(None)` frees `_decal_passes` (and re-enabling works), `local_probes=False` and
-  `rebuild_gi()` clear `_local_probes`, `FrameGraphs.clear()` clears `_inputs._held`, and
-  `Renderer.close()` drops heavy GPU sub-objects."""
+  """`set_decals(None)` frees `_decal_passes` (and re-enabling works), `FrameGraphs.clear()`
+  clears `_inputs._held`, and `Renderer.close()` drops heavy GPU sub-objects."""
   gpu = rw.upload(_simple_room_scene(light_intensity=50.0), device="cpu")
   cfg = rw.RenderSettings(
     gi=rw.settings.GI(enabled=False),
     environment=rw.settings.Environment(enabled=False),
-    reflections=rw.settings.Reflections(enabled=False, local_probes=True),
+    reflections=rw.settings.Reflections(enabled=False),
     grading=rw.settings.Grading(lut="warm"),
     performance=rw.settings.Performance(traversal="software"),
   )
   r = rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(16, 16), settings=cfg)
   r.camera_pose.assign(_look_at((0.0, -1.2, 0.9), (0.0, 0.4, 0.8))[None, None])
-  r.set_local_probes(
-    [lp_lib.LocalProbeSpec(pos=(0.0, 0.0, 1.0), box_min=(-1.8, -1.8, 0.0), box_max=(1.8, 1.8, 2.0))]
-  )
   r.render()
-  assert r._local_probes is not None  # noqa: SLF001
-
-  # rebuild_gi() clears cached local reflection probes.
-  r.rebuild_gi()
-  assert r._local_probes is None  # noqa: SLF001
-  r.render()
-  assert r._local_probes is not None  # noqa: SLF001
-
-  # Disabling local_probes frees them immediately in _configure().
-  r.update_settings(**{"reflections.local_probes": False})
-  assert r._local_probes is None  # noqa: SLF001
 
   # set_decals(None) frees _decal_passes and re-enabling works cleanly.
   d = decals_lib.make_decal(pos=(0.0, 0.4, 0.8), size=(0.4, 0.4, 0.4), color=(1.0, 0.0, 0.0, 1.0))
@@ -425,7 +405,6 @@ def test_vram_cleanup_on_toggle_off_and_close() -> None:
   assert r._imaging is None  # noqa: SLF001
   assert r._lut is None  # noqa: SLF001
   assert r._decal_passes is None  # noqa: SLF001
-  assert r._local_probes is None  # noqa: SLF001
   assert r._cached_static_arrays is None  # noqa: SLF001
   with pytest.raises(RuntimeError, match="after close"):
     _ = r.outputs

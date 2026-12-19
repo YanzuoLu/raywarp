@@ -448,7 +448,6 @@ def test_can_use_sw_inline_fast_gate() -> None:
   assert not _gate(sc_area_cornell, bal_notaa.replace({"shadows.samples": 16}))
   assert not _gate(sc_plain, rw.RenderSettings.fast(outputs=rw.Outputs.of("rgb", "direct")))
   assert not _gate(sc_plain, bal_notaa.replace({"reflections.mode": "vndf"}))
-  assert not _gate(sc_plain, bal_notaa.replace({"reflections.local_probes": True}))
   assert not _gate(sc_plain, rw.RenderSettings.balanced().replace({"post.denoiser": "svgf"}))
   assert not _gate(
     sc_plain,
@@ -460,13 +459,6 @@ def test_can_use_sw_inline_fast_gate() -> None:
     rw.RenderSettings.fast(atmosphere=rw.settings.Atmosphere(color=(0.5, 0.6, 0.7), start=1.0, end=8.0, haze=0.1)),
   )
   assert not _gate(sc_plain, rw.RenderSettings.fast(gi=rw.settings.GI(enabled=True, basis=True)))
-  assert not _gate(
-    sc_plain,
-    rw.RenderSettings.fast(
-      aa=rw.settings.AntiAliasing(spp=2, mode="fxaa"),
-      outputs=rw.Outputs.of("rgb", "depth"),
-    ),
-  )
 
 
 @pytest.mark.slow  # full CPU raytracer parity vs Wavefront across 13 FAST modes (~25 s on CPU)

@@ -51,7 +51,6 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.platform.device import DeviceCaps
   from raywarp.core.pipeline.warmup import FirstFrame, Warmup
   from raywarp.core.pipeline.worlds.sharing import Layout
-  from raywarp.core.shade.ao.rtao import RtaoLaunch
   from raywarp.core.shade.gi.volume import GiRays
   from raywarp.core.shade.lights.flood import Pass
   from raywarp.core.shade.lights.punctual import Lights
@@ -151,18 +150,6 @@ class TraceBackend(Protocol):
   def area_shadows(self, ctx: FrameContext, frame: Frame, launch: AreaLaunch) -> None:
     """Traces the soft area shadows' pass of the frame just rendered (`shade/shadows/area.py`:
     one unit per pixel of every world) with the render's shadow rays."""
-    ...
-
-  def rtao(self, ctx: FrameContext, frame: Frame, launch: RtaoLaunch) -> None:
-    """Traces the 1-spp RTAO visibility pass (`shade/ao/rtao.py`: short `trace_any` rays over
-    every pixel of every world)."""
-    ...
-
-  def capture_local_probe(
-    self, ctx: FrameContext, frame: Frame, probe_pos: wp.vec3, world: int, image: wp.array[wp.vec4, [int, int]]
-  ) -> bool:
-    """Captures one equirectangular local reflection probe via the backend's hardware/wavefront
-    tracer; returns True if handled, False to fall back to `probe.capture_local_probe_kernel`."""
     ...
 
   def wavefront_renderer(self, ctx: FrameContext, frame: Frame) -> WavefrontRenderer:

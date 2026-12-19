@@ -161,10 +161,6 @@ class RenderSettings:
     the contact AO on a depth output that is not planar. `Renderer` runs it on construction and on
     `update_settings`."""
     self.sensor.check_outputs(self.outputs)
-    if self.aa.fxaa_enabled() and self.outputs.rgb is None and self.outputs.luminance is None:
-      raise ValueError("aa.mode='fxaa' filters the display color: request outputs.rgb or outputs.luminance")
-    if self.aa.fxaa_enabled() and self.outputs.depth is None:
-      raise ValueError("aa.mode='fxaa' finds the geometric edges in the depth: request outputs.depth")
     if self.aa.taa_enabled() and not self.outputs.shaded:
       raise ValueError('aa.mode="taa" filters a shaded image: request outputs.rgb, outputs.hdr or outputs.luminance')
     if self.aa.taa_enabled() and self.aa.spp != 1:
@@ -263,17 +259,17 @@ class RenderSettings:
       and self.aa.spp == 1
     )
 
-  def _temporal_aux_outputs(self, kinds: frozenset[str], *, svgf: bool, rtao: bool, taa: bool) -> dict[str, object]:
-    """Internal G-buffer and motion outputs required by SVGF, RTAO, TAA or VNDF."""
+  def _temporal_aux_outputs(self, kinds: frozenset[str], *, svgf: bool, taa: bool) -> dict[str, object]:
+    """Internal G-buffer and motion outputs required by SVGF, TAA or VNDF."""
     added: dict[str, object] = {}
-    if svgf or rtao or taa:
+    if svgf or taa:
       if self.outputs.motion is None:
         added["motion"] = internal_half_motion(status=True)
       elif not self.outputs.motion.status:
         added["motion"] = MotionOutput(status=True)
     elif self._need_vndf_temporal() and self.outputs.motion is None:
       added["motion"] = internal_half_motion(status=False)
-    if svgf or rtao:
+    if svgf:
       for name, spec in (
         ("position", FloatOutput()),
         ("normal", NormalOutput(frame="shading", dtype="float16")),
@@ -282,30 +278,22 @@ class RenderSettings:
       ):
         if name not in kinds:
           added[name] = spec
-    if rtao:
-      for name, spec in (
-        ("direct", FloatOutput()),
-        ("indirect", FloatOutput()),
-        ("metallic", FloatOutput(dtype="float16")),
-      ):
-        if name not in kinds:
-          added[name] = spec
     return added
 
   def written_outputs(self) -> Outputs:
     """The outputs the render writes: `outputs` plus internal buffers required by deferred display,
-    SVGF denoising, RTAO, TAA, contact AO, soft area shadows, or VNDF temporal seeding."""
-    svgf, rtao, taa = self.svgf_enabled(), self.rtao_enabled(), self.taa_enabled()
+    SVGF denoising, TAA, contact AO, soft area shadows, or VNDF temporal seeding."""
+    svgf, taa = self.svgf_enabled(), self.taa_enabled()
     if not (self.deferred_display() or self._need_vndf_temporal()):
       return self.outputs
     kinds = self.outputs.kinds
-    added = self._temporal_aux_outputs(kinds, svgf=svgf, rtao=rtao, taa=taa)
+    added = self._temporal_aux_outputs(kinds, svgf=svgf, taa=taa)
     post_dof = self.post.dof_aperture > 0.0 and self.post.dof_mode == "post"
     if self.deferred_display() and "hdr" not in kinds:
-      need_f32 = self.post.sss_strength > 0.0 or post_dof or svgf or rtao
+      need_f32 = self.post.sss_strength > 0.0 or post_dof or svgf
       added["hdr"] = FloatOutput() if need_f32 else internal_sqrt_hdr()
     if (
-      self.contact_ao() or self.post.sss_strength > 0.0 or post_dof or svgf or rtao or taa
+      self.contact_ao() or self.post.sss_strength > 0.0 or post_dof or svgf or taa
     ) and "depth" not in kinds:
       added["depth"] = DepthOutput()
     if self.post.sss_strength > 0.0 and "seg" not in kinds and "seg" not in added:
@@ -320,15 +308,6 @@ class RenderSettings:
   def svgf_enabled(self) -> bool:
     """Whether the SVGF temporal-spatial denoiser runs (`post.denoiser == 'svgf'`)."""
     return self.post.denoiser == "svgf" and self.outputs.has_color and self.surfaces.shading != "unlit"
-
-  def rtao_enabled(self) -> bool:
-    """Whether the 1-spp RTAO pass runs (`lighting.rtao` on lit color renders)."""
-    return (
-      self.lighting.rtao
-      and self.lighting.rtao_strength > 0.0
-      and self.outputs.has_color
-      and self.surfaces.shading != "unlit"
-    )
 
   def taa_enabled(self) -> bool:
     """Whether the 1-spp TAA pass runs (`aa.mode == 'taa'` on color renders)."""
@@ -373,7 +352,6 @@ class RenderSettings:
       sss=self.post.sss_strength,
       dof=post_dof,
       denoiser=self.svgf_enabled(),
-      rtao=self.rtao_enabled(),
       taa=self.taa_enabled(),
       soft_filter=self.soft_shadow_filter(),
     )
@@ -381,7 +359,7 @@ class RenderSettings:
   def deferred_display(self) -> bool:
     """Whether the display is written by the deferred display pass from the frame's HDR image
     (`core/post/display/deferred.py`): automatic exposure, chromatic aberration, grading, contact
-    AO, area shadows, bloom, screen-space SSS, post linear-HDR DoF, SVGF, RTAO or TAA with a
+    AO, area shadows, bloom, screen-space SSS, post linear-HDR DoF, SVGF or TAA with a
     color output."""
     return self.auto_exposure() or self.deferred_without_auto()
 
@@ -397,22 +375,20 @@ class RenderSettings:
 
   def depth_with_rgb(self) -> bool:
     """Whether every camera writing the color writes its depth too (`CameraSpec.outputs` leaving
-    it out): the input of contact AO, screen-space SSS, post DoF, FXAA, SVGF, RTAO and TAA."""
+    it out): the input of contact AO, screen-space SSS, post DoF, SVGF and TAA."""
     post_dof = self.post.dof_aperture > 0.0 and self.post.dof_mode == "post"
     return (
       self.contact_ao() > 0.0
-      or self.aa.fxaa_enabled()
       or self.post.sss_strength > 0.0
       or post_dof
       or self.svgf_enabled()
-      or self.rtao_enabled()
       or self.taa_enabled()
     )
 
   def seg_with_rgb(self) -> bool:
-    """Whether every camera writing the color writes its segmentation id too (Burley SSS, SVGF
-    and RTAO edge-stopping)."""
-    return self.post.sss_strength > 0.0 or self.svgf_enabled() or self.rtao_enabled()
+    """Whether every camera writing the color writes its segmentation id too (Burley SSS and SVGF
+    edge-stopping)."""
+    return self.post.sss_strength > 0.0 or self.svgf_enabled()
 
   def auto_exposure(self) -> bool:
     """Whether every camera image is metered (`exposure.mode` "auto"): a color output of lit

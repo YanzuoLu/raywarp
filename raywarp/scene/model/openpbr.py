@@ -138,9 +138,6 @@ COVERAGE: Final = {
   ),
   "geometry_tangent": Coverage(Status.MISSING, "the mesh's UV tangent (per vertex) or the primitive's"),
   "geometry_coat_tangent": Coverage(Status.MISSING, "isotropic coat: no tangent needed"),
-  "geometry_detail_normal": Coverage(
-    Status.SUPPORTED, "raywarp extension: a detail normal map combined with geometry_normal by RNM, own UV transform"
-  ),
 }
 
 
@@ -227,7 +224,6 @@ def clamp_material(mat: Material, *, report: LoadReport, where: object = None) -
       ext,
       alpha_cutoff=inp.finite_fraction("ext.alpha_cutoff", ext.alpha_cutoff, MIN_ALPHA_CUTOFF),
       occlusion_strength=inp.finite_fraction("ext.occlusion_strength", ext.occlusion_strength),
-      mirror=inp.finite_fraction("ext.mirror", ext.mirror),
       wrap=inp.finite_fraction("ext.wrap", ext.wrap),
     ),
   )

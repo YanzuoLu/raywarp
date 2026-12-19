@@ -2,7 +2,7 @@
 wavefront renderer (`WavefrontRenderer` + `OptixThinTracer`).
 
 A frame, enqueued on Warp's stream without host synchronisation: the structures' writes and
-refits (`accel.OptixScene`, once per frame: light-grid, GI, area-shadow, RTAO, and camera
+refits (`accel.OptixScene`, once per frame: light-grid, GI, area-shadow, and camera
 passes share them) followed by `WavefrontRenderer` executing primary/secondary/shadow traces
 through the single fixed thin-trace OptiX module (`thin_optix.py`).
 
@@ -35,7 +35,6 @@ from raywarp.core.trace.optix.wavefront import OptixThinTracer, WavefrontRendere
 
 if TYPE_CHECKING:
   from raywarp.core.pipeline.frame import Frame
-  from raywarp.core.shade.ao.rtao import RtaoLaunch
   from raywarp.core.shade.gi.volume import GiRays
   from raywarp.core.shade.shadows.area import AreaLaunch
   from raywarp.core.trace.backend import GridTracer
@@ -136,7 +135,6 @@ class OptixRenderer:
         or eff.gi
         or eff.culling
         or ctx.settings.area_rays()
-        or ctx.settings.rtao_enabled()
       )
       if need_wavefront_ptx:
         start_thin_ptx_compile(self.device)
@@ -301,24 +299,11 @@ class OptixRenderer:
     self.refresh(ctx, frame)
     self._open_wavefront().area_shadows(ctx, frame, launch)
 
-  def rtao(self, ctx: FrameContext, frame: Frame, launch: RtaoLaunch) -> None:
-    """Launches the 1-spp RTAO visibility pass through `WavefrontRenderer`."""
-    self.refresh(ctx, frame)
-    self._open_wavefront().rtao(ctx, frame, launch)
-
   def render(self, ctx: FrameContext, frame: Frame, seed: wp.array[wp.int32, [1]]) -> None:
     """Updates the acceleration structures and traces a frame."""
     self.refresh(ctx, frame)
     self.rendered = True
     self._open_wavefront().render(ctx, frame, seed)
-
-  def capture_local_probe(
-    self, ctx: FrameContext, frame: Frame, probe_pos: wp.vec3, world: int, image: wp.array[wp.vec4, [int, int]]
-  ) -> bool:
-    """Captures one equirectangular local probe via `WavefrontRenderer`."""
-    self.refresh(ctx, frame)
-    self._open_wavefront().capture_local_probe(ctx, frame, probe_pos, world, image)
-    return True
 
   def close(self) -> None:
     """Releases the OptiX acceleration structures and Wavefront renderer (waits for the device)."""

@@ -342,25 +342,9 @@ def test_resolve_avoids_redundant_host_copy(monkeypatch: pytest.MonkeyPatch) -> 
     r.close()
 
 
-def test_pipeline_warmup_includes_fxaa_tsr_decals_and_cli_warmup_uses_real_bounds() -> None:
+def test_pipeline_warmup_includes_tsr_decals_and_cli_warmup_uses_real_bounds() -> None:
   sc = _scene_with_lights(1)
   gpu = rw.upload(sc, device="cpu")
-  # FXAA
-  r_fxaa = rw.Renderer(
-    gpu,
-    nworld=1,
-    resolution=(16, 16),
-    settings=rw.RenderSettings.fast(
-      gi=rw.settings.GI(enabled=False),
-      aa=rw.settings.AntiAliasing(mode="fxaa"),
-      outputs=rw.Outputs.of("rgb", "depth"),
-    ),
-  )
-  try:
-    names = {k.key for k in pipeline_warmup._post_kernels(r_fxaa.context())}  # noqa: SLF001
-    assert any("aa" in n or "fxaa" in n for n in names)
-  finally:
-    r_fxaa.close()
 
   # TSR
   r_tsr = rw.Renderer(

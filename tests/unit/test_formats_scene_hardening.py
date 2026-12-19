@@ -207,47 +207,6 @@ def test_gltf_camera_zero_yfov_light_range_scale_and_nan_normals(tmp_path: Path)
 # ---------------------------------------------------------------------------
 
 
-def test_usd_materialx_detail_normal_uvoffset_sign(tmp_path: Path) -> None:
-  """MaterialX ND_tiledimage_vector3 uvoffset negates translation (-offset[0], -offset[1])."""
-  pytest.importorskip("pxr")
-  from pxr import Sdf, Usd, UsdGeom, UsdShade
-
-  _write_png(tmp_path / "n.png", np.full((4, 4, 3), [128, 128, 255], np.uint8))
-  stage = Usd.Stage.CreateNew(str(tmp_path / "mtlx.usda"))
-  UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-  mesh = UsdGeom.Mesh.Define(stage, "/World/M")
-  mesh.CreatePointsAttr([(0, 0, 0), (1, 0, 0), (0, 1, 0)])
-  mesh.CreateFaceVertexCountsAttr([3])
-  mesh.CreateFaceVertexIndicesAttr([0, 1, 2])
-  pv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
-  pv.Set([(0, 0), (1, 0), (0, 1)])
-
-  mat = UsdShade.Material.Define(stage, "/World/Mat")
-  surf = UsdShade.Shader.Define(stage, "/World/Mat/Surface")
-  surf.CreateIdAttr("ND_open_pbr_surface_surfaceshader")
-  mat.CreateSurfaceOutput("mtlx").ConnectToSource(surf.ConnectableAPI(), "out")
-  img = UsdShade.Shader.Define(stage, "/World/Mat/Img")
-  img.CreateIdAttr("ND_tiledimage_vector3")
-  img.CreateInput("file", Sdf.ValueTypeNames.Asset).Set("./n.png")
-  img.CreateInput("uvtiling", Sdf.ValueTypeNames.Float2).Set((2.0, 3.0))
-  img.CreateInput("uvoffset", Sdf.ValueTypeNames.Float2).Set((0.25, 0.5))
-  nm = UsdShade.Shader.Define(stage, "/World/Mat/NM")
-  nm.CreateIdAttr("ND_normalmap")
-  nm.CreateInput("in", Sdf.ValueTypeNames.Vector3f).ConnectToSource(img.ConnectableAPI(), "out")
-  surf.CreateInput("geometry_detail_normal", Sdf.ValueTypeNames.Vector3f).ConnectToSource(nm.ConnectableAPI(), "out")
-  UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(mat)
-  stage.Save()
-
-  builder = rw.formats.usd.read(tmp_path / "mtlx.usda")
-  scene = builder.build()
-  mid = int(scene.instances.material[0])
-  ex_idx = int(scene.materials.extras[mid])
-  assert ex_idx >= 0
-  # Check uv_xform on the detail normal extra texture.
-  uv_xform = scene.material_extras.uv_xform[0]
-  np.testing.assert_allclose(uv_xform, [[2.0, 0.0, -0.25], [0.0, 3.0, -0.5]], atol=1e-6)
-
-
 def test_usd_mirrored_light_and_dome_pole_axis_and_light_linking(tmp_path: Path) -> None:
   """Mirrored lights/domes stay right-handed, DomeLight honors inputs:poleAxis, and light linking
   uses longest-prefix specificity + safely ignores synthetic PointInstancer light paths."""

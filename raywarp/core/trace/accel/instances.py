@@ -35,7 +35,6 @@ import warp as wp
 
 from raywarp._base.types import TWO_SIDED, ShapeType, TexRole
 from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.counters import BLAS_NODES
 from raywarp.core.kernels.abi.rays import (
   FLEX_HIT,
   GeometryFields,
@@ -58,7 +57,7 @@ from raywarp.core.kernels.abi.tables import (
 )
 from raywarp.core.kernels.generic import compiled_out, device_generic, specialize
 from raywarp.core.trace.accel import cutout, meshes
-from raywarp.core.trace.accel.nodes import MeshWalk, counter_address, mesh_walk_next, mesh_walk_start
+from raywarp.core.trace.accel.nodes import MeshWalk, mesh_walk_next, mesh_walk_start
 from raywarp.core.trace.accel.primitives import (
   RAY_TOL_ABS,
   RAY_TOL_REL,
@@ -84,26 +83,6 @@ type BvhTrees = tuple[bool, bool, bool, bool]
 type TreeOn = Callable[[SoftwareFields, int], bool]
 # candidate(geo, worldid, tree, prim, ray, max_t) -> Hit.
 type Candidate = Callable[[SoftwareFields, int, int, int, Ray, float], Hit]
-
-
-@specialize
-def make_counts(*, counted: bool):
-  """counts(geo, worldid): the address the mesh queries add their traversal counts to
-  (`nodes.counter_address`), 0 when not `counted` (Features.counters)."""
-
-  @wp.func(inline=True)
-  @device_generic
-  def counts[G: SoftwareFields](
-    # In:
-    geo: G,
-    worldid: int,
-  ) -> wp.uint64:
-    """World `worldid`'s mesh-query counters, or 0."""
-    if wp.static(counted):
-      return counter_address(geo.counters, worldid, wp.static(BLAS_NODES))
-    return wp.uint64(0)
-
-  return counts
 
 
 @specialize
@@ -345,11 +324,10 @@ type CutMesh = Callable[
 
 
 @specialize
-def make_cut_mesh(*, first_hit: bool, cut_away: CutAway, counted: bool):
+def make_cut_mesh(*, first_hit: bool, cut_away: CutAway):
   """The `CutMesh` query: the mesh's BLAS walked once (`nodes.mesh_walk_next`), each candidate
   triangle alpha-tested where it is found and the discarded ones skipped (OptiX's any-hit rule):
   the closest kept hit, or with `first_hit` the first one (shadow rays). Distance -1: none."""
-  counts = make_counts(counted=counted)
 
   @wp.func
   @device_generic
@@ -380,7 +358,7 @@ def make_cut_mesh(*, first_hit: bool, cut_away: CutAway, counted: bool):
     bu = float(0.0)
     bv = float(0.0)
     face = int(-1)
-    while mesh_walk_next(walk, ids[mesh], halves[mesh], lpnt, lvec, cull, counts(geo, worldid)):
+    while mesh_walk_next(walk, ids[mesh], halves[mesh], lpnt, lvec, cull, wp.uint64(0)):
       candidate.dist = walk.t
       candidate.normal = wp.normalize(frame @ walk.normal)
       candidate.bary_u = walk.u
@@ -447,7 +425,7 @@ def make_cut_analytic(*, analytic: Callable[[int, wp.vec3, wp.mat33, wp.vec3, Ra
 
 
 @specialize
-def make_blas_hit(*, types: tuple[int, ...], first_hit: bool, counted: bool, cut_mesh: CutMesh | None):
+def make_blas_hit(*, types: tuple[int, ...], first_hit: bool, cut_mesh: CutMesh | None):
   """blas_hit(geo, worldid, instance, type, pos, rot, ray, max_t, cull) -> (distance, normal, u,
   v, face, mesh id) of a mesh or height-field instance (distance -1: none or another type), for
   the mesh and height-field types present: their BLAS queried in the instance
@@ -456,7 +434,6 @@ def make_blas_hit(*, types: tuple[int, ...], first_hit: bool, counted: bool, cut
   their material, and a missed one costs no more than without the test (the walk's candidates are
   the plain query's, so no plain hit means no kept hit)."""
   has_hfield = int(ShapeType.HFIELD) in types
-  counts = make_counts(counted=counted)
   alpha = cut_mesh is not None
   # Read only in `wp.static(alpha)` branches.
   cut_out = cutout.cut_out if alpha else compiled_out
@@ -502,12 +479,12 @@ def make_blas_hit(*, types: tuple[int, ...], first_hit: bool, counted: bool, cut
       any_query = not is_hfield
     if any_query:
       any_hit = meshes.ray_mesh_with_bvh_anyhit(
-        ids, halves, mesh, pos, rot, ray.origin, ray.direction, max_t, counts(geo, worldid)
+        ids, halves, mesh, pos, rot, ray.origin, ray.direction, max_t, wp.uint64(0)
       )
       d = wp.where(any_hit, 0.0, -1.0)
     else:
       d, n, bu, bv, face, mesh_id = meshes.ray_mesh_with_bvh(
-        ids, halves, mesh, pos, rot, ray.origin, ray.direction, max_t, cull, counts(geo, worldid)
+        ids, halves, mesh, pos, rot, ray.origin, ray.direction, max_t, cull, wp.uint64(0)
       )
     if wp.static(alpha):
       if d >= 0.0:
@@ -532,7 +509,6 @@ def make_intersect(
   types: tuple[int, ...],
   first_hit: bool,
   two_sided: bool,
-  counted: bool,
   cut_away: CutAway | None,
   world_optics: bool = False,
 ):
@@ -540,8 +516,7 @@ def make_intersect(
 
   `types`: the instance types present (others compile out); `first_hit`: meshes use the any-hit
   query (no surface data); `two_sided`: instances flagged in `instance_twosided` are never culled
-  (`world_optics`: the world's flags, Features.world_optics);
-  `counted`: the mesh queries count their nodes and triangles (Features.counters); `cut_away`: the
+  (`world_optics`: the world's flags, Features.world_optics); `cut_away`: the
   alpha test of cut-out instances (Features.alpha_cutout; None: none), applied to each candidate
   surface where the traversal finds it (`make_cut_mesh`, `make_cut_analytic`).
   """
@@ -551,9 +526,9 @@ def make_intersect(
   alpha = cut_away is not None
   # Read only in `wp.static(alpha)` branches (`compiled_out` without the alpha test).
   cut_out = cutout.cut_out if cut_away is not None else compiled_out
-  cut_mesh = make_cut_mesh(first_hit=first_hit, cut_away=cut_away, counted=counted) if cut_away is not None else None
+  cut_mesh = make_cut_mesh(first_hit=first_hit, cut_away=cut_away) if cut_away is not None else None
   cut_analytic = make_cut_analytic(analytic=analytic, cut_away=cut_away) if cut_away is not None else compiled_out
-  blas_hit = make_blas_hit(types=types, first_hit=first_hit, counted=counted, cut_mesh=cut_mesh)
+  blas_hit = make_blas_hit(types=types, first_hit=first_hit, cut_mesh=cut_mesh)
 
   @wp.func(inline=True)
   @device_generic
@@ -608,10 +583,9 @@ def make_intersect(
 
 
 @specialize
-def make_intersect_flex(*, first_hit: bool, counted: bool, alpha: bool = False):  # noqa: PLR0915  # flex traversal + cutout
+def make_intersect_flex(*, first_hit: bool, alpha: bool = False):  # noqa: PLR0915  # flex traversal + cutout
   """intersect_flex(geo, worldid, flex primitive, ray, max_t) -> Hit (instance FLEX_HIT, mesh = flex
-  id); `counted` as `make_intersect`, `alpha`: test material opacity cutout on flex surfaces."""
-  counts = make_counts(counted=counted)
+  id); `alpha`: test material opacity cutout on flex surfaces."""
 
   @wp.func(inline=True)
   @device_generic
@@ -676,7 +650,7 @@ def make_intersect_flex(*, first_hit: bool, counted: bool, alpha: bool = False):
           ray.origin,
           ray.direction,
           ray.cull and not wp.static(first_hit),
-          counts(geo, worldid),
+          wp.uint64(0),
         ):
           corner = part.uvadr + (walk.face % part.nface) * 3
           b0 = walk.u
@@ -699,12 +673,12 @@ def make_intersect_flex(*, first_hit: bool, counted: bool, alpha: bool = False):
             walk.limit = walk.t
       elif wp.static(first_hit):
         any_hit = meshes.ray_flex_with_bvh_anyhit(
-          geo.flex_bvh_id, geo.flex_nodes, flexid, root, ray.origin, ray.direction, max_t, counts(geo, worldid)
+          geo.flex_bvh_id, geo.flex_nodes, flexid, root, ray.origin, ray.direction, max_t, wp.uint64(0)
         )
         d = wp.where(any_hit, 0.0, -1.0)
       else:
         d, n, bu, bv, face = meshes.ray_flex_with_bvh(
-          geo.flex_bvh_id, geo.flex_nodes, flexid, root, ray.origin, ray.direction, max_t, ray.cull, counts(geo, worldid)
+          geo.flex_bvh_id, geo.flex_nodes, flexid, root, ray.origin, ray.direction, max_t, ray.cull, wp.uint64(0)
         )
         if d >= 0.0:
           hit.mesh_id = flexid
@@ -725,25 +699,23 @@ def make_candidate(
   first_hit: bool,
   trees: BvhTrees,
   two_sided: bool,
-  counted: bool,
   cut_away: CutAway | None,
   bound: int = 0,
   world_optics: bool = False,
 ):
   """candidate(geo, worldid, tree, prim, ray, max_t) -> Hit of BVH primitive `prim` (distance -1:
-  none or skipped); `counted`: the mesh queries count their work (Features.counters); `cut_away`,
-  `world_optics`: the alpha test, the world's two-sided flags (`make_intersect`); `bound`
-  (Features.bound): the visibility table and compact poses compiled in, read where the build word
-  says so (`make_resolve`, `make_tree_pose`)."""
+  none or skipped); `cut_away`, `world_optics`: the alpha test, the world's two-sided flags
+  (`make_intersect`); `bound` (Features.bound): the visibility table and compact poses compiled in,
+  read where the build word says so (`make_resolve`, `make_tree_pose`)."""
   _world_tree, shared_tree, compact, visibility = trees
   has_flex = int(ShapeType.FLEX) in types
   resolve = make_resolve(visibility=visibility, bound=bound)
   meshes = int(ShapeType.MESH) in types or int(ShapeType.SDF) in types
   tree_pose = make_tree_pose(shared_tree=shared_tree, compact=compact, meshes=meshes, bound=bound)
   intersect = make_intersect(
-    types=types, first_hit=first_hit, two_sided=two_sided, counted=counted, cut_away=cut_away, world_optics=world_optics
+    types=types, first_hit=first_hit, two_sided=two_sided, cut_away=cut_away, world_optics=world_optics
   )
-  intersect_flex = make_intersect_flex(first_hit=first_hit, counted=counted, alpha=cut_away is not None)
+  intersect_flex = make_intersect_flex(first_hit=first_hit, alpha=cut_away is not None)
 
   @wp.func(inline=True)
   @device_generic

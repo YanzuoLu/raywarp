@@ -219,27 +219,6 @@ def test_displacement_all_degenerate_mesh_keeps_valid_mesh_id() -> None:
   assert len(out_pts) == 0 and len(out_tris) == 0
 
 
-def test_materialx_extensions_sorts_detail_normal_texture_key(monkeypatch: pytest.MonkeyPatch) -> None:
-  """materialx.extensions keeps OpenPbrExtras.textures sorted with geometry_detail_normal."""
-  pxr = pytest.importorskip("pxr")
-  from raywarp.formats.usd.materials import materialx
-  from raywarp.scene.model.material import OpenPbrExtras
-  from raywarp.scene.model.types import TextureId, TextureRef
-
-  stage = pxr.Usd.Stage.CreateInMemory()
-  shader = pxr.UsdShade.Shader.Define(stage, "/Mat/Surf")
-  shader.CreateInput("geometry_detail_normal", pxr.Sdf.ValueTypeNames.Float3)
-
-  detail_ref = TextureRef(TextureId(1))
-  monkeypatch.setattr(materialx, "_detail_normal", lambda _ctx, _inp: detail_ref)
-
-  # Existing texture key "subsurface_color" > "geometry_detail_normal".
-  mat = rw.Material(extras=OpenPbrExtras(textures=(("subsurface_color", TextureRef(TextureId(0))),)))
-  out = materialx.extensions(cast(object, SimpleNamespace(report=rw.scene.LoadReport())), shader, mat)  # pyrefly: ignore[bad-argument-type]
-  assert out.extras is not None
-  assert [k for k, _ in out.extras.textures] == ["geometry_detail_normal", "subsurface_color"]
-
-
 def test_usd_point_instancer_singular_prototype_world_transform() -> None:
   """PointInstancer prototype under a zero-scaled parent loads without LinAlgError."""
   pxr = pytest.importorskip("pxr")

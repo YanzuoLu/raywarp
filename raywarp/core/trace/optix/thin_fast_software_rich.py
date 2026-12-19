@@ -117,8 +117,7 @@ _SW_FAST_REFL_BOUND: Final = (
   | toggles.CLASS_AREA
   | toggles.CLASS_MATERIALS
   | toggles.high(
-    toggles.MAT_REFLECTION
-    | toggles.REFLECTION_SHADOWS
+    toggles.REFLECTION_SHADOWS
     | toggles.MAT_DIFFUSE_ROUGHNESS
     | toggles.MAT_SPECULAR_WEIGHT
   )
@@ -136,7 +135,6 @@ _SW_FAST_REFL_FEATURES: Final = dataclasses.replace(
   light_panels=True,
   specular_weight=True,
   diffuse_roughness=True,
-  reflection=True,
   glossy=1,
   reflection_shadows=1,
   switches=_SW_FAST_REFL_SWITCHES,
@@ -150,8 +148,7 @@ _SW_FAST_GLASS_BOUND: Final = (
   | toggles.CLASS_MATERIALS
   | toggles.CLASS_GLASS
   | toggles.high(
-    toggles.MAT_REFLECTION
-    | toggles.REFLECTION_SHADOWS
+    toggles.REFLECTION_SHADOWS
     | toggles.MAT_DIFFUSE_ROUGHNESS
     | toggles.MAT_SPECULAR_WEIGHT
     | toggles.TRANSPARENCY
@@ -173,7 +170,6 @@ _SW_FAST_GLASS_FEATURES: Final = dataclasses.replace(
   light_panels=True,
   specular_weight=True,
   diffuse_roughness=True,
-  reflection=True,
   glossy=1,
   reflection_shadows=1,
   transparency=True,
@@ -495,7 +491,6 @@ def _make_sw_fast_pbr_spp_cached(  # noqa: C901, PLR0915 (1-thread-per-sample SP
       ordered=use_ordered,
       trees=_SW_FAST_SHARED_TREES,
       two_sided=False,
-      counted=False,
       alpha=None,
       switches=0,
       bound=0,
@@ -508,7 +503,6 @@ def _make_sw_fast_pbr_spp_cached(  # noqa: C901, PLR0915 (1-thread-per-sample SP
       ordered=use_ordered,
       trees=_SW_FAST_TREES,
       two_sided=True,
-      counted=False,
       alpha=None,
       switches=toggles.BACKFACE_CULLING,
       bound=toggles.GEO_ALL | toggles.SCENE_TWO_SIDED,
@@ -929,7 +923,6 @@ def _make_sw_eval_area_with_base(  # noqa: C901, PLR0915 (compact 1-site LTC eva
   )
   ltc_frame_full = (
     ltc.make_frame_func(
-      specular_curve=False,
       clearcoat=has_coat,
       specular_weight=True,
       anisotropy=False,
@@ -1101,8 +1094,7 @@ def _sw_rich_features(*, textures: bool, glass: bool = False, aniso: bool = Fals
     | toggles.CLASS_AREA
     | toggles.CLASS_MATERIALS
     | toggles.high(
-      toggles.MAT_REFLECTION
-      | toggles.REFLECTION_SHADOWS
+      toggles.REFLECTION_SHADOWS
       | toggles.MAT_DIFFUSE_ROUGHNESS
       | toggles.MAT_SPECULAR_WEIGHT
     )
@@ -1133,7 +1125,6 @@ def _sw_rich_features(*, textures: bool, glass: bool = False, aniso: bool = Fals
     coat_normal=textures,
     specular_weight=True,
     diffuse_roughness=True,
-    reflection=True,
     glossy=1,
     reflection_shadows=1,
     transparency=glass,
@@ -1157,7 +1148,6 @@ def _sw_make_trace_pair(*, shapes: tuple[int, ...], use_ordered: bool, lean_shar
       ordered=use_ordered,
       trees=_SW_FAST_SHARED_TREES,
       two_sided=False,
-      counted=False,
       alpha=None,
       switches=0,
       bound=0,
@@ -1170,7 +1160,6 @@ def _sw_make_trace_pair(*, shapes: tuple[int, ...], use_ordered: bool, lean_shar
       ordered=use_ordered,
       trees=_SW_FAST_TREES,
       two_sided=True,
-      counted=False,
       alpha=None,
       switches=toggles.BACKFACE_CULLING,
       bound=toggles.GEO_ALL | toggles.SCENE_TWO_SIDED,
@@ -2199,7 +2188,6 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
         trees=_SW_FAST_TREES,
         cull_backfaces=True,
         two_sided=True,
-        counted=False,
         alpha=None,
         switches=toggles.BACKFACE_CULLING,
         bound=toggles.GEO_ALL | toggles.SCENE_TWO_SIDED,
@@ -2520,7 +2508,6 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     ordered=use_ordered,
     trees=_SW_FAST_TREES,
     two_sided=True,
-    counted=False,
     alpha=None,
     switches=toggles.BACKFACE_CULLING,
     bound=toggles.GEO_ALL | toggles.SCENE_TWO_SIDED,
@@ -2532,7 +2519,6 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       trees=_SW_FAST_TREES,
       cull_backfaces=True,
       two_sided=True,
-      counted=False,
       alpha=None,
       switches=toggles.BACKFACE_CULLING,
       bound=toggles.GEO_ALL | toggles.SCENE_TWO_SIDED,

@@ -17,19 +17,9 @@ from raywarp._base.records import record_field
 from raywarp._base.types import ROW_MEDIUM, LayerFlag, LightShape, LightType
 from raywarp._base.warp_structs import warp_struct
 from raywarp.core.kernels import layer, lighting, probe, reflections, wf_common, wf_gi, wf_primary, wf_secondary
-from raywarp.core.kernels.abi import structs as kernel_structs
-from raywarp.core.kernels.abi.output_layout import (
-  OUT_HDR,
-  OUT_INDIRECT,
-  OUT_METALLIC,
-  OUT_NORMAL,
-  OUT_POSITION,
-  OUT_ROUGHNESS,
-)
 from raywarp.core.kernels.abi.rays import Hit
 from raywarp.core.pipeline import bake_keys
 from raywarp.core.pipeline.worlds import tables as world_tables
-from raywarp.core.shade.ao import rtao as rtao_lib
 from raywarp.core.shade.gi import atlas as gi_atlas
 from raywarp.core.shade.gi import basis as gi_basis
 from raywarp.core.shade.gi import cube as gi_cube
@@ -314,7 +304,6 @@ def test_p0_l3_and_p0_4_tube_fallback_split_prepared_and_thin_shadows() -> None:
     ies=False,
     shadow_samples=1,
     shadow_pass=wf_common._noop_shadow_pass,
-    specular_curve=False,
     tinted=False,
     clearcoat=False,
     split=True,
@@ -452,33 +441,6 @@ def test_p1_4_compaction_light_fields_caster_changes_and_per_world_spheres() -> 
   assert float(lr[0]) >= 1.49, f"Expected max world radius >= 1.5, got {lr}"
 
 
-@pytest.mark.slow
-def test_p1_5_local_probes_invalidate_on_lighting_change() -> None:
-  """P1-5: local reflection probes reuse cache when unchanged and recapture on light changes."""
-  with wp.ScopedDevice("cpu"):
-    b = _box_room_builder(nlight=1)
-    scene = rw.upload(b.build())
-    settings = rw.RenderSettings(
-      outputs=rw.Outputs.of("hdr"),
-      performance=rw.settings.Performance(traversal="software"),
-      environment=rw.settings.Environment(enabled=False),
-      reflections=rw.settings.Reflections(enabled=True, local_probes=True),
-    )
-    pw = rw.PerWorld(light=["strength"])
-    with rw.Renderer(
-      scene, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(8, 8), settings=settings, per_world=pw
-    ) as r:
-      r.camera_pose.assign(np.array([[[0.0, -1.2, 1.0, 0.70710677, 0.0, 0.0, 0.70710677]]], np.float32))
-      r.render()
-      p0 = r._local_probes
-      assert p0 is not None
-      r.render()
-      assert r._local_probes is p0
-      r.per_world["light.strength"].assign(np.array([[1000.0]], np.float32))
-      r.render()
-      assert r._local_probes is not None and r._local_probes is not p0
-
-
 def test_p1_6_and_p1_7_dynamic_shared_gi_and_relight_fixes() -> None:
   """P1-6 & P1-7: `SHARED_SETTLE_FRAMES` achieves >=98% convergence at h=0.93, pointer replace
   has 0-frame lag, `sync_shared_baked` closes settle, colored lights keep `_all_linear_slots_lit`,
@@ -512,9 +474,9 @@ def test_p1_6_and_p1_7_dynamic_shared_gi_and_relight_fixes() -> None:
   assert "np.any(ap[:n_light_slots] > 0.0, axis=1)" in inspect.getsource(gi_relight.Relight._bake_slots)
 
 
-def test_p1_8_and_p2_reflections_rtao_sss_exit_cascade_probe_tables() -> None:
-  """P1-8 & P2: `visible.closest` inline, curved panels no 2x reflection, RTAO preserves sharp
-  mirrors, `THIN_WALLED` SSS mask=0, smooth exit normal + solid exit opacity, cascade `beta0`,
+def test_p1_8_and_p2_reflections_sss_exit_cascade_probe_tables() -> None:
+  """P1-8 & P2: `visible.closest` inline, curved panels no 2x reflection,
+  `THIN_WALLED` SSS mask=0, smooth exit normal + solid exit opacity, cascade `beta0`,
   `probe.relight_features` preserves traversal, and `TABLE_RANGES` includes axis/attenuation."""
   assert "@wp.func(inline=True)" in inspect.getsource(visible_lights.closest)
 
@@ -528,35 +490,7 @@ def test_p1_8_and_p2_reflections_rtao_sss_exit_cascade_probe_tables() -> None:
 
   dev = wp.get_device("cpu")
 
-  # 4. RTAO preserves sharp mirrors (roughness=0, metallic=0) while darkening rough diffuse.
-  hdr_arr = wp.array([[[2.0, 2.0, 2.0], [2.0, 2.0, 2.0]]], dtype=wp.vec3, device=dev)
-  ind_arr = wp.array([[[2.0, 2.0, 2.0], [2.0, 2.0, 2.0]]], dtype=wp.vec3, device=dev)
-  pos_arr = wp.zeros((1, 2), dtype=wp.vec3, device=dev)
-  rgh_arr = wp.array([[0.0, 0.8]], dtype=float, device=dev)
-  met_arr = wp.array([[0.0, 0.0]], dtype=float, device=dev)
-  out = kernel_structs.OutputArrays()
-  out.bits = OUT_HDR | OUT_INDIRECT | OUT_POSITION | OUT_ROUGHNESS | OUT_METALLIC | OUT_NORMAL
-  out.half = 0
-  out.rows = 1
-  out.row = 2
-  out.table.hdr = wp.uint64(int(hdr_arr.ptr or 0))
-  out.table.indirect = wp.uint64(int(ind_arr.ptr or 0))
-  out.table.position = wp.uint64(int(pos_arr.ptr or 0))
-  out.table.roughness = wp.uint64(int(rgh_arr.ptr or 0))
-  out.table.metallic = wp.uint64(int(met_arr.ptr or 0))
-  cam_pos = wp.array([[[0.0, 0.0, 2.0]]], dtype=wp.vec3, device=dev)
-
-  @wp.kernel
-  def _run_rtao_hdr(o: kernel_structs.OutputArrays, cp: wp.array2d[wp.vec3]):
-    i = wp.tid()
-    rtao_lib._apply_rtao_hdr(o, cp, 0, 0, i, wp.vec3(0.0, 0.0, 1.0), 0.1, 1.0)
-
-  wp.launch(_run_rtao_hdr, dim=2, inputs=[out, cam_pos], device=dev)
-  hdr_after = hdr_arr.numpy()[0]
-  np.testing.assert_allclose(hdr_after[0], [2.0, 2.0, 2.0], atol=1e-5)
-  assert hdr_after[1, 0] < 0.5, f"Rough diffuse should be darkened by RTAO, got {hdr_after[1]}"
-
-  # 5. `_hit_sss_mask` returns 0 when `LayerFlag.THIN_WALLED` is set.
+  # 4. `_hit_sss_mask` returns 0 when `LayerFlag.THIN_WALLED` is set.
   geo = wf_common.WavefrontGeo()
   geo.instance_material = wp.zeros((1, 1), dtype=int, device=dev)
   geo.material_base_color = wp.ones((1, 1), dtype=wp.vec4, device=dev)

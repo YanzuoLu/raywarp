@@ -142,8 +142,8 @@ def test_with_outputs_auto_includes_depth_and_motion_and_clears_old_views() -> N
   assert cleared.outputs.rgb == rw.settings.ColorOutput(channels=3)
   assert dsp.written(cleared) == ["rgb"]
 
-  # FXAA (mode="fxaa") and sensor.depth != "off" auto-include depth.
-  for patch in ({"aa.mode": "fxaa"}, {"sensor.depth": "stereo"}, {"sensor.depth": "range"}):
+  # sensor.depth != "off" auto-include depth.
+  for patch in ({"sensor.depth": "stereo"}, {"sensor.depth": "range"}):
     out = dsp.with_outputs(base.replace(patch), ["rgb"])
     assert "depth" in dsp.written(out), patch
     out.check()

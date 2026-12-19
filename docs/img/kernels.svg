@@ -109,7 +109,7 @@
   <rect class="box mod" x="752" y="220" width="216" height="82" rx="8"/>
   <text class="t" x="860" y="244">wavefront (Thin-Trace)</text>
   <text class="s" x="860" y="262">Unified shade_* (-46.5% compile)</text>
-  <text class="s" x="860" y="278">SVGF, RTAO, max_casters, flex</text>
+  <text class="s" x="860" y="278">SVGF, max_casters, flex</text>
   <text class="s" x="860" y="293">0 B .local · ~256 MiB scratch</text>
 
   <!-- Clean bus fan-in to Warm Start box (no colliding side arrowheads!) -->

@@ -89,7 +89,6 @@ def _outputs() -> tuple[SoftwareGeometry, wp.array[wp.vec3, [int]]]:
   geo.instance_size = wp.zeros((2, 8), dtype=wp.vec3, device="cpu")
   geo.instance_color = wp.zeros((2, 8), dtype=wp.vec4, device="cpu")
   geo.material_base_color = wp.zeros((2, 8), dtype=wp.vec4, device="cpu")
-  geo.counters = wp.zeros((2, 8), dtype=wp.int64, device="cpu")
   return geo, wp.zeros(2, dtype=wp.vec3, device="cpu")
 
 
@@ -128,7 +127,7 @@ def test_capped_source_within_its_cap_takes_every_light(cap: int) -> None:
   build without one."""
   source = cast(  # cap 2-3 > 0: a slotted source
     "sources.Source[wp.Vector[int, int]]",
-    sources.make_source(nlight=-1, culling=False, cap=cap, has_spot=True, columns=(-1, -1)),
+    sources.make_source(nlight=-1, culling=False, cap=cap, has_spot=True),
   )
   exact = sources.make_exact_test(nlight=-1, culling=False, cap=cap, has_spot=True)
   lit = _inputs(2)

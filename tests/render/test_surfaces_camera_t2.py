@@ -43,7 +43,7 @@ from raywarp.core.post.sensor.isp import (
   jpeg_8x8_flat,
   jpeg_quant_tables,
 )
-from raywarp.core.shade.materials import brdf, evaluate, maps, material, texture, uv_frame
+from raywarp.core.shade.materials import brdf, maps, texture, uv_frame
 from raywarp.core.trace.optix.device.params import PARAMS_LIMIT
 from raywarp.core.trace.optix.device.thin_programs import THIN_PARAMS_LIMIT, ThinLaunchParams
 from raywarp.core.trace.rays import camera
@@ -460,7 +460,7 @@ def test_separable_burley_sss_blur_and_bilateral_stops() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. Procedural DR surfaces: triplanar, Hex-Tiling, dirt/edge-wear/wetness
+# 7. Triplanar & Hex-Tiling UV helpers
 # ---------------------------------------------------------------------------
 
 
@@ -488,33 +488,8 @@ def _eval_triplanar_and_hex(
   out_hex[tid] = maps.hex_tile_sample(tex, 0, wp.vec2(0.25 + float(tid), 0.35), 0.0, 2.0)
 
 
-@wp.kernel
-def _eval_procedural_dr(
-  exts: wp.array1d[material.SurfaceExt],
-  curvatures: wp.array1d[float],
-  world_pos: wp.vec3,
-  world_n: wp.vec3,
-  ao: float,
-  out_color: wp.array1d[wp.vec3],
-  out_rough: wp.array1d[float],
-  out_metal: wp.array1d[float],
-  out_normal: wp.array1d[wp.vec3],
-):
-  i = wp.tid()
-  surf = material.Surface()
-  surf.base_color = wp.vec3(0.6, 0.5, 0.4)
-  surf.perceptual_roughness = 0.5
-  surf.metallic = 0.1
-  surf.occlusion = ao
-  surf2, n2 = evaluate.apply_procedural_dr(surf, world_pos, world_n, curvatures[i], exts[i])
-  out_color[i] = surf2.base_color
-  out_rough[i] = surf2.perceptual_roughness
-  out_metal[i] = surf2.metallic
-  out_normal[i] = n2
-
-
-def test_procedural_dr_triplanar_hex_and_weathering() -> None:
-  """Tests 3-tap Whiteout & unbiased 1-tap triplanar, Hex-Tiling, and dirt/wear/wetness DR."""
+def test_triplanar_and_hex_sampling() -> None:
+  """Tests 3-tap Whiteout & unbiased 1-tap triplanar and Hex-Tiling helpers."""
   dev = wp.get_device("cpu")
   # High-contrast 16x16 gradient/checker texture & tilted normal map.
   ys, xs = np.mgrid[0:16, 0:16]
@@ -555,48 +530,6 @@ def test_procedural_dr_triplanar_hex_and_weathering() -> None:
   hex_rgb = out_hex.numpy()[:16, :3]
   hex_std = float(hex_rgb.std())
   assert hex_std > 0.03, f"Hex-Tiling stayed periodic: std={hex_std}"
-
-  # Procedural DR weathering across 4 per-world SurfaceExt presets:
-  # 0: clean, 1: heavy dirt, 2: heavy edge wear, 3: heavy wetness/puddle on upward face.
-  clean = material.default_surface_ext()
-  dirt = material.default_surface_ext()
-  dirt.dirt_amount = 1.0
-  dirt.dirt_color = wp.vec3(0.05, 0.04, 0.03)
-  wear = material.default_surface_ext()
-  wear.edge_wear = 1.0
-  wear.edge_wear_color = wp.vec3(0.95, 0.95, 0.95)
-  wet = material.default_surface_ext()
-  wet.wetness = 1.0
-
-  exts_wp = wp.array([clean, dirt, wear, wet], dtype=material.SurfaceExt, device=dev)
-  curvs_wp = wp.array([0.0, 0.0, 0.9, 0.0], dtype=float, device=dev)
-  col_wp = wp.zeros(4, dtype=wp.vec3, device=dev)
-  rgh_wp = wp.zeros(4, dtype=float, device=dev)
-  met_wp = wp.zeros(4, dtype=float, device=dev)
-  nrm_wp = wp.zeros(4, dtype=wp.vec3, device=dev)
-  tilted_up = wp.normalize(wp.vec3(0.25, 0.0, 0.97))
-  wp.launch(
-    _eval_procedural_dr,
-    dim=4,
-    inputs=[exts_wp, curvs_wp, wp.vec3(0.3, 0.7, 0.1), tilted_up, 0.15],
-    outputs=[col_wp, rgh_wp, met_wp, nrm_wp],
-    device=dev,
-  )
-  cols = col_wp.numpy()
-  rghs = rgh_wp.numpy()
-  mets = met_wp.numpy()
-  nrms = nrm_wp.numpy()
-  # Dirt darkens base_color and raises roughness.
-  assert cols[1].mean() < cols[0].mean() - 0.15
-  assert rghs[1] > rghs[0] + 0.1
-  # Edge wear brightens toward metal color, lowers roughness, increases metallic.
-  assert cols[2].mean() > cols[0].mean() + 0.1
-  assert rghs[2] < rghs[0] - 0.1
-  assert mets[2] > mets[0] + 0.3
-  # Wetness darkens porous albedo, sharply lowers roughness, flattens upward normal toward +Z.
-  assert cols[3].mean() < cols[0].mean() - 0.05
-  assert rghs[3] < rghs[0] - 0.25
-  assert nrms[3, 2] > nrms[0, 2]
 
 
 # ---------------------------------------------------------------------------

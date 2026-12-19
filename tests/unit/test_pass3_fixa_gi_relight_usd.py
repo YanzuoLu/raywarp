@@ -597,7 +597,7 @@ def test_partial_metal_preserves_f82_edge_tint_dip_in_ibl() -> None:
 
   dev = wp.get_device("cpu")
   dfg_lut = ibl_lib.dfg_texture(dev)
-  shading_lobes = mat_lib.make_shading_lobes(specular_curve=False, clearcoat=False, specular_layers=False)
+  shading_lobes = mat_lib.make_shading_lobes(clearcoat=False, specular_layers=False)
 
   @wp.kernel
   def _eval_partial_metal_ibl(

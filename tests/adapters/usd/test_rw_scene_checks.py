@@ -278,11 +278,9 @@ def test_bad_materials_fail_at_add_material():
     (Material(coat_ior=-1.0), "coat_ior"),
     (Material(ext=RaywarpExt(alpha_mode=7)), "alpha_mode"),  # pyrefly: ignore[bad-argument-type]  # deliberately invalid
     (Material(ext=RaywarpExt(alpha_cutoff=0.0)), "alpha_cutoff"),
-    (Material(ext=RaywarpExt(mirror=2.0)), "mirror"),
     (Material(ext=RaywarpExt(occlusion_strength=-0.5)), "occlusion_strength"),
     (Material(ext=RaywarpExt(flags=1 << 20)), "flags"),
     (Material(geometry_opacity=0.5), "BLEND or MASK"),
-    (Material(ext=RaywarpExt(flags=MaterialFlags.SPECULAR_CURVE), specular_ior=1.4), "specular_ior 1.5"),
     (Material(coat_weight=0.5, ext=RaywarpExt(flags=MaterialFlags.COAT_GLTF)), "coat_ior 1.5"),
     (Material(extras=OpenPbrExtras(fuzz_weight=2.0)), "fuzz_weight"),
     (Material(extras=OpenPbrExtras(subsurface_scatter_anisotropy=-1.5)), "subsurface_scatter_anisotropy"),

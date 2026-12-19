@@ -220,7 +220,7 @@ def test_mtlx_direct_can_convert_is_sound_for_uv_nodes_address_modes_and_unhandl
     sh.CreateInput(inp_name, vt).Set(val)
     assert not mtlx_direct.can_convert(sh), f"{shader_id}.{inp_name} must not be silently ignored"
 
-  # 8. Unauthored (declared-only) inputs and `ext:` / `geometry_detail_normal` still convert.
+  # 8. Unauthored (declared-only) inputs and `ext:` still convert.
   st_ok = pxr.Usd.Stage.CreateInMemory()
   sh_ok = pxr.UsdShade.Shader.Define(st_ok, "/S")
   sh_ok.CreateIdAttr("ND_open_pbr_surface_surfaceshader")

@@ -1,4 +1,4 @@
-"""Targeted regression tests for post-processing hardening (SVGF, TAA, FXAA, AutoExposure,
+"""Targeted regression tests for post-processing hardening (SVGF, TAA, AutoExposure,
 SSS, Post-DoF, Bloom, Lens, Sensor, ISP, Temporal)."""
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ from raywarp.core.kernels.abi.output_layout import (
   OUT_MISS_FAR,
   OUT_NORMAL,
   OUT_POSITION,
-  OUT_RGBA,
   OUT_ROUGHNESS,
   OUT_SEG,
   FlowStatus,
@@ -66,7 +65,7 @@ def _make_lens(adr: int = 0, wants: int = WANT_RGB | WANT_DEPTH, zfar: float = 1
 
 
 # ---------------------------------------------------------------------------
-# 1. SVGF: no-RTAO OOB guard, NaN/Inf sanitization, passes validation
+# 1. SVGF: NaN/Inf sanitization, passes validation
 # ---------------------------------------------------------------------------
 
 
@@ -113,7 +112,6 @@ def _make_svgf_fixtures(nworld: int, w: int, h: int, device: str = "cpu"):
   tmp.specular_rad = wp.full((nworld, npix), wp.vec3(0.2, 0.2, 0.2), dtype=wp.vec3, device=device)
   tmp.diffuse_albedo = wp.full((nworld, npix), wp.vec3h(0.5, 0.5, 0.5), dtype=wp.vec3h, device=device)
   tmp.refl_dist = wp.zeros((nworld, npix), dtype=wp.float16, device=device)
-  tmp.geo_normal_oct = wp.zeros((nworld, npix), dtype=wp.uint32, device=device)
   tmp.flags = temporal_state.TEMPORAL_SVGF
 
   cams = Cameras()
@@ -138,18 +136,13 @@ def test_svgf_passes_validation() -> None:
     den.run(out, tmp, cams, passes=0, alpha=0.1)
 
 
-def test_svgf_without_rtao_no_oob_and_nan_inf_sanitized() -> None:
-  """SVGF with `rtao_raw=None` never reads OOB on `(1, 1)` dummy, skips AO filter writes, and
-  sanitizes NaN/+Inf HDR, diffuse, specular, and `refl_dist` without poisoning output/moments."""
+def test_svgf_nan_inf_sanitized() -> None:
+  """SVGF sanitizes NaN/+Inf HDR, diffuse, specular, and `refl_dist` without poisoning output or
+  moments."""
   dev = wp.get_device("cpu")
   nworld, w, h = 2, 8, 8
   den = svgf_lib.SvgfDenoiser(dev, nworld, [(w, h)], [0])
   out, tmp, cams, (hdr, *_rest) = _make_svgf_fixtures(nworld, w, h, "cpu")
-
-  # Seed sentinel in ao_a/ao_b/prev_ao to prove rtao_on==0 skips writing AO buffers.
-  den.ao_a.fill_(0.42)
-  den.ao_b.fill_(0.42)
-  den.prev_ao.fill_(wp.float16(0.42))
 
   # Inject +Inf, -Inf, and NaN in hdr, diffuse_irrad, specular_rad, and refl_dist.
   hdr_np = np.full((nworld, w * h, 3), 0.7, dtype=np.float32)
@@ -172,9 +165,9 @@ def test_svgf_without_rtao_no_oob_and_nan_inf_sanitized() -> None:
   tmp.refl_dist.assign(refl_np.astype(np.float16))
 
   # Run 2 frames (frame 0 cold, frame 1 temporal reprojection with virtual spec path active).
-  den.run(out, tmp, cams, passes=3, alpha=0.1, rtao_raw=None, rtao_strength=0.0)
+  den.run(out, tmp, cams, passes=3, alpha=0.1)
   tmp.count.fill_(1)
-  den.run(out, tmp, cams, passes=3, alpha=0.1, rtao_raw=None, rtao_strength=0.0)
+  den.run(out, tmp, cams, passes=3, alpha=0.1)
 
   out_hdr = hdr.numpy()
   assert np.isfinite(out_hdr).all(), "SVGF output contains NaN/Inf"
@@ -182,10 +175,6 @@ def test_svgf_without_rtao_no_oob_and_nan_inf_sanitized() -> None:
   assert np.isfinite(den.prev_spec.numpy()).all()
   assert np.isfinite(den.prev_m_diff.numpy()).all()
   assert np.isfinite(den.prev_m_spec.numpy()).all()
-  # AO buffers were completely untouched when rtao_raw is None.
-  np.testing.assert_allclose(den.ao_a.numpy(), 0.42, rtol=1e-5)
-  np.testing.assert_allclose(den.ao_b.numpy(), 0.42, rtol=1e-5)
-  np.testing.assert_allclose(den.prev_ao.numpy().astype(np.float32), 0.42, atol=1e-3)
 
 
 # ---------------------------------------------------------------------------
@@ -609,7 +598,7 @@ def test_sensor_configure_allocates_clean_for_motion_and_releases_when_off() -> 
   dev = wp.get_device("cpu")
   sn = sensor_effects.Sensor(dev, 2, [(16, 16)])
 
-  # Enable motion blur + depth + bayer + jpeg with auto-exposure (HDR path, no FXAA):
+  # Enable motion blur + depth + bayer + jpeg with auto-exposure (HDR path):
   # clean_hdr is allocated, while display-space `clean` is skipped to save 8 B/px.
   s_on = rw.RenderSettings(
     outputs=rw.Outputs.of("rgb", "depth", "motion"),
@@ -621,7 +610,6 @@ def test_sensor_configure_allocates_clean_for_motion_and_releases_when_off() -> 
   assert sn.clean_depth.shape == (2, 256)
   assert sn._cfa.shape == (2, 256)
   assert sn._jpeg_buf.shape == (2, 256)
-  assert sn.marked.shape == (1, 1)
 
   # Manual exposure without HDR output (display path): `clean` allocated instead of `clean_hdr`.
   s_disp = s_on.replace(exposure={"mode": "manual"})
@@ -629,25 +617,11 @@ def test_sensor_configure_allocates_clean_for_motion_and_releases_when_off() -> 
   assert sn.clean.shape == (2, 256)
   assert sn.clean_hdr.shape == (1, 1)
 
-  # Enable FXAA: marked allocated.
-  s_fxaa = rw.RenderSettings(
-    outputs=rw.Outputs.of("rgb", "depth"),
-    aa=rw.settings.AntiAliasing(mode="fxaa"),
-  )
-  sn.configure(s_fxaa, per_world=False)
-  assert sn.marked.shape == (2, 256)
-  assert sn.clean.shape == (2, 256)
-  assert sn.clean_depth.shape == (1, 1)
-  assert sn.clean_hdr.shape == (1, 1)
-  assert sn._cfa.shape == (1, 1)
-  assert sn._jpeg_buf.shape == (1, 1)
-
   # Turn everything off: all scratch buffers released back to (1, 1).
   sn.configure(rw.RenderSettings(), per_world=False)
   assert sn.clean.shape == (1, 1)
   assert sn.clean_hdr.shape == (1, 1)
   assert sn.clean_depth.shape == (1, 1)
-  assert sn.marked.shape == (1, 1)
   assert sn._cfa.shape == (1, 1)
   assert sn._jpeg_buf.shape == (1, 1)
 
@@ -775,166 +749,11 @@ def test_temporal_occluded_uses_lens_adr_for_heterogeneous_cameras() -> None:
   assert int(out.numpy()[0]) == 1
 
 
-@pytest.mark.parametrize("ncam", [4, 16])
-def test_multicam_fxaa_uniform_batching_parity_and_launch_count(
-  ncam: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
-  """Uniform-resolution multi-cam FXAA batches all `ncam` cameras into 1 `aa_filter` + 1
-  `aa_write` launch and matches per-camera sequential FXAA bit-exactly."""
+def test_multicam_taa_uniform_batching(monkeypatch: pytest.MonkeyPatch) -> None:
+  """Uniform multi-cam TAA batches `taa_resolve` + `taa_write_back` into 1 launch each with
+  bit-exact parity."""
   dev = wp.get_device("cpu")
-  nworld = 2
-  w, h = 16, 12
-  npix = w * h
-  total = ncam * npix
-  rng = np.random.default_rng(1234 + ncam)
-
-  # Build synthetic color + depth buffers with sharp diagonal geometric edges per (world, cam).
-  rgb_init = np.zeros((nworld, total), dtype=np.uint32)
-  depth_init = np.full((nworld, total), 5.0, dtype=np.float32)
-  yy, xx = np.mgrid[0:h, 0:w]
-  for wi in range(nworld):
-    for ci in range(ncam):
-      adr = ci * npix
-      fg = (xx + ((ci + wi) % 5) - yy) > 2
-      r = np.where(fg, 220 - (ci * 7) % 80, 30 + (ci * 11) % 60).astype(np.uint32)
-      g = np.where(fg, 80 + (wi * 50 + ci * 9) % 100, 180 - (ci * 5) % 60).astype(np.uint32)
-      b = np.where(fg, 40 + (ci * 13) % 70, 210 - (wi * 40)).astype(np.uint32)
-      a = np.full((h, w), 255, dtype=np.uint32)
-      packed = (a << 24) | (b << 16) | (g << 8) | r
-      rgb_init[wi, adr : adr + npix] = packed.ravel()
-      d = np.where(fg, 1.5 + 0.05 * ci, 6.0 + 0.1 * wi).astype(np.float32)
-      d += rng.uniform(-1e-4, 1e-4, size=d.shape).astype(np.float32)
-      depth_init[wi, adr : adr + npix] = d.ravel()
-
-  def _make_state() -> tuple[OutputArrays, Cameras, wp.array, sensor_effects.Sensor, tuple[object, ...]]:
-    rgb_arr = wp.array(rgb_init.copy(), dtype=wp.uint32, device=dev)
-    depth_arr = wp.array(depth_init.copy(), dtype=wp.float32, device=dev)
-    world_skip = wp.zeros(nworld, dtype=bool, device=dev)
-    tbl = OutputTable()
-    tbl.wants = WANT_RGB | WANT_DEPTH
-    tbl.world_skip = world_skip
-    tbl.rgb = _ptr(rgb_arr)
-    tbl.depth = _ptr(depth_arr)
-    out = OutputArrays()
-    out.table = tbl
-    out.rows = nworld
-    out.row = total
-    out.bits = OUT_RGBA | OUT_DEPTH
-    out.half = 0
-
-    cams = Cameras()
-    cams.lens = wp.array([_make_lens(ci * npix, WANT_RGB | WANT_DEPTH) for ci in range(ncam)], dtype=Lens, device=dev)
-    cams.camera_pos = wp.zeros((nworld, ncam), dtype=wp.vec3, device=dev)
-    cams.camera_rot = wp.zeros((nworld, ncam), dtype=wp.mat33, device=dev)
-    cams.camera_fovy = wp.full((nworld, ncam), 60.0, dtype=float, device=dev)
-    cams.camera_intrinsics = wp.zeros((nworld, ncam), dtype=wp.vec4, device=dev)
-    cams.camera_res = wp.array([wp.vec2i(w, h) for _ in range(ncam)], dtype=wp.vec2i, device=dev)
-    cams.nworld = nworld
-    cams.nrender = ncam
-    cams.nray = total
-    cams.worlds = wp.zeros(0, dtype=int, device=dev)
-
-    sn = sensor_effects.Sensor(dev, nworld, [(w, h)] * ncam)
-    cfg = rw.RenderSettings(outputs=rw.Outputs.of("rgb", "depth"), aa=rw.settings.AntiAliasing(mode="fxaa"))
-    sn.configure(cfg, per_world=False)
-    return out, cams, rgb_arr, sn, (depth_arr, world_skip)
-
-  out_batch, cams_batch, rgb_batch, sn_batch, _keep_b = _make_state()
-  out_ref, cams_ref, rgb_ref, sn_ref, _keep_r = _make_state()
-  seed = wp.zeros(1, dtype=wp.int32, device=dev)
-  skip = wp.zeros(nworld, dtype=bool, device=dev)
-
-  # Reference: run per-camera sequential FXAA (`cam = 0..ncam-1`).
-  for ci in range(ncam):
-    wp.launch(
-      sensor_effects.aa_filter,
-      dim=(nworld, npix),
-      inputs=[out_ref, cams_ref, sn_ref.params, ci, sn_ref.srgb8, 0],
-      outputs=[sn_ref.clean, sn_ref.marked],
-      device=dev,
-    )
-    wp.launch(
-      sensor_effects.aa_write,
-      dim=(nworld, npix),
-      inputs=[cams_ref, sn_ref.clean, ci, 0],
-      outputs=[sn_ref.marked, out_ref],
-      device=dev,
-    )
-
-  # Batched: `Sensor.run()` should launch 1 `aa_filter` + 1 `aa_write` (on single-band / GPU).
-  launches: list[tuple[str, object]] = []
-  orig_launch = wp.launch
-
-  def _rec_launch(kernel, *args, dim=0, **kwargs):
-    name = getattr(kernel, "key", str(kernel))
-    launches.append((name, dim))
-    return orig_launch(kernel, *args, dim=dim, **kwargs)
-
-  monkeypatch.setattr(wp, "launch", _rec_launch)
-  sn_batch.run(out_batch, cams_batch, seed=seed, motion=None, world={}, skip=skip)
-  monkeypatch.setattr(wp, "launch", orig_launch)
-
-  got = rgb_batch.numpy()
-  ref = rgb_ref.numpy()
-  # Confirm FXAA actually modified geometric edge pixels.
-  assert int(np.count_nonzero(got != rgb_init)) > 0
-  # Bit-exact parity between batched 1-launch and per-camera sequential reference!
-  np.testing.assert_array_equal(got, ref)
-  assert int(sn_batch.marked.numpy().sum()) == 0
-  filter_launches = [d for name, d in launches if "aa_filter" in name]
-  write_launches = [d for name, d in launches if "aa_write" in name]
-  assert len(filter_launches) == 1 and filter_launches[0] == (nworld * ncam, npix)
-  assert len(write_launches) == 1 and write_launches[0] == (nworld * ncam, npix)
-
-
-def test_multicam_fxaa_mixed_res_and_taa_uniform_batching(monkeypatch: pytest.MonkeyPatch) -> None:
-  """Mixed-res multi-cam FXAA falls back cleanly to per-camera launches; uniform multi-cam TAA
-  batches `taa_resolve` + `taa_write_back` into 1 launch each with bit-exact parity."""
-  dev = wp.get_device("cpu")
-  # 1. Mixed-res FXAA fallback: (16, 12) + (8, 8).
-  sizes = [(16, 12), (8, 8)]
-  adrs = [0, 16 * 12]
-  total = sum(w * h for w, h in sizes)
-  rgb_arr = wp.full((1, total), wp.uint32(0xFF804020), dtype=wp.uint32, device=dev)
-  depth_arr = wp.full((1, total), 2.0, dtype=wp.float32, device=dev)
-  tbl = OutputTable()
-  tbl.wants = WANT_RGB | WANT_DEPTH
-  tbl.world_skip = wp.zeros(1, dtype=bool, device=dev)
-  tbl.rgb = _ptr(rgb_arr)
-  tbl.depth = _ptr(depth_arr)
-  out = OutputArrays()
-  out.table = tbl
-  out.rows = 1
-  out.row = total
-  out.bits = OUT_RGBA | OUT_DEPTH
-  cams = Cameras()
-  cams.lens = wp.array([_make_lens(a, WANT_RGB | WANT_DEPTH) for a in adrs], dtype=Lens, device=dev)
-  cams.camera_pos = wp.zeros((1, 2), dtype=wp.vec3, device=dev)
-  cams.camera_rot = wp.zeros((1, 2), dtype=wp.mat33, device=dev)
-  cams.camera_fovy = wp.full((1, 2), 60.0, dtype=float, device=dev)
-  cams.camera_intrinsics = wp.zeros((1, 2), dtype=wp.vec4, device=dev)
-  cams.camera_res = wp.array([wp.vec2i(w, h) for w, h in sizes], dtype=wp.vec2i, device=dev)
-  cams.nworld = 1
-  cams.nrender = 2
-  cams.nray = total
-  cams.worlds = wp.zeros(0, dtype=int, device=dev)
-
-  sn = sensor_effects.Sensor(dev, 1, sizes)
-  sn.configure(rw.RenderSettings(outputs=rw.Outputs.of("rgb", "depth"), aa=rw.settings.AntiAliasing(mode="fxaa")), per_world=False)
-  launches: list[str] = []
-  orig_launch = wp.launch
-
-  def _rec(kernel, *args, **kwargs):
-    launches.append(getattr(kernel, "key", str(kernel)))
-    return orig_launch(kernel, *args, **kwargs)
-
-  monkeypatch.setattr(wp, "launch", _rec)
-  sn.run(out, cams, seed=wp.zeros(1, dtype=wp.int32, device=dev), motion=None, world={}, skip=wp.zeros(1, dtype=bool, device=dev))
-  monkeypatch.setattr(wp, "launch", orig_launch)
-  assert sum("aa_filter" in n for n in launches) == 2
-  assert sum("aa_write" in n for n in launches) == 2
-
-  # 2. Uniform 4-cam TAA batching: 1 resolve + 1 write_back launch and bit-exact vs per-cam.
+  # Uniform 4-cam TAA batching: 1 resolve + 1 write_back launch and bit-exact vs per-cam.
   ncam = 4
   w, h = 12, 8
   npix = w * h
@@ -971,6 +790,7 @@ def test_multicam_fxaa_mixed_res_and_taa_uniform_batching(monkeypatch: pytest.Mo
   out_r, tmp_r, exp_r, lens_r, hdr_r, taa_r, _keep_tr = _make_taa_state()
 
   # Run 2 frames (frame 0 reset, frame 1 temporal blend).
+  orig_launch = wp.launch
   taa_launches: list[tuple[str, object]] = []
 
   def _rec_t(kernel, *args, dim=0, **kwargs):

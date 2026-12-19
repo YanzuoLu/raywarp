@@ -134,7 +134,7 @@ def test_launch_params_within_limit_and_svgf_flag_disjoint() -> None:
 
 
 def test_inline_fast_tier_unlocks_opaque_svgf_and_guards_unsupported() -> None:
-  """`inline_fast_tier` routes opaque/glossy SVGF to `'rich'`, keeping glass/ray-DoF/RTAO/spp>1
+  """`inline_fast_tier` routes opaque/glossy SVGF to `'rich'`, keeping ray-DoF/spp>1
   in Wavefront (`'none'`)."""
   with wp.ScopedDevice("cpu"):
     cam = rw.CameraSpec(fovy=50.0)
@@ -160,14 +160,6 @@ def test_inline_fast_tier_unlocks_opaque_svgf_and_guards_unsupported() -> None:
       }
     )
     with rw.Renderer(opaque_scene, nworld=1, cameras=[cam], resolution=(32, 32), settings=s_dof) as r:
-      ctx = r.context()
-      assert dispatch.inline_fast_tier(ctx, out_bits=ctx.buffers.layout.bits, has_optix_tracer=True) == "none"
-
-    # RTAO + SVGF stays in Wavefront.
-    s_rtao = rw.RenderSettings.quality().replace(
-      **{"post.denoiser": "svgf", "lighting.rtao": True, "gi.enabled": False, "performance.traversal": "software"}
-    )
-    with rw.Renderer(opaque_scene, nworld=1, cameras=[cam], resolution=(32, 32), settings=s_rtao) as r:
       ctx = r.context()
       assert dispatch.inline_fast_tier(ctx, out_bits=ctx.buffers.layout.bits, has_optix_tracer=True) == "none"
 

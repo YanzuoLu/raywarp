@@ -33,7 +33,6 @@ from raywarp.core.shade.environment import envmap
 from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.shade.materials import brdf, material
 from raywarp.core.shade.materials.material import Lobes, Surface
-from raywarp.core.shade.reflections import local_probes as local_probes_lib
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -280,7 +279,7 @@ def gi_bounce_radiance[E: EnvFields](
 
 
 @specialize
-def make_lobe_ambient(f: Features):  # noqa: C901  # local probes + directional AO + env specular
+def make_lobe_ambient(f: Features):  # local probes + directional AO + env specular
   """lobe_ambient(env, worldid, normal, view, nov, alpha, perceptual_roughness, fill, probes, ao,
   spread) -> (occluded, unoccluded) prefiltered ambient radiance of a GGX-like lobe of
   roughness (alpha, perceptual) about `normal` seen at NoV `nov`: the environment along the
@@ -296,7 +295,7 @@ def make_lobe_ambient(f: Features):  # noqa: C901  # local probes + directional 
   gate = toggles.bound_on(f.bound)  # GI, environment bound (`toggles.SETTING_*`)
 
   @wp.func
-  def lobe_ambient(  # noqa: C901  # local probes + directional AO + env specular
+  def lobe_ambient(  # local probes + directional AO + env specular
     # Model:
     env: EnvironmentArrays,
     # In:
@@ -322,15 +321,6 @@ def make_lobe_ambient(f: Features):  # noqa: C901  # local probes + directional 
       if gate(env.bits, wp.static(toggles.SETTING_GI)) and on(rt.flags, wp.static(toggles.GI)):
         ao_macro = macro_specular_ao(env, point, normal, view, outward)
     occlusion = specular_occlusion(nov, ao_micro * ao_macro, alpha)
-    # Local Box-Projected Reflection Probes: Lagarde parallax-corrected indoor glossy specular.
-    local_rad = wp.vec3(0.0)
-    local_w = float(0.0)
-    if (env.params.lighting_flags & wp.static(kernel_structs.FLAG_LOCAL_PROBES)) != 0 and env.local_probes.shape[0] > 0:
-      lp_table = env.local_probes[0]
-      if lp_table.nprobe > 0:
-        local_rad, local_w = local_probes_lib.sample_local_probes(
-          lp_table, point, normal, view, alpha, perceptual_roughness, spread
-        )
     if wp.static(env_lit):
       if gate(env.bits, wp.static(toggles.SETTING_ENV_LIT)) and on(rt.flags, wp.static(toggles.ENV_LIT)):
         e, yaw, scale = kernel_structs.env_lookup(env, worldid)
@@ -339,20 +329,8 @@ def make_lobe_ambient(f: Features):  # noqa: C901  # local probes + directional 
           if gate(env.bits, wp.static(toggles.SETTING_GI)):
             if on(rt.flags, wp.static(toggles.GI)):
               bounce = gi_bounce_radiance(env, worldid, normal, probes)
-              base_spec = sky * probes[3] + bounce
-              mixed = base_spec * (1.0 - local_w) + local_rad * local_w
-              return mixed * occlusion, sky
-        if local_w > 0.0:
-          mixed = (fill + sky) * (1.0 - local_w) + local_rad * local_w
-          return mixed * occlusion, mixed
+              return (sky * probes[3] + bounce) * occlusion, sky
         return (fill + sky) * occlusion, fill + sky
-    if local_w > 0.0:
-      if wp.static(gi_on):
-        if gate(env.bits, wp.static(toggles.SETTING_GI)) and on(rt.flags, wp.static(toggles.GI)):
-          probe = wp.vec3(probes[0], probes[1], probes[2]) * (1.0 - local_w) + local_rad * local_w
-          return probe * occlusion, probe
-      mixed = fill * (1.0 - local_w) + local_rad * local_w
-      return mixed * occlusion, mixed
     if wp.static(gi_on):
       if gate(env.bits, wp.static(toggles.SETTING_GI)):
         if on(rt.flags, wp.static(toggles.GI)):

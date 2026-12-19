@@ -1193,7 +1193,7 @@ def test_wavefront_r5_vram_aware_auto_chunk_sizing(monkeypatch: pytest.MonkeyPat
 
 
 def test_software_thin_tracer_zero_recompile_across_scenes_and_settings(monkeypatch: pytest.MonkeyPatch):
-  """Universal `SoftwareThinTracer` compiles at most once per `(alpha_cutout, counters)` and
+  """Universal `SoftwareThinTracer` compiles at most once per `(alpha_cutout, world_optics)` and
   triggers 0 recompiles when switching across scenes, lights, materials, GI, AA, outputs, and
   culling; on CUDA it performs zero D2H syncs and launches with `block_dim=64`."""
   from raywarp.core.trace.optix import thin_software
@@ -1277,7 +1277,7 @@ def test_software_thin_tracer_zero_recompile_across_scenes_and_settings(monkeypa
     wp, "launch", lambda _k, *, dim, block_dim=None, **_kw: launched.append((int(dim), block_dim))
   )
   monkeypatch.setattr(tracer, "_sw_geo", lambda *_a, **_kw: SimpleNamespace())
-  fake_ctx = SimpleNamespace(effective=SimpleNamespace(counters=False, world_optics=False))
+  fake_ctx = SimpleNamespace(effective=SimpleNamespace(world_optics=False))
   fake_chunk = SimpleNamespace(trace_flags=0)
   fake_cb = SimpleNamespace(count=_NoD2H(), capacity=1024)
   fake_sq = SimpleNamespace(count=_NoD2H(), capacity=2048)

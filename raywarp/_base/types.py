@@ -128,13 +128,12 @@ class TexRole(enum.IntEnum):
   ANISOTROPY = 11  # x: the anisotropy strength factor
   FUZZ = 12  # rgb: the fuzz color factor, a: the fuzz roughness factor
   COAT_NORMAL = 13  # tangent-space normal map of the coat
-  DETAIL_NORMAL = 14  # tangent-space detail normal map (RNM over NORMAL; own UV transform)
-  SPECULAR_COLOR = 15  # rgb: OpenPBR F82-tint / dielectric specular tint map
+  SPECULAR_COLOR = 14  # rgb: OpenPBR F82-tint / dielectric specular tint map
 
 
 NTEXROLE: Final = 10  # the fixed MuJoCo-compatible prefix (also the untextured-OpenPBR width)
 NOPENPBR_TEXROLE: Final = 11
-NLAYERED_TEXROLE: Final = 16
+NLAYERED_TEXROLE: Final = 15
 
 
 # `MeshInstances.texcoord` of an instance that reads its mesh's own UVs (set 0, no transform).
@@ -170,10 +169,6 @@ class ShadingFlag(enum.IntFlag):
   """Bits of the `instance.shading` table (host scenes; absent = 0).
 
   Attributes:
-    SPECULAR_CURVE: Unreal / OmniUe4Base specular (`df::custom_curve_layer`): dielectric F0 =
-      0.08 x level (stored as reflectance sqrt(level / 2), so 0.16 r^2 still gives F0) and F90 =
-      level x (1 - roughness) instead of 1; the metallic lobe reflects the base color at every
-      angle (F90 = F0).
     TRANSMISSIVE: the material transmits light (glTF KHR_materials_transmission, OmniGlass;
       a thin translucent layer in the core): its specular, and its diffuse lobe weighted by its
       opacity 1 - t (OpenPBR's diffuse / transmission mix; `make_shading_lobes`). Alpha-blended
@@ -202,7 +197,6 @@ class ShadingFlag(enum.IntFlag):
   roughness quantized to 0-255 (a weight of 0: no coat).
   """
 
-  SPECULAR_CURVE = 1
   TRANSMISSIVE = 2
   VERTEX_COLOR = 4
   DIELECTRIC_SPECULAR_LEVEL = 8
@@ -219,21 +213,17 @@ class LayerFlag(enum.IntFlag):
       albedo-scaled lerp(1, T (1 - E_coat), C) (without it: glTF's 1 - C F(LoH), F0 0.04).
     COAT_BASE_NORMAL: the coat reflects about the base's mapped normal (MaterialFlags).
     COAT_NORMAL_MAP: the material binds `geometry_coat_normal` (TexRole.COAT_NORMAL).
-    DETAIL_NORMAL: the material binds `geometry_detail_normal` (TexRole.DETAIL_NORMAL).
     THIN_WALLED: thin-walled foliage / leaf translucency (back-lit diffuse + back-side shadow).
     SPECULAR_COLOR: OpenPBR F82-tint edge color on metals / tinted dielectric F0.
     SUBSURFACE: separable Burley subsurface scattering active on the material.
-    PROCEDURAL_DR: procedural triplanar / hex-tiling / dirt / wear / wetness active.
   """
 
   COAT_OPENPBR = 1
   COAT_BASE_NORMAL = 2
   COAT_NORMAL_MAP = 4
-  DETAIL_NORMAL = 8
   THIN_WALLED = 16
   SPECULAR_COLOR = 32
   SUBSURFACE = 64
-  PROCEDURAL_DR = 128
 
 
 # instance.shading: the clearcoat layer's weight and roughness bytes (ShadingFlag).

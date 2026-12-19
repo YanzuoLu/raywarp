@@ -46,7 +46,6 @@ from raywarp.core.shade.gi.probes import RenderVolume, render_volume_from
 from raywarp.core.shade.lights.bvh import LightExtras
 from raywarp.core.shade.lights.ies_table import IesTable
 from raywarp.core.shade.lights.punctual import Light, LightHot, Lights
-from raywarp.core.shade.reflections.local_probes import LocalProbeTable
 from raywarp.core.trace.accel.instances import closer
 from raywarp.core.trace.accel.primitives import ray_cylinder, ray_ellipsoid
 from raywarp.core.trace.optix.device import hits
@@ -107,7 +106,6 @@ COMMON_MATS_FIELDS: Final[tuple[str, ...]] = (
   "material_base_metalness",
   "material_specular_roughness",
   "material_reflectance",
-  "material_mirror",
   "instance_shading",
   "textures",
   "tex_size",
@@ -237,8 +235,8 @@ class RichLights:
 
 @wp.struct
 class FastEnvironmentArrays:
-  """Slim environment struct for `FastLaunchParams` (`-656 B` vs `EnvironmentArrays`: uses
-  `RenderVolume` + `FastParams`, omits `fog_color`, `fog_range`, `look`, `local_probes`)."""
+  """Slim environment struct for `FastLaunchParams` (`-600 B` vs `EnvironmentArrays`: uses
+  `RenderVolume` + `FastParams`, omits `fog_color`, `fog_range`, `look`)."""
 
   exposure: wp.array1d[float]
   ambient_radiance: wp.array1d[wp.vec3]
@@ -280,7 +278,6 @@ class RichEnvironmentArrays:
   env_sun_radiance: wp.array1d[wp.vec3]
   view_exposure: wp.array1d[float]
   gi: RenderVolume
-  local_probes: wp.array1d[LocalProbeTable]
   params: InlineParams
   bits: int
   bits2: int
@@ -517,7 +514,6 @@ def rich_env_from(env: EnvironmentArrays) -> RichEnvironmentArrays:
   re_ = RichEnvironmentArrays()
   copy_fields(re_, env, _ENV_CORE_FIELDS)
   re_.gi = render_volume_from(env.gi)
-  re_.local_probes = env.local_probes
   ip = InlineParams()
   copy_fields(ip, env.params, _RICH_PARAMS_FIELDS)
   rt = InlineToggles()

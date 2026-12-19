@@ -184,14 +184,13 @@ SHAPE_ALL: Final = SHAPE_SPHERE | SHAPE_CAPSULE | SHAPE_CUSTOM | SHAPE_BOX
 # measured above 0.2 % of a fast raygen's SASS compiled in unused (a 2-light MuJoCo scene, CPU
 # proxy): the camera rays' visible area lights (`Features.visible_lights`, +5.3 %), the spot and
 # lobed lights' cone (`Features.has_spot`, +1.5 %), the two-sided instances' culling exception
-# (`Features.two_sided`, +1.2 %), the specular curve's F90 (`Features.specular_curve`, +0.8 %) and
-# the normal maps' horizon fade (`Features.horizon_fade`, +0.5 %).
+# (`Features.two_sided`, +1.2 %), and the normal maps' horizon fade (`Features.horizon_fade`,
+# +0.5 %).
 SCENE_VISIBLE_LIGHTS: Final = 1 << 6
 SCENE_TWO_SIDED: Final = 1 << 7
-SCENE_SPECULAR_CURVE: Final = 1 << 8
 SCENE_SPOT: Final = 1 << 28
 SCENE_HORIZON_FADE: Final = 1 << 30
-SCENE_ALL: Final = SCENE_VISIBLE_LIGHTS | SCENE_TWO_SIDED | SCENE_SPECULAR_CURVE | SCENE_SPOT | SCENE_HORIZON_FADE
+SCENE_ALL: Final = SCENE_VISIBLE_LIGHTS | SCENE_TWO_SIDED | SCENE_SPOT | SCENE_HORIZON_FADE
 # The settings bits (read from `env.bits`): GI probes in the ambient terms (`Features.gi`, an OptiX
 # scene-free build compiles both ways) and the environment's lighting (`Features.env_lit`), each
 # compiled into a tier build and on in a module whose
@@ -206,11 +205,11 @@ SETTING_ALL: Final = SETTING_GI | SETTING_ENV_LIT
 # module serves every scene value of them. Those whose code costs a scene without them nothing
 # measurable (CPU proxy, sm_80 SASS of a fast / default kernel of a 2-point-light mesh scene:
 # environment lighting +0 (compiled in with the environment class only), two-sided instances +0,
-# horizon fade +0.1 %), the specular curve (+0.9 % / +1.7 %, the probe rays +1 %), and visible
+# horizon fade +0.1 %), and visible
 # lights (runtime switch `lighting.visible_lights`, read via `lit.bits` and `lit.nvisible`). The
 # spot cone (+1.8 % / +2.1 %) stays a literal: the bundle fill lists each software build's modules
 # with each value of it.
-RUN_TIME: Final = SETTING_ENV_LIT | SCENE_VISIBLE_LIGHTS | SCENE_TWO_SIDED | SCENE_HORIZON_FADE | SCENE_SPECULAR_CURVE
+RUN_TIME: Final = SETTING_ENV_LIT | SCENE_VISIBLE_LIGHTS | SCENE_TWO_SIDED | SCENE_HORIZON_FADE
 
 # The word's second half (`bits2` beside `bits` in every copy; `Features.bound` / `word` hold it at
 # bit `HIGH` and up, `high`): its constants are declared in-half (gates read `bits2` with
@@ -219,9 +218,8 @@ RUN_TIME: Final = SETTING_ENV_LIT | SCENE_VISIBLE_LIGHTS | SCENE_TWO_SIDED | SCE
 # compile-time settings.
 HIGH: Final = 32
 HALF: Final = (1 << 31) - 1  # a half's bits (bit 31: the sign of the int32 copies)
-# The materials class's fields (`tiers.CLASSES` "materials"): mirror reflectance, EON diffuse
-# roughness, the specular weight, vertex colours.
-MAT_REFLECTION: Final = 1 << 0
+# The materials class's fields (`tiers.CLASSES` "materials"): EON diffuse roughness,
+# specular weight, vertex colours. (Bit 0 is free.)
 MAT_DIFFUSE_ROUGHNESS: Final = 1 << 1
 MAT_SPECULAR_WEIGHT: Final = 1 << 2
 MAT_VERTEX_COLORS: Final = 1 << 3
@@ -253,11 +251,9 @@ LAYER_FUZZ: Final = 1 << 13
 RUN_COUNTS: Final = 1 << 18
 # Surface realism extension bits in the second half (free bits 19-22, read at run time with zero
 # overhead when off): extended per-material descriptor (`SurfaceExt`), thin-walled translucency,
-# procedural DR surfaces (triplanar, hex-tiling, dirt/wear/wetness) and OpenPBR F82-tint specular
-# colour.
+# and OpenPBR F82-tint specular colour.
 SURF_EXT: Final = 1 << 19
 SURF_TRANSLUCENCY: Final = 1 << 20
-SURF_PROCEDURAL: Final = 1 << 21
 SURF_SPECULAR_COLOR: Final = 1 << 22
 # The surface class's transmissive layers (glass that reflects and transmits,
 # `Features.transmissive`): a scene with translucent layers but no transmissive material folds the
@@ -272,8 +268,7 @@ SURF_TRANSMISSIVE: Final = 1 << 30
 # (bound on the whole glass class: a feature-dense room's fast +14 %, default +8 % on RTX).
 GLASS_SHAPES: Final = 1 << 29
 HIGH_ALL: Final = (
-  MAT_REFLECTION
-  | MAT_DIFFUSE_ROUGHNESS
+  MAT_DIFFUSE_ROUGHNESS
   | MAT_SPECULAR_WEIGHT
   | MAT_VERTEX_COLORS
   | MAT_UNLIT
@@ -290,7 +285,6 @@ HIGH_ALL: Final = (
   | RUN_COUNTS
   | SURF_EXT
   | SURF_TRANSLUCENCY
-  | SURF_PROCEDURAL
   | SURF_SPECULAR_COLOR
   | SURF_TRANSMISSIVE
   | GLASS_SHAPES

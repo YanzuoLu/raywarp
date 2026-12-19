@@ -81,7 +81,7 @@ def with_outputs(settings: rw.RenderSettings, outputs: list[str]) -> rw.RenderSe
   exactly the outputs the views named need (`needed`; ValueError for an unknown view) and any
   internal outputs required by enabled AA / sensor settings (`depth`, `motion`)."""
   names_set = {"rgb", *(n for o in outputs for n in needed(o))}
-  if settings.aa.fxaa_enabled() or settings.sensor.depth != "off":
+  if settings.sensor.depth != "off":
     names_set.add("depth")
   if settings.sensor.reads_motion() or (settings.sensor.ray_rolling_shutter and settings.sensor.rolling_shutter > 0):
     names_set.add("motion")

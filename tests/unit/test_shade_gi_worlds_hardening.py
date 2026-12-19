@@ -29,7 +29,6 @@ from raywarp.core.shade.lights import pack as light_pack
 from raywarp.core.shade.lights import portals as portals_lib
 from raywarp.core.shade.lights import punctual as punctual_lib
 from raywarp.core.shade.materials import brdf, maps, material, openpbr_lobes, texture
-from raywarp.core.shade.reflections import local_probes
 
 # ---------------------------------------------------------------------------
 # 1. Direct hardware texture wrappers: CPU execution + sm_86 PTX 0 vprintf
@@ -97,9 +96,7 @@ def test_textured_rectlight_frame_sets_view_without_fuzz() -> None:
   """`ltc.make_frame_func(fuzz=False)` unconditionally sets `fr.view = view` so textured RectLight
   specular dominant-direction lookup never uses a zero view vector."""
   dev = wp.get_device("cpu")
-  make_frame = ltc_lib.make_frame_func(
-    specular_curve=False, clearcoat=True, fuzz=False, coat_normal=True, coat_layer=True
-  )
+  make_frame = ltc_lib.make_frame_func(clearcoat=True, fuzz=False, coat_normal=True, coat_layer=True)
 
   @wp.kernel
   def _check_frame(
@@ -135,7 +132,7 @@ def test_thin_walled_foliage_energy_conservation_and_backlit_shadow() -> None:
   dev = wp.get_device("cpu")
   dfg = ibl_lib.dfg_texture(dev)
   shading_lobes = material.make_shading_lobes(
-    specular_curve=False, clearcoat=False, specular_layers=False, specular_weight=False, diffuse_roughness=False
+    clearcoat=False, specular_layers=False, specular_weight=False, diffuse_roughness=False
   )
 
   @wp.kernel
@@ -213,7 +210,6 @@ def test_openpbr_coat_darkening_sub_unit_ior_and_white_transmittance() -> None:
   dev = wp.get_device("cpu")
   dfg = ibl_lib.dfg_texture(dev)
   shading_lobes = material.make_shading_lobes(
-    specular_curve=False,
     clearcoat=True,
     specular_layers=False,
     specular_weight=False,
@@ -380,7 +376,6 @@ def test_validation_catches_negative_fog_range_and_per_world_bad_material_id() -
 
 @wp.kernel
 def _check_guards(
-  out_probe_dir: wp.array1d[wp.vec3],
   out_area_rad: wp.array1d[wp.vec3],
   out_fog: wp.array1d[float],
   out_vndf: wp.array1d[wp.vec3],
@@ -388,14 +383,6 @@ def _check_guards(
   out_cone: wp.array1d[float],
   out_fon: wp.array1d[float],
 ):
-  # local_probes zero-length guard: hit_p == probe_pos must return direction, not NaN.
-  out_probe_dir[0] = local_probes.parallax_box_direction(
-    wp.vec3(1.0, 0.0, 0.0),
-    wp.vec3(1.0, 0.0, 0.0),
-    wp.vec3(1.0, 0.0, 0.0),
-    wp.vec3(-1.0, -1.0, -1.0),
-    wp.vec3(1.0, 1.0, 1.0),
-  )
   # pack.area_radiance zero width/height returns 0.
   out_area_rad[0] = light_pack.area_radiance(
     wp.static(area_lights.SHAPE_RECT), 0.1, wp.vec2(0.0, 1.0), wp.vec3(1.0), 100.0
@@ -419,11 +406,10 @@ def _check_guards(
 
 
 def test_nan_guards_bvh_wide_spot_portals_and_basis_emissive_split() -> None:
-  """Verifies `local_probes` zero-length guard, zero-extent area radiance, negative fog clamp,
-  degenerate VNDF guard, OKLCH unit clamp, cone inner early-out, `_fon_loss_factor` fast acos,
-  wide spotlight (> 90 deg) BVH cone, coplanar portal fallback, and Basis GI emissive separation."""
+  """Verifies zero-extent area radiance, negative fog clamp, degenerate VNDF guard, OKLCH unit
+  clamp, cone inner early-out, `_fon_loss_factor` fast acos, wide spotlight (> 90 deg) BVH cone,
+  coplanar portal fallback, and Basis GI emissive separation."""
   dev = wp.get_device("cpu")
-  out_probe = wp.zeros(1, dtype=wp.vec3, device=dev)
   out_area = wp.zeros(1, dtype=wp.vec3, device=dev)
   out_fog = wp.zeros(1, dtype=float, device=dev)
   out_vndf = wp.zeros(1, dtype=wp.vec3, device=dev)
@@ -434,10 +420,9 @@ def test_nan_guards_bvh_wide_spot_portals_and_basis_emissive_split() -> None:
     _check_guards,
     dim=1,
     inputs=[],
-    outputs=[out_probe, out_area, out_fog, out_vndf, out_oklch, out_cone, out_fon],
+    outputs=[out_area, out_fog, out_vndf, out_oklch, out_cone, out_fon],
     device=dev,
   )
-  np.testing.assert_allclose(out_probe.numpy()[0], [1.0, 0.0, 0.0], atol=1e-6)
   np.testing.assert_array_equal(out_area.numpy()[0], [0.0, 0.0, 0.0])
   assert 0.0 <= float(out_fog.numpy()[0]) <= 1.0
   assert np.all(np.isfinite(out_vndf.numpy()[0]))

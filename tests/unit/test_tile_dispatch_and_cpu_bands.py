@@ -1,7 +1,7 @@
 """Unit tests for non-RTX GPU & multi-core CPU software BVH optimizations:
 1. Zero-idiv 8x4 warp-coherent primary pixel-tile dispatch (`thin_software.py`)
 2. Multi-core CPU `launch_bands` parity for Wavefront shading & post (`wavefront.py`, `bloom.py`,
-   `fxaa.py`)
+   `bloom.py`)
 """
 
 from __future__ import annotations
@@ -77,13 +77,14 @@ def test_tile_dispatch_8x4_matches_linear_on_odd_resolution(
 
 
 def test_cpu_banded_wavefront_shading_and_post_parity(monkeypatch: pytest.MonkeyPatch) -> None:
-  """Multi-core CPU banded Wavefront shading, bloom, and FXAA match single-band execution."""
+  """Multi-core CPU banded Wavefront shading, bloom, and sensor effects match single-band
+  execution."""
   monkeypatch.setattr(wavefront, "can_use_sw_inline_fast", lambda *_a, **_k: False)
   gpu = rw.upload(_rich_scene(), device="cpu")
   settings = rw.RenderSettings(
     performance=rw.settings.Performance(traversal="software"),
     gi=rw.settings.GI(enabled=False),
-    aa=rw.settings.AntiAliasing(mode="fxaa"),
+    sensor=rw.settings.Sensor(vignette=(-0.2, 0.0, 0.0)),
     post=rw.settings.Post(bloom_strength=0.2),
     outputs=rw.Outputs.of("rgb", "depth"),
   )

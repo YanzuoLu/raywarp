@@ -49,7 +49,7 @@ from raywarp.core.kernels.abi.rays import (
 )
 from raywarp.core.kernels.abi.tables import batched, instance_rgba, material_value, table_row
 from raywarp.core.kernels.generic import device_generic, specialize
-from raywarp.core.shade.materials import brdf, maps, texture
+from raywarp.core.shade.materials import maps, texture
 from raywarp.core.shade.materials.flex import make_flex_surface
 from raywarp.core.shade.materials.layers import make_coat_frame, make_layer_frame, make_layer_inputs
 from raywarp.core.shade.materials.material import (
@@ -58,24 +58,20 @@ from raywarp.core.shade.materials.material import (
   Surface,
   SurfaceExt,
   ambient_normal,
-  apply_procedural_dr,
   diffuse_parameters,
   scalar_emission,
   specular_weight_parameter,
-  value_noise3,
 )
 from raywarp.core.shade.materials.shape_normal import face_viewer, make_shape_normal
 from raywarp.core.shade.materials.uv_frame import make_apply_maps
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
-_SPECULAR_CURVE: Final = int(ShadingFlag.SPECULAR_CURVE)
 _TRANSMISSIVE: Final = int(ShadingFlag.TRANSMISSIVE)
 _UNLIT: Final = int(ShadingFlag.UNLIT)
 _DISPLAY_EMISSION: Final = int(ShadingFlag.DISPLAY_EMISSION)
 _EXT_THIN_WALLED: Final = int(LayerFlag.THIN_WALLED)
 _EXT_SPECULAR_COLOR: Final = int(LayerFlag.SPECULAR_COLOR)
-_EXT_PROCEDURAL_DR: Final = int(LayerFlag.PROCEDURAL_DR)
 _MESH: Final = int(ShapeType.MESH)
 _SDF: Final = int(ShapeType.SDF)
 _FLEX: Final = int(ShapeType.FLEX)
@@ -93,8 +89,8 @@ _NO_METALLIC: Final = DEFAULT_MATERIAL_PARAMS[0]
 _NO_ROUGHNESS: Final = DEFAULT_MATERIAL_PARAMS[1]
 _NO_REFLECTANCE: Final = DEFAULT_MATERIAL_PARAMS[2]
 
-# Re-exported from `material` for callers/tests referencing `evaluate.apply_procedural_dr`.
-_REEXPORTS: Final = (apply_procedural_dr, value_noise3, SurfaceExt)
+# Re-exported from `material` for callers/tests referencing `evaluate.SurfaceExt`.
+_REEXPORTS: Final = (SurfaceExt,)
 
 
 @wp.func
@@ -156,27 +152,6 @@ def instance_surface[G: GeometryFields, M: MaterialTables](
 
 # eval_surface(geo, mats, worldid, hit, point, direction, footprint) -> (surface, shading normal).
 type EvalSurface = Callable[[GeometryFields, MaterialTables, int, Hit, wp.vec3, wp.vec3, float], tuple[Surface, wp.vec3]]
-
-
-@wp.func
-@device_generic
-def mirror_reflectance[M: MaterialTables](
-  # Model:
-  mats: M,
-  # In:
-  worldid: wp.int32,
-  mat_id: wp.int32,
-  reflectance: wp.float32,
-) -> wp.float32:
-  """The dielectric reflectance of a material with a MuJoCo `reflectance` r
-  (`Materials.material_mirror`): r is the specular lobe's F0, at least r (the reflectance of
-  F0 = 0.16 x reflectance^2 = r). Its reflection, roughness, Fresnel and energy coupling are every
-  other specular lobe's (the glossy reflection rays: `kernels/reflections.py`)."""
-  if mat_id >= 0:
-    r = batched(mats.material_mirror, worldid, mat_id)
-    if r > 0.0:
-      return wp.max(reflectance, wp.sqrt(r * wp.static(1.0 / brdf.DIELECTRIC_F0_SCALE)))
-  return reflectance
 
 
 @wp.func
@@ -262,7 +237,6 @@ def make_finish_surface(f: Features):
   alpha_cutout = f.alpha_cutout
   clearcoat = f.clearcoat
   specular_aa = f.specular_aa
-  specular_curve = f.specular_curve
   transmissive = f.transmissive
   unlit = _make_unlit(f)
   gate = toggles.bound_on(f.bound)  # the coat class bit
@@ -287,9 +261,6 @@ def make_finish_surface(f: Features):
     """The parameters that depend on the textured ones (emission: 0 without a material)."""
     if emission > 0.0:
       surface.emissive = scalar_emission(mats, worldid, mat_id, surface.base_color, emission)
-    bits = wp.int32(0)
-    if wp.static(specular_curve):
-      bits = batched(mats.instance_shading, worldid, instance_id)
 
     if wp.static(alpha_cutout):
       # A cut-out surface that passed the alpha test (cutout.py) is opaque.
@@ -304,11 +275,6 @@ def make_finish_surface(f: Features):
     if wp.static(specular_aa):  # the normal maps' Toksvig term: `uv_maps` (loaded before `apply_maps`)
       surface = _specular_aa(surface, cone * curvature, coated)
 
-    if wp.static(specular_curve):
-      if gate(surface.bits, wp.static(toggles.SCENE_SPECULAR_CURVE)) and (bits & wp.static(_SPECULAR_CURVE)) != 0:
-        surface.preserve_specular_coefficients = True
-        surface.has_specular_curve = True
-        surface.f90 = brdf.f90_curve(surface.base_color, surface.metallic, surface.reflectance, surface.perceptual_roughness)
     if wp.static(transmissive):
       # A translucent layer of glass reflects and transmits, no diffuse lobe (translucent layers
       # on: with them off every surface is opaque, shaded whole; the transmissive field bit on).
@@ -317,8 +283,7 @@ def make_finish_surface(f: Features):
         and surface.alpha < wp.static(OPAQUE)
         and setting(geo.rt.flags, geo.bits2, wp.static(toggles.TRANSPARENCY))
       ):
-        if wp.static(not specular_curve):
-          bits = batched(mats.instance_shading, worldid, instance_id)  # translucent hits only
+        bits = batched(mats.instance_shading, worldid, instance_id)  # translucent hits only
         surface.specular_only = (bits & wp.static(_TRANSMISSIVE)) != 0
     return unlit(mats, worldid, instance_id, surface)
 
@@ -397,11 +362,8 @@ def make_eval_surface(f: Features, *, surface_ext: bool = True):  # noqa: C901, 
         return flex_hit, flex_normal
     surface, mat_id, emission = instance_surface(geo, mats, worldid, instance_id)
     materials_on = False
-    if wp.static(f.reflection or f.specular_weight or f.diffuse_roughness):
+    if wp.static(f.specular_weight or f.diffuse_roughness):
       materials_on = gate(surface.bits, wp.static(toggles.CLASS_MATERIALS))
-    if wp.static(f.reflection):
-      if materials_on and field(surface.bits2, wp.static(toggles.MAT_REFLECTION)):
-        surface.reflectance = mirror_reflectance(mats, worldid, mat_id, surface.reflectance)
     if wp.static(f.specular_weight):
       if materials_on and field(surface.bits2, wp.static(toggles.MAT_SPECULAR_WEIGHT)):
         weight, model = weight_of(mats, worldid, mat_id)
@@ -482,8 +444,7 @@ def make_eval_surface(f: Features, *, surface_ext: bool = True):  # noqa: C901, 
     # Interpolated and mapped normals can face away from the viewer near silhouettes.
     shading = face_viewer(shading, -local_dir)
     normal = wp.normalize(gmat @ shading)
-    # Per-world / per-material `SurfaceExt` descriptor (applied before `finish_surface` so
-    # weathering and puddles receive specular AA and updated F90).
+    # Per-world / per-material `SurfaceExt` descriptor (specular_color / SSS / thin-walled).
     if wp.static(surface_ext):
       if mats.surface_ext.shape[0] > 0 and mat_id >= 0 and mat_id < mats.surface_ext.shape[1]:
         ext = mats.surface_ext[table_row(worldid, mats.surface_ext.shape[0]), mat_id]
@@ -500,14 +461,6 @@ def make_eval_surface(f: Features, *, surface_ext: bool = True):  # noqa: C901, 
           surface.subsurface_color = ext.subsurface_color
           surface.subsurface_radius = ext.subsurface_radius
           surface.thin_walled = (ext.flags & wp.static(_EXT_THIN_WALLED)) != 0
-        if (
-          (ext.flags & wp.static(_EXT_PROCEDURAL_DR)) != 0
-          or ext.dirt_amount > 0.0
-          or ext.edge_wear > 0.0
-          or ext.wetness > 0.0
-        ):
-          surface, normal = apply_procedural_dr(surface, point, normal, curvature, ext)
-          normal = face_viewer(normal, -direction)
     # Grazing-aware projected footprint extent `footprint / max(|n.d|, 0.08)` for geometric
     # curvature AA (0 on flat surfaces where `curvature == 0`; equal to `cone` at normal incidence).
     aa_cone = footprint / wp.max(wp.abs(wp.dot(local_normal, local_dir)), wp.static(_SPECULAR_AA_MIN_NOD))

@@ -19,17 +19,14 @@ import warp as wp
 
 import raywarp as rw
 from raywarp._base.types import ProjectionType
-from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, FlowStatus
-from raywarp.core.kernels.abi.structs import Lens, OutputArrays
+from raywarp.core.kernels.abi.output_layout import FlowStatus
+from raywarp.core.kernels.abi.structs import Lens
 from raywarp.core.outputs import pointcloud as pc_lib
 from raywarp.core.outputs.render_outputs import Buffers
 from raywarp.core.pipeline.gpu_scene import camera_checks
 from raywarp.core.pipeline.gpu_scene.deformables import CLOSED_SURFACE, THICK_SURFACE, Deformables, Part
-from raywarp.core.post.aa import fxaa as fxaa_lib
-from raywarp.core.post.denoise.svgf import SvgfDenoiser
 from raywarp.core.post.display import dof as dof_lib
 from raywarp.core.post.grading import lut as lut_lib
-from raywarp.core.post.sensor.inputs import SensorParams
 from raywarp.core.sensors.lidar import LidarConfig, LidarPattern, LidarSensor
 from raywarp.core.sensors.radar import RadarConfig, RadarSensor
 from raywarp.core.sensors.ultrasonic import UltrasonicConfig, UltrasonicSensor
@@ -357,62 +354,8 @@ def test_p1_render_outputs_bindable_motion_and_watch_dynamic_textures() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. Post: FXAA edge_depth NaN guard, FXAA-before-noise order, DoF miss="far",
-#    deferred HDR scratch copy, SVGF (1,1) dummy collision, LUT input_space
+# 6. Post: DoF miss="far", deferred HDR scratch copy, SVGF (1,1) dummy collision, LUT input_space
 # ---------------------------------------------------------------------------
-
-
-def test_p1_fxaa_edge_depth_zero_guard_and_order_before_sensor_color(monkeypatch: pytest.MonkeyPatch) -> None:
-  @wp.kernel
-  def _probe_edge_depth(
-    d_in: wp.array2d[float],
-    proj: int,
-    out_val: wp.array1d[float],
-  ) -> None:
-    out = OutputArrays()
-    out.bits = wp.int32(OUT_DEPTH)
-    out.half = wp.int32(0)
-    out.table.depth = d_in.ptr
-    out.rows = 1
-    out.row = 1
-    params = SensorParams()
-    params.radial = False
-    params.miss = 0
-    lens = Lens()
-    lens.projection = proj
-    lens.zfar = 100.0
-    out_val[0] = fxaa_lib.edge_depth(out, params, lens, 0, 0)
-
-  d_zero = wp.array([[0.0]], dtype=float, device="cpu")
-  res = wp.zeros(1, dtype=float, device="cpu")
-  wp.launch(_probe_edge_depth, dim=1, inputs=[d_zero, int(ProjectionType.PERSPECTIVE)], outputs=[res], device="cpu")
-  assert math.isfinite(float(res.numpy()[0])) and float(res.numpy()[0]) == 0.0
-
-  # Verify FXAA launches BEFORE sensor color_pass_hdr when both are active.
-  gpu = rw.upload(_box_scene(), device="cpu")
-  cfg = rw.RenderSettings(
-    outputs=rw.Outputs.of("rgb", "depth"),
-    aa=rw.settings.AntiAliasing(mode="fxaa"),
-    sensor=rw.settings.Sensor(noise=True),
-    gi=NO_GI,
-    performance=rw.settings.Performance(traversal="software"),
-  )
-  with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(16, 16), settings=cfg) as r:
-    r.camera_pose.assign(_identity_cam(1, 1))
-    r.render()
-    launched: list[str] = []
-    orig_launch = wp.launch
-
-    def _rec(kernel: Any, *args: Any, **kwargs: Any) -> Any:
-      launched.append(getattr(kernel, "key", str(kernel)))
-      return orig_launch(kernel, *args, **kwargs)
-
-    monkeypatch.setattr(wp, "launch", _rec)
-    r.render()
-    monkeypatch.setattr(wp, "launch", orig_launch)
-    aa_idx = next(i for i, k in enumerate(launched) if "aa_filter" in k)
-    color_idx = next(i for i, k in enumerate(launched) if "color_pass" in k)
-    assert aa_idx < color_idx, launched
 
 
 def test_p1_dof_miss_far_deferred_hdr_preserved_svgf_1x1_and_lut_space() -> None:
@@ -447,14 +390,7 @@ def test_p1_dof_miss_far_deferred_hdr_preserved_svgf_1x1_and_lut_space() -> None
     assert r1.outputs.hdr is not None
     np.testing.assert_allclose(r1.outputs.hdr.numpy(), hdr_clean, atol=1e-5)
 
-  # 3. SVGF (1, 1) dummy collision: nworld=1, 1x1 allocates real distinct AO buffers on ensure_ao.
-  svgf = SvgfDenoiser(wp.get_device("cpu"), nworld=1, sizes=[(1, 1)], adr=[0], rtao=False)
-  assert svgf.ao_a is svgf.ao_b
-  svgf.ensure_ao(True)
-  assert svgf.prev_ao is not svgf._no_ao_f16  # noqa: SLF001
-  assert svgf.ao_a is not svgf.ao_b
-
-  # 4. Lut3DPass.set / set_input_space report change when switching display <-> log_hdr.
+  # 3. Lut3DPass.set / set_input_space report change when switching display <-> log_hdr.
   lp = lut_lib.Lut3DPass(wp.get_device("cpu"), nworld=1, sizes=[(8, 8)])
   assert lp.set("identity", input_space="display") is True
   assert lp.set("identity", input_space="log_hdr") is True
@@ -469,9 +405,9 @@ def test_p1_dof_miss_far_deferred_hdr_preserved_svgf_1x1_and_lut_space() -> None
 
 def test_p1_sensors_radar_lidar_ultrasonic_fixes() -> None:
   gpu = rw.upload(_box_scene(z_box=-3.0, half_size=1.0), device="cpu")
-  # Caller passes DoF + FXAA settings — range sensors must strip them!
+  # Caller passes DoF + multi-spp settings — range sensors must strip them!
   noisy_settings = rw.RenderSettings(
-    aa=rw.settings.AntiAliasing(mode="fxaa", spp=4),
+    aa=rw.settings.AntiAliasing(spp=4),
     post=rw.settings.Post(dof_aperture=0.1, dof_mode="ray"),
     gi=NO_GI,
     performance=rw.settings.Performance(traversal="software"),

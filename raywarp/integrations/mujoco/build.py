@@ -216,7 +216,6 @@ def _capabilities(  # noqa: PLR0913  # the scan's parts, keyword-only
   flex: Deformables,
   lit: mj_lights.LightTables,
   suns: EnvSuns,
-  mirror: Column[np.float32],
   cutoff: Column[np.float32],
   rendered: Column[np.bool_],
 ) -> Capabilities:
@@ -231,7 +230,6 @@ def _capabilities(  # noqa: PLR0913  # the scan's parts, keyword-only
     textures=used.slots,
     has_alpha=used.has_alpha,
     alpha_map=used.alpha_map,
-    has_mirror=bool(np.any(mirror[used.materials] > 0.0)),
     has_spot=used.has_spot,
     has_area_lights=bool(np.any(lit.shape != int(LightShape.NONE))),
     mesh_frames=meshes.frames is not None,
@@ -250,11 +248,10 @@ def _tables(
     """A (1, n) batched float table of `values`."""
     return wp.array(values.reshape(1, -1), dtype=float, device=device)
 
-  nmat = len(derived.mirror)
+  nmat = len(derived.base_metalness)
   tables: Slots = {
     "material.base_metalness": row(derived.base_metalness),
     "material.specular_roughness": row(derived.specular_roughness),
-    "material.mirror": row(derived.mirror),
     "light.strength": row(lit.intensity),
     "light.range": row(lit.range),
     "light.radius": row(lit.radius),
@@ -416,7 +413,6 @@ def _scene(mjm: mujoco.MjModel, m: mjw.Model, rendered: Column[np.bool_], opts: 
       flex=flex,
       lit=lit,
       suns=env.suns,
-      mirror=derived.mirror,
       cutoff=cutoff,
       rendered=rendered,
     ),

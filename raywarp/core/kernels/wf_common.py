@@ -17,7 +17,7 @@ import warp as wp
 from raywarp._base.types import MAXVAL as MJ_MAXVAL
 from raywarp._base.types import MEDIUM_IOR, ROW_MEDIUM, ShapeType, TexRole
 from raywarp.core.kernels import first_hit, layer, lighting, reflections
-from raywarp.core.kernels.abi import counters, structs, toggles
+from raywarp.core.kernels.abi import structs, toggles
 from raywarp.core.kernels.abi.features import LIGHT_FORM_GENERAL, PLANES_SOME, RUNTIME_LIGHTS, Features
 from raywarp.core.kernels.abi.output_layout import (
   OUT_ALBEDO,
@@ -265,7 +265,6 @@ WAVEFRONT_FEATURES: Final = Features(
   scaled_normal_map=True,
   specular_aa=True,
   vertex_normals=True,
-  reflection=True,
   transparency=True,
   mesh_frames=False,
   uv_maps=True,
@@ -283,7 +282,6 @@ WAVEFRONT_FEATURES: Final = Features(
   alpha_cutout=True,
   two_sided=True,
   world_optics=False,
-  specular_curve=True,
   specular_weight=True,
   light_panels=True,
   visible_lights=True,
@@ -303,10 +301,8 @@ WAVEFRONT_FEATURES: Final = Features(
   coat_layer=True,
   coat_normal=True,
   coat_normal_map=True,
-  detail_normal=True,
   layered_maps=True,
   horizon_fade=True,
-  counters=False,
   run_sampling=True,
   run_counts=True,
   switches=toggles.ALL,
@@ -334,7 +330,6 @@ WAVEFRONT_FAST_FEATURES: Final = dataclasses.replace(
   diffuse_roughness=False,
   diffuse_roughness_map=False,
   clearcoat=True,
-  specular_curve=False,
   specular_weight=False,
   light_panels=False,
   visible_lights=False,
@@ -349,7 +344,6 @@ WAVEFRONT_FAST_FEATURES: Final = dataclasses.replace(
   coat_layer=True,
   coat_normal=False,
   coat_normal_map=False,
-  detail_normal=False,
   layered_maps=False,
   world_optics=False,
 )
@@ -372,7 +366,6 @@ WAVEFRONT_GI_FEATURES: Final = dataclasses.replace(
   coat_layer=False,
   coat_normal=False,
   coat_normal_map=False,
-  detail_normal=False,
   layered_maps=False,
   horizon_fade=False,
 )
@@ -2480,7 +2473,7 @@ def make_camera_dispatch():
 
 
 @functools.cache
-def make_light_evaluators(*, counted: bool = False):
+def make_light_evaluators():
   """Returns cached `(area_eval, cam_source, hit_source, head_entries)` for `WAVEFRONT_FEATURES`."""
   f = WAVEFRONT_FEATURES
   punctual_eval = light_evaluators.make_punctual(
@@ -2499,7 +2492,6 @@ def make_light_evaluators(*, counted: bool = False):
     bound=f.bound,
     shadow_samples=2,
     shadow_pass=_noop_shadow_pass,
-    specular_curve=True,
     specular_weight=True,
     tinted=True,
     clearcoat=True,
@@ -2508,8 +2500,6 @@ def make_light_evaluators(*, counted: bool = False):
     light_linking=True,
     switches=toggles.switches_of(f),
   )
-  cam_cols = (counters.LIGHTS, counters.CHEAP) if counted else (-1, -1)
-  hit_cols = (counters.HIT_LIGHTS, counters.HIT_CHEAP) if counted else (-1, -1)
   cam_source = cast(
     sources.Source[_BudgetIds],
     sources.make_source(
@@ -2519,7 +2509,6 @@ def make_light_evaluators(*, counted: bool = False):
       has_spot=True,
       ies=True,
       bound=f.bound,
-      columns=cam_cols,
       counts=sources.counts_of(f, sources.CAMERA_CAP),
     ),
   )
@@ -2532,7 +2521,6 @@ def make_light_evaluators(*, counted: bool = False):
       has_spot=True,
       ies=True,
       bound=f.bound,
-      columns=hit_cols,
       counts=sources.counts_of(f, sources.HIT_CAP),
     ),
   )
@@ -2561,7 +2549,6 @@ def make_gi_light_evaluators():
     bound=f.bound,
     shadow_samples=2,
     shadow_pass=_noop_shadow_pass,
-    specular_curve=True,
     specular_weight=True,
     tinted=True,
     clearcoat=f.clearcoat,
@@ -2579,7 +2566,6 @@ def make_gi_light_evaluators():
       has_spot=True,
       ies=True,
       bound=f.bound,
-      columns=(-1, -1),
       counts=sources.STATIC,
     ),
   )
@@ -2610,7 +2596,7 @@ def _make_fast_punctual_helpers():
 
 
 @functools.cache
-def make_fast_direct_shaper(*, counted: bool = False):
+def make_fast_direct_shaper():
   """Returns cached `shade_direct_fast` for `WAVEFRONT_FAST_FEATURES` (punctual + headlight only;
   zero culling, light-cap, budget, IES, fuzz, clearcoat, or LTC area-light code)."""
   entries_fn, is_head_fn, light_at_fn, with_head_fn, term_fn = _make_fast_punctual_helpers()
@@ -2644,8 +2630,6 @@ def make_fast_direct_shaper(*, counted: bool = False):
     head_c = wp.vec3(0.0)
     wrote_direct = bool(False)
     last = lit.nlight
-    if wp.static(counted):
-      counters.add(geo, worldid, wp.static(counters.LIGHTS), last)
     n_extra = entries_fn(lit, head)
     for j in range(last + n_extra):
       li = wp.static(punctual.HEADLIGHT)
@@ -2657,8 +2641,6 @@ def make_fast_direct_shaper(*, counted: bool = False):
       if is_h:
         head_c = c
         continue
-      if wp.static(counted):
-        counters.term(geo, worldid, wp.static(counters.LIGHT_TERMS), c, caster)
       if shadowed and caster and _shadow_worth_tracing(c):
         if direct_shadow != 0 and not wrote_direct:
           wrote_direct = _emit_single_direct_punctual_shadow(
@@ -2785,7 +2767,6 @@ def _use_refl_bvh_cluster(
 def _make_shade_hit_direct(  # noqa: C901, PLR0915 (unified fast/full reflection-hit direct light shaper)
   *,
   fast: bool,
-  counted: bool,
   entries_fn,
   is_head_fn,
   light_at_fn,
@@ -2801,7 +2782,7 @@ def _make_shade_hit_direct(  # noqa: C901, PLR0915 (unified fast/full reflection
   """Unified reflection-hit direct light shaper (`fast=True` punctual-only, `False` full)."""
 
   @wp.func
-  def shade_hit_direct_and_queue(  # noqa: C901, PLR0915 (reflection-hit direct light loop)
+  def shade_hit_direct_and_queue(
     # Model:
     geo: WavefrontGeo,
     lit: Lights,
@@ -2836,8 +2817,6 @@ def _make_shade_hit_direct(  # noqa: C901, PLR0915 (unified fast/full reflection
     if wp.static(fast):
       first = int(0)
       last = lit.nlight
-      if wp.static(counted):
-        counters.add(geo, worldid, wp.static(counters.HIT_LIGHTS), last)
     else:
       ctx = ctx_fn(lit, lobes, normal, view, nov)  # pyrefly: ignore[not-callable]
       rough_cluster = _use_refl_bvh_cluster(geo, lit, ray_scale, vndf_exposure, spread)
@@ -2847,11 +2826,8 @@ def _make_shade_hit_direct(  # noqa: C901, PLR0915 (unified fast/full reflection
       rest = wp.vec3(0.0)
       if rough_cluster:
         profiled = (lit.bits & wp.static(toggles.CLASS_IES)) != 0
-        rest, n_cheap = refl_bvh_irrad(lit, worldid, point, normal, profiled)  # pyrefly: ignore[not-callable]
+        rest, _n_cheap = refl_bvh_irrad(lit, worldid, point, normal, profiled)  # pyrefly: ignore[not-callable]
         last = lit.extras[0].bvh_ndir
-        if wp.static(counted):
-          counters.add(geo, worldid, wp.static(counters.HIT_CHEAP), n_cheap)
-          counters.add(geo, worldid, wp.static(counters.HIT_LIGHTS), last)
       else:
         slots, first, last, rest = hit_begin(geo, lit, worldid, point, normal)  # pyrefly: ignore[not-callable]
     n_extra = entries_fn(lit, head)
@@ -2873,8 +2849,6 @@ def _make_shade_hit_direct(  # noqa: C901, PLR0915 (unified fast/full reflection
       if is_h:
         head_c = c
         continue
-      if wp.static(counted):
-        counters.term(geo, worldid, wp.static(counters.HIT_LIGHT_TERMS), c, caster)
       traced = sun_shadow and caster and _shadow_worth_tracing(c) and light.type == wp.static(punctual.LIGHT_DIRECTIONAL)
       if traced:
         c_sh = clamp_fn(c, vndf_exposure) if vndf_exposure > 0.0 else c
@@ -2920,13 +2894,12 @@ def _make_shade_hit_direct(  # noqa: C901, PLR0915 (unified fast/full reflection
 
 
 @functools.cache
-def make_fast_hit_direct_shaper(*, counted: bool = False):
+def make_fast_hit_direct_shaper():
   """Returns cached `shade_hit_direct_fast` for `WAVEFRONT_FAST_FEATURES` (punctual + headlight
   only at reflection hits; zero `hit_source`, `area_eval`, IES, or `LayeredMaterials`)."""
   entries_fn, is_head_fn, light_at_fn, with_head_fn, term_fn = _make_fast_punctual_helpers()
   return _make_shade_hit_direct(
     fast=True,
-    counted=counted,
     entries_fn=entries_fn,
     is_head_fn=is_head_fn,
     light_at_fn=light_at_fn,
@@ -2937,12 +2910,12 @@ def make_fast_hit_direct_shaper(*, counted: bool = False):
 
 
 @functools.cache
-def make_direct_shapers(*, counted: bool = False):  # noqa: C901, PLR0915  # builds lean + budgeted direct light helpers
+def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted direct light helpers
   """Returns cached `(shade_direct_lean, shade_direct_budgeted, shade_hit_direct)` where
   `shade_direct_lean` allocates zero `_Budget*` local arrays and `shade_direct_budgeted` is used
   only by the separate lazy `shade_primary_budgeted` / `shade_layer_budgeted` kernels (no
   `inline=False` ABI stack frame)."""
-  area_eval, cam_source, hit_source, head_entries = make_light_evaluators(counted=counted)
+  area_eval, cam_source, hit_source, head_entries = make_light_evaluators()
   cam_begin, cam_light_of, cam_rem = cam_source.begin, cam_source.light_of, cam_source.remainder
   entries_fn, is_head_fn, light_at_fn, with_head_fn = (
     head_entries.entries,
@@ -3028,8 +3001,6 @@ def make_direct_shapers(*, counted: bool = False):  # noqa: C901, PLR0915  # bui
       if is_h:
         head_c = c
         continue
-      if wp.static(counted):
-        counters.term(geo, worldid, wp.static(counters.LIGHT_TERMS), c, caster)
       total_unsh += c
       if shadowed and caster and _shadow_worth_tracing(c):
         w_ray = wp.cw_mul(c, layer_scale)
@@ -3203,8 +3174,6 @@ def make_direct_shapers(*, counted: bool = False):  # noqa: C901, PLR0915  # bui
       if is_h:
         head_c = c
         continue
-      if wp.static(counted):
-        counters.term(geo, worldid, wp.static(counters.LIGHT_TERMS), c, caster)
       total_unsh += c
       if caster and _shadow_worth_tracing(c):
         casters += c
@@ -3379,7 +3348,6 @@ def make_direct_shapers(*, counted: bool = False):  # noqa: C901, PLR0915  # bui
   )
   shade_hit_direct_and_queue = _make_shade_hit_direct(
     fast=False,
-    counted=counted,
     entries_fn=entries_fn,
     is_head_fn=is_head_fn,
     light_at_fn=light_at_fn,

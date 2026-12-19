@@ -396,7 +396,7 @@ def test_p0_8_tinted_shadows_false_produces_grayscale_shadow() -> None:
 
 def test_p0_21_p1_1_sw_inline_fast_dispatch_gates() -> None:
   """`FAST`-preset scenes with shiny/mirror materials qualify for SW inline fast (inverted
-  `not r.enabled` fixed), while ray DoF, ray rolling shutter, RTAO, `shadow_samples > 8`, and
+  `not r.enabled` fixed), while ray DoF, ray rolling shutter, `shadow_samples > 8`, and
   `light_cap > 8` with `nlight > 8` fall through cleanly."""
   b = rw.SceneBuilder()
   mirror = b.add_material(rw.Material(base_color=(0.9, 0.9, 0.9), specular_roughness=0.05, base_metalness=1.0))

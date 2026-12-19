@@ -50,7 +50,6 @@ from raywarp.scene.model.types import (
 
 # raywarp's extension inputs on a MaterialX surface shader prim (applied after conversion).
 EXT_INPUTS: Final = ("ext:wrap", "ext:anisotropy_rotation")
-DETAIL_NORMAL: Final = "geometry_detail_normal"
 # Marker UdimSet used during read-only `can_convert` probing without touching disk.
 _PROBE_UDIM: Final = UdimSet(template="<probe>", tiles=(((0, 0), "<probe>"),), fill=(0.0, 0.0, 0.0, 1.0))
 
@@ -922,8 +921,8 @@ def _read_unlit(b: _Builder) -> None:
 
 
 # Exact MaterialX inputs handled by each direct surface reader (any other authored/connected
-# non-`ext:` / non-`DETAIL_NORMAL` input causes `can_convert` to return `False` so `materialx.py`
-# handles or validates & reports it with zero silent ignores).
+# non-`ext:` input causes `can_convert` to return `False` so `materialx.py` handles or validates
+# & reports it with zero silent ignores).
 _OPEN_PBR_HANDLED: Final = frozenset({
   "base_weight",
   "base_color",
@@ -1014,9 +1013,9 @@ _UNLIT_HANDLED: Final = frozenset({
 
 def _has_unhandled_inputs(inputs: dict[str, UsdShade.Input], handled: frozenset[str]) -> bool:
   """Whether `inputs` contains any authored/connected MaterialX input outside `handled` and
-  raywarp's `ext:*` / `DETAIL_NORMAL` extension inputs."""
+  raywarp's `ext:*` extension inputs."""
   for name, inp in inputs.items():
-    if name in handled or name == DETAIL_NORMAL or name.startswith("ext:"):
+    if name in handled or name.startswith("ext:"):
       continue
     if inp.GetAttr().HasAuthoredValue() or inp.HasConnectedSource():
       return True
@@ -1071,9 +1070,8 @@ def convert(ctx: ShadeContext, shader: UsdShade.Shader) -> tuple[Material, MeshN
 
 def extensions(ctx: ShadeContext, shader: UsdShade.Shader, mat: Material) -> Material:
   """`mat` (a MaterialX surface's conversion) with raywarp's extension inputs of the surface
-  prim: `ext:wrap` / `ext:anisotropy_rotation` constants (RaywarpExt), and `geometry_detail_normal`
-  when it is a normal map of one image (`ND_normalmap*` over `ND_image_vector3` /
-  `ND_tiledimage_vector3`: the core's detail normal, combined by RNM); another graph is reported."""
+  prim: `ext:wrap` / `ext:anisotropy_rotation` constants (RaywarpExt)."""
+  del ctx
   inputs = {i.GetBaseName(): i for i in shader.GetInputs()}
   for key in EXT_INPUTS:
     value = util.producing(inputs[key])[0] if key in inputs else None
@@ -1081,50 +1079,4 @@ def extensions(ctx: ShadeContext, shader: UsdShade.Shader, mat: Material) -> Mat
       field = key.removeprefix("ext:")
       x = util.as_float(value)
       mat = set_ext(mat, **{field: min(max(x, 0.0), 1.0) if field == "wrap" else x})
-  if DETAIL_NORMAL in inputs:
-    ref = _detail_normal(ctx, inputs[DETAIL_NORMAL])
-    if ref is None:
-      ctx.report.drop("mtlx.geometry_detail_normal(not a normal map of one image)", shader.GetPrim())
-    else:
-      extras = mat.extras or OpenPbrExtras()
-      items = (*(t for t in extras.textures if t[0] != DETAIL_NORMAL), (DETAIL_NORMAL, ref))
-      textures = tuple(sorted(items, key=lambda t: t[0]))
-      mat = dataclasses.replace(mat, extras=dataclasses.replace(extras, textures=textures))
   return mat
-
-
-def _report_unread_detail(ctx: ShadeContext, prim: Usd.Prim, inputs: dict[str, UsdShade.Input], read: set[str]) -> None:
-  """Reports the authored inputs of a detail-normal node that are not read (the map is sampled
-  with REPEAT wrapping, UV set 0 and a tangent-space unpack): `mtlx.detail_normal.<node>.<name>`."""
-  node = str(UsdShade.Shader(prim).GetShaderId() or prim.GetName())
-  for name, inp in inputs.items():
-    if name not in read and (inp.GetAttr().HasAuthoredValue() or inp.HasConnectedSource()):
-      ctx.report.drop(f"mtlx.detail_normal.{node}.{name}", prim)
-
-
-def _detail_normal(ctx: ShadeContext, inp: UsdShade.Input) -> TextureRef | None:
-  """The detail normal map of a `normalmap` over one (tiled) image (None: another graph); the
-  inputs it does not read are reported (`_report_unread_detail`)."""
-  attr = util.connected_output(inp)
-  if attr is None or not str(UsdShade.Shader(attr.GetPrim()).GetShaderId() or "").startswith("ND_normalmap"):
-    return None
-  nm = util.shader_inputs(attr.GetPrim())
-  image = util.connected_output(nm["in"]) if "in" in nm else None
-  node_id = str(UsdShade.Shader(image.GetPrim()).GetShaderId() or "") if image is not None else ""
-  if image is None or node_id not in ("ND_image_vector3", "ND_tiledimage_vector3"):
-    return None
-  ins = util.shader_inputs(image.GetPrim())
-  path = util.asset_path(util.input_value(ins, "file"))
-  texture = ctx.texture(path, Slot.GEOMETRY_NORMAL, ColorSpace.LIN_REC709, (Wrap.REPEAT, Wrap.REPEAT)) if path else NO_TEXTURE
-  if texture == NO_TEXTURE:
-    return None
-  read = {"file", "uvtiling", "uvoffset"} if node_id.startswith("ND_tiled") else {"file"}
-  _report_unread_detail(ctx, image.GetPrim(), ins, read)
-  _report_unread_detail(ctx, attr.GetPrim(), nm, {"in", "scale"})
-  scale = util.input_floats(nm, "scale", (1.0,))
-  sx, sy = (scale[0], scale[0]) if len(scale) == 1 else (scale[0], scale[1])
-  bias_scale = normal_map.unpack((sx, sy))
-  tile = util.input_floats(ins, "uvtiling", (1.0, 1.0)) if node_id.startswith("ND_tiled") else (1.0, 1.0)
-  offset = util.input_floats(ins, "uvoffset", (0.0, 0.0)) if node_id.startswith("ND_tiled") else (0.0, 0.0)
-  xform = ((tile[0], 0.0, -offset[0]), (0.0, tile[1], -offset[1]))
-  return TextureRef(texture, scale=bias_scale[0], bias=bias_scale[1], uv_xform=xform)

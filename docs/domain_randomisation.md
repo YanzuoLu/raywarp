@@ -80,7 +80,7 @@ Rules:
 | appearance stays shared | colours, materials, textures, lights, cameras and the environment never copy geometry. Pose, size and mesh fields give the instance one copy per world; `visible` keeps it shared. |
 | write device arrays in a training loop | `.assign(warp_array)` copies on the device. `.assign(numpy)` uploads first. Draw values with torch or Warp, or write `wp.to_torch(table)` in place. |
 | values are checked | ids are clamped and reported. NaN, infinite or out-of-range floats raise at the next render, naming the field. The check never synchronises. |
-| episode resets | call `r.reset_worlds(ids_or_mask)` (or `r.reset_history(mask)`) for re-randomised worlds: resets motion, auto exposure, GI relight, sensor noise, TAA/TSR, SVGF & RTAO cleanly with zero host syncs; static material DR without motion is also protected by SVGF `prev_mat` + coherent-shift rejection ([robotics](robotics.md#reset-episode-temporal-state-rendererreset_worlds)) |
+| episode resets | call `r.reset_worlds(ids_or_mask)` (or `r.reset_history(mask)`) for re-randomised worlds: resets motion, auto exposure, GI relight, sensor noise, TAA/TSR & SVGF cleanly with zero host syncs; static material DR without motion is also protected by SVGF `prev_mat` + coherent-shift rejection ([robotics](robotics.md#reset-episode-temporal-state-rendererreset_worlds)) |
 
 To share one prepared array with a simulator or several renderers, declare the field, then
 `r.bind_per_world(field, array)`. The array must match the table's shape, dtype and device.

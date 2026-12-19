@@ -1,7 +1,7 @@
 """Render kernels and shared shading device-func factories.
 
   abi            the kernel ABI: `Features`, the output word, the kernel input structs, tables,
-                 toggles and counters
+                 toggles
   generic        the general-kernel specialisation; `native`: the native builtins (BVH node reads,
                  OptiX intrinsics)
   lighting       direct lighting: one light's BRDF, the light loops (shadow rays:

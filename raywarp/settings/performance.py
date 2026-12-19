@@ -1,7 +1,7 @@
 """The `performance` settings group: which kernel build serves the scene, which ray traversal
 backend runs, and when the acceleration structures rebuild; none of it changes the pixels. Pure
-launch tuning (block size, register caps, BVH builder, micromaps, validation cadence) and the
-debug counters build are not settings: `core/pipeline/platform/tuning.py`."""
+launch tuning (block size, register caps, BVH builder, micromaps, validation cadence) is not in
+settings: `core/pipeline/platform/tuning.py`."""
 
 from __future__ import annotations
 

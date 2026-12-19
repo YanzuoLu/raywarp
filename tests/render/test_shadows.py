@@ -11,7 +11,6 @@ import pytest
 from conftest import caster_transmittance, disc_visible_fraction, render_host, required
 
 import raywarp as rw
-from raywarp.core.pipeline.platform import tuning
 
 
 def _xform(pos: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> np.ndarray:
@@ -101,22 +100,19 @@ ZERO_RADIUS_XML = """
 """
 
 
-def test_zero_radius_light_traces_one_shadow_ray(scene):
-  """P6: a point light without a bulb radius traces one shadow ray whatever `shadow_samples`
-  (its rays would all be the same): the hard shadow, at the cost of one sample. Counted with the
-  performance counters (shadow rays per pixel), not timed."""
+def test_zero_radius_light_matches_single_shadow_sample(scene):
+  """P6: a point light without a bulb radius produces the same hard shadow whatever
+  `shadow_samples` (its rays would all be the same)."""
 
-  def render(n: int) -> tuple[np.ndarray, float]:
-    with tuning.override(counters=True):
-      s = scene(
-        ZERO_RADIUS_XML, cam_res=(32, 32), shadows=rw.settings.Shadows(samples=n), outputs=rw.Outputs.of("hdr")
-      ).render()
-    return s.hdr().copy(), s.r.counters()["shadow_rays"]
+  def render(n: int) -> np.ndarray:
+    s = scene(
+      ZERO_RADIUS_XML, cam_res=(32, 32), shadows=rw.settings.Shadows(samples=n), outputs=rw.Outputs.of("hdr")
+    ).render()
+    return s.hdr().copy()
 
-  hard, rays1 = render(1)
-  soft, rays16 = render(16)
+  hard = render(1)
+  soft = render(16)
   np.testing.assert_allclose(soft, hard, atol=1e-6)
-  assert 0.0 < rays1 <= 1.0 and rays16 == rays1, (rays1, rays16)  # one ray per lit pixel, not 16
 
 
 def test_fixed_area_samples_are_shifted_per_pixel():
@@ -268,21 +264,6 @@ def test_a_translucent_caster_attenuates_once(caster):
   caster attenuates a shadow ray once, its transmittance 0.6, whether a closed single-sided pane
   (two faces on the ray), a two-sided sheet or a solid cylinder."""
   assert caster_transmittance(caster, "software") == pytest.approx(0.6, rel=0.02)
-
-
-def test_a_caster_of_no_light_takes_no_shadow_ray():
-  """A light whose unshadowed term at the point is 0 (a black, specular-free floor: a zero BSDF)
-  takes no budgeted caster slot and so no shadow ray (`shadow_budget`: a slot used to start at
-  luminance -1, which 0 beat)."""
-  b = rw.SceneBuilder()
-  black = b.add_material(rw.Material(base_color=(0.0, 0.0, 0.0), specular_weight=0.0, specular_roughness=1.0))
-  b.add_instance("box", size=(3.0, 3.0, 0.05), material=black, xform=_xform((0.0, 0.0, -0.05)))
-  for x in (-1.0, -0.6, -0.2, 0.2, 0.6, 1.0):  # beyond the small light loop (every light traced)
-    b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=5.0e4, radius=0.05, xform=_xform((x, 0.0, 1.2))))
-  settings = {"lighting": rw.settings.Lights(area_lights="point"), "shadows": rw.settings.Shadows(max_casters=1)}
-  with tuning.override(counters=True):
-    r = render_host(b.build(), (0.0, 0.0, 2.0), fovy=40.0, res=8, settings=settings)
-  assert r.counters()["shadow_rays"] == 0.0
 
 
 @pytest.mark.parametrize("half", [1.0e2, 1.0e4])

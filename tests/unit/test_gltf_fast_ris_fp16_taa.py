@@ -19,7 +19,6 @@ from PIL import Image
 import raywarp as rw
 from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_HDR, FlowStatus
 from raywarp.core.kernels.abi.structs import WANT_RGB, Lens, OutputArrays, OutputTable
-from raywarp.core.pipeline.platform import tuning
 from raywarp.core.post.aa import taa as taa_lib
 from raywarp.core.post.temporal.state import TEMPORAL_TAA, Temporal
 from raywarp.core.shade.lights import bvh as bvh_lib
@@ -448,15 +447,12 @@ def test_light_bvh_ris_render_energy_winners_and_16_light_untouched() -> None:
       r_ref.camera_pose.assign(pose)
       r_ref.render()
       ref_hdr = required(r_ref.outputs.hdr).numpy()[0, 0].copy()
-    with tuning.override(counters=True):
-      with rw.Renderer(gpu128, nworld=1, cameras=[cam], resolution=(16, 16), settings=ris_s) as r_ris:
-        r_ris.camera_pose.assign(pose)
-        r_ris.render()
-        ris_hdr = required(r_ris.outputs.hdr).numpy()[0, 0].copy()
-        c = r_ris.counters()
+    with rw.Renderer(gpu128, nworld=1, cameras=[cam], resolution=(16, 16), settings=ris_s) as r_ris:
+      r_ris.camera_pose.assign(pose)
+      r_ris.render()
+      ris_hdr = required(r_ris.outputs.hdr).numpy()[0, 0].copy()
+      assert r_ris.context().light_bvh is not None
     assert np.isfinite(ris_hdr).all()
-    assert c["lights"] <= 8.0 + 1e-6, f"expected <= max_exact (8) exact lights/px, got {c['lights']}"
-    assert c["cheap"] < 128.0, f"expected sublinear BVH leaf evals (< 128), got {c['cheap']}"
     np.testing.assert_allclose(ris_hdr.mean(axis=(0, 1)), ref_hdr.mean(axis=(0, 1)), rtol=0.05)
     # Deterministic Barnes-Hut cut must have zero salt-and-pepper grain (strict per-pixel RMSE).
     rel_rmse = float(np.sqrt(np.mean((ris_hdr - ref_hdr) ** 2)) / max(float(ref_hdr.mean()), 1e-6))
@@ -478,12 +474,10 @@ def test_light_bvh_ris_render_energy_winners_and_16_light_untouched() -> None:
       r0.render()
       h0 = required(r0.outputs.hdr).numpy().copy()
     np.testing.assert_array_equal(h_auto, h0)
-    with tuning.override(counters=True):
-      with rw.Renderer(gpu16, nworld=1, cameras=[cam], resolution=(12, 12), settings=s16_on) as r1:
-        r1.camera_pose.assign(pose)
-        r1.render()
-        c16 = r1.counters()
-    assert c16["lights"] == 4.0 and c16["cheap"] == 16.0
+    with rw.Renderer(gpu16, nworld=1, cameras=[cam], resolution=(12, 12), settings=s16_on) as r1:
+      r1.camera_pose.assign(pose)
+      r1.render()
+      assert np.isfinite(required(r1.outputs.hdr).numpy()).all()
 
 
 # -------------------------------------------------------------------------------------------------

@@ -49,13 +49,13 @@ MuJoCo Warp, mjlab, Isaac Lab and plain USD / glTF files have a snippet like thi
 - **Three built-in presets, Opt-In Neural TSR & two rendering tiers.** `RenderSettings.fast()`,
   `RenderSettings.balanced()` (OpenPBR 1.1.1 + **TAA-16** + Pre-TAA Contact AO + **SVOPP GI & HW-3D
   AO** + Linear Basis GI `gi.basis=True` with 0 relight rays + zero-sync GPU `LightBVH.refit` +
-  Local Probes + Multi-Lobe HDRI + PBR Neutral), and `RenderSettings.quality()` (**AgX Punchy** +
+  Multi-Lobe HDRI + PBR Neutral), and `RenderSettings.quality()` (**AgX Punchy** +
   TAA-16 + 2-ray `penumbra` + sun-shadowed reflections + **`K007` fused HDR bloom**), plus opt-in
-  pure-Warp **Neural TSR** (`2,384 B` FP16) and an **Opt-In Stochastic + SVGF Tier** (RTAO, VNDF
+  pure-Warp **Neural TSR** (`2,384 B` FP16) and an **Opt-In Stochastic + SVGF Tier** (VNDF
   glossy reflections, Thin-Lens Ray DoF) with per-world `r.reset_worlds(ids)` determinism.
 - **Physically based.** OpenPBR Surface 1.1.1 (F82 conductor Fresnel, `coat_darkening`, anisotropic
-  spec AA, nested & submerged dielectrics, thin-walled & volumetric SSS, multi-UV, procedural
-  weathering, geometric displacement, batched liquid meshing) across MJCF, UsdPreviewSurface, MDL,
+  spec AA, nested & submerged dielectrics, thin-walled & volumetric SSS, multi-UV,
+  geometric displacement, batched liquid meshing) across MJCF, UsdPreviewSurface, MDL,
   MaterialX (with direct pxr reader), and direct stdlib glTF 2.0 / GLB.
 - **Broad robotics ecosystem.** Native adapters for Newton + USD, MuJoCo Warp (plus
   `mujoco.from_usd`), mjlab, Isaac Lab & NVIDIA RoboLab (`patch_env_cfg`), AirSim, OpenFlyV2, and
@@ -88,7 +88,7 @@ float16 layouts for training are written directly by the renderer
 ## Per-world randomisation
 
 Materials, textures, live GPU `DynamicTexture` feeds, projected OBB decals (`set_decals`),
-multi-world 3D LUT banks (`set_lut`), procedural weathering, lights, environment maps, Linear Basis
+multi-world 3D LUT banks (`set_lut`), lights, environment maps, Linear Basis
 GI (`gi.basis=True`, 0 relight rays), exposure, height fog, cameras, lens distortion, visibility
 and prop poses vary per world. Nothing recompiles, and a captured CUDA graph keeps replaying
 ([domain randomisation](domain_randomisation.md)).
@@ -109,11 +109,11 @@ linear-HDR motion blur) and stereo/ToF depth models
 
 Point, spot (with IES & gobos), textured rect/area lights, window portals, zero-sync GPU
 `LightBVH.refit`, light/shadow linking, multi-lobe HDRI, Ambient Cube (`gi.basis=False`) & Linear
-Basis GI (`gi.basis=True`), local parallax probes and height fog ([scenes](scenes.md)). OpenPBR
+Basis GI (`gi.basis=True`), and height fog ([scenes](scenes.md)). OpenPBR
 Surface 1.1.1 (F82 Fresnel, `coat_darkening`, nested & submerged dielectrics, thin-walled &
-volumetric SSS, multi-UV, clear coat, glass, procedural weathering, batched liquid meshing).
+volumetric SSS, multi-UV, clear coat, glass, batched liquid meshing).
 Linear-HDR post-processing (Pre-TAA Contact AO, AgX Punchy / PBR Neutral tone mapping, `K007` fused
-Bloom, Masked Burley SSS, Post/Ray DoF, 3D LUTs) and FXAA / TAA-16 / Neural TSR / SVGF denoising.
+Bloom, Masked Burley SSS, Post/Ray DoF, 3D LUTs) and TAA-16 / Neural TSR / SVGF denoising.
 Default frames are completely noise-free and deterministic; opt-in temporal passes reset cleanly per
 world via `r.reset_worlds(ids)` ([settings](settings.md)).
 

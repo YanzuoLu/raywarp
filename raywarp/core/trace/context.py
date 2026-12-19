@@ -18,8 +18,7 @@ from typing import TYPE_CHECKING, Literal, final
 import numpy as np
 import warp as wp
 
-from raywarp._base.types import OPTICS_ROWS, UV_IDENTITY, TexRole, uv_xform
-from raywarp.core.kernels.abi import counters
+from raywarp._base.types import OPTICS_ROWS, TexRole
 from raywarp.core.kernels.abi.output_layout import OUT_SEG_SEMANTIC
 from raywarp.core.kernels.abi.rays import ray_floors, scene_extent
 from raywarp.core.outputs.render_outputs import OutputTables
@@ -35,7 +34,6 @@ from raywarp.core.shade.lights.pack import LightPack, sun_discs
 from raywarp.core.shade.lights.portals import PortalTable, upload_portals
 from raywarp.core.shade.lights.punctual import falloff_floor_for_extent
 from raywarp.core.shade.materials.material import LayerConstants, SurfaceExt, default_surface_ext
-from raywarp.core.shade.reflections.local_probes import LocalProbeSet, LocalProbeTable, no_local_probes
 from raywarp.scene.model.types import LightId
 
 if TYPE_CHECKING:
@@ -116,8 +114,6 @@ class RendererTables:
       the Renderer at the start of each frame).
     sun_discs: per environment map, its sun's disc as the background draws it
       (`light_pack.sun_discs`).
-    counters: (nworld, NCOUNTER) light-cost counters (`kernels/abi/counters.py`; written by
-      Features.counters builds only).
     mesh_used: the meshes with their own BLAS / GAS in this Renderer's structures
       (`Meshes.used_now` at construction; None: every mesh); its validation checks the same mask.
     grading: the display transform's per-world look rows (`post/grading/transform.py`).
@@ -142,7 +138,6 @@ class RendererTables:
   ray_floor: wp.array[float, [int]]
   falloff_floor: float
   no_gi: gi_lib.Volume
-  no_local_probes: wp.array[LocalProbeTable, [int]]
   portals: PortalTable
   light_extras: wp.array[LightExtras, [int]]
   light_link_dev: wp.array[wp.uint64, [int]]
@@ -156,7 +151,6 @@ class RendererTables:
   launch_worlds: wp.array[int, [int]]
   light_pack: LightPack
   sun_discs: tuple[wp.array[wp.vec4, [int]], wp.array[wp.vec3, [int]]]
-  counters: wp.array[wp.int64, [int, int]]
   no_diffuse_source: wp.array[wp.vec2, [int]]
   material_shading: wp.array[int, [int]]
   no_surface_ext: wp.array[SurfaceExt, [int, int]]
@@ -181,13 +175,11 @@ class RendererTables:
     rows = [LayerConstants() for _ in range(m)]
     host = scene.layers
     for i, row in enumerate(rows):
-      row.detail_uv = uv_xform(*UV_IDENTITY.reshape(-1))
       row.ext = default_surface_ext()
       if host is not None and i < len(host.flags):
         row.coat_darkening = float(host.coat_darkening[i])
         row.wrap = float(host.wrap[i])
         row.wrap_tint = wp.vec3(*host.wrap_tint[i].tolist())
-        row.detail_uv = uv_xform(*host.detail_uv[i].reshape(-1).tolist())
         row.flags = int(host.flags[i])
     tangent = host.mesh_tangent if host is not None and host.mesh_tangent is not None else np.zeros(0, np.uint32)
     self.layers = (
@@ -325,7 +317,6 @@ class RendererTables:
       ray_floor=wp.array(ray_floors(scene.bound_radius, scene.init_pose.pos, types), dtype=float, device=device),
       falloff_floor=falloff_floor_for_extent(scene_extent(scene.bound_radius, scene.init_pose.pos, types)),
       no_gi=gi_lib.empty_volume(device),
-      no_local_probes=no_local_probes(device),
       portals=upload_portals(scene.portals, device),
       light_extras=light_extras,
       light_link_dev=ll_dev,
@@ -340,7 +331,6 @@ class RendererTables:
         nlight, scene.environment.suns, ies=scene.ies, visible=scene.light_visible, tex_ids=scene.light_tex_id, device=device
       ),
       sun_discs=sun_discs(scene.environment.suns, scene.environment.maps.scale.shape[0], device),
-      counters=wp.zeros((nworld, counters.NCOUNTER), dtype=wp.int64, device=device),
       mesh_used=scene.meshes.used_now(),
       grading=Grading(device, nworld),
     )
@@ -400,7 +390,6 @@ class FrameContext[S]:
   light_grid: Grid | None
   light_bvh: LightBVH | None = None
   gi: gi_lib.ProbeVolume | None
-  local_probes: LocalProbeSet | None = None
   background: wp.vec3
   per_world_fields: frozenset[str]
   generation: tuple[int, int]

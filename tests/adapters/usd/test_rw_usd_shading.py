@@ -259,7 +259,7 @@ def test_unreal_mdl_body_is_evaluated(tmp_path, ue4):
   # The thresholded opacity mask bakes to 0 / 1 texels: a cut-out; two_sided is thin_walled.
   assert m.ext.alpha_mode == rw.scene.AlphaMode.MASK and m.texture(S.GEOMETRY_OPACITY) is not None
   assert m.geometry_thin_walled
-  assert m.ext.flags & rw.scene.MaterialFlags.SPECULAR_CURVE  # custom_curve_layer specular (F90 = s (1 - r))
+  assert m.ext.flags & rw.scene.MaterialFlags.DIELECTRIC_SPECULAR_LEVEL
   assert builder.report.counts["mdl.distilled"] == 1
 
 
@@ -485,7 +485,7 @@ def test_unreal_translucent_and_an_unknown_argument(tmp_path, ue4):
   # An unknown function does not compile: the material is ERROR, reported.
   assert material_of(builder, "/Looks/Odd").base_color == ERROR.base_color
   assert any(k.startswith("mdl.load_failed:MI_Odd") for k in builder.report.dropped)
-  assert glass.ext.flags & rw.scene.MaterialFlags.SPECULAR_CURVE
+  assert glass.ext.flags & rw.scene.MaterialFlags.DIELECTRIC_SPECULAR_LEVEL
 
 
 def test_unknown_mdl_material_is_an_error(tmp_path, sdk):

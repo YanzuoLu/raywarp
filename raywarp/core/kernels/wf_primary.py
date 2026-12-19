@@ -17,7 +17,7 @@ import warp as wp
 
 from raywarp._base.types import LayerFlag
 from raywarp.core.kernels import first_hit, layer, surface
-from raywarp.core.kernels.abi import counters, toggles
+from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.output_layout import (
   OUT_ALBEDO,
   OUT_ALPHA,
@@ -253,7 +253,7 @@ def _minimal_inst_hit(gi: int) -> Hit:
 
 
 @functools.cache
-def make_shade_primary_fast(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, PLR0915 (lean Stage 2 fast kernel factory)
+def make_shade_primary_fast() -> wp.Kernel:  # noqa: C901, PLR0915 (lean Stage 2 fast kernel factory)
   """Lean Stage 2 Wavefront primary shading kernel for standard opaque PBR + 1-lobe clearcoat
   scenes (`Materials`, zero OpenPBR coat_layer/fuzz/aniso/glass/layers/budget/area/IES/culling/
   flex/visible-lights/unlit/surface_ext code; 0-idiv 4D launch; 1-elem device table pointers)."""
@@ -266,7 +266,7 @@ def make_shade_primary_fast(*, counted: bool = False) -> wp.Kernel:  # noqa: C90
   write_hit = first_hit.make_write_hit(f)
   display_fn = make_display(graded=False)
   eval_primary_ray, eval_pixel_cone = make_camera_dispatch()
-  shade_direct_fast = make_fast_direct_shaper(counted=counted)
+  shade_direct_fast = make_fast_direct_shaper()
 
   @wp.kernel(**wf_kernel_options(max_registers=128))
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
@@ -374,9 +374,6 @@ def make_shade_primary_fast(*, counted: bool = False) -> wp.Kernel:  # noqa: C90
 
     obs_here = sub == 0 and (n_aa == 1 or centred)
 
-    if wp.static(counted):
-      counters.add(geo, worldid, wp.static(counters.SAMPLES), 1)
-
     if gi == -1:
       bg_rad = bg_fn(env, p, worldid, direction, spread, True)
       if chunk.fused_display != 0:
@@ -414,8 +411,6 @@ def make_shade_primary_fast(*, counted: bool = False) -> wp.Kernel:  # noqa: C90
       return
 
     hit = decode_vis_hit_raw(geo, mats, v_cur, worldid, origin, direction)
-    if wp.static(counted):
-      counters.add(geo, worldid, wp.static(counters.LAYERS), 1)
     headlight_dir = camera.headlight_dir(pix)
     pixel_seed = seeds.shading_seed(seed[0], worldid, pix.lens.adr, pix.px, pix.py, pix.width)
     if chunk.temporal_frame.shape[0] > 0:
@@ -470,8 +465,6 @@ def make_shade_primary_fast(*, counted: bool = False) -> wp.Kernel:  # noqa: C90
     want_indirect = obs_here and out_on(out.bits, wp.static(OUT_INDIRECT))
     refl_flags = wp.static(SH_FLAG_INDIRECT) if want_indirect else 0
     if base_w > 0.0 and wp.length_sq(base_weight) > 0.0:
-      if wp.static(counted):
-        counters.add(geo, worldid, wp.static(counters.REFLECTION), 1)
       _push_reflect_ray(
         rq,
         refl_cb,
@@ -490,8 +483,6 @@ def make_shade_primary_fast(*, counted: bool = False) -> wp.Kernel:  # noqa: C90
         stream + 1,
       )
     if coat_w > 0.0 and wp.length_sq(coat_weight) > 0.0:
-      if wp.static(counted):
-        counters.add(geo, worldid, wp.static(counters.REFLECTION), 1)
       _push_reflect_ray(
         rq,
         refl_cb,
@@ -592,11 +583,10 @@ def make_shade_primary_fast(*, counted: bool = False) -> wp.Kernel:  # noqa: C90
   return shade_primary_fast
 
 
-def _build_shade_primary(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified factory)
+def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified factory)
   """Builds the unified full Stage 2 primary shading kernel (handling both non-budgeted and top-K
   budgeted shadow paths via runtime `geo.rt.budget > 0`) in its own `module="unique"` module."""
   f = WAVEFRONT_FEATURES
-  counting = counted
   eval_surface = make_eval_surface(f)
   shading_lobes = material.lobes_of(f)
   deferred_indirect = surface.make_deferred_indirect(f, traced=True)
@@ -606,7 +596,7 @@ def _build_shade_primary(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, 
   write_hit = first_hit.make_write_hit(f)
   display_fn = make_display(graded=False)
   eval_primary_ray, eval_pixel_cone = make_camera_dispatch()
-  shade_direct_lean, shade_direct_budgeted, _shade_hit_direct = make_direct_shapers(counted=counting)
+  shade_direct_lean, shade_direct_budgeted, _shade_hit_direct = make_direct_shapers()
 
   @wp.kernel(name="shade_primary", **wf_kernel_options(max_registers=None))
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
@@ -728,9 +718,6 @@ def _build_shade_primary(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, 
     # Observation outputs (sample 0 when spp==1 or centred; center_vis handled separately).
     obs_here = sub == 0 and (n_aa == 1 or centred)
 
-    if wp.static(counting):
-      counters.add(geo, worldid, wp.static(counters.SAMPLES), 1)
-
     # Miss early-out (avoids full VisBuffer decode on sky/background samples).
     if gi == -1:
       vis_hit = False
@@ -830,8 +817,6 @@ def _build_shade_primary(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, 
             sq.shadow_aov[pix_idx] = 1.0
         return
 
-    if wp.static(counting):
-      counters.add(geo, worldid, wp.static(counters.LAYERS), 1)
     headlight_dir = camera.headlight_dir(pix)
     pixel_seed = seeds.shading_seed(seed[0], worldid, pix.lens.adr, pix.px, pix.py, pix.width)
     if chunk.temporal_frame.shape[0] > 0:
@@ -1118,8 +1103,6 @@ def _build_shade_primary(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, 
       if base_w > 0.0:
         w_base = wp.cw_mul(base_weight, layer_scale)
         if wp.length_sq(w_base) > 0.0:
-          if wp.static(counting):
-            counters.add(geo, worldid, wp.static(counters.REFLECTION), 1)
           _push_reflect_ray(
             rq,
             refl_cb,
@@ -1140,8 +1123,6 @@ def _build_shade_primary(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, 
       if coat_w > 0.0:
         w_coat = wp.cw_mul(coat_weight, layer_scale)
         if wp.length_sq(w_coat) > 0.0:
-          if wp.static(counting):
-            counters.add(geo, worldid, wp.static(counters.REFLECTION), 1)
           _push_reflect_ray(
             rq,
             refl_cb,
@@ -1232,10 +1213,10 @@ def _build_shade_primary(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, 
 
 
 @functools.cache
-def make_shade_primary(*, counted: bool = False) -> wp.Kernel:
+def make_shade_primary() -> wp.Kernel:
   """Stage 2 unified full primary shading kernel (supports both non-budgeted and top-K budgeted
   shadow paths at runtime, eliminating the duplicate `shade_primary_budgeted` module compile)."""
-  return _build_shade_primary(counted=counted)
+  return _build_shade_primary()
 
 
 @functools.cache

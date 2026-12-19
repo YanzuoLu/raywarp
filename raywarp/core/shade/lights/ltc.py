@@ -131,7 +131,6 @@ def with_axes(
 @specialize
 def make_frame_func(
   *,
-  specular_curve: bool,
   clearcoat: bool,
   specular_weight: bool = False,
   anisotropy: bool = False,
@@ -143,7 +142,7 @@ def make_frame_func(
   """make_frame(lit, lobes, normal, view, nov) -> Frame (`lit`: any light struct with the LTC
   tables).
 
-  `specular_curve` / `specular_weight`: F90 from the lobes; `clearcoat`: the coat lobe's LTC too;
+  `specular_weight`: F90 from the lobes; `clearcoat`: the coat lobe's LTC too;
   `anisotropy`, `coat_normal`, `coat_layer`, `fuzz`: the layered lobes' Features (the specular
   lobe's bent axes, the coat's own normal and IOR, the view for the fuzz lobe). `bound`
   (Features.bound): the coat and layers class bits read the build word's material copy
@@ -179,7 +178,7 @@ def make_frame_func(
     fr.minv = wp.mat33(m[0], 0.0, m[1], 0.0, m[2], 0.0, m[3], 0.0, 1.0)
     f0 = lobes.f0
     f90 = wp.vec3(1.0)
-    if wp.static(specular_curve or specular_weight):
+    if wp.static(specular_weight):
       f90 = lobes.f90
     spec_f = f0 * mag[0] + (f90 - f0) * mag[1]
     if lobes.has_f82_tint:

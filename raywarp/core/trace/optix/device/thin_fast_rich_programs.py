@@ -136,13 +136,12 @@ from raywarp.core.shade.lights import ranking as light_ranking
 from raywarp.core.shade.lights import visible as visible_lights
 from raywarp.core.shade.materials import brdf, evaluate, maps, material, texture
 from raywarp.core.shade.materials import flex as flex_lib
-from raywarp.core.shade.materials.material import LayerConstants, LayeredMaterials, Lobes, Surface, SurfaceExt
+from raywarp.core.shade.materials.material import LayerConstants, LayeredMaterials, Lobes, Surface
 from raywarp.core.shade.materials.octahedral import oct_decode, pack_unit, unpack_unit
 from raywarp.core.shade.materials.shape_normal import face_viewer, make_shape_normal
 from raywarp.core.shade.materials.uv_frame import make_mapped, make_uv_frame
 from raywarp.core.shade.materials.uv_maps import make_taps, make_uv_maps
 from raywarp.core.shade.reflections import fade as refl_fade
-from raywarp.core.shade.reflections import local_probes as local_probes_lib
 from raywarp.core.shade.shadows import budget as shadow_budget
 from raywarp.core.shade.shadows import compaction as shadow_compaction
 from raywarp.core.shade.shadows import penumbra as shadow_penumbra
@@ -430,7 +429,6 @@ _RICH_FEATURES: Final = dataclasses.replace(
   coat_normal=True,
   ies=True,
   light_linking=True,
-  reflection=True,
   glossy=1,
   reflection_shadows=1,
   transparency=True,
@@ -506,7 +504,6 @@ class RichMaterials:
   material_base_metalness: wp.array2d[wp.float32]
   material_specular_roughness: wp.array2d[wp.float32]
   material_reflectance: wp.array2d[wp.float32]
-  material_mirror: wp.array2d[wp.float32]
   instance_shading: wp.array2d[wp.int32]
   textures: wp.array1d[wp.Texture2D]
   tex_size: wp.array1d[wp.vec2]
@@ -519,9 +516,8 @@ class RichMaterials:
   material_layer: wp.array1d[LayerConstants]
   material_coat_color: wp.array2d[wp.vec3]
   material_coat_ior: wp.array2d[wp.float32]
-  # Glass / solid dielectric optics (IOR + Beer-Lambert extinction + nested priority):
+  # Glass / solid dielectric optics (IOR + Beer-Lambert extinction):
   instance_optics: wp.array2d[wp.vec4]
-  surface_ext: wp.array2d[SurfaceExt]
   # OpenPBR specular weight & EON rough diffuse tables:
   material_shading: wp.array1d[wp.int32]
   material_specular_weight: wp.array2d[wp.float32]
@@ -534,7 +530,7 @@ class RichMaterials:
 
 
 # Concrete OptiX geometry carrying `RichMaterials` once as `geo.cut` (zero duplicated tables,
-# slim: omits unread `enabled_instance_ids` and `counters`, -112 B).
+# slim: omits unread `enabled_instance_ids`, -56 B).
 RichOptixGeometry = optix_geometry_type(live_uv=True, carrier=RichMaterials, slim=True)
 
 
@@ -543,7 +539,6 @@ def _rich_mats_from(mats: LayeredMaterials) -> RichMaterials:
   rm = RichMaterials()
   _common.copy_fields(rm, mats, _common.COMMON_MATS_FIELDS)
   rm.instance_optics = mats.instance_optics
-  rm.surface_ext = mats.surface_ext
   rm.material_shading = mats.material_shading
   rm.material_specular_weight = mats.material_specular_weight
   rm.material_diffuse_roughness = mats.material_diffuse_roughness
@@ -819,7 +814,6 @@ def _rich_triangle_normal(p: RichLaunchParams, worldid: int, gi: int, face: int)
 def _rich_lobe_ambient_bounce(
   env: RichEnvironmentArrays,
   worldid: int,
-  point: wp.vec3,
   normal: wp.vec3,
   view: wp.vec3,
   nov: float,
@@ -833,63 +827,25 @@ def _rich_lobe_ambient_bounce(
   spread: float,
 ) -> tuple[wp.vec3, wp.vec3]:
   """Lean `(occluded, unoccluded)` prefiltered ambient radiance of one GGX lobe
-  (reuses caller-computed `ao_macro` and `gi_bounce` across base & coat lobes; supports
-  bound-folded Lagarde parallax-corrected `local_probes` with zero cost when disabled)."""
+  (reuses caller-computed `ao_macro` and `gi_bounce` across base & coat lobes)."""
   rt = env.params.rt
   gi_active = (env.bits & wp.static(toggles.SETTING_GI)) != 0 and (rt.flags & wp.static(toggles.GI)) != 0
   occlusion = ambient.specular_occlusion(nov, ao_micro * ao_macro, alpha)
-  local_rad = wp.vec3(0.0)
-  local_w = float(0.0)
-  if (env.params.lighting_flags & wp.static(kernel_structs.FLAG_LOCAL_PROBES)) != 0 and env.local_probes.shape[0] > 0:
-    lp_table = env.local_probes[0]
-    if lp_table.nprobe > 0:
-      local_rad, local_w = local_probes_lib.sample_local_probes(
-        lp_table, point, normal, view, alpha, perceptual_roughness, spread
-      )
   if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (rt.flags & wp.static(toggles.ENV_LIT)) != 0:
     e, yaw, scale = kernel_structs.env_lookup(env, worldid)
     sky = ambient.prefiltered_at(env, e, yaw, view, normal, alpha, perceptual_roughness, spread) * scale
     if gi_active:
-      base_spec = sky * probes[3] + gi_bounce
-      if local_w > 0.0:
-        base_spec = base_spec * (1.0 - local_w) + local_rad * local_w
-      return base_spec * occlusion, sky
-    if local_w > 0.0:
-      mixed = (fill + sky) * (1.0 - local_w) + local_rad * local_w
-      return mixed * occlusion, mixed
+      return (sky * probes[3] + gi_bounce) * occlusion, sky
     return (fill + sky) * occlusion, fill + sky
   if gi_active:
     probe = wp.vec3(probes[0], probes[1], probes[2])
-    if local_w > 0.0:
-      probe = probe * (1.0 - local_w) + local_rad * local_w
     return probe * occlusion, probe
-  if local_w > 0.0:
-    mixed = fill * (1.0 - local_w) + local_rad * local_w
-    return mixed * occlusion, mixed
   return fill * occlusion, fill
 
 
 @wp.func(inline=True)
-def _rich_medium_priority(
-  geo: RichOptixGeometry,
-  mats: RichMaterials,
-  worldid: int,
-  instance_id: int,
-) -> int:
-  """Nested dielectric priority of `instance_id`'s material (0 when `surface_ext` is absent)."""
-  if mats.surface_ext.shape[0] <= 0 or instance_id < 0:
-    return 0
-  mat_id = batched(geo.instance_material, worldid, instance_id)
-  if mat_id < 0 or mat_id >= mats.surface_ext.shape[1]:
-    return 0
-  return mats.surface_ext[worldid % mats.surface_ext.shape[0], mat_id].medium_priority
-
-
-@wp.func(inline=True)
 def _rich_unpack_medium(
-  geo: RichOptixGeometry,
   mats: RichMaterials,
-  worldid: int,
   inst0: int,
   inst1: int,
 ) -> layer.MediumStack:
@@ -901,13 +857,13 @@ def _rich_unpack_medium(
     m.inst0 = inst0
     m.ior0 = row0[wp.static(MEDIUM_IOR)]
     m.sigma0 = wp.vec3(row0[0], row0[1], row0[2])
-    m.prio0 = _rich_medium_priority(geo, mats, worldid, inst0)
+    m.prio0 = 0
     if inst1 >= 0:
       row1 = mats.instance_optics[inst1, wp.static(ROW_MEDIUM)]
       m.inst1 = inst1
       m.ior1 = row1[wp.static(MEDIUM_IOR)]
       m.sigma1 = wp.vec3(row1[0], row1[1], row1[2])
-      m.prio1 = _rich_medium_priority(geo, mats, worldid, inst1)
+      m.prio1 = 0
   return m
 
 
@@ -2333,8 +2289,6 @@ def build_thin_fast_rich_kind(kind: RichKind, *, aniso: bool = False) -> wp.Modu
       else:
         surf, mat_id, emission = evaluate.instance_surface(geo, mats, worldid, gi)
         if (surf.bits & wp.static(toggles.CLASS_MATERIALS)) != 0:
-          if (surf.bits2 & wp.static(toggles.MAT_REFLECTION)) != 0 and mat_id >= 0:
-            surf.reflectance = evaluate.mirror_reflectance(mats, worldid, mat_id, surf.reflectance)
           if (surf.bits2 & wp.static(toggles.MAT_SPECULAR_WEIGHT)) != 0:
             weight, model = weight_of(mats, worldid, mat_id)
             surf.specular_weight = weight
@@ -2530,8 +2484,7 @@ def build_thin_fast_rich_kind(kind: RichKind, *, aniso: bool = False) -> wp.Modu
     # skip SVOPP GI / walls / AO / SH9 fetches completely and only fetch prefiltered sky fallback.
     diffuse_zero = (lobes.diffuse_color[0] + lobes.diffuse_color[1] + lobes.diffuse_color[2]) <= 0.0
     no_coat = (not coated) or ((lobes.bits & wp.static(toggles.CLASS_COAT)) == 0) or (lobes.coat <= 0.0)
-    no_local_probes = (ep.lighting_flags & wp.static(kernel_structs.FLAG_LOCAL_PROBES)) == 0
-    if refl_on and diffuse_zero and env_active and base_w >= 0.9999 and no_coat and no_local_probes:
+    if refl_on and diffuse_zero and env_active and base_w >= 0.9999 and no_coat:
       e_env, yaw_env, scale_env = kernel_structs.env_lookup(env, worldid)
       base_open = ambient.prefiltered_at(
         env, e_env, yaw_env, view, normal, lobes.alpha, lobes.perceptual_roughness, spread
@@ -2569,7 +2522,6 @@ def build_thin_fast_rich_kind(kind: RichKind, *, aniso: bool = False) -> wp.Modu
     specular, base_open = _rich_lobe_ambient_bounce(
       env,
       worldid,
-      point,
       normal,
       view,
       nov,
@@ -2605,7 +2557,6 @@ def build_thin_fast_rich_kind(kind: RichKind, *, aniso: bool = False) -> wp.Modu
           c_light, c_open = _rich_lobe_ambient_bounce(
             env,
             worldid,
-            point,
             cn,
             view,
             lobes.coat_nov,
@@ -2713,7 +2664,6 @@ def build_thin_fast_rich_kind(kind: RichKind, *, aniso: bool = False) -> wp.Modu
     specular, _open = _rich_lobe_ambient_bounce(
       env,
       worldid,
-      point,
       normal,
       view,
       nov,
@@ -2741,7 +2691,6 @@ def build_thin_fast_rich_kind(kind: RichKind, *, aniso: bool = False) -> wp.Modu
           c_light, _c_open = _rich_lobe_ambient_bounce(
             env,
             worldid,
-            point,
             cn,
             view,
             lobes.coat_nov,
@@ -4544,8 +4493,8 @@ def build_thin_fast_rich_kind(kind: RichKind, *, aniso: bool = False) -> wp.Modu
             if not want_rgb:
               return
 
-        prio = _rich_medium_priority(p.geo, p.geo.cut, worldid, hit.instance_id)
-        medium = _rich_unpack_medium(p.geo, p.geo.cut, worldid, med_inst0, med_inst1)
+        prio = 0
+        medium = _rich_unpack_medium(p.geo.cut, med_inst0, med_inst1)
         layer_scale, next_t, next_tint, next_dir, next_spread, counted, next_medium = _wf_blend_smooth(
           p.geo.cut.instance_optics,
           p.geo.cut.bits,

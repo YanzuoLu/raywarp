@@ -110,9 +110,6 @@ class MaterialFlags(enum.IntFlag):
   TWO_SIDED = 1
   UNLIT = 4
   UV_WORLD = 8  # analytic primitives: texture repeat per metre instead of per object (MuJoCo texuniform)
-  # Unreal / OmniUe4Base specular (MDL custom_curve_layer): F0 = 0.08 x specular, F90 =
-  # specular x (1 - roughness); the metallic lobe reflects the base color at every angle.
-  SPECULAR_CURVE = 16
   # The mesh's vertex colors (Meshes.colors) multiply the base color and opacity (glTF
   # COLOR_0, USD displayColor read by the material or of an unbound gprim).
   VERTEX_COLOR = 32

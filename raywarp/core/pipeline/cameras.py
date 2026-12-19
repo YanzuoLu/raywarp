@@ -488,7 +488,7 @@ class CameraRig[NWorld: IntVar]:
   def set_outputs(self, outputs: Outputs, *, depth_with_rgb: bool, seg_with_rgb: bool = False) -> None:
     """Sets the outputs each camera writes (`CameraSpec.outputs`) for the Renderer's requested
     `outputs`, in place (no recompile: `Lens.wants`); `depth_with_rgb` / `seg_with_rgb`: every
-    camera writing RGB writes its depth / segmentation too (contact AO, FXAA, SVGF, RTAO, TAA).
+    camera writing RGB writes its depth / segmentation too (contact AO, SVGF, TAA).
 
     Raises:
       ValueError: for camera outputs the Renderer does not request, or that a camera cannot

@@ -13,20 +13,19 @@ from typing import Final, cast
 
 import warp as wp
 
-from raywarp._base.types import TexRole, tex_affine, uv_xform
+from raywarp._base.types import TexRole, tex_affine
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.rays import GeometryFields
 from raywarp.core.kernels.abi.tables import batched, table_row, texture_id
 from raywarp.core.kernels.generic import device_generic, specialize
-from raywarp.core.shade.materials import maps, texture
+from raywarp.core.shade.materials import maps
 from raywarp.core.shade.materials.material import LayeredMaterials, MaterialTables, Surface
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 _ROLE_NORMAL: Final = int(TexRole.NORMAL)
 _ROLE_COAT_NORMAL: Final = int(TexRole.COAT_NORMAL)
-_ROLE_DETAIL_NORMAL: Final = int(TexRole.DETAIL_NORMAL)
 # Length error of an 8-bit normal-map texel: each component of the [-1, 1] encoding rounds to a
 # step of 2/255, so a unit normal decodes up to sqrt(3)/255 short; one full step (2/255) also
 # covers the bilinear blend of rounded texels. Toksvig ignores shortening below it.
@@ -207,35 +206,11 @@ def reoriented_normal(
   return t * (wp.dot(t, u) / wp.max(t[2], 1.0e-6)) - u
 
 
-@wp.func
-def _transform_detail_normal(
-  # In:
-  xf: uv_xform,
-  d_nts: wp.vec3,
-) -> wp.vec3:
-  """Rotates/reflects detail tangent-space normal `d_nts` from the detail UV frame (`xf` on base
-  UVs) into the base tangent frame, unit-normalizing the 2D axes so tiling scales do not amplify
-  the normal's slope."""
-  det = xf[0, 0] * xf[1, 1] - xf[0, 1] * xf[1, 0]
-  if wp.abs(det) <= 1.0e-20:
-    return d_nts
-  sign = wp.where(det > 0.0, 1.0, -1.0)
-  ex = wp.vec2(xf[1, 1], xf[1, 0]) * sign
-  ey = wp.vec2(xf[0, 1], xf[0, 0]) * sign
-  ex_l = wp.length(ex)
-  ey_l = wp.length(ey)
-  if ex_l <= 1.0e-20 or ey_l <= 1.0e-20:
-    return d_nts
-  d_xy = (ex / ex_l) * d_nts[0] + (ey / ey_l) * d_nts[1]
-  return wp.vec3(d_xy[0], d_xy[1], d_nts[2])
-
-
 @specialize
-def make_layer_normals(specular_aa: bool, *, detail: bool, coat: bool, fetch: maps.FetchTexel):
-  """layer_normals(...) -> (surface, shading normal): the base normal map with its detail map
-  (Features.detail_normal: RNM, the detail's own UV transform `LayerConstants.detail_uv`) and
-  the coat's own normal map (Features.coat_normal: from the unmapped normal, its Toksvig on the
-  coat roughness), for `LayeredMaterials`."""
+def make_layer_normals(specular_aa: bool, *, coat: bool, fetch: maps.FetchTexel):
+  """layer_normals(...) -> (surface, shading normal): the base normal map and the coat's own
+  normal map (Features.coat_normal: from the unmapped normal, its Toksvig on the coat roughness),
+  for `LayeredMaterials`."""
 
   @wp.func
   def layer_normals(
@@ -259,8 +234,6 @@ def make_layer_normals(specular_aa: bool, *, detail: bool, coat: bool, fetch: ma
     """`surface` (Toksvig-widened roughness with specular AA on, `aa`; the coat's normal) and the
     mapped normal."""
     unmapped = shading
-    nts = wp.vec3(0.0, 0.0, 1.0)
-    mapped = False
     tex_id = maps.optional_texture(mats, mat_world, mat_id, wp.static(_ROLE_NORMAL))
     if tex_id >= 0:
       affine = mats.material_tex_affine[affine_world, mat_id, wp.static(_ROLE_NORMAL)]
@@ -270,30 +243,6 @@ def make_layer_normals(specular_aa: bool, *, detail: bool, coat: bool, fetch: ma
       if wp.static(specular_aa):  # each map's filtered spread adds its variance to α²
         if aa:
           surface = _apply_toksvig(surface, _decoded(raw))
-      mapped = True
-    if wp.static(detail):
-      tex_id = maps.optional_texture(mats, mat_world, mat_id, wp.static(_ROLE_DETAIL_NORMAL))
-      if tex_id >= 0:
-        xf = mats.material_layer[mat_id].detail_uv
-        affine = mats.material_tex_affine[affine_world, mat_id, wp.static(_ROLE_DETAIL_NORMAL)]
-        # The detail's footprint: the base's through the detail transform's linear part.
-        dfp = maps.Footprint()
-        scale = wp.sqrt(wp.abs(xf[0, 0] * xf[1, 1] - xf[0, 1] * xf[1, 0]))
-        dfp.cone = fp.cone
-        dfp.taps = fp.taps
-        dfp.major = wp.vec2(xf[0, 0] * fp.major[0] + xf[0, 1] * fp.major[1], xf[1, 0] * fp.major[0] + xf[1, 1] * fp.major[1])
-        dfp.minor = wp.vec2(xf[0, 0] * fp.minor[0] + xf[0, 1] * fp.minor[1], xf[1, 0] * fp.minor[0] + xf[1, 1] * fp.minor[1])
-        raw = fetch(mats, tex_id, texture.affine_uv(xf, uv), dfp, uv_per_length * scale)
-        texel = maps.texel_map(affine, raw)
-        if wp.static(specular_aa):
-          if aa:
-            surface = _apply_toksvig(surface, _decoded(raw))
-        d_nts = _transform_detail_normal(xf, wp.vec3(texel[0], texel[1], texel[2]) * 2.0 - wp.vec3(1.0))
-        n_base = wp.normalize(nts) if wp.length_sq(nts) > 1.0e-12 else wp.vec3(0.0, 0.0, 1.0)
-        n_detail = wp.normalize(d_nts) if wp.length_sq(d_nts) > 1.0e-12 else wp.vec3(0.0, 0.0, 1.0)
-        nts = reoriented_normal(n_base, n_detail)
-        mapped = True
-    if mapped:
       shading = _mapped_normal(nts, tangent, bitangent, shading, local_normal, side)
     if wp.static(coat):
       tex_id = maps.optional_texture(mats, mat_world, mat_id, wp.static(_ROLE_COAT_NORMAL))
@@ -354,8 +303,8 @@ def make_uv_maps(f: Features):
   fetch = maps.make_fetch(most)
   sample_maps = maps.make_sample_maps(f, fetch)
   normal_map = make_normal_map(f.specular_aa, f.scaled_normal_map, fetch)
-  layer_normals = f.detail_normal or f.coat_normal_map
-  composed = make_layer_normals(f.specular_aa, detail=f.detail_normal, coat=f.coat_normal_map, fetch=fetch)
+  layer_normals = f.coat_normal_map
+  composed = make_layer_normals(f.specular_aa, coat=f.coat_normal_map, fetch=fetch)
   gate = toggles.bound_on(f.bound)  # the maps and layer-maps class bits
   field = toggles.bound_on(f.bound, high=True)  # the normal map's field bit (`toggles.MAP_NORMAL`)
 

@@ -11,8 +11,7 @@ The target is a stack of at most five lobes (MDL SDK `dist_rules_transmissive_pb
 
 beside `thin_walled`, `ior`, the emission (radiant exitance: radiance = I / pi), the volume's
 absorption and `geometry.cutout_opacity`. Lobes may be missing. A curve layer over another
-glossy lobe is the coat; the base keeps its F0 against air under it (`COAT_GLTF`). A grazing
-reflectivity that is not 1 (Unreal's `1 - roughness`) is the core's `SPECULAR_CURVE`. A fully
+glossy lobe is the coat; the base keeps its F0 against air under it (`COAT_GLTF`). A fully
 rough transmission is the distiller's diffuse transmission: OpenPBR's subsurface. A transmission
 whose weight varies is Unreal's translucency: a blended opacity.
 """
@@ -24,7 +23,7 @@ import math
 from typing import Final, final
 
 from raywarp.formats.usd.materials.context import set_ext, with_flags
-from raywarp.formats.usd.materials.mdl import detail, keys
+from raywarp.formats.usd.materials.mdl import keys
 from raywarp.formats.usd.materials.mdl.bake import Request
 from raywarp.formats.usd.materials.mdl.bake_eval import node_key
 from raywarp.formats.usd.materials.mdl.dag import Dag
@@ -219,9 +218,8 @@ def material(w: Writer, *, sheen: Writer | None) -> Material:
 
 
 def _normal(w: Writer, normal: str | None) -> None:
-  """The shading normal: a texture, a base and a detail map (`detail.split`: geometry_normal and
-  geometry_detail_normal, each with its own UV transform), else a bake; a constant tilt away
-  from +Z is reported (the core has no per-material constant normal)."""
+  """The shading normal: a texture or a bake; a constant tilt away from +Z is reported (the core
+  has no per-material constant normal)."""
   if normal is None or w.dag.node(normal)[0] in (None, "state::normal"):
     return
   tilt = w.const(normal, RGB)
@@ -229,11 +227,6 @@ def _normal(w: Writer, normal: str | None) -> None:
     if abs(tilt[2] - 1.0) > _TOL:
       w.report("normal(a constant tilt: ignored)", approx=True)
     return
-  maps = detail.split(w.dag, normal)
-  if maps is not None and w.bind(Slot.GEOMETRY_NORMAL, maps[0]):
-    if w.bind(Slot.GEOMETRY_NORMAL, maps[1], "geometry_detail_normal"):
-      return
-    w.report("detail_normal(unreadable: the maps' sum baked)", approx=True)
   w.field("geometry_normal", Slot.GEOMETRY_NORMAL, normal, kind="normal")
 
 
@@ -359,15 +352,12 @@ def _specular(w: Writer, found: Lobes) -> None:
     factor=mean * f0 / ((eta - 1.0) / (eta + 1.0)) ** 2,
   )
   gr = w.const(f"{found.specular}.grazing_reflectivity", 1)
-  if (gr is None or abs(gr[0] - 1.0) > _TOL) and eta == IOR_15:  # the curve assumes IOR 1.5
-    w.mat = with_flags(w.mat, MaterialFlags.SPECULAR_CURVE)
-  else:
-    # The weight is the dielectric layer's, not the metal's beside it. The core keeps the
-    # dielectric grazing reflectance at 1: reported where the authored weight or curve moves it.
-    w.mat = with_flags(w.mat, MaterialFlags.DIELECTRIC_SPECULAR_LEVEL)
-    weight = w.const(f"{found.specular}.weight", 1)
-    if gr is None or weight is None or abs(gr[0] * weight[0] - 1.0) > _TOL:
-      w.report("specular_grazing(fixed at 1)", approx=True)
+  # The weight is the dielectric layer's, not the metal's beside it. The core keeps the
+  # dielectric grazing reflectance at 1: reported where the authored weight or curve moves it.
+  w.mat = with_flags(w.mat, MaterialFlags.DIELECTRIC_SPECULAR_LEVEL)
+  weight = w.const(f"{found.specular}.weight", 1)
+  if gr is None or weight is None or abs(gr[0] * weight[0] - 1.0) > _TOL:
+    w.report("specular_grazing(fixed at 1)", approx=True)
 
 
 def _weightless(w: Writer, path: str) -> bool:

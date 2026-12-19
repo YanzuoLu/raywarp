@@ -105,7 +105,7 @@ def test_mirror_reflects_scene(scene):
   xml = """
     <mujoco>
       <visual><headlight active="1" ambient="1 1 1" diffuse="0 0 0" specular="0 0 0"/></visual>
-      <asset><material name="mirror" rgba="0 0 0 1" reflectance="1" roughness="0" specular="0"/></asset>
+      <asset><material name="mirror" rgba="1 1 1 1" metallic="1" roughness="0"/></asset>
       <worldbody>
         <geom type="plane" size="5 5 0.1" material="mirror"/>
         <geom type="box" pos="0 0 3" size="2 2 0.01" rgba="0 1 0 1"/>
@@ -114,9 +114,8 @@ def test_mirror_reflects_scene(scene):
     </mujoco>
   """
   s = scene(xml, post=rw.settings.Post(tone_mapper="clamp")).render()
-  assert s.r.features.reflection
-  # The smooth black mirror (reflectance 1: its specular F0) shows the green box through its glossy
-  # reflection ray (plus the box's own dielectric specular sheen).
+  assert s.r.features.glossy > 0
+  # The smooth metallic mirror shows the green box through its glossy reflection ray.
   c = s.rgb()[0, 16, 16]
   assert c[1] > 0.9 and c[1] - c[0] > 0.5
 

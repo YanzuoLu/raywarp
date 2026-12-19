@@ -38,7 +38,7 @@ from raywarp.formats.usd import util
 from raywarp.formats.usd.materials import udim
 from raywarp.formats.usd.materials.context import MaterialXError, uv_primvar_set
 from raywarp.formats.usd.materials.mdl.load import Input
-from raywarp.formats.usd.materials.mtlx_direct import DETAIL_NORMAL, EXT_INPUTS, extensions
+from raywarp.formats.usd.materials.mtlx_direct import EXT_INPUTS, extensions
 from raywarp.formats.usd.options import MDL_LIBRARY
 from raywarp.scene.images import colorspace, files
 from raywarp.scene.images.colorspace import ColorSpace
@@ -55,7 +55,7 @@ _COLOR_TYPES: Final = frozenset({"color3", "color4"})
 _RGB: Final = 3
 _MODULE_PREFIX: Final = "mx_"
 # Re-exported for callers importing from `materialx` (implemented pxr-only in `mtlx_direct`).
-__all_ext__ = (EXT_INPUTS, DETAIL_NORMAL, extensions)
+__all_ext__ = (EXT_INPUTS, extensions)
 # The sheen color of a glTF PBR surface without sheen (`_gltf_sheen`).
 _NO_SHEEN: Final = 1e-6
 # MaterialX type names: the first token of a nodedef id starting with one ends its node category
@@ -172,7 +172,7 @@ class _UsdReader:
     """Sets input `inp` of `node`: a connection, a file or a constant (with its color space)."""
     name = inp.GetBaseName()
     declared = nodedef.getActiveInput(name)
-    if name in (*EXT_INPUTS, DETAIL_NORMAL) and nodedef.getType() == SURFACE:
+    if name in EXT_INPUTS and nodedef.getType() == SURFACE:
       return  # raywarp's extensions (`extensions`)
     if declared is None:
       self.report.drop(f"mtlx.input:{nodedef.getNodeString()}.{name}", inp.GetAttr())

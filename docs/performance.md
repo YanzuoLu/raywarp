@@ -47,7 +47,7 @@ A frame is one `render(sim)` call. Raywarp uses an **adaptive split-PTX pure-Pyt
 | **OptiX Inline Fast** | `thin_fast` (opaque core, `-30.8%` PTX) + lazy `thin_fast_alpha` | 1-SPP opaque & simple-alpha pinhole PBR (`FAST`, RL batches, RGB/depth/seg) | Per-arch `max_registers` (`64` on `sm_120`, `96` on `sm_89`), **0 B `.local` / 0 `vprintf` / 0 `call.uni`**, `FastLaunchParams = 7,272 B`, up to **51.6k img/s** (`512² × 512w`) / **10.43 GPix/s** and **15.9k img/s** (`32.2 ms`) on Franka `512² × 512w` (`+4.95%` arch-tuned; **`+19.1%`** on L4) |
 | **OptiX Inline Rich** | `rich_refl` + `rich_bounce`, `K030` 2-launch `rich_glass_opaque` → `rich_glass`, `rich_spp` | `BALANCED` (Pre-TAA Contact AO + fused TAA-16 + `HDR_SQRT16` + 2-pass reflections), `QUALITY` (`s=2+pen` + AgX Punchy + `K007` fused bloom), fisheye/distortion, multi-SPP, opt-in Neural TSR | Lazy companion PTXs + background Pass-2 compile; `K030` opaque-first glass split (**`1.47×` sm_120 `220 FPS` / `2.08×` L4**, `99.9 dB`, `MAE=0.0`); **`thin_fast_glass` cold bound compile `1.73 s`** (down from 308–472 s, `-220.8 KB` PTX); `RichLaunchParams = 7,456 B`; **all 9 OptiX PTXs at `0 B .local` / `0 vprintf` / `0 call.uni`** |
 | **Software Inline Fast** | `sw_fast_pbr_{prims,mesh,tex}` + 2-pass `sw_fast_pbr_{refl,refl_bounce,glass}` | Non-RTX GPUs (H200, H100, A100) and multi-core CPUs | Collapsed $2^{15} \to \le 3$ uber-variants/family (**`1.93×`** faster cold compile), `block_dim=256` full unified L1 (**`+26.1%`** H200 / **`+16.4%`** A100 over `b=64`), inline LightGrid, register-ABI LTC; **12.4k img/s** `FAST` (`512² × 512w`) and **7.49k img/s** `BALANCED` (`64w`) on H200 |
-| **Wavefront Thin-Trace** | `thin_wavefront` (`0 B .local`) + unified `shade_primary`/`shade_layer` | General fallback (SVGF, RTAO, budgeted `shadows.max_casters`, `spp > 1` + glass, dim-1 flex curves) | Unified budgeted shading (**`-46.5%` / `1.87×`** faster compile), lazy wavefront PTX (0 s on inline-only scenes), decoupled queues chunked for **`>16.7M`-thread launches** (`512² × 128w = 33.55M` threads at **`5,071 img/s`**, `51.7 dB` parity across chunks) |
+| **Wavefront Thin-Trace** | `thin_wavefront` (`0 B .local`) + unified `shade_primary`/`shade_layer` | General fallback (SVGF, budgeted `shadows.max_casters`, `spp > 1` + glass, dim-1 flex curves) | Unified budgeted shading (**`-46.5%` / `1.87×`** faster compile), lazy wavefront PTX (0 s on inline-only scenes), decoupled queues chunked for **`>16.7M`-thread launches** (`512² × 128w = 33.55M` threads at **`5,071 img/s`**, `51.7 dB` parity across chunks) |
 
 ### SVOPP GI and Hardware 3D-Texture AO
 
@@ -165,9 +165,9 @@ Because Raywarp dispatches into fixed split-PTX modules (`fast_pbr`, `rich_refl`
 - **Scene changes:** swapping robots, props, triangle counts, textures, lights, environment maps, and per-world randomizations.
 - **Resolution, world count, and camera count changes:** `512² × 64w`, `1024² × 128w`, `512² × 512w`, multi-camera rigs.
 - **Output / AOV selection:** toggling `rgb`, `depth`, `seg`, `normal`, `albedo`, `position`, `uv`, `roughness`, `metallic`, `emission`, `motion`, or `hdr` via the runtime output word.
-- **Runtime settings & tier switches:** toggling `shadows.enabled`, `reflections.enabled`, `transparency.enabled`, `surfaces.textures`, `surfaces.backface_culling`, `lighting.emissive_lights`, `aa.mode` (`none` / `fxaa` / `taa`), tone mapping (`pbr_neutral` / `agx` / `aces`), exposure, grading, bloom, fog, SSS, DoF, and camera ISP effects.
+- **Runtime settings & tier switches:** toggling `shadows.enabled`, `reflections.enabled`, `transparency.enabled`, `surfaces.textures`, `surfaces.backface_culling`, `lighting.emissive_lights`, `aa.mode` (`none` / `taa`), tone mapping (`pbr_neutral` / `agx` / `aces`), exposure, grading, bloom, fog, SSS, DoF, and camera ISP effects.
 
-First-time lazy compilation only happens **once per machine/architecture** the first time you enter a new kernel tier (e.g., entering `rich_refl` on your first reflection/TAA scene, `rich_glass` on your first transmissive scene, `rich_spp` on your first `aa.spp > 1` scene, or `thin_wavefront` for SVGF/RTAO), and is persisted to disk immediately.
+First-time lazy compilation only happens **once per machine/architecture** the first time you enter a new kernel tier (e.g., entering `rich_refl` on your first reflection/TAA scene, `rich_glass` on your first transmissive scene, `rich_spp` on your first `aa.spp > 1` scene, or `thin_wavefront` for Wavefront fallbacks), and is persisted to disk immediately.
 
 ## Running on the CPU
 
@@ -235,7 +235,6 @@ python -m benchmarks.run --scene franka --worlds 64 --res 512   # again: warm st
 
 When timing custom scenes, warm up at least one frame and call `wp.synchronize_device()` before reading the clock. Record hardware, settings, scene, batch size, resolution, traversal backend, and cache state alongside every number.
 
-**Per-pixel counters** (debug mode; do not use for throughput claims): create the renderer under `raywarp.core.pipeline.platform.tuning.override(counters=True)` and read `r.counters()` for per-pixel means of samples, layers, shadow/reflection rays, and light candidate/caster counts.
 
 ## Headline verified numbers
 

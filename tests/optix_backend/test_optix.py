@@ -13,7 +13,6 @@ from conftest import MjScene, caster_transmittance, make_scene, optix_build, pan
 
 import raywarp as rw
 import raywarp.integrations.mujoco
-from raywarp.core.pipeline.platform import tuning
 from raywarp.core.pipeline.platform.device import device_caps
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.lights.sources import make_cell
@@ -522,7 +521,7 @@ def test_reframed_mesh_gas_matches_software():
 def test_reflections_match_software(translucent):
   """Mirror reflections, traced by the camera-layer loop in the OptiX program, match software."""
   xml = _XML.replace('<geom type="plane" size="3 3 0.1"/>', '<geom type="plane" size="3 3 0.1" material="mirror"/>').replace(
-    "<asset>", '<asset><material name="mirror" rgba="0.6 0.6 0.7 1" reflectance="0.4"/>'
+    "<asset>", '<asset><material name="mirror" rgba="0.6 0.6 0.7 1" metallic="1" roughness="0.1"/>'
   )
   if translucent:
     xml = xml.replace('size="0.3"/>', 'size="0.3" rgba="0.2 0.8 0.2 0.5"/>')
@@ -821,17 +820,16 @@ def test_rebuild_on_setting_change_and_close():
   s = _lifetime_setup(cam_res=(16, 16)).render()
   first = optix_build(s.r)
   ref = required(s.out.rgb).numpy().copy()
-  # A compiled-in build change (the `tuning` counters, same pixels): the next frame rebuilds.
-  with tuning.override(counters=True):
-    s.r.update_settings(**{"performance.rebuild_every": 128})  # not the default: a settings change
-    with pytest.warns(UserWarning, match="rebuilding"):
-      s.render()
-    assert optix_build(s.r) is not first and first.closed and required(first.pipeline)._destroyed
-    assert required(optix_build(s.r).pipeline).module is not None
-    np.testing.assert_array_equal(required(s.out.rgb).numpy(), ref)
-    second = optix_build(s.r)
+  # A compiled-in build change (`surfaces.backface_culling` on closed geoms) triggers a rebuild.
+  s.r.update_settings(**{"surfaces.backface_culling": False})
+  with pytest.warns(UserWarning, match="rebuilding"):
     s.render()
-    assert optix_build(s.r) is second  # no further rebuild
+  assert optix_build(s.r) is not first and first.closed and required(first.pipeline)._destroyed
+  assert required(optix_build(s.r).pipeline).module is not None
+  np.testing.assert_array_equal(required(s.out.rgb).numpy(), ref)
+  second = optix_build(s.r)
+  s.render()
+  assert optix_build(s.r) is second  # no further rebuild
   wp.synchronize()
 
 
@@ -850,21 +848,13 @@ def test_rebuild_on_compiled_in_setting_change():
     s.render()
   assert optix_build(s.r) is first and not first.closed
   np.testing.assert_array_equal(required(s.out.rgb).numpy(), ref)
-  # A compiled-in build change that keeps the pixels (the light-cost counters,
-  # `core.pipeline.platform.tuning`).
-  with tuning.override(counters=True):
-    s.r.update_settings(**{"performance.rebuild_every": 256})
-    with pytest.warns(UserWarning, match="rebuilding"):
-      s.render()
-  assert optix_build(s.r) is not first and first.closed
-  np.testing.assert_array_equal(required(s.out.rgb).numpy(), ref)
-  # A compile-time setting read inside the traversal also rebuilds (the tone mapper is a runtime
+  # A compile-time setting read inside the traversal rebuilds (the tone mapper is a runtime
   # setting since 1e1be6e: back-face culling is compiled into the ray flags and hit tests).
-  second = optix_build(s.r)
   s.r.update_settings(**{"surfaces.backface_culling": False})
   with pytest.warns(UserWarning, match="rebuilding"):
     s.render()
-  assert optix_build(s.r) is not second
+  assert optix_build(s.r) is not first and first.closed
+  np.testing.assert_array_equal(required(s.out.rgb).numpy(), ref)
   wp.synchronize()
 
 
@@ -874,17 +864,16 @@ def test_graph_after_rebuild_raises():
   graph.launch(s.d)
   segments = graph.segments
   old = optix_build(s.r)
-  with tuning.override(counters=True):  # a compiled-in build change (the light-cost counters): a rebuild
-    s.r.update_settings(**{"performance.rebuild_every": 128})  # not the default: a settings change
-    with pytest.warns(UserWarning, match="rebuilding"):
-      s.render()  # closes the renderer the graph was captured with
-    assert old.closed
-    with pytest.raises(rw.StaleBinding):
-      graph.launch(s.d)
-    with pytest.raises(RuntimeError, match="capture again"):
-      segments.launch()
-    wp.synchronize()
-    s.render()
+  s.r.update_settings(**{"surfaces.backface_culling": False})  # compiled-in change: rebuilds
+  with pytest.warns(UserWarning, match="rebuilding"):
+    s.render()  # closes the renderer the graph was captured with
+  assert old.closed
+  with pytest.raises(rw.StaleBinding):
+    graph.launch(s.d)
+  with pytest.raises(RuntimeError, match="capture again"):
+    segments.launch()
+  wp.synchronize()
+  s.render()
 
 
 def test_optix_errors_raise_from_launch():

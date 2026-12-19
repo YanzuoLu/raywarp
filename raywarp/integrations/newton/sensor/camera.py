@@ -228,7 +228,7 @@ class SensorCamera:
     | Sequence[int]
     | None = None,
   ) -> None:
-    """Resets temporal state (motion, TAA, SVGF, RTAO, auto-exposure, sensor noise, GI relight)
+    """Resets temporal state (motion, TAA, SVGF, auto-exposure, sensor noise, GI relight)
     for the active view renderer(s) (`None`: all views across every cached renderer; a specific
     mask/id list applies to the most recent `update` renderer, or all matching view counts)."""
     if self._scene is None:

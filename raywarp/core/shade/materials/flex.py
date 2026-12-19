@@ -23,13 +23,12 @@ from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.rays import GeometryFields, Hit, offset_floor, ray_offset
 from raywarp.core.kernels.abi.tables import batched, material_rgba, material_value, table_row
 from raywarp.core.kernels.generic import device_generic, specialize
-from raywarp.core.shade.materials import brdf, texture
+from raywarp.core.shade.materials import texture
 from raywarp.core.shade.materials.layers import make_coat_frame, make_layer_frame, make_layer_inputs
 from raywarp.core.shade.materials.material import (
   MaterialTables,
   Surface,
   ambient_normal,
-  apply_procedural_dr,
   diffuse_parameters,
   scalar_emission,
   specular_weight_parameter,
@@ -46,7 +45,6 @@ _NO_ROUGHNESS: Final = DEFAULT_MATERIAL_PARAMS[1]
 _NO_REFLECTANCE: Final = DEFAULT_MATERIAL_PARAMS[2]
 _EXT_THIN_WALLED: Final = int(LayerFlag.THIN_WALLED)
 _EXT_SPECULAR_COLOR: Final = int(LayerFlag.SPECULAR_COLOR)
-_EXT_PROCEDURAL_DR: Final = int(LayerFlag.PROCEDURAL_DR)
 
 
 @wp.func
@@ -274,7 +272,7 @@ def make_flex_surface(f: Features):  # noqa: C901, PLR0915 (one static branch an
       with_materials = gate(surface.bits, wp.static(toggles.FLEX_MATERIALS))
     if with_materials:
       mat_id = part.material
-      if wp.static(f.specular_weight or f.clearcoat or f.specular_curve or f.unlit_emission):
+      if wp.static(f.specular_weight or f.clearcoat or f.unlit_emission):
         if mat_id >= 0 and mat_id < mats.material_shading.shape[0]:
           model = mats.material_shading[mat_id]
       if wp.static(f.specular_weight):
@@ -322,24 +320,10 @@ def make_flex_surface(f: Features):  # noqa: C901, PLR0915 (one static branch an
           surface.subsurface_color = ext.subsurface_color
           surface.subsurface_radius = ext.subsurface_radius
           surface.thin_walled = (ext.flags & wp.static(_EXT_THIN_WALLED)) != 0
-        if (
-          (ext.flags & wp.static(_EXT_PROCEDURAL_DR)) != 0
-          or ext.dirt_amount > 0.0
-          or ext.edge_wear > 0.0
-          or ext.wetness > 0.0
-        ):
-          surface, shading = apply_procedural_dr(surface, point, shading, 0.0, ext)
-          shading = face_viewer(shading, -direction)
       if wp.static(f.alpha_cutout):
         if mat_id >= 0:
           if batched(geo.cut.material_alpha_cutoff, worldid, mat_id) > 0.0:
             surface.alpha = 1.0
-      if wp.static(f.specular_curve):
-        curve = gate(surface.bits, wp.static(toggles.SCENE_SPECULAR_CURVE))
-        if curve and (model & wp.static(int(ShadingFlag.SPECULAR_CURVE))) != 0:
-          surface.preserve_specular_coefficients = True
-          surface.has_specular_curve = True
-          surface.f90 = brdf.f90_curve(surface.base_color, surface.metallic, surface.reflectance, surface.perceptual_roughness)
       if emission > 0.0:
         surface.emissive = scalar_emission(mats, worldid, mat_id, surface.base_color, emission)
       if wp.static(f.unlit_emission):
