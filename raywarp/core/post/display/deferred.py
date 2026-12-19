@@ -32,6 +32,7 @@ from raywarp.core.kernels.abi.structs import WANT_RGB, EnvironmentArrays, Lens, 
 from raywarp.core.kernels.abi.tables import batched, batched1d, table_row
 from raywarp.core.kernels.abi.toggles import out_on
 from raywarp.core.kernels.display import write_display
+from raywarp.core.kernels.generic import concrete
 from raywarp.core.pipeline.platform.device import launch_bands
 from raywarp.core.post.aa import taa as taa_lib
 from raywarp.core.post.aa import tsr as tsr_lib
@@ -150,63 +151,20 @@ def _write(
   write_display(out, world, adr, src.lens[cam].adr, width * height, shown, a)
 
 
-@wp.kernel
-def deferred_display(
-  # In:
-  src: Source,
-  env: EnvironmentArrays,
-  scale: wp.array2d[float],
-  intrinsics: wp.array2d[wp.vec4],
-  bloom_mip: wp.array3d[wp.vec4h],
-  bloom_scale: float,
-  lut_table: wp.array2d[wp.vec3],
-  lut_indices: wp.array1d[int],
-  lut_params: wp.array1d[lut_lib.Lut3DParams],
-  graded: int,
-  cam: int,
-  width: int,
-  height: int,
-  first: int,
-  # Out:
-  out: OutputArrays,
-  exposed_out: wp.array2d[wp.vec3],
-):
-  """Pixel `first` + j of camera `cam` of launch unit `unit`'s world (see the module doc;
-  `first`: the launch's first pixel, `Imaging.run`'s bands; pass `cam = -ncam` to batch `ncam`
-  uniform-resolution cameras over `(nunit * ncam, b - a)`)."""
-  row_id, j = wp.tid()
-  if cam < 0:
-    ncam = -cam
-    unit = row_id // ncam
-    c_id = row_id - unit * ncam
-  else:
-    unit = row_id
-    c_id = cam
-  i = first + j
-  world = exposure_source.unit_world(src, unit)
-  if world < 0 or skipped(out, world) or (src.lens[c_id].wants & wp.static(WANT_RGB)) == 0:
-    return
-  y = i // width
-  x = i - y * width
-  c = _exposed(src, env, scale, intrinsics, world, c_id, x, y, i, width, height)
-  if bloom_scale > 0.0:
-    u = (float(x) + 0.5) * float(bloom_mip.shape[2]) / float(width)
-    v = (float(y) + 0.5) * float(bloom_mip.shape[1]) / float(height)
-    b_row = world * (-cam) + c_id if cam < 0 else world
-    c = c + bloom_lib.sample_bilinear(bloom_mip, b_row, u, v) * bloom_scale
-  _write(src, env, lut_table, lut_indices, lut_params, world, c_id, i, width, height, c, graded, out, exposed_out)
+_DISPLAY_OPTS: Final = {"enable_backward": False, "default_grid_stride": False, "fast_math": True, "max_unroll": 4}
 
 
 @functools.cache
-def _make_display_ao():
-  """Deferred display with contact AO in its own module so AO-off builds never compile `contact`."""
+def make_display(*, ao: bool) -> wp.Kernel:
+  """The deferred display kernel, with contact AO (`ao`: in its own module so AO off compiles
+  none of `contact`) or without (source kind and grading are runtime flags)."""
+  # Bind `contact.apply` only when `ao=True` so Warp's AST scanner never references `contact`
+  # in the AO-off module.
+  apply_ao = contact.apply if ao else cast("Callable[..., wp.vec3]", None)
 
-  @wp.kernel(
-    module="unique",
-    enable_backward=False,
-    module_options={"enable_backward": False, "default_grid_stride": False, "fast_math": True, "max_unroll": 4},
-  )
-  def deferred_display_ao(
+  @wp.kernel(module="unique", enable_backward=False, module_options=_DISPLAY_OPTS)
+  @concrete(proxies=contact.Proxies if ao else int)
+  def deferred_display(
     # In:
     src: Source,
     env: EnvironmentArrays,
@@ -228,8 +186,9 @@ def _make_display_ao():
     out: OutputArrays,
     exposed_out: wp.array2d[wp.vec3],
   ):
-    """`deferred_display` with the contact AO of `strength` over the frame's `proxies` (pass
-    `cam = -ncam` to batch `ncam` uniform-resolution cameras)."""
+    """Pixel `first` + j of camera `cam` of launch unit `unit`'s world (see the module doc;
+    `first`: the launch's first pixel, `Imaging.run`'s bands; pass `cam = -ncam` to batch `ncam`
+    uniform-resolution cameras over `(nunit * ncam, b - a)`)."""
     row_id, j = wp.tid()
     if cam < 0:
       ncam = -cam
@@ -245,9 +204,10 @@ def _make_display_ao():
     y = i // width
     x = i - y * width
     c = _exposed(src, env, scale, intrinsics, world, c_id, x, y, i, width, height)
-    c = contact.apply(
-      c, out, proxies, src.lens[c_id], world, c_id, src.lens[c_id].adr, x, y, width, height, strength, wp.vec2(0.0, 0.0)
-    )
+    if wp.static(ao):
+      c = apply_ao(
+        c, out, proxies, src.lens[c_id], world, c_id, src.lens[c_id].adr, x, y, width, height, strength, wp.vec2(0.0, 0.0)
+      )
     if bloom_scale > 0.0:
       u = (float(x) + 0.5) * float(bloom_mip.shape[2]) / float(width)
       v = (float(y) + 0.5) * float(bloom_mip.shape[1]) / float(height)
@@ -255,84 +215,21 @@ def _make_display_ao():
       c = c + bloom_lib.sample_bilinear(bloom_mip, b_row, u, v) * bloom_scale
     _write(src, env, lut_table, lut_indices, lut_params, world, c_id, i, width, height, c, graded, out, exposed_out)
 
-  return deferred_display_ao
+  return deferred_display
 
 
-def make_display(*, ao: bool) -> wp.Kernel:
-  """The deferred display kernel, with contact AO (`ao`: a kernel in its own module so AO off
-  compiles none of `contact`) or without (source kind and grading are runtime flags)."""
-  return _make_display_ao() if ao else deferred_display
-
-
-@wp.kernel
-def deferred_taa_display(
-  # In:
-  src: Source,
-  env: EnvironmentArrays,
-  scale: wp.array2d[float],
-  tmp: Temporal,
-  lut_table: wp.array2d[wp.vec3],
-  lut_indices: wp.array1d[int],
-  lut_params: wp.array1d[lut_lib.Lut3DParams],
-  graded: int,
-  cam: int,
-  width: int,
-  height: int,
-  first: int,
-  # Out / In-Out:
-  out: OutputArrays,
-  exposed_out: wp.array2d[wp.vec3],
-  history: wp.array3d[wp.vec4h],
-  hist_len: wp.array3d[wp.uint8],
-):
-  """Single-kernel fused TAA resolve -> exposure gain -> grading -> tone-map -> LUT -> sRGB
-  display (eliminates `taa_write_back` and the separate `deferred_display` HDR read/write pass;
-  pass `cam = -ncam` to batch `ncam` uniform-resolution cameras)."""
-  row_id, j = wp.tid()
-  if cam < 0:
-    ncam = -cam
-    unit = row_id // ncam
-    c_id = row_id - unit * ncam
-  else:
-    unit = row_id
-    c_id = cam
-  i = first + j
-  world = exposure_source.unit_world(src, unit)
-  if world < 0 or skipped(out, world) or (src.lens[c_id].wants & wp.static(WANT_RGB)) == 0:
-    return
-  a_scale = scale[world % scale.shape[0], c_id % scale.shape[1]]
-  manual_exp = exposure_source.manual_exposure(src, world, c_id)
-  disp_exp = manual_exp * a_scale
-  exp_s = wp.max(manual_exp * wp.where(a_scale > 0.0, a_scale, 1.0), 1.0e-12)
-  c = taa_lib.resolve_pixel(
-    out,
-    tmp,
-    src.lens[c_id],
-    world,
-    c_id,
-    src.lens[c_id].adr,
-    i,
-    width,
-    height,
-    exp_s,
-    disp_exp,
-    wp.vec3(1.0),
-    history,
-    hist_len,
-  )
-  _write(src, env, lut_table, lut_indices, lut_params, world, c_id, i, width, height, c, graded, out, exposed_out)
+deferred_display: Final = make_display(ao=False)
 
 
 @functools.cache
-def _make_taa_display_ao():
-  """Fused TAA + contact AO + display in its own module so AO-off builds never compile `contact`."""
+def make_taa_display(*, ao: bool) -> wp.Kernel:
+  """The fused TAA + deferred display kernel, with or without contact AO (in its own module so
+  AO-off builds never compile `contact`)."""
+  factor_ao = contact.factor if ao else cast("Callable[..., wp.vec3]", None)
 
-  @wp.kernel(
-    module="unique",
-    enable_backward=False,
-    module_options={"enable_backward": False, "default_grid_stride": False, "fast_math": True, "max_unroll": 4},
-  )
-  def deferred_taa_display_ao(
+  @wp.kernel(module="unique", enable_backward=False, module_options=_DISPLAY_OPTS)
+  @concrete(proxies=contact.Proxies if ao else int)
+  def deferred_taa_display(
     # In:
     src: Source,
     env: EnvironmentArrays,
@@ -354,8 +251,10 @@ def _make_taa_display_ao():
     history: wp.array3d[wp.vec4h],
     hist_len: wp.array3d[wp.uint8],
   ):
-    """`deferred_taa_display` with analytic contact AO fused in one pass (pass `cam = -ncam` to
-    batch `ncam` uniform-resolution cameras)."""
+    """Single-kernel fused TAA resolve -> exposure gain -> optional contact AO -> grading ->
+    tone-map -> LUT -> sRGB display (eliminates `taa_write_back` and the separate
+    `deferred_display` HDR read/write pass; pass `cam = -ncam` to batch `ncam` uniform-resolution
+    cameras)."""
     row_id, j = wp.tid()
     if cam < 0:
       ncam = -cam
@@ -372,25 +271,25 @@ def _make_taa_display_ao():
     manual_exp = exposure_source.manual_exposure(src, world, c_id)
     disp_exp = manual_exp * a_scale
     exp_s = wp.max(manual_exp * wp.where(a_scale > 0.0, a_scale, 1.0), 1.0e-12)
-    y = i // width
-    x = i - y * width
     c_adr = src.lens[c_id].adr
-    cur_exp = color.sanitize_hdr(_read_hdr(out, world, c_adr + i)) * exp_s
-    # Apply jitter-matched Contact AO PRE-TAA so AO is temporally anti-aliased and never flickers.
-    att = contact.factor(
-      cur_exp, out, proxies, src.lens[c_id], world, c_id, c_adr, x, y, width, height, strength, tmp.jitter[world]
-    )
+    att = wp.vec3(1.0)
+    if wp.static(ao):
+      y = i // width
+      x = i - y * width
+      cur_exp = color.sanitize_hdr(_read_hdr(out, world, c_adr + i)) * exp_s
+      # Apply jitter-matched Contact AO PRE-TAA so AO is temporally anti-aliased and never flickers.
+      att = factor_ao(
+        cur_exp, out, proxies, src.lens[c_id], world, c_id, c_adr, x, y, width, height, strength, tmp.jitter[world]
+      )
     c = taa_lib.resolve_pixel(
       out, tmp, src.lens[c_id], world, c_id, c_adr, i, width, height, exp_s, disp_exp, att, history, hist_len
     )
     _write(src, env, lut_table, lut_indices, lut_params, world, c_id, i, width, height, c, graded, out, exposed_out)
 
-  return deferred_taa_display_ao
+  return deferred_taa_display
 
 
-def make_taa_display(*, ao: bool) -> wp.Kernel:
-  """The fused TAA + deferred display kernel, with or without contact AO."""
-  return _make_taa_display_ao() if ao else deferred_taa_display
+deferred_taa_display: Final = make_taa_display(ao=False)
 
 
 def source_kind(layout: OutputLayout) -> int:
@@ -720,6 +619,8 @@ class Imaging:
           )
     if ao is not None:
       contact.bin_proxies(ao[1], src.lens, self._sizes, self.device)
+    ao_proxies: object = ao[1] if ao is not None else 0
+    ao_strength = ao[0] if ao is not None else 0.0
     kernel = make_display(ao=ao is not None)
     if self._uniform_cams and (not bloom_active or bloom_batched_mip is not None):
       width, height = self.sizes[0]
@@ -732,8 +633,24 @@ class Imaging:
 
       def band_all(a: int, b: int) -> None:
         """Pixels [a, b) across all `ncam` uniform-resolution cameras in one launch."""
-        args = [src, env, scale, cam_intrinsics] if ao is None else [src, env, scale, cam_intrinsics, ao[1], ao[0]]
-        inputs = [*args, bmip, bscale, lut_table, lut_indices, lut_params, graded_flag, -ncam, width, height, a]
+        inputs = [
+          src,
+          env,
+          scale,
+          cam_intrinsics,
+          ao_proxies,
+          ao_strength,
+          bmip,
+          bscale,
+          lut_table,
+          lut_indices,
+          lut_params,
+          graded_flag,
+          -ncam,
+          width,
+          height,
+          a,
+        ]
         wp.launch(kernel, dim=(nunit * ncam, b - a), inputs=inputs, outputs=[out, self.exposed], device=self.device)
 
       launch_bands(kernel.module, device=self.device, n=width * height, launch=band_all, min_band=DISPLAY_BAND)
@@ -760,8 +677,24 @@ class Imaging:
           lut_params: wp.array[lut_lib.Lut3DParams, [1]] = lut_params,
         ) -> None:
           """Pixels [a, b) of camera `cam`."""
-          args = [src, env, scale, cam_intrinsics] if ao is None else [src, env, scale, cam_intrinsics, ao[1], ao[0]]
-          inputs = [*args, bmip, bscale, lut_table, lut_indices, lut_params, graded_flag, cam, width, height, a]
+          inputs = [
+            src,
+            env,
+            scale,
+            cam_intrinsics,
+            ao_proxies,
+            ao_strength,
+            bmip,
+            bscale,
+            lut_table,
+            lut_indices,
+            lut_params,
+            graded_flag,
+            cam,
+            width,
+            height,
+            a,
+          ]
           wp.launch(kernel, dim=(nunit, b - a), inputs=inputs, outputs=[out, self.exposed], device=self.device)
 
         launch_bands(kernel.module, device=self.device, n=width * height, launch=band, min_band=DISPLAY_BAND)
@@ -797,6 +730,8 @@ class Imaging:
     taa_pass, tmp = fused_taa
     if ao is not None:
       contact.bin_proxies(ao[1], src.lens, self._sizes, self.device)
+    ao_proxies: object = ao[1] if ao is not None else 0
+    ao_strength = ao[0] if ao is not None else 0.0
     taa_kernel = make_taa_display(ao=ao is not None)
     taa_outputs = [out, self.exposed, taa_pass.history, taa_pass.hist_len]
     ncam = len(self.sizes)
@@ -805,8 +740,22 @@ class Imaging:
 
       def band_taa_all(a: int, b: int) -> None:
         """Fused TAA + display over pixels [a, b) across all uniform-res cameras."""
-        args = [src, env, scale, tmp] if ao is None else [src, env, scale, tmp, ao[1], ao[0]]
-        inputs = [*args, lut_table, lut_indices, lut_params, graded_flag, -ncam, width, height, a]
+        inputs = [
+          src,
+          env,
+          scale,
+          tmp,
+          ao_proxies,
+          ao_strength,
+          lut_table,
+          lut_indices,
+          lut_params,
+          graded_flag,
+          -ncam,
+          width,
+          height,
+          a,
+        ]
         wp.launch(taa_kernel, dim=(nunit * ncam, b - a), inputs=inputs, outputs=taa_outputs, device=self.device)
 
       launch_bands(taa_kernel.module, device=self.device, n=width * height, launch=band_taa_all, min_band=DISPLAY_BAND)
@@ -821,8 +770,22 @@ class Imaging:
           height: int = height,
         ) -> None:
           """Fused TAA + display over pixels [a, b) of camera `cam`."""
-          args = [src, env, scale, tmp] if ao is None else [src, env, scale, tmp, ao[1], ao[0]]
-          inputs = [*args, lut_table, lut_indices, lut_params, graded_flag, cam, width, height, a]
+          inputs = [
+            src,
+            env,
+            scale,
+            tmp,
+            ao_proxies,
+            ao_strength,
+            lut_table,
+            lut_indices,
+            lut_params,
+            graded_flag,
+            cam,
+            width,
+            height,
+            a,
+          ]
           wp.launch(taa_kernel, dim=(nunit, b - a), inputs=inputs, outputs=taa_outputs, device=self.device)
 
         launch_bands(taa_kernel.module, device=self.device, n=width * height, launch=band_taa, min_band=DISPLAY_BAND)

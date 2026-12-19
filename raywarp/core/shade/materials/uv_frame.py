@@ -4,12 +4,12 @@ primitive's analytic mapping (`texture.make_primitive_uv`), and the material's m
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import Final, cast
 
 import warp as wp
 
-from raywarp._base.types import UV_MESH, MeshAdr, TexRole, uv_xform
+from raywarp._base.types import UV_MESH, TexRole, uv_xform
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.rays import Cutout, GeometryFields, Hit, LiveUvCutout
@@ -23,132 +23,6 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 _ROLE_RGB: Final = int(TexRole.RGB)
 _ROLE_RGBA: Final = int(TexRole.RGBA)
-# Maximum UV sets per mesh supported by `role_uv_bits` (2 bits per role -> sets 0..3).
-MAX_UV_SETS: Final = 4
-
-
-def pack_role_uv_bits(role_sets: Mapping[int | TexRole, int]) -> int:
-  """Packs per-role UV set indices (0..3) into a 32-bit `role_uv_bits` mask (2 bits per role)."""
-  bits = 0
-  for role, uv_set in role_sets.items():
-    r = int(role)
-    s = uv_set
-    if not (0 <= r < 16):
-      raise ValueError(f"TexRole index out of range [0, 16): {r}")
-    if not (0 <= s < MAX_UV_SETS):
-      raise ValueError(f"UV set index out of range [0, {MAX_UV_SETS}): {s}")
-    bits = (bits & ~(3 << (2 * r))) | (s << (2 * r))
-  return bits
-
-
-@wp.func(inline=True)
-def role_uv_set(
-  # In:
-  role_uv_bits: wp.uint32,
-  role: int,
-) -> int:
-  """Extracts the 2-bit UV set index (0..3) assigned to `TexRole` `role` in `role_uv_bits`."""
-  if role < 0 or role >= 16:
-    return 0
-  return int((role_uv_bits >> wp.uint32(2 * role)) & wp.uint32(3))
-
-
-@wp.func
-def extra_uv_address(
-  # Model:
-  mesh_adr: wp.array1d[MeshAdr],
-  mesh_uv_extra: wp.array1d[wp.vec2i],
-  # In:
-  mesh_id: int,
-  uv_set: int,
-) -> wp.vec2i:
-  """Resolves `(texcoord_adr, face_row_adr)` for UV set `uv_set` in `0..3` of mesh `mesh_id`.
-
-  Set 0 reads `mesh_adr[mesh_id]`; sets 1..3 read packed 3-per-mesh rows in `mesh_uv_extra`
-  (`3 * mesh_id + (uv_set - 1)`) when packed for multi-UV (`shape[0] >= 3 * nmesh`), or the
-  legacy 1-per-mesh `mesh_uv_second[mesh_id]` for set 1. Missing sets fall back to set 0.
-  """
-  mesh = mesh_adr[mesh_id]
-  base = wp.vec2i(mesh.texcoord, mesh.face)
-  if uv_set <= 0 or uv_set >= wp.static(MAX_UV_SETS):
-    return base
-  nmesh = mesh_adr.shape[0]
-  if mesh_uv_extra.shape[0] >= 3 * nmesh:
-    row = mesh_uv_extra[3 * mesh_id + (uv_set - 1)]
-    if row[0] != wp.static(UV_MESH) and row[0] >= 0:
-      return row
-    return base
-  if uv_set == 1 and mesh_id < mesh_uv_extra.shape[0]:
-    row = mesh_uv_extra[mesh_id]
-    if row[0] != wp.static(UV_MESH) and row[0] >= 0:
-      return row
-  return base
-
-
-@wp.func
-def mesh_uv_for_set(
-  # Model:
-  mesh_adr: wp.array1d[MeshAdr],
-  mesh_uv_extra: wp.array1d[wp.vec2i],
-  mesh_facetexcoord: wp.array1d[wp.vec3i],
-  mesh_texcoord: wp.array1d[wp.vec2s],
-  mesh_vert: wp.array1d[wp.vec3],
-  mesh_face: wp.array1d[wp.vec3i],
-  # In:
-  hit: Hit,
-  uv_set: int,
-  repeat: wp.vec2,
-) -> tuple[bool, wp.vec2, wp.vec3, wp.vec3, float]:
-  """Evaluates `(has_uv, uv, tangent, bitangent, uv_per_length)` for mesh UV set `uv_set` (0..3)."""
-  mesh = mesh_adr[hit.mesh_id]
-  adr = extra_uv_address(mesh_adr, mesh_uv_extra, hit.mesh_id, uv_set)
-  ident = uv_xform(1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
-  has_uv, uv0, uv1, uv2 = texture.triangle_uvs(mesh_facetexcoord, mesh_texcoord, mesh, adr, ident, hit.face_id)
-  if not has_uv:
-    return False, wp.vec2(0.0), wp.vec3(0.0), wp.vec3(0.0), 0.0
-  uv, tangent, bitangent, uv_per_length = texture.mesh_triangle_frame(
-    mesh_vert, mesh_face, mesh, hit.face_id, hit.bary_u, hit.bary_v, uv0, uv1, uv2, repeat
-  )
-  return True, uv, tangent, bitangent, uv_per_length
-
-
-@wp.func
-@device_generic
-def role_uv_frame[M: MaterialTables](
-  # Model:
-  mats: M,
-  # In:
-  hit: Hit,
-  role_uv_bits: wp.uint32,
-  role: int,
-  repeat: wp.vec2,
-  base_uv: wp.vec2,
-  base_tangent: wp.vec3,
-  base_bitangent: wp.vec3,
-  base_density: float,
-  scale: float,
-) -> tuple[wp.vec2, wp.vec3, wp.vec3, float]:
-  """Returns the `(uv, tangent, bitangent, uv_per_length)` for `TexRole` `role`, reading its
-  independent UV set (0..3) from `role_uv_bits` when non-zero; otherwise returns the base frame
-  with zero extra mesh lookups."""
-  uv_set = role_uv_set(role_uv_bits, role)
-  if uv_set == 0 or hit.mesh_id < 0 or hit.face_id < 0:
-    return base_uv, base_tangent, base_bitangent, base_density
-  has_uv, uv, tangent, bitangent, density = mesh_uv_for_set(
-    mats.mesh_adr,
-    mats.mesh_uv_second,
-    mats.mesh_facetexcoord,
-    mats.mesh_texcoord,
-    mats.mesh_vert,
-    mats.mesh_face,
-    hit,
-    uv_set,
-    repeat,
-  )
-  if not has_uv:
-    return base_uv, base_tangent, base_bitangent, base_density
-  return uv, tangent * scale, bitangent * scale, density / scale
-
 
 # A paired accessor: used only when both the factory and geometry carrier select live UVs.
 type UvAddress = Callable[[Cutout | LiveUvCutout | MaterialTables, int, int], tuple[wp.vec2i, uv_xform]]

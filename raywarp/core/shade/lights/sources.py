@@ -340,10 +340,7 @@ def make_exact_test(  # noqa: C901, PLR0915 (specializes grid + BVH exact-cut te
     if wp.static(reads):
       k_cap = run_cap(geo.rt, geo.bits2)
     bvh_on = (
-      k_cap > 0
-      and lit.extras.shape[0] > 0
-      and lit.extras[0].bvh_active != 0
-      and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS)
+      k_cap > 0 and lit.extras.shape[0] > 0 and lit.extras[0].bvh_active != 0 and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS)
     )
     if bvh_on:
       # LightBVH path: check if `li` ranks within the top-`k_cap` lights of the scene (matching
@@ -580,27 +577,6 @@ def lobe_remainder(
   if lobes.fuzz_weight > 0.0:
     albedo = albedo * lobes.under_fuzz + lobes.fuzz_color * (lobes.fuzz_weight * lobes.fuzz_albedo)
   return wp.cw_mul(wp.max(rest, wp.vec3(0.0)), albedo) * brdf.diffuse_lambert()
-
-
-@wp.func
-def lobe_remainder_split(
-  # In:
-  rest: wp.vec3,
-  lobes: Lobes,
-) -> tuple[wp.vec3, wp.vec3]:
-  """`(diffuse, specular)` split of `lobe_remainder`: the diffuse lobe under any coat and fuzz,
-  and the specular, coat and fuzz lobes."""
-  diff_a = lobes.diffuse_color
-  spec_a = wp.cw_mul(lobes.spec_albedo, lobes.energy_comp)
-  if lobes.coat > 0.0:
-    scale = material.coat_base_scale(lobes, lobes.coat_nov)
-    diff_a = wp.cw_mul(diff_a, scale)
-    spec_a = wp.cw_mul(spec_a, scale) + wp.vec3(lobes.coat_albedo)
-  if lobes.fuzz_weight > 0.0:
-    diff_a = diff_a * lobes.under_fuzz
-    spec_a = spec_a * lobes.under_fuzz + lobes.fuzz_color * (lobes.fuzz_weight * lobes.fuzz_albedo)
-  r = wp.max(rest, wp.vec3(0.0)) * brdf.diffuse_lambert()
-  return wp.cw_mul(r, diff_a), wp.cw_mul(r, spec_a)
 
 
 @specialize
@@ -858,9 +834,7 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
       if y > 0.0:
         total += e
         if y > weak_y:
-          top, top_y, top_r, top_g, top_b, weakest, weak_y = insert_top(
-            top, top_y, top_r, top_g, top_b, weakest, li, y, e
-          )
+          top, top_y, top_r, top_g, top_b, weakest, weak_y = insert_top(top, top_y, top_r, top_g, top_b, weakest, li, y, e)
 
     if extras.bvh_nnode > 0:
       # 1. Greedy O(log N) descent to the highest-importance leaf to seed `weak_y` immediately
@@ -890,9 +864,7 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
           if y > 0.0:
             total += e
             if y > weak_y:
-              top, top_y, top_r, top_g, top_b, weakest, weak_y = insert_top(
-                top, top_y, top_r, top_g, top_b, weakest, li, y, e
-              )
+              top, top_y, top_r, top_g, top_b, weakest, weak_y = insert_top(top, top_y, top_r, top_g, top_b, weakest, li, y, e)
       else:
         seed_leaf = -1
 
@@ -960,9 +932,7 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
             # Exact symmetric collapse when no light in cluster can beat `weak_y`; soft tie-break
             # valve only when `weak_y > 0` and cluster bound is close to `weak_y` (never starves
             # bright right-subtree lights).
-            collapse = max_y <= weak_y or (
-              weak_y > 0.0 and n_leaf_evals >= leaf_budget and max_y <= weak_y * 1.25
-            )
+            collapse = max_y <= weak_y or (weak_y > 0.0 and n_leaf_evals >= leaf_budget and max_y <= weak_y * 1.25)
             if collapse:
               total += bvh_lib.cluster_irradiance(extras, idx, point, normal, lit.falloff_floor)
               idx = mn
@@ -1014,9 +984,7 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
       if y > 0.0:
         total += e
         if y > weak_y:
-          top, top_y, top_r, top_g, top_b, weakest, weak_y = insert_top(
-            top, top_y, top_r, top_g, top_b, weakest, li, y, e
-          )
+          top, top_y, top_r, top_g, top_b, weakest, weak_y = insert_top(top, top_y, top_r, top_g, top_b, weakest, li, y, e)
     n = int(0)
     for k in range(wp.static(cap)):
       if top[k] >= 0:
@@ -1042,10 +1010,7 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
     if wp.static(reads):
       k_cap = run_cap(geo.rt, geo.bits2)
     bvh_on = (
-      k_cap > 0
-      and lit.extras.shape[0] > 0
-      and lit.extras[0].bvh_active != 0
-      and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS)
+      k_cap > 0 and lit.extras.shape[0] > 0 and lit.extras[0].bvh_active != 0 and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS)
     )
     if bvh_on:
       # LightBVH covers all non-directional lights directly via deterministic Barnes-Hut cut

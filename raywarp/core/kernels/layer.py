@@ -20,7 +20,7 @@ from raywarp.core.kernels.abi.tables import instance_rgba, material_value
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.environment import ibl
 from raywarp.core.shade.materials import brdf
-from raywarp.core.shade.materials.material import COAT_F0, Lobes, Surface, coat_transmittance
+from raywarp.core.shade.materials.material import COAT_F0, Surface, coat_transmittance
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -564,42 +564,6 @@ def make_coverage(f: Features, *, fold: bool):  # noqa: C901
 
 @wp.func(inline=True)
 @device_generic
-def coverage_from_lobes[G: GeometryFields](
-  # Model:
-  geo: G,
-  # In:
-  surface: Surface,
-  lobes: Lobes,
-  hit: rays.Hit,
-  nov: float,
-  fold: bool,
-) -> Coverage:
-  """Zero-LUT-fetch `Coverage` reusing `lobes.spec_albedo`, `lobes.energy_comp`, and
-  `lobes.coat_albedo` already computed by `shading_lobes`."""
-  c = Coverage()
-  alpha = surface.alpha
-  if fold:
-    alpha = _folded(geo, hit.instance_id, alpha, surface.specular_only)
-  c.opacity = wp.clamp(alpha, 0.0, 1.0)
-  c.specular_only = surface.specular_only
-  c.roughness = surface.perceptual_roughness
-  c.base_color = surface.base_color
-  if surface.specular_only:
-    e = wp.cw_mul(lobes.spec_albedo, lobes.energy_comp)
-    b = surface.base_color
-    trans_color = wp.vec3(wp.clamp(b[0], 0.0, 1.0), wp.clamp(b[1], 0.0, 1.0), wp.clamp(b[2], 0.0, 1.0))
-    if lobes.coat > 0.0:
-      if lobes.coat_openpbr:
-        coat_t = coat_transmittance(lobes.coat_color, lobes.coat_ior, nov, lobes.coat_nov)
-        trans_color = wp.cw_mul(trans_color, wp.vec3(1.0 - lobes.coat) + coat_t * lobes.coat)
-      e = e * (1.0 - lobes.coat_albedo) + wp.vec3(lobes.coat_albedo)
-    c.reflected = wp.clamp((e[0] + e[1] + e[2]) * wp.static(1.0 / 3.0), 0.0, 1.0)
-    c.color = trans_color
-  return c
-
-
-@wp.func(inline=True)
-@device_generic
 def exit_solid_coverage[G: GeometryFields](
   # Model:
   geo: G,
@@ -621,9 +585,7 @@ def exit_solid_coverage[G: GeometryFields](
   for Snell + Beer-Lambert continuation.
   """
   c = Coverage()
-  rgba, mat_id = instance_rgba(
-    geo.color_rule, geo.instance_material, geo.instance_color, geo.material_base_color, worldid, gi
-  )
+  rgba, mat_id = instance_rgba(geo.color_rule, geo.instance_material, geo.instance_color, geo.material_base_color, worldid, gi)
   # Exit faces of a solid dielectric do not re-apply surface opacity `(1 - opacity)` (already paid
   # upon entry): only internal Fresnel reflectance `c.reflected` attenuates the exiting ray.
   c.opacity = 0.0

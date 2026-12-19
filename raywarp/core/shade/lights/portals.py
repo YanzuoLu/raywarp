@@ -203,19 +203,6 @@ def _portal_mixture_pdf_with_gen(
 
 
 @wp.func
-def portal_mixture_pdf(
-  # Model:
-  table: PortalTable,
-  # In:
-  origin: wp.vec3,
-  direction: wp.vec3,
-) -> float:
-  """Solid-angle PDF of sampling `direction` from the uniform mixture over all portals in `table`
-  (0 if the ray hits no portal)."""
-  return _portal_mixture_pdf_with_gen(table, origin, direction, -1, 0.0)
-
-
-@wp.func
 def sample_hemisphere_mis(
   # Model:
   table: PortalTable,
