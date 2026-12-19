@@ -29,6 +29,7 @@ from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_HDR, OUT_HDR_S
 from raywarp.core.kernels.wf_common import (
   CAM_PINHOLE,
   THIN_DIRECT_SHADOW,
+  THIN_LIGHT_LINKING,
   THIN_REFLECT,
   THIN_SINGLE_CAM,
   ClosestBatch,
@@ -74,12 +75,12 @@ from raywarp.core.trace.optix.device.thin_fast_rich_programs import (
   RICH_BUILDERS,
   RICH_CENTRED_FIRST,
   RICH_COATED,
+  RICH_F_LIGHT_BVH,
+  RICH_F_LIGHT_LINKING,
   RICH_GLASS_BOUNCE,
   RICH_GLASS_OPAQUE,
   RICH_KIND_BOUNCE,
-  RICH_KIND_GLASS,
   RICH_KIND_GLASS_BOUNCE,
-  RICH_KIND_GLASS_OPAQUE,
   RICH_KIND_REFL,
   RICH_LIGHT_CAP,
   RICH_LIGHT_GRID,
@@ -1232,8 +1233,7 @@ class OptixThinFastRichPipeline(_OptixBoundPipelineBase):
     if device_caps(self.device).capturing():
       raise RuntimeError(f"lazy rich OptiX PTX ({kind}) must be compiled outside a capture first")
     ptx = _get_thin_fast_rich_ptx(self.device, kind, aniso=use_aniso)
-    has_shadow_ray = kind in (RICH_KIND_GLASS, RICH_KIND_GLASS_OPAQUE, RICH_KIND_GLASS_BOUNCE)
-    custom_shadows = (False, True) if has_shadow_ray else (False,)
+    custom_shadows = (False, True)
     required = [RICH_RAYGEN_BY_KIND[kind], "__miss__render", "__closesthit__triangle", "__closesthit__custom"]
     for shared, hkind in HitGroups.of(self.scene).members():
       if hkind == CURVES:
@@ -1274,13 +1274,12 @@ class OptixThinFastRichPipeline(_OptixBoundPipelineBase):
       has_custom=self._caps[1],
       opacity_micromaps=self._caps[2],
     )
-    has_shadow_ray = kind in (RICH_KIND_GLASS, RICH_KIND_GLASS_OPAQUE, RICH_KIND_GLASS_BOUNCE)
     bundle = self._build_bound_bundle(
       mod,
       record,
       entries,
       rich_anyhit_programs(kind),
-      has_shadow_custom_is=has_shadow_ray,
+      has_shadow_custom_is=True,
     )
     self._mod_bundles[mkey] = bundle
     return bundle
@@ -1625,6 +1624,8 @@ class OptixThinTracer:
     vis: VisBuffer | None = None,
     cb: ClosestBatch | None = None,
     sq: ShadowBatch | None = None,
+    lit: Lights | None = None,
+    shadow_light_idx: wp.array1d[wp.int32] | None = None,
     extra_flags: int = 0,
     launch_stride: int = 0,
   ) -> ThinLaunchParams:
@@ -1636,6 +1637,15 @@ class OptixThinTracer:
     p.prev_camera_ptr = wp.uint64(chunk.prev_camera.ptr or 0) if chunk.prev_camera.shape[0] > 0 else wp.uint64(0)
     p.prev_count_ptr = wp.uint64(chunk.prev_count.ptr or 0) if chunk.prev_count.shape[0] > 0 else wp.uint64(0)
     p.jitter_ptr = wp.uint64(chunk.jitter.ptr or 0) if chunk.jitter.shape[0] > 0 else wp.uint64(0)
+    p.light_extras_ptr = (
+      wp.uint64(lit.extras.ptr or 0) if (lit is not None and lit.extras.shape[0] > 0) else wp.uint64(0)
+    )
+    p.shadow_light_idx_ptr = (
+      wp.uint64(shadow_light_idx.ptr or 0)
+      if (shadow_light_idx is not None and shadow_light_idx.shape[0] > 0)
+      else wp.uint64(0)
+    )
+    p.shadow_light_idx_len = int(shadow_light_idx.shape[0]) if shadow_light_idx is not None else 0
     p.curve_instance = sc.worlds.curve_instance if sc.has_world_curves else self._dummy_i
     p.prim_code = sc.worlds.prim_code if sc.primitive_types else self._dummy_i2
     p.shared_curve_instance = sc.shared.curve_instance if sc.has_shared_curves else self._dummy_i
@@ -1702,12 +1712,24 @@ class OptixThinTracer:
     *,
     max_count: int | None = None,
     direct: bool = False,
+    lit: Lights | None = None,
+    shadow_light_idx: wp.array1d[wp.int32] | None = None,
+    light_linking: bool = False,
   ) -> None:
-    """Traces Stage 3A/GI/Grid/Area shadow batch `sq` via OptiX (1 ray/thread)."""
+    """Traces Stage 3A/GI/Grid/Area shadow batch `sq` via OptiX (1 ray/thread, including single-pass
+    hardware any-hit `shadowLink` when `light_linking=True`)."""
     pipe = self.pipeline()
     n = sq.capacity if max_count is None else min(sq.capacity, max_count)
+    extra = (THIN_DIRECT_SHADOW if direct else 0) | (THIN_LIGHT_LINKING if light_linking else 0)
     p = self._make_params(
-      geo, chunk, chunk.spp, sq=sq, extra_flags=THIN_DIRECT_SHADOW if direct else 0, launch_stride=n
+      geo,
+      chunk,
+      chunk.spp,
+      sq=sq,
+      lit=lit if light_linking else None,
+      shadow_light_idx=shadow_light_idx if light_linking else None,
+      extra_flags=extra,
+      launch_stride=n,
     )
     pipe.launch(THIN_SHADOW_BATCH, p, n, self.cut_fn)
 
@@ -1781,6 +1803,7 @@ class OptixThinTracer:
       geo.bits,
       geo.bits2,
       geo.rt.flags,
+      geo.rt.budget,
       lit.nlight,
       lit.bits,
       ncam,
@@ -1917,6 +1940,8 @@ class OptixThinTracer:
     light_cap: bool = False,
     hit_light_cap: bool = False,
     light_panels: bool = False,
+    light_linking: bool = False,
+    light_bvh: bool = False,
     aniso: bool = False,
     soft_shadows: bool = False,
     soft_filter: bool = False,
@@ -1971,6 +1996,7 @@ class OptixThinTracer:
       flags |= RICH_VISIBLE_LIGHTS
     if ray_dof:
       flags |= RICH_RAY_DOF
+    rich_flags = (RICH_F_LIGHT_LINKING if light_linking else 0) | (RICH_F_LIGHT_BVH if light_bvh else 0)
 
     curve_arr = sc.worlds.curve_instance if sc.has_world_curves else self._dummy_i
     prim_arr = sc.worlds.prim_code if sc.primitive_types else self._dummy_i2
@@ -2177,6 +2203,7 @@ class OptixThinTracer:
       geo.bits,
       geo.bits2,
       geo.rt.flags,
+      geo.rt.budget,
       geo.rt.hit_light_cap,
       hit_light_cap,
       lit.nlight,
@@ -2193,6 +2220,7 @@ class OptixThinTracer:
       out.bits,
       out.half,
       flags,
+      rich_flags,
       cam_model,
       spp,
       p_soft_filter,
@@ -2224,6 +2252,7 @@ class OptixThinTracer:
       p.unit_offset = 0
       p.nray = ctx.nray
       p.trace_flags = flags
+      p.rich_flags = rich_flags
       p.cam_model = cam_model
       p.spp = spp
       p.soft_filter = p_soft_filter

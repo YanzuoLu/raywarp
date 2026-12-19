@@ -252,7 +252,7 @@ def test_fast_and_rich_bound_entries_determinism_and_invariance():
 
   b1 = thin_fast_programs.fast_bound_entries(p)
   assert b1 == thin_fast_programs.fast_bound_entries(p)
-  assert len(b1) == 13
+  assert len(b1) == len(thin_fast_programs._FAST_BOUND_FIELDS)
   assert [off for off, _ in b1] == sorted(off for off, _ in b1)
 
   raw = bytes(struct_mirror(p))

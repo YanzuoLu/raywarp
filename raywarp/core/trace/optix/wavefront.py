@@ -1366,18 +1366,26 @@ class WavefrontRenderer:
           eff.transparency or eff.transmissive or eff.refraction or eff.glass_shapes
         )
         has_glass = has_primary_glass or (eff.any_rgb and eff.shadows and (eff.translucent_shadows or eff.tinted_shadows))
-        has_light_grid = eff.any_rgb and eff.culling and ctx.light_grid is not None
-        has_light_cap = eff.any_rgb and eff.light_cap > 0 and (has_light_grid or ctx.scene.nlight > eff.light_cap)
+        has_light_grid = eff.any_rgb and not eff.unlit and eff.culling and ctx.light_grid is not None
+        has_light_bvh = eff.any_rgb and not eff.unlit and ctx.light_bvh is not None
+        has_light_cap = (
+          eff.any_rgb
+          and not eff.unlit
+          and eff.light_cap > 0
+          and (has_light_grid or has_light_bvh or ctx.scene.nlight > eff.light_cap)
+        )
         has_hit_light_cap = (
           eff.any_rgb
+          and not eff.unlit
           and eff.hit_light_cap > 0
           and eff.glossy > 0
           and has_reflective
-          and (has_light_grid or ctx.scene.nlight > eff.hit_light_cap)
+          and (has_light_grid or has_light_bvh or ctx.scene.nlight > eff.hit_light_cap)
         )
         has_soft_filter = (
           ctx.settings.soft_shadow_filter()
           and eff.any_rgb
+          and not eff.unlit
           and eff.shadows
           and caps.has_soft_casters
           and spp == 1
@@ -1385,6 +1393,7 @@ class WavefrontRenderer:
         has_shadow_compact = (
           ctx.settings.shadow_temporal_compaction()
           and eff.any_rgb
+          and not eff.unlit
           and eff.shadows
           and spp == 1
           and ctx.history is not None
@@ -1392,6 +1401,7 @@ class WavefrontRenderer:
         has_soft_shadows = (
           (not has_soft_filter)
           and eff.any_rgb
+          and not eff.unlit
           and eff.shadows
           and caps.has_soft_casters
           and (eff.shadow_samples > 1 or max_rays_per_caster > 1)
@@ -1407,26 +1417,28 @@ class WavefrontRenderer:
           out,
           trace_flags,
           textured=eff.any_rgb and (eff.textures or eff.vertex_colors),
-          coated=eff.any_rgb and (eff.clearcoat or eff.coat_layer),
+          coated=eff.any_rgb and not eff.unlit and (eff.clearcoat or eff.coat_layer),
           spp=spp,
-          reflections=eff.any_rgb and eff.glossy > 0 and has_reflective,
+          reflections=eff.any_rgb and not eff.unlit and eff.glossy > 0 and has_reflective,
           glass=has_glass,
           has_primary_glass=has_primary_glass,
           has_reflective_translucent=caps.has_reflective_translucent,
-          area_lights=eff.any_rgb and eff.area_lights,
+          area_lights=eff.any_rgb and not eff.unlit and eff.area_lights,
           cam_model=_rich_cam_model_id(ctx),
           centred_first=centred_first,
           has_flex=ctx.scene.deformables.count > 0,
           light_grid=has_light_grid,
           light_cap=has_light_cap,
           hit_light_cap=has_hit_light_cap,
-          light_panels=eff.any_rgb and eff.light_panels,
+          light_panels=eff.any_rgb and not eff.unlit and eff.light_panels,
+          light_linking=eff.any_rgb and not eff.unlit and (eff.light_linking or ctx.tables.linking_active),
+          light_bvh=has_light_bvh,
           aniso=eff.any_rgb and eff.textures and eff.anisotropy > 1,
           soft_shadows=has_soft_shadows,
           soft_filter=has_soft_filter,
           shadow_compact=has_shadow_compact,
           rolling_shutter=has_ray_rs,
-          svgf=eff.any_rgb and ctx.settings.svgf_enabled() and ctx.history is not None,
+          svgf=eff.any_rgb and not eff.unlit and ctx.settings.svgf_enabled() and ctx.history is not None,
           frame=frame,
           seed=seed,
         )
@@ -1789,7 +1801,21 @@ class WavefrontRenderer:
         # Stage 3A: Primary shadow batch (gated on `need_shadows`) + shadow budget resolve.
         if need_shadows:
           sh_dim = n_samples if direct_shadow else min(sc.shadow_batch.capacity, n_samples * shadow_mult)
-          if need_linking:
+          if need_linking and isinstance(self.tracer, OptixThinTracer):
+            self.tracer.trace_shadow_batch(
+              ctx,
+              frame,
+              geo,
+              cams,
+              chunk,
+              sc.shadow_batch,
+              max_count=sh_dim,
+              direct=direct_shadow,
+              lit=lit,
+              shadow_light_idx=sc.shadow_light_idx,
+              light_linking=True,
+            )
+          elif need_linking:
             self._trace_linked_shadow_batch(
               ctx,
               frame,
@@ -1846,7 +1872,20 @@ class WavefrontRenderer:
           )
           if need_shadows:
             layer_sh_dim = min(sc.shadow_batch.capacity, n_samples * shadow_mult)
-            if need_linking:
+            if need_linking and isinstance(self.tracer, OptixThinTracer):
+              self.tracer.trace_shadow_batch(
+                ctx,
+                frame,
+                geo,
+                cams,
+                chunk,
+                sc.shadow_batch,
+                max_count=layer_sh_dim,
+                lit=lit,
+                shadow_light_idx=sc.shadow_light_idx,
+                light_linking=True,
+              )
+            elif need_linking:
               self._trace_linked_shadow_batch(
                 ctx,
                 frame,
@@ -1891,7 +1930,20 @@ class WavefrontRenderer:
           )
           if need_refl_shadows:
             refl_sh_dim = min(sc.shadow_batch.capacity, refl_dim * caps.n_dir_casters * max_rays_per_caster)
-            if need_linking:
+            if need_linking and isinstance(self.tracer, OptixThinTracer):
+              self.tracer.trace_shadow_batch(
+                ctx,
+                frame,
+                geo,
+                cams,
+                chunk,
+                sc.shadow_batch,
+                max_count=refl_sh_dim,
+                lit=lit,
+                shadow_light_idx=sc.shadow_light_idx,
+                light_linking=True,
+              )
+            elif need_linking:
               self._trace_linked_shadow_batch(
                 ctx,
                 frame,

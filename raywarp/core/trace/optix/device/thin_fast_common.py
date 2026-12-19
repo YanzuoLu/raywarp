@@ -43,6 +43,8 @@ from raywarp.core.shade.environment import envmap
 from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.shade.gi import probes as gi_probes
 from raywarp.core.shade.gi.probes import RenderVolume, render_volume_from
+from raywarp.core.shade.lights.bvh import LightExtras
+from raywarp.core.shade.lights.ies_table import IesTable
 from raywarp.core.shade.lights.punctual import Light, LightHot, Lights
 from raywarp.core.shade.reflections.local_probes import LocalProbeTable
 from raywarp.core.trace.accel.instances import closer
@@ -209,7 +211,8 @@ class FastLights:
 
 @wp.struct
 class RichLights:
-  """Slim light struct for `RichLaunchParams` (`-200 B` vs `Lights`: omits `ies` and `extras`)."""
+  """Light struct for `RichLaunchParams` (includes `ies` and `extras` for inline IES, LightBVH,
+  and hardware any-hit light/shadow linking while keeping `RichLaunchParams <= 6,400 B`)."""
 
   lights: wp.array2d[Light]
   hot: wp.array2d[LightHot]
@@ -223,11 +226,13 @@ class RichLights:
   grid_far: wp.array[wp.vec3]
   ltc_minv: wp.Texture2D
   ltc_mag: wp.Texture2D
+  ies: IesTable
   visible: wp.array[wp.vec2i]
   nvisible: wp.int32
   bits: wp.int32
   bits2: wp.int32
   falloff_floor: wp.float32
+  extras: wp.array1d[LightExtras]
 
 
 @wp.struct
@@ -389,8 +394,10 @@ _RICH_LIGHT_FIELDS: Final[tuple[str, ...]] = (
   "grid_far",
   "ltc_minv",
   "ltc_mag",
+  "ies",
   "visible",
   "nvisible",
+  "extras",
 )
 _ENV_CORE_FIELDS: Final[tuple[str, ...]] = (
   "exposure",
@@ -484,7 +491,7 @@ def fast_lights_from(lit: Lights) -> FastLights:
 
 
 def rich_lights_from(lit: Lights) -> RichLights:
-  """Copies the rich lighting fields of `Lights` into `RichLights` (omits `ies` & `extras`)."""
+  """Copies the rich lighting fields of `Lights` (including `ies` & `extras`) into `RichLights`."""
   rl = RichLights()
   copy_fields(rl, lit, _RICH_LIGHT_FIELDS)
   return rl

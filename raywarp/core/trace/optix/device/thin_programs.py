@@ -61,6 +61,7 @@ from raywarp.core.kernels.wf_common import (
   THIN_CULL,
   THIN_DIRECT_SHADOW,
   THIN_LEAVE_GLASS,
+  THIN_LIGHT_LINKING,
   THIN_MESH,
   THIN_PLANES,
   THIN_SHARED,
@@ -79,6 +80,8 @@ from raywarp.core.kernels.wf_common import (
   wf_atomic_or_u32,
 )
 from raywarp.core.post.temporal.state import PrevCamera
+from raywarp.core.shade.lights import bvh as bvh_lib
+from raywarp.core.shade.lights.bvh import LightExtras
 from raywarp.core.shade.materials.octahedral import pack_unit, unpack_unit
 from raywarp.core.shade.shadows import penumbra as shadow_penumbra
 from raywarp.core.trace.accel import cutout
@@ -320,6 +323,9 @@ class ThinLaunchParams:
   prev_camera_ptr: wp.uint64
   prev_count_ptr: wp.uint64
   jitter_ptr: wp.uint64
+  light_extras_ptr: wp.uint64
+  shadow_light_idx_ptr: wp.uint64
+  shadow_light_idx_len: int
   curve_instance: wp.array1d[int]
   prim_code: wp.array2d[int]
   shared_curve_instance: wp.array1d[int]
@@ -376,7 +382,7 @@ def thin_ptx_key(arch: int) -> str:
   settings, outputs, `aa.spp`, and camera models)."""
   inc = intrinsics.include_dir()
   parts = (
-    "thin_wavefront_v1",
+    "thin_wavefront_v2",
     arch,
     wp.config.version,
     (wp.config.mode, wp.config.optimization_level, wp.config.verify_fp, wp.config.verify_cuda, wp.config.lineinfo),
@@ -990,12 +996,132 @@ def build_thin() -> wp.Module:  # noqa: C901, PLR0915  # single fixed OptiX modu
     encode_vis_hit(p.closest_batch.vis, i, hit)
 
   @wp.func(inline=True)
+  def _thin_planes_shadow_linked(
+    geo: ThinGeo,
+    trace_flags: int,
+    light_extras_ptr: wp.uint64,
+    light_idx: int,
+    allow_translucent: bool,
+    worldid: int,
+    origin: wp.vec3,
+    direction: wp.vec3,
+    max_dist: float,
+  ) -> wp.vec3:
+    t = wp.vec3(1.0)
+    link_on = (trace_flags & wp.static(THIN_LIGHT_LINKING)) != 0 and light_extras_ptr != wp.uint64(0) and light_idx >= 0
+    for k in range(geo.plane_ids.shape[0]):
+      gi = geo.plane_ids[k]
+      if link_on:
+        extras = wp.array(ptr=light_extras_ptr, dtype=LightExtras, shape=(1,))[0]
+        if not bvh_lib.shadow_linked(extras, light_idx, gi):
+          continue
+      d, _n = _thin_plane_hit(geo, trace_flags, worldid, gi, origin, direction, True, True)
+      if d >= 0.0 and d < max_dist and casts_shadow(geo, gi):
+        if allow_translucent:
+          pt = (
+            world_transmit(geo, worldid, gi)
+            if (trace_flags & wp.static(THIN_WORLD_OPTICS)) != 0
+            else geo.instance_shadow_transmit[gi]
+          )
+          if wp.max(pt[0], wp.max(pt[1], pt[2])) <= 0.0:
+            return wp.vec3(0.0)
+          t = wp.cw_mul(t, pt)
+        else:
+          return wp.vec3(0.0)
+    return t
+
+  @wp.func(inline=True)
+  def _trace_shadow_linked(
+    geo: ThinGeo,
+    trace_flags: int,
+    light_extras_ptr: wp.uint64,
+    light_idx: int,
+    allow_translucent: bool,
+    worldid: int,
+    origin: wp.vec3,
+    direction: wp.vec3,
+    max_dist: float,
+  ) -> tuple[wp.vec3, float]:
+    """Single-pass hardware OptiX any-hit `shadowLink` shadow query returning `(vis, t_block)`."""
+    cull = (trace_flags & wp.static(THIN_CULL)) != 0
+    cull_flag = wp.uint32(wp.where(cull, wp.static(rt_trace.RAY_FLAG_CULL_BACK_FACING_TRIANGLES), 0))
+    vis_bits = wp.where((trace_flags & wp.static(THIN_BAKE_MASK)) != 0, wp.static(rt_trace.BAKE_RAY_MASK), 255)
+    base_mask = wp.where(cull, vis_bits | wp.static(rt_trace.RAY_MASK_CULL), vis_bits & ~wp.static(rt_trace.RAY_MASK_CULL))
+    mask = wp.uint32(base_mask & ~wp.static(rt_trace.NO_SHADOW_BITS))
+
+    t = wp.vec3(1.0)
+    if (trace_flags & wp.static(THIN_PLANES)) != 0:
+      t = _thin_planes_shadow_linked(
+        geo, trace_flags, light_extras_ptr, light_idx, allow_translucent, worldid, origin, direction, max_dist
+      )
+      if wp.max(t[0], wp.max(t[1], t[2])) <= 0.0:
+        return t, -1.0
+    if (trace_flags & wp.static(THIN_SHARED)) != 0:
+      if rt_trace.shared_span(geo.rt_cell, origin, direction, max_dist):
+        res = intrinsics.optix_trace_shadow_linked_t(
+          geo.rt_shared,
+          origin,
+          direction,
+          0.0,
+          max_dist,
+          cull_flag,
+          mask,
+          worldid + wp.static(rt_trace.SHARED_RAY),
+          t,
+          light_idx,
+          allow_translucent,
+        )
+        t = wp.vec3(res[0], res[1], res[2])
+        if res[3] >= 0.0:
+          return wp.vec3(0.0), res[3]
+        if wp.max(t[0], wp.max(t[1], t[2])) <= 0.0:
+          return t, -1.0
+    if (trace_flags & wp.static(THIN_WORLD)) != 0:
+      span = rt_trace.clip_to_cell(geo.rt_cell, worldid, origin, direction, max_dist)
+      if span[0] <= span[1]:
+        scale = rt_trace.world_scale(geo.rt_cell, worldid)
+        start = rt_trace.to_cell(geo.rt_cell, worldid, origin + span[0] * direction)
+        res = intrinsics.optix_trace_shadow_linked_t(
+          geo.rt_handle,
+          start,
+          direction,
+          0.0,
+          (span[1] - span[0]) * scale,
+          cull_flag,
+          mask,
+          worldid,
+          t,
+          light_idx,
+          allow_translucent,
+        )
+        t = wp.vec3(res[0], res[1], res[2])
+        if res[3] >= 0.0:
+          return wp.vec3(0.0), span[0] + res[3] / wp.max(scale, 1.0e-12)
+    return t, -1.0
+
+  @wp.func(inline=True)
   def _shadow_eval_vis(
-    geo: ThinGeo, trace_flags: int, worldid: int, flags: int, origin: wp.vec3, direction: wp.vec3, max_dist: float
+    geo: ThinGeo,
+    trace_flags: int,
+    light_extras_ptr: wp.uint64,
+    light_idx: int,
+    worldid: int,
+    flags: int,
+    origin: wp.vec3,
+    direction: wp.vec3,
+    max_dist: float,
   ) -> wp.vec3:
     """Evaluates occlusion or translucent transmittance for one batched shadow ray."""
+    allow_trans = (flags & wp.static(SH_FLAG_TRANSLUCENT)) != 0
+    if (trace_flags & wp.static(THIN_LIGHT_LINKING)) != 0 and light_idx >= 0:
+      t, _tb = _trace_shadow_linked(
+        geo, trace_flags, light_extras_ptr, light_idx, allow_trans, worldid, origin, direction, max_dist
+      )
+      if allow_trans and (flags & wp.static(SH_FLAG_TINTED)) == 0:
+        return wp.vec3(t[0])
+      return t
     vis = wp.vec3(0.0)
-    if (flags & wp.static(SH_FLAG_TRANSLUCENT)) != 0:
+    if allow_trans:
       t = _trace_shadow(geo, trace_flags, worldid, origin, direction, max_dist)
       if (flags & wp.static(SH_FLAG_TINTED)) != 0:
         vis = t
@@ -1008,10 +1134,26 @@ def build_thin() -> wp.Module:  # noqa: C901, PLR0915  # single fixed OptiX modu
 
   @wp.func(inline=True)
   def _shadow_eval_vis_t(
-    geo: ThinGeo, trace_flags: int, worldid: int, flags: int, origin: wp.vec3, direction: wp.vec3, max_dist: float
+    geo: ThinGeo,
+    trace_flags: int,
+    light_extras_ptr: wp.uint64,
+    light_idx: int,
+    worldid: int,
+    flags: int,
+    origin: wp.vec3,
+    direction: wp.vec3,
+    max_dist: float,
   ) -> tuple[wp.vec3, float]:
     """Evaluates visibility and world blocker distance for one penumbra-filtered shadow ray."""
-    if (flags & wp.static(SH_FLAG_TRANSLUCENT)) != 0:
+    allow_trans = (flags & wp.static(SH_FLAG_TRANSLUCENT)) != 0
+    if (trace_flags & wp.static(THIN_LIGHT_LINKING)) != 0 and light_idx >= 0:
+      t, tb = _trace_shadow_linked(
+        geo, trace_flags, light_extras_ptr, light_idx, allow_trans, worldid, origin, direction, max_dist
+      )
+      if allow_trans and (flags & wp.static(SH_FLAG_TINTED)) == 0:
+        return wp.vec3(t[0]), tb
+      return t, tb
+    if allow_trans:
       t, tb = _trace_shadow_t(geo, trace_flags, worldid, origin, direction, max_dist)
       vis = t if (flags & wp.static(SH_FLAG_TINTED)) != 0 else wp.vec3(t[0])
       return vis, tb
@@ -1073,11 +1215,22 @@ def build_thin() -> wp.Module:  # noqa: C901, PLR0915  # single fixed OptiX modu
     flags = (wf >> wp.static(FLAG_SHIFT)) & 0xFF
     dst = meta[1]
     direction = unpack_unit(wp.cast(meta[2], wp.uint32))
+    li = int(-1)
+    if (
+      (p.trace_flags & wp.static(THIN_LIGHT_LINKING)) != 0
+      and p.shadow_light_idx_ptr != wp.uint64(0)
+      and i < p.shadow_light_idx_len
+    ):
+      li = wp.array(ptr=p.shadow_light_idx_ptr, dtype=wp.int32, shape=(p.shadow_light_idx_len,))[i]
     if (flags & wp.static(SH_FLAG_SOFT)) != 0:
-      vis, t_blk = _shadow_eval_vis_t(p.geo, p.trace_flags, worldid, flags, origin, direction, max_dist)
+      vis, t_blk = _shadow_eval_vis_t(
+        p.geo, p.trace_flags, p.light_extras_ptr, li, worldid, flags, origin, direction, max_dist
+      )
       _thin_scatter_soft(p.shadow_batch, i, weight, vis, t_blk)
     else:
-      vis = _shadow_eval_vis(p.geo, p.trace_flags, worldid, flags, origin, direction, max_dist)
+      vis = _shadow_eval_vis(
+        p.geo, p.trace_flags, p.light_extras_ptr, li, worldid, flags, origin, direction, max_dist
+      )
     if vis[0] == 0.0 and vis[1] == 0.0 and vis[2] == 0.0:
       return
     contrib = wp.cw_mul(weight, vis)
@@ -1167,8 +1320,23 @@ def build_thin() -> wp.Module:  # noqa: C901, PLR0915  # single fixed OptiX modu
     return hidden, worldid, gi
 
   @wp.func(inline=True)
+  def _thin_shadow_unlinked(p: ThinLaunchParams, gi: int) -> bool:
+    """True when `gi` does NOT cast shadows for the current linked shadow ray (`p0 >> 16`)."""
+    if (p.trace_flags & wp.static(THIN_LIGHT_LINKING)) == 0 or p.light_extras_ptr == wp.uint64(0):
+      return False
+    if gi >= wp.static(rt_trace.FLEX_INSTANCE):
+      return False
+    sh_li = intrinsics.optix_payload_shadow_light()
+    if sh_li < 0:
+      return False
+    extras = wp.array(ptr=p.light_extras_ptr, dtype=LightExtras, shape=(1,))[0]
+    return not bvh_lib.shadow_linked(extras, sh_li, gi)
+
+  @wp.func(inline=True)
   def _shadow_attenuate_hit(geo: ThinGeo, trace_flags: int, worldid: int, gi: int) -> bool:
     """Attenuate shadow payload when `gi` is a translucent caster; returns True if attenuated."""
+    if not intrinsics.optix_payload_shadow_translucent():
+      return False
     t = (
       world_transmit(geo, worldid, gi)
       if (trace_flags & wp.static(THIN_WORLD_OPTICS)) != 0
@@ -1190,7 +1358,7 @@ def build_thin() -> wp.Module:  # noqa: C901, PLR0915  # single fixed OptiX modu
   def anyhit_triangle_shadow(p: ThinLaunchParams):
     native.optix_payload_type_shadow()
     hidden, worldid, gi = _anyhit_triangle_hidden(p.geo, p.face_normal, p.trace_flags)
-    if hidden:
+    if hidden or _thin_shadow_unlinked(p, gi):
       native.optix_ignore_intersection()
     elif gi < wp.static(rt_trace.FLEX_INSTANCE) and _shadow_attenuate_hit(p.geo, p.trace_flags, worldid, gi):
       native.optix_ignore_intersection()
@@ -1266,7 +1434,7 @@ def build_thin() -> wp.Module:  # noqa: C901, PLR0915  # single fixed OptiX modu
   def anyhit_curve_shadow(p: ThinLaunchParams):
     native.optix_payload_type_shadow()
     hidden, worldid, gi = _anyhit_curve_hidden(p.geo, p.curve_instance, p.trace_flags, False)
-    if hidden or _shadow_attenuate_hit(p.geo, p.trace_flags, worldid, gi):
+    if hidden or _thin_shadow_unlinked(p, gi) or _shadow_attenuate_hit(p.geo, p.trace_flags, worldid, gi):
       native.optix_ignore_intersection()
 
   @_thin_program(module, "__anyhit__curve_shared")
@@ -1280,7 +1448,7 @@ def build_thin() -> wp.Module:  # noqa: C901, PLR0915  # single fixed OptiX modu
   def anyhit_curve_shared_shadow(p: ThinLaunchParams):
     native.optix_payload_type_shadow()
     hidden, worldid, gi = _anyhit_curve_hidden(p.geo, p.shared_curve_instance, p.trace_flags, True)
-    if hidden or _shadow_attenuate_hit(p.geo, p.trace_flags, worldid, gi):
+    if hidden or _thin_shadow_unlinked(p, gi) or _shadow_attenuate_hit(p.geo, p.trace_flags, worldid, gi):
       native.optix_ignore_intersection()
 
   # --- Shared custom-primitive intersection helper (inlined directly, zero global struct copy) ---
@@ -1369,7 +1537,7 @@ def build_thin() -> wp.Module:  # noqa: C901, PLR0915  # single fixed OptiX modu
       if d < 0.0:
         return
       if wp.static(shadow):
-        if _shadow_attenuate_hit(p.geo, p.trace_flags, ray_world, gi):
+        if _thin_shadow_unlinked(p, gi) or _shadow_attenuate_hit(p.geo, p.trace_flags, ray_world, gi):
           return
       native.optix_report_intersection(d, n, gi)
 

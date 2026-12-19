@@ -137,8 +137,6 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
       return "rich"
     return "fast"
 
-  if eff.unlit:
-    return "none"
   if s.aa.spp < 1 or (s.aa.spp > 1 and s.aa.fxaa_enabled()):
     return "none"
   if s.post.sss_strength > 0.0 or s.rtao_enabled():
@@ -150,7 +148,7 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
     return "none"
   if s.gi.basis:
     return "none"
-  if s.reflections.enabled:
+  if not eff.unlit and s.reflections.enabled:
     if (
       s.reflections.mode != "dominant"
       or s.reflections.shadows not in ("off", "sun")
@@ -158,13 +156,19 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
       or eff.glossy > 1
     ):
       return "none"
-  has_light_grid = eff.culling
-  if ctx.scene.nlight > thin_fast_programs.MAX_FAST_LIGHTS and not has_light_grid:
+  has_light_grid = not eff.unlit and eff.culling
+  has_light_bvh = not eff.unlit and ctx.light_bvh is not None
+  has_light_linking = not eff.unlit and (eff.light_linking or ctx.tables.linking_active)
+  if not eff.unlit and ctx.scene.nlight > thin_fast_programs.MAX_FAST_LIGHTS and not has_light_grid and not has_light_bvh:
     return "none"
   if (
-    eff.light_cap > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX
-    or eff.hit_light_cap > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX
-  ) and (has_light_grid or ctx.scene.nlight > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX):
+    not eff.unlit
+    and (
+      eff.light_cap > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX
+      or eff.hit_light_cap > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX
+    )
+    and (has_light_grid or has_light_bvh or ctx.scene.nlight > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX)
+  ):
     return "none"
 
   if (
@@ -173,7 +177,6 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
     or eff.fog
     or eff.fuzz
     or eff.specular_anisotropy
-    or eff.coat_normal
     or eff.coat_normal_map
     or eff.detail_normal
     or eff.layered_maps
@@ -181,12 +184,8 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
     or eff.specular_curve
     or eff.unlit_emission
     or (eff.area_lights and s.shadows.area_rays > 0)
-    or eff.ies
     or eff.textured_lights
-    or eff.light_linking
-    or ctx.tables.linking_active
-    or ctx.light_bvh is not None
-    or (eff.shadows and eff.budget > 0)
+    or (eff.shadows and eff.budget > thin_fast_programs.FAST_SHADOW_BUDGET_MAX)
     or eff.shadow_samples > thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES
     or max_rays_per_caster > thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES
     or ctx.tables.surface_ext is not None
@@ -201,26 +200,37 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
 
   soft_casters = _derive_scene_caps(ctx, _cached_static_scene_caps(ctx)).has_soft_casters
   has_soft_shadows = (
-    eff.shadows and soft_casters and (eff.shadow_samples > 1 or max_rays_per_caster > 1 or s.soft_shadow_filter())
+    not eff.unlit
+    and eff.shadows
+    and soft_casters
+    and (eff.shadow_samples > 1 or max_rays_per_caster > 1 or s.soft_shadow_filter())
   )
-  need_refl = (
+  need_refl = not eff.unlit and (
     (eff.glossy > 0 and has_reflective)
     or ctx.local_probes is not None
     or (ctx.params.lighting_flags & kernel_structs.FLAG_LOCAL_PROBES) != 0
   )
   need_rich_lighting = (
-    eff.area_lights
-    or (eff.visible_lights and s.lighting.visible_lights)
-    or eff.specular_weight
-    or eff.diffuse_roughness
-    or has_light_grid
-    or (0 < eff.light_cap < ctx.scene.nlight)
-    or eff.light_panels
+    (
+      not eff.unlit
+      and (
+        eff.area_lights
+        or (eff.visible_lights and s.lighting.visible_lights)
+        or eff.specular_weight
+        or eff.diffuse_roughness
+        or eff.ies
+        or has_light_grid
+        or has_light_bvh
+        or has_light_linking
+        or (0 < eff.light_cap < ctx.scene.nlight)
+        or eff.light_panels
+        or has_soft_shadows
+        or (eff.shadows and (eff.translucent_shadows or eff.tinted_shadows))
+      )
+    )
     or (eff.textures and eff.anisotropy > 1)
     or eff.flex_materials
     or has_cutout
-    or has_soft_shadows
-    or (eff.shadows and (eff.translucent_shadows or eff.tinted_shadows))
   )
   # Simple non-refractive alpha-blended geoms (`eff.transparency` without refraction/transmission/
   # opacity_map/translucent shadows) stay in `"fast"` via bound-folded `FAST_ALPHA_BLEND` so a
@@ -1122,15 +1132,14 @@ def _optix_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of inline
       reasons.append(f"geometry_only_spp (spp={s.aa.spp})")
     return tuple(reasons)
 
-  if eff.unlit:
-    reasons.append("unlit")
   if s.aa.spp < 1:
     reasons.append(f"invalid_spp (spp={s.aa.spp})")
   if s.aa.spp > 1 and s.aa.fxaa_enabled():
     reasons.append("multi_spp_fxaa")
   if s.post.sss_strength > 0.0:
     reasons.append("sss")
-  if s.svgf_enabled():
+  has_dof_ray = s.post.dof_mode == "ray" and s.post.dof_aperture > 0.0
+  if s.svgf_enabled() and (has_dof_ray or not has_motion):
     reasons.append("svgf")
   if s.rtao_enabled():
     reasons.append("rtao")
@@ -1138,7 +1147,7 @@ def _optix_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of inline
     reasons.append("motion_multi_spp")
   if s.gi.basis:
     reasons.append("gi_basis")
-  if s.reflections.enabled:
+  if not eff.unlit and s.reflections.enabled:
     if s.reflections.mode != "dominant":
       reasons.append(f"reflections_mode ({s.reflections.mode})")
     if s.reflections.shadows not in ("off", "sun"):
@@ -1147,13 +1156,18 @@ def _optix_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of inline
     reasons.append(f"glossy_bounces ({eff.glossy})")
   if eff.reflection_shadows > 1:
     reasons.append("reflection_shadows_all")
-  has_light_grid = eff.culling
-  if ctx.scene.nlight > thin_fast_programs.MAX_FAST_LIGHTS and not has_light_grid:
-    reasons.append(f"light_count (nlight={ctx.scene.nlight} > {thin_fast_programs.MAX_FAST_LIGHTS}, no light_grid)")
+  has_light_grid = not eff.unlit and eff.culling
+  has_light_bvh = not eff.unlit and ctx.light_bvh is not None
+  if not eff.unlit and ctx.scene.nlight > thin_fast_programs.MAX_FAST_LIGHTS and not has_light_grid and not has_light_bvh:
+    reasons.append(f"light_count (nlight={ctx.scene.nlight} > {thin_fast_programs.MAX_FAST_LIGHTS}, no light_grid/bvh)")
   if (
-    eff.light_cap > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX
-    or eff.hit_light_cap > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX
-  ) and (has_light_grid or ctx.scene.nlight > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX):
+    not eff.unlit
+    and (
+      eff.light_cap > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX
+      or eff.hit_light_cap > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX
+    )
+    and (has_light_grid or has_light_bvh or ctx.scene.nlight > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX)
+  ):
     reasons.append(
       f"light_cap (cap={eff.light_cap}, hit_cap={eff.hit_light_cap} > {thin_fast_rich_programs.RICH_LIGHT_CAP_MAX})"
     )
@@ -1163,8 +1177,6 @@ def _optix_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of inline
     reasons.append("fuzz")
   if eff.specular_anisotropy:
     reasons.append("specular_anisotropy")
-  if eff.coat_normal:
-    reasons.append("coat_normal")
   if eff.coat_normal_map:
     reasons.append("coat_normal_map")
   if eff.detail_normal:
@@ -1179,15 +1191,9 @@ def _optix_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of inline
     reasons.append("unlit_emission")
   if eff.area_lights and s.shadows.area_rays > 0:
     reasons.append(f"area_shadow_rays ({s.shadows.area_rays})")
-  if eff.ies:
-    reasons.append("ies_profiles")
   if eff.textured_lights:
     reasons.append("textured_lights")
-  if eff.light_linking or ctx.tables.linking_active:
-    reasons.append("light_linking")
-  if ctx.light_bvh is not None:
-    reasons.append("light_bvh")
-  if eff.shadows and eff.budget > 0:
+  if eff.shadows and eff.budget > thin_fast_programs.FAST_SHADOW_BUDGET_MAX:
     reasons.append(f"shadow_budget (casters={n_casters} > max={eff.budget})")
   if eff.shadow_samples > thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES:
     reasons.append(f"shadow_samples ({eff.shadow_samples} > {thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES})")
@@ -1257,10 +1263,17 @@ def _optix_rich_reasons(  # noqa: C901 (exhaustive mirror of inline_fast_tier ri
     reasons.append("specular_weight")
   if eff.diffuse_roughness:
     reasons.append("diffuse_roughness")
-  if eff.culling:
-    reasons.append("light_grid")
-  if 0 < eff.light_cap < ctx.scene.nlight:
-    reasons.append(f"light_cap ({eff.light_cap}/{ctx.scene.nlight})")
+  if not eff.unlit:
+    if eff.ies:
+      reasons.append("ies_profiles")
+    if eff.culling:
+      reasons.append("light_grid")
+    if ctx.light_bvh is not None:
+      reasons.append("light_bvh")
+    if eff.light_linking or ctx.tables.linking_active:
+      reasons.append("light_linking")
+    if 0 < eff.light_cap < ctx.scene.nlight:
+      reasons.append(f"light_cap ({eff.light_cap}/{ctx.scene.nlight})")
   if eff.light_panels:
     reasons.append("light_panels")
   if eff.textures and eff.anisotropy > 1:

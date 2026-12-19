@@ -416,27 +416,49 @@ def test_pinned_host_copy_cpu_exactness() -> None:
 def test_p0_5_shadows_max_casters_enforced_in_dispatch() -> None:
   sc6 = _scene_with_lights(6)
   gpu = rw.upload(sc6, device="cpu")
-  # 6 shadow-casting lights with max_casters=2 -> eff.budget == 2 > 0 -> must route to Wavefront!
+  # AR-3 Gate 1: budget <= 4 (`max_casters=2`) runs inline on OptiX (`fast`/`rich`), while
+  # software inline still rejects `budget > 0`, and `budget > 4` (`max_casters=5`) routes to WF.
   r_bud = rw.Renderer(
     gpu,
     nworld=1,
     resolution=(16, 16),
-    settings=rw.RenderSettings.fast(gi=rw.settings.GI(enabled=False)).replace({"shadows.max_casters": 2}),
+    settings=rw.RenderSettings.fast(gi=rw.settings.GI(enabled=False)).replace(
+      {"shadows.max_casters": 2, "lighting.max_exact": None}
+    ),
   )
   try:
     ctx = r_bud.context()
     assert ctx.effective.shadows and ctx.effective.budget == 2
-    assert dispatch.inline_fast_tier(ctx, out_bits=ctx.buffers.layout.bits) == "none"
+    assert dispatch.inline_fast_tier(ctx, out_bits=ctx.buffers.layout.bits) == "fast"
     assert not dispatch.can_use_sw_inline_fast(ctx)
   finally:
     r_bud.close()
+
+  # budget > 4 (`max_casters=5` on 6 casters) -> must route to Wavefront!
+  r_over = rw.Renderer(
+    gpu,
+    nworld=1,
+    resolution=(16, 16),
+    settings=rw.RenderSettings.fast(gi=rw.settings.GI(enabled=False)).replace(
+      {"shadows.max_casters": 5, "lighting.max_exact": None}
+    ),
+  )
+  try:
+    ctx = r_over.context()
+    assert ctx.effective.shadows and ctx.effective.budget == 5
+    assert dispatch.inline_fast_tier(ctx, out_bits=ctx.buffers.layout.bits) == "none"
+    assert not dispatch.can_use_sw_inline_fast(ctx)
+  finally:
+    r_over.close()
 
   # With max_casters=None -> eff.budget == 0 -> eligible for inline fast!
   r_unb = rw.Renderer(
     gpu,
     nworld=1,
     resolution=(16, 16),
-    settings=rw.RenderSettings.fast(gi=rw.settings.GI(enabled=False)).replace({"shadows.max_casters": None}),
+    settings=rw.RenderSettings.fast(gi=rw.settings.GI(enabled=False)).replace(
+      {"shadows.max_casters": None, "lighting.max_exact": None}
+    ),
   )
   try:
     ctx = r_unb.context()

@@ -1293,7 +1293,7 @@ def _make_sw_eval_direct_soft(  # noqa: C901, PLR0915 (unified soft/penumbra dir
     k_cap = wp.min(geo.rt.light_cap, wp.static(_SW_LIGHT_CAP_MAX))
     if k_cap > 0 and (loop_end - loop_start) > k_cap:
       top, n_top, rem, _nli, _wy, _ny = light_ranking.rank_top(
-        lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal
+        lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal, False, False, -1
       )
       rem_irrad = rem
       use_top = True
@@ -1693,7 +1693,7 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     k_cap = wp.min(geo.rt.light_cap, wp.static(_SW_LIGHT_CAP_MAX))
     if k_cap > 0 and (loop_end - loop_start) > k_cap:
       top, n_top, rem, _nli, _wy, _ny = light_ranking.rank_top(
-        lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal
+        lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal, False, False, -1
       )
       rem_irrad = rem
       use_top = True
@@ -2322,7 +2322,7 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
     k_cap = wp.min(geo.rt.hit_light_cap, wp.static(_SW_LIGHT_CAP_MAX))
     if k_cap > 0 and (loop_end - loop_start) > k_cap:
       top, n_top, rem, _nli, _wy, _ny = light_ranking.rank_top(
-        lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal
+        lit, worldid, cell, loop_start, loop_end, k_cap, far, point, normal, False, False, -1
       )
       direct += light_ranking.far_remainder(rem, lobes, True)
       use_top = True

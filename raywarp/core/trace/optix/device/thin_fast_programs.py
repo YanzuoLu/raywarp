@@ -101,6 +101,7 @@ from raywarp.core.kernels.wf_common import (
   WAVEFRONT_FAST_FEATURES,
   WavefrontGeo,
 )
+from raywarp.core.post.grading import color as grading_color
 from raywarp.core.post.grading.transform import make_display
 from raywarp.core.shade.environment.background import make_background
 from raywarp.core.shade.lights import area as area_lights
@@ -112,6 +113,7 @@ from raywarp.core.shade.materials.material import LayerConstants, LayeredMateria
 from raywarp.core.shade.materials.octahedral import pack_unit, unpack_unit
 from raywarp.core.shade.materials.shape_normal import face_viewer, make_shape_normal
 from raywarp.core.shade.materials.uv_frame import make_apply_maps
+from raywarp.core.shade.shadows import budget as shadow_budget
 from raywarp.core.trace.accel.instances import closer, culled
 from raywarp.core.trace.accel.primitives import ray_plane
 from raywarp.core.trace.optix.device import hits, intrinsics
@@ -166,6 +168,8 @@ FAST_MAX_REGISTERS: Final = 128
 FAST_PARAMS_LIMIT: Final = 7800
 # Maximum punctual lights supported by the inline fast path (scenes above fall back to Wavefront).
 MAX_FAST_LIGHTS: Final = 16
+# Maximum shadow caster budget supported inline in scalar registers (0 B .local).
+FAST_SHADOW_BUDGET_MAX: Final = 4
 
 # Output bits that indicate at least one color/radiance output is active (0 => geometry-only).
 OUT_ANY_COLOR: Final = OUT_RGBA | OUT_RGB8 | OUT_CHW8 | OUT_CHW16 | OUT_HDR | OUT_LUMINANCE
@@ -178,6 +182,7 @@ FAST_FLEX: Final = 1 << 28
 _MESH: Final = int(ShapeType.MESH)
 _SDF: Final = int(ShapeType.SDF)
 _COAT_OPENPBR: Final = int(LayerFlag.COAT_OPENPBR)
+_COAT_BASE_NORMAL: Final = int(LayerFlag.COAT_BASE_NORMAL)
 _NO_METALLIC: Final = DEFAULT_MATERIAL_PARAMS[0]
 _NO_ROUGHNESS: Final = DEFAULT_MATERIAL_PARAMS[1]
 _NO_REFLECTANCE: Final = DEFAULT_MATERIAL_PARAMS[2]
@@ -254,6 +259,7 @@ _FAST_COAT_NOTEX_FEATURES: Final = dataclasses.replace(
   _FAST_NOTEX_FEATURES,
   clearcoat=True,
   coat_layer=True,
+  coat_normal=True,
   bound=_FAST_COAT_BOUND,
 )
 _FAST_TEX_FEATURES: Final = dataclasses.replace(
@@ -395,6 +401,7 @@ def fast_raygen_name(*, textured: bool, coated: bool) -> str:
 _FAST_BOUND_FIELDS: Final[tuple[tuple[str, ...], ...]] = (
   ("geo", "color_rule"),
   ("geo", "rt", "flags"),
+  ("geo", "rt", "budget"),
   ("geo", "bits"),
   ("geo", "bits2"),
   ("geo", "cut", "bits"),
@@ -937,10 +944,15 @@ def _build_thin_fast_module(*, alpha_tail: bool) -> wp.Module:  # noqa: C901, PL
       surf.outward = wp.normalize(gmat @ local_normal)
       ray_eps = ray_offset(point, offset_floor(geo, gi))
       surf.origin = point + gmat @ lift + surf.outward * ray_eps
-      surf.ambient_normal = material.ambient_normal(wp.normalize(gmat @ face_viewer(unmapped, -local_dir)), normal)
+      geom_n = wp.normalize(gmat @ face_viewer(unmapped, -local_dir))
+      surf.ambient_normal = material.ambient_normal(geom_n, normal)
       if wp.static(coated):
-        surf.coat_normal = normal
-        surf.coat_nov = wp.max(wp.dot(normal, -direction), 1.0e-4)
+        coat_n = normal
+        if (surf.bits & wp.static(toggles.CLASS_LAYERS)) != 0 and mat_id >= 0:
+          if (mats.material_layer[mat_id].flags & wp.static(_COAT_BASE_NORMAL)) == 0:
+            coat_n = geom_n
+        surf.coat_normal = coat_n
+        surf.coat_nov = wp.max(wp.dot(coat_n, -direction), 1.0e-4)
       return surf, normal
 
     return _fast_eval_surface
@@ -997,28 +1009,162 @@ def _build_thin_fast_module(*, alpha_tail: bool) -> wp.Module:  # noqa: C901, PL
         if (lobes.bits & wp.static(toggles.CLASS_COAT | toggles.CLASS_LAYERS)) != 0:
           coat = wp.vec3(0.0)
           if (lobes.bits & wp.static(toggles.CLASS_COAT)) != 0 and lobes.coat > 0.0:
+            cn = lobes.coat_normal if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0 else normal
+            c_gi_bounce = gi_bounce
+            if (
+              gi_active
+              and (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0
+              and (rt.flags & wp.static(toggles.ENV_LIT)) != 0
+            ):
+              c_gi_bounce = _common.gi_bounce(env, worldid, cn, probes)
             c_light = _fast_lobe_ambient_bounce(
               env,
               worldid,
-              normal,
+              cn,
               view,
               lobes.coat_nov,
               lobes.coat_alpha,
               lobes.coat_roughness,
               fill,
               probes,
-              gi_bounce,
+              c_gi_bounce,
               ao_micro,
               ao_macro,
               spread,
             )
             if (lobes.bits & wp.static(toggles.SCENE_HORIZON_FADE)) != 0:
-              c_light = c_light * ambient.horizon_fade(view, normal, surf.outward)
+              c_light = c_light * ambient.horizon_fade(view, cn, surf.outward)
             coat = c_light * lobes.coat_albedo
           return coat_layers(lobes, base, coat, lobes.coat_nov, wp.vec3(0.0))
       return base
 
     return _fast_indirect
+
+  def _make_fast_direct_budgeted(*, coated: bool):  # noqa: C901, PLR0915 (scalar top-4 budget)
+    bsdf_b = bsdf_coated if coated else bsdf_uncoated
+
+    @wp.func(inline=True)
+    def _fast_direct_budgeted(  # noqa: C901, PLR0915 (scalar-register top-4 shadow budget, 0 B .local)
+      p: FastLaunchParams,
+      worldid: int,
+      lobes: Lobes,
+      point: wp.vec3,
+      normal: wp.vec3,
+      sh_origin: wp.vec3,
+      view: wp.vec3,
+      nov: float,
+    ) -> wp.vec3:
+      """Scalar-register top-K (`<= 4`, `0 B .local`) shadow-budgeted direct lighting matching
+      Wavefront `resolve_budget` bit-for-bit (`shadow_budget.ratio_estimate` + C0 margin blend)."""
+      k_bud = wp.min(p.geo.rt.budget, wp.static(FAST_SHADOW_BUDGET_MAX))
+      b_i0 = int(-1)
+      b_i1 = int(-1)
+      b_i2 = int(-1)
+      b_i3 = int(-1)
+      b_y0 = float(0.0)
+      b_y1 = wp.where(1 >= k_bud, 3.4e38, 0.0)
+      b_y2 = wp.where(2 >= k_bud, 3.4e38, 0.0)
+      b_y3 = wp.where(3 >= k_bud, 3.4e38, 0.0)
+      b_c0 = wp.vec3(0.0)
+      b_c1 = wp.vec3(0.0)
+      b_c2 = wp.vec3(0.0)
+      b_c3 = wp.vec3(0.0)
+      weakest = int(0)
+      weak_y = float(0.0)
+      next_li = int(-1)
+      next_y = float(0.0)
+      next_c = wp.vec3(0.0)
+      total = wp.vec3(0.0)
+      casters = wp.vec3(0.0)
+
+      spotted = (p.lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
+      for j in range(p.lit.nlight):
+        light = punctual.fetch(p.lit, worldid, j)
+        if not light.active:
+          continue
+        cast_sh = light.cast_shadow
+        l_dir, l_dist, l_scale = punctual.eval_light(light, spotted, point, p.lit.falloff_floor)
+        widen = light_evaluators.source_widening(light, l_dist)
+        nol = wp.dot(normal, l_dir)
+        if nol <= 0.0 or wp.length_sq(l_scale) <= 0.0:
+          continue
+        c = bsdf_b(lobes, normal, view, nov, l_dir, nol, l_scale, widen)
+        if wp.length_sq(c) <= 0.0:
+          continue
+        total = total + c
+        if cast_sh:
+          casters = casters + c
+          y = grading_color.luminance(c)
+          if y > weak_y:
+            ev_li = b_i0
+            ev_c = b_c0
+            if weakest == 0:
+              ev_li, ev_c = b_i0, b_c0
+              b_y0, b_i0, b_c0 = y, j, c
+            elif weakest == 1:
+              ev_li, ev_c = b_i1, b_c1
+              b_y1, b_i1, b_c1 = y, j, c
+            elif weakest == 2:
+              ev_li, ev_c = b_i2, b_c2
+              b_y2, b_i2, b_c2 = y, j, c
+            else:
+              ev_li, ev_c = b_i3, b_c3
+              b_y3, b_i3, b_c3 = y, j, c
+            if ev_li >= 0:
+              next_li, next_y, next_c = shadow_budget.keep_untraced(ev_li, weak_y, ev_c, next_li, next_y, next_c)
+            weakest, weak_y = 0, b_y0
+            if b_y1 < weak_y:
+              weakest, weak_y = 1, b_y1
+            if b_y2 < weak_y:
+              weakest, weak_y = 2, b_y2
+            if b_y3 < weak_y:
+              weakest, weak_y = 3, b_y3
+          else:
+            next_li, next_y, next_c = shadow_budget.keep_untraced(j, y, c, next_li, next_y, next_c)
+
+      traced = wp.vec3(0.0)
+      lit_traced = wp.vec3(0.0)
+      lit_next = wp.vec3(0.0)
+      for bk in range(5):
+        bi = b_i0
+        bc = b_c0
+        if bk == 1:
+          bi, bc = b_i1, b_c1
+        elif bk == 2:
+          bi, bc = b_i2, b_c2
+        elif bk == 3:
+          bi, bc = b_i3, b_c3
+        elif bk == 4:
+          bi, bc = next_li, next_c
+        if bi < 0:
+          continue
+        if bk < 4:
+          traced = traced + bc
+        bl = punctual.fetch(p.lit, worldid, bi)
+        sh_dir = -bl.dir
+        max_d = wp.static(UNBOUNDED_SHADOW_DIST)
+        if bl.type != wp.static(punctual.LIGHT_DIRECTIONAL):
+          to_t = bl.pos - sh_origin
+          d = wp.length(to_t)
+          if d > 1.0e-6:
+            sh_dir = to_t / wp.max(d, 1.0e-12)
+            max_d = d * wp.static(area_lights.SHADOW_END)
+          else:
+            max_d = 0.0
+        if max_d <= 0.0 or not _fast_trace_any(p, worldid, sh_origin, sh_dir, max_d):
+          if bk < 4:
+            lit_traced = lit_traced + bc
+          else:
+            lit_next = bc
+
+      shaded = shadow_budget.ratio_estimate(total, casters, traced, lit_traced)
+      if next_li >= 0 and next_y > 0.0:
+        margin = wp.clamp((weak_y - next_y) / wp.max(weak_y, 1.0e-30), 0.0, 1.0)
+        shaded_more = shadow_budget.ratio_estimate(total, casters, traced + next_c, lit_traced + lit_next)
+        shaded = shaded_more + (shaded - shaded_more) * margin
+      return shaded
+
+    return _fast_direct_budgeted
 
   # --- 4 fixed lean 1-SPP inline PBR raygen entrypoints ---
   def _define_fast_raygen(name: str, *, textured: bool, coated: bool) -> None:  # noqa: C901, PLR0915
@@ -1026,6 +1172,7 @@ def _build_thin_fast_module(*, alpha_tail: bool) -> wp.Module:  # noqa: C901, PL
     bsdf_fn = bsdf_coated if coated else bsdf_uncoated
     eval_surface_fn = _make_fast_eval_surface(textured=textured, coated=coated)
     indirect_fn = _make_fast_indirect(coated=coated)
+    direct_budget_fn = _make_fast_direct_budgeted(coated=coated)
 
     @_fast_program(module, name)
     def raygen_fast(p: FastLaunchParams):  # noqa: C901, PLR0915
@@ -1095,12 +1242,18 @@ def _build_thin_fast_module(*, alpha_tail: bool) -> wp.Module:  # noqa: C901, PL
         if not want_rgb:
           return
 
+      ep = p.env.params
+      world_exp = exposure_at(p.env.exposure, worldid)
+      rt_flags = p.geo.rt.flags
+      if (rt_flags & wp.static(toggles.UNLIT)) != 0:
+        u_rad = surf.base_color / world_exp + emission_radiance(surf.emissive, world_exp, ep.relative_emission)
+        _fast_write_pixel(p.env, p.out, p.cams.lens.shape[0], worldid, camid, adr, cam_adr, npix, lens_exp, u_rad, 1.0)
+        return
+
       view = -direction
       nov = wp.max(wp.dot(normal, view), 1.0e-4)
       lobes = lobes_fn(p.env.dfg_lut, surf, nov)
 
-      ep = p.env.params
-      world_exp = exposure_at(p.env.exposure, worldid)
       emitted = emission_radiance(surf.emissive, world_exp, ep.relative_emission)
       if wp.static(coated):
         emitted = surface.coat_emission(lobes, emitted)
@@ -1110,7 +1263,6 @@ def _build_thin_fast_module(*, alpha_tail: bool) -> wp.Module:  # noqa: C901, PL
       # `surf` is now 100% dead before direct lighting and shadow traces!
 
       # Hoist headlight OUT of the shadow loop (headlights never cast shadows).
-      rt_flags = p.geo.rt.flags
       if (rt_flags & wp.static(toggles.HEADLIGHT)) != 0 and (p.lit.bits & wp.static(toggles.CLASS_HEADLIGHT)) != 0:
         head = ep.headlight_color * (ep.headlight_intensity / world_exp)
         if wp.length_sq(head) > 0.0:
@@ -1121,36 +1273,39 @@ def _build_thin_fast_module(*, alpha_tail: bool) -> wp.Module:  # noqa: C901, PL
 
       # Inline direct punctual light loop + immediate hard shadow rays (0 B DRAM, 0 atomics).
       shadowed = (rt_flags & wp.static(toggles.SHADOWS)) != 0 and (p.geo.bits2 & wp.static(toggles.SHADOWS)) != 0
-      for j in range(p.lit.nlight):
-        light = punctual.fetch(p.lit, worldid, j)
-        if not light.active:
-          continue
-        cast_sh = light.cast_shadow
-        is_dir = light.type == wp.static(punctual.LIGHT_DIRECTIONAL)
-        l_pos = light.pos
-        l_dir, l_dist, l_scale = punctual.eval_light(
-          light, (p.lit.bits & wp.static(toggles.SCENE_SPOT)) != 0, point, p.lit.falloff_floor
-        )
-        widen = light_evaluators.source_widening(light, l_dist)
-        # `light` (132 B) is now 100% dead before `bsdf_fn` and `_fast_trace_any`!
-        nol = wp.dot(normal, l_dir)
-        if nol > 0.0 and wp.length_sq(l_scale) > 0.0:
-          c = bsdf_fn(lobes, normal, view, nov, l_dir, nol, l_scale, widen)
-          if shadowed and cast_sh and wp.length_sq(c) > 0.0:
-            sh_dir = l_dir
-            max_d = wp.static(UNBOUNDED_SHADOW_DIST)
-            if not is_dir:
-              to_t = l_pos - sh_origin
-              d = wp.length(to_t)
-              if d > 1.0e-6:
-                sh_dir = to_t / wp.max(d, 1.0e-12)
-                max_d = d * wp.static(area_lights.SHADOW_END)
-              else:
-                max_d = 0.0
-            if max_d <= 0.0 or not _fast_trace_any(p, worldid, sh_origin, sh_dir, max_d):
+      if shadowed and p.geo.rt.budget > 0:
+        rad = rad + direct_budget_fn(p, worldid, lobes, point, normal, sh_origin, view, nov)
+      else:
+        for j in range(p.lit.nlight):
+          light = punctual.fetch(p.lit, worldid, j)
+          if not light.active:
+            continue
+          cast_sh = light.cast_shadow
+          is_dir = light.type == wp.static(punctual.LIGHT_DIRECTIONAL)
+          l_pos = light.pos
+          l_dir, l_dist, l_scale = punctual.eval_light(
+            light, (p.lit.bits & wp.static(toggles.SCENE_SPOT)) != 0, point, p.lit.falloff_floor
+          )
+          widen = light_evaluators.source_widening(light, l_dist)
+          # `light` (132 B) is now 100% dead before `bsdf_fn` and `_fast_trace_any`!
+          nol = wp.dot(normal, l_dir)
+          if nol > 0.0 and wp.length_sq(l_scale) > 0.0:
+            c = bsdf_fn(lobes, normal, view, nov, l_dir, nol, l_scale, widen)
+            if shadowed and cast_sh and wp.length_sq(c) > 0.0:
+              sh_dir = l_dir
+              max_d = wp.static(UNBOUNDED_SHADOW_DIST)
+              if not is_dir:
+                to_t = l_pos - sh_origin
+                d = wp.length(to_t)
+                if d > 1.0e-6:
+                  sh_dir = to_t / wp.max(d, 1.0e-12)
+                  max_d = d * wp.static(area_lights.SHADOW_END)
+                else:
+                  max_d = 0.0
+              if max_d <= 0.0 or not _fast_trace_any(p, worldid, sh_origin, sh_dir, max_d):
+                rad = rad + c
+            else:
               rad = rad + c
-          else:
-            rad = rad + c
 
       _fast_write_pixel(p.env, p.out, p.cams.lens.shape[0], worldid, camid, adr, cam_adr, npix, lens_exp, rad, 1.0)
 
@@ -1159,6 +1314,7 @@ def _build_thin_fast_module(*, alpha_tail: bool) -> wp.Module:  # noqa: C901, PL
     99.9% of warps exit on instruction 2 in ~0.5 ms while Launch 1 stays at full 80-reg speed."""
     eval_surface_fn = _make_fast_eval_surface(textured=True, coated=True)
     indirect_fn = _make_fast_indirect(coated=True)
+    direct_budget_fn = _make_fast_direct_budgeted(coated=True)
 
     @_fast_program(module, FAST_ALPHA_TAIL)
     def raygen_fast_alpha_tail(p: FastLaunchParams):  # noqa: C901, PLR0915
@@ -1259,53 +1415,60 @@ def _build_thin_fast_module(*, alpha_tail: bool) -> wp.Module:  # noqa: C901, PL
           throughput = next_t
 
         if want_rgb and layer_w > 0.0:
-          view = -direction
-          nov = wp.max(wp.dot(normal, view), 1.0e-4)
-          lobes = lobes_coated(p.env.dfg_lut, surf, nov)
           world_exp = exposure_at(p.env.exposure, worldid)
-          emitted = surface.coat_emission(lobes, emission_radiance(surf.emissive, world_exp, ep.relative_emission))
-          l_rad = emitted + indirect_fn(p.env, worldid, lobes, surf, point, normal, view, nov, spread)
-          sh_origin = surf.origin
+          if (rt_flags & wp.static(toggles.UNLIT)) != 0:
+            l_rad = surf.base_color / world_exp + emission_radiance(surf.emissive, world_exp, ep.relative_emission)
+            acc_rad = acc_rad + l_rad * layer_w
+          else:
+            view = -direction
+            nov = wp.max(wp.dot(normal, view), 1.0e-4)
+            lobes = lobes_coated(p.env.dfg_lut, surf, nov)
+            emitted = surface.coat_emission(lobes, emission_radiance(surf.emissive, world_exp, ep.relative_emission))
+            l_rad = emitted + indirect_fn(p.env, worldid, lobes, surf, point, normal, view, nov, spread)
+            sh_origin = surf.origin
 
-          if (rt_flags & wp.static(toggles.HEADLIGHT)) != 0 and (p.lit.bits & wp.static(toggles.CLASS_HEADLIGHT)) != 0:
-            head = ep.headlight_color * (ep.headlight_intensity / world_exp)
-            if wp.length_sq(head) > 0.0:
-              h_dir = -head_dir
-              h_nol = wp.dot(normal, h_dir)
-              if h_nol > 0.0:
-                l_rad = l_rad + bsdf_coated(lobes, normal, view, nov, h_dir, h_nol, head, 0.0)
+            if (rt_flags & wp.static(toggles.HEADLIGHT)) != 0 and (p.lit.bits & wp.static(toggles.CLASS_HEADLIGHT)) != 0:
+              head = ep.headlight_color * (ep.headlight_intensity / world_exp)
+              if wp.length_sq(head) > 0.0:
+                h_dir = -head_dir
+                h_nol = wp.dot(normal, h_dir)
+                if h_nol > 0.0:
+                  l_rad = l_rad + bsdf_coated(lobes, normal, view, nov, h_dir, h_nol, head, 0.0)
 
-          for j in range(p.lit.nlight):
-            light = punctual.fetch(p.lit, worldid, j)
-            if not light.active:
-              continue
-            cast_sh = light.cast_shadow
-            is_dir = light.type == wp.static(punctual.LIGHT_DIRECTIONAL)
-            l_pos = light.pos
-            l_dir, l_dist, l_scale = punctual.eval_light(
-              light, (p.lit.bits & wp.static(toggles.SCENE_SPOT)) != 0, point, p.lit.falloff_floor
-            )
-            widen = light_evaluators.source_widening(light, l_dist)
-            nol = wp.dot(normal, l_dir)
-            if nol > 0.0 and wp.length_sq(l_scale) > 0.0:
-              c = bsdf_coated(lobes, normal, view, nov, l_dir, nol, l_scale, widen)
-              if shadowed and cast_sh and wp.length_sq(c) > 0.0:
-                sh_dir = l_dir
-                max_d = wp.static(UNBOUNDED_SHADOW_DIST)
-                if not is_dir:
-                  to_t = l_pos - sh_origin
-                  d = wp.length(to_t)
-                  if d > 1.0e-6:
-                    sh_dir = to_t / wp.max(d, 1.0e-12)
-                    max_d = d * wp.static(area_lights.SHADOW_END)
+            if shadowed and p.geo.rt.budget > 0:
+              l_rad = l_rad + direct_budget_fn(p, worldid, lobes, point, normal, sh_origin, view, nov)
+            else:
+              for j in range(p.lit.nlight):
+                light = punctual.fetch(p.lit, worldid, j)
+                if not light.active:
+                  continue
+                cast_sh = light.cast_shadow
+                is_dir = light.type == wp.static(punctual.LIGHT_DIRECTIONAL)
+                l_pos = light.pos
+                l_dir, l_dist, l_scale = punctual.eval_light(
+                  light, (p.lit.bits & wp.static(toggles.SCENE_SPOT)) != 0, point, p.lit.falloff_floor
+                )
+                widen = light_evaluators.source_widening(light, l_dist)
+                nol = wp.dot(normal, l_dir)
+                if nol > 0.0 and wp.length_sq(l_scale) > 0.0:
+                  c = bsdf_coated(lobes, normal, view, nov, l_dir, nol, l_scale, widen)
+                  if shadowed and cast_sh and wp.length_sq(c) > 0.0:
+                    sh_dir = l_dir
+                    max_d = wp.static(UNBOUNDED_SHADOW_DIST)
+                    if not is_dir:
+                      to_t = l_pos - sh_origin
+                      d = wp.length(to_t)
+                      if d > 1.0e-6:
+                        sh_dir = to_t / wp.max(d, 1.0e-12)
+                        max_d = d * wp.static(area_lights.SHADOW_END)
+                      else:
+                        max_d = 0.0
+                    if max_d <= 0.0 or not _fast_trace_any(p, worldid, sh_origin, sh_dir, max_d):
+                      l_rad = l_rad + c
                   else:
-                    max_d = 0.0
-                if max_d <= 0.0 or not _fast_trace_any(p, worldid, sh_origin, sh_dir, max_d):
-                  l_rad = l_rad + c
-              else:
-                l_rad = l_rad + c
+                    l_rad = l_rad + c
 
-          acc_rad = acc_rad + l_rad * layer_w
+            acc_rad = acc_rad + l_rad * layer_w
 
         if stop_after:
           break

@@ -168,9 +168,12 @@ def _layer_use(tables: PreparedMaterials, ids: Column[np.int64]) -> LayerUse:
   flags = tables.layer_flags[ids]
   coated = tables.derived.coat[ids] > 0.0
   mapped = tables.texid.shape[1] > int(TexRole.ANISOTROPY) and bool(np.any(tables.texid[ids, TexRole.ANISOTROPY] >= 0))
+  has_base_nmap = tables.texid[ids, int(TexRole.NORMAL)] >= 0
+  if tables.texid.shape[1] > int(TexRole.DETAIL_NORMAL):
+    has_base_nmap = has_base_nmap | (tables.texid[ids, int(TexRole.DETAIL_NORMAL)] >= 0)
   return LayerUse(
     anisotropy=bool(np.any(layers.anisotropy[ids, 0] != 0.0)) or mapped,
     fuzz=bool(np.any(layers.fuzz[ids, 0] > 0.0)),
     coat=bool(np.any(coated & ((flags & int(LayerFlag.COAT_OPENPBR)) != 0))),
-    coat_own_normal=bool(np.any(coated & ((flags & int(LayerFlag.COAT_BASE_NORMAL)) == 0))),
+    coat_own_normal=bool(np.any(coated & ((flags & int(LayerFlag.COAT_BASE_NORMAL)) == 0) & has_base_nmap)),
   )

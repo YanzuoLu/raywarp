@@ -128,6 +128,8 @@ THIN_DIRECT_SHADOW: Final = 1 << 16
 THIN_SINGLE_CAM: Final = 1 << 17
 THIN_MULTI_SPP: Final = 1 << 18
 THIN_REFLECT: Final = 1 << 19
+# Wavefront `ThinLaunchParams` flag for single-pass hardware OptiX any-hit `shadowLink`.
+THIN_LIGHT_LINKING: Final = 1 << 21
 
 # Camera model ids for runtime dispatch in `WavefrontChunk.cam_model`.
 CAM_PINHOLE: Final = 0
