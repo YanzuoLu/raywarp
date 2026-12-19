@@ -592,8 +592,8 @@ def test_cached_ptx_skips_defining_the_programs(tmp_path, monkeypatch):
     compiled.append(1)
     return b"// ptx\n}\n"
 
-  def compile_ptx(_module, _arch, path):
-    return pipeline.compile_once(path, nvrtc)
+  def compile_ptx(_module, _arch, path, code):
+    return pipeline.compile_once(path, nvrtc, code_version=code)
 
   monkeypatch.setattr(pipeline.PtxCompile, "_compile", staticmethod(compile_ptx))
   built: list[int] = []
@@ -616,7 +616,7 @@ def test_failed_ptx_compile_raises_at_result_not_at_join(tmp_path, monkeypatch):
   render did (never silently dropped, never raised twice)."""
   monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
 
-  def fail(_module, _arch, _path):
+  def fail(_module, _arch, _path, _code):
     raise RuntimeError("Error while parsing function write_guides")
 
   monkeypatch.setattr(pipeline.PtxCompile, "_compile", staticmethod(fail))

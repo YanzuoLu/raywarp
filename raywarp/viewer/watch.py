@@ -231,7 +231,7 @@ class CompileWatch:
     if self._orig_warp_compile is not None:
       import warp._src.context as warp_context  # noqa: PLC0415
 
-      warp_context.Module._compile = self._orig_warp_compile  # noqa: SLF001  # pyrefly: ignore[bad-assignment]
+      warp_context.Module._compile = self._orig_warp_compile  # noqa: SLF001
       self._orig_warp_compile = None
     if self._orig_ptx_compile is not None:
       from raywarp.core.trace.optix import pipeline  # noqa: PLC0415
@@ -284,13 +284,13 @@ class CompileWatch:
     self._orig_ptx_compile = compile_ptx
     watch = self
 
-    def counted(module: wp.Module, arch: int, path: Path | None) -> bytes:
+    def counted(module: wp.Module, arch: int, path: Path | None, code: str) -> bytes:
       """`PtxCompile._compile`: the Warp compile inside it (none when another process stored the
       PTX meanwhile) is recorded as "ptx", named by the PTX key."""
       watch._inside_ptx.key = name = str(getattr(path, "stem", path))
       key = watch.begin("ptx", name)
       try:
-        return compile_ptx(module, arch, path)
+        return compile_ptx(module, arch, path, code)
       finally:
         watch._inside_ptx.key = None
         watch.end(key)

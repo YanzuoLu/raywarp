@@ -116,9 +116,9 @@ def test_cold_optix_build_compiles_one_ptx(tmp_path, monkeypatch):
   archs = []
   real = pipeline.PtxCompile._compile
 
-  def compile_ptx(module, arch, path):
+  def compile_ptx(module, arch, path, code):
     archs.append(arch)
-    return real(module, arch, path)
+    return real(module, arch, path, code)
 
   monkeypatch.setattr(pipeline.PtxCompile, "_compile", staticmethod(compile_ptx))
   monkeypatch.setattr(wp.config, "kernel_cache_dir", str(tmp_path))
