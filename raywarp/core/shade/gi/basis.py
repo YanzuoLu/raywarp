@@ -327,9 +327,10 @@ class BasisVolume:
     return self.cube.nbytes + int(self.weights.capacity)
 
   def _prepare_reference_lights(self, lit: Lights, all_lights: wp.array[Light, [int, int]] | None) -> None:
-    """Ensures every light in an aggregated group (`group_is_unit[g] == 0`, i.e., lights >= 7)
-    is baked at non-zero reference power (max across worlds, or unit-white if dark in all worlds)
-    so world-0 dark lights never stay dark when turned on in other worlds."""
+    """Ensures an aggregated group (`group_is_unit[g] == 0`, i.e., `nlight > 7`) that is completely
+    dark in world 0 gets a reference pose from a world where the group is lit (or unit-white only
+    if dark across every world), WITHOUT activating dark sibling lights in an already-lit group
+    (preventing cross-light leakage between lights in the aggregated bucket)."""
     has_agg = any(int(self._is_unit_host[g]) == 0 for g in range(self.sky_group))
     if not has_agg or lit.nlight <= 0:
       return
@@ -344,25 +345,35 @@ class BasisVolume:
     act_all = np.asarray(record_field(packed_all[:, :n], "active"), bool).reshape(packed_all.shape[0], n)
     pwr_all = np.where(act_all, np.maximum(np.max(col_all, axis=2) * int_all, 0.0), 0.0)
     modified = False
-    for li in range(n):
-      g = int(self._group_of_host[li])
-      if g < 0 or g >= self.sky_group or int(self._is_unit_host[g]) != 0:
+    for g in range(self.sky_group):
+      if int(self._is_unit_host[g]) != 0:
         continue
-      if pwr_all[0, li] > 1.0e-12:
+      members = [li for li in range(n) if int(self._group_of_host[li]) == g]
+      if not members:
         continue
-      best_w = int(np.asarray(np.argmax(pwr_all[:, li])).tolist())
-      if pwr_all[best_w, li] > 1.0e-12:
-        ref[0, li] = packed_all[best_w, li]
+      group_pwr = pwr_all[:, members].sum(axis=1)
+      if float(group_pwr[0]) > 1.0e-12:
+        # World 0 is already lit: keep exact world-0 active states (no dark-light leak).
+        continue
+      best_w = int(np.asarray(np.argmax(group_pwr)).tolist())
+      if float(group_pwr[best_w]) > 1.0e-12:
+        for li in members:
+          ref[0, li] = packed_all[best_w, li]
       else:
-        record_field(ref, "active")[0, li] = True
-        record_field(ref, "color")[0, li] = (1.0, 1.0, 1.0)
-        record_field(ref, "intensity")[0, li] = 1.0
-        record_field(ref, "color_intensity")[0, li] = (1.0, 1.0, 1.0)
-        shape = int(record_field(ref, "shape")[0, li])
-        if shape != area_lights.SHAPE_NONE:
-          radius = float(record_field(ref, "radius")[0, li])
-          half_v = record_field(ref, "half")[0, li]
-          record_field(ref, "radiance")[0, li] = _unit_area_radiance_host(shape, radius, (float(half_v[0]), float(half_v[1])))
+        for li in members:
+          record_field(ref, "active")[0, li] = True
+          record_field(ref, "color")[0, li] = (1.0, 1.0, 1.0)
+          record_field(ref, "intensity")[0, li] = 1.0
+          record_field(ref, "color_intensity")[0, li] = (1.0, 1.0, 1.0)
+          record_field(ref, "range")[0, li] = 0.0
+          record_field(ref, "inv_range_sq")[0, li] = 0.0
+          shape = int(record_field(ref, "shape")[0, li])
+          if shape != area_lights.SHAPE_NONE:
+            radius = float(record_field(ref, "radius")[0, li])
+            half_v = record_field(ref, "half")[0, li]
+            record_field(ref, "radiance")[0, li] = _unit_area_radiance_host(
+              shape, radius, (float(half_v[0]), float(half_v[1]))
+            )
       modified = True
     if modified:
       lit.lights = wp.array(ref, dtype=Light, device=self.device)

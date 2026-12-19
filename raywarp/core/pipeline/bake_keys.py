@@ -121,8 +121,8 @@ def grid_key(ctx: FrameContext) -> tuple[object, ...]:
   )
 
 
-# The light fields whose writes can light a lamp the grid was baked dark.
-EMISSION_FIELDS: Final = frozenset({"light.strength", "light.color"})
+# The light/env fields whose writes can light a lamp or sun the grid was baked dark.
+EMISSION_FIELDS: Final = frozenset({"light.strength", "light.color", "light.active", "env.id"})
 
 
 def emission_varies(scene: GpuScene, per_world_fields: Set[str]) -> bool:

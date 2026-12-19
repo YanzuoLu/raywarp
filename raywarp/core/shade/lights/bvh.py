@@ -9,6 +9,7 @@ linking masks behind a single 1-element device array on `Lights.extras` (+56 B i
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import TYPE_CHECKING, Final, final
 
@@ -21,6 +22,8 @@ from raywarp._base.warp_structs import warp_struct
 
 if TYPE_CHECKING:
   from shape_extensions import IntVar
+
+  from raywarp._base.dims import AnyDeviceArray
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -50,7 +53,9 @@ class LightBVHNode:
   Internal node: `left_or_first >= 0` (left child index), `right_or_count` (right child index).
   Leaf node: `left_or_first < 0` (`first = -(left_or_first + 1)` in `bvh_order`),
   `right_or_count` (count of lights in leaf).
-  `axis_cone`: emission cone axis scaled by `cos(theta_o)` in `(0, 1]` (length 0: omnidirectional).
+  `axis_cone`: emission cone axis scaled by `0.5 + 0.5 * cos(theta_o)` in `[0.5, 1]` for
+  directional cones (`theta_o <= pi/2`, including 90 deg spots and planar Rect/Disk lights), or
+  length 0 for omnidirectional emission.
   """
 
   bounds_min: wp.vec3
@@ -196,7 +201,7 @@ def _node_importance(
   if ax_sq > 1.0e-8:
     ax_len = wp.sqrt(ax_sq)
     axis = node.axis_cone / ax_len
-    cos_o = wp.clamp(ax_len, 0.0, 1.0)
+    cos_o = wp.clamp(2.0 * ax_len - 1.0, 0.0, 1.0)
     cos_e = wp.dot(axis, -dir_to_node)
     sin_o = wp.sqrt(wp.max(0.0, 1.0 - cos_o * cos_o))
     cos_ou = wp.max(-1.0, cos_o * cos_u - sin_o * sin_u)
@@ -321,10 +326,11 @@ def cluster_irradiance(
   if ax_sq > 1.0e-8:
     ax_len = wp.sqrt(ax_sq)
     axis = node.axis_cone / ax_len
+    cos_o = wp.clamp(2.0 * ax_len - 1.0, 0.0, 1.0)
     cos_e = wp.dot(axis, -dir_c)
-    if cos_e <= ax_len:
+    if cos_e <= cos_o:
       return wp.vec3(0.0)
-    t = wp.clamp((cos_e - ax_len) / wp.max(0.15 * (1.0 - ax_len), 1.0e-4), 0.0, 1.0)
+    t = wp.clamp((cos_e - cos_o) / wp.max(0.15 * (1.0 - cos_o), 1.0e-4), 0.0, 1.0)
     cone_f = t * t * (3.0 - 2.0 * t)
   return extras.bvh_node_flux_rgb[idx] * (att * nol * cone_f)
 
@@ -406,12 +412,18 @@ def _merge_cones[N: IntVar](
   fl_l: np.ndarray[[N], np.dtype[np.float32]],
   fl_r: np.ndarray[[N], np.dtype[np.float32]],
 ) -> np.ndarray[[N, 3], np.dtype[np.float32]]:
-  """Vectorized orientation-cone merge of child pairs `(ax_l, ax_r)` where `len(ax) = cos(theta_o)`
-  (0 vector = omnidirectional)."""
+  """Vectorized orientation-cone merge of child pairs `(ax_l, ax_r)` where
+  `len(ax) = 0.5 + 0.5 * cos(theta_o)` in `[0.5, 1.0]` (0 vector = omnidirectional)."""
   len_l = np.linalg.norm(ax_l, axis=1)
   len_r = np.linalg.norm(ax_r, axis=1)
-  both = (len_l > 1.0e-4) & (len_r > 1.0e-4)
   out = np.zeros_like(ax_l)
+  only_l = (fl_l > 0.0) & (fl_r <= 0.0)
+  only_r = (fl_r > 0.0) & (fl_l <= 0.0)
+  if np.any(only_l):
+    out[only_l] = ax_l[only_l]
+  if np.any(only_r):
+    out[only_r] = ax_r[only_r]
+  both = (~only_l) & (~only_r) & (len_l > 1.0e-4) & (len_r > 1.0e-4)
   if not np.any(both):
     return out
   ul = ax_l[both] / np.maximum(len_l[both, None], 1.0e-6)
@@ -423,12 +435,14 @@ def _merge_cones[N: IntVar](
     return out
   mean = np.zeros_like(w_ax)
   mean[good] = w_ax[good] / w_len[good, None]
-  th_l = np.arccos(np.clip((ul * mean).sum(axis=1), -1.0, 1.0)) + np.arccos(np.clip(len_l[both], 0.0, 1.0))
-  th_r = np.arccos(np.clip((ur * mean).sum(axis=1), -1.0, 1.0)) + np.arccos(np.clip(len_r[both], 0.0, 1.0))
+  cos_l = np.clip(2.0 * len_l[both] - 1.0, 0.0, 1.0)
+  cos_r = np.clip(2.0 * len_r[both] - 1.0, 0.0, 1.0)
+  th_l = np.arccos(np.clip((ul * mean).sum(axis=1), -1.0, 1.0)) + np.arccos(cos_l)
+  th_r = np.arccos(np.clip((ur * mean).sum(axis=1), -1.0, 1.0)) + np.arccos(cos_r)
   spread = np.maximum(th_l, th_r)
-  valid = good & (spread < 0.5 * math.pi)
+  valid = good & (spread <= 0.5 * math.pi + 1.0e-5)
   merged = np.zeros_like(w_ax)
-  merged[valid] = mean[valid] * np.cos(spread[valid])[:, None]
+  merged[valid] = mean[valid] * (0.5 + 0.5 * np.cos(np.minimum(spread[valid], 0.5 * math.pi)))[:, None]
   out[both] = merged
   return out
 
@@ -504,8 +518,10 @@ def build_light_bvh_host[N: IntVar](  # noqa: PLR0915  # vectorized Morton LBVH 
     dot_mean = np.clip(np.sum(unit_dir * mean_dir[leaf_id], axis=1), -1.0, 1.0)
     ang = np.arccos(dot_mean) + np.arccos(np.clip(s_cos, -1.0, 1.0))
     max_spread = np.maximum.reduceat(ang, starts)
-    valid_cone = ok_dir & (max_spread < 0.5 * math.pi)
-    leaf_ax[valid_cone] = mean_dir[valid_cone] * np.cos(max_spread[valid_cone])[:, None]
+    valid_cone = ok_dir & (max_spread <= 0.5 * math.pi + 1.0e-5)
+    leaf_ax[valid_cone] = (
+      mean_dir[valid_cone] * (0.5 + 0.5 * np.cos(np.minimum(max_spread[valid_cone], 0.5 * math.pi)))[:, None]
+    )
 
   # 3. Build binary tree levels bottom-up (at most 14 levels for 64k leaves), then store root at 0.
   levels: list[
@@ -863,6 +879,28 @@ class LightBVH:
       wp.array(dir_ids, dtype=wp.int32, device=device) if self.ndir > 0 else wp.zeros(1, dtype=wp.int32, device=device)
     )
     self.device = device
+    # Precompute bottom-up height-grouped pre-order node lists for 0-sync GPU refit.
+    left_h = np.asarray(record_field(nodes_host, "left_or_first"), dtype=np.int32)
+    right_h = np.asarray(record_field(nodes_host, "right_or_count"), dtype=np.int32)
+    heights = np.zeros(self.nnode, dtype=np.int32)
+    for i in range(self.nnode - 1, -1, -1):
+      lf = int(left_h[i])
+      if lf >= 0:
+        heights[i] = 1 + max(int(heights[lf]), int(heights[int(right_h[i])]))
+    max_h = int(heights.max()) if self.nnode > 0 else -1
+    level_chunks: list[np.ndarray[[int], np.dtype[np.int32]]] = []
+    self._refit_slices: list[tuple[int, int]] = []
+    off = 0
+    for h in range(max_h + 1):
+      ids_h = np.flatnonzero(heights == h).astype(np.int32)
+      level_chunks.append(ids_h)
+      self._refit_slices.append((off, len(ids_h)))
+      off += len(ids_h)
+    refit_order_host = np.concatenate(level_chunks) if level_chunks else np.zeros(1, dtype=np.int32)
+    self._refit_order: wp.array[wp.int32, [int]] = wp.array(refit_order_host, dtype=wp.int32, device=device)
+    self._refit_w_sum: wp.array[wp.float32, [int]] = wp.zeros(max(self.nnode, 1), dtype=wp.float32, device=device)
+    self._refit_w_ir2: wp.array[wp.float32, [int]] = wp.zeros(max(self.nnode, 1), dtype=wp.float32, device=device)
+    self._refit_flags: wp.array[wp.int32, [int]] = wp.zeros(max(self.nnode, 1), dtype=wp.int32, device=device)
     self.vram_bytes: int = (
       nodes_host.nbytes
       + order_host.nbytes
@@ -871,7 +909,285 @@ class LightBVH:
       + node_rgb_host.nbytes
       + node_range_host.nbytes
       + dir_ids.nbytes
+      + refit_order_host.nbytes
+      + max(self.nnode, 1) * 12
     )
+
+  def refit(self, packed: AnyDeviceArray, *, floor_dark: bool = False) -> None:
+    """Refits leaf and internal node bounds, flux, RGB flux, orientation cones, and range tables
+    in place on device directly from packed lights (0 D2H syncs, 100% CUDA-graph capturable)."""
+    if self.nnode <= 0 or not self._refit_slices:
+      return
+    leaf_kernel = _make_refit_leaves_kernel()
+    _leaf_off, leaf_cnt = self._refit_slices[0]
+    if leaf_cnt > 0:
+      wp.launch(
+        leaf_kernel,
+        dim=leaf_cnt,
+        inputs=[packed, self.order, self._refit_order, int(floor_dark)],
+        outputs=[
+          self.nodes,
+          self.leaf_flux,
+          self.node_flux_rgb,
+          self.node_range,
+          self._refit_w_sum,
+          self._refit_w_ir2,
+          self._refit_flags,
+        ],
+        device=self.device,
+      )
+    for off, cnt in self._refit_slices[1:]:
+      if cnt > 0:
+        wp.launch(
+          _refit_bvh_internal,
+          dim=cnt,
+          inputs=[self._refit_order, off],
+          outputs=[
+            self.nodes,
+            self.node_flux_rgb,
+            self.node_range,
+            self._refit_w_sum,
+            self._refit_w_ir2,
+            self._refit_flags,
+          ],
+          device=self.device,
+        )
+
+
+@wp.func(inline=True)
+def _merge_cone_dev(
+  ax_l: wp.vec3,
+  ax_r: wp.vec3,
+  fl_l: float,
+  fl_r: float,
+) -> wp.vec3:
+  """Device orientation-cone merge matching `_merge_cones` (`len = 0.5 + 0.5 * cos(theta_o)`)."""
+  if fl_l <= 0.0 and fl_r > 0.0:
+    return ax_r
+  if fl_r <= 0.0 and fl_l > 0.0:
+    return ax_l
+  if fl_l <= 0.0 and fl_r <= 0.0:
+    return wp.vec3(0.0)
+  len_l = wp.length(ax_l)
+  len_r = wp.length(ax_r)
+  if len_l <= 1.0e-4 or len_r <= 1.0e-4:
+    return wp.vec3(0.0)
+  ul = ax_l / len_l
+  ur = ax_r / len_r
+  w_ax = ul * fl_l + ur * fl_r
+  w_len = wp.length(w_ax)
+  if w_len <= 1.0e-6:
+    return wp.vec3(0.0)
+  mean = w_ax / w_len
+  cos_l = wp.clamp(2.0 * len_l - 1.0, 0.0, 1.0)
+  cos_r = wp.clamp(2.0 * len_r - 1.0, 0.0, 1.0)
+  th_l = wp.acos(wp.clamp(wp.dot(ul, mean), -1.0, 1.0)) + wp.acos(cos_l)
+  th_r = wp.acos(wp.clamp(wp.dot(ur, mean), -1.0, 1.0)) + wp.acos(cos_r)
+  spread = wp.max(th_l, th_r)
+  if spread > wp.static(0.5 * math.pi + 1.0e-5):
+    return wp.vec3(0.0)
+  return mean * (0.5 + 0.5 * wp.cos(wp.min(spread, wp.static(0.5 * math.pi))))
+
+
+@functools.cache
+def _make_refit_leaves_kernel() -> wp.Kernel:  # noqa: C901, PLR0915 (in-place multi-row LightBVH leaf refit)
+  """Lazily builds the LightBVH leaf refit kernel (deferred import avoids circular `punctual`)."""
+  from raywarp.core.kernels.generic import concrete  # noqa: PLC0415
+  from raywarp.core.shade.lights import area as area_lights  # noqa: PLC0415
+  from raywarp.core.shade.lights import punctual  # noqa: PLC0415
+
+  shape_rect = area_lights.SHAPE_RECT
+  shape_disk = area_lights.SHAPE_DISK
+  light_cosine = punctual.LIGHT_COSINE
+
+  @wp.kernel
+  @concrete(packed=wp.array2d[punctual.Light])
+  def _refit_bvh_leaves(  # noqa: C901, PLR0915 (in-place multi-row LightBVH leaf refit)
+    packed: wp.array2d[wp.float32],
+    order: wp.array1d[wp.int32],
+    refit_order: wp.array1d[wp.int32],
+    floor_dark: int,
+    nodes: wp.array1d[LightBVHNode],
+    leaf_flux: wp.array1d[wp.float32],
+    node_flux_rgb: wp.array1d[wp.vec3],
+    node_range: wp.array1d[wp.vec3],
+    w_sum_out: wp.array1d[wp.float32],
+    w_ir2_out: wp.array1d[wp.float32],
+    flags_out: wp.array1d[wp.int32],
+  ):
+    idx = refit_order[wp.tid()]
+    node = nodes[idx]
+    first = -(node.left_or_first + 1)
+    count = wp.max(node.right_or_count, 1)
+    nrows = packed.shape[0]
+    bmin = wp.vec3(1.0e30, 1.0e30, 1.0e30)
+    bmax = wp.vec3(-1.0e30, -1.0e30, -1.0e30)
+    sum_fl = float(0.0)
+    sum_rgb = wp.vec3(0.0)
+    max_fl = float(0.0)
+    max_r = float(0.0)
+    sum_w_ir2 = float(0.0)
+    lflags = int(0)
+    leaf_ax = wp.vec3(0.0)
+    leaf_ax_fl = float(0.0)
+    for k in range(count):
+      li = order[first + k]
+      l0 = packed[0, li]
+      pmin = l0.pos
+      pmax = l0.pos
+      ext = wp.max(l0.radius, wp.length(l0.half))
+      fl = float(0.0)
+      if l0.active:
+        lum0 = 0.2126 * l0.color[0] + 0.7152 * l0.color[1] + 0.0722 * l0.color[2]
+        fl = wp.max(lum0 * l0.intensity, 0.0)
+      ci0 = wp.max(l0.color_intensity, wp.vec3(0.0)) if l0.active else wp.vec3(0.0)
+      cos_o = l0.cos_outer
+      if (
+        l0.shape == wp.static(shape_rect)
+        or l0.shape == wp.static(shape_disk)
+        or l0.type == wp.static(light_cosine)
+      ):
+        cos_o = wp.max(cos_o, 0.0)
+      ir2 = l0.inv_range_sq
+      is_classic = (
+        wp.abs(l0.attenuation[0] - 1.0) > 1.0e-6
+        or wp.abs(l0.attenuation[1]) > 1.0e-6
+        or wp.abs(l0.attenuation[2]) > 1.0e-6
+      )
+      has_ies = l0.ies != 0
+      dir_varies = bool(False)
+      ir2_varies = bool(False)
+      for r in range(1, nrows):
+        lr = packed[r, li]
+        pmin = wp.min(pmin, lr.pos)
+        pmax = wp.max(pmax, lr.pos)
+        ext = wp.max(ext, wp.max(lr.radius, wp.length(lr.half)))
+        if lr.active:
+          lumr = 0.2126 * lr.color[0] + 0.7152 * lr.color[1] + 0.0722 * lr.color[2]
+          fl = wp.max(fl, wp.max(lumr * lr.intensity, 0.0))
+        cr = lr.cos_outer
+        if (
+          lr.shape == wp.static(shape_rect)
+          or lr.shape == wp.static(shape_disk)
+          or lr.type == wp.static(light_cosine)
+        ):
+          cr = wp.max(cr, 0.0)
+        cos_o = wp.min(cos_o, cr)
+        if wp.length_sq(lr.dir - l0.dir) > 1.0e-10:
+          dir_varies = True
+        if (
+          wp.abs(lr.attenuation[0] - 1.0) > 1.0e-6
+          or wp.abs(lr.attenuation[1]) > 1.0e-6
+          or wp.abs(lr.attenuation[2]) > 1.0e-6
+        ):
+          is_classic = True
+        if lr.ies != 0:
+          has_ies = True
+        if wp.abs(lr.inv_range_sq - ir2) > 1.0e-5:
+          ir2_varies = True
+      if floor_dark != 0 and fl <= 0.0:
+        fl = 1.0
+      if is_classic or has_ies or ir2_varies:
+        ir2 = -1.0
+      if dir_varies:
+        cos_o = -3.0
+      pos_c = 0.5 * (pmin + pmax)
+      rad = ext + 0.5 * wp.length(pmax - pmin)
+      bmin = wp.min(bmin, pos_c - wp.vec3(rad, rad, rad))
+      bmax = wp.max(bmax, pos_c + wp.vec3(rad, rad, rad))
+      leaf_flux[first + k] = fl
+      sum_fl += fl
+      sum_rgb += ci0
+      max_fl = wp.max(max_fl, fl)
+      if ir2 < 0.0:
+        lflags = lflags | 4
+        lflags = lflags | 2
+      elif ir2 > 0.0:
+        lflags = lflags | 1
+        max_r = wp.max(max_r, 1.0 / wp.sqrt(ir2))
+        sum_w_ir2 += fl * ir2
+      else:
+        lflags = lflags | 2
+      ax_k = wp.vec3(0.0)
+      if cos_o >= 0.0:
+        dlen = wp.length(l0.dir)
+        if dlen > 1.0e-6:
+          ax_k = (l0.dir / dlen) * (0.5 + 0.5 * wp.clamp(cos_o, 0.0, 1.0))
+      if k == 0:
+        leaf_ax = ax_k
+        leaf_ax_fl = fl
+      else:
+        leaf_ax = _merge_cone_dev(leaf_ax, ax_k, leaf_ax_fl, fl)
+        leaf_ax_fl += fl
+    node.bounds_min = bmin
+    node.bounds_max = bmax
+    node.flux = sum_fl
+    node.axis_cone = leaf_ax
+    nodes[idx] = node
+    node_flux_rgb[idx] = sum_rgb
+    has_bounded = (lflags & 1) != 0
+    has_unbounded = (lflags & 2) != 0
+    has_nofalloff = (lflags & 4) != 0
+    out_r = 0.0 if has_unbounded else max_r
+    out_ir2 = float(0.0)
+    if has_nofalloff or (has_bounded and has_unbounded):
+      out_ir2 = -1.0
+    elif has_unbounded:
+      out_ir2 = 0.0
+    elif sum_fl > 0.0:
+      out_ir2 = sum_w_ir2 / wp.max(sum_fl, 1.0e-12)
+    node_range[idx] = wp.vec3(out_r, out_ir2, max_fl)
+    w_sum_out[idx] = sum_fl
+    w_ir2_out[idx] = sum_w_ir2
+    flags_out[idx] = lflags
+
+  return _refit_bvh_leaves
+
+
+@wp.kernel
+def _refit_bvh_internal(
+  refit_order: wp.array1d[wp.int32],
+  level_offset: int,
+  nodes: wp.array1d[LightBVHNode],
+  node_flux_rgb: wp.array1d[wp.vec3],
+  node_range: wp.array1d[wp.vec3],
+  w_sum_io: wp.array1d[wp.float32],
+  w_ir2_io: wp.array1d[wp.float32],
+  flags_io: wp.array1d[wp.int32],
+):
+  """Bottom-up internal node merge for in-place GPU LightBVH refit."""
+  idx = refit_order[level_offset + wp.tid()]
+  node = nodes[idx]
+  lf = node.left_or_first
+  rc = node.right_or_count
+  nl = nodes[lf]
+  nr = nodes[rc]
+  node.bounds_min = wp.min(nl.bounds_min, nr.bounds_min)
+  node.bounds_max = wp.max(nl.bounds_max, nr.bounds_max)
+  node.flux = nl.flux + nr.flux
+  node.axis_cone = _merge_cone_dev(nl.axis_cone, nr.axis_cone, nl.flux, nr.flux)
+  nodes[idx] = node
+  node_flux_rgb[idx] = node_flux_rgb[lf] + node_flux_rgb[rc]
+  fl = flags_io[lf] | flags_io[rc]
+  ws = w_sum_io[lf] + w_sum_io[rc]
+  wi = w_ir2_io[lf] + w_ir2_io[rc]
+  has_bounded = (fl & 1) != 0
+  has_unbounded = (fl & 2) != 0
+  has_nofalloff = (fl & 4) != 0
+  nr_l = node_range[lf]
+  nr_r = node_range[rc]
+  out_r = 0.0 if has_unbounded else wp.max(nr_l[0], nr_r[0])
+  out_ir2 = float(0.0)
+  if has_nofalloff or (has_bounded and has_unbounded):
+    out_ir2 = -1.0
+  elif has_unbounded:
+    out_ir2 = 0.0
+  elif ws > 0.0:
+    out_ir2 = wi / wp.max(ws, 1.0e-12)
+  node_range[idx] = wp.vec3(out_r, out_ir2, wp.max(nr_l[2], nr_r[2]))
+  w_sum_io[idx] = ws
+  w_ir2_io[idx] = wi
+  flags_io[idx] = fl
 
 
 def build_light_extras(

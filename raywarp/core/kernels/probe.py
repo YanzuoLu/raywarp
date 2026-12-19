@@ -76,5 +76,5 @@ _RELIGHT_AXES: Final = {
 def relight_features(f: Features) -> Features:
   """Scene-free relight Features projection from `f` (`resolve.relight_build`)."""
   types = tuple(int(t) for t in ShapeType)
-  axes = dataclasses.replace(f, shape_types=types, **_RELIGHT_AXES, traversal="optix", scene_free=True, word=0)
+  axes = dataclasses.replace(f, shape_types=types, **_RELIGHT_AXES, traversal=f.traversal, scene_free=True, word=0)
   return probe_features(tiers.with_switches(axes))

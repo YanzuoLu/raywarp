@@ -16,7 +16,7 @@ import warp as wp
 
 from raywarp._base.types import MAXVAL as MJ_MAXVAL
 from raywarp._base.types import MEDIUM_IOR, ROW_MEDIUM, ShapeType, TexRole
-from raywarp.core.kernels import first_hit, layer, lighting
+from raywarp.core.kernels import first_hit, layer, lighting, reflections
 from raywarp.core.kernels.abi import counters, structs, toggles
 from raywarp.core.kernels.abi.features import LIGHT_FORM_GENERAL, PLANES_SOME, RUNTIME_LIGHTS, Features
 from raywarp.core.kernels.abi.output_layout import (
@@ -1281,7 +1281,7 @@ def _thin_shadow_origin_normal(
   is_area = (lit.bits & wp.static(toggles.CLASS_AREA)) != 0 and light.shape != wp.static(area_lights.SHAPE_NONE)
   if is_area:
     al = area_lights.area_of(light)
-    if wp.dot(normal, al.center - point) < 0.0:
+    if wp.dot(normal, al.center - point) < 0.0 and not area_lights.above_horizon(al, point, normal):
       return lobes.back_origin, -normal
     return origin, normal
   spotted = (lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
@@ -1309,7 +1309,7 @@ def _thin_shadow_origin_normal_ld(
   is_area = (lit.bits & wp.static(toggles.CLASS_AREA)) != 0 and light.shape != wp.static(area_lights.SHAPE_NONE)
   if is_area:
     al = area_lights.area_of(light)
-    if wp.dot(normal, al.center - point) < 0.0:
+    if wp.dot(normal, al.center - point) < 0.0 and not area_lights.above_horizon(al, point, normal):
       return lobes.back_origin, -normal
     return origin, normal
   if wp.dot(normal, l_dir) < 0.0:
@@ -1558,7 +1558,23 @@ def _emit_light_shadows_linked_ld[G: OptixFields](  # noqa: C901, PLR0915  # han
   axis = wp.where(light.type == wp.static(punctual.LIGHT_COSINE), light.dir, l_dir)
   t1, t2 = texture.orthonormal_basis(axis)
   pattern = area_lights.pattern_of(seed, stream, lit.nlight, li, nsample)
-  w_s = weight * (1.0 / float(nsample))
+  valid_n = int(0)
+  for k in range(nsample):
+    u = area_lights.pattern_point(pattern, k)
+    r = light.radius * wp.sqrt(u[0])
+    phi = wp.static(2.0 * wp.pi) * u[1]
+    to_target = light.pos + (t1 * wp.cos(phi) + t2 * wp.sin(phi)) * r - origin
+    d = wp.length(to_target)
+    if d <= 0.0 or wp.dot(to_target, normal) > 0.0:
+      valid_n += 1
+  if valid_n <= 0:
+    sh_dir, max_d = _finite_shadow_ray(light, origin, l_dir)
+    if max_d <= 0.0 or wp.dot(sh_dir, normal) <= 0.0:
+      _add_direct_radiance(sq, dst_slot, weight, base_flags)
+    else:
+      _push_shadow_ray_li(sq, shadow_light_idx, origin, sh_dir, max_d, weight, worldid, sh_flags, dst_slot, li)
+    return
+  w_s = weight * (1.0 / float(valid_n))
   for k in range(nsample):
     u = area_lights.pattern_point(pattern, k)
     r = light.radius * wp.sqrt(u[0])
@@ -1567,7 +1583,7 @@ def _emit_light_shadows_linked_ld[G: OptixFields](  # noqa: C901, PLR0915  # han
     d = wp.length(to_target)
     if d <= 0.0:
       _add_direct_radiance(sq, dst_slot, w_s, base_flags)
-    else:
+    elif wp.dot(to_target, normal) > 0.0:
       _push_shadow_ray_li(
         sq, shadow_light_idx, origin, to_target / d, d * wp.static(area_lights.SHADOW_END), w_s, worldid, sh_flags, dst_slot, li
       )
@@ -1664,7 +1680,7 @@ def _emit_single_direct_punctual_shadow(
 
 
 @wp.func
-def _emit_punctual_shadows(
+def _emit_punctual_shadows(  # noqa: C901 (directional + finite hard/soft horizon-tested shadow emission)
   # Model:
   geo: WavefrontGeo,
   lit: Lights,
@@ -1724,7 +1740,23 @@ def _emit_punctual_shadows(
   axis = wp.where(light.type == wp.static(punctual.LIGHT_COSINE), light.dir, l_dir)
   t1, t2 = texture.orthonormal_basis(axis)
   pattern = area_lights.pattern_of(seed, stream, lit.nlight, li, nsample)
-  w_s = weight * (1.0 / float(nsample))
+  valid_n = int(0)
+  for k in range(nsample):
+    u = area_lights.pattern_point(pattern, k)
+    r = light.radius * wp.sqrt(u[0])
+    phi = wp.static(2.0 * wp.pi) * u[1]
+    to_target = light.pos + (t1 * wp.cos(phi) + t2 * wp.sin(phi)) * r - origin
+    d = wp.length(to_target)
+    if d <= 0.0 or wp.dot(to_target, normal) > 0.0:
+      valid_n += 1
+  if valid_n <= 0:
+    sh_dir, max_d = _finite_shadow_ray(light, origin, l_dir)
+    if max_d <= 0.0 or wp.dot(sh_dir, normal) <= 0.0:
+      _add_direct_radiance(sq, dst_slot, weight, base_flags)
+    else:
+      _push_shadow_ray(sq, origin, sh_dir, max_d, weight, worldid, sh_flags, dst_slot)
+    return
+  w_s = weight * (1.0 / float(valid_n))
   for k in range(nsample):
     u = area_lights.pattern_point(pattern, k)
     r = light.radius * wp.sqrt(u[0])
@@ -1733,7 +1765,7 @@ def _emit_punctual_shadows(
     d = wp.length(to_target)
     if d <= 0.0:
       _add_direct_radiance(sq, dst_slot, w_s, base_flags)
-    else:
+    elif wp.dot(to_target, normal) > 0.0:
       _push_shadow_ray(sq, origin, to_target / d, d * wp.static(area_lights.SHADOW_END), w_s, worldid, sh_flags, dst_slot)
 
 
@@ -1873,15 +1905,27 @@ def _wf_smooth_exit_normal[M: MaterialTables](
   nadr = mats.mesh_adr[hit.mesh_id].normal
   if nadr < 0:
     return fallback
+  if wp.abs(wp.determinant(gmat)) <= 1.0e-12:
+    return fallback
   gmat_t = wp.transpose(gmat)
-  local_normal = wp.normalize(gmat_t @ fallback)
+  ln = gmat_t @ fallback
+  if wp.length_sq(ln) <= 1.0e-12:
+    return fallback
+  local_normal = wp.normalize(ln)
   face_adr = mats.mesh_adr[hit.mesh_id].face + hit.face_id
   b0 = hit.bary_u
   b1 = hit.bary_v
   b2 = 1.0 - b0 - b1
   n0, n1, n2, _side = shape_normal._corner_normals(mats, nadr, face_adr, b0, b1, b2, local_normal)
-  shading = wp.normalize(n0 * b0 + n1 * b1 + n2 * b2)
-  return wp.normalize(gmat @ shading)
+  sh_sum = n0 * b0 + n1 * b1 + n2 * b2
+  if wp.length_sq(sh_sum) <= 1.0e-12:
+    return fallback
+  shading = wp.normalize(sh_sum)
+  inv_t = wp.transpose(wp.inverse(gmat))
+  world_n = inv_t @ shading
+  if wp.length_sq(world_n) <= 1.0e-12:
+    return fallback
+  return wp.normalize(world_n)
 
 
 @wp.func
@@ -1957,11 +2001,11 @@ def _wf_blend_glass(
       cos_f = wp.sqrt(wp.max(1.0 - eta_rel * eta_rel * (1.0 - cosi * cosi), 0.0))
     om = 1.0 - cos_f
     f_rel = r0 + (1.0 - r0) * (om * om * om * om * om)
-    next_t = throughput * (1.0 - cover.opacity) * brdf.solid_exit_transmittance(f_rel, a_avg)
+    next_t = throughput * brdf.solid_exit_transmittance(f_rel, a_avg)
     return wp.vec3(0.0), next_t, tint, next_dir, next_spread, counted, next_medium
   scale = wp.where(exiting, wp.vec3(0.0), tint * throughput)
   exit_t = wp.where(exiting, brdf.solid_exit_transmittance(cover.reflected, a_avg), 1.0 - cover.reflected)
-  next_t = throughput * (1.0 - cover.opacity) * exit_t
+  next_t = throughput * wp.where(exiting, 1.0, 1.0 - cover.opacity) * exit_t
   next_tint = wp.where(exiting, tint, wp.cw_mul(tint, cover.color))
   return scale, next_t, next_tint, next_dir, next_spread, counted, next_medium
 
@@ -2351,6 +2395,7 @@ def make_fast_hit_direct_shaper(*, counted: bool = False):
     ray_scale: wp.vec3,
     dst_slot: int,
     aov_flags: int,
+    vndf_exposure: float,
   ) -> wp.vec3:
     """Lean punctual-only direct light loop at a reflection hit (sun shadows queued if enabled)."""
     shadows_on = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
@@ -2375,7 +2420,8 @@ def make_fast_hit_direct_shaper(*, counted: bool = False):
         counters.term(geo, worldid, wp.static(counters.HIT_LIGHT_TERMS), c, caster)
       traced = sun_shadow and caster and _shadow_worth_tracing(c) and light.type == wp.static(punctual.LIGHT_DIRECTIONAL)
       if traced:
-        w_ray = wp.cw_mul(c, ray_scale)
+        c_sh = reflections.soft_clamp_vndf(c, vndf_exposure) if vndf_exposure > 0.0 else c
+        w_ray = wp.cw_mul(c_sh, ray_scale)
         if _shadow_worth_tracing(w_ray):
           _emit_punctual_shadows(
             geo, lit, sq, worldid, light, li, normal, origin, l_dir, dist, seed, stream, w_ray, dst_slot, aov_flags
@@ -2496,7 +2542,7 @@ def make_direct_shapers(*, counted: bool = False):  # noqa: C901, PLR0915  # bui
             )
           elif direct_shadow != 0 and not wrote_direct:
             wrote, fallback = _emit_single_direct_shadow_ld(
-              geo, lit, sq, worldid, light, sh_org, normal, l_dir, dist, w_ray, dst_slot, aov_flags
+              geo, lit, sq, worldid, light, sh_org, sh_n, l_dir, dist, w_ray, dst_slot, aov_flags
             )
             wrote_direct = wrote
             if not wrote and wp.length_sq(fallback) > 0.0:
@@ -2696,6 +2742,9 @@ def make_direct_shapers(*, counted: bool = False):  # noqa: C901, PLR0915  # bui
           wp.static(SH_FLAG_BUDGET),
         )
         return with_head_fn(lit, wp.vec3(0.0), head_c)
+      else:
+        # BudgetQueue overflow: fold untraced casters into `immediate` so they are never dropped.
+        immediate += wp.max(casters - traced_sum, wp.vec3(0.0))
 
     far_bi = int(-1)
     if has_rem:
@@ -2796,6 +2845,7 @@ def make_direct_shapers(*, counted: bool = False):  # noqa: C901, PLR0915  # bui
     ray_scale: wp.vec3,
     dst_slot: int,
     aov_flags: int,
+    vndf_exposure: float,
   ) -> wp.vec3:
     """Evaluates direct lights at a reflection hit (sun shadows queued if enabled)."""
     ctx = ctx_fn(lit, lobes, normal, view, nov)
@@ -2819,7 +2869,8 @@ def make_direct_shapers(*, counted: bool = False):  # noqa: C901, PLR0915  # bui
         counters.term(geo, worldid, wp.static(counters.HIT_LIGHT_TERMS), c, caster)
       traced = sun_shadow and caster and _shadow_worth_tracing(c) and light.type == wp.static(punctual.LIGHT_DIRECTIONAL)
       if traced:
-        w_ray = wp.cw_mul(c, ray_scale)
+        c_sh = reflections.soft_clamp_vndf(c, vndf_exposure) if vndf_exposure > 0.0 else c
+        w_ray = wp.cw_mul(c_sh, ray_scale)
         if _shadow_worth_tracing(w_ray):
           sh_org, sh_n = _thin_shadow_origin_normal_ld(lit, light, lobes, point, normal, origin, l_dir)
           _emit_light_shadows_linked_ld(

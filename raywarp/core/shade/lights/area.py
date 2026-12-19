@@ -922,8 +922,12 @@ def horizon_fallback_point(
     sy = wp.where(wp.dot(a.axis_y, normal) >= 0.0, 1.0, -1.0)
     return a.center + a.axis_x * (sx * a.half[0]) + a.axis_y * (sy * a.half[1])
   if a.shape == wp.static(SHAPE_TUBE):
-    sx = wp.where(wp.dot(a.axis_x, normal) >= 0.0, 1.0, -1.0)
-    return a.center + a.axis_x * (sx * a.half[0]) + normal * a.radius
+    ax_dot = wp.dot(a.axis_x, normal)
+    sx = wp.where(ax_dot >= 0.0, 1.0, -1.0)
+    radial = normal - a.axis_x * ax_dot
+    r2 = wp.length_sq(radial)
+    r_off = wp.where(r2 > 1.0e-12, radial * (a.radius / wp.sqrt(wp.max(r2, 1.0e-12))), wp.vec3(0.0))
+    return a.center + a.axis_x * (sx * a.half[0]) + r_off
   if a.shape == wp.static(SHAPE_DISK):
     in_plane = normal - a.normal * wp.dot(normal, a.normal)
     n2 = wp.length_sq(in_plane)

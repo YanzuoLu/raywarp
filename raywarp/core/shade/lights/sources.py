@@ -423,13 +423,16 @@ def grid_free(
   # In:
   worldid: int,
 ) -> bool:
-  """Whether world `worldid` shades without the light grid: none built (`Grid.valid` empty), or
-  its light row changed since the build (`Grid.valid` 0). Every point then takes the whole table
-  (`make_cell`)."""
+  """Whether world `worldid` shades without the light grid: none built (`Grid.valid` empty), its
+  light row changed since the build (`Grid.valid` 0), or baked far-field members changed power
+  after being dropped from per-cell lists. Every point then takes the whole table (`make_cell`)."""
   rows = lit.grid_valid.shape[0] // 2
   if rows == 0:
     return True
-  return lit.grid_valid[worldid % rows] == 0
+  row = worldid % rows
+  if lit.grid_valid[row] == 0:
+    return True
+  return lit.grid_far.shape[0] > 0 and lit.grid_valid[rows + row] == 0
 
 
 # The factories below are cached: a megakernel builds its camera rays' and its reflection hits'
@@ -897,7 +900,9 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
       #    Ancestors of `seed_leaf` never collapse (preventing double-counting); `seed_leaf` itself
       #    is skipped when encountered. Every light is partitioned exactly once.
       back_ok = (lit.bits & wp.static(toggles.CLASS_LAYERS | toggles.CLASS_GLASS)) != 0
-      can_cluster = extras.bvh_rgb_exact != 0 and not profiled
+      # IES lights are quarantined into `nrange[1] < 0` subtrees in `LightBVH`, so non-IES subtrees
+      # can still cluster cleanly even when `profiled` is True on the scene.
+      can_cluster = extras.bvh_rgb_exact != 0
       inv_theta2 = float(3.61)  # dist > 1.9 * radius -> < 3% cluster error
       leaf_budget = wp.where(k_eff <= 2, 16, wp.where(k_eff <= 4, 32, 48))
       n_leaf_evals = int(0)

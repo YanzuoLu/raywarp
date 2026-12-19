@@ -33,7 +33,9 @@ type LightVisibility[V] = Callable[[GeometryFields, int, Light, wp.vec3, wp.vec3
 type LightVisibilityAt = Callable[[GeometryFields, Lights, int, Light, int, wp.vec3, wp.vec3, wp.vec3,
   int, int], Visibility]
 type ShadowPass = Callable[[GeometryFields, int, wp.vec3, wp.vec3, float], Visibility]
-type _AreaVisibility = Callable[[GeometryFields, int, area_lights.AreaLight, wp.vec3, int, int, int, int], Visibility]
+type _AreaVisibility = Callable[
+  [GeometryFields, int, area_lights.AreaLight, wp.vec3, wp.vec3, int, int, int, int], Visibility
+]
 # fmt: on
 
 
@@ -588,7 +590,15 @@ def make_area_evaluators(  # noqa: C901  # compile-time branches for LTC, IES, t
     megakernel's rays)."""
     if not is_area(lit, light):
       return punctual_visibility(geo, lit, worldid, light, li, point, normal, origin, seed, stream)
-    return area_visibility(geo, worldid, area_lights.area_of(light), origin, seed, stream, lit.nlight, li)
+    al = area_lights.area_of(light)
+    shadow_origin = origin
+    shadow_normal = normal
+    if wp.dot(normal, al.center - point) < 0.0 and not area_lights.above_horizon(al, point, normal):
+      shadow_origin = 2.0 * point - origin
+      shadow_normal = -normal
+    return area_visibility(geo, worldid, al, shadow_origin, shadow_normal, seed, stream, lit.nlight, li)
+
+  punctual_prepared = punctual.prepared
 
   if split:
     unshadowed_split = _make_area_unshadowed_split(
@@ -600,9 +610,36 @@ def make_area_evaluators(  # noqa: C901  # compile-time branches for LTC, IES, t
       textured_lights=textured_lights,
       light_linking=light_linking,
     )
-    return Evaluators(frame_of, cast("Callable", unshadowed_split), visibility, ltc.Frame)
+    if punctual_prepared is not None:
+      punctual_split_term = cast("Callable", punctual_prepared.term)
 
-  punctual_prepared = punctual.prepared
+      @wp.func(inline=True)
+      def area_term_split(
+        # Model:
+        lit: Lights,
+        # In:
+        light: Light,
+        lobes: Lobes,
+        fr: ltc.Frame,
+        point: wp.vec3,
+        normal: wp.vec3,
+        view: wp.vec3,
+        nov: float,
+      ) -> tuple[wp.vec3, wp.vec3, bool, wp.vec3, float]:
+        """`(diffuse, specular, casts_shadows, l_dir, dist)` reusing punctual `(l_dir, dist)`."""
+        if not is_area(lit, light):
+          return punctual_split_term(lit, light, lobes, 0, point, normal, view, nov)
+        cd, cs, caster = unshadowed_split(lit, light, lobes, fr, point, normal, view, nov)
+        return cd, cs, caster, wp.vec3(0.0), 0.0
+
+      return Evaluators(
+        frame_of,
+        cast("Callable", unshadowed_split),
+        visibility,
+        ltc.Frame,
+        Prepared(cast("Callable", area_term_split), punctual_prepared.visibility),
+      )
+    return Evaluators(frame_of, cast("Callable", unshadowed_split), visibility, ltc.Frame)
 
   @wp.func
   def unshadowed(
@@ -720,6 +757,7 @@ def _make_area_visibility(shadow_pass: ShadowPass, *, shadow_samples: int, tinte
     worldid: int,
     light: area_lights.AreaLight,
     origin: wp.vec3,
+    normal: wp.vec3,
     seed: int,
     stream: int,
     nlight: int,
@@ -744,11 +782,15 @@ def _make_area_visibility(shadow_pass: ShadowPass, *, shadow_samples: int, tinte
     for k in range(count):
       if wp.static(shadow_samples == 1):
         to_target = light.center - origin
+        d = wp.length(to_target)
+        if d > 0.0 and wp.dot(to_target, normal) <= 0.0:
+          to_target = area_lights.horizon_fallback_point(light, normal) - origin
+          d = wp.length(to_target)
       else:
         to_target = sample(light, is_rect, rect, origin, area_lights.pattern_point(pattern, k)) - origin
-      d = wp.length(to_target)
+        d = wp.length(to_target)
       # A target at the shading point is reached (no room for an occluder).
-      if d <= 0.0:
+      if d <= 0.0 or (wp.static(shadow_samples == 1) and wp.dot(to_target, normal) <= 0.0):
         visible += vis_of(1.0)  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
       else:
         visible += shadow_pass(geo, worldid, origin, to_target / d, d * wp.static(area_lights.SHADOW_END))  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
@@ -776,6 +818,7 @@ def _make_switched_area_visibility(
     worldid: int,
     light: area_lights.AreaLight,
     origin: wp.vec3,
+    normal: wp.vec3,
     seed: int,
     stream: int,
     nlight: int,
@@ -783,8 +826,8 @@ def _make_switched_area_visibility(
   ) -> Visibility:
     """Visible fraction / RGB transmittance of area light `li` (switched sampling)."""
     if setting(geo.rt.flags, geo.bits2, wp.static(toggles.SOFT_SHADOWS)):
-      return runtime(geo, worldid, light, origin, seed, stream, nlight, li)
-    return compiled(geo, worldid, light, origin, seed, stream, nlight, li)
+      return runtime(geo, worldid, light, origin, normal, seed, stream, nlight, li)
+    return compiled(geo, worldid, light, origin, normal, seed, stream, nlight, li)
 
   return area_visibility
 
@@ -805,6 +848,7 @@ def _make_runtime_area_visibility(shadow_pass: ShadowPass, *, tinted: bool):
     worldid: int,
     light: area_lights.AreaLight,
     origin: wp.vec3,
+    normal: wp.vec3,
     seed: int,
     stream: int,
     nlight: int,
@@ -830,7 +874,10 @@ def _make_runtime_area_visibility(shadow_pass: ShadowPass, *, tinted: bool):
         else:
           to_target = area_lights.sample_curved(light, origin, u) - origin
       d = wp.length(to_target)
-      if d <= 0.0:
+      if centre and d > 0.0 and wp.dot(to_target, normal) <= 0.0:
+        to_target = area_lights.horizon_fallback_point(light, normal) - origin
+        d = wp.length(to_target)
+      if d <= 0.0 or (centre and wp.dot(to_target, normal) <= 0.0):
         visible += vis_of(1.0)  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
       else:
         visible += shadow_pass(geo, worldid, origin, to_target / d, d * wp.static(area_lights.SHADOW_END))  # pyrefly: ignore[unsupported-operation]  # both use `tinted`

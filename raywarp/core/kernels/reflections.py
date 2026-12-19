@@ -56,6 +56,7 @@ from raywarp.core.kernels.abi.rays import GeometryFields
 from raywarp.core.kernels.abi.structs import Params
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.post.grading import color
+from raywarp.core.shade.lights import area as area_lights
 from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials import brdf, material
@@ -365,7 +366,10 @@ def _make_panel_emissive(f: Features):
             li = mats.instance_emitter_light[instance_id]
             if li >= 0:
               panel = punctual.fetch(lit, worldid, li)
-              if panel.active and wp.dot(origin - panel.pos, panel.dir) > 0.0:
+              planar = panel.shape == wp.static(area_lights.SHAPE_RECT) or panel.shape == wp.static(
+                area_lights.SHAPE_DISK
+              )
+              if panel.active and ((not planar) or wp.dot(origin - panel.pos, panel.dir) > 0.0):
                 if exact_light(geo, lit, worldid, li, origin, normal):
                   return wp.vec3(0.0)
     return emissive
