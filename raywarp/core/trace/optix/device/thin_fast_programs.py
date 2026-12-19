@@ -506,9 +506,11 @@ def fast_bound_entries(params: FastLaunchParams) -> tuple[tuple[int, str], ...]:
   return tuple((off, raw[off : off + sz].hex()) for off, sz in _fast_bound_layout())
 
 
-def fast_max_registers(*, coated: bool) -> int:
-  """Register cap for the bound core 1-SPP inline fast-path OptiX module: 80 uncoated, 96 coated."""
-  return 96 if coated else 80
+def fast_max_registers(*, coated: bool, arch: int = 0) -> int:
+  """Architecture-tuned register cap for the bound core 1-SPP inline fast-path OptiX module."""
+  from raywarp.core.pipeline.platform.device import optix_fast_max_registers  # noqa: PLC0415
+
+  return optix_fast_max_registers(arch, coated=coated)
 
 
 def fast_module_record(

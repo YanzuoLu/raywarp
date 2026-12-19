@@ -692,33 +692,21 @@ def rich_max_registers(
   reflections: bool,
   area_lights: bool = False,
   light_grid: bool = False,
+  arch: int = 0,
+  textured: bool = False,
 ) -> int:
-  """Register cap for the bound lazy rich OptiX module (80/96/128/255).
+  """Architecture-tuned register cap for the bound lazy rich OptiX module (80/96/128/255)."""
+  from raywarp.core.pipeline.platform.device import optix_rich_max_registers  # noqa: PLC0415
 
-  - `__raygen__fast_refl`: Pass 1 primary/direct-lights only (reflection tracing stripped out into
-    compacted Pass 2 `__raygen__fast_refl_bounce`), so 96 regs suffice for reflections/LTC/grid
-    and 80 regs for uncoated punctual scenes (higher SM occupancy across matte & glossy pixels).
-  - `__raygen__fast_refl_bounce`: Pass 2 compacted bounce shader (96 regs; 80 uncoated punctual).
-  - `__raygen__fast_glass`: 255 (multi-layer transmission + reflection + direct shading exceeds
-    128 live regs; 255 avoids catastrophic local-memory spill thrashing: 4.7x faster on sm_120).
-  - `__raygen__fast_glass_bounce`: 128 regs.
-  - `__raygen__fast_spp` (thread-per-sample, 0 loop): 80 uncoated / 96 coated (128 if reflections,
-    LTC area lights, or light grid are active).
-  """
-  if program == RICH_GLASS:
-    return 255
-  if program == RICH_SPP:
-    if reflections or area_lights or light_grid:
-      return 128
-    return 96 if coated else 80
-  if program in (RICH_BOUNCE, RICH_GLASS_BOUNCE):
-    return 128 if (area_lights or light_grid or coated or program == RICH_GLASS_BOUNCE) else 96
-  # RICH_REFL (Pass 1 without inline reflection tracing): 128 when LTC area lights or light grid
-  # are active (prevents OptiX PTXAS register spills), else 96 coated / 80 uncoated even when
-  # reflections are ON (since Pass 1 only enqueues rays and never compiles bounce shading!).
-  if area_lights or light_grid:
-    return 128
-  return 96 if coated else 80
+  return optix_rich_max_registers(
+    arch,
+    program=program,
+    coated=coated,
+    reflections=reflections,
+    area_lights=area_lights,
+    light_grid=light_grid,
+    textured=textured,
+  )
 
 
 def rich_module_record(
