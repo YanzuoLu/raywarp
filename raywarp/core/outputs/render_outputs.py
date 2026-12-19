@@ -131,7 +131,7 @@ class RenderOutputs[NWorld: IntVar, NCam: IntVar, H: IntVar, W: IntVar]:
   indirect: Image3[NWorld, NCam, H, W] | None = None
   shadow: Image1[NWorld, NCam, H, W] | None = None
   luminance: Images[wp.uint8, NWorld, NCam, H, W] | Images[wp.float16, NWorld, NCam, H, W] | None = None
-  motion: Images[wp.vec2, NWorld, NCam, H, W] | None = None
+  motion: Images[wp.vec2, NWorld, NCam, H, W] | Images[wp.vec2h, NWorld, NCam, H, W] | None = None
   flow_status: Images[wp.uint8, NWorld, NCam, H, W] | None = None
   cameras: tuple[RenderOutputs[NWorld, int, int, int], ...] = ()
   _torch: dict[str, Tensor] = dataclasses.field(default_factory=dict, repr=False, compare=False)
@@ -375,7 +375,10 @@ class Buffers[NWorld: IntVar]:
     self._bindable = self.bindable(outputs)
     self._own: dict[str, AnyDeviceArray] = {}
     self._struct: tuple[tuple[object, ...], kernel_structs.OutputArrays] | None = None
-    self.motion: Flat[wp.vec2, NWorld] | None = None
+    self._has_motion = outputs.motion is not None
+    self._motion_half = bool(outputs.motion is not None and outputs.motion.half)
+    self._motion_dtype: type = wp.vec2h if self._motion_half else wp.vec2
+    self.motion: Flat[wp.vec2, NWorld] | Flat[wp.vec2h, NWorld] | None = None
     seg = outputs.seg is not None or outputs.semantic is not None
     wants = (kernel_structs.WANT_RGB if outputs.shaded else 0) | (kernel_structs.WANT_DEPTH if outputs.depth is not None else 0)
     self.wants = wants | (kernel_structs.WANT_SEG if seg else 0)
@@ -389,7 +392,7 @@ class Buffers[NWorld: IntVar]:
     """The names `bind` accepts for `outputs`: every requested output's ("rgb": the color in its
     layout, "motion": image motion)."""
     names = {b.view for b in buffer_specs(outputs) if b.on and b.view is not None}
-    if outputs.motion is not None:
+    if outputs.motion is not None and not outputs.motion.half:
       names.add("motion")
     return frozenset(names)
 
@@ -445,21 +448,21 @@ class Buffers[NWorld: IntVar]:
       if array is not None:
         _check_alias(array, dtype=spec.dtype, shape=(self._flat[0], self._flat[1] * spec.channels), device=self.device)
     if "motion" in arrays:
-      _check_alias(arrays["motion"], dtype=wp.vec2, shape=(self._flat[0], self._flat[1]), device=self.device)
+      _check_alias(arrays["motion"], dtype=self._motion_dtype, shape=(self._flat[0], self._flat[1]), device=self.device)
 
   def _assign(self, arrays: Mapping[str, AnyDeviceArray]) -> None:
     """Points every buffer at its array in `arrays` (a view) or an own allocation, then rebuilds
     the output views."""
     self.flat: dict[BufferKind, AnyDeviceArray] = {name: self._buffer(spec, arrays) for name, spec in self._specs.items()}
-    if "motion" in self._bindable:
+    if self._has_motion:
       motion_arr = arrays.get("motion")
       if motion_arr is not None:
         self._own.pop("motion", None)
-        self.motion = _alias(motion_arr, wp.vec2, (self._flat[0], int(self._flat[1])), self.device)
+        self.motion = _alias(motion_arr, self._motion_dtype, (self._flat[0], int(self._flat[1])), self.device)
       else:
         own_m = self._own.get("motion")
-        if own_m is None:
-          own_m = self._own["motion"] = wp.zeros(self._flat, dtype=wp.vec2, device=self.device)
+        if own_m is None or not wp.types.types_equal(own_m.dtype, self._motion_dtype):
+          own_m = self._own["motion"] = wp.zeros(self._flat, dtype=self._motion_dtype, device=self.device)
         self.motion = own_m
     self.bound = dict(arrays)
     self.outputs = self._views()

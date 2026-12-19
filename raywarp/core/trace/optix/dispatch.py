@@ -141,7 +141,10 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
     return "none"
   if s.aa.spp < 1 or (s.aa.spp > 1 and s.aa.fxaa_enabled()):
     return "none"
-  if s.post.sss_strength > 0.0 or s.svgf_enabled() or s.rtao_enabled():
+  if s.post.sss_strength > 0.0 or s.rtao_enabled():
+    return "none"
+  has_svgf = s.svgf_enabled()
+  if has_svgf and (has_dof_ray or not has_motion):
     return "none"
   if has_motion and s.aa.spp > 1:
     return "none"

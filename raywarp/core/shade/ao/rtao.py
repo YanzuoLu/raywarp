@@ -43,7 +43,7 @@ from raywarp.core.kernels.abi.structs import (
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.display import store_hdr
 from raywarp.core.post.display.helpers import unit_world as _unit_world
-from raywarp.core.post.temporal.state import Temporal
+from raywarp.core.post.temporal.state import Temporal, read_motion
 from raywarp.core.shade.materials import brdf, octahedral
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "fast_math": True})
@@ -236,7 +236,7 @@ def _rtao_reproject(  # noqa: PLR0915 (batched multi-cam RTAO temporal reproject
   acc_len = float(0.0)
   w_sum = float(0.0)
   if valid:
-    mv = tmp.motion[w, adr]
+    mv = read_motion(tmp, w, adr)
     p_prev = wp.vec2(float(x) + 0.5, float(y) + 0.5) + mv
     if p_prev[0] >= 0.0 and p_prev[1] >= 0.0 and p_prev[0] < float(width) and p_prev[1] < float(height):
       q = p_prev - wp.vec2(0.5, 0.5)

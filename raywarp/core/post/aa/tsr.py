@@ -61,7 +61,7 @@ from raywarp.core.post.aa.tsr_weights import load_v2_half_lr_weights
 from raywarp.core.post.display.helpers import read_hdr as _read_hdr
 from raywarp.core.post.display.helpers import unit_world as _unit_world
 from raywarp.core.post.grading import color
-from raywarp.core.post.temporal.state import HALF_MAX, Temporal
+from raywarp.core.post.temporal.state import HALF_MAX, TEMPORAL_MOTION16, Temporal, read_motion
 from raywarp.core.trace.rays import camera
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "fast_math": True})
@@ -468,16 +468,16 @@ def tsr_analysis_lr(  # noqa: PLR0915
         best_z = nz
         best_adr = nadr
 
-  mv_dil = tmp.motion[w, best_adr]
+  mv_dil = read_motion(tmp, w, best_adr)
   status_dil = int(u8s(lr_out, lr_out.table.flow_status, 1)[w, best_adr])
   dyn_dil = float(0.0)
   if tmp.dynamic_mask.shape[1] > best_adr and int(tmp.dynamic_mask[w, best_adr]) > 0:
     dyn_dil = 1.0
 
-  dv0 = wp.length(tmp.motion[w, a01] - mv_dil)
-  dv1 = wp.length(tmp.motion[w, a21] - mv_dil)
-  dv2 = wp.length(tmp.motion[w, a10] - mv_dil)
-  dv3 = wp.length(tmp.motion[w, a12] - mv_dil)
+  dv0 = wp.length(read_motion(tmp, w, a01) - mv_dil)
+  dv1 = wp.length(read_motion(tmp, w, a21) - mv_dil)
+  dv2 = wp.length(read_motion(tmp, w, a10) - mv_dil)
+  dv3 = wp.length(read_motion(tmp, w, a12) - mv_dil)
   mv_div = wp.clamp(wp.max(wp.max(dv0, dv1), wp.max(dv2, dv3)) / (wp.length(mv_dil) + 1.0), 0.0, 1.0)
 
   st = _structure_tensor_2x2(c00[0], c01[0], c02[0], c10[0], c11[0], c12[0], c20[0], c21[0], c22[0])
@@ -1129,6 +1129,8 @@ class Tsr[NWorld: IntVar]:
       hr_lenses.append(hl)
     self._step_lr_lens: wp.array[Lens, [int]] = wp.array(lr_lenses, dtype=Lens, device=device)
     self._step_hr_lens: wp.array[Lens, [int]] = wp.array(hr_lenses, dtype=Lens, device=device)
+    self._dummy_motion16: wp.array[wp.vec2h, [int, int]] = wp.zeros((1, 1), dtype=wp.vec2h, device=device)
+    self._dummy_motion32: wp.array[wp.vec2, [int, int]] = wp.zeros((1, 1), dtype=wp.vec2, device=device)
 
     self.weights: TsrPackedWeights | None = (
       (weights if weights is not None else default_tsr_weights(device=device)) if self.neural else None
@@ -1377,7 +1379,7 @@ class Tsr[NWorld: IntVar]:
     *,
     lr_hdr: wp.array[wp.vec3, [int, int]],
     lr_depth: wp.array[float, [int, int]],
-    lr_motion: wp.array[wp.vec2, [int, int]],
+    lr_motion: wp.array[wp.vec2, [int, int]] | wp.array[wp.vec2h, [int, int]],
     lr_flow_status: wp.array[wp.uint8, [int, int]],
     lr_prev_gz: wp.array[wp.float16, [int, int, int]],
     lr_dynamic: wp.array[wp.uint8, [int, int]],
@@ -1413,11 +1415,13 @@ class Tsr[NWorld: IntVar]:
     tmp.frame = frame_idx
     tmp.count = self._step_count
     tmp.gz = lr_prev_gz
-    tmp.motion = lr_motion
+    is_m16 = wp.types.types_equal(lr_motion.dtype, wp.vec2h)
+    tmp.motion = self._dummy_motion32 if is_m16 else lr_motion
+    tmp.motion16 = lr_motion if is_m16 else self._dummy_motion16
     tmp.reset_history = reset_flag
     tmp.jitter = jitter
     tmp.dynamic_mask = lr_dynamic
-    tmp.flags = 0
+    tmp.flags = TEMPORAL_MOTION16 if is_m16 else 0
 
     self.run(
       lr_arr,

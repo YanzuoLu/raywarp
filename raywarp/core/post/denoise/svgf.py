@@ -52,7 +52,7 @@ from raywarp.core.post.display.helpers import read_hdr as _read_hdr
 from raywarp.core.post.display.helpers import read_scalar as _read_scalar
 from raywarp.core.post.display.helpers import read_vec3 as _read_vec3
 from raywarp.core.post.grading import color, transform
-from raywarp.core.post.temporal.state import Temporal, previous_pixel
+from raywarp.core.post.temporal.state import Temporal, previous_pixel, read_motion
 from raywarp.core.shade.materials import brdf, octahedral
 from raywarp.core.trace.rays import camera
 
@@ -621,7 +621,7 @@ def svgf_reproject(  # noqa: PLR0915 (batched temporal reprojection kernel)
   x = i - y * width
   surf = _ReprojSample()
   if not is_reset and status == wp.static(int(FlowStatus.VALID)):
-    p_prev = wp.vec2(float(x) + 0.5, float(y) + 0.5) + tmp.motion[w, adr]
+    p_prev = wp.vec2(float(x) + 0.5, float(y) + 0.5) + read_motion(tmp, w, adr)
     surf = _sample_surface_history(
       w,
       c_adr,

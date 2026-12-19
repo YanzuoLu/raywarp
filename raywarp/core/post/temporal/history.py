@@ -20,6 +20,7 @@ from raywarp.core.kernels.abi.structs import lens_coefficients
 from raywarp.core.kernels.generic import device_generic
 from raywarp.core.pipeline.frame import Frame
 from raywarp.core.post.temporal.state import (
+  TEMPORAL_MOTION16,
   TEMPORAL_RTAO,
   TEMPORAL_SVGF,
   TEMPORAL_TAA,
@@ -245,7 +246,7 @@ def _dummy(dtype: type, ndim: int, device: wp.Device) -> AnyDeviceArray:
 
 
 def _temporal[NWorld: IntVar, NPixel: IntVar](
-  motion: wp.array[wp.vec2, [NWorld, NPixel]] | None,
+  motion: wp.array[wp.vec2, [NWorld, NPixel]] | wp.array[wp.vec2h, [NWorld, NPixel]] | None,
   *,
   status: bool,
   svgf: bool = False,
@@ -270,7 +271,9 @@ def _temporal[NWorld: IntVar, NPixel: IntVar](
   # The two previous-depth slots of the motion status's occlusion test (4 B per pixel, only with
   # `MotionOutput(status=True)`).
   t.gz = buffer((nworld, 2, total), wp.float16, on=status)
-  t.motion = motion if motion is not None else _dummy(wp.vec2, 2, device)
+  is_half = motion is not None and wp.types.types_equal(motion.dtype, wp.vec2h)
+  t.motion = motion if (motion is not None and not is_half) else _dummy(wp.vec2, 2, device)
+  t.motion16 = motion if (motion is not None and is_half) else _dummy(wp.vec2h, 2, device)
   t.prev_camera = wp.zeros((nworld, ncam), dtype=PrevCamera, device=device)
   t.prev_instance_pos = _dummy(wp.vec3, 2, device)
   t.prev_instance_rot = _dummy(wp.mat33, 2, device)
@@ -298,7 +301,7 @@ class History[NWorld: IntVar]:
     nworld: Int[NWorld],
     ncam: int,
     resolution: tuple[int, int],
-    motion: wp.array[wp.vec2, [NWorld, NPixel]] | None,
+    motion: wp.array[wp.vec2, [NWorld, NPixel]] | wp.array[wp.vec2h, [NWorld, NPixel]] | None,
     status: bool,
     device: wp.Device,
     svgf: bool = False,
@@ -311,7 +314,8 @@ class History[NWorld: IntVar]:
     buffers; `rtao`: allocate packed geometric normals for RTAO; `tsr`: allocate dynamic-instance
     mask for TSR)."""
     self.features = f
-    self.motion: wp.array[wp.vec2, [int, int]] | None = motion
+    self.motion: wp.array[wp.vec2, [int, int]] | wp.array[wp.vec2h, [int, int]] | None = motion
+    self.motion_half = bool(motion is not None and wp.types.types_equal(motion.dtype, wp.vec2h))
     self.status = status
     self.svgf = svgf
     self.rtao = rtao
@@ -335,7 +339,7 @@ class History[NWorld: IntVar]:
   def adopt[NPixel: IntVar](
     self,
     f: Features,
-    motion: wp.array[wp.vec2, [NWorld, NPixel]] | None,
+    motion: wp.array[wp.vec2, [NWorld, NPixel]] | wp.array[wp.vec2h, [NWorld, NPixel]] | None,
     *,
     status: bool,
     resolution: tuple[int, int],
@@ -421,6 +425,7 @@ class History[NWorld: IntVar]:
       | (TEMPORAL_TAA if taa else 0)
       | (TEMPORAL_RTAO if rtao else 0)
       | (TEMPORAL_TSR if tsr else 0)
+      | (TEMPORAL_MOTION16 if self.motion_half else 0)
     )
     if taa:
       wp.launch(

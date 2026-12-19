@@ -295,7 +295,11 @@ AUX_SHARED_CURVE_LEN: Final = 22
 AUX_SHARED_PRIM_PTR: Final = 23
 AUX_SHARED_PRIM_COLS: Final = 24
 AUX_GLASS_QUEUE_PTR: Final = 25
-AUX_PTRS_LEN: Final = 26
+AUX_SVGF_DIFF_IRRAD_PTR: Final = 26
+AUX_SVGF_SPEC_RAD_PTR: Final = 27
+AUX_SVGF_DIFF_ALBEDO_PTR: Final = 28
+AUX_SVGF_REFL_DIST_PTR: Final = 29
+AUX_PTRS_LEN: Final = 30
 
 # Cosine threshold for Base + Clearcoat Single-Ray Merge (`dot(base_dir, coat_dir) > 0.999`,
 # < 2.56 deg; exact sky-miss radiance preserved, < 0.002 sRGB parity on coated hits).
@@ -309,8 +313,10 @@ RICH_CAM_FTHETA: Final = 4
 RICH_CAM_DOUBLE_SPHERE: Final = 5
 
 # Rich-only bound trace flags (disjoint from `wf_common.THIN_*` and `FAST_*`; `RICH_CENTRED_FIRST`
-# aliases `THIN_CENTRED_FIRST` = bit 11, `RICH_VISIBLE_LIGHTS` reuses unused bit 16).
+# aliases `THIN_CENTRED_FIRST` = bit 11, `RICH_VISIBLE_LIGHTS` reuses unused bit 16, and
+# `RICH_SVGF` reuses unused `THIN_MULTI_SPP` = bit 18).
 RICH_VISIBLE_LIGHTS: Final = 1 << 16
+RICH_SVGF: Final = 1 << 18
 RICH_TEXTURED: Final = 1 << 20
 RICH_COATED: Final = 1 << 21
 RICH_TAA_MOTION: Final = 1 << 22
@@ -642,7 +648,7 @@ class RichLaunchParams:
 
 @wp.func(inline=True)
 def _rich_aux(p: RichLaunchParams, slot: int) -> wp.uint64:
-  """Reads entry `slot` from the 26-entry device aux table (`0` if unbound)."""
+  """Reads entry `slot` from the 30-entry device aux table (`0` if unbound)."""
   if p.aux_ptrs == wp.uint64(0):
     return wp.uint64(0)
   return wp.array(ptr=p.aux_ptrs, dtype=wp.uint64, shape=(wp.static(AUX_PTRS_LEN),))[slot]
@@ -2403,6 +2409,89 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
         wp.array(ptr=soft_meta_ptr, dtype=wp.uint32, shape=(n_slots,))[worldid * p.nray + adr] = wp.uint32(0)
 
     @wp.func(inline=True)
+    def _rich_clear_svgf(p: RichLaunchParams, worldid: int, adr: int):
+      """Zeroes SVGF demodulation buffers on sky misses / visible-light hits (bound-folded off)."""
+      if (p.trace_flags & wp.static(RICH_SVGF)) == 0:
+        return
+      n_slots = p.out.rows * p.out.row
+      slot = worldid * p.out.row + adr
+      wp.array(ptr=_rich_aux(p, wp.static(AUX_SVGF_DIFF_IRRAD_PTR)), dtype=wp.vec3, shape=(n_slots,))[slot] = wp.vec3(
+        0.0
+      )
+      wp.array(ptr=_rich_aux(p, wp.static(AUX_SVGF_SPEC_RAD_PTR)), dtype=wp.vec3, shape=(n_slots,))[slot] = wp.vec3(0.0)
+      wp.array(ptr=_rich_aux(p, wp.static(AUX_SVGF_DIFF_ALBEDO_PTR)), dtype=wp.vec3h, shape=(n_slots,))[slot] = (
+        wp.vec3h(0.0)
+      )
+      wp.array(ptr=_rich_aux(p, wp.static(AUX_SVGF_REFL_DIST_PTR)), dtype=wp.float16, shape=(n_slots,))[slot] = (
+        wp.float16(0.0)
+      )
+
+    @wp.func(inline=True)
+    def _rich_store_svgf_primary(
+      p: RichLaunchParams,
+      worldid: int,
+      adr: int,
+      diff_irrad: wp.vec3,
+      albedo_d: wp.vec3,
+      spec_init: wp.vec3,
+    ):
+      """Writes primary-hit SVGF demodulation guides (bound-folded away when `RICH_SVGF == 0`)."""
+      if (p.trace_flags & wp.static(RICH_SVGF)) == 0:
+        return
+      n_slots = p.out.rows * p.out.row
+      slot = worldid * p.out.row + adr
+      wp.array(ptr=_rich_aux(p, wp.static(AUX_SVGF_DIFF_IRRAD_PTR)), dtype=wp.vec3, shape=(n_slots,))[slot] = diff_irrad
+      wp.array(ptr=_rich_aux(p, wp.static(AUX_SVGF_SPEC_RAD_PTR)), dtype=wp.vec3, shape=(n_slots,))[slot] = spec_init
+      wp.array(ptr=_rich_aux(p, wp.static(AUX_SVGF_DIFF_ALBEDO_PTR)), dtype=wp.vec3h, shape=(n_slots,))[slot] = (
+        wp.vec3h(albedo_d)
+      )
+      wp.array(ptr=_rich_aux(p, wp.static(AUX_SVGF_REFL_DIST_PTR)), dtype=wp.float16, shape=(n_slots,))[slot] = (
+        wp.float16(0.0)
+      )
+
+    @wp.func(inline=True)
+    def _rich_add_svgf_bounce(
+      p: RichLaunchParams,
+      worldid: int,
+      adr: int,
+      refl_rad: wp.vec3,
+      base_hit_dist: float,
+    ):
+      """Adds 1-bounce reflection radiance & virtual hit distance to SVGF guides (bound-folded)."""
+      if (p.trace_flags & wp.static(RICH_SVGF)) == 0:
+        return
+      n_slots = p.out.rows * p.out.row
+      slot = worldid * p.out.row + adr
+      spec_buf = wp.array(ptr=_rich_aux(p, wp.static(AUX_SVGF_SPEC_RAD_PTR)), dtype=wp.vec3, shape=(n_slots,))
+      spec_buf[slot] = spec_buf[slot] + refl_rad
+      wp.array(ptr=_rich_aux(p, wp.static(AUX_SVGF_REFL_DIST_PTR)), dtype=wp.float16, shape=(n_slots,))[slot] = (
+        wp.float16(wp.min(base_hit_dist, wp.static(temporal_state.HALF_MAX)))
+      )
+
+    @wp.func(inline=True)
+    def _rich_add_svgf_bounce_atomic(
+      p: RichLaunchParams,
+      worldid: int,
+      adr: int,
+      refl_rad: wp.vec3,
+      base_hit_dist: float,
+    ):
+      """Race-free atomic SVGF bounce accumulation for multi-layer glass scenes (bound-folded)."""
+      if (p.trace_flags & wp.static(RICH_SVGF)) == 0:
+        return
+      n_slots = p.out.rows * p.out.row
+      slot = worldid * p.out.row + adr
+      spec_f = wp.array(ptr=_rich_aux(p, wp.static(AUX_SVGF_SPEC_RAD_PTR)), dtype=wp.float32, shape=(n_slots * 3,))
+      b3 = slot * 3
+      wp.atomic_add(spec_f, b3 + 0, refl_rad[0])
+      wp.atomic_add(spec_f, b3 + 1, refl_rad[1])
+      wp.atomic_add(spec_f, b3 + 2, refl_rad[2])
+      if base_hit_dist > 0.0:
+        wp.array(ptr=_rich_aux(p, wp.static(AUX_SVGF_REFL_DIST_PTR)), dtype=wp.float16, shape=(n_slots,))[slot] = (
+          wp.float16(wp.min(base_hit_dist, wp.static(temporal_state.HALF_MAX)))
+        )
+
+    @wp.func(inline=True)
     def _rich_clear_compact(p: RichLaunchParams, worldid: int, adr: int):
       """Marks sky / visible-light pixel invalid for shadow-edge temporal compaction."""
       sh_compact_ptr = _rich_aux(p, wp.static(AUX_SH_COMPACT_PTR))
@@ -2979,6 +3068,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
     float,
     wp.vec3,
     wp.vec3,
+    wp.vec3,
   ]:
     """Primary/layer indirect lighting + optional dominant reflection setup (folded away when
     `THIN_REFLECT == 0`; takes only 7 floats from `Surface` so `surf` dies before shadows)."""
@@ -3039,6 +3129,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
         0.0,
         wp.vec3(0.0),
         spread,
+        wp.vec3(0.0),
         wp.vec3(0.0),
         wp.vec3(0.0),
       )
@@ -3144,6 +3235,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
           coat_spread,
           coat_open,
           coat_weight,
+          irradiance,
         )
     return (
       base,
@@ -3157,6 +3249,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
       coat_spread,
       coat_open,
       coat_weight,
+      irradiance,
     )
 
   @wp.func(inline=True)
@@ -3885,12 +3978,13 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
       coat_open: wp.vec3,
       coat_weight: wp.vec3,
       use_translucent_shadow: bool,
-    ) -> wp.vec3:
+    ) -> tuple[wp.vec3, float]:
       """1-bounce dominant reflection pass (base + optional coat) with lazy compact LTC & sun
-      shadows."""
+      shadows. Returns `(reflection_radiance, base_hit_dist)`."""
       acc = wp.vec3(0.0)
+      base_hit_dist = float(0.0)
       if (p.trace_flags & wp.static(THIN_REFLECT)) == 0:
-        return acc
+        return acc, base_hit_dist
       coated = (p.trace_flags & wp.static(RICH_COATED)) != 0
       rt_flags = p.geo.rt.flags
       ep = p.env.params
@@ -3920,6 +4014,8 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
             if r_hit.instance_id == -1:
               acc = acc + wp.cw_mul(r_open, eff_weight)
             else:
+              if rpass == 0:
+                base_hit_dist = r_hit.dist
               r_pt = sh_origin + r_dir * r_hit.dist
               r_cone = cone + r_spread * r_hit.dist
               r_surf, r_normal = _rich_eval_surface_refl(  # pyrefly: ignore[not-callable]
@@ -4076,7 +4172,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
                     True,
                   )
               acc = acc + wp.cw_mul(r_rad, eff_weight)
-      return acc
+      return acc, base_hit_dist
 
   if is_refl or is_glass or is_glass_opaque:
 
@@ -4240,6 +4336,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
             )
           _rich_clear_soft_buf(p, worldid, adr)
           _rich_clear_compact(p, worldid, adr)
+          _rich_clear_svgf(p, worldid, adr)
           vl_rad = wp.vec3(s_res[0], s_res[1], s_res[2])
           if want_surf_aovs:
             _rich_write_surface_aovs(p.out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, vl_rad)
@@ -4251,6 +4348,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
           _rich_write_geometry(p, worldid, adr, want_depth, want_seg, near_d, zfar, depth_z, hit, origin, direction)
         _rich_clear_soft_buf(p, worldid, adr)
         _rich_clear_compact(p, worldid, adr)
+        _rich_clear_svgf(p, worldid, adr)
         if want_surf_aovs:
           _rich_write_surface_aovs(p.out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
         if want_rgb:
@@ -4333,7 +4431,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
       use_tsh = wp.static(is_glass_opaque) and (p.trace_flags & wp.static(THIN_TRANSLUCENT_SHADOWS)) != 0
       # Direct lighting runs BEFORE `_rich_indirect` so the 22 reflection registers (`base_*`,
       # `coat_*`) are not live across the LTC light loop and shadow `optixTrace` calls.
-      rad = emitted + _rich_direct_lights(
+      dir_rad = _rich_direct_lights(
         p,
         worldid,
         lobes,
@@ -4356,6 +4454,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
         True,
         settled_pk,
       )
+      rad = emitted + dir_rad
       (
         ind_rad,
         base_w,
@@ -4368,6 +4467,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
         coat_spread,
         coat_open,
         coat_weight,
+        diff_irrad,
       ) = _rich_indirect(
         p.env,
         p.trace_flags,
@@ -4383,6 +4483,10 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
         spread,
       )
       rad = rad + ind_rad
+      if (p.trace_flags & wp.static(RICH_SVGF)) != 0:
+        albedo_d = wp.max(lobes.diffuse_color, wp.vec3(0.0))
+        spec_init = wp.max(ind_rad - wp.cw_mul(diff_irrad, albedo_d), wp.vec3(0.0)) + dir_rad
+        _rich_store_svgf_primary(p, worldid, adr, diff_irrad, albedo_d, spec_init)
       if (p.trace_flags & wp.static(THIN_REFLECT)) != 0:
         queued, fb_rad = _rich_enqueue_refl(
           p,
@@ -4425,6 +4529,8 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
                 worldid, adr, camid
               )
           return
+        if (p.trace_flags & wp.static(RICH_SVGF)) != 0 and wp.length_sq(fb_rad) > 0.0:
+          _rich_add_svgf_bounce(p, worldid, adr, fb_rad, 0.0)
         rad = rad + fb_rad
       _rich_write_pixel(p, worldid, camid, adr, rad, 1.0)
 
@@ -4538,6 +4644,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
                 _rich_write_geometry(p, worldid, adr, want_depth, want_seg, near_d, zfar, depth_z, miss_h, cur_origin, cur_dir)
               if want_surf_aovs:
                 _rich_write_surface_aovs(p.out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, vl_rad)
+              _rich_clear_svgf(p, worldid, adr)
               aov_written = True
             covered = 1.0
             if not want_rgb:
@@ -4554,6 +4661,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
               _rich_write_geometry(p, worldid, adr, want_depth, want_seg, near_d, zfar, depth_z, hit, cur_origin, cur_dir)
             if want_surf_aovs:
               _rich_write_surface_aovs(p.out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
+            _rich_clear_svgf(p, worldid, adr)
             aov_written = True
           if not want_rgb:
             return
@@ -4583,6 +4691,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
         normal = wp.vec3(0.0)
         emitted = wp.vec3(0.0)
         cover = layer.Coverage()
+        obs_this_step = bool(False)
         if is_solid_exit:
           if not aov_written:
             if want_depth or want_seg or want_hit_aovs:
@@ -4591,6 +4700,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
               _rich_write_geometry(
                 p, worldid, adr, want_depth, want_seg, near_d, zfar, depth_z, obs_hit, cur_origin - cur_dir * travelled, cur_dir
               )
+            _rich_clear_svgf(p, worldid, adr)
             aov_written = True
             covered = 1.0
           if not want_rgb:
@@ -4641,6 +4751,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
                 p.out, worldid, adr, surf.base_color, normal, surf.perceptual_roughness, surf.metallic, emitted_aov
               )
             aov_written = True
+            obs_this_step = True
             covered = 1.0
             if not want_rgb:
               return
@@ -4694,7 +4805,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
           px_s = px_py & 0xFFFF
           py_s = px_py >> 16
           sh_seed, sh_stream = _rich_shadow_seed_stream(p, worldid, cam_adr_sh, px_s, py_s, cam_w_sh, 0)
-          l_rad = emitted + _rich_direct_lights(
+          l_dir = _rich_direct_lights(
             p,
             worldid,
             lobes,
@@ -4717,6 +4828,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
             False,
             wp.uint32(0),
           )
+          l_rad = emitted + l_dir
           (
             ind_rad,
             base_w,
@@ -4729,6 +4841,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
             coat_spread,
             coat_open,
             coat_weight,
+            diff_irrad_g,
           ) = _rich_indirect(
             p.env,
             p.trace_flags,
@@ -4743,6 +4856,10 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
             nov,
             sh_spread,
           )
+          if obs_this_step and (p.trace_flags & wp.static(RICH_SVGF)) != 0:
+            albedo_g = wp.max(lobes.diffuse_color, wp.vec3(0.0))
+            spec_g = wp.max(ind_rad - wp.cw_mul(diff_irrad_g, albedo_g), wp.vec3(0.0)) + l_dir
+            _rich_store_svgf_primary(p, worldid, adr, diff_irrad_g, albedo_g, spec_g)
           rad = rad + wp.cw_mul(l_rad + ind_rad, layer_scale)
           if (p.trace_flags & wp.static(THIN_REFLECT)) != 0:
             queued_l, fb_l = _rich_enqueue_refl(
@@ -4770,7 +4887,11 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
             if queued_l:
               pix_has_refl = True
             else:
+              if obs_this_step and (p.trace_flags & wp.static(RICH_SVGF)) != 0 and wp.length_sq(fb_l) > 0.0:
+                _rich_add_svgf_bounce_atomic(p, worldid, adr, fb_l, 0.0)
               rad = rad + fb_l
+        elif obs_this_step and not is_solid_exit:
+          _rich_clear_svgf(p, worldid, adr)
 
         if stop_after:
           break
@@ -4784,6 +4905,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
           _rich_write_geometry(p, worldid, adr, want_depth, want_seg, near_d, zfar, depth_z, miss_h, cur_origin, cur_dir)
         if want_surf_aovs:
           _rich_write_surface_aovs(p.out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
+        _rich_clear_svgf(p, worldid, adr)
         if not want_rgb:
           return
 
@@ -4865,7 +4987,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
           coat_dir = wp.array(ptr=ptrs[wp.static(RQ_COAT_DIR)], dtype=wp.vec3, shape=(cap,))[idx]
           coat_spread = wp.array(ptr=ptrs[wp.static(RQ_COAT_SPREAD)], dtype=float, shape=(cap,))[idx]
           coat_open = wp.array(ptr=ptrs[wp.static(RQ_COAT_OPEN)], dtype=wp.vec3, shape=(cap,))[idx]
-      refl_rad = _rich_trace_reflections(
+      refl_rad, base_hit_dist = _rich_trace_reflections(
         p,
         worldid,
         sh_origin,
@@ -4887,12 +5009,16 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
         use_translucent_sh,
       )
       if wp.static(is_glass_bounce):
+        if (p.trace_flags & wp.static(RICH_SVGF)) != 0:
+          _rich_add_svgf_bounce_atomic(p, worldid, adr, refl_rad, base_hit_dist)
         g_acc = wp.array(ptr=ptrs[wp.static(RQ_GLASS_ACCUM)], dtype=wp.float32, shape=(nworld_g * p.nray * 4,))
         g_base = (worldid * p.nray + adr) * 4
         wp.atomic_add(g_acc, g_base + 0, refl_rad[0])
         wp.atomic_add(g_acc, g_base + 1, refl_rad[1])
         wp.atomic_add(g_acc, g_base + 2, refl_rad[2])
       else:
+        if (p.trace_flags & wp.static(RICH_SVGF)) != 0:
+          _rich_add_svgf_bounce(p, worldid, adr, refl_rad, base_hit_dist)
         prim_rad = wp.array(ptr=ptrs[wp.static(RQ_PRIM_RAD)], dtype=wp.vec3, shape=(cap,))[idx]
         _rich_write_pixel(p, worldid, camid, adr, prim_rad + refl_rad, 1.0)
 
@@ -5057,6 +5183,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
         coat_spread,
         coat_open,
         coat_weight,
+        _diff_irrad_s,
       ) = _rich_indirect(
         p.env,
         p.trace_flags,
@@ -5071,7 +5198,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
         nov,
         spread,
       )
-      s_rad = s_rad + ind_rad + _rich_trace_reflections(
+      spp_refl_rad, _spp_rdist = _rich_trace_reflections(
         p,
         worldid,
         sh_origin,
@@ -5092,6 +5219,7 @@ def build_thin_fast_rich_kind(kind: RichKind) -> wp.Module:  # noqa: C901, PLR09
         coat_weight,
         False,
       )
+      s_rad = s_rad + ind_rad + spp_refl_rad
       scaled = s_rad * inv_spp2
       wp.atomic_add(spp_accum, base + 0, scaled[0])
       wp.atomic_add(spp_accum, base + 1, scaled[1])

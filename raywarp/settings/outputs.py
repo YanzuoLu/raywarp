@@ -209,10 +209,21 @@ class MotionOutput:
   """
 
   status: bool = False
+  # Internal-only flag set by `internal_half_motion()` for TAA/TSR/SVGF/RTAO/VNDF when user
+  # `outputs.motion` is not requested (`vec2h` 4 B/px vs `vec2` 8 B/px; never public).
+  half: bool = dataclasses.field(default_factory=lambda: False, init=False, repr=False)
 
   def __post_init__(self) -> None:
     """Validates the fields (ValueError)."""
     validate(self, "outputs.motion")
+
+
+def internal_half_motion(*, status: bool = True) -> MotionOutput:
+  """Internal FP16 motion spec (`vec2h`, 4 B/px vs 8 B/px) used by TAA/TSR/SVGF/RTAO/VNDF when
+  user `outputs.motion` is not requested."""
+  spec = MotionOutput(status=status)
+  object.__setattr__(spec, "half", True)
+  return spec
 
 
 type OutputSpec = (

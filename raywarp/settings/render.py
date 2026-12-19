@@ -51,6 +51,7 @@ from raywarp.settings.outputs import (
   MotionOutput,
   NormalOutput,
   Outputs,
+  internal_half_motion,
   internal_sqrt_hdr,
 )
 from raywarp.settings.performance import Performance
@@ -266,10 +267,12 @@ class RenderSettings:
     """Internal G-buffer and motion outputs required by SVGF, RTAO, TAA or VNDF."""
     added: dict[str, object] = {}
     if svgf or rtao or taa:
-      if self.outputs.motion is None or not self.outputs.motion.status:
+      if self.outputs.motion is None:
+        added["motion"] = internal_half_motion(status=True)
+      elif not self.outputs.motion.status:
         added["motion"] = MotionOutput(status=True)
     elif self._need_vndf_temporal() and self.outputs.motion is None:
-      added["motion"] = MotionOutput(status=False)
+      added["motion"] = internal_half_motion(status=False)
     if svgf or rtao:
       for name, spec in (
         ("position", FloatOutput()),

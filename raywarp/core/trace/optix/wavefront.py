@@ -1411,6 +1411,7 @@ class WavefrontRenderer:
           soft_filter=has_soft_filter,
           shadow_compact=has_shadow_compact,
           rolling_shutter=has_ray_rs,
+          svgf=eff.any_rgb and ctx.settings.svgf_enabled() and ctx.history is not None,
           frame=frame,
           seed=seed,
         )
