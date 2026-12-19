@@ -952,7 +952,7 @@ def test_sw_inline_fast_registered_in_kernel_code_and_active_kernels() -> None:
   `kernel_code.WARP_MODULES` and returned by `wavefront.active_kernels`."""
   from raywarp.core.trace.optix import thin_fast_software_rich as tfs_rich
 
-  assert "raywarp.core.trace.optix.thin_fast_software" in kernel_code.WARP_MODULES
+  assert "raywarp.core.trace.optix.thin_software" in kernel_code.WARP_MODULES
   assert "raywarp.core.trace.optix.thin_fast_software_rich" in kernel_code.WARP_MODULES
   k_prims = tfs.make_sw_fast_pbr(textures=False, has_meshes=False)
   k_prims_fast = tfs.make_sw_fast_pbr(textures=False, has_meshes=False, lean_shared=True)

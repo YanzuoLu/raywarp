@@ -16,13 +16,13 @@ strength of the deferred display), so randomising them never recompiles.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Final, final
+from typing import TYPE_CHECKING, Final, Literal, cast, final, overload
 
 import warp as wp
 
-from raywarp.core.kernels.abi.structs import EnvironmentArrays
+from raywarp.core.kernels.abi.structs import EnvFields, EnvironmentArrays
 from raywarp.core.kernels.abi.tables import batched1d
-from raywarp.core.kernels.generic import specialize
+from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.post.grading import color
 from raywarp.core.post.grading import colorimetry as gc
 from raywarp.core.post.grading.look import LOOK_FIELDS, Look
@@ -59,25 +59,46 @@ def grade(
   return wp.max(wp.vec3(y) + (c - wp.vec3(y)) * look.saturation, wp.vec3(0.0))
 
 
+@wp.func
+@device_generic
+def display_plain[E: EnvFields](
+  # Model:
+  env: E,
+  # In:
+  _worldid: int,
+  exposed: wp.vec3,
+) -> wp.vec3:
+  """Exposed scene-linear HDR -> display-linear [0, 1] without grading."""
+  return color.display_transform(exposed, env.params.tone_mapper)
+
+
+@wp.func
+def _display_graded(
+  # Model:
+  env: EnvironmentArrays,
+  # In:
+  worldid: int,
+  exposed: wp.vec3,
+) -> wp.vec3:
+  """Exposed scene-linear HDR -> display-linear [0, 1] with grading."""
+  c = grade(batched1d(env.look, worldid), color.sanitize_hdr(exposed))
+  return color.display_transform(c, env.params.tone_mapper)
+
+
+@overload
+def make_display(graded: Literal[False]) -> Callable[[EnvFields, int, wp.vec3], wp.vec3]: ...
+
+
+@overload
+def make_display(graded: bool) -> Display: ...
+
+
 @specialize
-def make_display(graded: bool):
+def make_display(graded: bool) -> Callable[[EnvFields, int, wp.vec3], wp.vec3] | Display:
   """display(env, worldid, exposed) -> display-linear color, with the grading (`graded`)."""
-
-  @wp.func
-  def display(
-    # Model:
-    env: EnvironmentArrays,
-    # In:
-    worldid: int,
-    exposed: wp.vec3,
-  ) -> wp.vec3:
-    """Exposed scene-linear HDR -> display-linear [0, 1] (see the module doc)."""
-    if wp.static(not graded):
-      return color.display_transform(exposed, env.params.tone_mapper)
-    c = grade(batched1d(env.look, worldid), color.sanitize_hdr(exposed))
-    return color.display_transform(c, env.params.tone_mapper)
-
-  return display
+  if not graded:
+    return cast("Callable[[EnvFields, int, wp.vec3], wp.vec3]", display_plain)
+  return cast("Display", _display_graded)
 
 
 @wp.kernel

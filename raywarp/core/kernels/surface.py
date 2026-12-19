@@ -20,7 +20,7 @@ from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.rays import GeometryFields
-from raywarp.core.kernels.abi.structs import EnvironmentArrays, Params
+from raywarp.core.kernels.abi.structs import EnvFields, EnvironmentArrays, Params, ParamsFields
 from raywarp.core.kernels.abi.tables import exposure_at
 from raywarp.core.kernels.ambient import horizon_fade
 from raywarp.core.kernels.generic import device_generic, specialize
@@ -49,10 +49,11 @@ def env_lod(
 
 
 @wp.func
-def env_radiance(
+@device_generic
+def env_radiance[E: EnvFields, P: ParamsFields](
   # Model:
-  env: EnvironmentArrays,
-  _p: Params,
+  env: E,
+  _p: P,
   # In:
   worldid: int,
   direction: wp.vec3,

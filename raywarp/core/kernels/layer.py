@@ -15,7 +15,7 @@ from raywarp._base.types import CLOSED_PANE, DEFAULT_MATERIAL_PARAMS, MEDIUM_IOR
 from raywarp.core.kernels.abi import rays, toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.rays import GeometryFields
-from raywarp.core.kernels.abi.structs import EnvironmentArrays
+from raywarp.core.kernels.abi.structs import EnvFields
 from raywarp.core.kernels.abi.tables import instance_rgba, material_value
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.environment import ibl
@@ -422,8 +422,9 @@ def _relative_reflectance(refl: float, n_in: float) -> float:
 
 
 @wp.func(inline=True)
-def _coat_coverage(
-  env: EnvironmentArrays,
+@device_generic
+def _coat_coverage[E: EnvFields](
+  env: E,
   surface: Surface,
   nov: float,
   cnov: float,
@@ -448,8 +449,9 @@ def _coat_coverage(
 
 
 @wp.func(inline=True)
-def _base_fresnel_coverage(
-  env: EnvironmentArrays,
+@device_generic
+def _base_fresnel_coverage[E: EnvFields](
+  env: E,
   surface: Surface,
   nov: float,
   f0: wp.vec3,
@@ -487,10 +489,10 @@ def make_coverage(f: Features, *, fold: bool):  # noqa: C901
 
   @wp.func(inline=True)
   @device_generic
-  def coverage[G: GeometryFields](
+  def coverage[G: GeometryFields, E: EnvFields](
     # Model:
     geo: G,
-    env: EnvironmentArrays,
+    env: E,
     # In:
     surface: Surface,
     normal: wp.vec3,

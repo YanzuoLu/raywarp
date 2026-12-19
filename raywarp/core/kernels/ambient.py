@@ -25,9 +25,9 @@ import warp as wp
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
-from raywarp.core.kernels.abi.structs import EnvironmentArrays
+from raywarp.core.kernels.abi.structs import EnvFields, EnvironmentArrays
 from raywarp.core.kernels.abi.tables import batched1d, exposure_at
-from raywarp.core.kernels.generic import specialize
+from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade import gi
 from raywarp.core.shade.environment import envmap
 from raywarp.core.shade.gi import cube as gi_cube
@@ -73,9 +73,10 @@ def multi_bounce_ao(
 
 
 @wp.func(inline=True)
-def macro_specular_ao_tex(
+@device_generic
+def macro_specular_ao_tex[E: EnvFields](
   # Model:
-  env: EnvironmentArrays,
+  env: E,
   # In:
   q: wp.vec3,
   normal: wp.vec3,
@@ -115,9 +116,10 @@ def macro_specular_ao(
 
 
 @wp.func(inline=True)
-def prefiltered_at(
+@device_generic
+def prefiltered_at[E: EnvFields](
   # Model:
-  env: EnvironmentArrays,
+  env: E,
   # In:
   e: int,
   yaw: float,
@@ -149,9 +151,10 @@ def horizon_fade(
 
 
 @wp.func
-def display_exposure(
+@device_generic
+def display_exposure[E: EnvFields](
   # Model:
-  env: EnvironmentArrays,
+  env: E,
   # In:
   worldid: int,
 ) -> float:
@@ -167,9 +170,10 @@ def display_exposure(
 
 
 @wp.func
-def open_sky(
+@device_generic
+def open_sky[E: EnvFields](
   # Model:
-  env: EnvironmentArrays,
+  env: E,
   # In:
   worldid: int,
   point: wp.vec3,
@@ -242,9 +246,10 @@ def make_diffuse_ambient(f: Features):
 
 
 @wp.func(inline=True)
-def gi_bounce_radiance(
+@device_generic
+def gi_bounce_radiance[E: EnvFields](
   # In:
-  env: EnvironmentArrays,
+  env: E,
   worldid: int,
   normal: wp.vec3,
   probes: wp.vec4,

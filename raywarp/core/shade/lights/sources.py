@@ -36,7 +36,7 @@ from raywarp.core.post.grading import color
 from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import ies as ies_lib
 from raywarp.core.shade.lights import punctual
-from raywarp.core.shade.lights.punctual import Light, Lights
+from raywarp.core.shade.lights.punctual import Light, Lights, RichLightFields
 from raywarp.core.shade.materials import brdf, material
 from raywarp.core.shade.materials.material import Lobes
 
@@ -535,9 +535,10 @@ def _table_count(nlight: int):
 
 
 @wp.func
-def far_field(
+@device_generic
+def far_field[L: RichLightFields](
   # Model:
-  lit: Lights,
+  lit: L,
   # In:
   worldid: int,
   cell: int,

@@ -30,11 +30,12 @@ clamps to the float16 range (`cube.MAP_MAX`), so the maps always stay finite.
 
 from __future__ import annotations
 
-from typing import Final
+from typing import Final, Protocol
 
 import warp as wp
 
 from raywarp.core.kernels.abi.tables import table_row
+from raywarp.core.kernels.generic import device_generic
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.shade.gi import cube as cube_lib
 from raywarp.core.shade.gi.atlas import Atlas, tile_uv
@@ -256,6 +257,39 @@ class Volume:
   cube: cube_lib.Cube
   relight: RelightField
   extras: wp.array1d[GiExtras]
+
+
+class VolumeFields(Protocol):
+  """Minimal runtime GI volume fields read by shading (`Volume` / `RenderVolume`)."""
+
+  spacing: wp.vec3
+  scale: float
+  world_group: wp.array1d[wp.int32]
+  cube: cube_lib.Cube
+  relight: RelightField
+
+
+@wp.struct
+class RenderVolume:
+  """Slim render-only GI volume embedded in inline OptiX launch params (`-376 B` vs `Volume`:
+  omits bake-only probe grid atlases, probe arrays, and `extras`)."""
+
+  spacing: wp.vec3
+  scale: float
+  world_group: wp.array1d[wp.int32]
+  cube: cube_lib.Cube
+  relight: RelightField
+
+
+def render_volume_from(vol: Volume) -> RenderVolume:
+  """Extracts the render-only ambient-cube & relight fields from `vol`."""
+  rv = RenderVolume()
+  rv.spacing = vol.spacing
+  rv.scale = vol.scale
+  rv.world_group = vol.world_group
+  rv.cube = vol.cube
+  rv.relight = vol.relight
+  return rv
 
 
 def attach(vol: Volume, irradiance: Atlas, distance: Atlas) -> None:
@@ -556,9 +590,10 @@ def irradiance(
 
 
 @wp.func
-def beyond(
+@device_generic
+def beyond[V: VolumeFields](
   # Model:
-  vol: Volume,
+  vol: V,
   # In:
   point: wp.vec3,
 ) -> float:
@@ -598,9 +633,10 @@ def relit(
 
 
 @wp.func(inline=True)
-def relit_pair_at(
+@device_generic
+def relit_pair_at[V: VolumeFields](
   # Model:
-  vol: Volume,
+  vol: V,
   # In:
   worldid: int,
   cq: wp.vec3,

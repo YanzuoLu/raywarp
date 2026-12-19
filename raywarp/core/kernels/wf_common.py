@@ -40,7 +40,7 @@ from raywarp.core.kernels.abi.rays import (
   world_entry,
   world_hit,
 )
-from raywarp.core.kernels.abi.structs import Cameras, OutputArrays, Params
+from raywarp.core.kernels.abi.structs import Cameras, OutputArrays, ParamsFields
 from raywarp.core.kernels.abi.tables import batched, in_table, instance_rgba, texture_id
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.generic import device_generic, specialize
@@ -2137,7 +2137,8 @@ def _in_solid_rt(geo: WavefrontGeo, optics: wp.array2d[wp.vec4], worldid: int, i
 
 
 @wp.func(inline=True)
-def _wf_layer_count(p: Params, bits: int, bits2: int) -> int:
+@device_generic
+def _wf_layer_count[P: ParamsFields](p: P, bits: int, bits2: int) -> int:
   """Runtime translucent layer loop bound matching `pixel._make_layer_count`."""
   if (p.rt.flags & wp.static(toggles.TRANSPARENCY)) != 0 and (bits2 & wp.static(toggles.TRANSPARENCY)) != 0:
     if (bits & wp.static(toggles.CLASS_GLASS)) != 0:

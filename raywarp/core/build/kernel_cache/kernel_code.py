@@ -86,7 +86,7 @@ WARP_MODULES: Final = frozenset({
   "raywarp.core.trace.optix.instances",
   "raywarp.core.trace.optix.mesh_inputs",
   "raywarp.core.trace.optix.omm.kernels",
-  "raywarp.core.trace.optix.thin_fast_software",
+  "raywarp.core.trace.optix.rich_post",
   "raywarp.core.trace.optix.thin_fast_software_rich",
   "raywarp.core.trace.optix.thin_software",
   "raywarp.core.trace.queries",
@@ -175,6 +175,7 @@ _SCOPE_EXCLUDES: Final[dict[OptixProgramScope, tuple[str, ...]]] = {
   "all": (),
   "thin": (
     *_WAVEFRONT_ONLY_SUFFIXES,
+    "raywarp.core.trace.optix.device/thin_fast_common.py",
     "raywarp.core.trace.optix.device/thin_fast_programs.py",
     "raywarp.core.trace.optix.device/thin_fast_rich_programs.py",
     "raywarp/core/post/display/helpers.py",

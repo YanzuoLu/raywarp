@@ -57,7 +57,7 @@ from raywarp.core.pipeline.platform.device import (
 )
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials.material import LayeredMaterials, Materials
-from raywarp.core.shade.shadows import penumbra as shadow_penumbra
+from raywarp.core.trace.optix import rich_post
 from raywarp.core.trace.optix.dispatch import (
   _INLINE_SPLIT_AOV_BITS as _INLINE_SPLIT_AOV_BITS,
 )
@@ -1913,7 +1913,7 @@ class WavefrontRenderer:
           )
 
     if use_soft_filter:
-      shadow_penumbra.launch_filter_soft_shadows(
+      rich_post.launch_filter_soft_shadows(
         ctx,
         cams,
         out,
@@ -1969,13 +1969,9 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
       )
     )
     if ctx.history is not None or ctx.features.history:
-      from raywarp.core.trace.optix.device import thin_fast_rich_programs  # noqa: PLC0415
-
-      out.append(thin_fast_rich_programs.make_write_rich_motion())
+      out.append(rich_post.make_write_rich_motion())
     if ctx.settings.soft_shadow_filter() and ctx.settings.aa.spp == 1:
-      from raywarp.core.trace.optix.device import thin_fast_rich_programs  # noqa: PLC0415
-
-      out.append(thin_fast_rich_programs.make_filter_soft_shadows())
+      out.append(rich_post.make_filter_soft_shadows())
     if culling:
       out.extend((wf_gi.make_grid_emit(), wf_gi.make_grid_finish()))
     if gi:
@@ -2021,18 +2017,16 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
     )
     if tier != "none":
       if tier == "rich":
-        from raywarp.core.trace.optix.device import thin_fast_rich_programs  # noqa: PLC0415
-
         if ctx.settings.aa.spp > 1:
-          out.append(thin_fast_rich_programs.make_finalize_spp_accum())
+          out.append(rich_post.make_finalize_spp_accum())
         if ctx.history is not None or ctx.features.history:
-          out.append(thin_fast_rich_programs.make_write_rich_motion())
+          out.append(rich_post.make_write_rich_motion())
         if ctx.settings.sensor.ray_rolling_shutter and ctx.settings.sensor.rolling_shutter > 0.0:
-          out.append(thin_fast_rich_programs.make_precompute_rolling_shutter())
+          out.append(rich_post.make_precompute_rolling_shutter())
         if ctx.settings.soft_shadow_filter() and ctx.settings.aa.spp == 1:
-          out.append(thin_fast_rich_programs.make_filter_soft_shadows())
+          out.append(rich_post.make_filter_soft_shadows())
         if eff.any_rgb and eff.glossy > 0 and has_reflective and ctx.settings.aa.spp == 1:
-          out.append(thin_fast_rich_programs.make_zero_optix_refl_queue())
+          out.append(rich_post.make_zero_optix_refl_queue())
           if (
             eff.transparency
             or eff.transmissive
@@ -2041,7 +2035,7 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
             or eff.translucent_shadows
             or eff.tinted_shadows
           ):
-            out.append(thin_fast_rich_programs.make_resolve_glass_refl())
+            out.append(rich_post.make_resolve_glass_refl())
       if eff.any_rgb and ctx.settings.area_rays():
         out.extend(
           (
@@ -2150,9 +2144,7 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
     and ctx.settings.reflections.mode != "vndf"
   )
   if ctx.settings.soft_shadow_filter() and ctx.settings.aa.spp == 1:
-    from raywarp.core.trace.optix.device import thin_fast_rich_programs  # noqa: PLC0415
-
-    out.append(thin_fast_rich_programs.make_filter_soft_shadows())
+    out.append(rich_post.make_filter_soft_shadows())
   if geometry_only:
     out.append(wf_primary.make_shade_geometry_only())
   elif use_fast_primary:

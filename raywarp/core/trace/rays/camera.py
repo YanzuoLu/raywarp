@@ -25,7 +25,15 @@ import warp as wp
 
 from raywarp._base.types import MAXVAL as MJ_MAXVAL
 from raywarp._base.types import ProjectionType, RenderOrder
-from raywarp.core.kernels.abi.structs import WANT_DEPTH, WANT_RGB, WANT_SEG, Cameras, Lens, OutputArrays, lens_coefficients
+from raywarp.core.kernels.abi.structs import (
+  WANT_DEPTH,
+  WANT_RGB,
+  WANT_SEG,
+  CameraFields,
+  Lens,
+  OutputCore,
+  lens_coefficients,
+)
 from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.trace.rays.projection import camera_window, compute_ray
@@ -287,7 +295,7 @@ def thread_ids(
 
 @wp.func
 @device_generic
-def launch_ids[C: Cameras](
+def launch_ids[C: CameraFields](
   # Model:
   cams: C,
   # In:
@@ -303,7 +311,7 @@ def launch_ids[C: Cameras](
 
 @wp.func
 @device_generic
-def launch_world[C: Cameras](
+def launch_world[C: CameraFields](
   # Model:
   cams: C,
   # In:
@@ -537,10 +545,10 @@ def buffer_index(
 
 @wp.func
 @device_generic
-def setup_pixel[C: Cameras](
+def setup_pixel[C: CameraFields, O: OutputCore](
   # Model:
   cams: C,
-  out: OutputArrays,
+  out: O,
   # In:
   any_rgb: bool,
   worldid: wp.int32,
@@ -564,10 +572,10 @@ def setup_pixel[C: Cameras](
 
 @wp.func
 @device_generic
-def pixel_at[C: Cameras](
+def pixel_at[C: CameraFields, O: OutputCore](
   # Model:
   cams: C,
-  out: OutputArrays,
+  out: O,
   # In:
   any_rgb: bool,
   worldid: wp.int32,
@@ -608,7 +616,7 @@ def pixel_at[C: Cameras](
 
 @wp.func
 @device_generic
-def locate_ray[C: Cameras](
+def locate_ray[C: CameraFields](
   # Model:
   cams: C,
   # In:
@@ -633,7 +641,7 @@ WARP_THREADS: Final = 32
 
 @wp.func
 @device_generic
-def locate_sample[C: Cameras](
+def locate_sample[C: CameraFields](
   # Model:
   cams: C,
   # In:
@@ -1501,11 +1509,12 @@ def distorted_frame_ray(
 
 
 @specialize
-def make_camera_ray(*, distortion: bool):
+def make_camera_ray(*, distortion: bool, ray_dof: bool = True):
   """camera_ray(pix, subdiv, sx, sy) -> (world origin, world direction, max distance, depth
   axis) of the camera's primary ray through sub-pixel cell (sx, sy) (`primary.make_camera_rays`),
   through the lens models with `distortion` (`primary.CameraModel.distortion`: OpenCV distortion,
-  fisheye, 6th-order polynomial f-theta, closed-form Double Sphere).
+  fisheye, 6th-order polynomial f-theta, closed-form Double Sphere); `ray_dof=False` compiles out
+  `thin_lens_ray` completely for pinhole / non-DoF kernels.
 
   Pinhole / orthographic rays start on the near plane z = -znear and end on the far plane (the
   depth axis is the camera-frame direction: planar depth); fisheye / f-theta / double-sphere rays
@@ -1535,8 +1544,9 @@ def make_camera_ray(*, distortion: bool):
     if not ok:
       ray_dir_cam = axis
       far = 0.0
-    elif pix.lens.aperture_radius > 0.0:
-      ray_dir_cam, ray_offset_cam = thin_lens_ray(pix, ray_dir_cam, ray_offset_cam, subdiv, sx, sy)
+    elif wp.static(ray_dof):
+      if pix.lens.aperture_radius > 0.0:
+        ray_dir_cam, ray_offset_cam = thin_lens_ray(pix, ray_dir_cam, ray_offset_cam, subdiv, sx, sy)
     near = near_ray_dist(axis, pix.lens.znear)
     direction = pix.rot @ ray_dir_cam
     return pix.pos + pix.rot @ ray_offset_cam + direction * near, direction, wp.max(far - near, 0.0), axis
@@ -1564,8 +1574,9 @@ def make_camera_ray(*, distortion: bool):
     if not ok:
       ray_dir_cam = wp.vec3(0.0, 0.0, -1.0)
       ray_offset_cam = wp.vec3(0.0, 0.0, 0.0)
-    elif pix.lens.aperture_radius > 0.0:
-      ray_dir_cam, ray_offset_cam = thin_lens_ray(pix, ray_dir_cam, ray_offset_cam, subdiv, sx, sy)
+    elif wp.static(ray_dof):
+      if pix.lens.aperture_radius > 0.0:
+        ray_dir_cam, ray_offset_cam = thin_lens_ray(pix, ray_dir_cam, ray_offset_cam, subdiv, sx, sy)
     # The ray starts on the near plane: nearer hits are clipped.
     near = near_ray_dist(ray_dir_cam, pix.lens.znear)
     far = wp.where(ok, wp.max(max_ray_dist(ray_dir_cam, pix.lens.zfar) - near, 0.0), 0.0)

@@ -1,10 +1,11 @@
-"""Hardware OptiX thin-trace pipeline (`OptixThinPipeline`) and `ThinTracer` implementation
-(`OptixThinTracer`) backed by ONE process-cached fixed OptiX module per `(DeviceContext, arch)`.
+"""Hardware OptiX thin-trace pipelines (`OptixThinPipeline`, `OptixThinFastPipeline`,
+`OptixThinFastRichPipeline`) and `ThinTracer` implementation (`OptixThinTracer`) backed by
+unified process-cached PTX & OptiX module caches (`_PtxModuleCache`).
 
-One PTX and one `ModuleRecord` (zero bound values, `maxTraceDepth=1`, `numPayloadTypes=2`) serve
-every scene, setting, output layout, `aa.spp`, camera model, GI bake, light grid, area-shadow, and
-RTAO pass with zero OptiX recompiles. PTX compilation can be started in the background ahead of
-first launch via `start_thin_ptx_compile` so it overlaps scene acceleration-structure builds.
+Modules specialize to actual scene capabilities (`has_curves`, `has_custom`, `opacity_micromaps`)
+so triangle-only scenes unlock pure-triangle OptiX RT-core traversal, while curve/custom/OMM scenes
+compile lazily on demand. `OptixThinTracer` caches steady-state `FastLaunchParams` and
+`RichLaunchParams` across unchanged eager frames to eliminate per-frame host struct reconstruction.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from raywarp.core.trace.optix import api, modules
 from raywarp.core.trace.optix.context import OptixObject, address, ptx_arch, set_stack_size
 from raywarp.core.trace.optix.device import intrinsics as device_intrinsics
 from raywarp.core.trace.optix.device import params as params_lib
+from raywarp.core.trace.optix.device import thin_fast_common as _tf_common
 from raywarp.core.trace.optix.device import thin_fast_programs, thin_fast_rich_programs, thin_programs
 from raywarp.core.trace.optix.device.thin_fast_programs import (
   FAST_ALPHA_BLEND,
@@ -73,6 +75,7 @@ from raywarp.core.trace.optix.device.thin_fast_rich_programs import (
   RICH_COATED,
   RICH_GLASS_BOUNCE,
   RICH_GLASS_OPAQUE,
+  RICH_KIND_BOUNCE,
   RICH_KIND_GLASS,
   RICH_KIND_GLASS_BOUNCE,
   RICH_KIND_GLASS_OPAQUE,
@@ -81,6 +84,7 @@ from raywarp.core.trace.optix.device.thin_fast_rich_programs import (
   RICH_LIGHT_GRID,
   RICH_LIGHT_PANELS,
   RICH_MAX_REGISTERS,
+  RICH_RAY_DOF,
   RICH_RAYGEN_BY_KIND,
   RICH_ROLLING_SHUTTER,
   RICH_SOFT_SHADOWS,
@@ -108,12 +112,7 @@ from raywarp.core.trace.optix.device.thin_fast_rich_programs import (
   RQ_WEIGHT,
   RichKind,
   RichLaunchParams,
-  make_filter_soft_shadows,
-  make_finalize_spp_accum,
-  make_precompute_rolling_shutter,
-  make_resolve_glass_refl,
-  make_write_rich_motion,
-  make_zero_optix_refl_queue,
+  build_thin_fast_rich_kind,
   rich_anyhit_programs,
   rich_bound_entries,
   rich_geo_from,
@@ -135,10 +134,12 @@ from raywarp.core.trace.optix.device.thin_programs import (
   thin_module_record,
   thin_ptx_key,
   thin_raygen_name,
+  thin_shadow_batch_from,
 )
 from raywarp.core.trace.optix.group import CURVES, HitGroups
 from raywarp.core.trace.optix.pipeline import (
   MAX_LAUNCH,
+  CompileOptions,
   PtxCompile,
   _hitgroup,
   _records,
@@ -147,10 +148,19 @@ from raywarp.core.trace.optix.pipeline import (
   entry_names,
   record_options,
 )
+from raywarp.core.trace.optix.rich_post import (
+  make_filter_soft_shadows,
+  make_finalize_spp_accum,
+  make_precompute_rolling_shutter,
+  make_resolve_glass_refl,
+  make_write_rich_motion,
+  make_zero_optix_refl_queue,
+)
 
 if TYPE_CHECKING:
   from collections.abc import Callable
 
+  from raywarp.core.build.kernel_cache.local_cache import ModuleRecord
   from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays
   from raywarp.core.pipeline.frame import Frame
   from raywarp.core.shade.lights.punctual import Lights
@@ -195,36 +205,186 @@ class _OptixReflQueueBufs:
 
 type ThinPipelineLike = OptixThinPipeline | OptixThinFastPipeline | OptixThinFastRichPipeline
 type BoundEntries = tuple[tuple[int, str], ...]
+type SceneCaps = tuple[bool, bool, bool]  # (has_curves, has_custom, opacity_micromaps)
 
-# Process-wide cache of the ONE fixed thin OptiX module per (device_context_id, arch) so switching
-# scenes, settings, outputs, `aa.spp`, or camera models triggers zero OptiX recompiles.
+# Process-wide PTX, in-flight compile job, and OptiX module caches. Kept as module-level dicts so
+# `profiler_analysis.py` and test monkeypatches inspect/reset them directly.
 _THIN_CACHE_LOCK: Final = threading.Lock()
-_THIN_PTX_CACHE: Final[dict[int, bytes]] = {}
-_THIN_PTX_JOBS: Final[dict[int, PtxCompile]] = {}
-_THIN_MODULE_CACHE: Final[dict[tuple[int, int], OptixObject]] = {}
+_THIN_PTX_CACHE: dict[object, bytes] = {}
+_THIN_PTX_JOBS: dict[object, PtxCompile] = {}
+_THIN_MODULE_CACHE: dict[object, OptixObject] = {}
 _THIN_COMPILE_COUNT: list[int] = [0]
 
-# Process-wide cache of the ONE fixed core 1-SPP inline fast-path PTX per `arch` and bound OptiX
-# modules per `(device_context_id, arch, max_registers, bound_entries)` (0.0 s NVRTC recompile).
 _FAST_CACHE_LOCK: Final = threading.Lock()
-_FAST_PTX_CACHE: Final[dict[int, bytes]] = {}
-_FAST_PTX_JOBS: Final[dict[int, PtxCompile]] = {}
-_FAST_ALPHA_PTX_CACHE: Final[dict[int, bytes]] = {}
-_FAST_ALPHA_PTX_JOBS: Final[dict[int, PtxCompile]] = {}
-_FAST_MODULE_CACHE: Final[dict[tuple[int, int, bool, int, BoundEntries], OptixObject]] = {}
+_FAST_PTX_CACHE: dict[object, bytes] = {}
+_FAST_PTX_JOBS: dict[object, PtxCompile] = {}
+_FAST_ALPHA_PTX_CACHE: dict[object, bytes] = {}
+_FAST_ALPHA_PTX_JOBS: dict[object, PtxCompile] = {}
+_FAST_MODULE_CACHE: dict[object, OptixObject] = {}
 _FAST_COMPILE_COUNT: list[int] = [0]
 _FAST_PTX_COMPILE_COUNT: list[int] = [0]
 
-# Process-wide cache of the 3 split LAZY rich companion PTXs (`refl` / `glass` / `spp`) per
-# `(arch, kind)` and bound OptiX modules per `(ctx, arch, kind, max_registers, bound)`.
-# NEVER populated when running core 1-SPP opaque pinhole `FAST`, and only compiles the specific
-# kind actually executed by the scene (4-6x faster cold compile!).
 _RICH_CACHE_LOCK: Final = threading.Lock()
-_RICH_PTX_CACHE: Final[dict[tuple[int, RichKind], bytes]] = {}
-_RICH_PTX_JOBS: Final[dict[tuple[int, RichKind], PtxCompile]] = {}
-_RICH_MODULE_CACHE: Final[dict[tuple[int, int, RichKind, int, BoundEntries], OptixObject]] = {}
+_RICH_PTX_CACHE: dict[object, bytes] = {}
+_RICH_PTX_JOBS: dict[object, PtxCompile] = {}
+_RICH_MODULE_CACHE: dict[object, OptixObject] = {}
 _RICH_COMPILE_COUNT: list[int] = [0]
 _RICH_PTX_COMPILE_COUNT: list[int] = [0]
+
+
+def _scene_caps(scene: object) -> SceneCaps:
+  """Actual `(has_curves, has_custom, opacity_micromaps)` capabilities of `scene`."""
+  has_curves = bool(getattr(scene, "has_world_curves", False) or getattr(scene, "has_shared_curves", False))
+  has_custom = bool(getattr(scene, "primitive_types", ()) or getattr(scene, "shared_primitive_types", ()))
+  has_omm = bool(getattr(scene, "has_omm", False))
+  return (has_curves, has_custom, has_omm)
+
+
+@final
+class _PtxModuleCache:
+  """Unified lock-free-compile PTX and OptiX module cache operating over module-level dicts."""
+
+  __slots__ = ("_jobs_attr", "_lock", "_mod_attr", "_mod_counter", "_ptx_attr", "_ptx_counter")
+
+  def __init__(
+    self,
+    lock: threading.Lock,
+    ptx_attr: str,
+    jobs_attr: str,
+    mod_attr: str,
+    mod_counter: list[int],
+    ptx_counter: list[int] | None = None,
+  ) -> None:
+    self._lock = lock
+    self._ptx_attr = ptx_attr
+    self._jobs_attr = jobs_attr
+    self._mod_attr = mod_attr
+    self._mod_counter = mod_counter
+    self._ptx_counter = ptx_counter
+
+  def _ptx_dict(self) -> dict[object, bytes]:
+    return globals()[self._ptx_attr]
+
+  def _jobs_dict(self) -> dict[object, PtxCompile]:
+    return globals()[self._jobs_attr]
+
+  def _mod_dict(self) -> dict[object, OptixObject]:
+    return globals()[self._mod_attr]
+
+  def start_ptx(
+    self,
+    pkey: object,
+    build: Callable[[], wp.Module],
+    arch: int,
+    key_str: str,
+    code_version: str,
+  ) -> PtxCompile | None:
+    """Starts compiling PTX for `pkey` in the background (idempotent; None if cached)."""
+    with self._lock:
+      if pkey in self._ptx_dict():
+        return None
+      jobs = self._jobs_dict()
+      job = jobs.get(pkey)
+      if job is None:
+        job = PtxCompile(build, arch, key_str, code_version=code_version)
+        jobs[pkey] = job
+      return job
+
+  def get_ptx(
+    self,
+    pkey: object,
+    build: Callable[[], wp.Module],
+    arch: int,
+    key_str: str,
+    code_version: str,
+  ) -> bytes:
+    """Returns cached PTX for `pkey`, reusing any in-flight `PtxCompile` without holding lock."""
+    job: PtxCompile | None = None
+    with self._lock:
+      ptx = self._ptx_dict().get(pkey)
+      if ptx is None:
+        jobs = self._jobs_dict()
+        job = jobs.get(pkey)
+        if job is None:
+          job = PtxCompile(build, arch, key_str, code_version=code_version)
+          jobs[pkey] = job
+    if ptx is None:
+      assert job is not None
+      try:
+        ptx = job.result()
+      except BaseException:
+        with self._lock:
+          jobs = self._jobs_dict()
+          if jobs.get(pkey) is job:
+            jobs.pop(pkey, None)
+        raise
+      with self._lock:
+        cache = self._ptx_dict()
+        existing = cache.get(pkey)
+        if existing is not None:
+          ptx = existing
+        else:
+          cache[pkey] = ptx
+          if self._ptx_counter is not None:
+            self._ptx_counter[0] += 1
+        jobs = self._jobs_dict()
+        if jobs.get(pkey) is job:
+          jobs.pop(pkey, None)
+    return ptx
+
+  def get_module(
+    self,
+    mod_key: object,
+    ctx: DeviceContext,
+    ptx: bytes,
+    record: ModuleRecord,
+  ) -> OptixObject:
+    """Returns cached OptiX module for `mod_key`, creating it outside the cache lock on miss."""
+    with self._lock:
+      mod = self._mod_dict().get(mod_key)
+    if mod is not None:
+      return mod
+    created = modules.create(ctx, ptx, record)
+    with self._lock:
+      mcache = self._mod_dict()
+      existing = mcache.get(mod_key)
+      if existing is not None:
+        mod = existing
+      else:
+        mcache[mod_key] = created
+        self._mod_counter[0] += 1
+        mod = created
+    if mod is not created:
+      created.destroy()
+    return mod
+
+
+_THIN_CACHE: Final = _PtxModuleCache(
+  _THIN_CACHE_LOCK, "_THIN_PTX_CACHE", "_THIN_PTX_JOBS", "_THIN_MODULE_CACHE", _THIN_COMPILE_COUNT
+)
+_FAST_CACHE: Final = _PtxModuleCache(
+  _FAST_CACHE_LOCK,
+  "_FAST_PTX_CACHE",
+  "_FAST_PTX_JOBS",
+  "_FAST_MODULE_CACHE",
+  _FAST_COMPILE_COUNT,
+  _FAST_PTX_COMPILE_COUNT,
+)
+_FAST_ALPHA_CACHE: Final = _PtxModuleCache(
+  _FAST_CACHE_LOCK,
+  "_FAST_ALPHA_PTX_CACHE",
+  "_FAST_ALPHA_PTX_JOBS",
+  "_FAST_MODULE_CACHE",
+  _FAST_COMPILE_COUNT,
+)
+_RICH_CACHE: Final = _PtxModuleCache(
+  _RICH_CACHE_LOCK,
+  "_RICH_PTX_CACHE",
+  "_RICH_PTX_JOBS",
+  "_RICH_MODULE_CACHE",
+  _RICH_COMPILE_COUNT,
+  _RICH_PTX_COMPILE_COUNT,
+)
 
 
 def thin_compile_count() -> int:
@@ -277,57 +437,50 @@ def reset_thin_fast_rich_ptx_compile_count() -> None:
   _RICH_PTX_COMPILE_COUNT[0] = 0
 
 
-def start_thin_fast_rich_ptx_compile(device: wp.Device, kind: RichKind = RICH_KIND_REFL) -> PtxCompile | None:
-  """Starts compiling split lazy rich companion OptiX PTX `kind` (`refl` / `glass` / `spp`) for
-  `device` in the background (idempotent; returns None if PTX is already cached)."""
-  arch = ptx_arch(device)
-  pkey = (arch, kind)
-  with _RICH_CACHE_LOCK:
-    if pkey in _RICH_PTX_CACHE:
-      return None
-    job = _RICH_PTX_JOBS.get(pkey)
-    if job is None:
-      job = PtxCompile(
-        RICH_BUILDERS[kind], arch, rich_ptx_key(arch, kind), code_version=kernel_code.program_digest("rich")
-      )
-      _RICH_PTX_JOBS[pkey] = job
-    return job
+def _rich_ptx_cache_key(arch: int, kind: RichKind, *, aniso: bool = False) -> tuple[object, ...]:
+  """Cache key for `_RICH_PTX_CACHE` (`k[0] == arch`, `k[1] == kind` for `profiler_analysis.py`)."""
+  use_aniso = aniso and kind not in (RICH_KIND_BOUNCE, RICH_KIND_GLASS_BOUNCE)
+  return (arch, kind, True) if use_aniso else (arch, kind)
 
 
-def _get_thin_fast_rich_ptx(device: wp.Device, kind: RichKind = RICH_KIND_REFL) -> bytes:
-  """Returns the process-cached split lazy rich companion PTX for `(device, kind)`, reusing any
-  in-flight background `PtxCompile` without holding `_RICH_CACHE_LOCK`."""
+def _rich_builder(kind: RichKind, *, aniso: bool) -> Callable[[], wp.Module]:
+  """Returns the module builder for `(kind, aniso)` (`RICH_BUILDERS[kind]` when isotropic)."""
+  if not aniso:
+    return RICH_BUILDERS[kind]
+
+  def _build_aniso() -> wp.Module:
+    return build_thin_fast_rich_kind(kind, aniso=True)
+
+  _build_aniso.rich_kind = kind  # pyrefly: ignore[missing-attribute]  # metadata for test stubs
+  return _build_aniso
+
+
+def start_thin_fast_rich_ptx_compile(
+  device: wp.Device, kind: RichKind = RICH_KIND_REFL, *, aniso: bool = False
+) -> PtxCompile | None:
+  """Starts compiling split lazy rich companion OptiX PTX `kind` for `device` in the background."""
   arch = ptx_arch(device)
-  pkey = (arch, kind)
-  job: PtxCompile | None = None
-  with _RICH_CACHE_LOCK:
-    ptx = _RICH_PTX_CACHE.get(pkey)
-    if ptx is None:
-      job = _RICH_PTX_JOBS.get(pkey)
-      if job is None:
-        job = PtxCompile(
-          RICH_BUILDERS[kind], arch, rich_ptx_key(arch, kind), code_version=kernel_code.program_digest("rich")
-        )
-        _RICH_PTX_JOBS[pkey] = job
-  if ptx is None:
-    assert job is not None
-    try:
-      ptx = job.result()
-    except BaseException:
-      with _RICH_CACHE_LOCK:
-        if _RICH_PTX_JOBS.get(pkey) is job:
-          _RICH_PTX_JOBS.pop(pkey, None)
-      raise
-    with _RICH_CACHE_LOCK:
-      existing_ptx = _RICH_PTX_CACHE.get(pkey)
-      if existing_ptx is not None:
-        ptx = existing_ptx
-      else:
-        _RICH_PTX_CACHE[pkey] = ptx
-        _RICH_PTX_COMPILE_COUNT[0] += 1
-      if _RICH_PTX_JOBS.get(pkey) is job:
-        _RICH_PTX_JOBS.pop(pkey, None)
-  return ptx
+  use_aniso = aniso and kind not in (RICH_KIND_BOUNCE, RICH_KIND_GLASS_BOUNCE)
+  return _RICH_CACHE.start_ptx(
+    _rich_ptx_cache_key(arch, kind, aniso=use_aniso),
+    _rich_builder(kind, aniso=use_aniso),
+    arch,
+    rich_ptx_key(arch, kind, aniso=use_aniso),
+    kernel_code.program_digest("rich"),
+  )
+
+
+def _get_thin_fast_rich_ptx(device: wp.Device, kind: RichKind = RICH_KIND_REFL, *, aniso: bool = False) -> bytes:
+  """Returns the process-cached split lazy rich companion PTX for `(device, kind, aniso)`."""
+  arch = ptx_arch(device)
+  use_aniso = aniso and kind not in (RICH_KIND_BOUNCE, RICH_KIND_GLASS_BOUNCE)
+  return _RICH_CACHE.get_ptx(
+    _rich_ptx_cache_key(arch, kind, aniso=use_aniso),
+    _rich_builder(kind, aniso=use_aniso),
+    arch,
+    rich_ptx_key(arch, kind, aniso=use_aniso),
+    kernel_code.program_digest("rich"),
+  )
 
 
 def _get_thin_fast_rich_module(
@@ -336,134 +489,59 @@ def _get_thin_fast_rich_module(
   ptx: bytes,
   *,
   kind: RichKind = RICH_KIND_REFL,
+  aniso: bool = False,
+  caps: SceneCaps = (True, True, True),
   max_registers: int = RICH_MAX_REGISTERS,
   bound: BoundEntries = (),
 ) -> OptixObject:
-  """Returns cached split lazy rich OptiX module for `(ctx, arch, kind, max_registers, bound)`."""
+  """Returns cached split lazy rich OptiX module for `(ctx, arch, kind, aniso, caps, bound)`."""
   arch = ptx_arch(device)
-  mod_key = (getattr(ctx, "handle", id(ctx)), arch, kind, max_registers, bound)
-  with _RICH_CACHE_LOCK:
-    mod = _RICH_MODULE_CACHE.get(mod_key)
-  if mod is not None:
-    return mod
-  created = modules.create(ctx, ptx, rich_module_record(max_registers=max_registers, bound=bound))
-  with _RICH_CACHE_LOCK:
-    existing = _RICH_MODULE_CACHE.get(mod_key)
-    if existing is not None:
-      mod = existing
-    else:
-      _RICH_MODULE_CACHE[mod_key] = created
-      _RICH_COMPILE_COUNT[0] += 1
-      mod = created
-  if mod is not created:
-    created.destroy()
-  return mod
+  use_aniso = aniso and kind not in (RICH_KIND_BOUNCE, RICH_KIND_GLASS_BOUNCE)
+  mod_key = (getattr(ctx, "handle", id(ctx)), arch, kind, use_aniso, caps, max_registers, bound)
+  record = rich_module_record(
+    max_registers=max_registers, bound=bound, has_curves=caps[0], has_custom=caps[1], opacity_micromaps=caps[2]
+  )
+  return _RICH_CACHE.get_module(mod_key, ctx, ptx, record)
 
 
 def start_thin_fast_ptx_compile(device: wp.Device) -> PtxCompile | None:
-  """Starts compiling the single fixed inline fast-path OptiX PTX for `device` in the background
-  (idempotent; returns None if PTX is already cached)."""
+  """Starts compiling the single fixed inline fast-path OptiX PTX for `device` in the background."""
   arch = ptx_arch(device)
-  with _FAST_CACHE_LOCK:
-    if arch in _FAST_PTX_CACHE:
-      return None
-    job = _FAST_PTX_JOBS.get(arch)
-    if job is None:
-      job = PtxCompile(
-        thin_fast_programs.build_thin_fast, arch, fast_ptx_key(arch), code_version=kernel_code.program_digest("fast")
-      )
-      _FAST_PTX_JOBS[arch] = job
-    return job
+  return _FAST_CACHE.start_ptx(
+    arch, thin_fast_programs.build_thin_fast, arch, fast_ptx_key(arch), kernel_code.program_digest("fast")
+  )
 
 
 def _get_thin_fast_ptx(device: wp.Device) -> bytes:
-  """Returns the ONE process-cached inline fast-path PTX for `device`, reusing any in-flight
-  background `PtxCompile` without holding `_FAST_CACHE_LOCK`."""
+  """Returns the ONE process-cached inline fast-path PTX for `device`."""
   arch = ptx_arch(device)
-  job: PtxCompile | None = None
-  with _FAST_CACHE_LOCK:
-    ptx = _FAST_PTX_CACHE.get(arch)
-    if ptx is None:
-      job = _FAST_PTX_JOBS.get(arch)
-      if job is None:
-        job = PtxCompile(
-          thin_fast_programs.build_thin_fast, arch, fast_ptx_key(arch), code_version=kernel_code.program_digest("fast")
-        )
-        _FAST_PTX_JOBS[arch] = job
-  if ptx is None:
-    assert job is not None
-    try:
-      ptx = job.result()
-    except BaseException:
-      with _FAST_CACHE_LOCK:
-        if _FAST_PTX_JOBS.get(arch) is job:
-          _FAST_PTX_JOBS.pop(arch, None)
-      raise
-    with _FAST_CACHE_LOCK:
-      existing_ptx = _FAST_PTX_CACHE.get(arch)
-      if existing_ptx is not None:
-        ptx = existing_ptx
-      else:
-        _FAST_PTX_CACHE[arch] = ptx
-        _FAST_PTX_COMPILE_COUNT[0] += 1
-      if _FAST_PTX_JOBS.get(arch) is job:
-        _FAST_PTX_JOBS.pop(arch, None)
-  return ptx
+  return _FAST_CACHE.get_ptx(
+    arch, thin_fast_programs.build_thin_fast, arch, fast_ptx_key(arch), kernel_code.program_digest("fast")
+  )
 
 
 def start_thin_fast_alpha_ptx_compile(device: wp.Device) -> PtxCompile | None:
-  """Starts compiling the lazy `FAST_ALPHA_TAIL` companion OptiX PTX for `device` in the
-  background (never called for 100% opaque `FAST` scenes)."""
+  """Starts compiling the lazy `FAST_ALPHA_TAIL` companion OptiX PTX for `device` in background."""
   arch = ptx_arch(device)
-  with _FAST_CACHE_LOCK:
-    if arch in _FAST_ALPHA_PTX_CACHE:
-      return None
-    job = _FAST_ALPHA_PTX_JOBS.get(arch)
-    if job is None:
-      job = PtxCompile(
-        thin_fast_programs.build_thin_fast_alpha,
-        arch,
-        fast_ptx_key(arch, alpha_tail=True),
-        code_version=kernel_code.program_digest("fast"),
-      )
-      _FAST_ALPHA_PTX_JOBS[arch] = job
-    return job
+  return _FAST_ALPHA_CACHE.start_ptx(
+    arch,
+    thin_fast_programs.build_thin_fast_alpha,
+    arch,
+    fast_ptx_key(arch, alpha_tail=True),
+    kernel_code.program_digest("fast"),
+  )
 
 
 def _get_thin_fast_alpha_ptx(device: wp.Device) -> bytes:
   """Returns the process-cached lazy `FAST_ALPHA_TAIL` companion PTX for `device`."""
   arch = ptx_arch(device)
-  job: PtxCompile | None = None
-  with _FAST_CACHE_LOCK:
-    ptx = _FAST_ALPHA_PTX_CACHE.get(arch)
-    if ptx is None:
-      job = _FAST_ALPHA_PTX_JOBS.get(arch)
-      if job is None:
-        job = PtxCompile(
-          thin_fast_programs.build_thin_fast_alpha,
-          arch,
-          fast_ptx_key(arch, alpha_tail=True),
-          code_version=kernel_code.program_digest("fast"),
-        )
-        _FAST_ALPHA_PTX_JOBS[arch] = job
-  if ptx is None:
-    assert job is not None
-    try:
-      ptx = job.result()
-    except BaseException:
-      with _FAST_CACHE_LOCK:
-        if _FAST_ALPHA_PTX_JOBS.get(arch) is job:
-          _FAST_ALPHA_PTX_JOBS.pop(arch, None)
-      raise
-    with _FAST_CACHE_LOCK:
-      existing_ptx = _FAST_ALPHA_PTX_CACHE.get(arch)
-      if existing_ptx is not None:
-        ptx = existing_ptx
-      else:
-        _FAST_ALPHA_PTX_CACHE[arch] = ptx
-      if _FAST_ALPHA_PTX_JOBS.get(arch) is job:
-        _FAST_ALPHA_PTX_JOBS.pop(arch, None)
-  return ptx
+  return _FAST_ALPHA_CACHE.get_ptx(
+    arch,
+    thin_fast_programs.build_thin_fast_alpha,
+    arch,
+    fast_ptx_key(arch, alpha_tail=True),
+    kernel_code.program_digest("fast"),
+  )
 
 
 def _get_thin_fast_module(
@@ -472,105 +550,52 @@ def _get_thin_fast_module(
   ptx: bytes,
   *,
   is_alpha: bool = False,
+  caps: SceneCaps = (True, True, True),
   max_registers: int = FAST_MAX_REGISTERS,
   bound: BoundEntries = (),
 ) -> OptixObject:
-  """Returns the process-cached OptiX module for `(ctx, arch, is_alpha, max_registers, bound)`
-  specialized from `ptx` via OptiX bound values (0.0 s NVRTC recompile)."""
+  """Returns the cached OptiX module for `(ctx, arch, is_alpha, caps, max_registers, bound)`."""
   arch = ptx_arch(device)
-  mod_key = (getattr(ctx, "handle", id(ctx)), arch, is_alpha, max_registers, bound)
-  with _FAST_CACHE_LOCK:
-    mod = _FAST_MODULE_CACHE.get(mod_key)
-  if mod is not None:
-    return mod
-  created = modules.create(ctx, ptx, fast_module_record(max_registers=max_registers, bound=bound))
-  with _FAST_CACHE_LOCK:
-    existing = _FAST_MODULE_CACHE.get(mod_key)
-    if existing is not None:
-      mod = existing
-    else:
-      _FAST_MODULE_CACHE[mod_key] = created
-      _FAST_COMPILE_COUNT[0] += 1
-      mod = created
-  if mod is not created:
-    created.destroy()
-  return mod
+  mod_key = (getattr(ctx, "handle", id(ctx)), arch, is_alpha, caps, max_registers, bound)
+  record = fast_module_record(
+    max_registers=max_registers, bound=bound, has_curves=caps[0], has_custom=caps[1], opacity_micromaps=caps[2]
+  )
+  return _FAST_CACHE.get_module(mod_key, ctx, ptx, record)
 
 
 def _get_thin_fast_ptx_and_module(
   ctx: DeviceContext,
   device: wp.Device,
   *,
+  caps: SceneCaps = (True, True, True),
   max_registers: int = FAST_MAX_REGISTERS,
   bound: BoundEntries = (),
 ) -> tuple[bytes, OptixObject]:
   """Returns the process-cached `(ptx, OptixObject)` for the inline fast-path OptiX module."""
   ptx = _get_thin_fast_ptx(device)
-  mod = _get_thin_fast_module(ctx, device, ptx, max_registers=max_registers, bound=bound)
+  mod = _get_thin_fast_module(ctx, device, ptx, caps=caps, max_registers=max_registers, bound=bound)
   return ptx, mod
 
 
 def start_thin_ptx_compile(device: wp.Device) -> PtxCompile | None:
-  """Starts compiling the single fixed thin OptiX PTX for `device` in the background (idempotent;
-  returns None if PTX is already cached)."""
+  """Starts compiling the single fixed thin OptiX PTX for `device` in the background."""
   arch = ptx_arch(device)
-  with _THIN_CACHE_LOCK:
-    if arch in _THIN_PTX_CACHE:
-      return None
-    job = _THIN_PTX_JOBS.get(arch)
-    if job is None:
-      job = PtxCompile(
-        thin_programs.build_thin, arch, thin_ptx_key(arch), code_version=kernel_code.program_digest("thin")
-      )
-      _THIN_PTX_JOBS[arch] = job
-    return job
+  return _THIN_CACHE.start_ptx(
+    arch, thin_programs.build_thin, arch, thin_ptx_key(arch), kernel_code.program_digest("thin")
+  )
 
 
-def _get_thin_ptx_and_module(ctx: DeviceContext, device: wp.Device) -> tuple[bytes, OptixObject]:
-  """Returns the process-cached `(ptx, OptixObject)` for the ONE fixed thin OptiX module,
-  reusing any in-flight background `PtxCompile` without holding `_THIN_CACHE_LOCK` during build
-  or OptiX module creation."""
+def _get_thin_ptx_and_module(
+  ctx: DeviceContext, device: wp.Device, *, caps: SceneCaps = (True, True, True)
+) -> tuple[bytes, OptixObject]:
+  """Returns the process-cached `(ptx, OptixObject)` for the fixed thin OptiX module."""
   arch = ptx_arch(device)
-  job: PtxCompile | None = None
-  with _THIN_CACHE_LOCK:
-    ptx = _THIN_PTX_CACHE.get(arch)
-    if ptx is None:
-      job = _THIN_PTX_JOBS.get(arch)
-      if job is None:
-        job = PtxCompile(
-          thin_programs.build_thin, arch, thin_ptx_key(arch), code_version=kernel_code.program_digest("thin")
-        )
-        _THIN_PTX_JOBS[arch] = job
-  if ptx is None:
-    assert job is not None
-    try:
-      ptx = job.result()
-    except BaseException:
-      with _THIN_CACHE_LOCK:
-        if _THIN_PTX_JOBS.get(arch) is job:
-          _THIN_PTX_JOBS.pop(arch, None)
-      raise
-    with _THIN_CACHE_LOCK:
-      _THIN_PTX_CACHE[arch] = ptx
-      if _THIN_PTX_JOBS.get(arch) is job:
-        _THIN_PTX_JOBS.pop(arch, None)
-  mod_key = (getattr(ctx, "handle", id(ctx)), arch)
-  with _THIN_CACHE_LOCK:
-    mod = _THIN_MODULE_CACHE.get(mod_key)
-  if mod is not None:
-    return ptx, mod
-  created = modules.create(ctx, ptx, thin_module_record())
-  with _THIN_CACHE_LOCK:
-    existing = _THIN_MODULE_CACHE.get(mod_key)
-    if existing is not None:
-      mod = existing
-    else:
-      _THIN_MODULE_CACHE[mod_key] = created
-      _THIN_COMPILE_COUNT[0] += 1
-      mod = created
-  if mod is not created:
-    created.destroy()
-  return ptx, mod
+  ptx = _THIN_CACHE.get_ptx(
+    arch, thin_programs.build_thin, arch, thin_ptx_key(arch), kernel_code.program_digest("thin")
+  )
+  mod_key = (getattr(ctx, "handle", id(ctx)), arch, caps)
+  record = thin_module_record(has_curves=caps[0], has_custom=caps[1], opacity_micromaps=caps[2])
+  return ptx, _THIN_CACHE.get_module(mod_key, ctx, ptx, record)
 
 
 @functools.cache
@@ -594,38 +619,206 @@ def _dummy_f32(device_str: str) -> wp.array1d[wp.float32]:
 
 
 @final
-class OptixThinPipeline:
-  """Lightweight OptiX pipeline lazily linking thin raygens + scene hit groups from the ONE shared
-  thin OptiX module (`_get_thin_ptx_and_module`), with embedded `__constant__` launch parameters
-  and cached parameter stores."""
+@dataclasses.dataclass(slots=True)
+class _FastModuleBundle:
+  """Per-`(kind/alpha, regs, bound)` miss & hitgroup program groups and SBT tables for a scene."""
 
-  def __init__(self, scene: accel.OptixScene, device: wp.Device) -> None:
-    """Creates thin OptiX program groups and SBT records for `scene` on `device`."""
+  module: OptixObject
+  pco: api.PipelineCompileOptions
+  misses: list[OptixObject]
+  hitgroups: list[OptixObject]
+  miss_record: wp.array[wp.uint8, [int]]
+  hitgroup_records: wp.array[wp.uint8, [int]]
+
+
+def _locked_exposure_bound(
+  params: FastLaunchParams | RichLaunchParams,
+  bound_fn: Callable[..., BoundEntries],
+) -> BoundEntries:
+  """Computes the bound-value entries for the locked inline auto-exposure transition
+  (`skip_display: 1 -> 2`, clearing `OUT_HDR | OUT_HDR_SQRT`) without mutating `params`."""
+  old_skip = params.env.params.skip_display
+  old_bits = params.out.bits
+  try:
+    params.env.params.skip_display = 2
+    params.out.bits = old_bits & ~(OUT_HDR | OUT_HDR_SQRT)
+    return bound_fn(params)
+  finally:
+    params.env.params.skip_display = old_skip
+    params.out.bits = old_bits
+
+
+class _OptixPipelineBase:
+  """Shared OptiX program-group, SBT, pipeline-link, launch-chunk, and teardown base."""
+
+  _destroy_label: str = "thin OptiX"
+
+  def __init__(self, scene: accel.OptixScene, device: wp.Device, params_size: int) -> None:
     self.device = device
     self.scene = scene
+    self._ctx = scene.ctx
+    self._caps = _scene_caps(scene)
     self._destroyed = False
     self._owned: list[OptixObject] = []
     self.pipelines: dict[str, OptixObject] = {}
     self.sbts: dict[str, api.ShaderBindingTable] = {}
     self._raygen_records: dict[str, wp.array[wp.uint8, [int]]] = {}
-    self._params_size = thin_programs.thin_params_size()
-    self._params_buf: dict[tuple[str, int, int, int], wp.array[wp.uint32, [int, int]]] = {}
-    self._stored: dict[tuple[str, int, int, int], tuple[bytes, int] | None] = {}
-    self._eager_slot: tuple[str, int, int, int] | None = None
-    self._ptx, self._module = _get_thin_ptx_and_module(scene.ctx, device)
-    try:
-      self._build(scene.ctx, scene)
-    except BaseException:
-      self.destroy()
-      raise
+    self._params_size = params_size
+    self._params_buf: dict[object, wp.array[wp.uint32, [int, int]]] = {}
+    self._stored: dict[object, tuple[bytes, int] | None] = {}
+    self._eager_slot: object = None
 
   def _group(self, ctx: DeviceContext, desc: api.ProgramGroupDesc, payload: api.PayloadType | None = None) -> OptixObject:
     g = ctx.program_group(desc, payload)
     self._owned.append(g)
     return g
 
+  def _build_miss_and_hitgroups(
+    self,
+    ctx: DeviceContext,
+    scene: accel.OptixScene,
+    mod: OptixObject,
+    options: CompileOptions,
+    entries: dict[str, str],
+    anyhit: frozenset[str],
+    *,
+    has_shadow_ch: bool,
+    has_shadow_custom_is: bool,
+  ) -> tuple[list[OptixObject], list[OptixObject]]:
+    """Builds the 2 miss groups + triangle/curve/custom hit-group pairs for `scene`."""
+    mod_h = mod.handle
+    types = options.module.payloadTypes
+    misses = [
+      self._group(ctx, _single(api.PROGRAM_GROUP_KIND_MISS, mod, entries["__miss__render"]), types[k])
+      for k in range(device_intrinsics.RAY_TYPES)
+    ]
+
+    def ah(name: str):
+      return (mod_h, entries[name]) if name in anyhit else None
+
+    sh_ch = (mod_h, entries["__closesthit__shadow_t"]) if has_shadow_ch else None
+
+    def pair(ch, *, base: str | None, is_=None):
+      cam_ah, sh_ah = (None, None) if base is None else (ah(base), ah(base + "_shadow"))
+      return [
+        self._group(ctx, _hitgroup(ch, ah=cam_ah, is_=is_[0] if is_ else None), types[0]),
+        self._group(ctx, _hitgroup(sh_ch, ah=sh_ah, is_=is_[1] if is_ else None), types[1]),
+      ]
+
+    hitgroups = pair((mod_h, entries["__closesthit__triangle"]), base="__anyhit__triangle")
+    curve_mod = curves_module(ctx, options) if scene.has_world_curves or scene.has_shared_curves else 0
+    for shared, hkind in HitGroups.of(scene).members():
+      suffix = "_shared" if shared else ""
+      if hkind == CURVES:
+        builtin = (curve_mod, None)
+        ch_curve = (mod_h, entries["__closesthit__curve" + suffix])
+        hitgroups += pair(ch_curve, base="__anyhit__curve" + suffix, is_=(builtin, builtin))
+      else:
+        cam_is = (mod_h, entries[intersection_name(hkind, shared=shared, shadow=False)])
+        sh_is = (mod_h, entries[intersection_name(hkind, shared=shared, shadow=True)]) if has_shadow_custom_is else None
+        hitgroups += pair((mod_h, entries["__closesthit__custom"]), base=None, is_=(cam_is, sh_is))
+    return misses, hitgroups
+
+  def _link_pipeline(self, pco: api.PipelineCompileOptions, groups: list[OptixObject]) -> OptixObject:
+    """Links a `maxTraceDepth=1` OptiX pipeline and sets its stack size."""
+    pipe = self._ctx.pipeline(pco, api.PipelineLinkOptions(maxTraceDepth=1), groups)
+    self._owned.append(pipe)
+    stack = api.accumulate_stack_sizes([g.handle for g in groups], pipe.handle)
+    dc_t, dc_s, cont = api.compute_stack_sizes(stack, 1, 0, 0)
+    set_stack_size(pipe, dc_t, dc_s, cont, 2)
+    return pipe
+
+  @staticmethod
+  def _make_sbt(
+    rg_rec: wp.array[wp.uint8, [int]],
+    miss_rec: wp.array[wp.uint8, [int]],
+    n_miss: int,
+    hg_rec: wp.array[wp.uint8, [int]],
+    n_hg: int,
+  ) -> api.ShaderBindingTable:
+    header = api.SBT_RECORD_HEADER_SIZE
+    return api.ShaderBindingTable(
+      raygenRecord=address(rg_rec),
+      missRecordBase=address(miss_rec),
+      missRecordStrideInBytes=header,
+      missRecordCount=n_miss,
+      hitgroupRecordBase=address(hg_rec),
+      hitgroupRecordStrideInBytes=header,
+      hitgroupRecordCount=n_hg,
+    )
+
+  def _dispatch_chunks(
+    self, stream: wp.Stream, key: str, count: int, buf: wp.array[wp.uint32, [int, int]]
+  ) -> None:
+    """Issues 1D `optixLaunch` chunks for `key` over `count` threads on `stream`."""
+    launch_fn = api.table().optixLaunch
+    pipe_h = self.pipelines[key].handle
+    sbt_ref = ctypes.byref(self.sbts[key])
+    cu_stream = stream_handle(stream)
+    assert buf.ptr is not None
+    base_ptr = int(buf.ptr)
+    for c, first in enumerate(range(0, count, MAX_LAUNCH)):
+      n = min(MAX_LAUNCH, count - first)
+      ptr = base_ptr + c * self._params_size
+      api.check(launch_fn(pipe_h, cu_stream, ptr, self._params_size, sbt_ref, n, 1, 1), "optixLaunch")
+
+  @property
+  def destroyed(self) -> bool:
+    """Whether this pipeline has been destroyed."""
+    return self._destroyed
+
+  def _clear_extra_state(self) -> None:
+    """Hook for subclasses to clear extra caches on `destroy()`."""
+
+  def destroy(self) -> None:
+    """Releases owned pipelines and program groups (process-cached OptiX modules stay cached)."""
+    if self._destroyed:
+      return
+    self._destroyed = True
+    owned, self._owned = self._owned, []
+    for obj in reversed(owned):
+      try:
+        obj.destroy()
+      except Exception as e:  # noqa: BLE001
+        warnings.warn(f"destroying a {self._destroy_label} object failed: {e}", stacklevel=2)
+    self.pipelines.clear()
+    self.sbts.clear()
+    self._raygen_records.clear()
+    self._params_buf.clear()
+    self._stored.clear()
+    self._clear_extra_state()
+
+  def __del__(self) -> None:
+    """Shutdown-safe fallback cleanup if the owner did not call `destroy()` explicitly."""
+    if sys is None or sys.is_finalizing():
+      return
+    if not getattr(self, "_destroyed", True):
+      try:
+        self.destroy()
+      except Exception:  # noqa: BLE001
+        pass
+
+
+@final
+class OptixThinPipeline(_OptixPipelineBase):
+  """Lightweight OptiX pipeline lazily linking thin raygens + scene hit groups from the shared
+  thin OptiX module (`_get_thin_ptx_and_module`), with embedded `__constant__` launch parameters
+  and cached parameter stores."""
+
+  _destroy_label = "thin OptiX"
+
+  def __init__(self, scene: accel.OptixScene, device: wp.Device) -> None:
+    """Creates thin OptiX program groups and SBT records for `scene` on `device`."""
+    super().__init__(scene, device, thin_programs.thin_params_size())
+    self._ptx, self._module = _get_thin_ptx_and_module(scene.ctx, device, caps=self._caps)
+    try:
+      self._build(scene.ctx, scene)
+    except BaseException:
+      self.destroy()
+      raise
+
   def _build(self, ctx: DeviceContext, scene: accel.OptixScene) -> None:
-    record = thin_module_record()
+    record = thin_module_record(has_curves=self._caps[0], has_custom=self._caps[1], opacity_micromaps=self._caps[2])
     options = record_options(record, calls=())
     anyhit = thin_anyhit_programs()
     required = [
@@ -643,62 +836,21 @@ class OptixThinPipeline:
     required += sorted(anyhit)
     entries = entry_names(self._ptx, required)
 
-    mod_h = self._module.handle
-    types = options.module.payloadTypes
     raygens = {
       name: self._group(ctx, _single(api.PROGRAM_GROUP_KIND_RAYGEN, self._module, entries[name])) for name in THIN_RAYGENS
     }
-    misses = [
-      self._group(ctx, _single(api.PROGRAM_GROUP_KIND_MISS, self._module, entries["__miss__render"]), types[k])
-      for k in range(device_intrinsics.RAY_TYPES)
-    ]
-
-    def ah(name: str):
-      return (mod_h, entries[name]) if name in anyhit else None
-
-    sh_ch = (mod_h, entries["__closesthit__shadow_t"])
-
-    def pair(ch, *, base: str | None, is_=None):
-      cam_ah, sh_ah = (None, None) if base is None else (ah(base), ah(base + "_shadow"))
-      return [
-        self._group(ctx, _hitgroup(ch, ah=cam_ah, is_=is_[0] if is_ else None), types[0]),
-        self._group(ctx, _hitgroup(sh_ch, ah=sh_ah, is_=is_[1] if is_ else None), types[1]),
-      ]
-
-    hitgroups = pair((mod_h, entries["__closesthit__triangle"]), base="__anyhit__triangle")
-    curve_mod = curves_module(ctx, options) if scene.has_world_curves or scene.has_shared_curves else 0
-    for shared, kind in HitGroups.of(scene).members():
-      suffix = "_shared" if shared else ""
-      if kind == CURVES:
-        builtin = (curve_mod, None)
-        ch_curve = (mod_h, entries["__closesthit__curve" + suffix])
-        hitgroups += pair(ch_curve, base="__anyhit__curve" + suffix, is_=(builtin, builtin))
-      else:
-        cam_is, sh_is = (entries[intersection_name(kind, shared=shared, shadow=s)] for s in (False, True))
-        hitgroups += pair((mod_h, entries["__closesthit__custom"]), base=None, is_=((mod_h, cam_is), (mod_h, sh_is)))
-
-    self._ctx = ctx
+    misses, hitgroups = self._build_miss_and_hitgroups(
+      ctx, scene, self._module, options, entries, anyhit, has_shadow_ch=True, has_shadow_custom_is=True
+    )
     self._pco = options.pipeline
     self._raygens = raygens
     self._misses = misses
     self._hitgroups = hitgroups
-    # Pipelines are linked lazily on first launch of each raygen program.
-    self.pipelines: dict[str, OptixObject] = {}
-
     self._miss_record = _records(misses, self.device)
     self._hitgroup_records = _records(hitgroups, self.device)
     self._raygen_records = {name: _records([rg], self.device) for name, rg in raygens.items()}
-    header = api.SBT_RECORD_HEADER_SIZE
     self.sbts = {
-      name: api.ShaderBindingTable(
-        raygenRecord=address(rec),
-        missRecordBase=address(self._miss_record),
-        missRecordStrideInBytes=header,
-        missRecordCount=len(misses),
-        hitgroupRecordBase=address(self._hitgroup_records),
-        hitgroupRecordStrideInBytes=header,
-        hitgroupRecordCount=len(hitgroups),
-      )
+      name: self._make_sbt(rec, self._miss_record, len(misses), self._hitgroup_records, len(hitgroups))
       for name, rec in self._raygen_records.items()
     }
 
@@ -708,15 +860,8 @@ class OptixThinPipeline:
     if pipe is None:
       if device_caps(self.device).capturing():
         raise RuntimeError(f"thin OptiX pipeline {program} must be linked outside a capture first")
-      groups = [self._raygens[program], *self._misses, *self._hitgroups]
-      pipe = self._ctx.pipeline(self._pco, api.PipelineLinkOptions(maxTraceDepth=1), groups)
-      self._owned.append(pipe)
-      stack = api.accumulate_stack_sizes([g.handle for g in groups], pipe.handle)
-      dc_t, dc_s, cont = api.compute_stack_sizes(stack, 1, 0, 0)
-      set_stack_size(pipe, dc_t, dc_s, cont, 2)
+      pipe = self._link_pipeline(self._pco, [self._raygens[program], *self._misses, *self._hitgroups])
       self.pipelines[program] = pipe
-      # Pre-allocate the single-chunk capture params slot outside capture so the first CUDA-graph
-      # capture never calls `wp.zeros` mid-capture.
       cap_slot = (program, 1, -1, -1)
       if cap_slot not in self._params_buf:
         self._params_buf[cap_slot] = wp.zeros((1, self._params_size // 4), dtype=wp.uint32, device=self.device)
@@ -733,19 +878,13 @@ class OptixThinPipeline:
     if count <= 0:
       return
     self._ensure_pipeline(program)
-    chunks = [(first, min(MAX_LAUNCH, count - first)) for first in range(0, count, MAX_LAUNCH)]
+    nchunk = (count + MAX_LAUNCH - 1) // MAX_LAUNCH
     capturing = device_caps(self.device).capturing()
     if not capturing:
-      cap_slot = (program, len(chunks), -1, -1)
+      cap_slot = (program, nchunk, -1, -1)
       if cap_slot not in self._params_buf:
-        self._params_buf[cap_slot] = wp.zeros(
-          (len(chunks), self._params_size // 4), dtype=wp.uint32, device=self.device
-        )
-    slot = (
-      (program, len(chunks), -1, -1)
-      if capturing
-      else (program, len(chunks), params.world_offset, params.ray_offset)
-    )
+        self._params_buf[cap_slot] = wp.zeros((nchunk, self._params_size // 4), dtype=wp.uint32, device=self.device)
+    slot = (program, nchunk, -1, -1) if capturing else (program, nchunk, params.world_offset, params.ray_offset)
     buf = self._params_buf.get(slot)
     key = None if capturing else (struct_bytes(params), count)
     if key is not None and buf is not None and self._stored.get(slot) == key:
@@ -754,15 +893,14 @@ class OptixThinPipeline:
       words, nword, offset_word = params_lib.store_inputs(params)
       if buf is None:
         if not capturing and len(self._params_buf) >= 64:
-          # Evict stale non-capture chunk slots (e.g. after resolution changes) so VRAM stays O(1).
-          for k in [k for k in self._params_buf if k[2] != -1]:
+          for k in [k for k in self._params_buf if isinstance(k, tuple) and k[2] != -1]:
             self._params_buf.pop(k, None)
             self._stored.pop(k, None)
-        buf = self._params_buf[slot] = wp.zeros((len(chunks), nword), dtype=wp.uint32, device=self.device)
-      per = MAX_LAUNCH if len(chunks) > 1 else 0
+        buf = self._params_buf[slot] = wp.zeros((nchunk, nword), dtype=wp.uint32, device=self.device)
+      per = MAX_LAUNCH if nchunk > 1 else 0
       wp.launch(
         params_lib.store_words,
-        dim=(len(chunks), nword),
+        dim=(nchunk, nword),
         inputs=[words, nword, offset_word, wp.int64(per)],
         outputs=[buf],
         device=self.device,
@@ -778,125 +916,215 @@ class OptixThinPipeline:
     """Enqueues `optixLaunch` for `program` over `count` indices on `stream` (graph replay)."""
     if count <= 0:
       return
-    chunks = [(first, min(MAX_LAUNCH, count - first)) for first in range(0, count, MAX_LAUNCH)]
-    self._trace_slot(stream, program, count, (program, len(chunks), -1, -1))
+    nchunk = (count + MAX_LAUNCH - 1) // MAX_LAUNCH
+    self._trace_slot(stream, program, count, (program, nchunk, -1, -1))
 
   def _trace_slot(
     self, stream: wp.Stream, program: str, count: int, slot: tuple[str, int, int, int]
   ) -> None:
     """Enqueues `optixLaunch` using the device parameter buffer at `slot`."""
-    chunks = [(first, min(MAX_LAUNCH, count - first)) for first in range(0, count, MAX_LAUNCH)]
     buf = self._params_buf[slot]
     if buf.ptr is None:
       raise RuntimeError(f"Thin OptiX launch of {program} before params buffer allocation")
     if self._eager_slot == slot:
       self._eager_slot = None
     else:
-      # Graph replay (no preceding eager `launch`): captured copies overwrote device buffers.
       self._stored[slot] = None
-    launch_fn = api.table().optixLaunch
-    pipe_h = self.pipelines[program].handle
-    sbt_ref = ctypes.byref(self.sbts[program])
-    cu_stream = stream_handle(stream)
-    for c, (_first, n) in enumerate(chunks):
-      ptr = int(buf.ptr) + c * self._params_size
-      api.check(launch_fn(pipe_h, cu_stream, ptr, self._params_size, sbt_ref, n, 1, 1), "optixLaunch")
-
-  @property
-  def destroyed(self) -> bool:
-    """Whether this pipeline has been destroyed."""
-    return self._destroyed
-
-  def destroy(self) -> None:
-    """Releases pipeline and program groups (the shared thin OptiX module stays cached)."""
-    if self._destroyed:
-      return
-    self._destroyed = True
-    owned, self._owned = self._owned, []
-    for obj in reversed(owned):
-      try:
-        obj.destroy()
-      except Exception as e:  # noqa: BLE001
-        warnings.warn(f"destroying a thin OptiX object failed: {e}", stacklevel=2)
-    self.pipelines.clear()
-    self.sbts.clear()
-    self._raygen_records.clear()
-    self._params_buf.clear()
-    self._stored.clear()
-
-  def __del__(self) -> None:
-    """Shutdown-safe fallback cleanup if the owner did not call `destroy()` explicitly."""
-    if sys is None or sys.is_finalizing():
-      return
-    if not getattr(self, "_destroyed", True):
-      try:
-        self.destroy()
-      except Exception:  # noqa: BLE001
-        pass
+    self._dispatch_chunks(stream, program, count, buf)
 
 
-@final
-@dataclasses.dataclass(slots=True)
-class _FastModuleBundle:
-  """Per-`(max_registers, bound)` miss & hitgroup program groups and SBT tables for a scene."""
+class _OptixBoundPipelineBase(_OptixPipelineBase):
+  """Shared bound-value specialization, steady-state graph-capture skip, and replay base for
+  `OptixThinFastPipeline` and `OptixThinFastRichPipeline`."""
 
-  module: OptixObject
-  pco: api.PipelineCompileOptions
-  misses: list[OptixObject]
-  hitgroups: list[OptixObject]
-  miss_record: wp.array[wp.uint8, [int]]
-  hitgroup_records: wp.array[wp.uint8, [int]]
+  _label: str = "bound OptiX"
 
-
-def _locked_exposure_bound(
-  params: FastLaunchParams | RichLaunchParams,
-  bound_fn: Callable[..., BoundEntries],
-) -> BoundEntries:
-  """Computes the bound-value entries for the locked inline auto-exposure transition
-  (`skip_display: 1 -> 2`, `out.bits` clearing `OUT_HDR | OUT_HDR_SQRT` as in
-  `FrameContext.output_tables` / `RenderOutputs.struct`) without mutating `params`."""
-  old_skip = params.env.params.skip_display
-  old_bits = params.out.bits
-  try:
-    params.env.params.skip_display = 2
-    params.out.bits = old_bits & ~(OUT_HDR | OUT_HDR_SQRT)
-    return bound_fn(params)
-  finally:
-    params.env.params.skip_display = old_skip
-    params.out.bits = old_bits
-
-
-@final
-class OptixThinFastPipeline:
-  """Zero-NVRTC-recompile inline fast-path OptiX pipeline backed by the ONE process-cached fixed
-  `raywarp_optix_thin_fast` PTX (`_get_thin_fast_ptx`) and per-`(max_registers, bound)` OptiX
-  bound-value modules (`_get_thin_fast_module`).
-
-  Stores `FastLaunchParams` (`<= 7,800 B`, strictly below OptiX's `8,192 B` `PARAMS_LIMIT` cliff)
-  directly into broadcast `__constant__` launch parameters (zero global-memory struct indirection),
-  executing each eligible frame in ONE single `optixLaunch`.
-  """
-
-  def __init__(self, scene: accel.OptixScene, device: wp.Device) -> None:
-    """Loads the ONE fixed inline fast-path PTX and parses its entry table for `scene`."""
-    self.device = device
-    self.scene = scene
-    self._ctx = scene.ctx
-    self._destroyed = False
-    self._owned: list[OptixObject] = []
-    self._mod_bundles: dict[tuple[bool, int, BoundEntries], _FastModuleBundle] = {}
+  def __init__(self, scene: accel.OptixScene, device: wp.Device, params_size: int) -> None:
+    super().__init__(scene, device, params_size)
+    self._mod_bundles: dict[object, _FastModuleBundle] = {}
     self._raygens: dict[str, OptixObject] = {}
-    self.pipelines: dict[str, OptixObject] = {}
-    self.sbts: dict[str, api.ShaderBindingTable] = {}
-    self._raygen_records: dict[str, wp.array[wp.uint8, [int]]] = {}
-    self._params_size = thin_fast_programs.fast_params_size()
-    self._params_buf: dict[tuple[str, int], wp.array[wp.uint32, [int, int]]] = {}
-    self._stored: dict[tuple[str, int], tuple[bytes, int] | None] = {}
     self._captured_key: dict[tuple[str, int], tuple[bytes, int]] = {}
     self._captured_words: dict[tuple[str, int], tuple[object, int, int]] = {}
     self._rec_base: dict[str, str] = {}
-    self._eager_slot: tuple[str, int] | None = None
     self.last_token: str | None = None
+
+  @staticmethod
+  def variant_token(program: str, max_registers: int, bound: BoundEntries, *, suffix: str = "") -> str:
+    """Deterministic collision-free string token for `(program, max_registers, bound, suffix)`."""
+    digest = hashlib.blake2b(repr((max_registers, bound, suffix)).encode(), digest_size=8).hexdigest()
+    return f"{program}#{max_registers}#{digest}"
+
+  def _build_bound_bundle(
+    self,
+    mod: OptixObject,
+    record: ModuleRecord,
+    entries: dict[str, str],
+    anyhit: frozenset[str],
+    *,
+    has_shadow_ch: bool,
+    has_shadow_custom_is: bool,
+  ) -> _FastModuleBundle:
+    options = record_options(record, calls=())
+    misses, hitgroups = self._build_miss_and_hitgroups(
+      self._ctx,
+      self.scene,
+      mod,
+      options,
+      entries,
+      anyhit,
+      has_shadow_ch=has_shadow_ch,
+      has_shadow_custom_is=has_shadow_custom_is,
+    )
+    return _FastModuleBundle(
+      module=mod,
+      pco=options.pipeline,
+      misses=misses,
+      hitgroups=hitgroups,
+      miss_record=_records(misses, self.device),
+      hitgroup_records=_records(hitgroups, self.device),
+    )
+
+  def _link_bound_token(self, token: str, program: str, bundle: _FastModuleBundle, entries: dict[str, str]) -> None:
+    rg = self._group(self._ctx, _single(api.PROGRAM_GROUP_KIND_RAYGEN, bundle.module, entries[program]))
+    self._raygens[token] = rg
+    self.pipelines[token] = self._link_pipeline(bundle.pco, [rg, *bundle.misses, *bundle.hitgroups])
+    rg_rec = _records([rg], self.device)
+    self._raygen_records[token] = rg_rec
+    self.sbts[token] = self._make_sbt(
+      rg_rec, bundle.miss_record, len(bundle.misses), bundle.hitgroup_records, len(bundle.hitgroups)
+    )
+    slot = (token, 1)
+    if slot not in self._params_buf:
+      self._params_buf[slot] = wp.zeros((1, self._params_size // 4), dtype=wp.uint32, device=self.device)
+
+  def _launch_bound(
+    self,
+    program: str,
+    params: FastLaunchParams | RichLaunchParams,
+    count: int,
+    cut_fn: Callable[[ThinPipelineLike, str, int], None] | None,
+    *,
+    max_registers: int,
+    eff_bound: BoundEntries,
+    bound_fn: Callable[..., BoundEntries],
+    ensure_fn: Callable[[str, int, BoundEntries], str],
+    prelink_locked_exposure: bool,
+  ) -> None:
+    token = ensure_fn(program, max_registers, eff_bound)
+    self.last_token = token
+    capturing = device_caps(self.device).capturing()
+    nchunk = (count + MAX_LAUNCH - 1) // MAX_LAUNCH
+    if not capturing and prelink_locked_exposure and params.env.params.skip_display == 1:
+      locked_bound = _locked_exposure_bound(params, bound_fn)
+      locked_token = ensure_fn(program, max_registers, locked_bound)
+      locked_slot = (locked_token, nchunk)
+      if locked_slot not in self._params_buf:
+        self._params_buf[locked_slot] = wp.zeros((nchunk, self._params_size // 4), dtype=wp.uint32, device=self.device)
+    slot = (token, nchunk)
+    buf = self._params_buf.get(slot)
+    if buf is None:
+      if capturing:
+        raise RuntimeError(f"{self._label} params buffer for {slot} must be allocated outside a capture first")
+      buf = self._params_buf[slot] = wp.zeros((nchunk, self._params_size // 4), dtype=wp.uint32, device=self.device)
+
+    key = (struct_bytes(params), count)
+    launch_token = token
+    if not capturing:
+      if self._stored.get(slot) == key:
+        self._eager_slot = slot
+      else:
+        words, nword, offset_word = params_lib.store_inputs(params)
+        per = MAX_LAUNCH if nchunk > 1 else 0
+        wp.launch(
+          params_lib.store_words,
+          dim=(nchunk, nword),
+          inputs=[words, nword, offset_word, wp.int64(per)],
+          outputs=[buf],
+          device=self.device,
+        )
+        self._stored[slot] = key
+        self._eager_slot = slot
+    elif nchunk == 1 and self._stored.get(slot) == key and self._captured_key.get(slot) in (None, key):
+      self._captured_key[slot] = key
+      self._captured_words[slot] = params_lib.store_inputs(params)
+      self._eager_slot = None
+    else:
+      words, nword, offset_word = params_lib.store_inputs(params)
+      per = MAX_LAUNCH if nchunk > 1 else 0
+      wp.launch(
+        params_lib.store_words,
+        dim=(nchunk, nword),
+        inputs=[words, nword, offset_word, wp.int64(per)],
+        outputs=[buf],
+        device=self.device,
+      )
+      self._stored[slot] = None
+      self._eager_slot = None
+      if slot in self._captured_key:
+        rec_token = f"{token}#rec"
+        self.pipelines[rec_token] = self.pipelines[token]
+        self.sbts[rec_token] = self.sbts[token]
+        self._params_buf[(rec_token, nchunk)] = buf
+        self._rec_base[rec_token] = token
+        launch_token = rec_token
+
+    if cut_fn is not None and capturing:
+      cut_fn(self, launch_token, count)  # pyrefly: ignore[bad-argument-type]
+    else:
+      self._trace_slot(wp.get_stream(self.device), launch_token, count, (launch_token, nchunk))
+
+  def trace(self, stream: wp.Stream, program: str, count: int) -> None:
+    """Enqueues `optixLaunch` for variant token `program` over `count` threads on `stream`."""
+    if count <= 0:
+      return
+    nchunk = (count + MAX_LAUNCH - 1) // MAX_LAUNCH
+    self._trace_slot(stream, program, count, (program, nchunk))
+
+  def _trace_slot(self, stream: wp.Stream, token: str, count: int, slot: tuple[str, int]) -> None:
+    nchunk = (count + MAX_LAUNCH - 1) // MAX_LAUNCH
+    buf = self._params_buf[slot]
+    if buf.ptr is None:
+      raise RuntimeError(f"{self._label} launch of {token} before params buffer allocation")
+    if self._eager_slot == slot:
+      self._eager_slot = None
+    elif slot in self._captured_key:
+      cap_key = self._captured_key[slot]
+      if self._stored.get(slot) != cap_key:
+        words, nword, offset_word = self._captured_words[slot]
+        wp.launch(
+          params_lib.store_words,
+          dim=(1, nword),
+          inputs=[words, nword, offset_word, wp.int64(0)],
+          outputs=[buf],
+          device=self.device,
+          stream=stream,
+        )
+        self._stored[slot] = cap_key
+    else:
+      base_token = self._rec_base.get(token, token)
+      self._stored[(base_token, nchunk)] = None
+    self._dispatch_chunks(stream, token, count, buf)
+
+  def _clear_extra_state(self) -> None:
+    self._mod_bundles.clear()
+    self._raygens.clear()
+    self._captured_key.clear()
+    self._captured_words.clear()
+    self._rec_base.clear()
+    self.last_token = None
+
+
+@final
+class OptixThinFastPipeline(_OptixBoundPipelineBase):
+  """Zero-NVRTC-recompile inline fast-path OptiX pipeline backed by the fixed
+  `raywarp_optix_thin_fast` PTX and per-`(caps, max_registers, bound)` bound-value modules."""
+
+  _destroy_label = "inline fast OptiX"
+  _label = "Inline fast OptiX"
+
+  def __init__(self, scene: accel.OptixScene, device: wp.Device) -> None:
+    """Loads the fixed inline fast-path PTX and parses its entry table for `scene`."""
+    super().__init__(scene, device, thin_fast_programs.fast_params_size())
     self._ptx = _get_thin_fast_ptx(device)
     self._alpha_ptx: bytes | None = None
     self._alpha_entries: dict[str, str] | None = None
@@ -920,86 +1148,33 @@ class OptixThinFastPipeline:
       self._alpha_entries = entry_names(ptx, [FAST_ALPHA_TAIL, *self._shared_required])
     return self._alpha_ptx, self._alpha_entries
 
-  @staticmethod
-  def variant_token(program: str, max_registers: int, bound: BoundEntries) -> str:
-    """Deterministic collision-free string token for `(program, max_registers, bound)` (passed
-    through `cut_fn` to `trace(stream, token, count)` for exact CUDA-graph replay)."""
-    digest = hashlib.blake2b(repr((max_registers, bound)).encode(), digest_size=8).hexdigest()
-    return f"{program}#{max_registers}#{digest}"
-
-  def _group(self, ctx: DeviceContext, desc: api.ProgramGroupDesc, payload: api.PayloadType | None = None) -> OptixObject:
-    g = ctx.program_group(desc, payload)
-    self._owned.append(g)
-    return g
-
   def _ensure_module_bundle(
     self, max_registers: int, bound: BoundEntries, *, is_alpha: bool = False
   ) -> _FastModuleBundle:
-    """Lazily builds miss & hit-group program groups and SBT for `(is_alpha, regs, bound)`."""
     mkey = (is_alpha, max_registers, bound)
     bundle = self._mod_bundles.get(mkey)
     if bundle is not None:
       return bundle
     if device_caps(self.device).capturing():
       raise RuntimeError("inline fast OptiX module bundle must be built outside a capture first")
-    ctx = self._ctx
-    scene = self.scene
-    if is_alpha:
-      ptx, entries = self._ensure_alpha()
-    else:
-      ptx, entries = self._ptx, self._entries
+    ptx, entries = self._ensure_alpha() if is_alpha else (self._ptx, self._entries)
     mod = _get_thin_fast_module(
-      ctx, self.device, ptx, is_alpha=is_alpha, max_registers=max_registers, bound=bound
+      self._ctx, self.device, ptx, is_alpha=is_alpha, caps=self._caps, max_registers=max_registers, bound=bound
     )
-    record = fast_module_record(max_registers=max_registers, bound=bound)
-    options = record_options(record, calls=())
-    anyhit = self._anyhit
-    mod_h = mod.handle
-    types = options.module.payloadTypes
-
-    misses = [
-      self._group(ctx, _single(api.PROGRAM_GROUP_KIND_MISS, mod, entries["__miss__render"]), types[k])
-      for k in range(device_intrinsics.RAY_TYPES)
-    ]
-
-    def ah(name: str):
-      return (mod_h, entries[name]) if name in anyhit else None
-
-    def pair(ch, *, base: str | None, is_=None):
-      cam_ah, sh_ah = (None, None) if base is None else (ah(base), ah(base + "_shadow"))
-      return [
-        self._group(ctx, _hitgroup(ch, ah=cam_ah, is_=is_[0] if is_ else None), types[0]),
-        self._group(ctx, _hitgroup(None, ah=sh_ah, is_=is_[1] if is_ else None), types[1]),
-      ]
-
-    hitgroups = pair((mod_h, entries["__closesthit__triangle"]), base="__anyhit__triangle")
-    curve_mod = curves_module(ctx, options) if scene.has_world_curves or scene.has_shared_curves else 0
-    for shared, kind in HitGroups.of(scene).members():
-      suffix = "_shared" if shared else ""
-      if kind == CURVES:
-        builtin = (curve_mod, None)
-        ch_curve = (mod_h, entries["__closesthit__curve" + suffix])
-        hitgroups += pair(ch_curve, base="__anyhit__curve" + suffix, is_=(builtin, builtin))
-      else:
-        cam_is, sh_is = (entries[intersection_name(kind, shared=shared, shadow=s)] for s in (False, True))
-        hitgroups += pair((mod_h, entries["__closesthit__custom"]), base=None, is_=((mod_h, cam_is), (mod_h, sh_is)))
-
-    miss_record = _records(misses, self.device)
-    hitgroup_records = _records(hitgroups, self.device)
-    bundle = _FastModuleBundle(
-      module=mod,
-      pco=options.pipeline,
-      misses=misses,
-      hitgroups=hitgroups,
-      miss_record=miss_record,
-      hitgroup_records=hitgroup_records,
+    record = fast_module_record(
+      max_registers=max_registers,
+      bound=bound,
+      has_curves=self._caps[0],
+      has_custom=self._caps[1],
+      opacity_micromaps=self._caps[2],
+    )
+    bundle = self._build_bound_bundle(
+      mod, record, entries, self._anyhit, has_shadow_ch=False, has_shadow_custom_is=True
     )
     self._mod_bundles[mkey] = bundle
     return bundle
 
   def _ensure_pipeline(self, program: str, max_registers: int, bound: BoundEntries) -> str:
-    """Lazily links the bound OptiX pipeline & SBT for `(program, max_registers, bound)` and
-    returns its variant token."""
     token = self.variant_token(program, max_registers, bound)
     if token not in self.pipelines:
       if device_caps(self.device).capturing():
@@ -1008,33 +1183,7 @@ class OptixThinFastPipeline:
       bundle = self._ensure_module_bundle(max_registers, bound, is_alpha=is_alpha)
       entries = self._alpha_entries if is_alpha else self._entries
       assert entries is not None
-      rg = self._group(
-        self._ctx, _single(api.PROGRAM_GROUP_KIND_RAYGEN, bundle.module, entries[program])
-      )
-      self._raygens[token] = rg
-      groups = [rg, *bundle.misses, *bundle.hitgroups]
-      pipe = self._ctx.pipeline(bundle.pco, api.PipelineLinkOptions(maxTraceDepth=1), groups)
-      self._owned.append(pipe)
-      stack = api.accumulate_stack_sizes([g.handle for g in groups], pipe.handle)
-      dc_t, dc_s, cont = api.compute_stack_sizes(stack, 1, 0, 0)
-      set_stack_size(pipe, dc_t, dc_s, cont, 2)
-      self.pipelines[token] = pipe
-
-      rg_rec = _records([rg], self.device)
-      self._raygen_records[token] = rg_rec
-      header = api.SBT_RECORD_HEADER_SIZE
-      self.sbts[token] = api.ShaderBindingTable(
-        raygenRecord=address(rg_rec),
-        missRecordBase=address(bundle.miss_record),
-        missRecordStrideInBytes=header,
-        missRecordCount=len(bundle.misses),
-        hitgroupRecordBase=address(bundle.hitgroup_records),
-        hitgroupRecordStrideInBytes=header,
-        hitgroupRecordCount=len(bundle.hitgroups),
-      )
-      slot = (token, 1)
-      if slot not in self._params_buf:
-        self._params_buf[slot] = wp.zeros((1, self._params_size // 4), dtype=wp.uint32, device=self.device)
+      self._link_bound_token(token, program, bundle, entries)
     return token
 
   def launch(
@@ -1048,204 +1197,49 @@ class OptixThinFastPipeline:
     bound: BoundEntries | None = None,
     prelink_locked_exposure: bool = True,
   ) -> None:
-    """Stores direct `__constant__` `FastLaunchParams` (cached when unchanged) and launches the
-    bound `(program, max_registers, bound)` variant over `count` threads in one `optixLaunch`."""
+    """Stores direct `__constant__` `FastLaunchParams` (cached when unchanged) and launches."""
     if count <= 0:
       return
     eff_bound = fast_bound_entries(params) if bound is None else bound
-    token = self._ensure_pipeline(program, max_registers, eff_bound)
-    self.last_token = token
-    capturing = device_caps(self.device).capturing()
-
-    chunks = [(first, min(MAX_LAUNCH, count - first)) for first in range(0, count, MAX_LAUNCH)]
-    if not capturing and prelink_locked_exposure and int(params.env.params.skip_display) == 1:
-      locked_bound = _locked_exposure_bound(params, fast_bound_entries)
-      locked_token = self._ensure_pipeline(program, max_registers, locked_bound)
-      locked_slot = (locked_token, len(chunks))
-      if locked_slot not in self._params_buf:
-        self._params_buf[locked_slot] = wp.zeros(
-          (len(chunks), self._params_size // 4), dtype=wp.uint32, device=self.device
-        )
-    slot = (token, len(chunks))
-    buf = self._params_buf.get(slot)
-    if buf is None:
-      if capturing:
-        raise RuntimeError(f"inline fast OptiX params buffer for {slot} must be allocated outside a capture first")
-      buf = self._params_buf[slot] = wp.zeros((len(chunks), self._params_size // 4), dtype=wp.uint32, device=self.device)
-
-    key = (struct_bytes(params), count)
-    launch_token = token
-    if not capturing:
-      if self._stored.get(slot) == key:
-        self._eager_slot = slot
-      else:
-        words, nword, offset_word = params_lib.store_inputs(params)
-        per = MAX_LAUNCH if len(chunks) > 1 else 0
-        wp.launch(
-          params_lib.store_words,
-          dim=(len(chunks), nword),
-          inputs=[words, nword, offset_word, wp.int64(per)],
-          outputs=[buf],
-          device=self.device,
-        )
-        self._stored[slot] = key
-        self._eager_slot = slot
-    elif len(chunks) == 1 and self._stored.get(slot) == key and self._captured_key.get(slot) in (None, key):
-      # Single-chunk steady-state capture: `buf` already holds exact `params` from the eager frame
-      # before capture — skip recording `store_words` into the CUDA graph!
-      self._captured_key[slot] = key
-      self._captured_words[slot] = params_lib.store_inputs(params)
-      self._eager_slot = None
-    else:
-      words, nword, offset_word = params_lib.store_inputs(params)
-      per = MAX_LAUNCH if len(chunks) > 1 else 0
-      wp.launch(
-        params_lib.store_words,
-        dim=(len(chunks), nword),
-        inputs=[words, nword, offset_word, wp.int64(per)],
-        outputs=[buf],
-        device=self.device,
-      )
-      self._stored[slot] = None
-      self._eager_slot = None
-      if slot in self._captured_key:
-        # A second graph with distinct params shares this slot: alias its replay token so its
-        # recorded `store_words` is never overwritten by the first graph's restore path.
-        rec_token = f"{token}#rec"
-        self.pipelines[rec_token] = self.pipelines[token]
-        self.sbts[rec_token] = self.sbts[token]
-        self._params_buf[(rec_token, len(chunks))] = buf
-        self._rec_base[rec_token] = token
-        launch_token = rec_token
-
-    if cut_fn is not None and capturing:
-      cut_fn(self, launch_token, count)
-    else:
-      self._trace_slot(wp.get_stream(self.device), launch_token, count, (launch_token, len(chunks)))
-
-  def trace(self, stream: wp.Stream, program: str, count: int) -> None:
-    """Enqueues `optixLaunch` for variant token `program` over `count` threads on `stream`
-    (CUDA-graph replay)."""
-    if count <= 0:
-      return
-    chunks = [(first, min(MAX_LAUNCH, count - first)) for first in range(0, count, MAX_LAUNCH)]
-    self._trace_slot(stream, program, count, (program, len(chunks)))
-
-  def _trace_slot(self, stream: wp.Stream, token: str, count: int, slot: tuple[str, int]) -> None:
-    chunks = [(first, min(MAX_LAUNCH, count - first)) for first in range(0, count, MAX_LAUNCH)]
-    buf = self._params_buf[slot]
-    if buf.ptr is None:
-      raise RuntimeError(f"Inline fast OptiX launch of {token} before params buffer allocation")
-    if self._eager_slot == slot:
-      self._eager_slot = None
-    elif slot in self._captured_key:
-      cap_key = self._captured_key[slot]
-      if self._stored.get(slot) != cap_key:
-        words, nword, offset_word = self._captured_words[slot]
-        wp.launch(
-          params_lib.store_words,
-          dim=(1, nword),
-          inputs=[words, nword, offset_word, wp.int64(0)],
-          outputs=[buf],
-          device=self.device,
-          stream=stream,
-        )
-        self._stored[slot] = cap_key
-    else:
-      base_token = self._rec_base.get(token, token)
-      self._stored[(base_token, len(chunks))] = None
-    launch_fn = api.table().optixLaunch
-    pipe_h = self.pipelines[token].handle
-    sbt_ref = ctypes.byref(self.sbts[token])
-    cu_stream = stream_handle(stream)
-    for c, (_first, n) in enumerate(chunks):
-      ptr = int(buf.ptr) + c * self._params_size
-      api.check(launch_fn(pipe_h, cu_stream, ptr, self._params_size, sbt_ref, n, 1, 1), "optixLaunch")
-
-  @property
-  def destroyed(self) -> bool:
-    """Whether this pipeline has been destroyed."""
-    return self._destroyed
-
-  def destroy(self) -> None:
-    """Releases pipelines and program groups (the shared bound OptiX modules stay cached)."""
-    if self._destroyed:
-      return
-    self._destroyed = True
-    owned, self._owned = self._owned, []
-    for obj in reversed(owned):
-      try:
-        obj.destroy()
-      except Exception as e:  # noqa: BLE001
-        warnings.warn(f"destroying an inline fast OptiX object failed: {e}", stacklevel=2)
-    self._mod_bundles.clear()
-    self._raygens.clear()
-    self.pipelines.clear()
-    self.sbts.clear()
-    self._raygen_records.clear()
-    self._params_buf.clear()
-    self._stored.clear()
-    self._captured_key.clear()
-    self._captured_words.clear()
-    self._rec_base.clear()
-    self.last_token = None
-
-  def __del__(self) -> None:
-    """Shutdown-safe fallback cleanup if the owner did not call `destroy()` explicitly."""
-    if sys is None or sys.is_finalizing():
-      return
-    if not getattr(self, "_destroyed", True):
-      try:
-        self.destroy()
-      except Exception:  # noqa: BLE001
-        pass
+    self._launch_bound(
+      program,
+      params,
+      count,
+      cut_fn,
+      max_registers=max_registers,
+      eff_bound=eff_bound,
+      bound_fn=fast_bound_entries,
+      ensure_fn=self._ensure_pipeline,
+      prelink_locked_exposure=prelink_locked_exposure,
+    )
 
 
 @final
-class OptixThinFastRichPipeline:
-  """Zero-NVRTC-recompile LAZY rich companion OptiX pipeline backed by the ONE process-cached
-  `raywarp_optix_thin_fast_rich` PTX (`_get_thin_fast_rich_ptx`) and per-`(max_registers, bound)`
-  OptiX bound-value modules (`_get_thin_fast_rich_module`).
+class OptixThinFastRichPipeline(_OptixBoundPipelineBase):
+  """Zero-NVRTC-recompile LAZY rich companion OptiX pipeline backed by split per-kind PTXs
+  (`refl`/`glass`/`glass_opaque`/`spp`/`bounce`/`glass_bounce`, isotropic by default; 16-tap
+  anisotropic compiled lazily when `aniso=True`) and per-`(caps, regs, bound)` modules."""
 
-  NEVER instantiated or compiled when running core 1-SPP opaque pinhole `FAST`. Serves `BALANCED`
-  1-bounce dominant reflections, `QUALITY` glass/translucent layers, thread-per-sample multi-SPP,
-  non-pinhole cameras (`DISTORTION`/fisheye), extra AOVs, and TAA motion with full `RenderGraph`
-  capture & replay.
-  """
+  _destroy_label = "lazy rich OptiX"
+  _label = "Lazy rich OptiX"
 
   def __init__(self, scene: accel.OptixScene, device: wp.Device) -> None:
-    """Initializes the lazy per-kind (`refl` / `glass` / `spp`) rich companion pipeline (compiles
-    ZERO PTX until a specific raygen kind is launched)."""
-    self.device = device
-    self.scene = scene
-    self._ctx = scene.ctx
-    self._destroyed = False
-    self._owned: list[OptixObject] = []
-    self._mod_bundles: dict[tuple[RichKind, int, BoundEntries], _FastModuleBundle] = {}
-    self._raygens: dict[str, OptixObject] = {}
-    self.pipelines: dict[str, OptixObject] = {}
-    self.sbts: dict[str, api.ShaderBindingTable] = {}
-    self._raygen_records: dict[str, wp.array[wp.uint8, [int]]] = {}
-    self._params_size = thin_fast_rich_programs.rich_params_size()
-    self._params_buf: dict[tuple[str, int], wp.array[wp.uint32, [int, int]]] = {}
-    self._stored: dict[tuple[str, int], tuple[bytes, int] | None] = {}
-    self._captured_key: dict[tuple[str, int], tuple[bytes, int]] = {}
-    self._captured_words: dict[tuple[str, int], tuple[object, int, int]] = {}
-    self._rec_base: dict[str, str] = {}
-    self._eager_slot: tuple[str, int] | None = None
-    self.last_token: str | None = None
-    self._ptx_by_kind: dict[RichKind, bytes] = {}
-    self._entries_by_kind: dict[RichKind, dict[str, str]] = {}
+    """Initializes the lazy per-kind rich companion pipeline (compiles ZERO PTX until launched)."""
+    super().__init__(scene, device, thin_fast_rich_programs.rich_params_size())
+    self._ptx_by_kind: dict[tuple[RichKind, bool], bytes] = {}
+    self._entries_by_kind: dict[tuple[RichKind, bool], dict[str, str]] = {}
 
-  def _ensure_kind(self, kind: RichKind) -> tuple[bytes, dict[str, str]]:
-    """Lazily compiles/caches the split PTX and parses its entry names for `kind` only."""
-    ptx = self._ptx_by_kind.get(kind)
-    entries = self._entries_by_kind.get(kind)
+  def _ensure_kind(self, kind: RichKind, *, aniso: bool = False) -> tuple[bytes, dict[str, str]]:
+    """Lazily compiles/caches the split PTX and parses its entry names for `(kind, aniso)`."""
+    use_aniso = aniso and kind not in (RICH_KIND_BOUNCE, RICH_KIND_GLASS_BOUNCE)
+    kkey = (kind, use_aniso)
+    ptx = self._ptx_by_kind.get(kkey)
+    entries = self._entries_by_kind.get(kkey)
     if ptx is not None and entries is not None:
       return ptx, entries
     if device_caps(self.device).capturing():
       raise RuntimeError(f"lazy rich OptiX PTX ({kind}) must be compiled outside a capture first")
-    ptx = _get_thin_fast_rich_ptx(self.device, kind)
+    ptx = _get_thin_fast_rich_ptx(self.device, kind, aniso=use_aniso)
     has_shadow_ray = kind in (RICH_KIND_GLASS, RICH_KIND_GLASS_OPAQUE, RICH_KIND_GLASS_BOUNCE)
     custom_shadows = (False, True) if has_shadow_ray else (False,)
     required = [RICH_RAYGEN_BY_KIND[kind], "__miss__render", "__closesthit__triangle", "__closesthit__custom"]
@@ -1258,117 +1252,61 @@ class OptixThinFastRichPipeline:
         required += [intersection_name(hkind, shared=shared, shadow=s) for s in custom_shadows]
     required += sorted(rich_anyhit_programs(kind))
     entries = entry_names(ptx, required)
-    self._ptx_by_kind[kind] = ptx
-    self._entries_by_kind[kind] = entries
+    self._ptx_by_kind[kkey] = ptx
+    self._entries_by_kind[kkey] = entries
     return ptx, entries
 
-  @staticmethod
-  def variant_token(program: str, max_registers: int, bound: BoundEntries) -> str:
-    """Deterministic collision-free string token for `(program, max_registers, bound)`."""
-    digest = hashlib.blake2b(repr((max_registers, bound)).encode(), digest_size=8).hexdigest()
-    return f"{program}#{max_registers}#{digest}"
-
-  def _group(self, ctx: DeviceContext, desc: api.ProgramGroupDesc, payload: api.PayloadType | None = None) -> OptixObject:
-    g = ctx.program_group(desc, payload)
-    self._owned.append(g)
-    return g
-
-  def _ensure_module_bundle(self, kind: RichKind, max_registers: int, bound: BoundEntries) -> _FastModuleBundle:
-    """Lazily builds miss & hit-group program groups and SBT for `(kind, max_registers, bound)`."""
-    mkey = (kind, max_registers, bound)
+  def _ensure_module_bundle(
+    self, kind: RichKind, max_registers: int, bound: BoundEntries, *, aniso: bool = False
+  ) -> _FastModuleBundle:
+    use_aniso = aniso and kind not in (RICH_KIND_BOUNCE, RICH_KIND_GLASS_BOUNCE)
+    mkey = (kind, use_aniso, max_registers, bound)
     bundle = self._mod_bundles.get(mkey)
     if bundle is not None:
       return bundle
     if device_caps(self.device).capturing():
       raise RuntimeError("lazy rich OptiX module bundle must be built outside a capture first")
-    ctx = self._ctx
-    scene = self.scene
-    ptx, entries = self._ensure_kind(kind)
-    mod = _get_thin_fast_rich_module(ctx, self.device, ptx, kind=kind, max_registers=max_registers, bound=bound)
-    record = rich_module_record(max_registers=max_registers, bound=bound)
-    options = record_options(record, calls=())
-    anyhit = rich_anyhit_programs(kind)
+    ptx, entries = self._ensure_kind(kind, aniso=use_aniso)
+    mod = _get_thin_fast_rich_module(
+      self._ctx,
+      self.device,
+      ptx,
+      kind=kind,
+      aniso=use_aniso,
+      caps=self._caps,
+      max_registers=max_registers,
+      bound=bound,
+    )
+    record = rich_module_record(
+      max_registers=max_registers,
+      bound=bound,
+      has_curves=self._caps[0],
+      has_custom=self._caps[1],
+      opacity_micromaps=self._caps[2],
+    )
     has_shadow_ray = kind in (RICH_KIND_GLASS, RICH_KIND_GLASS_OPAQUE, RICH_KIND_GLASS_BOUNCE)
-    mod_h = mod.handle
-    types = options.module.payloadTypes
-
-    misses = [
-      self._group(ctx, _single(api.PROGRAM_GROUP_KIND_MISS, mod, entries["__miss__render"]), types[k])
-      for k in range(device_intrinsics.RAY_TYPES)
-    ]
-
-    def ah(name: str):
-      return (mod_h, entries[name]) if name in anyhit else None
-
-    sh_ch = (mod_h, entries["__closesthit__shadow_t"]) if has_shadow_ray else None
-
-    def pair(ch, *, base: str | None, is_=None):
-      cam_ah, sh_ah = (None, None) if base is None else (ah(base), ah(base + "_shadow"))
-      return [
-        self._group(ctx, _hitgroup(ch, ah=cam_ah, is_=is_[0] if is_ else None), types[0]),
-        self._group(ctx, _hitgroup(sh_ch, ah=sh_ah, is_=is_[1] if is_ else None), types[1]),
-      ]
-
-    hitgroups = pair((mod_h, entries["__closesthit__triangle"]), base="__anyhit__triangle")
-    curve_mod = curves_module(ctx, options) if scene.has_world_curves or scene.has_shared_curves else 0
-    for shared, hkind in HitGroups.of(scene).members():
-      suffix = "_shared" if shared else ""
-      if hkind == CURVES:
-        builtin = (curve_mod, None)
-        ch_curve = (mod_h, entries["__closesthit__curve" + suffix])
-        hitgroups += pair(ch_curve, base="__anyhit__curve" + suffix, is_=(builtin, builtin))
-      else:
-        cam_is = (mod_h, entries[intersection_name(hkind, shared=shared, shadow=False)])
-        sh_is = (mod_h, entries[intersection_name(hkind, shared=shared, shadow=True)]) if has_shadow_ray else None
-        hitgroups += pair((mod_h, entries["__closesthit__custom"]), base=None, is_=(cam_is, sh_is))
-
-    miss_record = _records(misses, self.device)
-    hitgroup_records = _records(hitgroups, self.device)
-    bundle = _FastModuleBundle(
-      module=mod,
-      pco=options.pipeline,
-      misses=misses,
-      hitgroups=hitgroups,
-      miss_record=miss_record,
-      hitgroup_records=hitgroup_records,
+    bundle = self._build_bound_bundle(
+      mod,
+      record,
+      entries,
+      rich_anyhit_programs(kind),
+      has_shadow_ch=has_shadow_ray,
+      has_shadow_custom_is=has_shadow_ray,
     )
     self._mod_bundles[mkey] = bundle
     return bundle
 
-  def _ensure_pipeline(self, program: str, max_registers: int, bound: BoundEntries) -> str:
-    """Lazily links the bound OptiX pipeline & SBT for `(program, max_registers, bound)`."""
-    token = self.variant_token(program, max_registers, bound)
+  def _ensure_pipeline(
+    self, program: str, max_registers: int, bound: BoundEntries, *, aniso: bool = False
+  ) -> str:
+    kind = rich_kind_for_program(program)
+    use_aniso = aniso and kind not in (RICH_KIND_BOUNCE, RICH_KIND_GLASS_BOUNCE)
+    token = self.variant_token(program, max_registers, bound, suffix="aniso" if use_aniso else "")
     if token not in self.pipelines:
       if device_caps(self.device).capturing():
         raise RuntimeError(f"lazy rich OptiX pipeline {program} must be linked outside a capture first")
-      kind = rich_kind_for_program(program)
-      bundle = self._ensure_module_bundle(kind, max_registers, bound)
-      entries = self._entries_by_kind[kind]
-      rg = self._group(self._ctx, _single(api.PROGRAM_GROUP_KIND_RAYGEN, bundle.module, entries[program]))
-      self._raygens[token] = rg
-      groups = [rg, *bundle.misses, *bundle.hitgroups]
-      pipe = self._ctx.pipeline(bundle.pco, api.PipelineLinkOptions(maxTraceDepth=1), groups)
-      self._owned.append(pipe)
-      stack = api.accumulate_stack_sizes([g.handle for g in groups], pipe.handle)
-      dc_t, dc_s, cont = api.compute_stack_sizes(stack, 1, 0, 0)
-      set_stack_size(pipe, dc_t, dc_s, cont, 2)
-      self.pipelines[token] = pipe
-
-      rg_rec = _records([rg], self.device)
-      self._raygen_records[token] = rg_rec
-      header = api.SBT_RECORD_HEADER_SIZE
-      self.sbts[token] = api.ShaderBindingTable(
-        raygenRecord=address(rg_rec),
-        missRecordBase=address(bundle.miss_record),
-        missRecordStrideInBytes=header,
-        missRecordCount=len(bundle.misses),
-        hitgroupRecordBase=address(bundle.hitgroup_records),
-        hitgroupRecordStrideInBytes=header,
-        hitgroupRecordCount=len(bundle.hitgroups),
-      )
-      slot = (token, 1)
-      if slot not in self._params_buf:
-        self._params_buf[slot] = wp.zeros((1, self._params_size // 4), dtype=wp.uint32, device=self.device)
+      bundle = self._ensure_module_bundle(kind, max_registers, bound, aniso=use_aniso)
+      self._link_bound_token(token, program, bundle, self._entries_by_kind[(kind, use_aniso)])
     return token
 
   def launch(
@@ -1381,154 +1319,23 @@ class OptixThinFastRichPipeline:
     max_registers: int = RICH_MAX_REGISTERS,
     bound: BoundEntries | None = None,
     prelink_locked_exposure: bool = True,
+    aniso: bool = False,
   ) -> None:
-    """Stores direct `__constant__` `RichLaunchParams` (cached when unchanged) and launches the
-    bound `(program, max_registers, bound)` variant over `count` threads."""
+    """Stores direct `__constant__` `RichLaunchParams` (cached when unchanged) and launches."""
     if count <= 0:
       return
     eff_bound = rich_bound_entries(params) if bound is None else bound
-    token = self._ensure_pipeline(program, max_registers, eff_bound)
-    self.last_token = token
-    capturing = device_caps(self.device).capturing()
-
-    chunks = [(first, min(MAX_LAUNCH, count - first)) for first in range(0, count, MAX_LAUNCH)]
-    if not capturing and prelink_locked_exposure and int(params.env.params.skip_display) == 1:
-      locked_bound = _locked_exposure_bound(params, rich_bound_entries)
-      locked_token = self._ensure_pipeline(program, max_registers, locked_bound)
-      locked_slot = (locked_token, len(chunks))
-      if locked_slot not in self._params_buf:
-        self._params_buf[locked_slot] = wp.zeros(
-          (len(chunks), self._params_size // 4), dtype=wp.uint32, device=self.device
-        )
-    slot = (token, len(chunks))
-    buf = self._params_buf.get(slot)
-    if buf is None:
-      if capturing:
-        raise RuntimeError(f"lazy rich OptiX params buffer for {slot} must be allocated outside a capture first")
-      buf = self._params_buf[slot] = wp.zeros((len(chunks), self._params_size // 4), dtype=wp.uint32, device=self.device)
-
-    key = (struct_bytes(params), count)
-    launch_token = token
-    if not capturing:
-      if self._stored.get(slot) == key:
-        self._eager_slot = slot
-      else:
-        words, nword, offset_word = params_lib.store_inputs(params)
-        per = MAX_LAUNCH if len(chunks) > 1 else 0
-        wp.launch(
-          params_lib.store_words,
-          dim=(len(chunks), nword),
-          inputs=[words, nword, offset_word, wp.int64(per)],
-          outputs=[buf],
-          device=self.device,
-        )
-        self._stored[slot] = key
-        self._eager_slot = slot
-    elif len(chunks) == 1 and self._stored.get(slot) == key and self._captured_key.get(slot) in (None, key):
-      self._captured_key[slot] = key
-      self._captured_words[slot] = params_lib.store_inputs(params)
-      self._eager_slot = None
-    else:
-      words, nword, offset_word = params_lib.store_inputs(params)
-      per = MAX_LAUNCH if len(chunks) > 1 else 0
-      wp.launch(
-        params_lib.store_words,
-        dim=(len(chunks), nword),
-        inputs=[words, nword, offset_word, wp.int64(per)],
-        outputs=[buf],
-        device=self.device,
-      )
-      self._stored[slot] = None
-      self._eager_slot = None
-      if slot in self._captured_key:
-        rec_token = f"{token}#rec"
-        self.pipelines[rec_token] = self.pipelines[token]
-        self.sbts[rec_token] = self.sbts[token]
-        self._params_buf[(rec_token, len(chunks))] = buf
-        self._rec_base[rec_token] = token
-        launch_token = rec_token
-
-    if cut_fn is not None and capturing:
-      cut_fn(self, launch_token, count)
-    else:
-      self._trace_slot(wp.get_stream(self.device), launch_token, count, (launch_token, len(chunks)))
-
-  def trace(self, stream: wp.Stream, program: str, count: int) -> None:
-    """Enqueues `optixLaunch` for variant token `program` over `count` threads on `stream`
-    (CUDA-graph replay)."""
-    if count <= 0:
-      return
-    chunks = [(first, min(MAX_LAUNCH, count - first)) for first in range(0, count, MAX_LAUNCH)]
-    self._trace_slot(stream, program, count, (program, len(chunks)))
-
-  def _trace_slot(self, stream: wp.Stream, token: str, count: int, slot: tuple[str, int]) -> None:
-    chunks = [(first, min(MAX_LAUNCH, count - first)) for first in range(0, count, MAX_LAUNCH)]
-    buf = self._params_buf[slot]
-    if buf.ptr is None:
-      raise RuntimeError(f"Lazy rich OptiX launch of {token} before params buffer allocation")
-    if self._eager_slot == slot:
-      self._eager_slot = None
-    elif slot in self._captured_key:
-      cap_key = self._captured_key[slot]
-      if self._stored.get(slot) != cap_key:
-        words, nword, offset_word = self._captured_words[slot]
-        wp.launch(
-          params_lib.store_words,
-          dim=(1, nword),
-          inputs=[words, nword, offset_word, wp.int64(0)],
-          outputs=[buf],
-          device=self.device,
-          stream=stream,
-        )
-        self._stored[slot] = cap_key
-    else:
-      base_token = self._rec_base.get(token, token)
-      self._stored[(base_token, len(chunks))] = None
-    launch_fn = api.table().optixLaunch
-    pipe_h = self.pipelines[token].handle
-    sbt_ref = ctypes.byref(self.sbts[token])
-    cu_stream = stream_handle(stream)
-    for c, (_first, n) in enumerate(chunks):
-      ptr = int(buf.ptr) + c * self._params_size
-      api.check(launch_fn(pipe_h, cu_stream, ptr, self._params_size, sbt_ref, n, 1, 1), "optixLaunch")
-
-  @property
-  def destroyed(self) -> bool:
-    """Whether this pipeline has been destroyed."""
-    return self._destroyed
-
-  def destroy(self) -> None:
-    """Releases pipelines and program groups (the shared bound OptiX modules stay cached)."""
-    if self._destroyed:
-      return
-    self._destroyed = True
-    owned, self._owned = self._owned, []
-    for obj in reversed(owned):
-      try:
-        obj.destroy()
-      except Exception as e:  # noqa: BLE001
-        warnings.warn(f"destroying a lazy rich OptiX object failed: {e}", stacklevel=2)
-    self._mod_bundles.clear()
-    self._raygens.clear()
-    self.pipelines.clear()
-    self.sbts.clear()
-    self._raygen_records.clear()
-    self._params_buf.clear()
-    self._stored.clear()
-    self._captured_key.clear()
-    self._captured_words.clear()
-    self._rec_base.clear()
-    self.last_token = None
-
-  def __del__(self) -> None:
-    """Shutdown-safe fallback cleanup if the owner did not call `destroy()` explicitly."""
-    if sys is None or sys.is_finalizing():
-      return
-    if not getattr(self, "_destroyed", True):
-      try:
-        self.destroy()
-      except Exception:  # noqa: BLE001
-        pass
+    self._launch_bound(
+      program,
+      params,
+      count,
+      cut_fn,
+      max_registers=max_registers,
+      eff_bound=eff_bound,
+      bound_fn=rich_bound_entries,
+      ensure_fn=lambda prog, regs, bnd: self._ensure_pipeline(prog, regs, bnd, aniso=aniso),
+      prelink_locked_exposure=prelink_locked_exposure,
+    )
 
 
 @final
@@ -1576,6 +1383,9 @@ class OptixThinTracer:
     self._dummy_rs_pos = wp.zeros(1, dtype=wp.vec3, device=device)
     self._dummy_rs_rot = wp.zeros(1, dtype=wp.mat33, device=device)
     self._thin_geo_cache: tuple[int, int, int, int, int, ThinGeo] | None = None
+    # Steady-state eager `LaunchParams` caches (AR-5 #10: skips ~475-537 us/frame struct rebuild).
+    self._fast_params_cache: tuple[tuple[object, ...], FastLaunchParams, BoundEntries, int, tuple[object, ...]] | None = None
+    self._rich_params_cache: tuple[tuple[object, ...], RichLaunchParams, BoundEntries, int, tuple[object, ...]] | None = None
 
   def pipeline(self) -> OptixThinPipeline:
     """Returns (lazily building if needed) the thin OptiX pipeline."""
@@ -1684,8 +1494,7 @@ class OptixThinTracer:
     glass: bool,
     glass_accum_floats: int,
   ) -> _OptixReflQueueBufs:
-    """Returns reusable compacted 2-pass OptiX reflection queue buffers (zero steady-state
-    allocations; CUDA-graph safe)."""
+    """Returns reusable compacted 2-pass OptiX reflection queue buffers."""
     cap = max(needed_rays, 1)
     res_cap = max(needed_res, 1)
     g_floats = max(glass_accum_floats, 4) if glass else 4
@@ -1771,8 +1580,7 @@ class OptixThinTracer:
   def _ensure_glass_queue(
     self, needed: int, *, shared_count: wp.array1d[int] | None = None
   ) -> tuple[wp.array1d[int], wp.array1d[wp.uint64]]:
-    """Returns `(count_arr, ptrs_arr)` for K030 compacted glass continuation (zero steady-state
-    allocations; CUDA-graph safe)."""
+    """Returns `(count_arr, ptrs_arr)` for K030 compacted glass continuation."""
     cap = max(needed, 1)
     slots = self._glass_queue_slots
     if slots is None or int(slots.shape[0]) < cap:
@@ -1782,7 +1590,7 @@ class OptixThinTracer:
       self._glass_queue_slots = slots
     if shared_count is not None:
       cnt_arr = shared_count
-      cnt_ptr = int(shared_count.ptr or 0) + 8  # count[2]
+      cnt_ptr = int(shared_count.ptr or 0) + 8
     else:
       if self._glass_queue_count is None:
         if device_caps(self.device).capturing():
@@ -1842,7 +1650,7 @@ class OptixThinTracer:
     if cb is not None:
       p.closest_batch = cb
     if sq is not None:
-      p.shadow_batch = sq
+      p.shadow_batch = thin_shadow_batch_from(sq)
     p.offset = wp.int64(0)
     p.world_offset = chunk.world_offset
     p.chunk_worlds = chunk.chunk_worlds
@@ -1907,7 +1715,7 @@ class OptixThinTracer:
     )
     pipe.launch(THIN_SHADOW_BATCH, p, n, self.cut_fn)
 
-  def render_inline_fast(  # noqa: PLR0915 (populates direct __constant__ FastLaunchParams)
+  def render_inline_fast(  # noqa: PLR0915 (populates/caches direct __constant__ FastLaunchParams)
     self,
     ctx: FrameContext,
     geo: WavefrontGeo,
@@ -1925,7 +1733,7 @@ class OptixThinTracer:
   ) -> None:
     """Renders one core 1-SPP pinhole PBR (opaque or simple non-refractive alpha-blend, or
     geometry-only depth/seg) frame in ONE single bound `optixLaunch` via `raywarp_optix_thin_fast`
-    (never touches `thin_fast_rich`)."""
+    (never touches `thin_fast_rich`). Caches steady-state `FastLaunchParams` across eager frames."""
     pipe = self.fast_pipeline()
     sc = self.scene
     ncam = int(cams.nrender)
@@ -1940,77 +1748,127 @@ class OptixThinTracer:
     if alpha_blend:
       flags |= FAST_ALPHA_BLEND
 
-    p = FastLaunchParams()
-    p.geo = fast_geo_from(geo, mats)
-    p.lit = lit
-    p.cams = cams
-    p.env = env
-    p.out = out
-    p.curve_instance = sc.worlds.curve_instance if sc.has_world_curves else self._dummy_i
-    p.prim_code = sc.worlds.prim_code if sc.primitive_types else self._dummy_i2
-    p.shared_curve_instance = sc.shared.curve_instance if sc.has_shared_curves else self._dummy_i
-    p.shared_prim_code = sc.shared.prim_code if sc.shared_primitive_types else self._dummy_i2
-    p.face_normal = sc.tables.meshes.face_normal if sc.has_mesh else self._dummy_u32
-    p.offset = wp.int64(0)
-    p.nunit = ctx.nunit
-    p.nray = ctx.nray
-    p.trace_flags = flags
-
     if uniform_tiled:
       w, h = ctx.cameras.sizes[0]
       tiles_x = (w + 7) // 8
       tiles_y = (h + 3) // 4
       tiles_per_world = tiles_x * tiles_y
       total_threads = ctx.nunit * ncam * tiles_per_world * 32
-      m_tiles, s_tiles = barrett_params(max(tiles_per_world, 1))
-      m_ncam, s_ncam = barrett_params(max(ncam, 1))
-      m_tx, s_tx = barrett_params(max(tiles_x, 1))
-      p.single_cam_w = w
-      p.single_cam_h = h
-      p.tiles_x = tiles_x
-      p.tiles_per_world = tiles_per_world
-      p.tile_ncam = ncam
-      p.total_threads = total_threads
-      p.barrett_m_tiles = wp.uint32(m_tiles)
-      p.barrett_s_tiles = wp.uint32(s_tiles)
-      p.barrett_m_ncam = wp.uint32(m_ncam)
-      p.barrett_s_ncam = wp.uint32(s_ncam)
-      p.barrett_m_tx = wp.uint32(m_tx)
-      p.barrett_s_tx = wp.uint32(s_tx)
-      p.barrett_m_nray = wp.uint32(0)
-      p.barrett_s_nray = wp.uint32(0)
     else:
+      w = h = tiles_x = tiles_per_world = 0
       total_threads = ctx.nunit * ctx.nray
-      m_nray, s_nray = barrett_params(max(ctx.nray, 1))
-      p.single_cam_w = 0
-      p.single_cam_h = 0
-      p.tiles_x = 1
-      p.tiles_per_world = 1
-      p.tile_ncam = 1
-      p.total_threads = total_threads
-      p.barrett_m_tiles = wp.uint32(0)
-      p.barrett_s_tiles = wp.uint32(0)
-      p.barrett_m_ncam = wp.uint32(0)
-      p.barrett_s_ncam = wp.uint32(0)
-      p.barrett_m_tx = wp.uint32(0)
-      p.barrett_s_tx = wp.uint32(0)
-      p.barrett_m_nray = wp.uint32(m_nray)
-      p.barrett_s_nray = wp.uint32(s_nray)
 
+    alpha_ptr = 0
+    alpha_len = 0
     if alpha_blend:
       need_tiles = max((total_threads + 31) // 32, 1)
       alpha_tile = self._ensure_alpha_tile(need_tiles)
       alpha_tile.zero_()
-      p.alpha_tile_ptr = wp.uint64(alpha_tile.ptr or 0)
-      p.alpha_tile_len = int(alpha_tile.shape[0])
+      alpha_ptr = int(alpha_tile.ptr or 0)
+      alpha_len = int(alpha_tile.shape[0])
+
+    curve_arr = sc.worlds.curve_instance if sc.has_world_curves else self._dummy_i
+    prim_arr = sc.worlds.prim_code if sc.primitive_types else self._dummy_i2
+    shared_curve_arr = sc.shared.curve_instance if sc.has_shared_curves else self._dummy_i
+    shared_prim_arr = sc.shared.prim_code if sc.shared_primitive_types else self._dummy_i2
+    fn_arr = sc.tables.meshes.face_normal if sc.has_mesh else self._dummy_u32
+
+    fast_key = (
+      id(geo),
+      id(mats),
+      id(lit),
+      id(cams),
+      id(env),
+      id(out),
+      int(geo.rt_handle),
+      int(geo.rt_shared),
+      geo.bits,
+      geo.bits2,
+      geo.rt.flags,
+      lit.nlight,
+      lit.bits,
+      ncam,
+      ctx.nunit,
+      ctx.nray,
+      env.bits,
+      env.params.skip_display,
+      env.params.lighting_flags,
+      env.params.rt.flags,
+      out.bits,
+      out.half,
+      flags,
+      uniform_tiled,
+      w,
+      h,
+      alpha_ptr,
+      alpha_len,
+      int(curve_arr.ptr or 0),
+      int(prim_arr.ptr or 0),
+      int(shared_curve_arr.ptr or 0),
+      int(shared_prim_arr.ptr or 0),
+      int(fn_arr.ptr or 0),
+    )
+    cached = self._fast_params_cache
+    if cached is not None and cached[0] == fast_key:
+      p, bound, total_threads = cached[1], cached[2], cached[3]
     else:
-      p.alpha_tile_ptr = wp.uint64(0)
-      p.alpha_tile_len = 0
+      p = FastLaunchParams()
+      p.geo = fast_geo_from(geo, mats)
+      p.lit = _tf_common.fast_lights_from(lit)
+      p.cams = _tf_common.inline_cameras_from(cams)
+      p.env = _tf_common.fast_env_from(env)
+      p.out = _tf_common.fast_out_from(out)
+      p.curve_instance = curve_arr
+      p.prim_code = prim_arr
+      p.shared_curve_instance = shared_curve_arr
+      p.shared_prim_code = shared_prim_arr
+      p.face_normal = fn_arr
+      p.offset = wp.int64(0)
+      p.nunit = ctx.nunit
+      p.nray = ctx.nray
+      p.trace_flags = flags
+      if uniform_tiled:
+        m_tiles, s_tiles = barrett_params(max(tiles_per_world, 1))
+        m_ncam, s_ncam = barrett_params(max(ncam, 1))
+        m_tx, s_tx = barrett_params(max(tiles_x, 1))
+        p.single_cam_w = w
+        p.single_cam_h = h
+        p.tiles_x = tiles_x
+        p.tiles_per_world = tiles_per_world
+        p.tile_ncam = ncam
+        p.total_threads = total_threads
+        p.barrett_m_tiles = wp.uint32(m_tiles)
+        p.barrett_s_tiles = wp.uint32(s_tiles)
+        p.barrett_m_ncam = wp.uint32(m_ncam)
+        p.barrett_s_ncam = wp.uint32(s_ncam)
+        p.barrett_m_tx = wp.uint32(m_tx)
+        p.barrett_s_tx = wp.uint32(s_tx)
+        p.barrett_m_nray = wp.uint32(0)
+        p.barrett_s_nray = wp.uint32(0)
+      else:
+        m_nray, s_nray = barrett_params(max(ctx.nray, 1))
+        p.single_cam_w = 0
+        p.single_cam_h = 0
+        p.tiles_x = 1
+        p.tiles_per_world = 1
+        p.tile_ncam = 1
+        p.total_threads = total_threads
+        p.barrett_m_tiles = wp.uint32(0)
+        p.barrett_s_tiles = wp.uint32(0)
+        p.barrett_m_ncam = wp.uint32(0)
+        p.barrett_s_ncam = wp.uint32(0)
+        p.barrett_m_tx = wp.uint32(0)
+        p.barrett_s_tx = wp.uint32(0)
+        p.barrett_m_nray = wp.uint32(m_nray)
+        p.barrett_s_nray = wp.uint32(s_nray)
+      p.alpha_tile_ptr = wp.uint64(alpha_ptr)
+      p.alpha_tile_len = alpha_len
+      bound = fast_bound_entries(p)
+      self._fast_params_cache = (fast_key, p, bound, total_threads, (geo, mats, lit, cams, env, out))
 
     prog = fast_raygen_name(textured=textured, coated=coated)
     arch = int(getattr(device_caps(self.device), "arch", 0))
     max_regs = fast_max_registers(coated=coated, arch=arch)
-    bound = fast_bound_entries(p)
     prelink_locked = bool(
       ctx.settings.auto_exposure()
       and ctx.settings.exposure.adaptation == "locked"
@@ -2037,7 +1895,7 @@ class OptixThinTracer:
         prelink_locked_exposure=prelink_locked,
       )
 
-  def render_inline_rich(  # noqa: C901, PLR0915 (populates direct __constant__ RichLaunchParams)
+  def render_inline_rich(  # noqa: C901, PLR0915 (populates/caches direct __constant__ RichLaunchParams)
     self,
     ctx: FrameContext,
     geo: WavefrontGeo,
@@ -2070,11 +1928,8 @@ class OptixThinTracer:
     frame: Frame | None = None,
     seed: wp.array1d[wp.int32] | None = None,
   ) -> None:
-    """Renders one eligible rich frame (`BALANCED` 1-bounce reflections, `QUALITY` glass/layers,
-    thread-per-sample multi-SPP, ray-traced DoF, rolling shutter / motion blur, inline soft shadows,
-    distortion/fisheye/ftheta/double-sphere, light grid, alpha cutout, emissive light panels,
-    anisotropic textures, deformables, extra AOVs, or TAA motion) via the split LAZY
-    `raywarp_optix_thin_fast_{refl,glass,spp}` module."""
+    """Renders one eligible rich frame via the split LAZY `raywarp_optix_thin_fast_{refl,glass,spp}`
+    module. Caches steady-state `RichLaunchParams` across unchanged eager frames."""
     pipe = self.rich_pipeline()
     sc = self.scene
     ncam = int(cams.nrender)
@@ -2082,6 +1937,7 @@ class OptixThinTracer:
     need_motion = ctx.history is not None
     use_svgf = svgf and spp == 1 and ctx.history is not None
     use_rs = rolling_shutter and ctx.history is not None and ncam > 0
+    ray_dof = ctx.settings.post.dof_mode == "ray" and ctx.settings.post.dof_aperture > 0.0
     flags = trace_flags
     if uniform_tiled:
       flags |= THIN_SINGLE_CAM
@@ -2115,33 +1971,20 @@ class OptixThinTracer:
       flags |= RICH_SVGF
     if lit.nvisible > 0:
       flags |= RICH_VISIBLE_LIGHTS
+    if ray_dof:
+      flags |= RICH_RAY_DOF
 
-    p = RichLaunchParams()
-    p.geo = rich_geo_from(geo, mats)
-    if not hit_light_cap and p.geo.rt.hit_light_cap != 0:
-      rt_copy = copy.copy(p.geo.rt)
-      rt_copy.hit_light_cap = 0
-      p.geo.rt = rt_copy
-    p.lit = lit
-    p.cams = cams
-    p.env = env
-    p.out = out
     curve_arr = sc.worlds.curve_instance if sc.has_world_curves else self._dummy_i
     prim_arr = sc.worlds.prim_code if sc.primitive_types else self._dummy_i2
     shared_curve_arr = sc.shared.curve_instance if sc.has_shared_curves else self._dummy_i
     shared_prim_arr = sc.shared.prim_code if sc.shared_primitive_types else self._dummy_i2
     fn_arr = sc.tables.meshes.face_normal if sc.has_mesh else self._dummy_u32
-    p.offset = wp.int64(0)
-    p.nunit = ctx.nunit
-    p.nray = ctx.nray
-    p.trace_flags = flags
-    p.cam_model = cam_model
-    p.spp = spp
+
     use_soft_filter = soft_filter and spp == 1 and ncam > 0
     sf_samples = 2 if ctx.settings.shadows.samples == 2 else 1
-    p.soft_filter = sf_samples if use_soft_filter else 0
+    p_soft_filter = sf_samples if use_soft_filter else 0
     use_compact = shadow_compact and spp == 1 and ncam > 0 and ctx.history is not None and frame is not None
-    p.shadow_compact = 1 if use_compact else 0
+    p_shadow_compact = 1 if use_compact else 0
 
     spp2 = spp * spp
     use_spp_accum = spp > 1
@@ -2152,15 +1995,6 @@ class OptixThinTracer:
       need_accum = max(ctx.nworld * ctx.nray * 4, 4)
       accum_arr = self._ensure_spp_accum(need_accum)
       spp_accum_ptr = int(accum_arr.ptr or 0)
-      m_spp2, s_spp2 = barrett_params(spp2)
-      m_spp, s_spp = barrett_params(spp)
-      p.barrett_m_spp2 = wp.uint32(m_spp2)
-      p.barrett_m_spp = wp.uint32(m_spp)
-      p.barrett_s_sub = wp.uint32((s_spp2 & 0xFF) | ((s_spp & 0xFF) << 8))
-    else:
-      p.barrett_m_spp2 = wp.uint32(0)
-      p.barrett_m_spp = wp.uint32(0)
-      p.barrett_s_sub = wp.uint32(0)
 
     vis_inst: wp.array1d[wp.int32] | None = None
     vis_t: wp.array1d[wp.float32] | None = None
@@ -2231,47 +2065,10 @@ class OptixThinTracer:
       tiles_y = (h + 3) // 4
       tiles_per_world = tiles_x * tiles_y
       total_threads = ctx.nunit * ncam * tiles_per_world * spp_thread_mult * 32
-      m_tiles, s_tiles = barrett_params(max(tiles_per_world, 1))
-      m_ncam, s_ncam = barrett_params(max(ncam, 1))
-      m_tx, s_tx = barrett_params(max(tiles_x, 1))
-      p.single_cam_w = w
-      p.single_cam_h = h
-      p.tiles_x = tiles_x
-      p.tiles_per_world = tiles_per_world
-      p.tile_ncam = ncam
-      p.total_threads = total_threads
-      p.barrett_m_tiles = wp.uint32(m_tiles)
-      p.barrett_m_ncam = wp.uint32(m_ncam)
-      p.barrett_m_tx = wp.uint32(m_tx)
-      p.barrett_m_nray = wp.uint32(0)
-      p.barrett_s_tile = wp.uint32((s_tiles & 0xFF) | ((s_ncam & 0xFF) << 8) | ((s_tx & 0xFF) << 16))
     else:
+      w = h = tiles_x = tiles_per_world = 0
       total_threads = ctx.nunit * ctx.nray * spp_thread_mult
-      m_nray, s_nray = barrett_params(max(ctx.nray, 1))
-      p.single_cam_w = 0
-      p.single_cam_h = 0
-      p.tiles_x = 1
-      p.tiles_per_world = 1
-      p.tile_ncam = 1
-      p.total_threads = total_threads
-      p.barrett_m_tiles = wp.uint32(0)
-      p.barrett_m_ncam = wp.uint32(0)
-      p.barrett_m_tx = wp.uint32(0)
-      p.barrett_m_nray = wp.uint32(m_nray)
-      p.barrett_s_tile = wp.uint32((s_nray & 0xFF) << 24)
 
-    prog = rich_raygen_name(spp=spp, glass=glass)
-    arch = int(getattr(device_caps(self.device), "arch", 0))
-    textured = bool(ctx.effective.textures)
-    max_regs = rich_max_registers(
-      program=prog,
-      coated=coated,
-      reflections=reflections,
-      area_lights=area_lights,
-      light_grid=light_grid,
-      arch=arch,
-      textured=textured,
-    )
     use_k030 = glass and spp == 1 and total_threads > 0
     use_2pass_refl = reflections and spp == 1 and total_threads > 0
     rq: _OptixReflQueueBufs | None = None
@@ -2348,9 +2145,122 @@ class OptixThinTracer:
         raise RuntimeError("rich aux pointer table changed during CUDA graph capture")
       wp.copy(self._rich_aux_ptrs, wp.array(np.array(aux_vals, dtype=np.uint64), dtype=wp.uint64, device="cpu"))
       self._rich_aux_key = aux_vals
-    p.aux_ptrs = wp.uint64(self._rich_aux_ptrs.ptr or 0)
+    aux_ptrs_addr = int(self._rich_aux_ptrs.ptr or 0)
 
-    bound = rich_bound_entries(p)
+    rich_key = (
+      id(geo),
+      id(mats),
+      id(lit),
+      id(cams),
+      id(env),
+      id(out),
+      int(geo.rt_handle),
+      int(geo.rt_shared),
+      geo.bits,
+      geo.bits2,
+      geo.rt.flags,
+      geo.rt.hit_light_cap,
+      hit_light_cap,
+      lit.nlight,
+      lit.bits,
+      lit.nvisible,
+      ncam,
+      ctx.nunit,
+      ctx.nray,
+      env.bits,
+      env.params.skip_display,
+      env.params.lighting_flags,
+      env.params.rt.flags,
+      env.params.rt.glossy,
+      out.bits,
+      out.half,
+      flags,
+      cam_model,
+      spp,
+      p_soft_filter,
+      p_shadow_compact,
+      uniform_tiled,
+      w,
+      h,
+      aux_ptrs_addr,
+    )
+    cached_r = self._rich_params_cache
+    if cached_r is not None and cached_r[0] == rich_key:
+      p, bound, total_threads = cached_r[1], cached_r[2], cached_r[3]
+      p.offset = wp.int64(0)
+    else:
+      p = RichLaunchParams()
+      p.geo = rich_geo_from(geo, mats)
+      if not hit_light_cap and p.geo.rt.hit_light_cap != 0:
+        rt_copy = copy.copy(p.geo.rt)
+        rt_copy.hit_light_cap = 0
+        p.geo.rt = rt_copy
+      p.lit = _tf_common.rich_lights_from(lit)
+      p.cams = _tf_common.inline_cameras_from(cams)
+      p.env = _tf_common.rich_env_from(env)
+      p.out = _tf_common.rich_out_from(out)
+      p.aux_ptrs = wp.uint64(aux_ptrs_addr)
+      p.offset = wp.int64(0)
+      p.nunit = ctx.nunit
+      p.nray = ctx.nray
+      p.trace_flags = flags
+      p.cam_model = cam_model
+      p.spp = spp
+      p.soft_filter = p_soft_filter
+      p.shadow_compact = p_shadow_compact
+      if use_spp_accum:
+        m_spp2, s_spp2 = barrett_params(spp2)
+        m_spp, s_spp = barrett_params(spp)
+        p.barrett_m_spp2 = wp.uint32(m_spp2)
+        p.barrett_m_spp = wp.uint32(m_spp)
+        p.barrett_s_sub = wp.uint32((s_spp2 & 0xFF) | ((s_spp & 0xFF) << 8))
+      else:
+        p.barrett_m_spp2 = wp.uint32(0)
+        p.barrett_m_spp = wp.uint32(0)
+        p.barrett_s_sub = wp.uint32(0)
+      if uniform_tiled:
+        m_tiles, s_tiles = barrett_params(max(tiles_per_world, 1))
+        m_ncam, s_ncam = barrett_params(max(ncam, 1))
+        m_tx, s_tx = barrett_params(max(tiles_x, 1))
+        p.single_cam_w = w
+        p.single_cam_h = h
+        p.tiles_x = tiles_x
+        p.tiles_per_world = tiles_per_world
+        p.tile_ncam = ncam
+        p.total_threads = total_threads
+        p.barrett_m_tiles = wp.uint32(m_tiles)
+        p.barrett_m_ncam = wp.uint32(m_ncam)
+        p.barrett_m_tx = wp.uint32(m_tx)
+        p.barrett_m_nray = wp.uint32(0)
+        p.barrett_s_tile = wp.uint32((s_tiles & 0xFF) | ((s_ncam & 0xFF) << 8) | ((s_tx & 0xFF) << 16))
+      else:
+        m_nray, s_nray = barrett_params(max(ctx.nray, 1))
+        p.single_cam_w = 0
+        p.single_cam_h = 0
+        p.tiles_x = 1
+        p.tiles_per_world = 1
+        p.tile_ncam = 1
+        p.total_threads = total_threads
+        p.barrett_m_tiles = wp.uint32(0)
+        p.barrett_m_ncam = wp.uint32(0)
+        p.barrett_m_tx = wp.uint32(0)
+        p.barrett_m_nray = wp.uint32(m_nray)
+        p.barrett_s_tile = wp.uint32((s_nray & 0xFF) << 24)
+      bound = rich_bound_entries(p)
+      self._rich_params_cache = (rich_key, p, bound, total_threads, (geo, mats, lit, cams, env, out))
+
+    prog = rich_raygen_name(spp=spp, glass=glass)
+    arch = int(getattr(device_caps(self.device), "arch", 0))
+    textured = bool(ctx.effective.textures)
+    max_regs = rich_max_registers(
+      program=prog,
+      coated=coated,
+      reflections=reflections,
+      area_lights=area_lights,
+      light_grid=light_grid,
+      arch=arch,
+      textured=textured,
+    )
     prelink_locked = bool(
       ctx.settings.auto_exposure()
       and ctx.settings.exposure.adaptation == "locked"
@@ -2403,6 +2313,7 @@ class OptixThinTracer:
             max_registers=opaque_regs,
             bound=bound,
             prelink_locked_exposure=prelink_locked,
+            aniso=aniso,
           )
         pipe.launch(
           prog,
@@ -2412,6 +2323,7 @@ class OptixThinTracer:
           max_registers=max_regs,
           bound=bound,
           prelink_locked_exposure=prelink_locked,
+          aniso=aniso,
         )
         if use_2pass_refl:
           assert rq is not None
@@ -2445,6 +2357,7 @@ class OptixThinTracer:
         max_registers=max_regs,
         bound=bound,
         prelink_locked_exposure=prelink_locked,
+        aniso=aniso,
       )
 
     if use_soft_filter:
@@ -2537,3 +2450,5 @@ class OptixThinTracer:
     self._rich_aux_ptrs = None
     self._rich_aux_key = None
     self._thin_geo_cache = None
+    self._fast_params_cache = None
+    self._rich_params_cache = None

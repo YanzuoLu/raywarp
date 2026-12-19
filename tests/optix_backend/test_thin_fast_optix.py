@@ -692,30 +692,16 @@ class _FakePtxCompile:
 
   def __init__(self, build, _arch: int, _key: str, *, code_version: str | None = None) -> None:
     _ = code_version
-    if build is thin_fast_rich_programs.build_thin_fast_refl:
+    rich_kind = getattr(build, "rich_kind", None)
+    if rich_kind is None:
+      for k, fn in thin_fast_rich_programs.RICH_BUILDERS.items():
+        if build is fn:
+          rich_kind = k
+          break
+    if rich_kind is not None:
       self._ptx = _fake_ptx_bytes(
-        (thin_fast_rich_programs.RICH_REFL,),
-        thin_fast_rich_programs.rich_anyhit_programs(thin_fast_rich_programs.RICH_KIND_REFL),
-      )
-    elif build is thin_fast_rich_programs.build_thin_fast_bounce:
-      self._ptx = _fake_ptx_bytes(
-        (thin_fast_rich_programs.RICH_BOUNCE,),
-        thin_fast_rich_programs.rich_anyhit_programs(thin_fast_rich_programs.RICH_KIND_BOUNCE),
-      )
-    elif build is thin_fast_rich_programs.build_thin_fast_glass:
-      self._ptx = _fake_ptx_bytes(
-        (thin_fast_rich_programs.RICH_GLASS,),
-        thin_fast_rich_programs.rich_anyhit_programs(thin_fast_rich_programs.RICH_KIND_GLASS),
-      )
-    elif build is thin_fast_rich_programs.build_thin_fast_glass_bounce:
-      self._ptx = _fake_ptx_bytes(
-        (thin_fast_rich_programs.RICH_GLASS_BOUNCE,),
-        thin_fast_rich_programs.rich_anyhit_programs(thin_fast_rich_programs.RICH_KIND_GLASS_BOUNCE),
-      )
-    elif build is thin_fast_rich_programs.build_thin_fast_spp:
-      self._ptx = _fake_ptx_bytes(
-        (thin_fast_rich_programs.RICH_SPP,),
-        thin_fast_rich_programs.rich_anyhit_programs(thin_fast_rich_programs.RICH_KIND_SPP),
+        (thin_fast_rich_programs.RICH_RAYGEN_BY_KIND[rich_kind],),
+        thin_fast_rich_programs.rich_anyhit_programs(rich_kind),
       )
     elif build is thin_fast_rich_programs.build_thin_fast_rich:
       self._ptx = _fake_ptx_bytes(
@@ -1342,13 +1328,24 @@ def test_glass_tinted_shadows_bound_toggle_and_sky_sh_parity():
   rp_off.trace_flags = 0
   assert thin_fast_rich_programs.rich_bound_entries(rp_on) != thin_fast_rich_programs.rich_bound_entries(rp_off)
 
-  # Verify `_fast_lobe_ambient` and `_rich_lobe_ambient` match `ambient.make_lobe_ambient` with
-  # both GI and ENV_LIT active (sky_sh subtraction for partially-occluded probes[3] in [0, 1]).
+  # Verify `_fast_lobe_ambient_bounce` and `_rich_lobe_ambient_bounce` match
+  # `ambient.make_lobe_ambient` with both GI and ENV_LIT active (sky_sh subtraction).
+  from raywarp.core.kernels.abi.structs import EnvironmentArrays
+  from raywarp.core.kernels.generic import concrete
+  from raywarp.core.trace.optix.device import thin_fast_common as _tf_common
+
   lobe_ref = ambient.make_lobe_ambient(WAVEFRONT_FEATURES)
 
   @wp.kernel(enable_backward=False)
+  @concrete(
+    env=EnvironmentArrays,
+    fenv=_tf_common.FastEnvironmentArrays,
+    renv=_tf_common.RichEnvironmentArrays,
+  )
   def _cmp_lobe(
-    env: thin_fast_programs.EnvironmentArrays,
+    env: EnvironmentArrays,
+    fenv: _tf_common.FastEnvironmentArrays,
+    renv: _tf_common.RichEnvironmentArrays,
     probes_in: wp.array1d[wp.vec4],
     ref_out: wp.array1d[wp.vec3],
     fast_out: wp.array1d[wp.vec3],
@@ -1362,10 +1359,13 @@ def test_glass_tinted_shadows_bound_toggle_and_sky_sh_parity():
     fill = wp.vec3(0.05, 0.05, 0.05)
     pr = probes_in[i]
     ao_macro = ambient.macro_specular_ao(env, pt, n, v, n)
+    bounce = ambient.gi_bounce_radiance(env, 0, n, pr)
     r_occ, _r_un = lobe_ref(env, 0, pt, n, n, v, nov, 0.16, 0.4, fill, pr, 0.9, 0.01)
-    f_occ = thin_fast_programs._fast_lobe_ambient(env, 0, pt, n, n, v, nov, 0.16, 0.4, fill, pr, 0.9, 0.01)
-    ri_occ, _ri_un = thin_fast_rich_programs._rich_lobe_ambient(
-      env, 0, n, v, nov, 0.16, 0.4, fill, pr, 0.9, ao_macro, 0.01
+    f_occ = thin_fast_programs._fast_lobe_ambient_bounce(
+      fenv, 0, n, v, nov, 0.16, 0.4, fill, pr, bounce, 0.9, ao_macro, 0.01
+    )
+    ri_occ, _ri_un = thin_fast_rich_programs._rich_lobe_ambient_bounce(
+      renv, 0, pt, n, v, nov, 0.16, 0.4, fill, pr, bounce, 0.9, ao_macro, 0.01
     )
     ref_out[i] = r_occ
     fast_out[i] = f_occ
@@ -1404,7 +1404,12 @@ def test_glass_tinted_shadows_bound_toggle_and_sky_sh_parity():
       wp.launch(
         _cmp_lobe,
         dim=4,
-        inputs=[env, wp.array(probes_np, dtype=wp.vec4, device=CPU)],
+        inputs=[
+          env,
+          _tf_common.fast_env_from(env),
+          _tf_common.rich_env_from(env),
+          wp.array(probes_np, dtype=wp.vec4, device=CPU),
+        ],
         outputs=[ref_w, fast_w, rich_w],
         device=CPU,
       )

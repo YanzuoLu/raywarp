@@ -451,9 +451,9 @@ def test_p0_4_p1_8_and_abi_ceiling_in_thin_fast_rich() -> None:
   src = inspect.getsource(thin_fast_rich_programs)
   # P0-4: horizon_fallback_point on hard s=1 area-light shadows.
   assert "if wp.dot(to_c, normal) <= 0.0:" in src
-  # P1-8: hit_light_cap uses RICH_LIGHT_CAP_MAX (8) + _rich_rank_top (not clamped to 4).
+  # P1-8: hit_light_cap uses RICH_LIGHT_CAP_MAX (8) + light_ranking.rank_top (not clamped to 4).
   assert "wp.min(p.geo.rt.hit_light_cap, wp.static(RICH_LIGHT_CAP_MAX))" in src
-  assert "r_top, r_ntop, r_rem, _r_nli, _r_wy, _r_ny = _rich_rank_top(" in src
+  assert "r_top, r_ntop, r_rem, _r_nli, _r_wy, _r_ny = light_ranking.rank_top(" in src
   # P1-8: two-sided and curved panel reflection double-counting guard.
   assert "emits_toward = (not is_planar) or wp.dot(sh_origin - panel.pos, panel.dir) > 0.0" in src
   assert "wp.dot(prev_panel.dir, panel.dir) < -0.99" in src
