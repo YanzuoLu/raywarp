@@ -315,12 +315,22 @@ def test_recipes_auto_exposure_and_grading(scene, recipe_name):
 
 
 def test_black_background_is_not_metered(scene):
-  """Misses without an environment (zero luminance) carry no exposure information: a card filling
-  a quarter of a black frame is exposed as if it filled the frame."""
-  full = _linear(_scene(scene, **AUTO).render().rgb()[0])
-  xml = CARD.replace('size="5 5 0.01"', 'size="0.3 0.3 0.01"')
+  """Misses without an environment (zero luminance) carry no exposure information: a uniform matte
+  card filling a quarter of a black frame is exposed as if it filled the frame."""
+  # Use a matte card (`specular="0"`) so the camera headlight does not create a radial specular
+  # hotspot whose mean radiance genuinely increases (+5.9%) when cropped to the centre quarter.
+  matte_card = CARD.replace(
+    "<asset>", '<asset><material name="matte" specular="0" rgba="0.5 0.5 0.5 1"/>'
+  ).replace('rgba="{rgba}"', 'material="matte"')
+  full_xml = matte_card.format(emission=0.0, spot="0 0", half=0.0001)
+  full = _linear(
+    scene(full_xml, cam_res=RES, cameras=["cam"], outputs=rw.Outputs.of("rgb", "hdr"), **{**BASE, **AUTO})
+    .render()
+    .rgb()[0]
+  )
+  part_xml = matte_card.replace('size="5 5 0.01"', 'size="0.3 0.3 0.01"').format(emission=0.0, spot="0 0", half=0.0001)
   s = scene(
-    xml.format(rgba="0.5 0.5 0.5 1", emission=0.0, spot="0 0", half=0.0001),
+    part_xml,
     cam_res=RES,
     cameras=["cam"],
     outputs=rw.Outputs.of("rgb", "hdr"),

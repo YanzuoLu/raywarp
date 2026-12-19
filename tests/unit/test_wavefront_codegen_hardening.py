@@ -451,7 +451,7 @@ def test_optix_thin_pipeline_preallocates_capture_slot_and_cleans_up_on_build_er
     mp.setattr(
       thin_optix,
       "_get_thin_ptx_and_module",
-      lambda _ctx, _dev: (b"ptx", cast(OptixObject, _FakeObj(999))),
+      lambda _ctx, _dev, **_kw: (b"ptx", cast(OptixObject, _FakeObj(999))),
     )
 
     def _failing_build(
@@ -581,7 +581,7 @@ def test_profiler_tracks_gi_and_lut_memory_and_execution() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 9. DR resolve fixes: P0-1 (alpha), PC-5 (coat), PC-6 (no glossy => no reflection)
+# 9. DR resolve fixes: P0-1 (alpha), PC-5 (coat), PC-6 (no glossy => no traced reflections)
 # ---------------------------------------------------------------------------
 
 
@@ -589,7 +589,9 @@ def test_dr_resolve_p0_1_pc_5_pc_6_fixes() -> None:
   """Verifies DR handoff fixes in `resolve.py`:
   - P0-1: `PerWorld(material=["alpha"])` plumbs `alpha=True` to `world_optics` & shadows.
   - PC-5: `PerWorld(material=["coat"])` does NOT force `specular_weight=True`.
-  - PC-6: `reflections.enabled=False` clears `reflection=False` even with mirror materials.
+  - PC-6: `reflections.enabled=False` clears traced-reflection features (`glossy`,
+    `hit_light_cap`, `reflection_shadows`, `light_panels`) while preserving `MAT_REFLECTION`
+    direct specular F0 (`W7-4 P1-2`) when `PerWorld(material=["mirror"])` is declared.
   """
   b = rw.SceneBuilder()
   b.add_camera("cam", rw.scene.Camera(xform=_xform_look_at((0.0, -3.0, 1.0), (0.0, 0.0, 0.0))))
@@ -609,6 +611,7 @@ def test_dr_resolve_p0_1_pc_5_pc_6_fixes() -> None:
       gpu, nworld=2, resolution=(8, 8), settings=s_auto, per_world=rw.PerWorld(material=["base_color"], alpha=False)
     ) as r_opaque:
       assert r_opaque.features.world_optics is False
+      assert r_opaque.features.reflection is False
     with rw.Renderer(
       gpu, nworld=2, resolution=(8, 8), settings=s_auto, per_world=rw.PerWorld(material=["base_color"], alpha=True)
     ) as r_alpha:
@@ -622,10 +625,16 @@ def test_dr_resolve_p0_1_pc_5_pc_6_fixes() -> None:
       assert r_coat.features.clearcoat is True
       assert r_coat.features.specular_weight is False
 
-    # PC-6: reflections.enabled=False clears reflection even with PerWorld(material=["mirror"]).
+    # PC-6: reflections.enabled=False clears all traced-reflection features (`glossy`,
+    # `hit_light_cap`, `reflection_shadows`, `light_panels`) even with
+    # `PerWorld(material=["mirror"])`, while keeping `reflection` (`MAT_REFLECTION`) enabled so
+    # `mirror_reflectance` still boosts direct specular F0 (W7-4 P1-2).
     s_no_refl = s_auto.replace(**{"reflections.enabled": False})
     with rw.Renderer(
       gpu, nworld=2, resolution=(8, 8), settings=s_no_refl, per_world=rw.PerWorld(material=["mirror"])
     ) as r_no_refl:
       assert r_no_refl.features.glossy == 0
-      assert r_no_refl.features.reflection is False
+      assert r_no_refl.features.hit_light_cap == 0
+      assert r_no_refl.features.reflection_shadows == 0
+      assert r_no_refl.features.light_panels is False
+      assert r_no_refl.features.reflection is True

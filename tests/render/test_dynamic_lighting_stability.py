@@ -67,30 +67,55 @@ def test_adaptive_ddgi_blend_smooth_vs_switch() -> None:
     out[i] = gi_kernels._adaptive_ddgi_blend(old_in[i], new_rgb[i], new_sky[i], hyst)
 
   with wp.ScopedDevice("cpu"):
-    # Case 0: small smooth change (rel = 0.08 < 0.14) -> full h = 0.93
-    # Case 1: sudden switch ON (old=0.01 -> new=1.0, rel = 0.99) -> drops to h = 0.05
-    # Case 2: sudden switch OFF (old=1.0 -> new=0.0, rel = 1.0) -> drops to h = 0.05
-    # Case 3: scale-invariant dim probe 2x jump (1e-5 -> 2e-5, rel = 0.50) -> drops to h = 0.05
+    # Case 0: small smooth change (rel = 0.074 <= 0.45) -> full h = 0.93
+    # Case 1: sudden switch ON (old=0.01 -> new=1.0, rel = 0.99 >= 0.85) -> floor h = 0.35
+    # Case 2: sudden switch OFF (old=1.0 -> new=0.0, rel = 1.0 >= 0.85) -> floor h = 0.35
+    # Case 3: scale-invariant dim 10x jump (1e-5 -> 1e-4, rel = 0.90 >= 0.85) -> floor h = 0.35
+    # Case 4: scale-invariant dim probe 2x jump (1e-5 -> 2e-5, rel = 0.50) -> mid-ramp h < 0.93
     old_in = wp.array(
-      [[0.50, 0.50, 0.50, 0.80], [0.01, 0.01, 0.01, 0.50], [1.0, 1.0, 1.0, 0.50], [1.0e-5, 1.0e-5, 1.0e-5, 0.50]],
+      [
+        [0.50, 0.50, 0.50, 0.80],
+        [0.01, 0.01, 0.01, 0.50],
+        [1.0, 1.0, 1.0, 0.50],
+        [1.0e-5, 1.0e-5, 1.0e-5, 0.50],
+        [1.0e-5, 1.0e-5, 1.0e-5, 0.50],
+      ],
       dtype=wp.vec4,
     )
-    new_rgb = wp.array([[0.54, 0.54, 0.54], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [2.0e-5, 2.0e-5, 2.0e-5]], dtype=wp.vec3)
-    new_sky = wp.array([0.20, 0.90, 0.10, 0.50], dtype=float)
-    out = wp.zeros(4, dtype=wp.vec4)
-    wp.launch(eval_blend, dim=4, inputs=[old_in, new_rgb, new_sky, 0.93], outputs=[out])
+    new_rgb = wp.array(
+      [
+        [0.54, 0.54, 0.54],
+        [1.0, 1.0, 1.0],
+        [0.0, 0.0, 0.0],
+        [1.0e-4, 1.0e-4, 1.0e-4],
+        [2.0e-5, 2.0e-5, 2.0e-5],
+      ],
+      dtype=wp.vec3,
+    )
+    new_sky = wp.array([0.20, 0.90, 0.10, 0.50, 0.50], dtype=float)
+    out = wp.zeros(5, dtype=wp.vec4)
+    wp.launch(eval_blend, dim=5, inputs=[old_in, new_rgb, new_sky, 0.93], outputs=[out])
     res = out.numpy()
 
     # Smooth change: exact 0.93 hysteresis on RGB and 0.98 on sky_seen
     np.testing.assert_allclose(res[0, :3], 0.54 * 0.07 + 0.50 * 0.93, atol=1e-5)
     np.testing.assert_allclose(res[0, 3], 0.20 * 0.02 + 0.80 * 0.98, atol=1e-5)
-    # Sudden switch ON: >= 90% converged in 1 step, sky_seen stays stable
-    assert res[1, 0] > 0.90
+    # Sudden switch ON: drops to floor h = 0.35 (65% in 1 step, >95% in 3); sky_seen stays stable
+    np.testing.assert_allclose(res[1, :3], 1.0 * 0.65 + 0.01 * 0.35, atol=1e-5)
     np.testing.assert_allclose(res[1, 3], 0.90 * 0.02 + 0.50 * 0.98, atol=1e-5)
-    # Sudden switch OFF: <= 0.08 remaining after 1 step
-    assert res[2, 0] < 0.08
-    # Scale-invariant dim 2x jump: converges >= 90% of step in 1 frame
-    assert res[3, 0] > 1.9e-5
+    # Sudden switch OFF: drops to floor h = 0.35 (35% remaining after 1 step, <5% after 3 steps)
+    np.testing.assert_allclose(res[2, :3], 1.0 * 0.35, atol=1e-5)
+    # Scale-invariant dim 10x jump: hits exact h = 0.35 floor even at 1e-5 radiance
+    np.testing.assert_allclose(res[3, :3], 1.0e-4 * 0.65 + 1.0e-5 * 0.35, rtol=1e-4)
+    # Scale-invariant dim 2x jump (rel = 0.50 in (0.45, 0.85) smoothstep): drops strictly below 0.93
+    t_mid = (0.50 - 0.45) / 0.40
+    s_mid = t_mid * t_mid * (3.0 - 2.0 * t_mid)
+    h_mid = 0.93 * (1.0 - s_mid) + 0.35 * s_mid
+    np.testing.assert_allclose(res[4, :3], 2.0e-5 * (1.0 - h_mid) + 1.0e-5 * h_mid, rtol=1e-4)
+    # Low caller hysteresis (e.g. device-side 0.25 on light switch) is never raised toward 0.35
+    out_low = wp.zeros(5, dtype=wp.vec4)
+    wp.launch(eval_blend, dim=5, inputs=[old_in, new_rgb, new_sky, 0.25], outputs=[out_low])
+    np.testing.assert_allclose(out_low.numpy()[1, :3], 1.0 * 0.75 + 0.01 * 0.25, atol=1e-5)
 
 
 def test_shared_settle_window_covers_adaptive_convergence() -> None:

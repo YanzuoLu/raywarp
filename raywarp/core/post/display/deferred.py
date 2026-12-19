@@ -819,8 +819,10 @@ class Imaging:
     else:
       self._dof = None
       self._dof_batched = None
-    need_hdr_fx = settings.post.sss_strength > 0.0 or (settings.post.dof_aperture > 0.0 and settings.post.dof_mode == "post")
-    if need_hdr_fx and settings.outputs.hdr is not None:
+    need_dof_scratch = (
+      settings.post.dof_aperture > 0.0 and settings.post.dof_mode == "post" and settings.outputs.hdr is not None
+    )
+    if need_dof_scratch:
       if self._hdr_fx_scratch is None or self._hdr_fx_scratch.shape != (self.nworld, self.total):
         self._hdr_fx_scratch = wp.zeros((self.nworld, self.total), dtype=wp.vec3, device=self.device)
     else:
@@ -929,41 +931,58 @@ class Imaging:
     if pre_display_applied_ao:
       ao = None
     cam_intrinsics = intrinsics if intrinsics is not None else (ao[1].intrinsics if ao is not None else self._no_intrinsics)
-    need_hdr_fx = s.post.sss_strength > 0.0 or (s.post.dof_aperture > 0.0 and s.post.dof_mode == "post")
-    if need_hdr_fx:
+    need_sss = s.post.sss_strength > 0.0
+    need_post_dof = s.post.dof_aperture > 0.0 and s.post.dof_mode == "post"
+    if need_sss or need_post_dof:
       if kind != exposure_source.HDR:
         raise ValueError("linear-HDR post effects (SSS, post DoF) require a float32 linear HDR buffer")
       if depth is None:
         raise ValueError("linear-HDR post effects (SSS, post DoF) require a float32 planar depth buffer")
-      hdr_target = src.hdr
-      if s.outputs.hdr is not None:
-        if self._hdr_fx_scratch is None or self._hdr_fx_scratch.shape != src.hdr.shape:
-          self._hdr_fx_scratch = wp.zeros(src.hdr.shape, dtype=wp.vec3, device=self.device)
-        wp.copy(self._hdr_fx_scratch, src.hdr)
-        hdr_target = self._hdr_fx_scratch
-        src_copy = Source()
-        src_copy.kind = src.kind
-        src_copy.hdr = hdr_target
-        src_copy.hdr16 = src.hdr16
-        src_copy.taa_history = src.taa_history
-        src_copy.taa_frame = src.taa_frame
-        src_copy.exposure = src.exposure
-        src_copy.lens = src.lens
-        src_copy.worlds = src.worlds
-        src_copy.world_skip = src.world_skip
-        src = src_copy
-      self._run_hdr_effects(
-        hdr_target,
-        fovy,
-        lens_table=src.lens,
-        intrinsics=cam_intrinsics,
-        depth=depth,
-        seg=seg,
-        sss_mask=sss_mask,
-        worlds=src.worlds,
-        world_skip=src.world_skip,
-        nunit=nunit,
-      )
+      # Separable Burley SSS is material subsurface shading: diffuse in-place on `src.hdr` so both
+      # linear `outputs.hdr` and tone-mapped `outputs.rgb` include SSS (non-SSS pixels stay exact).
+      if need_sss:
+        self._run_sss(
+          src.hdr,
+          fovy,
+          lens_table=src.lens,
+          intrinsics=cam_intrinsics,
+          depth=depth,
+          seg=seg,
+          sss_mask=sss_mask,
+          worlds=src.worlds,
+          world_skip=src.world_skip,
+          nunit=nunit,
+        )
+      # Post-DoF is a camera-lens optical blur: copy to scratch when user `outputs.hdr` is
+      # requested so raw linear scene radiance stays unblurred while bloom/display see bokeh.
+      if need_post_dof:
+        hdr_target = src.hdr
+        if s.outputs.hdr is not None:
+          if self._hdr_fx_scratch is None or self._hdr_fx_scratch.shape != src.hdr.shape:
+            self._hdr_fx_scratch = wp.zeros(src.hdr.shape, dtype=wp.vec3, device=self.device)
+          wp.copy(self._hdr_fx_scratch, src.hdr)
+          hdr_target = self._hdr_fx_scratch
+          src_copy = Source()
+          src_copy.kind = src.kind
+          src_copy.hdr = hdr_target
+          src_copy.hdr16 = src.hdr16
+          src_copy.taa_history = src.taa_history
+          src_copy.taa_frame = src.taa_frame
+          src_copy.exposure = src.exposure
+          src_copy.lens = src.lens
+          src_copy.worlds = src.worlds
+          src_copy.world_skip = src.world_skip
+          src = src_copy
+        self._run_post_dof(
+          hdr_target,
+          fovy,
+          lens_table=src.lens,
+          intrinsics=cam_intrinsics,
+          depth=depth,
+          worlds=src.worlds,
+          world_skip=src.world_skip,
+          nunit=nunit,
+        )
     ncam = len(self.sizes)
     bloom_active = s.post.bloom_strength > 0.0 and (self._bloom_batched is not None or self._bloom is not None)
     bloom_batched_mip: wp.array[wp.vec4h, [int, int, int]] | None = None
@@ -1250,7 +1269,7 @@ class Imaging:
     self.handoff = handoff
     return handoff
 
-  def _run_hdr_effects(
+  def _run_sss(
     self,
     hdr: wp.array[wp.vec3, [int, int]],
     fovy: wp.array[float, [int, int]],
@@ -1264,25 +1283,45 @@ class Imaging:
     world_skip: wp.array[bool, [int]] | None = None,
     nunit: int | None = None,
   ) -> None:
-    """Linear-HDR passes before bloom extraction and tone mapping: separable Burley SSS and tiled
-    DoF."""
+    """Separable Burley subsurface scattering pass in-place on linear HDR `hdr`."""
     s = self.settings
-    if s is None:
+    if s is None or depth is None:
       return
     p = s.post
     ncam = len(self.sizes)
-    if p.sss_strength > 0.0 and depth is not None:
-      if self._sss_batched is not None and self._uniform_cams and lens_table is not None:
-        self._sss_batched.apply_flat(
+    if p.sss_strength <= 0.0:
+      return
+    if self._sss_batched is not None and self._uniform_cams and lens_table is not None:
+      self._sss_batched.apply_flat(
+        hdr,
+        depth,
+        0,
+        seg=seg,
+        mask=sss_mask,
+        fovy_deg=fovy,
+        lens=lens_table,
+        intrinsics=intrinsics,
+        cam=-ncam,
+        strength=p.sss_strength,
+        width_m=p.sss_width,
+        falloff=p.sss_falloff,
+        worlds=worlds,
+        world_skip=world_skip,
+        nunit=nunit,
+      )
+    elif self._sss is not None:
+      adr = 0
+      for cam, (width, height) in enumerate(self.sizes):
+        self._sss[cam].apply_flat(
           hdr,
           depth,
-          0,
+          adr,
           seg=seg,
           mask=sss_mask,
           fovy_deg=fovy,
           lens=lens_table,
           intrinsics=intrinsics,
-          cam=-ncam,
+          cam=cam,
           strength=p.sss_strength,
           width_m=p.sss_width,
           falloff=p.sss_falloff,
@@ -1290,36 +1329,55 @@ class Imaging:
           world_skip=world_skip,
           nunit=nunit,
         )
-      elif self._sss is not None:
-        adr = 0
-        for cam, (width, height) in enumerate(self.sizes):
-          self._sss[cam].apply_flat(
-            hdr,
-            depth,
-            adr,
-            seg=seg,
-            mask=sss_mask,
-            fovy_deg=fovy,
-            lens=lens_table,
-            intrinsics=intrinsics,
-            cam=cam,
-            strength=p.sss_strength,
-            width_m=p.sss_width,
-            falloff=p.sss_falloff,
-            worlds=worlds,
-            world_skip=world_skip,
-            nunit=nunit,
-          )
-          adr += width * height
-    if p.dof_aperture > 0.0 and p.dof_mode == "post" and depth is not None:
-      miss_far = s.outputs.depth is not None and s.outputs.depth.miss == "far"
-      if self._dof_batched is not None and self._uniform_cams and lens_table is not None:
-        self._dof_batched.apply_flat(
+        adr += width * height
+
+  def _run_post_dof(
+    self,
+    hdr: wp.array[wp.vec3, [int, int]],
+    fovy: wp.array[float, [int, int]],
+    *,
+    lens_table: wp.array[Lens, [int]] | None = None,
+    intrinsics: wp.array[wp.vec4, [int, int]] | None = None,
+    depth: wp.array[float, [int, int]] | None,
+    worlds: wp.array[int, [int]] | None = None,
+    world_skip: wp.array[bool, [int]] | None = None,
+    nunit: int | None = None,
+  ) -> None:
+    """Tiled linear-HDR post-DoF bokeh gather pass before bloom and tone mapping."""
+    s = self.settings
+    if s is None or depth is None:
+      return
+    p = s.post
+    ncam = len(self.sizes)
+    if not (p.dof_aperture > 0.0 and p.dof_mode == "post"):
+      return
+    miss_far = s.outputs.depth is not None and s.outputs.depth.miss == "far"
+    if self._dof_batched is not None and self._uniform_cams and lens_table is not None:
+      self._dof_batched.apply_flat(
+        hdr,
+        depth,
+        fovy,
+        -ncam,
+        0,
+        aperture=p.dof_aperture,
+        focus_dist=p.dof_focus_distance,
+        max_coc=p.dof_max_coc,
+        lens=lens_table,
+        intrinsics=intrinsics,
+        worlds=worlds,
+        world_skip=world_skip,
+        nunit=nunit,
+        miss_far=miss_far,
+      )
+    elif self._dof is not None:
+      adr = 0
+      for cam, (width, height) in enumerate(self.sizes):
+        self._dof[cam].apply_flat(
           hdr,
           depth,
           fovy,
-          -ncam,
-          0,
+          cam,
+          adr,
           aperture=p.dof_aperture,
           focus_dist=p.dof_focus_distance,
           max_coc=p.dof_max_coc,
@@ -1330,26 +1388,7 @@ class Imaging:
           nunit=nunit,
           miss_far=miss_far,
         )
-      elif self._dof is not None:
-        adr = 0
-        for cam, (width, height) in enumerate(self.sizes):
-          self._dof[cam].apply_flat(
-            hdr,
-            depth,
-            fovy,
-            cam,
-            adr,
-            aperture=p.dof_aperture,
-            focus_dist=p.dof_focus_distance,
-            max_coc=p.dof_max_coc,
-            lens=lens_table,
-            intrinsics=intrinsics,
-            worlds=worlds,
-            world_skip=world_skip,
-            nunit=nunit,
-            miss_far=miss_far,
-          )
-          adr += width * height
+        adr += width * height
 
 
 def source(
