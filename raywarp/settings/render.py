@@ -495,21 +495,16 @@ _GROUPS: Final = {
 
 
 # Maximum training throughput, still PBR (`RenderSettings().replace(FAST)`; the prebuilt kernels
-# hold its own build, `core/build/variants/tiers.py` "fast"): every light point-form and exact, no
-# cap (the capped light loop's ranking and slots cost more than the lights they skip: a cap of 16
-# made Intel Sponza's 10003 candles -31 % slower at 512^2 x 512 worlds, 443 vs 339 ms, and a
-# 5-light robot lab whose moving light re-lights GI every frame +23 %; it pays only at one world,
-# where Sponza's longest cells set the frame: 6.3 vs 10.9 ms, RTX PRO 6000), shadow rays for the 2
+# hold its own build, `core/build/variants/tiers.py` "fast"): point-form lights capped at 4 exact
+# lights (matching `BALANCED`, so 1-4 light robotics scenes stay on `inline_fast` with `light_cap=0`
+# while 256-4,096+ light scenes never make `FAST` slower than `BALANCED`), shadow rays for the 2
 # strongest casters only, no reflection rays (a MuJoCo `reflectance` stays a specular F0; its ray:
-# +50 % GPU), opaque shadows, 2 translucent layers and isotropic texture filtering. Against the
-# default (RTX PRO 6000, 512^2 x 512 worlds): a large office interior -58 % frame time (70.7 vs
-# 169.7 ms), other interiors -63..-67 %, a feature-dense room -38 %, an open courtyard -29 %, robot
-# / HDRI tabletops about -20 %. Its tier's OptiX register caps are lower
-# (`core/build/variants/registers.OPTIX_REGISTERS`).
+# +50 % GPU), opaque shadows, 2 translucent layers and isotropic texture filtering. Its tier's
+# OptiX register caps are lower (`core/build/variants/registers.OPTIX_REGISTERS`).
 FAST: Final[Mapping[str, object]] = types.MappingProxyType(
   {
     "lighting.area_lights": "point",
-    "lighting.max_exact": None,
+    "lighting.max_exact": 4,
     "lighting.visible_lights": False,
     "lighting.contact_ao": 0.0,
     "shadows.samples": 1,

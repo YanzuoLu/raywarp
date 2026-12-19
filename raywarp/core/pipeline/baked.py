@@ -155,6 +155,7 @@ class Baked:
     self._probe_key_cache: tuple[int, object, object, tuple[object, ...]] | None = None
     self._static_gi_ok: bool = False
     self._static_gi_state: tuple[int, object, object, int, Frame] | None = None
+    self._last_spacing: float | None = None
 
   def drop_grid(self) -> None:
     """Rebuilds the light grid / light BVH on its next use."""
@@ -720,7 +721,9 @@ class Baked:
     skips = self._skips
     if skips is None:
       raise RuntimeError("the digests' skips are prepared with the hidden instances (_hidden)")
-    digests = _digests(ctx, frame, skips) if tracked else None
+    init_spacing = ctx.settings.gi.spacing if ctx.settings.gi.spacing is not None else self._last_spacing
+    init_quantum = gi_groups.POSITION_QUANTUM * float(init_spacing) if init_spacing is not None else 0.0
+    digests = _digests(ctx, frame, skips, quantum=init_quantum) if tracked else None
     basis_linear_only = ctx.settings.gi.basis and not _has_nonlinear_gi_dr(ctx, frame)
     relit = digests is not None and not basis_linear_only and (self._continuous or gi_groups.relit(digests))
     groups = gi_lib.Groups(
@@ -754,6 +757,22 @@ class Baked:
         walls_see_through=walls_see,
         rays=placement,
       )
+    self._last_spacing = float(np.min(vol.spacing))
+    # If initial unquantised digests triggered `relit` only due to sub-probe-spacing tracking light
+    # drift across worlds (e.g. post-`mjw.step()` multi-world RL), collapse to a single tracked
+    # group once `vol.spacing` is known instead of allocating & tracing a 512-world Relight volume.
+    if (
+      relit
+      and not self._continuous
+      and init_quantum == 0.0
+      and any(name in ("light_pos", "light_dir") for name, _ in gi_groups.per_world_inputs(frame))
+    ):
+      q_digests = _digests(ctx, frame, skips, quantum=gi_groups.POSITION_QUANTUM * self._last_spacing)
+      if len(np.unique(q_digests, axis=0)) == 1:
+        groups = gi_lib.Groups(ctx.nworld, digests=q_digests, device=wp.get_device(ctx.scene.device))
+        vol.groups = groups
+        vol.struct.world_group = groups.world_group
+        relit = False
     self.log.bake(self._reason, cached=stored is not None)
     # A later bake without a drop: GI switched on again by a setting.
     self._reason = gi_lib.Reason.SETTINGS
@@ -1213,10 +1232,12 @@ def gi_tracked(ctx: FrameContext, frame: Frame) -> bool:
   return ctx.nworld > 1 and (declared or bool(gi_lib.per_world_inputs(frame)))
 
 
-def _digests(ctx: FrameContext, frame: Frame, skips: gi_groups.Skips[int]) -> np.ndarray[[int, 2], np.dtype[np.uint32]]:
+def _digests(
+  ctx: FrameContext, frame: Frame, skips: gi_groups.Skips[int], *, quantum: float = 0.0
+) -> np.ndarray[[int, 2], np.dtype[np.uint32]]:
   """The worlds' GI input digests (`shade.gi.groups.digest`), read to the host (once per bake)."""
   out = wp.zeros((ctx.nworld, 2), dtype=wp.uint32, device=wp.get_device(ctx.scene.device))
-  return host_copy(gi_lib.digest(frame, ctx.nworld, skips, out))
+  return host_copy(gi_lib.digest(frame, ctx.nworld, skips, out, quantum))
 
 
 def _probe_grid(

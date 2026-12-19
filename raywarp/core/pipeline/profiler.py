@@ -1825,10 +1825,12 @@ def _run_ablation_attribution[S](  # noqa: C901, PLR0915 (controlled multi-step 
   sim: S | None,
   seed: wp.array[wp.int32, [1]],
   *,
+  active: wp.array[wp.int32, [int]] | None = None,
   baseline_ms: float,
   baseline_passes: tuple[PassTiming, ...],
   warmup: int,
   repeats: int,
+  graph: bool = False,
 ) -> tuple[FeatureAttribution, ...]:
   """Runs a controlled incremental ablation ladder isolating each active feature's marginal ms.
 
@@ -2015,6 +2017,17 @@ def _run_ablation_attribution[S](  # noqa: C901, PLR0915 (controlled multi-step 
         continue
       if cfg == orig_settings:
         step_ms = baseline_ms
+      elif graph:
+        step_graph_ms: float | None = None
+        try:
+          step_graph_ms = _measure_cuda_graph_ms(renderer, sim, seed, active, warmup=ab_warmup, repeats=ab_repeats)
+        except Exception:  # noqa: BLE001 (fallback to eager timing if an intermediate ablation step cannot capture)
+          step_graph_ms = None
+        step_ms = (
+          step_graph_ms
+          if step_graph_ms is not None
+          else _time_renderer_ms(renderer, sim, seed, warmup=ab_warmup, repeats=ab_repeats)
+        )
       else:
         step_ms = _time_renderer_ms(renderer, sim, seed, warmup=ab_warmup, repeats=ab_repeats)
       if step_name == "geometry_traversal":
@@ -2171,14 +2184,17 @@ def profile_renderer[S](
 
   # Feature-level attribution.
   if attr_mode == "ablation":
+    use_graph_attr = graph and graph_ms is not None
     feature_attr = _run_ablation_attribution(
       renderer,
       sim,
       seed_array,
-      baseline_ms=total_ms,
+      active=active,
+      baseline_ms=graph_ms if use_graph_attr and graph_ms is not None else total_ms,
       baseline_passes=passes,
       warmup=warmup,
       repeats=repeats,
+      graph=use_graph_attr,
     )
   elif attr_mode == "passes":
     feature_attr = _passes_attribution(passes, total_ms)

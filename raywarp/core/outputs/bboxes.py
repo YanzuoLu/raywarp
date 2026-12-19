@@ -52,6 +52,9 @@ type OcclusionMode = Literal["projected_box", "exact"]
 
 # Horizontal pixel span per thread in Pass 1 (up to 32x fewer atomics on coherent masks).
 _RUN_WIDTH: Final = 32
+# Horizontal pixel span per thread in Pass 3 (`occlusion="exact"`) on CUDA so wide boxes
+# parallelize across SMs instead of executing up to 1,920 serial BVH raycasts on one thread.
+_EXACT_SPAN_CUDA: Final = 32
 # Fixed local storage for clipped 2D polygons (distorted / fisheye OBB corners + edge midpoints
 # <= 26 verts, +4 viewport clips <= 30).
 _MAX_POLY: Final = 32
@@ -586,8 +589,8 @@ def _project_obbs(  # noqa: PLR0913, PLR0915  # single pass computing cam OBBs, 
   w, c, o = wp.tid()
   if skip[wp.min(w, skip.shape[0] - 1)]:
     return
-  cam_pos = views.pos[w, c]
-  cam_rot = views.rot[w, c]
+  cam_pos = views.pos[w % views.pos.shape[0], c]
+  cam_rot = views.rot[w % views.rot.shape[0], c]
   cam_rot_t = wp.transpose(cam_rot)
   cw = center_world[w, o]
   rw = rot_world[w, o]
@@ -672,6 +675,52 @@ def _project_obbs(  # noqa: PLR0913, PLR0915  # single pass computing cam OBBs, 
 
 
 @wp.func
+def _hit_prepared_instance(
+  shape: wp.int32,
+  pos: wp.vec3,
+  rot: wp.mat33,
+  r_unit: wp.mat33,
+  scale: wp.float32,
+  size: wp.vec3,
+  mesh_idx: wp.int32,
+  blas: _BlasTable,
+  origin: wp.vec3,
+  direction: wp.vec3,
+  max_dist: wp.float32,
+) -> bool:
+  """Isolated ray intersection against a pre-unpacked instance (pose/size hoisted per span)."""
+  t = wp.float32(-1.0)
+  if shape == wp.static(int(ShapeType.SPHERE)):
+    r = size[0] * scale
+    t, _n = primitives.ray_sphere(pos, r * r, origin, direction)
+  elif shape == wp.static(int(ShapeType.BOX)):
+    t, _n = primitives.ray_box(pos, r_unit, size * scale, origin, direction)
+  elif shape == wp.static(int(ShapeType.CAPSULE)):
+    t, _n = primitives.ray_capsule(pos, r_unit, size * scale, origin, direction)
+  elif shape == wp.static(int(ShapeType.CYLINDER)):
+    t, _n = primitives.ray_cylinder(pos, r_unit, size * scale, origin, direction)
+  elif shape == wp.static(int(ShapeType.ELLIPSOID)):
+    t, _n = primitives.ray_ellipsoid(pos, r_unit, size * scale, origin, direction)
+  elif shape == wp.static(int(ShapeType.PLANE)):
+    t, _n = primitives.ray_plane(pos, r_unit, size, origin, direction)
+  elif shape == wp.static(int(ShapeType.MESH)) or shape == wp.static(int(ShapeType.SDF)):
+    if mesh_idx >= 0 and mesh_idx < blas.mesh_bvh.shape[0]:
+      lpnt, lvec = accel_meshes.mesh_ray(pos, rot, origin, direction)
+      q = wp.mesh_query_ray(blas.mesh_bvh[mesh_idx], lpnt, lvec, max_dist)
+      if q.result and q.t >= 0.0 and q.t <= max_dist:
+        return True
+    return False
+  elif shape == wp.static(int(ShapeType.HFIELD)):
+    if mesh_idx >= 0 and mesh_idx < blas.hfield_bvh.shape[0]:
+      lpnt, lvec = accel_meshes.mesh_ray(pos, rot, origin, direction)
+      q = wp.mesh_query_ray(blas.hfield_bvh[mesh_idx], lpnt, lvec, max_dist)
+      if q.result and q.t >= 0.0 and q.t <= max_dist:
+        return True
+    return False
+  return t >= 0.0 and t <= max_dist
+
+
+@wp.func
 def _hit_single_instance(
   inst: ground_truth.Instances,
   blas: _BlasTable,
@@ -686,44 +735,10 @@ def _hit_single_instance(
     return False
   shape = inst.shape[k]
   pos, rot = ground_truth._pose(inst, w, k)
+  r_unit, scale = _orthonormal_frame(rot)
   size = inst.size[w % inst.size.shape[0], k]
-  t = wp.float32(-1.0)
-  if shape == wp.static(int(ShapeType.SPHERE)):
-    _r_unit, s = _orthonormal_frame(rot)
-    r = size[0] * s
-    t, _n = primitives.ray_sphere(pos, r * r, origin, direction)
-  elif shape == wp.static(int(ShapeType.BOX)):
-    r_unit, s = _orthonormal_frame(rot)
-    t, _n = primitives.ray_box(pos, r_unit, size * s, origin, direction)
-  elif shape == wp.static(int(ShapeType.CAPSULE)):
-    r_unit, s = _orthonormal_frame(rot)
-    t, _n = primitives.ray_capsule(pos, r_unit, size * s, origin, direction)
-  elif shape == wp.static(int(ShapeType.CYLINDER)):
-    r_unit, s = _orthonormal_frame(rot)
-    t, _n = primitives.ray_cylinder(pos, r_unit, size * s, origin, direction)
-  elif shape == wp.static(int(ShapeType.ELLIPSOID)):
-    r_unit, s = _orthonormal_frame(rot)
-    t, _n = primitives.ray_ellipsoid(pos, r_unit, size * s, origin, direction)
-  elif shape == wp.static(int(ShapeType.PLANE)):
-    r_unit, _s = _orthonormal_frame(rot)
-    t, _n = primitives.ray_plane(pos, r_unit, size, origin, direction)
-  elif shape == wp.static(int(ShapeType.MESH)) or shape == wp.static(int(ShapeType.SDF)):
-    m = inst.mesh[w % inst.mesh.shape[0], k]
-    if m >= 0 and m < blas.mesh_bvh.shape[0]:
-      lpnt, lvec = accel_meshes.mesh_ray(pos, rot, origin, direction)
-      q = wp.mesh_query_ray(blas.mesh_bvh[m], lpnt, lvec, max_dist)
-      if q.result and q.t >= 0.0 and q.t <= max_dist:
-        return True
-    return False
-  elif shape == wp.static(int(ShapeType.HFIELD)):
-    m = inst.mesh[w % inst.mesh.shape[0], k]
-    if m >= 0 and m < blas.hfield_bvh.shape[0]:
-      lpnt, lvec = accel_meshes.mesh_ray(pos, rot, origin, direction)
-      q = wp.mesh_query_ray(blas.hfield_bvh[m], lpnt, lvec, max_dist)
-      if q.result and q.t >= 0.0 and q.t <= max_dist:
-        return True
-    return False
-  return t >= 0.0 and t <= max_dist
+  mesh_idx = inst.mesh[w % inst.mesh.shape[0], k]
+  return _hit_prepared_instance(shape, pos, rot, r_unit, scale, size, mesh_idx, blas, origin, direction, max_dist)
 
 
 @wp.kernel
@@ -735,8 +750,69 @@ def _reset_unocc(skip: wp.array1d[bool], unocc: wp.array3d[wp.int32]) -> None:
   unocc[w, c, o] = 0
 
 
+@wp.func
+def _trace_exact_span_single(
+  pix: cam_rays.Pixel,
+  inst: ground_truth.Instances,
+  blas: _BlasTable,
+  w: wp.int32,
+  k0: wp.int32,
+  px0: wp.int32,
+  px1: wp.int32,
+  width: wp.int32,
+) -> wp.int32:
+  """Traces one horizontal pixel span `[px0, px1)` against a single hoisted instance `k0`."""
+  if not _instance_shown(inst, w, k0):
+    return wp.int32(0)
+  shape0 = inst.shape[k0]
+  pos0, rot0 = ground_truth._pose(inst, w, k0)
+  r_unit0, scale0 = _orthonormal_frame(rot0)
+  size0 = inst.size[w % inst.size.shape[0], k0]
+  mesh0 = inst.mesh[w % inst.mesh.shape[0], k0]
+  hits = wp.int32(0)
+  p = pix
+  for px in range(px0, px1):
+    p.px = px
+    p.pixelid = p.py * width + px
+    origin, direction, max_dist, _ = _camera_ray_distorted(p, 1, 0, 0)
+    if max_dist <= 0.0:
+      continue
+    if _hit_prepared_instance(shape0, pos0, rot0, r_unit0, scale0, size0, mesh0, blas, origin, direction, max_dist):
+      hits += 1
+  return hits
+
+
+@wp.func
+def _trace_exact_span_group(
+  pix: cam_rays.Pixel,
+  inst: ground_truth.Instances,
+  groups: _GroupTable,
+  blas: _BlasTable,
+  w: wp.int32,
+  start: wp.int32,
+  end: wp.int32,
+  px0: wp.int32,
+  px1: wp.int32,
+  width: wp.int32,
+) -> wp.int32:
+  """Traces one horizontal pixel span `[px0, px1)` against a multi-instance group `[start, end)`."""
+  hits = wp.int32(0)
+  p = pix
+  for px in range(px0, px1):
+    p.px = px
+    p.pixelid = p.py * width + px
+    origin, direction, max_dist, _ = _camera_ray_distorted(p, 1, 0, 0)
+    if max_dist <= 0.0:
+      continue
+    for idx in range(start, end):
+      if _hit_single_instance(inst, blas, w, groups.members[idx], origin, direction, max_dist):
+        hits += 1
+        break
+  return hits
+
+
 @wp.kernel
-def _exact_occlusion_rows(
+def _exact_occlusion_rows(  # noqa: PLR0913  # isolated per-object span raycast inputs
   # In:
   views: ground_truth.Views,
   inst: ground_truth.Instances,
@@ -746,11 +822,13 @@ def _exact_occlusion_rows(
   skip: wp.array1d[bool],
   ncam: wp.int32,
   nobj: wp.int32,
+  n_spans_x: wp.int32,
+  span_width: wp.int32,
   # Out:
   unocc_out: wp.array3d[wp.int32],
 ) -> None:
-  """Pass 3: isolated per-object raycast over every row inside `bbox_2d_loose`."""
-  flat_obj, py = wp.tid()
+  """Pass 3: isolated per-object raycast over horizontal pixel spans inside `bbox_2d_loose`."""
+  flat_obj, span_idx = wp.tid()
   o = flat_obj % nobj
   tmp = flat_obj // nobj
   c = tmp % ncam
@@ -761,12 +839,24 @@ def _exact_occlusion_rows(
   if box[2] <= box[0] or box[3] <= box[1]:
     return
   res = views.res[c]
+  py = span_idx // n_spans_x
+  sx = span_idx - py * n_spans_x
   iy0 = wp.max(int(wp.floor(box[1])), 0)
   iy1 = wp.min(int(wp.ceil(box[3])), res[1])
   if py < iy0 or py >= iy1:
     return
   ix0 = wp.max(int(wp.floor(box[0])), 0)
   ix1 = wp.min(int(wp.ceil(box[2])), res[0])
+  px0 = wp.max(ix0, sx * span_width)
+  px1 = wp.min(ix1, (sx + 1) * span_width)
+  if px0 >= px1:
+    return
+
+  rw = w % groups.adr.shape[0]
+  start = groups.adr[rw, o]
+  end = start + groups.count[rw, o]
+  if start >= end:
+    return
 
   pix = cam_rays.Pixel()
   pix.camid = c
@@ -779,26 +869,13 @@ def _exact_occlusion_rows(
   pix.fovy = views.fovy[w % views.fovy.shape[0], c]
   pix.intrinsics = views.intrinsics[w % views.intrinsics.shape[0], c]
   pix.distortion = views.distortion[w % views.distortion.shape[0], c]
-  pix.pos = views.pos[w, c]
-  pix.rot = views.rot[w, c]
+  pix.pos = views.pos[w % views.pos.shape[0], c]
+  pix.rot = views.rot[w % views.rot.shape[0], c]
 
-  rw = w % groups.adr.shape[0]
-  start = groups.adr[rw, o]
-  end = start + groups.count[rw, o]
-  row_hits = wp.int32(0)
-  for px in range(ix0, ix1):
-    pix.px = px
-    pix.pixelid = py * res[0] + px
-    origin, direction, max_dist, _ = _camera_ray_distorted(pix, 1, 0, 0)
-    if max_dist <= 0.0:
-      continue
-    hit_any = wp.int32(0)
-    for idx in range(start, end):
-      if _hit_single_instance(inst, blas, w, groups.members[idx], origin, direction, max_dist):
-        hit_any = wp.int32(1)
-        break
-    if hit_any != 0:
-      row_hits += 1
+  if end - start == 1:
+    row_hits = _trace_exact_span_single(pix, inst, blas, w, groups.members[start], px0, px1, res[0])
+  else:
+    row_hits = _trace_exact_span_group(pix, inst, groups, blas, w, start, end, px0, px1, res[0])
   if row_hits > 0:
     wp.atomic_add(unocc_out, w, c, o, row_hits)
 
@@ -1139,10 +1216,12 @@ def compute[S, NWorld: IntVar](  # noqa: C901, PLR0913  # renderer state and req
     blas.mesh_bvh = scene.meshes.bvhs("sah", used=None, framed=False) if scene.meshes.nmesh > 0 else result._empty_u64
     blas.hfield_bvh = scene.meshes.hfield_bvh_id if scene.meshes.hfield_bvh_id is not None else result._empty_u64
     wp.launch(_reset_unocc, dim=(nworld, ncam, nobj), inputs=[skip], outputs=[result.unoccluded_pixels], device=device)
+    exact_span = _EXACT_SPAN_CUDA if device.is_cuda else max(max_w, 1)
+    n_exact_spans_x = (max_w + exact_span - 1) // exact_span
     wp.launch(
       _exact_occlusion_rows,
-      dim=(nworld * ncam * nobj, max_h),
-      inputs=[views, inst, grp, blas, result.bbox_2d_loose, skip, ncam, nobj],
+      dim=(nworld * ncam * nobj, max_h * n_exact_spans_x),
+      inputs=[views, inst, grp, blas, result.bbox_2d_loose, skip, ncam, nobj, n_exact_spans_x, exact_span],
       outputs=[result.unoccluded_pixels],
       device=device,
     )

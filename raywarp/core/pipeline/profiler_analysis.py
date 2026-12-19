@@ -973,12 +973,19 @@ class ScalingPoint:
   tier: str = ""
   fallback_reasons: tuple[str, ...] = ()
   launches: int = 0
+  graph_ms: float | None = None
+
+  @property
+  def effective_ms(self) -> float:
+    """Preferred timing metric for scaling fits & cliff detection (`graph_ms` when available)."""
+    return self.graph_ms if self.graph_ms is not None else self.total_ms
 
   def to_dict(self) -> dict[str, object]:
     """Serialises this scaling point into a JSON-compatible dictionary."""
     return {
       "n": self.n,
       "total_ms": self.total_ms,
+      "graph_ms": self.graph_ms,
       "vram_mb": self.vram_mb,
       "tier": self.tier,
       "fallback_reasons": list(self.fallback_reasons),
@@ -1055,14 +1062,31 @@ class ScalingReport:
       if self.vram_exponent is not None and self.vram_r2 is not None
       else "n/a"
     )
+    has_graph = any(p.graph_ms is not None for p in self.points)
     lines = [
       f"Scaling Report: {self.name}  [time ~ {t_exp}, vram ~ {v_exp}]",
-      f"{'N':>10} {'Time (ms)':>11} {'VRAM (MiB)':>12} {'Launches':>10} {'Tier':<16}",
-      "-" * 63,
     ]
-    for p in self.points:
-      n_str = f"{int(p.n)}" if p.n == int(p.n) else f"{p.n:.2f}"
-      lines.append(f"{n_str:>10} {p.total_ms:>11.3f} {p.vram_mb:>12.2f} {p.launches:>10d} {p.tier:<16}")
+    if has_graph:
+      lines.extend(
+        [
+          f"{'N':>10} {'Graph (ms)':>11} {'Eager (ms)':>11} {'VRAM (MiB)':>12} {'Launches':>10} {'Tier':<16}",
+          "-" * 75,
+        ]
+      )
+      for p in self.points:
+        n_str = f"{int(p.n)}" if p.n == int(p.n) else f"{p.n:.2f}"
+        g_str = f"{p.graph_ms:>11.3f}" if p.graph_ms is not None else f"{'n/a':>11}"
+        lines.append(f"{n_str:>10} {g_str} {p.total_ms:>11.3f} {p.vram_mb:>12.2f} {p.launches:>10d} {p.tier:<16}")
+    else:
+      lines.extend(
+        [
+          f"{'N':>10} {'Time (ms)':>11} {'VRAM (MiB)':>12} {'Launches':>10} {'Tier':<16}",
+          "-" * 63,
+        ]
+      )
+      for p in self.points:
+        n_str = f"{int(p.n)}" if p.n == int(p.n) else f"{p.n:.2f}"
+        lines.append(f"{n_str:>10} {p.total_ms:>11.3f} {p.vram_mb:>12.2f} {p.launches:>10d} {p.tier:<16}")
     if self.cliffs:
       lines.append("")
       lines.append(f"Detected Scaling Cliffs ({len(self.cliffs)}):")
@@ -1082,17 +1106,33 @@ class ScalingReport:
       if self.vram_exponent is not None and self.vram_r2 is not None
       else "n/a"
     )
+    has_graph = any(p.graph_ms is not None for p in self.points)
     lines = [
       f"## Scaling Report: `{self.name}`",
       "",
       f"- **Time Scaling:** {t_exp}",
       f"- **VRAM Scaling:** {v_exp}",
       "",
-      "| N | Time (ms) | VRAM (MiB) | Launches | Tier |",
-      "|---:|---:|---:|---:|---|",
     ]
-    for p in self.points:
-      lines.append(f"| {p.n:g} | {p.total_ms:.3f} | {p.vram_mb:.2f} | {p.launches} | `{p.tier}` |")
+    if has_graph:
+      lines.extend(
+        [
+          "| N | Graph (ms) | Eager (ms) | VRAM (MiB) | Launches | Tier |",
+          "|---:|---:|---:|---:|---:|---|",
+        ]
+      )
+      for p in self.points:
+        g_str = f"{p.graph_ms:.3f}" if p.graph_ms is not None else "n/a"
+        lines.append(f"| {p.n:g} | {g_str} | {p.total_ms:.3f} | {p.vram_mb:.2f} | {p.launches} | `{p.tier}` |")
+    else:
+      lines.extend(
+        [
+          "| N | Time (ms) | VRAM (MiB) | Launches | Tier |",
+          "|---:|---:|---:|---:|---|",
+        ]
+      )
+      for p in self.points:
+        lines.append(f"| {p.n:g} | {p.total_ms:.3f} | {p.vram_mb:.2f} | {p.launches} | `{p.tier}` |")
     if self.cliffs:
       lines.extend(["", "### Detected Cliffs", ""])
       for c in self.cliffs:
@@ -1136,22 +1176,24 @@ def analyze_scaling(
   """Fits power-law exponents (`T(N) ~ N^alpha`, `VRAM(N) ~ N^beta`) and detects step cliffs."""
   ordered = tuple(sorted(points, key=lambda p: p.n))
   ns = [p.n for p in ordered]
-  t_exp, t_r2 = _fit_power_law(ns, [p.total_ms for p in ordered])
+  t_exp, t_r2 = _fit_power_law(ns, [p.effective_ms for p in ordered])
   v_exp, v_r2 = _fit_power_law(ns, [p.vram_mb for p in ordered])
 
   cliffs: list[ScalingCliff] = []
   for prev, cur in itertools.pairwise(ordered):
     scale_ratio = (cur.n / prev.n) if prev.n > 0.0 else 1.0
+    prev_ms = prev.effective_ms
+    cur_ms = cur.effective_ms
     if cur.tier != prev.tier or cur.fallback_reasons != prev.fallback_reasons:
       fb = f" ({', '.join(cur.fallback_reasons)})" if cur.fallback_reasons else ""
-      t_ratio = (cur.total_ms / prev.total_ms) if prev.total_ms > 0.0 else 0.0
+      t_ratio = (cur_ms / prev_ms) if prev_ms > 0.0 else 0.0
       cliffs.append(
         ScalingCliff(
           metric="tier",
           from_n=prev.n,
           to_n=cur.n,
-          from_val=prev.total_ms,
-          to_val=cur.total_ms,
+          from_val=prev_ms,
+          to_val=cur_ms,
           value_ratio=t_ratio,
           scale_ratio=scale_ratio,
           reason=(
@@ -1160,21 +1202,21 @@ def analyze_scaling(
           ),
         )
       )
-    if scale_ratio > 1.0 and prev.total_ms > 0.0:
-      t_ratio = cur.total_ms / prev.total_ms
+    if scale_ratio > 1.0 and prev_ms > 0.0:
+      t_ratio = cur_ms / prev_ms
       if t_ratio > cliff_factor * scale_ratio:
         cliffs.append(
           ScalingCliff(
             metric="time",
             from_n=prev.n,
             to_n=cur.n,
-            from_val=prev.total_ms,
-            to_val=cur.total_ms,
+            from_val=prev_ms,
+            to_val=cur_ms,
             value_ratio=t_ratio,
             scale_ratio=scale_ratio,
             reason=(
               f"superlinear jump: time grew {t_ratio:.2f}x vs {scale_ratio:.2f}x N "
-              f"({prev.total_ms:.3f} -> {cur.total_ms:.3f} ms)"
+              f"({prev_ms:.3f} -> {cur_ms:.3f} ms)"
             ),
           )
         )
@@ -1255,6 +1297,7 @@ def profile_scaling[T: (int, float), S](
           tier=tier,
           fallback_reasons=fb,
           launches=prof.total_launches,
+          graph_ms=prof.graph_ms,
         )
       )
     finally:

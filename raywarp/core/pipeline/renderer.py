@@ -1472,6 +1472,8 @@ class Renderer[S](RendererControls[S]):
     self._check_open("render")
     seed_array = self._seed_array(seed)
     self._check_sim(sim)
+    if sim is not None:
+      self._last_sim = sim
     self._use_active(active)
     graphs = self._graphs
     capturing = device_caps(self.device).capturing()
@@ -1591,6 +1593,8 @@ class Renderer[S](RendererControls[S]):
   def eager_frame(self, sim: S | None, seed: wp.array[wp.int32, [1]], *, polled: bool) -> None:
     """Enqueues the frame's work (recorded when the device's stream is capturing); `polled`: the
     host checks of `_before_replay` already ran for it (`graph.FrameGraphs`)."""
+    if sim is not None:
+      self._last_sim = sim
     self._free_camera_static = self._free_camera_epoch == self._last_render_camera_epoch
     backend = self._backend
     # Builds / compiles what the frame needs, after the constructor's background compiles: no
@@ -3053,6 +3057,7 @@ class Renderer[S](RendererControls[S]):
     self._lr_rig = None
     self._lr_buffers = None
     self._lr_sizes_wp = None
+    self._last_sim = None
     self._area = None
     self._lut = None
     self._local_probes = None

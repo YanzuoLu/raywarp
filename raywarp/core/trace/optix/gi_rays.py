@@ -9,12 +9,14 @@ from __future__ import annotations
 import dataclasses
 from typing import TYPE_CHECKING, final
 
+import numpy as np
 import warp as wp
 
 from raywarp.core.kernels import wf_gi, wf_secondary
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.structs import EnvironmentArrays
 from raywarp.core.kernels.wf_common import WF_MODULE_OPTIONS, ShadowBatch, reset_counter_kernel
+from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_transmit
 from raywarp.core.shade.gi import kernels as gi_kernels
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.trace.optix.dispatch import (
@@ -314,6 +316,21 @@ class WavefrontPlacement:
       wp.launch(k_fin, dim=ntex, inputs=[launch, first, ntex, gs.free], device=dev)
 
 
+def _has_static_transparency(ctx: FrameContext) -> bool:
+  """Whether any static (non-dynamic) instance needs multi-layer pass-through in GI relight."""
+  if not ctx.effective.transparency:
+    return False
+  dyn = np.asarray(ctx.layout.dynamic, bool).copy()
+  for mask in ctx.layout.groups.values():
+    dyn |= np.asarray(mask, bool)
+  sc = ctx.scene
+  tx = shadow_transmit(sc)
+  static_tx = tx.size > 0 and bool(np.any(np.any(tx > 0.0, axis=-1) & (~dyn[: len(tx)])))
+  sc_caps = sc.capabilities
+  pw_alpha = "instance.color" in ctx.per_world_fields or "material.base_color" in ctx.per_world_fields
+  return static_tx or sc_caps.transmissive or sc_caps.alpha_map or pw_alpha
+
+
 @final
 class WavefrontGiRays:
   """GI bake rays (`GiRays` protocol) executed through `ThinTracer` + scene-free `wf_gi` kernels."""
@@ -531,8 +548,9 @@ class WavefrontGiRays:
       caps = self.wf._cached_caps(self.ctx)
       sh_mult = max(1, caps.n_casters)
       # Coarse relight probe rays only need at most 2 layers (glass pass-through + opaque hit),
-      # avoiding 12x unconditional trace_closest_batch + trace_shadow_batch launches per batch.
-      nlayer = min(2, max(1, int(self.ctx.params.max_layers))) if eff.transparency else 1
+      # and only when at least one *static* (non-dynamic) instance is translucent/transmissive:
+      # dynamic instances are masked to alpha=0 for GI rays and skipped in a single closest-hit ray.
+      nlayer = min(2, max(1, self.ctx.params.max_layers)) if _has_static_transparency(self.ctx) else 1
       dev = self.wf.device
       chunk = _new_chunk(self.wf.device)
       chunk.spp = 1
@@ -545,18 +563,25 @@ class WavefrontGiRays:
       # Opaque fast path: ALL `rows` worlds trace the exact same `base_rays <= 32,768` static
       # world-0 closest-hit rays! Trace them ONCE instead of `rows` times.
       if nlayer == 1:
+        has_moving_lights = bool(self.ctx.scene.binding.moving_lights())
+        shared_light_pos = src.light_pos.shape[0] <= 1 or (
+          not has_moving_lights and "light.pos" not in self.ctx.per_world_fields
+        )
+        shared_light_dir = src.light_dir.shape[0] <= 1 or (
+          not has_moving_lights and "light.dir" not in self.ctx.per_world_fields
+        )
         shared_light_geom = (
-          src.light_pos.shape[0] <= 1
-          and src.light_dir.shape[0] <= 1
+          shared_light_pos
+          and shared_light_dir
           and src.light_size.shape[0] <= 1
           and src.light_type.shape[0] <= 1
           and src.light_shape.shape[0] <= 1
           and src.instance_material.shape[0] <= 1
           and not eff.translucent_shadows
-          and base_rays * max(1, int(lit_use.nlight)) <= 524_288
+          and base_rays * max(1, lit_use.nlight) <= 524_288
         )
         if shared_light_geom:
-          vis_slots = base_rays * max(1, int(lit_use.nlight))
+          vis_slots = base_rays * max(1, lit_use.nlight)
           batch_rays = max(nray, min(total_samples * nray, 1 << 20))
           batch_samples = max(1, min(total_samples, batch_rays // nray))
           accum_cap = max(vis_slots, batch_samples * nray)
@@ -593,7 +618,7 @@ class WavefrontGiRays:
 
         # Moving/per-world light geometry on opaque scene: share the `base_rays <= 32,768`
         # closest-hit rays ONCE and stream only per-world shadows in large chunks.
-        batch_rays = max(nray, min(total_samples * nray, (1 << 19) // max(1, sh_mult // 4)))
+        batch_rays = max(nray, min(total_samples * nray, (1 << 20) // max(1, sh_mult // 4)))
         batch_samples = max(1, min(total_samples, batch_rays // nray))
         max_rays = max(base_rays, batch_samples * nray)
         gs.ensure(max_rays, batch_samples * nray * sh_mult, need_probe=False)
@@ -619,7 +644,7 @@ class WavefrontGiRays:
           wp.launch(k_red, dim=cnt_s, inputs=[env_use, launch, gs.sq, first_s, cnt_s], device=dev)
         return
 
-      batch_rays = max(nray, min(total_samples * nray, (1 << 17) // max(1, sh_mult // 4)))
+      batch_rays = max(nray, min(total_samples * nray, (1 << 19) // max(1, sh_mult // 4)))
       batch_samples = max(1, min(total_samples, batch_rays // nray))
       max_rays = batch_samples * nray
       gs.ensure(max_rays, max_rays * sh_mult, need_probe=True)

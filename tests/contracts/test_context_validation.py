@@ -190,6 +190,7 @@ _QUALITY = {**_QUALITY_OLD, "shadows.samples": 2}
 OLD_PRESETS = {
   "fast": {
     "shadows.max_casters": 2,
+    "lighting.max_exact": 4,  # W8 fleet sweep: cap FAST exact lights <= BALANCED so FAST beats BALANCED at 256-4k lights
     "lighting.light_grid": "auto",  # robotics defaults: on from 8 lights
     "reflections.enabled": False,
     "transparency.max_layers": 2,
