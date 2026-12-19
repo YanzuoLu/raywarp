@@ -783,6 +783,16 @@ class ProbeVolume:
       device=dev,
     )
 
+  def reset_irradiance(self) -> None:
+    """Resets irradiance maps, irradiance atlas, ambient cube texture, and update counter to
+    their post-placement cold state so an in-place re-bake matches a fresh cold bake."""
+    self.struct.irradiance.zero_()
+    self.irradiance_atlas.refresh(self.struct.irradiance)
+    staging = self.cube.staging()
+    staging.zero_()
+    self.cube.struct.texture.copy_from(staging)
+    self.updates.fill_(math.ceil(STATIC_RAYS / self.rays))
+
   def update(
     self,
     inputs: ProbeInputs,
@@ -800,7 +810,15 @@ class ProbeVolume:
     for first_group in range(0, self.ngroup, self.chunk):
       n = min(self.chunk, self.ngroup - first_group)
       self._trace_chunk(inputs, lit, gate, first_group, n, self.no_hits)
-      self._cascade_filter_chunk(near_buf, far_buf, first_group, n, hysteresis=step.hysteresis, gate=gate)
+      self._cascade_filter_chunk(
+        near_buf,
+        far_buf,
+        first_group,
+        n,
+        hysteresis=step.hysteresis,
+        hysteresis_buf=step.hysteresis_buf,
+        gate=gate,
+      )
     if counted:
       self.count(gate)
 
@@ -835,10 +853,11 @@ class ProbeVolume:
     n: int,
     *,
     hysteresis: float = 0.0,
+    hysteresis_buf: wp.array[float, [1]] | None = None,
     gate: Gate | None = None,
   ) -> None:
     """2-Cascade RC distance-split blend + far-field filter (`E = J_0 + beta_0 * E_1`) with
-    optional adaptive DDGI temporal hysteresis (`hysteresis > 0`)."""
+    optional adaptive DDGI temporal hysteresis (`hysteresis > 0` or `hysteresis_buf`)."""
     irradiance = self.struct.irradiance
     nirr = IRR_TEXELS * IRR_TEXELS
     g = self.groups
@@ -869,13 +888,22 @@ class ProbeVolume:
       )
 
     self.bands(wp.get_module(kernels.__name__), run_split)
-    wp.launch(
-      kernels.filter_irradiance_cascade,
-      dim=(n, self.nprobe, nirr),
-      inputs=[self.struct, near_buf, far_buf, use_gate, g.rep, g.nworld, first_group, hysteresis],
-      outputs=[irradiance],
-      device=self.device,
-    )
+    if hysteresis_buf is not None:
+      wp.launch(
+        kernels.filter_irradiance_cascade_dev,
+        dim=(n, self.nprobe, nirr),
+        inputs=[self.struct, near_buf, far_buf, use_gate, g.rep, hysteresis_buf, g.nworld, first_group],
+        outputs=[irradiance],
+        device=self.device,
+      )
+    else:
+      wp.launch(
+        kernels.filter_irradiance_cascade,
+        dim=(n, self.nprobe, nirr),
+        inputs=[self.struct, near_buf, far_buf, use_gate, g.rep, g.nworld, first_group, hysteresis],
+        outputs=[irradiance],
+        device=self.device,
+      )
 
   def _hits(self, rows: int) -> kernels.RayHits:
     """`rows` rows of ray hits (0: none recorded)."""
@@ -977,6 +1005,8 @@ class UpdateStep:
 
   hysteresis: weight of the previous irradiance (the maps are read by the probe hits: each update
   adds a bounce).
+  hysteresis_buf: optional (1,) device array overriding `hysteresis` on device (zero host syncs).
   """
 
   hysteresis: float
+  hysteresis_buf: wp.array[float, [1]] | None = None

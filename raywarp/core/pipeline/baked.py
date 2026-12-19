@@ -135,6 +135,9 @@ class Baked:
     # Whether an untracked (`nworld == 1`) frozen volume saw dynamic light/yaw changes and switched
     # to smooth in-place incremental probe updates instead of full rebake storms.
     self._dynamic_shared = False
+    # Set by `prepare_for_capture` for `nworld == 1` with per-world GI fields so capture records
+    # device-gated incremental probe updates instead of raising `SHARED_CHANGED` on in-place writes.
+    self._capture_dynamic_shared = False
     # Set by `Renderer._reset_worlds` outside graph capture so the next `probes()` checks GI
     # overflow synchronously before rendering Frame 0 (eliminating the 1-frame stale GI lag on
     # episode reset / `active=` resume without adding any host sync to steady-state frames).
@@ -155,20 +158,67 @@ class Baked:
     refreshes stale GI on Frame 0 instead of 1 frame later."""
     self._reset_pending = True
 
-  def needs_reset_check(self) -> bool:
-    """Whether an explicit reset occurred while GI is still on a non-relit static group volume."""
+  def prepare_for_capture(
+    self,
+    *,
+    nworld: int,
+    per_world_fields: frozenset[str],
+    gi_basis: bool,
+  ) -> bool:
+    """Prepares GI state for an explicit CUDA graph capture (`Renderer.capture`) so in-place
+    `PerWorld` material/light mutations execute on device inside the graph instead of triggering
+    group overflow (`StaleBinding`). Returns True if an existing static volume was dropped."""
+    has_gi_pw = any(gi_lib.gi_slot(name) for name in per_world_fields)
+    if not has_gi_pw:
+      return False
+    if nworld > 1:
+      self._continuous = True
+      if self.gi is not None and self.gi.relight is None and self.gi.basis is None:
+        self.drop_probes(gi_lib.Reason.NEW_VARIANT)
+        self.generation += 1
+        return True
+      return False
+    if not gi_basis:
+      self._capture_dynamic_shared = True
+      vol = self.gi
+      if vol is not None and not self._dynamic_shared and vol.relight is None and vol.basis is None:
+        vol.groups.overflow.zero_()
+        vol.groups.host_overflow.zero_()
+        vol.groups._replaced = False
+        vol.ray_buffers()
+        vol.cascade_buffers()
+        vol.cube.staging()
+        self._dynamic_shared = True
+    return False
+
+  def needs_dynamic_shared_reset(self) -> bool:
+    """Whether an explicit reset occurred while `nworld=1` dynamic shared GI is active (needs an
+    eager Frame-0 cold in-place re-bake, with zero host syncs)."""
     return (
       self._reset_pending
+      and self._dynamic_shared
       and self.gi is not None
       and self._skips is not None
       and self.gi.relight is None
       and self.gi.basis is None
     )
 
+  def needs_reset_check(self) -> bool:
+    """Whether an explicit reset occurred while GI is on a tracked multi-world static group volume
+    (may transition K=1 -> Relight on Frame 0 outside captured graph replay)."""
+    return (
+      self._reset_pending
+      and self.gi is not None
+      and self._skips is not None
+      and self.gi.relight is None
+      and self.gi.basis is None
+      and self.gi.groups.tracked
+    )
+
   def check_reset_overflow(self, frame: Frame, device: wp.Device) -> bool:
-    """Synchronously checks GI group/shared digests on an explicit reset frame before CUDA-graph
-    replay so a K=1 -> Relight transition (or `nworld=1` shared GI reset) triggers an eager frame
-    on Frame 0 instead of replaying a stale-GI graph for 1 frame. Returns True if overflowed."""
+    """Synchronously checks GI group digests on an explicit reset frame (outside `RenderGraph`
+    replay) so a K=1 -> Relight transition triggers an eager frame on Frame 0 instead of replaying
+    a stale-GI graph for 1 frame. Returns True if overflowed."""
     if not self.needs_reset_check() or self.gi is None or self._skips is None:
       return False
     self.gi.groups.track(frame, self._skips, shared=True)
@@ -392,30 +442,40 @@ class Baked:
     )
 
   def _consume_reset_pending(self, ctx: FrameContext, frame: Frame) -> bool:
-    """Checks GI group/shared digests synchronously on an explicit reset frame (outside capture)
-    so worlds transitioning out of a shared K=1 bake never suffer a 1-frame stale GI lag."""
+    """Consumes an explicit reset flag (outside capture); only synchronizes group digests when a
+    tracked multi-world static group volume may transition K=1 -> Relight on Frame 0."""
     if not self._reset_pending or device_caps(ctx.scene.device).capturing():
       return False
     self._reset_pending = False
-    if self.gi is not None and self._skips is not None and self.gi.relight is None and self.gi.basis is None:
+    if (
+      self.gi is not None
+      and self._skips is not None
+      and self.gi.relight is None
+      and self.gi.basis is None
+      and self.gi.groups.tracked
+    ):
       self.gi.groups.track(frame, self._skips, shared=True)
       wp.synchronize_device(ctx.scene.device)
     return True
 
   def _rebake_shared_in_place(self, ctx: FrameContext, frame: Frame, backend: TraceBackend) -> None:
-    """Re-bakes irradiance in place on a reset frame for `nworld=1` dynamic shared GI."""
+    """Cold multi-bounce irradiance re-bake in place on a reset frame for `nworld=1` dynamic
+    shared GI (zeros irradiance & cube texture and resets ray rotation counter so the result
+    matches a fresh cold bake with zero stale blotches)."""
     vol = self.gi
     if vol is None or self._skips is None:
       return
     geo = self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
     self.grid_for(ctx, frame, backend)
     inputs = self._probe_inputs(ctx, frame, geo, backend)
+    vol.reset_irradiance()
     vol.bake(inputs, inputs.lights(), ctx.settings.gi.bake_updates)
     vol.groups.sync_shared_baked(frame, self._skips)
+    vol.groups.snapshot_dynamic(ctx.tables.light_pack.lights, ctx.scene.nlight, frame.env_intensity, frame.env_yaw)
 
   def _step_dynamic_shared(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, *, reset_now: bool) -> None:
-    """Runs either a full-bounce in-place re-bake on reset or a gated incremental update for
-    `nworld=1` dynamic shared GI."""
+    """Runs either a cold multi-bounce in-place re-bake on reset or a device-gated incremental
+    update with adaptive hysteresis for `nworld=1` dynamic shared GI."""
     if reset_now:
       self._rebake_shared_in_place(ctx, frame, backend)
       return
@@ -426,7 +486,21 @@ class Baked:
     vol.groups.track_shared_gate(frame, self._skips)
     self.grid_for(ctx, frame, backend)
     inputs = self._probe_inputs(ctx, frame, geo, backend)
-    vol.update(inputs, inputs.lights(), step=gi_volume.UpdateStep(hysteresis=0.93), gate=vol.groups.shared_gate)
+    lit = inputs.lights()
+    hyst_buf = vol.groups.step_dynamic_hysteresis(
+      lit.lights,
+      ctx.scene.nlight,
+      self._skips.lights,
+      frame.env_intensity,
+      frame.env_yaw,
+      float(np.min(vol.spacing)),
+    )
+    vol.update(
+      inputs,
+      lit,
+      step=gi_volume.UpdateStep(hysteresis=gi_groups.DYNAMIC_HYST_MAX, hysteresis_buf=hyst_buf),
+      gate=vol.groups.shared_gate,
+    )
 
   def probes(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, force: int = 0) -> None:  # noqa: C901, PLR0915 (GI probe dispatch & dynamic shared fast path)
     """The frame's probe work: the GI bake on the first frame, then GI's periodic updates
@@ -438,17 +512,21 @@ class Baked:
     tracked = gi_tracked(ctx, frame)
     key = (bake_keys.probe_key(ctx), _variable_opacity(ctx, frame), tracked)
     reset_now = self._consume_reset_pending(ctx, frame)
+    allow_dyn_shared = _allow_dynamic_shared(ctx)
     # A world's inputs that match no group re-classify the worlds (`shade.gi.groups`): one re-bake.
     code = self.gi.groups.overflow_code() if self.gi is not None else 0
     overflowed = code != 0
     self._continuous = self._continuous or code == gi_groups.NEW_VARIANT
-    # Single-world / shared-only dynamic light or env.yaw changes: switch in place to device-gated
-    # incremental probe updates (or full-bounce re-bake on an explicit reset frame).
+    # Single-world / shared-only dynamic light or env.yaw changes (declared via `PerWorld`): switch
+    # in place to device-gated incremental probe updates (or cold multi-bounce re-bake on reset).
+    # Direct simulator table flips without `PerWorld` GI fields (e.g. `m.light_active`) fall through
+    # to a full cold re-bake matching multi-world (`nworld >= 2`) behavior.
     if (
       key == self.probes_built_for
       and code == gi_groups.SHARED_CHANGED
       and self.gi is not None
       and not tracked
+      and allow_dyn_shared
       and self.gi.relight is None
       and self.gi.basis is None
     ):
@@ -496,11 +574,11 @@ class Baked:
         changed_now = vol.groups._replaced or (
           device_caps(vol.device).kind == "cpu" and vol.groups.overflow_code() == gi_groups.SHARED_CHANGED
         )
-        if changed_now and vol.relight is None and vol.basis is None:
+        if changed_now and vol.relight is None and vol.basis is None and allow_dyn_shared:
           vol.groups.reset_shared_overflow()
           self._dynamic_shared = True
           self._step_dynamic_shared(ctx, frame, backend, reset_now=reset_now)
-        elif changed_now and vol.basis is not None:
+        elif changed_now:
           self.drop_probes(gi_lib.Reason.SHARED)
           self.generation += 1
           self._bake(ctx, frame, backend, tracked=tracked)
@@ -606,6 +684,7 @@ class Baked:
       quantum=gi_groups.POSITION_QUANTUM * float(np.min(vol.spacing)),
       ignore=gi_slots.LINEAR_INPUTS if basis_linear_only else frozenset(),
     )
+    groups.snapshot_dynamic(ctx.tables.light_pack.lights, ctx.scene.nlight, frame.env_intensity, frame.env_yaw)
     self._basis_ticks = 0
     self.gi = vol
     self.generation += 1
@@ -647,12 +726,34 @@ class Baked:
       vol.relight = gi_lib.Relight(vol, digests, self.log.counter(ctx.nworld, wp.get_device(ctx.scene.device)), slot_of, nslot)
       vol.relight.adopt(frame, skips, source)
       vol.relight.bake(gi_lib.relit_inputs(self._probe_inputs(ctx, frame, geo, backend)))
-    if ctx.settings.gi.update_every <= 0:
+    self._finalize_baked_volume(ctx, frame, backend, vol, geo=geo, tracked=tracked)
+
+  def _finalize_baked_volume(
+    self,
+    ctx: FrameContext,
+    frame: Frame,
+    backend: TraceBackend,
+    vol: gi_lib.ProbeVolume,
+    *,
+    geo: trace.SoftwareGeometry | None,
+    tracked: bool,
+  ) -> None:
+    """Keeps or releases probe staging buffers after `_bake` depending on update & capture mode."""
+    if self._capture_dynamic_shared and not tracked and vol.relight is None and vol.basis is None:
+      # Captured `nworld=1` graph with per-world GI fields: keep staging/ray buffers allocated
+      # and arm device-gated dynamic updates before graph recording starts.
+      vol.ray_buffers()
+      vol.cascade_buffers()
+      vol.cube.staging()
+      self._dynamic_shared = True
+      if geo is None:
+        self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
+    elif ctx.settings.gi.update_every <= 0:
       vol.release()
     elif geo is None:
       # Restored from disk cache with periodic GI updates enabled: prepare the probe geometry /
       # BVH eagerly on frame 1 so frame 2 inside a CUDA graph capture does not trigger host_copy.
-      geo = self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
+      self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
 
   def _probe_inputs(
     self, ctx: FrameContext, frame: Frame, geo: trace.SoftwareGeometry, backend: TraceBackend
@@ -999,6 +1100,14 @@ def _has_nonlinear_gi_dr(ctx: FrameContext, frame: Frame) -> bool:
     if gi_lib.gi_slot(name) and name not in linear_slots:
       return True
   return any(name not in linear_fields for name, _ in gi_lib.per_world_inputs(frame))
+
+
+def _allow_dynamic_shared(ctx: FrameContext) -> bool:
+  """Whether untracked (`nworld == 1`) shared GI changes should use device-gated incremental
+  updates instead of a full cold re-bake: only when the caller declared `PerWorld` GI fields.
+  Direct mutations of shared simulator tables (`per_world=None`, e.g. `m.light_active`) trigger a
+  full re-bake matching multi-world (`nworld >= 2`) behavior."""
+  return any(gi_lib.gi_slot(name) for name in ctx.per_world_fields)
 
 
 def gi_tracked(ctx: FrameContext, frame: Frame) -> bool:

@@ -210,7 +210,8 @@ def make_reproject(f: Features, model: primary.CameraModel):
   test) of a first hit.
 
   Exact motion: the previous instance pose of the hit point and the previous camera (pose and
-  projection, `previous_pixel`); flex hits and moving ray bundles have no reprojection (-1,
+  projection, `previous_pixel`); flex hits reproject their world hit point through the previous
+  camera (exact camera motion, marked dynamic); moving ray bundles have no reprojection (-1,
   UNKNOWN). A point behind the previous camera's near plane has no motion (-1, BEHIND); one
   outside its image keeps its motion (OUT_OF_FRAME). The projection is camera model `model`'s.
   """
@@ -247,8 +248,6 @@ def make_reproject(f: Features, model: primary.CameraModel):
     camera_static = prev.pos == pix.pos and prev.rot == pix.rot and prev.fovy == pix.fovy and prev.intrinsics == pix.intrinsics
     camera_static = camera_static and prev.distortion == pix.distortion
     g = hit.instance_id
-    if g == wp.static(trace.FLEX_HIT):
-      return wp.vec2(0.0), -1.0, wp.static(unknown), 1  # flex: no previous vertex positions
     if g == -1:
       if camera_static:
         return wp.vec2(0.0), 0.0, wp.static(miss), 0
@@ -263,23 +262,29 @@ def make_reproject(f: Features, model: primary.CameraModel):
         return uv_prev - uv, 0.0, wp.static(miss), 0
       return wp.vec2(0.0), -1.0, wp.static(int(FlowStatus.OUT_OF_FRAME)), 0
     point = origin + direction * hit.dist
-    gpos, gmat = pose(geo, worldid, g)
-    # Shared instances of a compact layout are static (no previous pose column).
-    ppos = gpos
-    pmat = gmat
-    col = column(geo, g)
-    if wp.static(not compact) or col >= 0:
-      ppos = tmp.prev_instance_pos[worldid % tmp.prev_instance_pos.shape[0], col]
-      pmat = tmp.prev_instance_rot[worldid % tmp.prev_instance_rot.shape[0], col]
-    instance_static = ppos == gpos and pmat == gmat
-    is_dyn = wp.where(instance_static, 0, 1)
-    if camera_static and instance_static:
-      return wp.vec2(0.0), depth, wp.static(valid), 0
+    prev_point = point
+    is_dyn = int(1)
+    # Deformable geometry (`FLEX_HIT`): reproject the world hit point through the previous camera
+    # so camera pan/orbit yields accurate motion vectors (eliminating rolling-shutter / motion-blur
+    # silhouette tearing while keeping `is_dyn = 1` for temporal responsiveness).
+    point_static = True
+    if g != wp.static(trace.FLEX_HIT):
+      gpos, gmat = pose(geo, worldid, g)
+      # Shared instances of a compact layout are static (no previous pose column).
+      ppos = gpos
+      pmat = gmat
+      col = column(geo, g)
+      if wp.static(not compact) or col >= 0:
+        ppos = tmp.prev_instance_pos[worldid % tmp.prev_instance_pos.shape[0], col]
+        pmat = tmp.prev_instance_rot[worldid % tmp.prev_instance_rot.shape[0], col]
+      point_static = ppos == gpos and pmat == gmat
+      is_dyn = wp.where(point_static, 0, 1)
+      if not point_static:
+        prev_point = pmat @ (trace.frame_inverse(gmat) @ (point - gpos)) + ppos
+    if camera_static and point_static:
+      return wp.vec2(0.0), depth, wp.static(valid), is_dyn
     if wp.static(bundle):
       return wp.vec2(0.0), -1.0, wp.static(unknown), is_dyn
-    prev_point = point
-    if not instance_static:
-      prev_point = pmat @ (trace.frame_inverse(gmat) @ (point - gpos)) + ppos
     uv, ok = project(pix, wp.transpose(pix.rot) @ (point - pix.pos))
     # The previous position through the previous frame's camera pose and projection.
     pc = wp.transpose(prev.rot) @ (prev_point - prev.pos)

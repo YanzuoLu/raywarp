@@ -36,6 +36,7 @@ import numpy as np
 import warp as wp
 
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
+from raywarp.core.shade.lights.punctual import Light
 
 if TYPE_CHECKING:
   from shape_extensions import IntVar
@@ -386,9 +387,13 @@ def compare_shared(
     overflow[0] = wp.static(SHARED_CHANGED)
 
 
-# Settle frames after a shared dynamic lighting change stops so high-hysteresis (0.93) GI polishes
+# Settle frames after a shared dynamic lighting change stops so high-hysteresis GI polishes
 # even small <=24% lighting deltas to >=98% convergence (`1 - 0.93**56 = 98.3%`) before closing.
 SHARED_SETTLE_FRAMES: Final = 56
+# Dynamic shared GI adaptive hysteresis bounds (`update_dynamic_hysteresis`): smooth high
+# hysteresis during static / slow sun sweeps, fast convergence during color/power sweeps & toggles.
+DYNAMIC_HYST_MAX: Final = 0.90
+DYNAMIC_HYST_MIN: Final = 0.25
 
 
 @wp.kernel
@@ -399,6 +404,7 @@ def advance_shared_gate(
   baked: wp.array2d[wp.uint32],
   settle: wp.array1d[wp.int32],
   gate: wp.array1d[int],
+  shared_changed: wp.array1d[wp.int32],
 ):
   """Device-only settle gate for smooth `nworld=1` dynamic lighting/yaw probe updates: opens for
   `SHARED_SETTLE_FRAMES` frames whenever the live shared digest changes, then closes cleanly."""
@@ -408,11 +414,115 @@ def advance_shared_gate(
     baked[0, 0] = now[0, 0]
     baked[0, 1] = now[0, 1]
     rem = wp.static(SHARED_SETTLE_FRAMES)
+    shared_changed[0] = 1
+  else:
+    shared_changed[0] = 0
   if rem > 0:
     gate[0] = 1
     settle[0] = rem - 1
   else:
     gate[0] = 0
+
+
+@wp.kernel
+def snapshot_dynamic_state(
+  # In:
+  lights: wp.array2d[Light],
+  nlight: int,
+  env_intensity: wp.array1d[float],
+  env_yaw: wp.array1d[float],
+  # Out:
+  prev_lights: wp.array1d[Light],
+  prev_env: wp.array1d[float],
+  drift: wp.array1d[float],
+  hyst: wp.array1d[float],
+):
+  """Snapshots world-0 packed lights and environment parameters as the dynamic-hysteresis
+  baseline."""
+  for i in range(nlight):
+    prev_lights[i] = lights[0, i]
+  prev_env[0] = env_intensity[0] if env_intensity.shape[0] > 0 else 0.0
+  prev_env[1] = env_yaw[0] if env_yaw.shape[0] > 0 else 0.0
+  prev_env[2] = 1.0
+  drift[0] = 0.0
+  hyst[0] = wp.static(DYNAMIC_HYST_MAX)
+
+
+@wp.kernel
+def update_dynamic_hysteresis(
+  # In:
+  lights: wp.array2d[Light],
+  nlight: int,
+  light_skip: wp.array1d[wp.int32],
+  env_intensity: wp.array1d[float],
+  env_yaw: wp.array1d[float],
+  inv_spacing: float,
+  shared_changed: wp.array1d[wp.int32],
+  # In / Out:
+  prev_lights: wp.array1d[Light],
+  prev_env: wp.array1d[float],
+  drift: wp.array1d[float],
+  hyst: wp.array1d[float],
+):
+  """Computes device-only adaptive hysteresis for `nworld=1` dynamic shared GI from light/env
+  change magnitude (zero host syncs, CUDA-graph capturable): stays near `DYNAMIC_HYST_MAX` during
+  tiny/slow sun sweeps to prevent wall flicker, drops toward `DYNAMIC_HYST_MIN` during rapid
+  color/intensity sweeps, fast light moves, or on/off toggles."""
+  if prev_env[2] == 0.0:
+    for i in range(nlight):
+      prev_lights[i] = lights[0, i]
+    prev_env[0] = env_intensity[0] if env_intensity.shape[0] > 0 else 0.0
+    prev_env[1] = env_yaw[0] if env_yaw.shape[0] > 0 else 0.0
+    prev_env[2] = 1.0
+    drift[0] = 0.35
+    hyst[0] = 0.35
+    return
+
+  total_power = float(0.0)
+  diff_ci_sum = float(0.0)
+  max_geom_vel = float(0.0)
+  nskip = light_skip.shape[0]
+  for i in range(nlight):
+    if i < nskip and light_skip[i] != 0:
+      continue
+    cur = lights[0, i]
+    prv = prev_lights[i]
+    prev_lights[i] = cur
+    c_ci = cur.color_intensity if cur.active else wp.vec3(0.0)
+    p_ci = prv.color_intensity if prv.active else wp.vec3(0.0)
+    peak_i = wp.max(wp.length(c_ci), wp.length(p_ci))
+    total_power += peak_i
+    diff_ci_sum += wp.length(c_ci - p_ci)
+    if cur.active and prv.active and peak_i > 1.0e-7:
+      d_dir = wp.length(cur.dir - prv.dir)
+      d_pos = wp.length(cur.pos - prv.pos) * inv_spacing
+      max_geom_vel = wp.max(max_geom_vel, 0.5 * d_dir + 0.5 * d_pos)
+
+  cur_ei = env_intensity[0] if env_intensity.shape[0] > 0 else 0.0
+  cur_ey = env_yaw[0] if env_yaw.shape[0] > 0 else 0.0
+  prv_ei = prev_env[0]
+  prv_ey = prev_env[1]
+  prev_env[0] = cur_ei
+  prev_env[1] = cur_ey
+  env_peak = wp.max(wp.abs(cur_ei), wp.abs(prv_ei))
+  d_ei = wp.abs(cur_ei - prv_ei) / wp.max(env_peak, 1.0e-6) if env_peak > 1.0e-6 else 0.0
+  d_ey = wp.abs(cur_ey - prv_ey)
+  if d_ey > 3.14159265:
+    d_ey = wp.abs(6.2831853 - d_ey)
+
+  rel_ci = diff_ci_sum / wp.max(total_power, 1.0e-6) if total_power > 1.0e-6 else 0.0
+  vel_linear = 2.5 * wp.max(rel_ci, d_ei)
+  vel_geom = wp.max(max_geom_vel, 0.5 * d_ey)
+  vel = wp.max(vel_linear, vel_geom)
+  if shared_changed[0] != 0 and vel < 0.02:
+    vel = 0.35
+
+  h_prev = hyst[0]
+  d_now = wp.min(drift[0] * h_prev + vel, 2.0)
+  t = wp.clamp((d_now - 0.05) / 0.25, 0.0, 1.0)
+  s = t * t * (3.0 - 2.0 * t)
+  drift[0] = d_now
+  hyst[0] = wp.static(DYNAMIC_HYST_MAX) * (1.0 - s) + wp.static(DYNAMIC_HYST_MIN) * s
 
 
 @wp.kernel
@@ -509,6 +619,11 @@ class Groups:
     self.shared_baked = wp.zeros((1, 2), dtype=wp.uint32, device=device)
     self.shared_gate = wp.zeros(1, dtype=int, device=device)
     self.shared_settle = wp.zeros(1, dtype=wp.int32, device=device)
+    self.shared_changed = wp.zeros(1, dtype=wp.int32, device=device)
+    self.dyn_hyst = wp.full(1, DYNAMIC_HYST_MAX, dtype=float, device=device)
+    self.dyn_drift = wp.zeros(1, dtype=float, device=device)
+    self._prev_lights: wp.array[Light, [int]] | None = None
+    self._prev_env = wp.zeros(3, dtype=float, device=device)
     # Whether a frame was checked (`track`): no pinned read before (periodic untracked volumes).
     self._checked = False
     # The shared inputs at the bake (`bake_shared`): the live names, the arrays' identities, and
@@ -549,6 +664,54 @@ class Groups:
     self._shared_arrays = {name: a.ptr for name, a in shared_inputs(frame) if name not in ignore}
     shared_digest(frame, live, skips, self.shared_baked, quantum)
 
+  def _ensure_prev_lights(self, nlight: int) -> wp.array[Light, [int]]:
+    """Allocates or grows the device previous-light snapshot buffer for adaptive hysteresis."""
+    need = max(nlight, 1)
+    if self._prev_lights is None or self._prev_lights.shape[0] < need:
+      self._prev_lights = wp.zeros(need, dtype=Light, device=self.device)
+      self._prev_env.zero_()
+    return self._prev_lights
+
+  def snapshot_dynamic(
+    self,
+    lights: wp.array[Light, [int, int]],
+    nlight: int,
+    env_intensity: wp.array[float, [int]],
+    env_yaw: wp.array[float, [int]],
+  ) -> None:
+    """Snapshots the current lights & environment as the adaptive-hysteresis baseline."""
+    n = min(nlight, int(lights.shape[1]))
+    prev = self._ensure_prev_lights(n)
+    wp.launch(
+      snapshot_dynamic_state,
+      dim=1,
+      inputs=[lights, n, env_intensity, env_yaw],
+      outputs=[prev, self._prev_env, self.dyn_drift, self.dyn_hyst],
+      device=self.device,
+    )
+
+  def step_dynamic_hysteresis(
+    self,
+    lights: wp.array[Light, [int, int]],
+    nlight: int,
+    light_skip: wp.array[wp.int32, [int]],
+    env_intensity: wp.array[float, [int]],
+    env_yaw: wp.array[float, [int]],
+    spacing: float,
+  ) -> wp.array[float, [1]]:
+    """Updates `self.dyn_hyst` on device from frame-to-frame light/env delta (zero host syncs)."""
+    n = min(nlight, int(lights.shape[1]))
+    prev = self._ensure_prev_lights(n)
+    inv_spacing = 1.0 / max(float(spacing), 1.0e-4)
+    wp.launch(
+      update_dynamic_hysteresis,
+      dim=1,
+      inputs=[lights, n, light_skip, env_intensity, env_yaw, inv_spacing, self.shared_changed],
+      outputs=[prev, self._prev_env, self.dyn_drift, self.dyn_hyst],
+      device=self.device,
+    )
+    return self.dyn_hyst
+
   def sync_shared_baked[NInstance: IntVar](self, frame: Frame, skips: Skips[NInstance]) -> None:
     """Updates `shared_baked` to `frame`'s current live digest after a full in-place rebake and
     closes the settle gate immediately (0 wasted settle updates)."""
@@ -556,6 +719,7 @@ class Groups:
     self._shared_arrays = {name: a.ptr for name, a in shared_inputs(frame) if name not in self._ignore_shared}
     self.shared_settle.zero_()
     self.shared_gate.zero_()
+    self.shared_changed.zero_()
 
   def reset_shared_overflow(self) -> None:
     """Clears `SHARED_CHANGED` overflow and arms `shared_settle` when switching an untracked
@@ -574,6 +738,7 @@ class Groups:
       if cur != self._shared_arrays:
         self._shared_arrays = cur
         self.shared_gate.fill_(1)
+        self.shared_changed.fill_(1)
         self.shared_settle.fill_(max(SHARED_SETTLE_FRAMES - 1, 0))
 
   def _gate_launches[NInstance: IntVar](self, frame: Frame, skips: Skips[NInstance]) -> list[wp.Launch]:
@@ -588,7 +753,7 @@ class Groups:
         advance_shared_gate,
         1,
         [self.shared],
-        [self.shared_baked, self.shared_settle, self.shared_gate],
+        [self.shared_baked, self.shared_settle, self.shared_gate, self.shared_changed],
         dev,
       )
     )

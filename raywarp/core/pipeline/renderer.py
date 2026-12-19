@@ -231,9 +231,11 @@ class Renderer[S](RendererControls[S]):
     self._exposure_locked_gen = -1
     self._auto_locked = False
     self._auto_locked_gen = -1
+    self._capture_disable_exposure_lock = False
     self._svgf_displayed = False
     self._in_capture = False
     self._capture_reset_seen = False
+    self._capture_disable_exposure_lock = False
     self._reset_id_mask: wp.array[bool, [int]] | None = None
     self._handoff: deferred.DeferredHandoff | None = None
     self._area: area_shadows.AreaShadows | None = None
@@ -423,7 +425,7 @@ class Renderer[S](RendererControls[S]):
     lo = (p - r[:, None]).min(axis=0)
     hi = (p + r[:, None]).max(axis=0)
     span = float(np.linalg.norm(hi - lo))
-    return max(2.5, 0.35 * span)
+    return min(max(2.5, 0.25 * span), 6.0)
 
   def _trace_rig(self) -> CameraRig:
     """Active trace rig: LR rig when `aa.scale < 1.0`, else HR `self._rig`."""
@@ -1447,6 +1449,11 @@ class Renderer[S](RendererControls[S]):
     self._use_active(active)
     graphs = self._graphs
     capturing = device_caps(self.device).capturing()
+    if not capturing:
+      if self._baked.needs_dynamic_shared_reset():
+        self._changed()
+      elif self._baked.needs_reset_check() and self._baked.check_reset_overflow(self._frame(sim), self.device):
+        self._changed()
     if graphs is None or capturing:
       self.eager_frame(sim, seed_array, polled=False)
     else:
@@ -2320,6 +2327,7 @@ class Renderer[S](RendererControls[S]):
       s.auto_exposure()
       and s.exposure.adaptation == "locked"
       and not s.deferred_without_auto()
+      and not self._capture_disable_exposure_lock
       and self._history is None
       and s.outputs.hdr is None
       and not bool(self.per_world_fields & transform.PER_WORLD_FIELDS.keys())
@@ -2338,6 +2346,7 @@ class Renderer[S](RendererControls[S]):
     return (
       s.auto_exposure()
       and s.exposure.adaptation == "locked"
+      and not self._capture_disable_exposure_lock
       and self._static_cameras_for_frame()
       and "exposure.ev100" not in self.per_world_fields
       and self._active.ids is None
@@ -2661,13 +2670,11 @@ class Renderer[S](RendererControls[S]):
   def _before_replay(self, sim: S | None) -> None:
     """The host work of a frame a graph cannot replay: the validation word's poll, the binding's
     host staging (`Binding.stage`) and the GI groups' overflow (a world's inputs matching no baked
-    group: graphs become stale, the next eager frame re-bakes)."""
+    group: graphs become stale, the next eager frame re-bakes). Never synchronises the device."""
     self._sync_exposure_lock()
     self._poll_validation(sim)
     self.scene.binding.stage(sim)
-    if self._baked.needs_reset_check() and self._baked.check_reset_overflow(self._frame(sim), self.device):
-      self._changed()
-    elif self._baked.overflowed():
+    if self._baked.overflowed():
       self._changed()
 
   def capture(
@@ -2717,16 +2724,40 @@ class Renderer[S](RendererControls[S]):
       if after is not None:
         after()
 
-    owners: dict[str, AnyDeviceArray] | None = None
+    owners: dict[str, object] | None = None
     recorded: dict[str, graph.Fingerprint] | None = None
+
+    # Keep AutoExposure + deferred display inside captured graphs so `reset_history()` /
+    # `reset_worlds()` re-meters on device without flipping `_exposure_locked` (`StaleBinding`),
+    # and switch tracked per-world GI into device-gated continuous relighting / dynamic shared
+    # updates so in-place `PerWorld` material/light writes never overflow groups during replay.
+    self._capture_disable_exposure_lock = True
+    pre_changed = False
+    if getattr(self, "_exposure_locked", False):
+      self._exposure_locked = False
+      self._sync_skip_display()
+      pre_changed = True
+    if getattr(self, "_auto_locked", False):
+      self._auto_locked = False
+      pre_changed = True
+    baked = getattr(self, "_baked", None)
+    if baked is not None and self.settings.gi.enabled:
+      if baked.prepare_for_capture(
+        nworld=self.nworld,
+        per_world_fields=self.per_world_fields,
+        gi_basis=self.settings.gi.basis,
+      ):
+        pre_changed = True
+    if pre_changed:
+      self._changed()
 
     def before_record() -> None:
       """External storage owned and fingerprinted after warmup, before recording can refer to it."""
       nonlocal owners, recorded
-      if self._capture_reset_seen and self._exposure_locked:
+      if self._capture_reset_seen and getattr(self, "_exposure_locked", False):
         self._exposure_locked = False
         self._sync_skip_display()
-      if self._capture_reset_seen and self._auto_locked:
+      if self._capture_reset_seen and getattr(self, "_auto_locked", False):
         self._auto_locked = False
       if arrays is not None:
         owners = dict(arrays())
@@ -2768,6 +2799,7 @@ class Renderer[S](RendererControls[S]):
     self._exposure_locked_gen = -1
     self._auto_locked = False
     self._auto_locked_gen = -1
+    self._capture_disable_exposure_lock = False
     self._svgf_displayed = False
     self._reset_id_mask = None
     self._handoff = None

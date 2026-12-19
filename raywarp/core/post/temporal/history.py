@@ -189,8 +189,8 @@ def _detect_camera_cuts(
   auto_valid: wp.array2d[wp.int32],
   auto_view: wp.array1d[float],
 ):
-  """Detects unambiguous single-frame camera cuts (forward axis flip >= 90 deg, up axis flip
-  >= 120 deg, fovy jump > 2x, or scale-aware translation teleport when `cut_dist_sq > 0`) on device
+  """Detects unambiguous single-frame camera cuts (forward axis jump >= 45 deg, up axis jump
+  >= 90 deg, fovy jump > 2x, or scale-aware translation teleport when `cut_dist_sq > 0`) on device
   with zero host syncs (CUDA-graph capturable), skipping `skip[w]` worlds, and restarts that view's
   temporal count (and auto-exposure when present)."""
   w, c = wp.tid()
@@ -204,7 +204,7 @@ def _detect_camera_cuts(
   cf = fovy[w % fovy.shape[0], c]
   fovy_jump = pf > 0.0 and cf > 0.0 and (cf > 2.0 * pf or pf > 2.0 * cf)
   pos_jump = cut_dist_sq > 0.0 and wp.length_sq(pos[w, c] - prev[w, c].pos) > cut_dist_sq
-  if z_dot <= 0.0 or y_dot <= -0.5 or fovy_jump or pos_jump:
+  if z_dot <= 0.70710678 or y_dot <= 0.0 or fovy_jump or pos_jump:
     count[w, c] = 0
     if count.shape[1] == 1:
       frame[w] = 0

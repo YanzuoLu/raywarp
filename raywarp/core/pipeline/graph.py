@@ -18,8 +18,8 @@ another stream makes that stream current meanwhile (`Segments.launch`, core/trac
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Final, Protocol, final
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Final, Protocol, cast, final
 
 import warp as wp
 
@@ -54,22 +54,78 @@ def record(device: wp.Device, work: Callable[[], None]) -> Segments:
   return segments
 
 
+class _DataPtrArray(Protocol):
+  """Minimal protocol for PyTorch / DLPack / CuPy arrays exposing `.data_ptr()`."""
+
+  shape: Sequence[int]
+  dtype: object
+
+  def data_ptr(self) -> int | None: ...
+
+
 # What a captured graph bakes in of an array: its address (None: empty), shape and strides (a
 # different array allocated at the same address, e.g. by a caching allocator, can have another
 # shape).
-type Fingerprint = tuple[int | None, tuple[int, ...], tuple[int | None, ...], str, wp.Device | None]
-type ArraySource = Callable[[], Mapping[str, AnyDeviceArray]]
+type Fingerprint = tuple[int | None, tuple[int, ...], tuple[int | None, ...], str, wp.Device | str | None]
+type ArraySource = Callable[[], Mapping[str, object]]
 
 
-def fingerprint(array: AnyDeviceArray) -> Fingerprint:
-  """Storage address, shape, strides, element type and device baked into captured work."""
-  ptr = array.ptr
-  return (
-    None if ptr is None else int(ptr),
-    tuple(int(n) for n in array.shape),
-    tuple(array.strides),
-    str(array.dtype),
-    array.device,
+def fingerprint(array: object) -> Fingerprint:
+  """Storage address, shape, strides, element type and device baked into captured work.
+
+  Supports Warp arrays (`.ptr`), PyTorch tensors / DLPack / CuPy arrays (`.data_ptr()`), and
+  objects exposing `__cuda_array_interface__` or `__array_interface__`.
+  """
+  if isinstance(array, wp.array):
+    ptr = array.ptr
+    return (
+      None if ptr is None else int(ptr),
+      tuple(int(n) for n in array.shape),
+      tuple(array.strides),
+      str(array.dtype),
+      array.device,
+    )
+  data_ptr = getattr(array, "data_ptr", None)
+  if callable(data_ptr):
+    arr = cast("_DataPtrArray", array)
+    raw_ptr = data_ptr()
+    shape = tuple(arr.shape)
+    stride_fn = getattr(arr, "stride", None)
+    if callable(stride_fn):
+      elem_size_fn = getattr(arr, "element_size", None)
+      elem_size = int(elem_size_fn()) if callable(elem_size_fn) else 1
+      strides: tuple[int | None, ...] = tuple(int(s) * elem_size for s in stride_fn())
+    else:
+      raw_strides = getattr(arr, "strides", None)
+      strides = () if raw_strides is None else tuple(None if s is None else int(s) for s in raw_strides)
+    dtype = str(arr.dtype)
+    raw_dev = getattr(arr, "device", None)
+    dev: wp.Device | str | None = None if raw_dev is None else str(raw_dev)
+    return (
+      None if raw_ptr is None else int(raw_ptr),
+      shape,
+      strides,
+      dtype,
+      dev,
+    )
+  iface = getattr(array, "__cuda_array_interface__", None) or getattr(array, "__array_interface__", None)
+  if isinstance(iface, Mapping):
+    data = iface.get("data")
+    raw_ptr = data[0] if isinstance(data, tuple) and data else None
+    shape = tuple(int(n) for n in iface["shape"])
+    raw_strides = iface.get("strides")
+    strides = () if raw_strides is None else tuple(None if s is None else int(s) for s in raw_strides)
+    dtype = str(iface.get("typestr", getattr(array, "dtype", "")))
+    raw_dev = getattr(array, "device", "cuda" if hasattr(array, "__cuda_array_interface__") else "cpu")
+    return (
+      None if raw_ptr is None else int(raw_ptr),
+      shape,
+      strides,
+      dtype,
+      None if raw_dev is None else str(raw_dev),
+    )
+  raise TypeError(
+    f"captured graph array must be a Warp array, torch.Tensor, or array-interface object, got {type(array).__name__}"
   )
 
 
@@ -86,13 +142,13 @@ class Bindings:
     prints: the fingerprints by name, in order (the same tuple object while nothing changes).
   """
 
-  def __init__(self, arrays: Mapping[str, AnyDeviceArray]) -> None:
+  def __init__(self, arrays: Mapping[str, object]) -> None:
     """The fingerprints of `arrays` (held: an id is not reused while held)."""
-    self._held: dict[str, tuple[AnyDeviceArray, Fingerprint]] = {}
+    self._held: dict[str, tuple[object, Fingerprint]] = {}
     self.prints: Prints = ()
     self.update(arrays)
 
-  def update(self, arrays: Mapping[str, AnyDeviceArray], *, seed: AnyDeviceArray | None = None) -> bool:
+  def update(self, arrays: Mapping[str, object], *, seed: object | None = None) -> bool:
     """Takes `arrays` (and optional `seed` under `"render.seed"`) as the current ones; whether any
     is another object or the names differ. Only the arrays of other objects are fingerprinted
     again, without mutating `arrays`."""
@@ -108,7 +164,7 @@ class Bindings:
           (h := held.get(name)) is not None and h[0] is a for name, a in arrays.items()
         ):
           return False
-    new_held: dict[str, tuple[AnyDeviceArray, Fingerprint]] = {
+    new_held: dict[str, tuple[object, Fingerprint]] = {
       name: (a, h[1] if (h := held.get(name)) is not None and h[0] is a else fingerprint(a)) for name, a in arrays.items()
     }
     if seed is not None:
@@ -187,7 +243,7 @@ class RenderGraph[S]:
     seed: wp.array[wp.int32, [1]] | None = None,
     arrays: ArraySource | None = None,
     work: Callable[[], None] | None = None,
-    owners: Mapping[str, AnyDeviceArray] | None = None,
+    owners: Mapping[str, object] | None = None,
   ) -> None:
     """A graph of `renderer`'s frame for `sim` (its arrays fingerprinted now)."""
     self.renderer = renderer
@@ -231,7 +287,7 @@ class RenderGraph[S]:
     r._replayed()  # noqa: SLF001  # the renderer's graph protocol
 
 
-def _check(held: Bindings, captured: Prints, current: Mapping[str, AnyDeviceArray], owner: str) -> None:
+def _check(held: Bindings, captured: Prints, current: Mapping[str, object], owner: str) -> None:
   """Raises StaleBinding when `current` differs from the `captured` fingerprints (`held` tracks
   the objects last seen: unchanged objects are not fingerprinted again)."""
   held.update(current)
@@ -241,7 +297,7 @@ def _check(held: Bindings, captured: Prints, current: Mapping[str, AnyDeviceArra
     held.prints = captured  # equal: compared by identity from now on
 
 
-def check_arrays(current: Mapping[str, AnyDeviceArray], captured: Mapping[str, Fingerprint], owner: str) -> None:
+def check_arrays(current: Mapping[str, object], captured: Mapping[str, Fingerprint], owner: str) -> None:
   """Raises StaleBinding when the `current` arrays of `owner` differ from the `captured`
   fingerprints (checked before any replay work is queued; no device read)."""
   if current.keys() != captured.keys():

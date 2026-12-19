@@ -501,9 +501,9 @@ def _adaptive_ddgi_blend(
   hysteresis: float,
 ) -> wp.vec4:
   """DDGI adaptive hysteresis blend (Majercik et al. 2019 / RTXGI): preserves full `hysteresis`
-  on smooth motion and Monte Carlo variance, smoothly drops toward `0.10` on large coherent jumps
-  (Off<->On light switches, >3x intensity ramps) for 2-3 frame convergence, and keeps static
-  `sky_seen` visibility ultra-stable (`h_sky >= 0.98`)."""
+  for `rel <= 0.45` (smooth motion and Monte Carlo variance), smoothly drops toward
+  `min(hysteresis, 0.35)` for large jumps (`rel >= 0.85`), and keeps static `sky_seen` visibility
+  ultra-stable (`h_sky >= 0.98`)."""
   if hysteresis <= 0.0:
     return wp.vec4(
       wp.clamp(new_rgb[0], 0.0, wp.static(MAP_MAX)),
@@ -523,7 +523,7 @@ def _adaptive_ddgi_blend(
   if rel > 0.45:
     t_drop = wp.clamp((rel - 0.45) / 0.40, 0.0, 1.0)
     s_drop = t_drop * t_drop * (3.0 - 2.0 * t_drop)
-    h = h * (1.0 - s_drop) + 0.35 * s_drop
+    h = h * (1.0 - s_drop) + wp.min(h, 0.35) * s_drop
   h_sky = wp.max(hysteresis, 0.98)
   mixed_rgb = new_rgb * (1.0 - h) + wp.vec3(old[0], old[1], old[2]) * h
   mixed_sky = new_sky * (1.0 - h_sky) + old[3] * h_sky
@@ -535,30 +535,19 @@ def _adaptive_ddgi_blend(
   )
 
 
-@wp.kernel
-def filter_irradiance_cascade(
-  # Model:
+@wp.func(inline=True)
+def _filter_irradiance_cascade_texel(
   vol: Volume,
-  # Data in:
   near_buf: wp.array2d[wp.vec4h],
   far_buf: wp.array2d[wp.vec4h],
-  gate: wp.array1d[int],
-  rep: wp.array1d[wp.int32],
-  # In:
-  nworld: int,
-  first_group: int,
+  row: int,
+  probe: int,
+  texel: int,
+  old: wp.vec4,
   hysteresis: float,
-  # Out:
-  target: wp.array2d[wp.vec4h],
-):
-  """Filters ONLY the far-field cascade `E_1` across visible 3x3x3 neighbours, recomposes
-  `E = J_0 + beta_0 * E_1_filtered` (exact white-furnace energy conservation, sharp local bleed),
-  and blends temporally into `target` with adaptive DDGI hysteresis (`hysteresis == 0`: replace)."""
-  i, probe, texel = wp.tid()
-  g = first_group + i
-  if not group_used(gate, rep, nworld, g) or vol.active[probe] == 0:
-    return
-  row = g * vol.nprobe
+) -> wp.vec4h:
+  """Filters far-field cascade `E_1` across visible 3x3x3 neighbours, recomposes
+  `E = J_0 + beta_0 * E_1_filtered`, and blends temporally with `_adaptive_ddgi_blend`."""
   here = probe_position(vol, probe)
   c = probe_coords(vol, probe)
   near = wp.vec4(near_buf[row + probe, texel])
@@ -600,8 +589,66 @@ def filter_irradiance_cascade(
     e1_filt = total / wsum
     e_out = j0 + e1_filt * beta0
     sky_out = sky_acc / wsum
+  return wp.vec4h(_adaptive_ddgi_blend(old, e_out, sky_out, hysteresis))
+
+
+@wp.kernel
+def filter_irradiance_cascade(
+  # Model:
+  vol: Volume,
+  # Data in:
+  near_buf: wp.array2d[wp.vec4h],
+  far_buf: wp.array2d[wp.vec4h],
+  gate: wp.array1d[int],
+  rep: wp.array1d[wp.int32],
+  # In:
+  nworld: int,
+  first_group: int,
+  hysteresis: float,
+  # Out:
+  target: wp.array2d[wp.vec4h],
+):
+  """Filters ONLY the far-field cascade `E_1` across visible 3x3x3 neighbours, recomposes
+  `E = J_0 + beta_0 * E_1_filtered` (exact white-furnace energy conservation, sharp local bleed),
+  and blends temporally into `target` with adaptive DDGI hysteresis (`hysteresis == 0`: replace)."""
+  i, probe, texel = wp.tid()
+  g = first_group + i
+  if not group_used(gate, rep, nworld, g) or vol.active[probe] == 0:
+    return
+  row = g * vol.nprobe
   old = wp.vec4(target[row + probe, texel])
-  target[row + probe, texel] = wp.vec4h(_adaptive_ddgi_blend(old, e_out, sky_out, hysteresis))
+  target[row + probe, texel] = _filter_irradiance_cascade_texel(
+    vol, near_buf, far_buf, row, probe, texel, old, hysteresis
+  )
+
+
+@wp.kernel
+def filter_irradiance_cascade_dev(
+  # Model:
+  vol: Volume,
+  # Data in:
+  near_buf: wp.array2d[wp.vec4h],
+  far_buf: wp.array2d[wp.vec4h],
+  gate: wp.array1d[int],
+  rep: wp.array1d[wp.int32],
+  hysteresis_buf: wp.array1d[float],
+  # In:
+  nworld: int,
+  first_group: int,
+  # Out:
+  target: wp.array2d[wp.vec4h],
+):
+  """Device-hysteresis variant of `filter_irradiance_cascade`: reads adaptive hysteresis from
+  `hysteresis_buf[0]` with zero host syncs (CUDA-graph capturable)."""
+  i, probe, texel = wp.tid()
+  g = first_group + i
+  if not group_used(gate, rep, nworld, g) or vol.active[probe] == 0:
+    return
+  row = g * vol.nprobe
+  old = wp.vec4(target[row + probe, texel])
+  target[row + probe, texel] = _filter_irradiance_cascade_texel(
+    vol, near_buf, far_buf, row, probe, texel, old, hysteresis_buf[0]
+  )
 
 
 @wp.func(inline=True)
