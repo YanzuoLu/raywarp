@@ -92,138 +92,20 @@ def _write_soft_filter_bufs(
 
 
 @functools.cache
-def make_finalize_chunk_fast() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 4 no-fog finalize)
-  """Lean Stage 4 finalize kernel for no-fog frames: never references `eval_primary_ray` or fog
-  functions (`fast_math=True`, `max_unroll=MAX_UNROLL`, `cuda_max_registers=64`)."""
+def _make_finalize_chunk(*, fog: bool) -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 4 finalize kernel factory)
+  """Unified Stage 4 finalize kernel factory (`fog=False`: lean no-fog `finalize_chunk_fast`
+  without `eval_primary_ray`/fog code; `fog=True`: full distance/height fog `finalize_chunk`)."""
   display_fn = make_display(graded=False)
+  if fog:
+    setting = toggles.setting_on(WAVEFRONT_FEATURES)
+    fog_fn = make_apply_fog(setting)
+    eval_primary_ray, _eval_cone = make_camera_dispatch()
+  else:
+    fog_fn = None
+    eval_primary_ray = None
+  k_name = "finalize_chunk" if fog else "finalize_chunk_fast"
 
-  @wp.kernel(**wf_kernel_options(max_registers=64))
-  def finalize_chunk_fast(  # noqa: C901 (Stage 4 no-fog downsample + display + AOV)
-    # Model:
-    cams: Cameras,
-    env: EnvironmentArrays,
-    # In:
-    chunk: WavefrontChunk,
-    vis: VisBuffer,
-    sq: ShadowBatch,
-    start_offset: int,
-    # Out:
-    out: OutputArrays,
-  ):
-    """Finalizes one no-fog output pixel `pix_idx = start_offset + wp.tid()` (0-idiv)."""
-    pix_idx = start_offset + wp.tid()
-    if chunk.chunk_worlds <= 1:
-      w_local = 0
-      local_ray = pix_idx
-    else:
-      w_local = fast_div(pix_idx, chunk.chunk_nray, chunk.chunk_nray_mul, chunk.chunk_nray_shift)
-      local_ray = pix_idx - w_local * chunk.chunk_nray
-    unit = chunk.world_offset + w_local
-    rayid = chunk.ray_offset + local_ray
-    worldid, rayid = camera.launch_ids(cams, chunk.nunit, unit, rayid)
-    if worldid < 0:
-      return
-    pix = camera.setup_pixel(cams, out, True, worldid, rayid)
-    if pix.camid == -1 or not pix.want_rgb:
-      return
-
-    n_aa = chunk.spp
-    spp2 = n_aa * n_aa
-    base = pix_idx * spp2
-    exposure = exposure_at(env.exposure, worldid) * pix.lens.exposure
-    adr = camera.buffer_index(pix)
-    need_alpha = out_on(out.bits, wp.static(OUT_ALPHA))
-
-    s0 = sq.accum_hdr[base]
-    hdr_sum = s0
-    covered = float(0.0)
-    inst0_hit = False
-    if need_alpha:
-      inst0_hit = vis_gi(load_vis_raw(vis, base)) != -1
-      if inst0_hit:
-        covered += 1.0
-
-    for sub in range(1, spp2):
-      slot = base + sub
-      val = sq.accum_hdr[slot]
-      if val[0] == wp.static(SHARED):
-        hdr_sum += s0
-        if inst0_hit:
-          covered += 1.0
-      else:
-        hdr_sum += val
-        if need_alpha and vis_gi(load_vis_raw(vis, slot)) != -1:
-          covered += 1.0
-
-    inv = 1.0 / float(spp2)
-    mean = hdr_sum * inv
-    store_hdr(out, worldid, adr, mean)
-    _write_soft_filter_bufs(chunk, sq, worldid, adr, pix_idx)
-    if env.params.skip_display != 1:
-      disp_exp = inline_exposure(
-        env.params.skip_display,
-        env.view_exposure,
-        cams.lens.shape[0],
-        worldid,
-        pix.camid,
-        pix.lens.exposure,
-        exposure,
-      )
-      shown = display_fn(env, worldid, mean * disp_exp)
-      write_display(out, worldid, adr, pix.lens.adr, pix.width * pix.height, shown, display_coverage(out, covered, inv))
-    elif need_alpha:
-      alpha = display_coverage(out, covered, inv)
-      u32s(out, out.table.rgb)[worldid, adr] = wp.uint32(int(wp.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24)
-
-    bits, half = out.bits, out.half
-    if out_on(bits, wp.static(OUT_DIRECT)) or out_on(bits, wp.static(OUT_INDIRECT)):
-      ps = sq.primary_scale[pix_idx]
-      inv_ps = 1.0 / ps if ps > 0.0 else 1.0
-      if out_on(bits, wp.static(OUT_DIRECT)):
-        put3(
-          out,
-          out_half(half, wp.static(OUT_DIRECT)),
-          out.table.direct,
-          out.table.direct16,
-          worldid,
-          adr,
-          sq.accum_direct[base] * inv_ps,
-        )
-      if out_on(bits, wp.static(OUT_INDIRECT)):
-        put3(
-          out,
-          out_half(half, wp.static(OUT_INDIRECT)),
-          out.table.indirect,
-          out.table.indirect16,
-          worldid,
-          adr,
-          sq.accum_indirect[base] * inv_ps,
-        )
-    if out_on(bits, wp.static(OUT_SHADOW)):
-      put1(
-        out,
-        out_half(half, wp.static(OUT_SHADOW)),
-        out.table.shadow,
-        out.table.shadow16,
-        worldid,
-        adr,
-        sq.shadow_aov[pix_idx],
-      )
-
-  return finalize_chunk_fast
-
-
-@functools.cache
-def make_finalize_chunk() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 4 finalize kernel factory)
-  """Stage 4 finalize kernel: distance/height fog, `aa.spp` downsample skipping `vis` reads on
-  `SHARED` and no-fog samples, AOV flush, tone mapping, and `OutputArrays` write."""
-  f = WAVEFRONT_FEATURES
-  setting = toggles.setting_on(f)
-  fog_fn = make_apply_fog(setting)
-  display_fn = make_display(graded=False)
-  eval_primary_ray, _eval_cone = make_camera_dispatch()
-
-  @wp.kernel(**wf_kernel_options(max_registers=64))
+  @wp.kernel(name=k_name, **wf_kernel_options(max_registers=64))
   def finalize_chunk(  # noqa: C901, PLR0915 (Stage 4 fog + downsample + display + AOV flush kernel)
     # Model:
     cams: Cameras,
@@ -252,69 +134,91 @@ def make_finalize_chunk() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 4 finalize
     pix = camera.setup_pixel(cams, out, True, worldid, rayid)
     if pix.camid == -1 or not pix.want_rgb:
       return
-    pix = _apply_rolling_shutter(pix, chunk.prev_camera, chunk.prev_count, worldid)
-    pix = _apply_jitter(pix, chunk.jitter, worldid)
+    if wp.static(fog):
+      pix = _apply_rolling_shutter(pix, chunk.prev_camera, chunk.prev_count, worldid)
+      pix = _apply_jitter(pix, chunk.jitter, worldid)
 
     n_aa = chunk.spp
     spp2 = n_aa * n_aa
     base = pix_idx * spp2
     exposure = exposure_at(env.exposure, worldid) * pix.lens.exposure
     adr = camera.buffer_index(pix)
-
-    fog_on = (env.params.rt.flags & wp.static(toggles.FOG)) != 0 and (env.bits2 & wp.static(toggles.FOG)) != 0
-    use_height_fog = fog_on and chunk.fog_height_falloff > 0.0
     need_alpha = out_on(out.bits, wp.static(OUT_ALPHA))
-    centred = n_aa > 1 and (chunk.trace_flags & wp.static(THIN_CENTRED_FIRST)) != 0
 
-    # Sample 0 radiance (skip VisBuffer reads completely when fog and alpha are off).
     s0 = sq.accum_hdr[base]
-    inst0 = int(-1)
-    if fog_on or need_alpha:
-      v0 = load_vis_raw(vis, base)
-      inst0 = vis_gi(v0)
-      if inst0 >= wp.static(rt_trace.FLEX_INSTANCE):
-        inst0 = wp.static(FLEX_HIT)
-      if fog_on:
-        t0 = vis_t(v0)
-        fog_inst0 = inst0 if inst0 != -1 else (0 if t0 > 0.0 else -1)
-        if use_height_fog:
-          if n_aa == 1 or centred:
-            o0, d0, _m0, _a0 = eval_primary_ray(cams, chunk.cam_model, pix, 1, 0, 0)
-          else:
-            o0, d0, _m0, _a0 = eval_primary_ray(cams, chunk.cam_model, pix, n_aa, 0, 0)
-          s0 = fog_fn(env, worldid, s0, o0, d0, fog_inst0, t0, exposure)
-        else:
-          s0 = fog_fn(env, worldid, s0, wp.vec3(0.0), wp.vec3(0.0, 0.0, 1.0), fog_inst0, t0, exposure)
-
-    hdr_sum = s0
     covered = float(0.0)
-    if need_alpha and inst0 != -1:
-      covered += 1.0
-
-    for sub in range(1, spp2):
-      slot = base + sub
-      val = sq.accum_hdr[slot]
-      if val[0] == wp.static(SHARED):
-        hdr_sum += s0
-        if need_alpha and inst0 != -1:
-          covered += 1.0
-      else:
-        if fog_on or need_alpha:
-          vs = load_vis_raw(vis, slot)
-          inst_s = vis_gi(vs)
-          if inst_s >= wp.static(rt_trace.FLEX_INSTANCE):
-            inst_s = wp.static(FLEX_HIT)
-          if fog_on:
-            t_s = vis_t(vs)
-            fog_inst_s = inst_s if inst_s != -1 else (0 if t_s > 0.0 else -1)
-            if use_height_fog:
-              os_, ds_, _ms, _as = eval_primary_ray(cams, chunk.cam_model, pix, n_aa, sub % n_aa, sub // n_aa)
-              val = fog_fn(env, worldid, val, os_, ds_, fog_inst_s, t_s, exposure)
+    if wp.static(fog):
+      fog_on = (env.params.rt.flags & wp.static(toggles.FOG)) != 0 and (env.bits2 & wp.static(toggles.FOG)) != 0
+      use_height_fog = fog_on and chunk.fog_height_falloff > 0.0
+      centred = n_aa > 1 and (chunk.trace_flags & wp.static(THIN_CENTRED_FIRST)) != 0
+      inst0 = int(-1)
+      if fog_on or need_alpha:
+        v0 = load_vis_raw(vis, base)
+        inst0 = vis_gi(v0)
+        if inst0 >= wp.static(rt_trace.FLEX_INSTANCE):
+          inst0 = wp.static(FLEX_HIT)
+        if fog_on:
+          t0 = vis_t(v0)
+          fog_inst0 = inst0 if inst0 != -1 else (0 if t0 > 0.0 else -1)
+          if use_height_fog:
+            if n_aa == 1 or centred:
+              o0, d0, _m0, _a0 = eval_primary_ray(cams, chunk.cam_model, pix, 1, 0, 0)  # pyrefly: ignore[not-callable]
             else:
-              val = fog_fn(env, worldid, val, wp.vec3(0.0), wp.vec3(0.0, 0.0, 1.0), fog_inst_s, t_s, exposure)
-          if need_alpha and inst_s != -1:
+              o0, d0, _m0, _a0 = eval_primary_ray(cams, chunk.cam_model, pix, n_aa, 0, 0)  # pyrefly: ignore[not-callable]
+            s0 = fog_fn(env, worldid, s0, o0, d0, fog_inst0, t0, exposure)  # pyrefly: ignore[not-callable]
+          else:
+            s0 = fog_fn(  # pyrefly: ignore[not-callable]
+              env, worldid, s0, wp.vec3(0.0), wp.vec3(0.0, 0.0, 1.0), fog_inst0, t0, exposure
+            )
+      hdr_sum = s0
+      if need_alpha and inst0 != -1:
+        covered += 1.0
+      for sub in range(1, spp2):
+        slot = base + sub
+        val = sq.accum_hdr[slot]
+        if val[0] == wp.static(SHARED):
+          hdr_sum += s0
+          if need_alpha and inst0 != -1:
             covered += 1.0
-        hdr_sum += val
+        else:
+          if fog_on or need_alpha:
+            vs = load_vis_raw(vis, slot)
+            inst_s = vis_gi(vs)
+            if inst_s >= wp.static(rt_trace.FLEX_INSTANCE):
+              inst_s = wp.static(FLEX_HIT)
+            if fog_on:
+              t_s = vis_t(vs)
+              fog_inst_s = inst_s if inst_s != -1 else (0 if t_s > 0.0 else -1)
+              if use_height_fog:
+                os_, ds_, _ms, _as = eval_primary_ray(  # pyrefly: ignore[not-callable]
+                  cams, chunk.cam_model, pix, n_aa, sub % n_aa, sub // n_aa
+                )
+                val = fog_fn(env, worldid, val, os_, ds_, fog_inst_s, t_s, exposure)  # pyrefly: ignore[not-callable]
+              else:
+                val = fog_fn(  # pyrefly: ignore[not-callable]
+                  env, worldid, val, wp.vec3(0.0), wp.vec3(0.0, 0.0, 1.0), fog_inst_s, t_s, exposure
+                )
+            if need_alpha and inst_s != -1:
+              covered += 1.0
+          hdr_sum += val
+    else:
+      hdr_sum = s0
+      inst0_hit = False
+      if need_alpha:
+        inst0_hit = vis_gi(load_vis_raw(vis, base)) != -1
+        if inst0_hit:
+          covered += 1.0
+      for sub in range(1, spp2):
+        slot = base + sub
+        val = sq.accum_hdr[slot]
+        if val[0] == wp.static(SHARED):
+          hdr_sum += s0
+          if inst0_hit:
+            covered += 1.0
+        else:
+          hdr_sum += val
+          if need_alpha and vis_gi(load_vis_raw(vis, slot)) != -1:
+            covered += 1.0
 
     inv = 1.0 / float(spp2)
     mean = hdr_sum * inv
@@ -372,6 +276,18 @@ def make_finalize_chunk() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 4 finalize
       )
 
   return finalize_chunk
+
+
+def make_finalize_chunk_fast() -> wp.Kernel:
+  """Lean Stage 4 finalize kernel for no-fog frames: never references `eval_primary_ray` or fog
+  functions (`fast_math=True`, `max_unroll=MAX_UNROLL`, `cuda_max_registers=64`)."""
+  return _make_finalize_chunk(fog=False)
+
+
+def make_finalize_chunk() -> wp.Kernel:
+  """Stage 4 finalize kernel: distance/height fog, `aa.spp` downsample skipping `vis` reads on
+  `SHARED` and no-fog samples, AOV flush, tone mapping, and `OutputArrays` write."""
+  return _make_finalize_chunk(fog=True)
 
 
 @wp.func(inline=True)

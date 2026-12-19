@@ -58,10 +58,9 @@ from raywarp.core.kernels.wf_common import (
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.post.temporal.state import PrevCamera
-from raywarp.core.shade.environment import ibl
 from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.lights.punctual import Lights
-from raywarp.core.shade.materials.material import LayerConstants, LayeredMaterials, Materials
+from raywarp.core.shade.materials.material import LayeredMaterials, Materials
 from raywarp.core.trace import frame_structs
 from raywarp.core.trace.optix.device import thin_fast_programs, thin_fast_rich_programs, thin_programs
 from raywarp.core.trace.optix.thin_fast_software import OUT_RICH_AOVS, SW_FAST_MAX_LIGHTS, sw_fast_mode
@@ -318,17 +317,6 @@ def _alloc_linked_shadow_state(cap: int, device: wp.Device) -> wf_secondary.Link
   st.active = wp.zeros(cap, dtype=wp.int32, device=device)
   st.last_inst = wp.zeros(cap, dtype=wp.vec2i, device=device)
   return st
-
-
-@functools.cache
-def _dummy_layers(device_str: str) -> tuple[wp.array1d[LayerConstants], wp.array1d[wp.uint32], wp.Texture2D]:
-  """Cached minimal placeholder tables for `LayeredMaterials` on scenes without layers."""
-  dev = wp.get_device(device_str)
-  return (
-    wp.zeros(1, dtype=LayerConstants, device=dev),
-    wp.zeros(1, dtype=wp.uint32, device=dev),
-    ibl.cloth_texture(dev),
-  )
 
 
 @functools.cache
@@ -749,7 +737,7 @@ def build_wavefront_structs(  # noqa: PLR0915 (populates all Wavefront frame str
   mats.material_coat_color = frame.material_coat_color
   mats.material_coat_ior = frame.material_coat_eta
   mats.material_layer, mats.mesh_tangent, mats.cloth_lut = (
-    tables.layers if tables.layers is not None else _dummy_layers(dev_str)
+    tables.layers if tables.layers is not None else frame_structs.empty_layers(dev_str)
   )
   mats.material_diffuse_roughness = frame.material_base_diffuse_roughness
   mats.material_specular_weight = frame.material_specular_weight

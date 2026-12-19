@@ -177,132 +177,25 @@ def make_resolve_budget() -> wp.Kernel:
 
 
 @functools.cache
-def make_shade_reflection_fast(*, counted: bool = False) -> wp.Kernel:  # noqa: PLR0915 (Stage 3B Warp kernel factory)
-  """Lean Stage 3B reflection shading kernel for standard opaque no-fog PBR scenes (`Materials`,
-  `WAVEFRONT_FAST_FEATURES`, punctual + headlight direct lighting only, grid-stride)."""
-  f = WAVEFRONT_FAST_FEATURES
-  eval_surface = make_eval_surface(f, surface_ext=False)
+def _make_shade_reflection(*, fast: bool, counted: bool = False) -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3B reflection kernel factory)
+  """Unified Stage 3B reflection shading kernel factory (`fast=True`: lean opaque no-fog PBR at
+  128 regs; `fast=False`: full fog, translucency, light panels, SVGF reflection distance)."""
+  f = WAVEFRONT_FAST_FEATURES if fast else WAVEFRONT_FEATURES
+  eval_surface = make_eval_surface(f, surface_ext=not fast)
   shading_lobes = material.lobes_of(f)
   hit_ambient = ambient.make_hit_ambient(f)
   relative_emission = material.make_relative_emission(f)
-  shade_hit_direct_fast = make_fast_hit_direct_shaper(counted=counted)
+  panel_emissive = None if fast else reflections._make_panel_emissive(f)
+  if fast:
+    shade_hit_direct = make_fast_hit_direct_shaper(counted=counted)
+  else:
+    _lean, _budgeted, shade_hit_direct = make_direct_shapers(counted=counted)
+  k_name = "shade_reflection_fast" if fast else "shade_reflection"
+  max_regs = 128 if fast else None
 
-  @wp.kernel(**wf_kernel_options(max_registers=128))
+  @wp.kernel(name=k_name, **wf_kernel_options(max_registers=max_regs))
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
-  def shade_reflection_fast(
-    # Model:
-    geo: WavefrontGeo,
-    mats: LayeredMaterials,
-    lit: Lights,
-    env: EnvironmentArrays,
-    # In:
-    rq: ReflectQueue,
-    cb: ClosestBatch,
-    stride: int,
-    start_offset: int,
-    # Out:
-    sq: ShadowBatch,
-  ):
-    """Shades standard opaque PBR glossy reflection hits and emits sun shadows (grid-stride)."""
-    n = wp.min(rq.count[0], rq.capacity)
-    step = wp.max(stride, 1)
-    i = start_offset + wp.tid()
-    while i < n:
-      wf = rq.world_flags[i]
-      worldid = wf & wp.static(WORLD_MASK)
-      aov_flags = (wf >> wp.static(FLAG_SHIFT)) & 0xFF
-      dst = rq.dst_slot[i]
-      weight = rq.weight[i]
-      unoccluded = rq.unoccluded[i]
-
-      r0 = cb.ray0[i]
-      origin = wp.vec3(r0[0], r0[1], r0[2])
-      direction = cb.direction[i]
-      hit = decode_vis_hit(geo, mats, cb.vis, worldid, i, origin, direction)
-      if hit.instance_id == -1:
-        miss_rad = unoccluded
-        if env.params.rt.glossy == wp.static(reflections.GLOSSY_VNDF):
-          miss_rad = reflections.soft_clamp_vndf(miss_rad, exposure_at(env.exposure, worldid))
-        contrib = wp.cw_mul(miss_rad, weight)
-        wf_atomic_add_vec3(sq.accum_hdr, dst, contrib)
-        if (aov_flags & wp.static(SH_FLAG_INDIRECT)) != 0:
-          wf_atomic_add_vec3(sq.accum_indirect, dst, contrib)
-      else:
-        cs = rq.cone_spread[i]
-        footprint = cs[0]
-        spread = cs[1]
-        q = origin + direction * hit.dist
-        cone = footprint + spread * hit.dist
-        surf, n_hit = eval_surface(geo, mats, worldid, hit, q, direction, cone)
-        view = -direction
-        nov = wp.max(wp.dot(n_hit, view), 1.0e-4)
-        lobes = shading_lobes(env.dfg_lut, surf, nov)
-        amb_rad, sky_seen, _probe_irrad = hit_ambient(env, worldid, lobes, surf, q, n_hit, view, nov, spread)
-        sun = reflections.sun_visibility(sky_seen)
-        exposure = exposure_at(env.exposure, worldid)
-        p = env.params
-        head = wp.vec3(0.0)
-        if (geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0:
-          head = p.headlight_color * (p.headlight_intensity / exposure)
-
-        headlight_dir = unpack_unit(rq.head_packed[i])
-        ss = rq.seed_stream[i]
-        pixel_seed = ss[0]
-        stream = ss[1]
-
-        vndf_exp = exposure if p.rt.glossy == wp.static(reflections.GLOSSY_VNDF) else 0.0
-        direct_imm = shade_hit_direct_fast(
-          geo,
-          lit,
-          sq,
-          worldid,
-          lobes,
-          q,
-          n_hit,
-          surf.origin,
-          view,
-          nov,
-          pixel_seed,
-          stream,
-          sun,
-          headlight_dir,
-          head,
-          weight,
-          dst,
-          aov_flags,
-          vndf_exp,
-        )
-        emissive_val = surf.emissive
-        if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
-          emissive_val = surface.coat_emission(lobes, emissive_val)
-        rel = relative_emission(p.relative_emission, surf)
-        radiance = direct_imm + amb_rad + emission_radiance(emissive_val, exposure, rel)
-        if p.rt.glossy == wp.static(reflections.GLOSSY_VNDF):
-          radiance = reflections.soft_clamp_vndf(radiance, exposure)
-        contrib = wp.cw_mul(radiance, weight)
-        wf_atomic_add_vec3(sq.accum_hdr, dst, contrib)
-        if (aov_flags & wp.static(SH_FLAG_INDIRECT)) != 0:
-          wf_atomic_add_vec3(sq.accum_indirect, dst, contrib)
-      i += step
-
-  return shade_reflection_fast
-
-
-@functools.cache
-def make_shade_reflection(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, PLR0915 (single Stage 3B Warp kernel factory)
-  """Stage 3B reflection shading kernel: shades hits from `ReflectQueue` + `ClosestBatch.vis`
-  with single-pass distance/height fog evaluation (grid-stride)."""
-  f = WAVEFRONT_FEATURES
-  eval_surface = make_eval_surface(f)
-  shading_lobes = material.lobes_of(f)
-  hit_ambient = ambient.make_hit_ambient(f)
-  relative_emission = material.make_relative_emission(f)
-  panel_emissive = reflections._make_panel_emissive(f)
-  _lean, _budgeted, shade_hit_direct_and_queue = make_direct_shapers(counted=counted)
-
-  @wp.kernel(**wf_kernel_options(max_registers=None))
-  @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
-  def shade_reflection(  # noqa: PLR0915 (single Stage 3B reflection shading kernel)
+  def shade_reflection(  # noqa: C901, PLR0915 (single Stage 3B reflection shading kernel)
     # Model:
     geo: WavefrontGeo,
     mats: LayeredMaterials,
@@ -342,8 +235,9 @@ def make_shade_reflection(*, counted: bool = False) -> wp.Kernel:  # noqa: C901,
         if (aov_flags & wp.static(SH_FLAG_INDIRECT)) != 0:
           wf_atomic_add_vec3(sq.accum_indirect, dst, contrib)
       else:
-        if chunk.need_svgf != 0 and (aov_flags & wp.static(SH_FLAG_BASE_REFL)) != 0:
-          chunk.svgf_refl_dist_slot[dst] = hit.dist
+        if wp.static(not fast):
+          if chunk.need_svgf != 0 and (aov_flags & wp.static(SH_FLAG_BASE_REFL)) != 0:
+            chunk.svgf_refl_dist_slot[dst] = hit.dist
         cs = rq.cone_spread[i]
         footprint = cs[0]
         spread = cs[1]
@@ -361,33 +255,34 @@ def make_shade_reflection(*, counted: bool = False) -> wp.Kernel:  # noqa: C901,
         if (geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0:
           head = p.headlight_color * (p.headlight_intensity / exposure)
 
-        src_normal = unpack_unit(rq.normal_packed[i])
         headlight_dir = unpack_unit(rq.head_packed[i])
         ss = rq.seed_stream[i]
         pixel_seed = ss[0]
         stream = ss[1]
 
-        # Single fog transmittance evaluation (distance and exponential height fog).
         shadow_scale = weight
-        if (geo.rt.flags & wp.static(toggles.TRANSPARENCY)) != 0 and (geo.bits2 & wp.static(toggles.TRANSPARENCY)) != 0:
-          op = wp.clamp(surf.alpha, 0.0, 1.0)
-          if op < 1.0 and not surf.specular_only:
-            shadow_scale = shadow_scale * op
-        fog_on = (p.rt.flags & wp.static(toggles.FOG)) != 0 and (env.bits2 & wp.static(toggles.FOG)) != 0
+        fog_on = False
         fog_t = float(1.0)
-        if fog_on:
-          fog_t = 1.0 - height_fog_amount(
-            batched1d(env.fog_range, worldid),
-            chunk.fog_height_falloff,
-            chunk.fog_base_height,
-            origin,
-            direction,
-            hit.dist,
-          )
-          shadow_scale = shadow_scale * fog_t
+        if wp.static(not fast):
+          # Single fog transmittance evaluation (distance and exponential height fog).
+          if (geo.rt.flags & wp.static(toggles.TRANSPARENCY)) != 0 and (geo.bits2 & wp.static(toggles.TRANSPARENCY)) != 0:
+            op = wp.clamp(surf.alpha, 0.0, 1.0)
+            if op < 1.0 and not surf.specular_only:
+              shadow_scale = shadow_scale * op
+          fog_on = (p.rt.flags & wp.static(toggles.FOG)) != 0 and (env.bits2 & wp.static(toggles.FOG)) != 0
+          if fog_on:
+            fog_t = 1.0 - height_fog_amount(
+              batched1d(env.fog_range, worldid),
+              chunk.fog_height_falloff,
+              chunk.fog_base_height,
+              origin,
+              direction,
+              hit.dist,
+            )
+            shadow_scale = shadow_scale * fog_t
 
         vndf_exp = exposure if p.rt.glossy == wp.static(reflections.GLOSSY_VNDF) else 0.0
-        direct_imm = shade_hit_direct_and_queue(
+        direct_imm = shade_hit_direct(
           geo,
           lit,
           sq,
@@ -409,26 +304,31 @@ def make_shade_reflection(*, counted: bool = False) -> wp.Kernel:  # noqa: C901,
           aov_flags,
           vndf_exp,
         )
-        emissive = panel_emissive(geo, mats, lit, worldid, hit.instance_id, origin, src_normal, surf.emissive)
+        if wp.static(fast):
+          emissive = surf.emissive
+        else:
+          src_normal = unpack_unit(rq.normal_packed[i])
+          emissive = panel_emissive(geo, mats, lit, worldid, hit.instance_id, origin, src_normal, surf.emissive)  # pyrefly: ignore[not-callable]
         if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
           emissive = surface.coat_emission(lobes, emissive)
         rel = relative_emission(p.relative_emission, surf)
         radiance = direct_imm + amb_rad + emission_radiance(emissive, exposure, rel)
-        if (geo.rt.flags & wp.static(toggles.TRANSPARENCY)) != 0 and (geo.bits2 & wp.static(toggles.TRANSPARENCY)) != 0:
-          radiance = reflections._blend_translucent_hit(
-            radiance,
-            unoccluded,
-            probe_irrad,
-            sky_seen,
-            lobes,
-            surf.alpha,
-            surf.base_color,
-            surf.specular_only,
-            True,
-          )
-        if fog_on:
-          fog_col = batched1d(env.fog_color, worldid) / fog_exposure(env, worldid, exposure)
-          radiance = radiance * fog_t + fog_col * (1.0 - fog_t)
+        if wp.static(not fast):
+          if (geo.rt.flags & wp.static(toggles.TRANSPARENCY)) != 0 and (geo.bits2 & wp.static(toggles.TRANSPARENCY)) != 0:
+            radiance = reflections._blend_translucent_hit(
+              radiance,
+              unoccluded,
+              probe_irrad,
+              sky_seen,
+              lobes,
+              surf.alpha,
+              surf.base_color,
+              surf.specular_only,
+              True,
+            )
+          if fog_on:
+            fog_col = batched1d(env.fog_color, worldid) / fog_exposure(env, worldid, exposure)
+            radiance = radiance * fog_t + fog_col * (1.0 - fog_t)
         if p.rt.glossy == wp.static(reflections.GLOSSY_VNDF):
           radiance = reflections.soft_clamp_vndf(radiance, exposure)
         contrib = wp.cw_mul(radiance, weight)
@@ -438,6 +338,18 @@ def make_shade_reflection(*, counted: bool = False) -> wp.Kernel:  # noqa: C901,
       i += step
 
   return shade_reflection
+
+
+def make_shade_reflection_fast(*, counted: bool = False) -> wp.Kernel:
+  """Lean Stage 3B reflection shading kernel for standard opaque no-fog PBR scenes (`Materials`,
+  `WAVEFRONT_FAST_FEATURES`, punctual + headlight direct lighting only, grid-stride)."""
+  return _make_shade_reflection(fast=True, counted=counted)
+
+
+def make_shade_reflection(*, counted: bool = False) -> wp.Kernel:
+  """Stage 3B reflection shading kernel: shades hits from `ReflectQueue` + `ClosestBatch.vis`
+  with single-pass distance/height fog evaluation (grid-stride)."""
+  return _make_shade_reflection(fast=False, counted=counted)
 
 
 def _build_shade_layer(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified factory)

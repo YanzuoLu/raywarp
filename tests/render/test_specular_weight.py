@@ -257,14 +257,15 @@ def test_mixed_native_model_keeps_unscaled_metal(curve: bool) -> None:
 def test_active_carriers_add_only_weight_and_shared_models() -> None:
   from warp.types import type_size_in_bytes
 
-  from raywarp.core.shade.materials.material import Materials, RoughDiffuseMaterials, RoughWeightedMaterials, WeightedMaterials
+  from raywarp.core.shade.materials.material import LayeredMaterials, Materials, material_type
 
   # 1624 B of shading and alpha-test tables + 8 B texture_taps/bits (aligned) + 8 B `mip_coverage`
   # (aligned) + 56 B shared `material_shading` (moved onto the base carrier) + 56 B `surface_ext`
-  # descriptor = 1752 B. Active specular-weight carriers add only 56 B `material_specular_weight`.
+  # descriptor = 1752 B. Active optional lobes share the unified `LayeredMaterials` carrier.
   assert type_size_in_bytes(Materials) == 1624 + 8 + 8 + 56 + 56
-  assert type_size_in_bytes(WeightedMaterials) == type_size_in_bytes(Materials) + 56
-  assert type_size_in_bytes(RoughWeightedMaterials) == type_size_in_bytes(RoughDiffuseMaterials) + 56
+  assert type_size_in_bytes(LayeredMaterials) > type_size_in_bytes(Materials)
+  assert material_type(diffuse_roughness=False, specular_weight=True) is LayeredMaterials
+  assert material_type(diffuse_roughness=True, specular_weight=True) is LayeredMaterials
 
 
 def _flex_response(r: rw.Renderer[None]) -> np.ndarray[tuple[int, Literal[3]], np.dtype[np.float32]]:
@@ -280,7 +281,7 @@ def _flex_response(r: rw.Renderer[None]) -> np.ndarray[tuple[int, Literal[3]], n
     assert ctx.features == r.features, "the frame structs must be those of the kernel's Features"
     assert (
       material.material_type(diffuse_roughness=r.features.diffuse_roughness, specular_weight=True, layered=r.features.layered)
-      is material.WeightedMaterials
+      is material.LayeredMaterials
     )
     features = dataclasses.replace(r.features, flex_materials=True, textures=False)
     flex = make_flex_surface(features)
@@ -289,11 +290,11 @@ def _flex_response(r: rw.Renderer[None]) -> np.ndarray[tuple[int, Literal[3]], n
     )
 
     @wp.kernel
-    @concrete(geo=rays.software_geometry_type(live_uv=False), mats=material.WeightedMaterials)
+    @concrete(geo=rays.software_geometry_type(live_uv=False), mats=material.LayeredMaterials)
     def sample(
       # Model:
       geo: rays.SoftwareFields,
-      mats: material.WeightedMaterials,
+      mats: material.LayeredMaterials,
       dfg: wp.Texture2D,
       # Out:
       values: wp.array1d[wp.vec3],

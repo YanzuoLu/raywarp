@@ -20,6 +20,7 @@ from raywarp._base.types import MaterialUvMapping
 from raywarp.core.build.variants import tiers
 from raywarp.core.kernels.abi import rays, toggles
 from raywarp.core.kernels.abi import structs as kernel_structs
+from raywarp.core.shade.environment import ibl
 from raywarp.core.shade.lights import grid as light_grid
 from raywarp.core.shade.lights import ltc, punctual
 from raywarp.core.shade.materials import material
@@ -159,32 +160,9 @@ def cutout_struct(ctx: FrameContext, f: Frame, *, live_uv: bool) -> rays.Cutout 
 
 def _carrier(ctx: FrameContext, f: Frame) -> material.MaterialTables:
   """The material struct of the build's material model, with that model's own tables set."""
-  mats: material.MaterialTables
-  if ctx.features.layered:
-    mats = _layered(ctx, f)
-  elif ctx.features.specular_weight:
-    if ctx.features.diffuse_roughness:
-      both = material.RoughWeightedMaterials()
-      both.material_specular_weight = f.material_specular_weight
-      both.material_diffuse_roughness = f.material_base_diffuse_roughness
-      if ctx.tables.diffuse_source is None:
-        raise RuntimeError("EON material source was not prepared")
-      both.material_diffuse_source = ctx.tables.diffuse_source
-      mats = both
-    else:
-      weighted = material.WeightedMaterials()
-      weighted.material_specular_weight = f.material_specular_weight
-      mats = weighted
-  elif ctx.features.diffuse_roughness:
-    active = material.RoughDiffuseMaterials()
-    active.material_diffuse_roughness = f.material_base_diffuse_roughness
-    if ctx.tables.diffuse_source is None:
-      raise RuntimeError("EON material source was not prepared")
-    active.material_diffuse_source = ctx.tables.diffuse_source
-    mats = active
-  else:
-    mats = material.Materials()
-  return mats
+  if ctx.features.layered or ctx.features.specular_weight or ctx.features.diffuse_roughness:
+    return _layered(ctx, f)
+  return material.Materials()
 
 
 def materials(ctx: FrameContext, f: Frame) -> material.MaterialTables:
@@ -264,20 +242,35 @@ def _no_uv_mappings(device: str) -> tuple[wp.array[MaterialUvMapping, [int]], wp
   return wp.empty(0, dtype=MaterialUvMapping, device=device), wp.empty(0, dtype=wp.vec2i, device=device)
 
 
+@functools.cache
+def empty_layers(device_str: str) -> tuple[wp.array1d[material.LayerConstants], wp.array1d[wp.uint32], wp.Texture2D]:
+  """Cached minimal placeholder tables for `LayeredMaterials` on scenes without layers."""
+  dev = wp.get_device(device_str)
+  return (
+    wp.zeros(1, dtype=material.LayerConstants, device=dev),
+    wp.zeros(1, dtype=wp.uint32, device=dev),
+    ibl.cloth_texture(dev),
+  )
+
+
 def _layered(ctx: FrameContext, f: Frame) -> material.LayeredMaterials:
-  """The layered carrier's own arrays (`material.LayeredMaterials`): the layer tables, the static
-  constants and tangents (`RendererTables.prepare_layers`), and the EON / specular-weight arrays
-  when their Features are on (else placeholders their compiled-out accessors never read)."""
+  """The full carrier's own arrays (`material.LayeredMaterials`): the layer tables, the static
+  constants and tangents (`RendererTables.prepare_layers`, else placeholders when `layered` is
+  off), and the EON / specular-weight arrays."""
   tables = ctx.tables
-  if tables.layers is None:
+  if ctx.features.layered and tables.layers is None:
     raise RuntimeError("layered material tables were not prepared")
+  if ctx.features.diffuse_roughness and tables.diffuse_source is None:
+    raise RuntimeError("EON material source was not prepared")
   mats = material.LayeredMaterials()
   mats.material_specular_anisotropy = f.material_specular_anisotropy
   mats.material_fuzz = f.material_fuzz
   mats.material_fuzz_color = f.material_fuzz_color
   mats.material_coat_color = f.material_coat_color
   mats.material_coat_ior = f.material_coat_eta
-  mats.material_layer, mats.mesh_tangent, mats.cloth_lut = tables.layers
+  mats.material_layer, mats.mesh_tangent, mats.cloth_lut = (
+    tables.layers if tables.layers is not None else empty_layers(str(wp.get_device(ctx.scene.device)))
+  )
   mats.material_diffuse_roughness = f.material_base_diffuse_roughness
   mats.material_specular_weight = f.material_specular_weight
   mats.material_diffuse_source = tables.diffuse_source if tables.diffuse_source is not None else tables.no_diffuse_source

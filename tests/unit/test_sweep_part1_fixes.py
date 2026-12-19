@@ -317,9 +317,6 @@ def test_flex_surface_decouples_clearcoat_and_unlit_from_specular_weight() -> No
   specular curve, and unlit emission even when `Features.specular_weight` is False."""
   for cls in (
     material.Materials,
-    material.RoughDiffuseMaterials,
-    material.WeightedMaterials,
-    material.RoughWeightedMaterials,
     material.LayeredMaterials,
   ):
     assert hasattr(cls(), "material_shading")

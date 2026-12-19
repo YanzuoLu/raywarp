@@ -1863,26 +1863,15 @@ class WavefrontRenderer:
           self.tracer.trace_closest_batch(ctx, frame, geo, cams, chunk, sc.reflect_cb, max_count=refl_dim)
           if need_refl_shadows:
             wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[sc.shadow_batch.count], device=dev)
-          if use_fast_reflect:
-            self._launch_compacted(
-              k_reflect,
-              sc.reflect_queue.count,
-              sc.reflect_queue.capacity,
-              refl_dim,
-              inputs_before_stride=[geo, mats, lit, env, sc.reflect_queue, sc.reflect_cb],
-              outputs=[sc.shadow_batch],
-              counted=counted,
-            )
-          else:
-            self._launch_compacted(
-              k_reflect,
-              sc.reflect_queue.count,
-              sc.reflect_queue.capacity,
-              refl_dim,
-              inputs_before_stride=[geo, mats, lit, env, chunk, sc.reflect_queue, sc.reflect_cb],
-              outputs=[sc.shadow_batch],
-              counted=counted,
-            )
+          self._launch_compacted(
+            k_reflect,
+            sc.reflect_queue.count,
+            sc.reflect_queue.capacity,
+            refl_dim,
+            inputs_before_stride=[geo, mats, lit, env, chunk, sc.reflect_queue, sc.reflect_cb],
+            outputs=[sc.shadow_batch],
+            counted=counted,
+          )
           if need_refl_shadows:
             refl_sh_dim = min(sc.shadow_batch.capacity, refl_dim * caps.n_dir_casters * max_rays_per_caster)
             if need_linking:

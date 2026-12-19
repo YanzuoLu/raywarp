@@ -12,9 +12,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 import warp as wp
+from internal.benchmarks.abba_gate import TrialSample, TrialSlot, _linear_drift_slope
 
 import raywarp as rw
-from internal.benchmarks.abba_gate import TrialSample, TrialSlot, _linear_drift_slope
 from raywarp.core.kernels import layer
 from raywarp.core.kernels.abi.rays import FLEX_HIT, Hit
 from raywarp.core.kernels.wf_common import _wf_blend_glass

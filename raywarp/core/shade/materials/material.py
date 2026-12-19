@@ -9,10 +9,9 @@ of the coat's own IOR) over the base, which receives what the coat's Fresnel tra
 are evaluated at hits by `shade.materials.evaluate`; `Lobes` are the per-hit BRDF constants every
 light and the ambient term reuse.
 
-The material carriers (`Materials`, `RoughDiffuseMaterials`, `WeightedMaterials`,
-`RoughWeightedMaterials`, `LayeredMaterials`) share their leading fields; each adds the tables of
-the optional lobes its Features compile in (`material_type`), so a build without them binds no
-extra array descriptor.
+The material carriers (`Materials`, `LayeredMaterials`) share their leading fields;
+`LayeredMaterials` adds the tables of the optional lobes (EON diffuse roughness, specular weight,
+anisotropy, fuzz, OpenPBR coat) so builds without them (`material_type`) bind only `Materials`.
 """
 
 from __future__ import annotations
@@ -434,174 +433,10 @@ class Materials:
 
 
 @wp.struct
-class RoughDiffuseMaterials:
-  """`Materials` plus the EON diffuse-roughness tables (Features.diffuse_roughness)."""
-
-  mesh_adr: wp.array1d[MeshAdr]
-  mesh_vert: wp.array1d[wp.vec3]
-  mesh_normal: wp.array1d[wp.uint32]
-  mesh_face: wp.array1d[wp.vec3i]
-  material_texture: wp.array3d[wp.int32]
-  material_tex_affine: wp.array3d[tex_affine]
-  material_tex_variation: wp.array2d[wp.vec4]
-  material_tex_uniform: wp.array2d[bool]
-  # The run-time texture taps (`Toggles.anisotropy`; read by a build reading them at run time).
-  texture_taps: int
-  # The build word's copy (`kernels/abi/toggles.py`, `tiers.word`): every bound bit but the
-  # geometry's (`GEO_*`), which an OptiX module binds (`trace/optix/device/params.bound_words`);
-  # unread without bound bits. The first half (the second: `GeometryFields.bits2`, copied into
-  # `Surface.bits2`).
-  bits: wp.int32
-  material_tex_repeat: wp.array2d[wp.vec2]
-  material_uv_world: wp.array2d[uv_xform]
-  material_emission: wp.array2d[wp.float32]
-  mesh_facetexcoord: wp.array1d[wp.vec3i]
-  mesh_facenormal: wp.array1d[wp.vec3i]
-  mesh_texcoord: wp.array1d[wp.vec2s]
-  material_base_metalness: wp.array2d[wp.float32]
-  material_specular_roughness: wp.array2d[wp.float32]
-  material_reflectance: wp.array2d[wp.float32]
-  material_shading: wp.array1d[wp.int32]
-  instance_shading: wp.array2d[wp.int32]
-  instance_emitter_light: wp.array1d[wp.int32]
-  material_mirror: wp.array2d[wp.float32]
-  textures: wp.array1d[wp.Texture2D]
-  tex_size: wp.array1d[wp.vec2]
-  tex_layout: wp.array1d[wp.int32]
-  mesh_facecolor: wp.array1d[wp.vec3i]
-  mesh_color: wp.array1d[wp.vec4]
-  material_alpha_cutoff: wp.array2d[wp.float32]
-  material_uv_mapping: wp.array1d[MaterialUvMapping]
-  mesh_uv_second: wp.array1d[wp.vec2i]
-  mip_coverage: wp.float32
-  # Per (world, instance), its material's optics rows (`pipeline/upload/optics.py`, (1 or nworld,
-  # max(ninstance, 1), OPTICS_ROWS)):
-  # Beer-Lambert extinction and refraction index, read at transmissive layers; the rows a
-  # surface's ShadingFlag.OPTICS bit selects (run-time data, no kernel key).
-  instance_optics: wp.array2d[wp.vec4]
-  surface_ext: wp.array2d[SurfaceExt]
-  material_diffuse_roughness: wp.array2d[wp.float32]
-  material_diffuse_source: wp.array1d[wp.vec2]
-
-
-@wp.struct
-class WeightedMaterials:
-  """`Materials` plus the specular-weight tables (Features.specular_weight)."""
-
-  # Model:
-  mesh_adr: wp.array1d[MeshAdr]
-  mesh_vert: wp.array1d[wp.vec3]
-  mesh_normal: wp.array1d[wp.uint32]
-  mesh_face: wp.array1d[wp.vec3i]
-  material_texture: wp.array3d[wp.int32]
-  # Texel map per material and TexRole (scale * texel + bias, `types.tex_affine`).
-  material_tex_affine: wp.array3d[tex_affine]
-  # Texture variation per material (u, v offset, UV rotation, hue; `material.tex_variation`).
-  material_tex_variation: wp.array2d[wp.vec4]
-  material_tex_uniform: wp.array2d[bool]
-  # The run-time texture taps (`Toggles.anisotropy`; read by a build reading them at run time).
-  texture_taps: int
-  # The build word's copy (`kernels/abi/toggles.py`, `tiers.word`): every bound bit but the
-  # geometry's (`GEO_*`), which an OptiX module binds (`trace/optix/device/params.bound_words`);
-  # unread without bound bits. The first half (the second: `GeometryFields.bits2`, copied into
-  # `Surface.bits2`).
-  bits: wp.int32
-  material_tex_repeat: wp.array2d[wp.vec2]
-  # World-projected UV map per material (Features.world_uv; zeros: mesh UVs).
-  material_uv_world: wp.array2d[uv_xform]
-  material_emission: wp.array2d[wp.float32]
-  # Render context:
-  mesh_facetexcoord: wp.array1d[wp.vec3i]
-  mesh_facenormal: wp.array1d[wp.vec3i]
-  mesh_texcoord: wp.array1d[wp.vec2s]
-  material_base_metalness: wp.array2d[wp.float32]
-  material_specular_roughness: wp.array2d[wp.float32]
-  material_reflectance: wp.array2d[wp.float32]
-  material_shading: wp.array1d[wp.int32]
-  instance_shading: wp.array2d[wp.int32]
-  # Light standing for each instance's emission (emissive panels turned into lights), -1 none:
-  # GI probe rays and reflection rays skip that emission while the light is active.
-  instance_emitter_light: wp.array1d[wp.int32]
-  material_mirror: wp.array2d[wp.float32]
-  textures: wp.array1d[wp.Texture2D]
-  tex_size: wp.array1d[wp.vec2]
-  # Texel layout per texture (`types.TEX_LAYOUT_*`, `texture.apply_layout`).
-  tex_layout: wp.array1d[wp.int32]
-  # Vertex colors (read only with Features.vertex_colors; per-mesh address: `MeshAdr.color`)
-  # and per-face corner indices (aligned with `mesh_face`); the instances whose
-  # material reads them: `ShadingFlag.VERTEX_COLOR` of `instance_shading`.
-  mesh_facecolor: wp.array1d[wp.vec3i]
-  mesh_color: wp.array1d[wp.vec4]
-  material_alpha_cutoff: wp.array2d[wp.float32]
-  material_uv_mapping: wp.array1d[MaterialUvMapping]
-  mesh_uv_second: wp.array1d[wp.vec2i]
-  mip_coverage: wp.float32
-  # Per (world, instance), its material's optics rows (`pipeline/upload/optics.py`, (1 or nworld,
-  # max(ninstance, 1), OPTICS_ROWS)):
-  # Beer-Lambert extinction and refraction index, read at transmissive layers; the rows a
-  # surface's ShadingFlag.OPTICS bit selects (run-time data, no kernel key).
-  instance_optics: wp.array2d[wp.vec4]
-  surface_ext: wp.array2d[SurfaceExt]
-  material_specular_weight: wp.array2d[wp.float32]
-
-
-@wp.struct
-class RoughWeightedMaterials:
-  """`Materials` plus the EON and the specular-weight tables (both Features flags)."""
-
-  mesh_adr: wp.array1d[MeshAdr]
-  mesh_vert: wp.array1d[wp.vec3]
-  mesh_normal: wp.array1d[wp.uint32]
-  mesh_face: wp.array1d[wp.vec3i]
-  material_texture: wp.array3d[wp.int32]
-  material_tex_affine: wp.array3d[tex_affine]
-  material_tex_variation: wp.array2d[wp.vec4]
-  material_tex_uniform: wp.array2d[bool]
-  # The run-time texture taps (`Toggles.anisotropy`; read by a build reading them at run time).
-  texture_taps: int
-  # The build word's copy (`kernels/abi/toggles.py`, `tiers.word`): every bound bit but the
-  # geometry's (`GEO_*`), which an OptiX module binds (`trace/optix/device/params.bound_words`);
-  # unread without bound bits. The first half (the second: `GeometryFields.bits2`, copied into
-  # `Surface.bits2`).
-  bits: wp.int32
-  material_tex_repeat: wp.array2d[wp.vec2]
-  material_uv_world: wp.array2d[uv_xform]
-  material_emission: wp.array2d[wp.float32]
-  mesh_facetexcoord: wp.array1d[wp.vec3i]
-  mesh_facenormal: wp.array1d[wp.vec3i]
-  mesh_texcoord: wp.array1d[wp.vec2s]
-  material_base_metalness: wp.array2d[wp.float32]
-  material_specular_roughness: wp.array2d[wp.float32]
-  material_reflectance: wp.array2d[wp.float32]
-  material_shading: wp.array1d[wp.int32]
-  instance_shading: wp.array2d[wp.int32]
-  instance_emitter_light: wp.array1d[wp.int32]
-  material_mirror: wp.array2d[wp.float32]
-  textures: wp.array1d[wp.Texture2D]
-  tex_size: wp.array1d[wp.vec2]
-  tex_layout: wp.array1d[wp.int32]
-  mesh_facecolor: wp.array1d[wp.vec3i]
-  mesh_color: wp.array1d[wp.vec4]
-  material_alpha_cutoff: wp.array2d[wp.float32]
-  material_uv_mapping: wp.array1d[MaterialUvMapping]
-  mesh_uv_second: wp.array1d[wp.vec2i]
-  mip_coverage: wp.float32
-  # Per (world, instance), its material's optics rows (`pipeline/upload/optics.py`, (1 or nworld,
-  # max(ninstance, 1), OPTICS_ROWS)):
-  # Beer-Lambert extinction and refraction index, read at transmissive layers; the rows a
-  # surface's ShadingFlag.OPTICS bit selects (run-time data, no kernel key).
-  instance_optics: wp.array2d[wp.vec4]
-  surface_ext: wp.array2d[SurfaceExt]
-  material_specular_weight: wp.array2d[wp.float32]
-  material_diffuse_roughness: wp.array2d[wp.float32]
-  material_diffuse_source: wp.array1d[wp.vec2]
-
-
-@wp.struct
 class LayeredMaterials:
-  """The carrier of the layered lobes (Features.layered: anisotropy, fuzz, the OpenPBR coat,
-  detail normals), a superset of `RoughWeightedMaterials` whose EON / specular-weight arrays are
-  placeholders unless their own Features flags are on (their accessors are compiled out)."""
+  """The full material carrier (Features.layered, Features.diffuse_roughness, or
+  Features.specular_weight): `Materials` plus the EON, specular-weight, and layered-lobe tables
+  (unused tables hold placeholders whose accessors are compiled out)."""
 
   mesh_adr: wp.array1d[MeshAdr]
   mesh_vert: wp.array1d[wp.vec3]
@@ -668,18 +503,16 @@ class LayeredMaterials:
 
 
 # A closed set: every callable receives the carrier selected by the same Features.
-type MaterialTables = Materials | RoughDiffuseMaterials | WeightedMaterials | RoughWeightedMaterials | LayeredMaterials
+type MaterialTables = Materials | LayeredMaterials
 
 
 @specialize
 def material_type(*, diffuse_roughness: bool, specular_weight: bool = False, layered: bool = False) -> type[MaterialTables]:
-  """Concrete material layout of the compiled shading feature set (`layered`: Features.layered,
-  the one carrier holding every optional array)."""
-  if layered:
+  """Concrete material layout of the compiled shading feature set (`LayeredMaterials` holds all
+  optional EON / specular-weight / layered-lobe tables; `Materials` is the lean base carrier)."""
+  if layered or specular_weight or diffuse_roughness:
     return LayeredMaterials
-  if specular_weight:
-    return RoughWeightedMaterials if diffuse_roughness else WeightedMaterials
-  return RoughDiffuseMaterials if diffuse_roughness else Materials
+  return Materials
 
 
 # diffuse_parameters(mats, worldid, material_id) -> (EON roughness, base weight); the carrier is
@@ -689,7 +522,7 @@ type DiffuseParameters = Callable[[MaterialTables, int, int], wp.vec2]
 
 @wp.func(inline=True)
 @device_generic
-def _diffuse_parameters[M: RoughDiffuseMaterials | RoughWeightedMaterials | LayeredMaterials](
+def _diffuse_parameters[M: LayeredMaterials](
   # Model:
   mats: M,
   # In:
@@ -738,7 +571,7 @@ type SpecularWeight = Callable[[MaterialTables, int, int], tuple[float, int]]
 
 @wp.func(inline=True)
 @device_generic
-def _specular_weight[M: WeightedMaterials | RoughWeightedMaterials | LayeredMaterials](
+def _specular_weight[M: LayeredMaterials](
   # Model:
   mats: M,
   # In:

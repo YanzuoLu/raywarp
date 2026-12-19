@@ -39,19 +39,26 @@ import warp as wp
 
 from raywarp._base.types import RenderOrder
 from raywarp.core.build.variants import tiers
-from raywarp.core.kernels import ambient, lighting
+from raywarp.core.kernels import ambient, first_hit, lighting
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.output_layout import (
+  OUT_ALBEDO,
   OUT_ALPHA,
   OUT_DEPTH,
+  OUT_EMISSION,
   OUT_HDR,
+  OUT_METALLIC,
+  OUT_NORMAL,
+  OUT_ROUGHNESS,
   OUT_SEG,
+  put1,
+  put3,
 )
-from raywarp.core.kernels.abi.rays import SoftwareGeometry
+from raywarp.core.kernels.abi.rays import Hit, SoftwareGeometry
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays, u32s
 from raywarp.core.kernels.abi.tables import emission_radiance, exposure_at
-from raywarp.core.kernels.abi.toggles import out_on
+from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.display import coverage as display_coverage
 from raywarp.core.kernels.display import inline_exposure, store_hdr, write_display
 from raywarp.core.kernels.generic import concrete
@@ -71,6 +78,7 @@ from raywarp.core.post.grading.transform import make_display
 from raywarp.core.shade.environment.background import make_background
 from raywarp.core.shade.lights import evaluators as light_evaluators
 from raywarp.core.shade.lights import punctual
+from raywarp.core.shade.lights import visible as visible_lights
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials import material
 from raywarp.core.shade.materials.evaluate import make_eval_surface
@@ -274,6 +282,92 @@ def _sw_glass_spec(ctx: FrameContext | None, *, out_bits: int | None = None) -> 
   return {"textures": bool(eff.textures or eff.vertex_colors)}
 
 
+@wp.func(inline=True)
+def _decode_tiled_xy(
+  disp: FastSwDispatch,
+  tile_global: int,
+  lane: int,
+) -> tuple[int, int, int, int]:
+  """Decodes a warp-coherent 8x4 pixel tile index + lane into `(unit, camid, px, py)`."""
+  uc = _barrett_div(tile_global, disp.inv_tpw_mul, disp.inv_tpw_shift)
+  tile_in_world = tile_global - uc * disp.tiles_per_world
+  if disp.tile_ncam > 1:
+    unit = _barrett_div(uc, disp.inv_ncam_mul, disp.inv_ncam_shift)
+    camid = uc - unit * disp.tile_ncam
+  else:
+    unit = uc
+    camid = 0
+  ty = _barrett_div(tile_in_world, disp.inv_tx_mul, disp.inv_tx_shift)
+  tx = tile_in_world - ty * disp.tiles_x
+  px = (tx << 3) + (lane & 7)
+  py = (ty << 2) + (lane >> 3)
+  return unit, camid, px, py
+
+
+@wp.func(inline=True)
+def _write_rich_surface_aovs(
+  # Out:
+  out: OutputArrays,
+  # In:
+  worldid: int,
+  adr: int,
+  albedo: wp.vec3,
+  normal: wp.vec3,
+  roughness: float,
+  metallic: float,
+  emitted: wp.vec3,
+):
+  """Writes immediate primary surface AOVs (`albedo`, shading `normal`, `roughness`, `metallic`,
+  `emission`) gated by `out.bits`."""
+  bits, half = out.bits, out.half
+  if out_on(bits, wp.static(OUT_ALBEDO)):
+    put3(out, out_half(half, wp.static(OUT_ALBEDO)), out.table.albedo, out.table.albedo16, worldid, adr, albedo)
+  if out_on(bits, wp.static(OUT_NORMAL)):
+    put3(out, out_half(half, wp.static(OUT_NORMAL)), out.table.normal, out.table.normal16, worldid, adr, normal)
+  if out_on(bits, wp.static(OUT_ROUGHNESS)):
+    put1(
+      out,
+      out_half(half, wp.static(OUT_ROUGHNESS)),
+      out.table.roughness,
+      out.table.roughness16,
+      worldid,
+      adr,
+      roughness,
+    )
+  if out_on(bits, wp.static(OUT_METALLIC)):
+    put1(
+      out,
+      out_half(half, wp.static(OUT_METALLIC)),
+      out.table.metallic,
+      out.table.metallic16,
+      worldid,
+      adr,
+      metallic,
+    )
+  if out_on(bits, wp.static(OUT_EMISSION)):
+    put3(
+      out, out_half(half, wp.static(OUT_EMISSION)), out.table.emission, out.table.emission16, worldid, adr, emitted
+    )
+
+
+@wp.func(inline=True)
+def _sw_apply_taa_jitter(cams: Cameras, disp: FastSwDispatch, worldid: int, pix: camera.Pixel) -> camera.Pixel:
+  """Applies per-world Halton TAA sub-pixel jitter when `disp.jitter_ptr` is set."""
+  if disp.jitter_ptr != wp.uint64(0) and pix.want_rgb:
+    pix.jitter = wp.array(ptr=disp.jitter_ptr, dtype=wp.vec2, shape=(cams.camera_pos.shape[0],))[worldid]
+  return pix
+
+
+@wp.func(inline=True)
+def _sw_store_primary_vis(cams: Cameras, disp: FastSwDispatch, worldid: int, adr: int, hit: Hit):
+  """Stores primary `(instance_id, dist)` for `write_rich_motion` when TAA/motion is active."""
+  if disp.vis_inst_ptr != wp.uint64(0):
+    n_slots = cams.camera_pos.shape[0] * disp.nray
+    slot = worldid * disp.nray + adr
+    wp.array(ptr=disp.vis_inst_ptr, dtype=wp.int32, shape=(n_slots,))[slot] = hit.instance_id
+    wp.array(ptr=disp.vis_t_ptr, dtype=wp.float32, shape=(n_slots,))[slot] = hit.dist
+
+
 @functools.cache
 def _make_sw_fast_pbr_cached(  # noqa: C901, PLR0915 (single-pass inline software PBR kernel factory)
   *,
@@ -283,12 +377,19 @@ def _make_sw_fast_pbr_cached(  # noqa: C901, PLR0915 (single-pass inline softwar
   has_exotic: bool = False,
   clearcoat: bool = True,
   aniso: bool = False,
+  aov: bool = False,
 ) -> wp.Kernel:
-  """Cached factory for the fixed lean 1-SPP inline software PBR kernels (zero `for sy/sx`)."""
+  """Cached factory for the fixed lean 1-SPP inline software PBR kernels (`aov=False` core,
+  `aov=True` inline extra AOVs + distortion/fisheye + TAA + visible area lights)."""
   _record_sw_fast_compile()
-  lean = lean_shared
-  use_aniso = textures and aniso
-  if textures:
+  lean = lean_shared and not aov
+  use_aniso = (textures or aov) and aniso
+  if aov:
+    f = dataclasses.replace(_SW_FAST_TEX_FEATURES, anisotropy=toggles.TAPS_CAPACITY if use_aniso else 1)
+    shapes = _SW_FAST_ALL_SHAPES
+    k_name = "sw_fast_pbr_aov_aniso" if use_aniso else "sw_fast_pbr_aov"
+    use_ordered = False
+  elif textures:
     f = _SW_FAST_TEX_FEATURES
     if use_aniso:
       f = dataclasses.replace(f, anisotropy=toggles.TAPS_CAPACITY)
@@ -347,12 +448,14 @@ def _make_sw_fast_pbr_cached(  # noqa: C901, PLR0915 (single-pass inline softwar
   closest = query.widen(closest_fn)
   any_hit = query.widen(any_fn)
   pinhole_ray, pinhole_cone = primary.make_camera_rays(primary.PINHOLE)
+  dist_ray, dist_cone = primary.make_camera_rays(primary.DISTORTION) if aov else (pinhole_ray, pinhole_cone)
   eval_surface = make_eval_surface(f)
   shading_lobes = material.lobes_of(f)
   diffuse_ambient = ambient.make_diffuse_ambient(f)
   lobe_ambient = ambient.make_lobe_ambient(f)
   base_ambient = ambient.make_base_ambient(f)
   layered_ambient = ambient.make_layered_ambient(f)
+  write_hit = first_hit.make_write_hit(f) if aov else None
   bg_fn = make_background(f)
   bsdf_eval = lighting.make_bsdf_eval(f)
   relative_emission = material.make_relative_emission(f)
@@ -390,58 +493,98 @@ def _make_sw_fast_pbr_cached(  # noqa: C901, PLR0915 (single-pass inline softwar
     pix = camera.Pixel()
     pix.camid = -1
     worldid = int(-1)
-    use_tiled = disp.single_cam != 0 and cams.order[0][0] == wp.static(int(RenderOrder.TILED))
+    use_tiled = disp.single_cam != 0
+    if wp.static(not aov):
+      use_tiled = use_tiled and cams.order[0][0] == wp.static(int(RenderOrder.TILED))
     if use_tiled:
-      lane = slot & 31
-      tile_global = slot >> 5
-      uc = _barrett_div(tile_global, disp.inv_tpw_mul, disp.inv_tpw_shift)
-      tile_in_world = tile_global - uc * disp.tiles_per_world
-      if disp.tile_ncam > 1:
-        unit = _barrett_div(uc, disp.inv_ncam_mul, disp.inv_ncam_shift)
-        camid = uc - unit * disp.tile_ncam
-      else:
-        unit = uc
-        camid = 0
-      ty = _barrett_div(tile_in_world, disp.inv_tx_mul, disp.inv_tx_shift)
-      tx = tile_in_world - ty * disp.tiles_x
-      px = (tx << 3) + (lane & 7)
-      py = (ty << 2) + (lane >> 3)
+      unit, camid, px, py = _decode_tiled_xy(disp, slot >> 5, slot & 31)
       if px >= disp.width or py >= disp.height:
         return
       worldid = camera.launch_world(cams, unit)
       if worldid < 0:
         return
       pix = camera.pixel_at(cams, out, True, worldid, camid, px, py)
-      if not pix.want_rgb and not pix.want_depth and not pix.want_seg:
+      want_any = pix.want_rgb or pix.want_depth or pix.want_seg
+      if wp.static(aov):
+        want_any = want_any or out_on(out.bits, wp.static(OUT_RICH_AOVS))
+      if not want_any:
         return
     else:
-      if slot >= disp.nunit * disp.nray:
-        return
+      if wp.static(not aov):
+        if slot >= disp.nunit * disp.nray:
+          return
       unit = _barrett_div(slot, disp.inv_nray_mul, disp.inv_nray_shift)
       rayid = slot - unit * disp.nray
       worldid, rayid = camera.launch_ids(cams, disp.nunit, unit, rayid)
       if worldid < 0:
         return
-      pix = camera.setup_pixel(cams, out, True, worldid, rayid)
-      if pix.camid == -1:
-        return
+      if wp.static(aov):
+        loc = camera.locate_ray(cams, camera.order_rows(cams.order[0]), rayid)
+        if loc[0] == -1:
+          return
+        pix = camera.pixel_at(cams, out, True, worldid, loc[0], loc[1], loc[2])
+        if (
+          not pix.want_rgb
+          and not pix.want_depth
+          and not pix.want_seg
+          and not out_on(out.bits, wp.static(OUT_RICH_AOVS))
+        ):
+          return
+      else:
+        pix = camera.setup_pixel(cams, out, True, worldid, rayid)
+        if pix.camid == -1:
+          return
 
-    origin, direction, max_dist, depth_axis = pinhole_ray(cams, pix, 1, 0, 0)
+    if wp.static(aov):
+      pix = _sw_apply_taa_jitter(cams, disp, worldid, pix)
+      if disp.cam_model == wp.static(CAM_DISTORTION):
+        origin, direction, max_dist, depth_axis = dist_ray(cams, pix, 1, 0, 0)
+      else:
+        origin, direction, max_dist, depth_axis = pinhole_ray(cams, pix, 1, 0, 0)
+    else:
+      origin, direction, max_dist, depth_axis = pinhole_ray(cams, pix, 1, 0, 0)
+
     hit = closest(geo, worldid, origin, direction, max_dist)
+    adr = camera.buffer_index(pix)
+    if wp.static(aov):
+      _sw_store_primary_vis(cams, disp, worldid, adr, hit)
 
     if out_on(out.bits, wp.static(OUT_DEPTH | OUT_SEG)):
       primary.write_geometry(out, worldid, pix, hit, depth_axis)
+    if wp.static(aov):
+      if out_on(out.bits, wp.static(OUT_RICH_AOVS)):
+        write_hit(geo, out, worldid, adr, hit, origin, direction)  # pyrefly: ignore[not-callable]
     if not pix.want_rgb:
       return
 
-    spread, width = pinhole_cone(cams, pix)
+    if wp.static(aov):
+      if disp.cam_model == wp.static(CAM_DISTORTION):
+        spread, width = dist_cone(cams, pix)
+      else:
+        spread, width = pinhole_cone(cams, pix)
+    else:
+      spread, width = pinhole_cone(cams, pix)
     p = env.params
     rad = wp.vec3(0.0)
     covered = float(0.0)
+    saw_vl = bool(False)
+    if wp.static(aov):
+      if lit.nvisible > 0:
+        vl_lim = wp.where(hit.instance_id == -1, max_dist, hit.dist)
+        s_res = visible_lights.closest(lit.lights, lit.visible, lit.nvisible, worldid, origin, direction, vl_lim)
+        if s_res[3] > 0.0:
+          rad = wp.vec3(s_res[0], s_res[1], s_res[2])
+          covered = 1.0
+          saw_vl = True
+          if out_on(out.bits, wp.static(OUT_RICH_AOVS)):
+            _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, rad)
 
-    if hit.instance_id == -1:
+    if not saw_vl and hit.instance_id == -1:
+      if wp.static(aov):
+        if out_on(out.bits, wp.static(OUT_RICH_AOVS)):
+          _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
       rad = bg_fn(env, p, worldid, direction, spread, True)
-    else:
+    elif not saw_vl:
       covered = 1.0
       point = origin + direction * hit.dist
       cone = width + spread * hit.dist
@@ -456,6 +599,12 @@ def _make_sw_fast_pbr_cached(  # noqa: C901, PLR0915 (single-pass inline softwar
         emissive_val = coat_emission(lobes, emissive_val)
       rel = relative_emission(p.relative_emission, surf)
       emitted = emission_radiance(emissive_val, world_exp, rel)
+
+      if wp.static(aov):
+        if out_on(out.bits, wp.static(OUT_RICH_AOVS)):
+          _write_rich_surface_aovs(
+            out, worldid, adr, surf.base_color, normal, surf.perceptual_roughness, surf.metallic, emitted
+          )
 
       # Non-traced ambient + optional Ambient Cube GI + split-sum IBL + clearcoat.
       ao_micro = surf.occlusion
@@ -523,7 +672,6 @@ def _make_sw_fast_pbr_cached(  # noqa: C901, PLR0915 (single-pass inline softwar
       rad = emitted + indirect + direct
 
     # Single unified display / deferred-HDR store exit (skip HDR DRAM store unless OUT_HDR is on).
-    adr = camera.buffer_index(pix)
     if out_on(out.bits, wp.static(OUT_HDR)):
       store_hdr(out, worldid, adr, rad)
     if p.skip_display != 1:

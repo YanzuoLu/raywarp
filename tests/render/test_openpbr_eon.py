@@ -11,7 +11,7 @@ from conftest import DOWN, render_host, required, whole_table
 import raywarp as rw
 from raywarp.core.kernels.abi import toggles as abi_toggles
 from raywarp.core.shade.environment import ibl
-from raywarp.core.shade.materials.material import Materials, RoughDiffuseMaterials, Surface, make_shading_lobes, material_type
+from raywarp.core.shade.materials.material import LayeredMaterials, Materials, Surface, make_shading_lobes, material_type
 from raywarp.core.shade.materials.openpbr_lobes import eon_albedo, eon_eval_split, eon_split
 from raywarp.settings.openpbr import OpenPBR
 
@@ -128,7 +128,7 @@ def _render(roughness: float, weight: float, mode: OpenPBR) -> rw.Renderer[None]
 
 def test_inactive_carrier_and_forced_neutral_pixels():
   assert material_type(diffuse_roughness=False) is Materials
-  assert material_type(diffuse_roughness=True) is RoughDiffuseMaterials
+  assert material_type(diffuse_roughness=True) is LayeredMaterials
   off = _render(0.0, 1.0, OpenPBR(diffuse_roughness=False))
   forced = _render(0.0, 1.0, OpenPBR(diffuse_roughness=True))
   assert off.context().tables.diffuse_source is None

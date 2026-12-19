@@ -491,9 +491,12 @@ def test_payload_semantics_match_the_trace_layout():
   assert not any(camera[k] & caller_write for k in (3, 4, 5))
   assert not any(camera[k] & (2 << 6 | 2 << 8) for k in range(6))
   # Shadow traces: p2..p5 (the last attenuating instance, the transmittance) read and written by
-  # the any-hit and intersection programs; no closest-hit program.
+  # the any-hit and intersection programs; `__closesthit__shadow_t` writes opaque blocker hit
+  # distance `t_max` into p3 (no closest-hit read anywhere, no closest-hit write outside p3).
+  ch_read, ch_write = 1 << 2, 2 << 2
   assert all(shadow[k] & any_hit_rw == any_hit_rw and shadow[k] & is_rw == is_rw for k in (2, 3, 4, 5))
-  assert not any(shadow[k] & (3 << 2) for k in range(6))
+  assert shadow[3] & (ch_read | ch_write) == ch_write
+  assert not any(shadow[k] & (ch_read | ch_write) for k in (0, 1, 2, 4, 5))
   # OptiX rejects a value no program writes or none reads (the caller counts as both).
   for value in camera + shadow:
     assert value & 0b10 or any(value & (2 << shift) for shift in (2, 4, 6, 8))
