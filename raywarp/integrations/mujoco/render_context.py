@@ -375,10 +375,13 @@ def render(m: mjw.Model, d: mjw.Data, rc: RenderContext) -> None:
   context_renderer(m, rc, d).render(d)
 
 
-def bind_outputs(m: mjw.Model, rc: RenderContext, **arrays: AnyDeviceArray) -> None:
+def bind_outputs(
+  m: mjw.Model, rc: RenderContext, d: mjw.Data | None = None, **arrays: AnyDeviceArray
+) -> None:
   """Renders into the caller's arrays (`Renderer.bind_outputs`: e.g. `rgb` observation planes,
-  `depth`), zero copy; builds the Renderer first if needed. Captured graphs become stale."""
-  context_renderer(m, rc).bind_outputs(**arrays)
+  `depth`), zero copy; builds the Renderer first if needed (pass `d` when mocap DR varies across
+  worlds so mocap bodies are not frozen as static). Captured graphs become stale."""
+  context_renderer(m, rc, d).bind_outputs(**arrays)
 
 
 def capture(

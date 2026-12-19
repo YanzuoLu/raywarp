@@ -312,6 +312,8 @@ def _sample_virtual_spec_history(
   p_virt = pos + ray_dir * t_refl
   prev_pix = previous_pixel(tmp, pix, w)
   p_cam = wp.transpose(prev_pix.rot) @ (p_virt - prev_pix.pos)
+  if camera.view_depth(prev_pix.lens, p_cam) <= wp.max(prev_pix.lens.znear, 0.0):
+    return r
   uv_virt, ok_virt = camera.project(prev_pix, camera.frustum(prev_pix), p_cam)
   if not ok_virt or uv_virt[0] < 0.0 or uv_virt[1] < 0.0 or uv_virt[0] >= float(width) or uv_virt[1] >= float(height):
     return r
@@ -847,13 +849,15 @@ def _atrous_tap_filter(  # noqa: PLR0915 (5x5 variance-guided a-trous filter)
     wp.static(_SIGMA_L_DIFF) * wp.sqrt(_filtered_variance(diff_in, w, cam_adr, x, y, width, height))
     + 1.0e-4 * wp.max(l_d, 1.0)
   )
-  inv_phi_l_s = 1.0 / (
-    wp.static(_SIGMA_L_SPEC) * wp.sqrt(_filtered_variance(spec_in, w, cam_adr, x, y, width, height))
-    + 1.0e-4 * wp.max(l_s, 1.0)
-  )
   spec_rough = wp.clamp(roughness, 0.045, 1.0)
   spec_normal_pow = wp.clamp(16.0 / (spec_rough * spec_rough), 16.0, 256.0)
   spec_scale = wp.clamp((spec_rough - wp.static(_MIRROR_ROUGHNESS)) / 0.15, 0.0, 1.0)
+  inv_phi_l_s = float(0.0)
+  if spec_scale > 0.0:
+    inv_phi_l_s = 1.0 / (
+      wp.static(_SIGMA_L_SPEC) * wp.sqrt(_filtered_variance(spec_in, w, cam_adr, x, y, width, height))
+      + 1.0e-4 * wp.max(l_s, 1.0)
+    )
 
   w0 = wp.static(0.375 * 0.375)
   sum_d = c_d * w0
@@ -898,13 +902,14 @@ def _atrous_tap_filter(  # noqa: PLR0915 (5x5 variance-guided a-trous filter)
         sum_ao += float(ao_in[w, nadr]) * w_g_d
         sum_wao += w_g_d
 
-      ns4 = spec_in[w, nadr]
-      ns = _v4_rgb(ns4)
-      ws = _spec_tap_weight(out, w, nadr, kw_z, ndot, spec_rough, spec_normal_pow, spec_scale, l_s, inv_phi_l_s, ns)
-      if ws > 0.0:
-        sum_s += ns * ws
-        sum_vs += ns4[3] * (ws * ws)
-        sum_ws += ws
+      if spec_scale > 0.0:
+        ns4 = spec_in[w, nadr]
+        ns = _v4_rgb(ns4)
+        ws = _spec_tap_weight(out, w, nadr, kw_z, ndot, spec_rough, spec_normal_pow, spec_scale, l_s, inv_phi_l_s, ns)
+        if ws > 0.0:
+          sum_s += ns * ws
+          sum_vs += ns4[3] * (ws * ws)
+          sum_ws += ws
 
   res = _AtrousResult()
   res.diff = sum_d / wp.max(sum_wd, 1.0e-6)
@@ -1485,10 +1490,11 @@ class SvgfDenoiser[NWorld: IntVar]:
     self.npix = npix
     self._no_ao_f16: wp.array[wp.float16, [int, int]] = wp.ones((1, 1), dtype=wp.float16, device=device)
     self._no_ao_f32: wp.array[wp.float32, [int, int]] = wp.ones((1, 1), dtype=wp.float32, device=device)
+    self._rtao_allocated: bool = rtao
     # Temporal history buffers (updated on pass 0 of a-trous; 128-bit coalesced).
     self.prev_diff = wp.zeros((nworld, npix), dtype=wp.vec4, device=device)
     self.prev_spec = wp.zeros((nworld, npix), dtype=wp.vec3, device=device)
-    self.prev_ao = wp.ones((nworld, npix), dtype=wp.float16, device=device) if rtao else self._no_ao_f16  # type: ignore[assignment]
+    self.prev_ao = wp.ones((nworld, npix), dtype=wp.float16, device=device) if rtao else self._no_ao_f16
     self.prev_m_diff = wp.zeros((nworld, npix), dtype=wp.vec2, device=device)
     self.prev_m_spec = wp.zeros((nworld, npix), dtype=wp.vec2, device=device)
     self.prev_hist_len = wp.zeros((nworld, npix), dtype=wp.uint8, device=device)
@@ -1498,8 +1504,8 @@ class SvgfDenoiser[NWorld: IntVar]:
     self.diff_b = wp.zeros((nworld, npix), dtype=wp.vec4, device=device)
     self.spec_a = wp.zeros((nworld, npix), dtype=wp.vec4, device=device)
     self.spec_b = wp.zeros((nworld, npix), dtype=wp.vec4, device=device)
-    self.ao_a = wp.ones((nworld, npix), dtype=wp.float32, device=device) if rtao else self._no_ao_f32  # type: ignore[assignment]
-    self.ao_b = wp.ones((nworld, npix), dtype=wp.float32, device=device) if rtao else self._no_ao_f32  # type: ignore[assignment]
+    self.ao_a = wp.ones((nworld, npix), dtype=wp.float32, device=device) if rtao else self._no_ao_f32
+    self.ao_b = wp.ones((nworld, npix), dtype=wp.float32, device=device) if rtao else self._no_ao_f32
     self.moments = wp.zeros((nworld, npix), dtype=wp.vec4, device=device)
     self.hist_len = wp.zeros((nworld, npix), dtype=wp.uint8, device=device)
     self.spec_len = wp.zeros((nworld, npix), dtype=wp.uint8, device=device)
@@ -1511,20 +1517,22 @@ class SvgfDenoiser[NWorld: IntVar]:
     """Allocates AO buffers when `rtao=True` and releases them back to `(1, 1)` when `False`."""
     shape = (self.nworld, self.npix)
     if rtao:
-      if self.prev_ao.shape != shape:
+      if not self._rtao_allocated or self.prev_ao.shape != shape:
         self.prev_ao = wp.ones(shape, dtype=wp.float16, device=self.device)
         self.ao_a = wp.ones(shape, dtype=wp.float32, device=self.device)
         self.ao_b = wp.ones(shape, dtype=wp.float32, device=self.device)
+        self._rtao_allocated = True
     else:
-      self.prev_ao = self._no_ao_f16  # type: ignore[assignment]
-      self.ao_a = self._no_ao_f32  # type: ignore[assignment]
-      self.ao_b = self._no_ao_f32  # type: ignore[assignment]
+      self.prev_ao = self._no_ao_f16
+      self.ao_a = self._no_ao_f32
+      self.ao_b = self._no_ao_f32
+      self._rtao_allocated = False
 
   def reset(self, worlds: wp.array[bool, [NWorld]] | wp.array[bool, [int]] | None) -> None:
     """Zeroes SVGF moments, history length and temporal buffers only for masked worlds
     (None: all)."""
     mask = self._no_mask if worlds is None else worlds
-    rtao_on = 1 if self.prev_ao.shape == (self.nworld, self.npix) else 0
+    rtao_on = 1 if self._rtao_allocated else 0
     wp.launch(
       _svgf_reset,
       dim=(self.nworld, self.npix),
@@ -1660,7 +1668,7 @@ class SvgfDenoiser[NWorld: IntVar]:
               env_d,
               exp_d,
               auto_d,
-              int(graded_d),
+              graded_d,
               src_d,
               src_s,
               src_ao,

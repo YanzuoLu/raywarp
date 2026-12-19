@@ -8,6 +8,7 @@ from typing import SupportsFloat, SupportsIndex, final
 
 import numpy as np
 import numpy.typing as npt
+import warp as wp
 
 from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, GpuScene
 from raywarp.core.pipeline.platform.device import host_copy
@@ -68,7 +69,8 @@ class RaywarpOpenFlyBridge[S]:
     self.camera_width, self.camera_height, self.camera_fov, self.nworld = resolution[0], resolution[1], float(fov), nworld
     tx = math.tan(0.5 * math.radians(fov))
     fovy = math.degrees(2.0 * math.atan(tx * (self.camera_height / self.camera_width)))
-    outputs = Outputs(rgb=ColorOutput(channels=3), depth=DepthOutput(convention="planar", miss="inf"), seg=IdOutput())
+    # Start with RGB only; depth and seg are enabled lazily when requested.
+    outputs = Outputs(rgb=ColorOutput(channels=3))
     base = RenderSettings() if settings is None else settings
     self.renderer: Renderer[S] = Renderer(
       scene, nworld=nworld, cameras=[CameraSpec(fovy=fovy)], resolution=resolution, settings=base.replace(outputs=outputs)
@@ -77,6 +79,9 @@ class RaywarpOpenFlyBridge[S]:
     cam0, flu0 = _pyr_to_poses(np.zeros((nworld, 6), dtype=np.float64))
     self._cam_poses: npt.NDArray[np.float32] = cam0[:, None, :].copy()
     self._lidar_poses: npt.NDArray[np.float32] = flu0[:, None, :].copy()
+    self._active_worlds: wp.array[int, [int]] = wp.array(
+      np.arange(nworld).astype(np.int32), dtype=int, device=self.renderer.device
+    )
     self._dirty = self._lidar_dirty = True
 
   def _check_world(self, world: int) -> int:
@@ -97,12 +102,30 @@ class RaywarpOpenFlyBridge[S]:
     self._cam_poses[w, 0], self._lidar_poses[w, 0] = cam[0], flu[0]
     self._dirty = self._lidar_dirty = True
 
-  def get_camera_data(self, camera_type: str = "color", *, world: int = 0) -> np.ndarray:
+  def _ensure_output(self, camera_type: str) -> None:
+    """Lazily enables depth or seg outputs on first request."""
+    cur = self.renderer.settings.outputs
+    rgb, depth, seg = cur.rgb, cur.depth, cur.seg
+    changed = False
+    if camera_type == "depth" and depth is None:
+      depth = DepthOutput(convention="planar", miss="inf")
+      changed = True
+    elif camera_type == "object_mask" and seg is None:
+      seg = IdOutput()
+      changed = True
+    elif camera_type not in ("color", "lit", "depth", "object_mask"):
+      raise ValueError(f"unsupported camera_type {camera_type!r}")
+    if changed:
+      self.renderer.update_settings(outputs=Outputs(rgb=rgb, depth=depth, seg=seg))
+      self._dirty = True
+
+  def get_camera_data(self, camera_type: str = "color", *, world: int = 0, sim: S | None = None) -> np.ndarray:
     """Returns BGR uint8 (`color`/`lit`), float32 depth (`depth`), or int32 seg (`object_mask`)."""
     w = self._check_world(world)
-    if self._dirty:
+    self._ensure_output(camera_type)
+    if self._dirty or sim is not None:
       self.renderer.camera_pose.assign(self._cam_poses)
-      self.renderer.render()
+      self.renderer.render(sim)
       self._dirty = False
     outs = self.renderer.outputs
     if camera_type in ("color", "lit"):
@@ -116,20 +139,20 @@ class RaywarpOpenFlyBridge[S]:
       return np.ascontiguousarray(host_copy(outs.seg[w, 0]), dtype=np.int32)
     raise ValueError(f"unsupported camera_type {camera_type!r}")
 
-  def get_lidar_data(self, *, world: int = 0) -> npt.NDArray[np.float32]:
+  def get_lidar_data(self, *, world: int = 0, sim: S | None = None) -> npt.NDArray[np.float32]:
     """Returns `(M, 3)` float32 valid LiDAR hit points in the sensor FLU frame."""
     w = self._check_world(world)
     if self.lidar is None:
       raise RuntimeError("LiDAR is not configured; pass lidar=LidarConfig(...) to RaywarpOpenFlyBridge")
-    if self._lidar_dirty:
+    if self._lidar_dirty or sim is not None:
       self.lidar.pose.assign(self._lidar_poses)
-      self.lidar.scan()
+      self.lidar.scan(sim)
       self._lidar_dirty = False
     pts = np.asarray(host_copy(self.lidar.outputs.points[w]), dtype=np.float32)
     mask = np.asarray(host_copy(self.lidar.outputs.hit_mask[w]), dtype=np.bool_)
     return np.ascontiguousarray(pts[mask], dtype=np.float32)
 
-  def render_batch(self, poses_n6: npt.ArrayLike) -> npt.NDArray[np.uint8]:
+  def render_batch(self, poses_n6: npt.ArrayLike, *, sim: S | None = None) -> npt.NDArray[np.uint8]:
     """Renders `N <= nworld` `[x,y,z,pitch,yaw,roll]` views in one GPU call -> `(N,H,W,3)` BGR."""
     arr = np.asarray(poses_n6, dtype=np.float64)
     if arr.ndim != 2 or arr.shape[1] != 6 or arr.shape[0] > self.nworld:
@@ -141,13 +164,14 @@ class RaywarpOpenFlyBridge[S]:
     cam, flu = _pyr_to_poses(arr)
     self._cam_poses[:n, 0], self._lidar_poses[:n, 0] = cam, flu
     self.renderer.camera_pose.assign(self._cam_poses)
-    self.renderer.render()
-    self._dirty, self._lidar_dirty = False, True
+    active = self._active_worlds[:n] if n < self.nworld else None
+    self.renderer.render(sim, active=active)
+    self._dirty, self._lidar_dirty = n < self.nworld, True
     assert self.renderer.outputs.rgb is not None
     return np.ascontiguousarray(host_copy(self.renderer.outputs.rgb[:n, 0])[:, :, :, ::-1], dtype=np.uint8)
 
   def render_trajectory(
-    self, actions: Sequence[Mapping[str, object]], *, yaw_in_radians: bool = False
+    self, actions: Sequence[Mapping[str, object]], *, yaw_in_radians: bool = False, sim: S | None = None
   ) -> npt.NDArray[np.uint8]:
     """Renders OpenFlyV2 `actions` (`[{"pos": [x,y,z], "yaw": ...}, ...]`) -> `(T, H, W, 3)` BGR.
 
@@ -161,7 +185,9 @@ class RaywarpOpenFlyBridge[S]:
        for a in actions],
       dtype=np.float64,
     )
-    return np.concatenate([self.render_batch(poses[i : i + self.nworld]) for i in range(0, len(actions), self.nworld)], axis=0)
+    return np.concatenate(
+      [self.render_batch(poses[i : i + self.nworld], sim=sim) for i in range(0, len(actions), self.nworld)], axis=0
+    )
 
   def stop(self) -> None:
     """Closes the underlying renderer and optional LiDAR sensor."""

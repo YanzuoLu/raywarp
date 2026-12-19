@@ -283,6 +283,7 @@ def make_unproject(*, distortion: bool):
     pix.py = pixel // pix.width
     pix.px = pixel - pix.py * pix.width
     pix.lens = lens
+    pix.lens.aperture_radius = wp.float32(0.0)
     pix.fovy = fovy
     pix.intrinsics = intrinsics
     pix.distortion = coefficients
@@ -562,8 +563,8 @@ def _sources[NWorld: IntVar](
   if rig.rays is not None:
     raise ValueError("point_cloud: ray-bundle cameras have no pinhole ray to unproject")
   cams = list(range(rig.ncam)) if req.cameras is None else list(req.cameras)
-  if not cams or any(not 0 <= c < rig.ncam for c in cams):
-    raise ValueError(f"point_cloud: cameras must be indices in [0, {rig.ncam}), got {cams}")
+  if not cams or any(not 0 <= c < rig.ncam for c in cams) or len(set(cams)) != len(cams):
+    raise ValueError(f"point_cloud: cameras must be distinct indices in [0, {rig.ncam}), got {cams}")
   sizes = [rig.sizes[c][0] * rig.sizes[c][1] for c in cams]
   src = _Sources()
   src.lens, (src.fovy, src.intrinsics, src.distortion), src.pos, src.rot, src.res = rig.lens, view, rig.pos, rig.rot, rig.res
@@ -572,6 +573,8 @@ def _sources[NWorld: IntVar](
   far = [rig.clips[c][1] for c in cams]
   miss = [(f if f > 0.0 else np.inf) if depth.miss == "far" else 0.0 for f in far]
   half = depth.dtype == "float16"
+  if half:
+    miss = [min(m, 65504.0) if np.isfinite(m) else np.inf for m in miss]
   src.miss = wp.array(np.asarray(miss, np.float16 if half else np.float32).astype(np.float32), dtype=float, device=device)
   src.half, src.radial = half, depth.convention == "radial"
   src.depth = _placeholder(float, device) if half else found[1]

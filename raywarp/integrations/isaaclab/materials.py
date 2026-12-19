@@ -14,6 +14,7 @@ from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.upload.optics import material_optics
 from raywarp.integrations.isaaclab import kernels
 from raywarp.integrations.isaaclab.session import check_device
+from raywarp.scene.model.tables import MaterialExtras
 
 if TYPE_CHECKING:
   from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
@@ -180,8 +181,28 @@ class MaterialLayout:
           row[column] = address
       ids[instance] = column
     if len(indices) != len(host.materials):
+      n_orig = len(host.materials)
       host.materials = host.materials.take(np.asarray(indices, np.intp))
       host.instances.material[:] = ids
+      extras = host.material_extras
+      if len(extras.tex_material):
+        tex_cols = ("tex_input", "tex_material", "tex", "tex_channel", "tex_scale", "tex_bias", "uv_xform", "uv_set")
+        extra_rows: list[int] = []
+        extra_mids: list[int] = []
+        for new_mid in range(n_orig, len(indices)):
+          orig_mid = indices[new_mid]
+          matches = np.flatnonzero(extras.tex_material == orig_mid)
+          if len(matches):
+            extra_rows.extend(matches.tolist())
+            extra_mids.extend([new_mid] * len(matches))
+        if extra_rows:
+          row_idx = np.asarray(extra_rows, np.intp)
+          arrays = extras.arrays()
+          for col in tex_cols:
+            arr = arrays[col]
+            appended = np.asarray(extra_mids, np.int32) if col == "tex_material" else arr[row_idx]
+            arrays[col] = np.concatenate([arr, appended], axis=0)
+          host.material_extras = MaterialExtras.from_arrays(arrays)
     volume = material_optics(host).volume
     scale, bias = base_color_affine(host.materials, host.material_extras, volume)
     ts, tb = base_color_affine(host.materials, host.material_extras, volume, field="transmission_color")

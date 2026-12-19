@@ -57,7 +57,7 @@ from raywarp.core.kernels.abi.tables import exposure_at
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.display import write_display
 from raywarp.core.pipeline.platform.device import launch_bands
-from raywarp.core.post.aa.fxaa import aa_filter, aa_write
+from raywarp.core.post.aa.fxaa import aa_filter, aa_filter_hdr, aa_write, aa_write_hdr
 from raywarp.core.post.display import deferred
 from raywarp.core.post.grading import color, transform
 from raywarp.core.post.grading import lut as lut_lib
@@ -603,6 +603,7 @@ def _make_refresh():
         d = 0.0
       elif params.radial and params.stereo:
         pix = camera.pixel_at(cams, out, False, w, c_id, i % width, i // width)
+        pix.lens.aperture_radius = wp.float32(0.0)
         _origin, _direction, _span, axis = camera_ray(pix, 1, 0, 0)
         d = d * -axis[2]
       clean_depth[w, adr] = d
@@ -1006,6 +1007,7 @@ def make_stereo():
           if wp.isfinite(zn) and zn >= params.min_depth and zn <= params.max_depth:
             if params.radial:
               pix.px = x
+              pix.lens.aperture_radius = wp.float32(0.0)
               _origin, _direction, _span, axis = camera_ray(pix, 1, 0, 0)
               zn = zn / -axis[2]
             if out_half(out.half, wp.static(OUT_DEPTH)):
@@ -1238,7 +1240,7 @@ class Sensor:
         self.clean_depth = wp.zeros(shape, dtype=float, device=self.device)
     else:
       self.clean_depth = self._no_clean_depth
-    if self.pixel_color_on and self.reads_motion and self.has_hdr:
+    if self.pixel_color_on and self.has_hdr and (self.reads_motion or self.antialias):
       self._clean_hdr()
     else:
       self.clean_hdr = self._no_clean_hdr
@@ -1389,7 +1391,7 @@ class Sensor:
         ]
         self._launch_pix(_make_color(), n_rows, npix, color_inputs, [out])
 
-  def run(  # noqa: PLR0913  # the frame's tables, keyword-only
+  def run(  # noqa: C901, PLR0913, PLR0915  # sensor & FXAA pass orchestrator
     self,
     out: OutputArrays,
     cams: Cameras,
@@ -1413,6 +1415,31 @@ class Sensor:
     ncam = len(self.sizes)
     batched_aa = self.antialias and ncam >= 2 and all(sz == self.sizes[0] for sz in self.sizes)
 
+    if self.antialias:
+      if self.pixel_color_on and use_hdr and active_handoff is not None and active_handoff.exposed.shape[0] > 0:
+        self._clean_hdr()
+        if batched_aa:
+          self._run_batched_aa_hdr(out, cams, active_handoff.exposed, nunit, ncam)
+        else:
+          for cam, (width, height) in enumerate(self.sizes):
+            npix = width * height
+            self._launch_pix(
+              aa_filter_hdr,
+              nunit,
+              npix,
+              [out, cams, p, active_handoff.exposed, cam, self.srgb8],
+              [self.clean_hdr, self.marked],
+            )
+            self._launch_pix(aa_write_hdr, nunit, npix, [cams, self.clean_hdr, cam], [self.marked, active_handoff.exposed])
+      elif not (self.pixel_color_on and use_hdr):
+        if batched_aa:
+          self._run_batched_aa(out, cams, nunit, ncam)
+        else:
+          for cam, (width, height) in enumerate(self.sizes):
+            npix = width * height
+            self._launch_pix(aa_filter, nunit, npix, [out, cams, p, cam, self.srgb8], [self.clean, self.marked])
+            self._launch_pix(aa_write, nunit, npix, [cams, self.clean, cam], [self.marked, out])
+
     if self.pixel_color_on:
       per_world = [world[name] for name in PER_WORLD_FIELDS]
       self._run_color(
@@ -1426,14 +1453,14 @@ class Sensor:
         nunit=nunit,
         use_hdr=use_hdr,
       )
-
-    if batched_aa:
-      self._run_batched_aa(out, cams, nunit, ncam)
-    elif self.antialias:
-      for cam, (width, height) in enumerate(self.sizes):
-        npix = width * height
-        self._launch_pix(aa_filter, nunit, npix, [out, cams, p, cam, self.srgb8], [self.clean, self.marked])
-        self._launch_pix(aa_write, nunit, npix, [cams, self.clean, cam], [self.marked, out])
+      if self.antialias and use_hdr and (active_handoff is None or active_handoff.exposed.shape[0] == 0):
+        if batched_aa:
+          self._run_batched_aa(out, cams, nunit, ncam)
+        else:
+          for cam, (width, height) in enumerate(self.sizes):
+            npix = width * height
+            self._launch_pix(aa_filter, nunit, npix, [out, cams, p, cam, self.srgb8], [self.clean, self.marked])
+            self._launch_pix(aa_write, nunit, npix, [cams, self.clean, cam], [self.marked, out])
 
     if self.isp_on or self.depth_on:
       uniform = ncam >= 2 and all(sz == self.sizes[0] for sz in self.sizes)
@@ -1490,6 +1517,31 @@ class Sensor:
 
     _launch_all(aa_filter, [out, cams, p, -ncam, self.srgb8], [self.clean, self.marked])
     _launch_all(aa_write, [cams, self.clean, -ncam], [self.marked, out])
+
+  def _run_batched_aa_hdr(
+    self, out: OutputArrays, cams: Cameras, exposed: wp.array[wp.vec3, [int, int]], nunit: int, ncam: int
+  ) -> None:
+    """Runs pre-sensor HDR FXAA over all `ncam` uniform-res cameras in 1 filter + 1 write."""
+    w0, h0 = self.sizes[0]
+    npix0 = w0 * h0
+    n_uc = nunit * ncam
+    p, dev = self.params, self.device
+
+    def _launch_all(kernel: wp.Kernel, inputs: list[object], outputs: list[object]) -> None:
+      def band(a: int, b: int) -> None:
+        wp.launch(kernel, dim=(n_uc, b - a), inputs=[*inputs, a], outputs=outputs, device=dev)
+
+      launch_bands(
+        kernel.module,
+        device=dev,
+        n=npix0,
+        launch=band,
+        min_band=_SENSOR_BAND,
+        per_core=_SENSOR_BANDS_PER_CORE,
+      )
+
+    _launch_all(aa_filter_hdr, [out, cams, p, exposed, -ncam, self.srgb8], [self.clean_hdr, self.marked])
+    _launch_all(aa_write_hdr, [cams, self.clean_hdr, -ncam], [self.marked, exposed])
 
   def _clean(self) -> None:
     """Allocates the clean color on its first use (the color effects' copy, the post

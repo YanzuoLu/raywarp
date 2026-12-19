@@ -262,7 +262,12 @@ class MjwBinding(Binding[mjw.Data]):
     Warp writes such tables in place, so the copy is refreshed every frame."""
     if sim is None:
       return
-    live = self._model_tables() | {"camera.fovy": self.m.cam_fovy, "camera.intrinsics": self.m.cam_intrinsic}
+    self._last_nworld = sim.nworld
+    live = self._model_tables() | {
+      "camera.fovy": self.m.cam_fovy,
+      "camera.intrinsics": self.m.cam_intrinsic,
+      "material.shininess": self.m.mat_shininess,
+    }
     for slot, a in live.items():
       if self._needs_tiling(slot, a, sim.nworld):
         self._tile(slot, a, sim.nworld, write=True)
@@ -325,13 +330,20 @@ class MjwBinding(Binding[mjw.Data]):
   @override
   def live_inputs(self) -> dict[str, AnyDeviceArray]:
     """`m.mat_shininess`: the roughness 1 - shininess (clipped) of the materials that leave it
-    unset, per world when batched (`derived_fields.SHININESS_SLOT`)."""
-    return {"material.shininess": self.m.mat_shininess}
+    unset, per world when batched (`derived_fields.SHININESS_SLOT`; K-row tiled when active)."""
+    shin = self.m.mat_shininess
+    nw = getattr(self, "_last_nworld", None)
+    if nw is not None and self._needs_tiling("material.shininess", shin, nw):
+      shin = self._tile("material.shininess", shin, nw)
+    return {"material.shininess": shin}
 
   @override
   def sources(self, sim: mjw.Data | None) -> dict[str, AnyDeviceArray]:
     """The live camera tables (`cameras`) and `m.mat_shininess`: a captured graph reads them."""
-    return {f"m.{name}": a for name, a in self.cameras(sim).items()} | {"m.mat_shininess": self.m.mat_shininess}
+    shin = self.m.mat_shininess
+    if sim is not None and self._needs_tiling("material.shininess", shin, sim.nworld):
+      shin = self._tile("material.shininess", shin, sim.nworld)
+    return {f"m.{name}": a for name, a in self.cameras(sim).items()} | {"m.mat_shininess": shin}
 
   @override
   def nworld(self, sim: mjw.Data | None) -> int | None:

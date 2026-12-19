@@ -86,6 +86,12 @@ class Instances:
   rot: wp.array2d[wp.mat33]
   shared_pos: wp.array1d[wp.vec3]
   shared_rot: wp.array1d[wp.mat33]
+  visible_slot: wp.array1d[int]
+  visible: wp.array2d[int]
+  color_rule: int
+  instance_material: wp.array2d[int]
+  instance_color: wp.array2d[wp.vec4]
+  material_base_color: wp.array2d[wp.vec4]
 
 
 @wp.func
@@ -194,6 +200,7 @@ def nocs(
   depth16: wp.array2d[wp.float16],
   half: bool,
   radial: bool,
+  miss_far: bool,
   seg: wp.array2d[int],
   instance_of: wp.array1d[int],
   skip: wp.array1d[bool],
@@ -220,7 +227,7 @@ def nocs(
     d = float(depth16[w, i])
   else:
     d = depth[w, i]
-  if camera.is_depth_miss(d, lens, radial, True, half):
+  if camera.is_depth_miss(d, lens, radial, miss_far, half):
     out[w, i] = wp.vec3(0.0)
     return
   point = _unproject(

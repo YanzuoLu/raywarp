@@ -44,7 +44,7 @@ def _patch(
     return
   _seen.add(oid)
   if not isinstance(obj, type) and _has_attr(obj):
-    setattr(obj, _ATTR, make())
+    object.__setattr__(obj, _ATTR, make())
     return
   if isinstance(obj, dict):
     for val in obj.values():
@@ -67,7 +67,7 @@ def _patch(
       continue
     if src_cls is not None and val is getattr(src_cls, name, None):
       val = copy.deepcopy(val)
-      setattr(obj, name, val)
+      object.__setattr__(obj, name, val)
     _patch(val, make, depth - 1, None, _seen)
 
 

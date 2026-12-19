@@ -20,7 +20,8 @@ import warp as wp
 from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, GpuScene
 from raywarp.core.pipeline.renderer import Renderer
 from raywarp.core.pipeline.worlds.sharing import PerWorld
-from raywarp.settings import DepthOutput, NormalOutput, Outputs, RenderSettings, Sensor
+from raywarp.core.trace.rays import seeds
+from raywarp.settings import AntiAliasing, DepthOutput, NormalOutput, Outputs, RenderSettings, Sensor
 
 if TYPE_CHECKING:
   from shape_extensions import IntVar
@@ -111,6 +112,12 @@ def _fibonacci_cone_rays(nrays: int, fov_deg: float) -> np.ndarray[[1, int, 2, 3
 
 
 @wp.kernel
+def _bump_ultrasonic_frame(frame: wp.array1d[wp.int32]) -> None:
+  """Advances the device RNG frame counter (CUDA-graph safe)."""
+  frame[0] = frame[0] + wp.int32(1)
+
+
+@wp.kernel
 def _ultrasonic_reduce(  # noqa: PLR0913  # single fused cone reduction kernel
   # In:
   depth: wp.array4d[wp.float32],
@@ -124,6 +131,8 @@ def _ultrasonic_reduce(  # noqa: PLR0913  # single fused cone reduction kernel
   range_noise_std: wp.float32,
   dropout_prob: wp.float32,
   seed: wp.int32,
+  use_seed_override: wp.int32,
+  frame_dev: wp.array1d[wp.int32],
   skip: wp.array1d[bool],
   # Out:
   range_out: wp.array1d[wp.float32],
@@ -157,7 +166,8 @@ def _ultrasonic_reduce(  # noqa: PLR0913  # single fused cone reduction kernel
           best_echo = echo
           found = 1
 
-  state = wp.rand_init(seed, w)
+  eff_seed = seed if use_seed_override != 0 else frame_dev[0]
+  state = wp.rand_init(seeds.pixel_seed(eff_seed, w, 0), 0)
   if found != 0 and dropout_prob > 0.0 and wp.randf(state) < dropout_prob:
     found = 0
   if found != 0:
@@ -221,7 +231,7 @@ class UltrasonicSensor[S]:
       nworld=nworld,
       cameras=[cam_spec],
       resolution=(config.nrays, 1),
-      settings=base.replace(outputs=outputs, sensor=Sensor()),
+      settings=base.replace({"outputs": outputs, "sensor": Sensor(), "aa": AntiAliasing(), "post.dof_aperture": 0.0}),
       per_world=per_world,
     )
     self._min_cos_inc: float = math.cos(math.radians(config.max_incidence_deg))
@@ -236,6 +246,7 @@ class UltrasonicSensor[S]:
       min_incidence_cos=wp.zeros(nworld, dtype=float, device=self.device),
     )
     self._frame_count: int = 0
+    self._frame_dev: wp.array[wp.int32, [1]] = wp.zeros(1, dtype=wp.int32, device=self.device)
 
   @property
   def pose(self) -> wp.array[wp.transformf, [int, 1]]:
@@ -257,7 +268,8 @@ class UltrasonicSensor[S]:
     rays = self.renderer.camera_rays
     if depth is None or normal is None or rays is None:
       raise RuntimeError("UltrasonicSensor underlying renderer is missing required geometry buffers")
-    run_seed = self._frame_count if seed is None else seed
+    run_seed = 0 if seed is None else seed
+    use_override = 0 if seed is None else 1
     self._frame_count += 1
 
     wp.launch(
@@ -275,6 +287,8 @@ class UltrasonicSensor[S]:
         float(self.config.range_noise_std),
         float(self.config.dropout_prob),
         run_seed,
+        use_override,
+        self._frame_dev,
         self.renderer._tables.world_skip,  # noqa: SLF001
       ],
       outputs=[
@@ -285,6 +299,8 @@ class UltrasonicSensor[S]:
       ],
       device=self.device,
     )
+    if seed is None:
+      wp.launch(_bump_ultrasonic_frame, dim=1, inputs=[self._frame_dev], device=self.device)
     return self.outputs
 
   def close(self) -> None:

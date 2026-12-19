@@ -158,6 +158,8 @@ def edge_depth(
   is_ortho = lens.projection == wp.static(int(ProjectionType.ORTHOGRAPHIC))
   if camera.is_depth_miss(d, lens, params.radial, params.miss == wp.static(MISS_DEPTHS["far"]), half):
     return wp.where(is_ortho, -1.0, 0.0)
+  if not wp.isfinite(d) or d <= 0.0:
+    return wp.where(is_ortho, -1.0, 0.0)
   return wp.where(is_ortho, d, 1.0 / d)
 
 
@@ -345,3 +347,102 @@ def aa_write(
   marked[w, adr] = wp.uint8(0)
   col = wp.vec4(color[w, adr])
   write_display(out, w, adr, lens.adr, cams.camera_res[c][0] * cams.camera_res[c][1], wp.vec3(col[0], col[1], col[2]), col[3])
+
+
+@wp.func
+def _hdr_bilinear(
+  # In:
+  hdr: wp.array2d[wp.vec3],
+  worldid: int,
+  cam_adr: int,
+  width: int,
+  height: int,
+  p: wp.vec2,
+) -> wp.vec3:
+  """Bilinearly samples exposed linear HDR `hdr` at pixel position `p` (centres at i + 0.5)."""
+  q = p - wp.vec2(0.5, 0.5)
+  x0 = wp.clamp(int(wp.floor(q[0])), 0, width - 1)
+  y0 = wp.clamp(int(wp.floor(q[1])), 0, height - 1)
+  x1 = wp.min(x0 + 1, width - 1)
+  y1 = wp.min(y0 + 1, height - 1)
+  fx = wp.clamp(q[0] - float(x0), 0.0, 1.0)
+  fy = wp.clamp(q[1] - float(y0), 0.0, 1.0)
+  c00 = hdr[worldid, cam_adr + y0 * width + x0]
+  c10 = hdr[worldid, cam_adr + y0 * width + x1]
+  c01 = hdr[worldid, cam_adr + y1 * width + x0]
+  c11 = hdr[worldid, cam_adr + y1 * width + x1]
+  return wp.lerp(wp.lerp(c00, c10, fx), wp.lerp(c01, c11, fx), fy)
+
+
+@wp.kernel
+def aa_filter_hdr(
+  # In:
+  out: OutputArrays,
+  cams: Cameras,
+  params: SensorParams,
+  exposed: wp.array2d[wp.vec3],
+  cam: int,
+  srgb8: wp.array1d[float],
+  first: int,
+  # Out:
+  color_hdr: wp.array2d[wp.vec4],
+  marked: wp.array2d[wp.uint8],
+):
+  """Pre-sensor FXAA over exposed linear HDR `exposed`: computes geometric-edge `aa_offset` from
+  clean display + depth and writes bilinearly resampled HDR into `color_hdr`, marked for
+  `aa_write_hdr`."""
+  uc, idx = wp.tid()
+  unit = uc
+  c = cam
+  if cam < 0:
+    ncam = -cam
+    unit = uc // ncam
+    c = uc - unit * ncam
+  w = camera.launch_world(cams, unit)
+  i = first + idx
+  lens = cams.lens[c]
+  if w < 0 or skipped(out, w) or (lens.wants & wp.static(WANT_RGB)) == 0:
+    return
+  width = cams.camera_res[c][0]
+  height = cams.camera_res[c][1]
+  y = i // width
+  x = i - y * width
+  offset = aa_offset(out, srgb8, params, lens, w, lens.adr, width, height, x, y)
+  if offset[0] != 0.0 or offset[1] != 0.0:
+    p = wp.vec2(float(x) + 0.5, float(y) + 0.5) + offset
+    rgb = _hdr_bilinear(exposed, w, lens.adr, width, height, p)
+    color_hdr[w, lens.adr + i] = wp.vec4(rgb[0], rgb[1], rgb[2], 0.0)
+    marked[w, lens.adr + i] = wp.uint8(1)
+
+
+@wp.kernel
+def aa_write_hdr(
+  # In:
+  cams: Cameras,
+  color_hdr: wp.array2d[wp.vec4],
+  cam: int,
+  first: int,
+  # Out:
+  marked: wp.array2d[wp.uint8],
+  exposed: wp.array2d[wp.vec3],
+):
+  """Writes anti-aliased HDR pixels from `color_hdr` back into `exposed` where marked and clears
+  the mark."""
+  uc, idx = wp.tid()
+  unit = uc
+  c = cam
+  if cam < 0:
+    ncam = -cam
+    unit = uc // ncam
+    c = uc - unit * ncam
+  w = camera.launch_world(cams, unit)
+  if w < 0:
+    return
+  i = first + idx
+  lens = cams.lens[c]
+  adr = lens.adr + i
+  if marked[w, adr] == wp.uint8(0):
+    return
+  marked[w, adr] = wp.uint8(0)
+  col = color_hdr[w, adr]
+  exposed[w, adr] = wp.vec3(col[0], col[1], col[2])

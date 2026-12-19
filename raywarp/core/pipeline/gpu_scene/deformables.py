@@ -119,11 +119,14 @@ def _corner_uvs(p: Part) -> Uvs:
   then the side walls (b0+, b1-, b1+) and (b1-, b0+, b0-); dim 3 the faces)."""
   t = p.face_texcoord
   if p.dim == CLOSED_SURFACE:
-    return p.texcoord[t.reshape(-1)]
-  pairs = np.stack([t, t[:, [0, 2, 1]]], axis=1).reshape(-1)
+    return p.texcoord[t.reshape(-1)] if len(t) else np.zeros((0, 2), np.float32)
+  parts_idx: list[np.ndarray] = []
+  if len(t):
+    parts_idx.append(np.stack([t, t[:, [0, 2, 1]]], axis=1).reshape(-1))
   b = p.borders
-  walls = np.stack([b[:, [0, 1, 1]], b[:, [1, 0, 0]]], axis=1).reshape(-1)
-  return p.texcoord[np.concatenate([pairs, walls])]
+  if len(b):
+    parts_idx.append(np.stack([b[:, [0, 1, 1]], b[:, [1, 0, 0]]], axis=1).reshape(-1))
+  return p.texcoord[np.concatenate(parts_idx)] if parts_idx else np.zeros((0, 2), np.float32)
 
 
 @final
@@ -198,7 +201,7 @@ class Deformables[NDeformable: IntVar, NFlexPrim: IntVar]:
         edgeid.extend(range(nedge, nedge + len(p.edges)))
         edges.append(p.edges)
         nedge += len(p.edges)
-      else:
+      elif surface_triangles(p.dim, len(p.faces), len(p.borders)) > 0:
         flexid.append(i)
         edgeid.append(-1)
     edge = np.concatenate(edges).astype(np.int32) if edges else np.zeros((0, 2), np.int32)

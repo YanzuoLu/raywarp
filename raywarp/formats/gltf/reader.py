@@ -368,9 +368,16 @@ class Gltf:
       return {}
     # Pre-load referenced GLB/external buffers on the main thread so `_buffers` stays read-only.
     for src in unique:
+      if not 0 <= src < len(self.doc.images):
+        raise ValueError(f"{self.path}: image index {src} out of range ({len(self.doc.images)} images)")
       bv = self.doc.images[src].bufferView
       if bv is not None:
-        self._buffer(self.doc.bufferViews[bv].buffer)
+        if not 0 <= bv < len(self.doc.bufferViews):
+          raise ValueError(f"{self.path}: image {src} bufferView {bv} out of range ({len(self.doc.bufferViews)} views)")
+        buf_idx = self.doc.bufferViews[bv].buffer
+        if not 0 <= buf_idx < len(self.doc.buffers):
+          raise ValueError(f"{self.path}: bufferView {bv} buffer {buf_idx} out of range ({len(self.doc.buffers)} buffers)")
+        self._buffer(buf_idx)
     if len(unique) == 1 or max_workers == 1:
       return {src: self.decode_image(src) for src in unique}
     workers = min(32, os.cpu_count() or 4, len(unique)) if max_workers is None else max(1, min(max_workers, len(unique)))

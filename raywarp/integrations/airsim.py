@@ -185,14 +185,14 @@ class RaywarpAirSimClient[S]:
     self._fov = float(fov)
     self._fovy = math.degrees(2.0 * math.atan(ty))
     nworld, ncam = len(self._vehicles), len(self._cameras)
-    outputs = Outputs(
-      rgb=ColorOutput(channels=3), depth=DepthOutput(convention="planar", miss="inf"), normal=NormalOutput(), seg=IdOutput()
-    )
+    # Start with RGB only; depth / normal / seg are enabled lazily on first request.
+    outputs = Outputs(rgb=ColorOutput(channels=3))
     base = RenderSettings() if settings is None else settings
     self.renderer: Renderer[S] = Renderer(
       scene, nworld=nworld, cameras=[CameraSpec(fovy=self._fovy) for _ in range(ncam)],
       resolution=resolution, settings=base.replace(outputs=outputs),
     )
+    self._enabled_types: set[ImageType] = {ImageType.Scene}
     lidar_cfg = dataclasses.replace(lidar, world_points=True) if lidar is not None else None
     self.lidar: LidarSensor[S] | None = LidarSensor(scene, lidar_cfg, nworld=nworld, settings=settings) if lidar_cfg else None
     self._veh_poses: npt.NDArray[np.float64] = np.zeros((nworld, 7), dtype=np.float64)
@@ -225,25 +225,47 @@ class RaywarpAirSimClient[S]:
     vp, vq = self._veh_poses[:, None, :3], self._veh_poses[:, None, 3:]
     return np.concatenate([vp + _qrot(vq, self._cam_local[:, :, :3]), _qmul(vq, self._cam_local[:, :, 3:])], axis=-1)
 
-  def _sync_render(self) -> None:
-    """Converts NED camera poses to Raywarp OpenGL poses and renders if dirty."""
-    if not self._dirty:
+  def _ensure_outputs(self, types: Sequence[ImageType]) -> None:
+    """Lazily enables only the Raywarp outputs needed for `types` (zero 4-AOV cost for RGB)."""
+    cur = self.renderer.settings.outputs
+    rgb, depth, normal, seg = cur.rgb, cur.depth, cur.normal, cur.seg
+    changed = False
+    for t in types:
+      if t == ImageType.Scene and rgb is None:
+        rgb = ColorOutput(channels=3)
+        changed = True
+      elif t in (ImageType.DepthPlanar, ImageType.DepthPerspective) and depth is None:
+        depth = DepthOutput(convention="planar", miss="inf")
+        changed = True
+      elif t == ImageType.SurfaceNormals and normal is None:
+        normal = NormalOutput()
+        changed = True
+      elif t == ImageType.Segmentation and seg is None:
+        seg = IdOutput()
+        changed = True
+    if changed:
+      self.renderer.update_settings(outputs=Outputs(rgb=rgb, depth=depth, normal=normal, seg=seg))
+      self._dirty = True
+
+  def _sync_render(self, sim: S | None = None) -> None:
+    """Converts NED camera poses to Raywarp OpenGL poses and renders if dirty or `sim` given."""
+    if not self._dirty and sim is None:
       return
     ned = self._world_cam_ned()
     cam_rw = np.concatenate([ned[..., :3] * _NED_SIGN, _qmul(ned[..., 3:] * _Q_NED_SIGN, _Q_FLU2OPENGL)], axis=-1)
     self.renderer.camera_pose.assign(cam_rw.astype(np.float32))
-    self.renderer.render()
+    self.renderer.render(sim)
     self._dirty = False
 
-  def _sync_lidar(self) -> None:
-    """Converts NED vehicle poses to Raywarp FLU poses and scans LiDAR if dirty."""
+  def _sync_lidar(self, sim: S | None = None) -> None:
+    """Converts NED vehicle poses to Raywarp FLU poses and scans LiDAR if dirty or `sim` given."""
     if self.lidar is None:
       raise RuntimeError("LiDAR is not configured; pass lidar=LidarConfig(...) to RaywarpAirSimClient")
-    if not self._lidar_dirty:
+    if not self._lidar_dirty and sim is None:
       return
     flu_rw = np.concatenate([self._veh_poses[:, :3] * _NED_SIGN, self._veh_poses[:, 3:] * _Q_NED_SIGN], axis=-1)
     self.lidar.pose.assign(flu_rw[:, None, :].astype(np.float32))
-    self.lidar.scan()
+    self.lidar.scan(sim)
     self._lidar_dirty = False
 
   def ping(self) -> bool:
@@ -323,9 +345,12 @@ class RaywarpAirSimClient[S]:
     assert outs.seg is not None
     return np.ascontiguousarray(host_copy(outs.seg[:, cid]), dtype=np.int32)
 
-  def simGetImages(self, requests: Sequence[ImageRequest], vehicle_name: str = "") -> list[ImageResponse]:
-    """Renders (if dirty) and returns `ImageResponse` objects for each `ImageRequest`."""
-    self._sync_render()
+  def simGetImages(
+    self, requests: Sequence[ImageRequest], vehicle_name: str = "", *, sim: S | None = None
+  ) -> list[ImageResponse]:
+    """Renders (if dirty or `sim` given) and returns `ImageResponse` for each `ImageRequest`."""
+    self._ensure_outputs([ImageType(req.image_type) for req in requests])
+    self._sync_render(sim)
     vid = self._vid(vehicle_name)
     ts, cam_ned = time.time_ns(), self._world_cam_ned()[vid]
     # Cache per-(cid, image_type) downloads within one call (e.g. raw + PNG for the same camera).
@@ -363,17 +388,20 @@ class RaywarpAirSimClient[S]:
       )
     return responses
 
-  def simGetImagesBatched(self, camera_name: str = "0", image_type: ImageType = ImageType.Scene) -> np.ndarray:
+  def simGetImagesBatched(
+    self, camera_name: str = "0", image_type: ImageType = ImageType.Scene, *, sim: S | None = None
+  ) -> np.ndarray:
     """Renders all vehicles in one GPU call and returns `(N, H, W, ...)` (`Scene` as BGR uint8)."""
-    self._sync_render()
     t = ImageType(image_type)
+    self._ensure_outputs([t])
+    self._sync_render(sim)
     arr = self._extract_batch(self._cid(camera_name), t)
     return np.ascontiguousarray(arr[:, :, :, ::-1], dtype=np.uint8) if t == ImageType.Scene else arr
 
-  def getLidarData(self, lidar_name: str = "", vehicle_name: str = "") -> LidarData:
+  def getLidarData(self, lidar_name: str = "", vehicle_name: str = "", *, sim: S | None = None) -> LidarData:
     """Returns valid world-NED LiDAR hits for `vehicle_name` as an AirSim `LidarData`."""
     del lidar_name
-    self._sync_lidar()
+    self._sync_lidar(sim)
     assert self.lidar is not None and self.lidar.outputs.world_points is not None
     vid = self._vid(vehicle_name)
     mask = np.asarray(host_copy(self.lidar.outputs.hit_mask[vid]), dtype=np.bool_)
@@ -388,9 +416,9 @@ class RaywarpAirSimClient[S]:
       segmentation=seg,
     )
 
-  def getLidarBatch(self) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.bool_]]:
+  def getLidarBatch(self, *, sim: S | None = None) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.bool_]]:
     """Scans all vehicles in one GPU call -> `(points_ned (N, H, W, 3), hit_mask (N, H, W))`."""
-    self._sync_lidar()
+    self._sync_lidar(sim)
     assert self.lidar is not None and self.lidar.outputs.world_points is not None
     pts_ned = (np.asarray(host_copy(self.lidar.outputs.world_points), dtype=np.float32) * _NED_SIGN).astype(np.float32)
     return np.ascontiguousarray(pts_ned), np.ascontiguousarray(host_copy(self.lidar.outputs.hit_mask), dtype=np.bool_)

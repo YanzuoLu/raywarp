@@ -924,11 +924,18 @@ class Lut3DPass:
     if self.enabled:
       self._write_params()
 
-  def set_input_space(self, input_space: LutInputSpace) -> None:
-    """Updates LUT input space (`"display"` or `"log_hdr"`) in place on device."""
-    self.input_space = self._check_input_space(input_space)
+  def set_input_space(self, input_space: LutInputSpace) -> bool:
+    """Updates LUT input space (`"display"` or `"log_hdr"`) in place on device.
+
+    Returns:
+      `True` if `input_space` changed (callers must bump renderer generation / re-resolve fusion).
+    """
+    new_space = self._check_input_space(input_space)
+    changed = new_space != self.input_space
+    self.input_space = new_space
     if self.enabled:
       self._write_params()
+    return changed
 
   def set(
     self,
@@ -968,7 +975,7 @@ class Lut3DPass:
     )
     idx_host, idx_dev = self._validate_world_indices(world_indices, m)
 
-    changed = not self.enabled
+    changed = (not self.enabled) or (new_space != self.input_space)
     if self.table is None or self.count != m or self.size != n:
       self.table = wp.empty((m, n * n * n), dtype=wp.vec3, device=self.device)
       changed = True

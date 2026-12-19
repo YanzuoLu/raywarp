@@ -33,7 +33,7 @@ from typing import Final
 
 import warp as wp
 
-from raywarp._base.types import TWO_SIDED, ShapeType
+from raywarp._base.types import TWO_SIDED, ShapeType, TexRole
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.counters import BLAS_NODES
 from raywarp.core.kernels.abi.rays import (
@@ -47,7 +47,15 @@ from raywarp.core.kernels.abi.rays import (
   ray_offset,
   world_twosided,
 )
-from raywarp.core.kernels.abi.tables import batched, in_table, instance_rgba, instance_visible, material_rgba, table_row
+from raywarp.core.kernels.abi.tables import (
+  batched,
+  in_table,
+  instance_rgba,
+  instance_visible,
+  material_rgba,
+  table_row,
+  texture_id,
+)
 from raywarp.core.kernels.generic import compiled_out, device_generic, specialize
 from raywarp.core.trace.accel import cutout, meshes
 from raywarp.core.trace.accel.nodes import MeshWalk, counter_address, mesh_walk_next, mesh_walk_start
@@ -600,14 +608,14 @@ def make_intersect(
 
 
 @specialize
-def make_intersect_flex(*, first_hit: bool, counted: bool):
+def make_intersect_flex(*, first_hit: bool, counted: bool, alpha: bool = False):  # noqa: PLR0915  # flex traversal + cutout
   """intersect_flex(geo, worldid, flex primitive, ray, max_t) -> Hit (instance FLEX_HIT, mesh = flex
-  id); `counted` as `make_intersect`."""
+  id); `counted` as `make_intersect`, `alpha`: test material opacity cutout on flex surfaces."""
   counts = make_counts(counted=counted)
 
   @wp.func(inline=True)
   @device_generic
-  def intersect_flex[G: SoftwareFields](
+  def intersect_flex[G: SoftwareFields](  # noqa: PLR0915  # flex capsule + BVH + cutout walk
     # In:
     geo: G,
     worldid: int,
@@ -642,7 +650,54 @@ def make_intersect_flex(*, first_hit: bool, counted: bool):
       hit.mesh_id = flexid
     else:
       root = geo.flex_group_root[worldid, flexid]
-      if wp.static(first_hit):
+      if root < 0 or geo.flex_bvh_id[flexid] == wp.uint64(0):
+        return hit
+      use_cutout = False
+      cutoff = float(0.0)
+      tex_id = int(-1)
+      if wp.static(alpha):
+        if part.material >= 0 and part.uvadr >= 0 and part.nface > 0:
+          c = geo.cut
+          cutoff = batched(c.material_alpha_cutoff, worldid, part.material)
+          if cutoff > 0.0:
+            tex_id = texture_id(
+              c.material_texture, c.textures.shape[0], worldid, part.material, wp.static(int(TexRole.OPACITY))
+            )
+            use_cutout = tex_id >= 0
+      if wp.static(alpha) and use_cutout:
+        c = geo.cut
+        repeat = batched(c.material_tex_repeat, worldid, part.material)
+        walk = MeshWalk()
+        mesh_walk_start(walk, geo.flex_bvh_id[flexid], max_t, root)
+        while mesh_walk_next(
+          walk,
+          geo.flex_bvh_id[flexid],
+          geo.flex_nodes[flexid],
+          ray.origin,
+          ray.direction,
+          ray.cull and not wp.static(first_hit),
+          counts(geo, worldid),
+        ):
+          corner = part.uvadr + (walk.face % part.nface) * 3
+          b0 = walk.u
+          b1 = walk.v
+          b2 = 1.0 - b0 - b1
+          uv = wp.cw_mul(
+            geo.flex_uv[corner] * b0 + geo.flex_uv[corner + 1] * b1 + geo.flex_uv[corner + 2] * b2,
+            repeat,
+          )
+          if not cutout.mip_alpha_rejected(c.textures[tex_id], c.tex_layout[tex_id], uv, cutoff, walk.t, c.mip_coverage):
+            d = walk.t
+            n = walk.normal
+            bu = walk.u
+            bv = walk.v
+            face = walk.face
+            hit.mesh_id = flexid
+            if wp.static(first_hit):
+              d = 0.0
+              break
+            walk.limit = walk.t
+      elif wp.static(first_hit):
         any_hit = meshes.ray_flex_with_bvh_anyhit(
           geo.flex_bvh_id, geo.flex_nodes, flexid, root, ray.origin, ray.direction, max_t, counts(geo, worldid)
         )
@@ -688,7 +743,7 @@ def make_candidate(
   intersect = make_intersect(
     types=types, first_hit=first_hit, two_sided=two_sided, counted=counted, cut_away=cut_away, world_optics=world_optics
   )
-  intersect_flex = make_intersect_flex(first_hit=first_hit, counted=counted)
+  intersect_flex = make_intersect_flex(first_hit=first_hit, counted=counted, alpha=cut_away is not None)
 
   @wp.func(inline=True)
   @device_generic

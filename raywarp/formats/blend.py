@@ -515,12 +515,21 @@ def _load_mesh_npz(
   return points, tris, attrs, tri_part
 
 
+def _right_handed_frame(raw_mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+  """Orthonormalizes a 4x4 transform and flips X if `det < 0` so camera/light frames stay det=+1."""
+  frame, scales = orthonormalize(raw_mat)
+  if float(np.linalg.det(frame[:3, :3])) < 0.0:
+    frame = frame.copy()
+    frame[:3, 0] = -frame[:3, 0]
+  return frame, scales
+
+
 def _parse_light(builder: SceneBuilder, spec: Mapping[str, object]) -> None:
   """Converts one Blender light entry (`SUN`, `POINT`, `SPOT`, `AREA`) into a Raywarp `Light`."""
   kind_str = str(spec.get("type", "POINT")).upper()
   name = str(spec.get("name", ""))
   raw_mat = np.asarray(spec.get("xform", np.eye(4)), dtype=np.float64).reshape(4, 4)
-  frame, scales = orthonormalize(raw_mat)
+  frame, scales = _right_handed_frame(raw_mat)
   color = _as_rgb(spec.get("color"), (1.0, 1.0, 1.0))
   exposure = _as_float(spec.get("exposure"), 0.0)
   energy = max(0.0, _as_float(spec.get("energy"), 10.0)) * (2.0 ** exposure)
@@ -601,18 +610,41 @@ def _parse_camera(builder: SceneBuilder, spec: Mapping[str, object]) -> None:
   """Converts one Blender camera entry into a Raywarp `Camera`."""
   name = str(spec.get("name", "Camera"))
   raw_mat = np.asarray(spec.get("xform", np.eye(4)), dtype=np.float64).reshape(4, 4)
-  frame, _ = orthonormalize(raw_mat)
+  frame, _ = _right_handed_frame(raw_mat)
   cam_type = str(spec.get("type", "PERSP")).upper()
   projection = Projection.ORTHOGRAPHIC if cam_type == "ORTHO" else Projection.PERSPECTIVE
   sensor_w = max(1e-3, _as_float(spec.get("sensor_width"), 36.0))
   sensor_h = max(1e-3, _as_float(spec.get("sensor_height"), 24.0))
+  sensor_fit = str(spec.get("sensor_fit", "AUTO")).upper()
+  res_x = _as_float(spec.get("res_x"), 0.0)
+  res_y = _as_float(spec.get("res_y"), 0.0)
+  aspect = (res_x / res_y) if (res_x > 0.0 and res_y > 0.0) else (sensor_w / sensor_h)
   if projection == Projection.ORTHOGRAPHIC:
     ortho = max(1e-4, _as_float(spec.get("ortho_scale"), 6.0))
-    h_ap = ortho
-    v_ap = ortho * (sensor_h / sensor_w)
+    if sensor_fit == "VERTICAL" or (sensor_fit == "AUTO" and aspect < 1.0):
+      v_ap = ortho
+      h_ap = ortho * aspect
+    else:
+      h_ap = ortho
+      v_ap = ortho / aspect
     focal = 1.0
   else:
-    h_ap, v_ap = sensor_w, sensor_h
+    if sensor_fit == "VERTICAL":
+      v_ap = sensor_h
+      h_ap = sensor_h * aspect
+    elif sensor_fit == "HORIZONTAL":
+      h_ap = sensor_w
+      v_ap = sensor_w / aspect
+    elif res_x > 0.0 and res_y > 0.0:
+      # Blender AUTO fits `sensor_width` along the larger image dimension.
+      if aspect >= 1.0:
+        h_ap = sensor_w
+        v_ap = sensor_w / aspect
+      else:
+        v_ap = sensor_w
+        h_ap = sensor_w * aspect
+    else:
+      h_ap, v_ap = sensor_w, sensor_h
     focal = max(1e-3, _as_float(spec.get("lens"), 50.0))
   near = max(1e-4, _as_float(spec.get("clip_start"), 0.01))
   far = max(0.0, _as_float(spec.get("clip_end"), 1000.0))
@@ -621,6 +653,8 @@ def _parse_camera(builder: SceneBuilder, spec: Mapping[str, object]) -> None:
   use_dof = bool(spec.get("use_dof", False))
   fstop = max(0.0, _as_float(spec.get("aperture_fstop"), 0.0)) if use_dof else 0.0
   focus_dist = max(0.0, _as_float(spec.get("focus_distance"), 10.0)) if use_dof else 0.0
+  # Blender defines both shift_x and shift_y as fractions of max(h_ap, v_ap).
+  shift_scale = max(h_ap, v_ap)
   builder.add_camera(
     name,
     Camera(
@@ -629,8 +663,8 @@ def _parse_camera(builder: SceneBuilder, spec: Mapping[str, object]) -> None:
       focal_length=focal,
       horizontal_aperture=h_ap,
       vertical_aperture=v_ap,
-      horizontal_offset=_as_float(spec.get("shift_x"), 0.0) * h_ap,
-      vertical_offset=_as_float(spec.get("shift_y"), 0.0) * v_ap,
+      horizontal_offset=_as_float(spec.get("shift_x"), 0.0) * shift_scale,
+      vertical_offset=_as_float(spec.get("shift_y"), 0.0) * shift_scale,
       near=near,
       far=far,
       fstop=fstop,
@@ -859,14 +893,35 @@ def converter_digest() -> str:
   ])
 
 
-def _blend_cache_key(source: Path, *, options: BlendOptions, mips: bool) -> rayw.CacheKey:
-  """`.rayw` cache key for `.blend` source `source`."""
+@functools.cache
+def _blender_version_str(exe: str) -> str:
+  """Queries `<exe> --version` once per Blender binary path for `.rayw` cache invalidation."""
+  try:
+    proc = subprocess.run([exe, "--version"], capture_output=True, text=True, check=False, timeout=10.0)
+    first = (proc.stdout or "").splitlines()
+    if proc.returncode == 0 and first:
+      return first[0].strip()
+  except (OSError, subprocess.SubprocessError):
+    pass
+  return "unknown"
+
+
+def _blend_cache_key(
+  source: Path, *, options: BlendOptions, mips: bool, blender_bin: str | os.PathLike[str] | None = None
+) -> rayw.CacheKey:
+  """`.rayw` cache key for `.blend` source `source` (includes Blender executable version)."""
+  libs = dict(rayw.installed_versions("numpy", "Pillow", "OpenEXR"))
+  try:
+    exe = find_blender(blender_bin)
+    libs["blender"] = _blender_version_str(os.fspath(exe))
+  except FileNotFoundError:
+    libs["blender"] = "missing"
   return rayw.CacheKey(
     adapter="blend",
     source=os.path.abspath(os.fspath(source)),
     options={**options.to_json(), "mips": mips},
     code=f"blend-{converter_digest()[:16]}",
-    libraries=rayw.installed_versions("numpy", "Pillow", "OpenEXR"),
+    libraries=libs,
   )
 
 
@@ -907,7 +962,7 @@ def load(  # noqa: PLR0913  # source and keyword-only adapter/cache options
   start = time.perf_counter()
   cache_loc = cache_paths.location(cache)
   if cache_loc is not None:
-    key = _blend_cache_key(path, options=blend_options, mips=mips)
+    key = _blend_cache_key(path, options=blend_options, mips=mips, blender_bin=blender_bin)
     rayw_path = rayw.cache_file(key, cache_loc)
     cache_paths.remove_stale(rayw_path)
     found = Scene.load_fresh(rayw_path, key, verify=verify)

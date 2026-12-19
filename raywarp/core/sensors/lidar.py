@@ -28,7 +28,8 @@ from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, GpuScene
 from raywarp.core.pipeline.renderer import Renderer
 from raywarp.core.pipeline.worlds.sharing import PerWorld
-from raywarp.settings import DepthOutput, IdOutput, NormalOutput, Outputs, RenderSettings, Sensor
+from raywarp.core.trace.rays import seeds
+from raywarp.settings import AntiAliasing, DepthOutput, IdOutput, NormalOutput, Outputs, RenderSettings, Sensor
 
 if TYPE_CHECKING:
   from shape_extensions import Int, IntVar
@@ -453,6 +454,8 @@ def _lidar_post(  # noqa: PLR0913  # single fused post-processing kernel over al
   dropout_prob: wp.float32,
   grazing_cos: wp.float32,
   seed: wp.int32,
+  use_seed_override: wp.int32,
+  frame_dev: wp.array1d[wp.int32],
   want_world: wp.int32,
   want_intensity: wp.int32,
   skip: wp.array1d[bool],
@@ -484,8 +487,9 @@ def _lidar_post(  # noqa: PLR0913  # single fused post-processing kernel over al
     d_w = cam_rot[w, 0] @ dir_s
     cos_inc = wp.abs(wp.dot(n_w, d_w))
 
-  # Deterministic RNG state per (seed, world, pixel).
-  state = wp.rand_init(seed, w * (depth.shape[2] * width) + y * width + x)
+  # Deterministic RNG state per (seed, world, pixel) without int32 index overflow.
+  eff_seed = seed if use_seed_override != 0 else (seed + frame_dev[0])
+  state = wp.rand_init(seeds.pixel_seed(eff_seed, w, y * width + x), 0)
   if hit:
     r, hit = _sample_range_and_dropout(
       r, cos_inc, min_range, max_range, range_std, range_rel_std, dropout_prob, grazing_cos, state
@@ -514,6 +518,12 @@ def _lidar_post(  # noqa: PLR0913  # single fused post-processing kernel over al
     intensity_out[w, y, x] = _return_intensity(w, r, cos_inc, m, has_mat, mat_color, mat_rough)
   if has_seg != 0:
     seg_out[w, y, x] = seg_in[w, 0, y, x]
+
+
+@wp.kernel
+def _bump_lidar_frame(frame: wp.array1d[wp.int32]) -> None:
+  """Advances the device RNG frame counter (CUDA-graph safe)."""
+  frame[0] = frame[0] + wp.int32(1)
 
 
 @final
@@ -550,7 +560,9 @@ class LidarSensor[S]:
       seg=IdOutput() if config.segmentation else None,
     )
     base = RenderSettings() if settings is None else settings
-    lidar_settings = base.replace(outputs=outputs, sensor=Sensor())
+    lidar_settings = base.replace(
+      {"outputs": outputs, "sensor": Sensor(), "aa": AntiAliasing(), "post.dof_aperture": 0.0}
+    )
     cam_spec = CameraSpec(
       rays=pat.to_ray_image(),
       znear=0.0,
@@ -624,6 +636,7 @@ class LidarSensor[S]:
       seg=wp.zeros(shape, dtype=int, device=self.device) if config.segmentation else None,
     )
     self._frame_count: int = 0
+    self._frame_dev: wp.array[wp.int32, [1]] = wp.zeros(1, dtype=wp.int32, device=self.device)
 
   @property
   def pose(self) -> wp.array[wp.transformf, [int, 1]]:
@@ -667,7 +680,7 @@ class LidarSensor[S]:
       w_arr = self._no_worlds if active is None else active
       nunit = self.nworld if active is None else active.shape[0]
       if use_end_pose:
-        if self.config.mount is not None:
+        if self.config.mount is not None and getattr(self.scene.binding, "_ncam_usd", 0) > 0:
           self.scene.binding.write_tables(sim)
         slots = self.renderer._scene_slots(sim)  # noqa: SLF001
         self.renderer._rig.resolve_poses(slots.get("camera.pos"), slots.get("camera.rot"))  # noqa: SLF001
@@ -718,7 +731,8 @@ class LidarSensor[S]:
     mat_id = ren_out.material
     seg_in = ren_out.seg
     mat_color, mat_rough = self._material_tables(sim)
-    seed = self.config.noise.seed + self._frame_count if frame_seed is None else frame_seed
+    seed = self.config.noise.seed if frame_seed is None else frame_seed
+    use_override = 0 if frame_seed is None else 1
     self._frame_count += 1
 
     wp.launch(
@@ -746,6 +760,8 @@ class LidarSensor[S]:
         float(self.config.noise.dropout_prob),
         float(self.config.noise.grazing_dropout_cos),
         seed,
+        use_override,
+        self._frame_dev,
         int(self.outputs.world_points is not None),
         int(self.outputs.intensity is not None),
         self.renderer._tables.world_skip,  # noqa: SLF001
@@ -760,6 +776,8 @@ class LidarSensor[S]:
       ],
       device=self.device,
     )
+    if frame_seed is None:
+      wp.launch(_bump_lidar_frame, dim=1, inputs=[self._frame_dev], device=self.device)
     return self.outputs
 
   def close(self) -> None:

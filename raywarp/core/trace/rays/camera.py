@@ -403,9 +403,22 @@ def thin_lens_ray(
   uv = _lens_sample_uv(pix.px, pix.py, subdiv, sx, sy, temporal_key)
   disk = concentric_disk(uv[0], uv[1]) * aperture
   focus_z = wp.max(pix.lens.focus_distance, 1.0e-4)
+  if (
+    pix.lens.projection == wp.static(int(ProjectionType.FISHEYE))
+    or pix.lens.projection == wp.static(int(ProjectionType.FTHETA))
+    or pix.lens.projection == wp.static(int(ProjectionType.DOUBLE_SPHERE))
+  ):
+    p_focus = ray_offset_cam + ray_dir_cam * focus_z
+    up = wp.vec3(0.0, 0.0, 1.0)
+    if wp.abs(ray_dir_cam[2]) >= 0.999:
+      up = wp.vec3(1.0, 0.0, 0.0)
+    tx = wp.normalize(wp.cross(up, ray_dir_cam))
+    ty = wp.cross(ray_dir_cam, tx)
+    new_offset = ray_offset_cam + tx * disk[0] + ty * disk[1]
+    return wp.normalize(p_focus - new_offset), new_offset
   t_focus = focus_z / wp.max(-ray_dir_cam[2], wp.static(_MIN_FORWARD))
   p_focus = ray_offset_cam + ray_dir_cam * t_focus
-  new_offset = wp.vec3(disk[0], disk[1], 0.0)
+  new_offset = ray_offset_cam + wp.vec3(disk[0], disk[1], 0.0)
   return wp.normalize(p_focus - new_offset), new_offset
 
 
@@ -1518,12 +1531,15 @@ def make_camera_ray(*, distortion: bool):
     else:
       ray_dir_cam, ok = fisheye_frame_ray(pix, subdiv, sx, sy)
     far = max_ray_dist(axis, pix.lens.zfar)
+    ray_offset_cam = wp.vec3(0.0, 0.0, 0.0)
     if not ok:
       ray_dir_cam = axis
       far = 0.0
+    elif pix.lens.aperture_radius > 0.0:
+      ray_dir_cam, ray_offset_cam = thin_lens_ray(pix, ray_dir_cam, ray_offset_cam, subdiv, sx, sy)
     near = near_ray_dist(axis, pix.lens.znear)
     direction = pix.rot @ ray_dir_cam
-    return pix.pos + direction * near, direction, wp.max(far - near, 0.0), axis
+    return pix.pos + pix.rot @ ray_offset_cam + direction * near, direction, wp.max(far - near, 0.0), axis
 
   @wp.func
   def camera_ray(

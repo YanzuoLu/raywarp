@@ -31,6 +31,7 @@ import warp as wp
 
 from raywarp._base.types import ProjectionType, ShapeType
 from raywarp.core.kernels.abi.structs import Lens
+from raywarp.core.kernels.abi.tables import instance_rgba, instance_visible
 from raywarp.core.outputs import ground_truth
 from raywarp.core.pipeline.worlds import sharing
 from raywarp.core.trace.accel import meshes as accel_meshes
@@ -205,6 +206,17 @@ def _orthonormal_frame(rot: wp.mat33) -> tuple[wp.mat33, wp.float32]:
   return rot * inv_s, s
 
 
+@wp.func
+def _instance_shown(inst: ground_truth.Instances, w: wp.int32, k: wp.int32) -> bool:
+  """Whether instance `k` is visible (not hidden by `instance.visible == 0` or alpha 0) in `w`."""
+  if not instance_visible(inst.visible_slot, inst.visible, w, k):
+    return False
+  rgba, _ = instance_rgba(
+    inst.color_rule, inst.instance_material, inst.instance_color, inst.material_base_color, w, k
+  )
+  return rgba[3] > 0.0
+
+
 @wp.kernel
 def _world_obbs(
   inst: ground_truth.Instances,
@@ -226,10 +238,22 @@ def _world_obbs(
     rot_out[w, o] = wp.identity(3, dtype=float)
     extents_out[w, o] = wp.vec3(0.0)
     return
-  k0 = groups.members[start]
+  first_idx = int(-1)
+  n_shown = int(0)
+  for idx in range(start, end):
+    if _instance_shown(inst, w, groups.members[idx]):
+      if first_idx < 0:
+        first_idx = idx
+      n_shown += 1
+  if n_shown == 0:
+    center_out[w, o] = wp.vec3(0.0)
+    rot_out[w, o] = wp.identity(3, dtype=float)
+    extents_out[w, o] = wp.vec3(0.0)
+    return
+  k0 = groups.members[first_idx]
   p0, r0_raw = ground_truth._pose(inst, w, k0)
   r0, s0 = _orthonormal_frame(r0_raw)
-  if end - start == 1:
+  if n_shown == 1:
     lo, hi = ground_truth._local_box(inst, w, k0)
     center_out[w, o] = p0 + r0_raw @ (0.5 * (lo + hi))
     rot_out[w, o] = r0
@@ -241,6 +265,8 @@ def _world_obbs(
   g_max = wp.vec3(-1.0e30)
   for idx in range(start, end):
     k = groups.members[idx]
+    if not _instance_shown(inst, w, k):
+      continue
     pk, rk_raw = ground_truth._pose(inst, w, k)
     lo, hi = ground_truth._local_box(inst, w, k)
     for ci in range(8):
@@ -435,9 +461,17 @@ def _project_fisheye_point(
       return wp.vec2(0.0, 0.0), wp.float32(0.0), False
     td = wp.length(proj)
   elif pix.lens.projection == wp.static(int(ProjectionType.FTHETA)):
-    td, td_ok = cam_rays.ftheta_project_radius(pix.distortion, theta)
+    r_d, td_ok = cam_rays.ftheta_project_radius(pix.distortion, theta)
     if not td_ok:
       return wp.vec2(0.0, 0.0), wp.float32(0.0), False
+    xd = wp.float32(0.0)
+    yd_down = wp.float32(0.0)
+    if r_xy > 0.0:
+      s = r_d / r_xy
+      xd = p_cam[0] * s
+      yd_down = -p_cam[1] * s
+    img = cam_rays.ftheta_linear_fwd(pix.distortion, xd, yd_down)
+    td = wp.length(img)
   else:
     td = cam_rays.fisheye_theta_d(pix.distortion, theta)
   return uv, td, True
@@ -648,6 +682,8 @@ def _hit_single_instance(
   max_dist: wp.float32,
 ) -> bool:
   """Isolated ray intersection against a single scene instance `k` (analytic shape or BLAS mesh)."""
+  if not _instance_shown(inst, w, k):
+    return False
   shape = inst.shape[k]
   pos, rot = ground_truth._pose(inst, w, k)
   size = inst.size[w % inst.size.shape[0], k]
@@ -739,6 +775,7 @@ def _exact_occlusion_rows(
   pix.height = res[1]
   pix.py = py
   pix.lens = views.lens[c]
+  pix.lens.aperture_radius = wp.float32(0.0)
   pix.fovy = views.fovy[w % views.fovy.shape[0], c]
   pix.intrinsics = views.intrinsics[w % views.intrinsics.shape[0], c]
   pix.distortion = views.distortion[w % views.distortion.shape[0], c]
@@ -968,7 +1005,7 @@ def _allocate_result[NWorld: IntVar, NCam: IntVar](
   )
 
 
-def compute[S, NWorld: IntVar](  # noqa: PLR0913  # renderer state and request parameters
+def compute[S, NWorld: IntVar](  # noqa: C901, PLR0913  # renderer state and request parameters
   *,
   scene: GpuScene[S],
   rig: CameraRig[NWorld],
@@ -982,6 +1019,7 @@ def compute[S, NWorld: IntVar](  # noqa: PLR0913  # renderer state and request p
   occlusion: OcclusionMode = "projected_box",
   groups: Mapping[str, sharing.Patterns] | Sequence[Sequence[int]] | None = None,
   out: BoundingBoxes[int, int] | None = None,
+  table_version: object = None,
 ) -> BoundingBoxes[int, int]:
   """Computes 2D/3D bounding boxes, truncation and occlusion AOVs on the device.
 
@@ -1009,7 +1047,7 @@ def compute[S, NWorld: IntVar](  # noqa: PLR0913  # renderer state and request p
       scene, nworld=nworld, source=source, seg_ids=seg_table, sem_ids=sem_table, groups=groups
     )
     group_spec = _resolve_group_spec(scene, groups) if groups is not None else None
-    key: tuple[object, ...] = (nworld, ncam, source, group_spec)
+    key: tuple[object, ...] = (nworld, ncam, source, group_spec, table_version)
     result = _allocate_result(
       nworld=nworld,
       ncam=ncam,
@@ -1026,6 +1064,10 @@ def compute[S, NWorld: IntVar](  # noqa: PLR0913  # renderer state and request p
       raise ValueError(f"bounding_boxes(out=...) is on {result.bbox_2d_tight.device}, expected {device}")
     if result._key[0] != nworld or result._key[1] != ncam or result._key[2] != source:
       raise ValueError("bounding_boxes(out=...) does not match the renderer or source")
+    if len(result._key) > 4 and result._key[4] != table_version:
+      raise ValueError(
+        "bounding_boxes(out=...) is stale after set_semantics() / set_segment_table(); omit out to rebuild"
+      )
     if groups is not None:
       if source != "seg":
         raise ValueError("bounding_boxes(groups=...) requires source='seg'")

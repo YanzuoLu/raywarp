@@ -643,6 +643,8 @@ class NewtonBinding(Binding[NewtonState]):
       return
     table = self._color_tables[nworld]
     worlds = self._staging.get("world_indices", view.world_indices)
+    if worlds is not None and worlds.shape[0] < nworld:
+      raise ValueError(f"world_indices length ({worlds.shape[0]}) must be >= nworld ({nworld})")
     shape_color = self._staging.get("shape_color", colors.shape_color) if colors.shape_color is not None else None
     wp.launch(
       _instance_colors,

@@ -25,7 +25,8 @@ from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, GpuScene
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.renderer import Renderer
 from raywarp.core.pipeline.worlds.sharing import PerWorld
-from raywarp.settings import DepthOutput, IdOutput, NormalOutput, Outputs, RenderSettings, Sensor
+from raywarp.core.trace.rays import seeds
+from raywarp.settings import AntiAliasing, DepthOutput, IdOutput, NormalOutput, Outputs, RenderSettings, Sensor
 
 if TYPE_CHECKING:
   from shape_extensions import IntVar
@@ -227,6 +228,12 @@ def _radar_rcs_dbsm(
 
 
 @wp.kernel
+def _bump_radar_frame(frame: wp.array1d[wp.int32]) -> None:
+  """Advances the device RNG frame counter (CUDA-graph safe)."""
+  frame[0] = frame[0] + wp.int32(1)
+
+
+@wp.kernel
 def _radar_post(  # noqa: PLR0913  # single fused GPU radar return & Doppler kernel
   # In:
   depth: wp.array4d[wp.float32],
@@ -237,6 +244,7 @@ def _radar_post(  # noqa: PLR0913  # single fused GPU radar return & Doppler ker
   mat_rough: wp.array2d[wp.float32],
   seg_in: wp.array4d[wp.int32],
   has_seg: wp.int32,
+  seg_to_inst: wp.array1d[wp.int32],
   ray_origins: wp.array1d[wp.vec3],
   ray_dirs: wp.array1d[wp.vec3],
   cam_rot: wp.array2d[wp.mat33],
@@ -250,6 +258,8 @@ def _radar_post(  # noqa: PLR0913  # single fused GPU radar return & Doppler ker
   range_noise_std: wp.float32,
   doppler_noise_std: wp.float32,
   seed: wp.int32,
+  use_seed_override: wp.int32,
+  frame_dev: wp.array1d[wp.int32],
   skip: wp.array1d[bool],
   # Out:
   ranges_out: wp.array3d[wp.float32],
@@ -270,7 +280,8 @@ def _radar_post(  # noqa: PLR0913  # single fused GPU radar return & Doppler ker
   r = depth[w, 0, y, x]
   hit = wp.isfinite(r) and r >= min_range and r <= max_range
 
-  state = wp.rand_init(seed, w * (depth.shape[2] * width) + ray_idx)
+  eff_seed = seed if use_seed_override != 0 else frame_dev[0]
+  state = wp.rand_init(seeds.pixel_seed(eff_seed, w, ray_idx), 0)
   if hit and range_noise_std > 0.0:
     r = r + range_noise_std * wp.randn(state)
     if r < min_range or r > max_range:
@@ -295,7 +306,13 @@ def _radar_post(  # noqa: PLR0913  # single fused GPU radar return & Doppler ker
 
   v_tgt = wp.vec3(0.0)
   if has_seg != 0:
-    inst = seg_in[w, 0, y, x]
+    s = seg_in[w, 0, y, x]
+    inst = int(-1)
+    if seg_to_inst.shape[0] > 0:
+      if s >= 0 and s < seg_to_inst.shape[0]:
+        inst = seg_to_inst[s]
+    else:
+      inst = s
     if inst >= 0 and inst < target_vel.shape[1]:
       v_tgt = batched(target_vel, w, inst)
   v_sensor_pt = sensor_lin_vel[w] + wp.cross(sensor_ang_vel[w], rot @ (org_s + lever_arm))
@@ -359,22 +376,22 @@ class RadarSensor[S]:
       nworld=nworld,
       cameras=[cam_spec],
       resolution=(config.n_azimuth, config.n_elevation),
-      settings=base.replace(outputs=outputs, sensor=Sensor()),
+      settings=base.replace({"outputs": outputs, "sensor": Sensor(), "aa": AntiAliasing(), "post.dof_aperture": 0.0}),
       per_world=per_world,
     )
-    if config.local is not None:
+    if config.local is not None and config.mount is not None:
       lpos = np.asarray(config.local[0], dtype=np.float32).reshape(3)
-      if config.mount is not None:
-        lrot = np.asarray(config.local[1], dtype=np.float32).reshape(3, 3)
-        arm = lrot.T @ lpos
-      else:
-        arm = lpos
+      lrot = np.asarray(config.local[1], dtype=np.float32).reshape(3, 3)
+      arm = lrot.T @ lpos
       self._lever_arm: wp.vec3 = wp.vec3(float(arm[0]), float(arm[1]), float(arm[2]))
     else:
       self._lever_arm = wp.vec3(0.0, 0.0, 0.0)
     self._snr_ref_db: float = _SNR_REF_DB_77GHZ + 20.0 * math.log10(config.frequency_ghz / _REF_FREQ_GHZ)
     self._dummy_f32_2d: wp.array[wp.float32, [int, int]] = wp.zeros((1, 0), dtype=wp.float32, device=self.device)
     self._dummy_i32_4d: wp.array[wp.int32, [int, int, int, int]] = wp.zeros((1, 1, 1, 1), dtype=wp.int32, device=self.device)
+    self._empty_seg_to_inst: wp.array[wp.int32, [int]] = wp.zeros(0, dtype=wp.int32, device=self.device)
+    self._seg_to_inst_cache: tuple[object, wp.array[wp.int32, [int]]] | None = None
+    self._frame_dev: wp.array[wp.int32, [1]] = wp.zeros(1, dtype=wp.int32, device=self.device)
 
     # Pre-allocated world-space velocity buffers (writable in place for zero-sync / CUDA graphs).
     self.sensor_linear_vel: wp.array[wp.vec3, [int]] = wp.zeros(nworld, dtype=wp.vec3, device=self.device)
@@ -478,8 +495,10 @@ class RadarSensor[S]:
     lin_v = self._resolve_sensor_vel(sensor_vel, self.sensor_linear_vel, name="sensor_vel")
     ang_v = self._resolve_sensor_vel(sensor_ang_vel, self.sensor_angular_vel, name="sensor_ang_vel")
     tgt_v = self._resolve_target_vel(target_vel)
-    run_seed = self._frame_count if seed is None else seed
+    run_seed = 0 if seed is None else seed
+    use_override = 0 if seed is None else 1
     self._frame_count += 1
+    seg_to_inst = self._resolve_seg_to_inst()
 
     wp.launch(
       _radar_post,
@@ -493,6 +512,7 @@ class RadarSensor[S]:
         mat_rough,
         seg_in if seg_in is not None else self._dummy_i32_4d,
         int(seg_in is not None),
+        seg_to_inst,
         rays[0],
         rays[1],
         self.renderer._rig.rot,  # noqa: SLF001
@@ -506,6 +526,8 @@ class RadarSensor[S]:
         float(self.config.range_noise_std),
         float(self.config.doppler_noise_std),
         run_seed,
+        use_override,
+        self._frame_dev,
         self.renderer._tables.world_skip,  # noqa: SLF001
       ],
       outputs=[
@@ -518,7 +540,30 @@ class RadarSensor[S]:
       ],
       device=self.device,
     )
+    if seed is None:
+      wp.launch(_bump_radar_frame, dim=1, inputs=[self._frame_dev], device=self.device)
     return self.outputs
+
+  def _resolve_seg_to_inst(self) -> wp.array[wp.int32, [int]]:
+    """Maps `segment_id -> instance_id` when the scene has a segment table (empty: identity)."""
+    table = self.renderer._tables.segment_id  # noqa: SLF001
+    if self.scene.segment_id is None or table is None or table.shape[0] != 1:
+      return self._empty_seg_to_inst
+    if self._seg_to_inst_cache is not None and self._seg_to_inst_cache[0] is table:
+      return self._seg_to_inst_cache[1]
+    ids = np.asarray(host_copy(table)[0], dtype=np.int32)
+    valid = ids >= 0
+    if not np.any(valid):
+      lut = wp.full(1, -1, dtype=wp.int32, device=self.device)
+    else:
+      arr = np.full(int(ids[valid].max()) + 1, -1, dtype=np.int32)
+      for idx in np.flatnonzero(valid):
+        sid = int(ids[idx])
+        if arr[sid] < 0:
+          arr[sid] = int(idx)
+      lut = wp.array(arr, dtype=wp.int32, device=self.device)
+    self._seg_to_inst_cache = (table, lut)
+    return lut
 
   def close(self) -> None:
     """Releases the underlying `Renderer`."""
