@@ -393,10 +393,14 @@ class DeformableBvhs[NWorld: IntVar, NDeformable: IntVar]:
   ) -> None:
     """Vertex normals (into `normal`, `vert`'s row count; None: the BVHs' own buffer) and every
     surface's triangles + packed corner normals from `vert`, without refitting (the OptiX backend
-    refits its GASes)."""
+    refits its GASes). When a 1-world helper BVH (e.g. `OptixBackend.software_bvh()` for GI probe
+    placement) receives multi-world `vert`, clamps to `self._normal.shape[0]` rows cleanly."""
+    rows = min(vert.shape[0], self._normal.shape[0]) if normal is None else vert.shape[0]
+    if vert.shape[0] > rows:
+      vert = vert[:rows]
     if normal is None:
-      normal = self._normal[: vert.shape[0]]
-    rows, nface = vert.shape[0], self._faces.shape[0]
+      normal = self._normal[:rows]
+    nface = self._faces.shape[0]
     if nface:
       wp.launch(face_normals, dim=(rows, nface), inputs=[self._faces, vert], outputs=[self._face_normal], device=self.device)
       wp.launch(

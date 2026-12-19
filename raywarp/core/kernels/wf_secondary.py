@@ -31,6 +31,7 @@ from raywarp.core.kernels.wf_common import (
   SH_FLAG_BASE_REFL,
   SH_FLAG_DIRECT,
   SH_FLAG_INDIRECT,
+  SH_FLAG_SOFT,
   SH_FLAG_TINTED,
   SH_FLAG_TRANSLUCENT,
   THIN_TINTED_SHADOWS,
@@ -57,6 +58,7 @@ from raywarp.core.kernels.wf_common import (
   _push_layer_ray,
   _push_reflect_ray,
   _push_shadow_ray,
+  _scatter_soft_shadow_hit,
   _thin_shadow_origin_normal,
   _wf_blend_smooth,
   _wf_medium_priority,
@@ -1402,7 +1404,10 @@ def make_linked_shadow_step() -> wp.Kernel:  # noqa: C901, PLR0915 (64-bit shado
         v_hit = load_vis_raw(cb.vis, i)
         gi = vis_gi(v_hit)
         if gi == -1:
-          contrib = wp.cw_mul(sq.weight[i], st.vis[i])
+          vis_fin = st.vis[i]
+          if (flags & wp.static(SH_FLAG_SOFT)) != 0:
+            _scatter_soft_shadow_hit(sq, i, sq.weight[i], vis_fin, -1.0)
+          contrib = wp.cw_mul(sq.weight[i], vis_fin)
           if wp.length_sq(contrib) > 0.0:
             _add_direct_radiance(sq, dst, contrib, flags)
           st.active[i] = 0
@@ -1424,7 +1429,10 @@ def make_linked_shadow_step() -> wp.Kernel:  # noqa: C901, PLR0915 (64-bit shado
             eps = ray_offset(hit_p, offset_floor(geo, gi))
             rem = st.remaining[i] - (t_hit + eps)
             if rem <= 0.0 or final_step != 0:
-              contrib = wp.cw_mul(sq.weight[i], st.vis[i])
+              vis_fin = st.vis[i]
+              if (flags & wp.static(SH_FLAG_SOFT)) != 0:
+                _scatter_soft_shadow_hit(sq, i, sq.weight[i], vis_fin, -1.0)
+              contrib = wp.cw_mul(sq.weight[i], vis_fin)
               if wp.length_sq(contrib) > 0.0:
                 _add_direct_radiance(sq, dst, contrib, flags)
               st.active[i] = 0
@@ -1457,6 +1465,8 @@ def make_linked_shadow_step() -> wp.Kernel:  # noqa: C901, PLR0915 (64-bit shado
                   rem = st.remaining[i] - (t_hit + eps)
                   st.vis[i] = vis_next
                   if rem <= 0.0 or final_step != 0:
+                    if (flags & wp.static(SH_FLAG_SOFT)) != 0:
+                      _scatter_soft_shadow_hit(sq, i, sq.weight[i], vis_next, -1.0)
                     contrib = wp.cw_mul(sq.weight[i], vis_next)
                     if wp.length_sq(contrib) > 0.0:
                       _add_direct_radiance(sq, dst, contrib, flags)
@@ -1466,6 +1476,8 @@ def make_linked_shadow_step() -> wp.Kernel:  # noqa: C901, PLR0915 (64-bit shado
                     st.remaining[i] = rem
                   passed = True
             if not passed:
+              if (flags & wp.static(SH_FLAG_SOFT)) != 0:
+                _scatter_soft_shadow_hit(sq, i, sq.weight[i], wp.vec3(0.0), t_hit)
               st.active[i] = 0
       i += step
 

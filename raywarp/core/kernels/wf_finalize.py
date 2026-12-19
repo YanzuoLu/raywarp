@@ -50,10 +50,45 @@ from raywarp.core.post.temporal import state as temporal_state
 from raywarp.core.shade.environment.fog import make_apply_fog
 from raywarp.core.shade.materials import octahedral
 from raywarp.core.shade.materials.material import LayeredMaterials
+from raywarp.core.shade.shadows import penumbra as shadow_penumbra
 from raywarp.core.trace.optix.device import trace as rt_trace
 from raywarp.core.trace.rays import camera, primary
 
 wp.set_module_options(dict(WF_MODULE_OPTIONS))
+
+
+@wp.func(inline=True)
+def _write_soft_filter_bufs(
+  # In:
+  chunk: WavefrontChunk,
+  sq: ShadowBatch,
+  worldid: int,
+  adr: int,
+  pix_idx: int,
+):
+  """Packs per-pixel penumbra visibility, unshadowed radiance, and geometry metadata."""
+  if chunk.soft_filter == 0:
+    return
+  slot_f = worldid * chunk.nray_world + adr
+  sb = sq.soft_state_bits[pix_idx]
+  if (sb & wp.uint32(shadow_penumbra.SOFT_BIT_ANY)) == wp.uint32(0):
+    chunk.soft_meta[slot_f] = wp.uint32(0)
+    return
+  saw_lit = (sb & wp.uint32(shadow_penumbra.SOFT_BIT_LIT)) != wp.uint32(0)
+  saw_dark = (sb & wp.uint32(shadow_penumbra.SOFT_BIT_DARK)) != wp.uint32(0)
+  st_s = 3 if (saw_lit and saw_dark) else (1 if saw_lit else 2)
+  pen_acc = sq.soft_pen_acc[pix_idx]
+  pen_out = pen_acc[0] / wp.max(pen_acc[1], 1.0e-9) if pen_acc[1] > 1.0e-9 else 0.0
+  geom_m = sq.soft_geom[pix_idx] & wp.uint32(0x3FFFFF)
+  chunk.unsh_buf[slot_f] = shadow_penumbra.pack_rgb9e5(sq.soft_unsh[pix_idx])
+  chunk.soft_meta[slot_f] = shadow_penumbra.pack_soft_meta(geom_m, pen_out, st_s)
+  if st_s == 3:
+    unsh = sq.soft_unsh[pix_idx]
+    acc = sq.soft_accum[pix_idx]
+    vr = wp.clamp(acc[0] / unsh[0], 0.0, 1.0) if unsh[0] > 1.0e-7 else 1.0
+    vg = wp.clamp(acc[1] / unsh[1], 0.0, 1.0) if unsh[1] > 1.0e-7 else 1.0
+    vb = wp.clamp(acc[2] / unsh[2], 0.0, 1.0) if unsh[2] > 1.0e-7 else 1.0
+    chunk.soft_buf[slot_f] = shadow_penumbra.pack_vis_rgb8(wp.vec3(vr, vg, vb))
 
 
 @functools.cache
@@ -123,6 +158,7 @@ def make_finalize_chunk_fast() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 4 no-
     inv = 1.0 / float(spp2)
     mean = hdr_sum * inv
     store_hdr(out, worldid, adr, mean)
+    _write_soft_filter_bufs(chunk, sq, worldid, adr, pix_idx)
     if env.params.skip_display != 1:
       disp_exp = inline_exposure(
         env.params.skip_display,
@@ -283,6 +319,7 @@ def make_finalize_chunk() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 4 finalize
     inv = 1.0 / float(spp2)
     mean = hdr_sum * inv
     store_hdr(out, worldid, adr, mean)
+    _write_soft_filter_bufs(chunk, sq, worldid, adr, pix_idx)
     if env.params.skip_display != 1:
       disp_exp = inline_exposure(
         env.params.skip_display,

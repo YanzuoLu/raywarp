@@ -272,7 +272,8 @@ class SceneBvh:
         self._rebuild.rebuild(due, self.lower, self.upper, self.group_root)
     self.bvh.refit()  # the bounds of the current topology (a rebuilt one's first)
     self._world_nodes.refresh()  # the packed children follow the refit or rebuilt tree
-    self.deformables.refit(frame.flex_vert)
+    flex_vert = frame.flex_vert[: self.nworld] if frame.flex_vert.shape[0] > self.nworld else frame.flex_vert
+    self.deformables.refit(flex_vert)
 
   def _refit_bounds(self, frame: Frame) -> None:
     """Updates world-BVH primitive bounds for `frame`, fusing instance box computation with hiding

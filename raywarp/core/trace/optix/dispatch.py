@@ -393,6 +393,11 @@ def _dummy_u8_2d(device_str: str) -> wp.array2d[wp.uint8]:
   return wp.empty((0, 0), dtype=wp.uint8, device=wp.get_device(device_str))
 
 
+@functools.cache
+def _dummy_u32_1d(device_str: str) -> wp.array1d[wp.uint32]:
+  return wp.zeros(1, dtype=wp.uint32, device=wp.get_device(device_str))
+
+
 def _new_chunk(
   device: wp.Device,
   ctx: FrameContext | None = None,
@@ -426,6 +431,11 @@ def _new_chunk(
     chunk.svgf_diff_albedo = _dummy_vec3h_2d(dev_str)
     chunk.svgf_refl_dist_slot = _dummy_f32_1d(dev_str)
   chunk.shadow_light_idx = shadow_light_idx if shadow_light_idx is not None else _dummy_i32_1d(dev_str)
+  chunk.soft_filter = 0
+  chunk.nray_world = 0
+  chunk.soft_buf = _dummy_u32_1d(dev_str)
+  chunk.unsh_buf = _dummy_u32_1d(dev_str)
+  chunk.soft_meta = _dummy_u32_1d(dev_str)
   return chunk
 
 

@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Literal, final
 import numpy as np
 import warp as wp
 
-from raywarp._base.types import OPTICS_ROWS, UV_IDENTITY, uv_xform
+from raywarp._base.types import OPTICS_ROWS, UV_IDENTITY, TexRole, uv_xform
 from raywarp.core.kernels.abi import counters
 from raywarp.core.kernels.abi.output_layout import OUT_SEG_SEMANTIC
 from raywarp.core.kernels.abi.rays import ray_floors, scene_scale
@@ -208,13 +208,34 @@ class RendererTables:
   @staticmethod
   def transmittance[S](scene: GpuScene[S], translucent: Literal["off", "transmittance", "clear"]) -> wp.array[wp.vec3, [int]]:
     """The instances' shadow transmittance under `shadows.translucent` ("off": 0, "clear": 1
-    where any), one row on the scene's device."""
+    where any; "transmittance": physical RGB transmittance, promoting emissive translucent
+    luminaire diffusers to clear so light fixtures never self-shadow their own enclosed lights),
+    one row on the scene's device."""
     transmit = shadow_transmit(scene)
     if translucent == "off":
       # Opaque casters (a build tracing translucent casters reads them per this table).
       transmit = np.zeros_like(transmit)
     elif translucent == "clear":
       transmit = np.repeat(np.any(transmit > 0.0, axis=1, keepdims=True), 3, axis=1).astype(np.float32)
+    else:
+      has_t = np.any(transmit > 0.0, axis=1)
+      if np.any(has_t):
+        mat_tbl = scene.tables.get("instance.material")
+        em_tbl = scene.tables.get("material.emission")
+        if mat_tbl is not None and em_tbl is not None and mat_tbl.shape[-1] > 0 and em_tbl.shape[-1] > 0:
+          mat_ids = np.asarray(host_copy(mat_tbl)[0], np.int32)
+          em_lum = np.asarray(host_copy(em_tbl)[0], np.float32)
+          emissive_mat = em_lum > 0.0
+          tex_tbl = scene.tables.get("material.texture")
+          if tex_tbl is not None and tex_tbl.shape[-1] > int(TexRole.EMISSIVE):
+            emissive_mat = emissive_mat | (np.asarray(host_copy(tex_tbl)[0, :, int(TexRole.EMISSIVE)], np.int32) >= 0)
+          n = min(len(has_t), len(mat_ids))
+          valid = (mat_ids[:n] >= 0) & (mat_ids[:n] < len(emissive_mat))
+          diffuser = np.zeros(len(has_t), dtype=bool)
+          diffuser[:n] = has_t[:n] & valid & emissive_mat[np.where(valid, mat_ids[:n], 0)]
+          if np.any(diffuser):
+            transmit = transmit.copy()
+            transmit[diffuser] = 1.0
     return wp.array(transmit, dtype=wp.vec3, device=scene.device)
 
   def extras_for(

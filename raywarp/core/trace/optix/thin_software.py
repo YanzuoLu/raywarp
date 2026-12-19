@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Final, final
 
 import warp as wp
 
-from raywarp._base.types import ShapeType
+from raywarp._base.types import NO_SHADOW, ShapeType
 from raywarp.core.kernels.abi import counters as counters_lib
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import PLANES_SOME
@@ -40,6 +40,7 @@ from raywarp.core.kernels.abi.output_layout import (
   OUT_UV,
 )
 from raywarp.core.kernels.abi.rays import (
+  FLEX_HIT,
   AlphaTest,
   FlexPart,
   SoftwareGeometry,
@@ -58,6 +59,7 @@ from raywarp.core.kernels.wf_common import (
   SH_FLAG_DIRECT,
   SH_FLAG_INDIRECT,
   SH_FLAG_SHADOW_AOV,
+  SH_FLAG_SOFT,
   SH_FLAG_TINTED,
   SH_FLAG_TRANSLUCENT,
   THIN_ALPHA_CUTOUT,
@@ -75,6 +77,7 @@ from raywarp.core.kernels.wf_common import (
   WavefrontGeo,
   _apply_jitter,
   _apply_rolling_shutter,
+  _scatter_soft_shadow_hit,
   encode_vis_hit,
 )
 from raywarp.core.kernels.wf_common import (
@@ -477,7 +480,7 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
   `any_hit` and translucent `shadow_fn` honor runtime `BACKFACE_CULLING` (set from `THIN_CULL`)."""
   _SW_THIN_COMPILE_COUNT[0] += 1
   alpha = AlphaTest(live_uv=True, world_uv=True) if alpha_cutout else None
-  _closest_fn, any_fn = query.make_trace(
+  closest_fn, any_fn = query.make_trace(
     types=_ALL_SHAPE_TYPES,
     cull_backfaces=True,
     ordered=False,
@@ -489,6 +492,7 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
     bound=_UNIVERSAL_BOUND,
     world_optics=world_optics,
   )
+  closest_hit = query.widen(closest_fn)
   any_hit = query.widen(any_fn)
   shadow_fn = (
     query.widen(
@@ -536,7 +540,7 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
     module_options=mod_opts,
   )
   @concrete(geo=_LIVE_SW_GEO)
-  def sw_trace_shadow_batch(
+  def sw_trace_shadow_batch(  # noqa: C901 (direct + compacted soft/hard shadow scatter)
     geo: SoftwareGeometry,
     sq: ShadowBatch,
     direct: int,
@@ -585,6 +589,14 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
         dst = meta[1]
         direction = unpack_unit(wp.cast(meta[2], wp.uint32))
         vis = _sw_shadow_eval_vis(geo, worldid, flags, origin, direction, max_dist)
+        if (flags & wp.static(SH_FLAG_SOFT)) != 0:
+          t_blk = float(-1.0)
+          if wp.max(vis[0], wp.max(vis[1], vis[2])) <= 0.001:
+            hb = closest_hit(geo, worldid, origin, direction, max_dist)
+            if hb.instance_id != -1:
+              if hb.instance_id == wp.static(FLEX_HIT) or (geo.instance_twosided[hb.instance_id] & wp.static(NO_SHADOW)) == 0:
+                t_blk = hb.dist
+          _scatter_soft_shadow_hit(sq, i, weight, vis, t_blk)
         if vis[0] != 0.0 or vis[1] != 0.0 or vis[2] != 0.0:
           contrib = wp.cw_mul(weight, vis)
           if (flags & wp.static(SH_FLAG_BUDGET)) != 0:
@@ -1042,6 +1054,10 @@ class FastSwDispatch:
   vis_inst_ptr: wp.uint64
   vis_t_ptr: wp.uint64
   temporal_frame_ptr: wp.uint64
+  soft_filter: wp.int32
+  soft_buf_ptr: wp.uint64
+  unsh_buf_ptr: wp.uint64
+  soft_meta_ptr: wp.uint64
 
 
 @wp.func(inline=True)

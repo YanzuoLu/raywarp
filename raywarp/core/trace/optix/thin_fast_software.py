@@ -147,7 +147,7 @@ def sw_fast_mode(
   has_flex = ctx.scene.deformables.count > 0
   has_light_grid = bool(eff.culling) or (0 < eff.light_cap < ctx.scene.nlight) or (ctx.scene.nlight > SW_FAST_MAX_LIGHTS)
   has_light_panels = bool(eff.light_panels)
-  has_soft_shadows = bool(eff.shadows and eff.shadow_samples > 1)
+  has_soft_shadows = bool(eff.shadows and (eff.shadow_samples > 1 or ctx.settings.soft_shadow_filter()))
   shape_set = set(eff.shape_types)
   has_exotic_mesh = bool(shape_set & _SW_FAST_EXOTIC_MESH_TYPES)
   use_tex = eff.textures or eff.vertex_colors or has_exotic_mesh
@@ -683,6 +683,10 @@ def _build_dispatch(  # noqa: PLR0915 (populates compact Barrett dispatch descri
   seed: wp.array1d[wp.int32] | None = None,
   vis_inst: wp.array1d[wp.int32] | None = None,
   vis_t: wp.array1d[wp.float32] | None = None,
+  soft_filter: int = 0,
+  soft_buf: wp.array1d[wp.uint32] | None = None,
+  unsh_buf: wp.array1d[wp.uint32] | None = None,
+  soft_meta: wp.array1d[wp.uint32] | None = None,
 ) -> FastSwDispatch:
   """Builds the compact zero-`idiv` 8x4 tile (or multi-camera) dispatch descriptor."""
   disp = FastSwDispatch()
@@ -698,6 +702,10 @@ def _build_dispatch(  # noqa: PLR0915 (populates compact Barrett dispatch descri
     disp.temporal_frame_ptr = wp.uint64(0)
   disp.vis_inst_ptr = wp.uint64(vis_inst.ptr or 0) if vis_inst is not None else wp.uint64(0)
   disp.vis_t_ptr = wp.uint64(vis_t.ptr or 0) if vis_t is not None else wp.uint64(0)
+  disp.soft_filter = soft_filter
+  disp.soft_buf_ptr = wp.uint64(soft_buf.ptr or 0) if soft_buf is not None else wp.uint64(0)
+  disp.unsh_buf_ptr = wp.uint64(unsh_buf.ptr or 0) if unsh_buf is not None else wp.uint64(0)
+  disp.soft_meta_ptr = wp.uint64(soft_meta.ptr or 0) if soft_meta is not None else wp.uint64(0)
   spp = max(ctx.settings.aa.spp, 1) if ctx.effective.any_rgb else 1
   disp.spp = spp
   spp2_mul, spp2_shift = _barrett_u32(spp * spp)
@@ -793,6 +801,21 @@ class SoftwareInlineFastRenderer:
     self._dummy_rs_pos: wp.array[wp.vec3, [int]] | None = None
     self._dummy_rs_rot: wp.array[wp.mat33, [int]] | None = None
     self._k_write_motion: wp.Kernel | None = None
+    self._soft_buf: wp.array1d[wp.uint32] | None = None
+    self._unsh_buf: wp.array1d[wp.uint32] | None = None
+    self._soft_meta: wp.array1d[wp.uint32] | None = None
+
+  def _ensure_soft_filter_bufs(
+    self, needed: int
+  ) -> tuple[wp.array1d[wp.uint32], wp.array1d[wp.uint32], wp.array1d[wp.uint32]]:
+    """Returns reusable 12 B/px `(soft_buf, unsh_buf, soft_meta)` arrays for penumbra filtering."""
+    size = max(needed, 1)
+    if self._soft_meta is None or len(self._soft_meta) < size:
+      self._soft_buf = wp.zeros(size, dtype=wp.uint32, device=self.device)
+      self._unsh_buf = wp.zeros(size, dtype=wp.uint32, device=self.device)
+      self._soft_meta = wp.zeros(size, dtype=wp.uint32, device=self.device)
+    assert self._soft_buf is not None and self._unsh_buf is not None and self._soft_meta is not None
+    return self._soft_buf, self._unsh_buf, self._soft_meta
 
   def _ensure_vis_buffers(self, needed: int) -> tuple[wp.array[wp.int32, [int]], wp.array[wp.float32, [int]]]:
     """Returns reusable primary visibility buffers `(vis_inst, vis_t)` for `write_rich_motion`."""
@@ -1082,7 +1105,31 @@ class SoftwareInlineFastRenderer:
     vis_t: wp.array[wp.float32, [int]] | None = None
     if need_motion:
       vis_inst, vis_t = self._ensure_vis_buffers(ctx.nworld * ctx.nray)
-    disp = _build_dispatch(ctx, cams, out.bits, seed=seed, vis_inst=vis_inst, vis_t=vis_t)
+    use_soft_filter = (
+      ctx.settings.soft_shadow_filter()
+      and ctx.effective.any_rgb
+      and ctx.effective.shadows
+      and ctx.settings.aa.spp == 1
+      and int(cams.nrender) > 0
+    )
+    sf_samples = min(max(ctx.settings.shadows.samples, 1), 2) if use_soft_filter else 0
+    soft_buf: wp.array1d[wp.uint32] | None = None
+    unsh_buf: wp.array1d[wp.uint32] | None = None
+    soft_meta: wp.array1d[wp.uint32] | None = None
+    if use_soft_filter:
+      soft_buf, unsh_buf, soft_meta = self._ensure_soft_filter_bufs(ctx.nworld * ctx.nray)
+    disp = _build_dispatch(
+      ctx,
+      cams,
+      out.bits,
+      seed=seed,
+      vis_inst=vis_inst,
+      vis_t=vis_t,
+      soft_filter=sf_samples,
+      soft_buf=soft_buf,
+      unsh_buf=unsh_buf,
+      soft_meta=soft_meta,
+    )
     if disp.total_threads <= 0:
       return
     mode, use_tex, has_meshes = sw_fast_mode(ctx, has_reflective=has_reflective, out_bits=out.bits)
@@ -1215,6 +1262,11 @@ class SoftwareInlineFastRenderer:
         [cams, env, disp, 0],
         [out, accum_hdr, accum_cov],
       )
+    if use_soft_filter:
+      from raywarp.core.shade.shadows import penumbra as shadow_penumbra  # noqa: PLC0415
+
+      assert soft_buf is not None and unsh_buf is not None and soft_meta is not None
+      shadow_penumbra.launch_filter_soft_shadows(ctx, cams, out, soft_buf, unsh_buf, soft_meta, sf_samples, self.device)
     if need_motion and wf_geo is not None and vis_inst is not None and vis_t is not None:
       self._launch_write_motion(ctx, wf_geo, cams, out, vis_inst, vis_t)
 
@@ -1230,3 +1282,6 @@ class SoftwareInlineFastRenderer:
     self._vis_t = None
     self._dummy_rs_pos = None
     self._dummy_rs_rot = None
+    self._soft_buf = None
+    self._unsh_buf = None
+    self._soft_meta = None
