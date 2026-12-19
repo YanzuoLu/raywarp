@@ -20,7 +20,7 @@ from raywarp.core.kernels.abi.rays import GeometryFields
 from raywarp.core.kernels.abi.tables import batched, table_row, texture_id
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.materials import maps
-from raywarp.core.shade.materials.material import LayeredMaterials, MaterialTables, Surface
+from raywarp.core.shade.materials.material import MaterialTables, Surface
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -213,9 +213,10 @@ def make_layer_normals(specular_aa: bool, *, coat: bool, fetch: maps.FetchTexel)
   for `LayeredMaterials`."""
 
   @wp.func
-  def layer_normals(
+  @device_generic
+  def layer_normals[M: MaterialTables](
     # Model:
-    mats: LayeredMaterials,
+    mats: M,
     # In:
     mat_world: int,
     affine_world: int,

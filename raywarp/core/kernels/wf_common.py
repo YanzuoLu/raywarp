@@ -2752,6 +2752,7 @@ def _use_refl_bvh_cluster(
   bvh_avail = (
     lit.extras.shape[0] > 0
     and lit.extras[0].bvh_active != 0
+    and lit.extras[0].linking_active == 0
     and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS)
   )
   bvh_on = bvh_avail and (k_cap > 0 or lit.nlight > wp.static(bvh_lib.LIGHT_BVH_MIN_LIGHTS))
@@ -2826,10 +2827,10 @@ def _make_shade_hit_direct(  # noqa: C901, PLR0915 (unified fast/full reflection
       rest = wp.vec3(0.0)
       if rough_cluster:
         profiled = (lit.bits & wp.static(toggles.CLASS_IES)) != 0
-        rest, _n_cheap = refl_bvh_irrad(lit, worldid, point, normal, profiled)  # pyrefly: ignore[not-callable]
+        rest, _n_cheap = refl_bvh_irrad(lit, worldid, point, normal, profiled, lobes.instance_id)  # pyrefly: ignore[not-callable]
         last = lit.extras[0].bvh_ndir
       else:
-        slots, first, last, rest = hit_begin(geo, lit, worldid, point, normal)  # pyrefly: ignore[not-callable]
+        slots, first, last, rest = hit_begin(geo, lit, worldid, point, normal, lobes.instance_id)  # pyrefly: ignore[not-callable]
     n_extra = entries_fn(lit, head)
     for j in range(first, last + n_extra):
       li = wp.static(punctual.HEADLIGHT)
@@ -2916,7 +2917,8 @@ def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted dire
   only by the separate lazy `shade_primary_budgeted` / `shade_layer_budgeted` kernels (no
   `inline=False` ABI stack frame)."""
   area_eval, cam_source, hit_source, head_entries = make_light_evaluators()
-  cam_begin, cam_light_of, cam_rem = cam_source.begin, cam_source.light_of, cam_source.remainder
+  cam_begin = cam_source.begin_for or cam_source.begin
+  cam_light_of, cam_rem = cam_source.light_of, cam_source.remainder
   entries_fn, is_head_fn, light_at_fn, with_head_fn = (
     head_entries.entries,
     head_entries.is_head,
@@ -2977,7 +2979,7 @@ def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted dire
       soft_tf = int(pinfo[2])
       soft_cone = pinfo[3]
 
-    slots, first, last, rest = cam_begin(geo, lit, worldid, point, normal)
+    slots, first, last, rest = cam_begin(geo, lit, worldid, point, normal, lobes.instance_id)  # pyrefly: ignore[bad-argument-count]
     rem = cam_rem(rest, lobes)
     has_rem = wp.length_sq(rem) > 0.0
     far_bi = int(-1)
@@ -3162,7 +3164,7 @@ def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted dire
       soft_tf = int(pinfo[2])
       soft_cone = pinfo[3]
 
-    slots, first, last, rest = cam_begin(geo, lit, worldid, point, normal)
+    slots, first, last, rest = cam_begin(geo, lit, worldid, point, normal, lobes.instance_id)  # pyrefly: ignore[bad-argument-count]
     n_extra = entries_fn(lit, head)
     for j in range(first, last + n_extra):
       li = wp.static(punctual.HEADLIGHT)
@@ -3355,7 +3357,7 @@ def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted dire
     term_fn=term_fn,
     clamp_fn=reflections.soft_clamp_vndf,
     ctx_fn=ctx_fn,
-    hit_begin=hit_source.begin,
+    hit_begin=hit_source.begin_for or hit_source.begin,
     hit_light_of=hit_source.light_of,
     hit_rem=hit_source.remainder,
     refl_bvh_irrad=refl_bvh_irrad,

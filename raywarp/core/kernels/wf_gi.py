@@ -44,6 +44,7 @@ from raywarp.core.kernels.wf_common import (
   vis_t,
   wf_kernel_options,
 )
+from raywarp.core.post.grading import color as grading_color
 from raywarp.core.shade import gi as gi_lib
 from raywarp.core.shade.gi import basis as gi_basis
 from raywarp.core.shade.gi import kernels as gi_kernels
@@ -51,8 +52,9 @@ from raywarp.core.shade.gi.cube import FACES, INSIDE_BIT, WALL_STEPS
 from raywarp.core.shade.gi.groups import group_used
 from raywarp.core.shade.gi.probes import MISS_DISTANCE, fibonacci_direction, probe_cell, probe_corner, probe_position
 from raywarp.core.shade.lights import area as area_lights
+from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import flood as light_flood
-from raywarp.core.shade.lights import ltc, punctual
+from raywarp.core.shade.lights import ltc, punctual, sources
 from raywarp.core.shade.lights import pack as light_pack
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials import material
@@ -61,6 +63,11 @@ from raywarp.core.shade.materials.material import LayeredMaterials, Materials
 from raywarp.core.shade.materials.octahedral import pack_unit
 
 wp.set_module_options(dict(WF_MODULE_OPTIONS))
+
+# Unbiased shadowed LightBVH RIS samples & candidates per GI probe ray (`nlight > 128`):
+# eliminates X-ray wall bleed in multi-room offices while staying O(log N) for 10k lights.
+GI_BVH_RIS_SAMPLES: int = 4
+GI_BVH_RIS_CANDIDATES: int = 8
 
 
 @wp.struct
@@ -798,7 +805,10 @@ def _make_probe_hit_stepper():  # noqa: C901, PLR0915 (shared probe + relight + 
   relative_emission = material.make_relative_emission(f)
   area_eval, cam_source = make_gi_light_evaluators()
   ctx_fn, unshadowed_fn = area_eval.context, area_eval.unshadowed
-  cam_begin, cam_light_of, cam_rem = cam_source.begin, cam_source.light_of, cam_source.remainder
+  cam_begin = cam_source.begin_for or cam_source.begin
+  cam_light_of, cam_rem = cam_source.light_of, cam_source.remainder
+  gi_est = sources._make_estimate(has_spot=True, bound=f.bound)
+  gi_ies_est = sources._make_ies_estimate(has_spot=True, bound=f.bound)
 
   @wp.func
   def _gi_eval_surface(
@@ -832,8 +842,9 @@ def _make_probe_hit_stepper():  # noqa: C901, PLR0915 (shared probe + relight + 
     worldid: int,
     point: wp.vec3,
     normal: wp.vec3,
+    inst_id: int,
   ):
-    return cam_begin(geo, lit, worldid, point, normal)
+    return cam_begin(geo, lit, worldid, point, normal, inst_id)  # pyrefly: ignore[bad-argument-count]
 
   @wp.func
   def _gi_irradiance(
@@ -939,34 +950,92 @@ def _make_probe_hit_stepper():  # noqa: C901, PLR0915 (shared probe + relight + 
     shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
     sh_flag = wp.static(SH_FLAG_DIRECT) if record_direct != 0 else 0
     direct_imm = wp.vec3(0.0)
-    slots, first_li, last_li, rest = _gi_cam_begin(geo, lit, world, point, normal)
-    for j in range(first_li, last_li):
-      li = cam_light_of(lit, slots, j)
-      light = punctual.fetch(lit, world, li)
-      c, caster = _gi_unshadowed(lit, light, lobes, ctx, point, normal, view, nov)
-      if shadowed and caster and wp.length_sq(c) > 0.0:
-        w_ray = wp.cw_mul(share, c)
-        if wp.length_sq(w_ray) > 0.0:
-          sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
-          _emit_light_shadows(
-            geo,
-            lit,
-            sq,
-            world,
-            light,
-            li,
-            point,
-            sh_n,
-            sh_org,
-            update_seed,
-            stream,
-            w_ray,
-            local,
-            sh_flag,
-          )
-      else:
-        direct_imm += c
-    direct_imm += cam_rem(rest, lobes)
+    use_bvh_ris = (
+      shadowed
+      and lit.extras.shape[0] > 0
+      and lit.extras[0].bvh_active != 0
+      and lit.nlight > wp.static(bvh_lib.LIGHT_BVH_MIN_LIGHTS)
+    )
+    if use_bvh_ris:
+      extras = lit.extras[0]
+      profiled = (lit.bits & wp.static(toggles.CLASS_IES)) != 0
+      for di in range(extras.bvh_ndir):
+        li = extras.bvh_dir_lights[di]
+        light = punctual.fetch(lit, world, li)
+        c, caster = _gi_unshadowed(lit, light, lobes, ctx, point, normal, view, nov)
+        if caster and wp.length_sq(c) > 0.0:
+          w_ray = wp.cw_mul(share, c)
+          if wp.length_sq(w_ray) > 0.0:
+            sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
+            _emit_light_shadows(
+              geo, lit, sq, world, light, li, point, sh_n, sh_org, update_seed, stream, w_ray, local, sh_flag
+            )
+        else:
+          direct_imm += c
+      if extras.bvh_nnode > 0:
+        rng = wp.rand_init(update_seed ^ (world * 73856093) ^ 0x517CC1B7, stream)
+        inv_s = wp.static(1.0 / float(GI_BVH_RIS_SAMPLES))
+        inv_m = wp.static(1.0 / float(GI_BVH_RIS_CANDIDATES))
+        for _s_idx in range(wp.static(GI_BVH_RIS_SAMPLES)):
+          res = bvh_lib.reservoir_empty()
+          for m_idx in range(wp.static(GI_BVH_RIS_CANDIDATES)):
+            u_draw = (float(m_idx) + wp.randf(rng)) * inv_m
+            cand_li, pmf = bvh_lib.sample_bvh_light(extras, point, normal, u_draw)
+            u_sel = wp.randf(rng)
+            if cand_li >= 0 and pmf > 0.0 and bvh_lib.light_linked(extras, cand_li, surf.instance_id):
+              if profiled:
+                _rk, est_e = gi_ies_est(lit, world, cand_li, point, normal)
+              else:
+                _rk, est_e = gi_est(lit, world, cand_li, point, normal)
+              target_hat = grading_color.luminance(est_e)
+              w_ris = target_hat / pmf if target_hat > 0.0 else 0.0
+              res = bvh_lib.reservoir_update(res, cand_li, target_hat, est_e, w_ris, u_sel)
+            else:
+              res = bvh_lib.reservoir_update(res, -1, 0.0, wp.vec3(0.0), 0.0, u_sel)
+          win_li = res.light
+          win_w = bvh_lib.reservoir_weight(res) * inv_s
+          if win_li >= 0 and win_w > 0.0:
+            light = punctual.fetch(lit, world, win_li)
+            c, caster = _gi_unshadowed(lit, light, lobes, ctx, point, normal, view, nov)
+            c = c * win_w
+            if caster and wp.length_sq(c) > 0.0:
+              w_ray = wp.cw_mul(share, c)
+              if wp.length_sq(w_ray) > 0.0:
+                sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
+                _emit_light_shadows(
+                  geo, lit, sq, world, light, win_li, point, sh_n, sh_org, update_seed, stream, w_ray, local, sh_flag
+                )
+            else:
+              direct_imm += c
+    else:
+      slots, first_li, last_li, rest = _gi_cam_begin(geo, lit, world, point, normal, surf.instance_id)
+      for j in range(first_li, last_li):
+        li = cam_light_of(lit, slots, j)
+        light = punctual.fetch(lit, world, li)
+        c, caster = _gi_unshadowed(lit, light, lobes, ctx, point, normal, view, nov)
+        if shadowed and caster and wp.length_sq(c) > 0.0:
+          w_ray = wp.cw_mul(share, c)
+          if wp.length_sq(w_ray) > 0.0:
+            sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
+            _emit_light_shadows(
+              geo,
+              lit,
+              sq,
+              world,
+              light,
+              li,
+              point,
+              sh_n,
+              sh_org,
+              update_seed,
+              stream,
+              w_ray,
+              local,
+              sh_flag,
+            )
+        else:
+          direct_imm += c
+      direct_imm += cam_rem(rest, lobes)
 
     fixed_add = wp.cw_mul(share, direct_imm + emitted)
     bounce_share = wp.cw_mul(share, bounce)
@@ -1090,6 +1159,22 @@ def make_probe_write_out() -> wp.Kernel:
 # ---------------------------------------------------------------------------
 
 
+@wp.func
+def _relight_world(q: gi_kernels.RelightLaunch, row: int) -> int:
+  """Resolves compacted relight `row` to its world index, or `-1` when inactive/skipped."""
+  if q.fixed_world >= 0:
+    if q.gate[0] == 0:
+      return -1
+    return q.fixed_world
+  if q.world_ids.shape[0] > 0:
+    if row >= q.dirty_count[0]:
+      return -1
+    return q.world_ids[row]
+  if q.gate[0] == 0 and q.changed[row] == 0:
+    return -1
+  return row
+
+
 @functools.cache
 def make_relight_init() -> wp.Kernel:
   """Initializes one chunk of `RelightLaunch` rays (`cnt_samples * nray`) into `ProbeChunkState`."""
@@ -1120,16 +1205,12 @@ def make_relight_init() -> wp.Kernel:
     rem = sample_idx - row * cs
     c = rem // q.nsample
     s = rem - c * q.nsample
-    w = q.fixed_world if q.fixed_world >= 0 else row
+    w = _relight_world(q, row)
     sq.accum_hdr[local] = wp.vec3(0.0)
     st.travelled[local] = 0.0
     st.throughput[local] = 1.0
     st.tint[local] = wp.vec3(1.0)
-    if q.fixed_world >= 0:
-      if q.gate[0] == 0:
-        st.flags[local] = 0
-        return
-    elif q.gate[0] == 0 and q.changed[w] == 0:
+    if w < 0:
       st.flags[local] = 0
       return
     vol = env.gi
@@ -1209,7 +1290,9 @@ def make_relight_shade_step() -> wp.Kernel:
     rem = sample_idx - row * cs
     c = rem // q.nsample
     s = rem - c * q.nsample
-    w = q.fixed_world if q.fixed_world >= 0 else row
+    w = _relight_world(q, row)
+    if w < 0:
+      return
     stream = (c * q.nsample + s) * nray + r
     step_probe_ray(geo, mats, lit, env, cb, local, w, 0, q.dirs[r], q.spread, 0, stream, 0, st, sq)
 
@@ -1242,11 +1325,8 @@ def make_relight_reduce() -> wp.Kernel:
     rem = sample_idx - row * cs
     c = rem // q.nsample
     s = rem - c * q.nsample
-    w = q.fixed_world if q.fixed_world >= 0 else row
-    if q.fixed_world >= 0:
-      if q.gate[0] == 0:
-        return
-    elif q.gate[0] == 0 and q.changed[w] == 0:
+    w = _relight_world(q, row)
+    if w < 0:
       return
     px = wp.vec3(0.0)
     nx = wp.vec3(0.0)
@@ -1269,13 +1349,14 @@ def make_relight_reduce() -> wp.Kernel:
         ny += radiance * wp.max(-d[1], 0.0)
         pz += radiance * wp.max(d[2], 0.0)
         nz += radiance * wp.max(-d[2], 0.0)
+    out_row = row if q.fixed_world >= 0 else w
     at = s * 6
-    q.sums[row, c, at] = px
-    q.sums[row, c, at + 1] = nx
-    q.sums[row, c, at + 2] = py
-    q.sums[row, c, at + 3] = ny
-    q.sums[row, c, at + 4] = pz
-    q.sums[row, c, at + 5] = nz
+    q.sums[out_row, c, at] = px
+    q.sums[out_row, c, at + 1] = nx
+    q.sums[out_row, c, at + 2] = py
+    q.sums[out_row, c, at + 3] = ny
+    q.sums[out_row, c, at + 4] = pz
+    q.sums[out_row, c, at + 5] = nz
 
   return relight_reduce
 
@@ -1426,7 +1507,8 @@ def make_relight_shade_shared_ray() -> wp.Kernel:  # noqa: PLR0915 (inline Warp 
   relative_emission = material.make_relative_emission(f)
   area_eval, cam_source = make_gi_light_evaluators()
   ctx_fn, unshadowed_fn = area_eval.context, area_eval.unshadowed
-  cam_begin, cam_light_of, cam_rem = cam_source.begin, cam_source.light_of, cam_source.remainder
+  cam_begin = cam_source.begin_for or cam_source.begin
+  cam_light_of, cam_rem = cam_source.light_of, cam_source.remainder
 
   @wp.kernel(**wf_kernel_options(max_registers=96))
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
@@ -1459,11 +1541,8 @@ def make_relight_shade_shared_ray() -> wp.Kernel:  # noqa: PLR0915 (inline Warp 
     rem = sample_idx - row * cs
     c = rem // q.nsample
     s = rem - c * q.nsample
-    w = q.fixed_world if q.fixed_world >= 0 else row
-    if q.fixed_world >= 0:
-      if q.gate[0] == 0:
-        return
-    elif q.gate[0] == 0 and q.changed[w] == 0:
+    w = _relight_world(q, row)
+    if w < 0:
       return
     sq.accum_hdr[local] = wp.vec3(0.0)
     vol = env.gi
@@ -1497,7 +1576,7 @@ def make_relight_shade_shared_ray() -> wp.Kernel:  # noqa: PLR0915 (inline Warp 
     shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
     direct_sum = wp.vec3(0.0)
     nlight = lit.nlight
-    slots, first_li, last_li, rest = cam_begin(geo, lit, w, point, normal)
+    slots, first_li, last_li, rest = cam_begin(geo, lit, w, point, normal, surf.instance_id)  # pyrefly: ignore[bad-argument-count]
     for j in range(first_li, last_li):
       li = cam_light_of(lit, slots, j)
       light = punctual.fetch(lit, w, li)
@@ -1515,7 +1594,7 @@ def make_relight_shade_shared_ray() -> wp.Kernel:  # noqa: PLR0915 (inline Warp 
 
 
 @functools.cache
-def make_relight_shade_from_base() -> wp.Kernel:  # noqa: PLR0915 (inline Warp relight kernel)
+def make_relight_shade_from_base() -> wp.Kernel:  # noqa: C901, PLR0915 (inline Warp relight kernel)
   """Shades one chunk of opaque relight rays from shared world-0 hits `cb` and queues shadows."""
   f = WAVEFRONT_GI_FEATURES
   eval_surface = make_eval_surface(f)
@@ -1523,11 +1602,14 @@ def make_relight_shade_from_base() -> wp.Kernel:  # noqa: PLR0915 (inline Warp r
   relative_emission = material.make_relative_emission(f)
   area_eval, cam_source = make_gi_light_evaluators()
   ctx_fn, unshadowed_fn = area_eval.context, area_eval.unshadowed
-  cam_begin, cam_light_of, cam_rem = cam_source.begin, cam_source.light_of, cam_source.remainder
+  cam_begin = cam_source.begin_for or cam_source.begin
+  cam_light_of, cam_rem = cam_source.light_of, cam_source.remainder
+  gi_est = sources._make_estimate(has_spot=True, bound=f.bound)
+  gi_ies_est = sources._make_ies_estimate(has_spot=True, bound=f.bound)
 
   @wp.kernel(**wf_kernel_options(max_registers=96))
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
-  def relight_shade_from_base(
+  def relight_shade_from_base(  # noqa: C901, PLR0915 (inline Warp relight kernel with LightBVH RIS)
     # Model:
     geo: WavefrontGeo,
     mats: LayeredMaterials,
@@ -1556,11 +1638,8 @@ def make_relight_shade_from_base() -> wp.Kernel:  # noqa: PLR0915 (inline Warp r
     rem = sample_idx - row * cs
     c = rem // q.nsample
     s = rem - c * q.nsample
-    w = q.fixed_world if q.fixed_world >= 0 else row
-    if q.fixed_world >= 0:
-      if q.gate[0] == 0:
-        return
-    elif q.gate[0] == 0 and q.changed[w] == 0:
+    w = _relight_world(q, row)
+    if w < 0:
       return
     sq.accum_hdr[local] = wp.vec3(0.0)
     vol = env.gi
@@ -1593,17 +1672,67 @@ def make_relight_shade_from_base() -> wp.Kernel:  # noqa: PLR0915 (inline Warp r
     ctx = ctx_fn(lit, lobes, normal, view, nov)
     shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
     direct_imm = wp.vec3(0.0)
-    slots, first_li, last_li, rest = cam_begin(geo, lit, w, point, normal)
-    for j in range(first_li, last_li):
-      li = cam_light_of(lit, slots, j)
-      light = punctual.fetch(lit, w, li)
-      c_lit, caster = unshadowed_fn(lit, light, lobes, ctx, point, normal, view, nov)
-      if shadowed and caster and wp.length_sq(c_lit) > 0.0:
-        sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
-        _emit_light_shadows(geo, lit, sq, w, light, li, point, sh_n, sh_org, 0, b, c_lit, local, 0)
-      else:
-        direct_imm += c_lit
-    direct_imm += cam_rem(rest, lobes)
+    use_bvh_ris = (
+      shadowed
+      and lit.extras.shape[0] > 0
+      and lit.extras[0].bvh_active != 0
+      and lit.nlight > wp.static(bvh_lib.LIGHT_BVH_MIN_LIGHTS)
+    )
+    if use_bvh_ris:
+      extras = lit.extras[0]
+      profiled = (lit.bits & wp.static(toggles.CLASS_IES)) != 0
+      for di in range(extras.bvh_ndir):
+        li = extras.bvh_dir_lights[di]
+        light = punctual.fetch(lit, w, li)
+        c_lit, caster = unshadowed_fn(lit, light, lobes, ctx, point, normal, view, nov)
+        if caster and wp.length_sq(c_lit) > 0.0:
+          sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
+          _emit_light_shadows(geo, lit, sq, w, light, li, point, sh_n, sh_org, 0, b, c_lit, local, 0)
+        else:
+          direct_imm += c_lit
+      if extras.bvh_nnode > 0:
+        rng = wp.rand_init(0x517CC1B7, b)
+        inv_s = wp.static(1.0 / float(GI_BVH_RIS_SAMPLES))
+        inv_m = wp.static(1.0 / float(GI_BVH_RIS_CANDIDATES))
+        for _s_idx in range(wp.static(GI_BVH_RIS_SAMPLES)):
+          res = bvh_lib.reservoir_empty()
+          for m_idx in range(wp.static(GI_BVH_RIS_CANDIDATES)):
+            u_draw = (float(m_idx) + wp.randf(rng)) * inv_m
+            cand_li, pmf = bvh_lib.sample_bvh_light(extras, point, normal, u_draw)
+            u_sel = wp.randf(rng)
+            if cand_li >= 0 and pmf > 0.0 and bvh_lib.light_linked(extras, cand_li, surf.instance_id):
+              if profiled:
+                _rk, est_e = gi_ies_est(lit, w, cand_li, point, normal)
+              else:
+                _rk, est_e = gi_est(lit, w, cand_li, point, normal)
+              target_hat = grading_color.luminance(est_e)
+              w_ris = target_hat / pmf if target_hat > 0.0 else 0.0
+              res = bvh_lib.reservoir_update(res, cand_li, target_hat, est_e, w_ris, u_sel)
+            else:
+              res = bvh_lib.reservoir_update(res, -1, 0.0, wp.vec3(0.0), 0.0, u_sel)
+          win_li = res.light
+          win_w = bvh_lib.reservoir_weight(res) * inv_s
+          if win_li >= 0 and win_w > 0.0:
+            light = punctual.fetch(lit, w, win_li)
+            c_lit, caster = unshadowed_fn(lit, light, lobes, ctx, point, normal, view, nov)
+            c_lit = c_lit * win_w
+            if caster and wp.length_sq(c_lit) > 0.0:
+              sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
+              _emit_light_shadows(geo, lit, sq, w, light, win_li, point, sh_n, sh_org, 0, b, c_lit, local, 0)
+            else:
+              direct_imm += c_lit
+    else:
+      slots, first_li, last_li, rest = cam_begin(geo, lit, w, point, normal, surf.instance_id)  # pyrefly: ignore[bad-argument-count]
+      for j in range(first_li, last_li):
+        li = cam_light_of(lit, slots, j)
+        light = punctual.fetch(lit, w, li)
+        c_lit, caster = unshadowed_fn(lit, light, lobes, ctx, point, normal, view, nov)
+        if shadowed and caster and wp.length_sq(c_lit) > 0.0:
+          sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
+          _emit_light_shadows(geo, lit, sq, w, light, li, point, sh_n, sh_org, 0, b, c_lit, local, 0)
+        else:
+          direct_imm += c_lit
+      direct_imm += cam_rem(rest, lobes)
     e = gi_lib.irradiance(vol, w, point, surf.ambient_normal, surf.outward)
     sq.accum_hdr[local] = direct_imm + emitted + wp.cw_mul(bounce, wp.vec3(e[0], e[1], e[2]))
 

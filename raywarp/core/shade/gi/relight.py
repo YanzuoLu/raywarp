@@ -288,17 +288,38 @@ def restart(
 
 
 @wp.kernel
-def resolve(
+def _restart_dirty(
   # Model:
   field: RelightField,
   # In:
+  dirty_worlds: wp.array1d[wp.int32],
+  dirty_count: wp.array1d[wp.int32],
+  # Out:
+  texels: wp.array4d[wp.float16],
+  delta_texels: wp.array4d[wp.float16],
+):
+  """Ratio 1 and delta 0 over only the compacted dirty worlds `[0, dirty_count[0])`."""
+  row, i = wp.tid()
+  if row >= dirty_count[0]:
+    return
+  w = dirty_worlds[row]
+  _store(field, w, i, wp.vec3(0.0), texels)
+  _store(field, w, i, wp.vec3(0.0), delta_texels)
+
+
+@wp.func
+def _resolve_world_entry(
+  # Model:
+  field: RelightField,
+  # In:
+  w: int,
+  i: int,
   sums: wp.array3d[wp.vec3],
   reference: wp.array3d[wp.vec3],
   sample_weights: wp.array2d[float],
   face_weights: wp.array1d[float],
   vol_scale: float,
   gate: wp.array1d[int],
-  changed: wp.array1d[wp.int32],
   # Out:
   texels: wp.array4d[wp.float16],
   delta_texels: wp.array4d[wp.float16],
@@ -306,14 +327,7 @@ def resolve(
   traced_delta: wp.array2d[wp.vec3],
   ref_e: wp.array1d[wp.vec3],
 ):
-  """World w's ratio and additive delta of entry i (cell i / FACES, face i % FACES): wall-weighted
-  sample sums over the reference's per channel (fixed order: bit-identical for equal inputs).
-  Lit reference channels (`e_ref[k] >= dark`) keep pure multiplicative ratio (`delta == 0`); dark
-  or zero reference channels (dark-to-lit DR or hue rotation) blend smoothly into an additive GI
-  delta `(mine - ref)` in map-scaled irradiance units so GI is never stuck dark/monochrome."""
-  w, i = wp.tid()
-  if gate[0] == 0 and changed[w] == 0:
-    return
+  """Computes and stores world `w`'s ratio and additive delta for cell-face entry `i`."""
   c = i // wp.static(FACES)
   f = i % wp.static(FACES)
   mine = wp.vec3(0.0)
@@ -351,6 +365,91 @@ def resolve(
     ref_e[i] = e_ref
   _store(field, w, i, out_dev, texels)
   _store(field, w, i, out_delta, delta_texels)
+
+
+@wp.kernel
+def resolve(
+  # Model:
+  field: RelightField,
+  # In:
+  sums: wp.array3d[wp.vec3],
+  reference: wp.array3d[wp.vec3],
+  sample_weights: wp.array2d[float],
+  face_weights: wp.array1d[float],
+  vol_scale: float,
+  gate: wp.array1d[int],
+  changed: wp.array1d[wp.int32],
+  # Out:
+  texels: wp.array4d[wp.float16],
+  delta_texels: wp.array4d[wp.float16],
+  traced: wp.array2d[wp.vec3],
+  traced_delta: wp.array2d[wp.vec3],
+  ref_e: wp.array1d[wp.vec3],
+):
+  """World w's ratio and additive delta of entry i (cell i / FACES, face i % FACES): wall-weighted
+  sample sums over the reference's per channel (fixed order: bit-identical for equal inputs)."""
+  w, i = wp.tid()
+  if gate[0] == 0 and changed[w] == 0:
+    return
+  _resolve_world_entry(
+    field,
+    w,
+    i,
+    sums,
+    reference,
+    sample_weights,
+    face_weights,
+    vol_scale,
+    gate,
+    texels,
+    delta_texels,
+    traced,
+    traced_delta,
+    ref_e,
+  )
+
+
+@wp.kernel
+def _resolve_dirty(
+  # Model:
+  field: RelightField,
+  # In:
+  sums: wp.array3d[wp.vec3],
+  reference: wp.array3d[wp.vec3],
+  sample_weights: wp.array2d[float],
+  face_weights: wp.array1d[float],
+  vol_scale: float,
+  gate: wp.array1d[int],
+  dirty_worlds: wp.array1d[wp.int32],
+  dirty_count: wp.array1d[wp.int32],
+  # Out:
+  texels: wp.array4d[wp.float16],
+  delta_texels: wp.array4d[wp.float16],
+  traced: wp.array2d[wp.vec3],
+  traced_delta: wp.array2d[wp.vec3],
+  ref_e: wp.array1d[wp.vec3],
+):
+  """Compacted dirty-world variant of `resolve` over `[0, dirty_count[0])`."""
+  row, i = wp.tid()
+  if row >= dirty_count[0]:
+    return
+  w = dirty_worlds[row]
+  _resolve_world_entry(
+    field,
+    w,
+    i,
+    sums,
+    reference,
+    sample_weights,
+    face_weights,
+    vol_scale,
+    gate,
+    texels,
+    delta_texels,
+    traced,
+    traced_delta,
+    ref_e,
+  )
 
 
 @wp.kernel
@@ -478,7 +577,7 @@ def _request(
 
 
 @wp.kernel
-def _summarize_step(
+def _compact_dirty(
   # In:
   gate: wp.array1d[int],
   changed: wp.array1d[wp.int32],
@@ -486,14 +585,22 @@ def _summarize_step(
   requests: wp.array1d[wp.int32],
   # Out:
   flags: wp.array1d[wp.int32],
+  dirty_worlds: wp.array1d[wp.int32],
+  dirty_count: wp.array1d[wp.int32],
 ):
-  """Summarizes whether any world needs relight work into 4 ints:
-  `[gate_open, any_changed, any_linear, any_request]`."""
+  """Summarizes `[gate_open, any_changed, any_linear, any_request]` AND compacts dirty world IDs
+  into `dirty_worlds[:dirty_count[0]]` on device (zero host syncs, CUDA-graph safe)."""
   w = wp.tid()
-  if w == 0 and gate[0] != 0:
+  g_open = gate[0] != 0
+  if w == 0 and g_open:
     flags[0] = 1
-  if changed[w] != 0:
+    dirty_count[0] = changed.shape[0]
+  if g_open:
+    dirty_worlds[w] = w
+  elif changed[w] != 0:
     flags[1] = 1
+    slot = wp.atomic_add(dirty_count, 0, 1)
+    dirty_worlds[slot] = w
   if linear[w] != 0:
     flags[2] = 1
   if requests[w] != 0:
@@ -591,6 +698,9 @@ class Relight:
     self._no_mask = wp.zeros(0, dtype=bool, device=dev)
     self._step_flags = wp.zeros(4, dtype=wp.int32, device=dev)
     self._always_flags = wp.ones(4, dtype=wp.int32, device=dev)
+    self.dirty_worlds = wp.zeros(self.nworld, dtype=wp.int32, device=dev)
+    self.dirty_count = wp.zeros(1, dtype=wp.int32, device=dev)
+    self._empty_ids = wp.zeros(0, dtype=wp.int32, device=dev)
     self.relights = relights
     self.closed = wp.zeros(1, dtype=int, device=dev)
     self.always = wp.ones(1, dtype=int, device=dev)
@@ -926,17 +1036,21 @@ class Relight:
     need_linear = self._has_linear_per_world
     has_req = self._request_pending
     use_host_skip = _host_skip_allowed(dev, capturing=capturing)
-    # Always summarize `[gate_open, any_changed, any_linear, any_request]` on device (0 host syncs):
-    # on CPU eager frames host skips unchanged steps; on CUDA/graphs `RelightLaunch.any_active`
-    # short-circuits ray emission, BVH traces, and shading on unchanged steps with zero D2H syncs.
+    # Always summarize `[gate_open, any_changed, any_linear, any_request]` AND compact dirty world
+    # IDs into `dirty_worlds[:dirty_count[0]]` on device (0 host syncs on CUDA/graphs):
+    # - CPU eager frames launch over `rows = n_dirty` directly;
+    # - CUDA eager & captured frames exit inactive rows (`row >= dirty_count[0]`) in 1 cycle with
+    #   zero D2H syncs.
     self._step_flags.zero_()
+    self.dirty_count.zero_()
     wp.launch(
-      _summarize_step,
+      _compact_dirty,
       dim=n,
       inputs=[gate, self.changed, self.linear, self.requests],
-      outputs=[self._step_flags],
+      outputs=[self._step_flags, self.dirty_worlds, self.dirty_count],
       device=dev,
     )
+    rows_run = n
     if use_host_skip:
       flags = host_copy(self._step_flags)
       need_gate = int(flags[0]) != 0
@@ -949,16 +1063,35 @@ class Relight:
         self._request_pending = has_req
         self._baked = True
         return
+      rows_run = n if need_gate else int(host_copy(self.dirty_count)[0])
 
-    self.restart(gate)
+    wp.launch(
+      _restart_dirty,
+      dim=(rows_run, self.ncell * FACES),
+      inputs=[field, self.dirty_worlds, self.dirty_count],
+      outputs=[texels, delta_texels],
+      device=dev,
+    )
+    field.texture.copy_from(texels)
+    field.delta.copy_from(delta_texels)
     if need_gate:
       self._trace(inputs, inputs.lights(), gate, rows=1, fixed_world=0, out=self.reference, tracer=tracer)
     for _ in range(PASSES):
-      self._trace(worlds, lit, gate, rows=n, fixed_world=-1, out=self.sums, tracer=tracer)
+      self._trace(worlds, lit, gate, rows=rows_run, fixed_world=-1, out=self.sums, tracer=tracer)
       wp.launch(
-        resolve,
-        dim=(n, self.ncell * FACES),
-        inputs=[field, self.sums, self.reference, self.sample_weights, self.face_weights, vol_scale, gate, self.changed],
+        _resolve_dirty,
+        dim=(rows_run, self.ncell * FACES),
+        inputs=[
+          field,
+          self.sums,
+          self.reference,
+          self.sample_weights,
+          self.face_weights,
+          vol_scale,
+          gate,
+          self.dirty_worlds,
+          self.dirty_count,
+        ],
         outputs=[texels, delta_texels, self.traced, self.traced_delta, self.ref_e],
         device=dev,
       )
@@ -1051,6 +1184,8 @@ class Relight:
     launch.nsample = SAMPLES
     launch.sums = out
     launch.any_active = self._always_flags if (gate is self.always or fixed_world >= 0) else self._step_flags
+    launch.world_ids = self.dirty_worlds if fixed_world < 0 else self._empty_ids
+    launch.dirty_count = self.dirty_count if fixed_world < 0 else self._empty_ids
     active_tracer(launch, inputs, lit, rows)
 
 

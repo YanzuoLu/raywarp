@@ -384,6 +384,7 @@ _RICH_BOUND: Final = (
   | toggles.CLASS_GLASS
   | toggles.CLASS_BASE_MAP
   | toggles.CLASS_MAPS
+  | toggles.CLASS_LAYER_MAPS
   | toggles.CLASS_MATERIALS
   | toggles.high(
     toggles.MAT_DIFFUSE_ROUGHNESS
@@ -427,6 +428,7 @@ _RICH_FEATURES: Final = dataclasses.replace(
   clearcoat=True,
   coat_layer=True,
   coat_normal=True,
+  coat_normal_map=True,
   ies=True,
   light_linking=True,
   glossy=1,
@@ -2381,7 +2383,7 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
 
       cone = texture.surface_cone(footprint, local_normal, local_dir)
       if (trace_flags & wp.static(RICH_TEXTURED)) != 0:
-        any_map = wp.static(toggles.CLASS_BASE_MAP | toggles.CLASS_MAPS)
+        any_map = wp.static(toggles.CLASS_BASE_MAP | toggles.CLASS_MAPS | toggles.CLASS_LAYER_MAPS)
         if (surf.bits & any_map) != 0 and can_map:
           if mapped_fn(mats, worldid, mat_id):
             repeat = batched(mats.material_tex_repeat, worldid, mat_id)
@@ -2452,9 +2454,13 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
       surf.ambient_normal = material.ambient_normal(geom_n, normal)
       if coated:
         coat_n = normal
-        if not is_flex and (surf.bits & wp.static(toggles.CLASS_LAYERS)) != 0 and mat_id >= 0:
-          if (mats.material_layer[mat_id].flags & wp.static(_COAT_BASE_NORMAL)) == 0:
-            coat_n = geom_n
+        if not is_flex:
+          coat_local = surf.coat_normal_local
+          if wp.length_sq(coat_local) > 0.0:
+            coat_n = wp.normalize(gmat @ face_viewer(coat_local, -local_dir))
+          elif (surf.bits & wp.static(toggles.CLASS_LAYERS)) != 0 and mat_id >= 0:
+            if (mats.material_layer[mat_id].flags & wp.static(_COAT_BASE_NORMAL)) == 0:
+              coat_n = geom_n
         surf.coat_normal = coat_n
         surf.coat_nov = wp.max(wp.dot(coat_n, -direction), 1.0e-4)
       return surf, normal
@@ -3071,21 +3077,17 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
     if wp.static(light_bvh):
       if bvh_on:
         did_bvh = True
-        k_cap = wp.where(cap_on, wp.min(p.geo.rt.light_cap, wp.static(RICH_LIGHT_CAP_MAX)), 0)
-        if k_cap > 0:
-          top, n_top, rem_irrad, rank_next_li, rank_weak_y, rank_next_y = light_ranking.rank_bvh_cut(
-            p.lit, worldid, k_cap, point, normal, ies_on, link_on, inst_id, False
-          )
-          use_top = True
-          loop_start = 0
-          loop_end = n_top
-        else:
-          rem_irrad = light_ranking.bvh_local_irradiance(
-            p.lit, worldid, point, normal, ies_on, wp.static(float(sources.BVH_PRIMARY_INV_THETA2))
-          )
-          use_bvh_dir = True
-          loop_start = 0
-          loop_end = p.lit.extras[0].bvh_ndir
+        k_cap = wp.where(
+          cap_on,
+          wp.min(p.geo.rt.light_cap, wp.static(RICH_LIGHT_CAP_MAX)),
+          wp.static(RICH_LIGHT_CAP_MAX),
+        )
+        top, n_top, rem_irrad, rank_next_li, rank_weak_y, rank_next_y = light_ranking.rank_bvh_cut(
+          p.lit, worldid, k_cap, point, normal, ies_on, link_on, inst_id, False
+        )
+        use_top = True
+        loop_start = 0
+        loop_end = n_top
     if (not did_bvh) and (grid_on or cap_on):
       far = wp.vec3(0.0)
       if grid_on:
@@ -3107,7 +3109,10 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
         rem_irrad = far
 
     # Bound-folded inline scalar top-4 shadow budget (`p.geo.rt.budget > 0`, 0 B .local).
-    if shadowed and p.geo.rt.budget > 0:
+    if shadowed and p.geo.rt.budget > 0 and (loop_end - loop_start) > p.geo.rt.budget:
+      if wp.static((not is_spp) and (not is_any_bounce)):
+        if filt_on and write_soft:
+          _rich_clear_soft_buf(p, local_unit, adr)
       return _rich_direct_budgeted(
         p,
         worldid,
@@ -3472,15 +3477,21 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
           if wp.dot(to_c, normal) <= 0.0:
             to_c = area_lights.horizon_fallback_point(al, normal) - sh_origin
             if wp.dot(to_c, normal) <= 0.0:
-              acc = acc + c
-              if track_vis:
-                shad_sum = shad_sum + c
+              if is_next:
+                next_contrib = c
+              else:
+                acc = acc + c
+                if track_vis:
+                  shad_sum = shad_sum + c
               continue
           d = wp.length(to_c)
           if d <= 0.0:
-            acc = acc + c
-            if track_vis:
-              shad_sum = shad_sum + c
+            if is_next:
+              next_contrib = c
+            else:
+              acc = acc + c
+              if track_vis:
+                shad_sum = shad_sum + c
             continue
           sh_dir = to_c / wp.max(d, 1.0e-12)
           sh_dist = d * wp.static(area_lights.SHADOW_END)
@@ -3488,9 +3499,12 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
           to_t = light.pos - sh_origin
           d = wp.length(to_t)
           if d <= 1.0e-6:
-            acc = acc + c
-            if track_vis:
-              shad_sum = shad_sum + c
+            if is_next:
+              next_contrib = c
+            else:
+              acc = acc + c
+              if track_vis:
+                shad_sum = shad_sum + c
             continue
           sh_dir = to_t / wp.max(d, 1.0e-12)
           sh_dist = d * wp.static(area_lights.SHADOW_END)
@@ -3499,6 +3513,7 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
           wp.static((not is_spp) and (not is_glass))
           and compact_on
           and write_soft
+          and (not is_next)
           and j < wp.static(shadow_compaction.COMPACT_MAX_LIGHTS)
         ):
           j_bit = wp.uint32(1) << wp.uint32(j)
@@ -3507,9 +3522,12 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
           elif wp.max(vis_h[0], wp.max(vis_h[1], vis_h[2])) <= 0.001:
             cur_dark_mask = cur_dark_mask | j_bit
         contrib = wp.cw_mul(c, vis_h)
-        acc = acc + contrib
-        if track_vis:
-          shad_sum = shad_sum + contrib
+        if is_next:
+          next_contrib = contrib
+        else:
+          acc = acc + contrib
+          if track_vis:
+            shad_sum = shad_sum + contrib
         continue
 
       nsample = wp.max(p.geo.rt.shadow_samples, 1)

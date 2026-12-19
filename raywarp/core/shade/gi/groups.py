@@ -83,11 +83,15 @@ type Ids[N: IntVar] = wp.array[wp.int32, [N]]
 class Skips[NInstance: IntVar]:
   """The table entries a digest skips: `instances` (ninstance,) 1 for the instances the probes
   ignore (moving / per-world); `lights` (nlight or 0,) 1 for the dynamic lights
-  (`shade.gi.dynamic`); `none` an empty table."""
+  (`shade.gi.dynamic`); `none` an empty table; `motion_lights` optional (nlight or 0,) 1 for
+  lights whose per-world physics-step position/direction motion (`rows > 1`) is ignored by GI
+  digests (undeclared simulator tracking lights, still baked at Frame 0 and hashed for shared
+  changes)."""
 
   instances: Ids[NInstance]
   lights: Ids[int]
   none: Ids[int]
+  motion_lights: Ids[int] | None = None
 
 
 def gi_input(name: str) -> bool:
@@ -324,12 +328,20 @@ def _hash_launches[NInstance: IntVar](
   for salt, (name, a) in enumerate(tables):
     lights = name.startswith("light_")
     if name == "light_pos" and quantum > 0.0:
-      inputs = [a, active, skips.lights, 1.0 / quantum, salt]
+      pos_skip = skips.motion_lights if (rows > 1 and skips.motion_lights is not None) else skips.lights
+      inputs = [a, active, pos_skip, 1.0 / quantum, salt]
       out_launches.append(record(hash_positions, a.shape, inputs, [out], dev))
       continue
     if name == "light_dir" and quantum > 0.0:
-      inputs = [a, active, skips.lights, 1.0 / DIR_QUANTUM, salt]
+      dir_skip = skips.motion_lights if (rows > 1 and skips.motion_lights is not None) else skips.lights
+      inputs = [a, active, dir_skip, 1.0 / DIR_QUANTUM, salt]
       out_launches.append(record(hash_positions, a.shape, inputs, [out], dev))
+      continue
+    if rows > 1 and skips.motion_lights is not None and name in ("light_pos", "light_dir"):
+      element = wp.types.type_size_in_bytes(a.dtype)
+      view = _bytes(a, rows)
+      dim = (rows, max(1, -(-view.shape[1] // HASH_CHUNK)))
+      out_launches.append(record(hash_rows, dim, [view, element, skips.motion_lights, active, True, salt], [out], dev))
       continue
     element = wp.types.type_size_in_bytes(a.dtype)
     skip = skips.instances if name in INSTANCE_INPUTS else skips.lights if lights else skips.none

@@ -949,6 +949,8 @@ class OptixThinPipeline(_OptixPipelineBase):
       words, nword, offset_word = params_lib.store_inputs(params)
       if buf is None:
         if not capturing and len(self._params_buf) >= 64:
+          # Drain in-flight optixLaunch reads on this stream before freeing cached param buffers.
+          wp.synchronize_stream(wp.get_stream(self.device))
           for k in [k for k in self._params_buf if isinstance(k, tuple) and k[2] != -1]:
             self._params_buf.pop(k, None)
             self._stored.pop(k, None)
@@ -1608,6 +1610,7 @@ class OptixThinTracer:
     need_prim_rad = not glass
     g_floats = max(glass_accum_floats, 4) if glass else 4
     rq = self._refl_queue
+    capturing = device_caps(self.device).capturing()
     if (
       rq is not None
       and rq.capacity >= cap
@@ -1615,18 +1618,20 @@ class OptixThinTracer:
       and (not coated or rq.coated)
       and (not need_prim_rad or rq.has_prim_rad)
       and (not glass or (rq.glass and rq.glass_accum_floats >= g_floats))
+      and (
+        capturing
+        or (
+          cap >= rq.capacity // 2
+          and res_cap >= rq.res_cap // 2
+          and (coated or not rq.coated)
+          and (glass or not rq.glass)
+        )
+      )
     ):
       return rq
-    if device_caps(self.device).capturing():
+    if capturing:
       raise RuntimeError("2-pass OptiX reflection queue must be allocated outside a capture first")
     has_prim_rad = need_prim_rad
-    if rq is not None:
-      cap = max(cap, rq.capacity)
-      res_cap = max(res_cap, rq.res_cap)
-      coated = coated or rq.coated
-      glass = glass or rq.glass
-      has_prim_rad = has_prim_rad or rq.has_prim_rad
-      g_floats = max(g_floats, rq.glass_accum_floats) if glass else 4
     dev = self.device
     count = wp.zeros(3, dtype=int, device=dev)
     pix_id = wp.empty(cap, dtype=wp.vec2ui, device=dev)
@@ -1845,6 +1850,64 @@ class OptixThinTracer:
     )
     pipe.launch(THIN_SHADOW_BATCH, p, n, self.cut_fn)
 
+  def trim(
+    self,
+    *,
+    need_refl: bool = False,
+    need_soft: bool = False,
+    need_glass: bool = False,
+    need_vis: bool = False,
+    need_vis_t: bool = False,
+    need_spp: bool = False,
+    need_compact: bool = False,
+    need_rs: bool = False,
+    need_alpha_tile: bool = False,
+  ) -> None:
+    """Releases unused inline-tier companion buffers outside CUDA graph capture."""
+    if device_caps(self.device).capturing():
+      return
+    freed = False
+    if not need_refl and self._refl_queue is not None:
+      self._refl_queue = None
+      freed = True
+    if not need_soft and (self._soft_buf is not None or self._unsh_buf is not None or self._soft_meta is not None):
+      self._soft_buf = None
+      self._unsh_buf = None
+      self._soft_meta = None
+      freed = True
+    if not need_glass and (
+      self._glass_queue_slots is not None
+      or self._glass_queue_count is not None
+      or self._glass_queue_ptrs is not None
+    ):
+      self._glass_queue_slots = None
+      self._glass_queue_count = None
+      self._glass_queue_ptrs = None
+      self._glass_queue_key = None
+      freed = True
+    if not need_vis and self._rich_vis_inst is not None:
+      self._rich_vis_inst = None
+      freed = True
+    if not need_vis_t and self._rich_vis_t is not None:
+      self._rich_vis_t = None
+      freed = True
+    if not need_spp and self._spp_accum is not None:
+      self._spp_accum = None
+      freed = True
+    if not need_compact and self._shadow_compact is not None:
+      self._shadow_compact = None
+      freed = True
+    if not need_rs and (self._rs_pos is not None or self._rs_rot is not None):
+      self._rs_pos = None
+      self._rs_rot = None
+      freed = True
+    if not need_alpha_tile and self._alpha_tile is not None:
+      self._alpha_tile = None
+      freed = True
+    if freed:
+      self._fast_params_cache = None
+      self._rich_params_cache = None
+
   def render_inline_fast(  # noqa: PLR0915 (populates/caches direct __constant__ FastLaunchParams)
     self,
     ctx: FrameContext,
@@ -1864,6 +1927,7 @@ class OptixThinTracer:
     """Renders one core 1-SPP pinhole PBR (opaque or simple non-refractive alpha-blend, or
     geometry-only depth/seg) frame in ONE single bound `optixLaunch` via `raywarp_optix_thin_fast`
     (never touches `thin_fast_rich`). Caches steady-state `FastLaunchParams` across eager frames."""
+    self.trim(need_alpha_tile=alpha_blend)
     pipe = self.fast_pipeline()
     sc = self.scene
     ncam = int(cams.nrender)
@@ -2123,13 +2187,6 @@ class OptixThinTracer:
     spp2 = spp * spp
     use_spp_accum = spp > 1
     spp_thread_mult = spp2 if use_spp_accum else 1
-    accum_arr = self._dummy_f32
-    spp_accum_ptr = 0
-    if use_spp_accum:
-      need_accum = max(ctx.nworld * ctx.nray * 4, 4)
-      accum_arr = self._ensure_spp_accum(need_accum)
-      spp_accum_ptr = int(accum_arr.ptr or 0)
-
     if uniform_tiled:
       w, h = ctx.cameras.sizes[0]
       tiles_x = (w + 7) // 8
@@ -2141,6 +2198,32 @@ class OptixThinTracer:
       w = h = tiles_x = tiles_per_world = 0
       threads_per_world = ctx.nray * spp_thread_mult
       total_threads = ctx.nunit * threads_per_world
+
+    primary_glass = glass if has_primary_glass is None else has_primary_glass
+    use_k030 = primary_glass and spp == 1 and total_threads > 0
+    use_glass_opaque_only = glass and (not primary_glass) and spp == 1 and total_threads > 0
+    use_2pass_refl = reflections and spp == 1 and total_threads > 0
+    can_use_out_depth = bool(out.bits & OUT_DEPTH) and ncam > 0 and all(
+      (wt & kernel_structs.WANT_DEPTH) != 0 for wt in ctx.cameras.wants[:ncam]
+    )
+    need_vis_t = need_motion and ctx.history is not None and not can_use_out_depth
+    self.trim(
+      need_refl=use_2pass_refl,
+      need_soft=use_soft_filter,
+      need_glass=use_k030,
+      need_vis=need_motion,
+      need_vis_t=need_vis_t,
+      need_spp=use_spp_accum,
+      need_compact=use_compact,
+      need_rs=use_rs,
+    )
+
+    accum_arr = self._dummy_f32
+    spp_accum_ptr = 0
+    if use_spp_accum:
+      need_accum = max(ctx.nworld * ctx.nray * 4, 4)
+      accum_arr = self._ensure_spp_accum(need_accum)
+      spp_accum_ptr = int(accum_arr.ptr or 0)
 
     # Whole-world aligned chunking (`AR-1` C3): keeps every world intact across Penumbra +
     # `_rich_vis_inst` + reflection queues (100% L2-resident, 0 cross-world dependencies).
@@ -2163,10 +2246,7 @@ class OptixThinTracer:
       tmp = ctx.history.struct
       vis_inst = self._ensure_rich_vis_inst(chunk_buf_npix)
       vis_inst_ptr = int(vis_inst.ptr or 0)
-      can_use_out_depth = bool(out.bits & OUT_DEPTH) and ncam > 0 and all(
-        (wt & kernel_structs.WANT_DEPTH) != 0 for wt in ctx.cameras.wants[:ncam]
-      )
-      if not can_use_out_depth:
+      if need_vis_t:
         vis_t_arr = self._ensure_rich_vis_t(chunk_buf_npix)
         vis_t_ptr = int(vis_t_arr.ptr or 0)
       jitter_ptr = int(tmp.jitter.ptr or 0) if ctx.settings.taa_enabled() else 0
@@ -2220,10 +2300,6 @@ class OptixThinTracer:
       rs_rot_ptr = int(rs_rot_arr.ptr or 0)
       rs_ncam = ncam
 
-    primary_glass = glass if has_primary_glass is None else has_primary_glass
-    use_k030 = primary_glass and spp == 1 and total_threads > 0
-    use_glass_opaque_only = glass and (not primary_glass) and spp == 1 and total_threads > 0
-    use_2pass_refl = reflections and spp == 1 and total_threads > 0
     rq: _OptixReflQueueBufs | None = None
     refl_queue_ptr = 0
     if use_2pass_refl:

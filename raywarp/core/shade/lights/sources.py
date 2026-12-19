@@ -57,6 +57,7 @@ type CellLight = Callable[[Lights, int, int], int]
 type Estimate = Callable[[Lights, int, int, wp.vec3, wp.vec3], wp.vec3]
 # A `Source`'s functions (module doc): begin, light_of, remainder.
 type Begin[S] = Callable[[GeometryFields, Lights, int, wp.vec3, wp.vec3], tuple[S, int, int, wp.vec3]]
+type BeginFor[S] = Callable[[GeometryFields, Lights, int, wp.vec3, wp.vec3, int], tuple[S, int, int, wp.vec3]]
 type LightOf[S] = Callable[[Lights, S, int], int]
 type Remainder = Callable[[wp.vec3, Lobes], wp.vec3]
 
@@ -87,6 +88,7 @@ class Source[S](NamedTuple):
   dual: bool = False
   is_capped: Callable[..., bool] | None = None
   far: Callable[[Lights], bool] = far_always
+  begin_for: BeginFor[S] | None = None
 
 
 type Sources = Source[int] | Source[wp.Vector[int, int]]
@@ -613,8 +615,30 @@ def _node_cone_culls(
   return cos_e <= cos_o * cos_u - sin_o * sin_u
 
 
+@wp.func(inline=True)
+def _can_collapse_node(
+  # Model:
+  extras: bvh_lib.LightExtras,
+  # In:
+  node: bvh_lib.LightBVHNode,
+) -> bool:
+  """Whether an internal LightBVH node may collapse into `cluster_irradiance`: returns False if
+  its orientation cone collapsed to omnidirectional (`length_sq <= 1e-8`) while either child is
+  still directional (e.g. a top-level merge of downward IES + omnidirectional lights or diverging
+  wallwash subtrees), keeping cone culling tight and preventing upward ceiling bleed."""
+  if wp.length_sq(node.axis_cone) > 1.0e-8:
+    return True
+  l_ch = node.left_or_first
+  r_ch = node.right_or_count
+  if l_ch >= 0 and wp.length_sq(extras.bvh_nodes[l_ch].axis_cone) > 1.0e-8:
+    return False
+  if r_ch >= 0 and wp.length_sq(extras.bvh_nodes[r_ch].axis_cone) > 1.0e-8:
+    return False
+  return True
+
+
 @specialize
-def make_bvh_local_irradiance(
+def make_bvh_local_irradiance(  # noqa: C901, PLR0915 (stackless LightBVH Barnes-Hut traversal)
   *,
   has_spot: bool = False,
   ies: bool = False,
@@ -635,6 +659,7 @@ def make_bvh_local_irradiance(
     point: wp.vec3,
     normal: wp.vec3,
     profiled: bool,
+    inst_id: int,
   ) -> tuple[wp.vec3, int]:
     """`(irradiance, n_leaf_evals)` via O(log N) stackless Barnes-Hut over the Light BVH."""
     extras = lit.extras[0]
@@ -643,7 +668,8 @@ def make_bvh_local_irradiance(
     total = wp.vec3(0.0)
     n_eval = int(0)
     back_ok = (lit.bits & wp.static(toggles.CLASS_LAYERS | toggles.CLASS_GLASS)) != 0
-    can_cluster = extras.bvh_rgb_exact != 0
+    use_link = extras.linking_active != 0 and inst_id >= 0
+    can_cluster = (extras.bvh_rgb_exact != 0) and (not use_link)
     theta2 = float(wp.static(inv_theta2))
     idx = int(0)
     while idx >= 0:
@@ -654,6 +680,8 @@ def make_bvh_local_irradiance(
         count = wp.max(node.right_or_count, 1)
         for k in range(count):
           li = extras.bvh_order[first + k]
+          if use_link and not bvh_lib.light_linked(extras, li, inst_id):
+            continue
           if wp.static(ies) and profiled:
             _r, e = ies_estimate(lit, worldid, li, point, normal)
           else:
@@ -687,7 +715,12 @@ def make_bvh_local_irradiance(
         if _node_cone_culls(node.axis_cone, to_c, radius, dist_sq, inv_dist):
           idx = mn
           continue
-      if can_cluster and nrange[1] >= 0.0 and dist_sq > radius_sq * theta2:
+      if (
+        can_cluster
+        and nrange[1] >= 0.0
+        and dist_sq > radius_sq * theta2
+        and _can_collapse_node(extras, node)
+      ):
         total += bvh_lib.cluster_irradiance(extras, idx, point, normal, lit.falloff_floor)
         idx = mn
         continue
@@ -735,7 +768,7 @@ def _uncapped(  # stackless LightBVH Barnes-Hut fallback for large light tables
 
   @wp.func
   @device_generic
-  def begin[G: GeometryFields](
+  def begin_for[G: GeometryFields](
     # Model:
     _geo: G,
     lit: Lights,
@@ -743,8 +776,9 @@ def _uncapped(  # stackless LightBVH Barnes-Hut fallback for large light tables
     worldid: int,
     point: wp.vec3,
     normal: wp.vec3,
+    inst_id: int,
   ) -> tuple[int, int, int, wp.vec3]:
-    """(cell id, the cell's [first, last), its far field)."""
+    """(cell id, the cell's [first, last), its far field), filtered by `light_linked`."""
     if wp.static(culling):
       if (
         lit.extras.shape[0] > 0
@@ -755,10 +789,24 @@ def _uncapped(  # stackless LightBVH Barnes-Hut fallback for large light tables
         profiled = bool(False)
         if wp.static(ies):
           profiled = gate(lit.bits, wp.static(toggles.CLASS_IES))
-        local_e, _n_eval = _bvh_local_irradiance(lit, worldid, point, normal, profiled)
+        local_e, _n_eval = _bvh_local_irradiance(lit, worldid, point, normal, profiled, inst_id)
         return -3, 0, extras.bvh_ndir, local_e
     cell, first, last, far = cell_range(lit, worldid, point, normal)
     return cell, first, last, far
+
+  @wp.func
+  @device_generic
+  def begin[G: GeometryFields](
+    # Model:
+    geo: G,
+    lit: Lights,
+    # In:
+    worldid: int,
+    point: wp.vec3,
+    normal: wp.vec3,
+  ) -> tuple[int, int, int, wp.vec3]:
+    """(cell id, the cell's [first, last), its far field)."""
+    return begin_for(geo, lit, worldid, point, normal, -1)
 
   @wp.func
   def light_of(
@@ -781,6 +829,7 @@ def _uncapped(  # stackless LightBVH Barnes-Hut fallback for large light tables
     capped=False,
     rest=culling,
     far=far_on,
+    begin_for=begin_for,
   )
 
 
@@ -962,6 +1011,7 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
     point: wp.vec3,
     normal: wp.vec3,
     profiled: bool,
+    inst_id: int,
   ) -> tuple[wp.Vector[int, N], int, wp.vec3, int]:
     """Deterministic stackless Barnes-Hut / Lightcuts traversal over the pre-order Light BVH
     (`nlight > RIS_MIN_LIGHTS`): selects exact top-`k_cap` near lights and accumulates all
@@ -977,10 +1027,13 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
         if k >= k_eff:
           top_y[k] = 3.4e38
     extras = lit.extras[0]
+    use_link = extras.linking_active != 0 and inst_id >= 0
     total = wp.vec3(0.0)
     n_cheap = int(0)
     for di in range(extras.bvh_ndir):
       li = extras.bvh_dir_lights[di]
+      if use_link and not bvh_lib.light_linked(extras, li, inst_id):
+        continue
       y, e = rank_light(lit, worldid, li, point, normal, profiled)
       n_cheap += 1
       if y > 0.0:
@@ -1011,6 +1064,8 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
         s_count = wp.max(sleaf.right_or_count, 1)
         for k in range(s_count):
           li = extras.bvh_order[s_first + k]
+          if use_link and not bvh_lib.light_linked(extras, li, inst_id):
+            continue
           y, e = rank_light(lit, worldid, li, point, normal, profiled)
           n_cheap += 1
           if y > 0.0:
@@ -1024,7 +1079,7 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
       #    Ancestors of `seed_leaf` never collapse (preventing double-counting); `seed_leaf` itself
       #    is skipped when encountered. Every light is partitioned exactly once.
       back_ok = (lit.bits & wp.static(toggles.CLASS_LAYERS | toggles.CLASS_GLASS)) != 0
-      can_cluster = extras.bvh_rgb_exact != 0
+      can_cluster = (extras.bvh_rgb_exact != 0) and (not use_link)
       inv_theta2 = float(wp.static(BVH_REFLECTION_INV_THETA2 if is_reflection else BVH_PRIMARY_INV_THETA2))
       if wp.static(is_reflection):
         leaf_budget = wp.where(k_eff <= 2, 6, wp.where(k_eff <= 4, 10, 16))
@@ -1044,6 +1099,8 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
           count = wp.max(node.right_or_count, 1)
           for k in range(count):
             li = extras.bvh_order[first + k]
+            if use_link and not bvh_lib.light_linked(extras, li, inst_id):
+              continue
             y, e = rank_light(lit, worldid, li, point, normal, profiled)
             n_cheap += 1
             n_leaf_evals += 1
@@ -1084,7 +1141,12 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
           if _node_cone_culls(node.axis_cone, to_c, radius, dist_sq, inv_dist):
             idx = mn
             continue
-          if can_cluster and nrange[1] >= 0.0 and dist_sq > radius_sq * inv_theta2:
+          if (
+            can_cluster
+            and nrange[1] >= 0.0
+            and dist_sq > radius_sq * inv_theta2
+            and _can_collapse_node(extras, node)
+          ):
             d_min = wp.max(dist - radius, 0.0)
             min_d2 = wp.max(d_min * d_min, lit.falloff_floor)
             cos_surf_max = float(1.0)
@@ -1130,23 +1192,27 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
     point: wp.vec3,
     normal: wp.vec3,
     profiled: bool,
+    inst_id: int,
   ) -> tuple[wp.Vector[int, N], int, wp.vec3, int]:
     """Out-of-line capped light ranking + deterministic Light-BVH cut dispatch (isolates the
     80-reg `Lums` arrays from the hot uncapped path)."""
     if lit.extras.shape[0] > 0 and lit.extras[0].bvh_active != 0 and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS):
-      return _rank_bvh_cut(lit, worldid, k_cap, point, normal, profiled)
+      return _rank_bvh_cut(lit, worldid, k_cap, point, normal, profiled, inst_id)
     top = Ids(-1)
     top_y = Lums(0.0)
     top_r, top_g, top_b = Lums(0.0), Lums(0.0), Lums(0.0)
     weakest = int(0)
     weak_y = float(0.0)
     total = far
+    use_link = lit.extras.shape[0] > 0 and lit.extras[0].linking_active != 0 and inst_id >= 0
     if wp.static(reads):
       for k in range(1, wp.static(cap)):
         if k >= k_cap:
           top_y[k] = 3.4e38
     for j in range(first, last):
       li = cell_light(lit, cell, j)
+      if use_link and not bvh_lib.light_linked(lit.extras[0], li, inst_id):
+        continue
       y, e = rank_light(lit, worldid, li, point, normal, profiled)
       if y > 0.0:
         total += e
@@ -1162,7 +1228,7 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
   @wp.func
   @device_generic
   @concrete(**{"return": tuple[Ids, int, int, wp.vec3]})
-  def begin[G: GeometryFields](
+  def begin_for[G: GeometryFields](
     # Model:
     geo: G,
     lit: Lights,
@@ -1170,8 +1236,9 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
     worldid: int,
     point: wp.vec3,
     normal: wp.vec3,
+    inst_id: int,
   ) -> tuple[wp.Vector[int, N], int, int, wp.vec3]:
-    """(the slots' light ids, 0, occupied slots, the others' estimated irradiance)."""
+    """(slots' light ids, 0, occupied slots, remainder irradiance), filtered by `light_linked`."""
     top = Ids(-1)
     k_cap = int(wp.static(cap))
     if wp.static(reads):
@@ -1194,7 +1261,7 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
       profiled = bool(False)
       if wp.static(ies):
         profiled = gate(lit.bits, wp.static(toggles.CLASS_IES))
-      top, n, rem, _n_cheap = _rank_bvh_cut(lit, worldid, k_bvh, point, normal, profiled)
+      top, n, rem, _n_cheap = _rank_bvh_cut(lit, worldid, k_bvh, point, normal, profiled, inst_id)
       if wp.static(dual):
         top[wp.static(cap)] = -3
       return top, 0, n, rem
@@ -1214,10 +1281,25 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
     profiled = bool(False)
     if wp.static(ies):
       profiled = gate(lit.bits, wp.static(toggles.CLASS_IES))
-    top, n, rem, _n_cheap = _rank_capped(lit, worldid, cell, first, last, k_cap, far, point, normal, profiled)
+    top, n, rem, _n_cheap = _rank_capped(lit, worldid, cell, first, last, k_cap, far, point, normal, profiled, inst_id)
     if wp.static(dual):
       top[wp.static(cap)] = -3
     return top, 0, n, rem
+
+  @wp.func
+  @device_generic
+  @concrete(**{"return": tuple[Ids, int, int, wp.vec3]})
+  def begin[G: GeometryFields](
+    # Model:
+    geo: G,
+    lit: Lights,
+    # In:
+    worldid: int,
+    point: wp.vec3,
+    normal: wp.vec3,
+  ) -> tuple[wp.Vector[int, N], int, int, wp.vec3]:
+    """(the slots' light ids, 0, occupied slots, the others' estimated irradiance)."""
+    return begin_for(geo, lit, worldid, point, normal, -1)
 
   @wp.func
   @device_generic
@@ -1257,4 +1339,5 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
     rest=True,
     dual=dual,
     is_capped=is_capped if dual else None,
+    begin_for=begin_for,
   )

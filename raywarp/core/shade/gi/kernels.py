@@ -1400,7 +1400,8 @@ class ProbeLaunch:
 @wp.struct
 class RelightLaunch:
   """One per-world relight launch: `ncell` cells x `nsample` sample probes per row, fixed `dirs`,
-  `gate` / `changed` / `fixed_world`, and output `sums`."""
+  `gate` / `changed` / `fixed_world`, compacted dirty world list `(world_ids, dirty_count)`, and
+  output `sums`."""
 
   dirs: wp.array1d[wp.vec3]
   samples: wp.array2d[wp.int32]
@@ -1412,3 +1413,5 @@ class RelightLaunch:
   nsample: int
   sums: wp.array3d[wp.vec3]
   any_active: wp.array1d[wp.int32]
+  world_ids: wp.array1d[wp.int32]
+  dirty_count: wp.array1d[wp.int32]
