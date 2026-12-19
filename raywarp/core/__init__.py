@@ -11,7 +11,16 @@ Modules are imported by path; the public names are re-exported by `raywarp`.
 
 from __future__ import annotations
 
+import warp as wp
+
 from raywarp.core.pipeline.platform import module_lock as _module_lock
 
 # Before any kernel of the core loads: Warp's module loads are made safe across threads.
 _module_lock.install()
+# Prefer precompiled `.cubin` over `.ptx` for regular Warp CUDA modules unless the caller already
+# configured `wp.config.cuda_output`: Warp 1.18 otherwise defaults to `.ptx` when driver >= toolkit
+# (e.g. Blackwell sm_120), forcing ~57 s of driver `ptxas` JIT on fresh-process warm `(cached)`
+# loads (e.g. `wf_primary_full`). OptiX AOT PTX explicitly passes `use_ptx=True`, and Warp falls
+# back to PTX automatically on any GPU without cubin support.
+if wp.config.cuda_output is None:
+  wp.config.cuda_output = "cubin"

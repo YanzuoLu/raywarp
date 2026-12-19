@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import dataclasses
+import hashlib
 from typing import TYPE_CHECKING, Final
 
 import numpy as np
@@ -135,7 +136,12 @@ class _Pools:
       )
     out: dict[str, Array] = {}
     for name, a in arrays.items():
-      grown = np.empty((len(a) + extra.get(name, 0), *a.shape[1:]), a.dtype)
+      add = extra.get(name, 0)
+      if add == 0:
+        # Zero-copy preserve untouched pools (e.g. mmap'd uvs/colors/tris) without faulting pages.
+        out[name] = a
+        continue
+      grown = np.empty((len(a) + add, *a.shape[1:]), a.dtype)
       grown[: len(a)] = a
       out[name] = grown
     return _Pools(out, {name: len(a) for name, a in arrays.items()})
@@ -222,13 +228,29 @@ def bake_stretches_with_transforms(
   pairs, first, inverse = np.unique(key, axis=0, return_index=True, return_inverse=True)
   sources = baked[first]
   arrays = {name: np.asarray(a) for name, a in hm.arrays().items()}
-  pools = _Pools.grown(arrays, _copy_rows(arrays, mesh[sources], np.linalg.det(xf.stretch[sources]) < 0.0))
+  extra_rows = _copy_rows(arrays, mesh[sources], np.linalg.det(xf.stretch[sources]) < 0.0)
+  pools = _Pools.grown(arrays, extra_rows)
   for i in sources.tolist():
     _append_stretched(pools, arrays, int(mesh[i]), xf.stretch[i] / scale[i])
   meshes = pools.table()
   mesh[baked] = len(hm) + inverse.reshape(-1)
   report.count("gpu.meshes_baked_stretch", len(pairs))
-  new_meta = {k: v for k, v in scene.meta.items() if k != "mesh_digests"} if "mesh_digests" in scene.meta else scene.meta
+  raw_digests = scene.meta.get("mesh_digests")
+  if isinstance(raw_digests, dict):
+    updated_digests = dict(raw_digests)
+    for key_name, pool_name, dtype in (("points", "points", np.float32), ("tris", "tris", np.int32)):
+      old_d = updated_digests.get(key_name)
+      added_n = extra_rows.get(pool_name, 0)
+      if isinstance(old_d, str) and added_n > 0:
+        full_arr = np.ascontiguousarray(pools.arrays[pool_name], dtype).reshape(-1, 3)
+        tail = np.ascontiguousarray(full_arr[len(arrays[pool_name]) :])
+        h = hashlib.blake2b(digest_size=16)
+        h.update(f"stretched:{old_d}:{full_arr.shape}".encode())
+        h.update(tail.data)
+        updated_digests[key_name] = h.hexdigest()
+    new_meta = {**scene.meta, "mesh_digests": updated_digests}
+  else:
+    new_meta = scene.meta
   updated_inst = dataclasses.replace(instances, mesh=mesh.astype(np.int32))
   return dataclasses.replace(scene, meshes=meshes, instances=updated_inst, meta=new_meta), xf_out
 

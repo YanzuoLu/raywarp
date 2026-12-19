@@ -5,6 +5,7 @@ before any build)."""
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 from typing import TYPE_CHECKING, Final
 
@@ -160,7 +161,7 @@ def gi_key(
   every input of the placement and of the bake (world 0's frame before the volume exists;
   `see_host`, `hidden`: the instances the probe rays pass and do not see)."""
   inputs = (
-    frame_structs.materials(ctx, source),
+    frame_structs.probe_materials(ctx, source),
     frame_structs.probe_environment(ctx, source),
     frame_structs.lights_struct(ctx, None),
   )
@@ -194,5 +195,11 @@ def cube_layout() -> tuple[int, int, int]:
 
 def trace_inputs(ctx: FrameContext, frame: Frame) -> rays.OptixFields:
   """World 0's rows of what a bake's geometry rays read besides the meshes (`shapes`): the
-  instance frames, sizes, colors and cut-out tables, without any BVH (a bake key; `world0`)."""
-  return world0(frame_structs.optix_geometry(ctx, frame))
+  instance frames, sizes, colors and cut-out tables, without any BVH (a bake key; `world0`).
+  Clears camera-only anisotropy bits so `surfaces.anisotropy` changes never invalidate GI bakes."""
+  geo = world0(frame_structs.optix_geometry(ctx, frame))
+  if geo.rt.anisotropy != 1:
+    rt_copy = copy.copy(geo.rt)
+    rt_copy.anisotropy = 1
+    geo.rt = rt_copy
+  return geo

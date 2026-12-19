@@ -560,7 +560,13 @@ def test_gate4_ies_and_290_light_bvh_inline_rich_and_cpu_parity() -> None:
     assert "trace_shadow_linked" in thin_src
     assert "payload_shadow_light" in thin_src
 
-    rich_mod = thin_fast_rich_programs.build_thin_fast_refl()
+    rich_def = thin_fast_rich_programs.build_thin_fast_refl()
+    rich_def_src = ModuleBuilder(rich_def, rich_def.options).codegen("cuda")
+    assert "trace_shadow_linked" not in rich_def_src
+    assert "payload_shadow_light" not in rich_def_src
+    assert "bvh_local_irradiance" not in rich_def_src
+
+    rich_mod = thin_fast_rich_programs.build_thin_fast_rich_kind("refl", ies=True, light_bvh=True, light_linking=True)
     rich_src = ModuleBuilder(rich_mod, rich_mod.options).codegen("cuda")
     assert "trace_shadow_linked" in rich_src
     assert "payload_shadow_light" in rich_src

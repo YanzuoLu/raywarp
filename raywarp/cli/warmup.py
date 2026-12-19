@@ -109,11 +109,11 @@ def _warm_optix(dev: wp.Device, *, rich: bool) -> list[tuple[str, float]]:
   timings: list[tuple[str, float]] = []
 
   # Overlap NVRTC PTX compilations across modules before creating OptiX driver modules.
-  thin_optix.start_thin_ptx_compile(dev)
-  thin_optix.start_thin_fast_ptx_compile(dev)
+  thin_optix.precompile_ptx(dev, "thin")
+  thin_optix.precompile_ptx(dev, "fast")
   if rich:
     for kind in thin_fast_rich_programs.RICH_KINDS:
-      thin_optix.start_thin_fast_rich_ptx_compile(dev, kind)
+      thin_optix.precompile_ptx(dev, "rich", kind=kind)
 
   t0 = time.perf_counter()
   thin_optix._get_thin_ptx_and_module(ctx, dev)  # noqa: SLF001

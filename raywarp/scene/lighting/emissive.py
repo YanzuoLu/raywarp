@@ -647,9 +647,47 @@ def _fit_key(scene: Scene, lit: Column[np.int64], limits: _Limits) -> str:
   if len(digests) and not digests.reshape(len(digests), -1).any(axis=1).all():
     raise ValueError("an emission image has no content digest (Images.digest): a scene not made by SceneBuilder")
   add(textures.colorspace[texture], digests)
-  for mesh in np.unique(np.asarray(inst.mesh)[lit]).tolist():
+  hm = scene.meshes
+  raw_digests = scene.meta.get("mesh_digests")
+  use_precomputed = (
+    isinstance(raw_digests, dict)
+    and isinstance(raw_digests.get("points"), str)
+    and isinstance(raw_digests.get("tris"), str)
+  )
+  # Track which emissive meshes actually have an emission texture (and which UV set) so untextured
+  # emissive meshes never fault UV/normal/color `.rayw` mmap pools during warm cache key hashing.
+  inst_mesh = np.asarray(inst.mesh)
+  inst_mat = np.asarray(inst.material)
+  textured_uv_sets: dict[int, set[int]] = {}
+  for idx in lit.tolist():
+    m_id = int(inst_mesh[idx])
+    if m_id < 0:
+      continue
+    mid = int(inst_mat[idx])
+    if int(mats.tex[mid, slot]) >= 0:
+      textured_uv_sets.setdefault(m_id, set()).add(int(mats.uv_set[mid, slot]))
+  if use_precomputed:
+    assert isinstance(raw_digests, dict)
+    h.update(f"md:{raw_digests['points']}:{raw_digests['tris']}".encode())
+  for mesh in np.unique(inst_mesh[lit]).tolist():
     if mesh >= 0:
-      add(*dataclasses.astuple(scene.meshes.get(mesh)))
+      if use_precomputed:
+        va, vn = int(hm.vert_adr[mesh]), int(hm.vert_num[mesh])
+        ta, tn = int(hm.tri_adr[mesh]), int(hm.tri_num[mesh])
+        h.update(f"m:{mesh}:{va}:{vn}:{ta}:{tn}".encode())
+      else:
+        va, vn = int(hm.vert_adr[mesh]), int(hm.vert_num[mesh])
+        ta, tn = int(hm.tri_adr[mesh]), int(hm.tri_num[mesh])
+        add(hm.points[va : va + vn], hm.tris[ta : ta + tn])
+      uv_sets = textured_uv_sets.get(mesh)
+      if uv_sets:
+        ta, tn = int(hm.tri_adr[mesh]), int(hm.tri_num[mesh])
+        if 0 in uv_sets or any(s != 1 for s in uv_sets):
+          ua, un = int(hm.uv_adr[mesh]), int(hm.uv_num[mesh])
+          add(hm.uvs[ua : ua + un], hm.uv_idx[ta : ta + tn])
+        if 1 in uv_sets:
+          u1a, u1n = int(hm.uv1_adr[mesh]), int(hm.uv1_num[mesh])
+          add(hm.uvs[u1a : u1a + u1n], hm.uv1_idx[ta : ta + tn])
   return h.hexdigest()
 
 

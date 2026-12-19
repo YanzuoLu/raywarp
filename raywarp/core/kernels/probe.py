@@ -11,6 +11,7 @@ from typing import Final
 
 from raywarp._base.types import ShapeType
 from raywarp.core.build.variants import tiers
+from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import PLANES_SOME, Features
 
 # Hits a probe ray follows per camera-ray layer (it also meets the back faces camera rays cull).
@@ -26,6 +27,7 @@ BOUNCE_ENERGY: Final = 0.87
 # never re-bakes the probes (`bake_keys.probe_key`).
 CAMERA_ONLY: Final = frozenset(
   {
+    "anisotropy",
     "any_rgb",
     "backface_culling",
     "block_dim",
@@ -51,7 +53,7 @@ CAMERA_ONLY: Final = frozenset(
 def probe_features(f: Features) -> Features:
   """`f` with its `CAMERA_ONLY` fields reset (False / 0 / "") and their build-word bits cleared."""
   values = vars(f)
-  bound = sum(tiers.word_bit(name) for name in CAMERA_ONLY)
+  bound = sum(tiers.word_bit(name) for name in CAMERA_ONLY) | toggles.high(toggles.ANISOTROPY)
   return dataclasses.replace(
     f,
     **{name: type(values[name])() for name in CAMERA_ONLY},

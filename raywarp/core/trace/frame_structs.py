@@ -10,6 +10,7 @@ and the context's generation.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import functools
 from typing import TYPE_CHECKING, final
@@ -333,12 +334,25 @@ def environment(ctx: FrameContext, f: Frame) -> kernel_structs.EnvironmentArrays
 
 def probe_environment(ctx: FrameContext, f: Frame) -> kernel_structs.EnvironmentArrays:
   """The environment struct of the frame as the GI probe rays read it: `environment` with the
-  renderer's exposure (`FrameContext.reference_exposure`) in place of the worlds': the probes'
-  display-relative emission (`tables.emission_radiance`) is lit at it, so a per-world exposure is
-  no GI input (it scales the image after the probes: a change re-lights nothing)."""
+  renderer's exposure (`FrameContext.reference_exposure`) in place of the worlds' and isotropic
+  `params.rt.anisotropy = 1` (the probes' display-relative emission is lit at reference exposure
+  and probe rays never perform anisotropic texture taps)."""
   env = environment(ctx, f)
   env.exposure = ctx.reference_exposure
+  if env.params.rt.anisotropy != 1:
+    params_copy = copy.copy(env.params)
+    rt_copy = copy.copy(env.params.rt)
+    rt_copy.anisotropy = 1
+    params_copy.rt = rt_copy
+    env.params = params_copy
   return env
+
+
+def probe_materials(ctx: FrameContext, f: Frame) -> material.MaterialTables:
+  """The material struct as GI probe rays read it (`texture_taps = 1`: probes are isotropic)."""
+  mats = materials(ctx, f)
+  mats.texture_taps = 1
+  return mats
 
 
 def build(ctx: FrameContext, f: Frame) -> Inputs:

@@ -26,11 +26,8 @@ from __future__ import annotations
 import concurrent.futures
 import dataclasses
 import functools
-import importlib
-import sys
-import threading
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Final, overload
+from typing import TYPE_CHECKING, overload
 
 import numpy as np
 import warp as wp
@@ -102,7 +99,6 @@ def upload[S](
   """
   report = scene.report
   dev = wp.get_device(device)
-  _import_renderer()
   if options.fit_emissive:
     with report.timer("gpu.emissive_lights"):
       scene = emissive.add_panel_lights(scene)
@@ -113,18 +109,6 @@ def upload[S](
       )
     bound = binding
     return _upload(scene, report, dev, options=options, binding_of=lambda _poses: bound, scaled=bound.scaled_poses)
-
-
-# The renderer's module: imported on first use (`raywarp.__getattr__`), here on a thread while the
-# scene uploads (its Warp kernel definitions are most of the package's import time).
-_RENDERER: Final = "raywarp.core.pipeline.renderer"
-
-
-def _import_renderer() -> None:
-  """Starts importing the renderer on a thread unless it is imported (an import error is raised
-  again where the Renderer is used)."""
-  if _RENDERER not in sys.modules:
-    threading.Thread(target=importlib.import_module, args=(_RENDERER,), name="raywarp-import").start()
 
 
 @dataclasses.dataclass(slots=True, frozen=True, kw_only=True)

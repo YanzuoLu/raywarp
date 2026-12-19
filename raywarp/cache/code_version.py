@@ -14,6 +14,7 @@ import functools
 import hashlib
 import importlib.util
 import json
+import sys
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Final, TypeGuard, final
@@ -114,8 +115,11 @@ def code_files(*packages: str) -> list[tuple[str, bytes]]:
   """
   out: list[tuple[str, bytes]] = []
   for package in sorted(packages):
-    spec = importlib.util.find_spec(package)
-    roots = None if spec is None else spec.submodule_search_locations
+    mod = sys.modules.get(package)
+    roots = getattr(mod, "__path__", None) if mod is not None else None
+    if not roots:
+      spec = importlib.util.find_spec(package)
+      roots = None if spec is None else spec.submodule_search_locations
     if not roots:
       raise ModuleNotFoundError(f"{package} is not a package")
     for root in roots:
