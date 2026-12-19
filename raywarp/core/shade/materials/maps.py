@@ -675,10 +675,10 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
           emission = 0.0
 
     # Gate `spec_color_map` on register-only table/flag checks so scenes without a specular_color
-    # texture skip the per-pixel global `material_texture` load entirely.
+    # texture skip the per-pixel global `material_texture` load entirely (`FastCoatMaterials`
+    # omits `surface_ext`, and `spec_color_map` only reads `material_texture`).
     if (
       mats.material_texture.shape[2] > wp.static(_ROLE_SPECULAR_COLOR)
-      and mats.surface_ext.shape[0] > 0
       and field(surface.bits2, wp.static(toggles.SURF_SPECULAR_COLOR))
     ):
       surface = spec_color_map(mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, hue, surface)

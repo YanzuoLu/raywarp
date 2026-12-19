@@ -478,3 +478,20 @@ def test_k007_bloom_bottom_turnaround_registered_and_cpu_safe() -> None:
   after = hdr.numpy()
   assert np.isfinite(after).all()
   assert float(np.mean(after - before)) > 0.01
+
+
+def test_optix_fast_core_and_alpha_cuda_codegen_with_fast_coat_materials() -> None:
+  """Guards `make_sample_maps` against referencing `Materials`-only fields (e.g. `surface_ext`)
+  that `FastCoatMaterials` intentionally omits in `thin_fast` / `thin_fast_alpha` OptiX programs."""
+  from warp._src.context import ModuleBuilder
+
+  from raywarp.core.trace.optix.device import intrinsics, thin_fast_programs
+
+  if intrinsics.include_dir() is None:
+    pytest.skip("OptiX SDK headers not installed")
+  for build in (thin_fast_programs.build_thin_fast, thin_fast_programs.build_thin_fast_alpha):
+    mod = build()
+    opts = mod.resolve_options(wp.config, block_dim=256)
+    mb = ModuleBuilder(mod, opts | {"output_arch": None, "block_dim": 256})
+    mb.codegen("cuda")
+    assert len(mb.functions) > 100
