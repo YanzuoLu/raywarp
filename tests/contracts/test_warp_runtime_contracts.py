@@ -203,7 +203,10 @@ def test_binding_module_kernels_are_not_compiled_without_permission(monkeypatch:
       features=features,
       effective=features,
       scene=SimpleNamespace(nlight=0, deformables=SimpleNamespace(count=0), binding=_Binding(), device="cpu"),
-      settings=SimpleNamespace(performance=SimpleNamespace(rebuild_every=0)),
+      settings=SimpleNamespace(
+        performance=SimpleNamespace(rebuild_every=0),
+        sensor=SimpleNamespace(color=lambda: False, depth="off"),
+      ),
       layout=SimpleNamespace(per_world=np.zeros(1, bool), groups={}),
       per_world_fields=frozenset(),
       camera_model=PINHOLE,

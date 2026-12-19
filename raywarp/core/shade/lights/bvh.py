@@ -17,7 +17,7 @@ import numpy as np
 import warp as wp
 
 from raywarp._base.records import record_field
-from raywarp._base.types import LightType
+from raywarp._base.types import LightShape, LightType
 from raywarp._base.warp_structs import warp_struct
 
 if TYPE_CHECKING:
@@ -918,7 +918,7 @@ class LightBVH:
     in place on device directly from packed lights (0 D2H syncs, 100% CUDA-graph capturable)."""
     if self.nnode <= 0 or not self._refit_slices:
       return
-    leaf_kernel = _make_refit_leaves_kernel()
+    leaf_kernel = _make_refit_leaves_kernel(packed.dtype)
     _leaf_off, leaf_cnt = self._refit_slices[0]
     if leaf_cnt > 0:
       wp.launch(
@@ -990,18 +990,16 @@ def _merge_cone_dev(
 
 
 @functools.cache
-def _make_refit_leaves_kernel() -> wp.Kernel:  # noqa: C901, PLR0915 (in-place multi-row LightBVH leaf refit)
-  """Lazily builds the LightBVH leaf refit kernel (deferred import avoids circular `punctual`)."""
+def _make_refit_leaves_kernel(packed_dtype: type) -> wp.Kernel:  # noqa: C901, PLR0915 (in-place multi-row LightBVH leaf refit)
+  """Lazily builds the LightBVH leaf refit kernel for `packed_dtype` (no `punctual` import)."""
   from raywarp.core.kernels.generic import concrete  # noqa: PLC0415
-  from raywarp.core.shade.lights import area as area_lights  # noqa: PLC0415
-  from raywarp.core.shade.lights import punctual  # noqa: PLC0415
 
-  shape_rect = area_lights.SHAPE_RECT
-  shape_disk = area_lights.SHAPE_DISK
-  light_cosine = punctual.LIGHT_COSINE
+  shape_rect = int(LightShape.RECT)
+  shape_disk = int(LightShape.DISK)
+  light_cosine = int(LightType.COSINE)
 
   @wp.kernel
-  @concrete(packed=wp.array2d[punctual.Light])
+  @concrete(packed=wp.array2d[packed_dtype])
   def _refit_bvh_leaves(  # noqa: C901, PLR0915 (in-place multi-row LightBVH leaf refit)
     packed: wp.array2d[wp.float32],
     order: wp.array1d[wp.int32],

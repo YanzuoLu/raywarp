@@ -56,8 +56,11 @@ def _probe(inc: Path, tmp: Path) -> dict[str, int]:
     "#define OPTIX_DONT_INCLUDE_CUDA\n#include <optix_function_table.h>\n"
     "int main(void) {\n" + "\n".join(lines) + "\nreturn 0;\n}\n"
   )
+  import os
+
   exe = tmp / "probe"
-  subprocess.run(["gcc", "-std=c11", f"-I{inc}", str(src), "-o", str(exe)], check=True, capture_output=True)
+  env = {**os.environ, "TMPDIR": str(tmp)}
+  subprocess.run(["gcc", "-std=c11", f"-I{inc}", str(src), "-o", str(exe)], check=True, capture_output=True, env=env)
   out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
   return {k: int(v) for k, v in (line.split() for line in out.splitlines())}
 
