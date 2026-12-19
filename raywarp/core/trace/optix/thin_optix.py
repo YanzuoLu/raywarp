@@ -84,6 +84,7 @@ from raywarp.core.trace.optix.device.thin_fast_rich_programs import (
   RICH_RAYGEN_BY_KIND,
   RICH_ROLLING_SHUTTER,
   RICH_SOFT_SHADOWS,
+  RICH_SVGF,
   RICH_TAA_MOTION,
   RICH_TEXTURED,
   RICH_VISIBLE_LIGHTS,
@@ -2065,6 +2066,7 @@ class OptixThinTracer:
     soft_filter: bool = False,
     shadow_compact: bool = False,
     rolling_shutter: bool = False,
+    svgf: bool = False,
     frame: Frame | None = None,
     seed: wp.array1d[wp.int32] | None = None,
   ) -> None:
@@ -2078,6 +2080,7 @@ class OptixThinTracer:
     ncam = int(cams.nrender)
     uniform_tiled = ncam >= 1 and len(ctx.cameras.sizes) == ncam and len(set(ctx.cameras.sizes)) == 1
     need_motion = ctx.history is not None
+    use_svgf = svgf and spp == 1 and ctx.history is not None
     use_rs = rolling_shutter and ctx.history is not None and ncam > 0
     flags = trace_flags
     if uniform_tiled:
@@ -2108,6 +2111,8 @@ class OptixThinTracer:
       flags |= RICH_SOFT_SHADOWS
     if use_rs:
       flags |= RICH_ROLLING_SHUTTER
+    if use_svgf:
+      flags |= RICH_SVGF
     if lit.nvisible > 0:
       flags |= RICH_VISIBLE_LIGHTS
 
@@ -2290,6 +2295,17 @@ class OptixThinTracer:
       )
       glass_queue_ptr = int(gq_ptrs.ptr or 0)
 
+    svgf_diff_irrad_ptr = 0
+    svgf_spec_rad_ptr = 0
+    svgf_diff_albedo_ptr = 0
+    svgf_refl_dist_ptr = 0
+    if use_svgf and ctx.history is not None:
+      tmp_s = ctx.history.struct
+      svgf_diff_irrad_ptr = int(tmp_s.diffuse_irrad.ptr or 0)
+      svgf_spec_rad_ptr = int(tmp_s.specular_rad.ptr or 0)
+      svgf_diff_albedo_ptr = int(tmp_s.diffuse_albedo.ptr or 0)
+      svgf_refl_dist_ptr = int(tmp_s.refl_dist.ptr or 0)
+
     aux_vals = (
       int(fn_arr.ptr or 0),
       int(fn_arr.shape[0]),
@@ -2317,6 +2333,10 @@ class OptixThinTracer:
       int(shared_prim_arr.ptr or 0),
       int(shared_prim_arr.shape[1]),
       glass_queue_ptr,
+      svgf_diff_irrad_ptr,
+      svgf_spec_rad_ptr,
+      svgf_diff_albedo_ptr,
+      svgf_refl_dist_ptr,
     )
     if self._rich_aux_ptrs is None:
       if device_caps(self.device).capturing():

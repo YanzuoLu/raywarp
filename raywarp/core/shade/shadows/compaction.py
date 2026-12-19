@@ -31,7 +31,7 @@ from raywarp.core.kernels.abi.rays import frame_scale
 from raywarp.core.kernels.abi.structs import Cameras, OutputArrays, u8s
 from raywarp.core.kernels.wf_common import wf_kernel_options
 from raywarp.core.pipeline.platform.device import host_copy
-from raywarp.core.post.temporal.state import PrevCamera, Temporal
+from raywarp.core.post.temporal.state import PrevCamera, Temporal, read_motion
 from raywarp.core.shade.lights.punctual import Light
 from raywarp.core.shade.materials.octahedral import oct_decode, oct_encode
 from raywarp.core.trace.rays import camera
@@ -485,7 +485,7 @@ def _classify_shadow_settled(  # noqa: C901, PLR0915 (8x4 warp-tile 13-tap shado
   prev_u2 = wp.uint32(0)
   st = int(u8s(out, out.table.flow_status, 1)[worldid, adr])
   if st == wp.static(int(FlowStatus.VALID)):
-    mv = tmp.motion[worldid, adr]
+    mv = read_motion(tmp, worldid, adr)
     px_p = int(wp.floor(float(x) + 0.5 + mv[0]))
     py_p = int(wp.floor(float(y) + 0.5 + mv[1]))
     if px_p >= 0 and px_p < width and py_p >= 0 and py_p < height:

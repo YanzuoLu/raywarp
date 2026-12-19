@@ -35,11 +35,12 @@ HALF_MAX: Final = 65504.0
 # stored previous depth (2^-11 relative): equal depths never read as occluded.
 OCCLUSION_TOLERANCE: Final = 2.0**-10
 # `Temporal.flags` bits: write SVGF demodulated channels; apply TAA jitter; pack RTAO geo normals;
-# write TSR dynamic-instance mask (`not instance_static`).
+# write TSR dynamic-instance mask (`not instance_static`); store internal motion in FP16 (`vec2h`).
 TEMPORAL_SVGF: Final = 1
 TEMPORAL_TAA: Final = 2
 TEMPORAL_RTAO: Final = 4
 TEMPORAL_TSR: Final = 8
+TEMPORAL_MOTION16: Final = 16
 # 16-tap Halton(2, 3) sub-pixel jitter sequence (1-indexed, centered in [-0.5, 0.5)).
 _HALTON_LEN: Final = 16
 _HALTON_X: Final = wp.constant(
@@ -115,7 +116,8 @@ class Temporal:
     gz: (nworld, 2, ncam * H * W) planar depth of the first hit (0: miss; float16, clamped to
       HALF_MAX: 5e-4 relative), slot frame % 2: this frame's and the previous one's (the motion
       status's occlusion test).
-    motion: (nworld, ncam * H * W) the "motion" output.
+    motion: (nworld, ncam * H * W) the FP32 "motion" output (placeholder when internal FP16).
+    motion16: (nworld, ncam * H * W) internal FP16 `vec2h` motion buffer (`TEMPORAL_MOTION16`).
     prev_camera: (nworld, ncam) the rendering cameras of the previous frame (pose, projection).
     prev_instance_pos: (nworld, ncolumn) per-world pose columns of the previous frame.
     prev_instance_rot: (nworld, ncolumn) the same frames.
@@ -135,6 +137,7 @@ class Temporal:
   count: wp.array2d[int]
   gz: wp.array3d[wp.float16]
   motion: wp.array2d[wp.vec2]
+  motion16: wp.array2d[wp.vec2h]
   prev_camera: wp.array2d[PrevCamera]
   prev_instance_pos: wp.array2d[wp.vec3]
   prev_instance_rot: wp.array2d[wp.mat33]
@@ -147,6 +150,37 @@ class Temporal:
   geo_normal_oct: wp.array2d[wp.uint32]
   dynamic_mask: wp.array2d[wp.uint8]
   flags: int
+
+
+@wp.func(inline=True)
+def read_motion(
+  # In:
+  tmp: Temporal,
+  w: int,
+  adr: int,
+) -> wp.vec2:
+  """Reads pixel motion from internal FP16 `motion16` (`TEMPORAL_MOTION16`) or FP32 `motion`."""
+  if (tmp.flags & wp.static(TEMPORAL_MOTION16)) != 0:
+    return wp.vec2(tmp.motion16[w, adr])
+  return tmp.motion[w, adr]
+
+
+@wp.func(inline=True)
+def write_motion(
+  # Out:
+  tmp: Temporal,
+  # In:
+  w: int,
+  adr: int,
+  mv: wp.vec2,
+) -> None:
+  """Writes pixel motion to internal FP16 `motion16` (`TEMPORAL_MOTION16`) or FP32 `motion`."""
+  if (tmp.flags & wp.static(TEMPORAL_MOTION16)) != 0:
+    mx = wp.clamp(mv[0], -wp.static(HALF_MAX), wp.static(HALF_MAX))
+    my = wp.clamp(mv[1], -wp.static(HALF_MAX), wp.static(HALF_MAX))
+    tmp.motion16[w, adr] = wp.vec2h(wp.float16(mx), wp.float16(my))
+  else:
+    tmp.motion[w, adr] = mv
 
 
 @wp.func
@@ -399,7 +433,7 @@ def make_write_history(f: Features, model: primary.CameraModel) -> WriteHistory:
       # Depth slots by frame parity: this frame writes one, reads the other.
       dslot = tmp.frame[worldid] % 2
       mv, zexp, status, is_dyn = reproject(geo, tmp, pix, worldid, hit, origin, direction, depth)
-      tmp.motion[worldid, adr] = mv
+      write_motion(tmp, worldid, adr, mv)
       if (tmp.flags & wp.static(TEMPORAL_TSR)) != 0:
         tmp.dynamic_mask[worldid, adr] = wp.uint8(is_dyn)
       if out_on(out.bits, wp.static(OUT_FLOW_STATUS)):

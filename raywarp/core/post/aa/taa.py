@@ -45,7 +45,7 @@ from raywarp.core.kernels.display import store_hdr
 from raywarp.core.post.display.helpers import read_hdr as _read_hdr
 from raywarp.core.post.display.helpers import unit_world as _unit_world
 from raywarp.core.post.grading import color
-from raywarp.core.post.temporal.state import HALF_MAX, Temporal
+from raywarp.core.post.temporal.state import HALF_MAX, Temporal, read_motion
 from raywarp.core.shade.ao import contact
 from raywarp.core.trace.rays import camera
 
@@ -446,7 +446,7 @@ def resolve_pixel(  # noqa: PLR0915 (TAA resolve with variance clipping & cohere
   best_adr, mu, sigma, is_depth_edge = _neighborhood_stats(
     out, w, c_adr, x, y, width, height, exp_s, lens, cur_tm, ao_att
   )
-  mv = tmp.motion[w, best_adr]
+  mv = read_motion(tmp, w, best_adr)
   status = int(u8s(out, out.table.flow_status, 1)[w, best_adr])
   p_prev = wp.vec2(float(x) + 0.5, float(y) + 0.5) + mv
   in_bounds = p_prev[0] >= 0.0 and p_prev[1] >= 0.0 and p_prev[0] < float(width) and p_prev[1] < float(height)
