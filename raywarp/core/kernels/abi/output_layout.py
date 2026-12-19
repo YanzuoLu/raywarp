@@ -83,6 +83,8 @@ OUT_FIRST: Final = OUT_HITS | OUT_GUIDES | OUT_RECORDED
 OUT_SPLIT: Final = OUT_DIRECT | OUT_INDIRECT
 # The color stores the supersampled image leaves to its downsample (`trace/optix/supersample.py`).
 OUT_DISPLAY: Final = OUT_RGB8 | OUT_CHW8 | OUT_CHW16 | OUT_LUMINANCE
+# Any final color / radiance store (0 on geometry-only and surface-AOV-only renders).
+OUT_ANY_COLOR: Final = OUT_RGBA | OUT_RGB8 | OUT_CHW8 | OUT_CHW16 | OUT_HDR | OUT_LUMINANCE
 
 # An output buffer (`structs.OutputTable` field, `render_outputs.Buffers` name).
 type BufferKind = Literal[
@@ -229,12 +231,12 @@ class OutputLayout:
 
 
 def layout_of(out: Outputs) -> OutputLayout:
-  """The output word of `out`: its stores (the packed RGBA of every shaded render but a
+  """The output word of `out`: its stores (the packed RGBA of every lit render but a
   three-channel color, the motion status, the conventions), its float16 buffers."""
   kinds = out.kinds
   rgb = out.rgb
   bits = sum(BUFFER_BITS[k] for k in BUFFER_BITS if k in kinds and k not in ("rgb", "normal"))
-  if out.shaded and (rgb is None or rgb.channels == 4):
+  if out.lit and (rgb is None or rgb.channels == 4):
     bits |= OUT_RGBA  # also the coverage the downsample and the deferred display read
   if rgb is not None:
     color = {LAYOUTS["rgb8"]: OUT_RGB8, LAYOUTS["rgb8_planar"]: OUT_CHW8, LAYOUTS["rgb16f_planar"]: OUT_CHW16}

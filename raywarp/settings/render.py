@@ -255,7 +255,7 @@ class RenderSettings:
   def _need_vndf_temporal(self) -> bool:
     """Whether 1-spp VNDF reflections need temporal frame progression."""
     return (
-      self.outputs.shaded
+      self.outputs.lit
       and self.surfaces.shading != "unlit"
       and self.reflections.enabled
       and self.reflections.mode == "vndf"
@@ -316,20 +316,20 @@ class RenderSettings:
 
   def svgf_enabled(self) -> bool:
     """Whether the SVGF temporal-spatial denoiser runs (`post.denoiser == 'svgf'`)."""
-    return self.post.denoiser == "svgf" and self.outputs.shaded and self.surfaces.shading != "unlit"
+    return self.post.denoiser == "svgf" and self.outputs.has_color and self.surfaces.shading != "unlit"
 
   def rtao_enabled(self) -> bool:
-    """Whether the 1-spp RTAO pass runs (`lighting.rtao` on lit shaded renders)."""
+    """Whether the 1-spp RTAO pass runs (`lighting.rtao` on lit color renders)."""
     return (
       self.lighting.rtao
       and self.lighting.rtao_strength > 0.0
-      and self.outputs.shaded
+      and self.outputs.has_color
       and self.surfaces.shading != "unlit"
     )
 
   def taa_enabled(self) -> bool:
-    """Whether the 1-spp TAA pass runs (`aa.mode == 'taa'` on shaded renders)."""
-    return self.aa.taa_enabled() and self.outputs.shaded
+    """Whether the 1-spp TAA pass runs (`aa.mode == 'taa'` on color renders)."""
+    return self.aa.taa_enabled() and self.outputs.has_color
 
   def tsr_enabled(self) -> bool:
     """Whether opt-in Temporal Super-Resolution runs (`aa.tsr != 'off'` or `aa.scale < 1.0`)."""
@@ -342,7 +342,7 @@ class RenderSettings:
       and self.shadows.enabled
       and self.shadows.samples in (1, 2)
       and self.aa.spp == 1
-      and self.outputs.shaded
+      and self.outputs.has_color
       and self.surfaces.shading != "unlit"
     )
 
@@ -353,14 +353,14 @@ class RenderSettings:
       and self.shadows.enabled
       and self.aa.spp == 1
       and self.taa_enabled()
-      and self.outputs.shaded
+      and self.outputs.has_color
       and self.surfaces.shading != "unlit"
     )
 
   def deferred_without_auto(self) -> bool:
     """Whether deferred display is required for a reason other than automatic exposure."""
     post_dof = self.post.dof_aperture if self.post.dof_mode == "post" else 0.0
-    return self.outputs.shaded and deferred(
+    return self.outputs.has_color and deferred(
       auto_exposure=False,
       aberration=self.sensor.aberration,
       grading=self.grading,
@@ -379,18 +379,18 @@ class RenderSettings:
     """Whether the display is written by the deferred display pass from the frame's HDR image
     (`core/post/display/deferred.py`): automatic exposure, chromatic aberration, grading, contact
     AO, area shadows, bloom, screen-space SSS, post linear-HDR DoF, SVGF, RTAO or TAA with a
-    shaded output."""
+    color output."""
     return self.auto_exposure() or self.deferred_without_auto()
 
   def area_rays(self) -> int:
     """The soft area shadows' rays per light and pixel (`shadows.area_rays`; 0 unlit, without
-    shadows or without a shaded output)."""
-    lit = self.outputs.shaded and self.surfaces.shading != "unlit" and self.shadows.enabled
+    shadows or without a color output)."""
+    lit = self.outputs.has_color and self.surfaces.shading != "unlit" and self.shadows.enabled
     return self.shadows.area_rays if lit else 0
 
   def contact_ao(self) -> float:
-    """The contact AO's strength (`lighting.contact_ao`; 0 unlit or without a shaded output)."""
-    return self.lighting.contact_ao if self.outputs.shaded and self.surfaces.shading != "unlit" else 0.0
+    """The contact AO's strength (`lighting.contact_ao`; 0 unlit or without a color output)."""
+    return self.lighting.contact_ao if self.outputs.has_color and self.surfaces.shading != "unlit" else 0.0
 
   def depth_with_rgb(self) -> bool:
     """Whether every camera writing the color writes its depth too (`CameraSpec.outputs` leaving
@@ -412,9 +412,9 @@ class RenderSettings:
     return self.post.sss_strength > 0.0 or self.svgf_enabled() or self.rtao_enabled()
 
   def auto_exposure(self) -> bool:
-    """Whether every camera image is metered (`exposure.mode` "auto"): a shaded output of lit
+    """Whether every camera image is metered (`exposure.mode` "auto"): a color output of lit
     shading ("unlit" shows the base colors as they are)."""
-    return self.exposure.mode == "auto" and self.outputs.shaded and self.surfaces.shading != "unlit"
+    return self.exposure.mode == "auto" and self.outputs.has_color and self.surfaces.shading != "unlit"
 
   def group(self, name: str) -> SettingsGroup:
     """The settings group `name` (a name known only at runtime: "shadows", ...)."""

@@ -55,6 +55,7 @@ from raywarp.core.trace import backend as trace_backend
 from raywarp.core.trace.rays import primary
 from raywarp.settings import RenderSettings
 from raywarp.settings import fields as settings_fields
+from raywarp.settings.outputs import Outputs
 
 if TYPE_CHECKING:
   from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene, PreparedMaterialCapabilities
@@ -370,6 +371,48 @@ def _unshaded(f: Features) -> Features:
   )
 
 
+def _surface_aovs_only(f: Features, out: Outputs) -> Features:
+  """Collapses lighting, shadows, GI, reflections, transparency, refraction, fog, and lighting-only
+  BRDF/layer lobes for surface-AOV-only renders (`Outputs.shaded and not Outputs.lit`), keeping
+  exact material evaluation for `albedo`, shading `normal`, `roughness`, `metallic`, and `emission`
+  (including `visible_lights` and clearcoat attenuation when `emission` is requested)."""
+  want_emission = out.emission is not None
+  want_detail = (out.normal is not None and out.normal.frame == "shading") or out.roughness is not None
+  return dataclasses.replace(
+    _no_lights(f),
+    visible_lights=f.visible_lights if want_emission else False,
+    fog=False,
+    env_lit=False,
+    env_background=False,
+    gi=False,
+    glossy=0,
+    reflection=False,
+    reflection_shadows=0,
+    light_panels=False,
+    translucent_shadows=False,
+    tinted_shadows=False,
+    sun_disc=False,
+    transparency=False,
+    transmissive=False,
+    refraction=False,
+    glass_shapes=False,
+    diffuse_roughness=False,
+    diffuse_roughness_map=False,
+    specular_curve=False,
+    specular_weight=False,
+    clearcoat=f.clearcoat if want_emission else False,
+    unlit_emission=f.unlit_emission if want_emission else False,
+    specular_anisotropy=False,
+    fuzz=False,
+    coat_layer=f.coat_layer if want_emission else False,
+    coat_normal=False,
+    coat_normal_map=False,
+    detail_normal=f.detail_normal if want_detail else False,
+    layered_maps=False,
+    horizon_fade=False,
+  )
+
+
 def _resolve(
   settings: RenderSettings,
   caps: RenderCaps,
@@ -431,8 +474,12 @@ def _resolve(
     scene_free=bool(free),
     out_word=0 if backend.name == "optix" else layout_of(s.written_outputs()).word,
   )
-  formed = dataclasses.replace(features, light_forms=_light_forms(features, scene.nlight, grid=grid or general))
-  return canonical(dataclasses.replace(formed, nlight=_light_count(formed, scene.nlight)))
+  surface_only = shaded and not s.outputs.lit and not free
+  if surface_only:
+    features = _surface_aovs_only(features, s.outputs)
+  nlight_for_loop = 0 if surface_only else scene.nlight
+  formed = dataclasses.replace(features, light_forms=_light_forms(features, nlight_for_loop, grid=grid or general))
+  return canonical(dataclasses.replace(formed, nlight=_light_count(formed, nlight_for_loop)))
 
 
 def _grid(s: RenderSettings, nlight: int) -> bool:
@@ -905,7 +952,7 @@ def _params(s: RenderSettings, caps: RenderCaps) -> kernel_structs.Params:
   # Data, not a switch: 0 when off (the scene's or the settings'), so a build with the headlight
   # compiled in adds nothing (`tiers.SWITCHES`).
   lit = s.lighting.camera_light
-  on = s.outputs.shaded and (scene.headlight.active if lit == "auto" else lit)
+  on = s.outputs.lit and (scene.headlight.active if lit == "auto" else lit)
   p.headlight_intensity = float(scene.headlight.intensity) if on else 0.0
   p.ambient = wp.vec3(*(float(c) * float(s.lighting.fill) for c in s.lighting.fill_color))
   env = scene.environment

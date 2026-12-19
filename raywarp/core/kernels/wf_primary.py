@@ -21,6 +21,7 @@ from raywarp.core.kernels.abi import counters, toggles
 from raywarp.core.kernels.abi.output_layout import (
   OUT_ALBEDO,
   OUT_ALPHA,
+  OUT_ANY_COLOR,
   OUT_DEPTH,
   OUT_DIRECT,
   OUT_EMISSION,
@@ -434,6 +435,18 @@ def make_shade_primary_fast(*, counted: bool = False) -> wp.Kernel:  # noqa: C90
       emissive_val = surface.coat_emission(lobes, emissive_val)
     rel = relative_emission(p.relative_emission, surf)
     emitted = emission_radiance(emissive_val, world_exp, rel)
+
+    if not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
+      if obs_here:
+        adr = camera.buffer_index(pix)
+        primary.write_geometry(out, worldid, pix, hit, depth_axis)
+        write_hit(geo, out, worldid, adr, hit, origin, direction)
+        _write_primary_surface_aovs(out, worldid, adr, surf.base_color, normal, surf, emitted)
+      if chunk.fused_display == 0:
+        sq.accum_hdr[i] = wp.vec3(0.0)
+      if chunk.direct_shadow != 0:
+        _clear_direct_shadow_slot(sq, i)
+      return
 
     (
       indirect_env,
@@ -969,6 +982,24 @@ def _build_shade_primary(*, counted: bool = False) -> wp.Kernel:  # noqa: C901, 
         emissive_val = surface.coat_emission(lobes, emissive_val)
       rel = relative_emission(p.relative_emission, surf)
       emitted = emission_radiance(emissive_val, world_exp, rel)
+
+      if not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
+        if obs_here:
+          adr = camera.buffer_index(pix)
+          if invisible_blend:
+            miss_h = no_hit(0.0)
+            primary.write_geometry(out, worldid, pix, miss_h, depth_axis)
+            write_hit(geo, out, worldid, adr, miss_h, origin, direction)
+            _clear_primary_surface_aovs(out, worldid, adr, wp.vec3(0.0))
+          else:
+            primary.write_geometry(out, worldid, pix, hit, depth_axis)
+            write_hit(geo, out, worldid, adr, hit, origin, direction)
+            _write_primary_surface_aovs(out, worldid, adr, cover.base_color, normal, surf, emitted)
+        if chunk.fused_display == 0:
+          sq.accum_hdr[i] = wp.vec3(0.0)
+        if chunk.direct_shadow != 0:
+          _clear_direct_shadow_slot(sq, i)
+        return
 
       (
         indirect_env,

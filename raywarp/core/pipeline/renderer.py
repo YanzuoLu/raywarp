@@ -231,11 +231,17 @@ class Renderer[S](RendererControls[S]):
     self._exposure_locked_gen = -1
     self._auto_locked = False
     self._auto_locked_gen = -1
+    self._free_camera_epoch = 0
+    self._last_render_camera_epoch = -1
+    self._free_camera_static = False
+    self._frame_static_lights = False
+    self._imaging_env_cache: tuple[tuple[object, ...], kernel_structs.EnvironmentArrays] | None = None
+    self._imaging_src_cache: tuple[tuple[object, ...], deferred.Source] | None = None
+    self._imaging_meter_src_cache: tuple[tuple[object, ...], deferred.Source] | None = None
     self._capture_disable_exposure_lock = False
     self._svgf_displayed = False
     self._in_capture = False
     self._capture_reset_seen = False
-    self._capture_disable_exposure_lock = False
     self._reset_id_mask: wp.array[bool, [int]] | None = None
     self._handoff: deferred.DeferredHandoff | None = None
     self._area: area_shadows.AreaShadows | None = None
@@ -257,6 +263,7 @@ class Renderer[S](RendererControls[S]):
     self._graphs: graph.FrameGraphs[S] | None = graph.FrameGraphs() if device_caps(self.device).graphs else None
     self.cameras = camera_specs(scene, cameras)
     self.ncam = len(self.cameras)
+    self._has_free_cameras = any(c.mount is None for c in self.cameras)
     self._setup(output_arrays, per_world)
     rig = self._rig
     # `_configure`'s host-read results kept across `update_settings` (no read, no allocation when
@@ -435,6 +442,14 @@ class Renderer[S](RendererControls[S]):
     """Active trace buffers: LR buffers when `aa.scale < 1.0`, else HR `self._buffers`."""
     return self._lr_buffers if self._lr_buffers is not None else self._buffers
 
+  def _touch_free_camera(self) -> None:
+    """Marks free-camera poses as potentially modified and unlocks K065 auto-exposure skip so
+    camera moves and cuts immediately run `_detect_camera_cuts` + `AutoExposure`."""
+    self._free_camera_epoch += 1
+    if self._auto_locked and self._has_free_cameras:
+      self._auto_locked = False
+      self._changed()
+
   def _static_cameras_for_frame(self) -> bool:
     """Whether camera poses and projections cannot change on GPU this frame (safe to skip
     camera-cut detection and locked auto-exposure launches with zero host syncs)."""
@@ -550,6 +565,9 @@ class Renderer[S](RendererControls[S]):
       self._imaging.settings = new
     if new.exposure.render_ev100() != old.exposure.render_ev100():
       self._per_world.defaults.exposure.assign([exposure_from_ev100(new.exposure.render_ev100())])
+      if self._auto_locked:
+        self._auto_locked = False
+        self._changed()
     if "grading.lut_strength" in keys:
       if self._lut is not None:
         self._lut.set_strength(new.grading.lut_strength)
@@ -1322,11 +1340,13 @@ class Renderer[S](RendererControls[S]):
 
   def _pack_lights(self, frame: Frame) -> None:
     """Packs the frame's lights (`shade/lights/pack.py`) before anything reads them."""
+    static = self._lights_are_static(frame)
+    self._frame_static_lights = static
     if self._tables.light_pack.pack(
       frame,
       len(self.scene.environment.maps.scale),
       env_lit=self.features.env_lit,
-      static=self._lights_are_static(frame),
+      static=static,
       worlds=self._tables.launch_worlds,
     ):
       self._changed()  # a new packed table (rows changed): kernel structs and graphs are stale
@@ -1565,6 +1585,7 @@ class Renderer[S](RendererControls[S]):
   def eager_frame(self, sim: S | None, seed: wp.array[wp.int32, [1]], *, polled: bool) -> None:
     """Enqueues the frame's work (recorded when the device's stream is capturing); `polled`: the
     host checks of `_before_replay` already ran for it (`graph.FrameGraphs`)."""
+    self._free_camera_static = self._free_camera_epoch == self._last_render_camera_epoch
     backend = self._backend
     # Builds / compiles what the frame needs, after the constructor's background compiles: no
     # launch before them (a launch would wait for its module's load anyway: `module_lock`).
@@ -1616,7 +1637,8 @@ class Renderer[S](RendererControls[S]):
     self._run_rtao(ctx, frame, seed)
     self._run_svgf(ctx, frame)
     self._run_decals(frame)
-    self._run_imaging(frame)
+    self._run_imaging(frame, ctx=ctx)
+    self._last_render_camera_epoch = self._free_camera_epoch
     self._end_frame(frame)
     self._run_sensor(frame, seed)
     self._run_lut()
@@ -1778,7 +1800,7 @@ class Renderer[S](RendererControls[S]):
     out = settings.written_outputs()
     if (
       bool(self.per_world_fields & transform.PER_WORLD_FIELDS.keys())
-      and settings.outputs.shaded
+      and settings.outputs.has_color
       and out.hdr is None
     ):
       out = dataclasses.replace(out, hdr=internal_sqrt_hdr())
@@ -2377,19 +2399,24 @@ class Renderer[S](RendererControls[S]):
 
   def _auto_skip_eligible(self) -> bool:
     """K065: whether steady-state locked `AutoExposure` meter+solve launches can be skipped safely
-    (zero host syncs, guaranteed camera-cut safe because cameras are static and mounted)."""
+    (zero host syncs; allows static mounted cameras and static `mount=None` free cameras whose
+    pose, scene, and lights are unchanged)."""
     s = self.settings
-    return (
+    if not (
       s.auto_exposure()
       and s.exposure.adaptation == "locked"
       and not self._capture_disable_exposure_lock
-      and self._static_cameras_for_frame()
-      and "exposure.ev100" not in self.per_world_fields
+      and self._frame_static_poses
+      and not bool(self.per_world_fields & {"camera.fovy", "camera.pos", "camera.rot", "exposure", "exposure.ev100"})
       and self._active.ids is None
       and not self._capture_reset_seen
       and self._imaging is not None
       and self._imaging.auto is not None
-    )
+    ):
+      return False
+    if not self._has_free_cameras:
+      return True
+    return self._free_camera_static and self._frame_static_lights and not self._per_world_lights_or_env
 
   def _unlocked_skip_display(self) -> int:
     """The `Params.skip_display` value when display is not inlined via locked auto-exposure."""
@@ -2420,7 +2447,71 @@ class Renderer[S](RendererControls[S]):
       self._auto_locked = False
       self._changed()
 
-  def _run_imaging(self, frame: Frame) -> None:
+  def _cached_imaging_env(self, ctx: FrameContext[S], frame: Frame) -> kernel_structs.EnvironmentArrays:
+    """Caches `frame_structs.environment(ctx, frame)` across unchanged frames in `_run_imaging`."""
+    key: tuple[object, ...] = (
+      ctx.generation,
+      ctx.scene.texture_version,
+      id(frame.exposure),
+      id(frame.ambient),
+      id(frame.env_id),
+      id(frame.env_intensity),
+      id(frame.env_yaw),
+      id(frame.fog_color),
+      id(frame.fog_range),
+      id(ctx.tables.grading.look),
+      id(ctx.view_exposure),
+      id(ctx.gi),
+      id(ctx.local_probes),
+      id(ctx.background),
+    )
+    cached = self._imaging_env_cache
+    if cached is not None and cached[0] == key:
+      return cached[1]
+    env = frame_structs.environment(ctx, frame)
+    self._imaging_env_cache = (key, env)
+    return env
+
+  def _cached_imaging_source(
+    self,
+    *,
+    meter: bool,
+    kind: int,
+    buffers: Buffers,
+    frame: Frame,
+    lens_table: wp.array[kernel_structs.Lens, [int]],
+    placeholders: deferred.Placeholders,
+  ) -> deferred.Source:
+    """Caches `deferred.source(...)` across unchanged frames in `_run_imaging`."""
+    hdr_arr = buffers.flat.get("hdr")
+    key: tuple[object, ...] = (
+      kind,
+      id(hdr_arr),
+      id(frame.exposure),
+      id(lens_table),
+      id(self._tables.launch_worlds),
+      id(self._tables.world_skip),
+      id(placeholders),
+    )
+    cached = self._imaging_meter_src_cache if meter else self._imaging_src_cache
+    if cached is not None and cached[0] == key:
+      return cached[1]
+    src = deferred.source(
+      kind=kind,
+      flat=buffers.flat,
+      exposure=frame.exposure,
+      lens_table=lens_table,
+      worlds=self._tables.launch_worlds,
+      world_skip=self._tables.world_skip,
+      placeholders=placeholders,
+    )
+    if meter:
+      self._imaging_meter_src_cache = (key, src)
+    else:
+      self._imaging_src_cache = (key, src)
+    return src
+
+  def _run_imaging(self, frame: Frame, *, ctx: FrameContext[S] | None = None) -> None:
     """The deferred display over the frame's HDR image (`core/post/display/deferred.py`; none
     when off). When locked auto-exposure is the sole deferred stage, frame 0 meters and locks
     then flips `Params.skip_display = 2` so later frames write display RGB inline with zero
@@ -2442,35 +2533,34 @@ class Renderer[S](RendererControls[S]):
     hr_buffers = self._buffers
     trace_buffers = self._trace_buffers()
     trace_rig = self._trace_rig()
-    ctx = self.context()
+    if ctx is None:
+      ctx = self.context()
     out_tables = ctx.output_tables()
     hr_out = hr_buffers.struct(out_tables)
     lr_out = hr_out if trace_buffers is hr_buffers else trace_buffers.struct(out_tables)
     kind = deferred.source_kind(hr_buffers.layout)
-    src = deferred.source(
+    src = self._cached_imaging_source(
+      meter=False,
       kind=kind,
-      flat=hr_buffers.flat,
-      exposure=frame.exposure,
+      buffers=hr_buffers,
+      frame=frame,
       lens_table=self._rig.lens,
-      worlds=self._tables.launch_worlds,
-      world_skip=self._tables.world_skip,
       placeholders=im.placeholders,
     )
     if trace_buffers is hr_buffers:
       meter_src: deferred.Source | None = None
       meter_sizes: list[tuple[int, int]] | None = None
     else:
-      meter_src = deferred.source(
+      meter_src = self._cached_imaging_source(
+        meter=True,
         kind=deferred.source_kind(trace_buffers.layout),
-        flat=trace_buffers.flat,
-        exposure=frame.exposure,
+        buffers=trace_buffers,
+        frame=frame,
         lens_table=trace_rig.lens,
-        worlds=self._tables.launch_worlds,
-        world_skip=self._tables.world_skip,
         placeholders=im.placeholders,
       )
       meter_sizes = trace_rig.sizes
-    env = frame_structs.environment(ctx, frame)
+    env = self._cached_imaging_env(ctx, frame)
     depth_flat = hr_buffers.flat.get("depth")
     seg_flat = hr_buffers.flat.get("seg")
     depth_f32 = depth_flat if depth_flat is not None and depth_flat.dtype == wp.float32 else None
@@ -2835,6 +2925,9 @@ class Renderer[S](RendererControls[S]):
     self._exposure_locked_gen = -1
     self._auto_locked = False
     self._auto_locked_gen = -1
+    self._imaging_env_cache = None
+    self._imaging_src_cache = None
+    self._imaging_meter_src_cache = None
     self._capture_disable_exposure_lock = False
     self._svgf_displayed = False
     self._reset_id_mask = None

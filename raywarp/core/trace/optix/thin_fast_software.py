@@ -45,6 +45,7 @@ from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.output_layout import (
   OUT_ALBEDO,
   OUT_ALPHA,
+  OUT_ANY_COLOR,
   OUT_DEPTH,
   OUT_EMISSION,
   OUT_HDR,
@@ -578,11 +579,15 @@ def _make_sw_fast_pbr_cached(  # noqa: C901, PLR0915 (single-pass inline softwar
           saw_vl = True
           if out_on(out.bits, wp.static(OUT_RICH_AOVS)):
             _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, rad)
+          if not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
+            return
 
     if not saw_vl and hit.instance_id == -1:
       if wp.static(aov):
         if out_on(out.bits, wp.static(OUT_RICH_AOVS)):
           _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
+        if not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
+          return
       rad = bg_fn(env, p, worldid, direction, spread, True)
     elif not saw_vl:
       covered = 1.0
@@ -605,6 +610,8 @@ def _make_sw_fast_pbr_cached(  # noqa: C901, PLR0915 (single-pass inline softwar
           _write_rich_surface_aovs(
             out, worldid, adr, surf.base_color, normal, surf.perceptual_roughness, surf.metallic, emitted
           )
+        if not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
+          return
 
       # Non-traced ambient + optional Ambient Cube GI + split-sum IBL + clearcoat.
       ao_micro = surf.occlusion
