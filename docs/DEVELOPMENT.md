@@ -133,10 +133,14 @@ raywarp/
 The top-level packages form layers (`tests/contracts/test_import_cycles.py` `test_layers`):
 `_base`, `cache` < `settings` < `scene` < `core` < `randomize`, `formats` < `integrations` <
 `viewer`; the only upward import is a deferred one (the host scene's "flux as rendered" through
-the upload's light derivation, cycle C4). Inside `core`, a package is device code (the PTX list:
-`trace.rays`, `trace.accel`, `trace.optix.device`, `shade`, `post.{exposure, grading, display,
-temporal}`, `kernels`) or host code, never both; device code reads host modules only through the
-`HOST_ONLY` / `HOST_CONSTANTS` names of `kernel_code.py` (`tests/contracts/test_kernel_code.py`).
+the upload's light derivation, cycle C4). Inside `core`, a package is OptiX device code (the
+`PTX_PACKAGES` / `PTX_MODULES` lists of `kernel_code.py`: `trace.rays`, `trace.accel`,
+`trace.optix.device`, `shade`, `kernels`, plus small shared post helpers — plain-Warp post passes
+like `bloom`, `dof`, `sss`, `lut`, `deferred`, `history`, `auto` stay in `WARP_MODULES` so editing
+them never invalidates OptiX PTX) or host code, never both; device code reads host modules only
+through the `HOST_ONLY` / `HOST_CONSTANTS` names of `kernel_code.py`, and OptiX PTX caches key on
+AST-normalized `program_digest(scope)` (`"thin"` / `"fast"` / `"rich"` — tested by
+`tests/contracts/test_kernel_code.py`).
 
 Tests are in `tests/`, by area (section 5.1); the benchmark script in `benchmarks/`
 ([`benchmarks/README.md`](../benchmarks/README.md)); maintenance scripts in `tools/` (section 9).
@@ -207,8 +211,10 @@ The adapters:
   per Isaac camera: `render_batch` renders a group once) writing Isaac's (N, H, W, C) outputs
   (`contract.py`; in place for a camera alone), and
   Isaac's visual-material writes land in per-world color tables (`materials.py`).
-- **glTF** (`gltf/`): `rw.formats.gltf.load(path, cache=...)` converts the asset to a USD stage
-  (`to_usd.py`, also `raywarp convert`'s) kept by content hash, read by `rw.formats.usd.load`.
+- **glTF** (`gltf/`): `rw.formats.gltf.load(path, cache=...)` uses a direct Python-stdlib glTF 2.0 /
+  GLB reader (`loader.py`, Pillow only, parallel texture decode), cached by content hash; optional
+  `to_usd.py` (used by `raywarp convert` / `gltf.stage`) exports a USD stage when `raywarp[usd]` is
+  installed.
 
 Code two or more adapters use lives with what it is about: the image color-space default in
 `scene/images/colorspace.py` (`auto_colorspace`), USD prim path relations in `formats/usd/prim_paths.py`
@@ -336,17 +342,21 @@ built from the same shared `core/shade/` and `core/kernels/` building blocks (`s
 `lighting.py`, `reflections.py`, `ambient.py`, `layer.py`, `display.py`):
 
 - **OptiX Inline Fast & Rich** (`core/trace/optix/device/thin_fast_programs.py`,
-  `thin_fast_rich_programs.py`): four fixed pure-Python Warp OptiX PTX modules (`fast_pbr`, plus
-  three lazy companions `rich_refl`, `rich_glass`, `rich_spp`) cached by source hash and
-  specialized with OptiX bound values. `fast_pbr`, `rich_refl`, and `rich_spp` audit at
-  `0 B .local` / `0 call.uni` (`tools/ptx_audit.py`).
+  `thin_fast_rich_programs.py`): 9 pure-Python Warp OptiX PTX modules (`thin`, `thin_fast` opaque
+  core `-30.8%` + lazy `thin_fast_alpha`, `thin_fast_refl` + `thin_fast_bounce`, `K030` 2-launch
+  `thin_fast_glass_opaque` → `thin_fast_glass` + `thin_fast_glass_bounce`, and `thin_fast_spp`),
+  cached by AST-scoped `program_digest(scope)`, specialized with OptiX bound values (`thin_fast_glass`
+  cold bound compile `1.73 s`), and per-arch register caps (`sm_120` 64/96, `sm_89` 96/128). Every
+  single one of the 9 modules audits at **`0 B .local` / `0 vprintf` / `0 external call.uni`**
+  (`tools/ptx_audit.py`), with `FastLaunchParams = 7,272 B` and `RichLaunchParams = 7,456 B <= 7,680 B`.
 - **Software Inline Fast** (`core/trace/optix/thin_fast_software.py`,
-  `thin_fast_software_rich.py`): single-pass BVH traversal + PBR shading kernels
-  (`sw_fast_pbr_{prims,mesh,tex}`, plus lazy `sw_fast_pbr_{refl,glass}`) using a 6.4 KiB
-  shared-memory BVH stack at 64-thread blocks for non-RTX GPUs (A100 / H100 / H200) and CPUs.
+  `thin_fast_software_rich.py`): collapsed $2^{15} \to \le 3$ uber-variants per family (`1.93×`
+  faster cold compile), running at `SW_FAST_BLOCK_DIM = 256` (`0 B` SMEM BVH stack so 100% of
+  unified SMEM/L1 serves BVH nodes & triangles — `+26.1%` H200 / `+16.4%` A100 over `b=64`).
 - **Wavefront Thin-Trace** (`core/kernels/wf_primary.py`, `wf_secondary.py`, `wf_finalize.py`,
-  `wf_gi.py`, `thin_programs.py`): general chunked fallback (`~256 MiB` scratch budget) for
-  arbitrary combinations (SVGF, RTAO, `spp > 1` + glass, >16 lights on software, dim-1 flex).
+  `wf_gi.py`, `thin_programs.py`): unified `shade_primary`/`shade_layer` (`-46.5%` compile),
+  general chunked fallback (`~256 MiB` scratch budget, `>16.7M`-thread multi-chunk safe) for SVGF,
+  RTAO, budgeted `shadows.max_casters`, `spp > 1` + glass, and dim-1 flex.
 
 **How**: factories (`make_*`) compose `@wp.func` shading primitives across `shade/materials/`
 (OpenPBR 1.1.1 BRDF, layers, texture maps), `trace/rays/` (camera models, projections, ray

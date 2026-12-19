@@ -1,8 +1,6 @@
 # Settings
 
-Choose how a frame looks and what it costs. `rw.RenderSettings` holds every field, grouped by
-subsystem. Every entry point (Newton, Isaac Lab, MuJoCo Warp, mjlab, the viewer) uses the same
-default.
+In short: `rw.RenderSettings` holds every rendering knob, grouped by subsystem (`outputs`, `aa`, `shadows`, `lighting`, `gi`, `reflections`, `post`, `sensor`, …), with three built-in presets (`RenderSettings.fast()`, `RenderSettings.balanced()`, `RenderSettings.quality()`) plus opt-in pure-Warp **Neural TSR** (`aa.scale=0.5`, `aa.tsr="neural"`). Every entry point (Newton, Isaac Lab, MuJoCo Warp, mjlab, the viewer) shares the exact same defaults.
 
 ## Quick start
 
@@ -38,7 +36,7 @@ print(rw.RenderSettings().diff(fast))  # the fields that differ, as "group.field
 
 | Tier | Features | Determinism & noise | Best for |
 | --- | --- | --- | --- |
-| **Noise-Free Fast Robotics Tier** (default) | Ambient Cube GI, Linear Basis GI (`gi.basis=True`), Local Parallax Probes, Multi-Lobe HDRI, Contact AO, FXAA / TAA, AgX & PBR Neutral tone mapping, HDR Bloom, Height Fog, Masked Burley SSS, Thin-Walled Foliage, OpenPBR F82, Nested Dielectrics, Procedural DR / OBB Decals, Post DoF, Linear-HDR Motion Blur, 3D LUTs, HW CUDA BCn textures, LiDAR, 2D/3D BBoxes, `DynamicTexture` | Deterministic, noise-free (0 temporal bleed when `aa.mode!="taa"`) | RL / VLA training, high-FPS sim-to-real, batched data gen |
+| **Noise-Free Fast Robotics Tier** (default) | Ambient Cube GI (`gi.basis=False`), Linear Basis GI (`gi.basis=True`), Local Parallax Probes, Multi-Lobe HDRI, Pre-TAA Contact AO, FXAA / TAA-16 / Neural TSR, AgX Punchy & PBR Neutral tone mapping, `K007` Fused HDR Bloom, Height Fog, Masked Burley SSS, Thin-Walled Foliage, OpenPBR 1.1.1 (F82 + `coat_darkening`), Nested Dielectrics, Procedural Weathering & OBB Decals, Post DoF, Linear-HDR Motion Blur, 3D LUTs, HW CUDA BCn textures, LiDAR, 2D/3D BBoxes, `DynamicTexture` | Deterministic, noise-free (0 temporal bleed when `aa.mode!="taa"`) | RL / VLA training, high-FPS sim-to-real, batched data gen |
 | **Opt-In Stochastic + SVGF Tier** | 1-spp RTAO (`lighting.rtao=True`), VNDF Glossy Reflections (`reflections.mode="vndf"`), Thin-Lens Ray DoF (`post.dof_mode="ray"`), SVGF temporal-spatial denoiser (`post.denoiser="svgf"`) | Per-world `r.reset_worlds(ids)` resets SVGF, TAA/TSR, RTAO, exposure, GI relight & sensor noise cleanly | Cinematic evals, photoreal demos |
 
 ## Choose settings for your task
@@ -133,7 +131,9 @@ assert rw.RenderSettings().replace(rw.FAST).diff(outdoor_fast) == {"gi.enabled":
 Additional looks are plain field overrides over the defaults:
 
 <!-- SHOWCASE: settings/recipes.webp (docs/assets/SHOTS.md) -->
-![unlit, FAST, default, quality](assets/settings/recipes.webp)
+![Four-preset showcase with live FPS/ms: FAST, BALANCED, BALANCED + Neural TSR 0.5x, QUALITY](assets/settings/recipes.webp)
+
+For side-by-side 1080p motion across all four presets, see the [4-Preset Comparison Reel (1080p MP4)](assets/gallery/configs_compare_1080p.mp4) ([preview](assets/gallery/configs_compare_1080p.webp)).
 
 ```python
 # Shape and color, no lighting cues: base color x texture x instance color, plus emission.
@@ -278,40 +278,58 @@ motion), the render takes the geometry-only kernel. What each output holds and c
     Call per-world `r.reset_worlds(ids)` on episode resets to clear TAA history deterministically;
     hard camera cuts (`>=90°` flip or `>2×` `fovy` jump) are also detected and reset automatically
     on the GPU with zero host syncs.
-- **Opt-in Temporal Super-Resolution (`aa.scale`, `aa.tsr`, run time):** requires `aa.mode="taa"`
-  and `aa.spp=1`. Native `1:1` (`aa.scale=1.0, aa.tsr="off"`) remains the untouched default in
-  every preset (`FAST`, `BALANCED`, `QUALITY`, and `RenderSettings()`).
+- **Opt-in Temporal Super-Resolution (`aa.scale`, `aa.tsr`, run time):** wired end-to-end inside
+  `Renderer` (`aa.mode="taa"` and `aa.spp=1` required). Native `1:1` (`aa.scale=1.0, aa.tsr="off"`)
+  remains the untouched default in every preset (`FAST`, `BALANCED`, `QUALITY`, and
+  `RenderSettings()`).
   - `aa.scale: float = 1.0` (in `(0, 1]`): internal render-scale factor. `0.67` (`720p -> 1080p`)
     is the crisp quality sweet spot (`1.44×` faster @ 1080p); `0.5` (`540p -> 1080p` or
-    `512² -> 1024²`) gives maximum speed (**`2.84×` E2E speedup and `-655 MB` VRAM** at
-    `128w × 1024²` RL, `2.80×` and `-367 MB` at `64w × 1024²`, `1.87×` / `789 FPS` at 1080p on
-    RTX PRO 6000).
+    `512² -> 1024²`) gives maximum speed — end-to-end on RTX PRO 6000 (`BALANCED`):
+    **`1,627 FPS` (`0.615 ms`, `1.82×` faster, `45.40 dB`)** on `apartment` 1080p,
+    **`12,397 img/s` (`41.30 ms`, `2.39×` faster, `33.65 dB`)** on Franka `512² × 512w`, and
+    **`2.84×` / `-655 MB` VRAM** at `128w × 1024²` RL.
   - `aa.tsr: "off" | "analytic" | "neural"` (default `"off"`):
     - `"analytic"` (`0 B` weights): pure-math `V0` analytic TSR (`0.134 ms` pass @ `540p -> 1080p`).
     - `"neural"` (**`2,384 B`** FP16 `V2-half` weights): pure-Warp Arm-NSS-Lite half-LR recurrent
       TSR trained from scratch under Apache-2.0 — **zero PyTorch or ONNX dependency**, `0 B .local`
-      / `0 call.uni` PTX, CUDA-graph safe, `0.179 ms` pass @ `540p -> 1080p`. Verified on **11/11
-      strictly unseen OOD domains** (`-8.3%` to `-24.3%` `VAL_SCORE`, `+0.47` to `+1.78 dB` PSNR,
-      `+2.36` to `+4.30 dB` `tPSNR` over `"analytic"`), including ~155° Double-Sphere fisheye,
-      216-light night halls, 2M-tri mechanical CAD, cutout forest canopies, moving lights on 100%
-      static geometry (zero motion vectors), and partial RL episode resets (bit-exact `0.0`
-      isolation of unreset worlds).
+      / `0 call.uni` PTX, CUDA-graph safe, `0.179 ms` pass @ `540p -> 1080p`. Delivers
+      **`+3.53` to `+4.54 dB`** sharper silhouettes than `"analytic"` end-to-end and passes
+      **11/11 strictly unseen OOD domains** (`-8.3%` to `-24.3%` `VAL_SCORE`, `+2.36` to `+4.30 dB`
+      `tPSNR`), including ~155° Double-Sphere fisheye, 216-light night halls, 2M-tri CAD, cutout
+      forest canopies, moving lights on static geometry, and partial RL episode resets (bit-exact
+      `0.0` isolation of unreset worlds).
   - **Honest trade-offs:** opt-in only (native `1:1` stays default in every preset); needs ~4–8
     frames to converge temporally after hard camera cuts or `r.reset_worlds(...)` episode resets;
     and fine sub-pixel text or 1-px wires at `0.5×` are softer than native `1:1` TAA due to `4×`
     fewer primary rays (prefer `aa.scale=0.67` when micro-text legibility matters).
 
+```python
+tsr_neural = rw.RenderSettings.balanced().replace(**{"aa.scale": 0.5, "aa.tsr": "neural"})
+tsr_quality = rw.RenderSettings.balanced().replace(**{"aa.scale": 0.67, "aa.tsr": "neural"})
+tsr_neural.check()
+tsr_quality.check()
+assert tsr_neural.aa.mode == "taa" and tsr_neural.aa.scale == 0.5 and tsr_neural.aa.tsr == "neural"
+```
+
 <!-- SHOWCASE: settings/aa.webp (docs/assets/SHOTS.md) -->
-![Anti-aliasing: aa.spp=1, aa.post (FXAA), aa.spp=2 (2x crops)](assets/settings/aa.webp)
+![Anti-aliasing comparison: 1 SPP, TAA-16, Neural TSR 0.5x, 2x2 SPP](assets/settings/aa.webp)
+
+<!-- SHOWCASE: settings/tsr_compare_zoom.webp (docs/assets/SHOTS.md) -->
+![Native TAA vs Neural TSR 0.5x vs Analytic TSR 0.5x with 4x zoom crops](assets/settings/tsr_compare_zoom.webp)
 
 **`shadows`.** One shadow ray per light per sample, for the `max_casters` strongest casters of each
 point. The others are scaled by the traced ones' visibility.
 
+- `shadows.max_casters` (`int | None`, default `4`, `2` in `FAST`, `8` in `QUALITY`): strictly
+  enforced across both OptiX and Software BVH backends (multi-light budgeted scenes route cleanly
+  to Wavefront when `max_casters` caps the active lights, while unbudgeted 1–4 light scenes stay on
+  inline fast/rich). Set `shadows.max_casters=None` to trace every shadow-casting light.
 - `samples > 1` samples soft shadows over the light's size. Ray cost grows with the count.
 - Area lights, sized suns and bulbs use fixed targets: the light's center at one sample (a hard
   shadow), else points of one low-discrepancy sequence, each pixel taking its own run of it. Next
   pixels sample complementary parts of the light, so the leftover noise is fine-grained and a
-  downsample or the eye averages it away.
+  downsample or the eye averages it away. Hard `s=1` area-light shadows handle horizon-straddling
+  lights cleanly with no self-shadow banding.
 - Instances marked `primvars:doNotCastShadows` (USD) cast no shadow, and lights with
   `inputs:shadow:enable = 0` are never shadowed.
 - `enabled=False` is the largest single saving of a lit render after reflections.
@@ -332,17 +350,19 @@ to points of the light. They replace the render's own shadow of that light (hard
 
 `shadows.filter` (`"off"` default, `"penumbra"` in `BALANCED` and `QUALITY`, run time) runs a
 compact `12 B/px` (`-40%` VRAM, saving `1.07 GB` @ `512w × 512²` and `4.29 GB` @ `512w × 1024²`)
-blocker-distance penumbra soft-shadow filter. Promoting `QUALITY` to `samples=2` + `filter="penumbra"`
+blocker-distance penumbra soft-shadow filter with tangent-plane depth rejection and full opaque
+blocker distance (`t_blk`) contact-hardening even in glass scenes (while keeping refractive glass
+layers free of 1-SPP blue-noise stipple). Promoting `QUALITY` to `samples=2` + `filter="penumbra"`
 beats legacy `samples=4` in both speed (`1.21×–1.52×` across 18 configs, zero regressions) and
 Frame-0 SSIM/PSNR.
 
 `shadows.temporal_compaction` (`bool = False`, run time, opt-in) classifies pixels into
-`AWAY / EDGE / SETTLED` shadow states with zero-lag dynamic guardrails (`66.4–100 dB` across rapid
-light swings, sudden on/off switches, and fast 6-DOF robot arms). On static and moderate-motion
-`QUALITY` workloads it delivers **`1.35×–2.18×`** shadow/frame speedup (`1.55×–2.18×` with
-`samples=2 + penumbra`, `1.08×–1.63×` with `samples=4`). It remains `False` by default because
-compaction state allocates `32 B/px` when enabled and simple 1-ray `BALANCED` scenes can add
-`+2–6%` memory-traffic overhead.
+`AWAY / EDGE / SETTLED` shadow states using 3-consecutive-frame `vec2ui` hysteresis, per-pixel
+phase jitter, and zero-lag dynamic guardrails covering moving lights, deformables, visibility
+toggles, and light-range changes (`66.4–100 dB`). On static and moderate-motion `QUALITY` workloads
+it delivers **`1.35×–2.18×`** shadow/frame speedup (`1.55×–2.18×` with `samples=2 + penumbra`,
+`1.08×–1.63×` with `samples=4`). It remains `False` by default because compaction state allocates
+`32 B/px` when enabled and simple 1-ray `BALANCED` scenes can add `+2–6%` memory-traffic overhead.
 
 `shadows.translucent` lets shadow rays through translucent casters, attenuated by each caster's
 transmittance once. It is free where a ray meets none.
@@ -365,9 +385,13 @@ transmittance once. It is free where a ray meets none.
 <!-- SHOWCASE: settings/contact_ao.webp (docs/assets/SHOTS.md) -->
 ![lighting.contact_ao off / on](assets/settings/contact_ao.webp)
 
-`lighting.contact_ao` (0 = off, up to 1) darkens the static scenery's indirect light around moving
-objects: a robot's links, grasped or randomised objects. The GI probes do not see those objects.
+`lighting.contact_ao` (`0` = off, up to `1`; `0.35` in `BALANCED`, `0.5` in `QUALITY`) darkens the
+static scenery's indirect light around moving objects: a robot's links, grasped or randomised
+objects. The GI probes do not see those objects.
 
+- **Pre-TAA linear-HDR execution:** Contact AO runs *before* TAA-16 / Neural TSR in linear HDR
+  space so dynamic contact shadows under moving robot fingers and wheels stay rock-solid without
+  temporal shimmer or ghosting.
 - Each moving instance is a box proxy (spheres stay spheres), posed every frame.
 - The occlusion is analytic: deterministic, no noise, no history.
 - It adds a planar depth output if none is requested. The moving objects themselves are not darkened.
@@ -396,10 +420,13 @@ surface unoccluded; the GI probes keep the sky out of rooms.
   shininess 0.5 is roughness 0.5: no ray. A mirror needs a low roughness.
 
 <!-- SHOWCASE: settings/reflections.webp (docs/assets/SHOTS.md) -->
-![reflections.enabled off / on](assets/settings/reflections.webp)
+![Reflections Off vs Compacted 2-Pass Reflections On](assets/settings/reflections.webp)
 
 **`transparency`.** Translucent layers composited front to back, up to `max_layers` (run time; a
-change re-bakes GI). Compiled in only when the scene has something translucent.
+change re-bakes GI). Compiled in only when the scene has something translucent. On OptiX,
+transmissive scenes use the **`K030` 2-launch opaque-first glass split** (`1.47×` sm_120 / `2.08×`
+L4, bit-exact `MAE = 0.0000`), shading all opaque pixels at lean register pressure and compacting
+only glass pixels into Pass 1B.
 
 - `enabled=False` renders every surface opaque with the same kernels.
 - Past the budget, the last surface shows the background along the ray through its
@@ -411,16 +438,17 @@ domain randomisation:
 
 ![Global illumination modes: Ambient Cube vs Linear Basis GI](img/gi_modes.svg)
 
-- **`gi.mode="ambient_cube"`** (default, noise-free): shared irradiance probes baked from static
-  scenery (~0.5 m spacing, 256 rays, 8 bake updates). Worlds with equal lights, materials and
-  environment share one probe set; a few variants get one set each; continuous randomisation shares
-  one set, tinted per world. Memory: +0.3 GiB for 512 worlds.
-- **`gi.basis=True`** (Linear Basis GI, noise-free): pre-bakes per-light and environment basis
-  slabs once and combines per-world light intensities, colours, on/off states and skies via
-  `O(nbasis)` GPU FMA ops with **zero relight rays per frame** (ideal for 64+ world lighting DR).
+- **Ambient Cube (`gi.basis=False`, default, noise-free):** shared SVOPP irradiance probes + HW-3D
+  AO baked from static scenery (~0.5 m spacing, 256 rays, 8 bake updates). Worlds with equal
+  lights, materials and environment share one probe set; a few variants get one set each;
+  continuous randomisation shares one set, tinted per world. Memory: +0.3 GiB for 512 worlds.
+- **Linear Basis GI (`gi.basis=True`, noise-free):** pre-bakes unit per-light and environment basis
+  slabs once (respecting the probe VRAM budget) and combines per-world light intensities, colours,
+  on/off states and skies via `O(nbasis)` GPU FMA ops with **zero relight rays per frame** (ideal
+  for 64+ world lighting DR).
 
 <!-- SHOWCASE: settings/gi.webp (docs/assets/SHOTS.md) -->
-![gi.enabled off / on](assets/settings/gi.webp)
+![Photorealistic sunlit interior: GI Off vs SVOPP GI On](assets/settings/gi.webp)
 
 `gi.relight` (run time) decides when a continuously randomised world is re-lit by rays:
 
@@ -441,7 +469,7 @@ transform:
 | field | what |
 | --- | --- |
 | `tone_mapper` | `"pbr_neutral"` (default, keeps base colors), `"agx"` (Blender 4.0+ **AgX Punchy** look: crisp contrast & clean highlight desaturation without blue-to-purple skew, 0 extra FLOPs), `"aces_rtx"` (Omniverse RTX ACES approximation), `"aces"`, `"clamp"` |
-| `bloom_strength`, `bloom_threshold`, `bloom_knee` | additive soft-knee HDR bloom pyramid before tone mapping (`bloom_strength=0.0` off by default; `0.08` in `QUALITY`). Defaults `bloom_threshold=1.6, bloom_knee=0.2` extract zero energy below `1.28` exposed linear HDR — eliminating haze on diffuse surfaces and normal skyboxes (`-7.6×` global haze) while keeping crisp halos on super-white HDR emitters |
+| `bloom_strength`, `bloom_threshold`, `bloom_knee` | additive soft-knee HDR bloom pyramid before tone mapping with **`K007` fused bottom-mip turnaround** (`-6.8%` to `-7.0%`, `0.233 ms` @ 1080p, `MAE=0.0`; `bloom_strength=0.0` off by default; `0.08` in `QUALITY`). Defaults `bloom_threshold=1.6, bloom_knee=0.2` extract zero energy below `1.28` exposed linear HDR — eliminating haze on diffuse surfaces and normal skyboxes (`-7.6×` global haze) while keeping crisp halos on super-white HDR emitters |
 | `sss_strength`, `sss_width`, `sss_falloff` | screen-space masked separable Burley subsurface scattering (`0.0`: off; masked in Stage 2 to SSS materials only) |
 | `dof_aperture`, `dof_focus_distance`, `dof_max_coc`, `dof_mode` | thin-lens Depth of Field / Bokeh (`0.0`: off). `dof_mode="post"` runs noise-free tiled linear-HDR Karis-weighted gather Bokeh; `dof_mode="ray"` traces thin-lens primary rays (opt-in stochastic tier) |
 | `denoiser`, `svgf_passes`, `svgf_alpha` | `"off"` (default) or `"svgf"` (temporal-spatial variance-guided a-trous wavelet denoiser on linear HDR; 1–5 passes). Reset per world with `r.reset_worlds(ids)` |

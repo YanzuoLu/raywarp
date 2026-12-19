@@ -1,7 +1,6 @@
 # Data generation over many scenes
 
-Render hundreds of different scenes one after another, randomise each for a few episodes, and
-save the frames to disk without slowing the render loop. Costs are measured on 35 scenes.
+In short: iterate cleanly over hundreds of scenes with zero steady-state recompiles, overlap `.rayw` host loads on a worker thread, and stream batches to disk via a pinned readback ring (`56.4 GB/s` PCIe Gen5 D2H, `30.8×` faster than pageable `.numpy()`). Costs below are measured across 35 scenes.
 
 ## Quick start
 

@@ -1,9 +1,6 @@
 # Robotics recipes
 
-Patterns for training pipelines: observations in torch with no copy, the outputs a policy can
-read, point clouds, batched GPU LiDAR, 2D/3D bounding boxes, camera ISP & sensor effects, lean
-simulator/benchmark adapters (AirSim, OpenFlyV2, RoboLab, CPU MuJoCo / `robosuite` / `dm_control`),
-one CUDA graph per step and skipping finished episodes.
+In short: practical GPU patterns for robot learning — zero-copy PyTorch/JAX observations, all 18 perception & material AOVs, point clouds, batched GPU LiDAR (`1.38–1.53 B rays/s`), 2D/3D bounding boxes, camera ISP & depth sensors, simulator/benchmark adapters (AirSim, OpenFlyV2, RoboLab, CPU MuJoCo / `robosuite` / `dm_control`), fused physics+render CUDA graphs, and active-world batch masking.
 
 ## Quick start
 
@@ -118,7 +115,9 @@ Ask for exactly the images the policy reads. `rw.Outputs` has one field per outp
 when requested, `None` otherwise. Only requested outputs are allocated and written.
 
 <!-- SHOWCASE: robotics/outputs.webp (docs/assets/SHOTS.md) -->
-![Every output of one frame](assets/robotics/outputs.webp)
+![12-tile perception and material AOV grid on the Franka sunlit atelier](assets/robotics/outputs.webp)
+
+See all synchronized cameras and perception AOVs in motion: [Multi-Camera & Perception AOVs (1080p MP4)](assets/gallery/multicam_outputs_1080p.mp4) ([preview](assets/gallery/multicam_outputs_1080p.webp)).
 
 ```python
 outputs = rw.Outputs(

@@ -102,36 +102,36 @@
 
   <rect class="box gpu" x="32" y="238" width="172" height="72" rx="8"/>
   <text class="t" x="118" y="261">6. backend.refit</text>
-  <text class="s" x="118" y="279">world BVH / OptiX IAS</text>
-  <text class="s" x="118" y="295">(cadence rebuild)</text>
+  <text class="s" x="118" y="279">BVH / IAS + zero-sync</text>
+  <text class="s" x="118" y="295">in-place GPU LightBVH</text>
 
   <path class="e" d="M204,274 H221"/>
 
   <rect class="box gpu" x="223" y="238" width="172" height="72" rx="8"/>
-  <text class="t" x="309" y="261">7. SVOPP GI &amp; grid</text>
-  <text class="s" x="309" y="279">Ambient Cube / Basis GI,</text>
+  <text class="t" x="309" y="261">7. SVOPP / Basis GI</text>
+  <text class="s" x="309" y="279">Ambient / Basis (0 ray),</text>
   <text class="s" x="309" y="295">light grid (on change)</text>
 
   <path class="e" d="M395,274 H412"/>
 
   <rect class="box trace" x="414" y="238" width="172" height="72" rx="8"/>
   <text class="t" x="500" y="261">8. adaptive launch</text>
-  <text class="s" x="500" y="279">OptiX inline / SW inline</text>
-  <text class="s" x="500" y="295">or thin_wavefront</text>
+  <text class="s" x="500" y="279">OptiX K030 / SW (&lt;=3)</text>
+  <text class="s" x="500" y="295">&gt;16.7M multi-chunk</text>
 
   <path class="e" d="M586,274 H603"/>
 
   <rect class="box gpu" x="605" y="238" width="172" height="72" rx="8"/>
   <text class="t" x="691" y="261">9. post &amp; display</text>
-  <text class="s" x="691" y="279">TAA-16, Auto EV, AgX,</text>
-  <text class="s" x="691" y="295">3D LUT, Camera ISP</text>
+  <text class="s" x="691" y="279">Contact AO → TAA/TSR,</text>
+  <text class="s" x="691" y="295">K007 Bloom, AgX, ISP</text>
 
   <path class="e" d="M777,274 H794"/>
 
   <rect class="box gpu" x="796" y="238" width="172" height="72" rx="8"/>
   <text class="t" x="882" y="261">10. validation</text>
-  <text class="s" x="882" y="279">1 kernel, 8 bytes async</text>
-  <text class="s" x="882" y="295">to pinned host memory</text>
+  <text class="s" x="882" y="279">1 kernel, 8 B async</text>
+  <text class="s" x="882" y="295">pinned D2H (56 GB/s)</text>
 
   <!-- Clean dashed 1-frame-late feedback corridor at y=84 (strictly below Stage A header y=62 and above boxes y=104) -->
   <path class="fb" d="M968,274 H984 V84 H309 V102"/>

@@ -1,8 +1,6 @@
 # Dataset generation: every knob and ground truth
 
-What a dataset generator (SLAM, 3D reconstruction, 3D learning, robotics) can vary with Raywarp,
-at which granularity, and the ground truth it can export. How to declare and write the per-world
-tables is on [domain randomisation](domain_randomisation.md).
+In short: the complete reference of every randomisation knob (camera, object, material, light, environment, GI, ISP) with its granularity (`W`/`C`/`R`/`F`) and every on-device ground-truth export (`depth`, `normal`, `NOCS`, `camera_info`, `seg`/`semantic`, `motion`, 2D/3D `bounding_boxes`, `point_cloud`, `LidarSensor`). How to declare and write per-world tables: [domain randomisation](domain_randomisation.md).
 
 ## Quick start
 
@@ -113,7 +111,7 @@ trip, and a captured CUDA graph keeps replaying.
 | texture swap, UV offset / rotation, hue, contrast, repeat | `material=["texture", "tex_variation", "tex_affine", "tex_repeat"]`, `rw.randomize` | W F | among the scene's textures; no texture copy |
 | live runtime GPU textures | `rw.DynamicTexture`, `rw.DynamicTextureBank` | R F | in-place `wp.array` / zero-copy `torch.Tensor` updates with GPU mipmaps (CUDA-graph safe) |
 | projected OBB decals | `rw.make_decal`, `r.set_decals(decals)` | W F | 16x16 tile-binned linear-HDR decals: `(K,)` shared or `(nworld, K)` per world, in-place graph-safe |
-| procedural weathering & anti-tiling | `SurfaceExt` (`dirt_amount`, `edge_wear`, `wetness`, triplanar, hex-tiling) | R | noise-free curvature/cavity/slope weathering & world-space triplanar / hex-tiling |
+| procedural weathering | `SurfaceExt` (`dirt_amount`, `edge_wear`, `wetness`) | R | noise-free curvature/cavity/slope weathering (`LayerFlag.PROCEDURAL_DR`, zero cost when inactive) |
 
 ### Lighting and scene
 
@@ -124,7 +122,7 @@ trip, and a captured CUDA graph keeps replaying.
 | light type, area shape and size | `light=["type", "shape", "size", "axis"]` | W F | the extra light code is picked at construction |
 | shadows per light | `light=["cast_shadow"]` | W F | shadow quality: R |
 | fog & height haze | `PerWorld(env=["fog.color", "fog.range"])`, `atmosphere.height_falloff` | W / R F | uniform distance fog + vertical exponential height fog |
-| GI (Ambient Cube & Linear Basis GI) | `gi.mode`, `gi.basis=True` | W | `gi.basis=True`: noise-free **0 relight rays** for 64+ world lighting/sky DR ([below](#gi-under-randomisation-per-frame-or-per-episode)) |
+| GI (Ambient Cube & Linear Basis GI) | `gi.basis=False` (default) / `gi.basis=True` | W | `gi.basis=True`: unit per-light/env slabs, noise-free **0 relight rays** for 64+ world lighting/sky DR ([below](#gi-under-randomisation-per-frame-or-per-episode)) |
 | another scene | a new Renderer: nothing compiles | | 0.25-0.65 s warm switch ([data generation](datagen.md)) |
 | several scenes in one batch | not available: one scene per Renderer | | pool the objects and switch them with `visible` |
 

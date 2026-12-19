@@ -1,5 +1,20 @@
 # Demo gallery
 
+In short: 1080p studio-lit photorealism and multi-robot action reels, real-scene 1080p showcases, and runnable demo scripts from [`examples/demos/`](../examples/demos/). Click any animated WebP preview to play its 1080p MP4; full-resolution 1080p/1440p archival masters live in the [Hugging Face assets bucket](https://huggingface.co/buckets/blanchon/raywarp-assets/tree/docs_v2).
+
+## Wave-6 Studio Photorealism & Multi-Robot Action Reels
+
+Recorded at 1920×1080 on NVIDIA RTX PRO 6000 Blackwell (`sm_120`, OptiX `K030` 2-launch opaque+glass, SVOPP GI, Pre-TAA Contact AO, `K007` fused bloom, pure-Warp Neural TSR). Click any animated WebP preview for the full 1080p MP4:
+
+| | |
+| :-: | :-: |
+| [![Hero Studio Showcase Reel](assets/gallery/hero_showcase_reel.webp)](assets/gallery/hero_showcase_reel.mp4)<br>**Hero Studio Showcase Reel (1080p)**<br>Edited montage spanning the sunlit Franka atelier, multi-robot interior, 64-world domain randomisation, and OpenPBR glass/materials. | [![Franka Robot Atelier Action](assets/gallery/robot_atelier_action.webp)](assets/gallery/robot_atelier_action.mp4)<br>**Franka Panda Sunlit Atelier Action**<br>Live articulated pick-and-place under physical sun-and-sky lighting, Pre-TAA Contact AO, SVOPP GI, and glossy workbench reflections. |
+| [![Multi-Robot Interior Showcase](assets/gallery/multi_robot_showcase.webp)](assets/gallery/multi_robot_showcase.mp4)<br>**Multi-Robot Interior Showcase**<br>Coordinated manipulators and mobile robots in a furnished architectural interior with refractive glassware (`K030`, 218.5 FPS) and soft penumbra shadows. | [![FAST vs BALANCED vs Neural TSR vs QUALITY 1080p](assets/gallery/configs_compare_1080p.webp)](assets/gallery/configs_compare_1080p.mp4)<br>**4-Preset Side-by-Side Comparison (`1080p`)**<br>Live synchronized `FAST` · `BALANCED` · `BALANCED + Neural TSR 0.5×` · `QUALITY` comparison with frame times and visual detail. |
+| [![Dynamic Lighting & SVOPP GI 1080p](assets/gallery/dynamic_lighting_gi_1080p.webp)](assets/gallery/dynamic_lighting_gi_1080p.mp4)<br>**Dynamic Lighting, Sun Sweep & SVOPP / Basis GI**<br>Moving sun, LTC area fixtures, and live color-temperature shifts with zero-sync GPU `LightBVH.refit` and leak-free SVOPP GI bounce. | [![Multi-Camera & 18 Perception AOVs 1080p](assets/gallery/multicam_outputs_1080p.webp)](assets/gallery/multicam_outputs_1080p.mp4)<br>**Multi-Camera Rig & Perception AOVs (`1080p`)**<br>Synchronized wrist/overhead/side views exporting RGB, planar depth, shading normals, instance/semantic masks, NOCS, and optical flow in one launch. |
+| [![High-Quality Domain Randomisation](assets/gallery/domain_randomisation_hq.webp)](assets/gallery/domain_randomisation_hq.mp4)<br>**High-Quality Batched Domain Randomisation**<br>Per-world PBR materials, lighting, HDRI skies, 3D LUT banks, and camera rigs re-randomised every episode with 0 recompiles and zero-sync `r.reset_worlds()`. | |
+
+> **Full-resolution 1080p/1440p masters:** Uncompressed/high-bitrate archival videos and stills are hosted on Hugging Face at [`blanchon/raywarp-assets/tree/docs_v2`](https://huggingface.co/buckets/blanchon/raywarp-assets/tree/docs_v2).
+
 ## 1080p real-scene showcase (RTX PRO 6000, `BALANCED` TAA-16 + SVOPP GI)
 
 | | |

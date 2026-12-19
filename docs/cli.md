@@ -19,14 +19,14 @@ raywarp view helmet.rayw                                        # prints the vie
 | command | what |
 | --- | --- |
 | `raywarp info [--device cuda]` | prints the GPU, compute capability, RT cores, NVIDIA driver, OptiX status, Warp version, the traversal `"auto"` picks, and cache paths |
-| `raywarp warmup [--device cuda:0 --backend auto\|optix\|software --rich]` | compiles and caches the fixed inline fast kernels (`thin_fast` or `sw_fast_pbr_*`, plus `--rich` reflection/glass/SPP companions) into `~/.cache/raywarp` and `~/.cache/warp` with per-kernel timings |
+| `raywarp warmup [--device cuda:0 --backend auto\|optix\|software --rich]` | compiles and caches `thin_wavefront`, `thin_fast`, post kernels (`fxaa`, `tsr`, `decals`), and (with `--rich`) `rich_refl` / `K030` `rich_glass` / `rich_spp` (or parallelized `sw_fast_pbr_*`) with canonical bound words and per-arch register caps into `~/.cache/raywarp` and `~/.cache/warp` |
 | `raywarp view [SCENE ...] [--scenes-dir DIR]` | launches the [web viewer](#web-viewer) for `.rayw`, USD, glTF, and MJCF files |
 | `raywarp record SCENE OUT.mp4 [--frames 150 --fps 30 --size 1024x576 --worlds 1 --orbit 360 --settings default\|fast]` | renders an MP4 with the camera orbiting the scene's opening view; multiple worlds render as a mosaic ([recording](recording.md)) |
 | `raywarp convert IN.gltf OUT.usdc` | converts a glTF 2.0 asset (`.gltf` / `.glb`) to a USD stage (`.usd` / `.usda` / `.usdc`) for external USD tools (needs `raywarp[gltf,usd]`; direct loading via `rw.formats.gltf.load` reads glTF directly without USD) |
 | `raywarp convert IN.glb OUT_DIR/NAME.xml [--scale S --normalize SIZE]` | converts a glTF asset to a visual-only MJCF model with meshes and textures beside it (needs `raywarp[gltf,mujoco]`) |
 | `raywarp prepare IN.usd [-o OUT.rayw]` | bakes a USD stage into a `.rayw` binary scene file that `rw.Scene.load` maps in milliseconds |
 | `raywarp cache info` | prints `$RAYWARP_CACHE_DIR` and the size of each local cache |
-| `raywarp cache prune --max-gb N` | deletes the least recently used cache entries until the cache fits ([disk caches](performance.md#disk-caches)) |
+| `raywarp cache prune --max-gb N` | LRU-prunes bakes, textures, PTX, conversions, `.rayw`, `mdl/*.npy`, and `code-*.json` until the cache fits ([disk caches](performance.md#disk-caches)) |
 
 ## `raywarp warmup`
 

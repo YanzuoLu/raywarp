@@ -1,6 +1,6 @@
 # Features
 
-A short tour of what Raywarp does, with pictures. Each section links to the page with the details.
+In short: a visual tour of Raywarp — batched multi-world ray tracing, 3 presets + opt-in Neural TSR, 18 AOVs, GPU LiDAR, OpenPBR 1.1.1 materials & liquid meshing, camera models & ISP, and native simulator adapters. See the [Demo gallery](gallery.md) for 1080p photorealistic studio & multi-robot action reels.
 
 ![Raywarp takes scenes from Newton, USD, MuJoCo Warp, mjlab, Isaac Lab and glTF and renders them into device arrays](img/integrations.svg)
 
@@ -37,21 +37,26 @@ MuJoCo Warp, mjlab, Isaac Lab and plain USD / glTF files have a snippet like thi
 - **Batched.** One call renders every world and camera. Static scenery is stored once for all
   worlds (12 B/v packed verts, optional HW CUDA BC1/4/5/7 textures). Only what moves or is
   randomised gets a copy per world.
-- **Fast & zero steady-state recompile.** 100% pure-Python NVIDIA Warp split-PTX JIT (`fast_pbr`,
-  lazy `rich_{refl,glass,spp}`, `sw_fast_pbr_*`, and `thin_wavefront`) compiles once into local
-  source-hashed disk caches (`raywarp warmup`) with **0 recompiles** across scenes, resolutions,
-  AOVs, and runtime settings. OptiX on RT-core GPUs (up to 51.6k img/s at 512² × 512w), optimized
-  Software BVH on A100 / H100 / H200 (12.3k img/s at 512² × 512w). Physics + render fit in one CUDA
-  graph.
-- **Three built-in presets & two rendering tiers.** `RenderSettings.fast()`,
-  `RenderSettings.balanced()` (default noise-free PBR + **TAA-16** + **SVOPP GI & HW-3D AO** +
-  Linear Basis GI with 0 relight rays + Local Probes + Multi-Lobe HDRI + Contact AO + PBR Neutral),
-  and `RenderSettings.quality()` (**AgX** + TAA-16 + sun-shadowed reflections + Contact AO + HDR
-  bloom), plus an **Opt-In Stochastic + SVGF Tier** (RTAO, VNDF glossy reflections, Ray DoF, >32-light
-  BVH RIS) with per-world `reset_history(mask)` determinism.
-- **Physically based.** OpenPBR Surface 1.1.1 (F82 conductor Fresnel, nested dielectrics,
-  thin-walled foliage, multi-UV, procedural weathering, geometric displacement) across MJCF,
-  UsdPreviewSurface, MDL, MaterialX (with direct pxr reader), and direct stdlib glTF 2.0 / GLB.
+- **Fast & zero steady-state recompile.** 100% pure-Python NVIDIA Warp split-PTX JIT (`thin_fast` +
+  lazy alpha, `K030` 2-launch opaque-first `rich_glass` at **`1.47–2.08×`** and **`1.73 s`** cold
+  bound compile, `rich_{refl,spp}`, collapsed `<=3` `sw_fast_pbr_*`, unified `thin_wavefront`)
+  compiles once into AST-scoped disk caches (`raywarp warmup`) with **0 recompiles** across scenes,
+  resolutions, `>16.7M`-thread multi-chunk batches, 18 AOVs, and runtime settings. OptiX with
+  per-arch register tuning on `sm_75..120` (up to **51.6k img/s** RL / **15.9k img/s** Franka at
+  512² × 512w, **1,627 FPS** 1080p Neural TSR), full-L1 Software BVH on A100 / H100 / H200
+  (**12.4k img/s** at 512² × 512w). Physics + render fit in one CUDA graph with **`56.4 GB/s`**
+  pinned D2H staging when readback is needed.
+- **Three built-in presets, Opt-In Neural TSR & two rendering tiers.** `RenderSettings.fast()`,
+  `RenderSettings.balanced()` (OpenPBR 1.1.1 + **TAA-16** + Pre-TAA Contact AO + **SVOPP GI & HW-3D
+  AO** + Linear Basis GI `gi.basis=True` with 0 relight rays + zero-sync GPU `LightBVH.refit` +
+  Local Probes + Multi-Lobe HDRI + PBR Neutral), and `RenderSettings.quality()` (**AgX Punchy** +
+  TAA-16 + 2-ray `penumbra` + sun-shadowed reflections + **`K007` fused HDR bloom**), plus opt-in
+  pure-Warp **Neural TSR** (`2,384 B` FP16) and an **Opt-In Stochastic + SVGF Tier** (RTAO, VNDF
+  glossy reflections, Thin-Lens Ray DoF) with per-world `r.reset_worlds(ids)` determinism.
+- **Physically based.** OpenPBR Surface 1.1.1 (F82 conductor Fresnel, `coat_darkening`, anisotropic
+  spec AA, nested & submerged dielectrics, thin-walled & volumetric SSS, multi-UV, procedural
+  weathering, geometric displacement, batched liquid meshing) across MJCF, UsdPreviewSurface, MDL,
+  MaterialX (with direct pxr reader), and direct stdlib glTF 2.0 / GLB.
 - **Broad robotics ecosystem.** Native adapters for Newton + USD, MuJoCo Warp (plus
   `mujoco.from_usd`), mjlab, Isaac Lab & NVIDIA RoboLab (`patch_env_cfg`), AirSim, OpenFlyV2, and
   CPU MuJoCo / `robosuite` / `dm_control` (unlocking RoboCasa365, LIBERO-Plus, VLA-Arena,
@@ -93,21 +98,24 @@ and prop poses vary per world. Nothing recompiles, and a captured CUDA graph kee
 
 ## Cameras, lenses, ISP & sensors
 
-Pinhole, orthographic and fisheye cameras, OpenCV and Kannala-Brandt distortion, per-pixel rays,
-and cameras mounted on a robot ([cameras](scenes.md#cameras)). Full camera ISP (shot/read noise,
-PRNU/DSNU fixed-pattern noise, Bayer CFA + 5x5 Malvar-He-Cutler demosaic, batched 8x8 DCT JPEG,
-vignette, PPISP response, per-scanline ray rolling shutter, linear-HDR motion blur) and stereo/ToF
-depth models ([camera ISP & sensor effects](robotics.md#sensor-effects-noise-vignette-response-stereo-depth-rolling-shutter-motion-blur)).
+Pinhole, orthographic, OpenCV, 180°/220° fisheye, F-Theta, and Double Sphere cameras (all supporting
+thin-lens DoF), per-pixel rays, and cameras mounted on a robot ([cameras](scenes.md#cameras)). Full
+camera ISP (shot/read noise, PRNU/DSNU fixed-pattern noise, Bayer CFA + 5x5 Malvar-He-Cutler
+demosaic, batched 8x8 DCT JPEG, vignette, PPISP response, per-scanline ray rolling shutter,
+linear-HDR motion blur) and stereo/ToF depth models
+([camera ISP & sensor effects](robotics.md#sensor-effects-noise-vignette-response-stereo-depth-rolling-shutter-motion-blur)).
 
 ## Lighting, materials & linear-HDR post
 
-Point, spot (with IES & gobos), textured rect/area lights, window portals, Light BVH (>32 lights),
-light/shadow linking, multi-lobe HDRI, Ambient Cube & Linear Basis GI, local parallax
-probes and height fog ([scenes](scenes.md)). OpenPBR Surface 1.1.1 (F82 Fresnel, nested
-dielectrics, thin-walled foliage, multi-UV, clear coat, glass, procedural weathering). Linear-HDR
-post-processing (AgX / PBR Neutral tone mapping, Bloom, Masked Burley SSS, Post/Ray DoF, 3D LUTs)
-and FXAA / TAA / SVGF denoising. Default frames are completely noise-free and deterministic; opt-in
-temporal passes reset cleanly per world via `r.reset_history(mask)` ([settings](settings.md)).
+Point, spot (with IES & gobos), textured rect/area lights, window portals, zero-sync GPU
+`LightBVH.refit`, light/shadow linking, multi-lobe HDRI, Ambient Cube (`gi.basis=False`) & Linear
+Basis GI (`gi.basis=True`), local parallax probes and height fog ([scenes](scenes.md)). OpenPBR
+Surface 1.1.1 (F82 Fresnel, `coat_darkening`, nested & submerged dielectrics, thin-walled &
+volumetric SSS, multi-UV, clear coat, glass, procedural weathering, batched liquid meshing).
+Linear-HDR post-processing (Pre-TAA Contact AO, AgX Punchy / PBR Neutral tone mapping, `K007` fused
+Bloom, Masked Burley SSS, Post/Ray DoF, 3D LUTs) and FXAA / TAA-16 / Neural TSR / SVGF denoising.
+Default frames are completely noise-free and deterministic; opt-in temporal passes reset cleanly per
+world via `r.reset_worlds(ids)` ([settings](settings.md)).
 
 ## Recording and tools
 

@@ -127,7 +127,7 @@ The first frame is checked once (outside a graph capture). A `RuntimeWarning` na
 
 ## It compiles on the first frame
 
-**Cause.** Raywarp compiles its pure-Python NVIDIA Warp kernels locally once per GPU architecture and caches them on disk (`~/.cache/raywarp/ptx`, `~/.cache/raywarp/optix`, `~/.cache/warp`). A cold machine (or a fresh container / cleared cache) compiles the fixed kernel tier the first time you enter it (`fast_pbr` for `FAST`, or lazy `rich_refl` / `rich_glass` / `rich_spp` / `thin_wavefront` on first use of reflections, glass, multi-SPP, or SVGF/RTAO).
+**Cause.** Raywarp compiles its pure-Python NVIDIA Warp kernels locally once per GPU architecture and caches them on disk (`~/.cache/raywarp/ptx` keyed by AST-scoped `program_digest(scope)`, `~/.cache/raywarp/optix`, and `~/.cache/warp`). A cold machine (or a fresh container / cleared cache) compiles the fixed kernel tier the first time you enter it (`thin_fast` + lazy `thin_fast_alpha` for `FAST`, or lazy `rich_refl` / `K030` `rich_glass` (`1.73 s` bound cold compile) / `rich_spp` / `thin_wavefront` on first use).
 
 **Fix.**
 
@@ -186,8 +186,9 @@ Print the load report: `host.report` for USD, glTF, and host scenes ([load repor
 - **`RenderSettings` is frozen.** `replace` returns a new value. Pass it to a new `Renderer`, or call `r.update_settings(**changes)`.
 - **Per-world tables win.** Once a field is declared in `PerWorld`, its table wins over the MuJoCo model's array: `m.geom_rgba` changes no longer show for that field.
 - **Live vs read once (MuJoCo).** The arrays of `mjw.Model` (geom colors, sizes, material ids, light poses, camera tables) are re-read every frame. What MuJoCo Warp does not hold (material metallic / roughness, light intensity / range / bulb radius, textures) is read from `mjm` once. Rebuild the scene after changing those, or declare them per world.
-- **Baked structures.** The light grid and SVOPP GI probes are built on the first render.
-  - Moving lights fall back to evaluating every light in the same frame. `r.rebuild_light_grid()` restores culling. `PerWorld(dynamic_lights=[...])` declares a known movable subset.
+- **Baked structures.** The light grid, LightBVH, and SVOPP GI probes are built on the first render.
+  - Dynamic lights refit `LightBVH` in place on the GPU with zero host syncs; lights outside a cached light grid fall back cleanly in the same frame (`r.rebuild_light_grid()` restores culling; `PerWorld(dynamic_lights=[...])` declares a known movable subset).
+  - For 64+ world lighting or sky DR, enable Linear Basis GI (`gi.basis=True`) for exact multi-bounce updates with **0 relight rays per frame**; call `r.reset_worlds(ids)` on episode resets to clear temporal state cleanly.
   - After changing what the probes saw (`lighting.area_lights`, `lighting.emissive_lights`, envmap intensity, …), call `r.rebuild_gi()`. `update_settings` re-bakes automatically for GI fields themselves.
   - Shared scenery is static: moving it by hand raises. Moving shared walls needs refreshed bakes.
   - Instances that move or change per world never block the light grid's rays (only their shadow rays).

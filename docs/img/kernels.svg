@@ -58,22 +58,22 @@
 
   <rect class="box src" x="32" y="72" width="292" height="68" rx="8"/>
   <text class="t" x="178" y="96">100% Pure-Python Warp Kernels</text>
-  <text class="s" x="178" y="114">No external binary packs or downloads;</text>
-  <text class="s" x="178" y="129">source digest tracks kernel-code edits</text>
+  <text class="s" x="178" y="114">AST-scoped program_digest(scope):</text>
+  <text class="s" x="178" y="129">comments &amp; post edits never bust PTX</text>
 
   <path class="e" d="M324,106 H352"/>
 
   <rect class="box jit" x="354" y="72" width="292" height="68" rx="8"/>
   <text class="t" x="500" y="96">Warp / NVRTC JIT Compilation</text>
-  <text class="s" x="500" y="114">Compiled locally for target SM arch</text>
-  <text class="s" x="500" y="129">(sm_80 / 86 / 89 / 90 / 120, or CPU)</text>
+  <text class="s" x="500" y="114">6-GPU per-arch register tuning</text>
+  <text class="s" x="500" y="129">(sm_75 / 80 / 86 / 89 / 90 / 120, CPU)</text>
 
   <path class="e" d="M646,106 H674"/>
 
   <rect class="box jit" x="676" y="72" width="292" height="68" rx="8"/>
-  <text class="t" x="822" y="96">Source-Hashed Disk Cache (v1)</text>
+  <text class="t" x="822" y="96">AST-Scoped Disk Cache</text>
   <text class="s" x="822" y="114">~/.cache/raywarp/{ptx, optix}</text>
-  <text class="s" x="822" y="129">+ ~/.cache/warp (atomic, multi-process)</text>
+  <text class="s" x="822" y="129">+ ~/.cache/warp (flock-safe, LRU)</text>
 
   <!-- LANE 2 header cleanly above bus -->
   <line class="lane" x1="32" y1="158" x2="968" y2="158"/>
@@ -89,27 +89,27 @@
 
   <!-- 4 Fixed Module boxes (y=220..302) -->
   <rect class="box mod" x="32" y="220" width="216" height="82" rx="8"/>
-  <text class="t" x="140" y="244">fast_pbr (OptiX)</text>
-  <text class="s" x="140" y="262">1-SPP opaque pinhole RL path</text>
-  <text class="s" x="140" y="278">0 B .local · 0 call.uni</text>
+  <text class="t" x="140" y="244">fast_pbr + lazy alpha</text>
+  <text class="s" x="140" y="262">Opaque core (-30.8% PTX)</text>
+  <text class="s" x="140" y="278">0 B .local · per-arch 64–96 reg</text>
   <text class="s" x="140" y="293">warmed by: raywarp warmup</text>
 
   <rect class="box mod" x="272" y="220" width="216" height="82" rx="8"/>
   <text class="t" x="380" y="244">rich_{refl, glass, spp}</text>
-  <text class="s" x="380" y="262">3 lazy OptiX companion PTXs</text>
-  <text class="s" x="380" y="278">Bound-value specialized</text>
+  <text class="s" x="380" y="262">K030 2-launch glass (1.47–2.08×)</text>
+  <text class="s" x="380" y="278">1.73 s bound glass · 0 B .local</text>
   <text class="s" x="380" y="293">warmed by: warmup --rich</text>
 
   <rect class="box mod" x="512" y="220" width="216" height="82" rx="8"/>
   <text class="t" x="620" y="244">sw_fast_pbr_* (SW BVH)</text>
-  <text class="s" x="620" y="262">prims / mesh / tex + refl / glass</text>
-  <text class="s" x="620" y="278">H200 / H100 / A100 / CPU</text>
-  <text class="s" x="620" y="293">6.5–8.8 s cold · 0.14 s reload</text>
+  <text class="s" x="620" y="262">&lt;=3 uber-variants (1.93× cold)</text>
+  <text class="s" x="620" y="278">block_dim=256 full L1 (H200/A100)</text>
+  <text class="s" x="620" y="293">0.11–0.15 s warm reload</text>
 
   <rect class="box mod" x="752" y="220" width="216" height="82" rx="8"/>
   <text class="t" x="860" y="244">wavefront (Thin-Trace)</text>
-  <text class="s" x="860" y="262">General fallback for SVGF,</text>
-  <text class="s" x="860" y="278">RTAO, spp&gt;1+glass, dim-1 flex</text>
+  <text class="s" x="860" y="262">Unified shade_* (-46.5% compile)</text>
+  <text class="s" x="860" y="278">SVGF, RTAO, max_casters, flex</text>
   <text class="s" x="860" y="293">0 B .local · ~256 MiB scratch</text>
 
   <!-- Clean bus fan-in to Warm Start box (no colliding side arrowheads!) -->
@@ -121,7 +121,7 @@
   <!-- LANE 3: WARM START & ZERO STEADY RECOMPILE -->
   <rect class="box warm" x="150" y="348" width="700" height="62" rx="8"/>
   <text class="t" x="500" y="372">Warm Reload &amp; Steady-State Rendering: 0.0 s Recompile</text>
-  <text class="s" x="500" y="392">Zero recompiles across scenes, resolutions, world counts, cameras, AOVs, and PerWorld tables</text>
+  <text class="s" x="500" y="392">Zero recompiles across scenes, &gt;16.7M multi-chunk worlds, 18 AOVs, and PerWorld tables</text>
 
   <text class="cap" x="500" y="434">Docker / CI / offline nodes: run raywarp warmup --rich once and mount ~/.cache/raywarp + ~/.cache/warp</text>
 </svg>
