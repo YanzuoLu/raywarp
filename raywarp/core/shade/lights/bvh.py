@@ -19,6 +19,7 @@ import warp as wp
 from raywarp._base.records import record_field
 from raywarp._base.types import LightShape, LightType
 from raywarp._base.warp_structs import warp_struct
+from raywarp.core.shade.lights.ies_table import IesProfile
 
 if TYPE_CHECKING:
   from shape_extensions import IntVar
@@ -44,6 +45,12 @@ RIS_SAMPLES: Final = RIS_CANDIDATES_MAX
 _MAX_DEPTH: Final = 32
 # Default light/shadow linking mask (all 64 bits set: linked to everything).
 DEFAULT_LINK_MASK: Final = int(0xFFFFFFFFFFFFFFFF)
+# Conservative irradiance floor [lux] and minimum effective range [m] used to derive a finite
+# `inv_range_sq > 0` for physically unbounded (`range == inf`) IES lights so distant IES clusters
+# range-cull cleanly without clipping visible light pools on dim scenes.
+IES_RANGE_EPS: Final = 1.0e-3
+IES_MIN_EFFECTIVE_RANGE: Final = 32.0
+IES_MAX_INV_RANGE_SQ: Final = 1.0 / (IES_MIN_EFFECTIVE_RANGE * IES_MIN_EFFECTIVE_RANGE)
 
 
 @wp.struct
@@ -798,6 +805,7 @@ class LightBVH:
     flux_rgb: np.ndarray[[N, 3], np.dtype[np.float32]] | None = None,
     inv_range_sq: np.ndarray[[N], np.dtype[np.float32]] | None = None,
     rgb_exact: bool = True,
+    ies_profiles: wp.array[IesProfile, [int]] | None = None,
     device: wp.Device,
   ) -> None:
     """Builds and uploads the 48 B/node SAOH Light BVH + stackless Barnes-Hut cut tables on
@@ -825,11 +833,16 @@ class LightBVH:
     dir_arr = np.asarray(direction, dtype=np.float32)
     cos_arr = np.asarray(cos_outer, dtype=np.float32)
     rad_arr = None if radius is None else np.asarray(radius, dtype=np.float32)
-    # Partition local lights into disjoint (bounded, unbounded, classic) subtrees so classic or
-    # unbounded lights never disable clustering or cause range extinction in physical subtrees.
+    # Partition local lights into disjoint (bounded tight/hemi/omni, unbounded, classic) subtrees
+    # so omnidirectional or wide-hemisphere lights never dilute tight downward IES/spot cones and
+    # classic or unbounded lights never disable clustering in physical subtrees.
     ir_local = inv_r2_all[local_ids] if len(local_ids) > 0 else np.zeros(0, dtype=np.float32)
+    cos_local = cos_arr[local_ids] if len(local_ids) > 0 else np.zeros(0, dtype=np.float32)
+    bounded = ir_local > 0.0
     buckets = [
-      local_ids[ir_local > 0.0],
+      local_ids[bounded & (cos_local >= 0.3)],
+      local_ids[bounded & (cos_local >= 0.0) & (cos_local < 0.3)],
+      local_ids[bounded & (cos_local < 0.0)],
       local_ids[ir_local == 0.0],
       local_ids[ir_local < 0.0],
     ]
@@ -879,6 +892,10 @@ class LightBVH:
       wp.array(dir_ids, dtype=wp.int32, device=device) if self.ndir > 0 else wp.zeros(1, dtype=wp.int32, device=device)
     )
     self.device = device
+    self._has_ies_profiles: bool = ies_profiles is not None
+    self._ies_profiles: wp.array[IesProfile, [int]] = (
+      ies_profiles if ies_profiles is not None else wp.zeros(1, dtype=IesProfile, device=device)
+    )
     # Precompute bottom-up height-grouped pre-order node lists for 0-sync GPU refit.
     left_h = np.asarray(record_field(nodes_host, "left_or_first"), dtype=np.int32)
     right_h = np.asarray(record_field(nodes_host, "right_or_count"), dtype=np.int32)
@@ -924,7 +941,14 @@ class LightBVH:
       wp.launch(
         leaf_kernel,
         dim=leaf_cnt,
-        inputs=[packed, self.order, self._refit_order, int(floor_dark)],
+        inputs=[
+          packed,
+          self.order,
+          self._refit_order,
+          int(floor_dark),
+          self._ies_profiles,
+          int(self._has_ies_profiles),
+        ],
         outputs=[
           self.nodes,
           self.leaf_flux,
@@ -997,6 +1021,7 @@ def _make_refit_leaves_kernel(packed_dtype: type) -> wp.Kernel:  # noqa: C901, P
   shape_rect = int(LightShape.RECT)
   shape_disk = int(LightShape.DISK)
   light_cosine = int(LightType.COSINE)
+  light_tube = int(LightType.TUBE)
 
   @wp.kernel
   @concrete(packed=wp.array2d[packed_dtype])
@@ -1005,6 +1030,8 @@ def _make_refit_leaves_kernel(packed_dtype: type) -> wp.Kernel:  # noqa: C901, P
     order: wp.array1d[wp.int32],
     refit_order: wp.array1d[wp.int32],
     floor_dark: int,
+    ies_profiles: wp.array1d[IesProfile],
+    has_ies_profiles: int,
     nodes: wp.array1d[LightBVHNode],
     leaf_flux: wp.array1d[wp.float32],
     node_flux_rgb: wp.array1d[wp.vec3],
@@ -1040,10 +1067,11 @@ def _make_refit_leaves_kernel(packed_dtype: type) -> wp.Kernel:  # noqa: C901, P
         fl = wp.max(lum0 * l0.intensity, 0.0)
       ci0 = wp.max(l0.color_intensity, wp.vec3(0.0)) if l0.active else wp.vec3(0.0)
       cos_o = l0.cos_outer
+      l0_type = l0.type
       if (
         l0.shape == wp.static(shape_rect)
         or l0.shape == wp.static(shape_disk)
-        or l0.type == wp.static(light_cosine)
+        or l0_type == wp.static(light_cosine)
       ):
         cos_o = wp.max(cos_o, 0.0)
       ir2 = l0.inv_range_sq
@@ -1052,7 +1080,9 @@ def _make_refit_leaves_kernel(packed_dtype: type) -> wp.Kernel:  # noqa: C901, P
         or wp.abs(l0.attenuation[1]) > 1.0e-6
         or wp.abs(l0.attenuation[2]) > 1.0e-6
       )
-      has_ies = l0.ies != 0
+      ies_id = l0.ies
+      has_ies = ies_id != 0
+      is_tube = l0_type == wp.static(light_tube)
       dir_varies = bool(False)
       ir2_varies = bool(False)
       for r in range(1, nrows):
@@ -1064,10 +1094,11 @@ def _make_refit_leaves_kernel(packed_dtype: type) -> wp.Kernel:  # noqa: C901, P
           lumr = 0.2126 * lr.color[0] + 0.7152 * lr.color[1] + 0.0722 * lr.color[2]
           fl = wp.max(fl, wp.max(lumr * lr.intensity, 0.0))
         cr = lr.cos_outer
+        lr_type = lr.type
         if (
           lr.shape == wp.static(shape_rect)
           or lr.shape == wp.static(shape_disk)
-          or lr.type == wp.static(light_cosine)
+          or lr_type == wp.static(light_cosine)
         ):
           cr = wp.max(cr, 0.0)
         cos_o = wp.min(cos_o, cr)
@@ -1081,12 +1112,27 @@ def _make_refit_leaves_kernel(packed_dtype: type) -> wp.Kernel:  # noqa: C901, P
           is_classic = True
         if lr.ies != 0:
           has_ies = True
+        if lr_type == wp.static(light_tube):
+          is_tube = True
         if wp.abs(lr.inv_range_sq - ir2) > 1.0e-5:
           ir2_varies = True
+      if has_ies and has_ies_profiles != 0 and ies_id > 0:
+        prof = ies_profiles[ies_id - 1]
+        fl = fl * prof.max_bound
+        if not is_tube and not dir_varies and prof.cos_outer >= 0.0:
+          cos_o = wp.max(cos_o, prof.cos_outer)
+          ci0 = ci0 * prof.cone_mean
+        else:
+          ci0 = ci0 * prof.sph_mean
       if floor_dark != 0 and fl <= 0.0:
         fl = 1.0
-      if is_classic or has_ies or ir2_varies:
+      if is_classic or ir2_varies:
         ir2 = -1.0
+      elif has_ies:
+        if has_ies_profiles == 0 or ies_id <= 0:
+          ir2 = -1.0
+        elif ir2 == 0.0:
+          ir2 = wp.min(wp.static(IES_RANGE_EPS) / wp.max(fl, 1.0e-12), wp.static(IES_MAX_INV_RANGE_SQ))
       if dir_varies:
         cos_o = -3.0
       pos_c = 0.5 * (pmin + pmax)

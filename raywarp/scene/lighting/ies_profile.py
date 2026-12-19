@@ -320,6 +320,88 @@ def sphere_directions(ntheta: int, nphi: int) -> tuple[Dirs, Column[np.float64]]
 COARSE_KNOTS: Final = 33
 _COARSE_SUBSTEPS: Final = 16
 _COARSE_AZIMUTHS: Final = 128
+# Relative-to-peak intensity floor below which an IES emission cone is treated as zero for
+# LightBVH angular culling (0.5% of peak, with a conservative 1-ring margin so octahedral map
+# interpolation never clips visible emission).
+IES_CONE_THRESHOLD: Final = 0.005
+
+
+def _ring_stats(g: IesGrid, angle_scale: float) -> tuple[Column[np.float64], Column[np.float64], Column[np.float64]]:
+  """`(cos_theta, ring_max, ring_mean)` sampled uniformly in `cos(theta)` over `[-1, 1]`."""
+  n, sub = COARSE_KNOTS, _COARSE_SUBSTEPS
+  c = np.linspace(-1.0, 1.0, (n - 1) * sub + 1)
+  phi = (np.arange(_COARSE_AZIMUTHS) + 0.5) * (2.0 * math.pi / _COARSE_AZIMUTHS)
+  st = np.sqrt(np.maximum(1.0 - c * c, 0.0))
+  dirs = np.stack([np.outer(st, np.cos(phi)), np.outer(st, np.sin(phi)), -np.outer(c, np.ones_like(phi))], axis=-1).reshape(
+    -1, 3
+  )
+  vals = sample(g, dirs, angle_scale).reshape(len(c), len(phi))
+  return c, vals.max(axis=1), vals.mean(axis=1)
+
+
+def _bounds_from_rings(
+  c: Column[np.float64],
+  ring_max: Column[np.float64],
+  ring_mean: Column[np.float64],
+  *,
+  threshold: float = IES_CONE_THRESHOLD,
+) -> tuple[float, float, float, float]:
+  """`(cos_outer, cone_mean, max_bound, sph_mean)` of a sampled IES profile.
+
+  Downward / directional profiles whose relative intensity stays `<= threshold * max_bound`
+  everywhere above the horizon get a conservative `cos_outer` in `[0.0, 1.0]` (stepped down by
+  one sample ring so linear/octahedral interpolation never clips) and `cone_mean` equal to the
+  flux-conserving mean relative intensity over `[cos_outer, 1.0]`. Profiles with any emission
+  above the horizon stay conservatively full-sphere (`cos_outer = -1.0`, `cone_mean = sph_mean`).
+  """
+  max_bound = float(np.clip(ring_max.max(), 0.0, 1.0))
+  if max_bound <= 0.0:
+    return 1.0, 0.0, 0.0, 0.0
+  dc = np.diff(c)
+  mid = 0.5 * (ring_mean[:-1] + ring_mean[1:])
+  sph_mean = float(min(max(float(np.sum(mid * dc)) * 0.5, 0.0), max_bound))
+  nz = np.flatnonzero(ring_max > threshold * max_bound)
+  if len(nz) == 0:
+    return 1.0, max_bound, max_bound, sph_mean
+  first = int(nz[0])
+  raw_cos = float(c[max(first - 1, 0)])
+  if raw_cos < 0.0:
+    return -1.0, sph_mean, max_bound, sph_mean
+  cos_outer = float(min(max(raw_cos, 0.0), 1.0))
+  # Hemispherical mean over `[0, 1]` conserves total downward flux even when tighter downlights
+  # merge with wider 90-deg profiles in a parent LightBVH node, and matches outer-cone intensity
+  # where collapsed far-field clusters live (near on-axis lights stay in the exact top-K set).
+  hemi_mask = c[:-1] >= 0.0
+  hemi_mean = float(np.sum(mid[hemi_mask] * dc[hemi_mask]))
+  return cos_outer, float(min(max(hemi_mean, 0.0), max_bound)), max_bound, sph_mean
+
+
+def cone_bounds(
+  g: IesGrid,
+  angle_scale: float = 0.0,
+  *,
+  threshold: float = IES_CONE_THRESHOLD,
+) -> tuple[float, float, float, float]:
+  """`(cos_outer, cone_mean, max_bound, sph_mean)` of grid `g` with `angle_scale`."""
+  c, ring_max, ring_mean = _ring_stats(g, angle_scale)
+  return _bounds_from_rings(c, ring_max, ring_mean, threshold=threshold)
+
+
+def coarse_and_bounds(
+  g: IesGrid,
+  angle_scale: float = 0.0,
+  *,
+  threshold: float = IES_CONE_THRESHOLD,
+) -> tuple[Rows[np.float32, 2], tuple[float, float, float, float]]:
+  """Computes `(coarse_knots, (cos_outer, cone_mean, max_bound, sph_mean))` in one sampling pass."""
+  n, sub = COARSE_KNOTS, _COARSE_SUBSTEPS
+  c, ring_max, ring_mean = _ring_stats(g, angle_scale)
+  out = np.zeros((n, 2), np.float32)
+  for k in range(n):
+    lo, hi = max(k - 1, 0) * sub, min(k + 1, n - 1) * sub
+    out[k, 0] = ring_max[lo : hi + 1].max()
+    out[k, 1] = ring_mean[k * sub]
+  return out, _bounds_from_rings(c, ring_max, ring_mean, threshold=threshold)
 
 
 def coarse(g: IesGrid, angle_scale: float) -> Rows[np.float32, 2]:
@@ -328,19 +410,4 @@ def coarse(g: IesGrid, angle_scale: float) -> Rows[np.float32, 2]:
   the knot's two neighbouring intervals, so the linear interpolant never falls below the
   profile), column 1 the azimuthal mean at the knot (the light's irradiance estimate). Relative to
   the peak, as `sample`. Types A / B use the same cos(theta) from the emission axis."""
-  n, sub = COARSE_KNOTS, _COARSE_SUBSTEPS
-  # Samples of every interval (ends included), _COARSE_AZIMUTHS azimuths each.
-  c = np.linspace(-1.0, 1.0, (n - 1) * sub + 1)
-  phi = (np.arange(_COARSE_AZIMUTHS) + 0.5) * (2.0 * math.pi / _COARSE_AZIMUTHS)
-  st = np.sqrt(np.maximum(1.0 - c * c, 0.0))
-  dirs = np.stack([np.outer(st, np.cos(phi)), np.outer(st, np.sin(phi)), -np.outer(c, np.ones_like(phi))], axis=-1).reshape(
-    -1, 3
-  )
-  vals = sample(g, dirs, angle_scale).reshape(len(c), len(phi))
-  ring_max, ring_mean = vals.max(axis=1), vals.mean(axis=1)
-  out = np.zeros((n, 2), np.float32)
-  for k in range(n):
-    lo, hi = max(k - 1, 0) * sub, min(k + 1, n - 1) * sub
-    out[k, 0] = ring_max[lo : hi + 1].max()
-    out[k, 1] = ring_mean[k * sub]
-  return out
+  return coarse_and_bounds(g, angle_scale)[0]

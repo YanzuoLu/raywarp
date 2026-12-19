@@ -47,6 +47,7 @@ from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.post.grading import color
 from raywarp.core.post.temporal.state import PrevCamera
 from raywarp.core.shade.lights import area as area_lights
+from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import evaluators as light_evaluators
 from raywarp.core.shade.lights import punctual, sources
 from raywarp.core.shade.lights.punctual import Light, Lights
@@ -140,6 +141,13 @@ BUDGET_MODE_FAR_FIELD: Final = 1
 # Maximum top-K shadow budget slots supported at runtime (8 halves local register footprint vs 16).
 _BUDGET_CAP: Final = 8
 _BudgetIds = wp.types.vector(length=_BUDGET_CAP, dtype=int)
+_HitSlotIds = wp.types.vector(length=_BUDGET_CAP + 1, dtype=int)
+# Reflection cone spread (`spread = pixel_spread + 2 * alpha` for dominant, `+ 0.5 * alpha` for
+# VNDF) corresponding to `roughness >= 0.25`, above which LightBVH reflection hits use cluster-only
+# Barnes-Hut irradiance instead of top-K exact IES fetches.
+_REFL_ROUGH_SPREAD_DOMINANT: Final = 0.125
+_REFL_ROUGH_SPREAD_VNDF: Final = 0.031
+_REFL_CLUSTER_MIN_WEIGHT: Final = 0.025
 # Radiance threshold below which a light term is folded directly into immediate radiance instead
 # of queuing a shadow ray (imperceptible at 8-bit/HDR while culling dim far lights).
 _SHADOW_MIN_RAD: Final = 1.0e-4
@@ -2746,7 +2754,32 @@ def _emit_budget_caster(
   return soft_imm if soft_handled else wp.vec3(0.0)
 
 
-def _make_shade_hit_direct(  # noqa: C901 (unified fast/full reflection-hit direct light shaper)
+@wp.func(inline=True)
+def _use_refl_bvh_cluster(
+  geo: WavefrontGeo,
+  lit: Lights,
+  ray_scale: wp.vec3,
+  vndf_exposure: float,
+  spread: float,
+) -> bool:
+  """Whether a LightBVH reflection hit should use cluster-only Barnes-Hut irradiance."""
+  k_cap = geo.rt.hit_light_cap
+  bvh_avail = (
+    lit.extras.shape[0] > 0
+    and lit.extras[0].bvh_active != 0
+    and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS)
+  )
+  bvh_on = bvh_avail and (k_cap > 0 or lit.nlight > wp.static(bvh_lib.LIGHT_BVH_MIN_LIGHTS))
+  if not bvh_on:
+    return False
+  rough_thresh = wp.where(
+    vndf_exposure > 0.0, wp.static(_REFL_ROUGH_SPREAD_VNDF), wp.static(_REFL_ROUGH_SPREAD_DOMINANT)
+  )
+  max_w = wp.max(ray_scale[0], wp.max(ray_scale[1], ray_scale[2]))
+  return spread >= rough_thresh or max_w < wp.static(_REFL_CLUSTER_MIN_WEIGHT)
+
+
+def _make_shade_hit_direct(  # noqa: C901, PLR0915 (unified fast/full reflection-hit direct light shaper)
   *,
   fast: bool,
   counted: bool,
@@ -2760,11 +2793,12 @@ def _make_shade_hit_direct(  # noqa: C901 (unified fast/full reflection-hit dire
   hit_begin=None,
   hit_light_of=None,
   hit_rem=None,
+  refl_bvh_irrad=None,
 ):
   """Unified reflection-hit direct light shaper (`fast=True` punctual-only, `False` full)."""
 
   @wp.func
-  def shade_hit_direct_and_queue(
+  def shade_hit_direct_and_queue(  # noqa: C901, PLR0915 (reflection-hit direct light loop)
     # Model:
     geo: WavefrontGeo,
     lit: Lights,
@@ -2788,12 +2822,14 @@ def _make_shade_hit_direct(  # noqa: C901 (unified fast/full reflection-hit dire
     dst_slot: int,
     aov_flags: int,
     vndf_exposure: float,
+    spread: float,
   ) -> wp.vec3:
     """Evaluates direct lights at a reflection hit (sun shadows queued if enabled)."""
     shadows_on = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
     sun_shadow = geo.rt.reflection_shadows != 0 and shadows_on
     total = wp.vec3(0.0)
     head_c = wp.vec3(0.0)
+    rough_cluster = bool(False)
     if wp.static(fast):
       first = int(0)
       last = lit.nlight
@@ -2801,7 +2837,20 @@ def _make_shade_hit_direct(  # noqa: C901 (unified fast/full reflection-hit dire
         counters.add(geo, worldid, wp.static(counters.HIT_LIGHTS), last)
     else:
       ctx = ctx_fn(lit, lobes, normal, view, nov)  # pyrefly: ignore[not-callable]
-      slots, first, last, rest = hit_begin(geo, lit, worldid, point, normal)  # pyrefly: ignore[not-callable]
+      rough_cluster = _use_refl_bvh_cluster(geo, lit, ray_scale, vndf_exposure, spread)
+      slots = _HitSlotIds(-1)
+      first = int(0)
+      last = int(0)
+      rest = wp.vec3(0.0)
+      if rough_cluster:
+        profiled = (lit.bits & wp.static(toggles.CLASS_IES)) != 0
+        rest, n_cheap = refl_bvh_irrad(lit, worldid, point, normal, profiled)  # pyrefly: ignore[not-callable]
+        last = lit.extras[0].bvh_ndir
+        if wp.static(counted):
+          counters.add(geo, worldid, wp.static(counters.HIT_CHEAP), n_cheap)
+          counters.add(geo, worldid, wp.static(counters.HIT_LIGHTS), last)
+      else:
+        slots, first, last, rest = hit_begin(geo, lit, worldid, point, normal)  # pyrefly: ignore[not-callable]
     n_extra = entries_fn(lit, head)
     for j in range(first, last + n_extra):
       li = wp.static(punctual.HEADLIGHT)
@@ -2809,6 +2858,8 @@ def _make_shade_hit_direct(  # noqa: C901 (unified fast/full reflection-hit dire
       if not is_h:
         if wp.static(fast):
           li = j
+        elif rough_cluster:
+          li = lit.extras[0].bvh_dir_lights[j]
         else:
           li = hit_light_of(lit, slots, j)  # pyrefly: ignore[unbound-name, not-callable]
       light = light_at_fn(lit, worldid, li, head_dir, head)
@@ -3317,6 +3368,12 @@ def make_direct_shapers(*, counted: bool = False):  # noqa: C901, PLR0915  # bui
     return with_head_fn(lit, immediate, head_c)
 
   assert hit_source.is_capped is not None
+  refl_bvh_irrad = sources.make_bvh_local_irradiance(
+    has_spot=True,
+    ies=True,
+    bound=WAVEFRONT_FEATURES.bound,
+    inv_theta2=sources.BVH_REFLECTION_INV_THETA2,
+  )
   shade_hit_direct_and_queue = _make_shade_hit_direct(
     fast=False,
     counted=counted,
@@ -3330,5 +3387,6 @@ def make_direct_shapers(*, counted: bool = False):  # noqa: C901, PLR0915  # bui
     hit_begin=hit_source.begin,
     hit_light_of=hit_source.light_of,
     hit_rem=hit_source.remainder,
+    refl_bvh_irrad=refl_bvh_irrad,
   )
   return shade_direct_lean, shade_direct_budgeted, shade_hit_direct_and_queue

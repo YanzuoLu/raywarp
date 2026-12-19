@@ -29,7 +29,7 @@ from raywarp.core.shade.environment import envmap
 from raywarp.core.shade.lights import area as area_lights
 from raywarp.core.shade.lights import ies as ies_lib
 from raywarp.core.shade.lights import punctual
-from raywarp.core.shade.lights.ies import IesLights, ies_table
+from raywarp.core.shade.lights.ies import IesLights, ies_table_with_bounds
 from raywarp.core.shade.lights.ies_table import IesTable
 from raywarp.core.shade.lights.punctual import Light, LightHot
 from raywarp.core.shade.materials.texture import orthonormal_basis
@@ -277,8 +277,9 @@ class LightPack:
       k = min(len(tex_ids), n)
       tids[:k] = tex_ids[:k]
     self.tex_ids = wp.array(tids, dtype=int, device=device)
-    # The profile table (shared by every world; `Lights.ies`).
-    self.ies = ies_table(ies, device)
+    # The profile table (shared by every world; `Lights.ies`) and its host angular bounds
+    # `(cos_outer, cone_mean, max_bound, sph_mean)` for IES cone-bounded LightBVH construction.
+    self.ies, self.ies_bounds = ies_table_with_bounds(ies, device)
     self.nvisible = len(visible)
     rows = np.asarray(visible, np.int32).reshape(-1, 2) if len(visible) else np.zeros((1, 2), np.int32)
     self.visible = wp.array(rows, dtype=wp.vec2i, device=device)

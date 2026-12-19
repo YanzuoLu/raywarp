@@ -303,6 +303,7 @@ def _make_shade_reflection(*, fast: bool, counted: bool = False) -> wp.Kernel:  
           dst,
           aov_flags,
           vndf_exp,
+          spread,
         )
         if wp.static(fast):
           emissive = surf.emissive
