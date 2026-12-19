@@ -70,6 +70,9 @@ RELIGHT_FRACTION: Final = 0.5
 # robot's centre of mass) does not re-trace; a move across a cell boundary does (at most half a
 # spacing late).
 POSITION_QUANTUM: Final = 0.5
+# Light direction quantisation (~3 deg on the unit sphere, far finer than 6-face ambient-cube GI):
+# prevents sub-degree tracking-light micro-jitter on `mjw.step()` from triggering full GI re-bakes.
+DIR_QUANTUM: Final = 0.05
 
 type Digests[NWorld: IntVar] = wp.array[wp.uint32, [NWorld, 2]]
 type Ids[N: IntVar] = wp.array[wp.int32, [N]]
@@ -324,6 +327,10 @@ def _hash_launches[NInstance: IntVar](
       inputs = [a, active, skips.lights, 1.0 / quantum, salt]
       out_launches.append(record(hash_positions, a.shape, inputs, [out], dev))
       continue
+    if name == "light_dir" and quantum > 0.0:
+      inputs = [a, active, skips.lights, 1.0 / DIR_QUANTUM, salt]
+      out_launches.append(record(hash_positions, a.shape, inputs, [out], dev))
+      continue
     element = wp.types.type_size_in_bytes(a.dtype)
     skip = skips.instances if name in INSTANCE_INPUTS else skips.lights if lights else skips.none
     light_property = lights and name != "light_active"
@@ -526,6 +533,22 @@ def update_dynamic_hysteresis(
 
 
 @wp.kernel
+def _gather_group_digests(
+  # In:
+  digests: wp.array2d[wp.uint32],
+  rep: wp.array1d[wp.int32],
+  # Out:
+  group_digest: wp.array2d[wp.uint32],
+):
+  """Updates each group's digest from its representative world's quantised digest."""
+  g = wp.tid()
+  w = rep[g]
+  if w >= 0 and w < digests.shape[0]:
+    group_digest[g, 0] = digests[w, 0]
+    group_digest[g, 1] = digests[w, 1]
+
+
+@wp.kernel
 def clear_reps(
   # In:
   nworld: int,
@@ -663,6 +686,15 @@ class Groups:
     self._gate_replay = Replay()
     self._shared_arrays = {name: a.ptr for name, a in shared_inputs(frame) if name not in ignore}
     shared_digest(frame, live, skips, self.shared_baked, quantum)
+    if self.tracked and quantum > 0.0:
+      digest(frame, self.nworld, skips, self.digests, quantum)
+      wp.launch(
+        _gather_group_digests,
+        dim=self.ngroup,
+        inputs=[self.digests, self.rep],
+        outputs=[self.group_digest],
+        device=self.device,
+      )
 
   def _ensure_prev_lights(self, nlight: int) -> wp.array[Light, [int]]:
     """Allocates or grows the device previous-light snapshot buffer for adaptive hysteresis."""
@@ -783,7 +815,7 @@ class Groups:
       out += _hash_launches(frame, live, 1, skips, self.shared, self._quantum)
       out.append(record(compare_shared, 1, [self.shared, self.shared_baked], [self.overflow], dev))
     if self.tracked:
-      out += digest_launches(frame, self.nworld, skips, self.digests)
+      out += digest_launches(frame, self.nworld, skips, self.digests, self._quantum)
       out.append(record(clear_reps, self.ngroup, [self.nworld], [self.rep], dev))
       groups = [self.world_group, self.rep, self.overflow]
       out.append(record(assign, self.nworld, [self.digests, self.group_digest], groups, dev))

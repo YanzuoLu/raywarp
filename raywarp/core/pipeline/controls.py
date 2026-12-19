@@ -86,9 +86,16 @@ class RendererControls[S]:
   _renders: int = 0
   # NOCS: the segment table read and its inverse (`_instance_of`).
   _nocs_ids: tuple[AnyDeviceArray, wp.array[int, [int]]] | None = None
+  # Last simulator state passed to `render` / `eager_frame` / `capture` (cleared on `close`) so
+  # post-render queries (`bounding_boxes()`, `nocs()`) work without requiring `sim` to be re-passed.
+  _last_sim: S | None = None
 
   def _frame(self, sim: S | None = None) -> Frame:
     """The kernel-field arrays of a call for `sim` (`Renderer._frame`)."""
+    raise NotImplementedError
+
+  def _check_sim(self, sim: S | None) -> None:
+    """Raises ValueError when `sim` has another world count than the renderer."""
     raise NotImplementedError
 
   def reset_history(self, worlds: wp.array[bool, [int]] | None = None) -> None:
@@ -454,6 +461,9 @@ class RendererControls[S]:
       RuntimeError: the renderer is closed.
     """
     self._check_open("nocs")
+    if sim is None:
+      sim = self._last_sim
+    self._check_sim(sim)
     depth, seg = self._buffers.flat_of("depth"), self._buffers.flat_of("seg")
     spec = self.settings.written_outputs().depth
     if depth is None or seg is None or spec is None:
@@ -504,6 +514,9 @@ class RendererControls[S]:
       out: previous `BoundingBoxes` written in place.
     """
     self._check_open("bounding_boxes")
+    if sim is None:
+      sim = self._last_sim
+    self._check_sim(sim)
     seg_table = host_copy(self._tables.segment_id) if out is None else None
     sem_table = host_copy(self._tables.semantics.ids) if out is None else None
     table_version = (
@@ -545,7 +558,11 @@ class RendererControls[S]:
     return v
 
   def _gt_instances(self, frame: Frame) -> ground_truth.Instances:
-    """The instances of `frame` as the NOCS kernel reads them."""
+    """The instances of `frame` as the NOCS and bounding-box kernels read them."""
+    if frame.instance_pos is None or frame.instance_rot is None:
+      raise ValueError(
+        "ground-truth pose query requires instance poses: pass sim=... or call render(sim) first"
+      )
     inst = ground_truth.Instances()
     inst.shape = self.scene.instance_type
     inst.mesh, inst.size = frame.instance_mesh, frame.instance_size

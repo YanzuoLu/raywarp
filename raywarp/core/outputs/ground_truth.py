@@ -143,7 +143,7 @@ def camera_normals(
     n = wp.vec3(normal16[w, i])
   else:
     n = normal[w, i]
-  out[w, i] = _to_opencv(rot[w, _camera_of(lens, i)], n)
+  out[w, i] = _to_opencv(rot[w % rot.shape[0], _camera_of(lens, i)], n)
 
 
 @wp.func
@@ -158,9 +158,10 @@ def _pose(
   slot = inst.pose_slot[k]
   if inst.compact:
     if slot >= 0:
-      return inst.pos[w, slot], inst.rot[w, slot]
+      r = w % inst.pos.shape[0]
+      return inst.pos[r, slot], inst.rot[r, slot]
     return inst.shared_pos[-1 - slot], inst.shared_rot[-1 - slot]
-  row = wp.where(slot >= 0, w, 0)  # a shared instance's pose: world 0's column
+  row = wp.where(slot >= 0, w % inst.pos.shape[0], 0)  # a shared instance's pose: world 0's column
   return inst.pos[row, k], inst.rot[row, k]
 
 
@@ -235,8 +236,8 @@ def nocs(
     views.fovy[w % views.fovy.shape[0], c],
     views.intrinsics[w % views.intrinsics.shape[0], c],
     views.distortion[w % views.distortion.shape[0], c],
-    views.pos[w, c],
-    views.rot[w, c],
+    views.pos[w % views.pos.shape[0], c],
+    views.rot[w % views.rot.shape[0], c],
     views.res[c],
     i - lens.adr,
     d,
