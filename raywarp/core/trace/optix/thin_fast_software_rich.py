@@ -30,6 +30,7 @@ from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.output_layout import (
   OUT_ALPHA,
+  OUT_ANY_COLOR,
   OUT_DEPTH,
   OUT_HDR,
   OUT_SEG,
@@ -2261,6 +2262,8 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
         vl_rad = wp.vec3(s_res[0], s_res[1], s_res[2])
         if want_rich and sub == 0:
           _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, vl_rad)
+        if not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
+          return
         if is_multi:
           acc_idx = worldid * disp.npix_world + adr
           _atomic_add_vec3(accum_hdr, acc_idx, vl_rad)
@@ -2291,6 +2294,8 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
         _sw_clear_soft_buf(cams, disp, worldid, adr)
       if want_rich and sub == 0:
         _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
+      if not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
+        return
       rad = bg_fn(env, p, worldid, direction, prim_spread, True)
       if is_multi:
         _atomic_add_vec3(accum_hdr, worldid * disp.npix_world + adr, rad)
@@ -2329,6 +2334,8 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     rad = emission_radiance(emissive_val, world_exp, relative_emission(p.relative_emission, surf))
     if want_rich and sub == 0:
       _write_rich_surface_aovs(out, worldid, adr, surf.base_color, normal, surf.perceptual_roughness, surf.metallic, rad)
+    if not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
+      return
 
     if use_soft_sh or ((not is_multi) and disp.soft_filter != 0):
       tframe_s = _sw_soft_tframe(cams, disp, worldid) if ((not is_multi) and disp.soft_filter != 0) else 0
@@ -3017,7 +3024,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
               _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, vl_rad)
             aov_written = True
           covered = 1.0
-          if not pix.want_rgb:
+          if not pix.want_rgb or not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
             return
           if (geo.bits2 & wp.static(toggles.SURF_TRANSMISSIVE)) != 0:
             rad += wp.cw_mul(vl_rad, tint) * throughput
@@ -3033,7 +3040,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
             write_hit(geo, out, worldid, adr, hit, cur_org, cur_dir)
             _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
           aov_written = True
-          if not pix.want_rgb:
+          if not pix.want_rgb or not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
             return
         handled_solid = int(0)
         if layer_idx > 0 and cur_rem <= 0.0 and inside >= 0 and (geo.bits2 & wp.static(toggles.GLASS_SHAPES)) != 0:
@@ -3116,7 +3123,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
             )
         aov_written = True
         covered = 1.0
-        if not pix.want_rgb:
+        if not pix.want_rgb or not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
           return
 
       l_scale, nt, ntint, ndir, nspread, counted, nmed = _wf_blend_smooth(
@@ -3330,7 +3337,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       if want_rich and sub == 0:
         write_hit(geo, out, worldid, adr, no_hit(0.0), cur_org, cur_dir)
         _write_rich_surface_aovs(out, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), 0.0, 0.0, wp.vec3(0.0))
-      if not pix.want_rgb:
+      if not pix.want_rgb or not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
         return
 
     acc_idx = worldid * disp.npix_world + adr

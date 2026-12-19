@@ -147,6 +147,14 @@ class Baked:
     # world reset to earlier inputs renders as before (no state of past episodes).
     self._authored: dict[str, AnyDeviceArray] = {}
     self._authored_colors: wp.array[wp.vec4, [int, int]] | None = None
+    # Steady-state host caches for `probes()`:
+    # - `_probe_key_cache`: avoids rebuilding `probe.probe_features` (`2x dataclasses.replace`)
+    #   when `(ctx.generation[0], ctx.settings, ctx.effective)` are unchanged.
+    # - `_static_gi_ok` / `_static_gi_state`: on static `nworld == 1` frozen GI with zero live
+    #   shared GI inputs, skips redundant 2-launch `vol.groups.track()` on unchanged frames.
+    self._probe_key_cache: tuple[int, object, object, tuple[object, ...]] | None = None
+    self._static_gi_ok: bool = False
+    self._static_gi_state: tuple[int, object, object, int, Frame] | None = None
 
   def drop_grid(self) -> None:
     """Rebuilds the light grid / light BVH on its next use."""
@@ -242,6 +250,8 @@ class Baked:
       self._authored.clear()
       self._authored_colors = None
     self._dynamic_shared = False
+    self._static_gi_ok = False
+    self._static_gi_state = None
     # Set by `Renderer._reset_worlds` outside graph capture so the next `probes()` checks GI
     # overflow synchronously before rendering Frame 0 (eliminating the 1-frame stale GI lag on
     # episode reset / `active=` resume without adding any host sync to steady-state frames).
@@ -338,12 +348,13 @@ class Baked:
     or when footprint fields are declared per world without a movable-light hint. Scenes with
     `nlight > LIGHT_BVH_MIN_LIGHTS` (or `lighting.light_bvh=True`) build the SAOH Light BVH and
     bypass `grid.py` to avoid per-cell OOM."""
+    nlight = 0 if ctx.effective.nlight == 0 else ctx.scene.nlight
     bvh_opt = ctx.settings.lighting.light_bvh
     dr_blocks_bvh = bool(ctx.per_world_fields & GRID_FIELDS) and bvh_opt != True  # noqa: E712
     use_bvh = not dr_blocks_bvh and (
-      (bvh_opt is True) or (bvh_opt == "auto" and ctx.scene.nlight > bvh_lib.LIGHT_BVH_MIN_LIGHTS)
+      (bvh_opt is True) or (bvh_opt == "auto" and nlight > bvh_lib.LIGHT_BVH_MIN_LIGHTS)
     )
-    if use_bvh and ctx.scene.nlight > 0:
+    if use_bvh and nlight > 0:
       if self.grid is not None:
         self.grid = None
         self.generation += 1
@@ -502,6 +513,16 @@ class Baked:
       gate=vol.groups.shared_gate,
     )
 
+  def _cached_probe_key(self, ctx: FrameContext) -> tuple[object, ...]:
+    """Caches `bake_keys.probe_key(ctx)` across unchanged frames (invalidates on any settings,
+    effective-feature, or renderer generation change)."""
+    cached = self._probe_key_cache
+    if cached is not None and cached[0] == ctx.generation[0] and cached[1] is ctx.settings and cached[2] is ctx.effective:
+      return cached[3]
+    key = bake_keys.probe_key(ctx)
+    self._probe_key_cache = (ctx.generation[0], ctx.settings, ctx.effective, key)
+    return key
+
   def probes(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, force: int = 0) -> None:  # noqa: C901, PLR0915 (GI probe dispatch & dynamic shared fast path)
     """The frame's probe work: the GI bake on the first frame, then GI's periodic updates
     (`force`: that many updates now, none on the bake's frame). A change of `probe_key` drops the
@@ -509,8 +530,26 @@ class Baked:
     f = ctx.effective  # what to bake: the settings' (the kernels: `ctx.features`)
     if not f.gi and self.gi is None:
       return  # nothing baked, nothing to bake: no key to build (a per-frame host cost)
+    static_state = self._static_gi_state
+    if (
+      self._static_gi_ok
+      and static_state is not None
+      and not force
+      and not self._reset_pending
+      and not self._dynamic_shared
+      and self.gi is not None
+      and self.schedule is not None
+      and ctx.settings.gi.update_every <= 0
+      and static_state[0] == ctx.generation[0]
+      and static_state[1] is ctx.settings
+      and static_state[2] is ctx.effective
+      and static_state[3] == ctx.scene.texture_version
+      and static_state[4] is frame
+      and not self.gi.groups._replaced  # noqa: SLF001
+    ):
+      return
     tracked = gi_tracked(ctx, frame)
-    key = (bake_keys.probe_key(ctx), _variable_opacity(ctx, frame), tracked)
+    key = (self._cached_probe_key(ctx), _variable_opacity(ctx, frame), tracked)
     reset_now = self._consume_reset_pending(ctx, frame)
     allow_dyn_shared = _allow_dynamic_shared(ctx)
     # A world's inputs that match no group re-classify the worlds (`shade.gi.groups`): one re-bake.
@@ -570,6 +609,20 @@ class Baked:
       # A frozen bake: check shared inputs; react immediately on the same frame (0-frame lag,
       # 0 extra CUDA syncs) whenever a host-replaced table or CPU in-place digest changed.
       if vol is not None and self._skips is not None:
+        if (
+          self._static_gi_ok
+          and vol.relight is None
+          and vol.basis is None
+          and not vol.groups._replaced  # noqa: SLF001
+          and {
+            name: a.ptr
+            for name, a in gi_groups.shared_inputs(frame)
+            if name not in vol.groups._ignore_shared  # noqa: SLF001
+          }
+          == vol.groups._shared_arrays  # noqa: SLF001
+        ):
+          self._static_gi_state = (ctx.generation[0], ctx.settings, ctx.effective, ctx.scene.texture_version, frame)
+          return
         vol.groups.track(frame, self._skips, shared=True)
         changed_now = vol.groups._replaced or (
           device_caps(vol.device).kind == "cpu" and vol.groups.overflow_code() == gi_groups.SHARED_CHANGED
@@ -727,6 +780,20 @@ class Baked:
       vol.relight.adopt(frame, skips, source)
       vol.relight.bake(gi_lib.relit_inputs(self._probe_inputs(ctx, frame, geo, backend)))
     self._finalize_baked_volume(ctx, frame, backend, vol, geo=geo, tracked=tracked)
+    has_live_shared = any(name in live for name, _ in gi_groups.shared_inputs(frame))
+    self._static_gi_ok = (
+      ctx.nworld == 1
+      and not tracked
+      and not has_live_shared
+      and not self._dynamic_shared
+      and not self._capture_dynamic_shared
+      and vol.relight is None
+      and vol.basis is None
+      and ctx.settings.gi.update_every <= 0
+    )
+    self._static_gi_state = (
+      (ctx.generation[0], ctx.settings, ctx.effective, ctx.scene.texture_version, frame) if self._static_gi_ok else None
+    )
 
   def _finalize_baked_volume(
     self,

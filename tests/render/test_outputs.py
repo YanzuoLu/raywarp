@@ -117,13 +117,16 @@ def test_shaded_and_geometry_outputs():
 
 
 def test_output_word_of_requests():
-  """The output word of a request: one store bit per output (the packed RGBA with every shaded
-  output but a three-channel color), the conventions, the float16 buffers at their bit."""
+  """The output word of a request: one store bit per output (the packed RGBA with every lit
+  output but a three-channel color; surface-only AOVs allocate no hidden RGBA buffer), the
+  conventions, the float16 buffers at their bit."""
   rgba = ol.OUT_RGBA
   assert layout_of(rw.Outputs.of("rgb")) == OutputLayout(bits=rgba)
   assert layout_of(rw.Outputs.of("rgb", "depth", "seg")) == OutputLayout(bits=rgba | ol.OUT_DEPTH | ol.OUT_SEG)
   assert layout_of(rw.Outputs.of("depth")) == OutputLayout(bits=ol.OUT_DEPTH)
-  assert layout_of(rw.Outputs.of("albedo")) == OutputLayout(bits=rgba | ol.OUT_ALBEDO)
+  assert layout_of(rw.Outputs.of("albedo")) == OutputLayout(bits=ol.OUT_ALBEDO)
+  assert layout_of(rw.Outputs.of("hdr")) == OutputLayout(bits=rgba | ol.OUT_HDR)
+  assert layout_of(rw.Outputs.of("direct")) == OutputLayout(bits=rgba | ol.OUT_DIRECT)
   # Semantic ids alone go into the seg buffer; with instance ids into their own.
   assert layout_of(rw.Outputs.of("semantic")) == OutputLayout(bits=ol.OUT_SEG | ol.OUT_SEG_SEMANTIC)
   assert layout_of(rw.Outputs.of("seg", "semantic")) == OutputLayout(bits=ol.OUT_SEG | ol.OUT_SEMANTIC)

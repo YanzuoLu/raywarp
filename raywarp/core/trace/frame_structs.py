@@ -289,13 +289,14 @@ def lights_struct(ctx: FrameContext, grid: Grid | None) -> punctual.Lights:
   Renderer before any reader) over the light grid `grid` (None: one cell holding every light)."""
   lit = punctual.Lights()
   lit.lights, lit.hot = ctx.tables.light_pack.lights, ctx.tables.light_pack.hot
-  lit.nlight = ctx.scene.nlight
+  lit.nlight = 0 if ctx.effective.nlight == 0 else ctx.scene.nlight
   lit.falloff_floor = ctx.tables.falloff_floor
   lit.ltc_minv, lit.ltc_mag = ltc.ltc_textures(wp.get_device(ctx.scene.device))
   lit.ies = ctx.tables.light_pack.ies
   lit.visible = ctx.tables.light_pack.visible
-  # `lighting.visible_lights` off: the camera rays test none (a run-time switch).
-  lit.nvisible = ctx.tables.light_pack.nvisible if ctx.settings.lighting.visible_lights else 0
+  # `lighting.visible_lights` off or non-emission AOV-only: the camera rays test none.
+  show_visible = ctx.settings.lighting.visible_lights and ctx.effective.visible_lights
+  lit.nvisible = ctx.tables.light_pack.nvisible if show_visible else 0
   lit.extras = ctx.tables.extras_for(ctx.light_bvh, ctx.scene.texture_array)
   toggles.store(lit, word(ctx))
   if grid is not None:

@@ -139,9 +139,13 @@ class RendererControls[S]:
       self._watch.validator.set_ranges(self._per_world.ranges())
       self._changed()
 
+  def _touch_free_camera(self) -> None:
+    """Marks free-camera poses as potentially modified (overridden by `Renderer`)."""
+
   @property
   def camera_pose(self) -> wp.array[wp.transformf, [int, int]]:
     """(nworld, ncam) transforms of the free cameras (mount None), written in place."""
+    self._touch_free_camera()
     return self._rig.free_pose
 
   def set_camera_rays(self, rays: Sequence[RayImageInput]) -> None:
