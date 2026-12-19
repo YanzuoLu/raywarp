@@ -380,3 +380,29 @@ def test_w7_4_p1_4_and_p2_1_spp2_sw_inline_vs_wavefront_parity(monkeypatch: pyte
   rgb_inline, rgb_wf = _render_pair_cpu(scene, cfg, monkeypatch, res=(48, 36))
   max_diff = int(np.abs(rgb_inline.astype(np.int32) - rgb_wf.astype(np.int32)).max())
   assert max_diff <= 1, f"aa.spp=2 SW Inline vs Wavefront mismatch: max_diff={max_diff}"
+
+
+def test_scene_bvh_nworld1_refit_with_multiworld_empty_flex_vert() -> None:
+  """1-world helper `SceneBvh` (e.g. `OptixBackend.software_bvh()` for GI probes) must not slice
+  zero-width `flex_vert` of shape `(nworld, 0)` on non-deformable multi-world frames."""
+  from raywarp.core.trace.accel.bvh import SceneBvh
+
+  b = SceneBuilder()
+  m = b.add_material(Material(base_color=(0.7, 0.7, 0.7), specular_roughness=0.5))
+  b.add_instance(InstanceKind.BOX, xform=_tx((0.0, 0.0, 0.5)), size=(0.5, 0.5, 0.5), material=m)
+  b.add_light(Light.sun((0.3, -0.4, -1.0), illuminance=5.0))
+  b.add_camera("cam", Camera(xform=_look_xform((0.0, -3.0, 1.2), (0.0, 0.0, 0.4)), focal_length=24.0))
+  with wp.ScopedDevice("cpu"):
+    gpu = rw.upload(b.build(), device="cpu")
+    with rw.Renderer(
+      gpu,
+      nworld=4,
+      resolution=(16, 16),
+      settings=rw.RenderSettings.fast(gi=rw.settings.GI(enabled=False)),
+    ) as r:
+      ctx = r.context()
+      frame = r.debug.frame(None)
+      assert frame.flex_vert.shape == (4, 0)
+      helper = SceneBvh(gpu, 1, ctx.layout)
+      helper.refit(frame, 0)
+      helper.deformables.write(frame.flex_vert)
