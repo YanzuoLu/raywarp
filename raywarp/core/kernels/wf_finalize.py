@@ -223,7 +223,7 @@ def _make_finalize_chunk(*, fog: bool) -> wp.Kernel:  # noqa: C901, PLR0915 (Sta
     inv = 1.0 / float(spp2)
     mean = hdr_sum * inv
     store_hdr(out, worldid, adr, mean)
-    _write_soft_filter_bufs(chunk, sq, worldid, adr, pix_idx)
+    _write_soft_filter_bufs(chunk, sq, w_local, adr, pix_idx)
     if env.params.skip_display != 1:
       disp_exp = inline_exposure(
         env.params.skip_display,

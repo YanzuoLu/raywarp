@@ -66,6 +66,13 @@ SETTLED_INTERVAL: Final = 4
 
 
 @wp.func(inline=True)
+def tile_phase_hash(px: int, py: int) -> int:
+  """8x4 warp-uniform tile hash so all 32 lanes of an 8x4 warp share the exact same validation
+  cadence (`0%` SIMT divergence in settled warps)."""
+  return ((px >> 3) * 73856093) ^ ((py >> 2) * 19349663)
+
+
+@wp.func(inline=True)
 def _unpack_oct12(packed: wp.uint32) -> wp.vec3:
   ux = float(packed & wp.uint32(63)) * wp.static(2.0 / 63.0) - 1.0
   uy = float((packed >> wp.uint32(6)) & wp.uint32(63)) * wp.static(2.0 / 63.0) - 1.0

@@ -147,19 +147,16 @@ class OptixRenderer:
       elif tier == "rich":
         from raywarp.core.trace.optix.device import thin_fast_rich_programs  # noqa: PLC0415
 
-        has_glass = (
-          eff.transparency
-          or eff.transmissive
-          or eff.refraction
-          or eff.glass_shapes
-          or eff.translucent_shadows
-          or eff.tinted_shadows
-        )
-        prog = thin_fast_rich_programs.rich_raygen_name(spp=ctx.settings.aa.spp, glass=has_glass)
-        kind = thin_fast_rich_programs.RICH_KIND_BY_RAYGEN[prog]
-        start_thin_fast_rich_ptx_compile(self.device, kind)
-        if has_glass and ctx.settings.aa.spp == 1:
+        has_primary_glass = eff.transparency or eff.transmissive or eff.refraction or eff.glass_shapes
+        has_glass = has_primary_glass or (eff.shadows and (eff.translucent_shadows or eff.tinted_shadows))
+        if has_glass and not has_primary_glass and ctx.settings.aa.spp == 1:
           start_thin_fast_rich_ptx_compile(self.device, thin_fast_rich_programs.RICH_KIND_GLASS_OPAQUE)
+        else:
+          prog = thin_fast_rich_programs.rich_raygen_name(spp=ctx.settings.aa.spp, glass=has_glass)
+          kind = thin_fast_rich_programs.RICH_KIND_BY_RAYGEN[prog]
+          start_thin_fast_rich_ptx_compile(self.device, kind)
+          if has_primary_glass and ctx.settings.aa.spp == 1:
+            start_thin_fast_rich_ptx_compile(self.device, thin_fast_rich_programs.RICH_KIND_GLASS_OPAQUE)
         # Overlap Pass-2 compacted reflection bounce PTX compile in parallel with Pass 1!
         if eff.glossy > 0 and ctx.settings.aa.spp == 1:
           bounce_kind = (

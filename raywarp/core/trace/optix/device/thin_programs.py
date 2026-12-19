@@ -1126,12 +1126,6 @@ def build_thin() -> wp.Module:  # noqa: C901, PLR0915  # single fixed OptiX modu
     native.optix_payload_type_camera()
     native.optix_closesthit_custom()
 
-  @_thin_program(module, "__closesthit__shadow_t")
-  def closesthit_shadow_t(_p: ThinLaunchParams):
-    """Opaque blocker distance writer for translucent-aware penumbra rays (`trace_shadow_t`)."""
-    native.optix_payload_type_shadow()
-    intrinsics.optix_closesthit_shadow_t()
-
   # --- Shared triangle any-hit helper (inlined directly into camera + shadow programs) ---
   cut_triangle = cutout.make_cut_triangle(has_mesh=True, has_box=True, live_uv=True, bound=bound)
 

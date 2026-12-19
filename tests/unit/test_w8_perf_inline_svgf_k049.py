@@ -106,7 +106,7 @@ def test_launch_params_within_limit_and_svgf_flag_disjoint() -> None:
   """`FastLaunchParams` & `RichLaunchParams` stay <= 7,680 B and `RICH_SVGF` is disjoint."""
   assert thin_fast_programs.fast_params_size() <= 7680
   assert thin_fast_rich_programs.rich_params_size() <= 7680
-  assert thin_fast_rich_programs.AUX_PTRS_LEN == 30
+  assert thin_fast_rich_programs.AUX_PTRS_LEN == 31
 
   used_rich_bits = {
     thin_fast_rich_programs.RICH_VISIBLE_LIGHTS,

@@ -691,6 +691,104 @@ def shared_shadow_bounds(
 
 
 @wp.kernel
+def shared_translucent_bounds(
+  # Model:
+  instance_type: wp.array1d[int],
+  instance_mesh: wp.array2d[int],
+  mesh_lower: wp.array1d[wp.vec3],
+  mesh_upper: wp.array1d[wp.vec3],
+  mesh_frame_t: wp.array1d[wp.mat33],
+  hfield_half: wp.array1d[wp.vec3],
+  instance_size: wp.array2d[wp.vec3],
+  # Data in:
+  shared_pos_in: wp.array1d[wp.vec3],
+  shared_rot_in: wp.array1d[wp.mat33],
+  # In:
+  ids: wp.array1d[int],
+  cols: wp.array1d[int],
+  out_offset: int,
+  # Out:
+  aabb_out: wp.array1d[wp.vec3],
+):
+  """Merged world-space AABB of shared translucent shadow casters (`AR-6` slab bypass)."""
+  lo = wp.vec3(wp.static(BIG))
+  hi = wp.vec3(-wp.static(BIG))
+  n = ids.shape[0]
+  for k in range(n):
+    gi = ids[k]
+    col = cols[k]
+    pos = shared_pos_in[col]
+    rot = shared_rot_in[col]
+    size = batched(instance_size, 0, gi)
+    l_k, u_k = _member_aabb(
+      instance_type, instance_mesh, mesh_lower, mesh_upper, mesh_frame_t, hfield_half, 0, gi, pos, rot, size
+    )
+    lo = wp.min(lo, l_k)
+    hi = wp.max(hi, u_k)
+  if lo[0] <= hi[0]:
+    ext = hi - lo
+    largest = wp.max(wp.max(ext[0], ext[1]), ext[2])
+    pad = wp.static(rt_trace.CELL_PAD_REL) * largest + wp.static(rt_trace.CELL_PAD_ABS)
+    aabb_out[out_offset + 0] = lo - wp.vec3(pad)
+    aabb_out[out_offset + 1] = hi + wp.vec3(pad)
+  else:
+    aabb_out[out_offset + 0] = wp.vec3(wp.static(BIG))
+    aabb_out[out_offset + 1] = wp.vec3(-wp.static(BIG))
+
+
+@wp.kernel
+def world_translucent_bounds(
+  # Model:
+  instance_type: wp.array1d[int],
+  instance_mesh: wp.array2d[int],
+  mesh_lower: wp.array1d[wp.vec3],
+  mesh_upper: wp.array1d[wp.vec3],
+  mesh_frame_t: wp.array1d[wp.mat33],
+  hfield_half: wp.array1d[wp.vec3],
+  instance_size: wp.array2d[wp.vec3],
+  # Data in:
+  instance_pos_in: wp.array2d[wp.vec3],
+  instance_rot_in: wp.array2d[wp.mat33],
+  instance_visible_in: wp.array2d[int],
+  visible_slot: wp.array1d[int],
+  visibility: bool,
+  # In:
+  ids: wp.array1d[int],
+  cols: wp.array1d[int],
+  # Out:
+  aabb_out: wp.array1d[wp.vec3],
+):
+  """Per-world merged AABB of translucent shadow casters (`AR-6` slab bypass, 1 thread/world)."""
+  w = wp.tid()
+  lo = wp.vec3(wp.static(BIG))
+  hi = wp.vec3(-wp.static(BIG))
+  n = ids.shape[0]
+  for k in range(n):
+    gi = ids[k]
+    if visibility and not instance_shown(visible_slot, instance_visible_in, wp.vec4(1.0), True, w, gi):
+      continue
+    col = cols[k]
+    pos = instance_pos_in[w, col]
+    rot = instance_rot_in[w, col]
+    size = batched(instance_size, w, gi)
+    l_k, u_k = _member_aabb(
+      instance_type, instance_mesh, mesh_lower, mesh_upper, mesh_frame_t, hfield_half, w, gi, pos, rot, size
+    )
+    lo = wp.min(lo, l_k)
+    hi = wp.max(hi, u_k)
+  base = w * 2
+  if lo[0] <= hi[0]:
+    ext = hi - lo
+    largest = wp.max(wp.max(ext[0], ext[1]), ext[2])
+    pad = wp.static(rt_trace.CELL_PAD_REL) * largest + wp.static(rt_trace.CELL_PAD_ABS)
+    aabb_out[base + 0] = lo - wp.vec3(pad)
+    aabb_out[base + 1] = hi + wp.vec3(pad)
+  else:
+    aabb_out[base + 0] = wp.vec3(wp.static(BIG))
+    aabb_out[base + 1] = wp.vec3(-wp.static(BIG))
+
+
+@wp.kernel
 def no_bounds(
   # Out:
   bounds_out: wp.array1d[float],

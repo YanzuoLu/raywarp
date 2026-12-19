@@ -24,7 +24,8 @@ import numpy as np
 import warp as wp
 
 from raywarp.core.build.kernel_cache import kernel_code
-from raywarp.core.kernels.abi.output_layout import OUT_HDR, OUT_HDR_SQRT
+from raywarp.core.kernels.abi import structs as kernel_structs
+from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_HDR, OUT_HDR_SQRT
 from raywarp.core.kernels.wf_common import (
   CAM_PINHOLE,
   THIN_DIRECT_SHADOW,
@@ -95,21 +96,19 @@ from raywarp.core.trace.optix.device.thin_fast_rich_programs import (
   RQ_CAPACITY,
   RQ_COAT_DIR,
   RQ_COAT_OPEN,
-  RQ_COAT_SPREAD,
   RQ_COAT_WEIGHT,
-  RQ_CONE_SPREAD,
   RQ_COUNT,
   RQ_GLASS_ACCUM,
   RQ_GLASS_RES_CAP,
   RQ_GLASS_RESOLVE,
   RQ_NORMALS_HEAD,
-  RQ_OPEN_RGB,
-  RQ_ORIGIN,
+  RQ_OPEN_SPR,
+  RQ_ORIGIN_CONE,
   RQ_PIX_ID,
   RQ_PRIM_RAD,
   RQ_PTRS_LEN,
   RQ_RAY_DIR,
-  RQ_WEIGHT,
+  RQ_WT_CSPR,
   RichKind,
   RichLaunchParams,
   build_thin_fast_rich_kind,
@@ -149,7 +148,7 @@ from raywarp.core.trace.optix.pipeline import (
   record_options,
 )
 from raywarp.core.trace.optix.rich_post import (
-  make_filter_soft_shadows,
+  launch_filter_soft_shadows,
   make_finalize_spp_accum,
   make_precompute_rolling_shutter,
   make_resolve_glass_refl,
@@ -169,37 +168,36 @@ if TYPE_CHECKING:
   from raywarp.core.trace.optix import accel
   from raywarp.core.trace.optix.context import DeviceContext
 
-# Compacted 2-pass OptiX reflection chunk ceiling (16M threads = 1 chunk for 1w 1080p / 4K /
-# 64w x 512^2; chunks 128w x 1024^2 cleanly to bound queue VRAM; Pass 2 launches 1 thread/slot
-# straight-line so OptiX hardware raygen scheduling runs without grid-stride tail stalls).
-OPTIX_REFL_CHUNK_THREADS: Final = 16_777_216
+# Compacted 2-pass OptiX reflection & unified world-chunk ceiling (`AR-1` C3: 4M threads =
+# 1 single chunk on 1080p, 16 worlds/chunk on 512^2x512w, 100% SM saturation & 100% L2 residency).
+OPTIX_REFL_CHUNK_THREADS: Final = 4_194_304
 
 
 @final
 @dataclasses.dataclass
 class _OptixReflQueueBufs:
-  """Device backing arrays and flat `uint64[17]` pointer table for 2-pass OptiX reflections."""
+  """Device backing arrays and flat `uint64[15]` pointer table for compact `AR-1` C3 2-pass OptiX
+  reflections (`52 B/ray` glass, `60 B/ray` no-glass, `+16 B/ray` coat, `r_slot` `glass_accum`)."""
 
   capacity: int
   res_cap: int
   coated: bool
   glass: bool
+  has_prim_rad: bool
   glass_accum_floats: int
   count: wp.array1d[int]
-  pix_id: wp.array1d[wp.vec3i]
-  prim_rad: wp.array1d[wp.vec3]
-  origin: wp.array1d[wp.vec3]
-  ray_dir: wp.array1d[wp.vec3]
-  open_rgb: wp.array1d[wp.vec3]
-  weight: wp.array1d[wp.vec3]
-  cone_spread: wp.array1d[wp.vec2]
+  pix_id: wp.array1d[wp.vec2ui]
+  prim_rad: wp.array1d[wp.vec4h]
+  origin_cone: wp.array1d[wp.vec4]
+  ray_dir: wp.array1d[wp.uint32]
+  open_spr: wp.array1d[wp.vec4h]
+  wt_cspr: wp.array1d[wp.vec4h]
   normals_head: wp.array1d[wp.vec2ui]
-  coat_dir: wp.array1d[wp.vec3]
-  coat_spread: wp.array1d[wp.float32]
-  coat_open: wp.array1d[wp.vec3]
-  coat_weight: wp.array1d[wp.vec3]
+  coat_dir: wp.array1d[wp.uint32]
+  coat_open: wp.array1d[wp.vec4h]
+  coat_weight: wp.array1d[wp.uint32]
   glass_accum: wp.array1d[wp.float32]
-  glass_resolve: wp.array1d[wp.vec3i]
+  glass_resolve: wp.array1d[wp.vec2ui]
   ptrs: wp.array1d[wp.uint64]
 
 
@@ -682,7 +680,6 @@ class _OptixPipelineBase:
     entries: dict[str, str],
     anyhit: frozenset[str],
     *,
-    has_shadow_ch: bool,
     has_shadow_custom_is: bool,
   ) -> tuple[list[OptixObject], list[OptixObject]]:
     """Builds the 2 miss groups + triangle/curve/custom hit-group pairs for `scene`."""
@@ -696,13 +693,11 @@ class _OptixPipelineBase:
     def ah(name: str):
       return (mod_h, entries[name]) if name in anyhit else None
 
-    sh_ch = (mod_h, entries["__closesthit__shadow_t"]) if has_shadow_ch else None
-
     def pair(ch, *, base: str | None, is_=None):
       cam_ah, sh_ah = (None, None) if base is None else (ah(base), ah(base + "_shadow"))
       return [
         self._group(ctx, _hitgroup(ch, ah=cam_ah, is_=is_[0] if is_ else None), types[0]),
-        self._group(ctx, _hitgroup(sh_ch, ah=sh_ah, is_=is_[1] if is_ else None), types[1]),
+        self._group(ctx, _hitgroup(None, ah=sh_ah, is_=is_[1] if is_ else None), types[1]),
       ]
 
     hitgroups = pair((mod_h, entries["__closesthit__triangle"]), base="__anyhit__triangle")
@@ -826,7 +821,6 @@ class OptixThinPipeline(_OptixPipelineBase):
       "__miss__render",
       "__closesthit__triangle",
       "__closesthit__custom",
-      "__closesthit__shadow_t",
     ]
     for shared, kind in HitGroups.of(scene).members():
       if kind == CURVES:
@@ -840,7 +834,7 @@ class OptixThinPipeline(_OptixPipelineBase):
       name: self._group(ctx, _single(api.PROGRAM_GROUP_KIND_RAYGEN, self._module, entries[name])) for name in THIN_RAYGENS
     }
     misses, hitgroups = self._build_miss_and_hitgroups(
-      ctx, scene, self._module, options, entries, anyhit, has_shadow_ch=True, has_shadow_custom_is=True
+      ctx, scene, self._module, options, entries, anyhit, has_shadow_custom_is=True
     )
     self._pco = options.pipeline
     self._raygens = raygens
@@ -961,7 +955,6 @@ class _OptixBoundPipelineBase(_OptixPipelineBase):
     entries: dict[str, str],
     anyhit: frozenset[str],
     *,
-    has_shadow_ch: bool,
     has_shadow_custom_is: bool,
   ) -> _FastModuleBundle:
     options = record_options(record, calls=())
@@ -972,7 +965,6 @@ class _OptixBoundPipelineBase(_OptixPipelineBase):
       options,
       entries,
       anyhit,
-      has_shadow_ch=has_shadow_ch,
       has_shadow_custom_is=has_shadow_custom_is,
     )
     return _FastModuleBundle(
@@ -1169,7 +1161,7 @@ class OptixThinFastPipeline(_OptixBoundPipelineBase):
       opacity_micromaps=self._caps[2],
     )
     bundle = self._build_bound_bundle(
-      mod, record, entries, self._anyhit, has_shadow_ch=False, has_shadow_custom_is=True
+      mod, record, entries, self._anyhit, has_shadow_custom_is=True
     )
     self._mod_bundles[mkey] = bundle
     return bundle
@@ -1243,8 +1235,6 @@ class OptixThinFastRichPipeline(_OptixBoundPipelineBase):
     has_shadow_ray = kind in (RICH_KIND_GLASS, RICH_KIND_GLASS_OPAQUE, RICH_KIND_GLASS_BOUNCE)
     custom_shadows = (False, True) if has_shadow_ray else (False,)
     required = [RICH_RAYGEN_BY_KIND[kind], "__miss__render", "__closesthit__triangle", "__closesthit__custom"]
-    if has_shadow_ray:
-      required.append("__closesthit__shadow_t")
     for shared, hkind in HitGroups.of(self.scene).members():
       if hkind == CURVES:
         required.append("__closesthit__curve" + ("_shared" if shared else ""))
@@ -1290,7 +1280,6 @@ class OptixThinFastRichPipeline(_OptixBoundPipelineBase):
       record,
       entries,
       rich_anyhit_programs(kind),
-      has_shadow_ch=has_shadow_ray,
       has_shadow_custom_is=has_shadow_ray,
     )
     self._mod_bundles[mkey] = bundle
@@ -1429,16 +1418,23 @@ class OptixThinTracer:
       self._alpha_tile = arr
     return arr
 
-  def _ensure_rich_vis(self, need: int) -> tuple[wp.array1d[wp.int32], wp.array1d[wp.float32]]:
-    vi, vt = self._rich_vis_inst, self._rich_vis_t
-    if vi is None or vt is None or int(vi.shape[0]) < need:
+  def _ensure_rich_vis_inst(self, need: int) -> wp.array1d[wp.int32]:
+    vi = self._rich_vis_inst
+    if vi is None or int(vi.shape[0]) < need:
       if device_caps(self.device).capturing():
-        raise RuntimeError("rich primary-visibility buffer must be allocated outside a capture first")
+        raise RuntimeError("rich primary-visibility instance buffer must be allocated outside a capture first")
       vi = wp.zeros(need, dtype=wp.int32, device=self.device)
-      vt = wp.zeros(need, dtype=wp.float32, device=self.device)
       self._rich_vis_inst = vi
+    return vi
+
+  def _ensure_rich_vis_t(self, need: int) -> wp.array1d[wp.float32]:
+    vt = self._rich_vis_t
+    if vt is None or int(vt.shape[0]) < need:
+      if device_caps(self.device).capturing():
+        raise RuntimeError("rich primary-visibility depth buffer must be allocated outside a capture first")
+      vt = wp.zeros(need, dtype=wp.float32, device=self.device)
       self._rich_vis_t = vt
-    return vi, vt
+    return vt
 
   def _ensure_rs_poses(self, need: int) -> tuple[wp.array1d[wp.vec3], wp.array1d[wp.mat33]]:
     rp, rr = self._rs_pos, self._rs_rot
@@ -1494,9 +1490,11 @@ class OptixThinTracer:
     glass: bool,
     glass_accum_floats: int,
   ) -> _OptixReflQueueBufs:
-    """Returns reusable compacted 2-pass OptiX reflection queue buffers."""
+    """Returns reusable compacted `AR-1` C3 2-pass OptiX reflection queue buffers (`52/60/68 B/ray`,
+    dead `prim_rad` skipped when `glass=True`, `r_slot`-indexed chunked `glass_accum`)."""
     cap = max(needed_rays, 1)
     res_cap = max(needed_res, 1)
+    need_prim_rad = not glass
     g_floats = max(glass_accum_floats, 4) if glass else 4
     rq = self._refl_queue
     if (
@@ -1504,47 +1502,46 @@ class OptixThinTracer:
       and rq.capacity >= cap
       and rq.res_cap >= res_cap
       and (not coated or rq.coated)
+      and (not need_prim_rad or rq.has_prim_rad)
       and (not glass or (rq.glass and rq.glass_accum_floats >= g_floats))
     ):
       return rq
     if device_caps(self.device).capturing():
       raise RuntimeError("2-pass OptiX reflection queue must be allocated outside a capture first")
+    has_prim_rad = need_prim_rad
     if rq is not None:
       cap = max(cap, rq.capacity)
       res_cap = max(res_cap, rq.res_cap)
       coated = coated or rq.coated
       glass = glass or rq.glass
+      has_prim_rad = has_prim_rad or rq.has_prim_rad
       g_floats = max(g_floats, rq.glass_accum_floats) if glass else 4
     dev = self.device
     count = wp.zeros(3, dtype=int, device=dev)
-    pix_id = wp.empty(cap, dtype=wp.vec3i, device=dev)
-    prim_rad = wp.empty(cap, dtype=wp.vec3, device=dev)
-    origin = wp.empty(cap, dtype=wp.vec3, device=dev)
-    ray_dir = wp.empty(cap, dtype=wp.vec3, device=dev)
-    open_rgb = wp.empty(cap, dtype=wp.vec3, device=dev)
-    weight = wp.empty(cap, dtype=wp.vec3, device=dev)
-    cone_spread = wp.empty(cap, dtype=wp.vec2, device=dev)
+    pix_id = wp.empty(cap, dtype=wp.vec2ui, device=dev)
+    prim_rad = wp.empty(cap if has_prim_rad else 1, dtype=wp.vec4h, device=dev)
+    origin_cone = wp.empty(cap, dtype=wp.vec4, device=dev)
+    ray_dir = wp.empty(cap, dtype=wp.uint32, device=dev)
+    open_spr = wp.empty(cap, dtype=wp.vec4h, device=dev)
+    wt_cspr = wp.empty(cap, dtype=wp.vec4h, device=dev)
     normals_head = wp.empty(cap, dtype=wp.vec2ui, device=dev)
     coat_n = cap if coated else 1
-    coat_dir = wp.empty(coat_n, dtype=wp.vec3, device=dev)
-    coat_spread = wp.empty(coat_n, dtype=wp.float32, device=dev)
-    coat_open = wp.empty(coat_n, dtype=wp.vec3, device=dev)
-    coat_weight = wp.zeros(coat_n, dtype=wp.vec3, device=dev)
+    coat_dir = wp.empty(coat_n, dtype=wp.uint32, device=dev)
+    coat_open = wp.empty(coat_n, dtype=wp.vec4h, device=dev)
+    coat_weight = wp.zeros(coat_n, dtype=wp.uint32, device=dev)
     glass_accum = wp.zeros(g_floats, dtype=wp.float32, device=dev)
-    glass_resolve = wp.empty(res_cap if glass else 1, dtype=wp.vec3i, device=dev)
+    glass_resolve = wp.empty(res_cap if glass else 1, dtype=wp.vec2ui, device=dev)
     table = [0] * RQ_PTRS_LEN
     table[RQ_COUNT] = int(count.ptr or 0)
     table[RQ_CAPACITY] = cap
     table[RQ_PIX_ID] = int(pix_id.ptr or 0)
     table[RQ_PRIM_RAD] = int(prim_rad.ptr or 0)
-    table[RQ_ORIGIN] = int(origin.ptr or 0)
+    table[RQ_ORIGIN_CONE] = int(origin_cone.ptr or 0)
     table[RQ_RAY_DIR] = int(ray_dir.ptr or 0)
-    table[RQ_OPEN_RGB] = int(open_rgb.ptr or 0)
-    table[RQ_WEIGHT] = int(weight.ptr or 0)
-    table[RQ_CONE_SPREAD] = int(cone_spread.ptr or 0)
+    table[RQ_OPEN_SPR] = int(open_spr.ptr or 0)
+    table[RQ_WT_CSPR] = int(wt_cspr.ptr or 0)
     table[RQ_NORMALS_HEAD] = int(normals_head.ptr or 0)
     table[RQ_COAT_DIR] = int(coat_dir.ptr or 0)
-    table[RQ_COAT_SPREAD] = int(coat_spread.ptr or 0)
     table[RQ_COAT_OPEN] = int(coat_open.ptr or 0)
     table[RQ_COAT_WEIGHT] = int(coat_weight.ptr or 0)
     table[RQ_GLASS_ACCUM] = int(glass_accum.ptr or 0)
@@ -1556,18 +1553,17 @@ class OptixThinTracer:
       res_cap=res_cap,
       coated=coated,
       glass=glass,
+      has_prim_rad=has_prim_rad,
       glass_accum_floats=g_floats,
       count=count,
       pix_id=pix_id,
       prim_rad=prim_rad,
-      origin=origin,
+      origin_cone=origin_cone,
       ray_dir=ray_dir,
-      open_rgb=open_rgb,
-      weight=weight,
-      cone_spread=cone_spread,
+      open_spr=open_spr,
+      wt_cspr=wt_cspr,
       normals_head=normals_head,
       coat_dir=coat_dir,
-      coat_spread=coat_spread,
       coat_open=coat_open,
       coat_weight=coat_weight,
       glass_accum=glass_accum,
@@ -1911,6 +1907,8 @@ class OptixThinTracer:
     spp: int = 1,
     reflections: bool = False,
     glass: bool = False,
+    has_primary_glass: bool | None = None,
+    has_reflective_translucent: bool = True,
     area_lights: bool = False,
     cam_model: int = CAM_PINHOLE,
     centred_first: bool = False,
@@ -1996,17 +1994,45 @@ class OptixThinTracer:
       accum_arr = self._ensure_spp_accum(need_accum)
       spp_accum_ptr = int(accum_arr.ptr or 0)
 
+    if uniform_tiled:
+      w, h = ctx.cameras.sizes[0]
+      tiles_x = (w + 7) // 8
+      tiles_y = (h + 3) // 4
+      tiles_per_world = tiles_x * tiles_y
+      threads_per_world = ncam * tiles_per_world * spp_thread_mult * 32
+      total_threads = ctx.nunit * threads_per_world
+    else:
+      w = h = tiles_x = tiles_per_world = 0
+      threads_per_world = ctx.nray * spp_thread_mult
+      total_threads = ctx.nunit * threads_per_world
+
+    # Whole-world aligned chunking (`AR-1` C3): keeps every world intact across Penumbra +
+    # `_rich_vis_inst` + reflection queues (100% L2-resident, 0 cross-world dependencies).
+    chunk_lim = OPTIX_REFL_CHUNK_THREADS
+    if spp == 1 and threads_per_world > 0 and threads_per_world <= chunk_lim:
+      chunk_worlds = max(1, min(ctx.nunit, chunk_lim // threads_per_world))
+      chunk_threads = chunk_worlds * threads_per_world
+    else:
+      chunk_worlds = 1 if ctx.nunit > 0 else 0
+      chunk_threads = min(total_threads, chunk_lim) if total_threads > 0 else 0
+    chunk_pix = min(total_threads, chunk_threads) if total_threads > 0 else 0
+    chunk_buf_npix = max(chunk_worlds * ctx.nray, 1) if spp == 1 else max(ctx.nworld * ctx.nray, 1)
+
     vis_inst: wp.array1d[wp.int32] | None = None
-    vis_t: wp.array1d[wp.float32] | None = None
+    vis_t_arr = self._dummy_f32
     vis_inst_ptr = 0
     vis_t_ptr = 0
     jitter_ptr = 0
     if need_motion and ctx.history is not None:
       tmp = ctx.history.struct
-      need_vis = max(ctx.nworld * ctx.nray, 1)
-      vis_inst, vis_t = self._ensure_rich_vis(need_vis)
+      vis_inst = self._ensure_rich_vis_inst(chunk_buf_npix)
       vis_inst_ptr = int(vis_inst.ptr or 0)
-      vis_t_ptr = int(vis_t.ptr or 0)
+      can_use_out_depth = bool(out.bits & OUT_DEPTH) and ncam > 0 and all(
+        (wt & kernel_structs.WANT_DEPTH) != 0 for wt in ctx.cameras.wants[:ncam]
+      )
+      if not can_use_out_depth:
+        vis_t_arr = self._ensure_rich_vis_t(chunk_buf_npix)
+        vis_t_ptr = int(vis_t_arr.ptr or 0)
       jitter_ptr = int(tmp.jitter.ptr or 0) if ctx.settings.taa_enabled() else 0
 
     seed_ptr = 0
@@ -2022,8 +2048,7 @@ class OptixThinTracer:
     unsh_buf_ptr = 0
     soft_meta_ptr = 0
     if use_soft_filter:
-      need_sf = max(ctx.nworld * ctx.nray, 1)
-      soft_buf, unsh_buf, soft_meta = self._ensure_soft_filter_bufs(need_sf)
+      soft_buf, unsh_buf, soft_meta = self._ensure_soft_filter_bufs(chunk_buf_npix)
       soft_buf_ptr = int(soft_buf.ptr or 0)
       unsh_buf_ptr = int(unsh_buf.ptr or 0)
       soft_meta_ptr = int(soft_meta.ptr or 0)
@@ -2059,29 +2084,20 @@ class OptixThinTracer:
       rs_rot_ptr = int(rs_rot_arr.ptr or 0)
       rs_ncam = ncam
 
-    if uniform_tiled:
-      w, h = ctx.cameras.sizes[0]
-      tiles_x = (w + 7) // 8
-      tiles_y = (h + 3) // 4
-      tiles_per_world = tiles_x * tiles_y
-      total_threads = ctx.nunit * ncam * tiles_per_world * spp_thread_mult * 32
-    else:
-      w = h = tiles_x = tiles_per_world = 0
-      total_threads = ctx.nunit * ctx.nray * spp_thread_mult
-
-    use_k030 = glass and spp == 1 and total_threads > 0
+    primary_glass = glass if has_primary_glass is None else has_primary_glass
+    use_k030 = primary_glass and spp == 1 and total_threads > 0
+    use_glass_opaque_only = glass and (not primary_glass) and spp == 1 and total_threads > 0
     use_2pass_refl = reflections and spp == 1 and total_threads > 0
     rq: _OptixReflQueueBufs | None = None
     refl_queue_ptr = 0
-    chunk_lim = OPTIX_REFL_CHUNK_THREADS
-    chunk_pix = min(total_threads, chunk_lim)
     if use_2pass_refl:
+      ray_cap_chunk = ((chunk_pix * 5 + 3) // 4) if (glass and has_reflective_translucent) else chunk_pix
       rq = self._ensure_refl_queue(
-        needed_rays=chunk_pix * (2 if glass else 1),
+        needed_rays=ray_cap_chunk,
         needed_res=chunk_pix,
         coated=coated,
         glass=glass,
-        glass_accum_floats=ctx.nworld * ctx.nray * 4 if glass else 4,
+        glass_accum_floats=chunk_pix * 4 if glass else 4,
       )
       refl_queue_ptr = int(rq.ptrs.ptr or 0)
     gq_count_arr: wp.array1d[int] | None = None
@@ -2102,6 +2118,7 @@ class OptixThinTracer:
       svgf_spec_rad_ptr = int(tmp_s.specular_rad.ptr or 0)
       svgf_diff_albedo_ptr = int(tmp_s.diffuse_albedo.ptr or 0)
       svgf_refl_dist_ptr = int(tmp_s.refl_dist.ptr or 0)
+    trans_aabb_ptr = int(sc.translucent_aabb.ptr or 0) if (glass and sc.translucent_aabb is not None) else 0
 
     aux_vals = (
       int(fn_arr.ptr or 0),
@@ -2134,6 +2151,7 @@ class OptixThinTracer:
       svgf_spec_rad_ptr,
       svgf_diff_albedo_ptr,
       svgf_refl_dist_ptr,
+      trans_aabb_ptr,
     )
     if self._rich_aux_ptrs is None:
       if device_caps(self.device).capturing():
@@ -2188,6 +2206,7 @@ class OptixThinTracer:
     if cached_r is not None and cached_r[0] == rich_key:
       p, bound, total_threads = cached_r[1], cached_r[2], cached_r[3]
       p.offset = wp.int64(0)
+      p.unit_offset = 0
     else:
       p = RichLaunchParams()
       p.geo = rich_geo_from(geo, mats)
@@ -2202,6 +2221,7 @@ class OptixThinTracer:
       p.aux_ptrs = wp.uint64(aux_ptrs_addr)
       p.offset = wp.int64(0)
       p.nunit = ctx.nunit
+      p.unit_offset = 0
       p.nray = ctx.nray
       p.trace_flags = flags
       p.cam_model = cam_model
@@ -2249,7 +2269,7 @@ class OptixThinTracer:
       bound = rich_bound_entries(p)
       self._rich_params_cache = (rich_key, p, bound, total_threads, (geo, mats, lit, cams, env, out))
 
-    prog = rich_raygen_name(spp=spp, glass=glass)
+    prog = RICH_GLASS_OPAQUE if use_glass_opaque_only else rich_raygen_name(spp=spp, glass=glass)
     arch = int(getattr(device_caps(self.device), "arch", 0))
     textured = bool(ctx.effective.textures)
     max_regs = rich_max_registers(
@@ -2267,8 +2287,11 @@ class OptixThinTracer:
       and not ctx.settings.deferred_without_auto()
       and ctx.settings.outputs.hdr is None
     )
-    if use_2pass_refl or use_k030:
-      k_zero_rq = make_zero_optix_refl_queue()
+    sw0 = ctx.cameras.sizes[0][0] if uniform_tiled else 0
+    sh0 = ctx.cameras.sizes[0][1] if uniform_tiled else 0
+    k_motion = make_write_rich_motion() if (need_motion and ctx.history is not None) else None
+    if spp == 1 and total_threads > 0 and chunk_worlds > 0:
+      k_zero_rq = make_zero_optix_refl_queue() if (use_2pass_refl or use_k030) else None
       opaque_regs = (
         rich_max_registers(
           program=RICH_GLASS_OPAQUE,
@@ -2297,57 +2320,89 @@ class OptixThinTracer:
         else 0
       )
       k_res_glass = make_resolve_glass_refl() if (use_2pass_refl and glass) else None
-      chunk_off = 0
-      while chunk_off < total_threads:
-        n_chunk = min(OPTIX_REFL_CHUNK_THREADS, total_threads - chunk_off)
-        p.offset = wp.int64(chunk_off)
-        cnt_zero = rq.count if rq is not None else gq_count_arr
-        assert cnt_zero is not None
-        wp.launch(k_zero_rq, dim=1, inputs=[cnt_zero], device=self.device)
-        if use_k030:
+      for u0 in range(0, ctx.nunit, chunk_worlds):
+        u_cnt = min(chunk_worlds, ctx.nunit - u0)
+        world_chunk_threads = u_cnt * threads_per_world
+        world_base_off = u0 * threads_per_world
+        p.unit_offset = u0
+        sub_off = 0
+        while sub_off < world_chunk_threads:
+          n_chunk = min(chunk_lim, world_chunk_threads - sub_off)
+          p.offset = wp.int64(world_base_off + sub_off)
+          if use_2pass_refl or use_k030:
+            assert k_zero_rq is not None
+            cnt_zero = rq.count if rq is not None else gq_count_arr
+            assert cnt_zero is not None
+            wp.launch(k_zero_rq, dim=1, inputs=[cnt_zero], device=self.device)
+          if use_k030:
+            pipe.launch(
+              RICH_GLASS_OPAQUE,
+              p,
+              n_chunk,
+              self.cut_fn,
+              max_registers=opaque_regs,
+              bound=bound,
+              prelink_locked_exposure=prelink_locked,
+              aniso=aniso,
+            )
           pipe.launch(
-            RICH_GLASS_OPAQUE,
+            prog,
             p,
             n_chunk,
             self.cut_fn,
-            max_registers=opaque_regs,
+            max_registers=max_regs,
             bound=bound,
             prelink_locked_exposure=prelink_locked,
             aniso=aniso,
           )
-        pipe.launch(
-          prog,
-          p,
-          n_chunk,
-          self.cut_fn,
-          max_registers=max_regs,
-          bound=bound,
-          prelink_locked_exposure=prelink_locked,
-          aniso=aniso,
-        )
-        if use_2pass_refl:
-          assert rq is not None
-          bounce_dim = min(rq.capacity, n_chunk * (2 if glass else 1))
-          pipe.launch(
-            bounce_prog,
-            p,
-            bounce_dim,
-            self.cut_fn,
-            max_registers=bounce_regs,
-            bound=bound,
-            prelink_locked_exposure=prelink_locked,
-          )
-          if glass:
-            assert k_res_glass is not None
-            wp.launch(
-              k_res_glass,
-              dim=min(rq.res_cap, n_chunk),
-              inputs=[cams, env, rq.count, rq.glass_resolve, rq.glass_accum, rq.res_cap, ctx.nray],
-              outputs=[out],
-              device=self.device,
+          if use_2pass_refl:
+            assert rq is not None
+            ray_mult_cap = ((n_chunk * 5 + 3) // 4) if (glass and has_reflective_translucent) else n_chunk
+            bounce_dim = min(rq.capacity, ray_mult_cap)
+            pipe.launch(
+              bounce_prog,
+              p,
+              bounce_dim,
+              self.cut_fn,
+              max_registers=bounce_regs,
+              bound=bound,
+              prelink_locked_exposure=prelink_locked,
             )
-        chunk_off += n_chunk
+            if glass:
+              assert k_res_glass is not None
+              wp.launch(
+                k_res_glass,
+                dim=min(rq.res_cap, n_chunk),
+                inputs=[cams, env, rq.count, rq.glass_resolve, rq.glass_accum, rq.res_cap],
+                outputs=[out],
+                device=self.device,
+              )
+          sub_off += n_chunk
+        if use_soft_filter:
+          assert soft_buf is not None and unsh_buf is not None and soft_meta is not None
+          launch_filter_soft_shadows(
+            ctx,
+            cams,
+            out,
+            soft_buf,
+            unsh_buf,
+            soft_meta,
+            sf_samples,
+            self.device,
+            unit_offset=u0,
+            nunit=u_cnt,
+          )
+        if k_motion is not None and ctx.history is not None:
+          assert vis_inst is not None
+          wp.launch(
+            k_motion,
+            dim=(u_cnt, ctx.nray),
+            inputs=[geo, cams, vis_inst, vis_t_arr, rs_pos_arr, rs_rot_arr, rs_stride, ncam, ctx.nray, sw0, sh0, cam_model, u0],
+            outputs=[out, ctx.history.struct],
+            device=self.device,
+          )
       p.offset = wp.int64(0)
+      p.unit_offset = 0
     else:
       pipe.launch(
         prog,
@@ -2359,55 +2414,23 @@ class OptixThinTracer:
         prelink_locked_exposure=prelink_locked,
         aniso=aniso,
       )
-
-    if use_soft_filter:
-      assert soft_buf is not None and unsh_buf is not None and soft_meta is not None
-      k_filt = make_filter_soft_shadows()
-      if uniform_tiled:
-        w0, h0 = ctx.cameras.sizes[0]
-        tx0 = (w0 + 7) // 8
-        ty0 = (h0 + 3) // 4
+      if use_spp_accum:
         wp.launch(
-          k_filt,
-          dim=(ctx.nunit * ncam, ty0, tx0, 32),
-          inputs=[cams, soft_buf, unsh_buf, soft_meta, -ncam, 0, w0, h0, ctx.nray, sf_samples],
+          make_finalize_spp_accum(),
+          dim=(ctx.nunit, ctx.nray),
+          inputs=[cams, env, accum_arr, ctx.nray, sw0, sh0, ncam],
           outputs=[out],
           device=self.device,
         )
-      else:
-        for ci, (wc, hc) in enumerate(ctx.cameras.sizes[:ncam]):
-          txc = (wc + 7) // 8
-          tyc = (hc + 3) // 4
-          wp.launch(
-            k_filt,
-            dim=(ctx.nunit, tyc, txc, 32),
-            inputs=[cams, soft_buf, unsh_buf, soft_meta, ci, ctx.cameras.adr[ci], wc, hc, ctx.nray, sf_samples],
-            outputs=[out],
-            device=self.device,
-          )
-
-    if use_spp_accum:
-      sw0 = ctx.cameras.sizes[0][0] if uniform_tiled else 0
-      sh0 = ctx.cameras.sizes[0][1] if uniform_tiled else 0
-      wp.launch(
-        make_finalize_spp_accum(),
-        dim=(ctx.nunit, ctx.nray),
-        inputs=[cams, env, accum_arr, ctx.nray, sw0, sh0, ncam],
-        outputs=[out],
-        device=self.device,
-      )
-
-    if need_motion and ctx.history is not None:
-      assert vis_inst is not None and vis_t is not None
-      sw0 = ctx.cameras.sizes[0][0] if uniform_tiled else 0
-      sh0 = ctx.cameras.sizes[0][1] if uniform_tiled else 0
-      wp.launch(
-        make_write_rich_motion(),
-        dim=(ctx.nunit, ctx.nray),
-        inputs=[geo, cams, vis_inst, vis_t, rs_pos_arr, rs_rot_arr, rs_stride, ncam, ctx.nray, sw0, sh0, cam_model],
-        outputs=[out, ctx.history.struct],
-        device=self.device,
-      )
+      if k_motion is not None and ctx.history is not None:
+        assert vis_inst is not None
+        wp.launch(
+          k_motion,
+          dim=(ctx.nunit, ctx.nray),
+          inputs=[geo, cams, vis_inst, vis_t_arr, rs_pos_arr, rs_rot_arr, rs_stride, ncam, ctx.nray, sw0, sh0, cam_model, 0],
+          outputs=[out, ctx.history.struct],
+          device=self.device,
+        )
 
     if use_compact and comp is not None and ctx.history is not None:
       comp.classify(
