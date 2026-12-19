@@ -13,6 +13,7 @@ from raywarp.settings import FAST
 
 _ATTR = "renderer_cfg"
 _SKIP = (int, float, str, bytes, bool, bytearray, type)
+_MAX_DEPTH = 6
 
 
 def _has_attr(obj: object) -> bool:
@@ -86,17 +87,17 @@ def with_raywarp[T](
       for k, v in vars(cls).items():
         if not k.startswith("_") and v is not None and not isinstance(v, _SKIP) and not callable(v):
           cloned_v = copy.deepcopy(v)
-          _patch(cloned_v, make, 2)
+          _patch(cloned_v, make, _MAX_DEPTH)
           ns[k] = cloned_v
 
     def _init(self: object, *args: object, **kwargs: object) -> None:
       cls.__init__(self, *args, **kwargs)
-      _patch(self, make, 3, cls)
+      _patch(self, make, _MAX_DEPTH, cls)
 
     ns["__init__"] = _init
     return cast(T, type(f"{cls.__name__}Raywarp", (cls,), ns))
   cloned = copy.deepcopy(cfg_or_cls)
-  _patch(cloned, make, 3)
+  _patch(cloned, make, _MAX_DEPTH)
   return cloned
 
 
@@ -108,5 +109,5 @@ def patch_env_cfg[T](
   scene = getattr(env_cfg, "scene", None)
   if scene is None:
     raise AttributeError("env_cfg has no 'scene' attribute")
-  _patch(scene, functools.partial(_make_cfg, settings, lighting, fast, use_cuda_graph), 2)
+  _patch(scene, functools.partial(_make_cfg, settings, lighting, fast, use_cuda_graph), _MAX_DEPTH)
   return env_cfg

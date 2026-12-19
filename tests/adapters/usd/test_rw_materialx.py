@@ -281,7 +281,7 @@ def test_constants_convert_through_the_mdl_sdk(tmp_path):
   m = _material(builder, "/Looks/M")
   assert m.base_color == pytest.approx((0.8, 0.1, 0.1), abs=0.01)
   assert m.specular_roughness == pytest.approx(0.6, abs=0.02) and m.base_metalness == 0.0
-  assert builder.report.counts["mtlx.generated"] == 1 and builder.report.counts["mdl.distilled"] == 1
+  assert builder.report.counts["mtlx.direct"] == 1 and builder.report.counts["mdl.distilled"] == 0
 
 
 @pytest.mark.parametrize("uv", [None, "st", "st1"])
@@ -367,7 +367,11 @@ def test_without_the_mdl_sdk_a_materialx_stage_raises(tmp_path, monkeypatch):
     raise sdk.MdlSdkError("no SDK (test)")
 
   monkeypatch.setattr(sdk, "api", missing)
-  stage, _ = _network_stage(tmp_path)
+  stage, surface = _network_stage(tmp_path)
+  noise = UsdShade.Shader.Define(stage, "/Looks/M/Noise")
+  noise.CreateIdAttr("ND_noise2d_color3")
+  noise.CreateInput("amplitude", Sdf.ValueTypeNames.Float3).Set((0.5, 0.5, 0.5))
+  surface.GetInput("base_color").ConnectToSource(noise.CreateOutput("out", Sdf.ValueTypeNames.Color3f))
   with pytest.raises(sdk.MdlSdkError):
     rw.formats.usd.read(stage)
 
@@ -487,7 +491,7 @@ def test_every_materialx_surface_is_taken(tmp_path):
   default order."""
   _sdk()
   builder = rw.formats.usd.read(_mtlx_and_mdl_stage(tmp_path, "ND_surface_unlit"))
-  assert builder.report.counts["mtlx.generated"] == 1
+  assert builder.report.counts["mtlx.direct"] == 1
   m = _material(builder, "/Looks/Both")  # unlit: its emission is its color, no base to light
   assert m.ext.flags & rw.scene.MaterialFlags.UNLIT and m.base_color == (0.0, 0.0, 0.0)
 
@@ -502,7 +506,7 @@ def test_universal_openpbr_surface(tmp_path):
   mat.CreateSurfaceOutput().ConnectToSource(shader.CreateOutput("out", Sdf.ValueTypeNames.Token))
   bind(quad(stage, "/Q"), mat)
   builder = rw.formats.usd.read(stage)
-  assert _material(builder, "/Looks/U").base_metalness == pytest.approx(1.0) and builder.report.counts["mtlx.generated"] == 1
+  assert _material(builder, "/Looks/U").base_metalness == pytest.approx(1.0) and builder.report.counts["mtlx.direct"] == 1
 
 
 # -- UsdShade OpenPBR networks against UsdPreviewSurface -------------------------------------------
@@ -633,7 +637,7 @@ def test_usd_openpbr_networks_convert_to_their_examples(tmp_path):
   assert brick.specular_roughness > 0.9 and glass.transmission_weight > 0.9 and paint.coat_weight > 0.9
   textured = mats[f"/Looks/{BRICK_TEXTURED}"]
   assert textured.texture(S.BASE_COLOR) is not None
-  assert builder.report.counts["mtlx.generated"] == 5
+  assert builder.report.counts["mtlx.direct"] == 5
   assert not [k for k in builder.report.dropped if k.startswith("material.")]
 
 
@@ -667,9 +671,9 @@ def test_usd_openpbr_renders_close_to_preview_surface(tmp_path):
   # EON's rough diffuse (flatter, retro-reflective) against Lambert; the glass differs by design
   # (alpha layer vs preview opacity): no bound on it.
   assert flips["Brick"] < 0.1 and flips[BRICK_TEXTURED] < 0.1
-  # Two material models: OpenPBR darkens the base under the coat (coat_darkening, kept by the MDL
-  # distillation), UsdPreviewSurface does not.
-  assert flips["Car_Paint"] < 0.2
+  # Two material models: OpenPBR preserves coat_ior=1.6 and darkens the base under the coat
+  # (coat_darkening=1.0), whereas UsdPreviewSurface uses IOR 1.5 with no coat darkening.
+  assert flips["Car_Paint"] < 0.22
 
 
 def test_fuzz_over_a_constant_base_keeps_the_base_color() -> None:

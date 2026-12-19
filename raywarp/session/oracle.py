@@ -167,6 +167,19 @@ def _count_true(mask: np.ndarray) -> int:
   return int(np.asarray(np.count_nonzero(mask)).item())
 
 
+def _hdr_rgb(frame: np.ndarray, *, planar: bool | None = None) -> np.ndarray:
+  """Extracts `(..., 3)` float32 RGB from HWC/CHW 3- or 4-channel HDR frames."""
+  if frame.ndim == 3:
+    is_chw = planar is True or (planar is None and frame.shape[0] in (3, 4) and frame.shape[2] not in (3, 4))
+    if is_chw:
+      return np.transpose(frame[:3], (1, 2, 0))
+    if frame.shape[2] in (3, 4):
+      return frame[..., :3]
+  elif frame.ndim >= 1 and frame.shape[-1] in (3, 4):
+    return frame[..., :3]
+  raise ValueError(f"hdr frame must have 3 or 4 channels (HWC or CHW), got shape {frame.shape}")
+
+
 def _exposure_stats(
   rgb: Array | None,
   hdr: Array | None,
@@ -174,6 +187,7 @@ def _exposure_stats(
   *,
   hdr_sqrt: bool = False,
   rgb_planar: bool | None = None,
+  hdr_planar: bool | None = None,
 ) -> tuple[float, float, int, float, float, float]:
   """Returns `(clip_pct, black_pct, nan_count, Y_p05, Y_p50, Y_p95)`."""
   nan_count = 0
@@ -209,7 +223,8 @@ def _exposure_stats(
         + 0.0722 * _SRGB_LUT[b.reshape(-1)[::step]]
       )
   if hdr_f is not None:
-    y_raw = hdr_f.reshape(-1, 3) @ _REC709_W
+    hdr_rgb = _hdr_rgb(hdr_f, planar=hdr_planar)
+    y_raw = hdr_rgb.reshape(-1, 3) @ _REC709_W
     y_vals = y_raw if nan_count == 0 else y_raw[np.isfinite(y_raw)]
     if rgb is None and len(y_vals):
       clip_pct = round(100.0 * _count_true(y_vals >= 1.0) / len(y_vals), 2)
@@ -253,7 +268,8 @@ def _top_objects(
   names: Sequence[str] | None,
   top_k: int,
 ) -> tuple[list[TopObject], dict[int, float]]:
-  """Returns `(top_objects, id_to_pct)` from `seg` in a single O(N) `np.bincount` pass."""
+  """Returns `(top_objects, id_to_pct)` from `seg` using compact `np.unique` indexing (safe for
+  sparse large object IDs)."""
   if seg is None:
     return [], {}
   s = np.asarray(seg, np.int32)
@@ -262,39 +278,37 @@ def _top_objects(
   h, w = s.shape
   n_px = float(h * w)
   flat = s.reshape(-1)
-  max_id = int(flat.max())
-  if max_id < 0:
+  valid_mask = flat >= 0
+  if not np.any(valid_mask):
     return [], {}
-  shifted = np.where(flat >= 0, flat + 1, 0)
-  counts_all = np.bincount(shifted, minlength=max_id + 2)
-  counts = counts_all[1:]
-  present = np.flatnonzero(counts)
-  if not len(present):
-    return [], {}
-  order = present[np.argsort(-counts[present])]
-  id_to_pct = {int(oid): round(100.0 * float(counts[oid]) / n_px, 2) for oid in order.tolist()}
+  valid_ids = flat[valid_mask]
+  unique_ids, inv, counts = np.unique(valid_ids, return_inverse=True, return_counts=True)
+  order_idx = np.argsort(-counts)
+  id_to_pct = {int(unique_ids[k]): round(100.0 * float(counts[k]) / n_px, 2) for k in order_idx.tolist()}
   if top_k <= 0:
     return [], id_to_pct
 
-  # Single-pass O(N) centroid & depth accumulation via cached coordinate grids + weighted bincount.
+  # Compact centroid & depth accumulation over 0..len(unique_ids)-1 (zero sparse blowup).
+  n_u = len(unique_ids)
   xs_grid, ys_grid = _coord_grids(h, w)
-  sum_x = np.bincount(shifted, weights=xs_grid, minlength=max_id + 2)[1:]
-  sum_y = np.bincount(shifted, weights=ys_grid, minlength=max_id + 2)[1:]
+  sum_x = np.bincount(inv, weights=xs_grid[valid_mask], minlength=n_u)
+  sum_y = np.bincount(inv, weights=ys_grid[valid_mask], minlength=n_u)
   dep = np.asarray(depth, np.float32) if depth is not None and np.asarray(depth).shape == (h, w) else None
   sum_d: np.ndarray | None = None
   if dep is not None:
-    d_flat = dep.reshape(-1)
+    d_flat = dep.reshape(-1)[valid_mask]
     d_w = d_flat if np.isfinite(d_flat.sum()) else np.where(np.isfinite(d_flat) & (d_flat > 0.0), d_flat, 0.0)
-    sum_d = np.bincount(shifted, weights=d_w, minlength=max_id + 2)[1:]
+    sum_d = np.bincount(inv, weights=d_w, minlength=n_u)
 
   out: list[TopObject] = []
-  for oid in order[:top_k].tolist():
-    c = float(counts[oid])
-    u = round((float(sum_x[oid]) / c + 0.5) / w, 3)
-    v = round((float(sum_y[oid]) / c + 0.5) / h, 3)
+  for k in order_idx[:top_k].tolist():
+    oid = int(unique_ids[k])
+    c = float(counts[k])
+    u = round((float(sum_x[k]) / c + 0.5) / w, 3)
+    v = round((float(sum_y[k]) / c + 0.5) / h, 3)
     obj_depth: float | None = None
-    if sum_d is not None and sum_d[oid] > 0.0:
-      obj_depth = round(float(sum_d[oid] / c), 3)
+    if sum_d is not None and sum_d[k] > 0.0:
+      obj_depth = round(float(sum_d[k] / c), 3)
     out.append({
       "id": oid,
       "name": _object_name(oid, names),
@@ -414,10 +428,11 @@ def oracle_from_arrays(  # noqa: PLR0913  # keyword-only buffer inputs and query
   camera: int = 0,
   hdr_sqrt: bool = False,
   rgb_planar: bool | None = None,
+  hdr_planar: bool | None = None,
 ) -> OracleReport:
   """Computes the ~100-token mathematical Render Oracle from host output arrays."""
   clip_pct, black_pct, nan_count, y05, y50, y95 = _exposure_stats(
-    rgb, hdr, depth, hdr_sqrt=hdr_sqrt, rgb_planar=rgb_planar
+    rgb, hdr, depth, hdr_sqrt=hdr_sqrt, rgb_planar=rgb_planar, hdr_planar=hdr_planar
   )
   cam_clear = _camera_clearance(depth)
   top_objs, id_to_pct = _top_objects(seg, depth, instance_names, top_k)
@@ -450,14 +465,15 @@ def oracle_from_arrays(  # noqa: PLR0913  # keyword-only buffer inputs and query
   }
 
 
-def _renderer_output_flags(renderer: object | None) -> tuple[bool, bool | None, int]:
-  """Returns `(hdr_sqrt, rgb_planar, ncam)` inferred from `renderer`'s settings/buffers."""
+def _renderer_output_flags(renderer: object | None) -> tuple[bool, bool | None, bool | None, int]:
+  """Returns `(hdr_sqrt, rgb_planar, hdr_planar, ncam)` inferred from `renderer`."""
   if renderer is None:
-    return False, None, 1
+    return False, None, None, 1
   settings = getattr(renderer, "settings", None)
   outs_cfg = getattr(settings, "outputs", None)
   hdr_cfg = getattr(outs_cfg, "hdr", None)
   hdr_sqrt = bool(getattr(hdr_cfg, "sqrt", False))
+  hdr_planar = bool(hdr_cfg.planar) if hdr_cfg is not None and hasattr(hdr_cfg, "planar") else None
   buffers = getattr(renderer, "_buffers", None)
   layout = getattr(buffers, "layout", None)
   if layout is not None and not hdr_sqrt:
@@ -467,7 +483,7 @@ def _renderer_output_flags(renderer: object | None) -> tuple[bool, bool | None, 
   rgb_cfg = getattr(outs_cfg, "rgb", None)
   rgb_planar = bool(rgb_cfg.planar) if rgb_cfg is not None and hasattr(rgb_cfg, "planar") else None
   ncam = int(getattr(renderer, "ncam", 1) or 1)
-  return hdr_sqrt, rgb_planar, ncam
+  return hdr_sqrt, rgb_planar, hdr_planar, ncam
 
 
 def _extract_output_frame(
@@ -487,11 +503,13 @@ def _extract_output_frame(
       if cam_buf.ndim >= 5:
         return cam_buf[world, 0]
       if cam_buf.ndim == 4:
-        # `camera_view` returns `(nworld, 1, H, W)` or `(nworld, 3, H, W)` for planar RGB.
-        if planar is True or (planar is None and field == "rgb" and cam_buf.shape[1] in (3, 4)):
+        # `camera_view` returns `(nworld, 1, H, W)` or `(nworld, 3/4, H, W)` for planar RGB/HDR.
+        if planar is True or (
+          planar is None and field in ("rgb", "hdr") and cam_buf.shape[1] in (3, 4) and cam_buf.shape[3] not in (3, 4)
+        ):
           return cam_buf[world]
         return cam_buf[world, 0]
-      return cam_buf[world] if cam_buf.ndim == 3 and field != "rgb" else cam_buf
+      return cam_buf[world] if cam_buf.ndim == 3 and field not in ("rgb", "hdr") else cam_buf
   return _slice_frame(_to_host(getattr(outputs, field, None)), world, camera, ncam=ncam, planar=planar)
 
 
@@ -523,9 +541,9 @@ def oracle(
   outputs = getattr(target, "outputs", target)
   scene = getattr(renderer, "scene", None) if renderer is not None else None
   names = getattr(scene, "instance_names", None) if scene is not None else None
-  hdr_sqrt, rgb_planar, ncam = _renderer_output_flags(renderer)
+  hdr_sqrt, rgb_planar, hdr_planar, ncam = _renderer_output_flags(renderer)
   rgb = _extract_output_frame(outputs, "rgb", world, camera, ncam=ncam, planar=rgb_planar)
-  hdr = _extract_output_frame(outputs, "hdr", world, camera, ncam=ncam)
+  hdr = _extract_output_frame(outputs, "hdr", world, camera, ncam=ncam, planar=hdr_planar)
   depth = _extract_output_frame(outputs, "depth", world, camera, ncam=ncam)
   seg = _extract_output_frame(outputs, "seg", world, camera, ncam=ncam)
   return oracle_from_arrays(
@@ -541,4 +559,5 @@ def oracle(
     camera=camera,
     hdr_sqrt=hdr_sqrt,
     rgb_planar=rgb_planar,
+    hdr_planar=hdr_planar,
   )

@@ -255,6 +255,26 @@ class _SceneReader:
     self._materials: dict[tuple[int, bool], MaterialId] = {}
     self._meshes: dict[int, list[_PrimEntry]] = {}
 
+  def _checked_index(self, index: int, size: int, kind: str) -> int:
+    """Validates `0 <= index < size`, raising `ValueError` instead of `IndexError`."""
+    if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < size:
+      raise ValueError(f"{self.gltf.path}: {kind} index {index} out of range [0, {size})")
+    return index
+
+  def _rgba4(self, values: list[float], name: str) -> list[float]:
+    """Normalizes a 3- or 4-element color factor to `[r, g, b, a]` (alpha defaults to 1.0)."""
+    if len(values) == 4:
+      return values
+    if len(values) == 3:
+      return [values[0], values[1], values[2], 1.0]
+    raise ValueError(f"{self.gltf.path}: {name} needs 3 or 4 components, got {len(values)}")
+
+  def _rgb3(self, values: list[float], name: str) -> list[float]:
+    """Validates an RGB factor has at least 3 components."""
+    if len(values) < 3:
+      raise ValueError(f"{self.gltf.path}: {name} needs at least 3 components, got {len(values)}")
+    return values[:3]
+
   def _spec_gloss_jobs(self) -> tuple[list[tuple[int, int | None, int | None, list[float], list[float]]], set[int]]:
     """Collects textured `KHR_materials_pbrSpecularGlossiness` jobs and their image indices."""
     jobs: list[tuple[int, int | None, int | None, list[float], list[float]]] = []
@@ -283,8 +303,8 @@ class _SceneReader:
         sources.add(d_src)
       if s_src is not None:
         sources.add(s_src)
-      df = nums(sg, "diffuseFactor", (1.0, 1.0, 1.0, 1.0))
-      sf = nums(sg, "specularFactor", (1.0, 1.0, 1.0))
+      df = self._rgba4(nums(sg, "diffuseFactor", (1.0, 1.0, 1.0, 1.0)), f"material {m_idx} diffuseFactor")
+      sf = self._rgb3(nums(sg, "specularFactor", (1.0, 1.0, 1.0)), f"material {m_idx} specularFactor")
       jobs.append((m_idx, d_src, s_src, df, sf))
     return jobs, sources
 
@@ -383,7 +403,7 @@ class _SceneReader:
   def _image_source(self, texture_index: int) -> Path | np.ndarray[[int, int, int], np.dtype[np.uint8 | np.float32]] | None:
     """Resolves glTF texture `texture_index`'s image to a file `Path` or decoded image array
     (returns `None` and reports `gltf.image.decode_failed` if Pillow cannot decode it)."""
-    source = self.gltf.texture_source(texture_index)
+    source = self._checked_index(self.gltf.texture_source(texture_index), len(self.doc.images), "image")
     if source in self._decoded_images:
       return self._decoded_images[source]
     raw_uri = self.doc.images[source].uri
@@ -415,8 +435,12 @@ class _SceneReader:
 
   def _sampler_wrap(self, texture_index: int) -> tuple[Wrap, Wrap]:
     """`(wrapS, wrapT)` of glTF texture `texture_index`."""
-    texture = self.doc.textures[texture_index]
-    sampler = self.doc.samplers[texture.sampler] if texture.sampler is not None else schema.Sampler()
+    texture = self.doc.textures[self._checked_index(texture_index, len(self.doc.textures), "texture")]
+    sampler = (
+      self.doc.samplers[self._checked_index(texture.sampler, len(self.doc.samplers), "sampler")]
+      if texture.sampler is not None
+      else schema.Sampler()
+    )
     ws = _WRAPS.get(sampler.wrapS if sampler.wrapS is not None else _REPEAT, Wrap.REPEAT)
     wt = _WRAPS.get(sampler.wrapT if sampler.wrapT is not None else _REPEAT, Wrap.REPEAT)
     return ws, wt
@@ -463,6 +487,7 @@ class _SceneReader:
     """Canonical OpenPBR `MaterialId` for glTF material `index` keyed by `(index, vertex_color)`."""
     if index is None:
       return NO_MATERIAL
+    index = self._checked_index(index, len(self.doc.materials), "material")
     key = (index, vertex_color)
     if key in self._materials:
       return self._materials[key]
@@ -517,7 +542,7 @@ class _SceneReader:
   def _read_metallic_roughness(self, mat: Material, m: schema.Material, alpha_mode_str: str, name: str) -> Material:
     """Reads glTF metallic-roughness base color, alpha, metalness and roughness."""
     pbr = m.pbrMetallicRoughness or schema.PbrMetallicRoughness()
-    factor = list(pbr.baseColorFactor or [1.0, 1.0, 1.0, 1.0])
+    factor = self._rgba4(list(pbr.baseColorFactor or [1.0, 1.0, 1.0, 1.0]), f"{name}.baseColorFactor")
     metallic = 1.0 if pbr.metallicFactor is None else float(pbr.metallicFactor)
     roughness = 1.0 if pbr.roughnessFactor is None else float(pbr.roughnessFactor)
     mat = dataclasses.replace(
@@ -551,8 +576,8 @@ class _SceneReader:
     material_index: int = -1,
   ) -> Material:
     """Converts `KHR_materials_pbrSpecularGlossiness` to canonical metallic-roughness."""
-    diffuse = nums(sg, "diffuseFactor", (1.0, 1.0, 1.0, 1.0))
-    spec = nums(sg, "specularFactor", (1.0, 1.0, 1.0))
+    diffuse = self._rgba4(nums(sg, "diffuseFactor", (1.0, 1.0, 1.0, 1.0)), f"{name}.diffuseFactor")
+    spec = self._rgb3(nums(sg, "specularFactor", (1.0, 1.0, 1.0)), f"{name}.specularFactor")
     gloss = num(sg, "glossinessFactor", 1.0)
     diff_info = _texture_info(obj(sg, "diffuseTexture")) if "diffuseTexture" in sg else None
     sg_info = _texture_info(obj(sg, "specularGlossinessTexture")) if "specularGlossinessTexture" in sg else None
@@ -1046,14 +1071,18 @@ class _SceneReader:
 
   def _build_mesh(self, mesh_index: int) -> list[_PrimEntry]:
     """Builds all triangle primitives of glTF mesh `mesh_index` once (cached across instances)."""
+    mesh_index = self._checked_index(mesh_index, len(self.doc.meshes), "mesh")
     if mesh_index in self._meshes:
       return self._meshes[mesh_index]
     entries: list[_PrimEntry] = []
     mesh_obj = self.doc.meshes[mesh_index]
     for p, prim in enumerate(mesh_obj.primitives):
+      where = f"mesh{mesh_index}/prim{p}"
+      if prim.targets:
+        self.report.drop("gltf.primitive.morph_targets", where)
       mode = TRIANGLES if prim.mode is None else prim.mode
       if mode not in _SUPPORTED_MODES:
-        self.report.drop(f"gltf.primitive.mode:{mode}", f"mesh{mesh_index}/prim{p}")
+        self.report.drop(f"gltf.primitive.mode:{mode}", where)
         continue
       if "KHR_draco_mesh_compression" in (prim.extensions or {}):
         raise ValueError(
@@ -1061,7 +1090,6 @@ class _SceneReader:
           f"{format_extension_hint('KHR_draco_mesh_compression')}"
         )
       attr = prim.attributes
-      where = f"mesh{mesh_index}/prim{p}"
       pos = self.gltf.accessor(_index(attr.POSITION, "a primitive's POSITION")).astype(np.float32)
       if not np.all(np.isfinite(pos)):
         self.report.drop("gltf.mesh.points.non_finite", where)
@@ -1146,7 +1174,7 @@ class _SceneReader:
 
   def _add_camera(self, index: int, world: Matrix4, path: str) -> None:
     """Adds a perspective or orthographic glTF camera at `world` (Z-up, metres)."""
-    spec = self.doc.cameras[index]
+    spec = self.doc.cameras[self._checked_index(index, len(self.doc.cameras), "camera")]
     xform, scales = orthonormalize(world)
     if float(np.linalg.det(xform[:, :3])) < 0.0:
       self.report.approx("Camera.xform.mirrored(image not mirrored)", path)
@@ -1196,6 +1224,7 @@ class _SceneReader:
 
   def _visit_node(self, index: int, parent: Matrix4, prefix: str, visiting: set[int]) -> None:
     """Visits node `index` and its subtree, emitting mesh instances, lights and cameras."""
+    index = self._checked_index(index, len(self.doc.nodes), "node")
     if index in visiting:
       raise ValueError(f"{self.gltf.path}: cyclic node graph at node {index}")
     visiting.add(index)
@@ -1204,6 +1233,8 @@ class _SceneReader:
       world = parent @ self.gltf.node_matrix(node)
       clean = "".join(c if c.isalnum() or c == "_" else "_" for c in (node.name or ""))[:48]
       path = f"{prefix}/node{index}" + (f"_{clean}" if clean else "")
+      if node.skin is not None:
+        self.report.drop("gltf.node.skin", path)
       if node.mesh is not None:
         for p, entry in enumerate(self._build_mesh(node.mesh)):
           flags = InstanceFlags.DEFAULT | (InstanceFlags.DOUBLE_SIDED if entry.double_sided else InstanceFlags(0))
@@ -1230,7 +1261,8 @@ class _SceneReader:
     if not self.doc.scenes:
       return self.builder
     self._prefetch_images_and_spec_gloss()
-    scene = self.doc.scenes[self.doc.scene if self.doc.scene is not None else 0]
+    scene_index = self._checked_index(self.doc.scene if self.doc.scene is not None else 0, len(self.doc.scenes), "scene")
+    scene = self.doc.scenes[scene_index]
     for index in scene.nodes or []:
       self._visit_node(index, _Y_TO_Z, "/World", set())
     for file in self.gltf.files():

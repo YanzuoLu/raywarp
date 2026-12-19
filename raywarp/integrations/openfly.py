@@ -66,6 +66,16 @@ class RaywarpOpenFlyBridge[S]:
     Raywarp's `CameraSpec`)."""
     if not (math.isfinite(fov) and 0.0 < fov < 180.0):
       raise ValueError(f"fov must be in (0, 180) degrees, got {fov}")
+    if (
+      len(resolution) != 2
+      or isinstance(resolution[0], bool)
+      or isinstance(resolution[1], bool)
+      or not isinstance(resolution[0], int)
+      or not isinstance(resolution[1], int)
+      or resolution[0] <= 0
+      or resolution[1] <= 0
+    ):
+      raise ValueError(f"resolution must be positive (width, height) integers, got {resolution!r}")
     self.camera_width, self.camera_height, self.camera_fov, self.nworld = resolution[0], resolution[1], float(fov), nworld
     tx = math.tan(0.5 * math.radians(fov))
     fovy = math.degrees(2.0 * math.atan(tx * (self.camera_height / self.camera_width)))

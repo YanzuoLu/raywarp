@@ -99,17 +99,19 @@ _WARNED_NO_MATERIALX: list[bool] = [False]
 
 
 def _materialx_mode(shader: UsdShade.Shader) -> str:
-  """MaterialX handling for `shader`: `'sdk'` (MaterialX package installed and recognises the
-  nodedef), `'direct'` (MaterialX package absent, handled by `mtlx_direct`), or `'none'`."""
+  """MaterialX handling for `shader`: `'direct'` (supported OpenPBR / Standard Surface / Unlit
+  graph converted directly by `mtlx_direct`, preserving native OpenPBR 1.1 coat / normal semantics
+  without MDL distillation loss), `'sdk'` (custom/procedural MaterialX graph compiled via the
+  MaterialX package + MDL SDK), or `'none'`."""
   if not str(shader.GetShaderId() or "").startswith("ND_"):
     return "none"
+  if mtlx_direct.can_convert(shader):
+    return "direct"
   try:
     from raywarp.formats.usd.materials.materialx import is_surface  # noqa: PLC0415  # MaterialX only for MaterialX networks
   except ModuleNotFoundError as exc:
     if exc.name is None or exc.name.split(".")[0] != "MaterialX":
       raise
-    if mtlx_direct.is_direct_surface(shader):
-      return "direct"
     if not _WARNED_NO_MATERIALX[0]:
       _WARNED_NO_MATERIALX[0] = True
       warnings.warn(
@@ -364,14 +366,12 @@ def _convert_shader(ctx: ShadeContext, shader: UsdShade.Shader) -> tuple[Materia
   if mtlx_mode == "direct":
     direct = mtlx_direct.convert(ctx, shader)
     if direct is not None:
-      return direct
+      return mtlx_direct.extensions(ctx, shader, direct[0]), direct[1]
     return dataclasses.replace(FALLBACK, name=_MDL_ERROR_NAME), MeshNeeds()
   if mtlx_mode == "sdk":
-    from raywarp.formats.usd.materials.materialx import extensions  # noqa: PLC0415  # MaterialX only for MaterialX networks
-
     mat, needs = ctx.baker.convert(ctx, shader)
     if mat.name != _MDL_ERROR_NAME:
-      mat = extensions(ctx, shader, mat)
+      mat = mtlx_direct.extensions(ctx, shader, mat)
       if str(shader.GetShaderId() or "").startswith(MTLX_UNLIT):
         # Unlit: the distilled emission is its color, nothing else shows (no base to light).
         mat = with_flags(dataclasses.replace(mat, base_color=(0.0, 0.0, 0.0)), MaterialFlags.UNLIT)
@@ -406,10 +406,8 @@ def _convert(ctx: ShadeContext, material: UsdShade.Material) -> tuple[Material, 
     if _materialx_mode(shader) == "sdk" and mtlx_direct.is_direct_surface(shader):
       direct = mtlx_direct.convert(ctx, shader)
       if direct is not None:
-        from raywarp.formats.usd.materials.materialx import extensions  # noqa: PLC0415
-
         ctx.report.approx("material.mtlx_direct_fallback", material.GetPrim())
-        return dataclasses.replace(extensions(ctx, shader, direct[0]), name=name), direct[1]
+        return dataclasses.replace(mtlx_direct.extensions(ctx, shader, direct[0]), name=name), direct[1]
     primary_path = shader.GetPrim().GetPath()
     for alt in _candidates(ctx, material):
       if alt.GetPrim().GetPath() == primary_path:

@@ -81,22 +81,22 @@ def test_snell_refraction_tir_and_thin_walls():
 
 
 def test_material_optics_rows():
-  """Extinction -ln(color) / depth of solid transmissive materials, their IOR: the authored depth,
-  else the median mean chord of the material's closed instances (boxes 0.2 and 0.05 m thick:
-  2abc / (ab + bc + ca)); a solid on an open plane is no volume (surface tint, IOR only); a thin
-  wall or an opaque material has no row. Shadow rays pass exp(-sigma chord / 2) per face."""
+  """Extinction -ln(color) / depth of solid transmissive materials with `transmission_depth > 0`
+  and their IOR; a solid with `transmission_depth == 0` uses OpenPBR 1.1 surface transmittance
+  (IOR only, zero extinction); a thin wall or an opaque material has no row. Shadow rays pass
+  exp(-sigma chord / 2) per face for volume materials."""
   b = rw.SceneBuilder()
   color = (1.0, 0.5, 0.25)
   ex = rw.scene.OpenPbrExtras(transmission_depth=0.5)
   authored = b.add_material(rw.Material(transmission_weight=1.0, transmission_color=color, specular_ior=1.4, extras=ex))
   thin = b.add_material(rw.Material(transmission_weight=1.0, transmission_color=color, geometry_thin_walled=True, extras=ex))
   opaque = b.add_material(rw.Material())
-  derived = b.add_material(rw.Material(transmission_weight=1.0, transmission_color=color))
+  surface = b.add_material(rw.Material(transmission_weight=1.0, transmission_color=color))
   pane = b.add_material(rw.Material(transmission_weight=1.0, transmission_color=color, specular_ior=1.45))
   for material in (authored, thin, opaque):
     b.add_instance("box", size=(0.5, 0.5, 0.1), material=material)
   for half in (0.1, 0.025):
-    b.add_instance("box", size=(0.5, 0.5, half), material=derived)
+    b.add_instance("box", size=(0.5, 0.5, half), material=surface)
   b.add_instance("plane", size=(0.5, 0.5, 0.0), material=pane)
   scene = b.build()
   optics = material_optics(scene)
@@ -104,11 +104,12 @@ def test_material_optics_rows():
   tau = -np.log(color)
   np.testing.assert_allclose(rows[0, 0], (*(tau / 0.5), 1.4), rtol=1e-5)
   np.testing.assert_array_equal(rows[1:3], 0)
-  chords = [2 * t / (1 + 2 * t) for t in (0.2, 0.05)]  # a 1 x 1 x t box
-  np.testing.assert_allclose(optics.chord[3:5], chords, rtol=1e-6)
-  np.testing.assert_allclose(rows[3, 0, :3], tau / np.median(chords), rtol=1e-5)
+  chord0 = 2 * 0.2 / (1 + 2 * 0.2)  # 1 x 1 x 0.2 box
+  np.testing.assert_allclose(optics.chord[0], chord0, rtol=1e-6)
+  np.testing.assert_array_equal(optics.chord[3:5], 0.0)
+  np.testing.assert_allclose(rows[3, 0], (0, 0, 0, 1.5), rtol=1e-6)
   np.testing.assert_allclose(rows[4, 0], (0, 0, 0, 1.45), rtol=1e-6)
-  np.testing.assert_array_equal(optics.volume, [True, False, False, True, False])
+  np.testing.assert_array_equal(optics.volume, [True, False, False, False, False])
   # The faces' share of the shadow transmittance: a white see-through share (`compose`).
   m = len(rows)
   ones = np.ones((m, 4), np.float32)
@@ -118,8 +119,8 @@ def test_material_optics_rows():
   )
   ior = np.asarray(scene.materials.specular_ior, np.float32)
   face = compose(inputs, np.asarray(scene.instances.material, np.int32), ior).shadow
-  np.testing.assert_allclose(face[3], np.exp(-rows[3, 0, :3] * chords[0] / 2), rtol=1e-5)
-  np.testing.assert_array_equal(face[[1, 2, 5]], 1.0)
+  np.testing.assert_allclose(face[0], np.exp(-rows[0, 0, :3] * chord0 / 2), rtol=1e-5)
+  np.testing.assert_array_equal(face[[1, 2, 3, 4, 5]], 1.0)
 
 
 RES = 24
@@ -167,29 +168,31 @@ def _render(scene: rw.Scene, pose: tuple[float, ...] = (0.0, 0.0, 3.0, 0.0, 0.0,
 
 def test_beer_lambert_absorbs_over_the_slab_thickness():
   """Through a 0.2 m slab whose color is reached at depth 0.1 m (two depths): green 0.5^2 and blue
-  0.25^2 of red (Fresnel cancels in the ratios), at depth 0.2 m: one depth. Without a depth the
-  color is reached at the slab's mean chord, 2 abc / (ab + bc + ca) = 0.286 m: 0.7 of it."""
+  0.25^2 of red (Fresnel cancels in the ratios), at depth 0.2 m: one depth. At depth 0 (OpenPBR 1.1
+  default), transmission_color acts as surface transmittance T = (1, 0.5, 0.25) regardless of slab
+  thickness."""
   c = RES // 2
   thick = _render(_slab_scene(depth=0.1))[c - 2 : c + 2, c - 2 : c + 2].mean(axis=(0, 1))
   np.testing.assert_allclose(thick[1:] / thick[0], (0.25, 0.0625), rtol=0.05)
   one = _render(_slab_scene(depth=0.2))[c - 2 : c + 2, c - 2 : c + 2].mean(axis=(0, 1))
   np.testing.assert_allclose(one[1:] / one[0], (0.5, 0.25), rtol=0.05)
-  chord = 2 * 0.2 / (1 + 2 * 0.2)
-  derived = _render(_slab_scene(depth=0.0))[c - 2 : c + 2, c - 2 : c + 2].mean(axis=(0, 1))
-  np.testing.assert_allclose(derived[1:] / derived[0], np.array((0.5, 0.25)) ** (0.2 / chord), rtol=0.05)
+  surface = _render(_slab_scene(depth=0.0))[c - 2 : c + 2, c - 2 : c + 2].mean(axis=(0, 1))
+  np.testing.assert_allclose(surface[1:] / surface[0], (0.5, 0.25), rtol=0.05)
 
 
 def test_unauthored_glass_tints_by_thickness():
-  """Two slabs of one glass without a depth, 0.2 and 0.05 m thick: the color is reached at the
-  median of their mean chords, so the thick one is tinted more than the thin one (a ratio of
-  c^(t / median), per slab), not once per face whatever the thickness."""
+  """OpenPBR 1.1: two slabs of one glass with transmission_depth == 0 (0.2 and 0.05 m thick) both
+  tint by surface transmittance T = (0.5, 0.25) of red (thickness-independent), whereas authored
+  transmission_depth > 0 absorbs by thickness."""
   scene = _slab_scene(depth=0.0, thickness=(0.2, 0.05))
   image = _render(scene, pose=(0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0))
-  chords = [2 * t * 0.5 / (0.5 + t + 0.5 * t) for t in (0.2, 0.05)]  # a 0.5 x 1 x t box
-  median = sorted(chords)[0] / 2 + sorted(chords)[1] / 2  # the median of two
-  for t, column in ((0.2, RES // 2 - 3), (0.05, RES // 2 + 3)):
+  for column in (RES // 2 - 3, RES // 2 + 3):
     seen = image[RES // 2 - 1 : RES // 2 + 1, column - 1 : column + 1].mean(axis=(0, 1))
-    np.testing.assert_allclose(seen[1:] / seen[0], np.array((0.5, 0.25)) ** (t / median), rtol=0.05)
+    np.testing.assert_allclose(seen[1:] / seen[0], (0.5, 0.25), rtol=0.05)
+  vol = _render(_slab_scene(depth=0.1, thickness=(0.2, 0.05)), pose=(0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0))
+  for t, column in ((0.2, RES // 2 - 3), (0.05, RES // 2 + 3)):
+    seen = vol[RES // 2 - 1 : RES // 2 + 1, column - 1 : column + 1].mean(axis=(0, 1))
+    np.testing.assert_allclose(seen[1:] / seen[0], np.array((0.5, 0.25)) ** (t / 0.1), rtol=0.05)
 
 
 def test_solid_glass_refracts_the_background():

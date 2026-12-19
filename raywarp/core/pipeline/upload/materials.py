@@ -369,9 +369,15 @@ def _register_orm(
         r_eff = r_eff + (under - r_eff) * float(bound.mats.coat_weight[i])
       derived.specular_roughness[i] = r_eff
       derived.base_metalness[i] = float(derived.base_metalness[i]) * float(mapped_orm[2])
+      # Sentinel in affine[ORM, 1, 3] marks folded ORM; [1, 1] / [1, 2] preserve mapped roughness /
+      # metallic provenance for live scalar writers (`integrations/isaaclab/scalars.py`).
+      folded_rows = TEX_IDENTITY.copy()
+      folded_rows[1, 3] = 1.0
+      folded_rows[1, 1] = 1.0 if orm[1] is not None else 0.0
+      folded_rows[1, 2] = 1.0 if orm[2] is not None else 0.0
       assert folder is not None
       folder.folded += 1
-      return -1, TEX_IDENTITY.copy()
+      return -1, folded_rows
   return pool.get(orm_recipe, color=False), orm_rows
 
 
@@ -413,6 +419,8 @@ def _register_textures[NRoles: IntVar](
     nrm_rows = normal_rows(mats.tex_scale[i, Slot.GEOMETRY_NORMAL], mats.tex_bias[i, Slot.GEOMETRY_NORMAL])
     nrm_val = None if folder is None else folder.recipe_value(nrm_recipe, color=False)
     if nrm_val is not None and _ConstantFolder.is_flat_normal(nrm_val, nrm_rows):
+      # Keep the unpacked normal affine row (`texid = -1` skips sampling and `scaled_normal_maps`).
+      affine[TexRole.NORMAL] = nrm_rows
       assert folder is not None
       folder.folded += 1
     else:

@@ -87,7 +87,7 @@ def test_usd_mtlx_normalmap_binds_the_normal_slot(tmp_path):
   bind(quad(stage, "/Q"), mat)
   builder = rw.formats.usd.read(stage)
   assert material_of(builder, "/Looks/M").texture(S.GEOMETRY_NORMAL) is not None
-  assert builder.report.counts["mtlx.generated"] == 1
+  assert builder.report.counts["mtlx.direct"] == 1
 
 
 def test_gltf_normal_texture_scale(tmp_path):

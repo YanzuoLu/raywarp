@@ -26,8 +26,9 @@ class Options:
     time: time code read (None: the earliest).
     purposes: rendered UsdGeom purposes.
     double_sided: every gprim double-sided (True), or `doubleSided` decides (False); None: the
-      stage's, as Omniverse RTX: every gprim double-sided unless its RTX settings enable face
-      culling (`hydra:faceCulling:enabled`).
+      stage's, as Omniverse RTX: non-emissive gprims double-sided unless the stage's RTX settings
+      enable face culling (`hydra:faceCulling:enabled`), while emissive gprims follow authored
+      `doubleSided` so single-sided emissive panels do not emit from their back face.
     invisible_lights: lights under an invisible prim emit (Omniverse: they do not).
     material_contexts: render contexts tried, in order, before a material's universal surface
       (USD's rule: an MDL material wins over its UsdPreviewSurface approximation): "mtlx"
