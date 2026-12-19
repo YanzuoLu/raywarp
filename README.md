@@ -88,6 +88,6 @@ rgb = r.render(model.state()).rgb  # (16, 1, 512, 512)
 
 - [Documentation hub](docs/README.md) · [Demo gallery & 1080p reels](docs/gallery.md) · [Install & `raywarp warmup`](docs/install.md) · [Quickstart](docs/quickstart.md)
 - [Settings (`FAST` / `BALANCED` / `QUALITY` / Neural TSR)](docs/settings.md) · [Scenes, Materials & SVOPP GI](docs/scenes.md) · [Features](docs/features.md) · [Command line](docs/cli.md)
-- [Robotics, LiDAR & Adapters](docs/robotics.md) · [Domain Randomisation](docs/domain_randomisation.md) · [Performance & Kernels](docs/performance.md) · [6-GPU Benchmarks](docs/benchmark.md)
+- [Robotics, LiDAR & Adapters](docs/robotics.md) · [Domain Randomisation](docs/domain_randomisation.md) · [Performance & Kernels](docs/performance.md) · [Profiling](docs/profiling.md) · [6-GPU Benchmarks](docs/benchmark.md)
 
 Apache-2.0. Citation, credits, and third-party licences: [docs/about.md](docs/about.md).

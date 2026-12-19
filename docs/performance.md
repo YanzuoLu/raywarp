@@ -219,7 +219,7 @@ For multi-GPU setups, create one `Renderer` per GPU (one process or thread per d
 
 ## Measuring and profiling (`Renderer.profile`)
 
-Use `r.profile(sim, warmup=..., repeats=...)` to inspect per-pass frame timings (CUDA events on GPU, `perf_counter` on CPU), launch counts, and VRAM breakdown across scene, scratch, outputs, and post passes. Normal `r.render()` calls incur zero profiling overhead:
+Use `r.profile(sim, warmup=..., repeats=..., attribute=True, ptx=True, graph=True)` to inspect per-pass frame timings (CUDA events on GPU, `perf_counter` on CPU), launch counts, feature-level frame-time attribution, true interval-deduplicated 10-category VRAM, execution tier & Wavefront fallback reasons, PTX spill budgets, and ranked tuning recommendations ([full guide in Profiling](profiling.md)). Normal `r.render()` calls incur zero profiling overhead:
 
 ```python
 prof = r.profile(d, warmup=1, repeats=2)
@@ -265,5 +265,6 @@ Verified on **RTX PRO 6000 Blackwell** (`sm_120`, OptiX inline fast/rich, driver
 
 - [Install](install.md): extras, supported GPUs, and `raywarp warmup`
 - [Settings](settings.md): `FAST`, `BALANCED`, `QUALITY` presets and every field
+- [Profiling and bottleneck analysis](profiling.md): `Renderer.profile(attribute=True, ptx=True, graph=True)`, VRAM attribution, diffs, fleet sweeps, and scaling reports
 - [Benchmark](benchmark.md): full RTX PRO 6000, H200, and cross-renderer comparison tables
 - [Robotics](robotics.md): CUDA graphs, batch masking, and zero-copy outputs
