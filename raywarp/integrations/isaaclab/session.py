@@ -124,7 +124,9 @@ def flat(array: AnyDeviceArray, dtype: type, nworld: int) -> Flat:
   element = wp.types.type_size_in_bytes(dtype)
   if size % (element * nworld):
     raise ValueError(f"an output of {size} bytes does not hold {nworld} rows of {dtype} elements")
-  return wp.array(ptr=array.ptr, dtype=dtype, shape=(nworld, size // (element * nworld)), device=array.device)
+  out = wp.array(ptr=array.ptr, dtype=dtype, shape=(nworld, size // (element * nworld)), device=array.device)
+  out._ref = array  # noqa: SLF001  # keep underlying allocation alive as long as the view lives
+  return out
 
 
 def column(array: AnyDeviceArray, dtype: type, nworld: int, ncam: int, cam: int) -> Flat:
@@ -134,13 +136,15 @@ def column(array: AnyDeviceArray, dtype: type, nworld: int, ncam: int, cam: int)
   if rows.ptr is None:
     raise ValueError("an empty renderer output has no camera columns")
   pixels, element = rows.shape[1], wp.types.type_size_in_bytes(dtype)
-  return wp.array(
+  out = wp.array(
     ptr=rows.ptr + cam * pixels * element,
     dtype=dtype,
     shape=(nworld, pixels),
     strides=(ncam * pixels * element, element),
     device=array.device,
   )
+  out._ref = array  # noqa: SLF001  # keep underlying allocation alive as long as the view lives
+  return out
 
 
 @final

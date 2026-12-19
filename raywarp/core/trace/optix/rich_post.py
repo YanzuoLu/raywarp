@@ -85,13 +85,13 @@ def make_resolve_glass_refl() -> wp.Kernel:
     worldid = int(pid[0] & wp.uint32(0x3FFFFF))
     camid = int(pid[0] >> wp.uint32(22))
     adr = int(pid[1])
-    base = idx * 4
-    rad = wp.vec3(glass_accum[base + 0], glass_accum[base + 1], glass_accum[base + 2])
-    cov = glass_accum[base + 3]
-    glass_accum[base + 0] = 0.0
-    glass_accum[base + 1] = 0.0
-    glass_accum[base + 2] = 0.0
-    glass_accum[base + 3] = 0.0
+    base = wp.int64(idx) * wp.int64(4)
+    rad = wp.vec3(glass_accum[base + wp.int64(0)], glass_accum[base + wp.int64(1)], glass_accum[base + wp.int64(2)])
+    cov = glass_accum[base + wp.int64(3)]
+    glass_accum[base + wp.int64(0)] = 0.0
+    glass_accum[base + wp.int64(1)] = 0.0
+    glass_accum[base + wp.int64(2)] = 0.0
+    glass_accum[base + wp.int64(3)] = 0.0
     lens_c = cams.lens[camid]
     res_c = cams.camera_res[camid]
     if out_on(out.bits, wp.static(OUT_HDR)):
@@ -197,13 +197,13 @@ def make_finalize_spp_accum() -> wp.Kernel:
     if pix.camid == -1 or not pix.want_rgb:
       return
     adr = camera.buffer_index(pix)
-    base = (worldid * nray + adr) * 4
-    rad = wp.vec3(spp_accum[base + 0], spp_accum[base + 1], spp_accum[base + 2])
-    cov = spp_accum[base + 3]
-    spp_accum[base + 0] = 0.0
-    spp_accum[base + 1] = 0.0
-    spp_accum[base + 2] = 0.0
-    spp_accum[base + 3] = 0.0
+    base = (wp.int64(worldid) * wp.int64(nray) + wp.int64(adr)) * wp.int64(4)
+    rad = wp.vec3(spp_accum[base + wp.int64(0)], spp_accum[base + wp.int64(1)], spp_accum[base + wp.int64(2)])
+    cov = spp_accum[base + wp.int64(3)]
+    spp_accum[base + wp.int64(0)] = 0.0
+    spp_accum[base + wp.int64(1)] = 0.0
+    spp_accum[base + wp.int64(2)] = 0.0
+    spp_accum[base + wp.int64(3)] = 0.0
     ep = env.params
     if out_on(out.bits, wp.static(OUT_HDR)):
       store_hdr(out, worldid, adr, rad)

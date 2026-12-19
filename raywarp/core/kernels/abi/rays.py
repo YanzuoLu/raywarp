@@ -812,6 +812,7 @@ def mesh_trace_frames(
   gi = mesh_columns[k]
   mat = instance_rot_in[worldid, gi]
   mesh_id = instance_mesh[table_row(worldid, instance_mesh.shape[0]), gi]
-  if mesh_id >= 0:
-    mat = mat @ wp.transpose(mesh_bvh_frame[in_table(mesh_id, mesh_bvh_frame.shape[0])])
+  m = in_table(mesh_id, mesh_bvh_frame.shape[0])
+  if m >= 0:
+    mat = mat @ wp.transpose(mesh_bvh_frame[m])
   instance_rot_trace_out[worldid, gi] = mat

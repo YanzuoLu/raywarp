@@ -228,5 +228,7 @@ class SoftwareBackend:
       self.warm.join()
       self.warm = None
     if self._wavefront is not None:
+      if self._wavefront.device.is_cuda:
+        wp.synchronize_device(self._wavefront.device)
       self._wavefront.close()
       self._wavefront = None

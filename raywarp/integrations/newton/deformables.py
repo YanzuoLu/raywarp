@@ -63,7 +63,10 @@ def _gather(  # noqa: PLR0913  # the particle state, the world mapping and the l
     w = world_indices[v]
   if w < 0 or w >= nsource:
     w = 0
-  p = particle_q[start + w * stride + i]
+  idx = start + w * stride + i
+  if idx < 0 or idx >= particle_q.shape[0]:
+    return
+  p = particle_q[idx]
   if offset and w < world_offsets.shape[0]:
     p = p + world_offsets[w]
   vert[v, i] = wp.transform_point(root, p)
@@ -126,6 +129,12 @@ class ParticleMeshes:
         offsets with merge_worlds (one row holds every world).
     """
     r = self.rows
+    if r.start < 0 or r.count < 0 or r.stride < 0 or r.nsource < 1:
+      raise ValueError(
+        f"invalid ParticleRows (start={r.start}, count={r.count}, stride={r.stride}, nsource={r.nsource})"
+      )
+    if vert.shape[1] != r.count:
+      raise ValueError(f"vert width ({vert.shape[1]}) must equal particle count ({r.count})")
     if particle_q.shape[0] < r.start + (r.nsource - 1) * r.stride + r.count:
       raise ValueError(f"state.particle_q has {particle_q.shape[0]} particles, the model's particle meshes read more")
     if world_indices is not None and world_indices.shape[0] < vert.shape[0]:

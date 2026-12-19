@@ -83,6 +83,7 @@ wp.set_module_options(dict(WF_MODULE_OPTIONS))
 
 _SW_FAST_CPU_BAND: Final = 1024
 _SW_FAST_CPU_BANDS_PER_CORE: Final = 4
+_SW_FAST_MAX_LAUNCH: Final = 1 << 30
 _SHADING_AOV_BITS: Final = shading_outputs(WAVEFRONT_FEATURES)
 
 type SwFastMode = Literal["core", "aov", "spp", "refl", "glass"]
@@ -438,7 +439,7 @@ def _build_dispatch(  # noqa: PLR0915 (populates compact Barrett dispatch descri
     disp.inv_tx_shift = tx_shift
     disp.inv_nray_mul = wp.uint32(nr_mul)
     disp.inv_nray_shift = nr_shift
-    disp.total_threads = ctx.nunit * ncam * tiles_per_world * 32
+    disp.total_threads = wp.int64(ctx.nunit * ncam * tiles_per_world * 32)
   else:
     disp.single_cam = 0
     disp.tile_ncam = 1
@@ -455,7 +456,7 @@ def _build_dispatch(  # noqa: PLR0915 (populates compact Barrett dispatch descri
     nr_mul, nr_shift = _barrett_u32(max(ctx.nray, 1))
     disp.inv_nray_mul = wp.uint32(nr_mul)
     disp.inv_nray_shift = nr_shift
-    disp.total_threads = ctx.nunit * ctx.nray
+    disp.total_threads = wp.int64(ctx.nunit * ctx.nray)
   return disp
 
 
@@ -602,13 +603,13 @@ class SoftwareInlineFastRenderer:
     return sw_geo
 
   def _launch_kernel(self, kernel: wp.Kernel, total: int, inputs: list[object], outputs: list[object]) -> None:
-    """Launches `kernel` over `total` threads (multi-core CPU bands or CUDA `block_dim=64`)."""
+    """Launches `kernel` over `total` threads (multi-core CPU bands or chunked CUDA launches)."""
+    base_off = int(inputs[-1]) if inputs and isinstance(inputs[-1], (int, wp.int64)) else 0
     if self._is_cpu:
-      base_off = int(inputs[-1]) if inputs and isinstance(inputs[-1], int) else 0
 
       def _band(a: int, b: int) -> None:
         band_inputs = list(inputs)
-        band_inputs[-1] = base_off + a
+        band_inputs[-1] = wp.int64(base_off + a)
         wp.launch(kernel, dim=b - a, inputs=band_inputs, outputs=outputs, device=self.device)
 
       launch_bands(
@@ -620,14 +621,20 @@ class SoftwareInlineFastRenderer:
         per_core=_SW_FAST_CPU_BANDS_PER_CORE,
       )
     else:
-      wp.launch(
-        kernel,
-        dim=total,
-        inputs=inputs,
-        outputs=outputs,
-        block_dim=SW_FAST_BLOCK_DIM,
-        device=self.device,
-      )
+      offset = 0
+      while offset < total:
+        n_chunk = min(_SW_FAST_MAX_LAUNCH, total - offset)
+        chunk_inputs = list(inputs)
+        chunk_inputs[-1] = wp.int64(base_off + offset)
+        wp.launch(
+          kernel,
+          dim=n_chunk,
+          inputs=chunk_inputs,
+          outputs=outputs,
+          block_dim=SW_FAST_BLOCK_DIM,
+          device=self.device,
+        )
+        offset += n_chunk
 
   def _select_core_kernel(
     self,
@@ -828,7 +835,7 @@ class SoftwareInlineFastRenderer:
       unsh_buf=unsh_buf,
       soft_meta=soft_meta,
     )
-    if disp.total_threads <= 0:
+    if int(disp.total_threads) <= 0:
       return
     mode, use_tex, has_meshes = sw_fast_mode(ctx, has_reflective=has_reflective, out_bits=out.bits)
     sw_geo = self._get_geo(ctx, frame)
@@ -843,11 +850,11 @@ class SoftwareInlineFastRenderer:
         clearcoat=bool(ctx.effective.clearcoat),
         aniso=bool(ctx.effective.textures and ctx.effective.anisotropy > 1),
       )
-      self._launch_kernel(kernel, disp.total_threads, [sw_geo, mats, lit, cams, env, disp, 0], [out])
+      self._launch_kernel(kernel, int(disp.total_threads), [sw_geo, mats, lit, cams, env, disp, wp.int64(0)], [out])
       return
     if mode == "aov":
       kernel = self._select_rich_kernel("aov", use_tex=True, has_meshes=True, ctx=ctx, out_bits=out.bits)
-      self._launch_kernel(kernel, disp.total_threads, [sw_geo, mats, lit, cams, env, disp, 0], [out])
+      self._launch_kernel(kernel, int(disp.total_threads), [sw_geo, mats, lit, cams, env, disp, wp.int64(0)], [out])
       if need_motion and wf_geo is not None and vis_inst is not None and vis_t is not None:
         self._launch_write_motion(ctx, wf_geo, cams, out, vis_inst, vis_t)
       return
@@ -855,7 +862,8 @@ class SoftwareInlineFastRenderer:
     spp = disp.spp
     use_dof = ctx.settings.post.dof_mode == "ray" and ctx.settings.post.dof_aperture > 0.0
     use_msaa2 = mode == "spp" and spp == 2 and not use_dof
-    sample_threads = disp.total_threads if use_msaa2 else disp.total_threads * spp * spp
+    total_threads_i = int(disp.total_threads)
+    sample_threads = total_threads_i if use_msaa2 else total_threads_i * spp * spp
 
     if mode == "spp":
       if spp > 1 and not use_msaa2:
@@ -873,7 +881,7 @@ class SoftwareInlineFastRenderer:
       self._launch_kernel(
         kernel,
         sample_threads,
-        [sw_geo, mats, lit, cams, env, disp, 0],
+        [sw_geo, mats, lit, cams, env, disp, wp.int64(0)],
         [out, accum_hdr, accum_cov],
       )
       if spp > 1 and not use_msaa2:
@@ -883,8 +891,8 @@ class SoftwareInlineFastRenderer:
           self._k_spp_resolve = rich.make_sw_fast_spp_resolve()
         self._launch_kernel(
           self._k_spp_resolve,
-          disp.total_threads,
-          [cams, env, disp, 0],
+          total_threads_i,
+          [cams, env, disp, wp.int64(0)],
           [out, accum_hdr, accum_cov],
         )
       return
@@ -920,7 +928,7 @@ class SoftwareInlineFastRenderer:
         wp.launch(
           k_prim,
           dim=n_chunk,
-          inputs=[sw_geo, mats, lit, cams, env, disp, offset],
+          inputs=[sw_geo, mats, lit, cams, env, disp, wp.int64(offset)],
           outputs=[out, accum_hdr, accum_cov, rq],
           device=self.device,
         )
@@ -928,7 +936,7 @@ class SoftwareInlineFastRenderer:
         self._launch_kernel(
           k_prim,
           n_chunk,
-          [sw_geo, mats, lit, cams, env, disp, offset],
+          [sw_geo, mats, lit, cams, env, disp, wp.int64(offset)],
           [out, accum_hdr, accum_cov, rq],
         )
       b_stride = min(n_chunk, 4096 if self._is_cpu else _SW_REFL_BOUNCE_STRIDE)
@@ -956,8 +964,8 @@ class SoftwareInlineFastRenderer:
         self._k_spp_resolve = rich.make_sw_fast_spp_resolve()
       self._launch_kernel(
         self._k_spp_resolve,
-        disp.total_threads,
-        [cams, env, disp, 0],
+        total_threads_i,
+        [cams, env, disp, wp.int64(0)],
         [out, accum_hdr, accum_cov],
       )
     if use_soft_filter:

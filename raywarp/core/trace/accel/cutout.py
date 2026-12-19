@@ -350,8 +350,9 @@ def make_cut_triangle(*, has_mesh: bool, has_box: bool, live_uv: bool = False, b
       gtype = geo.instance_type[gi]
       if gtype == int(ShapeType.MESH) or gtype == int(ShapeType.SDF):
         mesh_id = in_table(batched(geo.instance_mesh, worldid, gi), geo.nmesh)
-        # OptiX (b1, b2) weight vertices 1 and 2; MuJoCo Warp's (u, v) vertices 0 and 1.
-        uv, has_uv = mesh_uv(geo, gi, mesh_id, face, 1.0 - bary[0] - bary[1], bary[0], repeat, mat_id)
+        if mesh_id >= 0:
+          # OptiX (b1, b2) weight vertices 1 and 2; MuJoCo Warp's (u, v) vertices 0 and 1.
+          uv, has_uv = mesh_uv(geo, gi, mesh_id, face, 1.0 - bary[0] - bary[1], bary[0], repeat, mat_id)
     if wp.static(has_box):
       if geo.instance_type[gi] == int(ShapeType.BOX):
         size = batched(geo.instance_size, worldid, gi)

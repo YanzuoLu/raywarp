@@ -500,7 +500,8 @@ def _fast_triangle_normal(p: FastLaunchParams, worldid: int, gi: int, face: int)
     gtype = p.geo.instance_type[gi]
     if gtype == int(ShapeType.MESH) or gtype == int(ShapeType.SDF):
       mesh_id = in_table(batched(p.geo.instance_mesh, worldid, gi), p.geo.cut.mesh_adr.shape[0])
-      return unpack_unit(p.face_normal[p.geo.cut.mesh_adr[mesh_id].face + face])
+      if mesh_id >= 0:
+        return unpack_unit(p.face_normal[p.geo.cut.mesh_adr[mesh_id].face + face])
   return native.optix_triangle_face_normal()
 
 

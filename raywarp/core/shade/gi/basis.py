@@ -248,14 +248,15 @@ def update_basis_weights(
   w = wp.tid()
   for k in range(nbasis):
     weights[w, k] = wp.vec3(0.0)
-  row = w % packed.shape[0]
-  n = wp.min(group_of.shape[0], packed.shape[1])
-  for li in range(n):
-    g = group_of[li]
-    if g >= 0 and g < sky_group:
-      light = packed[row, li]
-      if light.active:
-        weights[w, g] = weights[w, g] + light.color * light.intensity
+  if packed.shape[0] > 0:
+    row = w % packed.shape[0]
+    n = wp.min(group_of.shape[0], packed.shape[1])
+    for li in range(n):
+      g = group_of[li]
+      if g >= 0 and g < sky_group:
+        light = packed[row, li]
+        if light.active:
+          weights[w, g] = weights[w, g] + light.color * light.intensity
   for k in range(sky_group):
     if group_is_unit[k] != 0:
       weights[w, k] = weights[w, k] * vol_scale
@@ -267,7 +268,7 @@ def update_basis_weights(
         if a[ch] > 1.0e-30:
           ratio[ch] = cur[ch] / a[ch]
       weights[w, k] = ratio
-  e = batched1d(env_intensity, w)
+  e = batched1d(env_intensity, w) if env_intensity.shape[0] > 0 else float(0.0)
   sky_w = wp.where(authored_env > 1.0e-30, e / authored_env, e)
   weights[w, sky_group] = wp.vec3(sky_w, sky_w, sky_w)
   if sky_group + 1 < nbasis:

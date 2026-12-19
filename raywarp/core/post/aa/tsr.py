@@ -479,7 +479,11 @@ def tsr_analysis_lr(  # noqa: PLR0915
   mv_dil = read_motion(tmp, w, best_adr)
   status_dil = int(u8s(lr_out, lr_out.table.flow_status, 1)[w, best_adr])
   dyn_dil = float(0.0)
-  if tmp.dynamic_mask.shape[1] > best_adr and int(tmp.dynamic_mask[w, best_adr]) > 0:
+  if (
+    tmp.dynamic_mask.shape[0] > 0
+    and tmp.dynamic_mask.shape[1] > best_adr
+    and int(tmp.dynamic_mask[w % tmp.dynamic_mask.shape[0], best_adr]) > 0
+  ):
     dyn_dil = 1.0
 
   dv0 = wp.length(read_motion(tmp, w, a01) - mv_dil)

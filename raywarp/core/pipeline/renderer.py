@@ -2828,6 +2828,8 @@ class Renderer[S](RendererControls[S]):
     if self._closed:
       return
     self._closed = True
+    if self.device.is_cuda:
+      wp.synchronize_device(self.device)
     self._changed()
     if self._graphs is not None:
       self._graphs.clear()

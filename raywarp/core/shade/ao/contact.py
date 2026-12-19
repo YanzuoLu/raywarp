@@ -230,8 +230,14 @@ def gather_kernel(
   w, c, k = wp.tid()
   gi = ids[k]
   col = columns[k]
-  pos = instance_pos[w, col]
-  frame = instance_rot[w, col]  # a mesh instance's: s R (its box scaled by s)
+  if col < 0 or col >= instance_pos.shape[1] or instance_pos.shape[0] <= 0 or instance_rot.shape[0] <= 0:
+    i = c * count + k
+    half_out[w, i] = wp.vec3(0.0)
+    centre_reach2_out[w, i] = wp.vec4(0.0)
+    ellipsoid_r_out[w, i] = 0.0
+    return
+  pos = instance_pos[w % instance_pos.shape[0], col]
+  frame = instance_rot[w % instance_rot.shape[0], col]  # a mesh instance's: s R (its box scaled by s)
   size = instance_size[w % instance_size.shape[0], gi]
   scale = frame_scale(frame)
   if scale > 1.0e-12:
@@ -253,9 +259,9 @@ def gather_kernel(
     reference[w], pos, frame, size, reach_limits
   ):
     half = wp.vec3(0.0)
-  view = wp.transpose(camera_rot[w, c])
+  view = wp.transpose(camera_rot[w % camera_rot.shape[0], c % camera_rot.shape[1]])
   i = c * count + k
-  c_view = view @ (pos + frame @ local - camera_pos[w, c])
+  c_view = view @ (pos + frame @ local - camera_pos[w % camera_pos.shape[0], c % camera_pos.shape[1]])
   centre_out[w, i] = c_view
   # Rows: the instance's axes in view space.
   axes_out[w, i] = wp.transpose(view @ rot)
@@ -323,8 +329,10 @@ def score_proxies_kernel(  # noqa: PLR0913  # mirrors gather_kernel inputs for l
   w, c, k = wp.tid()
   gi = ids[k]
   col = columns[k]
-  pos = instance_pos[w, col]
-  frame = instance_rot[w, col]
+  if col < 0 or col >= instance_pos.shape[1] or instance_pos.shape[0] <= 0 or instance_rot.shape[0] <= 0:
+    return
+  pos = instance_pos[w % instance_pos.shape[0], col]
+  frame = instance_rot[w % instance_rot.shape[0], col]
   size = instance_size[w % instance_size.shape[0], gi]
   scale = frame_scale(frame)
   if scale <= 1.0e-12:
@@ -341,8 +349,8 @@ def score_proxies_kernel(  # noqa: PLR0913  # mirrors gather_kernel inputs for l
   if mesh >= 0 and (instance_type[gi] == ShapeType.MESH or instance_type[gi] == ShapeType.SDF):
     if mesh_round[mesh] != 0:
       half = half * wp.static(ROUND)
-  view = wp.transpose(camera_rot[w, c])
-  c_view = view @ (pos + frame @ local - camera_pos[w, c])
+  view = wp.transpose(camera_rot[w % camera_rot.shape[0], c % camera_rot.shape[1]])
+  c_view = view @ (pos + frame @ local - camera_pos[w % camera_pos.shape[0], c % camera_pos.shape[1]])
   b = _proxy_bucket(c_view, half * scale)
   if b >= 0:
     wp.atomic_add(hist, w, c, b, 1)
@@ -421,8 +429,10 @@ def gather_compact_kernel(  # noqa: PLR0913  # mirrors gather_kernel with top-K 
   w, c, k = wp.tid()
   gi = ids[k]
   col = columns[k]
-  pos = instance_pos[w, col]
-  frame = instance_rot[w, col]
+  if col < 0 or col >= instance_pos.shape[1] or instance_pos.shape[0] <= 0 or instance_rot.shape[0] <= 0:
+    return
+  pos = instance_pos[w % instance_pos.shape[0], col]
+  frame = instance_rot[w % instance_rot.shape[0], col]
   size = instance_size[w % instance_size.shape[0], gi]
   scale = frame_scale(frame)
   if scale <= 1.0e-12:
@@ -441,8 +451,8 @@ def gather_compact_kernel(  # noqa: PLR0913  # mirrors gather_kernel with top-K 
     if mesh_round[mesh] != 0:
       kind = wp.static(KIND_ELLIPSOID)
       half = half * wp.static(ROUND)
-  view = wp.transpose(camera_rot[w, c])
-  c_view = view @ (pos + frame @ local - camera_pos[w, c])
+  view = wp.transpose(camera_rot[w % camera_rot.shape[0], c % camera_rot.shape[1]])
+  c_view = view @ (pos + frame @ local - camera_pos[w % camera_pos.shape[0], c % camera_pos.shape[1]])
   half_scaled = half * scale
   b = _proxy_bucket(c_view, half_scaled)
   if b < 0:
@@ -771,6 +781,9 @@ class ProxySet:
     casts_shadow = (np.asarray(scene.instance_twosided[: len(types)], np.int64) & NO_SHADOW) == 0
     chosen = rendered & moving & casts_shadow & np.isin(types, [int(s) for s in _PROXY_SHAPES])
     ids = np.flatnonzero(chosen).astype(np.int32)
+    pose_slots = np.asarray(layout.pose_slot, np.int32)
+    if len(ids) > 0:
+      ids = ids[pose_slots[ids] >= 0]
     if len(ids) > 64:
       init_pos = np.asarray(scene.init_pose.pos, dtype=np.float32)
       if len(init_pos) >= int(ids.max()) + 1:
@@ -781,9 +794,7 @@ class ProxySet:
     n = max(self.count, 1)
     pad = np.zeros(1, np.int32)
     self._ids = wp.array(ids if self.raw_count else pad, dtype=int, device=device)
-    self._columns = wp.array(
-      np.asarray(layout.pose_slot, np.int32)[ids] if self.raw_count else pad, dtype=int, device=device
-    )
+    self._columns = wp.array(pose_slots[ids] if self.raw_count else pad, dtype=int, device=device)
     self._visible_slot = wp.array(np.asarray(layout.visible_slot, np.int32), dtype=int, device=device)
     self._use_visible = int(layout.nvisible > 0)
     self._scene = scene

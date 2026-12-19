@@ -143,6 +143,8 @@ def feed(d: mjw.Data, state: object, *, model: mujoco.MjModel | mjw.Model | None
     ValueError: for a state without geom poses, a non-float field, or a shape mismatch with `d`.
   """
   _warn_frozen_fields(d, state, model)
+  casted: list[object] = []
+  sync_devices: set[wp.Device] = set()
   for name in FIELDS:
     source: jax.Array | None = getattr(state, name, None)
     if source is None:
@@ -153,6 +155,9 @@ def feed(d: mjw.Data, state: object, *, model: mujoco.MjModel | mjw.Model | None
     dtype = str(source.dtype)
     if dtype == "float64":
       source = source.astype(np.float32)
+      casted.append(source)
+      if dest.device.is_cuda:
+        sync_devices.add(dest.device)
     elif dtype != "float32":
       raise ValueError(f"mjx.feed: {name} is {source.dtype}, expected float32 (or float64)")
     view = wp.from_jax(source, dtype=dest.dtype)
@@ -160,6 +165,11 @@ def feed(d: mjw.Data, state: object, *, model: mujoco.MjModel | mjw.Model | None
     if batch != tuple(dest.shape) and (dest.shape[0], *batch) != (1, *dest.shape[1:]):
       raise ValueError(f"mjx.feed: {name} is {tuple(source.shape)}, the mjw.Data's {tuple(dest.shape)} {dest.dtype}")
     wp.copy(dest, view.reshape(dest.shape))
+  # Keep temporary float32 JAX casts alive until Warp's stream finishes copying them so XLA cannot
+  # recycle the temporary buffer mid-copy on CUDA.
+  for dev in sync_devices:
+    wp.synchronize_stream(wp.get_stream(dev))
+  casted.clear()
 
 
 def to_jax(outputs: RenderOutputs) -> dict[str, jax.Array]:

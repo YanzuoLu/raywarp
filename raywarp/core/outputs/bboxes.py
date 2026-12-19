@@ -705,17 +705,21 @@ def _hit_prepared_instance(
     t, _n = primitives.ray_plane(pos, r_unit, size, origin, direction)
   elif shape == wp.static(int(ShapeType.MESH)) or shape == wp.static(int(ShapeType.SDF)):
     if mesh_idx >= 0 and mesh_idx < blas.mesh_bvh.shape[0]:
-      lpnt, lvec = accel_meshes.mesh_ray(pos, rot, origin, direction)
-      q = wp.mesh_query_ray(blas.mesh_bvh[mesh_idx], lpnt, lvec, max_dist)
-      if q.result and q.t >= 0.0 and q.t <= max_dist:
-        return True
+      bvh_id = blas.mesh_bvh[mesh_idx]
+      if bvh_id != wp.uint64(0):
+        lpnt, lvec = accel_meshes.mesh_ray(pos, rot, origin, direction)
+        q = wp.mesh_query_ray(bvh_id, lpnt, lvec, max_dist)
+        if q.result and q.t >= 0.0 and q.t <= max_dist:
+          return True
     return False
   elif shape == wp.static(int(ShapeType.HFIELD)):
     if mesh_idx >= 0 and mesh_idx < blas.hfield_bvh.shape[0]:
-      lpnt, lvec = accel_meshes.mesh_ray(pos, rot, origin, direction)
-      q = wp.mesh_query_ray(blas.hfield_bvh[mesh_idx], lpnt, lvec, max_dist)
-      if q.result and q.t >= 0.0 and q.t <= max_dist:
-        return True
+      bvh_id = blas.hfield_bvh[mesh_idx]
+      if bvh_id != wp.uint64(0):
+        lpnt, lvec = accel_meshes.mesh_ray(pos, rot, origin, direction)
+        q = wp.mesh_query_ray(bvh_id, lpnt, lvec, max_dist)
+        if q.result and q.t >= 0.0 and q.t <= max_dist:
+          return True
     return False
   return t >= 0.0 and t <= max_dist
 

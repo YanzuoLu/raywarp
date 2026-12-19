@@ -358,6 +358,8 @@ def make_cut_mesh(*, first_hit: bool, cut_away: CutAway):
     bu = float(0.0)
     bv = float(0.0)
     face = int(-1)
+    if mesh < 0 or mesh >= ids.shape[0] or ids[mesh] == wp.uint64(0):
+      return float(-1.0), wp.vec3(0.0), float(0.0), float(0.0), int(-1)
     while mesh_walk_next(walk, ids[mesh], halves[mesh], lpnt, lvec, cull, wp.uint64(0)):
       candidate.dist = walk.t
       candidate.normal = wp.normalize(frame @ walk.normal)
@@ -464,14 +466,17 @@ def make_blas_hit(*, types: tuple[int, ...], first_hit: bool, cut_mesh: CutMesh 
     halves = geo.mesh_nodes
     mesh = int(0)
     is_hfield = False
+    raw = batched(geo.instance_mesh, worldid, gi)
     if wp.static(has_hfield):
       if gtype == ShapeType.HFIELD:
         is_hfield = True
         ids = geo.hfield_bvh_id
         halves = geo.hfield_nodes
-        mesh = in_table(batched(geo.instance_mesh, worldid, gi), geo.hfield_bvh_id.shape[0])
+        mesh = in_table(raw, ids.shape[0])
     if not is_hfield:
-      mesh = in_table(batched(geo.instance_mesh, worldid, gi), geo.nmesh)
+      mesh = in_table(raw, wp.min(geo.nmesh, ids.shape[0]))
+    if mesh < 0 or ids[mesh] == wp.uint64(0):
+      return d, n, bu, bv, face, mesh_id
     # Any-hit queries take the unculled any-hit query of meshes; height fields always the closest
     # one (culled as the ray asks).
     any_query = False

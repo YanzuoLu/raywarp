@@ -291,7 +291,14 @@ class Session:
       rgba = np.concatenate([rgba, np.full_like(rgba[..., :1], 255 if rgba.dtype == np.uint8 else 1.0)], axis=2)
     pixel, dtype = ("Rgba", np.uint8) if rgba.dtype == np.uint8 else ("Color", np.float32)
     canvas = self.api.images.create_canvas(pixel, rgba.shape[1], rgba.shape[0])
-    view = canvas.get_tile().get_data_numpy()  # the canvas's own buffer, row 0 at the bottom
+    if canvas is None or not sdk.valid(canvas):
+      return False
+    tile = canvas.get_tile()
+    if tile is None or not sdk.valid(tile):
+      return False
+    view = tile.get_data_numpy()  # the canvas's own buffer, row 0 at the bottom
+    if view is None:
+      return False
     view.reshape(-1)[:] = np.ascontiguousarray(rgba[::-1], dtype).view(view.dtype).reshape(-1)
     return image.set_from_canvas(canvas)
 
@@ -473,11 +480,15 @@ def compile_material(
   if call is None or not sdk.valid(call) or rc.value != 0:
     return f"instantiate ({rc.value})"
   context = api.factory.create_execution_context()
+  if context is None or not sdk.valid(context):
+    return "compile: failed to create execution context"
   context.set_option("meters_per_scene_unit", meters_per_unit)
   context.set_option("fold_meters_per_scene_unit", True)  # noqa: FBT003
   context.set_option("internal_space", "coordinate_world")
   context.set_option("ignore_noinline", True)  # noqa: FBT003
   instance = call.get_interface(api.bindings.IMaterial_instance)
+  if instance is None or not sdk.valid(instance):
+    return "compile: failed to query IMaterial_instance interface"
   compiled = instance.create_compiled_material(api.instance_compilation, context)
   return compiled if compiled is not None and sdk.valid(compiled) else f"compile: {sdk.messages(context)}"
 

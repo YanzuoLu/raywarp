@@ -144,12 +144,10 @@ LINEAR_TO_SRGB_LUT: Final = read_only(_build_srgb_u8_lut())
 def linear_to_srgb_u8(x: Array) -> Array:
   """8-bit sRGB encoding of linear values (clipped to [0, 1]) via the 65,536-entry uint8 LUT."""
   arr = np.asarray(x)
-  if arr.dtype == np.float32:
-    idx = np.rint(np.clip(arr, np.float32(0.0), np.float32(1.0)) * np.float32(_SRGB_LUT_SIZE - 1)).astype(np.int32)
-  else:
-    if arr.dtype == np.float16:
-      arr = arr.astype(np.float32)
-    idx = np.rint(np.clip(arr, 0.0, 1.0) * float(_SRGB_LUT_SIZE - 1)).astype(np.int32)
+  if arr.dtype == np.float16:
+    arr = arr.astype(np.float32)
+  clean = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0)
+  idx = np.rint(np.clip(clean, 0.0, 1.0) * float(_SRGB_LUT_SIZE - 1)).astype(np.int32)
   return LINEAR_TO_SRGB_LUT[idx]
 
 
@@ -157,7 +155,7 @@ def _encode_color(values: Array, transfer: Transfer) -> Array:
   """8-bit codes of linear color values (clipped to [0, 1]) in `transfer`."""
   if transfer == "srgb":
     return linear_to_srgb_u8(values)
-  clipped = np.clip(values, 0.0, 1.0)
+  clipped = np.clip(np.nan_to_num(values, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
   encoded = clipped if transfer == "linear" else clipped ** (1.0 / float(transfer))
   return (encoded * 255.0 + 0.5).astype(np.uint8)
 

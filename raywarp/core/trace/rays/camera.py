@@ -287,10 +287,11 @@ def thread_ids(
     return i, j
   first = (i // group) * group
   size = wp.min(group, nworld - first)
-  # The thread's index within its group's threads (< group * nray: no int32 overflow).
-  r = (i - first) * nray + j
-  ray = r // size
-  return first + r - ray * size, ray
+  # The thread's index within its group's threads (int64 avoids overflow when group * nray >= 2^31).
+  r = wp.int64(i - first) * wp.int64(nray) + wp.int64(j)
+  size64 = wp.int64(size)
+  ray64 = r // size64
+  return first + int(r - ray64 * size64), int(ray64)
 
 
 @wp.func

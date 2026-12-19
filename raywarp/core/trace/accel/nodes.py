@@ -587,6 +587,15 @@ template <bool COUNT>
 CUDA_CALLABLE MJPBR_QUERY MeshHit mesh_closest_t(wp::uint64 id, wp::uint64 halves, wp::vec3 start,
                                                  wp::vec3 dir, float max_t, int root, bool cull,
                                                  wp::uint64 counts) {
+  if (id == 0 || halves == 0) {
+    MeshHit miss;
+    miss.t = -1.0f;
+    miss.u = 0.0f;
+    miss.v = 0.0f;
+    miss.face = -1;
+    miss.normal = wp::vec3(0.0f);
+    return miss;
+  }
   const wp::BVHPackedNodeHalf* packed = (const wp::BVHPackedNodeHalf*)halves;
   const wp::Mesh& mesh = wp::mesh_get(id);
   const Vertex4* tris = packed_tris(halves, mesh.bvh);
@@ -678,6 +687,7 @@ CUDA_CALLABLE MJPBR_QUERY MeshHit mesh_closest_t(wp::uint64 id, wp::uint64 halve
 template <bool COUNT>
 CUDA_CALLABLE MJPBR_QUERY bool mesh_any_t(wp::uint64 id, wp::uint64 halves, wp::vec3 start, wp::vec3 dir,
                                           float max_t, int root, wp::uint64 counts) {
+  if (id == 0 || halves == 0) return false;
   const wp::BVHPackedNodeHalf* packed = (const wp::BVHPackedNodeHalf*)halves;
   const wp::Mesh& mesh = wp::mesh_get(id);
   const Vertex4* tris = packed_tris(halves, mesh.bvh);
@@ -773,6 +783,14 @@ static_assert(MJPBR_MESH_STACK <= 32, "MeshWalk holds 32 pending nodes");
 
 template <class W>
 CUDA_CALLABLE inline void mesh_walk_start(W& w, wp::uint64 id, float max_t, int root) {
+  if (id == 0) {
+    w.count = 0;
+    w.limit = max_t;
+    w.node = MESH_WALK_NONE;
+    w.slot = 0;
+    w.slot_end = 0;
+    return;
+  }
   const wp::Mesh& mesh = wp::mesh_get(id);
   const int root_idx = root == -1 ? *mesh.bvh.root : root;
   const wp::BVHPackedNodeHalf lo = wp::bvh_load_node(mesh.bvh.node_lowers, root_idx);
@@ -792,6 +810,7 @@ CUDA_CALLABLE inline void mesh_walk_start(W& w, wp::uint64 id, float max_t, int 
 template <class W, bool COUNT>
 CUDA_CALLABLE MJPBR_QUERY bool mesh_walk_next_t(W& w, wp::uint64 id, wp::uint64 halves, wp::vec3 start,
                                                 wp::vec3 dir, bool cull, wp::uint64 counts) {
+  if (id == 0 || halves == 0) return false;
   const wp::BVHPackedNodeHalf* packed = (const wp::BVHPackedNodeHalf*)halves;
   const wp::Mesh& mesh = wp::mesh_get(id);
   const wp::vec3 safe = wp::mesh_query_ray_safe_dir(dir);

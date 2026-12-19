@@ -146,10 +146,15 @@ def _instance_aabb(
     if mesh < 0:
       return pos, pos
     if gtype == ShapeType.HFIELD:
-      size = hfield_half[in_table(mesh, hfield_half.shape[0])]
+      m = in_table(mesh, hfield_half.shape[0])
+      if m < 0:
+        return pos, pos
+      size = hfield_half[m]
     else:
       # The mesh's box.
       m = in_table(mesh, mesh_half.shape[0])
+      if m < 0:
+        return pos, pos
       size = mesh_half[m]
       offset = rot @ mesh_centre[m]
       # The box is tight: widen it by the float32 rounding of pos + rot @ centre and of

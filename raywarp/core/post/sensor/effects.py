@@ -291,10 +291,27 @@ def bilinear_hdr(
   return (c00 * (1.0 - fx) + c10 * fx) * (1.0 - fy) + (c01 * (1.0 - fx) + c11 * fx) * fy
 
 
+@wp.func(inline=True)
+def _read_motion(
+  # In:
+  motion: wp.array2d[wp.vec2],
+  motion16: wp.array2d[wp.vec2h],
+  motion_half: int,
+  worldid: int,
+  adr: int,
+) -> wp.vec2:
+  """Reads pixel motion from FP16 `motion16` when `motion_half != 0`, else FP32 `motion`."""
+  if motion_half != 0:
+    return wp.vec2(motion16[worldid, adr])
+  return motion[worldid, adr]
+
+
 @wp.func
 def motion_at(
   # In:
   motion: wp.array2d[wp.vec2],
+  motion16: wp.array2d[wp.vec2h],
+  motion_half: int,
   worldid: int,
   adr: int,
   width: int,
@@ -304,7 +321,7 @@ def motion_at(
   """The motion vector of the pixel at position p [pixels] (nearest, clamped to the image)."""
   x = wp.clamp(int(wp.floor(p[0])), 0, width - 1)
   y = wp.clamp(int(wp.floor(p[1])), 0, height - 1)
-  return motion[worldid, adr + y * width + x]
+  return _read_motion(motion, motion16, motion_half, worldid, adr + y * width + x)
 
 
 @wp.func
@@ -315,6 +332,8 @@ def exposure_sample(
   lens: Lens,
   clean: wp.array2d[wp.vec4h],
   motion: wp.array2d[wp.vec2],
+  motion16: wp.array2d[wp.vec2h],
+  motion_half: int,
   near: wp.array2d[wp.vec2],
   worldid: int,
   adr: int,
@@ -335,7 +354,7 @@ def exposure_sample(
   center_c = wp.vec4(clean[worldid, i])
   if params.rolling_shutter <= 0.0 and params.motion_blur <= 0.0:
     return center_c
-  m = motion[worldid, i]
+  m = _read_motion(motion, motion16, motion_half, worldid, i)
   tiles_x = (width + wp.static(MOTION_TILE - 1)) // wp.static(MOTION_TILE)
   v = near[worldid, tile_adr + (y // wp.static(MOTION_TILE)) * tiles_x + x // wp.static(MOTION_TILE)]
   if wp.length_sq(m) < 0.25 and wp.length_sq(v) < 0.25:
@@ -353,10 +372,10 @@ def exposure_sample(
   for k in range(taps):
     s = start + params.motion_blur * (float(k) + 0.5) / float(taps)
     own = p - m * s
-    mq = motion_at(motion, worldid, adr, width, height, p - v * s)
+    mq = motion_at(motion, motion16, motion_half, worldid, adr, width, height, p - v * s)
     q = p - mq * s
-    mq2 = motion_at(motion, worldid, adr, width, height, q)
-    mo = motion_at(motion, worldid, adr, width, height, own)
+    mq2 = motion_at(motion, motion16, motion_half, worldid, adr, width, height, q)
+    mo = motion_at(motion, motion16, motion_half, worldid, adr, width, height, own)
     own_c = bilinear(clean, worldid, adr, width, height, own)
     cover = wp.length(mq2 - mq) * s <= wp.static(_COVER)
     if has_depth:
@@ -393,6 +412,8 @@ def exposure_sample_hdr(
   lens: Lens,
   clean: wp.array2d[wp.vec4],
   motion: wp.array2d[wp.vec2],
+  motion16: wp.array2d[wp.vec2h],
+  motion_half: int,
   near: wp.array2d[wp.vec2],
   worldid: int,
   adr: int,
@@ -408,7 +429,7 @@ def exposure_sample_hdr(
   center_c = clean[worldid, i]
   if params.rolling_shutter <= 0.0 and params.motion_blur <= 0.0:
     return center_c
-  m = motion[worldid, i]
+  m = _read_motion(motion, motion16, motion_half, worldid, i)
   tiles_x = (width + wp.static(MOTION_TILE - 1)) // wp.static(MOTION_TILE)
   v = near[worldid, tile_adr + (y // wp.static(MOTION_TILE)) * tiles_x + x // wp.static(MOTION_TILE)]
   if wp.length_sq(m) < 0.25 and wp.length_sq(v) < 0.25:
@@ -426,10 +447,10 @@ def exposure_sample_hdr(
   for k in range(taps):
     s = start + params.motion_blur * (float(k) + 0.5) / float(taps)
     own = p - m * s
-    mq = motion_at(motion, worldid, adr, width, height, p - v * s)
+    mq = motion_at(motion, motion16, motion_half, worldid, adr, width, height, p - v * s)
     q = p - mq * s
-    mq2 = motion_at(motion, worldid, adr, width, height, q)
-    mo = motion_at(motion, worldid, adr, width, height, own)
+    mq2 = motion_at(motion, motion16, motion_half, worldid, adr, width, height, q)
+    mo = motion_at(motion, motion16, motion_half, worldid, adr, width, height, own)
     own_c = bilinear_hdr(clean, worldid, adr, width, height, own)
     cover = wp.length(mq2 - mq) * s <= wp.static(_COVER)
     if has_depth:
@@ -464,6 +485,8 @@ def tile_max(
   cams: Cameras,
   out: OutputArrays,
   motion: wp.array2d[wp.vec2],
+  motion16: wp.array2d[wp.vec2h],
+  motion_half: int,
   cam: int,
   tile_adr: int,
   # Out:
@@ -493,7 +516,7 @@ def tile_max(
   best = wp.vec2(0.0)
   for y in range(y0, wp.min(y0 + wp.static(MOTION_TILE), height)):
     for x in range(x0, wp.min(x0 + wp.static(MOTION_TILE), width)):
-      m = motion[w, adr + y * width + x]
+      m = _read_motion(motion, motion16, motion_half, w, adr + y * width + x)
       if wp.length_sq(m) > wp.length_sq(best):
         best = m
   tiles[w, t_adr + t] = best
@@ -697,6 +720,8 @@ def _make_color_hdr():
     lut_indices: wp.array1d[int],
     lut_params: wp.array1d[lut_lib.Lut3DParams],
     motion: wp.array2d[wp.vec2],
+    motion16: wp.array2d[wp.vec2h],
+    motion_half: int,
     near: wp.array2d[wp.vec2],
     well: wp.array1d[wp.vec2],
     falloff: wp.array1d[wp.vec3],
@@ -736,7 +761,9 @@ def _make_color_hdr():
     if direct != 0:
       c = _hdr_pixel(out, cams, exposed, exposure, scale, w, c_id, lens.adr + i, has_deferred)
     else:
-      c = exposure_sample_hdr(params, out, lens, clean_hdr, motion, near, w, lens.adr, t_adr, x, y, width, height)
+      c = exposure_sample_hdr(
+        params, out, lens, clean_hdr, motion, motion16, motion_half, near, w, lens.adr, t_adr, x, y, width, height
+      )
     rgb = wp.vec3(c[0], c[1], c[2]) * vignette(falloff[w % falloff.shape[0]], float(x) + 0.5, float(y) + 0.5, width, height)
     rgb = isp.apply_fpn(rgb, w, lens.adr + i, params.prnu_sigma, params.dsnu_sigma)
     if params.noise:
@@ -785,6 +812,8 @@ def _make_color():
     params: SensorParams,
     clean: wp.array2d[wp.vec4h],
     motion: wp.array2d[wp.vec2],
+    motion16: wp.array2d[wp.vec2h],
+    motion_half: int,
     near: wp.array2d[wp.vec2],
     well: wp.array1d[wp.vec2],
     falloff: wp.array1d[wp.vec3],
@@ -823,7 +852,9 @@ def _make_color():
     if direct != 0:
       c = decode_display(out, srgb8, w, lens.adr + i, lens.adr, width * height)
     else:
-      c = exposure_sample(params, out, lens, clean, motion, near, w, lens.adr, t_adr, x, y, width, height)
+      c = exposure_sample(
+        params, out, lens, clean, motion, motion16, motion_half, near, w, lens.adr, t_adr, x, y, width, height
+      )
     rgb = wp.vec3(c[0], c[1], c[2]) * vignette(falloff[w % falloff.shape[0]], float(x) + 0.5, float(y) + 0.5, width, height)
     rgb = isp.apply_fpn(rgb, w, lens.adr + i, params.prnu_sigma, params.dsnu_sigma)
     if params.noise:
@@ -1161,6 +1192,7 @@ class Sensor:
     self._jpeg_quality: int = 0
     self._no_mask = wp.zeros(0, dtype=bool, device=device)
     self._no_motion = wp.zeros((1, 1), dtype=wp.vec2, device=device)
+    self._no_motion16 = wp.zeros((1, 1), dtype=wp.vec2h, device=device)
     self._no_exposed: wp.array[wp.vec3, [int, int]] = wp.zeros((0, 0), dtype=wp.vec3, device=device)
     self._manual_exposure: wp.array[float, [int]] = wp.ones(1, dtype=float, device=device)
     self._no_scale: wp.array[float, [int, int]] = wp.ones((1, max(len(self.sizes), 1)), dtype=float, device=device)
@@ -1275,7 +1307,9 @@ class Sensor:
     out: OutputArrays,
     cams: Cameras,
     *,
-    motion: AnyDeviceArray,
+    motion_f32: AnyDeviceArray,
+    motion_f16: AnyDeviceArray,
+    motion_half: int,
     per_world: list[AnyDeviceArray],
     seed: wp.array[wp.int32, [1]],
     active_handoff: deferred.DeferredHandoff | None,
@@ -1296,7 +1330,7 @@ class Sensor:
     for cam_arg, width, height, t_adr, n_rows in cam_jobs:
       npix = width * height
       if self.reads_motion:
-        self._tiles(out, cams, motion, cam_arg, nunit)
+        self._tiles(out, cams, motion_f32, motion_f16, motion_half, cam_arg, nunit)
       if use_hdr:
         has_deferred = active_handoff is not None
         if active_handoff is not None:
@@ -1342,7 +1376,9 @@ class Sensor:
           lut_table,
           lut_indices,
           lut_params,
-          motion,
+          motion_f32,
+          motion_f16,
+          motion_half,
           self.near,
           *per_world,
           seed,
@@ -1364,7 +1400,9 @@ class Sensor:
           cams,
           p,
           self.clean,
-          motion,
+          motion_f32,
+          motion_f16,
+          motion_half,
           self.near,
           *per_world,
           seed,
@@ -1391,7 +1429,20 @@ class Sensor:
     """The pass over the frame's final outputs (`world`: the per-world tables by `PER_WORLD_FIELDS`
     name; `handoff`: optional deferred-display HDR state from `Imaging.run`; `exposure`: per-world
     exposure table for non-deferred HDR)."""
-    motion = self._no_motion if motion is None else motion
+    if self.reads_motion and motion is None:
+      raise ValueError("Sensor motion effects require a motion buffer")
+    if motion is None or not self.reads_motion:
+      motion_f32: AnyDeviceArray = self._no_motion
+      motion_f16: AnyDeviceArray = self._no_motion16
+      motion_half = 0
+    elif wp.types.types_equal(motion.dtype, wp.vec2h):
+      motion_f32 = self._no_motion
+      motion_f16 = motion
+      motion_half = 1
+    else:
+      motion_f32 = motion
+      motion_f16 = self._no_motion16
+      motion_half = 0
     p, dev = self.params, self.device
     nunit = cams.worlds.shape[0] or self.nworld
     use_hdr = bool(out.bits & OUT_HDR)
@@ -1404,7 +1455,9 @@ class Sensor:
       self._run_color(
         out,
         cams,
-        motion=motion,
+        motion_f32=motion_f32,
+        motion_f16=motion_f16,
+        motion_half=motion_half,
         per_world=per_world,
         seed=seed,
         active_handoff=active_handoff,
@@ -1475,7 +1528,16 @@ class Sensor:
         device=dev,
       )
 
-  def _tiles(self, out: OutputArrays, cams: Cameras, motion: AnyDeviceArray, cam: int, nunit: int) -> None:
+  def _tiles(  # noqa: PLR0913  # tile reduction inputs
+    self,
+    out: OutputArrays,
+    cams: Cameras,
+    motion_f32: AnyDeviceArray,
+    motion_f16: AnyDeviceArray,
+    motion_half: int,
+    cam: int,
+    nunit: int,
+  ) -> None:
     """Camera `cam`'s tile motions and maxima (`cam < 0` batches `-cam` uniform cameras)."""
     if cam < 0:
       ncam = -cam
@@ -1486,7 +1548,9 @@ class Sensor:
       dim = (nunit, tile_count(*self.sizes[cam]))
       adr = self.tile_adr[cam]
     dev = self.device
-    wp.launch(tile_max, dim=dim, inputs=[cams, out, motion, cam, adr], outputs=[self.tiles], device=dev)
+    wp.launch(
+      tile_max, dim=dim, inputs=[cams, out, motion_f32, motion_f16, motion_half, cam, adr], outputs=[self.tiles], device=dev
+    )
     wp.launch(neighbour_max, dim=dim, inputs=[cams, out, self.tiles, cam, adr], outputs=[self.near], device=dev)
 
   def reset(self, worlds: wp.array[bool, [int]] | None) -> None:

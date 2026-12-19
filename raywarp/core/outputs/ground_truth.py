@@ -183,9 +183,14 @@ def _local_box(
     if mesh < 0:
       return wp.vec3(0.0), wp.vec3(0.0)
     if hfield:
-      size = inst.hfield_half[in_table(mesh, inst.hfield_half.shape[0])]
+      m = in_table(mesh, inst.hfield_half.shape[0])
+      if m < 0:
+        return wp.vec3(0.0), wp.vec3(0.0)
+      size = inst.hfield_half[m]
     else:
       m = in_table(mesh, inst.mesh_half.shape[0])
+      if m < 0:
+        return wp.vec3(0.0), wp.vec3(0.0)
       size = inst.mesh_half[m]
       centre = inst.mesh_centre[m]
   return world_aabb(shape, centre, wp.identity(3, dtype=float), size)

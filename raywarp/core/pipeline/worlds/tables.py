@@ -199,7 +199,9 @@ def _components(table: AnyDeviceArray) -> wp.array[float, [int, int]]:
     raise TypeError(f"range check: a contiguous float32-based table, got {table.dtype}")
   rows = table.shape[0]
   width = table.size // max(rows, 1) * math.prod(inner)
-  return wp.array(ptr=table.ptr, dtype=float, shape=(rows, width), device=table.device)
+  view = wp.array(ptr=table.ptr, dtype=float, shape=(rows, width), device=table.device)
+  view._ref = table  # noqa: SLF001  # keep underlying allocation alive as long as the view lives
+  return view
 
 
 def absent_slots(*, nworld: int, nlight: int, ninstance: int, nmaterial: int, device: wp.Device) -> Slots:

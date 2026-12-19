@@ -355,15 +355,14 @@ def _classify_shadow_settled(  # noqa: C901, PLR0915 (8x4 warp-tile 13-tap shado
   tmp: Temporal,
   out: OutputArrays,
   cur_mask: wp.array1d[wp.uint32],
-  geom_buf: wp.array1d[wp.vec2ui],
-  unanimous_buf: wp.array1d[wp.vec2ui],
+  geom_buf: wp.array2d[wp.vec2ui],
+  unanimous_buf: wp.array2d[wp.vec2ui],
   light_dirty: wp.array1d[wp.uint32],
   cam: int,
   cam_adr: int,
   width: int,
   height: int,
   nray: int,
-  n_slots: int,
   settled_out: wp.array1d[wp.uint32],
 ):
   """8x4 warp-coherent shadow-edge classifier (`settled_next = u1 & prev_u2`, 3-frame settle).
@@ -394,14 +393,13 @@ def _classify_shadow_settled(  # noqa: C901, PLR0915 (8x4 warp-tile 13-tap shado
   slot = worldid * nray + adr
   tf = tmp.frame[worldid]
   parity = tf & 1
-  cur_off = parity * n_slots
-  prev_off = (1 - parity) * n_slots
+  prev_parity = 1 - parity
 
-  g0 = geom_buf[cur_off + slot]
+  g0 = geom_buf[parity, slot]
   inst0 = g0[0]
   if inst0 == wp.uint32(0xFFFFFFFF) or tmp.reset_history[worldid] != wp.uint8(0):
     settled_out[slot] = wp.uint32(0)
-    unanimous_buf[cur_off + slot] = wp.vec2ui(wp.uint32(0), wp.uint32(0))
+    unanimous_buf[parity, slot] = wp.vec2ui(wp.uint32(0), wp.uint32(0))
     return
 
   m0 = cur_mask[slot]
@@ -409,7 +407,7 @@ def _classify_shadow_settled(  # noqa: C901, PLR0915 (8x4 warp-tile 13-tap shado
   and_dark = (m0 >> wp.uint32(16)) & wp.uint32(0xFFFF)
   if (and_lit | and_dark) == wp.uint32(0):
     settled_out[slot] = wp.uint32(0)
-    unanimous_buf[cur_off + slot] = wp.vec2ui(wp.uint32(0), wp.uint32(0))
+    unanimous_buf[parity, slot] = wp.vec2ui(wp.uint32(0), wp.uint32(0))
     return
 
   n0 = _unpack_oct12(g0[1])
@@ -423,7 +421,7 @@ def _classify_shadow_settled(  # noqa: C901, PLR0915 (8x4 warp-tile 13-tap shado
     for kx in range(-1, 2):
       nx = wp.clamp(x + kx, 0, width - 1)
       sq = row_off + nx
-      gq = geom_buf[cur_off + sq]
+      gq = geom_buf[parity, sq]
       same = gq[0] == inst0
       if same:
         same = wp.abs(_unpack_logz16(gq[1]) - z0) < 0.05 and wp.dot(n0, _unpack_oct12(gq[1])) > 0.92
@@ -468,7 +466,7 @@ def _classify_shadow_settled(  # noqa: C901, PLR0915 (8x4 warp-tile 13-tap shado
       txp = wp.clamp(x + dx, 0, width - 1)
       typ = wp.clamp(y + dy, 0, height - 1)
       sq = w_base + typ * width + txp
-      gq = geom_buf[cur_off + sq]
+      gq = geom_buf[parity, sq]
       same = gq[0] == inst0
       if same:
         same = wp.abs(_unpack_logz16(gq[1]) - z0) < 0.05 and wp.dot(n0, _unpack_oct12(gq[1])) > 0.92
@@ -482,7 +480,7 @@ def _classify_shadow_settled(  # noqa: C901, PLR0915 (8x4 warp-tile 13-tap shado
 
   unanimous_now = and_lit | (and_dark << wp.uint32(16))
   if tf == 0 or unanimous_now == wp.uint32(0):
-    unanimous_buf[cur_off + slot] = wp.vec2ui(unanimous_now, wp.uint32(0))
+    unanimous_buf[parity, slot] = wp.vec2ui(unanimous_now, wp.uint32(0))
     settled_out[slot] = wp.uint32(0)
     return
 
@@ -497,16 +495,16 @@ def _classify_shadow_settled(  # noqa: C901, PLR0915 (8x4 warp-tile 13-tap shado
     py_p = int(wp.floor(float(y) + 0.5 + mv[1]))
     if px_p >= 0 and px_p < width and py_p >= 0 and py_p < height:
       p_slot = w_base + py_p * width + px_p
-      gp = geom_buf[prev_off + p_slot]
+      gp = geom_buf[prev_parity, p_slot]
       if gp[0] == inst0 and wp.abs(_unpack_logz16(gp[1]) - z0) < 0.05 and wp.dot(n0, _unpack_oct12(gp[1])) > 0.92:
-        pu = unanimous_buf[prev_off + p_slot]
+        pu = unanimous_buf[prev_parity, p_slot]
         prev_u1 = pu[0]
         prev_u2 = pu[1]
 
   keep = (~light_dirty[worldid]) & wp.uint32(0xFFFF)
   keep32 = keep | (keep << wp.uint32(16))
   u2_now = unanimous_now & prev_u1 & keep32
-  unanimous_buf[cur_off + slot] = wp.vec2ui(unanimous_now, u2_now)
+  unanimous_buf[parity, slot] = wp.vec2ui(unanimous_now, u2_now)
   settled_out[slot] = unanimous_now & prev_u2 & keep32
 
 
@@ -596,8 +594,8 @@ class ShadowCompactionState:
 
     self.settled_mask = wp.zeros(self.n_slots, dtype=wp.uint32, device=device)
     self.cur_mask = wp.zeros(self.n_slots, dtype=wp.uint32, device=device)
-    self.geom_buf = wp.zeros(2 * self.n_slots, dtype=wp.vec2ui, device=device)
-    self.unanimous_buf = wp.zeros(2 * self.n_slots, dtype=wp.vec2ui, device=device)
+    self.geom_buf = wp.zeros((2, self.n_slots), dtype=wp.vec2ui, device=device)
+    self.unanimous_buf = wp.zeros((2, self.n_slots), dtype=wp.vec2ui, device=device)
     self.light_dirty = wp.full(nworld, 0xFFFFFFFF, dtype=wp.uint32, device=device)
     self.prev_lights = wp.zeros((nworld, max(self.nlight, 1)), dtype=Light, device=device)
     self.cam_static = wp.zeros(max(nworld * self.ncam, 1), dtype=wp.uint8, device=device)
@@ -809,7 +807,6 @@ class ShadowCompactionState:
           w0,
           h0,
           self.nray,
-          self.n_slots,
         ],
         outputs=[self.settled_mask],
         device=dev,
@@ -834,7 +831,6 @@ class ShadowCompactionState:
             wc,
             hc,
             self.nray,
-            self.n_slots,
           ],
           outputs=[self.settled_mask],
           device=dev,

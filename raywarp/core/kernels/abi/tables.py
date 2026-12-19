@@ -178,8 +178,10 @@ def in_table(
   index: int,
   n: int,
 ) -> int:
-  """`index` clamped to [0, n) (identity for a valid index; see the module docstring)."""
-  return wp.clamp(index, 0, n - 1)
+  """`index` clamped to `[0, n)`, or `-1` when `index < 0` or `n <= 0`."""
+  if index < 0 or n <= 0:
+    return -1
+  return wp.min(index, n - 1)
 
 
 @wp.func

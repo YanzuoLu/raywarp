@@ -118,7 +118,14 @@ def compose_optics(
   w, i = wp.tid()
   m = instance_material[w % instance_material.shape[0], i]
   color = instance_color[w % instance_color.shape[0], i]
-  has = m >= 0 and m < medium.shape[0]
+  has = (
+    m >= 0
+    and m < medium.shape[0]
+    and specular_ior.shape[0] > 0
+    and m < specular_ior.shape[1]
+    and material_base_color.shape[0] > 0
+    and m < material_base_color.shape[1]
+  )
   is_mujoco = color_rule == wp.static(int(ColorRule.MUJOCO))
   defer_mat = (
     (color[0] == 0.5 and color[1] == 0.5 and color[2] == 0.5 and color[3] == 1.0)

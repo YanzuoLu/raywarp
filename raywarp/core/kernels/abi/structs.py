@@ -525,6 +525,10 @@ def env_lookup[E: EnvFields](
   (reported by the per-frame validation, `core/pipeline/worlds/validator.py`).
   """
   e = in_table(batched1d(env.env_id, worldid), env.env_scale.shape[0])
+  if e < 0:
+    if env.env_scale.shape[0] <= 0:
+      return 0, batched1d(env.env_yaw, worldid), float(0.0)
+    e = 0
   return e, batched1d(env.env_yaw, worldid), batched1d(env.env_intensity, worldid) * env.env_scale[e]
 
 

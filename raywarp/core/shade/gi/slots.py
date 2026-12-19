@@ -115,14 +115,15 @@ def slot_power(
   nslot = power.shape[1] - 2
   for k in range(nslot):
     power[w, k] = wp.vec3(0.0)
-  row = w % packed.shape[0]
-  for li in range(slot_of.shape[0]):
-    k = slot_of[li]
-    if k >= 0 and li < packed.shape[1]:
-      light = packed[row, li]
-      if light.active:
-        power[w, k] = power[w, k] + light.color * light.intensity
-  e = env_intensity[w % env_intensity.shape[0]]
+  if packed.shape[0] > 0:
+    row = w % packed.shape[0]
+    for li in range(slot_of.shape[0]):
+      k = slot_of[li]
+      if k >= 0 and li < packed.shape[1]:
+        light = packed[row, li]
+        if light.active:
+          power[w, k] = power[w, k] + light.color * light.intensity
+  e = env_intensity[w % env_intensity.shape[0]] if env_intensity.shape[0] > 0 else float(0.0)
   power[w, nslot] = wp.vec3(e)
   power[w, nslot + 1] = wp.vec3(1.0)
   _ = nworld

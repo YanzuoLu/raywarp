@@ -185,7 +185,7 @@ def _instance_poses(
     w = 0
   b = batched(tables.body, w, i)
   x = batched(tables.local, w, i)
-  if b >= 0:
+  if b >= 0 and b < body_q.shape[0]:
     x = wp.transform_multiply(body_q[b], x)
   pos = wp.transform_get_translation(x)
   if has_world_offsets:
@@ -227,7 +227,7 @@ def _instance_colors(  # noqa: PLR0913  # the state, the model tables and the la
   c = base[k]
   if s < 0:
     c = wp.vec4(c[0], c[1], c[2], 0.0)
-  elif tint[k] != 0:
+  elif tint[k] != 0 and s < shape_color.shape[0]:
     rgb = shape_color[s]
     c = wp.vec4(srgb_eotf(rgb[0]), srgb_eotf(rgb[1]), srgb_eotf(rgb[2]), c[3])
   color_out[v, column[k]] = c
@@ -265,8 +265,9 @@ def _shared_poses(
   """Pose of shared instance k: its shape's current transform (else its static local pose)."""
   k = wp.tid()
   x = local[k]
-  if shapes[k] >= 0:
-    x = shape_tf[shapes[k]]
+  s = shapes[k]
+  if s >= 0 and s < shape_tf.shape[0]:
+    x = shape_tf[s]
   # The per-world kernel's pose with an identity root (bit for bit).
   p, r = posed(wp.transform_get_translation(x), wp.transform_get_rotation(x), wp.transform_identity())
   pos_out[k] = p
@@ -281,6 +282,7 @@ class _Shared:
   ids: np.ndarray[[int], np.dtype[np.int64]]
   shapes: wp.array[wp.int32, [int]]
   local: wp.array[wp.transformf, [int]]
+  max_shape: int = -1
 
 
 class _ColorInputs(NamedTuple):
@@ -318,6 +320,8 @@ class _Layout(NamedTuple):
   owned: PoseTables | None
   nshared: int
   unmoved_owned: bool
+  max_driven_body: int = -1
+  max_owned_body: int = -1
 
 
 @final
@@ -359,9 +363,14 @@ class NewtonBinding(Binding[NewtonState]):
     self._color_tables: dict[int, wp.array[wp.vec4, [int, int]]] = {}
     self._color_last: wp.array[wp.vec4, [int, int]] | None = None
     self._color_inputs: _ColorInputs | None = None
+    self._max_tinted_shape = -1
     if colors is not None:
+      color_shapes = np.ascontiguousarray(tables.shape[:, colors.ids])
+      tinted_shapes = color_shapes[:, colors.tint]
+      if tinted_shapes.size:
+        self._max_tinted_shape = int(tinted_shapes.max())
       self._color_inputs = _ColorInputs(
-        shape=wp.array(np.ascontiguousarray(tables.shape[:, colors.ids]), dtype=wp.int32, device=device),
+        shape=wp.array(color_shapes, dtype=wp.int32, device=device),
         column=wp.array(colors.ids, dtype=wp.int32, device=device),
         tint=wp.array(colors.tint.astype(np.int32), dtype=wp.int32, device=device),
         base=wp.array(np.ascontiguousarray(colors.base[colors.ids]), dtype=wp.vec4, device=device),
@@ -477,30 +486,45 @@ class NewtonBinding(Binding[NewtonState]):
     if self.particles is not None:
       self._staging.upload("particle_q", view.state.particle_q)
 
-  def _device_tables(self, ids: Indices, cols: Indices, *, driven: bool) -> PoseTables:
-    """PoseTables of instances `ids` written at pose columns `cols`: every row (moving) or row 0."""
+  def _device_tables(self, ids: Indices, cols: Indices, *, driven: bool) -> tuple[PoseTables, int]:
+    """(PoseTables, max_body) of instances `ids` written at pose columns `cols`."""
     src = self._rows if driven else self._row0
     at = np.searchsorted(self._dyn_ids, ids) if driven else ids
+    body_arr = np.ascontiguousarray(src.body[:, at])
+    max_body = int(body_arr.max()) if body_arr.size else -1
     tables = PoseTables()
-    tables.body = wp.array(np.ascontiguousarray(src.body[:, at]), dtype=wp.int32, device=self.device)
+    tables.body = wp.array(body_arr, dtype=wp.int32, device=self.device)
     tables.local = wp.array(np.ascontiguousarray(src.local[:, at]), dtype=wp.transformf, device=self.device)
     tables.world = wp.array(np.ascontiguousarray(src.world[:, at]), dtype=wp.int32, device=self.device)
     tables.column = wp.array(cols.astype(np.int32), dtype=wp.int32, device=self.device)
-    return tables
+    return tables, max_body
 
   def _launch[NWorld: IntVar, NColumn: IntVar](
-    self, tables: PoseTables, poses: PoseBuffers[NWorld, NColumn], view: StateView | None
+    self,
+    tables: PoseTables,
+    poses: PoseBuffers[NWorld, NColumn],
+    view: StateView | None,
+    *,
+    max_body: int = -1,
   ) -> None:
     """Runs the pose kernel of `tables` for `view` (None: the static pose, no state).
 
     Raises:
-      ValueError: for `StateView.world_indices` shorter than the render worlds.
+      ValueError: for `StateView.world_indices` shorter than the render worlds, or missing /
+        out-of-bounds `state.body_q` when dynamic bodies are referenced.
     """
     body_q = worlds = offsets = None
     if view is not None:
       body_q = self._staging.get("body_q", view.state.body_q)
       offsets = self._staging.get("world_offsets", view.world_offsets)
       worlds = self._staging.get("world_indices", view.world_indices)
+    if max_body >= 0:
+      if body_q is None:
+        raise ValueError(f"state.body_q is None, but the Newton binding references body index {max_body}")
+      if body_q.shape[0] <= max_body:
+        raise ValueError(
+          f"state.body_q has {body_q.shape[0]} bodies, but the Newton binding references body index {max_body}"
+        )
     if worlds is not None and worlds.shape[0] < poses.pos.shape[0]:
       raise ValueError(f"StateView.world_indices has {worlds.shape[0]} entries for {poses.pos.shape[0]} render worlds")
     root = view.root if view is not None and view.root is not None else wp.transform_identity()
@@ -521,16 +545,17 @@ class NewtonBinding(Binding[NewtonState]):
       device=self.device,
     )
 
-  def _owned_tables(self, ids: Indices, cols: Indices) -> PoseTables:
-    """PoseTables of static world-owned instances `ids` placed in per-world columns `cols`: 1-row
-    body / local from row 0 and full-row world ids so `StateView.world_offsets` moves each world."""
+  def _owned_tables(self, ids: Indices, cols: Indices) -> tuple[PoseTables, int]:
+    """(PoseTables, max_body) of static world-owned instances `ids` in per-world columns `cols`."""
     at = np.searchsorted(self._world_ids, ids)
+    body_arr = np.ascontiguousarray(self._row0.body[:, ids])
+    max_body = int(body_arr.max()) if body_arr.size else -1
     tables = PoseTables()
-    tables.body = wp.array(np.ascontiguousarray(self._row0.body[:, ids]), dtype=wp.int32, device=self.device)
+    tables.body = wp.array(body_arr, dtype=wp.int32, device=self.device)
     tables.local = wp.array(np.ascontiguousarray(self._row0.local[:, ids]), dtype=wp.transformf, device=self.device)
     tables.world = wp.array(np.ascontiguousarray(self._world_rows[:, at]), dtype=wp.int32, device=self.device)
     tables.column = wp.array(cols.astype(np.int32), dtype=wp.int32, device=self.device)
-    return tables
+    return tables, max_body
 
   @override
   def allocate[NWorld: IntVar, NColumn: IntVar](
@@ -547,6 +572,8 @@ class NewtonBinding(Binding[NewtonState]):
     owned_mask = ~dyn & np.isin(cols, self._world_ids) if len(self._world_ids) else np.zeros(len(cols), bool)
     driven_tables = None
     owned_tables = None
+    max_driven_body = -1
+    max_owned_body = -1
     for k, kind in (
       (np.flatnonzero(~dyn & ~owned_mask), "static"),
       (np.flatnonzero(owned_mask), "owned"),
@@ -555,16 +582,25 @@ class NewtonBinding(Binding[NewtonState]):
       if not len(k):
         continue
       if kind == "driven":
-        driven_tables = self._device_tables(cols[k], k, driven=True)
+        driven_tables, max_driven_body = self._device_tables(cols[k], k, driven=True)
       elif kind == "owned":
-        owned_tables = self._owned_tables(cols[k], k)
-        self._launch(owned_tables, out, None)
+        owned_tables, max_owned_body = self._owned_tables(cols[k], k)
+        self._launch(owned_tables, out, None, max_body=max_owned_body)
       else:
-        self._launch(self._device_tables(cols[k], k, driven=False), out, None)
+        static_tables, max_static_body = self._device_tables(cols[k], k, driven=False)
+        self._launch(static_tables, out, None, max_body=max_static_body)
     shared_ids = np.setdiff1d(np.arange(self.ninstance), cols)
     unmoved_owned = bool(len(shared_ids) and len(self._world_ids) and np.any(np.isin(shared_ids, self._world_ids)))
     self._layouts = {key: layout for key, layout in self._layouts.items() if layout.buffer() is not None}
-    self._layouts[id(out.pos)] = _Layout(weakref.ref(out.pos), driven_tables, owned_tables, len(shared_ids), unmoved_owned)
+    self._layouts[id(out.pos)] = _Layout(
+      weakref.ref(out.pos),
+      driven_tables,
+      owned_tables,
+      len(shared_ids),
+      unmoved_owned,
+      max_driven_body,
+      max_owned_body,
+    )
     self._shared = self._shared_inputs(shared_ids)
     if self.particles is not None and nworld not in self._flex:
       self._flex[nworld] = wp.zeros((nworld, self.particles.rows.count), dtype=wp.vec3, device=device)
@@ -589,9 +625,9 @@ class NewtonBinding(Binding[NewtonState]):
         "(pass merge_worlds=True or per_world=rw.PerWorld(pose=['*']))"
       )
     if layout.driven is not None:
-      self._launch(layout.driven, poses, view)
+      self._launch(layout.driven, poses, view, max_body=layout.max_driven_body)
     if layout.owned is not None:
-      self._launch(layout.owned, poses, view)
+      self._launch(layout.owned, poses, view, max_body=layout.max_owned_body)
     if self.colors is not None:
       self._write_colors(view, poses.pos.shape[0])
     if self.particles is not None:
@@ -630,10 +666,13 @@ class NewtonBinding(Binding[NewtonState]):
   def _shared_inputs(self, ids: Indices) -> _Shared:
     """Device shapes and static poses of the shared instances `ids`."""
     rows = np.asarray(ids, np.int64)
+    shapes_arr = self._shared_shapes(rows)
+    max_shape = int(shapes_arr.max()) if shapes_arr.size else -1
     return _Shared(
       rows,
-      wp.array(self._shared_shapes(rows), dtype=wp.int32, device=self.device),
+      wp.array(shapes_arr, dtype=wp.int32, device=self.device),
       wp.array(np.ascontiguousarray(self._row0.local[0, rows]), dtype=wp.transformf, device=self.device),
+      max_shape,
     )
 
   def _write_colors(self, view: StateView, nworld: int) -> None:
@@ -646,6 +685,16 @@ class NewtonBinding(Binding[NewtonState]):
     if worlds is not None and worlds.shape[0] < nworld:
       raise ValueError(f"world_indices length ({worlds.shape[0]}) must be >= nworld ({nworld})")
     shape_color = self._staging.get("shape_color", colors.shape_color) if colors.shape_color is not None else None
+    if self._max_tinted_shape >= 0:
+      if shape_color is None:
+        raise ValueError(
+          f"model.shape_color is None, but tinted instances reference shape index {self._max_tinted_shape}"
+        )
+      if shape_color.shape[0] <= self._max_tinted_shape:
+        raise ValueError(
+          f"model.shape_color has {shape_color.shape[0]} entries, "
+          f"but tinted instances reference shape index {self._max_tinted_shape}"
+        )
     wp.launch(
       _instance_colors,
       dim=(nworld, len(colors.ids)),
@@ -675,6 +724,15 @@ class NewtonBinding(Binding[NewtonState]):
     if shared is None or not np.array_equal(shared.ids, ids):
       shared = self._shared = self._shared_inputs(ids)
     tf = self._staging.get("shape_transform", self.shape_transform)
+    if shared.max_shape >= 0:
+      if tf is None:
+        raise ValueError(
+          f"model.shape_transform is None, but shared instances reference shape index {shared.max_shape}"
+        )
+      if tf.shape[0] <= shared.max_shape:
+        raise ValueError(
+          f"model.shape_transform has {tf.shape[0]} entries, but shared instances reference shape index {shared.max_shape}"
+        )
     wp.launch(
       _shared_poses,
       dim=len(shared.ids),

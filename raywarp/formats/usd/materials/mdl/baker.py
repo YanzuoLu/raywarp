@@ -113,19 +113,20 @@ class SdkBaker:
   def __exit__(self, kind: type[BaseException] | None, error: BaseException | None, tb: TracebackType | None) -> None:
     """Releases the stage read's SDK scopes (a failure doing so does not hide the read's own)."""
     session, self.session = self.session, None
-    self.conversions.clear()  # their SDK handles before the session's scopes
-    self.bakes.jobs.clear()
-    self.bakes.made.clear()  # the texels of bakes no slot bound (a prefetched material that lost)
-    if self.temporary:
-      shutil.rmtree(self.generated, ignore_errors=True)
-    if session is None:
-      return
-    with sdk.LOCK:
-      try:
-        session.close()
-      except Exception:
-        if error is None:
-          raise
+    try:
+      with sdk.LOCK:
+        self.conversions.clear()  # their SDK handles before the session's scopes
+        self.bakes.jobs.clear()
+        self.bakes.made.clear()  # the texels of bakes no slot bound (a prefetched material that lost)
+        if session is not None:
+          try:
+            session.close()
+          except Exception:
+            if error is None:
+              raise
+    finally:
+      if self.temporary:
+        shutil.rmtree(self.generated, ignore_errors=True)
 
   def dependencies(self) -> list[str]:
     """The .mdl modules read and the texture files their materials read (a packaged one: its

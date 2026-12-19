@@ -261,7 +261,7 @@ def _decode_pixel_slot(
   out: OutputArrays,
   # In:
   disp: FastSwDispatch,
-  slot: int,
+  slot: wp.int64,
   allow_rich_aovs: bool,
 ) -> tuple[int, camera.Pixel]:
   """Maps 1-thread-per-pixel `slot` to `(worldid, pix)` using warp-coherent 8x4 pixel tiles
@@ -270,7 +270,7 @@ def _decode_pixel_slot(
   pix.camid = -1
   worldid = int(-1)
   if disp.single_cam != 0 and cams.order[0][0] == wp.static(int(RenderOrder.TILED)):
-    unit, camid, px, py = _decode_tiled_xy(disp, slot >> 5, slot & 31)
+    unit, camid, px, py = _decode_tiled_xy(disp, int(slot >> wp.int64(5)), int(slot & wp.int64(31)))
     if px >= disp.width or py >= disp.height:
       return -1, pix
     worldid = camera.launch_world(cams, unit)
@@ -278,10 +278,11 @@ def _decode_pixel_slot(
       return -1, pix
     pix = camera.pixel_at(cams, out, True, worldid, camid, px, py)
   else:
-    if slot >= disp.nunit * disp.nray:
+    if slot >= wp.int64(disp.nunit) * wp.int64(disp.nray):
       return -1, pix
-    unit = _barrett_div(slot, disp.inv_nray_mul, disp.inv_nray_shift)
-    rayid = slot - unit * disp.nray
+    nray64 = wp.int64(disp.nray)
+    unit = int(slot // nray64)
+    rayid = int(slot - wp.int64(unit) * nray64)
     worldid, rayid = camera.launch_ids(cams, disp.nunit, unit, rayid)
     if worldid < 0:
       return -1, pix
@@ -304,7 +305,7 @@ def _decode_sample_slot(
   out: OutputArrays,
   # In:
   disp: FastSwDispatch,
-  slot: int,
+  slot: wp.int64,
   allow_rich_aovs: bool,
 ) -> tuple[int, camera.Pixel, int, int, int]:
   """Maps 1 thread `slot` to `(worldid, pix, sub, sx, sy)` with warp-coherent 8x4 pixel tiles
@@ -314,20 +315,22 @@ def _decode_sample_slot(
   pix.camid = -1
   n_aa = wp.max(disp.spp, 1)
   spp2 = n_aa * n_aa
+  spp2_64 = wp.int64(spp2)
   sub = int(0)
   sx = int(0)
   sy = int(0)
   worldid = int(-1)
   if disp.single_cam != 0:
-    lane = slot & 31
-    warp_global = slot >> 5
+    lane = int(slot & wp.int64(31))
+    warp_global = slot >> wp.int64(5)
     if n_aa > 1:
-      tile_global = _barrett_div(warp_global, disp.inv_spp2_mul, disp.inv_spp2_shift)
-      sub = warp_global - tile_global * spp2
+      tile_global64 = warp_global // spp2_64
+      tile_global = int(tile_global64)
+      sub = int(warp_global - tile_global64 * spp2_64)
       sy = _barrett_div(sub, disp.inv_spp_mul, disp.inv_spp_shift)
       sx = sub - sy * n_aa
     else:
-      tile_global = warp_global
+      tile_global = int(warp_global)
     unit, camid, px, py = _decode_tiled_xy(disp, tile_global, lane)
     if px >= disp.width or py >= disp.height:
       return -1, pix, 0, 0, 0
@@ -342,14 +345,15 @@ def _decode_sample_slot(
       return -1, pix, 0, 0, 0
   else:
     if n_aa > 1:
-      pix_slot = _barrett_div(slot, disp.inv_spp2_mul, disp.inv_spp2_shift)
-      sub = slot - pix_slot * spp2
+      pix_slot = slot // spp2_64
+      sub = int(slot - pix_slot * spp2_64)
       sy = _barrett_div(sub, disp.inv_spp_mul, disp.inv_spp_shift)
       sx = sub - sy * n_aa
     else:
       pix_slot = slot
-    unit = _barrett_div(pix_slot, disp.inv_nray_mul, disp.inv_nray_shift)
-    rayid = pix_slot - unit * disp.nray
+    nray64 = wp.int64(disp.nray)
+    unit = int(pix_slot // nray64)
+    rayid = int(pix_slot - wp.int64(unit) * nray64)
     worldid, rayid = camera.launch_ids(cams, disp.nunit, unit, rayid)
     if worldid < 0:
       return -1, pix, 0, 0, 0
@@ -388,14 +392,14 @@ def make_sw_fast_spp_resolve() -> wp.Kernel:
     env: EnvironmentArrays,
     # In:
     disp: FastSwDispatch,
-    start_offset: int,
+    start_offset: wp.int64,
     # Out:
     out: OutputArrays,
     accum_hdr: wp.array1d[wp.vec3],
     accum_cov: wp.array1d[wp.float32],
   ):
     """Resolves accumulated `aa.spp > 1` pixel HDR into `out` and resets scratch to 0."""
-    slot = start_offset + wp.tid()
+    slot = start_offset + wp.int64(wp.tid())
     if slot >= disp.total_threads:
       return
 
@@ -403,7 +407,7 @@ def make_sw_fast_spp_resolve() -> wp.Kernel:
     pix.camid = -1
     worldid = int(-1)
     if disp.single_cam != 0:
-      unit, camid, px, py = _decode_tiled_xy(disp, slot >> 5, slot & 31)
+      unit, camid, px, py = _decode_tiled_xy(disp, int(slot >> wp.int64(5)), int(slot & wp.int64(31)))
       if px >= disp.width or py >= disp.height:
         return
       worldid = camera.launch_world(cams, unit)
@@ -413,8 +417,9 @@ def make_sw_fast_spp_resolve() -> wp.Kernel:
       if not pix.want_rgb:
         return
     else:
-      unit = _barrett_div(slot, disp.inv_nray_mul, disp.inv_nray_shift)
-      rayid = slot - unit * disp.nray
+      nray64 = wp.int64(disp.nray)
+      unit = int(slot // nray64)
+      rayid = int(slot - wp.int64(unit) * nray64)
       worldid, rayid = camera.launch_ids(cams, disp.nunit, unit, rayid)
       if worldid < 0:
         return
@@ -541,7 +546,7 @@ def _make_sw_fast_pbr_spp_cached(  # noqa: C901, PLR0915 (1-thread-per-sample SP
     env: EnvironmentArrays,
     # In:
     disp: FastSwDispatch,
-    start_offset: int,
+    start_offset: wp.int64,
     # Out:
     out: OutputArrays,
     accum_hdr: wp.array1d[wp.vec3],
@@ -552,7 +557,7 @@ def _make_sw_fast_pbr_spp_cached(  # noqa: C901, PLR0915 (1-thread-per-sample SP
       1 shade on flat/smooth interiors, 4 shades on silhouettes/creases, direct display write with
       zero atomics, zero scratch buffer, and zero resolve launch).
     - `spp > 2`: 1-thread-per-sample atomic HDR accumulation + `sw_fast_spp_resolve`."""
-    slot = start_offset + wp.tid()
+    slot = start_offset + wp.int64(wp.tid())
     n_aa = wp.max(disp.spp, 1)
     msaa2 = n_aa == 2
     worldid = int(-1)
@@ -566,7 +571,7 @@ def _make_sw_fast_pbr_spp_cached(  # noqa: C901, PLR0915 (1-thread-per-sample SP
         return
       worldid, pix = _decode_pixel_slot(cams, out, disp, slot, False)
     else:
-      if slot >= disp.total_threads * n_aa * n_aa:
+      if slot >= disp.total_threads * wp.int64(n_aa * n_aa):
         return
       worldid, pix, sub, sx, sy = _decode_sample_slot(cams, out, disp, slot, False)
     if worldid < 0:
@@ -1819,7 +1824,7 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     env: EnvironmentArrays,
     # In:
     disp: FastSwDispatch,
-    start_offset: int,
+    start_offset: wp.int64,
     # Out:
     out: OutputArrays,
     accum_hdr: wp.array1d[wp.vec3],
@@ -1828,12 +1833,12 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
   ):
     """Pass 1 inline primary shader: matte/sky pixels finish immediately; reflective pixels emit
     a compacted entry into `rq` for Pass 2 (`sw_fast_pbr_refl_bounce*`)."""
-    slot = start_offset + wp.tid()
+    slot = start_offset + wp.int64(wp.tid())
     n_aa = wp.max(disp.spp, 1)
     is_multi = n_aa > 1
     want_rich = out_on(out.bits, wp.static(OUT_RICH_AOVS))
     if is_multi:
-      if slot >= disp.total_threads * n_aa * n_aa:
+      if slot >= disp.total_threads * wp.int64(n_aa * n_aa):
         return
       worldid, pix, sub, sx, sy = _decode_sample_slot(cams, out, disp, slot, want_rich)
     else:
@@ -2573,7 +2578,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     env: EnvironmentArrays,
     # In:
     disp: FastSwDispatch,
-    start_offset: int,
+    start_offset: wp.int64,
     # Out:
     out: OutputArrays,
     accum_hdr: wp.array1d[wp.vec3],
@@ -2582,12 +2587,12 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
   ):
     """Pass 1 glass/translucent layer tracer: traces layers, emits Fresnel/glossy reflections
     to `rq` for Pass 2 (`sw_fast_pbr_refl_bounce_glass`), and accumulates into `accum_hdr`."""
-    slot = start_offset + wp.tid()
+    slot = start_offset + wp.int64(wp.tid())
     n_aa = wp.max(disp.spp, 1)
     is_multi = n_aa > 1
     want_rich = out_on(out.bits, wp.static(OUT_RICH_AOVS))
     if is_multi:
-      if slot >= disp.total_threads * n_aa * n_aa:
+      if slot >= disp.total_threads * wp.int64(n_aa * n_aa):
         return
       worldid, pix, sub, sx, sy = _decode_sample_slot(cams, out, disp, slot, want_rich)
     else:

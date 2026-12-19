@@ -523,9 +523,17 @@ class Dag:
     if baker is None or not sdk.valid(baker):
       return None
     canvas = self.api.images.create_canvas(baker.get_pixel_type(), 1, 1)
+    if canvas is None or not sdk.valid(canvas):
+      return None
     if baker.bake_texture(canvas, 0.0, 1.0, 0.0, 1.0, 0.0, 1) != 0:
       return None
-    return tuple(float(x) for x in np.asarray(canvas.get_tile().get_data_numpy(), np.float64).reshape(-1))
+    tile = canvas.get_tile()
+    if tile is None or not sdk.valid(tile):
+      return None
+    raw = tile.get_data_numpy()
+    if raw is None:
+      return None
+    return tuple(float(x) for x in np.asarray(raw, np.float64).reshape(-1))
 
   # Bake inputs -----------------------------------------------------------------------------
 

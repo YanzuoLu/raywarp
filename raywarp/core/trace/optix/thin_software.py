@@ -1035,7 +1035,7 @@ def reset_sw_fast_compile_count() -> None:
 class FastSwDispatch:
   """Compact zero-`idiv` 8x4 warp-coherent pixel tile & 1-thread-per-sample dispatch descriptor."""
 
-  total_threads: wp.int32
+  total_threads: wp.int64
   single_cam: wp.int32
   nunit: wp.int32
   nray: wp.int32
@@ -1287,12 +1287,12 @@ def _make_sw_fast_pbr_cached(  # noqa: C901, PLR0915 (single-pass inline softwar
     env: EnvironmentArrays,
     # In:
     disp: FastSwDispatch,
-    start_offset: int,
+    start_offset: wp.int64,
     # Out:
     out: OutputArrays,
   ):
     """Single-pass 1-SPP inline software BVH trace + opaque PBR + clearcoat + GI + shadows."""
-    slot = start_offset + wp.tid()
+    slot = start_offset + wp.int64(wp.tid())
     if slot >= disp.total_threads:
       return
 
@@ -1303,7 +1303,7 @@ def _make_sw_fast_pbr_cached(  # noqa: C901, PLR0915 (single-pass inline softwar
     if wp.static(not aov):
       use_tiled = use_tiled and cams.order[0][0] == wp.static(int(RenderOrder.TILED))
     if use_tiled:
-      unit, camid, px, py = _decode_tiled_xy(disp, slot >> 5, slot & 31)
+      unit, camid, px, py = _decode_tiled_xy(disp, int(slot >> wp.int64(5)), int(slot & wp.int64(31)))
       if px >= disp.width or py >= disp.height:
         return
       worldid = camera.launch_world(cams, unit)
@@ -1317,10 +1317,11 @@ def _make_sw_fast_pbr_cached(  # noqa: C901, PLR0915 (single-pass inline softwar
         return
     else:
       if wp.static(not aov):
-        if slot >= disp.nunit * disp.nray:
+        if slot >= wp.int64(disp.nunit) * wp.int64(disp.nray):
           return
-      unit = _barrett_div(slot, disp.inv_nray_mul, disp.inv_nray_shift)
-      rayid = slot - unit * disp.nray
+      nray64 = wp.int64(disp.nray)
+      unit = int(slot // nray64)
+      rayid = int(slot - wp.int64(unit) * nray64)
       worldid, rayid = camera.launch_ids(cams, disp.nunit, unit, rayid)
       if worldid < 0:
         return

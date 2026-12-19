@@ -247,12 +247,19 @@ def stored(kind: Kind, x: Texels) -> Texels:
 def _bake(api: sdk.Api, baker: st.IBaker, window: tuple[float, float, float, float], size: int) -> Texels | None:
   """`baker` over `window` at size x size texels, row 0 at the top (None when it fails)."""
   canvas = api.images.create_canvas(baker.get_pixel_type(), size, size)
+  if canvas is None or not sdk.valid(canvas):
+    return None
   if baker.bake_texture(canvas, *window, 0.0, 1) != 0:
     return None
   tile = canvas.get_tile()
+  if tile is None or not sdk.valid(tile):
+    return None
+  raw = tile.get_data_numpy()
+  if raw is None:
+    return None
   # The SDK view borrows tile storage. Even a flipped 1x1 view is contiguous, so
   # ascontiguousarray can leave it borrowed after the local SDK handles are released.
-  view = tile.get_data_numpy().reshape(size, size, -1)[::-1]
+  view = raw.reshape(size, size, -1)[::-1]
   return np.array(view, dtype=np.float32, order="C", copy=True)
 
 

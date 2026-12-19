@@ -530,7 +530,7 @@ def launch_bands(
   if per_core < 1:
     raise ValueError(f"launch_bands: per_core must be >= 1, got {per_core}")
   dev = wp.get_device(device)
-  serial = device_caps(dev).parallel_launch or _BAND.inside
+  serial = device_caps(dev).parallel_launch or _BAND.inside or wp.config.mode == "debug"
   nband = 1 if serial else min(process_cores() * per_core, n // min_band)
   if nband <= 1:
     launch(0, n)

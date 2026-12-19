@@ -820,7 +820,7 @@ def _prepare_u8_device_flat(
     if c < min_channels:
       raise ValueError(f"GPU BC encoder requires >= {min_channels} channels, got {c}")
     src_dev = img if (img.device == dev and img.is_contiguous) else img.contiguous().to(dev)
-    flat = wp.array(ptr=src_dev.ptr, dtype=wp.uint8, shape=(h * w * c,), device=dev, copy=False)
+    flat = cast("wp.array[wp.uint8, [int]]", src_dev.reshape((-1,)))
     return flat, h, w, c, dev
   arr = np.ascontiguousarray(img, dtype=np.uint8)
   if arr.ndim == 2:
