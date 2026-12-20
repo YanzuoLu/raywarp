@@ -126,10 +126,14 @@ jobs:
     strategy:
       matrix:
         include:
+          # x86_64: every package from a wheel. aarch64: MaterialX publishes no Linux aarch64
+          # wheel (any version), so its sdist builds as in a user's install; raywarp never builds.
           - arch: x86_64
             runner: ubuntu-24.04
+            no_build: --no-build
           - arch: aarch64
             runner: ubuntu-24.04-arm
+            no_build: --only-binary raywarp
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -140,12 +144,12 @@ jobs:
         with:
           name: dist-linux-${{ matrix.arch }}
           path: dist/
-      # --no-build: every package from a wheel (raywarp's own above all); the checkout only
-      # supplies the fixtures, never the package (python -I from another directory).
-      - name: Install into a fresh environment (no source build)
+      # raywarp from its wheel, never a source build (matrix.no_build); the checkout only supplies
+      # the fixtures, never the package (python -I from another directory).
+      - name: Install into a fresh environment (raywarp never builds)
         run: |
           uv venv --python 3.12 /tmp/smoke
-          uv pip install --python /tmp/smoke/bin/python --no-build --find-links dist \
+          uv pip install --python /tmp/smoke/bin/python ${{ matrix.no_build }} --find-links dist \
             --index-strategy unsafe-best-match --extra-index-url https://pypi.nvidia.com "raywarp[usd]"
       - name: Convert the MDL fixtures (the bundled MDL SDK, no CUDA driver)
         run: cd /tmp && /tmp/smoke/bin/python -I "$GITHUB_WORKSPACE/tools/release/mdl_smoke.py" "$GITHUB_WORKSPACE"
