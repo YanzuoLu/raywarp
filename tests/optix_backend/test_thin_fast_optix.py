@@ -46,7 +46,7 @@ from raywarp.core.kernels.abi.output_layout import OutputLayout
 from raywarp.core.kernels.wf_common import CAM_DISTORTION, CAM_PINHOLE, THIN_REFLECT, THIN_SINGLE_CAM
 from raywarp.core.trace.optix import accel, api, modules, pipeline, thin_optix
 from raywarp.core.trace.optix.context import OptixObject
-from raywarp.core.trace.optix.device import intrinsics, params, thin_fast_programs, thin_fast_rich_programs
+from raywarp.core.trace.optix.device import intrinsics, params, thin_fast_programs, thin_fast_rich_programs, thin_programs
 from raywarp.core.trace.optix.wavefront import WavefrontRenderer, can_use_inline_fast, inline_fast_tier
 from raywarp.scene import (
   AlphaMode,
@@ -707,6 +707,8 @@ class _FakePtxCompile:
       self._ptx = _fake_ptx_bytes(
         thin_fast_rich_programs.RICH_RAYGENS, thin_fast_rich_programs.rich_anyhit_programs()
       )
+    elif build is thin_programs.build_thin:
+      self._ptx = _fake_ptx_bytes(thin_programs.THIN_RAYGENS, thin_programs.thin_anyhit_programs())
     else:
       self._ptx = _fake_ptx_bytes(thin_fast_programs.FAST_RAYGENS, thin_fast_programs.fast_anyhit_programs())
 
@@ -730,6 +732,9 @@ def _install_full_fake(monkeypatch: pytest.MonkeyPatch) -> tuple[_FakePipelineTa
 
   # Isolate process caches for both `thin_fast` and lazy `thin_fast_rich`.
   monkeypatch.setattr(thin_optix, "PtxCompile", _FakePtxCompile)
+  monkeypatch.setattr(thin_optix, "_THIN_PTX_CACHE", {})
+  monkeypatch.setattr(thin_optix, "_THIN_PTX_JOBS", {})
+  monkeypatch.setattr(thin_optix, "_THIN_MODULE_CACHE", {})
   monkeypatch.setattr(thin_optix, "_FAST_PTX_CACHE", {})
   monkeypatch.setattr(thin_optix, "_FAST_PTX_JOBS", {})
   monkeypatch.setattr(thin_optix, "_FAST_MODULE_CACHE", {})
@@ -1151,9 +1156,10 @@ def test_fast_srgb8_and_specular_occlusion_accuracy():
 
 
 def test_auto_exposure_lock_during_cuda_graph_capture(monkeypatch: pytest.MonkeyPatch):
-  """Frame 1 (`skip_display=1`) performs 1 `optixModuleCreate` per pass (no redundant locked
-  prelink), eager Frame 2 links locked `skip_display=2` lazily outside capture, and subsequent
-  captured locked frames replay cleanly without compiling inside capture."""
+  """Regression test for B3: when locked auto-exposure can flip `skip_display: 1 -> 2` before
+  Frame 1 enters `FrameGraphs.render()` capture (`RenderSettings.fast()` on both `inline_fast`
+  and `inline_rich`), Frame 0 pre-links `skip_display=2` outside capture so Frame 1 capture runs
+  cleanly without an eager Frame 2; manual exposure and TAA presets skip the redundant prelink."""
   table, fake_ctx = _install_full_fake(monkeypatch)
   capturing_flag = [False]
   real_caps = thin_optix.device_caps(CPU)
@@ -1168,17 +1174,23 @@ def test_auto_exposure_lock_during_cuda_graph_capture(monkeypatch: pytest.Monkey
   monkeypatch.setattr(thin_optix, "device_caps", lambda _dev: _CapProxy())
 
   cases = [
-    ("fast_auto_exp", _build_scene(), rw.RenderSettings.fast()),
-    ("balanced_auto_exp", _build_scene(reflective=True), rw.RenderSettings()),
+    ("fast_auto_exp", _build_scene(), rw.RenderSettings.fast(), True, 1),
+    ("fast_rich_auto_exp", _build_scene(reflective=True), rw.RenderSettings.fast().replace({"reflections.enabled": True}), True, 2),
+    ("fast_manual_exp", _build_scene(), rw.RenderSettings.fast().replace({"exposure.mode": "manual"}), False, 1),
+    ("default_auto_exp", _build_scene(reflective=True), rw.RenderSettings(), True, 2),
+    ("balanced_deferred_auto_exp", _build_scene(reflective=True), rw.RenderSettings().replace({"post.bloom_strength": 0.1}), False, 2),
   ]
   with wp.ScopedDevice("cpu"):
-    for label, sc, cfg in cases:
+    for label, sc, cfg, expect_prelink, expected_passes in cases:
+      thin_optix._FAST_MODULE_CACHE.clear()  # noqa: SLF001
+      thin_optix._RICH_MODULE_CACHE.clear()  # noqa: SLF001
       gpu = rw.upload(sc)
       r = rw.Renderer(gpu, nworld=2, resolution=(32, 24), settings=cfg)
       try:
         ctx = r.context()
         frame = r.debug.frame(None)
-        assert ctx.params.skip_display == 1
+        if cfg.exposure.mode == "auto":
+          assert ctx.params.skip_display == 1
         optix_scene = accel.OptixScene(gpu, 2, ctx.layout, device=CPU, mesh_used=ctx.tables.mesh_used)
         optix_scene.write(frame, visibility=False)
         optix_scene.build(optix_fake.STREAM)
@@ -1186,36 +1198,102 @@ def test_auto_exposure_lock_during_cuda_graph_capture(monkeypatch: pytest.Monkey
         wf = WavefrontRenderer(CPU, tracer, scene=optix_scene)
         seed = wp.zeros(1, dtype=wp.int32, device=CPU)
 
-        # Frame 1 outside capture (`skip_display=1`): 1 module create per pass (no prelink).
-        expected_n = 1 if label.startswith("fast") else 2
         mods_before = fake_ctx.module_creates
         wf.render(ctx, frame, seed)
-        assert fake_ctx.module_creates == mods_before + expected_n
-        pipe = tracer._fast_pipeline if label.startswith("fast") else tracer._rich_pipeline
+        expected_mods = expected_passes * (2 if expect_prelink else 1)
+        assert fake_ctx.module_creates == mods_before + expected_mods, f"{label}: unexpected module creates"
+        pipe = tracer._fast_pipeline if label in ("fast_auto_exp", "fast_manual_exp") else tracer._rich_pipeline
         assert pipe is not None
         tok_unlocked = pipe.last_token
         assert tok_unlocked is not None
 
-        # Simulate AutoExposure locking (`skip_display=2`, `skip_hdr=True`) on eager Frame 2.
-        r._exposure_locked = True  # noqa: SLF001
-        r._sync_skip_display()  # noqa: SLF001
-        r._changed()  # noqa: SLF001
-        ctx_locked = r.context()
-        assert ctx_locked.params.skip_display == 2
-        wf.render(ctx_locked, frame, seed)
-
-        # Captured replay on locked frame launches cleanly with zero module compiles.
-        capturing_flag[0] = True
-        before = len(table.launches)
-        wf.render(ctx_locked, frame, seed)
-        capturing_flag[0] = False
-
-        assert len(table.launches) - before == expected_n, f"{label}: captured locked frame should launch cleanly"
-        tok_locked = pipe.last_token
-        assert tok_locked is not None and tok_locked != tok_unlocked
+        if expect_prelink:
+          # Direct capture on Frame 1 with locked `skip_display=2` (NO eager Frame 2!) must work!
+          r._exposure_locked = True  # noqa: SLF001
+          r._sync_skip_display()  # noqa: SLF001
+          r._changed()  # noqa: SLF001
+          ctx_locked = r.context()
+          assert ctx_locked.params.skip_display == 2
+          capturing_flag[0] = True
+          before = len(table.launches)
+          wf.render(ctx_locked, frame, seed)
+          capturing_flag[0] = False
+          assert len(table.launches) - before == expected_passes, f"{label}: Frame 1 locked capture failed"
+          tok_locked = pipe.last_token
+          assert tok_locked is not None and tok_locked != tok_unlocked
+        elif cfg.exposure.mode == "auto":
+          # TAA / deferred presets do not lock inline on Frame 1; eager Frame 2 links lazily.
+          r._exposure_locked = True  # noqa: SLF001
+          r._sync_skip_display()  # noqa: SLF001
+          r._changed()  # noqa: SLF001
+          ctx_locked = r.context()
+          wf.render(ctx_locked, frame, seed)
+          capturing_flag[0] = True
+          before = len(table.launches)
+          wf.render(ctx_locked, frame, seed)
+          capturing_flag[0] = False
+          assert len(table.launches) - before == expected_passes
         wf.close()
       finally:
         r.close()
+
+
+def test_gi_rays_prepare_prelinks_thin_optix_for_cached_gi_capture(monkeypatch: pytest.MonkeyPatch):
+  """Regression test for B4: `WavefrontGiRays.prepare()` must pre-link BOTH
+  `__raygen__trace_closest_batch` and `__raygen__trace_shadow_batch` (and capture param buffers)
+  outside capture so disk-cached GI + `gi.update_every=1` inside `r.capture()` does not crash."""
+  _table, _fake_ctx = _install_full_fake(monkeypatch)
+  capturing_flag = [False]
+  real_caps = thin_optix.device_caps(CPU)
+
+  class _CapProxy:
+    def capturing(self) -> bool:
+      return capturing_flag[0]
+
+    def __getattr__(self, name: str):
+      return getattr(real_caps, name)
+
+  monkeypatch.setattr(thin_optix, "device_caps", lambda _dev: _CapProxy())
+
+  from raywarp.core.trace.optix.device.thin_programs import THIN_CLOSEST_BATCH, THIN_SHADOW_BATCH
+  from raywarp.core.trace.optix.dispatch import _new_chunk, build_wavefront_structs
+  from raywarp.core.trace.optix.gi_rays import WavefrontGiRays
+
+  with wp.ScopedDevice("cpu"):
+    gpu = rw.upload(_build_scene())
+    cfg = rw.RenderSettings.balanced().replace({"gi.enabled": True, "gi.update_every": 1})
+    r = rw.Renderer(gpu, nworld=1, resolution=(32, 24), settings=cfg)
+    try:
+      ctx = r.context()
+      frame = r.debug.frame(None)
+      optix_scene = accel.OptixScene(gpu, 1, ctx.layout, device=CPU, mesh_used=ctx.tables.mesh_used)
+      optix_scene.write(frame, visibility=False)
+      optix_scene.build(optix_fake.STREAM)
+      tracer = thin_optix.OptixThinTracer(optix_scene, CPU)
+      wf = WavefrontRenderer(CPU, tracer, scene=optix_scene)
+      rays = WavefrontGiRays(wf, ctx, frame)
+
+      # Simulate disk-cached GI restore on Frame 0: `prepare()` runs outside capture, not `probe()`.
+      rays.prepare(4096)
+      pipe = tracer.pipeline()
+      assert THIN_CLOSEST_BATCH in pipe.pipelines
+      assert THIN_SHADOW_BATCH in pipe.pipelines
+      assert (THIN_CLOSEST_BATCH, 1, -1, -1) in pipe._params_buf  # noqa: SLF001
+      assert (THIN_SHADOW_BATCH, 1, -1, -1) in pipe._params_buf  # noqa: SLF001
+
+      # Launching both raygens inside capture must NOT attempt linking or fail.
+      capturing_flag[0] = True
+      geo, _mats, _lit, cams, _env, _out = build_wavefront_structs(ctx, frame, optix_scene)
+      chunk = _new_chunk(CPU)
+      chunk.spp = 1
+      chunk.trace_flags = 0
+      gs = wf._gi_scratch()  # noqa: SLF001
+      tracer.trace_closest_batch(ctx, frame, geo, cams, chunk, gs.cb_fwd, max_count=64)
+      tracer.trace_shadow_batch(ctx, frame, geo, cams, chunk, gs.sq, max_count=64)
+      capturing_flag[0] = False
+      wf.close()
+    finally:
+      r.close()
 
 
 def test_optix_uniform_multicam_8x4_tile_dispatch(monkeypatch: pytest.MonkeyPatch):

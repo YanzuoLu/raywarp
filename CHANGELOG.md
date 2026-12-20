@@ -464,6 +464,12 @@
 
 ### Fixed
 
+- `RenderSettings.fast()` (auto exposure) no longer fails on the second `render()` with "must be
+  linked outside a capture first": the locked-exposure OptiX variant is linked before the first
+  captured frame when auto exposure can lock (`inline_fast` and `inline_rich`).
+- `gi.update_every > 0` with a GI bake loaded from the disk cache no longer fails inside
+  `Renderer.capture()`: the GI probe ray programs are linked and their buffers allocated before
+  the capture.
 - A directional light turned per world (an environment sun under a per-world `env.yaw`) kept no
   light-grid culling: every other world evaluated every light (randomised steady frames: Office
   311 -> 61 ms, Bistro 186 -> 124 ms at `FAST`, 512 worlds).

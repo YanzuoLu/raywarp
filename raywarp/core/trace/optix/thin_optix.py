@@ -923,6 +923,16 @@ class OptixThinPipeline(_OptixPipelineBase):
         self._params_buf[cap_slot] = wp.zeros((1, self._params_size // 4), dtype=wp.uint32, device=self.device)
     return pipe
 
+  def prepare(self, program: str, max_count: int = 1) -> None:
+    """Eagerly links `program`'s OptiX pipeline and allocates its capture parameter buffer outside
+    a CUDA graph capture (used by disk-cached periodic/dynamic GI before Frame 1 capture)."""
+    self._ensure_pipeline(program)
+    nchunk = max(1, (max(max_count, 1) + MAX_LAUNCH - 1) // MAX_LAUNCH)
+    cap_slot = (program, nchunk, -1, -1)
+    if cap_slot not in self._params_buf:
+      self._params_buf[cap_slot] = wp.zeros((nchunk, self._params_size // 4), dtype=wp.uint32, device=self.device)
+    wp.load_module(params_lib.store_words.module, device=self.device)
+
   def launch(
     self,
     program: str,
@@ -1438,6 +1448,20 @@ class OptixThinFastRichPipeline(_OptixBoundPipelineBase):
       ),
       prelink_locked_exposure=prelink_locked_exposure,
     )
+
+
+def _can_lock_inline_exposure(ctx: FrameContext) -> bool:
+  """Whether inline locked auto-exposure can flip `skip_display: 1 -> 2` before Frame 1 enters
+  `FrameGraphs.render()` CUDA graph capture (preserves `prelink_locked_exposure=False` for manual
+  exposure and TAA presets where `ctx.history is not None`)."""
+  s = ctx.settings
+  return (
+    s.auto_exposure()
+    and s.exposure.adaptation == "locked"
+    and not s.deferred_without_auto()
+    and ctx.history is None
+    and s.outputs.hdr is None
+  )
 
 
 @final
@@ -2064,9 +2088,10 @@ class OptixThinTracer:
     prog = fast_raygen_name(textured=textured, coated=coated)
     arch = int(getattr(device_caps(self.device), "arch", 0))
     max_regs = fast_max_registers(coated=coated, arch=arch)
-    # Skip redundant Frame-1 locked-exposure double `optixModuleCreate`: `Renderer.capture()`
-    # disables `_exposure_locked` (`_capture_disable_exposure_lock=True`), and eager Frame 2
-    # compiles `skip_display=2` lazily outside capture if exposure actually locks.
+    # Pre-link `skip_display=2` outside capture ONLY when inline locked auto-exposure can flip
+    # `1 -> 2` before Frame 1 enters `FrameGraphs.render()` capture (e.g. `RenderSettings.fast()`
+    # with `exposure.mode="auto"`), while keeping `False` for manual exposure and TAA presets.
+    prelink_locked = _can_lock_inline_exposure(ctx)
     pipe.launch(
       prog,
       p,
@@ -2074,7 +2099,7 @@ class OptixThinTracer:
       self.cut_fn,
       max_registers=max_regs,
       bound=bound,
-      prelink_locked_exposure=False,
+      prelink_locked_exposure=prelink_locked,
     )
     if alpha_blend:
       pipe.launch(
@@ -2084,7 +2109,7 @@ class OptixThinTracer:
         self.cut_fn,
         max_registers=112,
         bound=bound,
-        prelink_locked_exposure=False,
+        prelink_locked_exposure=prelink_locked,
       )
 
   def render_inline_rich(  # noqa: C901, PLR0915 (populates/caches direct __constant__ RichLaunchParams)
@@ -2485,6 +2510,7 @@ class OptixThinTracer:
       self._rich_params_cache = (rich_key, p, bound, total_threads, (geo, mats, lit, cams, env, out))
 
     use_ies = bool(lit.bits & toggles.CLASS_IES) if ies is None else ies
+    prelink_locked = _can_lock_inline_exposure(ctx)
     prog = RICH_GLASS_OPAQUE if use_glass_opaque_only else rich_raygen_name(spp=spp, glass=glass)
     arch = int(getattr(device_caps(self.device), "arch", 0))
     textured = ctx.effective.textures
@@ -2552,7 +2578,7 @@ class OptixThinTracer:
               self.cut_fn,
               max_registers=opaque_regs,
               bound=bound,
-              prelink_locked_exposure=False,
+              prelink_locked_exposure=prelink_locked,
               aniso=aniso,
               ies=use_ies,
               light_bvh=light_bvh,
@@ -2565,7 +2591,7 @@ class OptixThinTracer:
             self.cut_fn,
             max_registers=max_regs,
             bound=bound,
-            prelink_locked_exposure=False,
+            prelink_locked_exposure=prelink_locked,
             aniso=aniso,
             ies=use_ies,
             light_bvh=light_bvh,
@@ -2582,7 +2608,7 @@ class OptixThinTracer:
               self.cut_fn,
               max_registers=bounce_regs,
               bound=bound,
-              prelink_locked_exposure=False,
+              prelink_locked_exposure=prelink_locked,
               ies=use_ies,
               light_bvh=light_bvh,
               light_linking=light_linking,
@@ -2630,7 +2656,7 @@ class OptixThinTracer:
         self.cut_fn,
         max_registers=max_regs,
         bound=bound,
-        prelink_locked_exposure=False,
+        prelink_locked_exposure=prelink_locked,
         aniso=aniso,
         ies=use_ies,
         light_bvh=light_bvh,

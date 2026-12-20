@@ -19,6 +19,7 @@ from raywarp.core.kernels.wf_common import WF_MODULE_OPTIONS, ShadowBatch, reset
 from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_transmit
 from raywarp.core.shade.gi import kernels as gi_kernels
 from raywarp.core.shade.lights.punctual import Lights
+from raywarp.core.trace.optix.device.thin_programs import THIN_CLOSEST_BATCH, THIN_SHADOW_BATCH
 from raywarp.core.trace.optix.dispatch import (
   _alloc_closest_batch,
   _copy_struct,
@@ -375,13 +376,12 @@ class WavefrontGiRays:
     self._last_prepared: tuple[int, int, int] | None = None
 
   def prepare(self, n_rays: int) -> None:
-    """Eagerly builds the thin OptiX pipeline, allocates probe scratch, and loads GI probe
-    Warp modules outside a CUDA graph capture (when a disk-cached GI bake skips `probe()` on
-    Frame 0 while periodic `gi.update_every > 0` or dynamic shared GI will run inside capture)."""
+    """Eagerly links thin OptiX GI raygen pipelines, allocates probe scratch and chunk dummies,
+    and loads GI probe Warp modules outside a CUDA graph capture (when a disk-cached GI bake
+    skips `probe()` on Frame 0 while periodic `gi.update_every > 0` or dynamic shared GI will run
+    inside capture)."""
     if n_rays <= 0:
       return
-    if hasattr(self.wf.tracer, "pipeline"):
-      self.wf.tracer.pipeline()
     caps = self.wf._cached_caps(self.ctx)
     bvh = self.ctx.light_bvh
     light_cap = self.ctx.effective.light_cap
@@ -391,6 +391,13 @@ class WavefrontGiRays:
       probe_casters = min(caps.n_casters, light_cap) if light_cap > 0 else caps.n_casters
     sh_mult = max(1, probe_casters)
     batch = max(1, min(n_rays, (1 << 17) // max(1, sh_mult // 4)))
+    if hasattr(self.wf.tracer, "pipeline"):
+      pipe = self.wf.tracer.pipeline()
+      if hasattr(pipe, "prepare"):
+        pipe.prepare(THIN_CLOSEST_BATCH, batch)
+        if self.ctx.effective.shadows and caps.n_casters > 0:
+          pipe.prepare(THIN_SHADOW_BATCH, batch * sh_mult)
+    _new_chunk(self.wf.device)
     self.wf._gi_scratch().ensure(batch, batch * sh_mult, need_probe=True)
     for k in (
       wf_gi.make_probe_init(),
