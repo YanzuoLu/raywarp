@@ -78,7 +78,9 @@ jobs:
           path: .native-archives
           key: native-${{ matrix.platform }}-${{ hashFiles('tools/native/hook.py') }}
       - name: Fetch the pinned native artifacts (checksummed)
-        run: python3.12 tools/native/hook.py fetch "$RAYWARP_NATIVE_ARCHIVES" --platform ${{ matrix.platform }}
+        run: |
+          python3.12 -m pip install --root-user-action ignore "setuptools>=77"
+          python3.12 tools/native/hook.py fetch "$RAYWARP_NATIVE_ARCHIVES" --platform ${{ matrix.platform }}
       - name: Build the wheel
         run: |
           python3.12 -m pip install --root-user-action ignore uv
