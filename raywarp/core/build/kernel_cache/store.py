@@ -55,6 +55,10 @@ class FetchError(OSError):
   names (damaged)."""
 
 
+class PinMismatch(ValueError):
+  """A remote `files.json` is not the file its pin names: the remote changed under a release."""
+
+
 @final
 @dataclasses.dataclass(frozen=True, slots=True)
 class Listing:
@@ -111,11 +115,11 @@ def listing(local: Path, url: str, sha256: str | None) -> Listing:
     except (OSError, ValueError, KeyError, TypeError):
       pass
     path.unlink(missing_ok=True)
-  _download(f"{url}/{FILES}", path, sha256, compressed=False)
+  _download(f"{url}/{FILES}", path, None, compressed=False)  # a pin is checked below
   data = path.read_bytes()
   if sha256 is not None and hashlib.sha256(data).hexdigest() != sha256:
     path.unlink(missing_ok=True)
-    raise FetchError(f"{path} is not the pinned file list (sha256 {sha256})")
+    raise PinMismatch(f"{url}/{FILES} is not the pinned file list (sha256 {sha256})")
   try:
     return Listing.parse(data)
   except (ValueError, KeyError, TypeError) as e:

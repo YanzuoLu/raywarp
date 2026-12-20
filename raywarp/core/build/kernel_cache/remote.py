@@ -11,21 +11,23 @@ process would compile, or is absent from the store and compiled locally as befor
 PTX compile (`trace/optix/pipeline.PtxCompile`) and Warp's `Module._compile` (`install`, through
 `module_lock.install`), which Warp calls only when a load misses its loaded executables.
 
-The store (`url`): `$RAYWARP_KERNEL_STORE`, else `DEFAULT_STORE` / the raywarp version; an empty
+The store (`url`): `$RAYWARP_KERNEL_STORE`, else `DEFAULT_STORE` / `kernel_pins.RELEASE`; an empty
 `RAYWARP_KERNEL_STORE` turns it off. Its layout:
 
   <url>/ptx/files.json, <url>/ptx/<key>.<kernel code digest>.ptx.xz
   <url>/warp/<warp version>/files.json, <url>/warp/<warp version>/<module dir>/<file>.xz
 
-every `files.json` listing each file's sha256 (`store.Listing`), checked on download. A process
-reads each listing once (kept in raywarp's cache directory, refreshed once when a wanted file is not
-in the copy it has). An unreachable store prints one notice and every kernel compiles locally.
+every `files.json` listing each file's sha256 (`store.Listing`), checked on download. The default
+store's listings are pinned (`kernel_pins.PINS`, the sha256 of each `files.json`): one that is not
+the pinned file raises `store.PinMismatch`, and a directory without a pin is never read. A store
+named by `RAYWARP_KERNEL_STORE` is unpinned. A process reads each listing once (kept in raywarp's
+cache directory; an unpinned one is refreshed once when a wanted file is not in the copy it has). An
+unreachable store prints one notice and every kernel compiles locally.
 """
 
 from __future__ import annotations
 
 import functools
-import importlib.metadata
 import os
 import shutil
 import sys
@@ -37,7 +39,7 @@ import warp as wp
 from warp._src import context as warp_context
 
 from raywarp.cache.paths import cache_dir
-from raywarp.core.build.kernel_cache import store
+from raywarp.core.build.kernel_cache import kernel_pins, store
 
 # The variable naming the store's base URL (empty: no store).
 STORE_ENV: Final = "RAYWARP_KERNEL_STORE"
@@ -56,7 +58,15 @@ def url() -> str | None:
   value = os.environ.get(STORE_ENV)
   if value is not None:
     return value.rstrip("/") or None
-  return f"{DEFAULT_STORE}/{importlib.metadata.version('raywarp')}"
+  return f"{DEFAULT_STORE}/{kernel_pins.RELEASE}"
+
+
+def _pin(base: str, sub: str) -> str | None:
+  """The sha256 `files.json` of store directory `sub` must have ("": none may be read; None:
+  unpinned, a store named by `RAYWARP_KERNEL_STORE`)."""
+  if base != f"{DEFAULT_STORE}/{kernel_pins.RELEASE}":
+    return None
+  return kernel_pins.PINS.get(sub, "")
 
 
 def _local(sub: str) -> Path | None:
@@ -69,30 +79,31 @@ def _listing(base: str, sub: str, want: str) -> store.Listing | None:
   """The listing of store directory `sub` holding `want` when the store lists it (refreshed once
   per process when the kept copy lacks it); None when the store is off or unreachable."""
   local = _local(sub)
-  if local is None:
+  pin = _pin(base, sub)
+  if local is None or pin == "":
     return None
   key = f"{base}/{sub}"
   with _LOCK:
     if key in _LISTINGS:
       kept = _LISTINGS[key]
-      if kept is None or want in kept.files or key in _REFRESHED:
+      if kept is None or want in kept.files or key in _REFRESHED or pin is not None:
         return kept
       _REFRESHED.add(key)  # a kept listing without `want`: refreshed once per process
       (local / store.FILES).unlink(missing_ok=True)
-    found = _read_listing(local, key)
-    if found is not None and want not in found.files and key not in _REFRESHED:
+    found = _read_listing(local, key, pin)
+    if found is not None and want not in found.files and key not in _REFRESHED and pin is None:
       _REFRESHED.add(key)  # the copy kept on disk by an earlier process may predate `want`
       (local / store.FILES).unlink(missing_ok=True)
-      found = _read_listing(local, key)
+      found = _read_listing(local, key, pin)
     _LISTINGS[key] = found
     return found
 
 
-def _read_listing(local: Path, key: str) -> store.Listing | None:
-  """The listing at URL `key` (kept in `local`); None, with one notice per process, when the store
-  cannot be reached."""
+def _read_listing(local: Path, key: str, pin: str | None) -> store.Listing | None:
+  """The listing at URL `key` (kept in `local`), the file of sha256 `pin` when pinned; None, with
+  one notice per process, when the store cannot be reached."""
   try:
-    return store.listing(local, key, None)
+    return store.listing(local, key, pin)
   except store.FetchError as e:
     if not _WARNED[0]:
       _WARNED[0] = True

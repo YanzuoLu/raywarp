@@ -3,6 +3,8 @@ PTX variant of this source tree, and the Warp module binaries a warm cache holds
 
   python -m tools.release.kernel_store build-ptx OUT [--arch 89 ...] [-j N]
   python -m tools.release.kernel_store pack OUT [--warp-cache DIR]
+  python -m tools.release.kernel_store merge OUT SRC ...
+  python -m tools.release.kernel_store pin OUT
   python -m tools.release.kernel_store publish OUT --bucket OWNER/NAME --prefix P   # user-approved
 
 `build-ptx`: compiles every OptiX PTX (thin, fast, fast alpha tail, and each rich kind with each
@@ -10,8 +12,14 @@ gate set: anisotropy, IES, light BVH, light linking) for each `--arch` (a PTX ta
 `context.MAX_PTX_ARCH`) into `OUT/cache/ptx/` (raywarp's PTX cache layout), N at a time. No GPU
 needed: NVRTC runs on the CPU. `pack`: lays out `OUT/cache/ptx/` and the Warp kernel cache's module
 binaries (`--warp-cache`, default Warp's) as the store reads them, under `OUT/store/`: each file
-xz-compressed beside a `files.json` (sha256 and size decompressed). `publish`: uploads `OUT/store/`
-to the bucket under `P`, each `files.json` last. Never run `publish` without the user's go.
+xz-compressed beside a `files.json` (sha256 and size decompressed). `merge`: the union of packed
+stores `SRC/store/` (one per GPU architecture) under `OUT/store/`; a path two stores list with
+different contents fails. `pin`: writes the sha256 of each `OUT/store/` `files.json` into
+`raywarp/core/build/kernel_cache/kernel_pins.py`. `publish`: uploads `OUT/store/` to the bucket
+under `P`, each `files.json` last. Never run `publish` without the user's go.
+
+A release: `build-ptx` (CPU) and `pack` (one GPU job per architecture), `merge`, `pin`, `publish`
+to `kernels/<kernel_pins.RELEASE>`, then commit the pins and tag.
 """
 
 from __future__ import annotations
@@ -26,7 +34,7 @@ import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from raywarp.core.build.kernel_cache import store
 
@@ -138,6 +146,46 @@ def _layout(files: dict[str, Path], dest: Path) -> None:
   (dest / store.FILES).write_bytes(store.Listing.encode(files))
 
 
+def merge(out: Path, sources: list[Path]) -> None:
+  """The union of packed stores `sources` under `out / "store"` (SystemExit: a path two list with
+  different contents)."""
+  dest = out / "store"
+  merged: dict[str, dict[str, tuple[str, int]]] = {}
+  for src in sources:
+    root = src / "store"
+    for path in sorted(root.rglob(store.FILES)):
+      sub = path.parent.relative_to(root).as_posix()
+      into = merged.setdefault(sub, {})
+      for rel, entry in store.Listing.parse(path.read_bytes()).files.items():
+        if into.get(rel, entry) != entry:
+          raise SystemExit(f"{src}: {sub}/{rel} differs from an earlier store's ({entry} != {into[rel]})")
+        if rel not in into:
+          into[rel] = entry
+          target = dest / sub / store.remote_name(rel)
+          target.parent.mkdir(parents=True, exist_ok=True)
+          shutil.copyfile(path.parent / store.remote_name(rel), target)
+  for sub, files in merged.items():
+    listed = {rel: [sha, size] for rel, (sha, size) in sorted(files.items())}
+    (dest / sub / store.FILES).write_bytes(json.dumps({"files": listed}, indent=0, sort_keys=True).encode())
+    print(f"{sub}: {len(files)} files")
+
+
+PINS: Final = Path(__file__).resolve().parents[2] / "raywarp" / "core" / "build" / "kernel_cache" / "kernel_pins.py"
+
+
+def pin(out: Path) -> None:
+  """Writes the sha256 of every `out / "store"` `files.json` into `kernel_pins.PINS`."""
+  root = out / "store"
+  pins = {p.parent.relative_to(root).as_posix(): store.sha256_of(p) for p in sorted(root.rglob(store.FILES))}
+  text = PINS.read_text()
+  head, sep, _ = text.partition("PINS: Final[dict[str, str]] = ")
+  if not sep:
+    raise SystemExit(f"{PINS}: no PINS assignment")
+  body = "".join(f'  "{sub}": "{sha}",\n' for sub, sha in pins.items())
+  PINS.write_text(f"{head}{sep}{{\n{body}}}\n")
+  print(f"pinned {len(pins)} listings in {PINS}")
+
+
 def publish(out: Path, bucket: str, prefix: str) -> None:
   """Uploads `out / "store"` under `bucket/prefix`, every `files.json` last."""
   src = out / "store"
@@ -159,6 +207,11 @@ def main(argv: list[str] | None = None) -> None:
   s = sub.add_parser("pack")
   s.add_argument("out", type=Path)
   s.add_argument("--warp-cache", type=Path, default=None)
+  s = sub.add_parser("merge")
+  s.add_argument("out", type=Path)
+  s.add_argument("sources", type=Path, nargs="+")
+  s = sub.add_parser("pin")
+  s.add_argument("out", type=Path)
   s = sub.add_parser("publish")
   s.add_argument("out", type=Path)
   s.add_argument("--bucket", required=True)
@@ -168,6 +221,10 @@ def main(argv: list[str] | None = None) -> None:
     build_ptx(a.out, a.arch or [89], a.j)
   elif a.cmd == "pack":
     pack(a.out, a.warp_cache)
+  elif a.cmd == "merge":
+    merge(a.out, a.sources)
+  elif a.cmd == "pin":
+    pin(a.out)
   else:
     publish(a.out, a.bucket, a.prefix)
 
