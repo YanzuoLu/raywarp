@@ -1,7 +1,8 @@
 # CPU continuous integration for pull requests and pushes to `main`.
 #
-# Runs lint (ruff), static type + tensor-shape checks (pyrefly), contract tests, and fast CPU unit
-# tests. Pre-fetches and caches the pinned NVIDIA MDL SDK / OptiX archives and compiled SWIG binding
+# Runs lint (ruff), static type + tensor-shape checks (pyrefly) and the contract tests (~1 min). The
+# unit suite runs locally before a push (`uv run pytest tests/unit/ -m "not slow"`), not here: it
+# took 13-20 min of runner CPU per push. Pre-fetches and caches the pinned NVIDIA MDL SDK / OptiX archives and compiled SWIG binding
 # (`tools/native/hook.py`) so `uv sync --frozen` stays fast and reliable across runs.
 name: CI
 
@@ -49,5 +50,3 @@ jobs:
         run: uv run pyrefly check
       - name: Contract tests
         run: uv run pytest tests/contracts/
-      - name: Fast CPU unit tests
-        run: uv run pytest tests/unit/ -m "not slow"
