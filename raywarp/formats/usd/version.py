@@ -18,7 +18,7 @@ from raywarp.formats.usd.options import MDL_LIBRARY
 # fixture conversions with a checked-in golden and fails until it is bumped. `converter_digest()`
 # additionally AST-hashes `raywarp/formats/usd/` so converter source edits never serve stale `.rayw`
 # files even before a golden bump.
-CONVERTER: Final = 2
+CONVERTER: Final = 3
 _PACKAGE: Final = Path(__file__).parent
 
 

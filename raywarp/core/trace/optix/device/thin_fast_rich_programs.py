@@ -3296,8 +3296,9 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
         unsh_sum = unsh_sum + c
 
       # Exposure-normalized shadow radiance culling (`AR-6` Phase 1): skip shadow rays for
-      # imperceptible dim/distant lights (`< 0.33/255` display LSB) and fold unshadowed `c`.
-      if (not is_next) and (grading_color.luminance(c) * world_exp) < 1.0e-4:
+      # imperceptible dim/distant lights (`< 0.33/255` display LSB, at the displayed exposure) and
+      # fold unshadowed `c`.
+      if (not is_next) and shadow_budget.imperceptible(c, ambient.display_exposure(p.env, worldid)):
         acc = acc + c
         if track_vis:
           shad_sum = shad_sum + c

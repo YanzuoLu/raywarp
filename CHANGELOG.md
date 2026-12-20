@@ -464,6 +464,12 @@
 
 ### Fixed
 
+- **Automatic exposure metered ~1.8 EV darker on `inline_rich` than on Wavefront** (ALab
+  `BALANCED`: EV 2.05 vs 0.23): the inline rich tier's shadow-ray culling compared a light's
+  luminance against the world's reference exposure instead of the displayed one, so under
+  automatic exposure a scene in physical units skipped the sun's shadow rays and lit its shadows.
+  It now culls against the metered exposure (`ambient.display_exposure`; nothing before the first
+  metering).
 - `RenderSettings.fast()` (auto exposure) no longer fails on the second `render()` with "must be
   linked outside a capture first": the locked-exposure OptiX variant is linked before the first
   captured frame when auto exposure can lock (`inline_fast` and `inline_rich`).
