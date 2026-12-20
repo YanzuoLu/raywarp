@@ -594,9 +594,10 @@ def test_mdl_under_allows_hyphenated_dirs_and_sdk_messages_joins_all_errors(tmp_
   ref = mdl_load._under(mdl_file, tmp_path)
   assert ref is not None and ref.name == "::Aperdata-SimReady-Kitchen-01::TestMat"
 
-  from typing import cast
+  from typing import TYPE_CHECKING, cast
 
-  from raywarp.formats.usd.materials.mdl import sdk_types
+  if TYPE_CHECKING:  # a stub only (`sdk_types.pyi`): no runtime module
+    from raywarp.formats.usd.materials.mdl import sdk_types
 
   class _FakeMsg:
     def __init__(self, text: str) -> None:
@@ -612,7 +613,7 @@ def test_mdl_under_allows_hyphenated_dirs_and_sdk_messages_joins_all_errors(tmp_
     def get_error_message(self, i: int) -> _FakeMsg:
       return [_FakeMsg("err A"), _FakeMsg("err B"), _FakeMsg("err A")][i]
 
-  assert mdl_sdk.messages(cast(sdk_types.IMdl_execution_context, _FakeCtx())) == "err A; err B"
+  assert mdl_sdk.messages(cast("sdk_types.IMdl_execution_context", _FakeCtx())) == "err A; err B"
 
 
 def test_gltf_load_and_scene_reject_removed_adapter_kwarg(tmp_path):
