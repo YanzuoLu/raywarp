@@ -12,6 +12,9 @@ __pycache__/
 .claude/worktrees/
 MUJOCO_LOG.TXT
 /dist/
+# The pinned native archives and build cache CI keeps inside the checkout (ci.yml / release.yml).
+/.native-archives/
+/.native-cache/
 # What the native build hook (tools/native/hook.py) writes into the source tree on editable installs.
 /raywarp/_native/*
 !/raywarp/_native/__init__.py
