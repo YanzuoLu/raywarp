@@ -131,9 +131,11 @@ jobs:
           - arch: x86_64
             runner: ubuntu-24.04
             no_build: --no-build
+            build_deps: ""
           - arch: aarch64
             runner: ubuntu-24.04-arm
             no_build: --only-binary raywarp
+            build_deps: libx11-dev libxt-dev libgl-dev doxygen
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -148,6 +150,7 @@ jobs:
       # the fixtures, never the package (python -I from another directory).
       - name: Install into a fresh environment (raywarp never builds)
         run: |
+          if [ -n "${{ matrix.build_deps }}" ]; then sudo apt-get update -q && sudo apt-get install -yq ${{ matrix.build_deps }}; fi
           uv venv --python 3.12 /tmp/smoke
           uv pip install --python /tmp/smoke/bin/python ${{ matrix.no_build }} --find-links dist \
             --index-strategy unsafe-best-match --extra-index-url https://pypi.nvidia.com "raywarp[usd]"
