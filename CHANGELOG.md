@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.1 (unreleased)
+
+### Fixed
+
+- USD scenes with many large images load faster: a read gives its budget back before decoding, and
+  up to 512 MiB of reads are in flight (64 MiB before). Intel Sponza from a bucket mount, cold:
+  63.8 s to 36-40 s; from local disk: 40 s to 26 s.
+- MDL module lookup compares files by identity (stat once per file) instead of `realpath` on every
+  search-path candidate: the Residential Lobby's module search drops from 78 s to under 2 s on a
+  bucket mount (cold load 240-274 s to 178 s).
+- `rw.Lighting` warns when display-relative lights (a `Light.sun(color=...)` without illuminance)
+  sit beside an environment map in nits (`envmap_intensity=k`): the two can be many stops apart.
+
+### Docs
+
+- Troubleshooting: loading from network mounts (`verify="source"`, local copies), continuous
+  exposure adaptation for fly-throughs, one unit system for lights. The Sponza fly-through demo
+  adapts its exposure.
+
 ## 0.4.0
 
 ### Highlights
