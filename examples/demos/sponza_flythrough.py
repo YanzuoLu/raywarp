@@ -1,7 +1,8 @@
 """Big-scene fly-through: Intel's New Sponza (CC BY 4.0, the `sponza` benchmark scene), the camera
 gliding 5 m forward from the scene's view down the courtyard, swaying and looking around (other
-scenes: along their bounds' long axis). Quality settings: 2 x 2 samples per pixel,
-soft shadows, probe GI, glossy reflections.
+scenes: along their bounds' long axis), in daylight: Intel's sun and sky, without the scene's
+10,000 floating candles. Quality settings: 2 x 2 samples per pixel, soft shadows, probe GI,
+glossy reflections, exposure following the camera.
 
   python examples/demos/sponza_flythrough.py --worlds 1 --size 1280x720 --out sponza_flythrough.mp4
 """
@@ -18,7 +19,14 @@ import raywarp as rw
 from raywarp.viewer.camera import bounds
 
 # The camera glides from the shaded nave into the sunlit courtyard: exposure follows it.
-QUALITY = {"aa.spp": 2, "shadows.samples": 2, "shadows.max_casters": 16, "exposure.adaptation": "continuous"}
+# Half a stop under the metered mean keeps the sunlit stone.
+QUALITY = {
+  "aa.spp": 2,
+  "shadows.samples": 2,
+  "shadows.max_casters": 16,
+  "exposure.adaptation": "continuous",
+  "exposure.compensation": -0.5,
+}
 
 
 def path(lo: np.ndarray, hi: np.ndarray, t: float) -> tuple[np.ndarray, np.ndarray]:
@@ -53,6 +61,31 @@ def glide(view: _common.View, t: float) -> tuple[np.ndarray, np.ndarray]:
   return eye, eye + look + np.array([0.0, 0.0, pitch])
 
 
+def without(host: rw.Scene, prefix: str) -> rw.Scene:
+  """`host` without the instances and lights whose USD path starts with `prefix` (the benchmark
+  Sponza's 10,000 floating candles read as white streaks in daylight)."""
+  a = dict(host.arrays())
+
+  def paths(table: str) -> list[str]:
+    blob, off = bytes(a[f"{table}.paths.blob"]), np.asarray(a[f"{table}.paths.offsets"])
+    return [blob[off[i] : off[i + 1]].decode() for i in range(len(off) - 1)]
+
+  prims = paths("instances")
+  hidden = np.array([prims[k].startswith(prefix) if k >= 0 else False for k in a["instances.prim"]])
+  a["instances.flags"] = np.where(hidden, 0, a["instances.flags"]).astype(a["instances.flags"].dtype)
+  keep = np.array([not q.startswith(prefix) for q in paths("lights")])
+  n = len(keep)
+  for k in [k for k in a if k.startswith("lights.") and not k.endswith((".blob", ".offsets"))]:
+    if len(a[k]) == n:
+      a[k] = np.ascontiguousarray(np.asarray(a[k])[keep])
+  for name in ("paths", "ies"):
+    blob, off = np.asarray(a[f"lights.{name}.blob"]), np.asarray(a[f"lights.{name}.offsets"])
+    parts = [blob[off[i] : off[i + 1]] for i in np.flatnonzero(keep)]
+    a[f"lights.{name}.blob"] = np.concatenate(parts) if parts else blob[:0]
+    a[f"lights.{name}.offsets"] = np.concatenate([[0], np.cumsum([len(x) for x in parts])]).astype(off.dtype)
+  return rw.Scene.from_arrays(a, meta=getattr(host, "meta", None))
+
+
 def main(
   device: str = "cuda",
   worlds: int = 1,
@@ -64,6 +97,9 @@ def main(
   """Records the fly-through (every world on the same path, shifted in time)."""
   file, view = _common.scene_path(scene)
   host = _common.host_scene(file)
+  if scene == "sponza":  # daylight: Intel's sun and sky, without the candles
+    host = without(host, "/Candles")
+    host = without(host, "/PointLightInstances")
   box = bounds(host)
   if box is None:
     raise ValueError(f"{scene}: an empty scene")
