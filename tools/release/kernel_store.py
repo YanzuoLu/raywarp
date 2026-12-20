@@ -124,7 +124,10 @@ def pack(out: Path, warp_cache: Path | None) -> None:
   mods: dict[str, Path] = {}
   for d in sorted(root.glob("wp_*")):
     meta = sorted(d.glob("*.meta"))
-    bins = [*d.glob("*.cubin"), *d.glob("*.ptx")]
+    # Cubins only (raywarp sets `wp.config.cuda_output = "cubin"`): a `.ptx` module is an OptiX
+    # program's, which `OUT/store/ptx` carries (and NVRTC numbers its registers differently run to
+    # run, so two architectures' jobs would ship two `sm89.ptx` of one module).
+    bins = sorted(d.glob("*.cubin"))
     if meta and bins:
       mods |= {f"{d.name}/{p.name}": p for p in (*meta, *bins)}
   _layout(mods, dest / "warp" / wp.config.version)
@@ -166,6 +169,7 @@ def merge(out: Path, sources: list[Path]) -> None:
           shutil.copyfile(path.parent / store.remote_name(rel), target)
   for sub, files in merged.items():
     listed = {rel: [sha, size] for rel, (sha, size) in sorted(files.items())}
+    (dest / sub).mkdir(parents=True, exist_ok=True)
     (dest / sub / store.FILES).write_bytes(json.dumps({"files": listed}, indent=0, sort_keys=True).encode())
     print(f"{sub}: {len(files)} files")
 
