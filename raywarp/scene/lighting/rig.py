@@ -15,6 +15,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
+import warnings
 from collections.abc import Sequence
 from typing import Final, Literal, final
 
@@ -185,6 +186,9 @@ class Lighting:
       checks.in_range("envmap_intensity (None: display-relative)", self.envmap_intensity, where, low=0.0)
     checks.finite("envmap_rotation [deg]", self.envmap_rotation, where)
     checks.finite("ev100", self.ev100, where)
+    relative = [i for i, light in enumerate(self.lights) if light.ext.relative]
+    if relative and self.envmaps and self.envmap_intensity is not None:
+      warnings.warn(mixed_units_message(relative, self.envmap_intensity, self.exposure), stacklevel=3)
 
   @property
   def exposure(self) -> float:
@@ -229,6 +233,21 @@ STUDIO_FILL_COLOR: Final = (0.10, 0.11, 0.12)  # cool, about a fifth of the key
 STUDIO_ZENITH: Final = (0.24, 0.27, 0.32)  # soft daylight blue (about 8000 K)
 STUDIO_HORIZON: Final = (0.30, 0.30, 0.30)
 STUDIO_GROUND: Final = (0.09, 0.085, 0.08)  # dim warm floor bounce
+
+
+def mixed_units_message(relative: Sequence[int], intensity: float, exposure: float) -> str:
+  """The warning of a `Lighting` that gives an absolute environment (`envmap_intensity` nits per
+  texel) beside display-relative lights (`relative`: their indices): such a light shows its color
+  at the `Lighting`'s exposure, 1 / `exposure` nits on a white surface, so an ordinary HDR sky
+  (a few nits) lights the shadows ~15 stops below it (black, or lit by the bounce alone)."""
+  stops = math.log2(1.0 / (exposure * intensity))
+  return (
+    f"Lighting: lights {list(relative)} are display-relative (no illuminance / intensity: a white surface shows their "
+    f"color at ev100, {1.0 / exposure:.3g} nits per unit) but envmap_intensity={intensity:g} gives the environment in "
+    f"nits per texel: a texel of 1 is {stops:.1f} stops below a light color of 1, so an HDR sky barely lights the "
+    "shadows and automatic exposure brightens the frame until the lit surfaces clip. Give those lights an "
+    "illuminance / intensity, or envmap_intensity=None (display-relative too)."
+  )
 
 
 def _check_envmap_shape(shape: tuple[int, ...], where: str) -> None:

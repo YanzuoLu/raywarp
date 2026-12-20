@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -161,3 +162,17 @@ def test_rtx_curve_does_not_apply_a_second_exposure() -> None:
   wp.launch(_aces_curve, dim=2, inputs=[source], outputs=[output], device="cpu")
   expected = values * (2.51 * values + 0.03) / (values * (2.43 * values + 0.59) + 0.14)
   np.testing.assert_allclose(output.numpy(), expected, rtol=2e-6)
+
+
+def test_display_relative_lights_beside_a_physical_sky_warn() -> None:
+  """A display-relative sun (no illuminance: ~32 000 nits per unit at the default ev100) beside an
+  environment in nits (`envmap_intensity` 1) leaves the sky ~15 stops below it: the Sponza demo's
+  black shadows and clipped sunlit stone. `Lighting` warns; consistent units do not."""
+  relative_sun = rw.Light.sun((0.0, 0.0, -1.0), color=(2.4, 2.15, 1.8))
+  with pytest.warns(UserWarning, match=r"lights \[0\] are display-relative .* 15\.0 stops below"):
+    rw.Lighting(lights=[relative_sun], envmap="sky.hdr", envmap_intensity=1.0)
+  with warnings.catch_warnings():
+    warnings.simplefilter("error")
+    rw.Lighting(lights=[relative_sun], envmap="sky.hdr")  # both display-relative
+    rw.Lighting(lights=[rw.Light.sun((0.0, 0.0, -1.0), illuminance=30000.0)], envmap="sky.hdr", envmap_intensity=2500.0)
+    rw.Lighting(lights=[relative_sun])  # no environment

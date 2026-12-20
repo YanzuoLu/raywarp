@@ -387,6 +387,13 @@ when a large area would clip.
 automatic exposure, the reference 14.97). Authored USD camera exposure and the full lens-exposure
 path are not calibrated yet.
 
+Keep one unit system per `rw.Lighting`. A `Light.sun` without `illuminance` is display-relative:
+about 32 000 nits per unit at the reference EV. `envmap_intensity=1.0` reads the HDR in nits, and an
+ordinary sky HDR is a few nits, about 15 stops darker. Shadows then get only bounce light, and
+automatic exposure brightens the frame until sunlit surfaces clip. `rw.Lighting` warns in that
+case. Either give the sun an `illuminance` and the sky a matching `envmap_intensity` (Intel's
+Sponza stage: 30 000 lux and 2 500), or leave both display-relative (`envmap_intensity=None`).
+
 **Calibration status.** The checks cover directional-light units, the EV scale and the RTX curve
 (`tests/calibration/test_units.py`). Not yet covered: finite-area lights and attenuation, shaping
 and IES, environment transport, authored camera exposure, scene-unit / up-axis invariance, a
