@@ -115,7 +115,7 @@ jobs:
       - run: uv run --no-project --python 3.12 --with setuptools python tools/native/hook.py fetch "$RAYWARP_NATIVE_ARCHIVES" --platform macosx-aarch64
       - run: uv build --wheel --python 3.12 --out-dir dist
       # The MDL SDK links only system libraries on macOS (no CUDA): check that nothing else leaks in.
-      - run: uvx --python 3.12 delocate-listdeps --all dist/*.whl
+      - run: uvx --python 3.12 --from delocate delocate-listdeps --all dist/*.whl
       - uses: actions/upload-artifact@v4
         with:
           name: dist-macos-arm64
