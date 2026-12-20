@@ -10,6 +10,7 @@ compile lazily on demand. `OptixThinTracer` caches steady-state `FastLaunchParam
 
 from __future__ import annotations
 
+import concurrent.futures
 import copy
 import ctypes
 import dataclasses
@@ -1410,6 +1411,56 @@ class OptixThinFastRichPipeline(_OptixBoundPipelineBase):
       self._link_bound_token(token, program, bundle, self._entries_by_kind[(kind, use_aniso, ies, light_bvh, light_linking)])
     return token
 
+  def prepare(
+    self,
+    passes: list[tuple[str, int]],
+    params: RichLaunchParams,
+    *,
+    prelink_locked_exposure: bool,
+    aniso: bool,
+    ies: bool,
+    light_bvh: bool,
+    light_linking: bool,
+  ) -> None:
+    """Creates the OptiX modules of a frame's `passes` (`(program, max_registers)`, launched with
+    `params`) that are missing, all at once on threads: a cold compile is one OptiX task per raygen
+    (a core each), so one module after the other would wait for their sum."""
+    bounds = [rich_bound_entries(params)]
+    if prelink_locked_exposure and params.env.params.skip_display == 1:
+      bounds.append(_locked_exposure_bound(params, rich_bound_entries))
+    todo: dict[tuple[object, ...], tuple[RichKind, bool, int, BoundEntries]] = {}
+    for program, regs in passes:
+      kind = rich_kind_for_program(program)
+      use_aniso = aniso and kind not in (RICH_KIND_BOUNCE, RICH_KIND_GLASS_BOUNCE)
+      for bound in bounds:
+        if (kind, use_aniso, ies, light_bvh, light_linking, regs, bound) not in self._mod_bundles:
+          todo[(kind, use_aniso, regs, bound)] = (kind, use_aniso, regs, bound)
+    if len(todo) < 2 or device_caps(self.device).capturing():
+      return
+    ptxs = {
+      (kind, use_aniso): self._ensure_kind(kind, aniso=use_aniso, ies=ies, light_bvh=light_bvh, light_linking=light_linking)[0]
+      for kind, use_aniso, _, _ in todo.values()
+    }
+
+    def create(job: tuple[RichKind, bool, int, BoundEntries]) -> None:
+      kind, use_aniso, regs, bound = job
+      _get_thin_fast_rich_module(
+        self._ctx,
+        self.device,
+        ptxs[(kind, use_aniso)],
+        kind=kind,
+        aniso=use_aniso,
+        ies=ies,
+        light_bvh=light_bvh,
+        light_linking=light_linking,
+        caps=self._caps,
+        max_registers=regs,
+        bound=bound,
+      )
+
+    with concurrent.futures.ThreadPoolExecutor(len(todo), thread_name_prefix="rw_optix_module") as pool:
+      list(pool.map(create, todo.values()))
+
   def launch(
     self,
     program: str,
@@ -2556,6 +2607,20 @@ class OptixThinTracer:
         else 0
       )
       k_res_glass = make_resolve_glass_refl() if (use_2pass_refl and glass) else None
+      passes = [(prog, max_regs)]
+      if use_k030:
+        passes.append((RICH_GLASS_OPAQUE, opaque_regs))
+      if use_2pass_refl:
+        passes.append((bounce_prog, bounce_regs))
+      pipe.prepare(
+        passes,
+        p,
+        prelink_locked_exposure=prelink_locked,
+        aniso=aniso,
+        ies=use_ies,
+        light_bvh=light_bvh,
+        light_linking=light_linking,
+      )
       for u0 in range(0, ctx.nunit, chunk_worlds):
         u_cnt = min(chunk_worlds, ctx.nunit - u0)
         world_chunk_threads = u_cnt * threads_per_world
