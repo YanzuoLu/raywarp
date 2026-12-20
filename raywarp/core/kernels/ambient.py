@@ -25,11 +25,12 @@ import warp as wp
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
-from raywarp.core.kernels.abi.structs import EnvironmentArrays
+from raywarp.core.kernels.abi.structs import EnvFields, EnvironmentArrays
 from raywarp.core.kernels.abi.tables import batched1d, exposure_at
-from raywarp.core.kernels.generic import specialize
+from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade import gi
 from raywarp.core.shade.environment import envmap
+from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.shade.materials import brdf, material
 from raywarp.core.shade.materials.material import Lobes, Surface
 
@@ -45,13 +46,79 @@ def specular_occlusion(
 ) -> float:
   """Specular occlusion of an ambient occlusion `ao` at roughness `alpha` (Lagarde & de Rousiers
   2014)."""
-  return wp.clamp(wp.pow(nov + ao, wp.pow(2.0, -16.0 * alpha - 1.0)) - 1.0 + ao, 0.0, 1.0)
+  if ao >= 0.9999:
+    return 1.0
+  e = wp.exp((-16.0 * alpha - 1.0) * wp.static(0.6931471805599453))
+  return wp.clamp(wp.exp(e * wp.log(wp.max(nov + ao, 1.0e-6))) - 1.0 + ao, 0.0, 1.0)
+
+
+@wp.func
+def multi_bounce_ao(
+  # In:
+  ao: float,
+  albedo: wp.vec3,
+) -> wp.vec3:
+  """Jimenez et al. (2016) / Filament multi-bounce diffuse ambient occlusion: restores chromatic
+  inter-reflection inside crevices from single-bounce `ao` and surface `albedo`."""
+  a = albedo * 2.0404 - wp.vec3(0.3324)
+  b = albedo * (-4.7951) + wp.vec3(0.6417)
+  c = albedo * 2.7552 + wp.vec3(0.6903)
+  mb = wp.cw_mul(wp.cw_mul(a * ao + b, wp.vec3(ao)) + c, wp.vec3(ao))
+  return wp.vec3(
+    wp.clamp(wp.max(ao, mb[0]), 0.0, 1.0),
+    wp.clamp(wp.max(ao, mb[1]), 0.0, 1.0),
+    wp.clamp(wp.max(ao, mb[2]), 0.0, 1.0),
+  )
 
 
 @wp.func(inline=True)
-def prefiltered_at(
+@device_generic
+def macro_specular_ao_tex[E: EnvFields](
+  # Model:
+  env: E,
+  # In:
+  q: wp.vec3,
+  normal: wp.vec3,
+  view: wp.vec3,
+) -> float:
+  """Fast 2-fetch HW-3D directional macro occlusion (0-1) at precomputed cube texel coordinates
+  `q` along `R = reflect(-view, normal)` (zero `svopp`/`walls` loads, zero uint8 fallback)."""
+  if (env.params.lighting_flags & wp.static(kernel_structs.FLAG_DIR_SPEC_AO)) == 0:
+    return 1.0
+  if env.gi.cube.has_ao_tex == 0:
+    return 1.0
+  r = normal * (2.0 * wp.dot(view, normal)) - view
+  return gi_cube.directional_ao_tex(env.gi.cube, q, r)
+
+
+@wp.func
+def macro_specular_ao(
   # Model:
   env: EnvironmentArrays,
+  # In:
+  point: wp.vec3,
+  normal: wp.vec3,
+  view: wp.vec3,
+  outward: wp.vec3,
+) -> float:
+  """Directional macro occlusion (0-1) sampled from the ambient cube's per-face contact AO along
+  the reflection vector `R = reflect(-view, normal)` when GI and directional specular AO are on;
+  1.0 otherwise."""
+  if (env.params.lighting_flags & wp.static(kernel_structs.FLAG_DIR_SPEC_AO)) == 0:
+    return 1.0
+  if env.gi.extras.shape[0] > 0:
+    ex = env.gi.extras[0]
+    if ex.has_ao != 0:
+      r = normal * (2.0 * wp.dot(view, normal)) - view
+      return gi_cube.directional_ao(ex.ao, env.gi.cube, point, r, outward)
+  return 1.0
+
+
+@wp.func(inline=True)
+@device_generic
+def prefiltered_at[E: EnvFields](
+  # Model:
+  env: E,
   # In:
   e: int,
   yaw: float,
@@ -83,9 +150,10 @@ def horizon_fade(
 
 
 @wp.func
-def display_exposure(
+@device_generic
+def display_exposure[E: EnvFields](
   # Model:
-  env: EnvironmentArrays,
+  env: E,
   # In:
   worldid: int,
 ) -> float:
@@ -101,9 +169,10 @@ def display_exposure(
 
 
 @wp.func
-def open_sky(
+@device_generic
+def open_sky[E: EnvFields](
   # Model:
-  env: EnvironmentArrays,
+  env: E,
   # In:
   worldid: int,
   point: wp.vec3,
@@ -175,8 +244,42 @@ def make_diffuse_ambient(f: Features):
   return diffuse_ambient
 
 
+@wp.func(inline=True)
+@device_generic
+def gi_bounce_radiance[E: EnvFields](
+  # In:
+  env: E,
+  worldid: int,
+  normal: wp.vec3,
+  probes: wp.vec4,
+) -> wp.vec3:
+  """Indirect GI bounce radiance extracted from `probes[0..2]` by subtracting the unoccluded sky
+  irradiance already integrated inside the probe lookup.
+
+  Accounts for upper/lower hemisphere sky asymmetry (`sky_down` vs `sky_sh`) when ground geometry
+  occludes the dark lower hemisphere while the bright upper sky remains unoccluded: reduces
+  identically to `sky_sh * probes[3]` on uniform skies (exact white furnace) and `0` in closed
+  rooms (`probes[3] == 0`), eliminating spurious diffuse sky wash on rough/brushed metals."""
+  raw = wp.vec3(probes[0], probes[1], probes[2])
+  v_sky = probes[3]
+  if v_sky <= 0.0:
+    return raw
+  e, yaw, scale = kernel_structs.env_lookup(env, worldid)
+  sky_sh = envmap.eval_sh9(env.env_sh, e, envmap.rotate_yaw(normal, -yaw)) * scale
+  sky_down = envmap.eval_sh9(env.env_sh, e, wp.vec3(0.0, 0.0, -1.0)) * scale
+  f_up = 0.5 * (1.0 + wp.clamp(normal[2], -1.0, 1.0))
+  f_down = 1.0 - f_up
+  low_sky = wp.min(sky_sh, sky_down)
+  if v_sky <= f_up:
+    sky_in = (sky_sh - low_sky * f_down) * (v_sky / wp.max(f_up, 1.0e-4))
+  else:
+    sky_in = sky_sh - low_sky * (1.0 - v_sky)
+  sky_in = wp.max(sky_in, sky_sh * v_sky)
+  return wp.max(raw - sky_in, wp.vec3(0.0))
+
+
 @specialize
-def make_lobe_ambient(f: Features):
+def make_lobe_ambient(f: Features):  # local probes + directional AO + env specular
   """lobe_ambient(env, worldid, normal, view, nov, alpha, perceptual_roughness, fill, probes, ao,
   spread) -> (occluded, unoccluded) prefiltered ambient radiance of a GGX-like lobe of
   roughness (alpha, perceptual) about `normal` seen at NoV `nov`: the environment along the
@@ -192,24 +295,32 @@ def make_lobe_ambient(f: Features):
   gate = toggles.bound_on(f.bound)  # GI, environment bound (`toggles.SETTING_*`)
 
   @wp.func
-  def lobe_ambient(
+  def lobe_ambient(  # local probes + directional AO + env specular
     # Model:
     env: EnvironmentArrays,
     # In:
     worldid: int,
+    point: wp.vec3,
     normal: wp.vec3,
+    outward: wp.vec3,
     view: wp.vec3,
     nov: float,
     alpha: float,
     perceptual_roughness: float,
     fill: wp.vec3,
     probes: wp.vec4,
-    ao: float,
+    ao_micro: float,
     spread: float,
   ) -> tuple[wp.vec3, wp.vec3]:
-    """(occluded, unoccluded) prefiltered radiance of a lobe (`make_lobe_ambient`)."""
-    occlusion = specular_occlusion(nov, ao, alpha)
+    """(occluded, unoccluded) prefiltered radiance of a lobe (`make_lobe_ambient`), applying
+    `ao_micro * ao_macro` to prefiltered/probe specular while leaving traced rays occluded by
+    `ao_micro` alone."""
+    ao_macro = float(1.0)
     rt = env.params.rt
+    if wp.static(gi_on):
+      if gate(env.bits, wp.static(toggles.SETTING_GI)) and on(rt.flags, wp.static(toggles.GI)):
+        ao_macro = macro_specular_ao(env, point, normal, view, outward)
+    occlusion = specular_occlusion(nov, ao_micro * ao_macro, alpha)
     if wp.static(env_lit):
       if gate(env.bits, wp.static(toggles.SETTING_ENV_LIT)) and on(rt.flags, wp.static(toggles.ENV_LIT)):
         e, yaw, scale = kernel_structs.env_lookup(env, worldid)
@@ -217,7 +328,8 @@ def make_lobe_ambient(f: Features):
         if wp.static(gi_on):
           if gate(env.bits, wp.static(toggles.SETTING_GI)):
             if on(rt.flags, wp.static(toggles.GI)):
-              return (sky * probes[3] + wp.vec3(probes[0], probes[1], probes[2]) * (1.0 - probes[3])) * occlusion, sky
+              bounce = gi_bounce_radiance(env, worldid, normal, probes)
+              return (sky * probes[3] + bounce) * occlusion, sky
         return (fill + sky) * occlusion, fill + sky
     if wp.static(gi_on):
       if gate(env.bits, wp.static(toggles.SETTING_GI)):
@@ -284,6 +396,7 @@ def make_layered_ambient(f: Features):
     worldid: int,
     lobes: Lobes,
     surface: Surface,
+    point: wp.vec3,
     normal: wp.vec3,
     view: wp.vec3,
     nov: float,
@@ -307,7 +420,7 @@ def make_layered_ambient(f: Features):
             cn = lobes.coat_normal
             cnov = lobes.coat_nov
         light, _open = lobe_ambient(
-          env, worldid, cn, view, cnov, lobes.coat_alpha, lobes.coat_roughness, fill, probes, ao, spread
+          env, worldid, point, cn, surface.outward, view, cnov, lobes.coat_alpha, lobes.coat_roughness, fill, probes, ao, spread
         )
         if wp.static(horizon):
           if gate(lobes.bits, wp.static(toggles.SCENE_HORIZON_FADE)):
@@ -317,7 +430,19 @@ def make_layered_ambient(f: Features):
     if wp.static(fuzz):
       if layered and lobes.fuzz_weight > 0.0:
         light, _open = lobe_ambient(
-          env, worldid, normal, view, nov, lobes.fuzz_alpha, wp.sqrt(lobes.fuzz_alpha), fill, probes, ao, spread
+          env,
+          worldid,
+          point,
+          normal,
+          surface.outward,
+          view,
+          nov,
+          lobes.fuzz_alpha,
+          wp.sqrt(lobes.fuzz_alpha),
+          fill,
+          probes,
+          ao,
+          spread,
         )
         sheen = wp.cw_mul(light, lobes.fuzz_color) * (lobes.fuzz_weight * lobes.fuzz_albedo)
     return layers(lobes, base, coat, lobes.coat_nov, sheen)
@@ -326,12 +451,114 @@ def make_layered_ambient(f: Features):
 
 
 @specialize
+def make_deferred_layered_ambient(f: Features):
+  """Deferred (trace-free) layered ambient evaluation for trace-last and wavefront shading:
+  computes the non-traced layered ambient radiance along with the linear RGB weights that
+  deferred base-specular and clearcoat reflection rays multiply by after tracing."""
+  clearcoat = f.clearcoat
+  fuzz = f.fuzz
+  layered_coat = f.coat_layer or f.coat_normal
+  horizon = f.horizon_fade
+  lobe_ambient = make_lobe_ambient(f)
+  layers = material.layers_of(f)
+  gate = toggles.bound_on(f.bound)
+
+  @wp.func
+  def deferred_layered_ambient(
+    # Model:
+    env: EnvironmentArrays,
+    # In:
+    worldid: int,
+    lobes: Lobes,
+    surface: Surface,
+    point: wp.vec3,
+    normal: wp.vec3,
+    view: wp.vec3,
+    nov: float,
+    fill: wp.vec3,
+    probes: wp.vec4,
+    spread: float,
+    base: wp.vec3,
+    base_spec_gain: wp.vec3,
+    coat_w: float,
+  ) -> tuple[wp.vec3, wp.vec3, wp.vec3, wp.vec3]:
+    """Returns (indirect_env, base_refl_weight, coat_unoccluded, coat_refl_weight)."""
+    ao_micro = surface.occlusion
+    coat = wp.vec3(0.0)
+    coat_open = wp.vec3(0.0)
+    coat_gain = wp.vec3(0.0)
+    layered = False
+    if wp.static(layered_coat or fuzz):
+      layered = gate(lobes.bits, wp.static(toggles.CLASS_LAYERS))
+    if wp.static(clearcoat):
+      if gate(lobes.bits, wp.static(toggles.CLASS_COAT)) and lobes.coat > 0.0:
+        cn = normal
+        cnov = nov
+        if wp.static(layered_coat):
+          if layered:
+            cn = lobes.coat_normal
+            cnov = lobes.coat_nov
+        light, coat_open = lobe_ambient(
+          env,
+          worldid,
+          point,
+          cn,
+          surface.outward,
+          view,
+          cnov,
+          lobes.coat_alpha,
+          lobes.coat_roughness,
+          fill,
+          probes,
+          ao_micro,
+          spread,
+        )
+        coat_shown = float(0.0)
+        if coat_w > 0.0:
+          coat_shown = specular_occlusion(cnov, ao_micro, lobes.coat_alpha) * coat_w
+          light = light * (1.0 - coat_w)
+        h_coat = float(1.0)
+        if wp.static(horizon):
+          if gate(lobes.bits, wp.static(toggles.SCENE_HORIZON_FADE)):
+            h_coat = horizon_fade(view, cn, surface.outward)
+            light = light * h_coat
+        coat = light * lobes.coat_albedo
+        coat_gain = wp.vec3(coat_shown * h_coat * lobes.coat_albedo)
+    sheen = wp.vec3(0.0)
+    if wp.static(fuzz):
+      if layered and lobes.fuzz_weight > 0.0:
+        light, _open = lobe_ambient(
+          env,
+          worldid,
+          point,
+          normal,
+          surface.outward,
+          view,
+          nov,
+          lobes.fuzz_alpha,
+          wp.sqrt(lobes.fuzz_alpha),
+          fill,
+          probes,
+          ao_micro,
+          spread,
+        )
+        sheen = wp.cw_mul(light, lobes.fuzz_color) * (lobes.fuzz_weight * lobes.fuzz_albedo)
+    zero = wp.vec3(0.0)
+    indirect_env = layers(lobes, base, coat, lobes.coat_nov, sheen)
+    base_weight = layers(lobes, base_spec_gain, zero, lobes.coat_nov, zero)
+    coat_weight = layers(lobes, zero, coat_gain, lobes.coat_nov, zero)
+    return indirect_env, base_weight, coat_open, coat_weight
+
+  return deferred_layered_ambient
+
+
+@specialize
 def make_hit_ambient(f: Features):
   """hit_ambient(env, worldid, lobes, surface, point, normal, view, nov, spread) -> (the ambient
   radiance of a glossy-reflection hit: the camera hits' terms (`make_diffuse_ambient`,
   `make_lobe_ambient` about the anisotropic bent normal, `make_base_ambient`,
   `make_layered_ambient`) without a traced reflection; the cosine-weighted sky fraction seen about
-  the normal, `make_diffuse_ambient`'s)."""
+  the normal; the GI probe irradiance E / pi at the hit, zero without GI)."""
   diffuse_ambient = make_diffuse_ambient(f)
   lobe_ambient = make_lobe_ambient(f)
   base_ambient = make_base_ambient(f)
@@ -355,24 +582,51 @@ def make_hit_ambient(f: Features):
     view: wp.vec3,
     nov: float,
     spread: float,
-  ) -> tuple[wp.vec3, float]:
-    """(The ambient radiance of a reflection hit, its sky fraction seen) (`make_hit_ambient`)."""
+  ) -> tuple[wp.vec3, float, wp.vec3]:
+    """(Ambient radiance of a reflection hit, sky fraction seen, GI probe irradiance)
+    (`make_hit_ambient`)."""
     ao = surface.occlusion
-    fill, irradiance, probes, sky_seen = diffuse_ambient(env, worldid, point, normal, surface.outward, ao)
+    mbao = (env.params.lighting_flags & wp.static(kernel_structs.FLAG_MULTI_BOUNCE_AO)) != 0 and ao < 0.9999
+    fill, irradiance, probes, sky_seen = diffuse_ambient(
+      env, worldid, point, surface.ambient_normal, surface.outward, wp.where(mbao, 1.0, ao)
+    )
+    if mbao:
+      irradiance = wp.cw_mul(irradiance, multi_bounce_ao(ao, lobes.diffuse_color))
     spec_normal = normal
     if wp.static(anisotropy):
       if gate(lobes.bits, wp.static(toggles.CLASS_LAYERS)) and field(lobes.bits2, wp.static(toggles.LAYER_ANISOTROPY)):
         spec_normal = material.bent_normal(lobes, normal, view)
     specular, _open = lobe_ambient(
-      env, worldid, spec_normal, view, nov, lobes.alpha, lobes.perceptual_roughness, fill, probes, ao, spread
+      env,
+      worldid,
+      point,
+      spec_normal,
+      surface.outward,
+      view,
+      nov,
+      lobes.alpha,
+      lobes.perceptual_roughness,
+      fill,
+      probes,
+      ao,
+      spread,
     )
     if wp.static(horizon):
       if gate(lobes.bits, wp.static(toggles.SCENE_HORIZON_FADE)):
         specular = specular * horizon_fade(view, normal, surface.outward)
     radiance = base_ambient(lobes, nov, irradiance, specular)
+    if lobes.thin_walled and lobes.subsurface_weight > 0.0:
+      # Back-side IBL / GI query for thin-walled foliage in secondary reflections
+      # (volumetric SSS already folds `subsurface_color` into `diffuse_color` during derive).
+      _bfill, back_irr, _bprobes, _bsky = diffuse_ambient(env, worldid, point, -surface.ambient_normal, -surface.outward, ao)
+      trans_coupling = wp.where(
+        wp.length_sq(lobes.thin_walled_diffuse) > 0.0, lobes.thin_walled_diffuse, wp.vec3(1.0 - lobes.metallic)
+      )
+      trans_tint = wp.cw_mul(trans_coupling, lobes.subsurface_color) * wp.clamp(lobes.subsurface_weight, 0.0, 1.0)
+      radiance = radiance + wp.cw_mul(back_irr, trans_tint)
     if wp.static(layered):
       if gate(lobes.bits, wp.static(toggles.CLASS_COAT | toggles.CLASS_LAYERS)):
-        radiance = layered_ambient(env, worldid, lobes, surface, normal, view, nov, fill, probes, spread, radiance)
-    return radiance, sky_seen
+        radiance = layered_ambient(env, worldid, lobes, surface, point, normal, view, nov, fill, probes, spread, radiance)
+    return radiance, sky_seen, wp.vec3(probes[0], probes[1], probes[2])
 
   return hit_ambient

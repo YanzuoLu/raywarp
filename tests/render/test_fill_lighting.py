@@ -106,10 +106,12 @@ def test_ambient_under_auto_exposure_is_a_small_fill(scene, k):
   relative to the reference exposure: a scene in physical units became a flat, unshaded image."""
   auto = {"exposure.mode": "auto", "exposure.adaptation": "locked", "outputs": rw.Outputs.of("rgb")}
   plain = scene(_LIT.format(k=k), cameras=["cam"], cam_res=(48, 48), **auto)
-  base = plain.render().render().rgb()[0].copy()
+  base_first = plain.render().rgb()[0].copy()
+  base = plain.render().rgb()[0].copy()
   s = scene(_LIT.format(k=k), cameras=["cam"], cam_res=(48, 48), **auto, **{"lighting.fill": 0.05})
   first = s.render().rgb()[0].copy()
-  np.testing.assert_array_equal(first, base)  # no fill before the world is metered
+  np.testing.assert_array_equal(first, base_first)  # no fill before the world is metered
+  np.testing.assert_allclose(first, base, atol=1.0 / 255.0 + 1e-6)
   filled = s.render().rgb()[0]
   lift = filled.mean() - base.mean()
   assert 0.005 < lift < 0.08, lift

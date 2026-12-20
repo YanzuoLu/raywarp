@@ -25,9 +25,12 @@ def tick(
   frames: wp.array1d[int],
   gate: wp.array1d[int],
 ) -> None:
-  """One more frame: the gate opens on every `every`-th one."""
-  frames[0] = frames[0] + 1
-  gate[0] = wp.where(frames[0] % every == 0, 1, 0)
+  """One more frame: the gate opens on every `every`-th one (wraps on an `every`-aligned boundary
+  past 2^30 so long rollouts never overflow int32)."""
+  n = frames[0] + 1
+  is_due = wp.where(n % every == 0, 1, 0)
+  frames[0] = wp.where(n >= wp.static(1 << 30) and is_due != 0, 0, n)
+  gate[0] = is_due
 
 
 @final

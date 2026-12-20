@@ -18,6 +18,12 @@ files. Downloads are untrusted data: they are read with `python -I` on HF jobs a
 | `intel_sponza_full`, `intel_sponza_candles` | New Sponza + add-ons: curtains, ivy, cypress tree, 10k candles | the same page: *Colorful Curtains* (`726650`), *Ivy* (`726656`), *Trees* (`726662`), *Emissive Candles* (`726676`) | CC-BY-4.0 | as above, plus the Sponza Addon Package Crew: Katica Putica, Cristiano Siqueira, Timothy Heath, Justin Prazen, Sebastian Herholz, Bruce Cherniak, Anton Kaplanyan; reference photos Katica Putica, Princino.photo (Dubrovnik) |
 | `intel_jungle_ruins` | jungle pyramid, exterior with dense vegetation | the same page: *Jungle Ruins* 1.0.1b (`844047`) | CC-BY-4.0 | "Jungle Ruins" by Cristiano Siqueira, artistic support Charlene Teets (Intel); cite `@misc{jungleruins, Author = {Cristiano Siqueira and Charlene Teets and Sebastian Herholz and Anton Sochenov and Anton Kaplanyan}, Year = {2024}}` |
 | `intel_knight` | armoured knight (static: the animation's first frame) | the same page: *Animated Knight* (`763175`) | CC-BY-4.0 | Intel Sample Library (the knight package's credits) |
+| `blender_classroom` | classroom interior, sunlit through venetian blinds | Blender demo files, [blender.org/download/demo-files](https://www.blender.org/download/demo-files/), *Classroom* ([download.blender.org/demo/test/classroom.zip](https://download.blender.org/demo/test/classroom.zip), zip sha256 `0f0ecc58d45f12b2…`) | CC0-1.0 (the demo-files page: "Classroom, by Christophe Seux. (CC0, 72 MB)", checked 2026-11-18) | none required; credit: "Classroom" by Christophe Seux (Blender demo files) |
+
+The Blender demo stages (`blender/<name>/<name>.usda`) are ours: a development-repository script
+(`internal/benchmarks/scenes/blender_demos.py`) exports the demo with Blender's USD exporter (Blender
+4.5 LTS, `--factory-startup --disable-autoexec`: nothing of the file runs), bakes its Cycles node
+materials into OpenPBR inputs and textures, and converts its lights to UsdLux units.
 
 The Intel samples' stages (`intel/*.usda`) are ours: a development-repository script composes the
 authors' USD exports (sublayered / referenced as published, with a sun and sky rig, a floor under

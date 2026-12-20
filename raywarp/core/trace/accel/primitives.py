@@ -53,26 +53,22 @@ def ray_map(
   return lpnt, lvec
 
 
-@wp.func
-def _ray_quad(
+@wp.func(inline=True)
+def _ray_quad_shifted(
   # In:
-  a: float,
-  b: float,
-  c: float,
+  inv_a: float,
+  t_mid: float,
+  disc_r2: float,
 ) -> tuple[float, wp.vec2]:
-  """(smallest positive root or -1, both roots) of a * x^2 + 2 * b * x + c = 0."""
-  det = b * b - a * c
-  if det < MJ_MINVAL:
+  """(smallest positive root or -1, both roots) from Hearn-Baker shifted discriminant
+  `disc_r2 = r^2 - |q_perp|^2` around midpoint `t_mid = -b * inv_a` (eliminates float32 `b^2 - a*c`
+  catastrophic cancellation at large ray distances with zero extra divisions)."""
+  if disc_r2 <= 0.0 or disc_r2 < MJ_MINVAL * inv_a:
     return -1.0, wp.vec2(-1.0, -1.0)
-  det = wp.sqrt(det)
-
-  # compute the two solutions
-  den = safe_div(1.0, a)
-  x0 = (-b - det) * den
-  x1 = (-b + det) * den
+  h = wp.sqrt(disc_r2 * inv_a)
+  x0 = t_mid - h
+  x1 = t_mid + h
   x = wp.vec2(x0, x1)
-
-  # finalize result
   if x0 > 0.0:
     return x0, x
   elif x1 > 0.0:
@@ -124,16 +120,31 @@ def ray_sphere(
 ) -> tuple[float, wp.vec3]:
   """Distance and normal of the ray's hit on the sphere at `pos` of squared radius `dist_sqr`."""
   dif = pnt - pos
-
   a = wp.dot(vec, vec)
+  if a <= MJ_MINVAL:
+    return -1.0, wp.vec3()
+  inv_a = 1.0 / a
   b = wp.dot(vec, dif)
-  c = wp.dot(dif, dif) - dist_sqr
-
-  sol, _ = _ray_quad(a, b, c)
+  t_mid = -b * inv_a
+  # Shifted discriminant: avoids float32 b^2 - a*c cancellation at large ray distances.
+  perp = dif + vec * t_mid
+  disc_r2 = dist_sqr - wp.dot(perp, perp)
+  if disc_r2 <= 0.0 or disc_r2 * a < MJ_MINVAL:
+    return -1.0, wp.vec3()
+  h = wp.sqrt(disc_r2 * inv_a)
+  x0 = t_mid - h
+  x1 = t_mid + h
+  sol = float(-1.0)
+  if x0 > 0.0:
+    sol = x0
+  elif x1 > 0.0:
+    sol = x1
   normal = wp.vec3()
-  if sol >= 0:
-    s = pnt + vec * sol
-    normal = wp.normalize(s - pos)
+  if sol >= 0.0:
+    s = dif + vec * sol
+    l2 = wp.dot(s, s)
+    if l2 > 1.0e-24:
+      normal = s * (1.0 / wp.sqrt(l2))
   return sol, normal
 
 
@@ -160,14 +171,17 @@ def ray_capsule(
   # init solution
   x = -1.0
 
-  # cylinder round side: (x * lvec + lpnt)' * (x * lvec + lpnt) = size[0] * size[0]
+  # cylinder round side: Hearn-Baker shifted discriminant avoids float32 cancellation on thin rods
   sq_size0 = size[0] * size[0]
   a = lvec[0] * lvec[0] + lvec[1] * lvec[1]
-  b = lvec[0] * lpnt[0] + lvec[1] * lpnt[1]
-  c = lpnt[0] * lpnt[0] + lpnt[1] * lpnt[1] - sq_size0
-
-  # solve a * x^2 + 2 * b * x + c = 0
-  sol, xx = _ray_quad(a, b, c)
+  sol = float(-1.0)
+  if a > MJ_MINVAL:
+    inv_a = 1.0 / a
+    b = lvec[0] * lpnt[0] + lvec[1] * lpnt[1]
+    t_mid = -b * inv_a
+    qx = lpnt[0] + t_mid * lvec[0]
+    qy = lpnt[1] + t_mid * lvec[1]
+    sol, _cyl_xx = _ray_quad_shifted(inv_a, t_mid, sq_size0 - (qx * qx + qy * qy))
   part = 0  # -1: bottom, 0: cylinder, 1: top
 
   # make sure round solution is between flat sides (must use local z component)
@@ -175,32 +189,34 @@ def ray_capsule(
     if x < 0.0 or sol < x:
       x = sol
 
-  # top cap
+  # top cap (shifted sphere discriminant; reuse single `inv_a_cap` across both caps)
   ldif = wp.vec3(lpnt[0], lpnt[1], lpnt[2] - size[1])
   a += lvec[2] * lvec[2]
-  b = wp.dot(lvec, ldif)
-  c = wp.dot(ldif, ldif) - sq_size0
-  _, xx = _ray_quad(a, b, c)
+  if a > MJ_MINVAL:
+    inv_a_cap = 1.0 / a
+    t_mid = -wp.dot(lvec, ldif) * inv_a_cap
+    q = ldif + lvec * t_mid
+    _cap_sol, xx = _ray_quad_shifted(inv_a_cap, t_mid, sq_size0 - wp.dot(q, q))
 
-  # accept only top half of sphere (use local z component)
-  for i in range(2):
-    if xx[i] > 0.0 and lpnt[2] + xx[i] * lvec[2] >= size[1]:
-      if x < 0.0 or xx[i] < x:
-        x = xx[i]
-        part = 1
+    # accept only top half of sphere (use local z component)
+    for i in range(2):
+      if xx[i] > 0.0 and lpnt[2] + xx[i] * lvec[2] >= size[1]:
+        if x < 0.0 or xx[i] < x:
+          x = xx[i]
+          part = 1
 
-  # bottom cap
-  ldif = wp.vec3(ldif[0], ldif[1], lpnt[2] + size[1])
-  b = wp.dot(lvec, ldif)
-  c = wp.dot(ldif, ldif) - sq_size0
-  _, xx = _ray_quad(a, b, c)
+    # bottom cap (shifted sphere discriminant)
+    ldif = wp.vec3(ldif[0], ldif[1], lpnt[2] + size[1])
+    t_mid = -wp.dot(lvec, ldif) * inv_a_cap
+    q = ldif + lvec * t_mid
+    _cap_sol, xx = _ray_quad_shifted(inv_a_cap, t_mid, sq_size0 - wp.dot(q, q))
 
-  # accept only bottom half of sphere (use local z component)
-  for i in range(2):
-    if xx[i] > 0.0 and lpnt[2] + xx[i] * lvec[2] <= -size[1]:
-      if x < 0.0 or xx[i] < x:
-        x = xx[i]
-        part = -1
+    # accept only bottom half of sphere (use local z component)
+    for i in range(2):
+      if xx[i] > 0.0 and lpnt[2] + xx[i] * lvec[2] <= -size[1]:
+        if x < 0.0 or xx[i] < x:
+          x = xx[i]
+          part = -1
 
   normal = wp.vec3()
   if x >= 0:
@@ -231,17 +247,18 @@ def ray_ellipsoid(
   # map to local frame
   lpnt, lvec = ray_map(pos, mat, pnt, vec)
 
-  # invert size^2
-  s = wp.vec3(safe_div(1.0, size[0] * size[0]), safe_div(1.0, size[1] * size[1]), safe_div(1.0, size[2] * size[2]))
-
-  # (x * lvec + lpnt)' * diag(1 / size^2) * (x * lvec + lpnt) = 1
-  slvec = wp.cw_mul(s, lvec)
-  a = wp.dot(slvec, lvec)
-  b = wp.dot(slvec, lpnt)
-  c = wp.dot(wp.cw_mul(s, lpnt), lpnt) - 1.0
-
-  # solve a * x^2 + 2 * b * x + c = 0
-  sol, _ = _ray_quad(a, b, c)
+  # scale into unit-sphere space and solve with Hearn-Baker shifted discriminant
+  inv_sz = wp.vec3(safe_div(1.0, size[0]), safe_div(1.0, size[1]), safe_div(1.0, size[2]))
+  s = wp.cw_mul(inv_sz, inv_sz)
+  p_s = wp.cw_mul(inv_sz, lpnt)
+  v_s = wp.cw_mul(inv_sz, lvec)
+  a = wp.dot(v_s, v_s)
+  sol = float(-1.0)
+  if a > MJ_MINVAL:
+    inv_a = 1.0 / a
+    t_mid = -wp.dot(v_s, p_s) * inv_a
+    q = p_s + v_s * t_mid
+    sol, _ = _ray_quad_shifted(inv_a, t_mid, 1.0 - wp.dot(q, q))
 
   normal = wp.vec3()
   if sol >= 0:
@@ -297,13 +314,16 @@ def ray_cylinder(
             x = sol
             part = side
 
-  # (x * lvec + lpnt)' * (x * lvec + lpnt) = size[0] * size[0]
+  # cylinder round side: Hearn-Baker shifted discriminant
   a = lvec[0] * lvec[0] + lvec[1] * lvec[1]
-  b = lvec[0] * lpnt[0] + lvec[1] * lpnt[1]
-  c = lpnt[0] * lpnt[0] + lpnt[1] * lpnt[1] - size[0] * size[0]
-
-  # solve a * x^2 + 2 * b * x + c = 0
-  sol, _ = _ray_quad(a, b, c)
+  sol = float(-1.0)
+  if a > MJ_MINVAL:
+    inv_a = 1.0 / a
+    b = lvec[0] * lpnt[0] + lvec[1] * lpnt[1]
+    t_mid = -b * inv_a
+    qx = lpnt[0] + t_mid * lvec[0]
+    qy = lpnt[1] + t_mid * lvec[1]
+    sol, _ = _ray_quad_shifted(inv_a, t_mid, size[0] * size[0] - (qx * qx + qy * qy))
 
   # make sure round solution is between flat sides
   if sol >= 0.0 and wp.abs(lpnt[2] + sol * lvec[2]) <= size[1]:

@@ -24,6 +24,7 @@ import contextlib
 import ctypes
 import logging
 import os
+import sys
 import threading
 import warnings
 from collections.abc import Generator
@@ -35,7 +36,7 @@ import numpy as np
 import warp as wp
 
 from raywarp.cache.paths import cache_dir
-from raywarp.core.build.kernel_cache import prebuilt
+from raywarp.core.build.kernel_cache import local_cache
 from raywarp.core.pipeline.platform.device import process_cores
 from raywarp.core.trace.optix import api
 
@@ -44,7 +45,7 @@ _LOG_BYTES: Final = 8192
 # The newest PTX target the programs are compiled for (`ptx_arch`).
 MAX_PTX_ARCH: Final = 89
 # OptiX's disk-cache size bounds (garbage collection past the high mark, down to the low one):
-# above a module pack (1-3 GB per driver, `core/build/kernel_cache/prebuilt.py`) and the modules
+# above a module cache (1-3 GB per driver) and the modules
 # created beside it. OptiX's own variable OPTIX_CACHE_MAXSIZE, when set, takes precedence.
 CACHE_LOW: Final = 6 << 30
 CACHE_HIGH: Final = 8 << 30
@@ -91,6 +92,16 @@ class OptixObject:
     handle, self.handle = self.handle, 0
     if handle:
       api.check(getattr(api.table(), self._destroy)(handle), self._destroy)
+
+  def __del__(self) -> None:
+    """Shutdown-safe fallback cleanup if the owner did not call `destroy()` explicitly."""
+    if sys is None or sys.is_finalizing():
+      return
+    if getattr(self, "handle", 0):
+      try:
+        self.destroy()
+      except Exception:  # noqa: BLE001
+        pass
 
 
 def address(a: wp.array, *, empty_ok: bool = False) -> int:
@@ -165,6 +176,20 @@ class DeviceContext:
     # OptiX's disk cache: its directory (None: OptiX's default, or off) and the lock of its reloads.
     self.location: str | None = None
     self._reload = threading.Lock()
+    self._ser_supported: bool | None = None
+
+  def ser_supported(self) -> bool:
+    """Whether this device supports OptiX 9.0 Shader Execution Reordering (`optixReorder`)."""
+    if self._ser_supported is None:
+      flags = ctypes.c_uint(0)
+      result = api.table().optixDeviceContextGetProperty(
+        self.handle,
+        api.DEVICE_PROPERTY_SHADER_EXECUTION_REORDERING,
+        byref(flags),
+        ctypes.sizeof(flags),
+      )
+      self._ser_supported = result == 0 and bool(flags.value & api.DEVICE_PROPERTY_SHADER_EXECUTION_REORDERING_FLAG_STANDARD)
+    return self._ser_supported
 
   def close(self) -> None:
     """Destroys the context (once; its objects must be released first). A context of its own (the
@@ -187,7 +212,7 @@ class DeviceContext:
   @property
   def cache_db(self) -> Path | None:
     """OptiX's disk-cache database (None: no location set, the cache off or OptiX's default)."""
-    return None if self.location is None else Path(self.location) / prebuilt.OPTIX_DB
+    return None if self.location is None else Path(self.location) / local_cache.OPTIX_DB
 
   def reload_cache(self) -> None:
     """Makes OptiX read its disk cache again: rows merged into it from outside after OptiX served a
@@ -367,6 +392,8 @@ class DeviceContext:
 
 _log: Final = logging.getLogger("raywarp.optix")
 _lock: Final = threading.Lock()
+# Guards temporary OPTIX_CACHE_PATH removal across `device_context` and `reload_cache`.
+_env_lock: Final = threading.Lock()
 # Guards every `_Logger`'s state (OptiX logs from its own threads).
 _log_lock: Final = threading.Lock()
 # Distinct repeated messages remembered at most (beyond: logged every time; bounded memory).
@@ -437,8 +464,7 @@ def device_context(device: wp.Device) -> DeviceContext:
     ctx = _contexts.get(identity)
     if ctx is None:
       # The CUDA context is passed explicitly: no device scope (rule 38).
-      location = os.environ.get(prebuilt.OPTIX_CACHE_ENV)
-      with _own_location():
+      with _own_location() as location:
         ctx = DeviceContext(identity, int(device.arch))
         _set_cache(ctx, location)
       _contexts[identity] = ctx
@@ -446,26 +472,30 @@ def device_context(device: wp.Device) -> DeviceContext:
 
 
 @contextlib.contextmanager
-def _own_location() -> Generator[None]:
-  """OPTIX_CACHE_PATH out of the environment for the block: OptiX would let it override every
-  location the context sets, and `DeviceContext.reload_cache` moves the location (the directory
-  it names is set through the API instead: `_set_cache`). Restored after; callers hold `_lock` or
-  the context's reload lock."""
-  saved = os.environ.pop(prebuilt.OPTIX_CACHE_ENV, None)
-  try:
-    yield
-  finally:
-    if saved is not None:
-      os.environ[prebuilt.OPTIX_CACHE_ENV] = saved
+def _own_location() -> Generator[str | None]:
+  """Yields the saved OPTIX_CACHE_PATH value with that variable removed from `os.environ` for the
+  block, serialised under `_env_lock` across every context creation and cache reload.
+
+  OptiX's C API (`optixDeviceContextSetCacheLocation`, `optix_host.h`) lets OPTIX_CACHE_PATH
+  override any location passed through the API, which breaks `DeviceContext.reload_cache` moving
+  the cache to `RELOAD_DIR` and back. Guarding the temporary removal under one global lock prevents
+  races between `device_context` and `reload_cache`, and skips mutating `os.environ` when the
+  variable is unset."""
+  with _env_lock:
+    saved = os.environ.pop(local_cache.OPTIX_CACHE_ENV, None) if local_cache.OPTIX_CACHE_ENV in os.environ else None
+    try:
+      yield saved
+    finally:
+      if saved is not None:
+        os.environ[local_cache.OPTIX_CACHE_ENV] = saved
 
 
 def _set_cache(ctx: DeviceContext, own: str | None) -> None:
   """Points OptiX's module disk cache at OPTIX_CACHE_PATH's directory `own`, else at
-  `<cache dir>/optix` (`prebuilt.optix_cache_dir`; see the module docstring), and bounds it above a
-  module pack (`CACHE_HIGH`, unless OPTIX_CACHE_MAXSIZE is set: OptiX's default bound would evict a
-  pack's modules)."""
+  `<cache dir>/optix` (`local_cache.optix_cache_dir`), and bounds it at `CACHE_HIGH` unless
+  OPTIX_CACHE_MAXSIZE is set."""
   root = cache_dir()
-  location = own or (None if root is None else str(prebuilt.optix_cache_dir(root)))
+  location = own or (None if root is None else str(local_cache.optix_cache_dir(root)))
   try:
     if location is None:
       ctx.set_cache_enabled(False)

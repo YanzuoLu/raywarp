@@ -105,7 +105,7 @@ class PerWorld:
       "specular_roughness" (under a coupled coat: the final, coat-roughened value),
       "specular_weight", "specular_ior", "coat_weight", "coat_ior", "coat_roughness",
       "emission_luminance" (derived into their device slots every frame,
-      `core/pipeline/derive/fields.py`); the extensions "mirror", "texture", "tex_affine"
+      `core/pipeline/derive/fields.py`); the extensions "texture", "tex_affine"
       (texel maps: tints, texture scale / bias, contrast), "tex_variation" (UV offset / rotation and
       hue per material, `rw.randomize`), "tex_repeat", "alpha_cutoff", "uv_world" (material
       tables); "color", "shading" (instance tables). Qualified names

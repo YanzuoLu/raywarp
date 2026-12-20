@@ -12,13 +12,8 @@
 #   publish    PyPI trusted publishing (no token: the project trusts this workflow and the GitHub
 #              environment `pypi`, https://docs.pypi.org/trusted-publishers/)
 #
-# Every build pins warp-lang to the exact Warp release of the prebuilt kernels the package pins
-# (tools/release/pin_warp.py: a bundle serves one Warp release only; a newer Warp would leave it
-# unused and compile everything).
-#
-# The prebuilt GPU kernels are not in the wheels: the renderer downloads what it uses on first use
-# from their remote (raywarp/core/build/kernel_cache/store.py), published by .github/workflows/kernels.yml
-# before the tag, whose pins (raywarp/core/build/kernel_cache/kernels.json) these wheels carry.
+# GPU kernels are pure-Python Warp / split-PTX programs compiled and cached locally per architecture
+# and driver (no prebuilt kernel bundle or `warp-lang` pin override).
 name: Release
 
 on:
@@ -55,8 +50,6 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
       - uses: astral-sh/setup-uv@v6
-      - name: Pin Warp to the prebuilt kernels' release
-        run: python3 tools/release/pin_warp.py
       - run: uv build --sdist --out-dir dist
       - uses: actions/upload-artifact@v4
         with:
@@ -86,8 +79,6 @@ jobs:
           key: native-${{ matrix.platform }}-${{ hashFiles('tools/native/hook.py') }}
       - name: Fetch the pinned native artifacts (checksummed)
         run: python3.12 tools/native/hook.py fetch "$RAYWARP_NATIVE_ARCHIVES" --platform ${{ matrix.platform }}
-      - name: Pin Warp to the prebuilt kernels' release
-        run: python3.12 tools/release/pin_warp.py
       - name: Build the wheel
         run: |
           python3.12 -m pip install --root-user-action ignore uv
@@ -117,8 +108,6 @@ jobs:
           path: .native-archives
           key: native-macosx-aarch64-${{ hashFiles('tools/native/hook.py') }}
       - run: uv run --no-project --python 3.12 --with setuptools python tools/native/hook.py fetch "$RAYWARP_NATIVE_ARCHIVES" --platform macosx-aarch64
-      - name: Pin Warp to the prebuilt kernels' release
-        run: python3 tools/release/pin_warp.py
       - run: uv build --wheel --python 3.12 --out-dir dist
       # The MDL SDK links only system libraries on macOS (no CUDA): check that nothing else leaks in.
       - run: uvx --python 3.12 delocate-listdeps --all dist/*.whl

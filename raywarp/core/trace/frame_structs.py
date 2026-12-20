@@ -10,6 +10,7 @@ and the context's generation.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import functools
 from typing import TYPE_CHECKING, final
@@ -20,6 +21,7 @@ from raywarp._base.types import MaterialUvMapping
 from raywarp.core.build.variants import tiers
 from raywarp.core.kernels.abi import rays, toggles
 from raywarp.core.kernels.abi import structs as kernel_structs
+from raywarp.core.shade.environment import ibl
 from raywarp.core.shade.lights import grid as light_grid
 from raywarp.core.shade.lights import ltc, punctual
 from raywarp.core.shade.materials import material
@@ -34,7 +36,7 @@ if TYPE_CHECKING:
 @final
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class Inputs:
-  """Structs of one megakernel launch (cached per frame identity by the trace backends)."""
+  """Structs of one render launch (cached per frame identity by the trace backends)."""
 
   geo: rays.SoftwareFields
   mats: material.MaterialTables
@@ -78,7 +80,6 @@ def _common[G: rays.GeometryFields](
   geo.nmesh = ctx.software.mesh_bvh_id.shape[0]
   geo.flex_uv = scene.deformables.corner_uv
   geo.cut = cutout_struct(ctx, f, live_uv=live_uv) if cut is None else cut
-  geo.counters = ctx.tables.counters
   geo.ray_floor = ctx.tables.ray_floor
   return geo
 
@@ -153,41 +154,15 @@ def cutout_struct(ctx: FrameContext, f: Frame, *, live_uv: bool) -> rays.Cutout 
   cut.mesh_texcoord = meshes.texcoord
   cut.textures = ctx.scene.texture_array
   cut.tex_layout = ctx.scene.tex_layout
+  cut.mip_coverage = float(ctx.settings.surfaces.foliage_mip_coverage)
   return cut
 
 
 def _carrier(ctx: FrameContext, f: Frame) -> material.MaterialTables:
   """The material struct of the build's material model, with that model's own tables set."""
-  mats: material.MaterialTables
-  if ctx.features.layered:
-    mats = _layered(ctx, f)
-  elif ctx.features.specular_weight:
-    if ctx.tables.specular_models is None:
-      raise RuntimeError("specular material models were not prepared")
-    if ctx.features.diffuse_roughness:
-      both = material.RoughWeightedMaterials()
-      both.material_specular_weight = f.material_specular_weight
-      both.material_specular_models = ctx.tables.specular_models
-      both.material_diffuse_roughness = f.material_base_diffuse_roughness
-      if ctx.tables.diffuse_source is None:
-        raise RuntimeError("EON material source was not prepared")
-      both.material_diffuse_source = ctx.tables.diffuse_source
-      mats = both
-    else:
-      weighted = material.WeightedMaterials()
-      weighted.material_specular_weight = f.material_specular_weight
-      weighted.material_specular_models = ctx.tables.specular_models
-      mats = weighted
-  elif ctx.features.diffuse_roughness:
-    active = material.RoughDiffuseMaterials()
-    active.material_diffuse_roughness = f.material_base_diffuse_roughness
-    if ctx.tables.diffuse_source is None:
-      raise RuntimeError("EON material source was not prepared")
-    active.material_diffuse_source = ctx.tables.diffuse_source
-    mats = active
-  else:
-    mats = material.Materials()
-  return mats
+  if ctx.features.layered or ctx.features.specular_weight or ctx.features.diffuse_roughness:
+    return _layered(ctx, f)
+  return material.Materials()
 
 
 def materials(ctx: FrameContext, f: Frame) -> material.MaterialTables:
@@ -210,13 +185,13 @@ def materials(ctx: FrameContext, f: Frame) -> material.MaterialTables:
   mats.mesh_facetexcoord = meshes.facetexcoord
   mats.mesh_facenormal = meshes.facenormal
   mats.mesh_texcoord = meshes.texcoord
-  mats.instance_shading = f.instance_shading  # read only with specular_curve / clearcoat
+  mats.material_shading = ctx.tables.material_shading
+  mats.instance_shading = f.instance_shading  # read only with clearcoat / transmissive / unlit / vertex_colors
   mats.material_base_metalness, mats.material_specular_roughness, mats.material_reflectance = (
     f.material_base_metalness,
     f.material_specular_roughness,
     f.material_reflectance,
   )
-  mats.material_mirror = f.material_mirror
   mats.instance_emitter_light = ctx.tables.emitter_light
   mats.textures = ctx.scene.texture_array
   mats.tex_size = ctx.scene.tex_size
@@ -226,7 +201,9 @@ def materials(ctx: FrameContext, f: Frame) -> material.MaterialTables:
   # The alpha test's tables (read through the carrier as an OptiX shaded build's `geo.cut`).
   mats.material_alpha_cutoff = alpha_cutoffs(ctx, f)
   mats.material_uv_mapping, mats.mesh_uv_second = _uv_mappings(ctx)
+  mats.mip_coverage = float(ctx.settings.surfaces.foliage_mip_coverage)
   mats.instance_optics = ctx.tables.optics
+  mats.surface_ext = ctx.tables.surface_ext if ctx.tables.surface_ext is not None else ctx.tables.no_surface_ext
   return mats
 
 
@@ -264,24 +241,38 @@ def _no_uv_mappings(device: str) -> tuple[wp.array[MaterialUvMapping, [int]], wp
   return wp.empty(0, dtype=MaterialUvMapping, device=device), wp.empty(0, dtype=wp.vec2i, device=device)
 
 
+@functools.cache
+def empty_layers(device_str: str) -> tuple[wp.array1d[material.LayerConstants], wp.array1d[wp.uint32], wp.Texture2D]:
+  """Cached minimal placeholder tables for `LayeredMaterials` on scenes without layers."""
+  dev = wp.get_device(device_str)
+  return (
+    wp.zeros(1, dtype=material.LayerConstants, device=dev),
+    wp.zeros(1, dtype=wp.uint32, device=dev),
+    ibl.cloth_texture(dev),
+  )
+
+
 def _layered(ctx: FrameContext, f: Frame) -> material.LayeredMaterials:
-  """The layered carrier's own arrays (`material.LayeredMaterials`): the layer tables, the static
-  constants and tangents (`RendererTables.prepare_layers`), and the EON / specular-weight arrays
-  when their Features are on (else placeholders their compiled-out accessors never read)."""
+  """The full carrier's own arrays (`material.LayeredMaterials`): the layer tables, the static
+  constants and tangents (`RendererTables.prepare_layers`, else placeholders when `layered` is
+  off), and the EON / specular-weight arrays."""
   tables = ctx.tables
-  if tables.layers is None:
+  if ctx.features.layered and tables.layers is None:
     raise RuntimeError("layered material tables were not prepared")
+  if ctx.features.diffuse_roughness and tables.diffuse_source is None:
+    raise RuntimeError("EON material source was not prepared")
   mats = material.LayeredMaterials()
   mats.material_specular_anisotropy = f.material_specular_anisotropy
   mats.material_fuzz = f.material_fuzz
   mats.material_fuzz_color = f.material_fuzz_color
   mats.material_coat_color = f.material_coat_color
   mats.material_coat_ior = f.material_coat_eta
-  mats.material_layer, mats.mesh_tangent, mats.cloth_lut = tables.layers
+  mats.material_layer, mats.mesh_tangent, mats.cloth_lut = (
+    tables.layers if tables.layers is not None else empty_layers(str(wp.get_device(ctx.scene.device)))
+  )
   mats.material_diffuse_roughness = f.material_base_diffuse_roughness
   mats.material_specular_weight = f.material_specular_weight
   mats.material_diffuse_source = tables.diffuse_source if tables.diffuse_source is not None else tables.no_diffuse_source
-  mats.material_specular_models = tables.specular_models if tables.specular_models is not None else tables.no_models
   return mats
 
 
@@ -297,13 +288,15 @@ def lights_struct(ctx: FrameContext, grid: Grid | None) -> punctual.Lights:
   Renderer before any reader) over the light grid `grid` (None: one cell holding every light)."""
   lit = punctual.Lights()
   lit.lights, lit.hot = ctx.tables.light_pack.lights, ctx.tables.light_pack.hot
-  lit.nlight = ctx.scene.nlight
+  lit.nlight = 0 if ctx.effective.nlight == 0 else ctx.scene.nlight
   lit.falloff_floor = ctx.tables.falloff_floor
   lit.ltc_minv, lit.ltc_mag = ltc.ltc_textures(wp.get_device(ctx.scene.device))
   lit.ies = ctx.tables.light_pack.ies
   lit.visible = ctx.tables.light_pack.visible
-  # `lighting.visible_lights` off: the camera rays test none (a run-time switch).
-  lit.nvisible = ctx.tables.light_pack.nvisible if ctx.settings.lighting.visible_lights else 0
+  # `lighting.visible_lights` off or non-emission AOV-only: the camera rays test none.
+  show_visible = ctx.settings.lighting.visible_lights and ctx.effective.visible_lights
+  lit.nvisible = ctx.tables.light_pack.nvisible if show_visible else 0
+  lit.extras = ctx.tables.extras_for(ctx.light_bvh, ctx.scene.texture_array)
   toggles.store(lit, word(ctx))
   if grid is not None:
     light_grid.wire(lit, grid)
@@ -341,12 +334,25 @@ def environment(ctx: FrameContext, f: Frame) -> kernel_structs.EnvironmentArrays
 
 def probe_environment(ctx: FrameContext, f: Frame) -> kernel_structs.EnvironmentArrays:
   """The environment struct of the frame as the GI probe rays read it: `environment` with the
-  renderer's exposure (`FrameContext.reference_exposure`) in place of the worlds': the probes'
-  display-relative emission (`tables.emission_radiance`) is lit at it, so a per-world exposure is
-  no GI input (it scales the image after the probes: a change re-lights nothing)."""
+  renderer's exposure (`FrameContext.reference_exposure`) in place of the worlds' and isotropic
+  `params.rt.anisotropy = 1` (the probes' display-relative emission is lit at reference exposure
+  and probe rays never perform anisotropic texture taps)."""
   env = environment(ctx, f)
   env.exposure = ctx.reference_exposure
+  if env.params.rt.anisotropy != 1:
+    params_copy = copy.copy(env.params)
+    rt_copy = copy.copy(env.params.rt)
+    rt_copy.anisotropy = 1
+    params_copy.rt = rt_copy
+    env.params = params_copy
   return env
+
+
+def probe_materials(ctx: FrameContext, f: Frame) -> material.MaterialTables:
+  """The material struct as GI probe rays read it (`texture_taps = 1`: probes are isotropic)."""
+  mats = materials(ctx, f)
+  mats.texture_taps = 1
+  return mats
 
 
 def build(ctx: FrameContext, f: Frame) -> Inputs:

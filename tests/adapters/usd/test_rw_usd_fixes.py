@@ -355,3 +355,271 @@ def test_orthographic_camera_focal_length_is_not_validated(tmp_path):
   cam.CreateFocalLengthAttr(0.0)
   s = rw.formats.usd.read(stage).build()
   assert s.ncamera == 1 and not s.report.approximated and not s.report.dropped
+
+
+def test_stronger_than_descendants_wins_across_native_instances_and_point_instancers(tmp_path):
+  """`strongerThanDescendants` on an instance prim, its ancestor, or a PointInstancer overrides
+  weaker (and inner) bindings inside native prototypes and PointInstancer prototypes."""
+  from pxr import UsdShade
+
+  stage = new_stage(tmp_path)
+  m_inner, _ = preview_material(stage, "/Looks/Inner", (0.1, 0.2, 0.9))
+  m_strong, _ = preview_material(stage, "/Looks/Strong", (0.9, 0.1, 0.1))
+  m_weak, _ = preview_material(stage, "/Looks/Weak", (0.1, 0.9, 0.1))
+  # Prototype with a mesh that has its own material binding.
+  UsdGeom.Xform.Define(stage, "/Proto")
+  mesh = quad(stage, "/Proto/Q")
+  UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(m_inner)
+  # Native instance 1: weaker binding on instance -> inner wins.
+  i_weak = UsdGeom.Xform.Define(stage, "/InstWeak")
+  i_weak.GetPrim().GetReferences().AddInternalReference("/Proto")
+  i_weak.GetPrim().SetInstanceable(True)
+  UsdShade.MaterialBindingAPI.Apply(i_weak.GetPrim()).Bind(m_weak, bindingStrength=UsdShade.Tokens.weakerThanDescendants)
+  # Native instance 2: strongerThanDescendants on ancestor -> strong wins!
+  grp = UsdGeom.Xform.Define(stage, "/StrongGroup")
+  UsdShade.MaterialBindingAPI.Apply(grp.GetPrim()).Bind(m_strong, bindingStrength=UsdShade.Tokens.strongerThanDescendants)
+  i_strong = UsdGeom.Xform.Define(stage, "/StrongGroup/InstStrong")
+  i_strong.GetPrim().GetReferences().AddInternalReference("/Proto")
+  i_strong.GetPrim().SetInstanceable(True)
+  # PointInstancer with strongerThanDescendants -> strong wins over prototype's own binding!
+  UsdGeom.Scope.Define(stage, "/PIProtos")
+  pi_mesh = quad(stage, "/PIProtos/Item")
+  UsdShade.MaterialBindingAPI.Apply(pi_mesh.GetPrim()).Bind(m_inner)
+  pi = UsdGeom.PointInstancer.Define(stage, "/PI")
+  pi.CreatePrototypesRel().AddTarget("/PIProtos/Item")
+  pi.CreateProtoIndicesAttr([0])
+  pi.CreatePositionsAttr([(0.0, 0.0, 0.0)])
+  UsdShade.MaterialBindingAPI.Apply(pi.GetPrim()).Bind(m_strong, bindingStrength=UsdShade.Tokens.strongerThanDescendants)
+  s = rw.formats.usd.read(stage).build()
+  by_path = {s.instances.paths[int(s.instances.prim[i])]: tuple(s.materials.base_color[int(s.instances.material[i])]) for i in range(s.ninstance)}
+  assert by_path["/InstWeak/Q"] == pytest.approx((0.1, 0.2, 0.9), abs=1e-5)
+  assert by_path["/StrongGroup/InstStrong/Q"] == pytest.approx((0.9, 0.1, 0.1), abs=1e-5)
+  assert by_path["/PI[0]"] == pytest.approx((0.9, 0.1, 0.1), abs=1e-5)
+
+
+def test_material_binding_preview_fallback(tmp_path):
+  """Unbound in `full` purpose falls back to `material:binding:preview`; `full` wins when both
+  exist."""
+  from pxr import UsdShade
+
+  stage = new_stage(tmp_path)
+  m_prev, _ = preview_material(stage, "/Looks/Prev", (0.2, 0.8, 0.3))
+  m_full, _ = preview_material(stage, "/Looks/Full", (0.8, 0.2, 0.1))
+  q1 = quad(stage, "/PreviewOnly")
+  UsdShade.MaterialBindingAPI.Apply(q1.GetPrim()).Bind(m_prev, materialPurpose=UsdShade.Tokens.preview)
+  q2 = quad(stage, "/Both")
+  api2 = UsdShade.MaterialBindingAPI.Apply(q2.GetPrim())
+  api2.Bind(m_prev, materialPurpose=UsdShade.Tokens.preview)
+  api2.Bind(m_full, materialPurpose=UsdShade.Tokens.full)
+  s = rw.formats.usd.read(stage).build()
+  by_path = {s.instances.paths[int(s.instances.prim[i])]: tuple(s.materials.base_color[int(s.instances.material[i])]) for i in range(s.ninstance)}
+  assert by_path["/PreviewOnly"] == pytest.approx((0.2, 0.8, 0.3), abs=1e-5)
+  assert by_path["/Both"] == pytest.approx((0.8, 0.2, 0.1), abs=1e-5)
+
+
+def test_options_time_propagates_to_shader_inputs(tmp_path):
+  """Time-sampled shader inputs evaluate at `Options.time` (or `EarliestTime` when None)."""
+  from pxr import Usd
+
+  stage = new_stage(tmp_path)
+  mat, shader = preview_material(stage, "/Looks/Anim")
+  inp = shader.GetInput("diffuseColor")
+  inp.GetAttr().ClearDefault()
+  inp.Set((1.0, 0.0, 0.0), Usd.TimeCode(0.0))
+  inp.Set((0.0, 1.0, 0.0), Usd.TimeCode(10.0))
+  bind(quad(stage, "/Q"), mat)
+  s0 = rw.formats.usd.read(stage, adapter=rw.formats.usd.Options(time=0.0)).build()
+  s10 = rw.formats.usd.read(stage, adapter=rw.formats.usd.Options(time=10.0)).build()
+  s_earliest = rw.formats.usd.read(stage).build()
+  assert tuple(s0.materials.base_color[0]) == pytest.approx((1.0, 0.0, 0.0), abs=1e-5)
+  assert tuple(s10.materials.base_color[0]) == pytest.approx((0.0, 1.0, 0.0), abs=1e-5)
+  assert tuple(s_earliest.materials.base_color[0]) == pytest.approx((1.0, 0.0, 0.0), abs=1e-5)
+
+
+def test_prototype_purpose_and_inherited_render_visibility(tmp_path):
+  """Native instances inherit computed purpose into prototypes, non-default ancestor purpose wins
+  over descendant purpose, and inherited `renderVisibility = invisible` hides default-purpose prims
+  while preserving proxy prims when requested."""
+  stage = new_stage(tmp_path)
+  # Prototype with an unauthored mesh.
+  UsdGeom.Xform.Define(stage, "/Proto")
+  quad(stage, "/Proto/M")
+  # Instance with purpose = "render" under purposes=("render",): must NOT be pruned as "default"!
+  inst = UsdGeom.Xform.Define(stage, "/RenderInst")
+  inst.GetPrim().GetReferences().AddInternalReference("/Proto")
+  inst.GetPrim().SetInstanceable(True)
+  inst.CreatePurposeAttr(UsdGeom.Tokens.render)
+  # Non-default ancestor purpose ("render") wins over descendant's authored "proxy".
+  rgrp = UsdGeom.Xform.Define(stage, "/RenderGrp")
+  rgrp.CreatePurposeAttr(UsdGeom.Tokens.render)
+  child_proxy = quad(stage, "/RenderGrp/ChildMarkedProxy")
+  child_proxy.CreatePurposeAttr(UsdGeom.Tokens.proxy)
+  # Inherited renderVisibility = invisible on a default-purpose ancestor hides default child,
+  # while keeping proxy child when "proxy" is in purposes.
+  hidden = UsdGeom.Xform.Define(stage, "/HiddenDefault")
+  UsdGeom.VisibilityAPI.Apply(hidden.GetPrim()).CreateRenderVisibilityAttr(UsdGeom.Tokens.invisible)
+  quad(stage, "/HiddenDefault/DefChild")
+  pchild = quad(stage, "/HiddenDefault/ProxyChild")
+  pchild.CreatePurposeAttr(UsdGeom.Tokens.proxy)
+  # 1. purposes=("render",): keeps /RenderInst/M and /RenderGrp/ChildMarkedProxy.
+  s_render = rw.formats.usd.read(stage, adapter=rw.formats.usd.Options(purposes=("render",))).build()
+  assert sorted(s_render.instances.paths.tolist()) == ["/RenderGrp/ChildMarkedProxy", "/RenderInst/M"]
+  # 2. Default purposes=("default", "render"): hides /HiddenDefault/DefChild (default purpose!).
+  s_def = rw.formats.usd.read(stage).build()
+  assert "/HiddenDefault/DefChild" not in s_def.instances.paths.tolist()
+  assert "/RenderInst/M" in s_def.instances.paths.tolist()
+  assert "/RenderGrp/ChildMarkedProxy" in s_def.instances.paths.tolist()
+  # 3. purposes=("default", "render", "proxy"): still hides DefChild, keeps ProxyChild!
+  s_all = rw.formats.usd.read(stage, adapter=rw.formats.usd.Options(purposes=("default", "render", "proxy"))).build()
+  paths_all = s_all.instances.paths.tolist()
+  assert "/HiddenDefault/DefChild" not in paths_all
+  assert "/HiddenDefault/ProxyChild" in paths_all
+
+
+def test_geom_subset_uv0_mismatch_is_reported(tmp_path):
+  """Two GeomSubsets whose materials read different primary UV sets report `Mesh.uv_set0:...`."""
+  from pxr import UsdShade
+  from rw_helpers import write_png
+
+  stage = new_stage(tmp_path)
+  write_png(tmp_path / "t.png", np.full((2, 2, 3), 128, np.uint8))
+
+  def uv_mat(name: str, varname: str) -> UsdShade.Material:
+    mat, surface = preview_material(stage, f"/Looks/{name}")
+    reader = UsdShade.Shader.Define(stage, f"/Looks/{name}/R")
+    reader.CreateIdAttr("UsdPrimvarReader_float2")
+    reader.CreateInput("varname", Sdf.ValueTypeNames.Token).Set(varname)
+    tex = UsdShade.Shader.Define(stage, f"/Looks/{name}/T")
+    tex.CreateIdAttr("UsdUVTexture")
+    tex.CreateInput("file", Sdf.ValueTypeNames.Asset).Set("t.png")
+    tex.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(reader.ConnectableAPI(), "result")
+    surface.GetInput("diffuseColor").ConnectToSource(tex.ConnectableAPI(), "rgb")
+    return mat
+
+  mesh = UsdGeom.Mesh.Define(stage, "/M")
+  mesh.CreatePointsAttr([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0, 0), (2, 1, 0)])
+  mesh.CreateFaceVertexCountsAttr([4, 4])
+  mesh.CreateFaceVertexIndicesAttr([0, 1, 2, 3, 1, 4, 5, 2])
+  api = UsdGeom.PrimvarsAPI(mesh)
+  for pv in ("st", "map1"):
+    api.CreatePrimvar(pv, Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex).Set([(0, 0)] * 6)
+  sub0 = UsdGeom.Subset.Define(stage, "/M/S0")
+  sub0.CreateFamilyNameAttr(UsdShade.Tokens.materialBind)
+  sub0.CreateIndicesAttr([0])
+  bind(sub0, uv_mat("M0", "st"))
+  sub1 = UsdGeom.Subset.Define(stage, "/M/S1")
+  sub1.CreateFamilyNameAttr(UsdShade.Tokens.materialBind)
+  sub1.CreateIndicesAttr([1])
+  bind(sub1, uv_mat("M1", "map1"))
+  builder = rw.formats.usd.read(stage)
+  assert builder.report.dropped["Mesh.uv_set0:map1(the mesh's first set is st)"] == 1
+
+
+def test_missing_material_binding_api_warning_collapsed_and_cached(tmp_path):
+  """Authored `material:binding` without `MaterialBindingAPI` collapses repeated Tf warnings into
+  `usd.binding.missing_api_schema` and resolves inherited bindings through the ancestor cache."""
+  from pxr import Tf
+
+  stage = new_stage(tmp_path)
+  mat, _ = preview_material(stage, "/Looks/Green", (0.1, 0.85, 0.2))
+  grp = UsdGeom.Xform.Define(stage, "/Group")
+  # Author material:binding relationship directly without applying MaterialBindingAPI.
+  grp.GetPrim().CreateRelationship("material:binding").AddTarget(mat.GetPath())
+  for i in range(10):
+    quad(stage, f"/Group/Q{i}")
+
+  with Tf.DiagnosticTrap() as trap:
+    builder = rw.formats.usd.read(stage)
+    scene = builder.build()
+  assert not any("MaterialBindingAPI is not applied" in str(m) for m in trap)
+  assert scene.ninstance == 10
+  for i in range(10):
+    col = tuple(scene.materials.base_color[int(scene.instances.material[i])])
+    assert col == pytest.approx((0.1, 0.85, 0.2), abs=1e-5)
+  assert builder.report.counts.get("usd.binding.missing_api_schema", 0) >= 1
+
+
+def test_mdl_failure_returns_visible_error_material_without_silent_fallback(tmp_path):
+  """When an MDL surface shader fails to compile, material selection visibly returns `baker.ERROR`
+  magenta instead of silently masking broken shaders with sibling `UsdPreviewSurface` or scraped
+  MDL parameter guesses."""
+  from pxr import UsdShade
+
+  from raywarp.formats.usd.materials.mdl.baker import ERROR as MDL_ERROR
+
+  stage = new_stage(tmp_path)
+  # Case 1: broken MDL + sibling UsdPreviewSurface -> visible ERROR (not silently masked).
+  m1 = UsdShade.Material.Define(stage, "/Looks/MdlWithPreview")
+  mdl1 = UsdShade.Shader.Define(stage, "/Looks/MdlWithPreview/Mdl")
+  mdl1.SetSourceAsset(Sdf.AssetPath("nonexistent_broken.mdl"), "mdl")
+  mdl1.SetSourceAssetSubIdentifier("BrokenMat", "mdl")
+  m1.CreateSurfaceOutput("mdl").ConnectToSource(mdl1.ConnectableAPI(), "out")
+  prev = UsdShade.Shader.Define(stage, "/Looks/MdlWithPreview/Preview")
+  prev.CreateIdAttr("UsdPreviewSurface")
+  prev.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set((0.2, 0.4, 0.8))
+  m1.CreateSurfaceOutput().ConnectToSource(prev.ConnectableAPI(), "surface")
+  bind(quad(stage, "/Q1"), m1)
+
+  # Case 2: broken MDL only, with authored diffuse_color_constant -> visible ERROR (not guessed).
+  m2 = UsdShade.Material.Define(stage, "/Looks/MdlAuthoredOnly")
+  mdl2 = UsdShade.Shader.Define(stage, "/Looks/MdlAuthoredOnly/Mdl")
+  mdl2.SetSourceAsset(Sdf.AssetPath("nonexistent_broken.mdl"), "mdl")
+  mdl2.SetSourceAssetSubIdentifier("BrokenMat", "mdl")
+  mdl2.CreateInput("diffuse_color_constant", Sdf.ValueTypeNames.Color3f).Set((0.7, 0.5, 0.1))
+  mdl2.CreateInput("reflection_roughness_constant", Sdf.ValueTypeNames.Float).Set(0.25)
+  m2.CreateSurfaceOutput("mdl").ConnectToSource(mdl2.ConnectableAPI(), "out")
+  bind(quad(stage, "/Q2"), m2)
+
+  s = rw.formats.usd.read(stage).build()
+  by_path = {
+    s.instances.paths[int(s.instances.prim[i])]: s.materials.base_color[int(s.instances.material[i])]
+    for i in range(s.ninstance)
+  }
+  assert tuple(by_path["/Q1"]) == pytest.approx(MDL_ERROR.base_color, abs=1e-4)
+  assert tuple(by_path["/Q2"]) == pytest.approx(MDL_ERROR.base_color, abs=1e-4)
+  assert "material.mdl_fallback_surface" not in s.report.approximated
+  assert "material.mdl_fallback_inputs" not in s.report.approximated
+
+
+def test_mdl_under_allows_hyphenated_dirs_and_sdk_messages_joins_all_errors(tmp_path):
+  """MDL `_under()` resolves modules under hyphenated directories and `sdk.messages()` joins all
+  unique error messages from the execution context."""
+  from raywarp.formats.usd.materials.mdl import load as mdl_load
+  from raywarp.formats.usd.materials.mdl import sdk as mdl_sdk
+
+  sub = tmp_path / "Aperdata-SimReady-Kitchen-01"
+  sub.mkdir()
+  mdl_file = sub / "TestMat.mdl"
+  mdl_file.write_text("mdl 1.7;")
+  ref = mdl_load._under(mdl_file, tmp_path)
+  assert ref is not None and ref.name == "::Aperdata-SimReady-Kitchen-01::TestMat"
+
+  from typing import cast
+
+  from raywarp.formats.usd.materials.mdl import sdk_types
+
+  class _FakeMsg:
+    def __init__(self, text: str) -> None:
+      self._text = text
+
+    def get_string(self) -> str:
+      return self._text
+
+  class _FakeCtx:
+    def get_error_messages_count(self) -> int:
+      return 3
+
+    def get_error_message(self, i: int) -> _FakeMsg:
+      return [_FakeMsg("err A"), _FakeMsg("err B"), _FakeMsg("err A")][i]
+
+  assert mdl_sdk.messages(cast(sdk_types.IMdl_execution_context, _FakeCtx())) == "err A; err B"
+
+
+def test_gltf_load_and_scene_reject_removed_adapter_kwarg(tmp_path):
+  """`gltf.load` and `gltf.scene` no longer accept the dead `adapter` parameter."""
+  from raywarp.formats import gltf
+
+  with pytest.raises(TypeError, match="adapter"):
+    gltf.load(tmp_path / "x.glb", adapter=object())  # type: ignore[call-arg]
+  with pytest.raises(TypeError, match="adapter"):
+    gltf.scene(tmp_path / "x.glb", adapter=object())  # type: ignore[call-arg]

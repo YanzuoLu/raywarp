@@ -9,6 +9,7 @@ import inspect
 import runpy
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -40,7 +41,11 @@ CASES: dict[str, tuple[tuple[str, ...], dict[str, object]]] = {
 }
 
 
-def _main(name: str):
+def _main(name: str, monkeypatch: pytest.MonkeyPatch):
+  """The demo's `main`, its `_common` the demos' own: another test of the worker may have imported
+  internal/benchmarks/_common.py under the same top-level name."""
+  monkeypatch.syspath_prepend(str(DEMOS))
+  monkeypatch.delitem(sys.modules, "_common", raising=False)
   return runpy.run_path(str(DEMOS / f"{name}.py"))["main"]
 
 
@@ -61,7 +66,7 @@ def test_demo_has_the_common_command_line(name, monkeypatch):
   for module in needs:
     if importlib.util.find_spec(module) is None:
       pytest.skip(f"needs {module}")
-  params = inspect.signature(_main(name)).parameters
+  params = inspect.signature(_main(name, monkeypatch)).parameters
   assert all(p in params for p in COMMON)
   assert all(p.default is not inspect.Parameter.empty for p in params.values())
   assert params["out"].default == f"{name}.mp4" or name in ("compare_renderers", "before_after")
@@ -84,7 +89,7 @@ def test_demo_records_a_clip(name, tmp_path, monkeypatch):
     if not ((cache_dir() or Path.home() / ".cache" / "raywarp") / "gallery" / "ToyCar.glb").is_file():
       pytest.skip("downloads a Khronos sample asset (not cached)")
   out = tmp_path / f"{name}.mp4"
-  _main(name)(**{**TINY, **extra, "out": str(out)})
+  _main(name, monkeypatch)(**{**TINY, **extra, "out": str(out)})
   probe = subprocess.run(
     ["ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(out)],
     capture_output=True,

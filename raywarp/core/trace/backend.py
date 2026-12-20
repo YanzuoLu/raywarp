@@ -46,7 +46,6 @@ if TYPE_CHECKING:
   import warp as wp
 
   from raywarp.core.kernels.abi.features import Features
-  from raywarp.core.kernels.abi.rays import TraceFeatures, Tracer
   from raywarp.core.pipeline.frame import Frame
   from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
   from raywarp.core.pipeline.platform.device import DeviceCaps
@@ -58,6 +57,7 @@ if TYPE_CHECKING:
   from raywarp.core.shade.shadows.area import AreaLaunch
   from raywarp.core.trace.context import FrameContext
   from raywarp.core.trace.frame_structs import Inputs
+  from raywarp.core.trace.optix.wavefront import WavefrontRenderer
   from raywarp.core.trace.rays.primary import CameraModel
 
 # tracer(lit, g, npair): the light grid's visibility test of the `npair` (lattice point, light)
@@ -113,10 +113,6 @@ class TraceBackend(Protocol):
     by this backend's hardware (`gi_tracer`): no software probe-ray kernel loads."""
     ...
 
-  def tracer(self, f: TraceFeatures, cull: bool) -> Tracer:
-    """The ray queries of `f`; `cull`: the closest / any queries cull back faces."""
-    ...
-
   def configure(self, ctx: FrameContext) -> None:
     """(Re)allocates the structures after `ctx.features` changed (host only)."""
     ...
@@ -154,6 +150,11 @@ class TraceBackend(Protocol):
   def area_shadows(self, ctx: FrameContext, frame: Frame, launch: AreaLaunch) -> None:
     """Traces the soft area shadows' pass of the frame just rendered (`shade/shadows/area.py`:
     one unit per pixel of every world) with the render's shadow rays."""
+    ...
+
+  def wavefront_renderer(self, ctx: FrameContext, frame: Frame) -> WavefrontRenderer:
+    """Returns the backend's active `WavefrontRenderer` ready to trace against `frame` (zero
+    recompiles; refreshes OptiX structures when needed)."""
     ...
 
   def launch(self, ctx: FrameContext, frame: Frame, seed: wp.array[wp.int32, [1]]) -> Inputs | None:

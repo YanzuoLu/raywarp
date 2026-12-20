@@ -26,6 +26,7 @@ from raywarp.core.pipeline.derive.fields import DERIVED_FIELDS, DERIVED_SLOTS, S
 from raywarp.core.pipeline.frame import Frame
 from raywarp.core.pipeline.gpu_scene import binding as bind
 from raywarp.core.pipeline.gpu_scene.binding import SLOTS
+from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_free
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.worlds import sharing
 from raywarp.core.pipeline.worlds.optics import OpticsTables, WorldOptics, every_closed, switched
@@ -160,23 +161,27 @@ TABLE_RANGES: Final = {
   "material.base_diffuse_roughness": _UNIT,
   "material.base_metalness": _UNIT,
   "material.specular_roughness": _UNIT,
-  "material.mirror": _UNIT,
   "material.tex_variation": _FINITE,
   "light.strength": _NON_NEGATIVE,
   "light.color": _NON_NEGATIVE,
   "light.radius": _NON_NEGATIVE,
   "light.range": (0.0, math.inf),
+  "light.attenuation": _NON_NEGATIVE,
   "light.cutoff": (0.0, 180.0),
   "light.cone_inner": _UNIT,
   "light.pos": _FINITE,
   "light.dir": _FINITE,
+  "light.axis": _FINITE,
   "light.size": _NON_NEGATIVE,
   "camera.fovy": _POSITIVE,
   "camera.intrinsics": _FINITE,
+  "camera.distortion": _FINITE,
   "ambient": _NON_NEGATIVE,
   "env.intensity": _NON_NEGATIVE,
   "env.yaw": _FINITE,
   "fog.color": _NON_NEGATIVE,
+  "fog.range": _NON_NEGATIVE,
+  "instance.size": _NON_NEGATIVE,
 }
 
 
@@ -194,7 +199,9 @@ def _components(table: AnyDeviceArray) -> wp.array[float, [int, int]]:
     raise TypeError(f"range check: a contiguous float32-based table, got {table.dtype}")
   rows = table.shape[0]
   width = table.size // max(rows, 1) * math.prod(inner)
-  return wp.array(ptr=table.ptr, dtype=float, shape=(rows, width), device=table.device)
+  view = wp.array(ptr=table.ptr, dtype=float, shape=(rows, width), device=table.device)
+  view._ref = table  # noqa: SLF001  # keep underlying allocation alive as long as the view lives
+  return view
 
 
 def absent_slots(*, nworld: int, nlight: int, ninstance: int, nmaterial: int, device: wp.Device) -> Slots:
@@ -284,15 +291,15 @@ def _keep_hidden(
   """Instance i's color in world w: the per-world table's `color`, its alpha 0 where the
   binding's `live` color hides the instance (`Binding.hides_by_color`; rows 1 or nworld)."""
   w, i = wp.tid()
-  c = color[wp.min(w, color.shape[0] - 1), i]
-  if live[wp.min(w, live.shape[0] - 1), i][3] == 0.0:
+  c = color[w % color.shape[0], i]
+  if live[w % live.shape[0], i][3] == 0.0:
     c = wp.vec4(c[0], c[1], c[2], 0.0)
   shown_out[w, i] = c
 
 
 # The dtypes of the instance tables `InstanceColumns` views (ids, scalars and the derived fields'
 # floats, sizes and positions, colors, rotations): `_scatter` / `_gather` are declared for each
-# here, so their module is one fixed module (the prebuilt bundle holds it) and a write never
+# here, so their module is one fixed module (compiled once per device) and a write never
 # compiles an overload.
 COLUMN_DTYPES: Final = (wp.int32, wp.float32, wp.vec3, wp.vec4, wp.mat33)
 
@@ -511,6 +518,13 @@ class PerWorldTables:
     # declared, or a binding that hides nothing) and the frame's slots it replaces.
     self.shown_color: wp.array[wp.vec4, [int, int]] | None = None
     self.composed: dict[str, AnyDeviceArray] = {}
+    self._version: int = 0
+    self._frame_cache: tuple[tuple[object, ...], tuple[object, ...], Frame] | None = None
+
+  def _bump_version(self) -> None:
+    """Invalidates the steady-state `frame()` cache when overrides or composed slots change."""
+    self._version += 1
+    self._frame_cache = None
 
   @staticmethod
   def build(  # noqa: PLR0913  # keyword-only
@@ -522,6 +536,7 @@ class PerWorldTables:
     declared: frozenset[str],
     defaults: Defaults,
     mount: Ids[int],
+    alpha: bool = False,
   ) -> PerWorldTables:
     """The tables of a renderer of `scene` on the scene's device: its binding's pose buffers
     (`Binding.allocate`), the shared pose table (compact layouts), the visibility table
@@ -546,9 +561,17 @@ class PerWorldTables:
       if len(layout.shared):
         binding.write_shared(layout.shared, pos=pos, rot=rot, sim=None)
     t.panels_off = _panels_off(scene)
-    inputs = switched(scene, declared)
+    inputs = switched(scene, declared, alpha=alpha)
     if inputs is not None:
-      t.optics = WorldOptics(every_closed(scene, inputs), nworld, scene.ninstance, dev)
+      t.optics = WorldOptics(
+        every_closed(scene, inputs),
+        shadow_free(scene),
+        nworld,
+        scene.ninstance,
+        dev,
+        color_rule=int(scene.color_rule),
+        alpha=alpha,
+      )
     if "instance.color" in declared and binding.hides_by_color:
       t.shown_color = wp.zeros((nworld, scene.ninstance), dtype=wp.vec4, device=dev)
     if np.any(np.asarray(mount) >= 0) and binding.cameras(None):
@@ -588,11 +611,15 @@ class PerWorldTables:
       return
     live = bind.slot(scene.binding.slots(sim), "instance.color")
     if live is None:
-      self.composed = {}
+      if self.composed:
+        self.composed = {}
+        self._bump_version()
       return
     color = self.overrides["instance.color"]
     wp.launch(_keep_hidden, dim=self.shown_color.shape, inputs=[color, live], outputs=[self.shown_color], device=color.device)
-    self.composed = {"instance.color": self.shown_color}
+    if self.composed.get("instance.color") is not self.shown_color:
+      self.composed = {"instance.color": self.shown_color}
+      self._bump_version()
 
   def _slot_table[S](self, scene: GpuScene[S], live: Slots, field: str) -> AnyDeviceArray | None:
     """The call's table of slot `field`: the colors with the binding's hiding (`write_colors`),
@@ -635,14 +662,26 @@ class PerWorldTables:
 
   def frame(self, slots: Slots, *, absent: Slots, env_lit: bool) -> Frame:
     """The kernel fields of a call: its `slots` over the `absent` placeholders, the per-world
-    overrides, and the renderer-level fields (override, else default)."""
-    over, d = self.overrides, self.defaults
+    overrides, and the renderer-level fields (override, else default). Cached across steady-state
+    frames when overrides, live camera tables, and slot array identities are unchanged."""
     live = self.live_cameras.tables if self.live_cameras is not None else {}
-    # One plain dict read per slot (this runs every render: no per-slot helper call).
+    cache_key: tuple[object, ...] = (
+      self._version,
+      env_lit,
+      id(absent),
+      id(live.get("camera.fovy")),
+      id(live.get("camera.intrinsics")),
+      tuple((name, id(arr)) for name, arr in slots.items()),
+    )
+    cached = self._frame_cache
+    if cached is not None and cached[0] == cache_key:
+      return cached[2]
+    over, d = self.overrides, self.defaults
+    # One plain dict read per slot (rebuilt only when slot identities or overrides change).
     arrays = cast("dict[str, AnyDeviceArray]", {**absent, **slots})
     arrays.update({name: a for name, a in over.items() if name in SLOTS})
     arrays.update(self.composed)
-    return construct_named(
+    out = construct_named(
       Frame,
       {field: arrays.get(name) for name, field in SLOTS.items()},
       exposure=over.get("exposure", d.exposure),
@@ -656,6 +695,8 @@ class PerWorldTables:
       fog_color=over.get("fog.color", d.fog_color),
       fog_range=over.get("fog.range", d.fog_range),
     )
+    self._frame_cache = (cache_key, tuple(slots.values()), out)
+    return out
 
   def declare(self, field: str, *, scene_slots: Slots, env_lit: bool) -> AnyDeviceArray:
     """Allocates the per-world table of `field`, starting as its current value.
@@ -674,6 +715,7 @@ class PerWorldTables:
           raise ValueError("diffuse roughness requires prepared material rows")
         array = wp.zeros((self.nworld, colors.shape[1]), dtype=float, device=colors.device)
         self.overrides[field] = array
+        self._bump_version()
         return array
       if base is None:
         live = " (here it follows the simulator's state: randomise it there, e.g. MuJoCo's batched m.light_pos / m.light_dir)"
@@ -685,6 +727,7 @@ class PerWorldTables:
     )
     if field == "instance.material" and self.derived.select_shading:
       self._declare_slot(SHADING_SLOT, scene_slots)
+    self._bump_version()
     return array
 
   def declare_live(self, scene_slots: Slots) -> None:
@@ -747,6 +790,7 @@ class PerWorldTables:
     self.overrides[field] = array
     self.derived.bind(field, array)
     self._views.clear()
+    self._bump_version()
     return True
 
   def _declare_slot(self, d: DerivedSlot, scene_slots: Slots) -> None:
@@ -761,12 +805,14 @@ class PerWorldTables:
       raise ValueError(f"derived {d.slot} is not available on this scene")
     self.overrides[d.slot] = self._rows(base)
     self.derived.add_slot(d, self.overrides[d.slot], base)
+    self._bump_version()
 
   def _declare_derived(self, field: str, scene_slots: Slots) -> AnyDeviceArray:
     """The user table of derived `field`, after the (nworld, n) tables of the slots it feeds."""
     for d in derived_fields.slots_of(field):
       self._declare_slot(d, scene_slots)
     array = self.overrides[field] = self.derived.declare(field, self.nworld)
+    self._bump_version()
     return array
 
   def get(self, field: str, instances: sharing.Patterns | None) -> AnyDeviceArray | InstanceColumns:

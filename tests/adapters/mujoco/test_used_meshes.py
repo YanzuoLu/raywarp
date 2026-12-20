@@ -149,7 +149,7 @@ def test_an_earlier_renderer_keeps_its_mesh_mask_across_a_rebuild(traversal: str
   hull = ctx.software.mesh_bvh_id.numpy()[1]
   assert hull != scene.meshes.bvhs("lbvh", used=None).numpy()[1]  # its placeholder, as its check assumes
   if traversal == "optix":
-    mesh_used = optix_build(first).scene.mesh_used
+    mesh_used = required(optix_build(first).scene).mesh_used
     assert mesh_used is not None and mesh_used.tolist() == [True, False]
   fresh = rw.Renderer(rw.integrations.mujoco.scene(mjm, m), nworld=2, cameras=["cam"], resolution=(32, 24), settings=settings)
   fresh.render(d)

@@ -7,7 +7,13 @@ from __future__ import annotations
 import numpy as np
 
 from raywarp._base.types import LayerFlag, ShadingFlag, TexRole
-from raywarp.core.pipeline.gpu_scene.gpu_scene import Capabilities, LayerUse, PreparedMaterialCapabilities, TextureSlots
+from raywarp.core.pipeline.gpu_scene.gpu_scene import (
+  Capabilities,
+  LayerUse,
+  PreparedMaterialCapabilities,
+  TextureSlots,
+  _set_pending_surface_ext,
+)
 from raywarp.core.pipeline.upload.lights import LightInfo
 from raywarp.core.pipeline.upload.materials import InstanceMaterials, PreparedMaterials
 from raywarp.core.pipeline.upload.meshes import MeshPlan
@@ -27,6 +33,7 @@ def capabilities(  # noqa: PLR0913  # the upload's parts, keyword-only
   rendered: Column[np.int32],
   info: LightInfo,
   panel: Column[np.bool_],
+  has_light_linking: bool = False,
 ) -> Capabilities:
   """What the `rendered` instances, their materials and the lights use (`Capabilities`).
 
@@ -40,9 +47,11 @@ def capabilities(  # noqa: PLR0913  # the upload's parts, keyword-only
     rendered: (k,) the rendered instances.
     info: what the lights use.
     panel: (n,) the instances some light stands for.
+    has_light_linking: whether the scene authors 64-bit light/shadow linking masks.
   """
   matid = inst.material[rendered]
   rendered_mats = np.unique(matid[matid >= 0]).astype(np.int64)
+  _set_pending_surface_ext(tables.layer_flags, tables.surface_ext)
   colored_instances = rendered[plan.vertex_colors[rendered]]
   colored = bool(len(colored_instances))
   vertex_alpha = colored and _translucent_colors(scene, plan, colored_instances)
@@ -59,13 +68,13 @@ def capabilities(  # noqa: PLR0913  # the upload's parts, keyword-only
     uv_maps=bool(np.any(plan.own_uvs[rendered])),
     world_uv=bool(np.any(plans.world[rendered_mats])),
     physical_emission=True,
-    has_mirror=bool(np.any(tables.derived.mirror[rendered_mats] > 0.0)),
-    specular_curve=bool(np.any(inst.curve[rendered])),
     transmissive=bool(np.any(inst.transmissive[rendered])),
     diffuse_roughness=bool(np.any(tables.derived.base_diffuse_roughness[rendered_mats] > 0.0)),
     clearcoat=bool(np.any(inst.coat[rendered] > 0.0)),
     sun_disc=info.sun_disc,
     has_ies=info.has_ies,
+    has_textured_lights=info.has_textured_lights,
+    has_light_linking=has_light_linking,
     light_panels=bool(np.any(panel[rendered])),
     alpha_cutout=bool(np.any(tables.cutoff[rendered_mats] > 0.0)),
     vertex_colors=colored,
@@ -88,8 +97,6 @@ def _prepared_capabilities(
     alpha_cutout=bool(np.any(tables.cutoff > 0.0)),
     alpha_map=bool(np.any(tables.alpha_map)),
     has_alpha=bool(np.any((derived.base[:, 3] > 0.0) & (derived.base[:, 3] < 1.0))) or vertex_alpha,
-    has_mirror=bool(np.any(derived.mirror > 0.0)),
-    specular_curve=bool(np.any(derived.curve)),
     clearcoat=bool(np.any(derived.coat > 0.0)),
     transmissive=bool(np.any(derived.transmissive)),
     vertex_colors=colored,
@@ -145,7 +152,7 @@ def _texture_slots(tables: PreparedMaterials, ids: Column[np.int64]) -> TextureS
     diffuse_roughness=used.shape[1] > int(TexRole.DIFFUSE_ROUGHNESS) and has(TexRole.DIFFUSE_ROUGHNESS),
     layered=used.shape[1] > int(TexRole.FUZZ) and has(TexRole.ANISOTROPY, TexRole.FUZZ),
     coat_normal=used.shape[1] > int(TexRole.COAT_NORMAL) and has(TexRole.COAT_NORMAL),
-    detail_normal=used.shape[1] > int(TexRole.DETAIL_NORMAL) and has(TexRole.DETAIL_NORMAL),
+    specular_color=used.shape[1] > int(TexRole.SPECULAR_COLOR) and has(TexRole.SPECULAR_COLOR),
     scaled_normal=bool(np.any(tables.scaled_normal_maps()[ids])),
   )
 
@@ -156,9 +163,10 @@ def _layer_use(tables: PreparedMaterials, ids: Column[np.int64]) -> LayerUse:
   flags = tables.layer_flags[ids]
   coated = tables.derived.coat[ids] > 0.0
   mapped = tables.texid.shape[1] > int(TexRole.ANISOTROPY) and bool(np.any(tables.texid[ids, TexRole.ANISOTROPY] >= 0))
+  has_base_nmap = tables.texid[ids, int(TexRole.NORMAL)] >= 0
   return LayerUse(
     anisotropy=bool(np.any(layers.anisotropy[ids, 0] != 0.0)) or mapped,
     fuzz=bool(np.any(layers.fuzz[ids, 0] > 0.0)),
     coat=bool(np.any(coated & ((flags & int(LayerFlag.COAT_OPENPBR)) != 0))),
-    coat_own_normal=bool(np.any(coated & ((flags & int(LayerFlag.COAT_BASE_NORMAL)) == 0))),
+    coat_own_normal=bool(np.any(coated & ((flags & int(LayerFlag.COAT_BASE_NORMAL)) == 0) & has_base_nmap)),
   )

@@ -28,12 +28,15 @@ import warp as wp
 
 from raywarp._base.types import ShapeType
 from raywarp.core.kernels.abi import rays as trace
+from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import host_copy, launch_bands
+from raywarp.core.shade.gi import cube as cube_lib
 from raywarp.core.shade.gi import kernels
 from raywarp.core.shade.gi.atlas import Atlas
 from raywarp.core.shade.gi.cube import FACES, MAX_TEXELS, SUBDIV, CubeTexture
 from raywarp.core.shade.gi.groups import Groups
-from raywarp.core.shade.gi.probes import DIST_TEXELS, IRR_TEXELS, Volume, attach, no_relight
+from raywarp.core.shade.gi.probes import DIST_TEXELS, IRR_TEXELS, GiExtras, Volume, attach, no_relight
+from raywarp.core.shade.lights import portals as portals_lib
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials.material import MaterialTables
 from raywarp.settings import GI
@@ -44,7 +47,8 @@ if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray, AnyHostArray, Floats
   from raywarp.core.kernels.abi.structs import EnvironmentArrays
   from raywarp.core.pipeline.frame import Frame
-  from raywarp.core.shade.gi.relight import Relight
+  from raywarp.core.shade.gi.basis import BasisVolume
+  from raywarp.core.shade.gi.relight import Relight, RelightTracer
 
 # Relocation iterations before the classification pass.
 RELOCATE_ITERATIONS: Final = 4
@@ -52,8 +56,12 @@ RELOCATE_ITERATIONS: Final = 4
 # rays in each distance texel's power-50 lobe (~0.12 sr of 4 pi: N / 105 rays), where the
 # updates' gi.rays left < 1 and the Chebyshev test became a random step.
 STATIC_RAYS: Final = 1024
-# Default bounds: instances larger than this along an axis [m] are unbounded (skyboxes, terrain).
+# Default bounds: minimum absolute cutoff [m] and scale-relative outlier ratio for unbounded
+# backdrops (skyboxes, infinite terrain). Normal metre-scale scenes keep `UNBOUNDED_EXTENT_M`,
+# while km-scale scenes (where legitimate walls are 10-50 km) only drop instances exceeding
+# `_UNBOUNDED_EXTENT_RATIO` times the lower-median scene instance extent.
 UNBOUNDED_EXTENT_M: Final = 1.0e4
+_UNBOUNDED_EXTENT_RATIO: Final = 100.0
 # Ray rotations drawn per volume (update k uses entry k % ROTATIONS).
 ROTATIONS: Final = 256
 # Fewest probes per CPU band of a launch (`device.launch_bands`).
@@ -144,6 +152,20 @@ class GiRays(Protocol):
     """The placement's rays over geometry of these colors."""
     ...
 
+  @property
+  def has_relight(self) -> bool:
+    """Whether this hardware GI tracer also traces per-world relight rays (`relight_tracer`)."""
+    ...
+
+  def relight_tracer(
+    self,
+    *,
+    source: Frame,
+    colors: wp.array[wp.vec4, [int, int]],
+  ) -> RelightTracer | None:
+    """Hardware `RelightTracer` for `source` with probe geometry `colors`, or None."""
+    ...
+
 
 class ProbeInputs(NamedTuple):
   """The frame for the probe rays (each group reads its representative world's rows).
@@ -153,7 +175,8 @@ class ProbeInputs(NamedTuple):
   themselves, whose tints it computes (these inputs are then the authored ones the shared maps
   are baked with); None: these. `rays`: the probe rays on the backend's hardware (None: the
   software kernel). `relit`: a relit volume's inputs as its relight kernel reads them (its own
-  build's material carrier and word, `baked._relit_inputs`); None: not relit.
+  build's material carrier and word, `baked._relit_inputs`); None: not relit. `relight_tracer`:
+  optional hardware `RelightTracer` bypassing the software relight kernel.
   """
 
   geo: trace.SoftwareGeometry
@@ -164,16 +187,36 @@ class ProbeInputs(NamedTuple):
   worlds: ProbeInputs | None = None
   rays: ProbeRays | None = None
   relit: ProbeInputs | None = None
+  relight_tracer: RelightTracer | None = None
 
 
 def random_rotations(count: int) -> np.ndarray[[int, 3, 3], np.dtype[np.float32]]:
-  """(count, 3, 3) float32 uniformly random rotations (unit quaternions from 4 normals each,
-  seeded: every volume draws the same table)."""
-  rng = np.random.default_rng(0)
+  """(count, 3, 3) float32 low-discrepancy SO(3) rotations (Alexa 2022 Super-Fibonacci spiral on
+  S^3, ordered by van der Corput radical inverse so every short window of consecutive updates
+  covers SO(3) uniformly without random clumping)."""
+  phi = math.sqrt(2.0)
+  psi = 1.533751168755204288118041
   out = np.empty((count, 3, 3), np.float32)
+  # Radical-inverse permutation for power-of-two counts (e.g. ROTATIONS=256),
+  # golden stride otherwise.
+  is_pow2 = count > 0 and (count & (count - 1)) == 0
+  bits = count.bit_length() - 1
   for k in range(count):
-    q = rng.normal(size=4)
-    w, x, y, z = q / np.linalg.norm(q, keepdims=True)
+    if is_pow2 and bits > 0:
+      idx = int(f"{k:0{bits}b}"[::-1], 2)
+    else:
+      idx = (k * 97) % count
+    s = idx + 0.5
+    t = s / float(count)
+    d = 2.0 * math.pi * s
+    r = math.sqrt(t)
+    rr = math.sqrt(max(0.0, 1.0 - t))
+    alpha = d / phi
+    beta = d / psi
+    w = r * math.sin(alpha)
+    x = r * math.cos(alpha)
+    y = rr * math.sin(beta)
+    z = rr * math.cos(beta)
     out[k] = np.array(
       [
         [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
@@ -237,9 +280,20 @@ def _bounded[N: IntVar](
   types: np.ndarray[[N], np.dtype[np.int32]],
 ) -> tuple[np.ndarray[[int, 3], np.dtype[np.float32]], np.ndarray[[int, 3], np.dtype[np.float32]]]:
   """(lower, upper) of the instances that bound the probes: planes, ground planes authored as
-  meshes (`_ground_meshes`) and unbounded instances (larger than UNBOUNDED_EXTENT_M) left out,
-  unless nothing else is left."""
-  ok = np.all(np.isfinite(lower), axis=1) & np.all(upper - lower < UNBOUNDED_EXTENT_M, axis=1)
+  meshes (`_ground_meshes`) and unbounded backdrops (exceeding both `UNBOUNDED_EXTENT_M` and
+  `_UNBOUNDED_EXTENT_RATIO` times the lower-median non-plane instance extent) left out, unless
+  nothing else is left."""
+  finite = np.all(np.isfinite(lower), axis=1) & np.all(np.isfinite(upper), axis=1)
+  non_plane = finite & (types != int(ShapeType.PLANE))
+  cand = non_plane & ~_ground_meshes(lower, upper, non_plane)
+  cutoff = UNBOUNDED_EXTENT_M
+  if np.any(cand):
+    ext = np.max(upper[cand] - lower[cand], axis=1)
+    pos_ext = ext[ext > 0.0]
+    if len(pos_ext):
+      ref_ext = float(np.sort(pos_ext)[(len(pos_ext) - 1) // 2])
+      cutoff = max(UNBOUNDED_EXTENT_M, _UNBOUNDED_EXTENT_RATIO * ref_ext)
+  ok = finite & np.all(upper - lower < cutoff, axis=1)
   keep = ok & (types != int(ShapeType.PLANE))
   keep &= ~_ground_meshes(lower, upper, keep)
   if not np.any(keep):
@@ -294,27 +348,17 @@ def _cluster[N: IntVar](
 
 
 def free_path[NInstance: IntVar](
-  geo: trace.SoftwareGeometry,
   see_through: wp.array[wp.int32, [NInstance]],
   lo: Point,
   hi: Point,
   *,
   device: wp.Device,
-  shape_types: tuple[int, ...],
-  trees: trace.Trees,
-  alpha_cutout: bool,
-  live_uv: bool = False,
-  world_uv: bool = False,
-  rays: PlacementRays | None = None,
+  rays: PlacementRays,
 ) -> float | None:
-  """The scene's free distance [m] (`rays`: on the backend's hardware): over the enclosed points
-  (`kernels.survey_kernel`: front faces all around, the inside of rooms) of SURVEY_CELLS^3 cell
-  centres of [lo, hi], the median of each point's harmonic mean distance to the static geometry
-  along `kernels.RELOCATE_RAYS` fixed directions; None with fewer than MIN_ENCLOSED enclosed
-  points (an open scene: no interior scale). Scale-free (a scene scaled by s has s times its free
-  distance) and set by the nearest geometry (a harmonic mean), not by how the scene is split into
-  instances."""
-  kernel = kernels.survey_kernel(shape_types, trees=trees, alpha_cutout=alpha_cutout, live_uv=live_uv, world_uv=world_uv)
+  """The scene's free distance [m] via Wavefront `PlacementRays`: over the enclosed points of
+  SURVEY_CELLS^3 cell centres of [lo, hi], the median of each point's harmonic mean distance to
+  the static geometry along `kernels.RELOCATE_RAYS` fixed directions; None with fewer than
+  MIN_ENCLOSED enclosed points (an open scene: no interior scale)."""
   n = SURVEY_CELLS
   step = (np.asarray(hi, np.float64) - np.asarray(lo, np.float64)) / n
   k, j, i = np.meshgrid(np.arange(n), np.arange(n), np.arange(n), indexing="ij")
@@ -326,12 +370,10 @@ def free_path[NInstance: IntVar](
   q.moving = wp.ones(n**3, dtype=wp.int32, device=device)
   q.kinds = kinds = wp.empty(shape, dtype=wp.int32, device=device)
   q.dists = dists = wp.empty(shape, dtype=float, device=device)
-  if rays is not None:
-    rays.survey(q, kernels.RELOCATE_RAYS * n**3)
-  else:
-    wp.launch(kernel, dim=(kernels.RELOCATE_RAYS, n**3), inputs=[geo, q], device=device)
-  kind, dist = host_copy(kinds), host_copy(dists)
-  front = kind == kernels.SURVEY_FRONT
+  rays.survey(q, kernels.RELOCATE_RAYS * n**3)
+  kind_raw, dist = host_copy(kinds), host_copy(dists)
+  kind = kind_raw & 3
+  front = (kind == kernels.SURVEY_FRONT) | (kind == kernels.SURVEY_TWOSIDED_BACK)
   fronts = front.sum(1)
   # Enclosed: front faces in at least ENCLOSED_FRACTION of the directions and not inside geometry
   # (back faces above BACKFACE_FRACTION): a room's interior, not the open air around the scenery.
@@ -395,6 +437,8 @@ class ProbeVolume:
     scale: float,
     device: wp.Device,
     groups: Groups | None = None,
+    portals: portals_lib.PortalTable | None = None,
+    basis_groups: int = 0,
   ) -> None:
     """Sizes the grid over [lo, hi] and allocates every buffer of the volume."""
     lo = np.asarray(lo, dtype=np.float64)
@@ -410,12 +454,17 @@ class ProbeVolume:
     self.device = device
     self.groups = groups if groups is not None else Groups(1, digests=None, device=device)
     self.ngroup = self.groups.ngroup
+    # Budget ambient-cube subdivision for `FACES * nbasis` when `gi.basis=True` so `BasisVolume`
+    # shares `vol.cube.walls` 1:1 without exceeding `MAX_TEXELS` or `MAX_SIDE`.
+    self._basis_groups = basis_groups if basis_groups > 0 else (9 if settings.basis else 0)
     # Groups traced per launch: their ray results fit RAY_BUDGET rays.
     self.chunk = max(1, min(self.ngroup, RAY_BUDGET // max(self.nprobe * self.rays, 1)))
     self.struct = self._volume(lo, step, normal_bias=settings.normal_bias, scale=scale)
-    # Ray results of an update (one chunk of groups).
+    # Ray results of an update (one chunk of groups) and lazy 2-cascade filter buffers.
     self.ray_radiance: wp.array[wp.vec4, [int, int]] | None = None
     self.ray_sky: wp.array[float, [int, int]] | None = None
+    self._near_buf: wp.array[wp.vec4h, [int, int]] | None = None
+    self._far_buf: wp.array[wp.vec4h, [int, int]] | None = None
     # Update state (device): rotation table, update counter, this update's ray directions and
     # lobe weights, the gate of host-driven updates (always open).
     self.rotations = wp.array(random_rotations(ROTATIONS), dtype=wp.mat33, device=device)
@@ -429,6 +478,10 @@ class ProbeVolume:
     self.no_hits = self._hits(0)
     # The per-world tint of a relit volume (`relight.Relight`, set by the renderer's bake).
     self.relight: Relight | None = None
+    # Linear light-group basis GI (`basis.BasisVolume`, set when `gi.basis=True`).
+    self.basis: BasisVolume | None = None
+    # Rectangular light portals for 25% MIS sampling in GI probe updates.
+    self.portals: portals_lib.PortalTable = portals if portals is not None else portals_lib.empty_portals(device)
 
   def _lobes(self, ntexel: int) -> kernels.LobeRays:
     """Lobe lists of `ntexel` texels over this volume's rays (`kernels.lobe_rays`)."""
@@ -469,12 +522,24 @@ class ProbeVolume:
       budget=MAX_TEXELS,
       cell=self.cell,
       passes=(CONTACT_PASSES, CONTACT_PASSES),
+      slab_budget=FACES * self._basis_groups if self._basis_groups > 0 else None,
     )
     vol.cube = self.cube.struct
     vol.relight = no_relight(dev)
+    self._extras = GiExtras()
+    self._extras.ao = self.cube.ao
+    self._extras.has_ao = 1
+    texels = wp.zeros((1, 1, 1, 4), dtype=wp.float16, device=dev)
+    self._extras.basis_texture = bake_cache.register_texture(cube_lib.texture3d(texels, linear=True), "gi-basis:placeholder")
+    self._extras.basis_tiles = 1
+    self._extras.basis_weights = wp.zeros((1, 1), dtype=wp.vec3, device=dev)
+    self._extras.nbasis = 0
+    self._extras.basis_active = 0
+    self._extras_buf: wp.array[GiExtras, [int]] = wp.array([self._extras], dtype=GiExtras, device=dev)
+    vol.extras = self._extras_buf
     return vol
 
-  def refresh(self, gate: Gate | None = None) -> None:
+  def refresh(self, gate: Gate | None = None, *, passes: tuple[int, int] | None = None) -> None:
     """Copies the maps into the probe lookup's texture atlases, then resamples the groups that
     ran (`gate`: this update's gate, before the groups' ages count it; None: every used group)
     into the ambient cube, dilated (after every blend or restore)."""
@@ -498,7 +563,17 @@ class ProbeVolume:
       )
 
     launch_bands(wp.get_module(kernels.__name__), device=self.device, n=c[2] * c[1], launch=run, min_band=CUBE_ROW_BAND)
-    self.cube.finish((gate, g.rep, g.nworld))
+    self.cube.finish((gate, g.rep, g.nworld), passes=passes)
+
+  def attach_basis(self, basis: BasisVolume) -> None:
+    """Binds `basis`'s ambient-cube slabs and per-world weights into `Volume.extras`."""
+    self.basis = basis
+    self._extras.basis_texture = basis.cube.struct.texture
+    self._extras.basis_tiles = basis.cube.struct.tiles
+    self._extras.basis_weights = basis.weights
+    self._extras.nbasis = basis.nbasis
+    self._extras.basis_active = 1
+    self._extras_buf.assign([self._extras])
 
   @property
   def nbytes(self) -> int:
@@ -507,7 +582,8 @@ class ProbeVolume:
     arrays = (vol.irradiance, vol.distance, vol.offset, vol.active, self.ray_radiance, self.ray_sky)
     atlases = self.irradiance_atlas.nbytes + self.distance_atlas.nbytes + self.cube.nbytes
     relight = self.relight.nbytes if self.relight is not None else 0
-    return int(sum(a.capacity for a in arrays if a is not None)) + self.groups.nbytes + atlases + relight
+    basis = self.basis.nbytes if self.basis is not None else 0
+    return int(sum(a.capacity for a in arrays if a is not None)) + self.groups.nbytes + atlases + relight + basis
 
   def ray_buffers(self) -> tuple[wp.array[wp.vec4, [int, int]], wp.array[float, [int, int]]]:
     """The per-ray results of a chunk of groups (radiance + hit distance, sky weight): update
@@ -517,6 +593,23 @@ class ProbeVolume:
       self.ray_radiance = wp.zeros(shape, dtype=wp.vec4, device=self.device)
       self.ray_sky = wp.zeros(shape, dtype=float, device=self.device)
     return self.ray_radiance, self.ray_sky
+
+  def cascade_buffers(self) -> tuple[wp.array[wp.vec4h, [int, int]], wp.array[wp.vec4h, [int, int]]]:
+    """Persistent near/far 2-cascade filter staging buffers (allocated lazily once,
+    freed by `release`)."""
+    if self._near_buf is None or self._far_buf is None:
+      self._near_buf = wp.empty_like(self.struct.irradiance)
+      self._far_buf = wp.empty_like(self.struct.irradiance)
+    return self._near_buf, self._far_buf
+
+  def prepare_update(self) -> None:
+    """Eagerly allocates periodic-update scratch buffers and loads GI update Warp modules
+    outside a CUDA graph capture (needed when a disk-cached GI bake skips `bake()` on Frame 0)."""
+    self.ray_buffers()
+    self.cascade_buffers()
+    self.cube.staging()
+    wp.load_module(kernels.rotate_rays.module, device=self.device)
+    wp.load_module(cube_lib.build_svopp.module, device=self.device)
 
   def _persistent(self) -> dict[str, AnyDeviceArray]:
     """The placed, baked device state by name: maps, relocation offsets, active flags, update
@@ -533,18 +626,30 @@ class ProbeVolume:
     }
 
   def state(self) -> dict[str, AnyHostArray]:
-    """The placed, baked state as host arrays, with the box: the bake cache's entry (`restore`)."""
-    if self.cube.walls is None:
+    """The placed, baked state as host arrays, with the box and pre-dilated ambient-cube texels:
+    the bake cache's entry (`restore`)."""
+    if self.cube.walls is None or self.cube.texels is None:
       raise RuntimeError("the volume's staging arrays were released (a frozen bake): its state is in the bake cache")
-    return {"box": self.box, "grid": np.asarray([self.target, self.cell])} | {
-      k: host_copy(a) for k, a in self._persistent().items()
-    }
+    return {
+      "box": self.box,
+      "grid": np.asarray([self.target, self.cell]),
+      "cube_texels": host_copy(self.cube.texels),
+    } | {k: host_copy(a) for k, a in self._persistent().items()}
 
   def restore(self, state: Mapping[str, AnyHostArray]) -> None:
-    """Copies a `state` of a volume over the same box into this one (bit-identical)."""
+    """Copies a `state` of a volume over the same box into this one (bit-identical); when
+    pre-dilated `cube_texels` are present, restores the 3D ambient-cube texture directly without
+    re-running the 34 dilation/settle passes."""
     for name, dst in self._persistent().items():
       dst.assign(state[name])
     self.cube.set_walls()
+    self.cube.set_ao()
+    self.struct.cube = self.cube.struct
+    cube_texels = state.get("cube_texels")
+    if cube_texels is not None and self.cube.restore_texels(cube_texels):
+      self.irradiance_atlas.refresh(self.struct.irradiance)
+      self.distance_atlas.refresh(self.struct.distance)
+      return
     self.refresh()
 
   @property
@@ -559,6 +664,8 @@ class ProbeVolume:
     (`baked.Baked.probes`)."""
     self.ray_radiance = None
     self.ray_sky = None
+    self._near_buf = None
+    self._far_buf = None
     self.cube.release()
 
   def bands(self, module: wp.Module, launch: Callable[[int, int], None]) -> None:
@@ -567,53 +674,37 @@ class ProbeVolume:
 
   def place[NInstance: IntVar](
     self,
-    geo: trace.SoftwareGeometry,
     see_through: wp.array[wp.int32, [NInstance]],
     open_to: wp.array[wp.int32, [NInstance]],
     *,
-    trees: trace.Trees,
-    shape_types: tuple[int, ...],
-    alpha_cutout: bool,
-    live_uv: bool = False,
-    world_uv: bool = False,
-    rays: PlacementRays | None = None,
+    walls_see_through: wp.array[wp.int32, [NInstance]] | None = None,
+    rays: PlacementRays,
   ) -> None:
     """Relocation (at most RELOCATE_ITERATIONS moves), then classification (probes still inside
-    geometry: inactive) (`_relocate`); the cube's walls (`kernels.walls_kernel`), compact solids
-    (`kernels.compact_solids`) and contact occlusion (`_contact`); the static bake
-    (`bake_static`).
-
-    `see_through`: 1 for geometry the placement ignores (window glass, moving instances);
-    `open_to`: 1 for geometry the contact occlusion ignores (those and emitters); `trees` /
-    `shape_types` / `alpha_cutout`: the ray queries' Features; `rays`: the rays on the backend's
-    hardware (None: the software kernels).
-    """
-    q = {"trees": trees, "alpha_cutout": alpha_cutout, "live_uv": live_uv, "world_uv": world_uv}
-    self._relocate(geo, see_through, kernels.survey_kernel(shape_types, **q), rays)
+    geometry: inactive) (`_relocate`); the cube's walls, compact solids (`kernels.compact_solids`)
+    and contact occlusion (`_contact`); the static bake (`bake_static`), via Wavefront `rays`."""
+    self._relocate(see_through, rays)
     c = self.cube.struct.counts
     wall_array = self.cube.wall_array()
     w = kernels.WallsLaunch()
-    w.vol, w.see_through, w.walls = self.struct, see_through, wall_array
+    w.vol, w.see_through, w.walls = self.struct, see_through if walls_see_through is None else walls_see_through, wall_array
     dim = (c[2], c[1], c[0])
-    if rays is not None:
-      rays.walls(w, c[0] * c[1] * c[2])
-    else:
-      wp.launch(kernels.walls_kernel(shape_types, **q), dim=dim, inputs=[geo, w], device=self.device)
+    rays.walls(w, c[0] * c[1] * c[2])
     wp.launch(kernels.compact_solids, dim=dim, outputs=[wall_array], device=self.device)
     wp.launch(kernels.compact_neighbours, dim=dim, outputs=[wall_array], device=self.device)
-    self._contact(geo, open_to, kernels.ao_kernel(shape_types, **q), rays)
+    self._contact(open_to, rays)
     self.cube.set_walls()
-    self.bake_static(geo, see_through, kernels.static_kernel(shape_types, **q), rays)
+    self.cube.set_ao()
+    self.struct.cube = self.cube.struct
+    self.bake_static(see_through, rays)
 
   def _contact[NInstance: IntVar](
     self,
-    geo: trace.SoftwareGeometry,
     open_to: wp.array[wp.int32, [NInstance]],
-    kernel: wp.Kernel,
-    rays: PlacementRays | None,
+    rays: PlacementRays,
   ) -> None:
-    """The contact occlusion (`kernels.ao_kernel`) of the texels near a wall, listed first
-    (`kernels.near_walls`, `kernels.list_cells`: dense threads, the open space skipped)."""
+    """The contact occlusion of the texels near a wall, listed first (`kernels.near_walls`,
+    `kernels.list_cells`: dense threads, the open space skipped)."""
     dev = self.device
     walls = self.cube.wall_array()
     nz, ny, nx = walls.shape[:3]
@@ -630,21 +721,15 @@ class ProbeVolume:
     q = kernels.AoLaunch()
     q.cube, q.see_through, q.cells, q.ao = self.cube.struct, open_to, cells, self.cube.ao
     q.reach = CONTACT_AO_TEXELS * float(np.max(1.0 / np.asarray(self.cube.struct.inv_cell, np.float64)))
-    if rays is not None:
-      rays.ao(q, count)
-    else:
-      wp.launch(kernel, dim=count, inputs=[geo, q], device=dev)
+    rays.ao(q, count)
 
   def _relocate[NInstance: IntVar](
     self,
-    geo: trace.SoftwareGeometry,
     see_through: wp.array[wp.int32, [NInstance]],
-    kernel: wp.Kernel,
-    rays: PlacementRays | None,
+    rays: PlacementRays,
   ) -> None:
     """At most RELOCATE_ITERATIONS moves of every probe, then its classification: per step a
-    survey of the probes still moving (`kernel`, from `kernels.survey_kernel`) and their move
-    (`kernels.relocate_step`)."""
+    survey of the probes still moving and their move (`kernels.relocate_step`)."""
     dev = self.device
     moving = wp.ones(self.nprobe, dtype=wp.int32, device=dev)
     origins = wp.empty(self.nprobe, dtype=wp.vec3, device=dev)
@@ -654,44 +739,25 @@ class ProbeVolume:
     dists = wp.empty(shape, dtype=float, device=dev)
     for step in range(RELOCATE_ITERATIONS + 1):
       last = int(step == RELOCATE_ITERATIONS)
-
-      def survey(a: int, b: int) -> kernels.SurveyLaunch:
-        """The survey launch of probes [a, b)."""
-        q = kernels.SurveyLaunch()
-        q.see_through, q.origins, q.moving, q.first, q.npoint = see_through, origins, moving, a, b - a
-        q.kinds, q.dists = kinds, dists
-        return q
-
-      def move(a: int, b: int, last: int = last) -> None:
-        """The move of probes [a, b)."""
-        wp.launch(
-          kernels.relocate_step,
-          dim=b - a,
-          inputs=[kinds, dists, last, a],
-          outputs=[moving, origins, self.struct],
-          device=dev,
-        )
-
-      def run(a: int, b: int) -> None:
-        """The survey and move of probes [a, b) (the software kernel)."""
-        wp.launch(kernel, dim=(kernels.RELOCATE_RAYS, b - a), inputs=[geo, survey(a, b)], device=dev)
-        move(a, b)
-
-      if rays is not None:
-        rays.survey(survey(0, self.nprobe), kernels.RELOCATE_RAYS * self.nprobe)
-        move(0, self.nprobe)
-      else:
-        self.bands(kernel.module, run)
+      q = kernels.SurveyLaunch()
+      q.see_through, q.origins, q.moving, q.first, q.npoint = see_through, origins, moving, 0, self.nprobe
+      q.kinds, q.dists = kinds, dists
+      rays.survey(q, kernels.RELOCATE_RAYS * self.nprobe)
+      wp.launch(
+        kernels.relocate_step,
+        dim=self.nprobe,
+        inputs=[kinds, dists, last, 0],
+        outputs=[moving, origins, self.struct],
+        device=dev,
+      )
 
   def bake_static[NInstance: IntVar](
     self,
-    geo: trace.SoftwareGeometry,
     see_through: wp.array[wp.int32, [NInstance]],
-    kernel: wp.Kernel,
-    rays: PlacementRays | None = None,
+    rays: PlacementRays,
   ) -> None:
-    """STATIC_RAYS geometry-only rays per probe (`kernels.static_kernel`, or `rays` on the
-    backend's hardware), in rotated sets of gi.rays, pooled into the distance moments."""
+    """STATIC_RAYS geometry-only rays per probe via Wavefront `rays`, in rotated sets of gi.rays,
+    pooled into the distance moments."""
     dev = self.device
     ndist = DIST_TEXELS * DIST_TEXELS
     distance_sum = wp.zeros((self.nprobe, ndist), dtype=wp.vec3, device=dev)
@@ -699,36 +765,19 @@ class ProbeVolume:
     length = self.struct.max_distance
     for _ in range(math.ceil(STATIC_RAYS / self.rays)):
       self.directions()
-
-      def launch(a: int, b: int) -> kernels.StaticLaunch:
-        """The launch of the rays of probes [a, b)."""
-        q = kernels.StaticLaunch()
-        vol = self.struct
-        q.origin, q.spacing, q.counts, q.offset, q.active = vol.origin, vol.spacing, vol.counts, vol.offset, vol.active
-        q.see_through, q.dirs, q.length = see_through, self.dirs, length
-        q.first, q.nprobe, q.nray, q.ray_radiance = a, b - a, self.rays, ray_radiance
-        return q
-
-      def accumulate(a: int, b: int) -> None:
-        """The sums of the rays of probes [a, b)."""
-        wp.launch(
-          kernels.accumulate_static,
-          dim=(b - a, ndist),
-          inputs=[self.struct, ray_radiance, self.distance_lobes, a],
-          outputs=[distance_sum],
-          device=dev,
-        )
-
-      def run(a: int, b: int) -> None:
-        """The rays of probes [a, b) and their sums (the software kernel)."""
-        wp.launch(kernel, dim=(self.rays, b - a), inputs=[geo, launch(a, b)], device=dev)
-        accumulate(a, b)
-
-      if rays is not None:
-        rays.static(launch(0, self.nprobe), self.rays * self.nprobe)
-        accumulate(0, self.nprobe)
-      else:
-        self.bands(kernel.module, run)
+      q = kernels.StaticLaunch()
+      vol = self.struct
+      q.origin, q.spacing, q.counts, q.offset, q.active = vol.origin, vol.spacing, vol.counts, vol.offset, vol.active
+      q.see_through, q.dirs, q.length = see_through, self.dirs, length
+      q.first, q.nprobe, q.nray, q.ray_radiance = 0, self.nprobe, self.rays, ray_radiance
+      rays.static(q, self.rays * self.nprobe)
+      wp.launch(
+        kernels.accumulate_static,
+        dim=(self.nprobe, ndist),
+        inputs=[self.struct, ray_radiance, self.distance_lobes, 0],
+        outputs=[distance_sum],
+        device=dev,
+      )
       wp.launch(kernels.advance, dim=1, inputs=[self.always, 1], outputs=[self.updates], device=dev)
     wp.launch(
       kernels.resolve_static,
@@ -758,9 +807,18 @@ class ProbeVolume:
       device=dev,
     )
 
+  def reset_irradiance(self) -> None:
+    """Resets irradiance maps, irradiance atlas, ambient cube texture, and update counter to
+    their post-placement cold state so an in-place re-bake matches a fresh cold bake."""
+    self.struct.irradiance.zero_()
+    self.irradiance_atlas.refresh(self.struct.irradiance)
+    staging = self.cube.staging()
+    staging.zero_()
+    self.cube.struct.texture.copy_from(staging)
+    self.updates.fill_(math.ceil(STATIC_RAYS / self.rays))
+
   def update(
     self,
-    kernel: wp.Kernel,
     inputs: ProbeInputs,
     lit: Lights,
     *,
@@ -768,59 +826,108 @@ class ProbeVolume:
     gate: Gate | None = None,
     counted: bool = True,
   ) -> None:
-    """One update of the groups that run (`groups.group_used`): trace the probe rays (`kernel`,
-    from `kernels.make_trace_kernel`) one chunk of groups at a time, blend the maps.
-
-    `inputs` / `lit`: the frame (env.gi must be this volume); `step`: the update's parameters;
-    `gate`: a device flag skipping the update when 0 (None: always run); `counted` False: the
-    caller ends it (`count`, after a CUDA graph's conditional body: `schedule.Schedule.step`).
-    """
+    """One update of the groups that run (`groups.group_used`): trace the probe rays via
+    Wavefront `inputs.rays` one chunk of groups at a time, blend the maps."""
     gate = self.always if gate is None else gate
     self.directions(gate)
+    near_buf, far_buf = self.cascade_buffers()
     for first_group in range(0, self.ngroup, self.chunk):
       n = min(self.chunk, self.ngroup - first_group)
-      self._trace_chunk(kernel, inputs, lit, gate, first_group, n, self.no_hits)
-      self._blend_chunk(first_group, n, step.hysteresis, gate=gate)
+      self._trace_chunk(inputs, lit, gate, first_group, n, self.no_hits)
+      self._cascade_filter_chunk(
+        near_buf,
+        far_buf,
+        first_group,
+        n,
+        hysteresis=step.hysteresis,
+        hysteresis_buf=step.hysteresis_buf,
+        gate=gate,
+      )
     if counted:
       self.count(gate)
 
-  def bake(self, kernel: wp.Kernel, inputs: ProbeInputs, lit: Lights, updates: int) -> None:
+  def bake(self, inputs: ProbeInputs, lit: Lights, updates: int) -> None:
     """The initial bake: `updates` updates of every group, each adding a bounce (the maps
-    replaced). The first traces the rays (`kernel`) and keeps their hits (`kernels.RayHits`); the
-    others light the same hits again from the previous update's irradiance
-    (`kernels.bounce_hits`): one update's rays and light loops for the whole bake. After each
-    update the probes are filtered with their neighbours (`kernels.filter_irradiance`: one set of
-    rays, no temporal mean). One chunk of groups at a time (the hits of one chunk are held: bake
-    scratch)."""
+    replaced). The first traces the rays via Wavefront `inputs.rays` and keeps their hits
+    (`kernels.RayHits`); the others light the same hits again from the previous update's
+    irradiance (`kernels.bounce_hits`)."""
     gate = self.always
     self.directions(gate)
     hits = self._hits(self.chunk * self.nprobe)
-    unfiltered = wp.empty_like(self.struct.irradiance)
+    near_buf, far_buf = self.cascade_buffers()
+    inter_passes = (min(4, self.cube.passes[0]), min(4, self.cube.passes[1]))
     for first_group in range(0, self.ngroup, self.chunk):
       n = min(self.chunk, self.ngroup - first_group)
-      self._trace_chunk(kernel, inputs, lit, gate, first_group, n, hits)
-      self._blend_chunk(first_group, n, 0.0, gate=gate)
-      self._filter_chunk(unfiltered, first_group, n)
-      for _ in range(updates - 1):
-        self.refresh(gate)
+      self._trace_chunk(inputs, lit, gate, first_group, n, hits)
+      self._cascade_filter_chunk(near_buf, far_buf, first_group, n, hysteresis=0.0, gate=gate)
+      for b_idx in range(updates - 1):
+        self.refresh(gate, passes=inter_passes)
         self._bounce_chunk(hits, gate, first_group, n)
-        self._blend_chunk(first_group, n, 0.0, gate=gate)
-        self._filter_chunk(unfiltered, first_group, n)
+        if b_idx == updates - 2:
+          self._cascade_filter_chunk(near_buf, far_buf, first_group, n, hysteresis=0.0, gate=gate)
+        else:
+          self._blend_chunk(first_group, n, 0.0, gate=gate)
     self.count(gate)
 
-  def _filter_chunk(self, unfiltered: wp.array[wp.vec4h, [int, int]], first_group: int, n: int) -> None:
-    """The bake's probe filter over groups [first_group, first_group + n)
-    (`kernels.filter_irradiance`, from a copy of the maps in `unfiltered`)."""
+  def _cascade_filter_chunk(
+    self,
+    near_buf: wp.array[wp.vec4h, [int, int]],
+    far_buf: wp.array[wp.vec4h, [int, int]],
+    first_group: int,
+    n: int,
+    *,
+    hysteresis: float = 0.0,
+    hysteresis_buf: wp.array[float, [1]] | None = None,
+    gate: Gate | None = None,
+  ) -> None:
+    """2-Cascade RC distance-split blend + far-field filter (`E = J_0 + beta_0 * E_1`) with
+    optional adaptive DDGI temporal hysteresis (`hysteresis > 0` or `hysteresis_buf`)."""
     irradiance = self.struct.irradiance
-    wp.copy(unfiltered, irradiance)
+    nirr = IRR_TEXELS * IRR_TEXELS
     g = self.groups
-    wp.launch(
-      kernels.filter_irradiance,
-      dim=(n, self.nprobe, IRR_TEXELS * IRR_TEXELS),
-      inputs=[self.struct, unfiltered, self.always, g.rep, g.nworld, first_group],
-      outputs=[irradiance],
-      device=self.device,
-    )
+    use_gate = self.always if gate is None else gate
+    ray_radiance, ray_sky = self.ray_buffers()
+
+    def run_split(a: int, b: int) -> None:
+      wp.launch(
+        kernels.blend_irradiance_cascade,
+        dim=(n, b - a, nirr),
+        inputs=[
+          self.struct,
+          ray_radiance,
+          ray_sky,
+          self.irradiance_lobes,
+          self.portals,
+          self.dirs,
+          self.updates,
+          use_gate,
+          g.rep,
+          g.nworld,
+          self.rays,
+          first_group,
+          a,
+        ],
+        outputs=[near_buf, far_buf],
+        device=self.device,
+      )
+
+    self.bands(wp.get_module(kernels.__name__), run_split)
+    if hysteresis_buf is not None:
+      wp.launch(
+        kernels.filter_irradiance_cascade_dev,
+        dim=(n, self.nprobe, nirr),
+        inputs=[self.struct, near_buf, far_buf, use_gate, g.rep, hysteresis_buf, g.nworld, first_group],
+        outputs=[irradiance],
+        device=self.device,
+      )
+    else:
+      wp.launch(
+        kernels.filter_irradiance_cascade,
+        dim=(n, self.nprobe, nirr),
+        inputs=[self.struct, near_buf, far_buf, use_gate, g.rep, g.nworld, first_group, hysteresis],
+        outputs=[irradiance],
+        device=self.device,
+      )
 
   def _hits(self, rows: int) -> kernels.RayHits:
     """`rows` rows of ray hits (0: none recorded)."""
@@ -834,7 +941,6 @@ class ProbeVolume:
 
   def _trace_chunk(
     self,
-    kernel: wp.Kernel,
     inputs: ProbeInputs,
     lit: Lights,
     gate: Gate,
@@ -843,33 +949,17 @@ class ProbeVolume:
     hits: kernels.RayHits,
   ) -> None:
     """Traces the rays of groups [first_group, first_group + n) into the ray buffers (and `hits`
-    unless empty)."""
+    unless empty) via Wavefront `inputs.rays`."""
+    if inputs.rays is None:
+      raise RuntimeError("ProbeVolume._trace_chunk requires Wavefront ProbeInputs.rays")
     ray_radiance, ray_sky = self.ray_buffers()
     g = self.groups
-
-    def launch(a: int, b: int) -> kernels.ProbeLaunch:
-      """The launch of the rays of probes [a, b) of the chunk's groups."""
-      q = kernels.ProbeLaunch()
-      q.dirs, q.updates, q.gate, q.rep, q.nworld = self.dirs, self.updates, gate, g.rep, g.nworld
-      q.nray, q.spread = self.rays, math.sqrt(4.0 * math.pi / self.rays)
-      q.first_group, q.first, q.nprobe = first_group, a, b - a
-      q.ray_radiance, q.ray_sky, q.hits = ray_radiance, ray_sky, hits
-      return q
-
-    if inputs.rays is not None:
-      inputs.rays(launch(0, self.nprobe), n * self.rays * self.nprobe, lit, inputs.env)
-      return
-
-    def run(a: int, b: int) -> None:
-      """The rays of probes [a, b) of the chunk's groups."""
-      wp.launch(
-        kernel,
-        dim=(n, self.rays, b - a),
-        inputs=[inputs.geo, inputs.mats, lit, inputs.env, launch(a, b)],
-        device=self.device,
-      )
-
-    self.bands(kernel.module, run)
+    q = kernels.ProbeLaunch()
+    q.dirs, q.updates, q.gate, q.rep, q.nworld = self.dirs, self.updates, gate, g.rep, g.nworld
+    q.nray, q.spread = self.rays, math.sqrt(4.0 * math.pi / self.rays)
+    q.first_group, q.first, q.nprobe = first_group, 0, self.nprobe
+    q.ray_radiance, q.ray_sky, q.hits, q.portals = ray_radiance, ray_sky, hits, self.portals
+    inputs.rays(q, n * self.rays * self.nprobe, lit, inputs.env)
 
   def _bounce_chunk(self, hits: kernels.RayHits, gate: Gate, first_group: int, n: int) -> None:
     """Lights the hits of groups [first_group, first_group + n) again (`kernels.bounce_hits`)."""
@@ -881,7 +971,7 @@ class ProbeVolume:
       wp.launch(
         kernels.bounce_hits,
         dim=(n, b - a, self.rays),
-        inputs=[self.struct, self.dirs, hits, gate, g.rep, g.nworld, first_group, a],
+        inputs=[self.struct, self.dirs, hits, self.portals, self.updates, gate, g.rep, g.nworld, self.rays, first_group, a],
         outputs=[ray_radiance],
         device=self.device,
       )
@@ -906,9 +996,13 @@ class ProbeVolume:
           ray_radiance,
           ray_sky,
           self.irradiance_lobes,
+          self.portals,
+          self.dirs,
+          self.updates,
           gate,
           g.rep,
           g.nworld,
+          self.rays,
           first_group,
           a,
           hysteresis,
@@ -935,6 +1029,8 @@ class UpdateStep:
 
   hysteresis: weight of the previous irradiance (the maps are read by the probe hits: each update
   adds a bounce).
+  hysteresis_buf: optional (1,) device array overriding `hysteresis` on device (zero host syncs).
   """
 
   hysteresis: float
+  hysteresis_buf: wp.array[float, [1]] | None = None

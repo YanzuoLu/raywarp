@@ -51,7 +51,7 @@ def _materials(xml: str = _XML):
 
 def test_constants_follow_the_mapping_table():
   """rgba -> base color / opacity (BLEND below 1), specular s -> w = 4 s^2 at ior 1.5, shininess
-  -> roughness, reflectance -> ext.mirror, emission -> luminance with the rgb as color."""
+  -> roughness, emission -> luminance with the rgb as color."""
   mjm, (plain, glow, *_) = _materials()
   assert plain.name == "plain"
   np.testing.assert_allclose(plain.base_color, (0.2, 0.4, 0.6), rtol=1e-6)
@@ -61,7 +61,6 @@ def test_constants_follow_the_mapping_table():
   assert glow.ext.flags & MaterialFlags.DIELECTRIC_SPECULAR_LEVEL
   np.testing.assert_allclose(plain.specular_roughness, 0.75, rtol=1e-6)  # 1 - shininess
   assert plain.base_metalness == 0.0
-  assert plain.ext.mirror == float(mjm.mat_reflectance[0])
   assert plain.emission_luminance == 0.0
   np.testing.assert_allclose((glow.base_metalness, glow.specular_roughness), (0.7, 0.1), rtol=1e-6)
   assert glow.geometry_opacity == 0.5 and glow.ext.alpha_mode == AlphaMode.BLEND
@@ -115,6 +114,17 @@ def test_alpha_cutoff_outside_the_unit_range_is_rejected(value):
   assert cut.ext.alpha_mode == AlphaMode.BLEND
   with pytest.raises(ValueError, match="raywarp:alpha_cutoff:nothing"):
     _materials(_XML.replace("alpha_cutoff:cut", "alpha_cutoff:nothing"))
+
+
+def test_alpha_cutoff_of_an_attached_model():
+  """A model attached with a prefix keeps its cut-outs: the numeric `P` + "raywarp:alpha_cutoff:
+  cut" names material `Pcut` (the comparison lab's foliage, glTF models attached per prop)."""
+  parent = mujoco.MjSpec()
+  frame = parent.worldbody.add_frame()
+  parent.attach(mujoco.MjSpec.from_string(_XML), prefix="prop_", frame=frame)
+  mjm = parent.compile()
+  cut = openpbr_materials(mjm, LoadReport())[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_MATERIAL, "prop_cut")]
+  assert cut.ext.alpha_mode == AlphaMode.MASK and cut.ext.alpha_cutoff == 0.25
 
 
 def _derived(mats):
@@ -246,5 +256,5 @@ def test_a_model_without_materials_builds():
   with wp.ScopedDevice("cpu"):
     scene = rw.integrations.mujoco.scene(mjm, mjw.put_model(mjm))
   assert scene.tables["material.base_metalness"].shape == (1, 0)
-  assert not scene.capabilities.has_mirror and not scene.capabilities.alpha_cutout
+  assert not scene.capabilities.alpha_cutout
   assert "material.alpha_cutoff" not in scene.tables

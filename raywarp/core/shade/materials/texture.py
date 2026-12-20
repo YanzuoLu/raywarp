@@ -14,8 +14,10 @@ from typing import Final
 
 import warp as wp
 
-from raywarp._base.types import TEX_LAYOUT_IDENTITY, UV_MESH, MeshAdr, ShapeType, uv_xform
+from raywarp._base.types import TEX_LAYOUT_BC5_NORMAL, TEX_LAYOUT_IDENTITY, UV_MESH, MeshAdr, ShapeType, uv_xform
 from raywarp.core.kernels.abi import toggles
+from raywarp.core.kernels.generic import specialize
+from raywarp.core.shade.materials.octahedral import unpack_uv
 from raywarp.core.shade.materials.uv import (
   texture_box,
   texture_capsule,
@@ -148,6 +150,7 @@ def hfield_gradients(
   return wp.vec3(0.5 / wp.max(size[0], 1e-6), 0.0, 0.0), wp.vec3(0.0, -0.5 / wp.max(size[1], 1e-6), 0.0)
 
 
+@specialize
 def make_primitive_uv(instance_types: tuple[int, ...], bound: int):  # noqa: C901 (a static branch and shape gate per type)
   """Build MuJoCo's analytic UV mapping for the primitive types present.
 
@@ -222,7 +225,9 @@ def frame_from_uv_jacobian(
 ) -> tuple[wp.vec3, wp.vec3, float]:
   """Tangent (∂p/∂u), bitangent (∂p/∂v) and UV-per-length from the UV Jacobian on (t1, t2)."""
   det = du_dt[0] * dv_dt[1] - du_dt[1] * dv_dt[0]
-  inv = 1.0 / wp.where(wp.abs(det) > 1.0e-20, det, 1.0e-20)
+  inv = wp.float32(0.0)
+  if wp.abs(det) > 1.0e-20:
+    inv = 1.0 / det
   tangent = (t1 * dv_dt[1] - t2 * dv_dt[0]) * inv
   bitangent = (t2 * du_dt[0] - t1 * du_dt[1]) * inv
   # Isotropic footprint scale: square root of the UV area per unit surface area.
@@ -244,34 +249,36 @@ def affine_uv(
 def triangle_uvs(
   # Model:
   mesh_facetexcoord: wp.array1d[wp.vec3i],
-  mesh_texcoord: wp.array1d[wp.vec2],
+  mesh_texcoord: wp.array1d[wp.vec2s],
   # In:
-  mesh_texcoord_adr: int,
-  mesh_face_adr: int,
+  mesh: MeshAdr,
   adr: wp.vec2i,
   m: uv_xform,
   face_id: int,
 ) -> tuple[bool, wp.vec2, wp.vec2, wp.vec2]:
-  """(has UVs, the corner UVs) of a mesh face as an instance reads them (`mesh_texcoord_adr` /
-  `mesh_face_adr`: the mesh's first UV, -1 none, and first triangle).
+  """(has UVs, the corner UVs) of a mesh face as an instance reads them (`mesh`: the mesh's
+  addresses and per-set affine int16 UV ranges).
 
   `adr` / `m`: the instance's (texcoord address, corner row address) and UV transform when it has
   its own (`MeshInstance.texcoord`), else (UV_MESH, -): the mesh's UVs.
   """
   own = adr[0] != wp.static(UV_MESH)
-  tc_adr = mesh_texcoord_adr
-  row = mesh_face_adr + face_id
+  tc_adr = mesh.texcoord
+  row = mesh.face + face_id
+  uv_rng = mesh.uv_range
   if own:
     tc_adr = adr[0]
     row = adr[1] + face_id
+    if tc_adr != mesh.texcoord:
+      uv_rng = mesh.uv1_range
   if tc_adr < 0:
     return False, wp.vec2(0.0), wp.vec2(0.0), wp.vec2(0.0)
   tc = mesh_facetexcoord[row]
   if tc[0] < 0 or tc[1] < 0 or tc[2] < 0:
     return False, wp.vec2(0.0), wp.vec2(0.0), wp.vec2(0.0)
-  uv0 = mesh_texcoord[tc_adr + tc[0]]
-  uv1 = mesh_texcoord[tc_adr + tc[1]]
-  uv2 = mesh_texcoord[tc_adr + tc[2]]
+  uv0 = unpack_uv(mesh_texcoord[tc_adr + tc[0]], uv_rng)
+  uv1 = unpack_uv(mesh_texcoord[tc_adr + tc[1]], uv_rng)
+  uv2 = unpack_uv(mesh_texcoord[tc_adr + tc[2]], uv_rng)
   if own:
     uv0 = affine_uv(m, uv0)
     uv1 = affine_uv(m, uv1)
@@ -301,7 +308,9 @@ def triangle_frame(
   d1 = uv1 - uv0
   d2 = uv2 - uv0
   det = d1[0] * d2[1] - d2[0] * d1[1]
-  inv = 1.0 / wp.where(wp.abs(det) > 1.0e-20, det, 1.0e-20)
+  inv = wp.float32(0.0)
+  if wp.abs(det) > 1.0e-20:
+    inv = 1.0 / det
   tangent = (e1 * d2[1] - e2 * d1[1]) * inv
   bitangent = (e2 * d1[0] - e1 * d2[0]) * inv
   area = wp.length(wp.cross(e1, e2))
@@ -358,9 +367,116 @@ def texture_lod(
   uv_per_length: float,
   tex_size: wp.vec2,
 ) -> float:
-  """Mip level for a ray-cone footprint (world width at the hit, already divided by |n·d|)."""
-  texels = footprint * uv_per_length * wp.max(tex_size[0], tex_size[1])
+  """Mip level for a ray-cone footprint (world width at the hit, already divided by |n·d|),
+  using the geometric mean of texture dimensions so non-square maps are not over-blurred."""
+  texels = footprint * uv_per_length * wp.sqrt(wp.max(tex_size[0] * tex_size[1], 1.0))
   return wp.log2(wp.max(texels, 1.0e-8))
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+float4 r = tex2DLod<float4>(tex.tex, u, v, lod);
+return wp::vec4(r.x, r.y, r.z, r.w);
+#else
+using namespace wp;
+return texture_sample<vec4>(tex, u, v, lod);
+#endif
+""")
+def tex2d_lod_f4(
+  # Model:
+  tex: wp.Texture2D,
+  # In:
+  u: float,
+  v: float,
+  lod: float,
+) -> wp.vec4:
+  """Direct hardware `tex2DLod<float4>` on CUDA (no Warp runtime dtype-assert `vprintf`), CPU
+  software sampling fallback."""
+  ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+float4 r = tex2D<float4>(tex.tex, u, v);
+return wp::vec4(r.x, r.y, r.z, r.w);
+#else
+using namespace wp;
+return texture_sample<vec4>(tex, u, v, -1.0f);
+#endif
+""")
+def tex2d_f4(
+  # Model:
+  tex: wp.Texture2D,
+  # In:
+  u: float,
+  v: float,
+) -> wp.vec4:
+  """Direct hardware `tex2D<float4>` on CUDA (no Warp runtime dtype-assert `vprintf`), CPU
+  software sampling fallback."""
+  ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+float2 r = tex2D<float2>(tex.tex, u, v);
+return wp::vec2(r.x, r.y);
+#else
+using namespace wp;
+return texture_sample<vec2>(tex, u, v, -1.0f);
+#endif
+""")
+def tex2d_f2(
+  # Model:
+  tex: wp.Texture2D,
+  # In:
+  u: float,
+  v: float,
+) -> wp.vec2:
+  """Direct hardware `tex2D<float2>` on CUDA (no Warp runtime dtype-assert `vprintf`), CPU
+  software sampling fallback."""
+  ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+return tex2D<float>(tex.tex, u, v);
+#else
+using namespace wp;
+return texture_sample<float>(tex, u, v, -1.0f);
+#endif
+""")
+def tex2d_f1(
+  # Model:
+  tex: wp.Texture2D,
+  # In:
+  u: float,
+  v: float,
+) -> float:
+  """Direct hardware `tex2D<float>` on CUDA (no Warp runtime dtype-assert `vprintf`), CPU
+  software sampling fallback."""
+  ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+float4 r = tex3D<float4>(tex.tex, u, v, w);
+return wp::vec4(r.x, r.y, r.z, r.w);
+#else
+using namespace wp;
+return texture_sample<vec4>(tex, u, v, w, -1.0f);
+#endif
+""")
+def tex3d_f4(
+  # Model:
+  tex: wp.Texture3D,
+  # In:
+  u: float,
+  v: float,
+  w: float,
+) -> wp.vec4:
+  """Direct hardware `tex3D<float4>` on CUDA (no Warp runtime dtype-assert `vprintf`), CPU
+  software sampling fallback."""
+  ...
 
 
 @wp.func
@@ -372,7 +488,7 @@ def sample(
   lod: float,
 ) -> wp.vec4:
   """Texel at `uv` and mip level `lod` (bilinear, trilinear between levels)."""
-  return wp.texture_sample(tex, uv, dtype=wp.vec4, lod=wp.max(lod, 0.0))
+  return tex2d_lod_f4(tex, uv[0], uv[1], wp.max(lod, 0.0))
 
 
 @wp.func(inline=True)
@@ -396,9 +512,15 @@ def apply_layout(
   layout: int,
 ) -> wp.vec4:
   """The four read channels of a texel sampled from a texture of texel layout `layout`
-  (`types.TEX_LAYOUT_*`: stored channel or 1 per read channel)."""
+  (`types.TEX_LAYOUT_*`: stored channel or 1 per read channel, plus BC5 XY->Z normal reconstruction
+  when `TEX_LAYOUT_BC5_NORMAL` is set)."""
   if layout == wp.static(TEX_LAYOUT_IDENTITY):
     return texel
+  if (layout & wp.static(TEX_LAYOUT_BC5_NORMAL)) != 0:
+    nx = texel[0] * 2.0 - 1.0
+    ny = texel[1] * 2.0 - 1.0
+    nz = wp.sqrt(wp.max(1.0 - nx * nx - ny * ny, 0.0))
+    return wp.vec4(texel[0], texel[1], nz * 0.5 + 0.5, 1.0)
   out = wp.vec4(
     _read_channel(texel, layout & 7),
     _read_channel(texel, (layout >> 3) & 7),

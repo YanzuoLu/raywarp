@@ -57,14 +57,13 @@ def test_exr_grey_channel(tmp_path):
 
 
 def test_exr_without_the_openexr_package_is_rejected_at_probe(tmp_path, monkeypatch):
-  """Without OpenEXR: the probe fails (no decode scheduled) with its own report key, naming the
-  package."""
+  """Without OpenEXR: probing an EXR raises ImportError loudly naming OpenEXR and raywarp[usd]
+  (never silently turns the texture into a 1x1 mid-grey fallback)."""
   path = write_exr(tmp_path / "y.exr", np.ones((2, 2), np.float32), compression=3, names="Y")
   find_spec = importlib.util.find_spec
   monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == "OpenEXR" else find_spec(name, *a))
-  info = imaging.probe(imaging.ImageSource(path=str(path)))
-  assert imaging.report_key(info.error) == "texture.exr.openexr_missing"
-  assert "pip install openexr" in info.error
+  with pytest.raises(ImportError, match=r"OpenEXR.*raywarp\[usd\]"):
+    imaging.probe(imaging.ImageSource(path=str(path)))
 
 
 def _openexr_piz(path, pixels: np.ndarray) -> None:
@@ -161,3 +160,76 @@ def test_decode_linear_resamples_by_box_or_nearest():
   np.testing.assert_allclose(box[..., 0], values.reshape(2, 2, 2, 2).mean(axis=(1, 3)), atol=1e-3)
   nearest = imaging.decode_linear(source, 3, 2)
   np.testing.assert_allclose(nearest[..., 0], values[np.ix_([0, 2], [0, 1, 2])], atol=1e-3)
+
+
+def test_16bit_greyscale_png_preserves_precision(tmp_path: Path) -> None:
+  """A 16-bit greyscale PNG decodes as float32 in [0, 1], keeping >256 distinct levels (no 8-bit
+  quantization)."""
+  Image = pytest.importorskip("PIL.Image")
+  levels = np.linspace(0, 65535, 1024, dtype=np.uint16).reshape(32, 32)
+  path = tmp_path / "height16.png"
+  Image.fromarray(levels).save(path)
+  src = imaging.ImageSource(path=str(path), transfer="linear")
+  info = imaging.probe(src)
+  assert (info.width, info.height, info.channels, info.pixel) == (32, 32, 1, PixelType.F32)
+  base, error = imaging.decode_base(src, info)
+  assert not error and base.dtype == np.float32
+  assert len(np.unique(base)) == 1024
+  np.testing.assert_allclose(base[..., 0], levels.astype(np.float64) / 65535.0, atol=1e-6)
+  # Downscaling a 16-bit PNG also stays float32 and averages properly.
+  capped = imaging.ImageSource(path=str(path), max_size=16, transfer="linear")
+  cinfo = imaging.probe(capped)
+  assert (cinfo.width, cinfo.height, cinfo.pixel) == (16, 16, PixelType.F32)
+  cbase, cerror = imaging.decode_base(capped, cinfo)
+  assert not cerror and cbase.dtype == np.float32
+  np.testing.assert_allclose(cbase[..., 0], (levels / 65535.0).reshape(16, 2, 16, 2).mean(axis=(1, 3)), atol=1e-5)
+
+
+def test_udim_mixed_uint8_and_float_tiles_rescale_properly(tmp_path: Path) -> None:
+  """Mixing uint8 and float tiles in a UDIM set rescales by 1/255 or 255 instead of raw casting."""
+  Image = pytest.importorskip("PIL.Image")
+  p_u8 = tmp_path / "mix.1001.png"
+  p_u16 = tmp_path / "mix.1002.png"
+  Image.fromarray(np.full((4, 4), 128, np.uint8), "L").save(p_u8)
+  Image.fromarray(np.full((4, 4), 32768, np.uint16)).save(p_u16)
+  # Float atlas (tile 0 is 16-bit -> float32): uint8 tile 128 becomes 128/255 (~0.502), not 128.0.
+  udim_f = imaging.UdimSet(template=str(tmp_path / "mix.<UDIM>.png"), tiles=(((0, 0), str(p_u16)), ((1, 0), str(p_u8))), fill=(0, 0, 0, 1))
+  src_f = imaging.ImageSource(udim=udim_f, transfer="linear")
+  info_f = imaging.probe(src_f)
+  assert info_f.pixel == PixelType.F32
+  atlas_f, err_f = imaging.decode_base(src_f, info_f)
+  assert not err_f and atlas_f.dtype == np.float32
+  np.testing.assert_allclose(atlas_f[:, :4, 0], 32768.0 / 65535.0, atol=1e-5)
+  np.testing.assert_allclose(atlas_f[:, 4:, 0], 128.0 / 255.0, atol=1e-5)
+  # Uint8 atlas (first tile is 8-bit -> uint8): float tile 0.5 becomes 128, not 0.
+  udim_u = imaging.UdimSet(template=str(tmp_path / "mix.<UDIM>.png"), tiles=(((0, 0), str(p_u8)), ((1, 0), str(p_u16))), fill=(0, 0, 0, 1))
+  src_u = imaging.ImageSource(udim=udim_u, transfer="linear")
+  info_u = imaging.probe(src_u)
+  assert info_u.pixel == PixelType.U8
+  atlas_u, err_u = imaging.decode_base(src_u, info_u)
+  assert not err_u and atlas_u.dtype == np.uint8
+  np.testing.assert_array_equal(atlas_u[:, :4, 0], 128)
+  np.testing.assert_array_equal(atlas_u[:, 4:, 0], 128)
+
+
+def test_udim_probe_decode_work_and_bilinear_resize(tmp_path: Path) -> None:
+  """`_probe_udim` scales `decode_work` by the full atlas grid (`cols * rows`), and mismatched tile
+  sizes resample bilinearly instead of nearest-neighbor."""
+  Image = pytest.importorskip("PIL.Image")
+  t0 = tmp_path / "t.1001.png"
+  t1 = tmp_path / "t.1012.png"  # (u=1, v=1) -> 2 x 2 grid
+  Image.fromarray(np.full((4, 4, 3), 200, np.uint8), "RGB").save(t0)
+  # 2x2 tile with sharp 0|255 step: bilinear upscaling to 4x4 yields [0, 64, 191, 255].
+  step = np.zeros((2, 2, 3), np.uint8)
+  step[:, 1] = 255
+  Image.fromarray(step, "RGB").save(t1)
+  single = imaging.probe(imaging.ImageSource(path=str(t0), transfer="linear"))
+  udim = imaging.UdimSet(template=str(tmp_path / "t.<UDIM>.png"), tiles=(((0, 0), str(t0)), ((1, 1), str(t1))), fill=(0, 0, 0, 1))
+  src = imaging.ImageSource(udim=udim, transfer="linear")
+  info = imaging.probe(src)
+  assert (info.width, info.height) == (8, 8)
+  assert info.decode_work >= 4 * single.decode_work
+  atlas, err = imaging.decode_base(src, info)
+  assert not err
+  # Tile (1, 1) sits at top-right: rows [0:4], cols [4:8].
+  np.testing.assert_array_equal(atlas[0, 4:8, 0], [0, 64, 191, 255])

@@ -45,10 +45,10 @@ class StreamClient:
     sock = socket.create_connection((url.hostname or "127.0.0.1", url.port or 80), timeout=timeout)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     key = websocket.new_key()
-    query = f"?token={urllib.parse.quote(token)}" if token else ""
+    proto = f"Sec-WebSocket-Protocol: raywarp, raywarp-token.{token}\r\n" if token else ""
     request = (
-      f"GET /api/stream{query} HTTP/1.1\r\nHost: {url.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+      f"GET /api/stream HTTP/1.1\r\nHost: {url.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{proto}\r\n"
     )
     sock.sendall(request.encode())
     client = cls(sock)

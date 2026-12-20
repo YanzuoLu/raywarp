@@ -27,6 +27,7 @@ import warp as wp
 
 from raywarp._base.types import ProjectionType
 from raywarp.core.kernels.abi.structs import Lens, lens_coefficients
+from raywarp.core.trace.rays.camera import double_sphere_project
 from raywarp.core.trace.rays.projection import camera_window
 
 if TYPE_CHECKING:
@@ -35,10 +36,10 @@ if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray
   from raywarp.core.pipeline.cameras import CameraRig
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 # The lens model of each projection / distortion (`CameraInfo.models`).
-type LensModel = Literal["pinhole", "opencv", "kannala_brandt", "orthographic"]
+type LensModel = Literal["pinhole", "opencv", "kannala_brandt", "ftheta", "double_sphere", "orthographic"]
 
 
 @wp.func
@@ -47,20 +48,46 @@ def _intrinsics(
   lens: Lens,
   fovy: float,
   intrinsics: wp.vec4,
+  distortion: lens_coefficients,
   res: wp.vec2i,
 ) -> wp.mat33:
   """K in pixels of a camera (see the module doc): from its image window on the plane at
-  distance 1 (`projection.camera_window`; fisheye: `trace/rays/camera.fisheye_window`'s)."""
+  distance 1 (`projection.camera_window`; fisheye: `trace/rays/camera.fisheye_window`'s;
+  double_sphere: `trace/rays/camera.double_sphere_window`'s)."""
   w = float(res[0])
   h = float(res[1])
   window = wp.vec4(0.0)
-  if lens.projection == wp.static(int(ProjectionType.FISHEYE)) and lens.sensorsize[1] == 0.0:
+  if lens.projection == wp.static(int(ProjectionType.DOUBLE_SPHERE)) and lens.sensorsize[1] == 0.0:
+    xi = distortion[0]
+    alpha = distortion[1]
+    half = fovy * wp.static(wp.pi / 360.0)
+    proj, ok = double_sphere_project(xi, alpha, wp.vec3(0.0, wp.sin(half), -wp.cos(half)))
+    top = float(0.0)
+    if ok and proj[1] > 0.0:
+      top = proj[1]
+    elif alpha > 0.5 and alpha <= 1.0:
+      top = 1.0 / wp.sqrt(2.0 * alpha - 1.0)
+    else:
+      top = half
+    right = top * w / h
+    window = wp.vec4(-right, right, top, -top)
+  elif (
+    (
+      lens.projection == wp.static(int(ProjectionType.FISHEYE))
+      or lens.projection == wp.static(int(ProjectionType.FTHETA))
+    )
+    and lens.sensorsize[1] == 0.0
+  ):
     top = fovy * wp.static(wp.pi / 360.0)
     right = top * w / h
     window = wp.vec4(-right, right, top, -top)
   else:
     projection = lens.projection
-    if projection == wp.static(int(ProjectionType.FISHEYE)):
+    if (
+      projection == wp.static(int(ProjectionType.FISHEYE))
+      or projection == wp.static(int(ProjectionType.FTHETA))
+      or projection == wp.static(int(ProjectionType.DOUBLE_SPHERE))
+    ):
       projection = wp.static(int(ProjectionType.PERSPECTIVE))
     window = camera_window(projection, fovy, lens.sensorsize, intrinsics, res[0], res[1], 1.0)
   left, right, top, bottom = window[0], window[1], window[2], window[3]
@@ -93,8 +120,9 @@ def export(
   w, c = wp.tid()
   if skip[wp.min(w, skip.shape[0] - 1)]:
     return
-  k_out[w, c] = _intrinsics(lens[c], fovy[w % fovy.shape[0], c], intrinsics[w % intrinsics.shape[0], c], res[c])
-  coefficients_out[w, c] = distortion[w % distortion.shape[0], c]
+  dist = distortion[w % distortion.shape[0], c]
+  k_out[w, c] = _intrinsics(lens[c], fovy[w % fovy.shape[0], c], intrinsics[w % intrinsics.shape[0], c], dist, res[c])
+  coefficients_out[w, c] = dist
   r = rot[w, c]
   p = pos[w, c]
   # Columns x, -y, -z of the renderer's camera frame.
@@ -137,6 +165,10 @@ def models(rig: CameraRig, distorted: bool) -> tuple[LensModel, ...]:
   for spec in rig.specs:
     if spec.projection == "fisheye":
       out.append("kannala_brandt")
+    elif spec.projection == "ftheta":
+      out.append("ftheta")
+    elif spec.projection == "double_sphere":
+      out.append("double_sphere")
     elif spec.projection == "orthographic":
       out.append("orthographic")
     elif distorted or any(v != 0.0 for v in spec.distortion or ()):

@@ -1,5 +1,6 @@
-"""Big-scene fly-through: Intel's New Sponza (CC BY 4.0, the `sponza` benchmark scene) along its
-long axis, the camera drifting and looking around. Quality settings: 2 x 2 samples per pixel,
+"""Big-scene fly-through: Intel's New Sponza (CC BY 4.0, the `sponza` benchmark scene), the camera
+gliding 5 m forward from the scene's view down the courtyard, swaying and looking around (other
+scenes: along their bounds' long axis). Quality settings: 2 x 2 samples per pixel,
 soft shadows, probe GI, glossy reflections.
 
   python examples/demos/sponza_flythrough.py --worlds 1 --size 1280x720 --out sponza_flythrough.mp4
@@ -36,6 +37,21 @@ def path(lo: np.ndarray, hi: np.ndarray, t: float) -> tuple[np.ndarray, np.ndarr
   return eye, eye + ahead
 
 
+def glide(view: _common.View, t: float) -> tuple[np.ndarray, np.ndarray]:
+  """(eye, target) at `t` in [0, 1]: from `view`'s eye 5 m forward along its horizontal heading,
+  0.4 m of side sway, the heading turning +-12 degrees, the view's pitch kept."""
+  eye0, target0 = np.asarray(view[0], float), np.asarray(view[1], float)
+  ahead = target0 - eye0
+  heading = np.array([ahead[0], ahead[1], 0.0]) / math.hypot(ahead[0], ahead[1])
+  side = np.array([-heading[1], heading[0], 0.0])
+  s = 0.5 - 0.5 * math.cos(math.pi * t)  # eased start and stop
+  eye = eye0 + heading * 5.0 * s + side * 0.4 * math.sin(2 * math.pi * t)
+  yaw = math.radians(12.0) * math.sin(2 * math.pi * t + 0.6)
+  look = heading * math.cos(yaw) + side * math.sin(yaw)
+  pitch = ahead[2] / math.hypot(ahead[0], ahead[1])
+  return eye, eye + look + np.array([0.0, 0.0, pitch])
+
+
 def main(
   device: str = "cuda",
   worlds: int = 1,
@@ -45,7 +61,7 @@ def main(
   scene: str = "sponza",
 ) -> None:
   """Records the fly-through (every world on the same path, shifted in time)."""
-  file, _ = _common.scene_path(scene)
+  file, view = _common.scene_path(scene)
   host = _common.host_scene(file)
   box = bounds(host)
   if box is None:
@@ -63,7 +79,7 @@ def main(
     with _common.record(out, _common.rgb_of(r), cols) as rec:
       for f in range(frames):
         ts = [(f / frames + w / worlds) % 1.0 for w in range(worlds)]
-        poses = [_common.look_at(*path(box[0], box[1], t)) for t in ts]
+        poses = [_common.look_at(*(glide(view, t) if view else path(box[0], box[1], t))) for t in ts]
         r.camera_pose.assign(np.stack(poses)[:, None, :])
         r.render()
         rec.write(_common.rgb_of(r))

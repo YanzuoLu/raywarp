@@ -7,7 +7,7 @@ import shutil
 
 import numpy as np
 import pytest
-from rw_helpers import bind, new_stage, preview_material, quad, write_png
+from rw_helpers import bind, new_stage, preview_material, quad, write_exr, write_png
 from rw_helpers import material_named as material_of
 from rw_helpers import mdl_material as _mdl_shader
 
@@ -17,6 +17,7 @@ from pxr import Sdf, Usd, UsdGeom, UsdShade
 
 import raywarp as rw
 import raywarp.formats.usd
+from raywarp.core.pipeline.textures import formats
 from raywarp.formats.usd.materials.mdl.baker import ERROR
 from raywarp.formats.usd.materials.mdl.load import LIBRARY
 from raywarp.scene.images import colorspace
@@ -258,7 +259,7 @@ def test_unreal_mdl_body_is_evaluated(tmp_path, ue4):
   # The thresholded opacity mask bakes to 0 / 1 texels: a cut-out; two_sided is thin_walled.
   assert m.ext.alpha_mode == rw.scene.AlphaMode.MASK and m.texture(S.GEOMETRY_OPACITY) is not None
   assert m.geometry_thin_walled
-  assert m.ext.flags & rw.scene.MaterialFlags.SPECULAR_CURVE  # custom_curve_layer specular (F90 = s (1 - r))
+  assert m.ext.flags & rw.scene.MaterialFlags.DIELECTRIC_SPECULAR_LEVEL
   assert builder.report.counts["mdl.distilled"] == 1
 
 
@@ -484,7 +485,7 @@ def test_unreal_translucent_and_an_unknown_argument(tmp_path, ue4):
   # An unknown function does not compile: the material is ERROR, reported.
   assert material_of(builder, "/Looks/Odd").base_color == ERROR.base_color
   assert any(k.startswith("mdl.load_failed:MI_Odd") for k in builder.report.dropped)
-  assert glass.ext.flags & rw.scene.MaterialFlags.SPECULAR_CURVE
+  assert glass.ext.flags & rw.scene.MaterialFlags.DIELECTRIC_SPECULAR_LEVEL
 
 
 def test_unknown_mdl_material_is_an_error(tmp_path, sdk):
@@ -575,6 +576,64 @@ def test_udim_set_is_one_atlas_texture(tmp_path):
   np.testing.assert_array_equal(atlas[0, 7], (255, 255, 255, 255))
   np.testing.assert_array_equal(atlas[7, 0, :3], colors[1001])
   np.testing.assert_array_equal(atlas[7, 7, :3], colors[1002])
+
+
+def test_float_udim_set_is_one_half_float_atlas_in_its_color_space(tmp_path):
+  """A UDIM set of half-float OpenEXR tiles (Netflix ALab's `usd_full` materials: ACEScg) binds a
+  float16 atlas in the authored color space (it was dropped, `UsdUVTexture.udim.float_tiles`,
+  leaving every asset untextured); two nodes reading one set share one image (the first one's
+  fallback fills the empty cells); files of the directory that do not match the template are not
+  tiles."""
+  pytest.importorskip("OpenEXR")
+  stage = new_stage(tmp_path)
+  values = {1001: (0.25, 0.5, 2.0), 1012: (1.5, 0.125, 0.0)}
+  for tile, rgb in values.items():
+    write_exr(tmp_path / f"base.{tile}.exr", np.full((4, 4, 4), (*rgb, 1.0), np.float32))
+  write_exr(tmp_path / "base.1001.backup.exr", np.zeros((4, 4, 4), np.float32))
+  write_exr(tmp_path / "other.1002.exr", np.zeros((4, 4, 4), np.float32))
+  (tmp_path / "sub").mkdir()
+  # Two readers of one set, spelled differently, with different fallbacks: one atlas.
+  for name, file, fallback in (("A", "./base.<UDIM>.exr", (0, 0, 0, 1)), ("B", "./sub/../base.<UDIM>.exr", (1, 0, 1, 1))):
+    mat, shader = preview_material(stage, f"/Looks/{name}")
+    tex = uv_texture(stage, f"/Looks/{name}/Tex", file, fallback=(Sdf.ValueTypeNames.Float4, fallback))
+    tex.GetInput("file").GetAttr().SetColorSpace("ACEScg")
+    shader.GetInput("diffuseColor").ConnectToSource(tex.ConnectableAPI(), "rgb")
+    bind(quad(stage, f"/Q{name}"), mat)
+  builder = rw.formats.usd.read(stage)
+  assert not any("udim" in k for k in builder.report.dropped)
+  b = material_of(builder, "/Looks/A").texture(S.BASE_COLOR)
+  assert b.texture == material_of(builder, "/Looks/B").texture(S.BASE_COLOR).texture
+  np.testing.assert_allclose(b.uv_xform, [[0.5, 0, 0], [0, 0.5, 0]])  # 2 x 2 grid: 1001, 1012
+  scene = builder.build()
+  images, tex_image = scene.images, int(scene.textures.image[b.texture])
+  assert len(images.paths) == 1 and images.paths[0].endswith("base.<UDIM>.exr")
+  assert int(scene.textures.colorspace[b.texture]) == colorspace.code(colorspace.ColorSpace.LIN_AP1)
+  assert rw.scene.PixelType(int(images.pixel[tex_image])) == rw.scene.PixelType.F16
+  start = int(images.offset[tex_image])
+  atlas = images.data[start : start + 8 * 8 * 4 * 2].view(np.float16).reshape(8, 8, 4)
+  np.testing.assert_array_equal(atlas[7, 0, :3], np.asarray(values[1001], np.float16))  # u 0, v 0: bottom left
+  np.testing.assert_array_equal(atlas[0, 4, :3], np.asarray(values[1012], np.float16))  # u 1, v 1: top right
+  np.testing.assert_array_equal(atlas[0, 0], np.asarray((0.0, 0.0, 0.0, 1.0), np.float16))  # 1011: the fallback
+  np.testing.assert_array_equal(atlas[7, 7], np.asarray((0.0, 0.0, 0.0, 1.0), np.float16))  # 1002: other.* is not a tile
+
+
+def test_udim_atlas_fits_the_texture_size_cap(tmp_path):
+  """The size cap applies to the whole atlas: a 3 x 1 set of 8 x 8 tiles under a 12-texel cap is
+  stored with every tile halved to 4 x 4 (12 x 4), each tile's mean kept."""
+  stage = new_stage(tmp_path)
+  for k, grey in enumerate((0, 128, 255)):
+    write_png(tmp_path / f"t.{1001 + k}.png", np.full((8, 8, 3), grey, np.uint8))
+  mat, shader = preview_material(stage, "/Looks/M")
+  tex = uv_texture(stage, "/Looks/M/Tex", "./t.<UDIM>.png", sourceColorSpace=(Sdf.ValueTypeNames.Token, "raw"))
+  shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).ConnectToSource(tex.ConnectableAPI(), "r")
+  bind(quad(stage, "/Q"), mat)
+  scene = rw.formats.usd.read(stage, options=rw.SceneOptions(textures=formats.TextureStorage(max_size=12))).build()
+  images = scene.images
+  assert (int(images.width[0]), int(images.height[0])) == (12, 4)
+  start = int(images.offset[0])
+  c = int(images.channels[0])
+  atlas = images.data[start : start + 12 * 4 * c].reshape(4, 12, c)
+  assert [int(atlas[0, 4 * k, 0]) for k in range(3)] == [0, 128, 255]
 
 
 def test_unresolved_uv_texture_file_is_reported_and_takes_its_fallback(tmp_path):

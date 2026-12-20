@@ -9,13 +9,17 @@ values.
 from __future__ import annotations
 
 import enum
+import importlib as _importlib
 from typing import TYPE_CHECKING, Final, NewType
 
 import numpy as np
-import warp as wp
 
 if TYPE_CHECKING:
   from raywarp._base.dims import AnyRank
+  from raywarp._base.warp_types import MaterialUvMapping as MaterialUvMapping
+  from raywarp._base.warp_types import MeshAdr as MeshAdr
+  from raywarp._base.warp_types import tex_affine as tex_affine
+  from raywarp._base.warp_types import uv_xform as uv_xform
 
 # Slot of a Renderer camera (`Renderer.cameras`, which also holds free cameras): not a scene table
 # row (`scene/model/types.py`).
@@ -94,13 +98,16 @@ DEFAULT_MATERIAL_PARAMS: Final = (0.0, 0.5, 0.5)
 
 
 class ProjectionType(enum.IntEnum):
-  """Camera projections (FISHEYE is ours, after MuJoCo's two): a pinhole (with OpenCV's
-  radial-tangential distortion), a parallel projection, and the Kannala-Brandt fisheye model of
-  OpenCV's `cv::fisheye` (an equidistant f-theta lens without coefficients)."""
+  """Camera projections (`FISHEYE`, `FTHETA` and `DOUBLE_SPHERE` follow MuJoCo's two): a pinhole
+  (with OpenCV's radial-tangential-thin-prism distortion), a parallel projection, OpenCV's
+  Kannala-Brandt fisheye (`cv::fisheye`), NVIDIA/3DGRUT 6th-order polynomial f-theta (`FTHETA`),
+  and Usenko et al. (2018) closed-form Double Sphere (`DOUBLE_SPHERE`)."""
 
   PERSPECTIVE = 0
   ORTHOGRAPHIC = 1
   FISHEYE = 2
+  FTHETA = 3
+  DOUBLE_SPHERE = 4
 
 
 class TexRole(enum.IntEnum):
@@ -121,7 +128,7 @@ class TexRole(enum.IntEnum):
   ANISOTROPY = 11  # x: the anisotropy strength factor
   FUZZ = 12  # rgb: the fuzz color factor, a: the fuzz roughness factor
   COAT_NORMAL = 13  # tangent-space normal map of the coat
-  DETAIL_NORMAL = 14  # tangent-space detail normal map (RNM over NORMAL; own UV transform)
+  SPECULAR_COLOR = 14  # rgb: OpenPBR F82-tint / dielectric specular tint map
 
 
 NTEXROLE: Final = 10  # the fixed MuJoCo-compatible prefix (also the untextured-OpenPBR width)
@@ -129,75 +136,39 @@ NOPENPBR_TEXROLE: Final = 11
 NLAYERED_TEXROLE: Final = 15
 
 
-# A 2D affine map (2 x 3): texture coordinates of a mesh instance's UVs, uv' = M (u, v, 1).
-uv_xform = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
-
-
-@wp.struct
-class MeshAdr:
-  """Where mesh m's rows start in the shared mesh pools (`Meshes.adr`, one entry per mesh: one
-  launch-parameter array instead of five).
-
-  Attributes:
-    vert: its first vertex (`mesh_vert`); face: its first triangle (`mesh_face` and the corner
-      tables aligned with it); normal: its first normal (`mesh_normal`, -1: none); color: its
-      first vertex color (`mesh_color`, -1: none); texcoord: its first UV (`mesh_texcoord`, -1:
-      none).
-  """
-
-  vert: wp.int32
-  face: wp.int32
-  normal: wp.int32
-  color: wp.int32
-  texcoord: wp.int32
-
-
-@wp.struct
-class MaterialUvMapping:
-  """Authored mesh UV set and residual affine transform of one material."""
-
-  uv_set: int
-  xform: uv_xform
-
-
 # `MeshInstances.texcoord` of an instance that reads its mesh's own UVs (set 0, no transform).
 UV_MESH: Final = -2
 # The identity UV transform (2 x 3: [linear | offset]).
 UV_IDENTITY: Final = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], np.float32)
+UV_IDENTITY.setflags(write=False)
 
-# A material's texel map of one texture role (2 x 4 rows: scale, bias):
-# texel' = scale * texel + bias per channel (`material.tex_affine`: tints, UsdUVTexture scale
-# / bias, occlusion strength, normal scale, emissive color, contrast; the core textures hold only
-# the selected channels). Texture variation without copies is one vec4 per material
-# (`material.tex_variation`: u offset, v offset, UV rotation [rad] about the texture's center, hue
-# rotation [rad] of the color roles), per material or per world
-# (`PerWorld(material=["tex_variation"])`, `rw.randomize`).
-tex_affine = wp.types.matrix(shape=(2, 4), dtype=wp.float32)
-# The identity texel map.
+# The identity texel map (2 x 4 rows: scale, bias; Warp matrix type `tex_affine` lives in
+# `raywarp._base.warp_types` and is lazily re-exported here).
 TEX_IDENTITY: Final = np.array([[1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]], np.float32)
+TEX_IDENTITY.setflags(write=False)
 
 # A core texture's texel layout (`pipeline/textures/formats.pack_channels`,
 # `shade/materials/texture.apply_layout`): bits 3k..3k+2 give read channel k's stored channel (0-3)
-# or TEX_LAYOUT_ONE (the constant 1).
+# or TEX_LAYOUT_ONE (the constant 1); bit 12 flags BC5 XY normal maps needing Z reconstruction.
 TEX_LAYOUT_ONE: Final = 4
 TEX_LAYOUT_IDENTITY: Final = 0 | (1 << 3) | (2 << 6) | (3 << 9)
+TEX_LAYOUT_BC5_NORMAL: Final = 1 << 12
 
 
 # Bits of `GeometryFields.instance_twosided`: never back-face culled (USD doubleSided); a closed
 # see-through pane (a closed alpha-blended shape, not glass: single-sided, its exit face culled,
-# its entry face composites both faces, `kernels/layer._folded`).
+# its entry face composites both faces, `kernels/layer._folded`); casting no shadow (USD
+# `primvars:doNotCastShadows`: shadow rays pass it, camera, reflection and GI probe rays see it;
+# the same in every world).
 TWO_SIDED: Final = 1
 CLOSED_PANE: Final = 2
+NO_SHADOW: Final = 4
 
 
 class ShadingFlag(enum.IntFlag):
   """Bits of the `instance.shading` table (host scenes; absent = 0).
 
   Attributes:
-    SPECULAR_CURVE: Unreal / OmniUe4Base specular (`df::custom_curve_layer`): dielectric F0 =
-      0.08 x level (stored as reflectance sqrt(level / 2), so 0.16 r^2 still gives F0) and F90 =
-      level x (1 - roughness) instead of 1; the metallic lobe reflects the base color at every
-      angle (F90 = F0).
     TRANSMISSIVE: the material transmits light (glTF KHR_materials_transmission, OmniGlass;
       a thin translucent layer in the core): its specular, and its diffuse lobe weighted by its
       opacity 1 - t (OpenPBR's diffuse / transmission mix; `make_shading_lobes`). Alpha-blended
@@ -226,7 +197,6 @@ class ShadingFlag(enum.IntFlag):
   roughness quantized to 0-255 (a weight of 0: no coat).
   """
 
-  SPECULAR_CURVE = 1
   TRANSMISSIVE = 2
   VERTEX_COLOR = 4
   DIELECTRIC_SPECULAR_LEVEL = 8
@@ -243,13 +213,17 @@ class LayerFlag(enum.IntFlag):
       albedo-scaled lerp(1, T (1 - E_coat), C) (without it: glTF's 1 - C F(LoH), F0 0.04).
     COAT_BASE_NORMAL: the coat reflects about the base's mapped normal (MaterialFlags).
     COAT_NORMAL_MAP: the material binds `geometry_coat_normal` (TexRole.COAT_NORMAL).
-    DETAIL_NORMAL: the material binds `geometry_detail_normal` (TexRole.DETAIL_NORMAL).
+    THIN_WALLED: thin-walled foliage / leaf translucency (back-lit diffuse + back-side shadow).
+    SPECULAR_COLOR: OpenPBR F82-tint edge color on metals / tinted dielectric F0.
+    SUBSURFACE: separable Burley subsurface scattering active on the material.
   """
 
   COAT_OPENPBR = 1
   COAT_BASE_NORMAL = 2
   COAT_NORMAL_MAP = 4
-  DETAIL_NORMAL = 8
+  THIN_WALLED = 16
+  SPECULAR_COLOR = 32
+  SUBSURFACE = 64
 
 
 # instance.shading: the clearcoat layer's weight and roughness bytes (ShadingFlag).
@@ -277,12 +251,15 @@ class ToneMapper(enum.IntEnum):
     CLAMP: no tone mapping, clamp to [0, 1].
     ACES_RTX: Omniverse RTX's "acesApproximation" (Narkowicz's fit), using the same
       L / 2^EV100 exposure convention as every other curve.
+    AGX: Troy Sobotka / Blender 4.0+ AgX (inset matrix, log2 sigmoid, outset matrix),
+      clean highlight desaturation without ACES blue-to-purple skew.
   """
 
   PBR_NEUTRAL = 0
   ACES = 1
   CLAMP = 2
   ACES_RTX = 3
+  AGX = 4
 
 
 class RenderOrder(enum.IntEnum):
@@ -329,3 +306,22 @@ OPTICS_ROWS: Final = 1
 # component MEDIUM_IOR; 0: thin-walled).
 ROW_MEDIUM: Final = 0
 MEDIUM_IOR: Final = 3
+
+# Warp struct / matrix types lazily imported on first access so `import raywarp.settings` and
+# `import raywarp.scene` never trigger `import warp`.
+_WARP_TYPES: Final = frozenset({"MaterialUvMapping", "MeshAdr", "tex_affine", "uv_xform"})
+
+
+def __getattr__(name: str) -> object:
+  """Lazily imports Warp struct/matrix types from `raywarp._base.warp_types` (PEP 562)."""
+  if name in _WARP_TYPES:
+    mod = _importlib.import_module("raywarp._base.warp_types")
+    value = getattr(mod, name)
+    globals()[name] = value
+    return value
+  raise AttributeError(f"module 'raywarp._base.types' has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+  """Module names including lazily exported Warp types (PEP 562)."""
+  return sorted({*globals(), *_WARP_TYPES})

@@ -77,6 +77,10 @@ class Features:
   # IES photometric profiles (shade/lights/ies.py): some light has one (profiled area lights are
   # shaded in their point form).
   ies: bool
+  # Textured RectLights (Heitz-Hill LTC) and SpotLight gobos (`Light.tex_id >= 0`).
+  textured_lights: bool = False
+  # UsdLux 64-bit lightLink / shadowLink masks (`LightExtras.linking_active`).
+  light_linking: bool = False
   shadows: bool
   shadow_samples: int
   budget: int
@@ -109,9 +113,6 @@ class Features:
   # off only where a build does not read them (`canonical`: unlit and geometry-only builds).
   specular_aa: bool
   vertex_normals: bool
-  # Materials carry a MuJoCo mirror reflectance (`Materials.material_mirror`): their specular F0
-  # (`evaluate.mirror_reflectance`), reflected by the glossy reflection rays like every lobe.
-  reflection: bool
   transparency: bool
   mesh_frames: bool
   # Per-instance UV transforms and UV sets (GeometryFields.mesh_instance).
@@ -124,7 +125,7 @@ class Features:
   motion: bool
   # Irradiance probe GI (core/shade/gi/).
   gi: bool
-  # Traced glossy reflections (core/kernels/reflections.py); 0: off (the megakernel without them).
+  # Traced glossy reflections (core/kernels/reflections.py); 0: off (render kernels without them).
   glossy: int
   # Shadow rays at reflection hits: 0 none, 1 directional lights (settings.REFLECTION_SHADOWS).
   reflection_shadows: int
@@ -150,9 +151,6 @@ class Features:
   # where a renderer declares `instance.material` or `material.specular_ior` per world in a scene
   # where that choice can change them (`world_optics.switched`).
   world_optics: bool
-  # Material model (core ShadingFlag): Unreal specular curve. Reflection rays skip the emission of
-  # emissive panels that are also (area) lights.
-  specular_curve: bool
   # The material carrier holds the OpenPBR specular weight and the specular models
   # (`material.material_type`), for materials whose reflectance derives from them (`resolve.py`).
   specular_weight: bool
@@ -204,19 +202,16 @@ class Features:
   glass_shapes: bool
   # The layered lobes (`LayeredMaterials`, `shade/materials/layers.py`): anisotropic GGX, the fuzz
   # (Charlie) layer with the cloth wrap, the OpenPBR coat (own IOR, color, darkening, albedo-scaled
-  # base), the coat's own normal (map, unmapped or the base's) and its map, the detail normal map
-  # (RNM), and the layered texture roles (anisotropy strength, fuzz color / roughness).
+  # base), the coat's own normal (map, unmapped or the base's) and its map, and the layered texture
+  # roles (anisotropy strength, fuzz color / roughness).
   specular_anisotropy: bool
   fuzz: bool
   coat_layer: bool
   coat_normal: bool
   coat_normal_map: bool
-  detail_normal: bool
   layered_maps: bool
   # Normal-mapped specular fades below the geometric horizon (Filament listing 39).
   horizon_fade: bool
-  # Light-cost counters (performance.counters, kernels/abi/counters.py): a debug build.
-  counters: bool
   # A tier variant reading the shadows' sampling at run time (`tiers.SAMPLED`,
   # `toggles.SOFT_SHADOWS`: the samples, the sun disc's pattern and the area-light targets the
   # launch's where they differ).
@@ -230,12 +225,12 @@ class Features:
   switches: int
   # The bound bits (`kernels/abi/toggles.py`): what the build compiles in and reads from its build
   # word, which an OptiX module binds (`trace/optix/device/params.bound_words`) and a software
-  # megakernel module defines (`toggles.DEFINED`); 0: none.
+  # render module defines (`toggles.DEFINED`); 0: none.
   bound: int = 0
-  # A software build's word (`tiers.word`): the bound classes its megakernel modules compile on
+  # A software build's word (`tiers.word`): the bound classes its render modules compile on
   # (`toggles.preamble`; the served class set, `tiers.served`). 0 on OptiX (a value per module).
   word: int = 0
-  # A software build's output word (`output_layout.OutputLayout.word`), which its megakernel
+  # A software build's output word (`output_layout.OutputLayout.word`), which its render
   # modules define (`toggles.preamble`, `out_on`). 0 on OptiX (a value per module).
   out_word: int = 0
   # A tier build resolved without the scene (`core/build/variants/tiers.py` SCENE_FREE): its OptiX
@@ -252,7 +247,7 @@ class Features:
   @property
   def layered(self) -> bool:
     """Whether the material carrier is `LayeredMaterials` (a layered lobe is compiled in)."""
-    return self.specular_anisotropy or self.fuzz or self.coat_layer or self.coat_normal or self.detail_normal
+    return self.specular_anisotropy or self.fuzz or self.coat_layer or self.coat_normal
 
   @property
   def history(self) -> bool:
@@ -307,6 +302,8 @@ class LightFeatures(TypedDict):
   nlight: int
   has_spot: bool
   ies: bool
+  textured_lights: bool
+  light_linking: bool
   culling: bool
   light_cap: int
   hit_light_cap: int
@@ -355,7 +352,6 @@ class LayerFeatures(TypedDict):
   coat_layer: bool
   coat_normal: bool
   coat_normal_map: bool
-  detail_normal: bool
   layered_maps: bool
   horizon_fade: bool
 
@@ -363,7 +359,6 @@ class LayerFeatures(TypedDict):
 class MaterialFeatures(TypedDict):
   """`Features` fields of the material capabilities (`resolve._materials`)."""
 
-  reflection: bool
   uv_maps: bool
   live_material_uv: bool
   world_uv: bool
@@ -371,7 +366,6 @@ class MaterialFeatures(TypedDict):
   diffuse_roughness: bool
   clearcoat: bool
   specular_weight: bool
-  specular_curve: bool
   transmissive: bool
   refraction: bool
   glass_shapes: bool

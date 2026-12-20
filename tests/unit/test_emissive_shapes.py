@@ -388,3 +388,61 @@ def test_world_projected_emission_texture_is_factor_only():
   derived = host_lights.derive_lights(lit.lights)
   np.testing.assert_allclose(derived.radiance[:, 0], [500.0], rtol=1e-6)
   assert lit.report.approximated["emissive_light.texture(factor only)"] == 1
+
+
+def _closed_box_mesh(hx: float, hy: float, hz: float) -> tuple[np.ndarray, np.ndarray]:
+  """Closed outward-facing unit-box mesh with half-extents `(hx, hy, hz)` (12 triangles)."""
+  pts = np.array(
+    [
+      [-hx, -hy, -hz],
+      [hx, -hy, -hz],
+      [hx, hy, -hz],
+      [-hx, hy, -hz],
+      [-hx, -hy, hz],
+      [hx, -hy, hz],
+      [hx, hy, hz],
+      [-hx, hy, hz],
+    ],
+    dtype=np.float32,
+  )
+  tris = np.array(
+    [
+      [0, 2, 1],
+      [0, 3, 2],  # -z
+      [4, 5, 6],
+      [4, 6, 7],  # +z
+      [0, 1, 5],
+      [0, 5, 4],  # -y
+      [3, 6, 2],
+      [3, 7, 6],  # +y
+      [0, 4, 7],
+      [0, 7, 3],  # -x
+      [1, 2, 6],
+      [1, 6, 5],  # +x
+    ],
+    dtype=np.int32,
+  )
+  return pts, tris
+
+
+def test_closed_emissive_mesh_box_extracts_panel_lights_and_rejects_open_housing():
+  """Closed rectangular emissive meshes thicker than `max_thickness` (e.g. a 4 cm Blender ceiling
+  panel exported as a triangle mesh) extract into `RectLight` faces with exact radiance, while an
+  open 5-sided housing is rejected by `mesh_box`."""
+  pts, tris = _closed_box_mesh(0.6, 0.4, 0.02)  # 1.2 x 0.8 x 0.04 m closed panel (thickness = 4 cm > 2 cm)
+  faces = shapes.mesh_box(pts.astype(np.float64), tris.astype(np.int64), min_fill=0.85)
+  # Two 1.2x0.8 main faces + two 1.2x0.04 long edges (>= 2% power); short 0.8x0.04 edges omitted.
+  assert len(faces) == 4
+
+  # Dropping one face (open 5-sided housing) must be rejected by `mesh_box`.
+  open_faces = shapes.mesh_box(pts.astype(np.float64), tris[2:].astype(np.int64), min_fill=0.85)
+  assert open_faces == []
+
+  # End-to-end panel light extraction on the 4 cm ceiling panel mesh produces real RectLights.
+  b = rw.SceneBuilder()
+  mesh = b.add_mesh(pts, tris)
+  b.add_instance("mesh", mesh=mesh, xform=np.c_[np.eye(3), [0, 0, 2.9]], material=_glow(b))
+  lit = _panel_lights(b.build())
+  assert len(lit.kind) == 4
+  assert set(lit.kind.tolist()) == {LightKind.RECT}
+  np.testing.assert_allclose(lit.radiance[:, 0], 500.0, rtol=1e-5)

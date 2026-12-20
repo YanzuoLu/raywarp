@@ -26,7 +26,7 @@ import warp as wp
 # The Warp release families (major.minor) whose private contracts were verified; the package caps
 # warp-lang below the family after the last one.
 # 1.19 is excluded: its float32 texture sampling is 36-46 % slower on sm_120 (warp#2258).
-VALIDATED_WARP: Final = ("1.18",)
+VALIDATED_WARP: Final = ("1.18", "1.20")
 
 
 def require_compatible() -> None:
@@ -56,20 +56,105 @@ _PREAMBLE: Final = r"""
 namespace mjpbr {
 static_assert(sizeof(wp::BVHPackedNodeHalf) == 16,
               "raywarp requires the validated Warp packed BVH node contract");
-// One active unordered Walk per thread. Its scene-candidate calls may enter Warp mesh queries,
-// whose stacks have separate storage; no candidate recursively enters another scene Walk.
-// Match Warp's depth-major shared layout, capped at 16 KiB. A public Warp BVH query in the
-// same kernel then uses another <=16 KiB, leaving room below CUDA's 48 KiB static limit.
-// At larger blocks our local fallback leaves that shared budget to upstream query storage.
-CUDA_CALLABLE inline int& unordered_stack_slot(int* local, int depth) {
+// One active scene Walk (unordered or ordered) per thread. Its scene-candidate calls may enter
+// Warp mesh queries, whose stacks have separate storage; no candidate recursively enters another
+// scene Walk. Sharing one 32-bit node stack between unordered and ordered traversals saves 8 KiB
+// of static SMEM in kernels that run both (e.g. inline primary + shadow traversal).
+// Depth-major CUDA shared stacks (24 levels in SMEM + local overflow for depths 24..31):
+// - blocks <= 64 (the mesh / wavefront / inline-fast default): shared `node` (6 KiB, 32-bit packed
+//   ref, zero 64-bit bank conflicts) + FP16 round-down `t` (3 KiB, `cvt.rm.f16.f32`) = 9 KiB
+//   (+ 256 B Warp runtime = 9.25 KiB <= 10 KiB aligned -> 10 blocks/SM = 20 warps = 41.7% FULL
+//   occupancy on sm_86/sm_89 100 KiB SMEM, vs 12.25 KiB -> 13 KiB aligned -> 7 blocks = 29.2%);
+// - 64 < blocks <= 128: both `node` (12 KiB) and FP16 `t` (6 KiB) fit in 18 KiB SMEM;
+// - depths 24..31 (pathological >16M-prim / degenerate SAH trees), blocks > 128, and CPU fall back
+//   transparently to `local[depth]`.
+#ifndef MJPBR_SMEM_STACK_DEPTH
+#define MJPBR_SMEM_STACK_DEPTH 24
+#endif
+CUDA_CALLABLE inline int& scene_node_stack_slot(int* local, int depth) {
 #if defined(__CUDA_ARCH__) && WP_TILE_BLOCK_DIM <= 128
-  __shared__ int stack[32 * WP_TILE_BLOCK_DIM];
+  if (depth < MJPBR_SMEM_STACK_DEPTH) {
+    __shared__ int stack[MJPBR_SMEM_STACK_DEPTH * WP_TILE_BLOCK_DIM];
+    const int thread = int(threadIdx.x) + int(blockDim.x)
+        * (int(threadIdx.y) + int(blockDim.y) * int(threadIdx.z));
+    return stack[depth * WP_TILE_BLOCK_DIM + thread];
+  }
+#endif
+  return local[depth];
+}
+CUDA_CALLABLE inline int& unordered_stack_slot(int* local, int depth) {
+  return scene_node_stack_slot(local, depth);
+}
+CUDA_CALLABLE inline int& ordered_node_slot(int* local, int depth) {
+  return scene_node_stack_slot(local, depth);
+}
+#if defined(__CUDA_ARCH__) && WP_TILE_BLOCK_DIM <= 128
+// Conservative FP16 round-down (`cvt.rm.f16.f32`) for ordered BVH entry distances:
+// `decode(encode(t)) <= t` always holds (clamped at 65504.0f so far distances never false-cull),
+// cutting ordered `t` SMEM to 3 KiB at block_dim=64 (6 KiB at block_dim=128).
+CUDA_CALLABLE inline unsigned short encode_tmin_fp16_rd(float t) {
+  const float clamped = fminf(fmaxf(t, 0.0f), 65504.0f);
+  unsigned short h;
+  asm("cvt.rm.f16.f32 %0, %1;" : "=h"(h) : "f"(clamped));
+  return h;
+}
+CUDA_CALLABLE inline float decode_tmin_fp16_rd(unsigned short h) {
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+  return f;
+}
+CUDA_CALLABLE inline unsigned short& ordered_t_smem_slot(int depth) {
+  __shared__ unsigned short stack[MJPBR_SMEM_STACK_DEPTH * WP_TILE_BLOCK_DIM];
   const int thread = int(threadIdx.x) + int(blockDim.x)
       * (int(threadIdx.y) + int(blockDim.y) * int(threadIdx.z));
   return stack[depth * WP_TILE_BLOCK_DIM + thread];
-#else
-  return local[depth];
+}
 #endif
+CUDA_CALLABLE inline float ordered_t_load(const float* local, int depth) {
+#if defined(__CUDA_ARCH__) && WP_TILE_BLOCK_DIM <= 128
+  if (depth < MJPBR_SMEM_STACK_DEPTH) {
+    return decode_tmin_fp16_rd(ordered_t_smem_slot(depth));
+  }
+#endif
+  return local[depth];
+}
+CUDA_CALLABLE inline void ordered_t_write(float* local, int depth, float value) {
+#if defined(__CUDA_ARCH__) && WP_TILE_BLOCK_DIM <= 128
+  if (depth < MJPBR_SMEM_STACK_DEPTH) {
+    ordered_t_smem_slot(depth) = encode_tmin_fp16_rd(value);
+    return;
+  }
+#endif
+  local[depth] = value;
+}
+// Compact 32-bit ordered-traversal node reference:
+// - bit 31 == 0: inner node index `left` (0 .. 2^31 - 1).
+// - bit 31 == 1, bit 30 == 0: inline leaf with `count = ((ref >> 26) & 0xF) + 1` in [1, 16] and
+//   `left = ref & 0x03FFFFFF` (< 67M primitives), zero memory reads on pop.
+// - bit 31 == 1, bit 30 == 1: indirect leaf storing `child_slot >> 1`; pop loads `[left, right)`
+//   from `halves[(ref & 0x3FFFFFFF) << 1]` (handles >16-prim, empty, or >=67M-prim leaves).
+CUDA_CALLABLE inline int pack_ordered_ref(int left, int right, int leaf, int child_slot) {
+  if (!leaf) return left;
+  const int count = right - left;
+  if (count >= 1 && count <= 16 && (unsigned int)left < 0x04000000u) {
+    return (int)(0x80000000u | ((unsigned int)(count - 1) << 26) | (unsigned int)left);
+  }
+  return (int)(0xC0000000u | ((unsigned int)(child_slot >> 1) & 0x3FFFFFFFu));
+}
+CUDA_CALLABLE inline int ordered_ref_is_leaf(int ref) { return ref < 0 ? 1 : 0; }
+CUDA_CALLABLE inline int ordered_ref_left(wp::uint64 halves, int ref) {
+  if (ref >= 0) return ref;
+  const unsigned int u = (unsigned int)ref;
+  if ((u & 0x40000000u) == 0u) return (int)(u & 0x03FFFFFFu);
+  const int slot = (int)((u & 0x3FFFFFFFu) << 1);
+  return int(((const wp::BVHPackedNodeHalf*)halves)[slot].i);
+}
+CUDA_CALLABLE inline int ordered_ref_right(wp::uint64 halves, int ref) {
+  if (ref >= 0) return 0;
+  const unsigned int u = (unsigned int)ref;
+  if ((u & 0x40000000u) == 0u) return (int)((u & 0x03FFFFFFu) + ((u >> 26) & 0xFu) + 1u);
+  const int slot = (int)((u & 0x3FFFFFFFu) << 1);
+  return int(((const wp::BVHPackedNodeHalf*)halves)[slot + 1].i);
 }
 // One BVH node: bounds plus children (inner node) or primitive slot range [left, right) (leaf).
 struct BvhNode {
@@ -123,50 +208,108 @@ struct MeshHit {
 // Component k of v by selects (constant indices only: registers).
 CUDA_CALLABLE inline float pick(const wp::vec3& v, int k) { return k == 0 ? v[0] : (k == 1 ? v[1] : v[2]); }
 
-// The per-ray part of the watertight test (Woop, Benthin, Wald 2013): permuted axes and shear.
+// The per-ray part of the watertight test (Woop, Benthin, Wald 2013): branchless shear basis
+// vectors `(rx, ry, rz)` computed once per ray so each triangle replaces 18 `pick()` selects with
+// 3-term FMA/dot products, and `Az/Bz/Cz` are deferred until after the 2D edge test passes.
 struct WoopRay {
-  int kx;
-  int ky;
-  int kz;
-  float sx;
-  float sy;
-  float sz;
+  wp::vec3 rx;
+  wp::vec3 ry;
+  wp::vec3 rz;
 };
 
 CUDA_CALLABLE inline WoopRay woop_ray(const wp::vec3& dir) {
-  WoopRay r;
-  r.kz = wp::max_dim(dir);
-  r.kx = r.kz + 1;
-  if (r.kx == 3) r.kx = 0;
-  r.ky = r.kx + 1;
-  if (r.ky == 3) r.ky = 0;
-  const float dz = pick(dir, r.kz);
+  int kz = wp::max_dim(dir);
+  int kx = kz + 1;
+  if (kx == 3) kx = 0;
+  int ky = kx + 1;
+  if (ky == 3) ky = 0;
+  const float dz = pick(dir, kz);
   if (dz < 0.0f) {
-    const int tmp = r.kx;
-    r.kx = r.ky;
-    r.ky = tmp;
+    const int tmp = kx;
+    kx = ky;
+    ky = tmp;
   }
-  r.sx = pick(dir, r.kx) / dz;
-  r.sy = pick(dir, r.ky) / dz;
-  r.sz = 1.0f / dz;
+  const float sx = pick(dir, kx) / dz;
+  const float sy = pick(dir, ky) / dz;
+  const float sz = 1.0f / dz;
+  WoopRay r;
+  r.rx = wp::vec3(kx == 0 ? 1.0f : (kz == 0 ? -sx : 0.0f),
+                  kx == 1 ? 1.0f : (kz == 1 ? -sx : 0.0f),
+                  kx == 2 ? 1.0f : (kz == 2 ? -sx : 0.0f));
+  r.ry = wp::vec3(ky == 0 ? 1.0f : (kz == 0 ? -sy : 0.0f),
+                  ky == 1 ? 1.0f : (kz == 1 ? -sy : 0.0f),
+                  ky == 2 ? 1.0f : (kz == 2 ? -sy : 0.0f));
+  r.rz = wp::vec3(kz == 0 ? sz : 0.0f,
+                  kz == 1 ? sz : 0.0f,
+                  kz == 2 ? sz : 0.0f);
   return r;
 }
 
-// `intersect_ray_tri_woop` after its per-ray setup, the same arithmetic in the same order.
+// `intersect_ray_tri_woop` after its per-ray setup: branchless shear projection, deferred `Az/Bz/Cz`
+// and deferred `1.0f / det` + `(u, v)` until after the edge test and `max_t` bound check.
+// When `cull` is true, back faces (`U < 0 || V < 0 || W < 0`) are rejected before `det` / `T`.
 CUDA_CALLABLE inline bool woop_triangle(const WoopRay& r, const wp::vec3& p, const wp::vec3& a, const wp::vec3& b,
-                                        const wp::vec3& c, float& t, float& u, float& v) {
+                                        const wp::vec3& c, bool cull, float max_t, float& t, float& u, float& v) {
   const wp::vec3 A = a - p;
   const wp::vec3 B = b - p;
   const wp::vec3 C = c - p;
-  const float Akz = pick(A, r.kz);
-  const float Bkz = pick(B, r.kz);
-  const float Ckz = pick(C, r.kz);
-  const float Ax = pick(A, r.kx) - r.sx * Akz;
-  const float Ay = pick(A, r.ky) - r.sy * Akz;
-  const float Bx = pick(B, r.kx) - r.sx * Bkz;
-  const float By = pick(B, r.ky) - r.sy * Bkz;
-  const float Cx = pick(C, r.kx) - r.sx * Ckz;
-  const float Cy = pick(C, r.ky) - r.sy * Ckz;
+  const float Ax = A[0] * r.rx[0] + A[1] * r.rx[1] + A[2] * r.rx[2];
+  const float Ay = A[0] * r.ry[0] + A[1] * r.ry[1] + A[2] * r.ry[2];
+  const float Bx = B[0] * r.rx[0] + B[1] * r.rx[1] + B[2] * r.rx[2];
+  const float By = B[0] * r.ry[0] + B[1] * r.ry[1] + B[2] * r.ry[2];
+  const float Cx = C[0] * r.rx[0] + C[1] * r.rx[1] + C[2] * r.rx[2];
+  const float Cy = C[0] * r.ry[0] + C[1] * r.ry[1] + C[2] * r.ry[2];
+  float U = wp::diff_product(Cx, By, Cy, Bx);
+  float V = wp::diff_product(Ax, Cy, Ay, Cx);
+  float W = wp::diff_product(Bx, Ay, By, Ax);
+  if (U == 0.0f || V == 0.0f || W == 0.0f) {
+    const double CxBy = (double)Cx * (double)By;
+    const double CyBx = (double)Cy * (double)Bx;
+    U = (float)(CxBy - CyBx);
+    const double AxCy = (double)Ax * (double)Cy;
+    const double AyCx = (double)Ay * (double)Cx;
+    V = (float)(AxCy - AyCx);
+    const double BxAy = (double)Bx * (double)Ay;
+    const double ByAx = (double)By * (double)Ax;
+    W = (float)(BxAy - ByAx);
+  }
+  if (cull) {
+    if (U < 0.0f || V < 0.0f || W < 0.0f) return false;
+  } else {
+    if ((U < 0.0f || V < 0.0f || W < 0.0f) && (U > 0.0f || V > 0.0f || W > 0.0f)) return false;
+  }
+  const float det = U + V + W;
+  if (det == 0.0f) return false;
+  const float Az = A[0] * r.rz[0] + A[1] * r.rz[1] + A[2] * r.rz[2];
+  const float Bz = B[0] * r.rz[0] + B[1] * r.rz[1] + B[2] * r.rz[2];
+  const float Cz = C[0] * r.rz[0] + C[1] * r.rz[1] + C[2] * r.rz[2];
+  const float T = U * Az + V * Bz + W * Cz;
+  const int det_sign = wp::sign_mask(det);
+  const float T_signed = wp::xorf(T, det_sign);
+  if (T_signed < 0.0f) return false;
+  if (T_signed > max_t * fabsf(det) * 1.000001f) return false;
+  const float rcp_det = 1.0f / det;
+  const float tt = T * rcp_det;
+  if (tt < 0.0f || tt >= max_t) return false;
+  u = U * rcp_det;
+  v = V * rcp_det;
+  t = tt;
+  return true;
+}
+
+// Division-free shadow-ray triangle test: skips `1.0f / det` and barycentric writes by testing
+// `0 <= xorf(T, det_sign) < max_t * fabsf(det)`.
+CUDA_CALLABLE inline bool woop_triangle_any(const WoopRay& r, const wp::vec3& p, const wp::vec3& a, const wp::vec3& b,
+                                            const wp::vec3& c, float max_t) {
+  const wp::vec3 A = a - p;
+  const wp::vec3 B = b - p;
+  const wp::vec3 C = c - p;
+  const float Ax = A[0] * r.rx[0] + A[1] * r.rx[1] + A[2] * r.rx[2];
+  const float Ay = A[0] * r.ry[0] + A[1] * r.ry[1] + A[2] * r.ry[2];
+  const float Bx = B[0] * r.rx[0] + B[1] * r.rx[1] + B[2] * r.rx[2];
+  const float By = B[0] * r.ry[0] + B[1] * r.ry[1] + B[2] * r.ry[2];
+  const float Cx = C[0] * r.rx[0] + C[1] * r.rx[1] + C[2] * r.rx[2];
+  const float Cy = C[0] * r.ry[0] + C[1] * r.ry[1] + C[2] * r.ry[2];
   float U = wp::diff_product(Cx, By, Cy, Bx);
   float V = wp::diff_product(Ax, Cy, Ay, Cx);
   float W = wp::diff_product(Bx, Ay, By, Ax);
@@ -184,17 +327,13 @@ CUDA_CALLABLE inline bool woop_triangle(const WoopRay& r, const wp::vec3& p, con
   if ((U < 0.0f || V < 0.0f || W < 0.0f) && (U > 0.0f || V > 0.0f || W > 0.0f)) return false;
   const float det = U + V + W;
   if (det == 0.0f) return false;
-  const float Az = r.sz * Akz;
-  const float Bz = r.sz * Bkz;
-  const float Cz = r.sz * Ckz;
+  const float Az = A[0] * r.rz[0] + A[1] * r.rz[1] + A[2] * r.rz[2];
+  const float Bz = B[0] * r.rz[0] + B[1] * r.rz[1] + B[2] * r.rz[2];
+  const float Cz = C[0] * r.rz[0] + C[1] * r.rz[1] + C[2] * r.rz[2];
   const float T = U * Az + V * Bz + W * Cz;
   const int det_sign = wp::sign_mask(det);
-  if (wp::xorf(T, det_sign) < 0.0f) return false;
-  const float rcp_det = 1.0f / det;
-  u = U * rcp_det;
-  v = V * rcp_det;
-  t = T * rcp_det;
-  return true;
+  const float T_signed = wp::xorf(T, det_sign);
+  return T_signed >= 0.0f && T_signed < max_t * fabsf(det);
 }
 
 // Packed BVH2 children (Aila-Laine 2009): for inner node i, the lower and upper halves of its
@@ -221,10 +360,9 @@ CUDA_CALLABLE inline void pack_node(const wp::BVH& bvh, wp::uint64 halves, int i
 }
 
 // A mesh's triangles gathered in leaf-slot order after its packed children: slot s (the
-// triangle `primitive_indices[s]`) is three 16-byte vertices (w unused) at packed_tris(...)[3 s],
-// so a leaf reads its triangles contiguously with three 128-bit loads each instead of the slot's
-// primitive index, its three vertex indices and three scattered vertices (two dependent loads);
-// the primitive index is read only for a hit. Same vertices, same hits.
+// triangle `primitive_indices[s]`) is three 16-byte vertices at packed_tris(...)[3 s] loaded via
+// 128-bit `__ldg` on CUDA, with `primitive_indices[s]` bit-packed into `out[0].w` so even a hit
+// never chases `mesh.bvh.primitive_indices`. Same vertices, same hits.
 struct alignas(16) Vertex4 {
   float x;
   float y;
@@ -232,11 +370,47 @@ struct alignas(16) Vertex4 {
   float w;
 };
 
+CUDA_CALLABLE inline float int_as_float_bits(int i) {
+#if defined(__CUDA_ARCH__)
+  return __int_as_float(i);
+#else
+  float f;
+  memcpy(&f, &i, sizeof(f));
+  return f;
+#endif
+}
+
+CUDA_CALLABLE inline int float_as_int_bits(float f) {
+#if defined(__CUDA_ARCH__)
+  return __float_as_int(f);
+#else
+  int i;
+  memcpy(&i, &f, sizeof(i));
+  return i;
+#endif
+}
+
 CUDA_CALLABLE inline const Vertex4* packed_tris(wp::uint64 halves, const wp::BVH& bvh) {
   return (const Vertex4*)(halves + (wp::uint64)64 * (wp::uint64)bvh.max_nodes);
 }
 
-CUDA_CALLABLE inline wp::vec3 vertex_of(const Vertex4& q) { return wp::vec3(q.x, q.y, q.z); }
+CUDA_CALLABLE inline wp::vec4 load_v4(const Vertex4* q) {
+#if defined(__CUDA_ARCH__)
+  const float4 v = __ldg(reinterpret_cast<const float4*>(q));
+  return wp::vec4(v.x, v.y, v.z, v.w);
+#else
+  return wp::vec4(q->x, q->y, q->z, q->w);
+#endif
+}
+
+CUDA_CALLABLE inline wp::vec3 load_v3(const Vertex4* q) {
+#if defined(__CUDA_ARCH__)
+  const float4 v = __ldg(reinterpret_cast<const float4*>(q));
+  return wp::vec3(v.x, v.y, v.z);
+#else
+  return wp::vec3(q->x, q->y, q->z);
+#endif
+}
 
 // Node capacity, triangle count and packing (children of node `index`, triangle of slot `index`)
 // of a mesh's BVH (id 0: none), or node capacity and packing of a plain Warp BVH.
@@ -254,7 +428,7 @@ CUDA_CALLABLE inline void mesh_pack_node(wp::uint64 id, wp::uint64 halves, int i
       out[k].x = p[0];
       out[k].y = p[1];
       out[k].z = p[2];
-      out[k].w = 0.0f;
+      out[k].w = k == 0 ? int_as_float_bits(prim) : 0.0f;
     }
   }
 }
@@ -281,37 +455,71 @@ CUDA_CALLABLE inline BvhNode packed_child(wp::uint64 halves, int slot) {
   return n;
 }
 
-// The traversal's reference of node `index`: a leaf's packed halves, an inner node's index.
-CUDA_CALLABLE inline wp::uint64 node_ref(const wp::BVH& bvh, int index) {
-  const wp::BVHPackedNodeHalf lo = wp::bvh_load_node(bvh.node_lowers, index);
-  if (lo.b) return wp::bvh_query_node_pack(lo, wp::bvh_load_node(bvh.node_uppers, index));
-  return (wp::uint64)index;
-}
-
-// One inner node's expansion (`node`: its index in the packed reference): both children's box
-// tests before `limit` (Warp's `mesh_query_ray_intersect_aabb`), the nearer hit child first.
+// One inner node's expansion (`node_idx`: its inner node index): both children's box tests before
+// `limit` (Warp's `mesh_query_ray_intersect_aabb`), the nearer hit child first, encoded as compact
+// 32-bit `pack_ordered_ref` references (halving stack storage and eliminating 64-bit stack spills).
 struct Expansion {
-  wp::uint64 near;  // the child to visit next (hits >= 1)
-  wp::uint64 far;   // the other hit child (hits == 2)
-  float far_t;      // its box entry distance
-  int hits;         // children hit: 0, 1 or 2
+  int near;     // the child to visit next (hits >= 1)
+  int far;      // the other hit child (hits == 2)
+  float far_t;  // its box entry distance
+  int hits;     // children hit: 0, 1 or 2
 };
 
-CUDA_CALLABLE inline Expansion expand(const wp::BVHPackedNodeHalf* packed, wp::uint64 node, const wp::vec3& start,
-                                      const wp::vec3& dir, const wp::vec3& rcp_dir, bool fast_aabb, float limit) {
-  const int index = 4 * wp::bvh_query_node_lower_payload(node);
+// FMA slab test for non-axis-aligned rays (`fast_aabb`): `fmaf(box, rcp_dir, -start * rcp_dir)`
+// replaces `(box - start) * rcp_dir` with 6 single-cycle FMAs per box and folds `lmin < limit`.
+CUDA_CALLABLE inline float fmin2(float a, float b) {
+#if defined(__CUDA_ARCH__)
+  return fminf(a, b);
+#else
+  return a < b ? a : b;
+#endif
+}
+
+CUDA_CALLABLE inline float fmax2(float a, float b) {
+#if defined(__CUDA_ARCH__)
+  return fmaxf(a, b);
+#else
+  return a > b ? a : b;
+#endif
+}
+
+CUDA_CALLABLE inline bool intersect_aabb_fma(const wp::vec3& rcp_dir, const wp::vec3& neg_origin_rcp,
+                                             const wp::vec3& lower, const wp::vec3& upper, float limit, float& t) {
+  const float x0 = fmaf(lower[0], rcp_dir[0], neg_origin_rcp[0]);
+  const float x1 = fmaf(upper[0], rcp_dir[0], neg_origin_rcp[0]);
+  const float y0 = fmaf(lower[1], rcp_dir[1], neg_origin_rcp[1]);
+  const float y1 = fmaf(upper[1], rcp_dir[1], neg_origin_rcp[1]);
+  const float z0 = fmaf(lower[2], rcp_dir[2], neg_origin_rcp[2]);
+  const float z1 = fmaf(upper[2], rcp_dir[2], neg_origin_rcp[2]);
+  const float lmin = fmax2(fmax2(fmin2(x0, x1), fmin2(y0, y1)), fmin2(z0, z1));
+  const float lmax = fmin2(fmin2(fmax2(x0, x1), fmax2(y0, y1)), fmax2(z0, z1));
+  t = lmin;
+  return (lmax >= 0.0f) & (lmax >= lmin) & (lmin < limit);
+}
+
+CUDA_CALLABLE inline Expansion expand(const wp::BVHPackedNodeHalf* packed, int node_idx, const wp::vec3& start,
+                                      const wp::vec3& dir, const wp::vec3& rcp_dir, const wp::vec3& neg_origin_rcp,
+                                      bool fast_aabb, float limit) {
+  const int index = 4 * node_idx;
   const wp::BVHPackedNodeHalf ll = wp::bvh_load_node(packed, index);
   const wp::BVHPackedNodeHalf lu = wp::bvh_load_node(packed, index + 1);
   const wp::BVHPackedNodeHalf rl = wp::bvh_load_node(packed, index + 2);
   const wp::BVHPackedNodeHalf ru = wp::bvh_load_node(packed, index + 3);
   float t0 = FLT_MAX;
   float t1 = FLT_MAX;
-  const bool h0 = wp::mesh_query_ray_intersect_aabb(start, dir, rcp_dir, fast_aabb, wp::vec3(ll.x, ll.y, ll.z),
-                                                    wp::vec3(lu.x, lu.y, lu.z), t0) && t0 < limit;
-  const bool h1 = wp::mesh_query_ray_intersect_aabb(start, dir, rcp_dir, fast_aabb, wp::vec3(rl.x, rl.y, rl.z),
-                                                    wp::vec3(ru.x, ru.y, ru.z), t1) && t1 < limit;
-  const wp::uint64 ln = wp::bvh_query_node_pack(ll, lu);
-  const wp::uint64 rn = wp::bvh_query_node_pack(rl, ru);
+  bool h0;
+  bool h1;
+  if (fast_aabb) {
+    h0 = intersect_aabb_fma(rcp_dir, neg_origin_rcp, wp::vec3(ll.x, ll.y, ll.z), wp::vec3(lu.x, lu.y, lu.z), limit, t0);
+    h1 = intersect_aabb_fma(rcp_dir, neg_origin_rcp, wp::vec3(rl.x, rl.y, rl.z), wp::vec3(ru.x, ru.y, ru.z), limit, t1);
+  } else {
+    h0 = wp::mesh_query_ray_intersect_aabb(start, dir, rcp_dir, false, wp::vec3(ll.x, ll.y, ll.z),
+                                           wp::vec3(lu.x, lu.y, lu.z), t0) && t0 < limit;
+    h1 = wp::mesh_query_ray_intersect_aabb(start, dir, rcp_dir, false, wp::vec3(rl.x, rl.y, rl.z),
+                                           wp::vec3(ru.x, ru.y, ru.z), t1) && t1 < limit;
+  }
+  const int ln = pack_ordered_ref(int(ll.i), int(lu.i), int(ll.b), index);
+  const int rn = pack_ordered_ref(int(rl.i), int(ru.i), int(rl.b), index + 2);
   const bool near_left = h0 && (!h1 || t0 < t1);
   Expansion e;
   e.near = near_left ? ln : rn;
@@ -323,8 +531,7 @@ CUDA_CALLABLE inline Expansion expand(const wp::BVHPackedNodeHalf* packed, wp::u
 
 // Pops the next pending node the ray enters before `limit` into `node` (entries beyond it are
 // skipped unread); false: none left.
-CUDA_CALLABLE inline bool pop_nearer(const wp::uint64* stack, const float* stack_t, int& count, float limit,
-                                     wp::uint64& node) {
+CUDA_CALLABLE inline bool pop_nearer(const int* stack, const float* stack_t, int& count, float limit, int& node) {
   while (count > 0) {
     --count;
     if (stack_t[count] < limit) {
@@ -333,6 +540,19 @@ CUDA_CALLABLE inline bool pop_nearer(const wp::uint64* stack, const float* stack
     }
   }
   return false;
+}
+
+CUDA_CALLABLE inline void decode_leaf_range(wp::uint64 halves, int ref, int& pc, int& end) {
+  const unsigned int u = (unsigned int)ref;
+  if ((u & 0x40000000u) == 0u) {
+    pc = (int)(u & 0x03FFFFFFu);
+    end = pc + (int)(((u >> 26) & 0xFu) + 1u);
+  } else {
+    const int slot = (int)((u & 0x3FFFFFFFu) << 1);
+    const wp::BVHPackedNodeHalf* packed = (const wp::BVHPackedNodeHalf*)halves;
+    pc = int(packed[slot].i);
+    end = int(packed[slot + 1].i);
+  }
 }
 
 // Traversal counts of a counted query (`Features.counters` builds): `counts` is the address of
@@ -362,54 +582,77 @@ CUDA_CALLABLE inline void add_counts(wp::uint64 counts, const QueryCounts& c) {
 
 // Closest hit of the ray (start, dir) before max_t on mesh `id` (packed children and triangles at `halves`)
 // below node `root` (-1: the root). `cull`: back faces (dot(dir, normal) >= 0) are skipped inside
-// the leaves.
+// the leaves. `start`/`dir` passed by value so `__noinline__` keeps them in registers (no local spills).
 template <bool COUNT>
-CUDA_CALLABLE MJPBR_QUERY MeshHit mesh_closest_t(wp::uint64 id, wp::uint64 halves, const wp::vec3& start,
-                                                 const wp::vec3& dir, float max_t, int root, bool cull,
+CUDA_CALLABLE MJPBR_QUERY MeshHit mesh_closest_t(wp::uint64 id, wp::uint64 halves, wp::vec3 start,
+                                                 wp::vec3 dir, float max_t, int root, bool cull,
                                                  wp::uint64 counts) {
+  if (id == 0 || halves == 0) {
+    MeshHit miss;
+    miss.t = -1.0f;
+    miss.u = 0.0f;
+    miss.v = 0.0f;
+    miss.face = -1;
+    miss.normal = wp::vec3(0.0f);
+    return miss;
+  }
   const wp::BVHPackedNodeHalf* packed = (const wp::BVHPackedNodeHalf*)halves;
-  const wp::Mesh mesh = wp::mesh_get(id);
-  wp::uint64 stack[MJPBR_MESH_STACK];
-  float stack_t[MJPBR_MESH_STACK];
-  int count = 0;
-  QueryCounts n;
-  wp::uint64 node = node_ref(mesh.bvh, root == -1 ? *mesh.bvh.root : root);
-  const wp::vec3 safe = wp::mesh_query_ray_safe_dir(dir);
-  const wp::vec3 rcp_dir(1.0f / safe[0], 1.0f / safe[1], 1.0f / safe[2]);
-  const bool fast_aabb = wp::mesh_query_ray_use_fast_aabb(dir);
+  const wp::Mesh& mesh = wp::mesh_get(id);
+  const Vertex4* tris = packed_tris(halves, mesh.bvh);
   const WoopRay ray = woop_ray(dir);
   MeshHit hit;
   hit.t = max_t;
   hit.face = -1;
   hit.u = 0.0f;
   hit.v = 0.0f;
-  wp::vec3 normal(0.0f);
-  const Vertex4* tris = packed_tris(halves, mesh.bvh);
+  QueryCounts n;
+  const int root_idx = root == -1 ? *mesh.bvh.root : root;
+  const wp::BVHPackedNodeHalf root_lo = wp::bvh_load_node(mesh.bvh.node_lowers, root_idx);
+  int node = root_idx;
+  if (root_lo.b) {
+    const int r_pc = int(root_lo.i);
+    const int r_end = int(wp::bvh_load_node(mesh.bvh.node_uppers, root_idx).i);
+    const int r_cnt = r_end - r_pc;
+    if (r_cnt >= 1 && r_cnt <= 16 && (unsigned int)r_pc < 0x04000000u) {
+      node = (int)(0x80000000u | ((unsigned int)(r_cnt - 1) << 26) | (unsigned int)r_pc);
+    } else {
+      node = -2;
+    }
+  }
+  int stack[MJPBR_MESH_STACK];
+  float stack_t[MJPBR_MESH_STACK];
+  int count = 0;
+  const wp::vec3 safe = wp::mesh_query_ray_safe_dir(dir);
+  const wp::vec3 rcp_dir(1.0f / safe[0], 1.0f / safe[1], 1.0f / safe[2]);
+  const wp::vec3 neg_origin_rcp(-start[0] * rcp_dir[0], -start[1] * rcp_dir[1], -start[2] * rcp_dir[2]);
+  const bool fast_aabb = wp::mesh_query_ray_use_fast_aabb(dir);
   while (true) {
-    if (wp::bvh_query_node_is_leaf(node)) {
-      const int end = wp::bvh_query_node_upper_payload(node);
-      for (int pc = wp::bvh_query_node_lower_payload(node); pc < end; ++pc) {
+    if (node < 0) {
+      int pc, end;
+      if (node == -2) {
+        pc = int(root_lo.i);
+        end = int(wp::bvh_load_node(mesh.bvh.node_uppers, root_idx).i);
+      } else {
+        decode_leaf_range(halves, node, pc, end);
+      }
+      for (; pc < end; ++pc) {
         if (COUNT) ++n.tris;
-        const wp::vec3 a = vertex_of(tris[3 * pc]);
-        const wp::vec3 b = vertex_of(tris[3 * pc + 1]);
-        const wp::vec3 c = vertex_of(tris[3 * pc + 2]);
+        const wp::vec3 a = load_v3(tris + 3 * pc);
+        const wp::vec3 b = load_v3(tris + 3 * pc + 1);
+        const wp::vec3 c = load_v3(tris + 3 * pc + 2);
         float t, u, v;
-        if (woop_triangle(ray, start, a, b, c, t, u, v) && t < hit.t && t >= 0.0f) {
-          const wp::vec3 nrm = wp::cross(b - a, c - a);
-          if (!cull || wp::dot(dir, nrm) < 0.0f) {
-            hit.t = t;
-            hit.u = u;
-            hit.v = v;
-            hit.face = pc;  // the slot; its primitive below
-            normal = nrm;
-          }
+        if (woop_triangle(ray, start, a, b, c, cull, hit.t, t, u, v)) {
+          hit.t = t;
+          hit.u = u;
+          hit.v = v;
+          hit.face = pc;  // the slot; its primitive and normal below
         }
       }
       if (!pop_nearer(stack, stack_t, count, hit.t, node)) break;
       continue;
     }
     if (COUNT) ++n.nodes;
-    const Expansion e = expand(packed, node, start, dir, rcp_dir, fast_aabb, hit.t);
+    const Expansion e = expand(packed, node, start, dir, rcp_dir, neg_origin_rcp, fast_aabb, hit.t);
     if (e.hits == 2) {
       if (count < MJPBR_MESH_STACK) {  // full (a tree deeper than 32 levels, see above): the far child is dropped
         stack[count] = e.far;
@@ -430,37 +673,60 @@ CUDA_CALLABLE MJPBR_QUERY MeshHit mesh_closest_t(wp::uint64 id, wp::uint64 halve
     hit.t = -1.0f;
     hit.normal = wp::vec3(0.0f);
   } else {
-    hit.face = mesh.bvh.primitive_indices[hit.face];
-    hit.normal = wp::normalize(normal);
+    const wp::vec4 va = load_v4(tris + 3 * hit.face);
+    const wp::vec3 b = load_v3(tris + 3 * hit.face + 1);
+    const wp::vec3 c = load_v3(tris + 3 * hit.face + 2);
+    const wp::vec3 a(va[0], va[1], va[2]);
+    hit.face = float_as_int_bits(va[3]);
+    hit.normal = wp::normalize(wp::cross(b - a, c - a));
   }
   return hit;
 }
 
 // Whether the ray hits mesh `id` below node `root` (-1: the root) before max_t (shadow rays).
 template <bool COUNT>
-CUDA_CALLABLE MJPBR_QUERY bool mesh_any_t(wp::uint64 id, wp::uint64 halves, const wp::vec3& start, const wp::vec3& dir,
+CUDA_CALLABLE MJPBR_QUERY bool mesh_any_t(wp::uint64 id, wp::uint64 halves, wp::vec3 start, wp::vec3 dir,
                                           float max_t, int root, wp::uint64 counts) {
+  if (id == 0 || halves == 0) return false;
   const wp::BVHPackedNodeHalf* packed = (const wp::BVHPackedNodeHalf*)halves;
-  const wp::Mesh mesh = wp::mesh_get(id);
-  wp::uint64 stack[MJPBR_MESH_STACK];
-  int count = 0;
+  const wp::Mesh& mesh = wp::mesh_get(id);
+  const Vertex4* tris = packed_tris(halves, mesh.bvh);
+  const WoopRay ray = woop_ray(dir);
   QueryCounts n;
-  wp::uint64 node = node_ref(mesh.bvh, root == -1 ? *mesh.bvh.root : root);
+  const int root_idx = root == -1 ? *mesh.bvh.root : root;
+  const wp::BVHPackedNodeHalf root_lo = wp::bvh_load_node(mesh.bvh.node_lowers, root_idx);
+  int node = root_idx;
+  if (root_lo.b) {
+    const int r_pc = int(root_lo.i);
+    const int r_end = int(wp::bvh_load_node(mesh.bvh.node_uppers, root_idx).i);
+    const int r_cnt = r_end - r_pc;
+    if (r_cnt >= 1 && r_cnt <= 16 && (unsigned int)r_pc < 0x04000000u) {
+      node = (int)(0x80000000u | ((unsigned int)(r_cnt - 1) << 26) | (unsigned int)r_pc);
+    } else {
+      node = -2;
+    }
+  }
+  int stack[MJPBR_MESH_STACK];
+  int count = 0;
   const wp::vec3 safe = wp::mesh_query_ray_safe_dir(dir);
   const wp::vec3 rcp_dir(1.0f / safe[0], 1.0f / safe[1], 1.0f / safe[2]);
+  const wp::vec3 neg_origin_rcp(-start[0] * rcp_dir[0], -start[1] * rcp_dir[1], -start[2] * rcp_dir[2]);
   const bool fast_aabb = wp::mesh_query_ray_use_fast_aabb(dir);
-  const WoopRay ray = woop_ray(dir);
-  const Vertex4* tris = packed_tris(halves, mesh.bvh);
   while (true) {
-    if (wp::bvh_query_node_is_leaf(node)) {
-      const int end = wp::bvh_query_node_upper_payload(node);
-      for (int pc = wp::bvh_query_node_lower_payload(node); pc < end; ++pc) {
+    if (node < 0) {
+      int pc, end;
+      if (node == -2) {
+        pc = int(root_lo.i);
+        end = int(wp::bvh_load_node(mesh.bvh.node_uppers, root_idx).i);
+      } else {
+        decode_leaf_range(halves, node, pc, end);
+      }
+      for (; pc < end; ++pc) {
         if (COUNT) ++n.tris;
-        const wp::vec3 a = vertex_of(tris[3 * pc]);
-        const wp::vec3 b = vertex_of(tris[3 * pc + 1]);
-        const wp::vec3 c = vertex_of(tris[3 * pc + 2]);
-        float t, u, v;
-        if (woop_triangle(ray, start, a, b, c, t, u, v) && t < max_t && t >= 0.0f) {
+        const wp::vec3 a = load_v3(tris + 3 * pc);
+        const wp::vec3 b = load_v3(tris + 3 * pc + 1);
+        const wp::vec3 c = load_v3(tris + 3 * pc + 2);
+        if (woop_triangle_any(ray, start, a, b, c, max_t)) {
           if (COUNT) add_counts(counts, n);
           return true;
         }
@@ -470,7 +736,7 @@ CUDA_CALLABLE MJPBR_QUERY bool mesh_any_t(wp::uint64 id, wp::uint64 halves, cons
       continue;
     }
     if (COUNT) ++n.nodes;
-    const Expansion e = expand(packed, node, start, dir, rcp_dir, fast_aabb, max_t);
+    const Expansion e = expand(packed, node, start, dir, rcp_dir, neg_origin_rcp, fast_aabb, max_t);
     if (e.hits == 2) {
       if (count < MJPBR_MESH_STACK) {
         stack[count++] = e.far;
@@ -507,38 +773,56 @@ CUDA_CALLABLE inline bool mesh_any(wp::uint64 id, wp::uint64 halves, const wp::v
 // `mesh_closest`) and hands it to the caller, which tests the triangle's texel and either ignores
 // it or accepts it (a closest query then lowers `limit` to its distance; an any-hit query stops).
 // One traversal visits each node once, however many cut-out layers the ray crosses. The walk's
-// state is a Warp struct W (`nodes.MeshWalk`): its pending nodes and their entry distances, the
-// current node (MESH_WALK_NONE: pop next) and leaf slots, the limit, and the candidate (t, u, v,
-// primitive, mesh-frame unit normal).
-constexpr wp::uint64 MESH_WALK_NONE = ~wp::uint64(0);
+// state is a Warp struct W (`nodes.MeshWalk`): its pending 32-bit node refs and entry distances,
+// the current node (MESH_WALK_NONE: pop next) and leaf slots, the limit, and the candidate (t, u,
+// v, primitive, mesh-frame unit normal).
+constexpr int MESH_WALK_NONE = -1;
 
 // The walk holds `nodes.STACK` (32) pending nodes: a smaller (test) stack fits, a larger one does not.
 static_assert(MJPBR_MESH_STACK <= 32, "MeshWalk holds 32 pending nodes");
 
 template <class W>
 CUDA_CALLABLE inline void mesh_walk_start(W& w, wp::uint64 id, float max_t, int root) {
+  if (id == 0) {
+    w.count = 0;
+    w.limit = max_t;
+    w.node = MESH_WALK_NONE;
+    w.slot = 0;
+    w.slot_end = 0;
+    return;
+  }
   const wp::Mesh& mesh = wp::mesh_get(id);
+  const int root_idx = root == -1 ? *mesh.bvh.root : root;
+  const wp::BVHPackedNodeHalf lo = wp::bvh_load_node(mesh.bvh.node_lowers, root_idx);
   w.count = 0;
-  w.node = node_ref(mesh.bvh, root == -1 ? *mesh.bvh.root : root);
-  w.slot = 0;
-  w.slot_end = 0;
   w.limit = max_t;
+  if (lo.b) {
+    w.node = MESH_WALK_NONE;
+    w.slot = int(lo.i);
+    w.slot_end = int(wp::bvh_load_node(mesh.bvh.node_uppers, root_idx).i);
+  } else {
+    w.node = root_idx;
+    w.slot = 0;
+    w.slot_end = 0;
+  }
 }
 
 template <class W, bool COUNT>
-CUDA_CALLABLE MJPBR_QUERY bool mesh_walk_next_t(W& w, wp::uint64 id, wp::uint64 halves, const wp::vec3& start,
-                                                const wp::vec3& dir, bool cull, wp::uint64 counts) {
+CUDA_CALLABLE MJPBR_QUERY bool mesh_walk_next_t(W& w, wp::uint64 id, wp::uint64 halves, wp::vec3 start,
+                                                wp::vec3 dir, bool cull, wp::uint64 counts) {
+  if (id == 0 || halves == 0) return false;
   const wp::BVHPackedNodeHalf* packed = (const wp::BVHPackedNodeHalf*)halves;
   const wp::Mesh& mesh = wp::mesh_get(id);
   const wp::vec3 safe = wp::mesh_query_ray_safe_dir(dir);
   const wp::vec3 rcp_dir(1.0f / safe[0], 1.0f / safe[1], 1.0f / safe[2]);
+  const wp::vec3 neg_origin_rcp(-start[0] * rcp_dir[0], -start[1] * rcp_dir[1], -start[2] * rcp_dir[2]);
   const bool fast_aabb = wp::mesh_query_ray_use_fast_aabb(dir);
   const WoopRay ray = woop_ray(dir);
   const Vertex4* tris = packed_tris(halves, mesh.bvh);
   const float limit = w.limit;
   QueryCounts n;
   int count = w.count;
-  wp::uint64 node = w.node;
+  int node = w.node;
   int pc = w.slot;
   int end = w.slot_end;
   bool found = false;
@@ -546,22 +830,20 @@ CUDA_CALLABLE MJPBR_QUERY bool mesh_walk_next_t(W& w, wp::uint64 id, wp::uint64 
     if (pc < end) {
       for (; pc < end; ++pc) {
         if (COUNT) ++n.tris;
-        const wp::vec3 a = vertex_of(tris[3 * pc]);
-        const wp::vec3 b = vertex_of(tris[3 * pc + 1]);
-        const wp::vec3 c = vertex_of(tris[3 * pc + 2]);
+        const wp::vec4 va = load_v4(tris + 3 * pc);
+        const wp::vec3 a(va[0], va[1], va[2]);
+        const wp::vec3 b = load_v3(tris + 3 * pc + 1);
+        const wp::vec3 c = load_v3(tris + 3 * pc + 2);
         float t, u, v;
-        if (woop_triangle(ray, start, a, b, c, t, u, v) && t < limit && t >= 0.0f) {
-          const wp::vec3 nrm = wp::cross(b - a, c - a);
-          if (!cull || wp::dot(dir, nrm) < 0.0f) {
-            w.t = t;
-            w.u = u;
-            w.v = v;
-            w.face = mesh.bvh.primitive_indices[pc];
-            w.normal = wp::normalize(nrm);
-            found = true;
-            ++pc;
-            break;
-          }
+        if (woop_triangle(ray, start, a, b, c, cull, limit, t, u, v)) {
+          w.t = t;
+          w.u = u;
+          w.v = v;
+          w.face = float_as_int_bits(va[3]);
+          w.normal = wp::normalize(wp::cross(b - a, c - a));
+          found = true;
+          ++pc;
+          break;
         }
       }
       if (found) break;
@@ -580,14 +862,13 @@ CUDA_CALLABLE MJPBR_QUERY bool mesh_walk_next_t(W& w, wp::uint64 id, wp::uint64 
       }
       if (!popped) break;
     }
-    if (wp::bvh_query_node_is_leaf(node)) {
-      pc = wp::bvh_query_node_lower_payload(node);
-      end = wp::bvh_query_node_upper_payload(node);
+    if (node < 0) {
+      decode_leaf_range(halves, node, pc, end);
       node = MESH_WALK_NONE;
       continue;
     }
     if (COUNT) ++n.nodes;
-    const Expansion e = expand(packed, node, start, dir, rcp_dir, fast_aabb, limit);
+    const Expansion e = expand(packed, node, start, dir, rcp_dir, neg_origin_rcp, fast_aabb, limit);
     if (e.hits == 2) {
       if (count < MJPBR_MESH_STACK) {  // full: the far child is dropped (see `mesh_closest_t`)
         w.stack.c[count] = e.far;
@@ -628,21 +909,20 @@ BUILD_OPTIONS: Final = wp.ModuleBuildOptions(extra_cuda_preamble=_PREAMBLE, extr
 STACK: Final = 32
 IntStack = wp.types.vector(length=STACK, dtype=int)
 FloatStack = wp.types.vector(length=STACK, dtype=float)
-NodeStack = wp.types.vector(length=STACK, dtype=wp.uint64)
 
 
 @wp.struct
 class MeshWalk:
   """State of a resumable mesh-BLAS walk (`mesh_walk_start` / `mesh_walk_next`, C++ above): pending
-  node references and entry distances, the current node and leaf slots, the limit (the walk skips
-  hits at or beyond it; a closest query lowers it to each accepted hit), and the last candidate:
-  distance `t`, barycentrics (u, v) as `native.mesh_closest`'s, primitive `face` and mesh-frame
-  unit `normal`."""
+  32-bit node references and entry distances, the current node and leaf slots, the limit (the walk
+  skips hits at or beyond it; a closest query lowers it to each accepted hit), and the last
+  candidate: distance `t`, barycentrics (u, v) as `native.mesh_closest`'s, primitive `face` and
+  mesh-frame unit `normal`."""
 
-  stack: NodeStack
+  stack: IntStack
   stack_t: FloatStack
   count: int
-  node: wp.uint64
+  node: int
   slot: int
   slot_end: int
   limit: float
@@ -707,66 +987,92 @@ def unordered_store(
   ...
 
 
-# Reading an entry of a stack field (`s.node[s.count]`, `s` a `wp.ref` struct) makes Warp load the
-# whole 32-entry vector into a temporary before extracting it: on GPU that copy lives in local
-# memory (+400 B per thread) and makes the traversal 38-60% slower. These read the entry in place;
-# writes (`s.node[i] = x`) are in place already.
-@wp.func_native("return stack.c[i];")
-def int_at(
+@wp.func_native("return mjpbr::ordered_node_slot(stack.c, i);")
+def ordered_node_at(
   # In:
   stack: wp.ref[IntStack],
   i: int,
 ) -> int:
-  """Entry `i` of `stack`, read in place (no copy of the vector)."""
+  """Entry `i` of the active ordered walk's node stack (32-bit packed ref; shared memory on CUDA
+  blocks <= 64, else `stack` itself: local)."""
   ...
 
 
-@wp.func_native("stack.c[i] = value;")
-def int_store(
+@wp.func_native("mjpbr::ordered_node_slot(stack.c, i) = value;")
+def ordered_node_store(
   # Out:
   stack: wp.ref[IntStack],
   # In:
   i: int,
   value: int,
 ) -> None:
-  """Writes entry `i` (0 <= i < STACK) in place, without Warp's negative-index wrap."""
+  """Writes entry `i` of the active ordered walk's node stack (storage as `ordered_node_at`)."""
   ...
 
 
-@wp.func_native("stack.c[i] = value;")
-def float_store(
+@wp.func_native("return mjpbr::ordered_t_load(stack.c, i);")
+def ordered_t_at(
+  # In:
+  stack: wp.ref[FloatStack],
+  i: int,
+) -> float:
+  """Entry `i` of the active ordered walk's entry-distance stack (FP16 round-down shared memory
+  on CUDA blocks <= 128, else `stack` itself: local)."""
+  ...
+
+
+@wp.func_native("mjpbr::ordered_t_write(stack.c, i, value);")
+def ordered_t_store(
   # Out:
   stack: wp.ref[FloatStack],
   # In:
   i: int,
   value: float,
 ) -> None:
-  """Writes entry `i` (0 <= i < STACK) in place, without Warp's negative-index wrap."""
+  """Writes entry `i` of the active ordered walk's entry-distance stack (conservative FP16
+  round-down on CUDA blocks <= 128, exact float32 on CPU/large blocks)."""
   ...
 
 
-@wp.func_native("return stack.c[i];")
-def float_at(
+@wp.func_native("return mjpbr::pack_ordered_ref(left, right, leaf, child_slot);")
+def pack_ordered_ref(
   # In:
-  stack: wp.ref[FloatStack],
-  i: int,
-) -> float:
-  """Entry `i` of `stack`, read in place (no copy of the vector)."""
+  left: int,
+  right: int,
+  leaf: int,
+  child_slot: int,
+) -> int:
+  """Packs a child's `(left, right, leaf)` into a 32-bit ordered-stack ref, falling back to an
+  indirect packed-child slot reference when a leaf holds >16 primitives."""
   ...
 
 
-@wp.func_native(
-  "return (wp::uint64)counters.data + (wp::uint64)((worldid % counters.shape[0]) * counters.strides[0]"
-  " + column * counters.strides[1]);"
-)
-def counter_address(
+@wp.func_native("return mjpbr::ordered_ref_left(halves, ref);")
+def ordered_ref_left(
   # In:
-  counters: wp.array2d[wp.int64],
-  worldid: int,
-  column: int,
-) -> wp.uint64:
-  """Address of world `worldid`'s counter `column` (`kernels/abi/counters.py`), what a counted mesh
-  query adds its counts to."""
+  halves: wp.uint64,
+  ref: int,
+) -> int:
+  """Left child index or leaf primitive start of a 32-bit ordered-stack reference."""
+  ...
+
+
+@wp.func_native("return mjpbr::ordered_ref_right(halves, ref);")
+def ordered_ref_right(
+  # In:
+  halves: wp.uint64,
+  ref: int,
+) -> int:
+  """Leaf primitive end of a 32-bit ordered-stack reference (0 for inner nodes)."""
+  ...
+
+
+@wp.func_native("return mjpbr::ordered_ref_is_leaf(ref);")
+def ordered_ref_leaf(
+  # In:
+  ref: int,
+) -> int:
+  """1 if 32-bit ordered-stack reference `ref` is a leaf, else 0."""
   ...
 
 

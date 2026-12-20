@@ -19,6 +19,7 @@ from raywarp.core.kernels.abi.rays import GeometryFields, Hit
 from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.materials.material import MaterialTables, Surface
+from raywarp.core.shade.materials.octahedral import unpack_unit_or_zero
 from raywarp.core.shade.materials.uv import vertex_normal
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -144,9 +145,9 @@ def _corner_normals[M: MaterialTables](
   """(the hit triangle's three vertex normals in the mesh frame, viewer side (`vertex_normal`),
   the side the authored normals face)."""
   tri = mats.mesh_facenormal[face_adr]
-  r0 = mats.mesh_normal[nadr + tri[0]]
-  r1 = mats.mesh_normal[nadr + tri[1]]
-  r2 = mats.mesh_normal[nadr + tri[2]]
+  r0 = unpack_unit_or_zero(mats.mesh_normal[nadr + tri[0]])
+  r1 = unpack_unit_or_zero(mats.mesh_normal[nadr + tri[1]])
+  r2 = unpack_unit_or_zero(mats.mesh_normal[nadr + tri[2]])
   # The side the authored normals face: seen from behind (or wound against its
   # normals) a smooth mesh keeps its interpolated normals, turned to the viewer.
   side = wp.float32(1.0)
@@ -182,10 +183,15 @@ def primitive_curvature[G: GeometryFields](
   worldid: wp.int32,
   instance_id: wp.int32,
   gtype: wp.int32,
+  local_normal: wp.vec3,
 ) -> wp.float32:
-  """Normal curvature of a primitive for specular AA (1 / radius; 0: flat)."""
+  """Normal curvature of a primitive for specular AA (`1 / radius`; 0 on flat faces and caps)."""
   size = batched(geo.instance_size, worldid, instance_id)
-  if gtype == ShapeType.SPHERE or gtype == ShapeType.CAPSULE or gtype == ShapeType.CYLINDER:
+  if gtype == ShapeType.SPHERE or gtype == ShapeType.CAPSULE:
+    return 1.0 / wp.max(size[0], wp.static(_MIN_CURVATURE_LENGTH))
+  if gtype == ShapeType.CYLINDER:
+    if wp.abs(local_normal[2]) > 0.5:
+      return 0.0
     return 1.0 / wp.max(size[0], wp.static(_MIN_CURVATURE_LENGTH))
   if gtype == ShapeType.ELLIPSOID:
     return 1.0 / wp.max(wp.min(size[0], wp.min(size[1], size[2])), wp.static(_MIN_CURVATURE_LENGTH))
@@ -249,7 +255,7 @@ def make_shape_normal(f: Features, *, has_mesh: bool, has_primitive: bool):
           curvature = curvature / scale
     if wp.static(primitive_aa):
       if not is_mesh:
-        curvature = primitive_curvature(geo, worldid, hit.instance_id, gtype)
+        curvature = primitive_curvature(geo, worldid, hit.instance_id, gtype, local_normal)
     return surface, shading, side, lift, curvature
 
   return shape_normal

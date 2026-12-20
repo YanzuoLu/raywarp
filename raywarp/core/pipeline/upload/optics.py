@@ -7,16 +7,13 @@ vec4 rows, its material's.
   thin-walled, partially or non-transmissive one (no bend); the solid-glass feature class
   compiles only for scenes with one. sigma: the Beer-Lambert extinction [1/m] of a *volume*
   material, -ln(transmission_color) / depth: OpenPBR's transmission color is reached at
-  `transmission_depth`. Without one, at the median mean chord of the material's instances
-  (`pipeline/upload/chords.py`: the path a ray crossing a closed shape travels inside on average):
-  the color is the one authored on the typical object, a thicker one of the same glass tints more, a
-  thinner one less, and every ray by the length it travels inside.
+  `transmission_depth` (> 0).
 
-A volume material: solid, with a `transmission_depth` or every instance of it closed (a ray that
-enters leaves through a back face, where the kernels absorb). Its surface tints nothing (its
-derived base color's transmitted share is white, `derive._tint`): the color is the volume's.
-Another solid (an open instance among its instances: a single quad has no exit) or a thin-walled
-material tints at each surface it crosses (OpenPBR's thin-walled tint).
+A volume material: solid with an authored `transmission_depth > 0` (every ray crossing it absorbs
+by the length it travels inside). Its surface tints nothing (its derived base color's transmitted
+share is white, `derive._tint`): the color is the volume's. A solid with `transmission_depth == 0`
+(OpenPBR 1.1 surface transmittance: refracts with `specular_ior` and tints at entry by
+`transmission_color` without Beer-Lambert absorption) or a thin-walled material is not a volume.
 
 Shadow rays meet both faces of a closed solid and carry no distance: each face passes
 exp(-sigma chord / 2) (`compose`), the volume's absorption over the instance's mean chord.
@@ -72,8 +69,19 @@ def _solid(mats: Materials, extras: MaterialExtras) -> Column[np.bool_]:
   """(m,) solid glass: fully transmissive (a partial weight blends a dielectric into another base,
   e.g. MDL tinted plastics: its continuation ray stays straight, as the transmissive layers'
   blend treats it) and not thin-walled."""
-  full = material_values(mats, extras, "transmission_weight") >= _FULL_TRANSMISSION
-  return full & (np.asarray(mats.geometry_thin_walled) == 0)
+  tw = material_values(mats, extras, "transmission_weight")
+  not_thin = np.asarray(mats.geometry_thin_walled) == 0
+  partial = (tw > 0.5) & (tw < _FULL_TRANSMISSION) & not_thin
+  if np.any(partial):
+    import warnings
+
+    warnings.warn(
+      f"raywarp: {int(np.sum(partial))} non-thin-walled material(s) have 0.5 < transmission_weight < 0.999 "
+      "(rendered as straight-ray translucent plastic; set transmission_weight=1.0 for solid Snell refraction)",
+      RuntimeWarning,
+      stacklevel=3,
+    )
+  return (tw >= _FULL_TRANSMISSION) & not_thin
 
 
 def material_optics(scene: Scene) -> MaterialOptics:
@@ -86,21 +94,18 @@ def material_optics(scene: Scene) -> MaterialOptics:
   glass = np.zeros(len(material), bool)
   glass[valid] = solid[material[valid]]
   ids: Column[np.int64] = np.flatnonzero(glass).astype(np.int64)
-  closed = closed_instances(scene, ids)
-  used, opened = np.zeros(m, bool), np.zeros(m, bool)
-  used[material[ids]] = True
-  opened[material[ids[~closed]]] = True
   depth = material_values(mats, extras, "transmission_depth")
-  volume = solid & ((depth > 0.0) | (used & ~opened))
+  # OpenPBR 1.1: transmission_depth == 0 defines surface transmittance T (not a Beer-Lambert
+  # volume), so only authored depth > 0 activates volumetric extinction.
+  volume = solid & (depth > 0.0)
   chord = np.zeros(len(material), np.float64)
-  shut: Column[np.int64] = ids[closed & volume[material[ids]]]
-  chord[shut] = mean_chords(scene, shut)
-  for i in np.flatnonzero(volume & (depth <= 0.0)):
-    depth[i] = np.median(chord[shut[material[shut] == i]])
-  absorbing = volume & (depth > 0.0)
+  if np.any(volume) and len(ids) > 0:
+    closed = closed_instances(scene, ids)
+    shut: Column[np.int64] = ids[closed & volume[material[ids]]]
+    chord[shut] = mean_chords(scene, shut)
   color = np.clip(material_values(mats, extras, "transmission_color"), _MIN_TRANSMISSION, 1.0)
   rows = np.zeros((m, OPTICS_ROWS, 4), np.float32)
-  rows[:, ROW_MEDIUM, :3] = np.where(absorbing[:, None], -np.log(color) / np.where(absorbing, depth, 1.0)[:, None], 0.0)
+  rows[:, ROW_MEDIUM, :3] = np.where(volume[:, None], -np.log(color) / np.where(volume, depth, 1.0)[:, None], 0.0)
   rows[:, ROW_MEDIUM, MEDIUM_IOR] = np.where(solid, material_values(mats, extras, "specular_ior"), 0.0)
   return MaterialOptics(rows=rows, volume=volume, chord=chord)
 

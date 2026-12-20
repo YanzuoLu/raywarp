@@ -55,11 +55,12 @@ def byte_buffer(nbytes: int, device: wp.Device) -> wp.array[wp.uint64, [int]]:
 class Accel:
   """An acceleration structure with its build input and buffers (kept alive together)."""
 
-  temp: wp.array[wp.uint64, [int]]
+  temp: wp.array[wp.uint64, [int]] | None
   output: wp.array[wp.uint64, [int]]
   temp_bytes: int
   output_bytes: int
   handle: int
+  _slab: wp.array[wp.uint64, [int]] | None
 
   def __init__(
     self, ctx: DeviceContext, build_input: api.BuildInput, flags: int, *, device: wp.Device, keep: InputBuffers = ()
@@ -68,6 +69,7 @@ class Accel:
     points to); built by `build`."""
     self.ctx, self.device = ctx, device
     self.keep = keep
+    self._slab = None
     # Built with ALLOW_UPDATE: later builds may refit (OptiX rejects a refit otherwise).
     self.refit = bool(flags & api.BUILD_FLAG_ALLOW_UPDATE)
     self.inputs: ctypes.Array[api.BuildInput] = (api.BuildInput * 1)(build_input)
@@ -82,6 +84,31 @@ class Accel:
     self.temp = byte_buffer(self.temp_bytes, device)
     self.output = byte_buffer(self.output_bytes, device)
     self.handle = 0
+
+  @classmethod
+  def _from_slab(
+    cls,
+    ctx: DeviceContext,
+    build_input: api.BuildInput,
+    options: dict[bool, api.AccelBuildOptions],
+    *,
+    temp: wp.array[wp.uint64, [int]],
+    temp_bytes: int,
+    output: wp.array[wp.uint64, [int]],
+    output_bytes: int,
+    slab: wp.array[wp.uint64, [int]],
+    keep: InputBuffers,
+    device: wp.Device,
+  ) -> Accel:
+    """Static structure backed by shared build/output arena slabs (`build_static`)."""
+    accel = cls.__new__(cls)
+    accel.ctx, accel.device, accel.keep, accel.refit = ctx, device, keep, False
+    accel._slab = slab
+    accel.inputs = (api.BuildInput * 1)(build_input)
+    accel.options = options
+    accel.temp, accel.temp_bytes = temp, temp_bytes
+    accel.output, accel.output_bytes, accel.handle = output, output_bytes, 0
+    return accel
 
   @classmethod
   def relocated(
@@ -99,8 +126,9 @@ class Accel:
     built and compacted, like `build_static`'s."""
     accel = cls.__new__(cls)
     accel.ctx, accel.device, accel.keep, accel.refit = ctx, device, keep, False
+    accel._slab = None
     accel.inputs, accel.options = (api.BuildInput * 0)(), {}
-    accel.temp, accel.temp_bytes = byte_buffer(8, device), 8
+    accel.temp, accel.temp_bytes = None, 0
     accel.output, accel.output_bytes, accel.handle = output, nbytes, handle
     return accel
 
@@ -111,6 +139,8 @@ class Accel:
     """
     if update and not self.refit:
       raise RuntimeError("a refit of an acceleration structure built without ALLOW_UPDATE")
+    if self.temp is None:
+      raise RuntimeError("a static compacted/relocated acceleration structure cannot be rebuilt")
     temp, out = address(self.temp), address(self.output)
     self.handle = self.ctx.accel_build(
       stream, self.options[update], self.inputs, temp, self.temp_bytes, out, self.output_bytes, emit
@@ -118,38 +148,111 @@ class Accel:
     return self.handle
 
 
+# Byte alignment of GAS buffers in arena slabs and cache blobs (OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT).
+_ALIGN: Final = 128
+# Maximum bytes per contiguous GAS arena slab (keeps single allocs well within int32 word bounds).
+_SLAB_LIMIT: Final = 1 << 30
+
+
+def _slab_alloc(
+  sizes_bytes: list[int], device: wp.Device
+) -> list[tuple[wp.array[wp.uint64, [int]], wp.array[wp.uint64, [int]]]]:
+  """Sub-allocates 128-byte-aligned `(view, slab)` pairs for `sizes_bytes` from contiguous arena
+  slabs on `device` (one allocation per `_SLAB_LIMIT` chunk instead of one per mesh)."""
+  if not sizes_bytes:
+    return []
+  aligned = [((max(n, 8) + _ALIGN - 1) // _ALIGN) * _ALIGN for n in sizes_bytes]
+  chunks: list[tuple[int, int, int]] = []  # (start_idx, end_idx, total_bytes)
+  start = 0
+  total = 0
+  for i, a in enumerate(aligned):
+    if i > start and total + a > _SLAB_LIMIT:
+      chunks.append((start, i, total))
+      start = i
+      total = 0
+    total += a
+  chunks.append((start, len(aligned), total))
+  out: list[tuple[wp.array[wp.uint64, [int]], wp.array[wp.uint64, [int]]]] = []
+  for s0, s1, nbytes in chunks:
+    slab = byte_buffer(nbytes, device)
+    off = 0
+    for i in range(s0, s1):
+      words = buffer_words(sizes_bytes[i])
+      w0 = off // 8
+      out.append((slab[w0 : w0 + words], slab))
+      off += aligned[i]
+  return out
+
+
 def build_static(ctx: DeviceContext, inputs: list[tuple[api.BuildInput, InputBuffers]], *, device: wp.Device) -> list[Accel]:
   """Static triangle GASes of `inputs` (build input, buffers it reads) on `device`, built (on its
   current stream), then compacted.
 
-  Every GAS is built first, the compacted sizes are read with one synchronisation, then every
-  GAS is compacted; the build buffers (temp, uncompacted output, inputs) are freed.
+  Reuses one shared temp buffer and contiguous 128-byte-aligned output arena slabs (avoiding
+  per-mesh `cudaMalloc` churn and dummy 8-byte post-compaction buffers). Every GAS is built first,
+  compacted sizes are read with one synchronisation, then shrinking GASes are compacted into a
+  single arena slab and the build buffers are freed.
   """
+  if not inputs:
+    return []
   flags = api.BUILD_FLAG_PREFER_FAST_TRACE | api.BUILD_FLAG_ALLOW_COMPACTION
   on = wp.get_stream(device)
   stream = stream_handle(on)
-  gases = [Accel(ctx, build_input, flags, device=device, keep=keep) for build_input, keep in inputs]
-  sizes = wp.zeros(max(len(gases), 1), dtype=wp.uint64, device=device)
+  options = {
+    update: api.AccelBuildOptions(buildFlags=flags, operation=op)
+    for update, op in ((False, api.BUILD_OPERATION_BUILD), (True, api.BUILD_OPERATION_UPDATE))
+  }
+  temp_sizes: list[int] = []
+  out_sizes: list[int] = []
+  for build_input, _keep in inputs:
+    sz = ctx.accel_sizes(options[False], (api.BuildInput * 1)(build_input))
+    temp_sizes.append(max(sz.tempSizeInBytes, sz.tempUpdateSizeInBytes, 8))
+    out_sizes.append(max(sz.outputSizeInBytes, 8))
+  shared_temp = byte_buffer(max(temp_sizes), device)
+  uncompacted_views = _slab_alloc(out_sizes, device)
+  gases = [
+    Accel._from_slab(
+      ctx,
+      build_input,
+      options,
+      temp=shared_temp,
+      temp_bytes=t_bytes,
+      output=view,
+      output_bytes=o_bytes,
+      slab=slab,
+      keep=keep,
+      device=device,
+    )
+    for (build_input, keep), t_bytes, o_bytes, (view, slab) in zip(
+      inputs, temp_sizes, out_sizes, uncompacted_views, strict=True
+    )
+  ]
+  sizes = wp.zeros(len(gases), dtype=wp.uint64, device=device)
   for i, gas in enumerate(gases):
     emit = (api.AccelEmitDesc * 1)(api.AccelEmitDesc(result=address(sizes) + 8 * i, type=api.PROPERTY_TYPE_COMPACTED_SIZE))
     gas.build(stream, emit=emit)
   compacted = host_copy(sizes)  # one synchronisation for every build
-  built = []  # the uncompacted outputs, alive until their compactions ran
-  for gas, size in zip(gases, compacted, strict=False):
-    if 0 < int(size) < gas.output_bytes:
-      output = byte_buffer(int(size), device)
-      gas.handle = ctx.accel_compact(stream, gas.handle, address(output), int(size))
-      built.append(gas.output)
-      gas.output, gas.output_bytes = output, int(size)
-    gas.temp, gas.temp_bytes = byte_buffer(8, device), 8
+  shrink_idx: list[int] = []
+  shrink_bytes: list[int] = []
+  for i, (gas, size) in enumerate(zip(gases, compacted, strict=False)):
+    s_int = int(size)
+    if 0 < s_int < gas.output_bytes:
+      shrink_idx.append(i)
+      shrink_bytes.append(s_int)
+  old_slabs: list[wp.array[wp.uint64, [int]] | None] = []
+  if shrink_idx:
+    compacted_views = _slab_alloc(shrink_bytes, device)
+    for idx, s_int, (view, slab) in zip(shrink_idx, shrink_bytes, compacted_views, strict=True):
+      gas = gases[idx]
+      gas.handle = ctx.accel_compact(stream, gas.handle, address(view), s_int)
+      old_slabs.append(gas._slab)
+      gas.output, gas.output_bytes, gas._slab = view, s_int, slab
+  for gas in gases:
+    gas.temp, gas.temp_bytes = None, 0
     gas.inputs, gas.keep = (api.BuildInput * 0)(), ()
   wp.synchronize_stream(on)
-  del built
+  del old_slabs, uncompacted_views, shared_temp
   return gases
-
-
-# Byte alignment of each structure in the stored blob (OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT).
-_ALIGN: Final = 128
 
 
 def _offsets(nbytes: np.ndarray[[int], np.dtype[np.int64]]) -> np.ndarray[[int], np.dtype[np.int64]]:
@@ -159,14 +262,20 @@ def _offsets(nbytes: np.ndarray[[int], np.dtype[np.int64]]) -> np.ndarray[[int],
 
 def _store(ctx: DeviceContext, gases: list[Accel]) -> dict[str, np.ndarray]:
   """The cached form of built structures: their compacted bytes back to back (`blob`), their
-  sizes and relocation information (`optixAccelGetRelocationInfo`)."""
+  sizes and relocation information (`optixAccelGetRelocationInfo`), read back with one sync."""
   nbytes = np.asarray([g.output_bytes for g in gases], np.int64)
   at = _offsets(nbytes)
-  blob = np.zeros(int(at[-1]) // 8, np.uint64)
+  total_words = int(at[-1]) // 8
   info = np.zeros((len(gases), 4), np.uint64)
+  if total_words == 0 or not gases:
+    return {"blob": np.zeros(0, np.uint64), "nbytes": nbytes, "info": info}
+  staged = wp.zeros(total_words, dtype=wp.uint64, device=gases[0].device)
   for k, g in enumerate(gases):
-    blob[at[k] // 8 : (at[k] + nbytes[k] + 7) // 8] = host_copy(g.output)[: (nbytes[k] + 7) // 8]
+    words = (int(nbytes[k]) + 7) // 8
+    if words > 0:
+      wp.copy(staged, g.output, dest_offset=int(at[k]) // 8, src_offset=0, count=words)
     info[k] = ctx.relocation_info(g.handle)
+  blob = np.asarray(host_copy(staged), np.uint64)
   return {"blob": blob, "nbytes": nbytes, "info": info}
 
 
@@ -302,7 +411,7 @@ def _mesh_inputs(
   gas_of = np.zeros(max(nmesh, 1), np.int64)
   placeholder = -1
   for m in range(nmesh):
-    if used is not None and not used[m]:
+    if (used is not None and not used[m]) or len(meshes.points[m]) == 0 or len(meshes.faces[m]) == 0:
       if placeholder < 0:
         placeholder = len(inputs)
         empty = (wp.zeros(3, dtype=wp.vec3, device=device), wp.zeros(1, dtype=wp.vec3i, device=device))
@@ -343,9 +452,26 @@ def mesh_gases(
   nmesh = len(meshes.points) if has_mesh else 0
   rot = mesh_frames(frames, nmesh)
   faceadr = host_copy(meshes.faceadr)
-  face_mesh = np.zeros(max(int(meshes.face.shape[0]), 1), np.int32)
-  for m in range(nmesh):
-    face_mesh[int(faceadr[m]) : int(faceadr[m]) + len(meshes.faces[m])] = m
+  nface = int(meshes.face.shape[0])
+  if nmesh > 0 and nface > 0:
+    face_counts = np.array([len(f) for f in meshes.faces[:nmesh]], dtype=np.int64)
+    if (
+      int(faceadr[0]) == 0
+      and np.array_equal(faceadr[1:nmesh], faceadr[: nmesh - 1] + face_counts[:-1])
+      and int(faceadr[nmesh - 1]) + int(face_counts[-1]) == nface
+    ):
+      face_mesh = np.repeat(np.arange(nmesh).astype(np.int32), face_counts)
+    else:
+      # Stretched / aliased meshes can share `faceadr` slices; slice assignment overwrites cleanly
+      # (unlike a prefix-sum difference array, which sums overlapping mesh IDs out of bounds).
+      face_mesh = np.zeros(nface, np.int32)
+      for m in range(nmesh):
+        c = int(face_counts[m])
+        if c > 0:
+          a = int(faceadr[m])
+          face_mesh[a : a + c] = m
+  else:
+    face_mesh = np.zeros(max(nface, 1), np.int32)
   key = bake_cache.key(
     "gas",
     device,

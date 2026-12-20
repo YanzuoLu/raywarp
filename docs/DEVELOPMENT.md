@@ -2,7 +2,8 @@
 
 This guide is for people who change `raywarp`: how the pieces fit, the code standards and how
 they are checked, how to test, and how to add a feature or an adapter. The user guide is in
-[`docs/README.md`](README.md). Code establishes implemented
+[`docs/README.md`](README.md), and deferred research tracks + restart blueprints live in
+[`docs/future_work_deferred.md`](future_work_deferred.md). Code establishes implemented
 behaviour, not necessarily intended or correct behaviour. Update affected documentation with each
 code change, and distinguish implemented behaviour, known limitations and planned work.
 
@@ -37,10 +38,10 @@ A frame goes through five layers:
    output buffers, which instances are shared, per-world tables, bakes. Its settings go through
    **`resolve_features`** (`core/build/variants/resolve.py`), which produces `Features` (compile-time, the kernel
    cache key) and `Params` (runtime values).
-5. A **trace backend** (`core/trace/backend.py`) traces the camera rays: the software BVH
-   traversal with the megakernel (`core/trace/accel/`, `core/kernels/`), or OptiX on RT cores
-   (`core/trace/optix/`), whose ray-generation program is the same per-pixel body. Both write the
-   `RenderOutputs` arrays in place.
+5. A **trace backend** (`core/trace/backend.py`) traces the camera rays and dispatches to the best
+   execution tier: **OptiX** on RT cores (`core/trace/optix/`: `fast_pbr`, lazy `rich_{refl,glass,spp}`,
+   and `thin_wavefront`), or **Software BVH** on non-RTX GPUs and CPUs (`core/trace/accel/`,
+   `thin_fast_software`, and `wf_*` wavefront kernels). Both write the `RenderOutputs` arrays in place.
 
 Two rules hold everywhere:
 
@@ -56,8 +57,8 @@ Two rules hold everywhere:
 
 ```text
 raywarp/
-  __init__.py        public API (the host scene and the core, imported eagerly; integrations and
-                     formats are imported on their own: `import raywarp.integrations.mujoco`)
+  __init__.py        public API (lazy PEP 562 `__getattr__` exports; integrations and formats are
+                     imported on their own: `import raywarp.integrations.mujoco`)
   _base/             shared vocabulary, a leaf (types, dims, named tuples, host arguments)
   cache/             the disk caches: cache directory and atomic writes (paths), code digests,
                      `python -m raywarp.cache.prune`
@@ -88,7 +89,7 @@ raywarp/
       grading/       (device) display transform: tone mappers, sRGB, colorimetry, grading, Look
       display/       (device) the deferred display pass, chromatic aberration
       temporal/      (device) the motion output's history, state and per-pixel body
-      aa/            FXAA (a plain Warp module)
+      aa/            TAA & Neural TSR (plain Warp modules)
       sensor/        the sensor pass (rolling shutter, motion blur, noise, depth models) and its
                      inputs (plain Warp modules)
     outputs/         RenderOutputs, ground truth, point clouds, camera export, semantic classes
@@ -100,38 +101,46 @@ raywarp/
       worlds/        per-world tables, PerWorld / Layout (sharing), derived fields, validation
       platform/      DeviceCaps (every CPU / CUDA difference), launches, cadence, module lock,
                      bake cache
-    build/           what the kernels are built for and where they come from
-      variants/      resolve_features, canonical keys, tiers, class sets, tuning, explain, nearby
-      kernel_cache/  prebuilt bundle, kernel-code list, store (+ kernels.json), warmup, hashes
-    kernels/         (device) the megakernel: pixel.py, surface, lighting, reflections, ambient,
-                     layer, first_hit, display, probe; @device_generic (generic.py), native C++
-                     builtins (native.py / .pyi)
-      abi/           Features, toggles, structs, output layout, tables, queries, counters
+    build/           what the kernels are built for and how they are cached
+      variants/      resolve_features, canonical keys, tier bitmasks (`tiers.py`), explain
+      kernel_cache/  kernel-code digest list (`kernel_code.py`), local PTX/OptiX cache primitives,
+                     module hashing (`module_hash.py`), remote asset store (`store.py`)
+    kernels/         (device) shared shading / wavefront / display device modules: `wf_primary`,
+                     `wf_secondary`, `wf_finalize`, `wf_gi`, `surface`, `lighting`, `reflections`,
+                     `ambient`, `layer`, `first_hit`, `display`, `probe`; `@device_generic`
+                     (`generic.py`), native C++ builtins (`native.py`)
+      abi/           Features, toggles, structs, output layout, tables, queries
   integrations/      simulators and frameworks (each needs its extra)
-    mujoco/          aliased mjw Model / Data, MuJoCo Warp's render API, MJX (mjx.py)
+    mujoco/          aliased mjw Model / Data, MuJoCo Warp's render API, `from_usd`, CPU / MJX
     newton/          scenes bound to bodies; drop-ins sensor.SensorCamera,
-                     headless.ViewerRaywarpHeadless (imported from their packages: Newton >= 1.7)
+                     headless.ViewerRaywarpHeadless (imported from their packages: Newton >= 1.8)
     mjlab/           mjlab's RGB renderer entry point
     isaaclab/        an Isaac Lab 3.0 camera renderer on the Newton adapter (cfg, renderer:
                      imported from their modules: they import Isaac Lab)
+    robolab.py       NVIDIA RoboLab integration (`patch_env_cfg`, `with_raywarp`)
+    airsim.py        AirSim multi-vehicle + LiDAR bridge
+    openfly.py       OpenFlyV2 FLU trajectory + LiDAR bridge
   formats/           scene files (each needs its extra)
     usd/             stage -> Scene: stage/ (prims, meshes, cameras, lights), materials/ (preview,
-                     MaterialX, UDIM, mdl/: MDL bake), render settings map
-    gltf/            glTF 2.0 -> USD stage (to_usd.py) read by the USD adapter, content-hash cache
+                     MaterialX + direct pxr reader `mtlx_direct.py`, UDIM, mdl/: MDL bake)
+    gltf/            direct stdlib glTF 2.0 / GLB loader (Pillow only) + optional `to_usd.py`
   viewer/            the web viewer (`raywarp view`)
-  cli/               the `raywarp` command (view, record, convert, prepare, kernels, cache, info)
+  cli/               the `raywarp` command (view, record, convert, prepare, warmup, cache, info)
   video/             MP4 recording of the `rgb` output (`raywarp record`)
-  kernels.py         `rw.kernels`: the prebuilt kernels' switches, info, fetch
   data/              shipped tables (DFG LUT, LTC fits), read with importlib.resources
 ```
 
 The top-level packages form layers (`tests/contracts/test_import_cycles.py` `test_layers`):
 `_base`, `cache` < `settings` < `scene` < `core` < `randomize`, `formats` < `integrations` <
 `viewer`; the only upward import is a deferred one (the host scene's "flux as rendered" through
-the upload's light derivation, cycle C4). Inside `core`, a package is device code (the PTX list:
-`trace.rays`, `trace.accel`, `trace.optix.device`, `shade`, `post.{exposure, grading, display,
-temporal}`, `kernels`) or host code, never both; device code reads host modules only through the
-`HOST_ONLY` / `HOST_CONSTANTS` names of `kernel_code.py` (`tests/contracts/test_kernel_code.py`).
+the upload's light derivation, cycle C4). Inside `core`, a package is OptiX device code (the
+`PTX_PACKAGES` / `PTX_MODULES` lists of `kernel_code.py`: `trace.rays`, `trace.accel`,
+`trace.optix.device`, `shade`, `kernels`, plus small shared post helpers — plain-Warp post passes
+like `bloom`, `dof`, `sss`, `lut`, `deferred`, `history`, `auto` stay in `WARP_MODULES` so editing
+them never invalidates OptiX PTX) or host code, never both; device code reads host modules only
+through the `HOST_ONLY` / `HOST_CONSTANTS` names of `kernel_code.py`, and OptiX PTX caches key on
+AST-normalized `program_digest(scope)` (`"thin"` / `"fast"` / `"rich"` — tested by
+`tests/contracts/test_kernel_code.py`).
 
 Tests are in `tests/`, by area (section 5.1); the benchmark script in `benchmarks/`
 ([`benchmarks/README.md`](../benchmarks/README.md)); maintenance scripts in `tools/` (section 9).
@@ -202,8 +211,10 @@ The adapters:
   per Isaac camera: `render_batch` renders a group once) writing Isaac's (N, H, W, C) outputs
   (`contract.py`; in place for a camera alone), and
   Isaac's visual-material writes land in per-world color tables (`materials.py`).
-- **glTF** (`gltf/`): `rw.formats.gltf.load(path, cache=...)` converts the asset to a USD stage
-  (`to_usd.py`, also `raywarp convert`'s) kept by content hash, read by `rw.formats.usd.load`.
+- **glTF** (`gltf/`): `rw.formats.gltf.load(path, cache=...)` uses a direct Python-stdlib glTF 2.0 /
+  GLB reader (`loader.py`, Pillow only, parallel texture decode), cached by content hash; optional
+  `to_usd.py` (used by `raywarp convert` / `gltf.stage`) exports a USD stage when `raywarp[usd]` is
+  installed.
 
 Code two or more adapters use lives with what it is about: the image color-space default in
 `scene/images/colorspace.py` (`auto_colorspace`), USD prim path relations in `formats/usd/prim_paths.py`
@@ -309,44 +320,54 @@ list of runtime fields: the tables of `docs/settings.md` and `README.md` are gen
 
 **How**: `resolve_features(settings, caps, per_world, device) -> (Features, Params)` is a pure
 host function. "auto" values resolve against `GpuScene.capabilities` and the `PerWorld`
-declaration (a per-world `material.mirror` compiles the mirror reflectance in). Then `canonical(f)`
+declaration (a per-world `material.coat_weight` enables clearcoat). Then `canonical(f)`
 collapses values the kernel cannot see (shading fields of a depth / segmentation-only render,
 shadow fields with shadows off, a shadow budget covering every light, layer count without
-transparency, mesh fields without meshes), so equivalent settings
-share one kernel (`tests/unit/test_canonical_features.py`). `Features` (`kernels/abi/features.py`, built
-only by `resolve_features`, no defaults) is the key of the process-wide kernel cache
-(`kernels/pixel.py` `megakernel` is a `functools.cache` on it) and of the OptiX build
-(`trace/optix/launch.py` `spec_key`); compiled modules persist in Warp's on-disk kernel cache.
+transparency, mesh fields without meshes), so equivalent settings share one dispatch plan
+(`tests/unit/test_canonical_features.py`). `Features` (`kernels/abi/features.py`, built only by
+`resolve_features`, no defaults) drives runtime tier selection and build-word bit packing
+(`core/build/variants/tiers.py`) across the fixed split-PTX OptiX modules, Software BVH inline
+fast kernels, and Wavefront thin-trace kernels; compiled modules persist in Warp's on-disk kernel
+cache (`~/.cache/warp`) and `~/.cache/raywarp/{ptx,optix}/`.
 `Params` (`kernels/abi/structs.py`) carries the continuous values; per-world tables carry the rest.
 
-**Why**: a feature that is off costs nothing (its code is not emitted), and continuous knobs
-(exposure, roughness thresholds, fog, every per-world table) change without recompiling.
+**Why**: fixed pure-Python Warp modules eliminate steady-state NVRTC recompiles across scenes,
+settings, and AOVs, while OptiX bound values (`OptixModuleCompileBoundValueEntry`) and runtime
+tier bitmasks keep inactive features out of hot inner loops.
 
-### 3.7 The megakernel (`core/kernels/` and the other device packages)
+### 3.7 Split-PTX Inline & Wavefront Kernels (`core/kernels/`, `core/trace/optix/`)
 
-**What**: one thread per (world, camera ray). `kernels/pixel.py` `make_render_pixel(f, tracer)`
-builds the per-pixel body: for each sub-pixel sample, trace the primary ray, shade the hit
-(`kernels/surface.py`; lights with ray-traced shadows `kernels/lighting.py`,
-`shade/shadows/visibility.py`; split-sum ambient; emission), optionally a glossy reflection ray
-(`kernels/reflections.py`; a MuJoCo mirror is a specular F0 like any), continue through translucent layers, then fog, tone map
-(`kernels/display.py`) and write the outputs.
+**What**: Raywarp organizes device shading and tracing into three complementary execution tiers
+built from the same shared `core/shade/` and `core/kernels/` building blocks (`surface.py`,
+`lighting.py`, `reflections.py`, `ambient.py`, `layer.py`, `display.py`):
 
-**How**: factories (`make_*`) compose named `wp.func` pieces specialised with `wp.static(f.x)`
-branches; the top-level factory wires them. The same body is the software megakernel
-(`megakernel(f)`), the OptiX ray-generation program and the temporal body
-(`post/temporal/pixel.py`).
-Kernel inputs are grouped into structs (`kernels/abi/structs.py`, filled per frame by
-`trace/frame_structs.py`, which only copies array descriptors and is cached by array identity).
-`shade/materials/` holds the shading maths (Filament BRDF `brdf.py`, materials, texture maps);
-`trace/rays/` the camera models, projections and ray bundles; `shade/environment/` IBL `ibl.py` /
-`envmap.py`, fog and the background; `shade/lights/` the lights (punctual, LTC area lights, light
-grid, light pack and caps); `shade/shadows/` the shadow rays and the shadow budget; `shade/gi/`
-the GI probes; `post/exposure/`, `post/grading/` (tone mapping, sRGB, grading) and
-`post/display/` the display passes; `post/temporal/` the motion output's history; `kernels/abi/` the
-`Features`, structs, toggles and counters.
+- **OptiX Inline Fast & Rich** (`core/trace/optix/device/thin_fast_programs.py`,
+  `thin_fast_rich_programs.py`): 9 pure-Python Warp OptiX PTX modules (`thin`, `thin_fast` opaque
+  core `-30.8%` + lazy `thin_fast_alpha`, `thin_fast_refl` + `thin_fast_bounce`, `K030` 2-launch
+  `thin_fast_glass_opaque` → `thin_fast_glass` + `thin_fast_glass_bounce`, and `thin_fast_spp`),
+  cached by AST-scoped `program_digest(scope)`, specialized with OptiX bound values (`thin_fast_glass`
+  cold bound compile `1.73 s`), and per-arch register caps (`sm_120` 64/96, `sm_89` 96/128). Every
+  single one of the 9 modules audits at **`0 B .local` / `0 vprintf` / `0 external call.uni`**
+  (`tools/ptx_audit.py`), with `FastLaunchParams = 7,272 B` and `RichLaunchParams = 7,456 B <= 7,680 B`.
+- **Software Inline Fast** (`core/trace/optix/thin_fast_software.py`,
+  `thin_fast_software_rich.py`): collapsed $2^{15} \to \le 3$ uber-variants per family (`1.93×`
+  faster cold compile), running at `SW_FAST_BLOCK_DIM = 256` (`0 B` SMEM BVH stack so 100% of
+  unified SMEM/L1 serves BVH nodes & triangles — `+26.1%` H200 / `+16.4%` A100 over `b=64`).
+- **Wavefront Thin-Trace** (`core/kernels/wf_primary.py`, `wf_secondary.py`, `wf_finalize.py`,
+  `wf_gi.py`, `thin_programs.py`): unified `shade_primary`/`shade_layer` (`-46.5%` compile),
+  general chunked fallback (`~256 MiB` scratch budget, `>16.7M`-thread multi-chunk safe) for SVGF,
+  budgeted `shadows.max_casters`, `spp > 1` + glass, and dim-1 flex.
 
-**Why**: one specialised kernel per configuration keeps registers and branches to what the
-scene and settings use; one body for both backends keeps their pixels identical.
+**How**: factories (`make_*`) compose `@wp.func` shading primitives across `shade/materials/`
+(OpenPBR 1.1.1 BRDF, layers, texture maps), `trace/rays/` (camera models, projections, ray
+bundles), `shade/environment/` (IBL, envmap, fog, background), `shade/lights/` (punctual, LTC
+area lights, light grid, Light BVH, light pack), `shade/shadows/` (visibility, shadow budget,
+area shadows), `shade/gi/` (SVOPP probe volume, ambient cube, HW-3D AO, linear basis GI),
+`post/` (TAA, Neural TSR, SVGF, exposure, AgX / PBR Neutral / ACES tone mapping, bloom, SSS, DoF,
+3D LUTs, camera ISP), and `kernels/abi/` (`Features`, structs, toggles).
+
+**Why**: keeping the fast and rich inline kernels separate from the general wavefront fallback
+gives 1-launch RL throughput with zero steady-state recompiles and clean register / stack budgets.
 
 ### 3.8 Trace backends (`core/trace/backend.py`, `core/trace/accel/`, `core/trace/optix/`)
 
@@ -368,7 +389,7 @@ are a `Tracer` (`kernels/abi/rays.py`).
   whatever backend renders the camera rays. Ordered and unordered scene queries retain the
   current child separately from their 32-entry pending-node stack, including single-tree
   scenes, so depth-32 SAH leaves remain reachable. Direct node access is validated for the Warp
-  families `trace.accel.nodes.VALIDATED_WARP` (1.18; 1.19 is excluded for its sm_120 texture
+  families `trace.accel.nodes.VALIDATED_WARP` (1.18, 1.20; 1.19 is excluded for its sm_120 texture
   regression, warp#2258; pyproject caps warp-lang to them); other families
   raise an actionable compatibility error before compilation. Every private Warp use is fenced
   in tests/contracts/test_warp_private.py, which a Warp upgrade runs first.
@@ -690,7 +711,7 @@ Layout (`tests/`), one file per feature:
 | `adapters/{mujoco,newton,isaaclab,usd,gltf}/` | one directory per adapter (`usd/`: USD, MDL, MaterialX, images, `.rayw` caches) |
 | `contracts/` | API and runtime contracts: import boundary, keyword-only, Warp runtime, conformance kit, typing contracts (`typing_*.py`, checked by pyrefly) |
 | `calibration/` | light units and emission |
-| `tooling/` | docs, CLI, packaging, the benchmark script, the native build hook, the prebuilt-kernels and release tooling, the web viewer |
+| `tooling/` | docs, CLI (`warmup`, `info`, `cache`, `convert`, `prepare`, `record`, `view`), packaging, benchmark script, native build hook, PTX audit & release tooling, web viewer |
 | `fixtures/`, `data/` | shared helpers and fakes (`from fixtures import optix_fake`), test data |
 
 A test file imports helpers of its own directory or of `fixtures/` (and `conftest`: `REPO`,
@@ -782,15 +803,15 @@ Which reference decides what:
    (`core/shade/lights/`, `core/post/grading/`, `core/shade/materials/`, ...),
    built by a `make_*` factory and wired with `wp.static(f.<field>)` so it is not emitted when
    off. Follow S1-S5: In/Out groups, docstrings, `inline=True` on hot pieces (section 8).
-5. **Both backends.** The OptiX ray-generation program reuses `make_render_pixel`; check the
-   launch parameter size (`core/trace/optix/device/params.py`) if you add struct fields, and run
-   `tests/optix_backend/test_optix_host.py` (CPU, fake OptiX).
+5. **Both backends.** Wire the feature into the OptiX inline/wavefront programs and Software BVH
+   kernels; check launch parameter sizes (`core/trace/optix/device/params.py`) if adding struct
+   fields, and run `tests/optix_backend/test_optix_host.py` (CPU, fake OptiX).
 6. **Default.** Decide the field's default (`RenderSettings()`, its group's default) and its
-   `FAST` value (`settings/render.py`) and why; a compile-time field must keep the default,
-   `FAST` and the recipes on a prebuilt tier (`core/build/variants/tiers.py`, `python -m tools.prebuilt.zero
-   holes`).
-7. **Test and evidence.** A unit test of the effect on a tiny scene, and timing on GPU for hot-path changes (megakernel local memory and
-   registers through `wp.get_cuda_kernel_properties`, then a GPU run).
+   `FAST` / `BALANCED` / `QUALITY` values (`settings/render.py`) and why; pack runtime tier
+   switches in `core/build/variants/tiers.py` so toggling the field triggers zero recompiles.
+7. **Test and evidence.** A unit test of the effect on a tiny scene, and GPU verification for
+   hot-path changes (audit PTX `.local` bytes and `call.uni` with `python tools/ptx_audit.py` and
+   registers via `wp.get_cuda_kernel_properties`, then time on GPU).
 
 A new trace backend implements the `TraceBackend` Protocol and registers in
 `core/trace/backend.py`; a new device kind fills `DeviceCaps` in `core/pipeline/platform/device.py`.
@@ -853,9 +874,9 @@ Measured during the refactor:
   sits in local memory and made the traversal 38-60 % slower; on the CPU clang removes it, so a
   CPU timing hides it. Read in place (`nodes.int_at` / `float_at`) or keep the array a plain
   local. Writes are in place.
-- **A CPU timing is not GPU evidence.** For hot-path changes check the megakernel's registers
-  and local memory before and after (`wp.get_cuda_kernel_properties`, compare on the same
-  architecture: an L4 sm_89 build is not comparable with an RTX build), then time on a GPU.
+- **A CPU timing is not GPU evidence.** For hot-path changes check kernel registers, `.local`
+  stack bytes, and `call.uni` sites (`python tools/ptx_audit.py` and
+  `wp.get_cuda_kernel_properties`, comparing on the same GPU architecture), then time on GPU.
 - **Keep vendored arithmetic in the same operation order**: that is what keeps results
   bit-identical across refactors.
 - Prototype `wp.ref[T]` on a tiny kernel before relying on it.
@@ -890,5 +911,5 @@ python tools/settings_table.py                          # check the generated do
 - `hf/`: `python -m tools.hf`, Hugging Face jobs, caches and spend (section 5.2,
   [`tools/hf/README.md`](../tools/hf/README.md)).
 - `native/`: the install-time build hook (`hook.py`: OptiX headers + MDL SDK bundled in `raywarp/_native`).
-- `prebuilt/`: builds the prebuilt-kernels bundle and wheel.
-- `release/`: release tooling (the kernels wheel variants and their index, the release smokes).
+- `ptx_audit.py`: inspects compiled split-PTX modules for `.local` spills, `call.uni`, and trace sites.
+- `release/`: release tooling (`code_memo.py`, benchmark scene manifest, release smoke checks).

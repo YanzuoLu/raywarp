@@ -30,9 +30,11 @@ def applies(prim: Usd.Prim) -> bool:
 
 
 def prim_label(prim: Usd.Prim) -> str:
-  """The prim's own semantic class label ("" for none)."""
+  """The prim's own semantic class label ("" for none), inspecting only authored attributes."""
+  if not any(n.startswith((_LABELS, "semantic:")) for n in prim.GetAuthoredPropertyNames()):
+    return ""
   by_taxonomy: dict[str, str] = {}
-  for attr in prim.GetAttributes():
+  for attr in prim.GetAuthoredAttributes():
     name = attr.GetName()
     if name.startswith(_LABELS):
       value = attr.Get()

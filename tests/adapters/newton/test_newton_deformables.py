@@ -156,3 +156,27 @@ def test_a_soft_body_skin_is_a_closed_surface_and_loose_particles_are_reported()
   report = rw_newton.load(model).report
   assert report.dropped["newton.particles(unrendered)"] == 2  # the grid's centre particle and the loose one
   assert _depth(model, model.state())[0, 4, 4] == pytest.approx(HEIGHT - 0.9, abs=1e-3)  # the top at 0.5 + 0.4
+
+
+def test_check_repeats_rejects_same_column_multisets_and_cross_world_triangles():
+  """`_check_repeats` sorts triangle rows as tuples (not independent columns) and verifies all 3
+  vertices of every triangle stay inside one world's particle block."""
+  from raywarp.integrations.newton.deformables import ParticleRows, _check_repeats
+
+  rows = ParticleRows(start=0, count=6, stride=6, nsource=2)
+  # Same triangles in a different row order pass.
+  same_reordered = np.array([[0, 1, 2], [3, 4, 5], [9, 10, 11], [6, 7, 8]], np.int64)
+  _check_repeats(same_reordered, rows)
+  # Identical per-column multisets ({0,3}, {1,4}, {2,5}) but different triangles must fail.
+  swapped_col = np.array([[0, 1, 2], [3, 4, 5], [6, 10, 8], [9, 7, 11]], np.int64)
+  with pytest.raises(ValueError, match="differ from world 0"):
+    _check_repeats(swapped_col, rows)
+  # Cross-world triangle (v0 in world 0, v2 in world 1) must fail.
+  cross_world = np.array([[0, 1, 8], [6, 7, 8]], np.int64)
+  with pytest.raises(ValueError, match="one world's block"):
+    _check_repeats(cross_world, rows)
+  # Vertex in the inter-world gap (stride > count) must fail.
+  gapped = ParticleRows(start=0, count=4, stride=6, nsource=2)
+  out_of_block = np.array([[0, 1, 4], [6, 7, 10]], np.int64)
+  with pytest.raises(ValueError, match="one world's block"):
+    _check_repeats(out_of_block, gapped)

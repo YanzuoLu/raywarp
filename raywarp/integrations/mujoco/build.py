@@ -24,14 +24,16 @@ from raywarp.core.pipeline.derive.fields import DeriveInputs
 from raywarp.core.pipeline.derive.materials import DerivedMaterials, derive
 from raywarp.core.pipeline.gpu_scene.binding import InstancePoses, Slots
 from raywarp.core.pipeline.gpu_scene.deformables import Deformables
-from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, Capabilities, EnvSuns, GpuScene, Meshes, MeshInstances
+from raywarp.core.pipeline.gpu_scene.gpu_scene import Capabilities, EnvSuns, GpuScene, Meshes, MeshInstances
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.textures.formats import TextureStorage
-from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOptions
+from raywarp.core.pipeline.upload.optics import OpticsInputs, see_through
+from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, MeshLod, SceneOptions
 from raywarp.integrations.mujoco import flex as mj_flex
 from raywarp.integrations.mujoco import lights as mj_lights
 from raywarp.integrations.mujoco import materials as mj_materials
 from raywarp.integrations.mujoco import meshes as mj_meshes
+from raywarp.integrations.mujoco._cameras import mjm_cameras
 from raywarp.integrations.mujoco.binding import BATCHED_NDIM, MjwBinding, dynamic_geoms, moving_lights
 from raywarp.integrations.mujoco.capabilities import Content, content
 from raywarp.integrations.mujoco.environment import environment
@@ -55,6 +57,8 @@ class _Options:
   unset_roughness: float | None
   textures: TextureStorage
   env_sun: bool
+  env_lobes: int
+  mesh_lod: MeshLod | None
   data: mjw.Data | None
   flexes: Column[np.bool_]
 
@@ -73,35 +77,6 @@ def _derive(mats: tuple[Material, ...], report: LoadReport) -> tuple[DerivedMate
     np.where(mask, table.ext_alpha_cutoff, 0.0).astype(np.float32),
     DeriveInputs.of(table, derived, None),
   )
-
-
-def _cameras(mjm: mujoco.MjModel) -> dict[str, CameraSpec]:
-  """The model's cameras in id order, each mounted on itself (`camera.pos` / `camera.rot` from `d`).
-
-  An unnamed camera i is "camera<i>", suffixed with "#" until no other camera has that name:
-  one entry per camera, so `GpuScene.camera_names[i]` is camera i.
-  """
-  names = [mujoco.mj_id2name(mjm, mujoco.mjtObj.mjOBJ_CAMERA, i) or "" for i in range(mjm.ncam)]
-  taken = set(names)
-  cams = {}
-  for i in range(mjm.ncam):
-    name = names[i]
-    if not name:
-      name = f"camera{i}"
-      while name in taken:
-        name += "#"
-      taken.add(name)
-    ortho = int(mjm.cam_projection[i]) == int(mujoco.mjtProjection.mjPROJ_ORTHOGRAPHIC)
-    fx, fy, cx, cy = (float(v) for v in mjm.cam_intrinsic[i])
-    sw, sh = (float(v) for v in mjm.cam_sensorsize[i])
-    cams[name] = CameraSpec(
-      fovy=float(mjm.cam_fovy[i]),
-      intrinsics=(fx, fy, cx, cy),
-      sensor_size=(sw, sh),
-      projection="orthographic" if ortho else "perspective",
-      mount=name,
-    )
-  return cams
 
 
 @final
@@ -153,6 +128,7 @@ def scene(  # noqa: PLR0913  # the model, its device copy, its data and keyword-
   options: SceneOptions = DEFAULT_SCENE_OPTIONS,
   adapter: Options = DEFAULT_OPTIONS,
   lighting: Lighting | None = None,
+  usd_stage: object | None = None,
 ) -> GpuScene[mjw.Data]:
   """GpuScene of a MuJoCo model, on the device of `m` (the current Warp device by default).
 
@@ -192,11 +168,17 @@ def scene(  # noqa: PLR0913  # the model, its device copy, its data and keyword-
       14.97) for MuJoCo-like brightness. Extra lights are added to the model itself before compiling
       (`rw.integrations.mujoco.add_lights(spec, lighting)`): the light tables are MuJoCo Warp's,
       aliased.
+    usd_stage: optional OpenUSD stage path (or `pxr.Usd.Stage`) for full OpenUSD visual fidelity
+      driven by MuJoCo Warp physics (`raywarp.integrations.mujoco.from_usd`).
 
   Raises:
     ValueError: for a model with nothing to render in the enabled groups, extra lights in
       `lighting` or `options.emissive_lights=True`.
   """
+  if usd_stage is not None:
+    from raywarp.integrations.mujoco.from_usd import from_usd as mujoco_from_usd  # noqa: PLC0415  # optional usd extra
+
+    return mujoco_from_usd(mjm, m, usd_stage, d, options=options, lighting=lighting)
   if options.emissive_lights:
     raise ValueError(
       "rw.integrations.mujoco.scene: MuJoCo emission lights nothing: SceneOptions.emissive_lights=True is not supported"
@@ -218,6 +200,8 @@ def scene(  # noqa: PLR0913  # the model, its device copy, its data and keyword-
     unset_roughness=adapter.unset_roughness,
     textures=options.textures,
     env_sun=options.env_sun,
+    env_lobes=options.env_lobes,
+    mesh_lod=options.mesh_lod,
     data=d,
     flexes=flexes,
   )
@@ -232,7 +216,6 @@ def _capabilities(  # noqa: PLR0913  # the scan's parts, keyword-only
   flex: Deformables,
   lit: mj_lights.LightTables,
   suns: EnvSuns,
-  mirror: Column[np.float32],
   cutoff: Column[np.float32],
   rendered: Column[np.bool_],
 ) -> Capabilities:
@@ -247,7 +230,6 @@ def _capabilities(  # noqa: PLR0913  # the scan's parts, keyword-only
     textures=used.slots,
     has_alpha=used.has_alpha,
     alpha_map=used.alpha_map,
-    has_mirror=bool(np.any(mirror[used.materials] > 0.0)),
     has_spot=used.has_spot,
     has_area_lights=bool(np.any(lit.shape != int(LightShape.NONE))),
     mesh_frames=meshes.frames is not None,
@@ -266,11 +248,10 @@ def _tables(
     """A (1, n) batched float table of `values`."""
     return wp.array(values.reshape(1, -1), dtype=float, device=device)
 
-  nmat = len(derived.mirror)
+  nmat = len(derived.base_metalness)
   tables: Slots = {
     "material.base_metalness": row(derived.base_metalness),
     "material.specular_roughness": row(derived.specular_roughness),
-    "material.mirror": row(derived.mirror),
     "light.strength": row(lit.intensity),
     "light.range": row(lit.range),
     "light.radius": row(lit.radius),
@@ -339,7 +320,9 @@ def _binding(  # noqa: PLR0913  # the model, its rendered geoms and keyword-only
     moving=moving_lights(mjm, m, d),
     hfields=hfields,
     rendered=np.flatnonzero(rendered).astype(np.int32),
-    mesh_geoms=geoms(mujoco.mjtGeom.mjGEOM_MESH),
+    mesh_geoms=np.flatnonzero(
+      rendered & ((mjm.geom_type == mujoco.mjtGeom.mjGEOM_MESH) | (mjm.geom_type == mujoco.mjtGeom.mjGEOM_SDF))
+    ).astype(np.int32),
     hfield_geoms=geoms(mujoco.mjtGeom.mjGEOM_HFIELD),
     meshes=meshes,
     scanned=scanned,
@@ -356,7 +339,7 @@ def _scene(mjm: mujoco.MjModel, m: mjw.Model, rendered: Column[np.bool_], opts: 
   used = content(mjm, m, rendered)
   pack = upload_textures(mjm, host_copy(m.mat_texid), used.materials, storage=opts.textures, device=device)
   hfields = height_fields(mjm, m, mj_meshes.used_hfields(mjm, m, rendered))
-  meshes = mj_meshes.meshes(mjm, m, hfields, device=device)
+  meshes = mj_meshes.meshes(mjm, m, hfields, device=device, mesh_lod=opts.mesh_lod)
   meshes.used = used_meshes(mjm, m, rendered)
   flex = mj_flex.deformables(mjm, mjd, opts.flexes, device)
   lit = mj_lights.light_tables(mjm, opts.lighting.exposure, off=opts.lighting.replace)
@@ -373,10 +356,26 @@ def _scene(mjm: mujoco.MjModel, m: mjw.Model, rendered: Column[np.bool_], opts: 
     report,
     use_skybox=opts.use_skybox,
     env_sun=opts.env_sun,
+    env_lobes=opts.env_lobes,
     ambient=_ambient(mjm, opts.lighting),
     device=device,
   )
   nlight = mjm.nlight + len(env.suns)
+  base_mat = np.asarray(derived.base, np.float32).reshape(-1, 4)
+  see_alpha = np.where(base_mat[:, 3] < 1.0, 1.0, -1.0).astype(np.float32)
+  mj_optics = OpticsInputs(
+    medium=np.zeros((mjm.nmat, 4), np.float32),
+    volume=np.zeros(mjm.nmat, bool),
+    see=see_through(base_mat, see_alpha),
+    see_alpha=see_alpha,
+    transmissive=np.zeros(mjm.nmat, bool),
+    base=base_mat,
+    color=np.asarray(mjm.geom_rgba, np.float32).reshape(ngeom, 4),
+    doubled=np.zeros(ngeom, bool),
+    closed=np.asarray(mjm.geom_type) != int(mujoco.mjtGeom.mjGEOM_PLANE),
+    chord=np.zeros(ngeom, np.float32),
+    material=np.asarray(mjm.geom_matid, np.int32).reshape(ngeom),
+  )
   return GpuScene(
     device=device,
     ninstance=ngeom,
@@ -394,7 +393,7 @@ def _scene(mjm: mujoco.MjModel, m: mjw.Model, rendered: Column[np.bool_], opts: 
     instance_shadow_transmit=np.zeros((ngeom, 3), np.float32),
     instance_optics=np.zeros((ngeom, OPTICS_ROWS, 4), np.float32),
     instance_twosided=np.zeros(ngeom, np.int32),
-    optics_inputs=None,
+    optics_inputs=mj_optics,
     light_instance=np.full(mjm.nlight, -1, np.int32),
     light_visible=np.zeros((0, 2), np.int32),
     meshes=meshes,
@@ -405,7 +404,7 @@ def _scene(mjm: mujoco.MjModel, m: mjw.Model, rendered: Column[np.bool_], opts: 
     tex_layout=wp.array(pack.layouts, dtype=int, device=device),
     environment=env,
     headlight=mj_lights.headlight(mjm, opts.lighting.headlight, off=opts.lighting.replace),
-    cameras=_cameras(mjm),
+    cameras=mjm_cameras(mjm),
     clip=(float(mjm.vis.map.znear * extent), float(mjm.vis.map.zfar * extent)),
     capabilities=_capabilities(
       mjm,
@@ -414,7 +413,6 @@ def _scene(mjm: mujoco.MjModel, m: mjw.Model, rendered: Column[np.bool_], opts: 
       flex=flex,
       lit=lit,
       suns=env.suns,
-      mirror=derived.mirror,
       cutoff=cutoff,
       rendered=rendered,
     ),

@@ -61,6 +61,13 @@ _COLUMNS: Final = (
 )
 
 
+def _all_finite(values: Array) -> bool:
+  """Whether every element of `values` is finite, without allocating a full boolean temporary."""
+  if values.size == 0:
+    return True
+  return bool(np.isfinite(values.min()) and np.isfinite(values.max()))
+
+
 def finite_attributes(attributes: MeshAttributes, report: LoadReport, where: object, *, source: str = "Mesh") -> MeshAttributes:
   """`attributes` without the value pools holding NaN / inf (each dropped with its index and
   reported as `<source>.<pool>.non_finite` at `where`): an adapter's way to keep a mesh whose
@@ -69,10 +76,14 @@ def finite_attributes(attributes: MeshAttributes, report: LoadReport, where: obj
   out = MeshAttributes(**attributes)
   for pool, index in _POOLS:
     values = out.get(pool)
-    if values is not None and not np.all(np.isfinite(np.asarray(values, np.float64))):
-      report.drop(f"{source}.{pool}.non_finite", where)
-      out[pool] = None
-      out[index] = None
+    if values is not None:
+      arr = np.asarray(values)
+      if arr.dtype.kind not in "f":
+        arr = arr.astype(np.float32)
+      if not _all_finite(arr):
+        report.drop(f"{source}.{pool}.non_finite", where)
+        out[pool] = None
+        out[index] = None
   return out
 
 
@@ -162,7 +173,7 @@ def _corner(  # noqa: PLR0913  # named pool and index, then keyword-only shape/c
   if name == "colors" and v.shape[1] == _RGB:
     v = np.concatenate([v, np.ones((len(v), 1), np.float32)], axis=1)
   v = np.ascontiguousarray(v.reshape(-1, width))
-  if not np.all(np.isfinite(v)):
+  if not _all_finite(v):
     raise ValueError(f"mesh {name}: NaN / inf values")
   i = tris if index is None else _indices(index, name=name, count=len(v)).reshape(-1, 3)
   if index is None and len(v) != npoint:
@@ -179,7 +190,7 @@ def _mesh(
   p = np.ascontiguousarray(points, dtype=np.float32)
   _check_rows(p, name="points", width=3)
   p = p.reshape(-1, 3)
-  if not np.all(np.isfinite(p)):
+  if not _all_finite(p):
     raise ValueError("mesh points: NaN / inf values")
   t = np.asarray(tris)
   _check_rows(t, name="triangle", width=3)

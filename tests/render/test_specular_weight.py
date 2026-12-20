@@ -73,7 +73,7 @@ def _scene(
       specular_weight=weight,
       specular_roughness=0.35,
       ext=rw.scene.RaywarpExt(
-        flags=MaterialFlags.SPECULAR_CURVE if curve else MaterialFlags.DIELECTRIC_SPECULAR_LEVEL if native else MaterialFlags(0)
+        flags=MaterialFlags.DIELECTRIC_SPECULAR_LEVEL if native else MaterialFlags(0)
       ),
     )
   )
@@ -169,18 +169,14 @@ def test_compiled_metal_live_weight_is_world_local_and_linear(lighting: Literal[
     r.close()
 
 
-@pytest.mark.parametrize("curve", [False, True])
-def test_declared_unit_weight_matches_static_compiled_response(curve: bool) -> None:
-  static = _renderer(1.0, 0.4, declared=False, curve=curve)
-  active = _renderer(1.0, 0.4, declared=True, curve=curve)
+def test_declared_unit_weight_matches_static_compiled_response() -> None:
+  static = _renderer(1.0, 0.4, declared=False)
+  active = _renderer(1.0, 0.4, declared=True)
   try:
     static.render()
     active.render()
     np.testing.assert_array_equal(required(static.outputs.hdr).numpy(), required(active.outputs.hdr).numpy())
-    if curve:
-      assert static.features.specular_curve and active.features.specular_curve
-    else:
-      assert not static.features.specular_weight and active.features.specular_weight
+    assert not static.features.specular_weight and active.features.specular_weight
   finally:
     static.close()
     active.close()
@@ -257,14 +253,15 @@ def test_mixed_native_model_keeps_unscaled_metal(curve: bool) -> None:
 def test_active_carriers_add_only_weight_and_shared_models() -> None:
   from warp.types import type_size_in_bytes
 
-  from raywarp.core.shade.materials.material import Materials, RoughDiffuseMaterials, RoughWeightedMaterials, WeightedMaterials
+  from raywarp.core.shade.materials.material import LayeredMaterials, Materials, material_type
 
-  # 1624 B of shading and alpha-test tables (an OptiX shaded build's carrier is its geometry's
-  # alpha-test tables; the per-mesh addresses one `MeshAdr` table since 45045475) + the general
-  # kernel's texture taps (aligned).
-  assert type_size_in_bytes(Materials) == 1624 + 8
-  assert type_size_in_bytes(WeightedMaterials) == type_size_in_bytes(Materials) + 112
-  assert type_size_in_bytes(RoughWeightedMaterials) == type_size_in_bytes(RoughDiffuseMaterials) + 112
+  # 1624 B of shading and alpha-test tables + 8 B texture_taps/bits (aligned) + 8 B `mip_coverage`
+  # (aligned) + 56 B shared `material_shading` (moved onto the base carrier) + 56 B `surface_ext`
+  # descriptor = 1752 B. Active optional lobes share the unified `LayeredMaterials` carrier.
+  assert type_size_in_bytes(Materials) == 1624 + 8 + 8 + 56 + 56
+  assert type_size_in_bytes(LayeredMaterials) > type_size_in_bytes(Materials)
+  assert material_type(diffuse_roughness=False, specular_weight=True) is LayeredMaterials
+  assert material_type(diffuse_roughness=True, specular_weight=True) is LayeredMaterials
 
 
 def _flex_response(r: rw.Renderer[None]) -> np.ndarray[tuple[int, Literal[3]], np.dtype[np.float32]]:
@@ -276,29 +273,22 @@ def _flex_response(r: rw.Renderer[None]) -> np.ndarray[tuple[int, Literal[3]], n
   from raywarp.core.trace import frame_structs
 
   try:
-    # The hand-built kernel below is specialised on the scene's own Features and declares their
-    # struct types (`WeightedMaterials`, the software geometry): the renderer must run that build,
-    # not a tier's (a complete tier compiles the layered carrier: another struct, which crashed the
-    # CPU launch when fed to this kernel).
-    r.update_settings(**{"performance.kernels": "scene"})
     ctx = r.context()
     assert ctx.features == r.features, "the frame structs must be those of the kernel's Features"
     assert (
       material.material_type(diffuse_roughness=r.features.diffuse_roughness, specular_weight=True, layered=r.features.layered)
-      is material.WeightedMaterials
+      is material.LayeredMaterials
     )
     features = dataclasses.replace(r.features, flex_materials=True, textures=False)
     flex = make_flex_surface(features)
-    lobes_of = material.make_shading_lobes(
-      specular_curve=features.specular_curve, clearcoat=False, specular_layers=False, specular_weight=True
-    )
+    lobes_of = material.make_shading_lobes(clearcoat=False, specular_layers=False, specular_weight=True)
 
     @wp.kernel
-    @concrete(geo=rays.software_geometry_type(live_uv=False), mats=material.WeightedMaterials)
+    @concrete(geo=rays.software_geometry_type(live_uv=False), mats=material.LayeredMaterials)
     def sample(
       # Model:
       geo: rays.SoftwareFields,
-      mats: material.WeightedMaterials,
+      mats: material.LayeredMaterials,
       dfg: wp.Texture2D,
       # Out:
       values: wp.array1d[wp.vec3],
@@ -316,7 +306,7 @@ def _flex_response(r: rw.Renderer[None]) -> np.ndarray[tuple[int, Literal[3]], n
     parts = []
     for mat in (0, 1 if r.scene.nmaterial > 1 else -1):
       part = rays.FlexPart()
-      part.rgba, part.material, part.uvadr = wp.vec4(1.0, 1.0, 1.0, 1.0), mat, -1
+      part.rgba, part.material, part.uvadr, part.normaladr = wp.vec4(1.0, 1.0, 1.0, 1.0), mat, -1, -1
       parts.append(part)
     geo.flex_part = wp.array(parts, dtype=rays.FlexPart, device="cpu")
     values = wp.empty(4, dtype=wp.vec3, device="cpu")
@@ -332,18 +322,6 @@ def test_mixed_flex_material_uses_shared_native_model() -> None:
   actual = _flex_response(r)
   assert actual[0].min() > 0.0
   np.testing.assert_array_equal(actual[1], np.zeros(3, np.float32))
-
-
-def test_curve_flex_is_independent_of_other_canonical_materials() -> None:
-  fresh = _renderer(0.0, 1.0, declared=False, curve=True, flex_material=True)
-  mixed = _renderer(0.0, 1.0, declared=False, curve=True, mixed=True, flex_material=True)
-  assert fresh.features.specular_weight and fresh.features.specular_curve
-  assert mixed.features.specular_weight and mixed.features.specular_curve
-  # The second synthetic hit has no material in the fresh scene; only compare the real part.
-  original, other = _flex_response(fresh), _flex_response(mixed)
-  np.testing.assert_array_equal(original[0], other[0])
-  np.testing.assert_array_equal(original[2], np.array([0.15, 0.4, 0.7], np.float32))
-  np.testing.assert_array_equal(other[2], original[2])
 
 
 def test_zero_weight_dielectric_matches_lambert_without_grazing_loss() -> None:

@@ -1,2 +1,2 @@
-"""Scene file formats read into a host `Scene`: USD stages and glTF 2.0 (through USD). Each needs
-its extra."""
+"""Scene file formats read into a host `Scene`: USD stages (`usd`), glTF 2.0 (`gltf`), and
+Blender scenes (`blend`, headless via `blender --background`). Each is imported on use."""

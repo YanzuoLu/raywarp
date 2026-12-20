@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 # Omniverse's own MDL library shipped with raywarp (Omniverse Core Materials 2.1.4, BSD-3;
 # library/NOTICE.md), and its search roots.
 LIBRARY: Final = MDL_LIBRARY
-LIBRARY_ROOTS: Final = tuple(str(LIBRARY / d) for d in ("Base", "Ue4", "mdl"))
+LIBRARY_ROOTS: Final = (str(LIBRARY), *(str(LIBRARY / d) for d in ("Base", "Ue4", "mdl")))
 # The distiller target: the SDK's PBR model closest to the OpenPBR subset the core renders.
 TARGET: Final = "transmissive_pbr"
 # Top-level packages found on the SDK's own paths (standard modules, the bundled nvidia::).
@@ -51,7 +51,7 @@ _PARENT_RESOURCE: Final = re.compile(
 # module file read (the SDK parses what it loads: a bound on what a stage makes it read).
 _MAX_CLIMB: Final = 4
 MAX_MODULE_BYTES: Final = 32 << 20
-_IDENTIFIER: Final = re.compile(r"[A-Za-z_]\w*")
+_MODULE_PART: Final = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 # A resource a module body names (`texture_2d("./textures/x.png", ...)`).
 _RESOURCE: Final = re.compile(r'\b(?:texture_2d|texture_3d|texture_cube|light_profile|bsdf_measurement)\s*\(\s*"([^"]+)"')
 # The SDK's error code of a resource file it cannot find.
@@ -98,10 +98,10 @@ def module_of(file: str) -> ModuleRef:
 
 
 def _under(path: Path, root: Path) -> ModuleRef | None:
-  """The module of `path` under search root `root` (None: a directory name is not an MDL
-  identifier)."""
+  """The module of `path` under search root `root` (None: a path segment is not a valid MDL 1.6+
+  package/module segment, e.g. contains parentheses, commas, or leading dots)."""
   rel = path.relative_to(root).with_suffix("")
-  if not all(_IDENTIFIER.fullmatch(p) for p in rel.parts):
+  if not rel.parts or not all(_MODULE_PART.fullmatch(p) for p in rel.parts):
     return None
   return ModuleRef(name="::" + "::".join(rel.parts), root=str(root), file=str(path))
 
@@ -110,7 +110,7 @@ def module_named(authored: str) -> ModuleRef | None:
   """The module of an unresolved authored path searched on the MDL paths (`OmniPBR.mdl`,
   `nvidia/core_definitions.mdl`; None for paths that cannot name one)."""
   rel = Path(authored.removeprefix("./")).with_suffix("")
-  if "://" in authored or not rel.parts or not all(_IDENTIFIER.fullmatch(p) for p in rel.parts):
+  if "://" in authored or not rel.parts or not all(_MODULE_PART.fullmatch(p) for p in rel.parts):
     return None
   return ModuleRef(name="::" + "::".join(rel.parts), root="", file="")
 
@@ -153,8 +153,10 @@ class Session:
     # The file and authored color space (None: the file's) of each texture made for an input, by
     # DB name (one per module root's scope: a texture is visible in its own scope only).
     self.textures: dict[sdk.DbName, tuple[str, ColorSpace | None]] = {}
+    self.udims: dict[str, images.UdimSet] = {}
     self.refs: dict[str, ModuleRef | None] = {}  # `module_ref` by source
     self.undecodable: set[sdk.DbName] = set()  # the input textures that do not decode (tried once)
+    self._no_default: dict[tuple[str, str], tuple[str, ...]] = {}  # parameters without defaults per (root, def)
 
   def module_ref(self, resolved: str, authored: str) -> ModuleRef | None:
     """The module of a shader's source (`module_of` its resolved file, else `module_named` its
@@ -181,9 +183,7 @@ class Session:
 
   def commit(self) -> None:
     """Commits every open transaction: what they stored (modules, textures) is visible to the
-    transactions opened after. The SWIG handles obtained through them must be gone first:
-    collected here, since their reference cycles outlive the steps that used them."""
-    gc.collect()
+    transactions opened after."""
     open_, self.transactions = list(self.transactions.values()), {}
     for tr in open_:
       tr.commit()
@@ -278,8 +278,10 @@ class Session:
 
   def _decoded(self, image: st.IImage, path: str) -> bool:
     """Sets `image` from raywarp's decode of a file the SDK's image plugins do not read (a
-    Pillow format without an SDK image plugin); False when that fails too."""
-    source = images.ImageSource(path=path, max_size=PROCEDURAL_SIZE)  # the bakes' largest side
+    Pillow format without an SDK image plugin, or a resolved UDIM atlas); False when that fails
+    too."""
+    udim_set = self.udims.get(path)
+    source = images.ImageSource(path=path, udim=udim_set, max_size=PROCEDURAL_SIZE)  # the bakes' largest side
     info = images.probe(source)
     texels, error = images.decode_base(source, info)
     if info.error or error:
@@ -289,12 +291,21 @@ class Session:
       rgba = np.concatenate([rgba, np.full_like(rgba[..., :1], 255 if rgba.dtype == np.uint8 else 1.0)], axis=2)
     pixel, dtype = ("Rgba", np.uint8) if rgba.dtype == np.uint8 else ("Color", np.float32)
     canvas = self.api.images.create_canvas(pixel, rgba.shape[1], rgba.shape[0])
-    view = canvas.get_tile().get_data_numpy()  # the canvas's own buffer, row 0 at the bottom
+    if canvas is None or not sdk.valid(canvas):
+      return False
+    tile = canvas.get_tile()
+    if tile is None or not sdk.valid(tile):
+      return False
+    view = tile.get_data_numpy()  # the canvas's own buffer, row 0 at the bottom
+    if view is None:
+      return False
     view.reshape(-1)[:] = np.ascontiguousarray(rgba[::-1], dtype).view(view.dtype).reshape(-1)
     return image.set_from_canvas(canvas)
 
   def close(self) -> None:
-    """Commits every transaction (`commit`) and removes the session's scopes."""
+    """Collects collectable SWIG handles, commits every transaction (`commit`) and removes the
+    session's scopes."""
+    gc.collect()
     self.commit()
     scopes, self.scopes = list(self.scopes.values()), {}
     for scope in scopes:
@@ -350,6 +361,28 @@ class Arguments:
   zeroed: list[str]
 
 
+def prepare_inputs(
+  session: Session, ref: ModuleRef, fn: st.IFunction_definition, inputs: Sequence[Input], lane: int = 0
+) -> tuple[list[str], list[str]]:
+  """Validates `inputs` against `fn` and creates its input textures in lane `lane`'s transaction
+  without allocating an SDK `IExpression_list`; returns `(skipped, zeroed)`."""
+  tr = session.transaction(ref.root, lane)
+  values = session.api.factory.create_value_factory(tr)
+  types = fn.get_parameter_types()
+  skipped: list[str] = []
+  provided: set[str] = set()
+  for inp in inputs:
+    v = None
+    if fn.get_parameter_index(inp.name) >= 0:
+      v = _value(session, ref, values, types.get_type(inp.name).skip_all_type_aliases(), inp, lane)
+    if v is None:
+      skipped.append(inp.name)
+      continue
+    provided.add(inp.name)
+  zeroed = [name for name in _without_default(session, ref.root, fn) if name not in provided]
+  return skipped, zeroed
+
+
 def arguments(
   session: Session, ref: ModuleRef, fn: st.IFunction_definition, inputs: Sequence[Input], lane: int = 0
 ) -> Arguments:
@@ -372,18 +405,22 @@ def arguments(
       skipped.append(inp.name)
       continue
     args.add_expression(inp.name, exprs.create_constant(v))
-  zeroed = [name for name in _without_default(fn) if args.get_index(name) < 0]
+  zeroed = [name for name in _without_default(session, ref.root, fn) if args.get_index(name) < 0]
   for name in zeroed:
     args.add_expression(name, exprs.create_constant(values.create(types.get_type(name))))
   return Arguments(args=args, skipped=skipped, zeroed=zeroed)
 
 
-def _without_default(fn: st.IFunction_definition) -> list[str]:
-  """The names of `fn`'s parameters that have no default (`get_index`: -1 for a name the list
-  does not hold)."""
+def _without_default(session: Session, root: str, fn: st.IFunction_definition) -> tuple[str, ...]:
+  """The names of `fn`'s parameters that have no default, cached per `(root, definition)`."""
+  key = (root, fn.get_mdl_name())
+  cached = session._no_default.get(key)  # noqa: SLF001
+  if cached is not None:
+    return cached
   types, defaults = fn.get_parameter_types(), fn.get_defaults()
-  names = (types.get_name(i) for i in range(types.get_size()))
-  return [name for name in names if defaults.get_index(name) < 0]
+  names = tuple(types.get_name(i) for i in range(types.get_size()) if defaults.get_index(types.get_name(i)) < 0)
+  session._no_default[key] = names  # noqa: SLF001
+  return names
 
 
 def _value(session: Session, ref: ModuleRef, vf: st.IValue_factory, t: st.IType, inp: Input, lane: int) -> st.IValue | None:  # noqa: PLR0913
@@ -443,11 +480,15 @@ def compile_material(
   if call is None or not sdk.valid(call) or rc.value != 0:
     return f"instantiate ({rc.value})"
   context = api.factory.create_execution_context()
+  if context is None or not sdk.valid(context):
+    return "compile: failed to create execution context"
   context.set_option("meters_per_scene_unit", meters_per_unit)
   context.set_option("fold_meters_per_scene_unit", True)  # noqa: FBT003
   context.set_option("internal_space", "coordinate_world")
   context.set_option("ignore_noinline", True)  # noqa: FBT003
   instance = call.get_interface(api.bindings.IMaterial_instance)
+  if instance is None or not sdk.valid(instance):
+    return "compile: failed to query IMaterial_instance interface"
   compiled = instance.create_compiled_material(api.instance_compilation, context)
   return compiled if compiled is not None and sdk.valid(compiled) else f"compile: {sdk.messages(context)}"
 

@@ -24,6 +24,12 @@ from typing import BinaryIO, Final
 
 # A temporary name's "-"-separated parts after ".tmp-": host, pid, token.
 _TMP_PARTS: Final = 3
+# Windows `OpenProcess` / `GetExitCodeProcess` constants for `_pid_alive_nt`.
+_WIN_PROCESS_QUERY_LIMITED_INFORMATION: Final = 0x1000
+_WIN_STILL_ACTIVE: Final = 259
+_WIN_ERROR_ACCESS_DENIED: Final = 5
+# Directories already swept for stale temporary files in this process (`write_atomic`).
+_CLEANED_DIRS: set[Path] = set()
 
 
 # A temporary file last written longer ago than this is stale, whatever its writer (`remove_stale`).
@@ -57,8 +63,33 @@ def tmp_name(path: Path) -> str:
   return f"{path.name}.tmp-{_host()}-{os.getpid()}-{uuid.uuid4().hex[:12]}"
 
 
+def _pid_alive_nt(pid: int) -> bool:
+  """Windows `_pid_alive`: `OpenProcess` + `GetExitCodeProcess` (`STILL_ACTIVE == 259`)."""
+  import ctypes  # noqa: PLC0415
+
+  windll_cls = getattr(ctypes, "WinDLL", None)
+  if windll_cls is None:
+    return True
+  kernel32 = windll_cls("kernel32", use_last_error=True)
+  handle = kernel32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+  if not handle:
+    get_last_error = getattr(ctypes, "get_last_error", None)
+    return bool(get_last_error is not None and get_last_error() == _WIN_ERROR_ACCESS_DENIED)
+  try:
+    code = ctypes.c_ulong()
+    if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+      return True
+    return code.value == _WIN_STILL_ACTIVE
+  finally:
+    kernel32.CloseHandle(handle)
+
+
 def _pid_alive(pid: int) -> bool:
   """Whether process `pid` of this host is running."""
+  if pid <= 0:
+    return False
+  if os.name == "nt":
+    return _pid_alive_nt(pid)
   try:
     os.kill(pid, 0)
   except ProcessLookupError:
@@ -68,22 +99,18 @@ def _pid_alive(pid: int) -> bool:
   return True
 
 
-def remove_stale(path: str | os.PathLike[str]) -> list[Path]:
-  """Deletes the stale temporary files of `.rayw` file `path` (see the module docstring).
-
-  A temporary file is stale when its writer (a pid of this pid space, `_host`) is dead, or when it
-  was last written more than STALE_SECONDS ago (another pid space's, or one whose pid a later
-  process reuses: a writer writes its file until it renames it). Returns the removed files.
-  """
-  path = Path(path)
+def _remove_stale_candidates(candidates: list[Path], *, prefix_len: int | None = None) -> list[Path]:
+  """Deletes stale temporary files in `candidates` (dead local pid or older than STALE_SECONDS)."""
   removed: list[Path] = []
-  try:
-    candidates = list(path.parent.glob(f"{glob.escape(path.name)}.tmp-*"))
-  except OSError:
-    return removed
   host, now = _host(), time.time()
   for tmp in candidates:
-    parts = tmp.name[len(path.name) + len(".tmp-") :].split("-")  # host, pid, token
+    if prefix_len is not None:
+      suffix = tmp.name[prefix_len:]
+    else:
+      _, sep, suffix = tmp.name.rpartition(".tmp-")
+      if not sep:
+        continue
+    parts = suffix.split("-")  # host, pid, token
     try:
       ours = len(parts) == _TMP_PARTS and parts[0] == host and parts[1].isdigit()
       if (ours and not _pid_alive(int(parts[1]))) or now - tmp.stat().st_mtime > STALE_SECONDS:
@@ -94,22 +121,47 @@ def remove_stale(path: str | os.PathLike[str]) -> list[Path]:
   return removed
 
 
+def remove_stale(path: str | os.PathLike[str]) -> list[Path]:
+  """Deletes stale temporary files of file `path`, or of every file in directory `path`.
+
+  A temporary file is stale when its writer (a pid of this pid space, `_host`) is dead, or when it
+  was last written more than STALE_SECONDS ago (another pid space's, or one whose pid a later
+  process reuses: a writer writes its file until it renames it). Returns the removed files.
+  """
+  path = Path(path)
+  if path.is_dir():
+    try:
+      candidates = list(path.glob("*.tmp-*"))
+    except OSError:
+      return []
+    return _remove_stale_candidates(candidates)
+  try:
+    candidates = list(path.parent.glob(f"{glob.escape(path.name)}.tmp-*"))
+  except OSError:
+    return []
+  return _remove_stale_candidates(candidates, prefix_len=len(path.name) + len(".tmp-"))
+
+
 def write_atomic(path: Path, write: Callable[[BinaryIO], object], what: str) -> None:
   """Writes a disk cache file atomically: a concurrent reader sees the old file or the new one.
   The cache is best effort: a failed write warns (naming `what`) and leaves no file. The writer's
-  own temporary file (`tmp_name`: `remove_stale` deletes those of crashed writers first) is
-  removed whatever ends the write."""
+  own temporary file (`tmp_name`; stale temporaries are swept lazily once per directory per
+  process) is removed whatever ends the write."""
   tmp = path.with_name(tmp_name(path))
   try:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    remove_stale(path)
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if parent not in _CLEANED_DIRS:
+      remove_stale(parent)
+      _CLEANED_DIRS.add(parent)
     with tmp.open("wb") as f:
       write(f)
     tmp.replace(path)
   except OSError as error:
     warnings.warn(f"raywarp: {what} not written ({path}): {error}", RuntimeWarning, stacklevel=3)
   finally:
-    tmp.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+      tmp.unlink(missing_ok=True)
 
 
 def cache_dir() -> Path | None:

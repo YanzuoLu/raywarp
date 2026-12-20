@@ -146,6 +146,8 @@ def height_fields(mjm: mujoco.MjModel, m: mjw.Model, used: list[int]) -> HeightF
   meshes = []
   for hid in used:
     nr, nc = int(mjm.hfield_nrow[hid]), int(mjm.hfield_ncol[hid])
+    if nr < 2 or nc < 2:
+      raise ValueError(f"height field {hid}: nrow and ncol must be >= 2, got {nr} x {nc}")
     points = wp.empty(nr * nc, dtype=wp.vec3, device=device)
     _write_points(m, hid, points)
     indices = wp.empty(6 * (nr - 1) * (nc - 1), dtype=wp.int32, device=device)

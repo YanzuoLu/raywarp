@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 
 import _common
+import numpy as np
 import warp as wp
 
 import raywarp as rw
@@ -49,11 +50,18 @@ def main(
     )
     distortion = r.per_world["camera.distortion"]  # (nworld, ncam, 12): OpenCV's coefficients
     coefficients = distortion.numpy()
+    # The orthographic camera's image plane starts at its eye: from a room's corner it would cut
+    # through the walls, so it stands half-way to the view's target.
+    eye, target = np.asarray(stage.view[0]), np.asarray(stage.view[1])
+    half = (tuple(map(float, (eye + target) / 2)), stage.view[1], stage.view[2])
+    poses = np.zeros((worlds, 4, 7), np.float32)
     with _common.record(out, _common.rgb_of(r), cols) as rec:
       for f in range(frames):
         coefficients[:, 3, 0] = 0.35 * math.sin(2 * math.pi * f / frames)  # camera 3's k1
         distortion.assign(coefficients)
-        _common.pose_cameras(r, _common.orbit_pose(stage.view, f, frames, 40.0))
+        poses[:] = _common.orbit_pose(stage.view, f, frames, 40.0)
+        poses[:, 1] = _common.orbit_pose(half, f, frames, 40.0)  # pyrefly: ignore[bad-argument-type]
+        r.camera_pose.assign(poses)
         stage.step()
         r.render(stage.sim)
         rec.write(_common.rgb_of(r))

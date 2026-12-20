@@ -1,12 +1,13 @@
 """`raywarp convert IN.gltf OUT`: a glTF 2.0 asset (.gltf / .glb) to a USD stage (OUT .usd /
-.usda / .usdc: `raywarp.formats.gltf.to_usd`, the stage `rw.formats.gltf.load` reads, for other
-renderers) or to a visual-only MJCF model (OUT .xml: `raywarp.integrations.mujoco.from_gltf`,
-its meshes and textures beside it). Needs the `gltf` extra (MJCF: the `mujoco` extra too).
+.usda / .usdc: `raywarp.formats.gltf.to_usd`, for external USD renderers) or to a visual-only MJCF
+model (OUT .xml: `raywarp.integrations.mujoco.from_gltf`, its meshes and textures beside it). Needs
+the `gltf` extra (`usd` extra for USD output; `mujoco` extra for MJCF output).
 """
 
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 from typing import Final
 
@@ -30,7 +31,13 @@ def run(args: argparse.Namespace) -> int:
   suffix = args.out.suffix.lower()
   if args.source.suffix.lower() not in (".gltf", ".glb"):
     raise SystemExit(f"raywarp convert: {args.source}: not a glTF asset (.gltf / .glb)")
+  if not (math.isfinite(args.scale) and args.scale > 0.0):
+    raise SystemExit(f"raywarp convert: --scale must be positive and finite, got {args.scale}")
+  if args.normalize is not None and not (math.isfinite(args.normalize) and args.normalize > 0.0):
+    raise SystemExit(f"raywarp convert: --normalize must be positive and finite, got {args.normalize}")
   if suffix in USD:
+    if args.scale != 1.0 or args.normalize is not None:
+      raise SystemExit("raywarp convert: --scale and --normalize apply only to MJCF (.xml) outputs, not USD")
     from raywarp.formats.gltf.to_usd import convert  # noqa: PLC0415  # the gltf extra
 
     print(f"{args.out}: {convert(args.source, args.out)}")

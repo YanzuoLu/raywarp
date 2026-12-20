@@ -1,8 +1,6 @@
 # Quickstart
 
-Render your first batch of images. Newton with a USD stage comes first; MuJoCo Warp, mjlab,
-Isaac Lab and plain USD / glTF files follow. Every snippet runs as is on the CPU; on a GPU
-machine the same code runs on `cuda:0`.
+In short: install the extra for your simulator or format and render a first multi-world batch in ~15 lines. Newton + USD comes first; MuJoCo Warp, `mujoco.from_usd`, CPU MuJoCo / `robosuite` / `dm_control`, mjlab, Isaac Lab / RoboLab, and standalone USD / glTF files follow. Every snippet runs on CPU in `tests/tooling/test_docs.py` and identically on `cuda:0`.
 
 ![Raywarp takes scenes from Newton, USD, MuJoCo Warp, mjlab, Isaac Lab and glTF and renders them into device arrays](img/integrations.svg)
 
@@ -104,7 +102,7 @@ camera.update(state, views, rays, color_image=color, depth_image=depth)
 | supported API | `compute_camera_rays_*`, `world_indices` with `WorldRenderFlag`, `ClearData`, `RenderConfig`, `allocate_image_*`, `create_default_light`, `set_ambient_light`, `assign_checkerboard_material` |
 | extra options | `lighting=rw.Lighting(...)` ([lighting a scene](scenes.md#lighting-a-scene)) and any dotted settings field |
 | CUDA graph | `graph = camera.capture(lambda: camera.update(...))`, then `graph.launch()` |
-| cloth and soft bodies | rendered from `state.particle_q` |
+| cloth and soft bodies | rendered from `state.particle_q`; refitted as OptiX triangle GASes on RT-core GPUs ([performance](performance.md)) |
 | different shapes per world | supported: each world shows its own |
 | no lights given | a key and a fill light |
 
@@ -211,6 +209,35 @@ render.get_rgb(rc, 0, rgb)
 `create_render_context` takes MuJoCo Warp's arguments (`use_shadows`, `use_textures`,
 `samples_per_pixel`, ...) plus `settings=` for anything else.
 
+### OpenUSD visual fidelity on MuJoCo Warp (`mujoco.from_usd`)
+
+Drive full OpenUSD visuals (MaterialX/MDL/OpenPBR, normal maps, `UsdLux`, `DomeLight`,
+`UsdGeom.Camera`, `.rayw` warm-start caching) directly from MuJoCo Warp physics in one call:
+
+```python
+# docs: skip (pass your MuJoCo model and matching OpenUSD stage path)
+usd_gpu = rw.integrations.mujoco.from_usd(mjm, m, "scene.usd", d)
+r = rw.Renderer(usd_gpu, nworld=8, cameras=["front"], resolution=(512, 512))
+rgb = r.render(d).rgb
+```
+
+### CPU MuJoCo, `robosuite` & `dm_control` (`CpuMujocoRenderer`)
+
+Using classic CPU MuJoCo (`robosuite`, `dm_control`, RoboCasa365, LIBERO-Plus, VLA-Arena,
+VLABench, RoboEval, MolmoSpaces, SIMPLE)? Use `CpuMujocoRenderer` directly or patch an environment
+in one line (`patch_robosuite(env)` / `patch_dm_control(physics)`):
+
+```python
+from raywarp.integrations.mujoco.cpu import CpuMujocoRenderer
+
+mjd_cpu = mujoco.MjData(mjm)
+mujoco.mj_forward(mjm, mjd_cpu)
+with CpuMujocoRenderer(mjm, resolution=(64, 48), settings=rw.RenderSettings().replace(rw.FAST)) as cpu_r:
+  cpu_r.update_scene(mjd_cpu, camera="front")
+  rgb_cpu = cpu_r.render()  # (48, 64, 3) uint8 RGB
+  assert rgb_cpu.shape == (48, 64, 3)
+```
+
 ## mjlab
 
 | | |
@@ -260,11 +287,25 @@ assert tuple(rgb.shape) == (nenv, 64, 64, 3)  # a uint8 torch tensor, written in
 ```
 
 - Sensors with the same resolution and settings share one renderer.
+- Pass `raywarp_usd_stage="scene.usd"` on `RaywarpCameraSensorCfg` to render full OpenUSD
+  visuals driven by mjlab's MuJoCo Warp physics (`rw.integrations.mujoco.from_usd`).
 - `raywarp_per_world=rw.PerWorld(pose=["table/*"])` declares the mocap entities that reset
   events move per world.
 - mjlab's randomisation events work unchanged ([domain randomisation](domain_randomisation.md#mjlab)).
 
-## Isaac Lab
+**Stock PyPI `mjlab` (5-line copy-paste, no `rgb_backend` hook needed):**
+
+```python
+# docs: requires mjlab cuda
+import raywarp as rw, raywarp.integrations.mujoco
+
+scene = rw.integrations.mujoco.scene(sim.mj_model, sim.model.struct)
+r = rw.Renderer(scene, nworld=sim.num_envs, cameras=["room/front"], resolution=(512, 512))
+sim.forward()
+rgb = r.render(sim.data.struct).rgb  # (num_envs, 1, 512, 512) RGBA on the GPU
+```
+
+## Isaac Lab & NVIDIA RoboLab
 
 > **New in 0.4.0:** the Isaac Lab renderer ships with Raywarp from this release.
 
@@ -291,6 +332,16 @@ camera = TiledCameraCfg(
 )
 ```
 
+Or patch an entire RoboLab / Isaac Lab environment config in one line with
+`raywarp.integrations.robolab`:
+
+```python
+# docs: requires isaaclab
+from raywarp.integrations.robolab import patch_env_cfg
+
+env_cfg = patch_env_cfg(env_cfg, fast=True)  # swaps every top-level and robot camera to Raywarp
+```
+
 | topic | behaviour |
 | --- | --- |
 | scene | the Newton model Isaac Lab builds for its renderers, with PhysX or Newton physics; body poses are read on the GPU every frame |
@@ -308,7 +359,7 @@ These commands were checked on an NVIDIA L4 (Python 3.12, without Kit), with New
 uv venv -p 3.12 && . .venv/bin/activate
 uv pip install --extra-index-url https://pypi.nvidia.com --index-strategy unsafe-best-match "isaaclab==3.0.0"
 uv pip install --no-deps "raywarp>=0.4"
-uv pip install "warp-lang>=1.18,<1.19"
+uv pip install "warp-lang>=1.18,<1.21"
 ```
 
 ## USD and glTF without a simulator
@@ -391,21 +442,22 @@ unchanged stage maps that file in a fraction of a second.
 
 ## Warm up before the first frame
 
-The GPU code is prebuilt: the first renderer on a machine downloads what its settings need, and
-nothing compiles. The first frame still loads that code, uploads the scene and runs its one-time
-precomputations. `rw.Renderer.warm` does all of it ahead, in the background, and stores it on
-disk. A later renderer with the same arguments, even in another process, starts at once.
+Raywarp compiles its fixed pure-Python Warp / OptiX kernels locally on first use and caches them
+on disk (`~/.cache/raywarp` and `~/.cache/warp`). Run `raywarp warmup` (or `raywarp warmup --rich`)
+once per GPU architecture, or use `rw.Renderer.warm` in Python to warm kernels, OptiX modules, and
+scene bakes ahead of time in the background. A later renderer with the same arguments, even in
+another process, starts at once with **0 compiles**.
 
 ```python
 setup = {"nworld": model.world_count, "cameras": [rw.CameraSpec(fovy=60)], "resolution": (64, 48)}  # the Newton scene above
-fast = rw.RenderSettings().replace(rw.FAST)
-warms = [rw.Renderer.warm(scene, **setup, settings=s, sim=state) for s in (rw.RenderSettings(), fast)]
+fast = rw.RenderSettings.fast()
+warms = [rw.Renderer.warm(scene, **setup, settings=s, sim=state) for s in (rw.RenderSettings.balanced(), fast)]
 print([str(w.result()) for w in warms])  # per step: seconds, cache entries added
 r = rw.Renderer(scene, **setup, settings=fast)  # starts warm
 ```
 
-`warm` returns a `concurrent.futures.Future`. Start one per configuration your run uses: they
-run together. Offline machines, mirrors and cache locations:
+`warm` returns a `concurrent.futures.Future`. Start one per configuration your run uses: they run
+together. Warmup, disk caches, and offline setups:
 [how the kernels work](performance.md#how-the-kernels-work).
 
 ## See also

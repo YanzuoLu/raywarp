@@ -34,6 +34,7 @@ from raywarp.core.pipeline.platform.device import host_copy, launch_bands
 from raywarp.core.pipeline.textures.uploader import MipTexture2D, box_chain
 from raywarp.core.shade.environment import ibl, latlong
 from raywarp.core.shade.materials import brdf
+from raywarp.core.shade.materials.texture import tex2d_lod_f4, tex3d_f4
 from raywarp.scene.images.latlong import latlong_directions, texel_solid_angles
 
 if TYPE_CHECKING:
@@ -105,6 +106,15 @@ def _prefilter(
   height = stack_out.shape[1]
   width = stack_out.shape[2]
   n = latlong.uv_to_direction(wp.vec2((wp.float32(x) + 0.5) / wp.float32(width), (wp.float32(y) + 0.5) / wp.float32(height)))
+  if level == 0:
+    # Mirror lobe (pr == 0): direct single-tap lookup avoids 512 wasted Hammersley samples.
+    uv0 = latlong.direction_to_uv(n, 0.0)
+    c0 = tex2d_lod_f4(radiance, uv0[0], uv0[1], 0.0)
+    stack_out[0, y, x, 0] = wp.float16(c0[0])
+    stack_out[0, y, x, 1] = wp.float16(c0[1])
+    stack_out[0, y, x, 2] = wp.float16(c0[2])
+    stack_out[0, y, x, 3] = wp.float16(1.0)
+    return
   pr = wp.float32(level) / wp.float32(nlevel - 1)
   alpha = wp.max(pr * pr, wp.static(_MIN_ALPHA))
 
@@ -112,10 +122,13 @@ def _prefilter(
   up = wp.where(wp.abs(n[2]) < wp.static(_POLE_COS), wp.vec3(0.0, 0.0, 1.0), wp.vec3(1.0, 0.0, 0.0))
   t = wp.normalize(wp.cross(up, n))
   b = wp.cross(n, t)
-  # A source texel's solid angle as the mips see it: its larger angular side squared, the
-  # polar step pi / height (the azimuth step 2 pi sin(theta) / width is no larger on a 2:1 map;
-  # the mean texel, 4 pi / (width height), is 2 / pi of it: +0.33 LOD of blur everywhere).
-  texel_solid_angle = (wp.static(wp.pi) / wp.float32(source_height)) ** 2.0
+  # A source texel's solid angle as the mips see it: its larger angular side squared (handles
+  # non-2:1 maps where 2*pi/width != pi/height while staying identical on 2:1 maps).
+  step = wp.max(
+    wp.static(wp.pi) / wp.max(wp.float32(source_height), 1.0),
+    wp.static(2.0 * wp.pi) / wp.max(wp.float32(radiance.width), 1.0),
+  )
+  texel_solid_angle = step * step
 
   color = wp.vec3(0.0)
   weight = wp.float32(0.0)
@@ -128,14 +141,11 @@ def _prefilter(
     nol = wp.dot(n, l)
     if nol > 0.0:
       # Filtered importance sampling: read the source mip whose texels match the sample's lobe.
-      # Level 0 (the mirror) reads the full-resolution map: its floored alpha makes D(h) at
-      # h = n divide by zero in float32 (Warp debug mode's div(0, 0) assertion).
-      lod = float(0.0)
-      if level > 0:
-        pdf = brdf.d_ggx(noh, alpha) * 0.25
-        sample_solid_angle = inv_n / wp.max(pdf, wp.static(_MIN_PDF))
-        lod = 0.5 * wp.log2(sample_solid_angle / texel_solid_angle) + 1.0
-      c = wp.texture_sample(radiance, latlong.direction_to_uv(l, 0.0), dtype=wp.vec4, lod=wp.max(lod, 0.0))
+      pdf = brdf.d_ggx(noh, alpha) * 0.25
+      sample_solid_angle = inv_n / wp.max(pdf, wp.static(_MIN_PDF))
+      lod = 0.5 * wp.log2(sample_solid_angle / texel_solid_angle) + 1.0
+      uv = latlong.direction_to_uv(l, 0.0)
+      c = tex2d_lod_f4(radiance, uv[0], uv[1], wp.max(lod, 0.0))
       color += wp.vec3(c[0], c[1], c[2]) * nol
       weight += nol
   color = color / wp.max(weight, wp.static(_MIN_WEIGHT))
@@ -302,6 +312,8 @@ def rotate_yaw(
   yaw: wp.float32,
 ) -> wp.vec3:
   """`direction` rotated by `yaw` about +z."""
+  if yaw == 0.0:
+    return direction
   c = wp.cos(yaw)
   s = wp.sin(yaw)
   return wp.vec3(c * direction[0] - s * direction[1], s * direction[0] + c * direction[1], direction[2])
@@ -318,7 +330,7 @@ def _prefiltered_uv(
   """Prefiltered radiance at latlong `uv` at a perceptual roughness (trilinear in the stack)."""
   levels = wp.float32(stack.depth)
   w = (wp.clamp(perceptual_roughness, 0.0, 1.0) * (levels - 1.0) + 0.5) / levels
-  c = wp.texture_sample(stack, wp.vec3(uv[0], uv[1], w), dtype=wp.vec4)
+  c = tex3d_f4(stack, uv[0], uv[1], w)
   return wp.vec3(c[0], c[1], c[2])
 
 
@@ -331,7 +343,7 @@ def _radiance_uv(
   lod: wp.float32,
 ) -> wp.vec3:
   """Radiance at latlong `uv` at mip level `lod` of the radiance texture."""
-  c = wp.texture_sample(radiance, uv, dtype=wp.vec4, lod=wp.max(lod, 0.0))
+  c = tex2d_lod_f4(radiance, uv[0], uv[1], wp.max(lod, 0.0))
   return wp.vec3(c[0], c[1], c[2])
 
 
@@ -353,14 +365,19 @@ def sample_specular(
   the rough lobe uses its precomputed stack. Both maps share one latlong lookup.
   """
   uv = latlong.direction_to_uv(direction, yaw)
-  blurred = _prefiltered_uv(stack, uv, perceptual_roughness)
-  t = perceptual_roughness * (wp.float32(stack.depth) - 1.0)
+  levels = wp.float32(stack.depth)
+  t = wp.clamp(perceptual_roughness, 0.0, 1.0) * (levels - 1.0)
   if t >= 1.0:
-    return blurred
+    return _prefiltered_uv(stack, uv, perceptual_roughness)
   texels = spread * float(radiance.width) / wp.static(2.0 * wp.pi)
   lod = wp.log2(wp.max(texels, 1.0))
   sharp = _radiance_uv(radiance, uv, lod)
-  return sharp * (1.0 - t) + blurred * t
+  if t <= 0.0:
+    return sharp
+  # Interpolate directly from sharp ray-cone radiance (level 0) to prefiltered slice 1 so low
+  # roughness does not double-blur with downsampled slice 0 and pr == 0 skips the 3D fetch.
+  c1 = tex3d_f4(stack, uv[0], uv[1], 1.5 / levels)
+  return sharp * (1.0 - t) + wp.vec3(c1[0], c1[1], c1[2]) * t
 
 
 @wp.func
@@ -447,7 +464,9 @@ class EnvironmentMap:
   scale: float
   width: int
 
-  def __init__(self, image: Image, *, lighting: bool, device: wp.Device) -> None:
+  def __init__(
+    self, image: Image, *, lighting: bool, device: wp.Device, prefilter_levels: int = PREFILTER_LEVELS
+  ) -> None:
     """Uploads `image` ((h, w, >= 3) linear radiance) to `device` and, for a `lighting` map, its
     prefilter stack and SH (from the bake cache when it holds them, `bake_cache`). A
     background-only map (`lighting` False) is only looked up by rays leaving the scene: no
@@ -476,7 +495,7 @@ class EnvironmentMap:
       self.prefiltered = _placeholder_stack(device)
       self.sh = np.zeros((9, 3), np.float32)
       return
-    stack, sh = _lighting(self.radiance, radiance, device)
+    stack, sh = _lighting(self.radiance, radiance, device, digest=digest, prefilter_levels=prefilter_levels)
     self.sh = fold_sh9(sh)
     texture = wp.Texture3D(
       stack,
@@ -490,20 +509,26 @@ class EnvironmentMap:
 
 
 def _lighting(
-  radiance: wp.Texture2D, image: HdrImage[int, int], device: wp.Device
+  radiance: wp.Texture2D,
+  image: HdrImage[int, int],
+  device: wp.Device,
+  *,
+  digest: str | None = None,
+  prefilter_levels: int = PREFILTER_LEVELS,
 ) -> tuple[wp.array[wp.float16, [int, int, int, 4]], np.ndarray[[9, 3], np.dtype[np.float32]]]:
   """(GGX-prefiltered stack on `device`, SH9) of a map (float32 texels `image`): from the bake
   cache, else computed and stored."""
   h, w, _ = image.shape
   pw = min(PREFILTER_WIDTH, w)
-  key = bake_cache.key("envmap", device, host=(bake_cache.texture_digest(image), PREFILTER_LEVELS, PREFILTER_SAMPLES, pw))
+  img_digest = digest if digest is not None else bake_cache.texture_digest(image)
+  key = bake_cache.key("envmap", device, host=(img_digest, prefilter_levels, PREFILTER_SAMPLES, pw))
   stored = bake_cache.load(key)
   if stored is not None:
     return wp.array(stored["stack"], dtype=wp.float16, device=device), stored["sh"]
   # Every texel is written by `_prefilter`.
-  stack = wp.empty((PREFILTER_LEVELS, pw // 2, pw, 4), dtype=wp.float16, device=device)
+  stack = wp.empty((prefilter_levels, pw // 2, pw, 4), dtype=wp.float16, device=device)
   if TYPE_CHECKING:
-    expect_shape(stack, (PREFILTER_LEVELS, pw // 2, pw, 4))
+    expect_shape(stack, (prefilter_levels, pw // 2, pw, 4))
   _launch_prefilter(radiance, height=h, stack=stack)
   sh = _sh9_irradiance(image)
   bake_cache.save(key, {"stack": host_copy(stack), "sh": sh})
@@ -541,7 +566,11 @@ class EnvironmentTextures[NEnv: IntVar]:
 
 
 def build_environments(
-  images: Sequence[Image], lighting: Sequence[bool] | None = None, *, device: wp.Device
+  images: Sequence[Image],
+  lighting: Sequence[bool] | None = None,
+  *,
+  device: wp.Device,
+  prefilter_levels: int = PREFILTER_LEVELS,
 ) -> EnvironmentTextures[int]:
   """GPU resources on `device` for environment maps; `lighting`: per map, whether it lights the
   scene (default: all; a background-only map skips its prefilter and SH).
@@ -555,13 +584,20 @@ def build_environments(
   lit = [True] * len(images) if lighting is None else list(lighting)
   if len(lit) != len(images):
     raise ValueError(f"build_environments: {len(lit)} lighting flags for {len(images)} maps")
-  maps = tuple(EnvironmentMap(im, lighting=on, device=device) for im, on in zip(images, lit, strict=True))
+  maps = tuple(
+    EnvironmentMap(im, lighting=on, device=device, prefilter_levels=prefilter_levels)
+    for im, on in zip(images, lit, strict=True)
+  )
+  sh_host = np.ascontiguousarray(np.stack([e.sh for e in maps]))
+  scale_host = np.asarray([e.scale for e in maps], dtype=np.float32)
+  rad_list = [e.radiance for e in maps]
+  pref_list = [e.prefiltered for e in maps]
   return EnvironmentTextures(
     maps=maps,
-    radiance=wp.array([e.radiance for e in maps], dtype=wp.Texture2D, device=device),
-    prefiltered=wp.array([e.prefiltered for e in maps], dtype=wp.Texture3D, device=device),
-    sh=wp.array(np.stack([e.sh for e in maps]), dtype=wp.vec3, device=device),
-    scale=wp.array([e.scale for e in maps], dtype=float, device=device),
+    radiance=bake_cache.register_texture_array(wp.array(rad_list, dtype=wp.Texture2D, device=device), rad_list),
+    prefiltered=bake_cache.register_texture_array(wp.array(pref_list, dtype=wp.Texture3D, device=device), pref_list),
+    sh=bake_cache.register_array(wp.array(sh_host, dtype=wp.vec3, device=device), bake_cache.array_digest(sh_host)),
+    scale=bake_cache.register_array(wp.array(scale_host, dtype=float, device=device), bake_cache.array_digest(scale_host)),
     width=float(max(e.width for e in maps)),
   )
 
@@ -570,12 +606,16 @@ def empty_environments(*, device: wp.Device) -> EnvironmentTextures[1]:
   """Placeholder resources on `device` of a context without environment map (constant ambient)."""
   radiance = bake_cache.register_texture(wp.Texture2D(np.zeros((1, 1, 4), np.float16), device=device), "placeholder-radiance")
   prefiltered = _placeholder_stack(device)
+  sh_host = np.zeros((1, 9, 3), dtype=np.float32)
+  scale_host = np.ones(1, dtype=np.float32)
   return EnvironmentTextures(
     maps=(),
-    radiance=wp.array([radiance], dtype=wp.Texture2D, device=device),
-    prefiltered=wp.array([prefiltered], dtype=wp.Texture3D, device=device),
-    sh=wp.zeros((1, 9), dtype=wp.vec3, device=device),
-    scale=wp.ones(1, dtype=float, device=device),
+    radiance=bake_cache.register_texture_array(wp.array([radiance], dtype=wp.Texture2D, device=device), (radiance,)),
+    prefiltered=bake_cache.register_texture_array(
+      wp.array([prefiltered], dtype=wp.Texture3D, device=device), (prefiltered,)
+    ),
+    sh=bake_cache.register_array(wp.array(sh_host, dtype=wp.vec3, device=device), bake_cache.array_digest(sh_host)),
+    scale=bake_cache.register_array(wp.array(scale_host, dtype=float, device=device), bake_cache.array_digest(scale_host)),
     width=1.0,
     placeholders=(radiance, prefiltered),
   )

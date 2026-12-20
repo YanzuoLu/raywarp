@@ -27,7 +27,7 @@ from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.types import NO_TEXTURE, AlphaMode, MaterialFlags, MaterialId, Slot, TextureId, Wrap
 
 if TYPE_CHECKING:
-  from raywarp.formats.usd.materials.udim import Atlas
+  from raywarp.scene.images.decode import UdimSet
 
 # What a conversion's reports name: its shader prim.
 type Where = Usd.Prim
@@ -37,8 +37,20 @@ COLOR_SLOTS: Final = (Slot.BASE_COLOR, Slot.EMISSION_COLOR)
 GLTF_COAT_IOR: Final = 1.5
 # Material of gprims without a binding: Hydra's grey display color.
 FALLBACK: Final = Material(base_color=(0.5, 0.5, 0.5), base_metalness=0.0, specular_roughness=0.5, name="<fallback>")
-# Mesh UV primvars by set (MaterialX texcoord index, MDL texture_coordinate index).
+# Mesh UV primvars by set (MaterialX texcoord index, MDL texture_coordinate index), and all
+# primary / secondary UV primvar aliases accepted from Omniverse / Maya / Blender USD exports.
 UV_PRIMVARS: Final = ("st", "st1")
+UV0_PRIMVARS: Final = ("st", "st0", "st_0", "UVMap", "uv", "map1", "UVW")
+UV1_PRIMVARS: Final = ("st1", "st_1", "UVMap.001", "uv1", "uv_1", "map2")
+
+
+def uv_primvar_set(name: str) -> int | None:
+  """UV set index (0 or 1) of a recognised USD UV primvar name, else None."""
+  if name in UV0_PRIMVARS:
+    return 0
+  if name in UV1_PRIMVARS:
+    return 1
+  return None
 # Custom attribute of a UsdShade.Material naming a vertex-color primvar that multiplies the base
 # color (written by the glTF converter, `raywarp.formats.gltf.to_usd`, for COLOR_0;
 # UsdPreviewSurface cannot express it).
@@ -163,9 +175,14 @@ class ShadeContext:
   # Render contexts tried after the universal one, in order (`Options.material_contexts`).
   contexts: tuple[str, ...]
   materials: dict[str, tuple[MaterialId, MeshNeeds]] = dataclasses.field(default_factory=dict)
-  # The materials a prim (or a prototype's prim) binds directly, in scan order (the stage
-  # reader's `_scan`; collection bindings not followed).
+  # The materials a prim (or a prototype's prim) binds directly or via collection bindings, in scan
+  # order (the stage reader's `_scan`).
   bound: dict[Sdf.Path, None] = dataclasses.field(default_factory=dict)
+  # UDIM sets found so far, by (anchoring layer, authored template): a set is resolved and its
+  # directory listed once per read (a set is read by many nodes: 4258 nodes, 358 sets in ALab).
+  udims: dict[tuple[str, str], UdimSet | None] = dataclasses.field(default_factory=dict)
+  # Resolved UDIM sets indexed by their normalized template path (shared with MaterialX / MDL).
+  udim_sets: dict[str, UdimSet] = dataclasses.field(default_factory=dict)
 
   def texture(
     self,
@@ -174,10 +191,10 @@ class ShadeContext:
     colorspace: ColorSpace | None = None,
     wrap: tuple[int, int] = (Wrap.REPEAT, Wrap.REPEAT),
     *,
-    image: Atlas | None = None,
+    image: UdimSet | None = None,
   ) -> TextureId:
     """Texture id for a file (NO_TEXTURE if missing / unsupported, reported by the builder), or
-    for the decoded `image` of a UDIM set (`path`: its template, which names the color space)."""
+    for the atlas of the UDIM set `image` (`path`: its template, which names the color space)."""
     if not path:
       return NO_TEXTURE
     if colorspace is None:

@@ -24,34 +24,39 @@ run, one launch at a time. Launches made inside Warp itself (warp._src, through 
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import dataclasses
 import math
 import os
+import shutil
 import tempfile
 import threading
 from collections.abc import Callable, Generator, Mapping
 from pathlib import Path
 from types import ModuleType
-from typing import Final, Literal, Protocol, final
+from typing import TYPE_CHECKING, Final, Literal, Protocol, final
 
-import mujoco
-import mujoco_warp as mjw
 import numpy as np
 import pytest
 import warp as wp
 
 import raywarp as rw
-import raywarp.integrations.mujoco
 from raywarp.core.pipeline.worlds.tables import InstanceColumns
 from raywarp.core.trace.optix.launch import OptixRenderer
 from raywarp.core.trace.optix_backend import OptixBackend
 from raywarp.settings.fields import DEFAULT_EV100, OutputKind, exposure_from_ev100
 from tools import recipes
 
+if TYPE_CHECKING:
+  import mujoco
+  import mujoco_warp as mjw
+
 # Hermetic bake caches (`raywarp.core.pipeline.platform.bake_cache`): each test process starts with
-# an empty one.
-os.environ["RAYWARP_CACHE_DIR"] = tempfile.mkdtemp(prefix="rw_bakes_")
+# an empty one, removed on exit so pytest workers do not leak temp dirs in /tmp.
+_BAKE_CACHE_DIR: Final = tempfile.mkdtemp(prefix="rw_bakes_")
+os.environ["RAYWARP_CACHE_DIR"] = _BAKE_CACHE_DIR
+atexit.register(shutil.rmtree, _BAKE_CACHE_DIR, ignore_errors=True)
 
 # Property tests check values, not time: Hypothesis' default 200 ms deadline per example turns one
 # stall of a busy xdist worker (a full collection of its heap, a loaded host) into a FlakyFailure.
@@ -81,9 +86,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-  """Applies the Warp debug options before any test runs, so before any Warp module compiles
-  (modules build on their first launch; mode and verify_fp are part of a module's hash, so
-  release and debug binaries live side by side in the kernel cache)."""
+  """Registers test markers and applies Warp debug options before any test runs, so before any
+  Warp module compiles (modules build on their first launch; mode and verify_fp are part of a
+  module's hash, so release and debug binaries live side by side in the kernel cache)."""
+  config.addinivalue_line(
+    "markers",
+    "library_defaults: run with real raywarp GI defaults instead of the test-speed GI-off override",
+  )
   verify_fp = bool(config.getoption(WARP_VERIFY_FP_OPTION))
   if verify_fp or config.getoption(WARP_DEBUG_OPTION):
     wp.config.mode = "debug"
@@ -94,43 +103,6 @@ def pytest_configure(config: pytest.Config) -> None:
     wp.config.verify_fp = True
     wp.empty = wp.zeros
     wp.empty_like = wp.zeros_like
-
-
-# A directory to record the megakernel configurations the session compiles into (one pickle per
-# process; `tests/precompile.py` compiles them once before the next suite's workers start).
-RECORD_FEATURES_ENV: Final = "RAYWARP_RECORD_FEATURES"
-
-
-def pytest_sessionstart(session: pytest.Session) -> None:
-  """With $RAYWARP_RECORD_FEATURES: records every `pixel.megakernel` call (Features, camera model,
-  banded)."""
-  del session
-  if os.environ.get(RECORD_FEATURES_ENV):
-    from raywarp.core.kernels import pixel
-
-    seen: set[object] = set()
-    make = pixel.megakernel
-
-    def recording(f, model, *, banded=False):  # the factory's own signature
-      seen.add((f, model, banded))
-      return make(f, model, banded=banded)
-
-    pixel.megakernel = recording  # pyrefly: ignore[bad-assignment]
-    _RECORDED.append(seen)
-
-
-def pytest_sessionfinish(session: pytest.Session) -> None:
-  """Writes the recorded configurations ($RAYWARP_RECORD_FEATURES/features-<pid>.pkl)."""
-  del session
-  out = os.environ.get(RECORD_FEATURES_ENV)
-  if out and _RECORDED:
-    import pickle
-
-    Path(out).mkdir(parents=True, exist_ok=True)
-    (Path(out) / f"features-{os.getpid()}.pkl").write_bytes(pickle.dumps(sorted(_RECORDED[0], key=repr)))
-
-
-_RECORDED: list[set[object]] = []
 
 
 def _serialized[**P, R](launch: Callable[P, R]) -> Callable[P, R]:
@@ -255,7 +227,12 @@ def split_kwargs(kw: dict[str, object]) -> tuple[dict[str, object], dict[str, ob
   `SCENE_KWARGS` go into the scene keywords as one `rw.integrations.mujoco.Options` (`adapter`),
   the `LIGHTING_KWARGS` as one `rw.Lighting` (`lighting`)."""
   adapter = {k: v for k, v in kw.items() if k in SCENE_KWARGS}
-  scene_kw: dict[str, object] = {"adapter": rw.integrations.mujoco.Options(**adapter)} if adapter else {}  # pyrefly: ignore[bad-argument-type]
+  if adapter:
+    import raywarp.integrations.mujoco as rw_mj
+
+    scene_kw: dict[str, object] = {"adapter": rw_mj.Options(**adapter)}  # pyrefly: ignore[bad-argument-type]
+  else:
+    scene_kw = {}
   lighting = {k: v for k, v in kw.items() if k in LIGHTING_KWARGS}
   if lighting:
     scene_kw["lighting"] = rw.Lighting(**lighting)  # pyrefly: ignore[bad-argument-type]  # heterogeneous test keywords
@@ -266,24 +243,23 @@ def split_kwargs(kw: dict[str, object]) -> tuple[dict[str, object], dict[str, ob
 # GI off (sky occlusion sized by the default gi grid fields).
 NO_GI: Final = rw.settings.GI(enabled=False)
 
-# Tests build settings without GI unless they ask for it: probe GI is on by default in the library,
-# but a GI bake compiles a probe kernel per scene's Features (tens of seconds each on the CPU) and
-# bakes on the CPU, which the tests of other features do not need (the suite went from 6.5 to
-# more than 43 minutes). GI tests set `gi.enabled` / `GI(enabled=True)` explicitly; `recipe`
-# keeps the library's GI. Set here, before any test module is imported.
-# GI tests bake the coarse grid they were written for (1 m, 64 rays): a CPU bake at the library's
-# 0.5 m / 256 rays costs ~30x more.
+# Capture the library's real GI defaults untouched at import time. Pytest applies the test-speed
+# GI-off override via scoped autouse fixtures below rather than mutating `raywarp` at import time,
+# so importing `conftest` outside pytest never silently alters the library's defaults.
+# Probe GI is on by default in the library, but a GI bake compiles a probe kernel per scene's
+# Features (tens of seconds each on the CPU) and bakes on the CPU, which tests of other features
+# do not need (the suite went from 6.5 to more than 43 minutes). GI tests set `gi.enabled` /
+# `GI(enabled=True)` explicitly (baking a coarse 1 m / 64-ray grid: ~30x cheaper on CPU than the
+# library's 0.5 m / 256-ray grid); `recipe` keeps the library's GI.
 _GI_DEFAULTS = required(rw.settings.GI.__init__.__kwdefaults__)
 _SETTINGS_DEFAULTS = required(rw.RenderSettings.__init__.__kwdefaults__)
 assert "gi" in _SETTINGS_DEFAULTS
 LIBRARY_DEFAULTS: Final = (dict(_GI_DEFAULTS), _SETTINGS_DEFAULTS["gi"])
-_GI_DEFAULTS.update(enabled=False, spacing=1.0, rays=64)
-# RenderSettings' gi default is a GI instance made at import: replaced too.
-_SETTINGS_DEFAULTS["gi"] = rw.settings.GI()
-
-
 # The library's GI (`RenderSettings().gi` outside the test session).
 LIBRARY_GI: Final = LIBRARY_DEFAULTS[1]
+_TEST_GI_OVERRIDES: Final[dict[str, object]] = {"enabled": False, "spacing": 1.0, "rays": 64}
+_TEST_GI: Final = rw.settings.GI(enabled=False, spacing=1.0, rays=64)
+
 # Unlit and opaque on the fast field set, without shadows, reflections, light grid or GI: the
 # cheapest lit-free configuration (the unlit tier's own settings, opaque).
 UNLIT_FAST: Final = (
@@ -300,8 +276,8 @@ UNLIT_FAST: Final = (
     }
   )
 )
-# `UNLIT_FAST` as dotted changes of the session's default (a foreign config's overrides).
-UNLIT_FAST_CHANGES: Final = rw.RenderSettings().diff(UNLIT_FAST)
+# `UNLIT_FAST` as dotted changes of the library's default (a foreign config's overrides).
+UNLIT_FAST_CHANGES: Final = rw.RenderSettings(gi=LIBRARY_GI).diff(UNLIT_FAST)
 
 
 # Every name `recipe` takes: the tooling's recipes and `UNLIT_FAST`.
@@ -314,16 +290,51 @@ def recipe(name: str) -> rw.RenderSettings:
   (GI off: see above)."""
   if name == "unlit_fast":
     return UNLIT_FAST
-  changes = rw.RenderSettings().diff(recipes.settings(name))  # over the session's default
+  changes = rw.RenderSettings().diff(recipes.settings(name))  # over the active default
   return rw.RenderSettings(gi=LIBRARY_GI).replace(changes)
+
+
+def _apply_gi_defaults(
+  monkeypatch: pytest.MonkeyPatch, gi_defaults: Mapping[str, object], settings_gi: object
+) -> None:
+  """Applies `gi_defaults` and `settings_gi` to `GI` and `RenderSettings` via `monkeypatch`."""
+  for name, value in gi_defaults.items():
+    monkeypatch.setitem(_GI_DEFAULTS, name, value)
+  monkeypatch.setitem(_SETTINGS_DEFAULTS, "gi", settings_gi)
 
 
 def library_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
   """The library's own GI defaults for the rest of a test (the docs state them)."""
   gi_defaults, settings_gi = LIBRARY_DEFAULTS
-  for name, value in gi_defaults.items():
-    monkeypatch.setitem(_GI_DEFAULTS, name, value)
-  monkeypatch.setitem(_SETTINGS_DEFAULTS, "gi", settings_gi)
+  _apply_gi_defaults(monkeypatch, gi_defaults, settings_gi)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _session_gi_defaults() -> Generator[None]:
+  """Applies the test-speed GI-off override for the pytest session (including module-scoped
+  fixtures) and restores exact library defaults when the session finishes."""
+  mp = pytest.MonkeyPatch()
+  _apply_gi_defaults(mp, _TEST_GI_OVERRIDES, _TEST_GI)
+  try:
+    yield
+  finally:
+    mp.undo()
+
+
+@pytest.fixture
+def use_library_defaults() -> None:
+  """Opt-in fixture: run this test under real library GI defaults."""
+
+
+@pytest.fixture(autouse=True)
+def _test_gi_defaults(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+  """Restores real library GI defaults for tests marked `@pytest.mark.library_defaults` or
+  requesting `use_library_defaults`, restoring the session override after each test."""
+  if (
+    request.node.get_closest_marker("library_defaults") is not None
+    or "use_library_defaults" in request.fixturenames
+  ):
+    library_defaults(monkeypatch)
 
 
 def make_scene(  # noqa: PLR0913  # keyword-only fixture options (the test API)
@@ -340,13 +351,18 @@ def make_scene(  # noqa: PLR0913  # keyword-only fixture options (the test API)
   (replacing `cameras`); `per_world`: the Renderer's per-world declaration; `kw`: `SCENE_KWARGS`
   for `rw.integrations.mujoco.scene`, `LIGHTING_KWARGS` for its `rw.Lighting`, every other key for
   `default_settings` (`split_kwargs`)."""
+  import mujoco
+  import mujoco_warp as mjw
+
+  import raywarp.integrations.mujoco as rw_mj
+
   mjm = mujoco.MjModel.from_xml_string(xml)
   mjd = mujoco.MjData(mjm)
   mujoco.mj_forward(mjm, mjd)
   m = mjw.put_model(mjm)
   d = mjw.put_data(mjm, mjd, nworld=nworld)
   scene_kw, settings_kw = split_kwargs(kw)
-  scene = rw.integrations.mujoco.scene(mjm, m, d, **scene_kw)  # pyrefly: ignore[bad-argument-type]  # heterogeneous test keywords
+  scene = rw_mj.scene(mjm, m, d, **scene_kw)  # pyrefly: ignore[bad-argument-type]  # heterogeneous test keywords
   if rays is not None:
     specs = list(scene.cameras.values())
     cameras = [dataclasses.replace(spec, rays=r) for spec, r in zip(specs, rays, strict=True)]

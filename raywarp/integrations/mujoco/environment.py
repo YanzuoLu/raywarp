@@ -71,6 +71,7 @@ def environment(  # noqa: PLR0913  # the model, its lighting and keyword-only op
   *,
   use_skybox: bool,
   env_sun: bool,
+  env_lobes: int = 1,
   ambient: tuple[float, float, float],
   device: wp.Device,
 ) -> GpuEnvironment:
@@ -104,7 +105,7 @@ def environment(  # noqa: PLR0913  # the model, its lighting and keyword-only op
   if env_sun and any(lighting):
     # At the radiance texture's width (`build_environments` stores no more).
     rgb = [envmap_lib.downsample(np.asarray(im, np.float32)[..., :3], envmap_lib.MAX_RADIANCE_WIDTH) for im in images]
-    cut, suns = cut_suns(rgb, lighting, paths, report, device=device)
+    cut, suns = cut_suns(rgb, lighting, paths, report, device=device, env_lobes=env_lobes)
     images = [*cut]
   return GpuEnvironment(
     maps=envmap_lib.build_environments(images, lighting, device=device)

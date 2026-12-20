@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
   from raywarp._base.dims import Ids
   from raywarp.core.pipeline.frame import Frame
-  from raywarp.core.trace.optix.device.programs import SceneFlags
+  from raywarp.core.trace.optix.device.thin_programs import SceneFlags
   from raywarp.scene.model.types import InstanceId
 
 
@@ -93,6 +93,7 @@ class InstanceTables:
   cell: wp.array[wp.vec3, [int]]
   grid: wp.vec3i
   world_flags: bool
+  reach_limits: wp.vec3
 
 
 # The poses the instance writers read: per-world (nworld, ncolumn) positions and rotations, then
@@ -258,8 +259,8 @@ class InstanceGroup:
     use_visible = visibility and not self.shared
 
     def data(ids: wp.array[int, [int]], cols: wp.array[int, [int]]) -> list[object]:
-      """The writers' data and member inputs (poses, visibility, members `ids` at `cols`, cell)."""
-      return [*poses, f.instance_visible, t.visible_slot, use_visible, ids, cols, t.cell]
+      """The writers' data and member inputs (poses, visibility, `ids`/`cols`, cell, reach)."""
+      return [*poses, f.instance_visible, t.visible_slot, use_visible, ids, cols, t.cell, t.reach_limits]
 
     if self.curve_ids:
       wp.launch(

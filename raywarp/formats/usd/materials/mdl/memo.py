@@ -17,6 +17,7 @@ import dataclasses
 import functools
 import hashlib
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -48,7 +49,15 @@ _STALE_DAYS: Final = 7
 def _code(version: str) -> str:
   """The code a conversion depends on: the `.rayw` key's converter version (`version.CONVERTER`) and
   MDL library digest, the SDK's `version`, the distiller target and the bake version."""
-  text = f"{usd_version.CONVERTER}|{usd_version.mdl_library_digest()}|{version}|{load.TARGET}|{BAKE_VERSION}"
+  parts = (
+    usd_version.CONVERTER,
+    usd_version.converter_digest(),
+    usd_version.mdl_library_digest(),
+    version,
+    load.TARGET,
+    BAKE_VERSION,
+  )
+  text = "|".join(str(p) for p in parts)
   return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
@@ -63,18 +72,25 @@ def path(directory: Path, ctx: ShadeContext, shading_key: tuple[str, ...], roots
 
 def prune(directory: Path) -> None:
   """Removes the conversion entries of other code versions left unused for `_STALE_DAYS` (a
-  directory per code version: another tree or an older build may still read its own), and the
-  generated MaterialX modules no read used for as long."""
+  directory per code version: another tree or an older build may still read its own), generated
+  MaterialX modules, and stale baked `.npy` / `.nonfinite` files unused for as long."""
+  cutoff = time.time() - _STALE_DAYS * 86400
   current = f"conv-{_code(sdk.version())}"
   with contextlib.suppress(OSError):
     for d in (directory / "mdl").glob("conv-*"):
-      if d.name != current and time.time() - d.stat().st_mtime > _STALE_DAYS * 86400:
+      if d.name != current and d.stat().st_mtime < cutoff:
         shutil.rmtree(d, ignore_errors=True)
   # The generated MaterialX modules (`materialx.module_file` touches the ones a read uses).
   for f in (directory / "mdl" / "mtlx").glob("*.mdl"):
     with contextlib.suppress(OSError):
-      if time.time() - f.stat().st_mtime > _STALE_DAYS * 86400:
+      if f.stat().st_mtime < cutoff:
         f.unlink()
+  # Stale baked texture `.npy` arrays and `.nonfinite` markers under `<cache>/mdl/`.
+  for pattern in ("*.npy", "*.nonfinite"):
+    for f in (directory / "mdl").glob(pattern):
+      with contextlib.suppress(OSError):
+        if f.stat().st_mtime < cutoff:
+          f.unlink()
 
 
 @final
@@ -128,7 +144,7 @@ def read(file: Path, paths: list[str], stats: Stats) -> dict[str, Json] | None:
   except (OSError, ValueError):
     return None
   deps = data.get("deps") if isinstance(data, dict) else None
-  if not isinstance(deps, list) or any(not isinstance(d, list) or stats.of(str(d[0])) != d for d in deps):
+  if not isinstance(deps, list) or any(not isinstance(d, list) or not d or stats.of(str(d[0])) != d for d in deps):
     return None
   return data if data.get("paths") == paths else None
 
@@ -165,8 +181,10 @@ def replay(
 
 
 def _texels(npy: str, peak: float) -> Stored:
-  """A bake's texels from its file, an emission's divided by its peak."""
+  """A bake's texels from its file, an emission's divided by its peak (touches mtime)."""
   texels = np.load(npy)
+  with contextlib.suppress(OSError):
+    os.utime(npy, None)
   return np.asarray(texels / peak, np.float32) if peak not in (0.0, 1.0) else texels
 
 

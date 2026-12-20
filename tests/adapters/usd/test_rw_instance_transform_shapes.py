@@ -66,6 +66,19 @@ def test_instance_rejects_unrepresentable_last_row(batch: bool, last_row: tuple[
   np.testing.assert_array_equal(builder.instance_xforms(), before)
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_instance_accepts_float_rounding_drift_in_last_row(batch: bool) -> None:
+  """USD matrix multiplications can introduce ~1e-7 rounding drift in the affine last row."""
+  matrix = np.eye(4, dtype=np.float64)
+  matrix[3] = (1e-7, -1e-7, 2e-7, 1.0 - 1e-7)
+  builder = SceneBuilder()
+  if batch:
+    assert builder.add_instances("box", xforms=matrix[None]) == range(1)
+  else:
+    assert builder.add_instance("box", xform=matrix) == 0
+  assert builder.ninstance == 1
+
+
 @pytest.mark.parametrize("shape", [(2, 3, 4), (3, 5), (6, 4)])
 def test_single_instance_rejects_batch_or_oversized_transform(shape: tuple[int, ...]) -> None:
   """A single-instance call cannot silently emit a batch or discard extra matrix entries."""

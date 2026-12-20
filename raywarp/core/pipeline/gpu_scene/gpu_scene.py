@@ -29,32 +29,119 @@ aliasing MuJoCo Warp).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Literal, final
+import hashlib
+import threading
+from collections.abc import Generator, MutableMapping, Sequence
+from typing import TYPE_CHECKING, Final, Literal, final
 
 import numpy as np
 import warp as wp
 
 from raywarp._base.records import record_field
-from raywarp._base.types import UV_IDENTITY, UV_MESH, ColorRule, MaterialUvMapping, MeshAdr
+from raywarp._base.types import NO_SHADOW, UV_IDENTITY, UV_MESH, ColorRule, MaterialUvMapping, MeshAdr
 from raywarp.core.kernels.abi.rays import MeshInstance
 from raywarp.core.pipeline.gpu_scene.camera_checks import check_frame, check_lens
 from raywarp.core.pipeline.gpu_scene.deformables import Deformables
+from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.shade.environment import envmap as envmap_lib
 from raywarp.core.shade.lights.ies import IesLights
+from raywarp.core.shade.lights.portals import HostPortals
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.types import NO_ENVIRONMENT, EnvironmentId, MeshId
 
 if TYPE_CHECKING:
+  import numpy.typing as npt
   from shape_extensions import IntVar
 
   from raywarp._base.dims import Floats
   from raywarp.core.pipeline.derive.fields import DeriveInputs
   from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots
+  from raywarp.core.pipeline.textures.dynamic import DynamicTextureBank
   from raywarp.core.pipeline.upload.optics import OpticsInputs
+  from raywarp.core.shade.materials.material import SurfaceExt
   from raywarp.settings.fields import OutputKind
+
+
+# Thread-local single-slot handoff from `capabilities()` into `GpuScene.__post_init__` (same
+# thread inside `upload/build.py::_upload`). Holds a live reference to `LayerTables.flags` and
+# checks object identity (`is`) rather than recycled integer `id()` keys in a global dict.
+_PENDING_SURFACE_EXT = threading.local()
+
+
+def _set_pending_surface_ext(
+  flags: np.ndarray[[int], np.dtype[np.int32]],
+  ext: wp.array[SurfaceExt, [int, int]] | None,
+) -> None:
+  """Records `ext` for the immediately following `GpuScene(...)` call on this thread."""
+  _PENDING_SURFACE_EXT.entry = None if ext is None else (flags, ext)
+
+
+def _consume_pending_surface_ext(
+  flags: np.ndarray[[int], np.dtype[np.int32]],
+) -> wp.array[SurfaceExt, [int, int]] | None:
+  """Consumes the thread-local `SurfaceExt` table when `flags` is the exact pending array."""
+  entry: tuple[np.ndarray[[int], np.dtype[np.int32]], wp.array[SurfaceExt, [int, int]]] | None = getattr(
+    _PENDING_SURFACE_EXT, "entry", None
+  )
+  _PENDING_SURFACE_EXT.entry = None
+  if entry is not None and entry[0] is flags:
+    return entry[1]
+  return None
+
+# Optional scoped in-memory mesh BLAS cache (per device string), active only during a session
+# rebuild (`use_blas_cache`): unchanged meshes reuse their `wp.Mesh` BLAS across scene reloads
+# without retaining anything globally once exited.
+type BlasMemoryCache = MutableMapping[tuple[str, bool, bytes], wp.Mesh]
+_BLAS_CACHE_LOCK: Final = threading.RLock()
+_BLAS_CACHES: dict[str, list[tuple[BlasMemoryCache, dict[str, int] | None]]] = {}
+
+
+@contextlib.contextmanager
+def use_blas_cache(
+  device: wp.DeviceLike,
+  cache: BlasMemoryCache,
+  stats: dict[str, int] | None = None,
+) -> Generator[None]:
+  """Activates an in-memory `wp.Mesh` BLAS cache for `Meshes.bvhs` on `device`."""
+  key = str(wp.get_device(device))
+  entry = (cache, stats)
+  with _BLAS_CACHE_LOCK:
+    _BLAS_CACHES.setdefault(key, []).append(entry)
+  try:
+    yield
+  finally:
+    with _BLAS_CACHE_LOCK:
+      stack = _BLAS_CACHES.get(key)
+      if stack:
+        stack.remove(entry)
+        if not stack:
+          _BLAS_CACHES.pop(key, None)
+
+
+def _active_blas_cache(device: wp.Device) -> tuple[BlasMemoryCache, dict[str, int] | None] | None:
+  """The innermost active in-memory BLAS cache for `device`, or None."""
+  with _BLAS_CACHE_LOCK:
+    stack = _BLAS_CACHES.get(str(device))
+    return stack[-1] if stack else None
+
+
+def _mesh_geometry_digest(
+  points: np.ndarray[[int, 3], np.dtype[np.float32]],
+  faces: np.ndarray[[int, 3], np.dtype[np.int32]],
+) -> bytes:
+  """Fast 16-byte blake2b content digest of a single mesh's vertices and triangle indices."""
+  h = hashlib.blake2b(digest_size=16)
+  p = np.ascontiguousarray(points, np.float32)
+  f = np.ascontiguousarray(faces, np.int32)
+  h.update(f"{p.shape}:{f.shape}".encode())
+  if p.nbytes:
+    h.update(memoryview(p).cast("B"))
+  if f.nbytes:
+    h.update(memoryview(f).cast("B"))
+  return h.digest()
 
 
 @final
@@ -123,7 +210,7 @@ class CameraSpec:
   sensor_size: tuple[float, float] | None = None
   conform: Literal["crop", "fit"] = "crop"
   rays: Floats[[int, int, 2, 3]] | wp.array[wp.vec3, [int, int, 2]] | None = None
-  projection: Literal["perspective", "orthographic", "fisheye"] = "perspective"
+  projection: Literal["perspective", "orthographic", "fisheye", "ftheta", "double_sphere"] = "perspective"
   znear: float | None = None
   zfar: float | None = None
   mount: str | None = None
@@ -176,6 +263,68 @@ class CameraSpec:
     )
 
   @staticmethod
+  def from_ftheta(  # noqa: PLR0913  # the class's fields, keyword-only
+    principal_point: tuple[float, float],
+    resolution: tuple[int, int],
+    poly: Sequence[float],
+    *,
+    reference_poly: Literal["angle_to_pixeldist", "pixeldist_to_angle"] = "angle_to_pixeldist",
+    linear_cde: tuple[float, float, float] = (1.0, 0.0, 0.0),
+    max_angle: float | None = None,
+    mount: str | None = None,
+    local: tuple[Floats[[3]], Floats[[3, 3]]] | None = None,
+    znear: float | None = None,
+    zfar: float | None = None,
+    exposure: float = 0.0,
+  ) -> CameraSpec:
+    """An NVIDIA / 3DGRUT 6th-order polynomial f-theta camera (`projection="ftheta"`).
+
+    `poly` holds 1..7 polynomial coefficients `(k0, k1, ..., k6)` for
+    `P(x) = sum_{i=0}^{6} k_i x^i` in pixel-radius units around `principal_point = (cx, cy)`
+    (OpenCV convention: pixel `(0, 0)` centre at `(0, 0)`):
+    - `reference_poly="angle_to_pixeldist"`: `r_d = P(theta)` (unproject via Newton-Raphson).
+    - `reference_poly="pixeldist_to_angle"`: `theta = P(r_d)` (project via Newton-Raphson).
+    `linear_cde = (c, d, e)` applies the 2x2 sensor affine matrix `[[c, d], [e, 1]]` to distorted
+    pixel offsets `(x_d, y_d)` (OpenCV x right, y down). `max_angle` caps valid incidence angle
+    in radians (default: pi).
+
+    Raises:
+      ValueError: for invalid `poly`, `reference_poly`, `linear_cde`, `max_angle`, or camera field.
+    """
+    if reference_poly not in ("angle_to_pixeldist", "pixeldist_to_angle"):
+      raise ValueError(
+        f"CameraSpec.from_ftheta: reference_poly must be 'angle_to_pixeldist' or 'pixeldist_to_angle', got {reference_poly!r}"
+      )
+    coeffs = tuple(float(c) for c in poly)
+    if not 1 <= len(coeffs) <= 7:
+      raise ValueError(f"CameraSpec.from_ftheta: poly must have 1..7 coefficients (up to 6th order), got {len(coeffs)}")
+    if len(linear_cde) != 3:
+      raise ValueError(f"CameraSpec.from_ftheta: linear_cde must be (c, d, e), got {linear_cde!r}")
+    c, d, e = (float(v) for v in linear_cde)
+    if abs(c - d * e) <= 1.0e-8:
+      raise ValueError(f"CameraSpec.from_ftheta: singular linear_cde={linear_cde!r} (c - d*e == 0)")
+    max_ang = 0.0 if max_angle is None else float(max_angle)
+    if max_angle is not None and not (0.0 < max_ang <= float(np.pi) + 1.0e-6):
+      raise ValueError(f"CameraSpec.from_ftheta: max_angle must be in (0, pi], got {max_angle}")
+    w, h = resolution
+    cx, cy = float(principal_point[0]), float(principal_point[1])
+    intrinsics = (1.0, 1.0, 0.5 * w - cx - 0.5, 0.5 * h - cy - 0.5)
+    mode = 1.0 if reference_poly == "pixeldist_to_angle" else 0.0
+    packed = (*coeffs, *([0.0] * (7 - len(coeffs))), mode, max_ang, c, d, e)
+    return CameraSpec(
+      projection="ftheta",
+      intrinsics=intrinsics,
+      sensor_size=(float(w), float(h)),
+      resolution=resolution,
+      distortion=packed,
+      mount=mount,
+      local=local,
+      znear=znear,
+      zfar=zfar,
+      exposure=exposure,
+    )
+
+  @staticmethod
   def from_opencv_fisheye(  # noqa: PLR0913  # the class's fields, keyword-only
     k: Sequence[Sequence[float]] | Floats[[3, 3]],
     resolution: tuple[int, int],
@@ -204,6 +353,41 @@ class CameraSpec:
       sensor_size=sensor,
       resolution=resolution,
       distortion=None if d is None else tuple(float(c) for c in d),
+      mount=mount,
+      local=local,
+      znear=znear,
+      zfar=zfar,
+      exposure=exposure,
+    )
+
+  @staticmethod
+  def from_double_sphere(  # noqa: PLR0913  # the class's fields, keyword-only
+    k: Sequence[Sequence[float]] | Floats[[3, 3]],
+    resolution: tuple[int, int],
+    xi: float,
+    alpha: float,
+    *,
+    mount: str | None = None,
+    local: tuple[Floats[[3]], Floats[[3, 3]]] | None = None,
+    znear: float | None = None,
+    zfar: float | None = None,
+    exposure: float = 0.0,
+  ) -> CameraSpec:
+    """A closed-form Double Sphere camera (Usenko et al. 2018, `projection="double_sphere"`): the
+    3 x 3 OpenCV camera matrix `k` [pixels] and Double Sphere parameters `(xi, alpha)` with
+    `0 <= alpha <= 1` and finite `xi` (zero Newton iterations for both projection and unprojection).
+
+    Raises:
+      ValueError: for an invalid matrix `k`, non-finite `xi`, `alpha` outside `[0, 1]`, or invalid
+        camera field (`__post_init__`).
+    """
+    intrinsics, sensor = _opencv_intrinsics(k, resolution)
+    return CameraSpec(
+      projection="double_sphere",
+      intrinsics=intrinsics,
+      sensor_size=sensor,
+      resolution=resolution,
+      distortion=(float(xi), float(alpha)),
       mount=mount,
       local=local,
       znear=znear,
@@ -246,7 +430,7 @@ class TextureSlots:
   diffuse_roughness: bool = False
   layered: bool = False  # an anisotropy strength or fuzz map (TexRole.ANISOTROPY / FUZZ)
   coat_normal: bool = False  # a coat normal map (TexRole.COAT_NORMAL)
-  detail_normal: bool = False  # a detail normal map (TexRole.DETAIL_NORMAL)
+  specular_color: bool = False  # an OpenPBR F82/specular tint map (TexRole.SPECULAR_COLOR)
 
 
 @final
@@ -259,18 +443,16 @@ class LayerTables:
     coat_darkening: (m,) OpenPBR coat darkening (0: none).
     wrap: (m,) cloth wrapped-diffuse width.
     wrap_tint: (m, 3) the cloth's subsurface tint.
-    detail_uv: (m, 2, 3) the detail normal map's UV transform on the base UVs.
     flags: (m,) LayerFlag bits.
-    mesh_tangent: (nnormal + 1, 4) per-vertex UV tangents (xyz, w handedness) addressed like the
-      meshes' normals, or None (no anisotropic material).
+    mesh_tangent: (nnormal + 1,) packed uint32 octahedral per-vertex UV tangents + 1-bit handedness
+      addressed like the meshes' normals, or None (no anisotropic material).
   """
 
   coat_darkening: np.ndarray[[int], np.dtype[np.float32]]
   wrap: np.ndarray[[int], np.dtype[np.float32]]
   wrap_tint: np.ndarray[[int, 3], np.dtype[np.float32]]
-  detail_uv: np.ndarray[[int, 2, 3], np.dtype[np.float32]]
   flags: np.ndarray[[int], np.dtype[np.int32]]
-  mesh_tangent: np.ndarray[[int, 4], np.dtype[np.float32]] | None = None
+  mesh_tangent: np.ndarray[[int], np.dtype[np.uint32]] | None = None
 
 
 @final
@@ -312,8 +494,6 @@ class PreparedMaterialCapabilities:
   alpha_cutout: bool
   alpha_map: bool
   has_alpha: bool
-  has_mirror: bool
-  specular_curve: bool
   clearcoat: bool
   transmissive: bool
   vertex_colors: bool
@@ -334,7 +514,6 @@ class Capabilities:
       when "instance.material" is declared per world (None: no prepared superset).
     has_alpha: a rendered instance, material or deformable is translucent (0 < alpha < 1).
     alpha_map: a base color or opacity texture of a rendered material has texels with alpha < 1.
-    has_mirror: a rendered material has mirror reflectance > 0 (`ext.mirror`, `mat_reflectance`).
     has_spot: the scene has spot lights.
     has_area_lights: a light has a `light.shape` (lighting.area_lights="ltc").
     visible_lights: an area light has no geometry of its own (camera rays see its surface:
@@ -344,7 +523,6 @@ class Capabilities:
     world_uv: a rendered material projects its UVs from the world position (`material.uv_world`).
     physical_emission: material emission is radiance [nits] (host scenes), not display-relative
       (MuJoCo: emission 1 shows the base color at full brightness whatever the exposure).
-    specular_curve: a rendered instance has ShadingFlag.SPECULAR_CURVE (Unreal specular).
     transmissive: a rendered instance has ShadingFlag.TRANSMISSIVE (`transmission_weight` > 0).
     light_panels: a rendered instance's emission is also a light (`light_instance`).
     alpha_cutout: a rendered material has a cutoff on an opacity map ("material.alpha_cutoff").
@@ -363,7 +541,6 @@ class Capabilities:
   prepared_materials: PreparedMaterialCapabilities | None = None
   has_alpha: bool = False
   alpha_map: bool = False
-  has_mirror: bool = False
   has_spot: bool = False
   has_area_lights: bool = False
   visible_lights: bool = False
@@ -371,7 +548,6 @@ class Capabilities:
   uv_maps: bool = False
   world_uv: bool = False
   physical_emission: bool = False
-  specular_curve: bool = False
   transmissive: bool = False
   light_panels: bool = False
   alpha_cutout: bool = False
@@ -381,6 +557,8 @@ class Capabilities:
   clearcoat: bool = False
   sun_disc: bool = False
   has_ies: bool = False
+  has_textured_lights: bool = False
+  has_light_linking: bool = False
   layers: LayerUse = LayerUse()
 
 
@@ -398,6 +576,43 @@ class GpuHeadlight:
   active: bool
   color: tuple[float, float, float] = (0.4, 0.4, 0.4)
   intensity: float = np.pi
+
+
+def pack_mesh_adr(
+  vert: npt.ArrayLike,
+  face: npt.ArrayLike,
+  normal: npt.ArrayLike,
+  color: npt.ArrayLike,
+  texcoord: npt.ArrayLike,
+  *,
+  uv_range: np.ndarray[[int, 4], np.dtype[np.float32]] | None = None,
+  uv1_range: np.ndarray[[int, 4], np.dtype[np.float32]] | None = None,
+  device: wp.DeviceLike,
+) -> wp.array[MeshAdr, [int]]:
+  """Packs per-mesh host address columns and UV ranges into a device `MeshAdr` array."""
+  v = np.asarray(vert, np.int32)
+  n = len(v)
+  packed = wp.zeros(max(n, 1), dtype=MeshAdr, device="cpu").numpy()
+  for name, values in (
+    ("vert", v),
+    ("face", np.asarray(face, np.int32)),
+    ("normal", np.asarray(normal, np.int32)),
+    ("color", np.asarray(color, np.int32)),
+    ("texcoord", np.asarray(texcoord, np.int32)),
+  ):
+    row = values[:n]
+    record_field(packed, name)[: len(row)] = row
+  default_rng = np.array([0.0, 0.0, 1.0 / 32767.0, 1.0 / 32767.0], dtype=np.float32)
+  record_field(packed, "uv_range")[:] = default_rng
+  record_field(packed, "uv1_range")[:] = default_rng
+  if uv_range is not None and len(uv_range):
+    k = min(n, len(uv_range))
+    record_field(packed, "uv_range")[:k] = np.asarray(uv_range, np.float32)[:k]
+  if uv1_range is not None and len(uv1_range):
+    k = min(n, len(uv1_range))
+    record_field(packed, "uv1_range")[:k] = np.asarray(uv1_range, np.float32)[:k]
+  out = wp.array(packed, dtype=MeshAdr, device=device)
+  return bake_cache.register_array(out, bake_cache.array_digest(packed))
 
 
 @final
@@ -419,11 +634,11 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
   faceadr: wp.array[int, [NMesh]]
   normaladr: wp.array[int, [NMesh]]
   vert: wp.array[wp.vec3, [NVert]]
-  normal: wp.array[wp.vec3, [int]]
+  normal: wp.array[wp.uint32, [int]]
   face: wp.array[wp.vec3i, [NFace]]
   facenormal: wp.array[wp.vec3i, [NFace]]
   facetexcoord: wp.array[wp.vec3i, [int]]
-  texcoord: wp.array[wp.vec2, [int]]
+  texcoord: wp.array[wp.vec2s, [int]]
   texcoord_adr: wp.array[int, [NMesh]]
   # Vertex colors: per-mesh address into `color` (-1: none), per-face corner indices into it
   # (aligned with `face`; `face` itself without colors), linear RGBA; each at least one entry.
@@ -432,6 +647,8 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
   color: wp.array[wp.vec4, [int]]
   points: list[np.ndarray[[int, 3], np.dtype[np.float32]]]
   faces: list[np.ndarray[[int, 3], np.dtype[np.int32]]]
+  uv_range: np.ndarray[[int, 4], np.dtype[np.float32]] | None = None
+  uv1_range: np.ndarray[[int, 4], np.dtype[np.float32]] | None = None
   frames: np.ndarray[[NMesh, 3, 3], np.dtype[np.floating]] | None = None
   framed_points: dict[int, np.ndarray[[int, 3], np.dtype[np.floating]]] = dataclasses.field(default_factory=dict)
   used: np.ndarray[[NMesh], np.dtype[np.bool_]] | None = None
@@ -453,23 +670,27 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
     default_factory=dict, init=False
   )
   _boxes: tuple[wp.array[wp.vec3, [NMesh]], wp.array[wp.vec3, [NMesh]]] | None = dataclasses.field(default=None, init=False)
+  _lock: threading.RLock = dataclasses.field(default_factory=threading.RLock, init=False, repr=False, compare=False)
   # The per-mesh addresses packed for the kernels (`MeshAdr`, one launch-parameter array).
+  # Callers with host columns pass `init_adr` to avoid D2H `host_copy` syncs in `__post_init__`.
+  init_adr: dataclasses.InitVar[wp.array[MeshAdr, [int]] | None] = None
   adr: wp.array[MeshAdr, [int]] = dataclasses.field(init=False)
 
-  def __post_init__(self) -> None:
+  def __post_init__(self, init_adr: wp.array[MeshAdr, [int]] | None) -> None:
     """Packs the per-mesh address columns into `adr` (max(nmesh, 1) entries)."""
-    n = len(self.vertadr)
-    packed = wp.zeros(max(n, 1), dtype=MeshAdr, device="cpu").numpy()
-    for name, column in (
-      ("vert", self.vertadr),
-      ("face", self.faceadr),
-      ("normal", self.normaladr),
-      ("color", self.coloradr),
-      ("texcoord", self.texcoord_adr),
-    ):
-      values = np.asarray(host_copy(column), np.int32)[:n]
-      record_field(packed, name)[: len(values)] = values
-    self.adr = wp.array(packed, dtype=MeshAdr, device=self.vertadr.device)
+    if init_adr is not None:
+      self.adr = init_adr
+      return
+    self.adr = pack_mesh_adr(
+      host_copy(self.vertadr),
+      host_copy(self.faceadr),
+      host_copy(self.normaladr),
+      host_copy(self.coloradr),
+      host_copy(self.texcoord_adr),
+      uv_range=self.uv_range,
+      uv1_range=self.uv1_range,
+      device=self.vertadr.device,
+    )
 
   @property
   def nmesh(self) -> int:
@@ -491,14 +712,50 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
     """((nmesh,) centres, (nmesh,) half extents) of the meshes' boxes in their own frame (no BLAS),
     cached: the scene BVH bounds an instance by this box, not by a box centred on the mesh origin
     (vertices far from their origin, as scenes authored in world space, would make it huge)."""
-    if self._boxes is None:
-      lo = np.array([p.min(axis=0) if len(p) else np.zeros(3) for p in self.points], np.float64).reshape(-1, 3)
-      hi = np.array([p.max(axis=0) if len(p) else np.zeros(3) for p in self.points], np.float64).reshape(-1, 3)
-      device = self.vert.device
-      centre = wp.array((0.5 * (lo + hi)).astype(np.float32), dtype=wp.vec3, device=device)
-      half = wp.array((0.5 * (hi - lo)).astype(np.float32), dtype=wp.vec3, device=device)
-      self._boxes = (centre, half)
-    return self._boxes
+    with self._lock:
+      if self._boxes is None:
+        lo = np.array([p.min(axis=0) if len(p) else np.zeros(3) for p in self.points], np.float64).reshape(-1, 3)
+        hi = np.array([p.max(axis=0) if len(p) else np.zeros(3) for p in self.points], np.float64).reshape(-1, 3)
+        device = self.vert.device
+        centre = wp.array((0.5 * (lo + hi)).astype(np.float32), dtype=wp.vec3, device=device)
+        half = wp.array((0.5 * (hi - lo)).astype(np.float32), dtype=wp.vec3, device=device)
+        self._boxes = (centre, half)
+      return self._boxes
+
+  def _blas_or_cached(
+    self,
+    mesh_id: MeshId,
+    *,
+    va: int,
+    fa: int,
+    constructor: str,
+    framed: bool,
+    active: tuple[BlasMemoryCache, dict[str, int] | None] | None,
+  ) -> wp.Mesh:
+    """Returns a cached standalone `wp.Mesh` BLAS when `active` holds its geometry digest, else
+    builds one (storing standalone buffers in `active` so old scene pools are never retained)."""
+    if active is None or framed:
+      return self._blas(mesh_id, va=va, fa=fa, constructor=constructor, framed=framed)
+    cache, stats = active
+    pts = self.points[mesh_id]
+    fcs = self.faces[mesh_id]
+    key = (constructor, framed, _mesh_geometry_digest(pts, fcs))
+    hit = cache.get(key)
+    if hit is not None:
+      if stats is not None:
+        stats["blas_hits"] = stats.get("blas_hits", 0) + 1
+      return hit
+    device = self.vert.device
+    mesh = wp.Mesh(
+      points=wp.array(np.ascontiguousarray(pts, np.float32), dtype=wp.vec3, device=device),
+      indices=wp.array(np.ascontiguousarray(fcs, np.int32).reshape(-1), dtype=wp.int32, device=device),
+      bvh_constructor=constructor,
+      bvh_leaf_size=2,
+    )
+    cache[key] = mesh
+    if stats is not None:
+      stats["blas_misses"] = stats.get("blas_misses", 0) + 1
+    return mesh
 
   def bvhs(
     self, constructor: str, *, used: np.ndarray[[NMesh], np.dtype[np.bool_]] | None, framed: bool = False
@@ -509,23 +766,27 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
     vertices, the others share the unframed BLASes."""
     every = used is None or bool(used.all())
     key = (constructor, framed, every)
-    if key not in self._bvhs:
-      if framed:
-        self.bvhs(constructor, used=used)  # the unframed BLASes, shared by the meshes without a frame
-      base = self._bvhs[(constructor, False, every)][1] if framed else None
-      vertadr, faceadr = host_copy(self.vertadr), host_copy(self.faceadr)
-      empty: list[wp.Mesh] = []  # one placeholder BLAS for every unused mesh
-      registry = [
-        self._placeholder(empty, constructor)
-        if used is not None and not used[i]
-        else base[i]
-        if base is not None and i not in self.framed_points
-        else self._blas(MeshId(i), va=int(vertadr[i]), fa=int(faceadr[i]), constructor=constructor, framed=framed)
-        for i in range(self.nmesh)
-      ]
-      ids = wp.array(np.array([m.id for m in registry], dtype=np.uint64), dtype=wp.uint64, device=self.vert.device)
-      self._bvhs[key] = (ids, registry)
-    return self._bvhs[key][0]
+    with self._lock:
+      if key not in self._bvhs:
+        if framed:
+          self.bvhs(constructor, used=used)  # the unframed BLASes, shared by the meshes without a frame
+        base = self._bvhs[(constructor, False, every)][1] if framed else None
+        vertadr, faceadr = host_copy(self.vertadr), host_copy(self.faceadr)
+        active = _active_blas_cache(self.vert.device)
+        empty: list[wp.Mesh] = []  # one placeholder BLAS for every unused mesh
+        registry = [
+          self._placeholder(empty, constructor)
+          if used is not None and not used[i]
+          else base[i]
+          if base is not None and i not in self.framed_points
+          else self._blas_or_cached(
+            MeshId(i), va=int(vertadr[i]), fa=int(faceadr[i]), constructor=constructor, framed=framed, active=active
+          )
+          for i in range(self.nmesh)
+        ]
+        ids = wp.array(np.array([m.id for m in registry], dtype=np.uint64), dtype=wp.uint64, device=self.vert.device)
+        self._bvhs[key] = (ids, registry)
+      return self._bvhs[key][0]
 
   def _placeholder(self, empty: list[wp.Mesh], constructor: str) -> wp.Mesh:
     """The BLAS of the unused meshes (`used`): one degenerate triangle, never hit; built once into
@@ -598,7 +859,8 @@ class MeshInstances:
     fields = {"uv_xform": uv, "texcoord": texcoord}
     for name, values in fields.items():
       record_field(table, name)[...] = values
-    return MeshInstances(table=wp.array(table, dtype=MeshInstance, device=device))
+    out = wp.array(table, dtype=MeshInstance, device=device)
+    return MeshInstances(table=bake_cache.register_array(out, bake_cache.array_digest(table)))
 
   @staticmethod
   def plain(ninstance: int, device: wp.Device) -> MeshInstances:
@@ -706,7 +968,8 @@ class GpuScene[S]:
       materials (Beer-Lambert extinction, refraction index; zeros: none).
     instance_twosided: (ninstance,) int32 bits (`kernels.abi.rays.TWO_SIDED`: never back-face
       culled, USD doubleSided, thin sheets seen from both sides; `CLOSED_PANE`: a closed
-      see-through pane, its exit face stepped over by the camera rays).
+      see-through pane, its exit face stepped over by the camera rays; `NO_SHADOW`: shadow rays
+      pass it, USD `primvars:doNotCastShadows`: `shadow_free`).
     optics_inputs: what those three tables are composed of (`pipeline/upload/optics.compose`),
       recomposed per world when a renderer chooses materials per world
       (`core/pipeline/worlds/optics.py`); None when no material choice can change them (no solid,
@@ -781,6 +1044,20 @@ class GpuScene[S]:
   instance_labels: list[str] = dataclasses.field(default_factory=list)
   report: LoadReport = dataclasses.field(default_factory=LoadReport)
   layers: LayerTables | None = None
+  dynamic_textures: DynamicTextureBank | None = None
+  portals: HostPortals = dataclasses.field(default_factory=HostPortals.empty)
+  light_tex_id: np.ndarray[[int], np.dtype[np.int32]] | None = None
+  light_link_mask: np.ndarray[[int], np.dtype[np.uint64]] | None = None
+  shadow_link_mask: np.ndarray[[int], np.dtype[np.uint64]] | None = None
+  inst_light_link_mask: np.ndarray[[int], np.dtype[np.uint64]] | None = None
+  inst_shadow_link_mask: np.ndarray[[int], np.dtype[np.uint64]] | None = None
+  surface_ext: wp.array[SurfaceExt, [int, int]] | None = None
+  texture_version: int = 0
+
+  def __post_init__(self) -> None:
+    """Attaches any thread-local `SurfaceExt` table prepared for `self.layers.flags`."""
+    if self.surface_ext is None and self.layers is not None:
+      self.surface_ext = _consume_pending_surface_ext(self.layers.flags)
 
   @property
   def source_lights(self) -> int:
@@ -798,6 +1075,12 @@ def shadow_transmit(scene: GpuScene) -> np.ndarray[[int, 3], np.dtype[np.float32
   """(max(ninstance, 1), 3) float32 RGB shadow transmittance of the instances (a kernel table)."""
   t = scene.instance_shadow_transmit
   return t if len(t) else np.zeros((1, 3), np.float32)
+
+
+def shadow_free(scene: GpuScene) -> np.ndarray[[int], np.dtype[np.bool_]]:
+  """(ninstance,) the instances shadow rays pass (the `types.NO_SHADOW` bit of
+  `GpuScene.instance_twosided`: USD `primvars:doNotCastShadows`)."""
+  return (np.asarray(scene.instance_twosided[: scene.ninstance]) & NO_SHADOW) != 0
 
 
 def shadow_casters(slots: Slots, declared: frozenset[str]) -> np.ndarray[[int], np.dtype[np.bool_]]:

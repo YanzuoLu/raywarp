@@ -148,5 +148,13 @@ def test_constant_serial_prefetch_and_cache_agree(channels: int, tmp_path: Path,
   assert prefetched.made["constant"] == serial
   assert bake.bake(ctx, dag, "constant", kind=kind, bakes=bake.Bakes(None)) == serial
   assert calls == ["constant", "constant"]
-  assert serial.const == tuple(float(x) / 16 for x in range(channels))
+  expected = tuple(float(x) / 16 for x in range(channels))
+  assert serial.const is not None
+  assert tuple(c * serial.peak for c in serial.const) == pytest.approx(expected)
+  if kind == "emission":
+    assert serial.peak == pytest.approx(max(expected))
+    assert serial.const == pytest.approx(tuple(x / max(expected) for x in expected))
+  else:
+    assert serial.peak == 1.0
+    assert serial.const == expected
   assert all(owner() is None for owner in images.owners)

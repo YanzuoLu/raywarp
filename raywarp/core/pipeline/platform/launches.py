@@ -80,6 +80,32 @@ class CachedLaunch:
     cmd.launch()
     self._cached = (key, args, cmd)
 
+  def launch_tiled(
+    self,
+    kernel: wp.Kernel | Callable[..., None],
+    dim: tuple[int, ...],
+    *,
+    inputs: Sequence[object],
+    outputs: Sequence[object] = (),
+    device: wp.Device | str | None,
+    block_dim: int = 128,
+  ) -> None:
+    """`wp.launch_tiled(kernel, dim, inputs, outputs, block_dim, device)`, replaying the recorded
+    launch when nothing changed since the last call."""
+    args = (*inputs, *outputs)
+    key = ("tiled", kernel, tuple(dim), block_dim, str(device), *(_key(a) for a in args))
+    cached = self._cached
+    if cached is not None and cached[0] == key:
+      cached[2].launch()
+      return
+    cmd = recorded(
+      wp.launch_tiled(
+        kernel, dim=dim, inputs=list(inputs), outputs=list(outputs), block_dim=block_dim, device=device, record_cmd=True
+      )
+    )
+    cmd.launch()
+    self._cached = (key, args, cmd)
+
 
 @final
 class BandedLaunch:

@@ -16,7 +16,7 @@ Opt-in: nothing runs or is allocated until asked (`Renderer.camera_normals` / `R
 
 One launch each over (nworld, pixels) of the flat output order (camera c's pixels at its buffer
 address, row-major), no host read; with `out` (a previous result) nothing is allocated, so a
-graph can capture it. Module-level kernels (the prebuilt bundle holds them): the unprojection
+graph can capture it. Module-level kernels (compiled once on first use): the unprojection
 compiles the lens models in, exact for undistorted cameras.
 """
 
@@ -33,11 +33,12 @@ from raywarp.core.kernels.abi.structs import Lens, lens_coefficients
 from raywarp.core.kernels.abi.tables import in_table
 from raywarp.core.outputs.pointcloud import make_unproject
 from raywarp.core.trace.accel.bounds import world_aabb
+from raywarp.core.trace.rays import camera
 
 if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 _unproject = make_unproject(distortion=True)
 
@@ -85,6 +86,12 @@ class Instances:
   rot: wp.array2d[wp.mat33]
   shared_pos: wp.array1d[wp.vec3]
   shared_rot: wp.array1d[wp.mat33]
+  visible_slot: wp.array1d[int]
+  visible: wp.array2d[int]
+  color_rule: int
+  instance_material: wp.array2d[int]
+  instance_color: wp.array2d[wp.vec4]
+  material_base_color: wp.array2d[wp.vec4]
 
 
 @wp.func
@@ -136,7 +143,7 @@ def camera_normals(
     n = wp.vec3(normal16[w, i])
   else:
     n = normal[w, i]
-  out[w, i] = _to_opencv(rot[w, _camera_of(lens, i)], n)
+  out[w, i] = _to_opencv(rot[w % rot.shape[0], _camera_of(lens, i)], n)
 
 
 @wp.func
@@ -151,9 +158,10 @@ def _pose(
   slot = inst.pose_slot[k]
   if inst.compact:
     if slot >= 0:
-      return inst.pos[w, slot], inst.rot[w, slot]
+      r = w % inst.pos.shape[0]
+      return inst.pos[r, slot], inst.rot[r, slot]
     return inst.shared_pos[-1 - slot], inst.shared_rot[-1 - slot]
-  row = wp.where(slot >= 0, w, 0)  # a shared instance's pose: world 0's column
+  row = wp.where(slot >= 0, w % inst.pos.shape[0], 0)  # a shared instance's pose: world 0's column
   return inst.pos[row, k], inst.rot[row, k]
 
 
@@ -175,9 +183,14 @@ def _local_box(
     if mesh < 0:
       return wp.vec3(0.0), wp.vec3(0.0)
     if hfield:
-      size = inst.hfield_half[in_table(mesh, inst.hfield_half.shape[0])]
+      m = in_table(mesh, inst.hfield_half.shape[0])
+      if m < 0:
+        return wp.vec3(0.0), wp.vec3(0.0)
+      size = inst.hfield_half[m]
     else:
       m = in_table(mesh, inst.mesh_half.shape[0])
+      if m < 0:
+        return wp.vec3(0.0), wp.vec3(0.0)
       size = inst.mesh_half[m]
       centre = inst.mesh_centre[m]
   return world_aabb(shape, centre, wp.identity(3, dtype=float), size)
@@ -193,6 +206,7 @@ def nocs(
   depth16: wp.array2d[wp.float16],
   half: bool,
   radial: bool,
+  miss_far: bool,
   seg: wp.array2d[int],
   instance_of: wp.array1d[int],
   skip: wp.array1d[bool],
@@ -219,13 +233,16 @@ def nocs(
     d = float(depth16[w, i])
   else:
     d = depth[w, i]
+  if camera.is_depth_miss(d, lens, radial, miss_far, half):
+    out[w, i] = wp.vec3(0.0)
+    return
   point = _unproject(
     lens,
     views.fovy[w % views.fovy.shape[0], c],
     views.intrinsics[w % views.intrinsics.shape[0], c],
     views.distortion[w % views.distortion.shape[0], c],
-    views.pos[w, c],
-    views.rot[w, c],
+    views.pos[w % views.pos.shape[0], c],
+    views.rot[w % views.rot.shape[0], c],
     views.res[c],
     i - lens.adr,
     d,

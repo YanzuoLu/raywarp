@@ -16,7 +16,7 @@ from rw_helpers import mdl_material as _shader
 
 pytest.importorskip("pxr")
 
-from pxr import Sdf
+from pxr import Sdf, UsdShade
 
 import raywarp as rw
 import raywarp.formats.usd
@@ -53,6 +53,25 @@ def test_library_material_distills_to_its_constants(tmp_path):
   assert m.emission_color == pytest.approx((1.0, 0.5, 0.25)) and m.emission_luminance == pytest.approx(100.0 / np.pi)
   assert builder.report.counts["mdl.distilled"] == 1
   assert builder.report.approximated["mdl.library_module:OmniPBR.mdl(raywarp's copy)"] == 1
+
+
+def test_an_mdl_source_asset_wins_over_a_stale_preview_info_id(tmp_path):
+  """UsdShade's rule: `info:id` names the shader only when `info:implementationSource` is "id".
+  Isaac Sim's collected robots (Go2, ANYmal C) author `info:id = "UsdPreviewSurface"` beside
+  their OmniPBR source asset: the MDL is baked (its colour), not read as an input-less preview
+  surface (0.18 grey)."""
+  stage = new_stage(tmp_path)
+  inputs = {"diffuse_color_constant": (Sdf.ValueTypeNames.Color3f, (0.6, 0.2, 0.1))}
+  mat = _shader(stage, "/Looks/P", "OmniPBR.mdl", "OmniPBR", **inputs)
+  shader = UsdShade.Shader(stage.GetPrimAtPath("/Looks/P/Shader"))
+  shader.CreateIdAttr("UsdPreviewSurface")
+  assert shader.GetImplementationSource() == "sourceAsset"
+  mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "out")  # the universal output too
+  bind(quad(stage, "/A"), mat)
+  builder = _read(stage)
+  assert _material(builder, "/Looks/P").base_color == pytest.approx((0.6, 0.2, 0.1), abs=1e-6)
+  assert builder.report.counts["mdl.distilled"] == 1
+  assert not [k for k in builder.report.dropped if k.startswith("UsdPreviewSurface.")]
 
 
 @pytest.mark.parametrize("metal", [False, True], ids=["diffuse-only", "independent-metal"])
@@ -244,7 +263,8 @@ def test_world_space_lookup_becomes_a_world_projection(tmp_path, mpu):
   bind(quad(stage, "/A"), _shader(stage, "/Looks/W", "World.mdl", "World", S=(F, 200.0)))
   ref = _material(_read(stage), "/Looks/W").texture(S.SPECULAR_ROUGHNESS)
   assert ref is not None and ref.uv_set == rw.scene.model.types.UV_SET_WORLD
-  np.testing.assert_allclose(ref.uv_xform, ((-0.5, 0.0, 0.0), (0.0, 0.5, 1.0)), atol=1e-6)
+  # Canonicalized positive bake window `min <= max` flips negative `u = -0.5 x` -> `u' = 0.5 x + 1`.
+  np.testing.assert_allclose(ref.uv_xform, ((0.5, 0.0, 1.0), (0.0, 0.5, 1.0)), atol=1e-6)
 
 
 # A road's world-projected detail (period 0.5 m) under a stain noise of an incommensurate period
@@ -278,7 +298,8 @@ def test_incommensurate_world_lookups_bake_the_finest_world_window(tmp_path):
   builder = _read(stage)
   ref = _material(builder, "/Looks/R").texture(S.BASE_COLOR)
   assert ref is not None and ref.uv_set == rw.scene.model.types.UV_SET_WORLD
-  np.testing.assert_allclose(ref.uv_xform, ((2.0, 0.0, 0.0), (0.0, -2.0, 1.0)), atol=1e-6)
+  # Canonicalized positive bake window `min <= max` flips negative `v = 1 - 2 y` -> `v' = 2 y`.
+  np.testing.assert_allclose(ref.uv_xform, ((2.0, 0.0, 0.0), (0.0, 2.0, 0.0)), atol=1e-6)
   assert any(k.startswith("mdl.baked_world_window.base_color") for k in builder.report.approximated)
   assert not any(k.startswith("mdl.baked_position") for k in builder.report.approximated)
 
@@ -765,101 +786,10 @@ def test_omnisurface_coat_normal_is_its_own_map(tmp_path):
   assert not m.ext.flags & rw.scene.MaterialFlags.COAT_BASE_NORMAL
 
 
-@pytest.mark.parametrize("rotate", [0.0, 30.0])
-def test_omnipbr_detail_normal_map_is_its_own_binding(tmp_path, rotate):
-  """OmniPBR's detail_normalmap_texture over normalmap_texture: geometry_normal binds the base
-  map as alone, geometry_detail_normal the detail map with its strength (detail_bump_factor),
-  the same tangent flip and its own tiling (detail_texture_scale / rotate); nothing is baked."""
-  stage = new_stage(tmp_path)
-  _normal_pngs(tmp_path)
-  inputs = {
-    "normalmap_texture": (Sdf.ValueTypeNames.Asset, Sdf.AssetPath("n.png")),
-    "detail_normalmap_texture": (Sdf.ValueTypeNames.Asset, Sdf.AssetPath("d.png")),
-    "detail_bump_factor": (F, 0.3),
-    "detail_texture_scale": (Sdf.ValueTypeNames.Float2, (4.0, 4.0)),
-    "detail_texture_rotate": (F, rotate),
-  }
-  bind(quad(stage, "/A"), _shader(stage, "/Looks/P", "OmniPBR.mdl", "OmniPBR", **inputs))
-  builder = _read(stage)
-  m = _material(builder, "/Looks/P")
-  base = m.texture(S.GEOMETRY_NORMAL)
-  assert (
-    base is not None and base.scale[:3] == pytest.approx((2.0, -2.0, 2.0)) and base.bias[:3] == pytest.approx((-1.0, 1.0, -1.0))
-  )
-  assert np.asarray(base.uv_xform) == pytest.approx(np.eye(3)[:2])
-  assert m.extras is not None
-  textures = dict(m.extras.textures)
-  d = textures["geometry_detail_normal"]
-  assert d.scale[:3] == pytest.approx((0.6, -0.6, 2.0)) and d.bias[:3] == pytest.approx((-0.3, 0.3, -1.0))
-  assert d.texture != base.texture
-  (a, b, _), (c, e, _) = d.uv_xform
-  assert np.hypot(a, c) == pytest.approx(4.0, rel=1e-5) and np.hypot(b, e) == pytest.approx(4.0, rel=1e-5)
-  assert (abs(b) > 1e-3) == (rotate != 0.0)
-  assert "mdl.baked" not in builder.report.counts
-
-
-DETAIL_BODY = """mdl 1.6;
-import ::df::*;
-import ::state::*;
-import ::tex::*;
-import ::nvidia::distilling_support::*;
-float3 unpacked(uniform texture_2d t, float2 uv, float k) {
-  float3 c = tex::lookup_float3(t, uv, tex::wrap_repeat, tex::wrap_repeat);
-  return state::texture_tangent_u(0) * ((c.x * 2.0 - 1.0) * k) + state::texture_tangent_v(0) * ((c.y * 2.0 - 1.0) * k)
-    + state::normal() * (c.z * 2.0 - 1.0);
-}
-export material Detail(
-  uniform texture_2d n = texture_2d("./n.png", ::tex::gamma_linear),
-  uniform texture_2d d = texture_2d("./d.png", ::tex::gamma_linear))
- = let {
-  float2 uv = float2(state::texture_coordinate(0).x, state::texture_coordinate(0).y);
-  float3 nd = unpacked(d, uv * 3.0, 0.5);
-  float3 nb = unpacked(n, uv, 1.0);
-} in material(surface: material_surface(scattering: df::weighted_layer(
-  weight: 1.0, layer: df::diffuse_reflection_bsdf(tint: color(0.5)),
-  normal: nvidia::distilling_support::add_detail_normal(nd, nb))));
-"""
-
-
-def test_add_detail_normal_of_two_maps_splits(tmp_path):
-  """`nvidia::distilling_support::add_detail_normal(nd, n)` of two normal maps: n binds
-  geometry_normal, nd geometry_detail_normal (its strength 0.5 and tiling 3), not a bake."""
-  stage = new_stage(tmp_path)
-  _normal_pngs(tmp_path)
-  (tmp_path / "Detail.mdl").write_text(DETAIL_BODY)
-  bind(quad(stage, "/A"), _shader(stage, "/Looks/D", "Detail.mdl", "Detail"))
-  builder = _read(stage)
-  m = _material(builder, "/Looks/D")
-  base = m.texture(S.GEOMETRY_NORMAL)
-  assert (
-    base is not None and base.scale[:3] == pytest.approx((2.0, 2.0, 2.0)) and base.bias[:3] == pytest.approx((-1.0, -1.0, -1.0))
-  )
-  assert m.extras is not None
-  d = dict(m.extras.textures)["geometry_detail_normal"]
-  assert d.scale[:3] == pytest.approx((1.0, 1.0, 2.0)) and d.bias[:3] == pytest.approx((-0.5, -0.5, -1.0))
-  assert np.asarray(d.uv_xform) == pytest.approx(3.0 * np.eye(3)[:2])
-  assert "mdl.baked" not in builder.report.counts
-
-
-def test_rnm_matches_the_reference_formula():
-  """`detail.rnm`: a flat detail keeps the base, a flat base gives the detail (up to length), and
-  a tilted pair follows Barré-Brisebois and Hill's formula."""
-  from raywarp.formats.usd.materials.mdl import detail
-
-  base = np.array([[0.3], [-0.2], [0.9]])
-  flat = np.array([[0.0], [0.0], [1.0]])
-  unit = lambda v: v / np.linalg.norm(v, axis=0)  # noqa: E731
-  assert unit(detail.rnm(base, flat)) == pytest.approx(unit(base))
-  assert unit(detail.rnm(flat, base)) == pytest.approx(unit(base))
-  t, u = base[:, 0] + np.array([0.0, 0.0, 1.0]), np.array([0.1, 0.4, 0.8]) * np.array([-1.0, -1.0, 1.0])
-  expected = t * np.dot(t, u) / t[2] - u
-  assert detail.rnm(base, np.array([[0.1], [0.4], [0.8]]))[:, 0] == pytest.approx(expected)
-
-
-def test_symbolic_rnm_matches_detail_rnm():
+def test_symbolic_rnm_matches_reference_formula():
   """`ops.rnm` over texel terms (the distiller's add_detail_normal of two maps) evaluates to
-  `detail.rnm` of the decoded maps."""
-  from raywarp.formats.usd.materials.mdl import detail, ops
+  reoriented normal mapping of the decoded maps."""
+  from raywarp.formats.usd.materials.mdl import ops
   from raywarp.formats.usd.materials.mdl.bake_eval import Numeric, TexelPlanes
   from raywarp.formats.usd.materials.mdl.values import Lin, TexDecl, TexTerm, UvMap
 
@@ -871,7 +801,11 @@ def test_symbolic_rnm_matches_detail_rnm():
   assert isinstance(value, tuple)
   got = np.stack([Numeric(planes, (1, 8))(c)[0] for c in value])
   decode = lambda ts: np.stack([2.0 * planes[t][0] - 1.0 for t in ts])  # noqa: E731
-  assert got == pytest.approx(detail.rnm(decode(terms[:3]), decode(terms[3:])))
+  base, det = decode(terms[:3]), decode(terms[3:])
+  t = base + np.array([[0.0], [0.0], [1.0]])
+  u = det * np.array([[-1.0], [-1.0], [1.0]])
+  expected = t * np.sum(t * u, axis=0) / t[2] - u
+  assert got == pytest.approx(expected)
 
 
 def test_a_process_exits_cleanly_after_an_mdl_read(tmp_path: Path) -> None:

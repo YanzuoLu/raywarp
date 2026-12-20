@@ -1,11 +1,10 @@
 """Backend tuning that never changes pixels: measured defaults, not user settings.
 
 The values are read where they are used (the kernel launch shape and register cap by `resolve`,
-the OptiX register caps by `core/build/variants/registers.py`, the micromaps by the OptiX launch,
-the per-frame validation cadence). Benchmarks and tests that
-study them swap them with `override` (process-global, for the duration of the `with` block:
-Renderers built and rendered inside it use the override). The mesh BVH builder is one constant
-(`MESH_BVH`, read by the trace backends).
+micromaps by the OptiX launch, per-frame validation cadence). Benchmarks and tests that study
+them swap them with `override` (process-global, for the duration of the `with` block: Renderers
+built and rendered inside it use the override). The mesh BVH builder is one constant (`MESH_BVH`,
+read by the trace backends).
 """
 
 from __future__ import annotations
@@ -38,12 +37,11 @@ class Tuning:
     validate_every: run the per-frame validation (`core/pipeline/worlds/validator.py`) every this
       many eager frames; errors are then reported up to that many frames late (a captured graph
       validates every replay).
-    optix_max_registers, optix_light_registers: the OptiX register caps (shaded, light; None:
-      the build's tier family's, `OPTIX_REGISTERS`; light 0: the shaded cap).
-    counters: debug builds counting, per world, what each frame's shading does (camera samples,
-      shaded layers, lights evaluated exactly / cheaply, reflection and shadow rays:
-      `Renderer.counters`); slower (atomics), same pixels, compiled by design. OptiX builds also
-      count triangle and shared-curve any-hit callback candidates and rejections.
+    small_workload_software_max_pixels: when > 0 and `performance.traversal="auto"`, routes tiny
+      workloads (`nworld * total_pixels <= threshold`) to the single-graph software backend instead
+      of OptiX to avoid multi-segment launch overhead (0 disables).
+    wavefront_chunk_pixels: target sample batch size per wavefront chunk (bounds scratch VRAM to
+      O(1) regardless of world count or supersampling factor).
   """
 
   block_dim: int | None = None
@@ -51,23 +49,26 @@ class Tuning:
   ordered_traversal: bool | None = None
   opacity_micromaps: bool = True
   validate_every: int = 1
-  optix_max_registers: int | None = None
-  optix_light_registers: int | None = None
-  counters: bool = False
+  small_workload_software_max_pixels: int = 0
+  wavefront_chunk_pixels: int = 1 << 20
 
   def __post_init__(self) -> None:
-    """Checks the counts (ValueError): a block size and cadence >= 1, a register cap in [0, 255]
-    (0: the compiler's default; 255: CUDA's per-thread limit)."""
-    counts = {"block_dim": self.block_dim, "validate_every": self.validate_every}
+    """Checks the counts (ValueError): a block size, cadence and wavefront chunk size >= 1, and a
+    register cap in [0, 255] (0: the compiler's default; 255: CUDA's per-thread limit)."""
+    counts = {
+      "block_dim": self.block_dim,
+      "validate_every": self.validate_every,
+      "wavefront_chunk_pixels": self.wavefront_chunk_pixels,
+    }
     for name, value in counts.items():
       if value is not None and value < 1:
         raise ValueError(f"tuning {name} must be >= 1, got {value}")
     if self.max_registers is not None and not 0 <= self.max_registers <= MAX_REGISTERS:
       raise ValueError(f"tuning max_registers must be in [0, {MAX_REGISTERS}], got {self.max_registers}")
-    for name in ("optix_max_registers", "optix_light_registers"):
-      value = getattr(self, name)
-      if value is not None and not 0 <= value <= MAX_REGISTERS:
-        raise ValueError(f"tuning {name} must be in [0, {MAX_REGISTERS}], got {value}")
+    if self.small_workload_software_max_pixels < 0:
+      raise ValueError(
+        f"tuning small_workload_software_max_pixels must be >= 0, got {self.small_workload_software_max_pixels}"
+      )
 
 
 # The Warp BVH builder of the mesh BLASes (read at each build: tests swap it).

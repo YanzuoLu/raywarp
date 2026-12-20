@@ -5,25 +5,25 @@ view, size) always lands between two frames. A settings change goes to the live 
 (`Renderer.update_settings`: runtime fields on the next frame, compile-time fields switch to a
 prebuilt tier variant); a change the renderer refuses leaves it on its previous settings and is
 reported. A scene that fails to load is reported and the previous scene stays. The renderer is
-rebuilt only for a new scene, image size or field of view. A scene opened and a compile-time
-change start the background warm of the settings one change away and of every view (`warm.py`).
+rebuilt only for a new scene, image size or field of view.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import time
+from collections.abc import Collection
+from pathlib import Path
 from typing import Final
 
 import warp as wp
 
 import raywarp as rw
-from raywarp.core.build.kernel_cache import prebuilt
-from raywarp.core.build.variants import nearby
+from raywarp.core.build.kernel_cache import local_cache
+from raywarp.core.post.grading.lut import LUT_PRESETS
 from raywarp.viewer import controls, display
 from raywarp.viewer.camera import Camera, resolution, view_camera
-from raywarp.viewer.scenes import DEMO, Entry, Loaded, file_entry, load
-from raywarp.viewer.warm import Request, Warmer
+from raywarp.viewer.scenes import DEMO, FORMATS, Entry, Loaded, file_entry, load
 from raywarp.viewer.watch import WATCH
 
 # The settings a viewer starts from (and resets to): the default and the fast set (`rw.FAST`).
@@ -32,6 +32,8 @@ BASES: Final = {"default": rw.RenderSettings(), "fast": rw.RenderSettings().repl
 GROUPS: Final = tuple(f.name for f in dataclasses.fields(rw.RenderSettings))
 # Frame times kept for the averages.
 _HISTORY: Final = 30
+# Generic error for disallowed, missing or unsupported paths (no file-existence oracle).
+_PATH_UNAVAILABLE: Final = "scene path is not available"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -43,26 +45,24 @@ class Options:
     size: the first image (width, height).
     base: the first settings (a `BASES` name).
     scene: the first scene's catalogue id.
-    warm: the modules one change away the background warm creates at most (0: no warm).
+    allowed_roots: directories `open_path` may read from (empty: `open_path` disabled).
   """
 
   device: str = "cuda"
   size: tuple[int, int] = (1024, 576)
   base: str = "default"
   scene: str = DEMO
-  warm: int = nearby.LIMIT
+  allowed_roots: tuple[Path, ...] = ()
 
 
 def bundle_info(device: wp.Device) -> dict[str, object]:
-  """The prebuilt kernels serving `device`: the bundle's Warp release and content digest, and the
-  OptiX module pack of this driver (None fields: none installed; the CPU has none)."""
+  """Device and cache summary for the viewer (`arch`, `warp`, `driver`; None on CPU)."""
   if not device.is_cuda:
     return {"kernels": None, "optix_modules": None, "arch": None}
   arch = int(device.arch)
-  found = prebuilt.bundle(arch)
-  pack = prebuilt.module_pack(arch, prebuilt.driver_version())
-  kernels = None if found is None else f"sm{arch}, Warp {found.manifest.warp}, content {found.manifest.content[:12]}"
-  return {"kernels": kernels, "optix_modules": None if pack is None else str(pack.root), "arch": arch}
+  driver = local_cache.driver_version()
+  kernels = f"sm{arch}, Warp {wp.config.version} (local cache)"
+  return {"kernels": kernels, "optix_modules": driver or None, "arch": arch}
 
 
 def _without_outputs(patch: object) -> object:
@@ -92,6 +92,7 @@ class Session:
     if not WATCH.installed:
       raise RuntimeError("install the compile watch first (raywarp.viewer.watch.WATCH.install())")
     self.scenes = scenes
+    self.allowed_roots = tuple(Path(p).expanduser().resolve() for p in options.allowed_roots)
     self.device = wp.get_device(options.device)
     self.size = resolution(*options.size)
     self.base = options.base
@@ -105,7 +106,6 @@ class Session:
     self.frame = 0
     self.times: list[float] = []
     self.message = ""
-    self.warmer = Warmer(options.warm)
 
   # State -----------------------------------------------------------------------------------------
 
@@ -129,7 +129,6 @@ class Session:
       "bundle": bundle_info(self.device),
       "kernels": self.kernels,
       "compiles": WATCH.counts(),
-      "warm": self.warmer.status(),
       "message": self.message,
     }
 
@@ -183,16 +182,39 @@ class Session:
     self._swap(renderer)
     self.loaded, self.scene_id, self.camera = loaded, scene_id, camera
     self.message = f"loaded {entry.name} in {loaded.seconds:.2f} s"
-    self.warm()
     return loaded
 
+  def _resolve_allowed_path(self, text: str, *, suffixes: Collection[str] = FORMATS) -> Path:
+    """Resolves `text` strictly inside `self.allowed_roots` with an allowed suffix (generic error
+    otherwise)."""
+    if not text or "\x00" in text or not self.allowed_roots:
+      raise ValueError(_PATH_UNAVAILABLE)
+    try:
+      resolved = Path(text).expanduser().resolve()
+    except (OSError, ValueError):
+      raise ValueError(_PATH_UNAVAILABLE) from None
+    if not any(resolved.is_relative_to(root) for root in self.allowed_roots):
+      raise ValueError(_PATH_UNAVAILABLE)
+    if not resolved.is_file() or resolved.suffix.lower() not in suffixes:
+      raise ValueError(_PATH_UNAVAILABLE)
+    return resolved
+
+  def _validate_lut(self, settings: rw.RenderSettings) -> rw.RenderSettings:
+    """Validates `settings.grading.lut`: only None, a built-in `LUT_PRESETS` name, or a `.cube`
+    file strictly inside `self.allowed_roots` (canonicalized to its resolved path)."""
+    lut = settings.grading.lut
+    if lut is None or lut in LUT_PRESETS:
+      return settings
+    resolved = self._resolve_allowed_path(lut, suffixes=(".cube",))
+    return settings.replace({"grading.lut": str(resolved)})
+
   def open_path(self, text: str) -> None:
-    """Adds scene file `text` (a path on the viewer's machine) to the catalogue and opens it.
+    """Adds scene file `text` (strictly inside `allowed_roots`) to the catalogue and opens it.
 
     Raises:
-      ValueError: for a missing file, an unknown format or a failed load.
+      ValueError: for a disallowed, missing or unsupported path, or a failed load.
     """
-    entry = file_entry(text)
+    entry = file_entry(self._resolve_allowed_path(text))
     known = entry.id in self.scenes
     self.scenes.setdefault(entry.id, entry)
     try:
@@ -220,6 +242,7 @@ class Session:
     Raises:
       ValueError: when the renderer refuses them (it stays on the previous settings and view).
     """
+    settings = self._validate_lut(settings)
     view = self.view if view is None else view
     r = self.renderer if self.renderer is not None else self._renderer(self._scene())
     new = display.with_outputs(settings, [view])
@@ -227,22 +250,12 @@ class Session:
     if groups:
       try:
         r.update_settings(**groups)
+      except OSError:
+        raise ValueError("the renderer refused the change: file is not available") from None
       except (ValueError, TypeError) as e:
         raise ValueError(f"the renderer refused the change: {e}") from e
     self.kernels = r.explain().kernels
-    compiled = any(controls.change_kind(p) == "recompile" for p in controls.changed(self.settings, settings))
     self.settings, self.view = settings, view
-    if compiled:
-      self.warm()
-
-  def warm(self) -> None:
-    """Starts the background warm of the current scene, settings and view: the settings one change
-    away and every view (`warm.Warmer`)."""
-    if self.loaded is None:
-      return
-    outputs = tuple(dict.fromkeys(display.with_outputs(self.settings, [v]).outputs for v in display.VIEWS))
-    settings = display.with_outputs(self.settings, [self.view])
-    self.warmer.request(Request(self.loaded, self.size, self.camera.fov, settings, outputs))
 
   def set_view(self, name: object) -> None:
     """Shows view `name` (`display.VIEWS`: its outputs are switched at run time).
@@ -307,9 +320,9 @@ class Session:
       self.renderer.close()
     self.renderer = None
 
-  def render(self, camera: object) -> tuple[display.Image, dict[str, object]]:
-    """One frame from fly camera `camera` (JSON; None: the current one): its (H, W, 3) uint8
-    display image and its info.
+  def render_raw(self, camera: object) -> tuple[str, display.Outputs, rw.RenderSettings, dict[str, object]]:
+    """One rendered frame's raw host outputs from fly camera `camera` (JSON; None: the current
+    one), leaving CPU view post-processing (`display.view_image`) to the caller's thread.
 
     Raises:
       ValueError: for a malformed camera or a scene that failed to load.
@@ -327,24 +340,44 @@ class Session:
       render_ms = (time.perf_counter() - start) * 1e3
       start = time.perf_counter()
       data = display.read(r, display.needed(self.view))
-      image = display.view_image(self.view, data, r.settings)
       read_ms = (time.perf_counter() - start) * 1e3
     self.frame += 1
     self.times = [*self.times[-(_HISTORY - 1) :], render_ms]
     status = r.compile_status()
-    return image, {
-      "frame": self.frame,
-      "size": list(self.size),
-      "view": self.view,
-      "render_ms": render_ms,
-      "render_ms_avg": sum(self.times) / len(self.times),
-      "read_ms": read_ms,
-      "kernels": self.kernels,
-      "pending": len(status.pending),
-      "compiles": WATCH.counts(),
-      "new_events": WATCH.total() - seq,
-    }
+    return (
+      self.view,
+      data,
+      r.settings,
+      {
+        "frame": self.frame,
+        "size": list(self.size),
+        "view": self.view,
+        "render_ms": render_ms,
+        "render_ms_avg": sum(self.times) / len(self.times),
+        "read_ms": read_ms,
+        "kernels": self.kernels,
+        "pending": len(status.pending),
+        "compiles": WATCH.counts(),
+        "new_events": WATCH.total() - seq,
+      },
+    )
+
+  def render(self, camera: object) -> tuple[display.Image, dict[str, object]]:
+    """One frame from fly camera `camera` (JSON; None: the current one): its (H, W, 3) uint8
+    display image and its info.
+
+    Raises:
+      ValueError: for a malformed camera or a scene that failed to load.
+    """
+    view, data, settings, info = self.render_raw(camera)
+    start = time.perf_counter()
+    image = display.view_image(view, data, settings)
+    read_ms = info["read_ms"]
+    if isinstance(read_ms, int | float):
+      info["read_ms"] = float(read_ms) + (time.perf_counter() - start) * 1e3
+    return image, info
 
   def close(self) -> None:
-    """Releases the renderer."""
+    """Releases the renderer and loaded scene."""
     self._close_renderer()
+    self.loaded = None

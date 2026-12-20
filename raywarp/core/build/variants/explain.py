@@ -10,14 +10,11 @@ compiles and runs, never a second derivation of the rules.
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING, Final, final
+from typing import Final, final
 
 from raywarp.core.kernels.abi.features import Features
 from raywarp.settings import RenderSettings
 from raywarp.settings.fields import REFLECTION_SHADOWS
-
-if TYPE_CHECKING:
-  from raywarp.core.build.variants.tiers import Choice
 
 _REFLECTION_SHADOW_NAMES: Final = {v: k for k, v in REFLECTION_SHADOWS.items()}
 
@@ -51,8 +48,8 @@ class Explanation:
       (`cost_class`).
     cost_why: the features that put the frame in that class.
     rows: every feature, in pipeline order.
-    kernels: the kernel tier serving the settings and the switches they turn off at run time, or
-      why they compile kernels of their own (`kernels_line`).
+    kernels: the kernel pipeline serving the settings ("geometry (fixed kernels)" or
+      "wavefront (fixed kernels)").
   """
 
   cost: str
@@ -79,35 +76,14 @@ class Explanation:
     return "\n".join(lines)
 
 
-def explain(settings: RenderSettings, f: Features, choice: Choice | None = None) -> Explanation:
-  """The explanation of `settings` resolved to `f` (`Renderer.features`), served by the kernels
-  of `choice` (`tiers.route`; None: `performance.kernels="scene"`)."""
-  cost, why = cost_class(f)
-  if choice is not None:
-    kernels = kernels_line(choice, shaded=f.any_rgb)
-  else:
-    scene = settings.performance.kernels == "scene"
-    kernels = "scene (specialised on this scene: performance.kernels='scene')" if scene else ""
+def explain(settings: RenderSettings, f: Features) -> Explanation:
+  """The explanation of `settings` resolved to `f` (`Renderer.features`)."""
+  cost, why = cost_class(f, settings)
+  kernels = "geometry (fixed kernels)" if not f.any_rgb else "wavefront (fixed kernels)"
   return Explanation(cost=cost, cost_why=why, rows=_rows(settings, f), kernels=kernels)
 
 
-def kernels_line(choice: Choice, *, shaded: bool) -> str:
-  """The tier serving a configuration (prebuilt, no compile on a change within it), the switches
-  it turns off at run time, or the fields that leave the nearest tier (own kernels: they compile
-  unless cached)."""
-  if not shaded:
-    return "geometry (every tier's unshaded kernel)"
-  if choice.tier is not None:
-    off = f", switched off at run time: {', '.join(choice.off)}" if choice.off else ""
-    return f"tier {choice.tier!r}{off}"
-  if choice.nearest is None and choice.outside:
-    return f"own (outside the tiers: its {', '.join(choice.outside)} are not served by this backend's tiers)"
-  if choice.nearest is None:
-    return "own (outside the tiers: no tier fits this renderer)"
-  return f"own (outside the tiers; nearest {choice.nearest!r} differs in {', '.join(choice.outside)})"
-
-
-def cost_class(f: Features) -> tuple[str, str]:
+def cost_class(f: Features, settings: RenderSettings | None = None) -> tuple[str, str]:
   """(class, reason): "geometry" (no shaded output: no shading is compiled), "unlit" (base colors
   only), "quality" (several samples per pixel or per shadowed light), "default" (traced
   reflections or area-light shading, as `RenderSettings()`), else "fast" (as `FAST`)."""
@@ -115,7 +91,8 @@ def cost_class(f: Features) -> tuple[str, str]:
     return "geometry", "only geometry outputs: no shading"
   if f.unlit:
     return "unlit", 'surfaces.shading="unlit": base colors, no light'
-  heavy = [n for n, on in (("aa.spp", f.spp > 1), ("shadows.samples", f.shadows and f.shadow_samples > 1)) if on]
+  spp = settings.aa.spp if settings is not None else f.spp
+  heavy = [n for n, on in (("aa.spp", spp > 1), ("shadows.samples", f.shadows and f.shadow_samples > 1)) if on]
   if heavy:
     return "quality", " and ".join(f"{n} > 1" for n in heavy)
   medium = [n for n, on in (("reflection rays", f.glossy != 0), ("LTC area lights", f.area_lights)) if on]
@@ -137,7 +114,7 @@ def _rows(s: RenderSettings, f: Features) -> tuple[Row, ...]:
     _auto("textures", "surfaces.textures", s.surfaces.textures, f.textures, "the scene binds a texture"),
     _auto("transparency", "transparency.enabled", s.transparency.enabled, f.transparency, "translucent data in the scene"),
     _lights(s, f),
-    _auto("light grid", "lighting.light_grid", s.lighting.light_grid, f.culling, "8 lights or more"),
+    _auto("light grid", "lighting.light_grid", s.lighting.light_grid, f.culling, "17 lights or more"),
     _auto("headlight", "lighting.camera_light", s.lighting.camera_light, f.headlight, "the scene authors one"),
     _area_lights(s, f),
     _shadows(s, f),
@@ -212,7 +189,7 @@ def _reflections(s: RenderSettings, f: Features) -> Row:
     why = "" if not r.enabled else 'surfaces.shading="unlit"' if s.surfaces.shading == "unlit" else "no shaded output"
     return Row(feature="reflections", setting=setting, resolved="off", why=why)
   shadows = _REFLECTION_SHADOW_NAMES[f.reflection_shadows]
-  return Row(feature="reflections", setting=setting, resolved="dominant", why=f"shadows {shadows}")
+  return Row(feature="reflections", setting=setting, resolved=r.mode, why=f"shadows {shadows}")
 
 
 def _gi(s: RenderSettings, f: Features) -> Row:
@@ -223,5 +200,5 @@ def _gi(s: RenderSettings, f: Features) -> Row:
 
 def _sampling(s: RenderSettings, f: Features) -> Row:
   """Anti-aliasing samples."""
-  n = s.aa.spp if f.spp > 1 else 1  # Features.spp 2: any n > 1 at run time (`resolve._spp`)
+  n = s.aa.spp if f.any_rgb else 1
   return Row(feature="sampling", setting=f"aa.spp={s.aa.spp}", resolved=f"{n}x{n} spp")

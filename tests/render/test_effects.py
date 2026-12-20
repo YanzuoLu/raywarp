@@ -105,7 +105,7 @@ def test_mirror_reflects_scene(scene):
   xml = """
     <mujoco>
       <visual><headlight active="1" ambient="1 1 1" diffuse="0 0 0" specular="0 0 0"/></visual>
-      <asset><material name="mirror" rgba="0 0 0 1" reflectance="1" roughness="0" specular="0"/></asset>
+      <asset><material name="mirror" rgba="1 1 1 1" metallic="1" roughness="0"/></asset>
       <worldbody>
         <geom type="plane" size="5 5 0.1" material="mirror"/>
         <geom type="box" pos="0 0 3" size="2 2 0.01" rgba="0 1 0 1"/>
@@ -114,9 +114,8 @@ def test_mirror_reflects_scene(scene):
     </mujoco>
   """
   s = scene(xml, post=rw.settings.Post(tone_mapper="clamp")).render()
-  assert s.r.features.reflection
-  # The smooth black mirror (reflectance 1: its specular F0) shows the green box through its glossy
-  # reflection ray (plus the box's own dielectric specular sheen).
+  assert s.r.features.glossy > 0
+  # The smooth metallic mirror shows the green box through its glossy reflection ray.
   c = s.rgb()[0, 16, 16]
   assert c[1] > 0.9 and c[1] - c[0] > 0.5
 
@@ -143,39 +142,6 @@ def test_soft_shadows_have_penumbra(scene):
   penumbra = lambda v: int(np.sum((v > 0.05) & (v < 0.95)))  # noqa: E731
   assert penumbra(hard) == 0
   assert penumbra(soft) > 4
-
-
-def test_camera_layer_loop_is_not_unrolled():
-  """Warp force-unrolls a constant-range loop whose AST holds a `wp.static` call. The camera ray's
-  translucent-layer loop (`pixel._make_trace_body`) must not: four unrolled copies of the surface
-  shading grew the OptiX continuation stack from 320 B to 1856 B and made a scene with one
-  translucent geom 5.9x slower (PX, MJX Panda). Its body keeps the compile-time choices in the
-  layer steps, and its `break` makes Warp emit a dynamic loop. The first surface is shaded before
-  the loop, straight-line (W6-S: as the loop's first iteration the own builds ran 2-4.7x slower
-  on RTX with the same continuation stack): two shading call sites, `shade` before the loop and
-  `shade_behind` in it (the same shading inline, or the OptiX build's layer program). The one
-  `wp.static` in its body picks the blend's hit form (Features.world_optics: its range is a run-time
-  value and the loop breaks, so Warp emits a dynamic loop either way)."""
-  import ast
-  import inspect
-
-  from raywarp.core.kernels import pixel
-
-  tree = ast.parse(inspect.getsource(pixel._make_trace_body))
-  loops = [
-    n
-    for n in ast.walk(tree)
-    if isinstance(n, ast.For) and ast.unparse(n.iter) == "range(1, layer_count(p, mats.bits, geo.bits2))"
-  ]
-  assert len(loops) == 1
-  statics = [ast.unparse(n) for n in ast.walk(loops[0]) if isinstance(n, ast.Call) and ast.unparse(n.func) == "wp.static"]
-  assert statics == ["wp.static(flags.world_optics)"], statics
-  assert any(isinstance(n, ast.Break) for n in ast.walk(loops[0]))
-  body = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "trace_pixel")
-  every = [ast.unparse(n.func) for n in ast.walk(body) if isinstance(n, ast.Call)]
-  assert every.count("shade") == 1 and every.count("shade_behind") == 1 and every.count("closest") == 2, every
-  inside = [ast.unparse(n.func) for n in ast.walk(loops[0]) if isinstance(n, ast.Call)]
-  assert inside.count("shade_behind") == 1 and "shade" not in inside, inside
 
 
 def test_translucent_layers_composite_front_to_back(scene):

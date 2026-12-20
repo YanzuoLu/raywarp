@@ -26,7 +26,7 @@ def _panel_lights(host: rw.Scene) -> host_lights.DerivedLights:
 
 
 # The plain LTC frame (F90 = 1, no coat) and evaluator.
-_make_frame = ltc.make_frame_func(specular_curve=False, clearcoat=False)
+_make_frame = ltc.make_frame_func(clearcoat=False)
 _eval_area = A.make_eval_area_light(clearcoat=False)
 
 
@@ -50,7 +50,7 @@ def _polygon_integral(poly: np.ndarray) -> float:
 
 
 # The lobes of the plain metallic-roughness model (no specular curve, no clearcoat).
-_shading_lobes = material.make_shading_lobes(specular_curve=False, clearcoat=False, specular_layers=False)
+_shading_lobes = material.make_shading_lobes(clearcoat=False, specular_layers=False)
 
 
 @wp.kernel

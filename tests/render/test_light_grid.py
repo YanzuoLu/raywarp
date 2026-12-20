@@ -1,6 +1,5 @@
 """Packed lights (P27, P7) and environment suns that follow their world's environment (B16)."""
 
-import dataclasses
 import math
 from typing import cast
 
@@ -13,7 +12,6 @@ import raywarp as rw
 from raywarp._base.records import record_field
 from raywarp.core.build.variants.resolve import GRID_MIN_LIGHTS
 from raywarp.core.kernels.abi.rays import SoftwareGeometry
-from raywarp.core.pipeline.platform import tuning
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.worlds.sharing import PerWorld
 from raywarp.core.shade.lights import grid as light_grid
@@ -188,40 +186,6 @@ def _room_xml(n: int, cast: bool = True) -> str:
   """
 
 
-# Every light shaded at every point with its own shadow ray: the counters are exact.
-_EXACT = {
-  **_HDR,
-  "lighting.light_grid": False,
-  "shadows.max_casters": None,
-  "reflections.enabled": False,
-  "lighting.area_lights": "point",
-}
-
-
-def test_counters_count_the_light_loop(scene):
-  """P23: one sample and one shaded layer per pixel, every light evaluated at it, one shadow ray
-  per lit caster; the counters change no pixel."""
-  plain = scene(_room_xml(4), **_EXACT).render()
-  with tuning.override(counters=True):
-    counted = scene(_room_xml(4), **_EXACT).render()
-  assert counted.r.features.counters and not plain.r.features.counters
-  np.testing.assert_array_equal(counted.hdr(), plain.hdr())
-  c = counted.r.counters()
-  assert c["samples"] == 1.0 and c["layers"] == 1.0
-  assert c["lights"] == 4.0 and c["cheap"] == 0.0
-  assert 3.0 <= c["shadow_rays"] <= 4.0  # a light below a box side's horizon needs no ray
-  assert c["closest_rays"] == 1.0 and c["reflection_rays"] == 0.0
-  with pytest.raises(ValueError, match=r"counters build"):
-    plain.r.counters()
-  # A camera with its own resolution: the means are over its pixels (they were over ncam x the
-  # Renderer's resolution: 1/4 of the samples here).
-  spec = dataclasses.replace(counted.scene.cameras["top"], resolution=(counted.r.width, counted.r.height))
-  with tuning.override(counters=True):
-    r = rw.Renderer(counted.scene, nworld=1, cameras=[spec], resolution=(64, 64), settings=counted.r.settings)
-    r.render(counted.d)
-  assert r.counters() == c
-
-
 def test_budget_remainder_is_never_pitch_black(scene):
   """A floor point under a small box: the strongest light (straight above) is blocked, four side
   lights reach it. With a budget of one shadow ray the untraced side lights used to take the
@@ -243,7 +207,13 @@ def test_budget_remainder_is_never_pitch_black(scene):
       </worldbody>
     </mujoco>
   """
-  base = {**_EXACT}
+  base = {
+    **_HDR,
+    "lighting.light_grid": False,
+    "shadows.max_casters": None,
+    "reflections.enabled": False,
+    "lighting.area_lights": "point",
+  }
   exact = scene(xml, cam_res=(4, 4), **base).render().hdr()[0].mean()
   budget = scene(xml, cam_res=(4, 4), **{**base, "shadows.max_casters": 1}).render().hdr()[0].mean()
   assert exact > 0.0
@@ -527,68 +497,18 @@ def test_transmissive_layers_keep_the_untransmitted_diffuse():
   assert _sheet(1.0).max() < 1.0e-2 * blended.mean()
 
 
-def test_area_lights_that_do_not_reach_take_no_shadow_ray():
-  """Found with the P23 counters (Isaac Hospital: 7.3 shadow rays per pixel, no light reaching):
-  an area light behind the point (a one-sided rect facing away) was a 'caster' with zero
-  radiance, so the shadow budget traced it. Two such rects and a point light, a budget of 2: one
-  shadow ray per pixel (the point light's), not two. The rects sit outside the frame: their
-  emitting faces look up at the camera, and a pixel that sees a (camera-visible) light takes no
-  shadow ray."""
-  b = rw.SceneBuilder()
-  m = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=1.0))
-  b.add_instance("plane", material=m, size=(4.0, 4.0, 0.1))
-  up = np.diag(np.array([1.0, -1.0, -1.0]))  # local -Z (the emission) along world +Z: away from the floor
-  for x in (-1.0, 1.0):  # the frame spans |x| <= 0.35 m at their height (fovy 20 deg, 2 m away)
-    b.add_light(
-      rw.Light(
-        kind=rw.scene.LightKind.RECT,
-        intensity=100.0,
-        width=0.5,
-        height=0.5,
-        shadow_enable=True,
-        xform=np.c_[up, [x, 0.0, 1.0]],
-      )
-    )
-  b.add_light(
-    rw.Light(
-      kind=rw.scene.LightKind.SPHERE, intensity=1.0e4, radius=0.01, shadow_enable=True, xform=np.c_[np.eye(3), [0.0, 0.0, 1.5]]
-    )
-  )
-  settings = rw.RenderSettings().replace(
-    **{
-      "outputs": rw.Outputs.of("hdr"),
-      "environment.enabled": False,
-      "shadows.max_casters": 2,
-      "lighting.max_exact": None,
-      "lighting.light_grid": False,
-    }
-  )
-  with tuning.override(counters=True):
-    r = rw.Renderer(rw.upload(b.build()), nworld=1, cameras=[rw.CameraSpec(fovy=20.0)], resolution=(8, 8), settings=settings)
-    r.camera_pose.assign(np.array([[[0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 1.0]]], np.float32))
-    r.render()
-  # Three lights take the small form: the budget selects nothing (every caster that reaches is
-  # traced, the others take no ray).
-  assert r.features.area_lights and r.features.budget == 0
-  assert r.counters()["shadow_rays"] == 1.0
-  assert r.counters()["lights"] == 3.0
-  assert r.counters()["light_terms"] == r.counters()["light_casters"] == 1.0
-
-
 def test_light_cap_leaves_a_small_area_light_table_whole():
   """lighting.max_exact=2 under the four LTC lights of lights_area: a table the small light form
   takes is shaded whole whatever the cap (ranking four lights costs more than it saves), so the
   capped render is the uncapped one, with no cheap estimate."""
   fs = internal_module("feature_scenes")
   base = {"outputs": rw.Outputs.of("rgb", "hdr")}
-  with tuning.override(counters=True):
-    full = fs.load("lights_area", settings=base, res=(48, 36))
-    capped = fs.load("lights_area", settings={**base, "lighting.max_exact": 2}, res=(48, 36))
-    assert capped.r.features.area_lights and capped.r.features.light_cap == 0
-    assert capped.r.features == full.r.features
-    full.render()
-    capped.render()
-  assert capped.r.counters()["cheap"] == 0.0
+  full = fs.load("lights_area", settings=base, res=(48, 36))
+  capped = fs.load("lights_area", settings={**base, "lighting.max_exact": 2}, res=(48, 36))
+  assert capped.r.features.area_lights and capped.r.features.light_cap == 0
+  assert capped.r.features == full.r.features
+  full.render()
+  capped.render()
   np.testing.assert_array_equal(capped.hdr(), full.hdr())
 
 
@@ -811,13 +731,13 @@ def test_turned_directional_light_keeps_static_reach_valid() -> None:
 # cap 1 < 4 lights: slotted sources.
 _capped = cast(
   "sources.Source[wp.Vector[int, int]]",
-  sources.make_source(nlight=4, culling=True, cap=1, has_spot=False, columns=(-1, -1)),
+  sources.make_source(nlight=4, culling=True, cap=1, has_spot=False),
 )
 
 
 _full = cast(
   "sources.Source[wp.Vector[int, int]]",
-  sources.make_source(nlight=4, culling=False, cap=1, has_spot=False, columns=(-1, -1)),
+  sources.make_source(nlight=4, culling=False, cap=1, has_spot=False),
 )
 
 
@@ -847,7 +767,10 @@ def test_capped_selection_and_remainder_include_movable_light_once() -> None:
   record_field(packed, "type")[:] = lights.LIGHT_POINT
   record_field(packed, "color")[:] = 1.0
   record_field(packed, "intensity")[:] = [1.0, 10.0, 0.0, 0.0]
+  record_field(packed, "color_intensity")[:] = np.asarray([1.0, 10.0, 0.0, 0.0], np.float32)[None, :, None]
   record_field(packed, "range")[:] = 100.0
+  record_field(packed, "inv_range_sq")[:] = 1.0 / (100.0 * 100.0)
+  record_field(packed, "cos_inner")[:] = 1.0
   record_field(packed, "attenuation")[:] = (1.0, 0.0, 0.0)
   lit = Lights()
   lit.lights = wp.array(packed, dtype=Light, device="cpu")

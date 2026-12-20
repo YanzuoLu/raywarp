@@ -34,7 +34,8 @@ import warp as wp
 from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.shade.lights import area, punctual
 from raywarp.core.shade.lights.pack import area_radiance
-from raywarp.core.shade.lights.punctual import Light
+from raywarp.core.shade.lights.punctual import Light, LightExtras
+from raywarp.core.shade.materials.texture import tex2d_f4
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -106,10 +107,13 @@ def _tube_distance(
   if a < wp.static(_GRAZING) or disc < 0.0:
     return wp.static(NO_HIT)
   s = wp.sqrt(disc)
-  t = wp.where(-b - s > 0.0, (-b - s) / a, (-b + s) / a)
-  if wp.abs(wp.dot(oc + direction * t, axis)) > light.half[0]:
-    return wp.static(NO_HIT)
-  return t
+  t0 = (-b - s) / a
+  if t0 > 0.0 and wp.abs(wp.dot(oc + direction * t0, axis)) <= light.half[0]:
+    return t0
+  t1 = (-b + s) / a
+  if t1 > 0.0 and wp.abs(wp.dot(oc + direction * t1, axis)) <= light.half[0]:
+    return t1
+  return wp.static(NO_HIT)
 
 
 @wp.func
@@ -130,12 +134,31 @@ def _distance(
   return _plane_distance(light, shape, origin, direction)
 
 
+@wp.func(inline=True)
+def _emitted_radiance(
+  # Model:
+  light: Light,
+  shape: int,
+  # In:
+  direction: wp.vec3,
+) -> wp.vec3:
+  """Emitted radiance toward `-direction`, reusing precomputed `light.radiance` when packed."""
+  emitted = wp.where(
+    light.shape == shape,
+    light.radiance,
+    area_radiance(shape, light.radius, light.half, light.color, light.intensity),
+  )
+  if light.cos_outer > wp.static(punctual.NO_CONE):
+    return emitted * punctual.cone_factor(light, -wp.dot(direction, light.dir))
+  return emitted
+
+
 # Inlined: with it out of line (`__noinline__`, an ABI call in the OptiX raygen: 664 instructions
 # outside the entry), three scenes with visible lights (a furnished room, a small appliance studio,
 # a large office) rendered 26 %, 9 % and 2 % slower than inlined, the raygen otherwise within 0.2 %
 # of its instructions (fast, RTX PRO 6000, 512^2 x 512 worlds); a scene without one pays
 # the branch on `nvisible` (`kernels/pixel._make_see_light`).
-@wp.func
+@wp.func(inline=True)
 def closest(
   # Model:
   table: wp.array2d[Light],
@@ -147,9 +170,9 @@ def closest(
   direction: wp.vec3,
   max_dist: float,
 ) -> wp.vec4:
-  """(the radiance the unit ray from `origin` sees on a light's surface before `max_dist`, 1 when
-  it sees one else 0) (module doc), from the arrays it reads (`Lights.lights`, `Lights.visible`
-  and its count)."""
+  """(the radiance the unit ray from `origin` sees on a light's surface before `max_dist`, hit
+  distance > 0 when it sees one else 0) (module doc), from the arrays it reads (`Lights.lights`,
+  `Lights.visible` and its count)."""
   best = max_dist
   seen = float(0.0)
   radiance = wp.vec3(0.0)
@@ -160,9 +183,47 @@ def closest(
       t = _distance(light, entry[1], origin, direction)
       if t > 0.0 and t < best:
         best = t
-        seen = 1.0
-        emitted = area_radiance(entry[1], light.radius, light.half, light.color, light.intensity)
-        radiance = emitted
-        if light.cos_outer > wp.static(punctual.NO_CONE):
-          radiance = emitted * punctual.cone_factor(light, -wp.dot(direction, light.dir))
+        seen = t
+        radiance = _emitted_radiance(light, entry[1], direction)
+  return wp.vec4(radiance[0], radiance[1], radiance[2], seen)
+
+
+@wp.func
+def closest_textured(
+  # Model:
+  table: wp.array2d[Light],
+  visible: wp.array[wp.vec2i],
+  nvisible: int,
+  extras: wp.array1d[LightExtras],
+  # In:
+  worldid: int,
+  origin: wp.vec3,
+  direction: wp.vec3,
+  max_dist: float,
+) -> wp.vec4:
+  """`closest` with `RectLight` texture sampling (`light.tex_id >= 0` in `extras[0].textures`) on
+  primary camera rays."""
+  best = max_dist
+  seen = float(0.0)
+  radiance = wp.vec3(0.0)
+  has_extras = extras.shape[0] > 0
+  for k in range(nvisible):
+    entry = visible[k]
+    light = batched(table, worldid, entry[0])
+    if light.active:
+      shape = entry[1]
+      t = _distance(light, shape, origin, direction)
+      if t > 0.0 and t < best:
+        best = t
+        seen = t
+        rad = _emitted_radiance(light, shape, direction)
+        if shape == wp.static(area.SHAPE_RECT) and light.tex_id >= 0 and has_extras:
+          textures = extras[0].textures
+          if light.tex_id < textures.shape[0]:
+            q = origin + direction * t - light.pos
+            u = wp.clamp(0.5 + wp.dot(q, light.axis_x) / wp.max(2.0 * light.half[0], 1.0e-5), 0.0, 1.0)
+            v = wp.clamp(0.5 + wp.dot(q, light.axis_y) / wp.max(2.0 * light.half[1], 1.0e-5), 0.0, 1.0)
+            c = tex2d_f4(textures[light.tex_id], u, v)
+            rad = wp.cw_mul(rad, wp.vec3(c[0], c[1], c[2]))
+        radiance = rad
   return wp.vec4(radiance[0], radiance[1], radiance[2], seen)

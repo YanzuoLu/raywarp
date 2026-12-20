@@ -8,7 +8,7 @@ import pytest
 
 from raywarp.scene.images.colorspace import REC709_Y
 from raywarp.scene.images.latlong import extract_sun, latlong_directions, texel_solid_angles
-from raywarp.scene.lighting.sky import SUN_RADIUS, _disc_coverage, sun_direction, sun_radiance, sun_sky
+from raywarp.scene.lighting.sky import SUN_RADIUS, _disc_patch, _sky_grid, sun_direction, sun_radiance, sun_sky
 
 _Y = np.asarray(REC709_Y)
 
@@ -85,9 +85,10 @@ def test_out_of_range_arguments_raise(kwargs, match):
 def test_disc_covers_its_solid_angle_exactly_at_any_elevation_and_size(elevation, height):
   """The disc's texel coverage holds its solid angle exactly (near the zenith too), the part above
   the horizon only."""
-  dirs = latlong_directions(height, 2 * height)
-  window, coverage = _disc_coverage(dirs, sun_direction(elevation, 20.0), height)
-  covered = float((coverage * texel_solid_angles(height, 2 * height)[window]).sum())
+  up_rows, _, _, _, _, _, row_omega, _ = _sky_grid(height)
+  row_slice, cols_idx, coverage = _disc_patch(sun_direction(elevation, 20.0), elevation, 20.0, height, up_rows, row_omega)
+  omega = texel_solid_angles(height, 2 * height)[row_slice, :][:, cols_idx]
+  covered = float((coverage * omega).sum())
   disc = 2.0 * math.pi * (1.0 - math.cos(SUN_RADIUS))
   if elevation == 0.0:
     assert 0.3 * disc < covered < 0.7 * disc
@@ -100,12 +101,12 @@ def test_small_maps_hold_the_disc_between_their_sub_samples(height):
   """At the smallest heights the 0.27 deg disc can fall between every sub-sample of its texels:
   the texel nearest the sun then holds its whole solid angle (no division by zero, the disc's
   power kept) for every sun position."""
-  dirs = latlong_directions(height, 2 * height)
-  omega = texel_solid_angles(height, 2 * height)
+  up_rows, _, _, _, _, _, row_omega, _ = _sky_grid(height)
+  omega_full = texel_solid_angles(height, 2 * height)
   disc = 2.0 * math.pi * (1.0 - math.cos(SUN_RADIUS))
   for elevation in np.linspace(5.0, 85.0, 9):
     for azimuth in np.linspace(0.0, 340.0, 14):
       sun = sun_direction(float(elevation), float(azimuth))
-      window, coverage = _disc_coverage(dirs, sun, height)
-      assert float((coverage * omega[window]).sum()) == pytest.approx(disc, rel=1e-9)
+      row_slice, cols_idx, coverage = _disc_patch(sun, float(elevation), float(azimuth), height, up_rows, row_omega)
+      assert float((coverage * omega_full[row_slice, :][:, cols_idx]).sum()) == pytest.approx(disc, rel=1e-9)
       assert np.isfinite(sun_sky(float(elevation), float(azimuth), height=height)).all()

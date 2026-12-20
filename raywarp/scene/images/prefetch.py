@@ -35,7 +35,7 @@ def _read(path: str, stop: threading.Event) -> Dependency | None:
   try:
     # A cached regular file may since have become a FIFO; opening must not wait for a writer
     # before fstat can reject it. O_NONBLOCK does not change regular-file reads.
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
   except OSError:
     return Dependency(path=path, mtime_ns=-1, size=-1)
   try:
@@ -58,9 +58,14 @@ class Prefetch:
 
   def __init__(self, files: Iterable[Dependency], threads: int = THREADS) -> None:
     """Starts reading `files` (smallest first); rejects a worker count below 1."""
+    workers = worker_count(threads)
     order = sorted(files, key=lambda d: (d.size, d.path))
-    self._pool = concurrent.futures.ThreadPoolExecutor(max(1, min(worker_count(threads), len(order))), "raywarp-prefetch")
     self._stop = threading.Event()
+    if not order:
+      self._pool: concurrent.futures.ThreadPoolExecutor | None = None
+      self._futures: dict[str, concurrent.futures.Future[Dependency | None]] = {}
+      return
+    self._pool = concurrent.futures.ThreadPoolExecutor(min(workers, len(order)), "raywarp-prefetch")
     self._futures = {d.path: self._pool.submit(_read, d.path, self._stop) for d in order}
 
   def done(self) -> dict[str, Dependency]:
@@ -75,4 +80,5 @@ class Prefetch:
   def close(self) -> None:
     """Drops the reads not started yet and stops the started ones at their next chunk."""
     self._stop.set()
-    self._pool.shutdown(wait=False, cancel_futures=True)
+    if self._pool is not None:
+      self._pool.shutdown(wait=False, cancel_futures=True)

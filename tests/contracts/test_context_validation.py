@@ -122,12 +122,12 @@ def test_settings_flat_and_diff_round_trip() -> None:
 def test_fields_table_metadata() -> None:
   table = {f.name: f for f in rw.RenderSettings.fields_table()}
   assert len(table) == len(rw.RenderSettings().flat())
-  assert table["aa.spp"].runtime is False and table["aa.spp"].rebuild is None and table["aa.spp"].default == 1
+  assert table["aa.spp"].runtime is True and table["aa.spp"].rebuild is None and table["aa.spp"].default == 1
   assert table["performance.rebuild_every"].runtime and table["performance.rebuild_every"].rebuild is None
   assert table["gi.spacing"].runtime and table["gi.spacing"].rebuild == "gi"
   assert not table["gi.enabled"].runtime and table["gi.enabled"].rebuild == "gi"
   assert table["lighting.light_grid_cell"].runtime and table["lighting.light_grid_cell"].rebuild == "light_grid"
-  assert not table["aa.spp"].runtime and table["exposure.ev100"].runtime
+  assert not table["shadows.enabled"].runtime and table["exposure.ev100"].runtime
 
 
 # B65: the field defaults before they became `balanced` (now the default), and each named
@@ -161,13 +161,14 @@ OLD_DEFAULTS = {
 _COARSE_GI = {"gi.enabled": True}
 _FINE_GI = {"gi.enabled": True}
 _BALANCED_OLD = {
-  "shadows.max_casters": 4,
+  "shadows.max_casters": 8,  # R2-A6 Pareto preset upgrade (4 -> 8)
   "shadows.translucent": "transmittance",
   "lighting.area_lights": "ltc",
   "lighting.light_grid": "auto",  # robotics defaults: on from 8 lights
   "reflections.enabled": True,
-  "surfaces.anisotropy": 8,  # B66 follow-up (user): anisotropic filtering in balanced and above
-  "lighting.max_exact": 4,  # M5 lane 1: the light caps in balanced and quality
+  "reflections.shadows": "sun",  # R2-A6 Pareto preset upgrade ("off" -> "sun")
+  "surfaces.anisotropy": 4,  # R2-A6 Pareto preset upgrade (8 -> 4, 0.00 dB loss)
+  "lighting.max_exact": 8,  # R2-A6 Pareto preset upgrade (4 -> 8)
   "reflections.max_exact": 2,
   **_COARSE_GI,
 }
@@ -190,6 +191,7 @@ _QUALITY = {**_QUALITY_OLD, "shadows.samples": 2}
 OLD_PRESETS = {
   "fast": {
     "shadows.max_casters": 2,
+    "lighting.max_exact": 4,  # W8 fleet sweep: cap FAST exact lights <= BALANCED so FAST beats BALANCED at 256-4k lights
     "lighting.light_grid": "auto",  # robotics defaults: on from 8 lights
     "reflections.enabled": False,
     "transparency.max_layers": 2,
@@ -209,7 +211,7 @@ OLD_PRESETS = {
     "gi.enabled": True,
     "gi.normal_bias": 0.3,
     "post.tone_mapper": "aces_rtx",
-    "surfaces.anisotropy": 8,
+    "surfaces.anisotropy": 4,
   },
   "reference": {
     **_QUALITY_OLD,

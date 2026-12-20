@@ -1,6 +1,6 @@
 """Before / after: the same shot rendered with one setting off and on, side by side, plus one raw
 clip of each (`<out>_before.mp4`, `<out>_after.mp4`) for a wipe in an editor. `--setting` picks a
-preset (fxaa, gi, contact_ao, glass, noise) with its scene, or any `group.field` with `--before`
+preset (gi, contact_ao, glass, noise) with its scene, or any `group.field` with `--before`
 and `--after` values (Python literals).
 
   python examples/demos/before_after.py --setting gi --size 1280x360 --out before_after_gi.mp4
@@ -18,22 +18,22 @@ import warp as wp
 
 import raywarp as rw
 
-# preset -> (field, before, after, scene)
-PRESETS: dict[str, tuple[str, object, object, str]] = {
-  "fxaa": ("aa.post", False, True, "franka"),
-  "gi": ("gi.enabled", False, True, "gi_window"),
-  "contact_ao": ("lighting.contact_ao", 0.0, 1.0, "franka"),
-  "glass": ("shadows.translucent", "off", "transmittance", "glass"),
-  "noise": ("sensor.noise", False, True, "showcase"),
+# preset -> (field, before, after, scene, outputs)
+PRESETS: dict[str, tuple[str, object, object, str, rw.Outputs]] = {
+  "gi": ("gi.enabled", False, True, "gi_window", rw.Outputs.of("rgb")),
+  "contact_ao": ("lighting.contact_ao", 0.0, 1.0, "franka", rw.Outputs.of("rgb")),
+  "glass": ("shadows.translucent", "off", "transmittance", "glass", rw.Outputs.of("rgb")),
+  "noise": ("sensor.noise", False, True, "showcase", rw.Outputs.of("rgb")),
 }
 
 
-def resolve(setting: str, before: str, after: str, scene: str) -> tuple[str, object, object, str]:
-  """(field, before, after, scene) of a preset or of a `group.field` (`scene` "": the default)."""
+def resolve(setting: str, before: str, after: str, scene: str) -> tuple[str, object, object, str, rw.Outputs]:
+  """(field, before, after, scene, outputs) of a preset or of a `group.field` (`scene` "": the
+  default; outputs: rgb)."""
   if setting in PRESETS:
-    field, a, b, default = PRESETS[setting]
-    return field, a, b, scene or default
-  return setting, ast.literal_eval(before), ast.literal_eval(after), scene or "showcase"
+    field, a, b, default, outputs = PRESETS[setting]
+    return field, a, b, scene or default, outputs
+  return setting, ast.literal_eval(before), ast.literal_eval(after), scene or "showcase", rw.Outputs.of("rgb")
 
 
 def main(
@@ -48,12 +48,12 @@ def main(
   scene: str = "",
 ) -> None:
   """Records world 0 with `field` = before (left) and after (right)."""
-  field, a, b, scene = resolve(setting, before, after, scene)
+  field, a, b, scene, outputs = resolve(setting, before, after, scene)
   width, height = _common.parse_size(size)
   tile = (width // 2 // 2 * 2 - 2, height // 2 * 2)
   with wp.ScopedDevice(device):
     stage = _common.load_scene(scene, worlds)
-    pair = [_common.renderer(stage, worlds, tile, rw.RenderSettings().replace({field: v})) for v in (a, b)]
+    pair = [_common.renderer(stage, worlds, tile, rw.RenderSettings().replace({field: v}, outputs=outputs)) for v in (a, b)]
     side = _common.Canvas(width, height)
     stem = Path(out).with_suffix("")
     with contextlib.ExitStack() as stack:

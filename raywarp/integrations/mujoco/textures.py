@@ -58,7 +58,7 @@ PREPARE_THREADS: Final = min(8, os.cpu_count() or 1)
 
 _DATA_ROLES: Final = tuple(r for r in range(NTEXROLE) if r not in COLOR_ROLES)
 # The disk entries' format (`_Entry`) and the address mode of MuJoCo textures (they wrap).
-_ENTRY_FORMAT: Final = 2
+_ENTRY_FORMAT: Final = 1
 _WRAP: Final = (wp.TextureAddressMode.WRAP, wp.TextureAddressMode.WRAP)
 
 # An explicit `colorspace` -> whether the texels are sRGB ("auto": by the role read, `srgb`).
@@ -126,6 +126,9 @@ def rgba_texels(data: Level[np.uint8]) -> Level[np.uint8]:
   rgba = np.full((h, w, 4), OPAQUE_U8, dtype=np.uint8)
   if nc == 1:
     rgba[..., :3] = data
+  elif nc == 2:
+    rgba[..., :3] = data[..., :1]
+    rgba[..., 3] = data[..., 1]
   else:
     rgba[..., :nc] = data
   return rgba
@@ -145,21 +148,26 @@ class _Request:
 
   srgb: bool
   weighted: bool  # coverage-weighted color mips (a base color with alpha, `_coverage`)
+  normal: bool = False  # tangent-space normal map (BC5 / RG8 storage + normal re-normalization)
 
 
 @functools.cache
 def _entry_code() -> str:
   """`code_digest` of the modules deciding what a texture's texels become (this one's padding and
-  coverage, the formats, mips and layouts)."""
+  coverage, the formats, mips, layouts, and `compressed.py` read without importing Warp kernels)."""
   modules = (sys.modules[__name__], core_textures, formats, shade_color, mips, core_types)
-  return code_digest((f"{m.__name__}.py", Path(m.__file__).read_bytes()) for m in modules if m.__file__ is not None)
+  sources = [(f"{m.__name__}.py", Path(m.__file__).read_bytes()) for m in modules if m.__file__ is not None]
+  if core_textures.__file__ is not None:
+    compressed_path = Path(core_textures.__file__).with_name("compressed.py")
+    sources.insert(2, ("raywarp.core.pipeline.textures.compressed.py", compressed_path.read_bytes()))
+  return code_digest(sources)
 
 
 def _entry_key(texels: Level[np.uint8], request: _Request, storage: TextureStorage) -> str:
   """The digest of a texture's every input: its texels (content and shape), how they are stored
   and the code making them (`_entry_code`)."""
   digest = hashlib.blake2b(np.ascontiguousarray(texels).data, digest_size=20)
-  head = (_ENTRY_FORMAT, _entry_code(), texels.shape, repr(storage), request.srgb, request.weighted)
+  head = (_ENTRY_FORMAT, _entry_code(), texels.shape, repr(storage), request.srgb, request.weighted, request.normal)
   digest.update(repr(head).encode())
   return digest.hexdigest()
 
@@ -182,6 +190,8 @@ def upload_textures(
   ntex = mjm.ntex
   rows = mat_texid[:, materials].reshape(-1, NTEXROLE)
   color, data = _bound(rows, COLOR_ROLES, ntex), _bound(rows, _DATA_ROLES, ntex)
+  normal_role = _bound(rows, (int(TexRole.NORMAL),), ntex)
+  other_data = _bound(rows, tuple(r for r in _DATA_ROLES if r != int(TexRole.NORMAL)), ntex)
   base = _bound(rows, (int(TexRole.RGB), int(TexRole.RGBA)), ntex) & ~_bound(rows, (int(TexRole.OPACITY),), ntex)
   is_2d = np.asarray(mjm.tex_type) == int(mujoco.mjtTexture.mjTEXTURE_2D) if ntex else np.zeros(0, bool)
   wanted = [MjTextureId(int(t)) for t in np.flatnonzero((color | data) & is_2d)]
@@ -192,9 +202,10 @@ def upload_textures(
     """(texels, the texture's requests: its own then its linear copy, their entry keys)."""
     pixels, colorspace = loaded(mjm, t)
     space = srgb(colorspace, color=bool(color[t]))
-    own = [_Request(srgb=space, weighted=bool(base[t]))]
+    only_normal = bool(normal_role[t]) and not bool(color[t]) and not bool(other_data[t])
+    own = [_Request(srgb=space, weighted=bool(base[t]), normal=only_normal and not space)]
     if data[t] and space != srgb(colorspace, color=False):
-      own.append(_Request(srgb=False, weighted=False))
+      own.append(_Request(srgb=False, weighted=False, normal=bool(normal_role[t]) and not bool(other_data[t])))
     return pixels, own, [_entry_key(pixels, r, stored) for r in own]
 
   def built(t: MjTextureId) -> list[HostTexture]:
@@ -211,7 +222,15 @@ def upload_textures(
       else:
         rgba = rgba_texels(pixels) if rgba is None else rgba
         coverage = _coverage(rgba, weighted=request.weighted)
-        host = host_texture(rgba, srgb=request.srgb, address=_WRAP, coverage=coverage, storage=storage, device=device)
+        host = host_texture(
+          rgba,
+          srgb=request.srgb,
+          address=_WRAP,
+          coverage=coverage,
+          storage=storage,
+          device=device,
+          normal=request.normal,
+        )
         if path is not None:
           core_textures.write_entry(path, host, {})
       out.append(host)

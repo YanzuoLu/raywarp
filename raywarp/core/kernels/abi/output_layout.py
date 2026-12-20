@@ -6,7 +6,7 @@ stored as float16, at their `OUT_*` bit). The kernels read the buffers from one 
 (`structs.OutputTable`: every buffer and dtype variant's address, in the launch parameters)
 through `structs.OutputArrays`, which holds the word's two copies (`bits`, `half`): an OptiX module
 binds them (`trace/optix/device/params.bound_words`: the absent stores fold away), a software
-megakernel module defines them (`toggles.out_on`). So an output change never changes the launch
+render module defines them (`toggles.out_on`). So an output change never changes the launch
 parameters, the PTX or a software build's kernels, only the word. `layout_of` is the word of a
 settings `Outputs`.
 """
@@ -19,8 +19,8 @@ from typing import TYPE_CHECKING, Final, Literal, cast, final
 
 import warp as wp
 
-from raywarp.core.kernels.abi.structs import OutputArrays, PlanesView, View, buffer_view, planes_view
-from raywarp.core.kernels.generic import concrete, specialize
+from raywarp.core.kernels.abi.structs import OutputCore, PlanesView, View, buffer_view, planes_view
+from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.settings.fields import LAYOUTS, MISS_DEPTHS
 from raywarp.settings.outputs import (
   DepthOutput,
@@ -83,6 +83,8 @@ OUT_FIRST: Final = OUT_HITS | OUT_GUIDES | OUT_RECORDED
 OUT_SPLIT: Final = OUT_DIRECT | OUT_INDIRECT
 # The color stores the supersampled image leaves to its downsample (`trace/optix/supersample.py`).
 OUT_DISPLAY: Final = OUT_RGB8 | OUT_CHW8 | OUT_CHW16 | OUT_LUMINANCE
+# Any final color / radiance store (0 on geometry-only and surface-AOV-only renders).
+OUT_ANY_COLOR: Final = OUT_RGBA | OUT_RGB8 | OUT_CHW8 | OUT_CHW16 | OUT_HDR | OUT_LUMINANCE
 
 # An output buffer (`structs.OutputTable` field, `render_outputs.Buffers` name).
 type BufferKind = Literal[
@@ -229,12 +231,12 @@ class OutputLayout:
 
 
 def layout_of(out: Outputs) -> OutputLayout:
-  """The output word of `out`: its stores (the packed RGBA of every shaded render but a
+  """The output word of `out`: its stores (the packed RGBA of every lit render but a
   three-channel color, the motion status, the conventions), its float16 buffers."""
   kinds = out.kinds
   rgb = out.rgb
   bits = sum(BUFFER_BITS[k] for k in BUFFER_BITS if k in kinds and k not in ("rgb", "normal"))
-  if out.shaded and (rgb is None or rgb.channels == 4):
+  if out.lit and (rgb is None or rgb.channels == 4):
     bits |= OUT_RGBA  # also the coverage the downsample and the deferred display read
   if rgb is not None:
     color = {LAYOUTS["rgb8"]: OUT_RGB8, LAYOUTS["rgb8_planar"]: OUT_CHW8, LAYOUTS["rgb16f_planar"]: OUT_CHW16}
@@ -267,8 +269,10 @@ def _precision(spec: OutputSpec | None) -> str:
 def check_outputs(s: RenderSettings, scene: GpuScene) -> None:
   """Raises ValueError for outputs the settings or the scene cannot produce."""
   out = s.outputs
-  if (out.direct is not None or out.indirect is not None) and s.surfaces.shading == "unlit":
-    raise ValueError('outputs.direct / outputs.indirect need lit surfaces (surfaces.shading="pbr"): unlit has no lights')
+  if (out.direct is not None or out.indirect is not None or out.shadow is not None) and s.surfaces.shading == "unlit":
+    raise ValueError(
+      'outputs.direct / outputs.indirect / outputs.shadow need lit surfaces (surfaces.shading="pbr"): unlit has no lights'
+    )
   if out.shadow is not None and scene.nlight == 0:
     raise ValueError("outputs.shadow needs a scene with at least one light")
 
@@ -281,33 +285,29 @@ def _views(value: type, half: type) -> tuple[View[object], View[object] | Planes
 
 
 @specialize
-def make_put[V](value: type[V], half: type):
-  """put(out, half, full, half_buffer, worldid, adr, v): stores `v` (a `value`) into its output
-  (the `half` element type's variant with `half`: the word's bit; `full` / `half_buffer`: the two
-  variants' addresses in the table, `structs.OutputTable`)."""
-  full_view, half_view, scalar = _views(value, half)
-  one, two = cast("PlanesView[object]", half_view), cast("View[object]", half_view)
+def _make_put1(half: type):
+  """`put1`: stores a scalar float into a float32 or float16 output buffer."""
+  full_view, half_view, _ = _views(float, half)
+  one = cast("PlanesView[object]", half_view)
   half_type = half
 
   @wp.func
-  @concrete(v=value)
-  def put(
+  @device_generic
+  def put[O: OutputCore](
     # Out:
-    out: OutputArrays,
+    out: O,
     # In:
     half: bool,
     full: wp.uint64,
     half_buffer: wp.uint64,
     worldid: int,
     adr: int,
-    v: V,
+    v: float,
   ):
     """Stores `v`."""
     if half:
-      if wp.static(scalar):
-        one(out, half_buffer, 1)[worldid, adr] = half_type(v)
-      else:
-        two(out, half_buffer)[worldid, adr] = half_type(v)
+      clamped = wp.where(wp.isfinite(v), wp.clamp(v, wp.static(-65504.0), wp.static(65504.0)), v)
+      one(out, half_buffer, 1)[worldid, adr] = half_type(clamped)
     else:
       full_view(out, full)[worldid, adr] = v
 
@@ -315,41 +315,74 @@ def make_put[V](value: type[V], half: type):
 
 
 @specialize
-def make_copy(value: type, half: type):
-  """copy(hi, out, half, src_full, src_half, dst_full, dst_half, worldid, src, dst): copies an
-  element of a `value` output from `hi` to `out` (the `half` element type's variant with
-  `half`)."""
-  full_view, half_view, scalar = _views(value, half)
-  one, two = cast("PlanesView[object]", half_view), cast("View[object]", half_view)
+def _make_put2(half: type):
+  """`put2`: stores a `wp.vec2` into a vec2 or vec2h output buffer."""
+  full_view, half_view, _ = _views(wp.vec2, half)
+  two = cast("View[object]", half_view)
+  half_type = half
 
   @wp.func
-  def copy(
-    # In:
-    hi: OutputArrays,
+  @device_generic
+  def put[O: OutputCore](
     # Out:
-    out: OutputArrays,
+    out: O,
     # In:
     half: bool,
-    src_full: wp.uint64,
-    src_half: wp.uint64,
-    dst_full: wp.uint64,
-    dst_half: wp.uint64,
+    full: wp.uint64,
+    half_buffer: wp.uint64,
     worldid: int,
-    src: int,
-    dst: int,
+    adr: int,
+    v: wp.vec2,
   ):
-    """Copies element `src` of `hi` to element `dst` of `out`."""
+    """Stores `v`."""
     if half:
-      if wp.static(scalar):
-        one(out, dst_half, 1)[worldid, dst] = one(hi, src_half, 1)[worldid, src]
-      else:
-        two(out, dst_half)[worldid, dst] = two(hi, src_half)[worldid, src]
+      two(out, half_buffer)[worldid, adr] = half_type(
+        wp.vec2(
+          wp.where(wp.isfinite(v[0]), wp.clamp(v[0], wp.static(-65504.0), wp.static(65504.0)), v[0]),
+          wp.where(wp.isfinite(v[1]), wp.clamp(v[1], wp.static(-65504.0), wp.static(65504.0)), v[1]),
+        )
+      )
     else:
-      full_view(out, dst_full)[worldid, dst] = full_view(hi, src_full)[worldid, src]
+      full_view(out, full)[worldid, adr] = v
 
-  return copy
+  return put
 
 
-put3: Final = make_put(wp.vec3, wp.vec3h)
-put2: Final = make_put(wp.vec2, wp.vec2h)
-put1: Final = make_put(float, wp.float16)
+@specialize
+def _make_put3(half: type):
+  """`put3`: stores a `wp.vec3` into a vec3 or vec3h output buffer."""
+  full_view, half_view, _ = _views(wp.vec3, half)
+  two = cast("View[object]", half_view)
+  half_type = half
+
+  @wp.func
+  @device_generic
+  def put[O: OutputCore](
+    # Out:
+    out: O,
+    # In:
+    half: bool,
+    full: wp.uint64,
+    half_buffer: wp.uint64,
+    worldid: int,
+    adr: int,
+    v: wp.vec3,
+  ):
+    """Stores `v`."""
+    if half:
+      two(out, half_buffer)[worldid, adr] = half_type(
+        wp.vec3(
+          wp.where(wp.isfinite(v[0]), wp.clamp(v[0], wp.static(-65504.0), wp.static(65504.0)), v[0]),
+          wp.where(wp.isfinite(v[1]), wp.clamp(v[1], wp.static(-65504.0), wp.static(65504.0)), v[1]),
+          wp.where(wp.isfinite(v[2]), wp.clamp(v[2], wp.static(-65504.0), wp.static(65504.0)), v[2]),
+        )
+      )
+    else:
+      full_view(out, full)[worldid, adr] = v
+
+  return put
+
+
+put3: Final = _make_put3(wp.vec3h)
+put2: Final = _make_put2(wp.vec2h)
+put1: Final = _make_put1(wp.float16)

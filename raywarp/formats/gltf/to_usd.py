@@ -1,7 +1,9 @@
-"""A glTF 2.0 scene (.gltf / .glb) as a USD stage with UsdPreviewSurface and UsdLux (`convert`).
+"""A glTF 2.0 scene (.gltf / .glb) exported as a USD stage with UsdPreviewSurface and UsdLux
+(`convert`).
 
-What `rw.formats.gltf.load` reads through the USD importer, and what other renderers of a
-comparison read (the same stage file):
+Optional USD stage export (`rw.formats.gltf.stage` / `raywarp convert`); direct
+`rw.formats.gltf.load` reads glTF directly into a `Scene` without USD. What `convert` writes for
+external USD renderers and comparison stages:
 
   meshes            one UsdGeom.Mesh per triangle primitive (points, vertex normals, every
                     TEXCOORD_n as primvars:st / st1 ..., V flipped to USD's bottom-left origin),
@@ -52,17 +54,19 @@ import io
 import math
 import os
 import shutil
+import tempfile
 import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Final, cast, final
 
 import numpy as np
-import pygltflib
 from PIL import Image
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade, Vt
 
-from raywarp.formats.gltf.reader import TRIANGLES, Gltf
+from raywarp.formats.gltf import schema
+from raywarp.formats.gltf.reader import TRIANGLES, Gltf, format_extension_hint
+from raywarp.formats.gltf.to_scene import TRIANGLE_FAN, TRIANGLE_STRIP, triangulate_indices
 from raywarp.formats.gltf.values import Object, TextureInfo, num, nums, obj
 from raywarp.formats.usd.materials.context import DISPLAY_EMISSION_ATTR, UNLIT_ATTR, VERTEX_COLOR_ATTR
 
@@ -81,7 +85,7 @@ def _index(value: int | None, what: str) -> int:
   return value
 
 
-def _texture_info(o: Object) -> pygltflib.TextureInfo:
+def _texture_info(o: Object) -> schema.TextureInfo:
   """A textureInfo given as a JSON object (an extension's).
 
   Raises:
@@ -89,7 +93,7 @@ def _texture_info(o: Object) -> pygltflib.TextureInfo:
   """
   if "index" not in o:
     raise ValueError(f"glTF: textureInfo without an index: {o!r}")
-  return pygltflib.TextureInfo(
+  return schema.TextureInfo(
     index=int(num(o, "index", 0)), texCoord=int(num(o, "texCoord", 0)), extensions=dict(obj(o, "extensions"))
   )
 
@@ -147,7 +151,7 @@ class _Converter:
     self.world = UsdGeom.Xform.Define(self.stage, "/World")
     self.stage.SetDefaultPrim(self.world.GetPrim())
     UsdGeom.Scope.Define(self.stage, "/World/Looks")
-    self.materials: dict[int, UsdShade.Material] = {}
+    self.materials: dict[tuple[int, bool], UsdShade.Material] = {}
     self.images: dict[int, str] = {}
     self.pending: dict[Path, Path | int] = {}  # image file -> its source file or glTF image
     self.uses: dict[int, list[Matrix4]] = {}  # mesh -> world transforms of its instances
@@ -164,8 +168,8 @@ class _Converter:
     else (embedded, another format, or a missing file whose MSFT_texture_dds twin exists) is
     decoded to PNG. Both are queued for `write_images`.
     """
+    source = self.gltf.texture_source(texture_index)
     texture = self.doc.textures[texture_index]
-    source = _index(texture.source, f"texture {texture_index}'s image")
     if source in self.images:
       return self.images[source]
     src, name = self._image_source(texture, source)
@@ -181,7 +185,7 @@ class _Converter:
     self.images[source] = str(rel)
     return str(rel)
 
-  def _image_source(self, texture: pygltflib.Texture, source: int) -> tuple[Path | int, str]:
+  def _image_source(self, texture: schema.Texture, source: int) -> tuple[Path | int, str]:
     """(what image `source` is written from: a file, or a glTF image index whose bytes are
     decoded; its file name under textures/). A missing file is replaced by the texture's
     MSFT_texture_dds image when it has one."""
@@ -208,16 +212,22 @@ class _Converter:
       if dst.exists():
         return
       dst.parent.mkdir(parents=True, exist_ok=True)
-      tmp = dst.with_name(dst.name + ".part")
-      if isinstance(src, Path) and src.suffix.lower() == dst.suffix.lower():
-        shutil.copyfile(src, tmp)
-      else:
-        if isinstance(src, Path):
-          img = Image.open(src)
+      fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".part", dir=dst.parent)
+      os.close(fd)
+      tmp = Path(tmp_name)
+      try:
+        if isinstance(src, Path) and src.suffix.lower() == dst.suffix.lower():
+          shutil.copyfile(src, tmp)
+        elif isinstance(src, Path):
+          with Image.open(src) as img:
+            img.save(tmp, format="PNG", compress_level=4)
         else:
-          img = Image.open(io.BytesIO(self.gltf.image_bytes(src)))
-        img.save(tmp, format="PNG", compress_level=4)
-      tmp.rename(dst)
+          with Image.open(io.BytesIO(self.gltf.image_bytes(src))) as img:
+            img.save(tmp, format="PNG", compress_level=4)
+        os.replace(tmp, dst)
+      except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
     with concurrent.futures.ThreadPoolExecutor(min(32, os.cpu_count() or 4)) as pool:
       list(pool.map(one, self.pending.items()))
@@ -241,7 +251,7 @@ class _Converter:
     tex.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(self.image(index))
     tex.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set(colorspace)
     texture = self.doc.textures[index]
-    sampler = self.doc.samplers[texture.sampler] if texture.sampler is not None else pygltflib.Sampler()
+    sampler = self.doc.samplers[texture.sampler] if texture.sampler is not None else schema.Sampler()
     for token, wrap in (("wrapS", sampler.wrapS), ("wrapT", sampler.wrapT)):
       tex.CreateInput(token, Sdf.ValueTypeNames.Token).Set(_WRAPS.get(wrap if wrap is not None else _REPEAT, "repeat"))
     if scale is not None:
@@ -283,15 +293,18 @@ class _Converter:
     node.CreateInput("translation", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(float(tx), float(ty)))
     return node.CreateOutput("result", Sdf.ValueTypeNames.Float2)
 
-  def material(self, index: int | None) -> UsdShade.Material | None:
-    """The UsdShade material of glTF material `index` (None: none), made once."""
+  def material(self, index: int | None, *, vertex_color: bool = False) -> UsdShade.Material | None:
+    """The UsdShade material of glTF material `index` (None: none), keyed by `(index,
+    vertex_color)` so vertex-colored primitives do not mutate shared materials."""
     if index is None:
       return None
-    if index in self.materials:
-      return self.materials[index]
+    key = (index, vertex_color)
+    if key in self.materials:
+      return self.materials[key]
     m = self.doc.materials[index]
     ext = m.extensions or {}
-    mat = UsdShade.Material.Define(self.stage, f"/World/Looks/{_name('mat', index, m.name)}")
+    prim_name = _name("mat", index, m.name) + ("_vc" if vertex_color else "")
+    mat = UsdShade.Material.Define(self.stage, f"/World/Looks/{prim_name}")
     surf = UsdShade.Shader.Define(self.stage, mat.GetPath().AppendChild("surface"))
     surf.CreateIdAttr("UsdPreviewSurface")
     mat.CreateSurfaceOutput().ConnectToSource(surf.ConnectableAPI(), "surface")
@@ -301,23 +314,25 @@ class _Converter:
     if sg:
       self._specular_glossiness(mat, surf, sg)
     else:
-      self._metallic_roughness(mat, surf, m.pbrMetallicRoughness or pygltflib.PbrMetallicRoughness())
+      self._metallic_roughness(mat, surf, m.pbrMetallicRoughness or schema.PbrMetallicRoughness())
     self._maps(mat, surf, m)
-    self._extensions(surf, ext, alpha_mode)
+    self._extensions(mat, surf, ext, alpha_mode)
     if "KHR_materials_unlit" in ext:  # the base color shown as is (display-relative), unlit
       mat.GetPrim().CreateAttribute(UNLIT_ATTR, Sdf.ValueTypeNames.Bool, custom=True).Set(True)
-    self.materials[index] = mat
+    if vertex_color:
+      mat.GetPrim().CreateAttribute(VERTEX_COLOR_ATTR, Sdf.ValueTypeNames.Token, custom=True).Set("displayColor")
+    self.materials[key] = mat
     self.counts["materials"] += 1
     return mat
 
-  def _base_color(self, mat: UsdShade.Material, surf: UsdShade.Shader, m: pygltflib.Material, alpha_mode: str) -> None:
+  def _base_color(self, mat: UsdShade.Material, surf: UsdShade.Shader, m: schema.Material, alpha_mode: str) -> None:
     """The base color and opacity (texture x factor, or the factor) and the MASK cutoff."""
     sg = obj(m.extensions or {}, "KHR_materials_pbrSpecularGlossiness")
     if sg:
       diffuse = nums(sg, "diffuseFactor", (1.0, 1.0, 1.0, 1.0))
       base_info = _texture_info(obj(sg, "diffuseTexture")) if "diffuseTexture" in sg else None
     else:
-      pbr = m.pbrMetallicRoughness or pygltflib.PbrMetallicRoughness()
+      pbr = m.pbrMetallicRoughness or schema.PbrMetallicRoughness()
       diffuse = list(pbr.baseColorFactor or [1.0, 1.0, 1.0, 1.0])
       base_info = pbr.baseColorTexture
     color = surf.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f)
@@ -351,7 +366,7 @@ class _Converter:
       color.Set(Gf.Vec3f(*spec))
       roughness.Set(1.0 - gloss)
 
-  def _metallic_roughness(self, mat: UsdShade.Material, surf: UsdShade.Shader, pbr: pygltflib.PbrMetallicRoughness) -> None:
+  def _metallic_roughness(self, mat: UsdShade.Material, surf: UsdShade.Shader, pbr: schema.PbrMetallicRoughness) -> None:
     """Metalness (B) / roughness (G) of the metallicRoughness texture x factors, or the factors."""
     metallic = 1.0 if pbr.metallicFactor is None else float(pbr.metallicFactor)
     roughness = 1.0 if pbr.roughnessFactor is None else float(pbr.roughnessFactor)
@@ -366,7 +381,7 @@ class _Converter:
       m_in.Set(metallic)
       r_in.Set(roughness)
 
-  def _maps(self, mat: UsdShade.Material, surf: UsdShade.Shader, m: pygltflib.Material) -> None:
+  def _maps(self, mat: UsdShade.Material, surf: UsdShade.Shader, m: schema.Material) -> None:
     """Normal (scale folded into the texture's scale / bias), occlusion (R) and emission
     (x KHR_materials_emissive_strength)."""
     if m.normalTexture is not None:
@@ -393,15 +408,29 @@ class _Converter:
     else:
       color.Set(Gf.Vec3f(*emissive.tolist()))
 
-  @staticmethod
-  def _extensions(surf: UsdShade.Shader, ext: Object, alpha_mode: str) -> None:
-    """KHR_materials_ior, clearcoat (factors) and transmission (approximated: opacity 1 - t)."""
+  def _extensions(self, mat: UsdShade.Material, surf: UsdShade.Shader, ext: Object, alpha_mode: str) -> None:
+    """KHR_materials_ior, clearcoat (factors + textures) and transmission (approximated on
+    UsdPreviewSurface: opacity 1 - t)."""
     if "KHR_materials_ior" in ext:
       surf.CreateInput("ior", Sdf.ValueTypeNames.Float).Set(num(obj(ext, "KHR_materials_ior"), "ior", 1.5))
     if "KHR_materials_clearcoat" in ext:
       cc = obj(ext, "KHR_materials_clearcoat")
-      surf.CreateInput("clearcoat", Sdf.ValueTypeNames.Float).Set(num(cc, "clearcoatFactor", 0.0))
-      surf.CreateInput("clearcoatRoughness", Sdf.ValueTypeNames.Float).Set(num(cc, "clearcoatRoughnessFactor", 0.0))
+      cc_factor = num(cc, "clearcoatFactor", 0.0)
+      cc_rough = num(cc, "clearcoatRoughnessFactor", 0.0)
+      cc_in = surf.CreateInput("clearcoat", Sdf.ValueTypeNames.Float)
+      if "clearcoatTexture" in cc:
+        tex = self._texture(mat, "clearcoat", _texture_info(obj(cc, "clearcoatTexture")), "raw", scale=[cc_factor] * 4)
+        cc_in.ConnectToSource(tex.ConnectableAPI(), "r")
+      else:
+        cc_in.Set(cc_factor)
+      ccr_in = surf.CreateInput("clearcoatRoughness", Sdf.ValueTypeNames.Float)
+      if "clearcoatRoughnessTexture" in cc:
+        tex = self._texture(
+          mat, "clearcoatRoughness", _texture_info(obj(cc, "clearcoatRoughnessTexture")), "raw", scale=[cc_rough] * 4
+        )
+        ccr_in.ConnectToSource(tex.ConnectableAPI(), "g")
+      else:
+        ccr_in.Set(cc_rough)
     transmission = num(obj(ext, "KHR_materials_transmission"), "transmissionFactor", 0.0)
     if transmission > 0.0 and alpha_mode == "OPAQUE":
       surf.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(max(1.0 - transmission, 0.1))
@@ -411,16 +440,25 @@ class _Converter:
   def mesh(self, parent: Sdf.Path, mesh_index: int) -> None:
     """The primitives of a glTF mesh as UsdGeom.Mesh prims under `parent`."""
     for p, prim in enumerate(self.doc.meshes[mesh_index].primitives):
-      if (prim.mode if prim.mode is not None else TRIANGLES) != TRIANGLES:
+      mode = TRIANGLES if prim.mode is None else prim.mode
+      if mode not in (TRIANGLES, TRIANGLE_STRIP, TRIANGLE_FAN):
         self.counts["skipped_primitives"] += 1
         continue
+      if "KHR_draco_mesh_compression" in (prim.extensions or {}):
+        raise ValueError(
+          f"{self.gltf.path}: mesh {mesh_index} primitive {p} uses unsupported extension: "
+          f"{format_extension_hint('KHR_draco_mesh_compression')}"
+        )
       attr = prim.attributes
       pos = self.gltf.accessor(_index(attr.POSITION, "a primitive's POSITION")).astype(np.float32)
-      faces = (
-        self.gltf.accessor(prim.indices).astype(np.int32).reshape(-1, 3)
+      raw = (
+        self.gltf.accessor(prim.indices).astype(np.int32).reshape(-1)
         if prim.indices is not None
-        else np.arange(len(pos)).astype(np.int32).reshape(-1, 3)
+        else np.arange(len(pos)).astype(np.int32)
       )
+      faces = triangulate_indices(mode, raw)
+      if not len(faces):
+        continue
       mesh = UsdGeom.Mesh.Define(self.stage, parent.AppendChild(f"prim{p}"))
       mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
       mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(pos))
@@ -429,25 +467,27 @@ class _Converter:
       lo, hi = pos.min(axis=0), pos.max(axis=0)
       mesh.CreateExtentAttr(Vt.Vec3fArray([Gf.Vec3f(*lo.tolist()), Gf.Vec3f(*hi.tolist())]))
       if attr.NORMAL is not None:
-        mesh.CreateNormalsAttr(Vt.Vec3fArray.FromNumpy(self.gltf.accessor(attr.NORMAL).astype(np.float32)))
+        normals = self.gltf.accessor(attr.NORMAL).astype(np.float32)
+        if self.doc.accessors[attr.NORMAL].componentType != 5126:
+          norms = np.linalg.norm(normals, axis=-1, keepdims=True)
+          normals = np.where(norms > 1.0e-8, normals / np.maximum(norms, 1.0e-8), normals).astype(np.float32)
+        mesh.CreateNormalsAttr(Vt.Vec3fArray.FromNumpy(normals))
         mesh.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
       colored = self._primvars(UsdGeom.PrimvarsAPI(mesh), attr)
-      mat = self.material(prim.material)
+      mat = self.material(prim.material, vertex_color=colored)
       double_sided = False
       if mat is not None:
-        if colored:
-          mat.GetPrim().CreateAttribute(VERTEX_COLOR_ATTR, Sdf.ValueTypeNames.Token, custom=True).Set("displayColor")
         UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(mat)
-        double_sided = bool(self.doc.materials[_index(prim.material, "a primitive's material")].doubleSided)
+        double_sided = self.doc.materials[_index(prim.material, "a primitive's material")].doubleSided
       mesh.CreateDoubleSidedAttr(double_sided)
       self.counts["meshes"] += 1
       self.counts["triangles"] += len(faces)
 
-  def _primvars(self, api: UsdGeom.PrimvarsAPI, attr: pygltflib.Attributes) -> bool:
+  def _primvars(self, api: UsdGeom.PrimvarsAPI, attr: schema.Attributes) -> bool:
     """Every TEXCOORD_n as st / st<n> (V flipped to USD's bottom-left origin) and COLOR_0 as
     displayColor / displayOpacity; returns whether the primitive has vertex colors."""
     for k in range(4):
-      acc = getattr(attr, f"TEXCOORD_{k}", None)  # pygltflib keeps TEXCOORD_2+ as extra attributes
+      acc = getattr(attr, f"TEXCOORD_{k}", None)  # `Attributes` keeps TEXCOORD_2+ as extra attributes
       if acc is None:
         continue
       uv = self.gltf.accessor(acc).astype(np.float32)
@@ -502,40 +542,57 @@ class _Converter:
     self.counts["lights"] += 1
 
   def camera(self, path: Sdf.Path, index: int) -> None:
-    """Perspective camera `index` at `path` (the focal length from the vertical field of view;
-    both look down -Z with +Y up); an orthographic one is skipped."""
+    """Perspective or orthographic camera `index` at `path` (both look down -Z with +Y up)."""
     spec = self.doc.cameras[index]
-    if spec.type != "perspective" or spec.perspective is None:
-      return
-    cam = UsdGeom.Camera.Define(self.stage, path)
-    aspect = spec.perspective.aspectRatio or _ASPECT
-    cam.CreateVerticalApertureAttr(_APERTURE_MM)
-    cam.CreateHorizontalApertureAttr(_APERTURE_MM * aspect)
-    cam.CreateFocalLengthAttr(0.5 * _APERTURE_MM / math.tan(0.5 * spec.perspective.yfov))
-    cam.CreateClippingRangeAttr(Gf.Vec2f(spec.perspective.znear or _NEAR_M, spec.perspective.zfar or _FAR_M))
-    self.counts["cameras"] += 1
+    if spec.type == "perspective" and spec.perspective is not None:
+      cam = UsdGeom.Camera.Define(self.stage, path)
+      aspect = spec.perspective.aspectRatio or _ASPECT
+      cam.CreateVerticalApertureAttr(_APERTURE_MM)
+      cam.CreateHorizontalApertureAttr(_APERTURE_MM * aspect)
+      cam.CreateFocalLengthAttr(0.5 * _APERTURE_MM / math.tan(0.5 * spec.perspective.yfov))
+      cam.CreateClippingRangeAttr(Gf.Vec2f(spec.perspective.znear or _NEAR_M, spec.perspective.zfar or _FAR_M))
+      self.counts["cameras"] += 1
+    elif spec.type == "orthographic" and spec.orthographic is not None:
+      cam = UsdGeom.Camera.Define(self.stage, path)
+      cam.CreateProjectionAttr(UsdGeom.Tokens.orthographic)
+      # USD orthographic apertures are in tenths of a scene unit (decimetres at mpu=1.0), while
+      # glTF xmag / ymag are half-extents in metres: full extent [dm] = 20 * mag.
+      cam.CreateHorizontalApertureAttr(20.0 * float(spec.orthographic.xmag))
+      cam.CreateVerticalApertureAttr(20.0 * float(spec.orthographic.ymag))
+      cam.CreateClippingRangeAttr(Gf.Vec2f(spec.orthographic.znear or _NEAR_M, spec.orthographic.zfar or _FAR_M))
+      self.counts["cameras"] += 1
 
-  def node(self, index: int, parent: Sdf.Path, world: Matrix4) -> None:
+  def node(self, index: int, parent: Sdf.Path, world: Matrix4, visiting: set[int] | None = None) -> None:
     """Node `index` (and its subtree) as an Xform under `parent`; `world`: the parent's world
     transform. A mesh used by several nodes is collected for `instancers` instead."""
-    node = self.doc.nodes[index]
-    local = self.gltf.node_matrix(node)
-    world = world @ local
-    path = parent.AppendChild(_name("node", index, node.name))
-    xform = UsdGeom.Xform.Define(self.stage, path)
-    xform.AddTransformOp().Set(Gf.Matrix4d(*local.T.flatten().tolist()))
-    if node.mesh is not None:
-      if node.mesh in self.instanced:
-        self.uses.setdefault(node.mesh, []).append(world)
-      else:
-        self.mesh(path.AppendChild("mesh"), node.mesh)
-    light = obj(node.extensions or {}, "KHR_lights_punctual")
-    if light:
-      self.light(path.AppendChild("light"), int(num(light, "light", -1)))
-    if node.camera is not None:
-      self.camera(path.AppendChild("camera"), node.camera)
-    for child in node.children or []:
-      self.node(child, path, world)
+    if visiting is None:
+      visiting = set()
+    if index in visiting:
+      raise ValueError(f"{self.gltf.path}: cyclic node graph at node {index}")
+    if not 0 <= index < len(self.doc.nodes):
+      raise ValueError(f"{self.gltf.path}: node index {index} out of range ({len(self.doc.nodes)} nodes)")
+    visiting.add(index)
+    try:
+      node = self.doc.nodes[index]
+      local = self.gltf.node_matrix(node)
+      world = world @ local
+      path = parent.AppendChild(_name("node", index, node.name))
+      xform = UsdGeom.Xform.Define(self.stage, path)
+      xform.AddTransformOp().Set(Gf.Matrix4d(*local.T.flatten().tolist()))
+      if node.mesh is not None:
+        if node.mesh in self.instanced:
+          self.uses.setdefault(node.mesh, []).append(world)
+        else:
+          self.mesh(path.AppendChild("mesh"), node.mesh)
+      light = obj(node.extensions or {}, "KHR_lights_punctual")
+      if light:
+        self.light(path.AppendChild("light"), int(num(light, "light", -1)))
+      if node.camera is not None:
+        self.camera(path.AppendChild("camera"), node.camera)
+      for child in node.children or []:
+        self.node(child, path, world, visiting)
+    finally:
+      visiting.discard(index)
 
   def instancers(self) -> None:
     """One PointInstancer per mesh used by several nodes (world transforms)."""
@@ -558,11 +615,15 @@ class _Converter:
   def run(self) -> dict[str, int]:
     """Converts the document's default scene (else its first), writes the images and saves the
     stage; returns the counts of what was converted."""
-    scene = self.doc.scenes[self.doc.scene if self.doc.scene is not None else 0]
-    users = collections.Counter(n.mesh for n in self.doc.nodes if n.mesh is not None)
-    self.instanced = {m for m, n in users.items() if n > 1}
-    for index in scene.nodes or []:
-      self.node(index, self.world.GetPath(), np.eye(4))
+    if self.doc.scenes:
+      scene_idx = self.doc.scene if self.doc.scene is not None else 0
+      if not 0 <= scene_idx < len(self.doc.scenes):
+        raise ValueError(f"{self.gltf.path}: scene index {scene_idx} out of range ({len(self.doc.scenes)} scenes)")
+      scene = self.doc.scenes[scene_idx]
+      users = collections.Counter(n.mesh for n in self.doc.nodes if n.mesh is not None)
+      self.instanced = {m for m, n in users.items() if n > 1}
+      for index in scene.nodes or []:
+        self.node(index, self.world.GetPath(), np.eye(4), set())
     self.instancers()
     self.write_images()
     self.stage.GetRootLayer().customLayerData = {"source": self.gltf.path.name, "converter": "raywarp.formats.gltf"}

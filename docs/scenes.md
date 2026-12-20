@@ -1,7 +1,6 @@
 # Scenes: lights, environments, materials, cameras
 
-Load a scene, light it, check its materials and set up its cameras. USD stages and Newton models
-are the main path; MuJoCo models and Python-built scenes work the same way.
+In short: load USD, MaterialX, MDL, glTF 2.0, Newton, or MuJoCo scenes into a format-neutral OpenPBR 1.1.1 representation, light them with physical lights & HDRIs (with zero-sync GPU `LightBVH.refit` and SVOPP / Linear Basis GI), and configure pinhole, OpenCV, fisheye, F-Theta, or Double Sphere cameras.
 
 ## Quick start
 
@@ -196,15 +195,31 @@ assert r.render(mjw.put_data(mjm2, mjd2)).rgb.numpy()[..., :3].mean() > 60
 | --- | --- | --- |
 | `Light.sun(direction, illuminance=lux)` | lux | a directional light |
 | `Light.point(position, intensity=cd \| power=lm, radius=0)` | candela or lumens | takes an IES profile, `ies=rw.scene.Ies(path)` |
-| `Light.spot(position, direction, cone_angle=45, ...)` | candela or lumens | takes an IES profile |
-| `Light.sphere`, `Light.rect`, `Light.disk`, `Light.tube` | radiance [nits] | area lights; `Light.rect(..., visible=True)` shows its surface |
+| `Light.spot(position, direction, cone_angle=45, ...)` | candela or lumens | takes an IES profile or gobo projection (`texture=tex_id`) |
+| `Light.sphere`, `Light.rect`, `Light.disk`, `Light.tube` | radiance [nits] | area lights; `Light.rect(..., visible=True)` shows its surface; `texture=tex_id` maps a mip-filtered emissive texture onto a RectLight |
+| `Light(kind=LightKind.PORTAL, width=..., height=...)` | portal | rectangular window / skylight portal guiding environment & indirect light into interiors |
 
 A sun, point or spot made without an intensity is display-relative. `Light.point` / `Light.spot`
 also take `spot_mode`, and the sun, point and spot a colour `temperature` and `illuminant`
 ([photometric units](#photometric-authoring-units)).
 
+**Many lights, gobos, linking, and portals:**
+
+- **Light BVH (zero-sync GPU `LightBVH.refit`):** `lighting.light_bvh="auto"` builds a deterministic
+  stackless hierarchical Light BVH (activating from `128` lights) with zero-sync in-place GPU refit
+  when lights move or change intensity, keeping 100–500+ light scenes fast and free of salt-and-pepper
+  grain.
+- **Textured RectLights & SpotLight gobos:** bind `Light(texture=tex_id)` to project mip-filtered
+  images from rect area lights (TV screens, stained glass, softboxes) or cookie/gobo masks from
+  spotlights.
+- **Light & shadow linking:** USD `collection:lightLink` / `collection:shadowLink` relations (and
+  `SceneBuilder.set_light_linking(light_link=..., shadow_link=..., inst_light_link=..., inst_shadow_link=...)`)
+  control which lights illuminate or cast shadows from each instance via 64-bit masks.
+- **Window / skylight portals:** `LightKind.PORTAL` guides sky and indirect sampling cleanly into
+  window-lit interiors.
+
 <!-- SHOWCASE: scenes/lights.webp (docs/assets/SHOTS.md) -->
-![Point, spot, rect area and IES lights](assets/scenes/lights.webp)
+![Sun & Sky, LTC Area Lights, IES Architectural Sconces, and Multi-Light Showcase](assets/scenes/lights.webp)
 
 Under `lighting.area_lights="ltc"` (the default) lights with a size are true area lights: soft
 highlights, and soft shadows from `shadows.samples` points on the light. `"point"` (as in `FAST`)
@@ -235,19 +250,26 @@ out = r.render(d)
   work the same way.
 - `environment.background=False` shows `environment.background_color` instead of the map.
 - GI keeps the sky out of enclosed spaces ([a closed room](#a-closed-room-lit-by-an-environment-map)).
-- **Sun extraction.** A sunny sky's sun is cut out and lit as a directional light with shadows and
-  its disc's size. A "sun" is a compact region of texels far above the sky, holding at least 30 %
-  of the irradiance of a surface facing it. The camera still sees the disc. The sun follows each
-  world's `env.id`, `env.yaw` and `env.intensity`. Overcast skies and studios have none.
-  `rw.SceneOptions(env_sun=False)` keeps the sun in the map.
+- **Multi-lobe HDRI & sun extraction.** A sunny sky's sun is cut out and lit as a directional
+  light with shadows and its disc's size (`rw.SceneOptions(env_sun=True)`). For multi-light studio
+  HDRIs (several softboxes, or sun + bright window), `rw.SceneOptions(env_lobes=4)` (range `1..4`)
+  extracts up to four dominant bright lobes as shadowed directional lights with full energy
+  conservation. Extracted lobes follow each world's `env.id`, `env.yaw` and `env.intensity`.
+  `rw.SceneOptions(env_sun=False)` keeps all radiance in the map.
 - Sharp environment reflections filter texels by the ray cone and the map's resolution. Rough
   reflections use the prefiltered GGX stack.
 
-## Indirect light (GI)
+## Indirect light (GI) and local reflection probes
 
 Light that reaches a surface only after a bounce (a room lit through a window, a ceiling above
-downlights) needs probe GI. It is on by default and in `FAST`, off under unlit shading. Turn it off
-with `gi.enabled=False`; its grid fields are in `rw.settings.GI`:
+downlights) needs GI. Raywarp offers two noise-free GI modes:
+
+![Global illumination modes: Ambient Cube vs Linear Basis GI](img/gi_modes.svg)
+
+| Mode | Setting | Tier | Best for |
+| --- | --- | --- | --- |
+| **Ambient Cube** (default) | `gi.basis=False` | Noise-Free Fast Robotics | Baked ~0.5 m SVOPP static probes + HW-3D AO, wall-safe trilinear lookup, zero render-time rays |
+| **Linear Basis GI** | `gi.basis=True` | Noise-Free Fast Robotics | Pre-baked unit per-light & env basis slabs combined per world via GPU FMA (**0 relight rays** for 64+ world lighting DR) |
 
 ```python
 fast_with_gi = (
@@ -256,12 +278,12 @@ fast_with_gi = (
 r = rw.Renderer(rw.integrations.mujoco.scene(mjm, m), nworld=2, cameras=["front"], resolution=(64, 48), settings=fast_with_gi)
 ```
 
-- GI is read from a texture resampled from the probes after each update: cheap per pixel.
-- Its filtering never reaches across a wall, whatever its thickness. Closed rooms stay dark;
-  corners do not pick up light from outside.
-- Per-world randomised materials, lights or environments: a few variants get one baked volume
-  each. Mostly distinct worlds share one volume, tinted per world and recomputed when their
-  inputs change. Details: [settings](settings.md#what-each-group-does).
+- Ambient Cube and Linear Basis GI are read from 3D textures resampled from the probes: cheap per
+  pixel and completely noise-free.
+- Wall-safe visibility never leaks light across walls, whatever their thickness. Closed rooms stay
+  dark; corners do not pick up light from outside.
+- Per-world randomised materials, lights or environments: `gi.basis=True` gives exact multi-bounce
+  recombination with zero relight rays; details in [settings](settings.md#what-each-group-does).
 
 ### A closed room lit by an environment map
 
@@ -461,25 +483,45 @@ out = r.render()
 ```
 
 <!-- SHOWCASE: scenes/materials.webp (docs/assets/SHOTS.md) -->
-![OpenPBR: metalness, roughness, coat, sheen, transmission](assets/scenes/materials.webp)
+![Studio-lit 4K HDRI OpenPBR 1.1.1 materials: metals, roughness, coat, sheen, transmission](assets/scenes/materials.webp)
 
 ### The material: OpenPBR Surface
 
-The core renders OpenPBR's real-time subset, as the spec allows: one GGX specular lobe (alpha =
-roughness², Schlick Fresnel) over a Lambert base, an optional GGX coat, emission and opacity.
-Device values are derived from the record once, at upload. A `rw.Material` holds:
+The core renders OpenPBR Surface 1.1.1 with a GGX specular lobe (alpha = roughness², Schlick +
+OpenPBR F82-tint grazing conductor Fresnel), EON/Lambert diffuse base, anisotropic GGX with
+anisotropic specular AA, Charlie fuzz, optional GGX clear coat with `coat_darkening`, refracting
+and submerged nested dielectrics, thin-walled & volumetric subsurface scattering, emission, and
+opacity. Device values are derived from the record once, at upload. A `rw.Material` holds:
 
 | part | what |
 | --- | --- |
-| 16 fields | the inputs the core renders, plus `specular_color` and `geometry_thin_walled` (carried, not rendered) |
-| `extras=rw.scene.OpenPbrExtras(...)` | the other OpenPBR inputs: carried (`.rayw` included) and reported `gpu.material.<input>` when authored |
+| 16 fields | the core inputs including `specular_color` (OpenPBR F82-tint grazing edge color on metals & tinted dielectric F0) and `geometry_thin_walled` (two-interface thin glass & back-lit foliage translucency) |
+| `extras=rw.scene.OpenPbrExtras(...)` | extended OpenPBR inputs (`base_diffuse_roughness`, `specular_roughness_anisotropy`, `subsurface_*`, `fuzz_*`, `coat_color`, `coat_darkening`, `transmission_depth`) |
 | `ext=rw.scene.RaywarpExt(...)` | raywarp's extensions ([below](#extensions)) |
-| textures per slot | `rw.scene.Slot` (named after the input it drives), `rw.scene.TextureRef` (channel, scale / bias, UV transform, UV set). A bound slot's value is `field x (scale x texel + bias)`. |
+| textures per slot | `rw.scene.Slot` (named after the input it drives), `rw.scene.TextureRef` (channel, scale / bias, UV transform, per-role `uv_set` 0..3 or world-space box projection `UV_SET_WORLD`). A bound slot's value is `field x (scale x texel + bias)`. |
+
+**Key OpenPBR & shader capabilities:**
+
+- **F82-tint conductor Fresnel & `coat_darkening`:** `specular_color` applies the OpenPBR 1.1
+  7th-order grazing-angle dip (`f_schlick_f82` at `cos(theta) = 1/7`) on metals for realistic
+  copper, gold, and brushed alloys, while `coat_darkening` accurately darkens rough bases beneath
+  high-IOR clear coats.
+- **Nested & submerged dielectrics + batched liquid meshing:** overlapping solid transmissive
+  volumes (e.g., liquid inside a glass cup) resolve relative interface Fresnel IORs cleanly via
+  `medium_priority` (with equal-priority dielectric handling), and `raywarp.scene.liquid` provides
+  watertight `-X/-Y/-Z` boundary faces, volume-conserving anisotropy, and batched `nworld` liquid
+  meshing.
+- **Thin-walled & volumetric SSS:** `geometry_thin_walled=True` with `subsurface_weight > 0` adds
+  back-lit diffuse transmission (`(-NoL) / pi * weight * subsurface_color`, including area lights)
+  for leaves, fabric, and paper without double-applying Burley screen-space SSS.
+- **MDL & MaterialX fidelity:** MDL preserves tinted clearcoats, Beer-Lambert absorption, HDR
+  emission, UDIM tiles, and safe normal decoding; direct MaterialX (`mtlx_direct.py`) supports
+  textured sheen and zero orphan textures.
 
 What each OpenPBR input renders as: [the coverage table](#openpbr-inputs).
 
 <!-- SHOWCASE: scenes/glass.webp (docs/assets/SHOTS.md) -->
-![Glass: a refracting solid, a thin-walled pane, tinted absorption](assets/scenes/glass.webp)
+![Optical glass, frosted GGX transmission, nested liquid, and colored translucent shadows](assets/scenes/glass.webp)
 
 **Coats.** OpenPBR, Standard Surface and other coupled sources use OpenPBR's coat: the base
 reflects at `specular_ior` / `coat_ior` under the coat, the coat roughens the base, and the coat
@@ -520,8 +562,7 @@ A strength above 1 decodes beyond [-1, 1]. A binding whose decoded z is never po
 | --- | --- |
 | `alpha_mode`, `alpha_cutoff` | glTF `AlphaMode`: OPAQUE, BLEND (needed for `geometry_opacity` < 1 or an opacity texture), MASK (a cut-out at the cutoff) |
 | `occlusion_strength` | blend of the `Slot.OCCLUSION` map (glTF AO) |
-| `mirror` | MuJoCo's mirror reflectance (`mat_reflectance`: one extra ray) |
-| `flags` | `MaterialFlags`: `TWO_SIDED`; `UNLIT` (glTF KHR_materials_unlit, MaterialX `surface_unlit`: base color plus emission, display-relative); `UV_WORLD` (texture repeat per metre, MuJoCo `texuniform`); `SPECULAR_CURVE` (Unreal / OmniUe4 specular); `VERTEX_COLOR`; `COAT_GLTF`; `DIELECTRIC_SPECULAR_LEVEL` (weight changes dielectric F0 only) |
+| `flags` | `MaterialFlags`: `TWO_SIDED`; `UNLIT` (glTF KHR_materials_unlit, MaterialX `surface_unlit`: base color plus emission, display-relative); `UV_WORLD` (texture repeat per metre, MuJoCo `texuniform`); `VERTEX_COLOR`; `COAT_GLTF`; `DIELECTRIC_SPECULAR_LEVEL` (weight changes dielectric F0 only) |
 
 ### Per-world materials
 
@@ -531,7 +572,7 @@ Declare `rw.PerWorld(material=[...])`, then write `Renderer.per_world["material.
 | kind | names |
 | --- | --- |
 | OpenPBR inputs | `base_color` (RGB unless `PerWorld(alpha=True)`), `base_metalness`, `specular_roughness`, `specular_weight`, `specular_ior`, `coat_weight`, `coat_ior`, `coat_roughness`, `emission_luminance`, `base_diffuse_roughness` |
-| extensions | `mirror`, `texture`, `tex_affine`, `tex_variation`, `tex_repeat`, `alpha_cutoff`, `uv_world` |
+| extensions | `texture`, `tex_affine`, `tex_variation`, `tex_repeat`, `alpha_cutoff`, `uv_world` |
 | per instance | `color`, `shading` (packed material flags and coat), `instance.material` |
 
 - The tables start at the scene's values (MuJoCo: the live `m.mat_specular` / `m.mat_emission`).
@@ -545,6 +586,35 @@ Declare `rw.PerWorld(material=[...])`, then write `Renderer.per_world["material.
 - Limits: one UV set and transform per material (conflicts are reported; a missing second UV set
   falls back to UV0). On an emissive panel turned into a rect light, a per-world emission changes
   only the visible surface, not its light or the GI.
+
+### Runtime `DynamicTexture` and projected OBB decals
+
+**`DynamicTexture` & `DynamicTextureBank`** update live `wp.Texture2D` slots in place from a Warp
+array or zero-copy PyTorch tensor (HWC or CHW, `uint8` / `float16` / `float32`) with GPU linear
+mipmap generation. Repeated `update()` calls do zero host syncs and zero allocations, so live
+screens, gauges, camera feeds and neural textures stay fully CUDA-graph capturable:
+
+```python
+gpu_dyn = rw.upload(host)
+bank = rw.DynamicTextureBank(gpu_dyn)
+slot, dyn = bank.add("screen", 32, 32, dtype="uint8", srgb=True, slot=0)
+frame_u8 = wp.zeros((32, 32, 4), dtype=wp.uint8, device=gpu_dyn.device)
+bank.update("screen", frame_u8)  # in-place GPU copy + mipmaps, graph-safe
+assert bank.slot_of("screen") == slot and dyn.num_mip_levels >= 1
+```
+
+**Projected OBB decals (`Renderer.set_decals`)** project oriented bounding-box decals onto
+rendered geometry in linear HDR using 16x16 screen-space tile binning (with surface-normal angle
+cutoff, smooth edge feathering, and optional roughness/metallic overrides). Updating decals with
+the same `(M, K)` shape copies in place with zero CUDA-graph invalidation and zero overhead when
+disabled (`set_decals(None)`):
+
+```python
+decal = rw.make_decal(pos=(0.0, 0.0, 0.0), size=(0.5, 0.5, 0.2), color=(0.9, 0.1, 0.1, 0.8), roughness=0.9)
+r.set_decals([decal])  # shared across worlds, or pass (nworld, K) for per-world decals
+r.render()
+r.set_decals(None)  # zero cost when disabled
+```
 
 ### Displacement
 
@@ -578,29 +648,40 @@ USD geometry and scene features:
 | not supported (reported `prim.<Type>`) | Points, BasisCurves / NurbsCurves, NurbsPatch, TetMesh, volumes, GeometryLight, PortalLight, PluginLight |
 | skipped silently | physics data, UsdRender prims (`rw.formats.usd.settings(stage)` reads those) |
 
-**MaterialX.** The official MaterialX library writes each material as an MDL module, which the
-bundled MDL SDK converts like any MDL material. This is how Omniverse RTX renders MaterialX. Every
-surface shader of the standard libraries converts (`open_pbr_surface`, `standard_surface`,
-`gltf_pbr`, `surface_unlit`, ...).
+**MaterialX.** Raywarp supports two complementary MaterialX paths:
+
+- **Direct pxr-only reader (`mtlx_direct`):** translates common USD MaterialX surface shaders
+  (`open_pbr_surface`, `standard_surface`, `surface_unlit`)—including Blender-exported MaterialX
+  graphs, constants, `image` / `tiledimage` textures, UDIMs, normal maps, UV primvar / `place2d`
+  transforms, channel splits, and affine scale/bias—directly into canonical OpenPBR `Material`
+  without requiring the `MaterialX` Python package or the MDL SDK. Used automatically when
+  `MaterialX` is not installed or when MDL compilation is unnecessary/unavailable.
+- **Full MaterialX → MDL path:** when the `usd` extra (`materialx`) is installed, arbitrary
+  procedural MaterialX node graphs are compiled via MaterialX + the bundled MDL SDK and baked to
+  textures at source resolution (matching Omniverse RTX).
 
 - Render contexts are tried in order before the universal one:
   `rw.formats.usd.load(path, adapter=rw.formats.usd.Options(material_contexts=...))`. Default
   `("mtlx", "mdl")`; `("mdl", "mtlx")` keeps MDL; `("mtlx",)` never reads MDL.
-- Referenced `.mtlx` documents are not composed: they are reported as dropped.
+- Referenced external `.mtlx` documents are not composed: they are reported as dropped.
 - File inputs keep their authored color space; `geompropvalue` of `st` / `st1` reads UV set 0 / 1.
 - Rejected networks are reported (`mtlx.*`) and render as the error material.
 
 **glTF 2.0.** `rw.formats.gltf.scene(path)` / `rw.formats.gltf.load(path)` (`import
-raywarp.formats.gltf`; the `gltf` extra) convert the asset to a USD stage and read it as USD.
+raywarp.formats.gltf`; `pip install "raywarp[gltf]"`) use a **direct Python-stdlib glTF 2.0 / GLB
+reader** with parallel texture decoding—requiring **Pillow only** (no `usd-core` and no extra glTF
+library needed for direct loading).
 
-- Covered: metallic-roughness and specular-glossiness with their maps, `KHR_texture_transform`,
-  `KHR_materials_emissive_strength`, `_ior`, `_clearcoat` factors, `_transmission` (as opacity),
-  vertex colors, `KHR_lights_punctual`, cameras, shared meshes as instancers.
+- Covered: metallic-roughness and specular-glossiness with all texture maps, `KHR_texture_transform`,
+  `KHR_materials_emissive_strength`, `_ior`, `_clearcoat`, `_transmission`, `_volume`, `_sheen`,
+  `_specular`, `_anisotropy`, `_iridescence`, vertex colors, `KHR_lights_punctual`, cameras, and
+  shared mesh instancing.
 - Emission is in the environment's units, as in glTF viewers: an emission of 1 is as bright as an
-  environment texel of 1. Under `Lighting(envmap=hdr, envmap_intensity=k)` it becomes emission x
-  k nits.
-- The conversion is cached by the content of the asset and every file it references (`cache=True`,
-  the default). `raywarp convert scene.gltf scene.usdc` writes the same stage ([CLI](cli.md)).
+  environment texel of 1. Under `Lighting(envmap=hdr, envmap_intensity=k)` it becomes `emission × k`
+  nits.
+- Results are cached by the content of the asset and every file it references (`cache=True`,
+  the default). For interoperability with external USD tools, `rw.formats.gltf.stage(path)` or
+  `raywarp convert scene.gltf scene.usdc` (needs `raywarp[gltf,usd]`) writes a USD stage ([CLI](cli.md)).
 
 **MuJoCo.** The material tables of `m` are used live, re-read every frame. Each MuJoCo material
 maps to an OpenPBR material ([table](#mujoco-materials)).
@@ -634,7 +715,7 @@ out = r.render(d)
 ```
 
 <!-- SHOWCASE: scenes/camera_models.webp (docs/assets/SHOTS.md) -->
-![Pinhole, orthographic, fisheye 180 deg, OpenCV distortion](assets/scenes/camera_models.webp)
+![Camera models: Pinhole, OpenCV distortion, 180 deg Fisheye, Double Sphere / F-Theta](assets/scenes/camera_models.webp)
 
 ### Camera models
 
@@ -643,11 +724,16 @@ out = r.render(d)
 | pinhole | `CameraSpec(fovy=...)`, or `intrinsics=` + `sensor_size=` | planar or radial (`DepthOutput`) | none; never compiles |
 | orthographic | `CameraSpec(projection="orthographic", fovy=view_height_in_m)` | planar | |
 | OpenCV distortion | `CameraSpec.from_opencv(K, (width, height), distortion=...)` | planar | lens camera: compiles once on first use ([note](#use-fisheye-and-opencv-cameras)) |
-| fisheye | `CameraSpec(projection="fisheye", fovy=220.0)` or `CameraSpec.from_opencv_fisheye(...)` | along the ray | lens camera; no ray bundle on a fisheye |
+| fisheye (Kannala-Brandt) | `CameraSpec(projection="fisheye", fovy=220.0)` or `CameraSpec.from_opencv_fisheye(...)` | along the ray | lens camera; supports thin-lens DoF (`post.dof_mode="ray"`) |
+| F-Theta | `CameraSpec(projection="ftheta", ...)` (polynomial radial fisheye, Omniverse / autonomous vehicles) | along the ray | lens camera; supports thin-lens DoF (`post.dof_mode="ray"`) |
+| Double Sphere | `CameraSpec(projection="double_sphere", distortion=(xi, alpha, ...))` (Usenko et al. wide-FoV) | along the ray | lens camera; supports thin-lens DoF (`post.dof_mode="ray"`) |
 | ray bundle | `CameraSpec(rays=...)`: one camera-frame ray per pixel | along the ray | lens camera; all-or-none per Renderer, one resolution, no motion vectors |
 
-Pinhole, orthographic and fisheye cameras mix in one Renderer. There is no thin lens (depth of
-field): defocus at 1 sample per pixel is noise.
+Pinhole, orthographic, OpenCV, fisheye, F-Theta, and Double Sphere cameras mix freely in one
+Renderer. For optical depth of field, enable noise-free post-process bokeh (`post.dof_mode="post"`,
+`post.dof_aperture > 0`) or thin-lens ray-traced bokeh (`post.dof_mode="ray"` — supported across
+pinhole, fisheye, F-Theta, and Double Sphere cameras, paired with `aa.mode="taa"` or
+`post.denoiser="svgf"`).
 
 ### Use fisheye and OpenCV cameras
 
@@ -672,10 +758,10 @@ and measured ray bundles. Distortion is applied per pixel in the kernel.
 **Outputs.** A fisheye's depth and clip planes are distances along the ray. Pixels outside the
 image circle, or past the model's fold, are misses (depth / seg miss values, the background color).
 
-**Limits.** Each lens model's program compiles once per kernel build on first use (1-9 min, then
-cached, plus seconds to create its module). `FAST`'s OpenCV and fisheye programs are prebuilt.
-`Renderer.warm(scene, settings)` with the lens camera does it ahead
-([zero compiles](performance.md#zero-compiles)).
+**Limits.** Distortion and fisheye cameras run on the lazy `rich_refl` / `rich_glass` companion
+PTX (or Software BVH rich/wavefront kernels), which compiles once per architecture on first use and
+persists in the local disk cache. Run `raywarp warmup --rich` or `Renderer.warm(...)` ahead of time
+to avoid cold-start latency ([zero steady-state recompiles](performance.md#zero-steady-state-recompiles)).
 
 <!-- SHOWCASE: scenes/lens_distortion.webp (docs/assets/SHOTS.md) -->
 [![Per-world lens distortion, k1 from -0.4 to 0.4, no recompile](assets/scenes/lens_distortion.webp)](assets/scenes/lens_distortion.mp4)
@@ -768,7 +854,7 @@ Every OpenPBR input, where it lives, its default and how the core renders it:
 | `base_diffuse_roughness` | `extras` | `0.0` | approximated | constant/textured EON with sampled area/environment; existing specular/coat coupling and probe GI; subsurface/transmission combinations unsupported; shared material UV transform |
 | `base_metalness` | `Material` | `0.0` | supported | a linear mix of metal and dielectric |
 | `specular_weight` | `Material` | `1.0` | approximated | weighted dielectric F0 with index-match zero; whole metal lobe scaled; Schlick and mixed-metal compensation approximate |
-| `specular_color` | `Material` | `(1.0, 1.0, 1.0)` | missing | carried: the dielectric tint and the metal edge tint are not rendered |
+| `specular_color` | `Material` | `(1.0, 1.0, 1.0)` | supported | dielectric F0 tint and metallic F82 edge tint |
 | `specular_roughness` | `Material` | `0.3` | supported | GGX alpha = r^2, roughened under an OpenPBR coat |
 | `specular_ior` | `Material` | `1.5` | supported | F0 (the ratio to `coat_ior` under an OpenPBR coat), Schlick Fresnel |
 | `specular_roughness_anisotropy` | `extras` | `0.0` | supported | anisotropic GGX D / Smith V (alpha_t = r^2 sqrt(2 / (1 + (1 - a)^2)), alpha_b = (1 - a) alpha_t) along the mesh's UV tangent (generated per vertex) or the primitive's, turned by `ext.anisotropy_rotation`; bent-normal image-based lighting, anisotropic VNDF reflection rays; area lights approximate it with the bent normal |
@@ -781,8 +867,8 @@ Every OpenPBR input, where it lives, its default and how the core renders it:
 | `transmission_dispersion_abbe_number` | `extras` | `20.0` | missing | no dispersion |
 | `subsurface_weight` | `extras` | `0.0` | approximated | `subsurface_color` blended into the base color (the spec's LOD rule) |
 | `subsurface_color` | `extras` | `(0.8, 0.8, 0.8)` | approximated | the diffuse color under `subsurface_weight` |
-| `subsurface_radius` | `extras` | `1.0` | missing | no subsurface transport |
-| `subsurface_radius_scale` | `extras` | `(1.0, 0.5, 0.25)` | missing | no subsurface transport |
+| `subsurface_radius` | `extras` | `1.0` | approximated | screen-space Burley diffusion mean free path scale [m] |
+| `subsurface_radius_scale` | `extras` | `(1.0, 0.5, 0.25)` | approximated | per-channel Burley diffusion mean free path multiplier |
 | `subsurface_scatter_anisotropy` | `extras` | `0.0` | missing | no subsurface transport |
 | `fuzz_weight` | `extras` | `0.0` | approximated | a Charlie sheen lobe (Neubelt visibility) over the coated base, albedo-scaled 1 - F E_fuzz (E from the cloth table, at most 1); image-based light from the prefiltered environment at the fuzz roughness |
 | `fuzz_color` | `extras` | `(1.0, 1.0, 1.0)` | supported | the fuzz lobe's tint (constant or textured) |
@@ -804,7 +890,6 @@ Every OpenPBR input, where it lives, its default and how the core renders it:
 | `geometry_coat_normal` | `extras.textures` |  | supported | the coat's own normal map (unbound: the unmapped normal; COAT_BASE_NORMAL: the base's) |
 | `geometry_tangent` | `extras.textures` |  | missing | the mesh's UV tangent (per vertex) or the primitive's |
 | `geometry_coat_tangent` | `extras.textures` |  | missing | isotropic coat: no tangent needed |
-| `geometry_detail_normal` | `extras.textures` |  | supported | raywarp extension: a detail normal map combined with geometry_normal by RNM, own UV transform |
 <!-- openpbr-inputs:end -->
 
 ### MuJoCo materials
@@ -818,12 +903,11 @@ How each MuJoCo material field maps to `rw.Material`:
 | `mat_specular s` | specular_weight = 4 s^2 at specular_ior 1.5 (F0 = 0.16 s^2, exact): the device reflectance r is s. MuJoCo metals ignore s, and s = 0 keeps F90: ext.flags DIELECTRIC_SPECULAR_LEVEL preserves these native semantics |
 | `mat_shininess` | specular_roughness = 1 - shininess, clipped, when roughness is unset (a batched live m.mat_shininess: per world, `shininess_inputs`) |
 | `mat_roughness / metallic` | specular_roughness / base_metalness (-1, unset: `unset_*`, else 1 - shininess / 0, glTF) |
-| `mat_reflectance` | ext.mirror (MuJoCo's mirror reflection) |
 | `mat_emission e` | emission_luminance = e in MuJoCo's display-relative unit (`Capabilities.physical_emission` False); emission_color = rgb with the base texture (the core scales the textured base color), or the role="emissive" texture (white constant) |
 | `mat_texid[role]` | rgb -> BASE_COLOR (wins over rgba); rgba -> BASE_COLOR + GEOMETRY_OPACITY (alpha); opacity -> GEOMETRY_OPACITY (red; with an rgba layer the device multiplies both: reported); orm -> OCCLUSION / SPECULAR_ROUGHNESS / BASE_METALNESS (red / green / blue; wins over the separate layers, read red); normal -> GEOMETRY_NORMAL (the plain unpack 2 t - 1, +Y up: the device's own decode of MuJoCo's top-left UVs); emissive -> EMISSION_COLOR |
 | `mat_texrepeat` | each TextureRef's uv_xform scale |
 | `mat_texuniform` | ext.flags UV_WORLD |
-| `<numeric raywarp:alpha_cutoff:<mat>> c > 0` | ext.alpha_mode MASK, ext.alpha_cutoff c. The device tests the opacity layer's texel against c and draws what passes opaque: geometry_opacity 1, GEOMETRY_OPACITY from the opacity layer only (the rgba alpha is ignored; without an opacity layer the surface is opaque: both reported) |
+| `<numeric raywarp:alpha_cutoff:<mat>> c > 0 (an attached model's prefix P: P + the name names` | material P<mat>) ext.alpha_mode MASK, ext.alpha_cutoff c. The device tests the opacity layer's texel against c and draws what passes opaque: geometry_opacity 1, GEOMETRY_OPACITY from the opacity layer only (the rgba alpha is ignored; without an opacity layer the surface is opaque: both reported) |
 <!-- mujoco-materials:end -->
 
 ### USD light dialects (reference)

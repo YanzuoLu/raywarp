@@ -67,7 +67,7 @@ def test_warmup_lists_the_first_frame_modules():
   default, render = warmup.first_frame(ctx, backend).modules()
   names = {m.name for m in default + render}
   assert "raywarp.core.pipeline.cameras" in names  # the camera poses, every frame
-  for part in ("trace_probe_rays", "survey_rays", "visibility", "history", "megakernel"):
+  for part in ("bounds", "flood", "history"):
     assert any(part in n for n in names), (part, names)
   warmup.start(ctx, backend).wait()
   assert np.isfinite(s.render().rgb()).all()
@@ -91,7 +91,7 @@ def test_warmup_lists_the_relight_and_rebuild_modules():
   dr = make_scene(_XML, per_world=rw.PerWorld(material=["base_color"], pose=["*"]), performance=sw, **kw)
   default, _ = warmup.first_frame(dr.r.context(), dr.r._backend).modules()
   names = {m.name for m in default}
-  assert "raywarp.core.shade.gi.relight" in names and any("relight_rays" in n for n in names), names
+  assert "raywarp.core.shade.gi.relight" in names and "raywarp.core.shade.gi.slots" in names, names
   assert "raywarp.core.trace.accel.lbvh" in names  # the default rebuild cadence
   plain = make_scene(_XML, performance=sw, **kw)  # no per-world input, no world BVH
   names = {m.name for m in warmup.first_frame(plain.r.context(), plain.r._backend).modules()[0]}
@@ -116,9 +116,9 @@ def test_cold_optix_build_compiles_one_ptx(tmp_path, monkeypatch):
   archs = []
   real = pipeline.PtxCompile._compile
 
-  def compile_ptx(module, arch, path):
+  def compile_ptx(module, arch, path, code):
     archs.append(arch)
-    return real(module, arch, path)
+    return real(module, arch, path, code)
 
   monkeypatch.setattr(pipeline.PtxCompile, "_compile", staticmethod(compile_ptx))
   monkeypatch.setattr(wp.config, "kernel_cache_dir", str(tmp_path))
@@ -144,7 +144,7 @@ def test_warmup_lists_each_module_once_and_only_modules_with_kernels():
   module without kernels warmed nothing)."""
   names = _warm_names(cam_res=(128, 128), lighting=rw.settings.Lights(light_grid=True))
   assert len(names) == len(set(names)), names
-  assert all(wp.get_module(n).kernels or "megakernel" in n or "visibility" in n for n in names), names
+  assert all(wp.get_module(n).kernels for n in names), names
   for module in ("trace.accel.bounds", "shade.lights.pack", "shade.lights.flood"):
     assert f"raywarp.core.{module}" in names, (module, names)
 
@@ -158,10 +158,10 @@ def test_warmup_skips_the_mesh_frames_kernel_without_mesh_frames():
 
 def test_warmup_module_kernels_rejects_a_module_without_kernels():
   """A warm-up entry naming a module without module-level kernels fails loudly."""
-  from raywarp.core.post.temporal import store
+  from raywarp.core.kernels.abi import toggles
 
   with pytest.raises(RuntimeError, match="no module-level Warp kernel"):
-    warmup.module_kernels(store)
+    warmup.module_kernels(toggles)
 
 
 def test_warmup_compile_error_is_raised_by_wait(monkeypatch):

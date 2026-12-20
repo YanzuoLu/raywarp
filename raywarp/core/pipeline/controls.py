@@ -5,7 +5,7 @@ Camera poses, rays, clip distances, caller output buffers, the segmentation /
 semantic tables, the world skip mask and rebuild requests of baked structures (light grid, GI / sky
 probes). Each change bumps the renderer's struct generation (and, unless it is written in place, the
 graph version: captured graphs become stale). Also the read-only views of its runtime state (pose
-buffers, history length, GI volume, outputs, cost counters), the point clouds of its depth
+buffers, history length, GI volume, outputs), the point clouds of its depth
 output (`point_cloud`), the ground truth computed from its outputs (`camera_normals`, `nocs`) and
 its cameras' export (`camera_info`). `Renderer` inherits them; the attributes below are set by its
 constructor.
@@ -23,7 +23,7 @@ from raywarp._base import arguments
 from raywarp._base.types import CameraSlot
 from raywarp.core.build.variants import explain as explain_lib
 from raywarp.core.build.variants.explain import Explanation
-from raywarp.core.kernels.abi import counters as counters_lib
+from raywarp.core.outputs import bboxes as bboxes_lib
 from raywarp.core.outputs import camera_export, ground_truth, pointcloud
 from raywarp.core.outputs import semantic_classes as semantics_lib
 from raywarp.core.pipeline.platform.device import host_copy
@@ -32,8 +32,8 @@ from raywarp.core.pipeline.worlds.tables import PerWorldView
 
 if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray, Mask
-  from raywarp.core.build.variants.tiers import Choice
   from raywarp.core.kernels.abi.features import Features
+  from raywarp.core.outputs.bboxes import BBoxSource, BoundingBoxes, OcclusionMode
   from raywarp.core.outputs.camera_export import CameraInfo
   from raywarp.core.outputs.pointcloud import PointCloud
   from raywarp.core.outputs.render_outputs import Buffers, RenderOutputs
@@ -64,7 +64,6 @@ class RendererControls[S]:
   per_world_fields: frozenset[str]
   features: Features
   settings: RenderSettings
-  _choice: Choice | None
   _rig: CameraRig
   _buffers: Buffers
   _tables: RendererTables
@@ -84,9 +83,16 @@ class RendererControls[S]:
   _renders: int = 0
   # NOCS: the segment table read and its inverse (`_instance_of`).
   _nocs_ids: tuple[AnyDeviceArray, wp.array[int, [int]]] | None = None
+  # Last simulator state passed to `render` / `eager_frame` / `capture` (cleared on `close`) so
+  # post-render queries (`bounding_boxes()`, `nocs()`) work without requiring `sim` to be re-passed.
+  _last_sim: S | None = None
 
   def _frame(self, sim: S | None = None) -> Frame:
     """The kernel-field arrays of a call for `sim` (`Renderer._frame`)."""
+    raise NotImplementedError
+
+  def _check_sim(self, sim: S | None) -> None:
+    """Raises ValueError when `sim` has another world count than the renderer."""
     raise NotImplementedError
 
   def reset_history(self, worlds: wp.array[bool, [int]] | None = None) -> None:
@@ -132,12 +138,18 @@ class RendererControls[S]:
     """
     self._check_open("bind_per_world")
     if self._per_world.bind(field, array):
+      if field.startswith("light.") or field in ("env.id", "env.intensity", "env.yaw"):
+        self._tables.light_pack.invalidate()
       self._watch.validator.set_ranges(self._per_world.ranges())
       self._changed()
+
+  def _touch_free_camera(self) -> None:
+    """Marks free-camera poses as potentially modified (overridden by `Renderer`)."""
 
   @property
   def camera_pose(self) -> wp.array[wp.transformf, [int, int]]:
     """(nworld, ncam) transforms of the free cameras (mount None), written in place."""
+    self._touch_free_camera()
     return self._rig.free_pose
 
   def set_camera_rays(self, rays: Sequence[RayImageInput]) -> None:
@@ -149,14 +161,35 @@ class RendererControls[S]:
       RuntimeError: after `close` (before any change).
     """
     self._check_open("set_camera_rays")
+    prev = self._rig.rays
+    prev_stride = self._rig.ray_world_stride
     self._rig.set_rays(rays)
-    self._changed(graphs=False)
+    self._changed(graphs=self._rig.rays is not prev or self._rig.ray_world_stride != prev_stride)
 
   @property
   def camera_rays(self) -> tuple[wp.array[wp.vec3, [int]], wp.array[wp.vec3, [int]]] | None:
     """(origin, direction) ray buffers (ncam * H * W,) of ray-bundle cameras, writable in place."""
     rays = self._rig.rays
     return None if rays is None else (rays[0], rays[1])
+
+  def enable_batched_camera_rays(self) -> tuple[wp.array[wp.vec3, [int]], wp.array[wp.vec3, [int]], int]:
+    """Switches ray-bundle cameras to per-world `(nworld * ncam * H * W,)` ray buffers, returning
+    `(origins, directions, ray_world_stride)` writable in place (graph-capturable after setup)."""
+    self._check_open("enable_batched_camera_rays")
+    prev = self._rig.rays
+    origins, directions, stride = self._rig.enable_batched_rays()
+    self._changed(graphs=self._rig.rays is not prev)
+    return origins, directions, stride
+
+  def set_batched_camera_rays(
+    self,
+    origins: Sequence[wp.array[wp.vec3, [int, int, int]]],
+    directions: Sequence[wp.array[wp.vec3, [int, int, int]]],
+  ) -> None:
+    """Replaces per-world camera-frame ray bundles (`(nworld, H, W)` vec3 per camera)."""
+    self._check_open("set_batched_camera_rays")
+    reallocated = self._rig.set_batched_rays(origins, directions)
+    self._changed(graphs=reallocated)
 
   @property
   def clips(self) -> tuple[tuple[float, float], ...]:
@@ -209,7 +242,31 @@ class RendererControls[S]:
       RuntimeError: after `close` (before any change).
     """
     self._check_open("bind_outputs")
-    if self._buffers.bind(arrays):
+    try:
+      changed = self._buffers.bind(arrays)
+    except ValueError as err:
+      msg = str(err)
+      if "cannot bind output buffer" not in msg and arrays:
+        for name, arr in arrays.items():
+          if not isinstance(arr, wp.array):
+            continue
+          spec = next((s for s in self._buffers._specs.values() if s.on and s.view == name), None)  # noqa: SLF001
+          if spec is None:
+            continue
+          expected = self._buffers._flat[0] * self._buffers._flat[1] * spec.channels  # noqa: SLF001
+          if (
+            not arr.is_contiguous
+            or arr.size != expected
+            or wp.get_device(arr.device) != self.device
+            or wp.types.type_size_in_bytes(arr.dtype) != wp.types.type_size_in_bytes(spec.dtype)
+          ):
+            raise ValueError(
+              f"bind_outputs({name!r}): {msg} "
+              f"(got {wp.types.type_repr(arr.dtype)} shape {tuple(arr.shape)} on {arr.device}, "
+              f"expected {wp.types.type_repr(spec.dtype)} with {expected} elements on {self.device})"
+            ) from err
+      raise
+    if changed:
       self._changed()
 
   def set_semantics(
@@ -241,6 +298,7 @@ class RendererControls[S]:
     table = semantics.ids
     mask = None if worlds is None else semantics_lib.world_mask(worlds, self.nworld)
     labels = semantics.assign(rules, mask)  # written in place, but on a first per-world call
+    self._label_table_version = getattr(self, "_label_table_version", 0) + 1
     if semantics.ids is not table:
       self._changed()
     return labels
@@ -260,14 +318,20 @@ class RendererControls[S]:
       raise ValueError("set_segment_table needs a scene with a segment table (GpuScene.segment_id)")
     if table is None:
       table = self.scene.segment_id
-    elif table.dtype != wp.int32 or tuple(table.shape[1:]) != (self.scene.ninstance,) or table.shape[0] not in (1, self.nworld):
-      raise ValueError(
-        f"a segment table is (1 or {self.nworld}, {self.scene.ninstance}) int32, got {table.dtype} {tuple(table.shape)}"
-      )
-    elif table.device != self.device:
-      raise ValueError(f"the segment table is on {table.device}, the renderer renders on {self.device}")
+    else:
+      if not isinstance(table, wp.array):
+        raise TypeError(f"segment table must be a Warp array, got {type(table).__name__}")
+      if not table.is_contiguous:
+        raise ValueError("segment table must be contiguous")
+      if table.dtype != wp.int32 or tuple(table.shape[1:]) != (self.scene.ninstance,) or table.shape[0] not in (1, self.nworld):
+        raise ValueError(
+          f"a segment table is (1 or {self.nworld}, {self.scene.ninstance}) int32, got {table.dtype} {tuple(table.shape)}"
+        )
+      if wp.get_device(table.device) != self.device:
+        raise ValueError(f"the segment table is on {table.device}, the renderer renders on {self.device}")
     if table is not self._tables.segment_id:
       self._tables.segment_id = table
+      self._label_table_version = getattr(self, "_label_table_version", 0) + 1
       self._changed()
 
   def point_cloud(  # noqa: PLR0913  # keyword-only options of one request
@@ -394,6 +458,9 @@ class RendererControls[S]:
       RuntimeError: the renderer is closed.
     """
     self._check_open("nocs")
+    if sim is None:
+      sim = self._last_sim
+    self._check_sim(sim)
     depth, seg = self._buffers.flat_of("depth"), self._buffers.flat_of("seg")
     spec = self.settings.written_outputs().depth
     if depth is None or seg is None or spec is None:
@@ -410,12 +477,65 @@ class RendererControls[S]:
       halved,
       half,
       spec.convention == "radial",
+      spec.miss == "far",
       seg[1],
       self._instance_of(),
       self._tables.world_skip,
     ]
     wp.launch(ground_truth.nocs, dim=result.shape, inputs=inputs, outputs=[result], device=self.device)
     return result
+
+  def bounding_boxes(  # noqa: PLR0913  # keyword-only options of one AOV request
+    self,
+    sim: S | None = None,
+    *,
+    source: BBoxSource = "seg",
+    occlusion: OcclusionMode = "projected_box",
+    groups: Mapping[str, sharing.Patterns] | Sequence[Sequence[int]] | None = None,
+    out: BoundingBoxes | None = None,
+  ) -> BoundingBoxes:
+    """2D tight/loose bounding boxes, 3D OBBs (world + OpenCV camera frame), truncation and
+    occlusion computed from the last render's outputs (`core/outputs/bboxes.py`).
+
+    Opt-in: zero compile-time impact on render kernels. With `out` (a `BoundingBoxes` from an
+    earlier call with the same request), writes all buffers in place with zero allocations and
+    zero host reads (CUDA-graph capturable). Respects `render(active=...)` skipped worlds.
+
+    Args:
+      sim: simulator state of the last render (MuJoCo: `mjw.Data`).
+      source: `"seg"` (instance segmentation) or `"semantic"` (semantic classes).
+      occlusion: `"projected_box"` (convex-hull area ratio) or `"exact"` (isolated per-object
+        raycast over `bbox_2d_loose`).
+      groups: optional multi-geom object grouping (mapping `name -> patterns` or sequence of
+        instance index sequences; requires `source="seg"`).
+      out: previous `BoundingBoxes` written in place.
+    """
+    self._check_open("bounding_boxes")
+    if sim is None:
+      sim = self._last_sim
+    self._check_sim(sim)
+    seg_table = host_copy(self._tables.segment_id) if out is None else None
+    sem_table = host_copy(self._tables.semantics.ids) if out is None else None
+    table_version = (
+      id(self._tables.segment_id),
+      id(self._tables.semantics.ids),
+      getattr(self, "_label_table_version", 0),
+    )
+    return bboxes_lib.compute(
+      scene=self.scene,
+      rig=self._rig,
+      buffers=self._buffers,
+      views=self._gt_views(),
+      inst=self._gt_instances(self._frame(sim)),
+      seg_table=seg_table,
+      sem_table=sem_table,
+      skip=self._tables.world_skip,
+      source=source,
+      occlusion=occlusion,
+      groups=groups,
+      out=out,
+      table_version=table_version,
+    )
 
   def _instance_of(self) -> wp.array[int, [int]]:
     """The instance of each segment id of the renderer's segment table (`ground_truth.instance_of`;
@@ -435,7 +555,11 @@ class RendererControls[S]:
     return v
 
   def _gt_instances(self, frame: Frame) -> ground_truth.Instances:
-    """The instances of `frame` as the NOCS kernel reads them."""
+    """The instances of `frame` as the NOCS and bounding-box kernels read them."""
+    if frame.instance_pos is None or frame.instance_rot is None:
+      raise ValueError(
+        "ground-truth pose query requires instance poses: pass sim=... or call render(sim) first"
+      )
     inst = ground_truth.Instances()
     inst.shape = self.scene.instance_type
     inst.mesh, inst.size = frame.instance_mesh, frame.instance_size
@@ -445,11 +569,19 @@ class RendererControls[S]:
     inst.pose_slot, inst.compact = self._tables.pose_slot, self.layout.compact
     inst.pos, inst.rot = frame.instance_pos, frame.instance_rot
     inst.shared_pos, inst.shared_rot = frame.shared_pos, frame.shared_rot
+    inst.visible_slot = self._tables.visible_slot
+    inst.visible = frame.instance_visible
+    inst.color_rule = int(self.scene.color_rule)
+    inst.instance_material = frame.instance_material
+    inst.instance_color = frame.instance_color
+    inst.material_base_color = frame.material_base_color
     return inst
 
   @property
   def semantic_labels(self) -> tuple[str, ...]:
     """Semantic label names by class id ("background", "unlabelled", then `set_semantics`'s)."""
+    if self._tables is None:
+      return self._closed_semantic_labels
     return self._tables.semantics.labels
 
   def rebuild_light_grid(self) -> None:
@@ -472,15 +604,17 @@ class RendererControls[S]:
 
     Raises:
       TypeError: for something else than a Warp array.
-      ValueError: for an array of another dtype, shape or device.
+      ValueError: for an array of another dtype, shape, contiguity or device.
       RuntimeError: after `close`.
     """
     self._check_open("request_gi_relight")
     if not isinstance(worlds, wp.array):
       raise TypeError(f"worlds must be a warp array ({self.nworld},) bool, got {type(worlds).__name__}")
+    if not worlds.is_contiguous:
+      raise ValueError("request_gi_relight(worlds): array must be contiguous")
     if worlds.dtype != wp.bool or worlds.shape != (self.nworld,):
       raise ValueError(f"worlds must be a ({self.nworld},) bool array, got {worlds.dtype} {tuple(worlds.shape)}")
-    if worlds.device != self.device:
+    if wp.get_device(worlds.device) != self.device:
       raise ValueError(f"the worlds array is on {worlds.device}, the renderer renders on {self.device}")
     vol = self._baked.gi
     if vol is not None and vol.relight is not None:
@@ -503,22 +637,7 @@ class RendererControls[S]:
     """What the settings resolve to on this scene: every feature with the setting that asked for
     it and why it is on or off, the frame's cost class and the kernel tier serving it
     (`core/build/variants/explain.py`; `print` it)."""
-    return explain_lib.explain(self.settings, self.features, self._choice)
-
-  def counters(self) -> dict[str, float]:
-    """Per-pixel means of the last frame's light-cost counters (`kernels/abi/counters.py`; a host
-    read).
-
-    Raises:
-      ValueError: for a Renderer not built under
-      `core.pipeline.platform.tuning.override(counters=True)`.
-    """
-    if not self.features.counters:
-      raise ValueError(
-        "Renderer.counters needs a counters build: create it under "
-        "raywarp.core.pipeline.platform.tuning.override(counters=True)"
-      )
-    return counters_lib.per_pixel(self._tables.counters, self._rig.nray)
+    return explain_lib.explain(self.settings, self.features)
 
   def _gi_volume(self) -> gi_lib.ProbeVolume | None:
     """The GI probe volume (None before the first render or without GI;
@@ -538,6 +657,7 @@ class RendererControls[S]:
   @property
   def outputs(self) -> RenderOutputs:
     """The output arrays (replaced only by update_settings(outputs=...) and bind_outputs)."""
+    self._check_open("outputs")
     return self._buffers.outputs
 
   def _graph_version(self) -> int:

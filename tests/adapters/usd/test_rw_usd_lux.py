@@ -15,7 +15,7 @@ from pxr import Gf, Sdf, UsdGeom, UsdLux
 
 import raywarp as rw
 import raywarp.formats.usd
-from raywarp.core.pipeline.upload.lights import derive_environments, derive_lights
+from raywarp.core.pipeline.upload.lights import derive_environments, derive_lights, light_arrays
 from raywarp.scene.images import colorspace
 
 K = rw.scene.LightKind
@@ -76,6 +76,27 @@ def test_primary_ray_visibility_follows_omniverse(tmp_path):
   flags = {li.paths[i]: int(li.flags[i]) & rw.scene.LightFlags.VISIBLE for i in range(s.nlight)}
   assert flags == {"/Plain": 0, "/Shown": rw.scene.LightFlags.VISIBLE}
   assert not any("visibleInPrimaryRay" in key for key in s.report.dropped)
+
+
+@pytest.mark.parametrize("namespaced", [True, False], ids=["inputs:shadow:enable", "shadow:enable"])
+def test_shadow_api_enable_reaches_the_device_cast_shadow_row(tmp_path, namespaced):
+  """UsdLux ShadowAPI `inputs:shadow:enable = 0` (Blender's "Cast Shadow" off; pre-21.02 name
+  `shadow:enable`) clears the light's CAST_SHADOW flag and its `light.cast_shadow` device row;
+  unauthored, a light casts shadows (the schema's default)."""
+  stage = new_stage(tmp_path)
+  UsdLux.SphereLight.Define(stage, "/Plain")
+  off = UsdLux.RectLight.Define(stage, "/Off").GetPrim()
+  UsdLux.ShadowAPI.Apply(off)
+  name = "inputs:shadow:enable" if namespaced else "shadow:enable"
+  off.CreateAttribute(name, Sdf.ValueTypeNames.Bool).Set(False)
+  s = lights(stage)
+  li = derive_lights(s.lights)
+  by = {li.paths[i]: i for i in range(s.nlight)}
+  rows, _ = light_arrays(li)
+  cast = np.asarray(rows["light.cast_shadow"]).reshape(-1)
+  assert cast[by["/Plain"]] and not cast[by["/Off"]]
+  assert not int(li.flags[by["/Off"]]) & rw.scene.LightFlags.CAST_SHADOW
+  assert not any("shadow" in key for key in s.report.dropped)
 
 
 def test_color_temperature_and_shaping(tmp_path):

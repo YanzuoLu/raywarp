@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import inspect
 import re
 from collections.abc import Callable, Mapping
@@ -26,15 +25,13 @@ import warp as wp
 import raywarp as rw
 import raywarp.integrations.mujoco
 from raywarp._base.named import replace_named
-from raywarp.core.build.variants import canonical, resolve
-from raywarp.core.kernels import pixel
+from raywarp.core.build.variants import resolve
 from raywarp.core.kernels.abi.features import PLANES_NONE, PLANES_SOME, Features, small_form
 from raywarp.core.pipeline.derive import fields as derived_fields
 from raywarp.core.pipeline.gpu_scene import binding
 from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.pipeline.worlds import tables
-from raywarp.core.trace.rays.primary import PINHOLE
 
 XML = """
 <mujoco>
@@ -125,12 +122,10 @@ def mj_data(mj_model: mujoco.MjModel) -> mjw.Data:
 
 @pytest.mark.parametrize("group", list(EQUIVALENT))
 def test_equivalent_settings_share_one_kernel(mj_scene: GpuScene[mjw.Data], group: str) -> None:
-  """Each group resolves to one Features, hence one megakernel module (one cold compile)."""
+  """Each group resolves to one canonical Features."""
   with wp.ScopedDevice("cpu"):
     features = [_renderer(mj_scene, *v).features for v in EQUIVALENT[group]]
   assert all(f == features[0] for f in features), group
-  hashes = {pixel.megakernel(f, PINHOLE).module.hash_module() for f in features}
-  assert len(hashes) == 1
 
 
 def test_cpu_register_cap_is_collapsed(mj_scene: GpuScene[mjw.Data]) -> None:
@@ -143,23 +138,15 @@ def test_cpu_register_cap_is_collapsed(mj_scene: GpuScene[mjw.Data]) -> None:
   assert a == b and a.max_registers == 0
 
 
-def test_tier_routing_follows_the_tuning(mj_scene: GpuScene[mjw.Data]) -> None:
-  """The per-Renderer tier memo is keyed by the tuning too: settings resolved again under another
-  tuning route to the tier as a fresh Renderer under it does (not outside every tier)."""
+def test_tuning_block_dim_applies_on_update_settings(mj_scene: GpuScene[mjw.Data]) -> None:
+  """`update_settings` picks up the active `tuning.block_dim`."""
   with wp.ScopedDevice("cpu"):
     r = _renderer(mj_scene, {}, None, None)
     exposure = r.settings.exposure
     r.update_settings(**{"exposure.mode": "manual", "exposure.ev100": 9.0})
     with tuning.override(block_dim=64):
-      fresh = _renderer(mj_scene, {}, None, None)
-      r.update_settings(exposure=exposure)  # back to settings memoised under the old tuning
-  tier = _tier(fresh)
-  assert tier is not None and _tier(r) == tier and r.features.block_dim == 64
-
-
-def _tier(r: rw.Renderer) -> str | None:
-  """The kernel tier serving `r` (None: its own build)."""
-  return r._choice.tier if r._choice is not None else None  # the routing itself
+      r.update_settings(exposure=exposure)
+  assert r.features.block_dim == 64
 
 
 def _other(v: int) -> int:
@@ -214,28 +201,6 @@ def _flipped(f: Features, name: str) -> Features | None:
   return None
 
 
-@pytest.mark.slow
-def test_every_codegen_field_changes_the_module_hash(mj_scene: GpuScene[mjw.Data]) -> None:
-  """Flipping any field of a rich Features that canonicalisation keeps changes the module hash
-  (it reaches the kernel through wp.static or an argument type)."""
-  with wp.ScopedDevice("cpu"):
-    base = _renderer(mj_scene, _RICH, None, None).features
-    base_hash = pixel.megakernel(base, PINHOLE).module.hash_module()
-    unseen = []
-    for field in dataclasses.fields(Features):
-      if field.name in _NOT_CODEGEN:
-        continue
-      variant = _flipped(base, field.name)
-      if variant is None:
-        continue
-      variant = canonical.canonical(variant)
-      if variant == base:
-        continue  # collapsed: the base's kernel cannot see the field
-      if pixel.megakernel(variant, PINHOLE).module.hash_module() == base_hash:
-        unseen.append(field.name)
-  assert not unseen, f"fields invisible to the module hash: {unseen}"
-
-
 def test_depth_only_render_unchanged_by_shading_settings(mj_scene: GpuScene[mjw.Data], mj_data: mjw.Data) -> None:
   """The collapsed shading fields do not change a depth / segmentation render."""
   out = []
@@ -280,7 +245,7 @@ def test_canonical_is_idempotent(
   monkeypatch.setattr(rw.Renderer, "_start_compiles", lambda self: None)  # Features only
   with wp.ScopedDevice("cpu"):
     f = _renderer(mj_scene, settings, None, None).features
-  assert canonical.canonical(f) == f
+  assert resolve.canonical(f) == f
 
 
 def test_unlit_shadow_settings_share_one_kernel(mj_scene: GpuScene[mjw.Data], monkeypatch: pytest.MonkeyPatch) -> None:

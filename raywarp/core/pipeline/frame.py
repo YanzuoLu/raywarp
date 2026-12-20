@@ -58,7 +58,6 @@ class Frame[NWorld: IntVar, NColumn: IntVar]:
   # Materials.
   material_base_color: Table[wp.vec4, int, int]
   material_emission: Table[float, int, int]
-  material_mirror: Table[float, int, int]
   material_texture: wp.array[int, [int, int, int]]
   material_tex_affine: wp.array[tex_affine, [int, int, int]]
   material_tex_variation: Table[wp.vec4, int, int]

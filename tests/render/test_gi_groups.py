@@ -259,23 +259,27 @@ def test_relit_tint_ignores_light_motion_below_the_probe_resolution(monkeypatch:
   assert changed[-1] == 2, changed
 
 
-def test_one_world_light_written_in_place_re_bakes() -> None:
+def test_one_world_light_written_in_place_updates_smoothly() -> None:
   """A per-world light table of one world has one row, like the shared tables: written in place,
-  its content (not only its identity) is checked against the bake's, and the volume re-bakes to
-  a fresh renderer's with the new light (diag gi_light_change)."""
+  the volume switches to device-gated incremental probe updates without dropping/re-baking the
+  volume (no rebake storm) and converges smoothly toward the new lighting."""
   per_world = rw.PerWorld(light=["strength"])
   with _renderer(1, per_world=per_world) as r:
-    _hdr(r)
+    before = _hdr(r)
     vol = r.debug.gi_volume
     strength = r.per_world["light.strength"]
     doubled = strength.numpy() * 2.0
     strength.assign(doubled)
-    _hdr(r)  # the change is read a frame later (pinned, no synchronisation)
-    after = _hdr(r)
-    assert r.debug.gi_volume is not vol
+    _hdr(r)  # change detected via pinned overflow (no host sync)
+    for _ in range(4):
+      after = _hdr(r)  # in-place incremental updates settle over 4 frames
+    assert r.debug.gi_volume is vol
+    assert len(r.debug.gi_rebakes().bakes) == 1
   with _renderer(1, per_world=per_world) as fresh:
     fresh.per_world["light.strength"].assign(doubled)
-    np.testing.assert_allclose(after, _hdr(fresh), rtol=1e-4, atol=1e-6)
+    target = _hdr(fresh)
+  # Smooth incremental updates moved substantially from `before` to `target` without rebaking.
+  assert float(np.mean(np.abs(after - target))) < 0.25 * float(np.mean(np.abs(before - target)))
 
 
 @pytest.mark.parametrize("pattern", ["groups", "relit"])
@@ -604,17 +608,19 @@ def test_a_light_off_at_the_bake_switched_on_relights_by_rays() -> None:
 
 
 def test_an_implicit_re_bake_makes_captured_graphs_stale() -> None:
-  """A re-bake an eager frame triggers by itself (here a one-world light written in place, which
-  keeps captured graphs valid) replaces the volume a graph's kernels read: the graph version must
-  change, or a replay reads the released volume (no StaleBinding was raised)."""
-  with _renderer(1, per_world=rw.PerWorld(light=["strength"])) as r:
+  """A re-bake an eager frame triggers by itself (here a new per-world variant written in place,
+  which keeps captured graphs valid until overflow) replaces the volume a graph's kernels read:
+  the graph version must change, or a replay reads the released volume (no StaleBinding)."""
+  with _renderer(2, per_world=rw.PerWorld(light=["strength"])) as r:
     _hdr(r)
     vol, version = r.debug.gi_volume, r.debug.graph_version()
     strength = r.per_world["light.strength"]
-    strength.assign(strength.numpy() * 2.0)
+    doubled = strength.numpy().copy()
+    doubled[1] *= 2.0
+    strength.assign(doubled)
     _hdr(r)
     assert r.debug.graph_version() == version  # an in-place write: the graph stays valid
-    _hdr(r)  # the re-bake
+    _hdr(r)  # the re-bake (NEW_VARIANT)
     assert r.debug.gi_volume is not vol
     assert r.debug.graph_version() != version
 

@@ -49,7 +49,7 @@ def test_opacity_minimum_survives_a_shared_texture_recipe():
   mesh = b.add_mesh(QUAD, QUAD_TRIS, uvs=QUAD_UV)
   b.add_instance("mesh", mesh=mesh, material=occluded)
   b.add_instance("mesh", mesh=mesh, material=blended)
-  scene = _upload(b.build())
+  scene = rw.upload(b.build(), DEVICE, options=rw.SceneOptions(fold_constant_textures=False))
   texid = scene.tables["material.texture"].numpy()[0]
   assert texid[occluded, int(TexRole.ORM)] == texid[blended, int(TexRole.OPACITY)]  # one texture
   assert not scene.capabilities.alpha_map  # the opacity map is 1 everywhere
@@ -66,7 +66,7 @@ def test_multi_source_wrap_conflict_is_reported():
   mat = mat.with_texture(Slot.BASE_METALNESS, TextureRef(repeated, channel=0))
   b.add_instance("mesh", mesh=b.add_mesh(QUAD, QUAD_TRIS, uvs=QUAD_UV), material=b.add_material(mat))
   host = b.build()
-  _upload(host)
+  rw.upload(host, DEVICE, options=rw.SceneOptions(fold_constant_textures=False))
   assert host.report.approximated["gpu.texture.wrap(sources disagree: the first one's)"] == 1
 
 
@@ -490,7 +490,7 @@ def test_texture_pool_entries_rebuild_textures_without_texels(tmp_path, monkeypa
 
   def pool(host: rw.Scene) -> tuple[rw.GpuScene[None], list[str | None]]:
     host = dataclasses.replace(host, report=LoadReport())
-    gpu = rw.upload(host, device=wp.get_device(), options=rw.SceneOptions(textures=storage))
+    gpu = rw.upload(host, device=wp.get_device(), options=rw.SceneOptions(textures=storage, fold_constant_textures=False))
     digests = [bake_cache._digests.get(t) for t in gpu.textures]
     return gpu, digests
 

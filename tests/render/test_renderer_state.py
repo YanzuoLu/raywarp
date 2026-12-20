@@ -307,7 +307,7 @@ def test_first_render_waits_for_a_replaced_warmup(monkeypatch):
   def slow_run(device: wp.DeviceLike, mods: list[wp.Module], block_dim: int | None) -> None:
     calls.append(1)
     running.append(1)
-    time.sleep(1.0 if len(calls) <= 2 else 0.05)  # the constructor's two threads are the slow ones
+    time.sleep(1.0 if len(calls) <= 1 else 0.05)  # the constructor's warmup is the slow one
     run(device, mods, block_dim)
     running.pop()
 
@@ -319,7 +319,7 @@ def test_first_render_waits_for_a_replaced_warmup(monkeypatch):
   watched = _watch_launches(wp.launch, running, early)
   monkeypatch.setattr(wp, "launch", watched)
   r.render(d)
-  assert len(calls) > 2  # a second warm-up ran
+  assert len(calls) >= 2  # a second warm-up ran
   assert not early, f"launched before the first warm-up finished: {early}"
 
 

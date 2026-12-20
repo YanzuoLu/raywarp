@@ -270,9 +270,9 @@ def _eon_under_coat(
 
 
 _rough_coat_lobes = material.make_shading_lobes(
-  specular_curve=False, clearcoat=True, specular_layers=False, diffuse_roughness=True
+  clearcoat=True, specular_layers=False, diffuse_roughness=True
 )
-_frame = ltc.make_frame_func(specular_curve=False, clearcoat=True)
+_frame = ltc.make_frame_func(clearcoat=True)
 _coated_area = area.make_eval_area_light(clearcoat=True)
 
 

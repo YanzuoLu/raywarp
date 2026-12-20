@@ -268,6 +268,81 @@ def mesh_tube[V: IntVar](
   return Tube(centre=centroid + axis * (0.5 * (t.max() + t.min())), axis=axis, radius=radius, length=length)
 
 
+def mesh_box[V: IntVar](
+  points: np.ndarray[[V, 3], np.dtype[np.float64]],
+  tris: Rows[np.int64, 3],
+  *,
+  min_fill: float,
+  min_part_power: float = 0.02,
+) -> list[Panel]:
+  """Outward-emitting `Panel` faces of a closed rectangular box mesh (parity with `_box_faces`
+  for primitive boxes when thicker than `max_thickness`, e.g. USD/Blender LED panels & strips):
+  returns `[]` unless every one of the 6 oriented bounding-box faces is covered to `min_fill`
+  (rejecting open housings like troffers)."""
+  if len(tris) < 12 or len(points) < 8:
+    return []
+  a, b, c = points[tris[:, 0]], points[tris[:, 1]], points[tris[:, 2]]
+  cross = np.cross(b - a, c - a)
+  areas = 0.5 * np.linalg.norm(cross, axis=1)
+  total_area = float(areas.sum())
+  if total_area <= 0.0:
+    return []
+  fn = cross / np.maximum(2.0 * areas[:, None], 1e-30)
+  # Pick 3 orthonormal axes from the largest-area mutually orthogonal face normals.
+  order = np.argsort(-areas)
+  u0 = fn[order[0]]
+  perp = np.abs(fn[order] @ u0) < 0.05
+  if not np.any(perp):
+    return []
+  u1 = fn[order[int(np.flatnonzero(perp)[0])]]
+  u1 = u1 - u0 * float(u1 @ u0)
+  n1 = norm3(u1)
+  if n1 <= 1e-9:
+    return []
+  u1 = u1 / n1
+  u2 = np.cross(u0, u1)
+  axes = np.stack([u0, u1, u2], axis=0)  # (3, 3) rows are unit box axes
+  dots = fn @ axes.T  # (T, 3)
+  aligned = np.max(np.abs(dots), axis=1) > 0.99
+  if float(areas[aligned].sum()) < min_fill * total_area:
+    return []
+  proj = points @ axes.T  # (V, 3)
+  lo, hi = proj.min(0), proj.max(0)
+  half = 0.5 * (hi - lo)
+  if float(half.min()) <= 0.0:
+    return []
+  obb_face = np.array([4.0 * half[1] * half[2], 4.0 * half[0] * half[2], 4.0 * half[0] * half[1]])
+  obb_total = 2.0 * float(obb_face.sum())
+  if total_area > 1.05 * obb_total or total_area < min_fill * obb_total:
+    return []
+  mids = ((a + b + c) / 3.0) @ axes.T  # (T, 3)
+  tol = np.maximum(1e-3 * half, 1e-6)
+  centre = axes.T @ (0.5 * (lo + hi))
+  # Every one of the 6 box faces must be covered to `min_fill` (open housings stay empty).
+  for k in range(3):
+    for sign, bound in ((1.0, hi[k]), (-1.0, lo[k])):
+      mask = (dots[:, k] * sign > 0.99) & (np.abs(mids[:, k] - bound) <= tol[k])
+      if float(areas[mask].sum()) < min_fill * obb_face[k]:
+        return []
+  out: list[Panel] = []
+  for k in range(3):
+    if obb_face[k] < min_part_power * obb_total:
+      continue
+    others = [j for j in range(3) if j != k]
+    for sign in (1.0, -1.0):
+      out.append(
+        Panel(
+          centre=centre + axes[k] * (sign * half[k]),
+          normal=axes[k] * sign,
+          axis=axes[others[0]],
+          half=np.array([half[others[0]], half[others[1]]]),
+          half_thickness=0.0,
+          side=1,
+        )
+      )
+  return out
+
+
 def components(points: Rows[np.float64, 3], tris: Rows[np.int64, 3]) -> list[np.ndarray[[int], np.dtype[np.int64]]]:
   """Face indices of each connected part of a triangle set (coincident points welded: meshes
   split vertices at UV seams)."""

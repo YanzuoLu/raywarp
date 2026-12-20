@@ -47,6 +47,7 @@ import numpy as np
 import warp as wp
 
 from raywarp.core.pipeline.gpu_scene.binding import RowsSource, TransformSource
+from raywarp.core.pipeline.platform import cadence
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.pipeline.platform.launches import recorded
 from raywarp.core.pipeline.worlds import validator_kernels as checks
@@ -230,7 +231,6 @@ class Validator:
   def set_world_ids(self, invalid: wp.array[wp.int32, [1]] | None) -> None:
     """Checks the active list's invalid flag `invalid` (None: none) from the next frame on."""
     self.world_ids = invalid
-    self._renderer_launches = None
 
   def set_ranges(self, ranges: list[Range]) -> None:
     """Checks `ranges` from the next frame on (the recorded launches of the previous tables
@@ -333,33 +333,49 @@ class Validator:
       return
     snap = self.snapshot if self.snapshot is not None else self._unshared
     npose = snap.npose if source is not None else 0
-    nworld = int(frame.instance_pos.shape[0])
+    nworld = max(
+      int(frame.instance_pos.shape[0]),
+      int(frame.instance_size.shape[0]),
+      int(frame.instance_mesh.shape[0]),
+      int(frame.instance_material.shape[0]),
+      int(frame.material_texture.shape[0]),
+      int(frame.instance_color.shape[0]),
+      int(frame.material_base_color.shape[0]),
+      int(frame.env_id.shape[0]),
+      int(frame.exposure.shape[0]),
+      int(frame.light_cast_shadow.shape[0]),
+      int(self.camera_poses[0].shape[0]) if self.camera_poses is not None else 1,
+    )
     named = self._inputs(source, frame, snap=snap, npose=npose, instance_type=instance_type)
     inputs = [named[name] for name in VALIDATE_INPUTS]
     # The packed launch is reused while its inputs are the same objects (33 arguments: packing them
     # is most of the check's host cost).
-    key = (nworld, *(id(a) if isinstance(a, wp.array) else a for a in inputs))
-    launch = self._recorded(key, (nworld, self._width(frame, snap, npose)), inputs)
-    self.flags.zero_()
+    width = self._width(frame, snap, npose)
+    use_block = nworld * width <= checks.VALIDATE_BLOCK_MAX_ITEMS
+    key = (use_block, nworld, width, *(id(a) if isinstance(a, wp.array) else a for a in inputs))
+    launch = self._recorded(key, (nworld, width), inputs, use_block=use_block)
+    if not use_block:
+      self.flags.zero_()
     launch.launch()
     for c in self.checks:
       c.enqueue(features, frame, self.flags)
     for cmd in self._renderer_checks():
       cmd.launch()
-    if self.casters is not None and frame.light_cast_shadow.shape[1]:
-      dim, inputs = frame.light_cast_shadow.shape, [frame.light_cast_shadow, self.casters]
-      wp.launch(checks.check_casters, dim=dim, inputs=inputs, outputs=[self.flags], device=self.device)
     wp.copy(self.host, self.flags)
 
   def prepare(self) -> None:
-    """Records the renderer-owned checks now (loading their kernels' module): a first check inside
-    a graph capture would load it there (an allocation a captured conditional body rejects)."""
+    """Loads the validation and cadence kernel modules and records the range checks now: a first
+    check inside a graph capture would load a module there (an allocation a captured conditional
+    body rejects)."""
+    wp.load_module(checks.validate.module, device=self.device)
+    wp.load_module(checks.validate_block.module, device=self.device)
+    wp.load_module(cadence.tick.module, device=self.device)
     self._renderer_checks()
 
   def _renderer_checks(self) -> list[wp.Launch]:
-    """The recorded launches of the renderer-owned checks (`ranges`, `invalid_rays`,
-    `camera_poses`, `world_ids`; recorded once: `set_ranges` / `set_world_ids` invalidate them
-    when their storage is rebound)."""
+    """The recorded launches of the per-world range checks (`ranges`; recorded once: `set_ranges`
+    invalidates them when their storage is rebound). Camera poses, invalid ray counts, active world
+    ids and shadow casters are fused into `checks.validate`."""
     if self._renderer_launches is not None:
       return self._renderer_launches
     out, dev = [self.flags], self.device
@@ -367,16 +383,6 @@ class Validator:
       recorded(wp.launch(checks.check_range, dim=v.shape, inputs=[v, low, high], outputs=out, device=dev, record_cmd=True))
       for _, v, low, high in self.ranges
     ]
-    if self.invalid_rays is not None:
-      inputs = [self.invalid_rays, wp.int32(Word.RAYS)]
-      launches.append(recorded(wp.launch(checks.check_count, dim=1, inputs=inputs, outputs=out, device=dev, record_cmd=True)))
-    if self.camera_poses is not None:
-      pos, rot = self.camera_poses
-      launch = wp.launch(checks.check_camera_poses, dim=pos.shape, inputs=[pos, rot], outputs=out, device=dev, record_cmd=True)
-      launches.append(recorded(launch))
-    if self.world_ids is not None:
-      inputs = [wp.int32(Word.WORLD_IDS), self.world_ids]
-      launches.append(recorded(wp.launch(checks.take_count, dim=1, inputs=inputs, outputs=out, device=dev, record_cmd=True)))
     self._renderer_launches = launches
     return launches
 
@@ -388,6 +394,8 @@ class Validator:
     widths += [int(frame.instance_material.shape[1])] if w.material_ids else []
     widths += [int(frame.material_texture.shape[1])] if w.texture_ids else []
     widths += [int(frame.instance_color.shape[1]), int(frame.material_base_color.shape[1])] if w.colors else []
+    widths += [int(self.camera_poses[0].shape[1])] if self.camera_poses is not None else []
+    widths += [int(frame.light_cast_shadow.shape[1])] if self.casters is not None else []
     return max(widths)
 
   def _inputs(
@@ -402,7 +410,10 @@ class Validator:
     """The validation kernel's inputs by parameter name (`VALIDATE_INPUTS`: every parameter of
     `validator_kernels.validate` before `flags`)."""
     w = self.watched
+    e = self._empty
     rows_pos, rows_rot, transforms = self._source_arrays(source)
+    cam_pos, cam_rot = self.camera_poses if self.camera_poses is not None else (e.rows_pos, e.rows_rot)
+    check_casters = self.casters is not None and frame.light_cast_shadow.shape[1] > 0
     return {
       "rows_pos": rows_pos,
       "rows_rot": rows_rot,
@@ -419,7 +430,7 @@ class Validator:
       "nshape": snap.nshape,
       "snap_size": snap.size,
       "snap_mesh": snap.mesh,
-      "env_id": frame.env_id if w.env_ids else self._empty.env_id,
+      "env_id": frame.env_id if w.env_ids else e.env_id,
       "nenv": w.nenv,
       "instance_type": instance_type,
       "check_mesh": w.mesh_ids,
@@ -436,27 +447,67 @@ class Validator:
       "instance_color": frame.instance_color,
       "material_base_color": frame.material_base_color,
       "check_colors": w.colors,
+      "cam_pos": cam_pos,
+      "cam_rot": cam_rot,
+      "check_camera": self.camera_poses is not None,
+      "invalid_rays": self.invalid_rays if self.invalid_rays is not None else e.count,
+      "check_rays": self.invalid_rays is not None,
+      "world_ids": self.world_ids if self.world_ids is not None else e.count,
+      "check_world_ids": self.world_ids is not None,
+      "light_cast_shadow": frame.light_cast_shadow,
+      "casters": self.casters if self.casters is not None else e.casters,
+      "check_casters": check_casters,
       "epoch": self._epoch,
     }
 
-  def _recorded(self, key: tuple[object, ...], dim: tuple[int, int], inputs: Sequence[object]) -> wp.Launch:
+  def _recorded(
+    self, key: tuple[object, ...], dim: tuple[int, int], inputs: Sequence[object], *, use_block: bool
+  ) -> wp.Launch:
     """The recorded launch of the validation kernel for `inputs` (reused while `key` holds)."""
     if self._launch is not None and self._launch[0] == key:
       return self._launch[1]
-    cmd = recorded(
-      wp.launch(checks.validate, dim=dim, inputs=inputs, outputs=[self.flags], device=self.device, record_cmd=True)
-    )
+    if use_block:
+      cmd = recorded(
+        wp.launch_tiled(
+          checks.validate_block,
+          dim=(1,),
+          inputs=[dim[0], dim[1], *inputs],
+          outputs=[self.flags],
+          block_dim=checks.VALIDATE_BLOCK,
+          device=self.device,
+          record_cmd=True,
+        )
+      )
+    else:
+      cmd = recorded(
+        wp.launch(checks.validate, dim=dim, inputs=inputs, outputs=[self.flags], device=self.device, record_cmd=True)
+      )
     self._launch = (key, cmd)
     return cmd
 
   def poll(self) -> Flags:
     """The flags of the last word copied for the current epoch (no synchronisation), consumed: a
     report starts a new epoch (see the module doc)."""
+    if self.host is None:
+      return NO_FLAGS
     word = int(host_copy(self.host)[0])  # one aligned 32-bit load (module doc)
     if word >> EPOCH_SHIFT != self.epoch & EPOCH_MASK or not word & FLAG_MASK:
       return NO_FLAGS
     self._next_epoch()
     return Flags(*(bool(word & bit) for bit in Word))
+
+  def close(self) -> None:
+    """Releases pinned host memory and device references held by the validator. Idempotent."""
+    self.host = None  # type: ignore[assignment]
+    self.snapshot = None
+    self._unshared = None  # type: ignore[assignment]
+    self._launch = None
+    self._renderer_launches = None
+    self.ranges = []
+    self.invalid_rays = None
+    self.camera_poses = None
+    self.casters = None
+    self.world_ids = None
 
 
 @final
@@ -469,3 +520,5 @@ class _Empty:
     self.rows_rot = wp.zeros((1, 1), dtype=wp.mat33, device=device)
     self.transforms = wp.zeros(1, dtype=wp.transformf, device=device)
     self.env_id = wp.zeros(0, dtype=int, device=device)
+    self.count = wp.zeros(1, dtype=wp.int32, device=device)
+    self.casters = wp.zeros(1, dtype=bool, device=device)

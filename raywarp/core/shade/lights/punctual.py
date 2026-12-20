@@ -24,13 +24,14 @@ the cold fields are read only for the lights whose flags need them.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Final, Literal, cast, overload
+from typing import Final, Literal, Protocol, cast, overload
 
 import warp as wp
 
 from raywarp._base.types import MAXVAL, LightType
 from raywarp.core.kernels.abi.tables import batched, table_row
-from raywarp.core.kernels.generic import specialize
+from raywarp.core.kernels.generic import device_generic, specialize
+from raywarp.core.shade.lights.bvh import LightExtras
 from raywarp.core.shade.lights.ies_table import IesTable
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -57,10 +58,11 @@ GRID_SURFACE_OFFSET: Final = 1.0e-3
 _DIRECTIONAL_DISTANCE: Final = MAXVAL
 # Floor of the light distance a direction is normalised by [m] (a point on the light).
 _MIN_LIGHT_DISTANCE: Final = 1.0e-9
-# Floor of the distance of the windowed inverse-square falloff [m] in a scene of 10 cm or more
-# (`kernels.abi.rays.SCENE_REFERENCE`), its share of a smaller one (`falloff_floor`: a fixed 1 cm
-# clamped every light of a millimetre-scale room, 20 % dark).
+# Floor of the distance of the windowed inverse-square falloff [m] in large rooms, and its
+# proportional share of smaller scenes (`falloff_floor_for_extent`: 0.2% of scene extent, matching
+# MIN_FALLOFF_DISTANCE at a 5 m room so micro-scale scenes stay scale-invariant).
 MIN_FALLOFF_DISTANCE: Final = 1.0e-2
+FALLOFF_EXTENT_RATIO: Final = 2.0e-3
 # MuJoCo Warp's safe_div uses mjMINVAL for a zero classic attenuation denominator.
 _MIN_CLASSIC_ATTENUATION: Final = 1.0e-15
 # `LightHot.flags`: the light type in the low bits, then one bit each for: on (`Light.active`),
@@ -103,24 +105,31 @@ class Light:
   attenuation: wp.vec3
   radius: wp.float32
   cos_outer: wp.float32
+  cos_inner: wp.float32
   cone_start: wp.float32
   cone_scale: wp.float32
+  color_intensity: wp.vec3
+  inv_range_sq: wp.float32
   axis_x: wp.vec3
   axis_y: wp.vec3
   half: wp.vec2
   radiance: wp.vec3
   ies: wp.int32
+  tex_id: wp.int32
+  index: wp.int32
 
 
 @wp.struct
 class LightHot:
   """The fields of a `Light` that ranking every light of a cell reads (module doc): `pos`,
-  `range`, `color`, `intensity`, `dir` as the `Light`'s, `flags` its type and HOT_* bits."""
+  `inv_range_sq` (-1: no falloff, 0: infinite range, >0: 1/range^2), pre-multiplied
+  `color_intensity` (`color * intensity`), exact `cos_inner` (`cos(cone_start)`), `dir`, and
+  `flags` (type and HOT_* bits). Stays 48 B (three 128-bit `__ldg` loads)."""
 
   pos: wp.vec3
-  range: wp.float32
-  color: wp.vec3
-  intensity: wp.float32
+  inv_range_sq: wp.float32
+  color_intensity: wp.vec3
+  cos_inner: wp.float32
   dir: wp.vec3
   flags: wp.int32
 
@@ -161,19 +170,62 @@ class Lights:
   bits2: wp.int32
   # The squared distance floor of the inverse-square falloff [m^2] (`falloff_floor`).
   falloff_floor: wp.float32
+  # Extended lighting tables (1-element array, +56 B): BVH, textured lights, light/shadow linking.
+  extras: wp.array1d[LightExtras]
+
+
+class LightCore(Protocol):
+  """Minimal light fields read by `fetch` and inline fast shading (`Lights` / `FastLights`)."""
+
+  lights: wp.array2d[Light]
+  nlight: wp.int32
+  bits: wp.int32
+  bits2: wp.int32
+  falloff_floor: wp.float32
+
+
+class RichLightFields(LightCore, Protocol):
+  """Light fields read by inline rich shading (`Lights` / `RichLights`, plus `ies`/`extras`)."""
+
+  hot: wp.array2d[LightHot]
+  grid_origin: wp.vec3
+  grid_inv_cell: wp.float32
+  grid_dims: wp.vec3i
+  grid_start: wp.array[wp.int32]
+  grid_lights: wp.array[wp.int32]
+  grid_valid: wp.array[wp.int32]
+  grid_far: wp.array[wp.vec3]
+  ltc_minv: wp.Texture2D
+  ltc_mag: wp.Texture2D
+  ies: IesTable
+  visible: wp.array[wp.vec2i]
+  nvisible: wp.int32
+  extras: wp.array1d[LightExtras]
 
 
 def falloff_floor(scale: float) -> float:
-  """`Lights.falloff_floor` of a scene of floor scale `scale` (`kernels.abi.rays.scene_scale`):
-  (MIN_FALLOFF_DISTANCE x scale)^2."""
-  d = MIN_FALLOFF_DISTANCE * scale
+  """`Lights.falloff_floor` of a scene of floor scale `scale`: (MIN_FALLOFF_DISTANCE x scale)^2,
+  floored at `_MIN_LIGHT_DISTANCE^2`."""
+  d = max(MIN_FALLOFF_DISTANCE * scale, _MIN_LIGHT_DISTANCE)
+  return d * d
+
+
+def falloff_floor_for_extent(extent: float) -> float:
+  """`Lights.falloff_floor` for a scene of largest extent `extent` [m] (`rays.scene_extent`):
+  `min(MIN_FALLOFF_DISTANCE, FALLOFF_EXTENT_RATIO * extent)^2` (or `MIN_FALLOFF_DISTANCE^2` when
+  `extent <= 0`). Decouples punctual falloff from `rays.SCENE_REFERENCE` so micro scenes (`< 0.1 m`)
+  keep a smooth 0.2% extent ratio instead of jumping to 10% of the room."""
+  if extent <= 0.0:
+    return MIN_FALLOFF_DISTANCE * MIN_FALLOFF_DISTANCE
+  d = max(min(MIN_FALLOFF_DISTANCE, FALLOFF_EXTENT_RATIO * extent), _MIN_LIGHT_DISTANCE)
   return d * d
 
 
 @wp.func
-def fetch(
+@device_generic
+def fetch[L: LightCore](
   # Model:
-  lit: Lights,
+  lit: L,
   # In:
   worldid: wp.int32,
   li: wp.int32,
@@ -223,9 +275,22 @@ def _bits(
 
 
 @wp.func
-def fetch_hot(
+def inv_range_sq_of(
+  # In:
+  light_range: wp.float32,
+) -> wp.float32:
+  """Precomputed `1 / range^2` for `range > 0` (0 for infinite range), or `-1` when `range <= 0`
+  (no distance falloff)."""
+  if light_range > 0.0:
+    return 1.0 / (light_range * light_range)
+  return -1.0
+
+
+@wp.func
+@device_generic
+def fetch_hot[L: RichLightFields](
   # Model:
-  lit: Lights,
+  lit: L,
   # In:
   worldid: wp.int32,
   li: wp.int32,
@@ -237,9 +302,9 @@ def fetch_hot(
   c = _hot_quad(lit.hot, row, li, 2)
   h = LightHot()
   h.pos = wp.vec3(a[0], a[1], a[2])
-  h.range = a[3]
-  h.color = wp.vec3(b[0], b[1], b[2])
-  h.intensity = b[3]
+  h.inv_range_sq = a[3]
+  h.color_intensity = wp.vec3(b[0], b[1], b[2])
+  h.cos_inner = b[3]
   h.dir = wp.vec3(c[0], c[1], c[2])
   h.flags = _bits(c[3])
   return h
@@ -253,9 +318,9 @@ def hot_of(
   """The hot record of a packed light."""
   h = LightHot()
   h.pos = light.pos
-  h.range = light.range
-  h.color = light.color
-  h.intensity = light.intensity
+  h.inv_range_sq = light.inv_range_sq
+  h.color_intensity = light.color_intensity
+  h.cos_inner = wp.max(light.cos_inner, light.cos_outer)
   h.dir = light.dir
   flags = light.type
   if light.active:
@@ -375,9 +440,12 @@ def headlight(
   light.dir = direction
   light.color = color
   light.intensity = intensity
+  light.color_intensity = color * intensity
   light.range = 1.0
+  light.inv_range_sq = 1.0
   light.attenuation = wp.vec3(1.0, 0.0, 0.0)
   light.cos_outer = wp.static(NO_CONE)
+  light.cos_inner = 1.0
   light.cone_start = 0.0
   light.cone_scale = 1.0
   return light
@@ -389,9 +457,10 @@ HEADLIGHT: Final = -1
 
 
 @wp.func(inline=True)
-def light_at(
+@device_generic
+def light_at[L: LightCore](
   # Model:
-  lit: Lights,
+  lit: L,
   # In:
   worldid: wp.int32,
   li: wp.int32,
@@ -416,6 +485,9 @@ def cone_factor(
   inner cone as the start)."""
   if cos_theta <= light.cos_outer:
     return 0.0
+  # Precomputed exact cos(cone_start): any direction inside the inner cone skips wp.acos cleanly.
+  if cos_theta >= light.cos_inner:
+    return 1.0
   t = wp.clamp((wp.acos(wp.clamp(cos_theta, -1.0, 1.0)) - light.cone_start) * light.cone_scale, 0.0, 1.0)
   return 1.0 - t * t * (3.0 - 2.0 * t)
 
@@ -424,24 +496,27 @@ def cone_factor(
 def _toward(
   # In:
   pos: wp.vec3,
-  light_range: wp.float32,
+  inv_range_sq: wp.float32,
   point: wp.vec3,
   floor: wp.float32,
 ) -> tuple[wp.vec3, wp.float32, wp.float32]:
   """(direction, distance, windowed inverse-square falloff) from `point` to a positional light at
-  `pos` (range 0: no falloff, 1); the squared distance floored at `floor`
-  (`Lights.falloff_floor`)."""
-  attenuation = wp.float32(1.0)
+  `pos` (`inv_range_sq` < 0: no falloff, 1; 0: infinite range; > 0: 1/range^2); the squared
+  distance floored at `floor` (`Lights.falloff_floor`)."""
   to_light = pos - point
-  dist = wp.length(to_light)
-  l = to_light / wp.max(dist, wp.static(_MIN_LIGHT_DISTANCE))
-  if light_range > 0.0:
-    d2 = dist * dist
-    r = light_range
-    factor = d2 / (r * r)
+  d2 = wp.length_sq(to_light)
+  if inv_range_sq >= 0.0:
+    factor = d2 * inv_range_sq
+    if factor >= 1.0:
+      return wp.vec3(0.0), wp.float32(0.0), wp.float32(0.0)
+    dist = wp.sqrt(d2)
+    l = to_light / wp.max(dist, wp.static(_MIN_LIGHT_DISTANCE))
     window = wp.clamp(1.0 - factor * factor, 0.0, 1.0)
     attenuation = window * window / wp.max(d2, floor)
-  return l, dist, attenuation
+    return l, dist, attenuation
+  dist = wp.sqrt(d2)
+  l = to_light / wp.max(dist, wp.static(_MIN_LIGHT_DISTANCE))
+  return l, dist, wp.float32(1.0)
 
 
 @wp.func
@@ -495,7 +570,9 @@ def eval_light(
     # Directions are unit vectors.
     l = -light.dir
   else:
-    l, dist, attenuation = _toward(light.pos, light.range, point, floor)
+    l, dist, attenuation = _toward(light.pos, light.inv_range_sq, point, floor)
+    if attenuation <= 0.0:
+      return l, dist, wp.vec3(0.0)
     # Classic MuJoCo point/spot lights use this polynomial instead of a physical range.
     # Other lights carry the identity (1, 0, 0); keep the physical falloff above intact.
     coeff = light.attenuation
@@ -507,13 +584,14 @@ def eval_light(
       if light.cos_outer > wp.static(NO_CONE):
         attenuation = attenuation * cone_factor(light, cos_theta)
 
-  return l, dist, light.color * (light.intensity * attenuation)
+  return l, dist, light.color_intensity * attenuation
 
 
 @wp.func
-def eval_hot(
+@device_generic
+def eval_hot[L: LightCore](
   # Model:
-  lit: Lights,
+  lit: L,
   # In:
   worldid: wp.int32,
   li: wp.int32,
@@ -522,20 +600,23 @@ def eval_hot(
   point: wp.vec3,
 ) -> tuple[wp.vec3, wp.float32, wp.vec3]:
   """`eval_light` of light `li` of world `worldid` from its hot record `hot` (bit for bit); the
-  full record is read only for a classic polynomial or a spot cone (`hot.flags`)."""
+  full record is read only for a classic polynomial or a spot cone outside its inner cone
+  (`hot.flags`, `hot.cos_inner`)."""
   dist = wp.float32(wp.static(_DIRECTIONAL_DISTANCE))
   attenuation = wp.float32(1.0)
   ltype = hot.flags & wp.static(HOT_TYPE_MASK)
   if ltype == wp.static(LIGHT_DIRECTIONAL):
     l = -hot.dir
   else:
-    l, dist, attenuation = _toward(hot.pos, hot.range, point, lit.falloff_floor)
+    l, dist, attenuation = _toward(hot.pos, hot.inv_range_sq, point, lit.falloff_floor)
+    if attenuation <= 0.0:
+      return l, dist, wp.vec3(0.0)
     if (hot.flags & wp.static(HOT_CLASSIC)) != 0:
       attenuation = _classic(attenuation, fetch(lit, worldid, li).attenuation, dist)
     if has_spot:
       cos_theta = wp.dot(-l, hot.dir)
       attenuation = _lobe(attenuation, ltype, cos_theta)
-      if (hot.flags & wp.static(HOT_CONED)) != 0:
+      if (hot.flags & wp.static(HOT_CONED)) != 0 and cos_theta <= hot.cos_inner:
         attenuation = attenuation * cone_factor(fetch(lit, worldid, li), cos_theta)
 
-  return l, dist, hot.color * (hot.intensity * attenuation)
+  return l, dist, hot.color_intensity * attenuation

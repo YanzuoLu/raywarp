@@ -48,6 +48,7 @@ import warp as wp
 
 from raywarp._base.types import ColorRule
 from raywarp.core.pipeline.gpu_scene.deformables import Deformables
+from raywarp.core.pipeline.platform import bake_cache
 
 if TYPE_CHECKING:
   from shape_extensions import Int, IntVar
@@ -76,7 +77,6 @@ Slots = TypedDict(
     "shared.rot": "wp.array[wp.mat33, [int]]",  # S
     "material.base_color": "Table[wp.vec4, int, int]",  # B
     "material.emission": "Table[float, int, int]",  # B: emission strength x base color
-    "material.mirror": "Table[float, int, int]",  # B: mirror reflectance
     "material.texture": "wp.array[int, [int, int, int]]",  # B (nmat, prepared roles): texture id per TexRole, -1 none
     "material.tex_affine": "wp.array[tex_affine, [int, int, int]]",  # B (nmat, prepared roles): texel map per TexRole
     "material.tex_variation": "Table[wp.vec4, int, int]",  # B: texture variation (u, v offset, UV rotation, hue)
@@ -413,5 +413,9 @@ class StaticPoses(Binding[None]):
     self, ids: Ids[NShared], *, pos: wp.array[wp.vec3, [NShared]], rot: wp.array[wp.mat33, [NShared]], sim: None
   ) -> None:
     """The shared instances' poses."""
-    pos.assign(self.poses.pos[ids])  # fancy indexing: a contiguous copy
-    rot.assign(self.poses.rot[ids])
+    p = np.ascontiguousarray(self.poses.pos[ids])
+    r = np.ascontiguousarray(self.poses.rot[ids])
+    pos.assign(p)
+    rot.assign(r)
+    bake_cache.register_array(pos, bake_cache.array_digest(p))
+    bake_cache.register_array(rot, bake_cache.array_digest(r))

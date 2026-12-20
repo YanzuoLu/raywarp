@@ -15,6 +15,7 @@ costs").
 from __future__ import annotations
 
 import dataclasses
+import functools
 import numbers
 from collections.abc import Iterable, Mapping
 from typing import Final, Literal, TypeGuard, final
@@ -111,21 +112,25 @@ class FloatOutput:
 
   Attributes:
     dtype: "float32" or "float16" (half the bytes; values beyond 65504 become inf).
-    sqrt: float16 storing sqrt(value) per channel (needs dtype "float16"): the deferred display's
-      internal HDR image when "hdr" is not requested (`RenderSettings.written_outputs`; never a
-      user view). 3.7e-9 .. 4.3e9 at 2^-10 relative precision whatever the exposure, half the
-      bytes of float32.
   """
 
   dtype: Precision = "float32"
-  sqrt: bool = False
+  # Internal-only flag set by `internal_sqrt_hdr()` for the deferred display's internal sqrt-FP16
+  # HDR buffer (`OUT_HDR_SQRT`): never exposed as a public constructor parameter.
+  sqrt: bool = dataclasses.field(default_factory=lambda: False, init=False, repr=False)
 
   def __post_init__(self) -> None:
     """Validates the fields (ValueError; `Outputs.parse` names the output, a spec built directly
     is named by its type: it serves every float output)."""
     validate(self, "FloatOutput")
-    if self.sqrt and self.dtype != "float16":
-      raise ValueError('FloatOutput(sqrt=True) needs dtype="float16"')
+
+
+def internal_sqrt_hdr() -> FloatOutput:
+  """Internal sqrt-FP16 HDR spec (`OUT_HDR_SQRT`) used by deferred display when user `outputs.hdr`
+  is not requested (3.7e-9 .. 4.3e9 at 2^-10 relative precision, half the bytes of float32)."""
+  spec = FloatOutput(dtype="float16")
+  object.__setattr__(spec, "sqrt", True)
+  return spec
 
 
 @final
@@ -205,10 +210,21 @@ class MotionOutput:
   """
 
   status: bool = False
+  # Internal-only flag set by `internal_half_motion()` for TAA/TSR/SVGF/VNDF when user
+  # `outputs.motion` is not requested (`vec2h` 4 B/px vs `vec2` 8 B/px; never public).
+  half: bool = dataclasses.field(default_factory=lambda: False, init=False, repr=False)
 
   def __post_init__(self) -> None:
     """Validates the fields (ValueError)."""
     validate(self, "outputs.motion")
+
+
+def internal_half_motion(*, status: bool = True) -> MotionOutput:
+  """Internal FP16 motion spec (`vec2h`, 4 B/px vs 8 B/px) used by TAA/TSR/SVGF/VNDF when
+  user `outputs.motion` is not requested."""
+  spec = MotionOutput(status=status)
+  object.__setattr__(spec, "half", True)
+  return spec
 
 
 type OutputSpec = (
@@ -237,11 +253,13 @@ SPECS: Final[dict[OutputKind, type[OutputSpec]]] = {
   "luminance": LuminanceOutput,
   "motion": MotionOutput,
 }
-# Outputs that need the surfaces shaded (the others are geometry: a render of geometry outputs
-# only skips shading entirely); "normal" only in its shading frame (`Outputs.shaded`).
-_SHADED: Final = frozenset(
-  {"rgb", "hdr", "albedo", "roughness", "metallic", "emission", "direct", "indirect", "shadow", "luminance"}
-)
+# Outputs that write display / linear radiance color (`Outputs.has_color`: display / post).
+_COLOR: Final = frozenset({"rgb", "hdr", "luminance"})
+# Outputs that require lighting, shadows, GI, reflections, or transparency (`Outputs.lit`).
+_LIT: Final = _COLOR | frozenset({"direct", "indirect", "shadow"})
+# Outputs that need surface/material evaluation (`Outputs.shaded`: all lit outputs plus surface
+# material AOVs; geometry-only outputs skip shading entirely); "normal" only in its shading frame.
+_SHADED: Final = _LIT | frozenset({"albedo", "roughness", "metallic", "emission"})
 
 
 @final
@@ -333,7 +351,7 @@ class Outputs:
         raise ValueError(f"outputs.{k} {dict(o)}: {e}") from e
     return construct_named(cls, specs)
 
-  @property
+  @functools.cached_property
   def kinds(self) -> frozenset[OutputKind]:
     """The requested outputs' names."""
     return frozenset(k for k in SPECS if field_value(self, k) is not None)
@@ -348,10 +366,22 @@ class Outputs:
       case _:
         raise TypeError(f"outputs.{kind} holds {type(value).__name__}, not an output spec")
 
-  @property
+  @functools.cached_property
+  def has_color(self) -> bool:
+    """Whether any final radiance/display color output (`rgb`, `hdr`, `luminance`) is requested."""
+    return bool(self.kinds & _COLOR)
+
+  @functools.cached_property
+  def lit(self) -> bool:
+    """Whether any output needs lighting, shadows, GI, reflections, or transparency (`rgb`, `hdr`,
+    `luminance`, `direct`, `indirect`, `shadow`). Surface-only AOVs (`albedo`, shading `normal`,
+    `roughness`, `metallic`, `emission`) have `shaded=True, lit=False`."""
+    return bool(self.kinds & _LIT)
+
+  @functools.cached_property
   def shaded(self) -> bool:
-    """Whether any output needs the surfaces shaded (all but depth, seg, semantic, position, uv,
-    material, motion and a geometric normal)."""
+    """Whether any output needs the surfaces evaluated (`eval_surface`: all but depth, seg,
+    semantic, position, uv, material, motion and a geometric normal)."""
     normal = self.normal is not None and self.normal.frame == "shading"
     return normal or bool(self.kinds & _SHADED)
 

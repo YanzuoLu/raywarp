@@ -8,7 +8,7 @@ from typing import Final
 
 import warp as wp
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "fast_math": True})
 
 # The look's per-world fields (`PerWorld(env=[...])`): name -> dtype; (kelvin, tint), saturation,
 # lift, gamma, gain, chromatic aberration strength.

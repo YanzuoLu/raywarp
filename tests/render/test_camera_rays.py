@@ -86,12 +86,45 @@ def test_pinhole_rays_match_pinhole_cameras(scene: MakeScene, aa: rw.settings.An
     _, rgb, depth, seg = _render(scene, aa=aa)
     _, rgb_rays, dist_rays, seg_rays = _render(scene, rays=list(_pinhole_bundle()), aa=aa)
   diff = np.abs(rgb - rgb_rays).max(axis=-1)
-  # Within 1/255; with CUDA fast math a few texels at checker edges may round 2/255 apart.
-  assert diff.max() <= 2 and np.mean(diff <= 1) > 0.99
+  if aa.spp == 1:
+    # Within 1/255; with CUDA fast math a few texels at checker edges may round 2/255 apart.
+    assert diff.max() <= 2 and np.mean(diff <= 1) > 0.99
+  else:
+    # Pinhole supersampling jitters sub-pixel samples with a per-pixel stratified R2 offset while
+    # ray bundles sample the regular grid; interior/background pixels agree (median 0) while
+    # checker and silhouette edges shift within the pixel.
+    assert float(np.median(diff)) == 0.0 and float(diff.mean()) < 8.0
   np.testing.assert_array_equal(seg, seg_rays)
   # Geometry observations use the unjittered center even when color is supersampled. Bundle
   # depth is radial and pinhole depth is planar, so convert using that same center direction.
   np.testing.assert_allclose(dist_rays, depth * _ray_scale(0.5), rtol=1e-4, atol=1e-6)
+
+
+def test_subpixel_jitter_is_stratified_and_centered_at_spp_one():
+  """`camera._sample_offset`: exact pixel center (0.5, 0.5) at spp=1, stratified R2 jitter in
+  each `(sx, sy)` stratum at spp > 1 with Cranley-Patterson rotation varying across pixels."""
+  from raywarp.core.trace.rays.camera import _sample_offset
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def eval_offsets(subdiv: int, out: wp.array2d[wp.vec2]):
+    px, py = wp.tid()
+    for sy in range(subdiv):
+      for sx in range(subdiv):
+        u, v = _sample_offset(px, py, subdiv, sx, sy)
+        out[py * 8 + px, sy * subdiv + sx] = wp.vec2(u, v)
+
+  one = wp.zeros((64, 1), dtype=wp.vec2, device="cpu")
+  wp.launch(eval_offsets, dim=(8, 8), inputs=[1], outputs=[one], device="cpu")
+  np.testing.assert_array_equal(one.numpy(), np.full((64, 1, 2), 0.5, np.float32))
+
+  two = wp.zeros((64, 4), dtype=wp.vec2, device="cpu")
+  wp.launch(eval_offsets, dim=(8, 8), inputs=[2], outputs=[two], device="cpu")
+  pts = two.numpy()
+  assert np.all((pts >= 0.0) & (pts < 1.0))
+  # Each (sx, sy) sample sits inside its own [0, 1) stratum (normalized in [0, 1) within the cell),
+  # and neighboring pixels have distinct per-pixel rotations (not identical grid points).
+  assert not np.allclose(pts[0], pts[1]) and not np.allclose(pts[0], pts[8])
+  assert not np.allclose(pts[:, 0], 0.5)
 
 
 def test_rays_are_updated(scene):

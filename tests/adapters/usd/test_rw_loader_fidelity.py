@@ -57,7 +57,8 @@ def test_pillow_modes_decode(tmp_path, mode):
     np.testing.assert_array_equal(levels[0][:, 0, :3], 0)
     np.testing.assert_array_equal(levels[0][:, 3, :3], [(255, 0, 0)] * 4)
   if mode == "I;16":
-    assert int(levels[0][0, 0, 0]) == round(40000 / 65535 * 255)
+    assert info.pixel == rw.scene.PixelType.F32
+    assert float(levels[0][0, 0, 0]) == pytest.approx(40000 / 65535.0, abs=1e-6)
 
 
 # Second UV set, UV transforms, vertex colors ----------------------------------------------------

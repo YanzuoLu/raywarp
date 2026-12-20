@@ -89,6 +89,10 @@ def test_invalid_raywarp_fields_and_settings_raise() -> None:
     create_groups(mjm, m, d, [_sensor(0, raywarp_per_world=["table/*"])], cpu)
   with pytest.raises(TypeError, match=r"must be a rw\.RenderSettings"):
     create_groups(mjm, m, d, [_sensor(0, raywarp_settings={"aa.spp": 1})], cpu)
+  with pytest.raises(TypeError, match=r"must be a rw\.Lighting"):
+    create_groups(mjm, m, d, [_sensor(0, raywarp_lighting="studio")], cpu)
+  with pytest.raises(TypeError, match=r"must be a rw\.SceneOptions"):
+    create_groups(mjm, m, d, [_sensor(0, raywarp_scene_options={})], cpu)
   with pytest.raises(ValueError, match="contradict use_shadows=False"):
     create_groups(mjm, m, d, [_sensor(0, raywarp_settings=recipe("default"), use_shadows=False)], cpu)
   with pytest.raises(ValueError, match="use_textures=False"):
@@ -118,6 +122,32 @@ def test_a_group_failing_to_build_closes_the_groups_built_before(monkeypatch: py
   with pytest.raises(RuntimeError, match="second group"):
     create_groups(mjm, m, d, sensors, wp.get_device("cpu"))
   assert closed == [built[0].renderer]
+
+
+def test_cpu_render_and_lighting_scene_options_grouping() -> None:
+  """CPU render/wait_for_rgb/close work without CUDA streams, and optional `raywarp_lighting` /
+  `raywarp_scene_options` partition scenes by structural keys (not `repr`)."""
+  mjm, m, d = _model()
+  cpu = wp.get_device("cpu")
+  lit_a = rw.Lighting(ambient=(0.2, 0.2, 0.2))
+  lit_b = rw.Lighting(ambient=(0.5, 0.5, 0.5))
+  opts = rw.SceneOptions(env_sun=False)
+  sensors = [
+    _sensor(0, width=16, height=16, use_shadows=False, raywarp_lighting=lit_a, raywarp_scene_options=opts),
+    _sensor(1, width=16, height=16, use_shadows=False, raywarp_lighting=lit_a, raywarp_scene_options=opts),
+    _sensor(2, width=16, height=16, use_shadows=False, raywarp_lighting=lit_b, raywarp_scene_options=opts),
+  ]
+  groups = create_groups(mjm, m, d, sensors, cpu)
+  try:
+    assert [sorted(g.rgb) for g in groups] == [[0, 1], [2]]
+    assert groups[0].renderer.scene is not groups[1].renderer.scene
+    # CPU render + wait_for_rgb do not touch torch.cuda streams.
+    groups[0].render()
+    groups[0].wait_for_rgb()
+    assert groups[0].rgb[0].shape == (2, 16, 16, 3)
+  finally:
+    for g in groups:
+      g.close()
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="mjlab's simulation and Torch streams need CUDA")

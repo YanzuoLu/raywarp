@@ -21,16 +21,12 @@ from __future__ import annotations
 import dataclasses
 import math
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Final, final
+from typing import Final, final
 
 import numpy as np
 import warp as wp
 
-from raywarp.core.pipeline.platform.device import host_copy, launch_bands
-
-if TYPE_CHECKING:
-  from raywarp.core.kernels.abi.rays import SoftwareGeometry
-  from raywarp.core.shade.lights.punctual import Lights
+from raywarp.core.pipeline.platform.device import host_copy
 
 wp.set_module_options({"enable_backward": False})
 
@@ -47,8 +43,6 @@ REACH: Final = 2
 # per-pair state: one int32 each); a round's queue starts at QUEUE pairs (grown when it overflows).
 CHUNK_PAIRS: Final = 1 << 26
 QUEUE: Final = 1 << 20
-# CPU traces split into launches of at least this many pairs (`software_trace`).
-CPU_SLICE: Final = 256
 # Flag of a pair whose cells all see its light already (`settle_kernel`; pairs stay below it).
 MARKED: Final = 1 << 30
 
@@ -225,12 +219,14 @@ def gather_kernel(
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class Boxes:
   """World 0's lights as the flood seeds them: (nlight,) on / directional flags, (nlight, 3)
-  centres, (nlight,) bounding-sphere radii [m] (area: half extents + radius)."""
+  centres, (nlight,) bounding-sphere radii [m] (area: half extents + radius), and optional
+  (nlight,) effective reach [m] used to bound the light grid."""
 
   active: np.ndarray[[int], np.dtype[np.bool_]]
   directional: np.ndarray[[int], np.dtype[np.bool_]]
   centre: np.ndarray[[int, 3], np.dtype[np.float64]]
   extent: np.ndarray[[int], np.dtype[np.float64]]
+  reach: np.ndarray[[int], np.dtype[np.float64]] | None = None
 
 
 def seeds(boxes: Boxes, *, light0: int, nchunk: int, lo: Corner, cell: float, dims: Sequence[int]) -> Pairs:
@@ -259,21 +255,6 @@ def seeds(boxes: Boxes, *, light0: int, nchunk: int, lo: Corner, cell: float, di
       q = ((k * n[1] + j) * n[0] + i).ravel()
     out.append(q * nchunk + c)
   return np.concatenate(out).astype(np.int32) if out else np.zeros(0, np.int32)
-
-
-def software_trace(kernel: wp.Kernel, geo: SoftwareGeometry, lit: Lights, g: Pass, npair: int) -> None:
-  """Traces the `npair` pairs of `g` with the software kernel, on the CPU split over the cores
-  (`device.launch_bands`: each band writes its own slice of `g.pairs`, the same result)."""
-  dev = g.pairs.device
-
-  def run(a: int, b: int) -> None:
-    """Pairs [a, b)."""
-    part = Pass()
-    part.origin, part.cell, part.dims, part.light0, part.nchunk = g.origin, g.cell, g.dims, g.light0, g.nchunk
-    part.pairs = g.pairs[a:b]
-    wp.launch(kernel, dim=b - a, inputs=[geo, lit, part], device=dev)
-
-  launch_bands(kernel.module, device=dev, n=npair, launch=run, min_band=CPU_SLICE)
 
 
 def flood(

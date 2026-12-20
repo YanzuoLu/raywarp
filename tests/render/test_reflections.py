@@ -84,30 +84,6 @@ def test_reflections_under_the_surface_are_not_traced(scene):
   np.testing.assert_array_equal(on.rgb()[0][quad], off.rgb()[0][quad])
 
 
-def test_specular_curve_f90():
-  """Unreal specular: F90 = s (1 - r) with s = 2 reflectance^2 for dielectrics, the base color
-  for metals; with F90 = 1 the albedo is Filament's mix(dfg.x, dfg.y, f0)."""
-  import warp as wp
-
-  from raywarp.core.shade.materials import brdf
-
-  @wp.kernel
-  def k(out: wp.array[wp.vec3]):
-    out[0] = brdf.f90_curve(wp.vec3(0.2, 0.4, 0.6), 0.0, 0.5, 0.25)
-    out[1] = brdf.f90_curve(wp.vec3(0.2, 0.4, 0.6), 1.0, 0.5, 0.25)
-    f0 = wp.vec3(0.04)
-    out[2] = brdf.specular_albedo_rgb(f0, wp.vec3(1.0), wp.vec2(0.3, 0.9))
-    out[3] = brdf.f_schlick_rgb(f0, wp.vec3(0.375), 0.0)
-
-  out = wp.zeros(4, dtype=wp.vec3, device="cpu")
-  wp.launch(k, dim=1, inputs=[out], device="cpu")
-  o = out.numpy()
-  np.testing.assert_allclose(o[0], 0.5 * 0.75, rtol=1e-6)
-  np.testing.assert_allclose(o[1], [0.2, 0.4, 0.6], rtol=1e-6)
-  np.testing.assert_allclose(o[2], 0.96 * 0.3 + 0.04 * 0.9, rtol=1e-6)
-  np.testing.assert_allclose(o[3], 0.375, rtol=1e-6)  # grazing: F90
-
-
 def test_reflection_rays_skip_emissive_panels_lit_as_area_lights():
   """A mirror floor under an emissive panel turned into a rect light: the LTC term reflects the
   panel; the glossy ray that hits the panel adds no second copy of its emission."""
@@ -266,37 +242,6 @@ def test_unshadowed_reflection_hits_take_the_sky_visibility_as_the_sun_s():
   assert sealed_gi < 0.05 * sealed_open
   outdoor_open, outdoor_gi = _mirrored_wall(_sun_room(sealed=False), gi=False), _mirrored_wall(_sun_room(sealed=False), gi=True)
   np.testing.assert_allclose(outdoor_gi, outdoor_open, rtol=0.15)
-
-
-_MIRROR = """
-  <mujoco>
-    <visual><headlight active="0" ambient="0 0 0"/></visual>
-    <asset><material name="floor" rgba="0 0 0 1" specular="0" roughness="0" reflectance="{r}"/></asset>
-    <worldbody>
-      <geom type="plane" size="20 20 0.1" material="floor"/>
-      <camera name="grazing" pos="0 -2.819 1.026" xyaxes="1 0 0 0 0.342 0.9397" fovy="2"/>
-    </worldbody>
-  </mujoco>
-"""
-
-
-def test_mujoco_reflectance_is_a_fresnel_weighted_mirror(scene):
-  """W22: MuJoCo `reflectance` r is the specular lobe's F0 (MuJoCo's Filament mapping): a smooth
-  floor reflects what its glossy ray sees by the lobe's Fresnel-weighted albedo, energy-consistent
-  with the rest of its shading. Seen 70 degrees off the normal F = 0.342 for r = 0.25; the flat
-  blend weighted it by r."""
-  white = np.ones((16, 32, 3), np.float32)
-
-  def pixel(r: float) -> float:
-    s = scene(_MIRROR.format(r=r), envmap=white, envmap_intensity=1.0, outputs=rw.Outputs.of("hdr"))
-    return float(s.render().hdr()[0, 16, 16].mean())
-
-  surface, mirrored = pixel(0.0), pixel(0.25)
-  nov = np.cos(np.radians(70.0))
-  # The smooth lobe's albedo is Schlick's Fresnel at NoV: F0 + (1 - F0)(1 - NoV)^5 (F0 = 0: the
-  # black dielectric's own grazing reflection).
-  assert mirrored == pytest.approx(0.25 + 0.75 * (1.0 - nov) ** 5, abs=0.01)
-  assert surface == pytest.approx((1.0 - nov) ** 5, abs=0.01)
 
 
 # ---------------------------------------------------------------------------------------------

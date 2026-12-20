@@ -16,26 +16,41 @@ subset of the output frames and maps the ring and its events through CUDA IPC.
 from __future__ import annotations
 
 import dataclasses
+import math
+import os
 import subprocess
+import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal, Protocol
+from typing import IO, TYPE_CHECKING, Final, Literal, Protocol
 
-import warp as wp
-
-from raywarp.core.pipeline.platform.device import host_copy
+import numpy as np
 
 if TYPE_CHECKING:
+  import warp as wp
   from shape_extensions import IntVar
 
 type Codec = Literal["h264", "hevc"]
 # NV12 ring: (depth, frames, 3 H / 2, W) uint8.
 type Ring[D: IntVar, F: IntVar, H2: IntVar, W: IntVar] = wp.array[wp.uint8, [D, F, H2, W]]
 
+_CODECS: Final[frozenset[str]] = frozenset({"h264", "hevc"})
 # BT.709 code points (ITU-T H.273): colour_primaries, transfer_characteristics, matrix_coefficients.
 BT709: Final = 1
 # Chroma sample location type 1: center (the 2x2 mean of `colour.rgba_to_nv12`).
 CHROMA_CENTER: Final = 1
+_COLOR_FLAGS: Final = (
+  "-color_primaries",
+  "bt709",
+  "-color_trc",
+  "bt709",
+  "-colorspace",
+  "bt709",
+  "-color_range",
+  "tv",
+)
+_PIPE_BYTES: Final = 1024 * 1024
 
 
 @dataclasses.dataclass(frozen=True)
@@ -59,9 +74,20 @@ class Encoding:
   x264_preset: str = "veryfast"
   gop_seconds: float = 2.0
 
+  def __post_init__(self) -> None:
+    """Validates encoder parameters."""
+    if self.fps < 1:
+      raise ValueError(f"fps must be at least 1, got {self.fps}")
+    if self.codec not in _CODECS:
+      raise ValueError(f"codec must be 'h264' or 'hevc', got {self.codec!r}")
+    if not math.isfinite(self.bits_per_pixel) or self.bits_per_pixel <= 0:
+      raise ValueError(f"bits_per_pixel must be finite and positive, got {self.bits_per_pixel}")
+    if not math.isfinite(self.gop_seconds) or self.gop_seconds <= 0:
+      raise ValueError(f"gop_seconds must be finite and positive, got {self.gop_seconds}")
+
   def bitrate(self, height: int, width: int) -> int:
-    """Target bits per second of one (height, width) stream."""
-    return round(self.bits_per_pixel * height * width * self.fps)
+    """Target bits per second of one (height, width) stream (at least 1 kbps for x264/x265)."""
+    return max(1000, round(self.bits_per_pixel * height * width * self.fps))
 
   @property
   def gop(self) -> int:
@@ -80,30 +106,149 @@ class Encoder(Protocol):
     """Flushes and finalizes its files."""
     ...
 
+  def abort(self) -> None:
+    """Terminates subprocesses immediately on error without raising."""
+    ...
 
-def _run(cmd: list[str]) -> subprocess.Popen[bytes]:
-  # stdout: the encoder process's own stdout is its reply channel.
-  return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+
+_STDERR_LIMIT: Final = 8192
 
 
-def _finish(procs: Sequence[subprocess.Popen[bytes]]) -> None:
-  for p in procs:
-    if p.stdin is not None:
-      p.stdin.close()
-  failed = [p.args for p in procs if p.wait() != 0]
+@dataclasses.dataclass
+class _Ffmpeg:
+  """An ffmpeg subprocess paired with an unlinked temp file capturing its stderr."""
+
+  proc: subprocess.Popen[bytes]
+  stderr: IO[bytes]
+
+  def read_stderr(self, limit: int = _STDERR_LIMIT) -> str:
+    """The trailing `limit` bytes of captured stderr."""
+    try:
+      self.stderr.flush()
+      self.stderr.seek(0, os.SEEK_END)
+      size = self.stderr.tell()
+      self.stderr.seek(max(0, size - limit))
+      return self.stderr.read().decode("utf-8", errors="replace").strip()
+    except OSError:
+      return ""
+
+  def close_stderr(self) -> None:
+    """Closes the stderr capture file."""
+    try:
+      self.stderr.close()
+    except OSError:
+      pass
+
+  def terminate(self) -> None:
+    """Closes stdin, terminates/kills the process if still alive, and closes stderr."""
+    if self.proc.stdin is not None:
+      try:
+        self.proc.stdin.close()
+      except OSError:
+        pass
+    if self.proc.poll() is None:
+      self.proc.terminate()
+      try:
+        self.proc.wait(timeout=5.0)
+      except subprocess.TimeoutExpired:
+        self.proc.kill()
+        self.proc.wait()
+    else:
+      self.proc.wait()
+    self.close_stderr()
+
+
+def _run(cmd: list[str]) -> _Ffmpeg:
+  # stdout: the encoder process's own stdout is its reply channel; stderr goes to an unlinked file.
+  err = tempfile.TemporaryFile()
+  try:
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
+  except BaseException:
+    err.close()
+    raise
+  if sys.platform == "linux" and proc.stdin is not None:
+    try:
+      import fcntl  # noqa: PLC0415
+
+      fcntl.fcntl(proc.stdin.fileno(), getattr(fcntl, "F_SETPIPE_SZ", 1031), _PIPE_BYTES)
+    except OSError:
+      pass
+  return _Ffmpeg(proc, err)
+
+
+def _start_all(cmds: Sequence[list[str]]) -> list[_Ffmpeg]:
+  """Starts every ffmpeg command; terminates already-started ones if any launch fails."""
+  procs: list[_Ffmpeg] = []
+  try:
+    for cmd in cmds:
+      procs.append(_run(cmd))
+  except BaseException:
+    _abort_all(procs)
+    raise
+  return procs
+
+
+def _abort_all(procs: Sequence[_Ffmpeg]) -> None:
+  """Terminates every ffmpeg subprocess without raising."""
+  for item in procs:
+    item.terminate()
+
+
+def _write_pipe(procs: Sequence[_Ffmpeg], index: int, data: bytes | memoryview) -> None:
+  """Writes `data` to `procs[index]`'s stdin; on OSError terminates all and reports stderr."""
+  item = procs[index]
+  stdin = item.proc.stdin
+  assert stdin is not None
+  try:
+    stdin.write(data)
+  except OSError as e:
+    try:
+      stdin.close()
+    except OSError:
+      pass
+    try:
+      item.proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+      pass
+    err = item.read_stderr()
+    _abort_all(procs)
+    detail = f":\n{err}" if err else f" ({e})"
+    raise RuntimeError(f"ffmpeg exited early ({item.proc.args}){detail}") from None
+
+
+def _finish(procs: Sequence[_Ffmpeg]) -> None:
+  """Closes stdin on every process, waits for exit, and raises with captured stderr on failure."""
+  for item in procs:
+    if item.proc.stdin is not None:
+      try:
+        item.proc.stdin.close()
+      except OSError:
+        pass
+  failed: list[tuple[object, int, str]] = []
+  try:
+    for item in procs:
+      rc = item.proc.wait()
+      if rc != 0:
+        failed.append((item.proc.args, rc, item.read_stderr()))
+  finally:
+    for item in procs:
+      item.close_stderr()
   if failed:
-    raise RuntimeError(f"ffmpeg failed: {failed[0]}")
+    args, rc, err = failed[0]
+    detail = f":\n{err}" if err else ""
+    raise RuntimeError(f"ffmpeg failed (exit {rc}): {args}{detail}")
 
 
 def mux_command(path: Path, enc: Encoding) -> list[str]:
   """Ffmpeg reading an Annex B elementary stream on stdin, writing `path` (no re-encode) with
-  BT.709 limited-range tags in the stream headers."""
+  BT.709 limited-range tags in the stream headers and MP4 `colr` atom."""
   tags = (
     f"colour_primaries={BT709}:transfer_characteristics={BT709}:matrix_coefficients={BT709}"
     f":video_full_range_flag=0:chroma_sample_loc_type={CHROMA_CENTER}"
   )
   cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", enc.codec, "-framerate", str(enc.fps), "-i", "pipe:0"]
-  cmd += ["-c:v", "copy", "-bsf:v", f"{enc.codec}_metadata={tags}", "-movflags", "+faststart"]
+  cmd += ["-c:v", "copy", "-bsf:v", f"{enc.codec}_metadata={tags}", *_COLOR_FLAGS]
+  cmd += ["-movflags", "+faststart+write_colr"]
   return [*cmd, *(["-tag:v", "hvc1"] if enc.codec == "hevc" else []), str(path)]
 
 
@@ -111,31 +256,89 @@ def x264_command(path: Path, enc: Encoding, size: tuple[int, int], threads: int)
   """Ffmpeg encoding raw NV12 frames of `size` (height, width) from stdin with libx264 / libx265."""
   h, w = size
   rate = enc.bitrate(h, w)
-  cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "nv12", "-s", f"{w}x{h}"]
-  cmd += ["-framerate", str(enc.fps), "-i", "pipe:0", "-c:v", "libx264" if enc.codec == "h264" else "libx265"]
-  cmd += ["-preset", enc.x264_preset, "-b:v", str(rate), "-maxrate", str(2 * rate), "-bufsize", str(2 * rate)]
-  cmd += ["-g", str(enc.gop), "-bf", "0", "-threads", str(threads)]
-  cmd += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]
-  cmd += [f"-{'x264' if enc.codec == 'h264' else 'x265'}-params", f"chromaloc={CHROMA_CENTER}", "-movflags", "+faststart"]
+  cmd = [
+    "ffmpeg",
+    "-nostdin",
+    "-loglevel",
+    "error",
+    "-y",
+    "-f",
+    "rawvideo",
+    "-pix_fmt",
+    "nv12",
+    "-s",
+    f"{w}x{h}",
+    "-framerate",
+    str(enc.fps),
+    *_COLOR_FLAGS,
+    "-i",
+    "pipe:0",
+    "-c:v",
+    "libx264" if enc.codec == "h264" else "libx265",
+    "-preset",
+    enc.x264_preset,
+    "-b:v",
+    str(rate),
+    "-maxrate",
+    str(2 * rate),
+    "-bufsize",
+    str(2 * rate),
+    "-g",
+    str(enc.gop),
+    "-bf",
+    "0",
+    "-threads",
+    str(threads),
+    *_COLOR_FLAGS,
+    f"-{'x264' if enc.codec == 'h264' else 'x265'}-params",
+    f"chromaloc={CHROMA_CENTER}",
+    "-movflags",
+    "+faststart+write_colr",
+  ]
   return [*cmd, *(["-tag:v", "hvc1"] if enc.codec == "hevc" else []), str(path)]
 
 
-def nvenc_status(device: wp.Device, codec: Codec) -> str | None:
-  """None when NVENC can encode `codec` on `device`, else why not."""
+def _cap_int(caps: dict[object, object], *keys: str) -> int | None:
+  for key in keys:
+    val = caps.get(key)
+    if isinstance(val, int) and val > 0:
+      return val
+  return None
+
+
+def nvenc_status(
+  device: wp.Device,
+  codec: Codec,
+  frame_size: tuple[int, int] | None = None,
+) -> str | None:
+  """None when NVENC can encode `codec` (and `frame_size`, if given) on `device`, else why not."""
   if not device.is_cuda:
     return "not a CUDA device"
   try:
-    import PyNvVideoCodec as nvc
+    import PyNvVideoCodec as nvc  # noqa: PLC0415
   except ImportError as e:
     return f"PyNvVideoCodec not importable ({e})"
   except RuntimeError as e:  # its import raises when the driver's libnvidia-encode is missing
     return f"PyNvVideoCodec: {str(e).splitlines()[0]}"
+  get_caps = getattr(nvc, "GetEncoderCaps", None)
+  if not callable(get_caps):
+    return f"PyNvVideoCodec has no GetEncoderCaps on {device.name}"
   try:
-    caps = nvc.GetEncoderCaps(codec=codec)  # the first GPU's (multi-GPU: set CUDA_VISIBLE_DEVICES)
+    caps = get_caps(gpuid=device.ordinal, codec=codec)
   except Exception as e:  # noqa: BLE001  (the binding raises its own types: no NVENC on this GPU)
     return f"no NVENC {codec} on {device.name} ({e})"
-  if not caps or int(caps.get("num_encoder_engines", 1)) < 1:
+  if not isinstance(caps, dict) or not caps or int(caps.get("num_encoder_engines", 1)) < 1:
     return f"no NVENC {codec} on {device.name}"
+  if frame_size is not None:
+    h, w = frame_size
+    min_w = _cap_int(caps, "width_min", "min_width")
+    max_w = _cap_int(caps, "width_max", "max_width")
+    min_h = _cap_int(caps, "height_min", "min_height")
+    max_h = _cap_int(caps, "height_max", "max_height")
+    if (min_w is not None and w < min_w) or (max_w is not None and w > max_w):
+      return f"frame width {w} outside NVENC {codec} limits [{min_w or 0}, {max_w or 'inf'}]"
+    if (min_h is not None and h < min_h) or (max_h is not None and h > max_h):
+      return f"frame height {h} outside NVENC {codec} limits [{min_h or 0}, {max_h or 'inf'}]"
   return None
 
 
@@ -176,7 +379,8 @@ class NvencEncoder:
 
   def __init__(self, ring: Ring, frames: Sequence[int], paths: Sequence[Path], enc: Encoding) -> None:
     """Opens a session and a muxer per frame of `frames` (written to `paths`)."""
-    import PyNvVideoCodec as nvc
+    import PyNvVideoCodec as nvc  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
 
     device = ring.device
     h, w = ring.shape[2] * 2 // 3, ring.shape[3]
@@ -197,18 +401,24 @@ class NvencEncoder:
     }
     self.stream = wp.Stream(device)
     self.sessions = []
-    for path in paths:
-      try:
-        session = nvc.CreateEncoder(
-          w, h, "NV12", False, cudacontext=device.context, cudastream=self.stream.cuda_stream, **config
-        )
-      except Exception as e:
-        raise RuntimeError(
-          f"NVENC session for {path} failed ({e}). GeForce drivers allow a few concurrent sessions per "
-          "system (8 on recent drivers); record a mosaic (layout='mosaic') or fewer streams."
-        ) from e
-      self.sessions.append(session)
-    self.muxers = [_run(mux_command(p, enc)) for p in paths]
+    try:
+      for path in paths:
+        try:
+          session = nvc.CreateEncoder(
+            w, h, "NV12", False, cudacontext=device.context, cudastream=self.stream.cuda_stream, **config
+          )
+        except Exception as e:
+          hint = (
+            " (if opening many streams on a GeForce GPU, try layout='mosaic' or fewer streams)"
+            if "session" in str(e).lower() or len(paths) > 1
+            else ""
+          )
+          raise RuntimeError(f"NVENC {enc.codec} {w}x{h} session for {path} failed: {type(e).__name__}: {e}{hint}") from e
+        self.sessions.append(session)
+      self.muxers = _start_all([mux_command(p, enc) for p in paths])
+    except BaseException:
+      self.sessions.clear()
+      raise
     frame_bytes = ring.shape[2] * w
     base = int(ring.ptr or 0)  # an allocated ring's device address
     self.inputs = [
@@ -218,57 +428,96 @@ class NvencEncoder:
   def encode(self, slot: int, ready: wp.Event | None) -> None:
     """Each session encodes its frame of the slot; the sessions' copy stream is drained before the
     slot is released."""
+    import warp as wp  # noqa: PLC0415
+
     if ready is not None:
-      wp.synchronize_event(ready)
+      self.stream.wait_event(ready)
     for i, session in enumerate(self.sessions):
       self._send(i, _bitstream(session.Encode(self.inputs[slot][i])))
     wp.synchronize_stream(self.stream)
 
   def _send(self, i: int, data: bytes) -> None:
-    stdin = self.muxers[i].stdin
-    if data and stdin is not None:
-      stdin.write(data)
+    if data:
+      _write_pipe(self.muxers, i, data)
 
   def close(self) -> None:
     """Flushes every session (EndEncode) into its muxer and waits for the files."""
-    for i, session in enumerate(self.sessions):
-      self._send(i, _bitstream(session.EndEncode()))
-    self.sessions.clear()
+    try:
+      for i, session in enumerate(self.sessions):
+        self._send(i, _bitstream(session.EndEncode()))
+    except BaseException:
+      _abort_all(self.muxers)
+      raise
+    finally:
+      self.sessions.clear()
     _finish(self.muxers)
+
+  def abort(self) -> None:
+    """Releases sessions and terminates all muxer subprocesses."""
+    self.sessions.clear()
+    _abort_all(self.muxers)
 
 
 class X264Encoder:
-  """Device ring -> pinned host buffers on a copy stream, then one libx264 / libx265 process per
-  output frame of `frames` (a CPU-device ring is host memory already: no copy)."""
+  """Device ring -> single pinned host buffer on a copy stream, then one libx264 / libx265 process
+  per output frame of `frames` (a CPU-device ring is host memory already: no copy and no Warp)."""
 
-  def __init__(self, ring: Ring, frames: Sequence[int], paths: Sequence[Path], enc: Encoding, threads: int) -> None:
-    """Allocates the pinned buffers and starts an encoder process per frame of `frames` (`threads`
-    encoder threads each)."""
-    self.ring, self.frames = ring, list(frames)
-    cuda = ring.device.is_cuda
-    shape = (ring.shape[0], len(self.frames), ring.shape[2], ring.shape[3])
-    self.host = wp.empty(shape, dtype=wp.uint8, device="cpu", pinned=True) if cuda else None
-    self.host_np = host_copy(self.host) if self.host is not None else host_copy(ring)
-    self.copy_stream = wp.Stream(ring.device) if cuda else None
+  def __init__(
+    self,
+    ring: Ring | np.ndarray,
+    frames: Sequence[int],
+    paths: Sequence[Path],
+    enc: Encoding,
+    threads: int,
+  ) -> None:
+    """Allocates one pinned host slot (CUDA only) and starts an encoder process per frame of
+    `frames` (`threads` encoder threads each)."""
+    self.frames = list(frames)
+    if not self.frames:
+      raise ValueError("X264Encoder requires at least one frame")
+    self._start = self.frames[0]
+    self._stop = self._start + len(self.frames)
+    if self.frames != list(range(self._start, self._stop)):
+      raise ValueError(f"X264Encoder requires contiguous frame indices, got {self.frames}")
+    self._ring_wp: Ring | None = None
+    self.host: wp.array3d[wp.uint8] | None = None
+    self.copy_stream: wp.Stream | None = None
     size = (ring.shape[2] * 2 // 3, ring.shape[3])
-    self.procs = [_run(x264_command(p, enc, size, threads)) for p in paths]
+    if isinstance(ring, np.ndarray):
+      self.host_np = ring
+    else:
+      import warp as wp  # noqa: PLC0415
+
+      if ring.device.is_cuda:
+        self._ring_wp = ring
+        host_shape = (len(self.frames), ring.shape[2], ring.shape[3])
+        self.host = wp.empty(host_shape, dtype=wp.uint8, device="cpu", pinned=True)
+        self.host_np = np.asarray(self.host)
+        self.copy_stream = wp.Stream(ring.device)
+      else:
+        self.host_np = np.asarray(ring)
+    self.procs = _start_all([x264_command(p, enc, size, threads) for p in paths])
 
   def encode(self, slot: int, ready: wp.Event | None) -> None:
-    """Copies the slot's frames to pinned memory after `ready` (copy stream); pipes them to
-    ffmpeg."""
-    rows = range(len(self.frames))
-    if self.host is not None and self.copy_stream is not None and ready is not None:
-      self.copy_stream.wait_event(ready)
-      for i, f in enumerate(self.frames):
-        wp.copy(self.host[slot, i], self.ring[slot, f], stream=self.copy_stream)
+    """Copies the slot's contiguous frame slice to pinned memory after `ready` (copy stream);
+    pipes each frame to ffmpeg."""
+    if self._ring_wp is not None and self.host is not None and self.copy_stream is not None:
+      import warp as wp  # noqa: PLC0415
+
+      if ready is not None:
+        self.copy_stream.wait_event(ready)
+      wp.copy(self.host, self._ring_wp[slot, self._start : self._stop], stream=self.copy_stream)
       wp.synchronize_stream(self.copy_stream)
+      for i in range(len(self.frames)):
+        _write_pipe(self.procs, i, memoryview(self.host_np[i]))
     else:
-      rows = self.frames
-    for i, r in enumerate(rows):
-      stdin = self.procs[i].stdin
-      assert stdin is not None
-      stdin.write(memoryview(self.host_np[slot, r]))
+      for i, f in enumerate(self.frames):
+        _write_pipe(self.procs, i, memoryview(self.host_np[slot, f]))
 
   def close(self) -> None:
     """Closes the pipes and waits for the files."""
     _finish(self.procs)
+
+  def abort(self) -> None:
+    """Terminates all ffmpeg encoder subprocesses."""
+    _abort_all(self.procs)

@@ -28,7 +28,16 @@ import warp as wp
 from raywarp._base.named import construct_named, field_value
 from raywarp._base.types import LightType
 from raywarp.core.kernels.abi import structs as kernel_structs
-from raywarp.core.kernels.abi.output_layout import BUFFER_BITS, OUT_HDR_SQRT, BufferKind, FlowStatus, layout_of
+from raywarp.core.kernels.abi.output_layout import (
+  BUFFER_BITS,
+  OUT_HDR,
+  OUT_HDR_SQRT,
+  OUT_RGBA,
+  BufferKind,
+  FlowStatus,
+  OutputLayout,
+  layout_of,
+)
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.scene.images.colorspace import REC709_Y, ColorSpace
 from raywarp.scene.model.types import LightId
@@ -131,7 +140,7 @@ class RenderOutputs[NWorld: IntVar, NCam: IntVar, H: IntVar, W: IntVar]:
   indirect: Image3[NWorld, NCam, H, W] | None = None
   shadow: Image1[NWorld, NCam, H, W] | None = None
   luminance: Images[wp.uint8, NWorld, NCam, H, W] | Images[wp.float16, NWorld, NCam, H, W] | None = None
-  motion: Images[wp.vec2, NWorld, NCam, H, W] | None = None
+  motion: Images[wp.vec2, NWorld, NCam, H, W] | Images[wp.vec2h, NWorld, NCam, H, W] | None = None
   flow_status: Images[wp.uint8, NWorld, NCam, H, W] | None = None
   cameras: tuple[RenderOutputs[NWorld, int, int, int], ...] = ()
   _torch: dict[str, Tensor] = dataclasses.field(default_factory=dict, repr=False, compare=False)
@@ -358,24 +367,36 @@ class Buffers[NWorld: IntVar]:
     sizes: Sequence[tuple[int, int]],
     device: wp.Device,
     arrays: Mapping[str, AnyDeviceArray] | None = None,
+    skip_rgb: bool = False,
   ) -> None:
     """Allocates (or binds, `arrays`) the buffers of `outputs` for cameras of `sizes`
-    ((width, height) each) on `device`, and the kernels' table of them."""
-    self.layout = layout_of(outputs)
+    ((width, height) each) on `device`, and the kernels' table of them (`skip_rgb`: drop dead LR
+    `rgb` allocation when deferred display writes HR display outputs directly)."""
+    layout = layout_of(outputs)
+    if skip_rgb:
+      layout = OutputLayout(bits=layout.bits & ~OUT_RGBA, half=layout.half)
+    self.layout = layout
     self.device = device
     self.sizes = list(sizes)
+    if not self.sizes:
+      raise ValueError("Buffers requires at least one camera size")
     self.adr = [sum(w * h for w, h in self.sizes[:c]) for c in range(len(self.sizes))]
     total = sum(w * h for w, h in self.sizes)
     w0, h0 = self.sizes[0]
     self.shape = (nworld, len(self.sizes), h0, w0) if len(set(self.sizes)) == 1 else None
     self._flat = (nworld, total)
-    self._specs = {b.name: b for b in buffer_specs(outputs)}
+    specs = {b.name: b for b in buffer_specs(outputs)}
+    if skip_rgb and "rgb" in specs:
+      rgb_spec = specs["rgb"]
+      specs["rgb"] = dataclasses.replace(rgb_spec, on=False, view=None)
+    self._specs = specs
     self._bindable = self.bindable(outputs)
     self._own: dict[str, AnyDeviceArray] = {}
     self._struct: tuple[tuple[object, ...], kernel_structs.OutputArrays] | None = None
-    self.motion: Flat[wp.vec2, NWorld] | None = None
-    if outputs.motion is not None:
-      self.motion = wp.zeros(self._flat, dtype=wp.vec2, device=device)
+    self._has_motion = outputs.motion is not None
+    self._motion_half = outputs.motion is not None and outputs.motion.half
+    self._motion_dtype: type = wp.vec2h if self._motion_half else wp.vec2
+    self.motion: Flat[wp.vec2, NWorld] | Flat[wp.vec2h, NWorld] | None = None
     seg = outputs.seg is not None or outputs.semantic is not None
     wants = (kernel_structs.WANT_RGB if outputs.shaded else 0) | (kernel_structs.WANT_DEPTH if outputs.depth is not None else 0)
     self.wants = wants | (kernel_structs.WANT_SEG if seg else 0)
@@ -387,8 +408,11 @@ class Buffers[NWorld: IntVar]:
   @staticmethod
   def bindable(outputs: Outputs) -> frozenset[str]:
     """The names `bind` accepts for `outputs`: every requested output's ("rgb": the color in its
-    layout)."""
-    return frozenset(b.view for b in buffer_specs(outputs) if b.on and b.view is not None)
+    layout, "motion": image motion)."""
+    names = {b.view for b in buffer_specs(outputs) if b.on and b.view is not None}
+    if outputs.motion is not None and not outputs.motion.half:
+      names.add("motion")
+    return frozenset(names)
 
   def _buffer(self, spec: BufferSpec, arrays: Mapping[str, AnyDeviceArray]) -> AnyDeviceArray:
     """Buffer `spec`: a view of the caller's array in `arrays` (by its output's name), else an
@@ -441,11 +465,23 @@ class Buffers[NWorld: IntVar]:
       array = arrays.get(spec.view) if spec.on and spec.view is not None else None
       if array is not None:
         _check_alias(array, dtype=spec.dtype, shape=(self._flat[0], self._flat[1] * spec.channels), device=self.device)
+    if "motion" in arrays:
+      _check_alias(arrays["motion"], dtype=self._motion_dtype, shape=(self._flat[0], self._flat[1]), device=self.device)
 
   def _assign(self, arrays: Mapping[str, AnyDeviceArray]) -> None:
     """Points every buffer at its array in `arrays` (a view) or an own allocation, then rebuilds
     the output views."""
     self.flat: dict[BufferKind, AnyDeviceArray] = {name: self._buffer(spec, arrays) for name, spec in self._specs.items()}
+    if self._has_motion:
+      motion_arr = arrays.get("motion")
+      if motion_arr is not None:
+        self._own.pop("motion", None)
+        self.motion = _alias(motion_arr, self._motion_dtype, (self._flat[0], int(self._flat[1])), self.device)
+      else:
+        own_m = self._own.get("motion")
+        if own_m is None or not wp.types.types_equal(own_m.dtype, self._motion_dtype):
+          own_m = self._own["motion"] = wp.zeros(self._flat, dtype=self._motion_dtype, device=self.device)
+        self.motion = own_m
     self.bound = dict(arrays)
     self.outputs = self._views()
 
@@ -497,7 +533,8 @@ class Buffers[NWorld: IntVar]:
     out = kernel_structs.OutputArrays()
     out.table = self._table_of(tables)
     out.rows, out.row = self._flat
-    out.bits, out.half = self.layout.bits, self.layout.half
+    bits = self.layout.bits & ~(OUT_HDR | OUT_HDR_SQRT) if tables.skip_hdr else self.layout.bits
+    out.bits, out.half = bits, self.layout.half
     # The buffers the table points to stay referenced by their owners (`flat`, the bound arrays).
     self._struct = (key, out)
     return out
@@ -536,6 +573,8 @@ class OutputTables:
     world_skip: worlds left untouched.
     semantic_id, semantic_flex: the class id table and the deformables' class (semantic buffer).
     shadow_light: the shadow output's light.
+    skip_hdr: True when locked inline auto-exposure (`skip_display == 2`) bypasses internal HDR
+      writes (masks `OUT_HDR | OUT_HDR_SQRT` off `OutputArrays.bits`).
   """
 
   segment_id: wp.array[int, [int, int]]
@@ -544,6 +583,7 @@ class OutputTables:
   semantic_id: wp.array[int, [int, int]]
   semantic_flex: int
   shadow_light: LightId
+  skip_hdr: bool = False
 
 
 def shadow_light[S](scene: GpuScene[S], shadow: ShadowOutput | None) -> LightId:
@@ -561,9 +601,11 @@ def shadow_light[S](scene: GpuScene[S], shadow: ShadowOutput | None) -> LightId:
   light, n = shadow.light, scene.nlight
   if n == 0:
     raise ValueError("outputs.shadow needs a scene with at least one light")
+  if isinstance(light, bool):
+    raise TypeError(f"outputs.shadow.light must be 'sun', 'strongest', or a non-negative int, got bool ({light!r})")
   if isinstance(light, int):
-    if light >= n:
-      raise ValueError(f"outputs.shadow.light {light} is out of range: the scene has {n} lights")
+    if not 0 <= light < n:
+      raise ValueError(f"outputs.shadow.light {light} is out of range [0, {n})")
     return LightId(light)
   tables = {**scene.tables, **scene.binding.slots(None)}
   env = scene.environment

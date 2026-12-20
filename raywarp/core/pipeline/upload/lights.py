@@ -42,6 +42,7 @@ from raywarp._base.types import SPOT_INNER_FRACTION, LightShape, LightType
 from raywarp.core.pipeline.gpu_scene.gpu_scene import EnvSuns, GpuHeadlight
 from raywarp.core.pipeline.upload.reporting import report_mask
 from raywarp.core.shade.lights.ies import IesLights
+from raywarp.core.shade.lights.portals import HostPortals
 from raywarp.scene.lighting import ies_profile
 from raywarp.scene.lighting.blackbody import scaled_colors
 from raywarp.scene.model.lights import IES_MODES, MAX_ANGLE_DEG, Environments, Lights
@@ -185,8 +186,8 @@ def _sizes(lights: Lights, k: _Kinds) -> dict[str, Column[np.float64]]:
   zero = np.zeros(len(lights))
   return {
     "radius": np.where(k.sphere | k.disk | k.cylinder, lights.radius, zero),
-    "width": np.where(k.rect, lights.width, zero),
-    "height": np.where(k.rect, lights.height, zero),
+    "width": np.where(k.rect | (np.asarray(lights.kind, np.int64) == int(LightKind.PORTAL)), lights.width, zero),
+    "height": np.where(k.rect | (np.asarray(lights.kind, np.int64) == int(LightKind.PORTAL)), lights.height, zero),
     "length": np.where(k.cylinder, lights.length, zero),
     "angle": np.where(k.distant, np.asarray(lights.angle, np.float64) * _DEG_TO_RAD, zero),
   }
@@ -325,31 +326,51 @@ class LightInfo:
   sun_disc: bool
   has_ies: bool
   visible_lights: bool
+  has_textured_lights: bool = False
 
 
 @dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
 class DisplayLights:
-  """The CAMERA / AMBIENT rows of a host light table, summed (`LightKind`).
+  """The CAMERA / AMBIENT / PORTAL rows of a host light table (`LightKind`).
 
   Attributes:
     headlight: the camera headlight (off without a CAMERA row).
     ambient: constant ambient radiance (zero without an AMBIENT row).
+    portals: rectangular window/skylight portals (`UsdLuxPortalLight`).
   """
 
   headlight: GpuHeadlight
   ambient: tuple[float, float, float]
+  portals: HostPortals = dataclasses.field(default_factory=HostPortals.empty)
 
 
 def split_display(lights: DerivedLights) -> tuple[DerivedLights, DisplayLights]:
-  """(the emitters of a host light table, its display lights): CAMERA / AMBIENT rows are no
-  emitters (no position, no light slot)."""
+  """(the emitters of a host light table, its display lights and portals): CAMERA / AMBIENT /
+  PORTAL rows are not direct emitter slots."""
   kind = np.asarray(lights.kind, np.int64)
-  camera, ambient = kind == int(LightKind.CAMERA), kind == int(LightKind.AMBIENT)
-  display = camera | ambient
+  camera, ambient, portal = (
+    kind == int(LightKind.CAMERA),
+    kind == int(LightKind.AMBIENT),
+    kind == int(LightKind.PORTAL),
+  )
+  non_emitter = camera | ambient | portal
   radiance = np.asarray(lights.radiance, np.float64).reshape(-1, 3)
   head = GpuHeadlight(active=True, color=_rgb_sum(radiance[camera])) if np.any(camera) else GpuHeadlight(active=False)
-  emitters = lights.take(np.flatnonzero(~display)) if np.any(display) else lights
-  return emitters, DisplayLights(headlight=head, ambient=_rgb_sum(radiance[ambient]))
+  if np.any(portal):
+    px = np.asarray(lights.xform[portal], np.float32)
+    pw = np.asarray(lights.width[portal], np.float32)
+    ph = np.asarray(lights.height[portal], np.float32)
+    host_portals = HostPortals(
+      center=np.ascontiguousarray(px[:, :, 3]),
+      axis_x=np.ascontiguousarray(px[:, :, 0]),
+      axis_y=np.ascontiguousarray(px[:, :, 1]),
+      normal=np.ascontiguousarray(-px[:, :, 2]),
+      half=np.ascontiguousarray(np.stack([0.5 * pw, 0.5 * ph], axis=1)),
+    )
+  else:
+    host_portals = HostPortals.empty()
+  emitters = lights.take(np.flatnonzero(~non_emitter)) if np.any(non_emitter) else lights
+  return emitters, DisplayLights(headlight=head, ambient=_rgb_sum(radiance[ambient]), portals=host_portals)
 
 
 def _rgb_sum(rows: Rows[np.float64, 3]) -> tuple[float, float, float]:
@@ -489,6 +510,7 @@ def light_arrays(lights: DerivedLights) -> tuple[dict[str, LightRows], LightInfo
     sun_disc=bool(np.any(distant & (bulb > 0.0) & cast_shadow)),
     has_ies=bool(np.any(_profiled(lights))),
     visible_lights=bool(len(visible_lights(lights))),
+    has_textured_lights=bool(np.any(np.asarray(lights.texture, np.int32) >= 0)),
   )
 
 
@@ -562,6 +584,5 @@ def report_lights(lights: DerivedLights, report: LoadReport) -> None:
   for name, mask in (
     ("gpu.light.shaping_focus", np.asarray(lights.focus) > 0.0),
     ("gpu.light.diffuse_specular_multipliers", multipliers),
-    ("gpu.light.texture", np.asarray(lights.texture) >= 0),
   ):
     report_mask(report.drop, name, mask, example=lambda i: lights.paths[i])

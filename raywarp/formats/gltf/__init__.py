@@ -12,7 +12,8 @@ scene = rw.formats.gltf.scene("DamagedHelmet.glb", lighting=rw.Lighting.studio()
 * Conversion: `raywarp.formats.gltf.to_usd` (meshes, PBR materials and their KHR extensions,
   lights, cameras, instancing; what is not converted is listed there).
 
-Needs the `gltf` extra (`pip install "raywarp[gltf]"`: pygltflib and the `usd` extra).
+Direct `load` / `scene` need only Pillow (no `pygltflib` or `usd` extra); `stage` needs the
+`usd` extra (`pip install "raywarp[usd]"`).
 """
 
 from raywarp.formats.gltf.api import load as load

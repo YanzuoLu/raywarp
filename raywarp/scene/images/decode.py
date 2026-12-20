@@ -3,7 +3,8 @@
 Images are stored upload-ready: 1, 2 or 4 channels (RGB is padded to RGBA, the layouts GPU
 textures accept), uint8 for 8-bit files (sRGB or linear, as stored), float32 for HDR files (sun
 discs overflow float16) and float16 for float arrays given directly (float32 when a value
-overflows float16). Decoding happens in two passes
+overflows float16). A UDIM tile set (`UdimSet`) is one atlas image in its tiles' type. Decoding
+happens in two passes
 so that no image is held twice: a header pass gives every image's final size and the blob
 layout, then a thread pool decodes each image and copies it into the in-memory blob or writes it
 to the cache file (`os.pwrite`). One decoder per format: Pillow (8-bit formats), `hdr`
@@ -36,6 +37,7 @@ _F16_MAX: Final = 65504.0
 _GREY_NDIM: Final = 2
 _COLOR_NDIM: Final = 3
 _RGB: Final = 3
+_RGBA: Final = 4
 _GREY_ALPHA: Final = 2
 
 # How a `Derived` image stores its values: 8-bit sRGB color (alpha linear), 8-bit linear clipped
@@ -69,23 +71,63 @@ class Derived:
   size: tuple[int, int] | None = None
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class UdimSet:
+  """A UDIM texture set as one atlas image (decoded lazily, like a file).
+
+  Tile 1001 + u + 10 v covers the UV square [u, u + 1] x [v, v + 1]; the atlas lays the tiles out
+  as a `cols` x `rows` grid (tile (u, v) at column u, row v counted from the bottom: the image's
+  v axis), so that the atlas read at (u / cols, v / rows) is the set read at (u, v). Every tile is
+  stored at the first tile's size, downscaled by the one power of two that fits the whole atlas
+  within the size limit; grid cells without a tile hold `fill`. The atlas has the first tile's
+  stored channels and pixel type (8-bit, float16 or float32: the tiles share the template's
+  format).
+
+  Attributes:
+    template: the set's anchored file template (`<UDIM>` in it): its name in reports and tables.
+    tiles: ((u, v), file) per tile found, at least one.
+    fill: rgba of the empty grid cells, in the stored values' units ([0, 1] for 8-bit); not
+      part of the set's identity (no UV reads those cells: two readers of a set share one atlas).
+  """
+
+  template: str
+  tiles: tuple[tuple[tuple[int, int], str], ...]
+  fill: tuple[float, float, float, float] = dataclasses.field(compare=False)
+
+  def __post_init__(self) -> None:
+    """Checks the tiles (ValueError: none, or a negative tile index)."""
+    if not self.tiles:
+      raise ValueError(f"UdimSet {self.template!r}: no tile")
+    if min(min(uv) for uv, _ in self.tiles) < 0:
+      raise ValueError(f"UdimSet {self.template!r}: tile indices must be non-negative")
+
+  @property
+  def grid(self) -> tuple[int, int]:
+    """(cols, rows) of the atlas."""
+    return 1 + max(u for (u, _), _ in self.tiles), 1 + max(v for (_, v), _ in self.tiles)
+
+
 @dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
 class ImageSource:
-  """An image to decode: a file path, an array or a `Derived` image, and the size limit."""
+  """An image to decode: a file path, an array, a `Derived` image or a `UdimSet`, and the size
+  limit."""
 
   path: str = ""
   array: Array | None = dataclasses.field(default=None, compare=False, hash=False)
   max_size: int | None = None
   transfer: Transfer = "srgb"  # the 8-bit color channels' encoding (mips filter in linear)
   derived: Derived | None = None
+  udim: UdimSet | None = None
 
   @property
   def name(self) -> str:
-    """The image's source for reports: its path, `<derived:a+b>` or `<array>`."""
+    """The image's source for reports: its path, `<derived:a+b>`, a UDIM template or `<array>`."""
     if self.path:
       return self.path
     if self.derived is not None:
       return "<derived:" + "+".join(d.path for d in self.derived.sources) + ">"
+    if self.udim is not None:
+      return self.udim.template
     return "<array>"
 
 
@@ -199,6 +241,8 @@ def probe_bytes(source: ImageSource) -> int:
   the file's size: a file that changes during the build is not accounted for."""
   if source.derived is not None:
     return max((probe_bytes(s) for s in source.derived.sources), default=0)
+  if source.udim is not None:  # the first tile's header
+    return _file_bytes(source.udim.tiles[0][1], None)
   if not source.path:
     return 0
   return _file_bytes(source.path, None)
@@ -206,7 +250,15 @@ def probe_bytes(source: ImageSource) -> int:
 
 # Pillow grey modes wider than 8 bits -> the scale of their values to [0, 1] (16-bit PNGs open as
 # "I;16" or "I"; "F" holds floats).
-_WIDE_GREY: Final = {"I;16": 1.0 / 65535.0, "I;16B": 1.0 / 65535.0, "I;16L": 1.0 / 65535.0, "I": 1.0 / 65535.0, "F": 1.0}
+_WIDE_GREY: Final = {
+  "I;16": 1.0 / 65535.0,
+  "I;16B": 1.0 / 65535.0,
+  "I;16L": 1.0 / 65535.0,
+  "I;16S": 1.0 / 65535.0,
+  "I;16N": 1.0 / 65535.0,
+  "I": 1.0 / 65535.0,
+  "F": 1.0,
+}
 # Channel counts an array image may have (3 is padded to 4).
 _ARRAY_CHANNELS: Final = (1, 2, 3, 4)
 # Working bytes per source texel of a decode, before the stored top level exists (measured with
@@ -224,13 +276,17 @@ _WIDE_GREY_WORK: Final = 24
 _ARRAY_WORK_PER_CHANNEL: Final = 8
 
 
-def _pil_channels(mode: str) -> tuple[int, str]:
+def _pil_channels(mode: str, has_trns: bool = False) -> tuple[int, str]:
   """(stored channels, Pillow mode to convert to) of a Pillow image mode."""
-  if mode in ("L", "1") or mode in _WIDE_GREY:
+  if mode in _WIDE_GREY:
+    return 1, "L"
+  if mode == "L" and has_trns:
+    return 2, "LA"
+  if mode in ("L", "1"):
     return 1, "L"
   if mode in ("LA", "La"):
     return 2, "LA"
-  if mode in ("RGBA", "RGBa", "P", "PA"):
+  if mode in ("RGBA", "RGBa", "P", "PA") or (mode == "RGB" and has_trns):
     return 4, "RGBA"
   return 4, "RGB"  # RGB, CMYK, YCbCr, LAB, HSV: padded to RGBA
 
@@ -304,12 +360,35 @@ def _probe_file(source: ImageSource, data: bytes | None) -> ImageInfo:
     data = files.read(path)  # Pillow opens file paths only
   with Image.open(io.BytesIO(data) if data is not None else path) as im:
     w, h = im.size
-    channels, _ = _pil_channels(im.mode)
-    work = _WIDE_GREY_WORK if im.mode in _WIDE_GREY else _PIL_WORK_PER_CHANNEL * max(channels, len(im.getbands()))
-  info = _scaled(w, h, channels, pixel=PixelType.U8, max_size=source.max_size, work_per_texel=work, file_bytes=size)
-  if info.factor > 1 and _numpy_reduce(source.transfer, channels):
+    has_trns = "transparency" in im.info
+    channels, _ = _pil_channels(im.mode, has_trns)
+    wide = im.mode in _WIDE_GREY
+    work = _WIDE_GREY_WORK if wide else _PIL_WORK_PER_CHANNEL * max(channels, len(im.getbands()))
+  pixel = PixelType.F32 if wide else PixelType.U8
+  info = _scaled(w, h, channels, pixel=pixel, max_size=source.max_size, work_per_texel=work, file_bytes=size)
+  if not wide and info.factor > 1 and _numpy_reduce(source.transfer, channels):
     return dataclasses.replace(info, decode_work=info.decode_work + mips.reduce_u8_work(w, h, channels))
   return info
+
+
+def _probe_udim(source: ImageSource, udim: UdimSet) -> ImageInfo:
+  """The layout of a UDIM atlas from its first tile's header: the grid of tiles at that tile's
+  size, downscaled by the power of two that fits the atlas within `source.max_size`."""
+  first = _probe_file(ImageSource(path=udim.tiles[0][1], transfer=source.transfer), None)
+  cols, rows = udim.grid
+  factor = _reduction(cols * first.width, rows * first.height, source.max_size)
+  reduce_work = (
+    mips.reduce_u8_work(first.width, first.height, first.channels)
+    if factor > 1 and first.pixel == PixelType.U8 and _numpy_reduce(source.transfer, first.channels)
+    else 0
+  )
+  return dataclasses.replace(
+    first,
+    width=cols * ceil_div(first.width, factor),
+    height=rows * ceil_div(first.height, factor),
+    factor=factor,
+    decode_work=first.decode_work * cols * rows + reduce_work,
+  )
 
 
 def probe(source: ImageSource, data: bytes | None = None) -> ImageInfo:
@@ -321,7 +400,11 @@ def probe(source: ImageSource, data: bytes | None = None) -> ImageInfo:
   if source.derived is not None:
     return _probe_derived(source.derived)
   try:
+    if source.udim is not None:
+      return _probe_udim(source, source.udim)
     return _probe_file(source, data)
+  except ImportError:
+    raise
   except Exception as e:  # noqa: BLE001 (any unreadable file becomes a reported 1x1 fallback)
     return _failed(f"{type(e).__name__}: {e}")
 
@@ -399,6 +482,8 @@ def _decode_pixels(source: ImageSource, info: ImageInfo, data: bytes | None = No
     d = source.derived
     inputs = [decode_linear(src, info.width, info.height) for src in d.sources]
     return encode(np.asarray(d.fn(inputs), np.float32), d.encoding, d.channels)
+  if source.udim is not None:
+    return _decode_udim(source, source.udim, info)
   if source.array is not None:
     a = np.asarray(source.array)
     a = a[..., None] if a.ndim == _GREY_NDIM else a
@@ -411,6 +496,75 @@ def _decode_pixels(source: ImageSource, info: ImageInfo, data: bytes | None = No
   if suffix in EXR_EXTENSIONS:
     return mips.box_reduce(exr.decode(source.path), info.factor)
   return _decode_pil(info, data if data is not None else (read_file(source)[0] or b""), transfer=source.transfer)
+
+
+def _decode_udim(source: ImageSource, udim: UdimSet, info: ImageInfo) -> Array:
+  """The (height, width, channels) atlas of a UDIM set in the stored type of `info` (`UdimSet`):
+  each tile decoded at the atlas' downscale, resampled bilinearly when its size differs from the
+  first tile's, its channels and dtype fitted to the atlas' (RGB gains an opaque alpha, grey is
+  broadcast, uint8 <-> float rescaled by 255)."""
+  cols, rows = udim.grid
+  tw, th = info.width // cols, info.height // rows
+  dtype = PIXEL_DTYPES[info.pixel]
+  rgba = np.asarray(udim.fill, np.float64)
+  fill = rgba if info.channels == _RGBA else (rgba[[0, 3]] if info.channels == _GREY_ALPHA else rgba[:1])
+  out = np.empty((info.height, info.width, info.channels), dtype)
+  out[:] = np.clip(np.round(fill * 255.0), 0, 255) if dtype == np.uint8 else fill
+  for (u, v), path in udim.tiles:
+    tile_source = ImageSource(path=path, max_size=max(tw, th), transfer=source.transfer)
+    data = read_file(tile_source)[0]
+    tile_info = _probe_file(tile_source, data)
+    tile = _decode_pixels(tile_source, tile_info, data)
+    if tile.shape[:2] != (th, tw):
+      tile = _resize_bilinear(tile, tw, th)
+    top = (rows - 1 - v) * th
+    out[top : top + th, u * tw : (u + 1) * tw] = _fit_channels(tile, info.channels, dtype)
+  return out
+
+
+def _resize_bilinear(tile: Array, width: int, height: int) -> Array:
+  """Resamples (h, w, c) `tile` to (height, width, c) with texel-centre bilinear interpolation
+  without premultiplying alpha (safe for channel-packed data and float tiles)."""
+  h, w = tile.shape[:2]
+  src = tile.astype(np.float32, copy=False)
+  fy = np.clip((np.arange(height).astype(np.float32) + 0.5) * (h / height) - 0.5, 0.0, h - 1.0)
+  fx = np.clip((np.arange(width).astype(np.float32) + 0.5) * (w / width) - 0.5, 0.0, w - 1.0)
+  y0 = np.floor(fy).astype(np.intp)
+  x0 = np.floor(fx).astype(np.intp)
+  y1 = np.minimum(y0 + 1, h - 1)
+  x1 = np.minimum(x0 + 1, w - 1)
+  wy = (fy - y0)[:, None, None]
+  wx = (fx - x0)[None, :, None]
+  yi0, yi1 = y0[:, None], y1[:, None]
+  xi0, xi1 = x0[None, :], x1[None, :]
+  top = src[yi0, xi0] * (1.0 - wx) + src[yi0, xi1] * wx
+  bot = src[yi1, xi0] * (1.0 - wx) + src[yi1, xi1] * wx
+  out = top * (1.0 - wy) + bot * wy
+  if tile.dtype == np.uint8:
+    return np.clip(np.round(out), 0.0, 255.0).astype(np.uint8)
+  return out.astype(tile.dtype, copy=False)
+
+
+def _fit_channels(tile: Array, channels: int, dtype: np.dtype) -> Array:
+  """A decoded tile (h, w, c) as `channels` channels of `dtype` (a tile of another layout than
+  its set's first): grey broadcast to RGB, a missing alpha opaque, color read as its first
+  channel for a grey atlas, and uint8 <-> float rescaled by 1/255 / 255."""
+  c = tile.shape[2]
+  if c != channels:
+    opaque = np.full_like(tile[..., :1], 255 if tile.dtype == np.uint8 else 1.0)
+    color = np.repeat(tile[..., :1], 3, axis=2) if c <= _GREY_ALPHA else tile[..., :3]
+    alpha = tile[..., c - 1 :] if c in (_GREY_ALPHA, _RGBA) else opaque
+    tile = np.concatenate([color, alpha], axis=2)  # RGBA
+    tile = tile if channels == _RGBA else (tile[..., [0, 3]] if channels == _GREY_ALPHA else tile[..., :1])
+  if tile.dtype == dtype:
+    return tile
+  if tile.dtype == np.uint8:
+    return (tile.astype(np.float32) * (1.0 / 255.0)).astype(dtype, copy=False)
+  if dtype == np.uint8:
+    return np.clip(np.round(tile.astype(np.float32, copy=False) * 255.0), 0.0, 255.0).astype(np.uint8)
+  if dtype == np.float16:
+    return np.clip(tile, -_F16_MAX, _F16_MAX).astype(np.float16)
+  return tile.astype(dtype, copy=False)
 
 
 def _numpy_reduce(transfer: mips.Transfer, channels: int) -> bool:
@@ -433,12 +587,17 @@ def _decode_pil(info: ImageInfo, data: bytes, *, transfer: mips.Transfer) -> Arr
     target = (info.width, info.height)
     if info.factor > 1 and im.format == "JPEG" and transfer == "linear":
       im.draft(im.mode, target)  # DCT-domain downscale: nearly free (averages the codes: data only)
-    _, mode = _pil_channels(im.mode)
+    _, mode = _pil_channels(im.mode, "transparency" in im.info)
     if im.mode in _WIDE_GREY:
-      # 16-bit / 32-bit grey (roughness, height maps): Pillow's convert("L") clips at 255 instead
-      # of rescaling; scale the full range to 8 bits.
-      grey = np.asarray(im, np.float64) * _WIDE_GREY[im.mode]
-      im = Image.fromarray((np.clip(grey, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8), "L")
+      # 16-bit / 32-bit grey (height, displacement, roughness maps): keep full precision as float32
+      # (integer modes scaled to [0, 1]; "F" kept as stored).
+      scale = _WIDE_GREY[im.mode]
+      if scale == 1.0:
+        grey = np.asarray(im, np.float32)
+      else:
+        grey = np.clip(np.asarray(im, np.float64) * scale, 0.0, 1.0).astype(np.float32)
+      pixels = grey[..., None]
+      return mips.box_reduce(pixels, info.factor) if info.factor > 1 else pixels
     if im.mode != mode:
       im = im.convert(mode)
     if im.size != target and _numpy_reduce(transfer, len(im.getbands())):
@@ -484,6 +643,8 @@ def decode_base(source: ImageSource, info: ImageInfo, data: bytes | None = None)
   if not error:
     try:
       base = _stored(_decode_pixels(source, info, data), shape, dtype)
+    except ImportError:
+      raise
     except Exception as e:  # noqa: BLE001 (any decode failure becomes a reported mid-grey image)
       error = f"{type(e).__name__}: {e}"
   if base is None:

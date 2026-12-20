@@ -306,7 +306,7 @@ class RaywarpRenderer(BaseRenderer):
       # Allocate/convert on the consumer stream: temporary tensor storage remains valid
       # until the reset kernel completes, even when Isaac and Warp use different streams.
       with torch.cuda.stream(stream) if stream is not None else nullcontext():
-        ids = _warp_view(env_ids.to(dtype=torch.int32).contiguous(), wp.int32, "Isaac reset ids")
+        ids = _warp_view(env_ids.reshape(-1).to(dtype=torch.int32).contiguous(), wp.int32, "Isaac reset ids")
         self.cameras.reset(render_data, ids)
     else:
       self.cameras.reset(render_data, env_ids)

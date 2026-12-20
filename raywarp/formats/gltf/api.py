@@ -1,13 +1,13 @@
 """`rw.formats.gltf.scene` / `load` / `stage`: glTF 2.0 (.gltf / .glb) -> GpuScene / Scene / USD
 stage.
 
-One path: the glTF converts to a USD stage (`to_usd.convert`: UsdPreviewSurface, UsdLux, instancers)
-that the USD importer reads (`rw.formats.usd.load`), so a glTF asset renders exactly as its USD
-conversion does in every renderer of a comparison. With a cache, the conversion is kept under
-`<cache dir>/gltf/<name>-<digest>/` keyed by the content of the glTF and every file it references
-plus the converter's code (a changed texture or converter converts again; renaming or moving the
-asset does not), and the stage's host scene goes through the `.rayw` cache next to it. Without
-one, the conversion lives in a temporary directory for the duration of the read.
+`load` and `scene` read the glTF directly into Raywarp's OpenPBR `SceneBuilder` (`to_scene.read`),
+preserving OpenPBR transmission/volume/sheen/specular/anisotropy, orthographic cameras and
+strip/fan meshes without a lossy USD round-trip. With a cache, `load` writes a `.rayw` file under
+`<cache dir>/<stem>-<key>.rayw` keyed by the source path, options, converter code and library
+versions (matching `rw.formats.usd.load`, with freshness checked by parallel stat on dependencies).
+`stage` exports a content-addressed USD stage under `<cache dir>/gltf/<name>-<digest>/` via
+`to_usd.convert` for USD workflows.
 """
 
 from __future__ import annotations
@@ -18,6 +18,8 @@ import hashlib
 import os
 import shutil
 import tempfile
+import time
+import typing
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
@@ -25,16 +27,18 @@ from raywarp.cache import paths as cache_paths
 from raywarp.cache.code_version import code_digest
 from raywarp.core.pipeline.upload.build import upload
 from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOptions
-from raywarp.formats.usd import api as usd_api
-from raywarp.formats.usd.options import DEFAULT_OPTIONS, Options
+from raywarp.scene.images import blob
 from raywarp.scene.model import rayw
+from raywarp.scene.model.scene import Scene
 
 if TYPE_CHECKING:
   import warp as wp
 
   from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
   from raywarp.scene.lighting.rig import Lighting
-  from raywarp.scene.model.scene import Scene
+
+# Third-party libraries whose versions enter the direct glTF `.rayw` cache key.
+_GLTF_LIBRARIES: Final = ("Pillow", "numpy")
 
 # The converted stage's file name inside its directory (textures/ next to it).
 STAGE_FILE: Final = "scene.usdc"
@@ -43,6 +47,8 @@ _PACKAGE: Final = Path(__file__).parent
 
 # The file suffixes of a glTF 2.0 asset (JSON or binary).
 _SUFFIXES: Final = (".gltf", ".glb")
+# Streaming read chunk size [bytes] for `content_digest`.
+_DIGEST_CHUNK: Final = 1 << 20
 
 
 def _source(source: str | os.PathLike[str]) -> Path:
@@ -66,14 +72,19 @@ def converter_digest() -> str:
 def content_digest(source: str | os.PathLike[str]) -> str:
   """The digest of a glTF's content: the document, every file it references (missing ones by name)
   and the converter's code."""
-  from raywarp.formats.gltf.reader import Gltf  # noqa: PLC0415  # pygltflib on use
+  from raywarp.formats.gltf.reader import Gltf  # noqa: PLC0415  # defer Pillow import on use
 
   path = Path(source)
   digest = hashlib.blake2b(converter_digest().encode(), digest_size=16)
   for file in Gltf(path).files():
     name = os.path.relpath(file, path.parent)
     digest.update(f"{name}\0".encode())
-    digest.update(file.read_bytes() if file.is_file() else b"\0missing")
+    if file.is_file():
+      with file.open("rb") as fh:
+        while chunk := fh.read(_DIGEST_CHUNK):
+          digest.update(chunk)
+    else:
+      digest.update(b"\0missing")
   return digest.hexdigest()
 
 
@@ -110,61 +121,94 @@ def stage(
 
 
 def _convert(source: Path, out: Path) -> None:
-  """The glTF -> USD conversion (pxr and pygltflib imported on use)."""
+  """The glTF -> USD conversion (pxr imported on use)."""
   from raywarp.formats.gltf.to_usd import convert  # noqa: PLC0415
 
   convert(source, out)
+
+
+def _read_direct(source: Path, *, options: SceneOptions):
+  """Direct glTF -> SceneBuilder read (`to_scene.read`)."""
+  from raywarp.formats.gltf.to_scene import read  # noqa: PLC0415
+
+  return read(source, options=options)
+
+
+def _gltf_cache_key(source: Path, *, options: SceneOptions, mips: bool) -> rayw.CacheKey:
+  """The `.rayw` cache key for direct glTF loading of `source`."""
+  return rayw.CacheKey(
+    adapter="gltf",
+    source=os.path.abspath(os.fspath(source)),
+    options={"max_texture_size": options.max_texture_size, "mips": mips},
+    code=f"gltf-{converter_digest()[:16]}",
+    libraries=rayw.installed_versions(*_GLTF_LIBRARIES),
+  )
+
+
+def _check_arguments(options: SceneOptions, *, threads: int | None, verify: rayw.Verify) -> None:
+  """Validates `load` / `scene` arguments before reading."""
+  if not isinstance(options, SceneOptions):
+    raise TypeError(f"options must be a rw.SceneOptions, got {type(options).__module__}.{type(options).__name__}")
+  blob.worker_count(threads)
+  if verify not in typing.get_args(rayw.Verify.__value__):
+    raise ValueError(f"verify must be one of {list(typing.get_args(rayw.Verify.__value__))}, got {verify!r}")
 
 
 def load(  # noqa: PLR0913  # the source and keyword-only options
   source: str | os.PathLike[str],
   *,
   options: SceneOptions = DEFAULT_SCENE_OPTIONS,
-  adapter: Options = DEFAULT_OPTIONS,
   lighting: Lighting | None = None,
   cache: str | os.PathLike[str] | bool | None = True,  # a location, True (the cache directory) or None
   mips: bool = False,
   threads: int | None = None,
   verify: rayw.Verify = "files",
 ) -> Scene:
-  """Loads a glTF 2.0 file as a host Scene: its USD conversion read by `rw.formats.usd.load`.
+  """Loads a glTF 2.0 file directly into a canonical OpenPBR host `Scene` (with `.rayw` caching
+  matching `rw.formats.usd.load`).
 
   Args:
     source: the .gltf / .glb file.
     options: the options every adapter shares (`rw.SceneOptions`).
-    adapter: the USD options of the converted stage's read (`raywarp.formats.usd.Options`).
     lighting: lights, ambient, environment maps and headlight added to the asset's.
-    cache: cache directory, True (the default: the cache directory, as `rw.formats.usd.load`; no
-      cache when $RAYWARP_CACHE_DIR is empty) or None (no cache: the conversion is temporary).
-      Holds the conversion (`stage`) and the `.rayw` host scene.
+    cache: cache directory, a `.rayw` file path, True (the default: the cache directory, as
+      `rw.formats.usd.load`; no cache when $RAYWARP_CACHE_DIR is empty) or None (no cache).
     mips: store full mip chains in the scene.
     threads: image decode threads.
-    verify: what a cached scene's freshness compares besides its key, as `rw.formats.usd.load`:
-      "files" every file of the conversion it was read from, "source" the converted stage only (the
-      conversion itself is keyed by the glTF's content).
+    verify: what a cached scene's freshness compares besides its key ("files" or "source").
 
   Raises:
-    TypeError, ValueError: for invalid options, threads or verify (`rw.formats.usd.load`).
+    TypeError, ValueError: for invalid options, threads or verify.
     ValueError: for a file that is not a .gltf / .glb.
   """
-  _source(source)
-  usd_api.check_arguments(options, adapter, threads=threads, verify=verify)  # before the conversion
-  read = {"options": options, "adapter": adapter, "lighting": lighting, "mips": mips, "threads": threads, "verify": verify}
-  cache = cache_paths.location(cache)
-  if cache is None:
-    with tempfile.TemporaryDirectory(prefix="rw-gltf-") as tmp:
-      out = Path(tmp) / STAGE_FILE
-      _convert(Path(source), out)
-      return usd_api.load(out, cache=None, **read)
-  converted = stage(source, cache=cache)
-  return usd_api.load(converted, cache=converted.parent, **read)  # the .rayw named by its key
+  path = _source(source)
+  _check_arguments(options, threads=threads, verify=verify)  # before any read
+  start = time.perf_counter()
+  cache_loc = cache_paths.location(cache)
+  if cache_loc is None:
+    host = _read_direct(path, options=options).build(mips=mips, threads=threads)
+    host.report.timings["total"] = time.perf_counter() - start
+  else:
+    key = _gltf_cache_key(path, options=options, mips=mips)
+    rayw_path = rayw.cache_file(key, cache_loc)
+    cache_paths.remove_stale(rayw_path)
+    found = Scene.load_fresh(rayw_path, key, verify=verify)
+    if found is not None:
+      found.report.timings["warm_load"] = time.perf_counter() - start
+      host = found
+    else:
+      started = time.time_ns()
+      builder = _read_direct(path, options=options)
+      rayw.record(builder.meta, key, builder.dependencies, known=builder.read_states(), since_ns=started)
+      host = builder.build(rayw_path, mips=mips, threads=threads)
+      host.report.timings["total"] = time.perf_counter() - start
+  return host if lighting is None else host.with_lighting(lighting)
 
 
 def scene(  # noqa: PLR0913  # the source and keyword-only options
   source: str | os.PathLike[str],
   *,
   options: SceneOptions = DEFAULT_SCENE_OPTIONS,
-  adapter: Options = DEFAULT_OPTIONS,
   lighting: Lighting | None = None,
   device: wp.DeviceLike = None,
   cache: str | os.PathLike[str] | bool | None = True,  # a location, True (the cache directory) or None
@@ -174,7 +218,5 @@ def scene(  # noqa: PLR0913  # the source and keyword-only options
 ) -> GpuScene[None]:
   """A glTF 2.0 file as a GpuScene on `device`: `load` (see its arguments), then `rw.upload` with
   `options` (the asset's poses are static)."""
-  host = load(
-    source, options=options, adapter=adapter, lighting=lighting, cache=cache, mips=mips, threads=threads, verify=verify
-  )
+  host = load(source, options=options, lighting=lighting, cache=cache, mips=mips, threads=threads, verify=verify)
   return upload(host, device, options=options)

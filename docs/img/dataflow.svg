@@ -1,96 +1,161 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 924 484" role="img">
-  <title>Raywarp data flow: sources, adapters, host Scene, Binding, GpuScene, Renderer, resolve_features, trace backends, RenderOutputs</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 496" width="1000" height="496" role="img" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Raywarp Zero-Copy RL and CUDA-Graph Data Flow</title>
   <style>
-    text { font-family: Inter, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; fill: #1f2937; }
-    .t { font-size: 14px; font-weight: 600; fill: #111827; }
-    .d { fill: #374151; }
-    .c { fill: #7d8590; }
-    .ct { fill: #7d8590; font-weight: 600; }
-    .m { text-anchor: middle; }
-    .e { text-anchor: end; }
-    rect, .k { stroke-width: 1.5; }
-    .b { fill: #dbeafe; stroke: #2563eb; }
-    .g { fill: #dcfce7; stroke: #16a34a; }
-    .a { fill: #fef3c7; stroke: #d97706; }
-    .v { fill: #ede9fe; stroke: #7c3aed; }
-    .r { fill: #ffe4e6; stroke: #e11d48; }
-    .n { fill: #f1f5f9; stroke: #64748b; }
-    .f { fill: none; stroke: #7d8590; stroke-dasharray: 4 4; }
-    .ln { fill: none; stroke: #7d8590; stroke-width: 1.5; }
-    .ds { stroke-dasharray: 5 4; }
-    .ah { fill: #7d8590; }
+    .bg        { fill: #ffffff; }
+    .hdr-title { font-size: 15px; font-weight: 700; fill: #1c2230; }
+    .h         { font-size: 11px; font-weight: 700; letter-spacing: 0.05em; fill: #4a5468; }
+    .t         { font-size: 12.5px; font-weight: 600; fill: #1c2230; text-anchor: middle; }
+    .s         { font-size: 10.5px; fill: #4a5468; text-anchor: middle; }
+    .cap       { font-size: 10.5px; fill: #647084; text-anchor: middle; }
+    .elbl      { font-size: 10px; font-style: italic; fill: #2f9e5b; }
+    .leg       { font-size: 10.5px; fill: #4a5468; }
+    .box       { stroke-width: 1.4; }
+    .io        { fill: #eef1f5; stroke: #8a94a6; }
+    .host      { fill: #fff4e5; stroke: #d98a1c; }
+    .gpu       { fill: #e8f6ee; stroke: #2f9e5b; }
+    .backend   { fill: #e6f0ff; stroke: #3b6fd8; }
+    .lane      { stroke: #c8ceda; stroke-width: 1; stroke-dasharray: 2 4; }
+    .line      { fill: none; stroke: #6b7486; stroke-width: 1.4; }
+    .e         { fill: none; stroke: #6b7486; stroke-width: 1.4; marker-end: url(#a); }
+    .ed        { fill: none; stroke: #2f9e5b; stroke-width: 1.4; stroke-dasharray: 4 3; marker-end: url(#ag); }
+    .ah        { fill: #6b7486; }
+    .ahg       { fill: #2f9e5b; }
+    @media (prefers-color-scheme: dark) {
+      .bg        { fill: #0d1117; }
+      .hdr-title { fill: #e6edf3; }
+      .h         { fill: #a8b3c4; }
+      .t         { fill: #e6edf3; }
+      .s, .leg   { fill: #a8b3c4; }
+      .elbl      { fill: #4cc282; }
+      .cap       { fill: #8b95a7; }
+      .io        { fill: #1b2230; stroke: #7d8799; }
+      .host      { fill: #33260f; stroke: #e0a24a; }
+      .gpu       { fill: #12301f; stroke: #4cc282; }
+      .backend   { fill: #142544; stroke: #6f9bf0; }
+      .lane      { stroke: #30363d; }
+      .line, .e  { stroke: #8b95a7; }
+      .ah        { fill: #8b95a7; }
+      .ed        { stroke: #4cc282; }
+      .ahg       { fill: #4cc282; }
+    }
   </style>
   <defs>
-    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path class="ah" d="M0,0 L10,5 L0,10 z"/>
+    <marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path class="ah" d="M0,1 L9,5 L0,9 z"/>
+    </marker>
+    <marker id="ag" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path class="ahg" d="M0,1 L9,5 L0,9 z"/>
     </marker>
   </defs>
-  <text class="ct" x="0" y="12">sources</text>
-  <rect class="b" x="0" y="20" width="170" height="40" rx="6"/>
-  <text class="t m" x="85" y="45">MuJoCo Warp</text>
-  <rect class="b" x="0" y="70" width="170" height="40" rx="6"/>
-  <text class="t m" x="85" y="95">Newton</text>
-  <rect class="b" x="0" y="120" width="170" height="40" rx="6"/>
-  <text class="t m" x="85" y="145">USD stage</text>
-  <rect class="b" x="0" y="170" width="170" height="40" rx="6"/>
-  <text class="t m" x="85" y="195">glTF</text>
-  <path class="ln" d="M170,40 H825 V68" marker-end="url(#ah)"/>
-  <text class="c m" x="470" y="32">mujoco.scene(mjm, m): aliases the mjw.Model arrays, no copy</text>
-  <path class="ln" d="M170,90 H228" marker-end="url(#ah)"/>
-  <path class="ln" d="M170,140 H228" marker-end="url(#ah)"/>
-  <path class="ln" d="M170,190 H228" marker-end="url(#ah)"/>
-  <rect class="a" x="230" y="70" width="200" height="140" rx="6"/>
-  <text class="t m" x="330" y="110.4">host Scene</text>
-  <text class="d m" x="330" y="129.4">load(source): NumPy</text>
-  <text class="d m" x="330" y="146.4">tables, meshes, textures,</text>
-  <text class="d m" x="330" y="163.4">lights, cameras;</text>
-  <text class="d m" x="330" y="180.4">LoadReport, .rayw cache</text>
-  <path class="ln" d="M430,140 H488" marker-end="url(#ah)"/>
-  <rect class="a" x="490" y="70" width="180" height="140" rx="6"/>
-  <text class="t m" x="580" y="118.9">Binding[S]</text>
-  <text class="d m" x="580" y="137.9">binding(scene, source):</text>
-  <text class="d m" x="580" y="154.9">where each step's</text>
-  <text class="d m" x="580" y="171.9">poses live</text>
-  <path class="ln" d="M670,140 H728" marker-end="url(#ah)"/>
-  <rect class="g" x="730" y="70" width="190" height="140" rx="6"/>
-  <text class="t m" x="825" y="110.4">GpuScene[S]</text>
-  <text class="d m" x="825" y="129.4">rw.upload(scene,</text>
-  <text class="d m" x="825" y="146.4">binding=binding):</text>
-  <text class="d m" x="825" y="163.4">device arrays, shared</text>
-  <text class="d m" x="825" y="180.4">by every renderer</text>
-  <path class="ln" d="M825,210 V244 H115 V258" marker-end="url(#ah)"/>
-  <rect class="g" x="0" y="260" width="230" height="100" rx="6"/>
-  <text class="t m" x="115" y="297.4">Renderer(scene, nworld)</text>
-  <text class="d m" x="115" y="316.4">cameras, outputs, sharing,</text>
-  <text class="d m" x="115" y="333.4">PerWorld tables, bakes</text>
-  <path class="ln" d="M230,310 H268" marker-end="url(#ah)"/>
-  <rect class="a" x="270" y="260" width="200" height="100" rx="6"/>
-  <text class="t m" x="370" y="288.9">resolve_features</text>
-  <text class="d m" x="370" y="307.9">settings x caps x PerWorld</text>
-  <text class="d m" x="370" y="324.9">x device -&gt; Features (C)</text>
-  <text class="d m" x="370" y="341.9">and Params (R)</text>
-  <path class="ln" d="M470,296 L508,283" marker-end="url(#ah)"/>
-  <path class="ln" d="M470,324 L508,337" marker-end="url(#ah)"/>
-  <rect class="v" x="510" y="260" width="200" height="46" rx="6"/>
-  <text class="t m" x="610" y="288">Warp BVH + megakernel</text>
-  <rect class="v" x="510" y="314" width="200" height="46" rx="6"/>
-  <text class="t m" x="610" y="342">OptiX raygen, RT cores</text>
-  <path class="ln" d="M710,283 L748,296" marker-end="url(#ah)"/>
-  <path class="ln" d="M710,337 L748,324" marker-end="url(#ah)"/>
-  <rect class="b" x="750" y="260" width="170" height="100" rx="6"/>
-  <text class="t m" x="835" y="297.4">RenderOutputs</text>
-  <text class="d m" x="835" y="316.4">rgb, depth, seg, ...</text>
-  <text class="d m" x="835" y="333.4">(nworld, ncam, H, W)</text>
-  <rect class="b" x="0" y="390" width="470" height="56" rx="6"/>
-  <text class="t m" x="235" y="413.9">render(sim), every step</text>
-  <text class="d m" x="235" y="432.9">Binding.slots(sim) -&gt; Frame: poses stay on the device</text>
-  <path class="ln" d="M470,418 H610 V362" marker-end="url(#ah)"/>
-  <rect class="b" x="0" y="465" width="22" height="14" rx="3"/>
-  <text class="c" x="30" y="476">inputs, outputs</text>
-  <rect class="a" x="143.02" y="465" width="22" height="14" rx="3"/>
-  <text class="c" x="173.02" y="476">host, NumPy only</text>
-  <rect class="g" x="303.2" y="465" width="22" height="14" rx="3"/>
-  <text class="c" x="333.2" y="476">device, Warp</text>
-  <rect class="v" x="437.25" y="465" width="22" height="14" rx="3"/>
-  <text class="c" x="467.25" y="476">trace backends</text>
+
+  <rect class="bg" x="0" y="0" width="1000" height="496" rx="10"/>
+
+  <!-- Header & Legend -->
+  <text class="hdr-title" x="32" y="30">Raywarp Zero-Copy Data Flow</text>
+  <rect class="box io"      x="592" y="19" width="12" height="12" rx="3"/>
+  <text class="leg" x="609" y="29">Sources / Out</text>
+  <rect class="box host"    x="700" y="19" width="12" height="12" rx="3"/>
+  <text class="leg" x="717" y="29">Host (NumPy)</text>
+  <rect class="box gpu"     x="808" y="19" width="12" height="12" rx="3"/>
+  <text class="leg" x="825" y="29">Device (Warp)</text>
+  <rect class="box backend" x="912" y="19" width="12" height="12" rx="3"/>
+  <text class="leg" x="929" y="29">Trace</text>
+
+  <!-- LANE 1: SCENE INGESTION (header y=60, bypass corridor y=86, boxes y=104..228) -->
+  <line class="lane" x1="32" y1="44" x2="968" y2="44"/>
+  <text class="h" x="32" y="60">1. ADAPTERS &amp; SCENE UPLOAD (FORMAT-NEUTRAL HOST SCENE OR DIRECT ALIASING)</text>
+
+  <!-- MuJoCo zero-copy bypass cleanly in its own corridor y=86 -->
+  <path class="ed" d="M222,122 H242 V86 H860 V110"/>
+  <text class="elbl" x="550" y="81" text-anchor="middle">mujoco.scene(mjm, m): aliases mjw.Model device arrays directly (zero copy)</text>
+
+  <!-- Sources stacked on left (x=32..222, width=190, y=104, 148, 192) -->
+  <rect class="box io" x="32" y="104" width="190" height="36" rx="8"/>
+  <text class="t" x="127" y="126">MuJoCo Warp / mjlab</text>
+
+  <rect class="box io" x="32" y="148" width="190" height="36" rx="8"/>
+  <text class="t" x="127" y="170">Newton / Isaac Lab</text>
+
+  <rect class="box io" x="32" y="192" width="190" height="36" rx="8"/>
+  <text class="t" x="127" y="214">USD / MaterialX / glTF</text>
+
+  <!-- Clean orthogonal merge without extra arrowheads -->
+  <path class="line" d="M222,166 H244 V210 H222"/>
+  <path class="e" d="M244,188 H266"/>
+
+  <!-- Host Scene (x=268..476, width=208, y=112..228) -->
+  <rect class="box host" x="268" y="112" width="208" height="116" rx="8"/>
+  <text class="t" x="372" y="140">Host Scene (NumPy)</text>
+  <text class="s" x="372" y="160">Direct glTF / USD / MaterialX,</text>
+  <text class="s" x="372" y="176">OpenPBR 1.1.1, displacement,</text>
+  <text class="s" x="372" y="192">LoadReport, .rayw disk cache</text>
+
+  <path class="e" d="M476,170 H506"/>
+
+  <!-- Binding[S] (x=508..700, width=192, y=112..228) -->
+  <rect class="box host" x="508" y="112" width="192" height="116" rx="8"/>
+  <text class="t" x="604" y="140">Binding[S]</text>
+  <text class="s" x="604" y="160">Maps simulator state S</text>
+  <text class="s" x="604" y="176">to per-step pose slots</text>
+  <text class="s" x="604" y="192">and shared/dynamic split</text>
+
+  <path class="e" d="M700,170 H750"/>
+
+  <!-- GpuScene[S] (x=752..968, width=216, y=112..228) -->
+  <rect class="box gpu" x="752" y="112" width="216" height="116" rx="8"/>
+  <text class="t" x="860" y="140">GpuScene[S] (rw.upload)</text>
+  <text class="s" x="860" y="160">12 B/v packed meshes,</text>
+  <text class="s" x="860" y="176">HW BCn textures, LightBVH;</text>
+  <text class="s" x="860" y="192">shared by any Renderer</text>
+
+  <!-- Connector Lane 1 -> Lane 2 -->
+  <path class="e" d="M860,228 V248 H16 V328 H30"/>
+
+  <!-- LANE 2: RENDERER, DISPATCH & OUTPUTS -->
+  <line class="lane" x1="32" y1="260" x2="968" y2="260"/>
+  <text class="h" x="32" y="278">2. RENDERER, ADAPTIVE TRACE BACKENDS &amp; ZERO-COPY DEVICE OUTPUTS</text>
+
+  <rect class="box gpu" x="32" y="290" width="216" height="78" rx="8"/>
+  <text class="t" x="140" y="314">Renderer(scene, nworld)</text>
+  <text class="s" x="140" y="332">cameras, PerWorld tables,</text>
+  <text class="s" x="140" y="348">SVOPP GI &amp; light-grid bakes</text>
+
+  <path class="e" d="M248,329 H270"/>
+
+  <rect class="box host" x="272" y="290" width="216" height="78" rx="8"/>
+  <text class="t" x="380" y="314">resolve_features()</text>
+  <text class="s" x="380" y="332">settings × caps × PerWorld</text>
+  <text class="s" x="380" y="348">→ FeatureMask + Params</text>
+
+  <path class="e" d="M488,329 H510"/>
+
+  <rect class="box backend" x="512" y="290" width="216" height="78" rx="8"/>
+  <text class="t" x="620" y="314">Trace &amp; Shade Tier</text>
+  <text class="s" x="620" y="332">OptiX Inline Fast / Rich</text>
+  <text class="s" x="620" y="348">SW BVH Inline · Wavefront</text>
+
+  <path class="e" d="M728,329 H750"/>
+
+  <rect class="box io" x="752" y="290" width="216" height="78" rx="8"/>
+  <text class="t" x="860" y="314">RenderOutputs (GPU)</text>
+  <text class="s" x="860" y="332">(nworld, ncam, H, W) views:</text>
+  <text class="s" x="860" y="348">PyTorch · JAX · NVENC</text>
+
+  <!-- LANE 3: ZERO-COPY RL / CUDA-GRAPH LOOP -->
+  <line class="lane" x1="32" y1="386" x2="968" y2="386"/>
+  <text class="h" x="32" y="404">3. HOT RL STEP LOOP (ZERO HOST COPIES · ZERO SYNCS · 1 CUDA GRAPH)</text>
+
+  <rect class="box gpu" x="32" y="416" width="544" height="58" rx="8"/>
+  <text class="t" x="304" y="440">RenderGraph.launch(sim) / render(sim, active=ids)</text>
+  <text class="s" x="304" y="458">Physics step + Binding.slots(sim) + PerWorld writes + render fused in one CUDA graph</text>
+
+  <!-- Solid arrow up into Trace & Shade Tier -->
+  <path class="e" d="M576,445 H620 V370"/>
+
+  <!-- Dedicated Policy / Consumer box on bottom right fed directly from RenderOutputs -->
+  <rect class="box gpu" x="668" y="416" width="300" height="58" rx="8"/>
+  <text class="t" x="818" y="440">RL Policy / NVENC Video</text>
+  <text class="s" x="818" y="458">bind_outputs() · out.torch() · 0 host readback</text>
+
+  <path class="ed" d="M860,368 V414"/>
 </svg>

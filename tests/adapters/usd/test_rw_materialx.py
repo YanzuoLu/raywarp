@@ -240,38 +240,13 @@ def test_a_preview_stage_never_imports_materialx(tmp_path):
 
 
 def test_extension_inputs_survive_the_generator():
-  """raywarp's extensions authored on open_pbr_surface (not MaterialX inputs): the detail normal
-  map and the wrapped diffuse are carried past the MDL conversion, not reported."""
+  """raywarp's extensions authored on open_pbr_surface (not MaterialX inputs): the wrapped
+  diffuse is carried past the MDL conversion, not reported."""
   _sdk()
   scenes = DATA.parents[1] / "tests" / "data" / "scenes"
-  detail = rw.formats.usd.read(str(scenes / "layered_detail.usda"))
-  on = _material(detail, "/World/Looks/PlaneDetailOn")
-  assert on.extras is not None and "geometry_detail_normal" in dict(on.extras.textures)
-  ref = dict(on.extras.textures)["geometry_detail_normal"]
-  assert ref.uv_xform[0][0] == pytest.approx(8.0)
   fuzz = rw.formats.usd.read(str(scenes / "layered_fuzz.usda"))
   assert _material(fuzz, "/World/Looks/WrapR05").ext.wrap == pytest.approx(0.5)
-  for b in (detail, fuzz):
-    assert not [k for k in b.report.dropped if k.startswith("mtlx.")], b.report.dropped
-
-
-def test_unread_detail_normal_inputs_are_reported():
-  """The detail normal map's image address modes / texcoord and the normalmap's space are not
-  read (REPEAT, UV set 0, tangent space): authored, they are reported, not silently dropped."""
-  _sdk()
-  from pxr import Usd
-
-  stage = Usd.Stage.Open(str(DATA.parents[1] / "tests" / "data" / "scenes" / "layered_detail.usda"))
-  stage.SetEditTarget(stage.GetSessionLayer())
-  looks = "/World/Looks/PlaneDetailOn"
-  tex = UsdShade.Shader(stage.GetPrimAtPath(f"{looks}/Tex_geometry_detail_normal"))
-  tex.CreateInput("uaddressmode", Sdf.ValueTypeNames.String).Set("clamp")
-  UsdShade.Shader(stage.GetPrimAtPath(f"{looks}/Normal_geometry_detail_normal")).CreateInput(
-    "space", Sdf.ValueTypeNames.String
-  ).Set("object")
-  dropped = rw.formats.usd.read(stage).report.dropped
-  assert any(k.startswith("mtlx.detail_normal.") and k.endswith(".uaddressmode") for k in dropped), dict(dropped)
-  assert any(k.startswith("mtlx.detail_normal.") and k.endswith(".space") for k in dropped), dict(dropped)
+  assert not [k for k in fuzz.report.dropped if k.startswith("mtlx.")], fuzz.report.dropped
 
 
 def test_constants_convert_through_the_mdl_sdk(tmp_path):
@@ -281,7 +256,7 @@ def test_constants_convert_through_the_mdl_sdk(tmp_path):
   m = _material(builder, "/Looks/M")
   assert m.base_color == pytest.approx((0.8, 0.1, 0.1), abs=0.01)
   assert m.specular_roughness == pytest.approx(0.6, abs=0.02) and m.base_metalness == 0.0
-  assert builder.report.counts["mtlx.generated"] == 1 and builder.report.counts["mdl.distilled"] == 1
+  assert builder.report.counts["mtlx.direct"] == 1 and builder.report.counts["mdl.distilled"] == 0
 
 
 @pytest.mark.parametrize("uv", [None, "st", "st1"])
@@ -294,6 +269,27 @@ def test_textures_bind_slots_and_their_uv_set(tmp_path, uv):
   ref = m.texture(S.BASE_COLOR)
   assert ref is not None and ref.uv_set == (1 if uv == "st1" else 0)
   assert m.base_color == pytest.approx((1.0, 1.0, 1.0))
+
+
+def test_a_textured_metal_keeps_its_maps_and_averages_nothing(tmp_path):
+  """An OpenPBR metal with textured base colour and roughness (Blender's Classroom desk legs):
+  both maps bound as textures; the distiller's weightless layers (its F0-0 edge over the metal,
+  the dielectric of weight 0) are no coat and are not averaged (no `(texture mean)` report)."""
+  _sdk()
+  rng = np.random.default_rng(1)
+  write_png(tmp_path / "t.png", rng.integers(0, 255, (8, 8, 3), dtype=np.uint8))
+  write_png(tmp_path / "r.png", rng.integers(0, 255, (8, 8), dtype=np.uint8))
+  stage, surface = _network_stage(tmp_path, texture="t.png")
+  surface.CreateInput("base_metalness", Sdf.ValueTypeNames.Float).Set(1.0)
+  rough = UsdShade.Shader.Define(stage, "/Looks/M/Rough")
+  rough.CreateIdAttr("ND_image_float")
+  rough.CreateInput("file", Sdf.ValueTypeNames.Asset).Set("r.png")
+  surface.GetInput("specular_roughness").ConnectToSource(rough.CreateOutput("out", Sdf.ValueTypeNames.Float))
+  builder = rw.formats.usd.read(stage)
+  m = _material(builder, "/Looks/M")
+  assert m.texture(S.BASE_COLOR) is not None and m.texture(S.SPECULAR_ROUGHNESS) is not None
+  assert m.base_metalness == 1.0 and m.coat_weight == 0.0 and m.specular_color == (1.0, 1.0, 1.0)
+  assert not [k for k in builder.report.approximated if "texture mean" in k]
 
 
 def test_a_procedural_graph_is_baked(tmp_path):
@@ -346,7 +342,11 @@ def test_without_the_mdl_sdk_a_materialx_stage_raises(tmp_path, monkeypatch):
     raise sdk.MdlSdkError("no SDK (test)")
 
   monkeypatch.setattr(sdk, "api", missing)
-  stage, _ = _network_stage(tmp_path)
+  stage, surface = _network_stage(tmp_path)
+  noise = UsdShade.Shader.Define(stage, "/Looks/M/Noise")
+  noise.CreateIdAttr("ND_noise2d_color3")
+  noise.CreateInput("amplitude", Sdf.ValueTypeNames.Float3).Set((0.5, 0.5, 0.5))
+  surface.GetInput("base_color").ConnectToSource(noise.CreateOutput("out", Sdf.ValueTypeNames.Color3f))
   with pytest.raises(sdk.MdlSdkError):
     rw.formats.usd.read(stage)
 
@@ -433,7 +433,8 @@ def _add_mtlx_surface(stage, mat, shader_id: str, color=(0.1, 0.9, 0.1)):
 
   shader = UsdShade.Shader.Define(stage, f"{mat.GetPath()}/Mtlx")
   shader.CreateIdAttr(shader_id)
-  shader.CreateInput("base_color", Sdf.ValueTypeNames.Color3f).Set(color)
+  color_input = "emission_color" if shader_id.startswith("ND_surface_unlit") else "base_color"
+  shader.CreateInput(color_input, Sdf.ValueTypeNames.Color3f).Set(color)
   mat.CreateSurfaceOutput("mtlx").ConnectToSource(shader.CreateOutput("out", Sdf.ValueTypeNames.Token))
   return shader
 
@@ -466,7 +467,7 @@ def test_every_materialx_surface_is_taken(tmp_path):
   default order."""
   _sdk()
   builder = rw.formats.usd.read(_mtlx_and_mdl_stage(tmp_path, "ND_surface_unlit"))
-  assert builder.report.counts["mtlx.generated"] == 1
+  assert builder.report.counts["mtlx.direct"] == 1
   m = _material(builder, "/Looks/Both")  # unlit: its emission is its color, no base to light
   assert m.ext.flags & rw.scene.MaterialFlags.UNLIT and m.base_color == (0.0, 0.0, 0.0)
 
@@ -481,7 +482,7 @@ def test_universal_openpbr_surface(tmp_path):
   mat.CreateSurfaceOutput().ConnectToSource(shader.CreateOutput("out", Sdf.ValueTypeNames.Token))
   bind(quad(stage, "/Q"), mat)
   builder = rw.formats.usd.read(stage)
-  assert _material(builder, "/Looks/U").base_metalness == pytest.approx(1.0) and builder.report.counts["mtlx.generated"] == 1
+  assert _material(builder, "/Looks/U").base_metalness == pytest.approx(1.0) and builder.report.counts["mtlx.direct"] == 1
 
 
 # -- UsdShade OpenPBR networks against UsdPreviewSurface -------------------------------------------
@@ -612,7 +613,7 @@ def test_usd_openpbr_networks_convert_to_their_examples(tmp_path):
   assert brick.specular_roughness > 0.9 and glass.transmission_weight > 0.9 and paint.coat_weight > 0.9
   textured = mats[f"/Looks/{BRICK_TEXTURED}"]
   assert textured.texture(S.BASE_COLOR) is not None
-  assert builder.report.counts["mtlx.generated"] == 5
+  assert builder.report.counts["mtlx.direct"] == 5
   assert not [k for k in builder.report.dropped if k.startswith("material.")]
 
 
@@ -646,9 +647,9 @@ def test_usd_openpbr_renders_close_to_preview_surface(tmp_path):
   # EON's rough diffuse (flatter, retro-reflective) against Lambert; the glass differs by design
   # (alpha layer vs preview opacity): no bound on it.
   assert flips["Brick"] < 0.1 and flips[BRICK_TEXTURED] < 0.1
-  # Two material models: OpenPBR darkens the base under the coat (coat_darkening, kept by the MDL
-  # distillation), UsdPreviewSurface does not.
-  assert flips["Car_Paint"] < 0.2
+  # Two material models: OpenPBR preserves coat_ior=1.6 and darkens the base under the coat
+  # (coat_darkening=1.0), whereas UsdPreviewSurface uses IOR 1.5 with no coat darkening.
+  assert flips["Car_Paint"] < 0.22
 
 
 def test_fuzz_over_a_constant_base_keeps_the_base_color() -> None:

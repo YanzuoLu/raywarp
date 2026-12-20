@@ -11,18 +11,13 @@ import pytest
 from raywarp.core.kernels.abi import rays
 from raywarp.core.pipeline.platform import device
 from raywarp.core.pipeline.textures import uploader
-from raywarp.core.shade.gi import kernels as gi_kernels
-from raywarp.core.shade.lights import evaluators, grid
+from raywarp.core.shade.lights import evaluators
 from raywarp.core.trace.accel import cutout, instances, query
 
 _CASES: list[tuple[Callable[..., object], tuple[str, ...]]] = [
   (cutout.make_word_cut_away, ("compact", "live_uv", "world_uv", "bound")),
   (cutout.make_cut_triangle, ("has_mesh", "has_box")),
   (query.unculled_queries, ("trees", "alpha_cutout")),
-  (gi_kernels.static_kernel, ("trees", "alpha_cutout")),
-  (gi_kernels.walls_kernel, ("trees", "alpha_cutout")),
-  (grid.visibility_kernel, ("area", "trees", "alpha_cutout")),
-  (gi_kernels.survey_kernel, ("trees", "alpha_cutout")),
   (evaluators.make_punctual, ("has_spot", "bsdf_eval", "light_visibility")),
   (query.module_options, ("ordered",)),
   (rays.instance_pose, ("compact",)),

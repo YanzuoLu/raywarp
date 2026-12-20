@@ -2,7 +2,7 @@
 Newton's MuJoCo solver (MuJoCo Warp) and rendered with the stage's own materials and lights; every
 world starts from its own pose and gets its own colours (per-world tables, no recompile).
 
-  python examples/demos/newton_usd_robots.py --worlds 64 --size 1280x720 --out newton_usd_robots.mp4
+  python examples/demos/newton_usd_robots.py --worlds 16 --size 1280x720 --out newton_usd_robots.mp4
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ def build(nworld: int, rng: np.random.Generator) -> newton.Model:
 
 def main(
   device: str = "cuda",
-  worlds: int = 64,
+  worlds: int = 16,
   size: str = "1280x720",
   frames: int = 240,
   out: str = "newton_usd_robots.mp4",

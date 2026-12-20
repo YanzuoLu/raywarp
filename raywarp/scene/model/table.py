@@ -79,6 +79,19 @@ class StringTable:
     return self.tolist().index(s)
 
 
+def _check_string_table(where: str, blob: Array, offsets: Array) -> None:
+  """Validates a string table's `blob` (1D uint8) and `offsets` (1D int64, non-empty, monotonic
+  non-decreasing, within [0, len(blob)])."""
+  if blob.ndim != 1 or blob.dtype != U8:
+    raise ValueError(f"{where}.blob: expected 1D uint8, got {blob.dtype} {blob.shape}")
+  if offsets.ndim != 1 or offsets.dtype != I64 or len(offsets) < 1:
+    raise ValueError(f"{where}.offsets: expected non-empty 1D int64, got {offsets.dtype} {offsets.shape}")
+  if int(offsets[0]) < 0 or int(offsets[-1]) > len(blob):
+    raise ValueError(f"{where}.offsets: out of bounds for blob of {len(blob)} bytes")
+  if len(offsets) > 1 and bool(np.any(offsets[:-1] > offsets[1:])):
+    raise ValueError(f"{where}.offsets: must be monotonically non-decreasing")
+
+
 @dataclasses.dataclass
 class Table:
   """A table of numpy columns described by `SCHEMA`; each `STRINGS` name is two columns.
@@ -115,10 +128,29 @@ class Table:
 
   @classmethod
   def from_arrays(cls, arrays: Mapping[str, Array]) -> Self:
-    """Table viewing `arrays` (keys as `arrays()`; no copy)."""
-    kwargs = {name: arrays[name] for name in cls.SCHEMA}
+    """Table viewing `arrays` (keys as `arrays()`; no copy).
+
+    Raises:
+      ValueError: for a missing column, a dtype or trailing-shape mismatch, or invalid string table
+        offsets.
+    """
+    kwargs: dict[str, Array] = {}
+    for name, (dtype, shape) in cls.SCHEMA.items():
+      if name not in arrays:
+        raise ValueError(f"{cls.__name__}: missing column {name!r}")
+      a = arrays[name]
+      if a.dtype != dtype:
+        raise ValueError(f"{cls.__name__}.{name}: expected dtype {dtype}, got {a.dtype}")
+      if a.ndim != 1 + len(shape) or tuple(a.shape[1:]) != shape:
+        raise ValueError(f"{cls.__name__}.{name}: expected shape (n, *{shape}), got {a.shape}")
+      kwargs[name] = a
     for name in cls.STRINGS:
-      kwargs[f"{name}_blob"], kwargs[f"{name}_offsets"] = arrays[f"{name}.blob"], arrays[f"{name}.offsets"]
+      blob_key, offsets_key = f"{name}.blob", f"{name}.offsets"
+      if blob_key not in arrays or offsets_key not in arrays:
+        raise ValueError(f"{cls.__name__}: missing string table {name!r}")
+      blob, offsets = arrays[blob_key], arrays[offsets_key]
+      _check_string_table(f"{cls.__name__}.{name}", blob, offsets)
+      kwargs[f"{name}_blob"], kwargs[f"{name}_offsets"] = blob, offsets
     return cls(**kwargs)
 
   def __len__(self) -> int:

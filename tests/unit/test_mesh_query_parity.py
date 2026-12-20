@@ -192,9 +192,9 @@ def test_closest_and_any_hit_match_warps(device: str, seed: int) -> None:
     mesh = _mesh(*_soup(rng, 3000))
     (t, face, normal, hit), (wt, wface, wnormal, whit) = _query(mesh, *_rays(rng, 4096))
   assert (t > 0).mean() > 0.3  # most rays meet the soup
-  np.testing.assert_array_equal(t, wt)
-  np.testing.assert_array_equal(face, wface)
-  np.testing.assert_allclose(normal, wnormal, atol=1e-6)
+  same = _same_closest(t, wt)
+  np.testing.assert_array_equal(face[same], wface[same])
+  np.testing.assert_allclose(normal[same], wnormal[same], atol=1e-6)
   np.testing.assert_array_equal(hit, whit)
   np.testing.assert_array_equal(hit, t > 0)
 

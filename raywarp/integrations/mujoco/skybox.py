@@ -108,7 +108,12 @@ def cube_equirect(
   face = rgba.shape[1]
   # float32 texels x float32(1 / 255), MuJoCo Warp's conversion (bit-identical maps).
   scale = np.full(1, 1.0 / 255.0, np.float32)
-  cube = wp.Texture2D(rgba.astype(np.float32) * scale, filter_mode=wp.TextureFilterMode.LINEAR, device=device)
+  cube = wp.Texture2D(
+    rgba.astype(np.float32) * scale,
+    filter_mode=wp.TextureFilterMode.LINEAR,
+    address_mode=wp.TextureAddressMode.CLAMP,
+    device=device,
+  )
   image = wp.empty((width // 2, width, 3), dtype=float, device=device)
   inputs = [cube, 1.0 / float(face), srgb]
   wp.launch(_cube_to_equirect, dim=(width // 2, width), inputs=inputs, outputs=[image], device=device)

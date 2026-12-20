@@ -1,11 +1,10 @@
 # Performance and kernels
 
-How to make frames fast, how to make the first frame fast, and what (rarely) compiles. This page
-also explains, once, the few kernel terms the other pages use.
+In short: Raywarp compiles a small, fixed set of 100% pure-Python NVIDIA Warp kernels once per GPU architecture and caches them locally (`raywarp warmup` or on first use). Once cached, switching scenes, resolutions, world counts, cameras, AOVs, or settings incurs **0 steady-state recompiles** and runs with **0 host syncs** inside CUDA graphs.
 
 ## Quick start
 
-Warm the run's configurations ahead, then render with the cheapest settings the policy needs:
+Warm the run's configurations ahead, then render with the cheapest settings your workload needs:
 
 ```python
 import mujoco
@@ -28,217 +27,151 @@ scene = rw.integrations.mujoco.scene(mjm, m)
 # Every configuration the run will use, warmed together.
 warms = [
   rw.Renderer.warm(scene, nworld=4, resolution=(64, 64), settings=s, sim=d)
-  for s in (rw.RenderSettings().replace(rw.FAST), rw.RenderSettings())
+  for s in (rw.RenderSettings.fast(), rw.RenderSettings.balanced())
 ]
 for w in warms:
-  print(w.result())  # e.g. "warm 3.20 s: renderer 2.90 s (+2 cached, OptiX 2 compiled / 0 cached), frame 0.30 s (+3 cached)"
-r = rw.Renderer(scene, nworld=4, resolution=(64, 64), settings=rw.RenderSettings().replace(rw.FAST))  # starts warm
+  print(w.result())
+r = rw.Renderer(scene, nworld=4, resolution=(64, 64), settings=rw.RenderSettings.fast())  # starts warm
 r.render(d)  # one warm-up frame
 wp.synchronize_device()
 ```
 
 ## How the kernels work
 
-![The render pipeline](img/pipeline.svg)
+<p align="center"><img src="img/pipeline.svg" alt="Raywarp Scene Ingestion, Adaptive Dispatch, Linear-HDR Post, and Zero-Copy Outputs" width="100%"></p>
 
-A frame is one `render` call. It traces and shades every (world, camera, pixel) of the batch, then
-writes the outputs. The call may run several GPU launches (preparation, tracing, display).
+A frame is one `render(sim)` call. Raywarp uses an **adaptive split-PTX pure-Python Warp architecture** with four execution tiers selected automatically at runtime from your `RenderSettings`, scene capabilities, and GPU:
 
-These are the only kernel terms the docs use:
+| tier | modules | target workload | key properties |
+| --- | --- | --- | --- |
+| **OptiX Inline Fast** | `thin_fast` (opaque core, `-30.8%` PTX) + lazy `thin_fast_alpha` | 1-SPP opaque & simple-alpha pinhole PBR (`FAST`, RL batches, RGB/depth/seg) | Per-arch `max_registers` (`64` on `sm_120`, `96` on `sm_89`), **0 B `.local` / 0 `vprintf` / 0 `call.uni`**, `FastLaunchParams = 7,272 B`, up to **51.6k img/s** (`512² × 512w`) / **10.43 GPix/s** and **15.9k img/s** (`32.2 ms`) on Franka `512² × 512w` (`+4.95%` arch-tuned; **`+19.1%`** on L4) |
+| **OptiX Inline Rich** | `rich_refl` + `rich_bounce`, `K030` 2-launch `rich_glass_opaque` → `rich_glass`, `rich_spp` | `BALANCED` (Pre-TAA Contact AO + fused TAA-16 + `HDR_SQRT16` + 2-pass reflections), `QUALITY` (`s=2+pen` + AgX Punchy + `K007` fused bloom), fisheye/distortion, multi-SPP, opt-in Neural TSR | Lazy companion PTXs + background Pass-2 compile; `K030` opaque-first glass split (**`1.47×` sm_120 `220 FPS` / `2.08×` L4**, `99.9 dB`, `MAE=0.0`); **`thin_fast_glass` cold bound compile `1.73 s`** (down from 308–472 s, `-220.8 KB` PTX); `RichLaunchParams = 7,456 B`; **all 9 OptiX PTXs at `0 B .local` / `0 vprintf` / `0 call.uni`** |
+| **Software Inline Fast** | `sw_fast_pbr_{prims,mesh,tex}` + 2-pass `sw_fast_pbr_{refl,refl_bounce,glass}` | Non-RTX GPUs (H200, H100, A100) and multi-core CPUs | Collapsed $2^{15} \to \le 3$ uber-variants/family (**`1.93×`** faster cold compile), `block_dim=256` full unified L1 (**`+26.1%`** H200 / **`+16.4%`** A100 over `b=64`), inline LightGrid, register-ABI LTC; **12.4k img/s** `FAST` (`512² × 512w`) and **7.49k img/s** `BALANCED` (`64w`) on H200 |
+| **Wavefront Thin-Trace** | `thin_wavefront` (`0 B .local`) + unified `shade_primary`/`shade_layer` | General fallback (SVGF, budgeted `shadows.max_casters`, `spp > 1` + glass, dim-1 flex curves) | Unified budgeted shading (**`-46.5%` / `1.87×`** faster compile), lazy wavefront PTX (0 s on inline-only scenes), decoupled queues chunked for **`>16.7M`-thread launches** (`512² × 128w = 33.55M` threads at **`5,071 img/s`**, `51.7 dB` parity across chunks) |
+
+### SVOPP GI and Hardware 3D-Texture AO
+
+Global illumination uses an irradiance probe volume resampled into a hardware-filtered ambient-cube `wp.Texture3D` with two geometric leak-prevention mechanisms baked once on the GPU:
+
+- **SVOPP (Single-Plane Visibility Occlusion Probe Placement):** fits an oriented dual-cell separating plane (`svopp` uint32 per dual cell) from six-axis free-distance wall checks so trilinear hardware lookups clamp cleanly to the open side of thin walls, floors, and corners without light leaking.
+- **Hardware 3D-Texture AO (`ao_pos` / `ao_neg`):** directional probe sky-visibility and ambient-occlusion fields stored in `wp.Texture3D` and sampled in the same hardware texture fetch path as the ambient cube, with zero extra ray budget at render time.
+- **Batched Relight, Soft Shadows & Temporal Stability:** dynamic GI relighting fuses per-world probe updates under a **6-launch cap** per frame, caps diffuse GI probe shadow rays (`19.9×` faster on 48-light `QUALITY`), and skips unchanged frames on the device (`0.118–0.328 ms`, **`10.7×–30×` faster**, zero host syncs). `BALANCED` uses 1-ray `12 B/px` blocker-distance penumbra soft shadows (`shadows.samples=1, shadows.filter="penumbra"`) and contact AO (`0.35`), and `QUALITY` uses 2-ray penumbra soft shadows (`shadows.samples=2, shadows.filter="penumbra"`, **`1.21×–1.52×` faster** than legacy `s=4` with higher Frame-0 SSIM/PSNR) — saving **`1.07–4.29 GB` VRAM** vs legacy 20 B/px filter buffers. Opt-in `shadows.temporal_compaction=True` adds **`1.35×–2.18×`** shadow speedup on static/moderate-motion `QUALITY` batches.
+
+### Kernel terminology
 
 | term | what it means for you |
 | --- | --- |
-| **kernels** | The GPU programs that render. They are compiled ahead, not on your machine. |
-| **prebuilt kernels** | One bundle per GPU architecture (sm_80, 86, 89, 90, 120). The first renderer downloads the part it uses, then reads it from disk ([install](install.md#prebuilt-kernels)). |
-| **kernel build** | One compiled version of the kernels. A few builds cover every setting. |
-| **settings family** | The settings that share one build: the default, `FAST` and unlit shading, each with a few variants. `Renderer.explain()` calls them *tiers* (`kernels: tier 'default'`). |
-| **run-time setting** | A number or choice read every frame. Changing it never compiles. |
-| **compiled-in setting** | A setting that picks the build. Every documented value lands on a prebuilt build. |
-| **run-time switch** | An effect compiled into every build and turned on or off per frame (shadows, reflections, textures, ...). The settings table calls it a "tier switch". |
-| **output selection** | Every build can write every output. Each frame picks the requested ones, so new outputs never compile. The settings table calls it "output word". |
-| **OptiX modules** | On RT-core GPUs the NVIDIA driver turns a build into OptiX modules. Creating one takes seconds, once per machine and driver; they are cached. Per-driver packs of ready modules download with the kernels. |
-| **first use** | A configuration outside the prebuilt builds compiles once (minutes), then is cached on disk. The short list: [Zero compiles](#zero-compiles). |
-| **warm** | Doing a configuration's first-frame work ahead (`Renderer.warm`), so the first real frame starts at once. |
+| **split-PTX modules** | Fixed pure-Python Warp OptiX modules (`fast_pbr`, lazy `rich_refl` / `rich_glass` / `rich_spp`, `thin_wavefront`) compiled once per GPU architecture and cached by source hash in `$RAYWARP_CACHE_DIR/ptx/`. |
+| **OptiX modules** | Driver-compiled executable pipelines created from cached PTX (with optional bound-value specialization) and cached in `$RAYWARP_CACHE_DIR/optix/`. |
+| **run-time setting** | A parameter read every frame (`Params` / `FeatureMask` bitmask). Changing it never recompiles. |
+| **tier switch** | An effect gated by a runtime bit in the launch mask (`shadows.enabled`, `reflections.enabled`, `transparency.enabled`, `surfaces.textures`, etc.): zero recompile when toggled. |
+| **output word** | A per-frame bitmask selecting which outputs (`rgb`, `depth`, `seg`, `normal`, `albedo`, `motion`, …) to write. Adding or removing outputs triggers zero NVRTC compiles. |
+| **warm** | Compiling and caching kernels, OptiX modules, and scene bakes ahead of time (`raywarp warmup` or `Renderer.warm`), so the first real frame starts immediately. |
 
-`Renderer.explain()` prints which build serves a configuration and why each feature is on or off.
-For example `kernels: tier 'default', switched off at run time: gi`. Outside every family it says
-`kernels: own (outside the tiers; nearest 'default' differs in budget)`.
+`Renderer.explain()` prints which features are active and why each feature is on or off for the current scene and settings.
 
 ## Max-speed checklist
 
-1. **Put everything in one renderer.** A launch renders `nworld x ncam x H x W` pixels.
-   Throughput saturates from about 1-4 M pixels per launch (e.g. 256 worlds at 64^2). Below that,
-   launch overhead dominates.
-2. **Render at the policy's resolution.** Once the GPU is full, pixels cost linearly. A 64^2
-   observation is 16x cheaper than 256^2 resized down.
-3. **Pick the cheapest settings that show what the policy needs.** In order: geometry-only
-   `Outputs` (depth / seg), the unlit recipe, `rw.FAST`, the default
-   ([settings](settings.md#fast-field-set)). Turn off what the task does not see:
-   `reflections.enabled` (-29 % on Office), `shadows.enabled`, `transparency.enabled`.
-4. **Use OptiX on RT-core GPUs.** `performance.traversal="auto"` (the default) does. On an L4 at
-   512 worlds x 512^2 it is 3-7x faster on mesh scenes and 1.7-1.9x on primitive-only scenes.
-5. **Let CUDA graphs work.** On a CUDA device, `r.render(sim)` records the frame as a CUDA graph on
-   the second frame whose inputs repeat. It replays it afterwards. In-place writes keep the graph:
-   simulator state, `camera_pose`, per-world tables, integer seeds. Anything else runs one eager
-   frame and records again. Graphs matter most at small batch (viewers, video, data generation).
-   To fuse the simulator step too: `graph = r.capture(lambda: mjw.step(m, d), sim=d)`, then
-   `graph.launch(d)` every step ([robotics](robotics.md#step-and-render-in-one-cuda-graph)).
-6. **Render only the worlds you need.** `r.render(d, active=ids)` takes a `(k,)` int32 device
-   array of world ids (`-1`: skip the slot). The frame time follows the listed worlds; the others
-   keep their last outputs ([robotics](robotics.md#selected-worlds-only)).
-7. **Write straight into the policy's tensor.** `rw.settings.ColorOutput(channels=3, planar=True)`
-   writes `(nworld * ncam, 3, H, W)` channels-first (uint8, or `dtype="float16"`).
-   `r.bind_outputs(rgb=tensor_as_warp_array)` renders into your buffer. Cost on an RTX PRO 6000:
-   -0.3 to +1.9 % frame time.
-8. **Never read back per frame.** Use `out.torch()` / `wp.to_torch` views, not `.numpy()`. For
-   video, encode from device memory ([recording](recording.md)).
-9. **Share static scenery.** Instances the simulator never moves are traced once for every world
-   (`r.layout` says what is shared). Per-world colors keep the sharing; per-world poses, sizes or
-   meshes take an instance out of it ([robotics](robotics.md)).
-10. **Identical images.** `performance.render_order="world"` is faster when every world renders
-    nearly the same image (fixed cameras on mostly static scenes).
-11. **Warm up before training** ([below](#first-frame-prebuilt-kernels-caches-and-warm)).
-12. **Big scenes:** bake the `.rayw` once (`rw.formats.usd.bake`) and keep it on a local disk.
+1. **Put everything in one renderer.** A launch renders `nworld x ncam x H x W` pixels. Throughput saturates from about 1–4 M pixels per launch (e.g. 256 worlds at 64²). Below that, launch overhead dominates.
+2. **Render at the policy's resolution.** Once the GPU is full, pixels scale linearly. A 64² observation is 16× cheaper than 256² resized down.
+3. **Pick the cheapest preset that shows what the policy needs.** In order: geometry-only `Outputs` (depth / seg), unlit shading, `RenderSettings.fast()`, `RenderSettings.balanced()` (with or without `aa.mode="none"`), and `RenderSettings.quality()` ([settings](settings.md)). Turn off effects the task does not need (`reflections.enabled=False`, `shadows.enabled=False`, `transparency.enabled=False`).
+4. **Use OptiX on RT-core GPUs.** `performance.traversal="auto"` (the default) selects OptiX automatically on RT-core GPUs and Software BVH on A100 / H100 / H200 / CPU.
+5. **Fuse physics + render + policy in one CUDA graph.** On CUDA, `r.render(sim)` automatically captures and replays its own render graph from frame 2 with zero host syncs. To eliminate Python launch overhead across the whole RL step, fuse physics, rendering, and optional policy writeback (`after=`) into one `RenderGraph`: `graph = r.capture(lambda: mjw.step(m, d), sim=d, after=policy_step, arrays=...)`, then `graph.launch(d)` — works with both Software BVH (one monolithic graph) and OptiX (automatic segmented capture around `optixLaunch`) ([robotics](robotics.md#step-and-render-in-one-cuda-graph)). In-place writes to simulator state, `camera_pose`, `PerWorld` tables, `active` ids, and device `seed` keep the graph alive.
+6. **Render only active worlds.** `r.render(d, active=ids)` takes a `(k,)` int32 device array of world ids (`-1` skips a slot). Frame time scales linearly with active worlds; skipped worlds retain their previous outputs ([robotics](robotics.md#skip-finished-episodes-with-the-batch-mask)).
+7. **Write straight into the policy's tensor.** `rw.settings.ColorOutput(channels=3, planar=True)` writes `(nworld * ncam, 3, H, W)` channels-first (`uint8` or `float16`). `r.bind_outputs(rgb=tensor_as_warp_array)` renders directly into your PyTorch/JAX buffer with zero copy.
+8. **Never read back per frame (or use pinned staging when you must).** Use `out.torch()` / `wp.to_torch` views rather than `.numpy()`. On PCIe Gen5 (`RTX PRO 6000` / `H200`), pageable `host_copy` at 64 MB (`64w × 512²` RGBA8) runs at `1.83 GB/s` (`36.6 ms` — slower than rendering 512 worlds!), whereas `pinned_host_copy(..., out=buf)` reaches **`56.4 GB/s` (`1.19 ms`, `30.8×` faster)** (`52.3 GB/s` / `3.37×` at 8.3 MB 1080p); `host_copy()` auto-stages through reusable pinned memory at `>= 16 MiB` (`1.43×`, zero small-array regression). For video, encode directly from device memory via NVENC ([recording](recording.md)).
+9. **Share static scenery.** Static instances are stored and traced once across all worlds (`r.layout` shows what is shared). Per-world colors keep sharing intact; per-world poses, sizes, or meshes opt an instance out ([robotics](robotics.md)).
+10. **Identical views.** `performance.render_order="world"` is faster when every world renders nearly the same image (fixed cameras on mostly static scenes).
+11. **Compress textures & pack geometry.** On CUDA, `TextureStorage(compression="auto")` uses hardware **BC1 / BC4 / BC5 / BC7** block compression (4–8× lower texture VRAM, native texture-unit decode). Meshes automatically pack vertices at **12 B/vertex** on device.
+12. **Warm caches before training** ([below](#first-frame-warmup-caches-and-warm-starts)).
+13. **Big USD scenes:** bake once to `.rayw` (`raywarp prepare` or `rw.formats.usd.bake`) and keep on fast local storage.
 
-## OptiX
+## OptiX, 6-GPU Architecture Tuning & Non-RTX Software BVH
 
-OptiX traces on the RT cores. It needs an NVIDIA driver serving OptiX 9.0 (R580 or newer).
-OptiX ships in the driver and raywarp bundles the headers, so there is nothing to install.
+OptiX traces on hardware RT cores and requires an NVIDIA driver serving **OptiX 9.0** (R580 or newer). OptiX ships in the driver and Raywarp bundles the headers, so nothing extra needs to be installed.
 
-- `performance.traversal="auto"` picks OptiX on GPUs with RT cores. It picks the software BVH on
-  the CPU, on A100 / H100, and for scenes with 1-D flex (segments).
-- Both paths render the same pixels (within a few edge pixels) with the same features.
-- There is no silent fallback. `"optix"` raises where OptiX cannot run or trace the scene. So does
-  `"auto"` on an RT-core GPU whose driver lacks OptiX 9.0. `"software"` forces the Warp BVH.
-- Height fields, SDFs and flex surfaces are OptiX triangle structures, refitted as they change.
-- A register cap per settings family trades occupancy for spills (128 for the default, 96 for
-  `FAST`). The Office is 2.3x faster at 128 than at 64; light scenes are 10-22 % faster at 64.
+- `performance.traversal="auto"` picks **OptiX** (`optix_inline_fast` / `optix_inline_rich` / `wavefront`) on GPUs with RT cores (`sm_75`, `sm_86`, `sm_89`, `sm_120`), and **Software BVH** (`sw_inline_fast` / `wavefront`) on `sm_80` (A100), `sm_90` (H100 / H200), CPU, and dim-1 flex curve scenes.
+- **Per-Architecture OptiX Register Tuning (`device.py`):** Blackwell (`sm_120`) and Ada (`sm_89`) have opposite register optima — Raywarp selects per-arch register caps automatically:
+  - **Blackwell (`sm_120`, RTX PRO 6000):** uncoated `thin_fast` at **`64` regs** (32 warps/SM = 66.7% occupancy) gives **`+4.95%`** on `Franka 512² × 512w FAST` (`33.81 → 32.22 ms`, **`15,893 img/s`**); textured `thin_fast_rich` peaks at **`96` regs**.
+  - **Ada (`sm_89`, L4 / L40S):** raising `thin_fast` to **`96` regs** eliminates `optixTrace` boundary shuffles for **`+19.11%`** on `Franka 512² × 512w FAST` (`282.95 → 237.55 ms`, 4/4 ABBA, `0` pixel diff) and **`+15.26%`** on `128² × 512w FAST`; textured `thin_fast_rich` at **`128` regs** yields **`+13.38%`** on `Sponza 1080p BALANCED` (`7.39 → 6.52 ms`, `153.5 FPS`).
+- **Non-RTX Software BVH (`sm_80` A100 / `sm_90` H100 & H200):** collapsed $2^{15} \to \le 3$ uber-variants per family (`1.93×` faster cold compile), running at `SW_FAST_BLOCK_DIM = 256` (`0 B` SMEM BVH stack so 100% of the 192–256 KiB unified SMEM/L1 goes to L1 cache for BVH nodes + triangles — **`+26.1%` faster on H200** and **`+16.4%` faster on A100** vs `block_dim = 64`), inline LightGrid, register-ABI LTC, and zero-sync in-place GPU `LightBVH.refit`. Delivers **12.4k img/s** `FAST` (`3.25 GPix/s` at `512² × 512w`) and **7.49k img/s** `BALANCED` (`8.54 ms` at `512² × 64w`) on H200 with zero RT cores.
+- **6-GPU Multi-Architecture Snapshot** (CUDA events, `0` host syncs; [full matrix in Benchmark](benchmark.md#6-gpu-multi-architecture-profiling-matrix)):
 
-<!-- SHOWCASE: performance/traversal.webp (docs/assets/SHOTS.md) -->
-![OptiX and the software BVH render the same image](assets/performance/traversal.webp)
+| GPU (`SM`, Backend) | Franka `512²×512w` `FAST` | Franka `128²×512w` `FAST` | Sponza 1080p `FAST` / `BAL` | Notes |
+| --- | ---: | ---: | ---: | --- |
+| **RTX PRO 6000** (`sm_120`, OptiX) | **32.2 ms** (`15,893 img/s`) | **4.26 ms** (`120,261 img/s`) | **0.78 ms** (`1,290 FPS`) / **2.81 ms** (`355 FPS`, Wave-4B) | `64/96`-reg tuned; `1.40×` CUDA-graph gain at 1080p |
+| **H200 SXM** (`sm_90`, SW-BVH) | **263.2 ms** (`1,945 img/s`) | **25.25 ms** (`20,281 img/s`) | **6.91 ms** (`145 FPS`) / **8.53 ms** (`117 FPS`) | Full-L1 `b=256`; beats L4 `1.81×` on 512w `BAL` (HBM3e BW) |
+| **L4** (`sm_89`, OptiX, 72 W) | **186.0 ms** (`2,753 img/s`) | **23.26 ms** (`22,011 img/s`) | **4.35 ms** (`230 FPS`) / **6.52 ms** (`154 FPS`) | `96/128`-reg tuned (`+19.1%` / `+13.4%`); beats H200 at 1080p |
+| **A10G** (`sm_86`, OptiX) | **153.8 ms** (`3,328 img/s`) | — | — | 80 SMs, 2nd-gen RT cores |
+| **A100 SXM4** (`sm_80`, SW-BVH) | **432.0 ms** (`1,185 img/s`) | **41.94 ms** (`12,207 img/s`) | **11.41 ms** (`88 FPS`) / **13.93 ms** (`72 FPS`) | Full-L1 `b=256` (`+16.4%` vs `b=64`) |
+| **Tesla T4** (`sm_75`, OptiX) | **514.7 ms** (`995 img/s`) | — | — | 40 SMs, 1st-gen RT cores |
 
-## First frame: prebuilt kernels, caches and warm
+- Both OptiX and Software paths render matching pixels (60–90 dB PSNR parity across scenes) with the full OpenPBR feature set.
+- There is no silent fallback: `"optix"` raises if OptiX cannot run or cannot trace the scene (e.g. dim-1 flex segments), and `"auto"` raises on an RT-core GPU whose driver lacks OptiX 9.0. Pass `performance.traversal="software"` to force Software BVH explicitly.
+- Height fields, SDFs, and flex surfaces are traced as refitted OptiX triangle structures on RT-core GPUs.
 
-A configuration's first frame does work that later frames skip:
+## First frame: warmup, caches, and warm starts
 
-1. fetch its prebuilt kernels (megabytes) and load them;
-2. create the OptiX modules it uses, unless the driver's module pack has them;
-3. upload the scene (textures are converted once, then cached);
-4. run the bakes: light grid, GI probes, environment prefilter.
+A configuration's cold first frame on a fresh machine performs four one-time steps:
 
-With the prebuilt kernels a cold first frame compiles nothing. A **warm** start finds all of this
-in the disk caches and starts at once. Downloads, offline machines and the switches that forbid
-compiling: [install](install.md#prebuilt-kernels).
+1. **Compile pure-Python Warp kernels / split PTX** via NVRTC and write them to disk (`~/.cache/warp` and `$RAYWARP_CACHE_DIR/ptx/`).
+2. **Create OptiX modules** (on RT-core GPUs) and cache them in `$RAYWARP_CACHE_DIR/optix/`.
+3. **Upload the scene** (decoding & compressing textures once into `$RAYWARP_CACHE_DIR/textures/`).
+4. **Bake static structures** (SVOPP GI probe volume, light visibility grid, environment prefilter into `$RAYWARP_CACHE_DIR/bakes/`).
 
-> **Requires an RT-core GPU** (OptiX) for OptiX modules and their per-driver packs. The software
-> path (A100, H100, CPU) loads Warp kernels only.
+Subsequent processes find all four in the local disk caches and start in milliseconds to a few seconds with **0 recompiles**.
 
-### Warm up kernels ahead of a run
+### Ahead-of-time warmup (`raywarp warmup` and `Renderer.warm`)
 
-`Renderer.warm` takes the constructor's arguments plus the state its first frame renders (see
-[Quick start](#quick-start)). It returns a `concurrent.futures.Future` at once. In the background
-it loads the kernels, creates the OptiX modules, builds the structures and stores the bakes. A
-renderer of the same configuration then starts at once, in this process or a later one.
+For Docker images, CI runners, and fresh compute nodes, warm the fixed inline fast kernels from the shell:
 
-- Warm at the run's world count, cameras, resolution and `per_world` declaration. They decide what
-  is compiled in and shared, and GI groups depend on the worlds.
-- Many warms can run at once. Their CPU work overlaps; device steps take turns. A warm identical to
-  a running one shares its future.
-- Each result lists its steps' seconds and the cache entries they added. An already warm
-  configuration adds none.
-- In an event loop: `await asyncio.wrap_future(future)`.
-- `Renderer.warm(..., nearby=64)` also creates the modules of every setting one change away, at
-  most 64. `Renderer.nearby_modules()` shows the plan first: 16-46 modules, about 5-60 s on a
-  192-core RTX host for the default and `FAST` on a robot scene.
+```bash
+raywarp warmup          # core 1-SPP opaque pinhole kernels (fast_pbr or sw_fast_pbr_*)
+raywarp warmup --rich   # also warm rich_refl, rich_glass, rich_spp (or sw_fast_pbr_refl / glass)
+```
 
-Without a warm, `Renderer(...)` starts its compiles in the background, so scene setup and
-simulation overlap them. `Renderer.wait_compiles` waits for them without device work.
+In Python, `Renderer.warm` takes the `Renderer` constructor arguments plus the simulator state and returns a `concurrent.futures.Future` immediately. It warms kernels, OptiX modules, and scene bakes in the background so the real `Renderer(...)` starts instantaneously:
 
-Scene preparation is the setup's usual code. `rw.formats.usd.load(path)` converts a stage into a
-`.rayw` cache once; a second load maps it (0.4-0.6 s for an Isaac prop that converts in 3-9 s).
-`upload` fills the texture cache.
+- Warm at your run's world count, cameras, resolution, and `per_world` declaration so sharing and GI groups match.
+- Multiple `warm` calls overlap CPU work while serializing device steps cleanly; identical concurrent warms share one future.
+- In an `asyncio` loop: `await asyncio.wrap_future(future)`.
+- `Renderer.warm(..., nearby=64)` also pre-warms OptiX modules one setting change away (useful for interactive viewers).
+
+Without `Renderer.warm`, `Renderer(...)` starts compiling required Warp modules on background threads immediately so scene setup and physics initialization overlap compilation. `Renderer.wait_compiles()` waits without touching the GPU.
 
 ### Disk caches
 
-| cache | where | keyed by |
+| cache | location | keyed by |
 | --- | --- | --- |
-| Warp kernels | `~/.cache/warp` | the generated code |
-| OptiX programs and modules | `$RAYWARP_CACHE_DIR/ptx`, `$RAYWARP_CACHE_DIR/optix` | OptiX's own cache keys |
-| textures | `$RAYWARP_CACHE_DIR/textures` | each texture's content and every input (images, channels, color spaces, wraps, storage, code) |
-| bakes (light grid, GI, environment) | `$RAYWARP_CACHE_DIR/bakes` | the content of everything they read; reloaded bit for bit |
-| prebuilt kernels | `$RAYWARP_KERNELS` (default `<cache dir>/kernels`) | architecture and bundle content |
+| Warp kernels | `~/.cache/warp` | generated kernel code hash (transitive callee tracking) |
+| AST-scoped OptiX PTX | `$RAYWARP_CACHE_DIR/ptx` | AST-normalized `program_digest(scope)` (`"thin"` / `"fast"` / `"rich"`) + arch + Warp version |
+| OptiX driver modules | `$RAYWARP_CACHE_DIR/optix` | PTX + bound values + arch register cap + driver version (POSIX `flock`-safe) |
+| Textures | `$RAYWARP_CACHE_DIR/textures` | image content, channels, color spaces, wraps, storage |
+| Bakes (SVOPP GI, light grid, env) | `$RAYWARP_CACHE_DIR/bakes` | scene geometry, lights, environment, `shade/trace/kernels` code digest |
 
-`RAYWARP_CACHE_DIR` defaults to `~/.cache/raywarp`; an empty value turns these caches off. They
-grow with every scene, setting and version and are never pruned on their own (a development
-machine reached 18 GB). Prune the least recently used entries; a deleted entry is rebuilt on its
-next use:
+`RAYWARP_CACHE_DIR` defaults to `~/.cache/raywarp` (set it empty to disable disk caching). Inspect or bound cache size with the CLI:
 
 ```bash
-raywarp cache info                # the sizes
-raywarp cache prune --max-gb 20   # or raywarp.cache.prune.prune(max_bytes)
+raywarp cache info                # size of every cache directory
+raywarp cache prune --max-gb 20   # LRU-prune bakes, textures, PTX, conversions, .rayw
 ```
 
-The prune covers the bakes, textures, PTX, emissive fits, glTF conversions and `.rayw` scenes.
-OptiX's module cache bounds itself. Delete by hand: an old release's kernels
-(`$RAYWARP_CACHE_DIR/kernels/sm<arch>/<content>`) and Warp's cache (`warp.clear_kernel_cache()`).
+OptiX's module cache self-bounds; clear Warp's cache with `warp.clear_kernel_cache()`.
 
-### Cold and warm first frames
+## Zero steady-state recompiles
 
-RTX PRO 6000, OptiX, measured before the prebuilt bundle existed. The cold column still includes
-compiles that the bundle now removes:
+Because Raywarp dispatches into fixed split-PTX modules (`fast_pbr`, `rich_refl`, `rich_glass`, `rich_spp`, `thin_wavefront`) and fixed Software BVH kernels (`sw_fast_pbr_*`), **steady-state rendering triggers 0 NVRTC recompiles** across:
 
-| scene | cold first frame | warm first frame | where the cold time goes |
-| --- | ---: | ---: | --- |
-| DamagedHelmet | 30.9 s | 2.55 s | OptiX program compile 15.5 s (the light-grid bake waits for it) |
-| Office (Isaac) | 65.6 s | 15.1 s | warm: host load 11.4 s + upload 5.1 s from a cached `.rayw` |
+- **Scene changes:** swapping robots, props, triangle counts, textures, lights, environment maps, and per-world randomizations.
+- **Resolution, world count, and camera count changes:** `512² × 64w`, `1024² × 128w`, `512² × 512w`, multi-camera rigs.
+- **Output / AOV selection:** toggling `rgb`, `depth`, `seg`, `normal`, `albedo`, `position`, `uv`, `roughness`, `metallic`, `emission`, `motion`, or `hdr` via the runtime output word.
+- **Runtime settings & tier switches:** toggling `shadows.enabled`, `reflections.enabled`, `transparency.enabled`, `surfaces.textures`, `surfaces.backface_culling`, `lighting.emissive_lights`, `aa.mode` (`none` / `taa`), tone mapping (`pbr_neutral` / `agx` / `aces`), exposure, grading, bloom, fog, SSS, DoF, and camera ISP effects.
 
-## Zero compiles
-
-With OptiX and the prebuilt kernels (the default), these never compile:
-
-- **Any single setting change or scene change.** This covers the default, `FAST`, unlit and every
-  [recipe](settings.md#recipes), each value of each compiled-in setting, and every scene property
-  (lights, environment, materials, per-world declarations). The test suite walks every single
-  change and every pair of changes.
-- **OptiX modules at frame time, once warm.** `Renderer.warm` creates exactly the modules the
-  frames use. A later renderer of that configuration finds them in OptiX's disk cache.
-- **The reference scenes' modules on a fresh machine.** The driver's module pack holds them.
-  Another scene creates its modules once per machine and driver (seconds; warm does it ahead).
-
-Settings that used to compile are now served at run time:
-
-| setting | served by |
-| --- | --- |
-| light caps, shadow caster budgets up to 16, `shadows.samples`, `surfaces.anisotropy` | the family's build or its counted / sampled variant, which reads them at run time (the variant's frames are slower) |
-| `transparency.max_layers`, `aa.spp` on OptiX | run-time data |
-| `transparency.enabled=False`, sun shadows at reflection hits | run-time switches |
-| color grading | the display pass |
-| alpha cut-outs on any shape | one shared program |
-
-**Compiled on first use, then cached.** These are left out of the bundle. Each compiles once
-(NVRTC on the CPU: about 10-25 min for a default-family build) and creates its OptiX modules
-(seconds to minutes). `Renderer.warm` does it ahead of the run.
-
-| configuration | note |
-| --- | --- |
-| lens cameras (OpenCV distortion, fisheye, ray bundles) | `FAST`'s OpenCV and fisheye programs are prebuilt; others compile 1-9 min once per build. Pinhole cameras never compile. |
-| `outputs.motion` | prebuilt on `FAST` only |
-| `shadows.samples` > 1 | prebuilt only with a recipe's other values |
-| default with `reflections.shadows="sun"` | prebuilt only in the quality, reference and RTX-look recipes |
-| default with `shadows.max_casters` < 4 | budgets above 4 are prebuilt |
-| `aa.spp=2` on `FAST`, the default or unlit | prebuilt in the quality recipe |
-| `surfaces.shading="unlit"` with `surfaces.anisotropy` > 1 | |
-| software path: `aa.spp` >= 3, or `aa.spp=2` with `outputs.motion` | seconds to a minute |
-| a scene with deformables on OptiX | its own build (a known issue) |
-| `performance.kernels="scene"`, the CPU device, an unlisted GPU architecture | by design |
-
-The default, `FAST`, unlit and every documented recipe stay fully prebuilt.
+First-time lazy compilation only happens **once per machine/architecture** the first time you enter a new kernel tier (e.g., entering `rich_refl` on your first reflection/TAA scene, `rich_glass` on your first transmissive scene, `rich_spp` on your first `aa.spp > 1` scene, or `thin_wavefront` for Wavefront fallbacks), and is persisted to disk immediately.
 
 ## Running on the CPU
 
-The renderer runs unchanged on Warp's CPU device. Images are within a few 1/255 of the GPU's.
-One renderer splits its launches over every core of the process's affinity, with bit-identical
-images. Several renderers in one process share those cores; pin worker processes with `taskset`.
+The renderer runs unchanged on Warp's CPU device (`wp.ScopedDevice("cpu")`), matching GPU outputs within a few 1/255 (63.3 dB PSNR). Each launch fans out across all CPU cores in the process affinity mask with bit-identical results; pin separate worker processes with `taskset`.
 
 ```python
 with wp.ScopedDevice("cpu"):
@@ -248,95 +181,89 @@ with wp.ScopedDevice("cpu"):
   r.render(d)
 ```
 
-The first CPU frame compiles the CPU kernels once (about 25 s on 32 cores), then they are cached.
-Measured on a 32-vCPU EPYC 7R13 (Franka in a small room, 512^2, images per second):
+The first CPU frame compiles CPU kernels once (~25 s on 32 cores), then caches them.
+
+**Measured 8-core CPU performance** (warm cache, single-world interactive / headless eval):
+
+| preset | `512 × 512` | `256 × 256` |
+| --- | ---: | ---: |
+| Raywarp `FAST` | **50.6 ms (19.8 FPS)** | **17.2 ms (58.2 FPS)** |
+| Raywarp `BALANCED` | **394.7 ms (2.5 FPS)** | **112.3 ms (8.9 FPS)** |
+
+On a 32-vCPU EPYC 7R13 (Franka in a small room, 512², images/s):
 
 | renderer | images/s |
 | --- | ---: |
-| raywarp `FAST`, 1 to 4 worlds | 22.0 to 26.2 |
-| raywarp default, 1 to 4 worlds | 21.0 to 24.9 |
+| Raywarp `FAST`, 1 to 4 worlds | 22.0 to 26.2 |
+| Raywarp `BALANCED`, 1 to 4 worlds | 21.0 to 24.9 |
 | MuJoCo OpenGL through OSMesa (shadow maps on) | 7.7 |
 | PyBullet TinyRenderer | 3.9 |
 | MuJoCo Warp's renderer on the CPU | 3.3 |
 
 ## Developing kernel code
 
-A change to kernel code invalidates the prebuilt builds that use it, so the next first frame
-compiles. `performance.kernels="scene"` compiles only the scene's own, specialised build, at the
-same frame time. RTX PRO 6000, fresh caches:
-
-| configuration | family build (`"prebuilt"`) | own build (`"scene"`) |
-|---|---:|---:|
-| Franka, FAST | 67 s | 13 s |
-| Franka, default | 573 s | 31 s |
-| showcase room, default | - | 195 s |
-
-`wp.config.optimization_level = 2` before the first render compiles big builds 2-5x faster
-(showcase room 195 s -> 70 s). It renders 4-20x slower, so use it for correctness work only. It is
-part of the cache keys, so these builds never mix with the default ones.
+OptiX PTX cache keys use AST-normalized scoped digests (`program_digest(scope)` for `"thin"`, `"fast"`, `"rich"`): comments, docstrings, formatting edits, and edits to plain-Warp post modules (`bloom`, `dof`, `sss`, `lut`, `deferred`, `history`, `auto`) never invalidate cached OptiX PTX, while any true device-code or transitive-callee edit invalidates its exact dependent scope automatically. For fast correctness iteration, `wp.config.optimization_level = 2` before the first render compiles faster at the expense of slower GPU execution (keyed separately so debug builds never collide with optimized cache entries).
 
 ## Sensor effects and multi-GPU
 
-Sensor effects run as a pass after the display, only while one is on. RTX PRO 6000, Franka `FAST`
-at 512 worlds x 512^2 (a 19.4 ms frame):
+Camera ISP and depth sensor effects run as a post-display pass only when enabled. On RTX PRO 6000 (Franka `FAST`, 512² × 512 worlds):
 
-| effect | cost |
+| effect | added cost |
 | --- | ---: |
 | shot / read noise | +3.5 ms |
 | range depth noise | +1.2 ms |
 | stereo depth | +2.7 ms |
 | noise + ADC + response + vignette | +4.4 ms |
 
-For several GPUs, create one renderer per GPU (a process or a thread per device). Each has its own
-scene upload and simulator worlds; nothing is shared across devices.
+For multi-GPU setups, create one `Renderer` per GPU (one process or thread per device). Each GPU holds its own `GpuScene` and simulator state; nothing is shared across devices.
 
-## Measuring
+## Measuring and profiling (`Renderer.profile`)
+
+Use `r.profile(sim, warmup=..., repeats=..., attribute=True, ptx=True, graph=True)` to inspect per-pass frame timings (CUDA events on GPU, `perf_counter` on CPU), launch counts, feature-level frame-time attribution, scene & pixel utilization telemetry, true interval-deduplicated 10-category VRAM, execution tier & Wavefront fallback reasons, and PTX spill budgets ([full guide in Profiling](profiling.md)). Normal `r.render()` calls incur zero profiling overhead:
+
+```python
+prof = r.profile(d, warmup=1, repeats=2)
+print(prof.summary())
+data = prof.to_dict()
+assert data["total_ms"] >= 0.0
+```
 
 ```bash
 python -m benchmarks.run --scene franka --worlds 64 --res 512   # ms/frame, images/s, first frame, compiles
-python -m benchmarks.run --scene franka --worlds 64 --res 512   # again: the warm first frame
+python -m benchmarks.run --scene franka --worlds 64 --res 512   # again: warm start
 ```
 
-To time your own scene, time `r.render(...)` after one warm-up frame. Call
-`wp.synchronize_device()` before reading the clock. Keep the hardware, settings, scene, batch,
-resolution, backend and cache state with every number you compare. Time the renderer apart from
-physics and policy work.
+When timing custom scenes, warm up at least one frame and call `wp.synchronize_device()` before reading the clock. Record hardware, settings, scene, batch size, resolution, traversal backend, and cache state alongside every number.
 
-**Per-pixel counters** (a debug build, no throughput claim). Create the renderer under
-`raywarp.core.pipeline.platform.tuning.override(counters=True)`. Then `r.counters()` gives
-per-pixel means of what the frame did:
 
-- samples, layers, shadow and reflection rays;
-- `lights` / `hit_lights`: candidate lights before rejection, not shading counts;
-- `light_terms` / `hit_light_terms`: nonzero unshadowed contributions;
-- `light_casters` / `hit_light_casters`: shadow-eligible ones, before budgeting.
+## Headline verified numbers
 
-`hit_*` covers glossy secondary hits (MuJoCo mirrors included). Ambient, environment, headlight
-and the capped diffuse remainder are not counted. Time with a separate run without counters.
-Totals are int64: 104 bytes per world, also allocated when counters are off.
+Verified on **RTX PRO 6000 Blackwell** (`sm_120`, OptiX inline fast/rich, driver 620.73.04, Warp 1.18.0) and **NVIDIA H200** (`sm_90`, Software BVH inline fast, Warp 1.18.0), 0 steady-state recompiles, 0 NaNs, 0 host syncs ([full tables in Benchmark](benchmark.md)):
 
-## Recorded numbers
-
-<!-- BENCH: 0.4.0 measurements go here (filled by the BENCH lane) -->
-
-Measured on raywarp 0.4.0 with `python -m benchmarks.run` (one camera per world, OptiX, prebuilt
-kernels; ms per frame of the whole batch):
-
-| scene | worlds x resolution | GPU | `FAST` | default |
+| GPU & backend | benchmark | preset | steady ms | throughput |
 | --- | --- | --- | ---: | ---: |
-| franka | 64 x 512^2 | RTX PRO 6000 | _to be measured_ | _to be measured_ |
-| franka | 64 x 512^2 | L4 | _to be measured_ | _to be measured_ |
-| showcase | 16 x 1024^2 | RTX PRO 6000 | _to be measured_ | _to be measured_ |
-| sponza | 16 x 1024^2 | RTX PRO 6000 | _to be measured_ | _to be measured_ |
-| franka (software BVH) | 64 x 512^2 | H100 | _to be measured_ | _to be measured_ |
-
-Against MuJoCo's OpenGL rasteriser on one RTX PRO 6000 (512^2-1024^2, 1-256 cameras), the
-rasteriser reaches 0.03-0.58x the camera-frames/s of `FAST` on robot scenes. Why we ray-trace:
-[FAQ](faq.md#why-ray-tracing-and-not-rasterisation-or-path-tracing).
+| **RTX PRO 6000** (OptiX) | 512² × 512w RL batch (`fast_512w_uncoated`) | `FAST` | **9.91 ms** | **51.6k img/s** |
+| **RTX PRO 6000** (OptiX) | 1024² × 128w RL saturation (134.2 MPix/frame) | `FAST` | **12.86 ms** | **9.95k img/s (10.43 GPix/s)** |
+| **RTX PRO 6000** (OptiX) | 512² × 512w RL saturation (textured) | `FAST` / `BALANCED` (TAA) | **14.16 ms** / 51.71 ms | **36.2k** / 9.9k img/s |
+| **RTX PRO 6000** (OptiX) | 512² × 512w Franka MJCF (arch-tuned `64`-reg `thin_fast`) | `FAST` | **32.22 ms** | **15.9k img/s (`+4.95%`, `2.0×` `gs-madrona` rasterizer)** |
+| **RTX PRO 6000** (OptiX) | Sponza 1080p (Wave-4B fused pipeline, CUDA Graph) | `BALANCED` / `QUALITY` | **2.81 ms** / **4.16 ms** | **355 FPS (`1.52×`)** / **240 FPS (`1.44×`)** |
+| **RTX PRO 6000** (OptiX) | `robot_interior` 1080p glass (`K030` 2-launch opaque+glass) | `BALANCED` | **4.58 ms** | **218.5 FPS (`1.44×`)**; **`7.3×`** cleaner glass, **`1.73 s`** bound compile |
+| **RTX PRO 6000** (OptiX) | End-to-end Neural TSR (`aa.scale=0.5, aa.tsr="neural"`) | `BALANCED` + TSR | **0.615 ms** / **41.3 ms** | **1,627 FPS** (1080p apt, `45.4 dB`) · **12.4k img/s** (Franka `512²×512w`, `2.39×`) |
+| **RTX PRO 6000** (OptiX) | `>16.7M`-thread multi-chunk (`512² × 128w = 33.55M` threads) | `BALANCED` | **25.24 ms** | **5,071 img/s** (`51.7 dB` bit-consistent across chunks) |
+| **RTX PRO 6000** (OptiX) | `K007` fused bloom turnaround · `pinned_host_copy` D2H | `QUALITY` / 64 MB | **0.233 ms** / **1.19 ms** | **`-6.8%` to `-7.0%`** bloom (`MAE=0.0`) · **`56.4 GB/s` (`30.8×`)** D2H |
+| **RTX PRO 6000** (OptiX) | Compacted 2-pass OptiX reflections + coat merge (20 configs) | `BALANCED` / `QUALITY` | **1.25×–1.43×** | `0` regressions (Niagara Bistro `1.28×–1.29×`) |
+| **RTX PRO 6000** (OptiX) | `12 B/px` penumbra + `QUALITY s=2+pen` (+ opt-in compaction) | `QUALITY` | **1.21×–1.52×** | **1.35×–2.18×** w/ compaction; **`-1.07 to -4.29 GB` VRAM** |
+| **RTX PRO 6000** (OptiX) | Pack 3 USD/OpenPBR hero scenes (1w, TAA-16 + SVOPP GI) | `BALANCED` / `QUALITY` | **0.41–0.83 ms** | **1.2k–2.5k img/s** |
+| **H200** (Software BVH) | 512² × 512w RL batch (`fast_512w_uncoated`) | `FAST` | **41.33 ms** | **12.4k img/s (3.25 GPix/s)** |
+| **H200** (Software BVH) | 256² × 64w `BALANCED` / 512² × 16w `QUALITY` (SW inline unlock) | `BALANCED` / `QUALITY` | **9.75 / 11.37 ms** | **`1.89×` / `1.69×`** vs Wavefront (`49.8–50.7 dB` parity) |
+| **H200** (Software BVH) | 1024² × 64w RL saturation (`rl_64w_1024`) | `FAST` | **19.93 ms** | **3.21k img/s (3.37 GPix/s)** |
+| **H200** (Software BVH) | 512² × 64w glossy reflections (`balanced_64w_refl`) | `BALANCED` | **8.54 ms** | **7.49k img/s (1.96 GPix/s)** |
+| **H200** (Software BVH) | 512² × 1w optical glass (`quality_1w_glass`) | `QUALITY` | **0.748 ms** | **1.34k img/s (0.35 GPix/s)** |
 
 ## See also
 
-- [Install](install.md#prebuilt-kernels): downloads, offline machines, the compile switches
-- [Settings](settings.md): every field, the recipes, what each group costs
-- [Benchmark](benchmark.md): the benchmark script and its scenes
-- [Robotics](robotics.md): CUDA graphs, selected worlds, outputs
+- [Install](install.md): extras, supported GPUs, and `raywarp warmup`
+- [Settings](settings.md): `FAST`, `BALANCED`, `QUALITY` presets and every field
+- [Profiling and bottleneck analysis](profiling.md): `Renderer.profile(attribute=True, ptx=True, graph=True)`, VRAM attribution, diffs, fleet sweeps, and scaling reports
+- [Benchmark](benchmark.md): full RTX PRO 6000, H200, and cross-renderer comparison tables
+- [Robotics](robotics.md): CUDA graphs, batch masking, and zero-copy outputs

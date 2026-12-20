@@ -21,6 +21,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import dataclasses
+import hashlib
 import os
 import threading
 from collections.abc import Callable, Generator, Sequence
@@ -153,12 +154,15 @@ class Probed:
     base: the stored top level, None when left to the build (over AHEAD_BYTES).
     error: the decode error ("": none).
     state: the file's state when read (fstat of the open file; None: not read here).
+    raw_digest: 16-byte blake2b digest of the raw compressed file bytes (empty for arrays/derived/
+      UDIM or failed reads), enabling pre-decode deduplication before decoding & `.rayw` writing.
   """
 
   info: ImageInfo
   base: Texels | None = None
   error: str = ""
   state: Dependency | None = None
+  raw_digest: bytes = b""
 
 
 def _resolved(item: concurrent.futures.Future[Probed] | ImageSource | Probed) -> Probed:
@@ -204,11 +208,12 @@ class Ahead:
     budget now (the top level then stays reserved: it is kept until the build)."""
     with self._reads.hold(probe_bytes(source)):
       data, state = read_file(source)
+      raw_digest = hashlib.blake2b(data, digest_size=DIGEST_BYTES).digest() if (source.path and data is not None) else b""
       info = probe(source, data)
       working, kept = decode_bytes(info, 1), image_nbytes(info, 1)
       if info.error or working > self._decode_bytes or not self.budget.try_acquire(working):
         del data
-        return Probed(info=info, state=state)
+        return Probed(info=info, state=state, raw_digest=raw_digest)
       try:
         base, error = decode_base(source, info, data)
       except BaseException:
@@ -217,7 +222,7 @@ class Ahead:
         raise
       del data
       self.budget.release(working - kept)
-      return Probed(info=info, base=base, error=error, state=state)
+      return Probed(info=info, base=base, error=error, state=state, raw_digest=raw_digest)
 
   def results(self) -> list[Probed]:
     """Every submitted image's result (in order), once all are done (arrays probed now; kept
@@ -242,7 +247,7 @@ class Ahead:
     results = self.results()
     # The kept top levels leave the budget with them (the build's decode budget covers them next).
     self.budget.release(sum(image_nbytes(p.info, 1) for p in results if p.base is not None))
-    self._items = [Probed(info=p.info, state=p.state) for p in results]
+    self._items = [Probed(info=p.info, state=p.state, raw_digest=p.raw_digest) for p in results]
 
 
 @dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
@@ -261,12 +266,19 @@ class BlobLayout:
   total: int
 
   @staticmethod
-  def of(infos: Sequence[ImageInfo], *, mips: bool) -> BlobLayout:
-    """Layout of images `infos`, with full mip chains when `mips`."""
+  def of(infos: Sequence[ImageInfo], *, mips: bool, canonical: Sequence[int] | None = None) -> BlobLayout:
+    """Layout of images `infos`, with full mip chains when `mips`.
+
+    When `canonical` maps duplicate image `i` to an earlier canonical index `j < i` (pre-decode
+    byte-hash deduplication), `i` reuses `offsets[j]` without reserving redundant blob bytes.
+    """
     levels = [mip_count(i.width, i.height) if mips else 1 for i in infos]
     offsets: list[int] = []
     total = 0
-    for info, nlevel in zip(infos, levels, strict=True):
+    for idx, (info, nlevel) in enumerate(zip(infos, levels, strict=True)):
+      if canonical is not None and canonical[idx] != idx:
+        offsets.append(offsets[canonical[idx]])
+        continue
       offsets.append(total)
       total = align(total + image_nbytes(info, nlevel))
     return BlobLayout(levels=levels, offsets=offsets, total=total)
@@ -317,23 +329,47 @@ class Compaction:
   shared: int
 
 
-def compaction(layout: BlobLayout, digests: np.ndarray[[int, int], np.dtype[np.uint8]]) -> Compaction:
+def is_constant_texels(texels: np.ndarray) -> bool:
+  """Whether every texel of `(h, w, c)` `texels` is bitwise equal to `texels[0, 0]`."""
+  h, w = texels.shape[:2]
+  if h <= 1 and w <= 1:
+    return True
+  bits = f"u{texels.itemsize}"
+  v = texels.view(bits)
+  first = v[0, 0]
+  if not (np.array_equal(v[-1, -1], first) and np.array_equal(v[h // 2, w // 2], first)):
+    return False
+  return bool(np.all(v == v[:1, :1]))
+
+
+def compaction(
+  layout: BlobLayout,
+  digests: np.ndarray[[int, int], np.dtype[np.uint8]],
+  *,
+  sizes: Sequence[int] | None = None,
+) -> Compaction:
   """The compaction of `layout`'s blob once its images' content `digests` are known (each image
-  ALIGN-aligned, as laid out)."""
-  ends = [*layout.offsets[1:], layout.total][: len(layout.offsets)]
+  ALIGN-aligned, as laid out; `sizes` gives each image's actual written bytes when an image shrank
+  at decode, e.g. constant-image 1 x 1 folding)."""
+  if not layout.offsets:
+    return Compaction(offsets=[], moves=[], total=0, shared=0)
+  # Each unique offset ends at the next strictly greater offset (deduped images share offsets).
+  unique_starts = sorted(set(layout.offsets))
+  next_start = dict(zip(unique_starts, [*unique_starts[1:], layout.total], strict=True))
   first: dict[bytes, int] = {}
   offsets: list[int] = []
   moves: list[tuple[int, int, int]] = []
   total = 0
-  for i, (start, end) in enumerate(zip(layout.offsets, ends, strict=True)):
+  for i, start in enumerate(layout.offsets):
     kept = first.setdefault(digests[i].tobytes(), i)
     if kept != i:
       offsets.append(offsets[kept])
       continue
+    size = (next_start[start] - start) if sizes is None else align(sizes[i])
     offsets.append(total)
     if total != start:
-      moves.append((start, total, end - start))
-    total += end - start
+      moves.append((start, total, size))
+    total += size
   return Compaction(offsets=offsets, moves=moves, total=total, shared=len(offsets) - len(first))
 
 
@@ -374,16 +410,29 @@ def decode_all(  # noqa: PLR0913  # image inputs, then keyword-only sink and exe
   sink: Sink,
   threads: int | None = None,
   budget: ByteBudget | None = None,
+  fold_constant: Sequence[bool] | None = None,
+  canonical: Sequence[int] | None = None,
 ) -> list[str]:
-  """Decodes every image not decoded ahead (largest first), adds its mips and hands its levels to
-  `sink(i, levels)`; returns each image's error ("": none).
+  """Decodes every canonical image not decoded ahead (largest first), adds its mips and hands its
+  levels to `sink(i, levels)`; returns each image's error ("": none).
 
   `sink` runs on the worker thread (it copies the pixels into the blob or writes them to the
   cache file with `os.pwrite`, both of which release the GIL). Each worker holds its image's
   `decode_bytes` in `budget` (default: a new DECODE_BYTES one) while it works. Decoded top
-  levels are released from `probed` once handed over.
+  levels are released from `probed` once handed over. When `fold_constant[i]` is True and image
+  `i`'s decoded top level is spatially constant, it collapses to a single 1 x 1 level before mip
+  generation. Duplicate entries (`canonical[i] != i`) skip decode and inherit their canonical
+  entry's error.
   """
-  order = sorted(range(len(sources)), key=lambda i: -probed[i].info.width * probed[i].info.height)
+  if canonical is not None:
+    # Release any ahead-decoded base on duplicate entries before reserving retained memory.
+    for i, p in enumerate(probed):
+      if canonical[i] != i and p.base is not None:
+        probed[i] = dataclasses.replace(p, base=None)
+    to_decode = [i for i in range(len(sources)) if canonical[i] == i]
+  else:
+    to_decode = list(range(len(sources)))
+  order = sorted(to_decode, key=lambda i: -probed[i].info.width * probed[i].info.height)
   memory = ByteBudget(DECODE_BYTES) if budget is None else budget
   _reserve_retained(probed, levels, memory)
 
@@ -396,9 +445,14 @@ def decode_all(  # noqa: PLR0913  # image inputs, then keyword-only sink and exe
       if p.base is not None:
         memory.release(p.base.nbytes)
       base, error = (p.base, p.error) if p.base is not None else decode_base(sources[i], p.info)
-      probed[i] = Probed(info=p.info, error=error)
-      sink(i, mip_chain(base, levels[i], transfer=sources[i].transfer))
-      del base, p  # release image references before returning their workspace reservation
+      probed[i] = Probed(info=p.info, error=error, raw_digest=p.raw_digest)
+      can_fold = fold_constant is not None and fold_constant[i] and (base.shape[0] > 1 or base.shape[1] > 1)
+      if can_fold and is_constant_texels(base):
+        chain = [np.ascontiguousarray(base[:1, :1])]
+      else:
+        chain = mip_chain(base, levels[i], transfer=sources[i].transfer)
+      sink(i, chain)
+      del base, chain, p  # release image references before returning their workspace reservation
     return error
 
   try:
@@ -412,4 +466,8 @@ def decode_all(  # noqa: PLR0913  # image inputs, then keyword-only sink and exe
   result = [""] * len(sources)
   for i, error in zip(order, errors, strict=True):
     result[i] = error
+  if canonical is not None:
+    for i, canon in enumerate(canonical):
+      if canon != i:
+        result[i] = result[canon]
   return result

@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import dataclasses
 import math
-from typing import Final
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Final
 
 import numpy as np
 import numpy.typing as npt
 
-from raywarp.scene.model.types import Column, Rows
+from raywarp.scene.model.types import Array, Column, Rows
+
+if TYPE_CHECKING:
+  from raywarp.scene.model.tables import Meshes as HostMeshes
 
 # Corners of a triangle (faces of this many corners need no fan).
 _TRIANGLE: Final = 3
@@ -70,8 +76,11 @@ def weld(points: Rows[np.float32, 3] | Rows[np.float64, 3]) -> tuple[Column[np.i
   extent (exact equality would leave seams whose copies differ by rounding open).
   """
   p = np.asarray(points, np.float64)
-  extent = float(np.ptp(p, axis=0).max()) if len(p) else 0.0
-  keys = np.round(p / max(extent * WELD_TOLERANCE, 1e-12)).astype(np.int64)
+  if not len(p):
+    return np.zeros(0, np.int64), np.zeros(0, np.int64)
+  origin = p.min(axis=0)
+  extent = float(np.ptp(p, axis=0).max())
+  keys = np.round((p - origin) / max(extent * WELD_TOLERANCE, 1e-12)).astype(np.int64)
   _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
   return first.astype(np.int64), inverse.reshape(-1).astype(np.int64)
 
@@ -130,3 +139,229 @@ def axis_rotation(axis: str) -> np.ndarray[[3, 3], np.dtype[np.float64]]:
   if axis == "Y":
     return np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]])
   return np.eye(3)
+
+
+# --- 30-bit Morton Z-order spatial triangle & first-use vertex reordering ------------------------
+
+MORTON_MIN_TRIS: Final = 256
+_MORTON_THREADS: Final = 16
+_MAX_POOL_ROWS: Final = np.iinfo(np.int32).max
+
+
+def _build_morton_lut() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+  """Precomputed 10-bit -> 30-bit Morton bit-spread lookup tables for X, Y, Z axes."""
+  lut_z: list[int] = []
+  for v in range(1024):
+    x = (v | (v << 16)) & 0x030000FF
+    x = (x | (x << 8)) & 0x0300F00F
+    x = (x | (x << 4)) & 0x030C30C3
+    lut_z.append((x | (x << 2)) & 0x09249249)
+  z = np.array(lut_z, dtype=np.uint32)
+  return np.array([v << 2 for v in lut_z], dtype=np.uint32), np.array([v << 1 for v in lut_z], dtype=np.uint32), z
+
+
+_MORTON_LUT_X, _MORTON_LUT_Y, _MORTON_LUT_Z = _build_morton_lut()
+
+
+def _disjoint_slices(starts: Sequence[int], counts: Sequence[int]) -> set[int]:
+  """Indices whose non-empty `[start, start + count)` ranges do not overlap any other entry."""
+  items = [(s, s + c, idx) for idx, (s, c) in enumerate(zip(starts, counts, strict=True)) if c > 0]
+  items.sort()
+  ok = set(range(len(starts)))
+  prev_end = -1
+  prev_idx = -1
+  for s, e, idx in items:
+    if s < prev_end:
+      ok.discard(idx)
+      ok.discard(prev_idx)
+    if e > prev_end:
+      prev_end = e
+      prev_idx = idx
+  return ok
+
+
+def _first_use_order(indices: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
+  """`(order, inv)` permuting `[0, n)` into first-appearance order along `indices` (unreferenced
+  entries follow at the tail so `n` stays unchanged)."""
+  flat = indices.reshape(-1)
+  idx_dtype = np.int32 if flat.size < _MAX_POOL_ROWS else np.int64
+  first_idx = np.full(n, flat.size, dtype=idx_dtype)
+  first_idx[flat[::-1]] = np.arange(flat.size).astype(idx_dtype)[::-1]
+  order = np.argsort(first_idx, kind="quicksort")
+  inv = np.empty(n, dtype=np.int32)
+  inv[order] = np.arange(n).astype(np.int32)
+  return order, inv
+
+
+def _morton_tri_order(pts: np.ndarray, tri: np.ndarray) -> np.ndarray | None:
+  """30-bit Morton Z-order sort permutation of triangle centroids (None if degenerate span)."""
+  c = pts[tri[:, 0]].copy()
+  c += pts[tri[:, 1]]
+  c += pts[tri[:, 2]]
+  lo = c.min(axis=0)
+  span = c.max(axis=0) - lo
+  if float(span.max()) <= 1.0e-12:
+    return None
+  scale = 1023.0 / np.maximum(span, 1.0e-12)
+  q = np.clip((c - lo) * scale, 0.0, 1023.0).astype(np.uint32)
+  code = _MORTON_LUT_X[q[:, 0]] | _MORTON_LUT_Y[q[:, 1]] | _MORTON_LUT_Z[q[:, 2]]
+  return np.argsort(code, kind="quicksort")
+
+
+def _reorder_attr_slice(
+  pool: np.ndarray | None,
+  idx_arr: np.ndarray | None,
+  *,
+  aa: int,
+  an: int,
+  ta: int,
+  nt: int,
+  tri_order: np.ndarray | None,
+  tri_s: np.ndarray,
+  new_tris: np.ndarray,
+  v_order: np.ndarray,
+  nv: int,
+  exclusive: bool,
+) -> None:
+  """Permutes one corner-attribute slice along `tri_order` and first-use vertex order."""
+  if pool is None or idx_arr is None or an <= 0:
+    return
+  a_idx = idx_arr[ta : ta + nt]
+  if tri_order is not None:
+    a_idx = a_idx[tri_order]
+  if exclusive and an == nv and np.array_equal(a_idx, tri_s):
+    pool[aa : aa + an] = pool[aa : aa + an][v_order]
+    idx_arr[ta : ta + nt] = new_tris
+    return
+  if exclusive and int(a_idx.min()) >= 0 and int(a_idx.max()) < an:
+    a_ord, a_inv = _first_use_order(a_idx, an)
+    pool[aa : aa + an] = pool[aa : aa + an][a_ord]
+    idx_arr[ta : ta + nt] = a_inv[a_idx]
+    return
+  idx_arr[ta : ta + nt] = a_idx
+
+
+@dataclasses.dataclass(slots=True)
+class _MortonWork:
+  """Mutable host mesh pool slices and exclusivity sets for `morton_reorder_table`."""
+
+  hm: HostMeshes
+  points: np.ndarray
+  tris: np.ndarray
+  normals: np.ndarray | None
+  normal_idx: np.ndarray | None
+  uvs: np.ndarray | None
+  uv_idx: np.ndarray | None
+  uv1_idx: np.ndarray | None
+  colors: np.ndarray | None
+  color_idx: np.ndarray | None
+  excl_n: set[int]
+  excl_u0: set[int]
+  excl_u1: set[int]
+  excl_c: set[int]
+
+  def reorder_mesh(self, m: int) -> None:
+    """Reorders triangles and vertices of host mesh `m` in place in the copied buffers."""
+    hm = self.hm
+    va, nv = int(hm.vert_adr[m]), int(hm.vert_num[m])
+    ta, nt = int(hm.tri_adr[m]), int(hm.tri_num[m])
+    tri = self.tris[ta : ta + nt]
+    if int(tri.min()) < 0 or int(tri.max()) >= nv:
+      return
+    pts = self.points[va : va + nv]
+    tri_order = _morton_tri_order(pts, tri)
+    tri_s = tri[tri_order] if tri_order is not None else tri
+    v_order, inv = _first_use_order(tri_s, nv)
+    self.points[va : va + nv] = pts[v_order]
+    new_tris = inv[tri_s]
+    self.tris[ta : ta + nt] = new_tris
+    for pool, idx_arr, adr, num, excl in (
+      (self.normals, self.normal_idx, int(hm.normal_adr[m]), int(hm.normal_num[m]), m in self.excl_n),
+      (self.uvs, self.uv_idx, int(hm.uv_adr[m]), int(hm.uv_num[m]), m in self.excl_u0),
+      (self.uvs, self.uv1_idx, int(hm.uv1_adr[m]), int(hm.uv1_num[m]), m in self.excl_u1),
+      (self.colors, self.color_idx, int(hm.color_adr[m]), int(hm.color_num[m]), m in self.excl_c),
+    ):
+      _reorder_attr_slice(
+        pool,
+        idx_arr,
+        aa=adr,
+        an=num,
+        ta=ta,
+        nt=nt,
+        tri_order=tri_order,
+        tri_s=tri_s,
+        new_tris=new_tris,
+        v_order=v_order,
+        nv=nv,
+        exclusive=excl,
+      )
+
+
+def morton_reorder_table(hm: HostMeshes, *, min_tris: int = MORTON_MIN_TRIS) -> tuple[HostMeshes, int]:
+  """Bit-exact 30-bit Morton Z-order triangle and first-use vertex reordering on a host `Meshes`
+  table for every mesh with at least `min_tris` triangles; returns `(table, reordered_count)`."""
+  nmesh = len(hm)
+  if nmesh == 0:
+    return hm, 0
+  tri_num = np.asarray(hm.tri_num, np.int64)
+  vert_num = np.asarray(hm.vert_num, np.int64)
+  tri_adr = np.asarray(hm.tri_adr, np.int64)
+  vert_adr = np.asarray(hm.vert_adr, np.int64)
+  disjoint_v = _disjoint_slices(vert_adr.tolist(), vert_num.tolist())
+  disjoint_t = _disjoint_slices(tri_adr.tolist(), tri_num.tolist())
+  candidates = [m for m in range(nmesh) if tri_num[m] >= min_tris and vert_num[m] > 0 and m in disjoint_v and m in disjoint_t]
+  if not candidates:
+    return hm, 0
+
+  n_num = np.asarray(hm.normal_num, np.int64)
+  u0_num = np.asarray(hm.uv_num, np.int64)
+  u1_num = np.asarray(hm.uv1_num, np.int64)
+  c_num = np.asarray(hm.color_num, np.int64)
+  excl_uv_all = _disjoint_slices(
+    [*np.asarray(hm.uv_adr, np.int64).tolist(), *np.asarray(hm.uv1_adr, np.int64).tolist()],
+    [*u0_num.tolist(), *u1_num.tolist()],
+  )
+  arrays: dict[str, Array] = {name: np.asarray(a) for name, a in hm.arrays().items()}
+  has_n = any(n_num[m] > 0 for m in candidates)
+  has_u0 = any(u0_num[m] > 0 for m in candidates)
+  has_u1 = any(u1_num[m] > 0 for m in candidates)
+  has_c = any(c_num[m] > 0 for m in candidates)
+
+  work = _MortonWork(
+    hm=hm,
+    points=np.array(arrays["points"], dtype=np.float32, copy=True),
+    tris=np.array(arrays["tris"], dtype=np.int32, copy=True),
+    normals=np.array(arrays["normals"], dtype=np.float32, copy=True) if has_n else None,
+    normal_idx=np.array(arrays["normal_idx"], dtype=np.int32, copy=True) if has_n else None,
+    uvs=np.array(arrays["uvs"], dtype=np.float32, copy=True) if (has_u0 or has_u1) else None,
+    uv_idx=np.array(arrays["uv_idx"], dtype=np.int32, copy=True) if has_u0 else None,
+    uv1_idx=np.array(arrays["uv1_idx"], dtype=np.int32, copy=True) if has_u1 else None,
+    colors=np.array(arrays["colors"], dtype=np.float32, copy=True) if has_c else None,
+    color_idx=np.array(arrays["color_idx"], dtype=np.int32, copy=True) if has_c else None,
+    excl_n=_disjoint_slices(np.asarray(hm.normal_adr, np.int64).tolist(), n_num.tolist()),
+    excl_u0={m for m in range(nmesh) if m in excl_uv_all},
+    excl_u1={m for m in range(nmesh) if (m + nmesh) in excl_uv_all},
+    excl_c=_disjoint_slices(np.asarray(hm.color_adr, np.int64).tolist(), c_num.tolist()),
+  )
+  if len(candidates) >= 4 and int(tri_num[candidates].sum()) >= 10_000:
+    with concurrent.futures.ThreadPoolExecutor(min(_MORTON_THREADS, len(candidates))) as pool:
+      list(pool.map(work.reorder_mesh, candidates))
+  else:
+    for m in candidates:
+      work.reorder_mesh(m)
+
+  updates: dict[str, Array | None] = {
+    "points": work.points,
+    "tris": work.tris,
+    "normals": work.normals,
+    "normal_idx": work.normal_idx,
+    "uvs": work.uvs,
+    "uv_idx": work.uv_idx,
+    "uv1_idx": work.uv1_idx,
+    "colors": work.colors,
+    "color_idx": work.color_idx,
+  }
+  for k_name, val in updates.items():
+    if val is not None:
+      arrays[k_name] = val
+  return type(hm).from_columns(arrays), len(candidates)

@@ -40,7 +40,7 @@ def test_unlit_fast_compiles_no_lighting(scene):
     **{f"{g.name}": getattr(recipe("unlit_fast"), g.name) for g in dataclasses.fields(rw.RenderSettings)},
   )
   f = s.r.features
-  assert f.unlit and not f.shadows and f.nlight == 0 and not f.reflection and not f.gi
+  assert f.unlit and not f.shadows and f.nlight == 0 and f.glossy == 0 and not f.gi
   assert not f.transparency and not f.env_lit
   s.render()
   assert s.rgb()[0].max() > 0.2

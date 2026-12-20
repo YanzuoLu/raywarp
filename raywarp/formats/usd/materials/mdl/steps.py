@@ -129,10 +129,10 @@ def load_material(ctx: ShadeContext, session: load.Session, prim: Where, shading
   fn = None if definition is None else load.definition(session, ref, definition)
   if definition is None or fn is None:
     return _failed(ctx, prim, f"mdl.unknown_material:{name}", deps=frozenset(deps))
-  given = load.arguments(session, ref, fn, shading.inputs)  # makes the input textures
-  for input_name in given.skipped:
+  skipped, zeroed = load.prepare_inputs(session, ref, fn, shading.inputs)  # validates & makes input textures
+  for input_name in skipped:
     ctx.report.drop(f"mdl.input:{input_name}", prim)
-  for parameter in given.zeroed:
+  for parameter in zeroed:
     ctx.report.approx(f"mdl.parameter_without_default:{parameter}(default-constructed)", prim)
   return Plan(ref=ref, definition=definition, deps=frozenset(deps), paths=session.paths(ref.root))
 

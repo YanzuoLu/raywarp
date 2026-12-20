@@ -3,8 +3,8 @@ extra): every layout and compression it reads (scan-line, tiled, multi-part: the
 
 The image is the data window. Channels: R, G, B (A) -> RGB(A), Y -> grey, else the first
 channels in the file's (alphabetical) order. A file whose decoded channels are all HALF is stored
-as float16 (it holds them exactly), else float32. Without the package an EXR is rejected at
-probe, reported `texture.exr.openexr_missing`.
+as float16 (it holds them exactly), else float32. Without the package an EXR raises `ImportError`
+at probe or decode.
 """
 
 from __future__ import annotations
@@ -21,8 +21,8 @@ from raywarp.scene.images import files
 if TYPE_CHECKING:
   import OpenEXR
 
-# Channel name orders picked, in preference order (RGB(A), then grey).
-_WANTED: Final = (("R", "G", "B", "A"), ("R", "G", "B"), ("Y", "A"), ("Y",))
+# Channel name orders picked, in preference order (RGB(A), RG, then grey).
+_WANTED: Final = (("R", "G", "B", "A"), ("R", "G", "B"), ("R", "G"), ("Y", "A"), ("Y",))
 _MAX_CHANNELS: Final = 4
 _HALF: Final = "HALF"
 
@@ -49,7 +49,7 @@ def _selected(names: list[str]) -> list[str]:
   for n in names:
     layer, _, component = n.rpartition(".")
     layers.setdefault(layer, {})[component.upper()] = n
-  for wanted in _WANTED[:2]:
+  for wanted in _WANTED[:3]:
     for components in layers.values():
       if all(w in components for w in wanted):
         return [components[w] for w in wanted]
@@ -60,10 +60,10 @@ def _require() -> None:
   """Raises without the OpenEXR package.
 
   Raises:
-    ValueError: `texture.exr.openexr_missing: ...`.
+    ImportError: when the `OpenEXR` package is not installed.
   """
   if importlib.util.find_spec("OpenEXR") is None:
-    raise ValueError("texture.exr.openexr_missing: EXR images are decoded by the OpenEXR package (pip install openexr)")
+    raise ImportError("OpenEXR is required to decode EXR images (install raywarp[usd] or pip install openexr)")
 
 
 def _source(path: str) -> str | io.BytesIO:
@@ -75,7 +75,8 @@ def read_header(path: str) -> Header:
   """The header of EXR file `path` (its first part).
 
   Raises:
-    ValueError: without the OpenEXR package, for a sub-sampled channel or an empty data window.
+    ImportError: without the OpenEXR package.
+    ValueError: for a sub-sampled channel or an empty data window.
   """
   _require()
   import OpenEXR  # noqa: PLC0415 (optional dependency: the usd extra)
@@ -91,6 +92,8 @@ def read_header(path: str) -> Header:
     raise ValueError(f"{path}: dataWindow must have positive width and height, got {width} x {height}")
   channels = header["channels"]
   selected = _selected(sorted(channels))
+  if not selected:
+    raise ValueError(f"{path}: EXR file has no channels")
   for name in selected:
     if (channels[name].xSampling, channels[name].ySampling) != (1, 1):
       raise ValueError(f"{path}: sub-sampled channel {name!r} (unsupported)")
@@ -105,8 +108,12 @@ def decode(path: str) -> np.ndarray[[int, int, int], np.dtype[np.float32]]:
   import OpenEXR  # noqa: PLC0415 (optional dependency: the usd extra)
 
   with OpenEXR.File(_source(path), separate_channels=True) as f:
+    if not f.parts:
+      raise ValueError(f"{path}: EXR file has no parts")
     found = f.parts[0].channels
     selected = _selected(sorted(found))
+    if not selected:
+      raise ValueError(f"{path}: EXR file has no channels")
     planes = [_plane(found, name) for name in selected]
   return np.stack([np.asarray(p, np.float32) for p in planes], axis=2)
 

@@ -19,8 +19,8 @@ from __future__ import annotations
 import warp as wp
 
 from raywarp.core.kernels import native
-from raywarp.core.kernels.abi import counters
-from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, no_hit, world_transmit
+from raywarp.core.kernels.abi import toggles
+from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, casts_shadow, no_hit, world_transmit
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.trace.accel.instances import (
   SHARED_TREE,
@@ -151,26 +151,6 @@ def next_unordered(
   return prim
 
 
-@wp.func(inline=True)
-@device_generic
-def count_walk[G: SoftwareFields](
-  # In:
-  geo: G,
-  worldid: int,
-  walk_column: int,
-  nodes: int,
-  candidates: int,
-  drops: int,
-):
-  """Adds one scene walk (`walk_column`), its nodes, candidates and dropped children to world
-  `worldid`'s counters (Features.counters)."""
-  counters.add(geo, worldid, walk_column, 1)
-  counters.add(geo, worldid, wp.static(counters.SCENE_NODES), nodes)
-  counters.add(geo, worldid, wp.static(counters.INSTANCE_TESTS), candidates)
-  if drops > 0:
-    counters.add(geo, worldid, wp.static(counters.STACK_DROPS), drops)
-
-
 @specialize
 def make_cast_ray(
   *,
@@ -178,7 +158,6 @@ def make_cast_ray(
   first_hit: bool,
   trees: BvhTrees,
   two_sided: bool,
-  counted: bool,
   cut_away: CutAway | None,
   bound: int = 0,
   world_optics: bool = False,
@@ -192,10 +171,9 @@ def make_cast_ray(
   planes): the BVHs traversed, shared one first (its hits bound the world's query; it occludes
   most shadow rays), pose indexing, per-world visibility. `two_sided`, `world_optics`: see
   `make_intersect`.
-  `counted`: the walk counts its work (`kernels/abi/counters.py`, Features.counters). `cut_away`:
-  the candidates' alpha test (`instances.make_intersect`; None: none). `bound` (Features.bound): the
-  trees, visibility table and compact poses compiled in, each walked or read where the build word
-  says so (`toggles.GEO_WORLD`, `GEO_SHARED`, `GEO_VISIBLE`, `GEO_COMPACT`).
+  `cut_away`: the candidates' alpha test (`instances.make_intersect`; None: none). `bound`
+  (Features.bound): the trees, visibility table and compact poses compiled in, each walked or read
+  where the build word says so (`toggles.GEO_WORLD`, `GEO_SHARED`, `GEO_VISIBLE`, `GEO_COMPACT`).
   """
   world_tree, shared_tree = trees[0], trees[1]
   candidate = make_candidate(
@@ -203,7 +181,6 @@ def make_cast_ray(
     first_hit=first_hit,
     trees=trees,
     two_sided=two_sided,
-    counted=counted,
     cut_away=cut_away,
     bound=bound,
     world_optics=world_optics,
@@ -211,10 +188,10 @@ def make_cast_ray(
   ntree = int(world_tree) + int(shared_tree)
   first_tree = SHARED_TREE if shared_tree else WORLD_TREE
   tree_on = make_tree_on(bound=bound)
-  return _stack_cast(candidate, tree_on, ntree=ntree, first_tree=first_tree, first_hit=first_hit, counted=counted)
+  return _stack_cast(candidate, tree_on, ntree=ntree, first_tree=first_tree, first_hit=first_hit)
 
 
-def _stack_cast(candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree: int, first_hit: bool, counted: bool):
+def _stack_cast(candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree: int, first_hit: bool):
   """`make_cast_ray`'s depth-safe traversal, shared tree first when present, with one node stack;
   `tree_on`: which trees the scene has (`instances.make_tree_on`)."""
 
@@ -228,12 +205,10 @@ def _stack_cast(candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree
   ) -> Hit:
     """Closest (or, any-hit, first) hit of `ray` in this world's trees (instance -1: none)."""
     best = no_hit(ray.max_dist)
-    column = wp.static(counters.SCENE_ANY_WALKS if first_hit else counters.SCENE_CLOSEST_WALKS)
     if wp.static(ntree > 0):
       rcp_dir = reciprocal(ray.direction)
       walk = Walk()
       s = WalkStack()
-      ncandidate = int(0)
       # A runtime loop over the trees: one inlined copy of the walk and its candidate (a
       # `range(wp.static(...))` loop is unrolled: one copy per tree).
       k = int(0)
@@ -250,36 +225,29 @@ def _stack_cast(candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree
           prim = next_unordered(walk, s, ray.origin, rcp_dir, cut)
           if prim < 0:
             break
-          if wp.static(counted):
-            ncandidate += 1
           # Any-hit queries keep the exact bound (their meshes test it directly).
           hit = candidate(geo, worldid, tree, prim, ray, wp.where(wp.static(first_hit), best.dist, cut))
           if wp.static(first_hit):
-            if hit.dist >= 0.0 and hit.dist < best.dist:
-              if wp.static(counted):
-                count_walk(geo, worldid, column, walk.nodes, ncandidate, walk.drops)
+            # Shadow / occlusion rays pass the instances casting no shadow (`types.NO_SHADOW`).
+            if hit.dist >= 0.0 and hit.dist < best.dist and casts_shadow(geo, hit.instance_id):
               return hit
           else:
             closer(best, hit)
-      if wp.static(counted):
-        count_walk(geo, worldid, column, walk.nodes, ncandidate, walk.drops)
-    elif wp.static(counted):
-      counters.add(geo, worldid, column, 1)
     return best
 
   return cast_ray
 
 
 @specialize
-def make_shadow_cast(  # noqa: C901 (the walk's compile-time forms: counted, world_optics)
+def make_shadow_cast(
   *,
   types: tuple[int, ...],
   trees: BvhTrees,
   two_sided: bool,
-  counted: bool,
   cut_away: CutAway | None,
   bound: int = 0,
   world_optics: bool = False,
+  switch_translucent: bool = False,
 ):
   """cast_shadow(geo, worldid, ray) -> RGB transmittance: the any-hit walk of `make_cast_ray`
   whose translucent candidates (`instances.translucent_caster`) multiply their shadow transmittance
@@ -292,7 +260,6 @@ def make_shadow_cast(  # noqa: C901 (the walk's compile-time forms: counted, wor
     first_hit=True,
     trees=trees,
     two_sided=two_sided,
-    counted=counted,
     cut_away=cut_away,
     bound=bound,
     world_optics=world_optics,
@@ -303,7 +270,7 @@ def make_shadow_cast(  # noqa: C901 (the walk's compile-time forms: counted, wor
 
   @wp.func
   @device_generic
-  def cast_shadow[G: SoftwareFields](  # noqa: C901 (compile-time forms)
+  def cast_shadow[G: SoftwareFields](
     # In:
     geo: G,
     worldid: int,
@@ -311,12 +278,10 @@ def make_shadow_cast(  # noqa: C901 (the walk's compile-time forms: counted, wor
   ) -> wp.vec3:
     """Transmittance of `ray` through this world's trees (see `make_shadow_cast`)."""
     t = wp.vec3(1.0)
-    column = wp.static(counters.SCENE_ANY_WALKS)
     if wp.static(ntree > 0):
       rcp_dir = reciprocal(ray.direction)
       walk = Walk()
       s = WalkStack()
-      ncandidate = int(0)
       k = int(0)
       while k < wp.static(ntree):
         tree = wp.where(k == 0, wp.static(first_tree), WORLD_TREE)
@@ -330,10 +295,11 @@ def make_shadow_cast(  # noqa: C901 (the walk's compile-time forms: counted, wor
           prim = next_unordered(walk, s, ray.origin, rcp_dir, widen(ray.max_dist))
           if prim < 0:
             break
-          if wp.static(counted):
-            ncandidate += 1
           hit = candidate(geo, worldid, tree, prim, ray, ray.max_dist)
-          if hit.dist >= 0.0 and hit.dist < ray.max_dist:
+          if hit.dist >= 0.0 and hit.dist < ray.max_dist and casts_shadow(geo, hit.instance_id):
+            if wp.static(switch_translucent):
+              if (geo.rt.flags & wp.static(toggles.TRANSLUCENT_SHADOWS)) == 0:
+                return wp.vec3(0.0)
             if wp.static(world_optics):
               # The world's transmittance read once (the per-instance form's two reads measured
               # slower with per-world entries on A100).
@@ -341,8 +307,6 @@ def make_shadow_cast(  # noqa: C901 (the walk's compile-time forms: counted, wor
               if hit.instance_id >= 0:
                 passed = world_transmit(geo, worldid, hit.instance_id)
               if wp.max(passed[0], wp.max(passed[1], passed[2])) <= 0.0:
-                if wp.static(counted):
-                  count_walk(geo, worldid, column, walk.nodes, ncandidate, walk.drops)
                 return wp.vec3(0.0)
               t = wp.cw_mul(t, passed)
             else:
@@ -350,16 +314,8 @@ def make_shadow_cast(  # noqa: C901 (the walk's compile-time forms: counted, wor
               if hit.instance_id >= 0:
                 pass_through = translucent_caster(geo, hit.instance_id)
               if not pass_through:
-                if wp.static(counted):
-                  count_walk(geo, worldid, column, walk.nodes, ncandidate, walk.drops)
                 return wp.vec3(0.0)
               t = wp.cw_mul(t, geo.instance_shadow_transmit[hit.instance_id])
-            if wp.static(counted):
-              counters.add(geo, worldid, wp.static(counters.TRANSLUCENT_PASSES), 1)
-      if wp.static(counted):
-        count_walk(geo, worldid, column, walk.nodes, ncandidate, walk.drops)
-    elif wp.static(counted):
-      counters.add(geo, worldid, column, 1)
     return t
 
   return cast_shadow

@@ -1,14 +1,14 @@
-"""glTF JSON values as pygltflib keeps them (extensions, extras: plain dicts), read with their types
-checked: the USD and MJCF converters' accessors."""
+"""glTF JSON values (extensions, extras: plain dicts), read with their types checked: the scene,
+USD and MJCF converters' accessors."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from typing import cast
 
-import pygltflib
+from raywarp.formats.gltf import schema
 
-# A glTF JSON object (an extension's or extras' values; pygltflib keeps them as dicts).
+# A glTF JSON object (an extension's or extras' values; plain dicts from `json.loads`).
 type Object = Mapping[str, object]
 
 
@@ -51,4 +51,4 @@ def nums(d: Object, key: str, default: Sequence[float]) -> list[float]:
 
 
 # A material's textureInfo (glTF 2.0 §5.21; the normal and occlusion ones add a scale / strength).
-type TextureInfo = pygltflib.TextureInfo | pygltflib.NormalMaterialTexture | pygltflib.OcclusionTextureInfo
+type TextureInfo = schema.TextureInfo | schema.NormalMaterialTexture | schema.OcclusionTextureInfo

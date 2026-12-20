@@ -9,12 +9,19 @@ and the UTF-8 traceback.
 from __future__ import annotations
 
 import dataclasses
+import importlib
 import os
+import pickle
 import struct
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
-from raywarp.video.encoders import Encoding
+if TYPE_CHECKING:
+  from raywarp.video.encoders import Encoding
+elif __package__:
+  from raywarp.video.encoders import Encoding
+else:
+  Encoding = importlib.import_module("encoders").Encoding
 
 READY: Final = -1
 DONE: Final = -2
@@ -49,9 +56,42 @@ class Job:
   threads: int
 
 
+def encode_job(job: Job) -> bytes:
+  """Serializes `job` using only built-in types so workers unpickle without importing `raywarp`."""
+  enc = job.enc
+  payload = (
+    job.device,
+    job.backend,
+    (enc.fps, enc.codec, enc.bits_per_pixel, enc.nvenc_preset, enc.x264_preset, enc.gop_seconds),
+    job.frames,
+    [str(p) for p in job.paths],
+    job.shape,
+    job.ring,
+    job.events,
+    job.threads,
+  )
+  return pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def decode_job(data: bytes) -> Job:
+  """Deserializes a `Job` encoded by `encode_job`."""
+  device, backend, enc_fields, frames, paths, shape, ring, events, threads = pickle.loads(data)
+  return Job(device, backend, Encoding(*enc_fields), frames, [Path(p) for p in paths], shape, ring, events, threads)
+
+
+def write_exact(fd: int, data: bytes | memoryview) -> None:
+  """Writes all bytes of `data` to `fd`."""
+  view = memoryview(data)
+  while len(view):
+    n = os.write(fd, view)
+    if n == 0:
+      raise OSError("write to pipe made no progress")
+    view = view[n:]
+
+
 def send_int(fd: int, value: int) -> None:
   """Writes one message int to `fd`."""
-  os.write(fd, INT.pack(value))
+  write_exact(fd, INT.pack(value))
 
 
 def read_exact(fd: int, n: int) -> bytes:
@@ -73,4 +113,4 @@ def read_int(fd: int) -> int:
 def send_error(fd: int, text: str) -> None:
   """ERROR, then the length-prefixed text."""
   data = text.encode()
-  os.write(fd, INT.pack(ERROR) + INT.pack(len(data)) + data)
+  write_exact(fd, INT.pack(ERROR) + INT.pack(len(data)) + data)

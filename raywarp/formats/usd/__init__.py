@@ -14,12 +14,12 @@ pxr is imported on the first stage read, not by this package.
 """
 
 from raywarp.formats.usd.api import bake as bake
+from raywarp.formats.usd.api import binding as binding
 from raywarp.formats.usd.api import cache_key as cache_key
 from raywarp.formats.usd.api import cache_path as cache_path
 from raywarp.formats.usd.api import load as load
 from raywarp.formats.usd.api import read as read
 from raywarp.formats.usd.api import scene as scene
-from raywarp.formats.usd.binding import binding as binding
 from raywarp.formats.usd.options import Dialect as Dialect
 from raywarp.formats.usd.options import Options as Options
 from raywarp.formats.usd.render_settings import settings as settings

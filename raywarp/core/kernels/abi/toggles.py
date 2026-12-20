@@ -20,9 +20,7 @@ the same two-level form: `if wp.static(f.ies): if gate(lit.bits, CLASS_IES):` wi
 bound_on(f.bound)`. On OptiX the word is a launch-parameter value each module binds
 (`trace/optix/device/params.bound_words`): OptiX folds it and deletes the branches of the bits off,
 so one PTX serves every word, each in a module of its own. On the software path it is a literal of
-the megakernel module's preamble (`DEFINED`, `preamble`): one module per word from one source, which
-the bundle fill links from one pre-optimised LTO-IR (`tools/prebuilt/software.py`).
-"""
+the kernel module's preamble (`DEFINED`, `preamble`)."""
 
 from __future__ import annotations
 
@@ -80,6 +78,11 @@ ENV_BACKGROUND: Final = 1 << 8
 HEADLIGHT: Final = 1 << 9
 UNLIT: Final = 1 << 10
 TRANSLUCENT_SHADOWS: Final = 1 << 11
+# OptiX 9.0 Shader Execution Reordering (`optixReorder`): set at run time by `OptixRenderer` when
+# `tuning.optix_ser` is enabled and the device supports SER (never part of `Features` or `FLAGS`).
+OPTIX_SER: Final = 1 << 12
+# Reserved: bit 13 is used by `wf_common.THIN_TINTED_SHADOWS` in thin-trace runtime flags.
+THIN_TINTED_SHADOWS: Final = 1 << 13
 # The compile-time settings a tier build reads at run time (`tiers.SETTING_FIELDS`): one bit
 # value in both namespaces, `Toggles.flags` (the software path's run-time switch) and the word's
 # second half (an OptiX module's bound bit, `high`: bits 23-27 and 15): `setting` reads both.
@@ -181,14 +184,13 @@ SHAPE_ALL: Final = SHAPE_SPHERE | SHAPE_CAPSULE | SHAPE_CUSTOM | SHAPE_BOX
 # measured above 0.2 % of a fast raygen's SASS compiled in unused (a 2-light MuJoCo scene, CPU
 # proxy): the camera rays' visible area lights (`Features.visible_lights`, +5.3 %), the spot and
 # lobed lights' cone (`Features.has_spot`, +1.5 %), the two-sided instances' culling exception
-# (`Features.two_sided`, +1.2 %), the specular curve's F90 (`Features.specular_curve`, +0.8 %) and
-# the normal maps' horizon fade (`Features.horizon_fade`, +0.5 %).
+# (`Features.two_sided`, +1.2 %), and the normal maps' horizon fade (`Features.horizon_fade`,
+# +0.5 %).
 SCENE_VISIBLE_LIGHTS: Final = 1 << 6
 SCENE_TWO_SIDED: Final = 1 << 7
-SCENE_SPECULAR_CURVE: Final = 1 << 8
 SCENE_SPOT: Final = 1 << 28
 SCENE_HORIZON_FADE: Final = 1 << 30
-SCENE_ALL: Final = SCENE_VISIBLE_LIGHTS | SCENE_TWO_SIDED | SCENE_SPECULAR_CURVE | SCENE_SPOT | SCENE_HORIZON_FADE
+SCENE_ALL: Final = SCENE_VISIBLE_LIGHTS | SCENE_TWO_SIDED | SCENE_SPOT | SCENE_HORIZON_FADE
 # The settings bits (read from `env.bits`): GI probes in the ambient terms (`Features.gi`, an OptiX
 # scene-free build compiles both ways) and the environment's lighting (`Features.env_lit`), each
 # compiled into a tier build and on in a module whose
@@ -201,12 +203,13 @@ SETTING_ALL: Final = SETTING_GI | SETTING_ENV_LIT
 # The bound bits a software build reads from its word copies at run time (`bound_on`), not from
 # its modules' literal (`preamble`; `tiers._with_word` leaves them out of `Features.word`): one
 # module serves every scene value of them. Those whose code costs a scene without them nothing
-# measurable (CPU proxy, sm_80 SASS of a fast / default megakernel of a 2-point-light mesh scene:
+# measurable (CPU proxy, sm_80 SASS of a fast / default kernel of a 2-point-light mesh scene:
 # environment lighting +0 (compiled in with the environment class only), two-sided instances +0,
-# horizon fade +0.1 %), and the specular curve (+0.9 % / +1.7 %, the probe rays +1 %). The visible
-# lights (+4.0 % / +3.0 %, +20-32 B of spills) and the spot cone (+1.8 % / +2.1 %) stay literals:
-# the bundle fill lists each software build's modules with each value of them.
-RUN_TIME: Final = SETTING_ENV_LIT | SCENE_TWO_SIDED | SCENE_HORIZON_FADE | SCENE_SPECULAR_CURVE
+# horizon fade +0.1 %), and visible
+# lights (runtime switch `lighting.visible_lights`, read via `lit.bits` and `lit.nvisible`). The
+# spot cone (+1.8 % / +2.1 %) stays a literal: the bundle fill lists each software build's modules
+# with each value of it.
+RUN_TIME: Final = SETTING_ENV_LIT | SCENE_VISIBLE_LIGHTS | SCENE_TWO_SIDED | SCENE_HORIZON_FADE
 
 # The word's second half (`bits2` beside `bits` in every copy; `Features.bound` / `word` hold it at
 # bit `HIGH` and up, `high`): its constants are declared in-half (gates read `bits2` with
@@ -215,9 +218,8 @@ RUN_TIME: Final = SETTING_ENV_LIT | SCENE_TWO_SIDED | SCENE_HORIZON_FADE | SCENE
 # compile-time settings.
 HIGH: Final = 32
 HALF: Final = (1 << 31) - 1  # a half's bits (bit 31: the sign of the int32 copies)
-# The materials class's fields (`tiers.CLASSES` "materials"): mirror reflectance, EON diffuse
-# roughness, the specular weight, vertex colours.
-MAT_REFLECTION: Final = 1 << 0
+# The materials class's fields (`tiers.CLASSES` "materials"): EON diffuse roughness,
+# specular weight, vertex colours. (Bit 0 is free.)
 MAT_DIFFUSE_ROUGHNESS: Final = 1 << 1
 MAT_SPECULAR_WEIGHT: Final = 1 << 2
 MAT_VERTEX_COLORS: Final = 1 << 3
@@ -247,6 +249,12 @@ LAYER_FUZZ: Final = 1 << 13
 # off. In both namespaces as `SHADOWS` (a word bit on OptiX: a module at the tier's counts folds
 # the reads; a switch on the software path), bit 18.
 RUN_COUNTS: Final = 1 << 18
+# Surface realism extension bits in the second half (free bits 19-22, read at run time with zero
+# overhead when off): extended per-material descriptor (`SurfaceExt`), thin-walled translucency,
+# and OpenPBR F82-tint specular colour.
+SURF_EXT: Final = 1 << 19
+SURF_TRANSLUCENCY: Final = 1 << 20
+SURF_SPECULAR_COLOR: Final = 1 << 22
 # The surface class's transmissive layers (glass that reflects and transmits,
 # `Features.transmissive`): a scene with translucent layers but no transmissive material folds the
 # transmission terms.
@@ -260,8 +268,7 @@ SURF_TRANSMISSIVE: Final = 1 << 30
 # (bound on the whole glass class: a feature-dense room's fast +14 %, default +8 % on RTX).
 GLASS_SHAPES: Final = 1 << 29
 HIGH_ALL: Final = (
-  MAT_REFLECTION
-  | MAT_DIFFUSE_ROUGHNESS
+  MAT_DIFFUSE_ROUGHNESS
   | MAT_SPECULAR_WEIGHT
   | MAT_VERTEX_COLORS
   | MAT_UNLIT
@@ -276,6 +283,9 @@ HIGH_ALL: Final = (
   | LAYER_ANISOTROPY
   | LAYER_FUZZ
   | RUN_COUNTS
+  | SURF_EXT
+  | SURF_TRANSLUCENCY
+  | SURF_SPECULAR_COLOR
   | SURF_TRANSMISSIVE
   | GLASS_SHAPES
   | SHADOWS
@@ -295,7 +305,7 @@ def high(bit: int) -> int:
 
 # Every bit a word can hold (`bound_on`), both halves.
 BOUND_ALL: Final = CLASS_ALL | FLEX | FLEX_MATERIALS | GEO_ALL | SHAPE_ALL | SCENE_ALL | SETTING_ALL | high(HIGH_ALL)
-# Not a word bit: a software build's word is the `WORD_MACRO` / `WORD2_MACRO` its megakernel
+# Not a word bit: a software build's word is the `WORD_MACRO` / `WORD2_MACRO` its render kernel
 # modules' preamble defines (`Features.word`, `preamble`), a compile-time constant there; the OptiX
 # word is a launch-parameter value each module binds.
 DEFINED: Final = 1 << 31
@@ -430,12 +440,6 @@ def bound_on(bound: int, *, high: bool = False):
   return _switched(half, every) if half else _always
 
 
-def word_on(bound: int, word: int):
-  """Host side: whether a build of bound bits `bound` runs bit `bit` in a module of word `word`
-  (compiled in means on for the bits it does not bind; `bound_on`'s rule)."""
-  return lambda bit: not (bound & bit) or bool(word & bit)
-
-
 @wp.func_native(f"return ({WORD_MACRO} & (unsigned int)bit) != 0u;")
 def _macro_bit(
   # In:
@@ -477,8 +481,8 @@ def _defined(half: int, every: int, runtime: int, high: bool):
 
 
 def preamble(f: Features, *, outputs: bool) -> str:
-  """The CUDA / C++ preamble of a megakernel module of build `f`: its word (`WORD_MACRO`), when
-  its gates read it (`DEFINED`), and with `outputs` (a software megakernel's module) the output
+  """The CUDA / C++ preamble of a render module of build `f`: its word (`WORD_MACRO`), when
+  its gates read it (`DEFINED`), and with `outputs` (a software render module) the output
   word (`OUT_MACRO`, `HALF_MACRO`: `Features.out_word`, read by `out_on` / `out_half`); empty
   otherwise."""
   text = f"#define {WORD_MACRO} {f.word & HALF}u\n#define {WORD2_MACRO} {f.word >> HIGH}u\n" if f.bound & DEFINED else ""
@@ -489,9 +493,9 @@ def preamble(f: Features, *, outputs: bool) -> str:
 
 # The output word (`kernels/abi/output_layout.py`): its `OUT_*` bits and float16 bits, read where an
 # output is stored from the copies of `structs.OutputArrays` (`bits`, `half`): an OptiX module
-# binds them (`trace/optix/device/params.bound_words`: folded); a software megakernel module defines
-# them (`preamble`: folded, one module per word, `tools/prebuilt/software.py`); the other kernels
-# (the deferred display, downsample, sensor) read them at run time.
+# binds them (`trace/optix/device/params.bound_words`: folded); a software module defines them
+# (`preamble`: folded); the other kernels (the deferred display, downsample, sensor) read them at
+# run time.
 OUT_MACRO: Final = "WP_PBR_OUT"
 HALF_MACRO: Final = "WP_PBR_HALF"
 

@@ -9,7 +9,6 @@ import warp as wp
 from conftest import required
 
 import raywarp as rw
-from raywarp._base.named import construct_named
 from raywarp.core.kernels import ambient, probe
 from raywarp.core.kernels.abi import rays as trace_lib
 from raywarp.core.kernels.abi.features import Features
@@ -247,14 +246,14 @@ def test_compile_time_change_re_bakes_the_probes():
 
 def test_camera_only_change_keeps_the_probes():
   """Camera-only settings (the launch's block size, aa.spp, the motion output) keep the
-  baked volume and its probe kernel: no re-bake (it would drop the periodic updates)."""
+  baked volume: no re-bake (it would drop the periodic updates)."""
   r = _glass_roof("clear")
   _irradiance(r)
-  vol, kernel = r.debug.gi_volume, probe.probe_kernel(r.features)
+  vol = r.debug.gi_volume
   with tuning.override(block_dim=128):
     r.update_settings(**{"aa.spp": 2, "outputs": rw.Outputs.of("hdr", "motion")})
     r.render()
-  assert r.features.block_dim == 128 and r.debug.gi_volume is vol and probe.probe_kernel(r.features) is kernel
+  assert r.features.block_dim == 128 and r.debug.gi_volume is vol
 
 
 def test_camera_only_change_leaving_the_tiers_keeps_the_probes():
@@ -268,53 +267,6 @@ def test_camera_only_change_leaving_the_tiers_keeps_the_probes():
   r.update_settings(**{"aa.spp": 3, "outputs": rw.Outputs.of("hdr", "motion")})
   r.render()
   assert r.features != tier and r.debug.gi_volume is vol
-
-
-_FIELDS = frozenset(f.name for f in dataclasses.fields(Features))
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class _Recording(Features):
-  """Features recording which fields are read (into `reads`)."""
-
-  def __getattribute__(self, name: str) -> object:
-    """The field, recorded."""
-    if name in _FIELDS:
-      _reads.add(name)
-    return object.__getattribute__(self, name)
-
-  # Identity equality and hash: each recorder is a fresh `@specialize` key, so the factories run
-  # (and record their reads) instead of returning a build cached for an equal Features; hashing by
-  # identity also reads no field.
-  __eq__ = object.__eq__
-  __hash__ = object.__hash__
-
-
-_reads: set[str] = set()
-
-
-def test_probe_kernel_reads_no_camera_only_field():
-  """`probe.CAMERA_ONLY` (reset by `probe_features`) holds no field the probe kernel factory reads,
-  over GI renderers with transparency, translucent shadows, area lights, textures off / on, glossy
-  and mirror reflections and the headlight (every `CAMERA_ONLY` field set in some configuration)."""
-  configs = [
-    {"shadows.translucent": "clear", "transparency.enabled": True},
-    {"lighting.area_lights": "ltc", "lighting.emissive_lights": True},
-    {"shadows.enabled": False},
-    {"reflections.enabled": True, "reflections.shadows": "sun", "reflections.max_exact": 1},
-    {"lighting.camera_light": True},
-  ]
-  # The glass roof has no mirror material: mirror reflections and two-sided shading are set on the
-  # resolved Features of the last configuration.
-  overrides = [{}, {}, {}, {}, {"reflection": True, "two_sided": True, "backface_culling": True}]
-  for kw, extra in zip(configs, overrides, strict=True):
-    r = _glass_roof("off")
-    r.update_settings(**kw)
-    rec = construct_named(_Recording, {n: extra.get(n, getattr(r.features, n)) for n in _FIELDS})
-    tracer = SoftwareBackend.tracer(ProbeFeatures(rec.shape_types, rec.trees), cull=False)
-    _reads.clear()
-    gi.make_trace_kernel(rec, probe.make_probe_shading(rec, tracer))
-    assert _reads and not (_reads & probe.CAMERA_ONLY), kw
 
 
 def test_camera_ray_fields_do_not_rebake_probes():
@@ -678,7 +630,8 @@ def test_ambient_cube_resamples_the_probe_lookup():
   axis = np.abs(normals).argmax(1)
   face = 2 * axis + (normals[np.arange(32), axis] < 0)
   open_share = ao[idx[:, 2], idx[:, 1], idx[:, 0], face] / 255.0
-  want = ref.numpy() * open_share[:, None]
+  want = ref.numpy().copy()
+  want[:, :3] *= open_share[:, None]
   got, want = out.numpy()[valid], want[valid]
   assert valid.sum() >= 16 and want[:, :3].max() > 0.0
   np.testing.assert_allclose(got, want, rtol=2e-3, atol=2e-3 * float(want[:, :3].max()))
@@ -692,9 +645,9 @@ def test_bake_bounces_light_the_traced_hits_again(monkeypatch):
   captured = {}
   bake = gi.Schedule.bake
 
-  def capture(self, kernel, inputs):
-    captured.update(kernel=kernel, inputs=inputs)
-    bake(self, kernel, inputs)
+  def capture(self, inputs):
+    captured.update(inputs=inputs)
+    bake(self, inputs)
 
   monkeypatch.setattr(gi.Schedule, "bake", capture)
   _, r = _render(_room(window=False, block=True), enabled=True)
@@ -703,7 +656,7 @@ def test_bake_bounces_light_the_traced_hits_again(monkeypatch):
     n = min(vol.chunk, vol.ngroup)
     hits = vol._hits(vol.chunk * vol.nprobe)
     inputs = captured["inputs"]
-    vol._trace_chunk(captured["kernel"], inputs, inputs.lights(), vol.always, 0, n, hits)
+    vol._trace_chunk(inputs, inputs.lights(), vol.always, 0, n, hits)
     ray_radiance, _ = vol.ray_buffers()
     traced = ray_radiance.numpy().copy()
     vol._bounce_chunk(hits, vol.always, 0, n)
@@ -723,9 +676,9 @@ def test_back_faces_a_query_misses_are_recovered(monkeypatch):
   captured = {}
   bake = gi.Schedule.bake
 
-  def capture(self, kernel, inputs):
+  def capture(self, inputs):
     captured.update(inputs=inputs)
-    bake(self, kernel, inputs)
+    bake(self, inputs)
 
   monkeypatch.setattr(gi.Schedule, "bake", capture)
   b = rw.SceneBuilder()
@@ -783,7 +736,8 @@ def _probe_lookups(
 ):
   i = wp.tid()
   p = points[i]
-  v, s = gi.probes.lookup(vol, 0, p, p + normals[i] * vol.normal_bias, p, normals[i], sight[i])
+  p_back = p - normals[i] * vol.cube.bias
+  v, s = gi.probes.lookup(vol, 0, p_back, p, p, normals[i], sight[i])
   out[i] = gi.probes._unscale(vol, v)
   seen[i] = s
 
@@ -906,6 +860,7 @@ def test_sealed_room_stays_dark_next_to_a_lit_one():
     env.gi = vol.struct
     env.params = Params()
     env.exposure = wp.ones(1, dtype=float)
+    env.ambient_radiance = wp.zeros(1, dtype=wp.vec3)
     values = wp.zeros(64, dtype=wp.vec3)
     wp.launch(_selected_kernel(r.features), dim=64, inputs=[env, points], outputs=[values])
     result = values.numpy()
@@ -1002,3 +957,46 @@ def test_two_sided_walls_wound_outwards_have_no_inside():
       inside = np.all((pos > [-0.9, -0.9, 0.1]) & (pos < [0.9, 0.9, 1.9]), axis=1)
       actives[two] = float(vol.struct.active.numpy()[inside].mean())
   assert actives[True] == 1.0 and actives[False] == 0.0, actives
+
+
+def test_sphere_over_thin_floor_has_no_wall_aware_gi_seam():
+  """BUG-843: a curved sphere resting on a thin floor (dark void underneath) must not suffer a
+  discontinuous GI drop on its lower hemisphere when the normal-biased lookup point crosses the
+  thin floor's wall texel."""
+  b = rw.SceneBuilder()
+  floor_mat = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5), base_metalness=0.0, specular_roughness=0.8))
+  sphere_mat = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), base_metalness=0.0, specular_roughness=0.6))
+  b.add_instance("box", size=(2.0, 2.0, 0.02), xform=np.c_[np.eye(3), [0.0, 0.0, -0.02]], material=floor_mat)
+  b.add_instance("sphere", size=(0.3, 0.3, 0.3), xform=np.c_[np.eye(3), [0.0, 0.0, 0.3]], material=sphere_mat)
+  b.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=5000.0, angle=1.0, xform=np.c_[np.eye(3), [0.0, 0.0, 0.0]]))
+  cfg = rw.RenderSettings(
+    outputs=rw.Outputs.of("hdr", "indirect", "seg", "normal"),
+    performance=rw.settings.Performance(traversal="software"),
+    environment=rw.settings.Environment(enabled=False),
+    gi=rw.settings.GI(enabled=True),
+  )
+  r = rw.Renderer(rw.upload(b.build(), "cpu"), nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(64, 64), settings=cfg)
+  try:
+    eye = np.array([0.0, -1.2, 0.4])
+    fwd = np.array([0.0, 0.0, 0.3]) - eye
+    fwd /= np.linalg.norm(fwd, keepdims=True)
+    right = np.cross(fwd, [0.0, 0.0, 1.0])
+    right /= np.linalg.norm(right, keepdims=True)
+    up = np.cross(right, fwd)
+    rot = np.column_stack([right, up, -fwd])
+    s = 0.5 / np.sqrt(np.trace(rot) + 1.0)
+    quat = [(rot[2, 1] - rot[1, 2]) * s, (rot[0, 2] - rot[2, 0]) * s, (rot[1, 0] - rot[0, 1]) * s, 0.25 / s]
+    r.camera_pose.assign(np.array([[[*eye, *quat]]], np.float32))
+    r.render()
+    ind = required(r.outputs.indirect).numpy()[0, 0, :, 32, :3].mean(-1)
+    seg = required(r.outputs.seg).numpy()[0, 0, :, 32]
+    nrm = required(r.outputs.normal).numpy()[0, 0, :, 32]
+  finally:
+    r.close()
+  lower = (seg == seg[32]) & (nrm[:, 2] < -0.1)
+  rows = np.where(lower)[0]
+  assert len(rows) > 8
+  vals = ind[rows]
+  # Previously snapped through the thin floor into the dark void (< 1.0); now stays smoothly lit.
+  assert vals.min() > 0.3 * vals.max(), vals
+  assert float(np.abs(np.diff(vals)).max()) < 0.25 * float(vals.max()), vals

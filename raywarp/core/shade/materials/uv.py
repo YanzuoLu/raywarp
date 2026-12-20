@@ -203,7 +203,7 @@ def vertex_normal(
   n: wp.vec3,
   face: wp.vec3,
 ) -> wp.vec3:
-  """Vertex normal `n`, or the face normal when it is more than ~37 degrees off it."""
-  if wp.dot(n, face) < 0.8:
+  """Vertex normal `n`, or the face normal when it is degenerate (~84 degrees off)."""
+  if wp.dot(n, face) <= 0.1:
     return face
   return n

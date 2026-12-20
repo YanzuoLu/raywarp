@@ -9,15 +9,19 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import struct
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Final, final, override
 
+import numpy as np
+
 from raywarp.scene.model import rayw
 from raywarp.scene.model.lights import Cameras, Environments, Lights
+from raywarp.scene.model.material import INPUTS
 from raywarp.scene.model.report import LoadReport
-from raywarp.scene.model.table import Table
-from raywarp.scene.model.tables import Images, Instances, MaterialExtras, Materials, Meshes, Textures
-from raywarp.scene.model.types import Array, Camera, Json
+from raywarp.scene.model.table import I32, Table
+from raywarp.scene.model.tables import SPARSE_ROWS, Images, Instances, MaterialExtras, Materials, Meshes, Textures
+from raywarp.scene.model.types import PIXEL_DTYPES, Array, Camera, Json, PixelType, pixel_itemsize
 
 if TYPE_CHECKING:
   from raywarp.scene.lighting.rig import Lighting
@@ -131,7 +135,7 @@ class Scene:
       prefix = name + "."
       return cls.from_arrays({k[len(prefix) :]: v for k, v in arrays.items() if k.startswith(prefix)})
 
-    return Scene(
+    scene = Scene(
       meshes=table("meshes", Meshes),
       instances=table("instances", Instances),
       materials=table("materials", Materials),
@@ -144,6 +148,8 @@ class Scene:
       report=LoadReport() if report is None else report,
       meta={} if meta is None else meta,
     )
+    _validate_scene(scene)
+    return scene
 
   def with_lighting(self, lighting: Lighting) -> Scene:
     """This scene with `lighting`'s lights, ambient, environments and headlight added (a new
@@ -153,14 +159,32 @@ class Scene:
 
     return with_lighting(self, lighting)
 
-  def save(self, path: str | os.PathLike[str], write: Mapping[str, Callable[[rayw.Writer], None]] | None = None) -> None:
+  def save(
+    self,
+    path: str | os.PathLike[str],
+    write: Mapping[str, Callable[[rayw.Writer], None]] | None = None,
+    *,
+    compress: bool | rayw.Compression = False,
+    block_size: int = rayw.BLOCK_SIZE,
+    threads: int | None = None,
+  ) -> None:
     """Writes the scene as a `.rayw` file (see `raywarp.scene.model.rayw`).
 
     `write`: arrays the caller writes itself, name -> `fn(writer)` (e.g. the texel blob, decoded
     straight into the file); the scene holds them as placeholders of their final dtype and shape.
+    `compress`: False (default, zero-copy mmap) or True / "auto" / "lz4" / "zlib" for independent
+    `block_size`-byte compressed blocks.
     """
     arrays = self.arrays() | {f"meshes.{name}": rows for name, rows in self.meshes.stored_rows().items()}
-    rayw.save(path, arrays, lambda: {"report": self.report.to_dict(), "meta": self.meta}, write=write)
+    rayw.save(
+      path,
+      arrays,
+      lambda: {"report": self.report.to_dict(), "meta": self.meta},
+      write=write,
+      compress=compress,
+      block_size=block_size,
+      threads=threads,
+    )
 
   @staticmethod
   def load(path: str | os.PathLike[str]) -> Scene:
@@ -170,14 +194,19 @@ class Scene:
   @staticmethod
   def load_fresh(path: str | os.PathLike[str], key: rayw.CacheKey, *, verify: rayw.Verify = "files") -> Scene | None:
     """`load` of a `.rayw` file fresh for `key` (`rayw.fresh`, `verify`), else None."""
-    found = rayw.load_fresh(path, key, verify=verify)
-    return None if found is None else Scene._of(*found)
+    try:
+      found = rayw.load_fresh(path, key, verify=verify)
+      return None if found is None else Scene._of(*found)
+    except (OSError, ValueError, KeyError, struct.error):
+      return None
 
   @staticmethod
   def _of(arrays: Mapping[str, Array], header: Mapping[str, Json]) -> Scene:
     """Scene of a loaded `.rayw` file's arrays and header (its report and metadata)."""
     report, meta = header.get("report"), header.get("meta")
-    meshes = Meshes.expanded_rows({k.removeprefix("meshes."): v for k, v in arrays.items() if k.startswith("meshes.")})
+    mesh_arrays = {k.removeprefix("meshes."): v for k, v in arrays.items() if k.startswith("meshes.")}
+    _check_sparse_meshes(mesh_arrays)
+    meshes = Meshes.expanded_rows(mesh_arrays)
     return Scene.from_arrays(
       {**arrays, **{f"meshes.{k}": v for k, v in meshes.items()}},
       LoadReport.from_dict(report if isinstance(report, dict) else {}),
@@ -196,3 +225,167 @@ class Scene:
       f"materials={self.nmaterial}, textures={self.ntexture}, images={self.nimage}, lights={self.nlight}, "
       f"environments={self.nenv}, cameras={self.ncamera})"
     )
+
+
+# Validation -----------------------------------------------------------------------------------
+
+_MESH_ROW_COLS: Final = (
+  "vert_adr",
+  "vert_num",
+  "tri_adr",
+  "tri_num",
+  "normal_adr",
+  "normal_num",
+  "uv_adr",
+  "uv_num",
+  "uv1_adr",
+  "uv1_num",
+  "color_adr",
+  "color_num",
+  "aabb",
+)
+_MESH_TRI_COLS: Final = ("tris", "normal_idx", "uv_idx", "uv1_idx", "color_idx")
+_EXTRA_POOL_COLS: Final = ("tex_input", "tex_material", "tex", "tex_channel", "tex_scale", "tex_bias", "uv_xform", "uv_set")
+_VALID_CHANNELS: Final = frozenset({1, 2, 4})
+_VALID_PIXELS: Final = frozenset(int(p) for p in PIXEL_DTYPES)
+
+
+def _check_sparse_meshes(mesh_arrays: Mapping[str, Array]) -> None:
+  """Validates the mesh columns `Meshes.expanded_rows` reads before expanding sparse corner
+  tables."""
+  for col, shape in (
+    ("tris", (3,)),
+    ("tri_adr", ()),
+    ("tri_num", ()),
+    ("uv1_num", ()),
+    ("color_num", ()),
+    ("uv1_idx", (3,)),
+    ("color_idx", (3,)),
+  ):
+    if col not in mesh_arrays:
+      raise ValueError(f"Meshes: missing column {col!r}")
+    a = mesh_arrays[col]
+    if a.dtype != I32 or a.ndim != 1 + len(shape) or tuple(a.shape[1:]) != shape:
+      raise ValueError(f"Meshes.{col}: expected int32 (n, *{shape}), got {a.dtype} {a.shape}")
+  tri_adr, tri_num = mesh_arrays["tri_adr"], mesh_arrays["tri_num"]
+  nmesh = len(tri_adr)
+  ntri = len(mesh_arrays["tris"])
+  for col in ("tri_num", "uv1_num", "color_num"):
+    if len(mesh_arrays[col]) != nmesh:
+      raise ValueError(f"Meshes.{col}: row count {len(mesh_arrays[col])} != {nmesh}")
+  _check_range("Meshes.tri", tri_adr, tri_num, ntri)
+  for name, count_col in SPARSE_ROWS.items():
+    stored = mesh_arrays[name]
+    if len(stored) not in (0, ntri):
+      # Check that the sparse rows fit the meshes with count > 0 (and don't overflow).
+      mask = np.asarray(mesh_arrays[count_col]) > 0
+      starts = np.asarray(tri_adr, np.int64)[mask]
+      ends = starts + np.asarray(tri_num, np.int64)[mask]
+      edges = np.zeros(ntri + 1, np.int64)
+      np.add.at(edges, starts, 1)
+      np.add.at(edges, ends, -1)
+      expected = int((np.cumsum(edges[:-1]) > 0).sum())
+      if len(stored) != expected:
+        raise ValueError(f"Meshes.{name}: sparse row count {len(stored)} != expected {expected}")
+
+
+def _check_equal_lengths(table_name: str, lengths: Mapping[str, int]) -> None:
+  """Raises ValueError if any column's length in `lengths` differs from the first."""
+  items = list(lengths.items())
+  if not items:
+    return
+  first_name, expected = items[0]
+  for name, count in items[1:]:
+    if count != expected:
+      raise ValueError(f"{table_name}.{name}: row count {count} != {first_name}'s {expected}")
+
+
+def _check_range(where: str, adr: Array, num: Array, limit: int) -> None:
+  """Raises ValueError if any [adr, adr + num) slice falls outside [0, limit]."""
+  if not len(adr):
+    return
+  a = np.asarray(adr, np.int64)
+  n = np.asarray(num, np.int64)
+  if bool(np.any(a < 0)) or bool(np.any(n < 0)) or bool(np.any(a + n > limit)):
+    raise ValueError(f"{where}: address/count range out of bounds for pool size {limit}")
+
+
+def _check_fk(where: str, ids: Array, limit: int) -> None:
+  """Raises ValueError if any index in `ids` falls outside [-1, limit)."""
+  if not len(ids):
+    return
+  if bool(np.any((ids < -1) | (ids >= limit))):
+    raise ValueError(f"{where}: foreign key out of bounds [-1, {limit})")
+
+
+def _validate_scene(scene: Scene) -> None:
+  """Validates row-count agreement and key foreign-key / pool bounds across a loaded `Scene`."""
+  m = scene.meshes
+  _check_equal_lengths("Meshes", {c: len(getattr(m, c)) for c in _MESH_ROW_COLS})
+  _check_equal_lengths("Meshes(tris)", {c: len(getattr(m, c)) for c in _MESH_TRI_COLS})
+  _check_range("Meshes.vert", m.vert_adr, m.vert_num, len(m.points))
+  _check_range("Meshes.tri", m.tri_adr, m.tri_num, len(m.tris))
+  _check_range("Meshes.normal", m.normal_adr, m.normal_num, len(m.normals))
+  _check_range("Meshes.uv", m.uv_adr, m.uv_num, len(m.uvs))
+  _check_range("Meshes.uv1", m.uv1_adr, m.uv1_num, len(m.uvs))
+  _check_range("Meshes.color", m.color_adr, m.color_num, len(m.colors))
+
+  inst = scene.instances
+  _check_equal_lengths("Instances", {c: len(getattr(inst, c)) for c in Instances.SCHEMA})
+  _check_fk("Instances.mesh", inst.mesh, len(m))
+  _check_fk("Instances.material", inst.material, len(scene.materials))
+  _check_fk("Instances.prim", inst.prim, len(inst.paths))
+  _check_fk("Instances.body", inst.body, len(inst.bodies))
+  _check_fk("Instances.label", inst.label, len(inst.labels))
+
+  mats = scene.materials
+  _check_equal_lengths("Materials", {**{c: len(getattr(mats, c)) for c in Materials.SCHEMA}, "names": len(mats.names)})
+  _check_fk("Materials.extras", mats.extras, len(scene.material_extras))
+  tex = scene.textures
+  _check_fk("Materials.tex", mats.tex, len(tex))
+
+  extras = scene.material_extras
+  extra_rows = [c for c in MaterialExtras.SCHEMA if c not in _EXTRA_POOL_COLS]
+  _check_equal_lengths("MaterialExtras", {c: len(getattr(extras, c)) for c in extra_rows})
+  _check_equal_lengths("MaterialExtras(tex)", {c: len(getattr(extras, c)) for c in _EXTRA_POOL_COLS})
+  _check_fk("MaterialExtras.tex", extras.tex, len(tex))
+  if len(extras.tex_material) and bool(np.any((extras.tex_material < 0) | (extras.tex_material >= len(mats)))):
+    raise ValueError(f"MaterialExtras.tex_material: foreign key out of bounds [0, {len(mats)})")
+  if len(extras.tex_input) and bool(np.any((extras.tex_input < 0) | (extras.tex_input >= len(INPUTS)))):
+    raise ValueError(f"MaterialExtras.tex_input: input index out of bounds [0, {len(INPUTS)})")
+
+  _check_equal_lengths("Textures", {c: len(getattr(tex, c)) for c in Textures.SCHEMA})
+  _check_fk("Textures.image", tex.image, len(scene.images))
+
+  imgs = scene.images
+  img_rows = [c for c in Images.SCHEMA if c != "data"]
+  _check_equal_lengths("Images", {**{c: len(getattr(imgs, c)) for c in img_rows}, "paths": len(imgs.paths)})
+  blob_size = imgs.blob_size
+  for i in range(len(imgs)):
+    w, h, c = int(imgs.width[i]), int(imgs.height[i]), int(imgs.channels[i])
+    px, lv, off = int(imgs.pixel[i]), int(imgs.levels[i]), int(imgs.offset[i])
+    if w < 1 or h < 1 or c not in _VALID_CHANNELS or px not in _VALID_PIXELS or not 1 <= lv <= max(w, h).bit_length():
+      raise ValueError(f"Images[{i}]: invalid image metadata (w={w}, h={h}, c={c}, pixel={px}, levels={lv})")
+    item_size = pixel_itemsize(PixelType(px))
+    nbytes = sum(max(1, h >> lvl) * max(1, w >> lvl) * c for lvl in range(lv)) * item_size
+    if off < 0 or off % item_size != 0 or off + nbytes > blob_size:
+      msg = f"Images[{i}]: byte range [{off}, {off + nbytes}) invalid for itemsize {item_size} / blob size {blob_size}"
+      raise ValueError(msg)
+
+  lights = scene.lights
+  _check_equal_lengths(
+    "Lights",
+    {**{c: len(getattr(lights, c)) for c in Lights.SCHEMA}, "paths": len(lights.paths), "ies": len(lights.ies)},
+  )
+  _check_fk("Lights.body", lights.body, len(inst.bodies))
+  _check_fk("Lights.instance", lights.instance, len(inst))
+  _check_fk("Lights.texture", lights.texture, len(tex))
+
+  envs = scene.environments
+  _check_equal_lengths(
+    "Environments", {**{c: len(getattr(envs, c)) for c in Environments.SCHEMA}, "paths": len(envs.paths)}
+  )
+  _check_fk("Environments.texture", envs.texture, len(tex))
+
+  cams = scene.cameras
+  _check_equal_lengths("Cameras", {**{c: len(getattr(cams, c)) for c in Cameras.SCHEMA}, "names": len(cams.names)})

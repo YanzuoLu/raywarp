@@ -97,7 +97,7 @@ class Cameras:
     c = self.config
     source = sim.usd_source()
     if source is None:
-      lighting = Lighting(default_lights(model.up_axis)) if c.lighting is None else c.lighting
+      lighting = Lighting(default_lights(int(newton.Axis.from_any(model.up_axis)))) if c.lighting is None else c.lighting
       # Isaac's own per-world material tables color the shapes (not `world_colors`).
       adapter = Options(load_textures=c.load_textures, particle_meshes=False, world_colors=False)
       host = newton_load(model, adapter=adapter, lighting=lighting)
@@ -131,7 +131,8 @@ class Cameras:
     rows, material addresses and per-world visibility."""
     paths = {"body_paths": source.body_paths, "world_local_roots": source.roots, "world_homes": source.homes}
     usd = usd_options.Options(lux_dialect=source.lux_dialect)
-    host = load_usd(model, source.stage, lighting=self.config.lighting, usd=usd, **paths)
+    cache_key = source.cache_key(adapter=usd)
+    host = load_usd(model, source.stage, lighting=self.config.lighting, usd=usd, cache_key=cache_key, **paths)
     binding = newton_binding(host, model, adapter=_RIGID, stage=source.stage, **paths)
     self._usd_shapes = source.shape_rows(host, model)
     native = host.instances.source >= 0

@@ -9,6 +9,7 @@ Values are constructed from the field annotations only (no expression or import 
 from __future__ import annotations
 
 import dataclasses
+import functools
 import inspect
 import json
 import math
@@ -102,29 +103,83 @@ def enum_options(kind: object) -> list[object]:
   return []
 
 
-def _control(value: object, options: list[object]) -> Control:
-  """The control type of a leaf value."""
+@functools.cache
+def _lut_presets() -> tuple[str, ...]:
+  """Built-in 3D LUT preset names (loaded lazily so importing `controls` avoids Warp)."""
+  from raywarp.core.post.grading.lut import LUT_PRESETS  # noqa: PLC0415
+
+  return LUT_PRESETS
+
+
+def _nullable_inner(hint: object) -> tuple[bool, object, tuple[object, ...]]:
+  """(whether `hint` allows None, unwrapped single non-None type or `hint`, non-None members)."""
+  kind = annotation(hint)
+  origin = typing.get_origin(kind)
+  if origin in (typing.Union, types.UnionType):
+    args = typing.get_args(kind)
+    if type(None) in args:
+      rest = tuple(annotation(a) for a in args if a is not type(None))
+      return True, rest[0] if len(rest) == 1 else kind, rest
+  return False, kind, (kind,)
+
+
+def _enum_choices(parts: tuple[object, ...]) -> list[object]:
+  """Choices across union members `parts` (empty if any member is not an enumeration)."""
+  choices: list[object] = []
+  for part in parts:
+    if part is bool:
+      choices.extend([False, True])
+      continue
+    opts = enum_options(part)
+    if not opts:
+      return []
+    choices.extend(opts)
+  return choices
+
+
+def _is_structured(value: object, hint: object) -> bool:
+  """Whether a leaf field is edited as JSON text (tuples, lists, nested dataclasses)."""
+  if isinstance(value, tuple | list):
+    return True
+  if typing.get_origin(hint) is tuple:
+    return True
+  return isinstance(hint, type) and dataclasses.is_dataclass(hint)
+
+
+def _control(value: object, options: list[object], hint: object) -> Control:
+  """The control type of a leaf value (falling back to its unwrapped type hint when None)."""
   if options:
     return "enum"
-  if isinstance(value, bool):
+  if isinstance(value, bool) or hint is bool:
     return "boolean"
-  return "number" if isinstance(value, int | float) else "string"
+  if isinstance(value, int | float) or hint in (int, float):
+    return "number"
+  return "string"
 
 
 def _row(group: DataclassInstance, name: str, path: str, hint: object, doc: str) -> Row:
   """The control row of leaf field `name` of `group` (dotted `path`)."""
   value = field_value(group, name)
-  options = enum_options(hint)
-  structured = value is None or isinstance(value, tuple | list)
+  nullable, inner, parts = _nullable_inner(hint)
+  options: list[object] = _enum_choices(parts) if nullable else enum_options(inner)
+  if path == "grading.lut":
+    options = [None, *_lut_presets()]
+    if value is not None and value not in options:
+      options.append(value)
+  elif nullable and options:
+    options = [None, *options]
+  structured = not options and _is_structured(value, inner)
   row: Row = {
     "path": path,
     "group": path.split(".", 1)[0],
     "label": name.replace("_", " ").capitalize(),
-    "type": _control(value, options),
+    "type": _control(value, options, inner),
     "value": json.dumps(plain(value)) if structured else value,
     "description": doc + (" (JSON value)" if structured else ""),
     "change": change_kind(path),
   }
+  if nullable:
+    row["nullable"] = True
   if options:
     row["options"] = options
   if structured:
@@ -211,8 +266,10 @@ def convert(value: object, kind: object) -> object:
 
 
 def _decoded(row: Row, value: object) -> object:
-  """A browser value of control `row` decoded: "true" / "false" of a bool enum, JSON text of a
-  structured field."""
+  """A browser value of control `row` decoded: empty text of a nullable field -> None,
+  "true" / "false" of a bool enum, JSON text of a structured field."""
+  if row.get("nullable") and value == "":
+    return None
   if row.get("type") == "enum" and isinstance(value, str):
     options = row.get("options")
     if isinstance(options, list) and value not in options and value in ("true", "false"):

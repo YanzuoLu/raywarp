@@ -205,3 +205,23 @@ def test_photometric_dome_illuminance(tmp_path):
     r.camera_pose.assign(np.array([[[0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0]]], np.float32))
     hdr = required(r.render().hdr).numpy()[0, 0]
   np.testing.assert_allclose(hdr, 0.5 * 2000.0 / math.pi, rtol=0.02)
+
+
+def test_usdz_packaged_ies_profile_loads(tmp_path):
+  """An IES file packaged inside a `.usdz` (`archive.usdz[lamp.ies]`) reads cleanly and records
+  the container archive as its dependency."""
+  import zipfile
+
+  stage = new_stage(tmp_path)
+  _sphere(stage, "/Lamp", "./lamp.ies")
+  stage.Save()
+  usdz = tmp_path / "fixture.usdz"
+  with zipfile.ZipFile(usdz, "w", zipfile.ZIP_STORED) as z:
+    z.write(tmp_path / "scene.usda", "scene.usda")
+    z.write(IES / "downlight_1995.ies", "lamp.ies")
+  builder = rw.formats.usd.read(usdz)
+  assert str(usdz) in builder.dependencies
+  s = builder.build()
+  assert s.nlight == 1 and bool(s.lights.ies[0])
+  assert "ShapingAPI.ies.invalid" not in s.report.dropped
+  assert "ShapingAPI.ies.unresolved" not in s.report.dropped

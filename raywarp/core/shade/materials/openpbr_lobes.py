@@ -27,7 +27,9 @@ def _fon_loss_factor(
   """(1 - E_FON(mu)) / (roughness * A), finite even at grazing incidence."""
   c = wp.clamp(mu, 0.0, 1.0)
   s = wp.sqrt(wp.max(1.0 - c * c, 0.0))
-  g = s * (wp.acos(c) - s * c) + (2.0 / 3.0) * (s * c * (1.0 + s + s * s) / (1.0 + s) - s)
+  # Abramowitz & Stegun 4.4.45 polynomial approximation for acos(c) on [0, 1] (max err < 6.8e-5).
+  acos_c = wp.sqrt(wp.max(1.0 - c, 0.0)) * (1.5707288 + c * (-0.2121144 + c * (0.0742610 - 0.0187293 * c)))
+  g = s * (acos_c - s * c) + (2.0 / 3.0) * (s * c * (1.0 + s + s * s) / (1.0 + s) - s)
   return wp.max(wp.static(_FON_A) - g / wp.pi, 0.0)
 
 

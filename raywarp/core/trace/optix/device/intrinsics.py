@@ -47,6 +47,136 @@ from raywarp.core.trace.optix import api
 
 # Attribute registers of a custom-primitive hit (`report_intersection`: world normal xyz, instance).
 NUM_ATTRIBUTE: Final = 4
+# Coherence hint bit width for OptiX 9.0 SER (`optixReorder`):
+# 1-bit is_hit | 2-bit mat_class | 7-bit mat_id_low.
+SER_HINT_BITS: Final = 10
+
+
+@wp.func_native("""
+#if defined(__CUDACC__) && defined(RAYWARP_OPTIX_DEVICE)
+optixReorder(hint, num_bits);
+#endif
+""")
+def optix_reorder(
+  # In:
+  hint: wp.uint32,
+  num_bits: wp.uint32,
+) -> None:
+  """OptiX 9.0 Shader Execution Reordering (`optixReorder`) with `num_bits` LSB coherence hint bits.
+  Compiles to a no-op outside OptiX device compilation (CPU and software CUDA render kernels)."""
+  ...
+
+
+@wp.func(inline=True)
+def ser_coherence_hint(
+  # In:
+  is_hit: bool,
+  mat_class: int,
+  mat_id: int,
+) -> wp.uint32:
+  """10-bit SER coherence hint: bit 9 = is_hit, bits 7..8 = mat_class (0..3),
+  bits 0..6 = mat_id & 0x7F."""
+  if not is_hit:
+    return wp.uint32(0)
+  cls = wp.uint32(wp.clamp(mat_class, 0, 3))
+  low = wp.uint32(wp.where(mat_id >= 0, mat_id & 0x7F, 0))
+  return (wp.uint32(1) << wp.uint32(9)) | (cls << wp.uint32(7)) | low
+
+@wp.func_native("""
+#if defined(__CUDACC__) && defined(RAYWARP_OPTIX_DEVICE)
+return mjpbr_optix::trace_shadow_t(handle, o, d, tmin, tmax, ray_flags, mask, world, t);
+#else
+return wp::vec4(t[0], t[1], t[2], -1.0f);
+#endif
+""")
+def optix_trace_shadow_t(
+  handle: wp.uint64,
+  o: wp.vec3,
+  d: wp.vec3,
+  tmin: float,
+  tmax: float,
+  ray_flags: wp.uint32,
+  mask: wp.uint32,
+  world: int,
+  t: wp.vec3,
+) -> wp.vec4:
+  """Shadow trace through translucent casters returning `(t.r, t.g, t.b, t_blocker)` where
+  `t_blocker >= 0` on opaque blocker hit (with `t = 0`), or `< 0` when unoccluded/translucent."""
+  ...
+
+
+@wp.func_native("""
+#if defined(__CUDACC__) && defined(RAYWARP_OPTIX_DEVICE)
+return mjpbr_optix::trace_shadow_linked(handle, o, d, tmin, tmax, ray_flags, mask, world, t, light_idx, allow_translucent);
+#else
+return t;
+#endif
+""")
+def optix_trace_shadow_linked(
+  handle: wp.uint64,
+  o: wp.vec3,
+  d: wp.vec3,
+  tmin: float,
+  tmax: float,
+  ray_flags: wp.uint32,
+  mask: wp.uint32,
+  world: int,
+  t: wp.vec3,
+  light_idx: int,
+  allow_translucent: bool,
+) -> wp.vec3:
+  """Hardware any-hit shadow-linked traverse carrying `light_idx` in upper 16 bits of shadow
+  payload `p0` with `OPTIX_RAY_FLAG_ENFORCE_ANYHIT`."""
+  ...
+
+
+@wp.func_native("""
+#if defined(__CUDACC__) && defined(RAYWARP_OPTIX_DEVICE)
+return mjpbr_optix::trace_shadow_linked_t(handle, o, d, tmin, tmax, ray_flags, mask, world, t, light_idx, allow_translucent);
+#else
+return wp::vec4(t[0], t[1], t[2], -1.0f);
+#endif
+""")
+def optix_trace_shadow_linked_t(
+  handle: wp.uint64,
+  o: wp.vec3,
+  d: wp.vec3,
+  tmin: float,
+  tmax: float,
+  ray_flags: wp.uint32,
+  mask: wp.uint32,
+  world: int,
+  t: wp.vec3,
+  light_idx: int,
+  allow_translucent: bool,
+) -> wp.vec4:
+  """Hardware any-hit shadow-linked traverse returning `(t.r, t.g, t.b, t_blocker)`."""
+  ...
+
+
+@wp.func_native("""
+#if defined(__CUDACC__) && defined(RAYWARP_OPTIX_DEVICE)
+return mjpbr_optix::payload_shadow_light();
+#else
+return -1;
+#endif
+""")
+def optix_payload_shadow_light() -> int:
+  """Light index unpacked from shadow payload `p0 >> 16` (`-1` when ray is unlinked)."""
+  ...
+
+
+@wp.func_native("""
+#if defined(__CUDACC__) && defined(RAYWARP_OPTIX_DEVICE)
+return mjpbr_optix::payload_shadow_translucent();
+#else
+return false;
+#endif
+""")
+def optix_payload_shadow_translucent() -> bool:
+  """Whether the current shadow ray allows translucent caster attenuation (bit 1 of `p0`)."""
+  ...
+
 
 # OptixPayloadSemantics bits (optix_types.h): (read, write) of the trace caller and the closest-hit,
 # miss, any-hit and intersection programs.
@@ -84,49 +214,16 @@ def payload_semantics() -> tuple[int, ...]:
   )
 
 
-# The layer shading call's payload (type 2, `layer_call`): `LAYER_IN` registers in, the first
-# `LAYER_OUT` of them overwritten with the result.
-LAYER_IN: Final = 23
-LAYER_OUT: Final = 13
-# The layer shading program's miss record (after one per ray type).
-LAYER_MISS: Final = RAY_TYPES
-
-
-def layer_payload_semantics() -> tuple[int, ...]:
-  """Payload semantics of the layer shading call (type 2, `layer_call`: a trace of the null
-  traversable, which runs the miss program `__miss__layer` alone)."""
-  both = _CALLER_RW | _MS_R | _MS_W
-  return (both,) * LAYER_OUT + (_CALLER_W | _MS_R,) * (LAYER_IN - LAYER_OUT)
-
-
-# The light visibility call's payload (`visibility_call`): `VISIBILITY_IN` registers in, the first
-# `VISIBILITY_OUT` of them overwritten with the visibility (RGB).
-VISIBILITY_IN: Final = 13
-VISIBILITY_OUT: Final = 3
-
-
-def visibility_slot(*, layer: bool) -> int:
-  """The light visibility call's payload type and miss record index (equal: `RAY_TYPES` payload
-  types and miss records first, then the layer program's when the build has it)."""
-  return LAYER_MISS + int(layer)
-
-
-def visibility_payload_semantics() -> tuple[int, ...]:
-  """Payload semantics of the light visibility call (`visibility_call`: a trace of the null
-  traversable, which runs the miss program `__miss__light_visibility` alone)."""
-  both = _CALLER_RW | _MS_R | _MS_W
-  return (both,) * VISIBILITY_OUT + (_CALLER_W | _MS_R,) * (VISIBILITY_IN - VISIBILITY_OUT)
-
-
 def shadow_payload_semantics() -> tuple[int, ...]:
-  """Payload semantics of the shadow traces' type (type 1, `trace_shadow`; no closest-hit
-  program runs)."""
+  """Payload semantics of the shadow traces' type (type 1, `trace_shadow` / `trace_shadow_t`):
+  OptiX 9.0 `optixTraverse` reads blocker `t` inline via `optixHitObjectGetRayTmax()` with zero
+  closest-hit or miss shader dispatch (no CH read/write on any register)."""
   attenuated = _CALLER_RW | _AH_R | _AH_W | _IS_R | _IS_W  # the transmittance so far
   return (
-    _CALLER_RW | _MS_W,  # p0: the occlusion flag the miss program clears
+    _CALLER_RW | _MS_W | _AH_R | _IS_R,  # p0: bit0=linked, bit1=translucent, bits16..31=light_idx
     _CALLER_W | _AH_R | _IS_R,  # p1: the ray's world
     _CALLER_W | _AH_R | _AH_W | _IS_R | _IS_W,  # p2: the last attenuating instance
-    attenuated,
+    attenuated,  # p3: transmittance.r
     attenuated,
     attenuated,
   )
@@ -135,6 +232,7 @@ def shadow_payload_semantics() -> tuple[int, ...]:
 _PREAMBLE: Final = r"""
 // Warp's NVRTC compile has no CUDA toolkit include path: include only the device API (optix.h
 // pulls optix_host.h -> <cuda.h>) and skip cooperative vectors (they include <cuda_fp16.h>).
+#define RAYWARP_OPTIX_DEVICE 1
 #define OPTIX_INCLUDE_COOPERATIVE_VECTOR 0
 #include <optix_device.h>
 
@@ -176,209 +274,147 @@ __device__ inline TraceResult trace_closest(wp::uint64 handle, wp::vec3 o, wp::v
 
 __device__ inline bool trace_any(wp::uint64 handle, wp::vec3 o, wp::vec3 d, float tmin, float tmax,
                                  wp::uint32 mask) {
-  // The payload type's six registers; only p0 is read. p1..p5 stay uninitialised: they reach no
-  // program. The ray flags disable the closest-hit and any-hit programs; the intersection programs
-  // that read p1 (shared custom primitives testing their per-world visibility) are traced only by
-  // `trace_any_world` (a build with that test traces its shared scenery so: `scene_tracer`'s
-  // `shared_anyhit`); the miss program writes p0 alone.
-  unsigned int p0 = 1u, p1, p2, p3, p4, p5;  // the miss program clears p0
-  optixTrace(OPTIX_PAYLOAD_TYPE_ID_0, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
-             make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
-             OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT | OPTIX_RAY_FLAG_DISABLE_ANYHIT,
-             0u, 2u, 0u, p0, p1, p2, p3, p4, p5);
-  return p0 != 0u;
+  // OptiX 9.0 `optixTraverse` runs fixed-function RT-core occlusion with zero CH/MS dispatch.
+  unsigned int p0, p1, p2, p3, p4, p5;
+  optixTraverse(OPTIX_PAYLOAD_TYPE_ID_0, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
+                make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
+                OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT | OPTIX_RAY_FLAG_DISABLE_ANYHIT,
+                0u, 2u, 0u, p0, p1, p2, p3, p4, p5);
+  return optixHitObjectIsHit();
 }
 
 // An occlusion query whose candidate hits on cut-out instances run the alpha test's any-hit
-// program (p1: the ray's world). One pass: splitting it into opaque instances first, then the
-// any-hit ones, was 12-17 % slower on the cutouts scene with opacity micromaps.
+// program (p1: the ray's world), returning hit status inline with zero CH/MS dispatch.
 __device__ inline bool trace_any_world(wp::uint64 handle, wp::vec3 o, wp::vec3 d, float tmin, float tmax,
                                        wp::uint32 mask, int world) {
-  unsigned int p0 = 1u, p1 = (unsigned int)world, p2, p3, p4, p5;
-  optixTrace(OPTIX_PAYLOAD_TYPE_ID_0, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
-             make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
-             OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 0u, 2u, 0u,
-             p0, p1, p2, p3, p4, p5);
-  return p0 != 0u;
+  unsigned int p0, p1 = (unsigned int)world, p2, p3, p4, p5;
+  optixTraverse(OPTIX_PAYLOAD_TYPE_ID_0, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
+                make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
+                OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 0u, 2u, 0u,
+                p0, p1, p2, p3, p4, p5);
+  return optixHitObjectIsHit();
+}
+
+// First-hit terminating occlusion traverse returning blocker distance (`< 0.0f` on miss) inline
+// via OptiX 9.0 `optixHitObjectGetRayTmax()` — zero CH dispatch, zero MS dispatch, zero SBT fetch.
+__device__ inline float trace_any_t(wp::uint64 handle, wp::vec3 o, wp::vec3 d, float tmin, float tmax,
+                                    wp::uint32 mask, int world) {
+  unsigned int p0, p1 = (unsigned int)world, p2, p3, p4, p5;
+  optixTraverse(OPTIX_PAYLOAD_TYPE_ID_0, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
+                make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
+                OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT | OPTIX_RAY_FLAG_DISABLE_ANYHIT,
+                0u, 2u, 0u, p0, p1, p2, p3, p4, p5);
+  return optixHitObjectIsHit() ? optixHitObjectGetRayTmax() : -1.0f;
+}
+
+__device__ inline float trace_any_world_t(wp::uint64 handle, wp::vec3 o, wp::vec3 d, float tmin, float tmax,
+                                          wp::uint32 mask, int world) {
+  unsigned int p0, p1 = (unsigned int)world, p2, p3, p4, p5;
+  optixTraverse(OPTIX_PAYLOAD_TYPE_ID_0, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
+                make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
+                OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 0u, 2u, 0u,
+                p0, p1, p2, p3, p4, p5);
+  return optixHitObjectIsHit() ? optixHitObjectGetRayTmax() : -1.0f;
 }
 
 // A shadow ray through translucent casters (module doc): the transmittance `t` after them, 0 when an
-// opaque candidate ends it. Any-hit programs run (no DISABLE_ANYHIT): the instances' flags enable
-// them on the translucent and cut-out ones only, so an opaque hit costs a plain occlusion trace.
+// opaque candidate ends it. OptiX 9.0 `optixTraverse` avoids CH and MS shader dispatch completely.
 __device__ inline wp::vec3 trace_shadow(wp::uint64 handle, wp::vec3 o, wp::vec3 d, float tmin, float tmax,
                                         wp::uint32 ray_flags, wp::uint32 mask, int world, wp::vec3 t) {
-  unsigned int p0 = 1u, p1 = (unsigned int)world, p2 = 0xffffffffu;
+  unsigned int p0 = 2u, p1 = (unsigned int)world, p2 = 0xffffffffu;
   unsigned int p3 = __float_as_uint(t[0]), p4 = __float_as_uint(t[1]), p5 = __float_as_uint(t[2]);
-  optixTrace(OPTIX_PAYLOAD_TYPE_ID_1, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
-             make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
-             ray_flags | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 1u, 2u, 1u,
-             p0, p1, p2, p3, p4, p5);
-  if (p0 != 0u) return wp::vec3(0.0f);
+  optixTraverse(OPTIX_PAYLOAD_TYPE_ID_1, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
+                make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
+                ray_flags | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 1u, 2u, 1u,
+                p0, p1, p2, p3, p4, p5);
+  if (optixHitObjectIsHit()) return wp::vec3(0.0f);
   return wp::vec3(__uint_as_float(p3), __uint_as_float(p4), __uint_as_float(p5));
 }
 
+// Translucent-aware shadow traverse returning `(t.r, t.g, t.b, t_blocker)` where `t_blocker >= 0`
+// on opaque hit (inline via `optixHitObjectGetRayTmax()`, zero CH/MS dispatch) and `< 0` on miss.
+__device__ inline wp::vec4 trace_shadow_t(wp::uint64 handle, wp::vec3 o, wp::vec3 d, float tmin, float tmax,
+                                          wp::uint32 ray_flags, wp::uint32 mask, int world, wp::vec3 t) {
+  unsigned int p0 = 2u, p1 = (unsigned int)world, p2 = 0xffffffffu;
+  unsigned int p3 = __float_as_uint(t[0]), p4 = __float_as_uint(t[1]), p5 = __float_as_uint(t[2]);
+  optixTraverse(OPTIX_PAYLOAD_TYPE_ID_1, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
+                make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
+                ray_flags | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 1u, 2u, 1u,
+                p0, p1, p2, p3, p4, p5);
+  if (optixHitObjectIsHit()) return wp::vec4(0.0f, 0.0f, 0.0f, optixHitObjectGetRayTmax());
+  return wp::vec4(__uint_as_float(p3), __uint_as_float(p4), __uint_as_float(p5), -1.0f);
+}
+
+// Hardware any-hit shadow-linked traverse (`OPTIX_RAY_FLAG_ENFORCE_ANYHIT`): carries `light_idx`
+// in upper 16 bits of `p0` (bit 0 = linked, bit 1 = allow_translucent) so `__anyhit__*_shadow`
+// filters `shadowLink` masks in one single RT-core pass (zero 8-pass `ClosestBatch` walks).
+__device__ inline wp::vec3 trace_shadow_linked(wp::uint64 handle, wp::vec3 o, wp::vec3 d, float tmin, float tmax,
+                                               wp::uint32 ray_flags, wp::uint32 mask, int world, wp::vec3 t,
+                                               int light_idx, bool allow_translucent) {
+  unsigned int p0 = (light_idx >= 0 ? (1u | ((((unsigned int)light_idx) & 0xFFFFu) << 16u)) : 0u) |
+                    (allow_translucent ? 2u : 0u);
+  unsigned int p1 = (unsigned int)world, p2 = 0xffffffffu;
+  unsigned int p3 = __float_as_uint(t[0]), p4 = __float_as_uint(t[1]), p5 = __float_as_uint(t[2]);
+  optixTraverse(OPTIX_PAYLOAD_TYPE_ID_1, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
+                make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
+                ray_flags | OPTIX_RAY_FLAG_ENFORCE_ANYHIT | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT |
+                  OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT,
+                1u, 2u, 1u, p0, p1, p2, p3, p4, p5);
+  if (optixHitObjectIsHit()) return wp::vec3(0.0f);
+  return wp::vec3(__uint_as_float(p3), __uint_as_float(p4), __uint_as_float(p5));
+}
+
+__device__ inline wp::vec4 trace_shadow_linked_t(wp::uint64 handle, wp::vec3 o, wp::vec3 d, float tmin, float tmax,
+                                                 wp::uint32 ray_flags, wp::uint32 mask, int world, wp::vec3 t,
+                                                 int light_idx, bool allow_translucent) {
+  unsigned int p0 = (light_idx >= 0 ? (1u | ((((unsigned int)light_idx) & 0xFFFFu) << 16u)) : 0u) |
+                    (allow_translucent ? 2u : 0u);
+  unsigned int p1 = (unsigned int)world, p2 = 0xffffffffu;
+  unsigned int p3 = __float_as_uint(t[0]), p4 = __float_as_uint(t[1]), p5 = __float_as_uint(t[2]);
+  optixTraverse(OPTIX_PAYLOAD_TYPE_ID_1, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
+                make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
+                ray_flags | OPTIX_RAY_FLAG_ENFORCE_ANYHIT | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT |
+                  OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT,
+                1u, 2u, 1u, p0, p1, p2, p3, p4, p5);
+  if (optixHitObjectIsHit()) return wp::vec4(0.0f, 0.0f, 0.0f, optixHitObjectGetRayTmax());
+  return wp::vec4(__uint_as_float(p3), __uint_as_float(p4), __uint_as_float(p5), -1.0f);
+}
+
+__device__ inline int payload_shadow_light() {
+  const unsigned int p0 = optixGetPayload_0();
+  return (p0 & 1u) != 0u ? int(p0 >> 16u) : -1;
+}
+
+__device__ inline bool payload_shadow_translucent() {
+  return (optixGetPayload_0() & 2u) != 0u;
+}
+
 // A translucent candidate of `instance` (transmittance `t`) on a shadow trace: its transmittance
-// multiplies the payload's once per instance (a closed pane's two faces, one instance's triangles
-// met in one GAS traversal: consecutive calls).
+// multiplies the payload's once per instance. Tracks a 2-slot recent-instance history in `p2`
+// (two 15-bit slots when `instance < 0x7FFF`, else tagged 31-bit fallback) so closed solids and
+// 2-deep interleaved/nested translucent shells (A -> B -> B -> A) never double-attenuate.
 __device__ inline void shadow_attenuate(int instance, wp::vec3 t) {
-  if (optixGetPayload_2() == (unsigned int)instance) return;
-  optixSetPayload_2((unsigned int)instance);
+  const unsigned int cur = (unsigned int)instance;
+  const unsigned int p2 = optixGetPayload_2();
+  if (p2 == 0xffffffffu) {
+    optixSetPayload_2(cur < 0x7FFFu ? ((0x7FFFu << 15) | cur) : (0x80000000u | cur));
+  } else if ((p2 & 0x80000000u) == 0u) {
+    const unsigned int s0 = p2 & 0x7FFFu;
+    const unsigned int s1 = (p2 >> 15) & 0x7FFFu;
+    if (cur < 0x7FFFu) {
+      if (cur == s0 || cur == s1) return;
+      optixSetPayload_2((s0 << 15) | cur);
+    } else {
+      optixSetPayload_2(0x80000000u | cur);
+    }
+  } else {
+    if (cur >= 0x7FFFu && (p2 & 0x7FFFFFFFu) == cur) return;
+    optixSetPayload_2(cur < 0x7FFFu ? ((0x7FFFu << 15) | cur) : (0x80000000u | cur));
+  }
   optixSetPayload_3(__float_as_uint(__uint_as_float(optixGetPayload_3()) * t[0]));
   optixSetPayload_4(__float_as_uint(__uint_as_float(optixGetPayload_4()) * t[1]));
   optixSetPayload_5(__float_as_uint(__uint_as_float(optixGetPayload_5()) * t[2]));
 }
-
-// The layer shading call (`programs.layer_program`): the shading of a translucent layer behind
-// the first surface runs in the miss program `__miss__layer`, a program of its own (OptiX compiles
-// it as its own task, beside the ray-generation program), reached by a trace of the null
-// traversable (no traversal: the miss program at once). Payload type 2: the arguments in 23
-// registers, the result back in the first 13.
-struct LayerArgs {
-  int world;
-  int instance;
-  float dist;
-  wp::vec3 normal;
-  float bary_u;
-  float bary_v;
-  int face;
-  int mesh;
-  wp::vec3 point;
-  wp::vec3 direction;
-  float cone;
-  float spread;
-  wp::vec3 headlight;
-  int seed;
-  int stream;
-};
-
-struct LayerResult {
-  wp::vec3 radiance;
-  float opacity;
-  float reflected;
-  wp::vec3 color;
-  int specular_only;
-  float roughness;
-  wp::vec3 base_color;
-};
-
-#define MJPBR_F(x) __float_as_uint(x)
-#define MJPBR_I(x) ((unsigned int)(x))
-#define MJPBR_AF(x) __uint_as_float(x)
-
-__device__ inline LayerResult layer_call(int world, int instance, float dist, wp::vec3 normal, float bary_u,
-                                         float bary_v, int face, int mesh, wp::vec3 point, wp::vec3 direction,
-                                         float cone, float spread, wp::vec3 headlight, int seed, int stream) {
-  unsigned int p0 = MJPBR_I(world), p1 = MJPBR_I(instance), p2 = MJPBR_F(dist), p3 = MJPBR_F(normal[0]),
-               p4 = MJPBR_F(normal[1]), p5 = MJPBR_F(normal[2]), p6 = MJPBR_F(bary_u), p7 = MJPBR_F(bary_v),
-               p8 = MJPBR_I(face), p9 = MJPBR_I(mesh), p10 = MJPBR_F(point[0]), p11 = MJPBR_F(point[1]),
-               p12 = MJPBR_F(point[2]), p13 = MJPBR_F(direction[0]), p14 = MJPBR_F(direction[1]),
-               p15 = MJPBR_F(direction[2]), p16 = MJPBR_F(cone), p17 = MJPBR_F(spread), p18 = MJPBR_F(headlight[0]),
-               p19 = MJPBR_F(headlight[1]), p20 = MJPBR_F(headlight[2]), p21 = MJPBR_I(seed), p22 = MJPBR_I(stream);
-  optixTrace(OPTIX_PAYLOAD_TYPE_ID_2, OptixTraversableHandle(0), make_float3(0.0f, 0.0f, 0.0f),
-             make_float3(0.0f, 0.0f, 1.0f), 0.0f, 0.0f, 0.0f, OptixVisibilityMask(0), OPTIX_RAY_FLAG_NONE, 0u, 2u,
-             2u, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17, p18, p19, p20,
-             p21, p22);
-  LayerResult r;
-  r.radiance = wp::vec3(MJPBR_AF(p0), MJPBR_AF(p1), MJPBR_AF(p2));
-  r.opacity = MJPBR_AF(p3);
-  r.reflected = MJPBR_AF(p4);
-  r.color = wp::vec3(MJPBR_AF(p5), MJPBR_AF(p6), MJPBR_AF(p7));
-  r.specular_only = int(p8);
-  r.roughness = MJPBR_AF(p9);
-  r.base_color = wp::vec3(MJPBR_AF(p10), MJPBR_AF(p11), MJPBR_AF(p12));
-  return r;
-}
-
-// In `__miss__layer`: its arguments, then its result.
-__device__ inline LayerArgs layer_args() {
-  optixSetPayloadTypes(OPTIX_PAYLOAD_TYPE_ID_2);
-  LayerArgs a;
-  a.world = int(optixGetPayload_0());
-  a.instance = int(optixGetPayload_1());
-  a.dist = MJPBR_AF(optixGetPayload_2());
-  a.normal = wp::vec3(MJPBR_AF(optixGetPayload_3()), MJPBR_AF(optixGetPayload_4()), MJPBR_AF(optixGetPayload_5()));
-  a.bary_u = MJPBR_AF(optixGetPayload_6());
-  a.bary_v = MJPBR_AF(optixGetPayload_7());
-  a.face = int(optixGetPayload_8());
-  a.mesh = int(optixGetPayload_9());
-  a.point = wp::vec3(MJPBR_AF(optixGetPayload_10()), MJPBR_AF(optixGetPayload_11()), MJPBR_AF(optixGetPayload_12()));
-  a.direction = wp::vec3(MJPBR_AF(optixGetPayload_13()), MJPBR_AF(optixGetPayload_14()), MJPBR_AF(optixGetPayload_15()));
-  a.cone = MJPBR_AF(optixGetPayload_16());
-  a.spread = MJPBR_AF(optixGetPayload_17());
-  a.headlight = wp::vec3(MJPBR_AF(optixGetPayload_18()), MJPBR_AF(optixGetPayload_19()), MJPBR_AF(optixGetPayload_20()));
-  a.seed = int(optixGetPayload_21());
-  a.stream = int(optixGetPayload_22());
-  return a;
-}
-
-__device__ inline void layer_result(wp::vec3 radiance, float opacity, float reflected, wp::vec3 color,
-                                    int specular_only, float roughness, wp::vec3 base_color) {
-  optixSetPayload_0(MJPBR_F(radiance[0]));
-  optixSetPayload_1(MJPBR_F(radiance[1]));
-  optixSetPayload_2(MJPBR_F(radiance[2]));
-  optixSetPayload_3(MJPBR_F(opacity));
-  optixSetPayload_4(MJPBR_F(reflected));
-  optixSetPayload_5(MJPBR_F(color[0]));
-  optixSetPayload_6(MJPBR_F(color[1]));
-  optixSetPayload_7(MJPBR_F(color[2]));
-  optixSetPayload_8(MJPBR_I(specular_only));
-  optixSetPayload_9(MJPBR_F(roughness));
-  optixSetPayload_10(MJPBR_F(base_color[0]));
-  optixSetPayload_11(MJPBR_F(base_color[1]));
-  optixSetPayload_12(MJPBR_F(base_color[2]));
-}
-
-// The light visibility call (`programs.light_visibility_program`): one light's shadow rays from a
-// shading point run in the miss program `__miss__light_visibility`, a program of its own (its own
-// OptiX compile task), reached by a trace of the null traversable. `slot`: its payload type's
-// index and its miss record's (`LIGHT_VISIBILITY_SLOTS`: after the layer program's when the build
-// has both). The arguments in 13 registers, the visibility back in the first 3.
-struct VisibilityArgs {
-  int world;
-  int light;
-  wp::vec3 point;
-  wp::vec3 normal;
-  wp::vec3 origin;
-  int seed;
-  int stream;
-};
-
-__device__ inline wp::vec3 visibility_call(int slot, int world, int light, wp::vec3 point, wp::vec3 normal,
-                                           wp::vec3 origin, int seed, int stream) {
-  unsigned int p0 = MJPBR_I(world), p1 = MJPBR_I(light), p2 = MJPBR_F(point[0]), p3 = MJPBR_F(point[1]),
-               p4 = MJPBR_F(point[2]), p5 = MJPBR_F(normal[0]), p6 = MJPBR_F(normal[1]), p7 = MJPBR_F(normal[2]),
-               p8 = MJPBR_F(origin[0]), p9 = MJPBR_F(origin[1]), p10 = MJPBR_F(origin[2]), p11 = MJPBR_I(seed),
-               p12 = MJPBR_I(stream);
-  optixTrace(OptixPayloadTypeID(1u << slot), OptixTraversableHandle(0), make_float3(0.0f, 0.0f, 0.0f),
-             make_float3(0.0f, 0.0f, 1.0f), 0.0f, 0.0f, 0.0f, OptixVisibilityMask(0), OPTIX_RAY_FLAG_NONE, 0u, 2u,
-             (unsigned int)slot, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12);
-  return wp::vec3(MJPBR_AF(p0), MJPBR_AF(p1), MJPBR_AF(p2));
-}
-
-// In `__miss__light_visibility`: its arguments (the program serves payload type `slot`), then its
-// result.
-__device__ inline VisibilityArgs visibility_args(int slot) {
-  optixSetPayloadTypes(OptixPayloadTypeID(1u << slot));
-  VisibilityArgs a;
-  a.world = int(optixGetPayload_0());
-  a.light = int(optixGetPayload_1());
-  a.point = wp::vec3(MJPBR_AF(optixGetPayload_2()), MJPBR_AF(optixGetPayload_3()), MJPBR_AF(optixGetPayload_4()));
-  a.normal = wp::vec3(MJPBR_AF(optixGetPayload_5()), MJPBR_AF(optixGetPayload_6()), MJPBR_AF(optixGetPayload_7()));
-  a.origin = wp::vec3(MJPBR_AF(optixGetPayload_8()), MJPBR_AF(optixGetPayload_9()), MJPBR_AF(optixGetPayload_10()));
-  a.seed = int(optixGetPayload_11());
-  a.stream = int(optixGetPayload_12());
-  return a;
-}
-
-__device__ inline void visibility_result(wp::vec3 v) {
-  optixSetPayload_0(MJPBR_F(v[0]));
-  optixSetPayload_1(MJPBR_F(v[1]));
-  optixSetPayload_2(MJPBR_F(v[2]));
-}
-
-#undef MJPBR_F
-#undef MJPBR_I
-#undef MJPBR_AF
 
 // The payload types a hit or miss program serves (`optixSetPayloadTypes`, first in the program):
 // OptiX compiles it for those only (`RAY_TYPES`: 0 camera / occlusion, 1 shadow).
@@ -420,6 +456,13 @@ __device__ inline void closesthit_triangle(wp::uint32 normal, int instance) {
   optixSetPayload_3(__float_as_uint(b.x));
   optixSetPayload_4(__float_as_uint(b.y));
   optixSetPayload_5(normal);
+}
+
+// Fast blocker-distance hit for `trace_any_t` / `trace_any_world_t` (first-hit occlusion rays):
+// writes ONLY hit distance `p0` and hit sentinel `p2 = 0u` (zero barycentric/normal work).
+__device__ inline void closesthit_t() {
+  optixSetPayload_0(__float_as_uint(optixGetRayTmax()));
+  optixSetPayload_2(0u);
 }
 
 // An object-space normal of the hit instance in world space.

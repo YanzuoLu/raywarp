@@ -28,6 +28,7 @@ import warp as wp
 from raywarp.core.kernels.abi.rays import FlexPart
 from raywarp.core.kernels.abi.tables import material_rgba
 from raywarp.core.pipeline.platform.device import stream_handle
+from raywarp.core.trace.accel import reach
 from raywarp.core.trace.accel.deformable_bvh import DeformableBvhs
 from raywarp.core.trace.optix import api, gas
 from raywarp.core.trace.optix import instances as ops
@@ -39,11 +40,10 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.gpu_scene.gpu_scene import Meshes
   from raywarp.core.trace.optix.context import DeviceContext
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
-
-
 # Threads per world of `flex_bounds` (a block: a strided min / max each, then the block's).
 FLEX_BLOCK: Final = 128
+
+wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "block_dim": FLEX_BLOCK})
 
 
 @wp.kernel
@@ -51,6 +51,7 @@ def flex_bounds(
   # In:
   points: wp.array1d[wp.vec3],
   per_world: int,
+  cell_limit: float,
   # Out:
   bounds_out: wp.array1d[float],
 ):
@@ -65,8 +66,16 @@ def flex_bounds(
   hi = wp.vec3(-wp.static(ops.BIG))
   for i in range(lane, per_world, lanes):
     p = points[first + i]
-    lo = wp.min(lo, p)
-    hi = wp.max(hi, p)
+    if (
+      wp.isfinite(p[0])
+      and wp.isfinite(p[1])
+      and wp.isfinite(p[2])
+      and wp.abs(p[0]) <= cell_limit
+      and wp.abs(p[1]) <= cell_limit
+      and wp.abs(p[2]) <= cell_limit
+    ):
+      lo = wp.min(lo, p)
+      hi = wp.max(hi, p)
   base = worldid * wp.static(ops.BOUNDS)
   for k in range(3):
     low = wp.tile_min(wp.tile(lo[k]))
@@ -74,6 +83,8 @@ def flex_bounds(
     if lane == 0:
       bounds_out[base + k] = wp.min(bounds_out[base + k], low[0])
       bounds_out[base + 3 + k] = wp.max(bounds_out[base + 3 + k], high[0])
+      bounds_out[base + 9 + k] = wp.min(bounds_out[base + 9 + k], low[0])
+      bounds_out[base + 12 + k] = wp.max(bounds_out[base + 12 + k], high[0])
 
 
 @wp.kernel
@@ -104,11 +115,17 @@ def flex_cell_points(
 
 
 def _triangles(
-  ctx: DeviceContext, points: wp.array[wp.vec3, [int]], indices: wp.array[wp.int32, [int]], *, device: wp.Device
+  ctx: DeviceContext,
+  points: wp.array[wp.vec3, [int]],
+  indices: wp.array[wp.int32, [int]],
+  *,
+  device: wp.Device,
+  disable_anyhit: bool = True,
 ) -> gas.Accel:
-  """Refittable triangle GAS (no any-hit) over `points` and the flat triangle `indices`."""
+  """Refittable triangle GAS over `points` and the flat triangle `indices`."""
   tri = wp.array(ptr=indices.ptr, dtype=wp.vec3i, shape=(indices.shape[0] // 3,), device=device)
-  build_input = gas.triangles(points, tri, api.GEOMETRY_FLAG_DISABLE_ANYHIT)
+  flags = api.GEOMETRY_FLAG_DISABLE_ANYHIT if disable_anyhit else api.GEOMETRY_FLAG_NONE
+  build_input = gas.triangles(points, tri, flags)
   return gas.Accel(ctx, build_input, gas.dynamic_build_flags(), device=device, keep=(points, indices, tri))
 
 
@@ -160,19 +177,29 @@ class DeformableGases:
     self.parts: list[tuple[int, wp.array[wp.vec3, [int]], wp.array[wp.vec3, [int]], int]] = []
     self.gases: list[tuple[gas.Accel, int]] = []
     for part, mesh in self.bvhs.meshes:
+      per_world = mesh.points.shape[0] // nworld
+      if per_world <= 0:
+        continue
       cell_points = wp.zeros_like(mesh.points)
-      self.parts.append((part, mesh.points, cell_points, mesh.points.shape[0] // nworld))
-      self.gases.append((_triangles(ctx, cell_points, mesh.indices, device=device), rt_trace.FLEX_INSTANCE + part))
+      self.parts.append((part, mesh.points, cell_points, per_world))
+      self.gases.append(
+        (
+          _triangles(ctx, cell_points, mesh.indices, device=device, disable_anyhit=not d.has_material),
+          rt_trace.FLEX_INSTANCE + part,
+        )
+      )
 
-  def write_world(self, f: Frame, bounds: wp.array[float, [int]]) -> None:
+  def write_world(self, f: Frame, bounds: wp.array[float, [int]], *, cell_limit: float = reach.CELL_LIMIT) -> None:
     """Writes the frame's world-space triangles and widens each world's cell box in `bounds`
     (`instances.world_bounds`' output) by them."""
     self.bvhs.write(f.flex_vert)
     for _part, points, _cell_points, per_world in self.parts:
+      if per_world <= 0 or points.shape[0] == 0:
+        continue
       wp.launch_tiled(
         flex_bounds,
         dim=(points.shape[0] // per_world,),
-        inputs=[points, per_world],
+        inputs=[points, per_world, float(cell_limit)],
         outputs=[bounds],
         block_dim=FLEX_BLOCK,
         device=self.device,
@@ -182,10 +209,13 @@ class DeformableGases:
     """Writes the GASes' cell-space points from the world-space ones (after the cells' update;
     `color_rule`: the scene's, with `f`'s material colors: hidden parts)."""
     for part, points, cell_points, per_world in self.parts:
+      if per_world <= 0 or points.shape[0] == 0:
+        continue
       wp.launch(
         flex_cell_points,
         dim=points.shape[0],
         inputs=[color_rule, f.material_base_color, self.bvhs.parts, part, points, per_world, cell],
         outputs=[cell_points],
+        block_dim=FLEX_BLOCK,
         device=self.device,
       )

@@ -36,47 +36,6 @@ class TraceResult(ctypes.Structure):
   c: float
   normal: wp.uint32
 
-class LayerArgs(ctypes.Structure):
-  """`mjpbr_optix::LayerArgs`: the layer shading call's arguments."""
-
-  world: int
-  instance: int
-  dist: float
-  normal: wp.vec3
-  bary_u: float
-  bary_v: float
-  face: int
-  mesh: int
-  point: wp.vec3
-  direction: wp.vec3
-  cone: float
-  spread: float
-  headlight: wp.vec3
-  seed: int
-  stream: int
-
-class VisibilityArgs(ctypes.Structure):
-  """`mjpbr_optix::VisibilityArgs`: the light visibility call's arguments."""
-
-  world: int
-  light: int
-  point: wp.vec3
-  normal: wp.vec3
-  origin: wp.vec3
-  seed: int
-  stream: int
-
-class LayerResult(ctypes.Structure):
-  """`mjpbr_optix::LayerResult`: the layer shading call's result."""
-
-  radiance: wp.vec3
-  opacity: float
-  reflected: float
-  color: wp.vec3
-  specular_only: int
-  roughness: float
-  base_color: wp.vec3
-
 # BVH node accessors (`core/trace/accel/nodes.py` preamble).
 def bvh_lowers(bvh_id: wp.uint64 | int) -> wp.uint64:
   """Address of the lower node halves of the Warp BVH `bvh_id`."""
@@ -162,6 +121,16 @@ def optix_trace_any_world(
 ) -> bool:
   """`optix_trace_any` whose candidate hits run the alpha test's any-hit program (ray `world`)."""
 
+def optix_trace_any_t(
+  handle: wp.uint64 | int, o: wp.vec3, d: wp.vec3, tmin: float, tmax: float, mask: wp.uint32 | int, world: int
+) -> float:
+  """First-hit distance in (tmin, tmax) (`< 0` on miss); runs closest-hit on first accepted hit."""
+
+def optix_trace_any_world_t(
+  handle: wp.uint64 | int, o: wp.vec3, d: wp.vec3, tmin: float, tmax: float, mask: wp.uint32 | int, world: int
+) -> float:
+  """`optix_trace_any_t` whose candidate hits run the alpha test's any-hit program (ray `world`)."""
+
 def optix_miss() -> None:
   """Miss program: clears payload 0."""
 
@@ -194,60 +163,6 @@ def optix_trace_shadow(
   """A shadow ray through translucent casters: the transmittance `t` after them, 0 if blocked
   (`ray_flags`: the occlusion queries' culling)."""
 
-def optix_layer_call(
-  world: int,
-  instance: int,
-  dist: float,
-  normal: wp.vec3,
-  bary_u: float,
-  bary_v: float,
-  face: int,
-  mesh: int,
-  point: wp.vec3,
-  direction: wp.vec3,
-  cone: float,
-  spread: float,
-  headlight: wp.vec3,
-  seed: int,
-  stream: int,
-) -> LayerResult:
-  """Shades one translucent layer hit in the layer program (a miss program of its own): the hit
-  and the ray's state in, the layer's shading out."""
-
-def optix_layer_args() -> LayerArgs:
-  """Inside the layer program: the arguments of the `optix_layer_call` it serves."""
-
-def optix_layer_result(
-  radiance: wp.vec3,
-  opacity: float,
-  reflected: float,
-  color: wp.vec3,
-  specular_only: int,
-  roughness: float,
-  base_color: wp.vec3,
-) -> None:
-  """Inside the layer program: the layer's shading, returned to the `optix_layer_call`."""
-
-def optix_visibility_call(
-  slot: int,
-  world: int,
-  light: int,
-  point: wp.vec3,
-  normal: wp.vec3,
-  origin: wp.vec3,
-  seed: int,
-  stream: int,
-) -> wp.vec3:
-  """The visibility (RGB) of light `light` from a shading point, computed by the light visibility
-  program (a miss program of its own, payload type and miss record `slot`)."""
-
-def optix_visibility_args(slot: int) -> VisibilityArgs:
-  """Inside the light visibility program (payload type `slot`): the arguments of the
-  `optix_visibility_call` it serves."""
-
-def optix_visibility_result(v: wp.vec3) -> None:
-  """Inside the light visibility program: the visibility, back to its `optix_visibility_call`."""
-
 def optix_shadow_attenuate(instance: int, t: wp.vec3) -> None:
   """A translucent candidate on a shadow trace: multiplies its transmittance in, once per
   instance."""
@@ -266,6 +181,9 @@ def optix_ignore_intersection() -> None:
 
 def optix_closesthit_triangle(normal: wp.uint32 | int, instance: int) -> None:
   """Closest-hit program of triangles: writes the payload (instance, packed world face normal)."""
+
+def optix_closesthit_t() -> None:
+  """Fast closest-hit for blocker-distance shadow rays: writes only `t` and hit sentinel."""
 
 def optix_object_to_world_normal(n: wp.vec3) -> wp.vec3:
   """An object-space normal of the hit instance in world space."""

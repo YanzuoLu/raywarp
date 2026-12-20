@@ -124,7 +124,9 @@ def flat(array: AnyDeviceArray, dtype: type, nworld: int) -> Flat:
   element = wp.types.type_size_in_bytes(dtype)
   if size % (element * nworld):
     raise ValueError(f"an output of {size} bytes does not hold {nworld} rows of {dtype} elements")
-  return wp.array(ptr=array.ptr, dtype=dtype, shape=(nworld, size // (element * nworld)), device=array.device)
+  out = wp.array(ptr=array.ptr, dtype=dtype, shape=(nworld, size // (element * nworld)), device=array.device)
+  out._ref = array  # noqa: SLF001  # keep underlying allocation alive as long as the view lives
+  return out
 
 
 def column(array: AnyDeviceArray, dtype: type, nworld: int, ncam: int, cam: int) -> Flat:
@@ -134,13 +136,15 @@ def column(array: AnyDeviceArray, dtype: type, nworld: int, ncam: int, cam: int)
   if rows.ptr is None:
     raise ValueError("an empty renderer output has no camera columns")
   pixels, element = rows.shape[1], wp.types.type_size_in_bytes(dtype)
-  return wp.array(
+  out = wp.array(
     ptr=rows.ptr + cam * pixels * element,
     dtype=dtype,
     shape=(nworld, pixels),
     strides=(ncam * pixels * element, element),
     device=array.device,
   )
+  out._ref = array  # noqa: SLF001  # keep underlying allocation alive as long as the view lives
+  return out
 
 
 @final
@@ -322,7 +326,9 @@ class CameraSession:
     if array.shape != (self.config.nworld,) or array.dtype != dtype:
       raise ValueError(f"{name} must have shape ({self.config.nworld},) and dtype {dtype}, got {array.shape} {array.dtype}")
 
-  def reset(self, env_ids: Sequence[int] | wp.array[wp.int32, [int]] | None = None) -> None:
+  def reset(
+    self, env_ids: Sequence[int] | wp.array[wp.int32, [int]] | wp.array[wp.int64, [int]] | None = None
+  ) -> None:
     """Reset the selected environments' histories (of every camera of the group: an environment
     resets as a whole). Device ids are Isaac-validated, out-of-range ids skipped, never
     downloaded; host sequences are bounds-checked."""
@@ -333,13 +339,11 @@ class CameraSession:
     selected = self.group.history_mask()
     if isinstance(env_ids, wp.array):
       check_device(r.device, env_ids=env_ids)
-      if env_ids.ndim != 1 or env_ids.dtype != wp.int32:
-        raise ValueError("reset env_ids must be a one-dimensional int32 array")
-      if selected.size:
-        selected.zero_()
-        if env_ids.size:
-          wp.launch(kernels.reset_mask, dim=env_ids.size, inputs=[env_ids], outputs=[selected], device=r.device)
-        r.reset_history(selected)
+      if env_ids.ndim != 1 or env_ids.dtype not in (wp.int32, wp.int64):
+        raise ValueError("reset env_ids must be a one-dimensional int32 or int64 array")
+      if env_ids.size == 0 or not selected.size:
+        return
+      r.reset_worlds(env_ids)
       return
     ids = [arguments.check_int("env_id", i, low=0, high=self.config.nworld - 1) for i in env_ids]
     if ids and selected.size:
@@ -487,10 +491,10 @@ class CameraGroup:
       session.prepare()
 
   def history_mask(self) -> wp.array[bool, [int]]:
-    """Reusable (nworld,) reset mask; empty for a renderer without history."""
+    """Reusable `(nworld,)` reset mask for all temporal/stateful passes (motion, TAA, SVGF,
+    auto-exposure, sensor noise, and GI relight)."""
     if self._reset_mask is None:
-      size = self.config.nworld if self.renderer.features.history else 0
-      self._reset_mask = wp.empty(size, dtype=bool, device=self.renderer.device)
+      self._reset_mask = wp.empty(self.config.nworld, dtype=bool, device=self.renderer.device)
     return self._reset_mask
 
   def reset_worlds(self, mask: wp.array[bool, [int]]) -> None:

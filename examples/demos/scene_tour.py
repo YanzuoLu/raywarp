@@ -3,7 +3,7 @@ Renderer per scene (a scene switch is a new Renderer: the kernels are shared, no
 Any mix of benchmark scenes, `tests/data/scenes/` fixtures and USD / glTF / `.rayw` / MJCF files.
 
   python examples/demos/scene_tour.py --scenes sponza,showcase,open_plan --out scene_tour.mp4
-  python examples/demos/scene_tour.py --scenes lights_area,ies_fixtures,many_lights --out lights.mp4
+  python examples/demos/scene_tour.py --scenes cornell_rect,cornell_sphere,many_lights --out l.mp4
 """
 
 from __future__ import annotations

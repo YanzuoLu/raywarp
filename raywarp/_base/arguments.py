@@ -60,12 +60,16 @@ def check_numbers(name: str, values: Sequence[float] | float) -> tuple[float, ..
   """`values` (one number, Python or NumPy, or a sequence of them) as floats.
 
   Raises:
-    ValueError: for a value that is not a finite number (a bool or a string included).
+    ValueError: for a value that is not a finite number (a bool, string or bytes included).
   """
-  try:
-    items: tuple[object, ...] = tuple(values) if isinstance(values, (Sequence, np.ndarray)) else (values,)
-  except TypeError as e:
-    raise ValueError(f"{name} must be finite numbers, got {values!r}") from e
+  if isinstance(values, (str, bytes, bytearray)):
+    raise ValueError(f"{name} must be finite numbers, got {values!r}")
+  if isinstance(values, np.ndarray):
+    items: tuple[object, ...] = (values.item(),) if values.ndim == 0 else tuple(values)
+  elif isinstance(values, Sequence):
+    items = tuple(values)
+  else:
+    items = (values,)
   out = tuple(float(v) for v in items if is_number(v))
   if len(out) != len(items) or not all(math.isfinite(v) for v in out):
     raise ValueError(f"{name} must be finite numbers, got {values!r}")

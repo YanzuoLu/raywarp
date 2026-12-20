@@ -29,6 +29,7 @@ from typing import final
 
 import warp as wp
 
+from raywarp.core.pipeline.platform.device import device_caps
 from raywarp.core.pipeline.platform.launches import CachedLaunch
 
 wp.set_module_options({"enable_backward": False})
@@ -65,9 +66,9 @@ def _list(
   invalid or repeated one sets `invalid` (cleared by the validation that reports it)."""
   i = wp.tid()
   w = ids[i]
-  if w < 0:
+  if w == -1:
     return
-  if w >= listed.shape[0] or wp.atomic_add(listed, w, 1) != 0:
+  if w < 0 or w >= listed.shape[0] or wp.atomic_add(listed, w, 1) != 0:
     invalid[0] = 1
     return
   units[wp.atomic_add(count, 0, 1)] = w
@@ -125,16 +126,26 @@ class ActiveWorlds:
     Raises:
       TypeError: for something else than a Warp array.
       ValueError: for an array that is not a 1-D int32 one of 1 to nworld entries on the device.
+      RuntimeError: when changing the active list length or toggling active on/off during CUDA
+        graph capture.
     """
     if ids is not None:
       self._check(ids)
-    self.ids = ids
     if ids is None:
       changed = self.units.shape[0] != 0 or self.skip is not self._none
-      self.units = wp.zeros(0, dtype=wp.int32, device=self.device) if self.units.shape[0] else self.units
+    else:
+      changed = self.units.shape[0] != ids.shape[0] or self.skip is self._none
+    if changed and device_caps(self.device).capturing():
+      raise RuntimeError(
+        "render(active=...) cannot change active list length or toggle active on/off during CUDA graph capture: "
+        "render once with this active shape before capturing"
+      )
+    self.ids = ids
+    if ids is None:
+      if self.units.shape[0]:
+        self.units = wp.zeros(0, dtype=wp.int32, device=self.device)
       self.skip = self._none
       return changed
-    changed = self.units.shape[0] != ids.shape[0] or self.skip is self._none
     if self.units.shape[0] != ids.shape[0]:
       self.units = wp.zeros(ids.shape[0], dtype=wp.int32, device=self.device)
     if self.skip is self._none:

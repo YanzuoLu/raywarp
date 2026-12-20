@@ -15,10 +15,12 @@ from typing import Final
 
 import pytest
 import warp as wp
+import warp._src.codegen
 import warp._src.context
 import warp._src.texture
 import warp._src.types
 
+from raywarp import _warp_compat
 from raywarp.core.trace.accel import nodes
 
 ROOT: Final = Path(__file__).resolve().parents[2]
@@ -48,7 +50,9 @@ CPP: Final = (
   "WP_TILE_BLOCK_DIM",
 )
 # `wp::` names of the preambles that are Warp's public device API (not fenced).
-CPP_PUBLIC: Final = frozenset({"vec2", "vec2i", "vec3", "vec4", "uint32", "uint64", "cross", "dot", "normalize", "atomic_add"})
+CPP_PUBLIC: Final = frozenset(
+  {"vec2", "vec2i", "vec3", "vec4", "vec4ui", "uint32", "uint64", "cross", "dot", "normalize", "atomic_add"}
+)
 # Fields of Warp's native BVH / Mesh / packed-node structs the preambles read.
 CPP_FIELDS: Final = {
   "bvh.h": ("node_lowers", "node_uppers", "primitive_indices", "num_nodes", "max_nodes", "max_depth"),
@@ -62,11 +66,12 @@ CORE: Final = (
 )
 # Private Python of Warp: (name in raywarp's source, where it is used).
 PYTHON: Final = (
+  ("warp._src.codegen", "_warp_compat / module_lock (_codegen_lock)"),
   ("warp._src.texture", "textures (MemoryType)"),
-  ("warp._src.types", "optix/params (array_t)"),
-  ("warp._src.context", "viewer/watch (Module._compile: the compile events)"),
-  ("_detach_references", "optix/launch (Module)"),
-  ("_cls.vars", "bake_cache (struct instance fields)"),
+  ("warp._src.types", "_warp_compat / optix/params (array_t)"),
+  ("warp._src.context", "_warp_compat / viewer/watch (Module._compile, runtime, user_modules)"),
+  ("_detach_references", "_warp_compat / optix/launch (Module)"),
+  ("_cls.vars", "_warp_compat / bake_cache (struct instance fields)"),
   ("_upload_mipmap_chain", "textures.MipTexture2D (override)"),
   ("_generate_mipmap_chain", "textures.MipTexture2D (override)"),
 )
@@ -112,6 +117,29 @@ def test_python_private_uses_exist_in_the_installed_warp() -> None:
   fields = {f[0]: f[1] for f in warp._src.types.array_t._fields_}
   for word in ("shape", "strides"):
     assert getattr(fields[word], "_type_", None) is ctypes.c_int32
+  assert callable(getattr(warp._src.codegen._codegen_lock, "_is_owned", None))
+  assert isinstance(getattr(warp._src.context, "user_modules", None), dict)
+
+
+def test_warp_compat_wrappers_match_installed_warp() -> None:
+  """`raywarp._warp_compat` encapsulates the validated Warp 1.18 private contracts cleanly."""
+  wp.init()
+  assert _warp_compat.VALIDATED_WARP == nodes.VALIDATED_WARP
+  _warp_compat.require_compatible()
+  fields = dict(_warp_compat.array_t_fields())
+  for word in ("shape", "strides"):
+    assert getattr(fields[word], "_type_", None) is ctypes.c_int32
+  assert _warp_compat.dtype_shape(wp.vec3) == (3,)
+  assert _warp_compat.dtype_shape(wp.mat33) == (3, 3)
+  assert _warp_compat.dtype_shape(wp.float32) == ()
+  assert _warp_compat.codegen_lock_owned() is False
+  assert _warp_compat.warp_runtime().core is not None
+
+  @wp.struct
+  class _CompatStruct:
+    x: int
+
+  assert list(_warp_compat.struct_vars(_CompatStruct())) == ["x"]
 
 
 def test_srgb_texture_object_swap_uses_fields_warp_owns() -> None:
@@ -160,3 +188,5 @@ def test_unvalidated_family_is_refused(monkeypatch: pytest.MonkeyPatch, version:
   monkeypatch.setattr(wp, "__version__", version)
   with pytest.raises(RuntimeError, match="validated warp-lang"):
     nodes.require_compatible()
+  with pytest.raises(RuntimeError, match="validated warp-lang"):
+    _warp_compat.require_compatible()

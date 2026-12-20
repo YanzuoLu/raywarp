@@ -4,10 +4,10 @@ call outside the subset)."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Final
 
-from raywarp.formats.usd.materials.mdl.bake_eval import leaves, node_key
+from raywarp.formats.usd.materials.mdl.bake_eval import node_key
 from raywarp.formats.usd.materials.mdl.values import (
   FUNCS,
   WORLD_SET,
@@ -113,15 +113,110 @@ def square_of(x: Scalar, floats: frozenset[TexDecl]) -> Scalar | None:
   return a if r is not None and r[0] >= 0.0 else None
 
 
-def stored_z(xy: Value) -> Value:
-  """A normal map's z = sqrt(1 - x^2 - y^2) from its x, y channels: its stored z channel (the
-  unit normals of 8-bit RGB normal maps); UnsupportedError for any other root."""
-  terms = leaves(comps(xy))
-  maps = {(t.tex, t.uv, t.wrap) for t in terms if isinstance(t, TexTerm) and t.channel in (0, 1)}
-  if len(maps) != 1 or len(terms) != sum(isinstance(t, TexTerm) for t in terms):
+def _unwrap_clamp_01(x: Scalar) -> Scalar:
+  """Unwraps an outer `max(expr, 0)`, `saturate(expr)`, or `clamp(expr, 0, 1)` around `expr`."""
+  while isinstance(x, Node):
+    if x.op == "math::saturate" and len(x.args) == 1 and not isinstance(x.args[0], str):
+      x = x.args[0]
+      continue
+    if x.op == "math::max" and len(x.args) == 2:
+      a, b = x.args
+      if not isinstance(a, str) and not isinstance(b, str):
+        if is_const(b) and abs(const_value(b)) <= 1e-6:
+          x = a
+          continue
+        if is_const(a) and abs(const_value(a)) <= 1e-6:
+          x = b
+          continue
+    if x.op == "math::clamp" and len(x.args) == 3:
+      a, lo, hi = x.args
+      if (
+        not isinstance(a, str)
+        and not isinstance(lo, str)
+        and not isinstance(hi, str)
+        and is_const(lo)
+        and is_const(hi)
+        and abs(const_value(lo)) <= 1e-6
+        and abs(const_value(hi) - 1.0) <= 1e-6
+      ):
+        x = a
+        continue
+    break
+  return x
+
+
+def _additive_terms(expr: Scalar, sign: float = 1.0) -> tuple[float, list[tuple[float, Scalar]]] | None:
+  """Decomposes an additive tree `c + sum(s_i * term_i)` of `+`/`-`/const-`*` nodes."""
+  if isinstance(expr, Lin):
+    if expr.const:
+      return sign * expr.c, []
+    return None
+  if isinstance(expr, Node) and expr.op in ("+", "-") and len(expr.args) == 2:
+    a, b = expr.args
+    if isinstance(a, str) or isinstance(b, str):
+      return None
+    left = _additive_terms(a, sign)
+    right = _additive_terms(b, sign if expr.op == "+" else -sign)
+    if left is None or right is None:
+      return None
+    return left[0] + right[0], left[1] + right[1]
+  if isinstance(expr, Node) and expr.op == "*" and len(expr.args) == 2:
+    a, b = expr.args
+    if isinstance(a, str) or isinstance(b, str):
+      return None
+    if is_const(a):
+      return _additive_terms(b, sign * const_value(a))
+    if is_const(b):
+      return _additive_terms(a, sign * const_value(b))
+    return 0.0, [(sign, expr)]
+  return None
+
+
+def _unit_normal_axis(x: Scalar) -> tuple[TexDecl, int, UvMap, tuple[int, int]] | None:
+  """Matches `±(2 * tex.ch - 1)` for ch in (0, 1) with unit strength, else None."""
+  if not isinstance(x, Lin) or len(x.terms) != 1:
+    return None
+  term, coeff = next(iter(x.terms.items()))
+  if not isinstance(term, TexTerm) or term.channel not in (0, 1):
+    return None
+  if abs(abs(coeff) - 2.0) > 1e-4 or abs(x.c + 0.5 * coeff) > 1e-4:
+    return None
+  return term.tex, term.channel, term.uv, term.wrap
+
+
+def stored_z(xy: Value, *, has_unit_z: Callable[[TexDecl], bool] | None = None) -> Value:
+  """A normal map's z = sqrt(1 - x^2 - y^2) from unit-strength `x = ±(2r - 1), y = ±(2g - 1)`:
+  its stored z channel ONLY when the expression strictly matches `1 - x^2 - y^2` (with optional
+  `max(., 0)` / `saturate` / `clamp(., 0, 1)`) AND `has_unit_z(tex)` confirms a >=3-channel
+  positive-Z normal map (never corrupting 2-channel RG/BC5 or packed normal+roughness maps)."""
+  cs = comps(xy)
+  if len(cs) != 1:
     raise UnsupportedError("a square root in a normal")
-  tex, uv, wrap = maps.pop()
-  return Lin({TexTerm(tex, 2, uv, wrap): 2.0}, c=-1.0)
+  decomposed = _additive_terms(_unwrap_clamp_01(cs[0]))
+  if decomposed is None:
+    raise UnsupportedError("a square root in a normal")
+  const_part, items = decomposed
+  if abs(const_part - 1.0) > 1e-4 or len(items) != 2:
+    raise UnsupportedError("a square root in a normal")
+  matched: list[tuple[TexDecl, int, UvMap, tuple[int, int]]] = []
+  for coeff, term in items:
+    if abs(coeff + 1.0) > 1e-4:
+      raise UnsupportedError("a square root in a normal")
+    if not isinstance(term, Node) or term.op != "*" or len(term.args) != 2:
+      raise UnsupportedError("a square root in a normal")
+    a, b = term.args
+    if isinstance(a, str) or isinstance(b, str) or node_key(a) != node_key(b):
+      raise UnsupportedError("a square root in a normal")
+    axis = _unit_normal_axis(a)
+    if axis is None:
+      raise UnsupportedError("a square root in a normal")
+    matched.append(axis)
+  (tex0, ch0, uv0, wrap0), (tex1, ch1, uv1, wrap1) = matched
+  if tex0 != tex1 or uv0 != uv1 or wrap0 != wrap1 or {ch0, ch1} != {0, 1}:
+    raise UnsupportedError("a square root in a normal")
+  if has_unit_z is not None and not has_unit_z(tex0):
+    raise UnsupportedError("normal map blue channel is not positive-Z unit normal")
+  return Lin({TexTerm(tex0, 2, uv0, wrap0): 2.0}, c=-1.0)
 
 
 def is_zero(v: Value) -> bool:

@@ -97,7 +97,7 @@ def _uv_args(source: CutSource) -> list[object]:
 
 def _mesh_model(meshes: Meshes) -> list[object]:
   """The kernels' mesh UV tables."""
-  return [meshes.faceadr, meshes.facetexcoord, meshes.texcoord, meshes.texcoord_adr]
+  return [meshes.adr, meshes.facetexcoord, meshes.texcoord]
 
 
 def _dense[N: IntVar](

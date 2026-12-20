@@ -31,6 +31,7 @@ from raywarp.formats.usd.materials.mdl.values import (
   lin_range,
   pack,
 )
+from raywarp.scene.images import decode as imaging
 from raywarp.scene.images.colorspace import ColorSpace
 from raywarp.scene.model.types import Wrap
 
@@ -72,6 +73,10 @@ _SRGB_GAMMA: Final = 2.2
 _SELECTS: Final = {"math::lerp": 2, "operator?:": 0}
 # Pixel types of 8-bit images (texel sums of them are bounded by [0, 1]; float images are not).
 _BYTE_PIXELS: Final = frozenset({"Sint8", "Rgb", "Rgba"})
+# Pixel types with >= 3 channels (capable of storing a tangent-space normal's Z in channel 2).
+_RGB_PIXEL_TYPES: Final = frozenset(
+  {"Rgb", "Rgba", "Rgb_16", "Rgba_16", "Rgb_fp", "Rgba_fp", "Color", "Float32<3>", "Float32<4>"}
+)
 # Compound and resource value kinds (bake keys read through them).
 COMPOUNDS: Final = ("VK_VECTOR", "VK_COLOR", "VK_MATRIX", "VK_ARRAY", "VK_STRUCT")
 RESOURCES: Final = ("VK_TEXTURE", "VK_LIGHT_PROFILE", "VK_BSDF_MEASUREMENT")
@@ -112,6 +117,8 @@ class Dag:
     self.modules = modules
     self._textures: dict[str, tuple[TexDecl, int]] = {}
     self._tiles: dict[str, tuple[str, ...]] = {}  # each texture's files (UDIM: every tile)
+    self._pixel_types: dict[TexDecl, str] = {}  # SDK pixel type per declared texture
+    self._unit_z_ok: dict[TexDecl, bool] = {}  # cached positive-Z normal verification per texture
     self.floats: set[TexDecl] = set()  # textures of float pixels (not bounded by [0, 1])
     self.notes: set[str] = set()  # approximations of a read, reported by the writer
     self._memo: dict[tuple[int, bool], Value] = {}
@@ -235,7 +242,7 @@ class Dag:
     numbers = {"VK_BOOL": b.IValue_bool, "VK_INT": b.IValue_int, "VK_FLOAT": b.IValue_float, "VK_DOUBLE": b.IValue_double}
     if kind in numbers:
       x = float(v.get_interface(numbers[kind]).get_value())
-      if math.isnan(x):  # a folded 0 / 0 (glTF PBR's unset sheen color): no defined value, read as 0
+      if not math.isfinite(x):  # a folded 0 / 0 or 1 / 0: no finite value, read as 0
         self.notes.add("nan_constant(read as 0)")
         return Lin(c=0.0)
       return Lin(c=x)
@@ -263,11 +270,52 @@ class Dag:
         authored, space = self.inputs.get(sdk.DbName(name), (tiles[0], None))
         srgb = abs(tex.get_effective_gamma(0, 0) - _SRGB_GAMMA) < _UNIT_TOL
         decl = TexDecl(authored, space or (ColorSpace.SRGB_REC709 if srgb else ColorSpace.LIN_REC709))
-        if image.get_type(0, 0) not in _BYTE_PIXELS:
+        ptype = image.get_type(0, 0)
+        self._pixel_types[decl] = ptype
+        if ptype not in _BYTE_PIXELS:
           self.floats.add(decl)
         side = max(image.resolution_x(0, 0, 0), image.resolution_y(0, 0, 0))
-        self._textures[name], self._tiles[name] = (decl, side), (authored,) if sdk.DbName(name) in self.inputs else tiles
+        # Preserve resolved UDIM tile paths so bake disk-cache `stat()` checks actual files rather
+        # than the `<UDIM>` template string.
+        valid_tiles = tuple(t for t in tiles if t)
+        self._textures[name], self._tiles[name] = (
+          (decl, side),
+          valid_tiles if valid_tiles else ((authored,) if authored else ()),
+        )
     return self._textures[name]
+
+  def _has_unit_z(self, decl: TexDecl) -> bool:
+    """Whether `decl` is a >=3-channel image whose blue channel stores positive-Z unit normals
+    (rejects 2-channel RG/BC5 maps and packed normal+roughness maps where B holds roughness)."""
+    cached = self._unit_z_ok.get(decl)
+    if cached is not None:
+      return cached
+    ptype = self._pixel_types.get(decl, "")
+    if (ptype and ptype not in _RGB_PIXEL_TYPES) or not decl.path:
+      self._unit_z_ok[decl] = False
+      return False
+    src = imaging.ImageSource(path=decl.path, max_size=64, transfer="linear")
+    info = imaging.probe(src)
+    if info.error or info.width <= 0 or info.height <= 0:
+      self._unit_z_ok[decl] = False
+      return False
+    pixels, err = imaging.decode_base(src, info)
+    if err or pixels.ndim != 3 or pixels.shape[2] < 3 or pixels.size == 0:
+      self._unit_z_ok[decl] = False
+      return False
+    rgb = pixels[..., :3]
+    if np.issubdtype(rgb.dtype, np.integer):
+      f = rgb.astype(np.float32) * (1.0 / float(np.iinfo(rgb.dtype).max))
+    else:
+      f = rgb.astype(np.float32)
+    nx = f[..., 0] * 2.0 - 1.0
+    ny = f[..., 1] * 2.0 - 1.0
+    nz = f[..., 2] * 2.0 - 1.0
+    z_rec = np.sqrt(np.maximum(1.0 - nx * nx - ny * ny, 0.0))
+    diff = np.abs(nz - z_rec)
+    ok = float(np.mean(nz > -0.02)) >= 0.99 and float(np.mean(diff)) <= 0.06 and float(np.quantile(diff, 0.99)) <= 0.2
+    self._unit_z_ok[decl] = ok
+    return ok
 
   def tiles(self, name: str) -> tuple[str, ...]:
     """The files of texture DB element `name` (UDIM: every tile; read by `declaration`)."""
@@ -322,7 +370,7 @@ class Dag:
     if name == "base::coordinate_source" and self._value(exprs[0], paths[0]) == "texture_coordinate_object":
       self.notes.add("object_coordinates(as world)")
     if name == "math::sqrt" and self.direction:
-      return ops.stored_z(self._value(exprs[0], paths[0]))
+      return ops.stored_z(self._value(exprs[0], paths[0]), has_unit_z=self._has_unit_z)
     if name == "nvidia::distilling_support::add_detail_normal":
       return self._detail(exprs, paths)
     if name == "nvidia::distilling_support::average" and len({self.hash(p) for p in paths[1::2]}) == 1:
@@ -475,9 +523,17 @@ class Dag:
     if baker is None or not sdk.valid(baker):
       return None
     canvas = self.api.images.create_canvas(baker.get_pixel_type(), 1, 1)
+    if canvas is None or not sdk.valid(canvas):
+      return None
     if baker.bake_texture(canvas, 0.0, 1.0, 0.0, 1.0, 0.0, 1) != 0:
       return None
-    return tuple(float(x) for x in np.asarray(canvas.get_tile().get_data_numpy(), np.float64).reshape(-1))
+    tile = canvas.get_tile()
+    if tile is None or not sdk.valid(tile):
+      return None
+    raw = tile.get_data_numpy()
+    if raw is None:
+      return None
+    return tuple(float(x) for x in np.asarray(raw, np.float64).reshape(-1))
 
   # Bake inputs -----------------------------------------------------------------------------
 

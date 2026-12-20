@@ -131,7 +131,6 @@ def with_axes(
 @specialize
 def make_frame_func(
   *,
-  specular_curve: bool,
   clearcoat: bool,
   specular_weight: bool = False,
   anisotropy: bool = False,
@@ -143,7 +142,7 @@ def make_frame_func(
   """make_frame(lit, lobes, normal, view, nov) -> Frame (`lit`: any light struct with the LTC
   tables).
 
-  `specular_curve` / `specular_weight`: F90 from the lobes; `clearcoat`: the coat lobe's LTC too;
+  `specular_weight`: F90 from the lobes; `clearcoat`: the coat lobe's LTC too;
   `anisotropy`, `coat_normal`, `coat_layer`, `fuzz`: the layered lobes' Features (the specular
   lobe's bent axes, the coat's own normal and IOR, the view for the fuzz lobe). `bound`
   (Features.bound): the coat and layers class bits read the build word's material copy
@@ -174,16 +173,18 @@ def make_frame_func(
     scale = wp.static(float(LTC_SIZE - 1) / float(LTC_SIZE))
     bias = wp.static(0.5 / float(LTC_SIZE))
     uv = wp.vec2(lobes.perceptual_roughness * scale + bias, wp.sqrt(wp.max(1.0 - nov, 0.0)) * scale + bias)
-    m = wp.texture_sample(lit.ltc_minv, uv, dtype=wp.vec4)
-    mag = wp.texture_sample(lit.ltc_mag, uv, dtype=wp.vec2)
+    m = texture.tex2d_f4(lit.ltc_minv, uv[0], uv[1])
+    mag = texture.tex2d_f2(lit.ltc_mag, uv[0], uv[1])
     fr.minv = wp.mat33(m[0], 0.0, m[1], 0.0, m[2], 0.0, m[3], 0.0, 1.0)
     f0 = lobes.f0
-    if wp.static(specular_curve or specular_weight):
-      fr.spec = wp.cw_mul(f0 * mag[0] + (lobes.f90 - f0) * mag[1], lobes.energy_comp)
-    else:
-      fr.spec = wp.cw_mul(f0 * mag[0] + (wp.vec3(1.0) - f0) * mag[1], lobes.energy_comp)
-    if wp.static(fuzz):
-      fr.view = view
+    f90 = wp.vec3(1.0)
+    if wp.static(specular_weight):
+      f90 = lobes.f90
+    spec_f = f0 * mag[0] + (f90 - f0) * mag[1]
+    if lobes.has_f82_tint:
+      spec_f = wp.max(spec_f - brdf.f82_dip(f0, f90, lobes.f82_tint, nov) * mag[0], wp.vec3(0.0))
+    fr.spec = wp.cw_mul(spec_f, lobes.energy_comp)
+    fr.view = view
     if wp.static(anisotropy):
       fr.spec_t1 = fr.t1
       fr.spec_t2 = fr.t2
@@ -210,8 +211,8 @@ def make_frame_func(
             fr.coat_t1 = c1
             fr.coat_t2 = c2
             fr.coat_n = lobes.coat_normal
-        mc = wp.texture_sample(lit.ltc_minv, uvc, dtype=wp.vec4)
-        magc = wp.texture_sample(lit.ltc_mag, uvc, dtype=wp.vec2)
+        mc = texture.tex2d_f4(lit.ltc_minv, uvc[0], uvc[1])
+        magc = texture.tex2d_f2(lit.ltc_mag, uvc[0], uvc[1])
         fr.coat_minv = wp.mat33(mc[0], 0.0, mc[1], 0.0, mc[2], 0.0, mc[3], 0.0, 1.0)
         fr.coat_spec = lobes.coat * (f0c * magc[0] + (1.0 - f0c) * magc[1])
     return fr
@@ -437,33 +438,18 @@ def ellipse_integral(
   d11 = wp.dot(v1, v1)
   d22 = wp.dot(v2, v2)
   d12 = wp.dot(v1, v2)
-  a = float(0.0)
-  b = float(0.0)
-  w1 = v1
-  w2 = v2
-  if wp.abs(d12) / wp.sqrt(wp.max(d11 * d22, 1.0e-30)) > 1.0e-4:
-    tr = d11 + d22
-    det = wp.sqrt(wp.max(-d12 * d12 + d11 * d22, 0.0))
-    u = 0.5 * wp.sqrt(wp.max(tr - 2.0 * det, 0.0))
-    v = 0.5 * wp.sqrt(tr + 2.0 * det)
-    e_max = (u + v) * (u + v)
-    e_min = (u - v) * (u - v)
-    if d11 > d22:
-      w1 = v1 * d12 + v2 * (e_max - d11)
-      w2 = v1 * d12 + v2 * (e_min - d11)
-    else:
-      w1 = v2 * d12 + v1 * (e_max - d22)
-      w2 = v2 * d12 + v1 * (e_min - d22)
-    a = 1.0 / e_max
-    b = 1.0 / wp.max(e_min, 1.0e-30)
-    w1 = wp.normalize(w1)
-    w2 = wp.normalize(w2)
-  else:
-    a = 1.0 / d11
-    b = 1.0 / d22
-    w1 = v1 * wp.sqrt(a)
-    w2 = v2 * wp.sqrt(b)
-  w3 = wp.cross(w1, w2)
+  # Branchless 2x2 Jacobi SVD rotation of the ellipse axes (avoids float32 `tr - 2*det`
+  # cancellation on near-circular projections where w1 and w2 would collapse).
+  phi = 0.5 * wp.atan2(2.0 * d12, d11 - d22)
+  cp = wp.cos(phi)
+  sp = wp.sin(phi)
+  u1 = v1 * cp + v2 * sp
+  u2 = v2 * cp - v1 * sp
+  a = 1.0 / wp.max(wp.dot(u1, u1), 1.0e-30)
+  b = 1.0 / wp.max(wp.dot(u2, u2), 1.0e-30)
+  w1 = u1 * wp.sqrt(a)
+  w2 = u2 * wp.sqrt(b)
+  w3 = wp.normalize(wp.cross(w1, w2))
   if wp.dot(c, w3) < 0.0:
     w3 = -w3
   l = wp.dot(w3, c)

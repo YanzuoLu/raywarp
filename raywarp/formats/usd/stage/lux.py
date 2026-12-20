@@ -28,6 +28,7 @@ import functools
 import math
 import os
 import warnings
+from collections.abc import Sequence
 from typing import Final, TypedDict
 
 import numpy as np
@@ -56,6 +57,7 @@ LIGHT_TYPES: Final = {
   "RectLight": LightKind.RECT,
   "DiskLight": LightKind.DISK,
   "CylinderLight": LightKind.CYLINDER,
+  "PortalLight": LightKind.PORTAL,
 }
 DOME_TYPES: Final = ("DomeLight", "DomeLight_1")
 
@@ -273,7 +275,7 @@ def read_light(  # noqa: PLR0913  # the reader's context, then the stage's frame
   p = _photometric(report, prim, time)
   if type_name in DOME_TYPES:
     _report_unread_dome(report, prim, type_name)
-    dome = _dome(builder, report, prim, p, time=time, frame=_dome_frame(report, prim, time, up_z=up_z, default=lux_dialect))
+    dome = _dome(builder, report, prim, p, time=time, up_z=up_z, lux_dialect=lux_dialect)
     return physical.read(report, prim, dome, time)
   kind = LIGHT_TYPES.get(type_name)
   if kind is None:
@@ -284,6 +286,15 @@ def read_light(  # noqa: PLR0913  # the reader's context, then the stage's frame
   normalize = _get_bool(prim, "normalize", default=False, time=time)
   if kind == LightKind.DISTANT and not normalize and dialect(report, prim, time, lux_dialect) == Dialect.SPEC:
     p["intensity"] *= _distant_size_factor(angle)
+  tex_id = NO_TEXTURE
+  if kind in (LightKind.RECT, LightKind.SPHERE) and _authored_input(prim, "texture:file"):
+    tex_file = util.asset_value(prim, input_names("texture:file"), time)
+    if tex_file:
+      attr = next((a for a in map(prim.GetAttribute, input_names("texture:file")) if a and a.HasAuthoredValue()), None)
+      cs = util.colorspace_of(attr, report=report, where=prim) or auto_colorspace(tex_file, color=True)
+      tex_id = builder.add_texture(tex_file, colorspace=cs, wrap=(Wrap.CLAMP, Wrap.CLAMP))
+    else:
+      report.drop(f"{type_name}.texture:file.unresolved", prim)
   light = Light(
     kind=kind,
     **p,
@@ -301,6 +312,7 @@ def read_light(  # noqa: PLR0913  # the reader's context, then the stage's frame
     shaping=_shaping(builder, report, prim, time),
     shadow_enable=_get_bool(prim, "shadow:enable", default=True, time=time),
     visible_in_primary_ray=util.bool_value(prim, (_PRIMARY_RAY,), default=False, time=time),
+    texture=tex_id,
     path=str(prim.GetPath()),
   )
   return physical.read(report, prim, light, time)
@@ -365,19 +377,20 @@ def _authored_input(prim: Usd.Prim, name: str) -> bool:
 
 def _ies(builder: SceneBuilder, report: LoadReport, prim: Usd.Prim, time: Time) -> str:
   """The text of the light's `shaping:ies:file` ("" none; an unresolved or malformed file is
-  reported and dropped). The file is a cache dependency of the scene."""
+  reported and dropped). The file (or its package) is a cache dependency of the scene."""
   if not _authored_input(prim, "shaping:ies:file"):
     return ""
   path = util.asset_value(prim, input_names("shaping:ies:file"), time)
   if not path:
     report.drop("ShapingAPI.ies.unresolved", prim)
     return ""
-  builder.dependencies.add(path)
+  holder = files.container(path)
+  builder.dependencies.add(holder)
   if prim.GetTypeName() == "DistantLight":
     report.drop("DistantLight.ies(no angular profile)", prim)
     return ""
   try:
-    return _read_ies(path, os.path.getmtime(path))
+    return _read_ies(path, os.path.getmtime(holder))
   except (ies_lib.IesError, ValueError, OSError) as e:
     report.drop("ShapingAPI.ies.invalid", f"{prim.GetPath()}: {e}")
     return ""
@@ -385,29 +398,166 @@ def _ies(builder: SceneBuilder, report: LoadReport, prim: Usd.Prim, time: Time) 
 
 @functools.lru_cache(maxsize=64)
 def _read_ies(path: str, mtime: float) -> str:
-  """An IES file's checked text (`scene.model.ies.read`, then gridded once: `ies_profile.profile`),
-  read once per (path, modification time): a fixture used by many lights."""
+  """An IES file's checked text (`scene.model.ies.read` or packaged `files.read`, then gridded
+  once: `ies_profile.profile`), read once per (path, modification time): a fixture used by many
+  lights."""
   del mtime
-  text = ies_lib.read(path)
+  if files.is_packaged(path):
+    raw = files.read(path).decode("latin-1")
+    lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for i, raw_line in enumerate(lines):
+      stripped = raw_line.strip()
+      if stripped.upper().startswith("TILT="):
+        mode = stripped[5:].strip()
+        if mode.upper() not in ("NONE", "INCLUDE"):
+          block = files.read(files.join(path, mode)).decode("latin-1").strip()
+          raw = "\n".join([*lines[:i], "TILT=INCLUDE", block, *lines[i + 1 :]])
+        break
+    ies_lib.parse(raw)
+    text = raw
+  else:
+    text = ies_lib.read(path)
   ies_profile.profile(text)
   return text
 
 
 def _report_unread(report: LoadReport, prim: Usd.Prim, kind: LightKind, type_name: str) -> None:
   """Reports the authored light inputs the core cannot represent."""
-  if kind == LightKind.RECT and util.authored(prim, "inputs:texture:file"):
-    report.drop("RectLight.texture", prim)
+  del kind
   for name in ("inputs:shadow:color", "inputs:shadow:distance", "inputs:shadow:falloff", "inputs:shadow:falloffGamma"):
     if util.authored(prim, name):
       report.drop(f"ShadowAPI.{name.split(':')[-1]}", prim)
-  for rel in ("collection:lightLink:includes", "collection:lightLink:excludes", "collection:shadowLink:includes"):
-    r = prim.GetRelationship(rel)
-    if r and r.GetTargets():
-      report.drop("UsdLux.light_linking", prim)
   for attr in util.valued_attributes(prim):
     name = attr.GetName()
     if name not in _CONSUMED and not name.startswith(_IGNORED_PREFIXES):
       report.drop(f"{type_name}.{name}", prim)
+
+
+def _path_included(path: str, inc_root: bool, inc_set: frozenset[str], exc_set: frozenset[str]) -> bool:
+  """USD longest-prefix specificity (`best_inc > best_exc`, excludes win on ties) in O(depth)."""
+  if not path:
+    return False
+  cur = path.rstrip("/") or "/"
+  while cur != "/":
+    if cur in exc_set:
+      return False
+    if cur in inc_set:
+      return True
+    if cur.endswith("]"):
+      bracket = cur.rfind("[")
+      if bracket > 0:
+        base = cur[:bracket]
+        if base in exc_set:
+          return False
+        if base in inc_set:
+          return True
+    slash = cur.rfind("/")
+    cur = cur[:slash] if slash > 0 else "/"
+  if "/" in exc_set:
+    return False
+  return inc_root or "/" in inc_set
+
+
+def _collection_spec(prim: Usd.Prim, name: str) -> tuple[bool, list[str], list[str]] | None:
+  """Reads a UsdLux collection (`lightLink` or `shadowLink`) from `prim`.
+
+  Returns `(include_root, includes, excludes)` when custom linking is authored, else None.
+  """
+  inc_root_attr = prim.GetAttribute(f"collection:{name}:includeRoot")
+  inc_rel = prim.GetRelationship(f"collection:{name}:includes")
+  exc_rel = prim.GetRelationship(f"collection:{name}:excludes")
+  inc_root = bool(inc_root_attr.Get()) if (inc_root_attr and inc_root_attr.HasAuthoredValue()) else True
+  includes = [str(t) for t in inc_rel.GetTargets()] if inc_rel else []
+  excludes = [str(t) for t in exc_rel.GetTargets()] if exc_rel else []
+  if inc_root and not includes and not excludes:
+    return None
+  return inc_root, includes, excludes
+
+
+def _assign_link_masks(
+  specs: list[tuple[bool, list[str], list[str]] | None],
+  inst_paths: list[str],
+  *,
+  max_slots: int = 63,
+) -> tuple[list[int], list[int], int]:
+  """Assigns 64-bit per-light and per-instance masks for one link collection type (`lightLink` or
+  `shadowLink`); returns `(light_mask, inst_mask, overflow_count)`."""
+  default_bit = 1 << 63
+  light_mask = [default_bit] * len(specs)
+  inst_mask = [default_bit] * len(inst_paths)
+  slot = 0
+  overflow = 0
+  for li, spec in enumerate(specs):
+    if spec is None:
+      continue
+    if slot >= max_slots:
+      overflow += 1
+      continue
+    bit = 1 << slot
+    slot += 1
+    light_mask[li] = bit
+    inc_root, includes, excludes = spec
+    inc_set = frozenset(t.rstrip("/") or "/" for t in includes if t)
+    exc_set = frozenset(t.rstrip("/") or "/" for t in excludes if t)
+    for i, p in enumerate(inst_paths):
+      if _path_included(p, inc_root, inc_set, exc_set):
+        inst_mask[i] |= bit
+  return light_mask, inst_mask, overflow
+
+
+def _valid_prim(stage: Usd.Stage, path: str) -> Usd.Prim | None:
+  """Prim at `path` when `path` is a syntactically valid Sdf.Path on `stage` (never emits SdfPath
+  warnings on synthetic PointInstancer paths like `/World/Inst[0]/Light`), else None."""
+  if not path or not Sdf.Path.IsValidPathString(path)[0]:
+    return None
+  prim = stage.GetPrimAtPath(path)
+  return prim if (prim and prim.IsValid()) else None
+
+
+def resolve_light_linking(
+  stage: Usd.Stage, builder: SceneBuilder, *, source_paths: Sequence[str] | None = None
+) -> None:
+  """Resolves UsdLux `collection:lightLink` and `collection:shadowLink` relationships on all
+  emitted lights into 64-bit per-light and per-instance bitmasks stored in `builder.meta`."""
+  emitted_lights = builder._lights  # noqa: SLF001  # USD stage finalizer builds scene metadata
+  if not emitted_lights:
+    return
+  inst_paths = builder.instance_paths()
+  light_specs: list[tuple[bool, list[str], list[str]] | None] = []
+  shadow_specs: list[tuple[bool, list[str], list[str]] | None] = []
+  any_custom = False
+  for li, light in enumerate(emitted_lights):
+    prim = _valid_prim(stage, light.path)
+    if prim is None and source_paths is not None and li < len(source_paths):
+      prim = _valid_prim(stage, source_paths[li])
+    ls = _collection_spec(prim, "lightLink") if prim is not None else None
+    ss = _collection_spec(prim, "shadowLink") if prim is not None else None
+    light_specs.append(ls)
+    shadow_specs.append(ss)
+    any_custom |= (ls is not None) or (ss is not None)
+  if not any_custom:
+    return
+
+  # Bit 63 is reserved for default (unrestricted) lights; bits 0..62 hold per-light collections.
+  max_slots = 63
+  light_mask, inst_light_mask, l_overflow = _assign_link_masks(light_specs, inst_paths, max_slots=max_slots)
+  shadow_mask, inst_shadow_mask, s_overflow = _assign_link_masks(shadow_specs, inst_paths, max_slots=max_slots)
+
+  if l_overflow or s_overflow:
+    warnings.warn(
+      f"UsdLux light linking supports at most {max_slots} custom-linked lights; "
+      f"skipping {l_overflow} extra lightLink and {s_overflow} extra shadowLink collection(s) "
+      "(leaving them unrestricted)",
+      RuntimeWarning,
+      stacklevel=2,
+    )
+
+  builder.set_light_linking(
+    light_link=light_mask,
+    shadow_link=shadow_mask,
+    inst_light_link=inst_light_mask,
+    inst_shadow_link=inst_shadow_mask,
+  )
 
 
 def _report_unread_dome(report: LoadReport, prim: Usd.Prim, type_name: str) -> None:
@@ -432,7 +582,7 @@ def _to_world(light: Light, scales: Vec3) -> Light:
   match light.kind:
     case LightKind.SPHERE:
       return dataclasses.replace(light, radius=light.radius * float(np.cbrt(np.prod(scales))))
-    case LightKind.RECT:
+    case LightKind.RECT | LightKind.PORTAL:
       return dataclasses.replace(light, width=light.width * float(scales[0]), height=light.height * float(scales[1]))
     case LightKind.DISK:
       return dataclasses.replace(light, radius=light.radius * float(0.5 * (scales[0] + scales[1])))
@@ -455,6 +605,8 @@ def emit_light(  # noqa: PLR0913  # the reader's context, then where the light g
   """Adds a light read by `read_light` at `world` (4, 4) (a photometric target solved with the
   light's world sizes)."""
   xform, scales = orthonormalize(world)
+  if float(np.linalg.det(xform[:, :3])) < 0.0:
+    xform[:, 0] *= -1.0
   target = None
   if isinstance(record, PhotometricLight):
     record, target = record.light, record.target
@@ -471,37 +623,52 @@ def emit_light(  # noqa: PLR0913  # the reader's context, then where the light g
     report.drop("light.invalid", f"{path}: {e}")
 
 
-def _dome_frame(report: LoadReport, prim: Usd.Prim, time: Time, *, up_z: bool, default: Dialect | None) -> Matrix3:
+def _dome_frame(
+  report: LoadReport,
+  prim: Usd.Prim,
+  time: Time,
+  *,
+  up_z: bool,
+  default: Dialect | None,
+  resampled: bool = False,
+) -> Matrix3:
   """The dome's map frame in its local frame (map -> local). DomeLight_1 `poleAxis` (or one
   authored on a DomeLight) names the pole ("scene": the stage's up axis); a DomeLight's pole is
   +Y in the spec, +Z in RTX legacy (whatever the stage's up axis: the Marbles sample (Y-up)
   turns its dome upright with a 270 degree turn about X, and its RTX render shows the HDRI's
   floor below a camera looking down).
-  The spec's layout is OpenEXR's latlong, RTX legacy's the core's turned half about the pole."""
+  The spec's layout is OpenEXR's latlong, RTX legacy's the core's turned half about the pole.
+  Non-latlong formats resampled by `dome_formats.to_latlong` always produce OpenEXR's latlong
+  layout (`resampled=True`), so they compose with OpenEXR's latlong frame even under RTX legacy."""
   legacy = dialect(report, prim, time, default) == Dialect.RTX_LEGACY
   axis = "Z" if legacy else "Y"
   # Houdini (Karma) authors DomeLight_1's poleAxis on a plain DomeLight: honoured there too.
-  if prim.GetTypeName() == "DomeLight_1" or util.authored(prim, "poleAxis"):
+  if prim.GetTypeName() == "DomeLight_1" or _authored_input(prim, "poleAxis"):
     axis = util.token_value(prim, input_names("poleAxis"), "scene", time)
     if axis == "scene":
       axis = "Z" if up_z else "Y"
-  if legacy:
+  if legacy and not resampled:
     return (np.eye(3) if axis == "Z" else _POLE_Y) @ _HALF_TURN
   return _EXR_Z if axis == "Z" else EXR_LATLONG
 
 
 def _dome(  # noqa: PLR0913  # the reader's context, then the dome's values keyword-only
-  builder: SceneBuilder, report: LoadReport, prim: Usd.Prim, p: _Photometric, *, time: Time, frame: Matrix3
+  builder: SceneBuilder,
+  report: LoadReport,
+  prim: Usd.Prim,
+  p: _Photometric,
+  *,
+  time: Time,
+  up_z: bool,
+  lux_dialect: Dialect | None,
 ) -> EnvironmentLight:
   """A DomeLight's environment: latlong texture (its authored colorSpace, else by file type; other
-  `texture:format`s resampled to latlong: `dome_formats`), photometric inputs and map frame
-  `frame` (`rotation`: map frame -> the dome's local frame; `emit_light` turns it to world).
-
-  Raises:
-    ValueError: for a `texture:format` that is not UsdLux's or an image that cannot hold it.
-  """
+  `texture:format`s resampled to latlong: `dome_formats`, invalid formats reported and dropped),
+  photometric inputs and map frame (`rotation`: map frame -> the dome's local frame;
+  `emit_light` turns it to world)."""
   file = util.asset_value(prim, input_names("texture:file"), time)
   texture = NO_TEXTURE
+  resampled = False
   if file:
     attr = next((a for a in map(prim.GetAttribute, input_names("texture:file")) if a and a.HasAuthoredValue()), None)
     cs = util.colorspace_of(attr, report=report, where=prim) or auto_colorspace(file, color=True)
@@ -510,8 +677,10 @@ def _dome(  # noqa: PLR0913  # the reader's context, then the dome's values keyw
       texture = builder.add_texture(file, colorspace=cs, wrap=(Wrap.REPEAT, Wrap.CLAMP))
     else:
       texture = _resampled_texture(builder, report, prim, file, cs, fmt)
+      resampled = texture != NO_TEXTURE
   elif _authored_input(prim, "texture:file"):
     report.drop("DomeLight.texture:file.unresolved", prim)
+  frame = _dome_frame(report, prim, time, up_z=up_z, default=lux_dialect, resampled=resampled)
   # The GPU upload resamples what is not a yaw about +z (a Y-up stage's dome, a tilted one).
   return EnvironmentLight(
     texture=texture,
@@ -526,15 +695,16 @@ def _resampled_texture(  # noqa: PLR0913  # the reader's context, then the textu
   builder: SceneBuilder, report: LoadReport, prim: Usd.Prim, file: str, cs: ColorSpace, fmt: str
 ) -> TextureId:
   """The texture of a dome image `file` of format `fmt` resampled to latlong (decoded once, here;
-  the file is a cache dependency). An undecodable file: reported, no texture (as a latlong one).
-
-  Raises:
-    ValueError: for an unknown format or an image whose shape cannot hold it (no mapping is right).
-  """
+  the file is a cache dependency). An undecodable file or an invalid `texture:format` / shape is
+  reported and dropped (no texture, as a latlong one)."""
   builder.dependencies.add(files.container(file))
   texels, space, error = dome_formats.read_linear(file, cs)
   if texels is None:
     report.drop(decode.report_key(error), f"{file}: {error}")
     return NO_TEXTURE
-  latlong = dome_formats.to_latlong(texels, fmt, where=f"DomeLight {prim.GetPath()}")
+  try:
+    latlong = dome_formats.to_latlong(texels, fmt, where=f"DomeLight {prim.GetPath()}")
+  except ValueError as e:
+    report.drop("DomeLight.texture:format.invalid", str(e))
+    return NO_TEXTURE
   return builder.add_texture(np.ascontiguousarray(latlong[..., :3]), colorspace=space, wrap=(Wrap.REPEAT, Wrap.CLAMP))

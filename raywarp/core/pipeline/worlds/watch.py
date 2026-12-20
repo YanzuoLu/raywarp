@@ -9,14 +9,17 @@ compiled-out feature) and records a new shadow caster (the Renderer re-resolves 
 
 from __future__ import annotations
 
+import dataclasses
 import fnmatch
 import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Final, final
 
 import numpy as np
+import warp as wp
 
 from raywarp.core.pipeline.gpu_scene.binding import RowsSource, TransformSource
+from raywarp.core.pipeline.platform.cadence import Cadence
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.worlds.sharing import COLOR_FIELDS
 from raywarp.core.pipeline.worlds.validator import Range, Snapshot, Validator, Watched
@@ -53,14 +56,15 @@ def watched(scene: GpuScene, layout: Layout, binding_slots: Slots, per_world_fie
   exposure and the per-world or live color tables."""
   meshes = scene.meshes
   hfields = meshes.hfield_bvh_id
-  live_mesh = "instance.mesh" in binding_slots
+  live_mesh = "instance.mesh" in binding_slots or bool(layout.groups["mesh"].any())
+  live_size = "instance.size" in binding_slots or bool(layout.groups["size"].any())
   return Watched(
     shared_ids=layout.shared_ids,
-    live_shapes="instance.size" in binding_slots or live_mesh,
+    live_shapes=live_size or live_mesh,
     env_ids="env.id" in per_world_fields,
-    mesh_ids=bool(live_mesh or layout.groups["mesh"].any()),
-    material_ids="instance.material" in binding_slots,
-    texture_ids="material.texture" in binding_slots,
+    mesh_ids=live_mesh,
+    material_ids="instance.material" in binding_slots or "instance.material" in per_world_fields,
+    texture_ids="material.texture" in binding_slots or "material.texture" in per_world_fields,
     exposure="exposure" in per_world_fields,
     colors=any(f in per_world_fields or f in binding_slots for f in COLOR_FIELDS),
     nenv=int(scene.environment.maps.radiance.shape[0]),
@@ -162,11 +166,18 @@ class Watch[S]:
     # renderer re-resolves them, then clears it.
     self.new_casters = False
     self._frames = 0  # eager frames since the last check, modulo `end`'s `every`
+    self._cadence = Cadence(scene.device)  # device cadence for captured frames with `every > 1`
 
   def source(self, sim: S | None) -> RowsSource | TransformSource | None:
     """Where the shared instances' poses come from this call (`Binding.shared_motion`)."""
     ids = self.layout.shared_ids
     return self.scene.binding.shared_motion(sim, ids) if len(ids) else None
+
+  def _sync_ntexture(self) -> None:
+    """Keeps `validator.watched.ntexture` in sync when `DynamicTextureBank.add()` grows textures."""
+    ntex = int(self.scene.texture_array.shape[0])
+    if ntex != self.validator.watched.ntexture:
+      self.validator.watched = dataclasses.replace(self.validator.watched, ntexture=ntex)
 
   def poll(self, sim: S | None, frame: Callable[[], Frame], features: Features) -> None:
     """Acts on an earlier frame's word (pinned memory, no synchronisation); `frame()` gives the
@@ -178,6 +189,7 @@ class Watch[S]:
         data needing a compiled-out feature, or shared scenery that moved or changed since the
         first frame (shared scenery is static).
     """
+    self._sync_ntexture()
     v = self.validator
     flags = v.poll()
     if not flags.any():
@@ -204,16 +216,35 @@ class Watch[S]:
     )
 
   def end(self, sim: S | None, frame: Frame, features: Features, *, every: int, capturing: bool) -> None:
-    """After the frame's work: the first frame snapshots the shared scenery, every `every`-th eager
-    frame (and a captured frame: the graph checks every replay) checks."""
+    """After the frame's work: the first frame snapshots the shared scenery, every `every`-th frame
+    checks (`every <= 0`: off; captured frames with `every > 1` gate on the device via `Cadence`
+    and `wp.capture_if` instead of running unconditionally on every replay)."""
+    self._sync_ntexture()
     if not self.built and self.layout.nshared:
       self.built = True
       self.validator.snap(self.source(sim), frame)
-    due = capturing or self._frames == 0
+    if every <= 0:
+      return
+    if capturing:
+      if every == 1:
+        self.validator.check(self.source(sim), frame, features=features, instance_type=self.scene.instance_type)
+      elif self.validator.active():
+        due = self._cadence.tick(every)
+        source = self.source(sim)
+        wp.capture_if(
+          due,
+          on_true=lambda: self.validator.check(source, frame, features=features, instance_type=self.scene.instance_type),
+        )
+      return
+    due = self._frames == 0
     self._frames = (self._frames + 1) % every
     if not due:
       return
     self.validator.check(self.source(sim), frame, features=features, instance_type=self.scene.instance_type)
+
+  def close(self) -> None:
+    """Releases pinned host memory and device buffers held by validation. Idempotent."""
+    self.validator.close()
 
 
 def _moved_shared(snapshot: Snapshot, source: RowsSource | TransformSource | None, frame: Frame) -> Ids[int]:

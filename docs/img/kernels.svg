@@ -1,61 +1,127 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 924 284" role="img">
-  <title>Kernels on first use: the GPU architecture is detected, only the modules used are downloaded from the public Hugging Face bucket, hash-checked, stored locally; other architectures and the CPU compile once</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 452" width="1000" height="452" role="img" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Pure-Python NVIDIA Warp JIT and Source-Hashed PTX Caching Across Split Modules</title>
   <style>
-    text { font-family: Inter, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; fill: #1f2937; }
-    .t { font-size: 14px; font-weight: 600; fill: #111827; }
-    .d { fill: #374151; }
-    .c { fill: #7d8590; }
-    .ct { fill: #7d8590; font-weight: 600; }
-    .m { text-anchor: middle; }
-    .e { text-anchor: end; }
-    rect, .k { stroke-width: 1.5; }
-    .b { fill: #dbeafe; stroke: #2563eb; }
-    .g { fill: #dcfce7; stroke: #16a34a; }
-    .a { fill: #fef3c7; stroke: #d97706; }
-    .v { fill: #ede9fe; stroke: #7c3aed; }
-    .r { fill: #ffe4e6; stroke: #e11d48; }
-    .n { fill: #f1f5f9; stroke: #64748b; }
-    .f { fill: none; stroke: #7d8590; stroke-dasharray: 4 4; }
-    .ln { fill: none; stroke: #7d8590; stroke-width: 1.5; }
-    .ds { stroke-dasharray: 5 4; }
-    .ah { fill: #7d8590; }
+    .bg        { fill: #ffffff; }
+    .hdr-title { font-size: 15px; font-weight: 700; fill: #1c2230; }
+    .h         { font-size: 11px; font-weight: 700; letter-spacing: 0.05em; fill: #4a5468; }
+    .t         { font-size: 12.5px; font-weight: 600; fill: #1c2230; text-anchor: middle; }
+    .s         { font-size: 10.5px; fill: #4a5468; text-anchor: middle; }
+    .cap       { font-size: 10.5px; fill: #647084; text-anchor: middle; }
+    .leg       { font-size: 10.5px; fill: #4a5468; }
+    .box       { stroke-width: 1.4; }
+    .src       { fill: #eef1f5; stroke: #8a94a6; }
+    .jit       { fill: #fff4e5; stroke: #d98a1c; }
+    .mod       { fill: #e6f0ff; stroke: #3b6fd8; }
+    .warm      { fill: #e8f6ee; stroke: #2f9e5b; }
+    .lane      { stroke: #c8ceda; stroke-width: 1; stroke-dasharray: 2 4; }
+    .line      { fill: none; stroke: #6b7486; stroke-width: 1.4; }
+    .e         { fill: none; stroke: #6b7486; stroke-width: 1.4; marker-end: url(#a); }
+    .ah        { fill: #6b7486; }
+    @media (prefers-color-scheme: dark) {
+      .bg        { fill: #0d1117; }
+      .hdr-title { fill: #e6edf3; }
+      .h         { fill: #a8b3c4; }
+      .t         { fill: #e6edf3; }
+      .s, .leg   { fill: #a8b3c4; }
+      .cap       { fill: #8b95a7; }
+      .src       { fill: #1b2230; stroke: #7d8799; }
+      .jit       { fill: #33260f; stroke: #e0a24a; }
+      .mod       { fill: #142544; stroke: #6f9bf0; }
+      .warm      { fill: #12301f; stroke: #4cc282; }
+      .lane      { stroke: #30363d; }
+      .line, .e  { stroke: #8b95a7; }
+      .ah        { fill: #8b95a7; }
+    }
   </style>
   <defs>
-    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path class="ah" d="M0,0 L10,5 L0,10 z"/>
+    <marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path class="ah" d="M0,1 L9,5 L0,9 z"/>
     </marker>
   </defs>
-  <rect class="a" x="0" y="0" width="270" height="84" rx="6"/>
-  <text class="t m" x="135" y="29.4">first renderer on a GPU</text>
-  <text class="d m" x="135" y="48.4">detects its architecture:</text>
-  <text class="d m" x="135" y="65.4">sm_80, 86, 89, 90 or 120</text>
-  <rect class="v" x="325" y="0" width="270" height="84" rx="6"/>
-  <text class="t m" x="460" y="29.4">public Hugging Face bucket</text>
-  <text class="d m" x="460" y="48.4">kernel bundle per architecture,</text>
-  <text class="d m" x="460" y="65.4">OptiX module pack per driver</text>
-  <rect class="g" x="650" y="0" width="270" height="84" rx="6"/>
-  <text class="t m" x="785" y="29.4">fetch only what is used</text>
-  <text class="d m" x="785" y="48.4">this renderer's modules, sha256</text>
-  <text class="d m" x="785" y="65.4">checked against the package pins</text>
-  <path class="ln" d="M270,42 H323" marker-end="url(#ah)"/>
-  <path class="ln" d="M595,42 H648" marker-end="url(#ah)"/>
-  <rect class="v" x="0" y="140" width="270" height="84" rx="6"/>
-  <text class="t m" x="135" y="169.4">other architecture, or CPU</text>
-  <text class="d m" x="135" y="188.4">compiles on first use,</text>
-  <text class="d m" x="135" y="205.4">once, then cached</text>
-  <rect class="g" x="325" y="140" width="270" height="84" rx="6"/>
-  <text class="t m" x="460" y="169.4">warm start</text>
-  <text class="d m" x="460" y="188.4">next process: no download,</text>
-  <text class="d m" x="460" y="205.4">no compile</text>
-  <rect class="g" x="650" y="140" width="270" height="84" rx="6"/>
-  <text class="t m" x="785" y="169.4">local store</text>
-  <text class="d m" x="785" y="188.4">~/.cache/raywarp/kernels,</text>
-  <text class="d m" x="785" y="205.4">linked into Warp / OptiX caches</text>
-  <path class="ln" d="M135,84 V138" marker-end="url(#ah)"/>
-  <text class="c" x="143" y="116">no bundle</text>
-  <path class="ln" d="M785,84 V138" marker-end="url(#ah)"/>
-  <path class="ln" d="M650,182 H597" marker-end="url(#ah)"/>
-  <path class="ln" d="M270,182 H323" marker-end="url(#ah)"/>
-  <text class="c" x="0" y="254">rw.kernels.configure(download=False): the local store only (offline);  compile=False: what is not prebuilt raises.</text>
-  <text class="c" x="0" y="274">A setting combination that is not prebuilt compiles once, then is cached; rw.kernels.info() says what serves this machine.</text>
+
+  <rect class="bg" x="0" y="0" width="1000" height="452" rx="10"/>
+
+  <!-- Header & Legend -->
+  <text class="hdr-title" x="32" y="30">Pure-Python Warp JIT &amp; Source-Hashed PTX Cache</text>
+  <rect class="box src"  x="596" y="19" width="12" height="12" rx="3"/>
+  <text class="leg" x="613" y="29">Python Source</text>
+  <rect class="box jit"  x="706" y="19" width="12" height="12" rx="3"/>
+  <text class="leg" x="723" y="29">One-Time JIT</text>
+  <rect class="box mod"  x="808" y="19" width="12" height="12" rx="3"/>
+  <text class="leg" x="825" y="29">Fixed Modules</text>
+  <rect class="box warm" x="912" y="19" width="12" height="12" rx="3"/>
+  <text class="leg" x="929" y="29">Warm</text>
+
+  <!-- LANE 1: ONE-TIME LOCAL JIT & CACHE -->
+  <line class="lane" x1="32" y1="44" x2="968" y2="44"/>
+  <text class="h" x="32" y="62">1. ONE-TIME COMPILE PER GPU ARCHITECTURE (raywarp warmup OR FIRST USE)</text>
+
+  <rect class="box src" x="32" y="72" width="292" height="68" rx="8"/>
+  <text class="t" x="178" y="96">100% Pure-Python Warp Kernels</text>
+  <text class="s" x="178" y="114">AST-scoped program_digest(scope):</text>
+  <text class="s" x="178" y="129">comments &amp; post edits never bust PTX</text>
+
+  <path class="e" d="M324,106 H352"/>
+
+  <rect class="box jit" x="354" y="72" width="292" height="68" rx="8"/>
+  <text class="t" x="500" y="96">Warp / NVRTC JIT Compilation</text>
+  <text class="s" x="500" y="114">6-GPU per-arch register tuning</text>
+  <text class="s" x="500" y="129">(sm_75 / 80 / 86 / 89 / 90 / 120, CPU)</text>
+
+  <path class="e" d="M646,106 H674"/>
+
+  <rect class="box jit" x="676" y="72" width="292" height="68" rx="8"/>
+  <text class="t" x="822" y="96">AST-Scoped Disk Cache</text>
+  <text class="s" x="822" y="114">~/.cache/raywarp/{ptx, optix}</text>
+  <text class="s" x="822" y="129">+ ~/.cache/warp (flock-safe, LRU)</text>
+
+  <!-- LANE 2 header cleanly above bus -->
+  <line class="lane" x1="32" y1="158" x2="968" y2="158"/>
+  <text class="h" x="32" y="176">2. FIXED SPLIT-PTX &amp; SOFTWARE BVH MODULES (LAZILY COMPILED ONLY WHEN USED)</text>
+
+  <!-- Clean orthogonal bus below Lane 2 header: Cache drops down right side at x=860? Cache center is x=822 (clear of header text which ends ~x=600!) -->
+  <path class="line" d="M822,140 V196"/>
+  <path class="line" d="M140,196 H860"/>
+  <path class="e" d="M140,196 V218"/>
+  <path class="e" d="M380,196 V218"/>
+  <path class="e" d="M620,196 V218"/>
+  <path class="e" d="M860,196 V218"/>
+
+  <!-- 4 Fixed Module boxes (y=220..302) -->
+  <rect class="box mod" x="32" y="220" width="216" height="82" rx="8"/>
+  <text class="t" x="140" y="244">fast_pbr + lazy alpha</text>
+  <text class="s" x="140" y="262">Opaque core (-30.8% PTX)</text>
+  <text class="s" x="140" y="278">0 B .local · per-arch 64–96 reg</text>
+  <text class="s" x="140" y="293">warmed by: raywarp warmup</text>
+
+  <rect class="box mod" x="272" y="220" width="216" height="82" rx="8"/>
+  <text class="t" x="380" y="244">rich_{refl, glass, spp}</text>
+  <text class="s" x="380" y="262">K030 2-launch glass (1.47–2.08×)</text>
+  <text class="s" x="380" y="278">1.73 s bound glass · 0 B .local</text>
+  <text class="s" x="380" y="293">warmed by: warmup --rich</text>
+
+  <rect class="box mod" x="512" y="220" width="216" height="82" rx="8"/>
+  <text class="t" x="620" y="244">sw_fast_pbr_* (SW BVH)</text>
+  <text class="s" x="620" y="262">&lt;=3 uber-variants (1.93× cold)</text>
+  <text class="s" x="620" y="278">block_dim=256 full L1 (H200/A100)</text>
+  <text class="s" x="620" y="293">0.11–0.15 s warm reload</text>
+
+  <rect class="box mod" x="752" y="220" width="216" height="82" rx="8"/>
+  <text class="t" x="860" y="244">wavefront (Thin-Trace)</text>
+  <text class="s" x="860" y="262">Unified shade_* (-46.5% compile)</text>
+  <text class="s" x="860" y="278">SVGF, max_casters, flex</text>
+  <text class="s" x="860" y="293">0 B .local · ~256 MiB scratch</text>
+
+  <!-- Clean bus fan-in to Warm Start box (no colliding side arrowheads!) -->
+  <path class="line" d="M140,302 V324 H860 V302"/>
+  <path class="line" d="M380,302 V324"/>
+  <path class="line" d="M620,302 V324"/>
+  <path class="e" d="M500,324 V346"/>
+
+  <!-- LANE 3: WARM START & ZERO STEADY RECOMPILE -->
+  <rect class="box warm" x="150" y="348" width="700" height="62" rx="8"/>
+  <text class="t" x="500" y="372">Warm Reload &amp; Steady-State Rendering: 0.0 s Recompile</text>
+  <text class="s" x="500" y="392">Zero recompiles across scenes, &gt;16.7M multi-chunk worlds, 18 AOVs, and PerWorld tables</text>
+
+  <text class="cap" x="500" y="434">Docker / CI / offline nodes: run raywarp warmup --rich once and mount ~/.cache/raywarp + ~/.cache/warp</text>
 </svg>

@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
 from typing import Final
 
@@ -20,9 +19,10 @@ from raywarp._base.types import TexRole, tex_affine
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.tables import texture_id
-from raywarp.core.kernels.generic import device_generic
+from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.materials import texture
 from raywarp.core.shade.materials.material import MaterialTables, Surface
+from raywarp.scene.images.colorspace import REC709_Y
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -37,6 +37,7 @@ _ROLE_OPACITY: Final = int(TexRole.OPACITY)
 _ROLE_DIFFUSE_ROUGHNESS: Final = int(TexRole.DIFFUSE_ROUGHNESS)
 _ROLE_ANISOTROPY: Final = int(TexRole.ANISOTROPY)
 _ROLE_FUZZ: Final = int(TexRole.FUZZ)
+_ROLE_SPECULAR_COLOR: Final = int(TexRole.SPECULAR_COLOR)
 
 
 @wp.struct
@@ -73,13 +74,14 @@ def surface_to_uv(
   tb = wp.dot(tangent, bitangent)
   bb = wp.dot(bitangent, bitangent)
   det = tt * bb - tb * tb
-  if det <= 1.0e-20:
+  if det <= 1.0e-20 or not wp.isfinite(det):
     return wp.vec2(0.0)
   rt = wp.dot(tangent, d)
   rb = wp.dot(bitangent, d)
   return wp.vec2(bb * rt - tb * rb, tt * rb - tb * rt) / det
 
 
+@specialize
 def make_footprint(anisotropy: int):
   """footprint(cone, width, local_dir, local_normal, tangent, bitangent) -> Footprint."""
 
@@ -147,6 +149,75 @@ def vary_uv(
 
 
 @wp.func
+def _hex_hash(
+  # In:
+  v: wp.vec2i,
+) -> wp.vec2:
+  """Deterministic 2D hash in `[0, 1)^2` for a triangular simplex lattice vertex `v`."""
+  h1 = wp.uint32(v[0]) * wp.uint32(374761393) + wp.uint32(v[1]) * wp.uint32(668265263)
+  h1 = (h1 ^ (h1 >> wp.uint32(13))) * wp.uint32(1274126177)
+  h1 = h1 ^ (h1 >> wp.uint32(16))
+  h2 = wp.uint32(v[0]) * wp.uint32(1597334677) + wp.uint32(v[1]) * wp.uint32(1836311903)
+  h2 = (h2 ^ (h2 >> wp.uint32(13))) * wp.uint32(1274126177)
+  h2 = h2 ^ (h2 >> wp.uint32(16))
+  return wp.vec2(
+    float(h1 & wp.uint32(0xFFFFFF)) * wp.static(1.0 / 16777216.0),
+    float(h2 & wp.uint32(0xFFFFFF)) * wp.static(1.0 / 16777216.0),
+  )
+
+
+@wp.func
+def hex_tile_sample(
+  # Model:
+  tex: wp.Texture2D,
+  # In:
+  layout: int,
+  uv: wp.vec2,
+  lod: float,
+  contrast: float,
+) -> wp.vec4:
+  """Hex-Tiling anti-tiling texture sample (Heitz & Neyret 2018 / Mikkelsen 2022): partitions
+  UV space into a hexagonal dual of an equilateral triangle lattice, fetches three hash-offset
+  tiles at the input `lod` (preserving mip continuity), and blends them with contrast-preserving
+  barycentric weights `w^p / sum(w^p)` to break repetition without seams."""
+  # Skew UV into equilateral triangle lattice (scale = 2 * sqrt(3)).
+  s = uv * wp.static(3.4641016151377544)
+  skew_x = s[0] - wp.static(0.5773502691896258) * s[1]
+  skew_y = wp.static(1.1547005383792517) * s[1]
+  ix = int(wp.floor(skew_x))
+  iy = int(wp.floor(skew_y))
+  fx = skew_x - float(ix)
+  fy = skew_y - float(iy)
+  # Select upper or lower triangle in the rhombus and compute exact barycentric weights.
+  v1 = wp.vec2i(ix, iy)
+  v2 = wp.vec2i(ix + 1, iy + 1)
+  v3 = wp.vec2i(ix + 1, iy)
+  w1 = float(0.0)
+  w2 = float(0.0)
+  w3 = float(0.0)
+  if fx > fy:
+    v3 = wp.vec2i(ix + 1, iy)
+    w1 = 1.0 - fx
+    w2 = fy
+    w3 = fx - fy
+  else:
+    v3 = wp.vec2i(ix, iy + 1)
+    w1 = 1.0 - fy
+    w2 = fx
+    w3 = fy - fx
+  # Contrast-preserving blend exponent (p >= 1; higher preserves sharp texel features).
+  p = wp.clamp(contrast, 1.0, 8.0)
+  pw1 = wp.pow(wp.max(w1, 1.0e-5), p)
+  pw2 = wp.pow(wp.max(w2, 1.0e-5), p)
+  pw3 = wp.pow(wp.max(w3, 1.0e-5), p)
+  inv_w = 1.0 / wp.max(pw1 + pw2 + pw3, 1.0e-8)
+  c1 = texture.sample_layout(tex, layout, uv + _hex_hash(v1), lod)
+  c2 = texture.sample_layout(tex, layout, uv + _hex_hash(v2), lod)
+  c3 = texture.sample_layout(tex, layout, uv + _hex_hash(v3), lod)
+  return (c1 * pw1 + c2 * pw2 + c3 * pw3) * inv_w
+
+
+@wp.func
 def _rotate(
   # In:
   p: wp.vec2,
@@ -199,6 +270,7 @@ def ellipse_axes(
   return axis, longer * scale, shorter * scale
 
 
+@specialize
 def make_fetch(anisotropy: int):
   """fetch(mats, tex_id, uv, fp, uv_per_length) -> texel averaged over the footprint's taps
   (`anisotropy`: the most compiled in, `Footprint.taps` the settings' up to it, 1 the isotropic
@@ -261,24 +333,84 @@ def texel_map(
 
 
 @wp.func
+def _cbrt_pos(
+  # In:
+  x: float,
+) -> float:
+  """Cube root for non-negative x (0 at x <= 0)."""
+  if x <= 0.0:
+    return 0.0
+  return wp.pow(x, wp.static(1.0 / 3.0))
+
+
+@wp.func
+def rotate_hue(
+  # In:
+  rgb_in: wp.vec3,
+  hue: float,
+) -> wp.vec3:
+  """Luminance-preserving Oklab/OKLCH hue rotation of linear RGB `rgb_in` by `hue` [rad], with
+  luminance-preserving gamut mapping."""
+  if hue == 0.0:
+    return rgb_in
+  v = wp.max(rgb_in, wp.vec3(0.0))
+  # Linear Rec.709 / sRGB -> LMS -> cube root -> Oklab (Ottosson 2020).
+  l_ = _cbrt_pos(0.4122214708 * v[0] + 0.5363325363 * v[1] + 0.0514459929 * v[2])
+  m_ = _cbrt_pos(0.2119034982 * v[0] + 0.6806995451 * v[1] + 0.1073969566 * v[2])
+  s_ = _cbrt_pos(0.0883024619 * v[0] + 0.2817188376 * v[1] + 0.6299787005 * v[2])
+  ok_l = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+  ok_a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+  ok_b = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+  # Rotate (a, b) in the OKLCH plane at constant perceptual lightness L and chroma C.
+  c = wp.cos(hue)
+  sn = wp.sin(hue)
+  a2 = ok_a * c - ok_b * sn
+  b2 = ok_a * sn + ok_b * c
+  # Oklab -> LMS' -> cube -> linear Rec.709 / sRGB.
+  l2_ = ok_l + 0.3963377774 * a2 + 0.2158037573 * b2
+  m2_ = ok_l - 0.1055613458 * a2 - 0.0638541728 * b2
+  s2_ = ok_l - 0.0894841775 * a2 - 1.2914855480 * b2
+  l2 = l2_ * l2_ * l2_
+  m2 = m2_ * m2_ * m2_
+  s2 = s2_ * s2_ * s2_
+  rgb = wp.vec3(
+    4.0767416621 * l2 - 3.3077115913 * m2 + 0.2309699292 * s2,
+    -1.2684380046 * l2 + 2.6097574011 * m2 - 0.3413193965 * s2,
+    -0.0041960863 * l2 - 0.7034186147 * m2 + 1.7076147010 * s2,
+  )
+  # Pull out-of-gamut channels toward achromatic grey along constant Rec.709 luminance (no hard
+  # channel clipping that boosts brightness or creates albedos > 1).
+  y = wp.max(wp.dot(rgb, wp.static(wp.vec3(*REC709_Y))), 0.0)
+  min_c = wp.min(rgb[0], wp.min(rgb[1], rgb[2]))
+  max_c = wp.max(rgb[0], wp.max(rgb[1], rgb[2]))
+  alpha = float(1.0)
+  if min_c < 0.0 and y > 0.0:
+    alpha = wp.min(alpha, y / (y - min_c))
+  in_unit = wp.max(v[0], wp.max(v[1], v[2])) <= 1.0
+  if in_unit and max_c > 1.0:
+    if y < 1.0:
+      alpha = wp.min(alpha, (1.0 - y) / (max_c - y))
+    else:
+      alpha = 0.0
+  r = wp.max(wp.vec3(y) + (rgb - wp.vec3(y)) * alpha, wp.vec3(0.0))
+  if in_unit:
+    r = wp.min(r, wp.vec3(1.0))
+  return r
+
+
+@wp.func
 def color_texel_map(
   # In:
   affine: tex_affine,
   hue: float,
   texel: wp.vec4,
 ) -> wp.vec4:
-  """`texel_map` of a color texel, then its hue rotation by `hue` [rad] (the material's
-  `tex_variation`: rgb turned about the grey axis, Rodrigues: the channel mean is kept; clamped
-  at 0)."""
+  """`texel_map` of a color texel, then its luminance-preserving Oklab/OKLCH hue rotation by
+  `hue` [rad] (the material's `tex_variation`), with luminance-preserving gamut mapping."""
   t = texel_map(affine, texel)
   if hue == 0.0:
     return t
-  c = wp.cos(hue)
-  s = wp.sin(hue) * wp.static(1.0 / math.sqrt(3.0))
-  v = wp.vec3(t[0], t[1], t[2])
-  grey = (v[0] + v[1] + v[2]) * (1.0 - c) / 3.0
-  cross = wp.vec3(v[2] - v[1], v[0] - v[2], v[1] - v[0])
-  r = wp.max(v * c + cross * s + wp.vec3(grey), wp.vec3(0.0))
+  r = rotate_hue(wp.vec3(t[0], t[1], t[2]), hue)
   return wp.vec4(r[0], r[1], r[2], t[3])
 
 
@@ -321,6 +453,7 @@ def optional_texture[M: MaterialTables](
   return texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, role)
 
 
+@specialize
 def make_diffuse_map(fetch: FetchTexel):
   """diffuse_map(mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, roughness) -> the EON
   roughness times the material's diffuse-roughness map (TexRole.DIFFUSE_ROUGHNESS, an optional role
@@ -355,6 +488,7 @@ def make_diffuse_map(fetch: FetchTexel):
   return diffuse_map
 
 
+@specialize
 def make_layer_maps(f: Features, fetch: FetchTexel):
   """layer_maps(...) -> `surface` with the layered roles' maps (Features.layered_maps): the
   anisotropy strength (x) and the fuzz color (rgb, hue-varied) and roughness (a) factors."""
@@ -396,6 +530,44 @@ def make_layer_maps(f: Features, fetch: FetchTexel):
   return layer_maps
 
 
+@specialize
+def make_spec_color_map(fetch: FetchTexel):
+  """spec_color_map(mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, hue, surface) ->
+  `surface` with the optional `TexRole.SPECULAR_COLOR` map applied."""
+
+  @wp.func
+  @device_generic
+  def spec_color_map[M: MaterialTables](
+    # Model:
+    mats: M,
+    # In:
+    mat_world: int,
+    affine_world: int,
+    mat_id: int,
+    uv: wp.vec2,
+    fp: Footprint,
+    uv_per_length: float,
+    hue: float,
+    surface: Surface,
+  ) -> Surface:
+    """Applies the optional `TexRole.SPECULAR_COLOR` map to `surface`."""
+    spec_tex = optional_texture(mats, mat_world, mat_id, wp.static(_ROLE_SPECULAR_COLOR))
+    if spec_tex < 0:
+      return surface
+    affine = tex_affine(1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+    if mats.material_tex_affine.shape[2] > wp.static(_ROLE_SPECULAR_COLOR):
+      affine = mats.material_tex_affine[affine_world, mat_id, wp.static(_ROLE_SPECULAR_COLOR)]
+    texel = color_texel_map(affine, hue, fetch(mats, spec_tex, uv, fp, uv_per_length))
+    if not surface.has_specular_color:
+      surface.specular_color = wp.vec3(1.0)
+      surface.has_specular_color = True
+    surface.specular_color = wp.cw_mul(surface.specular_color, wp.vec3(texel[0], texel[1], texel[2]))
+    return surface
+
+  return spec_color_map
+
+
+@specialize
 def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (one static branch and class gate per lobe / role)
   """sample_maps(...) -> (surface, emission) with the material's color / ORM / opacity /
   emissive maps applied (each compiled in with its `Features` flag)."""
@@ -405,12 +577,13 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
   diffuse_map = make_diffuse_map(fetch)
   emissive_map = f.emissive_map
   layer_maps = make_layer_maps(f, fetch)
+  spec_color_map = make_spec_color_map(fetch)
   gate = toggles.bound_on(f.bound)  # the base-map, maps and layer-maps class bits
   field = toggles.bound_on(f.bound, high=True)  # each map slot's field bit (`toggles.MAP_*`)
 
   @wp.func
   @device_generic
-  def sample_maps[M: MaterialTables](  # noqa: C901 (one static branch and class gate per lobe / role)
+  def sample_maps[M: MaterialTables](  # noqa: C901, PLR0915 (one static branch and class gate per lobe / role)
     # Model:
     mats: M,
     # In:
@@ -432,6 +605,7 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
     other_maps = False
     if wp.static(orm_map or opacity_map or emissive_map or f.diffuse_roughness_map):
       other_maps = gate(surface.bits, wp.static(toggles.CLASS_MAPS))
+    base_sampled = False
     if wp.static(base_color_map):
       if gate(surface.bits, wp.static(toggles.CLASS_BASE_MAP)):
         role = _ROLE_RGB
@@ -444,6 +618,10 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
           texel = color_texel_map(affine, hue, fetch(mats, tex_id, uv, fp, uv_per_length))
           surface.base_color = wp.cw_mul(surface.base_color, wp.vec3(texel[0], texel[1], texel[2]))
           surface.alpha = surface.alpha * texel[3]
+          base_sampled = True
+    if not base_sampled and hue != 0.0:
+      if mats.material_tex_affine[affine_world, mat_id, _ROLE_RGB][1][3] != 0.0:
+        surface.base_color = rotate_hue(surface.base_color, hue)
 
     if wp.static(orm_map):
       if other_maps and field(surface.bits2, wp.static(toggles.MAP_ORM)):
@@ -495,6 +673,15 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
           texel = color_texel_map(affine, hue, fetch(mats, tex_id, uv, fp, uv_per_length))
           surface.emissive = wp.vec3(texel[0], texel[1], texel[2]) * emission
           emission = 0.0
+
+    # Gate `spec_color_map` on register-only table/flag checks so scenes without a specular_color
+    # texture skip the per-pixel global `material_texture` load entirely (`FastCoatMaterials`
+    # omits `surface_ext`, and `spec_color_map` only reads `material_texture`).
+    if (
+      mats.material_texture.shape[2] > wp.static(_ROLE_SPECULAR_COLOR)
+      and field(surface.bits2, wp.static(toggles.SURF_SPECULAR_COLOR))
+    ):
+      surface = spec_color_map(mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, hue, surface)
     return surface, emission
 
   return sample_maps

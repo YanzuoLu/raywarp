@@ -11,8 +11,7 @@ The target is a stack of at most five lobes (MDL SDK `dist_rules_transmissive_pb
 
 beside `thin_walled`, `ior`, the emission (radiant exitance: radiance = I / pi), the volume's
 absorption and `geometry.cutout_opacity`. Lobes may be missing. A curve layer over another
-glossy lobe is the coat; the base keeps its F0 against air under it (`COAT_GLTF`). A grazing
-reflectivity that is not 1 (Unreal's `1 - roughness`) is the core's `SPECULAR_CURVE`. A fully
+glossy lobe is the coat; the base keeps its F0 against air under it (`COAT_GLTF`). A fully
 rough transmission is the distiller's diffuse transmission: OpenPBR's subsurface. A transmission
 whose weight varies is Unreal's translucency: a blended opacity.
 """
@@ -24,7 +23,7 @@ import math
 from typing import Final, final
 
 from raywarp.formats.usd.materials.context import set_ext, with_flags
-from raywarp.formats.usd.materials.mdl import detail, keys
+from raywarp.formats.usd.materials.mdl import keys
 from raywarp.formats.usd.materials.mdl.bake import Request
 from raywarp.formats.usd.materials.mdl.bake_eval import node_key
 from raywarp.formats.usd.materials.mdl.dag import Dag
@@ -162,13 +161,19 @@ def lossy(dag: Dag) -> dict[str, str]:
   return found
 
 
-def plan(w: Writer) -> list[Request]:
-  """The bakes the mapping of the writer's material asks for (a pass that binds nothing and
-  reports nothing)."""
-  planner = Writer(dataclasses.replace(w.ctx, report=LoadReport()), w.dag, w.prim, w.bakes)
+def plan(w: Writer, *, sheen: Writer | None = None) -> tuple[list[Request], list[Request]]:
+  """The `(distilled_requests, sheen_requests)` bakes the mapping of the writer's material asks
+  for (a pass that binds nothing and reports nothing)."""
+  scratch = dataclasses.replace(w.ctx, report=LoadReport())
+  planner = Writer(scratch, w.dag, w.prim, w.bakes)
   planner.requests = []
-  material(planner, sheen=None)
-  return planner.requests
+  sheen_reqs: list[Request] = []
+  sheen_planner: Writer | None = None
+  if sheen is not None:
+    sheen_planner = Writer(scratch, sheen.dag, sheen.prim, sheen.bakes)
+    sheen_planner.requests = sheen_reqs
+  material(planner, sheen=sheen_planner)
+  return planner.requests, sheen_reqs
 
 
 def material(w: Writer, *, sheen: Writer | None) -> Material:
@@ -181,9 +186,10 @@ def material(w: Writer, *, sheen: Writer | None) -> Material:
     w.report(f"distilled_lobe.{name}", approx=True)
   share = 1.0
   recovered = False
-  if sheen is not None and _fuzz(w, sheen):
+  sheen_path = None if sheen is None else next((p for n, p in lossy(sheen.dag).items() if n in SHEENS), None)
+  if sheen is not None and sheen_path is not None and _fuzz(w, sheen, sheen_path):
     distilled = found.diffuse is not None
-    if (distilled or _base_dropped(w)) and _sheen_base(w, sheen, allow_varying=not distilled):
+    if (distilled or _base_dropped(w)) and _sheen_base(w, sheen, sheen_path, allow_varying=not distilled):
       recovered = True
       found.metal = found.metal_weight = None
     elif distilled:
@@ -200,21 +206,20 @@ def material(w: Writer, *, sheen: Writer | None) -> Material:
   if not recovered:
     _specular(w, found)
   _coat(w, found)
+  thin = w.const("thin_walled", 1)
+  w.set(geometry_thin_walled=bool(thin and thin[0]))
   _transmission(w, found)
   _normal(w, found.normal)
   _emission(w)
   _opacity(w)
-  thin = w.const("thin_walled", 1)
-  w.set(geometry_thin_walled=bool(thin and thin[0]))
   for note in sorted(w.dag.notes):
     w.report(note, approx=True)
   return w.mat
 
 
 def _normal(w: Writer, normal: str | None) -> None:
-  """The shading normal: a texture, a base and a detail map (`detail.split`: geometry_normal and
-  geometry_detail_normal, each with its own UV transform), else a bake; a constant tilt away
-  from +Z is reported (the core has no per-material constant normal)."""
+  """The shading normal: a texture or a bake; a constant tilt away from +Z is reported (the core
+  has no per-material constant normal)."""
   if normal is None or w.dag.node(normal)[0] in (None, "state::normal"):
     return
   tilt = w.const(normal, RGB)
@@ -222,11 +227,6 @@ def _normal(w: Writer, normal: str | None) -> None:
     if abs(tilt[2] - 1.0) > _TOL:
       w.report("normal(a constant tilt: ignored)", approx=True)
     return
-  maps = detail.split(w.dag, normal)
-  if maps is not None and w.bind(Slot.GEOMETRY_NORMAL, maps[0]):
-    if w.bind(Slot.GEOMETRY_NORMAL, maps[1], "geometry_detail_normal"):
-      return
-    w.report("detail_normal(unreadable: the maps' sum baked)", approx=True)
   w.field("geometry_normal", Slot.GEOMETRY_NORMAL, normal, kind="normal")
 
 
@@ -250,6 +250,10 @@ def _base(w: Writer, found: Lobes) -> None:
   else:
     w.field("base_metalness", Slot.BASE_METALNESS, found.metal_weight, kind="scalar")
   glossy = f"{found.specular}.layer" if found.specular is not None else found.metal
+  if glossy is None and found.transmission is not None:
+    t_alpha = w.const(_roughness(w.dag, found.transmission), 1)
+    if t_alpha is None or t_alpha[0] < DIFFUSE_ALPHA:
+      glossy = found.transmission
   if glossy is not None:
     w.field("specular_roughness", Slot.SPECULAR_ROUGHNESS, _roughness(w.dag, glossy), kind="roughness")
     _anisotropy(w, glossy)
@@ -335,9 +339,11 @@ def _specular(w: Writer, found: Lobes) -> None:
   ior = w.const("ior", RGB) or (1.0,)
   eta = sum(ior) / len(ior) if found.transmission is not None and min(ior) > 1.0 else IOR_15
   w.set(specular_ior=eta)
-  tint = w.mean(f"{found.specular}.layer.tint", RGB, 1.0)
-  mean = sum(tint) / RGB or 1.0
-  w.set(specular_color=tuple(c / mean for c in tint))
+  mean = 1.0
+  if not _weightless(w, f"{found.specular}.weight"):
+    tint = w.mean(f"{found.specular}.layer.tint", RGB, 1.0)
+    mean = sum(tint) / RGB
+    w.set(specular_color=tuple(c / mean for c in tint) if mean > 0.0 else (0.0, 0.0, 0.0))
   w.field(  # a texture's mean: the core renders no specular_weight texture
     "specular_weight",
     None,
@@ -346,20 +352,26 @@ def _specular(w: Writer, found: Lobes) -> None:
     factor=mean * f0 / ((eta - 1.0) / (eta + 1.0)) ** 2,
   )
   gr = w.const(f"{found.specular}.grazing_reflectivity", 1)
-  if (gr is None or abs(gr[0] - 1.0) > _TOL) and eta == IOR_15:  # the curve assumes IOR 1.5
-    w.mat = with_flags(w.mat, MaterialFlags.SPECULAR_CURVE)
-  else:
-    # The weight is the dielectric layer's, not the metal's beside it. The core keeps the
-    # dielectric grazing reflectance at 1: reported where the authored weight or curve moves it.
-    w.mat = with_flags(w.mat, MaterialFlags.DIELECTRIC_SPECULAR_LEVEL)
-    weight = w.const(f"{found.specular}.weight", 1)
-    if gr is None or weight is None or abs(gr[0] * weight[0] - 1.0) > _TOL:
-      w.report("specular_grazing(fixed at 1)", approx=True)
+  # The weight is the dielectric layer's, not the metal's beside it. The core keeps the
+  # dielectric grazing reflectance at 1: reported where the authored weight or curve moves it.
+  w.mat = with_flags(w.mat, MaterialFlags.DIELECTRIC_SPECULAR_LEVEL)
+  weight = w.const(f"{found.specular}.weight", 1)
+  if gr is None or weight is None or abs(gr[0] * weight[0] - 1.0) > _TOL:
+    w.report("specular_grazing(fixed at 1)", approx=True)
+
+
+def _weightless(w: Writer, path: str) -> bool:
+  """Whether the scalar at `path` is a constant <= 0: what it scales is not read (no bake, no
+  texture mean reported)."""
+  value = w.const(path, 1)
+  return value is not None and value[0] <= 0.0
 
 
 def _coat(w: Writer, found: Lobes) -> None:
-  """The coat: weight x F0 / 0.04 (at most 1), roughness; glTF's (the base unchanged under it)."""
-  if found.coat is None:
+  """The coat: weight x F0 / 0.04 (at most 1), roughness; glTF's (the base unchanged under it).
+  A layer of constant zero weight or F0 is no coat (the distiller's grazing edge over an OpenPBR
+  metal: F0 0 over the metal's own, textured, roughness)."""
+  if found.coat is None or _weightless(w, f"{found.coat}.weight") or _weightless(w, f"{found.coat}.normal_reflectivity"):
     return
   q = w.mean(f"{found.coat}.normal_reflectivity", 1, F0_15)[0] / F0_15
   w.set(coat_weight=min(q * w.mean(f"{found.coat}.weight", 1, 0.0)[0], 1.0), coat_ior=IOR_15)
@@ -452,14 +464,13 @@ def _base_dropped(w: Writer) -> bool:
   return e.get_interface(w.dag.api.bindings.IExpression_constant).get_value().get_kind().name == "VK_INVALID_DF"
 
 
-def _sheen_base(w: Writer, sheen: Writer, *, allow_varying: bool) -> bool:
+def _sheen_base(w: Writer, sheen: Writer, path: str, *, allow_varying: bool) -> bool:
   """The base under the compiled material's first sheen: the diffuse tint and the dielectric
   layer's roughness and level (means), the sheen's GGX dropped (the core renders the fuzz). Read
   where the distillation dropped the base (`_base_dropped`, `allow_varying`: a varying tint as
   its mean) or folded the sheen's tint into it (a distilled diffuse beside the sheen's GGX: only
   for a constant tint, a varying one keeps the distilled maps). False, nothing set, when that
   base has no diffuse lobe or (not `allow_varying`) a varying tint."""
-  path = next(p for n, p in lossy(sheen.dag).items() if n in SHEENS)
   parent, _, member = path.rpartition(".")
   if member == "layer" and "base" in sheen.dag.node(parent)[1]:
     under = f"{parent}.base"  # a weighted layer over its base
@@ -484,11 +495,10 @@ def _sheen_base(w: Writer, sheen: Writer, *, allow_varying: bool) -> bool:
   return True
 
 
-def _fuzz(w: Writer, sheen: Writer) -> bool:
+def _fuzz(w: Writer, sheen: Writer, path: str) -> bool:
   """OpenPBR fuzz from the compiled material's first sheen: its enclosing layer's weight, its
   tint and roughness (means when they vary); False, nothing set, for a sheen below
   `MIN_FUZZ`."""
-  path = next(p for n, p in lossy(sheen.dag).items() if n in SHEENS)
   parent, _, member = path.rpartition(".")
   args = sheen.dag.node(parent)[1]
   weight = sheen.mean(args["weight"], 1, 0.0)[0] if member == "layer" and "weight" in args else 1.0
@@ -519,6 +529,8 @@ def _transmission(w: Writer, found: Lobes) -> None:
   sigma = w.const("volume.absorption_coefficient", RGB) or (0.0,) * RGB
   tint = w.mean(f"{ggx}.tint", RGB, 1.0)
   w.set(transmission_color=tuple(c * math.exp(-a * GLASS_DEPTH) for c, a in zip(tint, sigma, strict=True)))
+  if not w.mat.geometry_thin_walled and any(a > 0.0 for a in sigma):
+    w.set_extras(transmission_depth=GLASS_DEPTH)
 
 
 def _volume_albedo(w: Writer) -> tuple[float, ...]:
@@ -564,7 +576,10 @@ def _emission(w: Writer) -> None:
   value = w.const(path, RGB)
   if value is not None and max(value) <= 0.0:
     return
-  mode = w.dag.value("surface.emission.mode")
+  try:
+    mode = w.dag.value("surface.emission.mode")
+  except UnsupportedError:
+    mode = "unknown"
   if mode != "intensity_radiant_exitance":
     w.report(f"emission.{mode}(as radiant exitance)", approx=True)
   if value is not None:

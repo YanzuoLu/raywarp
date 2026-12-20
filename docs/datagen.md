@@ -1,7 +1,6 @@
 # Data generation over many scenes
 
-Render hundreds of different scenes one after another, randomise each for a few episodes, and
-save the frames to disk without slowing the render loop. Costs are measured on 35 scenes.
+In short: iterate cleanly over hundreds of scenes with zero steady-state recompiles, overlap `.rayw` host loads on a worker thread, and stream batches to disk via a pinned readback ring (`56.4 GB/s` PCIe Gen5 D2H, `30.8×` faster than pageable `.numpy()`). Costs below are measured across 35 scenes.
 
 ## Quick start
 
@@ -100,7 +99,7 @@ Unitree G1 0.17 s). A `.mjb` is specific to the MuJoCo version: key the file by
 
 ## What a switch costs
 
-RTX PRO 6000, 16 worlds x 512², `FAST`, OptiX with the prebuilt kernels, 35 different scenes
+RTX PRO 6000, 16 worlds × 512², `FAST`, OptiX with warmed local caches, 35 different scenes
 (MuJoCo Menagerie robots, USD interiors, glTF assets, procedural scenes):
 
 | stage | median | worst | what it is |
@@ -207,4 +206,4 @@ A captured CUDA graph belongs to one Renderer: capture again for each scene.
 - [Dataset generation: every knob and ground truth](randomization.md): what to vary and export.
 - [Domain randomisation](domain_randomisation.md): writing the per-world tables.
 - [Recording video](recording.md): MP4 at render speed.
-- [Performance and kernels](performance.md#how-the-kernels-work): what is prebuilt, the caches.
+- [Performance and kernels](performance.md#how-the-kernels-work): split-PTX caching, `raywarp warmup`, and disk caches.

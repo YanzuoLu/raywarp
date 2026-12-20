@@ -29,6 +29,7 @@ from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.lights.ies_table import IesProfile, IesTable
 from raywarp.core.shade.lights.punctual import Light
+from raywarp.core.shade.materials.texture import tex2d_f1
 from raywarp.scene.lighting import ies_profile
 from raywarp.scene.lighting.ies_profile import IesGrid
 
@@ -80,7 +81,7 @@ def factor(
   half = wp.static(0.5 / float(OCTA))
   x = wp.clamp(uv[0], half, 1.0 - half)
   y = (float(light.ies - 1) + wp.clamp(uv[1], half, 1.0 - half)) * table.inv_rows
-  return wp.texture_sample(table.maps, wp.vec2(x, y), dtype=float)
+  return tex2d_f1(table.maps, x, y)
 
 
 def octa_directions(n: int) -> np.ndarray[[int, int], np.dtype[np.float64]]:
@@ -186,21 +187,49 @@ class IesLights:
     return IesLights(grids=(), instances=(), light_profile=np.full(nlight, -1, np.int32))
 
 
+def ies_bounds_host(ies: IesLights) -> np.ndarray[[int, 4], np.dtype[np.float32]]:
+  """`(max(len(instances), 1), 4)` host `(cos_outer, cone_mean, max_bound, sph_mean)` table."""
+  bounds = np.zeros((max(len(ies.instances), 1), 4), dtype=np.float32)
+  if not ies.instances:
+    bounds[0] = (-1.0, 1.0, 1.0, 1.0)
+    return bounds
+  for i, (gi, scale) in enumerate(ies.instances):
+    bounds[i] = ies_profile.cone_bounds(ies.grids[gi], scale)
+  return bounds
+
+
 def ies_table(ies: IesLights, device: wp.Device) -> IesTable:
   """The device table of `ies`: per instance its octahedral map (`octa_profile`, one strip of the
-  `maps` atlas), coarse profile and TILT table (one empty entry without any: arrays and the atlas
-  are never empty)."""
-  headers = np.zeros(max(len(ies.instances), 1), dtype=warp_struct(IesProfile).numpy_dtype())
+  `maps` atlas), coarse profile, angular bounds, and TILT table (one empty entry without any:
+  arrays and the atlas are never empty)."""
+  table, _bounds = ies_table_with_bounds(ies, device)
+  return table
+
+
+def ies_table_with_bounds(
+  ies: IesLights,
+  device: wp.Device,
+) -> tuple[IesTable, np.ndarray[[int, 4], np.dtype[np.float32]]]:
+  """`(device IesTable, host (ninst, 4) (cos_outer, cone_mean, max_bound, sph_mean))` computed
+  in one sampling pass per IES instance."""
+  n_inst = max(len(ies.instances), 1)
+  headers = np.zeros(n_inst, dtype=warp_struct(IesProfile).numpy_dtype())
+  bounds = np.zeros((n_inst, 4), dtype=np.float32)
   chunks: list[np.ndarray[[int], np.dtype[np.float32]]] = [np.zeros(1, np.float32)]
   maps = [np.ones((OCTA, OCTA), np.float32)] if not ies.instances else []
+  if not ies.instances:
+    headers[0] = (0, 0, 0, 0, -1.0, 1.0, 1.0, 1.0)
+    bounds[0] = (-1.0, 1.0, 1.0, 1.0)
   offset = 1
   for i, (gi, scale) in enumerate(ies.instances):
     g = ies.grids[gi]
     maps.append(octa_profile(g, scale).reshape(OCTA, OCTA))
-    rough = ies_profile.coarse(g, scale).ravel()
+    rough_2d, (cos_o, cone_m, max_b, sph_m) = ies_profile.coarse_and_bounds(g, scale)
+    rough = rough_2d.ravel()
     tilt_at, ntilt = offset + rough.size, len(g.tilt_angles)
     tilt = np.concatenate([g.tilt_angles, g.tilt_factors]).astype(np.float32)
-    headers[i] = (g.kind, offset, tilt_at, ntilt)
+    headers[i] = (g.kind, offset, tilt_at, ntilt, cos_o, cone_m, max_b, sph_m)
+    bounds[i] = (cos_o, cone_m, max_b, sph_m)
     chunks += [rough, tilt]
     offset = tilt_at + tilt.size
   table = IesTable()
@@ -211,4 +240,4 @@ def ies_table(ies: IesLights, device: wp.Device) -> IesTable:
   # Its content digest: the bakes that read the lights (GI, the light grid) key on it.
   table.maps = bake_cache.register_texture(atlas, bake_cache.texture_digest(texels, "ies-atlas", "linear", "clamp"))
   table.inv_rows = 1.0 / float(len(maps))
-  return table
+  return table, bounds

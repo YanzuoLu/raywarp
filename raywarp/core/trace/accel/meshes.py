@@ -72,7 +72,7 @@ def quat_z2vec(
   vec: wp.vec3,
 ) -> wp.quat:
   """MuJoCo quaternion of the shortest rotation taking the z axis to `vec`."""
-  quat = wp.quat(0.0, 0.0, 0.0, 1.0)
+  quat = wp.quat(1.0, 0.0, 0.0, 0.0)
 
   # normalize vector; if too small, no rotation
   norm = wp.length(vec)
@@ -87,7 +87,7 @@ def quat_z2vec(
   if a < MJ_MINVAL:
     # opposite: 180 deg rotation around x axis
     if vec[2] < 0.0:
-      quat = wp.quat(1.0, 0.0, 0.0, 0.0)
+      quat = wp.quat(0.0, 1.0, 0.0, 0.0)
     return quat
 
   # make quaternion from angle and axis
@@ -147,6 +147,8 @@ def ray_mesh_with_bvh(
   (the rule of MuJoCo's OpenGL rendering): the nearest front-facing triangle is the hit.
   `counts`: the traversal counters' address (`nodes.counter_address`; 0: not counted).
   """
+  if mesh_instance_id < 0 or mesh_instance_id >= mesh_bvh_id.shape[0] or mesh_bvh_id[mesh_instance_id] == wp.uint64(0):
+    return -1.0, wp.vec3(0.0, 0.0, 0.0), 0.0, 0.0, -1, -1
   lpnt, lvec = mesh_ray(pos, mat, pnt, vec)
   # Culling drops back-facing triangles, not the mesh: like a rasterizer, the query skips them
   # inside its leaves and returns the nearest front face.
@@ -174,6 +176,8 @@ def ray_mesh_with_bvh_anyhit(
 ) -> bool:
   """Whether the ray hits mesh `mesh_instance_id` at (pos, mat) before `max_t` (shadow rays);
   `counts` as `ray_mesh_with_bvh`."""
+  if mesh_instance_id < 0 or mesh_instance_id >= mesh_bvh_id.shape[0] or mesh_bvh_id[mesh_instance_id] == wp.uint64(0):
+    return False
   lpnt, lvec = mesh_ray(pos, mat, pnt, vec)
   return native.mesh_any(mesh_bvh_id[mesh_instance_id], mesh_nodes[mesh_instance_id], lpnt, lvec, max_t, -1, counts)
 

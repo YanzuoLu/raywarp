@@ -55,6 +55,7 @@ class Shape:
   local: Matrix4
   suffix: str
   body: str | None
+  label: str = ""
 
 
 @final
@@ -68,6 +69,7 @@ class Instance:
   material: MaterialId  # the instance's own binding, or INHERIT
   needs: MeshNeeds  # the mesh attributes its binding reads (the prototype's meshes read them)
   body: str | None
+  label: str = ""
 
 
 @final
@@ -84,6 +86,7 @@ class PointInstancer:
   material: MaterialId
   needs: MeshNeeds  # the mesh attributes `material` reads
   body: str | None
+  label: str = ""
 
 
 @final

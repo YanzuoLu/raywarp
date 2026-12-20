@@ -193,11 +193,15 @@ class Writer:
     read = None if sv.tex is None or sv.uv is None or not sv.tex.path else rows_of(sv.uv, self.ctx.frame)
     if self.requests is not None:  # planning: no builder texture
       return read is not None
-    image = -1 if read is None or sv.tex is None else self.ctx.texture(sv.tex.path, slot, sv.tex.colorspace, sv.wrap)
+    udim_set = None if sv.tex is None else self.ctx.udim_sets.get(sv.tex.path)
+    image = (
+      -1 if read is None or sv.tex is None else self.ctx.texture(sv.tex.path, slot, sv.tex.colorspace, sv.wrap, image=udim_set)
+    )
     if read is None or image < 0 or sv.tex is None:
       return False
     space = "" if sv.tex.colorspace is None else sv.tex.colorspace.value
-    self.rec.add(TextureId(image), ("file", sv.tex.path, int(slot), space, sv.wrap[0], sv.wrap[1]))
+    op = None if udim_set is not None else ("file", sv.tex.path, int(slot), space, sv.wrap[0], sv.wrap[1])
+    self.rec.add(TextureId(image), op)
     ref = TextureRef(TextureId(image), channel=sv.channel, scale=pad4(sv.scale, 1.0), bias=pad4(sv.bias, 0.0))
     self._ref(slot, ref, read, extra)
     return True

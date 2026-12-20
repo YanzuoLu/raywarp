@@ -13,8 +13,8 @@ from raywarp.core.shade.lights.ltc import Frame
 from raywarp.core.shade.materials import material
 from raywarp.core.shade.materials.material import Lobes
 
-_frame = ltc.make_frame_func(specular_curve=False, clearcoat=True)
-_lobes = material.make_shading_lobes(specular_curve=False, clearcoat=True, specular_layers=False)
+_frame = ltc.make_frame_func(clearcoat=True)
+_lobes = material.make_shading_lobes(clearcoat=True, specular_layers=False)
 _coated = area.make_eval_area_light(clearcoat=True)
 _plain = area.make_eval_area_light(clearcoat=False)
 

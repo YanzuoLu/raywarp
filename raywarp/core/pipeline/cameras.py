@@ -13,8 +13,9 @@ view, intrinsics and lens coefficients are per-world fields ("camera.fovy", "cam
 from __future__ import annotations
 
 import math
+import weakref
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Final, final
+from typing import TYPE_CHECKING, Any, Final, final
 
 import numpy as np
 import warp as wp
@@ -73,7 +74,30 @@ def _pose_cameras(
   camera_rot[w, c] = rot
 
 
-@wp.kernel
+_ORDER_BLOCK: Final = 128
+# Weak registry mapping ray-bundle `CameraRig` lens tables -> their owning `CameraRig`, so
+# downstream passes receiving only `(proxies, lens)` (e.g. Contact AO) can unproject bundle rays.
+_BUNDLE_LENS_RIGS: weakref.WeakKeyDictionary[wp.array[kernel_structs.Lens, [int]], CameraRig[Any]] = (
+  weakref.WeakKeyDictionary()
+)
+
+
+def bundle_rays_for_lens(
+  lens: wp.array[kernel_structs.Lens, [int]],
+) -> tuple[bundle.RayBuffers[int, int], int] | None:
+  """Returns `(ray_buffers, ray_world_stride)` when `lens` belongs to a ray-bundle `CameraRig`,
+  else `None`."""
+  rig = _BUNDLE_LENS_RIGS.get(lens)
+  if rig is None or rig.rays is None:
+    return None
+  return rig.rays, rig.ray_world_stride
+
+
+@wp.kernel(
+  module="unique",
+  enable_backward=False,
+  module_options={"default_grid_stride": False, "block_dim": _ORDER_BLOCK},
+)
 def _camera_order(
   # Data in:
   camera_pos: wp.array2d[wp.vec3],
@@ -83,28 +107,43 @@ def _camera_order(
   camera_distortion: wp.array2d[kernel_structs.lens_coefficients],
   # In:
   worlds: wp.array1d[int],
+  nunits: int,
+  ncam: int,
   tiled_rows: int,
   # Out:
   order: wp.array1d[wp.vec2i],
 ):
-  """RenderOrder.AUTO after `order` was set to MIXED: TILED as soon as camera c of launch unit u's
-  world differs from unit 0's (pose, field of view, intrinsics or lens coefficients; `worlds`: the
-  render launch's, `active.ActiveWorlds.units`, empty: unit u is world u; holes compare nothing);
-  every writer writes the same value."""
-  u, c = wp.tid()
-  w = u
+  """RenderOrder.AUTO in one block launch (no prior `order.fill_` needed): TILED as soon as camera
+  c of launch unit u's world differs from unit 0's (pose, field of view, intrinsics or lens
+  coefficients; `worlds`: the render launch's, `active.ActiveWorlds.units`, empty: unit u is world
+  u; holes compare nothing), else MIXED."""
+  _blk, lane = wp.tid()
+  lanes = wp.block_dim()
+  total = nunits * ncam
   r = 0
   if worlds.shape[0] > 0:
-    w = worlds[u]
     r = worlds[0]
-  if w < 0 or r < 0:
-    return
-  same = camera_pos[w, c] == camera_pos[r, c] and camera_rot[w, c] == camera_rot[r, c]
-  same = same and batched(camera_fovy, w, c) == batched(camera_fovy, r, c)
-  same = same and batched(camera_intrinsics, w, c) == batched(camera_intrinsics, r, c)
-  same = same and batched(camera_distortion, w, c) == batched(camera_distortion, r, c)
-  if not same:
-    order[0] = wp.vec2i(wp.static(int(RenderOrder.TILED)), tiled_rows)
+  diff = int(0)
+  if r >= 0:
+    for idx in range(lane, total, lanes):
+      u = idx // ncam
+      c = idx - u * ncam
+      w = u
+      if worlds.shape[0] > 0:
+        w = worlds[u]
+      if w >= 0:
+        same = camera_pos[w, c] == camera_pos[r, c] and camera_rot[w, c] == camera_rot[r, c]
+        same = same and batched(camera_fovy, w, c) == batched(camera_fovy, r, c)
+        same = same and batched(camera_intrinsics, w, c) == batched(camera_intrinsics, r, c)
+        same = same and batched(camera_distortion, w, c) == batched(camera_distortion, r, c)
+        if not same:
+          diff = 1
+  any_diff = wp.tile_max(wp.tile(diff))[0]
+  if lane == 0:
+    if any_diff != 0:
+      order[0] = wp.vec2i(wp.static(int(RenderOrder.TILED)), tiled_rows)
+    else:
+      order[0] = wp.vec2i(wp.static(int(RenderOrder.MIXED)), tiled_rows)
 
 
 def _scene_camera(scene: GpuScene, c: CameraSpec | str | int) -> CameraSpec:
@@ -169,6 +208,8 @@ _PROJECTIONS: Final = {
   "perspective": ProjectionType.PERSPECTIVE,
   "orthographic": ProjectionType.ORTHOGRAPHIC,
   "fisheye": ProjectionType.FISHEYE,
+  "ftheta": ProjectionType.FTHETA,
+  "double_sphere": ProjectionType.DOUBLE_SPHERE,
 }
 
 
@@ -181,9 +222,12 @@ def _lens_table[NCam: IntVar](  # noqa: PLR0913  # one sequence per Lens field g
   *,
   device: wp.Device,
   scale: int = 1,
+  optics: tuple[float, float, float] = (0.0, 1.0, 0.0),
 ) -> wp.array[kernel_structs.Lens, [NCam]]:
   """The (ncam,) `kernel_structs.Lens` table of the cameras of image `sizes` on `device` (`wants`:
-  each camera's `Lens.wants`; `scale`: the rendered image's scale over `sizes`, `Lens.scale`)."""
+  each camera's `Lens.wants`; `scale`: the rendered image's scale over `sizes`, `Lens.scale`;
+  `optics`: (aperture_radius, focus_distance, rolling_shutter))."""
+  aperture_radius, focus_distance, rolling_shutter = optics
   lenses = []
   for spec, size, (znear, zfar), a, want in zip(specs, sizes, clips, adr, wants, strict=True):
     lens = kernel_structs.Lens()
@@ -194,6 +238,9 @@ def _lens_table[NCam: IntVar](  # noqa: PLR0913  # one sequence per Lens field g
     lens.adr = a
     lens.wants = want
     lens.scale = scale
+    lens.aperture_radius = float(aperture_radius)
+    lens.focus_distance = float(focus_distance)
+    lens.rolling_shutter = float(rolling_shutter)
     lenses.append(lens)
   return wp.array(lenses, dtype=kernel_structs.Lens, device=device)
 
@@ -208,7 +255,7 @@ def conformed(spec: CameraSpec, size: tuple[int, int]) -> tuple[float, tuple[flo
   sensor = spec.sensor_size if spec.intrinsics is not None and spec.sensor_size is not None else (0.0, 0.0)
   sw, sh = (float(v) for v in sensor)
   fit = spec.conform == "fit" and spec.sensor_size is not None and min(spec.sensor_size) > 0.0
-  if not fit or spec.sensor_size is None or spec.projection == "fisheye":
+  if not fit or spec.sensor_size is None or spec.projection in ("fisheye", "ftheta", "double_sphere"):
     return float(spec.fovy), (sw, sh)
   image = size[0] / size[1]
   window = float(spec.sensor_size[0]) / float(spec.sensor_size[1])
@@ -224,8 +271,14 @@ def conformed(spec: CameraSpec, size: tuple[int, int]) -> tuple[float, tuple[flo
 def _coefficients(spec: CameraSpec) -> tuple[float, ...]:
   """The `kernel_structs.lens_coefficients` of `spec`: its distortion padded with zeros to
   `kernel_structs.NLENS` (OpenCV's (k1, k2, p1, p2[, k3[, k4, k5, k6[, s1, s2, s3, s4]]]), a
-  fisheye's (k1, k2, k3, k4))."""
+  fisheye's (k1, k2, k3, k4), an f-theta's `(k0..k6, mode, max_angle, c, d, e)`, or a double
+  sphere's `(xi, alpha)`)."""
   k = tuple(float(v) for v in spec.distortion or ())
+  if spec.projection == "ftheta" and len(k) < kernel_structs.NLENS:
+    poly = k + (0.0,) * (7 - len(k))
+    if not any(poly):
+      poly = (0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    return (*poly, 0.0, 0.0, 1.0, 0.0, 0.0)
   return k + (0.0,) * (kernel_structs.NLENS - len(k))
 
 
@@ -243,9 +296,9 @@ def _wants(spec: CameraSpec, outputs: Outputs) -> int:
 
 
 def _has_lens_model(spec: CameraSpec) -> bool:
-  """Whether `spec` needs the lens models compiled in (`rays.DISTORTION`): a fisheye, or a
-  perspective camera with a nonzero distortion coefficient."""
-  return spec.projection == "fisheye" or any(v != 0.0 for v in _coefficients(spec))
+  """Whether `spec` needs the lens models compiled in (`rays.DISTORTION`): a fisheye, f-theta,
+  double sphere, or a perspective camera with a nonzero distortion coefficient."""
+  return spec.projection in ("fisheye", "ftheta", "double_sphere") or any(v != 0.0 for v in _coefficients(spec))
 
 
 @final
@@ -297,8 +350,9 @@ class CameraRig[NWorld: IntVar]:
       check_clip(near, far, f"camera {c}")
     self.distortion = any(_has_lens_model(s) for s in specs)
     self.wants = [_ALL_WANTS] * self.ncam
+    self._optics: tuple[float, float, float] = (0.0, 1.0, 0.0)
     self.lens: wp.array[kernel_structs.Lens, [int]] = _lens_table(
-      specs, self.sizes, self.clips, self.adr, self.wants, device=device
+      specs, self.sizes, self.clips, self.adr, self.wants, device=device, optics=self._optics
     )
     self._scaled: dict[int, wp.array[kernel_structs.Lens, [int]]] = {}
     self._tables(scene, specs)
@@ -313,7 +367,9 @@ class CameraRig[NWorld: IntVar]:
       wp.zeros((1, 1), dtype=wp.mat33, device=device),
     )
     self.rays: bundle.RayBuffers[int, int] | None = None
+    self.ray_world_stride: int = 0
     self._order = (RenderOrder.TILED, camera.TILE_ROWS)
+    self._order_state: tuple[RenderOrder, int] | None = self._order
     self._pose_launch, self._order_launch = CachedLaunch(), CachedLaunch()
     self.order: wp.array[wp.vec2i, [1]] = wp.array([wp.vec2i(*self._order)], dtype=wp.vec2i, device=device)
     # Bundle rays with a NaN / inf component (written as misses), reported by the validation.
@@ -322,6 +378,7 @@ class CameraRig[NWorld: IntVar]:
     if images:
       width, height = self.sizes[0]
       self.rays = bundle.load_camera_rays(images, width=width, height=height, device=device, invalid=self.invalid_rays)
+      _BUNDLE_LENS_RIGS[self.lens] = self
 
   def _tables(self, scene: GpuScene, specs: list[CameraSpec]) -> None:
     """The per-camera device tables: default fovy / intrinsics / lens coefficients, resolutions,
@@ -338,6 +395,7 @@ class CameraRig[NWorld: IntVar]:
     self.res = wp.array(np.asarray(self.sizes, np.int32).reshape(ncam, 2), dtype=wp.vec2i, device=device)
     self.mount = wp.array(mount, dtype=int, device=device)
     self.has_mount = bool(np.any(mount >= 0))
+    self._all_mounted = bool(np.all(mount >= 0))
 
   def set_order(self, order: RenderOrder, tiled_rows: int) -> None:
     """Sets the thread-to-pixel order of the next frames and TILED's band height (in place:
@@ -347,7 +405,10 @@ class CameraRig[NWorld: IntVar]:
       if order == RenderOrder.AUTO and self.pos.shape[0] < camera.MIXED_WORLDS:
         order = RenderOrder.TILED  # too few worlds to fill MIXED's warps: AUTO's rule, once
       if order != RenderOrder.AUTO:
-        self.order.fill_(wp.vec2i(int(order), tiled_rows))
+        target = (order, tiled_rows)
+        if self._order_state != target:
+          self.order.fill_(wp.vec2i(int(order), tiled_rows))
+          self._order_state = target
 
   def _resolve_order(
     self,
@@ -355,6 +416,8 @@ class CameraRig[NWorld: IntVar]:
     intrinsics: Table[wp.vec4, int, int],
     distortion: Table[kernel_structs.lens_coefficients, int, int],
     worlds: wp.array[int, [int]],
+    *,
+    uniform_scene_poses: bool,
   ) -> None:
     """RenderOrder.AUTO's choice for the frame's poses (device work only): MIXED when every world
     the render launches (`worlds`: its units' worlds, empty: every world) sees through the first
@@ -368,13 +431,34 @@ class CameraRig[NWorld: IntVar]:
     nworld = self.pos.shape[0]
     if nworld < camera.MIXED_WORLDS:
       return  # TILED (`set_order`)
-    self.order.fill_(wp.vec2i(int(RenderOrder.MIXED), rows))
-    self._order_launch.launch(
+    if self.ray_world_stride > 0:
+      target = (RenderOrder.TILED, rows)
+      if self._order_state != target:
+        self.order.fill_(wp.vec2i(int(RenderOrder.TILED), rows))
+        self._order_state = target
+      return
+    # Mounted cameras fed by a 1-row scene pose and 1-row projection tables are identical across
+    # all worlds by construction: write MIXED once and skip both fill_ and _camera_order per frame.
+    if (
+      self._all_mounted
+      and uniform_scene_poses
+      and fovy.shape[0] == 1
+      and intrinsics.shape[0] == 1
+      and distortion.shape[0] == 1
+    ):
+      target = (RenderOrder.MIXED, rows)
+      if self._order_state != target:
+        self.order.fill_(wp.vec2i(int(RenderOrder.MIXED), rows))
+        self._order_state = target
+      return
+    self._order_state = None
+    self._order_launch.launch_tiled(
       _camera_order,
-      (worlds.shape[0] or nworld, self.ncam),
-      inputs=[self.pos, self.rot, fovy, intrinsics, distortion, worlds, rows],
+      (1,),
+      inputs=[self.pos, self.rot, fovy, intrinsics, distortion, worlds, worlds.shape[0] or nworld, self.ncam, rows],
       outputs=[self.order],
       device=self.device,
+      block_dim=_ORDER_BLOCK,
     )
 
   def set_clip(
@@ -410,18 +494,25 @@ class CameraRig[NWorld: IntVar]:
   def _table(self, n: int) -> wp.array[kernel_structs.Lens, [int]]:
     """The lens table of the cameras rendered at n x their resolution (buffer addresses x n²)."""
     adr = [a * n * n for a in self.adr]
-    return _lens_table(self.specs, self.sizes, self.clips, adr, self.wants, device=self.device, scale=n)
+    return _lens_table(self.specs, self.sizes, self.clips, adr, self.wants, device=self.device, scale=n, optics=self._optics)
 
-  def set_outputs(self, outputs: Outputs, *, depth_with_rgb: bool) -> None:
+  def set_lens_optics(self, *, aperture_radius: float, focus_distance: float, rolling_shutter: float) -> None:
+    """Sets thin-lens DoF aperture radius / focus distance and ray rolling shutter in place."""
+    optics = (float(aperture_radius), float(focus_distance), float(rolling_shutter))
+    if optics != self._optics:
+      self._optics = optics
+      self._write_lens()
+
+  def set_outputs(self, outputs: Outputs, *, depth_with_rgb: bool, seg_with_rgb: bool = False) -> None:
     """Sets the outputs each camera writes (`CameraSpec.outputs`) for the Renderer's requested
-    `outputs`, in place (no recompile: `Lens.wants`); `depth_with_rgb`: every camera writing RGB
-    writes its depth too (the contact AO's input, `shade/ao/contact.py`).
+    `outputs`, in place (no recompile: `Lens.wants`); `depth_with_rgb` / `seg_with_rgb`: every
+    camera writing RGB writes its depth / segmentation too (contact AO, SVGF, TAA).
 
     Raises:
       ValueError: for camera outputs the Renderer does not request, or that a camera cannot
         select (`camera_checks.camera_outputs`).
     """
-    extra = kernel_structs.WANT_DEPTH if depth_with_rgb else 0
+    extra = (kernel_structs.WANT_DEPTH if depth_with_rgb else 0) | (kernel_structs.WANT_SEG if seg_with_rgb else 0)
     wants = [w | (extra if w & kernel_structs.WANT_RGB else 0) for w in (_wants(s, outputs) for s in self.specs)]
     if wants != self.wants:
       self.wants = wants
@@ -437,6 +528,8 @@ class CameraRig[NWorld: IntVar]:
       raise ValueError(f"scaled_lens: the supersampling factor must be >= 1, got {n}")
     if n not in self._scaled:
       self._scaled[n] = self._table(n)
+      if self.rays is not None:
+        _BUNDLE_LENS_RIGS[self._scaled[n]] = self
     return self._scaled[n]
 
   def _locals(self, specs: list[CameraSpec]) -> None:
@@ -467,6 +560,74 @@ class CameraRig[NWorld: IntVar]:
     self.rays = bundle.load_camera_rays(
       list(images), width=width, height=height, device=self.device, invalid=self.invalid_rays, buffers=self.rays
     )
+    self.ray_world_stride = 0
+
+  def enable_batched_rays(self) -> tuple[wp.array[wp.vec3, [int]], wp.array[wp.vec3, [int]], int]:
+    """Allocates per-world `(nworld, ncam * H * W)` ray-bundle buffers for in-place GPU writes
+    (e.g., per-world rolling-shutter distortion), returning `(origins, directions, stride)`.
+
+    Raises:
+      ValueError: when the cameras were not created with `CameraSpec(rays=...)`.
+    """
+    if self.rays is None:
+      raise ValueError("enable_batched_rays needs cameras created with CameraSpec(rays=...)")
+    nworld = self.pos.shape[0]
+    width, height = self.sizes[0]
+    stride = self.ncam * width * height
+    if self.ray_world_stride != stride or self.rays[0].shape[0] != nworld * stride:
+      self.rays, self.ray_world_stride = bundle.allocate_batched_rays(
+        nworld=nworld, ncam=self.ncam, width=width, height=height, device=self.device
+      )
+    return self.rays[0], self.rays[1], self.ray_world_stride
+
+  def set_batched_rays(
+    self,
+    origins: Sequence[wp.array[wp.vec3, [int, int, int]]],
+    directions: Sequence[wp.array[wp.vec3, [int, int, int]]],
+  ) -> bool:
+    """Replaces per-world ray bundles (`(nworld, H, W)` vec3 per camera), returning whether the
+    underlying ray buffers were reallocated."""
+    if self.rays is None:
+      raise ValueError("set_batched_camera_rays needs cameras created with CameraSpec(rays=...)")
+    if len(origins) != self.ncam or len(directions) != self.ncam:
+      raise ValueError(f"set_batched_camera_rays needs {self.ncam} cameras, got {len(origins)} / {len(directions)}")
+    width, height = self.sizes[0]
+    prev = self.rays[0]
+    self.rays, self.ray_world_stride = bundle.load_batched_camera_rays(
+      origins,
+      directions,
+      nworld=self.pos.shape[0],
+      width=width,
+      height=height,
+      device=self.device,
+      invalid=self.invalid_rays,
+      buffers=self.rays if self.ray_world_stride > 0 else None,
+    )
+    return self.rays[0] is not prev
+
+  def resolve_poses(
+    self,
+    scene_pos: Table[wp.vec3, int, int] | None,
+    scene_rot: Table[wp.mat33, int, int] | None,
+  ) -> None:
+    """Writes the frame's camera poses (`pos`, `rot`) from the scene cameras' poses of the call
+    (None: the scene has none) and `free_pose` (device work only).
+
+    Raises:
+      ValueError: for mounted cameras without the scene camera poses ("camera.pos" / "camera.rot").
+    """
+    pos_in, rot_in = self._no_scene
+    if scene_pos is not None and scene_rot is not None and scene_pos.shape[1] > 0:
+      pos_in, rot_in = scene_pos, scene_rot
+    elif self.has_mount:
+      raise ValueError("mounted cameras need the scene camera poses (camera.pos / camera.rot)")
+    self._pose_launch.launch(
+      _pose_cameras,
+      (self.free_pose.shape[0], self.ncam),
+      inputs=[self.mount, self.local_pos, self.local_rot, self.has_local, pos_in, rot_in, self.free_pose],
+      outputs=[self.pos, self.rot],
+      device=self.device,
+    )
 
   def pose(
     self,
@@ -485,19 +646,15 @@ class CameraRig[NWorld: IntVar]:
     Raises:
       ValueError: for mounted cameras without the scene camera poses ("camera.pos" / "camera.rot").
     """
-    pos_in, rot_in = self._no_scene
-    if scene_pos is not None and scene_rot is not None and scene_pos.shape[1] > 0:
-      pos_in, rot_in = scene_pos, scene_rot
-    elif self.has_mount:
-      raise ValueError("mounted cameras need the scene camera poses (camera.pos / camera.rot)")
-    self._pose_launch.launch(
-      _pose_cameras,
-      (self.free_pose.shape[0], self.ncam),
-      inputs=[self.mount, self.local_pos, self.local_rot, self.has_local, pos_in, rot_in, self.free_pose],
-      outputs=[self.pos, self.rot],
-      device=self.device,
+    self.resolve_poses(scene_pos, scene_rot)
+    uniform_scene = (
+      scene_pos is not None
+      and scene_rot is not None
+      and scene_pos.shape[1] > 0
+      and scene_pos.shape[0] == 1
+      and scene_rot.shape[0] == 1
     )
-    self._resolve_order(fovy, intrinsics, distortion, worlds)
+    self._resolve_order(fovy, intrinsics, distortion, worlds, uniform_scene_poses=uniform_scene)
     if self.rays is not None:
       # The bundle may have been written in place (`Renderer.camera_rays`): its ray cones follow.
       bundle.update_cones(self.rays, self.sizes[0][0])
@@ -521,4 +678,7 @@ class CameraRig[NWorld: IntVar]:
     cams.camera_res = self.res
     if self.rays is not None:
       cams.ray_origin, cams.ray_direction, cams.ray_adr, cams.ray_res, cams.ray_cone = self.rays
+      cams.ray_world_stride = self.ray_world_stride
+    else:
+      cams.ray_world_stride = 0
     return cams

@@ -207,8 +207,6 @@ class SensorCamera:
         "raywarp.integrations.newton.sensor.SensorCamera renders the simulation triangles, not the deformable visual meshes",
         stacklevel=2,
       )
-    # Fails early for models whose worlds differ.
-    self._get_scene()
 
   @property
   def device(self) -> wp.Device:
@@ -220,6 +218,37 @@ class SensorCamera:
     """The raywarp Renderer of the last `update` (its settings, outputs and per-world tables;
     one per output set and resolution), None before the first."""
     return self._renderer
+
+  def reset_history(
+    self,
+    views: wp.array[bool, [int]]
+    | wp.array[wp.int32, [int]]
+    | wp.array[wp.int64, [int]]
+    | np.ndarray
+    | Sequence[int]
+    | None = None,
+  ) -> None:
+    """Resets temporal state (motion, TAA, SVGF, auto-exposure, sensor noise, GI relight)
+    for the active view renderer(s) (`None`: all views across every cached renderer; a specific
+    mask/id list applies to the most recent `update` renderer, or all matching view counts)."""
+    if self._scene is None:
+      return
+    if views is None:
+      for v in self._scene.renderers.values():
+        v.r.reset_worlds(None)
+      return
+    if (isinstance(views, wp.array) and views.dtype == wp.bool) or (
+      isinstance(views, np.ndarray) and views.dtype == np.bool_
+    ):
+      target_n: int | None = int(views.shape[0])
+    else:
+      target_n = self._renderer.nworld if self._renderer is not None else None
+    matched = [v.r for v in self._scene.renderers.values() if target_n is None or v.r.nworld == target_n]
+    if matched:
+      for r in matched:
+        r.reset_worlds(views)
+    elif self._renderer is not None:
+      self._renderer.reset_worlds(views)
 
   def allocate_image[D](self, view_count: int, width: int, height: int, dtype: type[D]) -> wp.array[D, [int, int, int]]:
     """Allocate a zeroed (view_count, height, width) output image array on the model device."""

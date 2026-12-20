@@ -86,11 +86,13 @@ def world_aabb(
   centre = pos
   half = wp.vec3(0.0)
   if gtype == ShapeType.SPHERE:
-    half = wp.vec3(size[0], size[0], size[0])
+    r = wp.abs(size[0])
+    half = wp.vec3(r, r, r)
   elif gtype == ShapeType.CAPSULE:
-    # The axis segment (local z, half length size[1]) inflated by the radius.
-    r = size[0]
-    half = wp.vec3(wp.abs(rot[0, 2]) * size[1] + r, wp.abs(rot[1, 2]) * size[1] + r, wp.abs(rot[2, 2]) * size[1] + r)
+    # The axis segment (local z, half length |size[1]|) inflated by the radius |size[0]|.
+    r = wp.abs(size[0])
+    h = wp.abs(size[1])
+    half = wp.vec3(wp.abs(rot[0, 2]) * h + r, wp.abs(rot[1, 2]) * h + r, wp.abs(rot[2, 2]) * h + r)
   elif gtype == ShapeType.PLANE:
     # A finite square of twice the larger half size (infinite planes: INFINITE_PLANE) in local xy.
     s = wp.max(size[0], size[1]) * 2.0
@@ -105,9 +107,9 @@ def world_aabb(
       wp.length(wp.vec3(rot[2, 0] * size[0], rot[2, 1] * size[1], rot[2, 2] * size[2])),
     )
   elif gtype == ShapeType.CYLINDER:
-    # Tight: the cap discs (radius size[0] across local x, y) swept along the axis.
-    r = size[0]
-    h = size[1]
+    # Tight: the cap discs (radius |size[0]| across local x, y) swept along the axis.
+    r = wp.abs(size[0])
+    h = wp.abs(size[1])
     half = wp.vec3(
       r * wp.sqrt(rot[0, 0] * rot[0, 0] + rot[0, 1] * rot[0, 1]) + h * wp.abs(rot[0, 2]),
       r * wp.sqrt(rot[1, 0] * rot[1, 0] + rot[1, 1] * rot[1, 1]) + h * wp.abs(rot[1, 2]),
@@ -115,11 +117,54 @@ def world_aabb(
     )
   elif gtype == ShapeType.HFIELD:
     centre = pos + wp.vec3(rot[0, 2], rot[1, 2], rot[2, 2]) * size[2]
-    half = abs_rot(rot, size)
+    half = abs_rot(rot, abs_vec(size))
   else:
     # Box, mesh, SDF.
-    half = abs_rot(rot, size)
+    half = abs_rot(rot, abs_vec(size))
   return centre - half, centre + half
+
+
+@wp.func
+def _instance_aabb(
+  # In:
+  gtype: int,
+  pos: wp.vec3,
+  rot: wp.mat33,
+  size: wp.vec3,
+  worldid: int,
+  gi: int,
+  instance_mesh: wp.array2d[int],
+  mesh_centre: wp.array[wp.vec3],
+  mesh_half: wp.array[wp.vec3],
+  hfield_half: wp.array[wp.vec3],
+) -> tuple[wp.vec3, wp.vec3]:
+  """(lower, upper) world box of instance `gi` at `(pos, rot, size)` in `worldid`."""
+  # Meshes are bounded by their own box (`Meshes.local_boxes`), height fields by their half
+  # extents; without one, by a point.
+  if gtype == ShapeType.MESH or gtype == ShapeType.SDF or gtype == ShapeType.HFIELD:
+    mesh = instance_mesh[worldid % instance_mesh.shape[0], gi]
+    if mesh < 0:
+      return pos, pos
+    if gtype == ShapeType.HFIELD:
+      m = in_table(mesh, hfield_half.shape[0])
+      if m < 0:
+        return pos, pos
+      size = hfield_half[m]
+    else:
+      # The mesh's box.
+      m = in_table(mesh, mesh_half.shape[0])
+      if m < 0:
+        return pos, pos
+      size = mesh_half[m]
+      offset = rot @ mesh_centre[m]
+      # The box is tight: widen it by the float32 rounding of pos + rot @ centre and of
+      # |rot| @ half, a few ulps of the magnitudes of their terms (not of the result: a mesh
+      # authored far from its origin placed back near the world origin cancels them).
+      magnitude = max_abs(pos) + max_abs(abs_rot(rot, abs_vec(mesh_centre[m]))) + max_abs(abs_rot(rot, size))
+      pad = wp.vec3(MESH_BOX_ULPS * magnitude)
+      lower, upper = world_aabb(gtype, pos + offset, rot, size)
+      return lower - pad, upper + pad
+  return world_aabb(gtype, pos, rot, size)
 
 
 @wp.kernel
@@ -155,65 +200,22 @@ def instance_bounds(
   gtype = instance_type[gi]
   out = worldid * group_size + k
   group_out[out] = worldid
-
-  # Meshes are bounded by their own box (`Meshes.local_boxes`), height fields by their half
-  # extents; without one, by a point.
-  if gtype == ShapeType.MESH or gtype == ShapeType.SDF or gtype == ShapeType.HFIELD:
-    mesh = instance_mesh[worldid % instance_mesh.shape[0], gi]
-    if mesh < 0:
-      lower_out[out] = pos
-      upper_out[out] = pos
-      return
-    if gtype == ShapeType.HFIELD:
-      size = hfield_half[in_table(mesh, hfield_half.shape[0])]
-    else:
-      # The mesh's box.
-      m = in_table(mesh, mesh_half.shape[0])
-      size = mesh_half[m]
-      offset = rot @ mesh_centre[m]
-      # The box is tight: widen it by the float32 rounding of pos + rot @ centre and of
-      # |rot| @ half, a few ulps of the magnitudes of their terms (not of the result: a mesh
-      # authored far from its origin placed back near the world origin cancels them).
-      magnitude = max_abs(pos) + max_abs(abs_rot(rot, abs_vec(mesh_centre[m]))) + max_abs(abs_rot(rot, size))
-      pad = wp.vec3(MESH_BOX_ULPS * magnitude)
-      lower, upper = world_aabb(gtype, pos + offset, rot, size)
-      lower_out[out] = lower - pad
-      upper_out[out] = upper + pad
-      return
-  lower, upper = world_aabb(gtype, pos, rot, size)
+  lower, upper = _instance_aabb(gtype, pos, rot, size, worldid, gi, instance_mesh, mesh_centre, mesh_half, hfield_half)
   lower_out[out] = lower
   upper_out[out] = upper
 
 
 @wp.kernel
-def world_references(
+def refit_instance_bounds(
   # Model:
+  instance_type: wp.array[int],
+  instance_mesh: wp.array2d[int],
   instance_size: wp.array2d[wp.vec3],
-  # Data in:
-  instance_pos_in: wp.array2d[wp.vec3],
-  instance_rot_in: wp.array2d[wp.mat33],
-  # In:
-  enabled_instance_ids: wp.array[int],
-  pose_cols: wp.array[int],
-  # Out:
-  reference_out: wp.array[wp.vec3],
-):
-  """World w's reference position (`reach.reference`) over its world-tree instances."""
-  worldid = wp.tid()
-  reference_out[worldid] = reach.reference(
-    instance_pos_in, instance_rot_in, instance_size, enabled_instance_ids, pose_cols, worldid
-  )
-
-
-@wp.kernel
-def hide_bounds(
-  # Model:
   color_rule: int,
   instance_material: wp.array2d[int],
   instance_color: wp.array2d[wp.vec4],
   material_base_color: wp.array2d[wp.vec4],
   visible_slot: wp.array[int],
-  instance_size: wp.array2d[wp.vec3],
   # Data in:
   instance_visible_in: wp.array2d[int],
   instance_pos_in: wp.array2d[wp.vec3],
@@ -222,38 +224,45 @@ def hide_bounds(
   use_visible: int,
   group_size: int,
   enabled_instance_ids: wp.array[int],
+  mesh_centre: wp.array[wp.vec3],
+  mesh_half: wp.array[wp.vec3],
+  hfield_half: wp.array[wp.vec3],
   pose_cols: wp.array[int],
   reference: wp.array[wp.vec3],
+  reach_limits: wp.vec3,
   # Out:
   lower_out: wp.array[wp.vec3],
   upper_out: wp.array[wp.vec3],
 ):
-  """Shrinks the world box of a hidden instance to a point, so the refit tree has no box around
-  it and rays skip it unread.
+  """Fused per-frame world box and visibility hiding of rendered instance k in world w.
 
-  An instance hidden by its colour (alpha 0) or its world's visibility shrinks to its centre: a
-  ray through that point exactly is still rejected by the traversal's own test
-  (`instances.make_resolve`). One the world does not draw (`reach.drawn`: diverged, or beyond
-  `reach.NEAR_RADIUS` of the world's reference) shrinks to the reference position, beyond
-  `reach.NEAR_RADIUS` of its position: only a ray through that point exactly (measure zero) still
-  tests it, at its own pose (the OptiX traversal leaves it out of the world cell: one image on
-  both backends). Either point keeps the primitive's centroid finite and inside the world's box
-  for an LBVH rebuild.
+  Combines `instance_bounds` and per-world visibility/reach hiding into one pass: an instance the
+  world does not draw
+  (`reach.drawn_in`: diverged, or beyond `reach_limits[0]` of the world's reference) shrinks to the
+  reference point without computing its AABB; one hidden by colour (alpha 0) or per-world
+  visibility shrinks to its box centre in registers before writing `lower_out` / `upper_out` once.
   """
   worldid, k = wp.tid()
   gi = enabled_instance_ids[k]
-  out = worldid * group_size + k
   col = pose_cols[k]
+  pos = instance_pos_in[worldid % instance_pos_in.shape[0], col]
+  rot = instance_rot_in[worldid % instance_rot_in.shape[0], col]
+  size = batched(instance_size, worldid, gi)
+  out = worldid * group_size + k
   ref = reference[worldid]
-  if not reach.drawn(ref, instance_pos_in[worldid, col], instance_rot_in[worldid, col], batched(instance_size, worldid, gi)):
+  if not reach.drawn_in(ref, pos, rot, size, reach_limits):
     lower_out[out] = ref
     upper_out[out] = ref
     return
+  gtype = instance_type[gi]
+  lower, upper = _instance_aabb(gtype, pos, rot, size, worldid, gi, instance_mesh, mesh_centre, mesh_half, hfield_half)
   rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
   if not instance_shown(visible_slot, instance_visible_in, rgba, use_visible != 0, worldid, gi):
-    centre = 0.5 * (lower_out[out] + upper_out[out])
-    lower_out[out] = centre
-    upper_out[out] = centre
+    centre = 0.5 * (lower + upper)
+    lower = centre
+    upper = centre
+  lower_out[out] = lower
+  upper_out[out] = upper
 
 
 @wp.kernel
@@ -285,7 +294,6 @@ def flex_bounds(
   # Out:
   lower_out: wp.array[wp.vec3],
   upper_out: wp.array[wp.vec3],
-  group_out: wp.array[int],
 ):
   """World box of deformable primitive k in world w (after the world's `ninstance` instances)."""
   worldid, k = wp.tid()
@@ -313,5 +321,3 @@ def flex_bounds(
       hi = wp.max(hi, v)
     lower_out[out] = lo - inflate
     upper_out[out] = hi + inflate
-
-  group_out[out] = worldid

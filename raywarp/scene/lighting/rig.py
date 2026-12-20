@@ -389,9 +389,11 @@ def with_lighting(scene: Scene, lighting: Lighting) -> Scene:
   if lighting.envmaps and lighting.envmap_intensity is not None:
     materials = physical_display_emission(materials, lighting.envmap_intensity)
   if lighting.replace:
-    # The scene's own lights and environments are dropped (their textures stay, unused).
+    # The scene's own lights and environments are dropped (their textures stay, unused); any
+    # per-light linking masks referenced those deleted lights and must be cleared too.
+    meta = {k: v for k, v in scene.meta.items() if k != "light_linking"} if "light_linking" in scene.meta else scene.meta
     return dataclasses.replace(
-      scene, materials=materials, textures=textures, images=images, lights=lights, environments=environments
+      scene, meta=meta, materials=materials, textures=textures, images=images, lights=lights, environments=environments
     )
   return dataclasses.replace(
     scene,

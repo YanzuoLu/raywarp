@@ -16,6 +16,7 @@ import dataclasses
 import io
 import os
 import posixpath
+import struct
 import threading
 import zipfile
 from collections.abc import Generator
@@ -24,8 +25,11 @@ from typing import Final, final
 
 _OPEN: Final = "["
 _CLOSE: Final = "]"
-# Packages kept open (`_Archives`): a scene reads its textures from one or a few.
-ARCHIVE_CACHE: Final = 8
+# Packages kept open (`_Archives`): complex SimReady scenes reference dozens of USDZ packages.
+ARCHIVE_CACHE: Final = 64
+# ZIP Local File Header signature & fixed size (`PK\x03\x04`, 30 bytes).
+_LOCAL_HEADER_SIG: Final = b"PK\x03\x04"
+_LOCAL_HEADER_SIZE: Final = 30
 
 
 @final
@@ -108,14 +112,63 @@ def _innermost(path: str) -> tuple[str, str] | None:
 @final
 @dataclasses.dataclass(slots=True)
 class _Archive:
-  """An open zip package, the lock its member reads take (a ZipFile is read by one thread at a
-  time: its file position is shared), and its readers: an evicted archive (`retired`) closes when
-  its last reader is done, never under one (all guarded by `_Archives`' lock)."""
+  """An open zip package, an optional raw OS file descriptor for lock-free `os.pread` of
+  `ZIP_STORED` (USDZ) members, the lock compressed/nested member reads take, and its readers: an
+  evicted archive (`retired`) closes when its last reader is done, never under one (all guarded by
+  `_Archives`' lock)."""
 
   zip: zipfile.ZipFile
+  fd: int = -1
+  stored: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
   lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
   readers: int = 0
   retired: bool = False
+
+  def close_handles(self) -> None:
+    """Closes both the `ZipFile` and any raw `os.pread` file descriptor."""
+    try:
+      self.zip.close()
+    finally:
+      if self.fd >= 0:
+        fd, self.fd = self.fd, -1
+        with contextlib.suppress(OSError):
+          os.close(fd)
+
+
+def _pread_exact(fd: int, size: int, offset: int) -> bytes:
+  """Reads up to `size` bytes at `offset` from `fd` via lock-free `os.pread`, looping on short
+  reads."""
+  if size <= 0:
+    return b""
+  chunk = os.pread(fd, size, offset)
+  if len(chunk) == size or not chunk:
+    return chunk
+  parts = [chunk]
+  got = len(chunk)
+  while got < size:
+    more = os.pread(fd, size - got, offset + got)
+    if not more:
+      break
+    parts.append(more)
+    got += len(more)
+  return b"".join(parts)
+
+
+def _stored_bounds(archive: _Archive, info: zipfile.ZipInfo) -> tuple[int, int] | None:
+  """`(data_offset, file_size)` of an uncompressed, unencrypted member in a disk-backed archive
+  for lock-free `os.pread`, or None if it must fall back to `zip.open`."""
+  if archive.fd < 0 or info.compress_type != zipfile.ZIP_STORED or (info.flag_bits & 0x1):
+    return None
+  cached = archive.stored.get(info.filename)
+  if cached is not None:
+    return cached
+  hdr = _pread_exact(archive.fd, _LOCAL_HEADER_SIZE, info.header_offset)
+  if len(hdr) != _LOCAL_HEADER_SIZE or hdr[:4] != _LOCAL_HEADER_SIG:
+    return None
+  fn_len, ex_len = struct.unpack_from("<HH", hdr, 26)
+  bounds = (info.header_offset + _LOCAL_HEADER_SIZE + fn_len + ex_len, info.file_size)
+  archive.stored[info.filename] = bounds
+  return bounds
 
 
 # A package's identity: its path inside its container chain, and the container file's mtime and
@@ -149,7 +202,7 @@ class _Archives:
       with self._lock:
         archive.readers -= 1
         if archive.retired and archive.readers == 0:
-          archive.zip.close()
+          archive.close_handles()
 
   def _acquire(self, package: str) -> _Archive:
     """The archive of `package` with one more reader."""
@@ -163,7 +216,7 @@ class _Archives:
         self._open.move_to_end(key)
         hit.readers += 1
         return hit
-    opened = _Archive(zip=_open_zip(package))
+    opened = _open_archive(package)
     with self._lock:
       archive = self._open.get(key)
       if archive is None:
@@ -173,7 +226,7 @@ class _Archives:
         while len(self._open) > ARCHIVE_CACHE:
           self._retire(next(iter(self._open)))
       else:  # opened meanwhile by another thread
-        opened.zip.close()
+        opened.close_handles()
       archive.readers += 1
       return archive
 
@@ -183,7 +236,7 @@ class _Archives:
     archive = self._open.pop(key)
     archive.retired = True
     if archive.readers == 0:
-      archive.zip.close()
+      archive.close_handles()
 
   def close(self) -> None:
     """Retires every open archive."""
@@ -198,6 +251,19 @@ class _Archives:
     self._open = collections.OrderedDict()
 
 
+def _open_archive(package: str) -> _Archive:
+  """The zip archive `package` (a file, or itself a packaged file: read into memory once), plus a
+  raw read-only file descriptor for lock-free `os.pread` on disk-backed USDZ archives."""
+  zf = _open_zip(package)
+  fd = -1
+  if not is_packaged(package) and hasattr(os, "pread"):
+    try:
+      fd = os.open(package, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except OSError:
+      fd = -1
+  return _Archive(zip=zf, fd=fd)
+
+
 def _open_zip(package: str) -> zipfile.ZipFile:
   """The zip archive `package` (a file, or itself a packaged file: read into memory once)."""
   try:
@@ -210,7 +276,8 @@ def _open_zip(package: str) -> zipfile.ZipFile:
 
 _ARCHIVES: Final = _Archives()
 atexit.register(_ARCHIVES.close)
-os.register_at_fork(after_in_child=_ARCHIVES.forget)
+if hasattr(os, "register_at_fork"):
+  os.register_at_fork(after_in_child=_ARCHIVES.forget)
 
 
 def close_archives() -> None:
@@ -246,8 +313,14 @@ def read(path: str, limit: int | None = None) -> bytes:
   if not is_packaged(path):
     with Path(path).open("rb") as f:
       return f.read() if limit is None else f.read(limit)
-  with _member(path) as (archive, info), archive.lock, archive.zip.open(info) as f:
-    return f.read() if limit is None else f.read(limit)
+  with _member(path) as (archive, info):
+    bounds = _stored_bounds(archive, info)
+    if bounds is not None:
+      data_offset, file_size = bounds
+      to_read = file_size if limit is None else min(file_size, max(limit, 0))
+      return _pread_exact(archive.fd, to_read, data_offset)
+    with archive.lock, archive.zip.open(info) as f:
+      return f.read() if limit is None else f.read(limit)
 
 
 def read_stat(path: str) -> tuple[bytes, str, os.stat_result]:

@@ -234,6 +234,7 @@ def make_cut_crossings(*, gtype: int, compact: bool, shared: bool, alpha: AlphaT
       point = pnt + vec * d
       if wp.static(not shared):
         point = from_cell(geo.rt_cell, worldid, point)
+      candidate.dist = d if wp.static(shared) else d / scale
       candidate.normal = n
       if not cut_away(geo, ray_world, candidate, point, vec):
         return d, n
@@ -302,7 +303,7 @@ def make_intersection(  # noqa: C901 (the program's compile-time branches)
     gi = code
     # The ray's world (a shared primitive's: the payload's; its pose and size are world 0's).
     ray_world = worldid
-    if wp.static(shared and (visible or cut)):
+    if wp.static(shared and (visible or cut or world_optics)):
       ray_world = native.optix_payload_world() - SHARED_RAY
     if wp.static(visible):
       if gate(geo.bits, wp.static(toggles.GEO_SHARED_VISIBLE)):

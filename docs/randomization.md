@@ -1,8 +1,6 @@
 # Dataset generation: every knob and ground truth
 
-What a dataset generator (SLAM, 3D reconstruction, 3D learning, robotics) can vary with Raywarp,
-at which granularity, and the ground truth it can export. How to declare and write the per-world
-tables is on [domain randomisation](domain_randomisation.md).
+In short: the complete reference of every randomisation knob (camera, object, material, light, environment, GI, ISP) with its granularity (`W`/`C`/`R`/`F`) and every on-device ground-truth export (`depth`, `normal`, `NOCS`, `camera_info`, `seg`/`semantic`, `motion`, 2D/3D `bounding_boxes`, `point_cloud`, `LidarSensor`). How to declare and write per-world tables: [domain randomisation](domain_randomisation.md).
 
 ## Quick start
 
@@ -62,9 +60,10 @@ render loop: [data generation](datagen.md#saving).
 | camera parameters | `r.camera_info()` | per world and camera: K in pixels, lens model and coefficients, camera-to-world pose (OpenCV), resolution, frame index |
 | instance / semantic segmentation | the `seg` and `semantic` outputs | per-world ids: `r.set_segment_table(table)`, `r.set_semantics(rules, worlds=)` |
 | optical flow | the `motion` output, with `MotionOutput(status=True)` for a validity status | backward motion vectors in pixels ([status values](robotics.md#outputs-what-you-can-request-and-what-it-costs)) |
-| point clouds | `r.point_cloud(...)` | on the device ([point clouds](robotics.md#point-clouds-and-per-world-labels)) |
+| 2D / 3D bounding boxes, occlusion & truncation | `r.bounding_boxes(sim)` after a render | `bbox_2d_tight`, `bbox_2d_loose`, 3D OBBs (world + OpenCV camera frame), `occlusion` (`"projected_box"` / `"exact"`), `truncation`, multi-geom `groups=`; zero-alloc `out=` ([robotics](robotics.md#2d--3d-bounding-boxes-rendererbounding_boxes)) |
+| point clouds & LiDAR | `r.point_cloud(...)`; `rw.LidarSensor` | fused depth clouds or geometry-only LiDAR (`ouster_os0/os1`, `velodyne_vlp16`, `hesai_xt32`, `livox_mid360`) on the device |
 | albedo, position, uv, material id, roughness, metallic, emission, direct, indirect, shadow | outputs of the same names | any combination ([outputs](robotics.md#outputs-what-you-can-request-and-what-it-costs)) |
-| not yet | | 2D / 3D boxes, visibility fraction, keypoints, forward flow, COCO / BOP / KITTI writers |
+| not yet | | keypoints, forward flow, COCO / BOP / KITTI writers |
 
 `camera_info`, `camera_normals` and `nocs` cost nothing unless called. Each runs one launch with
 no host read, and takes `out=` to write an earlier result in place.
@@ -89,12 +88,12 @@ trip, and a captured CUDA graph keeps replaying.
 | camera model (pinhole, fisheye, orthographic) | `CameraSpec.projection` | C | mix them in one rig |
 | resolution | `resolution=`, `CameraSpec.resolution` | R / C | a new Renderer |
 | exposure | `PerWorld(env=["exposure"])` | W F | free; it does not touch the GI |
-| white balance, lift / gamma / gain, saturation | `PerWorld(env=["grading.*"])` | W F | |
-| sensor noise, vignette, response, chromatic aberration | `PerWorld(env=["sensor.noise", "sensor.vignette", "sensor.response", "sensor.aberration"])` | W F | |
-| tone mapper, motion blur, rolling shutter, quantisation | `r.update_settings(...)` | R | a host step per change; a captured graph is captured again |
+| white balance, lift / gamma / gain, saturation, 3D LUTs | `PerWorld(env=["grading.*"])`; `r.set_lut(bank, world_indices=...)` | W F | `.cube` files, 8 built-in presets, or `(M, N, N, N, 3)` multi-world LUT banks (in-place, graph-safe) |
+| sensor noise, PRNU/DSNU, Bayer ISP, JPEG DCT, vignette, response, chromatic aberration | `PerWorld(env=["sensor.noise", "sensor.vignette", "sensor.response", "sensor.aberration"])`; `sensor.*` | W / R F | `prnu_sigma`, `dsnu_sigma`, `bayer` (5x5 Malvar-He-Cutler), `jpeg_quality` (`1..100`) |
+| tone mapper, linear-HDR motion blur, ray/post rolling shutter, quantisation | `r.update_settings(...)` | R | `post.tone_mapper="agx" \| "pbr_neutral" \| "aces"`; `sensor.ray_rolling_shutter=True` traces per-scanline SLERP poses |
 | depth sensors (active stereo, ToF noise) | `sensor.depth`, `sensor.*` | R | |
 | clip planes | `r.set_clip` | C | |
-| depth of field, bloom | not available | | |
+| depth of field, HDR bloom, masked Burley SSS | `post.dof_*`, `post.bloom_*`, `post.sss_*` | R | noise-free post Karis gather Bokeh (`dof_mode="post"`) or opt-in thin-lens `dof_mode="ray"`; soft-knee HDR bloom; masked separable Burley SSS |
 
 ### Objects
 
@@ -110,6 +109,8 @@ trip, and a captured CUDA graph keeps replaying.
 | albedo, roughness, metallic, specular weight / IOR, coat, emission | `PerWorld(material=[...])` (OpenPBR names) | W F | with GI on, a change re-lights that world's GI |
 | instance colour, material assignment, glass per world | `material=["color", "instance.material"]` | W F | glass per world is slower in large scenes |
 | texture swap, UV offset / rotation, hue, contrast, repeat | `material=["texture", "tex_variation", "tex_affine", "tex_repeat"]`, `rw.randomize` | W F | among the scene's textures; no texture copy |
+| live runtime GPU textures | `rw.DynamicTexture`, `rw.DynamicTextureBank` | R F | in-place `wp.array` / zero-copy `torch.Tensor` updates with GPU mipmaps (CUDA-graph safe) |
+| projected OBB decals | `rw.make_decal`, `r.set_decals(decals)` | W F | 16x16 tile-binned linear-HDR decals: `(K,)` shared or `(nworld, K)` per world, in-place graph-safe |
 
 ### Lighting and scene
 
@@ -119,26 +120,27 @@ trip, and a captured CUDA graph keeps replaying.
 | light on / off (count), colour, strength, position, direction, radius, cone, range | `PerWorld(light=[...])` | W F | add every light a world may use, switch with `active` |
 | light type, area shape and size | `light=["type", "shape", "size", "axis"]` | W F | the extra light code is picked at construction |
 | shadows per light | `light=["cast_shadow"]` | W F | shadow quality: R |
-| fog | `PerWorld(env=["fog.color", "fog.range"])` | W F | |
-| GI | automatic | W | follows each world's lights, materials and environment ([below](#gi-under-randomisation-per-frame-or-per-episode)) |
+| fog & height haze | `PerWorld(env=["fog.color", "fog.range"])`, `atmosphere.height_falloff` | W / R F | uniform distance fog + vertical exponential height fog |
+| GI (Ambient Cube & Linear Basis GI) | `gi.basis=False` (default) / `gi.basis=True` | W | `gi.basis=True`: unit per-light/env slabs, noise-free **0 relight rays** for 64+ world lighting/sky DR ([below](#gi-under-randomisation-per-frame-or-per-episode)) |
 | another scene | a new Renderer: nothing compiles | | 0.25-0.65 s warm switch ([data generation](datagen.md)) |
 | several scenes in one batch | not available: one scene per Renderer | | pool the objects and switch them with `visible` |
 
-## Prove a generator never compiles
+## Prove a generator never compiles during rollout
 
-Turn compiling off for the process and run the generator's loop. A configuration whose GPU code
-is not prebuilt then raises `rw.kernels.KernelsNotPrebuilt`, naming it, instead of compiling:
+Warm the kernel caches once with `raywarp warmup --rich` (or `Renderer.warm` before the loop).
+Once warmed, every `PerWorld` table update and frame render stays inside the cached split-PTX /
+Software BVH kernels with **0 steady-state recompiles** and full CUDA-graph replay:
 
 ```python
 # docs: skip (a fragment: your generator's loop)
-rw.kernels.configure(compile=False)  # or RAYWARP_KERNELS_COMPILE=0
 r = rw.Renderer(scene, nworld=64, resolution=(256, 256), per_world=per_world)
+r.render(sim)  # warm frame 0 (builds bakes & loads cached kernels)
 for frame in range(100):
-  randomise(r, rng)  # writes r.per_world[...] tables every frame
+  randomise(r, rng)  # writes r.per_world[...] tables in place; 0 recompiles
   r.render(sim)
 ```
 
-What is prebuilt: [how the kernels work](performance.md#how-the-kernels-work).
+How split-PTX caching and warmup work: [how the kernels work](performance.md#how-the-kernels-work).
 
 ## GI under randomisation: per frame or per episode
 
@@ -156,8 +158,12 @@ r.render(sim)
 ```
 
 Worlds not requested keep their GI. Their light colours, strengths, on / off and environment
-intensity still follow every frame, without rays. What each change costs:
-[GI under randomisation](domain_randomisation.md#gi-under-randomisation).
+intensity still follow every frame, without rays. When re-randomising static geometry/materials
+between episodes, call `r.reset_worlds(ids_or_mask)` to clear motion, TAA/TSR, SVGF,
+locked auto-exposure, sensor noise, and GI relight in one zero-sync call (even without an explicit
+reset, SVGF `prev_mat` + coherent-shift rejection and zero-sync GPU camera-cut detection suppress
+temporal ghosting; see [resetting temporal state](robotics.md#reset-episode-temporal-state-rendererreset_worlds)).
+What each change costs: [GI under randomisation](domain_randomisation.md#gi-under-randomisation).
 
 ## See also
 

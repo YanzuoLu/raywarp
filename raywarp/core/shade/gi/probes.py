@@ -30,17 +30,19 @@ clamps to the float16 range (`cube.MAP_MAX`), so the maps always stay finite.
 
 from __future__ import annotations
 
-from typing import Final
+from typing import Final, Protocol
 
 import warp as wp
 
 from raywarp.core.kernels.abi.tables import table_row
+from raywarp.core.kernels.generic import device_generic
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.shade.gi import cube as cube_lib
 from raywarp.core.shade.gi.atlas import Atlas, tile_uv
 from raywarp.core.shade.materials.octahedral import oct_decode, oct_encode
+from raywarp.core.shade.materials.texture import tex2d_f2, tex2d_f4, tex3d_f4
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"enable_backward": False, "max_unroll": 0})
 
 # Octahedral map resolutions (interior texels per side; RTXGI: 6 and 14).
 IRR_TEXELS: Final = 6
@@ -63,12 +65,17 @@ class RelightField:
   """Per-world tint of a shared volume's irradiance (continuous domain randomisation:
   `relight.Relight`): a coarse grid of cells over the probe box, each world's RGB ratio of its
   probe-ray radiance to the shared bake's in each cell, per axis direction (an ambient cube: the
-  cosine lobes about +x, -x, +y, -y, +z, -z, blended by the squared normal like `cube.ambient`).
+  cosine lobes about +x, -x, +y, -y, +z, -z, blended by the squared normal like `cube.ambient`),
+  plus an optional additive GI delta (`delta`) for dark-to-lit / hue-rotated channels where the
+  shared reference was dark.
 
   Attributes:
     texture: the ratios minus 1 (float16 rgb; 0 filters to exactly 0: an untinted world reads
       exactly 1), one slab of (cz, cy, cx) cells per (world, face) (slab world x 6 + face), tiled
       like the ambient cube (`cube.layout`), filtered trilinearly.
+    delta: additive irradiance delta in map units (E / pi x `Volume.scale`, float16 rgb, same
+      slab layout as `texture`), non-zero only where a reference channel was dark.
+    has_delta: 1 when `delta` holds additive entries, 0 otherwise (skips delta fetches).
     rows: worlds of the texture (0: no tint: a shared or grouped volume).
     origin: corner of cell (0, 0, 0) [m].
     inv_cell: inverse cell size per axis [1/m].
@@ -77,6 +84,8 @@ class RelightField:
   """
 
   texture: wp.Texture3D
+  delta: wp.Texture3D
+  has_delta: int
   rows: int
   origin: wp.vec3
   inv_cell: wp.vec3
@@ -88,7 +97,10 @@ def no_relight(device: wp.Device) -> RelightField:
   """The field of a volume without per-world tint."""
   field = RelightField()
   texels = wp.zeros((1, 1, 1, 4), dtype=wp.float16, device=device)
-  field.texture = bake_cache.register_texture(cube_lib.texture3d(texels, linear=True), "gi-relight:none")
+  zero = bake_cache.register_texture(cube_lib.texture3d(texels, linear=True), "gi-relight:none")
+  field.texture = zero
+  field.delta = zero
+  field.has_delta = 0
   field.rows = 0
   field.origin = wp.vec3(0.0)
   field.inv_cell = wp.vec3(1.0)
@@ -109,6 +121,23 @@ def relight_texel(
 
 
 @wp.func(inline=True)
+def _relit_tex(
+  # Model:
+  tex: wp.Texture3D,
+  field: RelightField,
+  # In:
+  q: wp.vec3,
+  slab: int,
+) -> wp.vec3:
+  """Trilinear sample of `tex` slab `slab` at cell coordinates q (`cube.fetch`'s snapping)."""
+  at = relight_texel(field, slab)
+  y = float(at[0]) + cube_lib.snap(wp.clamp(q[1], 0.5, float(field.counts[1]) - 0.5))
+  z = float(at[1]) + cube_lib.snap(wp.clamp(q[2], 0.5, float(field.counts[2]) - 0.5))
+  v = tex3d_f4(tex, cube_lib.snap(q[0]), y, z)
+  return wp.vec3(v[0], v[1], v[2])
+
+
+@wp.func(inline=True)
 def _relit_face(
   # Model:
   field: RelightField,
@@ -118,11 +147,68 @@ def _relit_face(
 ) -> wp.vec3:
   """Trilinear ratio - 1 of slab `slab` at cell coordinates q (`cube.fetch`'s snapping: the
   filter weights do not depend on where the slab lies)."""
-  at = relight_texel(field, slab)
-  y = float(at[0]) + cube_lib.snap(wp.clamp(q[1], 0.5, float(field.counts[1]) - 0.5))
-  z = float(at[1]) + cube_lib.snap(wp.clamp(q[2], 0.5, float(field.counts[2]) - 0.5))
-  v = wp.texture_sample(field.texture, wp.vec3(cube_lib.snap(q[0]), y, z), dtype=wp.vec4)
-  return wp.vec3(v[0], v[1], v[2])
+  return _relit_tex(field.texture, field, q, slab)
+
+
+@wp.func
+def _relit_wall_coords(
+  # Model:
+  field: RelightField,
+  cube: cube_lib.Cube,
+  # In:
+  point: wp.vec3,
+  outward: wp.vec3,
+) -> wp.vec3:
+  """Wall-clamped `RelightField` cell coordinates for `point` using SVOPP plane clamping (smooth,
+  zero hard-snapping discontinuity)."""
+  cq, _q_surf = cube_lib.svopp_bias_point(cube, point, outward)
+  p = cube.origin + wp.cw_div(cq, cube.inv_cell)
+  q = wp.cw_mul(p - field.origin, field.inv_cell)
+  return wp.vec3(
+    wp.clamp(q[0], 0.5, float(field.counts[0]) - 0.5),
+    wp.clamp(q[1], 0.5, float(field.counts[1]) - 0.5),
+    wp.clamp(q[2], 0.5, float(field.counts[2]) - 0.5),
+  )
+
+
+@wp.struct
+class GiExtras:
+  """Auxiliary GI device tables stored behind a 1-element device array (`Volume.extras`) to keep
+  OptiX launch parameters compact.
+
+  Attributes:
+    ao: (nz, ny, nx, 8) uint8 directional contact occlusion per cube face (`cube.ao`), sampled
+      along reflection vector `R` for macro specular occlusion.
+    has_ao: 1 when `ao` holds valid directional occlusion data.
+    basis_texture: linear-filtered 3D texture of `nbasis` x 6 ambient-cube basis slabs sharing
+      `Volume.cube.walls` (`gi/basis.py`).
+    basis_tiles: slabs per texture depth row of `basis_texture`.
+    basis_weights: (1 or nworld, nbasis) per-world linear RGB weights `c_{w,k}`.
+    nbasis: number of basis groups (0..8).
+    basis_active: 1 when linear basis GI is active (exact linear combination, 0 relight rays).
+  """
+
+  ao: wp.array4d[wp.uint8]
+  has_ao: int
+  basis_texture: wp.Texture3D
+  basis_tiles: int
+  basis_weights: wp.array2d[wp.vec3]
+  nbasis: int
+  basis_active: int
+
+
+def no_extras(device: wp.Device) -> wp.array[GiExtras, [int]]:
+  """Placeholder 1-element `GiExtras` array on `device` (no macro AO, no basis GI)."""
+  ex = GiExtras()
+  ex.ao = wp.full((1, 1, 1, 8), 255, dtype=wp.uint8, device=device)
+  ex.has_ao = 0
+  texels = wp.zeros((1, 1, 1, 4), dtype=wp.float16, device=device)
+  ex.basis_texture = bake_cache.register_texture(cube_lib.texture3d(texels, linear=True), "gi-basis:none")
+  ex.basis_tiles = 1
+  ex.basis_weights = wp.zeros((1, 1), dtype=wp.vec3, device=device)
+  ex.nbasis = 0
+  ex.basis_active = 0
+  return wp.array([ex], dtype=GiExtras, device=device)
 
 
 @wp.struct
@@ -170,6 +256,40 @@ class Volume:
   distance_tiles: int
   cube: cube_lib.Cube
   relight: RelightField
+  extras: wp.array1d[GiExtras]
+
+
+class VolumeFields(Protocol):
+  """Minimal runtime GI volume fields read by shading (`Volume` / `RenderVolume`)."""
+
+  spacing: wp.vec3
+  scale: float
+  world_group: wp.array1d[wp.int32]
+  cube: cube_lib.Cube
+  relight: RelightField
+
+
+@wp.struct
+class RenderVolume:
+  """Slim render-only GI volume embedded in inline OptiX launch params (`-376 B` vs `Volume`:
+  omits bake-only probe grid atlases, probe arrays, and `extras`)."""
+
+  spacing: wp.vec3
+  scale: float
+  world_group: wp.array1d[wp.int32]
+  cube: cube_lib.Cube
+  relight: RelightField
+
+
+def render_volume_from(vol: Volume) -> RenderVolume:
+  """Extracts the render-only ambient-cube & relight fields from `vol`."""
+  rv = RenderVolume()
+  rv.spacing = vol.spacing
+  rv.scale = vol.scale
+  rv.world_group = vol.world_group
+  rv.cube = vol.cube
+  rv.relight = vol.relight
+  return rv
 
 
 def attach(vol: Volume, irradiance: Atlas, distance: Atlas) -> None:
@@ -197,6 +317,7 @@ def empty_volume(device: wp.Device) -> Volume:
   attach(vol, Atlas(1, 1, 4, device), Atlas(1, 1, 2, device))
   vol.cube = cube_lib.CubeTexture((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), (1, 1, 1), 1, device).struct
   vol.relight = no_relight(device)
+  vol.extras = no_extras(device)
   return vol
 
 
@@ -224,7 +345,7 @@ def _sample_irradiance(
   """Bilinear irradiance of map row `row` at octahedral coordinates `uv` (map units; one atlas
   fetch)."""
   at = tile_uv(uv, row, wp.static(IRR_TEXELS), vol.irradiance_tiles)
-  return wp.texture_sample(vol.irradiance_atlas, at, dtype=wp.vec4)
+  return tex2d_f4(vol.irradiance_atlas, at[0], at[1])
 
 
 @wp.func(inline=True)
@@ -238,7 +359,7 @@ def _sample_distance(
   """Bilinear distance moments [m, m^2] of `probe` towards d (one atlas fetch; stored in units of
   the max distance)."""
   at = tile_uv(oct_encode(d), probe, wp.static(DIST_TEXELS), vol.distance_tiles)
-  m = wp.texture_sample(vol.distance_atlas, at, dtype=wp.vec2)
+  m = tex2d_f2(vol.distance_atlas, at[0], at[1])
   return wp.vec2(m[0] * vol.max_distance, m[1] * vol.max_distance * vol.max_distance)
 
 
@@ -367,19 +488,23 @@ def _weight(
   if vol.active[probe] == 0 or (sight >> k) & 1 == 0:
     return probe, 0.0, 0.0
   ppos = probe_position(vol, probe)
-  to_probe = wp.normalize(ppos - point)
+  raw_to_probe = ppos - point
+  raw_dist = wp.length(raw_to_probe)
+  to_probe = wp.where(raw_dist > 1.0e-6, raw_to_probe / wp.max(raw_dist, 1.0e-6), normal)
   biased_to_probe = ppos - biased
   dist = wp.length(biased_to_probe)
-  # Smooth backface: probes behind the surface count less (but never zero, against holes).
-  wrap = (wp.dot(to_probe, normal) + 1.0) * 0.5
-  w = wrap * wrap + wp.static(_WRAP_FLOOR)
+  # CRCGI horizon-gated merge: smooth ramp above MergeHorizon (-0.35) with 0.08 fallback floor
+  # (2.5x less behind-surface leak than 0.20 while preserving grazing alcove probe weights).
+  cos_h = wp.dot(to_probe, normal)
+  t_h = wp.clamp((cos_h + 0.35) * wp.static(1.0 / 1.35), 0.0, 1.0)
+  w = t_h * t_h + 0.08
   # Chebyshev visibility from the probe's distance moments towards the point.
   moments = _sample_distance(vol, probe, -biased_to_probe / wp.max(dist, 1.0e-6))
   chebyshev = float(1.0)
   if dist > moments[0]:
     variance = wp.abs(moments[0] * moments[0] - moments[1])
     v = dist - moments[0]
-    chebyshev = variance / (variance + v * v)
+    chebyshev = variance / wp.max(variance + v * v, 1.0e-12)
     chebyshev = chebyshev * chebyshev * chebyshev
   w *= wp.max(wp.static(_CHEBYSHEV_FLOOR), chebyshev)
   w = wp.max(w, 1.0e-6)
@@ -403,6 +528,42 @@ def group_row(
 
 
 @wp.func
+def _basis_irradiance(
+  # Model:
+  cube: cube_lib.Cube,
+  scale: float,
+  ex: GiExtras,
+  # In:
+  worldid: int,
+  point: wp.vec3,
+  normal: wp.vec3,
+  outward: wp.vec3,
+) -> wp.vec4:
+  """Exact per-world linear combination of up to 8 basis ambient-cube slabs sharing
+  `vol.cube.walls` and `vol.cube.svopp`: sum_k c_{w,k} * B_k(x, n) with 0 fetches for inactive
+  basis groups."""
+  c0, t, mask = cube_lib.svopp_prepare(cube, point, outward)
+  wrow = table_row(worldid, ex.basis_weights.shape[0])
+  rgb = wp.vec3(0.0)
+  sky = float(0.0)
+  sky_read = bool(False)
+  for k in range(ex.nbasis):
+    w = ex.basis_weights[wrow, k]
+    is_last = k == ex.nbasis - 1
+    if w[0] == 0.0 and w[1] == 0.0 and w[2] == 0.0 and not (is_last and not sky_read):
+      continue
+    b = cube_lib.ambient_from_texture(
+      ex.basis_texture, ex.basis_tiles, cube, k * wp.static(cube_lib.FACES), c0, t, mask, normal
+    )
+    rgb += wp.cw_mul(w, wp.vec3(b[0], b[1], b[2]))
+    if not sky_read or is_last:
+      sky = b[3]
+      sky_read = True
+  inv = 1.0 / scale
+  return wp.vec4(rgb[0] * inv, rgb[1] * inv, rgb[2] * inv, sky)
+
+
+@wp.func
 def irradiance(
   # Model:
   vol: Volume,
@@ -414,21 +575,25 @@ def irradiance(
 ) -> wp.vec4:
   """(E / pi, sky visibility) at `point` of world `worldid` for the hemisphere around unit
   `normal` (the shading normal; `outward`: the geometric normal the lookup is offset along), from
-  the ambient-cube texture (camera, reflection and probe-ray hits: `cube.ambient`), times the
-  world's tint (`relit`).
+  the ambient-cube texture (or linear basis slabs when active), times the world's tint (`relit`).
 
   E / pi multiplies a Lambertian albedo directly (the split-sum diffuse ambient's units).
   """
+  if vol.extras.shape[0] > 0:
+    ex = vol.extras[0]
+    if ex.basis_active != 0 and vol.relight.rows == 0:
+      return _basis_irradiance(vol.cube, vol.scale, ex, worldid, point, normal, outward)
   group = vol.world_group[table_row(worldid, vol.world_group.shape[0])]
   e = _unscale(vol, cube_lib.ambient(vol.cube, group, point, normal, outward))
-  k = relit(vol.relight, worldid, point, normal)
-  return wp.vec4(e[0] * k[0], e[1] * k[1], e[2] * k[2], e[3])
+  k, d = relit_pair(vol, worldid, point, normal, outward)
+  return wp.vec4(e[0] * k[0] + d[0], e[1] * k[1] + d[1], e[2] * k[2] + d[2], e[3])
 
 
 @wp.func
-def beyond(
+@device_generic
+def beyond[V: VolumeFields](
   # Model:
-  vol: Volume,
+  vol: V,
   # In:
   point: wp.vec3,
 ) -> float:
@@ -467,6 +632,70 @@ def relit(
   return wp.vec3(1.0) + dx * (normal[0] * normal[0]) + dy * (normal[1] * normal[1]) + dz * (normal[2] * normal[2])
 
 
+@wp.func(inline=True)
+@device_generic
+def relit_pair_at[V: VolumeFields](
+  # Model:
+  vol: V,
+  # In:
+  worldid: int,
+  cq: wp.vec3,
+  normal: wp.vec3,
+) -> tuple[wp.vec3, wp.vec3]:
+  """(multiplicative ratio, additive E / pi delta) for world `worldid` at precomputed cube texel
+  coordinates `cq` around unit `normal` (zero redundant `svopp`/`walls` loads; returns `(1, 0)`
+  with zero texture fetches when `vol.relight.rows == 0`)."""
+  field = vol.relight
+  if field.rows == 0:
+    return wp.vec3(1.0), wp.vec3(0.0)
+  first = (worldid % field.rows) * 6
+  cube = vol.cube
+  p = cube.origin + wp.cw_div(cq, cube.inv_cell)
+  q_raw = wp.cw_mul(p - field.origin, field.inv_cell)
+  q = wp.vec3(
+    wp.clamp(q_raw[0], 0.5, float(field.counts[0]) - 0.5),
+    wp.clamp(q_raw[1], 0.5, float(field.counts[1]) - 0.5),
+    wp.clamp(q_raw[2], 0.5, float(field.counts[2]) - 0.5),
+  )
+  fx = first + wp.where(normal[0] >= 0.0, 0, 1)
+  fy = first + wp.where(normal[1] >= 0.0, 2, 3)
+  fz = first + wp.where(normal[2] >= 0.0, 4, 5)
+  nx2 = normal[0] * normal[0]
+  ny2 = normal[1] * normal[1]
+  nz2 = normal[2] * normal[2]
+  dx = _relit_tex(field.texture, field, q, fx)
+  dy = _relit_tex(field.texture, field, q, fy)
+  dz = _relit_tex(field.texture, field, q, fz)
+  ratio = wp.vec3(1.0) + dx * nx2 + dy * ny2 + dz * nz2
+  delta = wp.vec3(0.0)
+  if field.has_delta != 0:
+    ax = _relit_tex(field.delta, field, q, fx)
+    ay = _relit_tex(field.delta, field, q, fy)
+    az = _relit_tex(field.delta, field, q, fz)
+    delta = (ax * nx2 + ay * ny2 + az * nz2) / vol.scale
+  return ratio, delta
+
+
+@wp.func
+def relit_pair(
+  # Model:
+  vol: Volume,
+  # In:
+  worldid: int,
+  point: wp.vec3,
+  normal: wp.vec3,
+  outward: wp.vec3,
+) -> tuple[wp.vec3, wp.vec3]:
+  """(multiplicative ratio, additive E / pi delta) for world `worldid` at `point` around unit
+  `normal`, using wall-aware cell coordinates (`_relit_wall_coords`). Returns `(1, 0)` with zero
+  texture fetches when `vol.relight.rows == 0`."""
+  field = vol.relight
+  if field.rows == 0:
+    return wp.vec3(1.0), wp.vec3(0.0)
+  cq, _q_surf = cube_lib.svopp_bias_point(vol.cube, point, outward)
+  return relit_pair_at(vol, worldid, cq, normal)
+
+
 @wp.func
 def lookup(
   # Model:
@@ -495,7 +724,8 @@ def lookup(
   base, alpha = probe_cell(vol, cell_point)
   # Every probe's irradiance is read towards the normal: one octahedral encoding for the 8 probes.
   uv = oct_encode(normal)
-  for k in range(8):
+  ncorners = int(8)
+  for k in range(ncorners):
     probe, w, seen = _weight(vol, point, normal, biased, base, alpha, k, sight)
     if w > 0.0:
       total += _sample_irradiance(vol, first_row + probe, uv) * w

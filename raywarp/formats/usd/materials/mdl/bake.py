@@ -21,7 +21,6 @@ functions), and looked up before the SDK compiles a baker (the costly step).
 from __future__ import annotations
 
 import dataclasses
-import functools
 import hashlib
 import json
 import math
@@ -39,7 +38,8 @@ from raywarp.formats.usd.materials.mdl.keys import Lookups
 from raywarp.formats.usd.materials.mdl.values import WORLD_SET, UnsupportedError, UvMap
 from raywarp.scene.images import colorspace, files
 from raywarp.scene.images import decode as imaging
-from raywarp.scene.model.types import UV_SET_WORLD, ImageId
+from raywarp.scene.images.mips import linear_to_srgb_u8
+from raywarp.scene.model.types import UV_SET_WORLD, ImageId, Json
 
 if TYPE_CHECKING:
   from concurrent.futures import Executor
@@ -64,8 +64,7 @@ _PROBE: Final = 13
 # Texels per period the finest world lookup keeps at least in a world-window bake: a quarter of
 # the 1024 training target, the density of a 256 px texture tiled at its own period.
 MIN_FINE_TEXELS: Final = 256
-_KEY_VERSION: Final = "sdk3"
-_SRGB_STEPS: Final = 65536
+_KEY_VERSION: Final = "sdk1"
 _EPS: Final = 1e-6
 _IDENTITY_ROWS: Final = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
 
@@ -124,6 +123,8 @@ class Bakes:
   jobs: dict[tuple[Dag, str, str, bool], _Job] = dataclasses.field(default_factory=dict)
   # The bakes whose SDK texels held NaN / inf (stored as 0; the field reports them).
   nonfinite: set[str] = dataclasses.field(default_factory=set)
+  # Optional shared file-stat cache (`memo.Stats.taken`) reused across `_key()` calls.
+  stat_cache: dict[str, list[Json]] | None = None
 
   def forget(self, dag: Dag) -> None:
     """Drops the jobs of a mapped material's reader (they keep it alive)."""
@@ -160,13 +161,15 @@ def domain(lookups: Lookups, frame: StageFrame, limit: int | None) -> Domain:
   cap = min(limit or PROCEDURAL_SIZE, PROCEDURAL_SIZE)
   maps, side = lookups.maps or frozenset(), max(lookups.sizes, default=0)
   tiled = None if lookups.uv_read or lookups.maps is None else _tiling(maps)
-  read = rows_of(tiled[0], frame) if tiled is not None else None
-  if tiled is not None and read is not None:
-    return Domain(_window(tiled[0]), read[0], read[1], min(side * tiled[1] or PROCEDURAL_SIZE, cap), exact=True)
+  tiled_uv = None if tiled is None else _positive_uv(tiled[0])
+  read = rows_of(tiled_uv, frame) if tiled_uv is not None else None
+  if tiled is not None and tiled_uv is not None and read is not None:
+    return Domain(_window(tiled_uv), read[0], read[1], min(side * tiled[1] or PROCEDURAL_SIZE, cap), exact=True)
   cover = None if lookups.maps is None else _world_cover(maps, cap)
-  read = rows_of(cover[0], frame) if cover is not None else None
-  if cover is not None and read is not None:
-    return Domain(_window(cover[0]), read[0], read[1], min(side * cover[1] or PROCEDURAL_SIZE, cap), exact=False)
+  cover_uv = None if cover is None else _positive_uv(cover[0])
+  read = rows_of(cover_uv, frame) if cover_uv is not None else None
+  if cover is not None and cover_uv is not None and read is not None:
+    return Domain(_window(cover_uv), read[0], read[1], min(side * cover[1] or PROCEDURAL_SIZE, cap), exact=False)
   tiling = max((abs(x) for uv in maps for x in (uv.rows[0], uv.rows[4])), default=1.0)
   size = min(max(PROCEDURAL_SIZE, side * math.ceil(max(tiling, 1.0))), cap)
   identity = all(uv.uv_set >= 0 and uv.rows == (1.0, 0.0, 0.0, 0.0, 1.0, 0.0) for uv in maps)
@@ -176,10 +179,24 @@ def domain(lookups: Lookups, frame: StageFrame, limit: int | None) -> Domain:
   return Domain((0.0, 1.0, 0.0, 1.0), uv_set, _IDENTITY_ROWS, size, exact, position=position)
 
 
+def _positive_uv(uv: UvMap) -> UvMap:
+  """Canonicalizes axis-aligned `uv` to positive `(a, e)` so baked SDK windows keep `min < max`
+  without double-flipping V-flipped or U-flipped coordinates."""
+  a, b, c, d, e, f = uv.rows
+  if a < 0.0:
+    a, c = -a, 1.0 - c
+  if e < 0.0:
+    e, f = -e, 1.0 - f
+  return UvMap(uv.uv_set, (a, b, c, d, e, f))
+
+
 def _window(uv: UvMap) -> tuple[float, float, float, float]:
-  """The SDK texture-space window that axis-aligned map `uv` sends to [0, 1]^2."""
+  """The SDK texture-space window `(min_u, max_u, min_v, max_v)` that axis-aligned map `uv` sends
+  to `[0, 1]^2`, always ordered with `min_u <= max_u` and `min_v <= max_v`."""
   a, _, c, _, e, f = uv.rows
-  return (-c / a, (1.0 - c) / a, -f / e, (1.0 - f) / e)
+  u0, u1 = -c / a, (1.0 - c) / a
+  v0, v1 = -f / e, (1.0 - f) / e
+  return (min(u0, u1), max(u0, u1), min(v0, v1), max(v0, v1))
 
 
 def _world_cover(maps: frozenset[UvMap], cap: int) -> tuple[UvMap, int] | None:
@@ -230,12 +247,19 @@ def stored(kind: Kind, x: Texels) -> Texels:
 def _bake(api: sdk.Api, baker: st.IBaker, window: tuple[float, float, float, float], size: int) -> Texels | None:
   """`baker` over `window` at size x size texels, row 0 at the top (None when it fails)."""
   canvas = api.images.create_canvas(baker.get_pixel_type(), size, size)
+  if canvas is None or not sdk.valid(canvas):
+    return None
   if baker.bake_texture(canvas, *window, 0.0, 1) != 0:
     return None
   tile = canvas.get_tile()
+  if tile is None or not sdk.valid(tile):
+    return None
+  raw = tile.get_data_numpy()
+  if raw is None:
+    return None
   # The SDK view borrows tile storage. Even a flipped 1x1 view is contiguous, so
   # ascontiguousarray can leave it borrowed after the local SDK handles are released.
-  view = tile.get_data_numpy().reshape(size, size, -1)[::-1]
+  view = raw.reshape(size, size, -1)[::-1]
   return np.array(view, dtype=np.float32, order="C", copy=True)
 
 
@@ -328,7 +352,7 @@ def _job(ctx: ShadeContext, dag: Dag, path: str, kind: Kind, bakes: Bakes, *, me
     lookups = keys.lookups(dag, path)
     dom = domain(lookups, ctx.frame, ctx.max_texture_size)
     gamuts = tuple(sorted(sp.value for sp in lookups.spaces if not colorspace.rec709_primaries(sp)))
-    key = _key(dag, path, dom, kind, mean=mean)
+    key = _key(dag, path, dom, kind, mean=mean, stat_cache=bakes.stat_cache)
     cached = None if bakes.directory is None or key is None else bakes.directory / "mdl" / f"{key}.npy"
     # An expression too large to key is baked once per read under a key of its own.
     unkeyed = f"unkeyed:{len(bakes.jobs)}"
@@ -376,7 +400,14 @@ def _finish(job: _Job, data: Stored) -> Baked:
   """The bake of a job's texels: a constant (one float64 texel), else texels (an emission's
   divided by their peak)."""
   if data.dtype == np.float64:
-    return Baked(domain=job.domain, key=job.key, const=tuple(float(x) for x in data.reshape(-1)), gamuts=job.gamuts)
+    vals = tuple(float(x) for x in data.reshape(-1))
+    if job.kind == "emission":
+      peak = max(vals, default=0.0)
+      if peak > 0.0:
+        vals = tuple(x / peak for x in vals)
+        return Baked(domain=job.domain, key=job.key, const=vals, peak=peak, gamuts=job.gamuts)
+      return Baked(domain=job.domain, key=job.key, const=vals, peak=0.0, gamuts=job.gamuts)
+    return Baked(domain=job.domain, key=job.key, const=vals, gamuts=job.gamuts)
   binary = job.kind == "scalar" and data.dtype == np.uint8 and not bool(((data > 0) & (data < 255)).any())
   peak = float(data.max()) if job.kind == "emission" else 1.0
   if peak > 0.0 and peak != 1.0:
@@ -386,32 +417,38 @@ def _finish(job: _Job, data: Stored) -> Baked:
 
 
 def _encode(values: Texels, kind: Kind) -> Stored:
-  """Stored texels: colors as 8-bit sRGB through a 16-bit table (the hot path), the others by
+  """Stored texels: colors as 8-bit sRGB through the shared 16-bit LUT, the others by
   `images.encode`."""
   if encoding(kind) != "srgb":
     return imaging.encode(values, encoding(kind), values.shape[2])
-  index = np.rint(np.clip(values, 0.0, 1.0) * float(_SRGB_STEPS - 1)).astype(np.int32)
-  return np.asarray(_srgb_table()[index], np.uint8).reshape(values.shape)
+  return np.asarray(linear_to_srgb_u8(values), np.uint8).reshape(values.shape)
 
 
-@functools.cache
-def _srgb_table() -> np.ndarray[[int], np.dtype[np.uint8]]:
-  """8-bit sRGB codes of `_SRGB_STEPS` linear values in [0, 1]."""
-  return imaging.encode(np.linspace(0.0, 1.0, _SRGB_STEPS, dtype=np.float32)[None, :, None], "srgb", 1).reshape(-1)
-
-
-def _key(dag: Dag, path: str, dom: Domain, kind: Kind, *, mean: bool) -> str | None:
+def _key(
+  dag: Dag, path: str, dom: Domain, kind: Kind, *, mean: bool, stat_cache: dict[str, list[Json]] | None = None
+) -> str | None:
   """The cache key of a bake: the expression's structure (constants, compounds and resources
   included), the domain, the kind and the stats of every texture file below it, read or not
   (None: an expression too large to key, a texture file that is missing)."""
   structure = keys.key(dag, path)
-  stats = []
+  stats: list[list[Json]] = []
   for file in sorted(keys.files(dag, path) | dag.modules):
+    if stat_cache is not None and file in stat_cache:
+      cached_stat = stat_cache[file]
+      if cached_stat[1] == -1:
+        return None
+      stats.append(cached_stat)
+      continue
     try:
       st_ = Path(files.container(file)).stat()  # a packaged texture: its package's
     except OSError:
+      if stat_cache is not None:
+        stat_cache[file] = [file, -1, -1]
       return None
-    stats.append([file, st_.st_mtime_ns, st_.st_size])
+    entry: list[Json] = [file, st_.st_mtime_ns, st_.st_size]
+    if stat_cache is not None:
+      stat_cache[file] = entry
+    stats.append(entry)
   text = json.dumps([BAKE_VERSION, _KEY_VERSION, sdk.version(), structure, dom.window, dom.size, kind, mean, stats])
   return hashlib.sha256(text.encode()).hexdigest() if structure else None
 

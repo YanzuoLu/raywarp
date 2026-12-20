@@ -11,8 +11,9 @@ Three kinds of event, from any thread (the renderer compiles in the background):
 
 Each one is also seen while it runs (`running`: what, on which thread, for how long, and the
 estimate of its kind: the median of this process's finished ones, OptiX's per-module estimate
-`nearby.ESTIMATE_S` before the first), so that a page can say what a blocked render thread waits
-for. The background warm's work is told apart by its threads (`Event.background`).
+`OPTIX_ESTIMATE_S` before the first), so that a page can say what a blocked render thread waits
+for. Background work (such as async OptiX module workers) is told apart by its threads
+(`Event.background`).
 
 `install` wraps Warp's module compile, raywarp's PTX compile and OptiX's module creation
 (`DeviceContext.module`) (Warp's is an internal method: the supported Warp range is pinned by the
@@ -32,8 +33,6 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Final, Literal, final
 
-from raywarp.core.build.variants import nearby
-
 if TYPE_CHECKING:
   from pathlib import Path
 
@@ -51,6 +50,8 @@ _MISS: Final = "Cache miss for key"
 MAX_EVENTS: Final = 1000
 # Durations kept per kind for the estimates.
 _HISTORY: Final = 32
+# Default estimate [s] for one OptiX module creation before the first finished module is timed.
+OPTIX_ESTIMATE_S: Final = 11.0
 # The thread name prefixes of background work (`Renderer.warm`'s pool and its OptiX module workers).
 BACKGROUND: Final = ("rw_warm", "rw_optix_modules")
 
@@ -71,7 +72,7 @@ class Event:
     kind: "kernel", "ptx", "optix_module" or "other" (module doc).
     name: the Warp module, the PTX cache key or the OptiX cache key.
     seconds: how long it took (0: not timed, an OptiX module created on a thread of OptiX's own).
-    background: done by the background warm (`BACKGROUND`), not for a frame or a command.
+    background: done on a background worker thread (`BACKGROUND`), not for a frame or a command.
   """
 
   seq: int
@@ -120,6 +121,11 @@ class CompileWatch:
     self._ids = itertools.count()
     self._threads = threading.local()  # the OptiX module creation running on this thread
     self._durations: dict[Kind, list[float]] = {k: [] for k in KINDS}
+    self._orig_warp_compile: Callable[..., bool] | None = None
+    self._orig_ptx_compile: Callable[..., bytes] | None = None
+    self._orig_optix_module: Callable[..., object] | None = None
+    self._optix_handler: OptixMisses | None = None
+    self._orig_optix_level: int | None = None
     self.installed = False
 
   def add(self, kind: Kind, name: str, seconds: float, *, back: bool | None = None) -> None:
@@ -157,13 +163,13 @@ class CompileWatch:
 
   def estimate(self, kind: Kind) -> float | None:
     """Seconds one compile or creation of `kind` takes: the median of this process's finished
-    ones, OptiX's per-module estimate before the first module (`nearby.ESTIMATE_S`, the default
-    tiers' family), None for a kernel or PTX compile before the first."""
+    ones, OptiX's per-module estimate before the first module (`OPTIX_ESTIMATE_S`), None for a
+    kernel or PTX compile before the first."""
     with self._lock:
       done = list(self._durations[kind])
     if done:
       return statistics.median(done)
-    return nearby.ESTIMATE_S["full"] if kind == "optix_module" else None
+    return OPTIX_ESTIMATE_S if kind == "optix_module" else None
 
   def running(self, older: float = 0.0) -> list[dict[str, object]]:
     """The compiles and creations running for longer than `older` seconds, as JSON objects (kind,
@@ -206,14 +212,45 @@ class CompileWatch:
     compile_module = getattr(warp_context.Module, "_compile", None)
     if compile_module is None:
       raise RuntimeError("this Warp release has no Module._compile: the viewer cannot observe kernel compiles")
+    self._orig_warp_compile = compile_module
     warp_context.Module._compile = self._wrap_kernel(compile_module)  # noqa: SLF001  # pyrefly: ignore[bad-assignment]  # a `*args` wrapper of the method
     self._install_ptx()
     self._install_optix()
     log = logging.getLogger("raywarp.optix")
-    log.addHandler(OptixMisses(self))
+    self._optix_handler = OptixMisses(self)
+    log.addHandler(self._optix_handler)
+    self._orig_optix_level = log.level
     if log.getEffectiveLevel() > logging.INFO:
       log.setLevel(logging.INFO)
     self.installed = True
+
+  def uninstall(self) -> None:
+    """Restores wrapped compile/OptiX hooks and removes the log handler (idempotent)."""
+    if not self.installed:
+      return
+    if self._orig_warp_compile is not None:
+      import warp._src.context as warp_context  # noqa: PLC0415
+
+      warp_context.Module._compile = self._orig_warp_compile  # noqa: SLF001
+      self._orig_warp_compile = None
+    if self._orig_ptx_compile is not None:
+      from raywarp.core.trace.optix import pipeline  # noqa: PLC0415
+
+      pipeline.PtxCompile._compile = staticmethod(self._orig_ptx_compile)  # noqa: SLF001
+      self._orig_ptx_compile = None
+    if self._orig_optix_module is not None:
+      from raywarp.core.trace.optix.context import DeviceContext  # noqa: PLC0415
+
+      DeviceContext.module = self._orig_optix_module  # pyrefly: ignore[bad-assignment]
+      self._orig_optix_module = None
+    log = logging.getLogger("raywarp.optix")
+    if self._optix_handler is not None:
+      log.removeHandler(self._optix_handler)
+      self._optix_handler = None
+    if self._orig_optix_level is not None:
+      log.setLevel(self._orig_optix_level)
+      self._orig_optix_level = None
+    self.installed = False
 
   def _wrap_kernel(self, compile_module: Callable[..., bool]):
     """Warp's module compile, recording each one that compiled (False: a cache or bundle hit)."""
@@ -244,15 +281,16 @@ class CompileWatch:
     from raywarp.core.trace.optix import pipeline  # noqa: PLC0415
 
     compile_ptx = pipeline.PtxCompile._compile  # noqa: SLF001
+    self._orig_ptx_compile = compile_ptx
     watch = self
 
-    def counted(module: wp.Module, arch: int, path: Path | None) -> bytes:
+    def counted(module: wp.Module, arch: int, path: Path | None, code: str) -> bytes:
       """`PtxCompile._compile`: the Warp compile inside it (none when another process stored the
       PTX meanwhile) is recorded as "ptx", named by the PTX key."""
       watch._inside_ptx.key = name = str(getattr(path, "stem", path))
       key = watch.begin("ptx", name)
       try:
-        return compile_ptx(module, arch, path)
+        return compile_ptx(module, arch, path, code)
       finally:
         watch._inside_ptx.key = None
         watch.end(key)
@@ -265,6 +303,7 @@ class CompileWatch:
     from raywarp.core.trace.optix.context import DeviceContext  # noqa: PLC0415
 
     create = DeviceContext.module
+    self._orig_optix_module = create
     watch = self
 
     @functools.wraps(create)

@@ -19,12 +19,17 @@ distribution, by importance sampling both (multiple importance sampling, balance
 from __future__ import annotations
 
 import argparse
+import os
 import time
+from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 from scipy.optimize import minimize
 
 MIN_ALPHA = 0.045**2  # brdf.MIN_PERCEPTUAL_ROUGHNESS squared
+# Floor on cos(theta_v) at the last grazing row (theta_v <= 89.43 deg, matching Heitz et al. 2016
+# fitLTC): keeps the grazing specular sliver well-sampled and M^-1 strictly well-conditioned.
+MIN_COS_V = 0.01
 
 
 def ggx_cos(v: np.ndarray, l: np.ndarray, alpha: float) -> tuple[np.ndarray, np.ndarray]:
@@ -87,9 +92,12 @@ def cosine_dirs(u: np.ndarray) -> np.ndarray:
 
 
 def ltc_matrix(p: np.ndarray, frame: np.ndarray) -> np.ndarray:
-  """M = frame @ [[a, 0, b], [0, c, 0], [d, 0, 1]] (frame: columns = average-direction basis)."""
-  a, b, c, d = p
-  return frame @ np.array([[a, 0.0, b], [0.0, c, 0.0], [d, 0.0, 1.0]])
+  """Canonical Heitz et al. 2016 3-DOF isotropic LTC matrix in the average-direction frame:
+  `M = frame @ [[a, 0, b], [0, c, 0], [0, 0, 1]]` (`d = 0` keeps the lobe's equatorial plane
+  strictly anchored to the average-direction hemisphere, preventing grazing-angle backward leak
+  into the camera hemisphere)."""
+  a, b, c = p
+  return frame @ np.array([[a, 0.0, b], [0.0, c, 0.0], [0.0, 0.0, 1.0]])
 
 
 def ltc_eval(minv: np.ndarray, det_minv: float, l: np.ndarray) -> np.ndarray:
@@ -111,7 +119,7 @@ def fit_cell(v: np.ndarray, alpha: float, u: np.ndarray, start: np.ndarray, fram
   cos_dirs = cosine_dirs(u)
 
   def error(p: np.ndarray) -> float:
-    if p[0] <= 1e-5 or p[2] <= 1e-5:
+    if p[0] <= 1e-4 or p[2] <= 1e-4:
       return 1e10
     m = ltc_matrix(p, frame)
     det = np.linalg.det(m)
@@ -132,7 +140,7 @@ def fit_cell(v: np.ndarray, alpha: float, u: np.ndarray, start: np.ndarray, fram
       err += float(np.mean(np.where(w > 0, np.abs(p_ltc - target) ** 3 / np.maximum(w, 1e-30), 0.0)))
     return err
 
-  res = minimize(error, start, method="Nelder-Mead", options={"xatol": 1e-5, "fatol": 1e-9, "maxiter": 400})
+  res = minimize(error, start, method="Nelder-Mead", options={"xatol": 1e-5, "fatol": 1e-9, "maxiter": 600})
   return res.x, norm, fresnel
 
 
@@ -147,50 +155,54 @@ def average_direction(v: np.ndarray, alpha: float, u: np.ndarray) -> np.ndarray:
   return avg / max(np.linalg.norm(avg), 1e-12)
 
 
+def _fit_roughness_column(args: tuple[int, int, int]) -> tuple[int, np.ndarray, np.ndarray]:
+  a_idx, n, samples = args
+  rng = np.random.default_rng(0)
+  u = rng.random((samples, 2))
+  rough = a_idx / (n - 1)
+  alpha = max(rough * rough, MIN_ALPHA)
+  minv_col = np.zeros((n, 4), np.float32)
+  mag_col = np.zeros((n, 2), np.float32)
+  start = np.array([max(alpha, 0.05), 0.0, max(alpha, 0.05)])
+  for t_idx in range(n):
+    x = t_idx / (n - 1)
+    cos_v = max(1.0 - x * x, MIN_COS_V)  # u = sqrt(1 - cos theta)
+    v = np.array([np.sqrt(1.0 - cos_v * cos_v), 0.0, cos_v])
+    avg = average_direction(v, alpha, u)
+    # Frame: x' = perpendicular to avg in the xz plane, z' = avg.
+    z = avg
+    xv = np.array([z[2], 0.0, -z[0]])
+    frame = np.stack([xv, np.array([0.0, 1.0, 0.0]), z], axis=1)
+    params, norm, fresnel = fit_cell(v, alpha, u, start, frame)
+    start = params
+    minv = np.linalg.inv(ltc_matrix(params, frame))
+    minv = minv / minv[2, 2]
+    entry = np.array([minv[0, 0], minv[0, 2], minv[1, 1], minv[2, 0]], np.float32)
+    if (entry[0] <= 0.0 or entry[2] <= 0.0 or not np.isfinite(entry).all()) and t_idx > 0:
+      entry = minv_col[t_idx - 1]
+    minv_col[t_idx] = entry
+    mag_col[t_idx] = [norm, fresnel]
+  return a_idx, minv_col, mag_col
+
+
 def main() -> None:
   p = argparse.ArgumentParser()
   p.add_argument("--out", required=True)
   p.add_argument("--size", type=int, default=64)
   p.add_argument("--samples", type=int, default=4096)
+  p.add_argument("--workers", type=int, default=min(16, os.cpu_count() or 1))
   args = p.parse_args()
   n = args.size
-  rng = np.random.default_rng(0)
-  u = rng.random((args.samples, 2))
   minv_table = np.zeros((n, n, 4), np.float32)  # (m00, m02, m11, m20) of M^-1 / M^-1[2, 2]
   mag_table = np.zeros((n, n, 2), np.float32)  # (norm, fresnel)
   t0 = time.perf_counter()
-  # Fit from smooth to rough... Heitz fits from rough (where M ~ identity) towards smooth.
-  prev_first = np.array([1.0, 0.0, 1.0, 0.0])  # each roughness row starts from the previous row's first fit
-  for a_idx in range(n - 1, -1, -1):
-    rough = a_idx / (n - 1)
-    alpha = max(rough * rough, MIN_ALPHA)
-    start = np.array([1.0, 0.0, 1.0, 0.0])
-    for t_idx in range(n):
-      x = t_idx / (n - 1)
-      cos_v = max(1.0 - x * x, 1e-4)  # u = sqrt(1 - cos theta)
-      v = np.array([np.sqrt(1.0 - cos_v * cos_v), 0.0, cos_v])
-      avg = average_direction(v, alpha, u)
-      # Frame: x' = perpendicular to avg in the xz plane, z' = avg.
-      z = avg
-      xv = np.array([z[2], 0.0, -z[0]])
-      frame = np.stack([xv, np.array([0.0, 1.0, 0.0]), z], axis=1)
-      if t_idx == 0:
-        start = prev_first
-      params, norm, fresnel = fit_cell(v, alpha, u, start, frame)
-      if t_idx == 0:
-        prev_first = params.copy()
-      start = params
-      minv = np.linalg.inv(ltc_matrix(params, frame))
-      minv = minv / minv[2, 2]
-      entry = np.array([minv[0, 0], minv[0, 2], minv[1, 1], minv[2, 0]], np.float32)
-      if entry[2] <= 0.0 and t_idx > 0:
-        # The most grazing views of smooth lobes (cos theta_v = 1e-4: the lobe a sliver at the
-        # horizon) fit flipped matrices (M^-1[2, 2] < 0: the normalisation turns the hemisphere
-        # over): keep the previous view angle's lobe there.
-        entry = minv_table[t_idx - 1, a_idx]
-      minv_table[t_idx, a_idx] = entry
-      mag_table[t_idx, a_idx] = [norm, fresnel]
-    print(f"roughness {rough:.3f} done ({time.perf_counter() - t0:.0f} s)", flush=True)
+  tasks = [(a_idx, n, args.samples) for a_idx in range(n - 1, -1, -1)]
+  with ProcessPoolExecutor(max_workers=args.workers) as pool:
+    for done, (a_idx, minv_col, mag_col) in enumerate(pool.map(_fit_roughness_column, tasks), 1):
+      minv_table[:, a_idx] = minv_col
+      mag_table[:, a_idx] = mag_col
+      if done % 8 == 0 or done == n:
+        print(f"fitted {done}/{n} roughness columns ({time.perf_counter() - t0:.1f} s)", flush=True)
   np.savez(args.out, minv=minv_table, mag=mag_table)
   print(f"wrote {args.out}")
 

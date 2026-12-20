@@ -16,11 +16,9 @@ from fixtures.conformance import module_loads
 
 import raywarp as rw
 from raywarp._base.named import replace_named
-from raywarp.core.build.variants import registers
 from raywarp.core.kernels.abi import output_layout as ol
 from raywarp.core.kernels.abi.output_layout import OutputLayout, layout_of
 from raywarp.core.outputs.render_outputs import Buffers, RenderOutputs
-from raywarp.core.trace.optix.supersample import hi_outputs
 from raywarp.scene.model.types import AlphaMode, Slot, TextureRef
 from raywarp.settings.fields import OutputKind
 
@@ -119,13 +117,16 @@ def test_shaded_and_geometry_outputs():
 
 
 def test_output_word_of_requests():
-  """The output word of a request: one store bit per output (the packed RGBA with every shaded
-  output but a three-channel color), the conventions, the float16 buffers at their bit."""
+  """The output word of a request: one store bit per output (the packed RGBA with every lit
+  output but a three-channel color; surface-only AOVs allocate no hidden RGBA buffer), the
+  conventions, the float16 buffers at their bit."""
   rgba = ol.OUT_RGBA
   assert layout_of(rw.Outputs.of("rgb")) == OutputLayout(bits=rgba)
   assert layout_of(rw.Outputs.of("rgb", "depth", "seg")) == OutputLayout(bits=rgba | ol.OUT_DEPTH | ol.OUT_SEG)
   assert layout_of(rw.Outputs.of("depth")) == OutputLayout(bits=ol.OUT_DEPTH)
-  assert layout_of(rw.Outputs.of("albedo")) == OutputLayout(bits=rgba | ol.OUT_ALBEDO)
+  assert layout_of(rw.Outputs.of("albedo")) == OutputLayout(bits=ol.OUT_ALBEDO)
+  assert layout_of(rw.Outputs.of("hdr")) == OutputLayout(bits=rgba | ol.OUT_HDR)
+  assert layout_of(rw.Outputs.of("direct")) == OutputLayout(bits=rgba | ol.OUT_DIRECT)
   # Semantic ids alone go into the seg buffer; with instance ids into their own.
   assert layout_of(rw.Outputs.of("semantic")) == OutputLayout(bits=ol.OUT_SEG | ol.OUT_SEG_SEMANTIC)
   assert layout_of(rw.Outputs.of("seg", "semantic")) == OutputLayout(bits=ol.OUT_SEG | ol.OUT_SEMANTIC)
@@ -202,13 +203,14 @@ def test_lighting_split_sums_to_hdr(scene, device):
   """direct + indirect + emission = hdr at spp 1 on opaque surfaces without fog; the emissive
   sphere's emission is non-zero, the box's zero; direct is zero in the box's shadow."""
   outputs = rw.Outputs.of("rgb", "hdr", "direct", "indirect", "emission", "seg", "shadow")
-  # The emissive sphere is a mirror too (its reflectance is its specular F0): emission unattenuated.
-  xml = XML.replace('emission="2"', 'emission="2" reflectance="0.5"')
+  # The emissive sphere is metallic/smooth too: reflections trace it while emission stays
+  # unattenuated.
+  xml = XML.replace('emission="2"', 'emission="2" metallic="1" roughness="0.1"')
   with wp.ScopedDevice(device):
     # No headlight: the sun is the only direct light.
     s = scene(xml, cam_res=RES, outputs=outputs, **{"aa.spp": 1, "lighting.camera_light": False, "reflections.enabled": True})
     s.render()
-    assert s.r.features.reflection
+    assert s.r.features.glossy > 0
     hdr, direct, indirect, emission = (
       s.out.hdr.numpy()[0, 0],
       s.out.direct.numpy()[0, 0],
@@ -263,17 +265,19 @@ def test_float16_outputs_match_float32(scene, device):
     for k in kinds:
       a, b = getattr(full.out, k), getattr(halved.out, k)
       assert wp.types.type_size_in_bytes(b.dtype) * 2 == wp.types.type_size_in_bytes(a.dtype), k
-      with np.errstate(over="ignore"):  # values beyond float16's range round to inf, as on the device
-        expected = a.numpy().astype(np.float16)
+      arr = a.numpy()
+      # Finite values beyond float16's range clamp to [-65504, 65504] on device (keeping inf/NaN).
+      expected = np.where(np.isfinite(arr), np.clip(arr, -65504.0, 65504.0), arr).astype(np.float16)
       np.testing.assert_array_equal(b.numpy(), expected, err_msg=k)
     np.testing.assert_array_equal(full.out.rgb.numpy(), halved.out.rgb.numpy())
 
 
 @pytest.mark.parametrize("device", _DEVICES)
 def test_new_outputs_leave_the_others_unchanged(scene, device):
-  """Adding every new output changes none of the existing outputs' pixels: bit-identical on the
-  CPU; on CUDA the other kernel's float contraction may move hdr and position by an ulp (the
-  8-bit color, depth, seg and guides stay equal)."""
+  """Adding every new output changes none of the existing outputs' pixels: 8-bit color, depth,
+  seg and albedo stay bit-identical on both CPU and CUDA; switching between the fused fast path
+  and the full wavefront path may move float32 `hdr` and `normal` by 1-2 ULPs from float
+  contraction."""
   base = rw.Outputs.of("rgb", "depth", "seg", "hdr", "albedo", "normal")
   extra = (
     "semantic",
@@ -293,10 +297,10 @@ def test_new_outputs_leave_the_others_unchanged(scene, device):
     b = scene(XML, cam_res=RES, outputs=replace_named(base, {k: rw.Outputs.of(k).spec(k) for k in extra})).render()
     for k in ("rgb", "depth", "seg", "hdr", "albedo", "normal"):
       want, got = getattr(a.out, k).numpy(), getattr(b.out, k).numpy()
-      if device == "cpu" or k != "hdr":
+      if k not in ("hdr", "normal"):
         np.testing.assert_array_equal(got, want, err_msg=k)
       else:
-        np.testing.assert_allclose(got, want, rtol=1e-6, err_msg=k)
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-6, err_msg=k)
 
 
 def test_shadow_light_resolution(scene):
@@ -393,7 +397,12 @@ def test_hit_outputs_agree_across_render_modes(scene, case):
     img = _images(s.out)
     _check_hits(img, s.mjd.cam_xpos[0])
     for kind, value in _images(ref.out).items():
-      np.testing.assert_array_equal(img[kind], value, err_msg=kind)
+      if kind in ("seg", "material"):
+        np.testing.assert_array_equal(img[kind], value, err_msg=kind)
+      else:
+        # `sw_fast_spp_resolve` vs wavefront `make_shade_center_obs` may differ by 1-2 float32 ULPs
+        # (~3e-7 on normalized world normals) from FMA / expression contraction.
+        np.testing.assert_allclose(img[kind], value, rtol=1e-5, atol=1e-6, err_msg=kind)
   elif case == "two_sizes":
     cams = [rw.CameraSpec(fovy=50.0, resolution=(32, 24)), rw.CameraSpec(fovy=50.0, resolution=(16, 12))]
     s = scene(XML, cameras=cams, outputs=outputs)
@@ -436,27 +445,6 @@ def _cutout_scene() -> rw.Scene:
   b.add_instance("box", size=(1.0, 1.0, 0.5), material=m, xform=np.c_[np.eye(3), [0.0, 0.0, 0.6]])
   b.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=10.0, angle=0.0, xform=np.c_[np.eye(3), np.zeros(3)]))
   return b.build()
-
-
-@pytest.mark.parametrize(
-  "color", [rw.settings.ColorOutput(channels=3, planar=True, dtype="float16"), rw.settings.ColorOutput(channels=3)]
-)
-def test_supersampled_layout_matches_its_kernel(color):
-  """`hi_outputs` (the supersampled buffers): a float32 hdr and the packed RGBA; the color's layout
-  and luminance are written at the output resolution only (the downsample), the first-hit outputs
-  as requested."""
-  out = rw.Outputs.of(
-    "seg",
-    "position",
-    rgb=color,
-    hdr=rw.settings.FloatOutput(dtype="float16"),
-    luminance=rw.settings.LuminanceOutput(dtype="float16"),
-  )
-  hi = hi_outputs(out)
-  word, own = layout_of(hi), layout_of(out)
-  assert not word.bits & ol.OUT_DISPLAY and word.has("rgb") and word.has("hdr") and not word.is_half("hdr")
-  assert word.bits & ol.OUT_FIRST == own.bits & ol.OUT_FIRST and word.has("seg")
-  assert hi.luminance is None and hi.rgb == rw.settings.ColorOutput() and hi.hdr == rw.settings.FloatOutput()
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="OptiX supersampling runs on CUDA")
@@ -515,7 +503,7 @@ def test_lighting_split_identity_domain(scene, case):
   xml, kw, holds = _CASES[case]
   s = scene(xml, cam_res=(32, 24), outputs=_SPLIT, **{"aa.spp": 1, **kw}).render()
   f = s.r.features
-  assert {"gi": f.gi, "reflections": f.reflection}.get(case, True)
+  assert {"gi": f.gi, "reflections": f.glossy > 0}.get(case, True)
   assert {"environment": f.env_lit, "fog": f.fog, "transparency": f.transparency}.get(case, True)
   out = s.out
   hdr, direct, indirect, emission = (
@@ -531,17 +519,15 @@ def test_lighting_split_identity_domain(scene, case):
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="OptiX runs on CUDA")
-def test_optix_geometry_build_at_its_register_cap(scene):
-  """A geometry-only OptiX build with uv and motion (the temporal state) compiles at the
-  geometry cap (64, whatever the shading cap: `FAST`'s 96) and writes consistent hit
-  outputs."""
+def test_optix_geometry_build_writes_hits_and_motion(scene):
+  """A geometry-only OptiX wavefront build with uv and motion writes consistent hit outputs."""
   outputs = dataclasses.replace(HITS, motion=rw.settings.MotionOutput())
   settings = {"performance.traversal": "optix"}
   with wp.ScopedDevice("cuda:0"):
     s = scene(XML, cam_res=(32, 24), outputs=outputs, **settings)
     if s.r.features.traversal != "optix":
       pytest.skip("OptiX is unavailable")
-    assert not s.r.features.any_rgb and registers.optix_registers(registers.register_caps(s.r.settings), s.r.features, 0) == 64
+    assert not s.r.features.any_rgb
     s.render()
     s.render()
     motion = s.out.motion.numpy()

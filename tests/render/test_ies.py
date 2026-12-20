@@ -401,3 +401,28 @@ def test_inexact_periodic_grid_keeps_its_angles():
     # Type C: horizontal angle b about the nadir axis, at vertical angle 90 (the horizon).
     d = np.array([[math.cos(b), math.sin(b), 0.0]])
     assert ies_profile.sample(g, d)[0] * g.peak == pytest.approx(angle + 100.0, rel=1e-4)
+
+
+def test_ies_on_ltc_area_light_keeps_area_distribution():
+  """An IES profile attached to a large rectangular area light under `lighting.area_lights="ltc"`
+  modulates the LTC area-light result instead of silently downgrading to a point light."""
+  rect_ies = Light(
+    kind=LightKind.RECT,
+    intensity=10.0,
+    width=1.6,
+    height=1.6,
+    xform=np.c_[np.eye(3), [0.0, 0.0, 1.2]],
+    shaping=Shaping(cone_angle=180.0, ies=_text("downlight_1995.ies")),
+  )
+  rect_plain = dataclasses.replace(rect_ies, shaping=Shaping(cone_angle=180.0))
+  with _render([rect_ies], extra={"lighting.area_lights": "ltc"}) as r:
+    ltc_ies = required(r.render().hdr).numpy()[0, 0, ..., :3].mean(-1)
+  with _render([rect_plain], extra={"lighting.area_lights": "ltc"}) as r:
+    ltc_plain = required(r.render().hdr).numpy()[0, 0, ..., :3].mean(-1)
+  with _render([rect_ies], extra={"lighting.area_lights": "point"}) as r:
+    pt_ies = required(r.render().hdr).numpy()[0, 0, ..., :3].mean(-1)
+  # The IES profile attenuates off-axis corners much more strongly than the centre.
+  c = RES // 2
+  assert ltc_ies[0, 0] / ltc_ies[c, c] < 0.7 * (ltc_plain[0, 0] / ltc_plain[c, c])
+  # Under LTC the broad 1.6 m panel has a much flatter spatial falloff than a point light.
+  assert (ltc_ies[c, 2] / ltc_ies[c, c]) > 1.2 * (pt_ies[c, 2] / pt_ies[c, c])

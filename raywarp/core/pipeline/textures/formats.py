@@ -13,14 +13,31 @@ normal maps are stored exact (8-bit or float16 texels).
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Callable
-from typing import Final, Literal, NamedTuple, final, overload
+from typing import Final, NamedTuple, final, overload
 
 import numpy as np
 
 from raywarp._base.types import TEX_LAYOUT_ONE
-from raywarp.scene.images.mips import SRGB_TO_LINEAR, area_half_sum, read_only
+from raywarp.scene.images.mips import SRGB_TO_LINEAR, area_half_sum, linear_to_srgb_u8, read_only
+from raywarp.settings.surfaces import (
+  DEFAULT_STORAGE as DEFAULT_STORAGE,
+)
+from raywarp.settings.surfaces import (
+  EXACT_STORAGE as EXACT_STORAGE,
+)
+from raywarp.settings.surfaces import (
+  MAX_TEXTURE_SIZE as MAX_TEXTURE_SIZE,
+)
+from raywarp.settings.surfaces import (
+  ColorStorage as ColorStorage,
+)
+from raywarp.settings.surfaces import (
+  CompressionMode as CompressionMode,
+)
+from raywarp.settings.surfaces import (
+  TextureStorage as TextureStorage,
+)
 
 # Color channels of an RGBA texel (alpha is channel NCOLOR).
 NCOLOR: Final = 3
@@ -32,72 +49,13 @@ type Filtered = Level[np.float32] | np.ndarray[[int, int], np.dtype[np.float32]]
 # (h, w) weights in [0, 1] of a color image's texels.
 type Coverage = np.ndarray[[int, int], np.dtype[np.float32]]
 
-# sRGB 8-bit -> linear float32 (the scene's one table), and linear [0, 1] -> the nearest sRGB
-# 8-bit code (midpoints).
+# sRGB 8-bit -> linear float32 (the scene's one table).
 _DECODE: Final = SRGB_TO_LINEAR
-_MIDPOINTS: Final = ((_DECODE[1:].astype(np.float64) + _DECODE[:-1]) * 0.5).astype(np.float32)
 # 8-bit code -> linear float16 (sRGB: the one table rounded to float16, every code the same half
 # as the float64 transfer's) and unit float16 (alpha, data): the texels of an uncompressed 8-bit
 # texture (`linear_f16`).
 SRGB_F16: Final = read_only(SRGB_TO_LINEAR.astype(np.float16))
 UNIT_F16: Final = read_only((np.arange(256) / 255.0).astype(np.float16))
-
-
-# How 8-bit sRGB color is stored: "float16" linear RGBA (8 bytes / texel per 4 channels, exact),
-# "srgb8" 8-bit sRGB RGBA (4 bytes, or 1 for a single color channel without alpha; decoded by the
-# texture unit per texel before filtering: exact at mip 0; CUDA only).
-type ColorStorage = Literal["float16", "srgb8"]
-_COLOR: Final = ("float16", "srgb8")
-
-
-# Largest texture side [texels] of every adapter by default (MuJoCo's upload, Newton's and USD's
-# decode): the 512-1024 px training target never reads a finer level of a texture spanning the
-# frame, and a 4096 texture holds 16x the memory of a 1024 one.
-MAX_TEXTURE_SIZE: Final = 1024
-
-
-@final
-@dataclasses.dataclass(frozen=True)
-class TextureStorage:
-  """How the material textures of `upload` are stored (`DEFAULT_STORAGE`; every texel exact:
-  `EXACT_STORAGE`).
-
-  Data textures (ORM, opacity, roughness...) and normal maps are stored exact (8-bit texels as
-  uint8, float textures as float16), and so is HDR color (texels outside [0, 1]). A device
-  without the texture unit's sRGB decode (the CPU) stores 8-bit color as float16
-  (`TextureStorage.on`).
-
-  Attributes:
-    color: 8-bit sRGB color (base color, emissive): `ColorStorage`.
-    max_size: largest stored side [texels]; larger textures are halved (area box, linear values)
-      until they fit, as if their finest mip levels were dropped (default `MAX_TEXTURE_SIZE`, the
-      adapters' load-time cap too; 0: no cap; any size >= 1, a power of two not required: halving
-      stops at the first size within it).
-  """
-
-  color: ColorStorage = "srgb8"
-  max_size: int = MAX_TEXTURE_SIZE
-
-  def __post_init__(self) -> None:
-    """Rejects an unknown color format and a negative or non-integer size cap."""
-    if self.color not in _COLOR:
-      raise ValueError(f"TextureStorage.color must be one of {_COLOR}, got {self.color!r}")
-    if isinstance(self.max_size, bool) or not isinstance(self.max_size, int) or self.max_size < 0:
-      raise ValueError(f"TextureStorage.max_size must be 0 (no cap) or a size >= 1, got {self.max_size!r}")
-
-  def on(self, *, srgb8: bool) -> TextureStorage:
-    """The storage used on a device with (`srgb8`) or without the texture unit's sRGB decode:
-    float16 color without it (`max_size` kept)."""
-    if srgb8:
-      return self
-    return dataclasses.replace(self, color="float16")
-
-
-# The default storage: 8-bit sRGB color (on CUDA; float16 elsewhere), exact data and normal maps,
-# textures capped at MAX_TEXTURE_SIZE.
-DEFAULT_STORAGE: Final = TextureStorage()
-# Every stored texel exact (the same size cap).
-EXACT_STORAGE: Final = TextureStorage(color="float16")
 
 
 @final
@@ -210,6 +168,15 @@ def capped_levels(width: int, height: int, max_size: int) -> int:
   return k
 
 
+# Largest finite IEEE-754 binary16 value (clamp avoids overflow to inf on float32 -> float16).
+_F16_MAX: Final = 65504.0
+
+
+def to_float16(values: Level[np.float32]) -> Level[np.float16]:
+  """Casts float32 texels to finite float16, replacing NaN/Inf and clamping to [-65504, 65504]."""
+  return np.clip(np.nan_to_num(values, nan=0.0, posinf=_F16_MAX, neginf=-_F16_MAX), -_F16_MAX, _F16_MAX).astype(np.float16)
+
+
 def reduced(
   rgba: Level[np.uint8] | Level[np.float16],
   coverage: Coverage | None,
@@ -232,7 +199,7 @@ def reduced(
     w, h = max(1, w // 2), max(1, h // 2)
     linear, weight = weighted_halve(linear, weight, NCOLOR, w, h)
   if rgba.dtype == np.float16 or (srgb and not srgb8):
-    return linear.astype(np.float16), False, weight
+    return to_float16(linear), False, weight
   return encode_srgb8(linear, color), srgb, weight
 
 
@@ -249,14 +216,14 @@ def decode_linear(texels: Level[np.uint8] | Level[np.float16], srgb: Callable[[i
 
 
 def encode_srgb8(linear: Level[np.float32], srgb: Callable[[int], bool]) -> Level[np.uint8]:
-  """8-bit texels of linear float32 values: the nearest sRGB code where `srgb(c)`, else rounded
-  unit values."""
+  """8-bit texels of linear float32 values: the nearest sRGB code where `srgb(c)` (via the shared
+  65,536-entry 16-bit sRGB LUT), else rounded unit values."""
   out = np.empty(linear.shape, np.uint8)
   for c in range(linear.shape[2]):
     if srgb(c):
-      out[..., c] = np.searchsorted(_MIDPOINTS, linear[..., c]).astype(np.uint8)
+      out[..., c] = linear_to_srgb_u8(linear[..., c])
     else:
-      out[..., c] = np.clip(np.rint(linear[..., c] * 255.0), 0, 255).astype(np.uint8)
+      out[..., c] = np.clip(np.rint(linear[..., c] * 255.0), 0.0, 255.0).astype(np.uint8)
   return out
 
 
@@ -306,5 +273,34 @@ def coverage_mip_chain[T: (np.uint8, np.float16)](
   weight: Coverage | None = np.asarray(coverage, np.float32)
   for w, h, _ in shapes[1:]:
     color, weight = weighted_halve(color, weight, ncolor, w, h)
-    levels.append((np.clip(np.rint(color), 0, 255) if base.dtype == np.uint8 else color).astype(base.dtype))
+    if base.dtype == np.uint8:
+      levels.append(np.clip(np.rint(color), 0, 255).astype(base.dtype))
+    else:
+      levels.append(to_float16(color).astype(base.dtype))
+  return levels
+
+
+def normal_mip_chain[T: (np.uint8, np.float16)](
+  base: Level[T], shapes: list[tuple[int, int, int]]
+) -> list[Level[T]]:
+  """Mip levels of an (h, w, c >= 3) tangent-space normal map filtered in signed float32 vector
+  space `[-1, 1]` from level 0 (`base` unchanged at level 0).
+
+  Averaging float32 normal vectors directly down the mip chain preserves exact mean vector length
+  `|N_avg| <= 1` for Toksvig specular AA (`uv_maps.toksvig_variance`) without cumulative 8-bit
+  quantization drift across mip levels, while keeping uniform/flat maps at exact `|N_avg| == 1`."""
+  levels: list[Level[T]] = [base]
+  if len(shapes) <= 1:
+    return levels
+  is_u8 = base.dtype == np.uint8
+  vec = base.astype(np.float32) * (1.0 / 255.0) if is_u8 else base.astype(np.float32)
+  vec[..., :NCOLOR] = vec[..., :NCOLOR] * 2.0 - 1.0
+  for w, h, _ in shapes[1:]:
+    vec = halve_pairs(vec, w, h)
+    enc = vec.copy()
+    enc[..., :NCOLOR] = enc[..., :NCOLOR] * 0.5 + 0.5
+    if is_u8:
+      levels.append(np.clip(np.rint(enc * 255.0), 0.0, 255.0).astype(base.dtype))
+    else:
+      levels.append(to_float16(enc).astype(base.dtype))
   return levels

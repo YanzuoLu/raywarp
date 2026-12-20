@@ -42,13 +42,6 @@ def test_reflectance_is_exact_for_a_level(s, ior):
   assert d.reflectance[0] == np.asarray(min(s * (5.0 * abs(ior64 - 1.0) / (ior64 + 1.0)), 2.5), np.float32)
 
 
-@given(s=f32s)
-def test_reflectance_of_the_unreal_curve_is_exact(s):
-  """SPECULAR_CURVE with w = 2 s at ior 1.5: r = sqrt(s / 2), the Unreal curve, exactly."""
-  d, _ = _derive(Material(specular_weight=2.0 * s, ext=RaywarpExt(flags=F.SPECULAR_CURVE)))
-  assert d.reflectance[0] == np.asarray(min(math.sqrt(s / 2.0), 2.5), np.float32)
-
-
 @given(base=st.tuples(units, units, units), tint=st.tuples(units, units, units))
 def test_full_transmission_takes_the_transmission_color_exactly(base, tint):
   """t == 1: the derived base color is `transmission_color` exactly (not a lerp)."""
@@ -110,13 +103,13 @@ def test_subsurface_lod_and_gated_extras():
   """The subsurface color replaces the base color at weight 1 (the spec's LOD rule, reported);
   extras of a lobe that is off (fuzz color at fuzz weight 0) are not reported."""
   extras = OpenPbrExtras(
-    subsurface_weight=1.0, subsurface_color=(0.1, 0.2, 0.3), subsurface_radius=2.0, fuzz_color=(0.5, 0.5, 0.5)
+    subsurface_weight=1.0, subsurface_color=(0.1, 0.2, 0.3), subsurface_scatter_anisotropy=0.5, fuzz_color=(0.5, 0.5, 0.5)
   )
   d, report = _derive(Material(base_color=(0.9, 0.9, 0.9), extras=extras), Material())
   np.testing.assert_allclose(d.base[0, :3], [0.1, 0.2, 0.3], rtol=1e-7)
   assert tuple(d.base[1, :3]) == tuple(np.asarray((0.8, 0.8, 0.8), np.float32))
   assert report.approximated == {"gpu.material.subsurface_weight(subsurface_color as the diffuse color)": 1}
-  assert report.dropped == {"gpu.material.subsurface_radius": 1}
+  assert report.dropped == {"gpu.material.subsurface_scatter_anisotropy": 1}
 
 
 def test_emission_peak_and_tint():

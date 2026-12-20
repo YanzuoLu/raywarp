@@ -10,7 +10,6 @@
                            (a batched live m.mat_shininess: per world, `shininess_inputs`)
   mat_roughness / metallic specular_roughness / base_metalness (-1, unset: `unset_*`, else
                            1 - shininess / 0, glTF)
-  mat_reflectance          ext.mirror (MuJoCo's mirror reflection)
   mat_emission e           emission_luminance = e in MuJoCo's display-relative unit
                            (`Capabilities.physical_emission` False); emission_color = rgb with the
                            base texture (the core scales the textured base color), or the
@@ -23,14 +22,15 @@
                            device's own decode of MuJoCo's top-left UVs); emissive -> EMISSION_COLOR
   mat_texrepeat            each TextureRef's uv_xform scale
   mat_texuniform           ext.flags UV_WORLD
-  <numeric raywarp:alpha_cutoff:<mat>> c > 0
+  <numeric raywarp:alpha_cutoff:<mat>> c > 0 (an attached model's prefix P: P + the name names
+                           material P<mat>)
                            ext.alpha_mode MASK, ext.alpha_cutoff c. The device tests the opacity
                            layer's texel against c and draws what passes opaque: geometry_opacity
                            1, GEOMETRY_OPACITY from the opacity layer only (the rgba alpha is
                            ignored; without an opacity layer the surface is opaque: both reported)
 
 `m.mat_rgba`, `mat_specular`, `mat_emission`, `mat_texid`, `mat_texrepeat` and `mat_texuniform`
-stay aliased (their live meaning is the derived one); metalness, roughness, mirror and the cutoff
+stay aliased (their live meaning is the derived one); metalness, roughness and the cutoff
 are derived from these materials (`build.py`).
 """
 
@@ -106,9 +106,10 @@ def shininess_inputs(mjm: mujoco.MjModel, inputs: DeriveInputs, *, unset_roughne
   return dataclasses.replace(inputs, from_shininess=from_shininess, values=values)
 
 
-def _alpha_cutoffs(mjm: mujoco.MjModel) -> dict[MaterialId, float]:
+def alpha_cutoffs(mjm: mujoco.MjModel) -> dict[MaterialId, float]:
   """Material id -> alpha-test cutoff in (0, 1] of the `ALPHA_CUTOFF_PREFIX` custom numerics (0:
-  no cutoff, left out).
+  no cutoff, left out). A model attached with a prefix (`MjSpec.attach(prefix=P)`) prefixes both
+  names: numeric `P` + `ALPHA_CUTOFF_PREFIX` + `<mat>` names material `P<mat>`.
 
   Raises:
     ValueError: for a cutoff outside [0, 1] or naming no material.
@@ -116,9 +117,10 @@ def _alpha_cutoffs(mjm: mujoco.MjModel) -> dict[MaterialId, float]:
   cutoff: dict[MaterialId, float] = {}
   for i in range(mjm.nnumeric):
     name = mujoco.mj_id2name(mjm, mujoco.mjtObj.mjOBJ_NUMERIC, i) or ""
-    if not name.startswith(ALPHA_CUTOFF_PREFIX) or int(mjm.numeric_size[i]) <= 0:
+    prefix, found, material = name.partition(ALPHA_CUTOFF_PREFIX)
+    if not found or int(mjm.numeric_size[i]) <= 0:
       continue
-    mat = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_MATERIAL, name[len(ALPHA_CUTOFF_PREFIX) :])
+    mat = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_MATERIAL, prefix + material)
     if mat < 0:
       raise ValueError(f"rw.integrations.mujoco: custom numeric {name!r} names no material of the model")
     value = float(mjm.numeric_data[int(mjm.numeric_adr[i])])
@@ -192,7 +194,7 @@ def _material(
   flags = int(MaterialFlags.DIELECTRIC_SPECULAR_LEVEL)
   if mjm.mat_texuniform[i]:
     flags |= int(MaterialFlags.UV_WORLD)
-  ext = RaywarpExt(mirror=float(mjm.mat_reflectance[i]), flags=flags)
+  ext = RaywarpExt(flags=flags)
   if cutoff is not None:
     ext = dataclasses.replace(ext, alpha_mode=AlphaMode.MASK, alpha_cutoff=cutoff)
   elif a < 1.0 or Slot.GEOMETRY_OPACITY in textures:
@@ -221,7 +223,7 @@ def openpbr_materials(
     ValueError: for a bad alpha cutoff numeric.
   """
   metalness, roughness = _metalness_roughness(mjm, unset_metallic, unset_roughness)
-  cutoffs = _alpha_cutoffs(mjm)
+  cutoffs = alpha_cutoffs(mjm)
   return tuple(
     _material(mjm, i, report, resolved=(float(metalness[i]), float(roughness[i])), cutoff=cutoffs.get(i))
     for i in map(MaterialId, range(mjm.nmat))

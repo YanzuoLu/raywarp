@@ -24,26 +24,25 @@ generates code under its codegen lock and compiles in per-thread build directori
 from __future__ import annotations
 
 import dataclasses
-import re
 import threading
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from typing import TYPE_CHECKING, Final, NamedTuple, final
 
 import numpy as np
 import warp as wp
 
-from raywarp.core.build.kernel_cache import policy, prebuilt
-from raywarp.core.kernels import probe
-from raywarp.core.kernels.abi.features import software_view
 from raywarp.core.pipeline import baked, cameras
 from raywarp.core.pipeline.derive import fields
 from raywarp.core.pipeline.platform import cadence
 from raywarp.core.pipeline.platform.device import device_caps, process_cores
 from raywarp.core.pipeline.worlds import optics, validator_kernels
 from raywarp.core.pipeline.worlds import tables as per_world
+from raywarp.core.post import decals as decals_lib
+from raywarp.core.post.aa import taa as taa_lib
+from raywarp.core.post.aa import tsr as tsr_lib
+from raywarp.core.post.denoise import svgf as svgf_lib
 from raywarp.core.post.display import deferred
 from raywarp.core.post.sensor import effects
 from raywarp.core.post.temporal import history
@@ -54,10 +53,10 @@ from raywarp.core.shade.gi import kernels as gi_kernels
 from raywarp.core.shade.gi import rebakes as gi_rebakes
 from raywarp.core.shade.gi import relight as gi_relight
 from raywarp.core.shade.gi import slots as gi_slots
-from raywarp.core.shade.lights import flood, grid
+from raywarp.core.shade.lights import flood
 from raywarp.core.shade.lights import pack as light_pack
 from raywarp.core.shade.shadows import area as area_shadows
-from raywarp.core.trace.accel import bounds, deformable_bvh, lbvh, packed
+from raywarp.core.trace.accel import deformable_bvh, lbvh
 
 if TYPE_CHECKING:
   from types import ModuleType
@@ -93,7 +92,7 @@ class FirstFrame:
 
   Attributes:
     default: launched with Warp's default block size.
-    render: launched with the renderer's (`Features.block_dim`): the megakernels.
+    render: launched with the renderer's (`Features.block_dim`): the render kernels.
   """
 
   default: tuple[wp.Kernel, ...] = ()
@@ -112,18 +111,10 @@ class WarpModule(NamedTuple):
   block_dim: int | None
 
 
-def frame_modules(ctx: FrameContext, backend: TraceBackend) -> tuple[WarpModule, ...]:
-  """The Warp modules of a first frame of `ctx` on `backend` (`first_frame`), each once."""
-  default, render = first_frame(ctx, backend).modules()
-  return (*(WarpModule(m, ctx.features.block_dim) for m in render), *(WarpModule(m, None) for m in default))
-
-
 def load(device: wp.DeviceLike, units: list[WarpModule], workers: int) -> tuple[int, int, float]:
   """Loads `units` on `device`, `workers` at a time, the bundled ones fetched first (each compiled
   into Warp's kernel cache when missing): (loaded, 0, seconds), `nearby.Plan.create`'s shape."""
   start = time.perf_counter()
-  for block_dim in dict.fromkeys(u.block_dim for u in units):
-    _fetch(device, [u.module for u in units if u.block_dim == block_dim], block_dim)
   with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="rw_module") as pool:
     list(pool.map(lambda u: _load_module(device, u.module, u.block_dim), units))
   return len(units), 0, time.perf_counter() - start
@@ -169,42 +160,41 @@ def first_frame(ctx: FrameContext, backend: TraceBackend | type[TraceBackend]) -
     default.append(kernel(light_pack.pack))
   if _validates(ctx):
     default.append(kernel(validator_kernels.validate))
-  # What the frames can bake and build: the build's GI and light grid, not only the settings'
-  # (`baked.Baked.probes`): a run-time change turns them on without another build (an OptiX tier
-  # build compiles both in, `tiers.BOUND_FREE`), so their kernels load now, not in that frame.
-  gi, culling = f.gi, f.culling
-  if gi or culling:
-    default.append(kernel(bounds.instance_bounds))  # the software scene BVH of the probe / grid rays
-    default.extend(packed.KERNELS)  # its packed nodes (the OptiX backend builds it on demand)
+  # What the frames can bake and build: both OptiX and Software run Wavefront, routing GI,
+  # relight, and light-grid visibility through thin tracers without per-scene monolithic compiles.
+  gi = ctx.effective.gi
+  culling = ctx.effective.culling
+  need_relight = gi and ctx.relight is not None and _relights(ctx)
   if (gi and ctx.settings.gi.update_every > 0) or ctx.settings.performance.rebuild_every > 0:
     default.append(kernel(cadence.tick))  # periodic GI updates / BVH rebuilds
   world_tree = bool(np.asarray(ctx.layout.per_world, bool).any() or ctx.scene.deformables.count)
-  if world_tree and (gi or culling or f.traversal == "software"):
+  if world_tree and f.traversal == "software":
     default.extend(module_kernels(lbvh))  # the software world BVH's rebuilds (checked at its build)
-  # The relight build exists where the settings turn GI on (`resolve.relight_build`): an OptiX tier
-  # build compiles GI in for every settings, GI off has nothing to relight.
-  if gi and ctx.relight is not None and _relights(ctx):
-    # Per-world GI inputs (declared or batched tables): the first re-randomisation relights the
-    # shared bake (`gi.relight`): its kernels now, not in that frame (a multi-second stall).
-    # Its tint by per-light slots and the re-bake bookkeeping too (`shade/gi/slots.py`,
-    # `shade/gi/rebakes.py`).
-    default += [baked.relight_kernel(ctx), *module_kernels(gi_relight), *module_kernels(gi_slots), *module_kernels(gi_rebakes)]
+  if need_relight:
+    default += [*module_kernels(gi_relight), *module_kernels(gi_slots), *module_kernels(gi_rebakes)]
   if ctx.scene.deformables.count:
     default.append(kernel(deformable_bvh.face_normals))  # their triangles and normals, every frame
   if _writes_columns(ctx):
     default.extend(module_kernels(per_world))  # `InstanceColumns` writes / reads, the live camera gather
   if f.history:
     default.extend(module_kernels(history))  # frame bookkeeping
-  default.extend(_feature_kernels(ctx, gi=gi, culling=culling, probes=gi and not backend.hardware_probes(f)))
-  default.extend(_sensor_kernels(ctx))
+  default.extend(
+    _feature_kernels(
+      ctx,
+      gi=gi,
+      culling=culling,
+      need_relight=need_relight,
+    )
+  )
+  sensor_active = (
+    ctx.settings.sensor.color()
+    or ctx.settings.sensor.depth != "off"
+    or any(k.startswith("sensor.") for k in ctx.per_world_fields)
+  )
+  if sensor_active:
+    default.extend(_sensor_kernels(ctx))
   if f.any_rgb:
-    default.extend(deferred.first_frame_kernels(ctx.settings))
-  if f.any_rgb and ctx.settings.area_rays():
-    # The soft area shadows' pass: its filter, and on the software traversal its tracing kernel
-    # (OptiX: a program of its own, `programs.build_area`).
-    default.append(kernel(area_shadows.apply_kernel))
-    if f.traversal == "software":
-      default.append(area_shadows.software_kernel(f))
+    default.extend(_post_kernels(ctx))
   # The derived per-world fields' kernels (`derived_fields` imports this module: read at call time).
   default.extend(
     fields.kernels(
@@ -216,6 +206,23 @@ def first_frame(ctx: FrameContext, backend: TraceBackend | type[TraceBackend]) -
   if f.world_optics:
     default.append(kernel(optics.compose_optics))  # the per-world instance optics
   return FirstFrame(default=tuple(default), render=own.render)
+
+
+def _post_kernels(ctx: FrameContext) -> list[wp.Kernel]:
+  """Deferred display, area shadow, SVGF, TAA, TSR, and decal kernels."""
+  s = ctx.settings
+  out = list(deferred.first_frame_kernels(s)) if s.deferred_display() else []
+  if s.area_rays():
+    out.append(kernel(area_shadows.apply_kernel))
+  if s.svgf_enabled():
+    out.extend(module_kernels(svgf_lib))
+  if s.taa_enabled():
+    out.extend(module_kernels(taa_lib))
+  if s.tsr_enabled():
+    out.extend(tsr_lib.TSR_KERNELS)
+  if ctx.buffers.layout.has("hdr") and ctx.buffers.layout.has("position") and ctx.buffers.layout.has("normal"):
+    out.extend(module_kernels(decals_lib))
+  return out
 
 
 def _relights(ctx: FrameContext) -> bool:
@@ -251,47 +258,39 @@ def _validates(ctx: FrameContext) -> bool:
 def _sensor_kernels(ctx: FrameContext) -> list[wp.Kernel]:
   """The sensor pass's kernels (`core/post/sensor/effects.py`) for the build's color / depth
   outputs: every sensor setting and the outputs are run time, so turning noise, vignette, response
-  or the depth model on, or requesting the color or depth later, must load them, not compile them
-  (both color-pass forms: in place, or from the clean copy)."""
+  or the depth model on, or requesting color or depth later, must load them, not compile them."""
   out: list[wp.Kernel] = []
   if ctx.features.any_rgb:
-    out += [effects.make_color(direct=direct) for direct in (True, False)]
-    out.append(effects.make_refresh(depth=False))
-  out.append(effects.make_refresh(depth=True))
+    out += [
+      effects._make_color(),
+      effects._make_color_hdr(),
+      effects._make_refresh(),
+      effects._make_refresh_hdr(),
+    ]
+  else:
+    out.append(effects._make_refresh())
   out.append(effects.make_stereo())
   return [*out, *module_kernels(effects)]
 
 
-def _feature_kernels(ctx: FrameContext, *, gi: bool, culling: bool, probes: bool) -> list[wp.Kernel]:
-  """The factory-made kernels of `ctx`'s first frame: GI probes and light grid; as the software
-  kernels beside the build are compiled (`software_view`), with the bakes the frames run (`gi`,
-  `culling`; `probes`: the software probe-ray kernel traces the GI's probe rays,
-  `TraceBackend.hardware_probes`)."""
-  view = software_view(ctx.features, ctx.effective)
-  f = dataclasses.replace(view, gi=gi, culling=culling)
-  shape_types = tuple(f.shape_types)
-  trees = f.trees
-  out: list[wp.Kernel] = []
-  if probes:
-    out.append(probe.probe_kernel(f))
-  if f.gi:
-    q = {"trees": trees, "alpha_cutout": f.alpha_cutout, "live_uv": f.live_material_uv, "world_uv": f.world_uv}
+def _feature_kernels(
+  ctx: FrameContext,
+  *,
+  gi: bool,
+  culling: bool,
+  need_relight: bool = False,
+) -> list[wp.Kernel]:
+  """The factory-made kernels of `ctx`'s first frame: active Wavefront kernels
+  (`wavefront.active_kernels`), GI probes, and light grid."""
+  from raywarp.core.trace.optix import wavefront  # noqa: PLC0415
+
+  out: list[wp.Kernel] = wavefront.active_kernels(ctx, gi=gi, culling=culling, need_relight=need_relight)
+  if gi:
     # The bake's own kernels (probe groups, atlas, cube, the hidden-instance colors).
     out += [k for m in (gi_groups, gi_atlas, gi_cube, baked) for k in module_kernels(m)]
-    out += [
-      kernel(gi_kernels.rotate_rays),
-      gi_kernels.survey_kernel(shape_types, **q),
-      gi_kernels.walls_kernel(shape_types, **q),
-      gi_kernels.ao_kernel(shape_types, **q),
-      gi_kernels.static_kernel(shape_types, **q),
-    ]
-  if f.culling:
-    out += [
-      kernel(flood.seed_kernel),
-      grid.visibility_kernel(
-        shape_types, area=f.area_lights, trees=trees, alpha_cutout=f.alpha_cutout, live_uv=f.live_material_uv
-      ),
-    ]
+    out.append(kernel(gi_kernels.rotate_rays))
+  if culling:
+    out.append(kernel(flood.seed_kernel))
   return out
 
 
@@ -328,13 +327,11 @@ class Warmup:
       t.start()
 
   def _load(self, device: wp.DeviceLike, mods: list[wp.Module], block_dim: int | None) -> None:
-    """One compile thread: after the earlier warm-up, fetches the bundled modules of `mods` Warp's
-    cache lacks (`prebuilt.fetch_modules`: one parallel batch), then loads `mods` (errors kept for
-    `wait`)."""
+    """One compile thread: after the earlier warm-up, loads `mods` into Warp's local cache (errors
+    kept for `wait`)."""
     if self._after is not None:
       self._after.join()
     try:
-      _fetch(device, mods, block_dim)
       self._run(device, mods, block_dim)
       self.loaded.update(m.name for m in mods)
     except Exception as e:  # noqa: BLE001 (any compile error: raised again by `wait`, on the caller's thread)
@@ -379,32 +376,6 @@ def start(ctx: FrameContext, backend: TraceBackend, after: Warmup | None = None)
   """Starts compiling a renderer's first-frame modules on background threads (`after`: see
   `Warmup`)."""
   return Warmup(ctx, backend, after)
-
-
-def _fetch(device: wp.DeviceLike, mods: list[wp.Module], block_dim: int | None) -> None:
-  """Fetches the prebuilt Warp modules of `mods` (their cache directory names: Warp's content hash
-  at the block size they load with) into Warp's kernel cache, on a CUDA device. With compiling off
-  (`policy`), a module Warp's cache still lacks raises `policy.KernelsNotPrebuilt`."""
-  arch = device_caps(device).arch
-  names = [m.get_module_identifier(block_dim if block_dim is not None else m.options["block_dim"]) for m in mods]
-  if arch:
-    prebuilt.fetch_modules(arch, names)
-  if not policy.current().compile:
-    missing = [n for n in names if not _cached(n, arch)]
-    if missing:
-      where = f"sm_{arch}" if arch else "the CPU (no prebuilt CPU kernels)"
-      policy.refuse(f"{len(missing)} Warp modules of this renderer on {where} (e.g. {missing[0]})")
-
-
-def _cached(name: str, arch: int) -> bool:
-  """Whether Warp's kernel cache holds module directory `name`'s binary for SM version `arch`
-  (0: the CPU's object file)."""
-  root = wp.config.kernel_cache_dir
-  folder = Path(root) / name if root is not None else None
-  if folder is None or not folder.is_dir():
-    return False
-  binary = re.compile(rf"\.sm{arch}[a-z]?\.(cubin|ptx)$") if arch else re.compile(r"\.o$")
-  return any(binary.search(f.name) for f in folder.iterdir())
 
 
 def _load_module(device: wp.DeviceLike, module: wp.Module, block_dim: int | None) -> None:

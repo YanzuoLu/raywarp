@@ -131,12 +131,22 @@ def test_uv_rotation_turns_the_normal_map_relief():
 
 
 def test_hue_rotation_turns_red_to_green_and_keeps_grey():
-  """A third of a turn maps red to green, blue to red; grey (the axis) stays."""
+  """Oklab/OKLCH hue rotation shifts red toward green while preserving perceived brightness (no
+  Rodrigues 3.36x luminance jump or clipping), returns to red after a full turn, and keeps grey."""
   img = np.zeros((4, 4, 4), np.float32)
   img[..., 0], img[..., 3] = 1.0, 1.0
-  out = _render(img, [None, np.array([0.0, 0.0, 0.0, 2.0 * np.pi / 3.0], np.float32)])
-  red, turned = out[0].reshape(-1, 3).mean(0), out[1].reshape(-1, 3).mean(0)
-  np.testing.assert_allclose(turned, red[[2, 0, 1]], rtol=1e-3, atol=1e-4)
+  out = _render(
+    img,
+    [None, np.array([0.0, 0.0, 0.0, 2.0 * np.pi / 3.0], np.float32), np.array([0.0, 0.0, 0.0, 2.0 * np.pi], np.float32)],
+  )
+  red, turned, full = (out[i].reshape(-1, 3).mean(0) for i in range(3))
+  luma = np.array([0.2126, 0.7152, 0.0722])
+  assert turned[1] > turned[0] and turned[1] > turned[2]  # green is now dominant
+  assert (turned >= 0.0).all()
+  # Rodrigues boosted red->green Rec.709 luminance by 3.36x; Oklab keeps it close (~1.3x).
+  ratio = float(np.dot(turned, luma) / np.dot(red, luma))
+  assert 0.8 < ratio < 1.5, ratio
+  np.testing.assert_allclose(full, red, rtol=2e-3, atol=2e-3)
   grey = np.full((4, 4, 4), 0.5, np.float32)
   out = _render(grey, [None, np.array([0.0, 0.0, 0.0, 1.0], np.float32)])
   np.testing.assert_allclose(out[1], out[0], rtol=1e-4, atol=1e-5)

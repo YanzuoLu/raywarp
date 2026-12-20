@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final, final
 
@@ -10,8 +11,12 @@ import numpy as np
 import warp as wp
 
 from raywarp.core.pipeline.platform.device import host_copy
+from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOptions
+from raywarp.formats.usd import api as usd_api
+from raywarp.formats.usd import options as usd_options
 from raywarp.formats.usd.options import Dialect
 from raywarp.formats.usd.prim_paths import under
+from raywarp.scene.model import rayw
 
 if TYPE_CHECKING:
   import newton
@@ -153,11 +158,16 @@ def _clone_frames(
   from raywarp.formats.usd.stage.reader import prim_transforms  # noqa: PLC0415
 
   prototype = prim_transforms(view, [roots[0]])[0]
+  parent_cache: dict[str, np.ndarray[[4, 4], np.dtype[np.float64]]] = {}
   for world, root in enumerate(roots):
     if stage.GetPrimAtPath(root):
       continue  # Authored clone roots remain authoritative.
     frame = UsdGeom.Xform.Define(view, root)
-    parent = prim_transforms(view, [str(frame.GetPrim().GetParent().GetPath())])[0]
+    parent_path = str(frame.GetPrim().GetParent().GetPath())
+    parent = parent_cache.get(parent_path)
+    if parent is None:
+      parent = prim_transforms(view, [parent_path])[0]
+      parent_cache[parent_path] = parent
     placed = prototype.copy()
     if origins is not None:
       placed[:3, 3] = origins[world]
@@ -364,45 +374,105 @@ class UsdSource:
     home = np.asarray([self.home_of(path) for path in self._paths(host)], np.int64)
     return (home[None] < 0) | (np.asarray(self.homes, np.int64)[:, None] == home[None])
 
+  def cache_key(
+    self,
+    *,
+    options: SceneOptions = DEFAULT_SCENE_OPTIONS,
+    adapter: usd_options.Options = usd_options.DEFAULT_OPTIONS,
+  ) -> rayw.CacheKey | None:
+    """Deterministic `.rayw` cache key for this private stage view when at least one underlying
+    USD layer is file-backed; None for purely in-memory stages.
+
+    Combines the file-backed root/referenced layer anchor with a content digest of all anonymous
+    and dirty layers (session overrides, clone deactivations, in-memory root edits), muted layers,
+    load rules and population mask. File-backed layers are verified by `Scene.load_fresh`.
+    """
+    view = self.stage
+    used = view.GetUsedLayers()
+    file_layers = sorted({layer.realPath for layer in used if layer.realPath and not layer.anonymous})
+    if not file_layers:
+      return None
+    root = view.GetRootLayer()
+    source_path = root.realPath if root.realPath and not root.anonymous else file_layers[0]
+    digest = hashlib.blake2b(digest_size=16)
+    digest.update(f"root:{root.realPath if root.realPath and not root.anonymous else '<anon>'}\0".encode())
+    for path in file_layers:
+      digest.update(f"file:{path}\0".encode())
+    session = view.GetSessionLayer()
+    # Hash the session layer and any anonymous or dirty layers (order-independent for others).
+    digest.update(b"session:\0")
+    digest.update(session.ExportToString().encode("utf-8"))
+    if root.anonymous or root.dirty:
+      digest.update(b"root_edit:\0")
+      digest.update(root.ExportToString().encode("utf-8"))
+    extras = sorted(
+      layer.ExportToString()
+      for layer in used
+      if layer != session and layer != root and (layer.anonymous or layer.dirty)
+    )
+    for text in extras:
+      digest.update(b"extra:\0")
+      digest.update(text.encode("utf-8"))
+    for muted in sorted(view.GetMutedLayers()):
+      digest.update(f"muted:{muted}\0".encode())
+    digest.update(f"rules:{view.GetLoadRules()}\0".encode())
+    for masked in sorted(str(p) for p in view.GetPopulationMask().GetPaths()):
+      digest.update(f"mask:{masked}\0".encode())
+    base = usd_api.cache_key(source_path, options=options, adapter=adapter)
+    return dataclasses.replace(base, options={**base.options, "isaac_view_digest": digest.hexdigest()})
+
   def place_lights(self, host: Scene, gpu: GpuScene[NewtonState], model: newton.Model) -> None:
     """Initialize scoped authored/panel light tables once; preserve upload's photometry."""
     from raywarp.integrations.newton import from_usd  # noqa: PLC0415
     from raywarp.scene.model import xform  # noqa: PLC0415
     from raywarp.scene.model.types import LightKind  # noqa: PLC0415
 
-    options = {"body_paths": self.body_paths, "world_local_roots": self.roots, "world_homes": self.homes}
-    poses, active = from_usd.static_light_poses(model, host, self.stage, **options)
-    tables = from_usd.usd_tables(model, host, host.ninstance, self.stage, **options)
-    authored = np.flatnonzero(~np.isin(host.lights.kind, [int(LightKind.CAMERA), int(LightKind.AMBIENT)]))
+    authored = np.flatnonzero(
+      ~np.isin(host.lights.kind, [int(LightKind.CAMERA), int(LightKind.AMBIENT), int(LightKind.PORTAL)])
+    )
     nworld = len(self.roots)
     vectors = {key: np.repeat(host_copy(gpu.tables[key]), nworld, axis=0) for key in ("light.pos", "light.dir", "light.axis")}
     enabled = np.repeat(host_copy(gpu.tables["light.active"]), nworld, axis=0)
-    for column in range(gpu.source_lights):
-      if column < len(authored):
-        light = int(authored[column])
-        initial = host.lights.xform[light].astype(np.float64)
-        path = host.lights.paths[light]
-        placed = poses[:, light]
-        enabled[:, column] &= active[light]
-      elif gpu.light_instance[column] >= 0:
-        instance = int(gpu.light_instance[column])
-        initial = host.instances.xform[instance].astype(np.float64)
-        path = host.instances.paths[int(host.instances.prim[instance])]
-        placed = tables.local[:, instance]
-        if np.any(tables.body[:, instance] >= 0) or host.instances.source[instance] >= 0:
-          enabled[:, column] = False
-          host.report.drop("isaac.emissive_light.live_binding(unsupported)", path)
-      else:
-        continue  # an emitter standing for no instance: nothing moves it
-      old_rotation = xform.pose_matrix(xform.rigid(initial[None])[0])[:, :3]
-      for world in range(nworld):
-        frame = xform.pose_matrix(placed[world].astype(np.float64))
-        rotation = frame[:, :3] @ old_rotation.T
-        vectors["light.pos"][world, column] = rotation @ (vectors["light.pos"][world, column] - initial[:, 3]) + frame[:, 3]
-        for key in ("light.dir", "light.axis"):
-          vectors[key][world, column] = rotation @ vectors[key][world, column]
-        if not self.shows(path, world):
-          enabled[world, column] = False
+    if gpu.source_lights > 0:
+      placements = from_usd.world_placements(model, self.stage, self.roots, self.homes)
+      options = {
+        "body_paths": self.body_paths,
+        "world_local_roots": self.roots,
+        "world_homes": self.homes,
+        "placements": placements,
+      }
+      poses, active = from_usd.static_light_poses(model, host, self.stage, **options)
+      has_panels = any(gpu.light_instance[c] >= 0 for c in range(len(authored), gpu.source_lights))
+      tables = from_usd.usd_tables(model, host, host.ninstance, self.stage, **options) if has_panels else None
+      homes_arr = np.asarray(self.homes, np.int64)
+      for column in range(gpu.source_lights):
+        if column < len(authored):
+          light = int(authored[column])
+          initial = host.lights.xform[light].astype(np.float64)
+          path = host.lights.paths[light]
+          placed = poses[:, light]
+          enabled[:, column] &= active[light]
+        elif gpu.light_instance[column] >= 0:
+          assert tables is not None
+          instance = int(gpu.light_instance[column])
+          initial = host.instances.xform[instance].astype(np.float64)
+          path = host.instances.paths[int(host.instances.prim[instance])]
+          placed = tables.local[:, instance]
+          if np.any(tables.body[:, instance] >= 0) or host.instances.source[instance] >= 0:
+            enabled[:, column] = False
+            host.report.drop("isaac.emissive_light.live_binding(unsupported)", path)
+        else:
+          continue  # an emitter standing for no instance: nothing moves it
+        old_rotation = xform.pose_matrix(xform.rigid(initial[None])[0])[:, :3]
+        home = self.home_of(path)
+        if home >= 0:
+          enabled[:, column] &= homes_arr == home
+        for world in range(nworld):
+          frame = xform.pose_matrix(placed[world].astype(np.float64))
+          rotation = frame[:, :3] @ old_rotation.T
+          vectors["light.pos"][world, column] = rotation @ (vectors["light.pos"][world, column] - initial[:, 3]) + frame[:, 3]
+          for key in ("light.dir", "light.axis"):
+            vectors[key][world, column] = rotation @ vectors[key][world, column]
     gpu.tables["light.pos"] = wp.array(np.ascontiguousarray(vectors["light.pos"]), dtype=wp.vec3, device=gpu.device)
     gpu.tables["light.dir"] = wp.array(np.ascontiguousarray(vectors["light.dir"]), dtype=wp.vec3, device=gpu.device)
     gpu.tables["light.axis"] = wp.array(np.ascontiguousarray(vectors["light.axis"]), dtype=wp.vec3, device=gpu.device)

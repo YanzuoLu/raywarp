@@ -10,7 +10,8 @@ import numpy as np
 import warp as wp
 
 import raywarp as rw
-from raywarp._base.types import CLOSED_PANE, TWO_SIDED
+from raywarp._base.types import CLOSED_PANE, NO_SHADOW, TWO_SIDED
+from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_free
 from raywarp.core.pipeline.upload.optics import compose, see_through
 from raywarp.core.pipeline.worlds.optics import OpticsTables, WorldOptics, every_closed
 from raywarp.scene.model.types import AlphaMode, InstanceFlags
@@ -55,7 +56,7 @@ def test_device_composition_equals_the_upload_s_in_every_world() -> None:
     )
     ior = np.stack([np.full(m, 1.5, np.float32), np.full(m, 1.33, np.float32)])[np.arange(len(choices)) % 2]
     ior[0] = np.asarray(gpu.derive_inputs.values["material.specular_ior"], np.float32)
-    optics = WorldOptics(inputs, len(choices), n, gpu.device)
+    optics = WorldOptics(inputs, shadow_free(gpu), len(choices), n, gpu.device)
     color, base = gpu.tables["instance.color"], gpu.tables["material.base_color"]
     for mode in ("transmittance", "clear", "off"):
       optics.write(OpticsTables(wp.array(choices, dtype=int), color, base, wp.array(ior, dtype=float)), mode)
@@ -98,7 +99,7 @@ def test_device_composition_follows_each_world_s_colors() -> None:
     base[2, :, 3] = rng.uniform(0.1, 1.0, m)
     material = np.repeat(inputs.material[None], 3, 0)
     ior = np.repeat(np.asarray(gpu.derive_inputs.values["material.specular_ior"], np.float32)[None], 3, 0)
-    optics = WorldOptics(inputs, 3, n, gpu.device)
+    optics = WorldOptics(inputs, shadow_free(gpu), 3, n, gpu.device)
     tables = OpticsTables(
       wp.array(material, dtype=int), wp.array(color, dtype=wp.vec4), wp.array(base, dtype=wp.vec4), wp.array(ior, dtype=float)
     )
@@ -138,7 +139,7 @@ def test_a_doubled_mesh_switched_to_see_through_is_a_closed_pane() -> None:
     assert inputs is not None and not inputs.closed[0]
     closed = every_closed(gpu, inputs)
     assert closed.closed[0] and closed.closed[1]
-    optics = WorldOptics(closed, 2, gpu.ninstance, gpu.device)
+    optics = WorldOptics(closed, shadow_free(gpu), 2, gpu.ninstance, gpu.device)
     material = wp.array(np.array([[opaque, blend], [blend, blend]], np.int32), dtype=int)
     ior = wp.array(np.asarray(gpu.derive_inputs.values["material.specular_ior"], np.float32)[None], dtype=float)
     color, base = gpu.tables["instance.color"], gpu.tables["material.base_color"]
@@ -241,26 +242,87 @@ def _glass_on(shape: str) -> rw.Scene:
 
 
 def test_glass_shapes_resolve_from_solid_glass_spheres_and_boxes_on_optix() -> None:
-  """`Features.glass_shapes` (the OptiX layer loop's analytic exit, `Tracer.leave`, and the
-  ambient past the layer budget): on with a solid glass primitive, off with solid glass meshes
-  only; a tier build's word bit carries the scene's value (OptiX: bound by the module; software:
-  its modules' literal)."""
-  from conftest import internal_module
-
-  import tools.prebuilt.fill  # noqa: F401  # puts the development tree's compile lab (`common`) on the path
-  from raywarp.core.build.variants import tiers
+  """`Features.glass_shapes`: on with a solid glass primitive, off with solid glass meshes only;
+  the wavefront build-word bit carries the scene's value."""
+  from raywarp.core.build.variants import resolve, tiers
   from raywarp.core.kernels.abi import toggles
+  from raywarp.core.kernels.wf_common import WAVEFRONT_FEATURES
+  from raywarp.core.pipeline.platform.device import DeviceCaps, OptixSupport
+  from raywarp.core.pipeline.worlds import sharing
 
-  common = internal_module("common")
-  s = rw.RenderSettings(performance=rw.settings.Performance(traversal="optix"))
+  optix_dev = DeviceCaps(
+    alias="cuda:0",
+    kind="cuda",
+    arch=120,
+    rt_cores=True,
+    graphs=True,
+    pinned=True,
+    device_textures=True,
+    parallel_launch=True,
+    blackwell_rtx=True,
+  )
+  optix_dev.__dict__["optix"] = OptixSupport(available=True, reason=None)
+  sw_dev = DeviceCaps(
+    alias="cuda:0",
+    kind="cuda",
+    arch=80,
+    rt_cores=False,
+    graphs=True,
+    pinned=True,
+    device_textures=True,
+    parallel_launch=True,
+    blackwell_rtx=False,
+  )
+  sw_dev.__dict__["optix"] = OptixSupport(available=False, reason="no RT cores")
+  s_optix = rw.RenderSettings(performance=rw.settings.Performance(traversal="optix"))
+  s_sw = rw.RenderSettings(performance=rw.settings.Performance(traversal="software"))
   for shape, expect in (("sphere", True), ("box", True), ("capsule", True), ("ellipsoid", True), ("mesh", False)):
     with wp.ScopedDevice("cpu"):
       gpu = rw.upload(_glass_on(shape))
-    res = common.probe(shape, gpu, [rw.CameraSpec()]).resolution(s, "rtx_pro_6000")
+    caps = resolve.RenderCaps(
+      scene=gpu,
+      layout=sharing.decide(gpu, gpu.binding, spec=None, slots=gpu.tables),
+      ncam=1,
+      bundle=False,
+      distortion=False,
+      uniform=True,
+    )
+    res = resolve.resolve_features(s_optix, caps, None, optix_dev, casters=1)
     assert res.effective.refraction and res.effective.glass_shapes is expect, shape
-    assert res.features.glass_shapes and res.features.bound & toggles.high(toggles.GLASS_SHAPES)
-    assert bool(tiers.word(res.features, res.effective) & toggles.high(toggles.GLASS_SHAPES)) is expect, shape
-    soft = common.probe(shape, gpu, [rw.CameraSpec()]).resolution(s.replace(**{"performance.traversal": "software"}), "a100")
-    # Software: a module literal of the tier build's word (`tiers._with_word`), the scene's value.
-    assert soft.effective.refraction and soft.effective.glass_shapes is expect and soft.features.glass_shapes
-    assert bool(soft.features.word & toggles.high(toggles.GLASS_SHAPES)) is expect, shape
+    assert bool(tiers.word(WAVEFRONT_FEATURES, res.effective) & toggles.high(toggles.GLASS_SHAPES)) is expect, shape
+    soft = resolve.resolve_features(s_sw, caps, None, sw_dev, casters=1)
+    assert soft.effective.refraction and soft.effective.glass_shapes is expect, shape
+    assert bool(tiers.word(WAVEFRONT_FEATURES, soft.effective) & toggles.high(toggles.GLASS_SHAPES)) is expect, shape
+
+
+def test_an_instance_that_casts_no_shadow_carries_the_no_shadow_bit() -> None:
+  """An instance without `InstanceFlags.CAST_SHADOW` (USD `primvars:doNotCastShadows`): the
+  `NO_SHADOW` bit in the upload's instance bits and in every world's (the shadow queries skip it),
+  its shadow transmittance unchanged (no translucent-caster walk for it)."""
+  b = rw.SceneBuilder()
+  blend = b.add_material(
+    rw.Material(base_color=(0.3, 0.6, 0.9), geometry_opacity=0.4, ext=rw.scene.RaywarpExt(alpha_mode=AlphaMode.BLEND))
+  )
+  opaque = b.add_material(rw.Material(base_color=(0.8, 0.2, 0.1)))
+  eye = np.eye(3)
+  free = int(InstanceFlags.DEFAULT & ~InstanceFlags.CAST_SHADOW)
+  b.add_instance("box", material=blend, size=(0.2, 0.2, 0.2), xform=np.c_[eye, [0.0, 0.0, 0.3]])
+  b.add_instance("box", material=opaque, size=(0.2, 0.2, 0.2), xform=np.c_[eye, [1.0, 0.0, 0.3]], flags=free)
+  b.add_instance("box", material=opaque, size=(0.2, 0.2, 0.2), xform=np.c_[eye, [2.0, 0.0, 0.3]])
+  with wp.ScopedDevice("cpu"):
+    gpu = rw.upload(b.build())
+    np.testing.assert_array_equal(shadow_free(gpu), [False, True, False])
+    np.testing.assert_array_equal(gpu.instance_shadow_transmit[1:], 0.0)
+    inputs = gpu.optics_inputs
+    assert inputs is not None
+    optics = WorldOptics(inputs, shadow_free(gpu), 2, gpu.ninstance, gpu.device)
+    tables = OpticsTables(
+      gpu.tables["instance.material"],
+      gpu.tables["instance.color"],
+      gpu.tables["material.base_color"],
+      wp.array(np.full((1, gpu.nmaterial), 1.5, np.float32), dtype=float),
+    )
+    optics.write(tables, "transmittance")
+    bits = optics.twosided.numpy().reshape(2, gpu.ninstance)
+    np.testing.assert_array_equal((bits & NO_SHADOW) != 0, [[False, True, False]] * 2)
+    np.testing.assert_array_equal(optics.shadow.numpy().reshape(2, gpu.ninstance, 3)[:, 1], 0.0)

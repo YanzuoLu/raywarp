@@ -40,13 +40,19 @@ from raywarp.core.trace.accel import reach
 from raywarp.core.trace.accel.bounds import world_aabb
 from raywarp.core.trace.optix.device import trace as rt_trace
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
-
 # Empty bounds (`world_bounds`' starting value): lower xyz +BIG, upper xyz -BIG.
 BIG: Final = 1.0e30
 # Bounds entries per world (`world_bounds`): lower xyz, upper xyz of its members in reach, its
-# reference position.
-BOUNDS: Final = 9
+# reference position, and caster-only shadow lower xyz, upper xyz.
+BOUNDS: Final = 15
+# Threads per world for tiled block reduction in `world_bounds`.
+BOUNDS_BLOCK: Final = 128
+
+wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "block_dim": BOUNDS_BLOCK})
+# Maximum per-world triangle instances and worlds using the single-launch fused setup megakernel
+# (`write_world_fused`: bounds + cell + OptixInstance records in one block per world).
+FUSED_SETUP_MAX_WORLD_INSTANCES: Final = 256
+FUSED_SETUP_MAX_WORLDS: Final = 4096
 # Custom-primitive AABB padding in acceleration coordinates, for rounding at grazing hits: relative
 # to the box extent, plus an absolute floor (cell units per world, metres for shared geometry), plus
 # 8 float spacings of the box's largest coordinate (2^-20 of it: world cells sit at |x| in [b, 2b),
@@ -87,7 +93,7 @@ def gas_frame(
 ) -> wp.mat33:
   """Linear part of an instance's GAS transform: `rot`, times R^T for a mesh (or SDF: traced as
   its mesh) GAS built in frame R."""
-  if (gtype == int(ShapeType.MESH) or gtype == int(ShapeType.SDF)) and meshid >= 0:
+  if (gtype == int(ShapeType.MESH) or gtype == int(ShapeType.SDF)) and meshid >= 0 and meshid < mesh_frame_t.shape[0]:
     return rot @ mesh_frame_t[meshid]
   return rot
 
@@ -124,6 +130,7 @@ def _make_pose(*, shared: bool):
     worldid: int,
     col: int,
     size: wp.vec3,
+    reach_limits: wp.vec3,
   ) -> tuple[wp.vec3, wp.mat33, bool]:
     """(position, rotation, placed) of the instance at column / slot `col` of size `size` (see
     `_make_pose`). A per-world instance outside the cell collapses to the cell's centre with a
@@ -132,11 +139,70 @@ def _make_pose(*, shared: bool):
       return shared_pos_in[col], shared_rot_in[col], True
     pos = wp.vec3(instance_pos_in[worldid, col])
     rot = wp.mat33(instance_rot_in[worldid, col])
-    if reach.drawn(rt_trace.world_reference(cell, worldid), pos, rot, size):
+    if reach.drawn_in(rt_trace.world_reference(cell, worldid), pos, rot, size, reach_limits):
       return rt_trace.to_cell(cell, worldid, pos), rot, True
     return rt_trace.cell_offset(cell, worldid), wp.mat33(0.0), False
 
   return pose
+
+
+@specialize
+def _make_tri_instance(*, world_optics: bool, scale_rot: bool = True):
+  """`@wp.func` building an `OptixInstance` record for triangle instance `gi`."""
+
+  @wp.func
+  def build_tri_instance(
+    instance_type: wp.array1d[int],
+    instance_mesh: wp.array2d[int],
+    mesh_handle: wp.array1d[wp.uint64],
+    mesh_frame_t: wp.array1d[wp.mat33],
+    cube_handle: wp.uint64,
+    hfield_handle: wp.array1d[wp.uint64],
+    instance_flags: wp.array1d[wp.uint32],
+    instance_handle: wp.array1d[wp.uint64],
+    instance_mask: wp.array1d[wp.uint32],
+    worldid: int,
+    gi: int,
+    gtype: int,
+    size: wp.vec3,
+    pos: wp.vec3,
+    rot: wp.mat33,
+    scale: float,
+    ok: bool,
+    visible: bool,
+  ) -> OptixInstance:
+    handle = cube_handle
+    if gtype == int(ShapeType.MESH) or gtype == int(ShapeType.SDF):
+      meshid = batched(instance_mesh, worldid, gi)
+      nmesh = mesh_handle.shape[0]
+      visible = visible and meshid >= 0 and meshid < nmesh
+      handle = mesh_handle[wp.clamp(meshid, 0, nmesh - 1)]
+      # A cut-out mesh with opacity micromaps has a GAS of its own (`omm/micromaps.py`; the same
+      # mesh in every world).
+      if instance_handle[gi] != wp.uint64(0):
+        handle = instance_handle[gi]
+      rot = gas_frame(mesh_frame_t, gtype, meshid, rot)
+    elif gtype == int(ShapeType.HFIELD):
+      # Its GAS holds the grid in the height field's frame (`dynamic.HeightFieldGases`).
+      hid = batched(instance_mesh, worldid, gi)
+      handle = hfield_handle[wp.clamp(hid, 0, hfield_handle.shape[0] - 1)]
+      visible = visible and hid >= 0 and hid < hfield_handle.shape[0] and handle != wp.uint64(0)
+    elif ok:
+      rot = rot @ wp.diag(size)
+    if wp.static(scale_rot):
+      rot = rot * scale
+    inst = transform_rows(rot, pos, OptixInstance())
+    inst.instance_id = wp.uint32(gi)
+    inst.sbt_offset = wp.uint32(0)
+    inst.visibility_mask = wp.where(visible, instance_mask[gi], wp.uint32(0))
+    if wp.static(world_optics):
+      inst.flags = instance_flags[world_entry(instance_type.shape[0], worldid, gi)]
+    else:
+      inst.flags = instance_flags[gi]
+    inst.handle = handle
+    return inst
+
+  return build_tri_instance
 
 
 @specialize
@@ -149,6 +215,7 @@ def write_instances(*, shared: bool, world_optics: bool = False):
   own, `instance_handle`); a box instance scales the unit cube to the box's half sizes.
   """
   pose = _make_pose(shared=shared)
+  build_tri = _make_tri_instance(world_optics=world_optics, scale_rot=not shared)
 
   @wp.kernel(module="unique", enable_backward=False)
   def triangle_instances(
@@ -179,6 +246,7 @@ def write_instances(*, shared: bool, world_optics: bool = False):
     ids: wp.array1d[int],
     cols: wp.array1d[int],
     cell: wp.array1d[wp.vec3],
+    reach_limits: wp.vec3,
     # Out:
     instances_out: wp.array1d[OptixInstance],
   ):
@@ -188,38 +256,31 @@ def write_instances(*, shared: bool, world_optics: bool = False):
     col = cols[k]
     rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
     size = batched(instance_size, worldid, gi)
-    pos, rot, ok = pose(instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size)
+    pos, rot, ok = pose(
+      instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size, reach_limits
+    )
     visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)
-    handle = cube_handle
-    gtype = instance_type[gi]
-    if gtype == int(ShapeType.MESH) or gtype == int(ShapeType.SDF):
-      meshid = batched(instance_mesh, worldid, gi)
-      visible = visible and meshid >= 0
-      handle = mesh_handle[wp.max(meshid, 0)]
-      # A cut-out mesh with opacity micromaps has a GAS of its own (`omm/micromaps.py`; the same
-      # mesh in every world).
-      if instance_handle[gi] != wp.uint64(0):
-        handle = instance_handle[gi]
-      rot = gas_frame(mesh_frame_t, gtype, meshid, rot)
-    elif gtype == int(ShapeType.HFIELD):
-      # Its GAS holds the grid in the height field's frame (`dynamic.HeightFieldGases`).
-      hid = batched(instance_mesh, worldid, gi)
-      handle = hfield_handle[wp.clamp(hid, 0, hfield_handle.shape[0] - 1)]
-      visible = visible and hid >= 0 and hid < hfield_handle.shape[0] and handle != wp.uint64(0)
-    elif ok:
-      rot = rot @ wp.diag(size)
-    if wp.static(not shared):
-      rot = rot * rt_trace.world_scale(cell, worldid)
-    inst = transform_rows(rot, pos, OptixInstance())
-    inst.instance_id = wp.uint32(gi)
-    inst.sbt_offset = wp.uint32(0)
-    inst.visibility_mask = wp.where(visible, instance_mask[gi], wp.uint32(0))
-    if wp.static(world_optics):
-      inst.flags = instance_flags[world_entry(instance_type.shape[0], worldid, gi)]
-    else:
-      inst.flags = instance_flags[gi]
-    inst.handle = handle
-    instances_out[worldid * ids.shape[0] + k] = inst
+    scale = 1.0 if wp.static(shared) else rt_trace.world_scale(cell, worldid)
+    instances_out[worldid * ids.shape[0] + k] = build_tri(
+      instance_type,
+      instance_mesh,
+      mesh_handle,
+      mesh_frame_t,
+      cube_handle,
+      hfield_handle,
+      instance_flags,
+      instance_handle,
+      instance_mask,
+      worldid,
+      gi,
+      instance_type[gi],
+      size,
+      pos,
+      rot,
+      scale,
+      ok,
+      visible,
+    )
 
   return triangle_instances
 
@@ -254,6 +315,7 @@ def write_curves(*, shared: bool):
     ids: wp.array1d[int],
     cols: wp.array1d[int],
     cell: wp.array1d[wp.vec3],
+    reach_limits: wp.vec3,
     # Out:
     vertices_out: wp.array1d[wp.vec3],
     widths_out: wp.array1d[float],
@@ -264,7 +326,9 @@ def write_curves(*, shared: bool):
     col = cols[k]
     rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
     size = batched(instance_size, worldid, gi)
-    center, rot, ok = pose(instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size)
+    center, rot, ok = pose(
+      instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size, reach_limits
+    )
     if wp.static(not shared):
       size = size * rt_trace.world_scale(cell, worldid)
     axis = wp.vec3(0.0)
@@ -331,6 +395,7 @@ def write_primitive_bounds(*, shared: bool):
     ids: wp.array1d[int],
     cols: wp.array1d[int],
     cell: wp.array1d[wp.vec3],
+    reach_limits: wp.vec3,
     # Out:
     aabbs_out: wp.array1d[Aabb],
     code_out: wp.array2d[int],
@@ -341,7 +406,9 @@ def write_primitive_bounds(*, shared: bool):
     col = cols[k]
     rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
     size = batched(instance_size, worldid, gi)
-    center, rot, ok = pose(instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size)
+    center, rot, ok = pose(
+      instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size, reach_limits
+    )
     if wp.static(not shared):
       size = size * rt_trace.world_scale(cell, worldid)
     visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)
@@ -377,12 +444,152 @@ def write_gas_instance(
   instances_out[index] = inst
 
 
+@wp.func
+def _member_aabb(
+  # Model:
+  instance_type: wp.array1d[int],
+  instance_mesh: wp.array2d[int],
+  mesh_lower: wp.array1d[wp.vec3],
+  mesh_upper: wp.array1d[wp.vec3],
+  mesh_frame_t: wp.array1d[wp.mat33],
+  hfield_half: wp.array1d[wp.vec3],
+  # In:
+  worldid: int,
+  gi: int,
+  pos: wp.vec3,
+  rot: wp.mat33,
+  size: wp.vec3,
+) -> tuple[wp.vec3, wp.vec3]:
+  """World AABB of drawn instance `gi` in world `worldid`."""
+  gtype = instance_type[gi]
+  center = pos
+  if gtype == int(ShapeType.MESH) or gtype == int(ShapeType.SDF):
+    meshid = batched(instance_mesh, worldid, gi)
+    size = wp.vec3(0.0)
+    if meshid >= 0 and meshid < mesh_lower.shape[0]:
+      rot = gas_frame(mesh_frame_t, gtype, meshid, rot)
+      center = pos + rot @ (0.5 * (mesh_lower[meshid] + mesh_upper[meshid]))
+      size = 0.5 * (mesh_upper[meshid] - mesh_lower[meshid])
+  elif gtype == int(ShapeType.HFIELD):
+    hid = batched(instance_mesh, worldid, gi)
+    size = wp.vec3(0.0)
+    if hid >= 0 and hid < hfield_half.shape[0]:
+      size = hfield_half[hid]
+  return world_aabb(gtype, center, rot, size)
+
+
+@wp.func
+def _reduce_world_bounds(
+  instance_type: wp.array1d[int],
+  instance_mesh: wp.array2d[int],
+  color_rule: int,
+  instance_material: wp.array2d[int],
+  instance_size: wp.array2d[wp.vec3],
+  instance_color: wp.array2d[wp.vec4],
+  material_base_color: wp.array2d[wp.vec4],
+  instance_mask: wp.array1d[wp.uint32],
+  mesh_lower: wp.array1d[wp.vec3],
+  mesh_upper: wp.array1d[wp.vec3],
+  mesh_frame_t: wp.array1d[wp.mat33],
+  hfield_half: wp.array1d[wp.vec3],
+  instance_pos_in: wp.array2d[wp.vec3],
+  instance_rot_in: wp.array2d[wp.mat33],
+  instance_visible_in: wp.array2d[int],
+  visible_slot: wp.array1d[int],
+  use_visible: bool,
+  ids: wp.array1d[int],
+  cols: wp.array1d[int],
+  n: int,
+  worldid: int,
+  lane: int,
+  lanes: int,
+  reach_limits: wp.vec3,
+) -> tuple[wp.vec3, wp.vec3, wp.vec3, wp.vec3, wp.vec3]:
+  """Block-wide tiled reduction of `ref`, drawn bounds `(w_lo, w_hi)`, and caster-only shadow
+  bounds `(ws_lo, ws_hi)` for `worldid` across `n` entries in `ids` / `cols`."""
+  near_radius = reach_limits[0]
+  cell_limit = reach_limits[1]
+  median_res = reach_limits[2]
+  p_lo = wp.vec3(wp.static(BIG))
+  p_hi = wp.vec3(-wp.static(BIG))
+  cnt = int(0)
+  for k in range(lane, n, lanes):
+    col = cols[k]
+    pos = wp.vec3(instance_pos_in[worldid, col])
+    if reach.placed_in(pos, wp.mat33(instance_rot_in[worldid, col]), batched(instance_size, worldid, ids[k]), cell_limit):
+      p_lo = wp.min(p_lo, pos)
+      p_hi = wp.max(p_hi, pos)
+      cnt += 1
+  r_lo = wp.vec3(wp.tile_min(wp.tile(p_lo[0]))[0], wp.tile_min(wp.tile(p_lo[1]))[0], wp.tile_min(wp.tile(p_lo[2]))[0])
+  r_hi = wp.vec3(wp.tile_max(wp.tile(p_hi[0]))[0], wp.tile_max(wp.tile(p_hi[1]))[0], wp.tile_max(wp.tile(p_hi[2]))[0])
+  total = wp.tile_sum(wp.tile(cnt))[0]
+  ref = wp.vec3(0.0)
+  if total > 0:
+    extent = r_hi - r_lo
+    if wp.max(wp.max(extent[0], extent[1]), extent[2]) <= near_radius:
+      ref = 0.5 * (r_lo + r_hi)
+    else:
+      half = (total + 1) // 2
+      for axis in range(3):
+        a = r_lo[axis]
+        b = r_hi[axis]
+        while b - a > median_res:
+          mid = 0.5 * (a + b)
+          c = int(0)
+          for k in range(lane, n, lanes):
+            col = cols[k]
+            pos = wp.vec3(instance_pos_in[worldid, col])
+            if (
+              reach.placed_in(
+                pos, wp.mat33(instance_rot_in[worldid, col]), batched(instance_size, worldid, ids[k]), cell_limit
+              )
+              and pos[axis] <= mid
+            ):
+              c += 1
+          if wp.tile_sum(wp.tile(c))[0] >= half:
+            b = mid
+          else:
+            a = mid
+        ref[axis] = b
+  lo = wp.vec3(wp.static(BIG))
+  hi = wp.vec3(-wp.static(BIG))
+  s_lo = wp.vec3(wp.static(BIG))
+  s_hi = wp.vec3(-wp.static(BIG))
+  for k in range(lane, n, lanes):
+    gi = ids[k]
+    col = cols[k]
+    pos = wp.vec3(instance_pos_in[worldid, col])
+    rot = wp.mat33(instance_rot_in[worldid, col])
+    size = batched(instance_size, worldid, gi)
+    if reach.drawn_in(ref, pos, rot, size, reach_limits):
+      lower, upper = _member_aabb(
+        instance_type, instance_mesh, mesh_lower, mesh_upper, mesh_frame_t, hfield_half, worldid, gi, pos, rot, size
+      )
+      lo = wp.min(lo, lower)
+      hi = wp.max(hi, upper)
+      if (instance_mask[gi] & wp.uint32(rt_trace.NO_SHADOW_BITS)) == wp.uint32(0):
+        rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
+        if instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi):
+          s_lo = wp.min(s_lo, lower)
+          s_hi = wp.max(s_hi, upper)
+  w_lo = wp.vec3(wp.tile_min(wp.tile(lo[0]))[0], wp.tile_min(wp.tile(lo[1]))[0], wp.tile_min(wp.tile(lo[2]))[0])
+  w_hi = wp.vec3(wp.tile_max(wp.tile(hi[0]))[0], wp.tile_max(wp.tile(hi[1]))[0], wp.tile_max(wp.tile(hi[2]))[0])
+  ws_lo = wp.vec3(wp.tile_min(wp.tile(s_lo[0]))[0], wp.tile_min(wp.tile(s_lo[1]))[0], wp.tile_min(wp.tile(s_lo[2]))[0])
+  ws_hi = wp.vec3(wp.tile_max(wp.tile(s_hi[0]))[0], wp.tile_max(wp.tile(s_hi[1]))[0], wp.tile_max(wp.tile(s_hi[2]))[0])
+  return ref, w_lo, w_hi, ws_lo, ws_hi
+
+
 @wp.kernel
 def world_bounds(
   # Model:
   instance_type: wp.array1d[int],
   instance_mesh: wp.array2d[int],
+  color_rule: int,
+  instance_material: wp.array2d[int],
   instance_size: wp.array2d[wp.vec3],
+  instance_color: wp.array2d[wp.vec4],
+  material_base_color: wp.array2d[wp.vec4],
+  instance_mask: wp.array1d[wp.uint32],
   mesh_lower: wp.array1d[wp.vec3],
   mesh_upper: wp.array1d[wp.vec3],
   mesh_frame_t: wp.array1d[wp.mat33],
@@ -390,51 +597,213 @@ def world_bounds(
   # Data in:
   instance_pos_in: wp.array2d[wp.vec3],
   instance_rot_in: wp.array2d[wp.mat33],
+  instance_visible_in: wp.array2d[int],
+  visible_slot: wp.array1d[int],
+  # In:
+  use_visible: bool,
+  ids: wp.array1d[int],
+  cols: wp.array1d[int],
+  reach_limits: wp.vec3,
+  # Out:
+  bounds_out: wp.array1d[float],
+):
+  """This world's `BOUNDS` entries in this frame (one block of `BOUNDS_BLOCK` threads per world:
+  tiled block reduction; empty: lower > upper): the box of its drawn instances (`reach.drawn_in` at
+  its `reach.reference_in`; the others are hidden), the reference, and the caster-only shadow box
+  (skipping `NO_SHADOW_BITS` and hidden instances)."""
+  worldid, lane = wp.tid()
+  ref, w_lo, w_hi, ws_lo, ws_hi = _reduce_world_bounds(
+    instance_type,
+    instance_mesh,
+    color_rule,
+    instance_material,
+    instance_size,
+    instance_color,
+    material_base_color,
+    instance_mask,
+    mesh_lower,
+    mesh_upper,
+    mesh_frame_t,
+    hfield_half,
+    instance_pos_in,
+    instance_rot_in,
+    instance_visible_in,
+    visible_slot,
+    use_visible,
+    ids,
+    cols,
+    ids.shape[0],
+    worldid,
+    lane,
+    wp.block_dim(),
+    reach_limits,
+  )
+  if lane == 0:
+    base = worldid * wp.static(BOUNDS)
+    for i in range(3):
+      bounds_out[base + i] = w_lo[i]
+      bounds_out[base + 3 + i] = w_hi[i]
+      bounds_out[base + 6 + i] = ref[i]
+      bounds_out[base + 9 + i] = ws_lo[i]
+      bounds_out[base + 12 + i] = ws_hi[i]
+
+
+@wp.kernel
+def shared_shadow_bounds(
+  # Model:
+  instance_type: wp.array1d[int],
+  instance_mesh: wp.array2d[int],
+  color_rule: int,
+  instance_material: wp.array2d[int],
+  instance_size: wp.array2d[wp.vec3],
+  instance_color: wp.array2d[wp.vec4],
+  material_base_color: wp.array2d[wp.vec4],
+  instance_mask: wp.array1d[wp.uint32],
+  mesh_lower: wp.array1d[wp.vec3],
+  mesh_upper: wp.array1d[wp.vec3],
+  mesh_frame_t: wp.array1d[wp.mat33],
+  hfield_half: wp.array1d[wp.vec3],
+  # Data in:
+  shared_pos_in: wp.array1d[wp.vec3],
+  shared_rot_in: wp.array1d[wp.mat33],
   # In:
   ids: wp.array1d[int],
   cols: wp.array1d[int],
   # Out:
-  bounds_out: wp.array1d[float],
+  cell_out: wp.array1d[wp.vec3],
 ):
-  """This world's `BOUNDS` entries in this frame (one thread per world: no cross-world reduction;
-  empty: lower > upper): the box of its drawn instances (`reach.drawn` at its
-  `reach.reference`; the others are hidden), the reference."""
-  worldid = wp.tid()
-  ref = reach.reference(instance_pos_in, instance_rot_in, instance_size, ids, cols, worldid)
-  lo = wp.vec3(BIG)
-  hi = wp.vec3(-BIG)
-  for k in range(ids.shape[0]):
+  """Caster-only AABB of the shared group written into `cell_out`'s `SHARED_SHADOW_*` slots
+  (padded when non-empty, else empty `BIG` / `-BIG`)."""
+  _blk, lane = wp.tid()
+  lanes = wp.block_dim()
+  n = ids.shape[0]
+  s_lo = wp.vec3(wp.static(BIG))
+  s_hi = wp.vec3(-wp.static(BIG))
+  for k in range(lane, n, lanes):
     gi = ids[k]
-    gtype = instance_type[gi]
+    if (instance_mask[gi] & wp.uint32(rt_trace.NO_SHADOW_BITS)) == wp.uint32(0):
+      rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, 0, gi)
+      if rgba[3] != 0.0:
+        col = cols[k]
+        pos = shared_pos_in[col]
+        rot = shared_rot_in[col]
+        size = batched(instance_size, 0, gi)
+        lower, upper = _member_aabb(
+          instance_type, instance_mesh, mesh_lower, mesh_upper, mesh_frame_t, hfield_half, 0, gi, pos, rot, size
+        )
+        s_lo = wp.min(s_lo, lower)
+        s_hi = wp.max(s_hi, upper)
+  lo = wp.vec3(wp.tile_min(wp.tile(s_lo[0]))[0], wp.tile_min(wp.tile(s_lo[1]))[0], wp.tile_min(wp.tile(s_lo[2]))[0])
+  hi = wp.vec3(wp.tile_max(wp.tile(s_hi[0]))[0], wp.tile_max(wp.tile(s_hi[1]))[0], wp.tile_max(wp.tile(s_hi[2]))[0])
+  if lane == 0:
+    first = cell_out.shape[0] - wp.static(rt_trace.SHARED_BOX)
+    if lo[0] <= hi[0]:
+      ext = hi - lo
+      largest = wp.max(wp.max(ext[0], ext[1]), ext[2])
+      pad = wp.static(rt_trace.CELL_PAD_REL) * largest + wp.static(rt_trace.CELL_PAD_ABS)
+      cell_out[first + wp.static(rt_trace.SHARED_SHADOW_LOWER)] = lo - wp.vec3(pad)
+      cell_out[first + wp.static(rt_trace.SHARED_SHADOW_UPPER)] = hi + wp.vec3(pad)
+    else:
+      cell_out[first + wp.static(rt_trace.SHARED_SHADOW_LOWER)] = wp.vec3(wp.static(BIG))
+      cell_out[first + wp.static(rt_trace.SHARED_SHADOW_UPPER)] = wp.vec3(-wp.static(BIG))
+
+
+@wp.kernel
+def shared_translucent_bounds(
+  # Model:
+  instance_type: wp.array1d[int],
+  instance_mesh: wp.array2d[int],
+  mesh_lower: wp.array1d[wp.vec3],
+  mesh_upper: wp.array1d[wp.vec3],
+  mesh_frame_t: wp.array1d[wp.mat33],
+  hfield_half: wp.array1d[wp.vec3],
+  instance_size: wp.array2d[wp.vec3],
+  # Data in:
+  shared_pos_in: wp.array1d[wp.vec3],
+  shared_rot_in: wp.array1d[wp.mat33],
+  # In:
+  ids: wp.array1d[int],
+  cols: wp.array1d[int],
+  out_offset: int,
+  # Out:
+  aabb_out: wp.array1d[wp.vec3],
+):
+  """Merged world-space AABB of shared translucent shadow casters (`AR-6` slab bypass)."""
+  lo = wp.vec3(wp.static(BIG))
+  hi = wp.vec3(-wp.static(BIG))
+  n = ids.shape[0]
+  for k in range(n):
+    gi = ids[k]
     col = cols[k]
-    pos = wp.vec3(instance_pos_in[worldid, col])
-    rot = wp.mat33(instance_rot_in[worldid, col])
-    size = batched(instance_size, worldid, gi)
-    if not reach.drawn(ref, pos, rot, size):
+    pos = shared_pos_in[col]
+    rot = shared_rot_in[col]
+    size = batched(instance_size, 0, gi)
+    l_k, u_k = _member_aabb(
+      instance_type, instance_mesh, mesh_lower, mesh_upper, mesh_frame_t, hfield_half, 0, gi, pos, rot, size
+    )
+    lo = wp.min(lo, l_k)
+    hi = wp.max(hi, u_k)
+  if lo[0] <= hi[0]:
+    ext = hi - lo
+    largest = wp.max(wp.max(ext[0], ext[1]), ext[2])
+    pad = wp.static(rt_trace.CELL_PAD_REL) * largest + wp.static(rt_trace.CELL_PAD_ABS)
+    aabb_out[out_offset + 0] = lo - wp.vec3(pad)
+    aabb_out[out_offset + 1] = hi + wp.vec3(pad)
+  else:
+    aabb_out[out_offset + 0] = wp.vec3(wp.static(BIG))
+    aabb_out[out_offset + 1] = wp.vec3(-wp.static(BIG))
+
+
+@wp.kernel
+def world_translucent_bounds(
+  # Model:
+  instance_type: wp.array1d[int],
+  instance_mesh: wp.array2d[int],
+  mesh_lower: wp.array1d[wp.vec3],
+  mesh_upper: wp.array1d[wp.vec3],
+  mesh_frame_t: wp.array1d[wp.mat33],
+  hfield_half: wp.array1d[wp.vec3],
+  instance_size: wp.array2d[wp.vec3],
+  # Data in:
+  instance_pos_in: wp.array2d[wp.vec3],
+  instance_rot_in: wp.array2d[wp.mat33],
+  instance_visible_in: wp.array2d[int],
+  visible_slot: wp.array1d[int],
+  visibility: bool,
+  # In:
+  ids: wp.array1d[int],
+  cols: wp.array1d[int],
+  # Out:
+  aabb_out: wp.array1d[wp.vec3],
+):
+  """Per-world merged AABB of translucent shadow casters (`AR-6` slab bypass, 1 thread/world)."""
+  w = wp.tid()
+  lo = wp.vec3(wp.static(BIG))
+  hi = wp.vec3(-wp.static(BIG))
+  n = ids.shape[0]
+  for k in range(n):
+    gi = ids[k]
+    if visibility and not instance_shown(visible_slot, instance_visible_in, wp.vec4(1.0), True, w, gi):
       continue
-    center = pos
-    if gtype == int(ShapeType.MESH) or gtype == int(ShapeType.SDF):
-      # The mesh's box in its GAS frame (a point without a mesh).
-      meshid = batched(instance_mesh, worldid, gi)
-      size = wp.vec3(0.0)
-      if meshid >= 0:
-        rot = gas_frame(mesh_frame_t, gtype, meshid, rot)
-        center = pos + rot @ (0.5 * (mesh_lower[meshid] + mesh_upper[meshid]))
-        size = 0.5 * (mesh_upper[meshid] - mesh_lower[meshid])
-    elif gtype == int(ShapeType.HFIELD):
-      # Its `hfield_size` box (a point without a height field; `bounds.world_aabb`).
-      hid = batched(instance_mesh, worldid, gi)
-      size = wp.vec3(0.0)
-      if hid >= 0 and hid < hfield_half.shape[0]:
-        size = hfield_half[hid]
-    lower, upper = world_aabb(gtype, center, rot, size)
-    lo = wp.min(lo, lower)
-    hi = wp.max(hi, upper)
-  base = worldid * BOUNDS
-  for i in range(3):
-    bounds_out[base + i] = lo[i]
-    bounds_out[base + 3 + i] = hi[i]
-    bounds_out[base + 6 + i] = ref[i]
+    col = cols[k]
+    pos = instance_pos_in[w, col]
+    rot = instance_rot_in[w, col]
+    size = batched(instance_size, w, gi)
+    l_k, u_k = _member_aabb(
+      instance_type, instance_mesh, mesh_lower, mesh_upper, mesh_frame_t, hfield_half, w, gi, pos, rot, size
+    )
+    lo = wp.min(lo, l_k)
+    hi = wp.max(hi, u_k)
+  base = w * 2
+  if lo[0] <= hi[0]:
+    ext = hi - lo
+    largest = wp.max(wp.max(ext[0], ext[1]), ext[2])
+    pad = wp.static(rt_trace.CELL_PAD_REL) * largest + wp.static(rt_trace.CELL_PAD_ABS)
+    aabb_out[base + 0] = lo - wp.vec3(pad)
+    aabb_out[base + 1] = hi + wp.vec3(pad)
+  else:
+    aabb_out[base + 0] = wp.vec3(wp.static(BIG))
+    aabb_out[base + 1] = wp.vec3(-wp.static(BIG))
 
 
 @wp.kernel
@@ -450,6 +819,58 @@ def no_bounds(
     bounds_out[base + i] = BIG
     bounds_out[base + 3 + i] = -BIG
     bounds_out[base + 6 + i] = 0.0
+    bounds_out[base + 9 + i] = BIG
+    bounds_out[base + 12 + i] = -BIG
+
+
+@wp.func
+def _write_cell_out(
+  ref: wp.vec3,
+  w_lo: wp.vec3,
+  w_hi: wp.vec3,
+  ws_lo: wp.vec3,
+  ws_hi: wp.vec3,
+  grid: wp.vec3i,
+  worldid: int,
+  lane: int,
+  cell_out: wp.array1d[wp.vec3],
+) -> tuple[wp.vec3, float, wp.vec3]:
+  """Computes cell `(center, scale, offset)` from reduced world + shadow bounds and writes
+  `cell_out` on `lane == 0`."""
+  c_lo = w_lo
+  c_hi = w_hi
+  if c_lo[0] > c_hi[0]:
+    c_lo = wp.vec3(0.0)
+    c_hi = wp.vec3(0.0)
+  c_ext = c_hi - c_lo
+  largest = wp.max(wp.max(c_ext[0], c_ext[1]), c_ext[2])
+  pad = wp.static(rt_trace.CELL_PAD_REL) * largest + wp.static(rt_trace.CELL_PAD_ABS)
+  span = largest + 4.0 * pad
+  scale = float(1.0)
+  while scale * span > 1.0:
+    scale = 0.5 * scale
+  while 2.0 * scale * span <= 1.0:
+    scale = 2.0 * scale
+  center = 0.5 * (c_lo + c_hi)
+  offset = rt_trace.world_offset(grid, worldid)
+  if lane == 0:
+    slot = worldid * wp.static(rt_trace.CELL_SIZE)
+    cell_out[slot + wp.static(rt_trace.CELL_LOWER)] = c_lo - wp.vec3(pad)
+    cell_out[slot + wp.static(rt_trace.CELL_UPPER)] = c_hi + wp.vec3(pad)
+    cell_out[slot + wp.static(rt_trace.CELL_SCALE)] = wp.vec3(scale)
+    cell_out[slot + wp.static(rt_trace.CELL_CENTER)] = center
+    cell_out[slot + wp.static(rt_trace.CELL_OFFSET)] = offset
+    cell_out[slot + wp.static(rt_trace.CELL_REF)] = ref
+    if ws_lo[0] <= ws_hi[0]:
+      s_ext = ws_hi - ws_lo
+      s_largest = wp.max(wp.max(s_ext[0], s_ext[1]), s_ext[2])
+      s_pad = wp.static(rt_trace.CELL_PAD_REL) * s_largest + wp.static(rt_trace.CELL_PAD_ABS)
+      cell_out[slot + wp.static(rt_trace.CELL_SHADOW_LOWER)] = ws_lo - wp.vec3(s_pad)
+      cell_out[slot + wp.static(rt_trace.CELL_SHADOW_UPPER)] = ws_hi + wp.vec3(s_pad)
+    else:
+      cell_out[slot + wp.static(rt_trace.CELL_SHADOW_LOWER)] = wp.vec3(wp.static(BIG))
+      cell_out[slot + wp.static(rt_trace.CELL_SHADOW_UPPER)] = wp.vec3(-wp.static(BIG))
+  return center, scale, offset
 
 
 @wp.kernel
@@ -461,29 +882,274 @@ def update_cell(
   cell_out: wp.array1d[wp.vec3],
 ):
   """This world's padded cell bounds, uniform normalization scale, scene-coordinate center, grid
-  offset and reference position from its `world_bounds` entries (the padded geometry fits inside a
-  unit cube; the scale is a power of two: exact products and quotients, `trace.py`'s module doc).
-  An empty world has finite padding and scale."""
+  offset, reference position and padded caster-only shadow bounds from its `world_bounds` entries
+  (the padded geometry fits inside a unit cube; the scale is a power of two: exact products and
+  quotients, `trace.py`'s module doc). An empty world has finite padding and scale."""
   worldid = wp.tid()
   base = worldid * BOUNDS
   lo = wp.vec3(bounds[base], bounds[base + 1], bounds[base + 2])
   hi = wp.vec3(bounds[base + 3], bounds[base + 4], bounds[base + 5])
-  slot = worldid * rt_trace.CELL_SIZE
-  if lo[0] > hi[0]:
-    lo = wp.vec3(0.0)
-    hi = wp.vec3(0.0)
-  extent = hi - lo
-  largest = wp.max(wp.max(extent[0], extent[1]), extent[2])
-  pad = wp.static(rt_trace.CELL_PAD_REL) * largest + wp.static(rt_trace.CELL_PAD_ABS)
-  cell_out[slot + rt_trace.CELL_LOWER] = lo - wp.vec3(pad)
-  cell_out[slot + rt_trace.CELL_UPPER] = hi + wp.vec3(pad)
-  span = largest + 4.0 * pad
-  scale = float(1.0)
-  while scale * span > 1.0:
-    scale = 0.5 * scale
-  while 2.0 * scale * span <= 1.0:
-    scale = 2.0 * scale
-  cell_out[slot + rt_trace.CELL_SCALE] = wp.vec3(scale)
-  cell_out[slot + rt_trace.CELL_CENTER] = 0.5 * (lo + hi)
-  cell_out[slot + rt_trace.CELL_OFFSET] = rt_trace.world_offset(grid, worldid)
-  cell_out[slot + rt_trace.CELL_REF] = wp.vec3(bounds[base + 6], bounds[base + 7], bounds[base + 8])
+  ref = wp.vec3(bounds[base + 6], bounds[base + 7], bounds[base + 8])
+  s_lo = wp.vec3(bounds[base + 9], bounds[base + 10], bounds[base + 11])
+  s_hi = wp.vec3(bounds[base + 12], bounds[base + 13], bounds[base + 14])
+  _write_cell_out(ref, lo, hi, s_lo, s_hi, grid, worldid, 0, cell_out)
+
+
+@specialize
+def write_world_fused(*, world_optics: bool = False):
+  """Single-launch fused per-world setup kernel for triangle-only scenes (`ntri <=
+  FUSED_SETUP_MAX_WORLD_INSTANCES` and `nworld <= FUSED_SETUP_MAX_WORLDS`): computes world bounds,
+  caster-only shadow bounds, cell transform (`update_cell`), and per-world `OptixInstance` records
+  (`write_instances`) in one block per world."""
+  build_tri = _make_tri_instance(world_optics=world_optics)
+
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    module_options={"default_grid_stride": False, "block_dim": BOUNDS_BLOCK},
+  )
+  def fused_world_setup(
+    # Model:
+    instance_type: wp.array1d[int],
+    instance_mesh: wp.array2d[int],
+    color_rule: int,
+    instance_material: wp.array2d[int],
+    instance_size: wp.array2d[wp.vec3],
+    instance_color: wp.array2d[wp.vec4],
+    material_base_color: wp.array2d[wp.vec4],
+    mesh_handle: wp.array1d[wp.uint64],
+    mesh_lower: wp.array1d[wp.vec3],
+    mesh_upper: wp.array1d[wp.vec3],
+    mesh_frame_t: wp.array1d[wp.mat33],
+    cube_handle: wp.uint64,
+    hfield_handle: wp.array1d[wp.uint64],
+    hfield_half: wp.array1d[wp.vec3],
+    instance_flags: wp.array1d[wp.uint32],
+    instance_handle: wp.array1d[wp.uint64],
+    instance_mask: wp.array1d[wp.uint32],
+    # Data in:
+    instance_pos_in: wp.array2d[wp.vec3],
+    instance_rot_in: wp.array2d[wp.mat33],
+    instance_visible_in: wp.array2d[int],
+    visible_slot: wp.array1d[int],
+    # In:
+    use_visible: bool,
+    ids: wp.array1d[int],
+    cols: wp.array1d[int],
+    grid: wp.vec3i,
+    reach_limits: wp.vec3,
+    # Out:
+    cell_out: wp.array1d[wp.vec3],
+    instances_out: wp.array1d[OptixInstance],
+  ):
+    """Fused bounds, cell and triangle-instance writer for one world per block."""
+    worldid, lane = wp.tid()
+    lanes = wp.block_dim()
+    n = ids.shape[0]
+    ref, w_lo, w_hi, ws_lo, ws_hi = _reduce_world_bounds(
+      instance_type,
+      instance_mesh,
+      color_rule,
+      instance_material,
+      instance_size,
+      instance_color,
+      material_base_color,
+      instance_mask,
+      mesh_lower,
+      mesh_upper,
+      mesh_frame_t,
+      hfield_half,
+      instance_pos_in,
+      instance_rot_in,
+      instance_visible_in,
+      visible_slot,
+      use_visible,
+      ids,
+      cols,
+      n,
+      worldid,
+      lane,
+      lanes,
+      reach_limits,
+    )
+    center, scale, offset = _write_cell_out(ref, w_lo, w_hi, ws_lo, ws_hi, grid, worldid, lane, cell_out)
+    for k in range(lane, n, lanes):
+      gi = ids[k]
+      col = cols[k]
+      rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
+      size = batched(instance_size, worldid, gi)
+      pos = wp.vec3(instance_pos_in[worldid, col])
+      rot = wp.mat33(instance_rot_in[worldid, col])
+      ok = reach.drawn_in(ref, pos, rot, size, reach_limits)
+      cpos = wp.where(ok, (pos - center) * scale + offset, offset)
+      crot = rot if ok else wp.mat33(0.0)
+      visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)
+      instances_out[worldid * n + k] = build_tri(
+        instance_type,
+        instance_mesh,
+        mesh_handle,
+        mesh_frame_t,
+        cube_handle,
+        hfield_handle,
+        instance_flags,
+        instance_handle,
+        instance_mask,
+        worldid,
+        gi,
+        instance_type[gi],
+        size,
+        cpos,
+        crot,
+        scale,
+        ok,
+        visible,
+      )
+
+  return fused_world_setup
+
+
+@specialize
+def write_world_fused_mixed(*, world_optics: bool = False):
+  """Single-launch fused per-world setup kernel for scenes with any mix of triangle (mesh/SDF/
+  hfield/box), linear-curve (sphere/capsule), and custom-primitive (ellipsoid/cylinder) instances
+  (`ntri + ncurve + nprim <= FUSED_SETUP_MAX_WORLD_INSTANCES` and `nworld <=
+  FUSED_SETUP_MAX_WORLDS`): computes world bounds, caster-only shadow bounds, cell transform
+  (`update_cell`), and writes triangle `OptixInstance` records, curve vertices/widths, and
+  custom-primitive AABBs/codes in one block per world.
+
+  `ids` and `cols` hold `tri_ids + curve_ids + prim_ids` in exact group order (`ntri`, `ncurve`,
+  `nprim`)."""
+  build_tri = _make_tri_instance(world_optics=world_optics)
+
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    module_options={"default_grid_stride": False, "block_dim": BOUNDS_BLOCK},
+  )
+  def fused_world_setup_mixed(
+    # Model:
+    instance_type: wp.array1d[int],
+    instance_mesh: wp.array2d[int],
+    color_rule: int,
+    instance_material: wp.array2d[int],
+    instance_size: wp.array2d[wp.vec3],
+    instance_color: wp.array2d[wp.vec4],
+    material_base_color: wp.array2d[wp.vec4],
+    mesh_handle: wp.array1d[wp.uint64],
+    mesh_lower: wp.array1d[wp.vec3],
+    mesh_upper: wp.array1d[wp.vec3],
+    mesh_frame_t: wp.array1d[wp.mat33],
+    cube_handle: wp.uint64,
+    hfield_handle: wp.array1d[wp.uint64],
+    hfield_half: wp.array1d[wp.vec3],
+    instance_flags: wp.array1d[wp.uint32],
+    instance_handle: wp.array1d[wp.uint64],
+    instance_mask: wp.array1d[wp.uint32],
+    # Data in:
+    instance_pos_in: wp.array2d[wp.vec3],
+    instance_rot_in: wp.array2d[wp.mat33],
+    instance_visible_in: wp.array2d[int],
+    visible_slot: wp.array1d[int],
+    # In:
+    use_visible: bool,
+    ids: wp.array1d[int],
+    cols: wp.array1d[int],
+    ntri: int,
+    ncurve: int,
+    nprim: int,
+    grid: wp.vec3i,
+    reach_limits: wp.vec3,
+    # Out:
+    cell_out: wp.array1d[wp.vec3],
+    instances_out: wp.array1d[OptixInstance],
+    curve_vertices_out: wp.array1d[wp.vec3],
+    curve_widths_out: wp.array1d[float],
+    prim_aabbs_out: wp.array1d[Aabb],
+    prim_code_out: wp.array2d[int],
+  ):
+    """Fused bounds, cell, and triangle / curve / primitive writer for one world per block."""
+    worldid, lane = wp.tid()
+    lanes = wp.block_dim()
+    n = ntri + ncurve + nprim
+    ref, w_lo, w_hi, ws_lo, ws_hi = _reduce_world_bounds(
+      instance_type,
+      instance_mesh,
+      color_rule,
+      instance_material,
+      instance_size,
+      instance_color,
+      material_base_color,
+      instance_mask,
+      mesh_lower,
+      mesh_upper,
+      mesh_frame_t,
+      hfield_half,
+      instance_pos_in,
+      instance_rot_in,
+      instance_visible_in,
+      visible_slot,
+      use_visible,
+      ids,
+      cols,
+      n,
+      worldid,
+      lane,
+      lanes,
+      reach_limits,
+    )
+    center, scale, offset = _write_cell_out(ref, w_lo, w_hi, ws_lo, ws_hi, grid, worldid, lane, cell_out)
+    for k in range(lane, n, lanes):
+      gi = ids[k]
+      col = cols[k]
+      rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
+      size = batched(instance_size, worldid, gi)
+      pos = wp.vec3(instance_pos_in[worldid, col])
+      rot = wp.mat33(instance_rot_in[worldid, col])
+      ok = reach.drawn_in(ref, pos, rot, size, reach_limits)
+      cpos = wp.where(ok, (pos - center) * scale + offset, offset)
+      crot = rot if ok else wp.mat33(0.0)
+      visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)
+      gtype = instance_type[gi]
+      if k < ntri:
+        instances_out[worldid * ntri + k] = build_tri(
+          instance_type,
+          instance_mesh,
+          mesh_handle,
+          mesh_frame_t,
+          cube_handle,
+          hfield_handle,
+          instance_flags,
+          instance_handle,
+          instance_mask,
+          worldid,
+          gi,
+          gtype,
+          size,
+          cpos,
+          crot,
+          scale,
+          ok,
+          visible,
+        )
+      elif k < ntri + ncurve:
+        ck = k - ntri
+        csize = size * scale
+        caxis = wp.vec3(0.0)
+        if gtype == int(ShapeType.CAPSULE) and ok:
+          caxis = csize[1] * wp.vec3(crot[0, 2], crot[1, 2], crot[2, 2])
+        ci = worldid * ncurve + ck
+        curve_vertices_out[2 * ci] = cpos - caxis
+        curve_vertices_out[2 * ci + 1] = cpos + caxis
+        radius = wp.where(visible, csize[0], 0.0)
+        curve_widths_out[2 * ci] = radius
+        curve_widths_out[2 * ci + 1] = radius
+      else:
+        pk = k - ntri - ncurve
+        csize = size * scale
+        pi = worldid * nprim + pk
+        prim_aabbs_out[pi] = Aabb(cpos[0], cpos[1], cpos[2], cpos[0], cpos[1], cpos[2])
+        if visible:
+          prim_aabbs_out[pi] = padded_aabb(gtype, cpos, crot, csize)
+        prim_code_out[worldid, pk] = wp.where(visible, gi, -1 - gi)
+
+  return fused_world_setup_mixed

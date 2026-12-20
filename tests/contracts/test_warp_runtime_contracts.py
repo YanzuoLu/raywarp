@@ -21,18 +21,18 @@ from raywarp.core.trace.context import FrameContext
 from raywarp.core.trace.rays.primary import PINHOLE
 
 
-@pytest.mark.parametrize("version", ["1.17.2", "1.19.0", "1.20.0", "2.0.0", "unknown"])
+@pytest.mark.parametrize("version", ["1.17.2", "1.19.0", "1.21.0", "2.0.0", "unknown"])
 def test_unverified_private_bvh_contract_fails_before_compile(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
   monkeypatch.setattr(wp, "__version__", version)
   single = (True, False, False, False, 0)
   shared = (True, True, False, False, 0)
   assert query.module_options((False, False, False, False, 0), ordered=False) == {}
   for trees, ordered in ((single, False), (single, True), (shared, False)):
-    with pytest.raises(RuntimeError, match=r"validated warp-lang \(1\.18\.x\)"):
+    with pytest.raises(RuntimeError, match=r"validated warp-lang \(1\.18\.x, 1\.20\.x\)"):
       query.module_options(trees, ordered=ordered)
 
 
-@pytest.mark.parametrize("version", ["1.18.0", "1.18.3", "1.18.0+owned"])
+@pytest.mark.parametrize("version", ["1.18.0", "1.18.3", "1.18.0+owned", "1.20.0", "1.20.1"])
 def test_validated_warp_family_can_select_private_nodes(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
   monkeypatch.setattr(wp, "__version__", version)
   assert query.module_options((True, False, False, False, 0), ordered=True)
@@ -203,7 +203,10 @@ def test_binding_module_kernels_are_not_compiled_without_permission(monkeypatch:
       features=features,
       effective=features,
       scene=SimpleNamespace(nlight=0, deformables=SimpleNamespace(count=0), binding=_Binding(), device="cpu"),
-      settings=SimpleNamespace(performance=SimpleNamespace(rebuild_every=0)),
+      settings=SimpleNamespace(
+        performance=SimpleNamespace(rebuild_every=0),
+        sensor=SimpleNamespace(color=lambda: False, depth="off"),
+      ),
       layout=SimpleNamespace(per_world=np.zeros(1, bool), groups={}),
       per_world_fields=frozenset(),
       camera_model=PINHOLE,

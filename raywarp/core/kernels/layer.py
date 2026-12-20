@@ -1,33 +1,24 @@
 """The color of one surface a camera ray meets, and how translucent layers stack up front to back.
 
-One camera-ray hit of the megakernel shaded (`make_shade_layer`); `pixel.make_trace_pixel`
-composites the layers front to back (`composite`, as the GI probe rays do). A MuJoCo
-`reflectance` is the specular lobe's F0 (`evaluate.mirror_reflectance`): its reflection is the
-glossy reflection of every specular lobe (`kernels/reflections.py`)."""
+Translucent and solid-dielectric layer coverage (`make_coverage`, `exit_solid_coverage`), nested
+dielectric media (`MediumStack`), and front-to-back compositing (`composite`)."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Final, cast
+from typing import Final
 
 import warp as wp
 
-from raywarp._base.types import CLOSED_PANE, MEDIUM_IOR, ROW_MEDIUM
-from raywarp.core.kernels import first_hit
+from raywarp._base.types import CLOSED_PANE, DEFAULT_MATERIAL_PARAMS, MEDIUM_IOR, ROW_MEDIUM
 from raywarp.core.kernels.abi import rays, toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.rays import GeometryFields
-from raywarp.core.kernels.abi.structs import EnvironmentArrays, Params
-from raywarp.core.kernels.abi.tables import exposure_at
-from raywarp.core.kernels.generic import concrete, device_generic, specialize
-from raywarp.core.kernels.surface import ShadeSurface, ShadeSurfaceSplit
+from raywarp.core.kernels.abi.structs import EnvFields
+from raywarp.core.kernels.abi.tables import instance_rgba, material_value
+from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.environment import ibl
-from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials import brdf
-from raywarp.core.shade.materials.material import MaterialTables, Surface, make_relative_emission
-
-if TYPE_CHECKING:
-  from raywarp.core.shade.materials.evaluate import EvalSurface
+from raywarp.core.shade.materials.material import COAT_F0, Surface, coat_transmittance
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -36,16 +27,17 @@ MIN_THROUGHPUT: Final = 1.0 / 255.0
 # The cone widening per unit alpha of a rough thin-walled transmissive layer: both interfaces of a
 # wall of IOR 1.5, (1 - 1 / 1.5) entering + (1.5 - 1) leaving (`transmit_step`).
 _THIN_WALL_SPREAD: Final = 5.0 / 6.0
+_NO_ROUGHNESS: Final = DEFAULT_MATERIAL_PARAMS[1]
 
-# (Argument lists: the factories' docstrings; ruff format would put one argument type per line.)
-# fmt: off
-# shade_layer(geo, mats, lit, env, p, worldid, hit, point, direction, cone, spread, headlight_dir,
-# seed, stream) -> R (`make_shade_layer`).
-type _LayerFunc[R] = Callable[[GeometryFields, MaterialTables, Lights, EnvironmentArrays, Params, int, rays.Hit, wp.vec3,
-  wp.vec3, float, float, wp.vec3, int, int], R]
-# fmt: on
-# -> (radiance, its `Coverage`, normal, its `first_hit.SurfaceRecord`).
-type ShadeLayer = _LayerFunc[tuple[wp.vec3, Coverage, wp.vec3, first_hit.SurfaceRecord]]
+
+@wp.func(inline=True)
+def throughput_below_min(
+  # In:
+  throughput: float,
+  tint: wp.vec3,
+) -> bool:
+  """Whether tinted throughput `max(tint) * throughput` cannot change an 8-bit pixel."""
+  return wp.max(tint[0], wp.max(tint[1], tint[2])) * throughput < wp.static(MIN_THROUGHPUT)
 
 
 @wp.func(inline=True)
@@ -141,6 +133,236 @@ def transmit_step(
 
 
 @wp.struct
+class MediumStack:
+  """Register-only 2-slot priority stack for nested dielectric media (e.g. water-in-glass-in-air).
+
+  Zero bytes in `LaunchParams` and zero global memory: kept strictly in per-thread registers
+  across the layer loop (`pixel.py`). An empty slot has `inst = -1`, `ior = 1.0`, `prio = -1`
+  (air). When two media overlap, the higher `prio` value wins as the active medium.
+  """
+
+  inst0: wp.int32
+  ior0: wp.float32
+  sigma0: wp.vec3
+  prio0: wp.int32
+  inst1: wp.int32
+  ior1: wp.float32
+  sigma1: wp.vec3
+  prio1: wp.int32
+
+
+@wp.func(inline=True)
+def empty_medium_stack() -> MediumStack:
+  """Returns an empty 2-slot medium stack representing air (`ior = 1.0`, `sigma = 0`)."""
+  s = MediumStack()
+  s.inst0 = -1
+  s.ior0 = 1.0
+  s.sigma0 = wp.vec3(0.0)
+  s.prio0 = -1
+  s.inst1 = -1
+  s.ior1 = 1.0
+  s.sigma1 = wp.vec3(0.0)
+  s.prio1 = -1
+  return s
+
+
+@wp.func(inline=True)
+def active_medium(
+  # In:
+  stack: MediumStack,
+) -> tuple[float, wp.vec3, int, int]:
+  """Returns `(ior, sigma, priority, instance_id)` of the active medium in `stack` (slot 0 is
+  kept highest-priority, earliest-entered on tie; air `(1.0, vec3(0), -1, -1)` when empty)."""
+  if stack.inst0 >= 0:
+    return stack.ior0, stack.sigma0, stack.prio0, stack.inst0
+  return 1.0, wp.vec3(0.0), -1, -1
+
+
+@wp.func(inline=True)
+def _push_medium(
+  # In:
+  stack: MediumStack,
+  inst: int,
+  ior: float,
+  sigma: wp.vec3,
+  prio: int,
+) -> MediumStack:
+  """Inserts `(inst, ior, sigma, prio)` while keeping slot 0 as the active medium (higher or equal
+  priority displaces slot 0 into slot 1 so equal-priority nested dielectrics stay visible; strictly
+  lower priority enters slot 1 as an overridden medium)."""
+  out = stack
+  if out.inst0 == inst:
+    out.ior0 = ior
+    out.sigma0 = sigma
+    out.prio0 = prio
+    return out
+  if out.inst1 == inst:
+    if prio >= out.prio0:
+      out.inst1 = out.inst0
+      out.ior1 = out.ior0
+      out.sigma1 = out.sigma0
+      out.prio1 = out.prio0
+      out.inst0 = inst
+      out.ior0 = ior
+      out.sigma0 = sigma
+      out.prio0 = prio
+    else:
+      out.ior1 = ior
+      out.sigma1 = sigma
+      out.prio1 = prio
+    return out
+  if out.inst0 < 0:
+    out.inst0 = inst
+    out.ior0 = ior
+    out.sigma0 = sigma
+    out.prio0 = prio
+    return out
+  if prio >= out.prio0:
+    out.inst1 = out.inst0
+    out.ior1 = out.ior0
+    out.sigma1 = out.sigma0
+    out.prio1 = out.prio0
+    out.inst0 = inst
+    out.ior0 = ior
+    out.sigma0 = sigma
+    out.prio0 = prio
+    return out
+  if out.inst1 < 0 or prio >= out.prio1:
+    out.inst1 = inst
+    out.ior1 = ior
+    out.sigma1 = sigma
+    out.prio1 = prio
+  return out
+
+
+@wp.func(inline=True)
+def _remove_medium(
+  # In:
+  stack: MediumStack,
+  inst: int,
+) -> tuple[MediumStack, bool]:
+  """Removes `inst` from `stack` if present, promoting slot 1 into slot 0 when slot 0 leaves."""
+  out = stack
+  if out.inst0 == inst:
+    out.inst0 = out.inst1
+    out.ior0 = out.ior1
+    out.sigma0 = out.sigma1
+    out.prio0 = out.prio1
+    out.inst1 = -1
+    out.ior1 = 1.0
+    out.sigma1 = wp.vec3(0.0)
+    out.prio1 = -1
+    return out, True
+  if out.inst1 == inst:
+    out.inst1 = -1
+    out.ior1 = 1.0
+    out.sigma1 = wp.vec3(0.0)
+    out.prio1 = -1
+    return out, True
+  return out, False
+
+
+@wp.func(inline=True)
+def exit_medium_ior(
+  # In:
+  stack: MediumStack,
+  inst: int,
+) -> float:
+  """Returns the refractive index `n_out` outside `inst` when exiting it from `stack` (`1.0` for
+  air)."""
+  after, _found = _remove_medium(stack, inst)
+  n_out, _s, _p, _i = active_medium(after)
+  return n_out
+
+
+@wp.func(inline=True)
+def medium_absorb(
+  # In:
+  stack: MediumStack,
+  dist: float,
+  tint: wp.vec3,
+) -> wp.vec3:
+  """Applies Beer-Lambert absorption of the active medium in `stack` along distance `dist`."""
+  _ior, sigma, _prio, inst = active_medium(stack)
+  if inst < 0 or dist <= 0.0:
+    return tint
+  return wp.cw_mul(tint, wp.vec3(wp.exp(-sigma[0] * dist), wp.exp(-sigma[1] * dist), wp.exp(-sigma[2] * dist)))
+
+
+@wp.func
+def nested_dielectric_step_tir(
+  # In:
+  stack: MediumStack,
+  instance_id: int,
+  ior_hit: float,
+  sigma_hit: wp.vec3,
+  prio_hit: int,
+  normal: wp.vec3,
+  roughness: float,
+  direction: wp.vec3,
+  spread: float,
+) -> tuple[MediumStack, wp.vec3, float, bool, bool]:
+  """Advances a ray across a nested dielectric interface using a 2-slot priority stack.
+
+  Returns `(new_stack, new_direction, new_spread, is_real_interface, is_tir)`. On a false interface
+  (entering or exiting a lower-priority medium wholly inside a higher-priority medium), the stack
+  is updated without bending the ray (`is_real_interface = False`). On total internal reflection,
+  the ray reflects with `is_tir = True` and `stack` is left unchanged.
+  """
+  alpha = roughness * roughness
+  if ior_hit <= 0.0:
+    return stack, direction, spread + wp.static(_THIN_WALL_SPREAD) * alpha, True, False
+  entering = wp.dot(normal, direction) < 0.0
+  n_in, _s_in, p_in, active_inst = active_medium(stack)
+  if entering:
+    pushed = _push_medium(stack, instance_id, ior_hit, sigma_hit, prio_hit)
+    if active_inst >= 0 and (prio_hit < p_in or active_inst == instance_id):
+      return pushed, direction, spread, False, False
+    eta = n_in / ior_hit
+    cosi = -wp.dot(normal, direction)
+    k = 1.0 - eta * eta * (1.0 - cosi * cosi)
+    if k < 0.0:
+      return stack, wp.normalize(direction + 2.0 * cosi * normal), spread + 2.0 * alpha, True, True
+    out_dir = wp.normalize(eta * direction + (eta * cosi - wp.sqrt(k)) * normal)
+    return pushed, out_dir, spread + wp.abs(1.0 - eta) * alpha, True, False
+  after, found = _remove_medium(stack, instance_id)
+  if found and active_inst != instance_id:
+    return after, direction, spread, False, False
+  n_out, _s_out, _p_out, _i_out = active_medium(after)
+  eta = wp.where(found, n_in / n_out, ior_hit / n_in)
+  n = -normal
+  cosi = -wp.dot(n, direction)
+  k = 1.0 - eta * eta * (1.0 - cosi * cosi)
+  if k < 0.0:
+    return stack, wp.normalize(direction + 2.0 * cosi * n), spread + 2.0 * alpha, True, True
+  out_dir = wp.normalize(eta * direction + (eta * cosi - wp.sqrt(k)) * n)
+  return after, out_dir, spread + wp.abs(1.0 - eta) * alpha, True, False
+
+
+@wp.func
+def nested_dielectric_step(
+  # In:
+  stack: MediumStack,
+  instance_id: int,
+  ior_hit: float,
+  sigma_hit: wp.vec3,
+  prio_hit: int,
+  normal: wp.vec3,
+  roughness: float,
+  direction: wp.vec3,
+  spread: float,
+) -> tuple[MediumStack, wp.vec3, float, bool]:
+  """Advances a ray across a nested dielectric interface using a 2-slot priority stack.
+
+  Returns `(new_stack, new_direction, new_spread, is_real_interface)`.
+  """
+  new_stack, out_dir, new_spread, is_real, _is_tir = nested_dielectric_step_tir(
+    stack, instance_id, ior_hit, sigma_hit, prio_hit, normal, roughness, direction, spread
+  )
+  return new_stack, out_dir, new_spread, is_real
+
+
+@wp.struct
 class Coverage:
   """What compositing a translucent layer over the ones behind reads of its surface
   (`make_shade_layer`: evaluated before the shading's shadow and reflection rays, so that only
@@ -185,6 +407,68 @@ def _folded[G: GeometryFields](
   return alpha
 
 
+@wp.func(inline=True)
+def _relative_reflectance(refl: float, n_in: float) -> float:
+  """Converts air reflectance `refl` (F0 = 0.16 * refl^2) to relative interface reflectance against
+  incident medium `n_in` (fixes submerged dielectric over-Fresnel)."""
+  if n_in == 1.0:
+    return refl
+  sqrt_f0 = wp.min(0.4 * refl, 0.9999)
+  n_surf = (1.0 + sqrt_f0) / wp.max(1.0 - sqrt_f0, 1.0e-4)
+  r_rel = wp.abs(n_surf - n_in) / wp.max(n_surf + n_in, 1.0e-4)
+  return r_rel * 2.5
+
+
+@wp.func(inline=True)
+@device_generic
+def _coat_coverage[E: EnvFields](
+  env: E,
+  surface: Surface,
+  nov: float,
+  cnov: float,
+  coat_f0: float,
+  e: wp.vec3,
+  trans_color: wp.vec3,
+  layered_openpbr: bool,
+) -> tuple[wp.vec3, wp.vec3]:
+  """Applies clearcoat reflection and OpenPBR `coat_color` transmittance to `(e, trans_color)`."""
+  if layered_openpbr:
+    coat_t = coat_transmittance(surface.coat_color, surface.coat_ior, nov, cnov)
+    trans_color = wp.cw_mul(trans_color, wp.vec3(1.0 - surface.clearcoat) + coat_t * surface.clearcoat)
+  if surface.clearcoat_roughness <= 0.05:
+    om_c = 1.0 - wp.clamp(cnov, 0.0, 1.0)
+    om_c5 = om_c * om_c * om_c * om_c * om_c
+    coat_e = surface.clearcoat * (coat_f0 + (1.0 - coat_f0) * om_c5)
+  else:
+    pr_c, _alpha_c = brdf.roughness_to_alpha(surface.clearcoat_roughness)
+    dfg_c = ibl.sample_dfg(env.dfg_lut, cnov, pr_c)
+    coat_e = surface.clearcoat * (dfg_c[0] * (1.0 - coat_f0) + dfg_c[1] * coat_f0)
+  return e * (1.0 - coat_e) + wp.vec3(coat_e), trans_color
+
+
+@wp.func(inline=True)
+@device_generic
+def _base_fresnel_coverage[E: EnvFields](
+  env: E,
+  surface: Surface,
+  nov: float,
+  f0: wp.vec3,
+  f90: wp.vec3,
+  f0_unw: wp.vec3,
+  f90_unw: wp.vec3,
+) -> wp.vec3:
+  """Directional specular albedo for transmissive coverage (analytic Schlick for smooth glass)."""
+  if surface.perceptual_roughness <= 0.05 and surface.metallic == 0.0:
+    om = 1.0 - wp.clamp(nov, 0.0, 1.0)
+    om5 = om * om * om * om * om
+    return f0 + (f90 - f0) * om5
+  pr, _alpha = brdf.roughness_to_alpha(surface.perceptual_roughness)
+  dfg_ms = ibl.sample_dfg_ms(env.dfg_lut, nov, pr)
+  dfg = wp.vec2(dfg_ms[0], dfg_ms[1])
+  comp = brdf.energy_compensation_openpbr(f0_unw, f90_unw, dfg_ms, brdf.specular_albedo_rgb(f0_unw, f90_unw, dfg))
+  return wp.cw_mul(brdf.specular_albedo_rgb(f0, f90, dfg), comp)
+
+
 @specialize
 def make_coverage(f: Features, *, fold: bool):
   """coverage(geo, env, surface, normal, direction, hit) -> the `Coverage` of the layer `surface`
@@ -193,21 +477,29 @@ def make_coverage(f: Features, *, fold: bool):
   culled, where a tier build's culling switch is on; probe rays meet both faces)."""
   transmissive = f.transparency and f.transmissive
   fold_panes = fold
+  specular_weight = f.specular_weight
+  clearcoat = f.clearcoat
+  layered_coat = f.coat_layer or f.coat_normal
+  gate = toggles.bound_on(f.bound)
+  field = toggles.bound_on(f.bound, high=True)
   setting = toggles.setting_on(f)  # culling: a tier build reads it at run time
 
   @wp.func(inline=True)
   @device_generic
-  def coverage[G: GeometryFields](
+  def coverage[G: GeometryFields, E: EnvFields](
     # Model:
     geo: G,
-    env: EnvironmentArrays,
+    env: E,
     # In:
     surface: Surface,
     normal: wp.vec3,
     direction: wp.vec3,
     hit: rays.Hit,
+    n_in: float = 1.0,
   ) -> Coverage:
-    """The layer's coverage terms (`Coverage`)."""
+    """The layer's coverage terms (`Coverage`), accounting for submerged relative Fresnel when
+    `n_in != 1.0`, `specular_color` F0 tint, OpenPBR `coat_color` transmittance, and fast analytic
+    Schlick Fresnel for smooth interfaces (skipping redundant `ibl.sample_dfg*` fetches)."""
     c = Coverage()
     alpha = surface.alpha
     if wp.static(fold_panes):
@@ -220,15 +512,98 @@ def make_coverage(f: Features, *, fold: bool):
     if wp.static(transmissive):
       if surface.specular_only:
         nov = wp.max(wp.dot(normal, -direction), 1.0e-4)
-        pr, _alpha = brdf.roughness_to_alpha(surface.perceptual_roughness)
-        f0 = brdf.surface_f0(surface.base_color, surface.metallic, surface.reflectance)
-        e = brdf.specular_albedo(f0, ibl.sample_dfg(env.dfg_lut, nov, pr))
-        c.reflected = wp.clamp((e[0] + e[1] + e[2]) * wp.static(1.0 / 3.0), 0.0, 1.0)
+        refl = _relative_reflectance(surface.reflectance, n_in)
+        sc = surface.specular_color
+        has_tint = surface.has_specular_color and (sc[0] != 1.0 or sc[1] != 1.0 or sc[2] != 1.0)
+        f0 = (
+          brdf.surface_f0_tinted(surface.base_color, surface.metallic, refl, sc)
+          if has_tint
+          else brdf.surface_f0(surface.base_color, surface.metallic, refl)
+        )
+        f90 = wp.vec3(1.0)
+        f0_unw, f90_unw = f0, f90
+        if wp.static(specular_weight):
+          weighted = gate(surface.bits, wp.static(toggles.CLASS_MATERIALS)) and field(
+            surface.bits2, wp.static(toggles.MAT_SPECULAR_WEIGHT)
+          )
+          if weighted and not surface.preserve_specular_coefficients:
+            f0, f90 = brdf.weighted_fresnel(surface.base_color, surface.metallic, refl, surface.specular_weight)
+            if has_tint:
+              d_scalar = wp.static(brdf.DIELECTRIC_F0_SCALE) * refl * refl
+              f0_d_t = wp.vec3(
+                wp.clamp(d_scalar * sc[0], 0.0, 1.0),
+                wp.clamp(d_scalar * sc[1], 0.0, 1.0),
+                wp.clamp(d_scalar * sc[2], 0.0, 1.0),
+              )
+              f0 = surface.base_color * (surface.metallic * surface.specular_weight) + f0_d_t * (1.0 - surface.metallic)
+        e = _base_fresnel_coverage(env, surface, nov, f0, f90, f0_unw, f90_unw)
         b = surface.base_color
-        c.color = wp.vec3(wp.clamp(b[0], 0.0, 1.0), wp.clamp(b[1], 0.0, 1.0), wp.clamp(b[2], 0.0, 1.0))
+        trans_color = wp.vec3(wp.clamp(b[0], 0.0, 1.0), wp.clamp(b[1], 0.0, 1.0), wp.clamp(b[2], 0.0, 1.0))
+        if wp.static(clearcoat):
+          if gate(surface.bits, wp.static(toggles.CLASS_COAT)) and surface.clearcoat > 0.0:
+            cnov = nov
+            coat_f0 = wp.static(COAT_F0)
+            layered_openpbr = False
+            if wp.static(layered_coat):
+              if gate(surface.bits, wp.static(toggles.CLASS_LAYERS)):
+                cnov = surface.coat_nov
+                if surface.coat_openpbr:
+                  coat_f0 = brdf.dielectric_f0(surface.coat_ior)
+                  layered_openpbr = True
+            e, trans_color = _coat_coverage(env, surface, nov, cnov, coat_f0, e, trans_color, layered_openpbr)
+        c.reflected = wp.clamp((e[0] + e[1] + e[2]) * wp.static(1.0 / 3.0), 0.0, 1.0)
+        c.color = trans_color
     return c
 
   return coverage
+
+
+@wp.func(inline=True)
+@device_generic
+def exit_solid_coverage[G: GeometryFields](
+  # Model:
+  geo: G,
+  material_specular_roughness: wp.array2d[wp.float32],
+  instance_optics: wp.array2d[wp.vec4],
+  # In:
+  worldid: int,
+  gi: int,
+  opt_inst: int,
+  normal: wp.vec3,
+  direction: wp.vec3,
+  n_out: float = 1.0,
+) -> Coverage:
+  """Fast `Coverage` for a ray exiting a solid dielectric (`leaves_solid` is True).
+
+  Skips full surface/texture/ORM/normal shading and 2x `ibl.sample_dfg` LUT fetches: exit faces
+  never add direct/indirect lighting (`layer_scale == 0`), so only scalar opacity/color/roughness
+  and internal Schlick Fresnel against `n_out` (air `1.0` or outer nested medium IOR) are needed
+  for Snell + Beer-Lambert continuation.
+  """
+  c = Coverage()
+  rgba, mat_id = instance_rgba(geo.color_rule, geo.instance_material, geo.instance_color, geo.material_base_color, worldid, gi)
+  # Exit faces of a solid dielectric do not re-apply surface opacity `(1 - opacity)` (already paid
+  # upon entry): only internal Fresnel reflectance `c.reflected` attenuates the exiting ray.
+  c.opacity = 0.0
+  c.specular_only = True
+  c.roughness = material_value(material_specular_roughness, worldid, mat_id, wp.static(_NO_ROUGHNESS))
+  col = wp.vec3(wp.clamp(rgba[0], 0.0, 1.0), wp.clamp(rgba[1], 0.0, 1.0), wp.clamp(rgba[2], 0.0, 1.0))
+  c.color = col
+  c.base_color = col
+  ior = instance_optics[opt_inst, wp.static(ROW_MEDIUM)][wp.static(MEDIUM_IOR)]
+  n_ext = wp.max(n_out, 1.0e-4)
+  eta = ior / n_ext
+  r0 = (ior - n_ext) / wp.max(ior + n_ext, 1.0e-4)
+  r0 = r0 * r0
+  cosi = wp.clamp(wp.dot(normal, direction), 0.0, 1.0)
+  # Internal exit (eta = ior / n_out > 1.0): Schlick Fresnel uses the refracted cosine cos_t so
+  # reflectance rises smoothly to 1.0 at the TIR critical angle instead of snapping at TIR.
+  cos_f = cosi
+  if eta > 1.0:
+    cos_f = wp.sqrt(wp.max(1.0 - eta * eta * (1.0 - cosi * cosi), 0.0))
+  om = 1.0 - cos_f
+  c.reflected = wp.clamp(r0 + (1.0 - r0) * (om * om * om * om * om), 0.0, 1.0)
+  return c
 
 
 @wp.func
@@ -263,72 +638,3 @@ def composite_transmissive(
     throughput * (1.0 - cover.opacity) * (1.0 - cover.reflected),
     wp.cw_mul(tint, cover.color),
   )
-
-
-@specialize
-def make_shade_layer(
-  f: Features,
-  *,
-  eval_surface: EvalSurface,
-  shade_surface: ShadeSurface | ShadeSurfaceSplit,
-):
-  """shade_layer(...) -> (radiance, coverage, normal, its `first_hit.SurfaceRecord`) of one
-  camera-ray hit (its `Coverage`, read before the shading's rays; the record: the surface
-  outputs', `first_hit.capture`), the direct / indirect split from `shade_surface` built with
-  `split` (`first_hit.split_lighting`). Features.world_optics: the coverage reads the world's
-  closed-pane bits (`rays.world_hit`)."""
-  split = first_hit.split_lighting(f)
-  world_optics = f.world_optics
-  coverage = make_coverage(f, fold=f.transparency and f.backface_culling)
-  relative_emission = make_relative_emission(f)
-  # The caller builds shade_surface with the same split flag. Each alias is called
-  # only in its matching wp.static branch; neither adds a device wrapper.
-  shade_split = cast(ShadeSurfaceSplit, shade_surface)
-  shade_plain = cast(ShadeSurface, shade_surface)
-
-  @wp.func
-  @concrete(**{"return": tuple[wp.vec3, Coverage, wp.vec3, first_hit.SurfaceRecord]})
-  @device_generic
-  def shade_layer[G: GeometryFields, M: MaterialTables](
-    # Model:
-    geo: G,
-    mats: M,
-    lit: Lights,
-    env: EnvironmentArrays,
-    p: Params,
-    # In:
-    worldid: int,
-    hit: rays.Hit,
-    point: wp.vec3,
-    direction: wp.vec3,
-    cone: float,
-    spread: float,
-    headlight_dir: wp.vec3,
-    seed: int,
-    stream: int,
-  ) -> tuple[wp.vec3, Coverage, wp.vec3, first_hit.SurfaceRecord]:
-    """The hit's surface shaded towards the ray."""
-    surface, normal = eval_surface(geo, mats, worldid, hit, point, direction, cone)
-    if wp.static(world_optics):
-      cover = coverage(geo, env, surface, normal, direction, rays.world_hit(hit, geo.instance_type.shape[0], worldid))
-    else:
-      cover = coverage(geo, env, surface, normal, direction, hit)
-    if wp.static(split):
-      shaded, direct, rest, coated = shade_split(
-        geo, lit, env, p, worldid, mats, surface, point, normal, -direction, cone, spread, headlight_dir, seed, stream
-      )
-    else:
-      shaded = shade_plain(
-        geo, lit, env, p, worldid, mats, surface, point, normal, -direction, cone, spread, headlight_dir, seed, stream
-      )
-    if wp.static(split):
-      # The emission under the coat (the split is on for the emission output of coated
-      # materials: `first_hit.split_lighting`).
-      rec = first_hit.capture(surface, normal, point, coated, direct, rest)  # pyrefly: ignore[unbound-name]  # bound under `split`
-    else:
-      relative = relative_emission(p.relative_emission, surface)
-      emitted = first_hit.emission_term(surface, exposure_at(env.exposure, worldid), relative)
-      rec = first_hit.capture(surface, normal, point, emitted, wp.vec3(0.0), wp.vec3(0.0))
-    return shaded, cover, normal, rec
-
-  return shade_layer

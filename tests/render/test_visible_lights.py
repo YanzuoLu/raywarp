@@ -3,6 +3,8 @@ radiance they see, against an emissive surface of the same luminance (CPU)."""
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pytest
 from conftest import DOWN, render_host, required
@@ -133,7 +135,8 @@ def test_visible_lights_switch_is_run_time():
   r.update_settings(**{"lighting.visible_lights": False})
   r.render()
   hidden = required(r.outputs.hdr).numpy()[0, 0].reshape(RES, RES, 3).mean(axis=2).copy()
-  assert r.context().features == build
+  assert r.context().features.visible_lights is False
+  assert dataclasses.replace(r.context().features, visible_lights=True) == build
   centre, emissive = _pixel(0.0, 0.0, -3.0), _pixel(1.0, 0.0, -3.0)
   assert hidden[centre] < 0.05 * seen[centre]
   np.testing.assert_allclose(hidden[emissive], seen[emissive], rtol=1e-5)  # geometry stays

@@ -54,6 +54,8 @@ TABLES: Final = frozenset(
     "material.alpha_cutoff",
     "material.texture",
     "material.tex_repeat",
+    "material.tex_variation",
+    "material.tex_uniform",
     "material.uv_world",
   }
 )
@@ -86,6 +88,7 @@ class HostTables:
   tex_layout: np.ndarray[[int], np.dtype[np.int32]]
   nmesh: int
   ntex: int
+  dynamic_textures: frozenset[int] = frozenset()
 
   def entry(self, name: str, *index: int) -> Entry | None:
     """Every world row of table `name`'s entry `index` (None: no table, or out of its range)."""
@@ -96,15 +99,19 @@ class HostTables:
 
 
 def host_tables(scene: GpuScene) -> HostTables:
-  """The host copies `source_of` reads (the scene's static tables)."""
+  """The host copies `source_of` reads (the scene's static tables merged with its binding's model
+  tables, e.g. MuJoCo's `m.geom_dataid`, `m.geom_matid`, `m.mat_texid`, `m.mat_texrepeat`)."""
   records = host_copy(scene.mesh_instances.table)
+  model = {**scene.tables, **scene.binding.slots(None)}
+  dynamic = scene.dynamic_textures.texture_ids if scene.dynamic_textures is not None else frozenset()
   return HostTables(
-    tables={name: np.asarray(host_copy(a), np.float64) for name in TABLES if isinstance(a := scene.tables.get(name), wp.array)},
+    tables={name: np.asarray(host_copy(a), np.float64) for name in TABLES if isinstance(a := model.get(name), wp.array)},
     texcoord=np.asarray(record_field(records, "texcoord"), np.int32).reshape(-1, 2),
     uv_xform=np.asarray(record_field(records, "uv_xform"), np.float32).reshape(-1, 6),
     tex_layout=np.asarray(host_copy(scene.tex_layout), np.int32),
     nmesh=len(scene.meshes.faces),
     ntex=len(scene.textures),
+    dynamic_textures=dynamic,
   )
 
 
@@ -127,7 +134,7 @@ def source_of(h: HostTables, gi: int) -> CutSource | None:
   if world is not None and np.any(world[..., :2] != 0.0):
     return None
   t = int(tex[0])
-  if float(cutoff[0]) <= 0.0 or not 0 <= t < h.ntex:
+  if float(cutoff[0]) <= 0.0 or not 0 <= t < h.ntex or t in h.dynamic_textures:
     return None
   return CutSource(
     mesh=m,
@@ -144,9 +151,20 @@ def allowed(ctx: FrameContext) -> bool:
   """Whether cut-out meshes may get opacity micromaps (`tuning.Tuning.opacity_micromaps`): the
   configuration tests alpha (a build compiling the test for one that does not reads zero
   cutoffs, `frame_structs.alpha_cutoffs`, which baked micromaps would ignore) and every table the
-  alpha test reads is static (no per-world declaration, no live binding slot, no live material
-  UVs), so a bake holds in every world and frame."""
+  alpha test reads is static (no per-world declaration, no batched/dynamic binding slot, no live
+  material UVs), so a bake holds in every world and frame."""
   effective = ctx.effective
-  if not tuning.current().opacity_micromaps or effective.live_material_uv or not effective.alpha_cutout:
+  if (
+    not tuning.current().opacity_micromaps
+    or effective.live_material_uv
+    or not effective.alpha_cutout
+    or ctx.settings.surfaces.foliage_mip_coverage > 0.0
+    or bool(ctx.layout.groups["mesh"].any())
+  ):
     return False
-  return not TABLES & (ctx.per_world_fields | set(ctx.scene.binding.slots(None)))
+  binding = ctx.scene.binding
+  live = set(binding.slots(None))
+  static_slots = getattr(binding, "omm_static_slots", None)
+  if callable(static_slots):
+    live -= set(static_slots())
+  return not TABLES & (ctx.per_world_fields | live)

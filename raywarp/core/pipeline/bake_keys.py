@@ -5,6 +5,7 @@ before any build)."""
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 from typing import TYPE_CHECKING, Final
 
@@ -46,7 +47,17 @@ WORLD_ROWS: Final = frozenset(f.name for f in dataclasses.fields(Frame)) - _SHAR
 # build word copies (`bits`, `bits2`: the serving build's, whose probe-relevant part the host key
 # holds, `probe_features`: a tier build and the settings' own bake alike).
 UNHASHED: Final = frozenset(
-  {"group_root", "flex_group_root", "counters", "hot", "mesh_bvh_id", "nmesh", "ambient", "bits", "bits2"}
+  {
+    "group_root",
+    "flex_group_root",
+    "hot",
+    "mesh_bvh_id",
+    "nmesh",
+    "ambient",
+    "bits",
+    "bits2",
+    "extras",
+  }
 )
 
 
@@ -109,8 +120,8 @@ def grid_key(ctx: FrameContext) -> tuple[object, ...]:
   )
 
 
-# The light fields whose writes can light a lamp the grid was baked dark.
-EMISSION_FIELDS: Final = frozenset({"light.strength", "light.color"})
+# The light/env fields whose writes can light a lamp or sun the grid was baked dark.
+EMISSION_FIELDS: Final = frozenset({"light.strength", "light.color", "light.active", "env.id"})
 
 
 def emission_varies(scene: GpuScene, per_world_fields: Set[str]) -> bool:
@@ -150,10 +161,11 @@ def gi_key(
   every input of the placement and of the bake (world 0's frame before the volume exists;
   `see_host`, `hidden`: the instances the probe rays pass and do not see)."""
   inputs = (
-    frame_structs.materials(ctx, source),
+    frame_structs.probe_materials(ctx, source),
     frame_structs.probe_environment(ctx, source),
     frame_structs.lights_struct(ctx, None),
   )
+  scene = ctx.scene
   host = (
     probe_features(ctx),
     ctx.settings.gi,
@@ -162,7 +174,14 @@ def gi_key(
     ctx.settings.lighting.light_grid_cell,
     see_host,
     hidden,
-    host_copy(groups.group_digest),
+    groups.group_digest_host,
+    scene.portals,
+    scene.light_link_mask,
+    scene.shadow_link_mask,
+    scene.inst_light_link_mask,
+    scene.inst_shadow_link_mask,
+    scene.light_tex_id,
+    scene.texture_version,
     *shapes(ctx),
   )
   return bake_cache.key("gi", ctx.scene.device, trace_inputs(ctx, source), *map(world0, inputs), host=host)
@@ -176,5 +195,11 @@ def cube_layout() -> tuple[int, int, int]:
 
 def trace_inputs(ctx: FrameContext, frame: Frame) -> rays.OptixFields:
   """World 0's rows of what a bake's geometry rays read besides the meshes (`shapes`): the
-  instance frames, sizes, colors and cut-out tables, without any BVH (a bake key; `world0`)."""
-  return world0(frame_structs.optix_geometry(ctx, frame))
+  instance frames, sizes, colors and cut-out tables, without any BVH (a bake key; `world0`).
+  Clears camera-only anisotropy bits so `surfaces.anisotropy` changes never invalidate GI bakes."""
+  geo = world0(frame_structs.optix_geometry(ctx, frame))
+  if geo.rt.anisotropy != 1:
+    rt_copy = copy.copy(geo.rt)
+    rt_copy.anisotropy = 1
+    geo.rt = rt_copy
+  return geo

@@ -14,6 +14,7 @@ BVHs).
 
 from __future__ import annotations
 
+import threading
 import weakref
 from collections.abc import Callable
 from typing import Final, cast, final
@@ -32,53 +33,29 @@ _HALF: Final = 16
 
 
 @wp.kernel(module="unique", enable_backward=False, module_options={"extra_build_options": nodes.BUILD_OPTIONS})
-def _mesh_max_nodes(
+def _mesh_meta(
   # In:
   ids: wp.array1d[wp.uint64],
   # Out:
-  count_out: wp.array1d[int],
+  meta_out: wp.array1d[wp.vec3i],
 ):
-  """Node capacity of mesh i's BVH."""
+  """`(recorded_depth, max_nodes, num_items)` of mesh i's BVH in a single pass."""
   i = wp.tid()
-  count_out[i] = native.mesh_max_nodes(ids[i])
+  mid = ids[i]
+  meta_out[i] = wp.vec3i(native.mesh_max_depth(mid), native.mesh_max_nodes(mid), native.mesh_num_items(mid))
 
 
 @wp.kernel(module="unique", enable_backward=False, module_options={"extra_build_options": nodes.BUILD_OPTIONS})
-def _mesh_num_items(
+def _bvh_meta(
   # In:
   ids: wp.array1d[wp.uint64],
   # Out:
-  count_out: wp.array1d[int],
+  meta_out: wp.array1d[wp.vec3i],
 ):
-  """Triangle count of mesh i's BVH."""
+  """`(recorded_depth, max_nodes, 0)` of BVH i in a single pass."""
   i = wp.tid()
-  count_out[i] = native.mesh_num_items(ids[i])
-
-
-@wp.kernel(module="unique", enable_backward=False, module_options={"extra_build_options": nodes.BUILD_OPTIONS})
-def _mesh_depth(
-  # In:
-  ids: wp.array1d[wp.uint64],
-  # Out:
-  depth_out: wp.array1d[int],
-):
-  """Recorded depth of mesh i's BVH (0: unrecorded: cuBQL's fast path, which keeps the tree within
-  the stack; Warp's LBVH caps the depth of single-group ranges only, and no grouped LBVH tree is
-  packed here: the scene and deformable trees are SAH, which records it)."""
-  i = wp.tid()
-  depth_out[i] = native.mesh_max_depth(ids[i])
-
-
-@wp.kernel(module="unique", enable_backward=False, module_options={"extra_build_options": nodes.BUILD_OPTIONS})
-def _bvh_depth(
-  # In:
-  ids: wp.array1d[wp.uint64],
-  # Out:
-  depth_out: wp.array1d[int],
-):
-  """Recorded depth of BVH i (0: unrecorded)."""
-  i = wp.tid()
-  depth_out[i] = native.bvh_max_depth(ids[i])
+  bid = ids[i]
+  meta_out[i] = wp.vec3i(native.bvh_max_depth(bid), native.bvh_max_nodes(bid), 0)
 
 
 @wp.kernel(module="unique", enable_backward=False, module_options={"extra_build_options": nodes.BUILD_OPTIONS})
@@ -91,18 +68,6 @@ def _mesh_pack(
   its triangle of leaf slot `index` (nothing past its triangle count)."""
   i, index = wp.tid()
   native.mesh_pack_node(ids[i], addresses[i], index)
-
-
-@wp.kernel(module="unique", enable_backward=False, module_options={"extra_build_options": nodes.BUILD_OPTIONS})
-def _bvh_max_nodes(
-  # In:
-  ids: wp.array1d[wp.uint64],
-  # Out:
-  count_out: wp.array1d[int],
-):
-  """Node capacity of BVH i."""
-  i = wp.tid()
-  count_out[i] = native.bvh_max_nodes(ids[i])
 
 
 @wp.kernel(module="unique", enable_backward=False, module_options={"extra_build_options": nodes.BUILD_OPTIONS})
@@ -135,7 +100,8 @@ class PackedNodes:
         queries would skip subtrees. Warp's builders stop splitting at that depth.
     """
     self.ids = ids
-    depths = _counts(_mesh_depth if meshes else _bvh_depth, ids)
+    meta = _meta(_mesh_meta if meshes else _bvh_meta, ids)
+    depths = meta[:, 0]
     deepest = int(depths.max()) if len(depths) else 0
     if deepest > nodes.STACK:
       raise RuntimeError(
@@ -145,9 +111,9 @@ class PackedNodes:
     self._pack = _mesh_pack if meshes else _bvh_pack
     n = ids.shape[0]
     device = ids.device
-    counts = _counts(_mesh_max_nodes if meshes else _bvh_max_nodes, ids)
+    counts = meta[:, 1]
     # A mesh's gathered triangles follow its packed children: three 16-byte vertices each.
-    items = _counts(_mesh_num_items, ids) if meshes else np.zeros_like(counts)
+    items = meta[:, 2]
     offsets = np.concatenate([[0], np.cumsum(4 * counts + 3 * items)])
     self.halves = wp.zeros((max(int(offsets[-1]), 1), 4), dtype=wp.float32, device=device)
     ptr = self.halves.ptr
@@ -167,22 +133,23 @@ class PackedNodes:
       wp.launch(self._pack, dim=(self.ids.shape[0], self._nodes), inputs=[self.ids, self.addresses], device=self.ids.device)
 
 
-def _counts(
-  kernel: Callable[[wp.array[wp.uint64, [int]], wp.array[int, [int]]], None], ids: wp.array[wp.uint64, [int]]
-) -> np.ndarray[[int], np.dtype[np.int64]]:
-  """(n,) per-tree counts of `kernel` (node capacity, triangle count or depth) on the host."""
+def _meta(
+  kernel: Callable[[wp.array[wp.uint64, [int]], wp.array[wp.vec3i, [int]]], None], ids: wp.array[wp.uint64, [int]]
+) -> np.ndarray[[int, int], np.dtype[np.int64]]:
+  """(n, 3) per-tree `(depth, max_nodes, num_items)` metadata on host in one launch + D2H copy."""
   n = ids.shape[0]
   if not n:
-    return np.zeros(0, np.int64)
-  out = wp.zeros(n, dtype=int, device=ids.device)
+    return np.zeros((0, 3), np.int64)
+  out = wp.zeros(n, dtype=wp.vec3i, device=ids.device)
   wp.launch(kernel, dim=n, inputs=[ids], outputs=[out], device=ids.device)
-  return np.asarray(host_copy(out), np.int64)
+  return np.asarray(host_copy(out), np.int64).reshape(n, 3)
 
 
 # The packed nodes of the static mesh-id tables (scene BLASes, never refit), per table: their
 # addresses and the buffer they point into. Not the `PackedNodes`, which holds its table: a value
 # referencing its weak key keeps the entry (and its buffer) for the life of the process.
 # Final[...]: an empty table, its key and value types come from the annotation.
+_PACKED_LOCK: Final = threading.RLock()
 _PACKED: Final[
   weakref.WeakKeyDictionary[wp.array[wp.uint64, [int]], tuple[wp.array[wp.uint64, [int]], wp.array[wp.float32, [int, 4]]]]
 ] = weakref.WeakKeyDictionary()
@@ -191,15 +158,20 @@ _PACKED: Final[
 def packed_nodes(ids: wp.array[wp.uint64, [int]]) -> wp.array[wp.uint64, [int]]:
   """(n,) packed-node addresses of the static meshes `ids` (built on first use, kept as long as
   the table). A table whose BLASes are refit must own a `PackedNodes` and refresh it instead."""
-  found = _PACKED.get(ids)
-  if found is None:
-    packed = PackedNodes(ids, meshes=True)
-    found = _PACKED[ids] = (packed.addresses, packed.halves)
-  return found[0]
+  with _PACKED_LOCK:
+    found = _PACKED.get(ids)
+    if found is not None:
+      return found[0]
+  packed = PackedNodes(ids, meshes=True)
+  with _PACKED_LOCK:
+    found = _PACKED.get(ids)
+    if found is None:
+      found = _PACKED[ids] = (packed.addresses, packed.halves)
+    return found[0]
 
 
 # The packing kernels (`warmup.first_frame`: the software scene BVH a probe / grid bake builds).
 KERNELS: Final = cast(
   "tuple[wp.Kernel, ...]",
-  (_bvh_depth, _bvh_max_nodes, _bvh_pack, _mesh_depth, _mesh_num_items, _mesh_max_nodes, _mesh_pack),
+  (_bvh_meta, _bvh_pack, _mesh_meta, _mesh_pack),
 )

@@ -1,7 +1,7 @@
 """Automatic exposure per camera image (`settings.Exposure`; Filament §8.1.4), all on the device:
 no host readback, graph-capturable, per-world state.
 
-1. `make_meter`: each image's scene luminance (the source's exposed color divided by the manual
+1. `meter`: each image's scene luminance (the source's exposed color divided by the manual
    exposure it carries), on the centre pixels of a grid of at least METER_SAMPLES cells
    (`meter_stride`), into a 256-bin EV100 histogram, weighted by the metering mode (integer
    weights 0..64: the sums are order independent, so a frame always meters the same; pixels of
@@ -27,22 +27,22 @@ its own exposure. A locked view that has its EV skips the metering (no cost per 
 
 from __future__ import annotations
 
-import functools
 import math
 from typing import TYPE_CHECKING, Final, final
 
 import warp as wp
 
+from raywarp.core.kernels.abi.structs import WANT_RGB
 from raywarp.core.kernels.abi.tables import exposure_at
 from raywarp.core.post.exposure import source
-from raywarp.core.post.exposure.source import Source, make_fetch
+from raywarp.core.post.exposure.source import Source, fetch_raw
 from raywarp.core.post.grading import color
 from raywarp.settings.imaging import ADAPTATION, METERING
 
 if TYPE_CHECKING:
   from raywarp.settings.imaging import Exposure
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "fast_math": True, "max_unroll": 4})
 
 # Histogram bins and their EV100 range.
 BINS: Final = 256
@@ -78,8 +78,23 @@ _HIGH: Final = 0.9
 # overshoot use fractional bins, and the ramp starts at 0.
 _WHITE: Final = 2.0
 _AREA_LO: Final = 0.02
-_AREA_HI: Final = 0.25
+_AREA_HI: Final = 0.12
 _HIGHLIGHT_STOPS: Final = 1.0
+# Continuous histogram skewness compensation (`histogram_ev`): right-skewed high-contrast frames
+# (dark background/velvet with a bright metallic subject or sunlit banners) shift EV up to protect
+# highlights by at most `_SKEW_DARKEN_MAX`, while left-skewed high-key frames (bright snow/sky with
+# dark silhouettes) shift EV down by at most `_SKEW_BRIGHTEN_MAX` so white snow does not turn grey.
+# Uniform and symmetric histograms have zero skew (`upper == lower`) and are unchanged.
+_SKEW_GAIN: Final = 0.5
+_SKEW_BRIGHTEN_MAX: Final = 0.5
+_SKEW_DARKEN_MAX: Final = 1.0
+_SKEW_EPS: Final = 0.25
+_SKEW_SQRT_EPS: Final = math.sqrt(_SKEW_EPS)
+# Smooth low-light (night / moody interior) perceptual roll-off below EV 0: for `base_ev < 0`,
+# `base_ev -> -_DARK_FLOOR * (-base_ev) / (_DARK_FLOOR - base_ev)` (C^1 at EV 0 with unit slope,
+# strictly monotone, asymptotically bounded by `-_DARK_FLOOR` stops so dark/night scenes stay
+# dark instead of amplifying +2.5..+6 EV into daytime).
+_DARK_FLOOR: Final = 1.5
 # Adaptation rates [1/s] to brighter / darker scenes (Unreal's defaults).
 _SPEED_UP: Final = 3.0
 _SPEED_DOWN: Final = 1.0
@@ -126,8 +141,8 @@ def ev_bin(
   # In:
   luminance: float,
 ) -> int:
-  """The histogram bin of scene luminance `luminance` (<= 0: bin 0)."""
-  if not (luminance > 0.0):
+  """The histogram bin of scene luminance `luminance` (<= 0 or non-finite: bin 0)."""
+  if not (luminance > 0.0) or not wp.isfinite(luminance):
     return 0
   ev = wp.log2(luminance * wp.static(_METER_SCALE))
   b = int(wp.floor((ev - wp.static(EV_LO)) * wp.static(BINS / (EV_HI - EV_LO))))
@@ -156,58 +171,59 @@ def weight(
   return wp.max(int(wp.round(float(wp.static(WEIGHT_MAX)) * wp.exp(-0.5 * r * r))), 1)
 
 
-@functools.cache
-def make_meter(kind: int):
-  """The metering kernel of source `kind` (launch_tiled over (launch units, blocks), block
-  `BLOCK`)."""
-  fetch = make_fetch(kind)
-
-  @wp.kernel(module="unique", enable_backward=False)
-  def meter(
-    # In:
-    src: Source,
-    m: Metering,
-    cam: int,
-    width: int,
-    height: int,
-    stride: int,
-    ncam: int,
-    valid: wp.array2d[wp.int32],
-    # Out:
-    histogram: wp.array2d[wp.int32],
-  ):
-    """One block of one image's metered cells: its shared histogram, then one atomic add per bin
-    (nothing for a locked view that has its EV)."""
-    unit, block, lane = wp.tid()
-    w = source.unit_world(src, unit)
-    if w < 0:
-      return  # a hole of the active list (the whole block: one unit per block row)
-    bins = wp.tile_zeros(shape=wp.static(BINS), dtype=wp.int32, storage="shared")
-    cols = (width + stride - 1) // stride
-    ncell = cols * ((height + stride - 1) // stride)
-    skip = locked(m, valid, w, cam)
-    inv = 1.0 / source.manual_exposure(src, w, cam)
-    first = block * wp.static(BLOCK * PIXELS_PER_THREAD)
-    # Threads of the block (BLOCK on CUDA; one lane on the CPU, which then walks every pixel).
-    lanes = wp.block_dim()
-    for k in range(wp.static(BLOCK * PIXELS_PER_THREAD) // lanes):
-      c = first + k * lanes + lane
-      b = int(0)
-      wgt = int(0)
-      if c < ncell and not skip:
-        # The cell's centre pixel (clamped into a partial last cell).
-        cy = c // cols
-        x = wp.min((c - cy * cols) * stride + stride // 2, width - 1)
-        y = wp.min(cy * stride + stride // 2, height - 1)
-        lum = color.luminance(fetch(src, w, cam, y * width + x)) * inv
+@wp.kernel
+def meter(
+  # In:
+  src: Source,
+  m: Metering,
+  cam: int,
+  width: int,
+  height: int,
+  stride: int,
+  ncam: int,
+  valid: wp.array2d[wp.int32],
+  # Out:
+  histogram: wp.array2d[wp.int32],
+):
+  """One block of one image's metered cells: its shared histogram, then one atomic add per bin
+  (nothing for a locked view that has its EV; launch_tiled over (launch units, blocks), block
+  `BLOCK`; pass `cam = -1` to batch all `ncam` uniform-resolution cameras over
+  `(nunit * ncam, blocks)`)."""
+  row_id, block, lane = wp.tid()
+  if cam < 0:
+    unit = row_id // ncam
+    c_id = row_id - unit * ncam
+  else:
+    unit = row_id
+    c_id = cam
+  w = source.unit_world(src, unit)
+  if w < 0 or source.is_skipped(src, w) or (src.lens[c_id].wants & wp.static(WANT_RGB)) == 0:
+    return  # a hole/skipped world or non-RGB camera (uniform across the block)
+  if locked(m, valid, w, c_id):
+    return  # locked view already metered (uniform across the block)
+  bins = wp.tile_zeros(shape=wp.static(BINS), dtype=wp.int32, storage="shared")
+  cols = (width + stride - 1) // stride
+  ncell = cols * ((height + stride - 1) // stride)
+  first = block * wp.static(BLOCK * PIXELS_PER_THREAD)
+  # Threads of the block (BLOCK on CUDA; one lane on the CPU, which then walks every pixel).
+  lanes = wp.block_dim()
+  iters = wp.static(BLOCK * PIXELS_PER_THREAD) // lanes
+  for k in range(iters):
+    c = first + k * lanes + lane
+    b = int(0)
+    wgt = int(0)
+    if c < ncell:
+      # The cell's centre pixel (clamped into a partial last cell).
+      cy = c // cols
+      x = wp.min((c - cy * cols) * stride + stride // 2, width - 1)
+      y = wp.min(cy * stride + stride // 2, height - 1)
+      lum = color.luminance(fetch_raw(src, w, c_id, y * width + x))
+      # Pixels without finite positive light (a miss without environment or +Inf) are not metered.
+      if lum > 0.0 and wp.isfinite(lum):
         b = ev_bin(lum)
-        # Pixels without light (a miss without environment: no signal) are not metered.
-        if lum > 0.0:
-          wgt = weight(m, x, y, width, height)
-      wp.tile_scatter_add(bins, b, wgt, wgt > 0)
-    wp.tile_atomic_add(histogram[w * ncam + cam], bins)
-
-  return meter
+        wgt = weight(m, x, y, width, height)
+    wp.tile_scatter_add(bins, b, wgt, wgt > 0)
+  wp.tile_atomic_add(histogram[w * ncam + c_id], bins)
 
 
 @wp.func
@@ -235,7 +251,32 @@ def histogram_ev(
     den += take
     below += c
   # The band holds (high - low) of the weight: below 1 for a lone metered pixel of weight 1.
-  return wp.vec2(wp.where(den > 0.0, num / wp.max(den, 1.0e-30), 0.0), total)
+  if not (den > 0.0):
+    return wp.vec2(0.0, total)
+  inv_den = 1.0 / wp.max(den, 1.0e-30)
+  mu = num * inv_den
+  below = float(0.0)
+  pos_var = float(0.0)
+  neg_var = float(0.0)
+  for b in range(wp.static(BINS)):
+    c = float(histogram[row, b])
+    take = wp.max(wp.min(below + c, hi) - wp.max(below, lo), 0.0)
+    if take > 0.0:
+      ev_b = wp.static(EV_LO) + (float(b) + 0.5) * wp.static((EV_HI - EV_LO) / BINS)
+      d = ev_b - mu
+      if d > 0.0:
+        pos_var += take * d * d
+      else:
+        neg_var += take * d * d
+    below += c
+  upper = wp.sqrt(pos_var * inv_den + wp.static(_SKEW_EPS)) - wp.static(_SKEW_SQRT_EPS)
+  lower = wp.sqrt(neg_var * inv_den + wp.static(_SKEW_EPS)) - wp.static(_SKEW_SQRT_EPS)
+  skew_adj = wp.clamp(
+    wp.static(_SKEW_GAIN) * (upper - lower),
+    wp.static(-_SKEW_BRIGHTEN_MAX),
+    wp.static(_SKEW_DARKEN_MAX),
+  )
+  return wp.vec2(mu + skew_adj, total)
 
 
 @wp.func
@@ -246,8 +287,9 @@ def locked(
   w: int,
   cam: int,
 ) -> bool:
-  """Whether view (w, cam) keeps its EV this frame (locked adaptation, already metered)."""
-  return m.adaptation == wp.static(ADAPTATION["locked"]) and valid[w, cam] != 0
+  """Whether view (w, cam) keeps its metered EV this frame (locked adaptation, already metered on a
+  lit frame; `valid == 2` means an unlit/empty attempt that re-meters when lit)."""
+  return m.adaptation == wp.static(ADAPTATION["locked"]) and valid[w, cam] == 1
 
 
 @wp.func
@@ -280,31 +322,19 @@ def protection(
   return wp.min(over / share, m.highlight_stops * t * t * (3.0 - 2.0 * t))
 
 
-@wp.func
-def target_ev(
-  # In:
-  m: Metering,
-  histogram: wp.array2d[wp.int32],
-  row: int,
-  measured: wp.vec2,
-) -> float:
-  """The exposure EV100 of a metered histogram row (`histogram_ev`): the band mean at the key,
-  darkened by the highlight protection; minus the compensation, clamped to [min_ev, max_ev]."""
-  ev = measured[0] - m.key
-  ev += protection(m, histogram, row, measured[1], ev)
-  return wp.clamp(ev - m.compensation, m.min_ev, m.max_ev)
-
-
 @wp.kernel
 def _solve(
   # In:
   src: Source,
   m: Metering,
   ncam: int,
+  params_gen_cur: int,
   # Data in / out:
   histogram: wp.array2d[wp.int32],
   ev: wp.array2d[float],
+  metered_ev: wp.array2d[float],
   valid: wp.array2d[wp.int32],
+  params_gen: wp.array2d[wp.int32],
   # Out:
   scale: wp.array2d[float],
   view: wp.array1d[float],
@@ -314,34 +344,66 @@ def _solve(
   `Environment.view_exposure`)."""
   unit, cam = wp.tid()
   w = source.unit_world(src, unit)
-  if w < 0:
-    return  # a hole of the active list
+  if w < 0 or source.is_skipped(src, w):
+    return  # a hole of the active list or a skipped world
+  if (src.lens[cam].wants & wp.static(WANT_RGB)) == 0:
+    scale[w, cam] = 1.0
+    view[cam * ev.shape[0] + w] = 0.0
+    params_gen[w, cam] = params_gen_cur
+    return
+  is_dirty = params_gen[w, cam] != params_gen_cur
+  # Fast-path for locked views: `meter` skipped this row so the histogram is already zero; skip
+  # the 256-bin clearing loop (and `wp.pow` when metering params are unchanged for `(w, cam)`).
+  if locked(m, valid, w, cam):
+    manual = wp.max(exposure_at(src.exposure, w), 1.0e-12)
+    if not is_dirty:
+      scale[w, cam] = view[cam * ev.shape[0] + w] / manual
+      return
+    base_ev = metered_ev[w, cam] - m.key
+    if base_ev < 0.0:
+      base_ev = -wp.static(_DARK_FLOOR) * (-base_ev) / (wp.static(_DARK_FLOOR) - base_ev)
+    out = wp.clamp(base_ev - m.compensation, m.min_ev, m.max_ev)
+    ev[w, cam] = out
+    v_scale = wp.pow(2.0, -out)
+    scale[w, cam] = v_scale / manual
+    view[cam * ev.shape[0] + w] = v_scale
+    params_gen[w, cam] = params_gen_cur
+    return
   row = w * ncam + cam
   # The world's exposure (the colors' manual exposure without the camera's compensation): read
   # directly, not divided back out of the product (an underflowing product gave 0 / NaN).
-  manual = exposure_at(src.exposure, w)
-  first = valid[w, cam] == 0
+  manual = wp.max(exposure_at(src.exposure, w), 1.0e-12)
+  v_state = valid[w, cam]
+  first = v_state == 0
   prev = wp.where(first, -wp.log2(manual), ev[w, cam])
   per_frame = m.adaptation == wp.static(ADAPTATION["per_frame"])
-  out = prev
-  if not locked(m, valid, w, cam):
-    measured = histogram_ev(m, histogram, row)
-    # No metered pixel: a view keeps its EV, or takes the manual one per frame (and on its
-    # first frame, which a locked view then meters again).
-    target = wp.where(per_frame, -wp.log2(manual), prev)
-    if measured[1] > 0.0:
-      target = target_ev(m, histogram, row, measured)
-      valid[w, cam] = 1
-    elif m.adaptation != wp.static(ADAPTATION["locked"]):
-      valid[w, cam] = 1
-    out = target
-    if m.adaptation == wp.static(ADAPTATION["continuous"]) and not first:
-      rate = wp.where(target > prev, m.rate_up, m.rate_down)
-      out = prev + (target - prev) * rate
+  measured = histogram_ev(m, histogram, row)
+  # No metered pixel: keep previous EV (or manual on first / per_frame), and mark valid=2 in
+  # locked mode so empty worlds do not stall eager renders while still re-metering if lit later.
+  target = wp.where(per_frame or v_state == 2, -wp.log2(manual), prev)
+  if measured[1] > 0.0:
+    scene_ev = measured[0] + protection(m, histogram, row, measured[1], measured[0] - m.key)
+    metered_ev[w, cam] = scene_ev
+    base_ev = scene_ev - m.key
+    if base_ev < 0.0:
+      base_ev = -wp.static(_DARK_FLOOR) * (-base_ev) / (wp.static(_DARK_FLOOR) - base_ev)
+    target = wp.clamp(base_ev - m.compensation, m.min_ev, m.max_ev)
+    valid[w, cam] = 1
+  elif m.adaptation == wp.static(ADAPTATION["locked"]):
+    valid[w, cam] = 2
+    if is_dirty:
+      target = wp.clamp(-wp.log2(manual) - m.compensation, m.min_ev, m.max_ev)
+  else:
+    valid[w, cam] = 1
+  out = target
+  if m.adaptation == wp.static(ADAPTATION["continuous"]) and not first:
+    rate = wp.where(target > prev, m.rate_up, m.rate_down)
+    out = prev + (target - prev) * rate
   ev[w, cam] = out
-  scale[w, cam] = wp.pow(2.0, -out) / manual
-  if cam == 0:
-    view[w] = wp.pow(2.0, -out)
+  v_scale = wp.pow(2.0, -out)
+  scale[w, cam] = v_scale / manual
+  view[cam * ev.shape[0] + w] = v_scale
+  params_gen[w, cam] = params_gen_cur
   for b in range(wp.static(BINS)):
     histogram[row, b] = 0
 
@@ -358,9 +420,10 @@ def _reset(
   """Forgets the adaptation (and the metered exposure) of the masked worlds' cameras."""
   w = wp.tid()
   if worlds[w]:
-    view[w] = 0.0
+    nworld = valid.shape[0]
     for c in range(ncam):
       valid[w, c] = 0
+      view[c * nworld + w] = 0.0
 
 
 # The solve and reset kernels (`deferred.first_frame_kernels`: the warm-up list).
@@ -400,42 +463,92 @@ class AutoExposure:
     self.device, self.nworld, self.ncam = device, nworld, ncam
     self.histogram: wp.array[wp.int32, [int, int]] = wp.zeros((nworld * ncam, BINS), dtype=wp.int32, device=device)
     self.ev: wp.array[float, [int, int]] = wp.zeros((nworld, ncam), dtype=float, device=device)
+    self.metered_ev: wp.array[float, [int, int]] = wp.zeros((nworld, ncam), dtype=float, device=device)
     self.valid: wp.array[wp.int32, [int, int]] = wp.zeros((nworld, ncam), dtype=wp.int32, device=device)
+    self.params_gen: wp.array[wp.int32, [int, int]] = wp.full((nworld, ncam), -1, dtype=wp.int32, device=device)
     self.scale: wp.array[float, [int, int]] = wp.ones((nworld, ncam), dtype=float, device=device)
-    # Camera 0's metered exposure scale per world (0: none yet, the reference exposure applies).
-    self.view: wp.array[float, [int]] = wp.zeros(nworld, dtype=float, device=device)
+    # Camera-major metered exposure scale 2^-EV per (cam, world) (`cam * nworld + w`; camera 0
+    # occupies `[0:nworld]`, so single-world readers of `EnvironmentArrays.view_exposure[worldid]`
+    # keep seeing camera 0; inline `skip_display == 2` indexes `cam * nworld + worldid`).
+    self.view: wp.array[float, [int]] = wp.zeros(nworld * ncam, dtype=float, device=device)
     self.metering = Metering()
+    self.generation: int = 0
+    self._params_gen: int = 0
+    self._configured: bool = False
 
   def configure(self, settings: Exposure) -> None:
-    """Takes the runtime settings."""
-    self.metering = metering(settings)
+    """Takes the runtime settings (invalidates locked metering when `exposure.metering` or
+    `exposure.key` changes so highlight protection is exact; bumps per-view `params_gen` so
+    inactive/skipped worlds always pick up compensation/min_ev/max_ev changes)."""
+    new_m = metering(settings)
+    if (
+      new_m.key != self.metering.key
+      or new_m.compensation != self.metering.compensation
+      or new_m.min_ev != self.metering.min_ev
+      or new_m.max_ev != self.metering.max_ev
+      or new_m.adaptation != self.metering.adaptation
+      or new_m.mode != self.metering.mode
+    ):
+      self._params_gen += 1
+    if self._configured and (new_m.mode != self.metering.mode or new_m.key != self.metering.key):
+      self.valid.zero_()
+      self.view.zero_()
+      self.generation += 1
+    self.metering = new_m
+    self._configured = True
 
-  def run(self, src: Source, kind: int, sizes: list[tuple[int, int]], nunit: int) -> None:
+  def run(self, src: Source, sizes: list[tuple[int, int]], nunit: int) -> None:
     """Meters every view of the frame's `nunit` launch units (`Source.worlds`) and solves its
-    exposure (`sizes`: each camera's (W, H))."""
-    meter = make_meter(kind)
-    for cam, (width, height) in enumerate(sizes):
+    exposure (`sizes`: each camera's (W, H)). Uniform-resolution multi-camera rigs batch metering
+    into a single launch."""
+    if len(sizes) >= 2 and all(sz == sizes[0] for sz in sizes):
+      width, height = sizes[0]
       stride = meter_stride(width, height)
       cells = -(-width // stride) * -(-height // stride)
       blocks = -(-cells // (BLOCK * PIXELS_PER_THREAD))
       wp.launch_tiled(
         meter,
-        dim=(nunit, blocks),
-        inputs=[src, self.metering, cam, width, height, stride, self.ncam, self.valid],
+        dim=(nunit * self.ncam, blocks),
+        inputs=[src, self.metering, -1, width, height, stride, self.ncam, self.valid],
         outputs=[self.histogram],
         block_dim=BLOCK,
         device=self.device,
       )
+    else:
+      for cam, (width, height) in enumerate(sizes):
+        stride = meter_stride(width, height)
+        cells = -(-width // stride) * -(-height // stride)
+        blocks = -(-cells // (BLOCK * PIXELS_PER_THREAD))
+        wp.launch_tiled(
+          meter,
+          dim=(nunit, blocks),
+          inputs=[src, self.metering, cam, width, height, stride, self.ncam, self.valid],
+          outputs=[self.histogram],
+          block_dim=BLOCK,
+          device=self.device,
+        )
     wp.launch(
       _solve,
       dim=(nunit, self.ncam),
-      inputs=[src, self.metering, self.ncam, self.histogram, self.ev, self.valid],
+      inputs=[
+        src,
+        self.metering,
+        self.ncam,
+        self._params_gen,
+        self.histogram,
+        self.ev,
+        self.metered_ev,
+        self.valid,
+        self.params_gen,
+      ],
       outputs=[self.scale, self.view],
       device=self.device,
     )
 
   def reset(self, worlds: wp.array[bool, [int]] | None) -> None:
     """The masked worlds' cameras (None: all) take their next metering without adaptation."""
+    self.generation += 1
+    self._params_gen += 1
     if worlds is None:
       self.valid.zero_()
       self.view.zero_()
