@@ -57,3 +57,22 @@ def test_store_off(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
   monkeypatch.setenv(remote.STORE_ENV, "")
   assert remote.url() is None
   assert pipeline.fetch_ptx(tmp_path / "k1.ptx", "c0de") is None
+
+
+def test_compile_hook_fetches_into_warp_cache(store_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+  """A CUDA compile into Warp's cache layout finds the store's binary and metadata there first."""
+  root = tmp_path / "wc"
+  monkeypatch.setattr(wp.config, "kernel_cache_dir", str(root))
+
+  class Device:
+    is_cuda = True
+
+  class Module:
+    @staticmethod
+    def _get_meta_name(block_dim: int | None = None) -> str:
+      return "wp_m_abcdef1.meta"
+
+  out = root / "wp_m_abcdef1"
+  remote._fetch_warp(Module(), Device(), str(out), "wp_m_abcdef1.sm89.cubin", {"block_dim": 256})  # pyrefly: ignore[bad-argument-type]  # noqa: SLF001
+  assert (out / "wp_m_abcdef1.sm89.cubin").read_bytes() == b"cubin"
+  assert (out / "wp_m_abcdef1.meta").is_file()

@@ -33,7 +33,6 @@ from typing import TYPE_CHECKING, Final, NamedTuple, final
 import numpy as np
 import warp as wp
 
-from raywarp.core.build.kernel_cache import remote
 from raywarp.core.pipeline import baked, cameras
 from raywarp.core.pipeline.derive import fields
 from raywarp.core.pipeline.platform import cadence
@@ -381,7 +380,5 @@ def start(ctx: FrameContext, backend: TraceBackend, after: Warmup | None = None)
 
 def _load_module(device: wp.DeviceLike, module: wp.Module, block_dim: int | None) -> None:
   """Loads `module` on `device` (`wp.force_load`; a module loads on one thread at a time:
-  `module_lock`), its prebuilt binary downloaded from the kernel store first when Warp's kernel
-  cache lacks it (`kernel_cache/remote.py`)."""
-  remote.warp_module(wp.get_device(device), module, block_dim)
+  `module_lock`)."""
   wp.force_load(device=device, modules=[module], block_dim=block_dim, max_workers=0)

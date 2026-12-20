@@ -28,6 +28,8 @@ import warp as wp
 from warp._src import codegen as warp_codegen
 from warp._src import context as warp_context
 
+from raywarp.core.build.kernel_cache import remote
+
 _LOCKS: Final = weakref.WeakKeyDictionary[warp_context.Module, threading.RLock]()
 _GUARD: Final = threading.Lock()
 _WARP_LOAD: Final = warp_context.Module.load
@@ -62,6 +64,8 @@ def _mark_modified(self: warp_context.Module) -> None:
 
 
 def install() -> None:
-  """Locks Warp's module loads and modifications per module (idempotent)."""
+  """Locks Warp's module loads and modifications per module, and makes their compiles download
+  prebuilt binaries from the kernel store first (`kernel_cache/remote.py`) (idempotent)."""
+  remote.install()
   warp_context.Module.load = _load
   warp_context.Module.mark_modified = _mark_modified
