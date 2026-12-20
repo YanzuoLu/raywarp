@@ -1,7 +1,8 @@
 """Shadow-budget estimator helpers used by the Wavefront shading kernels (`wf_common`,
 `wf_secondary`): tracks the strongest untraced caster (`keep_untraced`), blends the traced/untraced
 ratio estimate (`ratio_estimate`), and computes the luminance visibility share (`visible_share`) for
-the light-grid far field.
+the light-grid far field; the inline rich tier's display-exposure shadow-ray culling
+(`imperceptible`).
 """
 
 from __future__ import annotations
@@ -19,6 +20,10 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 # blocks them all (a desk, a rack) the far, low untraced ones mostly still reach the point, and
 # the plain ratio (FLOOR 0) turned those points pitch black with the shadow edges of K lights.
 BUDGET_REMAINDER_FLOOR: Final = 0.5
+
+# Displayed luminance below which a light's shadow ray is skipped (its light folded in unshadowed):
+# about 0.33/255 of display white.
+CULL_DISPLAY_LUMINANCE: Final = 1.0e-4
 
 
 @wp.func(inline=True)
@@ -67,3 +72,16 @@ def visible_share(
   casters do."""
   y = color.luminance(unshadowed)
   return wp.where(y > 0.0, wp.clamp(color.luminance(shaded) / wp.max(y, 1.0e-30), 0.0, 1.0), 1.0)
+
+
+@wp.func(inline=True)
+def imperceptible(
+  # In:
+  c: wp.vec3,
+  shown: float,
+) -> bool:
+  """Whether unshadowed light `c` shows below `CULL_DISPLAY_LUMINANCE` at the exposure the frame is
+  displayed at, `shown` (`ambient.display_exposure`: under automatic exposure the metered one, not
+  the world's reference exposure, which culled the sun's shadows of a scene in physical units;
+  0 before the world's first metering: nothing is culled)."""
+  return shown > 0.0 and color.luminance(c) * shown < wp.static(CULL_DISPLAY_LUMINANCE)
