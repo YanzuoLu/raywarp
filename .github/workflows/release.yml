@@ -4,7 +4,8 @@
 #   sdist      the source (its native build hook runs only for a source install)
 #   wheels     one cp312-abi3 wheel per platform with the native components prebuilt (the MDL SDK and
 #              its SWIG binding, the OptiX headers: tools/native/hook.py): manylinux_2_28 x86_64 and
-#              aarch64 (built in the manylinux image, `auditwheel repair` with libcuda.so.1 excluded:
+#              manylinux_2_31 aarch64 (NVIDIA's aarch64 MDL SDK links GLIBC_2.29 libm symbols; both
+#              built in the manylinux_2_28 image, `auditwheel repair` with libcuda.so.1 excluded:
 #              the driver's, never bundled; the MDL SDK's own stub covers machines without one) and
 #              macOS arm64
 #   smoke      each Linux wheel installed into a fresh environment with no compiler and no source
@@ -64,9 +65,11 @@ jobs:
           - arch: x86_64
             runner: ubuntu-24.04
             platform: linux-x86-64
+            plat: manylinux_2_28_x86_64
           - arch: aarch64
             runner: ubuntu-24.04-arm
             platform: linux-aarch64
+            plat: manylinux_2_31_aarch64
     runs-on: ${{ matrix.runner }}
     container: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
     steps:
@@ -88,7 +91,7 @@ jobs:
       - name: Repair to manylinux (libcuda.so.1 stays the driver's)
         run: |
           python3.12 -m pip install --root-user-action ignore "auditwheel>=6.1" patchelf
-          python3.12 -m auditwheel repair --exclude libcuda.so.1 --plat manylinux_2_28_${{ matrix.arch }} -w dist raw/*.whl
+          python3.12 -m auditwheel repair --exclude libcuda.so.1 --plat ${{ matrix.plat }} -w dist raw/*.whl
           python3.12 -m auditwheel show dist/*.whl
       - uses: actions/upload-artifact@v4
         with:
