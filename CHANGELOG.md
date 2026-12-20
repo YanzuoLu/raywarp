@@ -2,8 +2,25 @@
 
 ## 0.4.1 (unreleased)
 
+### Performance
+
+- **Kernel store**: a cold start downloads the release's prebuilt kernels instead of compiling them:
+  every OptiX PTX variant and the common scenes' Warp module binaries on T4, A10G, L4, A100, H200
+  and RTX PRO 6000 (Warp 1.20.1). The living room's first frame in fresh caches: 230-570 s to
+  4-12 s on those six GPUs (RTX PRO 6000: 253.0 s to 10.4 s, `Renderer()` 13.3 s to 3.7 s); on the
+  RTX PRO 6000 the coffee shop 237.5 s to 6.1 s, the classroom 174.3 s to 3.6 s, ALab 254.8 s to
+  15.4 s. Steady frames and images are unchanged. On by default
+  (`kernels/0.4.1` of the `blanchon/raywarp-assets` bucket, its file lists pinned by sha256 in the
+  package: a changed store raises); `RAYWARP_KERNEL_STORE=<url>` names another store,
+  `RAYWARP_KERNEL_STORE=""` turns it off; offline, one notice and every kernel compiles locally.
+- A rich frame creates its OptiX modules (glass, opaque glass, bounce) at once on threads instead
+  of one after the other.
+
 ### Fixed
 
+- OptiX PTX compiles define their Warp modules one at a time: modules defined on several threads at
+  once raced on the device functions they share and could emit different code under one PTX cache
+  key.
 - USD scenes with many large images load faster: a read gives its budget back before decoding, and
   up to 512 MiB of reads are in flight (64 MiB before). Intel Sponza from a bucket mount, cold:
   63.8 s to 36-40 s; from local disk: 40 s to 26 s.
@@ -18,6 +35,8 @@
 - Troubleshooting: loading from network mounts (`verify="source"`, local copies), continuous
   exposure adaptation for fly-throughs, one unit system for lights. The Sponza fly-through demo
   adapts its exposure.
+- The "1.73 s cold glass compile" claim is replaced by the measured cold first frame (~10 s with
+  the kernel store, ~260 s without); `install.md` documents the kernel store.
 
 ## 0.4.0
 

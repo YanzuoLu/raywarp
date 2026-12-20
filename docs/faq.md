@@ -129,10 +129,11 @@ The first frame is checked once (outside a graph capture). A `RuntimeWarning` na
 
 ## It compiles on the first frame
 
-**Cause.** Raywarp compiles its pure-Python NVIDIA Warp kernels locally once per GPU architecture and caches them on disk (`~/.cache/raywarp/ptx` keyed by AST-scoped `program_digest(scope)`, `~/.cache/raywarp/optix`, and `~/.cache/warp`). A cold machine (or a fresh container / cleared cache) compiles the fixed kernel tier the first time you enter it (`thin_fast` + lazy `thin_fast_alpha` for `FAST`, or lazy `rich_refl` / `K030` `rich_glass` (`1.73 s` bound cold compile) / `rich_spp` / `thin_wavefront` on first use).
+**Cause.** Raywarp compiles its pure-Python NVIDIA Warp kernels locally once per GPU architecture and caches them on disk (`~/.cache/raywarp/ptx` keyed by AST-scoped `program_digest(scope)`, `~/.cache/raywarp/optix`, and `~/.cache/warp`). A cold machine (or a fresh container / cleared cache) compiles the fixed kernel tier the first time you enter it (`thin_fast` + lazy `thin_fast_alpha` for `FAST`, or lazy `rich_refl` / `K030` `rich_glass` / `rich_spp` / `thin_wavefront` on first use). The rich PTX alone takes NVRTC 50–265 s per variant, so by default raywarp downloads the release's prebuilt PTX and Warp binaries from the [kernel store](install.md#the-kernel-store) and only creates the OptiX modules (a fresh machine's first frame: ~10 s instead of ~260 s).
 
 **Fix.**
 
+- Check that the kernel store is reachable (a `raywarp: the kernel store is unreachable` notice means everything compiles locally) and that `RAYWARP_KERNEL_STORE` is not set to an empty string.
 - Run `raywarp warmup` (or `raywarp warmup --rich`) once per machine or container image build step to populate the local disk caches ahead of time ([install](install.md#pure-python-warp-jit--raywarp-warmup)).
 - Keep `~/.cache/raywarp` (`$RAYWARP_CACHE_DIR`) and `~/.cache/warp` mounted across container restarts so every subsequent process starts warm with **0 compiles**.
 - Use `print(r.explain())` to inspect which settings and features are active on your scene.

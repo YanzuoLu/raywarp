@@ -49,9 +49,46 @@ Any NVIDIA GPU with a driver serving **OptiX 9.0** (R580 or newer) runs the hard
 
 Raywarp compiles its fixed split-PTX OptiX modules and Software BVH kernels directly from Python using NVIDIA Warp's JIT (`NVRTC`), then caches them on disk keyed by a source-code content hash:
 
-- **OptiX PTX & modules:** `$RAYWARP_CACHE_DIR/ptx/` (AST-scoped `program_digest(scope)` keys — comments, formatting, and plain-Warp post edits never bust PTX) and `$RAYWARP_CACHE_DIR/optix/` (POSIX `flock`-safe OptiX driver module cache; bound glass compiles cold in **`1.73 s`**).
+- **OptiX PTX & modules:** `$RAYWARP_CACHE_DIR/ptx/` (AST-scoped `program_digest(scope)` keys — comments, formatting, and plain-Warp post edits never bust PTX) and `$RAYWARP_CACHE_DIR/optix/` (POSIX `flock`-safe OptiX driver module cache).
 - **Warp device kernels:** `~/.cache/warp` (`wp.config.kernel_cache_dir`, transitive callee tracking).
 - **Zero steady-state recompile:** once cached, switching scenes, resolutions, `>16.7M`-thread multi-chunk world counts, cameras, `PerWorld` tables, 18 AOVs, or settings within a tier triggers **0 recompiles**.
+
+### The kernel store
+
+A cold compile is slow: NVRTC takes 50–265 s on each rich OptiX PTX (single-threaded), and the first
+frame's Warp modules 25–40 s. So each release publishes its prebuilt kernels: every OptiX PTX variant
+(`sm_75`, `sm_80`, `sm_86`, `sm_89`; newer GPUs use `sm_89` PTX) and the Warp module binaries of the
+common scenes on T4, A10G, L4, A100, H200 and RTX PRO 6000, for the Warp version the release pins
+(1.20.1 for 0.4.1; another Warp version compiles its modules locally).
+On a cache miss raywarp downloads a kernel's exact build from the store into the local caches
+instead of compiling it; whatever the store lacks (another Warp version, a scene's own modules, an
+edited kernel) compiles locally as before. Only the OptiX modules, which the driver builds, always
+compile on a fresh machine.
+
+First frame of the living room (1080p, `BALANCED`) in fresh caches, Warp 1.20.1, raywarp 0.4.1
+(`Renderer()` + first frame; the steady frame and the image are unchanged):
+
+| GPU | path | without the store | with the store |
+| --- | --- | --- | --- |
+| T4 (`sm_75`) | OptiX | 16.6 s + 337.0 s | 4.7 s + 12.2 s |
+| A10G (`sm_86`) | OptiX | 16.5 s + 303.5 s | 4.5 s + 9.9 s |
+| L4 (`sm_89`) | OptiX | 18.8 s + 229.8 s | 4.0 s + 9.2 s |
+| RTX PRO 6000 (`sm_120`) | OptiX | 13.3 s + 253.0 s | 3.7 s + 10.4 s |
+| A100 (`sm_80`) | Software BVH | 5.4 s + 568.6 s | 6.5 s + 6.7 s |
+| H200 (`sm_90`) | Software BVH | 4.0 s + 528.6 s | 4.3 s + 3.7 s |
+
+What remains on OptiX GPUs is the driver's OptiX module creation. The store holds the Warp modules
+of the living room, coffee shop, kitchen, classroom and ALab scenes; another scene may need a few
+modules of its own (Software BVH GPUs specialise their trace kernels per scene: minutes each).
+
+- **Default:** `https://huggingface.co/buckets/blanchon/raywarp-assets/resolve/kernels/<release>`.
+  The package pins the sha256 of each of the release's file lists and every file's sha256 is
+  checked, so a store that changed under a release raises an error instead of loading.
+- **`RAYWARP_KERNEL_STORE=<url>`:** another store with the same layout (a mirror, an internal
+  bucket); it is not pinned.
+- **`RAYWARP_KERNEL_STORE=""`:** off, every kernel compiles locally.
+- **Offline:** one `raywarp: the kernel store is unreachable` notice, then every kernel compiles
+  locally.
 
 ### Warming a machine, container, or CI runner
 
