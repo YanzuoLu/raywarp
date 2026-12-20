@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pytest
 import warp as wp
 
 import raywarp as rw
@@ -57,6 +58,7 @@ def _make_many_light_scene(n_local: int) -> rw.Scene:
   return b.build()
 
 
+@pytest.mark.slow  # builds and renders 10k lights on the CPU (~12-16 s)
 def test_p1_1_10k_lights_rtx_look_no_stall_and_energy_parity() -> None:
   """10,001 lights under `rtx_look` (`lighting.max_exact=None`, `reflections.max_exact=None`,
   `gi.enabled=True`) engages LightBVH on primary, reflection, and GI probe loops and finishes

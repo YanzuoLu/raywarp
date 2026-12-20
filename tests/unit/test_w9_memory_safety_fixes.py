@@ -945,7 +945,7 @@ def test_p1_13_raw_ptr_views_retain_owner_reference() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_p1_15_launch_bands_debug_mode_no_segfault() -> None:
+def test_p1_15_launch_bands_debug_mode_no_segfault(tmp_path) -> None:
   """`launch_bands` serializes CPU launches when `wp.config.mode == 'debug'` so debug-mode
   bounds-checking tests never SIGSEGV inside Warp's `hooks.forward`."""
   code = r"""
@@ -973,6 +973,9 @@ assert calls == [(0, n)], f"expected single serialized band in debug mode, got {
 assert int(out.numpy()[-1]) == n - 1
 print("LAUNCH_BANDS_DEBUG_OK")
 """
-  res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+  # A file, not `python -c`: Warp reads kernel source via `inspect` (3.12 keeps no `-c` source).
+  script = tmp_path / "launch_bands_debug.py"
+  script.write_text(code)
+  res = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=False)
   assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
   assert "LAUNCH_BANDS_DEBUG_OK" in res.stdout

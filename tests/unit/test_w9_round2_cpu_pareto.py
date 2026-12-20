@@ -108,6 +108,7 @@ def test_cpu_banded_rich_and_taa_bit_exact_vs_serial_debug(preset: str, monkeypa
   np.testing.assert_array_equal(rgb_multi, rgb_serial)
 
 
+@pytest.mark.slow  # 1-core vs multi-core CPU render benchmark (minutes)
 @pytest.mark.skipif(
   sys.platform != "linux" or shutil.which("taskset") is None or process_cores() < 4,
   reason="Requires Linux with taskset and >= 4 CPU cores",
