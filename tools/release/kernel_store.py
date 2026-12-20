@@ -9,8 +9,9 @@ PTX variant of this source tree, and the Warp module binaries a warm cache holds
 
 `build-ptx`: compiles every OptiX PTX (thin, fast, fast alpha tail, and each rich kind with each
 gate set: anisotropy, IES, light BVH, light linking) for each `--arch` (a PTX target, at most
-`context.MAX_PTX_ARCH`) into `OUT/cache/ptx/` (raywarp's PTX cache layout), N at a time. No GPU
-needed: NVRTC runs on the CPU. `pack`: lays out `OUT/cache/ptx/` and the Warp kernel cache's module
+`context.MAX_PTX_ARCH`) into `OUT/cache/sm<arch>/ptx/` (raywarp's PTX cache layout, one per arch: a
+cache keeps `pipeline.MAX_CACHED_PTX`), N at a time. No GPU needed: NVRTC runs on the CPU. `pack`:
+lays out every `OUT/cache/*/ptx/` and the Warp kernel cache's module
 binaries (`--warp-cache`, default Warp's) as the store reads them, under `OUT/store/`: each file
 xz-compressed beside a `files.json` (sha256 and size decompressed). `merge`: the union of packed
 stores `SRC/store/` (one per GPU architecture) under `OUT/store/`; a path two stores list with
@@ -72,8 +73,8 @@ def _ptx_jobs(arch: int) -> list[tuple[str, Callable[[], wp.Module], str]]:
 
 
 def build_ptx(out: Path, archs: list[int], workers: int) -> None:
-  """Compiles every OptiX PTX for `archs` into `out / "cache" / "ptx"`, `workers` at a time."""
-  os.environ["RAYWARP_CACHE_DIR"] = str(out / "cache")
+  """Compiles every OptiX PTX for `archs` into `out / "cache" / f"sm{arch}" / "ptx"`, `workers` at a
+  time."""
   os.environ["RAYWARP_KERNEL_STORE"] = ""  # compile: never download what this builds
   import warp as wp  # noqa: PLC0415
 
@@ -86,6 +87,7 @@ def build_ptx(out: Path, archs: list[int], workers: int) -> None:
   for i, (arch, key, build, code) in enumerate(todo):
     while len(running) >= workers:
       running = _reap(running)
+    os.environ["RAYWARP_CACHE_DIR"] = str(out / "cache" / f"sm{arch}")  # read as a compile starts
     running.append((key, time.perf_counter(), PtxCompile(build, arch, key, code_version=code)))
     print(f"[{i + 1}/{len(todo)}] sm{arch} {key}", flush=True)
   while running:
@@ -108,13 +110,14 @@ def _reap(running: list[tuple[str, float, PtxCompile]]) -> list[tuple[str, float
 
 
 def pack(out: Path, warp_cache: Path | None) -> None:
-  """Lays out `out / "cache" / "ptx"` and `warp_cache`'s module binaries under `out / "store"`."""
+  """Lays out every `out / "cache" / * / "ptx"` and `warp_cache`'s module binaries under
+  `out / "store"`."""
   import warp as wp  # noqa: PLC0415
 
   wp.init()
   dest = out / "store"
   ptx: dict[str, Path] = {}
-  for p in sorted((out / "cache" / "ptx").glob("*.ptx")):
+  for p in sorted((out / "cache").glob("*/ptx/*.ptx")):
     code = json.loads(p.with_suffix(".json").read_text())["code"]
     ptx[f"{p.stem}.{code}.ptx"] = p
   _layout(ptx, dest / "ptx")

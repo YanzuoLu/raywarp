@@ -21,9 +21,9 @@ PTX = b".version 8.0\n.entry e {\n}\n"
 def store_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
   """A packed store of one PTX (key `k1`, code `c0de`) and one Warp module, served as file://."""
   out = tmp_path / "out"
-  (out / "cache" / "ptx").mkdir(parents=True)
-  (out / "cache" / "ptx" / "k1.ptx").write_bytes(PTX)
-  (out / "cache" / "ptx" / "k1.json").write_text(json.dumps({"code": "c0de"}))
+  (out / "cache" / "sm89" / "ptx").mkdir(parents=True)
+  (out / "cache" / "sm89" / "ptx" / "k1.ptx").write_bytes(PTX)
+  (out / "cache" / "sm89" / "ptx" / "k1.json").write_text(json.dumps({"code": "c0de"}))
   mod = tmp_path / "warp" / "wp_m_abcdef1"
   mod.mkdir(parents=True)
   (mod / "wp_m_abcdef1.sm89.cubin").write_bytes(b"cubin")
