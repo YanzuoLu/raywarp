@@ -1,16 +1,16 @@
 {
- "converter": 2,
+ "converter": 3,
  "scenes": {
-  "materials": "25163955652fa3535eeceb54",
-  "lights_area": "aee46dea16beb5180867b50d",
-  "cutouts": "a64ba8772dce7c9cbecdc496",
-  "instancing": "24925b9dc3fbe2c2e547f632",
-  "environment": "0cb1ccf4eb2621f46f9ec307",
-  "ies_fixtures": "d38461843f52306b5e9bae4d",
-  "meshes": "4f8b12b626882b690c7fea80",
-  "mdl": "4aab08a49afdc9309eb76872",
-  "mtlx": "acdcc349a7fe03e65be0fdad",
-  "layered_coat": "23998574a01b8387f464e471",
-  "layered_fuzz": "d2ede81174f2c4b40e312aa2"
+  "materials": "e03bdbfab4cc9ca38cad1450",
+  "lights_area": "c10d54ce5c1389ea02890a8a",
+  "cutouts": "5a84628630d4ffb8f237d258",
+  "instancing": "e7737008a7f67c940f710b8d",
+  "environment": "b2471c8fe9eaa9db56216c14",
+  "ies_fixtures": "7c9c6c7767600dc600d59d67",
+  "meshes": "04af25cc1167608dd85dd50a",
+  "mdl": "b7198d23da91e9bce67f898e",
+  "mtlx": "2ffc4c5fca3f31f9ca1fa5a2",
+  "layered_coat": "38a8e75cbe13912237032011",
+  "layered_fuzz": "da42fbb6d1c52b0959bcf388"
  }
 }
