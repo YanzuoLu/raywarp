@@ -22,7 +22,7 @@ import numpy as np
 import warp as wp
 
 from raywarp.cache.paths import cache_dir
-from raywarp.core.build.kernel_cache import kernel_code, local_cache
+from raywarp.core.build.kernel_cache import kernel_code, local_cache, remote
 from raywarp.core.trace.optix import api
 from raywarp.core.trace.optix.device import intrinsics as device
 from raywarp.core.trace.optix.gas import curve_build_flags
@@ -124,8 +124,9 @@ def record_options(record: local_cache.ModuleRecord, *, calls: tuple[str, ...] =
 
 @final
 class PtxCompile:
-  """The programs' PTX for `arch`: read from raywarp's local PTX cache, else compiled on a
-  daemon background thread and stored in the cache (`compile_once`).
+  """The programs' PTX for `arch`: read from raywarp's local PTX cache, else downloaded from the
+  kernel store (`kernel_cache/remote.py`) or compiled, on a daemon background thread, and stored in
+  the cache (`compile_once`).
 
   Attributes:
     module: the programs' Warp module (None: the PTX came from the cache).
@@ -158,6 +159,10 @@ class PtxCompile:
         if not fut.set_running_or_notify_cancel():
           return
         try:
+          fetched = fetch_ptx(path, code)
+          if fetched is not None:
+            fut.set_result(fetched)
+            return
           mod = build()
           self.module = mod
           fut.set_result(self._compile(mod, arch, path, code))
@@ -183,6 +188,11 @@ class PtxCompile:
   def ready(self) -> bytes | None:
     """The PTX when it was read (cache or bundle), None while it compiles."""
     return self._bytes if self._thread is None else None
+
+  @property
+  def done(self) -> bool:
+    """Whether the PTX is at hand: read, or its background compile finished (or failed)."""
+    return self._future is None or self._future.done()
 
   @property
   def failed(self) -> bool:
@@ -233,6 +243,29 @@ def _ptx_path(key: str) -> Path | None:
   """Where the PTX of `key` is cached (raywarp's cache directory's `ptx/`; None: caching off)."""
   root = cache_dir()
   return None if root is None else root / "ptx" / f"{key}.ptx"
+
+
+def fetch_ptx(path: Path | None, code_version: str) -> bytes | None:
+  """The PTX of cache file `path` downloaded from the kernel store and stored in the cache (None:
+  caching off, or the store does not have it). One process downloads it at a time (`compile_once`'s
+  lock), a process waiting on that lock reads it."""
+  if path is None:
+    return None
+  with local_cache.locked(path.with_suffix(".lock")):
+    ptx = _read(path, code_version=code_version)
+    if ptx is not None:
+      return ptx
+    staged = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.download")
+    try:
+      ptx = remote.ptx(path.stem, code_version, staged)
+      if ptx is None:
+        return None
+      if not ptx.rstrip(b"\0 \t\r\n").endswith(b"}"):
+        raise RuntimeError(f"the kernel store's PTX {path.stem} is truncated")
+      _store(path, ptx, code_version=code_version)
+      return ptx
+    finally:
+      staged.unlink(missing_ok=True)
 
 
 def compile_once(

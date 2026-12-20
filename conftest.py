@@ -57,6 +57,9 @@ if TYPE_CHECKING:
 _BAKE_CACHE_DIR: Final = tempfile.mkdtemp(prefix="rw_bakes_")
 os.environ["RAYWARP_CACHE_DIR"] = _BAKE_CACHE_DIR
 atexit.register(shutil.rmtree, _BAKE_CACHE_DIR, ignore_errors=True)
+# Hermetic kernels: no download from the kernel store (`kernel_cache/remote.py`), every test
+# compiles what it needs.
+os.environ["RAYWARP_KERNEL_STORE"] = ""
 
 # Property tests check values, not time: Hypothesis' default 200 ms deadline per example turns one
 # stall of a busy xdist worker (a full collection of its heap, a loaded host) into a FlakyFailure.
