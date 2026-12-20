@@ -122,6 +122,12 @@ def record_options(record: local_cache.ModuleRecord, *, calls: tuple[str, ...] =
   )
 
 
+# Held while a compile defines its programs' Warp module (`build`): two definitions at once race on
+# the `wp.func`s they share and emit different code under one cache key (a build on 32 threads gave
+# 3 of 3 sampled modules other hashes than one built alone). NVRTC still runs in parallel.
+_BUILD_LOCK: Final = threading.Lock()
+
+
 @final
 class PtxCompile:
   """The programs' PTX for `arch`: read from raywarp's local PTX cache, else downloaded from the
@@ -163,7 +169,8 @@ class PtxCompile:
           if fetched is not None:
             fut.set_result(fetched)
             return
-          mod = build()
+          with _BUILD_LOCK:
+            mod = build()
           self.module = mod
           fut.set_result(self._compile(mod, arch, path, code))
         except BaseException as exc:  # noqa: BLE001
