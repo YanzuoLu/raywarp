@@ -100,7 +100,7 @@ jobs:
 
   macos:
     needs: check-version
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
