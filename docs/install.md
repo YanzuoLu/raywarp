@@ -26,7 +26,7 @@ raywarp warmup                      # optional: compile & cache core inline fast
 | `pip install "raywarp[meshopt]"` | load-time mesh simplification (`fast-simplification>=0.1.7` for `MeshLod`) |
 | `pip install "raywarp[all]"` | all of the above |
 
-The wheel bundles the NVIDIA OptiX SDK headers and the MDL SDK (`cp312-abi3` wheel per platform). Recording also uses the `ffmpeg` CLI on `PATH` ([recording](recording.md)).
+The wheel bundles the NVIDIA OptiX SDK headers and the MDL SDK (`cp312-abi3` wheels: Linux x86_64 manylinux_2_28, Linux aarch64 manylinux_2_31, macOS arm64). MaterialX publishes no Linux aarch64 wheel, so there `raywarp[usd]` builds it from source: a C++ compiler, the X11 / OpenGL headers and Doxygen (`apt install build-essential libx11-dev libxt-dev libgl-dev doxygen`), about 3 minutes. Recording also uses the `ffmpeg` CLI on `PATH` ([recording](recording.md)).
 
 ## Supported GPUs
 

@@ -4,7 +4,8 @@
 #   sdist      the source (its native build hook runs only for a source install)
 #   wheels     one cp312-abi3 wheel per platform with the native components prebuilt (the MDL SDK and
 #              its SWIG binding, the OptiX headers: tools/native/hook.py): manylinux_2_28 x86_64 and
-#              aarch64 (built in the manylinux image, `auditwheel repair` with libcuda.so.1 excluded:
+#              manylinux_2_31 aarch64 (NVIDIA's aarch64 MDL SDK links GLIBC_2.29 libm symbols; both
+#              built in the manylinux_2_28 image, `auditwheel repair` with libcuda.so.1 excluded:
 #              the driver's, never bundled; the MDL SDK's own stub covers machines without one) and
 #              macOS arm64
 #   smoke      each Linux wheel installed into a fresh environment with no compiler and no source
@@ -64,9 +65,11 @@ jobs:
           - arch: x86_64
             runner: ubuntu-24.04
             platform: linux-x86-64
+            plat: manylinux_2_28_x86_64
           - arch: aarch64
             runner: ubuntu-24.04-arm
             platform: linux-aarch64
+            plat: manylinux_2_31_aarch64
     runs-on: ${{ matrix.runner }}
     container: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
     steps:
@@ -88,7 +91,7 @@ jobs:
       - name: Repair to manylinux (libcuda.so.1 stays the driver's)
         run: |
           python3.12 -m pip install --root-user-action ignore "auditwheel>=6.1" patchelf
-          python3.12 -m auditwheel repair --exclude libcuda.so.1 --plat manylinux_2_28_${{ matrix.arch }} -w dist raw/*.whl
+          python3.12 -m auditwheel repair --exclude libcuda.so.1 --plat ${{ matrix.plat }} -w dist raw/*.whl
           python3.12 -m auditwheel show dist/*.whl
       - uses: actions/upload-artifact@v4
         with:
@@ -97,7 +100,7 @@ jobs:
 
   macos:
     needs: check-version
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
@@ -112,7 +115,7 @@ jobs:
       - run: uv run --no-project --python 3.12 --with setuptools python tools/native/hook.py fetch "$RAYWARP_NATIVE_ARCHIVES" --platform macosx-aarch64
       - run: uv build --wheel --python 3.12 --out-dir dist
       # The MDL SDK links only system libraries on macOS (no CUDA): check that nothing else leaks in.
-      - run: uvx --python 3.12 delocate-listdeps --all dist/*.whl
+      - run: uvx --python 3.12 --from delocate delocate-listdeps --all dist/*.whl
       - uses: actions/upload-artifact@v4
         with:
           name: dist-macos-arm64
@@ -123,10 +126,16 @@ jobs:
     strategy:
       matrix:
         include:
+          # x86_64: every package from a wheel. aarch64: MaterialX publishes no Linux aarch64
+          # wheel (any version), so its sdist builds as in a user's install; raywarp never builds.
           - arch: x86_64
             runner: ubuntu-24.04
+            no_build: --no-build
+            build_deps: ""
           - arch: aarch64
             runner: ubuntu-24.04-arm
+            no_build: --only-binary raywarp
+            build_deps: libx11-dev libxt-dev libgl-dev doxygen
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -137,12 +146,13 @@ jobs:
         with:
           name: dist-linux-${{ matrix.arch }}
           path: dist/
-      # --no-build: every package from a wheel (raywarp's own above all); the checkout only
-      # supplies the fixtures, never the package (python -I from another directory).
-      - name: Install into a fresh environment (no source build)
+      # raywarp from its wheel, never a source build (matrix.no_build); the checkout only supplies
+      # the fixtures, never the package (python -I from another directory).
+      - name: Install into a fresh environment (raywarp never builds)
         run: |
+          if [ -n "${{ matrix.build_deps }}" ]; then sudo apt-get update -q && sudo apt-get install -yq ${{ matrix.build_deps }}; fi
           uv venv --python 3.12 /tmp/smoke
-          uv pip install --python /tmp/smoke/bin/python --no-build --find-links dist \
+          uv pip install --python /tmp/smoke/bin/python ${{ matrix.no_build }} --find-links dist \
             --index-strategy unsafe-best-match --extra-index-url https://pypi.nvidia.com "raywarp[usd]"
       - name: Convert the MDL fixtures (the bundled MDL SDK, no CUDA driver)
         run: cd /tmp && /tmp/smoke/bin/python -I "$GITHUB_WORKSPACE/tools/release/mdl_smoke.py" "$GITHUB_WORKSPACE"
