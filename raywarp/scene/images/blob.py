@@ -7,9 +7,10 @@ worker hands its image's levels to a `Sink` that copies them into the in-memory 
 them to the cache file (`os.pwrite`), both of which release the GIL.
 
 Memory: a `ByteBudget` (a byte-weighted semaphore) bounds what workers hold, not only what is
-retained. `Ahead` partitions AHEAD_BYTES between encoded read/probe buffers (at most 64 MiB)
-and decoded working sets / retained top levels, so a full retained cache cannot deadlock a
-reader. With read-ahead decoding disabled, only that bounded read/probe allowance remains.
+retained. `Ahead` partitions AHEAD_BYTES between encoded read/probe buffers (at most 512 MiB)
+and decode working sets (encoded bytes included) / retained top levels, so a full retained
+cache cannot deadlock a reader. With read-ahead decoding disabled, only that bounded read/probe
+allowance remains.
 The build charges retained top levels to DECODE_BYTES and drops only those that leave too
 little room for the largest pending working set (`decode_bytes`: top level, mip chain, float32
 filtering copies). An oversized read or decode runs alone in its respective budget; its own
@@ -40,9 +41,13 @@ type Sink = Callable[[int, list[Texels]], None]
 # `Ahead` read/probe buffers plus decoded working sets / retained top levels [bytes].
 # Read when an `Ahead` is made (tests can lower it); 0 disables ahead decoding.
 AHEAD_BYTES: Final = 4 << 30
-# Read/probe portion of AHEAD_BYTES. Independent admission avoids waiting on retained images
-# that cannot be released until all probes finish. Oversized files are read one at a time.
-_READ_BYTES: Final = 64 << 20
+# Read/probe portion of AHEAD_BYTES: encoded file bytes being read and probed (a decode holds its
+# encoded bytes in the decode portion). Independent admission avoids waiting on retained images
+# that cannot be released until all probes finish. Oversized files are read one at a time. 512 MiB
+# keeps ~16 reads of 4K PNGs (~30 MiB) in flight: on a network mount each read waits on its own
+# round trips (64 MiB, with decodes inside the reservation, ran Intel Sponza's 109 4K PNGs ~3 at a
+# time: 44 s of a 64 s load).
+_READ_BYTES: Final = 512 << 20
 # Working memory of the build's concurrent decodes [bytes] (`decode_all`).
 DECODE_BYTES: Final = 4 << 30
 # Worker threads by default: the CPU count, at most this.
@@ -211,18 +216,21 @@ class Ahead:
       raw_digest = hashlib.blake2b(data, digest_size=DIGEST_BYTES).digest() if (source.path and data is not None) else b""
       info = probe(source, data)
       working, kept = decode_bytes(info, 1), image_nbytes(info, 1)
-      if info.error or working > self._decode_bytes or not self.budget.try_acquire(working):
+      # The decode's working set counts the encoded bytes (`ImageInfo.decode_work`): they move from
+      # the read budget to the decode budget, so the next reads start while this image decodes.
+      fits = not info.error and working <= self._decode_bytes and self.budget.try_acquire(working)
+      if not fits:
         del data
         return Probed(info=info, state=state, raw_digest=raw_digest)
-      try:
-        base, error = decode_base(source, info, data)
-      except BaseException:
-        del data
-        self.budget.release(working)  # nothing kept
-        raise
+    try:
+      base, error = decode_base(source, info, data)
+    except BaseException:
       del data
-      self.budget.release(working - kept)
-      return Probed(info=info, base=base, error=error, state=state, raw_digest=raw_digest)
+      self.budget.release(working)  # nothing kept
+      raise
+    del data
+    self.budget.release(working - kept)
+    return Probed(info=info, base=base, error=error, state=state, raw_digest=raw_digest)
 
   def results(self) -> list[Probed]:
     """Every submitted image's result (in order), once all are done (arrays probed now; kept

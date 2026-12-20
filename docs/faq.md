@@ -121,6 +121,8 @@ assert r.render(d).rgb.numpy()[..., :3].mean() > 20
 - `post.tone_mapper` shapes the highlights. `"pbr_neutral"` (default / `BALANCED`) keeps base colors; `"agx"` (`QUALITY`), `"aces"`, and `"aces_rtx"` are filmic.
 - An environment map that is too bright or dark: `rw.Lighting(envmap_intensity=...)`, or the per-world `"env.intensity"`.
 - To compare with Omniverse RTX, use the RTX look recipe ([settings](settings.md#recipes)).
+- A moving camera that enters brighter or darker views: the default `exposure.adaptation="locked"` keeps frame 0's exposure. Use `"continuous"` for fly-throughs.
+- Keep the lights in one unit system: a `Light.sun(color=...)` without `illuminance` is display-relative, while `envmap_intensity=k` reads the sky in nits. Mixed, the sky can sit many stops below the sun and every shadow goes dark; `rw.Lighting` warns ([scenes](scenes.md)).
 - Every tone mapper uses the USD / RTX convention: linear radiance times `2 ** -exposure.ev100`.
 
 The first frame is checked once (outside a graph capture). A `RuntimeWarning` names each camera whose first image is black or has more than 20 % of its pixels clipped to white. The check reads back up to 16 worlds once; later frames are not read back.
@@ -142,6 +144,7 @@ The first render on a fresh machine compiles the required Warp / OptiX modules (
 - On the CPU, kernels compile once (tens of seconds), then load from `~/.cache/warp`.
 - A large USD stage spends its first load parsing. Its `.rayw` binary cache is saved automatically (`cache=True`, the default); `raywarp prepare` or `rw.formats.usd.bake` builds it ahead of time.
 - Make sure `RAYWARP_CACHE_DIR` is not set to an empty string (empty disables caching).
+- A stage on a network or bucket mount (FUSE, NFS) pays a round trip for every file the loader opens or checks: thousands for a production set. Copy the stage to local disk first, or load a prepared cache with `verify="source"` (it checks the stage file only, not every file the scene came from).
 
 ## Out of memory
 

@@ -123,7 +123,7 @@ def load_material(ctx: ShadeContext, session: load.Session, prim: Where, shading
   if err:
     ctx.report.drop(f"mdl.{err.replace(' ', '_')}", prim)
     deps |= load.resources(module.get_filename())
-  _report_origin(ctx, prim, ref, module)
+  _report_origin(ctx, session, prim, ref, module)
   _report_shadowed(ctx, prim, deps, session.api)
   definition = load.definition_name(module, name)
   fn = None if definition is None else load.definition(session, ref, definition)
@@ -194,13 +194,13 @@ def layer_dirs(prim: Usd.Prim) -> list[str]:
   return [os.path.dirname(s.layer.realPath) for s in stack if s.layer.realPath]  # noqa: PTH120  # string paths
 
 
-def _report_origin(ctx: ShadeContext, prim: Where, ref: load.ModuleRef, module: st.IModule) -> None:
+def _report_origin(ctx: ShadeContext, session: load.Session, prim: Where, ref: load.ModuleRef, module: st.IModule) -> None:
   """Reports a module found in raywarp's library (the stage does not ship it) or in another
   file than the one the stage names (a module of the same name found first)."""
   filename = module.get_filename()
   if filename and load.LIBRARY in Path(filename).parents:
     ctx.report.approx(f"mdl.library_module:{Path(filename).name}(raywarp's copy)", prim)
-  elif ref.file and filename and os.path.realpath(filename) != os.path.realpath(ref.file):
+  elif ref.file and filename and len(set(session.file_ids([filename, ref.file]))) > 1:
     ctx.report.approx(f"mdl.module_shadowed:{ref.name}", prim)
 
 

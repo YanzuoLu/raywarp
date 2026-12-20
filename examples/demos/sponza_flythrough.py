@@ -17,7 +17,8 @@ import warp as wp
 import raywarp as rw
 from raywarp.viewer.camera import bounds
 
-QUALITY = {"aa.spp": 2, "shadows.samples": 2, "shadows.max_casters": 16}
+# The camera glides from the shaded nave into the sunlit courtyard: exposure follows it.
+QUALITY = {"aa.spp": 2, "shadows.samples": 2, "shadows.max_casters": 16, "exposure.adaptation": "continuous"}
 
 
 def path(lo: np.ndarray, hi: np.ndarray, t: float) -> tuple[np.ndarray, np.ndarray]:

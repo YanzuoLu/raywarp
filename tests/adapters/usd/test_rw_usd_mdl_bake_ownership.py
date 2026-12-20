@@ -29,6 +29,10 @@ class _Tile:
 
   data: bake.Texels
 
+  def is_valid_interface(self) -> bool:
+    """A live SDK handle, as `sdk.valid` checks."""
+    return True
+
   def get_data_numpy(self) -> bake.Texels:
     """Borrow the buffer without retaining this tile or the SDK canvas."""
     pointer = ctypes.cast(self.data.ctypes.data, ctypes.POINTER(ctypes.c_uint8 * self.data.nbytes))
@@ -40,6 +44,10 @@ class _Canvas:
   """Invalidate data at canvas destruction, keeping the allocation safe to inspect."""
 
   data: bake.Texels
+
+  def is_valid_interface(self) -> bool:
+    """A live SDK handle, as `sdk.valid` checks."""
+    return True
 
   def get_tile(self) -> _Tile:
     """Return a temporary tile handle."""

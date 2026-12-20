@@ -10,6 +10,7 @@ so two stages (or two folders of one stage) may each ship their own `OmniUe4Base
 
 from __future__ import annotations
 
+import concurrent.futures
 import dataclasses
 import gc
 import hashlib
@@ -51,6 +52,8 @@ _PARENT_RESOURCE: Final = re.compile(
 # module file read (the SDK parses what it loads: a bound on what a stage makes it read).
 _MAX_CLIMB: Final = 4
 MAX_MODULE_BYTES: Final = 32 << 20
+# Threads stat-ing a module's candidate files (`Session.candidates`: one network round trip each).
+_STAT_THREADS: Final = 32
 _MODULE_PART: Final = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 # A resource a module body names (`texture_2d("./textures/x.png", ...)`).
 _RESOURCE: Final = re.compile(r'\b(?:texture_2d|texture_3d|texture_cube|light_profile|bsdf_measurement)\s*\(\s*"([^"]+)"')
@@ -157,6 +160,7 @@ class Session:
     self.refs: dict[str, ModuleRef | None] = {}  # `module_ref` by source
     self.undecodable: set[sdk.DbName] = set()  # the input textures that do not decode (tried once)
     self._no_default: dict[tuple[str, str], tuple[str, ...]] = {}  # parameters without defaults per (root, def)
+    self._ids: dict[str, tuple[int, int] | None] = {}  # `file_ids` by path
 
   def module_ref(self, resolved: str, authored: str) -> ModuleRef | None:
     """The module of a shader's source (`module_of` its resolved file, else `module_named` its
@@ -212,9 +216,24 @@ class Session:
     failed load succeed)."""
     rel = Path(*ref.name.removeprefix("::").split("::")).with_suffix(".mdl")
     out = [str(Path(p) / rel) for p in self.paths(ref.root)]
-    real = os.path.realpath(found) if found else ""
-    cut = next((i for i, c in enumerate(out) if real and os.path.realpath(c) == real), len(out))
+    if not found:
+      return out
+    # The found file by identity (`file_id`): a `realpath` lstat-s every component of every
+    # candidate, ~13 per module and 4 ms each on a network mount (NVIDIA's Residential Lobby: 19k
+    # lstats, 78 s); its modules share most candidates.
+    found_id, *ids = self.file_ids([found, *out])
+    cut = next((i for i, c in enumerate(ids) if found_id is not None and c == found_id), len(out))
     return out[:cut]
+
+  def file_ids(self, paths: Sequence[str]) -> list[tuple[int, int] | None]:
+    """(device, inode) of the file each path names (symbolic links followed; what
+    `os.path.samefile` compares), None for a missing one; stat-ed once per session (the read's
+    snapshot of its files), the new ones in parallel."""
+    new = [p for p in dict.fromkeys(paths) if p not in self._ids]
+    if new:
+      with concurrent.futures.ThreadPoolExecutor(min(_STAT_THREADS, len(new))) as pool:
+        self._ids.update(zip(new, pool.map(_file_id, new), strict=True))
+    return [self._ids[p] for p in paths]
 
   def load(self, ref: ModuleRef) -> tuple[st.IModule | None, str]:
     """(the loaded module, '') or (None, the SDK's error). A module whose resources (textures)
@@ -501,3 +520,13 @@ def distill(api: sdk.Api, compiled: st.ICompiled_material) -> st.ICompiled_mater
   if distilled is None or not sdk.valid(distilled) or rc.value != 0:
     return f"distill ({rc.value})"
   return distilled
+
+
+def _file_id(path: str) -> tuple[int, int] | None:
+  """(device, inode) of the file `path` names (symbolic links followed), None when it does not
+  exist."""
+  try:
+    st = os.stat(path)
+  except OSError:
+    return None
+  return (st.st_dev, st.st_ino)
