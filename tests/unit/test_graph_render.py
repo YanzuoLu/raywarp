@@ -167,6 +167,20 @@ def test_a_window_mask_splits_the_image_along_x(device: str, path: str) -> None:
 
 
 @pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("path", _PATHS)
+def test_swapping_a_mix_s_shaders_with_the_complementary_factor_renders_the_same(device: str, path: str) -> None:
+  """Mix(f, a, b) and Mix(1 - f, b, a) of the window's x f: the same image."""
+
+  def swapped(g: GraphBuilder, x: int, y: int) -> Shader:
+    fac = g.node(Op.SEPARATE, [g.node(Op.WINDOW, [])], output=0)
+    rest = g.node(Op.MATH, [g.const(1.0), fac, g.const(0.0)], sub=ENUMS["math.operation"]["SUBTRACT"])
+    return g.mix(rest, g.leaf(y), g.leaf(x))
+
+  want = _render(_window_x, device, path)
+  _assert_images(_render(swapped, device, path), want, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", _devices())
 def test_multisampled_surface_outputs_merge_the_leaves(device: str) -> None:
   a = _render(0, device, "wavefront", spp=2)
   b = _render(1, device, "wavefront", spp=2)
