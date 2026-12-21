@@ -382,6 +382,8 @@ class TexturePool:
     # (recipe, color, coverage, hdr, normal): the texture's every input -> core id.
     self._keys: dict[tuple[Recipe, bool, Coverage | None, bool, bool], int] = {}
     self._pending: list[_Request] = []
+    # Host texture -> the core ids whose channels or coverage it was requested for (`get`).
+    self._slots_by_source: list[set[int]] = [set() for _ in range(len(scene.textures))]
 
   @staticmethod
   def _sources(scene: Scene) -> list[TextureId]:
@@ -426,9 +428,14 @@ class TexturePool:
     source is converted, so other recipes still share the texture). `normal`: tangent-space normal
     map (eligible for BC5 XY compression with Z reconstruction).
 
+    The core id is recorded for every host texture the request names (`slots_by_source`).
+
     Raises:
       ValueError: for `red_range` on a recipe whose texture `finish` already built without it.
     """
+    named = [ch.texture for ch in recipe if ch.texture >= 0]
+    if coverage is not None and coverage.channel.texture >= 0:
+      named.append(coverage.channel.texture)
     a, b, c, d = (self._channel(ch) for ch in recipe)
     recipe = (a, b, c, d)
     if coverage is not None:
@@ -443,7 +450,15 @@ class TexturePool:
       self._pending[slot].red_range |= red_range
     elif red_range and self._keys[key] not in self.red_range:
       raise ValueError(f"texture {self._keys[key]} was built (`finish`) without the red range now requested")
+    for t in named:
+      self._slots_by_source[t].add(self._keys[key])
     return self._keys[key]
+
+  def slots_by_source(self) -> tuple[tuple[int, ...], ...]:
+    """Per host texture (row of the scene's textures), the core ids `get` returned for requests
+    naming it as the source of a channel or of the coverage, ascending: as the request named it,
+    before host textures sharing a source are merged (`_sources`)."""
+    return tuple(tuple(sorted(slots)) for slots in self._slots_by_source)
 
   def _check_wrap(self, recipe: Recipe) -> None:
     """Reports a recipe whose sources disagree on their wrap modes (the first source's is kept)."""
