@@ -302,18 +302,35 @@ def _assert_same(got: dict[str, np.ndarray], want: dict[str, np.ndarray], what: 
   np.testing.assert_allclose(got["normal"][hit], want["normal"][hit], atol=1e-3, err_msg=what)
 
 
+# The BLAS builder setting (read at each build: tests swap it).
+_MESH_BVH = "raywarp.core.pipeline.platform.tuning.MESH_BVH"
+
+
 def _check(
-  frames: list[tuple[int, list[MeshUpdate], list[tuple[np.ndarray, np.ndarray, np.ndarray]]]], device: str, **scene: object
+  frames: list[tuple[int, list[MeshUpdate], list[tuple[np.ndarray, np.ndarray, np.ndarray]]]],
+  device: str,
+  *,
+  builder: str | None = None,
+  **scene: object,
 ) -> None:
-  """Renders each frame's updates and the static scene of the geometry they leave; equal."""
+  """Renders each frame's updates and the static scene of the geometry they leave; equal.
+  `builder`: the BLAS builder (`tuning.MESH_BVH`, read at each build) of the renderer updated
+  (None: the default), the static scenes' always the default."""
   xforms = scene.get("xforms", (_IDENTITY,))
-  r = _renderer(rw.upload(_scene(**scene), device))  # type: ignore[arg-type]
+  with pytest.MonkeyPatch.context() as patch:
+    if builder is not None:
+      patch.setattr(_MESH_BVH, builder)
+    r = _renderer(rw.upload(_scene(**scene), device))  # type: ignore[arg-type]
   try:
     for frame, updates, geometry in frames:
-      r.update_meshes(updates, frame=frame)
+      with pytest.MonkeyPatch.context() as patch:
+        if builder is not None:
+          patch.setattr(_MESH_BVH, builder)
+        r.update_meshes(updates, frame=frame)
+        got = _frame(r)
       ref = _renderer(rw.upload(_static(geometry, xforms=xforms), device))  # type: ignore[arg-type]
       try:
-        _assert_same(_frame(r), _frame(ref), f"frame {frame}")
+        _assert_same(got, _frame(ref), f"frame {frame}")
       finally:
         ref.close()
   finally:
@@ -401,3 +418,26 @@ def test_mesh_update_is_frozen():
   u = MeshUpdate(0, _GRID)
   with pytest.raises(dataclasses.FrozenInstanceError):
     u.asset = 1  # type: ignore[misc]
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="Warp builds LBVH trees on CUDA only")
+def test_lbvh_blases_render_as_a_static_rebuild():
+  """Writable meshes over BLASes of Warp's CUDA LBVH builder render as the same geometry built
+  from scratch with the default builder: deformed (refit), a diagonal swapped, materials swapped,
+  beyond its box, emptied (the placeholder) and back, a plain and a mirrored copy."""
+  raised = _GRID.copy()
+  raised[4, 2] = 0.6
+  swapped = _TRIS.copy()
+  swapped[0], swapped[1] = [0, 1, 3], [1, 4, 3]
+  grown = np.concatenate([raised * 1.7, [[0.0, 0.0, 1.2]]]).astype(np.float32)
+  extra = np.concatenate([swapped, [[0, 1, 9]]]).astype(np.int32)
+  empty = (np.zeros((0, 3), np.float32), np.zeros((0, 3), np.int32), np.zeros(0, np.int32))
+  frames = [
+    (1, [_update(0, raised)], [(raised, _TRIS, _SECOND)]),
+    (2, [_update(0, raised, swapped, _SECOND)], [(raised, swapped, _SECOND)]),
+    (3, [_update(0, raised, swapped, 1 - _SECOND)], [(raised, swapped, 1 - _SECOND)]),
+    (4, [_update(0, grown, extra, np.r_[_SECOND, 1])], [(grown, extra, np.r_[_SECOND, 1])]),
+    (5, [_update(0, *empty)], [empty]),
+    (6, [_update(0, raised, swapped, _SECOND)], [(raised, swapped, _SECOND)]),
+  ]
+  _check(frames, "cuda:0", builder="lbvh", xforms=(_IDENTITY, _MIRROR))
