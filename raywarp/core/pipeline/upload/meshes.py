@@ -810,11 +810,16 @@ def _merge_groups(
   alpha_mode = np.asarray(mats.ext_alpha_mode, np.int64) if nmat else np.zeros(0, np.int64)
   trans_w = np.asarray(mats.transmission_weight, np.float64) if nmat else np.zeros(0, np.float64)
   tri_num, vert_num = np.asarray(hm.tri_num, np.int64), np.asarray(hm.vert_num, np.int64)
+  # Meshes with a tangent layer: a tangent space is formed in the mesh's own object space before
+  # its instance's transform, which baking several transforms into one mesh would lose.
+  tangents = (np.asarray(hm.tangent_num) > 0) | (np.asarray(hm.tangent1_num) > 0)
   uv_bucket_cache: dict[int, tuple[tuple[int, int], tuple[int, int]]] = {}
   groups: dict[tuple[object, ...], list[int]] = {}
   for i in range(n):
     m = int(mesh_col[i])
     if kind[i] != int(InstanceKind.MESH) or not (0 <= m < len(hm)) or tri_num[m] <= 0 or vert_num[m] <= 0:
+      continue
+    if tangents[m]:
       continue
     if (flags_col[i] & int(InstanceFlags.VISIBLE)) == 0 or i in panel_instances:
       continue
@@ -1081,7 +1086,8 @@ def _compact_instances(
 def merge_static_meshes(scene: Scene, *, report: LoadReport) -> Scene:
   """Bit-exact Tier A static rigid mesh merging at upload time (`SceneOptions.merge_static_meshes`).
 
-  Groups visible, non-panel, opaque/mask non-transmissive static rigid triangle-mesh instances that
+  Groups visible, non-panel, opaque/mask non-transmissive static rigid triangle-mesh instances (of
+  meshes without a tangent layer: their tangent spaces stand in their own object space) that
   share identical `(material, color, flags, label, body, light_linking, attribute_presence,
   uv_bucket)`, bakes each group's transforms into world-space triangles/normals (reversing winding
   for negative-determinant mirrors), and compacts the host mesh pools so zero dead geometry is

@@ -227,3 +227,39 @@ def test_static_merging_copies_the_tangents_of_the_meshes_it_keeps() -> None:
   chunk = next(m for m in merged.instances.mesh.tolist() if m != kept[0])
   assert int(hm.tangent_num[chunk]) == int(hm.tangent1_num[chunk]) == 0
   assert (hm.get(chunk).tangent_idx == -1).all() and (hm.get(chunk).tangent1_idx == -1).all()
+
+
+def _merge_fixture() -> rw.Scene:
+  """Two plain instances and tangent instances (set 0, set 1, both; mirrored, stretched) of one
+  material and label: only the plain ones may merge."""
+  g = _grid(2)
+  b = rw.SceneBuilder()
+  plain = _add(b, g)
+  layers = {k: _add(b, g, *names) for k, names in enumerate((("tangents",), ("tangents1",), ("tangents", "tangents1")))}
+  mat = b.add_material(rw.Material())
+  for x in (0.0, 3.0):
+    b.add_instance("mesh", mesh=plain, material=mat, xform=np.c_[np.eye(3, dtype=np.float32), [x, 0.0, 0.0]], label="a")
+  for k, (scale, mesh) in enumerate(zip(([1.0, 1.0, 1.0], [-1.0, 1.0, 1.0], [0.5, 2.0, 1.0]), layers.values(), strict=True)):
+    xform = np.c_[np.diag(scale).astype(np.float32), [0.0, 3.0 * (k + 1), 0.0]]
+    b.add_instance("mesh", mesh=mesh, material=mat, xform=xform, label="a")
+  return b.build()
+
+
+def test_static_merging_leaves_meshes_with_tangent_layers_alone() -> None:
+  scene = _merge_fixture()
+  report = LoadReport()
+  merged = mesh_upload.merge_static_meshes(scene, report=report)
+  assert report.counts["gpu.meshes_merged"] == 1 and report.counts["gpu.instances_merged"] == 1
+  assert len(merged.instances) == len(scene.instances) - 1
+  # The tangent instances keep their own mesh, transform and corner tangents, in their order.
+  hm = merged.meshes
+  kept = [i for i, m in enumerate(merged.instances.mesh.tolist()) if int(hm.tangent_num[m]) + int(hm.tangent1_num[m]) > 0]
+  assert len(kept) == 3
+  for i, j in zip(kept, range(2, 5), strict=True):
+    mi, mj = int(merged.instances.mesh[i]), int(scene.instances.mesh[j])
+    np.testing.assert_array_equal(merged.instances.xform[i], scene.instances.xform[j])
+    for k in (0, 1):
+      np.testing.assert_array_equal(_corners(merged.meshes, mi, k), _corners(scene.meshes, mj, k))
+  chunk = int(merged.instances.mesh[[i for i in range(len(merged.instances)) if i not in kept][0]])
+  assert int(merged.meshes.tangent_num[chunk]) == int(merged.meshes.tangent1_num[chunk]) == 0
+  assert (merged.meshes.get(chunk).tangent_idx == -1).all()
