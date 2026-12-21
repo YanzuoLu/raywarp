@@ -449,8 +449,12 @@ class DynamicMeshes:
   def bind_tangents(self, tangents: wp.array) -> wp.array:
     """The vertex-tangent table of the layered lobes (`LayerTables.mesh_tangent`, addressed like the
     normals) every update writes the writable rows of: `tangents`, or a copy of its static rows
-    sized for the normal pool after a relayout."""
+    sized for the normal pool after a relayout. An empty table (a scene without anisotropic
+    materials: no mesh tangents read) stays empty, the writable meshes keep no tangents."""
     if tangents is self._tangents:
+      return tangents
+    if not tangents.shape[0]:
+      self._tangents = None
       return tangents
     rows = self.meshes.normal.shape[0]
     if tangents.shape[0] != rows:
