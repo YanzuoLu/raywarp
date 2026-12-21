@@ -33,6 +33,7 @@ import contextlib
 import dataclasses
 import hashlib
 import threading
+import weakref
 from collections.abc import Generator, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Final, Literal, final
 
@@ -44,6 +45,7 @@ from raywarp._base.types import NO_SHADOW, UV_IDENTITY, UV_MESH, ColorRule, Mate
 from raywarp.core.kernels.abi.rays import MeshInstance
 from raywarp.core.pipeline.gpu_scene.camera_checks import check_frame, check_lens
 from raywarp.core.pipeline.gpu_scene.deformables import Deformables
+from raywarp.core.pipeline.gpu_scene.writable import WritableMeshes, WritableSource
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.shade.environment import envmap as envmap_lib
@@ -59,6 +61,7 @@ if TYPE_CHECKING:
   from raywarp._base.dims import Floats
   from raywarp.core.pipeline.derive.fields import DeriveInputs
   from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots
+  from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes
   from raywarp.core.pipeline.textures.dynamic import DynamicTextureBank
   from raywarp.core.pipeline.upload.optics import OpticsInputs
   from raywarp.core.shade.materials.material import SurfaceExt
@@ -663,6 +666,10 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
   # Packed-node addresses of the height-field BLASes (`trace.accel.packed`; their owner repacks them
   # after a terrain refit), aligned with `hfield_bvh_id`.
   hfield_nodes: wp.array[wp.uint64, [int]] | None = None
+  # The writable meshes (`gpu_scene/writable.py`; None: none), and the one Renderer rewriting them
+  # (`dynamic_meshes.DynamicMeshes`, weakly: its lease, `acquire_writer`).
+  writable: WritableMeshes | None = None
+  _writer: weakref.ref[DynamicMeshes] | None = dataclasses.field(default=None, init=False, repr=False, compare=False)
   # BLASes by (constructor, framed, every mesh used): their ids and the wp.Mesh objects that keep
   # them alive. The `used` part keeps the tables built with placeholders alive after `use_all`
   # (a Renderer created before it still traces them, also after a constructor change).
@@ -774,9 +781,10 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
         vertadr, faceadr = host_copy(self.vertadr), host_copy(self.faceadr)
         active = _active_blas_cache(self.vert.device)
         empty: list[wp.Mesh] = []  # one placeholder BLAS for every unused mesh
+        writable = self.writable_rows()
         registry = [
           self._placeholder(empty, constructor)
-          if used is not None and not used[i]
+          if (used is not None and not used[i]) or i in writable
           else base[i]
           if base is not None and i not in self.framed_points
           else self._blas_or_cached(
@@ -786,7 +794,50 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
         ]
         ids = wp.array(np.array([m.id for m in registry], dtype=np.uint64), dtype=wp.uint64, device=self.vert.device)
         self._bvhs[key] = (ids, registry)
+        writer = self.writer()
+        if writer is not None:
+          writer.adopt(ids)
       return self._bvhs[key][0]
+
+  def writable_rows(self) -> frozenset[int]:
+    """The writable meshes' rows (`writable`): their BLASes are their writer's
+    (`dynamic_meshes.DynamicMeshes`; without one, a placeholder never hit)."""
+    if self.writable is None:
+      return frozenset()
+    return frozenset(m for asset in self.writable.assets for copy in asset.copies for m in copy.rows if m >= 0)
+
+  def writer(self) -> DynamicMeshes | None:
+    """The live Renderer state rewriting the writable meshes (`acquire_writer`), or None."""
+    return None if self._writer is None else self._writer()
+
+  def acquire_writer(self, writer: DynamicMeshes) -> None:
+    """Makes `writer` the one rewriting the writable meshes, until `release_writer` or its end.
+
+    Raises:
+      ValueError: while another live writer holds them.
+    """
+    with self._lock:
+      held = self.writer()
+      if held is not None and held is not writer:
+        raise ValueError(
+          "the scene's writable meshes are rewritten by another open Renderer: close it, or give this "
+          "Renderer a scene of its own (upload the host scene again)"
+        )
+      self._writer = weakref.ref(writer)
+      # The BLAS tables built for an earlier writer hold its BLASes: built again for this one.
+      self._bvhs.clear()
+
+  def drop_bvhs(self) -> None:
+    """Forgets the BLAS tables (built again on use): the pools they view were allocated again."""
+    with self._lock:
+      self._bvhs.clear()
+
+  def release_writer(self, writer: DynamicMeshes) -> None:
+    """Ends `writer`'s hold on the writable meshes (no-op for another writer)."""
+    with self._lock:
+      if self.writer() is writer:
+        self._writer = None
+        self._bvhs.clear()
 
   def _placeholder(self, empty: list[wp.Mesh], constructor: str) -> wp.Mesh:
     """The BLAS of the unused meshes (`used`): one degenerate triangle, never hit; built once into
@@ -1053,6 +1104,8 @@ class GpuScene[S]:
   inst_shadow_link_mask: np.ndarray[[int], np.dtype[np.uint64]] | None = None
   surface_ext: wp.array[SurfaceExt, [int, int]] | None = None
   texture_version: int = 0
+  # What a scene with writable meshes was uploaded from (`Renderer.register_mesh`; None: without).
+  source: WritableSource | None = None
 
   def __post_init__(self) -> None:
     """Attaches any thread-local `SurfaceExt` table prepared for `self.layers.flags`."""
