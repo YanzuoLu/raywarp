@@ -65,12 +65,14 @@ from raywarp.core.kernels.wf_common import (
   _wf_smooth_exit_normal,
   _wf_track_inside,
   decode_vis_hit,
-  fast_div,
+  layer_kind_flags,
+  layer_ray_kind,
   load_vis_raw,
   make_camera_dispatch,
   make_direct_shapers,
   make_fast_hit_direct_shaper,
   make_light_evaluators,
+  sample_pixel,
   vis_gi,
   vis_t,
   warp_atomic_alloc,
@@ -86,9 +88,9 @@ from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import ltc, punctual, sources
 from raywarp.core.shade.lights import visible as visible_lights
 from raywarp.core.shade.lights.punctual import Lights
-from raywarp.core.shade.materials import material
+from raywarp.core.shade.materials import graph, material
 from raywarp.core.shade.materials.evaluate import make_eval_surface
-from raywarp.core.shade.materials.material import LayeredMaterials
+from raywarp.core.shade.materials.material import LayeredMaterials, Surface
 from raywarp.core.shade.materials.octahedral import unpack_unit
 from raywarp.core.shade.shadows import area as area_lib
 from raywarp.core.shade.shadows import budget as shadow_budget
@@ -178,9 +180,12 @@ def make_resolve_budget() -> wp.Kernel:
 @functools.cache
 def _make_shade_reflection(*, fast: bool) -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3B reflection kernel factory)
   """Unified Stage 3B reflection shading kernel factory (`fast=True`: lean opaque no-fog PBR at
-  128 regs; `fast=False`: full fog, translucency, light panels, SVGF reflection distance)."""
+  128 regs; `fast=False`: full fog, translucency, light panels, SVGF reflection distance, node
+  graphs: each live leaf shaded with its weight)."""
   f = WAVEFRONT_FAST_FEATURES if fast else WAVEFRONT_FEATURES
   eval_surface = make_eval_surface(f, surface_ext=not fast)
+  begin_hit = None if fast else graph.make_begin_hit(f)
+  leaf_surface = None if fast else graph.make_leaf_surface(f)
   shading_lobes = material.lobes_of(f)
   hit_ambient = ambient.make_hit_ambient(f)
   relative_emission = material.make_relative_emission(f)
@@ -192,9 +197,8 @@ def _make_shade_reflection(*, fast: bool) -> wp.Kernel:  # noqa: C901, PLR0915 (
   k_name = "shade_reflection_fast" if fast else "shade_reflection"
   max_regs = 128 if fast else None
 
-  @wp.kernel(name=k_name, **wf_kernel_options(max_registers=max_regs))
-  @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
-  def shade_reflection(  # noqa: C901, PLR0915 (single Stage 3B reflection shading kernel)
+  @wp.func(inline=True)
+  def reflected_radiance(
     # Model:
     geo: WavefrontGeo,
     mats: LayeredMaterials,
@@ -203,7 +207,128 @@ def _make_shade_reflection(*, fast: bool) -> wp.Kernel:  # noqa: C901, PLR0915 (
     # In:
     chunk: WavefrontChunk,
     rq: ReflectQueue,
+    i: int,
+    worldid: int,
+    hit: Hit,
+    origin: wp.vec3,
+    direction: wp.vec3,
+    spread: float,
+    surf: Surface,
+    n_hit: wp.vec3,
+    weight: wp.vec3,
+    unoccluded: wp.vec3,
+    dst: int,
+    aov_flags: int,
+    # Out:
+    sq: ShadowBatch,
+  ) -> wp.vec3:
+    """The radiance reflection item `i` sees at its hit on surface `surf`, its shadow rays emitted
+    with `weight`."""
+    q = origin + direction * hit.dist
+    view = -direction
+    nov = wp.max(wp.dot(n_hit, view), 1.0e-4)
+    lobes = shading_lobes(env.dfg_lut, surf, nov)
+    amb_rad, sky_seen, probe_irrad = hit_ambient(env, worldid, lobes, surf, q, n_hit, view, nov, spread)
+    sun = reflections.sun_visibility(sky_seen)
+    exposure = exposure_at(env.exposure, worldid)
+    p = env.params
+    head = wp.vec3(0.0)
+    if (geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0:
+      head = p.headlight_color * (p.headlight_intensity / exposure)
+
+    headlight_dir = unpack_unit(rq.head_packed[i])
+    ss = rq.seed_stream[i]
+    pixel_seed = ss[0]
+    stream = ss[1]
+
+    shadow_scale = weight
+    fog_on = False
+    fog_t = float(1.0)
+    if wp.static(not fast):
+      # Single fog transmittance evaluation (distance and exponential height fog).
+      if (geo.rt.flags & wp.static(toggles.TRANSPARENCY)) != 0 and (geo.bits2 & wp.static(toggles.TRANSPARENCY)) != 0:
+        op = wp.clamp(surf.alpha, 0.0, 1.0)
+        if op < 1.0 and not surf.specular_only:
+          shadow_scale = shadow_scale * op
+      fog_on = (p.rt.flags & wp.static(toggles.FOG)) != 0 and (env.bits2 & wp.static(toggles.FOG)) != 0
+      if fog_on:
+        fog_t = 1.0 - height_fog_amount(
+          batched1d(env.fog_range, worldid),
+          chunk.fog_height_falloff,
+          chunk.fog_base_height,
+          origin,
+          direction,
+          hit.dist,
+        )
+        shadow_scale = shadow_scale * fog_t
+
+    vndf_exp = exposure if p.rt.glossy == wp.static(reflections.GLOSSY_VNDF) else 0.0
+    direct_imm = shade_hit_direct(
+      geo,
+      lit,
+      sq,
+      chunk.shadow_light_idx,
+      worldid,
+      lobes,
+      q,
+      n_hit,
+      surf.origin,
+      view,
+      nov,
+      pixel_seed,
+      stream,
+      sun,
+      headlight_dir,
+      head,
+      shadow_scale,
+      dst,
+      aov_flags,
+      vndf_exp,
+      spread,
+    )
+    if wp.static(fast):
+      emissive = surf.emissive
+    else:
+      src_normal = unpack_unit(rq.normal_packed[i])
+      emissive = panel_emissive(geo, mats, lit, worldid, hit.instance_id, origin, src_normal, surf.emissive)  # pyrefly: ignore[not-callable]
+    if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
+      emissive = surface.coat_emission(lobes, emissive)
+    rel = relative_emission(p.relative_emission, surf)
+    radiance = direct_imm + amb_rad + emission_radiance(emissive, exposure, rel)
+    if wp.static(not fast):
+      if (geo.rt.flags & wp.static(toggles.TRANSPARENCY)) != 0 and (geo.bits2 & wp.static(toggles.TRANSPARENCY)) != 0:
+        radiance = reflections._blend_translucent_hit(
+          radiance,
+          unoccluded,
+          probe_irrad,
+          sky_seen,
+          lobes,
+          surf.alpha,
+          surf.base_color,
+          surf.specular_only,
+          True,
+        )
+      if fog_on:
+        fog_col = batched1d(env.fog_color, worldid) / fog_exposure(env, worldid, exposure)
+        radiance = radiance * fog_t + fog_col * (1.0 - fog_t)
+    if p.rt.glossy == wp.static(reflections.GLOSSY_VNDF):
+      radiance = reflections.soft_clamp_vndf(radiance, exposure)
+    return radiance
+
+  @wp.kernel(name=k_name, **wf_kernel_options(max_registers=max_regs))
+  @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
+  def shade_reflection(
+    # Model:
+    geo: WavefrontGeo,
+    mats: LayeredMaterials,
+    lit: Lights,
+    cams: Cameras,
+    env: EnvironmentArrays,
+    # In:
+    chunk: WavefrontChunk,
+    rq: ReflectQueue,
     cb: ClosestBatch,
+    out: OutputArrays,
     stride: int,
     start_offset: int,
     # Out:
@@ -213,6 +338,7 @@ def _make_shade_reflection(*, fast: bool) -> wp.Kernel:  # noqa: C901, PLR0915 (
     n = wp.min(rq.count[0], rq.capacity)
     step = wp.max(stride, 1)
     i = start_offset + wp.tid()
+    lane = graph.lane_of(wp.int64(i), mats.graph_scratch)
     while i < n:
       wf = rq.world_flags[i]
       worldid = wf & wp.static(WORLD_MASK)
@@ -234,104 +360,86 @@ def _make_shade_reflection(*, fast: bool) -> wp.Kernel:  # noqa: C901, PLR0915 (
         if (aov_flags & wp.static(SH_FLAG_INDIRECT)) != 0:
           wf_atomic_add_vec3(sq.accum_indirect, dst, contrib)
       else:
-        if wp.static(not fast):
-          if chunk.need_svgf != 0 and (aov_flags & wp.static(SH_FLAG_BASE_REFL)) != 0:
-            chunk.svgf_refl_dist_slot[dst] = hit.dist
         cs = rq.cone_spread[i]
         footprint = cs[0]
         spread = cs[1]
         q = origin + direction * hit.dist
         cone = footprint + spread * hit.dist
-        surf, n_hit = eval_surface(geo, mats, worldid, hit, q, direction, cone)
-        view = -direction
-        nov = wp.max(wp.dot(n_hit, view), 1.0e-4)
-        lobes = shading_lobes(env.dfg_lut, surf, nov)
-        amb_rad, sky_seen, probe_irrad = hit_ambient(env, worldid, lobes, surf, q, n_hit, view, nov, spread)
-        sun = reflections.sun_visibility(sky_seen)
-        exposure = exposure_at(env.exposure, worldid)
-        p = env.params
-        head = wp.vec3(0.0)
-        if (geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0:
-          head = p.headlight_color * (p.headlight_intensity / exposure)
-
-        headlight_dir = unpack_unit(rq.head_packed[i])
-        ss = rq.seed_stream[i]
-        pixel_seed = ss[0]
-        stream = ss[1]
-
-        shadow_scale = weight
-        fog_on = False
-        fog_t = float(1.0)
-        if wp.static(not fast):
-          # Single fog transmittance evaluation (distance and exponential height fog).
-          if (geo.rt.flags & wp.static(toggles.TRANSPARENCY)) != 0 and (geo.bits2 & wp.static(toggles.TRANSPARENCY)) != 0:
-            op = wp.clamp(surf.alpha, 0.0, 1.0)
-            if op < 1.0 and not surf.specular_only:
-              shadow_scale = shadow_scale * op
-          fog_on = (p.rt.flags & wp.static(toggles.FOG)) != 0 and (env.bits2 & wp.static(toggles.FOG)) != 0
-          if fog_on:
-            fog_t = 1.0 - height_fog_amount(
-              batched1d(env.fog_range, worldid),
-              chunk.fog_height_falloff,
-              chunk.fog_base_height,
-              origin,
-              direction,
-              hit.dist,
-            )
-            shadow_scale = shadow_scale * fog_t
-
-        vndf_exp = exposure if p.rt.glossy == wp.static(reflections.GLOSSY_VNDF) else 0.0
-        direct_imm = shade_hit_direct(
-          geo,
-          lit,
-          sq,
-          chunk.shadow_light_idx,
-          worldid,
-          lobes,
-          q,
-          n_hit,
-          surf.origin,
-          view,
-          nov,
-          pixel_seed,
-          stream,
-          sun,
-          headlight_dir,
-          head,
-          shadow_scale,
-          dst,
-          aov_flags,
-          vndf_exp,
-          spread,
-        )
         if wp.static(fast):
-          emissive = surf.emissive
+          surf, n_hit = eval_surface(geo, mats, worldid, hit, q, direction, cone)
+          radiance = reflected_radiance(
+            geo,
+            mats,
+            lit,
+            env,
+            chunk,
+            rq,
+            i,
+            worldid,
+            hit,
+            origin,
+            direction,
+            spread,
+            surf,
+            n_hit,
+            weight,
+            unoccluded,
+            dst,
+            aov_flags,
+            sq,
+          )
+          contrib = wp.cw_mul(radiance, weight)
         else:
-          src_normal = unpack_unit(rq.normal_packed[i])
-          emissive = panel_emissive(geo, mats, lit, worldid, hit.instance_id, origin, src_normal, surf.emissive)  # pyrefly: ignore[not-callable]
-        if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
-          emissive = surface.coat_emission(lobes, emissive)
-        rel = relative_emission(p.relative_emission, surf)
-        radiance = direct_imm + amb_rad + emission_radiance(emissive, exposure, rel)
-        if wp.static(not fast):
-          if (geo.rt.flags & wp.static(toggles.TRANSPARENCY)) != 0 and (geo.bits2 & wp.static(toggles.TRANSPARENCY)) != 0:
-            radiance = reflections._blend_translucent_hit(
-              radiance,
-              unoccluded,
-              probe_irrad,
-              sky_seen,
-              lobes,
-              surf.alpha,
-              surf.base_color,
-              surf.specular_only,
-              True,
+          if chunk.need_svgf != 0 and (aov_flags & wp.static(SH_FLAG_BASE_REFL)) != 0:
+            chunk.svgf_refl_dist_slot[dst] = hit.dist
+          # The hit's graph leaves, each with its weight; a reflection only reaches roots of one
+          # live leaf (more trace their own continuation: `shader_graph.continuation_mode`).
+          camid = int(-1)
+          if graph.has_graph(mats.graph, graph.hit_material(geo, worldid, hit)):
+            camid = sample_pixel(cams, out, chunk, worldid, dst).camid
+          mat_id, nleaf, gctx = begin_hit(  # pyrefly: ignore[not-callable]
+            geo,
+            mats,
+            cams,
+            out,
+            worldid,
+            hit,
+            q,
+            direction,
+            cone,
+            camid,
+            wp.static(graph.RAY_GLOSSY | graph.RAY_REFLECTION),
+            lane,
+          )
+          contrib = wp.vec3(0.0)
+          for ordinal in range(nleaf):
+            _leaf, _base, w_leaf, surf, n_hit = leaf_surface(  # pyrefly: ignore[not-callable]
+              geo, mats, worldid, hit, q, direction, cone, mat_id, ordinal, gctx, lane, mats.graph_scratch
             )
-          if fog_on:
-            fog_col = batched1d(env.fog_color, worldid) / fog_exposure(env, worldid, exposure)
-            radiance = radiance * fog_t + fog_col * (1.0 - fog_t)
-        if p.rt.glossy == wp.static(reflections.GLOSSY_VNDF):
-          radiance = reflections.soft_clamp_vndf(radiance, exposure)
-        contrib = wp.cw_mul(radiance, weight)
+            if w_leaf > 0.0:
+              leaf_weight = weight * w_leaf
+              radiance = reflected_radiance(
+                geo,
+                mats,
+                lit,
+                env,
+                chunk,
+                rq,
+                i,
+                worldid,
+                hit,
+                origin,
+                direction,
+                spread,
+                surf,
+                n_hit,
+                leaf_weight,
+                unoccluded,
+                dst,
+                aov_flags,
+                sq,
+              )
+              contrib += wp.cw_mul(radiance, leaf_weight)
         wf_atomic_add_vec3(sq.accum_hdr, dst, contrib)
         if (aov_flags & wp.static(SH_FLAG_INDIRECT)) != 0:
           wf_atomic_add_vec3(sq.accum_indirect, dst, contrib)
@@ -354,9 +462,13 @@ def make_shade_reflection() -> wp.Kernel:
 
 def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified factory)
   """Builds the unified Stage 3C translucent layer shading kernel (grid-stride, handling both
-  non-budgeted and top-K budgeted shadows via runtime `geo.rt.budget > 0`)."""
+  non-budgeted and top-K budgeted shadows via runtime `geo.rt.budget > 0`). A hit on a node graph
+  shades as `shade_primary` shades it: one live leaf weighted, several (opaque) one per
+  `WavefrontChunk.leaf_pass`."""
   f = WAVEFRONT_FEATURES
-  eval_surface = make_eval_surface(f)
+  begin_hit = graph.make_begin_hit(f)
+  leaf_surface = graph.make_leaf_surface(f)
+  leaf_aovs = graph.make_leaf_aovs(f)
   shading_lobes = material.lobes_of(f)
   deferred_indirect = surface.make_deferred_indirect(f, traced=True)
   diffuse_ambient = ambient.make_diffuse_ambient(f)
@@ -394,14 +506,18 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
     cb_out: ClosestBatch,
     bq: BudgetQueue,
   ):
-    """Shades translucent layers behind the first surface (grid-stride)."""
+    """Shades translucent layers behind the first surface (grid-stride; pass `chunk.leaf_pass` > 0
+    only the hits with more live graph leaves than that)."""
     n = wp.min(lq_in.count[0], lq_in.capacity)
     step = wp.max(stride, 1)
     i = start_offset + wp.tid()
+    lane = graph.lane_of(wp.int64(i), mats.graph_scratch)
+    later = chunk.leaf_pass > 0
     while i < n:
       wf = lq_in.world_flags[i]
       worldid = wf & wp.static(WORLD_MASK)
-      write_obs = ((wf >> wp.static(FLAG_SHIFT)) & wp.static(LAYER_FLAG_WRITE_OBS)) != 0
+      in_flags = (wf >> wp.static(FLAG_SHIFT)) & 0xFF
+      write_obs = (in_flags & wp.static(LAYER_FLAG_WRITE_OBS)) != 0
       dst = lq_in.dst_slot[i]
       origin = lq_in.origin[i]
       direction = lq_in.direction[i]
@@ -432,12 +548,16 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
         )
         if s_res[3] > 0.0:
           light_rad = wp.vec3(s_res[0], s_res[1], s_res[2])
-          if (geo.bits2 & wp.static(toggles.SURF_TRANSMISSIVE)) != 0:
+          if later:
+            pass
+          elif (geo.bits2 & wp.static(toggles.SURF_TRANSMISSIVE)) != 0:
             wf_atomic_add_vec3(sq.accum_hdr, dst, wp.cw_mul(light_rad, tint) * throughput)
           else:
             wf_atomic_add_vec3(sq.accum_hdr, dst, light_rad * throughput)
           done = True
 
+      if later and not done and hit.instance_id == -1:
+        done = True
       if not done and hit.instance_id == -1:
         handled_solid = False
         if remaining == 0.0 and inside >= 0 and (geo.bits2 & wp.static(toggles.GLASS_SHAPES)) != 0:
@@ -466,7 +586,10 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
           and hit.instance_id != wp.static(FLEX_HIT)
           and layer.leaves_solid(mats.instance_optics, opt_hit.instance_id, opt_hit.normal, direction)
         )
+        out_flags = in_flags & wp.static(LAYER_FLAG_WRITE_OBS)
+        skip = False
         if is_solid_exit:
+          out_flags = out_flags | layer_kind_flags(in_flags, False, 0.0)
           _epos, emat = pose_fn(geo, worldid, hit.instance_id)
           exit_normal = _wf_smooth_exit_normal(mats, hit, emat)
           exit_out = -exit_normal
@@ -501,34 +624,62 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
           )
         else:
           cone = footprint + spread * (travelled + hit.dist)
-          surf, normal = eval_surface(geo, mats, worldid, hit, point, direction, cone)
+          # The hit's graph leaves (`shade_primary`), Camera and Window of its sample's camera.
+          lpix = camera.Pixel()
+          lpix.camid = -1
+          if write_obs or graph.has_graph(mats.graph, graph.hit_material(geo, worldid, hit)):
+            lpix = sample_pixel(cams, out, chunk, worldid, dst)
+          mat_id, nleaf, gctx = begin_hit(
+            geo, mats, cams, out, worldid, hit, point, direction, cone, lpix.camid, layer_ray_kind(in_flags), lane
+          )
+          nlive, ordinal = graph.live_leaves(mats.graph, mat_id, lane, mats.graph_scratch)
+          multi = nlive > 1
+          if multi:
+            ordinal = graph.live_leaf(mats.graph, mat_id, chunk.leaf_pass, lane, mats.graph_scratch)
+          skip = later and (not multi or ordinal < 0)
+          _leaf, _base, w_leaf, surf, normal = leaf_surface(
+            geo, mats, worldid, hit, point, direction, cone, mat_id, wp.max(ordinal, 0), gctx, lane, mats.graph_scratch
+          )
+          if ordinal < 0:
+            w_leaf = 0.0
           cover = cover_fn(geo, env, surf, normal, direction, opt_hit)
           if write_obs and (cover.specular_only or cover.opacity > wp.static(AOV_TRANSPARENT_EPS)):
-            spp2 = chunk.spp * chunk.spp
-            pix_idx = fast_div(dst, spp2, chunk.spp2_mul, chunk.spp2_shift) if spp2 > 1 else dst
-            if chunk.chunk_worlds <= 1:
-              w_local = 0
-              local_ray = pix_idx
-            else:
-              w_local = fast_div(pix_idx, chunk.chunk_nray, chunk.chunk_nray_mul, chunk.chunk_nray_shift)
-              local_ray = pix_idx - w_local * chunk.chunk_nray
-            unit = chunk.world_offset + w_local
-            rayid = chunk.ray_offset + local_ray
-            _ow, oray = camera.launch_ids(cams, chunk.nunit, unit, rayid)
-            opix = camera.setup_pixel(cams, out, True, worldid, oray)
-            if opix.camid != -1:
-              opix = _apply_rolling_shutter(opix, chunk.prev_camera, chunk.prev_count, worldid)
-              opix = _apply_jitter(opix, chunk.jitter, worldid)
-              obs_org, obs_dir, _obs_max, obs_axis = eval_primary_ray(cams, chunk.cam_model, opix, 1, 0, 0)
+            if lpix.camid != -1 and not later:
+              obs_org, obs_dir, _obs_max, obs_axis = eval_primary_ray(cams, chunk.cam_model, lpix, 1, 0, 0)
               obs_hit = hit
               obs_hit.dist = travelled + hit.dist
-              obs_adr = camera.buffer_index(opix)
-              primary.write_geometry(out, worldid, opix, obs_hit, obs_axis)
+              obs_adr = camera.buffer_index(lpix)
+              primary.write_geometry(out, worldid, lpix, obs_hit, obs_axis)
               write_hit(geo, out, worldid, obs_adr, obs_hit, obs_org, obs_dir)
-              rel_obs = relative_emission(p.relative_emission, surf)
-              em_obs = emission_radiance(surf.emissive, exposure_at(env.exposure, worldid), rel_obs)
-              write_primary_surface_aovs(out, worldid, obs_adr, cover.base_color, normal, surf, em_obs)
+              if multi:
+                bc, nm, ro, me, em = leaf_aovs(
+                  geo,
+                  mats,
+                  worldid,
+                  hit,
+                  point,
+                  direction,
+                  cone,
+                  mat_id,
+                  nleaf,
+                  gctx,
+                  lane,
+                  exposure_at(env.exposure, worldid),
+                  p.relative_emission,
+                  env.dfg_lut,
+                  False,
+                )
+                merged = surf
+                merged.perceptual_roughness = ro
+                merged.metallic = me
+                write_primary_surface_aovs(out, worldid, obs_adr, bc, nm, merged, em)
+              else:
+                rel_obs = relative_emission(p.relative_emission, surf)
+                em_obs = emission_radiance(surf.emissive, exposure_at(env.exposure, worldid), rel_obs)
+                write_primary_surface_aovs(out, worldid, obs_adr, cover.base_color, normal, surf, em_obs)
             write_obs = False
+            out_flags = 0
+          out_flags = out_flags | layer_kind_flags(in_flags, cover.specular_only, cover.roughness)
 
           layer_scale, next_t, next_tint, next_dir, next_spread, counted, next_medium = _wf_blend_smooth(
             mats.instance_optics,
@@ -545,8 +696,10 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
             prio,
             normal,
           )
+          layer_scale = layer_scale * w_leaf
+          next_t = next_t * w_leaf
 
-          if wp.length_sq(layer_scale) > 0.0:
+          if wp.length_sq(layer_scale) > 0.0 and not skip:
             is_unlit = (geo.rt.flags & wp.static(toggles.UNLIT)) != 0
             if is_unlit:
               unlit_rad = surface.shade_unlit(
@@ -683,7 +836,7 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
                     stream + 2,
                   )
 
-        if not layer.throughput_below_min(next_t, next_tint):
+        if not later and not layer.throughput_below_min(next_t, next_tint):
           if is_last_iter != 0:
             bg_fb = bg_fn(env, p, worldid, next_dir, next_spread, True)
             if (geo.bits2 & wp.static(toggles.SURF_TRANSMISSIVE)) != 0:
@@ -697,7 +850,7 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
             next_origin = point + opt_hit.normal * (offset_sign * ray_offset(point, offset_floor(geo, hit.instance_id)))
             next_inside = _wf_track_inside(geo, worldid, inside, hit, next_dir, next_medium)
             next_rem = wp.where(next_layers == p.max_layers, 0.0, max_dist - next_travelled)
-            next_flags = wp.where(write_obs, wp.static(LAYER_FLAG_WRITE_OBS), 0)
+            next_flags = out_flags
             _push_layer_ray(
               lq_out,
               cb_out,
@@ -818,9 +971,11 @@ def make_area_primary_emit() -> wp.Kernel:
 
 @functools.cache
 def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow shading + ray emission)
-  """Shades re-traced area-shadow hits and emits batched soft + hard shadow rays into `sq`."""
+  """Shades re-traced area-shadow hits and emits batched soft + hard shadow rays into `sq`: a hit
+  on a node graph one live leaf, weighted, per `leaf_pass` (`area_reduce` adds the later ones)."""
   f = WAVEFRONT_FEATURES
-  eval_surface = make_eval_surface(f)
+  begin_hit = graph.make_begin_hit(f)
+  leaf_surface = graph.make_leaf_surface(f)
   shading_lobes = material.lobes_of(f)
   area_eval, cam_source, _hit_src, _head = make_light_evaluators()
   ctx_fn, unshadowed_fn = area_eval.context, area_eval.unshadowed
@@ -836,8 +991,15 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
     point: wp.vec3,
     direction: wp.vec3,
     footprint: float,
-  ) -> tuple[material.Surface, wp.vec3]:
-    return eval_surface(geo, mats, worldid, hit, point, direction, footprint)
+    mat_id: int,
+    ordinal: int,
+    gctx: graph.ShadingPoint,
+    lane: int,
+  ) -> tuple[float, material.Surface, wp.vec3]:
+    _leaf, _base, w, surf, normal = leaf_surface(
+      geo, mats, worldid, hit, point, direction, footprint, mat_id, ordinal, gctx, lane, mats.graph_scratch
+    )
+    return w, surf, normal
 
   @wp.func
   def _area_unshadowed(
@@ -874,17 +1036,21 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
     env: EnvironmentArrays,
     # In:
     cb: ClosestBatch,
+    out: OutputArrays,
+    leaf_pass: int,
     # Out:
     launch: area_lib.AreaLaunch,
     pq: AreaPixelQueue,
     iq: AreaItemQueue,
     sq: ShadowBatch,
   ):
-    """Shades one re-traced pixel and pushes soft + hard shadow rays for qualifying area lights."""
+    """Shades one re-traced pixel and pushes soft + hard shadow rays for qualifying area lights
+    (one launch over at most a node graph's scratch lanes: the thread's lane)."""
     k = wp.tid()
     n = wp.min(pq.count[0], pq.capacity)
     if k >= n:
       return
+    later = leaf_pass > 0
     wa = pq.world_adr[k]
     worldid = wa[0]
     adr = wa[1]
@@ -893,13 +1059,28 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
     hit = decode_vis_hit(geo, mats, cb.vis, worldid, k, ray_origin, direction)
     if hit.instance_id == -1:
       pq.item_range[k] = wp.vec2i(0, 0)
-      area_lib.write_sums(launch, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), wp.vec3(0.0), wp.static(area_lib.NONE))
+      if not later:
+        area_lib.write_sums(launch, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), wp.vec3(0.0), wp.static(area_lib.NONE))
       return
 
     cs = pq.cone[k]
     footprint = cs[0] + cs[1] * hit.dist
     point = ray_origin + direction * hit.dist
-    surf, normal = _area_eval_surface(geo, mats, worldid, hit, point, direction, footprint)
+    lane = graph.lane_of(wp.int64(k), mats.graph_scratch)
+    mat_id, _nleaf, gctx = begin_hit(
+      geo, mats, cams, out, worldid, hit, point, direction, footprint, pq.pixel_info[k][0], wp.static(graph.RAY_CAMERA), lane
+    )
+    nlive, ordinal = graph.live_leaves(mats.graph, mat_id, lane, mats.graph_scratch)
+    if nlive > 1:
+      ordinal = graph.live_leaf(mats.graph, mat_id, leaf_pass, lane, mats.graph_scratch)
+    if later and (nlive <= 1 or ordinal < 0):
+      pq.item_range[k] = wp.vec2i(0, 0)
+      return
+    w_leaf, surf, normal = _area_eval_surface(
+      geo, mats, worldid, hit, point, direction, footprint, mat_id, wp.max(ordinal, 0), gctx, lane
+    )
+    if ordinal < 0:
+      w_leaf = 0.0
     view = -direction
     nov = wp.max(wp.dot(normal, view), 1.0e-4)
     lobes = shading_lobes(env.dfg_lut, surf, nov)
@@ -968,7 +1149,7 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
                 cos = wp.dot(to_t / d, sh_n)
                 if cos > 0.0:
                   wsum += cos
-            iq.c_fade[cur] = c * fade
+            iq.c_fade[cur] = c * (fade * w_leaf)
             iq.v_weight[cur] = wsum
             sq.accum_hdr[2 * cur] = wp.vec3(0.0)
             sq.accum_hdr[2 * cur + 1] = wp.vec3(0.0)
@@ -1035,14 +1216,16 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
       if phase == 0:
         if lum <= 0.0:
           pq.item_range[k] = wp.vec2i(0, 0)
-          area_lib.write_sums(launch, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), wp.vec3(0.0), wp.static(area_lib.NONE))
+          if not later:
+            area_lib.write_sums(launch, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), wp.vec3(0.0), wp.static(area_lib.NONE))
           return
         least = wp.where(casters > 0, lum / float(wp.max(casters, 1)), 0.0)
         traced_from = wp.where(budget > 0 and ncaster > budget, strongest[wp.max(budget - 1, 0)], 0.0)
       elif phase == 1:
         if n_qual == 0:
           pq.item_range[k] = wp.vec2i(0, 0)
-          area_lib.write_sums(launch, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), wp.vec3(0.0), wp.static(area_lib.NONE))
+          if not later:
+            area_lib.write_sums(launch, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), wp.vec3(0.0), wp.static(area_lib.NONE))
           return
         item_base = wp.atomic_add(iq.count, 0, n_qual)
         item_end = wp.min(item_base + n_qual, iq.capacity)
@@ -1063,10 +1246,12 @@ def make_area_reduce() -> wp.Kernel:
     pq: AreaPixelQueue,
     iq: AreaItemQueue,
     sq: ShadowBatch,
+    add: int,
     # Out:
     launch: area_lib.AreaLaunch,
   ):
-    """Combines per-light soft/hard visibility items back into pixel `(worldid, adr)`."""
+    """Combines per-light soft/hard visibility items back into pixel `(worldid, adr)`, added to its
+    sums where `add` (a later leaf pass, `area_shade_emit`)."""
     k = wp.tid()
     n = wp.min(pq.count[0], pq.capacity)
     if k >= n:
@@ -1081,6 +1266,11 @@ def make_area_reduce() -> wp.Kernel:
     hard = wp.vec3(0.0)
     total = wp.vec3(0.0)
     state = int(0)
+    if add != 0:
+      soft = area_lib.unsqrt(launch.soft[worldid, adr])
+      hard = area_lib.unsqrt(launch.hard[worldid, adr])
+      total = area_lib.unsqrt(launch.unshadowed[worldid, adr])
+      state = int(launch.state[worldid, adr])
     for cur in range(rng[0], rng[1]):
       c_fade = iq.c_fade[cur]
       wsum = iq.v_weight[cur]

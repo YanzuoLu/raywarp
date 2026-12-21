@@ -97,6 +97,23 @@ def sw_fast_mode(
   has_reflective: bool | None = None,
   out_bits: int | None = None,
 ) -> tuple[SwFastMode, bool, bool]:
+  """Selects `(mode, textures, has_meshes)` for `ctx` across core and lazy rich kernels
+  (`_sw_fast_mode`); a scene with node graphs shades (color or surface outputs) in the full
+  textured templates only: `("glass", True, True)` where a scene needs glass, `("refl", True,
+  True)` otherwise."""
+  mode, use_tex, has_meshes = _sw_fast_mode(ctx, has_reflective=has_reflective, out_bits=out_bits)
+  bits = ctx.buffers.layout.bits if out_bits is None else out_bits
+  if ctx.scene.graph is not None and (ctx.effective.any_rgb or bits & OUT_RICH_AOVS):
+    return ("glass" if mode == "glass" else "refl"), True, True
+  return mode, use_tex, has_meshes
+
+
+def _sw_fast_mode(
+  ctx: FrameContext,
+  *,
+  has_reflective: bool | None = None,
+  out_bits: int | None = None,
+) -> tuple[SwFastMode, bool, bool]:
   """Selects `(mode, textures, has_meshes)` for `ctx` across core and lazy rich kernels.
 
   Modes:
@@ -210,29 +227,40 @@ def _sw_aov_spec(ctx: FrameContext | None) -> dict[str, bool]:
   return {"aniso": eff.textures and eff.anisotropy > 1}
 
 
+def _graph_spec(ctx: FrameContext | None) -> dict[str, bool]:
+  """`{"graph": True}` for a scene with node graphs (the rich templates' graph variants), else
+  empty (the plain variants keep their keys)."""
+  return {"graph": True} if ctx is not None and ctx.scene.graph is not None else {}
+
+
 def _sw_refl_spec(ctx: FrameContext | None, *, out_bits: int | None = None) -> dict[str, bool]:
-  """3-variant uber spec (`notex` / `tex` / `tex_aniso`) for Pass 1 `sw_fast_pbr_refl*`."""
+  """3-variant uber spec (`notex` / `tex` / `tex_aniso`) for Pass 1 `sw_fast_pbr_refl*`, textured
+  with node graphs (`_graph_spec`)."""
   del out_bits
   if ctx is None:
     return {"textures": True, "aniso": False}
   eff = ctx.effective
-  use_tex = eff.textures or eff.vertex_colors
+  graph = _graph_spec(ctx)
+  use_tex = eff.textures or eff.vertex_colors or bool(graph)
   return {
     "textures": use_tex,
     "aniso": use_tex and eff.textures and eff.anisotropy > 1,
+    **graph,
   }
 
 
 def _sw_bounce_spec(ctx: FrameContext | None, *, glass: bool, use_accum: bool) -> dict[str, bool]:
-  """3-variant uber spec (`notex` / `tex` / `glass`) for Pass 2 `sw_fast_pbr_refl_bounce*`."""
+  """3-variant uber spec (`notex` / `tex` / `glass`) for Pass 2 `sw_fast_pbr_refl_bounce*`,
+  textured with node graphs (`_graph_spec`)."""
   del use_accum
+  graph = _graph_spec(ctx)
   if glass:
-    return {"textures": True, "glass": True}
+    return {"textures": True, "glass": True, **graph}
   if ctx is None:
     return {"textures": True, "glass": False}
   eff = ctx.effective
-  use_tex = eff.textures or eff.vertex_colors
-  return {"textures": use_tex, "glass": False}
+  use_tex = eff.textures or eff.vertex_colors or bool(graph)
+  return {"textures": use_tex, "glass": False, **graph}
 
 
 def _sw_glass_spec(ctx: FrameContext | None, *, out_bits: int | None = None) -> dict[str, bool]:
@@ -241,7 +269,8 @@ def _sw_glass_spec(ctx: FrameContext | None, *, out_bits: int | None = None) -> 
   if ctx is None:
     return {"textures": False}
   eff = ctx.effective
-  return {"textures": eff.textures or eff.vertex_colors}
+  graph = _graph_spec(ctx)
+  return {"textures": eff.textures or eff.vertex_colors or bool(graph), **graph}
 
 
 def make_sw_fast_pbr(
@@ -915,6 +944,11 @@ class SoftwareInlineFastRenderer:
       self._k_zero_rq = rich.make_sw_fast_zero_refl_queue()
 
     chunk_lim = _SW_REFL_CHUNK_THREADS
+    if ctx.scene.graph is not None:
+      # Each launch spans at most one scratch block of lanes (`graph.lane_of`); the glass pass
+      # queues up to two reflections per slot, each a lane of the bounce pass.
+      lanes = ctx.tables.graph_scratch.shape[2]
+      chunk_lim = min(chunk_lim, lanes // 2 if is_glass else lanes)
     chunk_cap = min(sample_threads, chunk_lim) * (2 if is_glass else 1)
     rq = self._ensure_refl_queue(
       chunk_cap,

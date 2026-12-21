@@ -1418,6 +1418,7 @@ class Renderer[S](RendererControls[S]):
       emission_varies=self._emission_varies,
       view_exposure=self._imaging.auto.view if self._imaging is not None and self._imaging.auto is not None else None,
       static_poses=self._frame_static_poses,
+      per_world_alpha=self._per_world_decl is not None and self._per_world_decl.alpha,
     )
 
   def render(

@@ -361,7 +361,8 @@ class FrameContext[S]:
     light_grid: the light visibility grid (None: off or not built).
     gi: the GI probe volume (None before its bake).
     background: linear radiance of rays that hit nothing without a background map.
-    per_world_fields: the declared per-world appearance fields.
+    per_world_fields: the declared per-world appearance fields; `per_world_alpha` whether the
+      declared color tables' alpha varies per world (`PerWorld.alpha`).
     shadow_light: the shadow output's light index (`Renderer` resolves `ShadowOutput.light`).
     generation: (renderer, baked structures) counters that change whenever the kernel structs
       must be rebuilt (struct caches compare it).
@@ -405,6 +406,7 @@ class FrameContext[S]:
   dynamic_lights: tuple[int, ...] = ()
   view_exposure: wp.array[float, [int]] | None = None
   static_poses: bool = False
+  per_world_alpha: bool = False
 
   def camera_struct(self, frame: Frame) -> Cameras:
     """The cameras' kernel struct for `frame` and the frame's launch worlds (`CameraRig.struct`)."""

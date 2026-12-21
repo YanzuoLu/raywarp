@@ -79,6 +79,7 @@ from raywarp.core.kernels.wf_common import (
   decode_vis_hit,
   decode_vis_hit_raw,
   fast_div,
+  layer_kind_flags,
   load_vis_raw,
   make_camera_dispatch,
   make_direct_shapers,
@@ -95,9 +96,9 @@ from raywarp.core.shade.lights import ies as ies_lib
 from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.lights import visible as visible_lights
 from raywarp.core.shade.lights.punctual import Lights
-from raywarp.core.shade.materials import material
+from raywarp.core.shade.materials import graph, material
 from raywarp.core.shade.materials.evaluate import make_eval_surface
-from raywarp.core.shade.materials.material import LayeredMaterials, Materials, SurfaceExt
+from raywarp.core.shade.materials.material import LayeredMaterials, Materials, Surface, SurfaceExt
 from raywarp.core.shade.shadows import penumbra as shadow_penumbra
 from raywarp.core.trace.optix.device import trace as rt_trace
 from raywarp.core.trace.rays import camera, primary, seeds
@@ -212,6 +213,28 @@ def _encode_sss_weight(w: float) -> wp.uint8:
 
 
 @wp.func(inline=True)
+def _material_sss_weight(
+  surface_ext: wp.array2d[SurfaceExt],
+  mat_sss_weight: wp.array1d[float],
+  worldid: int,
+  mat: int,
+) -> float:
+  """SSS weight of material row `mat` (0 for none, < 0 or thin-walled)."""
+  if mat < 0:
+    return 0.0
+  w = float(0.0)
+  if mat < mat_sss_weight.shape[0]:
+    w = mat_sss_weight[mat]
+  if surface_ext.shape[0] > 0 and mat < surface_ext.shape[1]:
+    ext = surface_ext[table_row(worldid, surface_ext.shape[0]), mat]
+    if (ext.flags & wp.static(int(LayerFlag.THIN_WALLED))) != 0:
+      return 0.0
+    if ext.subsurface_weight > 0.0:
+      w = ext.subsurface_weight
+  return w
+
+
+@wp.func(inline=True)
 def _hit_sss_mask(
   geo: WavefrontGeo,
   surface_ext: wp.array2d[SurfaceExt],
@@ -226,18 +249,60 @@ def _hit_sss_mask(
     mat = material_id(geo.instance_material, geo.material_base_color.shape[1], worldid, gi)
   elif gi == wp.static(FLEX_HIT):
     mat = geo.flex_part[hit.mesh_id].material
-  if mat < 0:
-    return wp.uint8(0)
-  w = float(0.0)
-  if mat < mat_sss_weight.shape[0]:
-    w = mat_sss_weight[mat]
-  if surface_ext.shape[0] > 0 and mat < surface_ext.shape[1]:
-    ext = surface_ext[table_row(worldid, surface_ext.shape[0]), mat]
-    if (ext.flags & wp.static(int(LayerFlag.THIN_WALLED))) != 0:
-      return wp.uint8(0)
-    if ext.subsurface_weight > 0.0:
-      w = ext.subsurface_weight
-  return _encode_sss_weight(w)
+  return _encode_sss_weight(_material_sss_weight(surface_ext, mat_sss_weight, worldid, mat))
+
+
+@wp.func
+def _leaves_sss_mask(
+  mats: LayeredMaterials,
+  mat_sss_weight: wp.array1d[float],
+  worldid: int,
+  mat_id: int,
+  lane: int,
+) -> wp.uint8:
+  """Encoded SSS mask byte of a hit on graph material `mat_id` (`graph.begin_hit` having run in
+  `lane`): its live leaves' base material weights, averaged by leaf weight."""
+  total = float(0.0)
+  weighted = float(0.0)
+  for ordinal in range(graph.leaf_count(mats.graph, mat_id)):
+    _leaf, base, w = graph.graph_leaf(mats.graph, mat_id, ordinal, lane, mats.graph_scratch)
+    if w > 0.0:
+      total += w
+      weighted += w * _material_sss_weight(mats.surface_ext, mat_sss_weight, worldid, base)
+  return _encode_sss_weight(wp.where(total > 0.0, weighted / total, 0.0))
+
+
+@wp.func(inline=True)
+def _surface_sss_mask(
+  geo: WavefrontGeo,
+  mats: LayeredMaterials,
+  mat_sss_weight: wp.array1d[float],
+  worldid: int,
+  hit: Hit,
+  mat_id: int,
+  lane: int,
+) -> wp.uint8:
+  """Encoded SSS mask byte of a shaded hit on root material `mat_id` (`graph.begin_hit`): its
+  leaves' (`_leaves_sss_mask`) with a graph, else its material's (`_hit_sss_mask`)."""
+  if graph.has_graph(mats.graph, mat_id):
+    return _leaves_sss_mask(mats, mat_sss_weight, worldid, mat_id, lane)
+  return _hit_sss_mask(geo, mats.surface_ext, mat_sss_weight, worldid, hit)
+
+
+@wp.func(inline=True)
+def _store_or_add(
+  # Out:
+  arr: wp.array1d[wp.vec3],
+  # In:
+  i: int,
+  value: wp.vec3,
+  add: bool,
+):
+  """`arr[i] = value`, or `+= value` where `add` (a later leaf pass of the same sample)."""
+  if add:
+    arr[i] = arr[i] + value
+  else:
+    arr[i] = value
 
 
 @wp.func(inline=True)
@@ -587,7 +652,9 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
   """Builds the unified full Stage 2 primary shading kernel (handling both non-budgeted and top-K
   budgeted shadow paths via runtime `geo.rt.budget > 0`) in its own `module="unique"` module."""
   f = WAVEFRONT_FEATURES
-  eval_surface = make_eval_surface(f)
+  begin_hit = graph.make_begin_hit(f)
+  leaf_surface = graph.make_leaf_surface(f)
+  leaf_aovs = graph.make_leaf_aovs(f)
   shading_lobes = material.lobes_of(f)
   deferred_indirect = surface.make_deferred_indirect(f, traced=True)
   cover_fn = layer.make_coverage(f, fold=True)
@@ -597,6 +664,48 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
   display_fn = make_display(graded=False)
   eval_primary_ray, eval_pixel_cone = make_camera_dispatch()
   shade_direct_lean, shade_direct_budgeted, _shade_hit_direct = make_direct_shapers()
+
+  @wp.func
+  def write_surface_aovs(
+    # Model:
+    geo: WavefrontGeo,
+    mats: LayeredMaterials,
+    env: EnvironmentArrays,
+    # Out:
+    out: OutputArrays,
+    # In:
+    worldid: int,
+    adr: int,
+    hit: Hit,
+    point: wp.vec3,
+    direction: wp.vec3,
+    cone: float,
+    mat_id: int,
+    nleaf: int,
+    gctx: graph.ShadingPoint,
+    lane: int,
+    multi: bool,
+    coated: bool,
+    albedo: wp.vec3,
+    normal: wp.vec3,
+    surf: Surface,
+    emitted: wp.vec3,
+  ):
+    """`write_primary_surface_aovs` of a hit: of its live leaves summed by weight
+    (`graph.make_leaf_aovs`, `coated`: emission under each leaf's coat) where `multi`, else of the
+    shaded surface `surf`."""
+    if multi:
+      exposure = exposure_at(env.exposure, worldid)
+      relative = env.params.relative_emission
+      bc, nm, ro, me, em = leaf_aovs(
+        geo, mats, worldid, hit, point, direction, cone, mat_id, nleaf, gctx, lane, exposure, relative, env.dfg_lut, coated
+      )
+      merged = surf
+      merged.perceptual_roughness = ro
+      merged.metallic = me
+      _write_primary_surface_aovs(out, worldid, adr, bc, nm, merged, em)
+    else:
+      _write_primary_surface_aovs(out, worldid, adr, albedo, normal, surf, emitted)
 
   @wp.kernel(name="shade_primary", **wf_kernel_options(max_registers=None))
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
@@ -623,8 +732,14 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
     bq: BudgetQueue,
     sss_mask: wp.array2d[wp.uint8],
   ):
-    """Shades one primary sample slot `i = start_offset + wp.tid()` (0-idiv `mul.hi.u32`)."""
+    """Shades one primary sample slot `i = start_offset + wp.tid()` (0-idiv `mul.hi.u32`); pass
+    `chunk.leaf_pass` > 0 only the samples whose hit has more live graph leaves than that."""
     i = start_offset + wp.tid()
+    later = chunk.leaf_pass > 0
+    if later and chunk.leaf_live[i] <= chunk.leaf_pass:
+      if chunk.direct_shadow != 0:
+        _clear_direct_shadow_slot(sq, i)
+      return
     n_aa = chunk.spp
     spp2 = n_aa * n_aa
     if n_aa == 1:
@@ -824,10 +939,27 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
     else:
       stream = seeds.pixel_stream(2 * sub)
 
-    # Evaluate surface & coverage.
+    # Evaluate surface & coverage: the hit's graph leaves (`graph.begin_hit`). One live leaf shades
+    # as its material does, scaled by its weight; with more (opaque, no traced reflection:
+    # `shader_graph.continuation_mode` LOCAL) pass k shades the k-th into the same sample, its
+    # shadow rays and budget rows a batch of their own, the surface AOVs merged in pass 0.
     point = origin + direction * hit.dist
     cone = width + spread * hit.dist
-    surf, normal = eval_surface(geo, mats, worldid, hit, point, direction, cone)
+    lane = graph.lane_of(wp.int64(i), mats.graph_scratch)
+    mat_id, nleaf, gctx = begin_hit(
+      geo, mats, cams, out, worldid, hit, point, direction, cone, pix.camid, wp.static(graph.RAY_CAMERA), lane
+    )
+    nlive, ordinal = graph.live_leaves(mats.graph, mat_id, lane, mats.graph_scratch)
+    multi = nlive > 1
+    if multi:
+      ordinal = graph.live_leaf(mats.graph, mat_id, chunk.leaf_pass, lane, mats.graph_scratch)
+      if not later:
+        chunk.leaf_live[i] = nlive
+    _leaf, _base, w_leaf, surf, normal = leaf_surface(
+      geo, mats, worldid, hit, point, direction, cone, mat_id, wp.max(ordinal, 0), gctx, lane, mats.graph_scratch
+    )
+    if ordinal < 0:
+      w_leaf = 0.0
     opt_hit = _optics_hit(geo, worldid, hit)
     cover = cover_fn(geo, env, surf, normal, direction, opt_hit)
     invisible_blend = (
@@ -855,6 +987,9 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
       prio,
       normal,
     )
+    cover_scale = layer_scale  # every leaf's (`ShadowBatch.primary_scale`)
+    layer_scale = layer_scale * w_leaf
+    next_t = next_t * w_leaf
 
     is_unlit = (geo.rt.flags & wp.static(toggles.UNLIT)) != 0
     if is_unlit:
@@ -881,10 +1016,10 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
           alpha = display_coverage(out, 1.0, 1.0)
           u32s(out, out.table.rgb)[worldid, adr] = wp.uint32(int(wp.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24)
       else:
-        sq.accum_hdr[i] = u_out
+        _store_or_add(sq.accum_hdr, i, u_out, later)
       if chunk.direct_shadow != 0:
         _clear_direct_shadow_slot(sq, i)
-      if obs_here:
+      if obs_here and not later:
         adr = camera.buffer_index(pix)
         if invisible_blend:
           miss_h = no_hit(0.0)
@@ -900,10 +1035,31 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
           primary.write_geometry(out, worldid, pix, hit, depth_axis)
           write_hit(geo, out, worldid, adr, hit, origin, direction)
           if sss_mask.shape[0] > 0:
-            sss_mask[worldid, adr] = _hit_sss_mask(geo, mats.surface_ext, mat_sss_weight, worldid, hit)
+            sss_mask[worldid, adr] = _surface_sss_mask(geo, mats, mat_sss_weight, worldid, hit, mat_id, lane)
           rel_u = relative_emission(p.relative_emission, surf)
           em_u = emission_radiance(surf.emissive, exposure_at(env.exposure, worldid), rel_u)
-          _write_primary_surface_aovs(out, worldid, adr, cover.base_color, normal, surf, em_u)
+          write_surface_aovs(
+            geo,
+            mats,
+            env,
+            out,
+            worldid,
+            adr,
+            hit,
+            point,
+            direction,
+            cone,
+            mat_id,
+            nleaf,
+            gctx,
+            lane,
+            multi,
+            False,
+            cover.base_color,
+            normal,
+            surf,
+            em_u,
+          )
           if chunk.need_svgf != 0:
             chunk.svgf_diff_irrad[worldid, adr] = wp.vec3(0.0)
             chunk.svgf_diff_albedo[worldid, adr] = wp.vec3h(0.0)
@@ -919,7 +1075,7 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
         elif out_on(out.bits, wp.static(OUT_ALPHA)):
           alpha = display_coverage(out, 1.0, 1.0)
           u32s(out, out.table.rgb)[worldid, adr] = wp.uint32(int(wp.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24)
-      else:
+      elif not later:
         sq.accum_hdr[i] = wp.vec3(0.0)
         want_direct = obs_here and (out_on(out.bits, wp.static(OUT_DIRECT)) or chunk.need_svgf != 0)
         want_indirect = obs_here and (out_on(out.bits, wp.static(OUT_INDIRECT)) or chunk.need_svgf != 0)
@@ -931,7 +1087,7 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
           sq.accum_indirect[i] = wp.vec3(0.0)
       if chunk.direct_shadow != 0:
         _clear_direct_shadow_slot(sq, i)
-      if obs_here:
+      if obs_here and not later:
         adr = camera.buffer_index(pix)
         if invisible_blend:
           miss_h = no_hit(0.0)
@@ -950,7 +1106,7 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
           write_hit(geo, out, worldid, adr, hit, origin, direction)
           _write_primary_surface_aovs(out, worldid, adr, cover.base_color, normal, surf, wp.vec3(0.0))
           if sss_mask.shape[0] > 0:
-            sss_mask[worldid, adr] = _hit_sss_mask(geo, mats.surface_ext, mat_sss_weight, worldid, hit)
+            sss_mask[worldid, adr] = _surface_sss_mask(geo, mats, mat_sss_weight, worldid, hit, mat_id, lane)
           if chunk.need_svgf != 0:
             chunk.svgf_diff_irrad[worldid, adr] = wp.vec3(0.0)
             chunk.svgf_diff_albedo[worldid, adr] = wp.vec3h(0.0)
@@ -969,7 +1125,7 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
       emitted = emission_radiance(emissive_val, world_exp, rel)
 
       if not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
-        if obs_here:
+        if obs_here and not later:
           adr = camera.buffer_index(pix)
           if invisible_blend:
             miss_h = no_hit(0.0)
@@ -979,7 +1135,28 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
           else:
             primary.write_geometry(out, worldid, pix, hit, depth_axis)
             write_hit(geo, out, worldid, adr, hit, origin, direction)
-            _write_primary_surface_aovs(out, worldid, adr, cover.base_color, normal, surf, emitted)
+            write_surface_aovs(
+              geo,
+              mats,
+              env,
+              out,
+              worldid,
+              adr,
+              hit,
+              point,
+              direction,
+              cone,
+              mat_id,
+              nleaf,
+              gctx,
+              lane,
+              multi,
+              True,
+              cover.base_color,
+              normal,
+              surf,
+              emitted,
+            )
         if chunk.fused_display == 0:
           sq.accum_hdr[i] = wp.vec3(0.0)
         if chunk.direct_shadow != 0:
@@ -1016,6 +1193,7 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
       if (
         chunk.soft_filter != 0
         and n_aa == 1
+        and not multi
         and layer.throughput_below_min(next_t, next_tint)
         and layer_scale[0] >= 0.999
       ):
@@ -1089,14 +1267,16 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
           alpha = display_coverage(out, 1.0, 1.0)
           u32s(out, out.table.rgb)[worldid, adr] = wp.uint32(int(wp.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24)
       else:
-        sq.accum_hdr[i] = rad
-        if want_direct or want_indirect:
-          p_scale = layer_scale[0]
+        _store_or_add(sq.accum_hdr, i, rad, later)
+        if (want_direct or want_indirect) and not later:
+          p_scale = cover_scale[0]
           sq.primary_scale[pix_idx] = p_scale if p_scale > 0.0 else 1.0
         if want_direct:
-          sq.accum_direct[i] = wp.cw_mul(direct_imm, layer_scale) if layer_scale[0] > 0.0 else direct_imm
+          d_out = wp.cw_mul(direct_imm, layer_scale) if layer_scale[0] > 0.0 else direct_imm
+          _store_or_add(sq.accum_direct, i, d_out, later)
         if want_indirect:
-          sq.accum_indirect[i] = wp.cw_mul(indirect_env, layer_scale) if layer_scale[0] > 0.0 else indirect_env
+          i_out = wp.cw_mul(indirect_env, layer_scale) if layer_scale[0] > 0.0 else indirect_env
+          _store_or_add(sq.accum_indirect, i, i_out, later)
 
       refl_flags = wp.static(SH_FLAG_INDIRECT) if want_indirect else 0
       base_refl_flags = refl_flags | (wp.static(SH_FLAG_BASE_REFL) if chunk.need_svgf != 0 and obs_here else 0)
@@ -1141,7 +1321,21 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
             stream + 2,
           )
 
-      if obs_here:
+      if obs_here and multi and chunk.need_svgf != 0:
+        # Every leaf's demodulated diffuse: sum w albedo and w irradiance * albedo over the
+        # passes, the last one dividing (`wf_finalize` remodulates their product).
+        adr = camera.buffer_index(pix)
+        leaf_albedo = wp.max(diff_albedo, wp.vec3(0.0)) * w_leaf
+        leaf_diffuse = wp.cw_mul(diff_irrad_ind, leaf_albedo)
+        if later:
+          leaf_albedo += wp.vec3(chunk.svgf_diff_albedo[worldid, adr])
+          leaf_diffuse += chunk.svgf_diff_irrad[worldid, adr]
+        if chunk.leaf_pass == nlive - 1:
+          for c in range(3):
+            leaf_diffuse[c] = wp.where(leaf_albedo[c] > 0.0, leaf_diffuse[c] / leaf_albedo[c], 0.0)
+        chunk.svgf_diff_irrad[worldid, adr] = leaf_diffuse
+        chunk.svgf_diff_albedo[worldid, adr] = wp.vec3h(leaf_albedo)
+      if obs_here and not later:
         adr = camera.buffer_index(pix)
         if invisible_blend:
           miss_h = no_hit(0.0)
@@ -1158,10 +1352,31 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
         else:
           primary.write_geometry(out, worldid, pix, hit, depth_axis)
           write_hit(geo, out, worldid, adr, hit, origin, direction)
-          _write_primary_surface_aovs(out, worldid, adr, cover.base_color, normal, surf, emitted)
+          write_surface_aovs(
+            geo,
+            mats,
+            env,
+            out,
+            worldid,
+            adr,
+            hit,
+            point,
+            direction,
+            cone,
+            mat_id,
+            nleaf,
+            gctx,
+            lane,
+            multi,
+            True,
+            cover.base_color,
+            normal,
+            surf,
+            emitted,
+          )
           if sss_mask.shape[0] > 0:
-            sss_mask[worldid, adr] = _hit_sss_mask(geo, mats.surface_ext, mat_sss_weight, worldid, hit)
-          if chunk.need_svgf != 0:
+            sss_mask[worldid, adr] = _surface_sss_mask(geo, mats, mat_sss_weight, worldid, hit, mat_id, lane)
+          if chunk.need_svgf != 0 and not multi:
             chunk.svgf_diff_irrad[worldid, adr] = diff_irrad_ind
             chunk.svgf_diff_albedo[worldid, adr] = wp.vec3h(wp.max(diff_albedo, wp.vec3(0.0)))
           if out_on(out.bits, wp.static(OUT_SHADOW)):
@@ -1180,12 +1395,14 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
             )
 
     # Enqueue translucent continuation layer if remaining tinted throughput >= MIN_THROUGHPUT.
-    if not layer.throughput_below_min(next_t, next_tint) and _wf_layer_count(p, mats.bits, geo.bits2) > 1:
+    if not later and not layer.throughput_below_min(next_t, next_tint) and _wf_layer_count(p, mats.bits, geo.bits2) > 1:
       offset_sign = wp.where(wp.dot(next_dir, opt_hit.normal) >= 0.0, 1.0, -1.0)
       next_origin = point + opt_hit.normal * (offset_sign * ray_offset(point, offset_floor(geo, hit.instance_id)))
       inside = _wf_track_inside(geo, worldid, -1, hit, next_dir, next_medium)
       remaining = wp.where(counted == p.max_layers, 0.0, max_dist - hit.dist)
-      layer_flags = wp.where(obs_here and invisible_blend, wp.static(LAYER_FLAG_WRITE_OBS), 0)
+      layer_flags = wp.where(obs_here and invisible_blend, wp.static(LAYER_FLAG_WRITE_OBS), 0) | layer_kind_flags(
+        0, cover.specular_only, cover.roughness
+      )
       _push_layer_ray(
         lq,
         layer_cb,
@@ -1220,12 +1437,15 @@ def make_shade_primary() -> wp.Kernel:
 
 
 @functools.cache
-def make_shade_center_obs() -> wp.Kernel:
+def make_shade_center_obs() -> wp.Kernel:  # noqa: PLR0915 (geometry, the leaves' surface outputs, SSS mask and shadow output)
   """Dedicated Stage 2A center-pixel observation & surface-AOV kernel launched only when
   `spp > 1 and not centred and need_obs` (`center_vis`), keeping duplicate `eval_surface` and
-  `decode_vis_hit` out of the hot primary shading kernels."""
+  `decode_vis_hit` out of the hot primary shading kernels. A hit on a node graph shades its first
+  live leaf, its surface AOVs its live leaves' summed by weight (`graph.make_leaf_aovs`)."""
   f = WAVEFRONT_FEATURES
-  eval_surface = make_eval_surface(f)
+  begin_hit = graph.make_begin_hit(f)
+  leaf_surface = graph.make_leaf_surface(f)
+  leaf_aovs = graph.make_leaf_aovs(f)
   relative_emission = material.make_relative_emission(f)
   write_hit = first_hit.make_write_hit(f)
   eval_primary_ray, eval_pixel_cone = make_camera_dispatch()
@@ -1276,18 +1496,54 @@ def make_shade_center_obs() -> wp.Kernel:
     c_adr = camera.buffer_index(pix)
     primary.write_geometry(out, worldid, pix, c_hit, c_axis)
     write_hit(geo, out, worldid, c_adr, c_hit, c_org, c_dir)
+    want_aovs = out_on(out.bits, wp.static(OUT_ALBEDO | OUT_NORMAL | OUT_ROUGHNESS | OUT_METALLIC | OUT_EMISSION | OUT_SHADOW))
+    lane = graph.lane_of(wp.int64(pix_idx), mats.graph_scratch)
+    c_mat = int(-1)
+    c_nleaf = int(1)
+    c_ctx = graph.ShadingPoint()
+    c_pt = wp.vec3(0.0)
+    c_cone = float(0.0)
+    if c_hit.instance_id != -1 and (want_aovs or sss_mask.shape[0] > 0):
+      pixel_spread, pixel_width = eval_pixel_cone(cams, chunk.cam_model, pix)
+      c_pt = c_org + c_dir * c_hit.dist
+      c_cone = pixel_width + pixel_spread * c_hit.dist
+      c_mat, c_nleaf, c_ctx = begin_hit(
+        geo, mats, cams, out, worldid, c_hit, c_pt, c_dir, c_cone, pix.camid, wp.static(graph.RAY_CAMERA), lane
+      )
     if sss_mask.shape[0] > 0:
-      sss_mask[worldid, c_adr] = _hit_sss_mask(geo, mats.surface_ext, mat_sss_weight, worldid, c_hit)
-    if out_on(out.bits, wp.static(OUT_ALBEDO | OUT_NORMAL | OUT_ROUGHNESS | OUT_METALLIC | OUT_EMISSION | OUT_SHADOW)):
+      sss_mask[worldid, c_adr] = _surface_sss_mask(geo, mats, mat_sss_weight, worldid, c_hit, c_mat, lane)
+    if want_aovs:
       if c_hit.instance_id != -1:
-        pixel_spread, pixel_width = eval_pixel_cone(cams, chunk.cam_model, pix)
-        c_pt = c_org + c_dir * c_hit.dist
-        c_surf, c_normal = eval_surface(
-          geo, mats, worldid, c_hit, c_pt, c_dir, pixel_width + pixel_spread * c_hit.dist
+        nlive, first = graph.live_leaves(mats.graph, c_mat, lane, mats.graph_scratch)
+        _c_leaf, _c_base, _c_w, c_surf, c_normal = leaf_surface(
+          geo, mats, worldid, c_hit, c_pt, c_dir, c_cone, c_mat, wp.max(first, 0), c_ctx, lane, mats.graph_scratch
         )
-        c_rel = relative_emission(p.relative_emission, c_surf)
-        c_emitted = first_hit.emission_term(c_surf, exposure_at(env.exposure, worldid), c_rel)
-        _write_primary_surface_aovs(out, worldid, c_adr, c_surf.base_color, c_normal, c_surf, c_emitted)
+        if nlive > 1:
+          bc, nm, ro, me, em = leaf_aovs(
+            geo,
+            mats,
+            worldid,
+            c_hit,
+            c_pt,
+            c_dir,
+            c_cone,
+            c_mat,
+            c_nleaf,
+            c_ctx,
+            lane,
+            exposure_at(env.exposure, worldid),
+            p.relative_emission,
+            env.dfg_lut,
+            False,
+          )
+          merged = c_surf
+          merged.perceptual_roughness = ro
+          merged.metallic = me
+          _write_primary_surface_aovs(out, worldid, c_adr, bc, nm, merged, em)
+        else:
+          c_rel = relative_emission(p.relative_emission, c_surf)
+          c_emitted = first_hit.emission_term(c_surf, exposure_at(env.exposure, worldid), c_rel)
+          _write_primary_surface_aovs(out, worldid, c_adr, c_surf.base_color, c_normal, c_surf, c_emitted)
         if out_on(out.bits, wp.static(OUT_SHADOW)):
           c_seed = seeds.shading_seed(seed[0], worldid, pix.lens.adr, pix.px, pix.py, pix.width)
           _emit_shadow_aov(
