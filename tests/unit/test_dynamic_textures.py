@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import gc
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Final
 
@@ -322,13 +323,19 @@ def test_cuda_srgb8_dynamic_texture_has_warps_texture_fields(
 ) -> None:
   """The 8-bit sRGB texture a CUDA `DynamicTexture` allocates (made through the CUDA driver, not
   Warp's constructor) has every field Warp's constructor sets, the public `device` included: the
-  dynamic texture finds its level arrays through them, and its destructor enters that device's
-  context."""
+  dynamic texture finds its level arrays through them, and its destructor releases them through
+  Warp in that device's context."""
   driver = _FakeCudaDriver()
   guard = _Guard()
   device = SimpleNamespace(is_cuda=True, context=ctypes.c_void_p(0x77), context_guard=guard)
-  core = SimpleNamespace(wp_texture_get_mip_level_array_device=lambda _ctx, _arr, level: 0x3000 + level)
+  released: list[str] = []
+  core = SimpleNamespace(
+    wp_texture_get_mip_level_array_device=lambda _ctx, _arr, level: 0x3000 + level,
+    wp_texture_object_destroy_device=lambda _ctx, _handle: released.append("tex"),
+    wp_texture_destroy_device=lambda _ctx, _handle, _mipmapped: released.append("array"),
+  )
   monkeypatch.setattr(tex_uploader, "_driver", lambda: driver)
+  monkeypatch.setattr(tex_uploader, "warp_runtime", lambda **_: SimpleNamespace(core=core))
   monkeypatch.setattr(tex_uploader, "stream_handle", lambda _stream: 0)
   monkeypatch.setattr(wp, "get_stream", lambda _device: None)
   monkeypatch.setattr(dynamic, "warp_runtime", lambda **_: SimpleNamespace(core=core))
@@ -341,7 +348,7 @@ def test_cuda_srgb8_dynamic_texture_has_warps_texture_fields(
   entered = guard.entered
   tex.__del__()
   assert guard.entered == entered + 1
-  assert "cuTexObjectDestroy" in driver.calls
+  assert released == ["tex", "array"]
 
 
 @CUDA
@@ -362,3 +369,35 @@ def test_cuda_dynamic_textures_are_freed() -> None:
   for _ in range(4):
     cycle()
   assert free - DEVICE.free_memory < 8 << 20
+
+
+def _captured_fill(out: wp.array, drop: Callable[[], None]) -> tuple[int, wp.ScopedCapture]:
+  """Device memory freed [bytes] by capturing `out.fill_(1)` with `drop()` called during the
+  capture, then replaying it (the capture is returned: its graph stays allocated)."""
+  wp.synchronize_device(out.device)
+  free = out.device.free_memory
+  with wp.ScopedCapture(device=out.device) as capture:
+    out.fill_(1.0)
+    drop()
+  wp.capture_launch(capture.graph)
+  wp.synchronize_device(out.device)
+  assert out.numpy().tolist() == [1.0] * out.shape[0]
+  return out.device.free_memory - free, capture
+
+
+@CUDA
+@pytest.mark.skipif(
+  tuple(int(x) for x in wp.__version__.split(".")[:2]) < (1, 20),
+  reason="Warp defers texture releases during a capture from 1.20",
+)
+def test_cuda_srgb8_texture_dropped_during_a_capture_is_released_after_it() -> None:
+  """An 8-bit sRGB dynamic texture dropped while a CUDA graph is captured (a garbage collection
+  in the middle of a frame's recording) leaves the capture valid and is released once it ends."""
+  tex = DynamicTexture(2048, 2048, dtype="uint8", srgb=True, device=DEVICE)
+  texture = [tex.texture]
+  assert isinstance(texture[0], tex_uploader.MipTexture2D) and texture[0]._cu_owned
+  del tex
+  out = wp.zeros(4, dtype=float, device=DEVICE)
+  # A first capture's own allocations, a control capture, then the capture dropping the texture.
+  runs = [_captured_fill(out, drop) for drop in (lambda: None, lambda: None, texture.clear)]
+  assert runs[2][0] - runs[1][0] >= 16 << 20  # the 2048 x 2048 RGBA8 mip chain: 21 MiB
