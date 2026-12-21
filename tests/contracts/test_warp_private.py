@@ -63,6 +63,7 @@ CORE: Final = (
   "wp_texture_get_mip_level_array_device",
   "wp_texture_copy_device",
   "wp_texture_object_destroy_device",
+  "wp_texture_destroy_device",
 )
 # Private Python of Warp: (name in raywarp's source, where it is used).
 PYTHON: Final = (

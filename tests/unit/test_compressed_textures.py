@@ -194,7 +194,8 @@ def test_warp_bc_cuda_codegen_and_nvrtc() -> None:
 
 def test_compressed_texture_device_and_raw_upload_paths(monkeypatch: pytest.MonkeyPatch) -> None:
   """`CompressedTexture2D` copies pre-encoded GPU `wp.array` blocks and raw uncompressed uint8
-  levels via `_CU_MEMORYTYPE_DEVICE` with zero CPU readback."""
+  levels via `_CU_MEMORYTYPE_DEVICE` with zero CPU readback, has the fields of a Warp texture, and
+  releases its texture object and array through Warp's own texture release."""
   recorded: list[tuple[int, int, int, int]] = []
 
   class _MockDriver:
@@ -215,15 +216,15 @@ def test_compressed_texture_device_and_raw_upload_paths(monkeypatch: pytest.Monk
       out_ptr._obj.value = 0x9000  # type: ignore[attr-defined]
       return 0
 
-    def cuTexObjectDestroy(self, _h: int) -> int:
-      return 0
-
-    def cuMipmappedArrayDestroy(self, _h: object) -> int:
-      return 0
-
+  released: list[tuple[object, ...]] = []
+  core = SimpleNamespace(
+    wp_texture_object_destroy_device=lambda ctx, handle: released.append(("tex", ctx, handle)),
+    wp_texture_destroy_device=lambda ctx, handle, mipmapped: released.append(("array", ctx, handle, mipmapped)),
+  )
   monkeypatch.setattr(bc, "_cuda_driver", lambda: _MockDriver())
+  monkeypatch.setattr(bc, "warp_runtime", lambda **_: SimpleNamespace(core=core))
   monkeypatch.setattr(wp, "get_stream", lambda _d: SimpleNamespace(cuda_stream=0))
-  fake_dev = SimpleNamespace(is_cuda=True, context_guard=contextlib.nullcontext())
+  fake_dev = SimpleNamespace(is_cuda=True, context=0x77, context_guard=contextlib.nullcontext())
 
   rng = np.random.default_rng(11)
   raw_levels = [rng.integers(0, 256, size=(s, s, 4), dtype=np.uint8) for s in (16, 8, 4)]
@@ -239,6 +240,10 @@ def test_compressed_texture_device_and_raw_upload_paths(monkeypatch: pytest.Monk
     device=fake_dev,  # type: ignore[arg-type]
     srgb=True,
   )
+  # Every field Warp's own constructor sets, the public `device` included.
+  warp_fields = set(vars(wp.Texture2D(np.zeros((4, 4, 4), np.uint8), device="cpu")))
+  assert warp_fields <= set(vars(tex_a)), sorted(warp_fields - set(vars(tex_a)))
+  assert tex_a.device is fake_dev
   assert recorded == [
     (bc._CU_MEMORYTYPE_DEVICE, int(gpu_blocks[0].ptr or 0), 64, 4),
     (bc._CU_MEMORYTYPE_DEVICE, int(gpu_blocks[1].ptr or 0), 32, 2),
@@ -246,6 +251,7 @@ def test_compressed_texture_device_and_raw_upload_paths(monkeypatch: pytest.Monk
   ]
   assert tex_a.compressed_bytes == 64 * 4 + 32 * 2 + 16 * 1
   del tex_a
+  assert released == [("tex", 0x77, 0x9000), ("array", 0x77, 0x1000, True)]
 
   # Path B: raw uncompressed uint8 levels -> encodes on device and copies `_CU_MEMORYTYPE_DEVICE`.
   recorded.clear()
@@ -301,3 +307,35 @@ def test_uploader_forwards_device_to_bc_encode_chain_gpu(monkeypatch: pytest.Mon
   assert ht.texels.compression == "bc7"
   assert seen_devices == [dev]
   assert all(isinstance(lv, wp.array) and lv.dtype == wp.uint32 for lv in ht.levels)
+
+
+@pytest.mark.skipif(not wp.get_device().is_cuda, reason="block-compressed textures need CUDA")
+@pytest.mark.skipif(
+  tuple(int(x) for x in wp.__version__.split(".")[:2]) < (1, 20),
+  reason="Warp defers texture releases during a capture from 1.20",
+)
+def test_compressed_texture_dropped_during_a_capture_is_released_after_it() -> None:
+  """A block-compressed texture dropped while a CUDA graph is captured (a garbage collection in
+  the middle of a frame's recording) leaves the capture valid and is released once it ends."""
+  device = wp.get_device()
+  rng = np.random.default_rng(13)
+  levels = [rng.integers(0, 256, size=(4096 >> k, 4096 >> k, 4), dtype=np.uint8) for k in range(11)]
+  wrap = (wp.TextureAddressMode.WRAP, wp.TextureAddressMode.WRAP)
+  texture = [bc.CompressedTexture2D(levels, width=4096, height=4096, fmt="bc7", address=wrap, device=device)]
+  del levels
+  out = wp.zeros(4, dtype=float, device=device)
+  freed = []
+  graphs = []
+  # A first capture's own allocations, a control capture, then the capture dropping the texture.
+  for drop in (lambda: None, lambda: None, texture.clear):
+    wp.synchronize_device(device)
+    free = device.free_memory
+    with wp.ScopedCapture(device=device) as capture:
+      out.fill_(1.0)
+      drop()
+    wp.capture_launch(capture.graph)
+    wp.synchronize_device(device)
+    graphs.append(capture)
+    freed.append(device.free_memory - free)
+  assert out.numpy().tolist() == [1.0] * 4
+  assert freed[2] - freed[1] >= 16 << 20  # the 4096 x 4096 BC7 mip chain: 21 MiB

@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Final, cast, final
 import numpy as np
 import warp as wp
 
+from raywarp._warp_compat import warp_runtime
 from raywarp.core.pipeline.platform.device import host_copy, stream_handle
 from raywarp.core.pipeline.textures._cuda_driver import (
   Array3DDesc as _Array3DDesc,
@@ -1116,11 +1117,12 @@ class CompressedTexture2D(wp.Texture2D):
     self._num_mip_levels = len(levels)
     self._is_mipmapped = True
     self._mip_shapes = shapes
-    self._device = device
-    self._runtime = None
+    self.device = device
+    self._runtime = warp_runtime(init=True)
     self._tex_handle = 0
     self._array_handle = 0
     self._surface_handle = 0
+    self._surface_access = False
     self._array_owner = False
     self._host_ptr = 0
     self._mip_host_ptrs = []
@@ -1171,7 +1173,8 @@ class CompressedTexture2D(wp.Texture2D):
     return self._compressed_bytes
 
   def __del__(self) -> None:
-    """Destroys the CUDA texture object and mipmapped array without invoking Warp's free."""
+    """Releases the CUDA texture object and mipmapped array through Warp's own texture release,
+    as Warp's textures do (Warp >= 1.20 defers it while a CUDA graph is captured)."""
     tex = getattr(self, "_tex_handle", 0)
     arr = getattr(self, "_array_handle", 0)
     if not tex and not arr:
@@ -1179,13 +1182,11 @@ class CompressedTexture2D(wp.Texture2D):
     self._tex_handle = 0
     self._array_handle = 0
     try:
-      dev = getattr(self, "_device", None)
-      if dev is not None and dev.is_cuda:
-        lib = _cuda_driver()
-        with dev.context_guard:
-          if tex:
-            lib.cuTexObjectDestroy(tex)
-          if arr:
-            lib.cuMipmappedArrayDestroy(ctypes.c_void_p(arr))
+      core, context = self._runtime.core, self.device.context
+      with self.device.context_guard:
+        if tex:
+          core.wp_texture_object_destroy_device(context, tex)
+        if arr:
+          core.wp_texture_destroy_device(context, arr, True)
     except Exception:  # noqa: BLE001  # destructor cleanup during interpreter shutdown
       pass

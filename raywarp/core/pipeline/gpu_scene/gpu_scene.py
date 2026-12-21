@@ -1007,6 +1007,8 @@ class GpuScene[S]:
     material_use: which materials set inputs the core does not render, and the instances' materials
       (`scene.model.unsupported`): what a Renderer refuses from (empty: none set).
     layers: the layered lobes' static tables (None: a source without them, e.g. MuJoCo).
+    _texture_slots_by_source: per host texture of the uploaded `Scene`, the texture slots built
+      from it (`texture_slots`); None for a source not uploaded from a `Scene` (e.g. MuJoCo).
   """
 
   device: wp.Device
@@ -1057,11 +1059,35 @@ class GpuScene[S]:
   inst_shadow_link_mask: np.ndarray[[int], np.dtype[np.uint64]] | None = None
   surface_ext: wp.array[SurfaceExt, [int, int]] | None = None
   texture_version: int = 0
+  _texture_slots_by_source: tuple[tuple[int, ...], ...] | None = None
 
   def __post_init__(self) -> None:
     """Attaches any thread-local `SurfaceExt` table prepared for `self.layers.flags`."""
     if self.surface_ext is None and self.layers is not None:
       self.surface_ext = _consume_pending_surface_ext(self.layers.flags)
+
+  def texture_slots(self, texture_id: int) -> tuple[int, ...]:
+    """The texture slots (indices of `textures`) the upload built from host texture
+    `texture_id` of the uploaded `Scene` (`SceneBuilder.add_texture`'s id, a row of
+    `Scene.textures`), ascending: every slot it supplies a channel of or whose color mips it
+    weights (coverage). () for a texture no material or light reads, one folded into constants or
+    one only an environment map reads.
+
+    The upload's dependencies only: per-world material tables and `DynamicTextureBank`
+    replacements or appends do not change them. A slot can pack channels of several textures or
+    hold a recipe of this one (packed ORM, inverted or single channels, coverage-weighted mips):
+    which slot a material role reads is in `tables["material.texture"]`. Host only.
+
+    Raises:
+      ValueError: for an id outside the `Scene`'s textures, or a scene not uploaded from a `Scene`
+        (its adapter keeps no such map).
+    """
+    slots = self._texture_slots_by_source
+    if slots is None:
+      raise ValueError("texture_slots: only a scene uploaded from a Scene (rw.upload) maps its host textures to slots")
+    if not 0 <= texture_id < len(slots):
+      raise ValueError(f"texture id {texture_id} out of range for a Scene with {len(slots)} textures")
+    return slots[texture_id]
 
   @property
   def source_lights(self) -> int:

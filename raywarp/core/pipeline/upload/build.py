@@ -599,6 +599,7 @@ def _upload[S](
     mesh_instances=shapes.instances,
     material_uv=mesh_upload.material_uv_tables(scene, shapes.plan, plans, device=device),
     textures=pool.textures,
+    _texture_slots_by_source=pool.slots_by_source(),
     texture_array=bake_cache.register_texture_array(
       wp.array(pool.textures, dtype=wp.Texture2D, device=device), pool.textures
     ),
