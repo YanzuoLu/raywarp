@@ -68,8 +68,18 @@ def test_enum_tables_round_trip_and_are_unique() -> None:
     sg.enum_name(_MATH, 41)
 
 
+# The op codes of the table in value order. Later ops take values of their own, so these are pinned
+# by name rather than by the enum being contiguous.
+_FROZEN_OPS = (
+  "CONST POSITION OBJECT GENERATED UV NORMAL CAMERA WINDOW REFLECTION INCOMING MAPPING MATH VECTOR_MATH SEPARATE "
+  "COMBINE RAMP MIX_COLOR IMAGE NOISE WAVE CHECKER GRADIENT VORONOI LAYER_WEIGHT FRESNEL DOT COLOR_TO_SCALAR SPLAT "
+  "TANGENT CLAMP01 ONE_MINUS MUL RAY_KIND"
+).split()
+
+
 def test_op_codes_are_frozen() -> None:
-  assert [op.value for op in Op] == list(range(33))
+  assert [Op[name] for name in _FROZEN_OPS] == list(range(33))
+  assert len(Op.__members__) == len(Op), "two op names share a value"
   assert Op.FRESNEL == 24 and Op.DOT == 25 and Op.RAY_KIND == 32
   assert Binding.TANGENT == 9 and Binding.INPUT_NORMAL == 16 and Binding.FILM_IOR == 22
   assert Binding.SUBSURFACE_COLOR == 29 and Binding.VOLUME_EMISSION == 33 and Binding.IMAGE == 40
