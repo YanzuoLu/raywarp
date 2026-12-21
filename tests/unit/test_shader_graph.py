@@ -1,8 +1,11 @@
 """Unit tests for the material node-graph tables (`raywarp.scene.model.shader_graph`): the enum
-tables, the compiler, validation, relocation of IMAGE bindings and the `.rayw` round trip."""
+tables, the compiler, validation, relocation of IMAGE bindings, the `.rayw` round trip and the
+compiler loaded from its file alone."""
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -423,3 +426,32 @@ def test_builder_rejects_graphs_naming_missing_rows() -> None:
   img = g.image(g.node(Op.UV, []), texture=4, uv_set=0)
   with pytest.raises(ValueError, match="texture 4 not added"):
     b.set_material_graph(0, g.build(g.leaf(1, {Binding.BASE_COLOR: img})))
+
+
+# Loads the module by its file in an interpreter that refuses Warp and the raywarp package, then
+# compiles a graph (what an exporter running inside a DCC's own Python does).
+_STANDALONE = """
+import importlib.abc, importlib.util, sys
+
+class Refuse(importlib.abc.MetaPathFinder):
+  def find_spec(self, name, path=None, target=None):
+    if name.split(".")[0] in ("warp", "raywarp"):
+      raise ImportError(name + " imported")
+    return None
+
+sys.meta_path.insert(0, Refuse())
+spec = importlib.util.spec_from_file_location("graph_tables", sys.argv[1])
+sg = importlib.util.module_from_spec(spec)
+sys.modules["graph_tables"] = sg
+spec.loader.exec_module(sg)
+g = sg.GraphBuilder()
+fac = g.node(sg.Op.SEPARATE, [g.node(sg.Op.WINDOW, [])], output=0)
+p = g.build(g.mix(fac, g.leaf(0), g.leaf(1, {sg.Binding.BASE_COLOR: g.const((0.2, 0.3, 0.4, 1.0))})))
+print(" ".join(sorted(p.tables())), len(p.leaves), len(p.bindings))
+"""
+
+
+def test_the_compiler_loads_from_its_file_with_only_the_standard_library_and_numpy() -> None:
+  run = subprocess.run([sys.executable, "-I", "-c", _STANDALONE, sg.__file__], capture_output=True, text=True, check=False)
+  assert run.returncode == 0, run.stderr
+  assert run.stdout.split() == [*sorted(sg.TABLES), "2", "1"]
