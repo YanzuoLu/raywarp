@@ -39,6 +39,7 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.textures.compressed import BcDeviceBlocks
 
 from raywarp._base.types import TEX_LAYOUT_BC5_NORMAL, TEX_LAYOUT_IDENTITY, TEX_LAYOUT_ONE
+from raywarp._warp_compat import warp_runtime
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import device_caps, host_copy, stream_handle
 from raywarp.core.pipeline.textures import cache as texture_cache
@@ -201,7 +202,9 @@ class MipTexture2D(wp.Texture2D):
 
   def _init_cuda_srgb8(self, levels: Sequence[HostLevel], *, address: Address, device: wp.Device) -> None:
     """Allocates a CUDA array / mipmapped array, queues async mip copies, and creates the sRGB
-    `CUtexObject` ONCE with `CU_TRSF_SRGB` (skipping Warp's linear create + destroy churn)."""
+    `CUtexObject` ONCE with `CU_TRSF_SRGB` (skipping Warp's linear create + destroy churn). Sets
+    every field Warp's own constructor sets (the public `device` included), so the texture reads
+    like any `wp.Texture2D` (`DynamicTexture`)."""
     base = levels[0]
     shape = tuple(int(s) for s in base.shape)
     height, width, channels = shape[0], shape[1], shape[2]
@@ -226,11 +229,12 @@ class MipTexture2D(wp.Texture2D):
     self._num_mip_levels = nlevel
     self._is_mipmapped = is_mipmapped
     self._mip_shapes = shapes
-    self._device = device
-    self._runtime = None
+    self.device = device
+    self._runtime = warp_runtime(init=True)
     self._tex_handle = 0
     self._array_handle = 0
     self._surface_handle = 0
+    self._surface_access = False
     self._array_owner = False
     self._host_ptr = 0
     self._mip_host_ptrs = []
@@ -263,7 +267,9 @@ class MipTexture2D(wp.Texture2D):
         raise
 
   def __del__(self) -> None:
-    """Frees CUDA driver handles directly when owned by `_init_cuda_srgb8`, else delegates."""
+    """Releases the texture object and CUDA array `_init_cuda_srgb8` made through Warp's own
+    release, as Warp's textures do (Warp >= 1.20 defers it while a CUDA graph is captured), else
+    delegates."""
     if not getattr(self, "_cu_owned", False):
       super().__del__()
       return
@@ -274,13 +280,12 @@ class MipTexture2D(wp.Texture2D):
     self._tex_handle = 0
     self._array_handle = 0
     try:
-      lib = _driver()
-      with self._device.context_guard:
+      core, context = self._runtime.core, self.device.context
+      with self.device.context_guard:
         if tex:
-          lib.cuTexObjectDestroy(ctypes.c_uint64(tex))
+          core.wp_texture_object_destroy_device(context, tex)
         if arr:
-          destroy = lib.cuMipmappedArrayDestroy if self._is_mipmapped else lib.cuArrayDestroy
-          destroy(ctypes.c_void_p(arr))
+          core.wp_texture_destroy_device(context, arr, self._is_mipmapped)
     except Exception:  # noqa: BLE001  # interpreter shutdown may already have torn down CUDA
       pass
 

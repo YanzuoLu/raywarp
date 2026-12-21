@@ -599,16 +599,46 @@ Declare `rw.PerWorld(material=[...])`, then write `Renderer.per_world["material.
 **`DynamicTexture` & `DynamicTextureBank`** update live `wp.Texture2D` slots in place from a Warp
 array or zero-copy PyTorch tensor (HWC or CHW, `uint8` / `float16` / `float32`) with GPU linear
 mipmap generation. Repeated `update()` calls do zero host syncs and zero allocations, so live
-screens, gauges, camera feeds and neural textures stay fully CUDA-graph capturable:
+screens, gauges, camera feeds and neural textures stay fully CUDA-graph capturable.
+
+A bank's `slot` is a texture slot of the GPU scene (an index of `GpuScene.textures`), not a
+`SceneBuilder` texture id. `GpuScene.texture_slots(tex)` lists the slots the upload built from
+host texture `tex`. The checker `tex` of the [materials example](#materials-and-textures) is one
+material's base color, a plain RGB recipe, so it has exactly one:
 
 ```python
 gpu_dyn = rw.upload(host)
+(screen_slot,) = gpu_dyn.texture_slots(tex)
 bank = rw.DynamicTextureBank(gpu_dyn)
-slot, dyn = bank.add("screen", 32, 32, dtype="uint8", srgb=True, slot=0)
-frame_u8 = wp.zeros((32, 32, 4), dtype=wp.uint8, device=gpu_dyn.device)
+slot, dyn = bank.add("screen", 64, 64, dtype="uint8", srgb=True, slot=screen_slot)
+frame_u8 = wp.zeros((64, 64, 4), dtype=wp.uint8, device=gpu_dyn.device)
 bank.update("screen", frame_u8)  # in-place GPU copy + mipmaps, graph-safe
 assert bank.slot_of("screen") == slot and dyn.num_mip_levels >= 1
 ```
+
+An update writes the whole texture of its slot as given: it does not derive the roles the
+upload made from a host texture. A texture can have several slots (several roles, packed
+occlusion / roughness / metalness, alpha-weighted color mips) or none (`()`: not read, folded
+into constant values, or read by an environment map only). Bind the slot the consuming material
+role reads, from the material texture table (world, material, role; -1 for an unbound role), and
+check it against the candidates. `TexRole` comes from `raywarp._base.types`; it is not the
+material input `rw.scene.Slot`:
+
+```python
+from raywarp._base.types import TexRole
+
+material = 0  # the tiles material of the materials example
+rgb_slot = int(gpu_dyn.tables["material.texture"].numpy()[0, material, int(TexRole.RGB)])
+assert rgb_slot > 0 and rgb_slot in gpu_dyn.texture_slots(tex)
+```
+
+- Slot 0 of an uploaded Scene is the white texture every unused texture reads; the bank refuses
+  it. To give worlds a texture of their own, append one (`slot=None`) and point their
+  `material.texture` rows at it.
+- A texture whose first frame is one color is folded into the material's constants at upload,
+  leaving no slot: upload with `rw.SceneOptions(fold_constant_textures=False)` to keep it.
+- Sources that are not uploaded from a `Scene` keep their own texture ids (MuJoCo: the model's,
+  0 included); `texture_slots` is for uploaded Scenes only.
 
 **Projected OBB decals (`Renderer.set_decals`)** project oriented bounding-box decals onto
 rendered geometry in linear HDR using 16x16 screen-space tile binning (with surface-normal angle

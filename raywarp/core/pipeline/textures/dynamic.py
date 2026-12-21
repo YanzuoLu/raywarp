@@ -655,17 +655,21 @@ class DynamicTextureBank[S]:
     device: wp.Device | str | None = None,
   ) -> tuple[int, DynamicTexture]:
     """Creates a `DynamicTexture`, registers it under `name`, and binds it into the attached
-    `GpuScene` (if any) either at an existing `slot` or appended as a new texture slot.
+    `GpuScene` (if any) either at an existing `slot` (a texture slot, an index of
+    `GpuScene.textures`: `GpuScene.texture_slots` maps a `Scene`'s host textures to theirs) or
+    appended as a new texture slot.
 
     Returns:
       `(slot_id, dynamic_texture)`.
 
     Raises:
-      ValueError: for a duplicate `name`, an out-of-range `slot`, or an unattached bank without
-        `device`.
+      ValueError: for a duplicate `name`, an out-of-range `slot`, slot 0 of a scene uploaded from a
+        `Scene` (its reserved white texture), or an unattached bank without `device`; before
+        anything is allocated or bound.
     """
     if name in self._by_name:
       raise ValueError(f"DynamicTextureBank already has a texture named {name!r}")
+    self._check_slot(slot)
     dev = wp.get_device(self._scene.device if device is None and self._scene is not None else device)
     dyn = DynamicTexture(width, height, dtype=dtype, srgb=srgb, mipmaps=mipmaps, address=address, device=dev)
     assigned = self._bind_slot(dyn, slot)
@@ -674,17 +678,36 @@ class DynamicTextureBank[S]:
     return assigned, dyn
 
   def register(self, name: str, texture: DynamicTexture, *, slot: int | None = None) -> int:
-    """Registers an existing `DynamicTexture` under `name` (binding it into the attached scene).
+    """Registers an existing `DynamicTexture` under `name` (binding it into the attached scene at
+    texture slot `slot`, as `add`).
 
     Raises:
-      ValueError: for a duplicate `name` or out-of-range `slot`.
+      ValueError: for a duplicate `name`, an out-of-range `slot` or slot 0 of a scene uploaded from
+        a `Scene` (its reserved white texture); before anything is bound.
     """
     if name in self._by_name:
       raise ValueError(f"DynamicTextureBank already has a texture named {name!r}")
+    self._check_slot(slot)
     assigned = self._bind_slot(texture, slot)
     self._by_id[assigned] = texture
     self._by_name[name] = assigned
     return assigned
+
+  def _check_slot(self, slot: int | None) -> None:
+    """Raises ValueError for an explicit `slot` the attached scene cannot take: one outside its
+    textures, or slot 0 of a scene uploaded from a `Scene`, the white texture its upload reserves
+    (other sources, e.g. MuJoCo, keep their own texture ids: their 0 can be a texture)."""
+    scene = self._scene
+    if scene is None or slot is None:
+      return
+    if not 0 <= slot < len(scene.textures):
+      raise ValueError(f"texture slot {slot} out of range for scene with {len(scene.textures)} textures")
+    if slot == 0 and scene._texture_slots_by_source is not None:  # noqa: SLF001  # an uploaded Scene's map
+      raise ValueError(
+        "texture slot 0 of an uploaded Scene is its reserved white texture: bind the slot a material role reads, "
+        "gpu.tables['material.texture'][world, material, role], among gpu.texture_slots(texture_id) of the "
+        "SceneBuilder texture it was built from (or append with slot=None)"
+      )
 
   def _bind_slot(self, dyn: DynamicTexture, slot: int | None) -> int:
     """Inserts or replaces `dyn` in the attached `GpuScene`'s texture tables, returning its slot."""
@@ -702,8 +725,6 @@ class DynamicTextureBank[S]:
       scene.tex_size = wp.array(sizes, dtype=wp.vec2, device=scene.device)
       scene.tex_layout = wp.array(layouts, dtype=int, device=scene.device)
       return assigned
-    if not 0 <= slot < len(scene.textures):
-      raise ValueError(f"texture slot {slot} out of range for scene with {len(scene.textures)} textures")
     scene.textures[slot] = dyn.texture
     scene.texture_array = wp.array(scene.textures, dtype=wp.Texture2D, device=scene.device)
     sizes_arr = host_copy(scene.tex_size).copy()

@@ -229,7 +229,8 @@ def test_staging_pool_reuses_caps_oversized_and_clears(monkeypatch: pytest.Monke
 
 def test_mip_texture_srgb8_creates_single_cuda_tex_object(monkeypatch: pytest.MonkeyPatch) -> None:
   """`MipTexture2D(srgb8=True)` on CUDA creates the sRGB `CUtexObject` ONCE (with `CU_TRSF_SRGB`)
-  without invoking Warp's linear create-then-destroy path."""
+  without invoking Warp's linear create-then-destroy path, and releases it and its array through
+  Warp's own release (deferred by Warp during a CUDA graph capture)."""
   calls: list[tuple[str, int]] = []
 
   class _FakeDriver:
@@ -269,8 +270,14 @@ def test_mip_texture_srgb8_creates_single_cuda_tex_object(monkeypatch: pytest.Mo
     def __exit__(self, *_: object) -> None:
       return None
 
-  fake_dev = SimpleNamespace(is_cuda=True, context_guard=_NullGuard())
+  released: list[tuple[object, ...]] = []
+  core = SimpleNamespace(
+    wp_texture_object_destroy_device=lambda ctx, handle: released.append(("tex", ctx, handle)),
+    wp_texture_destroy_device=lambda ctx, handle, mipmapped: released.append(("array", ctx, handle, mipmapped)),
+  )
+  fake_dev = SimpleNamespace(is_cuda=True, context=0x77, context_guard=_NullGuard())
   monkeypatch.setattr(tex_uploader, "_driver", _FakeDriver)
+  monkeypatch.setattr(tex_uploader, "warp_runtime", lambda **_: SimpleNamespace(core=core))
   monkeypatch.setattr(tex_uploader, "stream_handle", lambda _s: 0)
   monkeypatch.setattr(wp, "get_stream", lambda _d: None)
 
@@ -288,8 +295,8 @@ def test_mip_texture_srgb8_creates_single_cuda_tex_object(monkeypatch: pytest.Mo
   assert (tex_creates[0][1] & tex_uploader._TRSF_SRGB) != 0
   assert tex._tex_handle == 0x9999
   tex.__del__()
-  assert ("cuTexObjectDestroy", 0x9999) in calls
-  assert ("cuMipmappedArrayDestroy", 0x1111) in calls
+  assert released == [("tex", 0x77, 0x9999), ("array", 0x77, 0x1111, True)]
+  assert not [c for c in calls if c[0] in ("cuTexObjectDestroy", "cuMipmappedArrayDestroy")]
 
 
 # ---------------------------------------------------------------------------------------------
