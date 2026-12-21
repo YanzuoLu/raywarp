@@ -62,25 +62,37 @@ def capabilities(  # noqa: PLR0913  # the upload's parts, keyword-only
     prepared_materials=_prepared_capabilities(scene, tables, plan=plan, plans=plans, rendered=rendered),
     has_alpha=bool(np.any((alpha > 0.0) & (alpha < 1.0))) or vertex_alpha,
     alpha_map=bool(np.any(tables.alpha_map[rendered_mats])),
-    has_spot=info.has_spot,
-    has_area_lights=info.has_area_lights,
-    visible_lights=info.visible_lights,
+    **light_capabilities(info, panel, rendered, has_light_linking=has_light_linking),
     uv_maps=bool(np.any(plan.own_uvs[rendered])),
     world_uv=bool(np.any(plans.world[rendered_mats])),
     physical_emission=True,
     transmissive=bool(np.any(inst.transmissive[rendered])),
     diffuse_roughness=bool(np.any(tables.derived.base_diffuse_roughness[rendered_mats] > 0.0)),
     clearcoat=bool(np.any(inst.coat[rendered] > 0.0)),
-    sun_disc=info.sun_disc,
-    has_ies=info.has_ies,
-    has_textured_lights=info.has_textured_lights,
-    has_light_linking=has_light_linking,
-    light_panels=bool(np.any(panel[rendered])),
     alpha_cutout=bool(np.any(tables.cutoff[rendered_mats] > 0.0)),
     vertex_colors=colored,
     unlit_emission=bool(np.any(inst.shading[rendered] & int(ShadingFlag.UNLIT | ShadingFlag.DISPLAY_EMISSION))),
     layers=_layer_use(tables, rendered_mats),
   )
+
+
+def light_capabilities(
+  info: LightInfo, panel: Column[np.bool_], rendered: Column[np.int32], *, has_light_linking: bool
+) -> dict[str, bool]:
+  """The `Capabilities` fields of the lights (`info`: what they use; `panel`: (n,) the instances
+  some light stands for; `rendered`: (k,) the rendered instances; `has_light_linking`: the scene
+  authors light / shadow linking masks): the upload's, and those `Renderer.update_lighting`
+  replaces."""
+  return {
+    "has_spot": info.has_spot,
+    "has_area_lights": info.has_area_lights,
+    "visible_lights": info.visible_lights,
+    "sun_disc": info.sun_disc,
+    "has_ies": info.has_ies,
+    "has_textured_lights": info.has_textured_lights,
+    "has_light_linking": has_light_linking,
+    "light_panels": bool(np.any(panel[rendered])),
+  }
 
 
 def _prepared_capabilities(

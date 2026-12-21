@@ -161,6 +161,23 @@ strength.assign(strength.numpy() * rng.uniform(0.5, 2.0, strength.shape).astype(
 ck.per_world["light.color"].assign(rng.uniform(0.7, 1.0, (NWORLD, nlight, 3)).astype(np.float32))
 ```
 
+A renderer can also replace the scene's explicit lights between frames (outside a graph capture),
+for every world at once: `update_lighting` takes the complete new set of `Light` records, each
+with a path of its own. The headlight, the ambient, the portals and the emissive panels stay. The
+renderer derives the lights as the upload does into a scene of its own (other renderers of the
+scene keep theirs). A declared per-world light table keeps each world's values of a light whose
+path stays, and a new light starts from its record. New values of the same lights (the same
+paths, kinds and shapes) are written in place, so captured graphs stay valid:
+
+```python
+# docs: skip (the page's later snippets keep its lights)
+ck.update_lighting(lights=[rw.Light.point((0.0, 0.0, 2.0), intensity=40.0, path="bulb")])
+```
+
+A light reads a texture of the uploaded scene that a light of the upload reads, or a bank
+texture: register its pixels, then name it by the id `DynamicTextureBank.bind_light_texture`
+returns. With a binding that supplies light tables (MuJoCo), the number of source lights stays.
+
 <!-- SHOWCASE: domain_randomisation/lights.webp (docs/assets/SHOTS.md) -->
 ![Per-world light strength, colour and position](assets/domain_randomisation/lights.webp)
 
@@ -441,8 +458,9 @@ re-computation and its reason):
 
 ## Known gaps
 
-- New meshes or lights at run time. A scene holds a fixed bank of meshes and lights (swap meshes
-  with `mesh=[...]` and switch lights with `light=["active"]`). Live runtime textures are supported
+- New meshes at run time. A scene holds a fixed bank of meshes (swap meshes with `mesh=[...]`);
+  lights are switched per world with `light=["active"]` and replaced for every world with
+  `Renderer.update_lighting`. Live runtime textures are supported
   via `rw.DynamicTexture` / `rw.DynamicTextureBank`, and runtime projected decals via
   `Renderer.set_decals(...)`.
 - Per-world non-uniform mesh scale. A uniform scale is pose data (write `instance.rot` as s R);

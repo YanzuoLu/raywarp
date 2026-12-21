@@ -163,6 +163,24 @@ class Baked:
     self.grid = None
     self.light_bvh = None
 
+  def relight(self, *, layout: bool) -> None:
+    """Follows new lights of the renderer (`Renderer.update_lighting`): the light grid rebuilds
+    and the GI volume re-bakes (`gi.Reason.SHARED`) on the next render; the Light BVH rebuilds
+    with a new light `layout` (other lights or tables), else it refits to the new values. Bumps
+    `generation` when a structure is dropped."""
+    dropped = self.grid is not None or self.gi is not None or (layout and self.light_bvh is not None)
+    self.grid = None
+    self.grid_built_for = ()
+    if layout:
+      self.light_bvh = None
+      self.bvh_built_for = ()
+      self._static_lights = None
+      self._relit.clear()
+      self._warned = frozenset()
+    self.drop_probes(gi_lib.Reason.SHARED)
+    if dropped:
+      self.generation += 1
+
   def mark_reset(self) -> None:
     """Marks that one or more worlds just reset their temporal state so the next eager `probes()`
     refreshes stale GI on Frame 0 instead of 1 frame later."""

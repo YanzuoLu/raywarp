@@ -7,13 +7,15 @@ mip level's `CUarray` handle (or CPU host pointer) once, and updates all mip lev
 texture or changing its `CUtexObject` handle (`_tex_handle`). Repeated `update()` calls perform
 zero host synchronisation and zero device allocations, making them safe inside CUDA graph capture.
 
-`DynamicTextureBank` manages a scene's dynamic textures and records their texture slot indices so
-static OptiX opacity micromap baking (`trace/omm_sources.py`) excludes them automatically.
+`DynamicTextureBank` manages the dynamic textures of an upload's scenes (`TextureGroup`) and records
+their texture slot indices so static OptiX opacity micromap baking (`trace/omm_sources.py`) excludes
+them automatically; lights read its textures through the host texture ids it binds.
 """
 
 from __future__ import annotations
 
 import ctypes
+import weakref
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, Literal, Protocol, cast, final
 
@@ -26,6 +28,7 @@ from raywarp._warp_compat import warp_runtime
 from raywarp.core.pipeline.platform.device import device_caps, host_copy, stream_handle
 from raywarp.core.pipeline.textures.formats import level_shapes
 from raywarp.core.pipeline.textures.uploader import Address, MipTexture2D, _srgb_object
+from raywarp.scene.model.types import TextureId
 
 if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray
@@ -712,22 +715,124 @@ class DynamicTexture:
 
 
 @final
+class TextureGroup:
+  """The GpuScenes of one upload that share their textures: the uploaded scene and the scenes
+  derived from it (`Renderer.register_mesh`'s upload again, `Renderer.update_lighting`'s own
+  scene). They share one dynamic texture registry (`DynamicTextureBank`: its slots, names and the
+  light textures it binds) and one current texture table, which every change publishes to every
+  live member (a new table, `texture_version` bumped). Members are held weakly (by `id`).
+
+  Attributes:
+    bank: the registry's bank (None: none made yet).
+    by_id, by_name: the registry's dynamic textures by slot and the slots by name.
+    light_textures: the host texture ids lights read through the registry
+      (`DynamicTextureBank.bind_light_texture`) -> their slots.
+  """
+
+  def __init__(self) -> None:
+    """No member yet."""
+    self._scenes: weakref.WeakValueDictionary[int, GpuScene] = weakref.WeakValueDictionary()
+    self.bank: DynamicTextureBank | None = None
+    self.by_id: dict[int, DynamicTexture] = {}
+    self.by_name: dict[str, int] = {}
+    self.light_textures: dict[int, int] = {}
+    # Tables a publish replaced, kept until the work enqueued before it ended (event; None: CPU).
+    self._retired: list[tuple[wp.Event | None, tuple[object, ...]]] = []
+
+  @staticmethod
+  def of(scene: GpuScene) -> TextureGroup:
+    """The group of `scene` (made with `scene` its first member when it has none)."""
+    group = scene.texture_group
+    if group is None:
+      group = TextureGroup()
+      group.attach(scene)
+    return group
+
+  def attach(self, scene: GpuScene) -> None:
+    """Makes `scene`, holding the group's current texture tables (derived from a member), a
+    member: it gets the group's bank and sees every later publish."""
+    scene.texture_group = self
+    scene.dynamic_textures = self.bank
+    self._scenes[id(scene)] = scene
+
+  def scene(self) -> GpuScene:
+    """A live member (they hold the same texture tables).
+
+    Raises:
+      RuntimeError: when no member is alive.
+    """
+    for scene in self._scenes.values():
+      return scene
+    raise RuntimeError("the scenes of this dynamic texture bank were all released")
+
+  def adopt(self, bank: DynamicTextureBank) -> None:
+    """Makes `bank` the group's bank on every member."""
+    self.bank = bank
+    for scene in list(self._scenes.values()):
+      scene.dynamic_textures = bank
+
+  def publish(self, slot: int | None, texture: DynamicTexture) -> int:
+    """Puts `texture` at `slot` (None: appended) of new texture tables made from the current ones
+    and makes them every member's, with the next `texture_version`; returns its slot. The tables
+    replaced stay alive until the device's current stream ends the work enqueued so far."""
+    scene = self.scene()
+    textures = list(scene.textures)
+    sizes = host_copy(scene.tex_size).reshape(-1, 2).copy()
+    layouts = host_copy(scene.tex_layout).reshape(-1).copy()
+    if slot is None:
+      slot = len(textures)
+      textures.append(texture.texture)
+      sizes = np.vstack([sizes, np.array([texture.size], np.float32)])
+      layouts = np.concatenate([layouts, np.array([texture.layout], np.int32)])
+    else:
+      textures[slot] = texture.texture
+      sizes[slot], layouts[slot] = texture.size, texture.layout
+    dev = scene.device
+    old = (scene.textures, scene.texture_array, scene.tex_size, scene.tex_layout, *self.by_id.values())
+    tables = (
+      textures,
+      wp.array(textures, dtype=wp.Texture2D, device=dev),
+      wp.array(sizes, dtype=wp.vec2, device=dev),
+      wp.array(layouts, dtype=int, device=dev),
+    )
+    members = list(self._scenes.values())
+    version = max(m.texture_version for m in members) + 1
+    for m in members:
+      m.textures, m.texture_array, m.tex_size, m.tex_layout = tables
+      m.texture_version = version
+    self._retired = [(e, kept) for e, kept in self._retired if e is not None and not e.is_complete]
+    self._retired.append((wp.record_event() if wp.get_device(dev).is_cuda else None, old))
+    return slot
+
+
+@final
 class DynamicTextureBank[S]:
   """Collection of `DynamicTexture` slots registered on a `GpuScene`.
 
-  Slots added or replaced through the bank update `GpuScene.textures`, `texture_array`, `tex_size`
-  and `tex_layout` in place (call before creating a `Renderer` when appending new slots; replacing
-  an existing slot's texture keeps the same slot id) and record their ids in `texture_ids` so
-  static OptiX OMM baking (`trace/omm_sources.py`) skips dynamic opacity textures automatically.
+  Slots added or replaced through the bank publish new `GpuScene.textures`, `texture_array`,
+  `tex_size` and `tex_layout` tables to every scene of the upload (the scene and those derived
+  from it: `TextureGroup`; the renderers reading them refresh on their next render; replacing an
+  existing slot's texture keeps the same slot id) and record their ids in `texture_ids` so static
+  OptiX OMM baking (`trace/omm_sources.py`) skips dynamic opacity textures automatically. A bank
+  made again on a scene of the same upload shares the registry. Lights read a bank texture through
+  the host texture id `bind_light_texture` returns.
   """
 
   def __init__(self, scene: GpuScene[S] | None = None) -> None:
-    """An empty dynamic texture bank, optionally attached to `scene`."""
-    self._scene: GpuScene[S] | None = scene
+    """An empty dynamic texture bank, optionally attached to `scene` (the registry of its upload:
+    the slots registered on it stay)."""
+    self._group: TextureGroup | None = None
     self._by_id: dict[int, DynamicTexture] = {}
     self._by_name: dict[str, int] = {}
     if scene is not None:
-      scene.dynamic_textures = self
+      self._group = TextureGroup.of(scene)
+      self._by_id, self._by_name = self._group.by_id, self._group.by_name
+      self._group.adopt(self)
+
+  @property
+  def _scene(self) -> GpuScene[S] | None:
+    """A scene of the bank's upload (None: an unattached bank)."""
+    return None if self._group is None else self._group.scene()
 
   @property
   def texture_ids(self) -> frozenset[int]:
@@ -780,7 +885,8 @@ class DynamicTextureBank[S]:
     if name in self._by_name:
       raise ValueError(f"DynamicTextureBank already has a texture named {name!r}")
     self._check_slot(slot)
-    dev = wp.get_device(self._scene.device if device is None and self._scene is not None else device)
+    scene = self._scene
+    dev = wp.get_device(scene.device if device is None and scene is not None else device)
     dyn = DynamicTexture(width, height, dtype=dtype, srgb=srgb, mipmaps=mipmaps, address=address, device=dev)
     assigned = self._bind_slot(dyn, slot)
     self._by_id[assigned] = dyn
@@ -803,6 +909,75 @@ class DynamicTextureBank[S]:
     self._by_name[name] = assigned
     return assigned
 
+  def replace(self, name: str, texture: DynamicTexture) -> None:
+    """Puts `texture` (e.g. of another size) in the slot of registered texture `name`, published as
+    `register` does; the slot, its name and a host texture id `bind_light_texture` gave it stay.
+
+    Raises:
+      KeyError: for a name not registered.
+      ValueError: for a texture of a light texture slot that a light cannot read
+        (`bind_light_texture`).
+    """
+    slot = self._by_name[name]
+    if slot in self._group_lights().values():
+      _check_light_texture(texture, self._scene)
+    self._bind_slot(texture, slot)
+    self._by_id[slot] = texture
+
+  def bind_light_texture(self, name: str, *, texture_id: TextureId | None = None) -> TextureId:
+    """Lets lights read registered texture `name` (linear RGB, not weighted, on the scene's device:
+    a light texture's RGB, its alpha unread) as host texture `texture_id` (`Light.texture`,
+    `Renderer.update_lighting`) of a scene uploaded from a `Scene`; returns the id.
+
+    `texture_id`: a host texture of the uploaded `Scene` whose pixels the upload built no light
+    slot of, or an id this registry gave; None: the slot's id when it has one, else a new one
+    (after the uploaded `Scene`'s textures, one per slot, for lights only). The same id and slot
+    bind again as they are; an id keeps its slot (update the texture in place, `replace` it, or
+    register another texture for another id). A slot the upload built for other materials cannot
+    be a light texture: register a light texture appended (`slot=None`).
+
+    Raises:
+      KeyError: for a name not registered.
+      ValueError: for an unattached bank, a scene not uploaded from a `Scene`, a texture a light
+        cannot read, a slot the upload built for something else than this light texture, an id
+        outside the uploaded `Scene`'s textures and this registry's, or an id bound to another
+        slot (by the upload or this registry).
+    """
+    slot = self._by_name[name]
+    scene = self._scene
+    host = None if scene is None else scene.host_lighting
+    if scene is None or host is None:
+      raise ValueError("bind_light_texture: a bank of a scene uploaded from a Scene (rw.upload) binds light textures")
+    _check_light_texture(self._by_id[slot], scene)
+    lights = self._group_lights()
+    upload = {s: t for t, s in host.light_textures.items()}
+    if slot in scene._texture_recipes and upload.get(slot) is None:  # noqa: SLF001  # an upload slot of another recipe
+      raise ValueError(
+        f"bind_light_texture: texture slot {slot} ({name!r}) holds another recipe of the upload: register a light "
+        "texture appended (slot=None)"
+      )
+    if texture_id is None:
+      own = next((t for t, s in lights.items() if s == slot), upload.get(slot))
+      if own is None:
+        own = light_texture_ids(host.ntexture, lights)
+        lights[own] = slot
+      return TextureId(own)
+    t = int(texture_id)
+    if not 0 <= t < host.ntexture and t not in lights:
+      raise ValueError(f"bind_light_texture: texture id {t} is neither a texture of the uploaded Scene nor one this bank gave")
+    bound = host.light_textures.get(t, lights.get(t))
+    if bound is not None and bound != slot:
+      raise ValueError(
+        f"bind_light_texture: texture id {t} reads texture slot {bound}: update that slot, or bind {name!r} under a new id"
+      )
+    if bound is None:
+      lights[t] = slot
+    return TextureId(t)
+
+  def _group_lights(self) -> dict[int, int]:
+    """The registry's light texture ids -> slots (empty for an unattached bank)."""
+    return {} if self._group is None else self._group.light_textures
+
   def _check_slot(self, slot: int | None) -> None:
     """Raises ValueError for an explicit `slot` the attached scene cannot take: one outside its
     textures, or slot 0 of a scene uploaded from a `Scene`, the white texture its upload reserves
@@ -820,30 +995,14 @@ class DynamicTextureBank[S]:
       )
 
   def _bind_slot(self, dyn: DynamicTexture, slot: int | None) -> int:
-    """Inserts or replaces `dyn` in the attached `GpuScene`'s texture tables, returning its slot."""
-    scene = self._scene
-    if scene is None:
+    """Puts `dyn` at `slot` (None: appended) of the upload's texture tables, published to its
+    scenes (`TextureGroup.publish`); returns its slot."""
+    if self._group is None:
       return len(self._by_id) if slot is None else slot
+    scene = self._group.scene()
     if dyn.device != scene.device:
       raise ValueError(f"DynamicTexture is on {dyn.device}, scene is on {scene.device}")
-    if slot is None:
-      assigned = len(scene.textures)
-      scene.textures.append(dyn.texture)
-      sizes = np.vstack([host_copy(scene.tex_size).reshape(-1, 2), np.array([dyn.size], dtype=np.float32)])
-      layouts = np.concatenate([host_copy(scene.tex_layout).reshape(-1), np.array([dyn.layout], dtype=np.int32)])
-      scene.texture_array = wp.array(scene.textures, dtype=wp.Texture2D, device=scene.device)
-      scene.tex_size = wp.array(sizes, dtype=wp.vec2, device=scene.device)
-      scene.tex_layout = wp.array(layouts, dtype=int, device=scene.device)
-      return assigned
-    scene.textures[slot] = dyn.texture
-    scene.texture_array = wp.array(scene.textures, dtype=wp.Texture2D, device=scene.device)
-    sizes_arr = host_copy(scene.tex_size).copy()
-    sizes_arr[slot] = dyn.size
-    scene.tex_size.assign(sizes_arr)
-    layouts_arr = host_copy(scene.tex_layout).copy()
-    layouts_arr[slot] = dyn.layout
-    scene.tex_layout.assign(layouts_arr)
-    return slot
+    return self._group.publish(slot, dyn)
 
   def update(
     self,
@@ -870,3 +1029,19 @@ class DynamicTextureBank[S]:
     """Updates multiple dynamic textures in one graph-capturable batch."""
     for key, src in sources.items():
       self[key].update(src, layout=layout, flip_y=flip_y, srgb_input=srgb_input)
+
+
+def _check_light_texture(texture: DynamicTexture, scene: GpuScene | None) -> None:
+  """Raises ValueError for a texture a light cannot read as its RGB (`bind_light_texture`): one
+  weighted, sRGB or of another layout than RGBA, or not on the scene's device."""
+  if texture.weighted or texture.srgb or texture.layout != TEX_LAYOUT_IDENTITY:
+    raise ValueError("a light texture is a linear RGBA DynamicTexture, not weighted (srgb=False, weighted=False)")
+  if scene is not None and texture.device != scene.device:
+    raise ValueError(f"the light texture is on {texture.device}, the scene on {scene.device}")
+
+
+def light_texture_ids(ntexture: int, lights: Mapping[int, int]) -> int:
+  """The host texture ids lights can name in a scene of `ntexture` uploaded textures whose
+  registry bound `lights` (`TextureGroup.light_textures`): the upload's, then the registry's
+  own, given in turn from `ntexture` (the next one to give)."""
+  return ntexture + sum(t >= ntexture for t in lights)

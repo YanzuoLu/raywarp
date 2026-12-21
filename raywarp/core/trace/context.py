@@ -257,6 +257,12 @@ class RendererTables:
     )
     return self.light_extras
 
+  def relight[S](self, scene: GpuScene[S]) -> None:
+    """The tables of the lights and suns of `scene`, the renderer's new scene
+    (`Renderer.update_lighting`): emitters, linking masks, portals, packed lights, sun discs."""
+    for name, value in _light_tables(scene).items():
+      setattr(self, name, value)
+
   @staticmethod
   def build[S](scene: GpuScene[S], layout: Layout, nworld: int) -> RendererTables:
     """The tables of `scene` under `layout` for `nworld` worlds (all rendered), all on the scene's
@@ -265,43 +271,6 @@ class RendererTables:
     n = max(scene.ninstance, 1)
     types = host_copy(scene.instance_type)[: len(scene.bound_radius)]
     twosided = scene.instance_twosided
-    emitter = np.full(n, -1, np.int32)
-    for light, inst in enumerate(scene.light_instance):
-      if 0 <= inst < n:
-        emitter[inst] = light
-    nlight = scene.nlight
-    nl = max(nlight, 1)
-    ll_host = np.full(nl, DEFAULT_LINK_MASK, dtype=np.uint64)
-    sl_host = np.full(nl, DEFAULT_LINK_MASK, dtype=np.uint64)
-    ill_host = np.full(n, DEFAULT_LINK_MASK, dtype=np.uint64)
-    isl_host = np.full(n, DEFAULT_LINK_MASK, dtype=np.uint64)
-    if scene.light_link_mask is not None and len(scene.light_link_mask):
-      k = min(len(scene.light_link_mask), nl)
-      ll_host[:k] = scene.light_link_mask[:k]
-    if scene.shadow_link_mask is not None and len(scene.shadow_link_mask):
-      k = min(len(scene.shadow_link_mask), nl)
-      sl_host[:k] = scene.shadow_link_mask[:k]
-    if scene.inst_light_link_mask is not None and len(scene.inst_light_link_mask):
-      k = min(len(scene.inst_light_link_mask), n)
-      ill_host[:k] = scene.inst_light_link_mask[:k]
-    if scene.inst_shadow_link_mask is not None and len(scene.inst_shadow_link_mask):
-      k = min(len(scene.inst_shadow_link_mask), n)
-      isl_host[:k] = scene.inst_shadow_link_mask[:k]
-    linking_active = scene.capabilities.has_light_linking
-    ll_dev = wp.array(ll_host, dtype=wp.uint64, device=device)
-    sl_dev = wp.array(sl_host, dtype=wp.uint64, device=device)
-    ill_dev = wp.array(ill_host, dtype=wp.uint64, device=device)
-    isl_dev = wp.array(isl_host, dtype=wp.uint64, device=device)
-    light_extras = build_light_extras(
-      device=device,
-      bvh=None,
-      textures=scene.texture_array,
-      light_link=ll_dev,
-      shadow_link=sl_dev,
-      inst_light_link=ill_dev,
-      inst_shadow_link=isl_dev,
-      linking_active=linking_active,
-    )
     return RendererTables(
       shadow_transmit=wp.zeros(n, dtype=wp.vec3, device=device),
       optics=wp.array(_optics_rows(scene.instance_optics, n), dtype=wp.vec4, device=device),
@@ -314,8 +283,7 @@ class RendererTables:
       if scene.segment_id is not None
       else wp.array(np.arange(max(scene.ninstance, 1)).astype(np.int32)[None], dtype=int, device=device),
       semantics=Semantics(instance_names(scene), scene.instance_labels, device=device),
-      emitter_light=_ints(device, emitter),
-      all_lights=(_ints(device, [0, nlight]), _ints(device, np.arange(max(nlight, 1)))),
+      **_light_tables(scene),
       dfg=ibl.dfg_texture(device),
       no_diffuse_source=wp.zeros(1, dtype=wp.vec2, device=device),
       material_shading=wp.array(scene.derive_inputs.shading, dtype=int, device=device),
@@ -325,21 +293,9 @@ class RendererTables:
       reach_limits=wp.array([reach.scene_limits(scene.bound_radius, scene.init_pose.pos, types)], dtype=wp.vec3, device=device),
       falloff_floor=falloff_floor_for_extent(scene_extent(scene.bound_radius, scene.init_pose.pos, types)),
       no_gi=gi_lib.empty_volume(device),
-      portals=upload_portals(scene.portals, device),
-      light_extras=light_extras,
-      _textures_ref=scene.texture_array,
-      light_link_dev=ll_dev,
-      shadow_link_dev=sl_dev,
-      inst_light_link_dev=ill_dev,
-      inst_shadow_link_dev=isl_dev,
-      linking_active=linking_active,
       no_view=wp.zeros(0, dtype=float, device=device),
       world_skip=wp.zeros(1, dtype=bool, device=device),
       launch_worlds=wp.zeros(0, dtype=int, device=device),
-      light_pack=LightPack(
-        nlight, scene.environment.suns, ies=scene.ies, visible=scene.light_visible, tex_ids=scene.light_tex_id, device=device
-      ),
-      sun_discs=sun_discs(scene.environment.suns, scene.environment.maps.scale.shape[0], device),
       mesh_used=scene.meshes.used_now(),
       grading=Grading(device, nworld),
     )
@@ -439,6 +395,54 @@ class FrameContext[S]:
   def nray(self) -> int:
     """Camera rays per world (every camera's pixels)."""
     return self.cameras.nray
+
+
+def _light_tables[S](scene: GpuScene[S]) -> dict[str, object]:
+  """The `RendererTables` fields of the lights and suns of `scene`."""
+  device = scene.device
+  n = max(scene.ninstance, 1)
+  emitter = np.full(n, -1, np.int32)
+  for light, inst in enumerate(scene.light_instance):
+    if 0 <= inst < n:
+      emitter[inst] = light
+  nlight = scene.nlight
+  links = {
+    "light_link_dev": (scene.light_link_mask, max(nlight, 1)),
+    "shadow_link_dev": (scene.shadow_link_mask, max(nlight, 1)),
+    "inst_light_link_dev": (scene.inst_light_link_mask, n),
+    "inst_shadow_link_dev": (scene.inst_shadow_link_mask, n),
+  }
+  out: dict[str, object] = {}
+  for name, (mask, size) in links.items():
+    host = np.full(size, DEFAULT_LINK_MASK, dtype=np.uint64)
+    if mask is not None and len(mask):
+      k = min(len(mask), size)
+      host[:k] = mask[:k]
+    out[name] = wp.array(host, dtype=wp.uint64, device=device)
+  linking_active = scene.capabilities.has_light_linking
+  return {
+    **out,
+    "emitter_light": _ints(device, emitter),
+    "all_lights": (_ints(device, [0, nlight]), _ints(device, np.arange(max(nlight, 1)))),
+    "portals": upload_portals(scene.portals, device),
+    "linking_active": linking_active,
+    "_bvh_ref": None,
+    "_textures_ref": scene.texture_array,
+    "light_extras": build_light_extras(
+      device=device,
+      bvh=None,
+      textures=scene.texture_array,
+      light_link=out["light_link_dev"],
+      shadow_link=out["shadow_link_dev"],
+      inst_light_link=out["inst_light_link_dev"],
+      inst_shadow_link=out["inst_shadow_link_dev"],
+      linking_active=linking_active,
+    ),
+    "light_pack": LightPack(
+      nlight, scene.environment.suns, ies=scene.ies, visible=scene.light_visible, tex_ids=scene.light_tex_id, device=device
+    ),
+    "sun_discs": sun_discs(scene.environment.suns, scene.environment.maps.scale.shape[0], device),
+  }
 
 
 def _ints(device: wp.DeviceLike, values: AnyHostArray | list[int]) -> wp.array[int, [int]]:

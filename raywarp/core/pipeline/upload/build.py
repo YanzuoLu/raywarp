@@ -40,13 +40,14 @@ from raywarp.core.pipeline.gpu_scene.gpu_scene import (
   GpuEnvironment,
   GpuHeadlight,
   GpuScene,
+  HostLighting,
   LayerTables,
   Meshes,
   MeshInstances,
 )
 from raywarp.core.pipeline.gpu_scene.writable import WritableAsset, WritableSource
 from raywarp.core.pipeline.platform import bake_cache
-from raywarp.core.pipeline.textures.pool import ONE, Channel
+from raywarp.core.pipeline.textures.pool import ONE, Channel, Recipe
 from raywarp.core.pipeline.upload import environment as env_upload
 from raywarp.core.pipeline.upload import lights as light_upload
 from raywarp.core.pipeline.upload import mesh_lod as mesh_lod_upload
@@ -60,6 +61,7 @@ from raywarp.core.pipeline.upload.uv_plans import UvPlans, uv_plans
 from raywarp.core.shade.lights.ies import IesLights
 from raywarp.core.shade.lights.portals import HostPortals
 from raywarp.scene.lighting import emissive
+from raywarp.scene.model.lights import Lights
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.types import Column, InstanceFlags, LightKind, Rows, TextureId
@@ -295,8 +297,8 @@ def _layer_tables(scene: Scene, tables: PreparedMaterials, shapes: _Shapes, caps
 
 
 @dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
-class _SceneLights:
-  """The lights of a host scene on the GPU side, and its environment (`_scene_lights`).
+class SceneLights:
+  """The lights of a host scene on the GPU side, and its environment (`scene_lights`).
 
   Attributes:
     environment: the environment maps and the constant ambient.
@@ -309,6 +311,9 @@ class _SceneLights:
       (`light_upload.visible_lights`).
     is_panel: (ninstance,) the instances some light stands for.
     ies: the lights' IES profiles.
+    portals: the portal lights.
+    host_tex_ids: (nemitter,) the host texture of each emitter (-1: none).
+    emitter_indices: (nemitter,) the host light of each emitter.
   """
 
   environment: GpuEnvironment
@@ -327,11 +332,20 @@ class _SceneLights:
 
 def _scene_lights(
   scene: Scene, report: LoadReport, *, ninstance: int, options: SceneOptions, device: wp.Device
-) -> _SceneLights:
+) -> SceneLights:
   """The environment (with its suns, shaded after the emitters), the display lights and the
   light tables of `scene` (`lights.py`, `environment.py`)."""
   environment = env_upload.environment(scene, report, env_sun=options.env_sun, env_lobes=options.env_lobes, device=device)
-  derived = light_upload.derive_lights(scene.lights)
+  return scene_lights(scene.lights, environment, report, ninstance=ninstance, device=device)
+
+
+def scene_lights(
+  lights: Lights, environment: GpuEnvironment, report: LoadReport, *, ninstance: int, device: wp.Device
+) -> SceneLights:
+  """The display lights and the light tables of host `lights` (`lights.py`) beside `environment`
+  (its suns shaded after the emitters) in a scene of `ninstance` instances: the upload's, and
+  `Renderer.update_lighting`'s (`relight.py`)."""
+  derived = light_upload.derive_lights(lights)
   kind = np.asarray(derived.kind, np.int64)
   emitter_mask = (
     (kind != int(LightKind.CAMERA)) & (kind != int(LightKind.AMBIENT)) & (kind != int(LightKind.PORTAL))
@@ -352,7 +366,7 @@ def _scene_lights(
     slots[k] = bake_cache.register_array(
       wp.array(host_v, dtype=light_upload.DTYPES[k], device=device), bake_cache.array_digest(host_v)
     )
-  return _SceneLights(
+  return SceneLights(
     environment=environment,
     headlight=display.headlight,
     nlight=nlight,
@@ -424,7 +438,7 @@ class _Parts:
   plans: UvPlans
   shapes: _Shapes
   rendered: Column[np.int32]
-  lights: _SceneLights
+  lights: SceneLights
   tables: PreparedMaterials
 
 
@@ -468,7 +482,7 @@ def _upload_parts(
 
 
 def _extract_light_linking(
-  scene: Scene, lit: _SceneLights, ninstance: int
+  scene: Scene, lit: SceneLights, ninstance: int
 ) -> tuple[
   bool,
   np.ndarray[[int], np.dtype[np.uint64]] | None,
@@ -554,15 +568,18 @@ def _upload[S](
   inst_mats = instance_materials(scene, tables)
   cams = env_upload.cameras(scene, report)
   pool = tables.pool
-  light_tex_id = np.full(max(lit.nlight, 1), -1, np.int32)
-  need_pool_finish = False
-  for i, h_tid in enumerate(lit.host_tex_ids.tolist()):
-    if h_tid >= 0:
-      tid = TextureId(int(h_tid))
-      light_tex_id[i] = pool.get((Channel(tid, 0), Channel(tid, 1), Channel(tid, 2), ONE), color=True, hdr=True)
-      need_pool_finish = True
-  if need_pool_finish:
+  light_tex_id = light_textures(lit, lambda t: pool.get(light_recipe(t), color=True, hdr=True))
+  if np.any(light_tex_id >= 0):
     pool.finish()
+  host_lighting = HostLighting(
+    lights=scene.lights,
+    light_textures={
+      t: slot
+      for t in range(len(scene.textures))
+      if (slot := pool.find(light_recipe(TextureId(t)), color=True, hdr=True)) is not None
+    },
+    ntexture=len(scene.textures),
+  )
 
   has_light_linking, light_link_mask, shadow_link_mask, inst_light_link_mask, inst_shadow_link_mask = _extract_light_linking(
     scene, lit, n
@@ -646,4 +663,20 @@ def _upload[S](
     shadow_link_mask=shadow_link_mask,
     inst_light_link_mask=inst_light_link_mask,
     inst_shadow_link_mask=inst_shadow_link_mask,
+    host_lighting=host_lighting,
   )
+
+
+def light_recipe(texture: TextureId) -> Recipe:
+  """The texture recipe a light reading host `texture` samples (its RGB, opaque)."""
+  return (Channel(texture, 0), Channel(texture, 1), Channel(texture, 2), ONE)
+
+
+def light_textures(lit: SceneLights, slot: Callable[[TextureId], int]) -> Column[np.int32]:
+  """(max(nlight, 1),) the texture slot each emitter samples (`slot` of its host texture; -1:
+  none, and for the environment suns)."""
+  out = np.full(max(lit.nlight, 1), -1, np.int32)
+  for i, texture in enumerate(lit.host_tex_ids.tolist()):
+    if texture >= 0:
+      out[i] = slot(TextureId(int(texture)))
+  return out

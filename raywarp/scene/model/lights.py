@@ -146,7 +146,9 @@ class Light:
       no geometry, so a renderer shows them only when asked; a dome is the background whatever
       this, a distant light has no surface in view). Area lights only (rect, disk, sphere,
       cylinder with a size).
-    texture: RectLight texture (not rendered: dropped at upload).
+    texture: the host texture whose RGB the light's emission reads (a textured rect light; -1:
+      none), a texture of the scene or, for `Renderer.update_lighting`, an id
+      `DynamicTextureBank.bind_light_texture` gave.
     xform: (3, 4) orthonormal world frame (emits along local -Z).
     body: name of the rigid body the light moves with (None: static), resolved by the builder.
     instance: the emissive instance this light stands for (`scene.lighting.emissive`), NO_INSTANCE

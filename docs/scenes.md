@@ -618,6 +618,13 @@ bank.update("screen", frame_u8)  # in-place GPU copy + mipmaps, graph-safe
 assert bank.slot_of("screen") == slot and dyn.num_mip_levels >= 1
 ```
 
+The scenes of one upload share their textures: a scene a renderer derives from it (with
+`Renderer.update_lighting` or `register_mesh`) and a bank made again on any of them reach the same
+slots, and every change publishes new texture tables to all of them. A light reads a bank texture
+(linear RGB, not weighted) through a host texture id: `bank.bind_light_texture("screen")` gives
+one after the scene's own textures (or binds a texture id given, of the scene or the bank), for
+`Light.texture`; `bank.replace(name, texture)` puts a texture of another size in the same slot.
+
 An update writes the whole texture of its slot as given: it does not derive the roles the
 upload made from a host texture. A texture can have several slots (several roles, packed
 occlusion / roughness / metalness, alpha-weighted color mips) or none (`()`: not read, folded

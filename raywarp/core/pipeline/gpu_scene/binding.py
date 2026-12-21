@@ -271,6 +271,13 @@ class Binding[S](abc.ABC):
     """(ninstance,) bool: the instances the simulator moves (or poses) per world."""
     return np.ones(ninstance, bool)
 
+  def light_slots(self) -> frozenset[str]:
+    """The light tables ("light.*" slots) the binding supplies, by the scene's source lights
+    (`GpuScene.source_lights`): their count and columns are the binding's (`Renderer.
+    update_lighting` keeps them). Default: the light slots of `slots(None)`; a binding supplying
+    others per call (from `sim`) adds them."""
+    return frozenset(k for k, v in self.slots(None).items() if k.startswith("light.") and v is not None)
+
   def moving_lights(self) -> tuple[int, ...]:
     """The lights the simulator moves (a light on a moving body): the Renderer warns when one is
     not declared dynamic (`PerWorld.dynamic_lights`), which re-lights the GI on every move.

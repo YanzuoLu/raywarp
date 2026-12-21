@@ -438,12 +438,8 @@ class TexturePool:
     named = [ch.texture for ch in recipe if ch.texture >= 0]
     if coverage is not None and coverage.channel.texture >= 0:
       named.append(coverage.channel.texture)
-    a, b, c, d = (self._channel(ch) for ch in recipe)
-    recipe = (a, b, c, d)
-    if coverage is not None:
-      coverage = coverage._replace(channel=self._channel(coverage.channel))
-    hdr = hdr and color and any(not self._as_is(ch.texture) for ch in recipe if ch.texture >= 0)
-    key = (recipe, color, coverage, hdr, normal)
+    key = self._key(recipe, color=color, coverage=coverage, hdr=hdr, normal=normal)
+    recipe, _, coverage, hdr, _ = key
     if key not in self._keys:
       self._keys[key] = len(self.textures) + len(self._pending)
       self._pending.append(_Request(recipe, color, red_range, coverage, hdr, normal))
@@ -455,6 +451,22 @@ class TexturePool:
     for t in named:
       self._slots_by_source[t].add(self._keys[key])
     return self._keys[key]
+
+  def find(
+    self, recipe: Recipe, *, color: bool, coverage: Coverage | None = None, hdr: bool = False, normal: bool = False
+  ) -> int | None:
+    """Core texture id `get` returned for the same request (None: no such request)."""
+    return self._keys.get(self._key(recipe, color=color, coverage=coverage, hdr=hdr, normal=normal))
+
+  def _key(self, recipe: Recipe, *, color: bool, coverage: Coverage | None, hdr: bool, normal: bool) -> RecipeKey:
+    """The key of a request: its channels and coverage reading their host texture's source
+    (`_sources`), `hdr` only where a color source is converted."""
+    a, b, c, d = (self._channel(ch) for ch in recipe)
+    recipe = (a, b, c, d)
+    if coverage is not None:
+      coverage = coverage._replace(channel=self._channel(coverage.channel))
+    hdr = hdr and color and any(not self._as_is(ch.texture) for ch in recipe if ch.texture >= 0)
+    return (recipe, color, coverage, hdr, normal)
 
   def slots_by_source(self) -> tuple[tuple[int, ...], ...]:
     """Per host texture (row of the scene's textures), the core ids `get` returned for requests

@@ -228,6 +228,11 @@ class MjwBinding(Binding[mjw.Data]):
     return RowsSource(sim.geom_xpos, sim.geom_xmat, cached[1])
 
   @override
+  def light_slots(self) -> frozenset[str]:
+    """The model's light tables and the light poses of the data ("light.pos", "light.dir")."""
+    return super().light_slots() | frozenset(k for k in DATA_SLOTS if k.startswith("light."))
+
+  @override
   def slots(self, sim: mjw.Data | None) -> Slots:
     """`m`'s tables and, with `sim`, its pose arrays (K-row tables: their nworld-row tilings,
     written by `write_tables`)."""

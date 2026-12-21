@@ -209,7 +209,7 @@ def absent_slots(*, nworld: int, nlight: int, ninstance: int, nmaterial: int, de
   bit, visible, no layer, no cut-out, mesh UVs) per instance / material / light, so that a build
   compiling a reader in (a scene-free tier build, `core/build/variants/tiers.py`) reads the neutral
   value of every instance and material the scene has."""
-  n, ni, nm = max(nlight, 1), max(ninstance, 1), max(nmaterial, 1)
+  ni, nm = max(ninstance, 1), max(nmaterial, 1)
   return {
     "instance.shading": wp.zeros((1, ni), dtype=int, device=device),
     "instance.visible": wp.ones((1, ni), dtype=int, device=device),
@@ -224,14 +224,22 @@ def absent_slots(*, nworld: int, nlight: int, ninstance: int, nmaterial: int, de
     "material.coat_eta": wp.full((1, nm), 1.5, dtype=float, device=device),
     "material.alpha_cutoff": wp.zeros((1, nm), dtype=float, device=device),
     "material.uv_world": wp.zeros((1, nm), dtype=uv_xform, device=device),
+    **absent_light_slots(nlight=nlight, device=device),
+    "camera.pos": wp.zeros((nworld, 1), dtype=wp.vec3, device=device),
+    "camera.rot": wp.zeros((nworld, 1), dtype=wp.mat33, device=device),
+    "flex.vert": wp.zeros((nworld, 0), dtype=wp.vec3, device=device),
+  }
+
+
+def absent_light_slots(*, nlight: int, device: wp.Device) -> Slots:
+  """The light placeholders of `absent_slots` for `nlight` lights."""
+  n = max(nlight, 1)
+  return {
     "light.cone_inner": wp.full((1, n), SPOT_INNER_FRACTION, dtype=float, device=device),
     "light.attenuation": wp.array(np.tile([1.0, 0.0, 0.0], (1, n, 1)).astype(np.float32), dtype=wp.vec3, device=device),
     "light.shape": wp.zeros((1, n), dtype=int, device=device),
     "light.axis": wp.array(np.tile([1.0, 0.0, 0.0], (1, n, 1)).astype(np.float32), dtype=wp.vec3, device=device),
     "light.size": wp.zeros((1, n), dtype=wp.vec2, device=device),
-    "camera.pos": wp.zeros((nworld, 1), dtype=wp.vec3, device=device),
-    "camera.rot": wp.zeros((nworld, 1), dtype=wp.mat33, device=device),
-    "flex.vert": wp.zeros((nworld, 0), dtype=wp.vec3, device=device),
   }
 
 
@@ -741,6 +749,11 @@ class PerWorldTables:
     are, K rows (1 < K < nworld: MuJoCo Warp's batched model) tiled as world % K, as the
     kernels read them; more rows than worlds would discard authored worlds, none leaves a world
     without values (both raise, before any read-back)."""
+    values = self._row_values(base, extra_texture_role=extra_texture_role)
+    return wp.array(np.ascontiguousarray(values), dtype=base.dtype, device=base.device)
+
+  def _row_values(self, base: AnyDeviceArray, *, extra_texture_role: bool = False) -> AnyHostArray:
+    """The host values of `_rows`."""
     if not 0 < base.shape[0] <= self.nworld:
       raise ValueError(f"per-world source needs 1 to {self.nworld} world rows; got {base.shape[0]}")
     values = host_copy(base)
@@ -755,7 +768,26 @@ class PerWorldTables:
       values = expanded
     if values.shape[0] != self.nworld:
       values = values[np.arange(self.nworld) % values.shape[0]]
-    return wp.array(np.ascontiguousarray(values), dtype=base.dtype, device=base.device)
+    return values
+
+  def relight(self, scene: GpuScene, slots: Slots, source: np.ndarray[[int], np.dtype[np.int32]]) -> None:
+    """Follows a renderer's new lights (`Renderer.update_lighting`; `scene` its new scene): each
+    declared light table keeps the worlds' values of the lights that continue (`source`: (new
+    lights,) the old light each new one continues, -1 for a new one) and starts the new lights
+    from their values in `slots` (the new scene's, over the placeholders), in place when its shape
+    stays (a bound table stays bound); the panel switch is the new scene's."""
+    kept = np.flatnonzero(source >= 0)
+    for field, table in list(self.overrides.items()):
+      if not field.startswith("light."):
+        continue
+      values = self._row_values(slots[field])
+      values[:, kept] = host_copy(table)[:, source[kept]]
+      if values.shape[:2] == tuple(table.shape):
+        table.assign(np.ascontiguousarray(values))
+      else:
+        self.overrides[field] = wp.array(np.ascontiguousarray(values), dtype=table.dtype, device=table.device)
+    self.panels_off = _panels_off(scene)
+    self._bump_version()
 
   def ranges(self) -> list[Range]:
     """The ranges the validation checks: the derived fields' (`DerivedTables.ranges`) and every

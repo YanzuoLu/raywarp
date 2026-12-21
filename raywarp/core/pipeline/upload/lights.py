@@ -589,11 +589,12 @@ DTYPES: Final = {
 }
 
 
+# The counters of `report_lights` (dropped attributes).
+REPORTED: Final = ("gpu.light.shaping_focus", "gpu.light.diffuse_specular_multipliers")
+
+
 def report_lights(lights: DerivedLights, report: LoadReport) -> None:
-  """Counts the light attributes `light_arrays` does not render."""
+  """Counts the light attributes `light_arrays` does not render (`REPORTED`)."""
   multipliers = (np.asarray(lights.diffuse) != 1.0) | (np.asarray(lights.specular) != 1.0)
-  for name, mask in (
-    ("gpu.light.shaping_focus", np.asarray(lights.focus) > 0.0),
-    ("gpu.light.diffuse_specular_multipliers", multipliers),
-  ):
+  for name, mask in zip(REPORTED, (np.asarray(lights.focus) > 0.0, multipliers), strict=True):
     report_mask(report.drop, name, mask, example=lambda i: lights.paths[i])

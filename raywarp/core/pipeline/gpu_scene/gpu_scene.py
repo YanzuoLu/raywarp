@@ -62,10 +62,11 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.derive.fields import DeriveInputs
   from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots
   from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes
-  from raywarp.core.pipeline.textures.dynamic import DynamicTextureBank
+  from raywarp.core.pipeline.textures.dynamic import DynamicTextureBank, TextureGroup
   from raywarp.core.pipeline.textures.pool import RecipeKey
   from raywarp.core.pipeline.upload.optics import OpticsInputs
   from raywarp.core.shade.materials.material import SurfaceExt
+  from raywarp.scene.model.lights import Lights
   from raywarp.settings.fields import OutputKind
 
 
@@ -992,6 +993,26 @@ class GpuEnvironment:
 
 
 @final
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class HostLighting:
+  """What the lights of a scene uploaded from a `Scene` were derived from, for
+  `Renderer.update_lighting` to derive new ones the same way (`upload/relight.py`). Host
+  descriptions only (no texels).
+
+  Attributes:
+    lights: the host light table of the lights shaded (`Scene.lights` as uploaded: the authored
+      lights, the display rows and the emissive instances' lights).
+    light_textures: host texture -> the texture slot a light reading it samples (the upload's
+      light recipe), for the host textures the upload built one of.
+    ntexture: the host textures of the uploaded `Scene` (what a light's texture id indexes).
+  """
+
+  lights: Lights
+  light_textures: dict[int, int]
+  ntexture: int
+
+
+@final
 @dataclasses.dataclass(kw_only=True)
 class GpuScene[S]:
   """GPU scene of one source model (see the module docstring).
@@ -1061,6 +1082,10 @@ class GpuScene[S]:
     _texture_recipes: texture slot -> the (recipe, color, coverage, hdr, normal) the upload's
       texture pool built it from (`TexturePool.recipes`), to rebuild a slot's texels from new
       host images; empty for a source not uploaded from a `Scene`. Host descriptions only.
+    host_lighting: what the lights were derived from (`HostLighting`); None for a source not
+      uploaded from a `Scene` (e.g. MuJoCo).
+    texture_group: the scenes sharing this one's textures (`textures.dynamic.TextureGroup`: its
+      upload's; None before a dynamic texture bank or a scene derived from it).
   """
 
   device: wp.Device
@@ -1112,6 +1137,8 @@ class GpuScene[S]:
   texture_version: int = 0
   _texture_slots_by_source: tuple[tuple[int, ...], ...] | None = None
   _texture_recipes: dict[int, RecipeKey] = dataclasses.field(default_factory=dict)
+  host_lighting: HostLighting | None = None
+  texture_group: TextureGroup | None = None
   # What a scene with writable meshes was uploaded from (`Renderer.register_mesh`; None: without).
   source: WritableSource | None = None
 

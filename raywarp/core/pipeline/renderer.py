@@ -39,15 +39,17 @@ from raywarp.core.pipeline.gpu_scene import binding as bind
 from raywarp.core.pipeline.gpu_scene.binding import SLOTS, Slots
 from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes, Manifest
 from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, GpuScene, shadow_casters
-from raywarp.core.pipeline.platform import tuning
+from raywarp.core.pipeline.platform import bake_cache, tuning
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
+from raywarp.core.pipeline.textures.dynamic import TextureGroup
 from raywarp.core.pipeline.upload import build as upload_lib
+from raywarp.core.pipeline.upload import relight
 from raywarp.core.pipeline.upload import writable as writable_upload
 from raywarp.core.pipeline.warmup import CompileStatus
 from raywarp.core.pipeline.worlds import sharing
 from raywarp.core.pipeline.worlds.active import ActiveWorlds
 from raywarp.core.pipeline.worlds.optics import switched_instances
-from raywarp.core.pipeline.worlds.tables import Defaults, PerWorldTables, absent_slots
+from raywarp.core.pipeline.worlds.tables import Defaults, PerWorldTables, absent_light_slots, absent_slots
 from raywarp.core.pipeline.worlds.watch import Watch, watched
 from raywarp.core.post import decals as decals_lib
 from raywarp.core.post.aa import taa as taa_lib
@@ -78,9 +80,12 @@ if TYPE_CHECKING:
   from pathlib import Path
 
   from raywarp._base.dims import AnyDeviceArray
+  from raywarp.core.build.variants.resolve import Resolution
+  from raywarp.core.kernels.abi.features import Features
   from raywarp.core.post.exposure.auto import AutoExposure
   from raywarp.core.trace.backend import TraceBackend
   from raywarp.core.trace.optix.wavefront import WavefrontRenderer
+  from raywarp.scene.model.lights import Light
 
 # Display-relative colours kept per renderer (`_display_linear`: background and fog colours by
 # tone mapper): a dataset generator cycling a few dozen keeps every one; 12 B each.
@@ -142,8 +147,9 @@ module_hash.install()
 
 def _carry_textures(old: GpuScene, new: GpuScene) -> None:
   """Makes `new` (`old` uploaded again with an asset added: the same materials) read `old`'s
-  textures: its texture tables (dynamic slots included) and dynamic texture bank, attached to
-  `new`; the textures uploaded again are dropped.
+  textures: its texture tables (dynamic slots included), a member of its upload's group
+  (`TextureGroup`: its dynamic texture bank and later tables); the textures uploaded again are
+  dropped.
 
   Raises:
     RuntimeError: when `new` holds more textures than `old` (not the same materials).
@@ -152,10 +158,7 @@ def _carry_textures(old: GpuScene, new: GpuScene) -> None:
     raise RuntimeError(f"register_mesh: the scene uploaded again has {len(new.textures)} textures, the old {len(old.textures)}")
   new.textures, new.texture_array, new.tex_size, new.tex_layout = old.textures, old.texture_array, old.tex_size, old.tex_layout
   new.texture_version = old.texture_version
-  bank = old.dynamic_textures
-  if bank is not None:
-    bank._scene = new  # noqa: SLF001  # the bank writes the scene's texture tables: now `new`'s
-    new.dynamic_textures = bank
+  TextureGroup.of(old).attach(new)
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -168,6 +171,8 @@ class _KeptState:
     overrides: declared per-world field -> its table.
     outputs: the output arrays (bound again).
     reach_limits: (1, 3) the reach limits (`set_reach_limits`).
+    lights: the explicit lights `update_lighting` gave last (None: the scene's), and the
+      dynamic lights (`PerWorld.dynamic_lights`) as it left them.
   """
 
   geometry: list[MeshUpdate]
@@ -176,6 +181,8 @@ class _KeptState:
   overrides: dict[str, np.ndarray]
   outputs: dict[str, AnyDeviceArray]
   reach_limits: np.ndarray
+  lights: tuple[Light, ...] | None
+  dynamic_lights: tuple[int, ...]
 
 
 class Renderer[S](RendererControls[S]):
@@ -278,6 +285,13 @@ class Renderer[S](RendererControls[S]):
     self.per_world_fields = frozenset(per_world.fields()) if per_world is not None else frozenset()
     self._has_per_world_gi = any(gi_lib.gi_slot(name) for name in self.per_world_fields)
     self._dynamic_lights = per_world.light_ids(scene.source_lights) if per_world is not None else ()
+    # `update_lighting`: the scene has light tables of this renderer's own, written in place (its
+    # lights are packed every frame), and the lights it was given last.
+    self._own_lighting = False
+    self._given_lights: tuple[Light, ...] | None = None
+    # The binding's light tables seen in calls (`_check_bound_lights`) and the arrays checked.
+    self._bound_lights: set[str] = set()
+    self._bound_checked: dict[str, AnyDeviceArray] = {}
     self._per_world_decl = per_world
     self._backend: TraceBackend = SoftwareBackend()
     self._closed = False
@@ -777,6 +791,27 @@ class Renderer[S](RendererControls[S]):
     t.derived.derive(lambda: t.instance_material(self.scene, sim))
     t.write_optics(self.scene, sim, self.settings.shadows.translucent)
 
+  def _check_bound_lights(self, slots: Slots) -> None:
+    """Checks the light tables the binding supplies this call (the "light.*" slots that are not
+    the scene's own) against the source lights, once per array (host only), and adds their
+    names to those `update_lighting` keeps the count of (`Binding.light_slots`).
+
+    Raises:
+      ValueError: for a table of another light count.
+    """
+    own = self.scene.tables
+    for name, table in slots.items():
+      if not name.startswith("light.") or table is own.get(name) or table is self._per_world.panels_off:
+        continue
+      if self._bound_checked.get(name) is table:
+        continue
+      if table.shape[1] != self.scene.source_lights:
+        raise ValueError(
+          f"the binding's {name} holds {table.shape[1]} lights, the scene {self.scene.source_lights} source lights"
+        )
+      self._bound_checked[name] = table
+      self._bound_lights.add(name)
+
   def _check_sim(self, sim: S | None) -> None:
     """Raises ValueError when `sim` has another world count than the renderer."""
     nworld = self.scene.binding.nworld(sim)
@@ -871,11 +906,7 @@ class Renderer[S](RendererControls[S]):
       dev,
       casters=int(casters.sum()) + len(self.scene.environment.suns),  # the suns cast shadows
     )
-    self.features, self._params, self._build = resolved.effective, resolved.params, resolved.features
-    if self._decals_active() and self._build.out_word != 0:
-      self._build = dataclasses.replace(self._build, out_word=self._buffers.layout.word)
-    self._relight = resolved.relight
-    self._camera_model = resolved.camera
+    self._adopt(resolved)
     self._arm_casters(casters)
     self._configure_order()
     # The tables the kernels read: the build's.
@@ -926,6 +957,28 @@ class Renderer[S](RendererControls[S]):
       self._exposure_locked = False
     self._sync_skip_display()
     self._backend.configure(self.context())
+
+  def _adopt(self, resolved: Resolution) -> None:
+    """Takes the Features, Params, kernel build, relight build and camera model of `resolved`."""
+    self.features, self._params, self._build = resolved.effective, resolved.params, self._built(resolved.features)
+    self._relight = resolved.relight
+    self._camera_model = resolved.camera
+
+  def _built(self, features: Features) -> Features:
+    """The kernels' build of resolved `features` (the decals' output word)."""
+    if self._decals_active() and features.out_word != 0:
+      return dataclasses.replace(features, out_word=self._buffers.layout.word)
+    return features
+
+  def _same_resolution(self, resolved: Resolution) -> bool:
+    """Whether `resolved` holds the renderer's Features, kernel build, relight build and camera
+    model."""
+    return (
+      resolved.effective == self.features
+      and self._built(resolved.features) == self._build
+      and resolved.relight == self._relight
+      and resolved.camera == self._camera_model
+    )
 
   def _report_material_limits(self) -> None:
     """Records in the scene's load report (once per entry) what the resolved configuration drops
@@ -1262,6 +1315,113 @@ class Renderer[S](RendererControls[S]):
     if dirty or not follows:
       self.reset_history()
 
+  def update_lighting(self, *, lights: Sequence[Light] | None = None) -> None:
+    """Replaces the scene's explicit physical lights for this renderer's next renders, on the
+    current stream, outside a graph capture: `lights` is the complete new set of them (`Light`
+    records of kind DISTANT, SPHERE, RECT, DISK or CYLINDER without an instance, each of its own
+    path; empty: none), None keeps them. The camera headlight, the ambient, the portals and the
+    emissive instances' lights stay, after the new lights. Only for a scene uploaded from a `Scene`.
+
+    The renderer derives the lights as the upload does (`upload/relight.py`) into a scene of its
+    own (`self.scene`; the scene it was given, which other renderers can share, keeps its lights;
+    both keep sharing their textures and dynamic texture bank: `TextureGroup`) and replaces what
+    depends on
+    them: the light tables and their placeholders, the light linking masks (each light that
+    stays keeps its own), the potential shadow casters, the packed lights, the light grid / BVH,
+    the GI probes (re-baked), the shadow output's light, the dynamic lights (`PerWorld.
+    dynamic_lights`, the lights that stay) and the Features the lights decide (their kernels
+    compile as for `update_settings`); the temporal history restarts. The acceleration
+    structures, cameras, writable meshes, textures, materials and other per-world tables stay. A
+    declared per-world light table keeps each world's values of the lights that stay (a kept row,
+    an explicit light of the same path) and starts the new lights from their records: write the
+    sample's values after the call.
+
+    New lights of the same layout as the renderer's own tables (the tables, kinds, shapes,
+    profiles, textures and Features they derive) are written into those tables in place:
+    captured graphs stay valid, but for a light grid or GI volume they rebuild. The first call
+    gives the renderer light tables of its own (captured graphs are recorded again once).
+
+    A light's `texture` is a host texture of the uploaded `Scene` the upload built a light texture
+    of, or an id `DynamicTextureBank.bind_light_texture` gave (register the pixels first). With a
+    binding that supplies light tables (`Binding.light_slots`), the source lights keep their count
+    and columns: a light that stays keeps its column, a new one takes a freed column in turn.
+
+    Raises:
+      TypeError: for a record that is not a `Light`.
+      ValueError: for a scene not uploaded from a `Scene`, a light that is not an explicit
+        physical light or not valid (`lighting.checks.check_light`), a texture without a light
+        slot, two lights of the same path, another source-light count with a binding that supplies
+        light tables, or lights the settings or the shadow output cannot render (before any
+        change).
+      RuntimeError: after `close` or inside a graph capture.
+    """
+    self._check_open("update_lighting")
+    if self._in_capture or device_caps(self.device).capturing():
+      raise RuntimeError("update_lighting: call it outside a graph capture")
+    if lights is None:
+      return
+    given = tuple(lights)
+    bound = self.scene.binding.light_slots() | self._bound_lights
+    self._commit_lighting(relight.with_lights(self.scene, given, bound=frozenset(bound)))
+    self._given_lights = given
+
+  def _commit_lighting(self, relit: relight.Relit[S]) -> None:
+    """Makes `relit.scene` the renderer's scene (`update_lighting`): checked and resolved first
+    (nothing changes when that raises), then written into the renderer's own light tables when
+    their layout stays, else taken with the state derived from its lights."""
+    new, source = relit.scene, relit.source
+    shadow = shadow_light(new, self._hr_outputs(self.settings).shadow)
+    dynamic = tuple(int(j) for j in np.flatnonzero(np.isin(source, self._dynamic_lights)))
+    casters = shadow_casters({**new.tables, **new.binding.slots(None)}, self.per_world_fields)
+    caps = dataclasses.replace(self._caps, scene=new)
+    ncaster = int(casters.sum()) + len(new.environment.suns)  # the suns cast shadows
+    resolved = resolve_features(self.settings, caps, self._per_world_decl, device_caps(self.device), casters=ncaster)
+    if (
+      self._own_lighting
+      and np.array_equal(source, np.arange(self.scene.source_lights))
+      and relight.same_layout(self.scene, new)
+      and shadow == self._shadow_light
+      and dynamic == self._dynamic_lights
+      and self._casters is not None
+      and np.array_equal(casters, self._casters)
+      and self._same_resolution(resolved)
+    ):
+      # The same lights: their new values into the renderer's own tables (no pointer changes),
+      # with the digest of the content the bake keys read (`bake_cache.register_array`).
+      for name, table in self.scene.tables.items():
+        if name.startswith("light."):
+          table.assign(new.tables[name])
+          digest = bake_cache.registered(new.tables[name])
+          if digest is not None:
+            bake_cache.register_array(table, digest)
+      self.scene.host_lighting, self.scene.report = new.host_lighting, new.report
+      self._baked.relight(layout=False)
+      self.reset_history()
+      return
+    self._changed()
+    TextureGroup.of(self.scene).attach(new)  # the same textures as the scene it derives from
+    self.scene = new
+    self._caps = caps
+    self._own_lighting = True
+    self._absent = {**self._absent, **absent_light_slots(nlight=new.source_lights, device=self.device)}
+    self._dynamic_lights = dynamic
+    self._per_world.relight(new, {**self._absent, **new.tables, **new.binding.slots(None)}, source)
+    self._watch.scene = new
+    self._watch.validator.set_ranges(self._per_world.ranges())
+    self._tables.relight(new)
+    self._casters = casters
+    self._shadow_light = shadow
+    self._baked.relight(layout=True)
+    if not self._same_resolution(resolved):
+      self._adopt(resolved)
+      self._configure_order()
+      self._configure_history()
+      self._sync_skip_display()
+      self._backend.configure(self.context())
+    self._arm_casters(casters)
+    self._backend.prepare(self.context(), wait=False)  # the kernels of new Features, in the background
+    self.reset_history()
+
   def register_mesh(
     self, initial: MeshUpdate, *, materials: Sequence[int], owner: int, pose: npt.ArrayLike
   ) -> dict[int, MeshId]:
@@ -1273,8 +1433,9 @@ class Renderer[S](RendererControls[S]):
 
     The renderer is built again over the scene uploaded again with the asset (`GpuScene.source`):
     after the enqueued frames end, it keeps the writable meshes' geometry, the free camera poses,
-    the declared per-world columns, the reach limits, the settings, the output arrays and the
-    scene's textures (its dynamic texture bank, attached to the new scene); its graphs are
+    the lights `update_lighting` gave, the declared per-world columns, the reach limits, the
+    settings, the output arrays and the scene's textures (its dynamic texture bank, attached to
+    the new scene); its graphs are
     recorded again and its temporal history restarts. `self.scene` is the new scene.
 
     Raises:
@@ -1311,6 +1472,11 @@ class Renderer[S](RendererControls[S]):
     scene = upload_lib.upload(host, self.device, binding=source.binding, options=source.options)  # type: ignore[arg-type]
     _carry_textures(old, scene)
     Renderer.__init__(self, scene, **construction)  # type: ignore[arg-type]
+    if kept.lights is not None:
+      # The lights of the upload, then the ones given (the same table as before): the dynamic
+      # lights stay those `update_lighting` left (a light removed and given again is not one).
+      self.update_lighting(lights=kept.lights)
+      self._dynamic_lights = kept.dynamic_lights
     self._restore_state(kept)
     self._mesh_frame = frame
     return {m: MeshId(i) for m, i in ids.items()}
@@ -1330,6 +1496,8 @@ class Renderer[S](RendererControls[S]):
       overrides={field: host_copy(table) for field, table in self._per_world.overrides.items()},
       outputs=outputs,
       reach_limits=host_copy(self._tables.reach_limits),
+      lights=self._given_lights,
+      dynamic_lights=self._dynamic_lights,
     )
 
   def _restore_state(self, kept: _KeptState) -> None:
@@ -1541,7 +1709,7 @@ class Renderer[S](RendererControls[S]):
 
   def _lights_are_static(self, frame: Frame) -> bool:
     """Whether every light and sun-env table read by `LightPack.pack` is immutable."""
-    if self._per_world_lights_or_env:
+    if self._per_world_lights_or_env or self._own_lighting:
       return False
     for attr, allowed in self._static_light_ids.items():
       if id(getattr(frame, attr)) not in allowed:
@@ -1816,6 +1984,7 @@ class Renderer[S](RendererControls[S]):
       self._reset_worlds(self._active.resumed)
     self._device_writes(sim)
     slots = self._scene_slots(sim)
+    self._check_bound_lights(slots)
     frame = self._per_world.frame(slots, absent=self._absent, env_lit=self.features.env_lit)
     self._pack_lights(frame)
     look = {name: self._per_world.renderer_field(name) for name in transform.PER_WORLD_FIELDS}
