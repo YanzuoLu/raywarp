@@ -68,11 +68,8 @@ CASES: dict[str, tuple[Callable[[], rw.Scene], dict[str, tuple[int, str]], dict[
     {"gpu.material.thin_film_weight": (1, "a film on a material no instance shows")},
     {},
   ),
-  "camera-invisible instance": (
-    lambda: _ball(rw.Material(name="ball"), flags=SHADOW_ONLY),
-    {"gpu.instance.not_primary_visible": (1, "camera rays still see an instance meant for shadows only")},
-    {},
-  ),
+  # Rendered for shadows, reflections and GI while camera rays pass it: nothing dropped.
+  "camera-invisible instance": (lambda: _ball(rw.Material(name="ball"), flags=SHADOW_ONLY), {}, {}),
 }
 
 

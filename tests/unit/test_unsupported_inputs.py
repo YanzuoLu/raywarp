@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 import raywarp as rw
+from raywarp.core.pipeline.gpu_scene.gpu_scene import camera_free
 from raywarp.scene.model.material import INPUTS
 from raywarp.scene.model.openpbr import COVERAGE, Status
 from raywarp.scene.model.types import InstanceFlags
@@ -177,13 +178,16 @@ def test_the_renderer_refuses_before_building_anything():
     )
 
 
-def test_a_camera_invisible_instance_is_reported_not_refused():
+def test_a_camera_invisible_instance_is_rendered_not_refused():
+  """An instance without `InstanceFlags.PRIMARY_VISIBLE` is rendered for the other rays (camera
+  rays pass it: `camera_free`), and nothing is dropped."""
   b = rw.SceneBuilder()
   m = b.add_material(rw.Material(extras=E(thin_film_thickness=0.9), name="plain"))
   flags = InstanceFlags.VISIBLE | InstanceFlags.CAST_SHADOW
   b.add_instance("sphere", size=(0.4, 0.0, 0.0), material=m, xform=_at(0.4), flags=flags, path="/World/shadow")
   gpu = rw.upload(b.build(), "cpu")
-  assert dict(gpu.report.dropped) == {"gpu.instance.not_primary_visible": 1}
+  assert camera_free(gpu)[gpu.rendered].tolist() == [True]
+  assert dict(gpu.report.dropped) == {}
 
 
 def test_a_scene_without_materials_passes():
