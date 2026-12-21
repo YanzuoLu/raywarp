@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import contextlib
+import ctypes
 import dataclasses
 import functools
 import json
@@ -374,7 +375,7 @@ class MemoryBreakdown:
 
   @property
   def mempool_reserved_mb(self) -> float | None:
-    """Warp CUDA mempool peak/reserved memory in MiB (`None` on CPU)."""
+    """Device memory the Warp CUDA mempool holds from the driver in MiB (`None` on CPU)."""
     return None if self.mempool_reserved_bytes is None else self.mempool_reserved_bytes / _MIB
 
   def categories(self) -> dict[str, int]:
@@ -902,7 +903,7 @@ class RenderProfile:
     if self.memory.mempool_used_bytes is not None and self.memory.mempool_reserved_bytes is not None:
       lines.append(
         f"Warp CUDA mempool: used={self.memory.mempool_used_mb:.3f} MiB, "
-        f"peak={self.memory.mempool_reserved_mb:.3f} MiB"
+        f"reserved={self.memory.mempool_reserved_mb:.3f} MiB"
       )
     if self.memory.top_buffers:
       lines.append("")
@@ -1302,6 +1303,32 @@ def _backend_subcomponents[S](renderer: Renderer[S]) -> tuple[object | None, obj
   return None, wf, tracer
 
 
+# `CUmemPool_attribute` CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT: the bytes a memory pool holds from the
+# driver, its live allocations plus the freed blocks it keeps for reuse.
+_CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT: Final = 5
+
+
+def _mempool_reserved_bytes(device: wp.Device) -> int:
+  """Bytes `device`'s default CUDA memory pool, the one Warp allocates from, holds from the driver."""
+  libcuda = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+  pool = ctypes.c_void_p()
+  reserved = ctypes.c_uint64()
+  res = libcuda.cuDeviceGetDefaultMemPool(ctypes.byref(pool), ctypes.c_int(device.ordinal))
+  if res == 0:
+    res = libcuda.cuMemPoolGetAttribute(pool, ctypes.c_int(_CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT), ctypes.byref(reserved))
+  if res != 0:
+    raise RuntimeError(f"CUDA driver memory pool query on {device.alias} failed with error {res}")
+  return reserved.value
+
+
+def _mempool_bytes(device: wp.Device) -> tuple[int | None, int | None]:
+  """`(used, reserved)` bytes of Warp's CUDA memory pool on `device`: its live allocations and what
+  it holds from the driver (`(None, None)` on the CPU or with the pool disabled)."""
+  if not (device.is_cuda and wp.is_mempool_enabled(device)):
+    return None, None
+  return wp.get_mempool_used_mem_current(device), _mempool_reserved_bytes(device)
+
+
 def measure_memory[S](renderer: Renderer[S], *, top_n: int = 12) -> MemoryBreakdown:  # noqa: PLR0915
   """Measures the deduplicated, 10-category VRAM footprint of `renderer` and its `GpuScene`."""
   device = renderer.device
@@ -1502,11 +1529,7 @@ def measure_memory[S](renderer: Renderer[S], *, top_n: int = 12) -> MemoryBreakd
   records.sort(key=lambda r: r.nbytes, reverse=True)
   top_buffers = tuple(records[: max(top_n, 0)])
 
-  mempool_used: int | None = None
-  mempool_reserved: int | None = None
-  if device.is_cuda and wp.is_mempool_enabled(device):
-    mempool_used = wp.get_mempool_used_mem_current(device)
-    mempool_reserved = wp.get_mempool_used_mem_high(device)
+  mempool_used, mempool_reserved = _mempool_bytes(device)
 
   return MemoryBreakdown(
     geometry_bvh_bytes=geometry_bytes + optix_bvh_bytes,
