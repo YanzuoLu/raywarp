@@ -363,15 +363,22 @@ def _camera_slots(cams: env_upload.SceneCameras, device: wp.Device) -> dict[str,
 
 
 def _optix_context(device: wp.Device) -> None:
-  """Creates `device`'s OptiX context (`trace.optix.context.device_context`, ~0.1 s) before the
-  upload's threads start, so an OptiX Renderer finds it made: `optixDeviceContextCreate` on a worker
-  thread beside the texture creation and allocations of the others crashed the process (3 of ~220
-  scene loads, RTX PRO 6000). Nothing on the CPU or where OptiX cannot load
-  (`trace.optix.api.unavailable_reason`: the Renderer reports it when OptiX is asked for)."""
+  """Acquires `device`'s CUDA context, then creates its OptiX context
+  (`trace.optix.context.device_context`, ~0.1 s), before the upload's threads start. Warp acquires a
+  device's primary context on its first use and makes the context's stream after: a second thread
+  using the device in between finds the context without a stream (a texture creation of the
+  material thread failed on it where OptiX cannot load). An OptiX Renderer finds its context made:
+  `optixDeviceContextCreate` on a worker thread beside the texture creation and allocations of the
+  others crashed the process (3 of ~220 scene loads, RTX PRO 6000). Nothing on the CPU; no OptiX
+  context where OptiX cannot load (`trace.optix.api.unavailable_reason`: the Renderer reports it
+  when OptiX is asked for)."""
   from raywarp.core.trace.optix import api as optix_api  # noqa: PLC0415 (only loaded with CUDA)
   from raywarp.core.trace.optix.context import device_context  # noqa: PLC0415
 
-  if device.is_cuda and optix_api.unavailable_reason() is None:
+  if not device.is_cuda:
+    return
+  _ = device.context
+  if optix_api.unavailable_reason() is None:
     device_context(device)
 
 
