@@ -34,6 +34,7 @@ from raywarp.core.kernels.abi.rays import (
   instance_pose,
   new_ray,
   no_hit,
+  ray_passes,
   widen,
   world_transmit,
   world_twosided,
@@ -134,15 +135,16 @@ class PlaneQueries(NamedTuple):
   backends.
 
   Attributes:
-    closest: closest(geo, worldid, origin, direction, hit) -> `hit` or a closer plane hit
-      (`instances.closer`'s tie-break: the higher instance wins).
+    closest: closest(geo, worldid, origin, direction, hit, skip=0) -> `hit` or a closer plane hit
+      (`instances.closer`'s tie-break: the higher instance wins) of the planes a ray of `Ray.skip`
+      `skip` does not pass (`trace.ray_passes`).
     any: any(geo, worldid, origin, direction, max_dist) -> the instance of a plane hit before
       max_dist, -1: none.
     shadow: shadow(geo, worldid, origin, direction, max_dist) -> the planes' RGB transmittance
       (a translucent plane multiplies its `instance_shadow_transmit`, an opaque one gives 0).
   """
 
-  closest: Callable[[GeometryFields, int, wp.vec3, wp.vec3, Hit], Hit]
+  closest: Callable[[GeometryFields, int, wp.vec3, wp.vec3, Hit, int], Hit]
   any: RayQuery[GeometryFields, int]
   shadow: RayQuery[GeometryFields, wp.vec3]
 
@@ -183,9 +185,12 @@ def _closest_planes(plane_hit: PlaneHit):
     origin: wp.vec3,
     direction: wp.vec3,
     best: Hit,
+    skip: int,
   ) -> Hit:
-    """`best` or plane k's hit, whichever is closer."""
+    """`best` or plane k's hit, whichever is closer (none where the ray passes the plane)."""
     gi = geo.plane_ids[k]
+    if ray_passes(geo, gi, skip):
+      return best
     d, n = plane_hit(geo, worldid, gi, origin, direction)
     hit = no_hit(d)
     hit.instance_id = gi
@@ -202,11 +207,12 @@ def _closest_planes(plane_hit: PlaneHit):
     origin: wp.vec3,
     direction: wp.vec3,
     hit: Hit,
+    skip: int = 0,
   ) -> Hit:
-    """`hit` or a closer plane hit."""
+    """`hit` or a closer hit of a plane the ray does not pass (`Ray.skip` `skip`)."""
     best = hit
     for k in range(geo.plane_ids.shape[0]):
-      best = closest_step(geo, worldid, k, origin, direction, best)
+      best = closest_step(geo, worldid, k, origin, direction, best, skip)
     return best
 
   return closest
@@ -398,7 +404,9 @@ def make_trace(
 ):
   """(trace_closest, trace_any) specialised on the instance types present.
 
-  The queries take the software geometry (`SoftwareFields`; `trace.optix.device.trace.make_trace`
+  trace_closest(geo, worldid, origin, direction, max_dist, skip=0): the closest hit of an instance
+  the ray does not pass (`Ray.skip`: `trace.CAMERA_RAY` for camera rays). The queries take the
+  software geometry (`SoftwareFields`; `trace.optix.device.trace.make_trace`
   builds the OptiX ones). `ordered`: the closest-hit query's nearest-first traversal (`ordered.py`),
   else MuJoCo Warp's (`cast.py`); the any-hit query always walks unordered: it stops at its first
   hit, so sorting children buys no pruning and costs a second box test per inner node. `trees`:
@@ -449,12 +457,14 @@ def make_trace(
     origin: wp.vec3,
     direction: wp.vec3,
     max_dist: float,
+    skip: int = 0,
   ) -> Hit:
-    """Closest hit before `max_dist` (instance_id -1: none)."""
-    ray = new_ray(origin, direction, max_dist, culls(geo.rt.flags))
+    """Closest hit before `max_dist` of an instance the ray does not pass (`Ray.skip` `skip`;
+    instance_id -1: none)."""
+    ray = new_ray(origin, direction, max_dist, culls(geo.rt.flags), skip)
     if wp.static(has_planes):
       # Analytic planes first: their closest hit bounds the BVH queries.
-      plane = nearest_plane(geo, worldid, origin, direction, no_hit(max_dist))
+      plane = nearest_plane(geo, worldid, origin, direction, no_hit(max_dist), skip)
       ray.max_dist = plane.dist
       return plane_or_hit(plane, cast_closest(geo, worldid, ray))
     return cast_closest(geo, worldid, ray)

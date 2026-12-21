@@ -226,8 +226,9 @@ def _uv_sphere(n: int = 8) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
 
 def test_merge_static_meshes_is_bit_exact_and_preserves_unmergeable_instances() -> None:
   """`SceneOptions(merge_static_meshes=True)` merges rigid/scaled/mirrored static instances sharing
-  material/color/flags/label into compact world-space meshes while leaving primitives, blended,
-  hidden, and distinct-label/color instances intact and matching unmerged renders bit-exact."""
+  material/color/flags/label/segment into compact world-space meshes while leaving primitives,
+  blended, hidden, and distinct-label/color/segment instances intact and matching unmerged renders
+  bit-exact, segmentation ids included."""
   pts, tris, nrm, uv = _uv_sphere(6)
   b = rw.SceneBuilder()
   img = np.zeros((8, 8, 4), np.uint8)
@@ -244,7 +245,8 @@ def test_merge_static_meshes_is_bit_exact_and_preserves_unmergeable_instances() 
   )
   mesh = b.add_mesh(pts, tris, normals=nrm, uvs=uv)
 
-  # 6 instances sharing mat_a + label "ball" (including rotation, non-uniform scale, and mirror!)
+  # 6 parts of one object (segment 100) sharing mat_a + label "ball" (including rotation,
+  # non-uniform scale, and mirror!)
   c, s = math.cos(0.6), math.sin(0.6)
   rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], np.float32)
   xforms_a = [
@@ -256,11 +258,15 @@ def test_merge_static_meshes_is_bit_exact_and_preserves_unmergeable_instances() 
     np.c_[0.32 * np.eye(3, dtype=np.float32), [0.0, 0.3, 0.0]],
   ]
   for xf in xforms_a:
-    b.add_instance("mesh", mesh=mesh, material=mat_a, xform=xf, label="ball")
+    b.add_instance("mesh", mesh=mesh, material=mat_a, xform=xf, label="ball", segment=100)
+  # Another object (its own segment) of the same material and label: must NOT merge with them
+  b.add_instance("mesh", mesh=mesh, material=mat_a, xform=np.c_[0.2 * np.eye(3, dtype=np.float32), [0.9, 0.3, 0.0]], label="ball")
 
-  # 3 instances sharing mat_b + label "other"
+  # 3 parts of one object (segment 200) sharing mat_b + label "other"
   for idx, x in enumerate((-1.0, 0.0, 1.0)):
-    b.add_instance("mesh", mesh=mesh, material=mat_b, xform=np.c_[0.25 * np.eye(3, dtype=np.float32), [x, 1.1, 0.0]], label="other")
+    b.add_instance(
+      "mesh", mesh=mesh, material=mat_b, xform=np.c_[0.25 * np.eye(3, dtype=np.float32), [x, 1.1, 0.0]], label="other", segment=200
+    )
     if idx == 0:
       # Distinct color: must NOT merge with the other mat_b instances
       b.add_instance(
@@ -270,6 +276,7 @@ def test_merge_static_meshes_is_bit_exact_and_preserves_unmergeable_instances() 
         color=(0.3, 1.0, 0.3, 1.0),
         xform=np.c_[0.25 * np.eye(3, dtype=np.float32), [1.2, 0.3, 0.0]],
         label="other",
+        segment=200,
       )
 
   # Blended mesh, primitive sphere, and hidden mesh: must stay unmerged
@@ -284,20 +291,19 @@ def test_merge_static_meshes_is_bit_exact_and_preserves_unmergeable_instances() 
   gpu_default = rw.upload(host, "cpu")
   assert gpu_default.ninstance == host.ninstance
 
-  gpu_ref, out_ref = _render_scene(
-    host, options=rw.SceneOptions(merge_static_meshes=False), eye=(0.0, 0.2, 5.5), res=48, kinds=frozenset({"hdr", "depth", "normal", "albedo"})
-  )
-  gpu_mrg, out_mrg = _render_scene(
-    host, options=rw.SceneOptions(merge_static_meshes=True), eye=(0.0, 0.2, 5.5), res=48, kinds=frozenset({"hdr", "depth", "normal", "albedo"})
-  )
+  kinds = frozenset({"hdr", "depth", "normal", "albedo", "seg"})
+  gpu_ref, out_ref = _render_scene(host, options=rw.SceneOptions(merge_static_meshes=False), eye=(0.0, 0.2, 5.5), res=48, kinds=kinds)
+  gpu_mrg, out_mrg = _render_scene(host, options=rw.SceneOptions(merge_static_meshes=True), eye=(0.0, 0.2, 5.5), res=48, kinds=kinds)
 
-  # 6 mat_a -> 1, 3 mat_b -> 1 => 7 instances removed (13 -> 6).
+  # 6 mat_a -> 1, 3 mat_b -> 1 => 7 instances removed (14 -> 7).
   assert gpu_mrg.ninstance == gpu_ref.ninstance - 7
   assert host.report.counts["gpu.instances_merged"] == 7
   assert host.report.counts["gpu.meshes_merged"] == 2
   assert _psnr(out_ref["hdr"], out_mrg["hdr"]) >= 60.0
   assert _psnr(out_ref["albedo"], out_mrg["albedo"]) >= 60.0
   np.testing.assert_allclose(out_ref["depth"], out_mrg["depth"], atol=1e-4, rtol=1e-4)
+  assert {100, 200}.issubset(np.unique(out_mrg["seg"]))
+  assert np.mean(out_ref["seg"] == out_mrg["seg"]) > 0.998
   # Check silhouette & normal agreement (up to float32 rounding on silhouette edges).
   hit_both = (out_ref["depth"] > 0) & (out_mrg["depth"] > 0)
   assert np.mean(hit_both == (out_ref["depth"] > 0)) > 0.998

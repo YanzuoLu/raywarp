@@ -159,10 +159,12 @@ TEX_LAYOUT_BC5_NORMAL: Final = 1 << 12
 # see-through pane (a closed alpha-blended shape, not glass: single-sided, its exit face culled,
 # its entry face composites both faces, `kernels/layer._folded`); casting no shadow (USD
 # `primvars:doNotCastShadows`: shadow rays pass it, camera, reflection and GI probe rays see it;
-# the same in every world).
+# the same in every world); unseen by the camera (no `InstanceFlags.PRIMARY_VISIBLE`: camera rays
+# pass it, shadow, reflection and GI probe rays see it; the same in every world).
 TWO_SIDED: Final = 1
 CLOSED_PANE: Final = 2
 NO_SHADOW: Final = 4
+NO_CAMERA: Final = 8
 
 
 class ShadingFlag(enum.IntFlag):
