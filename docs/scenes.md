@@ -837,6 +837,15 @@ occurrences), `examples` (the first prim path of each) and `timings`. `rw.upload
 entries (textures resized, materials approximated, emissive panels turned into lights). The
 MuJoCo adapter maps everything it can and warns about the rest.
 
+An OpenPBR input the core does not render (`missing` in the [table](#openpbr-inputs)) is reported
+when authored, unless it would change the image: an active thin film, volume scattering,
+dispersion, anisotropic coat, subsurface scattering direction or tangent map raises
+`rw.scene.UnsupportedInputError`, naming the instance, the material and the input. `rw.upload`
+checks the materials the instances use; `rw.Renderer` also checks every material its per-world
+tables or binding can put on an instance (`instance.material`) and the gates they can switch on
+(`coat_weight`). A film thickness or a scattering direction alone, an input whose lobe is off and a
+material no instance can show pass.
+
 ## Scene scale
 
 Lengths are metres. Scenes from 1 cm to 10 km across render the same image as the scene scaled to

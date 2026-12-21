@@ -50,8 +50,15 @@ from raywarp.core.pipeline.upload import environment as env_upload
 from raywarp.core.pipeline.upload import lights as light_upload
 from raywarp.core.pipeline.upload import mesh_lod as mesh_lod_upload
 from raywarp.core.pipeline.upload import meshes as mesh_upload
-from raywarp.core.pipeline.upload.capabilities import capabilities
-from raywarp.core.pipeline.upload.materials import InstanceMaterials, PreparedMaterials, instance_materials, material_tables
+from raywarp.core.pipeline.upload.capabilities import capabilities, graph_uses
+from raywarp.core.pipeline.upload.materials import (
+  InstanceMaterials,
+  PreparedMaterials,
+  graph_arrays,
+  instance_materials,
+  material_tables,
+  material_use,
+)
 from raywarp.core.pipeline.upload.media import scene_media
 from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOptions
 from raywarp.core.pipeline.upload.reporting import report_mask
@@ -89,7 +96,8 @@ def upload[S](
   """GpuScene of a host scene (see the module docstring), on `device` (default: the current one).
 
   Field mapping and approximations: the module docstring (counted in `scene.model.report` under
-  `gpu.*`).
+  `gpu.*`). An input the core does not render, active on a material an instance references, stops
+  it before any upload work (`scene.model.unsupported`).
 
   Args:
     scene: the host scene.
@@ -97,7 +105,13 @@ def upload[S](
     binding: what poses the instances (default: `StaticPoses`, the host scene's poses; the
       Newton adapter passes its `NewtonBinding`).
     options: texture storage, emissive panel lights and the environment sun (`SceneOptions`).
+
+  Raises:
+    UnsupportedInputError: for an active input the core does not render
+      (`scene.model.unsupported.UNSUPPORTED`, or one a material's graph drives:
+      `scene.model.graph_inputs`) on a material an instance references.
   """
+  material_use(scene, _names(scene), scene.instances.material.tolist()).check()
   report = scene.report
   dev = wp.get_device(device)
   if options.fit_emissive:
@@ -146,6 +160,11 @@ def _names(scene: Scene) -> list[str]:
   return [paths[p] if 0 <= p < len(paths) else "" for p in np.asarray(inst.prim).tolist()]
 
 
+def _graph_reads_uv1(scene: Scene) -> bool:
+  """Whether a material's node graph reads the meshes' second UV set."""
+  return scene.graph is not None and scene.graph.reads_uv(1)
+
+
 def _shapes(
   scene: Scene,
   report: LoadReport,
@@ -166,7 +185,9 @@ def _shapes(
   meshes, uploaded = mesh_upload.core_meshes(
     scene,
     plan.used,
-    second_set=bool(np.any(plans.uv_set == 1) and np.any(np.asarray(scene.meshes.uv1_num)[plan.used] > 0)),
+    second_set=bool(
+      (np.any(plans.uv_set == 1) or _graph_reads_uv1(scene)) and np.any(np.asarray(scene.meshes.uv1_num)[plan.used] > 0)
+    ),
     report=report,
     device=device,
   )
@@ -588,7 +609,7 @@ def _upload[S](
     bound_radius=shapes.radius,
     meshes=shapes.meshes,
     mesh_instances=shapes.instances,
-    material_uv=mesh_upload.material_uv_tables(scene, shapes.plan, plans, device=device),
+    material_uv=mesh_upload.material_uv_tables(scene, shapes.plan, plans, graph_uv1=_graph_reads_uv1(scene), device=device),
     textures=pool.textures,
     texture_array=bake_cache.register_texture_array(
       wp.array(pool.textures, dtype=wp.Texture2D, device=device), pool.textures
@@ -616,6 +637,7 @@ def _upload[S](
     optics_inputs=inst_mats.inputs,
     instance_names=names,
     instance_labels=inst.label_of() if np.any(np.asarray(inst.label) >= 0) else [],
+    material_use=material_use(scene, names, inst.material.tolist()),
     report=report,
     layers=_layer_tables(scene, tables, shapes, caps),
     portals=lit.portals,
@@ -625,4 +647,10 @@ def _upload[S](
     inst_light_link_mask=inst_light_link_mask,
     inst_shadow_link_mask=inst_shadow_link_mask,
     media=scene_media(scene, device),
+    graph=None if scene.graph is None else graph_arrays(scene.graph, tables.graph_image_slots, device=device),
+    _graph_image_slots=dict(tables.graph_image_slots),
+    _graph_uses=graph_uses(scene, tables, plan=shapes.plan, inst=inst_mats),
+    _graph_camera_rows=frozenset()
+    if scene.graph is None
+    else frozenset(m for m in range(scene.graph.nmaterial) if scene.graph.reads_camera(m)),
   )

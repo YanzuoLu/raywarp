@@ -33,6 +33,7 @@ from raywarp.core.shade.lights.bvh import DEFAULT_LINK_MASK, LightBVH, LightExtr
 from raywarp.core.shade.lights.pack import LightPack, sun_discs
 from raywarp.core.shade.lights.portals import PortalTable, upload_portals
 from raywarp.core.shade.lights.punctual import falloff_floor_for_extent
+from raywarp.core.shade.materials import graph
 from raywarp.core.shade.materials.material import LayerConstants, SurfaceExt, default_surface_ext
 from raywarp.scene.model.types import LightId
 
@@ -121,6 +122,9 @@ class RendererTables:
       the EON diffuse lobe (`prepare_diffuse`; None without it) and their one-row placeholder.
     material_shading: the materials' authored `ShadingFlag` bits (read by weighted shading and
       deformable material evaluation).
+    graph_scratch: the node graphs' register pages, (2, R, W) vec4 for the scene's peak register
+      count R and W = `graph.lanes(R)` lanes (a launch reading them has at most W threads); (0, 0,
+      0) without graphs.
   """
 
   shadow_transmit: wp.array[wp.vec3, [int]]
@@ -153,6 +157,7 @@ class RendererTables:
   sun_discs: tuple[wp.array[wp.vec4, [int]], wp.array[wp.vec3, [int]]]
   no_diffuse_source: wp.array[wp.vec2, [int]]
   material_shading: wp.array[int, [int]]
+  graph_scratch: wp.array[wp.vec4, [int, int, int]]
   no_surface_ext: wp.array[SurfaceExt, [int, int]]
   mesh_used: np.ndarray[[int], np.dtype[np.bool_]] | None
   grading: Grading
@@ -312,6 +317,7 @@ class RendererTables:
       dfg=ibl.dfg_texture(device),
       no_diffuse_source=wp.zeros(1, dtype=wp.vec2, device=device),
       material_shading=wp.array(scene.derive_inputs.shading, dtype=int, device=device),
+      graph_scratch=_graph_scratch(scene, device),
       no_surface_ext=wp.zeros((0, 0), dtype=SurfaceExt, device=device),
       no_hfields=wp.zeros(0, dtype=wp.uint64, device=device),
       ray_floor=wp.array(ray_floors(scene.bound_radius, scene.init_pose.pos, types), dtype=float, device=device),
@@ -355,7 +361,8 @@ class FrameContext[S]:
     light_grid: the light visibility grid (None: off or not built).
     gi: the GI probe volume (None before its bake).
     background: linear radiance of rays that hit nothing without a background map.
-    per_world_fields: the declared per-world appearance fields.
+    per_world_fields: the declared per-world appearance fields; `per_world_alpha` whether the
+      declared color tables' alpha varies per world (`PerWorld.alpha`).
     shadow_light: the shadow output's light index (`Renderer` resolves `ShadowOutput.light`).
     generation: (renderer, baked structures) counters that change whenever the kernel structs
       must be rebuilt (struct caches compare it).
@@ -399,6 +406,7 @@ class FrameContext[S]:
   dynamic_lights: tuple[int, ...] = ()
   view_exposure: wp.array[float, [int]] | None = None
   static_poses: bool = False
+  per_world_alpha: bool = False
 
   def camera_struct(self, frame: Frame) -> Cameras:
     """The cameras' kernel struct for `frame` and the frame's launch worlds (`CameraRig.struct`)."""
@@ -430,6 +438,15 @@ class FrameContext[S]:
   def nray(self) -> int:
     """Camera rays per world (every camera's pixels)."""
     return self.cameras.nray
+
+
+def _graph_scratch[S](scene: GpuScene[S], device: wp.Device) -> wp.array[wp.vec4, [int, int, int]]:
+  """The register pages of `scene`'s node graphs (`RendererTables.graph_scratch`), at most 32 MiB
+  (`graph.lanes`)."""
+  if scene.graph is None:
+    return wp.zeros((0, 0, 0), dtype=wp.vec4, device=device)
+  registers = max(scene.graph.registers, 1)
+  return wp.zeros((graph.NPAGES, registers, graph.lanes(registers)), dtype=wp.vec4, device=device)
 
 
 def _ints(device: wp.DeviceLike, values: AnyHostArray | list[int]) -> wp.array[int, [int]]:

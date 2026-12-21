@@ -39,6 +39,7 @@ from raywarp.scene.model.types import Projection as Projection
 from raywarp.scene.model.types import Slot as Slot
 from raywarp.scene.model.types import TextureRef as TextureRef
 from raywarp.scene.model.types import Wrap as Wrap
+from raywarp.scene.model.unsupported import UnsupportedInputError as UnsupportedInputError
 
 if _TYPE_CHECKING:
   from raywarp.scene.liquid import BatchedLiquidMesh as BatchedLiquidMesh

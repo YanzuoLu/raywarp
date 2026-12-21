@@ -36,6 +36,7 @@ from raywarp.scene.model.material import Displacement, Material, OpenPbrExtras
 from raywarp.scene.model.medium import Medium
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
+from raywarp.scene.model.shader_graph import BINDING_TEXTURE, LEAF_MATERIAL, GraphProgram, concatenate
 from raywarp.scene.model.table import record_columns
 from raywarp.scene.model.tables import Images, MaterialExtras, Materials, Textures, texel_digest
 from raywarp.scene.model.types import (
@@ -89,6 +90,7 @@ class SceneBuilder:
     self._texture_keys: dict[tuple[ImageId, int, int, int], TextureId] = {}
     self._materials: list[Material] = []
     self._material_keys: dict[Material, MaterialId] = {}
+    self._graphs: dict[int, GraphProgram] = {}
     self._instances = InstancePool()
     self._lights: list[lights.Light] = []
     self._light_bodies: list[int] = []  # `Instances.bodies` index of each light's body (-1: static)
@@ -225,6 +227,26 @@ class SceneBuilder:
       self._material_keys[material] = MaterialId(len(self._materials))
       self._materials.append(material)
     return self._material_keys[material]
+
+  def set_material_graph(self, material: int, program: GraphProgram) -> None:
+    """Shades material `material` through the node graph `program` (one root row, e.g. from
+    `shader_graph.GraphBuilder.build`), replacing its earlier graph. Its leaves name materials
+    added without a graph, its IMAGE bindings textures added; the scene's graph tables relocate
+    every material's program (`shader_graph.concatenate`).
+
+    Raises:
+      ValueError: for a material not added, a program of several roots, or a leaf material or
+        texture not added (a leaf material with a graph of its own: when the scene is built).
+    """
+    m = checks.index("material", material, len(self._materials), where="set_material_graph", optional=False)
+    if program.nmaterial != 1:
+      raise ValueError(f"set_material_graph: a material's program has one root row, has {program.nmaterial}")
+    for base in program.leaves[:, LEAF_MATERIAL].tolist():
+      checks.index("leaf material", base, len(self._materials), where="set_material_graph", optional=False)
+    for texture in program.bindings[:, BINDING_TEXTURE].tolist():
+      if texture >= len(self._textures):
+        raise ValueError(f"set_material_graph: texture {texture} not added ({len(self._textures)} textures)")
+    self._graphs[m] = program
 
   @property
   def materials(self) -> tuple[Material, ...]:
@@ -464,6 +486,7 @@ class SceneBuilder:
       lights=Lights.from_records(self._lights, bodies=self._light_bodies),
       environments=Environments.from_records(self._envs),
       cameras=Cameras.from_columns(record_columns(cameras, Cameras.SCHEMA), {"names": [n for n, _ in self._cameras]}),
+      graph=concatenate(self._graphs, len(self._materials)) if self._graphs else None,
       report=self.report,
       meta=self.meta,
     )

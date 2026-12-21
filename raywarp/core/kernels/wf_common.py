@@ -52,7 +52,7 @@ from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import evaluators as light_evaluators
 from raywarp.core.shade.lights import punctual, sources
 from raywarp.core.shade.lights.punctual import Light, Lights
-from raywarp.core.shade.materials import brdf, shape_normal, texture
+from raywarp.core.shade.materials import brdf, graph, shape_normal, texture
 from raywarp.core.shade.materials.material import OPAQUE, Lobes, MaterialTables, Surface
 from raywarp.core.shade.materials.octahedral import pack_unit, unpack_unit
 from raywarp.core.shade.shadows import budget as shadow_budget
@@ -106,6 +106,11 @@ CL_FLAG_UNCULLED: Final = 1 << 0
 # transparent non-transmissive `AlphaMode.BLEND` texel (`opacity <= AOV_TRANSPARENT_EPS`), so the
 # first visible layer behind it writes depth / normal / seg / surface AOVs.
 LAYER_FLAG_WRITE_OBS: Final = 1 << 0
+# The ray left the surface before it through that surface's transmission (else it passed its
+# coverage, staying a camera ray), rough (`LAYER_FLAG_ROUGH`) or singular: the ray kind a node
+# graph reads at the next hit (`layer_ray_kind`).
+LAYER_FLAG_TRANSMITTED: Final = 1 << 1
+LAYER_FLAG_ROUGH: Final = 1 << 2
 AOV_TRANSPARENT_EPS: Final = 1.0e-3
 
 # Runtime trace flags for `ThinLaunchParams.trace_flags`.
@@ -667,6 +672,10 @@ class WavefrontChunk:
   use_budget: wp.int32
   direct_shadow: wp.int32
   fused_display: wp.int32
+  # Stage 2 pass: 0 shades every sample, k > 0 the k-th live leaf of a multi-leaf graph hit;
+  # `leaf_live`: per sample, pass 0's count of its hit's live leaves where > 1 (else 0).
+  leaf_pass: wp.int32
+  leaf_live: wp.array1d[wp.int32]
   fog_height_falloff: wp.float32
   fog_base_height: wp.float32
   prev_camera: wp.array2d[PrevCamera]
@@ -699,6 +708,26 @@ def _apply_jitter(
 
 
 @wp.func(inline=True)
+def layer_ray_kind(flags: int) -> int:
+  """The `graph.RAY_*` bits of a layer ray with `LayerQueue` flags `flags`."""
+  if (flags & wp.static(LAYER_FLAG_TRANSMITTED)) == 0:
+    return wp.static(graph.RAY_CAMERA)
+  if (flags & wp.static(LAYER_FLAG_ROUGH)) != 0:
+    return wp.static(graph.RAY_TRANSMISSION | graph.RAY_GLOSSY)
+  return wp.static(graph.RAY_TRANSMISSION | graph.RAY_SINGULAR)
+
+
+@wp.func(inline=True)
+def layer_kind_flags(flags: int, transmitted: bool, roughness: float) -> int:
+  """The kind flags (`LAYER_FLAG_TRANSMITTED`, `LAYER_FLAG_ROUGH`) of the layer ray leaving a
+  surface: through its transmission (`transmitted`, of perceptual `roughness`), else the incoming
+  ray's (flags `flags`)."""
+  if not transmitted:
+    return flags & wp.static(LAYER_FLAG_TRANSMITTED | LAYER_FLAG_ROUGH)
+  return wp.static(LAYER_FLAG_TRANSMITTED) | wp.where(roughness > 0.0, wp.static(LAYER_FLAG_ROUGH), 0)
+
+
+@wp.func(inline=True)
 def _apply_rolling_shutter(
   # In:
   pix: camera.Pixel,
@@ -711,6 +740,34 @@ def _apply_rolling_shutter(
     if prev_count[worldid, pix.camid] > 0:
       prev_cam = prev_camera[worldid, pix.camid]
       return camera.rolling_shutter_pixel(pix, prev_cam.pos, prev_cam.rot, True)
+  return pix
+
+
+@wp.func
+def sample_pixel(
+  # Model:
+  cams: Cameras,
+  # In:
+  out: OutputArrays,
+  chunk: WavefrontChunk,
+  worldid: int,
+  slot: int,
+) -> camera.Pixel:
+  """The camera pixel of chunk sample slot `slot` in world `worldid` as stage 2 shades it
+  (rolling shutter and jitter applied; `camid` -1 for none)."""
+  spp2 = chunk.spp * chunk.spp
+  pix_idx = fast_div(slot, spp2, chunk.spp2_mul, chunk.spp2_shift) if spp2 > 1 else slot
+  if chunk.chunk_worlds <= 1:
+    w_local = 0
+    local_ray = pix_idx
+  else:
+    w_local = fast_div(pix_idx, chunk.chunk_nray, chunk.chunk_nray_mul, chunk.chunk_nray_shift)
+    local_ray = pix_idx - w_local * chunk.chunk_nray
+  _world, ray = camera.launch_ids(cams, chunk.nunit, chunk.world_offset + w_local, chunk.ray_offset + local_ray)
+  pix = camera.setup_pixel(cams, out, True, worldid, ray)
+  if pix.camid != -1:
+    pix = _apply_rolling_shutter(pix, chunk.prev_camera, chunk.prev_count, worldid)
+    pix = _apply_jitter(pix, chunk.jitter, worldid)
   return pix
 
 

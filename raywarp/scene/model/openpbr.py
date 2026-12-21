@@ -34,7 +34,9 @@ class Status(enum.StrEnum):
 
   SUPPORTED = "supported"  # same semantics
   APPROXIMATED = "approximated"  # rendered with a documented approximation
-  MISSING = "missing"  # carried, not rendered (reported `gpu.material.<input>` when authored)
+  # carried, not rendered: reported `gpu.material.<input>` when authored; an active input of
+  # `unsupported.UNSUPPORTED` is refused instead
+  MISSING = "missing"
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -45,7 +47,8 @@ class Coverage:
     status: Status.
     how: what the core does with it (the documentation's coverage table).
     when: a MISSING input is reported by the upload (`core.pipeline.derive.materials`) when authored
-      off its default while each of these inputs is > 0 (its lobe is on); (): always.
+      off its default while each of these inputs is > 0 (its lobe is on); (): always. The active
+      ones of `unsupported.UNSUPPORTED` stop the upload first (`UnsupportedInputError`).
   """
 
   status: Status

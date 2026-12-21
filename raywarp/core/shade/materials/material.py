@@ -292,10 +292,36 @@ class Materials:
 
 
 @wp.struct
+class GraphTables:
+  """The scene's material node-graph tables on the device (`scene.model.shader_graph.GraphProgram`;
+  evaluated by `shade/materials/graph.py`): its seven tables (params as vec4 rows, the bindings a
+  device copy whose IMAGE rows name core textures), each leaf's root row, the textures IMAGE
+  samples (the carrier's own: `textures`, `tex_size`, `tex_layout`), the meshes' own boxes
+  (`GpuScene.meshes.local_boxes`: the Generated coordinates' bounds) and `has_bump`, 1 when a
+  material's graph can bump (`GraphProgram.has_bump`; run-time data, no kernel key)."""
+
+  code: wp.array2d[wp.int32]
+  args: wp.array1d[wp.int32]
+  params: wp.array1d[wp.vec4]
+  roots: wp.array2d[wp.int32]
+  leaves: wp.array2d[wp.int32]
+  weights: wp.array2d[wp.int32]
+  bindings: wp.array2d[wp.int32]
+  leaf_root: wp.array1d[wp.int32]
+  textures: wp.array1d[wp.Texture2D]
+  tex_size: wp.array1d[wp.vec2]
+  tex_layout: wp.array1d[wp.int32]
+  mesh_centre: wp.array1d[wp.vec3]
+  mesh_half: wp.array1d[wp.vec3]
+  has_bump: wp.int32
+
+
+@wp.struct
 class LayeredMaterials:
-  """The full material carrier (Features.layered, Features.diffuse_roughness, or
-  Features.specular_weight): `Materials` plus the EON, specular-weight, and layered-lobe tables
-  (unused tables hold placeholders whose accessors are compiled out)."""
+  """The full material carrier (Features.layered, Features.diffuse_roughness,
+  Features.specular_weight, or a scene with node graphs): `Materials` plus the EON,
+  specular-weight, layered-lobe and node-graph tables (unused tables hold placeholders whose
+  accessors are compiled out)."""
 
   mesh_adr: wp.array1d[MeshAdr]
   mesh_vert: wp.array1d[wp.vec3]
@@ -358,6 +384,10 @@ class LayeredMaterials:
   # Per-vertex UV tangents (xyz, w: bitangent handedness), addressed like `mesh_normal`
   # (`MeshAdr.normal`, `mesh_facenormal`); empty without Features.specular_anisotropy.
   mesh_tangent: wp.array1d[wp.uint32]
+  # The materials' node graphs and their register scratch ([page, register, lane]; `graph.py`),
+  # empty in a scene without node graphs.
+  graph: GraphTables
+  graph_scratch: wp.array3d[wp.vec4]
 
 
 # A closed set: every callable receives the carrier selected by the same Features.
@@ -365,10 +395,13 @@ type MaterialTables = Materials | LayeredMaterials
 
 
 @specialize
-def material_type(*, diffuse_roughness: bool, specular_weight: bool = False, layered: bool = False) -> type[MaterialTables]:
+def material_type(
+  *, diffuse_roughness: bool, specular_weight: bool = False, layered: bool = False, graph: bool = False
+) -> type[MaterialTables]:
   """Concrete material layout of the compiled shading feature set (`LayeredMaterials` holds all
-  optional EON / specular-weight / layered-lobe tables; `Materials` is the lean base carrier)."""
-  if layered or specular_weight or diffuse_roughness:
+  optional EON / specular-weight / layered-lobe and node-graph tables; `Materials` is the lean base
+  carrier)."""
+  if graph or layered or specular_weight or diffuse_roughness:
     return LayeredMaterials
   return Materials
 

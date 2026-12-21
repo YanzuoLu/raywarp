@@ -51,6 +51,7 @@ from raywarp.core.shade.lights.ies import IesLights
 from raywarp.core.shade.lights.portals import HostPortals
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.types import NO_ENVIRONMENT, EnvironmentId, MeshId
+from raywarp.scene.model.unsupported import MaterialUse
 
 if TYPE_CHECKING:
   import numpy.typing as npt
@@ -60,9 +61,11 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.derive.fields import DeriveInputs
   from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots
   from raywarp.core.pipeline.textures.dynamic import DynamicTextureBank
+  from raywarp.core.pipeline.upload.materials import GraphArrays
   from raywarp.core.pipeline.upload.media import SceneMedia
   from raywarp.core.pipeline.upload.optics import OpticsInputs
   from raywarp.core.shade.materials.material import SurfaceExt
+  from raywarp.scene.model.shader_graph import GraphUse
   from raywarp.settings.fields import OutputKind
 
 
@@ -1004,7 +1007,17 @@ class GpuScene[S]:
     instance_labels: (ninstance,) authored semantic class of each instance ("" none; UsdSemantics),
       the classes `Renderer.set_semantics` starts from (empty: none authored).
     report: load report.
+    material_use: which materials set inputs the core does not render, and the instances' materials
+      (`scene.model.unsupported`): what a Renderer refuses from (empty: none set).
     layers: the layered lobes' static tables (None: a source without them, e.g. MuJoCo).
+    graph: the materials' node graphs on the device (`upload.materials.GraphArrays`; None: no
+      material has one).
+    _graph_image_slots: each IMAGE binding row of the scene's graphs -> the core texture slot its
+      device copy names (`upload.materials.graph_image_slots`), for whoever re-registers images.
+    _graph_uses: what each material row's graph leaves can do (`shader_graph.GraphUse`, one per
+      material row; empty: no material has a graph), read by `dispatch.needs_transport`.
+    _graph_camera_rows: the material rows whose graph reads the render camera (Camera, Window:
+      `GraphProgram.reads_camera`), what they show changing when a camera moves.
     media: the media and the closed shells bounding them (`pipeline/upload/media.py`; None: a
       vacuum world and no solid material).
   """
@@ -1046,6 +1059,7 @@ class GpuScene[S]:
   flex_segment: int = 0
   instance_labels: list[str] = dataclasses.field(default_factory=list)
   report: LoadReport = dataclasses.field(default_factory=LoadReport)
+  material_use: MaterialUse = dataclasses.field(default_factory=MaterialUse)
   layers: LayerTables | None = None
   dynamic_textures: DynamicTextureBank | None = None
   portals: HostPortals = dataclasses.field(default_factory=HostPortals.empty)
@@ -1056,6 +1070,10 @@ class GpuScene[S]:
   inst_shadow_link_mask: np.ndarray[[int], np.dtype[np.uint64]] | None = None
   surface_ext: wp.array[SurfaceExt, [int, int]] | None = None
   texture_version: int = 0
+  graph: GraphArrays | None = None
+  _graph_image_slots: dict[int, int] = dataclasses.field(default_factory=dict)
+  _graph_uses: tuple[GraphUse, ...] = ()
+  _graph_camera_rows: frozenset[int] = frozenset()
   media: SceneMedia | None = None
 
   def __post_init__(self) -> None:

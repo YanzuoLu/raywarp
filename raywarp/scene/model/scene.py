@@ -19,12 +19,16 @@ from raywarp.scene.model import rayw
 from raywarp.scene.model.lights import Cameras, Environments, Lights
 from raywarp.scene.model.material import INPUTS
 from raywarp.scene.model.report import LoadReport
+from raywarp.scene.model.shader_graph import GraphProgram, check_leaf_materials
 from raywarp.scene.model.table import I32, Table
 from raywarp.scene.model.tables import SPARSE_ROWS, Images, Instances, MaterialExtras, Materials, Meshes, Textures
 from raywarp.scene.model.types import PIXEL_DTYPES, Array, Camera, Json, PixelType, pixel_itemsize
 
 if TYPE_CHECKING:
   from raywarp.scene.lighting.rig import Lighting
+
+# The `.rayw` array prefix of the graph tables (`Scene.graph`).
+GRAPH_PREFIX: Final = "graph."
 
 # The tables of a Scene, by attribute name (the `.rayw` array prefix).
 # Final[...]: typed as the base class (the inferred type is a union of the nine).
@@ -51,6 +55,8 @@ class Scene:
 
   Attributes:
     material_extras: the `OpenPbrExtras` rows of `materials` (`Materials.extras` indexes them).
+    graph: the materials' node graphs, one root row per material (`shader_graph.GraphProgram`;
+      None: no material has one). Its IMAGE bindings name `textures` rows.
     meta: JSON metadata (source, adapter options, the cache record of `rayw.record`).
   """
 
@@ -63,6 +69,7 @@ class Scene:
   lights: Lights
   environments: Environments
   cameras: Cameras
+  graph: GraphProgram | None = None
   report: LoadReport = dataclasses.field(default_factory=LoadReport)
   meta: dict[str, Json] = dataclasses.field(default_factory=dict)
 
@@ -123,8 +130,11 @@ class Scene:
     return {name: fields[name] for name in TABLES}
 
   def arrays(self) -> dict[str, Array]:
-    """Every array of the scene, keyed `table.column`."""
-    return {f"{t}.{name}": a for t, table in self.tables().items() for name, a in table.arrays().items()}
+    """Every array of the scene, keyed `table.column` (the graph's `graph.<table>`)."""
+    arrays = {f"{t}.{name}": a for t, table in self.tables().items() for name, a in table.arrays().items()}
+    if self.graph is not None:
+      arrays |= self.graph.arrays(GRAPH_PREFIX)
+    return arrays
 
   @staticmethod
   def from_arrays(arrays: Mapping[str, Array], report: LoadReport | None = None, meta: dict[str, Json] | None = None) -> Scene:
@@ -145,6 +155,7 @@ class Scene:
       lights=table("lights", Lights),
       environments=table("environments", Environments),
       cameras=table("cameras", Cameras),
+      graph=GraphProgram.from_arrays(arrays, GRAPH_PREFIX) if any(k.startswith(GRAPH_PREFIX) for k in arrays) else None,
       report=LoadReport() if report is None else report,
       meta={} if meta is None else meta,
     )
@@ -389,3 +400,19 @@ def _validate_scene(scene: Scene) -> None:
 
   cams = scene.cameras
   _check_equal_lengths("Cameras", {**{c: len(getattr(cams, c)) for c in Cameras.SCHEMA}, "names": len(cams.names)})
+
+  if scene.graph is not None:
+    _check_graph(scene.graph, mats.names.tolist(), len(tex))
+
+
+def _check_graph(graph: GraphProgram, names: list[str], ntexture: int) -> None:
+  """Validates the graph tables against the scene: one root row per material, leaves of materials
+  without a graph, IMAGE bindings of existing textures."""
+  if graph.nmaterial != len(names):
+    raise ValueError(f"graph: {graph.nmaterial} root rows for {len(names)} materials")
+  check_leaf_materials(graph, names)
+  for m, name in enumerate(names):
+    for b in graph.segment(m):
+      semantic, _, texture, _ = graph.bindings[b].tolist()
+      if texture >= ntexture:
+        raise ValueError(f"graph of material {name!r}: binding {b} (semantic {semantic}) names texture {texture} of {ntexture}")
