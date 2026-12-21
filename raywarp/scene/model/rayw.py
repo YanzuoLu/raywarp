@@ -50,8 +50,9 @@ from raywarp.scene.model.types import ALIGN, Array, Json, itemsize
 
 MAGIC: Final = b"RAYW"
 END: Final = b"RAYWEND\0"
-# Format version of `.rayw` files; bumped whenever the on-disk layout or schema changes.
-VERSION: Final = 1
+# Format version of `.rayw` files; bumped whenever the on-disk layout or schema changes (3: the
+# meshes' tangent layers, `Meshes.tangents` and its columns: a file without them is rebuilt).
+VERSION: Final = 3
 # The file name suffix.
 SUFFIX: Final = ".rayw"
 _TRAILER: Final = struct.Struct("<QQ8s")

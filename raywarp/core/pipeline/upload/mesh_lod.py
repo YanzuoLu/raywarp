@@ -44,6 +44,10 @@ class OptimizedMesh:
   uv1_idx: Rows[np.int32, 3] | None = None
   colors: Rows[np.float32, 4] | None = None
   color_idx: Rows[np.int32, 3] | None = None
+  tangents: Rows[np.float32, 4] | None = None
+  tangent_idx: Rows[np.int32, 3] | None = None
+  tangents1: Rows[np.float32, 4] | None = None
+  tangent1_idx: Rows[np.int32, 3] | None = None
 
 
 def _expand_bits_10(v: np.ndarray[[int], np.dtype[np.uint32]]) -> np.ndarray[[int], np.dtype[np.uint32]]:
@@ -78,6 +82,8 @@ def _reorder_mesh(mesh: OptimizedMesh) -> OptimizedMesh:
   u_idx = None if mesh.uv_idx is None else np.ascontiguousarray(mesh.uv_idx[tri_order], dtype=np.int32)
   u1_idx = None if mesh.uv1_idx is None else np.ascontiguousarray(mesh.uv1_idx[tri_order], dtype=np.int32)
   c_idx = None if mesh.color_idx is None else np.ascontiguousarray(mesh.color_idx[tri_order], dtype=np.int32)
+  g_idx = None if mesh.tangent_idx is None else np.ascontiguousarray(mesh.tangent_idx[tri_order], dtype=np.int32)
+  g1_idx = None if mesh.tangent1_idx is None else np.ascontiguousarray(mesh.tangent1_idx[tri_order], dtype=np.int32)
 
   # Compact & reorder vertices in first-appearance order along the Morton-sorted triangle stream.
   flat = tris.reshape(-1)
@@ -101,6 +107,8 @@ def _reorder_mesh(mesh: OptimizedMesh) -> OptimizedMesh:
   uvs, u_idx = _remap_attr(mesh.uvs, u_idx)
   uvs1, u1_idx = _remap_attr(mesh.uvs1, u1_idx)
   colors, c_idx = _remap_attr(mesh.colors, c_idx)
+  tangents, g_idx = _remap_attr(mesh.tangents, g_idx)
+  tangents1, g1_idx = _remap_attr(mesh.tangents1, g1_idx)
   return OptimizedMesh(
     points=points,
     tris=new_tris,
@@ -112,6 +120,10 @@ def _reorder_mesh(mesh: OptimizedMesh) -> OptimizedMesh:
     uv1_idx=u1_idx,
     colors=colors,
     color_idx=c_idx,
+    tangents=tangents,
+    tangent_idx=g_idx,
+    tangents1=tangents1,
+    tangent1_idx=g1_idx,
   )
 
 
@@ -125,6 +137,8 @@ def _unify_corners(mesh: OptimizedMesh) -> OptimizedMesh:
     (mesh.uvs, mesh.uv_idx),
     (mesh.uvs1, mesh.uv1_idx),
     (mesh.colors, mesh.color_idx),
+    (mesh.tangents, mesh.tangent_idx),
+    (mesh.tangents1, mesh.tangent1_idx),
   )
   all_shared = all(
     vals is None or (idx is not None and len(vals) == len(mesh.points) and np.array_equal(idx, tris))
@@ -147,7 +161,7 @@ def _unify_corners(mesh: OptimizedMesh) -> OptimizedMesh:
       col_i += 1
     else:
       out_vals.append(None)
-  normals, uvs, uvs1, colors = out_vals
+  normals, uvs, uvs1, colors, tangents, tangents1 = out_vals
   return OptimizedMesh(
     points=points,
     tris=new_tris,
@@ -159,6 +173,10 @@ def _unify_corners(mesh: OptimizedMesh) -> OptimizedMesh:
     uv1_idx=new_tris if uvs1 is not None else None,
     colors=colors,
     color_idx=new_tris if colors is not None else None,
+    tangents=tangents,
+    tangent_idx=new_tris if tangents is not None else None,
+    tangents1=tangents1,
+    tangent1_idx=new_tris if tangents1 is not None else None,
   )
 
 
@@ -183,6 +201,18 @@ def _transfer_attr(
     return np.ascontiguousarray(out, dtype=np.float32)
   out = acc / np.maximum(cnt[:, None], 1.0)
   return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def _transfer_tangents(
+  vals: np.ndarray[[int, int], np.dtype[np.float32]], idx_map: Column[np.int32], n_out: int
+) -> np.ndarray[[int, int], np.dtype[np.float32]]:
+  """`_transfer_attr` of a tangent pool (`MeshAttributes.tangents`): the tangents averaged, each
+  bitangent sign that of the averaged signs (a row whose tangent averages to zero: none)."""
+  out = _transfer_attr(vals, idx_map, n_out)
+  sign = np.sign(out[:, 3])
+  out[:, 3] = sign
+  out[(sign == 0.0) | ~np.any(out[:, :3] != 0.0, axis=1)] = 0.0
+  return out
 
 
 def _decimate_mesh(mesh: OptimizedMesh, lod: MeshLod) -> OptimizedMesh:
@@ -243,6 +273,8 @@ def _decimate_mesh(mesh: OptimizedMesh, lod: MeshLod) -> OptimizedMesh:
   uvs = None if unified.uvs is None else _transfer_attr(unified.uvs, map32, n_out)
   uvs1 = None if unified.uvs1 is None else _transfer_attr(unified.uvs1, map32, n_out)
   colors = None if unified.colors is None else _transfer_attr(unified.colors, map32, n_out)
+  tangents = None if unified.tangents is None else _transfer_tangents(unified.tangents, map32, n_out)
+  tangents1 = None if unified.tangents1 is None else _transfer_tangents(unified.tangents1, map32, n_out)
   return OptimizedMesh(
     points=p_out,
     tris=t_out,
@@ -254,6 +286,10 @@ def _decimate_mesh(mesh: OptimizedMesh, lod: MeshLod) -> OptimizedMesh:
     uv1_idx=t_out if uvs1 is not None else None,
     colors=colors,
     color_idx=t_out if colors is not None else None,
+    tangents=tangents,
+    tangent_idx=t_out if tangents is not None else None,
+    tangents1=tangents1,
+    tangent1_idx=t_out if tangents1 is not None else None,
   )
 
 
@@ -276,6 +312,8 @@ def _extract_host_mesh(hm: HostMeshes, h: int) -> OptimizedMesh:
   ua, un = int(hm.uv_adr[h]), int(hm.uv_num[h])
   u1a, u1n = int(hm.uv1_adr[h]), int(hm.uv1_num[h])
   ca, cn = int(hm.color_adr[h]), int(hm.color_num[h])
+  ga, gn = int(hm.tangent_adr[h]), int(hm.tangent_num[h])
+  g1a, g1n = int(hm.tangent1_adr[h]), int(hm.tangent1_num[h])
   return OptimizedMesh(
     points=np.ascontiguousarray(hm.points[va : va + vn], dtype=np.float32),
     tris=np.ascontiguousarray(hm.tris[ta : ta + tn], dtype=np.int32),
@@ -287,6 +325,10 @@ def _extract_host_mesh(hm: HostMeshes, h: int) -> OptimizedMesh:
     uv1_idx=np.ascontiguousarray(hm.uv1_idx[ta : ta + tn], dtype=np.int32) if u1n > 0 else None,
     colors=np.ascontiguousarray(hm.colors[ca : ca + cn], dtype=np.float32) if cn > 0 else None,
     color_idx=np.ascontiguousarray(hm.color_idx[ta : ta + tn], dtype=np.int32) if cn > 0 else None,
+    tangents=np.ascontiguousarray(hm.tangents[ga : ga + gn], dtype=np.float32) if gn > 0 else None,
+    tangent_idx=np.ascontiguousarray(hm.tangent_idx[ta : ta + tn], dtype=np.int32) if gn > 0 else None,
+    tangents1=np.ascontiguousarray(hm.tangents[g1a : g1a + g1n], dtype=np.float32) if g1n > 0 else None,
+    tangent1_idx=np.ascontiguousarray(hm.tangent1_idx[ta : ta + tn], dtype=np.int32) if g1n > 0 else None,
   )
 
 
@@ -306,10 +348,13 @@ def apply_mesh_lod(scene: Scene, lod: MeshLod, report: LoadReport) -> Scene:
   u1idx_list: list[Rows[np.int32, 3]] = []
   col_list: list[Rows[np.float32, 4]] = []
   cidx_list: list[Rows[np.int32, 3]] = []
+  tan_list: list[Rows[np.float32, 4]] = []
+  gidx_list: list[Rows[np.int32, 3]] = []
+  g1idx_list: list[Rows[np.int32, 3]] = []
 
-  rows = np.zeros((nmesh, 12), dtype=np.int32)
+  rows = np.zeros((nmesh, 16), dtype=np.int32)
   aabb = np.zeros((nmesh, 2, 3), dtype=np.float32)
-  va = ta = na = ua = ca = 0
+  va = ta = na = ua = ca = ga = 0
   tris_before = tris_after = 0
 
   for h in range(nmesh):
@@ -323,9 +368,11 @@ def apply_mesh_lod(scene: Scene, lod: MeshLod, report: LoadReport) -> Scene:
     nu = 0 if opt.uvs is None else len(opt.uvs)
     nu1 = 0 if opt.uvs1 is None else len(opt.uvs1)
     nc = 0 if opt.colors is None else len(opt.colors)
+    ng = 0 if opt.tangents is None else len(opt.tangents)
+    ng1 = 0 if opt.tangents1 is None else len(opt.tangents1)
 
     u1a = ua + nu
-    rows[h] = (va, nv, ta, nt, na, nn, ua, nu, u1a, nu1, ca, nc)
+    rows[h] = (va, nv, ta, nt, na, nn, ua, nu, u1a, nu1, ca, nc, ga, ng, ga + ng, ng1)
     if nv > 0:
       aabb[h, 0] = opt.points.min(axis=0)
       aabb[h, 1] = opt.points.max(axis=0)
@@ -336,6 +383,8 @@ def apply_mesh_lod(scene: Scene, lod: MeshLod, report: LoadReport) -> Scene:
     uidx_list.append(opt.uv_idx if opt.uv_idx is not None else np.full((nt, 3), -1, dtype=np.int32))
     u1idx_list.append(opt.uv1_idx if opt.uv1_idx is not None else np.full((nt, 3), -1, dtype=np.int32))
     cidx_list.append(opt.color_idx if opt.color_idx is not None else np.full((nt, 3), -1, dtype=np.int32))
+    gidx_list.append(opt.tangent_idx if opt.tangent_idx is not None else np.full((nt, 3), -1, dtype=np.int32))
+    g1idx_list.append(opt.tangent1_idx if opt.tangent1_idx is not None else np.full((nt, 3), -1, dtype=np.int32))
     if opt.normals is not None:
       nrm_list.append(opt.normals)
     if opt.uvs is not None:
@@ -344,12 +393,14 @@ def apply_mesh_lod(scene: Scene, lod: MeshLod, report: LoadReport) -> Scene:
       uv_list.append(opt.uvs1)
     if opt.colors is not None:
       col_list.append(opt.colors)
+    tan_list.extend(t for t in (opt.tangents, opt.tangents1) if t is not None)
 
     va += nv
     ta += nt
     na += nn
     ua += nu + nu1
     ca += nc
+    ga += ng + ng1
 
   report.count("gpu.mesh_lod.meshes", nmesh)
   report.count("gpu.mesh_lod.triangles_before", tris_before)
@@ -368,6 +419,10 @@ def apply_mesh_lod(scene: Scene, lod: MeshLod, report: LoadReport) -> Scene:
     "uv1_num",
     "color_adr",
     "color_num",
+    "tangent_adr",
+    "tangent_num",
+    "tangent1_adr",
+    "tangent1_num",
   )
   new_meshes = HostMeshes.from_columns(
     {
@@ -382,6 +437,9 @@ def apply_mesh_lod(scene: Scene, lod: MeshLod, report: LoadReport) -> Scene:
       "uv1_idx": np.concatenate(u1idx_list) if u1idx_list else np.zeros((0, 3), dtype=np.int32),
       "colors": np.concatenate(col_list) if col_list else np.zeros((0, 4), dtype=np.float32),
       "color_idx": np.concatenate(cidx_list) if cidx_list else np.zeros((0, 3), dtype=np.int32),
+      "tangents": np.concatenate(tan_list) if tan_list else np.zeros((0, 4), dtype=np.float32),
+      "tangent_idx": np.concatenate(gidx_list) if gidx_list else np.zeros((0, 3), dtype=np.int32),
+      "tangent1_idx": np.concatenate(g1idx_list) if g1idx_list else np.zeros((0, 3), dtype=np.int32),
     }
   )
   new_meta = {k: v for k, v in scene.meta.items() if k not in ("morton_reordered", "mesh_digests", "mesh_radii")}

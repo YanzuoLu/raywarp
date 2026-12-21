@@ -84,6 +84,10 @@ _MESH_BLOB_KEYS: Final = (
   "uv1_idx",
   "colors",
   "color_idx",
+  "tangents",
+  "tangent_idx",
+  "tangents1",
+  "tangent1_idx",
   "aabb",
 )
 
@@ -113,6 +117,10 @@ def _hash_mesh_row(meshes: Meshes, i: int) -> bytes:
     v.uv1_idx,
     v.colors,
     v.color_idx,
+    v.tangents,
+    v.tangent_idx,
+    v.tangents1,
+    v.tangent1_idx,
     meshes.aabb[i],
   )
 
@@ -502,6 +510,10 @@ def extract_mesh_blob(scene: Scene, index: int) -> dict[str, Array]:
     "uv1_idx": np.ascontiguousarray(v.uv1_idx, np.int32),
     "colors": np.ascontiguousarray(v.colors, np.float32),
     "color_idx": np.ascontiguousarray(v.color_idx, np.int32),
+    "tangents": np.ascontiguousarray(v.tangents, np.float32),
+    "tangent_idx": np.ascontiguousarray(v.tangent_idx, np.int32),
+    "tangents1": np.ascontiguousarray(v.tangents1, np.float32),
+    "tangent1_idx": np.ascontiguousarray(v.tangent1_idx, np.int32),
     "aabb": np.ascontiguousarray(scene.meshes.aabb[index], np.float32),
   }
 
@@ -540,11 +552,16 @@ def assemble_meshes(digests: list[bytes], blob_store: Mapping[bytes, Mapping[str
   uv1_num = np.zeros(n, np.int32)
   color_adr = np.zeros(n, np.int32)
   color_num = np.zeros(n, np.int32)
+  tangent_adr = np.zeros(n, np.int32)
+  tangent_num = np.zeros(n, np.int32)
+  tangent1_adr = np.zeros(n, np.int32)
+  tangent1_num = np.zeros(n, np.int32)
   aabb = np.zeros((n, 2, 3), np.float32)
 
   pts_l, tris_l, nrm_l, nidx_l = [], [], [], []
   uv_l, uidx_l, u1idx_l, col_l, cidx_l = [], [], [], [], []
-  v_off = t_off = n_off = u_off = c_off = 0
+  tan_l, gidx_l, g1idx_l = [], [], []
+  v_off = t_off = n_off = u_off = c_off = g_off = 0
   for i, b in enumerate(blobs):
     p, tr = b["points"], b["tris"]
     nr, ni = b["normals"], b["normal_idx"]
@@ -558,6 +575,13 @@ def assemble_meshes(digests: list[bytes], blob_store: Mapping[bytes, Mapping[str
     uv1_adr[i], uv1_num[i] = u_off, len(u1)
     u_off += len(u1)
     color_adr[i], color_num[i] = c_off, len(co)
+    g0, gi0, g1, gi1 = b["tangents"], b["tangent_idx"], b["tangents1"], b["tangent1_idx"]
+    tangent_adr[i], tangent_num[i] = g_off, len(g0)
+    tangent1_adr[i], tangent1_num[i] = g_off + len(g0), len(g1)
+    g_off += len(g0) + len(g1)
+    tan_l.extend(g for g in (g0, g1) if len(g))
+    gidx_l.append(gi0)
+    g1idx_l.append(gi1)
     aabb[i] = b["aabb"]
     v_off += len(p)
     t_off += len(tr)
@@ -591,6 +615,10 @@ def assemble_meshes(digests: list[bytes], blob_store: Mapping[bytes, Mapping[str
     "uv1_num": uv1_num,
     "color_adr": color_adr,
     "color_num": color_num,
+    "tangent_adr": tangent_adr,
+    "tangent_num": tangent_num,
+    "tangent1_adr": tangent1_adr,
+    "tangent1_num": tangent1_num,
     "aabb": aabb,
     "points": np.concatenate(pts_l, axis=0) if pts_l else np.zeros((0, 3), np.float32),
     "tris": np.concatenate(tris_l, axis=0) if tris_l else np.zeros((0, 3), np.int32),
@@ -601,6 +629,9 @@ def assemble_meshes(digests: list[bytes], blob_store: Mapping[bytes, Mapping[str
     "uv1_idx": np.concatenate(u1idx_l, axis=0) if u1idx_l else np.zeros((0, 3), np.int32),
     "colors": np.concatenate(col_l, axis=0) if col_l else np.zeros((0, 4), np.float32),
     "color_idx": np.concatenate(cidx_l, axis=0) if cidx_l else np.zeros((0, 3), np.int32),
+    "tangents": np.concatenate(tan_l, axis=0) if tan_l else np.zeros((0, 4), np.float32),
+    "tangent_idx": np.concatenate(gidx_l, axis=0) if gidx_l else np.zeros((0, 3), np.int32),
+    "tangent1_idx": np.concatenate(g1idx_l, axis=0) if g1idx_l else np.zeros((0, 3), np.int32),
   })
 
 

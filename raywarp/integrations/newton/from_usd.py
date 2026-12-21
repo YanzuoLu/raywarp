@@ -390,6 +390,8 @@ def _concat_meshes(base: Meshes, extra: Meshes) -> Meshes:
     "uv_adr": len(base.uvs),
     "uv1_adr": len(base.uvs),
     "color_adr": len(base.colors),
+    "tangent_adr": len(base.tangents),
+    "tangent1_adr": len(base.tangents),
   }
   cols = {
     name: np.concatenate([mine[name], _shift_nonneg(theirs[name], shifts[name]) if name in shifts else theirs[name]])

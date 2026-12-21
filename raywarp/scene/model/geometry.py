@@ -255,10 +255,15 @@ class _MortonWork:
   uv1_idx: np.ndarray | None
   colors: np.ndarray | None
   color_idx: np.ndarray | None
+  tangents: np.ndarray | None
+  tangent_idx: np.ndarray | None
+  tangent1_idx: np.ndarray | None
   excl_n: set[int]
   excl_u0: set[int]
   excl_u1: set[int]
   excl_c: set[int]
+  excl_g0: set[int]
+  excl_g1: set[int]
 
   def reorder_mesh(self, m: int) -> None:
     """Reorders triangles and vertices of host mesh `m` in place in the copied buffers."""
@@ -280,6 +285,8 @@ class _MortonWork:
       (self.uvs, self.uv_idx, int(hm.uv_adr[m]), int(hm.uv_num[m]), m in self.excl_u0),
       (self.uvs, self.uv1_idx, int(hm.uv1_adr[m]), int(hm.uv1_num[m]), m in self.excl_u1),
       (self.colors, self.color_idx, int(hm.color_adr[m]), int(hm.color_num[m]), m in self.excl_c),
+      (self.tangents, self.tangent_idx, int(hm.tangent_adr[m]), int(hm.tangent_num[m]), m in self.excl_g0),
+      (self.tangents, self.tangent1_idx, int(hm.tangent1_adr[m]), int(hm.tangent1_num[m]), m in self.excl_g1),
     ):
       _reorder_attr_slice(
         pool,
@@ -317,6 +324,12 @@ def morton_reorder_table(hm: HostMeshes, *, min_tris: int = MORTON_MIN_TRIS) -> 
   u0_num = np.asarray(hm.uv_num, np.int64)
   u1_num = np.asarray(hm.uv1_num, np.int64)
   c_num = np.asarray(hm.color_num, np.int64)
+  g0_num = np.asarray(hm.tangent_num, np.int64)
+  g1_num = np.asarray(hm.tangent1_num, np.int64)
+  excl_tangent_all = _disjoint_slices(
+    [*np.asarray(hm.tangent_adr, np.int64).tolist(), *np.asarray(hm.tangent1_adr, np.int64).tolist()],
+    [*g0_num.tolist(), *g1_num.tolist()],
+  )
   excl_uv_all = _disjoint_slices(
     [*np.asarray(hm.uv_adr, np.int64).tolist(), *np.asarray(hm.uv1_adr, np.int64).tolist()],
     [*u0_num.tolist(), *u1_num.tolist()],
@@ -326,6 +339,8 @@ def morton_reorder_table(hm: HostMeshes, *, min_tris: int = MORTON_MIN_TRIS) -> 
   has_u0 = any(u0_num[m] > 0 for m in candidates)
   has_u1 = any(u1_num[m] > 0 for m in candidates)
   has_c = any(c_num[m] > 0 for m in candidates)
+  has_g0 = any(g0_num[m] > 0 for m in candidates)
+  has_g1 = any(g1_num[m] > 0 for m in candidates)
 
   work = _MortonWork(
     hm=hm,
@@ -338,10 +353,15 @@ def morton_reorder_table(hm: HostMeshes, *, min_tris: int = MORTON_MIN_TRIS) -> 
     uv1_idx=np.array(arrays["uv1_idx"], dtype=np.int32, copy=True) if has_u1 else None,
     colors=np.array(arrays["colors"], dtype=np.float32, copy=True) if has_c else None,
     color_idx=np.array(arrays["color_idx"], dtype=np.int32, copy=True) if has_c else None,
+    tangents=np.array(arrays["tangents"], dtype=np.float32, copy=True) if (has_g0 or has_g1) else None,
+    tangent_idx=np.array(arrays["tangent_idx"], dtype=np.int32, copy=True) if has_g0 else None,
+    tangent1_idx=np.array(arrays["tangent1_idx"], dtype=np.int32, copy=True) if has_g1 else None,
     excl_n=_disjoint_slices(np.asarray(hm.normal_adr, np.int64).tolist(), n_num.tolist()),
     excl_u0={m for m in range(nmesh) if m in excl_uv_all},
     excl_u1={m for m in range(nmesh) if (m + nmesh) in excl_uv_all},
     excl_c=_disjoint_slices(np.asarray(hm.color_adr, np.int64).tolist(), c_num.tolist()),
+    excl_g0={m for m in range(nmesh) if m in excl_tangent_all},
+    excl_g1={m for m in range(nmesh) if (m + nmesh) in excl_tangent_all},
   )
   if len(candidates) >= 4 and int(tri_num[candidates].sum()) >= 10_000:
     with concurrent.futures.ThreadPoolExecutor(min(_MORTON_THREADS, len(candidates))) as pool:
@@ -360,6 +380,9 @@ def morton_reorder_table(hm: HostMeshes, *, min_tris: int = MORTON_MIN_TRIS) -> 
     "uv1_idx": work.uv1_idx,
     "colors": work.colors,
     "color_idx": work.color_idx,
+    "tangents": work.tangents,
+    "tangent_idx": work.tangent_idx,
+    "tangent1_idx": work.tangent1_idx,
   }
   for k_name, val in updates.items():
     if val is not None:

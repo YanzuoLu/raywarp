@@ -253,9 +253,13 @@ _MESH_ROW_COLS: Final = (
   "uv1_num",
   "color_adr",
   "color_num",
+  "tangent_adr",
+  "tangent_num",
+  "tangent1_adr",
+  "tangent1_num",
   "aabb",
 )
-_MESH_TRI_COLS: Final = ("tris", "normal_idx", "uv_idx", "uv1_idx", "color_idx")
+_MESH_TRI_COLS: Final = ("tris", "normal_idx", "uv_idx", "uv1_idx", "color_idx", "tangent_idx", "tangent1_idx")
 _EXTRA_POOL_COLS: Final = ("tex_input", "tex_material", "tex", "tex_channel", "tex_scale", "tex_bias", "uv_xform", "uv_set")
 _VALID_CHANNELS: Final = frozenset({1, 2, 4})
 _VALID_PIXELS: Final = frozenset(int(p) for p in PIXEL_DTYPES)
@@ -268,10 +272,8 @@ def _check_sparse_meshes(mesh_arrays: Mapping[str, Array]) -> None:
     ("tris", (3,)),
     ("tri_adr", ()),
     ("tri_num", ()),
-    ("uv1_num", ()),
-    ("color_num", ()),
-    ("uv1_idx", (3,)),
-    ("color_idx", (3,)),
+    *((count, ()) for count in SPARSE_ROWS.values()),
+    *((name, (3,)) for name in SPARSE_ROWS),
   ):
     if col not in mesh_arrays:
       raise ValueError(f"Meshes: missing column {col!r}")
@@ -281,7 +283,7 @@ def _check_sparse_meshes(mesh_arrays: Mapping[str, Array]) -> None:
   tri_adr, tri_num = mesh_arrays["tri_adr"], mesh_arrays["tri_num"]
   nmesh = len(tri_adr)
   ntri = len(mesh_arrays["tris"])
-  for col in ("tri_num", "uv1_num", "color_num"):
+  for col in ("tri_num", *SPARSE_ROWS.values()):
     if len(mesh_arrays[col]) != nmesh:
       raise ValueError(f"Meshes.{col}: row count {len(mesh_arrays[col])} != {nmesh}")
   _check_range("Meshes.tri", tri_adr, tri_num, ntri)
@@ -340,6 +342,8 @@ def _validate_scene(scene: Scene) -> None:
   _check_range("Meshes.uv", m.uv_adr, m.uv_num, len(m.uvs))
   _check_range("Meshes.uv1", m.uv1_adr, m.uv1_num, len(m.uvs))
   _check_range("Meshes.color", m.color_adr, m.color_num, len(m.colors))
+  _check_range("Meshes.tangent", m.tangent_adr, m.tangent_num, len(m.tangents))
+  _check_range("Meshes.tangent1", m.tangent1_adr, m.tangent1_num, len(m.tangents))
 
   inst = scene.instances
   _check_equal_lengths("Instances", {c: len(getattr(inst, c)) for c in Instances.SCHEMA})

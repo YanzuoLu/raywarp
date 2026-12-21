@@ -106,7 +106,7 @@ def split_transforms(xform: Matrices[np.float32, 3, 4]) -> Transforms:
 # The per-mesh columns of a host mesh table (the rest are its pools).
 _MESH_COLUMNS: Final = tuple(name for name in HostMeshes.SCHEMA if name.endswith(("_adr", "_num")) or name == "aabb")
 # The per-triangle pools of a host mesh table ("tris" first: `tri_adr` addresses them all).
-_PER_TRIANGLE: Final = ("tris", "normal_idx", "uv_idx", "uv1_idx", "color_idx")
+_PER_TRIANGLE: Final = ("tris", "normal_idx", "uv_idx", "uv1_idx", "color_idx", "tangent_idx", "tangent1_idx")
 
 
 # Rows a host mesh pool may hold: its addresses (`vert_adr`, `normal_adr`, ...) and the core's are
@@ -264,7 +264,7 @@ def bake_stretches(scene: Scene, *, scaled: bool, report: LoadReport, paths: Pat
   and without `scaled` s), the shape rounded to `_STRETCH_DECIMALS` and s to float32, so equal
   authored stretches share one. A copy holds points S p / s, normals (S / s)^-T n normalised, its
   triangles' winding reversed for a mirror (det S < 0), so that faces keep the side their normals
-  face; UVs and colors shared. A degenerate S (|det| below `_DEGENERATE_DET`) is dropped,
+  face; UVs, colors and tangents shared. A degenerate S (|det| below `_DEGENERATE_DET`) is dropped,
   reported. The kernels read every mesh as it is, in its instance's frame (s R)."""
   return bake_stretches_with_transforms(scene, scaled=scaled, report=report, paths=paths)[0]
 
@@ -884,6 +884,10 @@ def _append_mesh_row(pools: _Pools, row: tuple[int, ...], aabb: np.ndarray) -> i
     "uv1_num",
     "color_adr",
     "color_num",
+    "tangent_adr",
+    "tangent_num",
+    "tangent1_adr",
+    "tangent1_num",
   )
   for col_name, val in zip(names, row, strict=True):
     pools.append(col_name, np.array([val], np.int32))
@@ -911,7 +915,14 @@ def _copy_kept_meshes(pools: _Pools, hm: HostMeshes, kept_mesh_ids: list[int]) -
     pools.append("uv1_idx", hm.uv1_idx[ta0 : ta0 + tn])
     ca = pools.append("colors", hm.colors[ca0 : ca0 + cn]) if cn > 0 else 0
     pools.append("color_idx", hm.color_idx[ta0 : ta0 + tn])
-    mapping[m] = _append_mesh_row(pools, (va, vn, ta, tn, na, nn, ua, un, u1a, u1n, ca, cn), np.asarray(hm.aabb[m]))
+    ga0, gn = int(hm.tangent_adr[m]), int(hm.tangent_num[m])
+    g1a0, g1n = int(hm.tangent1_adr[m]), int(hm.tangent1_num[m])
+    ga = pools.append("tangents", hm.tangents[ga0 : ga0 + gn]) if gn > 0 else 0
+    pools.append("tangent_idx", hm.tangent_idx[ta0 : ta0 + tn])
+    g1a = pools.append("tangents", hm.tangents[g1a0 : g1a0 + g1n]) if g1n > 0 else 0
+    pools.append("tangent1_idx", hm.tangent1_idx[ta0 : ta0 + tn])
+    row = (va, vn, ta, tn, na, nn, ua, un, u1a, u1n, ca, cn, ga, gn, g1a, g1n)
+    mapping[m] = _append_mesh_row(pools, row, np.asarray(hm.aabb[m]))
   return mapping
 
 
@@ -978,6 +989,8 @@ def _bake_merged_chunk(
       c_off += cn
     else:
       pools.append("color_idx", np.full((tn, 3), -1, np.int32))
+    pools.append("tangent_idx", np.full((tn, 3), -1, np.int32))
+    pools.append("tangent1_idx", np.full((tn, 3), -1, np.int32))
   u1a_base = pools.sizes["uvs"] if has_u1 else 0
   for u1_part in u1_chunks:
     pools.append("uvs", u1_part)
@@ -994,6 +1007,10 @@ def _bake_merged_chunk(
     u1_off,
     ca_base,
     c_off,
+    0,
+    0,
+    0,
+    0,
   )
   return _append_mesh_row(pools, row, np.stack([bb_min, bb_max]))
 
@@ -1096,7 +1113,8 @@ def merge_static_meshes(scene: Scene, *, report: LoadReport) -> Scene:
   total_n = sum(int(hm.normal_num[m]) for m in all_m)
   total_u = sum(int(hm.uv_num[m]) + int(hm.uv1_num[m]) for m in all_m)
   total_c = sum(int(hm.color_num[m]) for m in all_m)
-  if max(total_v, total_t, total_n, total_u, total_c) > _MAX_POOL_ROWS:
+  total_g = sum(int(hm.tangent_num[m]) + int(hm.tangent1_num[m]) for m in kept_mesh_ids)
+  if max(total_v, total_t, total_n, total_u, total_c, total_g) > _MAX_POOL_ROWS:
     return scene
 
   empty_hm: dict[str, Array] = {
@@ -1115,6 +1133,9 @@ def merge_static_meshes(scene: Scene, *, report: LoadReport) -> Scene:
       "uv1_idx": total_t,
       "colors": total_c,
       "color_idx": total_t,
+      "tangents": total_g,
+      "tangent_idx": total_t,
+      "tangent1_idx": total_t,
     },
   )
   old_mesh_to_new = _copy_kept_meshes(pools, hm, kept_mesh_ids)

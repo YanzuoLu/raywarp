@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Final, final
 import numpy as np
 import numpy.typing as npt
 
-from raywarp.scene.build.mesh_pool import MeshAttributes
+from raywarp.scene.build.mesh_pool import CORNER_POOLS, MeshAttributes
 from raywarp.scene.model import geometry
 from raywarp.scene.model.types import (
   NO_MATERIAL,
@@ -288,24 +288,16 @@ def _build_chunk(
   c_points, c_tris = _compact_pool(points, sub_tris)
   c_part = None if part is None else np.ascontiguousarray(part[tri_indices], dtype=np.int32)
   c_attrs: dict[str, _CornerPair] = {}
-  for val_name in ("normals", "uvs", "uvs1", "colors"):
+  for val_name, _index, _width in CORNER_POOLS:
     vals, idx = attrs[val_name]
     c_attrs[val_name] = (None, None) if (vals is None or idx is None) else _compact_pool(vals, idx[tri_indices])
   if optimize_cache:
     c_points, c_tris, c_attrs, c_part = optimize_mesh_cache(c_points, c_tris, attrs=c_attrs, tri_part=c_part)
   mesh_attrs = MeshAttributes()
-  n_v, n_i = c_attrs["normals"]
-  if n_v is not None and n_i is not None:
-    mesh_attrs["normals"], mesh_attrs["normal_idx"] = n_v, n_i
-  u_v, u_i = c_attrs["uvs"]
-  if u_v is not None and u_i is not None:
-    mesh_attrs["uvs"], mesh_attrs["uv_idx"] = u_v, u_i
-  u1_v, u1_i = c_attrs["uvs1"]
-  if u1_v is not None and u1_i is not None:
-    mesh_attrs["uvs1"], mesh_attrs["uv1_idx"] = u1_v, u1_i
-  col_v, col_i = c_attrs["colors"]
-  if col_v is not None and col_i is not None:
-    mesh_attrs["colors"], mesh_attrs["color_idx"] = col_v, col_i
+  for val_name, index, _width in CORNER_POOLS:
+    vals, idx = c_attrs[val_name]
+    if vals is not None and idx is not None:
+      mesh_attrs[val_name], mesh_attrs[index] = vals, idx
   return MeshChunk(points=c_points, tris=c_tris, attributes=mesh_attrs, tri_part=c_part, aabb=_aabb(c_points))
 
 
@@ -324,7 +316,8 @@ def chunk_mesh(
   Args:
     points: (V, 3) finite vertex positions.
     tris: (T, 3) triangle vertex indices.
-    attributes: optional `MeshAttributes` (normals, uvs, uvs1, colors and their corner indices).
+    attributes: optional `MeshAttributes` (normals, uvs, uvs1, colors, tangents, tangents1 and their
+      corner indices).
     tri_part: optional (T,) per-triangle part / material indices preserved per chunk.
     max_tris: maximum triangles per output chunk (default 65,536).
     weld: weld duplicate vertex positions within `geometry.WELD_TOLERANCE` before chunking
@@ -345,10 +338,8 @@ def chunk_mesh(
     return []
   a = MeshAttributes() if attributes is None else attributes
   attrs: dict[str, _CornerPair] = {
-    "normals": _normalize_attr("normals", a.get("normals"), a.get("normal_idx"), width=3, tris=t, npoint=len(p)),
-    "uvs": _normalize_attr("uvs", a.get("uvs"), a.get("uv_idx"), width=2, tris=t, npoint=len(p)),
-    "uvs1": _normalize_attr("uvs1", a.get("uvs1"), a.get("uv1_idx"), width=2, tris=t, npoint=len(p)),
-    "colors": _normalize_attr("colors", a.get("colors"), a.get("color_idx"), width=4, tris=t, npoint=len(p)),
+    name: _normalize_attr(name, a.get(name), a.get(index), width=width, tris=t, npoint=len(p))
+    for name, index, width in CORNER_POOLS
   }
   if weld and len(p):
     rep, inv = geometry.weld(p)

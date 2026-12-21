@@ -33,6 +33,12 @@ class MeshAttributes(TypedDict, total=False):
     uv1_idx: (T, 3) corner indices into `uvs1`.
     colors: (C, 3 | 4) linear vertex colors (alpha 1 if absent).
     color_idx: (T, 3) corner indices into `colors`.
+    tangents: (K, 4) tangent pool of UV set 0: the tangent (x, y, z, in the mesh's own coordinates)
+      and the bitangent sign (w, +1 or -1) of each corner, as Blender's `calc_tangents` gives them
+      (MikkTSpace); an all-zero row is a corner without a tangent.
+    tangent_idx: (T, 3) corner indices into `tangents`.
+    tangents1: (K1, 4) tangent pool of UV set 1, as `tangents`.
+    tangent1_idx: (T, 3) corner indices into `tangents1`.
   """
 
   normals: npt.ArrayLike | None
@@ -43,11 +49,25 @@ class MeshAttributes(TypedDict, total=False):
   uv1_idx: npt.ArrayLike | None
   colors: npt.ArrayLike | None
   color_idx: npt.ArrayLike | None
+  tangents: npt.ArrayLike | None
+  tangent_idx: npt.ArrayLike | None
+  tangents1: npt.ArrayLike | None
+  tangent1_idx: npt.ArrayLike | None
 
 
-# Each value pool of `MeshAttributes` and its corner index.
-_POOLS: Final = (("normals", "normal_idx"), ("uvs", "uv_idx"), ("uvs1", "uv1_idx"), ("colors", "color_idx"))
-# The joined pools of `Meshes` (the second UV set's values join the uvs pool): (name, width, dtype).
+# Each value pool of `MeshAttributes`, its corner index and its row width.
+CORNER_POOLS: Final = (
+  ("normals", "normal_idx", 3),
+  ("uvs", "uv_idx", 2),
+  ("uvs1", "uv1_idx", 2),
+  ("colors", "color_idx", 4),
+  ("tangents", "tangent_idx", 4),
+  ("tangents1", "tangent1_idx", 4),
+)
+# The tangent pools of `MeshAttributes`.
+_TANGENTS: Final = frozenset({"tangents", "tangents1"})
+# The joined pools of `Meshes` (the second UV set's values join the uvs pool, the second tangent
+# set's the tangents pool): (name, width, dtype).
 _COLUMNS: Final = (
   ("points", 3, np.float32),
   ("tris", 3, np.int32),
@@ -58,6 +78,9 @@ _COLUMNS: Final = (
   ("uv1_idx", 3, np.int32),
   ("colors", 4, np.float32),
   ("color_idx", 3, np.int32),
+  ("tangents", 4, np.float32),
+  ("tangent_idx", 3, np.int32),
+  ("tangent1_idx", 3, np.int32),
 )
 
 
@@ -71,10 +94,10 @@ def _all_finite(values: Array) -> bool:
 def finite_attributes(attributes: MeshAttributes, report: LoadReport, where: object, *, source: str = "Mesh") -> MeshAttributes:
   """`attributes` without the value pools holding NaN / inf (each dropped with its index and
   reported as `<source>.<pool>.non_finite` at `where`): an adapter's way to keep a mesh whose
-  authored normals, UVs or colors are broken (flat normals, no UVs, no colors) where
-  `SceneBuilder.add_mesh` rejects them."""
+  authored normals, UVs, colors or tangents are broken (flat normals, no UVs, no colors, no
+  tangents) where `SceneBuilder.add_mesh` rejects them."""
   out = MeshAttributes(**attributes)
-  for pool, index in _POOLS:
+  for pool, index, _width in CORNER_POOLS:
     values = out.get(pool)
     if values is not None:
       arr = np.asarray(values)
@@ -104,6 +127,10 @@ class MeshRow:
   uv1_num: int
   color_adr: int
   color_num: int
+  tangent_adr: int
+  tangent_num: int
+  tangent1_adr: int
+  tangent1_num: int
 
 
 # A corner attribute: (values (n, width) float32, corner indices (T, 3) int32), both None if absent.
@@ -121,12 +148,14 @@ class _Mesh:
   uvs: Corner
   uvs1: Corner
   colors: Corner
+  tangents: Corner
+  tangents1: Corner
   counts: Column[np.int64]  # triangles per part
 
   def key(self) -> bytes:
     """Content hash (dedup key)."""
     h = hashlib.blake2b(digest_size=20)
-    pools = (self.normals, self.uvs, self.uvs1, self.colors)
+    pools = (self.normals, self.uvs, self.uvs1, self.colors, self.tangents, self.tangents1)
     for a in (self.points, self.tris, *(x for pair in pools for x in pair), self.counts):
       if a is None:
         h.update(b"-")
@@ -175,12 +204,27 @@ def _corner(  # noqa: PLR0913  # named pool and index, then keyword-only shape/c
   v = np.ascontiguousarray(v.reshape(-1, width))
   if not _all_finite(v):
     raise ValueError(f"mesh {name}: NaN / inf values")
+  if name in _TANGENTS:
+    _check_tangents(name, v)
   i = tris if index is None else _indices(index, name=name, count=len(v)).reshape(-1, 3)
   if index is None and len(v) != npoint:
     raise ValueError(f"{name} without an index must be per vertex: {len(v)} values for {npoint} points")
   if i.shape != tris.shape:
     raise ValueError(f"mesh {name}: corner indices must have shape {tris.shape}, got {i.shape}")
   return v, i
+
+
+def _check_tangents(name: str, values: np.ndarray[[int, int], np.dtype[np.float32]]) -> None:
+  """Checks that each tangent row carries a bitangent sign of +1 or -1, or is all zero (none).
+
+  Raises:
+    ValueError: for another sign.
+  """
+  sign = values[:, 3]
+  bad = (np.abs(sign) != 1.0) & np.any(values != 0.0, axis=1)
+  if bad.any():
+    i = int(np.flatnonzero(bad)[0])
+    raise ValueError(f"mesh {name}: bitangent signs must be +1 or -1 (an all-zero row: none), row {i} is {values[i]}")
 
 
 def _mesh(
@@ -196,17 +240,17 @@ def _mesh(
   _check_rows(t, name="triangle", width=3)
   t = _indices(t, name="triangle", count=len(p)).reshape(-1, 3)
   a = attributes
-  normals = _corner("normals", a.get("normals"), a.get("normal_idx"), width=3, tris=t, npoint=len(p))
-  uvs = _corner("uvs", a.get("uvs"), a.get("uv_idx"), width=2, tris=t, npoint=len(p))
-  uvs1 = _corner("uvs1", a.get("uvs1"), a.get("uv1_idx"), width=2, tris=t, npoint=len(p))
-  colors = _corner("colors", a.get("colors"), a.get("color_idx"), width=4, tris=t, npoint=len(p))
+  for pool, index, _width in CORNER_POOLS:
+    if pool in _TANGENTS and a.get(pool) is None and a.get(index) is not None:
+      raise ValueError(f"mesh {index} without {pool}")
+  c = {pool: _corner(pool, a.get(pool), a.get(index), width=w, tris=t, npoint=len(p)) for pool, index, w in CORNER_POOLS}
   part = None if tri_part is None else _indices(tri_part, name="tri_part", count=nparts)
   if part is not None and len(part) != len(t):
     raise ValueError(f"tri_part must give each of the {len(t)} triangles a part in [0, {nparts})")
   if part is None or nparts == 1:
     counts = np.zeros(nparts, np.int64)
     counts[0] = len(t)
-    return _Mesh(points=p, tris=t, normals=normals, uvs=uvs, uvs1=uvs1, colors=colors, counts=counts)
+    return _Mesh(points=p, tris=t, counts=counts, **c)
   order = np.argsort(part, kind="stable")
 
   def sort(corner: Corner) -> Corner:
@@ -214,9 +258,7 @@ def _mesh(
     return corner[0], None if corner[1] is None else corner[1][order]
 
   counts = np.bincount(part, minlength=nparts).astype(np.int64)
-  return _Mesh(
-    points=p, tris=t[order], normals=sort(normals), uvs=sort(uvs), uvs1=sort(uvs1), colors=sort(colors), counts=counts
-  )
+  return _Mesh(points=p, tris=t[order], counts=counts, **{pool: sort(corner) for pool, corner in c.items()})
 
 
 @final
@@ -226,7 +268,7 @@ class MeshPool:
   def __init__(self) -> None:
     """An empty pool."""
     self._chunks: dict[str, list[Array]] = {name: [] for name, _, _ in _COLUMNS}
-    self._sizes = {"points": 0, "tris": 0, "normals": 0, "uvs": 0, "colors": 0}
+    self._sizes = {"points": 0, "tris": 0, "normals": 0, "uvs": 0, "colors": 0, "tangents": 0}
     self._rows: list[MeshRow] = []
     self._aabb: list[Rows[np.float32, 3]] = []
     self._keys: dict[bytes, tuple[MeshId, ...]] = {}
@@ -262,13 +304,17 @@ class MeshPool:
     """Appends a new mesh's pools and one row per non-empty part; returns the part ids."""
     sizes, chunks = self._sizes, self._chunks
     v0, t0, n0, c0, u0 = sizes["points"], sizes["tris"], sizes["normals"], sizes["colors"], sizes["uvs"]
+    g0 = sizes["tangents"]
     (n, ni), (u, ui), (u1, u1i), (c, ci) = mesh.normals, mesh.uvs, mesh.uvs1, mesh.colors
+    (g, gi), (g1, g1i) = mesh.tangents, mesh.tangents1
     u10 = u0 + (0 if u is None else len(u))  # the second UV set follows the first in the uvs pool
+    g10 = g0 + (0 if g is None else len(g))  # the second tangent set follows the first
     chunks["points"].append(mesh.points)
     chunks["tris"].append(mesh.tris)
-    for name, idx in (("normal_idx", ni), ("uv_idx", ui), ("uv1_idx", u1i), ("color_idx", ci)):
+    indices = (("normal_idx", ni), ("uv_idx", ui), ("uv1_idx", u1i), ("color_idx", ci), ("tangent_idx", gi), ("tangent1_idx", g1i))
+    for name, idx in indices:
       chunks[name].append(idx if idx is not None else np.full_like(mesh.tris, -1))
-    for name, values in (("normals", n), ("uvs", u), ("uvs", u1), ("colors", c)):
+    for name, values in (("normals", n), ("uvs", u), ("uvs", u1), ("colors", c), ("tangents", g), ("tangents", g1)):
       if values is not None:
         chunks[name].append(values)
         sizes[name] += len(values)
@@ -303,6 +349,10 @@ class MeshPool:
           uv1_num=num(u1),
           color_adr=c0,
           color_num=num(c),
+          tangent_adr=g0,
+          tangent_num=num(g),
+          tangent1_adr=g10,
+          tangent1_num=num(g1),
         )
       )
       self._aabb.append(aabb)
@@ -314,7 +364,7 @@ class MeshPool:
 
     Raises:
       ValueError: when a pool holds more rows than its int32 addresses reach (2^31 - 1; the
-        second UV set shares the UV pool).
+        second UV and tangent sets share the first's pools).
     """
     over = {name: n for name, n in self._sizes.items() if n > _INT32_MAX}
     if over:

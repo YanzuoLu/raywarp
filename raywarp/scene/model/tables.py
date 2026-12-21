@@ -42,6 +42,10 @@ class MeshView:
   uv1_idx: Rows[np.int32, 3]
   colors: Rows[np.float32, 4]
   color_idx: Rows[np.int32, 3]
+  tangents: Rows[np.float32, 4]
+  tangent_idx: Rows[np.int32, 3]
+  tangents1: Rows[np.float32, 4]
+  tangent1_idx: Rows[np.int32, 3]
 
 
 @final
@@ -60,7 +64,11 @@ class Meshes(Table):
   is stored in the same `uvs` pool at `uv1_adr` (`uv1_num` values, 0 = none) with its own
   corner indices `uv1_idx`. Vertex colors (linear RGBA, multiplying the base color of
   materials with MaterialFlags.VERTEX_COLOR) are the `colors` pool at `color_adr` with corner
-  indices `color_idx` (`color_num == 0`: none). Index rows of meshes without the attribute are -1.
+  indices `color_idx` (`color_num == 0`: none). The tangents of UV sets 0 and 1
+  (`mesh_pool.MeshAttributes`: object-space tangent and bitangent sign rows, all zero for a corner
+  without one) share the `tangents` pool: set 0 at `tangent_adr` (`tangent_num` values, 0 = none)
+  with corner indices `tangent_idx`, set 1 at `tangent1_adr` with `tangent1_idx`. Index rows of
+  meshes without the attribute are -1.
   """
 
   # The per-mesh address / count columns (`mesh_pool.MeshRow`), then the pools.
@@ -77,6 +85,10 @@ class Meshes(Table):
     "uv1_num": (I32, ()),
     "color_adr": (I32, ()),
     "color_num": (I32, ()),
+    "tangent_adr": (I32, ()),
+    "tangent_num": (I32, ()),
+    "tangent1_adr": (I32, ()),
+    "tangent1_num": (I32, ()),
     "aabb": (F32, (2, 3)),
     "points": (F32, (3,)),
     "tris": (I32, (3,)),
@@ -87,6 +99,9 @@ class Meshes(Table):
     "uv1_idx": (I32, (3,)),
     "colors": (F32, (4,)),
     "color_idx": (I32, (3,)),
+    "tangents": (F32, (4,)),
+    "tangent_idx": (I32, (3,)),
+    "tangent1_idx": (I32, (3,)),
   }
   vert_adr: Column[np.int32]
   vert_num: Column[np.int32]
@@ -100,6 +115,10 @@ class Meshes(Table):
   uv1_num: Column[np.int32]
   color_adr: Column[np.int32]
   color_num: Column[np.int32]
+  tangent_adr: Column[np.int32]
+  tangent_num: Column[np.int32]
+  tangent1_adr: Column[np.int32]
+  tangent1_num: Column[np.int32]
   aabb: Matrices[np.float32, 2, 3]
   points: Rows[np.float32, 3]
   tris: Rows[np.int32, 3]
@@ -110,6 +129,9 @@ class Meshes(Table):
   uv1_idx: Rows[np.int32, 3]
   colors: Rows[np.float32, 4]
   color_idx: Rows[np.int32, 3]
+  tangents: Rows[np.float32, 4]
+  tangent_idx: Rows[np.int32, 3]
+  tangent1_idx: Rows[np.int32, 3]
 
   def stored_rows(self) -> dict[str, Rows[np.int32, 3]]:
     """The optional corner-index tables (`SPARSE_ROWS`) as a `.rayw` stores them: the rows of the
@@ -156,6 +178,7 @@ class Meshes(Table):
     v, nv, t, nt = int(self.vert_adr[i]), int(self.vert_num[i]), int(self.tri_adr[i]), int(self.tri_num[i])
     n, nn, u, nu = int(self.normal_adr[i]), int(self.normal_num[i]), int(self.uv_adr[i]), int(self.uv_num[i])
     u1, nu1, c, nc = int(self.uv1_adr[i]), int(self.uv1_num[i]), int(self.color_adr[i]), int(self.color_num[i])
+    g, ng, g1, ng1 = int(self.tangent_adr[i]), int(self.tangent_num[i]), int(self.tangent1_adr[i]), int(self.tangent1_num[i])
     return MeshView(
       points=self.points[v : v + nv],
       tris=self.tris[t : t + nt],
@@ -167,12 +190,21 @@ class Meshes(Table):
       uv1_idx=self.uv1_idx[t : t + nt],
       colors=self.colors[c : c + nc],
       color_idx=self.color_idx[t : t + nt],
+      tangents=self.tangents[g : g + ng],
+      tangent_idx=self.tangent_idx[t : t + nt],
+      tangents1=self.tangents[g1 : g1 + ng1],
+      tangent1_idx=self.tangent1_idx[t : t + nt],
     )
 
 
 # Corner-index tables of optional attributes -> their per-mesh count column: a `.rayw` stores the
 # rows of the meshes with the attribute only (`Meshes.stored_rows`).
-SPARSE_ROWS: Final = {"uv1_idx": "uv1_num", "color_idx": "color_num"}
+SPARSE_ROWS: Final = {
+  "uv1_idx": "uv1_num",
+  "color_idx": "color_num",
+  "tangent_idx": "tangent_num",
+  "tangent1_idx": "tangent1_num",
+}
 
 
 def _rows_with(
