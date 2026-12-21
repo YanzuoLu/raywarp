@@ -13,7 +13,10 @@ differences from `wp.Bvh.rebuild`:
 * every kernel reads the cadence's gate (`cadence.Cadence.due`) and returns when it is closed:
   an eager frame launches the rebuild every frame and it runs on the device's schedule, without
   `wp.capture_if`'s per-frame host read of the gate. A captured frame records the launches as a
-  `wp.capture_if` body: replays skip them on the frames without a rebuild.
+  `wp.capture_if` body: replays skip them on the frames without a rebuild. Without conditional
+  graph nodes (a driver older than CUDA 12.4, `DeviceCaps.conditional_graphs`) a captured frame
+  records the launches as an eager frame enqueues them: every replay runs them on the device's
+  schedule like an eager frame, and no tree buffer is written while the gate is closed.
 The Morton codes are relative to each world's own centre bounds (Warp's span every world: worlds
 far apart, as in tiled environment grids, then share few code bits); the sort within a world is
 a rank count over its `group_size` boxes (no global sort, no sort scratch).
@@ -848,7 +851,9 @@ class Rebuild:
     self._n = n
     self._low = wp.zeros(nworld, dtype=wp.vec3, device=device)
     self._inv = wp.zeros(nworld, dtype=wp.vec3, device=device)
-    # 2*n scratch for Warp's stable radix sort (`wp.utils.radix_sort_pairs`).
+    # 2*n scratch for Warp's stable radix sort (`wp.utils.radix_sort_pairs`). Zeroed: the sort has
+    # no gate and runs on every eager frame (and every replay without conditional nodes), so it
+    # reads these keys before any rebuild wrote them. Its output is read by `write_leaves` only.
     self._keys = wp.zeros(max(2 * n, 1), dtype=wp.uint64, device=device)
     self._vals = wp.zeros(max(2 * n, 1), dtype=wp.int32, device=device)
     self._end_bit = min(64, 30 + (nworld - 1).bit_length())
@@ -971,9 +976,10 @@ class Rebuild:
 
     A captured frame records the launches as a conditional body (`wp.capture_if`): replays skip
     them on the frames without a rebuild. Eagerly each kernel tests the gate (`capture_if` would
-    read it back to the host, a synchronisation)."""
+    read it back to the host, a synchronisation), and so does every replay of a frame captured
+    without conditional graph nodes (`DeviceCaps.conditional_graphs`), recorded as eagerly."""
     caps = device_caps(self.bvh.device)
-    if caps.capturing():
+    if caps.capturing() and caps.conditional_graphs:
       wp.capture_if(due, on_true=lambda: self._launch(due, lower, upper, roots))
     elif not caps.parallel_launch and not int(host_copy(due)[0]):
       return
@@ -987,7 +993,8 @@ class Rebuild:
     upper: wp.array[wp.vec3, [int]],
     roots: wp.array[int, [int]],
   ) -> None:
-    """The rebuild's gated launches (`rebuild`)."""
+    """The rebuild's gated launches (`rebuild`): while `due` is closed every kernel returns before
+    writing, and the radix sort between them, which has no gate, permutes the scratch keys only."""
     device, n, g, bvh_id = self.bvh.device, self._n, self.group_size, self.bvh.id
     wp.launch_tiled(
       world_bounds,
