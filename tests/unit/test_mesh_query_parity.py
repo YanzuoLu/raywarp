@@ -196,20 +196,47 @@ def _same_closest(t: np.ndarray, other: np.ndarray) -> np.ndarray:
   return same & (t > 0)
 
 
+def _same_as_warps(device: str, ntri: int, ours: tuple[np.ndarray, ...], warps: tuple[np.ndarray, ...]) -> None:
+  """Asserts that our query (t, face, normal, any hit) and Warp's (`_query`) on the same tree of
+  `_soup(rng, ntri)` agree: the same rays hit, with the same any hits, at distances equal up to how
+  the two triangle tests round, and where those are bit for bit the faces and normals are.
+
+  On the CPU the tests round alike, but where two of the soup's coplanar triangles tie (either is
+  the closest, a few ulps apart): a relative 2e-7, 99 % bit for bit. On CUDA the compiler
+  contracts their products into multiply-adds otherwise: about 30 % of the distances differ by a
+  few float32 ulps (a relative 2e-6, half of them bit for bit), and so do the boxes' entry
+  distances, which can order the visits of two coplanar triangles at one distance otherwise (the
+  other face reported at a bit-identical distance)."""
+  t, face, normal, hit = ours
+  wt, wface, wnormal, whit = warps
+  cuda = wp.get_device(device).is_cuda
+  np.testing.assert_array_equal(t > 0, wt > 0)
+  np.testing.assert_array_equal(hit, whit)
+  np.testing.assert_allclose(t, wt, rtol=2e-6 if cuda else 2e-7)
+  same = t == wt
+  assert same.mean() > (0.5 if cuda else 0.99)
+  same &= t > 0
+  tie = np.zeros(ntri, bool)
+  if cuda:
+    tie[ntri // 20 : ntri // 10] = True  # the soup's coplanar triangles
+  differ = same & (face != wface)
+  assert np.all(tie[face[differ]] & tie[wface[differ]]), (face[differ], wface[differ])
+  one = same & (face == wface)
+  np.testing.assert_allclose(normal[one], wnormal[one], atol=1e-6)
+
+
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_closest_and_any_hit_match_warps(device: str, seed: int) -> None:
-  """Same t (bit for bit), face and normal as `mesh_query_ray`, same any hit as its any-hit
+  """The t, face and normal of `mesh_query_ray` (`_same_as_warps`), the any hit of its any-hit
   query, on random triangle soups."""
   rng = np.random.default_rng(seed)
   with wp.ScopedDevice(device):
     mesh = _mesh(*_soup(rng, 3000))
-    (t, face, normal, hit), (wt, wface, wnormal, whit) = _query(mesh, *_rays(rng, 4096))
+    ours, warps = _query(mesh, *_rays(rng, 4096))
+  t, _, _, hit = ours
   assert (t > 0).mean() > 0.3  # most rays meet the soup
-  same = _same_closest(t, wt)
-  np.testing.assert_array_equal(face[same], wface[same])
-  np.testing.assert_allclose(normal[same], wnormal[same], atol=1e-6)
-  np.testing.assert_array_equal(hit, whit)
+  _same_as_warps(device, 3000, ours, warps)
   np.testing.assert_array_equal(hit, t > 0)
 
 
@@ -243,10 +270,9 @@ def test_group_roots_query_their_group_only(device: str) -> None:
     wp.launch(_group_roots, dim=3, inputs=[mesh.id], outputs=[roots])
     start, d = _rays(rng, 2048)
     for g, root in enumerate(roots.numpy()):
-      (t, face, _, hit), (wt, wface, _, whit) = _query(mesh, start, d, root=int(root))
-      np.testing.assert_array_equal(t, wt)
-      np.testing.assert_array_equal(face, wface)
-      np.testing.assert_array_equal(hit, whit)
+      ours, warps = _query(mesh, start, d, root=int(root))
+      _same_as_warps(device, 2000, ours, warps)
+      t, face, _, _ = ours
       assert np.all(groups[face[t > 0]] == g)
       (alone, _, _, _), _ = _query(_mesh(points, indices[groups == g]), start, d)
       _same_closest(t, alone)
