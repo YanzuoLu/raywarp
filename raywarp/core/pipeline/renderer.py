@@ -62,6 +62,7 @@ from raywarp.core.trace import frame_structs, queries
 from raywarp.core.trace.context import FrameContext, RendererTables, SoftwareScene
 from raywarp.core.trace.rays import camera as camera_lib
 from raywarp.core.trace.software_backend import SoftwareBackend
+from raywarp.scene.model.graph_inputs import refuse_graph_deformables
 from raywarp.scene.model.scene import Scene
 from raywarp.settings import FloatOutput, NormalOutput, Outputs, RenderSettings
 from raywarp.settings.fields import RENDER_ORDERS, exposure_from_ev100
@@ -202,7 +203,8 @@ class Renderer[S](RendererControls[S]):
       UnsupportedInputError: for an input the core does not render, active on a material an
         instance or a deformable can show: the instances' own, or any material when `per_world` or
         the binding chooses materials, with the gates their tables can switch on
-        (`scene.model.unsupported`). Before any allocation or compile.
+        (`scene.model.unsupported`), or a deformable's material with a shader graph
+        (`graph_inputs.refuse_graph_deformables`). Before any allocation or compile.
     """
     if not isinstance(scene, GpuScene):
       hint = ": upload it first (rw.upload(scene))" if isinstance(scene, Scene) else ""
@@ -214,10 +216,12 @@ class Renderer[S](RendererControls[S]):
     if per_world is not None and not isinstance(per_world, sharing.PerWorld):
       raise TypeError(f"per_world must be a PerWorld, got {type(per_world).__name__}")
     flex = scene.deformables
+    flex_materials = host_copy(flex.material).tolist() if flex.has_material else []
     scene.material_use.check(
       dynamic={*(per_world.fields() if per_world is not None else ()), *scene.binding.slots(None)},
-      deformables=host_copy(flex.material).tolist() if flex.has_material else (),
+      deformables=flex_materials,
     )
+    refuse_graph_deformables(scene.material_use, flex_materials)
     self.scene = scene
     self.device = wp.get_device(scene.device)
     self.nworld = nworld

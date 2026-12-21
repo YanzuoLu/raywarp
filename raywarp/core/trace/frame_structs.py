@@ -21,11 +21,13 @@ from raywarp._base.types import MaterialUvMapping
 from raywarp.core.build.variants import tiers
 from raywarp.core.kernels.abi import rays, toggles
 from raywarp.core.kernels.abi import structs as kernel_structs
+from raywarp.core.pipeline.upload.materials import GraphArrays, graph_arrays
 from raywarp.core.shade.environment import ibl
 from raywarp.core.shade.lights import grid as light_grid
 from raywarp.core.shade.lights import ltc, punctual
 from raywarp.core.shade.materials import material
 from raywarp.core.trace.accel import packed
+from raywarp.scene.model.shader_graph import GraphProgram
 
 if TYPE_CHECKING:
   from raywarp.core.pipeline.frame import Frame
@@ -273,7 +275,30 @@ def _layered(ctx: FrameContext, f: Frame) -> material.LayeredMaterials:
   mats.material_diffuse_roughness = f.material_base_diffuse_roughness
   mats.material_specular_weight = f.material_specular_weight
   mats.material_diffuse_source = tables.diffuse_source if tables.diffuse_source is not None else tables.no_diffuse_source
+  mats.graph = graph_tables(ctx)
+  mats.graph_scratch = tables.graph_scratch
   return mats
+
+
+def graph_tables(ctx: FrameContext) -> material.GraphTables:
+  """The frame's node-graph tables (`material.GraphTables`): the scene's (`GpuScene.graph`; empty
+  without graphs), sampling the frame's textures (the GpuScene's current arrays, as the carrier's
+  own `textures`), with the meshes' own boxes and whether a graph can bump."""
+  scene = ctx.scene
+  arrays = scene.graph if scene.graph is not None else _no_graph(str(wp.get_device(scene.device)))
+  t = material.GraphTables()
+  t.code, t.args, t.params, t.roots = arrays.code, arrays.args, arrays.params, arrays.roots
+  t.leaves, t.weights, t.bindings, t.leaf_root = arrays.leaves, arrays.weights, arrays.bindings, arrays.leaf_root
+  t.textures, t.tex_size, t.tex_layout = scene.texture_array, scene.tex_size, scene.tex_layout
+  t.mesh_centre, t.mesh_half = scene.meshes.local_boxes()
+  t.has_bump = int(arrays.has_bump)
+  return t
+
+
+@functools.cache
+def _no_graph(device: str) -> GraphArrays:
+  """The empty graph tables on `device` (`graph_tables` of a scene without graphs)."""
+  return graph_arrays(GraphProgram.empty(), {}, device=wp.get_device(device))
 
 
 def word(ctx: FrameContext) -> int:

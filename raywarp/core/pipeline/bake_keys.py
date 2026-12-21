@@ -45,7 +45,8 @@ WORLD_ROWS: Final = frozenset(f.name for f in dataclasses.fields(Frame)) - _SHAR
 # every frame), the lights' hot records (derived from `lights`), and the user's ambient fill
 # (`Params.ambient`: added at camera and reflection hits only, the probes do not see it), and the
 # build word copies (`bits`, `bits2`: the serving build's, whose probe-relevant part the host key
-# holds, `probe_features`: a tier build and the settings' own bake alike).
+# holds, `probe_features`: a tier build and the settings' own bake alike), and the node graphs'
+# register scratch (`graph_scratch`: working memory, the graphs' tables are hashed).
 UNHASHED: Final = frozenset(
   {
     "group_root",
@@ -57,6 +58,7 @@ UNHASHED: Final = frozenset(
     "bits",
     "bits2",
     "extras",
+    "graph_scratch",
   }
 )
 
