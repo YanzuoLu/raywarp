@@ -199,7 +199,7 @@ class LightKind(enum.IntEnum):
   DISTANT = 0  # emits along the light's -Z; `angle` = angular diameter [deg]
   SPHERE = 1  # radius (0 or TREAT_AS_POINT: point light)
   RECT = 2  # width (local X) x height (local Y), emits along -Z
-  DISK = 3  # radius, emits along -Z
+  DISK = 3  # semi-axes radius (local X) and radius_y (local Y): a circle or an ellipse, emits along -Z
   CYLINDER = 4  # radius, length along local X, emits radially
   # The headlight: a directional light along each camera's view, casting no shadow; its
   # `color` is linear and display-relative (illuminance pi x color / the render's exposure).

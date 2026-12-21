@@ -190,13 +190,16 @@ def softness(
 ) -> float:
   """How much the pass softens `light` seen from `origin` (0: not at all): an active,
   shadow-casting area light (IES area lights included) faded in from MIN_ANGLE to twice it of
-  angular radius (its radius: a rect's half diagonal, a disk's, sphere's or tube's half length),
+  angular radius (its radius: a rect's half diagonal, a disk's larger semi-axis, a sphere's, a
+  tube's half length),
   so that no seam marks where a light starts to count."""
   if not light.active or not light.cast_shadow or light.shape == wp.static(area.SHAPE_NONE):
     return 0.0
   size = wp.max(light.radius, 1.0e-4)
   if light.shape == wp.static(area.SHAPE_RECT):
     size = wp.length(light.half)
+  elif light.shape == wp.static(area.SHAPE_DISK):
+    size = wp.max(light.half[0], light.half[1])
   elif light.shape == wp.static(area.SHAPE_TUBE):
     size = wp.max(light.half[0], light.radius)
   dist = wp.length(light.pos - origin)

@@ -60,10 +60,7 @@ def _plane_distance(
     return wp.static(NO_HIT)
   t = wp.dot(light.pos - origin, light.dir) / facing
   q = origin + direction * t - light.pos
-  if shape == wp.static(area.SHAPE_RECT):
-    if wp.abs(wp.dot(q, light.axis_x)) > light.half[0] or wp.abs(wp.dot(q, light.axis_y)) > light.half[1]:
-      return wp.static(NO_HIT)
-  elif wp.length_sq(q) > light.radius * light.radius:
+  if not area.inside_planar(shape, light.half, wp.dot(q, light.axis_x), wp.dot(q, light.axis_y)):
     return wp.static(NO_HIT)
   return t
 

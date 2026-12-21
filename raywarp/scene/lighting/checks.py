@@ -24,7 +24,7 @@ _ORTHONORMAL_TOL: Final = 1.0e-4
 
 def check_light(light: Light, *, ntexture: int, ninstance: int, where: str) -> None:
   """Validates a light record: photometric inputs (`_check_photometric`), lobes, sizes (a rect
-  with area), angles [0, 180] deg, shaping, an orthonormal finite xform, ids that exist, a positive
+  with area, a disk with both semi-axes or neither), angles [0, 180] deg, shaping, an orthonormal finite xform, ids that exist, a positive
   `ext.range`, an absolute intensity, a known falloff.
 
   Raises:
@@ -36,11 +36,15 @@ def check_light(light: Light, *, ntexture: int, ninstance: int, where: str) -> N
   for name, value in (("diffuse", light.diffuse), ("specular", light.specular)):
     checks.in_range(name, value, at, low=0.0)
   checks.positive("meters_per_unit", light.meters_per_unit, at)
-  for name, size in (("radius", light.radius), ("width", light.width), ("height", light.height), ("length", light.length)):
+  radius_y = light.radius if light.radius_y is None else light.radius_y
+  sizes = (("radius", light.radius), ("radius_y", radius_y), ("width", light.width), ("height", light.height))
+  for name, size in (*sizes, ("length", light.length)):
     checks.in_range(f"{name} [m]", size, at, low=0.0)
   if kind == LightKind.RECT and light.width * light.height <= 0.0:
     raise ValueError(f"{at}: a rect light needs a positive width and height, got {light.width} x {light.height}")
-  if not peak * 4.0 * math.pi * max(light.radius, light.width, light.height, light.length) ** 2 <= F32_MAX:
+  if kind == LightKind.DISK and (light.radius > 0.0) != (radius_y > 0.0):
+    raise ValueError(f"{at}: a disk light needs two positive semi-axes (or none), got {light.radius} x {radius_y}")
+  if not peak * 4.0 * math.pi * max(light.radius, radius_y, light.width, light.height, light.length) ** 2 <= F32_MAX:
     raise ValueError(f"{at}: its radiance {peak:g} x its area (the point intensity) exceeds float32 ({F32_MAX:g})")
   checks.in_range("angle [deg]", light.angle, at, low=0.0, high=MAX_ANGLE_DEG)
   if light.shaping is not None:

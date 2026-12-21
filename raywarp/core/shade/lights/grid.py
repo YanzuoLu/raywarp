@@ -47,6 +47,7 @@ import numpy as np
 import warp as wp
 
 from raywarp._base.records import record_field
+from raywarp._base.types import LightShape
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.shade.lights import flood as light_flood
 from raywarp.core.shade.lights import punctual as lights
@@ -306,7 +307,7 @@ def _pairs(
   toward = to / dist[:, None]
   toward = np.where(directional[:, None], -record_field(world0, "dir")[ids], toward)
   # An emitter that is small seen from the cell (its point form is its far field).
-  size = np.linalg.norm(record_field(world0, "half")[ids], axis=1) + record_field(world0, "radius")[ids]
+  size = _extents(world0)[ids]
   # The cell's bounding sphere (radius sqrt(3) / 2 cells) plus the emitter's extent seen from the
   # light: guarantees `clear` holds for every point in the cell and every point on the emitter.
   margin = np.arcsin(np.minimum((0.87 * cell + size) / dist, 1.0)).astype(np.float32)
@@ -400,13 +401,21 @@ def _effective_reach(world0: np.ndarray) -> np.ndarray[[int], np.dtype[np.float6
   return np.where(ltype == lights.LIGHT_DIRECTIONAL, 0.0, reach)
 
 
+def _extents(world0: np.ndarray) -> np.ndarray:
+  """(nlight,) emitter extent [m] of packed lights: half extents + radius, a disk's larger
+  semi-axis (its bounding radius)."""
+  half = record_field(world0, "half")
+  extent = np.linalg.norm(half, axis=1) + record_field(world0, "radius")
+  return np.where(record_field(world0, "shape") == int(LightShape.DISK), half.max(axis=1), extent)
+
+
 def _boxes(lit: Lights, *, flood_dark: bool, world0: np.ndarray | None = None) -> light_flood.Boxes:
   """World 0's packed lights (row 0 of a shared table) as the flood seeds them (a host read); a
   light that emits nothing (`emits`) is not flooded unless `flood_dark`: it is listed in no cell."""
   if world0 is None:
     world0 = host_copy(lit.lights[:1])[0][: lit.nlight]
   light_type, light_pos = record_field(world0, "type").astype(np.int32), record_field(world0, "pos").astype(np.float64)
-  extent = np.linalg.norm(record_field(world0, "half"), axis=1) + record_field(world0, "radius")
+  extent = _extents(world0)
   bright = (record_field(world0, "intensity") > 0.0) & (record_field(world0, "color").max(axis=1) > 0.0)
   on = record_field(world0, "active").astype(bool) & (bright | flood_dark)
   return light_flood.Boxes(

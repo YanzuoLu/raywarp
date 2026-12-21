@@ -1063,7 +1063,8 @@ def _make_refit_leaves_kernel(packed_dtype: type) -> wp.Kernel:  # noqa: C901, P
       l0 = packed[0, li]
       pmin = l0.pos
       pmax = l0.pos
-      ext = wp.max(l0.radius, wp.length(l0.half))
+      # The emitter's bounding radius (`area.bound_radius`: a disk's larger semi-axis).
+      ext = wp.where(l0.shape == wp.static(shape_disk), wp.max(l0.half[0], l0.half[1]), wp.max(l0.radius, wp.length(l0.half)))
       fl = float(0.0)
       if l0.active:
         lum0 = 0.2126 * l0.color[0] + 0.7152 * l0.color[1] + 0.0722 * l0.color[2]

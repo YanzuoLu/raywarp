@@ -152,6 +152,8 @@ def _emitter(shape: int, z: float, vertical: bool = True) -> area.AreaLight:
   a.axis_y = wp.vec3(0.0, -1.0, 0.0) if vertical else wp.vec3(0.0, 1.0, 0.0)
   a.half = wp.vec2(0.5, 0.3)
   a.radius = 0.25
+  if shape == area.SHAPE_DISK:
+    a.half = wp.vec2(0.25, 0.25)  # a disk's semi-axes: the circle of radius 0.25
   a.radiance = wp.vec3(1.0)
   a.range = 1000.0
   return a

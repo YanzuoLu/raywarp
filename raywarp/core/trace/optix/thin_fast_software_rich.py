@@ -1053,8 +1053,7 @@ def _make_sw_eval_area_with_base(  # noqa: C901, PLR0915 (compact 1-site LTC eva
         p3 = wp.vec3(wp.dot(q3, base_ltc.t1), wp.dot(q3, base_ltc.t2), wp.dot(q3, normal))
       else:
         q = al.center - point
-        u = al.axis_x * al.radius
-        v = al.axis_y * al.radius
+        u, v = area_lib.semi_axes(al)
         p0 = wp.vec3(wp.dot(q, base_ltc.t1), wp.dot(q, base_ltc.t2), wp.dot(q, normal))
         p1 = wp.vec3(wp.dot(u, base_ltc.t1), wp.dot(u, base_ltc.t2), wp.dot(u, normal))
         p2 = wp.vec3(wp.dot(v, base_ltc.t1), wp.dot(v, base_ltc.t2), wp.dot(v, normal))
