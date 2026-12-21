@@ -20,7 +20,7 @@ import warp as wp
 
 from raywarp.core.pipeline.gpu_scene.binding import RowsSource, TransformSource
 from raywarp.core.pipeline.platform.cadence import Cadence
-from raywarp.core.pipeline.platform.device import host_copy
+from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.pipeline.worlds.sharing import COLOR_FIELDS
 from raywarp.core.pipeline.worlds.validator import Range, Snapshot, Validator, Watched
 
@@ -218,7 +218,9 @@ class Watch[S]:
   def end(self, sim: S | None, frame: Frame, features: Features, *, every: int, capturing: bool) -> None:
     """After the frame's work: the first frame snapshots the shared scenery, every `every`-th frame
     checks (`every <= 0`: off; captured frames with `every > 1` gate on the device via `Cadence`
-    and `wp.capture_if` instead of running unconditionally on every replay)."""
+    and `wp.capture_if` instead of running unconditionally on every replay, or, without
+    conditional graph nodes (`DeviceCaps.conditional_graphs`), via the checks reading the
+    cadence's gate themselves: `Validator.check(due=...)`)."""
     self._sync_ntexture()
     if not self.built and self.layout.nshared:
       self.built = True
@@ -231,10 +233,13 @@ class Watch[S]:
       elif self.validator.active():
         due = self._cadence.tick(every)
         source = self.source(sim)
-        wp.capture_if(
-          due,
-          on_true=lambda: self.validator.check(source, frame, features=features, instance_type=self.scene.instance_type),
-        )
+        if device_caps(self.scene.device).conditional_graphs:
+          wp.capture_if(
+            due,
+            on_true=lambda: self.validator.check(source, frame, features=features, instance_type=self.scene.instance_type),
+          )
+        else:
+          self.validator.check(source, frame, features=features, instance_type=self.scene.instance_type, due=due)
       return
     due = self._frames == 0
     self._frames = (self._frames + 1) % every

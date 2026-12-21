@@ -205,6 +205,10 @@ class Validator:
     self.epoch = 0
     self._epoch = wp.zeros(1, dtype=wp.int32, device=self.device)
     self.flags = wp.zeros(1, dtype=wp.int32, device=self.device)
+    # The gate of the checks that run whenever enqueued (`check` without `due`), and the word the
+    # binding's feature checks raise into under a gate (`checks.merge_word`).
+    self._open = wp.ones(1, dtype=int, device=self.device)
+    self._extra = wp.zeros(1, dtype=wp.int32, device=self.device)
     self.host = wp.zeros(1, dtype=wp.int32, device="cpu", pinned=device_caps(self.device).pinned)
     self._empty = _Empty(self.device)
     # The declared per-world tables checked for range (`PerWorldTables.ranges`).
@@ -221,6 +225,7 @@ class Validator:
     # list).
     self.world_ids: wp.array[wp.int32, [1]] | None = None
     self._renderer_launches: list[wp.Launch] | None = None
+    self._renderer_gate: wp.array[int, [int]] | None = None  # the gate they were recorded with
     # What frames check before the first `snap` (nothing shared moves): allocated here, so a steady
     # frame allocates and uploads nothing, also inside a captured CUDA graph.
     self._unshared = self._allocate(None)
@@ -327,10 +332,16 @@ class Validator:
     *,
     features: Features,
     instance_type: wp.array[int, [int]],
+    due: wp.array[int, [int]] | None = None,
   ) -> None:
-    """Enqueues the frame's checks and the copy of the word to pinned memory (no sync)."""
+    """Enqueues the frame's checks and the copy of the word to pinned memory (no sync).
+
+    `due`: a device gate (`cadence.Cadence.due`) the checks read: while it is closed nothing is
+    checked and the word, with any flag the host has not read yet, keeps its value (its copy to
+    pinned memory, which has no gate, copies it again). None: they check whenever enqueued."""
     if not self.active():
       return
+    gate = self._open if due is None else due
     snap = self.snapshot if self.snapshot is not None else self._unshared
     npose = snap.npose if source is not None else 0
     nworld = max(
@@ -346,7 +357,7 @@ class Validator:
       int(frame.light_cast_shadow.shape[0]),
       int(self.camera_poses[0].shape[0]) if self.camera_poses is not None else 1,
     )
-    named = self._inputs(source, frame, snap=snap, npose=npose, instance_type=instance_type)
+    named = self._inputs(source, frame, snap=snap, npose=npose, instance_type=instance_type, due=gate)
     inputs = [named[name] for name in VALIDATE_INPUTS]
     # The packed launch is reused while its inputs are the same objects (33 arguments: packing them
     # is most of the check's host cost).
@@ -355,11 +366,19 @@ class Validator:
     key = (use_block, nworld, width, *(id(a) if isinstance(a, wp.array) else a for a in inputs))
     launch = self._recorded(key, (nworld, width), inputs, use_block=use_block)
     if not use_block:
-      self.flags.zero_()
+      if due is None:
+        self.flags.zero_()
+      else:
+        wp.launch(checks.clear_word, dim=1, inputs=[due], outputs=[self.flags], device=self.device)
     launch.launch()
+    # The binding's feature checks have no gate: under one they raise into `_extra`, folded in on
+    # the cadence's frames only.
+    word = self.flags if due is None or not self.checks else self._extra
     for c in self.checks:
-      c.enqueue(features, frame, self.flags)
-    for cmd in self._renderer_checks():
+      c.enqueue(features, frame, word)
+    if word is self._extra:
+      wp.launch(checks.merge_word, dim=1, inputs=[due, self._extra], outputs=[self.flags], device=self.device)
+    for cmd in self._renderer_checks(gate):
       cmd.launch()
     wp.copy(self.host, self.flags)
 
@@ -370,20 +389,23 @@ class Validator:
     wp.load_module(checks.validate.module, device=self.device)
     wp.load_module(checks.validate_block.module, device=self.device)
     wp.load_module(cadence.tick.module, device=self.device)
-    self._renderer_checks()
+    self._renderer_checks(self._open)
 
-  def _renderer_checks(self) -> list[wp.Launch]:
-    """The recorded launches of the per-world range checks (`ranges`; recorded once: `set_ranges`
-    invalidates them when their storage is rebound). Camera poses, invalid ray counts, active world
-    ids and shadow casters are fused into `checks.validate`."""
-    if self._renderer_launches is not None:
+  def _renderer_checks(self, gate: wp.array[int, [int]]) -> list[wp.Launch]:
+    """The recorded launches of the per-world range checks (`ranges`) reading `gate` (recorded
+    once per gate: `set_ranges` invalidates them when their storage is rebound). Camera poses,
+    invalid ray counts, active world ids and shadow casters are fused into `checks.validate`."""
+    if self._renderer_launches is not None and self._renderer_gate is gate:
       return self._renderer_launches
     out, dev = [self.flags], self.device
     launches = [
-      recorded(wp.launch(checks.check_range, dim=v.shape, inputs=[v, low, high], outputs=out, device=dev, record_cmd=True))
+      recorded(
+        wp.launch(checks.check_range, dim=v.shape, inputs=[gate, v, low, high], outputs=out, device=dev, record_cmd=True)
+      )
       for _, v, low, high in self.ranges
     ]
     self._renderer_launches = launches
+    self._renderer_gate = gate
     return launches
 
   def _width(self, frame: Frame, snap: Snapshot, npose: int) -> int:
@@ -406,15 +428,17 @@ class Validator:
     snap: Snapshot,
     npose: int,
     instance_type: wp.array[int, [int]],
+    due: wp.array[int, [int]],
   ) -> dict[str, object]:
     """The validation kernel's inputs by parameter name (`VALIDATE_INPUTS`: every parameter of
-    `validator_kernels.validate` before `flags`)."""
+    `validator_kernels.validate` before `flags`), its gate `due`."""
     w = self.watched
     e = self._empty
     rows_pos, rows_rot, transforms = self._source_arrays(source)
     cam_pos, cam_rot = self.camera_poses if self.camera_poses is not None else (e.rows_pos, e.rows_rot)
     check_casters = self.casters is not None and frame.light_cast_shadow.shape[1] > 0
     return {
+      "due": due,
       "rows_pos": rows_pos,
       "rows_rot": rows_rot,
       "transforms": transforms,
@@ -503,6 +527,7 @@ class Validator:
     self._unshared = None  # type: ignore[assignment]
     self._launch = None
     self._renderer_launches = None
+    self._renderer_gate = None
     self.ranges = []
     self.invalid_rays = None
     self.camera_poses = None
