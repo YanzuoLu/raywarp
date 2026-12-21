@@ -151,6 +151,7 @@ class RendererTables:
   inst_shadow_link_dev: wp.array[wp.uint64, [int]]
   linking_active: bool
   _bvh_ref: LightBVH | None = None
+  _textures_ref: wp.array[wp.Texture2D, [int]] | None = None
   no_view: wp.array[float, [int]]
   world_skip: wp.array[bool, [int]]
   launch_worlds: wp.array[int, [int]]
@@ -239,10 +240,11 @@ class RendererTables:
     self, bvh: LightBVH | None, textures: wp.array[wp.Texture2D, [int]]
   ) -> wp.array[LightExtras, [int]]:
     """Returns the 1-element `LightExtras` array for `bvh` and `textures`, rebuilding only when
-    `bvh` changes (zero per-frame allocation)."""
-    if bvh is self._bvh_ref:
+    either changes (zero per-frame allocation; a dynamic texture bank appending a slot replaces
+    the scene's texture table)."""
+    if bvh is self._bvh_ref and textures is self._textures_ref:
       return self.light_extras
-    self._bvh_ref = bvh
+    self._bvh_ref, self._textures_ref = bvh, textures
     self.light_extras = build_light_extras(
       device=self.light_extras.device,
       bvh=bvh,
@@ -325,6 +327,7 @@ class RendererTables:
       no_gi=gi_lib.empty_volume(device),
       portals=upload_portals(scene.portals, device),
       light_extras=light_extras,
+      _textures_ref=scene.texture_array,
       light_link_dev=ll_dev,
       shadow_link_dev=sl_dev,
       inst_light_link_dev=ill_dev,
