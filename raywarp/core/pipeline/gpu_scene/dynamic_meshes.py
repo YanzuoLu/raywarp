@@ -19,7 +19,9 @@ on the device's current stream, before a render and outside a capture:
 5. write its local box (empty: a point at its origin) and its rows of the tables at fixed
    addresses: `Meshes.adr` and address columns, the BLAS-id and packed-node tables of every
    `Meshes.bvhs` table (`adopt`), `Meshes.local_boxes`, the instances' own-UV rows, and the
-   per-slot `owner` and `active` columns.
+   per-slot `owner` and `active` columns;
+6. while the contact AO reads the copies' shapes (`take_shapes`), log the copies whose vertices
+   were written and the sub-slots whose triangles appeared or went.
 
 The world BVH refits to the new boxes with the poses (the writable meshes' instances are per world).
 A BLAS, packed buffer or array an update replaces lives until the frames enqueued before it end (an
@@ -130,15 +132,43 @@ class Manifest:
 
 
 @final
+@dataclasses.dataclass(frozen=True, slots=True)
+class ShapeWork:
+  """What a reader of the copies' shapes (the contact AO's round meshes:
+  `contact.ProxySet.refresh_meshes`) classifies again (`DynamicMeshes.take_shapes`).
+
+  Attributes:
+    copies: (D,) int32 the copies to classify; vert, count: (D,) int32 their first rows in
+      `Meshes.vert` and vertex counts; bounds: (D, 2, 3) float32 their vertices' lowest and
+      highest coordinates (zeros without vertices).
+    rows: (R, 3) int32 the sub-slots whose rows take their copy's class: mesh row, copy, 1 for a
+      sub-slot with triangles (0: its row takes none).
+    ncopy, nslot: the copies and uploaded sub-slots; vertices: rows of the writable vertex
+      segments (the most vertices the copies hold at once).
+  """
+
+  copies: np.ndarray
+  vert: np.ndarray
+  count: np.ndarray
+  bounds: np.ndarray
+  rows: np.ndarray
+  ncopy: int
+  nslot: int
+  vertices: int
+
+
+@final
 @dataclasses.dataclass(slots=True, eq=False)
 class _Copy:
-  """A copy of an asset (its `index`-th): its rest stretch, sub-slots and current vertex count."""
+  """A copy of an asset (its `index`-th): its rest stretch, sub-slots, current vertex count and
+  its vertices' bounds ((2, 3) lowest and highest)."""
 
   asset: int
   index: int
   shape: np.ndarray
   slots: list[int]
   nvert: int = -1
+  bounds: np.ndarray = dataclasses.field(default_factory=lambda: np.zeros((2, 3), np.float32))
 
 
 @final
@@ -270,6 +300,9 @@ class DynamicMeshes:
     self._material_uv = material_uv
     self._tangents: wp.array | None = None
     self._floors: tuple[_Mirror, np.ndarray] | None = None
+    # The copies whose vertices were written and the sub-slots whose triangles appeared or went
+    # since the last `take_shapes` (None: nothing reads them).
+    self._shapes: tuple[set[int], set[int]] | None = None
     # Counts of the work done since the registry was made (`stats`).
     self.stats = dict.fromkeys(("updates", "refits", "builds", "relayouts", "upload_bytes"), 0)
     self.owner = wp.array(np.array([s.owner for s in self._slots] or [0], np.int32), dtype=wp.int32, device=self.device)
@@ -518,6 +551,38 @@ class DynamicMeshes:
       ),
     )
 
+  def take_shapes(self, *, every: bool = False) -> ShapeWork:
+    """The copies to classify again and the sub-slot rows to write since the last call (a copy
+    whose vertices were written: first write, moved points, vertex count; a sub-slot of one, or
+    one whose triangles appeared or went), and starts logging them; `every` (a new reader):
+    every copy with vertices and every uploaded sub-slot."""
+    uploaded = [[k for k in c.slots if self._slots[k].row >= 0] for c in self._copies]
+    if every or self._shapes is None:
+      copies = [q for q, c in enumerate(self._copies) if c.nvert > 0 and uploaded[q]]
+      slots = [k for ks in uploaded for k in ks]
+    else:
+      written, shown = self._shapes
+      copies = sorted(q for q in written if uploaded[q])
+      slots = sorted({k for q in copies for k in uploaded[q]} | shown)
+    self._shapes = (set(), set())
+    lay = self._layout
+    return ShapeWork(
+      copies=np.asarray(copies, np.int32),
+      vert=np.asarray([lay.vert[q] for q in copies], np.int32),
+      count=np.asarray([self._copies[q].nvert for q in copies], np.int32),
+      bounds=np.asarray([self._copies[q].bounds for q in copies], np.float32).reshape(-1, 2, 3),
+      rows=np.asarray(
+        [(self._slots[k].row, self._slots[k].copy, int(len(self._slots[k].triangles) > 0)) for k in slots], np.int32
+      ).reshape(-1, 3),
+      ncopy=len(self._copies),
+      nslot=sum(s.row >= 0 for s in self._slots),
+      vertices=self.meshes.vert.shape[0] - self.declared.tail["vert"],
+    )
+
+  def stop_shapes(self) -> None:
+    """Stops logging what `take_shapes` returns (its reader is gone)."""
+    self._shapes = None
+
   # Updates ---------------------------------------------------------------------------------------
 
   def update(self, updates: Sequence[MeshUpdate], *, frame: int, sample: int) -> tuple[bool, bool]:
@@ -651,13 +716,20 @@ class DynamicMeshes:
     reads = [read for _, read, _ in plans]
     parts = bake_parts(geo, copy.shape, positions, read_by_part=reads) if whole_copy or change.triangles or any(reads) else None
     box = (positions.min(axis=0), positions.max(axis=0)) if len(positions) else None
+    copy.bounds = np.zeros((2, 3), np.float32) if box is None else np.stack(box)
+    log = self._shapes
+    if log is not None and (change is None or change.points or resized):
+      log[0].add(q)
     order, ends = geo.order(), np.cumsum(geo.counts)
     built: list[int] = []
     for j, k in enumerate(copy.slots):
       slot = self._slots[k]
       if slot.row < 0:
         continue
+      shown = len(slot.triangles) > 0
       triangles = slot.triangles if parts is None else parts[j].triangles
+      if log is not None and shown != (len(triangles) > 0):
+        log[1].add(k)
       fb, t = int(lay.face[k]), len(triangles)
       whole = change is None or k in moved
       new_triangles = whole or (change.triangles and not np.array_equal(triangles, slot.triangles))
