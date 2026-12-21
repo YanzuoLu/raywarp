@@ -14,12 +14,17 @@ Layout of an update (C-contiguous, little-endian):
 * material: (T,) int32 material row of each triangle, one of the asset's declared materials;
 * normals: (T, 3, 3) float32, one per triangle corner, in the triangles' order;
 * uv0, uv1: (T, 3, 2) float32 corner UVs of the first and second UV set;
-* colors: (T, 3, 4) float32 linear RGBA corner colors ((T, 3, 3) RGB: alpha 1).
+* colors: (T, 3, 4) float32 linear RGBA corner colors ((T, 3, 3) RGB: alpha 1);
+* strands: where the triangles and vertices of a mesh swept along curves (hair, fibers) sit on
+  them (`StrandAttributes`: per triangle its strand and segment, per vertex the curve's tangent,
+  radius and a normal of the curve; `scene.build.strands.tessellate_strands` gives them).
 
 Leaving `triangles` out keeps the previous triangles (and, without `material`, their grouping);
-leaving a corner attribute out keeps its previous values. New triangles come with every
-attribute the asset declared (its initial update's), and their materials unless the asset has a
-single material. An empty frame is V = T = 0 with explicit empty triangles.
+leaving a corner attribute or the strand attributes out keeps their previous values. New
+triangles come with every attribute the asset declared (its initial update's, the strand
+attributes too), and their materials unless the asset has a single material; a new vertex count
+comes with the strand attributes of an asset that carries them. An empty frame is V = T = 0 with
+explicit empty triangles.
 """
 
 from __future__ import annotations
@@ -73,6 +78,53 @@ def _ints(name: str, values: npt.ArrayLike, shape: tuple[int | None, ...]) -> np
 
 @final
 @dataclasses.dataclass(frozen=True, eq=False, slots=True)
+class StrandAttributes:
+  """Where the triangles and vertices of a mesh swept along curves (strands: hair, fibers) sit on
+  them: what shading a fiber reads beside the surface (`MeshUpdate.strands`).
+
+  Attributes:
+    strand_segment: (T, 2) int32 per triangle: its strand (in the strands' order) and the segment
+      of that strand it was swept along (in the order of the strand's points), both nonnegative.
+    tangent_radius: (V, 4) float32 per vertex: the curve's unit tangent there and the radius of
+      the cross-section through it [m], nonnegative.
+    axis: (V, 3) float32 per vertex: a unit normal of the curve there (the swept frame's, or the
+      curve's own normal).
+
+  Raises:
+    ValueError: for an array of another shape or dtype, a NaN / inf, a negative strand or segment
+      or a negative radius.
+  """
+
+  strand_segment: np.ndarray
+  tangent_radius: np.ndarray
+  axis: np.ndarray
+
+  def __post_init__(self) -> None:
+    """Converts and checks the arrays (one row per triangle, per vertex)."""
+    segment = _ints("strands.strand_segment", self.strand_segment, (None, 2))
+    if segment.size and int(segment.min()) < 0:
+      raise ValueError("MeshUpdate.strands.strand_segment: strands and segments are nonnegative")
+    tangent = _floats("strands.tangent_radius", self.tangent_radius, (None, 4))
+    if tangent.size and float(tangent[:, 3].min()) < 0.0:
+      raise ValueError("MeshUpdate.strands.tangent_radius: radii are nonnegative")
+    axis = _floats("strands.axis", self.axis, (len(tangent), 3))
+    object.__setattr__(self, "strand_segment", segment)
+    object.__setattr__(self, "tangent_radius", tangent)
+    object.__setattr__(self, "axis", axis)
+
+  @property
+  def nvert(self) -> int:
+    """Vertex count."""
+    return len(self.tangent_radius)
+
+  @property
+  def ntri(self) -> int:
+    """Triangle count."""
+    return len(self.strand_segment)
+
+
+@final
+@dataclasses.dataclass(frozen=True, eq=False, slots=True)
 class MeshUpdate:
   """One frame of a writable mesh asset (see the module docstring for the layout).
 
@@ -83,10 +135,13 @@ class MeshUpdate:
     material: (T,) int32 material rows, or None: the previous grouping (a single-material asset:
       its material).
     normals, uv0, uv1, colors: (T, 3, k) float32 corner attributes, or None: the previous values.
+    strands: the strand attributes of its T triangles and V vertices (`StrandAttributes`), or
+      None: the previous ones (an asset without them: none).
 
   Raises:
     ValueError: for an array of another shape or dtype, a NaN / inf, a negative asset id, a
-      triangle index outside [0, V) or a negative material row.
+      triangle index outside [0, V), a negative material row, or strand attributes of other
+      counts.
   """
 
   asset: int
@@ -98,6 +153,7 @@ class MeshUpdate:
   uv0: np.ndarray | None = None
   uv1: np.ndarray | None = None
   colors: np.ndarray | None = None
+  strands: StrandAttributes | None = None
 
   def __post_init__(self) -> None:
     """Converts and checks every array (the layout of the module docstring)."""
@@ -130,6 +186,14 @@ class MeshUpdate:
       a = _floats(name, values, (ntri, 3, width))
       set_(self, name, a)
       ntri = len(a)
+    if self.strands is not None:
+      if not isinstance(self.strands, StrandAttributes):
+        raise ValueError(f"MeshUpdate.strands: a StrandAttributes, got {type(self.strands).__name__}")
+      if self.strands.nvert != len(positions) or (ntri is not None and self.strands.ntri != ntri):
+        raise ValueError(
+          f"MeshUpdate.strands: {self.strands.ntri} triangle and {self.strands.nvert} vertex rows, the update has "
+          f"{ntri if ntri is not None else 'no'} triangles and {len(positions)} vertices"
+        )
 
   @property
   def ntriangle(self) -> int | None:
@@ -139,7 +203,7 @@ class MeshUpdate:
       values = getattr(self, name)
       if values is not None:
         return len(values)
-    return None
+    return None if self.strands is None else self.strands.ntri
 
   def attributes(self) -> frozenset[str]:
     """The corner attributes the update gives."""
@@ -237,6 +301,23 @@ def encode_parts(part: np.ndarray) -> str:
 def decode_parts(text: str) -> np.ndarray:
   """The (T,) int32 sub-slot column `encode_parts` wrote."""
   return np.frombuffer(zlib.decompress(base64.b64decode(text)), "<i4").astype(np.int32)
+
+
+def encode_strands(strands: StrandAttributes) -> dict[str, str]:
+  """Strand attributes as text for scene metadata (each array zlib-compressed, base64)."""
+  return {
+    name: base64.b64encode(zlib.compress(np.ascontiguousarray(getattr(strands, name)).tobytes())).decode("ascii")
+    for name in ("strand_segment", "tangent_radius", "axis")
+  }
+
+
+def decode_strands(text: dict[str, str]) -> StrandAttributes:
+  """The strand attributes `encode_strands` wrote."""
+
+  def array(name: str, dtype: str, width: int) -> np.ndarray:
+    return np.frombuffer(zlib.decompress(base64.b64decode(text[name])), dtype).reshape(-1, width).copy()
+
+  return StrandAttributes(array("strand_segment", "<i4", 2), array("tangent_radius", "<f4", 4), array("axis", "<f4", 3))
 
 
 def materials_of(materials: Sequence[int]) -> tuple[int, ...]:

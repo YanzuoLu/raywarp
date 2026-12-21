@@ -34,8 +34,10 @@ from raywarp.scene.model.mesh_update import (
   MeshCapacity,
   MeshUpdate,
   decode_parts,
+  decode_strands,
   dynamic_parts,
   encode_parts,
+  encode_strands,
 )
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.tables import Meshes as HostMeshes
@@ -107,11 +109,13 @@ def declared(scene: Scene) -> tuple[WritableAsset, ...]:
       pool = _POOLS[name][0]
       adr = int(getattr(hm, _COLUMNS[name][0])[first])
       corners[name] = np.asarray(getattr(hm, pool)[adr : adr + 3 * ntri], np.float32).reshape(ntri, 3, width)
+    strands = d.get("strands")  # type: ignore[union-attr]
     initial = MeshUpdate(
       int(d["asset"]),  # type: ignore[index, arg-type]
       positions,
       triangles=triangles,
       material=np.asarray(materials, np.int32)[part] if len(materials) > 1 else None,
+      strands=None if strands is None else decode_strands(strands),  # type: ignore[arg-type]
       **corners,
     )
     out.append(
@@ -359,6 +363,7 @@ def append_asset(
       "attributes": sorted(initial.attributes()),
       "parts": encode_parts(part),
       "capacity": None,
+      "strands": None if initial.strands is None else encode_strands(initial.strands),
     }
   )
   meta = {key: v for key, v in scene.meta.items() if key not in ("morton_reordered", "mesh_digests", "mesh_radii")}

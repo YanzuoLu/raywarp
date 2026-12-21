@@ -9,7 +9,10 @@ transpose and, for a mirror, the triangles' winding and corners reversed; a sing
 flattens the positions, and a normal it zeroes is the baked triangle's own. Each sub-slot holds
 the asset's triangles of its material in the asset's order (`Geometry.order`), their corner
 attributes in the same order: corner k of the sub-slot's triangle t is corner 3 t + k of its corner
-segments (`dynamic_meshes`: the identity corner rows).
+segments (`dynamic_meshes`: the identity corner rows). An asset swept along strands carries their
+attributes (`StrandAttributes`): a copy's vertices their tangents and curve normals transformed by
+its rest and its radii by the rest's area scale across the curve (`bake_strands`), each sub-slot
+its triangles' strand and segment rows in its triangle order.
 """
 
 from __future__ import annotations
@@ -20,7 +23,7 @@ from typing import TYPE_CHECKING, Final, final
 
 import numpy as np
 
-from raywarp.scene.model.mesh_update import CORNER_ATTRIBUTES, MeshCapacity, MeshUpdate, dynamic_parts
+from raywarp.scene.model.mesh_update import CORNER_ATTRIBUTES, MeshCapacity, MeshUpdate, StrandAttributes, dynamic_parts
 
 if TYPE_CHECKING:
   from raywarp.scene.model.scene import Scene
@@ -31,6 +34,8 @@ _SINGULAR_DET: Final = 1.0e-30
 _MIN_NORMAL_LENGTH: Final = 1.0e-30
 # Corner order of a mirrored copy's triangles (winding reversed).
 _MIRROR: Final = (0, 2, 1)
+# The shortest transformed strand tangent or curve normal kept (shorter: a singular rest's).
+_MIN_DIRECTION_LENGTH: Final = 1.0e-30
 
 
 @final
@@ -64,7 +69,8 @@ class WritableAsset:
     attributes: the corner attributes it carries (`mesh_update.CORNER_ATTRIBUTES` names).
     capacity: its declared largest geometry (None: its slots grow with the updates).
     initial: its first frame, complete (triangles, material rows of several materials, every
-      attribute), triangles in their declared order.
+      attribute, the strand attributes of an asset swept along strands), triangles in their
+      declared order.
     copies: its copies, the first one its own rows.
   """
 
@@ -75,6 +81,11 @@ class WritableAsset:
   capacity: MeshCapacity | None
   initial: MeshUpdate
   copies: tuple[WritableCopy, ...]
+
+  @property
+  def strands(self) -> bool:
+    """Whether the asset carries strand attributes (`MeshUpdate.strands`, its initial update's)."""
+    return self.initial.strands is not None
 
   def slot_sizes(self) -> tuple[int, tuple[int, ...]]:
     """(vertices, triangles of each sub-slot) a copy's segments hold when sized for the asset
@@ -96,6 +107,7 @@ class Geometry:
     part: (T,) int32 the sub-slot of each triangle (its material's index in the asset's materials).
     corners: corner attribute name -> (T, 3, k) float32 values (the asset's attributes).
     nparts: the number of sub-slots.
+    strands: its strand attributes (None: an asset without them).
     grouping: `counts` and `order` once computed, shared by the geometries of one `part` array
       (an update that keeps the grouping keeps the array).
   """
@@ -105,6 +117,7 @@ class Geometry:
   part: np.ndarray
   corners: dict[str, np.ndarray]
   nparts: int
+  strands: StrandAttributes | None = None
   grouping: dict[str, object] = dataclasses.field(default_factory=dict)
 
   @staticmethod
@@ -114,7 +127,7 @@ class Geometry:
       raise ValueError(f"asset {update.asset}: a first frame gives its triangles")
     part = dynamic_parts(update, materials, where="MeshUpdate")
     corners = {name: values for name, _ in CORNER_ATTRIBUTES if (values := getattr(update, name)) is not None}
-    return Geometry(update.positions, update.triangles, part, corners, len(materials))
+    return Geometry(update.positions, update.triangles, part, corners, len(materials), update.strands)
 
   @property
   def nvert(self) -> int:
@@ -142,15 +155,16 @@ class Geometry:
   def as_update(self, asset: int, materials: Sequence[int]) -> MeshUpdate:
     """This geometry as asset `asset`'s complete update (`materials`: its material rows)."""
     material = np.asarray(materials, np.int32)[self.part] if len(materials) > 1 else None
-    return MeshUpdate(asset, self.positions, triangles=self.triangles, material=material, **self.corners)
+    return MeshUpdate(asset, self.positions, triangles=self.triangles, material=material, strands=self.strands, **self.corners)
 
   def updated(self, update: MeshUpdate, materials: Sequence[int], attributes: frozenset[str]) -> tuple[Geometry, Change]:
     """This geometry rewritten by `update` (its asset's next frame), and what changed.
 
     Raises:
       ValueError: for triangles beyond the positions, new triangles without the asset's
-        attributes (`attributes`) or material rows, an attribute the asset does not carry, or
-        corner values of another triangle count.
+        attributes (`attributes`) or material rows, an attribute the asset does not carry, corner
+        values of another triangle count, or strand attributes an asset does not carry, missing
+        for new triangles or a new vertex count, or of other counts.
     """
     where = f"update_meshes: asset {update.asset}"
     extra = update.attributes() - attributes
@@ -176,6 +190,7 @@ class Geometry:
       corners[name] = getattr(update, name)
     if topology and not len(triangles):
       corners = {name: np.zeros((0, 3, width), np.float32) for name, width in CORNER_ATTRIBUTES if name in attributes}
+    strands = self._strands_of(update, triangles, where=where)
     regrouped = not np.array_equal(part, self.part)
     retriangled = regrouped or not np.array_equal(triangles, self.triangles)
     rewritten = frozenset(name for name in update.attributes() if not np.array_equal(corners[name], self.corners.get(name)))
@@ -183,10 +198,38 @@ class Geometry:
       points=not np.array_equal(update.positions, self.positions),
       triangles=retriangled,
       corners=rewritten | (attributes if regrouped else frozenset()),
+      strands=strands is not self.strands and (regrouped or not _same_strands(strands, self.strands)),
     )
     if regrouped:
-      return Geometry(update.positions, triangles, part, corners, self.nparts), change
-    return Geometry(update.positions, triangles, self.part, corners, self.nparts, self.grouping), change
+      return Geometry(update.positions, triangles, part, corners, self.nparts, strands), change
+    return Geometry(update.positions, triangles, self.part, corners, self.nparts, strands, self.grouping), change
+
+  def _strands_of(self, update: MeshUpdate, triangles: np.ndarray, *, where: str) -> StrandAttributes | None:
+    """The strand attributes after `update` (`triangles`: its triangles): its own, the previous
+    ones, or none for an empty frame.
+
+    Raises:
+      ValueError: as `updated`.
+    """
+    if self.strands is None:
+      if update.strands is not None:
+        raise ValueError(f"{where}: the asset carries no strand attributes (its initial update gives none)")
+      return None
+    nvert = len(update.positions)
+    if update.strands is not None:
+      strands = update.strands
+    elif nvert == 0 and not len(triangles):
+      strands = StrandAttributes(np.zeros((0, 2), np.int32), np.zeros((0, 4), np.float32), np.zeros((0, 3), np.float32))
+    elif (update.triangles is not None and len(triangles)) or nvert != self.nvert:
+      raise ValueError(f"{where}: new triangles or a new vertex count come with the asset's strand attributes")
+    else:
+      strands = self.strands
+    if strands.ntri != len(triangles) or strands.nvert != nvert:
+      raise ValueError(
+        f"{where}: strand attributes of {strands.ntri} triangles and {strands.nvert} vertices, the geometry has "
+        f"{len(triangles)} and {nvert}"
+      )
+    return strands
 
 
 @final
@@ -198,11 +241,20 @@ class Change:
     points: its positions.
     triangles: its triangles or their grouping by material (the sub-slots' triangles).
     corners: the corner attributes to rewrite.
+    strands: its strand attributes (or their grouping by material) to rewrite.
   """
 
   points: bool
   triangles: bool
   corners: frozenset[str]
+  strands: bool = False
+
+
+def _same_strands(a: StrandAttributes | None, b: StrandAttributes | None) -> bool:
+  """Whether two strand attributes hold the same rows."""
+  if a is None or b is None:
+    return a is b
+  return all(np.array_equal(getattr(a, n), getattr(b, n)) for n in ("strand_segment", "tangent_radius", "axis"))
 
 
 @final
@@ -255,6 +307,36 @@ def bake_parts(geo: Geometry, shape: np.ndarray, positions: np.ndarray) -> list[
   return parts
 
 
+def bake_strands(geo: Geometry, shape: np.ndarray) -> tuple[np.ndarray, np.ndarray, list[np.ndarray]]:
+  """The strand attributes of `geo` (which carries them) in the copy of rest stretch `shape`:
+  ((V, 4) float32 tangents and radii, (V, 3) float32 curve normals, one (T_j, 2) int32 strand and
+  segment table per sub-slot in its triangle order). The rest S turns a tangent t into S t and a
+  normal a into S a made normal to it, both unit (a singular rest: the untransformed ones where it
+  zeroes them), and scales a radius by sqrt(|S a x S (t x a)|), the cross-section's area scale."""
+  strands = geo.strands
+  if strands is None:
+    raise ValueError("bake_strands: the geometry carries no strand attributes")
+  order = geo.order()
+  ends = np.cumsum(geo.counts)
+  segments = [strands.strand_segment[order[end - n : end]] for end, n in zip(ends.tolist(), geo.counts, strict=True)]
+  if np.array_equal(shape, np.eye(3)):
+    return strands.tangent_radius, strands.axis, segments
+  t = strands.tangent_radius[:, :3].astype(np.float64)
+  a = strands.axis.astype(np.float64)
+  st, sa, sb = t @ shape.T, a @ shape.T, np.cross(t, a) @ shape.T
+  tangent = _unit(st, t)
+  axis = _unit(sa - tangent * np.einsum("ij,ij->i", sa, tangent)[:, None], a)
+  scale = np.sqrt(np.linalg.norm(np.cross(sa, sb), axis=1))
+  out = np.concatenate([tangent, (strands.tangent_radius[:, 3] * scale)[:, None]], axis=1)
+  return out.astype(np.float32), axis.astype(np.float32), segments
+
+
+def _unit(v: np.ndarray, fallback: np.ndarray) -> np.ndarray:
+  """Rows of `v` made unit, `fallback`'s where `v` has none."""
+  length = np.linalg.norm(v, axis=1, keepdims=True)
+  return np.where(length > _MIN_DIRECTION_LENGTH, v / np.maximum(length, _MIN_DIRECTION_LENGTH), fallback)
+
+
 def _bake_normals(normals: np.ndarray, shape: np.ndarray, positions: np.ndarray, tris: np.ndarray) -> np.ndarray:
   """(T, 3, 3) corner normals of a copy: `normals` by the inverse transpose of `shape` (its
   adjugate when singular), unit; one the transform zeroes: its triangle's normal."""
@@ -295,7 +377,11 @@ class Layout:
       corner tables aligned with it); `fcap` its rows.
     corner: attribute -> (nslot,) the first value of each sub-slot's segment of it (3 `fcap`
       rows; -1: the asset does not carry it), in its pool (`CORNER_POOLS`).
-    size: pool ("vert", "face", "normal", "uv", "color") -> its rows (static and writable).
+    strand_vert: (ncopy,) the first row of each copy's segment of the strand vertex pools
+      (`vcap` rows; -1: an asset without strand attributes); strand_face: (nslot,) each sub-slot's
+      in the strand triangle pool (`fcap` rows).
+    size: pool ("vert", "face", "normal", "uv", "color", and the strand pools "strand_vert",
+      "strand_face", which hold the strand assets' segments only) -> its rows (static and writable).
   """
 
   vert: np.ndarray
@@ -303,21 +389,28 @@ class Layout:
   face: np.ndarray
   fcap: np.ndarray
   corner: dict[str, np.ndarray]
+  strand_vert: np.ndarray
+  strand_face: np.ndarray
   size: dict[str, int]
 
 
 def layout(assets: Sequence[WritableAsset], vcap: Sequence[int], fcap: Sequence[int], tail: dict[str, int]) -> Layout:
   """The `Layout` of segments of `vcap` vertices per copy and `fcap` triangles per sub-slot (in
   the order of `Layout`), after `tail` static rows of each pool."""
-  size = dict(tail)
+  size = {**tail, "strand_vert": 0, "strand_face": 0}
   vert = np.zeros(len(vcap), np.int64)
   face = np.zeros(len(fcap), np.int64)
   corner = {name: np.full(len(fcap), -1, np.int64) for name, _ in CORNER_ATTRIBUTES}
+  strand_vert = np.full(len(vcap), -1, np.int64)
+  strand_face = np.full(len(fcap), -1, np.int64)
   q = k = 0
   for asset in assets:
     for _copy in asset.copies:
       vert[q] = size["vert"]
       size["vert"] += int(vcap[q])
+      if asset.strands:
+        strand_vert[q] = size["strand_vert"]
+        size["strand_vert"] += int(vcap[q])
       q += 1
       for _part in asset.materials:
         face[k] = size["face"]
@@ -327,9 +420,19 @@ def layout(assets: Sequence[WritableAsset], vcap: Sequence[int], fcap: Sequence[
             pool = CORNER_POOLS[name]
             corner[name][k] = size[pool]
             size[pool] += 3 * int(fcap[k])
+        if asset.strands:
+          strand_face[k] = size["strand_face"]
+          size["strand_face"] += int(fcap[k])
         k += 1
   return Layout(
-    vert=vert, vcap=np.asarray(vcap, np.int64), face=face, fcap=np.asarray(fcap, np.int64), corner=corner, size=size
+    vert=vert,
+    vcap=np.asarray(vcap, np.int64),
+    face=face,
+    fcap=np.asarray(fcap, np.int64),
+    corner=corner,
+    strand_vert=strand_vert,
+    strand_face=strand_face,
+    size=size,
   )
 
 

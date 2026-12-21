@@ -20,6 +20,11 @@ on the device's current stream, before a render and outside a capture:
    `Meshes.bvhs` table (`adopt`), `Meshes.local_boxes`, the instances' own-UV rows, and the
    per-slot `owner` and `active` columns.
 
+An asset swept along strands (`MeshUpdate.strands`) also writes its strand attributes to pools
+that hold the strand assets' segments only (`StrandPools`): each copy's vertex rows (tangent and
+radius, curve normal, `writable.bake_strands`) and each sub-slot's triangle rows (strand and
+segment, in the sub-slot's triangle order), addressed per slot by tables at fixed addresses.
+
 The world BVH refits to the new boxes with the poses (the writable meshes' instances are per world).
 A BLAS, packed buffer or array an update replaces lives until the frames enqueued before it end (an
 event per update; past one generation pending, the update waits for the oldest).
@@ -56,6 +61,7 @@ from raywarp.core.pipeline.gpu_scene.writable import (
   bake,
   bake_parts,
   bake_positions,
+  bake_strands,
   layout,
 )
 from raywarp.core.pipeline.platform import bake_cache, tuning
@@ -83,6 +89,10 @@ COLOR_BYTES: Final = 16
 # an update replaces while frames read it.
 BLAS_BYTES: Final = 2 * 68
 PACKED_BYTES: Final = 2 * 112
+# Device bytes per row of the strand pools: a vertex's tangent and radius (vec4) and curve normal
+# (vec3); a triangle's strand and segment (vec2i).
+STRAND_VERT_BYTES: Final = 16 + 12
+STRAND_FACE_BYTES: Final = 8
 # What an update leaves of an asset it does not name.
 _UNCHANGED: Final = Change(points=False, triangles=False, corners=frozenset())
 # Bytes per writable slot of the tables (`MeshAdr`, address columns, BLAS id, packed address, box,
@@ -123,6 +133,28 @@ class Manifest:
 
   version: int
   slots: tuple[SlotInfo, ...]
+
+
+@final
+@dataclasses.dataclass(slots=True, eq=False)
+class StrandPools:
+  """The strand attributes of the writable meshes swept along strands, on the device.
+
+  Attributes:
+    segment: (F,) vec2i each triangle's strand and segment, at the slot's `face_adr` + its
+      triangle index in the slot.
+    tangent_radius: (V,) vec4 each vertex's curve tangent and cross-section radius, at the slot's
+      `vert_adr` + its vertex index (the slot's triangles' indices).
+    axis: (V,) vec3 each vertex's curve normal, addressed like `tangent_radius`.
+    face_adr, vert_adr: (S,) int32 each sub-slot's first rows (-1: a slot without strand
+      attributes; `DynamicMeshes.owner` order), at fixed addresses.
+  """
+
+  segment: wp.array
+  tangent_radius: wp.array
+  axis: wp.array
+  face_adr: wp.array
+  vert_adr: wp.array
 
 
 @final
@@ -203,6 +235,7 @@ class DynamicMeshes:
     meshes: the scene's meshes; declared: their declaration (`Meshes.writable`).
     owner: (S,) int32 the owner of each sub-slot; active: (S,) int32 1 for a sub-slot with
       triangles (device tables at fixed addresses, `manifest` order).
+    strands: the strand attributes' pools (None: no asset carries them).
     mode: "fixed" (declared capacities), "grow" (an asset without one) or "compact" (`MeshPeak`).
     version: bumped by every update.
   """
@@ -270,6 +303,17 @@ class DynamicMeshes:
     self.stats = dict.fromkeys(("updates", "refits", "builds", "relayouts", "upload_bytes"), 0)
     self.owner = wp.array(np.array([s.owner for s in self._slots] or [0], np.int32), dtype=wp.int32, device=self.device)
     self.active = wp.zeros(max(len(self._slots), 1), dtype=wp.int32, device=self.device)
+    self.strands: StrandPools | None = None
+    if any(asset.strands for asset in assets):
+      nslot = max(len(self._slots), 1)
+      vert_rows, face_rows = self._strand_rows(self._layout)
+      self.strands = StrandPools(
+        segment=_alloc("strand_segment", face_rows, self.device),
+        tangent_radius=_alloc("strand_tangent_radius", vert_rows, self.device),
+        axis=_alloc("strand_axis", vert_rows, self.device),
+        face_adr=wp.full(nslot, -1, dtype=wp.int32, device=self.device),
+        vert_adr=wp.full(nslot, -1, dtype=wp.int32, device=self.device),
+      )
     self._mirror_tables()
     # Instances with their own UVs on a slot: their rows follow its segments (`_write_rows`).
     texcoord = record_field(self._instances.host, "texcoord")
@@ -304,6 +348,7 @@ class DynamicMeshes:
     self._instances = _Mirror(self._mesh_instances.table)
     self._second = None if self._material_uv is None else _Mirror(self._material_uv.mesh_second)
     self._active = _Mirror(self.active)
+    self._strand_adr = None if self.strands is None else (_Mirror(self.strands.face_adr), _Mirror(self.strands.vert_adr))
 
   @property
   def nface(self) -> int:
@@ -313,25 +358,40 @@ class DynamicMeshes:
   # Budget ----------------------------------------------------------------------------------------
 
   def bytes_of(self, lay: Layout) -> int:
-    """Device bytes of the writable segments of `lay`, their BLASes, packed nodes and tables."""
+    """Device bytes of the writable segments of `lay`, their BLASes, packed nodes, strand rows and
+    tables."""
     corners = {name: int(3 * lay.fcap[lay.corner[name] >= 0].sum()) for name, _ in CORNER_ATTRIBUTES}
-    return self._bytes(int(lay.vcap.sum()), int(lay.fcap.sum()), corners)
+    return self._bytes(int(lay.vcap.sum()), int(lay.fcap.sum()), corners, strands=self._strand_rows(lay))
 
-  def _bytes(self, nvert: int, ntri: int, corners: dict[str, int]) -> int:
-    """Device bytes of `nvert` vertices, `ntri` triangles and `corners` values per attribute."""
+  def _bytes(self, nvert: int, ntri: int, corners: dict[str, int], *, strands: tuple[int, int]) -> int:
+    """Device bytes of `nvert` vertices, `ntri` triangles, `corners` values per attribute and
+    `strands` (vertex, triangle) rows of the strand pools."""
     return (
       nvert * VERT_BYTES
       + ntri * (FACE_BYTES + BLAS_BYTES + PACKED_BYTES)
       + corners["normals"] * NORMAL_BYTES
       + (corners["uv0"] + corners["uv1"]) * UV_BYTES
       + corners["colors"] * COLOR_BYTES
+      + strands[0] * STRAND_VERT_BYTES
+      + strands[1] * STRAND_FACE_BYTES
       + len(self._slots) * SLOT_BYTES
     )
 
   def _peak_bytes(self, peak: MeshPeak) -> int:
     """Device bytes of compact pools sized by `peak`."""
     corners = {"normals": peak.normal_corners, "uv0": peak.uv0_corners, "uv1": peak.uv1_corners, "colors": peak.color_corners}
-    return self._bytes(peak.vertices, peak.triangles, corners)
+    return self._bytes(peak.vertices, peak.triangles, corners, strands=self._peak_strand_rows(peak))
+
+  def _strand_rows(self, lay: Layout) -> tuple[int, int]:
+    """(vertex, triangle) rows of the strand pools for `lay`'s segments."""
+    return lay.size["strand_vert"], lay.size["strand_face"]
+
+  def _peak_strand_rows(self, peak: MeshPeak) -> tuple[int, int]:
+    """(vertex, triangle) rows of compact strand pools: `peak`'s vertices and triangles, which
+    bound the strand assets' share (none without strand assets)."""
+    if not any(asset.strands for asset in self.declared.assets):
+      return 0, 0
+    return peak.vertices, peak.triangles
 
   def _compact_or_fail(self, need: int, budget: int) -> None:
     """Switches to compact mode, or fails reporting the bytes (the module docstring)."""
@@ -549,11 +609,16 @@ class DynamicMeshes:
     moved: set[int] = set()
     vmoved: set[int] = set()
     if lay is not None:
-      vmoved = {q for q in range(len(self._copies)) if lay.vert[q] != self._layout.vert[q]}
+      vmoved = {
+        q
+        for q in range(len(self._copies))
+        if lay.vert[q] != self._layout.vert[q] or lay.strand_vert[q] != self._layout.strand_vert[q]
+      }
       moved = {
         k
         for k in range(len(self._slots))
         if lay.face[k] != self._layout.face[k]
+        or lay.strand_face[k] != self._layout.strand_face[k]
         or any(lay.corner[n][k] != self._layout.corner[n][k] for n, _ in CORNER_ATTRIBUTES)
       }
       self._layout = lay
@@ -630,6 +695,8 @@ class DynamicMeshes:
     )
     box = (positions.min(axis=0), positions.max(axis=0)) if len(positions) else None
     order, ends = geo.order(), np.cumsum(geo.counts)
+    strand_rows = asset.strands and (change is None or whole_copy or vert_moved or change.strands)
+    segments = self._write_strand_vertices(q, geo) if strand_rows else None
     built: list[int] = []
     for j, k in enumerate(copy.slots):
       slot = self._slots[k]
@@ -649,16 +716,30 @@ class DynamicMeshes:
       for name, _ in CORNER_ATTRIBUTES:
         if name in asset.attributes and (whole or name in change.corners or (name == "normals" and renormal)):
           self._write_corners(k, name, parts[j].corners[name])  # type: ignore[index]
+      if segments is not None and (whole or change.strands or change.triangles):
+        self._send(self.strands.segment, int(lay.strand_face[k]), segments[j])  # type: ignore[union-attr]
       rebuild = new_triangles or resized or vert_moved or slot.mesh is None
       if self._blas(k, vb, len(positions), t, rebuild=rebuild, refit=change is not None and change.points):
         built.append(k)
-      if whole or vert_moved or change.points or change.triangles or change.corners:
+      if whole or vert_moved or change.points or change.triangles or change.corners or change.strands:
         self._write_rows(k, positions, triangles, box)
     if tangents:
       self._write_tangents(q, positions, parts)  # type: ignore[arg-type]
     if change is None or change.points:
       self._write_floors(q, positions)
     return built
+
+  def _write_strand_vertices(self, q: int, geo: Geometry) -> list[np.ndarray]:
+    """Writes copy q's strand vertex rows (`writable.bake_strands`); returns its sub-slots' strand
+    and segment rows."""
+    tangent_radius, axis, segments = bake_strands(geo, self._copies[q].shape)
+    base = int(self._layout.strand_vert[q])
+    pools = self.strands
+    if pools is None or base < 0:
+      raise RuntimeError("_write_strand_vertices: a copy without strand rows")
+    self._send(pools.tangent_radius, base, tangent_radius)
+    self._send(pools.axis, base, axis)
+    return segments
 
   def _blas(self, k: int, vb: int, nvert: int, ntri: int, *, rebuild: bool, refit: bool) -> bool:
     """Builds (`rebuild`) or refits (`refit`) slot k's BLAS over its `ntri` triangles and its copy's
@@ -776,6 +857,11 @@ class DynamicMeshes:
       self._second.touch(row)
     self._active.host[k] = int(len(triangles) > 0)
     self._active.touch(k)
+    if self._strand_adr is not None:
+      face_adr, vert_adr = self._strand_adr
+      face_adr.host[k], vert_adr.host[k] = int(lay.strand_face[k]), int(lay.strand_vert[slot.copy])
+      face_adr.touch(k)
+      vert_adr.touch(k)
     self.meshes.points[row] = positions
     self.meshes.faces[row] = triangles
 
@@ -805,6 +891,8 @@ class DynamicMeshes:
       mirrors.append(self._second)
     if self._floors is not None:
       mirrors.append(self._floors[0])
+    if self._strand_adr is not None:
+      mirrors.extend(self._strand_adr)
     for mirror in mirrors:
       self.stats["upload_bytes"] += mirror.flush()
     self.stats["builds"] += len(built)
@@ -903,6 +991,14 @@ class DynamicMeshes:
       self._tangents = None
       self._tangents = wp.zeros(size["normal"] + 1, dtype=wp.uint32, device=self.device)
       self._send(self._tangents, 0, head)
+    if self.strands is not None:
+      vert_rows, face_rows = (
+        self._peak_strand_rows(self.peak) if self.mode == "compact" and self.peak is not None else self._strand_rows(lay)
+      )
+      self.strands.segment = self.strands.tangent_radius = self.strands.axis = None  # type: ignore[assignment]
+      self.strands.segment = _alloc("strand_segment", face_rows, self.device)
+      self.strands.tangent_radius = _alloc("strand_tangent_radius", vert_rows, self.device)
+      self.strands.axis = _alloc("strand_axis", vert_rows, self.device)
     self._layout = lay
     for copy in self._copies:
       copy.nvert = -1
@@ -911,7 +1007,8 @@ class DynamicMeshes:
 
 
 def _alloc(name: str, rows: int, device: wp.Device) -> wp.array:
-  """A zeroed device pool `name` of `rows` rows (`Meshes` dtypes)."""
+  """A zeroed device pool `name` of `rows` rows (`Meshes` dtypes; the strand pools': at least one
+  row)."""
   dtypes = {
     "vert": wp.vec3,
     "face": wp.vec3i,
@@ -921,7 +1018,12 @@ def _alloc(name: str, rows: int, device: wp.Device) -> wp.array:
     "normal": wp.uint32,
     "texcoord": wp.vec2s,
     "color": wp.vec4,
+    "strand_segment": wp.vec2i,
+    "strand_tangent_radius": wp.vec4,
+    "strand_axis": wp.vec3,
   }
+  if name.startswith("strand_"):
+    rows = max(rows, 1)
   return wp.zeros(rows, dtype=dtypes[name], device=device)
 
 

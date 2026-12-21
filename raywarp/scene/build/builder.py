@@ -33,7 +33,14 @@ from raywarp.scene.lighting import checks as light_checks
 from raywarp.scene.model import checks, geometry, lights, rayw
 from raywarp.scene.model.lights import Cameras, Environments, Lights
 from raywarp.scene.model.material import Displacement, Material, OpenPbrExtras
-from raywarp.scene.model.mesh_update import MeshCapacity, MeshUpdate, dynamic_parts, encode_parts, materials_of
+from raywarp.scene.model.mesh_update import (
+  MeshCapacity,
+  MeshUpdate,
+  dynamic_parts,
+  encode_parts,
+  encode_strands,
+  materials_of,
+)
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.table import record_columns
@@ -151,7 +158,7 @@ class SceneBuilder:
     asset of the same content as another still keeps its own meshes. `capacity`: the asset's
     largest geometry over the frames (its slots are sized once, updates beyond it fail); None:
     the slots grow with the updates. The corner attributes of `initial` are the ones the asset
-    carries in every frame.
+    carries in every frame, and so are its strand attributes (`MeshUpdate.strands`).
 
     Raises:
       ValueError: for an asset declared before or another than `initial.asset`, `initial` without
@@ -186,6 +193,7 @@ class SceneBuilder:
         "attributes": sorted(initial.attributes()),
         "parts": encode_parts(part),
         "capacity": None if capacity is None else {"vertices": capacity.vertices, "triangles": list(capacity.triangles)},
+        "strands": None if initial.strands is None else encode_strands(initial.strands),
       }
     )
     return dict(zip(rows, meshes, strict=True))
