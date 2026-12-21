@@ -688,6 +688,40 @@ r_sheet.close()
   again over the scene uploaded again; `Renderer.mesh_manifest()` lists the sub-slots, their
   owners and their triangles' original order.
 
+### Strands
+
+Hair, fur and curves render as triangle meshes swept along their center curves, written like any
+writable mesh. `tessellate_strands` turns S strands (point offsets, points, radii, a material row
+each) into a `MeshUpdate`, its strand attributes included (`MeshUpdate.strands`: each triangle's
+strand and segment, each vertex's curve tangent, cross-section radius and curve normal):
+
+```python
+import numpy as np
+
+import raywarp as rw
+from raywarp.scene.build.strands import StrandBasis, tessellate_strands
+
+b = rw.SceneBuilder()
+brown = b.add_material(rw.Material(base_color=(0.3, 0.15, 0.05)))
+t = np.linspace(0.0, 1.0, 8)
+points = np.stack([0.1 * np.sin(6.0 * t), 0.1 * np.cos(6.0 * t), t], axis=1)  # one helical strand
+hair = tessellate_strands(
+  0, [0, 8], points, np.linspace(0.01, 0.0, 8), [brown],
+  basis=StrandBasis.CATMULL_ROM, cyclic=[0], root_uv=[[0.0, 0.0]], tolerance_m=1e-3,
+)
+strands = b.add_dynamic_mesh(0, hair, materials=[brown])
+b.add_instance("mesh", mesh=strands[brown], material=brown)
+```
+
+- The curve through a strand's points is a polyline, a uniform Catmull-Rom spline or cubic Bezier
+  segments sharing their end points, one basis for the whole set. The shapes follow Cycles' thick
+  curves: a spline sweeps a circle in its normal planes and is open at its ends; a polyline is a
+  sphere at each point joined by tangent cones, round at its ends and corners.
+- `tolerance_m` bounds each approximation (the chord of a curve piece, a ring polygon's sides):
+  `strand_tolerance` gives 0.2 px of a camera at the strands' nearest depth; take the smallest over
+  the cameras and instances. Every strand's rings have one side count, and a frame of the same
+  pieces keeps its triangles, so moving strands that keep their shape only move points.
+
 ### Sources
 
 **USD.** UsdPreviewSurface (with UsdUVTexture, UsdTransform2d), MaterialX surfaces and MDL
