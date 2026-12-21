@@ -60,6 +60,7 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.derive.fields import DeriveInputs
   from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots
   from raywarp.core.pipeline.textures.dynamic import DynamicTextureBank
+  from raywarp.core.pipeline.textures.pool import RecipeKey
   from raywarp.core.pipeline.upload.optics import OpticsInputs
   from raywarp.core.shade.materials.material import SurfaceExt
   from raywarp.settings.fields import OutputKind
@@ -1006,6 +1007,9 @@ class GpuScene[S]:
     layers: the layered lobes' static tables (None: a source without them, e.g. MuJoCo).
     _texture_slots_by_source: per host texture of the uploaded `Scene`, the texture slots built
       from it (`texture_slots`); None for a source not uploaded from a `Scene` (e.g. MuJoCo).
+    _texture_recipes: texture slot -> the (recipe, color, coverage, hdr, normal) the upload's
+      texture pool built it from (`TexturePool.recipes`), to rebuild a slot's texels from new
+      host images; empty for a source not uploaded from a `Scene`. Host descriptions only.
   """
 
   device: wp.Device
@@ -1056,6 +1060,7 @@ class GpuScene[S]:
   surface_ext: wp.array[SurfaceExt, [int, int]] | None = None
   texture_version: int = 0
   _texture_slots_by_source: tuple[tuple[int, ...], ...] | None = None
+  _texture_recipes: dict[int, RecipeKey] = dataclasses.field(default_factory=dict)
 
   def __post_init__(self) -> None:
     """Attaches any thread-local `SurfaceExt` table prepared for `self.layers.flags`."""

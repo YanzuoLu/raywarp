@@ -116,6 +116,8 @@ class Coverage(NamedTuple):
 type _Floats = np.ndarray[tuple[int, ...], np.dtype[np.float32]]
 # The four channels of a core texture.
 type Recipe = tuple[Channel, Channel, Channel, Channel]
+# Every input of a core texture's texels (`TexturePool.get`): recipe, color, coverage, hdr, normal.
+type RecipeKey = tuple[Recipe, bool, Coverage | None, bool, bool]
 # A core texture's (u, v) address modes.
 type Address = tuple[wp.TextureAddressMode, wp.TextureAddressMode]
 
@@ -380,7 +382,7 @@ class TexturePool:
     # `finish`, kept for the pool's lifetime: equal images and spaces convert once).
     self._converted: dict[tuple[int, ColorSpace, bool], Converted] = {}
     # (recipe, color, coverage, hdr, normal): the texture's every input -> core id.
-    self._keys: dict[tuple[Recipe, bool, Coverage | None, bool, bool], int] = {}
+    self._keys: dict[RecipeKey, int] = {}
     self._pending: list[_Request] = []
     # Host texture -> the core ids whose channels or coverage it was requested for (`get`).
     self._slots_by_source: list[set[int]] = [set() for _ in range(len(scene.textures))]
@@ -459,6 +461,13 @@ class TexturePool:
     naming it as the source of a channel or of the coverage, ascending: as the request named it,
     before host textures sharing a source are merged (`_sources`)."""
     return tuple(tuple(sorted(slots)) for slots in self._slots_by_source)
+
+  def recipes(self) -> dict[int, RecipeKey]:
+    """Core id -> the (recipe, color, coverage, hdr, normal) `get` built it from: channels and
+    coverage reading their host texture's source (`_sources`), `hdr` as the key holds it. Host
+    descriptions only (no texels): a texture made at run time from the same sources and flags
+    has the same texels as the upload's."""
+    return {slot: key for key, slot in self._keys.items()}
 
   def _check_wrap(self, recipe: Recipe) -> None:
     """Reports a recipe whose sources disagree on their wrap modes (the first source's is kept)."""
