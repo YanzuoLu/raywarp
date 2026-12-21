@@ -2,8 +2,9 @@
 and on the wavefront: a Mix at 0 or 1 renders its leaf, a Mix or Add of leaves without reflection
 rays renders the weighted sum of their images (seen directly or through a glass pane), a Window
 mask splits the image along the camera's x, Light Path's camera ray tells a direct view from one
-through glass, a flat mesh reads Generated 0.5 along its flat axis, and a graph whose leaves would
-each trace reflections, or may be partly covered by per-world colors, is refused."""
+through glass, a flat mesh reads Generated 0.5 along its flat axis, Window and Camera at a camera
+ray's hit are its own camera's projection of the point through every lens, and a graph whose
+leaves would each trace reflections, or may be partly covered by per-world colors, is refused."""
 
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ import raywarp as rw
 from raywarp.core.trace.optix.dispatch import explain_dispatch
 from raywarp.scene import Camera
 from raywarp.scene.model.lights import Light
-from raywarp.scene.model.shader_graph import ENUMS, Binding, GraphBuilder, GraphProgram, Op, Shader
+from raywarp.scene.model.shader_graph import ENUMS, Binding, GraphBuilder, GraphProgram, Op, Shader, Value
 from raywarp.scene.model.types import LightKind
 from raywarp.scene.model.unsupported import UnsupportedInputError
 
@@ -244,3 +245,86 @@ def test_a_bound_base_color_renders_like_the_same_constant_material(device: str,
   got = _render(lambda g, a, _b: g.leaf(a, {k: g.const(v) for k, v in bound.items()}), device, path)
   np.testing.assert_allclose(got["albedo"], want["albedo"], rtol=1e-5, atol=1e-6)
   np.testing.assert_allclose(got["hdr"], want["hdr"], rtol=1e-4, atol=1e-6)
+
+
+# Camera 0 of each lens, and camera 1 (a plain perspective one, turned): each world's own poses.
+_LENSES = {
+  "perspective": rw.CameraSpec(fovy=50.0),
+  "orthographic": rw.CameraSpec(fovy=2.5, projection="orthographic"),
+  "principal_point": rw.CameraSpec(intrinsics=(20.0, 20.0, 14.0, 9.0), sensor_size=(32.0, 24.0)),
+  "distortion": rw.CameraSpec(fovy=55.0, distortion=(-0.12, 0.03, 0.002, -0.001)),
+  "fisheye": rw.CameraSpec(fovy=140.0, projection="fisheye"),
+}
+
+
+def _render_coordinates(lens: str, device: str, value: Callable[[GraphBuilder], Value]) -> dict[str, np.ndarray]:
+  """The hdr and depth images, (world, camera, H, W, ...), of a black slab emitting `value(g)` (a
+  color), seen by camera 0 of `_LENSES[lens]` and a turned perspective camera 1 in two worlds of
+  different poses."""
+  b = rw.SceneBuilder()
+  black = b.add_material(rw.Material(base_color=(0.0, 0.0, 0.0), specular_weight=0.0, name="black"))
+  root = b.add_material(rw.Material(name="root"))
+  g = GraphBuilder()
+  b.set_material_graph(root, g.build(g.leaf(black, {Binding.EMISSION: value(g)})))
+  b.add_instance("box", size=(50.0, 50.0, 0.05), material=root, xform=np.eye(4, dtype=np.float32), path="/slab")
+  settings = rw.RenderSettings.fast(
+    **{
+      "performance.traversal": "software",
+      "gi.enabled": False,
+      "reflections.enabled": False,
+      "outputs": rw.Outputs.of("hdr", "depth"),
+      "exposure.mode": "manual",
+      "exposure.ev100": 0.0,
+    }
+  )
+  cameras = [_LENSES[lens], rw.CameraSpec(fovy=40.0)]
+  with rw.Renderer(rw.upload(b.build(), device=device), nworld=2, cameras=cameras, resolution=(_W, _H), settings=settings) as r:
+    c, s = np.cos(0.2), np.sin(0.2)
+    poses = np.array(
+      [
+        [[0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 1.0], [0.4, 0.2, 2.5, 0.0, s / 2, 0.0, c]],
+        [[0.3, -0.2, 2.2, s / 2, 0.0, 0.0, c], [-0.5, 0.1, 3.2, 0.0, 0.0, s / 2, c]],
+      ],
+      np.float32,
+    )
+    poses[..., 3:] /= np.linalg.norm(poses[..., 3:], axis=-1, keepdims=True)
+    r.camera_pose.assign(poses)
+    out = r.render()
+    depth = out.depth
+    assert depth is not None
+    return {
+      "hdr": out.hdr.numpy().reshape(2, 2, _H, _W, -1)[..., :3].astype(np.float64),
+      "depth": depth.numpy().reshape(2, 2, _H, _W).astype(np.float64),
+    }
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("lens", _LENSES)
+def test_window_at_a_camera_ray_s_hit_is_its_pixel_centre_and_camera_z_its_depth(device: str, lens: str) -> None:
+  """Window (u, v) from the bottom-left corner and the Camera frame's forward depth of the point a
+  camera ray hits, through every lens, in each camera and world: the coordinates are the ray's own
+  camera's projection of the point (a lens model's own, distortion included)."""
+
+  def window(g: GraphBuilder) -> Value:
+    w = g.node(Op.WINDOW, [])
+    return g.node(Op.COMBINE, [g.node(Op.SEPARATE, [w], output=0), g.node(Op.SEPARATE, [w], output=1), g.const(0.5)])
+
+  def camera_z(g: GraphBuilder) -> Value:
+    forward = g.node(Op.SEPARATE, [g.node(Op.CAMERA, [])], output=2)
+    z = g.node(Op.MATH, [forward, g.const(0.1), g.const(0.0)], sub=ENUMS["math.operation"]["MULTIPLY"])
+    return g.node(Op.COMBINE, [z, g.const(0.5), g.const(0.5)])
+
+  got = _render_coordinates(lens, device, window)["hdr"]
+  hit = got[..., 2] > 0.0
+  assert hit[:, 1].all() and hit[:, 0].mean() > 0.5
+  u = got[..., 0] / got[..., 2] * 0.5
+  v = got[..., 1] / got[..., 2] * 0.5
+  px, py = np.meshgrid((np.arange(_W) + 0.5) / _W, 1.0 - (np.arange(_H) + 0.5) / _H)
+  tol = 1e-3 if lens in ("distortion", "fisheye") else 1e-4
+  np.testing.assert_allclose(u[hit], np.broadcast_to(px, u.shape)[hit], atol=tol)
+  np.testing.assert_allclose(v[hit], np.broadcast_to(py, v.shape)[hit], atol=tol)
+  if lens == "fisheye":
+    return  # its depth output is the distance along the ray
+  images = _render_coordinates(lens, device, camera_z)
+  z = images["hdr"][..., 0] / images["hdr"][..., 1] * 0.5 / 0.1
+  np.testing.assert_allclose(z[hit], images["depth"][hit], rtol=1e-4)
