@@ -639,6 +639,55 @@ in `.rayw`. Material swaps change shading, not geometry.
 - Not supported: subdivision limit surfaces, primitive displacement, MaterialX / MDL
   displacement, vector displacement, bump-only mode, per-world geometry changes.
 
+### Writable meshes
+
+A mesh can change every frame: positions (deformation), triangles (remeshing, liquids) and their
+materials, corner normals, UVs and colors. `SceneBuilder.add_dynamic_mesh(asset, initial,
+materials=..., capacity=...)` declares one: one mesh row per material (a sub-slot), sharing the
+asset's vertices, each with the asset's triangles of its material in their order. Instances show
+the sub-slots like any mesh; an empty sub-slot is never hit. `Renderer.update_meshes(updates,
+frame=...)` rewrites assets before a render, outside a graph capture (`MeshUpdate`, its layout:
+`raywarp.scene.model.mesh_update`):
+
+```python
+import numpy as np
+
+import raywarp as rw
+from raywarp.scene.model.mesh_update import MeshCapacity, MeshUpdate
+
+b = rw.SceneBuilder()
+red = b.add_material(rw.Material(base_color=(0.8, 0.1, 0.1)))
+quad = np.array([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], np.float32)
+tris = np.array([[0, 1, 2], [0, 2, 3]], np.int32)
+sheet = b.add_dynamic_mesh(0, MeshUpdate(0, quad, triangles=tris), materials=[red], capacity=MeshCapacity(64, (64,)))
+b.add_instance("mesh", mesh=sheet[red], material=red)
+gpu_sheet = rw.upload(b.build().with_lighting(rw.Lighting([rw.Light.point((0.0, 0.0, 2.0))])), "cpu")
+r_sheet = rw.Renderer(gpu_sheet, nworld=1, cameras=[rw.CameraSpec()], resolution=(32, 24))
+r_sheet.camera_pose.assign(np.array([[[0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 1.0]]], np.float32))  # looking down
+for frame in range(3):
+  wave = quad + np.array([0.0, 0.0, 0.1 * frame], np.float32)
+  r_sheet.update_meshes([MeshUpdate(0, wave)], frame=frame)  # same triangles: the BLAS is refit
+  r_sheet.render()
+r_sheet.close()
+```
+
+- Only positions are required per update; triangles, materials and corner attributes left out
+  keep their previous values. New triangles come with every attribute the asset declared. An
+  empty frame is zero positions and zero triangles.
+- A declared `capacity` sizes the asset's slots once: an update beyond it fails before writing.
+  Without one, slots grow by 1.5x when outgrown (the renderer's graphs are recorded again).
+  `Renderer(..., dynamic_mesh_budget_bytes=, dynamic_mesh_peak=)` bounds the slots' device
+  memory: past the budget they are packed every update in pools sized by a `MeshPeak`.
+- Writable meshes are a mutable API: one open Renderer rewrites a scene's writable meshes (a
+  second fails; upload the host scene again for an independent one). Static scenes are shared
+  by any number of Renderers as before.
+- Changed geometry, a sub-sample or a frame that does not follow the last one restarts the
+  temporal history: writable meshes report no motion. They are traced by the software traversal
+  (`traversal="auto"` picks it for such scenes) and not baked into the light grid or GI volume.
+- `Renderer.register_mesh` adds an asset the scene did not declare by building the renderer
+  again over the scene uploaded again; `Renderer.mesh_manifest()` lists the sub-slots, their
+  owners and their triangles' original order.
+
 ### Sources
 
 **USD.** UsdPreviewSurface (with UsdUVTexture, UsdTransform2d), MaterialX surfaces and MDL
