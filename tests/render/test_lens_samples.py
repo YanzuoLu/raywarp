@@ -7,6 +7,7 @@ import pytest
 import warp as wp
 
 import raywarp as rw
+from raywarp._base.types import ProjectionType
 from raywarp.core.kernels.abi.structs import Lens
 from raywarp.core.pipeline import cameras
 from raywarp.core.trace.rays import camera
@@ -292,3 +293,37 @@ def test_aperture_shape_updates_keep_captured_graphs():
     assert (row["dof_blades"], row["dof_blade_rotation"], row["dof_aperture_ratio"]) == (6, np.float32(0.5), 2.0)
   finally:
     r.close()
+
+
+_camera_ray = camera.make_camera_ray(distortion=False)
+
+
+@wp.kernel
+def _orthographic(keys: wp.array1d[wp.uint32], aperture: float, origins: wp.array2d[wp.vec3], dirs: wp.array2d[wp.vec3]):
+  k, p = wp.tid()
+  pix = _pixel(p % 8, p // 8, keys[k], aperture, 3.0)
+  pix.width = 8
+  pix.height = 8
+  pix.lens.projection = wp.static(int(ProjectionType.ORTHOGRAPHIC))
+  pix.lens.znear = 0.5
+  pix.fovy = 2.0
+  pix.rot = wp.identity(3, dtype=float)
+  origin, direction, _far, _axis = _camera_ray(pix, 1, 0, 0)
+  origins[k, p] = origin
+  dirs[k, p] = direction
+
+
+def test_orthographic_rays_focus_on_their_parallel_ray():
+  """An orthographic pixel's lens rays start on the near plane and meet its parallel ray on the
+  focal plane, one aperture point per key."""
+  keys = wp.array(np.arange(0, 5, dtype=np.uint32), dtype=wp.uint32, device="cpu")
+  shape = (keys.shape[0], _PIXELS)
+  pinhole = _launch(_orthographic, shape, [keys, 0.0], [_zeros(shape, wp.vec3), _zeros(shape, wp.vec3)])
+  origins, dirs = _launch(_orthographic, shape, [keys, 0.1], [_zeros(shape, wp.vec3), _zeros(shape, wp.vec3)])
+  np.testing.assert_array_equal(pinhole[1], np.broadcast_to([0.0, 0.0, -1.0], pinhole[1].shape))
+  np.testing.assert_allclose(origins[..., 2], -0.5, atol=1e-6)
+  focus = origins + dirs * ((-3.0 - origins[..., 2:3]) / dirs[..., 2:3])
+  np.testing.assert_allclose(focus[..., :2], pinhole[0][..., :2], atol=1e-5)
+  lens = origins[..., :2] - dirs[..., :2] * (origins[..., 2:3] / dirs[..., 2:3]) - pinhole[0][..., :2]
+  assert np.all(np.linalg.norm(lens, axis=-1) <= 0.1 + 1e-6)
+  assert np.unique(np.round(lens, 7).reshape(-1, 2), axis=0).shape[0] == lens.shape[0] * lens.shape[1]

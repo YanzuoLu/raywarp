@@ -487,15 +487,20 @@ def thin_lens_ray(
   sx: wp.int32,
   sy: wp.int32,
 ) -> tuple[wp.vec3, wp.vec3]:
-  """Perturbs a perspective camera-frame ray `(ray_dir_cam, ray_offset_cam)` across a thin-lens
-  aperture of radius `pix.lens.aperture_radius` (a disk or a blade polygon, `aperture_point`)
-  focused at `pix.lens.focus_distance`, at the aperture sample of key `pix.lens_key`
-  (`_keyed_lens_sample_uv`).
+  """Perturbs a camera-frame ray `(ray_dir_cam, ray_offset_cam)` across a thin-lens aperture of
+  radius `pix.lens.aperture_radius` (a disk or a blade polygon, `aperture_point`) focused at
+  `pix.lens.focus_distance`, at the aperture sample of key `pix.lens_key` (`_keyed_lens_sample_uv`).
+
+  The perturbed ray leaves the aperture point beside the ray's origin and passes through the
+  ray's point on the focal plane z = -focus_distance: a pinhole ray's, or an orthographic pixel's
+  parallel ray's (Blender's orthographic camera), whose near plane then cuts the tilted ray. Wide
+  angle rays (fisheye, f-theta, double sphere) focus at that distance along themselves, the
+  aperture across them.
 
   Zero cost when `pix.lens.aperture_radius <= 0.0` (returns inputs unchanged).
   """
   aperture = pix.lens.aperture_radius
-  if aperture <= 0.0 or pix.lens.projection == wp.static(int(ProjectionType.ORTHOGRAPHIC)):
+  if aperture <= 0.0:
     return ray_dir_cam, ray_offset_cam
   temporal_key = wp.uint32(0)
   if pix.jitter[0] != 0.0 or pix.jitter[1] != 0.0:
