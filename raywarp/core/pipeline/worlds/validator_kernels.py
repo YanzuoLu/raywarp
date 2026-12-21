@@ -1,10 +1,7 @@
 """The GPU side of the per-frame validation (`validator.Validator`): the snapshot copy, the
 per-frame validation kernel and the renderer-owned checks, each setting its bit of one int32 flag
-word for the host (`Word`, `raise_flag`: `atomic_or`).
-
-Every check reads a gate `due` (`cadence.Cadence.due`, or an always open one) and returns while it
-is closed, before writing anything: a frame captured without conditional graph nodes records the
-checks of every frame, and its replays check on the cadence's frames only (`watch.Watch.end`).
+word for the host (`Word`, `raise_flag`: `atomic_or`), and the gated commit of a check that ran
+off a device cadence (`commit_word`).
 """
 
 from __future__ import annotations
@@ -365,7 +362,6 @@ def _validate_entry(
 @wp.kernel
 def validate(
   # In:
-  due: wp.array1d[int],
   rows_pos: wp.array2d[wp.vec3],
   rows_rot: wp.array2d[wp.mat33],
   transforms: wp.array1d[wp.transformf],
@@ -414,8 +410,6 @@ def validate(
 ):
   """One frame's checks (see the module docstring); thread (w, k): world w, entry k."""
   w, k = wp.tid()
-  if due[0] == 0:
-    return
   if w == 0 and k == 0:
     check_scalar_flags(epoch, invalid_rays, check_rays, world_ids, check_world_ids, flags)
   _validate_entry(
@@ -472,7 +466,6 @@ def validate_block(
   # In:
   nworld: int,
   width: int,
-  due: wp.array1d[int],
   rows_pos: wp.array2d[wp.vec3],
   rows_rot: wp.array2d[wp.mat33],
   transforms: wp.array1d[wp.transformf],
@@ -521,10 +514,8 @@ def validate_block(
 ):
   """Single-block tiled validation kernel: lane 0 initializes `flags[0] = epoch[0]` before a
   block-wide tile barrier (eliminating `flags.zero_()`), then all lanes check `(w, k)` in a
-  strided loop. Every lane returns while `due` is closed (the word keeps its value)."""
+  strided loop."""
   _blk, lane = wp.tid()
-  if due[0] == 0:
-    return
   if lane == 0:
     flags[0] = epoch[0]
   # Tile reduction acts as a full block barrier on CUDA (__syncthreads) and CPU (loop split).
@@ -590,7 +581,6 @@ def validate_block(
 @wp.kernel
 def check_range(
   # In:
-  due: wp.array1d[int],
   values: wp.array2d[float],
   low: float,
   high: float,
@@ -601,38 +591,25 @@ def check_range(
   largest finite float32: finite; `high` inf: +inf allowed, e.g. an unbounded light.range;
   `derive_kernels.RANGES`; the derive kernels read the scene's value meanwhile)."""
   w, m = wp.tid()
-  if due[0] == 0:
-    return
   x = values[w, m]
   if not (x >= low and x <= high):
     raise_flag(wp.int32(Word.DERIVED), flags)
 
 
-@wp.kernel
-def clear_word(
+# Its own module: the module of the checks keeps upstream's kernels, and so its hash.
+@wp.kernel(module="unique", enable_backward=False)
+def commit_word(
   # In:
   due: wp.array1d[int],
-  # Out:
   word: wp.array1d[wp.int32],
-):
-  """Clears the word before a gated check (`flags.zero_()` has no gate): only while `due` is
-  open, so a word the host has not read yet keeps its flags on the other frames."""
-  if due[0] != 0:
-    word[0] = wp.int32(0)
-
-
-@wp.kernel
-def merge_word(
-  # In:
-  due: wp.array1d[int],
-  # In/out:
-  extra: wp.array1d[wp.int32],
+  world_ids: wp.array1d[wp.int32],
   # Out:
-  word: wp.array1d[wp.int32],
+  flags: wp.array1d[wp.int32],
+  world_ids_out: wp.array1d[wp.int32],
 ):
-  """Folds the flags the binding's feature checks raised into `extra` into the word while `due` is
-  open, and clears `extra` on every frame: those checks have no gate, so the flags of the other
-  frames are dropped, as an eager frame off the cadence does not check."""
+  """On the frames the gate `due` opens, the word a check wrote apart (`word`) becomes the
+  validation word and the active list's invalid flag takes the check's copy of it (`world_ids`,
+  consumed by the check); on the others both keep their values."""
   if due[0] != 0:
-    word[0] = word[0] | extra[0]
-  extra[0] = wp.int32(0)
+    flags[0] = word[0]
+    world_ids_out[0] = world_ids[0]

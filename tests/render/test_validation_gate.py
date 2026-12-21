@@ -1,7 +1,8 @@
 """The cadenced validation (`tuning.validate_every` > 1) of frames captured without conditional
 graph nodes (a driver older than CUDA 12.4): `Watch.end` hands the cadence's gate to
-`Validator.check`, whose checks read it on the device and leave the word, with any flag the host
-has not read yet, unchanged on the frames off the cadence.
+`Validator.check`, whose checks run apart and are committed on the gate's frames only, leaving the
+word, with any flag the host has not read yet, and the active list's invalid flag unchanged on the
+frames off the cadence.
 """
 
 from collections.abc import Generator
@@ -119,8 +120,9 @@ def test_extra_checks_flag_on_the_cadence_only(exposure_renderer: rw.Renderer[No
   values = wp.array(np.array([[0.5], [2.0]], np.float32), dtype=float, device="cpu")
   v.set_ranges([Range("material.base_metalness", values, 0.0, 1.0)])
   closed, opened = wp.zeros(1, dtype=int, device="cpu"), wp.ones(1, dtype=int, device="cpu")
+  before = int(v.flags.numpy()[0])
   _check(r, closed)
-  assert not v.poll().any() and int(v._extra.numpy()[0]) == 0
+  assert not v.poll().any() and int(v.flags.numpy()[0]) == before
   _check(r, opened)
   flags = v.poll()
   assert flags.compiled_out and flags.derived
