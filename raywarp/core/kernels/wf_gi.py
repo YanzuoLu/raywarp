@@ -17,7 +17,7 @@ from raywarp.core.kernels import layer
 from raywarp.core.kernels import probe as probe_lib
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.rays import UNBOUNDED_SHADOW_DIST, Hit, offset_floor, ray_offset
-from raywarp.core.kernels.abi.structs import EnvironmentArrays
+from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays
 from raywarp.core.kernels.abi.tables import emission_radiance, exposure_at, table_row
 from raywarp.core.kernels.generic import concrete
 from raywarp.core.kernels.reflections import panel_light
@@ -47,8 +47,9 @@ from raywarp.core.kernels.wf_common import (
 from raywarp.core.post.grading import color as grading_color
 from raywarp.core.shade import gi as gi_lib
 from raywarp.core.shade.gi import basis as gi_basis
+from raywarp.core.shade.gi import cube as cube_lib
 from raywarp.core.shade.gi import kernels as gi_kernels
-from raywarp.core.shade.gi.cube import FACES, INSIDE_BIT, WALL_STEPS
+from raywarp.core.shade.gi.cube import FACES, INSIDE_BIT, WALL_STEPS, Cube
 from raywarp.core.shade.gi.groups import group_used
 from raywarp.core.shade.gi.probes import MISS_DISTANCE, fibonacci_direction, probe_cell, probe_corner, probe_position
 from raywarp.core.shade.lights import area as area_lights
@@ -57,8 +58,7 @@ from raywarp.core.shade.lights import flood as light_flood
 from raywarp.core.shade.lights import ltc, punctual, sources
 from raywarp.core.shade.lights import pack as light_pack
 from raywarp.core.shade.lights.punctual import Lights
-from raywarp.core.shade.materials import material
-from raywarp.core.shade.materials.evaluate import make_eval_surface
+from raywarp.core.shade.materials import graph, material
 from raywarp.core.shade.materials.material import LayeredMaterials, Materials
 from raywarp.core.shade.materials.octahedral import pack_unit
 
@@ -797,9 +797,11 @@ def make_probe_emit() -> wp.Kernel:
 @functools.cache
 def _make_probe_hit_stepper():  # noqa: C901, PLR0915 (shared probe + relight + local-probe step helper)
   """Returns the shared lean single-layer probe shading `@wp.func` (`WAVEFRONT_GI_FEATURES`)
-  used by `probe_shade_step` and `relight_shade_step`."""
+  used by `probe_shade_step` and `relight_shade_step`: a hit on a node graph one live leaf,
+  weighted, per leaf pass."""
   f = WAVEFRONT_GI_FEATURES
-  eval_surface = make_eval_surface(f)
+  begin_hit = graph.make_begin_hit(f)
+  leaf_surface = graph.make_leaf_surface(f)
   shading_lobes = material.lobes_of(f)
   cover_fn = layer.make_coverage(f, fold=False)
   relative_emission = material.make_relative_emission(f)
@@ -819,8 +821,15 @@ def _make_probe_hit_stepper():  # noqa: C901, PLR0915 (shared probe + relight + 
     point: wp.vec3,
     direction: wp.vec3,
     footprint: float,
-  ) -> tuple[material.Surface, wp.vec3]:
-    return eval_surface(geo, mats, worldid, hit, point, direction, footprint)
+    mat_id: int,
+    ordinal: int,
+    gctx: graph.ShadingPoint,
+    lane: int,
+  ) -> tuple[float, material.Surface, wp.vec3]:
+    _leaf, _base, w, surf, normal = leaf_surface(
+      geo, mats, worldid, hit, point, direction, footprint, mat_id, ordinal, gctx, lane, mats.graph_scratch
+    )
+    return w, surf, normal
 
   @wp.func
   def _gi_unshadowed(
@@ -862,9 +871,11 @@ def _make_probe_hit_stepper():  # noqa: C901, PLR0915 (shared probe + relight + 
     geo: WavefrontGeo,
     mats: LayeredMaterials,
     lit: Lights,
+    cams: Cameras,
     env: EnvironmentArrays,
     # In:
     cb: ClosestBatch,
+    out: OutputArrays,
     local: int,
     world: int,
     geo_world: int,
@@ -873,20 +884,31 @@ def _make_probe_hit_stepper():  # noqa: C901, PLR0915 (shared probe + relight + 
     update_seed: int,
     stream: int,
     record_direct: int,
+    leaf_pass: int,
     # Out:
     st: ProbeChunkState,
     sq: ShadowBatch,
   ):
-    """Shades one layer hit for active probe/relight ray `local` and queues direct shadows."""
+    """Shades one layer hit for active probe/relight ray `local` and queues direct shadows.
+
+    A hit on a node graph: its leaves (`graph.begin_hit`, Camera and Window in render camera 0 of
+    `world`). One live leaf shades as its material does, scaled by its weight; with more (opaque:
+    `shader_graph.continuation_mode` LOCAL) pass `leaf_pass` shades the k-th, its shadow rays a
+    batch of their own. A pass after the first only adds its leaf's light (the dispatch runs those
+    first, on the hit and the state the layer started with); pass 0 also places the hit, handles
+    the sky, back faces and pass-through, and steps the ray."""
     fl = st.flags[local]
     if (fl & 1) == 0:
       return
+    later = leaf_pass > 0
     p = env.params
     throughput = st.throughput[local]
     tint = st.tint[local]
 
     hit = decode_vis_hit(geo, mats, cb.vis, geo_world, local, st.origin[local], d)
     if hit.instance_id == -1:
+      if later:
+        return
       amb = env.ambient_radiance[table_row(world, env.ambient_radiance.shape[0])]
       if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (p.rt.flags & wp.static(toggles.ENV_LIT)) != 0:
         amb = amb + env_radiance(env, p, world, d, spread)
@@ -903,22 +925,36 @@ def _make_probe_hit_stepper():  # noqa: C901, PLR0915 (shared probe + relight + 
     origin = st.origin[local]
     point = origin + d * hit.dist
     t = st.travelled[local] + hit.dist
-    surf, normal = _gi_eval_surface(geo, mats, world, hit, point, d, spread * t)
+    lane = graph.lane_of(wp.int64(local), mats.graph_scratch)
+    mat_id, _nleaf, gctx = begin_hit(
+      geo, mats, cams, out, world, hit, point, d, spread * t, 0, wp.static(graph.RAY_DIFFUSE), lane
+    )
+    nlive, ordinal = graph.live_leaves(mats.graph, mat_id, lane, mats.graph_scratch)
+    if nlive > 1:
+      ordinal = graph.live_leaf(mats.graph, mat_id, leaf_pass, lane, mats.graph_scratch)
+    if later and (nlive <= 1 or ordinal < 0):
+      return
+    w_leaf, surf, normal = _gi_eval_surface(geo, mats, world, hit, point, d, spread * t, mat_id, wp.max(ordinal, 0), gctx, lane)
+    if ordinal < 0:
+      w_leaf = 0.0
     layered = (p.rt.flags & wp.static(toggles.TRANSPARENCY)) != 0 and (env.bits2 & wp.static(toggles.TRANSPARENCY)) != 0
     opacity = float(1.0)
     if layered:
       opacity = wp.clamp(surf.alpha, 0.0, 1.0)
       if opacity < wp.static(material.OPAQUE) and wp.dot(hit.normal, d) > 0.0:
-        st.travelled[local] = t
-        st.origin[local] = point + d * ray_offset(point, offset_floor(geo, hit.instance_id))
+        if not later:
+          st.travelled[local] = t
+          st.origin[local] = point + d * ray_offset(point, offset_floor(geo, hit.instance_id))
         return
 
     found = (fl & 2) != 0
     if not found and opacity >= wp.static(probe_lib._SOLID):
       fl = fl | 2
-      if record_direct != 0:
+      if record_direct != 0 and not later:
         st.dist[local] = t
       if opacity >= wp.static(material.OPAQUE) and gi_kernels.back_face(geo, hit, d):
+        if later:
+          return
         sq.accum_hdr[local] = wp.vec3(0.0)
         if record_direct != 0:
           sq.accum_direct[local] = wp.vec3(0.0)
@@ -945,6 +981,8 @@ def _make_probe_hit_stepper():  # noqa: C901, PLR0915 (shared probe + relight + 
     else:
       share, next_t = layer.composite(wp.vec3(0.0), throughput, wp.vec3(1.0), opacity)
       next_tint = tint
+    share = share * w_leaf
+    next_t = next_t * w_leaf
 
     ctx = ctx_fn(lit, lobes, normal, view, nov)
     shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
@@ -1043,6 +1081,11 @@ def _make_probe_hit_stepper():  # noqa: C901, PLR0915 (shared probe + relight + 
     sq.accum_hdr[local] = sq.accum_hdr[local] + fixed_add + wp.cw_mul(bounce_share, wp.vec3(e[0], e[1], e[2]))
     if record_direct != 0:
       sq.accum_direct[local] = sq.accum_direct[local] + fixed_add
+    if later:
+      return
+    # The bounce's hit (`RayHits`: one normal pair; a bake whose rays reach several live leaves
+    # traces its later bounces again, `GiRays.retraces_bounces`).
+    if record_direct != 0:
       st.weight[local] = st.weight[local] + bounce_share
       placed = (fl & 4) != 0
       if not placed:
@@ -1075,17 +1118,21 @@ def make_probe_shade_step() -> wp.Kernel:
     geo: WavefrontGeo,
     mats: LayeredMaterials,
     lit: Lights,
+    cams: Cameras,
     env: EnvironmentArrays,
     # In:
     q: gi_kernels.ProbeLaunch,
     cb: ClosestBatch,
+    out: OutputArrays,
     first_unit: int,
     count: int,
+    leaf_pass: int,
     # Out:
     st: ProbeChunkState,
     sq: ShadowBatch,
   ):
-    """Shades one layer hit for each active probe ray and queues direct-light shadows in `sq`."""
+    """Shades one layer hit (its live graph leaf `leaf_pass`: `step_probe_ray`) for each active
+    probe ray and queues direct-light shadows in `sq`."""
     local = wp.tid()
     if local >= count:
       return
@@ -1099,7 +1146,8 @@ def make_probe_shade_step() -> wp.Kernel:
     world = q.rep[g]
     update_seed = wp.static(gi_kernels.SEED_STRIDE) * q.updates[0]
     stream = probe * q.nray + r
-    step_probe_ray(geo, mats, lit, env, cb, local, world, 0, st.direction[local], q.spread, update_seed, stream, 1, st, sq)
+    d = st.direction[local]
+    step_probe_ray(geo, mats, lit, cams, env, cb, out, local, world, 0, d, q.spread, update_seed, stream, 1, leaf_pass, st, sq)
 
   return probe_shade_step
 
@@ -1265,17 +1313,21 @@ def make_relight_shade_step() -> wp.Kernel:
     geo: WavefrontGeo,
     mats: LayeredMaterials,
     lit: Lights,
+    cams: Cameras,
     env: EnvironmentArrays,
     # In:
     q: gi_kernels.RelightLaunch,
     cb: ClosestBatch,
+    out: OutputArrays,
     first_sample: int,
     cnt_samples: int,
+    leaf_pass: int,
     # Out:
     st: ProbeChunkState,
     sq: ShadowBatch,
   ):
-    """Shades one layer hit for each active relight ray and queues direct-light shadows in `sq`."""
+    """Shades one layer hit (its live graph leaf `leaf_pass`: `step_probe_ray`) for each active
+    relight ray and queues direct-light shadows in `sq`."""
     if q.any_active.shape[0] > 0 and q.any_active[0] == 0 and q.any_active[1] == 0:
       return
     local = wp.tid()
@@ -1294,7 +1346,7 @@ def make_relight_shade_step() -> wp.Kernel:
     if w < 0:
       return
     stream = (c * q.nsample + s) * nray + r
-    step_probe_ray(geo, mats, lit, env, cb, local, w, 0, q.dirs[r], q.spread, 0, stream, 0, st, sq)
+    step_probe_ray(geo, mats, lit, cams, env, cb, out, local, w, 0, q.dirs[r], q.spread, 0, stream, 0, leaf_pass, st, sq)
 
   return relight_shade_step
 
@@ -1400,29 +1452,36 @@ def make_relight_base_emit() -> wp.Kernel:
 
 @functools.cache
 def make_relight_base_shadows() -> wp.Kernel:  # noqa: C901 (shared relight base-shadow emission)
-  """Emits shared world-0 shadow rays once per `(base_ray, light)` when light geometry is shared."""
+  """Emits shared world-0 shadow rays once per `(base_ray, light)` when light geometry is shared
+  (the dispatch shares them only while every hit has at most one live graph leaf, whose surface
+  does not read the camera: `WavefrontGiRays.relight_tracer`)."""
   f = WAVEFRONT_GI_FEATURES
-  eval_surface = make_eval_surface(f)
+  begin_hit = graph.make_begin_hit(f)
+  leaf_surface = graph.make_leaf_surface(f)
   shading_lobes = material.lobes_of(f)
 
   @wp.kernel(**wf_kernel_options(max_registers=96))
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
-  def relight_base_shadows(
+  def relight_base_shadows(  # noqa: C901 (shared relight base-shadow emission)
     # Model:
     geo: WavefrontGeo,
     mats: LayeredMaterials,
     lit: Lights,
+    cams: Cameras,
     env: EnvironmentArrays,
     # In:
     q: gi_kernels.RelightLaunch,
     cb: ClosestBatch,
+    out: OutputArrays,
+    first: int,
     # Out:
     sq: ShadowBatch,
   ):
-    """Queues world-0 shadow visibility rays into `sq.accum_direct[b * nlight + li]`."""
+    """Queues world-0 shadow visibility rays of base rays `first + tid` into
+    `sq.accum_direct[b * nlight + li]` (one launch over at most a node graph's scratch lanes)."""
     if q.any_active.shape[0] > 0 and q.any_active[0] == 0 and q.any_active[1] == 0:
       return
-    b = wp.tid()
+    b = first + wp.tid()
     nray = q.dirs.shape[0]
     base_samples = q.ncell * q.nsample
     if b >= base_samples * nray:
@@ -1445,7 +1504,16 @@ def make_relight_base_shadows() -> wp.Kernel:  # noqa: C901 (shared relight base
     if hit.instance_id == -1 or gi_kernels.back_face(geo, hit, d):
       return
     point = origin + d * hit.dist
-    surf, normal = eval_surface(geo, mats, 0, hit, point, d, q.spread * hit.dist)
+    lane = graph.lane_of(wp.int64(b), mats.graph_scratch)
+    mat_id, _nleaf, gctx = begin_hit(
+      geo, mats, cams, out, 0, hit, point, d, q.spread * hit.dist, 0, wp.static(graph.RAY_DIFFUSE), lane
+    )
+    _nlive, ordinal = graph.live_leaves(mats.graph, mat_id, lane, mats.graph_scratch)
+    if ordinal < 0:
+      return
+    _leaf, _base, _w, surf, normal = leaf_surface(
+      geo, mats, 0, hit, point, d, q.spread * hit.dist, mat_id, ordinal, gctx, lane, mats.graph_scratch
+    )
     nov = wp.max(wp.dot(normal, -d), 1.0e-4)
     lobes = shading_lobes(env.dfg_lut, surf, nov)
     for li in range(nlight):
@@ -1500,9 +1568,11 @@ def make_relight_base_shadows() -> wp.Kernel:  # noqa: C901 (shared relight base
 @functools.cache
 def make_relight_shade_shared_ray() -> wp.Kernel:  # noqa: PLR0915 (inline Warp relight kernel)
   """1-thread-per-ray opaque relight shading reading shared world-0 hits `cb` and shared shadow vis
-  `sq.accum_direct[b * nlight + li]`, writing `sq.accum_hdr[local]` (zero per-world OptiX rays)."""
+  `sq.accum_direct[b * nlight + li]`, writing `sq.accum_hdr[local]` (zero per-world OptiX rays): a
+  hit on a node graph its one live leaf, weighted (`make_relight_base_shadows`)."""
   f = WAVEFRONT_GI_FEATURES
-  eval_surface = make_eval_surface(f)
+  begin_hit = graph.make_begin_hit(f)
+  leaf_surface = graph.make_leaf_surface(f)
   shading_lobes = material.lobes_of(f)
   relative_emission = material.make_relative_emission(f)
   area_eval, cam_source = make_gi_light_evaluators()
@@ -1517,10 +1587,12 @@ def make_relight_shade_shared_ray() -> wp.Kernel:  # noqa: PLR0915 (inline Warp 
     geo: WavefrontGeo,
     mats: LayeredMaterials,
     lit: Lights,
+    cams: Cameras,
     env: EnvironmentArrays,
     # In:
     q: gi_kernels.RelightLaunch,
     cb: ClosestBatch,
+    out: OutputArrays,
     first_sample: int,
     cnt_samples: int,
     # In / Out:
@@ -1563,7 +1635,16 @@ def make_relight_shade_shared_ray() -> wp.Kernel:  # noqa: PLR0915 (inline Warp 
     if gi_kernels.back_face(geo, hit, d):
       return
     point = origin + d * hit.dist
-    surf, normal = eval_surface(geo, mats, w, hit, point, d, q.spread * hit.dist)
+    lane = graph.lane_of(wp.int64(local), mats.graph_scratch)
+    mat_id, _nleaf, gctx = begin_hit(
+      geo, mats, cams, out, w, hit, point, d, q.spread * hit.dist, 0, wp.static(graph.RAY_DIFFUSE), lane
+    )
+    _nlive, ordinal = graph.live_leaves(mats.graph, mat_id, lane, mats.graph_scratch)
+    if ordinal < 0:
+      return
+    _leaf, _base, w_leaf, surf, normal = leaf_surface(
+      geo, mats, w, hit, point, d, q.spread * hit.dist, mat_id, ordinal, gctx, lane, mats.graph_scratch
+    )
     if panel_light(mats, lit, w, hit.instance_id):
       surf.emissive = wp.vec3(0.0)
     view = -d
@@ -1588,16 +1669,19 @@ def make_relight_shade_shared_ray() -> wp.Kernel:  # noqa: PLR0915 (inline Warp 
           direct_sum += c_lit
     direct_sum += cam_rem(rest, lobes)
     e = gi_lib.irradiance(vol, w, point, surf.ambient_normal, surf.outward)
-    sq.accum_hdr[local] = direct_sum + emitted + wp.cw_mul(bounce, wp.vec3(e[0], e[1], e[2]))
+    sq.accum_hdr[local] = (direct_sum + emitted + wp.cw_mul(bounce, wp.vec3(e[0], e[1], e[2]))) * w_leaf
 
   return relight_shade_shared_ray
 
 
 @functools.cache
 def make_relight_shade_from_base() -> wp.Kernel:  # noqa: C901, PLR0915 (inline Warp relight kernel)
-  """Shades one chunk of opaque relight rays from shared world-0 hits `cb` and queues shadows."""
+  """Shades one chunk of opaque relight rays from shared world-0 hits `cb` and queues shadows: a
+  hit on a node graph one live leaf, weighted, per leaf pass (pass 0 first: it starts the ray's
+  sum, the sky and back faces; the later ones add)."""
   f = WAVEFRONT_GI_FEATURES
-  eval_surface = make_eval_surface(f)
+  begin_hit = graph.make_begin_hit(f)
+  leaf_surface = graph.make_leaf_surface(f)
   shading_lobes = material.lobes_of(f)
   relative_emission = material.make_relative_emission(f)
   area_eval, cam_source = make_gi_light_evaluators()
@@ -1614,12 +1698,15 @@ def make_relight_shade_from_base() -> wp.Kernel:  # noqa: C901, PLR0915 (inline 
     geo: WavefrontGeo,
     mats: LayeredMaterials,
     lit: Lights,
+    cams: Cameras,
     env: EnvironmentArrays,
     # In:
     q: gi_kernels.RelightLaunch,
     cb: ClosestBatch,
+    out: OutputArrays,
     first_sample: int,
     cnt_samples: int,
+    leaf_pass: int,
     # Out:
     sq: ShadowBatch,
   ):
@@ -1641,7 +1728,9 @@ def make_relight_shade_from_base() -> wp.Kernel:  # noqa: C901, PLR0915 (inline 
     w = _relight_world(q, row)
     if w < 0:
       return
-    sq.accum_hdr[local] = wp.vec3(0.0)
+    later = leaf_pass > 0
+    if not later:
+      sq.accum_hdr[local] = wp.vec3(0.0)
     vol = env.gi
     probe = q.samples[c, s]
     if vol.active[probe] == 0:
@@ -1652,15 +1741,27 @@ def make_relight_shade_from_base() -> wp.Kernel:  # noqa: C901, PLR0915 (inline 
     p = env.params
     hit = decode_vis_hit(geo, mats, cb.vis, 0, b, origin, d)
     if hit.instance_id == -1:
-      amb = env.ambient_radiance[table_row(w, env.ambient_radiance.shape[0])]
-      if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (p.rt.flags & wp.static(toggles.ENV_LIT)) != 0:
-        amb = amb + env_radiance(env, p, w, d, q.spread)
-      sq.accum_hdr[local] = amb
+      if not later:
+        amb = env.ambient_radiance[table_row(w, env.ambient_radiance.shape[0])]
+        if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (p.rt.flags & wp.static(toggles.ENV_LIT)) != 0:
+          amb = amb + env_radiance(env, p, w, d, q.spread)
+        sq.accum_hdr[local] = amb
       return
     if gi_kernels.back_face(geo, hit, d):
       return
     point = origin + d * hit.dist
-    surf, normal = eval_surface(geo, mats, w, hit, point, d, q.spread * hit.dist)
+    lane = graph.lane_of(wp.int64(local), mats.graph_scratch)
+    mat_id, _nleaf, gctx = begin_hit(
+      geo, mats, cams, out, w, hit, point, d, q.spread * hit.dist, 0, wp.static(graph.RAY_DIFFUSE), lane
+    )
+    nlive, ordinal = graph.live_leaves(mats.graph, mat_id, lane, mats.graph_scratch)
+    if nlive > 1:
+      ordinal = graph.live_leaf(mats.graph, mat_id, leaf_pass, lane, mats.graph_scratch)
+    if ordinal < 0 or (later and nlive <= 1):
+      return
+    _leaf, _base, w_leaf, surf, normal = leaf_surface(
+      geo, mats, w, hit, point, d, q.spread * hit.dist, mat_id, ordinal, gctx, lane, mats.graph_scratch
+    )
     if panel_light(mats, lit, w, hit.instance_id):
       surf.emissive = wp.vec3(0.0)
     view = -d
@@ -1687,7 +1788,7 @@ def make_relight_shade_from_base() -> wp.Kernel:  # noqa: C901, PLR0915 (inline 
         c_lit, caster = unshadowed_fn(lit, light, lobes, ctx, point, normal, view, nov)
         if caster and wp.length_sq(c_lit) > 0.0:
           sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
-          _emit_light_shadows(geo, lit, sq, w, light, li, point, sh_n, sh_org, 0, b, c_lit, local, 0)
+          _emit_light_shadows(geo, lit, sq, w, light, li, point, sh_n, sh_org, 0, b, c_lit * w_leaf, local, 0)
         else:
           direct_imm += c_lit
       if extras.bvh_nnode > 0:
@@ -1718,7 +1819,7 @@ def make_relight_shade_from_base() -> wp.Kernel:  # noqa: C901, PLR0915 (inline 
             c_lit = c_lit * win_w
             if caster and wp.length_sq(c_lit) > 0.0:
               sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
-              _emit_light_shadows(geo, lit, sq, w, light, win_li, point, sh_n, sh_org, 0, b, c_lit, local, 0)
+              _emit_light_shadows(geo, lit, sq, w, light, win_li, point, sh_n, sh_org, 0, b, c_lit * w_leaf, local, 0)
             else:
               direct_imm += c_lit
     else:
@@ -1729,12 +1830,12 @@ def make_relight_shade_from_base() -> wp.Kernel:  # noqa: C901, PLR0915 (inline 
         c_lit, caster = unshadowed_fn(lit, light, lobes, ctx, point, normal, view, nov)
         if shadowed and caster and wp.length_sq(c_lit) > 0.0:
           sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
-          _emit_light_shadows(geo, lit, sq, w, light, li, point, sh_n, sh_org, 0, b, c_lit, local, 0)
+          _emit_light_shadows(geo, lit, sq, w, light, li, point, sh_n, sh_org, 0, b, c_lit * w_leaf, local, 0)
         else:
           direct_imm += c_lit
       direct_imm += cam_rem(rest, lobes)
     e = gi_lib.irradiance(vol, w, point, surf.ambient_normal, surf.outward)
-    sq.accum_hdr[local] = direct_imm + emitted + wp.cw_mul(bounce, wp.vec3(e[0], e[1], e[2]))
+    sq.accum_hdr[local] = sq.accum_hdr[local] + (direct_imm + emitted + wp.cw_mul(bounce, wp.vec3(e[0], e[1], e[2]))) * w_leaf
 
   return relight_shade_from_base
 
@@ -1799,6 +1900,41 @@ def make_basis_init() -> wp.Kernel:
 
 
 @functools.cache
+def make_basis_state_init() -> wp.Kernel:
+  """Seeds one chunk of `BasisTraceLaunch` rays' `BasisChunkState` (the launch's outputs kept: a
+  bounce traced again, `make_basis_bounce_step`)."""
+
+  @wp.kernel(**wf_kernel_options(max_registers=64))
+  def basis_state_init(
+    # Model:
+    env: EnvironmentArrays,
+    # In:
+    q: gi_basis.BasisTraceLaunch,
+    first_unit: int,
+    count: int,
+    # Out:
+    st: BasisChunkState,
+  ):
+    """Seeds active probe origins for chunk slot `tid`."""
+    local = wp.tid()
+    if local >= count:
+      return
+    unit = first_unit + local
+    r = unit // q.nprobe
+    probe = q.first + (unit - r * q.nprobe)
+    vol = env.gi
+    st.travelled[local] = 0.0
+    st.glass_tint[local] = wp.vec3(1.0)
+    if vol.active[probe] == 0:
+      st.flags[local] = 0
+      return
+    st.origin[local] = probe_position(vol, probe)
+    st.flags[local] = 1
+
+  return basis_state_init
+
+
+@functools.cache
 def make_basis_emit() -> wp.Kernel:
   """Emits active `BasisChunkState` rays into `ClosestBatch` (world 0, unculled)."""
 
@@ -1828,9 +1964,12 @@ def make_basis_emit() -> wp.Kernel:
 
 @functools.cache
 def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
-  """Scene-free Wavefront shading kernel matching `probe.basis_trace_kernel`."""
+  """Scene-free Wavefront shading kernel matching `probe.basis_trace_kernel`: a hit on a node graph
+  one live leaf, weighted, per leaf pass (the later passes first, adding their leaf's light; pass 0
+  then places the hit, the sky, back faces and glass, and ends the ray)."""
   f = WAVEFRONT_GI_FEATURES
-  eval_surface = make_eval_surface(f)
+  begin_hit = graph.make_begin_hit(f)
+  leaf_surface = graph.make_leaf_surface(f)
   shading_lobes = material.lobes_of(f)
   relative_emission = material.make_relative_emission(f)
   area_eval, _ = make_gi_light_evaluators()
@@ -1845,8 +1984,15 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
     point: wp.vec3,
     direction: wp.vec3,
     footprint: float,
-  ) -> tuple[material.Surface, wp.vec3]:
-    return eval_surface(geo, mats, worldid, hit, point, direction, footprint)
+    mat_id: int,
+    ordinal: int,
+    gctx: graph.ShadingPoint,
+    lane: int,
+  ) -> tuple[float, material.Surface, wp.vec3]:
+    _leaf, _base, w, surf, normal = leaf_surface(
+      geo, mats, worldid, hit, point, direction, footprint, mat_id, ordinal, gctx, lane, mats.graph_scratch
+    )
+    return w, surf, normal
 
   @wp.func
   def _basis_unshadowed(
@@ -1868,23 +2014,28 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
     geo: WavefrontGeo,
     mats: LayeredMaterials,
     lit: Lights,
+    cams: Cameras,
     env: EnvironmentArrays,
     # In:
     q: gi_basis.BasisTraceLaunch,
     cb: ClosestBatch,
+    out: OutputArrays,
     first_unit: int,
     count: int,
     final_step: int,
+    leaf_pass: int,
     # Out:
     st: BasisChunkState,
     sq: ShadowBatch,
   ):
-    """Steps active basis rays past glass or shades hits and queues per-group shadows in `sq`."""
+    """Steps active basis rays past glass or shades hits (their live graph leaf `leaf_pass`, world
+    0's render camera 0) and queues per-group shadows in `sq`."""
     local = wp.tid()
     if local >= count:
       return
     if (st.flags[local] & 1) == 0:
       return
+    later = leaf_pass > 0
     unit = first_unit + local
     r = unit // q.nprobe
     probe = q.first + (unit - r * q.nprobe)
@@ -1900,6 +2051,8 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
     ):
       tr = geo.instance_shadow_transmit[hit.instance_id]
       if tr[0] > 0.0 or tr[1] > 0.0 or tr[2] > 0.0:
+        if later:
+          return
         if wp.dot(hit.normal, direction) <= 0.0:
           st.glass_tint[local] = wp.cw_mul(glass_tint, tr)
         st.travelled[local] = st.travelled[local] + hit.dist
@@ -1907,8 +2060,10 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
         st.origin[local] = hit_p + direction * ray_offset(hit_p, offset_floor(geo, hit.instance_id))
         return
 
-    st.flags[local] = 0
     if hit.instance_id == -1:
+      if later:
+        return
+      st.flags[local] = 0
       amb = env.ambient_radiance[table_row(0, env.ambient_radiance.shape[0])]
       emissive_g = q.sky_group + 1
       if emissive_g < q.nbasis:
@@ -1927,32 +2082,52 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
 
     total_t = st.travelled[local] + hit.dist
     if gi_kernels.back_face(geo, hit, direction):
-      q.ray_dist[probe, r] = total_t * wp.static(gi_kernels.BACKFACE_DISTANCE)
+      if not later:
+        st.flags[local] = 0
+        q.ray_dist[probe, r] = total_t * wp.static(gi_kernels.BACKFACE_DISTANCE)
       return
 
-    q.ray_dist[probe, r] = total_t
     view = -direction
     point = org + direction * hit.dist
     footprint = total_t * q.spread
-    surf, normal = _basis_eval_surface(geo, mats, 0, hit, point, direction, footprint)
+    lane = graph.lane_of(wp.int64(local), mats.graph_scratch)
+    mat_id, _nleaf, gctx = begin_hit(
+      geo, mats, cams, out, 0, hit, point, direction, footprint, 0, wp.static(graph.RAY_DIFFUSE), lane
+    )
+    nlive, ordinal = graph.live_leaves(mats.graph, mat_id, lane, mats.graph_scratch)
+    if nlive > 1:
+      ordinal = graph.live_leaf(mats.graph, mat_id, leaf_pass, lane, mats.graph_scratch)
+    if later and (nlive <= 1 or ordinal < 0):
+      return
+    w_leaf, surf, normal = _basis_eval_surface(
+      geo, mats, 0, hit, point, direction, footprint, mat_id, wp.max(ordinal, 0), gctx, lane
+    )
+    if ordinal < 0:
+      w_leaf = 0.0
+    leaf_tint = glass_tint * w_leaf
     if wp.dot(normal, view) < 0.0:
       normal = -normal
     nov = wp.max(wp.dot(normal, view), 1.0e-4)
     lobes = shading_lobes(env.dfg_lut, surf, nov)
-    bounce = wp.cw_mul(lobes.diffuse_color, glass_tint) * (surf.occlusion * wp.static(probe_lib.BOUNCE_ENERGY))
-    bounce = bounce * (1.0 - lobes.coat_albedo)
-    q.hits.at[probe, r] = total_t
-    q.hits.weight[probe, r] = wp.vec3h(wp.float16(bounce[0]), wp.float16(bounce[1]), wp.float16(bounce[2]))
-    q.hits.normals[probe, r] = wp.vec2ui(pack_unit(surf.ambient_normal), pack_unit(surf.outward))
+    if not later:
+      st.flags[local] = 0
+      q.ray_dist[probe, r] = total_t
+      # The bounce's hit (`RayHits`: one normal pair; a bake whose rays reach several live leaves
+      # traces its later bounces again, `GiRays.retraces_bounces`).
+      bounce = wp.cw_mul(lobes.diffuse_color, leaf_tint) * (surf.occlusion * wp.static(probe_lib.BOUNCE_ENERGY))
+      bounce = bounce * (1.0 - lobes.coat_albedo)
+      q.hits.at[probe, r] = total_t
+      q.hits.weight[probe, r] = wp.vec3h(wp.float16(bounce[0]), wp.float16(bounce[1]), wp.float16(bounce[2]))
+      q.hits.normals[probe, r] = wp.vec2ui(pack_unit(surf.ambient_normal), pack_unit(surf.outward))
     if panel_light(mats, lit, 0, hit.instance_id):
       surf.emissive = wp.vec3(0.0)
     relative = relative_emission(env.params.relative_emission, surf)
-    emis = wp.cw_mul(emission_radiance(surf.emissive, exposure_at(env.exposure, 0), relative), glass_tint)
+    emis = wp.cw_mul(emission_radiance(surf.emissive, exposure_at(env.exposure, 0), relative), leaf_tint)
     emissive_g = q.sky_group + 1
     if emissive_g < q.nbasis:
-      q.basis_fixed[emissive_g, probe, r] = emis
+      q.basis_fixed[emissive_g, probe, r] = q.basis_fixed[emissive_g, probe, r] + emis
     else:
-      q.basis_fixed[q.sky_group, probe, r] = emis
+      q.basis_fixed[q.sky_group, probe, r] = q.basis_fixed[q.sky_group, probe, r] + emis
 
     ctx = ctx_fn(lit, lobes, normal, view, nov)
     shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
@@ -1978,7 +2153,7 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
       elif not light.active:
         continue
       c, caster = _basis_unshadowed(lit, light, lobes, ctx, point, normal, view, nov)
-      w_c = wp.cw_mul(c, glass_tint)
+      w_c = wp.cw_mul(c, leaf_tint)
       if wp.length_sq(w_c) <= 0.0:
         continue
       if shadowed and caster:
@@ -1993,8 +2168,92 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
 
 
 @functools.cache
+def make_basis_bounce_step() -> wp.Kernel:
+  """One later bounce of the basis bake traced again (`GiRays.retraces_bounces`): steps the rays
+  past glass as `basis_shade_step` does and at each hit adds every live graph leaf's weighted
+  bounce times each group's basis cube to `indirect[k, probe, r]` (in the group's scale, as
+  `basis.bounce_basis_hits` reads it)."""
+  f = WAVEFRONT_GI_FEATURES
+  begin_hit = graph.make_begin_hit(f)
+  leaf_surface = graph.make_leaf_surface(f)
+  shading_lobes = material.lobes_of(f)
+
+  @wp.kernel(**wf_kernel_options(max_registers=96))
+  @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
+  def basis_bounce_step(
+    # Model:
+    geo: WavefrontGeo,
+    mats: LayeredMaterials,
+    cams: Cameras,
+    env: EnvironmentArrays,
+    # In:
+    q: gi_basis.BasisTraceLaunch,
+    cube: Cube,
+    vol_scale: float,
+    cb: ClosestBatch,
+    out: OutputArrays,
+    first_unit: int,
+    count: int,
+    final_step: int,
+    # Out:
+    st: BasisChunkState,
+    indirect: wp.array3d[wp.vec3],
+  ):
+    """Steps active basis rays past glass or adds their hit's bounce to `indirect`."""
+    local = wp.tid()
+    if local >= count:
+      return
+    if (st.flags[local] & 1) == 0:
+      return
+    unit = first_unit + local
+    r = unit // q.nprobe
+    probe = q.first + (unit - r * q.nprobe)
+    org = st.origin[local]
+    direction = q.dirs[r]
+    glass_tint = st.glass_tint[local]
+    hit = decode_vis_hit(geo, mats, cb.vis, 0, local, org, direction)
+    if final_step == 0 and hit.instance_id >= 0 and hit.instance_id < geo.instance_shadow_transmit.shape[0]:
+      tr = geo.instance_shadow_transmit[hit.instance_id]
+      if tr[0] > 0.0 or tr[1] > 0.0 or tr[2] > 0.0:
+        if wp.dot(hit.normal, direction) <= 0.0:
+          st.glass_tint[local] = wp.cw_mul(glass_tint, tr)
+        st.travelled[local] = st.travelled[local] + hit.dist
+        hit_p = org + direction * hit.dist
+        st.origin[local] = hit_p + direction * ray_offset(hit_p, offset_floor(geo, hit.instance_id))
+        return
+    st.flags[local] = 0
+    if hit.instance_id == -1 or gi_kernels.back_face(geo, hit, direction):
+      return
+    view = -direction
+    point = org + direction * hit.dist
+    footprint = (st.travelled[local] + hit.dist) * q.spread
+    lane = graph.lane_of(wp.int64(local), mats.graph_scratch)
+    mat_id, nleaf, gctx = begin_hit(
+      geo, mats, cams, out, 0, hit, point, direction, footprint, 0, wp.static(graph.RAY_DIFFUSE), lane
+    )
+    for ordinal in range(nleaf):
+      _leaf, _base, w, surf, normal = leaf_surface(
+        geo, mats, 0, hit, point, direction, footprint, mat_id, ordinal, gctx, lane, mats.graph_scratch
+      )
+      if w <= 0.0:
+        continue
+      if wp.dot(normal, view) < 0.0:
+        normal = -normal
+      lobes = shading_lobes(env.dfg_lut, surf, wp.max(wp.dot(normal, view), 1.0e-4))
+      bounce = wp.cw_mul(lobes.diffuse_color, glass_tint * w) * (surf.occlusion * wp.static(probe_lib.BOUNCE_ENERGY))
+      bounce = bounce * (1.0 - lobes.coat_albedo)
+      for k in range(q.nbasis):
+        e = cube_lib.ambient(cube, k, point, surf.ambient_normal, surf.outward)
+        inv = 1.0 / wp.where(q.group_is_unit[k] != 0, 1.0, vol_scale)
+        indirect[k, probe, r] = indirect[k, probe, r] + wp.cw_mul(bounce, wp.vec3(e[0], e[1], e[2]) * inv)
+
+  return basis_bounce_step
+
+
+@functools.cache
 def make_basis_scatter() -> wp.Kernel:
-  """Adds shadowed basis radiances from `sq.accum_hdr` into `q.basis_fixed`."""
+  """Adds shadowed basis radiances from `sq.accum_hdr` into `q.basis_fixed` and clears them (the
+  batch's next leaf pass starts from zero)."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   def basis_scatter(
@@ -2016,6 +2275,7 @@ def make_basis_scatter() -> wp.Kernel:
       val = sq.accum_hdr[base + k]
       if wp.length_sq(val) > 0.0:
         q.basis_fixed[k, probe, r] = q.basis_fixed[k, probe, r] + val
+        sq.accum_hdr[base + k] = wp.vec3(0.0)
 
   return basis_scatter
 

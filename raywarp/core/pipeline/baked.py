@@ -836,6 +836,7 @@ class Baked:
         env_intensity=source.env_intensity,
         trace_fn=basis_tracer_fn(source=source, colors=basis_geo.instance_color),
         all_lights=ctx.tables.light_pack.lights,
+        bounce_fn=rays.basis_bouncer(source=source, colors=basis_geo.instance_color) if rays.retraces_bounces else None,
       )
       basis_vol.update_weights(ctx.tables.light_pack.lights, frame.env_intensity)
     elif relit and digests is not None:
@@ -934,6 +935,7 @@ class Baked:
       current,
       lambda: frame_structs.probe_environment(now, frame),
       rays=hardware,
+      retrace=rays is not None and rays.retraces_bounces,
     )
 
   def _current_lights(self, now: FrameContext):

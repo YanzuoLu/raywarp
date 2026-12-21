@@ -152,6 +152,22 @@ def _copy_basis_fixed(
 
 
 @wp.kernel
+def _add_basis_indirect(
+  # In:
+  basis_fixed: wp.array3d[wp.vec3],
+  indirect: wp.array3d[wp.vec3],
+  ray_dist: wp.array2d[float],
+  basis_k: int,
+  # Out:
+  ray_radiance: wp.array2d[wp.vec4],
+):
+  """Basis group `basis_k`'s ray results: its traced light plus a bounce traced again."""
+  probe, r = wp.tid()
+  c = basis_fixed[basis_k, probe, r] + indirect[basis_k, probe, r]
+  ray_radiance[probe, r] = wp.vec4(c[0], c[1], c[2], ray_dist[probe, r])
+
+
+@wp.kernel
 def bounce_basis_hits(
   # Model:
   vol: Volume,
@@ -388,9 +404,12 @@ class BasisVolume:
     env_intensity: wp.array[float, [int]],
     trace_fn: Callable[[BasisTraceLaunch, ProbeInputs, Lights], None],
     all_lights: wp.array[Light, [int, int]] | None = None,
+    bounce_fn: Callable[[BasisTraceLaunch, ProbeInputs, Cube, float, wp.array3d[wp.vec3]], None] | None = None,
   ) -> None:
     """Bakes all `nbasis` basis cubes in 1 shared geometry trace + `updates - 1` 0-ray bounces,
-    and attaches the result to `vol.struct.extras`."""
+    and attaches the result to `vol.struct.extras`. With `bounce_fn` (`GiRays.retraces_bounces`)
+    a bounce traces the rays again: each group's light is its traced one plus the bounce
+    `bounce_fn` adds over the cubes then baked."""
     dev = self.device
     nprobe = vol.nprobe
     nray = vol.rays
@@ -528,17 +547,30 @@ class BasisVolume:
       blend_and_filter(k_basis)
     resample_all()
 
-    # Subsequent bounces (0 extra RT rays!).
+    # Subsequent bounces (0 extra RT rays, or one trace of all groups with `bounce_fn`).
+    indirect = wp.empty_like(basis_fixed) if bounce_fn is not None else None
     for _ in range(max(updates - 1, 0)):
+      if indirect is not None:
+        indirect.zero_()
+        bounce_fn(q, trace_inputs, self.cube.struct, float(vol.struct.scale), indirect)
       for k_basis in range(nbasis):
         bvol.scale = _scale_for(k_basis)
-        wp.launch(
-          bounce_basis_hits,
-          dim=(nprobe, nray),
-          inputs=[bvol, self.cube.struct, vol.dirs, hits, basis_fixed, ray_dist, k_basis],
-          outputs=[ray_radiance],
-          device=dev,
-        )
+        if indirect is not None:
+          wp.launch(
+            _add_basis_indirect,
+            dim=(nprobe, nray),
+            inputs=[basis_fixed, indirect, ray_dist, k_basis],
+            outputs=[ray_radiance],
+            device=dev,
+          )
+        else:
+          wp.launch(
+            bounce_basis_hits,
+            dim=(nprobe, nray),
+            inputs=[bvol, self.cube.struct, vol.dirs, hits, basis_fixed, ray_dist, k_basis],
+            outputs=[ray_radiance],
+            device=dev,
+          )
         blend_and_filter(k_basis)
       resample_all()
 

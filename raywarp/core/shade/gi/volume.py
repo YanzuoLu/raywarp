@@ -157,6 +157,13 @@ class GiRays(Protocol):
     """Whether this hardware GI tracer also traces per-world relight rays (`relight_tracer`)."""
     ...
 
+  @property
+  def retraces_bounces(self) -> bool:
+    """Whether a bake's later bounces trace their rays again instead of lighting the first
+    update's hits (`kernels.RayHits`): a ray can reach several live node-graph leaves, whose
+    normals one hit does not keep."""
+    ...
+
   def relight_tracer(
     self,
     *,
@@ -176,7 +183,8 @@ class ProbeInputs(NamedTuple):
   are baked with); None: these. `rays`: the probe rays on the backend's hardware (None: the
   software kernel). `relit`: a relit volume's inputs as its relight kernel reads them (its own
   build's material carrier and word, `baked._relit_inputs`); None: not relit. `relight_tracer`:
-  optional hardware `RelightTracer` bypassing the software relight kernel.
+  optional hardware `RelightTracer` bypassing the software relight kernel. `retrace`: a bake's
+  later bounces trace the rays again (`GiRays.retraces_bounces`).
   """
 
   geo: trace.SoftwareGeometry
@@ -188,6 +196,7 @@ class ProbeInputs(NamedTuple):
   rays: ProbeRays | None = None
   relit: ProbeInputs | None = None
   relight_tracer: RelightTracer | None = None
+  retrace: bool = False
 
 
 def random_rotations(count: int) -> np.ndarray[[int, 3, 3], np.dtype[np.float32]]:
@@ -850,10 +859,10 @@ class ProbeVolume:
     """The initial bake: `updates` updates of every group, each adding a bounce (the maps
     replaced). The first traces the rays via Wavefront `inputs.rays` and keeps their hits
     (`kernels.RayHits`); the others light the same hits again from the previous update's
-    irradiance (`kernels.bounce_hits`)."""
+    irradiance (`kernels.bounce_hits`), or with `inputs.retrace` trace the same rays again."""
     gate = self.always
     self.directions(gate)
-    hits = self._hits(self.chunk * self.nprobe)
+    hits = self.no_hits if inputs.retrace else self._hits(self.chunk * self.nprobe)
     near_buf, far_buf = self.cascade_buffers()
     inter_passes = (min(4, self.cube.passes[0]), min(4, self.cube.passes[1]))
     for first_group in range(0, self.ngroup, self.chunk):
@@ -862,7 +871,10 @@ class ProbeVolume:
       self._cascade_filter_chunk(near_buf, far_buf, first_group, n, hysteresis=0.0, gate=gate)
       for b_idx in range(updates - 1):
         self.refresh(gate, passes=inter_passes)
-        self._bounce_chunk(hits, gate, first_group, n)
+        if inputs.retrace:
+          self._trace_chunk(inputs, lit, gate, first_group, n, hits)
+        else:
+          self._bounce_chunk(hits, gate, first_group, n)
         if b_idx == updates - 2:
           self._cascade_filter_chunk(near_buf, far_buf, first_group, n, hysteresis=0.0, gate=gate)
         else:
