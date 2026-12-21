@@ -1053,8 +1053,7 @@ def _make_sw_eval_area_with_base(  # noqa: C901, PLR0915 (compact 1-site LTC eva
         p3 = wp.vec3(wp.dot(q3, base_ltc.t1), wp.dot(q3, base_ltc.t2), wp.dot(q3, normal))
       else:
         q = al.center - point
-        u = al.axis_x * al.radius
-        v = al.axis_y * al.radius
+        u, v = area_lib.semi_axes(al)
         p0 = wp.vec3(wp.dot(q, base_ltc.t1), wp.dot(q, base_ltc.t2), wp.dot(q, normal))
         p1 = wp.vec3(wp.dot(u, base_ltc.t1), wp.dot(u, base_ltc.t2), wp.dot(u, normal))
         p2 = wp.vec3(wp.dot(v, base_ltc.t1), wp.dot(v, base_ltc.t2), wp.dot(v, normal))
@@ -1436,6 +1435,8 @@ def _make_sw_eval_direct_soft(  # noqa: C901, PLR0915 (unified soft/penumbra dir
                     if is_rect:
                       s_d = d2_ref / wp.max(d2, 1.0e-12)
                       ray_w = cos_r * s_d * wp.sqrt(s_d)
+                    else:
+                      ray_w = area_lib.curved_weight(al, cos_r, r_dir, d2, d2_ref)
                     w_sum += ray_w
                     if wp.static(translucent):
                       vis_sh = shadow_fn(geo, worldid, sh_origin, r_dir, d * wp.static(area_lib.SHADOW_END))

@@ -306,3 +306,40 @@ def test_exporter_script_node_folding_and_world_bake_with_mock_bpy(tmp_path: Pat
   assert extracted["metallic"] == pytest.approx(0.75)
   assert extracted["roughness"] == pytest.approx(0.2)
   np.testing.assert_allclose(extracted["base_color"], [0.4, 0.2, 0.1], atol=1e-6)
+
+
+def _area_light_scene(tmp_path: Path, lights: list[dict[str, object]]) -> rw.Scene:
+  """The synthetic export with `lights` in place of its own."""
+  export_dir = tmp_path / "export_area"
+  manifest_path = _write_synthetic_export(export_dir, world_format="constant")
+  manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+  manifest["lights"] = lights
+  manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+  return blend.parse_export(export_dir).build()
+
+
+def test_disk_and_ellipse_area_lights_keep_both_semi_axes(tmp_path: Path) -> None:
+  """A Blender DISK (size on both axes) or ELLIPSE (size, size_y), the object's scale per axis,
+  becomes a disk of semi-axes size_x / 2 and size_y / 2 (not the circle of the same area); its
+  radiance is the power over pi x its area pi a b when normalized, over pi otherwise."""
+  stretched = np.diag([1.5, 0.5, 1.0, 1.0])
+  stretched[:3, 3] = (0.0, 0.0, 3.0)
+  entry = {"type": "AREA", "color": [1.0, 1.0, 1.0], "energy": 40.0}
+  scene = _area_light_scene(
+    tmp_path,
+    [
+      {**entry, "name": "Circle", "shape": "DISK", "size": 1.0, "xform": np.eye(4).tolist()},
+      {**entry, "name": "Squashed", "shape": "DISK", "size": 1.0, "xform": stretched.tolist()},
+      {**entry, "name": "Ellipse", "shape": "ELLIPSE", "size": 2.0, "size_y": 0.5, "xform": np.eye(4).tolist()},
+      {**entry, "name": "Raw", "shape": "ELLIPSE", "size": 2.0, "size_y": 0.5, "normalize": False, "xform": np.eye(4).tolist()},
+    ],
+  )
+  lights = scene.lights
+  by = {name: i for i, name in enumerate(lights.paths.tolist())}
+  assert all(int(lights.kind[i]) == int(rw.scene.LightKind.DISK) for i in by.values())
+  names = ("Circle", "Squashed", "Ellipse", "Raw")
+  semi = [(float(lights.radius[by[name]]), float(lights.radius_y[by[name]])) for name in names]
+  np.testing.assert_allclose(semi, [(0.5, 0.5), (0.75, 0.25), (1.0, 0.25), (1.0, 0.25)], rtol=1e-6)
+  for name, (a, b) in zip(names, semi, strict=True):
+    area = 1.0 if name == "Raw" else math.pi * a * b
+    assert float(lights.intensity[by[name]]) == pytest.approx(40.0 / (math.pi * area))

@@ -21,7 +21,8 @@ Per pixel of the first hit (`make_pixel`):
     from the frame's seed (`seeds.shading_seed`);
   - `area_rays` shadow rays to points of the light, uniform in solid angle (rects; area-uniform
     for disks and tubes, `area.sample_rect` / `sample_curved`), each weighted by its
-    cosine at the receiver (`soft`: the cosine-weighted visible fraction). The points are
+    cosine at the receiver, a disk's also by its point's solid-angle density (`ray_weight`;
+    `soft`: the weighted visible fraction). The points are
     interleaved (Keller & Heidrich 2001): the pixels of a TILE x TILE block take consecutive runs
     of the render's shadow sequence (`area.sequence_point`, `sample_index`, scrambled per world
     and light), so every TILE x TILE window of the filter holds the whole stratified set of
@@ -189,13 +190,16 @@ def softness(
 ) -> float:
   """How much the pass softens `light` seen from `origin` (0: not at all): an active,
   shadow-casting area light (IES area lights included) faded in from MIN_ANGLE to twice it of
-  angular radius (its radius: a rect's half diagonal, a disk's, sphere's or tube's half length),
+  angular radius (its radius: a rect's half diagonal, a disk's larger semi-axis, a sphere's, a
+  tube's half length),
   so that no seam marks where a light starts to count."""
   if not light.active or not light.cast_shadow or light.shape == wp.static(area.SHAPE_NONE):
     return 0.0
   size = wp.max(light.radius, 1.0e-4)
   if light.shape == wp.static(area.SHAPE_RECT):
     size = wp.length(light.half)
+  elif light.shape == wp.static(area.SHAPE_DISK):
+    size = wp.max(light.half[0], light.half[1])
   elif light.shape == wp.static(area.SHAPE_TUBE):
     size = wp.max(light.half[0], light.radius)
   dist = wp.length(light.pos - origin)
@@ -214,6 +218,24 @@ def light_point(
   if a.shape == wp.static(area.SHAPE_RECT):
     return area.sample_rect(rect, u)
   return area.sample_curved(a, origin, u)
+
+
+@wp.func
+def ray_weight(
+  # In:
+  a: area.AreaLight,
+  cos: float,
+  direction: wp.vec3,
+  d2: float,
+  d2_ref: float,
+) -> float:
+  """Weight of a ray toward a `light_point` (unit `direction`, squared distance `d2`, receiver
+  cosine `cos` > 0) in the visible fraction: a rect's points are uniform in solid angle (its cosine
+  alone), the others' as `area.curved_weight` (a disk's with its area-to-solid-angle Jacobian;
+  `d2_ref`: the light centre's squared distance)."""
+  if a.shape == wp.static(area.SHAPE_RECT):
+    return cos
+  return area.curved_weight(a, cos, direction, d2, d2_ref)
 
 
 @wp.func

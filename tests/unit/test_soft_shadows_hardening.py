@@ -79,6 +79,8 @@ def _eval_horizon_fallback_kernel(
   al.normal = wp.vec3(0.0, 0.0, -1.0)
   al.half = wp.vec2(1.0, 1.0)
   al.radius = 0.5
+  if shape == area_lights.SHAPE_DISK:
+    al.half = wp.vec2(0.5, 0.5)  # a disk's semi-axes: the circle of radius 0.5
   n = wp.vec3(0.0, 1.0, 0.0)
   out_pt[0] = area_lights.horizon_fallback_point(al, n)
 

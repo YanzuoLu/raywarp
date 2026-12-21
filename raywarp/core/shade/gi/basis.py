@@ -130,6 +130,8 @@ def _unit_area_radiance_host(shape: int, radius: float, half: tuple[float, float
     if half[0] <= 0.0:
       return (0.0, 0.0, 0.0)
     area = 4.0 * r * half[0]
+  elif shape == area_lights.SHAPE_DISK:
+    area = max(half[0], area_lights.MIN_AREA_RADIUS) * max(half[1], area_lights.MIN_AREA_RADIUS) * math.pi
   else:
     area = r * r * math.pi
   rad = 1.0 / max(area, area_lights.MIN_AREA)

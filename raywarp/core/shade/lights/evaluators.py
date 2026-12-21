@@ -699,6 +699,22 @@ def make_area_evaluators(  # noqa: C901  # compile-time branches for LTC, IES, t
   return Evaluators(frame_of, unshadowed, visibility, ltc.Frame)
 
 
+@wp.func(inline=True)
+def disk_ray(
+  # Model:
+  light: area_lights.AreaLight,
+  # In:
+  normal: wp.vec3,
+  direction: wp.vec3,
+  d: float,
+  d2_ref: float,
+) -> float:
+  """Weight of a shadow ray toward an area-uniform point of a disk (`area_lights.curved_weight`:
+  the receiver cosine at `normal` times the point's solid-angle density); rays below the
+  receiver's horizon weigh 0."""
+  return area_lights.curved_weight(light, wp.max(wp.dot(direction, normal), 0.0), direction, d * d, d2_ref)
+
+
 def make_area_visibility(
   shadow_pass: ShadowPass,
   *,
@@ -711,7 +727,8 @@ def make_area_visibility(
 
   `shadow_samples` rays from `origin` (the shading point's `Surface.origin`) to points of the light
   (`area_lights.sample_rect` / `sample_curved`): the fixed pattern (`area_lights.pattern_of`,
-  per pixel; one sample: the centre); `shadow_pass`: one shadow ray's transmitted visibility
+  per pixel; one sample: the centre), averaged (a disk's weighted by `disk_ray`, the plain mean
+  where every weight is 0); `shadow_pass`: one shadow ray's transmitted visibility
   (`shadows.visibility.make_shadow_pass`: through translucent casters with translucent shadows).
   `soft`: the build's (switches, bound bits): a tier build reading the soft shadows at run time
   (`toggles.SOFT_SHADOWS`) takes the run-time sampling where they are on
@@ -763,6 +780,12 @@ def _make_area_visibility(shadow_pass: ShadowPass, *, shadow_samples: int, tinte
   ) -> Visibility:
     """Visible fraction / RGB transmittance of area light `li` from a shading point."""
     visible = vis_of(0.0)
+    # A disk's rays weighted by their points' solid-angle density (`disk_ray`).
+    weighted = vis_of(0.0)
+    wsum = float(0.0)
+    is_disk = light.shape == wp.static(area_lights.SHAPE_DISK)
+    to_c = light.center - origin
+    d2_ref = wp.max(wp.dot(to_c, to_c), 1.0e-8)
     pattern = wp.vec3i(0)
     # A rect's solid-angle setup is shared by its samples (one shading point).
     is_rect = light.shape == wp.static(area_lights.SHAPE_RECT)
@@ -791,7 +814,15 @@ def _make_area_visibility(shadow_pass: ShadowPass, *, shadow_samples: int, tinte
       if d <= 0.0 or (wp.static(shadow_samples == 1) and wp.dot(to_target, normal) <= 0.0):
         visible += vis_of(1.0)  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
       else:
-        visible += shadow_pass(geo, worldid, origin, to_target / d, d * wp.static(area_lights.SHADOW_END))  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
+        seen = shadow_pass(geo, worldid, origin, to_target / d, d * wp.static(area_lights.SHADOW_END))
+        visible += seen  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
+        if wp.static(shadow_samples > 1):
+          if is_disk:
+            w = disk_ray(light, normal, to_target / d, d, d2_ref)
+            weighted += seen * w  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
+            wsum += w
+    if wsum > 0.0:
+      return weighted * (1.0 / wsum)
     return visible * (1.0 / float(count))
 
   return area_visibility
@@ -856,6 +887,12 @@ def _make_runtime_area_visibility(shadow_pass: ShadowPass, *, tinted: bool):
     count = geo.rt.shadow_samples
     centre = count == 1
     visible = vis_of(0.0)
+    # A disk's rays weighted by their points' solid-angle density (`disk_ray`).
+    weighted = vis_of(0.0)
+    wsum = float(0.0)
+    is_disk = light.shape == wp.static(area_lights.SHAPE_DISK)
+    to_c = light.center - origin
+    d2_ref = wp.max(wp.dot(to_c, to_c), 1.0e-8)
     pattern = wp.vec3i(0)
     is_rect = light.shape == wp.static(area_lights.SHAPE_RECT)
     rect = area_lights.SphericalRect()
@@ -878,7 +915,14 @@ def _make_runtime_area_visibility(shadow_pass: ShadowPass, *, tinted: bool):
       if d <= 0.0 or (centre and wp.dot(to_target, normal) <= 0.0):
         visible += vis_of(1.0)  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
       else:
-        visible += shadow_pass(geo, worldid, origin, to_target / d, d * wp.static(area_lights.SHADOW_END))  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
+        seen = shadow_pass(geo, worldid, origin, to_target / d, d * wp.static(area_lights.SHADOW_END))
+        visible += seen  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
+        if is_disk and not centre:
+          w = disk_ray(light, normal, to_target / d, d, d2_ref)
+          weighted += seen * w  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
+          wsum += w
+    if wsum > 0.0:
+      return weighted * (1.0 / wsum)
     return visible * (1.0 / float(count))
 
   return area_visibility

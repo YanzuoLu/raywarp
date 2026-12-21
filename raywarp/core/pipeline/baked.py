@@ -45,6 +45,7 @@ from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.shade.gi import groups as gi_groups
 from raywarp.core.shade.gi import slots as gi_slots
 from raywarp.core.shade.gi import volume as gi_volume
+from raywarp.core.shade.lights import area as area_lights
 from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import grid as light_grid
 from raywarp.core.shade.lights import pack
@@ -321,12 +322,11 @@ class Baked:
     pos = (0.5 * (pos_min + pos_max)).astype(np.float32)
     rad_all = np.asarray(record_field(packed, "radius"), dtype=np.float32).reshape(nrows, n)
     half_all = np.asarray(record_field(packed, "half"), dtype=np.float32).reshape(nrows, n, 2)
-    half_norm = np.linalg.norm(half_all, axis=-1)
-    extent = np.maximum(rad_all, half_norm).max(axis=0)
+    shape_all = np.asarray(record_field(packed, "shape"), dtype=np.int32).reshape(nrows, n)
+    extent = area_lights.bound_radii(shape_all, rad_all, half_all).max(axis=0)
     radius = (extent + 0.5 * np.linalg.norm(pos_max - pos_min, axis=1)).astype(np.float32)
     direction = dir_all[0]
     cos_all = np.asarray(record_field(packed, "cos_outer"), dtype=np.float32).reshape(nrows, n)
-    shape_all = np.asarray(record_field(packed, "shape"), dtype=np.int32).reshape(nrows, n)
     type_all = np.asarray(record_field(packed, "type"), dtype=np.int32).reshape(nrows, n)
     one_sided = (
       (shape_all == int(LightShape.RECT))

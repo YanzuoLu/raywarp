@@ -146,9 +146,10 @@ def _ltc_vs_mc(
     y = a.center + a.axis_x * (a.half[0] * (2.0 * u[0] - 1.0)) + a.axis_y * (a.half[1] * (2.0 * u[1] - 1.0))
     area = 4.0 * a.half[0] * a.half[1]
     if shape == A.SHAPE_DISK:
-      r = a.radius * wp.sqrt(u[0])
-      y = a.center + (a.axis_x * wp.cos(6.2831853 * u[1]) + a.axis_y * wp.sin(6.2831853 * u[1])) * r
-      area = wp.pi * a.radius * a.radius
+      # The ellipse of semi-axes `half` along its axes, uniform in its area.
+      r = wp.sqrt(u[0])
+      y = a.center + a.axis_x * (a.half[0] * r * wp.cos(6.2831853 * u[1])) + a.axis_y * (a.half[1] * r * wp.sin(6.2831853 * u[1]))
+      area = wp.pi * a.half[0] * a.half[1]
     d2 = wp.length_sq(y)
     l = y / wp.sqrt(d2)
     cos_e = wp.dot(a.normal, -l)

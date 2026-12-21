@@ -1,7 +1,8 @@
 """Area lights (lighting.area_lights="ltc"): LTC shading and solid-angle shadow sampling.
 
-Shapes (`LightShape`): rect, disk, sphere, tube, of uniform surface radiance
-`color * intensity / projected area` (the intensity is the point-light equivalent [cd]).
+Shapes (`LightShape`): rect, disk (an ellipse of semi-axes `half` = (a, b) along its axes: a
+circle when equal), sphere, tube, of uniform surface radiance `color * intensity / projected area`
+(the intensity is the point-light equivalent [cd]; a disk's area is pi a b).
 
 Unshadowed radiance: linearly transformed cosines (Heitz, Dupuy, Hill, Neubelt 2016) fitted to the
 renderer's GGX (`raywarp/data/ltc_ggx.npz`, tools/fit_ltc.py), specular = LTC(M^-1) x (F0
@@ -11,15 +12,19 @@ albedo ratio over Lambert: `material.make_shading_lobes`), under the coat and fu
 (`material.make_layers`):
 
 * rect: the polygon integral of the transformed corners, clipped to the horizon (exact clip);
-* disk: the transformed ellipse's form factor (Heitz & Hill 2017, ltc_code `ltc_disk`), horizon
-  clipping by the equivalent sphere (Snyder's closed form instead of the course's table);
+* disk: the transformed ellipse's form factor (Heitz & Hill 2017, ltc_code `ltc_disk`; its two
+  semi-axis vectors, `semi_axes`), horizon clipping by the equivalent sphere (Snyder's closed form
+  instead of the course's table);
 * sphere: the disk facing the shading point that subtends the same cone;
 * tube: the rect facing the shading point that covers the cylinder's silhouette (2 r x l; the end
   caps are omitted).
 
 Shadows: L = L_LTC x V, V = the fraction of `shadow_samples` rays reaching points on the light,
 uniform in solid angle for rects (spherical rectangle sampling, Urena et al. 2013 / pbrt-v4) and
-spheres (cone sampling), uniform in area for disks and tubes. The targets: the light's centre
+spheres (cone sampling), uniform in area for disks (the unit disk's points mapped onto the
+ellipse: pdf_A = 1 / (pi a b)) and tubes; a disk's rays are weighted by the solid-angle density of
+their points (`curved_weight`), so V is the visible share of the light's irradiance (the LTC
+term), not of its area. The targets: the light's centre
 for one sample (a hard shadow, noise-free), else points of a (0, 2)-sequence, digitally shifted
 per screen tile and light, each pixel taking the run of its rank in its tile (`pattern_of`;
 deterministic per pixel and seed): stratified per pixel, and neighbouring pixels sample
@@ -64,10 +69,10 @@ class AreaLight:
   cast_shadow: bool
   center: wp.vec3
   normal: wp.vec3  # emission direction (rect, disk)
-  axis_x: wp.vec3  # rect width / tube axis
+  axis_x: wp.vec3  # rect width / disk semi-axis a / tube axis
   axis_y: wp.vec3
-  half: wp.vec2  # rect half extents; tube (half length, -)
-  radius: float  # disk, sphere, tube
+  half: wp.vec2  # rect half extents; disk semi-axes (a, b); tube (half length, -)
+  radius: float  # sphere, tube (a disk's: a)
   radiance: wp.vec3
   range: float
   tex_id: int
@@ -98,6 +103,58 @@ def area_of(
   a.radiance = light.radiance
   a.tex_id = light.tex_id
   return a
+
+
+@wp.func
+def semi_axes(
+  # Model:
+  light: AreaLight,
+) -> tuple[wp.vec3, wp.vec3]:
+  """A rect's half extents or a disk's semi-axes as vectors along its axes (`half`)."""
+  return light.axis_x * light.half[0], light.axis_y * light.half[1]
+
+
+@wp.func
+def bound_radius(
+  # In:
+  shape: int,
+  radius: float,
+  half: wp.vec2,
+) -> float:
+  """The radius of a sphere about the centre that holds a packed light's emitter (`punctual.Light`
+  shape, radius, half): a disk's larger semi-axis, a rect's half diagonal, else the larger of the
+  radius and the half extents' length."""
+  if shape == wp.static(SHAPE_DISK):
+    return wp.max(half[0], half[1])
+  return wp.max(radius, wp.length(half))
+
+
+def bound_radii(
+  shape: np.ndarray[[int], np.dtype[np.int32]],
+  radius: np.ndarray[[int], np.dtype[np.float32]],
+  half: np.ndarray[[int, 2], np.dtype[np.float32]],
+) -> np.ndarray[[int], np.dtype[np.float32]]:
+  """Host `bound_radius` of packed lights (their `shape`, `radius`, `half` fields, any leading
+  dimensions)."""
+  generic = np.maximum(radius, np.linalg.norm(half, axis=-1))
+  return np.where(shape == SHAPE_DISK, half.max(axis=-1), generic).astype(np.float32)
+
+
+@wp.func
+def inside_planar(
+  # In:
+  shape: int,
+  half: wp.vec2,
+  x: float,
+  y: float,
+) -> bool:
+  """Whether the point (x, y) of a rect's or disk's plane (along its axes, from its centre) is on
+  its emitting surface: |x| <= a, |y| <= b, or (x / a)^2 + (y / b)^2 <= 1."""
+  if shape == wp.static(SHAPE_DISK):
+    u = x / wp.max(half[0], wp.static(MIN_AREA_RADIUS))
+    v = y / wp.max(half[1], wp.static(MIN_AREA_RADIUS))
+    return u * u + v * v <= 1.0
+  return wp.abs(x) <= half[0] and wp.abs(y) <= half[1]
 
 
 @wp.func
@@ -150,8 +207,7 @@ def local_shape(
   s = LocalShape()
   if light.shape == wp.static(SHAPE_RECT) or light.shape == wp.static(SHAPE_TUBE):
     c = light.center
-    u = light.axis_x * light.half[0]
-    v = light.axis_y * light.half[1]
+    u, v = semi_axes(light)
     if light.shape == wp.static(SHAPE_TUBE):
       c, u, v = facing_axes(light, point)
     q = c - point
@@ -162,8 +218,7 @@ def local_shape(
     s.p3 = to_local(fr, q - u + v)
     return s
   c = light.center
-  u = light.axis_x * light.radius
-  v = light.axis_y * light.radius
+  u, v = semi_axes(light)
   if light.shape == wp.static(SHAPE_SPHERE):
     c, u, v = facing_axes(light, point)
   s.quad = False
@@ -197,8 +252,9 @@ def above_horizon(
 
   The LTC transform shears the cosine's horizon, so clipping the transformed shape alone can light
   a receiver from an emitter wholly below its own horizon. The shape's support along `normal`
-  (its extent from the centre; the light's axes are an orthonormal frame) rejects only emitters
-  wholly below or tangent to it: one crossing the horizon keeps its LTC integral.
+  (its extent from the centre; the light's axes are an orthonormal frame: a disk's is
+  sqrt((a x)^2 + (b y)^2)) rejects only emitters wholly below or tangent to it: one crossing the
+  horizon keeps its LTC integral.
   """
   x = wp.dot(light.axis_x, normal)
   y = wp.dot(light.axis_y, normal)
@@ -206,7 +262,9 @@ def above_horizon(
   if light.shape == wp.static(SHAPE_RECT):
     extent = wp.abs(x) * light.half[0] + wp.abs(y) * light.half[1]
   elif light.shape == wp.static(SHAPE_DISK):
-    extent = light.radius * wp.sqrt(x * x + y * y)
+    ax = light.half[0] * x
+    by = light.half[1] * y
+    extent = wp.sqrt(ax * ax + by * by)
   elif light.shape == wp.static(SHAPE_TUBE):
     radial = normal - light.axis_x * x
     extent = wp.abs(x) * light.half[0] + light.radius * wp.length(radial)
@@ -732,7 +790,8 @@ def sample_curved(
   u: wp.vec2,
 ) -> wp.vec3:
   """A point of a sphere, disk or tube light for a shadow ray from `origin` (a rect's:
-  `sample_rect`)."""
+  `sample_rect`): uniform in a sphere's cone, in a disk's area (pdf_A = 1 / (pi a b)) and in the
+  tube's facing rect."""
   if light.shape == wp.static(SHAPE_SPHERE):
     w = light.center - origin
     d2 = wp.length_sq(w)
@@ -752,11 +811,36 @@ def sample_curved(
     t = proj - wp.sqrt(wp.max(r2 - d2 + proj * proj, 0.0))
     return origin + dirn * t
   if light.shape == wp.static(SHAPE_DISK):
-    r = light.radius * wp.sqrt(u[0])
+    # Uniform in the unit disk, mapped affinely onto the ellipse (uniform in its area).
+    r = wp.sqrt(u[0])
     phi = wp.static(2.0 * np.pi) * u[1]
-    return light.center + (light.axis_x * wp.cos(phi) + light.axis_y * wp.sin(phi)) * r
+    return light.center + light.axis_x * (light.half[0] * r * wp.cos(phi)) + light.axis_y * (light.half[1] * r * wp.sin(phi))
   c, ax, ay = facing_axes(light, origin)
   return c + ax * (2.0 * u[0] - 1.0) + ay * (2.0 * u[1] - 1.0)
+
+
+@wp.func
+def curved_weight(
+  # Model:
+  light: AreaLight,
+  # In:
+  cos_r: float,
+  direction: wp.vec3,
+  d2: float,
+  d2_ref: float,
+) -> float:
+  """Relative weight of a shadow ray toward a point of `sample_curved` (unit `direction` from the
+  receiver, at squared distance `d2`; `cos_r` its clamped receiver cosine) in the visible share
+  V = sum(w x visibility) / sum(w) of the light's irradiance.
+
+  A disk's points are uniform in its area (pdf_A = 1 / area): w = cos_r x max(-n_l . wi, 0) /
+  (d^2 pdf_A), the receiver cosine times the area-to-solid-angle Jacobian; the area and the centre's
+  squared distance `d2_ref` (which keeps the weights O(1) at any scale) are common factors that
+  the ratio drops. Spheres (uniform in solid angle) and tubes keep the receiver cosine.
+  """
+  if light.shape == wp.static(SHAPE_DISK):
+    return cos_r * wp.max(-wp.dot(light.normal, direction), 0.0) * (d2_ref / wp.max(d2, 1.0e-30))
+  return cos_r
 
 
 # The shadow points' sequence: the (0, 2)-sequence in base 2 (van der Corput and Sobol's second
@@ -907,10 +991,10 @@ def shape_points(
     return a.center + a.axis_x * (sx * a.half[0]) + a.axis_y * (sy * a.half[1])
   if a.shape == wp.static(SHAPE_TUBE):
     return a.center + a.axis_x * (sx * a.half[0])
-  # Disk: the four ends of two diameters; sphere: +-x, +-z.
+  # Disk: the four ends of its two axes; sphere: +-x, +-z.
   sign = wp.where(k % 2 == 1, 1.0, -1.0)
   if a.shape == wp.static(SHAPE_DISK):
-    return a.center + wp.where(k <= 2, a.axis_x, a.axis_y) * (sign * a.radius)
+    return a.center + wp.where(k <= 2, a.axis_x * a.half[0], a.axis_y * a.half[1]) * sign
   return a.center + wp.where(k <= 2, wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 1.0)) * (sign * a.radius)
 
 
@@ -935,9 +1019,12 @@ def horizon_fallback_point(
     r_off = wp.where(r2 > 1.0e-12, radial * (a.radius / wp.sqrt(wp.max(r2, 1.0e-12))), wp.vec3(0.0))
     return a.center + a.axis_x * (sx * a.half[0]) + r_off
   if a.shape == wp.static(SHAPE_DISK):
-    in_plane = normal - a.normal * wp.dot(normal, a.normal)
-    n2 = wp.length_sq(in_plane)
-    if n2 > 1.0e-12:
-      return a.center + in_plane * (a.radius / wp.sqrt(n2))
+    # The ellipse's support point: c + (a^2 nx axis_x + b^2 ny axis_y) / sqrt(a^2 nx^2 + b^2 ny^2).
+    nx = wp.dot(normal, a.axis_x)
+    ny = wp.dot(normal, a.axis_y)
+    if nx * nx + ny * ny > 1.0e-12:
+      x = a.half[0] * nx
+      y = a.half[1] * ny
+      return a.center + (a.axis_x * (a.half[0] * x) + a.axis_y * (a.half[1] * y)) / wp.sqrt(x * x + y * y)
     return a.center
   return a.center + normal * wp.max(a.radius, 0.0)

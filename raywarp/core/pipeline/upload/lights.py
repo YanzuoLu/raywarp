@@ -10,16 +10,17 @@ switches between them without re-uploading:
 
 * the punctual one ("point"): distant -> directional (lux), sphere -> point
   (cd = radiance x pi r^2, soft shadows from its radius), rect / disk -> a COSINE light along the
-  emission direction (cd = radiance x area x cos theta, a Lambertian emitter's intensity;
-  `light.radius` = the radius of the same area: soft shadows from that disc in the emitter's
-  plane),
+  emission direction (cd = radiance x area x cos theta, a Lambertian emitter's intensity, the
+  area pi a b of a disk of semi-axes a, b; `light.radius` = a rect's radius of the same area, a
+  disk's semi-axis a: soft shadows from that disc in the emitter's plane),
   cylinder -> a TUBE light (cd = radiance x 2 r l sin theta, theta from the axis, `light.dir` =
   the axis); ShapingAPI cones make spots of that cone, inner cone (1 - softness) x the cone angle
   (`light.cone_inner`, only when some cone's differs from the core's default fraction). Distant
   lights: `light.radius` = the disc's angular radius (half the UsdLux `angle`), the soft sun of
   `Features.sun_disc`.
 * the area one ("ltc"): `light.shape` RECT / DISK / SPHERE / TUBE with `light.axis` (local X) and
-  `light.size` (rect half extents, tube (half length, 0)); radii in `light.radius`. Shaped
+  `light.size` (rect half extents, disk semi-axes (a, b), tube (half length, 0)); radii in
+  `light.radius` (a disk's: a). Shaped
   (spot) lights, `treatAsPoint` spheres and zero-size emitters stay punctual.
 
 The falloff window `light.range` is the light's own (`LightExt.range`) or none (infinite):
@@ -74,7 +75,7 @@ class DerivedLights(Table):
   `radiance` is the emitted surface radiance [nits] (after color temperature, exposure and
   `normalize`), or the illuminance [lux] of a distant light; `intensity` is the same light as a
   point, luminous intensity [cd] = radiance x projected area (distant: lux). Sizes a kind does
-  not have are 0. `angle` (a distant light's angular diameter) and `cone_angle` (the ShapingAPI
+  not have are 0; a disk's semi-axes are `radius` (local X) and `radius_y` (local Y). `angle` (a distant light's angular diameter) and `cone_angle` (the ShapingAPI
   half angle, pi = no cone) are radians. `has_range` / `range`: an explicit falloff window [m]
   (`LightExt.range`; 0: no falloff, `LightExt.falloff` "none"); without one, no window.
   `instance`: the emissive instance of a panel light (-1: none). `ies`: the light's
@@ -89,6 +90,7 @@ class DerivedLights(Table):
     "radiance": (F32, (3,)),
     "intensity": (F32, (3,)),
     "radius": (F32, ()),
+    "radius_y": (F32, ()),
     "width": (F32, ()),
     "height": (F32, ()),
     "length": (F32, ()),
@@ -111,6 +113,7 @@ class DerivedLights(Table):
   radiance: Rows[np.float32, 3]
   intensity: Rows[np.float32, 3]
   radius: Column[np.float32]
+  radius_y: Column[np.float32]
   width: Column[np.float32]
   height: Column[np.float32]
   length: Column[np.float32]
@@ -180,12 +183,13 @@ def _has_flag(lights: DerivedLights, flag: LightFlags) -> Column[np.bool_]:
 
 
 def _sizes(lights: Lights, k: _Kinds) -> dict[str, Column[np.float64]]:
-  """Each light's sizes [m] its kind has (sphere / disk / cylinder radius, rect width / height,
-  cylinder length), 0 for the others whatever the record holds (UsdLux defaults), and a distant
-  light's angle [rad]."""
+  """Each light's sizes [m] its kind has (sphere / disk / cylinder radius, a disk's second
+  semi-axis, rect width / height, cylinder length), 0 for the others whatever the record holds
+  (UsdLux defaults), and a distant light's angle [rad]."""
   zero = np.zeros(len(lights))
   return {
     "radius": np.where(k.sphere | k.disk | k.cylinder, lights.radius, zero),
+    "radius_y": np.where(k.disk, lights.radius_y, zero),
     "width": np.where(k.rect | (np.asarray(lights.kind, np.int64) == int(LightKind.PORTAL)), lights.width, zero),
     "height": np.where(k.rect | (np.asarray(lights.kind, np.int64) == int(LightKind.PORTAL)), lights.height, zero),
     "length": np.where(k.cylinder, lights.length, zero),
@@ -195,15 +199,16 @@ def _sizes(lights: Lights, k: _Kinds) -> dict[str, Column[np.float64]]:
 
 def _areas(k: _Kinds, size: dict[str, Column[np.float64]]) -> tuple[Column[np.float64], Column[np.float64]]:
   """(projected area, surface area) [m^2] per light: the area a point approximation multiplies
-  the radiance by (pi r^2 for spheres / disks, w h, 2 r l; 1 for points, distant and display
-  lights, l for a zero-radius cylinder), and the one UsdLux `normalize` divides by (4 pi r^2,
-  pi r^2, w h, 2 pi r l; 0 for distant and display lights)."""
+  the radiance by (pi r^2 for spheres, pi a b for disks, w h, 2 r l; 1 for points, distant and
+  display lights, l for a zero-radius cylinder), and the one UsdLux `normalize` divides by
+  (4 pi r^2, pi a b, w h, 2 pi r l; 0 for distant and display lights)."""
   r, w, h, length = size["radius"], size["width"], size["height"], size["length"]
-  pi_r2, wh = math.pi * r * r, w * h
-  projected = np.where((k.sphere | k.disk) & (r > 0.0), pi_r2, 1.0)
+  pi_r2, pi_ab, wh = math.pi * r * r, math.pi * r * size["radius_y"], w * h
+  projected = np.where(k.sphere & (r > 0.0), pi_r2, 1.0)
+  projected = np.where(k.disk & (pi_ab > 0.0), pi_ab, projected)
   projected = np.where(k.rect, wh, projected)
   projected = np.where(k.cylinder, np.where(r > 0.0, 2.0 * r * length, length), projected)
-  surface = np.where(k.sphere, 4.0 * math.pi * r * r, np.where(k.disk, pi_r2, 0.0))
+  surface = np.where(k.sphere, 4.0 * math.pi * r * r, np.where(k.disk, pi_ab, 0.0))
   surface = np.where(k.rect, wh, np.where(k.cylinder, 2.0 * math.pi * r * length, surface))
   return projected, surface
 
@@ -396,11 +401,13 @@ def _light_types(lights: DerivedLights) -> Column[np.int32]:
 
 
 def _emitters(lights: DerivedLights) -> tuple[Column[np.int32], Column[np.float64], Rows[np.float64, 2]]:
-  """(LightShape, emitter radius, LTC half sizes) of each host light.
+  """(LightShape, emitter radius, LTC half sizes: a rect's half extents, a disk's semi-axes, a
+  tube's (half length, 0)) of each host light.
 
   The area shapes of unshaped lights with a size (`treatAsPoint` spheres stay punctual); the
-  point / spot radius of soft shadows is the emitter's or a disk of the rect's area; a distant
-  light's radius is its disc's angular radius (UsdLux `angle` is its diameter).
+  point / spot radius of soft shadows is the emitter's (a disk's semi-axis a) or a disk of the
+  rect's area; a distant light's radius is its disc's angular radius (UsdLux `angle` is its
+  diameter).
   """
   kind = np.asarray(lights.kind, np.int64)
   radius = np.asarray(lights.radius, np.float64)
@@ -415,20 +422,24 @@ def _emitters(lights: DerivedLights) -> tuple[Column[np.int32], Column[np.float6
   bulb = np.where(rect, np.sqrt(np.maximum(width * height, 0.0) / math.pi), radius)
   bulb = np.where(kind == int(LightKind.DISTANT), 0.5 * np.maximum(np.asarray(lights.angle, np.float64), 0.0), bulb)
   bulb = np.where(tube & _has_flag(lights, LightFlags.TREAT_AS_LINE), 0.0, bulb)
-  size = np.stack([np.where(tube, 0.5 * length, 0.5 * width), np.where(tube, 0.0, 0.5 * height)], axis=1)
-  return shape, bulb, size
+  disk = kind == int(LightKind.DISK)
+  half_x = np.where(tube, 0.5 * length, np.where(disk, radius, 0.5 * width))
+  half_y = np.where(tube, 0.0, np.where(disk, np.asarray(lights.radius_y, np.float64), 0.5 * height))
+  return shape, bulb, np.stack([half_x, half_y], axis=1)
 
 
 def _surface_shapes(lights: DerivedLights, *, area: Column[np.bool_]) -> Column[np.int32]:
-  """(n,) LightShape of the emitting surface of each light where `area`: rects, disks, spheres and
-  cylinders with a size (`treatAsPoint` spheres have none), NONE elsewhere."""
+  """(n,) LightShape of the emitting surface of each light where `area`: rects, disks (two
+  semi-axes), spheres and cylinders with a size (`treatAsPoint` spheres have none), NONE
+  elsewhere."""
   kind = np.asarray(lights.kind, np.int64)
   radius = np.asarray(lights.radius, np.float64)
   width, height = np.asarray(lights.width, np.float64), np.asarray(lights.height, np.float64)
   point_like = _has_flag(lights, LightFlags.TREAT_AS_POINT)
   shape = np.full(len(kind), int(LightShape.NONE), np.int32)
   shape[(kind == int(LightKind.RECT)) & area & (width > 0) & (height > 0)] = int(LightShape.RECT)
-  shape[(kind == int(LightKind.DISK)) & area & (radius > 0)] = int(LightShape.DISK)
+  radius_y = np.asarray(lights.radius_y, np.float64)
+  shape[(kind == int(LightKind.DISK)) & area & (radius > 0) & (radius_y > 0)] = int(LightShape.DISK)
   shape[(kind == int(LightKind.SPHERE)) & area & (radius > 0) & ~point_like] = int(LightShape.SPHERE)
   shape[(kind == int(LightKind.CYLINDER)) & area & (np.asarray(lights.length, np.float64) > 0)] = int(LightShape.TUBE)
   return shape

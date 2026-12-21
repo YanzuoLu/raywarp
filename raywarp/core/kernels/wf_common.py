@@ -1760,7 +1760,7 @@ def _emit_light_shadows_linked_ld[G: OptixFields](  # noqa: C901, PLR0915  # han
             s_d = d2_ref / wp.max(d2, 1.0e-12)
             wsum += w_cos * s_d * wp.sqrt(s_d)
           else:
-            wsum += w_cos
+            wsum += area_lights.curved_weight(al, w_cos, to_target / d, d2, d2_ref)
     if wsum <= 0.0:
       to_fb = area_lights.horizon_fallback_point(al, normal) - origin
       d_fb = wp.length(to_fb)
@@ -1800,6 +1800,8 @@ def _emit_light_shadows_linked_ld[G: OptixFields](  # noqa: C901, PLR0915  # han
           if is_rect:
             s_d = d2_ref / wp.max(d2, 1.0e-12)
             ray_w = w_cos * s_d * wp.sqrt(s_d)
+          else:
+            ray_w = area_lights.curved_weight(al, w_cos, ray_d, d2, d2_ref)
           _push_shadow_ray_li(
             sq,
             shadow_light_idx,

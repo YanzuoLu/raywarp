@@ -152,9 +152,10 @@ def soft_sample_ray(
       )
       r_l = 0.5 * (al.half[0] + al.half[1])
     else:
-      d2_ref = float(1.0)
+      base_v = al.center - sh_origin
+      d2_ref = wp.max(wp.dot(base_v, base_v), 1.0e-8)
       to_t = area_lights.sample_curved(al, sh_origin, wp.vec2(u0, u1)) - sh_origin
-      r_l = wp.max(al.radius, al.half[0])
+      r_l = wp.where(al.shape == wp.static(area_lights.SHAPE_DISK), 0.5 * (al.half[0] + al.half[1]), wp.max(al.radius, al.half[0]))
     d2 = wp.dot(to_t, to_t)
     if d2 <= 1.0e-12:
       return False, l_dir, 0.0, 0.0, r_l, 1.0
@@ -168,7 +169,7 @@ def soft_sample_ray(
       s_d = d2_ref / wp.max(d2, 1.0e-12)
       ray_w = cos_r * s_d * wp.sqrt(s_d)
     else:
-      ray_w = cos_r
+      ray_w = area_lights.curved_weight(al, cos_r, r_dir, d2, d2_ref)
   elif is_dir:
     r_l = light.radius
     one_m_c = 1.0 - wp.cos(light.radius)

@@ -135,6 +135,7 @@ class Light:
     meters_per_unit: the stage's, for `normalize`.
     radius, width, height, length: sphere / disk / cylinder radius, rect width (local X) and
       height (local Y), cylinder length (local X) [m], world sizes (the transform's scale applied).
+      A disk's `radius` is its semi-axis along local X (width and height are not a disk's).
     angle: DistantLight angular diameter [deg].
     treat_as_point, treat_as_line: a sphere emitting from its centre, a cylinder from its axis.
     diffuse, specular: diffuse / specular lobe multipliers, >= 0.
@@ -153,6 +154,7 @@ class Light:
       authored light.
     path: source path.
     ext: raywarp extensions.
+    radius_y: a disk's semi-axis along local Y [m] (an ellipse); None: `radius` (a circle).
   """
 
   kind: LightKind
@@ -181,6 +183,7 @@ class Light:
   instance: InstanceId = NO_INSTANCE
   path: str = ""
   ext: LightExt = LightExt()
+  radius_y: float | None = None
 
   @property
   def direction(self) -> np.ndarray[[3], np.dtype[np.float64]]:
@@ -338,6 +341,61 @@ class Light:
     )
 
   @classmethod
+  def ellipse(  # noqa: PLR0913  # the light's keyword-only inputs
+    cls,
+    position: Vec3,
+    direction: Vec3,
+    axis: Vec3,
+    a: float,
+    b: float,
+    *,
+    intensity: float | None = None,
+    power: float | None = None,
+    color: Rgb = WHITE,
+    temperature: float | None = None,
+    shadows: bool = True,
+    visible: bool = False,
+  ) -> Light:
+    """An elliptic disk light (a DISK) centred at `position`, emitting along `direction` (one-sided,
+    the frame of `rect`: local -Z emits, X along `axis` made perpendicular to `direction`, Y
+    completing a right-handed frame), of semi-axes `a` along local X and `b` along local Y [m]
+    (`a == b`: the circle of `disk`). Its radiance is `intensity` [nits] x `color`, or the radiance
+    emitting `power` [lm] (`photometry.with_power`: Phi / (pi^2 a b) for a white light; neither
+    given: intensity 1); `temperature` [K]: its UsdLux colour temperature (the record's
+    `enable_color_temperature`, applied once at upload, `color` untouched); `visible`: camera rays
+    see it (`visible_in_primary_ray`).
+
+    Raises:
+      ValueError: for both intensity and power, a semi-axis that is not finite and > 0, a zero or
+        non-finite direction or axis, or an axis parallel to the direction.
+    """
+    if intensity is not None and power is not None:
+      raise ValueError("Light.ellipse: give intensity [nits] or power [lm], not both")
+    for name, size in (("a", a), ("b", b)):
+      if not (math.isfinite(size) and size > 0.0):
+        raise ValueError(f"Light.ellipse: the semi-axis {name} must be finite and > 0 [m], got {size}")
+    frame = _x_along(light_frame(direction, position), axis)
+    if frame is None:
+      raise ValueError(f"Light.ellipse: the axis {axis} must be finite and not parallel to the direction {direction}")
+    light = cls(
+      kind=LightKind.DISK,
+      intensity=1.0 if intensity is None else intensity,
+      color=color,
+      enable_color_temperature=temperature is not None,
+      color_temperature=6500.0 if temperature is None else temperature,
+      radius=a,
+      radius_y=b,
+      shadow_enable=shadows,
+      visible_in_primary_ray=visible,
+      xform=frame,
+    )
+    if power is None:
+      return light
+    from raywarp.scene.lighting.photometry import with_power  # noqa: PLC0415  # photometry imports this module
+
+    return with_power(light, power)
+
+  @classmethod
   def tube(  # noqa: PLR0913  # the light's keyword-only inputs
     cls,
     position: Vec3,
@@ -481,12 +539,21 @@ def _ies_frame(direction: Vec3, position: Vec3, axis: Vec3 | None) -> np.ndarray
   frame = light_frame(direction, position)
   if axis is None:
     return frame
+  turned = _x_along(frame, axis)
+  if turned is None:
+    raise ValueError(f"Ies.axis {axis} is parallel to the light's direction {direction}")
+  return turned
+
+
+def _x_along(frame: np.ndarray[[3, 4], np.dtype[np.float64]], axis: Vec3) -> np.ndarray[[3, 4], np.dtype[np.float64]] | None:
+  """`frame` turned about its Z axis so that +X lies along `axis` made perpendicular to Z (Y
+  completing a right-handed frame); None for an axis that is not finite or parallel to Z."""
   z = frame[:, 2]
   a = np.asarray(axis, np.float64)
   x = a - z * float(a @ z)
   norm = math.sqrt(float(x @ x))
-  if not norm > 1e-9:
-    raise ValueError(f"Ies.axis {axis} is parallel to the light's direction {direction}")
+  if not (norm > 1e-9 and math.isfinite(norm)):
+    return None
   x /= norm
   return np.c_[x, np.cross(z, x), z, frame[:, 3]]
 
@@ -531,7 +598,9 @@ class Lights(Table):
   `Shaping` defaults otherwise). `ext_has_range` / `ext_range` is `LightExt.range` (None / a
   value); `ext_falloff` indexes `FALLOFFS`. `body` indexes `Instances.bodies`. `instance` is the
   emissive instance a light was made from (`scene.lighting.emissive`; -1: an authored light): the
-  light sits just in front of that surface, so the surface does not shadow it.
+  light sits just in front of that surface, so the surface does not shadow it. `radius` /
+  `radius_y`: a disk's semi-axes along local X / Y, both stored (equal for a circle: a record's
+  `radius_y` None is its `radius`).
   """
 
   SCHEMA: ClassVar = {
@@ -540,6 +609,7 @@ class Lights(Table):
     "normalize": (U8, ()),
     "meters_per_unit": (F64, ()),
     "radius": (F64, ()),
+    "radius_y": (F64, ()),
     "width": (F64, ()),
     "height": (F64, ()),
     "length": (F64, ()),
@@ -577,6 +647,7 @@ class Lights(Table):
   normalize: Column[np.uint8]
   meters_per_unit: Column[np.float64]
   radius: Column[np.float64]
+  radius_y: Column[np.float64]
   width: Column[np.float64]
   height: Column[np.float64]
   length: Column[np.float64]
@@ -635,9 +706,10 @@ class Lights(Table):
 
 def _light_row(light: Light, body: int) -> dict[str, object]:
   """A record's `Lights` columns: its fields, shaping and ext flattened (None as a flag), the
-  body as its `Instances.bodies` index."""
+  body as its `Instances.bodies` index, `radius_y` None as `radius` (a circle)."""
   shaping = light.shaping if light.shaping is not None else Shaping()
   return vars(light) | {
+    "radius_y": light.radius if light.radius_y is None else light.radius_y,
     "body": body,
     "shaping": light.shaping is not None,
     "cone_angle": shaping.cone_angle,

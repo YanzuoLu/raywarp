@@ -10,7 +10,7 @@ normalisation and stage units):
   or absorb what falls outside it ("absorber": the flux of the light without its cone, I = flux /
   4 pi for a point). An IES profile always shapes the flux it is given.
 * `with_illuminance`: illuminance [lux] on a surface facing the light at a distance [m] (exact
-  on the axis of spheres, disks and rects; the point form elsewhere), the OVRTX
+  on the axis of spheres, disks (circles and ellipses) and rects; the point form elsewhere), the OVRTX
   `PhotometricAreaLightAPI` target.
 * `watts_to_lumens`: electrical power times luminous efficacy [lm/W], or times efficiency x 683
   lm/W (Filament's `intensity(watts, efficiency)`).
@@ -21,7 +21,8 @@ normalisation and stage units):
 
 Luminous quantities use the luminance of the light's colour (Rec.709 Y). The flux is the point
 form's integral over the sphere (a falloff window is ignored), 16384 polar steps (512 x 256 for a
-2D IES profile or a tube): it equals the area form's (pi L A for a one-sided rect or disk,
+2D IES profile or a tube): it equals the area form's (pi L A for a one-sided rect or disk: an
+ellipse of semi-axes a, b emits pi^2 a b L, so a flux Phi is the radiance Phi / (pi^2 a b);
 4 pi^2 r^2 L for a sphere).
 """
 
@@ -191,7 +192,7 @@ class _PointForm:
     start, scale: the cone's smooth-start angle [rad] and 1 / (cutoff - start) [1/rad]
       (`lights.cone_factor`).
     grid, angle_scale: the IES profile (None: none) and its UsdLux angle scale.
-    disk_radius: a disk light's radius [m] (0: not a disk).
+    disk: a disk light's semi-axes (a, b) [m] ((0, 0): not a disk).
     rect: a rect light's (width, height) [m] ((0, 0): not a rect).
   """
 
@@ -202,7 +203,7 @@ class _PointForm:
   scale: float
   grid: ies_profile.IesGrid | None
   angle_scale: float
-  disk_radius: float
+  disk: tuple[float, float]
   rect: tuple[float, float]
 
 
@@ -237,7 +238,7 @@ def _point_form(light: Light) -> _PointForm:
     scale=1.0 / max(cutoff - start, CONE_MIN_WIDTH),
     grid=ies_profile.profile(text) if text else None,
     angle_scale=float(derived.ies_angle_scale[0]),
-    disk_radius=float(derived.radius[0]) if light.kind == LightKind.DISK else 0.0,
+    disk=(float(derived.radius[0]), float(derived.radius_y[0])) if light.kind == LightKind.DISK else (0.0, 0.0),
     rect=(float(derived.width[0]), float(derived.height[0])),
   )
 
@@ -302,13 +303,14 @@ def with_power(light: Light, lumens: float, *, spot_mode: SpotMode = "reflector"
 
 def _facing_factor(pf: _PointForm, distance: float) -> float:
   """Illuminance [lux] at `distance` [m] on the emission axis of the record at intensity 1, on a
-  surface facing it: exact for spheres (I / d^2), disks (I / (r^2 + d^2)) and rects (the
-  rectangle's on-axis form factor), the point form I / d^2 otherwise; times the cone / profile
-  toward that point."""
+  surface facing it: exact for spheres (I / d^2), disks (I / sqrt((a^2 + d^2) (b^2 + d^2)) of
+  semi-axes a, b: I / (r^2 + d^2) for a circle) and rects (the rectangle's on-axis form factor),
+  the point form I / d^2 otherwise; times the cone / profile toward that point."""
   angular = float(_relative(pf, np.array([[0.0, 0.0, -1.0]]))[0])
   d2 = distance * distance
-  if pf.disk_radius > 0.0:
-    return pf.luminous * angular / (pf.disk_radius * pf.disk_radius + d2)
+  a, b = pf.disk
+  if a > 0.0 and b > 0.0:
+    return pf.luminous * angular / math.sqrt((a * a + d2) * (b * b + d2))
   w, h = pf.rect
   if w > 0.0 and h > 0.0:
     a, b = 0.5 * w / distance, 0.5 * h / distance

@@ -197,6 +197,7 @@ assert r.render(mjw.put_data(mjm2, mjd2)).rgb.numpy()[..., :3].mean() > 60
 | `Light.point(position, intensity=cd \| power=lm, radius=0)` | candela or lumens | takes an IES profile, `ies=rw.scene.Ies(path)` |
 | `Light.spot(position, direction, cone_angle=45, ...)` | candela or lumens | takes an IES profile or gobo projection (`texture=tex_id`) |
 | `Light.sphere`, `Light.rect`, `Light.disk`, `Light.tube` | radiance [nits] | area lights; `Light.rect(..., visible=True)` shows its surface; `texture=tex_id` maps a mip-filtered emissive texture onto a RectLight |
+| `Light.ellipse(position, direction, axis, a, b, intensity=nits \| power=lm)` | radiance [nits] or lumens | an elliptic disk light of semi-axes `a` along `axis` and `b` across it (`a == b`: `Light.disk`'s circle) |
 | `Light(kind=LightKind.PORTAL, width=..., height=...)` | portal | rectangular window / skylight portal guiding environment & indirect light into interiors |
 
 A sun, point or spot made without an intensity is display-relative. `Light.point` / `Light.spot`
@@ -333,8 +334,9 @@ assert occluded < 0.01 * no_roof and min(lamp, fill) > 0.1 * no_roof
 
 ## How each format's lights are read
 
-**USD.** UsdLux `DistantLight` (illuminance [lux]), `SphereLight`, `RectLight`, `DiskLight`,
-`CylinderLight` (surface radiance [nits]; `ShapingAPI` cones) and `DomeLight` (the environment).
+**USD.** UsdLux `DistantLight` (illuminance [lux]), `SphereLight`, `RectLight`, `DiskLight` (an
+ellipse under a non-uniform scale), `CylinderLight` (surface radiance [nits]; `ShapingAPI` cones) and
+`DomeLight` (the environment).
 
 - As in Omniverse RTX, camera rays do not see a light's surface unless it authors
   `visibleInPrimaryRay = true`. A dome is the background either way.
