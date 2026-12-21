@@ -21,7 +21,7 @@ from raywarp.core.kernels.abi.rays import FLEX_HIT, Hit, casts_shadow, instance_
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays, skipped, vec3hs, vec3s
 from raywarp.core.kernels.abi.tables import batched1d, emission_radiance, exposure_at
 from raywarp.core.kernels.abi.toggles import out_half
-from raywarp.core.kernels.generic import concrete
+from raywarp.core.kernels.generic import concrete, device_generic
 from raywarp.core.kernels.wf_common import (
   AOV_TRANSPARENT_EPS,
   BUDGET_MODE_CASTER,
@@ -122,6 +122,50 @@ class AreaItemQueue:
   capacity: wp.int32
 
 
+@wp.func
+@device_generic
+def resolve_budget_row[S](
+  # In:
+  bq: BudgetQueue,
+  bi: int,
+  # Out:
+  sq: S,
+):
+  """Resolves budget row `bi` from `sq.budget_vis` into `sq.accum_hdr` (and `accum_direct` when
+  its flags ask): a shadow budget's ratio blend or a far field's visible share (`sq`: a
+  `ShadowBatch` or the transport's `BoundedShadowBatch`)."""
+  mf = bq.mode_flags[bi]
+  mode = mf & wp.static(WORLD_MASK)
+  aov_flags = (mf >> wp.static(FLAG_SHIFT)) & 0xFF
+  dst = bq.dst_slot[bi]
+  layer_scale = bq.layer_scale[bi]
+  if mode == wp.static(BUDGET_MODE_CASTER):
+    total = bq.total[bi]
+    casters = bq.casters[bi]
+    traced = bq.traced[bi]
+    lit_traced = sq.budget_vis[2 * bi]
+    lit_next = sq.budget_vis[2 * bi + 1]
+    shaded = shadow_budget.ratio_estimate(total, casters, traced, lit_traced)
+    next_y = bq.next_y[bi]
+    weakest_y = bq.weakest_y[bi]
+    if next_y > 0.0:
+      margin = wp.clamp((weakest_y - next_y) / wp.max(weakest_y, 1.0e-30), 0.0, 1.0)
+      shaded_more = shadow_budget.ratio_estimate(total, casters, traced + bq.next_c[bi], lit_traced + lit_next)
+      shaded = shaded_more + (shaded - shaded_more) * margin
+    wf_atomic_add_vec3(sq.accum_hdr, dst, wp.cw_mul(shaded, layer_scale))
+    if (aov_flags & wp.static(SH_FLAG_DIRECT)) != 0:
+      wf_atomic_add_vec3(sq.accum_direct, dst, wp.cw_mul(shaded, layer_scale))
+  else:
+    unshadowed_total = bq.total[bi]
+    rem = bq.casters[bi]
+    lit_traced = sq.budget_vis[2 * bi]
+    shaded_now = bq.traced[bi] + lit_traced
+    contrib = lit_traced + rem * shadow_budget.visible_share(shaded_now, unshadowed_total)
+    wf_atomic_add_vec3(sq.accum_hdr, dst, wp.cw_mul(contrib, layer_scale))
+    if (aov_flags & wp.static(SH_FLAG_DIRECT)) != 0:
+      wf_atomic_add_vec3(sq.accum_direct, dst, wp.cw_mul(contrib, layer_scale))
+
+
 @functools.cache
 def make_resolve_budget() -> wp.Kernel:
   """Stage 3A resolve kernel for shadow-budget ratio blends and far-field visibility shares."""
@@ -140,36 +184,7 @@ def make_resolve_budget() -> wp.Kernel:
     step = wp.max(stride, 1)
     bi = start_offset + wp.tid()
     while bi < n:
-      mf = bq.mode_flags[bi]
-      mode = mf & wp.static(WORLD_MASK)
-      aov_flags = (mf >> wp.static(FLAG_SHIFT)) & 0xFF
-      dst = bq.dst_slot[bi]
-      layer_scale = bq.layer_scale[bi]
-      if mode == wp.static(BUDGET_MODE_CASTER):
-        total = bq.total[bi]
-        casters = bq.casters[bi]
-        traced = bq.traced[bi]
-        lit_traced = sq.budget_vis[2 * bi]
-        lit_next = sq.budget_vis[2 * bi + 1]
-        shaded = shadow_budget.ratio_estimate(total, casters, traced, lit_traced)
-        next_y = bq.next_y[bi]
-        weakest_y = bq.weakest_y[bi]
-        if next_y > 0.0:
-          margin = wp.clamp((weakest_y - next_y) / wp.max(weakest_y, 1.0e-30), 0.0, 1.0)
-          shaded_more = shadow_budget.ratio_estimate(total, casters, traced + bq.next_c[bi], lit_traced + lit_next)
-          shaded = shaded_more + (shaded - shaded_more) * margin
-        wf_atomic_add_vec3(sq.accum_hdr, dst, wp.cw_mul(shaded, layer_scale))
-        if (aov_flags & wp.static(SH_FLAG_DIRECT)) != 0:
-          wf_atomic_add_vec3(sq.accum_direct, dst, wp.cw_mul(shaded, layer_scale))
-      else:
-        unshadowed_total = bq.total[bi]
-        rem = bq.casters[bi]
-        lit_traced = sq.budget_vis[2 * bi]
-        shaded_now = bq.traced[bi] + lit_traced
-        contrib = lit_traced + rem * shadow_budget.visible_share(shaded_now, unshadowed_total)
-        wf_atomic_add_vec3(sq.accum_hdr, dst, wp.cw_mul(contrib, layer_scale))
-        if (aov_flags & wp.static(SH_FLAG_DIRECT)) != 0:
-          wf_atomic_add_vec3(sq.accum_direct, dst, wp.cw_mul(contrib, layer_scale))
+      resolve_budget_row(bq, bi, sq)
       bi += step
 
   return resolve_budget
