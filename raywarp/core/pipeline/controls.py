@@ -26,6 +26,7 @@ from raywarp.core.build.variants.explain import Explanation
 from raywarp.core.outputs import bboxes as bboxes_lib
 from raywarp.core.outputs import camera_export, ground_truth, pointcloud
 from raywarp.core.outputs import semantic_classes as semantics_lib
+from raywarp.core.pipeline import baked
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.worlds import sharing
 from raywarp.core.pipeline.worlds.tables import PerWorldView
@@ -637,7 +638,9 @@ class RendererControls[S]:
     """What the settings resolve to on this scene: every feature with the setting that asked for
     it and why it is on or off, the frame's cost class and the kernel tier serving it
     (`core/build/variants/explain.py`; `print` it)."""
-    return explain_lib.explain(self.settings, self.features)
+    nlight = self.scene.nlight if self.features.nlight else 0
+    tree = baked.light_tree_on(self.settings.lighting.light_bvh, nlight, self.per_world_fields)
+    return explain_lib.explain(self.settings, self.features, light_tree=tree)
 
   def _gi_volume(self) -> gi_lib.ProbeVolume | None:
     """The GI probe volume (None before the first render or without GI;

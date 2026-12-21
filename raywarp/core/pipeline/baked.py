@@ -65,6 +65,7 @@ if TYPE_CHECKING:
   from raywarp.core.shade.lights.punctual import Light, Lights
   from raywarp.core.trace.backend import GridTracer, TraceBackend
   from raywarp.core.trace.context import FrameContext
+  from raywarp.settings.fields import Tri
 
 
 # Light fields that change where a light reaches: declared per world, the grid cannot cull.
@@ -84,13 +85,17 @@ GRID_FIELDS: Final = frozenset(
 
 
 def uses_light_bvh(ctx: FrameContext) -> bool:
-  """Whether `ctx`'s frames light through the SAOH Light BVH (`Baked.grid_for`): lights in the
-  frame, `lighting.light_bvh` True, or "auto" above `LIGHT_BVH_MIN_LIGHTS` unless footprint fields
-  are declared per world."""
+  """Whether `ctx`'s frames light through the SAOH Light BVH (`Baked.grid_for`, `light_tree_on`)."""
   nlight = 0 if ctx.effective.nlight == 0 else ctx.scene.nlight
-  bvh_opt = ctx.settings.lighting.light_bvh
-  dr_blocks_bvh = bool(ctx.per_world_fields & GRID_FIELDS) and bvh_opt != True  # noqa: E712
-  use_bvh = (bvh_opt is True) or (bvh_opt == "auto" and nlight > bvh_lib.LIGHT_BVH_MIN_LIGHTS)
+  return light_tree_on(ctx.settings.lighting.light_bvh, nlight, ctx.per_world_fields)
+
+
+def light_tree_on(light_bvh: Tri, nlight: int, per_world_fields: frozenset[str]) -> bool:
+  """Whether `nlight` lit lights go through the SAOH Light BVH: lights, `lighting.light_bvh` True,
+  or "auto" above `LIGHT_BVH_MIN_LIGHTS` unless footprint fields are declared per world
+  (`per_world_fields`)."""
+  dr_blocks_bvh = bool(per_world_fields & GRID_FIELDS) and light_bvh is not True
+  use_bvh = (light_bvh is True) or (light_bvh == "auto" and nlight > bvh_lib.LIGHT_BVH_MIN_LIGHTS)
   return nlight > 0 and not dr_blocks_bvh and use_bvh
 
 

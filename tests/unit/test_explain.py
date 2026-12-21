@@ -3,6 +3,7 @@ from the resolved Features."""
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 from conftest import MakeScene, recipe
 
@@ -78,3 +79,60 @@ def test_unlit_and_lightless_rows_name_their_cause(scene: MakeScene) -> None:
   finally:
     r.close()
   assert (row.resolved, row.why) == ("off", "no light")
+
+
+def _many_lights(nlight: int, **settings: object) -> Explanation:
+  """The explanation of a host scene of `nlight` point lights over a floor (`settings` replaced
+  in the balanced recipe)."""
+  b = rw.SceneBuilder()
+  grey = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5)))
+  b.add_instance("box", size=(3.0, 3.0, 0.05), material=grey, xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], path="floor")
+  for k in range(nlight):
+    b.add_light(rw.Light.point((0.02 * k - 1.0, 0.0, 1.0), intensity=0.1))
+  base = rw.RenderSettings.balanced().replace(**{"performance.traversal": "software", "gi.enabled": False})
+  r = rw.Renderer(
+    rw.upload(b.build(), device="cpu"),
+    nworld=1,
+    cameras=[rw.CameraSpec()],
+    resolution=(8, 8),
+    settings=base.replace(**settings),
+  )
+  try:
+    return r.explain()
+  finally:
+    r.close()
+
+
+def test_uncapped_light_tree_reports_every_light_exact() -> None:
+  """Above `LIGHT_BVH_MIN_LIGHTS` "auto" lights through the tree, which replaces the grid; uncapped,
+  every light is exact and nothing is left to the remainder."""
+  e = _many_lights(130, **{"lighting.max_exact": None, "reflections.max_exact": None})
+  assert (e.row("light tree").resolved, e.row("light tree").why) == ("on", "more than 128 lights")
+  assert (e.row("light grid").resolved, e.row("light grid").why) == ("off", "the light tree replaces it")
+  assert (e.row("lights").resolved, e.row("lights").why) == ("130 exact", "no cap: every light of the light tree")
+  assert (e.row("remainder").resolved, e.row("remainder").why) == ("none", "every light exact")
+  assert e.row("reflections").why.endswith("every light exact at hits")
+
+
+def test_capped_light_tree_reports_its_cut_and_remainder() -> None:
+  """A cap through the tree: the cap's count exact, the rest of the cut unshadowed."""
+  e = _many_lights(130, **{"lighting.max_exact": 4, "reflections.max_exact": 2})
+  assert e.row("lights").resolved == "4 of 130 exact"
+  assert e.row("lights").why == "the strongest by the light tree's cut, the rest diffusely"
+  assert e.row("remainder").resolved == "unshadowed"
+  assert e.row("remainder").why == "the cut's other lights and clusters"
+  assert "2 of 130 lights exact at hits" in e.row("reflections").why
+
+
+def test_uncapped_grid_reports_its_far_field() -> None:
+  """Below the tree's threshold "auto" builds the grid: every light of the point's cell exact, the
+  cell's far field unshadowed; a forced tree replaces it."""
+  e = _many_lights(20, **{"lighting.max_exact": None})
+  assert (e.row("light tree").resolved, e.row("light tree").why) == ("off", "not: more than 128 lights")
+  assert e.row("light grid").resolved == "on"
+  assert e.row("lights").why == "no cap: every light of the point's grid cell"
+  assert (e.row("remainder").resolved, e.row("remainder").why) == ("unshadowed", "the grid cell's far field")
+  forced = _many_lights(20, **{"lighting.max_exact": None, "lighting.light_bvh": True})
+  assert (forced.row("light tree").resolved, forced.row("light tree").why) == ("on", "")
+  assert forced.row("light grid").why == "the light tree replaces it"
+  assert forced.row("lights").why == "no cap: every light of the light tree"
