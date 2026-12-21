@@ -61,6 +61,7 @@ from raywarp.scene.lighting import emissive
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.types import Column, InstanceFlags, LightKind, Rows, TextureId
+from raywarp.scene.model.unsupported import MaterialUse
 
 if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray
@@ -88,7 +89,8 @@ def upload[S](
   """GpuScene of a host scene (see the module docstring), on `device` (default: the current one).
 
   Field mapping and approximations: the module docstring (counted in `scene.model.report` under
-  `gpu.*`).
+  `gpu.*`). An input the core does not render, active on a material an instance references, stops
+  it before any upload work (`scene.model.unsupported`).
 
   Args:
     scene: the host scene.
@@ -96,7 +98,12 @@ def upload[S](
     binding: what poses the instances (default: `StaticPoses`, the host scene's poses; the
       Newton adapter passes its `NewtonBinding`).
     options: texture storage, emissive panel lights and the environment sun (`SceneOptions`).
+
+  Raises:
+    UnsupportedInputError: for an active input the core does not render
+      (`scene.model.unsupported.UNSUPPORTED`) on a material an instance references.
   """
+  MaterialUse.of(scene.materials, scene.material_extras, _names(scene), scene.instances.material.tolist()).check()
   report = scene.report
   dev = wp.get_device(device)
   if options.fit_emissive:
@@ -608,6 +615,7 @@ def _upload[S](
     optics_inputs=inst_mats.inputs,
     instance_names=names,
     instance_labels=inst.label_of() if np.any(np.asarray(inst.label) >= 0) else [],
+    material_use=MaterialUse.of(scene.materials, scene.material_extras, names, inst.material.tolist()),
     report=report,
     layers=_layer_tables(scene, tables, shapes, caps),
     portals=lit.portals,
