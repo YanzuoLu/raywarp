@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING, Final, final
 import numpy as np
 import warp as wp
 
-from raywarp._base.types import NO_SHADOW, ProjectionType, ShapeType
+from raywarp._base.types import NO_SHADOW, ProjectionType, RayVisibility, ShapeType
 from raywarp.core.kernels.abi.output_layout import (
   OUT_ALBEDO,
   OUT_DEPTH,
@@ -57,7 +57,7 @@ from raywarp.core.kernels.abi.output_layout import (
 )
 from raywarp.core.kernels.abi.rays import frame_scale
 from raywarp.core.kernels.abi.structs import WANT_RGB, Lens, OutputArrays, f16s, f32s, lens_coefficients, skipped, vec3hs, vec3s
-from raywarp.core.kernels.abi.tables import batched, exposure_at, instance_rgba, instance_shown
+from raywarp.core.kernels.abi.tables import batched, exposure_at, instance_ray_visible, instance_rgba, instance_shown
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.display import store_hdr
 from raywarp.core.pipeline.cameras import bundle_rays_for_lens
@@ -195,6 +195,44 @@ def _local_box(
   return wp.vec3(0.0), size  # box
 
 
+@wp.func
+def _casts(
+  # Model:
+  color_rule: int,
+  instance_material: wp.array2d[int],
+  instance_color: wp.array2d[wp.vec4],
+  material_base_color: wp.array2d[wp.vec4],
+  visible_slot: wp.array[int],
+  ray_visibility_slot: wp.array[int],
+  # Data in:
+  instance_visible: wp.array2d[int],
+  instance_ray_visibility: wp.array2d[int],
+  # In:
+  use_visible: int,
+  static_casts: bool,
+  reference: wp.vec3,
+  pos: wp.vec3,
+  frame: wp.mat33,
+  size: wp.vec3,
+  scale: float,
+  reach_limits: wp.vec3,
+  w: int,
+  gi: int,
+) -> bool:
+  """Whether instance gi's proxy darkens world w: it has an extent (`scale`), is shown there
+  (`instance_shown`), drawn (`reach.drawn_in`) and met by the world's shadow rays (its column's
+  `RayVisibility.SHADOW` where declared, else `static_casts`: not `NO_SHADOW`)."""
+  if scale <= 1.0e-12:
+    return False
+  rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, w, gi)
+  if not instance_shown(visible_slot, instance_visible, rgba, use_visible != 0, w, gi):
+    return False
+  if not reach.drawn_in(reference, pos, frame, size, reach_limits):
+    return False
+  shadow = wp.static(int(RayVisibility.SHADOW))
+  return instance_ray_visible(instance_ray_visibility, ray_visibility_slot[gi], static_casts, w, shadow)
+
+
 @wp.kernel
 def gather_kernel(
   # Model:
@@ -206,12 +244,14 @@ def gather_kernel(
   instance_color: wp.array2d[wp.vec4],
   material_base_color: wp.array2d[wp.vec4],
   visible_slot: wp.array[int],
+  ray_visibility_slot: wp.array[int],
   mesh_centre: wp.array[wp.vec3],
   mesh_half: wp.array[wp.vec3],
   mesh_round: wp.array[int],
   kinds: wp.array[int],
   # Data in:
   instance_visible: wp.array2d[int],
+  instance_ray_visibility: wp.array2d[int],
   instance_pos: wp.array2d[wp.vec3],
   instance_rot: wp.array2d[wp.mat33],
   camera_pos: wp.array2d[wp.vec3],
@@ -220,6 +260,7 @@ def gather_kernel(
   use_visible: int,
   ids: wp.array[int],
   columns: wp.array[int],
+  static_casts: wp.array[int],
   count: int,
   reference: wp.array[wp.vec3],
   reach_limits: wp.vec3,
@@ -261,9 +302,25 @@ def gather_kernel(
     if mesh_round[mesh] != 0:
       kind = wp.static(KIND_ELLIPSOID)
       half = half * wp.static(ROUND)  # the ellipsoid kind's extents (`_inside`)
-  rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, w, gi)
-  if not instance_shown(visible_slot, instance_visible, rgba, use_visible != 0, w, gi) or not reach.drawn_in(
-    reference[w], pos, frame, size, reach_limits
+  if not _casts(
+    color_rule,
+    instance_material,
+    instance_color,
+    material_base_color,
+    visible_slot,
+    ray_visibility_slot,
+    instance_visible,
+    instance_ray_visibility,
+    use_visible,
+    static_casts[k] != 0,
+    reference[w],
+    pos,
+    frame,
+    size,
+    scale,
+    reach_limits,
+    w,
+    gi,
   ):
     half = wp.vec3(0.0)
   view = wp.transpose(camera_rot[w % camera_rot.shape[0], c % camera_rot.shape[1]])
@@ -313,11 +370,13 @@ def score_proxies_kernel(  # noqa: PLR0913  # mirrors gather_kernel inputs for l
   instance_color: wp.array2d[wp.vec4],
   material_base_color: wp.array2d[wp.vec4],
   visible_slot: wp.array[int],
+  ray_visibility_slot: wp.array[int],
   mesh_centre: wp.array[wp.vec3],
   mesh_half: wp.array[wp.vec3],
   mesh_round: wp.array[int],
   # Data in:
   instance_visible: wp.array2d[int],
+  instance_ray_visibility: wp.array2d[int],
   instance_pos: wp.array2d[wp.vec3],
   instance_rot: wp.array2d[wp.mat33],
   camera_pos: wp.array2d[wp.vec3],
@@ -326,6 +385,7 @@ def score_proxies_kernel(  # noqa: PLR0913  # mirrors gather_kernel inputs for l
   use_visible: int,
   ids: wp.array[int],
   columns: wp.array[int],
+  static_casts: wp.array[int],
   reference: wp.array[wp.vec3],
   reach_limits: wp.vec3,
   # Out:
@@ -342,12 +402,26 @@ def score_proxies_kernel(  # noqa: PLR0913  # mirrors gather_kernel inputs for l
   frame = instance_rot[w % instance_rot.shape[0], col]
   size = instance_size[w % instance_size.shape[0], gi]
   scale = frame_scale(frame)
-  if scale <= 1.0e-12:
-    return
-  if not reach.drawn_in(reference[w], pos, frame, size, reach_limits):
-    return
-  rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, w, gi)
-  if not instance_shown(visible_slot, instance_visible, rgba, use_visible != 0, w, gi):
+  if not _casts(
+    color_rule,
+    instance_material,
+    instance_color,
+    material_base_color,
+    visible_slot,
+    ray_visibility_slot,
+    instance_visible,
+    instance_ray_visibility,
+    use_visible,
+    static_casts[k] != 0,
+    reference[w],
+    pos,
+    frame,
+    size,
+    scale,
+    reach_limits,
+    w,
+    gi,
+  ):
     return
   mesh = instance_mesh[w % instance_mesh.shape[0], gi]
   if mesh >= mesh_half.shape[0]:
@@ -404,12 +478,14 @@ def gather_compact_kernel(  # noqa: PLR0913  # mirrors gather_kernel with top-K 
   instance_color: wp.array2d[wp.vec4],
   material_base_color: wp.array2d[wp.vec4],
   visible_slot: wp.array[int],
+  ray_visibility_slot: wp.array[int],
   mesh_centre: wp.array[wp.vec3],
   mesh_half: wp.array[wp.vec3],
   mesh_round: wp.array[int],
   kinds: wp.array[int],
   # Data in:
   instance_visible: wp.array2d[int],
+  instance_ray_visibility: wp.array2d[int],
   instance_pos: wp.array2d[wp.vec3],
   instance_rot: wp.array2d[wp.mat33],
   camera_pos: wp.array2d[wp.vec3],
@@ -418,6 +494,7 @@ def gather_compact_kernel(  # noqa: PLR0913  # mirrors gather_kernel with top-K 
   use_visible: int,
   ids: wp.array[int],
   columns: wp.array[int],
+  static_casts: wp.array[int],
   cap: int,
   cutoff: wp.array2d[wp.vec2i],
   reference: wp.array[wp.vec3],
@@ -442,12 +519,26 @@ def gather_compact_kernel(  # noqa: PLR0913  # mirrors gather_kernel with top-K 
   frame = instance_rot[w % instance_rot.shape[0], col]
   size = instance_size[w % instance_size.shape[0], gi]
   scale = frame_scale(frame)
-  if scale <= 1.0e-12:
-    return
-  if not reach.drawn_in(reference[w], pos, frame, size, reach_limits):
-    return
-  rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, w, gi)
-  if not instance_shown(visible_slot, instance_visible, rgba, use_visible != 0, w, gi):
+  if not _casts(
+    color_rule,
+    instance_material,
+    instance_color,
+    material_base_color,
+    visible_slot,
+    ray_visibility_slot,
+    instance_visible,
+    instance_ray_visibility,
+    use_visible,
+    static_casts[k] != 0,
+    reference[w],
+    pos,
+    frame,
+    size,
+    scale,
+    reach_limits,
+    w,
+    gi,
+  ):
     return
   mesh = instance_mesh[w % instance_mesh.shape[0], gi]
   if mesh >= mesh_half.shape[0]:
@@ -790,11 +881,12 @@ class ProxySet:
     raw_count: total dynamic proxied instances in the scene.
   """
 
-  def __init__(self, scene: GpuScene, layout: Layout, nworld: int, sizes: list[tuple[int, int]]) -> None:
+  def __init__(self, scene: GpuScene, layout: Layout, nworld: int, sizes: list[tuple[int, int]]) -> None:  # noqa: PLR0915  # selection and per-frame buffers
     """The proxies of `scene`'s rendered instances of a proxied shape whose geometry changes per
-    world: moved by the simulator or declared per world (pose, size, mesh). Instances per world
-    for another reason (a per-world colour or optics table) are static scenery: the probes see
-    them."""
+    world: moved by the simulator or declared per world (pose, size, mesh), that cast shadows
+    (not `NO_SHADOW`) or may per world (a declared ray visibility column, whose
+    `RayVisibility.SHADOW` bit then decides, `_casts`). Instances per world for another reason (a
+    per-world colour, optics or ray visibility table) are static scenery: the probes see them."""
     types = host_copy(scene.instance_type).astype(np.int64)
     rendered = np.zeros(len(types), bool)
     rendered[np.asarray(scene.rendered, np.int64)] = True
@@ -802,7 +894,9 @@ class ProxySet:
     for group in ("pose", "size", "mesh", "deform"):
       moving |= np.asarray(layout.groups[group], bool)
     casts_shadow = (np.asarray(scene.instance_twosided[: len(types)], np.int64) & NO_SHADOW) == 0
-    chosen = rendered & moving & casts_shadow & np.isin(types, [int(s) for s in _PROXY_SHAPES])
+    # A declared ray visibility column may turn the shadow rays on (`RayVisibility.SHADOW`).
+    can_cast = casts_shadow | (np.asarray(layout.ray_visibility_slot) >= 0)
+    chosen = rendered & moving & can_cast & np.isin(types, [int(s) for s in _PROXY_SHAPES])
     ids = np.flatnonzero(chosen).astype(np.int32)
     pose_slots = np.asarray(layout.pose_slot, np.int32)
     if len(ids) > 0:
@@ -819,6 +913,8 @@ class ProxySet:
     self._ids = wp.array(ids if self.raw_count else pad, dtype=int, device=device)
     self._columns = wp.array(pose_slots[ids] if self.raw_count else pad, dtype=int, device=device)
     self._visible_slot = wp.array(np.asarray(layout.visible_slot, np.int32), dtype=int, device=device)
+    self._ray_slot = wp.array(np.asarray(layout.ray_visibility_slot, np.int32), dtype=int, device=device)
+    self._static_casts = wp.array(casts_shadow[ids].astype(np.int32) if self.raw_count else pad, dtype=int, device=device)
     self._use_visible = int(layout.nvisible > 0)
     self._scene = scene
     ncam = self._ncam = len(sizes)
@@ -934,9 +1030,11 @@ class ProxySet:
             frame.instance_color,
             frame.material_base_color,
             self._visible_slot,
+            self._ray_slot,
             *self._mesh_boxes,
             self._round,
             frame.instance_visible,
+            frame.instance_ray_visibility,
             frame.instance_pos,
             frame.instance_rot,
             camera_pos,
@@ -944,6 +1042,7 @@ class ProxySet:
             self._use_visible,
             self._ids,
             self._columns,
+            self._static_casts,
             self._reference,
             self._reach_limits,
           ],
@@ -969,10 +1068,12 @@ class ProxySet:
             frame.instance_color,
             frame.material_base_color,
             self._visible_slot,
+            self._ray_slot,
             *self._mesh_boxes,
             self._round,
             self._kinds,
             frame.instance_visible,
+            frame.instance_ray_visibility,
             frame.instance_pos,
             frame.instance_rot,
             camera_pos,
@@ -980,6 +1081,7 @@ class ProxySet:
             self._use_visible,
             self._ids,
             self._columns,
+            self._static_casts,
             self.count,
             self._cutoff,
             self._reference,
@@ -1002,10 +1104,12 @@ class ProxySet:
             frame.instance_color,
             frame.material_base_color,
             self._visible_slot,
+            self._ray_slot,
             *self._mesh_boxes,
             self._round,
             self._kinds,
             frame.instance_visible,
+            frame.instance_ray_visibility,
             frame.instance_pos,
             frame.instance_rot,
             camera_pos,
@@ -1013,6 +1117,7 @@ class ProxySet:
             self._use_visible,
             self._ids,
             self._columns,
+            self._static_casts,
             self.count,
             self._reference,
             self._reach_limits,
