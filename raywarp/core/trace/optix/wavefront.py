@@ -152,9 +152,8 @@ from raywarp.core.trace.optix.gi_rays import (
 )
 from raywarp.core.trace.optix.thin_fast_software import (
   SoftwareInlineFastRenderer,
-  _is_lean_shared_core,
-  sw_fast_kernels_for_mode,
-  sw_fast_mode,
+  sw_fast_kernels,
+  sw_fast_key,
 )
 from raywarp.core.trace.optix.thin_fast_software import (
   reset_sw_fast_compile_count as reset_sw_fast_compile_count,
@@ -1929,18 +1928,7 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
     _set_count_kernel,
   ]
   if ctx.features.traversal == "software" and can_use_sw_inline_fast(ctx):
-    mode, use_tex, has_meshes = sw_fast_mode(ctx, has_reflective=_has_reflective(ctx))
-    spp = max(ctx.settings.aa.spp, 1) if eff.any_rgb else 1
-    out.extend(
-      sw_fast_kernels_for_mode(
-        mode,
-        textures=use_tex,
-        has_meshes=has_meshes,
-        spp=spp,
-        lean_shared=_is_lean_shared_core(ctx),
-        ctx=ctx,
-      )
-    )
+    out.extend(sw_fast_kernels(sw_fast_key(ctx, has_reflective=_has_reflective(ctx))).all())
     if ctx.history is not None or ctx.features.history:
       out.append(rich_post.make_write_rich_motion())
     if ctx.settings.soft_shadow_filter() and ctx.settings.aa.spp == 1:

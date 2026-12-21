@@ -31,6 +31,9 @@ Key performance architecture:
 
 from __future__ import annotations
 
+import dataclasses
+import functools
+import itertools
 from typing import TYPE_CHECKING, Final, Literal, final
 
 import warp as wp
@@ -202,48 +205,6 @@ _SW_REFL_CHUNK_THREADS: Final = 4_194_304
 _SW_REFL_BOUNCE_STRIDE: Final = 131_072
 
 
-def _sw_aov_spec(ctx: FrameContext | None) -> dict[str, bool]:
-  """2-variant specialization (`iso` / `aniso`) for `sw_fast_pbr_aov`."""
-  if ctx is None:
-    return {"aniso": False}
-  eff = ctx.effective
-  return {"aniso": eff.textures and eff.anisotropy > 1}
-
-
-def _sw_refl_spec(ctx: FrameContext | None, *, out_bits: int | None = None) -> dict[str, bool]:
-  """3-variant uber spec (`notex` / `tex` / `tex_aniso`) for Pass 1 `sw_fast_pbr_refl*`."""
-  del out_bits
-  if ctx is None:
-    return {"textures": True, "aniso": False}
-  eff = ctx.effective
-  use_tex = eff.textures or eff.vertex_colors
-  return {
-    "textures": use_tex,
-    "aniso": use_tex and eff.textures and eff.anisotropy > 1,
-  }
-
-
-def _sw_bounce_spec(ctx: FrameContext | None, *, glass: bool, use_accum: bool) -> dict[str, bool]:
-  """3-variant uber spec (`notex` / `tex` / `glass`) for Pass 2 `sw_fast_pbr_refl_bounce*`."""
-  del use_accum
-  if glass:
-    return {"textures": True, "glass": True}
-  if ctx is None:
-    return {"textures": True, "glass": False}
-  eff = ctx.effective
-  use_tex = eff.textures or eff.vertex_colors
-  return {"textures": use_tex, "glass": False}
-
-
-def _sw_glass_spec(ctx: FrameContext | None, *, out_bits: int | None = None) -> dict[str, bool]:
-  """2-variant uber specialization (`notex` / `tex`) for Pass 1 `sw_fast_pbr_glass*`."""
-  del out_bits
-  if ctx is None:
-    return {"textures": False}
-  eff = ctx.effective
-  return {"textures": eff.textures or eff.vertex_colors}
-
-
 def make_sw_fast_pbr(
   *,
   textures: bool,
@@ -271,59 +232,210 @@ def make_sw_fast_pbr(
   )
 
 
-def sw_fast_kernels_for_mode(
-  mode: SwFastMode,
-  *,
-  textures: bool,
-  has_meshes: bool,
-  spp: int = 1,
-  lean_shared: bool = False,
-  ctx: FrameContext | None = None,
-) -> list[wp.Kernel]:
-  """Returns the active inline software fast kernel(s) for `mode` (lazy-importing `rich` only when
-  `mode != "core"`)."""
-  has_exotic = bool(ctx is not None and (set(ctx.effective.shape_types) & _SW_FAST_EXOTIC_MESH_TYPES))
-  has_coat = ctx is None or ctx.effective.clearcoat
-  has_aniso = ctx is not None and ctx.effective.textures and ctx.effective.anisotropy > 1
-  if mode == "core":
-    return [
-      make_sw_fast_pbr(
-        textures=textures,
-        has_meshes=has_meshes,
-        lean_shared=lean_shared,
-        has_exotic=has_exotic,
-        clearcoat=has_coat,
-        aniso=has_aniso,
-      )
-    ]
-  from raywarp.core.trace.optix import thin_fast_software_rich as rich
+@final
+@dataclasses.dataclass(frozen=True, slots=True)
+class SwFastKey:
+  """What selects the kernels of one inline software fast frame (`sw_fast_key`), normalized
+  (`of`) so that two keys are equal exactly when they name the same kernels: the warm-up
+  (`wavefront.active_kernels`), the dispatch (`SoftwareInlineFastRenderer.render`) and a prebuilt
+  kernel cache (`sw_fast_keys`) read the same value.
 
-  if mode == "aov":
-    return [rich.make_sw_fast_pbr_aov(**_sw_aov_spec(ctx))]
-  if mode == "spp":
-    out = [
-      rich.make_sw_fast_pbr_spp(
-        textures=textures, has_meshes=has_meshes, lean_shared=lean_shared and not textures, aniso=has_aniso
+  Attributes:
+    mode: the pass family (`sw_fast_mode`).
+    textures, has_meshes, lean_shared, exotic, clearcoat, aniso: the specialization of the
+      primary pass (`core`, `spp`); `textures` and `aniso` also pick the `aov`, `refl` and `glass`
+      variants.
+    resolve: the SPP resolve pass runs (`spp`, `refl`; always for `glass`).
+    motion: `write_rich_motion` runs after the primary pass (`aov`, `refl`, `glass`).
+    soft_filter: the penumbra filter runs after the bounce pass (`refl`, `glass`).
+  """
+
+  mode: SwFastMode
+  textures: bool = False
+  has_meshes: bool = False
+  lean_shared: bool = False
+  exotic: bool = False
+  clearcoat: bool = True
+  aniso: bool = False
+  resolve: bool = False
+  motion: bool = False
+  soft_filter: bool = False
+
+  @staticmethod
+  def of(  # noqa: PLR0913 (one flag per field)
+    mode: SwFastMode,
+    *,
+    textures: bool,
+    has_meshes: bool,
+    lean_shared: bool,
+    exotic: bool,
+    clearcoat: bool,
+    aniso: bool,
+    resolve: bool,
+    motion: bool,
+    soft_filter: bool,
+  ) -> SwFastKey:
+    """The key of `mode` with the flags its kernels do not read dropped and the ones they read
+    legalized as their factories do (`make_sw_fast_pbr`, `make_sw_fast_pbr_spp`)."""
+    if mode == "core":
+      return SwFastKey(
+        "core",
+        textures=textures,
+        has_meshes=has_meshes or exotic,
+        lean_shared=lean_shared and not exotic,
+        exotic=exotic and textures,
+        clearcoat=clearcoat if (textures and not exotic) else True,
+        aniso=aniso and textures,
       )
-    ]
-    if spp != 2:
-      out.append(rich.make_sw_fast_spp_resolve())
-    return out
-  if mode == "refl":
-    out = [
-      rich.make_sw_fast_zero_refl_queue(),
-      rich.make_sw_fast_pbr_refl(**_sw_refl_spec(ctx)),
-      rich.make_sw_fast_pbr_refl_bounce(**_sw_bounce_spec(ctx, glass=False, use_accum=spp > 1)),
-    ]
-    if spp > 1:
-      out.append(rich.make_sw_fast_spp_resolve())
-    return out
-  return [
-    rich.make_sw_fast_zero_refl_queue(),
-    rich.make_sw_fast_pbr_glass(**_sw_glass_spec(ctx)),
-    rich.make_sw_fast_pbr_refl_bounce(**_sw_bounce_spec(ctx, glass=True, use_accum=True)),
-    rich.make_sw_fast_spp_resolve(),
-  ]
+    if mode == "spp":
+      return SwFastKey(
+        "spp",
+        textures=textures,
+        has_meshes=has_meshes or textures,
+        lean_shared=lean_shared and not textures,
+        aniso=aniso and textures,
+        resolve=resolve,
+      )
+    if mode == "aov":
+      return SwFastKey("aov", aniso=aniso, motion=motion)
+    if mode == "refl":
+      return SwFastKey(
+        "refl", textures=textures, aniso=aniso and textures, resolve=resolve, motion=motion, soft_filter=soft_filter
+      )
+    return SwFastKey("glass", textures=textures, resolve=True, motion=motion, soft_filter=soft_filter)
+
+
+_SW_FAST_KEY_FLAGS: Final = (
+  "textures",
+  "has_meshes",
+  "lean_shared",
+  "exotic",
+  "clearcoat",
+  "aniso",
+  "resolve",
+  "motion",
+  "soft_filter",
+)
+
+
+def sw_fast_key(
+  ctx: FrameContext,
+  *,
+  has_reflective: bool | None = None,
+  out_bits: int | None = None,
+  has_soft_casters: bool = True,
+) -> SwFastKey:
+  """The kernel selection of an inline software fast frame of `ctx` (`SwFastKey`);
+  `has_soft_casters`: the frame renders a camera and has soft shadow casters (the penumbra
+  filter's inputs)."""
+  mode, use_tex, has_meshes = sw_fast_mode(ctx, has_reflective=has_reflective, out_bits=out_bits)
+  eff = ctx.effective
+  spp = max(ctx.settings.aa.spp, 1) if eff.any_rgb else 1
+  dof_ray = ctx.settings.post.dof_mode == "ray" and ctx.settings.post.dof_aperture > 0.0
+  # `mode == "spp"` resolves unless 2 SPP without ray DOF take the MSAA-2 path.
+  resolve = spp > 1 and not (mode == "spp" and spp == 2 and not dof_ray)
+  return SwFastKey.of(
+    mode,
+    textures=use_tex if mode in ("core", "spp") else (eff.textures or eff.vertex_colors),
+    has_meshes=has_meshes,
+    lean_shared=_is_lean_shared_core(ctx),
+    exotic=bool(set(eff.shape_types) & _SW_FAST_EXOTIC_MESH_TYPES),
+    clearcoat=eff.clearcoat,
+    aniso=eff.textures and eff.anisotropy > 1,
+    resolve=resolve,
+    motion=ctx.history is not None and eff.any_rgb,
+    soft_filter=_uses_soft_filter(ctx, has_soft_casters=has_soft_casters),
+  )
+
+
+def _uses_soft_filter(ctx: FrameContext, *, has_soft_casters: bool) -> bool:
+  """Whether a frame of `ctx` filters its soft shadows' penumbrae (`has_soft_casters`: it renders
+  a camera and has soft shadow casters)."""
+  return bool(
+    ctx.settings.soft_shadow_filter()
+    and ctx.effective.any_rgb
+    and ctx.effective.shadows
+    and has_soft_casters
+    and ctx.settings.aa.spp == 1
+  )
+
+
+def sw_fast_keys() -> tuple[SwFastKey, ...]:
+  """Every key `sw_fast_key` can return: each mode with each flag combination, normalized."""
+  keys = {
+    SwFastKey.of(mode, **dict(zip(_SW_FAST_KEY_FLAGS, flags, strict=True)))
+    for mode in ("core", "aov", "spp", "refl", "glass")
+    for flags in itertools.product((False, True), repeat=len(_SW_FAST_KEY_FLAGS))
+  }
+  return tuple(sorted(keys, key=repr))
+
+
+@final
+@dataclasses.dataclass(frozen=True, slots=True)
+class SwFastKernels:
+  """The kernels of one `SwFastKey`, by pass.
+
+  Attributes:
+    primary: the single-pass kernel (`core`, `aov`), or pass 1 (`spp`, `refl`, `glass`).
+    bounce: pass 2, the compacted reflection bounce (`refl`, `glass`).
+    zero_queue: the reflection queue reset before each pass 1 chunk (`refl`, `glass`).
+    resolve: the SPP resolve.
+    motion: `write_rich_motion`.
+    soft_filter: the penumbra filter.
+  """
+
+  primary: wp.Kernel
+  bounce: wp.Kernel | None = None
+  zero_queue: wp.Kernel | None = None
+  resolve: wp.Kernel | None = None
+  motion: wp.Kernel | None = None
+  soft_filter: wp.Kernel | None = None
+
+  def all(self) -> list[wp.Kernel]:
+    """Its kernels, in launch order."""
+    ks = (self.zero_queue, self.primary, self.bounce, self.resolve, self.soft_filter, self.motion)
+    return [k for k in ks if k is not None]
+
+
+@functools.cache
+def sw_fast_kernels(key: SwFastKey) -> SwFastKernels:
+  """The kernels a frame of `key` launches (made on first call; the `rich` module is imported
+  only for `mode != "core"`)."""
+  if key.mode == "core":
+    return SwFastKernels(
+      make_sw_fast_pbr(
+        textures=key.textures,
+        has_meshes=key.has_meshes,
+        lean_shared=key.lean_shared,
+        has_exotic=key.exotic,
+        clearcoat=key.clearcoat,
+        aniso=key.aniso,
+      )
+    )
+  from raywarp.core.trace.optix import rich_post  # noqa: PLC0415
+  from raywarp.core.trace.optix import thin_fast_software_rich as rich  # noqa: PLC0415
+
+  motion = rich_post.make_write_rich_motion() if key.motion else None
+  resolve = rich.make_sw_fast_spp_resolve() if key.resolve else None
+  soft_filter = rich_post.make_filter_soft_shadows() if key.soft_filter else None
+  if key.mode == "aov":
+    return SwFastKernels(rich.make_sw_fast_pbr_aov(aniso=key.aniso), motion=motion)
+  if key.mode == "spp":
+    primary = rich.make_sw_fast_pbr_spp(
+      textures=key.textures, has_meshes=key.has_meshes, lean_shared=key.lean_shared, aniso=key.aniso
+    )
+    return SwFastKernels(primary, resolve=resolve)
+  glass = key.mode == "glass"
+  return SwFastKernels(
+    rich.make_sw_fast_pbr_glass(textures=key.textures)
+    if glass
+    else rich.make_sw_fast_pbr_refl(textures=key.textures, aniso=key.aniso),
+    bounce=rich.make_sw_fast_pbr_refl_bounce(textures=key.textures or glass, glass=glass),
+    zero_queue=rich.make_sw_fast_zero_refl_queue(),
+    resolve=resolve,
+    motion=motion,
+    soft_filter=soft_filter,
+  )
 
 
 def _build_fast_sw_geo(ctx: FrameContext, frame: Frame) -> SoftwareGeometry:
@@ -472,24 +584,7 @@ class SoftwareInlineFastRenderer:
     self.device = device
     self._is_cpu = device_caps(device).kind == "cpu"
     self._geo_cache: tuple[Frame, tuple[object, ...], SoftwareGeometry] | None = None
-    self._k_prims: wp.Kernel | None = None
-    self._k_prims_fast: wp.Kernel | None = None
-    self._k_mesh: wp.Kernel | None = None
-    self._k_mesh_fast: wp.Kernel | None = None
-    self._k_tex: wp.Kernel | None = None
-    self._k_tex_fast: wp.Kernel | None = None
-    self._k_tex_exotic: wp.Kernel | None = None
-    # Lazy rich kernels & reusable SPP accumulation scratch (allocated once before graph capture).
-    self._k_spp_prims: wp.Kernel | None = None
-    self._k_spp_prims_fast: wp.Kernel | None = None
-    self._k_spp_mesh: wp.Kernel | None = None
-    self._k_spp_mesh_fast: wp.Kernel | None = None
-    self._k_spp_tex: wp.Kernel | None = None
-    self._k_spp_resolve: wp.Kernel | None = None
-    self._k_zero_rq: wp.Kernel | None = None
-    self._k_aov: wp.Kernel | None = None
-    self._k_core_cache: dict[tuple[object, ...], wp.Kernel] = {}
-    self._k_rich_cache: dict[tuple[object, ...], wp.Kernel] = {}
+    # Reusable SPP accumulation scratch (allocated once before graph capture).
     self._spp_hdr: wp.array[wp.vec3, [int]] | None = None
     self._spp_cov: wp.array[wp.float32, [int]] | None = None
     self._dummy_hdr: wp.array[wp.vec3, [int]] | None = None
@@ -499,7 +594,6 @@ class SoftwareInlineFastRenderer:
     self._vis_t: wp.array[wp.float32, [int]] | None = None
     self._dummy_rs_pos: wp.array[wp.vec3, [int]] | None = None
     self._dummy_rs_rot: wp.array[wp.mat33, [int]] | None = None
-    self._k_write_motion: wp.Kernel | None = None
     self._soft_buf: wp.array1d[wp.uint32] | None = None
     self._unsh_buf: wp.array1d[wp.uint32] | None = None
     self._soft_meta: wp.array1d[wp.uint32] | None = None
@@ -638,128 +732,6 @@ class SoftwareInlineFastRenderer:
         )
         offset += n_chunk
 
-  def _select_core_kernel(
-    self,
-    *,
-    use_tex: bool,
-    has_meshes: bool,
-    lean_shared: bool = False,
-    has_exotic: bool = False,
-    clearcoat: bool = True,
-    aniso: bool = False,
-  ) -> wp.Kernel:
-    """Returns the cached core 1-SPP kernel for `(use_tex, has_meshes, lean, exotic, coat)`."""
-    if use_tex:
-      key: tuple[object, ...] = (True, has_meshes, lean_shared, has_exotic, clearcoat, aniso)
-      k = self._k_core_cache.get(key)
-      if k is None:
-        k = make_sw_fast_pbr(
-          textures=True,
-          has_meshes=has_meshes,
-          lean_shared=lean_shared,
-          has_exotic=has_exotic,
-          clearcoat=clearcoat,
-          aniso=aniso,
-        )
-        self._k_core_cache[key] = k
-      return k
-    if has_meshes:
-      if lean_shared:
-        if self._k_mesh_fast is None:
-          self._k_mesh_fast = make_sw_fast_pbr(textures=False, has_meshes=True, lean_shared=True)
-        return self._k_mesh_fast
-      if self._k_mesh is None:
-        self._k_mesh = make_sw_fast_pbr(textures=False, has_meshes=True)
-      return self._k_mesh
-    if lean_shared:
-      if self._k_prims_fast is None:
-        self._k_prims_fast = make_sw_fast_pbr(textures=False, has_meshes=False, lean_shared=True)
-      return self._k_prims_fast
-    if self._k_prims is None:
-      self._k_prims = make_sw_fast_pbr(textures=False, has_meshes=False)
-    return self._k_prims
-
-  def _select_spp_kernel(
-    self, *, use_tex: bool, has_meshes: bool, lean_shared: bool = False, aniso: bool = False
-  ) -> wp.Kernel:
-    """Returns the cached `sw_fast_pbr_spp_*` kernel for `(use_tex, has_meshes, lean_shared)`."""
-    from raywarp.core.trace.optix import thin_fast_software_rich as rich
-
-    if use_tex:
-      key: tuple[object, ...] = ("spp_tex", aniso)
-      k = self._k_rich_cache.get(key)
-      if k is None:
-        k = rich.make_sw_fast_pbr_spp(textures=True, has_meshes=True, aniso=aniso)
-        self._k_rich_cache[key] = k
-      return k
-    if has_meshes:
-      if lean_shared:
-        if self._k_spp_mesh_fast is None:
-          self._k_spp_mesh_fast = rich.make_sw_fast_pbr_spp(textures=False, has_meshes=True, lean_shared=True)
-        return self._k_spp_mesh_fast
-      if self._k_spp_mesh is None:
-        self._k_spp_mesh = rich.make_sw_fast_pbr_spp(textures=False, has_meshes=True)
-      return self._k_spp_mesh
-    if lean_shared:
-      if self._k_spp_prims_fast is None:
-        self._k_spp_prims_fast = rich.make_sw_fast_pbr_spp(textures=False, has_meshes=False, lean_shared=True)
-      return self._k_spp_prims_fast
-    if self._k_spp_prims is None:
-      self._k_spp_prims = rich.make_sw_fast_pbr_spp(textures=False, has_meshes=False)
-    return self._k_spp_prims
-
-  def _select_rich_kernel(
-    self,
-    mode: SwFastMode,
-    *,
-    use_tex: bool,
-    has_meshes: bool,
-    lean_shared: bool = False,
-    ctx: FrameContext | None = None,
-    out_bits: int | None = None,
-  ) -> wp.Kernel:
-    """Lazily imports `thin_fast_software_rich` and returns the cached kernel for `mode`."""
-    from raywarp.core.trace.optix import thin_fast_software_rich as rich
-
-    if mode == "aov":
-      spec = _sw_aov_spec(ctx)
-      key: tuple[object, ...] = ("aov", *spec.values())
-      k = self._k_rich_cache.get(key)
-      if k is None:
-        k = rich.make_sw_fast_pbr_aov(**spec)
-        self._k_rich_cache[key] = k
-      return k
-    if mode == "spp":
-      has_aniso = ctx is not None and ctx.effective.textures and ctx.effective.anisotropy > 1
-      return self._select_spp_kernel(use_tex=use_tex, has_meshes=has_meshes, lean_shared=lean_shared, aniso=has_aniso)
-    if mode == "refl":
-      spec = _sw_refl_spec(ctx, out_bits=out_bits)
-      key = ("refl", *spec.values())
-      k = self._k_rich_cache.get(key)
-      if k is None:
-        k = rich.make_sw_fast_pbr_refl(**spec)
-        self._k_rich_cache[key] = k
-      return k
-    spec = _sw_glass_spec(ctx, out_bits=out_bits)
-    key = ("glass", *spec.values())
-    k = self._k_rich_cache.get(key)
-    if k is None:
-      k = rich.make_sw_fast_pbr_glass(**spec)
-      self._k_rich_cache[key] = k
-    return k
-
-  def _select_bounce_kernel(self, ctx: FrameContext, *, glass: bool, use_accum: bool) -> wp.Kernel:
-    """Returns the cached Pass 2 compacted reflection bounce kernel."""
-    from raywarp.core.trace.optix import thin_fast_software_rich as rich
-
-    spec = _sw_bounce_spec(ctx, glass=glass, use_accum=use_accum)
-    key: tuple[object, ...] = ("bounce", *spec.values())
-    k = self._k_rich_cache.get(key)
-    if k is None:
-      k = rich.make_sw_fast_pbr_refl_bounce(**spec)
-      self._k_rich_cache[key] = k
-    return k
-
   def _launch_write_motion(
     self,
     ctx: FrameContext,
@@ -768,13 +740,11 @@ class SoftwareInlineFastRenderer:
     out: OutputArrays,
     vis_inst: wp.array[wp.int32, [int]],
     vis_t: wp.array[wp.float32, [int]],
+    kernel: wp.Kernel,
   ) -> None:
-    """Launches `make_write_rich_motion()` from primary `(vis_inst, vis_t)` for TAA/motion."""
+    """Launches `kernel` (`make_write_rich_motion()`) from primary `(vis_inst, vis_t)` for
+    TAA/motion."""
     assert ctx.history is not None
-    if self._k_write_motion is None:
-      from raywarp.core.trace.optix import rich_post
-
-      self._k_write_motion = rich_post.make_write_rich_motion()
     rs_pos, rs_rot = self._ensure_dummy_rs()
     ncam = cams.nrender
     uniform_tiled = ncam >= 1 and len(ctx.cameras.sizes) == ncam and len(set(ctx.cameras.sizes)) == 1
@@ -782,7 +752,7 @@ class SoftwareInlineFastRenderer:
     sh0 = ctx.cameras.sizes[0][1] if uniform_tiled else 0
     cam_model = 1 if ctx.camera_model == primary.DISTORTION else 0
     wp.launch(
-      self._k_write_motion,
+      kernel,
       dim=(ctx.nunit, ctx.nray),
       inputs=[wf_geo, cams, vis_inst, vis_t, rs_pos, rs_rot, 0, ncam, ctx.nray, sw0, sh0, cam_model, -1],
       outputs=[out, ctx.history.struct],
@@ -811,14 +781,8 @@ class SoftwareInlineFastRenderer:
     vis_t: wp.array[wp.float32, [int]] | None = None
     if need_motion:
       vis_inst, vis_t = self._ensure_vis_buffers(ctx.nworld * ctx.nray)
-    use_soft_filter = (
-      ctx.settings.soft_shadow_filter()
-      and ctx.effective.any_rgb
-      and ctx.effective.shadows
-      and has_soft_casters
-      and ctx.settings.aa.spp == 1
-      and cams.nrender > 0
-    )
+    has_soft_casters = has_soft_casters and cams.nrender > 0
+    use_soft_filter = _uses_soft_filter(ctx, has_soft_casters=has_soft_casters)
     sf_samples = min(max(ctx.settings.shadows.samples, 1), 2) if use_soft_filter else 0
     soft_buf: wp.array1d[wp.uint32] | None = None
     unsh_buf: wp.array1d[wp.uint32] | None = None
@@ -839,81 +803,46 @@ class SoftwareInlineFastRenderer:
     )
     if int(disp.total_threads) <= 0:
       return
-    mode, use_tex, has_meshes = sw_fast_mode(ctx, has_reflective=has_reflective, out_bits=out.bits)
+    key = sw_fast_key(ctx, has_reflective=has_reflective, out_bits=out.bits, has_soft_casters=has_soft_casters)
+    kernels = sw_fast_kernels(key)
     sw_geo = self._get_geo(ctx, frame)
+    total_threads_i = int(disp.total_threads)
 
-    if mode == "core":
-      has_exotic = bool(set(ctx.effective.shape_types) & _SW_FAST_EXOTIC_MESH_TYPES)
-      kernel = self._select_core_kernel(
-        use_tex=use_tex,
-        has_meshes=has_meshes,
-        lean_shared=_is_lean_shared_core(ctx) and not has_exotic,
-        has_exotic=has_exotic,
-        clearcoat=ctx.effective.clearcoat,
-        aniso=ctx.effective.textures and ctx.effective.anisotropy > 1,
-      )
-      self._launch_kernel(kernel, int(disp.total_threads), [sw_geo, mats, lit, cams, env, disp, wp.int64(0)], [out])
-      return
-    if mode == "aov":
-      kernel = self._select_rich_kernel("aov", use_tex=True, has_meshes=True, ctx=ctx, out_bits=out.bits)
-      self._launch_kernel(kernel, int(disp.total_threads), [sw_geo, mats, lit, cams, env, disp, wp.int64(0)], [out])
-      if need_motion and wf_geo is not None and vis_inst is not None and vis_t is not None:
-        self._launch_write_motion(ctx, wf_geo, cams, out, vis_inst, vis_t)
+    def write_motion() -> None:
+      if kernels.motion is not None and wf_geo is not None and vis_inst is not None and vis_t is not None:
+        self._launch_write_motion(ctx, wf_geo, cams, out, vis_inst, vis_t, kernels.motion)
+
+    if key.mode in ("core", "aov"):
+      self._launch_kernel(kernels.primary, total_threads_i, [sw_geo, mats, lit, cams, env, disp, wp.int64(0)], [out])
+      write_motion()
       return
 
     spp = disp.spp
-    use_dof = ctx.settings.post.dof_mode == "ray" and ctx.settings.post.dof_aperture > 0.0
-    use_msaa2 = mode == "spp" and spp == 2 and not use_dof
-    total_threads_i = int(disp.total_threads)
-    sample_threads = total_threads_i if use_msaa2 else total_threads_i * spp * spp
-
-    if mode == "spp":
-      if spp > 1 and not use_msaa2:
-        accum_hdr, accum_cov = self._ensure_spp_buffers(ctx.nworld * disp.npix_world)
-      else:
-        accum_hdr, accum_cov = self._ensure_dummy_buffers()
-      kernel = self._select_rich_kernel(
-        mode,
-        use_tex=use_tex,
-        has_meshes=has_meshes,
-        lean_shared=not use_tex and _is_lean_shared_core(ctx),
-        ctx=ctx,
-        out_bits=out.bits,
-      )
-      self._launch_kernel(
-        kernel,
-        sample_threads,
-        [sw_geo, mats, lit, cams, env, disp, wp.int64(0)],
-        [out, accum_hdr, accum_cov],
-      )
-      if spp > 1 and not use_msaa2:
-        if self._k_spp_resolve is None:
-          from raywarp.core.trace.optix import thin_fast_software_rich as rich
-
-          self._k_spp_resolve = rich.make_sw_fast_spp_resolve()
-        self._launch_kernel(
-          self._k_spp_resolve,
-          total_threads_i,
-          [cams, env, disp, wp.int64(0)],
-          [out, accum_hdr, accum_cov],
-        )
-      return
-
-    # 2-pass zero-spill rich path (`refl`/`glass`): Pass 1 primary/layers -> Pass 2 bounce.
-    from raywarp.core.trace.optix import thin_fast_software_rich as rich
-
-    is_glass = mode == "glass"
-    use_accum = is_glass or spp > 1
-    if use_accum:
+    # Without a resolve pass, `spp` runs its 2-SPP MSAA path: one thread per pixel.
+    sample_threads = total_threads_i * spp * spp if key.resolve or key.mode != "spp" else total_threads_i
+    if key.resolve:
       accum_hdr, accum_cov = self._ensure_spp_buffers(ctx.nworld * disp.npix_world)
     else:
       accum_hdr, accum_cov = self._ensure_dummy_buffers()
 
-    k_prim = self._select_rich_kernel(mode, use_tex=use_tex, has_meshes=has_meshes, ctx=ctx, out_bits=out.bits)
-    k_bounce = self._select_bounce_kernel(ctx, glass=is_glass, use_accum=use_accum)
-    if self._k_zero_rq is None:
-      self._k_zero_rq = rich.make_sw_fast_zero_refl_queue()
+    def resolve() -> None:
+      if kernels.resolve is not None:
+        self._launch_kernel(kernels.resolve, total_threads_i, [cams, env, disp, wp.int64(0)], [out, accum_hdr, accum_cov])
 
+    if key.mode == "spp":
+      self._launch_kernel(
+        kernels.primary,
+        sample_threads,
+        [sw_geo, mats, lit, cams, env, disp, wp.int64(0)],
+        [out, accum_hdr, accum_cov],
+      )
+      resolve()
+      return
+
+    # 2-pass zero-spill rich path (`refl`/`glass`): Pass 1 primary/layers -> Pass 2 bounce.
+    assert kernels.bounce is not None and kernels.zero_queue is not None
+    k_bounce = kernels.bounce
+    is_glass = key.mode == "glass"
     chunk_lim = _SW_REFL_CHUNK_THREADS
     chunk_cap = min(sample_threads, chunk_lim) * (2 if is_glass else 1)
     rq = self._ensure_refl_queue(
@@ -925,9 +854,9 @@ class SoftwareInlineFastRenderer:
     offset = 0
     while offset < sample_threads:
       n_chunk = min(chunk_lim, sample_threads - offset)
-      wp.launch(self._k_zero_rq, dim=1, inputs=[rq.count], device=self.device)
+      wp.launch(kernels.zero_queue, dim=1, inputs=[rq.count], device=self.device)
       self._launch_kernel(
-        k_prim,
+        kernels.primary,
         n_chunk,
         [sw_geo, mats, lit, cams, env, disp, wp.int64(offset)],
         [out, accum_hdr, accum_cov, rq],
@@ -965,22 +894,13 @@ class SoftwareInlineFastRenderer:
         )
       offset += n_chunk
 
-    if use_accum:
-      if self._k_spp_resolve is None:
-        self._k_spp_resolve = rich.make_sw_fast_spp_resolve()
-      self._launch_kernel(
-        self._k_spp_resolve,
-        total_threads_i,
-        [cams, env, disp, wp.int64(0)],
-        [out, accum_hdr, accum_cov],
-      )
-    if use_soft_filter:
+    resolve()
+    if kernels.soft_filter is not None:
       from raywarp.core.trace.optix import rich_post  # noqa: PLC0415
 
       assert soft_buf is not None and unsh_buf is not None and soft_meta is not None
       rich_post.launch_filter_soft_shadows(ctx, cams, out, soft_buf, unsh_buf, soft_meta, sf_samples, self.device)
-    if need_motion and wf_geo is not None and vis_inst is not None and vis_t is not None:
-      self._launch_write_motion(ctx, wf_geo, cams, out, vis_inst, vis_t)
+    write_motion()
 
   def close(self) -> None:
     """Drops cached per-frame geometry references and scratch arrays (kernels remain cached)."""

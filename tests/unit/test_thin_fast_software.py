@@ -983,8 +983,26 @@ def test_sw_inline_fast_registered_in_kernel_code_and_active_kernels() -> None:
       active_keys = [getattr(k, "key", "") for k in active]
       for pref in expected_prefixes:
         assert any(pref in ak for ak in active_keys), f"missing {pref} in {active_keys}"
+      # The warm-up lists what the dispatch's key selects.
+      assert set(tfs.sw_fast_kernels(tfs.sw_fast_key(r.context())).all()) <= set(active)
     finally:
       r.close()
+
+
+def test_sw_fast_keys_are_normalized() -> None:
+  """Every key of `sw_fast_keys` is its own normalization (`SwFastKey.of`), normalizing drops
+  the flags a mode's kernels do not read, and each mode keeps its passes."""
+  flags = [f for f in tfs.SwFastKey.__dataclass_fields__ if f != "mode"]
+  keys = tfs.sw_fast_keys()
+  assert len(set(keys)) == len(keys)
+  for k in keys:
+    assert tfs.SwFastKey.of(k.mode, **{f: getattr(k, f) for f in flags}) == k
+  assert {k.mode for k in keys} == {"core", "aov", "spp", "refl", "glass"}
+  assert all(k.resolve for k in keys if k.mode == "glass")
+  assert not any(k.resolve or k.motion or k.soft_filter for k in keys if k.mode == "core")
+  # Exotic meshes only exist textured; an untextured core kernel always has its clearcoat.
+  assert all(k.textures for k in keys if k.exotic)
+  assert all(k.clearcoat for k in keys if k.mode == "core" and not k.textures)
 
 
 @pytest.mark.slow  # compiles sw_fast_pbr_refl on CPU and runs 4-cam/20-light/emissive parity vs Wavefront
