@@ -88,6 +88,10 @@ _CMJ_M1: Final = wp.constant(wp.uint32(0xA511E9B3))
 _CMJ_M2: Final = wp.constant(wp.uint32(0x63D83595))
 _CMJ_M3: Final = wp.constant(wp.uint32(0xA399D265))
 _CMJ_M4: Final = wp.constant(wp.uint32(0x711AD6A5))
+# The largest float32 below 0.5 and below 1: the far edges of the half-open aperture quadrants of
+# `_keyed_lens_sample_uv`.
+_BELOW_HALF: Final = 0.5 - 2.0**-25
+_BELOW_ONE: Final = 1.0 - 2.0**-24
 
 
 @wp.func
@@ -206,6 +210,39 @@ def _lens_sample_uv(
   inv_m = 1.0 / wp.float32(subdiv)
   u = (wp.float32(col) + (wp.float32(sy_c) + jx) * inv_m) * inv_m
   v = (wp.float32(row) + (wp.float32(sx_c) + jy) * inv_m) * inv_m
+  return wp.vec2(u, v)
+
+
+@wp.func
+def _keyed_lens_sample_uv(
+  # In:
+  px: wp.int32,
+  py: wp.int32,
+  subdiv: wp.int32,
+  sx: wp.int32,
+  sy: wp.int32,
+  temporal_key: wp.uint32,
+  lens_key: wp.uint32,
+) -> wp.vec2:
+  """The lens sample in `[0, 1)^2` of aperture key `lens_key` (`Pixel.lens_key`).
+
+  Key 0 is `_lens_sample_uv`'s sample. Key n + 1 takes group g = n >> 2, decorrelated from the
+  other groups like another TAA frame, and draws `_lens_sample_uv`'s sample of g into quadrant
+  j = (n & 3) xor p of the unit square, where p is a fixed permutation of the pixel and g. The four
+  keys of one group therefore take one sample in each quadrant of every pixel. Each quadrant is
+  half-open, so a sample never lands on the far edge of the square.
+  """
+  if lens_key == wp.uint32(0):
+    return _lens_sample_uv(px, py, subdiv, sx, sy, temporal_key)
+  n = lens_key - wp.uint32(1)
+  g = n >> wp.uint32(2)
+  uv = _lens_sample_uv(px, py, subdiv, sx, sy, temporal_key ^ (g * _CMJ_S3))
+  p = ((wp.uint32(px) * _CMJ_S0) ^ (wp.uint32(py) * _CMJ_S1) ^ g) & wp.uint32(3)
+  j = (n & wp.uint32(3)) ^ p
+  cx = wp.float32(j & wp.uint32(1))
+  cy = wp.float32(j >> wp.uint32(1))
+  u = wp.min((uv[0] + cx) * 0.5, wp.where(cx > 0.0, wp.static(_BELOW_ONE), wp.static(_BELOW_HALF)))
+  v = wp.min((uv[1] + cy) * 0.5, wp.where(cy > 0.0, wp.static(_BELOW_ONE), wp.static(_BELOW_HALF)))
   return wp.vec2(u, v)
 
 
@@ -365,6 +402,9 @@ class Pixel:
     rot: camera frame in world.
     pos: camera position in world.
     jitter: per-pixel sub-pixel offset in [-0.5, 0.5] pixels for TAA (zero otherwise).
+    lens_key: the aperture key of the pixel's thin-lens samples (`thin_lens_ray`): 0 for one
+      fixed sample per pixel and sub-pixel cell, else the render's seed (`Renderer.render`), so
+      four consecutive nonzero seeds 4g + 1 .. 4g + 4 sample the four quadrants of the aperture.
   """
 
   camid: wp.int32
@@ -384,6 +424,7 @@ class Pixel:
   rot: wp.mat33
   pos: wp.vec3
   jitter: wp.vec2
+  lens_key: wp.uint32
 
 
 @wp.func
@@ -397,7 +438,8 @@ def thin_lens_ray(
   sy: wp.int32,
 ) -> tuple[wp.vec3, wp.vec3]:
   """Perturbs a perspective camera-frame ray `(ray_dir_cam, ray_offset_cam)` across a thin-lens
-  circular aperture of radius `pix.lens.aperture_radius` focused at `pix.lens.focus_distance`.
+  circular aperture of radius `pix.lens.aperture_radius` focused at `pix.lens.focus_distance`,
+  at the aperture sample of key `pix.lens_key` (`_keyed_lens_sample_uv`).
 
   Zero cost when `pix.lens.aperture_radius <= 0.0` (returns inputs unchanged).
   """
@@ -409,7 +451,7 @@ def thin_lens_ray(
     jx_q = wp.uint32(wp.int32(wp.round((pix.jitter[0] + 0.5) * 4096.0)))
     jy_q = wp.uint32(wp.int32(wp.round((pix.jitter[1] + 0.5) * 4096.0)))
     temporal_key = (jx_q * _CMJ_S0) ^ (jy_q * _CMJ_S1)
-  uv = _lens_sample_uv(pix.px, pix.py, subdiv, sx, sy, temporal_key)
+  uv = _keyed_lens_sample_uv(pix.px, pix.py, subdiv, sx, sy, temporal_key, pix.lens_key)
   disk = concentric_disk(uv[0], uv[1]) * aperture
   focus_z = wp.max(pix.lens.focus_distance, 1.0e-4)
   if (
@@ -612,6 +654,7 @@ def pixel_at[C: CameraFields, O: OutputCore](
   pix.rot = cams.camera_rot[worldid, camid]
   pix.pos = cams.camera_pos[worldid, camid]
   pix.jitter = wp.vec2(0.0, 0.0)
+  pix.lens_key = wp.uint32(0)
   return pix
 
 

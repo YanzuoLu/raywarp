@@ -323,6 +323,8 @@ class ThinLaunchParams:
   prev_camera_ptr: wp.uint64
   prev_count_ptr: wp.uint64
   jitter_ptr: wp.uint64
+  # The render's seed (`WavefrontChunk.seed`): the aperture key of the primary rays.
+  seed_ptr: wp.uint64
   light_extras_ptr: wp.uint64
   shadow_light_idx_ptr: wp.uint64
   shadow_light_idx_len: int
@@ -958,6 +960,7 @@ def build_thin() -> wp.Module:  # noqa: C901, PLR0915  # single fixed OptiX modu
           pix = camera.rolling_shutter_pixel(pix, prev_cam.pos, prev_cam.rot, True)
       if p.jitter_ptr != wp.uint64(0) and (pix.lens.wants & wp.static(kernel_structs.WANT_RGB)) != 0:
         pix.jitter = wp.array(ptr=p.jitter_ptr, dtype=wp.vec2, shape=(p.cams.camera_pos.shape[0],))[worldid]
+      pix.lens_key = wp.uint32(wp.array(ptr=p.seed_ptr, dtype=wp.int32, shape=(1,))[0])
       centred = n_aa > 1 and (p.trace_flags & wp.static(THIN_CENTRED_FIRST)) != 0
       if sub == 0 and (n_aa == 1 or centred):
         origin, direction, max_dist, _axis = ray_fn(p.cams, pix, 1, 0, 0)

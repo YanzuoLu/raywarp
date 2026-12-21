@@ -613,6 +613,15 @@ def _rich_aux(p: RichLaunchParams, slot: int) -> wp.uint64:
 
 
 @wp.func(inline=True)
+def _rich_lens_key(p: RichLaunchParams, pix: camera.Pixel) -> camera.Pixel:
+  """`pix` keyed with the render's seed (`camera.Pixel.lens_key`; bound with `RICH_RAY_DOF`)."""
+  seed_ptr = _rich_aux(p, wp.static(AUX_SEED_PTR))
+  if seed_ptr != wp.uint64(0):
+    pix.lens_key = wp.uint32(wp.array(ptr=seed_ptr, dtype=wp.int32, shape=(1,))[0])
+  return pix
+
+
+@wp.func(inline=True)
 def pack_rq_vec4h(v: wp.vec3, w: float) -> wp.vec4h:
   """Packs `(v.x, v.y, v.z, w)` into coalesced 8 B `wp.vec4h` clamped to finite FP16 range."""
   return wp.vec4h(
@@ -1356,14 +1365,14 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
           break
         step += 1
       if (p.trace_flags & wp.static(RICH_RAY_DOF)) != 0 and ok0 and pix.lens.aperture_radius > 0.0:
-        d0, o0 = camera.thin_lens_ray(pix, d0, o0, subdiv, sx, sy)
+        d0, o0 = camera.thin_lens_ray(_rich_lens_key(p, pix), d0, o0, subdiv, sx, sy)
       near = camera.near_ray_dist(d0, pix.lens.znear)
       far = wp.where(ok0, wp.max(camera.max_ray_dist(d0, pix.lens.zfar) - near, 0.0), 0.0)
       direction = pix.rot @ d0
       org = pix.pos + pix.rot @ o0 + direction * near
       return org, direction, far, d0, spread, width
     if (p.trace_flags & wp.static(RICH_RAY_DOF)) != 0:
-      org, direction, max_dist, axis = pinhole_ray_dof(p.cams, pix, subdiv, sx, sy)
+      org, direction, max_dist, axis = pinhole_ray_dof(p.cams, _rich_lens_key(p, pix), subdiv, sx, sy)
     else:
       org, direction, max_dist, axis = pinhole_ray(p.cams, pix, subdiv, sx, sy)
     spread = float(0.0)

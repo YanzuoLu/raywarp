@@ -565,6 +565,20 @@ class WavefrontChunk:
   soft_buf: wp.array1d[wp.uint32]
   unsh_buf: wp.array1d[wp.uint32]
   soft_meta: wp.array1d[wp.uint32]
+  # The render's seed (one element): the aperture key of its primary rays (`_apply_lens_key`).
+  seed: wp.array1d[wp.int32]
+
+
+@wp.func(inline=True)
+def _apply_lens_key(
+  # In:
+  pix: camera.Pixel,
+  seed: wp.array1d[wp.int32],
+) -> camera.Pixel:
+  """Keys the pixel's thin-lens samples with the render's seed (`camera.Pixel.lens_key`): every
+  kernel casting the frame's primary rays sets it, so they all take the same aperture point."""
+  pix.lens_key = wp.uint32(seed[0])
+  return pix
 
 
 @wp.func(inline=True)

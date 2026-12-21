@@ -66,6 +66,7 @@ from raywarp.core.kernels.wf_common import (
   WavefrontChunk,
   WavefrontGeo,
   _apply_jitter,
+  _apply_lens_key,
   _apply_rolling_shutter,
   _clear_direct_shadow_slot,
   _emit_light_shadows_linked,
@@ -330,6 +331,7 @@ def make_shade_primary_fast() -> wp.Kernel:  # noqa: C901, PLR0915 (lean Stage 2
       return
     pix = _apply_rolling_shutter(pix, chunk.prev_camera, chunk.prev_count, worldid)
     pix = _apply_jitter(pix, chunk.jitter, worldid)
+    pix = _apply_lens_key(pix, chunk.seed)
 
     v_cur = load_vis_raw(vis, i)
     gi = vis_gi(v_cur)
@@ -663,6 +665,7 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
       return
     pix = _apply_rolling_shutter(pix, chunk.prev_camera, chunk.prev_count, worldid)
     pix = _apply_jitter(pix, chunk.jitter, worldid)
+    pix = _apply_lens_key(pix, chunk.seed)
     if chunk.need_svgf != 0:
       chunk.svgf_refl_dist_slot[i] = 0.0
 
@@ -1268,6 +1271,7 @@ def make_shade_center_obs() -> wp.Kernel:
       return
     pix = _apply_rolling_shutter(pix, chunk.prev_camera, chunk.prev_count, worldid)
     pix = _apply_jitter(pix, chunk.jitter, worldid)
+    pix = _apply_lens_key(pix, chunk.seed)
 
     p = env.params
 
@@ -1351,6 +1355,7 @@ def make_shade_geometry_only() -> wp.Kernel:
       return
     pix = camera.pixel_at(cams, out, False, worldid, loc[0], loc[1], loc[2])
     pix = _apply_rolling_shutter(pix, chunk.prev_camera, chunk.prev_count, worldid)
+    pix = _apply_lens_key(pix, chunk.seed)
     origin, direction, _max_dist, depth_axis = eval_primary_ray(cams, chunk.cam_model, pix, 1, 0, 0)
     hit = decode_vis_hit(geo, mats, vis, worldid, i, origin, direction)
     adr = camera.buffer_index(pix)

@@ -1778,6 +1778,7 @@ class OptixThinTracer:
     p.prev_camera_ptr = wp.uint64(chunk.prev_camera.ptr or 0) if chunk.prev_camera.shape[0] > 0 else wp.uint64(0)
     p.prev_count_ptr = wp.uint64(chunk.prev_count.ptr or 0) if chunk.prev_count.shape[0] > 0 else wp.uint64(0)
     p.jitter_ptr = wp.uint64(chunk.jitter.ptr or 0) if chunk.jitter.shape[0] > 0 else wp.uint64(0)
+    p.seed_ptr = wp.uint64(chunk.seed.ptr or 0)
     p.light_extras_ptr = (
       wp.uint64(lit.extras.ptr or 0) if (lit is not None and lit.extras.shape[0] > 0) else wp.uint64(0)
     )
@@ -2281,6 +2282,8 @@ class OptixThinTracer:
     if soft_shadows or use_soft_filter or use_compact:
       seed_ptr = int(seed.ptr or 0) if seed is not None else 0
       temporal_frame_ptr = int(ctx.history.struct.frame.ptr or 0) if ctx.history is not None else 0
+    if ray_dof:
+      seed_ptr = int(seed.ptr or 0) if seed is not None else 0
 
     soft_buf: wp.array1d[wp.uint32] | None = None
     unsh_buf: wp.array1d[wp.uint32] | None = None
