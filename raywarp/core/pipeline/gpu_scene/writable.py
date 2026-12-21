@@ -139,6 +139,16 @@ class Geometry:
       self.grouping["order"] = np.argsort(self.part, kind="stable")
     return self.grouping["order"]  # type: ignore[return-value]
 
+  def rank(self) -> np.ndarray:
+    """(T,) int32 each triangle's index in its sub-slot (`order`: triangle order[start + j] of a
+    sub-slot starting at start is its j-th)."""
+    if "rank" not in self.grouping:
+      counts = np.asarray(self.counts, np.int64)
+      rank = np.empty(self.ntri, np.int32)
+      rank[self.order()] = np.arange(self.ntri, dtype=np.int64) - np.repeat(np.cumsum(counts) - counts, counts)
+      self.grouping["rank"] = rank
+    return self.grouping["rank"]  # type: ignore[return-value]
+
   def as_update(self, asset: int, materials: Sequence[int]) -> MeshUpdate:
     """This geometry as asset `asset`'s complete update (`materials`: its material rows)."""
     material = np.asarray(materials, np.int32)[self.part] if len(materials) > 1 else None
@@ -299,17 +309,22 @@ def bake_parts(
   return parts
 
 
-def _bake_normals(normals: np.ndarray, shape: np.ndarray, positions: np.ndarray, tris: np.ndarray) -> np.ndarray:
-  """(T, 3, 3) corner normals of a copy: `normals` by the inverse transpose of `shape` (its
-  adjugate when singular), unit; one the transform zeroes: its triangle's normal."""
+def normal_transform(shape: np.ndarray) -> np.ndarray:
+  """(3, 3) float64 the matrix a copy of rest stretch `shape` takes its corner normals (row
+  vectors) through: the inverse of `shape` (the inverse transpose on column vectors), its adjugate
+  when singular."""
   det = float(np.linalg.det(shape))
   if abs(det) > _SINGULAR_DET:
-    m = np.linalg.inv(shape)
-  else:
-    m = np.array(
-      [[np.linalg.det(np.delete(np.delete(shape, i, 0), j, 1)) * (-1) ** (i + j) for i in range(3)] for j in range(3)]
-    )
-  n = normals.astype(np.float64) @ m
+    return np.linalg.inv(shape)
+  return np.array(
+    [[np.linalg.det(np.delete(np.delete(shape, i, 0), j, 1)) * (-1) ** (i + j) for i in range(3)] for j in range(3)]
+  )
+
+
+def _bake_normals(normals: np.ndarray, shape: np.ndarray, positions: np.ndarray, tris: np.ndarray) -> np.ndarray:
+  """(T, 3, 3) corner normals of a copy: `normals` by its `normal_transform`, unit; one the
+  transform zeroes: its triangle's normal."""
+  n = normals.astype(np.float64) @ normal_transform(shape)
   length = np.linalg.norm(n, axis=2, keepdims=True)
   zero = length[..., 0] <= _MIN_NORMAL_LENGTH
   out = n / np.maximum(length, _MIN_NORMAL_LENGTH)

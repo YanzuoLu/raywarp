@@ -12,6 +12,7 @@
   layer          one camera-ray layer shaded, its mirror reflection blended in
   first_hit      the first-hit outputs beyond depth / seg (hit and surface outputs)
   display        the display color's writes (packed RGBA, channels-first layouts)
+  mesh_corners   the writable meshes' corner values rearranged into their sub-slots and packed
   wf_common      shared Wavefront structs, queues, visibility encoding, and direct-light helpers
   wf_primary     Stage 2 Wavefront primary shading and geometry-only kernels
   wf_secondary   Stage 3 Wavefront reflection, translucent layer, and soft area-shadow kernels
