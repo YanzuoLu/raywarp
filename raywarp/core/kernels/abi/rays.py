@@ -34,7 +34,7 @@ from typing import Final, NamedTuple, Protocol, cast, final
 import numpy as np
 import warp as wp
 
-from raywarp._base.types import NO_SHADOW, MaterialUvMapping, MeshAdr, ShapeType, uv_xform
+from raywarp._base.types import NO_CAMERA, NO_SHADOW, MaterialUvMapping, MeshAdr, ShapeType, uv_xform
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.tables import in_table, table_row
 from raywarp.core.kernels.abi.toggles import Toggles
@@ -194,12 +194,21 @@ class Ray:
     max_dist: any-hit queries ignore hits at or beyond this distance; closest-hit queries keep
       those within its tie window (`instances.closer`: RAY_TOL_REL x max(max_dist, 1) beyond).
     cull: drop back-facing hits (except instances flagged two-sided, `Features.two_sided`).
+    skip: the bits of `GeometryFields.instance_twosided` whose instances the ray passes (closest-hit
+      queries: `CAMERA_RAY` for camera rays, 0 for every other ray; `ray_passes`).
   """
 
   origin: wp.vec3
   direction: wp.vec3
   max_dist: float
   cull: bool
+  skip: int
+
+
+# `Ray.skip` of camera rays and of their continuations through coverage layers: they pass the
+# instances unseen by the camera (`types.NO_CAMERA`, no `InstanceFlags.PRIMARY_VISIBLE`), which
+# shadow, reflection, refraction and GI rays still meet.
+CAMERA_RAY: Final = NO_CAMERA
 
 
 # `Hit.instance_id` of a deformable (flex) hit (-1: a miss).
@@ -251,6 +260,7 @@ def new_ray(
   direction: wp.vec3,
   max_dist: float,
   cull: bool,
+  skip: int = 0,
 ) -> Ray:
   """A `Ray` from its fields."""
   ray = Ray()
@@ -258,6 +268,7 @@ def new_ray(
   ray.direction = direction
   ray.max_dist = max_dist
   ray.cull = cull
+  ray.skip = skip
   return ray
 
 
@@ -595,6 +606,19 @@ def casts_shadow[G: GeometryFields](
   """Whether instance gi stops shadow rays: not `NO_SHADOW` (its first entry: the bit is the same
   in every world); a deformable (gi < 0) does."""
   return gi < 0 or (geo.instance_twosided[gi] & wp.static(NO_SHADOW)) == 0
+
+
+@wp.func(inline=True)
+@device_generic
+def ray_passes[G: GeometryFields](
+  # In:
+  geo: G,
+  gi: int,
+  skip: int,
+) -> bool:
+  """Whether a closest-hit ray of `Ray.skip` `skip` passes instance gi: gi carries one of those bits
+  (its first entry: they are the same in every world); a deformable (gi < 0) is never passed."""
+  return skip != 0 and gi >= 0 and (geo.instance_twosided[gi] & skip) != 0
 
 
 @wp.func(inline=True)

@@ -10,8 +10,8 @@ import numpy as np
 import warp as wp
 
 import raywarp as rw
-from raywarp._base.types import CLOSED_PANE, NO_SHADOW, TWO_SIDED
-from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_free
+from raywarp._base.types import CLOSED_PANE, NO_CAMERA, NO_SHADOW, TWO_SIDED
+from raywarp.core.pipeline.gpu_scene.gpu_scene import camera_free, ray_bits, shadow_free
 from raywarp.core.pipeline.upload.optics import compose, see_through
 from raywarp.core.pipeline.worlds.optics import OpticsTables, WorldOptics, every_closed
 from raywarp.scene.model.types import AlphaMode, InstanceFlags
@@ -56,7 +56,7 @@ def test_device_composition_equals_the_upload_s_in_every_world() -> None:
     )
     ior = np.stack([np.full(m, 1.5, np.float32), np.full(m, 1.33, np.float32)])[np.arange(len(choices)) % 2]
     ior[0] = np.asarray(gpu.derive_inputs.values["material.specular_ior"], np.float32)
-    optics = WorldOptics(inputs, shadow_free(gpu), len(choices), n, gpu.device)
+    optics = WorldOptics(inputs, ray_bits(gpu), len(choices), n, gpu.device)
     color, base = gpu.tables["instance.color"], gpu.tables["material.base_color"]
     for mode in ("transmittance", "clear", "off"):
       optics.write(OpticsTables(wp.array(choices, dtype=int), color, base, wp.array(ior, dtype=float)), mode)
@@ -99,7 +99,7 @@ def test_device_composition_follows_each_world_s_colors() -> None:
     base[2, :, 3] = rng.uniform(0.1, 1.0, m)
     material = np.repeat(inputs.material[None], 3, 0)
     ior = np.repeat(np.asarray(gpu.derive_inputs.values["material.specular_ior"], np.float32)[None], 3, 0)
-    optics = WorldOptics(inputs, shadow_free(gpu), 3, n, gpu.device)
+    optics = WorldOptics(inputs, ray_bits(gpu), 3, n, gpu.device)
     tables = OpticsTables(
       wp.array(material, dtype=int), wp.array(color, dtype=wp.vec4), wp.array(base, dtype=wp.vec4), wp.array(ior, dtype=float)
     )
@@ -139,7 +139,7 @@ def test_a_doubled_mesh_switched_to_see_through_is_a_closed_pane() -> None:
     assert inputs is not None and not inputs.closed[0]
     closed = every_closed(gpu, inputs)
     assert closed.closed[0] and closed.closed[1]
-    optics = WorldOptics(closed, shadow_free(gpu), 2, gpu.ninstance, gpu.device)
+    optics = WorldOptics(closed, ray_bits(gpu), 2, gpu.ninstance, gpu.device)
     material = wp.array(np.array([[opaque, blend], [blend, blend]], np.int32), dtype=int)
     ior = wp.array(np.asarray(gpu.derive_inputs.values["material.specular_ior"], np.float32)[None], dtype=float)
     color, base = gpu.tables["instance.color"], gpu.tables["material.base_color"]
@@ -315,7 +315,7 @@ def test_an_instance_that_casts_no_shadow_carries_the_no_shadow_bit() -> None:
     np.testing.assert_array_equal(gpu.instance_shadow_transmit[1:], 0.0)
     inputs = gpu.optics_inputs
     assert inputs is not None
-    optics = WorldOptics(inputs, shadow_free(gpu), 2, gpu.ninstance, gpu.device)
+    optics = WorldOptics(inputs, ray_bits(gpu), 2, gpu.ninstance, gpu.device)
     tables = OpticsTables(
       gpu.tables["instance.material"],
       gpu.tables["instance.color"],
@@ -326,3 +326,34 @@ def test_an_instance_that_casts_no_shadow_carries_the_no_shadow_bit() -> None:
     bits = optics.twosided.numpy().reshape(2, gpu.ninstance)
     np.testing.assert_array_equal((bits & NO_SHADOW) != 0, [[False, True, False]] * 2)
     np.testing.assert_array_equal(optics.shadow.numpy().reshape(2, gpu.ninstance, 3)[:, 1], 0.0)
+
+
+def test_an_instance_unseen_by_the_camera_carries_the_no_camera_bit() -> None:
+  """An instance without `InstanceFlags.PRIMARY_VISIBLE`: the `NO_CAMERA` bit in the upload's
+  instance bits and in every world's (the camera rays pass it), beside its NO_SHADOW bit."""
+  b = rw.SceneBuilder()
+  blend = b.add_material(
+    rw.Material(base_color=(0.3, 0.6, 0.9), geometry_opacity=0.4, ext=rw.scene.RaywarpExt(alpha_mode=AlphaMode.BLEND))
+  )
+  eye = np.eye(3)
+  unseen = int(InstanceFlags.DEFAULT & ~InstanceFlags.PRIMARY_VISIBLE)
+  both = int(unseen & ~InstanceFlags.CAST_SHADOW)
+  for k, flags in enumerate((int(InstanceFlags.DEFAULT), unseen, both)):
+    b.add_instance("box", material=blend, size=(0.2, 0.2, 0.2), xform=np.c_[eye, [float(k), 0.0, 0.3]], flags=flags)
+  with wp.ScopedDevice("cpu"):
+    gpu = rw.upload(b.build())
+    np.testing.assert_array_equal(camera_free(gpu), [False, True, True])
+    np.testing.assert_array_equal(shadow_free(gpu), [False, False, True])
+    inputs = gpu.optics_inputs
+    assert inputs is not None
+    optics = WorldOptics(inputs, ray_bits(gpu), 2, gpu.ninstance, gpu.device)
+    tables = OpticsTables(
+      gpu.tables["instance.material"],
+      gpu.tables["instance.color"],
+      gpu.tables["material.base_color"],
+      wp.array(np.full((1, gpu.nmaterial), 1.5, np.float32), dtype=float),
+    )
+    optics.write(tables, "transmittance")
+    bits = optics.twosided.numpy().reshape(2, gpu.ninstance)
+    np.testing.assert_array_equal((bits & NO_CAMERA) != 0, [[False, True, True]] * 2)
+    np.testing.assert_array_equal((bits & NO_SHADOW) != 0, [[False, False, True]] * 2)

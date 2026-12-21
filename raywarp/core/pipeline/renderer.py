@@ -1939,6 +1939,57 @@ class Renderer[S](RendererControls[S]):
       camera_names=cam_names,
     )
 
+  def nearest_owners(  # noqa: PLR0913 (the query's tables and filters)
+    self,
+    ident: AnyDeviceArray,
+    role: AnyDeviceArray,
+    rank: AnyDeviceArray,
+    *,
+    excluded: int = 0,
+    required: int | None = None,
+    camera: int = 0,
+    world: int = 0,
+    max_dist: float = queries.DEFAULT_MAX_DIST,
+    sim: S | None = None,
+  ) -> queries.OwnerHits:
+    """Per pixel of camera `camera` in world `world`, the nearest geometry the camera sees, as the
+    caller names it: one ray through each pixel centre (no jitter, depth of field or rolling
+    shutter), both faces hit, no alpha test, the hidden instances and those unseen by the camera
+    (`InstanceFlags` without `PRIMARY_VISIBLE`) passed, the hits beyond `max_dist` from the eye
+    ignored. The frame's geometry is refit first; no image is rendered and the sampling state is
+    unchanged.
+
+    `ident`, `role`, `rank`: contiguous int32 device arrays, one entry per instance of the scene
+    (`GpuScene.ninstance`, active or not), then one per deformable (`flex` id order): the id the
+    results report, a role filtered on, and the order of equidistant hits (within the traversal's
+    tie window the lower rank wins, then the lower entry). The front pass keeps the geometry with
+    `role & excluded == 0`; with `required`, a second pass the geometry with
+    `role & required == required` (the mover). Software traversal only.
+
+    Raises:
+      ValueError: a table of another length, type, layout or device; a camera or world out of
+        range; max_dist not positive and finite; another traversal than the software one.
+    """
+    if self._backend.name != "software":
+      raise ValueError(
+        f'nearest_owners runs on the software traversal, this renderer uses "{self._backend.name}": '
+        'set performance.traversal="software"'
+      )
+    wf, ctx, frame = self._prepare_query_frame("nearest_owners", sim)
+    return queries.nearest_owners_batched(
+      wf,
+      ctx,
+      frame,
+      ident,
+      role,
+      rank,
+      excluded=excluded,
+      required=required,
+      camera=camera,
+      world=world,
+      max_dist=max_dist,
+    )
+
   def sample_free_space(
     self,
     centers: AnyDeviceArray | np.ndarray | Sequence[Sequence[float]] | Sequence[float] | None = None,

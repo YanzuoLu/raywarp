@@ -17,6 +17,7 @@ import warp as wp
 
 from raywarp._base.types import ShapeType
 from raywarp.core.pipeline import warmup
+from raywarp.core.pipeline.gpu_scene.gpu_scene import camera_free
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.trace.accel.bvh import SceneBvh
@@ -216,10 +217,14 @@ class OptixBackend:
 
 def _unsupported(scene: GpuScene) -> str | None:
   """None if the OptiX backend can trace the scene's rendered geometry, else what it cannot: dim-1
-  deformables (segments; surfaces are triangle GASes, `dynamic.py`) and writable meshes (their
-  BLASes are the software traversal's, `gpu_scene/dynamic_meshes.py`)."""
+  deformables (segments; surfaces are triangle GASes, `dynamic.py`); writable meshes (their
+  BLASes are the software traversal's, `gpu_scene/dynamic_meshes.py`); rendered instances unseen
+  by the camera (`types.NO_CAMERA`: its camera rays do not pass them, the software traversal's
+  do)."""
   if any(int(d) == 1 for d in scene.deformables.dim):
     return "dim-1 flex geometry"
   if scene.meshes.writable is not None:
     return "writable meshes"
+  if np.any(camera_free(scene)[scene.rendered]):
+    return "instances unseen by the camera (InstanceFlags without PRIMARY_VISIBLE)"
   return None
