@@ -56,6 +56,7 @@ if _TYPE_CHECKING:
   from raywarp.core.sensors.ultrasonic import UltrasonicSensor as UltrasonicSensor
   from raywarp.scene import Light as Light
   from raywarp.scene import Material as Material
+  from raywarp.scene import Medium as Medium
   from raywarp.scene import Scene as Scene
   from raywarp.scene import SceneBuilder as SceneBuilder
   from raywarp.scene.lighting.rig import Headlight as Headlight
@@ -83,6 +84,7 @@ _LAZY: dict[str, tuple[str, str | None]] = {
   "Light": ("raywarp.scene", "Light"),
   "Lighting": ("raywarp.scene.lighting.rig", "Lighting"),
   "Material": ("raywarp.scene", "Material"),
+  "Medium": ("raywarp.scene", "Medium"),
   "MeshLod": ("raywarp.core.pipeline.upload.options", "MeshLod"),
   "Outputs": ("raywarp.settings", "Outputs"),
   "PerWorld": ("raywarp.core.pipeline.worlds.sharing", "PerWorld"),

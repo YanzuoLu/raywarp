@@ -33,6 +33,7 @@ from raywarp.scene.lighting import checks as light_checks
 from raywarp.scene.model import checks, geometry, lights, rayw
 from raywarp.scene.model.lights import Cameras, Environments, Lights
 from raywarp.scene.model.material import Displacement, Material, OpenPbrExtras
+from raywarp.scene.model.medium import Medium
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.table import record_columns
@@ -412,6 +413,30 @@ class SceneBuilder:
       data["inst_shadow_link"] = [v & 0xFFFFFFFFFFFFFFFF for v in inst_shadow_link]
     if data:
       self.meta["light_linking"] = data
+
+  def set_world_medium(self, medium: Medium | None) -> None:
+    """Sets the homogeneous medium filling the world outside every closed solid (stored in
+    `meta`; None: vacuum). A medium that extinguishes light makes the environment behind an
+    unbounded distance of it black, as an infinite slab does."""
+    if medium is None:
+      self.meta.pop("world_medium", None)
+    else:
+      self.meta["world_medium"] = medium.as_json()  # pyrefly: ignore[bad-assignment]
+
+  def set_material_medium(self, material: MaterialId, medium: Medium | None) -> None:
+    """Sets the homogeneous medium inside the closed solids of `material` in place of its OpenPBR
+    transmission volume, e.g. a Blender volume closure (`scene.model.medium`; stored in `meta`;
+    None: the OpenPBR volume again). The upload raises unless the material is a solid
+    (transmission_weight 1, not thin-walled)."""
+    media = dict(self.meta.get("material_media") or {})  # pyrefly: ignore[no-matching-overload]
+    if medium is None:
+      media.pop(str(int(material)), None)
+    else:
+      media[str(int(material))] = medium.as_json()
+    if media:
+      self.meta["material_media"] = media  # pyrefly: ignore[bad-assignment]
+    else:
+      self.meta.pop("material_media", None)
 
   def _scene(self, images: Images, probed: Sequence[blob.Probed]) -> Scene:
     """The scene of every table (`images`: the image rows; its texel blob comes later)."""
