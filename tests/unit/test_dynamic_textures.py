@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import ctypes
+import gc
+from types import SimpleNamespace
+from typing import Final
+
 import numpy as np
 import pytest
 import warp as wp
 
 import raywarp as rw
 from raywarp._base.types import TexRole
+from raywarp.core.pipeline.textures import dynamic
+from raywarp.core.pipeline.textures import uploader as tex_uploader
 from raywarp.core.pipeline.textures.dynamic import DynamicTexture, DynamicTextureBank
+from raywarp.core.pipeline.textures.formats import level_shapes
 from raywarp.core.trace import omm_sources
 from raywarp.scene.build.builder import SceneBuilder
 from raywarp.scene.images.colorspace import ColorSpace
@@ -142,3 +150,215 @@ def test_dynamic_texture_validation_errors() -> None:
     tex.update(np.zeros((4, 4, 4), dtype=np.uint8))  # raw numpy rejected (expects wp.array or torch.Tensor)
   with pytest.raises(ValueError):
     tex.update(wp.zeros((8, 8, 4), dtype=wp.uint8, device="cpu"))
+
+
+DEVICE: Final = wp.get_device()
+CUDA: Final = pytest.mark.skipif(not DEVICE.is_cuda, reason="the texture unit's sRGB decode needs CUDA")
+WRAP: Final = (wp.TextureAddressMode.WRAP, wp.TextureAddressMode.WRAP)
+# (texture dtype, sRGB color, source dtype) of each kind of dynamic texture.
+KINDS: Final = {
+  "srgb_u8": ("uint8", True, np.uint8),
+  "data_u8": ("uint8", False, np.uint8),
+  "float16": ("float16", False, np.float16),
+  "float32": ("float32", False, np.float32),
+}
+
+
+@wp.kernel
+def _texel_centers(tex: wp.Texture2D, lod: float, out: wp.array2d[wp.vec4]) -> None:
+  """`tex` read at the centre of every texel of the mip level of `out`'s shape."""
+  y, x = wp.tid()
+  u = (wp.float32(x) + 0.5) / wp.float32(out.shape[1])
+  v = (wp.float32(y) + 0.5) / wp.float32(out.shape[0])
+  out[y, x] = wp.texture_sample(tex, wp.vec2(u, v), dtype=wp.vec4, lod=lod)
+
+
+def _srgb_decode(c: np.ndarray) -> np.ndarray:
+  x = np.clip(c, 0.0, 1.0)
+  return np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
+
+
+def _srgb_encode(x: np.ndarray) -> np.ndarray:
+  x = np.clip(x, 0.0, 1.0)
+  return np.where(x <= 0.0031308, 12.92 * x, 1.055 * x ** (1 / 2.4) - 0.055)
+
+
+def _area_mean(x: np.ndarray, w: int, h: int) -> np.ndarray:
+  """A float64 (H, W, 4) level on (h, w) texels, each the mean of the source extent it covers."""
+  for axis, n in ((0, h), (1, w)):
+    m = x.shape[axis]
+    lo = np.arange(n)[:, None] * m / n
+    k = np.arange(m)[None, :]
+    weights = np.clip(np.minimum(lo + m / n, k + 1) - np.maximum(lo, k), 0.0, None) * n / m
+    x = np.moveaxis(np.tensordot(weights, np.moveaxis(x, axis, 0), axes=1), 0, axis)
+  return x
+
+
+def _linear_levels(tex: DynamicTexture, image: np.ndarray) -> list[np.ndarray]:
+  """The linear float64 RGBA levels of `tex` after an update from (H, W, 4) `image`: 8-bit color
+  decoded, then every mip level the area mean of the one above."""
+  if image.dtype == np.uint8:
+    unit = image / 255.0
+    rgb = _srgb_decode(unit[..., :3]) if tex.srgb else unit[..., :3]
+    levels = [np.concatenate([rgb, unit[..., 3:]], axis=-1)]
+  else:
+    levels = [image.astype(np.float64)]
+  for w, h, _ in level_shapes(tex.width, tex.height)[1 : tex.num_mip_levels]:
+    levels.append(_area_mean(levels[-1], w, h))
+  return levels
+
+
+def _sample_levels(tex: DynamicTexture) -> list[np.ndarray]:
+  """Every mip level of `tex` read at its texel centres."""
+  shapes = level_shapes(tex.width, tex.height)[: tex.num_mip_levels]
+  out = []
+  for lv, (w, h, _) in enumerate(shapes):
+    res = wp.zeros((h, w), dtype=wp.vec4, device=tex.device)
+    wp.launch(_texel_centers, dim=(h, w), inputs=[tex.texture, float(lv)], outputs=[res], device=tex.device)
+    out.append(res.numpy().astype(np.float64))
+  return out
+
+
+def _assert_stored(tex: DynamicTexture, got: np.ndarray, want: np.ndarray) -> None:
+  """`got` (read) equals linear `want` once stored as `tex` stores it: 8-bit codes within one
+  code (sRGB-encoded color for an sRGB texture), float16 within one unit in the last place,
+  float32 within float32 rounding, each plus the bilinear filter's error at a texel centre
+  (1e-5 relative: the CPU sampler finds the centre in float32 on any side length)."""
+  if tex.stored_dtype == "uint8":
+    encode = _srgb_encode if tex.srgb else (lambda x: np.clip(x, 0.0, 1.0))
+    want_codes = np.rint(np.concatenate([encode(want[..., :3]), np.clip(want[..., 3:], 0.0, 1.0)], axis=-1) * 255.0)
+    got_codes = np.rint(np.concatenate([encode(got[..., :3]), got[..., 3:]], axis=-1) * 255.0)
+    assert np.abs(got_codes - want_codes).max() <= 1.0
+  elif tex.stored_dtype == "float16":
+    want16 = np.clip(want, -65504.0, 65504.0).astype(np.float16)
+    filter_error = 1e-5 * np.maximum(1.0, np.abs(want))
+    assert np.all(np.abs(got - want16) <= np.spacing(np.abs(want16)).astype(np.float64) + filter_error)
+  else:
+    np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("mipmaps", [True, False])
+@pytest.mark.parametrize("shape", [(1, 1), (13, 37), (64, 64)])
+@pytest.mark.parametrize("kind", list(KINDS))
+def test_dynamic_texture_reads_each_frame_and_its_linear_mips(kind: str, shape: tuple[int, int], mipmaps: bool) -> None:
+  """Every level of a dynamic texture reads its last update's image, filtered in linear values
+  (area means on odd sides) and stored as the texture stores it, through in-order, repeated and
+  reversed updates on one texture handle (8-bit sRGB color is decoded by the texture unit on
+  CUDA, stored as linear float16 elsewhere)."""
+  dtype, srgb, source = KINDS[kind]
+  h, w = shape
+  rng = np.random.default_rng(5)
+  if source == np.uint8:
+    frames = [rng.integers(0, 256, (h, w, 4), dtype=np.uint8) for _ in range(3)]
+  else:
+    frames = [rng.uniform(0.0, 4.0, (h, w, 4)).astype(source) for _ in range(3)]
+  tex = DynamicTexture(w, h, dtype=dtype, srgb=srgb, mipmaps=mipmaps, device=DEVICE)
+  assert tex.texture.device == DEVICE
+  assert tex.num_mip_levels == (len(level_shapes(w, h)) if mipmaps else 1)
+  handle, mips = tex.tex_handle, tex.mip_handles
+  for i in (0, 1, 2, 2, 1, 0):
+    tex.update(wp.array(frames[i], device=DEVICE))
+    for got, want in zip(_sample_levels(tex), _linear_levels(tex, frames[i]), strict=True):
+      _assert_stored(tex, got, want)
+    assert tex.tex_handle == handle and tex.mip_handles == mips
+
+
+class _FakeCudaDriver:
+  """The CUDA driver calls of an 8-bit sRGB `MipTexture2D`, recorded without a GPU."""
+
+  def __init__(self) -> None:
+    self.calls: list[str] = []
+
+  def _out(self, name: str, out_ptr: object, value: int) -> int:
+    self.calls.append(name)
+    out_ptr._obj.value = value  # type: ignore[attr-defined]  # ctypes.byref of the handle
+    return 0
+
+  def cuMipmappedArrayCreate(self, out_ptr: object, _desc: object, _nlevel: int) -> int:
+    return self._out("cuMipmappedArrayCreate", out_ptr, 0x1000)
+
+  def cuArray3DCreate_v2(self, out_ptr: object, _desc: object) -> int:
+    return self._out("cuArray3DCreate_v2", out_ptr, 0x1000)
+
+  def cuMipmappedArrayGetLevel(self, out_ptr: object, _arr: object, level: int) -> int:
+    return self._out("cuMipmappedArrayGetLevel", out_ptr, 0x2000 + level)
+
+  def cuMemcpy2DAsync_v2(self, _cp: object, _stream: object) -> int:
+    self.calls.append("cuMemcpy2DAsync_v2")
+    return 0
+
+  def cuTexObjectCreate(self, out_ptr: object, _res: object, _tex: object, _view: object) -> int:
+    return self._out("cuTexObjectCreate", out_ptr, 0x9000)
+
+  def cuTexObjectDestroy(self, _handle: object) -> int:
+    self.calls.append("cuTexObjectDestroy")
+    return 0
+
+  def cuMipmappedArrayDestroy(self, _handle: object) -> int:
+    self.calls.append("cuMipmappedArrayDestroy")
+    return 0
+
+  def cuArrayDestroy(self, _handle: object) -> int:
+    self.calls.append("cuArrayDestroy")
+    return 0
+
+
+class _Guard:
+  """A device's `context_guard`, counting its entries."""
+
+  def __init__(self) -> None:
+    self.entered = 0
+
+  def __enter__(self) -> None:
+    self.entered += 1
+
+  def __exit__(self, *_: object) -> None:
+    return None
+
+
+@pytest.mark.parametrize(("width", "height", "arrays"), [(5, 3, (0x3000, 0x3001, 0x3002)), (1, 1, (0x1000,))])
+def test_cuda_srgb8_dynamic_texture_has_warps_texture_fields(
+  monkeypatch: pytest.MonkeyPatch, width: int, height: int, arrays: tuple[int, ...]
+) -> None:
+  """The 8-bit sRGB texture a CUDA `DynamicTexture` allocates (made through the CUDA driver, not
+  Warp's constructor) has every field Warp's constructor sets, the public `device` included: the
+  dynamic texture finds its level arrays through them, and its destructor enters that device's
+  context."""
+  driver = _FakeCudaDriver()
+  guard = _Guard()
+  device = SimpleNamespace(is_cuda=True, context=ctypes.c_void_p(0x77), context_guard=guard)
+  core = SimpleNamespace(wp_texture_get_mip_level_array_device=lambda _ctx, _arr, level: 0x3000 + level)
+  monkeypatch.setattr(tex_uploader, "_driver", lambda: driver)
+  monkeypatch.setattr(tex_uploader, "stream_handle", lambda _stream: 0)
+  monkeypatch.setattr(wp, "get_stream", lambda _device: None)
+  monkeypatch.setattr(dynamic, "warp_runtime", lambda **_: SimpleNamespace(core=core))
+  tex = dynamic._allocate_texture(width, height, stored="uint8", srgb8=True, mipmaps=True, address=WRAP, device=device)  # type: ignore[arg-type]  # a fake CUDA device
+  assert driver.calls.count("cuTexObjectCreate") == 1
+  warp_fields = set(vars(wp.Texture2D(np.zeros((2, 2, 4), np.uint8), device="cpu")))
+  assert warp_fields <= set(vars(tex)), sorted(warp_fields - set(vars(tex)))
+  assert tex.device is device
+  assert dynamic._cache_mip_handles(tex) == arrays
+  entered = guard.entered
+  tex.__del__()
+  assert guard.entered == entered + 1
+  assert "cuTexObjectDestroy" in driver.calls
+
+
+@CUDA
+def test_cuda_dynamic_textures_are_freed() -> None:
+  """Dropping dynamic textures frees their device memory (texture arrays and staging levels),
+  8-bit sRGB ones included: making and dropping them again does not grow the device's use."""
+
+  def cycle() -> None:
+    texs = [DynamicTexture(512, 512, dtype=dtype, srgb=srgb, device=DEVICE) for dtype, srgb, _ in KINDS.values()]
+    for tex in texs:
+      tex.update(wp.zeros((512, 512, 4), dtype=wp.uint8, device=DEVICE))
+    del texs, tex
+    gc.collect()
+    wp.synchronize_device(DEVICE)
+
+  cycle()
+  free = DEVICE.free_memory
+  for _ in range(4):
+    cycle()
+  assert free - DEVICE.free_memory < 8 << 20

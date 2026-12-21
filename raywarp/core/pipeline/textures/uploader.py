@@ -201,7 +201,9 @@ class MipTexture2D(wp.Texture2D):
 
   def _init_cuda_srgb8(self, levels: Sequence[HostLevel], *, address: Address, device: wp.Device) -> None:
     """Allocates a CUDA array / mipmapped array, queues async mip copies, and creates the sRGB
-    `CUtexObject` ONCE with `CU_TRSF_SRGB` (skipping Warp's linear create + destroy churn)."""
+    `CUtexObject` ONCE with `CU_TRSF_SRGB` (skipping Warp's linear create + destroy churn). Sets
+    every field Warp's own constructor sets (the public `device` included), so the texture reads
+    like any `wp.Texture2D` (`DynamicTexture`)."""
     base = levels[0]
     shape = tuple(int(s) for s in base.shape)
     height, width, channels = shape[0], shape[1], shape[2]
@@ -226,11 +228,12 @@ class MipTexture2D(wp.Texture2D):
     self._num_mip_levels = nlevel
     self._is_mipmapped = is_mipmapped
     self._mip_shapes = shapes
-    self._device = device
+    self.device = device
     self._runtime = None
     self._tex_handle = 0
     self._array_handle = 0
     self._surface_handle = 0
+    self._surface_access = False
     self._array_owner = False
     self._host_ptr = 0
     self._mip_host_ptrs = []
@@ -275,7 +278,7 @@ class MipTexture2D(wp.Texture2D):
     self._array_handle = 0
     try:
       lib = _driver()
-      with self._device.context_guard:
+      with self.device.context_guard:
         if tex:
           lib.cuTexObjectDestroy(ctypes.c_uint64(tex))
         if arr:
