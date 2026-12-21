@@ -14,7 +14,7 @@ from typing import NamedTuple, final
 
 import warp as wp
 
-from raywarp._base.types import TWO_SIDED
+from raywarp._base.types import TWO_SIDED, ShapeType
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import PLANES_NONE
 from raywarp.core.kernels.abi.rays import (
@@ -34,14 +34,28 @@ from raywarp.core.kernels.abi.rays import (
   instance_pose,
   new_ray,
   no_hit,
+  offset_floor,
+  ray_offset,
   widen,
   world_transmit,
   world_twosided,
 )
 from raywarp.core.kernels.abi.tables import batched, instance_rgba, instance_visible
 from raywarp.core.kernels.generic import compiled_out, device_generic, specialize
+from raywarp.core.kernels.medium import (
+  ERROR_SHADOW_EVENTS,
+  MediaView,
+  cross,
+  fresnel_dielectric,
+  interface_at,
+  report,
+  segment_transmittance,
+  shell_hit,
+  top_medium,
+)
+from raywarp.core.shade.lights.bvh import LightExtras, shadow_linked
 from raywarp.core.trace.accel import cutout, nodes
-from raywarp.core.trace.accel.cast import make_cast_ray, make_shadow_cast
+from raywarp.core.trace.accel.cast import make_cast_ray, make_caster_pass, make_shadow_cast
 from raywarp.core.trace.accel.instances import BvhTrees, CutAway, closer, culled
 from raywarp.core.trace.accel.ordered import make_ordered_cast
 from raywarp.core.trace.accel.primitives import RAY_TOL_REL, ray_plane
@@ -519,13 +533,16 @@ def make_shadow(
   bound: int = 0,
   world_optics: bool = False,
   switch_translucent: bool = False,
+  shells: bool = False,
 ):
   """trace_shadow(geo, worldid, origin, direction, max_dist) -> a shadow ray's RGB transmittance
   through translucent casters (0: blocked; culling as the occlusion query: `cull_backfaces`,
   `two_sided` instances never): the planes (a translucent one multiplies, an opaque one blocks),
   then one any-hit walk whose translucent candidates multiply theirs in (`cast.make_shadow_cast`),
   as the OptiX shadow trace does (`trace/optix/device/trace.make_shadow`); `bound`, `world_optics`:
-  as `make_trace`'s."""
+  as `make_trace`'s. `shells`: trace_shadow(geo, worldid, origin, direction, max_dist, media,
+  extras, li), the BVH instances' part only, passing those bounding a medium and those unlinked
+  from light `li` (`cast.make_shadow_cast`'s `shells`; the planes are `make_ordered_shadow`'s)."""
   cut_away = _cut_away(types, trees, alpha, bound)
   two_sided = two_sided and cull_backfaces
   bvh = _bvh_trees(trees)
@@ -537,6 +554,7 @@ def make_shadow(
     bound=bound,
     world_optics=world_optics,
     switch_translucent=switch_translucent,
+    shells=shells,
   )
   planes = _planes(
     trees,
@@ -570,7 +588,163 @@ def make_shadow(
         return t
     return wp.cw_mul(t, cast_shadow(geo, worldid, new_ray(origin, direction, max_dist, culls(geo.rt.flags))))
 
+  @wp.func
+  @device_generic
+  def trace_shadow_media[G: SoftwareFields](
+    # In:
+    geo: G,
+    worldid: int,
+    origin: wp.vec3,
+    direction: wp.vec3,
+    max_dist: float,
+    media: MediaView,
+    extras: wp.array1d[LightExtras],
+    li: int,
+  ) -> wp.vec3:
+    """The transmittance along a shadow ray before `max_dist` through the BVH instances but those
+    bounding a medium or unlinked from light `li` (see `make_shadow`)."""
+    return cast_shadow(geo, worldid, new_ray(origin, direction, max_dist, culls(geo.rt.flags)), media, extras, li)
+
+  if shells:
+    return trace_shadow_media
   return trace_shadow
+
+
+@specialize
+def make_ordered_shadow(  # noqa: C901 (one walk through planes, shells and their interfaces)
+  *,
+  types: tuple[int, ...],
+  trees: Trees,
+  cull_backfaces: bool,
+  two_sided: bool,
+  ordered: bool,
+  alpha: AlphaTest | None = None,
+  switches: int = 0,
+  bound: int = 0,
+  world_optics: bool = False,
+  switch_translucent: bool = False,
+):
+  """ordered_shadow(geo, worldid, origin, direction, max_dist, media, lane, size, pixel, extras,
+  li, opaque) -> a shadow ray toward light row `li`'s RGB transmittance through the media it
+  crosses, for a scene with medium shells or a world medium (`kernels/medium.py`); `opaque`: every
+  caster blocks (translucent shadows off) and only the media the ray travels in absorb.
+
+  The BVH casters bounding no medium pass as in `make_shadow` (one any-hit walk, each instance
+  once; an opaque one blocks): culling, cut-outs, two-sided and no-shadow instances and the
+  world's optics as there. Every instance unlinked from `li` (`extras`' shadow links,
+  `bvh.shadow_linked`; li < 0: none) passes. The planes and shells are walked nearest first
+  (`make_trace`'s closest hit, `ordered` as there; a plane passes its shadow transmittance, as
+  `make_shadow`'s) from the stack of shadow lane `lane` (its `size` entries, filled by
+  `kernels.medium.start_shadow`): each segment, the first and the last to `max_dist` included,
+  passes exp(-(sigma_a + sigma_s) t) of the medium on top over its true length t (the offset past
+  a boundary only moves the next query's origin); a real interface passes 1 - F of the
+  unpolarised Fresnel reflectance between the indices on its sides (total internal reflection
+  blocks: the straight connection to the light carries nothing); a false one (a lower-priority
+  shell inside another) only updates the stack. More boundary events than `media.guard` fail the
+  frame (`kernels.medium.report`, pixel `pixel`) and block.
+  """
+  rest = make_shadow(
+    types=types,
+    trees=trees,
+    cull_backfaces=cull_backfaces,
+    two_sided=two_sided,
+    alpha=alpha,
+    switches=switches,
+    bound=bound,
+    world_optics=world_optics,
+    switch_translucent=switch_translucent,
+    shells=True,
+  )
+  closest, _ = make_trace(
+    types=types,
+    cull_backfaces=cull_backfaces,
+    ordered=ordered,
+    trees=trees,
+    two_sided=two_sided,
+    alpha=alpha,
+    switches=switches,
+    bound=bound,
+    world_optics=world_optics,
+  )
+  plane_pass = make_caster_pass(world_optics=world_optics, switch_translucent=switch_translucent)
+
+  @wp.func
+  @device_generic
+  def ordered_shadow[G: SoftwareFields](  # noqa: C901 (the walk's events: planes, shells, interfaces, the guard)
+    # In:
+    geo: G,
+    worldid: int,
+    origin: wp.vec3,
+    direction: wp.vec3,
+    max_dist: float,
+    media: MediaView,
+    lane: int,
+    size: int,
+    pixel: int,
+    extras: wp.array1d[LightExtras],
+    li: int,
+    opaque: bool,
+  ) -> wp.vec3:
+    """The transmittance along a shadow ray through its media before `max_dist` (see
+    `make_ordered_shadow`)."""
+    t = wp.vec3(1.0)
+    if not opaque:
+      t = rest(geo, worldid, origin, direction, max_dist, media, extras, li)
+      if wp.max(t[0], wp.max(t[1], t[2])) <= 0.0:
+        return wp.vec3(0.0)
+    table = media.table
+    n = size
+    travelled = float(0.0)
+    events = int(0)
+    step = float(0.0)
+    while travelled < max_dist:
+      # The next query starts `step` past the last boundary; the segment keeps it.
+      start = travelled + step
+      hit = no_hit(0.0)
+      if start < max_dist:
+        hit = closest(geo, worldid, origin + direction * start, direction, max_dist - start)
+      end = max_dist
+      if hit.instance_id != -1:
+        end = start + hit.dist
+      t = wp.cw_mul(t, segment_transmittance(table, top_medium(table, media.shadow, n, lane), end - travelled))
+      if hit.instance_id == -1:
+        break
+      travelled = end
+      point = origin + direction * end
+      step = ray_offset(point, offset_floor(geo, hit.instance_id))
+      gi = hit.instance_id
+      if not casts_shadow(geo, gi):
+        continue
+      if li >= 0 and extras.shape[0] > 0 and not shadow_linked(extras[0], li, gi):
+        continue
+      if opaque:
+        return wp.vec3(0.0)
+      if gi >= 0 and geo.instance_type[gi] == int(ShapeType.PLANE):
+        passed = plane_pass(geo, worldid, hit)
+        if wp.max(passed[0], wp.max(passed[1], passed[2])) <= 0.0:
+          return wp.vec3(0.0)
+        t = wp.cw_mul(t, passed)
+        continue
+      sm = shell_hit(table, media.shells, geo, worldid, gi, hit.face_id)
+      if sm[0] < 0:
+        continue
+      events += 1
+      if events > media.guard:
+        report(media, wp.static(ERROR_SHADOW_EVENTS), worldid, pixel, -1, -1, sm[0], events, lane, max_dist - end)
+        return wp.vec3(0.0)
+      ior = table.ior[sm[1]]
+      it = interface_at(table, media.shells, media.shadow, n, lane, sm[0], sm[1], ior, hit.normal, direction)
+      if it.real:
+        f = fresnel_dielectric(wp.dot(hit.normal, direction), it.n1, it.n2)
+        if f >= 1.0:
+          return wp.vec3(0.0)
+        t = t * (1.0 - f)
+      n = cross(table, media.shadow, n, lane, sm[0], sm[1], -1, ior, it)
+      if wp.max(t[0], wp.max(t[1], t[2])) <= 0.0:
+        return wp.vec3(0.0)
+    return t
+
+  return ordered_shadow
 
 
 def software_tracer(f: TraceFeatures, *, cull: bool) -> Tracer:

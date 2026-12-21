@@ -62,11 +62,13 @@ from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.display import coverage as display_coverage
 from raywarp.core.kernels.display import inline_exposure, store_hdr, write_display
 from raywarp.core.kernels.generic import concrete
+from raywarp.core.kernels.medium import MediaView, start_shadow
 from raywarp.core.kernels.surface import coat_emission
 from raywarp.core.kernels.wf_common import (
   CAM_DISTORTION,
   CAM_PINHOLE,
   CL_FLAG_UNCULLED,
+  EV_VALID,
   FLAG_SHIFT,
   SH_FLAG_BUDGET,
   SH_FLAG_DIRECT,
@@ -75,6 +77,11 @@ from raywarp.core.kernels.wf_common import (
   SH_FLAG_SOFT,
   SH_FLAG_TINTED,
   SH_FLAG_TRANSLUCENT,
+  START_MEDIUM,
+  START_NORMAL,
+  START_PIXEL,
+  START_SHELL,
+  START_SIZE,
   THIN_ALPHA_CUTOUT,
   THIN_BAKE_MASK,
   THIN_CENTRED_FIRST,
@@ -83,8 +90,10 @@ from raywarp.core.kernels.wf_common import (
   WAVEFRONT_FAST_FEATURES,
   WF_MODULE_OPTIONS,
   WORLD_MASK,
+  BoundedShadowBatch,
   ClosestBatch,
   ShadowBatch,
+  ShadowStarts,
   VisBuffer,
   WavefrontChunk,
   WavefrontGeo,
@@ -93,6 +102,9 @@ from raywarp.core.kernels.wf_common import (
   _finite_shadow_ray,
   _scatter_soft_shadow_hit,
   encode_vis_hit,
+  event_word,
+  slot_direction,
+  slot_light,
 )
 from raywarp.core.kernels.wf_common import (
   wf_atomic_add_f32 as _atomic_add_f32,
@@ -626,6 +638,111 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
   return sw_trace_shadow_batch
 
 
+@functools.cache
+def _make_ordered_shadow_kernel(alpha_cutout: bool, world_optics: bool = False) -> wp.Kernel:
+  """Builds the transport's shadow kernel (`trace_ordered_batch`) for `(alpha_cutout,
+  world_optics)`: one thread per lane walks its window's shadow rays in turn through
+  `query.make_ordered_shadow` and merges each as `_make_shadow_kernel` does."""
+  _SW_THIN_COMPILE_COUNT[0] += 1
+  alpha = AlphaTest(live_uv=True, world_uv=True) if alpha_cutout else None
+  closest_fn, _any_fn = query.make_trace(
+    types=_ALL_SHAPE_TYPES,
+    cull_backfaces=True,
+    ordered=False,
+    trees=_UNIVERSAL_TREES,
+    two_sided=True,
+    alpha=alpha,
+    switches=toggles.BACKFACE_CULLING,
+    bound=_UNIVERSAL_BOUND,
+    world_optics=world_optics,
+  )
+  closest_hit = query.widen(closest_fn)
+  ordered_shadow = query.make_ordered_shadow(
+    types=_ALL_SHAPE_TYPES,
+    trees=_UNIVERSAL_TREES,
+    cull_backfaces=True,
+    two_sided=True,
+    ordered=False,
+    alpha=alpha,
+    switches=toggles.BACKFACE_CULLING,
+    bound=_UNIVERSAL_BOUND,
+    world_optics=world_optics,
+  )
+
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    grid_stride=False,
+    module_options=_sw_module_options(),
+  )
+  @concrete(geo=_LIVE_SW_GEO)
+  def sw_trace_ordered_batch(
+    geo: SoftwareGeometry,
+    lit: Lights,
+    sq: BoundedShadowBatch,
+    media: MediaView,
+    starts: ShadowStarts,
+    start_offset: int,
+    nlane: int,
+  ):
+    """The shadow rays of lane `start_offset + tid` in its window, one after another."""
+    lane = start_offset + wp.tid()
+    if lane >= nlane:
+      return
+    valid = sq.words[event_word(sq, lane, wp.static(EV_VALID))]
+    if valid <= 0:
+      return
+    col = starts.base + lane
+    size = starts.words[col + wp.static(START_SIZE) * starts.lanes]
+    shell = starts.words[col + wp.static(START_SHELL) * starts.lanes]
+    side_medium = starts.words[col + wp.static(START_MEDIUM) * starts.lanes]
+    nc = col + wp.static(START_NORMAL) * starts.lanes
+    side_normal = wp.vec3(starts.reals[nc], starts.reals[nc + starts.lanes], starts.reals[nc + 2 * starts.lanes])
+    pixel = starts.words[col + wp.static(START_PIXEL) * starts.lanes]
+    for j in range(valid):
+      i = lane * sq.width + j
+      r0 = sq.ray0[i]
+      max_dist = r0[3]
+      if max_dist <= 0.0:
+        continue
+      origin = wp.vec3(r0[0], r0[1], r0[2])
+      weight = sq.weight[i]
+      meta = sq.meta[i]
+      wf = meta[0]
+      worldid = wf & wp.static(WORLD_MASK)
+      flags = (wf >> wp.static(FLAG_SHIFT)) & 0xFF
+      dst = meta[1]
+      direction = slot_direction(sq, i)
+      n = start_shadow(media, size, lane, lane, shell, side_medium, side_normal, direction)
+      opaque = (flags & wp.static(SH_FLAG_TRANSLUCENT)) == 0
+      t = ordered_shadow(
+        geo, worldid, origin, direction, max_dist, media, lane, n, pixel, lit.extras, slot_light(sq, i), opaque
+      )
+      vis = t if opaque or (flags & wp.static(SH_FLAG_TINTED)) != 0 else wp.vec3(t[0])
+      if (flags & wp.static(SH_FLAG_SOFT)) != 0:
+        t_blk = float(-1.0)
+        if wp.max(vis[0], wp.max(vis[1], vis[2])) <= 0.001:
+          hb = closest_hit(geo, worldid, origin, direction, max_dist)
+          if hb.instance_id != -1:
+            if hb.instance_id == wp.static(FLEX_HIT) or (geo.instance_twosided[hb.instance_id] & wp.static(NO_SHADOW)) == 0:
+              t_blk = hb.dist
+        _scatter_soft_shadow_hit(sq, i, weight, vis, t_blk)
+      if vis[0] != 0.0 or vis[1] != 0.0 or vis[2] != 0.0:
+        contrib = wp.cw_mul(weight, vis)
+        if (flags & wp.static(SH_FLAG_BUDGET)) != 0:
+          _atomic_add_vec3(sq.budget_vis, dst, contrib)
+        elif (flags & wp.static(SH_FLAG_SHADOW_AOV)) != 0:
+          _atomic_add_f32(sq.shadow_aov, dst, (contrib[0] + contrib[1] + contrib[2]) * wp.static(1.0 / 3.0))
+        else:
+          _atomic_add_vec3(sq.accum_hdr, dst, contrib)
+          if (flags & wp.static(SH_FLAG_DIRECT)) != 0:
+            _atomic_add_vec3(sq.accum_direct, dst, contrib)
+          if (flags & wp.static(SH_FLAG_INDIRECT)) != 0:
+            _atomic_add_vec3(sq.accum_indirect, dst, contrib)
+
+  return sw_trace_ordered_batch
+
+
 def _build_universal_sw_geo(
   ctx: FrameContext,
   frame: Frame,
@@ -876,6 +993,36 @@ class SoftwareThinTracer:
         inputs=[sw_geo, sq, direct_i, 0, launch_n],
         block_dim=SW_THIN_BLOCK_DIM,
         device=self.device,
+      )
+
+  def trace_ordered_batch(
+    self,
+    ctx: FrameContext,
+    frame: Frame,
+    lit: Lights,
+    sq: BoundedShadowBatch,
+    media: MediaView,
+    starts: ShadowStarts,
+    nlane: int,
+    *,
+    alpha_cutout: bool,
+    cull: bool,
+  ) -> None:
+    """Traces the current window of every one of the `nlane` transport lanes' shadow rays in `sq`
+    (`_make_ordered_shadow_kernel`): each lane's in emission order, the lanes in parallel."""
+    if nlane <= 0:
+      return
+    k = _make_ordered_shadow_kernel(alpha_cutout, ctx.effective.world_optics)
+    sw_geo = self._sw_geo(ctx, frame, bake=False, cull=cull)
+    if self._use_bands():
+
+      def _band(a: int, b: int) -> None:
+        wp.launch(k, dim=b - a, inputs=[sw_geo, lit, sq, media, starts, a, nlane], device=self.device)
+
+      launch_bands(k.module, device=self.device, n=nlane, launch=_band, min_band=_SW_CPU_BAND, per_core=_SW_CPU_BANDS_PER_CORE)
+    else:
+      wp.launch(
+        k, dim=nlane, inputs=[sw_geo, lit, sq, media, starts, 0, nlane], block_dim=SW_THIN_BLOCK_DIM, device=self.device
       )
 
   def close(self) -> None:
