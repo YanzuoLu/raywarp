@@ -18,6 +18,10 @@ What is checked is what can reach an image, nothing more:
 `DEPENDENT` inputs only shape the lobe of an `UNSUPPORTED` one (a film's thickness, a scattering
 direction); they are never refused on their own. A change that renders an input removes its entry
 together with a test of the image it renders; a variant still without shading keeps an entry.
+
+A caller whose materials take inputs from elsewhere than their own fields (another table that drives
+them) resolves those uses itself and hands them over as `InputUse` rows (`MaterialUse.resolved`, a
+host snapshot): a material with rows is checked by its rows alone, the others by their fields.
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ import dataclasses
 import itertools
 import operator
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
-from typing import Final, final
+from typing import Final, NoReturn, final
 
 import numpy as np
 
@@ -68,6 +72,33 @@ class Unsupported:
   gates: tuple[str, ...]
   reason: str
   fix: str
+
+
+@final
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class InputUse:
+  """One use of an unsupported input that a caller resolved for a material (`MaterialUse.resolved`).
+
+  Attributes:
+    rule: the input without shading (its field, reason and fix; any `Unsupported`, not only one of
+      `UNSUPPORTED`).
+    pending: the gates of `rule` still closed, which only a declared writer (`GATE_WRITERS`) can
+      open; empty: active now.
+    detail: where the use comes from, named in the error (not part of the decision).
+
+  Raises:
+    ValueError: for a pending gate that is not one of `rule.gates`.
+  """
+
+  rule: Unsupported
+  pending: tuple[str, ...] = ()
+  detail: str = ""
+
+  def __post_init__(self) -> None:
+    """Checks that the pending gates are gates of the rule."""
+    extra = [g for g in self.pending if g not in self.rule.gates]
+    if extra:
+      raise ValueError(f"InputUse of {self.rule.field}: pending gates {extra} are not among its gates {self.rule.gates}")
 
 
 # The inputs refused while active, in the order the errors name them.
@@ -178,6 +209,8 @@ class MaterialUse:
     gates: gate input -> (m,) the materials whose value is > 0.
     instances: (n,) the instances' names (prim paths, "instance <i>" without one).
     instance_material: (n,) each instance's material (-1: none).
+    resolved: material -> its uses resolved by the caller, in the order they are checked; such a
+      material's `sets` are not read (an empty tuple: nothing to refuse).
   """
 
   materials: tuple[str, ...] = ()
@@ -185,6 +218,7 @@ class MaterialUse:
   gates: Mapping[str, Column[np.bool_]] = dataclasses.field(default_factory=dict)
   instances: tuple[str, ...] = ()
   instance_material: Column[np.int32] = dataclasses.field(default_factory=lambda: np.zeros(0, np.int32))
+  resolved: Mapping[int, tuple[InputUse, ...]] = dataclasses.field(default_factory=dict)
 
   @staticmethod
   def of(mats: Materials, extras: MaterialExtras, instances: Sequence[str], instance_material: Iterable[int]) -> MaterialUse:
@@ -212,7 +246,8 @@ class MaterialUse:
     """Raises `UnsupportedInputError` for the first active `UNSUPPORTED` input of a material an
     instance can show: the instances' materials in instance order (every material, on the first
     instance, when a `dynamic` field selects materials), then the `deformables`' materials, each
-    material's inputs in `UNSUPPORTED` order.
+    material's inputs in `UNSUPPORTED` order. A material in `resolved` is checked by its rows in
+    order instead: a row is active once each of its pending gates is written by a `dynamic` field.
 
     Args:
       dynamic: the per-world fields and binding slots written after the upload (qualified names):
@@ -222,7 +257,7 @@ class MaterialUse:
     Raises:
       UnsupportedInputError: for an active input, with the instance, the material and the input.
     """
-    if not self.sets:
+    if not self.sets and not self.resolved:
       return
     written = set(dynamic)
     opened = frozenset(g for g, fields in GATE_WRITERS.items() if written & fields)
@@ -237,16 +272,29 @@ class MaterialUse:
     for instance, k in itertools.chain(shown, flex):
       if not 0 <= k < len(self.materials):
         continue
+      if k in self.resolved:
+        for use in self.resolved[k]:
+          if all(g in opened for g in use.pending):
+            _refuse(instance, self.materials[k], use.rule, [f"{g} written per world" for g in use.pending], via, use.detail)
+        continue
       for u in UNSUPPORTED:
         if u.field in self.sets and self.sets[u.field][k] and all(g in opened or self.gates[g][k] for g in u.gates):
-          on = [f"{g} written per world" if g in opened else f"{g} > 0" for g in u.gates]
-          gates = f" with {' and '.join(on)}" if on else ""
-          raise UnsupportedInputError(
-            instance=instance,
-            material=self.materials[k],
-            field=u.field,
-            message=(
-              f"{instance}: material {self.materials[k]!r} sets {u.field}{gates}{via}; raywarp does not render "
-              f"it ({u.reason}). Fix: {u.fix}"
-            ),
+          _refuse(
+            instance, self.materials[k], u, [f"{g} written per world" if g in opened else f"{g} > 0" for g in u.gates], via
           )
+
+
+def _refuse(instance: str, material: str, rule: Unsupported, gates: Sequence[str], via: str, detail: str = "") -> NoReturn:
+  """Raises the `UnsupportedInputError` of `rule` on `material` shown by `instance`, naming the open
+  `gates`, how the material is reached (`via`) and where the use comes from (`detail`)."""
+  on = f" with {' and '.join(gates)}" if gates else ""
+  source = f" [{detail}]" if detail else ""
+  raise UnsupportedInputError(
+    instance=instance,
+    material=material,
+    field=rule.field,
+    message=(
+      f"{instance}: material {material!r} sets {rule.field}{on}{via}{source}; raywarp does not render it "
+      f"({rule.reason}). Fix: {rule.fix}"
+    ),
+  )

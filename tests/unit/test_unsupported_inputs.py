@@ -11,7 +11,15 @@ import raywarp as rw
 from raywarp.scene.model.material import INPUTS
 from raywarp.scene.model.openpbr import COVERAGE, Status
 from raywarp.scene.model.types import InstanceFlags
-from raywarp.scene.model.unsupported import DEPENDENT, UNSUPPORTED, UnsupportedInputError
+from raywarp.scene.model.unsupported import (
+  DEPENDENT,
+  GATE_WRITERS,
+  UNSUPPORTED,
+  InputUse,
+  MaterialUse,
+  Unsupported,
+  UnsupportedInputError,
+)
 
 E = rw.scene.OpenPbrExtras
 
@@ -182,3 +190,96 @@ def test_a_scene_without_materials_passes():
   b = rw.SceneBuilder()
   b.add_instance("sphere", size=(0.4, 0.0, 0.0), xform=_at(0.4), path="/World/bare")
   rw.upload(b.build(), "cpu").material_use.check(dynamic={"instance.material", "material.coat_weight"})
+
+
+# Uses a caller resolved itself (`MaterialUse.resolved`): hand-made rows on a hand-made record.
+COAT_RULE = Unsupported(field="graph coat input", gates=("coat_weight",), reason="not wired", fix="disconnect it")
+FREE_RULE = Unsupported(field="graph film input", gates=(), reason="not wired yet", fix="disconnect it")
+
+
+def _use(
+  *rows: dict[int, tuple[InputUse, ...]], shown: tuple[int, ...] = (0,), sets: dict[str, list[bool]] | None = None
+) -> MaterialUse:
+  """Three materials a, b, c (`sets`: their own fields), instances /i<k> showing `shown`, `rows` as
+  `resolved`."""
+  resolved = rows[0] if rows else {}
+  fields = {k: np.array(v) for k, v in (sets or {}).items()}
+  return MaterialUse(
+    materials=("a", "b", "c"),
+    sets=fields,
+    gates={g: np.array([True, True, True]) for u in UNSUPPORTED if u.field in fields for g in u.gates},
+    instances=tuple(f"/i{k}" for k in range(len(shown))),
+    instance_material=np.array(shown, np.int32),
+    resolved=resolved,
+  )
+
+
+def test_a_resolved_use_is_refused_without_any_field_set():
+  use = _use({0: (InputUse(rule=FREE_RULE, detail="node 3"),)})
+  with pytest.raises(UnsupportedInputError) as caught:
+    use.check()
+  assert (caught.value.instance, caught.value.material, caught.value.field) == ("/i0", "a", "graph film input")
+  assert str(caught.value) == (
+    "/i0: material 'a' sets graph film input [node 3]; raywarp does not render it (not wired yet). Fix: disconnect it"
+  )
+
+
+def test_resolved_rows_replace_the_material_fields_and_leave_the_others():
+  film = [True, False, True]
+  _use({0: ()}, sets={"thin_film_weight": film}).check()  # an empty row hides a's own fields
+  with pytest.raises(UnsupportedInputError) as caught:
+    _use({0: ()}, shown=(0, 2), sets={"thin_film_weight": film}).check()
+  assert (caught.value.instance, caught.value.material, caught.value.field) == ("/i1", "c", "thin_film_weight")
+  assert str(caught.value) == (
+    "/i1: material 'c' sets thin_film_weight; raywarp does not render it (no thin-film iridescence). "
+    "Fix: set thin_film_weight to 0 and unbind its texture"
+  )
+
+
+def test_a_closed_row_does_not_hide_the_next_row():
+  rows = {0: (InputUse(rule=COAT_RULE, pending=("coat_weight",)), InputUse(rule=FREE_RULE, detail="node 7"))}
+  with pytest.raises(UnsupportedInputError, match=r"graph film input \[node 7\]"):
+    _use(rows).check()
+
+
+def test_a_pending_gate_opens_only_with_its_writer():
+  use = _use({0: (InputUse(rule=COAT_RULE, pending=("coat_weight",), detail="node 2"),)})
+  use.check()
+  use.check(dynamic={"material.base_color", "instance.material"})
+  for writer in sorted(GATE_WRITERS["coat_weight"]):
+    with pytest.raises(UnsupportedInputError) as caught:
+      use.check(dynamic={writer})
+    assert str(caught.value) == (
+      "/i0: material 'a' sets graph coat input with coat_weight written per world [node 2]; raywarp does not render "
+      "it (not wired). Fix: disconnect it"
+    )
+
+
+def test_a_material_selector_reaches_resolved_rows_of_unused_materials():
+  use = _use({1: (InputUse(rule=FREE_RULE),)})
+  use.check()
+  with pytest.raises(UnsupportedInputError, match=r"through the per-world or binding table 'instance\.material'") as caught:
+    use.check(dynamic={"instance.material"})
+  assert (caught.value.instance, caught.value.material) == ("/i0", "b")
+
+
+def test_a_deformable_reaches_resolved_rows_without_instances():
+  use = _use({2: (InputUse(rule=FREE_RULE),)}, shown=())
+  use.check()
+  use.check(dynamic={"instance.material"})
+  with pytest.raises(UnsupportedInputError) as caught:
+    use.check(deformables=[-1, 2])
+  assert (caught.value.instance, caught.value.material) == ("deformable 1", "c")
+
+
+def test_resolved_rows_follow_the_instance_order():
+  rows = {0: (InputUse(rule=FREE_RULE, detail="first"),), 1: (InputUse(rule=FREE_RULE, detail="second"),)}
+  with pytest.raises(UnsupportedInputError, match=r"\[second\]") as caught:
+    _use(rows, shown=(1, 0)).check()
+  assert caught.value.instance == "/i0"
+  _use(rows, shown=(-1, 2)).check()
+
+
+def test_a_pending_gate_must_be_a_gate_of_its_rule():
+  with pytest.raises(ValueError, match="not among its gates"):
+    InputUse(rule=FREE_RULE, pending=("coat_weight",))
