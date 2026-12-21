@@ -799,7 +799,7 @@ class ProxySet:
     rendered = np.zeros(len(types), bool)
     rendered[np.asarray(scene.rendered, np.int64)] = True
     moving = np.asarray(layout.dynamic, bool).copy()
-    for group in ("pose", "size", "mesh"):
+    for group in ("pose", "size", "mesh", "deform"):
       moving |= np.asarray(layout.groups[group], bool)
     casts_shadow = (np.asarray(scene.instance_twosided[: len(types)], np.int64) & NO_SHADOW) == 0
     chosen = rendered & moving & casts_shadow & np.isin(types, [int(s) for s in _PROXY_SHAPES])
