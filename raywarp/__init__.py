@@ -135,3 +135,9 @@ def __getattr__(name: str) -> object:
 def __dir__() -> list[str]:
   """The module's names with the lazily imported ones (`dir(rw)`, completion; PEP 562)."""
   return sorted({*globals(), *_LAZY})
+
+
+# A kernel image named by `RAYWARP_KERNEL_IMAGE` is deployed as raywarp is imported, before any Warp
+# module can load or Warp initializes CUDA (`raywarp.core.build.kernel_cache.deploy`).
+if _os.environ.get("RAYWARP_KERNEL_IMAGE"):
+  _importlib.import_module("raywarp.core")

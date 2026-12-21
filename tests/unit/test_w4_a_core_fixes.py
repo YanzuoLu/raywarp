@@ -324,10 +324,10 @@ def test_sw_rich_uber_variant_explosion_collapsed() -> None:
   assert set(inspect.signature(rich.make_sw_fast_pbr_refl).parameters) == {"textures", "aniso"}
   assert set(inspect.signature(rich.make_sw_fast_pbr_refl_bounce).parameters) == {"textures", "glass"}
   assert set(inspect.signature(rich.make_sw_fast_pbr_glass).parameters) == {"textures"}
-  assert set(tfs._sw_aov_spec(None)) == {"aniso"}
-  assert set(tfs._sw_refl_spec(None)) == {"textures", "aniso"}
-  assert set(tfs._sw_bounce_spec(None, glass=False, use_accum=False)) == {"textures", "glass"}
-  assert set(tfs._sw_glass_spec(None)) == {"textures"}
+  keys = tfs.sw_fast_keys()
+  assert len({k.aniso for k in keys if k.mode == "aov"}) == 2
+  assert len({(k.textures, k.aniso) for k in keys if k.mode == "refl"}) == 3
+  assert len({k.textures for k in keys if k.mode == "glass"}) == 2
 
 
 def test_can_use_sw_inline_fast_rejects_temporal_compaction() -> None:
