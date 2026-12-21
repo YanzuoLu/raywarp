@@ -104,11 +104,56 @@ class BasisTraceLaunch:
   spread: float
   first: int
   nprobe: int
+  # The bake's gate flag (`volume.Gate`): no ray traced and no output written while it is 0.
+  gate: wp.array1d[int]
   # Outputs:
   basis_fixed: wp.array3d[wp.vec3]  # (nbasis, nprobe, nray)
   ray_dist: wp.array2d[float]  # (nprobe, nray)
   ray_sky: wp.array2d[float]  # (nprobe, nray)
   hits: gi_kernels.RayHits
+
+
+class _BasisWork:
+  """The arrays of a basis bake (`BasisVolume.bake`, kept for `rebake`): the trace's outputs, the
+  per-basis irradiance maps and their atlas, the rays' radiance, a `Volume` view over the maps
+  sharing the volume's distances, and the bounces' indirect light (`bounces`)."""
+
+  def __init__(self, basis: BasisVolume, vol: ProbeVolume, *, bounces: bool) -> None:
+    """Allocates the arrays of `basis` over the probes and rays of `vol`."""
+    dev = basis.device
+    nbasis, nprobe, nray = basis.nbasis, vol.nprobe, vol.rays
+    self.basis_fixed = wp.zeros((nbasis, nprobe, nray), dtype=wp.vec3, device=dev)
+    self.ray_dist = wp.full((nprobe, nray), MISS_DISTANCE, dtype=float, device=dev)
+    self.ray_sky = wp.zeros((nprobe, nray), dtype=float, device=dev)
+    self.hits = vol._hits(nprobe)  # noqa: SLF001 (the volume's ray-hit layout)
+    self.basis_irrad = wp.zeros((nbasis * nprobe, IRR_TEXELS * IRR_TEXELS), dtype=wp.vec4h, device=dev)
+    self.unfiltered = wp.empty_like(self.basis_irrad)
+    self.basis_atlas = Atlas(nbasis * nprobe, IRR_TEXELS, 4, dev)
+    self.ray_radiance = wp.zeros((nprobe, nray), dtype=wp.vec4, device=dev)
+    self.indirect = wp.empty_like(self.basis_fixed) if bounces else None
+    self.rep_all = wp.array(np.arange(nbasis).astype(np.int32), dtype=wp.int32, device=dev)
+    self.no_portals = empty_portals(dev)
+    bvol = Volume()
+    bvol.origin = vol.struct.origin
+    bvol.spacing = vol.struct.spacing
+    bvol.counts = vol.struct.counts
+    bvol.normal_bias = vol.struct.normal_bias
+    bvol.max_distance = vol.struct.max_distance
+    bvol.scale = vol.struct.scale
+    bvol.nprobe = nprobe
+    bvol.world_group = wp.zeros(1, dtype=wp.int32, device=dev)
+    bvol.irradiance = self.basis_irrad
+    bvol.distance = vol.struct.distance
+    bvol.offset = vol.struct.offset
+    bvol.active = vol.struct.active
+    bvol.irradiance_atlas = self.basis_atlas.texture
+    bvol.irradiance_tiles = self.basis_atlas.tiles
+    bvol.distance_atlas = vol.struct.distance_atlas
+    bvol.distance_tiles = vol.struct.distance_tiles
+    bvol.cube = basis.cube.struct
+    bvol.relight = vol.struct.relight
+    bvol.extras = vol.struct.extras
+    self.bvol = bvol
 
 
 def _copy_struct[S](s: S, **changes: object) -> S:
@@ -204,15 +249,16 @@ def _resample_basis_cube(
   # Data in:
   ao: wp.array4d[wp.uint8],
   # In:
+  gate: wp.array1d[int],
   nbasis: int,
   row0: int,
   # Out:
   texels: wp.array4d[wp.float16],
 ):
   """Resamples all `nbasis` basis irradiance maps into `basis_cube` sharing `vol.cube.walls` and
-  `ao`."""
+  `ao` (none while `gate[0]` is 0)."""
   k_basis, r, i = wp.tid()
-  if k_basis >= nbasis:
+  if k_basis >= nbasis or gate[0] == 0:
     return
   k, j = (row0 + r) // basis_cube.counts[1], (row0 + r) % basis_cube.counts[1]
   p = gi_kernels.texel_centre(basis_cube, i, j, k)
@@ -321,6 +367,10 @@ class BasisVolume:
     self.group_is_unit = wp.array(is_unit, dtype=wp.int32, device=self.device)
     self.authored_power = wp.zeros(nbasis, dtype=wp.vec3, device=self.device)
     self.authored_env = 1.0
+    # The unit sky the trace reads when the authored one was dark (`bake`; None: the frame's).
+    self._unit_env: wp.array[float, [int]] | None = None
+    # The bake's arrays (`_BasisWork`), kept for `rebake` (`bake(keep=True)`).
+    self._work: _BasisWork | None = None
     self.weights: wp.array[wp.vec3, [int, int]] = wp.ones((max(nworld, 1), nbasis), dtype=wp.vec3, device=self.device)
     # Allocate basis CubeTexture matching `vol.cube` counts exactly and sharing `vol.cube.walls`
     # without allocating duplicate walls or AO textures.
@@ -395,7 +445,7 @@ class BasisVolume:
     if modified:
       lit.lights = wp.array(ref, dtype=Light, device=self.device)
 
-  def bake(  # noqa: PLR0915  # single-trace multi-basis bake pipeline
+  def bake(
     self,
     vol: ProbeVolume,
     inputs: ProbeInputs,
@@ -405,33 +455,72 @@ class BasisVolume:
     trace_fn: Callable[[BasisTraceLaunch, ProbeInputs, Lights], None],
     all_lights: wp.array[Light, [int, int]] | None = None,
     bounce_fn: Callable[[BasisTraceLaunch, ProbeInputs, Cube, float, wp.array3d[wp.vec3]], None] | None = None,
+    keep: bool = False,
   ) -> None:
     """Bakes all `nbasis` basis cubes in 1 shared geometry trace + `updates - 1` 0-ray bounces,
     and attaches the result to `vol.struct.extras`. With `bounce_fn` (`GiRays.retraces_bounces`)
     a bounce traces the rays again: each group's light is its traced one plus the bounce
-    `bounce_fn` adds over the cubes then baked."""
-    dev = self.device
-    nprobe = vol.nprobe
-    nray = vol.rays
-    nbasis = self.nbasis
+    `bounce_fn` adds over the cubes then baked. `keep`: the bake's arrays and the cube's staging
+    texels stay for `rebake`."""
     # Ensure directions and lobe lists are prepared.
     vol.directions(vol.always)
     # Record authored power for any aggregated groups and authored env intensity.
     lit = inputs.lights()
     self._prepare_reference_lights(lit, all_lights)
     self._record_authored(lit, env_intensity)
-    trace_inputs = inputs
+    self._unit_env = None
     if self.authored_env <= 1.0e-30:
       # Sky was dark at bake time: bake the sky basis slab at unit env_intensity = 1.0
       # so turning the sky on in other worlds or via DR scales accurately from it.
       self.authored_env = 1.0
-      unit_env = wp.ones(max(inputs.env.env_intensity.shape[0], 1), dtype=float, device=dev)
-      trace_inputs = inputs._replace(env=_copy_struct(inputs.env, env_intensity=unit_env))
+      self._unit_env = wp.ones(max(inputs.env.env_intensity.shape[0], 1), dtype=float, device=self.device)
+    self._work = _BasisWork(self, vol, bounces=bounce_fn is not None)
+    self._run(vol, inputs, lit, updates, vol.always, trace_fn, bounce_fn)
+    if not keep:
+      # Release staging arrays: keep only the GPU 3D texture + weights!
+      self._work = None
+      self.cube.release()
+    # Attach to `vol`'s `GiExtras` 1-element device array.
+    vol.attach_basis(self)
+
+  def rebake(
+    self,
+    vol: ProbeVolume,
+    inputs: ProbeInputs,
+    updates: int,
+    *,
+    gate: wp.array[int, [1]],
+    trace_fn: Callable[[BasisTraceLaunch, ProbeInputs, Lights], None],
+    bounce_fn: Callable[[BasisTraceLaunch, ProbeInputs, Cube, float, wp.array3d[wp.vec3]], None] | None = None,
+  ) -> None:
+    """`bake` again over the arrays it kept (`keep`), the authored powers and sky kept, when
+    `gate`'s flag is set: every launch tests it, the texture uploads copy what they hold (the
+    unchanged maps and staging texels otherwise). No allocation, no host read. Runs after `vol`'s
+    own gated bake, along the directions of its count then (as `bake`)."""
+    vol.directions(gate)
+    self._run(vol, inputs, inputs.lights(), updates, gate, trace_fn, bounce_fn)
+
+  def _run(  # noqa: PLR0913  # the bake's inputs, gate and ray functions
+    self,
+    vol: ProbeVolume,
+    inputs: ProbeInputs,
+    lit: Lights,
+    updates: int,
+    gate: wp.array[int, [1]],
+    trace_fn: Callable[[BasisTraceLaunch, ProbeInputs, Lights], None],
+    bounce_fn: Callable[[BasisTraceLaunch, ProbeInputs, Cube, float, wp.array3d[wp.vec3]], None] | None,
+  ) -> None:
+    """The bake's trace, bounces and cube resamples over `self._work`, gated by `gate`."""
+    work = self._work
+    assert work is not None, "a basis rebake needs a kept bake"
+    dev = self.device
+    nprobe = vol.nprobe
+    nray = vol.rays
+    nbasis = self.nbasis
+    trace_inputs = inputs
+    if self._unit_env is not None:
+      trace_inputs = inputs._replace(env=_copy_struct(inputs.env, env_intensity=self._unit_env))
     # Single shared geometry trace across all basis groups.
-    basis_fixed = wp.zeros((nbasis, nprobe, nray), dtype=wp.vec3, device=dev)
-    ray_dist = wp.full((nprobe, nray), MISS_DISTANCE, dtype=float, device=dev)
-    ray_sky = wp.zeros((nprobe, nray), dtype=float, device=dev)
-    hits = vol._hits(nprobe)
     q = BasisTraceLaunch()
     q.dirs = vol.dirs
     q.group_of = self.group_of
@@ -442,44 +531,16 @@ class BasisVolume:
     q.spread = math.sqrt(4.0 * math.pi / nray)
     q.first = 0
     q.nprobe = nprobe
-    q.basis_fixed = basis_fixed
-    q.ray_dist = ray_dist
-    q.ray_sky = ray_sky
-    q.hits = hits
+    q.gate = gate
+    q.basis_fixed = work.basis_fixed
+    q.ray_dist = work.ray_dist
+    q.ray_sky = work.ray_sky
+    q.hits = work.hits
     trace_fn(q, trace_inputs, lit)
-    # Allocate temporary per-basis probe irradiance maps & atlas.
     nirr = IRR_TEXELS * IRR_TEXELS
-    basis_irrad = wp.zeros((nbasis * nprobe, nirr), dtype=wp.vec4h, device=dev)
-    unfiltered = wp.empty_like(basis_irrad)
-    basis_atlas = Atlas(nbasis * nprobe, IRR_TEXELS, 4, dev)
-    ray_radiance = wp.zeros((nprobe, nray), dtype=wp.vec4, device=dev)
-    # Temporary Volume view pointing at the `nbasis` irradiance maps & shared distance atlas.
-    bvol = Volume()
-    bvol.origin = vol.struct.origin
-    bvol.spacing = vol.struct.spacing
-    bvol.counts = vol.struct.counts
-    bvol.normal_bias = vol.struct.normal_bias
-    bvol.max_distance = vol.struct.max_distance
-    bvol.scale = vol.struct.scale
-    bvol.nprobe = nprobe
-    bvol.world_group = wp.zeros(1, dtype=wp.int32, device=dev)
-    bvol.irradiance = basis_irrad
-    bvol.distance = vol.struct.distance
-    bvol.offset = vol.struct.offset
-    bvol.active = vol.struct.active
-    bvol.irradiance_atlas = basis_atlas.texture
-    bvol.irradiance_tiles = basis_atlas.tiles
-    bvol.distance_atlas = vol.struct.distance_atlas
-    bvol.distance_tiles = vol.struct.distance_tiles
-    bvol.cube = self.cube.struct
-    bvol.relight = vol.struct.relight
-    bvol.extras = vol.struct.extras
-
-    rep_all = wp.array(np.arange(nbasis).astype(np.int32), dtype=wp.int32, device=dev)
-    gate = vol.always
+    bvol = work.bvol
+    rep_all = work.rep_all
     runs = (gate, rep_all, nbasis)
-
-    no_portals = empty_portals(dev)
 
     def _scale_for(k_basis: int) -> float:
       # Unit-white slabs keep scale=1.0 so high EV100 exposures never underflow float16.
@@ -492,10 +553,10 @@ class BasisVolume:
         dim=(1, nprobe, nirr),
         inputs=[
           bvol,
-          ray_radiance,
-          ray_sky,
+          work.ray_radiance,
+          work.ray_sky,
           vol.irradiance_lobes,
-          no_portals,
+          work.no_portals,
           vol.dirs,
           vol.updates,
           gate,
@@ -506,20 +567,20 @@ class BasisVolume:
           0,
           0.0,
         ],
-        outputs=[basis_irrad],
+        outputs=[work.basis_irrad],
         device=dev,
       )
-      wp.copy(unfiltered, basis_irrad)
+      wp.copy(work.unfiltered, work.basis_irrad)
       wp.launch(
         gi_kernels.filter_irradiance,
         dim=(1, nprobe, nirr),
-        inputs=[bvol, unfiltered, gate, rep_all, nbasis, k_basis],
-        outputs=[basis_irrad],
+        inputs=[bvol, work.unfiltered, gate, rep_all, nbasis, k_basis],
+        outputs=[work.basis_irrad],
         device=dev,
       )
 
     def resample_all() -> None:
-      basis_atlas.refresh(basis_irrad)
+      work.basis_atlas.refresh(work.basis_irrad)
       c = self.cube.struct.counts
       staging = self.cube.staging()
 
@@ -527,7 +588,7 @@ class BasisVolume:
         wp.launch(
           _resample_basis_cube,
           dim=(nbasis, b - a, c[0]),
-          inputs=[bvol, self.cube.struct, vol.cube.ao, nbasis, a],
+          inputs=[bvol, self.cube.struct, vol.cube.ao, gate, nbasis, a],
           outputs=[staging],
           device=dev,
         )
@@ -540,17 +601,17 @@ class BasisVolume:
       wp.launch(
         _copy_basis_fixed,
         dim=(nprobe, nray),
-        inputs=[basis_fixed, ray_dist, k_basis],
-        outputs=[ray_radiance],
+        inputs=[work.basis_fixed, work.ray_dist, k_basis],
+        outputs=[work.ray_radiance],
         device=dev,
       )
       blend_and_filter(k_basis)
     resample_all()
 
     # Subsequent bounces (0 extra RT rays, or one trace of all groups with `bounce_fn`).
-    indirect = wp.empty_like(basis_fixed) if bounce_fn is not None else None
+    indirect = work.indirect if bounce_fn is not None else None
     for _ in range(max(updates - 1, 0)):
-      if indirect is not None:
+      if bounce_fn is not None and indirect is not None:
         indirect.zero_()
         bounce_fn(q, trace_inputs, self.cube.struct, float(vol.struct.scale), indirect)
       for k_basis in range(nbasis):
@@ -559,25 +620,20 @@ class BasisVolume:
           wp.launch(
             _add_basis_indirect,
             dim=(nprobe, nray),
-            inputs=[basis_fixed, indirect, ray_dist, k_basis],
-            outputs=[ray_radiance],
+            inputs=[work.basis_fixed, indirect, work.ray_dist, k_basis],
+            outputs=[work.ray_radiance],
             device=dev,
           )
         else:
           wp.launch(
             bounce_basis_hits,
             dim=(nprobe, nray),
-            inputs=[bvol, self.cube.struct, vol.dirs, hits, basis_fixed, ray_dist, k_basis],
-            outputs=[ray_radiance],
+            inputs=[bvol, self.cube.struct, vol.dirs, work.hits, work.basis_fixed, work.ray_dist, k_basis],
+            outputs=[work.ray_radiance],
             device=dev,
           )
         blend_and_filter(k_basis)
       resample_all()
-
-    # Release staging arrays: keep only the GPU 3D texture + weights!
-    self.cube.release()
-    # Attach to `vol`'s `GiExtras` 1-element device array.
-    vol.attach_basis(self)
 
   def _record_authored(self, lit: Lights, env_intensity: wp.array[float, [int]]) -> None:
     """Records world-0 authored group powers (for aggregated groups) and authored env intensity."""

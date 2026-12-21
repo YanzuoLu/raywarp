@@ -186,6 +186,24 @@ def test_camera_and_uv_reads_are_found_per_root_and_per_set() -> None:
   assert not scene.reads_camera(0) and scene.reads_camera(1)
 
 
+def test_camera_reads_rank_the_window_over_the_camera_s_pose() -> None:
+  """What a root reads of the render camera: nothing (Incoming), its pose (Camera) or its
+  projection too (Window, here in a leaf's normal)."""
+  rows = []
+  for bindings in (
+    lambda b: {Binding.BASE_COLOR: b.node(Op.INCOMING, [])},
+    lambda b: {Binding.ROUGHNESS: b.node(Op.SEPARATE, [b.node(Op.CAMERA, [])], output=2)},
+    lambda b: {
+      Binding.ROUGHNESS: b.node(Op.SEPARATE, [b.node(Op.CAMERA, [])], output=2),
+      Binding.NORMAL: b.node(Op.WINDOW, []),
+    },
+  ):
+    b = GraphBuilder()
+    rows.append((b.build(b.leaf(0, bindings(b))), 0))
+  scene = sg.concatenate_rows(rows)
+  assert [scene.camera_reads(m) for m in range(3)] == [0, 1, 2]
+
+
 # Validation ---------------------------------------------------------------------------------------
 
 

@@ -1871,9 +1871,13 @@ def make_basis_init() -> wp.Kernel:
     st: BasisChunkState,
     sq: ShadowBatch,
   ):
-    """Clears basis outputs and seeds active probe origins for chunk slot `tid`."""
+    """Clears basis outputs and seeds active probe origins for chunk slot `tid` (none, and no
+    output written, while the launch's gate is 0)."""
     local = wp.tid()
     if local >= count:
+      return
+    if q.gate[0] == 0:
+      st.flags[local] = 0
       return
     unit = first_unit + local
     r = unit // q.nprobe
@@ -1915,9 +1919,12 @@ def make_basis_state_init() -> wp.Kernel:
     # Out:
     st: BasisChunkState,
   ):
-    """Seeds active probe origins for chunk slot `tid`."""
+    """Seeds active probe origins for chunk slot `tid` (none while the launch's gate is 0)."""
     local = wp.tid()
     if local >= count:
+      return
+    if q.gate[0] == 0:
+      st.flags[local] = 0
       return
     unit = first_unit + local
     r = unit // q.nprobe

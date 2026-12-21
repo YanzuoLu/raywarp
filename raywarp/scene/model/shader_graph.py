@@ -665,9 +665,14 @@ class GraphProgram:
   def reads_camera(self, material: int) -> bool:
     """Whether root `material`'s code reads the render camera (Camera or Window coordinates): what
     it shows changes when the camera moves, not only with the hit."""
+    return self.camera_reads(material) != 0
+
+  def camera_reads(self, material: int) -> int:
+    """What root `material`'s code reads of the render camera: 0 nothing, 1 its pose (Camera
+    coordinates), 2 its pose, projection, lens and resolution too (Window coordinates)."""
     start, count = int(self.roots[material, ROOT_CODE]), int(self.roots[material, ROOT_NCODE])
     ops = self.code[start : start + count, CODE_OP]
-    return bool(np.any((ops == Op.CAMERA) | (ops == Op.WINDOW)))
+    return 2 if bool(np.any(ops == Op.WINDOW)) else int(bool(np.any(ops == Op.CAMERA)))
 
   def reads_uv(self, uv_set: int) -> bool:
     """Whether any root reads UV set `uv_set` (a UV input or an IMAGE's own coordinates)."""

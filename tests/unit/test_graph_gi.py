@@ -217,6 +217,7 @@ def _basis_launch(basis: gi_basis.BasisVolume, vol: gi.ProbeVolume, dirs: wp.arr
   q.dirs, q.group_of, q.group_is_unit = dirs, basis.group_of, basis.group_is_unit
   q.nbasis, q.sky_group, q.nray = basis.nbasis, basis.sky_group, vol.rays
   q.spread, q.first, q.nprobe = math.sqrt(4.0 * math.pi / vol.rays), 0, vol.nprobe
+  q.gate = vol.always
   q.basis_fixed = wp.zeros((basis.nbasis, vol.nprobe, vol.rays), dtype=wp.vec3, device=dev)
   q.ray_dist = wp.full((vol.nprobe, vol.rays), MISS_DISTANCE, dtype=float, device=dev)
   q.ray_sky = wp.zeros((vol.nprobe, vol.rays), dtype=float, device=dev)

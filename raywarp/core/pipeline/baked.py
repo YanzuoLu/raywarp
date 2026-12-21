@@ -41,6 +41,7 @@ from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.shade import gi as gi_lib
 from raywarp.core.shade.gi import basis as gi_basis
+from raywarp.core.shade.gi import camera_watch
 from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.shade.gi import groups as gi_groups
 from raywarp.core.shade.gi import slots as gi_slots
@@ -153,6 +154,10 @@ class Baked:
     # - `_static_gi_ok` / `_static_gi_state`: on static `nworld == 1` frozen GI with zero live
     #   shared GI inputs, skips redundant 2-launch `vol.groups.track()` on unchanged frames.
     self._probe_key_cache: tuple[int, object, object, tuple[object, ...]] | None = None
+    # - `_camera_level_cache`: `bake_keys.camera_dependence` under the same invalidation.
+    self._camera_level_cache: tuple[int, object, object, int] | None = None
+    # The render-camera snapshots of a volume whose probes read the camera (`_watch_camera`).
+    self.camera_watch: camera_watch.CameraWatch | None = None
     self._static_gi_ok: bool = False
     self._static_gi_state: tuple[int, object, object, int, Frame] | None = None
     self._last_spacing: float | None = None
@@ -561,6 +566,62 @@ class Baked:
       gate=vol.groups.shared_gate,
     )
 
+  def _watch_camera(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, *, baked: bool) -> None:
+    """A volume whose probes read the render camera through node graphs
+    (`bake_keys.camera_dependence`): compares each world's render camera 0 with its snapshot on
+    the device (`camera_watch`) and, gated by the result, resets the volume and bakes it again as
+    a fresh bake would (`gi.bake_updates` updates, before this frame shades; its basis cubes too,
+    after the volume's bake, which reads its own cube as a fresh one does), then takes the frame's
+    cameras as the snapshot. `baked`: the volume was baked this frame (the snapshot only takes the
+    cameras)."""
+    vol = self.gi
+    level = self._camera_level(ctx) if vol is not None and self.schedule is not None else camera_watch.NONE
+    if level == camera_watch.NONE:
+      self.camera_watch = None
+      return
+    assert vol is not None
+    cams = ctx.camera_struct(frame)
+    nworld = cams.camera_pos.shape[0]
+    watch = self.camera_watch
+    if watch is None or watch.nworld != nworld:
+      watch = self.camera_watch = camera_watch.CameraWatch(nworld, vol.device)
+      baked = True  # a new snapshot: the volume holds this frame's (or a fresh) bake
+    if baked:
+      watch.commit(cams, force=True)
+      return
+    gate = watch.compare(cams, level)
+    geo = self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
+    self.grid_for(ctx, frame, backend)
+    inputs = self._probe_inputs(ctx, frame, geo, backend)
+    updates = ctx.settings.gi.bake_updates
+    vol.reset_irradiance(gate)
+    if vol.basis is not None:
+      vol.basis_lookup(gate, active=False)
+    vol.bake(inputs, inputs.lights(), updates, gate=gate)
+    if vol.basis is not None:
+      rays = backend.gi_tracer(ctx, frame)
+      assert rays is not None
+      colors = geo.instance_color
+      vol.basis.rebake(
+        vol,
+        self._inputs_of(self.current(ctx), frame, geo, None),
+        updates,
+        gate=gate,
+        trace_fn=rays.basis_tracer(source=frame, colors=colors),
+        bounce_fn=rays.basis_bouncer(source=frame, colors=colors) if rays.retraces_bounces else None,
+      )
+      vol.basis_lookup(gate, active=True)
+    watch.commit(cams)
+
+  def _camera_level(self, ctx: FrameContext) -> int:
+    """`bake_keys.camera_dependence(ctx)`, cached as `_cached_probe_key`."""
+    cached = self._camera_level_cache
+    if cached is not None and cached[0] == ctx.generation[0] and cached[1] is ctx.settings and cached[2] is ctx.effective:
+      return cached[3]
+    level = bake_keys.camera_dependence(ctx)
+    self._camera_level_cache = (ctx.generation[0], ctx.settings, ctx.effective, level)
+    return level
+
   def _cached_probe_key(self, ctx: FrameContext) -> tuple[object, ...]:
     """Caches `bake_keys.probe_key(ctx)` across unchanged frames (invalidates on any settings,
     effective-feature, or renderer generation change)."""
@@ -571,10 +632,17 @@ class Baked:
     self._probe_key_cache = (ctx.generation[0], ctx.settings, ctx.effective, key)
     return key
 
-  def probes(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, force: int = 0) -> None:  # noqa: C901, PLR0915 (GI probe dispatch & dynamic shared fast path)
+  def probes(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, force: int = 0) -> None:
     """The frame's probe work: the GI bake on the first frame, then GI's periodic updates
     (`force`: that many updates now, none on the bake's frame). A change of `probe_key` drops the
-    volume first (re-baked)."""
+    volume first (re-baked). A volume whose probes read the render camera through node graphs is
+    then baked again, cold, on the frame a world's render camera changes (`_watch_camera`)."""
+    vol, generation = self.gi, self.generation
+    self._probes(ctx, frame, backend, force)
+    self._watch_camera(ctx, frame, backend, baked=self.gi is not vol or self.generation != generation)
+
+  def _probes(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, force: int = 0) -> None:  # noqa: C901, PLR0915 (GI probe dispatch & dynamic shared fast path)
+    """`probes` without the camera's re-bake."""
     f = ctx.effective  # what to bake: the settings' (the kernels: `ctx.features`)
     if not f.gi and self.gi is None:
       return  # nothing baked, nothing to bake: no key to build (a per-frame host cost)
@@ -837,6 +905,7 @@ class Baked:
         trace_fn=basis_tracer_fn(source=source, colors=basis_geo.instance_color),
         all_lights=ctx.tables.light_pack.lights,
         bounce_fn=rays.basis_bouncer(source=source, colors=basis_geo.instance_color) if rays.retraces_bounces else None,
+        keep=self._camera_level(ctx) != camera_watch.NONE,
       )
       basis_vol.update_weights(ctx.tables.light_pack.lights, frame.env_intensity)
     elif relit and digests is not None:
@@ -883,8 +952,15 @@ class Baked:
         self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
         if rays is not None and hasattr(rays, "prepare"):
           rays.prepare(vol.chunk * vol.nprobe * vol.rays)
-    elif ctx.settings.gi.update_every <= 0:
+    elif ctx.settings.gi.update_every <= 0 and self._camera_level(ctx) == camera_watch.NONE:
       vol.release()
+    elif self._camera_level(ctx) != camera_watch.NONE:
+      # Probes reading the render camera: re-baked in place, gated (`_watch_camera`).
+      if geo is None:
+        self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
+      vol.prepare_rebake()
+      if rays is not None and hasattr(rays, "prepare"):
+        rays.prepare(vol.chunk * vol.nprobe * vol.rays)
     elif geo is None:
       # Restored from disk cache with periodic GI updates enabled: prepare the probe geometry /
       # BVH, staging/ray buffers, and Wavefront OptiX pipeline eagerly on frame 0 so frame 1
