@@ -311,8 +311,8 @@ def test_p0_11_p1_7_blend_textured_defaults_and_blender42_lights(tmp_path: Path)
   assert float(scene.materials.base_metalness[m_idx]) == pytest.approx(1.0)
   assert float(scene.materials.specular_roughness[m_idx]) == pytest.approx(1.0)
   np.testing.assert_allclose(scene.materials.emission_color[m_idx], [1.0, 1.0, 1.0])
-  # Ellipse radius = 0.5 * sqrt(2 * 8) = 2.0; exposure +2 -> 4x energy; normalize=False -> 40 / pi.
-  assert float(scene.lights.radius[0]) == pytest.approx(2.0)
+  # Ellipse semi-axes size / 2 = 1.0 and size_y / 2 = 4.0; exposure +2 -> 4x energy; normalize=False -> 40 / pi.
+  assert (float(scene.lights.radius[0]), float(scene.lights.radius_y[0])) == pytest.approx((1.0, 4.0))
   assert float(scene.lights.intensity[0]) == pytest.approx(40.0 / math.pi, rel=1e-5)
 
 

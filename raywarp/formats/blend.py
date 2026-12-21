@@ -665,15 +665,17 @@ def _parse_light(builder: SceneBuilder, spec: Mapping[str, object]) -> None:
     size_x = max(1e-4, base_size * sx)
     size_y = max(1e-4, base_size_y * sy)
     if shape in ("DISK", "ELLIPSE"):
-      radius = 0.5 * math.sqrt(size_x * size_y)
-      area_den = (math.pi * radius * radius) if normalize else 1.0
+      # Semi-axes along the light's X and Y (a DISK's size is both; the object's scale per axis).
+      a, b = 0.5 * size_x, 0.5 * size_y
+      area_den = (math.pi * a * b) if normalize else 1.0
       intensity = energy / (math.pi * area_den)
       builder.add_light(
         Light(
           kind=LightKind.DISK,
           intensity=intensity,
           color=color,
-          radius=radius,
+          radius=a,
+          radius_y=b,
           shadow_enable=shadows,
           xform=frame,
           path=name,

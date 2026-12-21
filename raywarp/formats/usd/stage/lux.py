@@ -578,14 +578,16 @@ def _report_unread_dome(report: LoadReport, prim: Usd.Prim, type_name: str) -> N
 
 def _to_world(light: Light, scales: Vec3) -> Light:
   """A light read in local units with its sizes scaled to world metres by the transform's
-  `scales` (the sizes its kind does not have are left: the upload ignores them)."""
+  `scales` (the sizes its kind does not have are left: the upload ignores them); a disk's
+  semi-axes by the scales of its own axes (a non-uniform scale makes it an ellipse)."""
   match light.kind:
     case LightKind.SPHERE:
       return dataclasses.replace(light, radius=light.radius * float(np.cbrt(np.prod(scales))))
     case LightKind.RECT | LightKind.PORTAL:
       return dataclasses.replace(light, width=light.width * float(scales[0]), height=light.height * float(scales[1]))
     case LightKind.DISK:
-      return dataclasses.replace(light, radius=light.radius * float(0.5 * (scales[0] + scales[1])))
+      radius_y = light.radius if light.radius_y is None else light.radius_y
+      return dataclasses.replace(light, radius=light.radius * float(scales[0]), radius_y=radius_y * float(scales[1]))
     case LightKind.CYLINDER:
       length, radius = light.length * float(scales[0]), light.radius * float(0.5 * (scales[1] + scales[2]))
       return dataclasses.replace(light, length=length, radius=radius)
@@ -614,7 +616,8 @@ def emit_light(  # noqa: PLR0913  # the reader's context, then where the light g
     if isinstance(record, EnvironmentLight):
       builder.add_environment(dataclasses.replace(record, rotation=xform[:, :3] @ record.rotation, path=path))
       return
-    if record.kind != LightKind.DISTANT and not np.allclose(scales, scales[0], rtol=1e-3):
+    # A distant light has no size; a disk's semi-axes take their own axes' scales.
+    if record.kind not in (LightKind.DISTANT, LightKind.DISK) and not np.allclose(scales, scales[0], rtol=1e-3):
       report.approx("light.non_uniform_scale", path)
     light = dataclasses.replace(_to_world(record, scales), xform=xform, path=path, body=body)
     builder.add_light(physical.resolve(light, target) if target is not None else light)

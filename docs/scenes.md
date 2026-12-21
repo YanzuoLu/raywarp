@@ -334,8 +334,9 @@ assert occluded < 0.01 * no_roof and min(lamp, fill) > 0.1 * no_roof
 
 ## How each format's lights are read
 
-**USD.** UsdLux `DistantLight` (illuminance [lux]), `SphereLight`, `RectLight`, `DiskLight`,
-`CylinderLight` (surface radiance [nits]; `ShapingAPI` cones) and `DomeLight` (the environment).
+**USD.** UsdLux `DistantLight` (illuminance [lux]), `SphereLight`, `RectLight`, `DiskLight` (an
+ellipse under a non-uniform scale), `CylinderLight` (surface radiance [nits]; `ShapingAPI` cones) and
+`DomeLight` (the environment).
 
 - As in Omniverse RTX, camera rays do not see a light's surface unless it authors
   `visibleInPrimaryRay = true`. A dome is the background either way.

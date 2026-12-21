@@ -64,6 +64,28 @@ def test_light_kinds_sizes_and_units(tmp_path):
   np.testing.assert_allclose(li.xform[i] @ np.array([0.0, 0.0, -1.0, 0.0]), [0, 1, 0], atol=1e-6)  # emits along local -Z
 
 
+def test_disk_light_scales_per_axis(tmp_path):
+  """A DiskLight under a non-uniform scale is the ellipse of its axes' scales (not a circle of their
+  mean): exact, so no approximation is reported; `normalize` divides by its area pi a b (stage
+  units); a uniform scale keeps a circle."""
+  stage = new_stage(tmp_path)
+  for name, scale, normalize in (("/Circle", (2.0, 2.0, 2.0), False), ("/Ellipse", (2.0, 0.5, 1.0), True)):
+    disk = UsdLux.DiskLight.Define(stage, name)
+    disk.CreateRadiusAttr(0.3)
+    disk.CreateIntensityAttr(10.0)
+    disk.CreateNormalizeAttr(normalize)
+    UsdGeom.Xformable(disk).AddScaleOp().Set(Gf.Vec3f(*scale))
+  s = lights(stage)
+  by = {s.lights.paths[i]: i for i in range(s.nlight)}
+  semi = [(s.lights.radius[by[name]], s.lights.radius_y[by[name]]) for name in ("/Circle", "/Ellipse")]
+  np.testing.assert_allclose(semi, [(0.6, 0.6), (0.6, 0.15)], rtol=1e-6)
+  assert "light.non_uniform_scale" not in s.report.approximated
+  li = derive_lights(s.lights)
+  np.testing.assert_allclose(li.radiance[by["/Ellipse"]], 10.0 / (math.pi * 0.6 * 0.15), rtol=1e-6)
+  np.testing.assert_allclose(li.intensity[by["/Circle"]], 10.0 * math.pi * 0.36, rtol=1e-6)
+  np.testing.assert_allclose(light_arrays(li)[0]["light.size"][0][[by["/Circle"], by["/Ellipse"]]], semi, rtol=1e-6)
+
+
 def test_primary_ray_visibility_follows_omniverse(tmp_path):
   """`visibleInPrimaryRay` (Omniverse RTX, un-namespaced) flags a light seen by camera rays; unset,
   an area light is unseen (RTX's default), and the attribute is consumed, not reported dropped."""
