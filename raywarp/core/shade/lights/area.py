@@ -19,7 +19,9 @@ albedo ratio over Lambert: `material.make_shading_lobes`), under the coat and fu
 
 Shadows: L = L_LTC x V, V = the fraction of `shadow_samples` rays reaching points on the light,
 uniform in solid angle for rects (spherical rectangle sampling, Urena et al. 2013 / pbrt-v4) and
-spheres (cone sampling), uniform in area for disks and tubes. The targets: the light's centre
+spheres (cone sampling), uniform in area for disks and tubes; a disk's rays are weighted by the
+solid-angle density of their points (`curved_weight`), so V is the visible share of the light's
+irradiance (the LTC term), not of its area. The targets: the light's centre
 for one sample (a hard shadow, noise-free), else points of a (0, 2)-sequence, digitally shifted
 per screen tile and light, each pixel taking the run of its rank in its tile (`pattern_of`;
 deterministic per pixel and seed): stratified per pixel, and neighbouring pixels sample
@@ -757,6 +759,30 @@ def sample_curved(
     return light.center + (light.axis_x * wp.cos(phi) + light.axis_y * wp.sin(phi)) * r
   c, ax, ay = facing_axes(light, origin)
   return c + ax * (2.0 * u[0] - 1.0) + ay * (2.0 * u[1] - 1.0)
+
+
+@wp.func
+def curved_weight(
+  # Model:
+  light: AreaLight,
+  # In:
+  cos_r: float,
+  direction: wp.vec3,
+  d2: float,
+  d2_ref: float,
+) -> float:
+  """Relative weight of a shadow ray toward a point of `sample_curved` (unit `direction` from the
+  receiver, at squared distance `d2`; `cos_r` its clamped receiver cosine) in the visible share
+  V = sum(w x visibility) / sum(w) of the light's irradiance.
+
+  A disk's points are uniform in its area (pdf_A = 1 / area): w = cos_r x max(-n_l . wi, 0) /
+  (d^2 pdf_A), the receiver cosine times the area-to-solid-angle Jacobian; the area and the centre's
+  squared distance `d2_ref` (which keeps the weights O(1) at any scale) are common factors that
+  the ratio drops. Spheres (uniform in solid angle) and tubes keep the receiver cosine.
+  """
+  if light.shape == wp.static(SHAPE_DISK):
+    return cos_r * wp.max(-wp.dot(light.normal, direction), 0.0) * (d2_ref / wp.max(d2, 1.0e-30))
+  return cos_r
 
 
 # The shadow points' sequence: the (0, 2)-sequence in base 2 (van der Corput and Sobol's second

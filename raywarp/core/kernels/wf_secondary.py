@@ -960,6 +960,8 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
             if al.shape == wp.static(area_lights.SHAPE_RECT):
               rect = area_lights.rect_of(al, sh_org)
             pat = area_lib.light_pattern(worldid, li)
+            to_c = al.center - sh_org
+            d2_ref = wp.max(wp.dot(to_c, to_c), 1.0e-8)
             wsum = float(0.0)
             for s_i in range(launch.rays):
               to_t = area_lib.light_point(al, rect, sh_org, area_lights.pattern_point(pat, first + s_i)) - sh_org
@@ -967,7 +969,7 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
               if d > 0.0:
                 cos = wp.dot(to_t / d, sh_n)
                 if cos > 0.0:
-                  wsum += cos
+                  wsum += area_lib.ray_weight(al, cos, to_t / d, d * d, d2_ref)
             iq.c_fade[cur] = c * fade
             iq.v_weight[cur] = wsum
             sq.accum_hdr[2 * cur] = wp.vec3(0.0)
@@ -987,7 +989,7 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
                         sh_org,
                         ray_d,
                         d * wp.static(area_lights.SHADOW_END),
-                        wp.vec3(cos * inv_w),
+                        wp.vec3(area_lib.ray_weight(al, cos, ray_d, d * d, d2_ref) * inv_w),
                         worldid,
                         sh_flags,
                         2 * cur,

@@ -1436,6 +1436,8 @@ def _make_sw_eval_direct_soft(  # noqa: C901, PLR0915 (unified soft/penumbra dir
                     if is_rect:
                       s_d = d2_ref / wp.max(d2, 1.0e-12)
                       ray_w = cos_r * s_d * wp.sqrt(s_d)
+                    else:
+                      ray_w = area_lib.curved_weight(al, cos_r, r_dir, d2, d2_ref)
                     w_sum += ray_w
                     if wp.static(translucent):
                       vis_sh = shadow_fn(geo, worldid, sh_origin, r_dir, d * wp.static(area_lib.SHADOW_END))

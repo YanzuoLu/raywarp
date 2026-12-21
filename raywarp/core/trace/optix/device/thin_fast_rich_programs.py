@@ -3548,11 +3548,12 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
       t2 = wp.vec3(0.0)
       if area_on and is_area:
         is_rect = al.shape == wp.static(area_lights.SHAPE_RECT)
+        to_c = al.center - sh_origin
+        d2_ref = wp.max(wp.dot(to_c, to_c), 1.0e-8)
         if is_rect:
-          base_v = al.center - sh_origin
+          base_v = to_c
           t1 = al.axis_x * al.half[0]
           t2 = al.axis_y * al.half[1]
-          d2_ref = wp.max(wp.dot(base_v, base_v), 1.0e-8)
       elif is_dir:
         one_minus_cos = 1.0 - wp.cos(light.radius)
         t1, t2 = texture.orthonormal_basis(l_dir)
@@ -3594,7 +3595,7 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
                 s_d = d2_ref / wp.max(d2, 1.0e-12)
                 ray_w = cos_r * s_d * wp.sqrt(s_d)
               else:
-                ray_w = cos_r
+                ray_w = area_lights.curved_weight(al, cos_r, r_dir, d2, d2_ref)
               w_sum = w_sum + ray_w
         else:
           w_sum = w_sum + 1.0
