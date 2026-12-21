@@ -50,6 +50,7 @@ from raywarp.core.kernels.wf_common import (
   WavefrontGeo,
   _add_direct_radiance,
   _apply_jitter,
+  _apply_lens_key,
   _apply_rolling_shutter,
   _emit_light_shadows,
   _in_solid_rt,
@@ -522,6 +523,7 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
             if opix.camid != -1:
               opix = _apply_rolling_shutter(opix, chunk.prev_camera, chunk.prev_count, worldid)
               opix = _apply_jitter(opix, chunk.jitter, worldid)
+              opix = _apply_lens_key(opix, chunk.seed)
               obs_org, obs_dir, _obs_max, obs_axis = eval_primary_ray(cams, chunk.cam_model, opix, 1, 0, 0)
               obs_hit = hit
               obs_hit.dist = travelled + hit.dist
@@ -797,6 +799,7 @@ def make_area_primary_emit() -> wp.Kernel:
     pix = camera.pixel_at(cams, out, True, worldid, pixel[0], pixel[1], pixel[2])
     pix = _apply_rolling_shutter(pix, chunk.prev_camera, chunk.prev_count, worldid)
     pix = _apply_jitter(pix, chunk.jitter, worldid)
+    pix = _apply_lens_key(pix, chunk.seed)
     if cams.ray_direction.shape[0] > 0 and cams.ray_res[pixel[0]][0] > 0:
       ray_origin, direction, max_dist, _axis = primary.bundle_primary_ray(cams, pix, 1, 0, 0)
       spread, width = primary.bundle_cone(cams, pix)

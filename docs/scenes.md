@@ -818,7 +818,7 @@ out = r.render(d)
 Pinhole, orthographic, OpenCV, fisheye, F-Theta, and Double Sphere cameras mix freely in one
 Renderer. For optical depth of field, enable noise-free post-process bokeh (`post.dof_mode="post"`,
 `post.dof_aperture > 0`) or thin-lens ray-traced bokeh (`post.dof_mode="ray"` — supported across
-pinhole, fisheye, F-Theta, and Double Sphere cameras, paired with `aa.mode="taa"` or
+pinhole, orthographic, fisheye, F-Theta, and Double Sphere cameras, paired with `aa.mode="taa"` or
 `post.denoiser="svgf"`).
 
 ### Use fisheye and OpenCV cameras

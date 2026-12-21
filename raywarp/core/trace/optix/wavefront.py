@@ -1161,7 +1161,7 @@ class WavefrontRenderer:
     if total_units <= 0:
       return
     geo, mats, lit, cams, env, out = self._get_structs(ctx, frame)
-    chunk = _new_chunk(self.device, ctx)
+    chunk = _new_chunk(self.device, ctx, seed=launch.seed)
     chunk.spp = 1
     chunk.trace_flags = _wavefront_trace_flags(ctx, self.scene, centred=False)
     dev = self.device
@@ -1598,6 +1598,7 @@ class WavefrontRenderer:
           ctx,
           refl_dist_slot=sc.svgf_refl_dist_slot,
           shadow_light_idx=sc.shadow_light_idx if need_linking else None,
+          seed=seed,
         )
         chunk.world_offset = w0
         chunk.chunk_worlds = w_cnt

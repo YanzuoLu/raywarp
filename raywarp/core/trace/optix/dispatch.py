@@ -427,8 +427,10 @@ def _new_chunk(
   *,
   refl_dist_slot: wp.array1d[wp.float32] | None = None,
   shadow_light_idx: wp.array1d[wp.int32] | None = None,
+  seed: wp.array1d[wp.int32] | None = None,
 ) -> WavefrontChunk:
-  """Creates a `WavefrontChunk` with temporal, TAA, SVGF, and linking bound."""
+  """Creates a `WavefrontChunk` with temporal, TAA, SVGF, and linking bound, and the render's
+  `seed` (None: 0, the passes that cast no camera rays)."""
   dev_str = str(wp.get_device(device))
   chunk = WavefrontChunk()
   if ctx is not None and ctx.history is not None:
@@ -459,6 +461,7 @@ def _new_chunk(
   chunk.soft_buf = _dummy_u32_1d(dev_str)
   chunk.unsh_buf = _dummy_u32_1d(dev_str)
   chunk.soft_meta = _dummy_u32_1d(dev_str)
+  chunk.seed = seed if seed is not None else _dummy_i32_1d(dev_str)
   return chunk
 
 

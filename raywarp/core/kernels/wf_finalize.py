@@ -34,6 +34,7 @@ from raywarp.core.kernels.wf_common import (
   WavefrontChunk,
   WavefrontGeo,
   _apply_jitter,
+  _apply_lens_key,
   _apply_rolling_shutter,
   decode_vis_id_dist_raw,
   fast_div,
@@ -133,6 +134,7 @@ def _make_finalize_chunk(*, fog: bool) -> wp.Kernel:  # noqa: C901, PLR0915 (Sta
     if wp.static(fog):
       pix = _apply_rolling_shutter(pix, chunk.prev_camera, chunk.prev_count, worldid)
       pix = _apply_jitter(pix, chunk.jitter, worldid)
+      pix = _apply_lens_key(pix, chunk.seed)
 
     n_aa = chunk.spp
     spp2 = n_aa * n_aa
@@ -370,6 +372,7 @@ def make_write_motion() -> wp.Kernel:
     hit = decode_vis_id_dist_raw(v_hit)
     ray_pix = _apply_rolling_shutter(pix, chunk.prev_camera, chunk.prev_count, worldid)
     ray_pix = _apply_jitter(ray_pix, chunk.jitter, worldid)
+    ray_pix = _apply_lens_key(ray_pix, chunk.seed)
     origin, direction, max_dist, depth_axis = eval_primary_ray(cams, chunk.cam_model, ray_pix, 1, 0, 0)
     if hit.instance_id == -1 and max_dist <= 0.0:
       direction = wp.vec3(0.0)

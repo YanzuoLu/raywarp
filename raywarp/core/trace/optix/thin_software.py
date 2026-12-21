@@ -91,6 +91,7 @@ from raywarp.core.kernels.wf_common import (
   WavefrontChunk,
   WavefrontGeo,
   _apply_jitter,
+  _apply_lens_key,
   _apply_rolling_shutter,
   _finite_shadow_ray,
   _scatter_soft_shadow_hit,
@@ -395,6 +396,7 @@ def _make_primary_kernel(  # noqa: C901, PLR0915  # universal primary trace + 8x
     pix.pos = cams.camera_pos[worldid, camid]
     pix = _apply_rolling_shutter(pix, chunk.prev_camera, chunk.prev_count, worldid)
     pix = _apply_jitter(pix, chunk.jitter, worldid)
+    pix = _apply_lens_key(pix, chunk.seed)
 
     centred = spp > 1 and (chunk.trace_flags & wp.static(THIN_CENTRED_FIRST)) != 0
     if sub == 0 and (spp == 1 or centred):
