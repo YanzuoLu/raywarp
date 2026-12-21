@@ -14,6 +14,7 @@ names by a content hash of their generated code: nothing needs an external diges
 from __future__ import annotations
 
 import ast
+import enum
 import functools
 import hashlib
 import importlib
@@ -106,8 +107,9 @@ WARP_MODULES: Final = frozenset({
   "raywarp.scene.liquid",
   "raywarp.video.colour",
 })  # fmt: skip
-# Data that kernel code reads from host modules (enum codes, colour constants): module -> names,
-# hashed by value (`repr`), so their modules stay host code.
+# Data that kernel code reads from host modules (enum codes and classes, colour constants):
+# module -> names, hashed by value (`repr`; an enum class by its members), so their modules stay
+# host code.
 HOST_CONSTANTS: Final = {
   "raywarp.core.trace.optix.api": ("VERSION",),
   "raywarp.scene.images.colorspace": ("REC709_Y",),
@@ -248,12 +250,16 @@ def _files(scope: OptixProgramScope = "all") -> list[tuple[str, bytes]]:
 
 
 def _constants() -> list[tuple[str, bytes]]:
-  """("<module>:<name>", repr bytes) of every `HOST_CONSTANTS` value."""
-  return [
-    (f"{module}:{name}", repr(getattr(importlib.import_module(module), name)).encode())
-    for module, names in HOST_CONSTANTS.items()
-    for name in names
-  ]
+  """("<module>:<name>", repr bytes) of every `HOST_CONSTANTS` value (an enum class: its members'
+  names and values)."""
+  out = []
+  for module, names in HOST_CONSTANTS.items():
+    for name in names:
+      value = getattr(importlib.import_module(module), name)
+      if isinstance(value, enum.EnumType):
+        value = [(m.name, m.value) for m in value]
+      out.append((f"{module}:{name}", repr(value).encode()))
+  return out
 
 
 @functools.cache
