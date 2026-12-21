@@ -4,6 +4,7 @@ static scene of the same geometry built from scratch."""
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 
 import numpy as np
@@ -11,8 +12,11 @@ import pytest
 import warp as wp
 
 import raywarp as rw
+from raywarp.core.pipeline.gpu_scene import dynamic_meshes
 from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes
+from raywarp.core.pipeline.gpu_scene.writable import Change, corner_plan
 from raywarp.core.pipeline.platform.device import host_copy
+from raywarp.core.shade.materials import octahedral
 from raywarp.scene.model.mesh_update import MeshCapacity, MeshPeak, MeshUpdate
 
 _DEVICES = ["cpu", *(["cuda:0"] if wp.is_cuda_available() else [])]
@@ -253,28 +257,34 @@ def _corner_scene(initial: MeshUpdate, xforms: tuple[np.ndarray, ...]) -> rw.Sce
   return b.build()
 
 
-def _corner_registry(initial: MeshUpdate, xforms: tuple[np.ndarray, ...], device: str) -> DynamicMeshes:
-  """A registry of `_corner_scene` with its tangent table bound."""
+def _corner_registry(
+  initial: MeshUpdate, xforms: tuple[np.ndarray, ...], device: str, *, tangents: bool = True
+) -> DynamicMeshes:
+  """A registry of `_corner_scene`, its tangent table bound (`tangents`)."""
   reg = _registry(rw.upload(_corner_scene(initial, xforms), device))
-  reg.bind_tangents(wp.zeros(0, dtype=wp.uint32, device=device))
+  if tangents:
+    reg.bind_tangents(wp.zeros(0, dtype=wp.uint32, device=device))
   return reg
 
 
 def _slot_rows(reg: DynamicMeshes) -> list[dict[str, np.ndarray]]:
-  """Each uploaded sub-slot as the device holds it: triangles, inverse, UV ranges and the packed
-  rows of every corner attribute and of the tangents (copies: a CPU host copy aliases the array)."""
+  """Each uploaded sub-slot as the device holds it: triangles, inverse, UV ranges (but an empty
+  one's, never read) and the packed rows of every corner attribute and of the tangents (copies: a
+  CPU host copy aliases the array)."""
   meshes, lay = reg.meshes, reg._layout  # noqa: SLF001
   pools = {"normals": meshes.normal, "uv0": meshes.texcoord, "uv1": meshes.texcoord, "colors": meshes.color}
   host = {name: host_copy(pool).copy() for name, pool in pools.items()}
-  host["tangents"] = host_copy(reg._tangents).copy()  # type: ignore[union-attr]  # noqa: SLF001
+  if reg._tangents is not None:  # noqa: SLF001
+    host["tangents"] = host_copy(reg._tangents).copy()  # noqa: SLF001
   face = host_copy(meshes.face).copy()
   out = []
   for k, slot in enumerate(reg._slots):  # noqa: SLF001
     if slot.row < 0:
       continue
     t, fb = len(slot.triangles), int(lay.face[k])
-    rows = {"triangles": face[fb : fb + t], "inverse": slot.inverse.copy(), "uv_range": slot.uv_range.copy()}
-    rows["uv1_range"] = slot.uv1_range.copy()
+    rows = {"triangles": face[fb : fb + t], "inverse": slot.inverse.copy()}
+    if t:
+      rows["uv_range"], rows["uv1_range"] = slot.uv_range.copy(), slot.uv1_range.copy()
     for name in host:
       base = int(lay.corner["normals" if name == "tangents" else name][k])
       if base >= 0:
@@ -283,10 +293,12 @@ def _slot_rows(reg: DynamicMeshes) -> list[dict[str, np.ndarray]]:
   return out
 
 
-def _assert_rows_of_a_fresh_bake(reg: DynamicMeshes, update: MeshUpdate, xforms: tuple[np.ndarray, ...], device: str) -> None:
+def _assert_rows_of_a_fresh_bake(
+  reg: DynamicMeshes, update: MeshUpdate, xforms: tuple[np.ndarray, ...], device: str, *, tangents: bool = True
+) -> None:
   """The registry's rows equal those of a registry made from scratch with `update` as its first
   frame (every value baked from the geometry)."""
-  fresh = _corner_registry(update, xforms, device)
+  fresh = _corner_registry(update, xforms, device, tangents=tangents)
   try:
     got, want = _slot_rows(reg), _slot_rows(fresh)
     assert len(got) == len(want)
@@ -332,6 +344,145 @@ def test_stretched_copies_take_the_normals_their_stretch_zeroes_from_the_current
     moved = _RAISED * np.array([1.0, 1.0, -1.5], np.float32)
     reg.update([_update(0, moved)], frame=2, sample=0)
     _assert_rows_of_a_fresh_bake(reg, _update(0, moved, _SWAPPED, _SECOND, normals=normals, uv0=_UV), xforms, device)
+  finally:
+    reg.close()
+
+
+_ALL = frozenset({"normals", "uv0", "uv1", "colors"})
+
+
+@pytest.mark.parametrize(
+  ("change", "whole", "transformed", "has_tangents", "plan"),
+  [
+    (Change(False, False, frozenset()), True, False, True, (_ALL, _ALL, True)),
+    (Change(False, False, frozenset()), False, True, True, (frozenset(), frozenset(), False)),
+    (Change(True, False, frozenset()), False, False, False, (frozenset(), frozenset(), False)),
+    (Change(True, False, frozenset()), False, False, True, (frozenset(), {"normals", "uv0"}, True)),
+    (Change(False, True, frozenset()), False, False, True, (frozenset(), {"normals", "uv0"}, True)),
+    (Change(False, True, frozenset()), False, True, False, ({"normals"}, {"normals"}, False)),
+    (Change(True, False, frozenset()), False, True, True, ({"normals"}, {"normals", "uv0"}, True)),
+    (Change(False, False, frozenset({"uv0"})), False, False, True, ({"uv0"}, {"normals", "uv0"}, True)),
+    (Change(False, False, frozenset({"uv1", "colors"})), False, True, True, ({"uv1", "colors"}, {"uv1", "colors"}, False)),
+  ],
+)
+def test_corner_plan_bakes_what_an_update_changes(change, whole, transformed, has_tangents, plan):
+  got = corner_plan(change, whole=whole, transformed=transformed, attributes=_ALL, has_tangents=has_tangents)
+  assert got == plan
+  # Without first-set UVs no tangents: nothing read for them.
+  write, read, tangent = corner_plan(
+    change, whole=whole, transformed=transformed, attributes=_ALL - {"uv0"}, has_tangents=has_tangents
+  )
+  assert not tangent and read == write
+
+
+def _spy(monkeypatch: pytest.MonkeyPatch) -> dict[str, list | collections.Counter]:
+  """What a registry's updates bake (per `bake_parts` call: whether its copy is unstretched, the
+  attributes it bakes), pack (function -> calls) and send of the corner values (pool -> bytes)."""
+  seen: dict[str, list | collections.Counter] = {"baked": [], "packed": collections.Counter(), "sent": collections.Counter()}
+  bake_parts = dynamic_meshes.bake_parts
+
+  def baking(geo: object, shape: np.ndarray, positions: np.ndarray, **kwargs: object) -> list:
+    parts = bake_parts(geo, shape, positions, **kwargs)  # type: ignore[arg-type]
+    seen["baked"].append((bool(np.array_equal(shape, np.eye(3))), frozenset().union(*(p.corners for p in parts))))  # type: ignore[union-attr]
+    return parts
+
+  monkeypatch.setattr(dynamic_meshes, "bake_parts", baking)
+  for name in ("pack_normals_host", "pack_uvs_host", "pack_tangents_host"):
+    pack = getattr(octahedral, name)
+    monkeypatch.setattr(octahedral, name, lambda *a, _n=name, _f=pack: seen["packed"].update([_n]) or _f(*a))  # type: ignore[union-attr]
+  send = DynamicMeshes._send  # noqa: SLF001
+
+  def sending(self: DynamicMeshes, dest: wp.array, offset: int, values: np.ndarray) -> None:
+    pools = {"normal": self.meshes.normal, "uv": self.meshes.texcoord, "color": self.meshes.color, "tangent": self._tangents}  # noqa: SLF001
+    name = next((n for n, pool in pools.items() if pool is dest), None)
+    if name is not None and len(values):
+      seen["sent"].update({name: values.nbytes})  # type: ignore[union-attr]
+    send(self, dest, offset, values)
+
+  monkeypatch.setattr(DynamicMeshes, "_send", sending)
+  return seen
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_a_new_cut_of_an_unstretched_copy_bakes_no_corner_values(monkeypatch, device):
+  attrs = {"normals": _NORMALS, "uv0": _UV, "colors": np.ones((8, 3, 4), np.float32)}
+  reg = _corner_registry(_update(0, _GRID, _TRIS, _SECOND, **attrs), (_IDENTITY,), device, tangents=False)
+  try:
+    seen = _spy(monkeypatch)
+    built = reg.stats["builds"]
+    cut = _update(0, _GRID, _SWAPPED, _SECOND, **{name: values.copy() for name, values in attrs.items()})
+    reg.update([cut], frame=1, sample=0)
+    assert reg.stats["builds"] - built == 1  # sub-slot 0's BLAS
+    assert seen["baked"] == [(True, frozenset())]  # its triangles alone
+    assert not seen["packed"] and not seen["sent"]
+    _assert_rows_of_a_fresh_bake(reg, cut, (_IDENTITY,), device, tangents=False)
+  finally:
+    reg.close()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_updates_bake_only_the_corner_values_they_change(monkeypatch, device):
+  # An unstretched copy, a mirror, a stretch and a flattening one, all four attributes, tangents.
+  xforms = (_IDENTITY, _MIRROR, _STRETCH, _FLAT)
+  rng = np.random.default_rng(1)
+  geo: dict[str, np.ndarray] = {
+    "triangles": _TRIS,
+    "material": _SECOND,
+    "normals": _NORMALS * (np.arange(8) % 3 != 0)[:, None, None],
+    "uv0": _EDGE_UV,
+    "uv1": _UV,
+    "colors": rng.random((8, 3, 4)).astype(np.float32),
+  }
+  points = _RAISED
+  reg = _corner_registry(MeshUpdate(0, points, **geo), xforms, device)
+  empty = {"triangles": np.zeros((0, 3), np.int32), "material": np.zeros(0, np.int32)}
+  empty.update({n: np.zeros((0, 3, w), np.float32) for n, w in (("normals", 3), ("uv0", 2), ("uv1", 2), ("colors", 4))})
+  cut = {"triangles": _SWAPPED, "material": _SECOND}
+  regrouped = {"triangles": _SWAPPED, "material": 1 - _SECOND}
+  inputs = frozenset({"normals", "uv0"})
+  # (points, what the frame gives, attributes baked by the unstretched / transformed copies (None:
+  # no bake), what it packs, the pools it sends to)
+  steps = [
+    (points * 1.3, {}, inputs, inputs, {"normals", "tangents"}, {"normal", "tangent"}),
+    (points * 1.3, {**cut, **{n: geo[n] for n in _ALL}}, inputs, inputs, {"normals", "tangents"}, {"normal", "tangent"}),
+    (points * 1.3, {"colors": geo["colors"][::-1].copy()}, {"colors"}, {"colors"}, set(), {"color"}),
+    (points * 1.3, {"uv1": _UV + 0.25}, {"uv1"}, {"uv1"}, {"uvs"}, {"uv"}),
+    (points * 1.3, {"uv0": _EDGE_UV[:, ::-1].copy()}, inputs, inputs, {"uvs", "tangents"}, {"uv", "tangent"}),
+    (points * 1.3, lambda: {n: geo[n].copy() for n in _ALL}, None, None, set(), set()),  # new arrays of the same values
+    (
+      points * 1.3,
+      {**regrouped, **{n: geo[n] for n in _ALL}},
+      _ALL,
+      _ALL,
+      {"normals", "uvs", "tangents"},
+      {"normal", "uv", "color", "tangent"},
+    ),
+    (np.zeros((0, 3), np.float32), empty, _ALL, _ALL, {"normals", "tangents"}, set()),
+    (
+      points,
+      {**cut, **{n: geo[n] for n in _ALL}},
+      _ALL,
+      _ALL,
+      {"normals", "uvs", "tangents"},
+      {"normal", "uv", "color", "tangent"},
+    ),
+  ]
+  try:
+    seen = _spy(monkeypatch)
+    for frame, (p, given, unstretched, transformed, packed, sent) in enumerate(steps):
+      for record in seen.values():
+        record.clear()
+      if callable(given):
+        given = given()
+      reg.update([MeshUpdate(0, p, **given)], frame=frame, sample=0)
+      geo.update(given)
+      want = {
+        (identity, frozenset(names)) for identity, names in ((True, unstretched), (False, transformed)) if names is not None
+      }
+      assert set(seen["baked"]) == want, f"frame {frame}"
+      assert {name.removeprefix("pack_").removesuffix("_host") for name in seen["packed"]} == packed, f"frame {frame}"
+      assert set(seen["sent"]) == sent, f"frame {frame}"
+      _assert_rows_of_a_fresh_bake(reg, MeshUpdate(0, p, **geo), xforms, device)
   finally:
     reg.close()
 

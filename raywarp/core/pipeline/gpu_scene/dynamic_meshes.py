@@ -8,8 +8,9 @@ One Renderer holds them (`Meshes.acquire_writer`: a second one fails) and rewrit
 on the device's current stream, before a render and outside a capture:
 
 1. validate the updates (shapes, declared capacities and peaks) before any device write;
-2. write the positions and corner values of the changed copies (host copies baked by their rest
-   stretch, `writable.bake`);
+2. write the positions of the changed copies, and of each changed sub-slot the corner values and
+   tangents the update changes (`writable.corner_plan`), baked by its copy's rest stretch
+   (`writable.bake_parts`);
 3. refit the BLAS of a sub-slot whose triangles are unchanged (its positions changed), build
    one with the static BLASes' builder (`tuning.MESH_BVH`, leaf size 2) for a new or emptied
    sub-slot, a changed vertex count, triangle count, triangle or material grouping; an empty
@@ -47,15 +48,16 @@ from raywarp._base.records import record_field
 from raywarp._base.types import UV_MESH
 from raywarp.core.kernels.abi.rays import RAY_OFFSET_VERTEX
 from raywarp.core.pipeline.gpu_scene.writable import (
+  TANGENT_INPUTS,
   BakedPart,
   Change,
   Geometry,
   Layout,
   WritableAsset,
   WritableMeshes,
-  bake,
   bake_parts,
   bake_positions,
+  corner_plan,
   layout,
 )
 from raywarp.core.pipeline.platform import bake_cache, tuning
@@ -85,6 +87,8 @@ BLAS_BYTES: Final = 2 * 68
 PACKED_BYTES: Final = 2 * 112
 # What an update leaves of an asset it does not name.
 _UNCHANGED: Final = Change(points=False, triangles=False, corners=frozenset())
+# The corner plan (`writable.corner_plan`) of a sub-slot no instance shows: nothing written.
+_NO_CORNERS: Final[tuple[frozenset[str], frozenset[str], bool]] = (frozenset(), frozenset(), False)
 # Bytes per writable slot of the tables (`MeshAdr`, address columns, BLAS id, packed address, box,
 # owner and active columns).
 SLOT_BYTES: Final = 128
@@ -454,8 +458,15 @@ class DynamicMeshes:
       self._send(sized, 0, _head(tangents, self.declared.tail["normal"]))
       tangents = sized
     self._tangents = tangents
-    for q, copy in enumerate(self._copies):
-      self._write_tangents(q, *bake(self._geometry[copy.asset], copy.shape))
+    for copy in self._copies:
+      if not TANGENT_INPUTS <= self.declared.assets[copy.asset].attributes:
+        continue
+      geo = self._geometry[copy.asset]
+      positions = bake_positions(geo, copy.shape)
+      parts = bake_parts(geo, copy.shape, positions, read_by_part=[TANGENT_INPUTS] * len(copy.slots))
+      for k, part in zip(copy.slots, parts, strict=True):
+        if self._slots[k].row >= 0:
+          self._write_tangents(k, positions, part)
     return tangents
 
   def current_updates(self) -> list[MeshUpdate]:
@@ -617,19 +628,24 @@ class DynamicMeshes:
     resized = len(positions) != copy.nvert
     copy.nvert = len(positions)
     whole_copy = change is None or bool(moved.intersection(copy.slots))
-    # The tangents follow the baked triangles' points, first-set UVs and normals.
-    rewritten = whole_copy or change.points or change.triangles or change.corners & {"normals", "uv0"}
-    tangents = self._tangents is not None and bool(rewritten)
-    # The sub-slots' triangles and corner values, baked when written. Moving points or cutting
-    # new triangles keeps the given values, but a stretched copy's normals: one its stretch zeroes
-    # is its triangle's (`writable.bake_parts`).
-    stretched = not np.array_equal(copy.shape, np.eye(3))
-    renormal = change is not None and (change.points or change.triangles) and stretched and "normals" in asset.attributes
-    parts = (
-      bake_parts(geo, copy.shape, positions)
-      if whole_copy or change.triangles or change.corners or renormal or tangents
-      else None
-    )
+    # What each uploaded sub-slot rewrites of its corner values and tangents; it bakes its
+    # triangles and the attributes it reads (moving points alone keeps them all, but for a
+    # stretched copy's normals and the tangents).
+    transformed = not np.array_equal(copy.shape, np.eye(3))
+    plans = [
+      corner_plan(
+        change or _UNCHANGED,
+        whole=change is None or k in moved,
+        transformed=transformed,
+        attributes=asset.attributes,
+        has_tangents=self._tangents is not None,
+      )
+      if self._slots[k].row >= 0
+      else _NO_CORNERS
+      for k in copy.slots
+    ]
+    reads = [read for _, read, _ in plans]
+    parts = bake_parts(geo, copy.shape, positions, read_by_part=reads) if whole_copy or change.triangles or any(reads) else None
     box = (positions.min(axis=0), positions.max(axis=0)) if len(positions) else None
     order, ends = geo.order(), np.cumsum(geo.counts)
     built: list[int] = []
@@ -648,16 +664,17 @@ class DynamicMeshes:
         slot.inverse = order[ends[j] - t : ends[j]].astype(np.int32)
       if k in moved:
         self._write_corner_rows(k)
+      write, _, tangent = plans[j]
       for name, _ in CORNER_ATTRIBUTES:
-        if name in asset.attributes and (whole or name in change.corners or (name == "normals" and renormal)):
+        if name in write:
           self._write_corners(k, name, parts[j].corners[name])  # type: ignore[index]
+      if tangent:
+        self._write_tangents(k, positions, parts[j])  # type: ignore[index]
       rebuild = new_triangles or resized or vert_moved or slot.mesh is None
       if self._blas(k, vb, len(positions), t, rebuild=rebuild, refit=change is not None and change.points):
         built.append(k)
       if whole or vert_moved or change.points or change.triangles or change.corners:
         self._write_rows(k, positions, triangles, box)
-    if tangents:
-      self._write_tangents(q, positions, parts)  # type: ignore[arg-type]
     if change is None or change.points:
       self._write_floors(q, positions)
     return built
@@ -720,15 +737,11 @@ class DynamicMeshes:
       else:
         slot.uv1_range = ranges[0]
 
-  def _write_tangents(self, q: int, positions: np.ndarray, parts: Sequence[BakedPart]) -> None:
-    """Writes copy q's corner tangents (`writable.corner_tangents`; `positions` and `parts`: its
-    baked geometry) where its sub-slots carry normals and first-set UVs."""
-    if self._tangents is None:
-      return
-    for k, part in zip(self._copies[q].slots, parts, strict=True):
-      base = int(self._layout.corner["normals"][k])
-      if base >= 0 and self._slots[k].row >= 0 and "uv0" in part.corners:
-        self._send(self._tangents, base, octahedral.pack_tangents_host(corner_tangents(positions, part)))
+  def _write_tangents(self, k: int, positions: np.ndarray, part: BakedPart) -> None:
+    """Writes slot k's corner tangents (`corner_tangents`; `positions` and `part`: its copy's baked
+    positions and its baked triangles with their `writable.TANGENT_INPUTS`) at its normals' rows."""
+    base = int(self._layout.corner["normals"][k])
+    self._send(self._tangents, base, octahedral.pack_tangents_host(corner_tangents(positions, part)))  # type: ignore[arg-type]
 
   def _write_rows(
     self, k: int, positions: np.ndarray, triangles: np.ndarray, box: tuple[np.ndarray, np.ndarray] | None
