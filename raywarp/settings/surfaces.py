@@ -136,6 +136,12 @@ class Post:
     denoiser: temporal-spatial denoiser on linear HDR before display ("off" or "svgf") (R).
     svgf_passes: number of variance-guided a-trous wavelet passes for SVGF, in [1, 5] (R).
     svgf_alpha: temporal exponential moving average floor for SVGF color accumulation (R).
+    dof_blades: aperture blades of the ray DoF bokeh: 0 a disk, else a regular polygon of that
+      many corners, at least 3 (R).
+    dof_blade_rotation: counterclockwise rotation [rad] of the blade polygon in the camera frame
+      (x right, y up); at 0 its first side faces +x (R).
+    dof_aperture_ratio: anamorphic ratio of the ray DoF aperture: its height over its width, the
+      disk or polygon squeezed horizontally above 1 (R).
   """
 
   tone_mapper: ToneMapperName = runtime_field("pbr_neutral")  # noqa: RUF009  # a dataclasses.field
@@ -152,10 +158,15 @@ class Post:
   denoiser: DenoiserName = runtime_field("off")  # noqa: RUF009  # a dataclasses.field
   svgf_passes: int = runtime_field(4, ge=1, le=5)
   svgf_alpha: float = runtime_field(0.05, gt=0.0, le=1.0)
+  dof_blades: int = runtime_field(0, ge=0)
+  dof_blade_rotation: float = runtime_field(0.0, gt=-math.inf, lt=math.inf)
+  dof_aperture_ratio: float = runtime_field(1.0, gt=0, lt=math.inf)
 
   def __post_init__(self) -> None:
     """Validates the group (ValueError for an invalid value)."""
     validate(self, "post")
+    if self.dof_blades in (1, 2):
+      raise ValueError(f"post.dof_blades must be 0 (a disk) or at least 3, got {self.dof_blades}")
     if not is_rgb(self.sss_falloff):
       raise ValueError(f"post.sss_falloff must be an rgb triple, got {self.sss_falloff!r}")
     object.__setattr__(self, "sss_falloff", rgb_tuple(self.sss_falloff))

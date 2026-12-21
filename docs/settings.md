@@ -464,6 +464,7 @@ transform:
 | `bloom_strength`, `bloom_threshold`, `bloom_knee` | additive soft-knee HDR bloom pyramid before tone mapping with **`K007` fused bottom-mip turnaround** (`-6.8%` to `-7.0%`, `0.233 ms` @ 1080p, `MAE=0.0`; `bloom_strength=0.0` off by default; `0.08` in `QUALITY`). Defaults `bloom_threshold=1.6, bloom_knee=0.2` extract zero energy below `1.28` exposed linear HDR — eliminating haze on diffuse surfaces and normal skyboxes (`-7.6×` global haze) while keeping crisp halos on super-white HDR emitters |
 | `sss_strength`, `sss_width`, `sss_falloff` | screen-space masked separable Burley subsurface scattering (`0.0`: off; masked in Stage 2 to SSS materials only) |
 | `dof_aperture`, `dof_focus_distance`, `dof_max_coc`, `dof_mode` | thin-lens Depth of Field / Bokeh (`0.0`: off). `dof_mode="post"` runs noise-free tiled linear-HDR Karis-weighted gather Bokeh; `dof_mode="ray"` traces thin-lens primary rays (opt-in stochastic tier). The render's `seed` picks their aperture samples: `0` takes one fixed sample per pixel, and the four seeds `4g + 1` to `4g + 4` take one sample in each quadrant of the aperture (average their four renders for a stratified four-sample bokeh) |
+| `dof_blades`, `dof_blade_rotation`, `dof_aperture_ratio` | shape of the `dof_mode="ray"` aperture: `0` blades a disk, else a regular polygon of at least 3 corners inscribed in the radius, turned counterclockwise by `dof_blade_rotation` radians in the camera frame (x right, y up; `0`: a side faces +x); `dof_aperture_ratio` is the bokeh's height over its width (the aperture's x divided by it), as Blender's Cycles camera. They are written into each camera's `Lens` row in place (captured graphs stay valid). A `Lens` built by hand without a ratio (its field left at 0) samples the round aperture of ratio 1; the setting itself must be positive and finite |
 | `denoiser`, `svgf_passes`, `svgf_alpha` | `"off"` (default) or `"svgf"` (temporal-spatial variance-guided a-trous wavelet denoiser on linear HDR; 1–5 passes). Reset per world with `r.reset_worlds(ids)` |
 
 <!-- SHOWCASE: settings/tone_mapper.webp (docs/assets/SHOTS.md) -->
@@ -672,6 +673,9 @@ The table is generated from the field metadata, so it is the source of truth. Ki
 | `post.denoiser` | `'off'` | runtime |  |
 | `post.svgf_passes` | `4` | runtime |  |
 | `post.svgf_alpha` | `0.05` | runtime |  |
+| `post.dof_blades` | `0` | runtime |  |
+| `post.dof_blade_rotation` | `0.0` | runtime |  |
+| `post.dof_aperture_ratio` | `1.0` | runtime |  |
 | `atmosphere.color` | `(0.5, 0.5, 0.5)` | runtime |  |
 | `atmosphere.start` | `0.0` | runtime |  |
 | `atmosphere.end` | `0.0` | runtime |  |
@@ -737,7 +741,7 @@ The runtime fields, by group:
 - `transparency`: `max_layers` (rebuilds)
 - `gi`: `basis` (rebuilds), `spacing` (rebuilds), `max_probes` (rebuilds), `bounds` (rebuilds), `rays` (rebuilds), `normal_bias` (rebuilds), `update_every`, `bake_updates` (rebuilds), `relight`
 - `surfaces`: `foliage_mip_coverage`
-- `post`: `tone_mapper`, `bloom_strength`, `bloom_threshold`, `bloom_knee`, `sss_strength`, `sss_width`, `sss_falloff`, `dof_aperture`, `dof_focus_distance`, `dof_max_coc`, `dof_mode`, `denoiser`, `svgf_passes`, `svgf_alpha`
+- `post`: `tone_mapper`, `bloom_strength`, `bloom_threshold`, `bloom_knee`, `sss_strength`, `sss_width`, `sss_falloff`, `dof_aperture`, `dof_focus_distance`, `dof_max_coc`, `dof_mode`, `denoiser`, `svgf_passes`, `svgf_alpha`, `dof_blades`, `dof_blade_rotation`, `dof_aperture_ratio`
 - `atmosphere`: `color`, `start`, `end`, `haze`, `height_falloff`, `base_height`
 - `exposure`: `mode`, `ev100`, `metering`, `key`, `compensation`, `min_ev`, `max_ev`, `adaptation`, `frame_time`
 - `grading`: `enabled`, `kelvin`, `tint`, `lift`, `gamma`, `gain`, `saturation`, `lut`, `lut_strength`, `lut_input_space`

@@ -116,6 +116,56 @@ def concentric_disk(
   return wp.vec2(r * wp.cos(theta), r * wp.sin(theta))
 
 
+@wp.func
+def regular_polygon(
+  # In:
+  corners: wp.float32,
+  rotation: wp.float32,
+  u: wp.float32,
+  v: wp.float32,
+) -> wp.vec2:
+  """Area-uniform mapping from `[0, 1)^2` to the regular polygon of `corners` corners inscribed in
+  the unit circle, turned counterclockwise by `rotation` [rad] (0: its first side faces +x).
+
+  `u * corners` picks the triangle between the centre and one side, its fraction and `v` a uniform
+  point of the triangle (Turk 1990's square-root warp).
+  """
+  s = u * corners
+  side = wp.floor(s)
+  t = wp.sqrt(s - side)
+  a = 1.0 - t
+  b = v * t
+  half = wp.pi / corners
+  p = wp.vec2((a + b) * wp.cos(half), (a - b) * wp.sin(half))
+  angle = rotation + side * 2.0 * half
+  c = wp.cos(angle)
+  sn = wp.sin(angle)
+  return wp.vec2(c * p[0] - sn * p[1], sn * p[0] + c * p[1])
+
+
+@wp.func
+def aperture_point(
+  # In:
+  lens: Lens,
+  u: wp.float32,
+  v: wp.float32,
+) -> wp.vec2:
+  """The point of `lens`'s unit aperture at `(u, v)` in `[0, 1)^2`: the disk (`concentric_disk`) or
+  the regular polygon of `lens.dof_blades` blades turned by `lens.dof_blade_rotation`
+  (`regular_polygon`), its x divided by `lens.dof_aperture_ratio` (anamorphic bokeh).
+
+  A ratio of exactly 0 is a `Lens` built without one (its fields start at zero): it stands for 1,
+  a round aperture. The camera rig always writes a positive ratio.
+  """
+  p = wp.vec2(0.0)
+  if lens.dof_blades == 0:
+    p = concentric_disk(u, v)
+  else:
+    p = regular_polygon(wp.float32(lens.dof_blades), lens.dof_blade_rotation, u, v)
+  ratio = wp.where(lens.dof_aperture_ratio == 0.0, 1.0, lens.dof_aperture_ratio)
+  return wp.vec2(p[0] / ratio, p[1])
+
+
 @wp.func(inline=True)
 def _cmj_permute(
   # In:
@@ -438,8 +488,9 @@ def thin_lens_ray(
   sy: wp.int32,
 ) -> tuple[wp.vec3, wp.vec3]:
   """Perturbs a perspective camera-frame ray `(ray_dir_cam, ray_offset_cam)` across a thin-lens
-  circular aperture of radius `pix.lens.aperture_radius` focused at `pix.lens.focus_distance`,
-  at the aperture sample of key `pix.lens_key` (`_keyed_lens_sample_uv`).
+  aperture of radius `pix.lens.aperture_radius` (a disk or a blade polygon, `aperture_point`)
+  focused at `pix.lens.focus_distance`, at the aperture sample of key `pix.lens_key`
+  (`_keyed_lens_sample_uv`).
 
   Zero cost when `pix.lens.aperture_radius <= 0.0` (returns inputs unchanged).
   """
@@ -452,7 +503,7 @@ def thin_lens_ray(
     jy_q = wp.uint32(wp.int32(wp.round((pix.jitter[1] + 0.5) * 4096.0)))
     temporal_key = (jx_q * _CMJ_S0) ^ (jy_q * _CMJ_S1)
   uv = _keyed_lens_sample_uv(pix.px, pix.py, subdiv, sx, sy, temporal_key, pix.lens_key)
-  disk = concentric_disk(uv[0], uv[1]) * aperture
+  disk = aperture_point(pix.lens, uv[0], uv[1]) * aperture
   focus_z = wp.max(pix.lens.focus_distance, 1.0e-4)
   if (
     pix.lens.projection == wp.static(int(ProjectionType.FISHEYE))

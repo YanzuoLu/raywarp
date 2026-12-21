@@ -134,6 +134,13 @@ _INPLACE_PARAMS_FIELDS: Final = frozenset({
   "lighting.fill",
   "lighting.fill_color",
 })
+# The ray DoF aperture's shape: rewritten in the cameras' lens rows (`CameraRig.set_lens_optics`),
+# which captured graphs read in place (skip `_configure()`, graphs stay valid).
+_INPLACE_LENS_FIELDS: Final = frozenset({
+  "post.dof_blades",
+  "post.dof_blade_rotation",
+  "post.dof_aperture_ratio",
+})
 # Maximum per-sim `_graph_arrays` dicts cached (matches `graph.CAPACITY`).
 _SIM_ARRAYS_CAP: Final = graph.CAPACITY
 # Every module the renderers load hashes each shared function once per process.
@@ -626,7 +633,7 @@ class Renderer[S](RendererControls[S]):
       return True
     keys = diff.keys()
     if (
-      not keys <= (_INPLACE_BUFFER_FIELDS | _INPLACE_PARAMS_FIELDS)
+      not keys <= (_INPLACE_BUFFER_FIELDS | _INPLACE_PARAMS_FIELDS | _INPLACE_LENS_FIELDS)
       or new.atmosphere.fog != old.atmosphere.fog
       or (new.sensor.aberration > 0.0) != (old.sensor.aberration > 0.0)
       or new.deferred_without_auto() != old.deferred_without_auto()
@@ -663,6 +670,8 @@ class Renderer[S](RendererControls[S]):
       for name, value in transform.defaults(new).items():
         self._per_world.renderer_default(name).assign([value])
       self._tables.grading.update_static(new)
+    if keys & _INPLACE_LENS_FIELDS:
+      self._write_lens_optics()
     if keys & _INPLACE_PARAMS_FIELDS:
       self._params.ambient = wp.vec3(*(float(c) * float(new.lighting.fill) for c in new.lighting.fill_color))
       # `Params.ambient` is passed by value in captured graphs: bump version only when it changes.
@@ -851,6 +860,21 @@ class Renderer[S](RendererControls[S]):
       self._tsr = tsr_lib.Tsr(self.device, self.nworld, trace_sizes, self._rig.sizes, variant=variant)
     self._caps = dataclasses.replace(self._caps, npix=self._trace_rig().nray)
 
+  def _write_lens_optics(self) -> None:
+    """Writes the settings' thin lens (`post.dof_*`, ray mode) and ray rolling shutter into the
+    lens rows of the main and the low-resolution camera rigs, in place."""
+    post, sensor = self.settings.post, self.settings.sensor
+    for rig in (self._rig, self._lr_rig):
+      if rig is not None:
+        rig.set_lens_optics(
+          aperture_radius=post.dof_aperture if post.dof_mode == "ray" else 0.0,
+          focus_distance=post.dof_focus_distance,
+          rolling_shutter=sensor.rolling_shutter if sensor.ray_rolling_shutter else 0.0,
+          blades=post.dof_blades,
+          blade_rotation=post.dof_blade_rotation,
+          aperture_ratio=post.dof_aperture_ratio,
+        )
+
   def _configure(self) -> None:
     """Resolves Features and Params from the settings (`resolve_features`, host only) and
     reconfigures the backend, the history and the shadow transmittance."""
@@ -895,19 +919,7 @@ class Renderer[S](RendererControls[S]):
     self._configure_area()
     self._configure_svgf()
     self._configure_taa()
-    post = self.settings.post
-    sensor = self.settings.sensor
-    self._rig.set_lens_optics(
-      aperture_radius=post.dof_aperture if post.dof_mode == "ray" else 0.0,
-      focus_distance=post.dof_focus_distance,
-      rolling_shutter=sensor.rolling_shutter if sensor.ray_rolling_shutter else 0.0,
-    )
-    if self._lr_rig is not None:
-      self._lr_rig.set_lens_optics(
-        aperture_radius=post.dof_aperture if post.dof_mode == "ray" else 0.0,
-        focus_distance=post.dof_focus_distance,
-        rolling_shutter=sensor.rolling_shutter if sensor.ray_rolling_shutter else 0.0,
-      )
+    self._write_lens_optics()
     optics = self._per_world.optics
     if optics is None:
       if self._transmit_mode != self.settings.shadows.translucent:

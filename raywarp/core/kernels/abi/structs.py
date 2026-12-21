@@ -121,6 +121,10 @@ class Lens:
     aperture_radius: thin-lens aperture radius [m] for stochastic ray DoF (0: pinhole).
     focus_distance: thin-lens focal plane distance [m] (default 1.0).
     rolling_shutter: ray-traced per-scanline rolling shutter readout fraction in [0, 1] (0: off).
+    dof_blades: thin-lens aperture blades (0: a disk, else a regular polygon of >= 3 corners).
+    dof_blade_rotation: counterclockwise rotation [rad] of the blade polygon (0: a side faces +x).
+    dof_aperture_ratio: aperture height over width (the x of a sample is divided by it); 1 and 0
+      are round, 0 standing for a Lens built without it (`camera.aperture_point`).
   """
 
   projection: int
@@ -134,6 +138,9 @@ class Lens:
   aperture_radius: float
   focus_distance: float
   rolling_shutter: float
+  dof_blades: int
+  dof_blade_rotation: float
+  dof_aperture_ratio: float
 
 
 @wp.struct

@@ -213,6 +213,14 @@ _PROJECTIONS: Final = {
 }
 
 
+# The `Lens` fields of the thin lens and the rolling shutter (`CameraRig.set_lens_optics`):
+# (aperture_radius, focus_distance, rolling_shutter, dof_blades, dof_blade_rotation,
+# dof_aperture_ratio).
+type Optics = tuple[float, float, float, int, float, float]
+# A pinhole camera without rolling shutter.
+NO_OPTICS: Final[Optics] = (0.0, 1.0, 0.0, 0, 0.0, 1.0)
+
+
 def _lens_table[NCam: IntVar](  # noqa: PLR0913  # one sequence per Lens field group
   specs: Sequence[CameraSpec],
   sizes: Sequence[tuple[int, int]],
@@ -222,12 +230,12 @@ def _lens_table[NCam: IntVar](  # noqa: PLR0913  # one sequence per Lens field g
   *,
   device: wp.Device,
   scale: int = 1,
-  optics: tuple[float, float, float] = (0.0, 1.0, 0.0),
+  optics: Optics = NO_OPTICS,
 ) -> wp.array[kernel_structs.Lens, [NCam]]:
   """The (ncam,) `kernel_structs.Lens` table of the cameras of image `sizes` on `device` (`wants`:
   each camera's `Lens.wants`; `scale`: the rendered image's scale over `sizes`, `Lens.scale`;
-  `optics`: (aperture_radius, focus_distance, rolling_shutter))."""
-  aperture_radius, focus_distance, rolling_shutter = optics
+  `optics`: the thin lens and rolling shutter, `Optics`)."""
+  aperture_radius, focus_distance, rolling_shutter, blades, blade_rotation, aperture_ratio = optics
   lenses = []
   for spec, size, (znear, zfar), a, want in zip(specs, sizes, clips, adr, wants, strict=True):
     lens = kernel_structs.Lens()
@@ -241,6 +249,9 @@ def _lens_table[NCam: IntVar](  # noqa: PLR0913  # one sequence per Lens field g
     lens.aperture_radius = float(aperture_radius)
     lens.focus_distance = float(focus_distance)
     lens.rolling_shutter = float(rolling_shutter)
+    lens.dof_blades = int(blades)
+    lens.dof_blade_rotation = float(blade_rotation)
+    lens.dof_aperture_ratio = float(aperture_ratio)
     lenses.append(lens)
   return wp.array(lenses, dtype=kernel_structs.Lens, device=device)
 
@@ -350,7 +361,7 @@ class CameraRig[NWorld: IntVar]:
       check_clip(near, far, f"camera {c}")
     self.distortion = any(_has_lens_model(s) for s in specs)
     self.wants = [_ALL_WANTS] * self.ncam
-    self._optics: tuple[float, float, float] = (0.0, 1.0, 0.0)
+    self._optics: Optics = NO_OPTICS
     self.lens: wp.array[kernel_structs.Lens, [int]] = _lens_table(
       specs, self.sizes, self.clips, self.adr, self.wants, device=device, optics=self._optics
     )
@@ -496,9 +507,33 @@ class CameraRig[NWorld: IntVar]:
     adr = [a * n * n for a in self.adr]
     return _lens_table(self.specs, self.sizes, self.clips, adr, self.wants, device=self.device, scale=n, optics=self._optics)
 
-  def set_lens_optics(self, *, aperture_radius: float, focus_distance: float, rolling_shutter: float) -> None:
-    """Sets thin-lens DoF aperture radius / focus distance and ray rolling shutter in place."""
-    optics = (float(aperture_radius), float(focus_distance), float(rolling_shutter))
+  def set_lens_optics(  # noqa: PLR0913  # one keyword per Lens field
+    self,
+    *,
+    aperture_radius: float,
+    focus_distance: float,
+    rolling_shutter: float,
+    blades: int,
+    blade_rotation: float,
+    aperture_ratio: float,
+  ) -> None:
+    """Sets the thin-lens DoF aperture (radius, focus distance, blades, blade rotation, ratio) and
+    ray rolling shutter in place.
+
+    Raises:
+      ValueError: for an aperture ratio that is not positive and finite (the Lens rows hold the
+        real ratio; only a Lens built without one reads 0 as 1, `camera.aperture_point`).
+    """
+    if not (math.isfinite(aperture_ratio) and aperture_ratio > 0.0):
+      raise ValueError(f"set_lens_optics: the aperture ratio must be positive and finite, got {aperture_ratio}")
+    optics = (
+      float(aperture_radius),
+      float(focus_distance),
+      float(rolling_shutter),
+      int(blades),
+      float(blade_rotation),
+      float(aperture_ratio),
+    )
     if optics != self._optics:
       self._optics = optics
       self._write_lens()
