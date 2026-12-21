@@ -65,7 +65,7 @@ class MaterialOptics:
   chord: Column[np.float64]
 
 
-def _solid(mats: Materials, extras: MaterialExtras) -> Column[np.bool_]:
+def solid_materials(mats: Materials, extras: MaterialExtras) -> Column[np.bool_]:
   """(m,) solid glass: fully transmissive (a partial weight blends a dielectric into another base,
   e.g. MDL tinted plastics: its continuation ray stays straight, as the transmissive layers'
   blend treats it) and not thin-walled."""
@@ -88,7 +88,7 @@ def material_optics(scene: Scene) -> MaterialOptics:
   """The optics of `scene`'s materials (module doc)."""
   mats, extras = scene.materials, scene.material_extras
   m = len(mats)
-  solid = _solid(mats, extras)
+  solid = solid_materials(mats, extras)
   material = np.asarray(scene.instances.material, np.int64)
   valid = (material >= 0) & (material < m)
   glass = np.zeros(len(material), bool)

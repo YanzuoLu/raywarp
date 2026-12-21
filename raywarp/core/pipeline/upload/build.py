@@ -52,6 +52,7 @@ from raywarp.core.pipeline.upload import mesh_lod as mesh_lod_upload
 from raywarp.core.pipeline.upload import meshes as mesh_upload
 from raywarp.core.pipeline.upload.capabilities import capabilities
 from raywarp.core.pipeline.upload.materials import InstanceMaterials, PreparedMaterials, instance_materials, material_tables
+from raywarp.core.pipeline.upload.media import scene_media
 from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOptions
 from raywarp.core.pipeline.upload.reporting import report_mask
 from raywarp.core.pipeline.upload.uv_plans import UvPlans, uv_plans
@@ -623,4 +624,5 @@ def _upload[S](
     shadow_link_mask=shadow_link_mask,
     inst_light_link_mask=inst_light_link_mask,
     inst_shadow_link_mask=inst_shadow_link_mask,
+    media=scene_media(scene, device),
   )

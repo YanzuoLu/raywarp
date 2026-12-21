@@ -60,6 +60,7 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.derive.fields import DeriveInputs
   from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots
   from raywarp.core.pipeline.textures.dynamic import DynamicTextureBank
+  from raywarp.core.pipeline.upload.media import SceneMedia
   from raywarp.core.pipeline.upload.optics import OpticsInputs
   from raywarp.core.shade.materials.material import SurfaceExt
   from raywarp.settings.fields import OutputKind
@@ -1004,6 +1005,8 @@ class GpuScene[S]:
       the classes `Renderer.set_semantics` starts from (empty: none authored).
     report: load report.
     layers: the layered lobes' static tables (None: a source without them, e.g. MuJoCo).
+    media: the media and the closed shells bounding them (`pipeline/upload/media.py`; None: a
+      vacuum world and no solid material).
   """
 
   device: wp.Device
@@ -1053,6 +1056,7 @@ class GpuScene[S]:
   inst_shadow_link_mask: np.ndarray[[int], np.dtype[np.uint64]] | None = None
   surface_ext: wp.array[SurfaceExt, [int, int]] | None = None
   texture_version: int = 0
+  media: SceneMedia | None = None
 
   def __post_init__(self) -> None:
     """Attaches any thread-local `SurfaceExt` table prepared for `self.layers.flags`."""
