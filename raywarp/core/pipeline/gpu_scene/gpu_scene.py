@@ -40,7 +40,7 @@ import numpy as np
 import warp as wp
 
 from raywarp._base.records import record_field
-from raywarp._base.types import NO_SHADOW, UV_IDENTITY, UV_MESH, ColorRule, MaterialUvMapping, MeshAdr
+from raywarp._base.types import NO_CAMERA, NO_SHADOW, UV_IDENTITY, UV_MESH, ColorRule, MaterialUvMapping, MeshAdr
 from raywarp.core.kernels.abi.rays import MeshInstance
 from raywarp.core.pipeline.gpu_scene.camera_checks import check_frame, check_lens
 from raywarp.core.pipeline.gpu_scene.deformables import Deformables
@@ -969,7 +969,8 @@ class GpuScene[S]:
     instance_twosided: (ninstance,) int32 bits (`kernels.abi.rays.TWO_SIDED`: never back-face
       culled, USD doubleSided, thin sheets seen from both sides; `CLOSED_PANE`: a closed
       see-through pane, its exit face stepped over by the camera rays; `NO_SHADOW`: shadow rays
-      pass it, USD `primvars:doNotCastShadows`: `shadow_free`).
+      pass it, USD `primvars:doNotCastShadows`: `shadow_free`; `NO_CAMERA`: camera rays pass it,
+      no `InstanceFlags.PRIMARY_VISIBLE`: `camera_free`).
     optics_inputs: what those three tables are composed of (`pipeline/upload/optics.compose`),
       recomposed per world when a renderer chooses materials per world
       (`core/pipeline/worlds/optics.py`); None when no material choice can change them (no solid,
@@ -1081,6 +1082,19 @@ def shadow_free(scene: GpuScene) -> np.ndarray[[int], np.dtype[np.bool_]]:
   """(ninstance,) the instances shadow rays pass (the `types.NO_SHADOW` bit of
   `GpuScene.instance_twosided`: USD `primvars:doNotCastShadows`)."""
   return (np.asarray(scene.instance_twosided[: scene.ninstance]) & NO_SHADOW) != 0
+
+
+def camera_free(scene: GpuScene) -> np.ndarray[[int], np.dtype[np.bool_]]:
+  """(ninstance,) the instances camera rays pass (the `types.NO_CAMERA` bit of
+  `GpuScene.instance_twosided`: no `InstanceFlags.PRIMARY_VISIBLE`)."""
+  return (np.asarray(scene.instance_twosided[: scene.ninstance]) & NO_CAMERA) != 0
+
+
+def ray_bits(scene: GpuScene) -> np.ndarray[[int], np.dtype[np.int32]]:
+  """(ninstance,) the bits of `GpuScene.instance_twosided` that select the rays an instance is
+  passed by (`types.NO_SHADOW`, `types.NO_CAMERA`): the same in every world, kept by the per-world
+  composition of the others (`core/pipeline/worlds/optics.py`)."""
+  return (np.asarray(scene.instance_twosided[: scene.ninstance]) & (NO_SHADOW | NO_CAMERA)).astype(np.int32)
 
 
 def shadow_casters(slots: Slots, declared: frozenset[str]) -> np.ndarray[[int], np.dtype[np.bool_]]:

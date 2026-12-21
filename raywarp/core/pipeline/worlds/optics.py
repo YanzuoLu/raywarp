@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Final, Literal, final
 import numpy as np
 import warp as wp
 
-from raywarp._base.types import CLOSED_PANE, NO_SHADOW, OPTICS_ROWS, TWO_SIDED, ColorRule, ShapeType
+from raywarp._base.types import CLOSED_PANE, OPTICS_ROWS, TWO_SIDED, ColorRule, ShapeType
 from raywarp.core.kernels.abi.rays import world_entry
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.platform.launches import CachedLaunch
@@ -94,7 +94,7 @@ def compose_optics(
   doubled: wp.array1d[wp.int32],
   closed: wp.array1d[wp.int32],
   chord: wp.array1d[float],
-  no_shadow: wp.array1d[wp.int32],
+  ray_bits: wp.array1d[wp.int32],
   # Data in:
   instance_material: wp.array2d[int],
   instance_color: wp.array2d[wp.vec4],
@@ -113,8 +113,8 @@ def compose_optics(
   material's medium row (the world's refraction index where solid), the shadow transmittance (the
   faces of a closed volume absorb over half its chord; the material's own from the world's base
   color (`optics.see_through`), or the tinted instance color's), `shadows.translucent` applied
-  (`mode`), and the TWO_SIDED / CLOSED_PANE bits, with NO_SHADOW where `no_shadow` (USD
-  `primvars:doNotCastShadows`)."""
+  (`mode`), and the TWO_SIDED / CLOSED_PANE bits, with the instance's `ray_bits` (NO_SHADOW: USD
+  `primvars:doNotCastShadows`; NO_CAMERA: no `InstanceFlags.PRIMARY_VISIBLE`)."""
   w, i = wp.tid()
   m = instance_material[w % instance_material.shape[0], i]
   color = instance_color[w % instance_color.shape[0], i]
@@ -179,9 +179,7 @@ def compose_optics(
   shadow_out[e] = shadow_mode(t, mode)
   for k in range(wp.static(OPTICS_ROWS)):
     optics_out[e, k] = row
-  if no_shadow[i] != 0:
-    bits = bits | wp.static(NO_SHADOW)
-  twosided_out[e] = bits
+  twosided_out[e] = bits | ray_bits[i]
 
 
 def every_closed(scene: GpuScene, inputs: OpticsInputs) -> OpticsInputs:
@@ -240,7 +238,7 @@ class WorldOptics:
   def __init__(
     self,
     inputs: OpticsInputs,
-    no_shadow: np.ndarray[[int], np.dtype[np.bool_]],
+    ray_bits: np.ndarray[[int], np.dtype[np.int32]],
     nworld: int,
     ninstance: int,
     device: wp.Device,
@@ -249,7 +247,7 @@ class WorldOptics:
     alpha: bool = False,
   ) -> None:
     """The tables of `nworld` worlds of `ninstance` instances, composed from `inputs` by `write`
-    (`no_shadow`: the instances that cast no shadow, `gpu_scene.shadow_free`)."""
+    (`ray_bits`: the NO_SHADOW / NO_CAMERA bits of each instance, `gpu_scene.ray_bits`)."""
     n = max(ninstance, 1)
     self.device = device
     self.color_rule = color_rule
@@ -268,7 +266,7 @@ class WorldOptics:
       _ints(inputs.doubled, device),
       _ints(inputs.closed, device),
       floats(inputs.chord, float),
-      _ints(no_shadow, device),
+      _ints(ray_bits, device),
     ]
     # An empty material table: no instance has a material (the inputs above are placeholders).
     self.nmaterial = len(inputs.medium)

@@ -99,12 +99,17 @@ SH_FLAG_TINTED: Final = 1 << 5  # preserve RGB shadow transmittance (else graysc
 SH_FLAG_BASE_REFL: Final = 1 << 6  # primary base glossy reflection (records hit distance for SVGF)
 SH_FLAG_SOFT: Final = 1 << 7  # penumbra filter soft-shadow ray (scatters soft_accum/pen/state)
 
-# Closest-batch ray flag in upper bits of `ClosestBatch.meta[i][0]`.
+# Closest-batch ray flags in upper bits of `ClosestBatch.meta[i][0]`: back faces not culled; a
+# camera ray (its continuation through coverage layers: `rays.CAMERA_RAY`, `layer.keeps_camera`),
+# which passes the instances unseen by the camera.
 CL_FLAG_UNCULLED: Final = 1 << 0
-# LayerQueue ray flag in upper bits of `LayerQueue.world_flags[i]`: primary hit was a completely
+CL_FLAG_CAMERA: Final = 1 << 1
+# LayerQueue ray flags in upper bits of `LayerQueue.world_flags[i]`: primary hit was a completely
 # transparent non-transmissive `AlphaMode.BLEND` texel (`opacity <= AOV_TRANSPARENT_EPS`), so the
-# first visible layer behind it writes depth / normal / seg / surface AOVs.
+# first visible layer behind it writes depth / normal / seg / surface AOVs; the layer ray is still
+# a camera ray (`CL_FLAG_CAMERA`).
 LAYER_FLAG_WRITE_OBS: Final = 1 << 0
+LAYER_FLAG_CAMERA: Final = 1 << 1
 AOV_TRANSPARENT_EPS: Final = 1.0e-3
 
 # Runtime trace flags for `ThinLaunchParams.trace_flags`.
@@ -1364,10 +1369,12 @@ def _push_layer_ray(
   medium: layer.MediumStack,
   flags: int = 0,
 ):
-  """Appends one translucent continuation layer to `LayerQueue` and `ClosestBatch`."""
+  """Appends one translucent continuation layer to `LayerQueue` and `ClosestBatch` (`flags`:
+  `LAYER_FLAG_*`; a camera ray's, `LAYER_FLAG_CAMERA`, traced as one, `CL_FLAG_CAMERA`)."""
   idx = warp_atomic_alloc(lq.count)
   if idx < lq.capacity and idx < cb.capacity:
-    _push_closest_ray(cb, idx, origin, direction, remaining, _pack_wf(worldid, 0), inside)
+    trace_flags = wp.where((flags & wp.static(LAYER_FLAG_CAMERA)) != 0, wp.static(CL_FLAG_CAMERA), 0)
+    _push_closest_ray(cb, idx, origin, direction, remaining, _pack_wf(worldid, trace_flags), inside)
     lq.origin[idx] = origin
     lq.direction[idx] = direction
     lq.max_dist[idx] = max_dist
