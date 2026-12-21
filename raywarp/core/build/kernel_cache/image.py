@@ -12,7 +12,8 @@ Layout of an image directory:
 module loads from it as from any warm cache, when its first launch needs it.
 
 The key (`process_key`) names everything a binary depends on besides its module hash: the raywarp
-sources and the caller's adapter files (digests), Python, the Warp wheel (version and the digest
+sources, the caller's adapter files and kernel modules (digests; the modules by import name),
+Python, the Warp wheel (version and the digest
 of its installed RECORD) and the CUDA toolkit Warp compiles with, the driver, the GPU architecture
 and Warp's compile settings. The builder writes its own process's key; a process running on the
 image computes its own and compares them field by field. Each entry adds the module's full hash
@@ -29,6 +30,7 @@ import concurrent.futures
 import dataclasses
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 import platform
@@ -86,6 +88,7 @@ class Entry:
     block_dim: the block size it is built (and launched) with.
     files: its binary and metadata file names.
     origin: what defines it (a Python module or a factory call).
+    source: the Python module its kernels come from.
   """
 
   dir: str
@@ -94,6 +97,7 @@ class Entry:
   block_dim: int
   files: tuple[str, ...]
   origin: str
+  source: str
 
 
 @final
@@ -124,6 +128,12 @@ class Manifest:
       return Manifest(raw["key"], entries)
     except (ValueError, KeyError, TypeError) as e:
       raise ImageError(f"damaged kernel image manifest ({e})") from e
+
+  @property
+  def modules(self) -> tuple[str, ...]:
+    """The caller kernel modules it was built with (import names, sorted)."""
+    declared = self.key.get("modules") or {}
+    return tuple(sorted(declared))  # pyrefly: ignore[bad-argument-type]
 
   @property
   def digest(self) -> str:
@@ -159,6 +169,22 @@ def sources_digest() -> str:
 def adapter_digest(files: Sequence[Path]) -> str:
   """Digest of a caller's adapter files (by base name and content)."""
   return tree_digest((p.name, p) for p in files)
+
+
+def module_digests(modules: Sequence[str]) -> dict[str, str]:
+  """sha256 of the source file of each caller kernel module of `modules`, by import name (found
+  with `importlib.util.find_spec`: a package of a dotted name is imported, the module is not).
+
+  Raises:
+    ImageError: a module without a source file.
+  """
+  out = {}
+  for name in sorted(set(modules)):
+    spec = importlib.util.find_spec(name)
+    if spec is None or spec.origin is None or not Path(spec.origin).is_file():
+      raise ImageError(f"kernel module {name!r} has no source file")
+    out[name] = _sha256(Path(spec.origin).read_bytes())
+  return out
 
 
 # Files an installer writes beside a wheel's own (where it was installed from, by what), and the
@@ -200,9 +226,11 @@ def _plain(value: object) -> object:
   return value if value is None or isinstance(value, (bool, int, float, str)) else str(value)
 
 
-def process_key(*, adapter: Sequence[Path] = (), commits: Mapping[str, str] | None = None) -> dict[str, object]:
+def process_key(
+  *, adapter: Sequence[Path] = (), commits: Mapping[str, str] | None = None, modules: Sequence[str] = ()
+) -> dict[str, object]:
   """This process's key (see the module doc), Warp initialized: the architecture of its CUDA
-  devices (`cpu` without one).
+  devices (`cpu` without one); `modules`: caller kernel modules (`module_digests`).
 
   Raises:
     ImageError: visible CUDA devices of several architectures.
@@ -218,6 +246,7 @@ def process_key(*, adapter: Sequence[Path] = (), commits: Mapping[str, str] | No
   return {
     "sources": sources_digest(),
     "adapter": adapter_digest(adapter),
+    "modules": module_digests(modules),
     "commits": dict(commits or {}),
     "python": f"{platform.python_implementation()} {platform.python_version()}",
     "warp": _warp_wheel(),

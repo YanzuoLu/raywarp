@@ -51,7 +51,7 @@ def _image(root: Path) -> tuple[Path, image.Manifest]:
   (warp_dir / ident / f"{ident}.sm90.cubin").write_bytes(b"binary")
   (warp_dir / ident / f"{ident}.meta").write_bytes(b"{}")
   (warp_dir / store.FILES).write_bytes(store.Listing.of(warp_dir))
-  entry = image.Entry(ident, "m", "0" * 64, 256, (f"{ident}.sm90.cubin", f"{ident}.meta"), "module m")
+  entry = image.Entry(ident, "m", "0" * 64, 256, (f"{ident}.sm90.cubin", f"{ident}.meta"), "module m", "m")
   manifest = image.Manifest({"arch": "sm90", "sources": "s"}, {ident: entry})
   (root / image.MANIFEST).write_bytes(manifest.encode())
   return warp_dir / ident, manifest
@@ -91,3 +91,19 @@ def test_key_mismatches_name_the_fields() -> None:
   assert image.mismatches(built, {**built, "commits": {}}) == []
   wrong = image.mismatches(built, {**built, "arch": "sm80"})
   assert len(wrong) == 1 and wrong[0].startswith("arch: image 'sm90', process 'sm80'")
+
+
+@pytest.mark.parametrize(("name", "error"), [("__main__", "__main__"), ("no_such_module_x", "importable"), ("json", "no")])
+def test_caller_modules_must_be_static_kernel_modules(name: str, error: str) -> None:
+  """A caller module is named by its import name, imports, and defines a module-level kernel."""
+  with pytest.raises(software_kernels.BuildError, match=error):
+    software_kernels.resolve_modules([name])
+
+
+def test_caller_module_digests_name_no_path() -> None:
+  """A caller module is keyed by its import name and its source file's content."""
+  digests = image.module_digests(["raywarp.core.pipeline.cameras", "raywarp.core.pipeline.cameras"])
+  assert list(digests) == ["raywarp.core.pipeline.cameras"]
+  assert len(digests["raywarp.core.pipeline.cameras"]) == 64
+  manifest = image.Manifest({"modules": digests}, {})
+  assert manifest.modules == ("raywarp.core.pipeline.cameras",)

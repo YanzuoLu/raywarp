@@ -6,8 +6,11 @@ driver's PTX JIT off, and replaces Warp's module compile (`Module._compile`) and
 module variant the image holds loads from it, any other raises `MissingKernel` naming the module,
 its hash, block size and the image. Nothing is written, and nothing loads until a launch needs it.
 
-`raywarp.core` deploys the image `RAYWARP_KERNEL_IMAGE` names, with the adapter files
-`RAYWARP_KERNEL_ADAPTER` lists (os.pathsep-separated), before any kernel module is imported.
+A caller that built the image with its own kernel modules (`software.build(modules=...)`) declares
+them: `deploy(image, modules=...)` checks the names against the image's and each one's source
+against the key, and that the image holds each one's kernels. `raywarp.core` deploys the image
+`RAYWARP_KERNEL_IMAGE` names, with the adapter files `RAYWARP_KERNEL_ADAPTER` lists
+(os.pathsep-separated) and the image's own module names, before any kernel module is imported.
 `counters`, `loaded` and `capture_loads` report what the image served.
 """
 
@@ -91,13 +94,14 @@ def adapter_files() -> list[Path]:
   return [Path(p) for p in os.environ.get(ADAPTER_ENV, "").split(os.pathsep) if p]
 
 
-def deploy(image: Path, *, adapter: Sequence[Path] = ()) -> Manifest:
+def deploy(image: Path, *, adapter: Sequence[Path] = (), modules: Sequence[str] = ()) -> Manifest:
   """Runs this process on kernel image `image` (see the module doc); call before any Warp module
-  loads and before Warp initializes CUDA.
+  loads and before Warp initializes CUDA. `modules`: the caller kernel modules the process
+  declares (none: the image's own, as recorded).
 
   Raises:
-    ImageError: the image is damaged or built for another key, CUDA was initialized first, or
-      another image is deployed.
+    ImageError: the image is damaged or built for another key or other caller modules, CUDA was
+      initialized first, or another image is deployed.
   """
   import warp as wp  # noqa: PLC0415
   from warp._src import build as warp_build  # noqa: PLC0415
@@ -108,18 +112,20 @@ def deploy(image: Path, *, adapter: Sequence[Path] = ()) -> Manifest:
   if _DEPLOYED:
     if _DEPLOYED[0].image != image:
       raise ImageError(f"kernel image {_DEPLOYED[0].image} is deployed already; cannot switch to {image}")
+    _check_declared(_DEPLOYED[0].manifest, modules)
     return _DEPLOYED[0].manifest
   if warp_context.runtime is not None and any(os.environ.get(k) != v for k, v in DRIVER_ENV.items()):
     raise ImageError("Warp initialized CUDA before the kernel image was deployed: the driver's PTX JIT stays on")
   os.environ.update(DRIVER_ENV)
   manifest = image_lib.read(image)
+  _check_declared(manifest, modules)
   image_lib.check_files(image, manifest)
   wp.config.kernel_cache_dir = str(image / image_lib.WARP_DIR)
   if warp_context.runtime is None:
     wp.init()
   else:
     warp_build.init_kernel_cache(wp.config.kernel_cache_dir)
-  wrong = image_lib.mismatches(manifest.key, image_lib.process_key(adapter=adapter))
+  wrong = image_lib.mismatches(manifest.key, image_lib.process_key(adapter=adapter, modules=manifest.modules))
   if wrong:
     raise ImageError(f"kernel image {image} ({manifest.digest}) was built for another key: " + "; ".join(wrong))
   warp_dir = Path(str(wp.config.kernel_cache_dir))
@@ -130,6 +136,24 @@ def deploy(image: Path, *, adapter: Sequence[Path] = ()) -> Manifest:
   _DEPLOYED.append(deployed_image)
   _install(warp_context, warp_build)
   return manifest
+
+
+def _check_declared(manifest: Manifest, modules: Sequence[str]) -> None:
+  """Checks declared caller `modules` (none: nothing declared) against `manifest`'s, and that it
+  holds kernels of each of its own.
+
+  Raises:
+    ImageError: other names, or a module without entries.
+  """
+  if modules and tuple(sorted(set(modules))) != manifest.modules:
+    raise ImageError(
+      f"kernel image ({manifest.digest}) holds the caller modules {list(manifest.modules)}, "
+      f"this process declares {sorted(set(modules))}"
+    )
+  sources = {e.source for e in manifest.entries.values()}
+  absent = [name for name in manifest.modules if name not in sources]
+  if absent:
+    raise ImageError(f"kernel image ({manifest.digest}) declares modules {absent} without their kernels")
 
 
 def deploy_from_environment() -> Manifest | None:

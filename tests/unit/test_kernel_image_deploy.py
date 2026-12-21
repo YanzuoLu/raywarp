@@ -1,7 +1,8 @@
 """A process on a kernel image (`raywarp/core/build/kernel_cache/deploy.py`), on the CPU: it loads
 the modules the image holds and compiles nothing; a module the image lacks raises `MissingKernel`
-with its key; a damaged image, or one built for another key, fails at import, before anything
-loads; nothing is written."""
+with its key; a damaged image, or one built for another key or other caller modules, fails at
+import, before anything loads; nothing is written. The image holds a caller module
+(`probe_kernels`), declared in its key."""
 
 from __future__ import annotations
 
@@ -59,8 +60,8 @@ files = tuple(sorted(p.name for p in (cache / ident).iterdir() if p.suffix in ("
 root = out / "image" / image.WARP_DIR / wp.config.version
 shutil.copytree(cache / ident, root / ident, ignore=lambda d, names: [n for n in names if n not in files])
 (root / store.FILES).write_bytes(store.Listing.of(root))
-entry = image.Entry(ident, module.name, module.get_module_hash(block_dim).hex(), block_dim, files, "test")
-manifest = image.Manifest(image.process_key(), {ident: entry})
+entry = image.Entry(ident, module.name, module.get_module_hash(block_dim).hex(), block_dim, files, "test", "probe_kernels")
+manifest = image.Manifest(image.process_key(modules=["probe_kernels"]), {ident: entry})
 (out / "image" / image.MANIFEST).write_bytes(manifest.encode())
 """
 
@@ -126,7 +127,7 @@ def test_image_serves_and_refuses(built: Path, tmp_path: Path) -> None:
 
 
 @pytest.mark.slow  # one interpreter per damage
-@pytest.mark.parametrize("damage", ["delete", "change", "key", "adapter"])
+@pytest.mark.parametrize("damage", ["delete", "change", "key", "adapter", "module"])
 def test_damaged_or_foreign_image_fails_at_import(built: Path, tmp_path: Path, damage: str) -> None:
   """A deleted or changed binary, another compile setting or another adapter fails as raywarp is
   imported, before any kernel loads, writing nothing."""
@@ -144,14 +145,55 @@ def test_damaged_or_foreign_image_fails_at_import(built: Path, tmp_path: Path, d
     manifest = image.read(img)
     settings = {**manifest.key["settings"], "mode": "debug"}  # pyrefly: ignore[bad-unpacking]
     (img / image.MANIFEST).write_bytes(image.Manifest({**manifest.key, "settings": settings}, manifest.entries).encode())
-  else:
+  elif damage == "adapter":
     adapter = tmp_path / "adapter.py"
     adapter.write_text("# another adapter\n")
     env["RAYWARP_KERNEL_ADAPTER"] = str(adapter)
+  else:
+    # The caller module's source as another process finds it: a comment added.
+    edited = tmp_path / "edited"
+    shutil.copytree(built, edited, ignore=shutil.ignore_patterns("image"))
+    (edited / "probe_kernels.py").write_text(KERNELS + "# edited\n")
+    built = edited
   before = _tree(img)
   done = _run("import raywarp.core", built, env)
   assert done.returncode != 0
   assert "ImageError" in done.stderr
-  expected = {"delete": "missing", "change": "content of", "key": "settings", "adapter": "adapter"}[damage]
+  expected = {"delete": "missing", "change": "content of", "key": "settings", "adapter": "adapter", "module": "modules"}[damage]
   assert expected in done.stderr
   assert _tree(img) == before
+
+
+@pytest.mark.slow  # one interpreter imports raywarp
+def test_declared_modules_must_match_the_image(built: Path, tmp_path: Path) -> None:
+  """A process declaring other caller modules than the image's fails, also once the image is
+  deployed; declaring the same ones passes."""
+  img = tmp_path / "image"
+  shutil.copytree(built / "image", img)
+  code = """
+import sys
+from pathlib import Path
+import raywarp.core
+from raywarp.core.build.kernel_cache import deploy
+img = Path(sys.argv[2])
+deploy.deploy(img, modules=["probe_kernels"])
+try:
+  deploy.deploy(img, modules=["probe_kernels", "probe_other"])
+except deploy.ImageError as e:
+  print("REFUSED", e)
+"""
+  done = subprocess.run(
+    [sys.executable, "-c", code, str(built), str(img)],
+    cwd=built,
+    env={
+      **{k: v for k, v in os.environ.items() if not k.startswith("RAYWARP_KERNEL_")},
+      "PYTHONPATH": os.pathsep.join([str(built), str(Path(raywarp.__file__).parents[1])]),
+      "RAYWARP_CACHE_DIR": "",
+      "RAYWARP_KERNEL_IMAGE": str(img),
+    },
+    capture_output=True,
+    text=True,
+    check=False,
+  )
+  assert done.returncode == 0, done.stderr
+  assert "REFUSED" in done.stdout and "probe_other" in done.stdout

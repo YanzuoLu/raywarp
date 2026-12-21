@@ -22,13 +22,18 @@ Warp's launch default 256. Counts, frame numbers, image sizes, material values a
 launch arguments: no kernel is specialized on them. `uncovered` lists the kernels of the source
 (read with `ast`) that the set does not define.
 
+`modules`: a caller's own static Warp modules, by import name (each must import and define a
+kernel at module level), added to the set at the same block sizes and recorded in the key with
+their source files' digests (`image.process_key`); a process running on the image declares the
+same names (`deploy.deploy`).
+
 `plan`: the set, its module hashes and origins, without compiling (any device: a hash is device
 independent); `--reverse` calls the factories in reverse order (a stability check). `build`:
 defines the modules on one thread, then compiles them `-j` at a time into an empty Warp kernel
 cache (`wp.force_load` at each block size), packs them (`pack.pack`: `files.json`),
 writes the manifest with this process's key (`image.process_key`: `--adapter` files, `--commit`
-labels) and publishes `OUT/image-<digest>`: written beside, made read-only, then renamed into
-place. `verify`: checks an image's files against its listing.
+labels, `--module` names) and publishes `OUT/image-<digest>`: written beside, made read-only, then
+renamed into place. `verify`: checks an image's files against its listing.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ import argparse
 import ast
 import dataclasses
 import importlib
+import importlib.util
 import itertools
 import json
 import os
@@ -254,6 +260,7 @@ class Variant:
     dir: its kernel cache directory (`Module.get_module_identifier`).
     hash: its full module hash (hex).
     origin: what defines it.
+    source: the Python module its kernels come from.
   """
 
   module: wp.Module
@@ -261,6 +268,7 @@ class Variant:
   dir: str
   hash: str
   origin: str
+  source: str
 
 
 @dataclasses.dataclass
@@ -302,8 +310,34 @@ def _origin_module(module: wp.Module) -> str:
   return next(iter(module.kernels.values())).func.__module__
 
 
-def _snapshot(origins: Mapping[str, str]) -> dict[str, Variant]:
-  """Every module variant of the set defined so far, by directory."""
+class BuildError(RuntimeError):
+  """The set cannot be built as asked: a caller module that is not a static kernel module, or a
+  kernel cache that does not match the set."""
+
+
+def resolve_modules(names: Sequence[str]) -> tuple[str, ...]:
+  """Caller modules `names` imported, sorted and without repeats.
+
+  Raises:
+    BuildError: `__main__`, a module that cannot be found, or one defining no module-level kernel.
+  """
+  from warp._src import context as warp_context  # noqa: PLC0415
+
+  out = tuple(sorted(set(names)))
+  for name in out:
+    if name == "__main__":
+      raise BuildError("a kernel image cannot hold __main__'s kernels: name the module by its import name")
+    if importlib.util.find_spec(name) is None:
+      raise BuildError(f"kernel module {name!r} is not importable")
+    importlib.import_module(name)
+    if not any(_origin_module(m) == name for m in list(warp_context.user_modules.values()) if m.kernels):
+      raise BuildError(f"module {name!r} defines no module-level Warp kernel")
+  return out
+
+
+def _snapshot(origins: Mapping[str, str], modules: Sequence[str] = ()) -> dict[str, Variant]:
+  """Every module variant of the set defined so far, by directory: raywarp's outside `EXCLUDED`
+  and those of caller `modules`."""
   from warp._src import context as warp_context  # noqa: PLC0415
 
   out = {}
@@ -311,12 +345,12 @@ def _snapshot(origins: Mapping[str, str]) -> dict[str, Variant]:
     if not module.kernels:
       continue
     source = _origin_module(module)
-    if not source.startswith("raywarp.") or _excluded(source):
+    if source not in modules and (not source.startswith("raywarp.") or _excluded(source)):
       continue
     for bd in block_dims(module):
       origin = origins.get(module.name) or (f"kernel {source}" if _unique(module) else f"module {source}")
       ident = module.get_module_identifier(block_dim=bd)
-      out[ident] = Variant(module, bd, ident, module.get_module_hash(bd).hex(), origin)
+      out[ident] = Variant(module, bd, ident, module.get_module_hash(bd).hex(), origin, source)
   return out
 
 
@@ -325,16 +359,22 @@ def define(
   reverse: bool = False,
   log: Callable[[str], None] = print,
   imported: Callable[[list[Variant]], None] | None = None,
+  modules: Sequence[str] = (),
 ) -> Universe:
-  """Imports every kernel module and calls every factory over its domain, on this thread;
-  `imported(state 0)` runs in between (a factory call changes the shared modules it adds to)."""
-  modules = [name for name in kernel_files() if not _excluded(name)]
+  """Imports every kernel module (and caller `modules`, `resolve_modules`) and calls every factory
+  over its domain, on this thread; `imported(state 0)` runs in between (a factory call changes the
+  shared modules it adds to)."""
   start = time.perf_counter()
-  for name in modules:
+  caller = resolve_modules(modules)
+  own = [name for name in kernel_files() if not _excluded(name)]
+  for name in own:
     importlib.import_module(name)
-  variants = _snapshot({})
+  variants = _snapshot({}, caller)
   state0 = sorted(variants)
-  log(f"imported {len(modules)} kernel modules: {len(state0)} module variants ({time.perf_counter() - start:.1f} s)")
+  log(
+    f"imported {len(own)} kernel modules and {len(caller)} caller modules: {len(state0)} module variants "
+    f"({time.perf_counter() - start:.1f} s)"
+  )
   if imported is not None:
     imported([variants[i] for i in state0])
   origins: dict[str, str] = {}
@@ -349,7 +389,7 @@ def define(
         kernels.append(k)
         args = ", ".join(f"{a}={_label(v)}" for a, v in call.items())
         origins.setdefault(k.module.name, f"{fam.name}({args})")
-  after = _snapshot(origins)
+  after = _snapshot(origins, caller)
   state1 = sorted(after)
   variants.update(after)
   log(
@@ -447,14 +487,27 @@ def _rehash(module: wp.Module, block_dim: int) -> str:
   return warp_context.ModuleHasher(module._get_live_kernels(), options).get_hash().hex()  # noqa: SLF001
 
 
-def build(out: Path, *, device: str, workers: int, adapter: Sequence[Path], commits: Mapping[str, str]) -> Path:
-  """Builds and publishes the kernel image (see the module doc); returns its directory."""
+def build(  # noqa: PLR0913 (the build's inputs)
+  out: Path,
+  *,
+  device: str,
+  workers: int = 1,
+  adapter: Sequence[Path] = (),
+  commits: Mapping[str, str] | None = None,
+  modules: Sequence[str] = (),
+) -> Path:
+  """Builds and publishes the kernel image of raywarp and caller `modules` under `out` (see the
+  module doc); returns the published image directory.
+
+  Raises:
+    BuildError: see `resolve_modules`; a kernel cache that does not match the set.
+  """
   if os.environ.get("RAYWARP_KERNEL_IMAGE"):
-    raise SystemExit("RAYWARP_KERNEL_IMAGE is set: a build compiles, unset it")
+    raise BuildError("RAYWARP_KERNEL_IMAGE is set: a build compiles, unset it")
   out.mkdir(parents=True, exist_ok=True)
   stage = out / "stage"
   if stage.exists():
-    raise SystemExit(f"{stage} exists: a build starts from an empty kernel cache")
+    raise BuildError(f"{stage} exists: a build starts from an empty kernel cache")
   log = _logger(out / "build.log")
   started = time.perf_counter()
   import warp as wp  # noqa: PLC0415
@@ -466,11 +519,15 @@ def build(out: Path, *, device: str, workers: int, adapter: Sequence[Path], comm
   wp.init()
   cache = Path(str(wp.config.kernel_cache_dir))
   dev = wp.get_device(device)
-  key = image.process_key(adapter=adapter, commits=commits)
+  key = image.process_key(adapter=adapter, commits=commits, modules=modules)
   log(f"key {json.dumps(key, sort_keys=True)}")
 
   # State 0 compiles before the factories run: the shared modules as importing makes them.
-  universe = define(log=log, imported=lambda state0: _compile(dev, [(v.module, v.block_dim) for v in state0], workers, log))
+  universe = define(
+    log=log,
+    imported=lambda state0: _compile(dev, [(v.module, v.block_dim) for v in state0], workers, log),
+    modules=modules,
+  )
   later = [universe.variants[i] for i in universe.state1 if i not in set(universe.state0)]
   _compile(dev, [(v.module, v.block_dim) for v in later], workers, log)
   changed = [
@@ -479,7 +536,7 @@ def build(out: Path, *, device: str, workers: int, adapter: Sequence[Path], comm
     if _rehash(universe.variants[i].module, universe.variants[i].block_dim) != universe.variants[i].hash
   ]
   if changed:
-    raise SystemExit(f"module hashes changed during the build: {changed}")
+    raise BuildError(f"module hashes changed during the build: {changed}")
   arch = dev.arch
   entries = {}
   missing = []
@@ -488,11 +545,11 @@ def build(out: Path, *, device: str, workers: int, adapter: Sequence[Path], comm
     if not all((cache / ident / n).is_file() for n in names):
       missing.append(ident)
     entries[ident] = image.Entry(
-      dir=ident, name=v.module.name, hash=v.hash, block_dim=v.block_dim, files=names, origin=v.origin
+      dir=ident, name=v.module.name, hash=v.hash, block_dim=v.block_dim, files=names, origin=v.origin, source=v.source
     )
   extra = sorted({p.name for p in cache.glob("wp_*")} - set(universe.variants))
   if missing or extra:
-    raise SystemExit(f"kernel cache does not match the set: missing {missing}, extra {extra}")
+    raise BuildError(f"kernel cache does not match the set: missing {missing}, extra {extra}")
   pack_lib.pack(out, cache)
   listing_path = out / "store" / "warp" / wp.config.version / store.FILES
   manifest = image.Manifest(key, entries)
@@ -517,7 +574,7 @@ def _publish(out: Path, cache: Path, listing_path: Path, manifest: object) -> Pa
   assert isinstance(manifest, image.Manifest)
   final = out / f"image-{manifest.digest}"
   if final.exists():
-    raise SystemExit(f"{final} exists")
+    raise BuildError(f"{final} exists")
   tmp = out / f".{final.name}.tmp-{os.getpid()}"
   root = tmp / image.WARP_DIR / wp.config.version
   listing = store.Listing.parse(listing_path.read_bytes()).files
@@ -553,9 +610,9 @@ def _logger(path: Path) -> Callable[[str], None]:
   return log
 
 
-def plan(out: Path | None, *, reverse: bool) -> None:
+def plan(out: Path | None, *, reverse: bool, modules: Sequence[str] = ()) -> None:
   """Prints (or writes) the set and the coverage checks without compiling."""
-  universe = define(reverse=reverse)
+  universe = define(reverse=reverse, modules=modules)
   rows = universe.plan()
   result = {
     "variants": rows,
@@ -595,20 +652,22 @@ def main(argv: list[str] | None = None) -> None:
   s = sub.add_parser("plan")
   s.add_argument("--out", type=Path, default=None)
   s.add_argument("--reverse", action="store_true")
+  s.add_argument("--module", action="append", default=[], help="a caller module's import name")
   s = sub.add_parser("build")
   s.add_argument("out", type=Path)
   s.add_argument("--device", default="cuda:0")
   s.add_argument("-j", type=int, default=min(16, os.cpu_count() or 1))
   s.add_argument("--adapter", type=Path, action="append", default=[])
   s.add_argument("--commit", action="append", default=[], help="NAME=SHA, recorded in the key")
+  s.add_argument("--module", action="append", default=[], help="a caller module's import name")
   s = sub.add_parser("verify")
   s.add_argument("image", type=Path)
   a = p.parse_args(argv)
   if a.cmd == "plan":
-    plan(a.out, reverse=a.reverse)
+    plan(a.out, reverse=a.reverse, modules=a.module)
   elif a.cmd == "build":
     commits = dict(c.split("=", 1) for c in a.commit)
-    print(build(a.out, device=a.device, workers=a.j, adapter=a.adapter, commits=commits))
+    print(build(a.out, device=a.device, workers=a.j, adapter=a.adapter, commits=commits, modules=a.module))
   else:
     verify(a.image)
 
