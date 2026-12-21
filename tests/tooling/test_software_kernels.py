@@ -1,6 +1,6 @@
-"""The software renderer's kernel set (`tools/release/software_kernels.py`) and the kernel image
-files it writes (`raywarp/core/build/kernel_cache/image.py`): coverage of the source, manifest
-round trip, file and key checks."""
+"""The software renderer's kernel set (`raywarp/core/build/kernel_cache/software.py`) and the
+kernel image files it writes (`image.py`): coverage of the source, manifest round trip, file and
+key checks."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from raywarp.core.build.kernel_cache import image, store
-from tools.release import software_kernels
+from raywarp.core.build.kernel_cache import software as software_kernels
 
 
 @pytest.mark.slow  # defines every module of the set (about a minute on the CPU)
@@ -25,6 +25,15 @@ def test_set_defines_every_kernel_of_the_source() -> None:
   # Two variants of one module live side by side: the LBVH at its reduce block and at 256.
   lbvh = {r["block_dim"] for r in rows if r["module"] == "raywarp.core.trace.accel.lbvh"}
   assert lbvh == {128, 256}
+
+
+def test_kernel_files_read_the_installed_package() -> None:
+  """The set's sources are the installed package's modules that decorate a kernel: the generator,
+  whose docstrings name the decorator, is not one of them."""
+  files = software_kernels.kernel_files()
+  assert all(path.is_relative_to(software_kernels.PACKAGE) for path in files.values())
+  assert "raywarp.core.trace.optix.thin_software" in files
+  assert "raywarp.core.build.kernel_cache.software" not in files
 
 
 def test_families_cover_every_factory_by_name() -> None:
