@@ -401,3 +401,101 @@ def test_cuda_srgb8_texture_dropped_during_a_capture_is_released_after_it() -> N
   # A first capture's own allocations, a control capture, then the capture dropping the texture.
   runs = [_captured_fill(out, drop) for drop in (lambda: None, lambda: None, texture.clear)]
   assert runs[2][0] - runs[1][0] >= 16 << 20  # the 2048 x 2048 RGBA8 mip chain: 21 MiB
+
+
+def _uploaded(textured: bool = True) -> tuple[rw.GpuScene, int, int]:
+  """A Scene upload of a textured quad (an untextured one without `textured`): the GPU
+  scene, the host texture and the slot its material's base color reads (-1 without textures)."""
+  sb = SceneBuilder()
+  mesh = sb.add_mesh(
+    np.array([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], np.float32),
+    np.array([[0, 1, 2], [0, 2, 3]], np.int32),
+    uvs=np.array([[0, 0], [1, 0], [1, 1], [0, 1]], np.float32),
+  )
+  material = Material(base_color=(1.0, 1.0, 1.0))
+  tex = -1
+  if textured:
+    tex = sb.add_texture(np.random.default_rng(21).integers(0, 256, (8, 8, 4), dtype=np.uint8))
+    material = material.with_texture(Slot.BASE_COLOR, TextureRef(tex))
+  sb.add_instance(InstanceKind.MESH, mesh=mesh, material=sb.add_material(material), xform=np.eye(4, dtype=np.float32))
+  gpu = rw.upload(sb.build(), device="cpu")
+  return gpu, tex, int(gpu.tables["material.texture"].numpy()[0, 0, int(TexRole.RGB)])
+
+
+def _texture_tables(gpu: rw.GpuScene) -> tuple[object, ...]:
+  """What binding a texture slot changes: the texture list and its contents, the kernel arrays and
+  their values, the texture version."""
+  return (
+    gpu.textures,
+    list(gpu.textures),
+    gpu.texture_array,
+    gpu.tex_size,
+    gpu.tex_size.numpy().tolist(),
+    gpu.tex_layout,
+    gpu.tex_layout.numpy().tolist(),
+    gpu.texture_version,
+  )
+
+
+def test_bank_refuses_the_reserved_slot_of_an_uploaded_scene(monkeypatch: pytest.MonkeyPatch) -> None:
+  """Slot 0 of an uploaded Scene is its reserved white texture: `add` refuses it before making a
+  texture and `register` before binding one, naming the query to use; the tables, the bank and
+  the name are left as they were, and the material's own slot binds."""
+  gpu, tex, rgb = _uploaded()
+  assert gpu.texture_slots(tex) == (rgb,) and rgb > 0
+  bank = DynamicTextureBank(gpu)
+  before = _texture_tables(gpu)
+  existing = DynamicTexture(8, 8, device="cpu")
+
+  def no_texture(*_: object, **__: object) -> None:
+    raise AssertionError("a refused slot made a texture")
+
+  with monkeypatch.context() as m:
+    m.setattr(dynamic, "DynamicTexture", no_texture)
+    with pytest.raises(ValueError, match=r"slot 0 .*reserved white texture.*texture_slots"):
+      bank.add("screen", 8, 8, slot=0)
+  with pytest.raises(ValueError, match=r"slot 0 .*reserved white texture.*texture_slots"):
+    bank.register("screen", existing, slot=0)
+  with pytest.raises(ValueError, match="out of range"):
+    bank.register("screen", existing, slot=len(gpu.textures))
+  assert _texture_tables(gpu) == before and len(bank) == 0 and "screen" not in bank
+  assert bank.add("screen", 8, 8, slot=rgb)[0] == rgb
+  assert bank.register("other", existing) == len(before[1])  # appended
+
+
+def test_bank_appends_to_a_scene_without_textures_and_keeps_its_reserved_slot() -> None:
+  gpu, _, rgb = _uploaded(textured=False)
+  assert rgb == -1 and len(gpu.textures) == 1 and gpu._texture_slots_by_source == ()
+  bank = DynamicTextureBank(gpu)
+  with pytest.raises(ValueError, match="reserved white texture"):
+    bank.add("screen", 4, 4, slot=0)
+  assert bank.add("screen", 4, 4)[0] == 1
+
+
+def test_unattached_bank_numbers_from_zero() -> None:
+  bank: DynamicTextureBank[None] = DynamicTextureBank()
+  slot, _ = bank.add("screen", 4, 4, device="cpu")
+  assert slot == 0 and bank.register("again", DynamicTexture(4, 4, device="cpu"), slot=0) == 0
+
+
+def test_bank_binds_texture_zero_of_a_mujoco_model() -> None:
+  """A MuJoCo model's texture ids are its own: texture 0 is a real texture, bindable at slot 0
+  (no reserved slot, no host texture map)."""
+  mujoco = pytest.importorskip("mujoco")
+  mjw = pytest.importorskip("mujoco_warp")
+  import raywarp.integrations.mujoco as rw_mj  # noqa: PLC0415  # needs MuJoCo
+
+  xml = """<mujoco><asset>
+    <texture name="grid" type="2d" builtin="checker" rgb1="1 1 1" rgb2="0 0 0" width="8" height="8"/>
+    <material name="grid" texture="grid"/></asset>
+    <worldbody><geom type="plane" size="1 1 0.1" material="grid"/></worldbody></mujoco>"""
+  mjm = mujoco.MjModel.from_xml_string(xml)
+  mjd = mujoco.MjData(mjm)
+  with wp.ScopedDevice("cpu"):
+    gpu = rw_mj.scene(mjm, mjw.put_model(mjm), mjw.put_data(mjm, mjd))
+  assert int(mjm.mat_texid[0, int(mujoco.mjtTextureRole.mjTEXROLE_RGB)]) == 0
+  assert gpu.tex_size.numpy()[0].tolist() == [8.0, 8.0]  # MuJoCo texture 0 itself
+  with pytest.raises(ValueError, match="uploaded from a Scene"):
+    gpu.texture_slots(0)
+  slot, dyn = DynamicTextureBank(gpu).add("grid", 8, 8, slot=0)
+  assert slot == 0 and gpu.textures[0] is dyn.texture
