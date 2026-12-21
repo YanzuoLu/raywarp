@@ -47,7 +47,6 @@ from raywarp.core.kernels.abi.rays import FlexPart, world_entry
 from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_free
 from raywarp.core.pipeline.platform.device import host_copy, stream_handle
 from raywarp.core.trace import omm_sources
-from raywarp.core.trace.accel import reach
 from raywarp.core.trace.optix import api, dynamic, gas
 from raywarp.core.trace.optix import instances as ops
 from raywarp.core.trace.optix.context import address, device_context
@@ -142,6 +141,7 @@ class OptixScene:
     *,
     device: wp.Device,
     mesh_used: np.ndarray[[int], np.dtype[np.bool_]] | None,
+    reach_limits: wp.array[wp.vec3, [int]],
     mesh_frame: np.ndarray[[int, 3, 3], np.dtype[np.float32]] | None = None,
     alpha_cutout: bool = False,
     translucent_shadows: bool = False,
@@ -151,7 +151,8 @@ class OptixScene:
     alpha_varies: bool = True,
   ) -> None:
     """Builds the static GASes and allocates the groups on `device`'s OptiX context (`mesh_used`:
-    the meshes with their own GAS, `RendererTables.mesh_used`; `cut_all`: see `cut_instances`;
+    the meshes with their own GAS, `RendererTables.mesh_used`; `reach_limits`: the limits the
+    instance writers read, `RendererTables.reach_limits`; `cut_all`: see `cut_instances`;
     `opacity_micromaps`: the alpha test's tables are static, the cut-out meshes may get
     micromaps, `omm/micromaps.py`).
 
@@ -205,7 +206,14 @@ class OptixScene:
       self.deformables.bvhs.normals if self.deformables is not None else wp.zeros(1, dtype=wp.uint32, device=device)
     )
     self.tables = self._tables(
-      scene, instance_type, members, mesh_frame, alpha_cutout=alpha_cutout, cut_all=cut_all, micromaps=opacity_micromaps
+      scene,
+      instance_type,
+      members,
+      mesh_frame,
+      reach_limits,
+      alpha_cutout=alpha_cutout,
+      cut_all=cut_all,
+      micromaps=opacity_micromaps,
     )
     cols = _columns(layout)
     slots = _slots(layout)
@@ -271,6 +279,7 @@ class OptixScene:
     instance_type: Ids[int],
     members: dict[str, Members],
     mesh_frame: np.ndarray[[int, 3, 3], np.dtype[np.float32]] | None,
+    reach_limits: wp.array[wp.vec3, [int]],
     *,
     alpha_cutout: bool,
     cut_all: bool,
@@ -350,7 +359,7 @@ class OptixScene:
       cell=wp.array(cell_init, dtype=wp.vec3, device=dev),
       grid=wp.vec3i(*self.grid),
       world_flags=self.optics is not None,
-      reach_limits=reach.scene_limits(scene.bound_radius, scene.init_pose.pos, instance_type),
+      reach_limits=reach_limits,
     )
 
   def _micromaps(
@@ -747,7 +756,7 @@ class OptixScene:
         device=self.device,
       )
     if flex is not None:
-      flex.write_world(f, self.bounds, cell_limit=float(self.tables.reach_limits[1]))
+      flex.write_world(f, self.bounds, self.tables.reach_limits)
     wp.launch(
       ops.update_cell, dim=self.nworld, inputs=[self.bounds, self.tables.grid], outputs=[self.tables.cell], device=self.device
     )

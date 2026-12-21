@@ -360,8 +360,10 @@ def test_register_mesh_adds_an_asset_and_keeps_the_geometry(device):
   try:
     raised = _GRID + np.array([0.0, 0.0, 0.3], np.float32)
     r.update_meshes([_update(0, raised)], frame=1)
+    r.set_reach_limits((3000.0, 4.0e5, 3.0))
     ids = r.register_mesh(_update(7, _GRID * 0.4, _TRIS, None), materials=[0], owner=70, pose=np.eye(4, dtype=np.float32))
     assert list(ids) == [0]
+    np.testing.assert_array_equal(r.context().tables.reach_limits.numpy()[0], [3000.0, 4.0e5, 3.0])
     slots = r.mesh_manifest().slots
     assert [(s.asset, s.owner) for s in slots] == [(0, 0), (0, 0), (7, 70)]
     assert r.scene is not gpu and gpu.meshes.writer() is None

@@ -24,7 +24,11 @@ def test_block_bounds_are_the_points_min_max(device: str, per_world: int) -> Non
   wp.launch_tiled(
     dynamic.flex_bounds,
     dim=(nworld,),
-    inputs=[wp.array(points, dtype=wp.vec3, device=device), per_world, reach.CELL_LIMIT],
+    inputs=[
+      wp.array(points, dtype=wp.vec3, device=device),
+      per_world,
+      wp.array([reach.default_limits()], dtype=wp.vec3, device=device),
+    ],
     outputs=[out],
     block_dim=dynamic.FLEX_BLOCK,
     device=device,

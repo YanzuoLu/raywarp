@@ -215,6 +215,7 @@ class OptixRenderer:
       ctx.layout,
       device=self.device,
       mesh_used=ctx.tables.mesh_used,
+      reach_limits=ctx.tables.reach_limits,
       mesh_frame=None if scene.meshes.frames is None else scene.meshes.frames.astype(np.float32),
       alpha_cutout=True,
       translucent_shadows=True,

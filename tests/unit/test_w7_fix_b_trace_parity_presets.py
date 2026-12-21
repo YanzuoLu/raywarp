@@ -371,6 +371,6 @@ def test_scene_bvh_nworld1_refit_with_multiworld_empty_flex_vert() -> None:
       ctx = r.context()
       frame = r.debug.frame(None)
       assert frame.flex_vert.shape == (4, 0)
-      helper = SceneBvh(gpu, 1, ctx.layout)
+      helper = SceneBvh(gpu, 1, ctx.layout, ctx.tables.reach_limits)
       helper.refit(frame, 0)
       helper.deformables.write(frame.flex_vert)

@@ -24,7 +24,7 @@ import warp as wp
 
 from raywarp.core.pipeline.platform.cadence import Cadence
 from raywarp.core.pipeline.platform.device import host_copy
-from raywarp.core.trace.accel import bounds, lbvh, reach
+from raywarp.core.trace.accel import bounds, lbvh
 from raywarp.core.trace.accel.deformable_bvh import DeformableBvhs
 from raywarp.core.trace.accel.packed import PackedNodes
 
@@ -73,9 +73,10 @@ class SceneBvh:
     shared_lower, shared_upper: (nshared,) world bounds of the shared instances.
   """
 
-  def __init__(self, scene: GpuScene, nworld: int, layout: Layout) -> None:
+  def __init__(self, scene: GpuScene, nworld: int, layout: Layout, reach_limits: wp.array[wp.vec3, [int]]) -> None:
     """Builds the world BVH from the scene's initial poses (the shared one waits for the first
-    refit)."""
+    refit); every refit hides the per-world instances not drawn under the `reach_limits[0]` of
+    that time (`RendererTables.reach_limits`)."""
     self.nworld = nworld
     self.scene = scene
     self.layout = layout
@@ -116,7 +117,7 @@ class SceneBvh:
     self._shared_slots = wp.array(_shared_slots(layout), dtype=int, device=device)
     self._visible_slot = _ids_array(np.asarray(layout.visible_slot, np.int32), device)
     self._reference = wp.zeros(nworld, dtype=wp.vec3, device=device)  # per world, `_hide`
-    self._reach_limits = reach.scene_limits(scene.bound_radius, scene.init_pose.pos, host_copy(scene.instance_type))
+    self._reach_limits = reach_limits
 
   @staticmethod
   def _world_instances(scene: GpuScene, layout: Layout) -> Ids[int]:

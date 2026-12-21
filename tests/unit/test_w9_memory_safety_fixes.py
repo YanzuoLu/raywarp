@@ -742,7 +742,7 @@ cam_rot = wp.array([[np.eye(3, dtype=np.float32)]], dtype=wp.mat33, device=dev)
 ids = wp.array([0, 1], dtype=int, device=dev)
 cols = wp.array([0, 1], dtype=int, device=dev)
 ref = wp.zeros(nworld, dtype=wp.vec3, device=dev)
-reach_lim = wp.vec3(1.0e9, 1.0e9, 0.0)
+reach_lim = wp.array([wp.vec3(1.0e9, 1.0e9, 0.0)], dtype=wp.vec3, device=dev)
 
 centre = wp.zeros((nworld, ncam * ninst), dtype=wp.vec3, device=dev)
 cr2 = wp.zeros((nworld, ncam * ninst), dtype=wp.vec4, device=dev)

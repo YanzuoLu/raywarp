@@ -121,7 +121,7 @@ class SoftwareBackend:
     if f.mesh_frames and ctx.layout.compact:
       raise ValueError("mesh BVH frames need per-world poses of every instance (MuJoCo's layout)")
     if sw.bvh is None or sw.bvh.nworld != ctx.nworld:
-      sw.bvh = SceneBvh(scene, ctx.nworld, ctx.layout)
+      sw.bvh = SceneBvh(scene, ctx.nworld, ctx.layout, ctx.tables.reach_limits)
       self._static_bvh_refit_for = None
     sw.mesh_bvh_id = scene.meshes.bvhs(tuning.MESH_BVH, used=ctx.tables.mesh_used, framed=f.mesh_frames)
     if f.mesh_frames and sw.rot_trace is None:

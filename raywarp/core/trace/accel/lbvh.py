@@ -389,18 +389,19 @@ def world_references(
   # In:
   enabled_instance_ids: wp.array[int],
   pose_cols: wp.array[int],
-  reach_limits: wp.vec3,
+  reach_limits: wp.array[wp.vec3],
   # Out:
   reference_out: wp.array[wp.vec3],
 ):
-  """World w's reference position (`reach.reference_in`) over its world-tree instances, reduced
-  across one block per world (`REDUCE_BLOCK` threads)."""
+  """World w's reference position (`reach.reference_in`) over its world-tree instances under
+  `reach_limits[0]`, reduced across one block per world (`REDUCE_BLOCK` threads)."""
   worldid, lane = wp.tid()
   lanes = wp.block_dim()
   n = enabled_instance_ids.shape[0]
-  near_radius = reach_limits[0]
-  cell_limit = reach_limits[1]
-  median_res = reach_limits[2]
+  limits = reach_limits[0]
+  near_radius = limits[0]
+  cell_limit = limits[1]
+  median_res = limits[2]
   lo = wp.vec3(wp.static(_BIG))
   hi = wp.vec3(-wp.static(_BIG))
   cnt = int(0)

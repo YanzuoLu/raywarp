@@ -91,7 +91,10 @@ def _setup(monkeypatch: pytest.MonkeyPatch, nworld: int = 2, rebuild_every: int 
   with no_default_device():
     frames = s.r.scene.meshes.frames
     mesh_frame = None if frames is None else frames.astype(np.float32)  # as launch.py
-    scene = accel.OptixScene(s.r.scene, nworld, s.r.layout, device=CPU, mesh_used=None, mesh_frame=mesh_frame)
+    limits = s.r.context().tables.reach_limits
+    scene = accel.OptixScene(
+      s.r.scene, nworld, s.r.layout, device=CPU, mesh_used=None, reach_limits=limits, mesh_frame=mesh_frame
+    )
   scene.rebuild_every = rebuild_every
   return ctx, s, scene
 
@@ -345,7 +348,9 @@ def test_shared_scenery_is_its_own_group(monkeypatch, primitive):
   </worldbody></mujoco>"""
   s = make_scene(xml, nworld=2, cam_res=(8, 8), performance=rw.settings.Performance(traversal="software"))
   with no_default_device():
-    scene = accel.OptixScene(s.r.scene, 2, s.r.layout, device=CPU, mesh_used=None)
+    scene = accel.OptixScene(
+      s.r.scene, 2, s.r.layout, device=CPU, mesh_used=None, reach_limits=s.r.context().tables.reach_limits
+    )
   assert not scene.shared.empty and not scene.worlds.empty
   assert InstanceId(s.mjm.geom("world").id) in scene.worlds.tri_ids
   assert InstanceId(s.mjm.geom("shared").id) not in scene.worlds.tri_ids
@@ -403,7 +408,10 @@ def test_mujoco_live_material_write_keeps_the_alpha_test(monkeypatch):
   cut_all = launch._cut_all(s.r.context())
   assert cut_all
   with no_default_device():
-    scene = accel.OptixScene(s.r.scene, 1, s.r.layout, device=CPU, mesh_used=None, alpha_cutout=True, cut_all=cut_all)
+    limits = s.r.context().tables.reach_limits
+    scene = accel.OptixScene(
+      s.r.scene, 1, s.r.layout, device=CPU, mesh_used=None, reach_limits=limits, alpha_cutout=True, cut_all=cut_all
+    )
   s.m.geom_matid.assign(np.zeros(2, np.int32))  # the plain box now wears the leaf
   flags = scene.tables.flags.numpy()[:2]
   assert (flags & api.INSTANCE_FLAG_ENFORCE_ANYHIT).all()
@@ -1478,7 +1486,8 @@ def test_a_body_beyond_near_radius_is_hidden(monkeypatch, distance):
   optix_fake.install(monkeypatch)
   s = make_scene(_TWO_BODIES, nworld=2, cam_res=(8, 8), performance=rw.settings.Performance(traversal="software"))
   with no_default_device():
-    scene = accel.OptixScene(s.r.scene, 2, s.r.layout, device=CPU, mesh_used=None, mesh_frame=None)
+    limits = s.r.context().tables.reach_limits
+    scene = accel.OptixScene(s.r.scene, 2, s.r.layout, device=CPU, mesh_used=None, reach_limits=limits, mesh_frame=None)
   frame = _frame(s)
   _frame_step(scene, frame, False, monkeypatch)
   cell = scene.tables.cell.numpy().copy()
@@ -1921,7 +1930,9 @@ def test_static_shared_scene_skips_rewrite_and_rebuild(monkeypatch):
       ),
       per_world=rw.PerWorld(),
     )
-    scene = accel.OptixScene(r.scene, r.nworld, r.layout, device=CPU, mesh_used=None)
+    scene = accel.OptixScene(
+      r.scene, r.nworld, r.layout, device=CPU, mesh_used=None, reach_limits=r.context().tables.reach_limits
+    )
     writes: list[int] = []
     orig_write = scene._write_shared  # noqa: SLF001
     monkeypatch.setattr(scene, "_write_shared", lambda f: (writes.append(1), orig_write(f)))
@@ -1980,6 +1991,7 @@ def test_mujoco_omm_allowed_and_keeps_instance_flag_none(monkeypatch):
       s.r.layout,
       device=CPU,
       mesh_used=None,
+      reach_limits=ctx.tables.reach_limits,
       alpha_cutout=True,
       cut_all=True,
       translucent_shadows=True,

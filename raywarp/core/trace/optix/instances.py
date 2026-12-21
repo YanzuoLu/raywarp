@@ -246,7 +246,7 @@ def write_instances(*, shared: bool, world_optics: bool = False):
     ids: wp.array1d[int],
     cols: wp.array1d[int],
     cell: wp.array1d[wp.vec3],
-    reach_limits: wp.vec3,
+    reach_limits: wp.array1d[wp.vec3],
     # Out:
     instances_out: wp.array1d[OptixInstance],
   ):
@@ -257,7 +257,7 @@ def write_instances(*, shared: bool, world_optics: bool = False):
     rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
     size = batched(instance_size, worldid, gi)
     pos, rot, ok = pose(
-      instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size, reach_limits
+      instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size, reach_limits[0]
     )
     visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)
     scale = 1.0 if wp.static(shared) else rt_trace.world_scale(cell, worldid)
@@ -315,7 +315,7 @@ def write_curves(*, shared: bool):
     ids: wp.array1d[int],
     cols: wp.array1d[int],
     cell: wp.array1d[wp.vec3],
-    reach_limits: wp.vec3,
+    reach_limits: wp.array1d[wp.vec3],
     # Out:
     vertices_out: wp.array1d[wp.vec3],
     widths_out: wp.array1d[float],
@@ -327,7 +327,7 @@ def write_curves(*, shared: bool):
     rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
     size = batched(instance_size, worldid, gi)
     center, rot, ok = pose(
-      instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size, reach_limits
+      instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size, reach_limits[0]
     )
     if wp.static(not shared):
       size = size * rt_trace.world_scale(cell, worldid)
@@ -395,7 +395,7 @@ def write_primitive_bounds(*, shared: bool):
     ids: wp.array1d[int],
     cols: wp.array1d[int],
     cell: wp.array1d[wp.vec3],
-    reach_limits: wp.vec3,
+    reach_limits: wp.array1d[wp.vec3],
     # Out:
     aabbs_out: wp.array1d[Aabb],
     code_out: wp.array2d[int],
@@ -407,7 +407,7 @@ def write_primitive_bounds(*, shared: bool):
     rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
     size = batched(instance_size, worldid, gi)
     center, rot, ok = pose(
-      instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size, reach_limits
+      instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size, reach_limits[0]
     )
     if wp.static(not shared):
       size = size * rt_trace.world_scale(cell, worldid)
@@ -603,7 +603,7 @@ def world_bounds(
   use_visible: bool,
   ids: wp.array1d[int],
   cols: wp.array1d[int],
-  reach_limits: wp.vec3,
+  reach_limits: wp.array1d[wp.vec3],
   # Out:
   bounds_out: wp.array1d[float],
 ):
@@ -636,7 +636,7 @@ def world_bounds(
     worldid,
     lane,
     wp.block_dim(),
-    reach_limits,
+    reach_limits[0],
   )
   if lane == 0:
     base = worldid * wp.static(BOUNDS)
@@ -937,7 +937,7 @@ def write_world_fused(*, world_optics: bool = False):
     ids: wp.array1d[int],
     cols: wp.array1d[int],
     grid: wp.vec3i,
-    reach_limits: wp.vec3,
+    reach_limits: wp.array1d[wp.vec3],
     # Out:
     cell_out: wp.array1d[wp.vec3],
     instances_out: wp.array1d[OptixInstance],
@@ -945,6 +945,7 @@ def write_world_fused(*, world_optics: bool = False):
     """Fused bounds, cell and triangle-instance writer for one world per block."""
     worldid, lane = wp.tid()
     lanes = wp.block_dim()
+    limits = reach_limits[0]
     n = ids.shape[0]
     ref, w_lo, w_hi, ws_lo, ws_hi = _reduce_world_bounds(
       instance_type,
@@ -970,7 +971,7 @@ def write_world_fused(*, world_optics: bool = False):
       worldid,
       lane,
       lanes,
-      reach_limits,
+      limits,
     )
     center, scale, offset = _write_cell_out(ref, w_lo, w_hi, ws_lo, ws_hi, grid, worldid, lane, cell_out)
     for k in range(lane, n, lanes):
@@ -980,7 +981,7 @@ def write_world_fused(*, world_optics: bool = False):
       size = batched(instance_size, worldid, gi)
       pos = wp.vec3(instance_pos_in[worldid, col])
       rot = wp.mat33(instance_rot_in[worldid, col])
-      ok = reach.drawn_in(ref, pos, rot, size, reach_limits)
+      ok = reach.drawn_in(ref, pos, rot, size, limits)
       cpos = wp.where(ok, (pos - center) * scale + offset, offset)
       crot = rot if ok else wp.mat33(0.0)
       visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)
@@ -1058,7 +1059,7 @@ def write_world_fused_mixed(*, world_optics: bool = False):
     ncurve: int,
     nprim: int,
     grid: wp.vec3i,
-    reach_limits: wp.vec3,
+    reach_limits: wp.array1d[wp.vec3],
     # Out:
     cell_out: wp.array1d[wp.vec3],
     instances_out: wp.array1d[OptixInstance],
@@ -1070,6 +1071,7 @@ def write_world_fused_mixed(*, world_optics: bool = False):
     """Fused bounds, cell, and triangle / curve / primitive writer for one world per block."""
     worldid, lane = wp.tid()
     lanes = wp.block_dim()
+    limits = reach_limits[0]
     n = ntri + ncurve + nprim
     ref, w_lo, w_hi, ws_lo, ws_hi = _reduce_world_bounds(
       instance_type,
@@ -1095,7 +1097,7 @@ def write_world_fused_mixed(*, world_optics: bool = False):
       worldid,
       lane,
       lanes,
-      reach_limits,
+      limits,
     )
     center, scale, offset = _write_cell_out(ref, w_lo, w_hi, ws_lo, ws_hi, grid, worldid, lane, cell_out)
     for k in range(lane, n, lanes):
@@ -1105,7 +1107,7 @@ def write_world_fused_mixed(*, world_optics: bool = False):
       size = batched(instance_size, worldid, gi)
       pos = wp.vec3(instance_pos_in[worldid, col])
       rot = wp.mat33(instance_rot_in[worldid, col])
-      ok = reach.drawn_in(ref, pos, rot, size, reach_limits)
+      ok = reach.drawn_in(ref, pos, rot, size, limits)
       cpos = wp.where(ok, (pos - center) * scale + offset, offset)
       crot = rot if ok else wp.mat33(0.0)
       visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)

@@ -167,6 +167,7 @@ class _KeptState:
     camera_pose: the free cameras' poses (None: no free camera).
     overrides: declared per-world field -> its table.
     outputs: the output arrays (bound again).
+    reach_limits: (1, 3) the reach limits (`set_reach_limits`).
   """
 
   geometry: list[MeshUpdate]
@@ -174,6 +175,7 @@ class _KeptState:
   camera_pose: np.ndarray | None
   overrides: dict[str, np.ndarray]
   outputs: dict[str, AnyDeviceArray]
+  reach_limits: np.ndarray
 
 
 class Renderer[S](RendererControls[S]):
@@ -1008,7 +1010,7 @@ class Renderer[S](RendererControls[S]):
     else:
       ao_sizes = list(self._trace_rig().sizes)
       if self._proxies is None or self._proxies_sizes != ao_sizes:
-        self._proxies = contact.ProxySet(self.scene, self.layout, self.nworld, ao_sizes)
+        self._proxies = contact.ProxySet(self.scene, self.layout, self.nworld, ao_sizes, self._tables.reach_limits)
         self._proxies_sizes = ao_sizes
 
   def _configure_lut(self) -> None:
@@ -1271,9 +1273,9 @@ class Renderer[S](RendererControls[S]):
 
     The renderer is built again over the scene uploaded again with the asset (`GpuScene.source`):
     after the enqueued frames end, it keeps the writable meshes' geometry, the free camera poses,
-    the declared per-world columns, the settings, the output arrays and the scene's textures (its
-    dynamic texture bank, attached to the new scene); its graphs are recorded again and its
-    temporal history restarts. `self.scene` is the new scene.
+    the declared per-world columns, the reach limits, the settings, the output arrays and the
+    scene's textures (its dynamic texture bank, attached to the new scene); its graphs are
+    recorded again and its temporal history restarts. `self.scene` is the new scene.
 
     Raises:
       ValueError: for a scene without writable meshes (none to add to), an asset declared
@@ -1327,6 +1329,7 @@ class Renderer[S](RendererControls[S]):
       camera_pose=host_copy(self._rig.free_pose) if self._rig.free_pose is not None else None,
       overrides={field: host_copy(table) for field, table in self._per_world.overrides.items()},
       outputs=outputs,
+      reach_limits=host_copy(self._tables.reach_limits),
     )
 
   def _restore_state(self, kept: _KeptState) -> None:
@@ -1337,6 +1340,7 @@ class Renderer[S](RendererControls[S]):
     self._writable.version = kept.version + 1
     if kept.camera_pose is not None and self._rig.free_pose is not None:
       self._rig.free_pose.assign(kept.camera_pose)
+    self._tables.reach_limits.assign(kept.reach_limits)
     for field, values in kept.overrides.items():
       table = self._per_world.overrides.get(field)
       if table is None:

@@ -48,7 +48,10 @@ def test_deformable_instances_carry_their_own_bit(monkeypatch):
   optix_fake.install(monkeypatch)
   s = make_scene(_XML, nworld=2, cam_res=(8, 8), performance=rw.settings.Performance(traversal="software"))
   with no_default_device():
-    scene = accel.OptixScene(s.r.scene, 2, s.r.layout, device=wp.get_device("cpu"), mesh_used=None, mesh_frame=None)
+    limits = s.r.context().tables.reach_limits
+    scene = accel.OptixScene(
+      s.r.scene, 2, s.r.layout, device=wp.get_device("cpu"), mesh_used=None, reach_limits=limits, mesh_frame=None
+    )
     scene.write(s.r.debug.frame(s.d), visibility=False)
     scene.build(optix_fake.STREAM)
   rows = scene.worlds.instances.numpy()

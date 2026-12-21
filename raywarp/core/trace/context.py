@@ -34,6 +34,7 @@ from raywarp.core.shade.lights.pack import LightPack, sun_discs
 from raywarp.core.shade.lights.portals import PortalTable, upload_portals
 from raywarp.core.shade.lights.punctual import falloff_floor_for_extent
 from raywarp.core.shade.materials.material import LayerConstants, SurfaceExt, default_surface_ext
+from raywarp.core.trace.accel import reach
 from raywarp.scene.model.types import LightId
 
 if TYPE_CHECKING:
@@ -102,6 +103,9 @@ class RendererTables:
     no_hfields: the empty height-field BLAS table of scenes without height fields.
     ray_floor: (ninstance + 1,) the secondary rays' origin offset floor per instance, then the
       scene's (`kernels.abi.rays.ray_floors`).
+    reach_limits: (1,) the `(near_radius, cell_limit, median_resolution)` under which every
+      traversal draws per-world instances (`trace.accel.reach`; first `reach.scene_limits` of the
+      authored scene, then what `Renderer.set_reach_limits` writes in place).
     falloff_floor: the lights' squared falloff distance floor (`punctual.falloff_floor`).
     no_gi: the GI volume placeholder (lookups compiled out).
     no_view: the empty metered-exposure table (`Environment.view_exposure`) without automatic
@@ -136,6 +140,7 @@ class RendererTables:
   dfg: wp.Texture2D
   no_hfields: wp.array[wp.uint64, [int]]
   ray_floor: wp.array[float, [int]]
+  reach_limits: wp.array[wp.vec3, [int]]
   falloff_floor: float
   no_gi: gi_lib.Volume
   portals: PortalTable
@@ -315,6 +320,7 @@ class RendererTables:
       no_surface_ext=wp.zeros((0, 0), dtype=SurfaceExt, device=device),
       no_hfields=wp.zeros(0, dtype=wp.uint64, device=device),
       ray_floor=wp.array(ray_floors(scene.bound_radius, scene.init_pose.pos, types), dtype=float, device=device),
+      reach_limits=wp.array([reach.scene_limits(scene.bound_radius, scene.init_pose.pos, types)], dtype=wp.vec3, device=device),
       falloff_floor=falloff_floor_for_extent(scene_extent(scene.bound_radius, scene.init_pose.pos, types)),
       no_gi=gi_lib.empty_volume(device),
       portals=upload_portals(scene.portals, device),

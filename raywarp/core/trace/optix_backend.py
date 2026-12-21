@@ -162,7 +162,7 @@ class OptixBackend:
     so `nworld > 1` software BVH copies are never needed."""
     sw = ctx.software
     if sw.bvh is None or sw.bvh.nworld != 1:
-      sw.bvh = SceneBvh(ctx.scene, 1, ctx.layout)
+      sw.bvh = SceneBvh(ctx.scene, 1, ctx.layout, ctx.tables.reach_limits)
     sw.bvh.refit(frame, ctx.settings.performance.rebuild_every)
 
   def software_meshes(self, ctx: FrameContext) -> None:

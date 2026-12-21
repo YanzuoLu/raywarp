@@ -28,7 +28,6 @@ import warp as wp
 from raywarp.core.kernels.abi.rays import FlexPart
 from raywarp.core.kernels.abi.tables import material_rgba
 from raywarp.core.pipeline.platform.device import stream_handle
-from raywarp.core.trace.accel import reach
 from raywarp.core.trace.accel.deformable_bvh import DeformableBvhs
 from raywarp.core.trace.optix import api, gas
 from raywarp.core.trace.optix import instances as ops
@@ -51,17 +50,19 @@ def flex_bounds(
   # In:
   points: wp.array1d[wp.vec3],
   per_world: int,
-  cell_limit: float,
+  reach_limits: wp.array1d[wp.vec3],
   # Out:
   bounds_out: wp.array1d[float],
 ):
   """Widens world w's cell box (`instances.world_bounds`' first six entries) by its points of a
-  deformable part's triangles (`per_world` per world, world-major). One block per world: each
-  thread's strided min / max, then the block's per axis (min / max are exact: the box does not
-  depend on the order; the per-point float atomics were CAS loops contending on 6 words)."""
+  deformable part's triangles (`per_world` per world, world-major) within the cell limit of
+  `reach_limits[0]`. One block per world: each thread's strided min / max, then the block's per
+  axis (min / max are exact: the box does not depend on the order; the per-point float atomics
+  were CAS loops contending on 6 words)."""
   worldid, lane = wp.tid()
   lanes = wp.block_dim()
   first = worldid * per_world
+  cell_limit = reach_limits[0][1]
   lo = wp.vec3(wp.static(ops.BIG))
   hi = wp.vec3(-wp.static(ops.BIG))
   for i in range(lane, per_world, lanes):
@@ -189,9 +190,9 @@ class DeformableGases:
         )
       )
 
-  def write_world(self, f: Frame, bounds: wp.array[float, [int]], *, cell_limit: float = reach.CELL_LIMIT) -> None:
+  def write_world(self, f: Frame, bounds: wp.array[float, [int]], reach_limits: wp.array[wp.vec3, [int]]) -> None:
     """Writes the frame's world-space triangles and widens each world's cell box in `bounds`
-    (`instances.world_bounds`' output) by them."""
+    (`instances.world_bounds`' output) by those within the cell limit of `reach_limits[0]`."""
     self.bvhs.write(f.flex_vert)
     for _part, points, _cell_points, per_world in self.parts:
       if per_world <= 0 or points.shape[0] == 0:
@@ -199,7 +200,7 @@ class DeformableGases:
       wp.launch_tiled(
         flex_bounds,
         dim=(points.shape[0] // per_world,),
-        inputs=[points, per_world, float(cell_limit)],
+        inputs=[points, per_world, reach_limits],
         outputs=[bounds],
         block_dim=FLEX_BLOCK,
         device=self.device,

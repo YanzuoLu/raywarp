@@ -370,6 +370,15 @@ rgb = room.render().rgb.numpy()
 
 A posed prop leaves the shared scenery: each world gets its own copy, refit every frame.
 
+A world draws its posed instances within a reach of their median position (1 km, widened for
+scenes authored larger). One parked or teleported beyond it is hidden, so that it cannot cost the
+others their precision. A scene whose instances legitimately travel farther widens the reach
+before rendering such a frame, in place and outside any graph capture:
+
+```python
+room.set_reach_limits((4000.0, 1.0e5, 4.0))  # near radius, cell limit, median resolution [m]
+```
+
 ## GI under randomisation
 
 The global illumination (GI) follows each world's own lights and materials. Raywarp compares the

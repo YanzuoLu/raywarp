@@ -222,7 +222,7 @@ def gather_kernel(
   columns: wp.array[int],
   count: int,
   reference: wp.array[wp.vec3],
-  reach_limits: wp.vec3,
+  reach_limits: wp.array[wp.vec3],
   # Out:
   centre_out: wp.array2d[wp.vec3],
   centre_reach2_out: wp.array2d[wp.vec4],
@@ -263,7 +263,7 @@ def gather_kernel(
       half = half * wp.static(ROUND)  # the ellipsoid kind's extents (`_inside`)
   rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, w, gi)
   if not instance_shown(visible_slot, instance_visible, rgba, use_visible != 0, w, gi) or not reach.drawn_in(
-    reference[w], pos, frame, size, reach_limits
+    reference[w], pos, frame, size, reach_limits[0]
   ):
     half = wp.vec3(0.0)
   view = wp.transpose(camera_rot[w % camera_rot.shape[0], c % camera_rot.shape[1]])
@@ -327,7 +327,7 @@ def score_proxies_kernel(  # noqa: PLR0913  # mirrors gather_kernel inputs for l
   ids: wp.array[int],
   columns: wp.array[int],
   reference: wp.array[wp.vec3],
-  reach_limits: wp.vec3,
+  reach_limits: wp.array[wp.vec3],
   # Out:
   hist: wp.array3d[wp.int32],
 ) -> None:
@@ -344,7 +344,7 @@ def score_proxies_kernel(  # noqa: PLR0913  # mirrors gather_kernel inputs for l
   scale = frame_scale(frame)
   if scale <= 1.0e-12:
     return
-  if not reach.drawn_in(reference[w], pos, frame, size, reach_limits):
+  if not reach.drawn_in(reference[w], pos, frame, size, reach_limits[0]):
     return
   rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, w, gi)
   if not instance_shown(visible_slot, instance_visible, rgba, use_visible != 0, w, gi):
@@ -421,7 +421,7 @@ def gather_compact_kernel(  # noqa: PLR0913  # mirrors gather_kernel with top-K 
   cap: int,
   cutoff: wp.array2d[wp.vec2i],
   reference: wp.array[wp.vec3],
-  reach_limits: wp.vec3,
+  reach_limits: wp.array[wp.vec3],
   # In / Out:
   write_idx: wp.array2d[wp.int32],
   # Out:
@@ -444,7 +444,7 @@ def gather_compact_kernel(  # noqa: PLR0913  # mirrors gather_kernel with top-K 
   scale = frame_scale(frame)
   if scale <= 1.0e-12:
     return
-  if not reach.drawn_in(reference[w], pos, frame, size, reach_limits):
+  if not reach.drawn_in(reference[w], pos, frame, size, reach_limits[0]):
     return
   rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, w, gi)
   if not instance_shown(visible_slot, instance_visible, rgba, use_visible != 0, w, gi):
@@ -790,11 +790,19 @@ class ProxySet:
     raw_count: total dynamic proxied instances in the scene.
   """
 
-  def __init__(self, scene: GpuScene, layout: Layout, nworld: int, sizes: list[tuple[int, int]]) -> None:
+  def __init__(
+    self,
+    scene: GpuScene,
+    layout: Layout,
+    nworld: int,
+    sizes: list[tuple[int, int]],
+    reach_limits: wp.array[wp.vec3, [int]],
+  ) -> None:
     """The proxies of `scene`'s rendered instances of a proxied shape whose geometry changes per
     world: moved by the simulator or declared per world (pose, size, mesh). Instances per world
     for another reason (a per-world colour or optics table) are static scenery: the probes see
-    them."""
+    them. Those the traversal does not draw under `reach_limits[0]` (`RendererTables.reach_limits`)
+    darken nothing."""
     types = host_copy(scene.instance_type).astype(np.int64)
     rendered = np.zeros(len(types), bool)
     rendered[np.asarray(scene.rendered, np.int64)] = True
@@ -856,7 +864,8 @@ class ProxySet:
     )
     self._cutoff = wp.zeros((nworld, ncam), dtype=wp.vec2i, device=device) if self.raw_count > MAX_PROXIES else None
     self._write_idx = wp.zeros((nworld, ncam), dtype=wp.int32, device=device) if self.raw_count > MAX_PROXIES else None
-    self._init_reach(scene, layout, nworld, types.astype(np.int32), pad, device)
+    self._init_reach(scene, layout, nworld, pad, device)
+    self._reach_limits = reach_limits
 
   def _init_bundle_placeholders(self, device: wp.Device) -> None:
     """Initializes zero-cost placeholder ray-bundle arrays on `self.proxies` (`is_bundle = 0`)."""
@@ -875,7 +884,6 @@ class ProxySet:
     scene: GpuScene,
     layout: Layout,
     nworld: int,
-    types: np.ndarray,
     pad: np.ndarray,
     device: wp.Device,
   ) -> None:
@@ -889,7 +897,6 @@ class ProxySet:
     self._world_ids = wp.array(world_ids if self._nworld_inst else pad, dtype=int, device=device)
     self._world_cols = wp.array(world_cols if self._nworld_inst else pad, dtype=int, device=device)
     self._reference = wp.zeros(nworld, dtype=wp.vec3, device=device)
-    self._reach_limits = reach.scene_limits(scene.bound_radius, scene.init_pose.pos, types)
 
   def gather(self, frame: Frame, camera_pos: wp.array2d[wp.vec3], camera_rot: wp.array2d[wp.mat33]) -> Proxies:
     """The frame's proxies in each camera's view space and their groups' spheres (tile binning runs

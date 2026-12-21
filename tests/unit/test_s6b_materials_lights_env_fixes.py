@@ -653,7 +653,7 @@ def test_misc_guards() -> None:
       wp.zeros(1, dtype=int, device=dev),
       1,
       wp.zeros(1, dtype=wp.vec3, device=dev),
-      reach.default_limits(),
+      wp.array([reach.default_limits()], dtype=wp.vec3, device=dev),
     ],
     outputs=[c_out, cr2_out, a_out, h_out, r_out, k_out],
     device=dev,

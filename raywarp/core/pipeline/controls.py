@@ -17,6 +17,7 @@ import functools
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
 
+import numpy as np
 import warp as wp
 
 from raywarp._base import arguments
@@ -26,7 +27,7 @@ from raywarp.core.build.variants.explain import Explanation
 from raywarp.core.outputs import bboxes as bboxes_lib
 from raywarp.core.outputs import camera_export, ground_truth, pointcloud
 from raywarp.core.outputs import semantic_classes as semantics_lib
-from raywarp.core.pipeline.platform.device import host_copy
+from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.pipeline.worlds import sharing
 from raywarp.core.pipeline.worlds.tables import PerWorldView
 
@@ -78,6 +79,7 @@ class RendererControls[S]:
   _generation: int = 0
 
   _closed: bool
+  _in_capture: bool
   # Frames rendered so far (`camera_info`'s frame index): eager renders and the replays of graphs
   # captured by `capture` (a frame recorded in another renderer's captured step is not counted).
   _renders: int = 0
@@ -333,6 +335,29 @@ class RendererControls[S]:
       self._tables.segment_id = table
       self._label_table_version = getattr(self, "_label_table_version", 0) + 1
       self._changed()
+
+  def set_reach_limits(self, limits: tuple[float, float, float]) -> None:
+    """Sets `(near_radius, cell_limit, median_resolution)` [m], the limits under which every
+    traversal of this renderer draws per-world instances (`trace.accel.reach`): one beyond
+    `cell_limit` of the origin, or farther than `near_radius` from its world's reference position
+    (found to `median_resolution`), is hidden. A renderer starts from `reach.scene_limits` of its
+    scene as uploaded; set wider ones before rendering instances moved beyond them.
+
+    Runtime: written in place on the current stream (no recompilation, captured graphs keep
+    reading the value); the renders that follow use it in the scene tree refit, the OptiX cells,
+    the contact AO proxies and the queries.
+
+    Raises:
+      ValueError: for limits that are not three finite numbers > 0 (in float32).
+      RuntimeError: after `close` or inside a graph capture (before any change).
+    """
+    self._check_open("set_reach_limits")
+    if self._in_capture or device_caps(self.device).capturing():
+      raise RuntimeError("set_reach_limits: call it outside a graph capture")
+    values = np.asarray(arguments.check_numbers("limits", limits))
+    if values.shape != (3,) or not ((values > 0.0) & (values <= np.finfo(np.float32).max)).all():
+      raise ValueError(f"limits must be (near_radius, cell_limit, median_resolution) finite numbers > 0, got {limits!r}")
+    self._tables.reach_limits.assign(values[None].astype(np.float32))
 
   def point_cloud(  # noqa: PLR0913  # keyword-only options of one request
     self,

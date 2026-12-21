@@ -246,6 +246,7 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
   flags = wp.array((np.arange(flags_len) + 1).astype(np.uint32), dtype=wp.uint32, device="cpu")
   inst_handle = wp.zeros(ninst, dtype=wp.uint64, device="cpu")
   grid = wp.vec3i(2, 2, 1)
+  limits = wp.array([reach.default_limits()], dtype=wp.vec3, device="cpu")
 
   # Reference 5-launch unfused path:
   bounds = wp.empty(ops.BOUNDS * nworld, dtype=float, device="cpu")
@@ -255,7 +256,7 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
     inputs=[
       instance_type, instance_mesh, 0, instance_material, instance_size, instance_color, material_base_color,
       mask, mesh_lower, mesh_upper, mesh_frame_t, hfield_half,
-      instance_pos, instance_rot, instance_visible, visible_slot, True, all_ids, all_ids, reach.default_limits(),
+      instance_pos, instance_rot, instance_visible, visible_slot, True, all_ids, all_ids, limits,
     ],
     outputs=[bounds],
     block_dim=ops.BOUNDS_BLOCK,
@@ -272,7 +273,7 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
       instance_type, instance_mesh, 0, instance_material, instance_size, instance_color, material_base_color,
       mesh_handle, mesh_frame_t, wp.uint64(99), hfield_handle, flags, inst_handle, mask,
       instance_pos, instance_rot, shared_pos, shared_rot, instance_visible, visible_slot, True, tri_ids, tri_ids, cell_ref,
-      reach.default_limits(),
+      limits,
     ],
     outputs=[inst_ref],
     device="cpu",
@@ -285,7 +286,7 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
     inputs=[
       instance_type, 0, instance_material, instance_size, instance_color, material_base_color,
       instance_pos, instance_rot, shared_pos, shared_rot, instance_visible, visible_slot, True, curve_ids, curve_ids, cell_ref,
-      reach.default_limits(),
+      limits,
     ],
     outputs=[cvert_ref, cwid_ref],
     device="cpu",
@@ -298,7 +299,7 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
     inputs=[
       instance_type, 0, instance_material, instance_size, instance_color, material_base_color,
       instance_pos, instance_rot, shared_pos, shared_rot, instance_visible, visible_slot, True, prim_ids, prim_ids, cell_ref,
-      reach.default_limits(),
+      limits,
     ],
     outputs=[paabb_ref, pcode_ref],
     device="cpu",
@@ -319,7 +320,7 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
       mesh_handle, mesh_lower, mesh_upper, mesh_frame_t, wp.uint64(99), hfield_handle, hfield_half,
       flags, inst_handle, mask,
       instance_pos, instance_rot, instance_visible, visible_slot, True,
-      all_ids, all_ids, ntri, ncurve, nprim, grid, reach.default_limits(),
+      all_ids, all_ids, ntri, ncurve, nprim, grid, limits,
     ],
     outputs=[cell_f, inst_f, cvert_f, cwid_f, paabb_f, pcode_f],
     block_dim=ops.BOUNDS_BLOCK,

@@ -804,7 +804,9 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
       try:
         ctx = r.context()
         frame = r.debug.frame(None)
-        optix_scene = accel.OptixScene(gpu, nworld, ctx.layout, device=CPU, mesh_used=ctx.tables.mesh_used)
+        optix_scene = accel.OptixScene(
+          gpu, nworld, ctx.layout, device=CPU, mesh_used=ctx.tables.mesh_used, reach_limits=ctx.tables.reach_limits
+        )
         optix_scene.write(frame, visibility=False)
         optix_scene.build(optix_fake.STREAM)
         tracer = thin_optix.OptixThinTracer(optix_scene, CPU)
@@ -960,7 +962,9 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
       try:
         ctx = r.context()
         frame = r.debug.frame(None)
-        optix_scene = accel.OptixScene(gpu, nworld, ctx.layout, device=CPU, mesh_used=ctx.tables.mesh_used)
+        optix_scene = accel.OptixScene(
+          gpu, nworld, ctx.layout, device=CPU, mesh_used=ctx.tables.mesh_used, reach_limits=ctx.tables.reach_limits
+        )
         optix_scene.write(frame, visibility=False)
         optix_scene.build(optix_fake.STREAM)
         tracer = thin_optix.OptixThinTracer(optix_scene, CPU)
@@ -1051,7 +1055,9 @@ def test_capture_skips_redundant_store_words_and_restores_on_conflict(monkeypatc
     try:
       ctx = r.context()
       frame = r.debug.frame(None)
-      optix_scene = accel.OptixScene(gpu, 2, ctx.layout, device=CPU, mesh_used=ctx.tables.mesh_used)
+      optix_scene = accel.OptixScene(
+        gpu, 2, ctx.layout, device=CPU, mesh_used=ctx.tables.mesh_used, reach_limits=ctx.tables.reach_limits
+      )
       optix_scene.write(frame, visibility=False)
       optix_scene.build(optix_fake.STREAM)
       captured_cuts: list[tuple[thin_optix.OptixThinPipeline | thin_optix.OptixThinFastPipeline | thin_optix.OptixThinFastRichPipeline, str, int]] = []
@@ -1191,7 +1197,9 @@ def test_auto_exposure_lock_during_cuda_graph_capture(monkeypatch: pytest.Monkey
         frame = r.debug.frame(None)
         if cfg.exposure.mode == "auto":
           assert ctx.params.skip_display == 1
-        optix_scene = accel.OptixScene(gpu, 2, ctx.layout, device=CPU, mesh_used=ctx.tables.mesh_used)
+        optix_scene = accel.OptixScene(
+          gpu, 2, ctx.layout, device=CPU, mesh_used=ctx.tables.mesh_used, reach_limits=ctx.tables.reach_limits
+        )
         optix_scene.write(frame, visibility=False)
         optix_scene.build(optix_fake.STREAM)
         tracer = thin_optix.OptixThinTracer(optix_scene, CPU)
@@ -1266,7 +1274,9 @@ def test_gi_rays_prepare_prelinks_thin_optix_for_cached_gi_capture(monkeypatch: 
     try:
       ctx = r.context()
       frame = r.debug.frame(None)
-      optix_scene = accel.OptixScene(gpu, 1, ctx.layout, device=CPU, mesh_used=ctx.tables.mesh_used)
+      optix_scene = accel.OptixScene(
+        gpu, 1, ctx.layout, device=CPU, mesh_used=ctx.tables.mesh_used, reach_limits=ctx.tables.reach_limits
+      )
       optix_scene.write(frame, visibility=False)
       optix_scene.build(optix_fake.STREAM)
       tracer = thin_optix.OptixThinTracer(optix_scene, CPU)
@@ -1321,7 +1331,9 @@ def test_optix_uniform_multicam_8x4_tile_dispatch(monkeypatch: pytest.MonkeyPatc
       try:
         ctx = r.context()
         frame = r.debug.frame(None)
-        optix_scene = accel.OptixScene(gpu, 2, ctx.layout, device=CPU, mesh_used=ctx.tables.mesh_used)
+        optix_scene = accel.OptixScene(
+          gpu, 2, ctx.layout, device=CPU, mesh_used=ctx.tables.mesh_used, reach_limits=ctx.tables.reach_limits
+        )
         optix_scene.write(frame, visibility=False)
         optix_scene.build(optix_fake.STREAM)
         tracer = thin_optix.OptixThinTracer(optix_scene, CPU)

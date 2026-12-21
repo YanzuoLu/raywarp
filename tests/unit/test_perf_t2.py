@@ -331,6 +331,7 @@ def test_world_bounds_skips_no_shadow_and_fused_matches_unfused() -> None:
   flags = wp.full(ninst, 1, dtype=wp.uint32, device="cpu")
   inst_handle = wp.zeros(ninst, dtype=wp.uint64, device="cpu")
   grid = wp.vec3i(2, 1, 1)
+  limits = wp.array([reach.default_limits()], dtype=wp.vec3, device="cpu")
 
   # Reference 3-launch path:
   bounds = wp.empty(ops.BOUNDS * nworld, dtype=float, device="cpu")
@@ -340,7 +341,7 @@ def test_world_bounds_skips_no_shadow_and_fused_matches_unfused() -> None:
     inputs=[
       instance_type, instance_mesh, 0, instance_material, instance_size, instance_color, material_base_color,
       mask, mesh_lower, mesh_upper, mesh_frame_t, hfield_half,
-      instance_pos, instance_rot, instance_visible, visible_slot, True, ids, cols, reach.default_limits(),
+      instance_pos, instance_rot, instance_visible, visible_slot, True, ids, cols, limits,
     ],
     outputs=[bounds],
     block_dim=ops.BOUNDS_BLOCK,
@@ -362,7 +363,7 @@ def test_world_bounds_skips_no_shadow_and_fused_matches_unfused() -> None:
       instance_type, instance_mesh, 0, instance_material, instance_size, instance_color, material_base_color,
       mesh_handle, mesh_frame_t, wp.uint64(42), hfield_handle, flags, inst_handle, mask,
       instance_pos, instance_rot, shared_pos, shared_rot, instance_visible, visible_slot, True, ids, cols, cell_ref,
-      reach.default_limits(),
+      limits,
     ],
     outputs=[inst_ref],
     device="cpu",
@@ -378,7 +379,7 @@ def test_world_bounds_skips_no_shadow_and_fused_matches_unfused() -> None:
       instance_type, instance_mesh, 0, instance_material, instance_size, instance_color, material_base_color,
       mesh_handle, mesh_lower, mesh_upper, mesh_frame_t, wp.uint64(42), hfield_handle, hfield_half,
       flags, inst_handle, mask,
-      instance_pos, instance_rot, instance_visible, visible_slot, True, ids, cols, grid, reach.default_limits(),
+      instance_pos, instance_rot, instance_visible, visible_slot, True, ids, cols, grid, limits,
     ],
     outputs=[cell_fused, inst_fused],
     block_dim=ops.BOUNDS_BLOCK,

@@ -79,6 +79,7 @@ class InstanceTables:
       IAS's box (`trace.shared_span`).
     grid: world cells per axis.
     world_flags: `flags` are per world (Features.world_optics).
+    reach_limits: (1,) the reach rules' limits every writer reads (`RendererTables.reach_limits`).
   """
 
   instance_type: wp.array[int, [int]]
@@ -93,7 +94,7 @@ class InstanceTables:
   cell: wp.array[wp.vec3, [int]]
   grid: wp.vec3i
   world_flags: bool
-  reach_limits: wp.vec3
+  reach_limits: wp.array[wp.vec3, [int]]
 
 
 # The poses the instance writers read: per-world (nworld, ncolumn) positions and rotations, then
