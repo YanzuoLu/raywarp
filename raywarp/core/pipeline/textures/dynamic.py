@@ -203,6 +203,19 @@ def _unpack_f32(
     dst[y, x] = _decode_rgba(c0, c1, c2, c3, decode_srgb)
 
 
+@wp.func
+def _axis_taps(i: wp.int32, src_n: wp.int32, dst_n: wp.int32) -> tuple[wp.int32, wp.int32, float, float, float]:
+  """The source texels output texel `i` of a halved axis averages along that axis: (first, count,
+  three area weights). An unchanged axis copies, an even one averages pairs, an odd one integrates
+  the complete source extent over three texels."""
+  if src_n == dst_n:
+    return i, 1, wp.float32(1.0), wp.float32(0.0), wp.float32(0.0)
+  if (src_n & 1) == 0:
+    return 2 * i, 2, wp.float32(0.5), wp.float32(0.5), wp.float32(0.0)
+  inv = wp.float32(1.0) / wp.float32(src_n)
+  return 2 * i, 3, wp.float32(dst_n - i) * inv, wp.float32(dst_n) * inv, wp.float32(i + 1) * inv
+
+
 @wp.kernel
 def _downsample_linear(
   src: wp.array2d[wp.vec4],
@@ -212,30 +225,8 @@ def _downsample_linear(
   y, x = wp.tid()
   sh = src.shape[0]
   sw = src.shape[1]
-  dh = dst.shape[0]
-  dw = dst.shape[1]
-
-  if sh == dh:
-    y0, ny, wy0, wy1, wy2 = y, 1, wp.float32(1.0), wp.float32(0.0), wp.float32(0.0)
-  elif (sh & 1) == 0:
-    y0, ny, wy0, wy1, wy2 = 2 * y, 2, wp.float32(0.5), wp.float32(0.5), wp.float32(0.0)
-  else:
-    y0, ny = 2 * y, 3
-    inv_sh = wp.float32(1.0) / wp.float32(sh)
-    wy0 = wp.float32(dh - y) * inv_sh
-    wy1 = wp.float32(dh) * inv_sh
-    wy2 = wp.float32(y + 1) * inv_sh
-
-  if sw == dw:
-    x0, nx, wx0, wx1, wx2 = x, 1, wp.float32(1.0), wp.float32(0.0), wp.float32(0.0)
-  elif (sw & 1) == 0:
-    x0, nx, wx0, wx1, wx2 = 2 * x, 2, wp.float32(0.5), wp.float32(0.5), wp.float32(0.0)
-  else:
-    x0, nx = 2 * x, 3
-    inv_sw = wp.float32(1.0) / wp.float32(sw)
-    wx0 = wp.float32(dw - x) * inv_sw
-    wx1 = wp.float32(dw) * inv_sw
-    wx2 = wp.float32(x + 1) * inv_sw
+  y0, ny, wy0, wy1, wy2 = _axis_taps(y, sh, dst.shape[0])
+  x0, nx, wx0, wx1, wx2 = _axis_taps(x, sw, dst.shape[1])
 
   acc = wp.vec4(0.0)
   for dy in range(3):
@@ -249,6 +240,65 @@ def _downsample_linear(
           row = row + src[ry, wp.min(x0 + dx, sw - 1)] * wx
       acc = acc + row * wy
   dst[y, x] = acc
+
+
+@wp.kernel
+def _downsample_weighted(
+  src: wp.array2d[wp.vec4],
+  src_weight: wp.array2d[wp.float32],
+  dst: wp.array2d[wp.vec4],
+  dst_weight: wp.array2d[wp.float32],
+) -> None:
+  """`_downsample_linear` with the color channels averaged by coverage weights: sum(rgb x w) /
+  sum(w) over the same area weights where the block is covered, the plain mean where it is not;
+  alpha and the weights average plainly (`formats.weighted_halve`)."""
+  y, x = wp.tid()
+  sh = src.shape[0]
+  sw = src.shape[1]
+  y0, ny, wy0, wy1, wy2 = _axis_taps(y, sh, dst.shape[0])
+  x0, nx, wx0, wx1, wx2 = _axis_taps(x, sw, dst.shape[1])
+
+  acc = wp.vec4(0.0)
+  covered = wp.vec3(0.0)
+  weight = wp.float32(0.0)
+  for dy in range(3):
+    if dy < ny:
+      wy = wy0 if dy == 0 else (wy1 if dy == 1 else wy2)
+      ry = wp.min(y0 + dy, sh - 1)
+      row = wp.vec4(0.0)
+      row_covered = wp.vec3(0.0)
+      row_weight = wp.float32(0.0)
+      for dx in range(3):
+        if dx < nx:
+          wx = wx0 if dx == 0 else (wx1 if dx == 1 else wx2)
+          rx = wp.min(x0 + dx, sw - 1)
+          c = src[ry, rx]
+          a = src_weight[ry, rx] * wx
+          row = row + c * wx
+          row_covered = row_covered + wp.vec3(c[0], c[1], c[2]) * a
+          row_weight = row_weight + a
+      acc = acc + row * wy
+      covered = covered + row_covered * wy
+      weight = weight + row_weight * wy
+  if weight > 0.0:
+    rgb = covered / weight
+    acc = wp.vec4(rgb[0], rgb[1], rgb[2], acc[3])
+  dst[y, x] = acc
+  dst_weight[y, x] = weight
+
+
+@wp.kernel
+def _unpack_weight(
+  src: wp.array1d[wp.float32],
+  height: wp.int32,
+  flip_y: wp.int32,
+  dst: wp.array2d[wp.float32],
+) -> None:
+  """Copies (height, width) float32 coverage weights clamped to [0, 1], rows flipped like the
+  texels."""
+  y, x = wp.tid()
+  sy = (height - 1 - y) if flip_y != 0 else y
+  dst[y, x] = wp.clamp(src[sy * dst.shape[1] + x], 0.0, 1.0)
 
 
 @wp.kernel
@@ -306,6 +356,23 @@ def _as_warp_array(source: object, device: wp.Device) -> AnyDeviceArray:
   if not arr.is_contiguous:
     raise ValueError("DynamicTexture source must be contiguous (call .contiguous() before capture/update)")
   return arr
+
+
+def _coverage_array(coverage: object, *, height: int, width: int, device: wp.Device) -> AnyDeviceArray:
+  """The flat float32 view of (height, width) coverage weights (`wp.array` or zero-copy
+  `torch.Tensor` on `device`).
+
+  Raises:
+    TypeError: for an unsupported source object.
+    ValueError: for another dtype or shape, a non-contiguous array or a device mismatch.
+  """
+  arr = _as_warp_array(coverage, device)
+  shape = tuple(int(d) for d in arr.shape)
+  if arr.dtype != wp.float32 or shape != (height, width):
+    raise ValueError(
+      f"DynamicTexture coverage must be float32 of shape ({height}, {width}), got {wp.types.type_repr(arr.dtype)} {shape}"
+    )
+  return wp.array(ptr=arr.ptr, dtype=wp.float32, shape=(height * width,), device=device, copy=False)
 
 
 def _source_layout(
@@ -431,6 +498,8 @@ class DynamicTexture:
     mipmaps: whether the full mipmap chain is generated on every update.
     stored_dtype: underlying texel storage (`"uint8"`, `"float16"`, `"float32"`).
     layout: texel layout code (`TEX_LAYOUT_IDENTITY`).
+    weighted: whether the color channels of the mips are averaged by coverage weights (`update`'s
+      `coverage`), as a static texture of an opacity-weighted recipe is.
     device: Warp device owning the texture and staging buffers.
   """
 
@@ -444,16 +513,21 @@ class DynamicTexture:
     mipmaps: bool = True,
     address: Address = _WRAP,
     device: wp.Device | str | None = None,
+    weighted: bool = False,
   ) -> None:
-    """Allocates a dynamic 2D texture and its reusable per-mip staging buffers on `device`.
+    """Allocates a dynamic 2D texture and its reusable per-mip staging buffers on `device`
+    (`weighted`: also a coverage weight buffer per mip level, read by every `update`).
 
     Raises:
-      ValueError: for non-positive dimensions or an unsupported `dtype`.
+      ValueError: for non-positive dimensions, an unsupported `dtype`, or `weighted` without
+        `mipmaps`.
     """
     if width < 1 or height < 1:
       raise ValueError(f"DynamicTexture dimensions must be >= 1, got ({width}, {height})")
     if dtype not in _VALID_DTYPES:
       raise ValueError(f"DynamicTexture dtype must be one of {sorted(_VALID_DTYPES)}, got {dtype!r}")
+    if weighted and not mipmaps:
+      raise ValueError("a weighted DynamicTexture weights its mip levels: it needs mipmaps=True")
     dev = wp.get_device(device)
     has_srgb_hw = device_caps(dev).device_textures
     # On devices without hardware sRGB texture decode (CPU), store sRGB color as linear float16.
@@ -479,6 +553,10 @@ class DynamicTexture:
     self._linear: list[wp.array[wp.vec4, [int, int]]] = [
       wp.empty((h, w), dtype=wp.vec4, device=dev) for w, h, _ in self._mip_shapes
     ]
+    self.weighted: bool = weighted
+    self._weights: list[wp.array[wp.float32, [int, int]]] = (
+      [wp.empty((h, w), dtype=wp.float32, device=dev) for w, h, _ in self._mip_shapes] if weighted else []
+    )
     if stored == "float32":
       self._staging: list[AnyDeviceArray] = list(self._linear)
       self._item_bytes: int = 16
@@ -516,6 +594,7 @@ class DynamicTexture:
     layout: TensorLayout = "auto",
     flip_y: bool = False,
     srgb_input: bool | None = None,
+    coverage: object | None = None,
   ) -> None:
     """Updates all mip levels of the live texture from `source` (`wp.array` or zero-copy
     `torch.Tensor`).
@@ -533,11 +612,25 @@ class DynamicTexture:
         bottom-left UV conventions).
       srgb_input: whether `source`'s RGB channels are sRGB-encoded (default: `self.srgb` for
         uint8 sources, False for float sources).
+      coverage: a weighted texture's coverage weights, a contiguous float32 `(H, W)` array on
+        `self.device` with `source`'s rows (`flip_y` flips both), clamped to [0, 1]: each mip
+        level's color is sum(rgb x coverage) / sum(coverage) over the texels it covers (the plain
+        mean where none is covered), its alpha the plain mean. Required for a weighted texture,
+        refused otherwise.
+
+    Raises:
+      ValueError: for a source or coverage of another shape, dtype or device, or `coverage`
+        given to an unweighted texture or missing for a weighted one.
     """
+    if (coverage is not None) != self.weighted:
+      raise ValueError(
+        "a weighted DynamicTexture needs coverage weights"
+        if self.weighted
+        else "coverage weights need a weighted DynamicTexture (DynamicTexture(..., weighted=True))"
+      )
     arr = _as_warp_array(source, self.device)
-    scalar, nch, row_stride, col_stride, ch_stride = _source_layout(
-      arr, height=self.height, width=self.width, layout=layout
-    )
+    scalar, nch, row_stride, col_stride, ch_stride = _source_layout(arr, height=self.height, width=self.width, layout=layout)
+    weights = None if coverage is None else _coverage_array(coverage, height=self.height, width=self.width, device=self.device)
     decode = int(self.srgb if scalar is wp.uint8 else False) if srgb_input is None else int(srgb_input)
     flat = wp.array(ptr=arr.ptr, dtype=scalar, shape=(self.height * self.width * nch,), device=self.device, copy=False)
     kernel = _unpack_u8 if scalar is wp.uint8 else (_unpack_f16 if scalar is wp.float16 else _unpack_f32)
@@ -548,15 +641,32 @@ class DynamicTexture:
       outputs=[self._linear[0]],
       device=self.device,
     )
-    for lv in range(1, len(self._linear)):
-      w, h, _ = self._mip_shapes[lv]
+    if weights is not None:
       wp.launch(
-        _downsample_linear,
-        dim=(h, w),
-        inputs=[self._linear[lv - 1]],
-        outputs=[self._linear[lv]],
+        _unpack_weight,
+        dim=(self.height, self.width),
+        inputs=[weights, self.height, int(flip_y)],
+        outputs=[self._weights[0]],
         device=self.device,
       )
+    for lv in range(1, len(self._linear)):
+      w, h, _ = self._mip_shapes[lv]
+      if weights is None:
+        wp.launch(
+          _downsample_linear,
+          dim=(h, w),
+          inputs=[self._linear[lv - 1]],
+          outputs=[self._linear[lv]],
+          device=self.device,
+        )
+      else:
+        wp.launch(
+          _downsample_weighted,
+          dim=(h, w),
+          inputs=[self._linear[lv - 1], self._weights[lv - 1]],
+          outputs=[self._linear[lv], self._weights[lv]],
+          device=self.device,
+        )
     self._pack_and_copy()
 
   def _pack_and_copy(self) -> None:
@@ -743,9 +853,11 @@ class DynamicTextureBank[S]:
     layout: TensorLayout = "auto",
     flip_y: bool = False,
     srgb_input: bool | None = None,
+    coverage: object | None = None,
   ) -> None:
-    """Updates registered dynamic texture `key` (name or slot id) in place."""
-    self[key].update(source, layout=layout, flip_y=flip_y, srgb_input=srgb_input)
+    """Updates registered dynamic texture `key` (name or slot id) in place (`coverage`: a weighted
+    texture's weights, `DynamicTexture.update`)."""
+    self[key].update(source, layout=layout, flip_y=flip_y, srgb_input=srgb_input, coverage=coverage)
 
   def update_many(
     self,
