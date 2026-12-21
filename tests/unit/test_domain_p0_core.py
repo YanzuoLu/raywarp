@@ -789,12 +789,13 @@ def test_renderer_close_releases_validator_host() -> None:
 
 def test_no_noinline_decorators_in_core() -> None:
   """Zero `@wp.func(inline=False)` decorators exist in `raywarp/core/` outside the register-ABI
-  LTC slow paths: the SW-only wrappers (`_sw_ellipse_slow`, `_sw_quad_slow`) and a disk's horizon
-  clip (`ltc.clipped_disk_bounds`)."""
+  LTC slow paths: the SW-only wrappers (`_sw_ellipse_slow`, `_sw_disk_slow`, `_sw_quad_slow`) and a
+  disk's horizon clip (`ltc.clipped_disk_bounds`)."""
   root = Path(rw.__file__).parent / "core"
   allowed = frozenset({
     "shade/lights/ltc.py:clipped_disk_bounds",
     "trace/optix/thin_fast_software_rich.py:_sw_ellipse_slow",
+    "trace/optix/thin_fast_software_rich.py:_sw_disk_slow",
     "trace/optix/thin_fast_software_rich.py:_sw_quad_slow",
   })
   bad: list[str] = []

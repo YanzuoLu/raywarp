@@ -866,6 +866,13 @@ def _sw_ellipse_slow(c: wp.vec3, v1: wp.vec3, v2: wp.vec3) -> float:
 
 
 @wp.func(inline=False)
+def _sw_disk_slow(c: wp.vec3, u: wp.vec3, v: wp.vec3) -> float:
+  """Register-ABI `__noinline__` wrapper around `ltc.disk_integral` (9 floats in, 1 float out,
+  0 B stack args): a disk light's form factor and horizon clip apart from BVH traversal."""
+  return ltc.disk_integral(c, u, v)
+
+
+@wp.func(inline=False)
 def _sw_quad_slow(p0: wp.vec3, p1: wp.vec3, p2: wp.vec3, p3: wp.vec3) -> float:
   """Register-ABI `__noinline__` wrapper around `ltc.quad_integral` (12 floats in, 1 float out,
   0 B stack args): isolates horizon-clipping & `atan2` registers from BVH traversal."""
@@ -923,8 +930,9 @@ def _make_sw_eval_area_with_base(  # noqa: C901, PLR0915 (compact 1-site LTC eva
 ):
   """Compact 1-site LTC area-light evaluator consuming the hoisted 13-float `_SwLtcBase`.
 
-  Uses a single `quad_integral` + `ellipse_integral` call site shared across specular, diffuse
-  (identity `(1, 0, 1, 0)`), and optional clearcoat lobes (halving `solve_cubic` code & spills).
+  Uses a single `quad_integral` + `disk_integral` call site shared across specular, diffuse
+  (identity `(1, 0, 1, 0)`), and optional clearcoat lobes (halving `solve_cubic` code & spills);
+  spheres take their own single-pass path.
   """
   coat_layers = (
     material.layers_of(dataclasses.replace(_SW_FAST_REFL_FEATURES, clearcoat=True, bound=f_bound)) if has_coat else None
@@ -1072,7 +1080,7 @@ def _make_sw_eval_area_with_base(  # noqa: C901, PLR0915 (compact 1-site LTC eva
         if is_quad:
           ff = _sw_quad_slow(_sw_ltc_mul(m, p0), _sw_ltc_mul(m, p1), _sw_ltc_mul(m, p2), _sw_ltc_mul(m, p3))
         else:
-          ff = _sw_ellipse_fast(_sw_ltc_mul(m, p0), _sw_ltc_mul(m, p1), _sw_ltc_mul(m, p2))
+          ff = _sw_disk_slow(_sw_ltc_mul(m, p0), _sw_ltc_mul(m, p1), _sw_ltc_mul(m, p2))
         if sc == 0:
           spec_ff = ff
         elif sc == 1:

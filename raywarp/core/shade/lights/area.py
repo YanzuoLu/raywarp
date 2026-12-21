@@ -12,10 +12,12 @@ albedo ratio over Lambert: `material.make_shading_lobes`), under the coat and fu
 (`material.make_layers`):
 
 * rect: the polygon integral of the transformed corners, clipped to the horizon (exact clip);
-* disk: the transformed ellipse's form factor (Heitz & Hill 2017, ltc_code `ltc_disk`; its two
-  semi-axis vectors, `semi_axes`), horizon clipping by the equivalent sphere (Snyder's closed form
-  instead of the course's table);
-* sphere: the disk facing the shading point that subtends the same cone;
+* disk: the transformed ellipse (its two semi-axis vectors, `semi_axes`, need not stay orthogonal):
+  wholly above the horizon, the elliptical cone's form factor (Heitz & Hill 2017, ltc_code
+  `ltc_disk`); crossing it, the visible part between the polygons inscribed in and circumscribed
+  about its arc above the horizon (`ltc.disk_integral`);
+* sphere: the disk facing the shading point that subtends the same cone, horizon clipping by the
+  equivalent sphere (Snyder's closed form instead of the course's table);
 * tube: the rect facing the shading point that covers the cylinder's silhouette (2 r x l; the end
   caps are omitted).
 
@@ -43,7 +45,7 @@ from raywarp._base.types import LightShape
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.generic import concrete, specialize
 from raywarp.core.shade.lights import ltc, punctual
-from raywarp.core.shade.lights.ltc import Frame, ellipse_integral, quad_integral, to_local
+from raywarp.core.shade.lights.ltc import Frame, disk_integral, ellipse_integral, quad_integral, to_local
 from raywarp.core.shade.materials import brdf, material, texture
 from raywarp.core.shade.materials.material import Lobes
 from raywarp.core.trace.rays import seeds
@@ -186,9 +188,11 @@ def facing_axes(
 @wp.struct
 class LocalShape:
   """An area light's shape in an LTC frame, relative to the shading point (`local_shape`): a quad's
-  four corners (rect, tube), else an ellipse's centre and two axes (`p0`, `p1`, `p2`)."""
+  four corners (rect, tube), else an ellipse's centre and two axes (`p0`, `p1`, `p2`): a disk light
+  (`disk`) or a sphere's facing disk."""
 
   quad: bool
+  disk: bool
   p0: wp.vec3
   p1: wp.vec3
   p2: wp.vec3
@@ -222,6 +226,7 @@ def local_shape(
   if light.shape == wp.static(SHAPE_SPHERE):
     c, u, v = facing_axes(light, point)
   s.quad = False
+  s.disk = light.shape == wp.static(SHAPE_DISK)
   s.p0 = to_local(fr, c - point)
   s.p1 = to_local(fr, u)
   s.p2 = to_local(fr, v)
@@ -234,9 +239,12 @@ def shape_integral(
   s: LocalShape,
   m: wp.mat33,
 ) -> float:
-  """Clamped-cosine integral of a local shape through the LTC M^-1 `m`."""
+  """Clamped-cosine integral of a local shape through the LTC M^-1 `m`: a quad's, a disk's or a
+  sphere's facing disk's (horizon clipped as the sphere)."""
   if s.quad:
     return quad_integral(m @ s.p0, m @ s.p1, m @ s.p2, m @ s.p3)
+  if s.disk:
+    return disk_integral(m @ s.p0, m @ s.p1, m @ s.p2)
   return ellipse_integral(m @ s.p0, m @ s.p1, m @ s.p2)
 
 

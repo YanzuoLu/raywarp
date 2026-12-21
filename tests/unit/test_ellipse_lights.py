@@ -206,6 +206,23 @@ def test_ltc_turns_with_the_ellipse():
   np.testing.assert_allclose(along_x, along_y, rtol=1e-5)
 
 
+@pytest.mark.parametrize(("a", "b"), [(0.4, 0.2), (0.2, 0.4), (0.283, 0.283)])
+@pytest.mark.parametrize("lift", [-0.1, 0.0, 0.1, 0.25])
+def test_ltc_diffuse_across_the_horizon_is_the_visible_part(a, b, lift):
+  """A vertical disk the floor's horizon cuts, its centre `lift` above the floor: the LTC diffuse
+  term is the form factor of its part above the horizon, for a 2:1 ellipse standing,
+  lying, and the circle of the same area."""
+  rng = np.random.default_rng(2)
+  points = np.c_[rng.uniform(0.05, 1.0, 64), rng.uniform(-0.6, 0.6, 64), np.zeros(64)]
+  up = np.tile([0.0, 0.0, 1.0], (64, 1))
+  got, ref = _ltc_and_reference((0.0, 0.0, lift), (1.0, 0.0, 0.0), np.array([0.0, 0.0, 1.0]), a, b, points, up)
+  bright = ref > 1e-4
+  rel = np.abs(got[bright] / ref[bright] - 1.0)
+  assert rel.max() <= 0.02
+  assert rel.mean() <= 0.01
+  np.testing.assert_allclose(got[~bright], ref[~bright], atol=2e-6, rtol=0.0)
+
+
 @wp.kernel
 def _geometry(light: area.AreaLight, us: wp.array[wp.vec2], normals: wp.array[wp.vec3], samples: wp.array[wp.vec3],
               extremes: wp.array[wp.vec3], fallback: wp.array[wp.vec3], above: wp.array[int], bounds: wp.array[float]):

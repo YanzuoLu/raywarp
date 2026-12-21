@@ -1166,6 +1166,8 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
         if has_diff:
           if shape.quad:
             diff_ff = ltc.quad_integral(shape.p0, shape.p1, shape.p2, shape.p3)
+          elif shape.disk:
+            diff_ff = ltc.disk_integral(shape.p0, shape.p1, shape.p2)
           else:
             diff_ff = ltc.ellipse_integral(shape.p0, shape.p1, shape.p2)
       radiance = light.radiance * window
