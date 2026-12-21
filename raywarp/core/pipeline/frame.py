@@ -53,6 +53,7 @@ class Frame[NWorld: IntVar, NColumn: IntVar]:
   instance_pos: wp.array[wp.vec3, [NWorld, NColumn]]
   instance_rot: wp.array[wp.mat33, [NWorld, NColumn]]
   instance_visible: Table[int, int, int]
+  instance_ray_visibility: Table[int, int, int]
   shared_pos: wp.array[wp.vec3, [int]]
   shared_rot: wp.array[wp.mat33, [int]]
   # Materials.

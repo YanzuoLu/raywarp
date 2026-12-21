@@ -41,7 +41,16 @@ import numpy as np
 import warp as wp
 
 from raywarp._base.records import record_field
-from raywarp._base.types import NO_CAMERA, NO_SHADOW, UV_IDENTITY, UV_MESH, ColorRule, MaterialUvMapping, MeshAdr
+from raywarp._base.types import (
+  NO_CAMERA,
+  NO_SHADOW,
+  UV_IDENTITY,
+  UV_MESH,
+  ColorRule,
+  MaterialUvMapping,
+  MeshAdr,
+  RayVisibility,
+)
 from raywarp.core.kernels.abi.rays import MeshInstance
 from raywarp.core.pipeline.gpu_scene.camera_checks import check_frame, check_lens
 from raywarp.core.pipeline.gpu_scene.deformables import Deformables
@@ -1148,6 +1157,16 @@ def ray_bits(scene: GpuScene) -> np.ndarray[[int], np.dtype[np.int32]]:
   passed by (`types.NO_SHADOW`, `types.NO_CAMERA`): the same in every world, kept by the per-world
   composition of the others (`core/pipeline/worlds/optics.py`)."""
   return (np.asarray(scene.instance_twosided[: scene.ninstance]) & (NO_SHADOW | NO_CAMERA)).astype(np.int32)
+
+
+def initial_ray_visibility(scene: GpuScene) -> np.ndarray[[int], np.dtype[np.int32]]:
+  """(ninstance,) the `RayVisibility` bits of the rays that see each instance by its scene flags:
+  every kind but camera rays where `camera_free`, shadow rays where `shadow_free` (the first value
+  of a declared "instance.ray_visibility" column, `sharing.PerWorld.ray_visibility`)."""
+  out = np.full(scene.ninstance, int(RayVisibility.ALL), np.int32)
+  out[camera_free(scene)] &= ~int(RayVisibility.CAMERA)
+  out[shadow_free(scene)] &= ~int(RayVisibility.SHADOW)
+  return out
 
 
 def shadow_casters(slots: Slots, declared: frozenset[str]) -> np.ndarray[[int], np.dtype[np.bool_]]:

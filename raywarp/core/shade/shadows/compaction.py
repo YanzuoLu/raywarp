@@ -516,7 +516,10 @@ def _dynamic_caster_spheres(scene: GpuScene, layout: Layout, frame: Frame) -> tu
   moving = np.asarray(layout.dynamic, bool).copy()
   for group in ("pose", "size", "mesh"):
     moving |= np.asarray(layout.groups[group], bool)
-  casts = (np.asarray(scene.instance_twosided[: len(types)], np.int64) & NO_SHADOW) == 0
+  # A declared ray visibility column may turn shadows on in any world (`trace.ray_visible`).
+  casts = ((np.asarray(scene.instance_twosided[: len(types)], np.int64) & NO_SHADOW) == 0) | (
+    np.asarray(layout.ray_visibility_slot, np.int64) >= 0
+  )
   ids = np.flatnonzero(rendered & moving & casts).astype(np.int32)
   if len(ids) == 0:
     return np.zeros(0, np.int32), np.zeros((0, 3), np.float32), np.zeros(0, np.float32)

@@ -24,7 +24,7 @@ from typing import Final
 import warp as wp
 
 from raywarp._base.types import MAXVAL as MJ_MAXVAL
-from raywarp._base.types import MEDIUM_IOR, NO_SHADOW, ROW_MEDIUM, RenderOrder, ShapeType
+from raywarp._base.types import MEDIUM_IOR, ROW_MEDIUM, RenderOrder, ShapeType
 from raywarp.core.kernels import ambient, first_hit, layer, lighting, reflections
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
@@ -38,6 +38,7 @@ from raywarp.core.kernels.abi.output_layout import (
 from raywarp.core.kernels.abi.rays import (
   CAMERA_RAY,
   FLEX_HIT,
+  SHADOW_RAY,
   UNBOUNDED_SHADOW_DIST,
   Hit,
   SoftwareGeometry,
@@ -1222,17 +1223,16 @@ def _make_sw_eval_direct_soft(  # noqa: C901, PLR0915 (unified soft/penumbra dir
         vis_raw = shadow_fn(geo, worldid, sh_origin, r_dir, r_max_d)
         vis_k = vis_raw if tinted_sh else wp.vec3(vis_raw[0])
         if wp.max(vis_k[0], wp.max(vis_k[1], vis_k[2])) <= 0.001:
-          hb = closest(geo, worldid, sh_origin, r_dir, r_max_d)
+          # The nearest blocker the shadow ray sees.
+          hb = closest(geo, worldid, sh_origin, r_dir, r_max_d, wp.static(SHADOW_RAY))
           if hb.instance_id != -1:
-            if hb.instance_id == wp.static(FLEX_HIT) or (geo.instance_twosided[hb.instance_id] & wp.static(NO_SHADOW)) == 0:
-              t_blk = hb.dist
+            t_blk = hb.dist
     else:
       if do_r and any_hit(geo, worldid, sh_origin, r_dir, r_max_d):
         vis_k = wp.vec3(0.0)
-        hb = closest(geo, worldid, sh_origin, r_dir, r_max_d)
+        hb = closest(geo, worldid, sh_origin, r_dir, r_max_d, wp.static(SHADOW_RAY))
         if hb.instance_id != -1:
-          if hb.instance_id == wp.static(FLEX_HIT) or (geo.instance_twosided[hb.instance_id] & wp.static(NO_SHADOW)) == 0:
-            t_blk = hb.dist
+          t_blk = hb.dist
     pen_px, occ_w = shadow_penumbra.penumbra_px(vis_k, t_blk, is_dir, d_lit, r_l, hit_cone)
     return vis_k * ray_w, ray_w, pen_px, occ_w
 

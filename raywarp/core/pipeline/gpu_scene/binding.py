@@ -73,6 +73,7 @@ Slots = TypedDict(
     "instance.pos": "PerWorld[wp.vec3, int, int]",  # D: per-world pose columns (nworld, ncolumn)
     "instance.rot": "PerWorld[wp.mat33, int, int]",  # D: rotations R; a mesh instance's s R (uniform scale s > 0)
     "instance.visible": "Table[int, int, int]",  # (nworld, nvisible): 0 hides (Renderer-owned, optional)
+    "instance.ray_visibility": "Table[int, int, int]",  # (nworld, nray): RayVisibility bits (Renderer-owned, optional)
     "shared.pos": "wp.array[wp.vec3, [int]]",  # S: the shared instances' poses by shared slot
     "shared.rot": "wp.array[wp.mat33, [int]]",  # S
     "material.base_color": "Table[wp.vec4, int, int]",  # B

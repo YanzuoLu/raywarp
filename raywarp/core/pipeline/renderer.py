@@ -167,6 +167,8 @@ class _KeptState:
     camera_pose: the free cameras' poses (None: no free camera).
     overrides: declared per-world field -> its table.
     outputs: the output arrays (bound again).
+    masks: declared per-world mask ("instance.visible", "instance.ray_visibility") -> (each
+      instance's column, -1: none; the table).
   """
 
   geometry: list[MeshUpdate]
@@ -174,6 +176,7 @@ class _KeptState:
   camera_pose: np.ndarray | None
   overrides: dict[str, np.ndarray]
   outputs: dict[str, AnyDeviceArray]
+  masks: dict[str, tuple[np.ndarray, np.ndarray]]
 
 
 class Renderer[S](RendererControls[S]):
@@ -1271,9 +1274,10 @@ class Renderer[S](RendererControls[S]):
 
     The renderer is built again over the scene uploaded again with the asset (`GpuScene.source`):
     after the enqueued frames end, it keeps the writable meshes' geometry, the free camera poses,
-    the declared per-world columns, the settings, the output arrays and the scene's textures (its
-    dynamic texture bank, attached to the new scene); its graphs are recorded again and its
-    temporal history restarts. `self.scene` is the new scene.
+    the declared per-world columns (an instance's visibility and ray visibility columns follow
+    the instance; the new instances' start as declared), the settings, the output arrays and the
+    scene's textures (its dynamic texture bank, attached to the new scene); its graphs are recorded
+    again and its temporal history restarts. `self.scene` is the new scene.
 
     Raises:
       ValueError: for a scene without writable meshes (none to add to), an asset declared
@@ -1327,7 +1331,16 @@ class Renderer[S](RendererControls[S]):
       camera_pose=host_copy(self._rig.free_pose) if self._rig.free_pose is not None else None,
       overrides={field: host_copy(table) for field, table in self._per_world.overrides.items()},
       outputs=outputs,
+      masks={field: (slot, host_copy(table)) for field, slot, table in self._mask_tables() if table is not None},
     )
+
+  def _mask_tables(self) -> list[tuple[str, np.ndarray, wp.array[int, [int, int]] | None]]:
+    """The per-world masks: (field, each instance's column, the table; None: not declared)."""
+    t, layout = self._per_world, self.layout
+    return [
+      ("instance.visible", np.asarray(layout.visible_slot), t.visible),
+      ("instance.ray_visibility", np.asarray(layout.ray_visibility_slot), t.ray_visibility),
+    ]
 
   def _restore_state(self, kept: _KeptState) -> None:
     """Writes back what `_kept_state` kept (the per-world columns of new instances: as declared)."""
@@ -1345,6 +1358,18 @@ class Renderer[S](RendererControls[S]):
       n = min(new.shape[-1], values.shape[-1])
       new[..., :n] = values[..., :n]
       table.assign(new)
+    for field, slot, table in self._mask_tables():
+      if table is None or field not in kept.masks:
+        continue
+      old_slot, values = kept.masks[field]
+      # Instances keep their index (the new asset's are appended): each kept column moves to its
+      # instance's column of the new table.
+      n = min(len(slot), len(old_slot))
+      both = np.flatnonzero((slot[:n] >= 0) & (old_slot[:n] >= 0))
+      if len(both):
+        new = host_copy(table)
+        new[:, slot[both]] = values[:, old_slot[both]]
+        table.assign(new)
     self.reset_history()
 
   def mesh_manifest(self) -> Manifest:
@@ -1955,7 +1980,8 @@ class Renderer[S](RendererControls[S]):
     """Per pixel of camera `camera` in world `world`, the nearest geometry the camera sees, as the
     caller names it: one ray through each pixel centre (no jitter, depth of field or rolling
     shutter), both faces hit, no alpha test, the hidden instances and those unseen by the camera
-    (`InstanceFlags` without `PRIMARY_VISIBLE`) passed, the hits beyond `max_dist` from the eye
+    (`InstanceFlags` without `PRIMARY_VISIBLE`, or the world's "instance.ray_visibility" without
+    `RayVisibility.CAMERA`) passed, the hits beyond `max_dist` from the eye
     ignored. The frame's geometry is refit first; no image is rendered and the sampling state is
     unchanged.
 

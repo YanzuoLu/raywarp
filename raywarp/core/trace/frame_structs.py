@@ -77,6 +77,8 @@ def _common[G: rays.GeometryFields](
   geo.shared_pos, geo.shared_rot = f.shared_poses(ctx.layout)
   geo.instance_visible = f.instance_visible
   geo.visible_slot = ctx.tables.visible_slot
+  geo.instance_ray_visibility = f.instance_ray_visibility
+  geo.ray_visibility_slot = ctx.tables.ray_visibility_slot
   geo.nmesh = ctx.software.mesh_bvh_id.shape[0]
   geo.flex_uv = scene.deformables.corner_uv
   geo.cut = cutout_struct(ctx, f, live_uv=live_uv) if cut is None else cut

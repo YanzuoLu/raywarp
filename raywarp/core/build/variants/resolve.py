@@ -421,7 +421,7 @@ def _resolve(
   traversal = s.performance.traversal
   if traversal == "auto" and small_max > 0 and caps.npix > 0 and caps.nworld * caps.npix <= small_max:
     traversal = "software"
-  backend = trace_backend.select(traversal, scene, device)
+  backend = trace_backend.select(traversal, scene, device, layout)
   shaded, sc, nflexprim = s.outputs.shaded, scene.capabilities, scene.deformables.nprim
   grid = _grid(s, scene.nlight)
   lights, glossy = _lights(s, scene, declared, free, grid=grid), _glossy(s)

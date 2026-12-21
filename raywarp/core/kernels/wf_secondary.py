@@ -13,11 +13,12 @@ from typing import cast
 
 import warp as wp
 
+from raywarp._base.types import RayVisibility
 from raywarp.core.kernels import ambient, first_hit, layer, reflections, surface
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import RUNTIME_LIGHTS
 from raywarp.core.kernels.abi.output_layout import OUT_POSITION
-from raywarp.core.kernels.abi.rays import FLEX_HIT, Hit, casts_shadow, instance_pose, offset_floor, ray_offset
+from raywarp.core.kernels.abi.rays import FLEX_HIT, Hit, instance_pose, offset_floor, ray_offset, ray_visible
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays, skipped, vec3hs, vec3s
 from raywarp.core.kernels.abi.tables import batched1d, emission_radiance, exposure_at
 from raywarp.core.kernels.abi.toggles import out_half
@@ -1202,7 +1203,7 @@ def make_linked_shadow_step() -> wp.Kernel:  # noqa: C901, PLR0915 (64-bit shado
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   @concrete(geo=WavefrontGeo)
-  def linked_shadow_step(  # noqa: C901, PLR0915 (64-bit shadowLink + NO_SHADOW + translucent pass-through)
+  def linked_shadow_step(  # noqa: C901, PLR0915 (64-bit shadowLink + shadow ray visibility + translucent pass-through)
     # Model:
     geo: WavefrontGeo,
     lit: Lights,
@@ -1243,7 +1244,7 @@ def make_linked_shadow_step() -> wp.Kernel:  # noqa: C901, PLR0915 (64-bit shado
           opt_row = gi
           if gi >= 0 and gi < wp.static(rt_trace.FLEX_INSTANCE):
             opt_row = _optics_row(geo, worldid, gi)
-            if opt_row < geo.instance_twosided.shape[0] and not casts_shadow(geo, opt_row):
+            if not ray_visible(geo, worldid, gi, wp.static(int(RayVisibility.SHADOW))):
               linked = False
             elif li >= 0 and lit.extras.shape[0] > 0:
               linked = bvh_lib.shadow_linked(lit.extras[0], li, gi)

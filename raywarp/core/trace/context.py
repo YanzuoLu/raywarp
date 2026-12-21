@@ -93,6 +93,8 @@ class RendererTables:
       (`sharing.Layout.planes`; empty: none).
     pose_slot: (max(ninstance, 1),) per-world pose column (>= 0) or -1 - shared slot.
     visible_slot: (max(ninstance, 1),) column in the per-world visibility table (-1: always shown).
+    ray_visibility_slot: (max(ninstance, 1),) column in the per-world ray visibility table (-1: the
+      scene flags' rays).
     segment_id: (1 or nworld, ninstance) segment id per (world, instance) (without a table: the
       instance index; `Renderer.set_segment_table`).
     semantics: the instances' semantic class ids (the semantic output).
@@ -129,6 +131,7 @@ class RendererTables:
   planes: wp.array[int, [int]]
   pose_slot: wp.array[int, [int]]
   visible_slot: wp.array[int, [int]]
+  ray_visibility_slot: wp.array[int, [int]]
   segment_id: wp.array[int, [int, int]]
   semantics: Semantics
   emitter_light: wp.array[int, [int]]
@@ -302,6 +305,7 @@ class RendererTables:
       planes=_ints(device, layout.planes),
       pose_slot=_ints(device, layout.pose_slot if len(layout.pose_slot) else [0]),
       visible_slot=_ints(device, layout.visible_slot if len(layout.visible_slot) else [-1]),
+      ray_visibility_slot=_ints(device, layout.ray_visibility_slot if len(layout.ray_visibility_slot) else [-1]),
       # Without a segment table, the instance index (what a build compiling no table writes).
       segment_id=scene.segment_id
       if scene.segment_id is not None
