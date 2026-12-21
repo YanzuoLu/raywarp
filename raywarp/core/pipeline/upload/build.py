@@ -33,7 +33,7 @@ import numpy as np
 import warp as wp
 
 from raywarp import _native as native
-from raywarp._base.types import NO_SHADOW, ShapeType, TexRole, tex_affine, uv_xform
+from raywarp._base.types import NO_CAMERA, NO_SHADOW, ShapeType, TexRole, tex_affine, uv_xform
 from raywarp.core.pipeline.derive.fields import DeriveInputs
 from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots, StaticPoses, merged
 from raywarp.core.pipeline.gpu_scene.gpu_scene import (
@@ -54,7 +54,6 @@ from raywarp.core.pipeline.upload import meshes as mesh_upload
 from raywarp.core.pipeline.upload.capabilities import capabilities
 from raywarp.core.pipeline.upload.materials import InstanceMaterials, PreparedMaterials, instance_materials, material_tables
 from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOptions
-from raywarp.core.pipeline.upload.reporting import report_mask
 from raywarp.core.pipeline.upload.uv_plans import UvPlans, uv_plans
 from raywarp.core.shade.lights.ies import IesLights
 from raywarp.core.shade.lights.portals import HostPortals
@@ -194,22 +193,20 @@ def _shapes(
   )
 
 
-def _report_instances(scene: Scene, report: LoadReport, paths: list[str]) -> Column[np.bool_]:
-  """(n,) the VISIBLE instances; reports the instance flags the core does not render."""
-  flags = np.asarray(scene.instances.flags, np.int64)
-  visible = (flags & int(InstanceFlags.VISIBLE)) != 0
-  hidden = visible & ((flags & int(InstanceFlags.PRIMARY_VISIBLE)) == 0)
-  report_mask(report.drop, "gpu.instance.not_primary_visible", hidden, example=paths.__getitem__)
-  return visible
+def _visible_instances(scene: Scene) -> Column[np.bool_]:
+  """(n,) the VISIBLE instances."""
+  return (np.asarray(scene.instances.flags, np.int64) & int(InstanceFlags.VISIBLE)) != 0
 
 
 def _instance_bits(scene: Scene, bits: Column[np.int32]) -> Column[np.int32]:
-  """The instances' `GpuScene.instance_twosided` bits: `bits` (two-sided, closed pane) and
+  """The instances' `GpuScene.instance_twosided` bits: `bits` (two-sided, closed pane),
   `NO_SHADOW` where an instance lacks `InstanceFlags.CAST_SHADOW` (USD
-  `primvars:doNotCastShadows`)."""
+  `primvars:doNotCastShadows`) and `NO_CAMERA` where it lacks `InstanceFlags.PRIMARY_VISIBLE`
+  (camera rays pass it)."""
   flags = np.asarray(scene.instances.flags, np.int64)
   free = (flags & int(InstanceFlags.CAST_SHADOW)) == 0
-  return (np.asarray(bits, np.int32) | np.where(free, NO_SHADOW, 0)).astype(np.int32)
+  unseen = (flags & int(InstanceFlags.PRIMARY_VISIBLE)) == 0
+  return (np.asarray(bits, np.int32) | np.where(free, NO_SHADOW, 0) | np.where(unseen, NO_CAMERA, 0)).astype(np.int32)
 
 
 def _row[T: np.generic, D](
@@ -450,7 +447,7 @@ def _upload_parts(
     with report.timer("gpu.meshes"):
       plans = uv_plans(scene, report)
       shapes = _shapes(scene, report, plans, paths=paths, device=device, xf=xf)
-      rendered = np.flatnonzero(_report_instances(scene, report, paths)).astype(np.int32)
+      rendered = np.flatnonzero(_visible_instances(scene)).astype(np.int32)
     digests = worker.submit(mesh_upload.register_digests, shapes.uploaded)
     with report.timer("gpu.lights"):
       lights = _scene_lights(scene, report, ninstance=len(scene.instances), options=options, device=device)
