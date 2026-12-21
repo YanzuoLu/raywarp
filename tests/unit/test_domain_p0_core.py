@@ -23,7 +23,7 @@ from raywarp.core.kernels.abi.structs import (
   OutputTable,
 )
 from raywarp.core.pipeline.derive.materials import LAYERED_INPUTS
-from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_free
+from raywarp.core.pipeline.gpu_scene.gpu_scene import ray_bits
 from raywarp.core.pipeline.worlds.optics import OpticsTables, WorldOptics
 from raywarp.core.pipeline.worlds.watch import watched
 from raywarp.core.post.aa import taa as taa_lib
@@ -523,7 +523,7 @@ def test_per_world_alpha_wires_world_optics_and_mujoco_rule() -> None:
 
     # Direct ColorRule.MUJOCO check: non-default geom color overrides material color.
     inputs = gpu.optics_inputs
-    optics = WorldOptics(inputs, shadow_free(gpu), 2, gpu.ninstance, gpu.device, color_rule=int(ColorRule.MUJOCO), alpha=True)
+    optics = WorldOptics(inputs, ray_bits(gpu), 2, gpu.ninstance, gpu.device, color_rule=int(ColorRule.MUJOCO), alpha=True)
     mat = wp.array(np.zeros((2, 1), dtype=np.int32), dtype=int)
     col = wp.array(np.array([[[0.5, 0.5, 0.5, 1.0]], [[1.0, 0.0, 0.0, 0.25]]], dtype=np.float32), dtype=wp.vec4)
     base = wp.array(np.array([[[0.0, 1.0, 0.0, 0.5]], [[0.0, 1.0, 0.0, 1.0]]], dtype=np.float32), dtype=wp.vec4)

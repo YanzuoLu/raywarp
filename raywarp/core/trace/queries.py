@@ -4,7 +4,8 @@ Zero kernel recompiles across both OptiX hardware and Software BVH backends:
 
 - `probe_rays`: arbitrary batched `(origin, direction, world_id, max_dist)` closest-hit queries.
 - `pick_pixel`: batched `(px, py, camera, world_id)` primary camera picking queries (pinhole,
-  orthographic, OpenCV distortion, fisheye, and ray bundles).
+  orthographic, OpenCV distortion, fisheye, and ray bundles): camera rays, which pass the
+  instances unseen by the camera.
 - `sample_free_space` / `FreeSpace.sample`: batched robotics collision-free clearance and
   inside-geometry sampling via unculled Fibonacci-sphere ray fans.
 """
@@ -24,6 +25,7 @@ from raywarp.core.kernels.abi.structs import Cameras
 from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.kernels.generic import concrete
 from raywarp.core.kernels.wf_common import (
+  CL_FLAG_CAMERA,
   CL_FLAG_UNCULLED,
   FLAG_SHIFT,
   WORLD_MASK,
@@ -241,7 +243,8 @@ def _make_pick_pack_kernel(model: primary.CameraModel) -> wp.Kernel:
     origin, direction, max_dist, _axis = ray_fn(cams, pix, 1, 0, 0)
     cb.ray0[i] = wp.vec4(origin[0], origin[1], origin[2], max_dist)
     cb.direction[i] = direction
-    cb.meta[i] = wp.vec2i(w & wp.static(WORLD_MASK), -1)
+    # A camera ray: it passes the instances unseen by the camera.
+    cb.meta[i] = wp.vec2i((w & wp.static(WORLD_MASK)) | (wp.static(CL_FLAG_CAMERA) << wp.static(FLAG_SHIFT)), -1)
 
   return pack_pick_pixels
 

@@ -48,6 +48,7 @@ from raywarp.core.kernels.abi.output_layout import (
   put3,
 )
 from raywarp.core.kernels.abi.rays import (
+  CAMERA_RAY,
   FLEX_HIT,
   AlphaTest,
   FlexPart,
@@ -66,6 +67,7 @@ from raywarp.core.kernels.surface import coat_emission
 from raywarp.core.kernels.wf_common import (
   CAM_DISTORTION,
   CAM_PINHOLE,
+  CL_FLAG_CAMERA,
   CL_FLAG_UNCULLED,
   FLAG_SHIFT,
   SH_FLAG_BUDGET,
@@ -409,7 +411,7 @@ def _make_primary_kernel(  # noqa: C901, PLR0915  # universal primary trace + 8x
       origin, direction, max_dist, _axis = dist_ray(cams, pix, sd, sx, sy)
     else:
       origin, direction, max_dist, _axis = bundle_ray(cams, pix, sd, sx, sy)
-    hit = closest(geo, worldid, origin, direction, max_dist)
+    hit = closest(geo, worldid, origin, direction, max_dist, wp.static(CAMERA_RAY))
     encode_vis_hit(vis, slot, hit)
 
   return sw_trace_primary
@@ -461,8 +463,8 @@ def _make_closest_kernel(alpha_cutout: bool, world_optics: bool = False) -> wp.K
     start_offset: int,
     stride: int,
   ):
-    """Universal software batched closest-hit trace (grid-stride, honors `THIN_CULL` and
-    `CL_FLAG_UNCULLED`)."""
+    """Universal software batched closest-hit trace (grid-stride, honors `THIN_CULL`,
+    `CL_FLAG_UNCULLED` and `CL_FLAG_CAMERA`)."""
     n = wp.min(cb.count[0], cb.capacity)
     step = wp.max(stride, 1)
     i = start_offset + wp.tid()
@@ -477,10 +479,11 @@ def _make_closest_kernel(alpha_cutout: bool, world_optics: bool = False) -> wp.K
         wf = cb.meta[i][0]
         worldid = wf & wp.static(WORLD_MASK)
         flags = (wf >> wp.static(FLAG_SHIFT)) & 0xFF
+        skip = wp.where((flags & wp.static(CL_FLAG_CAMERA)) != 0, wp.static(CAMERA_RAY), 0)
         if (flags & wp.static(CL_FLAG_UNCULLED)) != 0:
-          hit = closest_unculled(geo, worldid, origin, direction, max_dist)
+          hit = closest_unculled(geo, worldid, origin, direction, max_dist, skip)
         else:
-          hit = closest(geo, worldid, origin, direction, max_dist)
+          hit = closest(geo, worldid, origin, direction, max_dist, skip)
         encode_vis_hit(cb.vis, i, hit)
       i += step
 
@@ -1357,7 +1360,7 @@ def _make_sw_fast_pbr_cached(  # noqa: C901, PLR0915 (single-pass inline softwar
     else:
       origin, direction, max_dist, depth_axis = pinhole_ray(cams, pix, 1, 0, 0)
 
-    hit = closest(geo, worldid, origin, direction, max_dist)
+    hit = closest(geo, worldid, origin, direction, max_dist, wp.static(CAMERA_RAY))
     adr = camera.buffer_index(pix)
     if wp.static(aov):
       _sw_store_primary_vis(cams, disp, worldid, adr, hit)
