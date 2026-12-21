@@ -616,13 +616,15 @@ class DynamicMeshes:
       self._send(meshes.vert, vb, positions)
     resized = len(positions) != copy.nvert
     copy.nvert = len(positions)
-    singular = abs(np.linalg.det(copy.shape)) <= 1.0e-30
     whole_copy = change is None or bool(moved.intersection(copy.slots))
-    rewritten = whole_copy or change.points or change.corners & {"normals", "uv0"}
+    # The tangents follow the baked triangles' points, first-set UVs and normals.
+    rewritten = whole_copy or change.points or change.triangles or change.corners & {"normals", "uv0"}
     tangents = self._tangents is not None and bool(rewritten)
-    # The sub-slots' triangles and corner values, baked when written (moving points alone keeps
-    # them, but for a singular stretch's normals and the tangents).
-    renormal = change is not None and change.points and singular and "normals" in asset.attributes
+    # The sub-slots' triangles and corner values, baked when written. Moving points or cutting
+    # new triangles keeps the given values, but a stretched copy's normals: one its stretch zeroes
+    # is its triangle's (`writable.bake_parts`).
+    stretched = not np.array_equal(copy.shape, np.eye(3))
+    renormal = change is not None and (change.points or change.triangles) and stretched and "normals" in asset.attributes
     parts = (
       bake_parts(geo, copy.shape, positions)
       if whole_copy or change.triangles or change.corners or renormal or tangents

@@ -231,6 +231,111 @@ def test_tangents_and_growth_without_static_corner_values(device):
     reg.close()
 
 
+# Corner values derived from the geometry ---------------------------------------------------------
+
+# The grid with its centre raised (the quads around it bend); quad 0 cut along its other diagonal.
+_RAISED = _GRID + np.array([0.0, 0.0, 0.6], np.float32) * (np.arange(9) == 4)[:, None]
+_SWAPPED = np.concatenate([[[0, 1, 3], [1, 4, 3]], _TRIS[2:]]).astype(np.int32)
+# Every triangle's corners at UV (0, 0), (1, 0), (0, 1): its tangent along its first edge.
+_EDGE_UV = np.tile(np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], np.float32), (8, 1, 1))
+_STRETCH = np.c_[np.diag([1.0, 2.0, 0.5]), np.zeros(3)]  # not similar: a copy of its own
+_FLAT = np.c_[np.diag([1.0, 1.0, 0.0]), [0.0, 0.0, 0.3]]  # singular: a flattened copy
+
+
+def _corner_scene(initial: MeshUpdate, xforms: tuple[np.ndarray, ...]) -> rw.Scene:
+  """Writable asset 0 of two materials from `initial`, one instance per sub-slot and transform."""
+  b = rw.SceneBuilder()
+  ma, mb = _materials(b)
+  ids = b.add_dynamic_mesh(0, initial, materials=[ma, mb], capacity=_CAPACITY)
+  for k, xf in enumerate(xforms):
+    for m, mesh in ids.items():
+      b.add_instance("mesh", mesh=mesh, material=m, xform=xf, path=f"d0{k}_m{m}")
+  return b.build()
+
+
+def _corner_registry(initial: MeshUpdate, xforms: tuple[np.ndarray, ...], device: str) -> DynamicMeshes:
+  """A registry of `_corner_scene` with its tangent table bound."""
+  reg = _registry(rw.upload(_corner_scene(initial, xforms), device))
+  reg.bind_tangents(wp.zeros(0, dtype=wp.uint32, device=device))
+  return reg
+
+
+def _slot_rows(reg: DynamicMeshes) -> list[dict[str, np.ndarray]]:
+  """Each uploaded sub-slot as the device holds it: triangles, inverse, UV ranges and the packed
+  rows of every corner attribute and of the tangents (copies: a CPU host copy aliases the array)."""
+  meshes, lay = reg.meshes, reg._layout  # noqa: SLF001
+  pools = {"normals": meshes.normal, "uv0": meshes.texcoord, "uv1": meshes.texcoord, "colors": meshes.color}
+  host = {name: host_copy(pool).copy() for name, pool in pools.items()}
+  host["tangents"] = host_copy(reg._tangents).copy()  # type: ignore[union-attr]  # noqa: SLF001
+  face = host_copy(meshes.face).copy()
+  out = []
+  for k, slot in enumerate(reg._slots):  # noqa: SLF001
+    if slot.row < 0:
+      continue
+    t, fb = len(slot.triangles), int(lay.face[k])
+    rows = {"triangles": face[fb : fb + t], "inverse": slot.inverse.copy(), "uv_range": slot.uv_range.copy()}
+    rows["uv1_range"] = slot.uv1_range.copy()
+    for name in host:
+      base = int(lay.corner["normals" if name == "tangents" else name][k])
+      if base >= 0:
+        rows[name] = host[name][base : base + 3 * t]
+    out.append(rows)
+  return out
+
+
+def _assert_rows_of_a_fresh_bake(reg: DynamicMeshes, update: MeshUpdate, xforms: tuple[np.ndarray, ...], device: str) -> None:
+  """The registry's rows equal those of a registry made from scratch with `update` as its first
+  frame (every value baked from the geometry)."""
+  fresh = _corner_registry(update, xforms, device)
+  try:
+    got, want = _slot_rows(reg), _slot_rows(fresh)
+    assert len(got) == len(want)
+    for k, (g, w) in enumerate(zip(got, want, strict=True)):
+      assert g.keys() == w.keys()
+      for name in w:
+        np.testing.assert_array_equal(g[name], w[name], err_msg=f"slot {k} {name}")
+  finally:
+    fresh.close()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_a_new_cut_with_the_same_corner_values_rewrites_the_tangents(device):
+  # The corner values and grouping stay; the second triangle's first edge turns from (1, 1, 0.6) to
+  # (0, 1, 0.6): its tangents follow.
+  first = _update(0, _RAISED, _TRIS, _SECOND, normals=_NORMALS, uv0=_EDGE_UV)
+  reg = _corner_registry(first, (_IDENTITY, _MIRROR), device)
+  try:
+    before = _slot_rows(reg)
+    cut = _update(0, _RAISED, _SWAPPED, _SECOND, normals=_NORMALS, uv0=_EDGE_UV)
+    reg.update([cut], frame=1, sample=0)
+    after = _slot_rows(reg)
+    for copy in (0, 2):  # sub-slot 0 of each copy
+      assert not np.array_equal(after[copy]["tangents"][3:6], before[copy]["tangents"][3:6])
+      np.testing.assert_array_equal(after[copy]["normals"], before[copy]["normals"])
+    _assert_rows_of_a_fresh_bake(reg, cut, (_IDENTITY, _MIRROR), device)
+  finally:
+    reg.close()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_stretched_copies_take_the_normals_their_stretch_zeroes_from_the_current_faces(device):
+  # Zero corner normals stay zero under any stretch: a stretched copy's are its triangles' own,
+  # changed by a new cut or by moving points although the given values stay.
+  normals = _NORMALS * (np.arange(8) % 2 == 0)[:, None, None]
+  xforms = (_IDENTITY, _STRETCH, _FLAT)
+  first = _update(0, _RAISED, _TRIS, _SECOND, normals=normals, uv0=_UV)
+  reg = _corner_registry(first, xforms, device)
+  try:
+    cut = _update(0, _RAISED, _SWAPPED, _SECOND, normals=normals, uv0=_UV)
+    reg.update([cut], frame=1, sample=0)
+    _assert_rows_of_a_fresh_bake(reg, cut, xforms, device)
+    moved = _RAISED * np.array([1.0, 1.0, -1.5], np.float32)
+    reg.update([_update(0, moved)], frame=2, sample=0)
+    _assert_rows_of_a_fresh_bake(reg, _update(0, moved, _SWAPPED, _SECOND, normals=normals, uv0=_UV), xforms, device)
+  finally:
+    reg.close()
+
+
 @pytest.mark.parametrize("device", _DEVICES)
 def test_compact_mode_packs_to_the_peak_and_never_grows(device):
   gpu = rw.upload(_scene(capacity=MeshCapacity(1000, (1000, 1000)), assets=2), device)
