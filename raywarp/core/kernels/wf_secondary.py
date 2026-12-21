@@ -88,7 +88,7 @@ from raywarp.core.shade.lights import visible as visible_lights
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials import material
 from raywarp.core.shade.materials.evaluate import make_eval_surface
-from raywarp.core.shade.materials.material import LayeredMaterials
+from raywarp.core.shade.materials.material import LayeredMaterials, Lobes
 from raywarp.core.shade.materials.octahedral import unpack_unit
 from raywarp.core.shade.shadows import area as area_lib
 from raywarp.core.shade.shadows import budget as shadow_budget
@@ -352,13 +352,140 @@ def make_shade_reflection() -> wp.Kernel:
   return _make_shade_reflection(fast=False)
 
 
+@wp.struct
+class LayerTerms:
+  """The local terms of a surface layer a ray meets (`make_layer_terms`), before the layer's share
+  (its `layer_scale`) weights them.
+
+  Attributes:
+    unlit: `surfaces.shading="unlit"`: only `unlit_rad` holds.
+    unlit_rad: the unlit radiance (`surface.shade_unlit`).
+    lobes: the shading lobes the direct lighting evaluates (`material.lobes_of`).
+    view: the direction toward the ray's origin.
+    nov: max(n . view, 1e-4).
+    head: the headlight color (0 without one).
+    emitted: the surface's emitted radiance (the coat's share under a coat).
+    indirect_env: its ambient radiance (`surface.make_deferred_indirect`).
+    base_w, base_dir, base_spread, base_unoccluded, base_weight: the base reflection ray (traced
+      where base_w > 0), its cone spread, the environment it falls back to and its weight.
+    coat_w, coat_dir, coat_normal, coat_spread, coat_unoccluded, coat_weight: the coat's, about
+      the coat normal.
+  """
+
+  unlit: wp.bool
+  unlit_rad: wp.vec3
+  lobes: Lobes
+  view: wp.vec3
+  nov: wp.float32
+  head: wp.vec3
+  emitted: wp.vec3
+  indirect_env: wp.vec3
+  base_w: wp.float32
+  base_dir: wp.vec3
+  base_spread: wp.float32
+  base_unoccluded: wp.vec3
+  base_weight: wp.vec3
+  coat_w: wp.float32
+  coat_dir: wp.vec3
+  coat_normal: wp.vec3
+  coat_spread: wp.float32
+  coat_unoccluded: wp.vec3
+  coat_weight: wp.vec3
+
+
+@functools.cache
+def make_layer_terms():
+  """layer_terms(geo, mats, lit, env, worldid, surf, normal, point, direction, cone, spread,
+  headlight_dir, pixel_seed, stream) -> `LayerTerms` of a layer of surface `surf` (shading normal
+  `normal`) hit at `point` by a ray along `direction` of cone width `cone` and spread `spread`:
+  the wavefront layers' local shading (`WAVEFRONT_FEATURES`), the surface evaluated and the layer's
+  share computed by the caller. The direct lighting of `lobes` is the caller's (it emits shadow
+  rays where its queue goes)."""
+  f = WAVEFRONT_FEATURES
+  shading_lobes = material.lobes_of(f)
+  deferred_indirect = surface.make_deferred_indirect(f, traced=True)
+  relative_emission = material.make_relative_emission(f)
+
+  @wp.func
+  @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
+  def layer_terms(
+    # Model:
+    geo: WavefrontGeo,
+    mats: LayeredMaterials,
+    lit: Lights,
+    env: EnvironmentArrays,
+    # In:
+    worldid: int,
+    surf: material.Surface,
+    normal: wp.vec3,
+    point: wp.vec3,
+    direction: wp.vec3,
+    cone: float,
+    spread: float,
+    headlight_dir: wp.vec3,
+    pixel_seed: int,
+    stream: int,
+  ) -> LayerTerms:
+    """The local terms of a layer (see `make_layer_terms`)."""
+    p = env.params
+    terms = LayerTerms()
+    terms.unlit = (geo.rt.flags & wp.static(toggles.UNLIT)) != 0
+    if terms.unlit:
+      terms.unlit_rad = surface.shade_unlit(
+        geo, lit, env, p, worldid, mats, surf, point, normal, -direction, cone, spread, headlight_dir, pixel_seed, stream
+      )
+      return terms
+    terms.view = -direction
+    terms.nov = wp.max(wp.dot(normal, terms.view), 1.0e-4)
+    terms.lobes = shading_lobes(env.dfg_lut, surf, terms.nov)
+    world_exp = exposure_at(env.exposure, worldid)
+    emissive_val = surf.emissive
+    if (terms.lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
+      emissive_val = surface.coat_emission(terms.lobes, emissive_val)
+    terms.emitted = emission_radiance(emissive_val, world_exp, relative_emission(p.relative_emission, surf))
+    (
+      indirect_env,
+      base_w,
+      base_dir,
+      base_spread,
+      base_unoccluded,
+      base_weight,
+      coat_w,
+      coat_dir,
+      coat_normal,
+      coat_spread,
+      coat_unoccluded,
+      coat_weight,
+      _diff_irrad_ind,
+      _diff_albedo,
+    ) = deferred_indirect(
+      env, p, worldid, terms.lobes, surf, point, normal, terms.view, terms.nov, spread, pixel_seed, stream + 1
+    )
+    terms.indirect_env = indirect_env
+    terms.base_w = base_w
+    terms.base_dir = base_dir
+    terms.base_spread = base_spread
+    terms.base_unoccluded = base_unoccluded
+    terms.base_weight = base_weight
+    terms.coat_w = coat_w
+    terms.coat_dir = coat_dir
+    terms.coat_normal = coat_normal
+    terms.coat_spread = coat_spread
+    terms.coat_unoccluded = coat_unoccluded
+    terms.coat_weight = coat_weight
+    if (geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0:
+      terms.head = p.headlight_color * (p.headlight_intensity / world_exp)
+    return terms
+
+  return layer_terms
+
+
 def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified factory)
   """Builds the unified Stage 3C translucent layer shading kernel (grid-stride, handling both
   non-budgeted and top-K budgeted shadows via runtime `geo.rt.budget > 0`)."""
   f = WAVEFRONT_FEATURES
   eval_surface = make_eval_surface(f)
-  shading_lobes = material.lobes_of(f)
-  deferred_indirect = surface.make_deferred_indirect(f, traced=True)
+  layer_terms = make_layer_terms()
   diffuse_ambient = ambient.make_diffuse_ambient(f)
   cover_fn = layer.make_coverage(f, fold=True)
   bg_fn = make_background(f)
@@ -547,55 +674,12 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
           )
 
           if wp.length_sq(layer_scale) > 0.0:
-            is_unlit = (geo.rt.flags & wp.static(toggles.UNLIT)) != 0
-            if is_unlit:
-              unlit_rad = surface.shade_unlit(
-                geo,
-                lit,
-                env,
-                p,
-                worldid,
-                mats,
-                surf,
-                point,
-                normal,
-                -direction,
-                cone,
-                spread,
-                headlight_dir,
-                pixel_seed,
-                stream,
-              )
-              wf_atomic_add_vec3(sq.accum_hdr, dst, wp.cw_mul(unlit_rad, layer_scale))
+            terms = layer_terms(
+              geo, mats, lit, env, worldid, surf, normal, point, direction, cone, spread, headlight_dir, pixel_seed, stream
+            )
+            if terms.unlit:
+              wf_atomic_add_vec3(sq.accum_hdr, dst, wp.cw_mul(terms.unlit_rad, layer_scale))
             else:
-              view = -direction
-              nov = wp.max(wp.dot(normal, view), 1.0e-4)
-              lobes = shading_lobes(env.dfg_lut, surf, nov)
-              world_exp = exposure_at(env.exposure, worldid)
-              emissive_val = surf.emissive
-              if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
-                emissive_val = surface.coat_emission(lobes, emissive_val)
-              rel = relative_emission(p.relative_emission, surf)
-              emitted = emission_radiance(emissive_val, world_exp, rel)
-              (
-                indirect_env,
-                base_w,
-                base_dir,
-                base_spread,
-                base_unoccluded,
-                base_weight,
-                coat_w,
-                coat_dir,
-                coat_normal,
-                coat_spread,
-                coat_unoccluded,
-                coat_weight,
-                _diff_irrad_ind,
-                _diff_albedo,
-              ) = deferred_indirect(env, p, worldid, lobes, surf, point, normal, view, nov, spread, pixel_seed, stream + 1)
-              head = wp.vec3(0.0)
-              if (geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0:
-                head = p.headlight_color * (p.headlight_intensity / world_exp)
               if geo.rt.budget > 0:
                 direct_imm = shade_direct_budgeted(
                   geo,
@@ -604,16 +688,16 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
                   bq,
                   shadow_light_idx,
                   worldid,
-                  lobes,
+                  terms.lobes,
                   point,
                   normal,
                   surf.origin,
-                  view,
-                  nov,
+                  terms.view,
+                  terms.nov,
                   pixel_seed,
                   stream,
                   headlight_dir,
-                  head,
+                  terms.head,
                   layer_scale,
                   dst,
                   0,
@@ -626,34 +710,34 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
                   bq,
                   shadow_light_idx,
                   worldid,
-                  lobes,
+                  terms.lobes,
                   point,
                   normal,
                   surf.origin,
-                  view,
-                  nov,
+                  terms.view,
+                  terms.nov,
                   pixel_seed,
                   stream,
                   headlight_dir,
-                  head,
+                  terms.head,
                   layer_scale,
                   dst,
                   0,
                   0,
                 )
-              wf_atomic_add_vec3(sq.accum_hdr, dst, wp.cw_mul(emitted + indirect_env + direct_imm, layer_scale))
-              if base_w > 0.0:
-                w_base = wp.cw_mul(base_weight, layer_scale)
+              wf_atomic_add_vec3(sq.accum_hdr, dst, wp.cw_mul(terms.emitted + terms.indirect_env + direct_imm, layer_scale))
+              if terms.base_w > 0.0:
+                w_base = wp.cw_mul(terms.base_weight, layer_scale)
                 if wp.length_sq(w_base) > 0.0:
                   _push_reflect_ray(
                     rq,
                     refl_cb,
                     surf.origin,
-                    base_dir,
+                    terms.base_dir,
                     w_base,
-                    base_unoccluded,
+                    terms.base_unoccluded,
                     cone,
-                    base_spread,
+                    terms.base_spread,
                     worldid,
                     0,
                     dst,
@@ -662,22 +746,22 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
                     pixel_seed,
                     stream + 1,
                   )
-              if coat_w > 0.0:
-                w_coat = wp.cw_mul(coat_weight, layer_scale)
+              if terms.coat_w > 0.0:
+                w_coat = wp.cw_mul(terms.coat_weight, layer_scale)
                 if wp.length_sq(w_coat) > 0.0:
                   _push_reflect_ray(
                     rq,
                     refl_cb,
                     surf.origin,
-                    coat_dir,
+                    terms.coat_dir,
                     w_coat,
-                    coat_unoccluded,
+                    terms.coat_unoccluded,
                     cone,
-                    coat_spread,
+                    terms.coat_spread,
                     worldid,
                     0,
                     dst,
-                    coat_normal,
+                    terms.coat_normal,
                     headlight_dir,
                     pixel_seed,
                     stream + 2,
