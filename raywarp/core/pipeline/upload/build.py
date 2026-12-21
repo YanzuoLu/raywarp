@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, overload
 import numpy as np
 import warp as wp
 
+from raywarp import _native as native
 from raywarp._base.types import NO_SHADOW, ShapeType, TexRole, tex_affine, uv_xform
 from raywarp.core.pipeline.derive.fields import DeriveInputs
 from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots, StaticPoses, merged
@@ -373,12 +374,15 @@ def _optix_context(device: wp.Device) -> None:
   """Creates `device`'s OptiX context (`trace.optix.context.device_context`, ~0.1 s) before the
   upload's threads start, so an OptiX Renderer finds it made: `optixDeviceContextCreate` on a worker
   thread beside the texture creation and allocations of the others crashed the process (3 of ~220
-  scene loads, RTX PRO 6000). Nothing on the CPU or where OptiX cannot load
-  (`trace.optix.api.unavailable_reason`: the Renderer reports it when OptiX is asked for)."""
+  scene loads, RTX PRO 6000). Nothing on a software-only install (`raywarp._native.NATIVE`), on the
+  CPU or where OptiX cannot load (`trace.optix.api.unavailable_reason`: the Renderer reports it when
+  OptiX is asked for)."""
+  if not native.NATIVE or not device.is_cuda:
+    return
   from raywarp.core.trace.optix import api as optix_api  # noqa: PLC0415 (only loaded with CUDA)
   from raywarp.core.trace.optix.context import device_context  # noqa: PLC0415
 
-  if device.is_cuda and optix_api.unavailable_reason() is None:
+  if optix_api.unavailable_reason() is None:
     device_context(device)
 
 

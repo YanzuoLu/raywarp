@@ -54,8 +54,12 @@ def run(args: argparse.Namespace) -> int:
 
 
 def _optix_reason() -> str | None:
-  """Why OptiX cannot run on this machine (None: it can): the driver's OptiX ABI and the bundled
-  headers."""
+  """Why OptiX cannot run on this machine (None: it can): a software-only install, the driver's
+  OptiX ABI and the bundled headers."""
+  from raywarp import _native as native  # noqa: PLC0415
+
+  if not native.NATIVE:
+    return native.SOFTWARE_ONLY
   from raywarp.core.trace.optix import api  # noqa: PLC0415
   from raywarp.core.trace.optix.device import intrinsics  # noqa: PLC0415
 
