@@ -7,8 +7,11 @@ lobe into a clamped cosine, plus the lobe's norm and Fresnel term. Applying M^-1
 makes the BRDF integral a form factor with a closed form:
 
 * `quad_integral`: a polygon (rect, the tube's silhouette rect), exact horizon clipping;
-* `ellipse_integral`: an ellipse (disk, the sphere's facing disk), Heitz & Hill 2017's form
-  factor, horizon-clipped as the equivalent sphere (`sphere_horizon`, Snyder's closed form).
+* `disk_integral`: an elliptic disk (disk light), Heitz & Hill 2017's form factor while it is wholly
+  above the horizon (`ellipse_cone`), else its visible part between the polygons inscribed in and
+  circumscribed about the arc above the horizon (`clipped_disk_bounds`);
+* `ellipse_integral`: the sphere's facing disk, Heitz & Hill 2017's form factor, horizon-clipped
+  as the equivalent sphere (`sphere_horizon`, Snyder's closed form).
 
 `Frame` is the shading point's frame of the evaluation (shared by every light of the point).
 """
@@ -42,6 +45,13 @@ LTC_SIZE: Final = 64
 # coefficients grow as (distance / size)^2), and CUDA's fast math made a 2 cm MuJoCo bulb at 1 m
 # 4.9 % too bright.
 SMALL_ELLIPSE: Final = 4.0e-3
+# A disk crossing the horizon (`clipped_disk_bounds`): the arc above it in DISK_SEGMENTS_MIN equal
+# steps, doubled up to DISK_SEGMENTS_MAX until the bracket is at most DISK_BRACKET_REL of its lower
+# bound wide (or DISK_BRACKET_ABS).
+DISK_SEGMENTS_MIN: Final = 8
+DISK_SEGMENTS_MAX: Final = 256
+DISK_BRACKET_REL: Final = 0.015
+DISK_BRACKET_ABS: Final = 2.0e-8
 
 
 @functools.cache
@@ -418,23 +428,18 @@ def solve_cubic(
 
 
 @wp.func
-def ellipse_integral(
+def ellipse_cone(
   # In:
   c: wp.vec3,
   v1: wp.vec3,
   v2: wp.vec3,
-) -> float:
-  """Clamped-cosine integral of the ellipse c + cos(t) v1 + sin(t) v2.
-
-  Shading point at the origin, normal +z: exact form factor of the elliptical cone, horizon
-  clipped as the equivalent sphere (Heitz & Hill 2017, ltc_code `ltc_disk`). Below SMALL_ELLIPSE:
-  the small-source limit, solid angle x clamped cosine / pi (relative error under SMALL_ELLIPSE).
+) -> wp.vec2:
+  """(z, form factor) of the cone from the origin over the ellipse c + cos(t) v1 + sin(t) v2: the
+  z of the unit direction of its vector form factor and its unclipped form factor sin^2(sigma)
+  (Heitz & Hill 2017, ltc_code `ltc_disk`). While the ellipse is above the horizon (normal +z) its
+  clamped-cosine integral is their product. A form factor of -1 when the origin is in the
+  ellipse's plane.
   """
-  n = wp.cross(v1, v2)
-  c_sq = wp.dot(c, c)
-  if wp.length(n) < wp.static(SMALL_ELLIPSE) * c_sq:
-    c_len = wp.sqrt(c_sq)
-    return wp.abs(wp.dot(n, c)) / (c_sq * c_len) * wp.max(c[2] / c_len, 0.0)
   d11 = wp.dot(v1, v1)
   d22 = wp.dot(v2, v2)
   d12 = wp.dot(v1, v2)
@@ -454,7 +459,7 @@ def ellipse_integral(
     w3 = -w3
   l = wp.dot(w3, c)
   if l <= 1.0e-12:
-    return 0.0
+    return wp.vec2(0.0, -1.0)
   x0 = wp.dot(w1, c) / l
   y0 = wp.dot(w2, c) / l
   a = a * l * l
@@ -471,4 +476,166 @@ def ellipse_integral(
   l1 = wp.sqrt(wp.max(-e2 / e3, 0.0))
   l2 = wp.sqrt(wp.max(-e2 / e1, 0.0))
   form_factor = l1 * l2 / wp.sqrt((1.0 + l1 * l1) * (1.0 + l2 * l2))
-  return sphere_horizon(avg[2], form_factor)
+  return wp.vec2(avg[2], form_factor)
+
+
+@wp.func
+def ellipse_integral(
+  # In:
+  c: wp.vec3,
+  v1: wp.vec3,
+  v2: wp.vec3,
+) -> float:
+  """Clamped-cosine integral of the ellipse c + cos(t) v1 + sin(t) v2 facing the origin in place of
+  a sphere (`area.facing_axes`).
+
+  Shading point at the origin, normal +z: exact form factor of the elliptical cone (`ellipse_cone`),
+  horizon clipped as the equivalent sphere (`sphere_horizon`). Below SMALL_ELLIPSE: the
+  small-source limit, solid angle x clamped cosine / pi (relative error under SMALL_ELLIPSE).
+  """
+  n = wp.cross(v1, v2)
+  c_sq = wp.dot(c, c)
+  if wp.length(n) < wp.static(SMALL_ELLIPSE) * c_sq:
+    c_len = wp.sqrt(c_sq)
+    return wp.abs(wp.dot(n, c)) / (c_sq * c_len) * wp.max(c[2] / c_len, 0.0)
+  cone = ellipse_cone(c, v1, v2)
+  if cone[1] < 0.0:
+    return 0.0
+  return sphere_horizon(cone[0], cone[1])
+
+
+@wp.func
+def _edge_angle(
+  # In:
+  a: wp.vec3d,
+  b: wp.vec3d,
+) -> wp.float64:
+  """Z of the edge integral of a -> b times 2 pi (Peters 2021): the angle between a and b times
+  the z of the unit normal of their plane, a x b / |a x b| (0 for parallel a and b)."""
+  k = wp.cross(a, b)
+  k_len = wp.length(k)
+  if k_len == wp.float64(0.0):
+    return wp.float64(0.0)
+  return (k[2] / k_len) * wp.atan2(k_len, wp.dot(a, b))
+
+
+@wp.func(inline=False)
+def clipped_disk_bounds(
+  # In:
+  c: wp.vec3,
+  u: wp.vec3,
+  v: wp.vec3,
+) -> wp.vec3:
+  """(lower, upper, segments): bounds of the clamped-cosine integral of the part above the horizon
+  of the elliptic disk c + x u + y v, x^2 + y^2 <= 1, that the horizon crosses (|c.z| <
+  hypot(u.z, v.z); shading point at the origin, normal +z). Float64 inside.
+
+  With H = hypot(u.z, v.z), U = (u.z u + v.z v) / H and V = (u.z v - v.z u) / H, the rim is
+  p(t) = c + U cos(t) + V sin(t), at height c.z + H cos(t): the arc above the horizon is
+  |t| <= alpha = acos(-c.z / H), its ends on the horizon. Cut into `segments` equal steps, the
+  polygon inscribed in the arc and the one circumscribed about it (through its tangents' crossings,
+  found on the unit circle and mapped affinely: the two hold the visible part of the disk between
+  them in its plane), each closed by the horizon chord, bound the integral, its integrand being
+  positive above the horizon: their form factors are sums of edge integrals (`_edge_angle`), taken
+  absolute once per loop. The steps double from DISK_SEGMENTS_MIN until upper - lower <=
+  max(DISK_BRACKET_ABS, DISK_BRACKET_REL lower), or up to DISK_SEGMENTS_MAX (`segments` negative
+  when even those miss the tolerance).
+  """
+  c64 = wp.vec3d(c)
+  u64 = wp.vec3d(u)
+  v64 = wp.vec3d(v)
+  zero = wp.float64(0.0)
+  one = wp.float64(1.0)
+  h = wp.sqrt(u64[2] * u64[2] + v64[2] * v64[2])
+  ax_u = (u64 * u64[2] + v64 * v64[2]) / h
+  ax_v = (v64 * u64[2] - u64 * v64[2]) / h
+  cos_a = wp.clamp(-c64[2] / h, -one, one)
+  sin_a = wp.sqrt(one - cos_a * cos_a)
+  alpha = wp.acos(cos_a)
+  # The arc's ends, on the horizon, and the chord from its end back to its start.
+  start = c64 + ax_u * cos_a - ax_v * sin_a
+  end = c64 + ax_u * cos_a + ax_v * sin_a
+  start = wp.vec3d(start[0], start[1], zero)
+  end = wp.vec3d(end[0], end[1], zero)
+  chord = wp.atan2(end[0] * start[1] - end[1] * start[0], wp.dot(end, start))
+  inv_two_pi = wp.float64(wp.static(0.5 / np.pi))
+  segments = int(DISK_SEGMENTS_MIN)
+  lower = zero
+  upper = zero
+  while True:
+    # The unit circle's points at t = -alpha + k half, k = 0 .. 2 segments: even k on the rim, odd
+    # k (over 1 / cos(half)) the crossings of the tangents at k - 1 and k + 1.
+    half = alpha / wp.float64(segments)
+    cos_h = wp.cos(half)
+    sin_h = wp.sin(half)
+    out_scale = one / cos_h
+    x = cos_a
+    y = -sin_a
+    inner = start
+    outer = start
+    sum_in = chord
+    sum_out = chord
+    for j in range(segments):
+      xm = x * cos_h - y * sin_h
+      ym = x * sin_h + y * cos_h
+      corner = c64 + (ax_u * xm + ax_v * ym) * out_scale
+      sum_out += _edge_angle(outer, corner)
+      outer = corner
+      x = xm * cos_h - ym * sin_h
+      y = xm * sin_h + ym * cos_h
+      rim = end
+      if j < segments - 1:
+        rim = c64 + ax_u * x + ax_v * y
+      sum_in += _edge_angle(inner, rim)
+      inner = rim
+    sum_out += _edge_angle(outer, end)
+    lower = wp.abs(sum_in) * inv_two_pi
+    upper = wp.abs(sum_out) * inv_two_pi
+    tolerance = wp.max(wp.float64(wp.static(DISK_BRACKET_ABS)), wp.float64(wp.static(DISK_BRACKET_REL)) * lower)
+    if upper - lower <= tolerance:
+      return wp.vec3(float(lower), float(upper), float(segments))
+    if segments >= wp.static(DISK_SEGMENTS_MAX):
+      return wp.vec3(float(lower), float(upper), -float(segments))
+    segments = segments * 2
+  return wp.vec3(float(lower), float(upper), -float(segments))
+
+
+@wp.func
+def disk_integral(
+  # In:
+  c: wp.vec3,
+  u: wp.vec3,
+  v: wp.vec3,
+) -> float:
+  """Clamped-cosine integral of the part above the horizon of the elliptic disk c + x u + y v,
+  x^2 + y^2 <= 1 (a disk light; `u` and `v` need not be orthogonal: an LTC's image of its
+  semi-axes), shading point at the origin, normal +z.
+
+  The three vectors are first scaled by their largest component (the integral is scale free; no
+  overflow). The disk spans heights c.z +- H, H = hypot(u.z, v.z): wholly below the horizon, or
+  seen edge on, 0; wholly above, the elliptical cone's exact form factor (`ellipse_cone`), or within
+  max(|u|^2, |v|^2) < SMALL_ELLIPSE |c|^2 the small-source limit; crossing it, the middle of the
+  bracket of its visible part (`clipped_disk_bounds`).
+  """
+  m = wp.max(wp.vec3(wp.max(wp.abs(c)), wp.max(wp.abs(u)), wp.max(wp.abs(v))))
+  if m <= 0.0:
+    return 0.0
+  inv = 1.0 / m
+  c = c * inv
+  u = u * inv
+  v = v * inv
+  cn = wp.dot(c, wp.cross(u, v))
+  if cn == 0.0:
+    return 0.0
+  h = wp.sqrt(u[2] * u[2] + v[2] * v[2])
+  if c[2] + h <= 0.0:
+    return 0.0
+  if c[2] < h:
+    bounds = clipped_disk_bounds(c, u, v)
+    return 0.5 * (bounds[0] + bounds[1])
+  c_sq = wp.dot(c, c)
+  if wp.max(wp.dot(u, u), wp.dot(v, v)) < wp.static(SMALL_ELLIPSE) * c_sq:
+    c_len = wp.sqrt(c_sq)
+    return wp.abs(cn) / (c_sq * c_len) * (c[2] / c_len)
+  cone = ellipse_cone(c, u, v)
+  return wp.max(cone[0], 0.0) * wp.max(cone[1], 0.0)

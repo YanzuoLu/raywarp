@@ -13,11 +13,13 @@ b rho sin(phi) y, rho <= 1, is integrated in its unit-disk coordinates: the rece
 every clip are straight lines there, so phi is split at the angles where a line crosses the rim or
 two lines cross inside it, and rho runs over the part of each ray inside every half-plane. Each
 piece is smooth: Gauss-Legendre converges spectrally (`converged` reports the change from n to
-2 n nodes).
+2 n nodes). `disk_form_factor` integrates an ellipse given by any two conjugate semi-axes (an LTC's
+image of a disk light) the same way, seen from the origin.
 """
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Sequence
 
@@ -101,6 +103,36 @@ def ellipse_form_factor(  # noqa: PLR0913  # the receiver, the emitter's frame a
     )
     d2 = np.einsum("ijd,ijd->ij", q, q)
     f = np.maximum(q @ nr, 0.0) / (d2 * d2) * (a * b * rho)
+    total += float(np.einsum("ij,ij,i->", f, (r_hi - r_lo)[:, None] * ws, (hi - lo) * ws))
+  return total * facing / math.pi
+
+
+def disk_form_factor(c: Vec, u: Vec, v: Vec, *, n: int = 96) -> float:
+  """Form factor of the part above the horizon (z > 0) of the disk c + x u + y v, x^2 + y^2 <= 1
+  (`u`, `v` any two independent vectors), seen from the origin with normal +z: the integral over
+  the unit disk of |c . (u x v)| max(q_z, 0) / (pi |q|^4), q = c + x u + y v."""
+  c, u, v = (np.asarray(w, np.float64) for w in (c, u, v))
+  facing = abs(float(c @ np.cross(u, v)))
+  if facing == 0.0:
+    return 0.0
+  alpha, lin = np.array([c[2]]), np.array([[u[2], v[2]]])
+  cuts = sorted({t % (2.0 * math.pi) for t in _breaks(alpha, lin)})
+  bounds = [*cuts, cuts[0] + 2.0 * math.pi] if cuts else [0.0, 2.0 * math.pi]
+  xs, ws = _gauss(n)
+  total = 0.0
+  for lo, hi in itertools.pairwise(bounds):
+    phi = lo + (hi - lo) * xs
+    beta = u[2] * np.cos(phi) + v[2] * np.sin(phi)
+    with np.errstate(divide="ignore", invalid="ignore"):
+      root = -c[2] / beta
+    # rho over [0, 1] where c_z + rho beta > 0.
+    r_lo = np.clip(np.where(beta > 0.0, root, 0.0), 0.0, 1.0)
+    r_hi = np.clip(np.where(beta < 0.0, root, 1.0), 0.0, 1.0)
+    r_hi = np.where((beta == 0.0) & (c[2] <= 0.0), 0.0, np.maximum(r_hi, r_lo))
+    rho = r_lo[:, None] + (r_hi - r_lo)[:, None] * xs  # (n phi, n rho)
+    q = c + (rho * np.cos(phi)[:, None])[..., None] * u + (rho * np.sin(phi)[:, None])[..., None] * v
+    d2 = np.einsum("ijd,ijd->ij", q, q)
+    f = np.maximum(q[..., 2], 0.0) / (d2 * d2) * rho
     total += float(np.einsum("ij,ij,i->", f, (r_hi - r_lo)[:, None] * ws, (hi - lo) * ws))
   return total * facing / math.pi
 
