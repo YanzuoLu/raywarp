@@ -67,7 +67,7 @@ from raywarp.core.shade.lights.portals import HostPortals
 from raywarp.scene.lighting import emissive
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
-from raywarp.scene.model.types import Column, InstanceFlags, LightKind, Rows, TextureId
+from raywarp.scene.model.types import Column, InstanceFlags, InstanceKind, LightKind, Rows, TextureId
 
 if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray
@@ -164,6 +164,35 @@ def _graph_reads_uv1(scene: Scene) -> bool:
   return scene.graph is not None and scene.graph.reads_uv(1)
 
 
+def _instance_stretch(scene: Scene, baked: mesh_upload.BakedStretches, *, device: wp.Device) -> wp.array[wp.mat33, [int]] | None:
+  """(ninstance,) the linear map each instance's mesh copy applies to its source mesh
+  (`BakedStretches.stretch`) when a material graph turns object-space normals or tangent frames by
+  their instance's transform (None otherwise)."""
+  graph = scene.graph
+  if graph is None or not (graph.tangent_sets() or any(graph.reads_object_normals(m) for m in range(graph.nmaterial))):
+    return None
+  return wp.array(np.ascontiguousarray(baked.stretch, np.float32), dtype=wp.mat33, device=device)
+
+
+def _report_missing_tangents(scene: Scene, report: LoadReport, paths: list[str]) -> None:
+  """Records, per material and UV set, the mesh instances whose material's graph reads that set's
+  tangents (`GraphProgram.tangent_sets`) where their mesh has none: the Normal Map keeps the
+  shading normal there (no other set stands in)."""
+  graph = scene.graph
+  if graph is None:
+    return
+  inst, hm = scene.instances, scene.meshes
+  mesh = np.asarray(inst.mesh, np.int64)
+  material = np.asarray(inst.material, np.int64)
+  on_mesh = (np.asarray(inst.kind) == int(InstanceKind.MESH)) & (mesh >= 0)
+  names = scene.materials.names.tolist()
+  for m in range(min(graph.nmaterial, len(names))):
+    for k in sorted(graph.tangent_sets(m)):
+      num = np.asarray(hm.tangent_num if k == 0 else hm.tangent1_num)
+      lacking = on_mesh & (material == m) & (num[np.where(on_mesh, mesh, 0)] == 0) if len(num) else on_mesh & (material == m)
+      report_mask(report.approx, f"graph.normal_map.no_tangents(uv{k})", lacking, example=lambda i, m=m: f"{names[m]}: {paths[i]}")
+
+
 def _shapes(
   scene: Scene,
   report: LoadReport,
@@ -172,9 +201,11 @@ def _shapes(
   paths: list[str],
   device: wp.Device,
   xf: mesh_upload.Transforms | None = None,
+  normal_source: Column[np.int64] | None = None,
 ) -> _Shapes:
   """Poses, shape types, sizes and meshes of the instances (`meshes.py`; mesh stretches but their
-  uniform scale are baked into meshes before, `bake_stretches`)."""
+  uniform scale are baked into meshes before, `bake_stretches`, whose `normal_source` gives each
+  mesh row's unstretched normals: None, every row its own)."""
   inst = scene.instances
   if xf is None:
     xf = mesh_upload.split_transforms(inst.xform)
@@ -189,7 +220,10 @@ def _shapes(
     ),
     report=report,
     device=device,
+    tangent_sets=scene.graph.tangent_sets() if scene.graph is not None else frozenset(),
+    normal_source=normal_source,
   )
+  _report_missing_tangents(scene, report, paths)
   is_mesh = plan.core >= 0
   radius = np.where(is_mesh, mesh_upload.mesh_radii(scene, plan, mesh_upload.pose_scales(scene, xf)), sizes.radius)
   types = np.where(is_mesh, int(ShapeType.MESH), sizes.types).astype(np.int32)
@@ -436,6 +470,7 @@ def _upload_parts(
   options: SceneOptions,
   device: wp.Device,
   xf: mesh_upload.Transforms | None = None,
+  normal_source: Column[np.int64] | None = None,
 ) -> _Parts:
   """The meshes, lights and materials of `scene` (its stretches baked but the mesh instances'
   uniform scales: `bake_stretches`).
@@ -453,7 +488,7 @@ def _upload_parts(
     pending = worker.submit(_material_tables, scene, textured, options=options, device=device)
     with report.timer("gpu.meshes"):
       plans = uv_plans(scene, report)
-      shapes = _shapes(scene, report, plans, paths=paths, device=device, xf=xf)
+      shapes = _shapes(scene, report, plans, paths=paths, device=device, xf=xf, normal_source=normal_source)
       rendered = np.flatnonzero(_report_instances(scene, report, paths)).astype(np.int32)
     digests = worker.submit(mesh_upload.register_digests, shapes.uploaded)
     with report.timer("gpu.lights"):
@@ -539,10 +574,10 @@ def _upload[S](
   if options.mesh_lod is not None:
     with report.timer("gpu.mesh_lod"):
       scene = mesh_lod_upload.apply_mesh_lod(scene, options.mesh_lod, report)
-  scene, xf = mesh_upload.bake_stretches_with_transforms(scene, scaled=scaled, report=report, paths=paths)
+  scene, xf, baked = mesh_upload.bake_stretches_with_transforms(scene, scaled=scaled, report=report, paths=paths)
   inst = scene.instances
   n, m = len(inst), len(scene.materials)
-  parts = _upload_parts(scene, report, paths=paths, options=options, device=device, xf=xf)
+  parts = _upload_parts(scene, report, paths=paths, options=options, device=device, xf=xf, normal_source=baked.source)
   shapes, tables, lit, plans, rendered = parts.shapes, parts.tables, parts.lights, parts.plans, parts.rendered
   inst_mats = instance_materials(scene, tables)
   cams = env_upload.cameras(scene, report)
@@ -639,6 +674,7 @@ def _upload[S](
     inst_light_link_mask=inst_light_link_mask,
     inst_shadow_link_mask=inst_shadow_link_mask,
     graph=None if scene.graph is None else graph_arrays(scene.graph, tables.graph_image_slots, device=device),
+    instance_stretch=_instance_stretch(scene, baked, device=device),
     _graph_image_slots=dict(tables.graph_image_slots),
     _graph_uses=graph_uses(scene, tables, plan=shapes.plan, inst=inst_mats),
     _graph_camera_rows=frozenset()

@@ -21,6 +21,7 @@ from raywarp._base.types import MaterialUvMapping
 from raywarp.core.build.variants import tiers
 from raywarp.core.kernels.abi import rays, toggles
 from raywarp.core.kernels.abi import structs as kernel_structs
+from raywarp.core.pipeline.gpu_scene.gpu_scene import no_corner_frames
 from raywarp.core.pipeline.upload.materials import GraphArrays, graph_arrays
 from raywarp.core.shade.environment import ibl
 from raywarp.core.shade.lights import grid as light_grid
@@ -283,7 +284,8 @@ def _layered(ctx: FrameContext, f: Frame) -> material.LayeredMaterials:
 def graph_tables(ctx: FrameContext) -> material.GraphTables:
   """The frame's node-graph tables (`material.GraphTables`): the scene's (`GpuScene.graph`; empty
   without graphs), sampling the frame's textures (the GpuScene's current arrays, as the carrier's
-  own `textures`), with the meshes' own boxes and whether a graph can bump."""
+  own `textures`), with the meshes' own boxes, whether a graph can bump and the meshes' corner
+  tangent frames (`gpu_scene.CornerFrames`; empty when no graph reads a tangent space)."""
   scene = ctx.scene
   arrays = scene.graph if scene.graph is not None else _no_graph(str(wp.get_device(scene.device)))
   t = material.GraphTables()
@@ -292,6 +294,11 @@ def graph_tables(ctx: FrameContext) -> material.GraphTables:
   t.textures, t.tex_size, t.tex_layout = scene.texture_array, scene.tex_size, scene.tex_layout
   t.mesh_centre, t.mesh_half = scene.meshes.local_boxes()
   t.has_bump = int(arrays.has_bump)
+  corners = scene.meshes.corners if scene.meshes.corners is not None else no_corner_frames(str(wp.get_device(scene.device)))
+  t.mesh_tangent_adr, t.corner_tangent = corners.tangent_adr, corners.tangent
+  t.mesh_object_normal_adr, t.corner_object_normal = corners.object_normal_adr, corners.object_normal
+  stretch = scene.instance_stretch
+  t.instance_stretch = stretch if stretch is not None else no_corner_frames(str(wp.get_device(scene.device))).instance_stretch
   return t
 
 

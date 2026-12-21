@@ -835,6 +835,63 @@ def fresnel(cosi, eta):
   return 1.0
 
 
+def _unit(v: np.ndarray) -> np.ndarray:
+  """`v` normalized, zero for a zero or non-finite vector."""
+  n = float(np.linalg.norm(v))
+  return v / n if n > 0.0 and math.isfinite(n) else np.zeros(3)
+
+
+def _normal_to_world(linear: np.ndarray, v: np.ndarray, outward: np.ndarray) -> np.ndarray:
+  """Object-space normal `v` through the inverse transpose of `linear` (its cofactor matrix signed
+  by the determinant; a singular `linear` turned to `outward`), normalized."""
+  a, b, c = linear[:, 0], linear[:, 1], linear[:, 2]
+  n = np.cross(b, c) * v[0] + np.cross(c, a) * v[1] + np.cross(a, b) * v[2]
+  det = float(a @ np.cross(b, c))
+  if abs(det) > 1.0e-12 * np.linalg.norm(a) * np.linalg.norm(b) * np.linalg.norm(c):
+    n = -n if det < 0.0 else n
+  elif n @ outward < 0.0:
+    n = -n
+  return _unit(n)
+
+
+def normal_map(space: int, color: np.ndarray, strength: float, options: np.ndarray, point: dict) -> np.ndarray:
+  """The Normal Map node (Cycles 5.2's `svm_node_normal_map`): the world normal of the encoded
+  `color` in `space` (0 tangent on UV set `options[0]`, 1 object, 2 world, 3 / 4 Blender's object /
+  world), green negated with `options[1]`, at `point` (its `n`, `ng`, `incoming`, `object_normal`,
+  `tangent0` / `tangent1`, a zero tangent for none, and `object_linear`, the source object's map to
+  the world)."""
+  c = 2.0 * (np.asarray(color, float)[:3] - 0.5)
+  if options[1] != 0.0:
+    c[1] = -c[1]
+  n_shading = np.asarray(point["n"], float)
+  ng = np.asarray(point["ng"], float)
+  back = float(ng @ point["incoming"]) < 0.0
+  outward = -ng if back else ng
+  linear_map = np.asarray(point["object_linear"], float)
+  linear = True
+  if space == 0:
+    t4 = np.asarray(point["tangent1" if options[0] != 0.0 else "tangent0"], float)
+    if not np.any(t4):
+      return n_shading
+    t, sign = t4[:3], t4[3]
+    base = np.asarray(point["object_normal"], float)
+    c = np.array([c[0] * strength, c[1] * strength, 1.0 + (c[2] - 1.0) * min(max(strength, 0.0), 1.0)])
+    b = sign * np.cross(base, t)
+    n = _normal_to_world(linear_map, _unit(c[0] * t + c[1] * b + c[2] * base), outward)
+    linear = False
+  else:
+    if space in (3, 4):
+      c = np.array([c[0], -c[1], -c[2]])
+    n = _normal_to_world(linear_map, c, outward) if space in (1, 3) else _unit(c)
+  if back:
+    n = -n
+  if linear and strength != 1.0:
+    n = _unit(n_shading + (n - n_shading) * max(strength, 0.0))
+  if not np.any(n) or not np.all(np.isfinite(n)):
+    return n_shading
+  return n
+
+
 def evaluate(
   op: int, sub: int, output: int, option: int, ins: Sequence[np.ndarray], params: np.ndarray, point: dict
 ) -> np.ndarray:
@@ -877,6 +934,9 @@ def evaluate(
     return out
   if op == P.TANGENT:
     out[:3] = point["bitangent" if sub == 1 else "tangent"]
+    return out
+  if op == P.NORMAL_MAP:
+    out[:3] = normal_map(sub, x[0][:3], x[1][0], params[0], point)
     return out
   if op == P.RAY_KIND:
     out[0] = float((int(point["ray_kind"]) >> sub) & 1)

@@ -1,10 +1,12 @@
-"""The corner tangent layers of meshes (`MeshAttributes.tangents` / `tangents1`): their host tables
-and the scene and upload steps that move triangles or corners."""
+"""The corner tangent layers of meshes (`MeshAttributes.tangents` / `tangents1`): their host tables,
+the scene and upload steps that move triangles or corners, and the corner frames the upload
+expands for a node graph's tangent space (`gpu_scene.CornerFrames`)."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
+import warp as wp
 
 import raywarp as rw
 from raywarp.core.pipeline.upload import mesh_lod
@@ -189,22 +191,6 @@ def test_displacement_interpolates_the_undisplaced_tangents() -> None:
   assert len(tris) == 4 * len(view.tris)
 
 
-def test_stretch_copies_share_the_tangents() -> None:
-  g = _grid(2)
-  b = rw.SceneBuilder()
-  m = _add(b, g, "tangents", "tangents1")
-  mat = b.add_material(rw.Material())
-  b.add_instance("mesh", mesh=m, material=mat, xform=np.c_[np.diag([-0.5, 1.0, 2.0]).astype(np.float32), [0.0, 0.0, 0.0]])
-  b.add_instance("mesh", mesh=m, material=mat, xform=np.c_[np.eye(3, dtype=np.float32), [3.0, 0.0, 0.0]])
-  scene = b.build()
-  baked = mesh_upload.bake_stretches(scene, scaled=True, report=LoadReport(), paths=["a", "b"])
-  copy = int(baked.instances.mesh[0])
-  assert copy == len(scene.meshes)
-  for k in (0, 1):  # the mirror reverses the copy's triangles: corners 1 and 2 swap
-    np.testing.assert_array_equal(_corners(baked.meshes, copy, k), _corners(scene.meshes, m, k)[:, [0, 2, 1]])
-  assert int(baked.meshes.tangent_adr[copy]) == int(scene.meshes.tangent_adr[m])
-
-
 def test_static_merging_copies_the_tangents_of_the_meshes_it_keeps() -> None:
   g = _grid(2)
   b = rw.SceneBuilder()
@@ -263,3 +249,88 @@ def test_static_merging_leaves_meshes_with_tangent_layers_alone() -> None:
   chunk = int(merged.instances.mesh[[i for i in range(len(merged.instances)) if i not in kept][0]])
   assert int(merged.meshes.tangent_num[chunk]) == int(merged.meshes.tangent1_num[chunk]) == 0
   assert (merged.meshes.get(chunk).tangent_idx == -1).all()
+
+
+def test_stretch_copies_share_the_tangents_and_read_their_source_normals() -> None:
+  g = _grid(2)
+  b = rw.SceneBuilder()
+  m = _add(b, g, "tangents", "tangents1")
+  mat = b.add_material(rw.Material())
+  b.add_instance("mesh", mesh=m, material=mat, xform=np.c_[np.diag([-0.5, 1.0, 2.0]).astype(np.float32), [0.0, 0.0, 0.0]])
+  b.add_instance("mesh", mesh=m, material=mat, xform=np.c_[np.eye(3, dtype=np.float32), [3.0, 0.0, 0.0]])
+  scene = b.build()
+  baked, _xf, stretches = mesh_upload.bake_stretches_with_transforms(scene, scaled=True, report=LoadReport(), paths=["a", "b"])
+  source = stretches.source
+  copy = int(baked.instances.mesh[0])
+  assert copy == len(scene.meshes) and source.tolist() == [*range(len(scene.meshes)), m]
+  s = np.cbrt(1.0)  # |det diag(-0.5, 1, 2)| = 1: the pose keeps no uniform scale
+  np.testing.assert_allclose(stretches.stretch, [np.diag([-0.5, 1.0, 2.0]) / s, np.eye(3)], atol=1e-6)
+  for k in (0, 1):  # the mirror reverses the copy's triangles: corners 1 and 2 swap
+    np.testing.assert_array_equal(_corners(baked.meshes, copy, k), _corners(scene.meshes, m, k)[:, [0, 2, 1]])
+  assert int(baked.meshes.tangent_adr[copy]) == int(scene.meshes.tangent_adr[m])
+
+  used = np.array([m, copy], np.int64)
+  frames = mesh_upload.corner_frames(baked.meshes, used, sets=frozenset({0, 1}), normal_source=source, uploaded=[], device="cpu")
+  assert frames is not None
+  nt = len(g["tris"])
+  np.testing.assert_array_equal(frames.tangent_adr.numpy(), [[0, 2 * 3 * nt], [3 * nt, 3 * 3 * nt]])
+  np.testing.assert_array_equal(frames.object_normal_adr.numpy(), [0, 3 * nt])
+  corner_normals = frames.object_normal.numpy().reshape(2, nt, 3, 3)
+  authored = g["normals"][g["tris"]]
+  np.testing.assert_array_equal(corner_normals[0], authored)
+  np.testing.assert_array_equal(corner_normals[1], authored[:, [0, 2, 1]])  # unstretched, mirrored order
+  tangent = frames.tangent.numpy().reshape(4, nt, 3, 4)
+  np.testing.assert_array_equal(tangent[0], _corners(scene.meshes, m, 0))
+  np.testing.assert_array_equal(tangent[3], _corners(scene.meshes, m, 1)[:, [0, 2, 1]])
+
+
+def test_instances_sharing_a_rounded_copy_read_the_stretch_it_was_written_with() -> None:
+  g = _grid(2)
+  b = rw.SceneBuilder()
+  m = _add(b, g, "tangents")
+  mat = b.add_material(rw.Material())
+  first, second = np.diag([1.5, 1.0, 0.5]), np.diag([1.5 + 2e-7, 1.0, 0.5 - 1e-7])  # one key once rounded
+  for k, linear in enumerate((first, second)):
+    b.add_instance("mesh", mesh=m, material=mat, xform=np.c_[linear.astype(np.float32), [3.0 * k, 0.0, 0.0]])
+  scene = b.build()
+  baked, xf, stretches = mesh_upload.bake_stretches_with_transforms(scene, scaled=True, report=LoadReport(), paths=["a", "b"])
+  assert int(baked.instances.mesh[0]) == int(baked.instances.mesh[1]) == len(scene.meshes)  # one copy
+  copy = baked.meshes.get(len(scene.meshes))
+  np.testing.assert_array_equal(stretches.stretch[0], stretches.stretch[1])
+  # The copy's points are its source's through that stretch (the uniform scale stays in the pose).
+  source = scene.meshes.get(m)
+  np.testing.assert_allclose(copy.points, source.points @ stretches.stretch[0].T, rtol=1e-6, atol=1e-6)
+  s = np.cbrt(abs(np.linalg.det(first)))
+  np.testing.assert_allclose(xf.stretch[0], s * np.eye(3), rtol=1e-6)
+
+
+@pytest.mark.parametrize("sets", [frozenset(), frozenset({0}), frozenset({1})])
+def test_corner_frames_hold_only_the_sets_read(sets: frozenset[int]) -> None:
+  g = _grid(2)
+  b = rw.SceneBuilder()
+  flat = b.add_mesh(g["points"], g["tris"])
+  m = _add(b, g, "tangents", "tangents1")
+  hm = b.build().meshes
+  used = np.array([flat, m], np.int64)
+  frames = mesh_upload.corner_frames(hm, used, sets=sets, normal_source=np.arange(len(hm)), uploaded=[], device="cpu")
+  if not sets:
+    assert frames is None
+    return
+  assert frames is not None
+  (k,) = sets
+  adr = frames.tangent_adr.numpy()
+  assert adr[0].tolist() == [-1, -1] and adr[1, k] == 0 and adr[1, 1 - k] == -1
+  np.testing.assert_array_equal(frames.tangent.numpy().reshape(-1, 3, 4), _corners(hm, m, k))
+  assert frames.object_normal_adr.numpy().tolist() == [-1, 0]  # a flat mesh reads its face's normal
+
+
+def test_core_meshes_expand_the_frames_a_graph_reads() -> None:
+  scene = _merge_fixture()
+  used = np.arange(len(scene.meshes), dtype=np.int64)
+  meshes, _uploaded = mesh_upload.core_meshes(scene, used, second_set=True, report=LoadReport(), device=wp.get_device("cpu"))
+  assert meshes.corners is None  # no graph reads a tangent space
+  meshes, uploaded = mesh_upload.core_meshes(
+    scene, used, second_set=True, report=LoadReport(), device=wp.get_device("cpu"), tangent_sets=frozenset({0, 1})
+  )
+  assert meshes.corners is not None
+  assert any(device is meshes.corners.tangent for _host, device, _digest in uploaded)

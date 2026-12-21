@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import threading
 from collections.abc import Generator, MutableMapping, Sequence
@@ -619,6 +620,43 @@ def pack_mesh_adr(
 
 
 @final
+@dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
+class CornerFrames:
+  """The meshes' tangent frames as a node graph's tangent space reads them
+  (`material.GraphTables`), one row per triangle corner in each mesh's face order: corner c of
+  face f of a mesh at `adr + 3 f + c`.
+
+  Attributes:
+    tangent_adr: (nmesh,) the first row in `tangent` of each mesh's UV set 0 and 1 tangents (-1:
+      none, or not read).
+    tangent: the corners' object-space tangents and bitangent signs (`Meshes.tangents` of the host).
+    object_normal_adr: (nmesh,) the first row in `object_normal` of each mesh's object-space
+      normals (-1: a mesh without normals, flat, or none read).
+    object_normal: the corners' object-space normals as authored (the unpacked, unstretched host
+      normals).
+  """
+
+  tangent_adr: wp.array[wp.vec2i, [int]]
+  tangent: wp.array[wp.vec4, [int]]
+  object_normal_adr: wp.array[int, [int]]
+  object_normal: wp.array[wp.vec3, [int]]
+  # An empty per-instance stretch table (`GpuScene.instance_stretch` unused: the identity).
+  instance_stretch: wp.array[wp.mat33, [int]] | None = None
+
+
+@functools.cache
+def no_corner_frames(device: str) -> CornerFrames:
+  """The empty `CornerFrames` on `device` (no graph reads a tangent space)."""
+  return CornerFrames(
+    tangent_adr=wp.empty(0, dtype=wp.vec2i, device=device),
+    tangent=wp.empty(0, dtype=wp.vec4, device=device),
+    object_normal_adr=wp.empty(0, dtype=int, device=device),
+    object_normal=wp.empty(0, dtype=wp.vec3, device=device),
+    instance_stretch=wp.empty(0, dtype=wp.mat33, device=device),
+  )
+
+
+@final
 @dataclasses.dataclass(kw_only=True)
 class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
   """Triangle meshes shared by every world, and their BLASes.
@@ -666,6 +704,8 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
   # Packed-node addresses of the height-field BLASes (`trace.accel.packed`; their owner repacks them
   # after a terrain refit), aligned with `hfield_bvh_id`.
   hfield_nodes: wp.array[wp.uint64, [int]] | None = None
+  # The corner tangent frames a node graph's tangent space reads (None: none read).
+  corners: CornerFrames | None = None
   # BLASes by (constructor, framed, every mesh used): their ids and the wp.Mesh objects that keep
   # them alive. The `used` part keeps the tables built with placeholders alive after `use_all`
   # (a Renderer created before it still traces them, also after a constructor change).
@@ -1068,6 +1108,10 @@ class GpuScene[S]:
   surface_ext: wp.array[SurfaceExt, [int, int]] | None = None
   texture_version: int = 0
   graph: GraphArrays | None = None
+  # (ninstance,) the linear map each instance's mesh copy applies to its source mesh
+  # (`upload/meshes.BakedStretches`) when a node graph turns object-space normals or tangent frames
+  # by their instance's transform (None otherwise).
+  instance_stretch: wp.array[wp.mat33, [int]] | None = None
   _graph_image_slots: dict[int, int] = dataclasses.field(default_factory=dict)
   _graph_uses: tuple[GraphUse, ...] = ()
   _graph_camera_rows: frozenset[int] = frozenset()

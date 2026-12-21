@@ -33,6 +33,11 @@ def tables(program: sg.GraphProgram, device: str = "cpu", textures: list[wp.Text
   t.tex_layout = wp.full(max(len(texs), 1), TEX_LAYOUT_IDENTITY, dtype=wp.int32, device=device)
   t.mesh_centre = wp.zeros(0, dtype=wp.vec3, device=device)
   t.mesh_half = wp.zeros(0, dtype=wp.vec3, device=device)
+  t.mesh_tangent_adr = wp.zeros(0, dtype=wp.vec2i, device=device)
+  t.corner_tangent = wp.zeros(0, dtype=wp.vec4, device=device)
+  t.mesh_object_normal_adr = wp.zeros(0, dtype=wp.int32, device=device)
+  t.corner_object_normal = wp.zeros(0, dtype=wp.vec3, device=device)
+  t.instance_stretch = wp.zeros(0, dtype=wp.mat33, device=device)
   return t
 
 
@@ -95,9 +100,10 @@ def run(program: sg.GraphProgram, points: list[graph.ShadingPoint], *, root: int
 def point(
   position=(0.0, 0.0, 0.0), *, object_position=None, generated=None, n=(0.0, 0.0, 1.0), ng=None, incoming=(0.0, 0.0, 1.0),
   uv0=(0.0, 0.0), uv1=(0.0, 0.0), camera=(0.0, 0.0, 1.0), window=(0.5, 0.5, 0.0), tangent=(1.0, 0.0, 0.0),
-  bitangent=(0.0, 1.0, 0.0), ray_kind=1,
+  bitangent=(0.0, 1.0, 0.0), ray_kind=1, object_normal=(0.0, 0.0, 1.0), tangent0=(0.0, 0.0, 0.0, 0.0),
+  tangent1=(0.0, 0.0, 0.0, 0.0), object_linear=None,
 ) -> graph.ShadingPoint:  # fmt: skip
-  """A shading point with identity frames (unset coordinates follow `position`)."""
+  """A shading point with identity frames (unset coordinates follow `position`; no tangents)."""
   p = graph.ShadingPoint()
   p.position = wp.vec3(*position)
   p.object_position = wp.vec3(*(position if object_position is None else object_position))
@@ -120,4 +126,8 @@ def point(
   p.world_to_camera = eye
   p.projection = eye
   p.ray_kind = ray_kind
+  p.object_normal = wp.vec3(*object_normal)
+  p.tangent0 = wp.vec4(*tangent0)
+  p.tangent1 = wp.vec4(*tangent1)
+  p.object_linear = wp.mat33(*np.ravel(np.eye(3) if object_linear is None else object_linear))
   return p

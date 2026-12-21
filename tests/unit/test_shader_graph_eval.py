@@ -85,6 +85,9 @@ def _point_dict(p: graph.ShadingPoint) -> dict[str, np.ndarray]:
   d["uv0"], d["uv1"] = np.array(p.uv0, np.float64), np.array(p.uv1, np.float64)
   d["object_to_world"] = np.array(p.object_to_world, np.float64).reshape(4, 4)
   d["ray_kind"] = np.array(p.ray_kind)
+  d["object_normal"] = np.array(p.object_normal, np.float64)
+  d["tangent0"], d["tangent1"] = np.array(p.tangent0, np.float64), np.array(p.tangent1, np.float64)
+  d["object_linear"] = np.array(p.object_linear, np.float64).reshape(3, 3)
   return d
 
 
@@ -109,6 +112,12 @@ def _random_point(rng: np.random.Generator) -> graph.ShadingPoint:
     tangent=unit(),
     bitangent=unit(),
     ray_kind=int(rng.integers(0, 128)),
+    # A Normal Map's object-space frame: interpolated corner values (neither unit nor orthogonal),
+    # a zero tangent (none) now and then, a stretched, sheared or mirrored source object's map.
+    object_normal=unit() * rng.uniform(0.8, 1.0),
+    tangent0=(*rng.normal(size=3), rng.choice([-1.0, 1.0])) if rng.uniform() < 0.8 else (0.0, 0.0, 0.0, 0.0),
+    tangent1=(*rng.normal(size=3), rng.choice([-1.0, 1.0])) if rng.uniform() < 0.8 else (0.0, 0.0, 0.0, 0.0),
+    object_linear=rng.uniform(-1.5, 1.5, (3, 3)),
   )
 
 
@@ -198,6 +207,9 @@ def _inputs(op: Op, sub: int, rng: np.random.Generator) -> tuple[list[np.ndarray
     ins = [v(-0.5, 1.5, 4)]
   elif op == Op.MUL:
     ins = [v(-2, 2, 4), v(-2, 2, 4)]
+  elif op == Op.NORMAL_MAP:  # a color, a strength around [0, 1]; the UV set and inverted green
+    ins = [v(0, 1, 4), s(float(rng.choice([-0.5, 0.0, 0.4, 1.0, 2.0])))]
+    params[0] = (float(rng.integers(2)), float(rng.integers(2)), 0.0, 0.0)
   else:
     raise AssertionError(op)
   assert len(ins) == sig.nargs, op

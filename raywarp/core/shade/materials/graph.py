@@ -106,6 +106,15 @@ class ShadingPoint:
     window: (x, y, 0) normalized device coordinates of P, origin bottom-left.
     resolution: the render camera's image size in pixels (width, height): Window's change to the
       next pixel is 1 / resolution.
+    object_normal: the object-space normal a Normal Map's tangent space stands on (Cycles'
+      `svm_node_normal_map`): a smooth mesh's authored corner normals interpolated, not normalized
+      (`GraphTables.corner_object_normal`), else the face's unturned normal in object space.
+    tangent0, tangent1: the object-space tangent (xyz) and bitangent sign (w) of UV sets 0 and 1,
+      the corners' interpolated, not normalized (`GraphTables.corner_tangent`); zero where the mesh
+      has none.
+    object_linear: L, the linear part of the map from the instance's source object to the world
+      (`object_linear`): a Normal Map's object-space vectors reach the world through its inverse
+      transpose.
     uv0, uv1: the hit's UVs of sets 0 and 1.
     dpdx, dpdy: P's change to the next pixel in x / y (on the tangent plane).
     duv0dx, duv0dy, duv1dx, duv1dy: the UVs' changes to the next pixel.
@@ -129,6 +138,10 @@ class ShadingPoint:
   camera: wp.vec3
   window: wp.vec3
   resolution: wp.vec2
+  object_normal: wp.vec3
+  tangent0: wp.vec4
+  tangent1: wp.vec4
+  object_linear: wp.mat33
   uv0: wp.vec2
   uv1: wp.vec2
   dpdx: wp.vec3
@@ -1797,6 +1810,95 @@ def fresnel_op(ior: float, n: wp.vec3, ctx: ShadingPoint) -> float:
 
 
 # ------------------------------------------------------------------------------------------------
+# The Normal Map node.
+
+
+@wp.func
+def _safe_unit(v: wp.vec3) -> wp.vec3:
+  """`v` normalized, zero for a zero or non-finite vector."""
+  n = wp.length(v)
+  if not (n > 0.0) or not wp.isfinite(n):
+    return wp.vec3(0.0)
+  return v * (1.0 / n)
+
+
+@wp.func
+def object_linear(tables: GraphTables, iid: int, pose_linear: wp.mat33) -> wp.mat33:
+  """L, the linear part of instance `iid`'s map from its source object to the world: its pose's
+  (`pose_linear`) times the linear map of its mesh copy (`GraphTables.instance_stretch`; the
+  identity where absent)."""
+  out = pose_linear
+  if iid < tables.instance_stretch.shape[0]:
+    out = out @ tables.instance_stretch[iid]
+  return out
+
+
+@wp.func
+def _normal_to_world(linear: wp.mat33, v: wp.vec3, outward: wp.vec3) -> wp.vec3:
+  """The unit world direction of object-space normal `v` through the inverse transpose of
+  `linear`: its cofactor matrix, signed by the determinant; a singular `linear` (a flattened
+  object with area) turns to the side of the face's outward world normal `outward`."""
+  a = wp.vec3(linear[0, 0], linear[1, 0], linear[2, 0])
+  b = wp.vec3(linear[0, 1], linear[1, 1], linear[2, 1])
+  c = wp.vec3(linear[0, 2], linear[1, 2], linear[2, 2])
+  n = wp.cross(b, c) * v[0] + wp.cross(c, a) * v[1] + wp.cross(a, b) * v[2]
+  det = wp.dot(a, wp.cross(b, c))
+  if wp.abs(det) > 1.0e-12 * wp.length(a) * wp.length(b) * wp.length(c):
+    if det < 0.0:
+      n = -n
+  elif wp.dot(n, outward) < 0.0:
+    n = -n
+  return _safe_unit(n)
+
+
+@wp.func
+def normal_map_op(space: int, color: wp.vec3, strength: float, options: wp.vec4, ctx: ShadingPoint) -> wp.vec3:
+  """The Normal Map node (Cycles 5.2's `svm_node_normal_map`): the world normal, on the viewer's
+  side, of the encoded color (2 c - 1, green negated with `options[1]`) in `space` (`ENUMS
+  ["normal_map.space"]`). TANGENT: on the hit's UV set `options[0]` tangent frame (`ctx.tangent0` /
+  `tangent1`, `ctx.object_normal`: T, its sign times N x T and N in object space), x and y scaled by
+  the strength and z mixed from 1 by the saturated strength, the frame's vector through the inverse
+  transpose of the source object's map `ctx.object_linear`; OBJECT through it too; WORLD as it is; the
+  BLENDER_* spaces with y and z negated first; then negated on a back face. Outside the tangent
+  space a strength other than 1 mixes from the shading normal linearly (at least 0). The shading
+  normal stands for a point without the UV set's tangents (a zero tangent) and for a zero or
+  non-finite result. `options[2]` (use the undisplaced base) has no effect: meshes carry no
+  undisplaced normals."""
+  c = (color - wp.vec3(0.5)) * 2.0
+  if options[1] != 0.0:
+    c = wp.vec3(c[0], -c[1], c[2])
+  back = wp.dot(ctx.ng, ctx.incoming) < 0.0
+  outward = wp.where(back, -ctx.ng, ctx.ng)
+  n = wp.vec3(0.0)
+  linear = True
+  if space == 0:
+    t4 = wp.where(options[0] != 0.0, ctx.tangent1, ctx.tangent0)
+    if t4 == wp.vec4(0.0):
+      return ctx.n
+    t = wp.vec3(t4[0], t4[1], t4[2])
+    base = ctx.object_normal
+    c = wp.vec3(c[0] * strength, c[1] * strength, 1.0 + (c[2] - 1.0) * wp.clamp(strength, 0.0, 1.0))
+    b = wp.cross(base, t) * t4[3]
+    local = _safe_unit(t * c[0] + b * c[1] + base * c[2])
+    n = _normal_to_world(ctx.object_linear, local, outward)
+    linear = False
+  else:
+    if space == 3 or space == 4:
+      c = wp.vec3(c[0], -c[1], -c[2])
+    if space == 1 or space == 3:
+      n = _normal_to_world(ctx.object_linear, c, outward)
+    else:
+      n = _safe_unit(c)
+  if back:
+    n = -n
+  if linear and strength != 1.0:
+    n = _safe_unit(ctx.n + (n - ctx.n) * wp.max(strength, 0.0))
+  if wp.length_sq(n) == 0.0 or not wp.isfinite(n):
+    return ctx.n
+  return n
+
+
+# ------------------------------------------------------------------------------------------------
 # The interpreter.
 
 
@@ -1881,6 +1983,11 @@ def run_code(tables: GraphTables, root: int, ctx: ShadingPoint, lane: int, scrat
       r = _v4(ctx.incoming, 0.0)
     elif op == wp.static(int(Op.TANGENT)):
       r = _v4(wp.where(sub == 1, ctx.bitangent, ctx.tangent), 0.0)
+    elif op == wp.static(int(Op.NORMAL_MAP)):
+      nm = normal_map_op(
+        sub, _v3(_arg(tables, scratch, page, lane, a0, 0)), _arg(tables, scratch, page, lane, a0, 1)[0], tables.params[p0], ctx
+      )
+      r = _v4(nm, 0.0)
     elif op == wp.static(int(Op.RAY_KIND)):
       r = wp.vec4(_ray_flag(ctx.ray_kind, sub), 0.0, 0.0, 0.0)
     elif op == wp.static(int(Op.MAPPING)):
@@ -2348,12 +2455,34 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
     # Normals: the geometric one outward, the shading one on the viewer's side.
     _local_dir, local_normal, side = evaluate.facing(rot_t, direction, hit.normal)
     sp.ng = wp.normalize(rot @ (local_normal * side))
+    sp.object_linear = object_linear(mats.graph, iid, frame)
+    # A flat face's object-space normal: its unturned world normal through L's transpose (Cycles'
+    # `object_inverse_normal_transform`).
+    sp.object_normal = _safe_unit(wp.transpose(sp.object_linear) @ (rot @ local_normal))
     shading = local_normal
     if wp.static(has_mesh):
       if on_triangle:
         nadr = mats.mesh_adr[hit.mesh_id].normal
         if nadr >= 0:
           shading, _side, _lift, _curvature = smooth_normal(mats, hit, nadr, local_normal)
+        # The tangent space's corners as authored, interpolated raw (Cycles' tangent space).
+        if hit.mesh_id < mats.graph.mesh_tangent_adr.shape[0]:
+          g = mats.graph
+          b = wp.vec3(hit.bary_u, hit.bary_v, 1.0 - hit.bary_u - hit.bary_v)
+          corner = 3 * hit.face_id
+          oadr = g.mesh_object_normal_adr[hit.mesh_id]
+          if oadr >= 0:
+            c = oadr + corner
+            sp.object_normal = (
+              g.corner_object_normal[c] * b[0] + g.corner_object_normal[c + 1] * b[1] + g.corner_object_normal[c + 2] * b[2]
+            )
+          tadr = g.mesh_tangent_adr[hit.mesh_id]
+          if tadr[0] >= 0:
+            c = tadr[0] + corner
+            sp.tangent0 = g.corner_tangent[c] * b[0] + g.corner_tangent[c + 1] * b[1] + g.corner_tangent[c + 2] * b[2]
+          if tadr[1] >= 0:
+            c = tadr[1] + corner
+            sp.tangent1 = g.corner_tangent[c] * b[0] + g.corner_tangent[c + 1] * b[1] + g.corner_tangent[c + 2] * b[2]
     n = wp.normalize(rot @ shading)
     sp.n = n
     # UV sets and the tangent frame (dp/du, dp/dv of set 0).

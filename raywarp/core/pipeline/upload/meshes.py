@@ -33,7 +33,7 @@ import warp as wp
 from raywarp._base.records import record_field
 from raywarp._base.types import UV_IDENTITY, UV_MESH, MaterialUvMapping, ShapeType
 from raywarp.core.pipeline.gpu_scene.binding import InstancePoses
-from raywarp.core.pipeline.gpu_scene.gpu_scene import MaterialUvTables, Meshes, MeshInstances, pack_mesh_adr
+from raywarp.core.pipeline.gpu_scene.gpu_scene import CornerFrames, MaterialUvTables, Meshes, MeshInstances, pack_mesh_adr
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.upload.reporting import report_mask
 from raywarp.core.shade.materials import octahedral
@@ -191,19 +191,37 @@ def instance_poses(scene: Scene, xf: Transforms | None = None) -> InstancePoses:
   return InstancePoses(xf.pos.astype(np.float32), (xf.rot * scale[:, None, None]).astype(np.float32))
 
 
+@dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
+class BakedStretches:
+  """What `bake_stretches_with_transforms` baked into mesh copies.
+
+  Attributes:
+    source: (nmesh,) each mesh row's source: the row whose unstretched normals it reads (a copy's,
+      in the same pool layout; itself for the others: `corner_frames`).
+    stretch: (ninstance, 3, 3) the linear map each instance's mesh copy applies to its source
+      mesh (the rest of the stretch its copy's geometry was written with, its rounded pair's
+      representative; the identity without a copy).
+  """
+
+  source: Column[np.int64]
+  stretch: Matrices[np.float32, 3, 3]
+
+
 def bake_stretches_with_transforms(
   scene: Scene, *, scaled: bool, report: LoadReport, paths: Paths
-) -> tuple[Scene, Transforms]:
+) -> tuple[Scene, Transforms, BakedStretches]:
   """`bake_stretches`, also returning the post-bake `Transforms` so `_shapes` reuses the single
-  SVD decomposition instead of running `split_transforms` a second time."""
+  SVD decomposition instead of running `split_transforms` a second time, and what it baked."""
   inst, hm = scene.instances, scene.meshes
   xf = split_transforms(inst.xform)
+  source = np.arange(len(hm), dtype=np.int64)
+  stretch = np.broadcast_to(np.eye(3, dtype=np.float32), (len(inst), 3, 3)).copy()
   if not len(inst):
-    return scene, xf
+    return scene, xf, BakedStretches(source=source, stretch=stretch)
   mesh = np.asarray(inst.mesh, np.int64)
   stretched = _is_mesh(scene) & ~np.all(xf.stretch == np.eye(3), axis=(1, 2))
   if not np.any(stretched):
-    return scene, xf
+    return scene, xf, BakedStretches(source=source, stretch=stretch)
   uniform, flat = _uniform_scales(xf.stretch)
   flat &= stretched
   zero = flat & (uniform == 0.0)
@@ -223,11 +241,14 @@ def bake_stretches_with_transforms(
   stretch_out[stretched] = s_out[:, None, None] * np.eye(3)
   xf_out = Transforms(pos=xf.pos, rot=xf.rot, stretch=stretch_out)
   if not len(baked):
-    return dataclasses.replace(scene, instances=instances), xf_out
+    return dataclasses.replace(scene, instances=instances), xf_out, BakedStretches(source=source, stretch=stretch)
   size = np.zeros(len(inst)) if scaled else uniform.astype(np.float32).astype(np.float64)
   key = np.concatenate([mesh[baked, None].astype(np.float64), shape[baked].reshape(-1, 9), size[baked, None]], axis=1)
   pairs, first, inverse = np.unique(key, axis=0, return_index=True, return_inverse=True)
   sources = baked[first]
+  source = np.concatenate([source, mesh[sources]])  # the copies follow the table's rows, in `sources` order
+  # The map each copy's geometry was written with (its pair's representative: `_append_stretched`).
+  stretch[baked] = (xf.stretch[sources] / scale[sources, None, None])[inverse.reshape(-1)]
   arrays = {name: np.asarray(a) for name, a in hm.arrays().items()}
   extra_rows = _copy_rows(arrays, mesh[sources], np.linalg.det(xf.stretch[sources]) < 0.0)
   pools = _Pools.grown(arrays, extra_rows)
@@ -253,7 +274,8 @@ def bake_stretches_with_transforms(
   else:
     new_meta = scene.meta
   updated_inst = dataclasses.replace(instances, mesh=mesh.astype(np.int32))
-  return dataclasses.replace(scene, meshes=meshes, instances=updated_inst, meta=new_meta), xf_out
+  baked_stretches = BakedStretches(source=source, stretch=stretch)
+  return dataclasses.replace(scene, meshes=meshes, instances=updated_inst, meta=new_meta), xf_out, baked_stretches
 
 
 def bake_stretches(scene: Scene, *, scaled: bool, report: LoadReport, paths: Paths) -> Scene:
@@ -450,13 +472,79 @@ def register_digests(uploaded: Uploaded) -> None:
     bake_cache.register_array(device, precomputed if precomputed is not None else bake_cache.array_digest(host))
 
 
-def core_meshes(
-  scene: Scene, used: Column[np.int64], *, second_set: bool, report: LoadReport, device: wp.Device
+def _corner_values(
+  pool: Array, adr: Column[np.int64], index: Rows[np.int32, 3], tri_adr: Column[np.int64], tri_num: Column[np.int64]
+) -> Array:
+  """(3 sum(tri_num), width) the rows of `pool` each corner of the given meshes reads (a mesh's
+  rows at `adr`, its triangles' corner indices `index[tri_adr : tri_adr + tri_num]`), meshes after
+  one another in face order."""
+  ntri = np.asarray(tri_num, np.int64)
+  starts = np.repeat(np.asarray(tri_adr, np.int64) - np.cumsum(ntri) + ntri, ntri)
+  rows = starts + np.arange(int(ntri.sum()), dtype=np.int64)
+  return np.asarray(pool)[(np.asarray(index)[rows] + np.repeat(np.asarray(adr, np.int64), ntri)[:, None]).reshape(-1)]
+
+
+def corner_frames(
+  hm: HostMeshes, used: Column[np.int64], *, sets: frozenset[int], normal_source: Column[np.int64], uploaded: Uploaded, device: wp.Device
+) -> CornerFrames | None:
+  """The `CornerFrames` of host meshes `used` (core mesh k = host mesh used[k]) for a tangent space
+  of the UV sets `sets` (None: no set read): the tangents of those sets the meshes have and, with
+  any set, their normals as authored (the host mesh `normal_source[h]` has them, unstretched, in
+  mesh h's normal pool layout: `bake_stretches_with_transforms`), expanded to their corners in
+  face order (`uploaded`: where the new tables are recorded for `register_digests`)."""
+  if not sets:
+    return None
+  ta, tn = np.asarray(hm.tri_adr, np.int64)[used], np.asarray(hm.tri_num, np.int64)[used]
+  tangent_adr = np.full((len(used), 2), -1, np.int32)
+  rows: list[Array] = []
+  start = 0
+  for k, (adr, num, index) in enumerate(
+    ((hm.tangent_adr, hm.tangent_num, hm.tangent_idx), (hm.tangent1_adr, hm.tangent1_num, hm.tangent1_idx))
+  ):
+    has = (np.asarray(num)[used] > 0) & (tn > 0)
+    if k not in sets or not has.any():
+      continue
+    tangent_adr[has, k] = start + 3 * (np.cumsum(tn[has]) - tn[has])
+    start += 3 * int(tn[has].sum())
+    rows.append(_corner_values(hm.tangents, np.asarray(adr, np.int64)[used][has], index, ta[has], tn[has]))
+  normal_adr = np.full(len(used), -1, np.int32)
+  smooth = (np.asarray(hm.normal_num)[used] > 0) & (tn > 0)
+  normal_adr[smooth] = 3 * (np.cumsum(tn[smooth]) - tn[smooth])
+  source = np.asarray(hm.normal_adr, np.int64)[np.asarray(normal_source, np.int64)[used]]
+  normals = _corner_values(hm.normals, source[smooth], hm.normal_idx, ta[smooth], tn[smooth])
+  tangents = np.concatenate(rows) if rows else np.zeros((0, 4), np.float32)
+
+  def table[T](host: Array, dtype: type[T]) -> wp.array[T, [int]]:
+    """The device copy of a corner table (recorded in `uploaded`)."""
+    host = np.ascontiguousarray(host)
+    out = wp.array(host, dtype=dtype, device=device)
+    uploaded.append((host, out, None))
+    return out
+
+  return CornerFrames(
+    tangent_adr=table(tangent_adr, wp.vec2i),
+    tangent=table(np.asarray(tangents, np.float32), wp.vec4),
+    object_normal_adr=table(normal_adr, int),
+    object_normal=table(np.asarray(normals, np.float32).reshape(-1, 3), wp.vec3),
+  )
+
+
+def core_meshes(  # noqa: PLR0913  # the meshes, then keyword-only layout and context
+  scene: Scene,
+  used: Column[np.int64],
+  *,
+  second_set: bool,
+  report: LoadReport,
+  device: wp.Device,
+  tangent_sets: frozenset[int] = frozenset(),
+  normal_source: Column[np.int64] | None = None,
 ) -> tuple[Meshes, Uploaded]:
   """(core `Meshes` of host meshes `used` (core mesh k = host mesh used[k]) over the host pools,
   the (host, device, digest) tuples of its vertex and corner tables for `register_digests`).
 
   `second_set`: an instance reads a second UV set: its corner rows follow the first set's.
+  `tangent_sets`: the UV sets whose tangents a node graph reads (`corner_frames`, with each mesh
+  row's unstretched normals in host row `normal_source`'s: None, every row its own).
   """
   hm = scene.meshes
   raw_digests = scene.meta.get("mesh_digests")
@@ -535,6 +623,14 @@ def core_meshes(
     coloradr=column(coloradr),
     facecolor=_index_table(facecolor, face, face_wp, uploaded),
     color=table(colors if colored else colors[-1:], wp.vec4),
+    corners=corner_frames(
+      hm,
+      used,
+      sets=tangent_sets,
+      normal_source=np.arange(len(hm), dtype=np.int64) if normal_source is None else normal_source,
+      uploaded=uploaded,
+      device=device,
+    ),
     init_adr=adr,
   ), uploaded
 
@@ -813,13 +909,16 @@ def _merge_groups(
   # Meshes with a tangent layer: a tangent space is formed in the mesh's own object space before
   # its instance's transform, which baking several transforms into one mesh would lose.
   tangents = (np.asarray(hm.tangent_num) > 0) | (np.asarray(hm.tangent1_num) > 0)
+  # Instances whose material's graph turns object-space normals by their transform.
+  graph = scene.graph
+  object_normals = [graph is not None and m < graph.nmaterial and graph.reads_object_normals(m) for m in range(nmat)]
   uv_bucket_cache: dict[int, tuple[tuple[int, int], tuple[int, int]]] = {}
   groups: dict[tuple[object, ...], list[int]] = {}
   for i in range(n):
     m = int(mesh_col[i])
     if kind[i] != int(InstanceKind.MESH) or not (0 <= m < len(hm)) or tri_num[m] <= 0 or vert_num[m] <= 0:
       continue
-    if tangents[m]:
+    if tangents[m] or (0 <= int(mat_col[i]) < nmat and object_normals[int(mat_col[i])]):
       continue
     if (flags_col[i] & int(InstanceFlags.VISIBLE)) == 0 or i in panel_instances:
       continue

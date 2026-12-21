@@ -394,7 +394,7 @@ def test_bake_stretches_preserves_mesh_digests_and_untouched_pools_and_emissive_
   orig_tris_digest = loaded_digests["tris"]
   orig_points_digest = loaded_digests["points"]
 
-  baked, _xf = mesh_upload.bake_stretches_with_transforms(loaded, scaled=True, report=loaded.report, paths=["inst0"])
+  baked, _xf, _baked = mesh_upload.bake_stretches_with_transforms(loaded, scaled=True, report=loaded.report, paths=["inst0"])
   # Unmirrored stretch MUST keep `tris` and `uvs` zero-copy (shares exact underlying memory!).
   assert np.shares_memory(baked.meshes.tris, orig_tris)
   assert np.shares_memory(baked.meshes.uvs, orig_uvs)

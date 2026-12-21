@@ -297,8 +297,14 @@ class GraphTables:
   evaluated by `shade/materials/graph.py`): its seven tables (params as vec4 rows, the bindings a
   device copy whose IMAGE rows name core textures), each leaf's root row, the textures IMAGE
   samples (the carrier's own: `textures`, `tex_size`, `tex_layout`), the meshes' own boxes
-  (`GpuScene.meshes.local_boxes`: the Generated coordinates' bounds) and `has_bump`, 1 when a
-  material's graph can bump (`GraphProgram.has_bump`; run-time data, no kernel key)."""
+  (`GpuScene.meshes.local_boxes`: the Generated coordinates' bounds), `has_bump`, 1 when a
+  material's graph can bump (`GraphProgram.has_bump`; run-time data, no kernel key), and the
+  meshes' corner tangent frames a tangent space reads (`gpu_scene.CornerFrames`, empty when none
+  is read): per mesh the first corner row of its UV set 0 / 1 tangents and of its object-space
+  normals (-1: none), corner c of face f at that row + 3 f + c; and `instance_stretch`, (ninstance,)
+  the linear map of each instance's mesh copy (`upload/meshes.BakedStretches`; empty when unused:
+  the identity), which carries such a frame from the source object to the mesh
+  (`graph.object_linear`)."""
 
   code: wp.array2d[wp.int32]
   args: wp.array1d[wp.int32]
@@ -314,6 +320,11 @@ class GraphTables:
   mesh_centre: wp.array1d[wp.vec3]
   mesh_half: wp.array1d[wp.vec3]
   has_bump: wp.int32
+  mesh_tangent_adr: wp.array1d[wp.vec2i]
+  corner_tangent: wp.array1d[wp.vec4]
+  mesh_object_normal_adr: wp.array1d[int]
+  corner_object_normal: wp.array1d[wp.vec3]
+  instance_stretch: wp.array1d[wp.mat33]
 
 
 @wp.struct

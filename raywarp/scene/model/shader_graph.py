@@ -47,8 +47,10 @@ to [0, 1] (a flat axis reads 0.5), the default coordinate of the procedural text
 (sub 1: object space, sub 2: the true geometric normal); CAMERA the camera-space position, x right,
 y up, z forward (Cycles' camera space); WINDOW the (x, y, 0) normalized device coordinates of the
 render camera, origin bottom-left; REFLECTION 2 (N.I) N - I; INCOMING I, the unit direction back
-to the viewer. Mapping rotations are XYZ Euler radians. Colors are linear Rec.709, alpha unread by
-every op (an implicit vector / color conversion is a plain copy). Emission bindings are radiance
+to the viewer; NORMAL_MAP the Normal Map node's world normal on the viewer's side (sub: the space,
+its param row: tangent UV set, invert green, use original base). Mapping rotations are XYZ Euler
+radians. Colors are linear Rec.709, alpha unread by every op (an implicit vector / color conversion
+is a plain copy). Emission bindings are radiance
 in the units of `Material.emission_color` x `emission_luminance` [nits]; volume coefficients are
 per metre; thin-film thickness is in micrometres.
 
@@ -111,6 +113,7 @@ class Op(enum.IntEnum):
   ONE_MINUS = 30
   MUL = 31
   RAY_KIND = 32
+  NORMAL_MAP = 37
 
 
 class Binding(enum.IntEnum):
@@ -352,6 +355,7 @@ ENUMS: Final[Mapping[str, Mapping[str, int]]] = {
   "color_to_scalar.kind": {"COLOR": 0, "VECTOR": 1},
   "normal.space": {"WORLD": 0, "OBJECT": 1, "TRUE": 2},
   "tangent.axis": {"TANGENT": 0, "BITANGENT": 1},
+  "normal_map.space": {"TANGENT": 0, "OBJECT": 1, "WORLD": 2, "BLENDER_OBJECT": 3, "BLENDER_WORLD": 4},
   "ray_kind.flag": {
     "Is Camera Ray": 0,
     "Is Shadow Ray": 1,
@@ -488,11 +492,13 @@ SIGNATURES: Final[Mapping[Op, Signature]] = {
   Op.ONE_MINUS: Signature((("Value", 4),), (("Value", 4),)),
   Op.MUL: Signature((("A", 4), ("B", 4)), (("Value", 4),)),
   Op.RAY_KIND: Signature((), (("Value", 1),), sub="ray_kind.flag"),
+  # params: one row (tangent UV set, invert green, use original base, 0).
+  Op.NORMAL_MAP: Signature((("Color", 4), ("Strength", 1)), (("Normal", 3),), sub="normal_map.space", params=1),
 }
 # The ops that read the shading point (never folded, never moved).
 CONTEXT_OPS: Final = frozenset({
   Op.POSITION, Op.OBJECT, Op.GENERATED, Op.UV, Op.NORMAL, Op.CAMERA, Op.WINDOW, Op.REFLECTION, Op.INCOMING,
-  Op.TANGENT, Op.RAY_KIND, Op.LAYER_WEIGHT, Op.FRESNEL, Op.IMAGE,
+  Op.TANGENT, Op.RAY_KIND, Op.LAYER_WEIGHT, Op.FRESNEL, Op.IMAGE, Op.NORMAL_MAP,
 })  # fmt: skip
 # The procedural textures (not folded: a constant coordinate is rare and costs one evaluation).
 TEXTURE_OPS: Final = frozenset({Op.NOISE, Op.WAVE, Op.CHECKER, Op.GRADIENT, Op.VORONOI})
@@ -681,6 +687,25 @@ class GraphProgram:
       return True
     image = self.bindings[:, BINDING_SEMANTIC] == Binding.IMAGE
     return bool(np.any(self.bindings[image, BINDING_EXTRA] == uv_set))
+
+  def reads_object_normals(self, material: int) -> bool:
+    """Whether root `material`'s code turns object-space normals by its instance's transform: an
+    object-space NORMAL_MAP (OBJECT or BLENDER_OBJECT)."""
+    start, count = int(self.roots[material, ROOT_CODE]), int(self.roots[material, ROOT_NCODE])
+    code = self.code[start : start + count]
+    space = ENUMS["normal_map.space"]
+    sub = code[:, CODE_MODE] & 0xFFFF
+    return bool(np.any((code[:, CODE_OP] == Op.NORMAL_MAP) & ((sub == space["OBJECT"]) | (sub == space["BLENDER_OBJECT"]))))
+
+  def tangent_sets(self, material: int | None = None) -> frozenset[int]:
+    """The UV sets whose corner tangents root `material` reads (None: any root, each a material an
+    instance may be given): a tangent-space NORMAL_MAP's set (its param row's first value)."""
+    code = self.code
+    if material is not None:
+      start, count = int(self.roots[material, ROOT_CODE]), int(self.roots[material, ROOT_NCODE])
+      code = code[start : start + count]
+    tangent = (code[:, CODE_OP] == Op.NORMAL_MAP) & (code[:, CODE_MODE] & 0xFFFF == ENUMS["normal_map.space"]["TANGENT"])
+    return frozenset(int(self.params[int(row[CODE_PARAM]), 0]) for row in code[tangent])
 
   def bump_off(self, known: Mapping[int, np.ndarray], bindings: Mapping[Binding, int]) -> bool:
     """Whether the bump of a leaf with `bindings` (`leaf_bindings`) is off: a STRENGTH or DISTANCE
