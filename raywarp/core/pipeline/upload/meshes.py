@@ -409,15 +409,20 @@ def _corner_rows(
 
 
 def _index_table(
-  index: Rows[np.int32, 3], face: Rows[np.int32, 3], face_wp: wp.array[wp.vec3i, [int]], uploaded: Uploaded
+  index: Rows[np.int32, 3],
+  face: Rows[np.int32, 3],
+  face_wp: wp.array[wp.vec3i, [int]],
+  uploaded: Uploaded,
+  *,
+  share: bool = True,
 ) -> wp.array[wp.vec3i, [int]]:
   """Device table of a per-corner index (normals, UVs, colors): `face_wp` itself when equal to
-  `face` (`uploaded`: the (host, device) pairs of the new tables).
+  `face` and `share` (`uploaded`: the (host, device) pairs of the new tables).
 
   One index buffer serves every attribute in glTF and USD meshes, usually (a table of a second UV
-  set is longer than `face`: always its own).
+  set is longer than `face`: always its own; with writable meshes, whose triangles change, too).
   """
-  if np.array_equal(index, face):
+  if share and np.array_equal(index, face):
     return face_wp
   table: wp.array[wp.vec3i, [int]] = wp.array(index, dtype=wp.vec3i, device=face_wp.device)
   uploaded.append((index, table, None))
@@ -451,12 +456,15 @@ def register_digests(uploaded: Uploaded) -> None:
 
 
 def core_meshes(
-  scene: Scene, used: Column[np.int64], *, second_set: bool, report: LoadReport, device: wp.Device
+  scene: Scene, used: Column[np.int64], *, second_set: bool, report: LoadReport, device: wp.Device, writable: bool = False
 ) -> tuple[Meshes, Uploaded]:
   """(core `Meshes` of host meshes `used` (core mesh k = host mesh used[k]) over the host pools,
   the (host, device, digest) tuples of its vertex and corner tables for `register_digests`).
 
   `second_set`: an instance reads a second UV set: its corner rows follow the first set's.
+  `writable`: the scene has writable meshes (`upload/writable.py`): every corner table is its own
+  (a write of their triangles leaves the corner rows). The registered digests then identify the
+  static meshes' content: what the bakes read (they leave the writable meshes' instances out).
   """
   hm = scene.meshes
   raw_digests = scene.meta.get("mesh_digests")
@@ -522,8 +530,8 @@ def core_meshes(
     vert=table(np.ascontiguousarray(hm.points, np.float32).reshape(-1, 3), wp.vec3, "points"),
     normal=table(packed_normals, wp.uint32),
     face=face_wp,
-    facenormal=_index_table(facenormal, face, face_wp, uploaded),
-    facetexcoord=_index_table(facetexcoord, face, face_wp, uploaded),
+    facenormal=_index_table(facenormal, face, face_wp, uploaded, share=not writable),
+    facetexcoord=_index_table(facetexcoord, face, face_wp, uploaded, share=not writable),
     texcoord=table(packed_uvs, wp.vec2s),
     texcoord_adr=column(texcoord_adr),
     points=points,
@@ -533,7 +541,7 @@ def core_meshes(
     hfield_bvh_id=wp.zeros(0, dtype=wp.uint64, device=device),
     hfield_bounds_size=wp.zeros(0, dtype=wp.vec3, device=device),
     coloradr=column(coloradr),
-    facecolor=_index_table(facecolor, face, face_wp, uploaded),
+    facecolor=_index_table(facecolor, face, face_wp, uploaded, share=not writable),
     color=table(colors if colored else colors[-1:], wp.vec4),
     init_adr=adr,
   ), uploaded
@@ -763,14 +771,16 @@ def _uv_bucket(uvs: np.ndarray, adr: int, num: int) -> tuple[int, int]:
   return (int(np.floor(np.log2(max(span, 1.0)))), int(np.floor(np.log2(max(center, 1.0)))))
 
 
-def morton_reorder_meshes(scene: Scene, *, min_tris: int = MORTON_MIN_TRIS, report: LoadReport) -> Scene:
+def morton_reorder_meshes(
+  scene: Scene, *, min_tris: int = MORTON_MIN_TRIS, report: LoadReport, skip: frozenset[int] = frozenset()
+) -> Scene:
   """Bit-exact 30-bit Morton Z-order triangle and first-use vertex reordering for static meshes
-  with at least `min_tris` triangles.
+  with at least `min_tris` triangles but the meshes `skip` (writable meshes keep their order).
 
   Preserves exact geometry, winding, vertex counts, per-mesh pool addresses, and 1:1 attribute
   index sharing (`_index_table`), improving L1/L2 cache locality during BVH/GAS build and shading.
   """
-  reordered, count = geometry.morton_reorder_table(scene.meshes, min_tris=min_tris)
+  reordered, count = geometry.morton_reorder_table(scene.meshes, min_tris=min_tris, skip=skip)
   if not count:
     return scene
   report.count("gpu.meshes_morton_reordered", count)
@@ -792,8 +802,10 @@ def _merge_groups(
   scene: Scene,
   inst_ll: list[Json] | None,
   inst_sl: list[Json] | None,
+  keep: frozenset[int],
 ) -> list[list[int]]:
-  """Partitions eligible static rigid mesh instances into mergeable chunks of size >= 2."""
+  """Partitions eligible static rigid mesh instances (not of the meshes `keep`) into mergeable
+  chunks of size >= 2."""
   inst, hm, mats = scene.instances, scene.meshes, scene.materials
   n, nmat = len(inst), len(mats)
   kind = np.asarray(inst.kind, np.int64)
@@ -814,7 +826,7 @@ def _merge_groups(
   groups: dict[tuple[object, ...], list[int]] = {}
   for i in range(n):
     m = int(mesh_col[i])
-    if kind[i] != int(InstanceKind.MESH) or not (0 <= m < len(hm)) or tri_num[m] <= 0 or vert_num[m] <= 0:
+    if kind[i] != int(InstanceKind.MESH) or not (0 <= m < len(hm)) or tri_num[m] <= 0 or vert_num[m] <= 0 or m in keep:
       continue
     if (flags_col[i] & int(InstanceFlags.VISIBLE)) == 0 or i in panel_instances:
       continue
@@ -1064,7 +1076,7 @@ def _compact_instances(
   return new_instances, new_lights, new_meta
 
 
-def merge_static_meshes(scene: Scene, *, report: LoadReport) -> Scene:
+def merge_static_meshes(scene: Scene, *, report: LoadReport, keep: frozenset[int] = frozenset()) -> Scene:
   """Bit-exact Tier A static rigid mesh merging at upload time (`SceneOptions.merge_static_meshes`).
 
   Groups visible, non-panel, opaque/mask non-transmissive static rigid triangle-mesh instances that
@@ -1074,13 +1086,15 @@ def merge_static_meshes(scene: Scene, *, report: LoadReport) -> Scene:
   for negative-determinant mirrors), and compacts the host mesh pools so zero dead geometry is
   uploaded. Unmerged instances (primitives, hidden, blended/transmissive, panel lights, singletons)
   stay untouched and `Lights.instance` / `meta["light_linking"]` indices are remapped cleanly.
+  The meshes `keep` (writable meshes) are neither merged nor dropped: their rows are renumbered
+  like every kept mesh's, in `meta["dynamic_meshes"]` too.
   """
   inst, hm = scene.instances, scene.meshes
   n = len(inst)
   if n < 2 or len(hm) == 0:
     return scene
   inst_ll, inst_sl = _light_link_lists(scene)
-  chunks = _merge_groups(scene, inst_ll, inst_sl)
+  chunks = _merge_groups(scene, inst_ll, inst_sl, keep)
   if not chunks:
     return scene
 
@@ -1090,7 +1104,7 @@ def merge_static_meshes(scene: Scene, *, report: LoadReport) -> Scene:
   xform_col = np.asarray(inst.xform, np.float64).reshape(n, 3, 4)
   kept_insts = [i for i in range(n) if i not in merged_set]
   kept_mesh_ids = sorted(
-    {int(mesh_col[i]) for i in kept_insts if kind[i] == int(InstanceKind.MESH) and 0 <= mesh_col[i] < len(hm)}
+    {int(mesh_col[i]) for i in kept_insts if kind[i] == int(InstanceKind.MESH) and 0 <= mesh_col[i] < len(hm)} | keep
   )
 
   # Pre-compute exact output pool sizes and check int32 bounds before allocating.
@@ -1127,6 +1141,11 @@ def merge_static_meshes(scene: Scene, *, report: LoadReport) -> Scene:
     scene, kept_insts, chunks, old_mesh_to_new, chunk_mesh_ids, inst_ll, inst_sl
   )
   new_meta = {k: v for k, v in new_meta.items() if k not in ("morton_reordered", "mesh_digests", "mesh_radii")}
+  if keep:
+    new_meta["dynamic_meshes"] = [
+      {**d, "meshes": [old_mesh_to_new[int(m)] for m in d["meshes"]]}  # type: ignore[index, union-attr]
+      for d in scene.meta["dynamic_meshes"]  # type: ignore[union-attr]
+    ]
   report.count("gpu.instances_merged", len(merged_set) - len(chunks))
   report.count("gpu.meshes_merged", len(chunks))
   return dataclasses.replace(

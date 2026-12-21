@@ -290,8 +290,9 @@ def _extract_host_mesh(hm: HostMeshes, h: int) -> OptimizedMesh:
   )
 
 
-def apply_mesh_lod(scene: Scene, lod: MeshLod, report: LoadReport) -> Scene:
-  """Returns `scene` with every host mesh processed by `optimize_mesh(m, lod)`."""
+def apply_mesh_lod(scene: Scene, lod: MeshLod, report: LoadReport, *, skip: frozenset[int] = frozenset()) -> Scene:
+  """Returns `scene` with every host mesh but the meshes `skip` (writable meshes, kept as they
+  are) processed by `optimize_mesh(m, lod)`."""
   hm = scene.meshes
   nmesh = len(hm)
   if nmesh == 0:
@@ -315,7 +316,7 @@ def apply_mesh_lod(scene: Scene, lod: MeshLod, report: LoadReport) -> Scene:
   for h in range(nmesh):
     raw = _extract_host_mesh(hm, h)
     tris_before += len(raw.tris)
-    opt = optimize_mesh(raw, lod)
+    opt = raw if h in skip else optimize_mesh(raw, lod)
     tris_after += len(opt.tris)
 
     nv, nt = len(opt.points), len(opt.tris)

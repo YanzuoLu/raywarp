@@ -33,10 +33,11 @@ from raywarp.scene.lighting import checks as light_checks
 from raywarp.scene.model import checks, geometry, lights, rayw
 from raywarp.scene.model.lights import Cameras, Environments, Lights
 from raywarp.scene.model.material import Displacement, Material, OpenPbrExtras
+from raywarp.scene.model.mesh_update import MeshCapacity, MeshUpdate, dynamic_parts, encode_parts, materials_of
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.table import record_columns
-from raywarp.scene.model.tables import Images, MaterialExtras, Materials, Textures, texel_digest
+from raywarp.scene.model.tables import Images, Instances, MaterialExtras, Materials, Textures, texel_digest
 from raywarp.scene.model.types import (
   NO_MATERIAL,
   NO_MESH,
@@ -93,6 +94,8 @@ class SceneBuilder:
     self._light_bodies: list[int] = []  # `Instances.bodies` index of each light's body (-1: static)
     self._envs: list[lights.EnvironmentLight] = []
     self._cameras: list[tuple[str, Camera]] = []
+    # The writable meshes (`add_dynamic_mesh`), as `scene.meta["dynamic_meshes"]` stores them.
+    self._dynamic: list[dict[str, Json]] = []
 
   # Meshes ---------------------------------------------------------------------------------------
 
@@ -134,6 +137,58 @@ class SceneBuilder:
     if nparts < 1:
       raise ValueError(f"add_mesh_parts: nparts must be at least 1, got {nparts}")
     return self._meshes.add(points, tris, attributes, report=self.report, tri_part=tri_part, nparts=nparts)
+
+  def add_dynamic_mesh(
+    self, asset: int, initial: MeshUpdate, *, materials: Sequence[int], capacity: MeshCapacity | None = None
+  ) -> dict[int, MeshId]:
+    """Declares writable mesh `asset` (`scene.model.mesh_update`), starting from `initial`;
+    returns material row -> mesh id, one mesh (sub-slot) per row of `materials`.
+
+    A Renderer rewrites the asset each frame (`Renderer.update_meshes`): every sub-slot holds the
+    asset's triangles of its material, in their order, and shares its vertex range. An instance
+    shows a sub-slot like any mesh (`add_instance("mesh", mesh=..., material=...)`, the sub-slot's
+    material); an empty sub-slot is never hit. Instances of one asset share its deformation; an
+    asset of the same content as another still keeps its own meshes. `capacity`: the asset's
+    largest geometry over the frames (its slots are sized once, updates beyond it fail); None:
+    the slots grow with the updates. The corner attributes of `initial` are the ones the asset
+    carries in every frame.
+
+    Raises:
+      ValueError: for an asset declared before or another than `initial.asset`, `initial` without
+        triangles, without materials for several declared ones, a triangle material outside
+        `materials`, or a `capacity` of another material count or below `initial`.
+    """
+    if not isinstance(initial, MeshUpdate):
+      raise TypeError(f"add_dynamic_mesh: initial must be a MeshUpdate, got {type(initial).__name__}")
+    rows = materials_of(materials)
+    if initial.asset != asset or any(d["asset"] == asset for d in self._dynamic):
+      raise ValueError(f"add_dynamic_mesh: asset {asset} is declared once, by its initial MeshUpdate (asset {initial.asset})")
+    if initial.triangles is None:
+      raise ValueError("add_dynamic_mesh: the initial MeshUpdate gives its triangles (an empty (0, 3) array: none)")
+    part = dynamic_parts(initial, rows, where="add_dynamic_mesh")
+    if capacity is not None:
+      counts = np.bincount(part, minlength=len(rows))
+      if (
+        len(capacity.triangles) != len(rows)
+        or capacity.vertices < len(initial.positions)
+        or any(int(c) > n for c, n in zip(counts, capacity.triangles, strict=True))
+      ):
+        raise ValueError(
+          f"add_dynamic_mesh: capacity {capacity} must give one triangle count per material {list(rows)} and "
+          f"hold the initial {len(initial.positions)} vertices and {counts.tolist()} triangles"
+        )
+    meshes = self._meshes.add_dynamic(initial, part, len(rows))
+    self._dynamic.append(
+      {
+        "asset": int(asset),
+        "materials": list(rows),
+        "meshes": [int(m) for m in meshes],
+        "attributes": sorted(initial.attributes()),
+        "parts": encode_parts(part),
+        "capacity": None if capacity is None else {"vertices": capacity.vertices, "triangles": list(capacity.triangles)},
+      }
+    )
+    return dict(zip(rows, meshes, strict=True))
 
   # Images, textures, materials ----------------------------------------------------------------
 
@@ -418,6 +473,9 @@ class SceneBuilder:
     tex = np.asarray(self._textures, dtype=np.int64).reshape(-1, 4)
     cameras = [c for _, c in self._cameras]
     instances = self._instances.table()
+    if self._dynamic:
+      self._check_dynamic(instances)
+      self.meta["dynamic_meshes"] = list(self._dynamic)
     with self.report.timer("build.displacement"):
       displacement.prepare(
         self._meshes,
@@ -443,11 +501,34 @@ class SceneBuilder:
       meta=self.meta,
     )
 
+  def _check_dynamic(self, instances: Instances) -> None:
+    """Checks the writable meshes against the scene: their materials exist, and no instance
+    displaces one (displacement refines a mesh once, at build).
+
+    Raises:
+      ValueError: for a declared material row beyond the materials or a displaced writable mesh.
+    """
+    nmat = len(self._materials)
+    writable = {m for d in self._dynamic for m in d["meshes"]}  # type: ignore[union-attr]
+    for d in self._dynamic:
+      rows = d["materials"]
+      if max(rows) >= nmat:  # type: ignore[arg-type]
+        raise ValueError(f"add_dynamic_mesh: asset {d['asset']} declares material rows {rows}, the scene has {nmat}")
+    mesh, mat = np.asarray(instances.mesh), np.asarray(instances.material)
+    for i in np.flatnonzero(np.isin(mesh, list(writable))).tolist():
+      m = int(mat[i])
+      spec = self._materials[m].displacement if 0 <= m < nmat else None
+      if spec is not None and spec.amount != 0.0:
+        raise ValueError(
+          f"instance {i}: writable mesh {int(mesh[i])} with displaced material {m}: displacement refines static meshes only"
+        )
+
   def _prepare_rayw_meshes(self, scene: Scene) -> Scene:
     """Runs Morton mesh reordering once and precomputes exact per-mesh bound radii and raw array
     digests into `self.meta` so warm `.rayw` uploads skip copying, sorting and rehashing."""
     with self.report.timer("build.morton_reorder"):
-      reordered, n_morton = geometry.morton_reorder_table(scene.meshes)
+      writable = frozenset(int(m) for d in self._dynamic for m in d["meshes"])  # type: ignore[union-attr]
+      reordered, n_morton = geometry.morton_reorder_table(scene.meshes, skip=writable)
     if n_morton:
       scene = dataclasses.replace(scene, meshes=reordered)
       self.report.count("build.meshes_morton_reordered", n_morton)

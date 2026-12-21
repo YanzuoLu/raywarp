@@ -218,9 +218,12 @@ class OptixBackend:
 def _unsupported(scene: GpuScene) -> str | None:
   """None if the OptiX backend can trace the scene's rendered geometry, else what it cannot: dim-1
   deformables (segments; surfaces are triangle GASes, `dynamic.py`); rendered instances unseen by
-  the camera (`types.NO_CAMERA`: its camera rays do not pass them, the software traversal's do)."""
+  the camera (`types.NO_CAMERA`: its camera rays do not pass them, the software traversal's do);
+  writable meshes (their BLASes are the software traversal's, `gpu_scene/dynamic_meshes.py`)."""
   if any(int(d) == 1 for d in scene.deformables.dim):
     return "dim-1 flex geometry"
   if np.any(camera_free(scene)[scene.rendered]):
     return "instances unseen by the camera (InstanceFlags without PRIMARY_VISIBLE)"
+  if scene.meshes.writable is not None:
+    return "writable meshes"
   return None

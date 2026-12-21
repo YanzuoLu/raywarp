@@ -34,13 +34,15 @@ def _caps(arch: int, *, optix: bool) -> DeviceCaps:
   return caps
 
 
-def _scene(*shape_types: ShapeType, flex: tuple[int, ...] = ()) -> GpuScene:
-  """What `scene_reason` reads of a GpuScene: its shape types and deformable dimensions."""
+def _scene(*shape_types: ShapeType, flex: tuple[int, ...] = (), writable: bool = False) -> GpuScene:
+  """What `scene_reason` reads of a GpuScene: its shape types, deformable dimensions and whether
+  it has writable meshes."""
   return cast(
     "GpuScene",
     types.SimpleNamespace(
       capabilities=types.SimpleNamespace(shape_types=[int(t) for t in shape_types]),
       deformables=types.SimpleNamespace(count=len(flex), dim=list(flex)),
+      meshes=types.SimpleNamespace(writable=object() if writable else None),
     ),
   )
 
@@ -91,8 +93,9 @@ def test_auto_is_software_without_rt_cores(arch: int) -> None:
 
 
 def test_auto_takes_software_for_geometry_optix_cannot_trace() -> None:
-  """Dim-1 deformables (segments) are traced by the software backend only."""
+  """Dim-1 deformables (segments) and writable meshes are traced by the software backend only."""
   assert backend.select("auto", _scene(ShapeType.MESH, flex=(2, 1)), _caps(120, optix=True)).name == "software"
+  assert backend.select("auto", _scene(ShapeType.MESH, writable=True), _caps(120, optix=True)).name == "software"
 
 
 def test_auto_without_optix_still_renders_what_optix_would_not_trace() -> None:
@@ -111,6 +114,7 @@ def test_auto_on_an_rt_core_gpu_without_optix_raises() -> None:
   [
     (_scene(ShapeType.MESH), 0, False, "driver OptiX"),
     (_scene(ShapeType.MESH, flex=(1,)), 89, True, "dim-1 flex"),
+    (_scene(ShapeType.MESH, writable=True), 89, True, "writable meshes"),
   ],
 )
 def test_named_optix_that_cannot_render_raises(scene: GpuScene, arch: int, optix: bool, match: str) -> None:

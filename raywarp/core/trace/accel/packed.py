@@ -92,15 +92,18 @@ class PackedNodes:
     halves: (total, 4) the packed halves `addresses` point into (kept alive with them).
   """
 
-  def __init__(self, ids: wp.array[wp.uint64, [int]], *, meshes: bool) -> None:
-    """Allocates every tree's packed nodes (four halves per node) and packs them.
+  def __init__(
+    self, ids: wp.array[wp.uint64, [int]], *, meshes: bool, meta: np.ndarray[[int, int], np.dtype[np.int64]] | None = None
+  ) -> None:
+    """Allocates every tree's packed nodes (four halves per node) and packs them; `meta`: their
+    `mesh_meta` when known (one pass for many tables).
 
     Raises:
       RuntimeError: for a tree deeper than the traversal stacks hold (`nodes.STACK` levels): its
         queries would skip subtrees. Warp's builders stop splitting at that depth.
     """
     self.ids = ids
-    meta = _meta(_mesh_meta if meshes else _bvh_meta, ids)
+    meta = _meta(_mesh_meta if meshes else _bvh_meta, ids) if meta is None else meta
     depths = meta[:, 0]
     deepest = int(depths.max()) if len(depths) else 0
     if deepest > nodes.STACK:
@@ -133,6 +136,12 @@ class PackedNodes:
       wp.launch(self._pack, dim=(self.ids.shape[0], self._nodes), inputs=[self.ids, self.addresses], device=self.ids.device)
 
 
+def mesh_meta(ids: wp.array[wp.uint64, [int]]) -> np.ndarray[[int, int], np.dtype[np.int64]]:
+  """(n, 3) `(depth, max_nodes, num_items)` of the meshes `ids` (one launch and copy), what
+  `PackedNodes(..., meta=)` takes for tables of some of them."""
+  return _meta(_mesh_meta, ids)
+
+
 def _meta(
   kernel: Callable[[wp.array[wp.uint64, [int]], wp.array[wp.vec3i, [int]]], None], ids: wp.array[wp.uint64, [int]]
 ) -> np.ndarray[[int, int], np.dtype[np.int64]]:
@@ -153,6 +162,16 @@ _PACKED_LOCK: Final = threading.RLock()
 _PACKED: Final[
   weakref.WeakKeyDictionary[wp.array[wp.uint64, [int]], tuple[wp.array[wp.uint64, [int]], wp.array[wp.float32, [int, 4]]]]
 ] = weakref.WeakKeyDictionary()
+
+
+def adopt(
+  ids: wp.array[wp.uint64, [int]], addresses: wp.array[wp.uint64, [int]], halves: wp.array[wp.float32, [int, 4]]
+) -> None:
+  """Makes `addresses` the packed-node addresses `packed_nodes(ids)` gives for table `ids` (kept as
+  long as the table), `halves` the buffer they point into: a table whose rows its owner rewrites
+  (writable meshes, `gpu_scene/dynamic_meshes.py`) with those of trees it refreshes itself."""
+  with _PACKED_LOCK:
+    _PACKED[ids] = (addresses, halves)
 
 
 def packed_nodes(ids: wp.array[wp.uint64, [int]]) -> wp.array[wp.uint64, [int]]:

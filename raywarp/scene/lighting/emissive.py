@@ -559,9 +559,10 @@ def add_panel_lights(
   max_thickness: float = 0.02,
   min_fill: float = 0.9,
   offset: float = 2.0e-3,
+  skip: frozenset[int] = frozenset(),
 ) -> Scene:
   """`scene` plus rect / disk lights for the flat rectangles, disks and tubes of every emissive
-  instance.
+  instance but those of the meshes `skip` (writable meshes, whose shape changes).
 
   The fit is remembered on disk (`<cache dir>/emissive/panels-<key>.npz`: the added lights and
   the report entries) under the digest of everything it reads (`_fit_key`): the emissive
@@ -570,6 +571,8 @@ def add_panel_lights(
   """
   limits = _Limits(min_radiance=min_radiance, max_thickness=max_thickness, min_fill=min_fill, offset=offset)
   lit = _lit_instances(scene, min_radiance)
+  if skip:
+    lit = lit[~np.isin(np.asarray(scene.instances.mesh)[lit], list(skip))]
   root = cache_dir()
   path = None if root is None or not len(lit) else root / "emissive" / f"panels-{_fit_key(scene, lit, limits)}.npz"
   cached = None if path is None else _read_fit(path)

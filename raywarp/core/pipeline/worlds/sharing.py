@@ -351,13 +351,16 @@ def decide[S](
 
   `slots`: the scene's tables as resolved without a simulator state (scene tables, then the
   binding's model tables). `optics`: (ninstance,) the instances whose optics flags can differ
-  per world (`optics.switched_instances`; their non-plane ones per world).
+  per world (`optics.switched_instances`; their non-plane ones per world). The instances of a
+  writable mesh (`Meshes.writable_rows`) are the geometry group "deform": per world, their
+  geometry changing every update.
   """
   n = scene.ninstance
   names = instance_names(scene)
   spec = spec if spec is not None else PerWorld()
   dynamic = np.asarray(binding.dynamic(n), bool).reshape(n)
   groups = {g: match(names, p) for g, p in spec.geometry().items()}
+  groups["deform"] = _writable_instances(scene)
   rendered = np.zeros(n, bool)
   rendered[np.asarray(scene.rendered, np.int64)] = True
   per_world, plane = _per_world_mask(scene, dynamic=dynamic, groups=groups, slots=slots, rendered=rendered)
@@ -385,6 +388,17 @@ def decide[S](
     planes=planes,
     visible_slot=visible_slot,
   )
+
+
+def _writable_instances(scene: GpuScene) -> Mask[int]:
+  """(ninstance,) the instances that show a writable mesh (`Meshes.writable_rows`)."""
+  n = scene.ninstance
+  rows = scene.meshes.writable_rows()
+  if not rows or not n:
+    return np.zeros(n, bool)
+  types = host_copy(scene.instance_type)[:n]
+  mesh = np.asarray(host_copy(scene.tables["instance.mesh"]), np.int64).reshape(-1, n)
+  return (types == int(ShapeType.MESH)) & np.isin(mesh, list(rows)).any(axis=0)
 
 
 def _per_world_mask(

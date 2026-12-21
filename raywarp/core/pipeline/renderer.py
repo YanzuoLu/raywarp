@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Self, cast
 
 import numpy as np
+import numpy.typing as npt
 import warp as wp
 
 from raywarp._base import arguments
@@ -36,9 +37,12 @@ from raywarp.core.pipeline.debug import RendererDebug
 from raywarp.core.pipeline.frame import Frame
 from raywarp.core.pipeline.gpu_scene import binding as bind
 from raywarp.core.pipeline.gpu_scene.binding import SLOTS, Slots
+from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes, Manifest
 from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, GpuScene, shadow_casters
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
+from raywarp.core.pipeline.upload import build as upload_lib
+from raywarp.core.pipeline.upload import writable as writable_upload
 from raywarp.core.pipeline.warmup import CompileStatus
 from raywarp.core.pipeline.worlds import sharing
 from raywarp.core.pipeline.worlds.active import ActiveWorlds
@@ -62,7 +66,9 @@ from raywarp.core.trace import frame_structs, queries
 from raywarp.core.trace.context import FrameContext, RendererTables, SoftwareScene
 from raywarp.core.trace.rays import camera as camera_lib
 from raywarp.core.trace.software_backend import SoftwareBackend
+from raywarp.scene.model.mesh_update import MeshPeak, MeshUpdate, materials_of
 from raywarp.scene.model.scene import Scene
+from raywarp.scene.model.types import MeshId
 from raywarp.settings import FloatOutput, NormalOutput, Outputs, RenderSettings
 from raywarp.settings.fields import RENDER_ORDERS, exposure_from_ev100
 from raywarp.settings.outputs import internal_sqrt_hdr
@@ -134,6 +140,42 @@ _SIM_ARRAYS_CAP: Final = graph.CAPACITY
 module_hash.install()
 
 
+def _carry_textures(old: GpuScene, new: GpuScene) -> None:
+  """Makes `new` (`old` uploaded again with an asset added: the same materials) read `old`'s
+  textures: its texture tables (dynamic slots included) and dynamic texture bank, attached to
+  `new`; the textures uploaded again are dropped.
+
+  Raises:
+    RuntimeError: when `new` holds more textures than `old` (not the same materials).
+  """
+  if len(new.textures) > len(old.textures):
+    raise RuntimeError(f"register_mesh: the scene uploaded again has {len(new.textures)} textures, the old {len(old.textures)}")
+  new.textures, new.texture_array, new.tex_size, new.tex_layout = old.textures, old.texture_array, old.tex_size, old.tex_layout
+  new.texture_version = old.texture_version
+  bank = old.dynamic_textures
+  if bank is not None:
+    bank._scene = new  # noqa: SLF001  # the bank writes the scene's texture tables: now `new`'s
+    new.dynamic_textures = bank
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class _KeptState:
+  """What `Renderer.register_mesh` carries over to the renderer built again (host copies).
+
+  Attributes:
+    geometry: each writable asset's current geometry (complete updates); version: updates so far.
+    camera_pose: the free cameras' poses (None: no free camera).
+    overrides: declared per-world field -> its table.
+    outputs: the output arrays (bound again).
+  """
+
+  geometry: list[MeshUpdate]
+  version: int
+  camera_pose: np.ndarray | None
+  overrides: dict[str, np.ndarray]
+  outputs: dict[str, AnyDeviceArray]
+
+
 class Renderer[S](RendererControls[S]):
   """Renders nworld worlds x ncam cameras of a GpuScene.
 
@@ -189,8 +231,15 @@ class Renderer[S](RendererControls[S]):
     settings: RenderSettings | None = None,
     output_arrays: Mapping[str, AnyDeviceArray] | None = None,
     per_world: sharing.PerWorld | None = None,
+    dynamic_mesh_budget_bytes: int | None = None,
+    dynamic_mesh_peak: MeshPeak | None = None,
   ) -> None:
     """Builds the renderer's tables, resolves its Features once and starts compiling its kernels.
+
+    A scene with writable meshes (`SceneBuilder.add_dynamic_mesh`) is rewritten by this renderer
+    alone (`update_meshes`; another open renderer of the scene fails): its slots take at most
+    `dynamic_mesh_budget_bytes` device bytes (None: no bound), packed in pools of
+    `dynamic_mesh_peak` when the declared capacities exceed it (`gpu_scene/dynamic_meshes.py`).
 
     Raises:
       ValueError: for nworld or a resolution that is not an integer >= 1 (a bool, a float), a
@@ -207,6 +256,15 @@ class Renderer[S](RendererControls[S]):
     if not isinstance(scene, GpuScene):
       hint = ": upload it first (rw.upload(scene))" if isinstance(scene, Scene) else ""
       raise TypeError(f"scene must be a GpuScene, got {type(scene).__name__}{hint}")
+    if scene.meshes.writer() is not None:
+      raise ValueError(
+        "the scene's writable meshes are rewritten by another open Renderer: close it, or give this "
+        "Renderer a scene of its own (upload the host scene again)"
+      )
+    if dynamic_mesh_budget_bytes is not None:
+      dynamic_mesh_budget_bytes = arguments.check_int("dynamic_mesh_budget_bytes", dynamic_mesh_budget_bytes, low=0)
+    if dynamic_mesh_peak is not None and not isinstance(dynamic_mesh_peak, MeshPeak):
+      raise TypeError(f"dynamic_mesh_peak must be a MeshPeak, got {type(dynamic_mesh_peak).__name__}")
     nworld = arguments.check_int("nworld", nworld, low=1)
     width, height = arguments.check_resolution("resolution", resolution)
     if settings is not None and not isinstance(settings, RenderSettings):
@@ -230,6 +288,13 @@ class Renderer[S](RendererControls[S]):
     self._per_world_decl = per_world
     self._backend: TraceBackend = SoftwareBackend()
     self._closed = False
+    # The writable meshes this renderer rewrites (`update_meshes`; None: the scene has none), and
+    # the last centre frame they were updated for.
+    self._writable: DynamicMeshes | None = None
+    self._mesh_budget, self._mesh_peak = dynamic_mesh_budget_bytes, dynamic_mesh_peak
+    self._mesh_frame: int | None = None
+    # What `register_mesh` constructs the renderer again with.
+    self._construction = {"nworld": nworld, "resolution": resolution, "per_world": per_world}
     self._first_image_checked = False  # `first_image.check` ran (the first render outside a capture)
     self._baked = Baked()
     self._history: history_lib.History | None = None
@@ -295,7 +360,7 @@ class Renderer[S](RendererControls[S]):
     self._static_scene_poses = (
       (poses is None or poses.pos.shape[1] == 0)
       and not (self.per_world_fields & accel_fields)
-      and not any(self.layout.groups[g].any() for g in ("pose", "size", "mesh", "visible"))
+      and not any(self.layout.groups[g].any() for g in ("pose", "size", "mesh", "visible", "deform"))
       and not self.scene.binding.slots(None)
     )
     self._per_world_lights_or_env = any(f.startswith("light.") for f in self.per_world_fields) or (
@@ -314,6 +379,17 @@ class Renderer[S](RendererControls[S]):
       for slot, attr in _LIGHT_SLOT_ATTRS
     }
     try:
+      if scene.meshes.writable is not None:
+        self._writable = DynamicMeshes(
+          scene.meshes,
+          mesh_instances=scene.mesh_instances,
+          material_uv=scene.material_uv,
+          instance_mesh=np.asarray(host_copy(scene.tables["instance.mesh"])).reshape(-1)[: scene.ninstance],
+          budget=dynamic_mesh_budget_bytes,
+          peak=dynamic_mesh_peak,
+        )
+        rot = np.asarray(scene.init_pose.rot, np.float64).reshape(-1, 3, 3)
+        self._writable.bind_ray_floor(self._tables.ray_floor, np.cbrt(np.abs(np.linalg.det(rot))))
       self._configure()
       self._declare_per_world()
       self._start_compiles()
@@ -814,6 +890,7 @@ class Renderer[S](RendererControls[S]):
     carrier = self._build if self._relight is None else self._relight
     self._tables.prepare_diffuse(self.scene, enabled=self._build.diffuse_roughness or carrier.diffuse_roughness)
     self._tables.prepare_layers(self.scene, enabled=self._build.layered or carrier.layered)
+    self._bind_tangents()
     self._per_world.derived.specular_weight = self._build.specular_weight
     self._report_material_limits()
     backend = trace_backend.named(self.features.traversal)
@@ -1158,6 +1235,146 @@ class Renderer[S](RendererControls[S]):
     if self._history is not None:
       self._backend.prepare(self.context())  # after the background compiles
     self._reset_worlds(worlds)
+
+  def update_meshes(self, updates: Sequence[MeshUpdate], *, frame: int, sample: int = 0) -> None:
+    """Rewrites writable meshes (`scene.model.mesh_update`: one `MeshUpdate` per asset) for the
+    render of `frame` (`sample`: its sub-sample, 0: the frame itself) on the current stream, before
+    that render and outside a graph capture; an update of a repeated frame is applied as given.
+
+    The renders that follow see the new geometry in every world (`gpu_scene/dynamic_meshes.py`).
+    Changed geometry, a sub-sample or a frame that does not follow the last updated one restarts
+    the temporal history (`reset_history`): writable meshes report no motion.
+
+    Raises:
+      ValueError: for a scene without writable meshes, an asset not declared or given twice,
+        an invalid update, or one beyond a declared capacity or peak (before any write).
+      RuntimeError: after `close` or inside a graph capture.
+    """
+    self._check_open("update_meshes")
+    if self._writable is None:
+      raise ValueError("update_meshes: the scene has no writable meshes (SceneBuilder.add_dynamic_mesh)")
+    if self._in_capture or device_caps(self.device).capturing():
+      raise RuntimeError("update_meshes: call it before render, outside a graph capture")
+    frame = arguments.check_int("frame", frame, low=-(2**62))
+    sample = arguments.check_int("sample", sample, low=0)
+    relaid, dirty = self._writable.update(updates, frame=frame, sample=sample)
+    if relaid:
+      # The pools were allocated again: the BLAS tables and every struct and graph reading them.
+      self._changed()
+      self._bind_tangents()
+      self._backend.configure(self.context())
+    follows = sample == 0 and self._mesh_frame is not None and frame == self._mesh_frame + 1
+    if sample == 0:
+      self._mesh_frame = frame
+    if dirty or not follows:
+      self.reset_history()
+
+  def register_mesh(
+    self, initial: MeshUpdate, *, materials: Sequence[int], owner: int, pose: npt.ArrayLike
+  ) -> dict[int, MeshId]:
+    """Adds writable asset `initial.asset`, which the scene did not declare, outside any graph:
+    its sub-slots (one per row of `materials`, as `SceneBuilder.add_dynamic_mesh` declares them;
+    no capacity: they grow), one instance per sub-slot at `pose` ((4, 4) float32, named
+    `d<owner>_m<material>`, `owner` its owner in `mesh_manifest`); returns material row -> mesh
+    id, then rewritten by `update_meshes` like a declared asset.
+
+    The renderer is built again over the scene uploaded again with the asset (`GpuScene.source`):
+    after the enqueued frames end, it keeps the writable meshes' geometry, the free camera poses,
+    the declared per-world columns, the settings, the output arrays and the scene's textures (its
+    dynamic texture bank, attached to the new scene); its graphs are recorded again and its
+    temporal history restarts. `self.scene` is the new scene.
+
+    Raises:
+      ValueError: for a scene without writable meshes (none to add to), an asset declared
+        already, a material row beyond the scene's or an invalid update.
+      RuntimeError: after `close` or inside a graph capture.
+    """
+    self._check_open("register_mesh")
+    if self._writable is None or self.scene.source is None:
+      raise ValueError("register_mesh: a scene with writable meshes (SceneBuilder.add_dynamic_mesh) takes new ones")
+    if self._in_capture or device_caps(self.device).capturing():
+      raise RuntimeError("register_mesh: call it outside a graph capture")
+    if not isinstance(initial, MeshUpdate):
+      raise TypeError(f"register_mesh: initial must be a MeshUpdate, got {type(initial).__name__}")
+    matrix = np.asarray(pose, np.float32)
+    if matrix.shape != (4, 4) or not np.allclose(matrix[3], (0.0, 0.0, 0.0, 1.0)) or not np.isfinite(matrix).all():
+      raise ValueError(f"register_mesh: pose is a finite (4, 4) transform with last row (0, 0, 0, 1), got {matrix.tolist()}")
+    rows = materials_of(materials)
+    source = self.scene.source
+    host, ids = writable_upload.append_asset(source.scene, initial, materials=rows, owner=int(owner), xform=matrix[:3])
+    wp.synchronize_device(self.device)
+    kept = self._kept_state()
+    construction = {
+      **self._construction,
+      "cameras": list(self.cameras),
+      "settings": self.settings,
+      "output_arrays": kept.outputs,
+      "dynamic_mesh_budget_bytes": self._mesh_budget,
+      "dynamic_mesh_peak": self._mesh_peak,
+    }
+    frame = self._mesh_frame
+    self.close()
+    old = self.scene
+    scene = upload_lib.upload(host, self.device, binding=source.binding, options=source.options)  # type: ignore[arg-type]
+    _carry_textures(old, scene)
+    Renderer.__init__(self, scene, **construction)  # type: ignore[arg-type]
+    self._restore_state(kept)
+    self._mesh_frame = frame
+    return {m: MeshId(i) for m, i in ids.items()}
+
+  def _kept_state(self) -> _KeptState:
+    """Host copies of what `register_mesh` carries over (after the enqueued frames)."""
+    writable = self._writable
+    if writable is None:
+      raise RuntimeError("_kept_state: the scene has no writable meshes")
+    outputs = {
+      f.name: value for f in dataclasses.fields(self.outputs) if isinstance(value := getattr(self.outputs, f.name), wp.array)
+    }
+    return _KeptState(
+      geometry=writable.current_updates(),
+      version=writable.version,
+      camera_pose=host_copy(self._rig.free_pose) if self._rig.free_pose is not None else None,
+      overrides={field: host_copy(table) for field, table in self._per_world.overrides.items()},
+      outputs=outputs,
+    )
+
+  def _restore_state(self, kept: _KeptState) -> None:
+    """Writes back what `_kept_state` kept (the per-world columns of new instances: as declared)."""
+    if self._writable is None:
+      raise RuntimeError("_restore_state: the scene has no writable meshes")
+    self._writable.update(kept.geometry, frame=0, sample=0)
+    self._writable.version = kept.version + 1
+    if kept.camera_pose is not None and self._rig.free_pose is not None:
+      self._rig.free_pose.assign(kept.camera_pose)
+    for field, values in kept.overrides.items():
+      table = self._per_world.overrides.get(field)
+      if table is None:
+        continue
+      new = host_copy(table)
+      n = min(new.shape[-1], values.shape[-1])
+      new[..., :n] = values[..., :n]
+      table.assign(new)
+    self.reset_history()
+
+  def mesh_manifest(self) -> Manifest:
+    """The writable sub-slots as the last `update_meshes` left them: the update count, and per
+    sub-slot its asset, copy, material, mesh id, owner and the asset's triangle index of each of
+    its triangles (`dynamic_meshes.Manifest`).
+
+    Raises:
+      ValueError: for a scene without writable meshes.
+    """
+    if self._writable is None:
+      raise ValueError("mesh_manifest: the scene has no writable meshes")
+    return self._writable.manifest()
+
+  def _bind_tangents(self) -> None:
+    """Gives the writable meshes the vertex-tangent table of the layered lobes (when uploaded)."""
+    layers = self._tables.layers
+    if self._writable is not None and layers is not None:
+      tangents = self._writable.bind_tangents(layers[1])
+      if tangents is not layers[1]:
+        self._tables.layers = (layers[0], tangents, layers[2])
 
   def _upload_reset_mask(self, host_mask: np.ndarray[[int], np.dtype[np.bool_]]) -> wp.array[bool, [int]]:
     """Uploads a host `(nworld,)` bool mask into the reusable device reset mask buffer."""
@@ -2912,6 +3129,8 @@ class Renderer[S](RendererControls[S]):
     self._closed = True
     if self.device.is_cuda:
       wp.synchronize_device(self.device)
+    if self._writable is not None:
+      self._writable.close()
     self._changed()
     if self._graphs is not None:
       self._graphs.clear()
