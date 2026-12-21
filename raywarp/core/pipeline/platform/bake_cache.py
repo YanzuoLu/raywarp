@@ -133,6 +133,12 @@ def register_array[A: wp.array](array: A, digest: str) -> A:
   return array
 
 
+def registered(array: wp.array) -> str | None:
+  """The registered content digest of a device array (`register_array`), or None: what a copy of
+  the same content registers (writable mesh pools allocated again keep their static rows')."""
+  return _registered(array)
+
+
 def _registered(array: wp.array) -> str | None:
   """The registered content digest of a device array (`register_array`), or None."""
   with _arrays_lock:
