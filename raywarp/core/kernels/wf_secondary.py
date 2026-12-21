@@ -27,10 +27,11 @@ from raywarp.core.kernels.wf_common import (
   AOV_TRANSPARENT_EPS,
   BUDGET_MODE_CASTER,
   CL_FLAG_CAMERA,
+  CL_FLAG_SHADOW,
   CL_FLAG_UNCULLED,
   FLAG_SHIFT,
-  LAYER_FLAG_CAMERA,
   LAYER_FLAG_WRITE_OBS,
+  LAYER_KIND_SHIFT,
   SH_FLAG_BASE_REFL,
   SH_FLAG_DIRECT,
   SH_FLAG_INDIRECT,
@@ -69,6 +70,8 @@ from raywarp.core.kernels.wf_common import (
   _wf_track_inside,
   decode_vis_hit,
   fast_div,
+  flags_kind,
+  kind_flags,
   load_vis_raw,
   make_camera_dispatch,
   make_direct_shapers,
@@ -405,7 +408,7 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
       wf = lq_in.world_flags[i]
       worldid = wf & wp.static(WORLD_MASK)
       write_obs = ((wf >> wp.static(FLAG_SHIFT)) & wp.static(LAYER_FLAG_WRITE_OBS)) != 0
-      camera_ray = ((wf >> wp.static(FLAG_SHIFT)) & wp.static(LAYER_FLAG_CAMERA)) != 0
+      kind = flags_kind(wf >> wp.static(FLAG_SHIFT), wp.static(LAYER_KIND_SHIFT))
       dst = lq_in.dst_slot[i]
       origin = lq_in.origin[i]
       direction = lq_in.direction[i]
@@ -701,8 +704,9 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
             next_origin = point + opt_hit.normal * (offset_sign * ray_offset(point, offset_floor(geo, hit.instance_id)))
             next_inside = _wf_track_inside(geo, worldid, inside, hit, next_dir, next_medium)
             next_rem = wp.where(next_layers == p.max_layers, 0.0, max_dist - next_travelled)
-            next_flags = wp.where(write_obs, wp.static(LAYER_FLAG_WRITE_OBS), 0) | wp.where(
-              camera_ray and layer.keeps_camera(cover), wp.static(LAYER_FLAG_CAMERA), 0
+            next_kind = layer.continuation_kind(kind, cover, direction, next_dir, opt_hit.normal)
+            next_flags = wp.where(write_obs, wp.static(LAYER_FLAG_WRITE_OBS), 0) | kind_flags(
+              next_kind, wp.static(LAYER_KIND_SHIFT)
             )
             _push_layer_ray(
               lq_out,
@@ -1158,7 +1162,7 @@ def make_linked_shadow_init() -> wp.Kernel:
         st.vis[i] = wp.vec3(1.0)
         st.active[i] = 1
         st.last_inst[i] = wp.vec2i(-1, -1)
-        _push_closest_ray(cb, i, org, d, max_d, _pack_wf(worldid, wp.static(CL_FLAG_UNCULLED)), -1)
+        _push_closest_ray(cb, i, org, d, max_d, _pack_wf(worldid, wp.static(CL_FLAG_UNCULLED | CL_FLAG_SHADOW)), -1)
       else:
         st.active[i] = 0
         cb.ray0[i] = wp.vec4(0.0, 0.0, 0.0, -1.0)
@@ -1187,9 +1191,8 @@ def make_linked_shadow_emit() -> wp.Kernel:
     while i < n:
       if st.active[i] != 0 and st.remaining[i] > 0.0:
         worldid = sq.meta[i][0] & wp.static(WORLD_MASK)
-        _push_closest_ray(
-          cb, i, st.origin[i], st.direction[i], st.remaining[i], _pack_wf(worldid, wp.static(CL_FLAG_UNCULLED)), -1
-        )
+        flags = wp.static(CL_FLAG_UNCULLED | CL_FLAG_SHADOW)
+        _push_closest_ray(cb, i, st.origin[i], st.direction[i], st.remaining[i], _pack_wf(worldid, flags), -1)
       else:
         cb.ray0[i] = wp.vec4(0.0, 0.0, 0.0, -1.0)
       i += step

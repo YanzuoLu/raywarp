@@ -55,6 +55,7 @@ from raywarp.core.kernels.abi.rays import (
   Hit,
   SoftwareGeometry,
   no_hit,
+  ray_skip,
   software_geometry_type,
 )
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays, u32s
@@ -67,8 +68,8 @@ from raywarp.core.kernels.surface import coat_emission
 from raywarp.core.kernels.wf_common import (
   CAM_DISTORTION,
   CAM_PINHOLE,
-  CL_FLAG_CAMERA,
   CL_FLAG_UNCULLED,
+  CL_KIND_SHIFT,
   FLAG_SHIFT,
   SH_FLAG_BUDGET,
   SH_FLAG_DIRECT,
@@ -95,6 +96,7 @@ from raywarp.core.kernels.wf_common import (
   _finite_shadow_ray,
   _scatter_soft_shadow_hit,
   encode_vis_hit,
+  flags_kind,
 )
 from raywarp.core.kernels.wf_common import (
   wf_atomic_add_f32 as _atomic_add_f32,
@@ -464,7 +466,7 @@ def _make_closest_kernel(alpha_cutout: bool, world_optics: bool = False) -> wp.K
     stride: int,
   ):
     """Universal software batched closest-hit trace (grid-stride, honors `THIN_CULL`,
-    `CL_FLAG_UNCULLED` and `CL_FLAG_CAMERA`)."""
+    `CL_FLAG_UNCULLED` and the ray's kind, `flags_kind`)."""
     n = wp.min(cb.count[0], cb.capacity)
     step = wp.max(stride, 1)
     i = start_offset + wp.tid()
@@ -479,7 +481,7 @@ def _make_closest_kernel(alpha_cutout: bool, world_optics: bool = False) -> wp.K
         wf = cb.meta[i][0]
         worldid = wf & wp.static(WORLD_MASK)
         flags = (wf >> wp.static(FLAG_SHIFT)) & 0xFF
-        skip = wp.where((flags & wp.static(CL_FLAG_CAMERA)) != 0, wp.static(CAMERA_RAY), 0)
+        skip = ray_skip(flags_kind(flags, wp.static(CL_KIND_SHIFT)))
         if (flags & wp.static(CL_FLAG_UNCULLED)) != 0:
           hit = closest_unculled(geo, worldid, origin, direction, max_dist, skip)
         else:

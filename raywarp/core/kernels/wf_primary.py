@@ -15,7 +15,7 @@ import functools
 
 import warp as wp
 
-from raywarp._base.types import LayerFlag
+from raywarp._base.types import LayerFlag, RayVisibility
 from raywarp.core.kernels import first_hit, layer, surface
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.output_layout import (
@@ -48,8 +48,8 @@ from raywarp.core.kernels.display import inline_exposure, store_hdr, write_displ
 from raywarp.core.kernels.generic import concrete
 from raywarp.core.kernels.wf_common import (
   AOV_TRANSPARENT_EPS,
-  LAYER_FLAG_CAMERA,
   LAYER_FLAG_WRITE_OBS,
+  LAYER_KIND_SHIFT,
   SH_FLAG_BASE_REFL,
   SH_FLAG_DIRECT,
   SH_FLAG_INDIRECT,
@@ -80,6 +80,7 @@ from raywarp.core.kernels.wf_common import (
   decode_vis_hit,
   decode_vis_hit_raw,
   fast_div,
+  kind_flags,
   load_vis_raw,
   make_camera_dispatch,
   make_direct_shapers,
@@ -1186,8 +1187,9 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
       next_origin = point + opt_hit.normal * (offset_sign * ray_offset(point, offset_floor(geo, hit.instance_id)))
       inside = _wf_track_inside(geo, worldid, -1, hit, next_dir, next_medium)
       remaining = wp.where(counted == p.max_layers, 0.0, max_dist - hit.dist)
-      layer_flags = wp.where(obs_here and invisible_blend, wp.static(LAYER_FLAG_WRITE_OBS), 0) | wp.where(
-        layer.keeps_camera(cover), wp.static(LAYER_FLAG_CAMERA), 0
+      kind = layer.continuation_kind(wp.static(int(RayVisibility.CAMERA)), cover, direction, next_dir, opt_hit.normal)
+      layer_flags = wp.where(obs_here and invisible_blend, wp.static(LAYER_FLAG_WRITE_OBS), 0) | kind_flags(
+        kind, wp.static(LAYER_KIND_SHIFT)
       )
       _push_layer_ray(
         lq,

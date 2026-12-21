@@ -637,6 +637,20 @@ def ray_kind(
 
 
 @wp.func(inline=True)
+def ray_skip(
+  # In:
+  kind: int,
+) -> int:
+  """The `Ray.skip` of the rays of `RayVisibility` bit `kind` (0: a raw query), `ray_kind`'s
+  inverse."""
+  if kind == wp.static(int(RayVisibility.CAMERA)):
+    return wp.static(CAMERA_RAY)
+  if kind == wp.static(int(RayVisibility.SHADOW)):
+    return wp.static(SHADOW_RAY)
+  return kind << 2
+
+
+@wp.func(inline=True)
 @device_generic
 def ray_visible[G: GeometryFields](
   # In:

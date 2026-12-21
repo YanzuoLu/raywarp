@@ -15,7 +15,7 @@ from typing import Final, cast
 import warp as wp
 
 from raywarp._base.types import MAXVAL as MJ_MAXVAL
-from raywarp._base.types import MEDIUM_IOR, ROW_MEDIUM, ShapeType, TexRole
+from raywarp._base.types import MEDIUM_IOR, ROW_MEDIUM, RayVisibility, ShapeType, TexRole
 from raywarp.core.kernels import first_hit, layer, lighting, reflections
 from raywarp.core.kernels.abi import structs, toggles
 from raywarp.core.kernels.abi.features import LIGHT_FORM_GENERAL, PLANES_SOME, RUNTIME_LIGHTS, Features
@@ -99,17 +99,27 @@ SH_FLAG_TINTED: Final = 1 << 5  # preserve RGB shadow transmittance (else graysc
 SH_FLAG_BASE_REFL: Final = 1 << 6  # primary base glossy reflection (records hit distance for SVGF)
 SH_FLAG_SOFT: Final = 1 << 7  # penumbra filter soft-shadow ray (scatters soft_accum/pen/state)
 
-# Closest-batch ray flags in upper bits of `ClosestBatch.meta[i][0]`: back faces not culled; a
-# camera ray (its continuation through coverage layers: `rays.CAMERA_RAY`, `layer.keeps_camera`),
-# which passes the instances unseen by the camera.
+# A ray's kind in the ray flags: its `RayVisibility` bit as a KIND_BITS wide index (0: a raw
+# geometry query, else 1 + the bit's position; `kind_flags`), which decides the instances it
+# passes (`rays.ray_skip`). A kind field is read whole (`flags_kind`): indices share bits.
+KIND_BITS: Final = 3
+KIND_MASK: Final = (1 << KIND_BITS) - 1
+# Closest-batch ray flags in upper bits of `ClosestBatch.meta[i][0]`: back faces not culled; the
+# ray's kind at CL_KIND_SHIFT: `CL_FLAG_CAMERA` a camera ray (also its continuation through
+# coverage layers, `layer.continuation_kind`), `CL_FLAG_SHADOW` a shadow ray, `CL_FLAG_DIFFUSE` a
+# probe ray, `CL_FLAG_GLOSSY` a reflection ray.
 CL_FLAG_UNCULLED: Final = 1 << 0
-CL_FLAG_CAMERA: Final = 1 << 1
+CL_KIND_SHIFT: Final = 1
+CL_FLAG_CAMERA: Final = int(RayVisibility.CAMERA).bit_length() << CL_KIND_SHIFT
+CL_FLAG_SHADOW: Final = int(RayVisibility.SHADOW).bit_length() << CL_KIND_SHIFT
+CL_FLAG_DIFFUSE: Final = int(RayVisibility.DIFFUSE).bit_length() << CL_KIND_SHIFT
+CL_FLAG_GLOSSY: Final = int(RayVisibility.GLOSSY).bit_length() << CL_KIND_SHIFT
 # LayerQueue ray flags in upper bits of `LayerQueue.world_flags[i]`: primary hit was a completely
 # transparent non-transmissive `AlphaMode.BLEND` texel (`opacity <= AOV_TRANSPARENT_EPS`), so the
-# first visible layer behind it writes depth / normal / seg / surface AOVs; the layer ray is still
-# a camera ray (`CL_FLAG_CAMERA`).
+# first visible layer behind it writes depth / normal / seg / surface AOVs; and the layer ray's
+# kind at LAYER_KIND_SHIFT.
 LAYER_FLAG_WRITE_OBS: Final = 1 << 0
-LAYER_FLAG_CAMERA: Final = 1 << 1
+LAYER_KIND_SHIFT: Final = 3
 AOV_TRANSPARENT_EPS: Final = 1.0e-3
 
 # Runtime trace flags for `ThinLaunchParams.trace_flags`.
@@ -1107,6 +1117,28 @@ def _pack_wf(worldid: int, flags: int) -> int:
 
 
 @wp.func(inline=True)
+def kind_flags(kind: int, shift: int) -> int:
+  """The kind field at `shift` (`CL_KIND_SHIFT`, `LAYER_KIND_SHIFT`) of a ray of `RayVisibility`
+  bit `kind` (0: a raw query): the bit's index, 1 + its position."""
+  index = int(0)
+  bit = kind
+  while bit != 0:
+    index += 1
+    bit = bit >> 1
+  return index << shift
+
+
+@wp.func(inline=True)
+def flags_kind(flags: int, shift: int) -> int:
+  """The `RayVisibility` bit of a ray of flags `flags`, its whole kind field at `shift` (0: a raw
+  query; `kind_flags`)."""
+  index = (flags >> shift) & wp.static(KIND_MASK)
+  if index == 0:
+    return 0
+  return 1 << (index - 1)
+
+
+@wp.func(inline=True)
 def _store_shadow_slot(
   # Out:
   sq: ShadowBatch,
@@ -1286,10 +1318,11 @@ def _push_reflect_ray(
   pixel_seed: int,
   stream: int,
 ):
-  """Appends one glossy/clearcoat reflection ray to `ReflectQueue` and `ClosestBatch`."""
+  """Appends one glossy/clearcoat reflection ray (`RayVisibility.GLOSSY`) to `ReflectQueue` and
+  `ClosestBatch`."""
   idx = warp_atomic_alloc(rq.count)
   if idx < rq.capacity and idx < cb.capacity:
-    _push_closest_ray(cb, idx, origin, direction, float(MJ_MAXVAL), _pack_wf(worldid, 0), -1)
+    _push_closest_ray(cb, idx, origin, direction, float(MJ_MAXVAL), _pack_wf(worldid, wp.static(CL_FLAG_GLOSSY)), -1)
     rq.weight[idx] = weight
     rq.unoccluded[idx] = unoccluded
     rq.cone_spread[idx] = wp.vec2(footprint, spread)
@@ -1370,10 +1403,10 @@ def _push_layer_ray(
   flags: int = 0,
 ):
   """Appends one translucent continuation layer to `LayerQueue` and `ClosestBatch` (`flags`:
-  `LAYER_FLAG_*`; a camera ray's, `LAYER_FLAG_CAMERA`, traced as one, `CL_FLAG_CAMERA`)."""
+  `LAYER_FLAG_*` and the ray's kind at `LAYER_KIND_SHIFT`, which it is traced as)."""
   idx = warp_atomic_alloc(lq.count)
   if idx < lq.capacity and idx < cb.capacity:
-    trace_flags = wp.where((flags & wp.static(LAYER_FLAG_CAMERA)) != 0, wp.static(CL_FLAG_CAMERA), 0)
+    trace_flags = kind_flags(flags_kind(flags, wp.static(LAYER_KIND_SHIFT)), wp.static(CL_KIND_SHIFT))
     _push_closest_ray(cb, idx, origin, direction, remaining, _pack_wf(worldid, trace_flags), inside)
     lq.origin[idx] = origin
     lq.direction[idx] = direction

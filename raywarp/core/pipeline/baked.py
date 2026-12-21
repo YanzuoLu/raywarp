@@ -1215,7 +1215,7 @@ def _see_through_dynamic(frame: Frame, dynamic: np.ndarray[[int], np.dtype[np.bo
 
 def _dynamic(layout: Layout) -> np.ndarray[[int], np.dtype[np.bool_]]:
   """(ninstance,) the instances the binding moves or `PerWorld` declares (pose, size, mesh,
-  visibility)."""
+  visibility, ray visibility)."""
   out = np.asarray(layout.dynamic, bool).copy()
   for mask in layout.groups.values():
     out |= np.asarray(mask, bool)

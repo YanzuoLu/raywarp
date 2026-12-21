@@ -24,7 +24,7 @@ from typing import Final
 import warp as wp
 
 from raywarp._base.types import MAXVAL as MJ_MAXVAL
-from raywarp._base.types import MEDIUM_IOR, ROW_MEDIUM, RenderOrder, ShapeType
+from raywarp._base.types import MEDIUM_IOR, ROW_MEDIUM, RayVisibility, RenderOrder, ShapeType
 from raywarp.core.kernels import ambient, first_hit, layer, lighting, reflections
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
@@ -38,6 +38,7 @@ from raywarp.core.kernels.abi.output_layout import (
 from raywarp.core.kernels.abi.rays import (
   CAMERA_RAY,
   FLEX_HIT,
+  GLOSSY_RAY,
   SHADOW_RAY,
   UNBOUNDED_SHADOW_DIST,
   Hit,
@@ -46,6 +47,7 @@ from raywarp.core.kernels.abi.rays import (
   no_hit,
   offset_floor,
   ray_offset,
+  ray_skip,
 )
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays, u32s
 from raywarp.core.kernels.abi.tables import emission_radiance, exposure_at
@@ -2238,8 +2240,8 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
     prim_normal: wp.vec3,
     head_dir: wp.vec3,
   ) -> wp.vec3:
-    """Traces and shades one reflection ray."""
-    hit = closest(geo, worldid, refl_org, refl_dir, float(MJ_MAXVAL))
+    """Traces and shades one reflection ray (`GLOSSY_RAY`)."""
+    hit = closest(geo, worldid, refl_org, refl_dir, float(MJ_MAXVAL), wp.static(GLOSSY_RAY))
     if hit.instance_id == -1:
       return open_rgb
     p = env.params
@@ -2659,8 +2661,8 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     covered = float(0.0)
 
     cur_rem = max_dist
-    # A camera ray until a layer transmits it (`layer.keeps_camera`).
-    cur_skip = int(wp.static(CAMERA_RAY))
+    # A camera ray until a layer transmits or reflects it (`layer.continuation_kind`).
+    cur_kind = int(wp.static(int(RayVisibility.CAMERA)))
     travelled = float(0.0)
     throughput = float(1.0)
     tint = wp.vec3(1.0)
@@ -2679,7 +2681,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       if cur_rem <= 0.0:
         hit = no_hit(0.0)
       else:
-        hit = closest(geo, worldid, cur_org, cur_dir, cur_rem, cur_skip)
+        hit = closest(geo, worldid, cur_org, cur_dir, cur_rem, ray_skip(cur_kind))
 
       if not is_multi and layer_idx == 0:
         _sw_store_primary_vis(cams, disp, worldid, adr, hit)
@@ -2825,7 +2827,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       next_inside_l = inside
       next_layers_l = layers_done
       next_medium_l = medium
-      next_skip_l = wp.where(layer.keeps_camera(cover), cur_skip, 0)
+      next_kind_l = layer.continuation_kind(cur_kind, cover, cur_dir, ndir, hit.normal)
 
       if not layer.throughput_below_min(nt, ntint):
         if layer_idx + 1 < max_iters:
@@ -2997,7 +2999,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       cur_org = next_org
       cur_dir = next_dir_l
       cur_rem = next_rem_l
-      cur_skip = next_skip_l
+      cur_kind = next_kind_l
       travelled = next_trav_l
       throughput = next_t_l
       tint = next_tint_l

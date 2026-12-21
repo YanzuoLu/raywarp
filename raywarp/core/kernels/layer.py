@@ -9,7 +9,7 @@ from typing import Final
 
 import warp as wp
 
-from raywarp._base.types import CLOSED_PANE, DEFAULT_MATERIAL_PARAMS, MEDIUM_IOR, ROW_MEDIUM
+from raywarp._base.types import CLOSED_PANE, DEFAULT_MATERIAL_PARAMS, MEDIUM_IOR, ROW_MEDIUM, RayVisibility
 from raywarp.core.kernels.abi import rays, toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.rays import GeometryFields
@@ -607,16 +607,25 @@ def exit_solid_coverage[G: GeometryFields](
 
 
 @wp.func(inline=True)
-def keeps_camera(
+def continuation_kind(
   # In:
+  kind: int,
   cover: Coverage,
-) -> bool:
-  """Whether the continuation of a camera ray past a layer of coverage `cover` is still a camera ray
-  (`rays.CAMERA_RAY`), as Cycles types the ray events: the light a coverage layer lets through (an
-  alpha-blended or cut-out surface, a closed see-through pane) keeps the ray's type; the light a
-  transmissive layer passes (`Coverage.specular_only`: physical transmission, refracted or
-  straight) is transmitted light, which sees the instances unseen by the camera."""
-  return not cover.specular_only
+  direction: wp.vec3,
+  next_direction: wp.vec3,
+  normal: wp.vec3,
+) -> int:
+  """The `RayVisibility` bit of the continuation in `next_direction` of a ray of bit `kind` in
+  `direction` past a layer of coverage `cover` (`normal`: the layer's), as Cycles types the ray
+  events: the light a coverage layer lets through (an alpha-blended or cut-out surface, a closed
+  see-through pane) keeps the ray's kind; the light a transmissive layer
+  (`Coverage.specular_only`) passes, refracted or straight, is transmission, and the light it turns
+  back to the side the ray came from (total internal reflection) is glossy."""
+  if not cover.specular_only:
+    return kind
+  if wp.dot(next_direction, normal) * wp.dot(direction, normal) < 0.0:
+    return wp.static(int(RayVisibility.GLOSSY))
+  return wp.static(int(RayVisibility.TRANSMISSION))
 
 
 @wp.func
