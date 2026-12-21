@@ -606,6 +606,19 @@ def exit_solid_coverage[G: GeometryFields](
   return c
 
 
+@wp.func(inline=True)
+def keeps_camera(
+  # In:
+  cover: Coverage,
+) -> bool:
+  """Whether the continuation of a camera ray past a layer of coverage `cover` is still a camera ray
+  (`rays.CAMERA_RAY`), as Cycles types the ray events: the light a coverage layer lets through (an
+  alpha-blended or cut-out surface, a closed see-through pane) keeps the ray's type; the light a
+  transmissive layer passes (`Coverage.specular_only`: physical transmission, refracted or
+  straight) is transmitted light, which sees the instances unseen by the camera."""
+  return not cover.specular_only
+
+
 @wp.func
 def composite_transmissive(
   # In:

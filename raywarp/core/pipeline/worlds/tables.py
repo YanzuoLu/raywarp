@@ -26,7 +26,7 @@ from raywarp.core.pipeline.derive.fields import DERIVED_FIELDS, DERIVED_SLOTS, S
 from raywarp.core.pipeline.frame import Frame
 from raywarp.core.pipeline.gpu_scene import binding as bind
 from raywarp.core.pipeline.gpu_scene.binding import SLOTS
-from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_free
+from raywarp.core.pipeline.gpu_scene.gpu_scene import ray_bits
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.worlds import sharing
 from raywarp.core.pipeline.worlds.optics import OpticsTables, WorldOptics, every_closed, switched
@@ -565,7 +565,7 @@ class PerWorldTables:
     if inputs is not None:
       t.optics = WorldOptics(
         every_closed(scene, inputs),
-        shadow_free(scene),
+        ray_bits(scene),
         nworld,
         scene.ninstance,
         dev,

@@ -813,6 +813,8 @@ def _merge_groups(
   mat_col = np.asarray(inst.material, np.int64)
   flags_col = np.asarray(inst.flags, np.int64)
   label_col = np.asarray(inst.label, np.int64)
+  prim_col = np.asarray(inst.prim, np.int64)
+  segment_col = np.asarray(inst.segment, np.int64)
   body_col = np.asarray(inst.body, np.int64)
   color_col = np.asarray(inst.color, np.float32).reshape(n, 4)
   xform_col = np.asarray(inst.xform, np.float64).reshape(n, 3, 4)
@@ -845,6 +847,9 @@ def _merge_groups(
       color_col[i].tobytes(),
       int(flags_col[i]),
       int(label_col[i]),
+      # The source object and segment id: a merged instance keeps its first member's.
+      int(prim_col[i]),
+      int(segment_col[i]),
       int(body_col[i]),
       inst_ll[i] if (inst_ll is not None and i < len(inst_ll)) else None,
       inst_sl[i] if (inst_sl is not None and i < len(inst_sl)) else None,
@@ -1075,8 +1080,9 @@ def merge_static_meshes(scene: Scene, *, report: LoadReport, keep: frozenset[int
   """Bit-exact Tier A static rigid mesh merging at upload time (`SceneOptions.merge_static_meshes`).
 
   Groups visible, non-panel, opaque/mask non-transmissive static rigid triangle-mesh instances that
-  share identical `(material, color, flags, label, body, light_linking, attribute_presence,
-  uv_bucket)`, bakes each group's transforms into world-space triangles/normals (reversing winding
+  share identical `(material, color, flags, label, prim, segment, body, light_linking,
+  attribute_presence, uv_bucket)` (the parts of one source object with one segment id: a merge keeps
+  every object's identity), bakes each group's transforms into world-space triangles/normals (reversing winding
   for negative-determinant mirrors), and compacts the host mesh pools so zero dead geometry is
   uploaded. Unmerged instances (primitives, hidden, blended/transmissive, panel lights, singletons)
   stay untouched and `Lights.instance` / `meta["light_linking"]` indices are remapped cleanly.
