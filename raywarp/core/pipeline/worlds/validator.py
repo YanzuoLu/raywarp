@@ -205,6 +205,10 @@ class Validator:
     self.epoch = 0
     self._epoch = wp.zeros(1, dtype=wp.int32, device=self.device)
     self.flags = wp.zeros(1, dtype=wp.int32, device=self.device)
+    # What a check under a gate (`check(due=...)`) writes apart: its word and its copy of the active
+    # list's invalid flag, committed on the gate's frames only (`checks.commit_word`).
+    self._word = wp.zeros(1, dtype=wp.int32, device=self.device)
+    self._world_ids = wp.zeros(1, dtype=wp.int32, device=self.device)
     self.host = wp.zeros(1, dtype=wp.int32, device="cpu", pinned=device_caps(self.device).pinned)
     self._empty = _Empty(self.device)
     # The declared per-world tables checked for range (`PerWorldTables.ranges`).
@@ -221,6 +225,7 @@ class Validator:
     # list).
     self.world_ids: wp.array[wp.int32, [1]] | None = None
     self._renderer_launches: list[wp.Launch] | None = None
+    self._renderer_word: wp.array[wp.int32, [1]] | None = None  # the word they were recorded with
     # What frames check before the first `snap` (nothing shared moves): allocated here, so a steady
     # frame allocates and uploads nothing, also inside a captured CUDA graph.
     self._unshared = self._allocate(None)
@@ -327,10 +332,22 @@ class Validator:
     *,
     features: Features,
     instance_type: wp.array[int, [int]],
+    due: wp.array[int, [int]] | None = None,
   ) -> None:
-    """Enqueues the frame's checks and the copy of the word to pinned memory (no sync)."""
+    """Enqueues the frame's checks and the copy of the word to pinned memory (no sync).
+
+    `due`: a device gate (`cadence.Cadence.due`; None: none) for checks recorded in a graph that
+    replays them on every frame. They then write a word of their own and consume a copy of the
+    active list's invalid flag, both committed on the gate's frames only: on the others the word,
+    with any flag the host has not read yet, and the invalid flag keep their values (the word's
+    copy to pinned memory, which has no gate, copies it again)."""
     if not self.active():
       return
+    word = self.flags if due is None else self._word
+    world_ids = self.world_ids
+    if due is not None and world_ids is not None:
+      wp.copy(self._world_ids, world_ids)
+      world_ids = self._world_ids
     snap = self.snapshot if self.snapshot is not None else self._unshared
     npose = snap.npose if source is not None else 0
     nworld = max(
@@ -346,21 +363,26 @@ class Validator:
       int(frame.light_cast_shadow.shape[0]),
       int(self.camera_poses[0].shape[0]) if self.camera_poses is not None else 1,
     )
-    named = self._inputs(source, frame, snap=snap, npose=npose, instance_type=instance_type)
+    named = self._inputs(source, frame, snap=snap, npose=npose, instance_type=instance_type, world_ids=world_ids)
     inputs = [named[name] for name in VALIDATE_INPUTS]
     # The packed launch is reused while its inputs are the same objects (33 arguments: packing them
     # is most of the check's host cost).
     width = self._width(frame, snap, npose)
     use_block = nworld * width <= checks.VALIDATE_BLOCK_MAX_ITEMS
-    key = (use_block, nworld, width, *(id(a) if isinstance(a, wp.array) else a for a in inputs))
-    launch = self._recorded(key, (nworld, width), inputs, use_block=use_block)
+    key = (use_block, nworld, width, id(word), *(id(a) if isinstance(a, wp.array) else a for a in inputs))
+    launch = self._recorded(key, (nworld, width), inputs, use_block=use_block, word=word)
     if not use_block:
-      self.flags.zero_()
+      word.zero_()
     launch.launch()
     for c in self.checks:
-      c.enqueue(features, frame, self.flags)
-    for cmd in self._renderer_checks():
+      c.enqueue(features, frame, word)
+    for cmd in self._renderer_checks(word):
       cmd.launch()
+    if due is not None:
+      ids_out = self.world_ids if self.world_ids is not None else self._world_ids
+      wp.launch(
+        checks.commit_word, dim=1, inputs=[due, word, self._world_ids], outputs=[self.flags, ids_out], device=self.device
+      )
     wp.copy(self.host, self.flags)
 
   def prepare(self) -> None:
@@ -369,21 +391,23 @@ class Validator:
     body rejects)."""
     wp.load_module(checks.validate.module, device=self.device)
     wp.load_module(checks.validate_block.module, device=self.device)
+    wp.load_module(checks.commit_word.module, device=self.device)
     wp.load_module(cadence.tick.module, device=self.device)
-    self._renderer_checks()
+    self._renderer_checks(self.flags)
 
-  def _renderer_checks(self) -> list[wp.Launch]:
-    """The recorded launches of the per-world range checks (`ranges`; recorded once: `set_ranges`
-    invalidates them when their storage is rebound). Camera poses, invalid ray counts, active world
-    ids and shadow casters are fused into `checks.validate`."""
-    if self._renderer_launches is not None:
+  def _renderer_checks(self, word: wp.array[wp.int32, [1]]) -> list[wp.Launch]:
+    """The recorded launches of the per-world range checks (`ranges`) flagging `word` (recorded
+    once per word: `set_ranges` invalidates them when their storage is rebound). Camera poses,
+    invalid ray counts, active world ids and shadow casters are fused into `checks.validate`."""
+    if self._renderer_launches is not None and self._renderer_word is word:
       return self._renderer_launches
-    out, dev = [self.flags], self.device
+    out, dev = [word], self.device
     launches = [
       recorded(wp.launch(checks.check_range, dim=v.shape, inputs=[v, low, high], outputs=out, device=dev, record_cmd=True))
       for _, v, low, high in self.ranges
     ]
     self._renderer_launches = launches
+    self._renderer_word = word
     return launches
 
   def _width(self, frame: Frame, snap: Snapshot, npose: int) -> int:
@@ -406,9 +430,10 @@ class Validator:
     snap: Snapshot,
     npose: int,
     instance_type: wp.array[int, [int]],
+    world_ids: wp.array[wp.int32, [1]] | None,
   ) -> dict[str, object]:
     """The validation kernel's inputs by parameter name (`VALIDATE_INPUTS`: every parameter of
-    `validator_kernels.validate` before `flags`)."""
+    `validator_kernels.validate` before `flags`), with the invalid-id flag `world_ids` it checks."""
     w = self.watched
     e = self._empty
     rows_pos, rows_rot, transforms = self._source_arrays(source)
@@ -452,8 +477,8 @@ class Validator:
       "check_camera": self.camera_poses is not None,
       "invalid_rays": self.invalid_rays if self.invalid_rays is not None else e.count,
       "check_rays": self.invalid_rays is not None,
-      "world_ids": self.world_ids if self.world_ids is not None else e.count,
-      "check_world_ids": self.world_ids is not None,
+      "world_ids": world_ids if world_ids is not None else e.count,
+      "check_world_ids": world_ids is not None,
       "light_cast_shadow": frame.light_cast_shadow,
       "casters": self.casters if self.casters is not None else e.casters,
       "check_casters": check_casters,
@@ -461,9 +486,16 @@ class Validator:
     }
 
   def _recorded(
-    self, key: tuple[object, ...], dim: tuple[int, int], inputs: Sequence[object], *, use_block: bool
+    self,
+    key: tuple[object, ...],
+    dim: tuple[int, int],
+    inputs: Sequence[object],
+    *,
+    use_block: bool,
+    word: wp.array[wp.int32, [1]],
   ) -> wp.Launch:
-    """The recorded launch of the validation kernel for `inputs` (reused while `key` holds)."""
+    """The recorded launch of the validation kernel for `inputs` flagging `word` (reused while
+    `key` holds)."""
     if self._launch is not None and self._launch[0] == key:
       return self._launch[1]
     if use_block:
@@ -472,7 +504,7 @@ class Validator:
           checks.validate_block,
           dim=(1,),
           inputs=[dim[0], dim[1], *inputs],
-          outputs=[self.flags],
+          outputs=[word],
           block_dim=checks.VALIDATE_BLOCK,
           device=self.device,
           record_cmd=True,
@@ -480,7 +512,7 @@ class Validator:
       )
     else:
       cmd = recorded(
-        wp.launch(checks.validate, dim=dim, inputs=inputs, outputs=[self.flags], device=self.device, record_cmd=True)
+        wp.launch(checks.validate, dim=dim, inputs=inputs, outputs=[word], device=self.device, record_cmd=True)
       )
     self._launch = (key, cmd)
     return cmd
@@ -503,6 +535,7 @@ class Validator:
     self._unshared = None  # type: ignore[assignment]
     self._launch = None
     self._renderer_launches = None
+    self._renderer_word = None
     self.ranges = []
     self.invalid_rays = None
     self.camera_poses = None

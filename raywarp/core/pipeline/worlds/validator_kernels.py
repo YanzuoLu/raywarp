@@ -1,6 +1,7 @@
 """The GPU side of the per-frame validation (`validator.Validator`): the snapshot copy, the
 per-frame validation kernel and the renderer-owned checks, each setting its bit of one int32 flag
-word for the host (`Word`, `raise_flag`: `atomic_or`).
+word for the host (`Word`, `raise_flag`: `atomic_or`), and the gated commit of a check that ran
+off a device cadence (`commit_word`).
 """
 
 from __future__ import annotations
@@ -593,3 +594,22 @@ def check_range(
   x = values[w, m]
   if not (x >= low and x <= high):
     raise_flag(wp.int32(Word.DERIVED), flags)
+
+
+# Its own module: the module of the checks keeps upstream's kernels, and so its hash.
+@wp.kernel(module="unique", enable_backward=False)
+def commit_word(
+  # In:
+  due: wp.array1d[int],
+  word: wp.array1d[wp.int32],
+  world_ids: wp.array1d[wp.int32],
+  # Out:
+  flags: wp.array1d[wp.int32],
+  world_ids_out: wp.array1d[wp.int32],
+):
+  """On the frames the gate `due` opens, the word a check wrote apart (`word`) becomes the
+  validation word and the active list's invalid flag takes the check's copy of it (`world_ids`,
+  consumed by the check); on the others both keep their values."""
+  if due[0] != 0:
+    flags[0] = word[0]
+    world_ids_out[0] = world_ids[0]

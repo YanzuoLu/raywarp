@@ -218,6 +218,10 @@ class DeviceCaps:
     rt_cores: a GPU with ray-tracing cores (`has_rt_cores`): `traversal="auto"` traces with OptiX
       there and with the software traversal elsewhere (`trace.backend.select`).
     graphs: CUDA graph capture (`Renderer.capture`, `SensorCamera.capture`).
+    conditional_graphs: CUDA graphs with conditional nodes (`wp.capture_if`): Warp built with and
+      a driver of CUDA 12.4 or newer (`wp.is_conditional_graph_supported`). Without them a
+      captured frame records periodic work ungated by the host and each of its kernels reads the
+      device gate itself (`trace/accel/lbvh.py`, `worlds/watch.py`).
     pinned: page-locked host memory, so device -> host copies need no synchronisation.
     device_textures: textures are built on the device (sRGB decode and mip chain as kernels,
       device -> CUDA-array copies) and the texture unit decodes 8-bit sRGB color before filtering
@@ -236,6 +240,7 @@ class DeviceCaps:
   arch: int
   rt_cores: bool
   graphs: bool
+  conditional_graphs: bool = False
   pinned: bool
   device_textures: bool
   parallel_launch: bool
@@ -493,6 +498,7 @@ def _resolve(alias: str) -> DeviceCaps:
     arch=arch,
     rt_cores=cuda and has_rt_cores(arch),
     graphs=cuda,
+    conditional_graphs=cuda and wp.is_conditional_graph_supported(),
     pinned=cuda,
     device_textures=cuda,
     parallel_launch=cuda,

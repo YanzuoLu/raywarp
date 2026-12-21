@@ -53,6 +53,7 @@ from raywarp.core.shade.gi import kernels as gi_kernels
 from raywarp.core.shade.gi import rebakes as gi_rebakes
 from raywarp.core.shade.gi import relight as gi_relight
 from raywarp.core.shade.gi import slots as gi_slots
+from raywarp.core.shade.lights import bvh as light_bvh
 from raywarp.core.shade.lights import flood
 from raywarp.core.shade.lights import pack as light_pack
 from raywarp.core.shade.shadows import area as area_shadows
@@ -158,6 +159,9 @@ def first_frame(ctx: FrameContext, backend: TraceBackend | type[TraceBackend]) -
   default = [*module_kernels(cameras), *own.default]
   if ctx.scene.nlight:
     default.append(kernel(light_pack.pack))
+  if baked.uses_light_bvh(ctx):
+    # The Light BVH refit (`Baked.grid_for`), first launched by the frame a graph records.
+    default.extend(light_bvh.refit_kernels(ctx.tables.light_pack.lights.dtype))
   if _validates(ctx):
     default.append(kernel(validator_kernels.validate))
   # What the frames can bake and build: both OptiX and Software run Wavefront, routing GI,

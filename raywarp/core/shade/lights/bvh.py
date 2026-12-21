@@ -933,6 +933,12 @@ class LightBVH:
       + max(self.nnode, 1) * 12
     )
 
+  def prepare_refit(self, packed_dtype: type) -> None:
+    """Loads the module of `refit`'s kernels for lights packed as `packed_dtype` on the tree's
+    device (`refit_kernels`), so that a first refit inside a CUDA graph capture loads nothing: a
+    driver older than CUDA 12.3 cannot load a module while a stream captures."""
+    wp.load_module(refit_kernels(packed_dtype)[0].module, device=self.device)
+
   def refit(self, packed: AnyDeviceArray, *, floor_dark: bool = False) -> None:
     """Refits leaf and internal node bounds, flux, RGB flux, orientation cones, and range tables
     in place on device directly from packed lights (0 D2H syncs, 100% CUDA-graph capturable)."""
@@ -1014,6 +1020,12 @@ def _merge_cone_dev(
   if spread > wp.static(0.5 * math.pi + 1.0e-5):
     return wp.vec3(0.0)
   return mean * (0.5 + 0.5 * wp.cos(wp.min(spread, wp.static(0.5 * math.pi))))
+
+
+def refit_kernels(packed_dtype: type) -> tuple[wp.Kernel, ...]:
+  """The kernels `LightBVH.refit` launches for lights packed as `packed_dtype` (made on first
+  call), all in this module, which they load with its default block size."""
+  return (_make_refit_leaves_kernel(packed_dtype), _refit_bvh_internal)
 
 
 @functools.cache

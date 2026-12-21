@@ -25,6 +25,13 @@ Gating pre-enqueued OptiX work on the GPU instead (`cuStreamWaitValue32`) makes
 segments and enqueues the callables between them, on the launching stream, in order: nothing
 waits for the GPU, the GPU never waits for the host, no thread or host node is involved. The
 callables run on the launching thread, so their errors raise from `RenderGraph.launch`.
+
+A segment's capture begins without loading modules (`force_module_load=False`; Warp's default on
+a driver older than CUDA 12.3 loads every imported module there, compiling the ones no frame
+launches): the eager run before a recording loads what the frame launches, and the work a
+recorded frame launches first loads it ahead (`validator.Validator.prepare`,
+`lights.bvh.LightBVH.prepare_refit`), since such a driver cannot load a module while a stream
+captures.
 """
 
 from __future__ import annotations
@@ -59,7 +66,7 @@ class Segments:
 
   def __enter__(self) -> Self:
     """Begins the first segment's capture."""
-    wp.capture_begin(stream=self.stream)
+    wp.capture_begin(stream=self.stream, force_module_load=False)
     _recording[self.stream.cuda_stream] = self
     return self
 
@@ -80,7 +87,7 @@ class Segments:
       self.checks.append(check)
     self.parts.append(wp.capture_end(stream=self.stream))
     self.parts.append(work)
-    wp.capture_begin(stream=self.stream)
+    wp.capture_begin(stream=self.stream, force_module_load=False)
 
   @property
   def graphs(self) -> list[wp.Graph]:

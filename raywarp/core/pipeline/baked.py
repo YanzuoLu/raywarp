@@ -82,6 +82,17 @@ GRID_FIELDS: Final = frozenset(
 )
 
 
+def uses_light_bvh(ctx: FrameContext) -> bool:
+  """Whether `ctx`'s frames light through the SAOH Light BVH (`Baked.grid_for`): lights in the
+  frame, `lighting.light_bvh` True, or "auto" above `LIGHT_BVH_MIN_LIGHTS` unless footprint fields
+  are declared per world."""
+  nlight = 0 if ctx.effective.nlight == 0 else ctx.scene.nlight
+  bvh_opt = ctx.settings.lighting.light_bvh
+  dr_blocks_bvh = bool(ctx.per_world_fields & GRID_FIELDS) and bvh_opt != True  # noqa: E712
+  use_bvh = (bvh_opt is True) or (bvh_opt == "auto" and nlight > bvh_lib.LIGHT_BVH_MIN_LIGHTS)
+  return nlight > 0 and not dr_blocks_bvh and use_bvh
+
+
 def _every_light_on(packed: wp.array[Light, [int, int]]) -> wp.array[Light, [int, int]]:
   """A copy of packed lights (`lights.Light` rows) with every light active (a host round trip, once
   per grid build)."""
@@ -381,13 +392,7 @@ class Baked:
     or when footprint fields are declared per world without a movable-light hint. Scenes with
     `nlight > LIGHT_BVH_MIN_LIGHTS` (or `lighting.light_bvh=True`) build the SAOH Light BVH and
     bypass `grid.py` to avoid per-cell OOM."""
-    nlight = 0 if ctx.effective.nlight == 0 else ctx.scene.nlight
-    bvh_opt = ctx.settings.lighting.light_bvh
-    dr_blocks_bvh = bool(ctx.per_world_fields & GRID_FIELDS) and bvh_opt != True  # noqa: E712
-    use_bvh = not dr_blocks_bvh and (
-      (bvh_opt is True) or (bvh_opt == "auto" and nlight > bvh_lib.LIGHT_BVH_MIN_LIGHTS)
-    )
-    if use_bvh and nlight > 0:
+    if uses_light_bvh(ctx):
       if self.grid is not None:
         self.grid = None
         self.generation += 1
@@ -401,6 +406,8 @@ class Baked:
       capturing = device_caps(ctx.scene.device).capturing()
       if self.light_bvh is None or (self.bvh_built_for != bvh_key and not capturing):
         self.light_bvh = self._build_light_bvh(ctx)
+        # Its refit module loads now, outside any capture: a captured frame always refits.
+        self.light_bvh.prepare_refit(ctx.tables.light_pack.lights.dtype)
         self.bvh_built_for = bvh_key
         self._bvh_refit_version = ctx.tables.light_pack.pack_version
         self.generation += 1
