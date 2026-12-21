@@ -12,6 +12,7 @@ import warp as wp
 from conftest import MakeScene, MjScene, required
 
 import raywarp as rw
+from raywarp.core.pipeline.platform.device import device_caps
 from raywarp.core.trace.accel import lbvh
 
 pytestmark = pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA graphs need a GPU")
@@ -69,6 +70,9 @@ def _scenes(scene: MakeScene, traversal: str) -> tuple[MjScene, MjScene]:
 def test_render_graph_frames_equal_eager_frames(scene: MakeScene, traversal: Literal["software", "optix"]) -> None:
   """render() (recorded on its second frame, then replayed) against forced eager frames: equal
   outputs every frame; a settings change drops the graph, the next frames record a new one."""
+  optix = device_caps("cuda:0").optix
+  if traversal == "optix" and not optix.available:
+    pytest.skip(f"OptiX unavailable: {optix.reason}")
   with wp.ScopedDevice("cuda:0"):
     graphed, eager = _scenes(scene, traversal)
     seed = eager.r._seed_array(0)
@@ -93,6 +97,9 @@ def test_render_graph_frames_equal_eager_frames(scene: MakeScene, traversal: Lit
 def test_render_records_again_for_a_new_simulator_state(scene: MakeScene) -> None:
   """Another mjw.Data (other arrays) runs eagerly, then records its own graph; the first one is
   kept for the original state."""
+  optix = device_caps("cuda:0").optix
+  if not optix.available:
+    pytest.skip(f"OptiX unavailable: {optix.reason}")
   with wp.ScopedDevice("cuda:0"):
     s, _ = _scenes(scene, "optix")
     other = mjw.put_data(s.mjm, s.mjd, nworld=2)
