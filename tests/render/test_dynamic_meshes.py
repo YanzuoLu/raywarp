@@ -4,6 +4,7 @@ static scene of the same geometry built from scratch."""
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 
 import numpy as np
@@ -11,8 +12,12 @@ import pytest
 import warp as wp
 
 import raywarp as rw
+from raywarp.core.pipeline.gpu_scene import dynamic_meshes
 from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes
+from raywarp.core.pipeline.gpu_scene.writable import Change, corner_plan
 from raywarp.core.pipeline.platform.device import host_copy
+from raywarp.core.shade.materials import octahedral
+from raywarp.scene.model.material import OpenPbrExtras
 from raywarp.scene.model.mesh_update import MeshCapacity, MeshPeak, MeshUpdate
 
 _DEVICES = ["cpu", *(["cuda:0"] if wp.is_cuda_available() else [])]
@@ -27,9 +32,17 @@ _MIRROR = np.c_[np.diag([0.5, 0.5, -0.5]), [0.6, 0.6, 0.5]]  # a scaled mirror: 
 _IDENTITY = np.c_[np.eye(3), np.zeros(3)]
 
 
-def _materials(b: rw.SceneBuilder) -> tuple[int, int]:
-  """Two materials (red, green)."""
-  return b.add_material(rw.Material(base_color=(1, 0, 0))), b.add_material(rw.Material(base_color=(0, 1, 0)))
+def _materials(b: rw.SceneBuilder, *, anisotropy: float = 0.0) -> tuple[int, int]:
+  """Two materials (red, green), of specular `anisotropy` (the scene's meshes then get tangents)."""
+  extras = OpenPbrExtras(specular_roughness_anisotropy=anisotropy) if anisotropy else None
+  return tuple(b.add_material(rw.Material(base_color=c, extras=extras)) for c in ((1, 0, 0), (0, 1, 0)))  # type: ignore[return-value]
+
+
+def _tangent_table(gpu: rw.GpuScene) -> wp.array:
+  """The scene's vertex-tangent table as a Renderer uploads it (empty without anisotropy)."""
+  layers = gpu.layers
+  host = layers.mesh_tangent if layers is not None and layers.mesh_tangent is not None else np.zeros(0, np.uint32)
+  return wp.array(host, dtype=wp.uint32, device=gpu.device)
 
 
 def _update(
@@ -212,21 +225,346 @@ def test_undeclared_slots_grow_by_half_and_keep_their_geometry(device):
 def test_tangents_and_growth_without_static_corner_values(device):
   # The scene's only mesh is writable: the tables keep no static normal rows.
   b = rw.SceneBuilder()
-  ma, mb = _materials(b)
+  ma, mb = _materials(b, anisotropy=0.8)
   ids = b.add_dynamic_mesh(0, _update(0, _GRID, _TRIS, _SECOND, normals=_NORMALS, uv0=_UV), materials=[ma, mb])
   for m, mesh in ids.items():
     b.add_instance("mesh", mesh=mesh, material=m, path=f"d00_m{m}")
   gpu = rw.upload(b.build(), device)
   reg = _registry(gpu)
   try:
-    # A Renderer's table without anisotropic materials is empty.
-    tangents = reg.bind_tangents(wp.zeros(0, dtype=wp.uint32, device=device))
+    tangents = reg.bind_tangents(_tangent_table(gpu))
     assert tangents.shape[0] == gpu.meshes.normal.shape[0]
     tris = np.concatenate([_TRIS, _TRIS[:, ::-1]])
     part = np.r_[_SECOND, _SECOND]
     normals, uv = np.concatenate([_NORMALS, -_NORMALS]), np.concatenate([_UV, _UV[:, ::-1]])
     relaid, _ = reg.update([_update(0, _GRID, tris, part, normals=normals, uv0=uv)], frame=1, sample=0)
     assert relaid and reg.bind_tangents(tangents).shape[0] == gpu.meshes.normal.shape[0]
+  finally:
+    reg.close()
+
+
+# Corner values derived from the geometry ---------------------------------------------------------
+
+# The grid with its centre raised (the quads around it bend); quad 0 cut along its other diagonal.
+_RAISED = _GRID + np.array([0.0, 0.0, 0.6], np.float32) * (np.arange(9) == 4)[:, None]
+_SWAPPED = np.concatenate([[[0, 1, 3], [1, 4, 3]], _TRIS[2:]]).astype(np.int32)
+# Every triangle's corners at UV (0, 0), (1, 0), (0, 1): its tangent along its first edge.
+_EDGE_UV = np.tile(np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], np.float32), (8, 1, 1))
+_STRETCH = np.c_[np.diag([1.0, 2.0, 0.5]), np.zeros(3)]  # not similar: a copy of its own
+_FLAT = np.c_[np.diag([1.0, 1.0, 0.0]), [0.0, 0.0, 0.3]]  # singular: a flattened copy
+
+
+def _corner_scene(initial: MeshUpdate, xforms: tuple[np.ndarray, ...], *, anisotropy: float = 0.0) -> rw.Scene:
+  """Writable asset 0 of two materials from `initial`, one instance per sub-slot and transform."""
+  b = rw.SceneBuilder()
+  ma, mb = _materials(b, anisotropy=anisotropy)
+  ids = b.add_dynamic_mesh(0, initial, materials=[ma, mb], capacity=_CAPACITY)
+  for k, xf in enumerate(xforms):
+    for m, mesh in ids.items():
+      b.add_instance("mesh", mesh=mesh, material=m, xform=xf, path=f"d0{k}_m{m}")
+  return b.build()
+
+
+def _corner_registry(
+  initial: MeshUpdate, xforms: tuple[np.ndarray, ...], device: str, *, tangents: bool = True
+) -> DynamicMeshes:
+  """A registry of `_corner_scene` with its tangent table bound, of anisotropic materials
+  (`tangents`) or not (an empty table: no tangents kept)."""
+  gpu = rw.upload(_corner_scene(initial, xforms, anisotropy=0.8 if tangents else 0.0), device)
+  reg = _registry(gpu)
+  reg.bind_tangents(_tangent_table(gpu))
+  return reg
+
+
+def _slot_rows(reg: DynamicMeshes) -> list[dict[str, np.ndarray]]:
+  """Each uploaded sub-slot as the device holds it: triangles, inverse, UV ranges (but an empty
+  one's, never read) and the packed rows of every corner attribute and of the tangents (copies: a
+  CPU host copy aliases the array)."""
+  meshes, lay = reg.meshes, reg._layout  # noqa: SLF001
+  pools = {"normals": meshes.normal, "uv0": meshes.texcoord, "uv1": meshes.texcoord, "colors": meshes.color}
+  host = {name: host_copy(pool).copy() for name, pool in pools.items()}
+  if reg._tangents is not None:  # noqa: SLF001
+    host["tangents"] = host_copy(reg._tangents).copy()  # noqa: SLF001
+  face = host_copy(meshes.face).copy()
+  out = []
+  for k, slot in enumerate(reg._slots):  # noqa: SLF001
+    if slot.row < 0:
+      continue
+    t, fb = len(slot.triangles), int(lay.face[k])
+    rows = {"triangles": face[fb : fb + t], "inverse": slot.inverse.copy()}
+    if t:
+      rows["uv_range"], rows["uv1_range"] = slot.uv_range.copy(), slot.uv1_range.copy()
+    for name in host:
+      base = int(lay.corner["normals" if name == "tangents" else name][k])
+      if base >= 0:
+        rows[name] = host[name][base : base + 3 * t]
+    out.append(rows)
+  return out
+
+
+def _assert_rows_of_a_fresh_bake(
+  reg: DynamicMeshes, update: MeshUpdate, xforms: tuple[np.ndarray, ...], device: str, *, tangents: bool = True
+) -> None:
+  """The registry's rows equal those of a registry made from scratch with `update` as its first
+  frame (every value baked from the geometry)."""
+  fresh = _corner_registry(update, xforms, device, tangents=tangents)
+  try:
+    _assert_same_rows(reg, fresh)
+  finally:
+    fresh.close()
+
+
+def _assert_same_rows(reg: DynamicMeshes, want: DynamicMeshes) -> None:
+  """Every uploaded sub-slot of `reg` holds the rows of `want`'s (`_slot_rows`)."""
+  got, ref = _slot_rows(reg), _slot_rows(want)
+  assert len(got) == len(ref)
+  for k, (g, w) in enumerate(zip(got, ref, strict=True)):
+    assert g.keys() == w.keys()
+    for name in w:
+      np.testing.assert_array_equal(g[name], w[name], err_msg=f"slot {k} {name}")
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_a_new_cut_with_the_same_corner_values_rewrites_the_tangents(device):
+  # The corner values and grouping stay; the second triangle's first edge turns from (1, 1, 0.6) to
+  # (0, 1, 0.6): its tangents follow.
+  first = _update(0, _RAISED, _TRIS, _SECOND, normals=_NORMALS, uv0=_EDGE_UV)
+  reg = _corner_registry(first, (_IDENTITY, _MIRROR), device)
+  try:
+    before = _slot_rows(reg)
+    cut = _update(0, _RAISED, _SWAPPED, _SECOND, normals=_NORMALS, uv0=_EDGE_UV)
+    reg.update([cut], frame=1, sample=0)
+    after = _slot_rows(reg)
+    for copy in (0, 2):  # sub-slot 0 of each copy
+      assert not np.array_equal(after[copy]["tangents"][3:6], before[copy]["tangents"][3:6])
+      np.testing.assert_array_equal(after[copy]["normals"], before[copy]["normals"])
+    _assert_rows_of_a_fresh_bake(reg, cut, (_IDENTITY, _MIRROR), device)
+  finally:
+    reg.close()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_stretched_copies_take_the_normals_their_stretch_zeroes_from_the_current_faces(device):
+  # Zero corner normals stay zero under any stretch: a stretched copy's are its triangles' own,
+  # changed by a new cut or by moving points although the given values stay.
+  normals = _NORMALS * (np.arange(8) % 2 == 0)[:, None, None]
+  xforms = (_IDENTITY, _STRETCH, _FLAT)
+  first = _update(0, _RAISED, _TRIS, _SECOND, normals=normals, uv0=_UV)
+  reg = _corner_registry(first, xforms, device)
+  try:
+    cut = _update(0, _RAISED, _SWAPPED, _SECOND, normals=normals, uv0=_UV)
+    reg.update([cut], frame=1, sample=0)
+    _assert_rows_of_a_fresh_bake(reg, cut, xforms, device)
+    moved = _RAISED * np.array([1.0, 1.0, -1.5], np.float32)
+    reg.update([_update(0, moved)], frame=2, sample=0)
+    _assert_rows_of_a_fresh_bake(reg, _update(0, moved, _SWAPPED, _SECOND, normals=normals, uv0=_UV), xforms, device)
+  finally:
+    reg.close()
+
+
+_ALL = frozenset({"normals", "uv0", "uv1", "colors"})
+
+
+@pytest.mark.parametrize(
+  ("change", "whole", "transformed", "has_tangents", "plan"),
+  [
+    (Change(False, False, frozenset()), True, False, True, (_ALL, _ALL, True)),
+    (Change(False, False, frozenset()), False, True, True, (frozenset(), frozenset(), False)),
+    (Change(True, False, frozenset()), False, False, False, (frozenset(), frozenset(), False)),
+    (Change(True, False, frozenset()), False, False, True, (frozenset(), {"normals", "uv0"}, True)),
+    (Change(False, True, frozenset()), False, False, True, (frozenset(), {"normals", "uv0"}, True)),
+    (Change(False, True, frozenset()), False, True, False, ({"normals"}, {"normals"}, False)),
+    (Change(True, False, frozenset()), False, True, True, ({"normals"}, {"normals", "uv0"}, True)),
+    (Change(False, False, frozenset({"uv0"})), False, False, True, ({"uv0"}, {"normals", "uv0"}, True)),
+    (Change(False, False, frozenset({"uv1", "colors"})), False, True, True, ({"uv1", "colors"}, {"uv1", "colors"}, False)),
+  ],
+)
+def test_corner_plan_bakes_what_an_update_changes(change, whole, transformed, has_tangents, plan):
+  got = corner_plan(change, whole=whole, transformed=transformed, attributes=_ALL, has_tangents=has_tangents)
+  assert got == plan
+  # Without first-set UVs no tangents: nothing read for them.
+  write, read, tangent = corner_plan(
+    change, whole=whole, transformed=transformed, attributes=_ALL - {"uv0"}, has_tangents=has_tangents
+  )
+  assert not tangent and read == write
+
+
+def _spy(monkeypatch: pytest.MonkeyPatch) -> dict[str, list | collections.Counter]:
+  """What a registry's updates bake (per `bake_parts` call: whether its copy is unstretched, the
+  attributes it bakes), pack (function -> calls) and send of the corner values (pool -> bytes)."""
+  seen: dict[str, list | collections.Counter] = {"baked": [], "packed": collections.Counter(), "sent": collections.Counter()}
+  bake_parts = dynamic_meshes.bake_parts
+
+  def baking(geo: object, shape: np.ndarray, positions: np.ndarray, **kwargs: object) -> list:
+    parts = bake_parts(geo, shape, positions, **kwargs)  # type: ignore[arg-type]
+    seen["baked"].append((bool(np.array_equal(shape, np.eye(3))), frozenset().union(*(p.corners for p in parts))))  # type: ignore[union-attr]
+    return parts
+
+  monkeypatch.setattr(dynamic_meshes, "bake_parts", baking)
+  for name in ("pack_normals_host", "pack_uvs_host", "pack_tangents_host"):
+    pack = getattr(octahedral, name)
+    monkeypatch.setattr(octahedral, name, lambda *a, _n=name, _f=pack: seen["packed"].update([_n]) or _f(*a))  # type: ignore[union-attr]
+  send = DynamicMeshes._send  # noqa: SLF001
+
+  def sending(self: DynamicMeshes, dest: wp.array, offset: int, values: np.ndarray) -> None:
+    pools = {"normal": self.meshes.normal, "uv": self.meshes.texcoord, "color": self.meshes.color, "tangent": self._tangents}  # noqa: SLF001
+    name = next((n for n, pool in pools.items() if pool is dest), None)
+    if name is not None and len(values):
+      seen["sent"].update({name: values.nbytes})  # type: ignore[union-attr]
+    send(self, dest, offset, values)
+
+  monkeypatch.setattr(DynamicMeshes, "_send", sending)
+  return seen
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_a_new_cut_of_an_unstretched_copy_bakes_no_corner_values(monkeypatch, device):
+  attrs = {"normals": _NORMALS, "uv0": _UV, "colors": np.ones((8, 3, 4), np.float32)}
+  reg = _corner_registry(_update(0, _GRID, _TRIS, _SECOND, **attrs), (_IDENTITY,), device, tangents=False)
+  try:
+    seen = _spy(monkeypatch)
+    built = reg.stats["builds"]
+    cut = _update(0, _GRID, _SWAPPED, _SECOND, **{name: values.copy() for name, values in attrs.items()})
+    reg.update([cut], frame=1, sample=0)
+    assert reg.stats["builds"] - built == 1  # sub-slot 0's BLAS
+    assert seen["baked"] == [(True, frozenset())]  # its triangles alone
+    assert not seen["packed"] and not seen["sent"]
+    _assert_rows_of_a_fresh_bake(reg, cut, (_IDENTITY,), device, tangents=False)
+  finally:
+    reg.close()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_updates_bake_only_the_corner_values_they_change(monkeypatch, device):
+  # An unstretched copy, a mirror, a stretch and a flattening one, all four attributes, tangents.
+  xforms = (_IDENTITY, _MIRROR, _STRETCH, _FLAT)
+  rng = np.random.default_rng(1)
+  geo: dict[str, np.ndarray] = {
+    "triangles": _TRIS,
+    "material": _SECOND,
+    "normals": _NORMALS * (np.arange(8) % 3 != 0)[:, None, None],
+    "uv0": _EDGE_UV,
+    "uv1": _UV,
+    "colors": rng.random((8, 3, 4)).astype(np.float32),
+  }
+  points = _RAISED
+  reg = _corner_registry(MeshUpdate(0, points, **geo), xforms, device)
+  empty = {"triangles": np.zeros((0, 3), np.int32), "material": np.zeros(0, np.int32)}
+  empty.update({n: np.zeros((0, 3, w), np.float32) for n, w in (("normals", 3), ("uv0", 2), ("uv1", 2), ("colors", 4))})
+  cut = {"triangles": _SWAPPED, "material": _SECOND}
+  regrouped = {"triangles": _SWAPPED, "material": 1 - _SECOND}
+  inputs = frozenset({"normals", "uv0"})
+  # (points, what the frame gives, attributes baked by the unstretched / transformed copies (None:
+  # no bake), what it packs, the pools it sends to)
+  steps = [
+    (points * 1.3, {}, inputs, inputs, {"normals", "tangents"}, {"normal", "tangent"}),
+    (points * 1.3, {**cut, **{n: geo[n] for n in _ALL}}, inputs, inputs, {"normals", "tangents"}, {"normal", "tangent"}),
+    (points * 1.3, {"colors": geo["colors"][::-1].copy()}, {"colors"}, {"colors"}, set(), {"color"}),
+    (points * 1.3, {"uv1": _UV + 0.25}, {"uv1"}, {"uv1"}, {"uvs"}, {"uv"}),
+    (points * 1.3, {"uv0": _EDGE_UV[:, ::-1].copy()}, inputs, inputs, {"uvs", "tangents"}, {"uv", "tangent"}),
+    (points * 1.3, lambda: {n: geo[n].copy() for n in _ALL}, None, None, set(), set()),  # new arrays of the same values
+    (
+      points * 1.3,
+      {**regrouped, **{n: geo[n] for n in _ALL}},
+      _ALL,
+      _ALL,
+      {"normals", "uvs", "tangents"},
+      {"normal", "uv", "color", "tangent"},
+    ),
+    (np.zeros((0, 3), np.float32), empty, _ALL, _ALL, {"normals", "tangents"}, set()),
+    (
+      points,
+      {**cut, **{n: geo[n] for n in _ALL}},
+      _ALL,
+      _ALL,
+      {"normals", "uvs", "tangents"},
+      {"normal", "uv", "color", "tangent"},
+    ),
+  ]
+  try:
+    seen = _spy(monkeypatch)
+    for frame, (p, given, unstretched, transformed, packed, sent) in enumerate(steps):
+      for record in seen.values():
+        record.clear()
+      if callable(given):
+        given = given()
+      reg.update([MeshUpdate(0, p, **given)], frame=frame, sample=0)
+      geo.update(given)
+      want = {
+        (identity, frozenset(names)) for identity, names in ((True, unstretched), (False, transformed)) if names is not None
+      }
+      assert set(seen["baked"]) == want, f"frame {frame}"
+      assert {name.removeprefix("pack_").removesuffix("_host") for name in seen["packed"]} == packed, f"frame {frame}"
+      assert set(seen["sent"]) == sent, f"frame {frame}"
+      _assert_rows_of_a_fresh_bake(reg, MeshUpdate(0, p, **geo), xforms, device)
+  finally:
+    reg.close()
+
+
+# Sub-slots declared empty ------------------------------------------------------------------------
+
+_WIDTHS = {"normals": 3, "uv0": 2, "uv1": 2, "colors": 4}
+# The first frame of an asset declared empty: the grid with tilted normals and both UV sets (flat:
+# a box, not a round mesh, to the contact occlusion of every declaration).
+_SHEET = {
+  "normals": np.tile(np.array([0.0, 0.6, 0.8], np.float32), (8, 3, 1)),
+  "uv0": _EDGE_UV,
+  "uv1": _UV,
+}
+# (attributes the asset declares, specular anisotropy of its material)
+_EMPTY_SLOTS = [
+  (("normals",), 0.0),
+  (("normals", "uv0"), 0.8),
+  (("normals", "uv0", "uv1"), 0.0),
+  (("normals", "uv0", "uv1"), 0.8),
+]
+
+
+def _slot_scene(initial: MeshUpdate, *, anisotropy: float) -> rw.Scene:
+  """A static triangle with corner normals and writable asset 0 of one material from `initial`."""
+  b = rw.SceneBuilder()
+  ma, _ = _materials(b, anisotropy=anisotropy)
+  floor = np.array([[-3, -3, -1], [3, -3, -1], [0, 3, -1]], np.float32)
+  normals = {"normals": np.tile(np.array([0.0, 0.0, 1.0], np.float32), (3, 1)), "normal_idx": np.arange(3)[None]}
+  b.add_instance("mesh", mesh=b.add_mesh(floor, np.array([[0, 1, 2]], np.int32), **normals), material=ma, path="floor")
+  ids = b.add_dynamic_mesh(0, initial, materials=[ma], capacity=MeshCapacity(32, (24,)))
+  b.add_instance("mesh", mesh=ids[ma], material=ma, path=f"d00_m{ma}")
+  return b.build()
+
+
+def _declared_empty(names: tuple[str, ...]) -> MeshUpdate:
+  """An empty first frame of an asset carrying `names`."""
+  corners = {n: np.zeros((0, 3, _WIDTHS[n]), np.float32) for n in names}
+  return MeshUpdate(0, np.zeros((0, 3), np.float32), triangles=np.zeros((0, 3), np.int32), **corners)
+
+
+def _sheet(names: tuple[str, ...]) -> MeshUpdate:
+  """The sheet with the attributes `names`."""
+  return MeshUpdate(0, _GRID, triangles=_TRIS, **{n: _SHEET[n] for n in names})
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(("names", "anisotropy"), _EMPTY_SLOTS)
+def test_a_slot_declared_empty_beside_static_normals_takes_its_first_frame(device, names, anisotropy):
+  # The scene's static normal rows precede the writable ones; without anisotropy the Renderer's
+  # tangent table is empty and stays so, with it the scene's table spans the normal pool.
+  gpu = rw.upload(_slot_scene(_declared_empty(names), anisotropy=anisotropy), device)
+  reg = _registry(gpu)
+  try:
+    table = _tangent_table(gpu)
+    static = host_copy(table).copy()
+    assert reg.bind_tangents(table) is table
+    assert (reg._tangents is None) == (not anisotropy)  # noqa: SLF001
+    reg.update([_sheet(names)], frame=1, sample=0)
+    tail = gpu.meshes.writable.tail["normal"]  # type: ignore[union-attr]
+    np.testing.assert_array_equal(host_copy(table)[:tail], static[:tail])
+    fresh_gpu = rw.upload(_slot_scene(_sheet(names), anisotropy=anisotropy), device)
+    fresh = _registry(fresh_gpu)
+    try:
+      fresh.bind_tangents(_tangent_table(fresh_gpu))
+      _assert_same_rows(reg, fresh)
+    finally:
+      fresh.close()
   finally:
     reg.close()
 
@@ -342,6 +680,62 @@ def test_renders_match_a_static_rebuild(device):
     (5, [_update(0, raised, swapped, _SECOND)], [(raised, swapped, _SECOND)]),  # back from empty
   ]
   _check(frames, device, xforms=(_IDENTITY, _MIRROR))
+
+
+@pytest.mark.slow  # CPU kernels of the layered lobes for twelve renderers (minutes)
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(("names", "anisotropy"), _EMPTY_SLOTS)
+def test_a_slot_declared_empty_renders_its_first_frame_as_an_upload_of_it(device, names, anisotropy):
+  settings = rw.RenderSettings.balanced(
+    **{
+      "outputs": rw.Outputs.of("hdr", *_OUTPUTS),
+      "performance.traversal": "software",
+      "gi.enabled": False,
+      "environment.enabled": False,
+    }
+  )
+  lights = rw.Lighting([rw.Light.point((0.5, 0.3, 2.5))])
+
+  def render(scene: rw.Scene, updates: list[MeshUpdate]) -> dict[str, np.ndarray]:
+    r = rw.Renderer(
+      rw.upload(scene.with_lighting(lights), device),
+      nworld=1,
+      cameras=[rw.CameraSpec(fovy=60.0)],
+      resolution=(48, 32),
+      settings=settings,
+    )
+    try:
+      r.camera_pose.assign(np.array([[[0.3, 0.2, 4.0, 0.0, 0.0, 0.0, 1.0]]], np.float32))
+      if updates:
+        r.update_meshes(updates, frame=0)
+      out = _frame(r)
+      out["hdr"] = r.outputs.hdr.numpy().copy()
+      return out
+    finally:
+      r.close()
+
+  frame = _sheet(names)
+  got = render(_slot_scene(_declared_empty(names), anisotropy=anisotropy), [frame])
+  what = f"{names}, anisotropy {anisotropy}"
+  # The same declaration uploaded with the sheet from the start: the same image.
+  uploaded = render(_slot_scene(frame, anisotropy=anisotropy), [])
+  _assert_same(got, uploaded, what)
+  np.testing.assert_array_equal(got["hdr"], uploaded["hdr"], err_msg=what)
+  # The sheet as a static mesh (one value per corner): the same hits, depths and normals (its
+  # shading differs by the contact occlusion of per-world instances alone).
+  b = rw.SceneBuilder()
+  ma, _ = _materials(b, anisotropy=anisotropy)
+  floor = np.array([[-3, -3, -1], [3, -3, -1], [0, 3, -1]], np.float32)
+  normals = {"normals": np.tile(np.array([0.0, 0.0, 1.0], np.float32), (3, 1)), "normal_idx": np.arange(3)[None]}
+  b.add_instance("mesh", mesh=b.add_mesh(floor, np.array([[0, 1, 2]], np.int32), **normals), material=ma, path="floor")
+  corners = np.arange(3 * len(_TRIS)).reshape(-1, 3)
+  pools = {"normals": ("normals", "normal_idx"), "uv0": ("uvs", "uv_idx"), "uv1": ("uvs1", "uv1_idx")}
+  attrs = {}
+  for n in names:
+    pool, index = pools[n]
+    attrs[pool], attrs[index] = _SHEET[n].reshape(-1, _WIDTHS[n]), corners
+  b.add_instance("mesh", mesh=b.add_mesh(_GRID, _TRIS, **attrs), material=ma, path=f"d00_m{ma}")
+  _assert_same(got, render(b.build(), []), what)
 
 
 @pytest.mark.slow  # CPU kernels (~1 min)

@@ -205,6 +205,42 @@ class Change:
   corners: frozenset[str]
 
 
+# The corner attributes a sub-slot's corner tangents are baked from (with its points and triangles).
+TANGENT_INPUTS: Final = frozenset({"normals", "uv0"})
+
+
+def corner_plan(
+  change: Change, *, whole: bool, transformed: bool, attributes: frozenset[str], has_tangents: bool
+) -> tuple[frozenset[str], frozenset[str], bool]:
+  """What an update rewrites of one sub-slot's corner values: (write, read, tangent).
+
+  Args:
+    change: what the update changed in the sub-slot's asset.
+    whole: the sub-slot is written whole (its first write, its segments placed again, the pools
+      laid out again).
+    transformed: its copy's rest stretch is not the identity.
+    attributes: the corner attributes of its asset.
+    has_tangents: the corner tangents are kept (`DynamicMeshes.bind_tangents`).
+
+  Returns:
+    write: the attributes whose values it writes: every one when whole, else the changed ones,
+      and a transformed copy's normals when the points or triangles changed (a normal its
+      stretch zeroes is its triangle's, `bake_parts`).
+    read: the attributes it bakes (`bake_parts`): `write`, and `TANGENT_INPUTS` for the tangents.
+    tangent: whether it writes the tangents of an asset with `TANGENT_INPUTS`: when whole, when
+      the points or triangles changed, or when it writes one of `TANGENT_INPUTS`.
+  """
+  write = attributes if whole else change.corners
+  if transformed and "normals" in attributes and (change.points or change.triangles):
+    write = write | {"normals"}
+  tangent = (
+    has_tangents
+    and TANGENT_INPUTS <= attributes
+    and (whole or change.points or change.triangles or bool(write & TANGENT_INPUTS))
+  )
+  return write, write | TANGENT_INPUTS if tangent else write, tangent
+
+
 @final
 @dataclasses.dataclass(frozen=True, slots=True, eq=False)
 class BakedPart:
@@ -234,21 +270,29 @@ def bake_positions(geo: Geometry, shape: np.ndarray) -> np.ndarray:
   return (geo.positions.astype(np.float64) @ shape.T).astype(np.float32)
 
 
-def bake_parts(geo: Geometry, shape: np.ndarray, positions: np.ndarray) -> list[BakedPart]:
+def bake_parts(
+  geo: Geometry, shape: np.ndarray, positions: np.ndarray, *, read_by_part: Sequence[frozenset[str]] | None = None
+) -> list[BakedPart]:
   """One `BakedPart` per sub-slot of `geo` in the copy of rest stretch `shape` (`positions`: its
-  `bake_positions`)."""
+  `bake_positions`): its triangles, and its values of the attributes `read_by_part` names for it
+  (None: every attribute of `geo`)."""
   identity = bool(np.array_equal(shape, np.eye(3)))
   order = geo.order()
   ends = np.cumsum(geo.counts)
   mirrored = not identity and np.linalg.det(shape) < 0.0
-  corner_order = list(_MIRROR) if mirrored else [0, 1, 2]
   parts: list[BakedPart] = []
   start = 0
-  for end in ends.tolist():
+  for j, end in enumerate(ends.tolist()):
     sel = order[start:end]
     start = end
-    tris = np.ascontiguousarray(geo.triangles[sel][:, corner_order], np.int32)
-    corners = {name: np.ascontiguousarray(values[sel][:, corner_order], np.float32) for name, values in geo.corners.items()}
+    read = geo.corners.keys() if read_by_part is None else read_by_part[j]
+    tris = geo.triangles[sel]
+    corners = {name: values[sel] for name, values in geo.corners.items() if name in read}
+    if mirrored:
+      tris = tris[:, list(_MIRROR)]
+      corners = {name: values[:, list(_MIRROR)] for name, values in corners.items()}
+    tris = np.ascontiguousarray(tris, np.int32)
+    corners = {name: np.ascontiguousarray(values, np.float32) for name, values in corners.items()}
     if "normals" in corners and not identity:
       corners["normals"] = _bake_normals(corners["normals"], shape, positions, tris)
     parts.append(BakedPart(tris, corners))
