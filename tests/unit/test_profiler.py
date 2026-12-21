@@ -224,4 +224,44 @@ def test_cuda_timer_and_mempool_path_with_mocked_events(monkeypatch: pytest.Monk
     passes=passes,
     memory=mem,
   )
-  assert "Warp CUDA mempool: used=4.000 MiB, peak=8.000 MiB" in prof.summary()
+  assert "Warp CUDA mempool: used=4.000 MiB, reserved=8.000 MiB" in prof.summary()
+
+
+def test_mempool_reserved_is_the_pool_reservation_not_the_used_peak(monkeypatch: pytest.MonkeyPatch) -> None:
+  """`MemoryBreakdown.mempool_reserved_bytes` is what the pool holds from the driver: never the
+  high-water mark of its live allocations, which also outlives a release of the pool's memory."""
+  fake_device = cast(wp.Device, SimpleNamespace(is_cuda=True, alias="cuda:0", ordinal=0))
+  monkeypatch.setattr(wp, "is_mempool_enabled", lambda device: device is fake_device)
+  monkeypatch.setattr(wp, "get_mempool_used_mem_current", lambda device: 3 << 20)
+  monkeypatch.setattr(wp, "get_mempool_used_mem_high", lambda device: 64 << 20)
+  monkeypatch.setattr(profiler, "_mempool_reserved_bytes", lambda device: 6 << 20)
+  assert profiler._mempool_bytes(fake_device) == (3 << 20, 6 << 20)
+  assert profiler._mempool_bytes(cast(wp.Device, SimpleNamespace(is_cuda=False))) == (None, None)
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="needs CUDA")
+def test_mempool_reserved_follows_the_driver_after_a_release() -> None:
+  """On a CUDA device, a freed 64 MiB block released at synchronisation (release threshold 0)
+  takes the pool's reservation down by its size while the pool's used peak keeps it."""
+  device = wp.get_device("cuda:0")
+  if not wp.is_mempool_enabled(device):
+    pytest.skip("Warp's CUDA mempool is disabled")
+  size = 64 << 20
+  threshold = wp.get_mempool_release_threshold(device)
+  wp.set_mempool_release_threshold(device, 0)
+  try:
+    wp.synchronize_device(device)
+    before, _ = profiler._mempool_bytes(device)
+    block = wp.empty(size, dtype=wp.uint8, device=device)
+    wp.synchronize_device(device)
+    held, reserved_held = profiler._mempool_bytes(device)
+    assert before is not None and held is not None and reserved_held is not None
+    assert reserved_held >= held >= before + size
+    del block
+    wp.synchronize_device(device)
+    _, reserved_freed = profiler._mempool_bytes(device)
+    assert reserved_freed is not None
+    assert reserved_freed <= reserved_held - size
+    assert wp.get_mempool_used_mem_high(device) >= held
+  finally:
+    wp.set_mempool_release_threshold(device, threshold)
