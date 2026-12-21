@@ -1116,11 +1116,12 @@ class CompressedTexture2D(wp.Texture2D):
     self._num_mip_levels = len(levels)
     self._is_mipmapped = True
     self._mip_shapes = shapes
-    self._device = device
+    self.device = device
     self._runtime = None
     self._tex_handle = 0
     self._array_handle = 0
     self._surface_handle = 0
+    self._surface_access = False
     self._array_owner = False
     self._host_ptr = 0
     self._mip_host_ptrs = []
@@ -1179,7 +1180,7 @@ class CompressedTexture2D(wp.Texture2D):
     self._tex_handle = 0
     self._array_handle = 0
     try:
-      dev = getattr(self, "_device", None)
+      dev = getattr(self, "device", None)
       if dev is not None and dev.is_cuda:
         lib = _cuda_driver()
         with dev.context_guard:

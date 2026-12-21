@@ -194,7 +194,8 @@ def test_warp_bc_cuda_codegen_and_nvrtc() -> None:
 
 def test_compressed_texture_device_and_raw_upload_paths(monkeypatch: pytest.MonkeyPatch) -> None:
   """`CompressedTexture2D` copies pre-encoded GPU `wp.array` blocks and raw uncompressed uint8
-  levels via `_CU_MEMORYTYPE_DEVICE` with zero CPU readback."""
+  levels via `_CU_MEMORYTYPE_DEVICE` with zero CPU readback, and has the fields of a Warp
+  texture."""
   recorded: list[tuple[int, int, int, int]] = []
 
   class _MockDriver:
@@ -239,6 +240,10 @@ def test_compressed_texture_device_and_raw_upload_paths(monkeypatch: pytest.Monk
     device=fake_dev,  # type: ignore[arg-type]
     srgb=True,
   )
+  # Every field Warp's own constructor sets, the public `device` included.
+  warp_fields = set(vars(wp.Texture2D(np.zeros((4, 4, 4), np.uint8), device="cpu")))
+  assert warp_fields <= set(vars(tex_a)), sorted(warp_fields - set(vars(tex_a)))
+  assert tex_a.device is fake_dev
   assert recorded == [
     (bc._CU_MEMORYTYPE_DEVICE, int(gpu_blocks[0].ptr or 0), 64, 4),
     (bc._CU_MEMORYTYPE_DEVICE, int(gpu_blocks[1].ptr or 0), 32, 2),
