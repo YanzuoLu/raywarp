@@ -209,7 +209,8 @@ also take `spot_mode`, and the sun, point and spot a colour `temperature` and `i
 - **Light BVH (zero-sync GPU `LightBVH.refit`):** `lighting.light_bvh="auto"` builds a deterministic
   stackless hierarchical Light BVH (activating from `128` lights) with zero-sync in-place GPU refit
   when lights move or change intensity, keeping 100–500+ light scenes fast and free of salt-and-pepper
-  grain.
+  grain. Its cut serves a cap (`lighting.max_exact`); with `max_exact=None` every light is shaded
+  exactly, through the tree's order.
 - **Textured RectLights & SpotLight gobos:** bind `Light(texture=tex_id)` to project mip-filtered
   images from rect area lights (TV screens, stained glass, softboxes) or cookie/gobo masks from
   spotlights.

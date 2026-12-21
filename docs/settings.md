@@ -370,7 +370,7 @@ transmittance once. It is free where a ray meets none.
 | `area_lights` | `"ltc"`: rect, disk, sphere and tube lights as area lights (soft highlights and shadows). `"point"` (`FAST`): as points, cheaper. |
 | `max_exact` | shade only the strongest lights of a point exactly, the rest diffusely. Default 4; `None` (`FAST`): every light; 8 in the quality recipe. Office, L4, 16 x 256^2: -44 % frame time, FLIP 0.06. |
 | `light_grid` | limits each point to the lights its cell can see; built on the first render, cached. `"auto"` builds it from **17 lights** (`GRID_MIN_LIGHTS = 17`; below that its lookup costs more than it culls); `True` always. |
-| `light_bvh` | deterministic stackless Barnes-Hut / Lightcuts hierarchical light BVH (`"auto"` activates from `LIGHT_BVH_MIN_LIGHTS = 128` lights; zero salt-and-pepper grain on 216–500 light scenes) |
+| `light_bvh` | deterministic stackless Barnes-Hut / Lightcuts hierarchical light BVH in place of the light grid (`"auto"` activates above `LIGHT_BVH_MIN_LIGHTS = 128` lights; zero salt-and-pepper grain on 216–500 light scenes). A cap (`max_exact`) picks its exact lights by the tree's cut and estimates the others; `max_exact=None` shades every light of the tree exactly, with its shadow rays. |
 | `emissive_lights` | flat emissive panels become rect lights |
 | `camera_light` | MuJoCo's headlight, a camera-attached light (`"auto"`: as the model says) |
 | `fill`, `fill_color` | a run-time ambient fill ([dark interiors](faq.md#dark-interiors)) |

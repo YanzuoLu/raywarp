@@ -4,7 +4,9 @@ A light loop (`loop.py`, `shadows/budget.py`) asks its `Source` for the lights t
 
 * uncapped: the point's light-grid cell (every light without the grid), each light exactly, plus
   the cell's far field (`grid`: its weak distant lights' unshadowed irradiance, through the
-  lobes' albedo as `remainder`: `lobe_remainder`);
+  lobes' albedo as `remainder`: `lobe_remainder`); with the light tree (`lighting.light_bvh`, which
+  replaces the grid) every light of the tree, each once and exactly, in the tree's fixed order
+  (`bvh.tree_entries`: its directional lights, then its leaves'), with no remainder;
 * capped (`lighting.max_exact` / `reflections.max_exact`, every light form): the
   cell's lights are ranked by a cheap estimate of their irradiance, the punctual form's
   `eval_light` x NoL (no BRDF, no LTC, no shadow ray; an area light's punctual form is its
@@ -92,6 +94,12 @@ class Source[S](NamedTuple):
 
 
 type Sources = Source[int] | Source[wp.Vector[int, int]]
+
+# The last slot of a counted source's slots (`Counts.dual`): CAPPED_SLOTS when the slots hold the
+# strongest lights, TREE_WALK when the loop walks every light of the light tree (a run-time cap 0
+# with the tree), else the light-grid cell whose entries the loop runs (`make_cell`).
+CAPPED_SLOTS: Final = -3
+TREE_WALK: Final = -4
 
 
 # `Counts.toggle`: the run-time cap of the camera rays / of the glossy-reflection hits
@@ -272,7 +280,8 @@ def make_source(
   cheap estimate; `ies`: Features.ies, profiled lights ranked by their coarse profile's bound and
   their remainder by its azimuthal mean, `_make_ies_estimate`). `counts` (`Counts`): with `toggle`
   CAMERA_CAP / HIT_CAP and `dual` (a counted tier build, `Features.run_counts`)
-  `cap` is the capacity, the cap read at run time (`Toggles`), 0 every light of the cell; with
+  `cap` is the capacity, the cap read at run time (`Toggles`), 0 every light of the cell (with the
+  light tree, every light of the tree: TREE_WALK); with
   `run` (a tier build reading `toggles.RUN_COUNTS`, `switches`: its run-time switches) a run-time
   cap below `cap` ranks with it where the bit is on (0 or above: `cap`, whose slots then hold
   every light a configuration's cap at or above the scene's light count selects). `bound`
@@ -297,8 +306,9 @@ def make_exact_test(  # noqa: C901, PLR0915 (specializes grid + BVH exact-cut te
 ):
   """exact(geo, lit, worldid, li, point, normal): whether the light loop of `make_source`'s
   arguments shades light `li` exactly at (`point`, `normal`): uncapped, every light of the cell
-  is; capped, `li` is in the cell and fewer than the cap of its lights rank strictly above it
-  (the same cheap estimate as `_capped`'s ranking; a tie counts as exact). For the reflection
+  is (with the light tree every light); capped, `li` is in the cell and fewer than the cap of its
+  lights rank strictly above it (the same cheap estimate as `_capped`'s ranking; a tie counts as
+  exact), or with the light tree, the same test over the tree's lights. For the reflection
   hits' emissive panels (`reflections.panel_light`): a panel's emission is seen in a mirror
   unless the shading point's exact light term already integrates it. One pass over the cell,
   only where a reflection ray meets a panel light under a cap."""
@@ -343,18 +353,13 @@ def make_exact_test(  # noqa: C901, PLR0915 (specializes grid + BVH exact-cut te
     k_cap = int(wp.static(max(cap, 0)))  # pyrefly: ignore[unnecessary-type-conversion]  # a variable (reassigned below), not a constant
     if wp.static(reads):
       k_cap = run_cap(geo.rt, geo.bits2)
-    bvh_avail = (
-      lit.extras.shape[0] > 0
-      and lit.extras[0].bvh_active != 0
-      and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS)
-    )
-    bvh_on = bvh_avail and (k_cap > 0 or lit.nlight > wp.static(bvh_lib.LIGHT_BVH_MIN_LIGHTS))
-    if bvh_on:
-      # LightBVH path: check if `li` ranks within the top-`k_bvh` lights of the scene (matching
-      # `_rank_bvh_cut`, bypassing empty/unused `cell_range`). When `nlight > LIGHT_BVH_MIN_LIGHTS`
-      # and `k_cap == 0` (e.g. `rtx_look`'s `max_exact=None`), LightBVH still caps exact slots at
-      # `max(cap, 1)` instead of brute-forcing O(10k) lights per shading point.
-      k_bvh = k_cap if k_cap > 0 else wp.static(max(cap, 1))
+    tree = lit.extras.shape[0] > 0 and lit.extras[0].bvh_active != 0
+    if tree and k_cap == 0:
+      # Uncapped, the loop walks every light of the tree (`_capped`: TREE_WALK).
+      return True
+    if tree and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS):
+      # A cap through the light tree: whether `li` ranks within the cut's top `k_cap` (matching
+      # `_rank_bvh_cut`, which ranks the tree's lights, not a grid cell's).
       y = rank_y(lit, worldid, li, point, normal)
       if y <= 0.0:
         return False
@@ -364,7 +369,7 @@ def make_exact_test(  # noqa: C901, PLR0915 (specializes grid + BVH exact-cut te
         other = extras.bvh_dir_lights[di]
         if other != li and rank_y(lit, worldid, other, point, normal) > y:
           above += 1
-          if above >= k_bvh:
+          if above >= k_cap:
             return False
       if extras.bvh_nnode > 0:
         idx = int(0)
@@ -378,7 +383,7 @@ def make_exact_test(  # noqa: C901, PLR0915 (specializes grid + BVH exact-cut te
               other = extras.bvh_order[first + k]
               if other != li and rank_y(lit, worldid, other, point, normal) > y:
                 above += 1
-                if above >= k_bvh:
+                if above >= k_cap:
                   return False
             idx = mn
             continue
@@ -742,10 +747,11 @@ def _uncapped(  # stackless LightBVH Barnes-Hut fallback for large light tables
 ) -> Source[int]:
   """Every light of the cell, exactly, and its far field (`culling`; `bound`: Features.bound, the
   far field added with the build word's culling bit on, `Source.far`). When a large scene uses
-  the SAOH Light BVH (`nlight > LIGHT_BVH_MIN_LIGHTS`, bypassing the light grid), uncapped callers
-  (GI probes, transparent layers) evaluate directional lights exactly and accumulate all local
-  lights in O(log N) via stackless Barnes-Hut cluster irradiance into `rest` instead of looping
-  over 10,000+ lights brute-force."""
+  the SAOH Light BVH (`nlight > LIGHT_BVH_MIN_LIGHTS`, bypassing the light grid), the sources of
+  cap 0 (the GI probes' estimate, the area-shadow pass's survey) evaluate directional lights
+  exactly and accumulate all local lights in O(log N) via stackless Barnes-Hut cluster irradiance
+  into `rest` instead of looping over 10,000+ lights brute-force; the lighting settings' uncapped
+  loops are a counted source's (`_capped`: TREE_WALK), which walks every light."""
   gate = toggles.bound_on(bound)
   _bvh_local_irradiance = make_bvh_local_irradiance(
     has_spot=has_spot, ies=ies, bound=bound, inv_theta2=BVH_PRIMARY_INV_THETA2
@@ -927,7 +933,9 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
   """The `cap` strongest lights of the cell by cheap irradiance, the rest diffuse (a cell within the
   cap: every light, in order, as uncapped). `counts` (`make_source`): at most `cap`, the run-time
   cap's strongest (slots past it never take a light); `dual`: every light of the cell at a run-time
-  cap 0 (the slots then hold the cell, `Ids[cap]`, and `top[0]` is -1)."""
+  cap 0 (the slots then hold the cell, `Ids[cap]`, and `top[0]` is -1), with the light tree every
+  light of the tree (`Ids[cap]` TREE_WALK). With the light tree a cap ranks through its cut
+  (`_rank_bvh_cut`)."""
   dual, reads = counts.dual, counts.reads()
   is_reflection = counts.toggle == HIT_CAP
   run_cap = _make_run_cap(cap, toggle=counts.toggle, dual=dual, switches=counts.switches, bound=bound)
@@ -1238,32 +1246,29 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
     normal: wp.vec3,
     inst_id: int,
   ) -> tuple[wp.Vector[int, N], int, int, wp.vec3]:
-    """(slots' light ids, 0, occupied slots, remainder irradiance), filtered by `light_linked`."""
+    """(slots' light ids, 0, occupied slots, remainder irradiance), filtered by `light_linked`; a
+    dual source at run-time cap 0: (its entries' marker, first, last, the far field), every light
+    of the cell exactly, or with the light tree every light of the tree (TREE_WALK)."""
     top = Ids(-1)
     k_cap = int(wp.static(cap))
     if wp.static(reads):
       k_cap = run_cap(geo.rt, geo.bits2)
-    bvh_avail = (
-      lit.extras.shape[0] > 0
-      and lit.extras[0].bvh_active != 0
-      and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS)
-    )
-    # When `nlight > LIGHT_BVH_MIN_LIGHTS` (auto-dispatched LightBVH with no LightGrid), an
-    # uncapped setting (`k_cap == 0`, e.g. `rtx_look`'s `lighting.max_exact=None`) must still use
-    # the LightBVH Barnes-Hut cut at full slot capacity (`cap`) instead of brute-forcing O(10k)
-    # lights per pixel. Smaller scenes (`nlight <= LIGHT_BVH_MIN_LIGHTS`) with explicit
-    # `light_bvh=True` still honor `k_cap == 0` exact evaluation.
-    bvh_on = bvh_avail and (k_cap > 0 or lit.nlight > wp.static(bvh_lib.LIGHT_BVH_MIN_LIGHTS))
-    if bvh_on:
-      # LightBVH covers all non-directional lights directly via deterministic Barnes-Hut cut
-      # (bypassing light-grid cells & far-field to avoid grid seams and double-counting).
-      k_bvh = k_cap if k_cap > 0 else wp.static(cap)
+    tree = lit.extras.shape[0] > 0 and lit.extras[0].bvh_active != 0
+    if wp.static(dual):
+      if k_cap == 0 and tree:
+        # Uncapped with the light tree (which replaces the grid: no far field): each light of the
+        # tree once, exactly, with its own shadow rays; never a cut into the slots.
+        top[wp.static(cap)] = wp.static(TREE_WALK)
+        return top, 0, bvh_lib.tree_entries(lit.extras[0]), wp.vec3(0.0)  # pyrefly: ignore[bad-return]  # a dual source: cap + 1 slots
+    if tree and k_cap > 0 and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS):
+      # A cap through the light tree: its deterministic Barnes-Hut cut over every light (bypassing
+      # light-grid cells and far fields: no grid seams, no double counting).
       profiled = bool(False)
       if wp.static(ies):
         profiled = gate(lit.bits, wp.static(toggles.CLASS_IES))
-      top, n, rem, _n_cheap = _rank_bvh_cut(lit, worldid, k_bvh, point, normal, profiled, inst_id)
+      top, n, rem, _n_cheap = _rank_bvh_cut(lit, worldid, k_cap, point, normal, profiled, inst_id)
       if wp.static(dual):
-        top[wp.static(cap)] = -3
+        top[wp.static(cap)] = wp.static(CAPPED_SLOTS)
       return top, 0, n, rem
     cell, first, last, far = cell_range(lit, worldid, point, normal)
     if wp.static(dual):
@@ -1276,14 +1281,14 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
         if k < n:
           top[k] = cell_light(lit, cell, first + k)
       if wp.static(dual):
-        top[wp.static(cap)] = -3
+        top[wp.static(cap)] = wp.static(CAPPED_SLOTS)
       return top, 0, n, far  # pyrefly: ignore[bad-return]  # a dual source: cap + 1 slots
     profiled = bool(False)
     if wp.static(ies):
       profiled = gate(lit.bits, wp.static(toggles.CLASS_IES))
     top, n, rem, _n_cheap = _rank_capped(lit, worldid, cell, first, last, k_cap, far, point, normal, profiled, inst_id)
     if wp.static(dual):
-      top[wp.static(cap)] = -3
+      top[wp.static(cap)] = wp.static(CAPPED_SLOTS)
     return top, 0, n, rem
 
   @wp.func
@@ -1312,10 +1317,13 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
     j: int,
   ) -> int:
     """Light of slot `j` (picked by constant indices, as `begin`'s; a dual source at cap 0: cell
-    entry `j`)."""
+    entry `j`, or entry `j` of the walk over the light tree)."""
     if wp.static(dual):
-      if slots[wp.static(cap)] != -3:
-        return cell_light(lit, slots[wp.static(cap)], j)
+      marker = slots[wp.static(cap)]
+      if marker == wp.static(TREE_WALK):
+        return bvh_lib.tree_light(lit.extras[0], j)
+      if marker != wp.static(CAPPED_SLOTS):
+        return cell_light(lit, marker, j)
     li = slots[0]
     for i in range(1, wp.static(cap)):
       if j == i:
@@ -1328,8 +1336,9 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
     # In:
     slots: wp.Vector[int, N],
   ) -> bool:
-    """Whether the slots hold the strongest lights (else the cell's every light, or none)."""
-    return slots[wp.static(cap)] == -3
+    """Whether the slots hold the strongest lights (else every light of the cell or of the light
+    tree, or none)."""
+    return slots[wp.static(cap)] == wp.static(CAPPED_SLOTS)
 
   return Source(
     begin=begin,

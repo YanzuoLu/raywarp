@@ -374,6 +374,35 @@ def point_seed_temporal(
 
 
 @wp.func(inline=True)
+def tree_entries(
+  # Model:
+  extras: LightExtras,
+) -> int:
+  """Entries of a walk over every light of the tree (`tree_light`): its directional lights, then
+  its local lights in leaf order (each light once; 0 without a tree)."""
+  if extras.bvh_active == 0:
+    return 0
+  nlocal = int(0)
+  if extras.bvh_nnode > 0:
+    nlocal = extras.bvh_order.shape[0]
+  return extras.bvh_ndir + nlocal
+
+
+@wp.func(inline=True)
+def tree_light(
+  # Model:
+  extras: LightExtras,
+  # In:
+  j: int,
+) -> int:
+  """Light id of entry `j` of the walk over every light of the tree (`tree_entries`): directional
+  light `j`, then the leaves' lights in the tree's fixed order (refits keep it)."""
+  if j < extras.bvh_ndir:
+    return extras.bvh_dir_lights[j]
+  return extras.bvh_order[j - extras.bvh_ndir]
+
+
+@wp.func(inline=True)
 def light_linked(
   # Model:
   extras: LightExtras,

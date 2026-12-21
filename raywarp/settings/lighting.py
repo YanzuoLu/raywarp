@@ -105,7 +105,9 @@ class Lights:
       the shadow budget `shadows.max_casters` among them): the strongest by a cheap estimate of
       their irradiance (the point-light form, no shadow ray); the others' estimated irradiance
       unshadowed, through the diffuse lobe and the specular lobe's albedo spread evenly (no
-      highlight); None: every light of the point's cell exactly (`shade/lights/sources.py`) (C).
+      highlight); None: every light exactly, each with its shadow rays (within
+      `shadows.max_casters`): every light of the point's light-grid cell, or with the light tree
+      every light (`shade/lights/sources.py`) (C).
     visible_lights: camera rays see the emitting surface of the area lights flagged
       `Light.visible_in_primary_ray` (rect, disk, sphere and cylinder lights without geometry of
       their own; USD: Omniverse's `visibleInPrimaryRay`, false by default;
@@ -127,8 +129,10 @@ class Lights:
     directional_specular_ao: bent-cone directional specular ambient occlusion on environment and
       reflection lobes (R).
     light_bvh: hierarchical Light BVH traversal for scenes with many lights
-      (`core/shade/lights/bvh.py`): "auto" (on above `LIGHT_BVH_MIN_LIGHTS`), True (always on),
-      or False (off) (C).
+      (`core/shade/lights/bvh.py`), in place of the light grid: "auto" (on above
+      `LIGHT_BVH_MIN_LIGHTS`), True (always on), or False (off) (C). Under a cap (`max_exact`,
+      `reflections.max_exact`) its cut picks the exact lights and estimates the others; without
+      one every light of the tree is shaded exactly, in the tree's fixed order.
   """
 
   area_lights: Literal["point", "ltc"] = "ltc"

@@ -2749,15 +2749,17 @@ def _use_refl_bvh_cluster(
   vndf_exposure: float,
   spread: float,
 ) -> bool:
-  """Whether a LightBVH reflection hit should use cluster-only Barnes-Hut irradiance."""
+  """Whether a LightBVH reflection hit should use cluster-only Barnes-Hut irradiance: an estimate
+  of a cap (`reflections.max_exact`); an uncapped hit walks every light of the tree
+  (`sources.TREE_WALK`)."""
   k_cap = geo.rt.hit_light_cap
-  bvh_avail = (
-    lit.extras.shape[0] > 0
+  bvh_on = (
+    k_cap > 0
+    and lit.extras.shape[0] > 0
     and lit.extras[0].bvh_active != 0
     and lit.extras[0].linking_active == 0
     and lit.nlight > wp.static(bvh_lib.RIS_MIN_LIGHTS)
   )
-  bvh_on = bvh_avail and (k_cap > 0 or lit.nlight > wp.static(bvh_lib.LIGHT_BVH_MIN_LIGHTS))
   if not bvh_on:
     return False
   rough_thresh = wp.where(
