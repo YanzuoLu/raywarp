@@ -13,10 +13,8 @@ from __future__ import annotations
 
 import warp as wp
 
-from raywarp.core.pipeline.platform import module_lock as _module_lock
+from raywarp.core.build.kernel_cache import deploy as _deploy
 
-# Before any kernel of the core loads: Warp's module loads are made safe across threads.
-_module_lock.install()
 # Prefer precompiled `.cubin` over `.ptx` for regular Warp CUDA modules unless the caller already
 # configured `wp.config.cuda_output`: Warp 1.18 otherwise defaults to `.ptx` when driver >= toolkit
 # (e.g. Blackwell sm_120), forcing ~57 s of driver `ptxas` JIT on fresh-process warm `(cached)`
@@ -24,3 +22,11 @@ _module_lock.install()
 # back to PTX automatically on any GPU without cubin support.
 if wp.config.cuda_output is None:
   wp.config.cuda_output = "cubin"
+# Before any kernel module is imported: a kernel image named by `RAYWARP_KERNEL_IMAGE` serves
+# every module load, and nothing compiles (`build/kernel_cache/deploy.py`).
+_deploy.deploy_from_environment()
+
+from raywarp.core.pipeline.platform import module_lock as _module_lock  # noqa: E402 (after the image)
+
+# Before any kernel of the core loads: Warp's module loads are made safe across threads.
+_module_lock.install()
