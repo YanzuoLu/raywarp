@@ -114,7 +114,7 @@ from raywarp.core.shade.materials.evaluate import make_eval_surface
 from raywarp.core.shade.materials.material import LayeredMaterials
 from raywarp.core.shade.materials.octahedral import unpack_unit
 from raywarp.core.trace import frame_structs
-from raywarp.core.trace.accel import deformable_bvh, nodes, packed, query
+from raywarp.core.trace.accel import deformable_bvh, nodes, owners, packed, query
 from raywarp.core.trace.rays import camera, primary
 
 if TYPE_CHECKING:
@@ -488,6 +488,86 @@ def _make_closest_kernel(alpha_cutout: bool, world_optics: bool = False) -> wp.K
       i += step
 
   return sw_trace_closest_batch
+
+
+@functools.cache
+def _make_owners_kernel(model: primary.CameraModel) -> wp.Kernel:
+  """Builds the universal software owner-query kernel of camera model `model` (`owners.py`: one
+  pixel-centre camera ray per pixel of one camera in one world, no jitter, depth of field or
+  rolling shutter; the front pass, then the mover pass where asked)."""
+  _SW_THIN_COMPILE_COUNT[0] += 1
+  ray_fn, _cone = primary.make_camera_rays(model, ray_dof=False)
+  owner_cast = owners.make_owner_cast(types=_ALL_SHAPE_TYPES, trees=_UNIVERSAL_TREES, bound=_UNIVERSAL_BOUND)
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, module_options=_sw_module_options())
+  @concrete(geo=_LIVE_SW_GEO)
+  def sw_trace_owners(  # noqa: PLR0913 (the query's tables and its outputs)
+    geo: SoftwareGeometry,
+    cams: Cameras,
+    camid: int,
+    worldid: int,
+    ident: wp.array1d[wp.int32],
+    role: wp.array1d[wp.int32],
+    rank: wp.array1d[wp.int32],
+    excluded: int,
+    required: int,
+    mover: int,
+    max_dist: float,
+    ninstance: int,
+    # Out:
+    front_id: wp.array2d[wp.int32],
+    front_depth: wp.array2d[wp.float32],
+    front_distance: wp.array2d[wp.float32],
+    mover_id: wp.array2d[wp.int32],
+  ):
+    """The front owner (role & excluded == 0) of pixel (py, px) and, `mover` != 0, its mover owner
+    (role & required == required): their `ident`, the front hit's depth and distance from the eye
+    (0: no hit)."""
+    py, px = wp.tid()
+    pix = camera.Pixel()
+    pix.camid = camid
+    pix.worldid = worldid
+    lens = cams.lens[camid]
+    lens.aperture_radius = 0.0
+    pix.lens = lens
+    pix.want_rgb = True
+    pix.want_depth = True
+    pix.want_seg = True
+    pix.width = front_id.shape[1]
+    pix.height = front_id.shape[0]
+    pix.px = px
+    pix.py = py
+    pix.pixelid = py * pix.width + px
+    pix.fovy = batched(cams.camera_fovy, worldid, camid)
+    pix.intrinsics = batched(cams.camera_intrinsics, worldid, camid)
+    pix.distortion = batched(cams.camera_distortion, worldid, camid)
+    pix.rot = cams.camera_rot[worldid, camid]
+    pix.pos = cams.camera_pos[worldid, camid]
+    pix.jitter = wp.vec2(0.0, 0.0)
+    origin, direction, ray_max, axis = ray_fn(cams, pix, 1, 0, 0)
+    # The ray starts on the near plane; distances are the eye's.
+    near = camera.near_ray_dist(axis, lens.znear)
+    limit = wp.min(ray_max, max_dist - near)
+    fid = int(0)
+    depth = float(0.0)
+    dist = float(0.0)
+    mid = int(0)
+    if ray_max > 0.0 and limit > 0.0:
+      front = owner_cast(geo, worldid, origin, direction, limit, role, rank, excluded, 0, ninstance)
+      if front.slot >= 0:
+        fid = int(ident[front.slot])
+        dist = front.dist + near
+        depth = dist * -axis[2]
+      if mover != 0:
+        moving = owner_cast(geo, worldid, origin, direction, limit, role, rank, required, required, ninstance)
+        if moving.slot >= 0:
+          mid = int(ident[moving.slot])
+    front_id[py, px] = fid
+    front_depth[py, px] = depth
+    front_distance[py, px] = dist
+    mover_id[py, px] = mid
+
+  return sw_trace_owners
 
 
 @functools.cache
@@ -880,6 +960,46 @@ class SoftwareThinTracer:
         block_dim=SW_THIN_BLOCK_DIM,
         device=self.device,
       )
+
+  def trace_owners(  # noqa: PLR0913 (the query's tables and its outputs)
+    self,
+    ctx: FrameContext,
+    frame: Frame,
+    cams: Cameras,
+    *,
+    camid: int,
+    worldid: int,
+    tables: tuple[wp.array, wp.array, wp.array],
+    excluded: int,
+    required: int | None,
+    max_dist: float,
+    out: tuple[wp.array, wp.array, wp.array, wp.array],
+  ) -> None:
+    """Traces the owner query (`_make_owners_kernel`) of camera `camid` in world `worldid` into
+    `out` (front id, front depth, front distance, mover id; each (height, width)); `tables`:
+    (ident, role, rank), one entry per instance, then per deformable."""
+    k_owners = _make_owners_kernel(ctx.camera_model)
+    sw_geo = self._sw_geo(ctx, frame, bake=False, cull=False)
+    height, width = out[0].shape
+    wp.launch(
+      k_owners,
+      dim=(height, width),
+      inputs=[
+        sw_geo,
+        cams,
+        camid,
+        worldid,
+        *tables,
+        excluded,
+        0 if required is None else required,
+        int(required is not None),
+        max_dist,
+        ctx.scene.ninstance,
+      ],
+      outputs=list(out),
+      block_dim=SW_THIN_BLOCK_DIM,
+      device=self.device,
+    )
 
   def close(self) -> None:
     """Drops cached per-frame geometry references (universal kernels remain process-cached)."""
