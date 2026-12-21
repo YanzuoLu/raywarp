@@ -6,6 +6,7 @@ from __future__ import annotations
 import types
 from typing import TYPE_CHECKING, cast
 
+import numpy as np
 import pytest
 
 from raywarp._base.types import ShapeType
@@ -35,14 +36,17 @@ def _caps(arch: int, *, optix: bool) -> DeviceCaps:
 
 
 def _scene(*shape_types: ShapeType, flex: tuple[int, ...] = (), writable: bool = False) -> GpuScene:
-  """What `scene_reason` reads of a GpuScene: its shape types, deformable dimensions and whether
-  it has writable meshes."""
+  """What `scene_reason` reads of a GpuScene: its shape types, deformable dimensions, whether it
+  has writable meshes and its rendered instances' flags (none)."""
   return cast(
     "GpuScene",
     types.SimpleNamespace(
       capabilities=types.SimpleNamespace(shape_types=[int(t) for t in shape_types]),
       deformables=types.SimpleNamespace(count=len(flex), dim=list(flex)),
       meshes=types.SimpleNamespace(writable=object() if writable else None),
+      ninstance=0,
+      instance_twosided=np.zeros(0, np.int32),
+      rendered=np.zeros(0, np.int32),
     ),
   )
 
