@@ -143,6 +143,8 @@ def families() -> list[Family]:
       "raywarp.core.trace.optix.thin_software:_make_shadow_kernel",
       {"alpha_cutout": BOOL, "translucent": BOOL, "world_optics": BOOL},
     ),
+    # Per-pixel owner queries (`Renderer.nearest_owners`), one kernel per camera model.
+    Family("raywarp.core.trace.optix.thin_software:_make_owners_kernel", {"model": (primary.PINHOLE, *primary.LENS_MODELS)}),
     # Wavefront stages (`wavefront.active_kernels`).
     Family("raywarp.core.kernels.wf_finalize:_make_finalize_chunk", {"fog": BOOL}),
     *_no_args("raywarp.core.kernels.wf_finalize", "make_write_motion"),
