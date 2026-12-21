@@ -443,7 +443,7 @@ def _resolve(
     fog=shaded and ("fog" in free or s.atmosphere.fog or "fog.range" in declared),
     unlit=shaded and s.surfaces.shading == "unlit",
     **lights,
-    **_shadows(s, scene, declared, free, casters=casters, glossy=glossy, alpha=alpha),
+    **_shadows(s, scene, layout, declared, free, casters=casters, glossy=glossy, alpha=alpha),
     **surfaces,
     **(_layers(scene, declared, free, shaded=shaded, surfaces=surfaces) if s.openpbr.layers is not False else NO_LAYERS),
     specular_aa=shaded,  # always on (no setting): `canonical` turns it off where unread
@@ -721,6 +721,7 @@ def _specular_weight(scene: GpuScene, declared: frozenset[str]) -> bool:
 def _shadows(
   s: RenderSettings,
   scene: GpuScene,
+  layout: Layout,
   declared: frozenset[str],
   free: frozenset[str],
   *,
@@ -730,12 +731,13 @@ def _shadows(
 ) -> ShadowFeatures:
   """The shadow Features: samples, budget (none when it covers every potential caster:
   `shadow_casters`; resolved without the scene: the setting, which traces every caster when they
-  fit), sun discs, translucent casters (`glossy`: the build's)."""
+  fit), sun discs, translucent casters (`glossy`: the build's; an instance the shadow rays pass by
+  its flags still casts when `layout` declares its ray visibility, which can turn them on)."""
   sh = s.shadows
   budget = (sh.max_casters or 0) if "budget" in free else _cap(sh.max_casters, casters)
   shaded = s.outputs.shaded
   transmit = shadow_transmit(scene)
-  free_sh = shadow_free(scene)
+  free_sh = shadow_free(scene) & (np.asarray(layout.ray_visibility_slot) < 0)
   if len(free_sh) and len(transmit) >= len(free_sh):
     transmit = transmit.copy()
     transmit[: len(free_sh)][free_sh] = 0.0
