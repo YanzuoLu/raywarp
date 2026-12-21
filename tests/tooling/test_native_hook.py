@@ -38,14 +38,23 @@ def test_pin_table() -> None:
   for plat in hook.PLATFORMS.values():
     assert f"/download/{hook.MDL_SDK_VERSION}/" in plat.release.url and hook.MDL_SDK_BUILD in plat.release.name
     assert plat.release.name.endswith(".zip" if plat.suffix == ".dll" else ".tgz")
-  # The build requirement the hook runs (SWIG) is pinned exactly; the build_ext command is the hook.
+
+
+def test_software_only_build_does_not_register_the_hook() -> None:
+  """The wheel is pure Python: no SWIG build requirement, no extension module, no build_ext hook,
+  no hook in the sdist, and the package says so (`raywarp._native.NATIVE`)."""
+  from raywarp import _native as native
+
   pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
-  assert any(re.fullmatch(r"swig==[\d.]+(\.post\d+)?", r) for r in pyproject["build-system"]["requires"])
-  assert pyproject["tool"]["setuptools"]["cmdclass"]["build_ext"] == "tools.native.hook.BuildNative"
-  assert pyproject["tool"]["setuptools"]["ext-modules"][0]["name"] == hook.BINDING
-  # The sdist carries the hook and its patch.
+  assert not any(r.startswith("swig") for r in pyproject["build-system"]["requires"])
+  setuptools = pyproject["tool"]["setuptools"]
+  assert "ext-modules" not in setuptools and "build_ext" not in setuptools["cmdclass"]
+  assert "bdist_wheel" not in pyproject["tool"].get("distutils", {})
   manifest = (ROOT / "MANIFEST.in").read_text()
-  assert "tools/native/hook.py" in manifest and str(hook.PATCH.relative_to(ROOT)) in manifest
+  assert "tools/native/hook.py" not in manifest and str(hook.PATCH.relative_to(ROOT)) not in manifest
+  assert native.NATIVE is False
+  with pytest.raises(native.NativeBuildError, match="software-only"):
+    native.build()
 
 
 def _artifact(tmp: Path, name: str, data: bytes) -> hook.Artifact:

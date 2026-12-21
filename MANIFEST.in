@@ -1,6 +1,7 @@
 # The sdist: setuptools' defaults (the raywarp package, README, LICENSE, pyproject.toml) plus the
-# native build hook and its patch, the code-memo hook; never what the hooks write into a source tree.
-include tools/native/hook.py tools/native/mdl/pymdlsdk_logging.patch tools/release/__init__.py tools/release/code_memo.py
+# code-memo hook (no native build hook: a software-only build); never what a native build wrote into
+# a source tree.
+include tools/release/__init__.py tools/release/code_memo.py
 prune raywarp/_native/optix
 prune raywarp/_native/mdl/lib
 prune raywarp/_native/mdl/mdl

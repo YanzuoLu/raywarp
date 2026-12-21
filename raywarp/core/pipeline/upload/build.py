@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, overload
 import numpy as np
 import warp as wp
 
+from raywarp import _native as native
 from raywarp._base.types import NO_SHADOW, ShapeType, TexRole, tex_affine, uv_xform
 from raywarp.core.pipeline.derive.fields import DeriveInputs
 from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots, StaticPoses, merged
@@ -61,6 +62,7 @@ from raywarp.scene.lighting import emissive
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.types import Column, InstanceFlags, LightKind, Rows, TextureId
+from raywarp.scene.model.unsupported import MaterialUse
 
 if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray
@@ -88,7 +90,8 @@ def upload[S](
   """GpuScene of a host scene (see the module docstring), on `device` (default: the current one).
 
   Field mapping and approximations: the module docstring (counted in `scene.model.report` under
-  `gpu.*`).
+  `gpu.*`). An input the core does not render, active on a material an instance references, stops
+  it before any upload work (`scene.model.unsupported`).
 
   Args:
     scene: the host scene.
@@ -96,7 +99,12 @@ def upload[S](
     binding: what poses the instances (default: `StaticPoses`, the host scene's poses; the
       Newton adapter passes its `NewtonBinding`).
     options: texture storage, emissive panel lights and the environment sun (`SceneOptions`).
+
+  Raises:
+    UnsupportedInputError: for an active input the core does not render
+      (`scene.model.unsupported.UNSUPPORTED`) on a material an instance references.
   """
+  MaterialUse.of(scene.materials, scene.material_extras, _names(scene), scene.instances.material.tolist()).check()
   report = scene.report
   dev = wp.get_device(device)
   if options.fit_emissive:
@@ -370,14 +378,16 @@ def _optix_context(device: wp.Device) -> None:
   material thread failed on it where OptiX cannot load). An OptiX Renderer finds its context made:
   `optixDeviceContextCreate` on a worker thread beside the texture creation and allocations of the
   others crashed the process (3 of ~220 scene loads, RTX PRO 6000). Nothing on the CPU; no OptiX
-  context where OptiX cannot load (`trace.optix.api.unavailable_reason`: the Renderer reports it
-  when OptiX is asked for)."""
-  from raywarp.core.trace.optix import api as optix_api  # noqa: PLC0415 (only loaded with CUDA)
-  from raywarp.core.trace.optix.context import device_context  # noqa: PLC0415
-
+  context on a software-only install (`raywarp._native.NATIVE`) or where OptiX cannot load
+  (`trace.optix.api.unavailable_reason`: the Renderer reports it when OptiX is asked for)."""
   if not device.is_cuda:
     return
   _ = device.context
+  if not native.NATIVE:
+    return
+  from raywarp.core.trace.optix import api as optix_api  # noqa: PLC0415 (only loaded with CUDA)
+  from raywarp.core.trace.optix.context import device_context  # noqa: PLC0415
+
   if optix_api.unavailable_reason() is None:
     device_context(device)
 
@@ -615,6 +625,7 @@ def _upload[S](
     optics_inputs=inst_mats.inputs,
     instance_names=names,
     instance_labels=inst.label_of() if np.any(np.asarray(inst.label) >= 0) else [],
+    material_use=MaterialUse.of(scene.materials, scene.material_extras, names, inst.material.tolist()),
     report=report,
     layers=_layer_tables(scene, tables, shapes, caps),
     portals=lit.portals,

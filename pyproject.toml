@@ -1,7 +1,7 @@
 [build-system]
-# swig: the MDL SDK binding is generated at install time. A source build downloads the pinned
-# NVIDIA MDL SDK and OptiX header artifacts (tools/native/hook.py), so it needs network access.
-requires = ["setuptools>=77", "swig==4.2.1.post0"]
+# A pure-Python wheel of the software renderer: no native build hook, so no OptiX headers, MDL SDK,
+# SWIG or compiler, and nothing is downloaded while building (raywarp._native.NATIVE is False).
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -24,10 +24,12 @@ classifiers = [
 ]
 requires-python = ">=3.12"
 # The renderer needs Warp, NumPy and Pillow; every simulator and optional file format is an extra.
+# Warp 1.20.1 exactly: the installer picks its build for the driver (the standard wheel, or
+# Warp's 1.20.1+cu12 release wheel for drivers older than R580), both match this pin.
 dependencies = [
     "numpy",
     "pillow",
-    "warp-lang>=1.18,<1.21",
+    "warp-lang==1.20.1",
 ]
 
 [project.urls]
@@ -221,18 +223,11 @@ markers = ["slow: needs more than ~5 s on the CPU even when made small (the reas
 # A hung test dumps every thread's traceback.
 faulthandler_timeout = 900
 
-# The build hook (tools/native/hook.py) bundles the pinned OptiX headers and MDL SDK in
-# raywarp/_native and builds the MDL SDK binding for the stable ABI (cp312-abi3 wheels).
-[tool.setuptools]
-ext-modules = [{name = "raywarp._native.mdl._pymdlsdk", sources = [], py-limited-api = true}]
-
+# The native build hook (tools/native/hook.py) is not registered: the wheel is pure Python
+# (py3-none-any) and raywarp/_native holds no OptiX headers or MDL SDK.
 [tool.setuptools.cmdclass]
-build_ext = "tools.native.hook.BuildNative"
 # Code-digest memos of the sources (tools/release/code_memo.py): a first start parses none.
 build_py = "tools.release.code_memo.BuildPy"
-
-[tool.distutils.bdist_wheel]
-py-limited-api = "cp312"
 
 # Only the library: benchmarks/, tools/, tests/ and internal/ never ship (MANIFEST.in prunes them
 # from the sdist too).

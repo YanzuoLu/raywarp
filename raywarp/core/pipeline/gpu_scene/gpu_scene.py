@@ -51,6 +51,7 @@ from raywarp.core.shade.lights.ies import IesLights
 from raywarp.core.shade.lights.portals import HostPortals
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.types import NO_ENVIRONMENT, EnvironmentId, MeshId
+from raywarp.scene.model.unsupported import MaterialUse
 
 if TYPE_CHECKING:
   import numpy.typing as npt
@@ -1003,6 +1004,8 @@ class GpuScene[S]:
     instance_labels: (ninstance,) authored semantic class of each instance ("" none; UsdSemantics),
       the classes `Renderer.set_semantics` starts from (empty: none authored).
     report: load report.
+    material_use: which materials set inputs the core does not render, and the instances' materials
+      (`scene.model.unsupported`): what a Renderer refuses from (empty: none set).
     layers: the layered lobes' static tables (None: a source without them, e.g. MuJoCo).
   """
 
@@ -1043,6 +1046,7 @@ class GpuScene[S]:
   flex_segment: int = 0
   instance_labels: list[str] = dataclasses.field(default_factory=list)
   report: LoadReport = dataclasses.field(default_factory=LoadReport)
+  material_use: MaterialUse = dataclasses.field(default_factory=MaterialUse)
   layers: LayerTables | None = None
   dynamic_textures: DynamicTextureBank | None = None
   portals: HostPortals = dataclasses.field(default_factory=HostPortals.empty)

@@ -174,13 +174,14 @@ def test_every_private_use_is_fenced() -> None:
   assert not unfenced, sorted(unfenced)
 
 
-def test_warp_cap_matches_the_validated_families() -> None:
-  """pyproject.toml allows exactly the validated Warp families (>= the first, < the next one)."""
+def test_warp_pin_is_in_a_validated_family() -> None:
+  """pyproject.toml pins one Warp release of a validated family (either of its builds, standard or
+  +cu12, matches the pin)."""
   deps = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["dependencies"]
   [spec] = [d for d in deps if d.startswith("warp-lang")]
-  first, last = nodes.VALIDATED_WARP[0], nodes.VALIDATED_WARP[-1]
-  major, minor = (int(x) for x in last.split("."))
-  assert spec == f"warp-lang>={first},<{major}.{minor + 1}", spec
+  match = re.fullmatch(r"warp-lang==(\d+)\.(\d+)\.(\d+)", spec)
+  assert match is not None, spec
+  assert f"{match[1]}.{match[2]}" in nodes.VALIDATED_WARP, spec
 
 
 @pytest.mark.parametrize("version", ["1.17.9", "2.0.0", "unknown"])

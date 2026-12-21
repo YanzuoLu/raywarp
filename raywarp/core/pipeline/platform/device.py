@@ -34,6 +34,7 @@ from typing import Final, Literal, final
 import numpy as np
 import warp as wp
 
+from raywarp import _native as native
 from raywarp.core.pipeline.platform import module_lock
 
 # Guard concurrent Warp module loads and modifications (`module_lock.install`): imported before any
@@ -340,6 +341,8 @@ class DeviceCaps:
     OptiX function table)."""
     if self.kind != "cuda":
       return OptixSupport(available=False, reason="it needs a CUDA device")
+    if not native.NATIVE:
+      return OptixSupport(available=False, reason=native.SOFTWARE_ONLY)
     from raywarp.core.trace.optix import api  # noqa: PLC0415  # the OptiX stack: on first probe
     from raywarp.core.trace.optix.device import intrinsics as optix_device
 
