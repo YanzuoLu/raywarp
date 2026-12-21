@@ -39,7 +39,8 @@ def _mesh_meta(
   # Out:
   meta_out: wp.array1d[wp.vec3i],
 ):
-  """`(recorded_depth, max_nodes, num_items)` of mesh i's BVH in a single pass."""
+  """`(depth, max_nodes, num_items)` of mesh i's BVH in a single pass (`native.mesh_max_depth`: the
+  recorded depth, or an LBVH tree's bound)."""
   i = wp.tid()
   mid = ids[i]
   meta_out[i] = wp.vec3i(native.mesh_max_depth(mid), native.mesh_max_nodes(mid), native.mesh_num_items(mid))
@@ -52,7 +53,8 @@ def _bvh_meta(
   # Out:
   meta_out: wp.array1d[wp.vec3i],
 ):
-  """`(recorded_depth, max_nodes, 0)` of BVH i in a single pass."""
+  """`(depth, max_nodes, 0)` of BVH i in a single pass (`native.bvh_max_depth`: the recorded depth,
+  or an LBVH tree's bound)."""
   i = wp.tid()
   bid = ids[i]
   meta_out[i] = wp.vec3i(native.bvh_max_depth(bid), native.bvh_max_nodes(bid), 0)

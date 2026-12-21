@@ -47,6 +47,7 @@ CPP: Final = (
   "sign_mask",
   "xorf",
   "BVH_QUERY_STACK_SIZE",
+  "BVH_CONSTRUCTOR_LBVH",
   "WP_TILE_BLOCK_DIM",
 )
 # `wp::` names of the preambles that are Warp's public device API (not fenced).
@@ -55,7 +56,7 @@ CPP_PUBLIC: Final = frozenset(
 )
 # Fields of Warp's native BVH / Mesh / packed-node structs the preambles read.
 CPP_FIELDS: Final = {
-  "bvh.h": ("node_lowers", "node_uppers", "primitive_indices", "num_nodes", "max_nodes", "max_depth"),
+  "bvh.h": ("node_lowers", "node_uppers", "primitive_indices", "num_nodes", "max_nodes", "max_depth", "constructor_type"),
   "mesh.h": ("points", "indices", "bvh"),
 }
 # Native runtime functions `textures.MipTexture2D` calls (Runtime.core, ctypes).

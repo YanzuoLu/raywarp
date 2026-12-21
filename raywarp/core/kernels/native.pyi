@@ -85,10 +85,12 @@ def bvh_max_nodes(bvh_id: wp.uint64) -> int:
   """Node capacity of the Warp BVH `bvh_id` (0 for id 0)."""
 
 def mesh_max_depth(mesh_id: wp.uint64) -> int:
-  """Recorded depth of mesh `mesh_id`'s BVH (0: none or unrecorded)."""
+  """Depth of mesh `mesh_id`'s BVH: the recorded one (0: none or unrecorded), for an LBVH tree
+  (Warp's builder records none) its build's bound BVH_QUERY_STACK_SIZE."""
 
 def bvh_max_depth(bvh_id: wp.uint64) -> int:
-  """Recorded depth of the Warp BVH `bvh_id` (0: none or unrecorded)."""
+  """Depth of the Warp BVH `bvh_id`: the recorded one (0: none or unrecorded), for an LBVH tree
+  (Warp's builder records none) its build's bound BVH_QUERY_STACK_SIZE."""
 
 def bvh_pack_node(bvh_id: wp.uint64, halves: wp.uint64, index: int) -> None:
   """Writes inner node `index`'s packed children of the Warp BVH `bvh_id` at `halves`."""

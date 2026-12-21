@@ -341,8 +341,17 @@ CUDA_CALLABLE inline bool woop_triangle_any(const WoopRay& r, const wp::vec3& p,
 // instead of four sectors in two arrays). A leaf child keeps Warp's halves (leaf bit, primitive
 // slot range); an inner child's halves carry its own node index (`i` of the lower half), so the
 // traversal's node reference (`bvh_query_node_pack` of the halves) is the index to read next.
+// Warp's CUDA LBVH builder writes all its max_nodes (2 n - 1) nodes and sets neither num_nodes nor
+// max_depth (zero in a mesh's BVH, uninitialised in a plain one's); the other builders count their
+// nodes in num_nodes and record their depth in max_depth.
+CUDA_CALLABLE inline bool lbvh_built(const wp::BVH& bvh) { return bvh.constructor_type == BVH_CONSTRUCTOR_LBVH; }
+CUDA_CALLABLE inline int bvh_node_count(const wp::BVH& bvh) { return lbvh_built(bvh) ? bvh.max_nodes : bvh.num_nodes; }
+// The depth the traversal stacks must hold: the recorded one, or for an LBVH tree the bound of its
+// build (a node at depth BVH_QUERY_STACK_SIZE below the root of its group becomes a leaf), not a
+// measured depth.
+CUDA_CALLABLE inline int bvh_depth(const wp::BVH& bvh) { return lbvh_built(bvh) ? BVH_QUERY_STACK_SIZE : bvh.max_depth; }
 CUDA_CALLABLE inline void pack_node(const wp::BVH& bvh, wp::uint64 halves, int index) {
-  if (index >= bvh.num_nodes) return;
+  if (index >= bvh_node_count(bvh)) return;
   const wp::BVHPackedNodeHalf lo = bvh.node_lowers[index];
   if (lo.b) return;
   wp::BVHPackedNodeHalf* out = (wp::BVHPackedNodeHalf*)halves + 4 * index;
@@ -433,10 +442,10 @@ CUDA_CALLABLE inline void mesh_pack_node(wp::uint64 id, wp::uint64 halves, int i
   }
 }
 CUDA_CALLABLE inline int bvh_max_nodes(wp::uint64 id) { return id == 0 ? 0 : wp::bvh_get(id).max_nodes; }
-// The recorded depth of a mesh's BVH or a plain BVH (0: none, or not recorded by a build that
-// kept the tree within BVH_QUERY_STACK_SIZE levels).
-CUDA_CALLABLE inline int mesh_max_depth(wp::uint64 id) { return id == 0 ? 0 : wp::mesh_get(id).bvh.max_depth; }
-CUDA_CALLABLE inline int bvh_max_depth(wp::uint64 id) { return id == 0 ? 0 : wp::bvh_get(id).max_depth; }
+// The depth (`bvh_depth`) of a mesh's BVH or a plain BVH (0: none, or not recorded by a build that
+// kept the tree within BVH_QUERY_STACK_SIZE levels; BVH_QUERY_STACK_SIZE: an LBVH tree's bound).
+CUDA_CALLABLE inline int mesh_max_depth(wp::uint64 id) { return id == 0 ? 0 : bvh_depth(wp::mesh_get(id).bvh); }
+CUDA_CALLABLE inline int bvh_max_depth(wp::uint64 id) { return id == 0 ? 0 : bvh_depth(wp::bvh_get(id)); }
 CUDA_CALLABLE inline void bvh_pack_node(wp::uint64 id, wp::uint64 halves, int index) {
   if (id != 0) pack_node(wp::bvh_get(id), halves, index);
 }

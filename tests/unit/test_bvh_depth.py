@@ -9,6 +9,7 @@ import pytest
 import warp as wp
 
 from raywarp._base.types import NO_SHADOW, ShapeType
+from raywarp.core.kernels import native
 from raywarp.core.kernels.abi.features import PLANES_NONE
 from raywarp.core.kernels.abi.rays import SoftwareGeometry
 from raywarp.core.trace.accel import cast, nodes, ordered, query
@@ -242,6 +243,290 @@ def test_packing_rejects_a_tree_deeper_than_the_stacks(monkeypatch: pytest.Monke
   tree = wp.Bvh(wp.array(lo, dtype=wp.vec3, device="cpu"), wp.array(hi, dtype=wp.vec3, device="cpu"), constructor="sah")
   ids = wp.array([tree.id], dtype=wp.uint64, device="cpu")
   PackedNodes(ids, meshes=False)
+  depth = wp.zeros((2, 1), dtype=int, device="cpu")
+  wp.launch(_depths, dim=1, inputs=[ids, wp.zeros(1, dtype=wp.uint64, device="cpu")], outputs=[depth], device="cpu")
+  recorded = wp.zeros(1, dtype=int, device="cpu")
+  wp.launch(_recorded, dim=1, inputs=[tree.id], outputs=[recorded], device="cpu")
+  assert depth.numpy()[0, 0] == recorded.numpy()[0] > 16  # a SAH tree's own record
   monkeypatch.setattr(nodes, "STACK", 16)
   with pytest.raises(RuntimeError, match="exceeds the 16-entry traversal stacks"):
     PackedNodes(ids, meshes=False)
+
+
+# Plain Warp BVHs of every builder, Warp's CUDA LBVH among them -----------------------------------
+
+# (device, builder): Warp builds LBVH trees on CUDA only (its CPU "lbvh" is SAH).
+_BUILDERS = [("cpu", "sah"), *([("cuda:0", "lbvh"), ("cuda:0", "sah")] if wp.is_cuda_available() else [])]
+# A word no packed half holds (a NaN): what the packed buffer holds before a repack.
+_POISON = 0x7FBADBAD
+_CUT = 10.0
+
+
+@wp.func_native(
+  """
+  const wp::BVH bvh = wp::bvh_get(tree);
+  if (word == 8) return bvh.primitive_indices[row];
+  if (word == 9) return *bvh.root;
+  return ((const int*)(word < 4 ? bvh.node_lowers : bvh.node_uppers))[4 * row + word % 4];
+  """
+)
+def _raw(tree: wp.uint64, row: int, word: int) -> int:
+  """Word `word` < 8 of node `row` of the tree (its lower then upper half: x, y, z, index | leaf
+  bit << 31), the primitive of its leaf slot `row` (8) or its root (9)."""
+  ...
+
+
+@wp.kernel(module="unique", enable_backward=False, module_options={"extra_build_options": nodes.BUILD_OPTIONS})
+def _raw_tree(
+  # In:
+  tree: wp.uint64,
+  # Out:
+  meta_out: wp.array1d[int],
+  nodes_out: wp.array2d[int],
+  prims_out: wp.array1d[int],
+) -> None:
+  """The tree's (depth the stacks must hold, node capacity, root), its nodes' halves (as many as
+  `nodes_out` has rows) and its leaf slots' primitives."""
+  row = wp.tid()
+  if row == 0:
+    meta_out[0] = native.bvh_max_depth(tree)
+    meta_out[1] = native.bvh_max_nodes(tree)
+    meta_out[2] = _raw(tree, 0, 9)
+  if row < nodes_out.shape[0]:
+    for word in range(8):
+      nodes_out[row, word] = _raw(tree, row, word)
+  if row < prims_out.shape[0]:
+    prims_out[row] = _raw(tree, row, 8)
+
+
+@wp.kernel(module="unique", enable_backward=False, module_options={"extra_build_options": nodes.BUILD_OPTIONS})
+def _walk_counts(
+  # In:
+  tree: wp.uint64,
+  halves: wp.uint64,
+  root: int,
+  origin: wp.array1d[wp.vec3],
+  direction: wp.array1d[wp.vec3],
+  # Out:
+  counts: wp.array3d[int],
+  drops: wp.array2d[int],
+) -> None:
+  """Per walk (0 ordered, 1 unordered) and ray: how often each primitive is handed out below
+  `root`, and the children a full stack dropped."""
+  ray = wp.tid()
+  o = origin[ray]
+  rcp = nodes.reciprocal(direction[ray])
+  near = ordered.NearStack()
+  cursor = ordered.Cursor()
+  ordered.start_ordered(cursor, tree, halves, root, o, rcp, _CUT)
+  primitive = ordered.next_ordered(cursor, near, o, rcp, _CUT)
+  while primitive >= 0:
+    counts[0, ray, primitive] += 1
+    primitive = ordered.next_ordered(cursor, near, o, rcp, _CUT)
+  drops[0, ray] = cursor.drops
+  walk = cast.Walk()
+  stack = cast.WalkStack()
+  cast.start_unordered(walk, stack, tree, halves, root, o, rcp, _CUT)
+  primitive = cast.next_unordered(walk, stack, o, rcp, _CUT)
+  while primitive >= 0:
+    counts[1, ray, primitive] += 1
+    primitive = cast.next_unordered(walk, stack, o, rcp, _CUT)
+  drops[1, ray] = walk.drops
+
+
+def _raw_nodes(tree: wp.Bvh, nitem: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+  """(depth, node capacity, root), the (capacity, 8) node words and the (nitem,) slot primitives
+  of `tree`."""
+  meta = wp.zeros(3, dtype=int, device=tree.device)
+  wp.launch(
+    _raw_tree,
+    dim=1,
+    inputs=[tree.id],
+    outputs=[meta, wp.zeros((0, 8), dtype=int, device=tree.device), wp.zeros(0, dtype=int, device=tree.device)],
+    device=tree.device,
+  )
+  capacity = int(meta.numpy()[1])
+  node = wp.zeros((capacity, 8), dtype=int, device=tree.device)
+  prims = wp.zeros(nitem, dtype=int, device=tree.device)
+  wp.launch(_raw_tree, dim=max(capacity, nitem), inputs=[tree.id], outputs=[meta, node, prims], device=tree.device)
+  return meta.numpy(), node.numpy().view(np.uint32), prims.numpy()
+
+
+def _reference(
+  node: np.ndarray, prims: np.ndarray, root: int, start: np.ndarray, d: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+  """Per ray, how often each primitive lies in a leaf whose box the ray surely enters before
+  `_CUT`, and in one it may enter (float64, within 1e-6 of a box face), on an unbounded walk of the
+  tree's own nodes from `root`."""
+  lower, upper = node[:, :3].view(np.float32).astype(np.float64), node[:, 4:7].view(np.float32).astype(np.float64)
+  leaf = node[:, 3] >> 31 == 1
+  first, second = node[:, 3] & 0x7FFFFFFF, node[:, 7] & 0x7FFFFFFF
+  sure = np.zeros((len(start), len(prims)), np.int64)
+  maybe = np.zeros_like(sure)
+  for ray, (o, v) in enumerate(zip(start.astype(np.float64), d.astype(np.float64), strict=True)):
+    pending = [(root, True)]
+    while pending:
+      i, surely = pending.pop()
+      with np.errstate(divide="ignore", invalid="ignore"):
+        t0, t1 = (lower[i] - o) / v, (upper[i] - o) / v
+      enter = max(np.fmax.reduce(np.fmin(t0, t1)), 0.0)
+      leave = min(np.fmin.reduce(np.fmax(t0, t1)), _CUT)
+      if leave < enter - 1e-6:
+        continue
+      surely = surely and leave > enter + 1e-6
+      if leaf[i]:
+        maybe[ray, prims[first[i] : second[i]]] += 1
+        if surely:
+          sure[ray, prims[first[i] : second[i]]] += 1
+      else:
+        pending += [(int(first[i]), surely), (int(second[i]), surely)]
+  return sure, maybe
+
+
+def _assert_written(node: np.ndarray, root: int, packed: PackedNodes) -> None:
+  """Asserts that the packed row of every inner node the root reaches is written (the walks would
+  read a poisoned row's words as children)."""
+  rows = packed.halves.numpy().view(np.uint32)
+  leaf = node[:, 3] >> 31 == 1
+  pending = [root]
+  while pending:
+    i = pending.pop()
+    if not leaf[i]:
+      assert not np.any(rows[4 * i : 4 * i + 4] == _POISON), f"node {i}'s packed children not written"
+      pending += [int(node[i, 3] & 0x7FFFFFFF), int(node[i, 7] & 0x7FFFFFFF)]
+
+
+def _box_set(rng: np.random.Generator, n: int) -> tuple[np.ndarray, np.ndarray]:
+  """`n` boxes across the x axis, random along it; for n = 100, nested boxes of one centre (one
+  Morton code: an LBVH ladder, packed into one leaf from 32 levels down)."""
+  if n == 100:
+    half = np.linspace(0.05, 1.0, n)[:, None] * np.array([1.0, 0.5, 0.3])
+    return (-half).astype(np.float32), half.astype(np.float32)
+  x = rng.uniform(-1.0, 1.0, n)
+  lo = np.stack([x, -rng.uniform(0.01, 0.5, n), -rng.uniform(0.01, 0.5, n)], 1)
+  hi = np.stack([x + rng.uniform(0.0, 0.3, n), rng.uniform(0.01, 0.5, n), rng.uniform(0.01, 0.5, n)], 1)
+  return lo.astype(np.float32), hi.astype(np.float32)
+
+
+@pytest.mark.parametrize(("device", "constructor"), _BUILDERS)
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 17, 100, 1000])
+def test_packed_walks_of_plain_bvhs_hand_out_every_candidate_once(device: str, constructor: str, grouped: bool, n: int) -> None:
+  """A plain Warp BVH (the scene trees' kind) through `PackedNodes`: from its root and, grouped,
+  from each group's root, the ordered and unordered walks over its packed children (poisoned
+  before every pack) hand out each primitive whose leaf box a ray enters once, as an unbounded walk
+  of the tree's own nodes does, with no child dropped by a full stack; after a refit and `refresh`
+  too. The ray along the x axis enters every box."""
+  rng = np.random.default_rng(n)
+  lo, hi = _box_set(rng, n)
+  groups = rng.integers(0, 3, n).astype(np.int32) if grouped else None
+  start = np.concatenate([[[-3.0, 0.0, 0.0], [-3.0, 5.0, 0.0]], 3.0 * rng.normal(size=(62, 3))]).astype(np.float32)
+  target = np.concatenate([[[1.0, 0.0, 0.0], [1.0, 5.0, 0.0]], rng.uniform(-1.0, 1.0, (62, 3))])
+  d = ((target - start) / np.linalg.norm(target - start, axis=1, keepdims=True)).astype(np.float32)
+  with wp.ScopedDevice(device):
+    lower, upper = wp.array(lo, dtype=wp.vec3), wp.array(hi, dtype=wp.vec3)
+    tree = wp.Bvh(lower, upper, constructor=constructor, groups=None if groups is None else wp.array(groups, dtype=int))
+    packed = PackedNodes(wp.array([tree.id], dtype=wp.uint64), meshes=False)
+    origin, direction = wp.array(start, dtype=wp.vec3), wp.array(d, dtype=wp.vec3)
+    roots = wp.zeros(3, dtype=int)
+    for refit in (False, True):
+      if refit:
+        lower.assign(1.1 * lo + rng.uniform(-0.005, 0.0, lo.shape).astype(np.float32))
+        upper.assign(1.1 * hi + rng.uniform(0.0, 0.005, hi.shape).astype(np.float32))
+        tree.refit()
+      packed.halves.assign(np.full(packed.halves.shape, _POISON, np.uint32).view(np.float32))
+      packed.refresh()
+      raw, node, prims = _raw_nodes(tree, n)
+      _assert_written(node, int(raw[2]), packed)
+      below = [(int(raw[2]), np.ones(n, bool))]
+      if groups is not None:
+        wp.launch(_group_roots, dim=3, inputs=[tree.id], outputs=[roots])
+        below += [(int(r), groups == g) for g, r in enumerate(roots.numpy()) if r >= 0]
+      for root, members in below:
+        counts = wp.zeros((2, len(start), n), dtype=int)
+        drops = wp.zeros((2, len(start)), dtype=int)
+        wp.launch(
+          _walk_counts,
+          dim=len(start),
+          inputs=[tree.id, wp.uint64(int(packed.host_addresses[0])), root, origin, direction],
+          outputs=[counts, drops],
+        )
+        sure, maybe = _reference(node, prims, root, start, d)
+        got = counts.numpy()
+        np.testing.assert_array_equal(drops.numpy(), 0)
+        np.testing.assert_array_equal(got[:, 0], np.broadcast_to(members.astype(int), (2, n)), err_msg=f"axis ray, root {root}")
+        np.testing.assert_array_equal(got[:, 1], 0)
+        assert np.all(got <= 1) and np.all(got >= sure) and np.all(got <= maybe), f"root {root}, refit {refit}"
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _group_roots(
+  # In:
+  tree: wp.uint64,
+  # Out:
+  root_out: wp.array1d[int],
+) -> None:
+  """Root of group g of the tree (-1: none)."""
+  g = wp.tid()
+  root_out[g] = wp.bvh_get_group_root(tree, g)
+
+
+@wp.kernel(module="unique", enable_backward=False, module_options={"extra_build_options": nodes.BUILD_OPTIONS})
+def _depths(
+  # In:
+  trees: wp.array1d[wp.uint64],
+  meshes: wp.array1d[wp.uint64],
+  # Out:
+  depth_out: wp.array2d[int],
+) -> None:
+  """The depth the stacks must hold of each plain tree (row 0) and mesh BVH (row 1)."""
+  i = wp.tid()
+  depth_out[0, i] = native.bvh_max_depth(trees[i])
+  depth_out[1, i] = native.mesh_max_depth(meshes[i])
+
+
+@wp.kernel(module="unique", enable_backward=False, module_options={"extra_build_options": nodes.BUILD_OPTIONS})
+def _recorded(
+  # In:
+  tree: wp.uint64,
+  # Out:
+  depth_out: wp.array1d[int],
+) -> None:
+  """The depth Warp recorded for the tree (`max_depth`)."""
+  depth_out[0] = _depth(tree)
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="Warp builds LBVH trees on CUDA only")
+def test_lbvh_trees_need_the_stack_their_build_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+  """Warp's CUDA LBVH builder records no depth (a plain tree's field is left uninitialised, a
+  mesh's zero): both kinds of LBVH tree report the bound of their build, BVH_QUERY_STACK_SIZE
+  (32), an empty id 0; 32-entry traversal stacks take them, 31-entry ones refuse them. A SAH tree
+  reports its recorded depth."""
+  rng = np.random.default_rng(10)
+  lo, hi = _box_set(rng, 1000)
+  points = rng.uniform(-1.0, 1.0, (300, 3)).astype(np.float32)
+  with wp.ScopedDevice("cuda:0"):
+    lower, upper = wp.array(lo, dtype=wp.vec3), wp.array(hi, dtype=wp.vec3)
+    lbvh = wp.Bvh(lower, upper, constructor="lbvh")
+    sah = wp.Bvh(lower, upper, constructor="sah")
+    mesh = wp.Mesh(
+      points=wp.array(points, dtype=wp.vec3),
+      indices=wp.array(np.arange(300, dtype=np.int32), dtype=wp.int32),
+      bvh_constructor="lbvh",
+      bvh_leaf_size=2,
+    )
+    trees = wp.array([lbvh.id, 0, sah.id], dtype=wp.uint64)
+    meshes = wp.array([mesh.id, 0, 0], dtype=wp.uint64)
+    depth = wp.zeros((2, 3), dtype=int)
+    wp.launch(_depths, dim=3, inputs=[trees, meshes], outputs=[depth])
+    recorded = wp.zeros(1, dtype=int)
+    wp.launch(_recorded, dim=1, inputs=[sah.id], outputs=[recorded])
+    np.testing.assert_array_equal(depth.numpy(), [[32, 0, int(recorded.numpy()[0])], [32, 0, 0]])
+    plain, meshed = wp.array([lbvh.id], dtype=wp.uint64), wp.array([mesh.id], dtype=wp.uint64)
+    PackedNodes(plain, meshes=False)
+    PackedNodes(meshed, meshes=True)
+    monkeypatch.setattr(nodes, "STACK", 31)
+    with pytest.raises(RuntimeError, match="exceeds the 31-entry traversal stacks"):
+      PackedNodes(plain, meshes=False)
+    with pytest.raises(RuntimeError, match="exceeds the 31-entry traversal stacks"):
+      PackedNodes(meshed, meshes=True)

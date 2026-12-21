@@ -70,10 +70,11 @@ def _query_nodes(
     public_hits[ray, item] = 1
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+@pytest.mark.parametrize(("device", "constructor"), [("cpu", "sah"), ("cuda:0", "sah"), ("cuda:0", "lbvh")])
 @pytest.mark.parametrize("block_dim", [128, 256])
-def test_private_bvh_matches_public_query_after_refit(device: str, block_dim: int) -> None:
-  """Mixed native/private queries fit at shared-stack and default local-fallback block sizes."""
+def test_private_bvh_matches_public_query_after_refit(device: str, constructor: str, block_dim: int) -> None:
+  """Mixed native/private queries fit at shared-stack and default local-fallback block sizes, on
+  trees of Warp's SAH and (CUDA only) LBVH builders."""
   if device != "cpu" and not wp.is_cuda_available():
     pytest.skip("CUDA unavailable")
   nodes.require_compatible()
@@ -81,7 +82,7 @@ def test_private_bvh_matches_public_query_after_refit(device: str, block_dim: in
   lower = wp.array(boxes, dtype=wp.vec3, device=device)
   upper = wp.array(boxes + 0.5, dtype=wp.vec3, device=device)
   groups = wp.zeros(12, dtype=wp.int32, device=device)
-  tree = wp.Bvh(lower, upper, groups=groups, constructor="sah")
+  tree = wp.Bvh(lower, upper, groups=groups, constructor=constructor)
   packed = PackedNodes(wp.array([tree.id], dtype=wp.uint64, device=device), meshes=False)
   private_hits = wp.zeros((4, 12), dtype=int, device=device)
   public_hits = wp.zeros((4, 12), dtype=int, device=device)
