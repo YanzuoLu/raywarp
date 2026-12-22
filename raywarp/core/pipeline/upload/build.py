@@ -173,10 +173,11 @@ def _graph_reads_uv1(scene: Scene) -> bool:
 
 def _instance_stretch(scene: Scene, baked: mesh_upload.BakedStretches, *, device: wp.Device) -> wp.array[wp.mat33, [int]] | None:
   """(ninstance,) the linear map each instance's mesh copy applies to its source mesh
-  (`BakedStretches.stretch`) when a material graph turns object-space normals or tangent frames by
-  their instance's transform (None otherwise)."""
+  (`BakedStretches.stretch`) when a material graph reads its instance's source object frame
+  (`GraphProgram.reads_source_frame` of any material: an instance may be given any; None
+  otherwise)."""
   graph = scene.graph
-  if graph is None or not (graph.tangent_sets() or any(graph.reads_object_normals(m) for m in range(graph.nmaterial))):
+  if graph is None or not graph.reads_source_frame():
     return None
   return wp.array(np.ascontiguousarray(baked.stretch, np.float32), dtype=wp.mat33, device=device)
 

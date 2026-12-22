@@ -1,0 +1,138 @@
+"""What a node graph's source object frame (Object and Generated coordinates, object-space normals,
+Normal Map tangent and object spaces: `GraphProgram.reads_source_frame`) asks of the upload: an
+instance that may show such a material keeps its own transform when static meshes merge, and every
+instance gets its mesh copy's stretch while any material reads one (none otherwise)."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import warp as wp
+
+import raywarp as rw
+from raywarp.core.pipeline.upload import build as upload_build
+from raywarp.core.pipeline.upload import meshes as mesh_upload
+from raywarp.scene.model.report import LoadReport
+from raywarp.scene.model.shader_graph import ENUMS, Binding, GraphBuilder, Op
+
+_QUAD = np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], np.float32)
+_TRIS = np.array([[0, 1, 2], [0, 2, 3]], np.int32)
+_SPACE = ENUMS["normal_map.space"]
+
+
+def _color(g: GraphBuilder, reader: str):  # noqa: ANN202
+  """A color the graph derives from `reader` (an input op or a Normal Map space)."""
+  if reader == "object":
+    return g.node(Op.OBJECT, [])
+  if reader == "generated":
+    return g.node(Op.GENERATED, [])
+  if reader == "object_normal":
+    return g.node(Op.NORMAL, [], sub=1)
+  if reader == "uv":
+    return g.node(Op.UV, [])
+  if reader == "position":
+    return g.node(Op.POSITION, [])
+  return None
+
+
+def _graph(base: int, reader: str):  # noqa: ANN202
+  """One leaf on `base` whose base color (or normal, a Normal Map of space `reader`) reads
+  `reader`."""
+  g = GraphBuilder()
+  bindings = {}
+  if reader.startswith("normal_map."):
+    space = _SPACE[reader.removeprefix("normal_map.")]
+    bindings[Binding.NORMAL] = g.node(
+      Op.NORMAL_MAP, [g.const((0.5, 0.5, 1.0, 1.0)), g.const(1.0)], sub=space, params=[(0.0, 0.0, 0.0, 0.0)]
+    )
+  else:
+    bindings[Binding.BASE_COLOR] = _color(g, reader)
+  return g.build(g.leaf(base, bindings))
+
+
+_READERS = {
+  "object": True,
+  "generated": True,
+  "object_normal": True,
+  "normal_map.TANGENT": True,
+  "normal_map.OBJECT": True,
+  "normal_map.BLENDER_OBJECT": True,
+  "normal_map.WORLD": False,
+  "normal_map.BLENDER_WORLD": False,
+  "uv": False,
+  "position": False,
+}
+
+
+def _scene(reader: str, *, plain_reader: str = "uv") -> rw.Scene:
+  """Two static instances of a material reading `plain_reader` (path "/plain") and two of a material
+  reading `reader` ("/framed"), every one of one mesh, label and segment, at their own (stretched)
+  transforms."""
+  b = rw.SceneBuilder()
+  base = b.add_material(rw.Material(name="base"))
+  plain = b.add_material(rw.Material(name="plain"))
+  framed = b.add_material(rw.Material(name="framed"))
+  b.set_material_graph(plain, _graph(base, plain_reader))
+  b.set_material_graph(framed, _graph(base, reader))
+  mesh = b.add_mesh(_QUAD, _TRIS, uvs=_QUAD[:, :2] * 0.5 + 0.5)
+  stretched = np.diag([1.5, 0.5, 1.0]).astype(np.float32)
+  for k, (mat, name) in enumerate(((plain, "plain"), (plain, "plain"), (framed, "framed"), (framed, "framed"))):
+    xform = np.c_[stretched if k % 2 else np.eye(3, dtype=np.float32), [3.0 * k, 0.0, 0.0]]
+    b.add_instance("mesh", mesh=mesh, material=mat, xform=xform, label="a", segment=7, path=f"/{name}")
+  return b.build()
+
+
+@pytest.mark.parametrize(("reader", "reads"), list(_READERS.items()), ids=list(_READERS))
+def test_the_source_frame_readers_are_the_graph_inputs_of_the_source_object(reader: str, reads: bool) -> None:
+  graph = _scene(reader).graph
+  assert graph is not None
+  assert graph.reads_source_frame(2) == reads
+  assert graph.reads_source_frame() == reads  # the plain material reads UVs only
+  assert not graph.reads_source_frame(1)
+  assert graph.reads_generated() == (reader == "generated")
+
+
+@pytest.mark.parametrize(("reader", "reads"), list(_READERS.items()), ids=list(_READERS))
+def test_static_merging_keeps_the_instances_whose_material_reads_their_source_frame(reader: str, reads: bool) -> None:
+  scene = _scene(reader)
+  report = LoadReport()
+  merged = mesh_upload.merge_static_meshes(scene, report=report)
+  # The plain pair always merges; the other pair merges too when its material reads no source frame.
+  assert report.counts["gpu.instances_merged"] == (1 if reads else 2)
+  framed = np.flatnonzero(np.asarray(merged.instances.material) == 2)
+  assert len(framed) == (2 if reads else 1)
+  if reads:  # each keeps its transform and mesh, in order
+    np.testing.assert_array_equal(merged.instances.xform[framed], scene.instances.xform[2:])
+    np.testing.assert_array_equal(merged.instances.mesh[framed], scene.instances.mesh[2:])
+
+
+@pytest.mark.parametrize(("reader", "reads"), list(_READERS.items()), ids=list(_READERS))
+def test_every_instance_gets_its_copy_stretch_while_a_material_reads_a_source_frame(reader: str, reads: bool) -> None:
+  scene = _scene(reader)
+  baked_scene, _xf, baked = mesh_upload.bake_stretches_with_transforms(scene, scaled=True, report=LoadReport(), paths=["a"] * 4)
+  stretch = upload_build._instance_stretch(baked_scene, baked, device=wp.get_device("cpu"))  # noqa: SLF001
+  if not reads:
+    assert stretch is None  # no consumer: no scene-sized table
+    return
+  assert stretch is not None
+  got = stretch.numpy()
+  s = np.cbrt(1.5 * 0.5)  # the pose keeps the stretch's uniform part
+  for k in range(4):
+    want = np.diag([1.5, 0.5, 1.0]) / s if k % 2 else np.eye(3)
+    np.testing.assert_allclose(got[k], want, rtol=1e-6)
+
+
+def test_a_source_frame_reader_no_instance_shows_still_gets_the_stretches() -> None:
+  """A material no instance shows now may be given to one later (a per-world material table): its
+  graph alone allocates the stretches, no instance of it has to be there."""
+  b = rw.SceneBuilder()
+  base = b.add_material(rw.Material(name="base"))
+  spare = b.add_material(rw.Material(name="spare"))
+  b.set_material_graph(spare, _graph(base, "object"))
+  mesh = b.add_mesh(_QUAD, _TRIS)
+  b.add_instance("mesh", mesh=mesh, material=base, xform=np.c_[np.diag([2.0, 1.0, 1.0]).astype(np.float32), np.zeros(3)])
+  scene = b.build()
+  baked_scene, _xf, baked = mesh_upload.bake_stretches_with_transforms(scene, scaled=True, report=LoadReport(), paths=["a"])
+  stretch = upload_build._instance_stretch(baked_scene, baked, device=wp.get_device("cpu"))  # noqa: SLF001
+  assert stretch is not None
+  np.testing.assert_allclose(stretch.numpy()[0], np.diag([2.0, 1.0, 1.0]) / np.cbrt(2.0), rtol=1e-6)

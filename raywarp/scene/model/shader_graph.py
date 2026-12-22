@@ -697,6 +697,33 @@ class GraphProgram:
     sub = code[:, CODE_MODE] & 0xFFFF
     return bool(np.any((code[:, CODE_OP] == Op.NORMAL_MAP) & ((sub == space["OBJECT"]) | (sub == space["BLENDER_OBJECT"]))))
 
+  def _root_code(self, material: int | None) -> np.ndarray:
+    """Root `material`'s instructions (None: every root's)."""
+    if material is None:
+      return self.code
+    start, count = int(self.roots[material, ROOT_CODE]), int(self.roots[material, ROOT_NCODE])
+    return self.code[start : start + count]
+
+  def reads_generated(self, material: int | None = None) -> bool:
+    """Whether root `material`'s code (None: any root's, each a material an instance may be given)
+    reads Generated coordinates: its source object's coordinates normalized by its source mesh's
+    texture space."""
+    return bool(np.any(self._root_code(material)[:, CODE_OP] == Op.GENERATED))
+
+  def reads_source_frame(self, material: int | None = None) -> bool:
+    """Whether root `material`'s code (None: any root's, each a material an instance may be given)
+    reads its instance's source object frame, the map L, t from the source object to the world
+    (`graph.object_linear`, `graph.object_origin`): Object or Generated coordinates, an
+    object-space NORMAL (sub 1) or a NORMAL_MAP outside the world spaces. An instance that may
+    show such a material keeps its own transform (no static merging) and its mesh copy's stretch."""
+    code = self._root_code(material)
+    op, sub = code[:, CODE_OP], code[:, CODE_MODE] & 0xFFFF
+    space = ENUMS["normal_map.space"]
+    world = (sub == space["WORLD"]) | (sub == space["BLENDER_WORLD"])
+    return bool(
+      np.any((op == Op.OBJECT) | (op == Op.GENERATED) | ((op == Op.NORMAL) & (sub == 1)) | ((op == Op.NORMAL_MAP) & ~world))
+    )
+
   def tangent_sets(self, material: int | None = None) -> frozenset[int]:
     """The UV sets whose corner tangents root `material` reads (None: any root, each a material an
     instance may be given): a tangent-space NORMAL_MAP's set (its param row's first value)."""
