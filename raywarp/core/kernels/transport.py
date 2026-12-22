@@ -2269,7 +2269,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
       c = medium.scattering_channel(sigma_s, point_rand(key, point, wp.static(PD_CHANNEL)))
       weight = wp.vec3(0.0)
       if c >= 0:
-        u = (float(point) + point_rand(key, point, wp.static(PD_JITTER))) * wp.static(1.0 / VOLUME_STRATA)
+        u = medium.stratum(point, wp.static(VOLUME_STRATA), point_rand(key, point, wp.static(PD_JITTER)))
         t = medium.sample_truncated(sigma_t[c], seg, u)
         density = medium.truncated_density(sigma_t, sigma_s, seg, t)
         x = origin + direction * (t - get_f(lay, lay.root_base, wp.static(R_SPAWN), lane))

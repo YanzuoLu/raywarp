@@ -43,6 +43,8 @@ DELTA_ASYMMETRY: Final = 1.0 - 1.0e-4
 ISOTROPIC_ASYMMETRY: Final = 1.0e-3
 # Extinction below which a channel is treated as clear in the truncated free-flight sampling.
 CLEAR_SIGMA: Final = 1.0e-9
+# The largest float32 below 1: the top of a stratified draw.
+BELOW_ONE: Final = 1.0 - 2.0**-24
 _INV_4PI: Final = 1.0 / (4.0 * math.pi)
 _TWO_PI: Final = 2.0 * math.pi
 # A stack entry's words (`MediumStack`): its shell, its medium row, its leaf and its entry
@@ -849,6 +851,18 @@ def scattering_channel(
         return c
       pick -= 1
   return -1
+
+
+@wp.func
+def stratum(
+  # In:
+  j: int,
+  n: int,
+  jitter: float,
+) -> float:
+  """A draw in stratum `j` of `n` equal strata of [0, 1), `jitter` in [0, 1) across it, held at
+  BELOW_ONE: (j + jitter) / n rounds up to 1 in float32 at the top of the last stratum."""
+  return wp.min((float(j) + jitter) / float(n), wp.static(BELOW_ONE))
 
 
 @wp.func

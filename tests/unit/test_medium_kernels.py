@@ -1,5 +1,6 @@
-"""The device medium functions (`kernels/medium.py`): the priority stack, the phase function and
-the segment and free-flight terms, against closed forms on the CPU."""
+"""The device medium functions (`kernels/medium.py`): the priority stack, the phase function, the
+segment and free-flight terms and the strata of a segment's draws, against closed forms on the
+CPU."""
 
 from __future__ import annotations
 
@@ -181,3 +182,22 @@ def test_segment_terms_match_closed_forms():
     device="cpu",
   )
   assert abs(np.trapezoid(out.numpy()[:, 4].astype(np.float64), far) - 1.0) < 1e-3
+
+
+@wp.kernel
+def _last_stratum(jitter: float, n: wp.array1d[wp.int32], out: wp.array2d[wp.float32]):
+  i = wp.tid()
+  u = medium.stratum(n[i] - 1, n[i], jitter)
+  out[i, 0] = u
+  out[i, 1] = medium.sample_truncated(1.0, wp.inf, u)
+
+
+def test_the_top_of_the_last_stratum_draws_below_one():
+  """The largest jitter in the last of n strata, where (n - 1 + jitter) / n rounds to 1 in float32,
+  draws below 1, so the exponential truncated at an unbounded segment draws a finite distance."""
+  n = np.array([2, 3, 4, 7, 16, 64], np.int32)
+  out = wp.zeros((len(n), 2), dtype=wp.float32, device="cpu")
+  wp.launch(_last_stratum, dim=len(n), inputs=[medium.BELOW_ONE, wp.array(n, device="cpu")], outputs=[out], device="cpu")
+  o = out.numpy()
+  assert np.all(o[:, 0] < 1.0), o[:, 0]
+  assert np.all(np.isfinite(o[:, 1])), o[:, 1]
