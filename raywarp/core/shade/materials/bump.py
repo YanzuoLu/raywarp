@@ -36,8 +36,11 @@ def barycentric_step(e1: wp.vec3, e2: wp.vec3, ng: wp.vec3, dp: wp.vec3) -> wp.v
     if y < x or y < z:
       i = 1
     j = 2
-  det = e1[i] * e2[j] - e2[i] * e1[j]
-  if det == 0.0:
+  p = e1[i] * e2[j]
+  q = e2[i] * e1[j]
+  # Compare the two products before subtraction: a fused multiply-subtract can
+  # leave a residual on a collinear pair by rounding just one of the products.
+  if p == q:
     return wp.vec2(0.0)
-  inv = 1.0 / det
+  inv = 1.0 / (p - q)
   return wp.vec2((dp[i] * e2[j] - dp[j] * e2[i]) * inv, (e1[i] * dp[j] - e1[j] * dp[i]) * inv)
