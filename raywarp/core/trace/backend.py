@@ -172,6 +172,12 @@ class TraceBackend(Protocol):
     only: before a frame is submitted and before the backend's structures are released."""
     ...
 
+  def end_transport(self) -> None:
+    """Ends the frame's transport work that its render or a standalone GI update submitted and
+    no camera chunk ended (the GI bakes' of a frame whose camera the transport does not render):
+    its failure word published as a transport frame's is; nothing without such work."""
+    ...
+
   def close(self) -> None:
     """Releases the backend's structures (captured graphs using them then raise)."""
     ...

@@ -207,6 +207,9 @@ class OptixBackend:
   def poll_transport(self) -> None:
     """Nothing: OptiX renders no transport (`TraceBackend.poll_transport`)."""
 
+  def end_transport(self) -> None:
+    """Nothing: OptiX renders no transport (`TraceBackend.end_transport`)."""
+
   def close(self) -> None:
     """Waits for the first frame's compiles and releases the build (waiting for the device)."""
     if self.warm is not None:

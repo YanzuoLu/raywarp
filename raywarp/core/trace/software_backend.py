@@ -196,6 +196,12 @@ class SoftwareBackend:
     if self._wavefront is not None and self._wavefront.transport is not None:
       self._wavefront.transport.poll()
 
+  def end_transport(self) -> None:
+    """The wavefront's transport's `end_frame` while its frame is open
+    (`TraceBackend.end_transport`)."""
+    if self._wavefront is not None and self._wavefront.transport is not None and self._wavefront.transport.is_open:
+      self._wavefront.transport.end_frame()
+
   def _close_wavefront(self) -> None:
     """Releases the wavefront renderer once its device is done (its transport's unreported
     failure raises, the renderer released all the same)."""

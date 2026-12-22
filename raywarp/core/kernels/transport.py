@@ -13,6 +13,11 @@ the material graphs' limits) lanes fit a budget of B bytes besides A bytes of co
 space (`pool_lanes`). Q, D and W are runtime values of the control words (`CTL_*`): a kernel reads
 them and addresses the pool by offset, so a block re-run with a doubled D (and a smaller Q) or a
 smaller W replays the same recorded CUDA graph.
+
+The same queue traces the GI bakes' rays (`TransportWork.goal`, `GiRoots`): a probe, relight or
+basis ray is a root from its first hit as a camera sample is, its light shaded as the probe
+kernels shade a hit (`wf_gi.make_probe_light`), staged per lane and written to its target once its
+block ends without an overflow or a failure (`gi_commit`).
 """
 
 from __future__ import annotations
@@ -38,9 +43,10 @@ from raywarp.core.kernels.abi.rays import (
   ray_offset,
 )
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays
-from raywarp.core.kernels.abi.tables import batched, emission_radiance, exposure_at
+from raywarp.core.kernels.abi.tables import batched, emission_radiance, exposure_at, table_row
 from raywarp.core.kernels.abi.toggles import out_on
 from raywarp.core.kernels.generic import concrete, device_generic, specialize
+from raywarp.core.kernels.surface import env_radiance
 from raywarp.core.kernels.wf_common import (
   AOV_TRANSPARENT_EPS,
   EV_BASE,
@@ -72,6 +78,7 @@ from raywarp.core.kernels.wf_common import (
   START_SPREAD,
   THIN_CENTRED_FIRST,
   WAVEFRONT_FEATURES,
+  WAVEFRONT_GI_FEATURES,
   WORLD_MASK,
   BoundedShadowBatch,
   BudgetQueue,
@@ -84,12 +91,15 @@ from raywarp.core.kernels.wf_common import (
   _apply_rolling_shutter,
   _optics_hit,
   _pack_wf,
+  _thin_shadow_origin_normal,
   _wf_blend_smooth,
   decode_vis_hit_raw,
   fast_div,
   load_vis_raw,
   make_camera_dispatch,
   make_direct_shapers,
+  make_gi_light_evaluators,
+  make_shadow_emitters,
   slot_direction,
   slot_light,
   vis_gi,
@@ -98,6 +108,10 @@ from raywarp.core.kernels.wf_common import (
 )
 from raywarp.core.kernels.wf_secondary import make_area_items, make_layer_terms, resolve_budget_row
 from raywarp.core.shade.environment.background import make_background
+from raywarp.core.shade.gi import cube as cube_lib
+from raywarp.core.shade.gi import kernels as gi_kernels
+from raywarp.core.shade.gi.cube import Cube
+from raywarp.core.shade.gi.probes import MISS_DISTANCE, irradiance
 from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import visible as visible_lights
 from raywarp.core.shade.lights.punctual import Lights
@@ -107,7 +121,7 @@ from raywarp.core.shade.materials.octahedral import pack_unit, unpack_unit
 from raywarp.core.shade.shadows import area as area_lib
 from raywarp.core.trace.rays import camera, primary, seeds
 from raywarp.core.trace.rays.camera import Pixel
-from raywarp.scene.model.shader_graph import LEAF_MATERIAL, ROOT_LEAF, ROOT_NLEAF, ROOT_VOLUME
+from raywarp.scene.model.shader_graph import LEAF_MATERIAL, ROOT_LEAF, ROOT_NLEAF, ROOT_VOLUME, Continuation
 
 if TYPE_CHECKING:
   from collections.abc import Callable
@@ -231,7 +245,8 @@ def fit_pool(
 # (0: none); the deepest parent stack reached; the roots committed; whether the chunk has work
 # left (the loop's condition, `advance_block`); the block's first chunk sample and its roots; the
 # chunk's samples; the block shape in use and the shapes there are (`ladder`, from CTL_LADDER: Q,
-# D and W each); whether a block starts this pass (`init` and the camera stacks run).
+# D and W each); whether a block starts this pass (`init` and the camera stacks run); whether the
+# block's GI roots were written to their targets (`gi_commit`).
 CTL_LANES: Final = 0
 CTL_DEPTH: Final = 1
 CTL_WIDTH: Final = 2
@@ -247,6 +262,7 @@ CTL_SAMPLES: Final = 11
 CTL_STEP: Final = 12
 CTL_STEPS: Final = 13
 CTL_INIT: Final = 14
+CTL_DELIVERED: Final = 15
 CTL_LADDER: Final = 16
 LADDER_STEPS: Final = 16
 CTL_WORDS: Final = CTL_LADDER + 3 * LADDER_STEPS
@@ -360,6 +376,21 @@ KIND_RAY: Final = KIND_TRANSMITTED | KIND_ROUGH | KIND_BOUNCED
 KIND_AOV: Final = 1 << 8
 KIND_LAYERED: Final = 1 << 9
 KIND_SHELL_SHIFT: Final = 10
+# A kind word's history bit, kept by every child: the path left a surface by a reflection (a base,
+# coat or internal one, or a total internal reflection) since its root, so what it escapes with is
+# not its root's sky (a GI root's, `GiRoots`).
+KIND_DEFLECTED: Final = 1 << 7
+
+# What a block's roots are and write (`TransportWork.goal`): camera samples (their radiance and
+# AOVs to the chunk's samples); and the GI's (`GiRoots`): probe rays (their fixed light and its
+# bounce, distance and sky), relight rays (their light), a basis bake's first rays (each group's
+# fixed light, distance and sky) and its later bounces traced again (each group's bounce).
+GOAL_CAMERA: Final = 0
+GOAL_PROBE: Final = 1
+GOAL_RELIGHT: Final = 2
+GOAL_BASIS: Final = 3
+GOAL_BOUNCE: Final = 4
+GOAL_NAMES: Final = ("camera", "probe", "relight", "basis", "basis bounce")
 
 # Spectral channel of a state: RGB until a dispersive interface splits it.
 CHANNEL_RGB: Final = -1
@@ -378,6 +409,11 @@ R_SAMPLE: Final = 3
 R_SPAWN: Final = 4
 R_PSCALE: Final = 5
 R_PIXEL: Final = 6
+# A GI root's (`GiRoots`): the nearest distance along its first ray of a surface that counts as
+# its wall (`gi_wall`; MISS_DISTANCE: none) and its sky (the mean RGB throughput of its branches
+# that escaped straight or through refractions), both floats.
+R_DIST: Final = 8
+R_SKY: Final = 9
 
 # An event row's columns past `wf_common.EV_*` (word `event_base + column * Q + lane`): the
 # current hit (`VisBuffer` encoding, 4 words) and the reflection supplement (the environment a
@@ -740,6 +776,7 @@ def begin_chunk(
   ctl[wp.static(CTL_ACTIVE)] = 0
   ctl[wp.static(CTL_OVERFLOW)] = 0
   ctl[wp.static(CTL_INIT)] = 0
+  ctl[wp.static(CTL_DELIVERED)] = 0
 
 
 @wp.kernel
@@ -787,6 +824,7 @@ def advance_block(
   ctl[wp.static(CTL_OVERFLOW)] = 0
   ctl[wp.static(CTL_DEEPEST)] = 0
   ctl[wp.static(CTL_COMMITTED)] = 0
+  ctl[wp.static(CTL_DELIVERED)] = 0
   ctl[wp.static(CTL_INIT)] = 1
 
 
@@ -807,6 +845,13 @@ CHILDREN: Final = 4
 ROOT_OBS: Final = 1
 ROOT_AOV: Final = 2
 ROOT_AOV_OUT: Final = 4
+# A GI root's flags: its wall (R_DIST) is a fully opaque back face; its tree branched (a pending
+# parent was kept: another path of it may carry light).
+ROOT_BACK: Final = 8
+ROOT_SPLIT: Final = 16
+# The coverage from which a surface along a GI root's first ray counts as its wall
+# (`probe._SOLID`).
+WALL_COVER: Final = 0.5
 
 
 @wp.struct
@@ -837,13 +882,70 @@ class TransportArea:
 
 
 @wp.struct
+class GiRoots:
+  """The GI roots of a block's work (`TransportWork.goal` past GOAL_CAMERA) and what they write
+  (`TransportRunner.trace_gi`).
+
+  Unit u of the batch (a root's `S_SAMPLE`) starts along `first`'s ray u (length -1: no root) from
+  the hit traced there (`first.vis`: both sides of every surface), its key `key[u]` (the light
+  sampling's seed and stream, and the page it lies in, -1 where its target is not written), its
+  cone spreading `spread` per metre, its world the ray's. A lane stages its root's light in rows
+  lane `groups` + k of the work's shadow batch (`TransportWork.sq.accum_hdr`; a probe's fixed light
+  also in `accum_direct`) and its wall and sky in its root record (R_DIST, R_SKY, ROOT_BACK).
+
+  A basis bake's lights fall in groups (`group_of` a light's, -1: none; `group_is_unit`: a single
+  light's group, lit at unit white), the sky in `sky_group`, the ambient and emission in the one
+  after it (or `sky_group` without one); its later bounces read each group's basis `cube` (the
+  aggregated groups' in `vol_scale`). `modes`: the continuation (`shader_graph.Continuation`) of
+  each material row the frame shows (0 past its rows): a GI root traces reflections at a hit that
+  continues in the transport (TRANSPORT, or a shell) only. `record`: the roots' wall and sky are
+  written. `glow`: surfaces and media emit (0: a relight slot of lights or the sky alone, whose
+  emission the constant slot takes).
+
+  The targets (`gi_commit`), by unit: a probe's light `total` and fixed light `fixed`, its wall
+  `dist`, sky `sky` and bounce hit (`weight` 0, `at` -1, `normals` none: the bake traces its
+  bounces again); a relight ray's light `total`; a basis ray's groups' light `basis[k, probe, r]`
+  (of the bake's unit v = `first_unit` + u: r = v // `nprobe`, probe `first_probe` + v %
+  `nprobe`), wall `basis_dist[probe, r]`, sky `basis_sky[probe, r]` and bounce hit `hits` (none).
+  Arrays a target does not write are empty."""
+
+  first: ClosestBatch
+  key: wp.array1d[wp.vec3i]
+  spread: wp.float32
+  groups: wp.int32
+  sky_group: wp.int32
+  record: wp.int32
+  glow: wp.int32
+  group_of: wp.array1d[wp.int32]
+  group_is_unit: wp.array1d[wp.int32]
+  cube: Cube
+  vol_scale: wp.float32
+  modes: wp.array1d[wp.uint8]
+  total: wp.array1d[wp.vec3]
+  fixed: wp.array1d[wp.vec3]
+  dist: wp.array1d[wp.float32]
+  sky: wp.array1d[wp.float32]
+  weight: wp.array1d[wp.vec3]
+  at: wp.array1d[wp.float32]
+  normals: wp.array1d[wp.vec2ui]
+  basis: wp.array3d[wp.vec3]
+  basis_dist: wp.array2d[wp.float32]
+  basis_sky: wp.array2d[wp.float32]
+  hits: gi_kernels.RayHits
+  nprobe: wp.int32
+  first_probe: wp.int32
+  first_unit: wp.int32
+
+
+@wp.struct
 class TransportWork:
   """The block's buffers besides the pool (`make_advance_transport`): the control words, the trace
   batch (Q slots), the bounded shadow batch (Q W slots, its accumulators one per lane: the roots'
-  radiance until committed, then two per soft area shadow item: `TransportArea`; its pool fields
-  set per kernel), the shadow budget rows, the chunk batch the roots commit to (its per-sample
-  accumulators, read by the chunk's finalize), the media, the soft area shadows and the execution
-  guards (a bent path's boundary events, a tree's continuation events)."""
+  radiance until committed, then two per soft area shadow item: `TransportArea`; a GI root's
+  staged rows, `GiRoots`; its pool fields set per kernel), the shadow budget rows, the chunk batch
+  camera roots commit to (its per-sample accumulators, read by the chunk's finalize), the media,
+  the soft area shadows, the execution guards (a bent path's boundary events, a tree's
+  continuation events), what the roots are (`GOAL_*`) and the GI roots' (`GiRoots`)."""
 
   ctl: wp.array1d[wp.int32]
   cb: ClosestBatch
@@ -853,6 +955,8 @@ class TransportWork:
   media: medium.MediaView
   area: TransportArea
   tree_guard: wp.int32
+  goal: wp.int32
+  gi: GiRoots
 
 
 @wp.func
@@ -1047,11 +1151,11 @@ class SurfaceEvent:
 
 
 @wp.func
-def graph_ray(kind_word: int) -> int:
-  """The `graph.RAY_*` bits of a state's ray (kind word `kind_word`), as the wavefront's layers and
-  reflections pass them: a reflection path's glossy reflection; a camera path past a transmission
-  its (rough: glossy, else singular) transmission, past a total internal reflection its
-  reflection, else a camera ray."""
+def graph_ray(kind_word: int, goal: int) -> int:
+  """The `graph.RAY_*` bits of a state's ray (kind word `kind_word`) of a root of `goal`, as the
+  wavefront's layers and reflections pass them: a reflection path's glossy reflection; a root's
+  path past a transmission its (rough: glossy, else singular) transmission, past a total internal
+  reflection its reflection, else its root's ray (a camera ray; a GI root's diffuse one)."""
   if (kind_word & wp.static(KIND_MASK)) == wp.static(KIND_REFLECTION):
     return wp.static(graph.RAY_GLOSSY | graph.RAY_REFLECTION)
   lobe = wp.where((kind_word & wp.static(KIND_ROUGH)) != 0, wp.static(graph.RAY_GLOSSY), wp.static(graph.RAY_SINGULAR))
@@ -1059,7 +1163,7 @@ def graph_ray(kind_word: int) -> int:
     return wp.static(graph.RAY_TRANSMISSION) | lobe
   if (kind_word & wp.static(KIND_BOUNCED)) != 0:
     return wp.static(graph.RAY_REFLECTION) | lobe
-  return wp.static(graph.RAY_CAMERA)
+  return wp.where(goal == wp.static(GOAL_CAMERA), wp.static(graph.RAY_CAMERA), wp.static(graph.RAY_DIFFUSE))
 
 
 @wp.func
@@ -1158,6 +1262,15 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
   shade_direct_lean, shade_direct_budgeted, shade_hit_direct = make_direct_shapers(True)
   area_items = make_area_items(True)
   options = wf_kernel_options(max_registers=None)
+  # The GI roots' shading (`GiRoots`): the probe kernels' lobes, light and bounce (`wf_gi`).
+  from raywarp.core.kernels import wf_gi  # noqa: PLC0415 (the GI kernels import the transport's callers)
+
+  gi_lobes = material.lobes_of(WAVEFRONT_GI_FEATURES)
+  probe_light = wf_gi.make_probe_light(True)
+  probe_bounce, basis_light = wf_gi.probe_bounce, wf_gi.basis_light
+  basis_eval, _basis_source = make_gi_light_evaluators()
+  basis_context, basis_unshadowed = basis_eval.context, basis_eval.unshadowed
+  emit_light_shadows = make_shadow_emitters(True).light_shadows
 
   @wp.func
   def sample_pixel(
@@ -1374,8 +1487,10 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     k: int,
     lane: int,
     cursor: int,
+    goal: int,
   ) -> SurfaceEvent:
-    """Lane `lane`'s surface event (input slot `k`) at the first live part from `cursor` on
+    """Lane `lane`'s surface event (input slot `k`; its root of `goal`) at the first live part from
+    `cursor` on
     (`next_cursor`: a leaf of the material its hit shows that weighs > 0, a part of its split of
     share > 0; cursor -1 and weight 0 past the last): its graph run at the hit again
     (`graph.begin_hit`: a lane's scratch holds the graph of the last hit it ran at), the leaf's
@@ -1402,7 +1517,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     ev.point = origin + direction * ev.hit.dist
     ev.cone = get_f(lay, b, wp.static(S_FOOTPRINT), k) + spread * get_f(lay, b, wp.static(S_TRAVELLED), k)
     ev.glane = graph.lane_of(wp.int64(lane), mats.graph_scratch)
-    ray = graph_ray(get_i(lay, b, wp.static(S_KIND), k))
+    ray = graph_ray(get_i(lay, b, wp.static(S_KIND), k), goal)
     mat_id, nleaf, gctx = begin_hit(
       geo, mats, cams, out, worldid, ev.hit, ev.point, direction, ev.cone, get_i(lay, b, wp.static(S_CAMERA), k), ray, ev.glane
     )
@@ -1588,6 +1703,247 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     set_i(lay, lay.root_base, wp.static(R_FLAGS), lane, flags & ~wp.static(ROOT_OBS))
 
   @wp.func
+  def gi_glow_group(work: TransportWork) -> int:
+    """The group a GI root's ambient light and emission (of surfaces and media) count in
+    (`GiRoots`): a basis bake's past its sky group (the sky group without one), else 0."""
+    gi = work.gi
+    if work.goal != wp.static(GOAL_BASIS):
+      return 0
+    return wp.where(gi.sky_group + 1 < gi.groups, gi.sky_group + 1, gi.sky_group)
+
+  @wp.func
+  def gi_fixed(
+    # Model:
+    work: TransportWork,
+    # In:
+    lane: int,
+    group: int,
+    val: wp.vec3,
+  ):
+    """Adds fixed light `val` (of basis group `group`) of lane `lane`'s GI root to its staged rows
+    (`GiRoots`): a probe ray's to its light and its fixed light, a relight ray's to its light, a
+    basis ray's to its group's; a basis bounce takes none."""
+    goal = work.goal
+    if goal == wp.static(GOAL_BASIS):
+      row = lane * work.gi.groups + group
+      work.sq.accum_hdr[row] = work.sq.accum_hdr[row] + val
+    elif goal == wp.static(GOAL_PROBE) or goal == wp.static(GOAL_RELIGHT):
+      work.sq.accum_hdr[lane] = work.sq.accum_hdr[lane] + val
+      if goal == wp.static(GOAL_PROBE):
+        work.sq.accum_direct[lane] = work.sq.accum_direct[lane] + val
+
+  @wp.func
+  def gi_miss(
+    # Model:
+    env: EnvironmentArrays,
+    lay: TransportLayout,
+    work: TransportWork,
+    # In:
+    base: int,
+    k: int,
+    lane: int,
+    beta: wp.vec3,
+  ):
+    """A GI root's path (the state at `k` of the region at `base`) leaves the scene with
+    throughput `beta`: past its layers (no distance left) it ends dark; else it takes the ambient
+    light and the environment along it (`ENV_LIT`) at its spread once (a basis ray's environment
+    in its sky group, its ambient light in the next), and a path that left no surface by a
+    reflection adds its mean throughput (of its spectral channel alone) to its root's sky."""
+    if get_f(lay, base, wp.static(S_REMAINING), k) <= 0.0 or work.goal == wp.static(GOAL_BOUNCE):
+      return
+    worldid = get_i(lay, base, wp.static(S_WORLD), k)
+    direction = get_v(lay, base, wp.static(S_DIRECTION), k)
+    p = env.params
+    amb = env.ambient_radiance[table_row(worldid, env.ambient_radiance.shape[0])]
+    sky = wp.vec3(0.0)
+    if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (p.rt.flags & wp.static(toggles.ENV_LIT)) != 0:
+      sky = env_radiance(env, p, worldid, direction, get_f(lay, base, wp.static(S_SPREAD), k))
+    if work.goal == wp.static(GOAL_BASIS):
+      gi_fixed(work, lane, gi_glow_group(work), wp.cw_mul(beta, amb))
+      gi_fixed(work, lane, work.gi.sky_group, wp.cw_mul(beta, sky))
+    else:
+      gi_fixed(work, lane, 0, wp.cw_mul(beta, amb + sky))
+    if work.gi.record != 0 and (get_i(lay, base, wp.static(S_KIND), k) & wp.static(KIND_DEFLECTED)) == 0:
+      channel = get_i(lay, base, wp.static(S_CHANNEL), k)
+      mean = (beta[0] + beta[1] + beta[2]) * wp.static(1.0 / 3.0)
+      if channel >= 0:
+        mean = beta[channel] * wp.static(1.0 / 3.0)
+      set_f(lay, lay.root_base, wp.static(R_SKY), lane, get_f(lay, lay.root_base, wp.static(R_SKY), lane) + mean)
+
+  @wp.func
+  def gi_cover(
+    # Model:
+    geo: WavefrontGeo,
+    mats: LayeredMaterials,
+    env: EnvironmentArrays,
+    view: medium.MediaView,
+    lay: TransportLayout,
+    # In:
+    k: int,
+    lane: int,
+    ev: SurfaceEvent,
+  ) -> float:
+    """How far the hit of lane `lane`'s surface event `ev` (input slot `k`) covers the ray as a GI
+    root's wall, in [0, 1]: its live leaves' sum by weight of an ordinary leaf's opacity (1 with
+    transparency off; a MASK it fails, a Transparent leaf: 0) and a solid leaf's covered share
+    that does not enter (a (1 - t)) plus its entering one (a t) where the interface changes the
+    index; an exit through the leaf the path entered by: 1 where it changes the index (a medium's
+    bound of one index on both sides covers nothing)."""
+    if ev.fixed:
+      return wp.where(ev.real and ev.n1 != ev.n2, 1.0, 0.0)
+    b = lay.in_base
+    worldid = get_i(lay, b, wp.static(S_WORLD), k)
+    direction = get_v(lay, b, wp.static(S_DIRECTION), k)
+    size = get_i(lay, b, wp.static(S_STACK), k)
+    p = env.params
+    layered = (p.rt.flags & wp.static(toggles.TRANSPARENCY)) != 0 and (env.bits2 & wp.static(toggles.TRANSPARENCY)) != 0
+    shelled = ev.hit_shell >= 0
+    total = float(0.0)
+    for ordinal in range(graph.leaf_count(mats.graph, ev.mat_id)):
+      _leaf, base, w = graph.graph_leaf(mats.graph, ev.mat_id, ordinal, ev.glane, mats.graph_scratch)
+      if w <= 0.0:
+        continue
+      shares, solid, entry_ior = leaf_parts(
+        geo, mats, view.table, worldid, ev.hit, ev.point, direction, ev.cone, ev.mat_id, ordinal, ev.glane, shelled
+      )
+      value = float(1.0)
+      if solid:
+        row = entry_row(mats.graph, view.table, ev.mat_id, base)
+        it = medium.interface_at(
+          view.table, view.shells, view.stack, size, lane, ev.hit_shell, row, entry_ior, ev.hit.normal, direction
+        )
+        refracts = it.real and it.n1 != it.n2
+        value = shares[wp.static(PART_SURFACE)] + wp.where(refracts, shares[wp.static(PART_ENTRY)], 0.0)
+      elif layered:
+        _l, _b, _w, surf, _n = leaf_surface(
+          geo, mats, worldid, ev.hit, ev.point, direction, ev.cone, ev.mat_id, ordinal, ev.gctx, ev.glane, mats.graph_scratch
+        )
+        value = wp.clamp(surf.alpha, 0.0, 1.0)
+      total += w * value
+    return wp.clamp(total, 0.0, 1.0)
+
+  @wp.func
+  def gi_emit(  # noqa: C901, PLR0915 (a GI root's wall, its blocked branch and every target's light)
+    # Model:
+    geo: WavefrontGeo,
+    mats: LayeredMaterials,
+    lit: Lights,
+    env: EnvironmentArrays,
+    view: medium.MediaView,
+    lay: TransportLayout,
+    work: TransportWork,
+    # In:
+    k: int,
+    lane: int,
+    ev: SurfaceEvent,
+  ):
+    """`emit` of a GI root's surface event `ev` (lane `lane`, input slot `k`). At the hit's first
+    live part, before its leaves split the path (once): on the root's first ray (no bend, no
+    reflection) a hit covering it from WALL_COVER on (`gi_cover`) is a candidate wall, the root's
+    nearest kept (ROOT_BACK: a fully covering back face of a solid, `gi.kernels.back_face`); a
+    fully covering back face (not the exit of a shell the path is inside) ends the path. Then the
+    part's local share S (`SurfaceEvent.scale`): a probe or relight ray's leaf's direct light and
+    emission S (`wf_gi.make_probe_light`, its shadow rays into the lane's window toward the
+    staged rows) and its bounce S times the volume's irradiance there (`wf_gi.probe_bounce`); a
+    basis ray's emission to its glow group and each light's of its group (`wf_gi.basis_light`);
+    a basis bounce's bounce times each group's cube. The immediate terms are taken in the
+    event's first window only."""
+    b = lay.in_base
+    goal = work.goal
+    gi = work.gi
+    sq = bounded_batch(work, lay, lane)
+    first = get_i(lay, lay.event_base, wp.static(EV_BASE), lane) == 0
+    set_i(lay, lay.event_base, wp.static(EV_TOTAL), lane, 0)
+    set_i(lay, lay.event_base, wp.static(EV_VALID), lane, 0)
+    worldid = get_i(lay, b, wp.static(S_WORLD), k)
+    direction = get_v(lay, b, wp.static(S_DIRECTION), k)
+    kind_word = get_i(lay, b, wp.static(S_KIND), k)
+    leading = ev.fixed or ev.cursor == next_cursor(
+      geo, mats, view.table, worldid, ev.hit, ev.point, direction, ev.cone, ev.mat_id, 0, ev.glane, ev.hit_shell >= 0
+    )
+    if first and leading:
+      cover = gi_cover(geo, mats, env, view, lay, k, lane, ev)
+      back = cover >= 1.0 and not ev.fixed and gi_kernels.back_face(geo, ev.hit, direction)
+      d0 = gi.first.direction[get_i(lay, b, wp.static(S_SAMPLE), k)]
+      straight = (kind_word & wp.static(KIND_MASK | KIND_DEFLECTED)) == wp.static(KIND_CAMERA)
+      straight = straight and direction[0] == d0[0] and direction[1] == d0[1] and direction[2] == d0[2]
+      travelled = get_f(lay, b, wp.static(S_TRAVELLED), k)
+      if straight and cover >= wp.static(WALL_COVER) and travelled < get_f(lay, lay.root_base, wp.static(R_DIST), lane):
+        set_f(lay, lay.root_base, wp.static(R_DIST), lane, travelled)
+        flags = get_i(lay, lay.root_base, wp.static(R_FLAGS), lane)
+        flags = wp.where(back, flags | wp.static(ROOT_BACK), flags & ~wp.static(ROOT_BACK))
+        set_i(lay, lay.root_base, wp.static(R_FLAGS), lane, flags)
+      if back:
+        # A solid's back face blocks the path: nothing of it passes or lights.
+        set_i(lay, b, wp.static(S_NEXT_EVENT), k, wp.static(EVENT_END))
+        _set_phase(lay, lane, wp.static(PHASE_NEXT))
+        return
+    share = ev.scale
+    if wp.length_sq(share) > 0.0:
+      surf = ev.surf
+      if reflections.panel_light(mats, lit, worldid, ev.hit.instance_id):
+        surf.emissive = wp.vec3(0.0)
+      view_dir = -direction
+      normal = ev.normal
+      if goal == wp.static(GOAL_BASIS) or goal == wp.static(GOAL_BOUNCE):
+        if wp.dot(normal, view_dir) < 0.0:
+          normal = -normal
+      nov = wp.max(wp.dot(normal, view_dir), 1.0e-4)
+      lobes = gi_lobes(env.dfg_lut, surf, nov)
+      if goal == wp.static(GOAL_BOUNCE):
+        if first:
+          bounce = wp.cw_mul(probe_bounce(lobes, surf), share)
+          for g in range(gi.groups):
+            e = cube_lib.ambient(gi.cube, g, ev.point, surf.ambient_normal, surf.outward)
+            inv = 1.0 / wp.where(gi.group_is_unit[g] != 0, 1.0, gi.vol_scale)
+            row = lane * gi.groups + g
+            work.sq.accum_hdr[row] = work.sq.accum_hdr[row] + wp.cw_mul(bounce, wp.vec3(e[0], e[1], e[2]) * inv)
+      else:
+        p = env.params
+        exposure = exposure_at(env.exposure, worldid)
+        emitted = wp.vec3(0.0)
+        if gi.glow != 0:
+          emitted = emission_radiance(surf.emissive, exposure, relative_emission(p.relative_emission, surf))
+        seed = get_i(lay, b, wp.static(S_KEY_LO), k)
+        if goal == wp.static(GOAL_BASIS):
+          if first:
+            gi_fixed(work, lane, gi_glow_group(work), wp.cw_mul(emitted, share))
+          ctx = basis_context(lit, lobes, normal, view_dir, nov)
+          shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
+          for li in range(wp.min(lit.nlight, gi.group_of.shape[0])):
+            g, light = basis_light(lit, worldid, li, gi.group_of, gi.group_is_unit, gi.groups)
+            if g < 0:
+              continue
+            c, caster = basis_unshadowed(lit, light, lobes, ctx, ev.point, normal, view_dir, nov)
+            w_c = wp.cw_mul(c, share)
+            if wp.length_sq(w_c) <= 0.0:
+              continue
+            if shadowed and caster:
+              sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, ev.point, normal, surf.origin)
+              emit_light_shadows(
+                geo, lit, sq, worldid, light, li, ev.point, sh_n, sh_org, seed, li, w_c, lane * gi.groups + g, 0
+              )
+            elif first:
+              gi_fixed(work, lane, g, w_c)
+        else:
+          sh_flag = wp.where(goal == wp.static(GOAL_PROBE), wp.static(SH_FLAG_DIRECT), 0)
+          stream = get_i(lay, b, wp.static(S_RNG), k)
+          direct_imm = probe_light(
+            geo, lit, sq, worldid, surf, lobes, ev.point, normal, view_dir, nov, share, seed, stream, lane, sh_flag
+          )
+          if first:
+            gi_fixed(work, lane, 0, wp.cw_mul(share, direct_imm + emitted))
+            e = irradiance(env.gi, worldid, ev.point, surf.ambient_normal, surf.outward)
+            bounce = wp.cw_mul(wp.cw_mul(share, probe_bounce(lobes, surf)), wp.vec3(e[0], e[1], e[2]))
+            work.sq.accum_hdr[lane] = work.sq.accum_hdr[lane] + bounce
+    write_start(lay, k, lane, ev.shell, ev.medium, ev.leaf, ev.ior, ev.hit.normal)
+    _set_phase(
+      lay,
+      lane,
+      wp.where(get_i(lay, lay.event_base, wp.static(EV_VALID), lane) > 0, wp.static(PHASE_SHADOW), wp.static(PHASE_NEXT)),
+    )
+
+  @wp.func
   def segment_end(
     # Model:
     geo: WavefrontGeo,
@@ -1598,9 +1954,11 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     base: int,
     k: int,
     lane: int,
+    goal: int,
   ) -> SegmentEnd:
     """Where the segment of the state at `k` of the region at `base` ends: its hit (the lane's),
-    else its remaining distance; for a camera path, a visible light in front."""
+    else its remaining distance; for a camera sample's camera path (`goal`), a visible light in
+    front."""
     end = SegmentEnd()
     worldid = get_i(lay, base, wp.static(S_WORLD), k)
     origin = get_v(lay, base, wp.static(S_ORIGIN), k)
@@ -1612,7 +1970,8 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     end.lit_end = False
     end.light = wp.vec3(0.0)
     kind = get_i(lay, base, wp.static(S_KIND), k) & wp.static(KIND_MASK)
-    if kind == wp.static(KIND_CAMERA) and (lit.bits & wp.static(toggles.SCENE_VISIBLE_LIGHTS)) != 0 and lit.nvisible > 0:
+    camera_path = kind == wp.static(KIND_CAMERA) and goal == wp.static(GOAL_CAMERA)
+    if camera_path and (lit.bits & wp.static(toggles.SCENE_VISIBLE_LIGHTS)) != 0 and lit.nvisible > 0:
       s_res, _li = visible_lights.closest_textured_entry(
         lit.lights, lit.visible, lit.nvisible, lit.extras, worldid, origin, direction, end.t_end
       )
@@ -1651,6 +2010,18 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
       beta = wp.cw_mul(beta, medium.attenuation(view.table.sigma_a[m] + view.table.sigma_s[m], seg))
     set_v(lay, base, wp.static(S_BETA), k, beta)
     set_f(lay, base, wp.static(S_TRAVELLED), k, travelled + wp.min(seg, 1.0e30))
+    if work.goal != wp.static(GOAL_CAMERA):
+      if end.hit.instance_id == -1:
+        gi_miss(env, lay, work, base, k, lane, beta)
+        set_i(lay, base, wp.static(S_NEXT_EVENT), k, wp.static(EVENT_END))
+        _set_phase(lay, lane, wp.static(PHASE_NEXT))
+        return
+      set_i(lay, base, wp.static(S_NEXT_LEAF), k, 0)
+      set_i(lay, base, wp.static(S_NEXT_EVENT), k, 0)
+      for c in range(wp.static(EV_BASE), wp.static(EV_BUDGET) + 1):
+        set_i(lay, lay.event_base, c, lane, 0)
+      _set_phase(lay, lane, wp.static(PHASE_EMIT))
+      return
     acc = wp.vec3(0.0)
     if end.lit_end:
       acc = wp.cw_mul(beta, end.light)
@@ -1704,16 +2075,20 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     elif phase != wp.static(PHASE_EVENT):
       return
     b = lay.in_base
-    end = segment_end(geo, mats, lit, lay, b, k, lane)
+    end = segment_end(geo, mats, lit, lay, b, k, lane, work.goal)
     view = media_view(work, lay)
     m = medium.top_medium(view.table, view.stack, get_i(lay, b, wp.static(S_STACK), k), lane)
     sigma_t = view.table.sigma_a[m] + view.table.sigma_s[m]
     seg = end.t_end + get_f(lay, lay.root_base, wp.static(R_SPAWN), lane)
     if seg > 0.0:
       acc = wp.cw_mul(get_v(lay, b, wp.static(S_BETA), k), medium.segment_emission(sigma_t, view.table.emission[m], seg))
-      work.sq.accum_hdr[lane] = work.sq.accum_hdr[lane] + acc
-      if (get_i(lay, b, wp.static(S_KIND), k) & wp.static(KIND_AOV)) != 0:
-        work.sq.accum_indirect[lane] = work.sq.accum_indirect[lane] + acc
+      if work.goal != wp.static(GOAL_CAMERA):
+        if work.gi.glow != 0:
+          gi_fixed(work, lane, gi_glow_group(work), acc)
+      else:
+        work.sq.accum_hdr[lane] = work.sq.accum_hdr[lane] + acc
+        if (get_i(lay, b, wp.static(S_KIND), k) & wp.static(KIND_AOV)) != 0:
+          work.sq.accum_indirect[lane] = work.sq.accum_indirect[lane] + acc
     finish_segment(env, lay, work, b, k, lane, end)
 
   @wp.kernel(**options)
@@ -1737,7 +2112,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     surface's share (in its first window: emission, ambient, the lights without shadow rays, the
     observation outputs of a camera sample's first visible surface), its shadow rays into the
     lane's slots, the start of the lane's shadow rays (its stack, the shell its point lies on,
-    the face's normal) in the free output state of the lane."""
+    the face's normal) in the free output state of the lane. A GI root's: `gi_emit`."""
     k = wp.tid()
     lay = layout_of(words, reals, work.ctl)
     if k >= work.ctl[wp.static(CTL_ACTIVE)]:
@@ -1746,12 +2121,15 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     if lane < 0 or _phase(lay, lane) != wp.static(PHASE_EMIT):
       return
     b = lay.in_base
+    view = media_view(work, lay)
+    ev = surface_event(geo, mats, cams, out, env, view, lay, k, lane, get_i(lay, b, wp.static(S_NEXT_LEAF), k), work.goal)
+    set_i(lay, b, wp.static(S_NEXT_LEAF), k, ev.cursor)
+    if work.goal != wp.static(GOAL_CAMERA):
+      gi_emit(geo, mats, lit, env, view, lay, work, k, lane, ev)
+      return
     i = get_i(lay, b, wp.static(S_SAMPLE), k)
     _w, pix, _sub, _sx, _sy, _pix_idx = sample_pixel(cams, out, chunk, i)
     headlight_dir = camera.headlight_dir(pix)
-    view = media_view(work, lay)
-    ev = surface_event(geo, mats, cams, out, env, view, lay, k, lane, get_i(lay, b, wp.static(S_NEXT_LEAF), k))
-    set_i(lay, b, wp.static(S_NEXT_LEAF), k, ev.cursor)
     sq = bounded_batch(work, lay, lane)
     first = get_i(lay, lay.event_base, wp.static(EV_BASE), lane) == 0
     set_i(lay, lay.event_base, wp.static(EV_TOTAL), lane, 0)
@@ -1961,19 +2339,24 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     ev: SurfaceEvent,
     e: int,
     headlight_dir: wp.vec3,
+    goal: int,
+    modes: wp.array1d[wp.uint8],
   ) -> Child:
     """Child `e` of lane `lane`'s surface event `ev` (`CHILD_*`; invalid when it carries nothing),
-    of the throughput its leaf carries (`SurfaceEvent.beta`): a camera path's base and coat
+    of the throughput its leaf carries (`SurfaceEvent.beta`): a root path's base and coat
     reflections (`make_layer_terms`' rays, as `shade_layer` pushes them: weighted by the surface's
-    share, the environment they fall back to and their source normal kept for their hit); the
+    share, the environment they fall back to and their source normal kept for their hit; a GI
+    root's (`goal`) only at a shell or where its material continues in the transport, `modes`:
+    the camera's reflections are not traced at the others); the
     continuation: past an ordinary layer its compositing's (below the 8-bit floor or past
     `max_layers`: background along it, as the wavefront layers), past a false interface straight
     on, past a real one refracted with the 1 - F share of the exact unpolarized Fresnel reflectance
     between the stack's indices, tinted by the face as a wavefront layer is (`Coverage.color`:
     OpenPBR's surface transmittance at depth 0, white for a volume), totally reflected inside past
-    the critical angle; a camera path leaving a real interface also reflects F back inside. A
+    the critical angle; a root path leaving a real interface also reflects F back inside. A
     continuation through a transmission or a total internal reflection is marked so for the
-    Light Path of the graphs it meets (`graph_ray`), one straight past a layer keeps its marks."""
+    Light Path of the graphs it meets (`graph_ray`), one straight past a layer keeps its marks;
+    every child keeps KIND_DEFLECTED, which a reflection or a total internal reflection sets."""
     b = lay.in_base
     ch = Child()
     ch.valid = False
@@ -1985,7 +2368,8 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     spread = get_f(lay, b, wp.static(S_SPREAD), k)
     p = env.params
     rough = wp.where(ev.cover.roughness > 0.0, wp.static(KIND_ROUGH), 0)
-    ch.kind = kind | (kind_word & wp.static(KIND_RAY))
+    deflected = kind_word & wp.static(KIND_DEFLECTED)
+    ch.kind = kind | (kind_word & wp.static(KIND_RAY)) | deflected
     ch.reflect = get_i(lay, b, wp.static(S_REFLECT), k)
     ch.footprint = get_f(lay, b, wp.static(S_FOOTPRINT), k)
     ch.spread = spread
@@ -1997,6 +2381,12 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     if e == wp.static(CHILD_BASE) or e == wp.static(CHILD_COAT):
       if kind != wp.static(KIND_CAMERA) or wp.length_sq(ev.scale) <= 0.0 or (geo.rt.flags & wp.static(toggles.UNLIT)) != 0:
         return ch
+      if goal != wp.static(GOAL_CAMERA) and ev.shell < 0:
+        mode = int(0)
+        if ev.mat_id >= 0 and ev.mat_id < modes.shape[0]:
+          mode = int(modes[ev.mat_id])
+        if mode != wp.static(int(Continuation.TRANSPORT)):
+          return ch
       terms = layer_terms(
         geo,
         mats,
@@ -2033,7 +2423,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
         ch.normal = terms.coat_normal
       ch.origin = ev.surf.origin
       ch.footprint = ev.cone
-      ch.kind = wp.static(KIND_REFLECTION) | (kind_word & wp.static(KIND_AOV))
+      ch.kind = wp.static(KIND_REFLECTION | KIND_DEFLECTED) | (kind_word & wp.static(KIND_AOV))
       ch.reflect = 1
       ch.remaining = wp.static(math.inf)
       ch.valid = True
@@ -2049,7 +2439,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
       ch.spread = ev.next_spread
       ch.layers = ch.layers + ev.counted
       if ev.cover.specular_only:
-        ch.kind = kind | wp.static(KIND_TRANSMITTED) | rough
+        ch.kind = kind | wp.static(KIND_TRANSMITTED) | rough | deflected
       if ch.layers >= p.max_layers:
         ch.remaining = 0.0
     else:
@@ -2069,14 +2459,14 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
           if tir:
             ch.direction = reflected_dir
             ch.spread = spread + 2.0 * alpha
-            ch.kind = kind | wp.static(KIND_BOUNCED) | rough
+            ch.kind = kind | wp.static(KIND_BOUNCED | KIND_DEFLECTED) | rough
           else:
             fr = medium.fresnel_dielectric(cosi, ev.n1, ev.n2)
             ch.beta = wp.cw_mul(beta, ev.cover.color) * (1.0 - fr)
             ch.direction = wp.normalize(eta * direction + (eta * cosi - wp.sqrt(k2)) * n_if)
             ch.spread = spread + wp.abs(1.0 - eta) * alpha
             ch.cross = True
-            ch.kind = kind | wp.static(KIND_TRANSMITTED) | rough
+            ch.kind = kind | wp.static(KIND_TRANSMITTED) | rough | deflected
         else:
           ch.cross = True
         if not ch.cross:
@@ -2092,7 +2482,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
           return ch
         ch.direction = reflected_dir
         ch.spread = spread + 2.0 * alpha
-        ch.kind = wp.static(KIND_REFLECTION)
+        ch.kind = wp.static(KIND_REFLECTION | KIND_DEFLECTED)
         ch.reflect = 1
         ch.unoccluded = wp.vec3(0.0)
         ch.normal = -n_if
@@ -2124,7 +2514,8 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     shadow window; its next child (depth first: when a later child follows, the parent is kept
     pending with its cursor past this one; a child into a shell crosses the lane's stack); its
     pending parent when the path ends (resumed here next round); none when its root's tree ends,
-    the root's radiance committed to its chunk sample."""
+    a camera root's radiance committed to its chunk sample (a GI root's stays staged: `gi_commit`).
+    A kept parent marks its root ROOT_SPLIT."""
     k = wp.tid()
     lay = layout_of(words, reals, work.ctl)
     if k >= work.ctl[wp.static(CTL_ACTIVE)]:
@@ -2160,7 +2551,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     later = int(-1)
     ev = SurfaceEvent()
     if cursor < wp.static(EVENT_END):
-      ev = surface_event(geo, mats, cams, out, env, view, lay, k, lane, get_i(lay, b, wp.static(S_NEXT_LEAF), k))
+      ev = surface_event(geo, mats, cams, out, env, view, lay, k, lane, get_i(lay, b, wp.static(S_NEXT_LEAF), k), work.goal)
       root_flags = get_i(lay, lay.root_base, wp.static(R_FLAGS), lane)
       kind_word = get_i(lay, b, wp.static(S_KIND), k)
       if (kind_word & wp.static(KIND_MASK)) == wp.static(KIND_CAMERA) and (root_flags & wp.static(ROOT_AOV)) != 0:
@@ -2168,11 +2559,12 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
         # siblings resumed from it).
         set_i(lay, lay.root_base, wp.static(R_FLAGS), lane, root_flags & ~wp.static(ROOT_AOV))
         set_i(lay, b, wp.static(S_KIND), k, kind_word | wp.static(KIND_AOV))
-      i = get_i(lay, b, wp.static(S_SAMPLE), k)
-      _w, pix, _s, _x, _y, _p = sample_pixel(cams, out, chunk, i)
-      headlight_dir = camera.headlight_dir(pix)
+      headlight_dir = wp.vec3(0.0)
+      if work.goal == wp.static(GOAL_CAMERA):
+        _w, pix, _s, _x, _y, _p = sample_pixel(cams, out, chunk, get_i(lay, b, wp.static(S_SAMPLE), k))
+        headlight_dir = camera.headlight_dir(pix)
       for e in range(cursor, wp.static(CHILDREN)):
-        c = surface_child(geo, mats, lit, env, lay, k, lane, ev, e, headlight_dir)
+        c = surface_child(geo, mats, lit, env, lay, k, lane, ev, e, headlight_dir, work.goal, work.gi.modes)
         if c.valid:
           if e1 < 0:
             e1 = e
@@ -2257,6 +2649,8 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
           return
         child_depth = depth + 1
         wp.atomic_max(work.ctl, wp.static(CTL_DEEPEST), child_depth)
+        split = get_i(lay, lay.root_base, wp.static(R_FLAGS), lane) | wp.static(ROOT_SPLIT)
+        set_i(lay, lay.root_base, wp.static(R_FLAGS), lane, split)
       copy_state(lay, b, k, o, k)
       size = get_i(lay, b, wp.static(S_STACK), k)
       if ch.cross:
@@ -2301,6 +2695,11 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
       _set_phase(lay, lane, resume)
       return
     i = get_i(lay, b, wp.static(S_SAMPLE), k)
+    if work.goal != wp.static(GOAL_CAMERA):
+      # A GI root's light stays staged until its block ends (`gi_commit`).
+      wp.atomic_add(work.ctl, wp.static(CTL_COMMITTED), 1)
+      set_i(lay, o, wp.static(S_LANE), k, -1)
+      return
     work.target.accum_hdr[i] = work.sq.accum_hdr[lane]
     if (get_i(lay, lay.root_base, wp.static(R_FLAGS), lane) & wp.static(ROOT_AOV_OUT)) != 0:
       if out_on(out.bits, wp.static(OUT_DIRECT)):
@@ -2323,6 +2722,175 @@ class TransportKernels(NamedTuple):
   event: wp.Kernel
   emit: wp.Kernel
   next: wp.Kernel
+
+
+# ------------------------------------------------------------------------------------------------
+# GI roots.
+
+
+@wp.kernel
+def gi_init(
+  # In:
+  words: wp.array1d[wp.int32],
+  reals: wp.array1d[wp.float32],
+  work: TransportWork,
+):
+  """When a block starts (CTL_INIT), lane `tid` < CTL_ROOTS starts GI unit CTL_START + `tid` of
+  the work's roots (`GiRoots`) in input slot `tid`: along its first ray with unit throughput in its
+  cone, camera 0, its key's seed and stream, an empty stack (`trace_camera_stacks` fills it) and
+  its first hit (no trace again), its wall none, its sky 0, its staged rows cleared; a unit
+  without a root (its first ray's length -1), like the lanes past the roots, is idle."""
+  lane = wp.tid()
+  lay = layout_of(words, reals, work.ctl)
+  if lane >= lay.q or work.ctl[wp.static(CTL_INIT)] == 0:
+    return
+  gi = work.gi
+  for c in range(wp.static(EVENT_WORDS)):
+    set_i(lay, lay.event_base, c, lane, 0)
+  groups = wp.max(gi.groups, 1)
+  for g in range(groups):
+    work.sq.accum_hdr[lane * groups + g] = wp.vec3(0.0)
+  work.sq.accum_direct[lane] = wp.vec3(0.0)
+  set_i(lay, lay.in_base, wp.static(S_LANE), lane, -1)
+  if lane >= work.ctl[wp.static(CTL_ROOTS)]:
+    return
+  unit = work.ctl[wp.static(CTL_START)] + lane
+  key = gi.key[unit]
+  r = lay.root_base
+  set_i(lay, r, wp.static(R_FLAGS), lane, 0)
+  set_i(lay, r, wp.static(R_PATH_EVENTS), lane, 0)
+  set_i(lay, r, wp.static(R_TREE_EVENTS), lane, 0)
+  set_i(lay, r, wp.static(R_SAMPLE), lane, key[2])
+  set_i(lay, r, wp.static(R_PIXEL), lane, unit)
+  set_f(lay, r, wp.static(R_SPAWN), lane, 0.0)
+  set_f(lay, r, wp.static(R_PSCALE), lane, 1.0)
+  set_f(lay, r, wp.static(R_DIST), lane, wp.static(MISS_DISTANCE))
+  set_f(lay, r, wp.static(R_SKY), lane, 0.0)
+  r0 = gi.first.ray0[unit]
+  if r0[3] <= 0.0:
+    return
+  b = lay.in_base
+  set_v(lay, b, wp.static(S_ORIGIN), lane, wp.vec3(r0[0], r0[1], r0[2]))
+  set_v(lay, b, wp.static(S_DIRECTION), lane, gi.first.direction[unit])
+  set_v(lay, b, wp.static(S_BETA), lane, wp.vec3(1.0))
+  set_f(lay, b, wp.static(S_REMAINING), lane, r0[3])
+  set_f(lay, b, wp.static(S_TRAVELLED), lane, 0.0)
+  set_f(lay, b, wp.static(S_SPREAD), lane, gi.spread)
+  set_f(lay, b, wp.static(S_FOOTPRINT), lane, 0.0)
+  set_f(lay, b, wp.static(S_PDF), lane, 0.0)
+  set_i(lay, b, wp.static(S_WORLD), lane, gi.first.meta[unit][0] & wp.static(WORLD_MASK))
+  set_i(lay, b, wp.static(S_CAMERA), lane, 0)
+  set_i(lay, b, wp.static(S_PIXEL), lane, unit)
+  set_i(lay, b, wp.static(S_SAMPLE), lane, unit)
+  set_i(lay, b, wp.static(S_LANE), lane, lane)
+  set_i(lay, b, wp.static(S_KIND), lane, wp.static(KIND_CAMERA))
+  set_i(lay, b, wp.static(S_CHANNEL), lane, wp.static(CHANNEL_RGB))
+  set_i(lay, b, wp.static(S_EVENT), lane, 0)
+  set_i(lay, b, wp.static(S_LAYERS), lane, 0)
+  set_i(lay, b, wp.static(S_SCATTER), lane, 0)
+  set_i(lay, b, wp.static(S_REFLECT), lane, 0)
+  set_i(lay, b, wp.static(S_STACK), lane, 0)
+  set_i(lay, b, wp.static(S_RNG), lane, key[1])
+  set_i(lay, b, wp.static(S_KEY_LO), lane, key[0])
+  set_i(lay, b, wp.static(S_KEY_HI), lane, unit)
+  set_i(lay, b, wp.static(S_SPLIT), lane, 0)
+  set_i(lay, b, wp.static(S_NEXT_LEAF), lane, 0)
+  set_i(lay, b, wp.static(S_NEXT_EVENT), lane, 0)
+  _store_hit(lay, lane, load_vis_raw(gi.first.vis, unit))
+  _set_phase(lay, lane, wp.static(PHASE_EVENT))
+
+
+@wp.func
+def _gi_done(work: TransportWork) -> bool:
+  """Whether the block's GI roots are all done and may be written: no state left (CTL_ACTIVE 0),
+  none needed more pending parents (CTL_OVERFLOW 0), no failure recorded, not written yet."""
+  ctl = work.ctl
+  return (
+    ctl[wp.static(CTL_ACTIVE)] == 0
+    and ctl[wp.static(CTL_OVERFLOW)] == 0
+    and ctl[wp.static(CTL_DELIVERED)] == 0
+    and work.media.error[wp.static(medium.ERROR_CODE)] == 0
+  )
+
+
+@wp.kernel
+def gi_commit(
+  # In:
+  words: wp.array1d[wp.int32],
+  reals: wp.array1d[wp.float32],
+  work: TransportWork,
+):
+  """After a pass's rounds, once the block's GI roots are done (`_gi_done`; before the next pass
+  moves to another block), lane `tid` < CTL_ROOTS writes its unit's root to the target
+  (`GiRoots`), whole: its staged light, its wall (R_DIST) and its sky. A root whose wall is a fully
+  covering back face (ROOT_BACK) and whose tree never branched (ROOT_SPLIT) is inside a solid: its
+  wall BACKFACE_DISTANCE times its distance, nothing else. A unit without a root writes no light,
+  no wall (MISS_DISTANCE) and no sky; one whose key's page is -1 writes nothing."""
+  lane = wp.tid()
+  lay = layout_of(words, reals, work.ctl)
+  if lane >= work.ctl[wp.static(CTL_ROOTS)] or not _gi_done(work):
+    return
+  gi = work.gi
+  goal = work.goal
+  unit = work.ctl[wp.static(CTL_START)] + lane
+  if gi.key[unit][2] < 0:
+    return
+  rooted = gi.first.ray0[unit][3] > 0.0
+  r = lay.root_base
+  flags = get_i(lay, r, wp.static(R_FLAGS), lane)
+  inside = rooted and (flags & wp.static(ROOT_BACK)) != 0 and (flags & wp.static(ROOT_SPLIT)) == 0
+  lit = rooted and not inside
+  dist = wp.static(MISS_DISTANCE)
+  sky = float(0.0)
+  if rooted:
+    dist = get_f(lay, r, wp.static(R_DIST), lane)
+    sky = get_f(lay, r, wp.static(R_SKY), lane)
+  if inside:
+    dist = wp.static(gi_kernels.BACKFACE_DISTANCE) * dist
+    sky = 0.0
+  groups = wp.max(gi.groups, 1)
+  if goal == wp.static(GOAL_PROBE) or goal == wp.static(GOAL_RELIGHT):
+    total = wp.vec3(0.0)
+    fixed = wp.vec3(0.0)
+    if lit:
+      total = work.sq.accum_hdr[lane]
+      fixed = work.sq.accum_direct[lane]
+    gi.total[unit] = total
+    if goal == wp.static(GOAL_PROBE):
+      gi.fixed[unit] = fixed
+      gi.dist[unit] = dist
+      gi.sky[unit] = sky
+      gi.weight[unit] = wp.vec3(0.0)
+      gi.at[unit] = -1.0
+      up = pack_unit(wp.vec3(0.0, 0.0, 1.0))
+      gi.normals[unit] = wp.vec2ui(up, up)
+    return
+  v = gi.first_unit + unit
+  r_dir = v // gi.nprobe
+  probe = gi.first_probe + (v - r_dir * gi.nprobe)
+  for g in range(groups):
+    light = wp.vec3(0.0)
+    if lit:
+      light = work.sq.accum_hdr[lane * groups + g]
+    gi.basis[g, probe, r_dir] = light
+  if goal == wp.static(GOAL_BASIS):
+    gi.basis_dist[probe, r_dir] = dist
+    gi.basis_sky[probe, r_dir] = sky
+    gi.hits.fixed[probe, r_dir] = wp.vec3(0.0)
+    gi.hits.weight[probe, r_dir] = wp.vec3h(wp.float16(0.0), wp.float16(0.0), wp.float16(0.0))
+    gi.hits.at[probe, r_dir] = -1.0
+    gi.hits.normals[probe, r_dir] = wp.vec2ui(wp.uint32(0), wp.uint32(0))
+
+
+@wp.kernel
+def gi_delivered(
+  # In:
+  work: TransportWork,
+):
+  """After `gi_commit`: the block's GI roots are marked written (CTL_DELIVERED) once they were, so
+  a later pass before the next block writes them no second time."""
+  if _gi_done(work):
+    work.ctl[wp.static(CTL_DELIVERED)] = 1
 
 
 # ------------------------------------------------------------------------------------------------

@@ -22,13 +22,17 @@ pass serves every block and shape:
 * recorded with conditional graph nodes, `wp.capture_while` repeats the pass on the device;
 * recorded without them, the recording is cut (`graph.Segments.cut`): at a replay the pass runs
   as its own graph (recorded at the first replay), the host reading the words after each.
+The GI bakes' probe, relight and basis rays of a frame the transport reaches run in the same
+pool and loop (`trace_gi`): a block's lanes take a slice of the bake's batch, each root from the
+first hit the bake traced for it, staged until its block ends whole and then written to its
+target (`transport.gi_commit`, before the loop moves on), never to a camera output.
 A failure the kernels report (a path or tree past its execution guard, a tree deeper than one
-lane holds) is latched on the device with the submission it came in (each transport frame counts
-one, `transport.count_frame`): the first stays until the runner is dropped, so a later frame
-cannot cover it. Eagerly and at the cut's pass boundaries the host raises it at once
-(`TransportError`); every frame ends with one asynchronous copy of its code word to a page-locked
-word (`end_frame`) that `poll` reads before the next submission, waiting for the stream that
-produced it only when the word holds a failure.
+lane holds) is latched on the device with the submission it came in (each frame counts one at its
+first transport work, a GI bake's or its camera's: `open_frame`, `transport.count_frame`): the
+first stays until the runner is dropped, so a later frame cannot cover it. Eagerly and at the
+cut's pass boundaries the host raises it at once (`TransportError`); every frame ends with one
+asynchronous copy of its code word to a page-locked word (`end_frame`) that `poll` reads before
+the next submission, waiting for the stream that produced it only when the word holds a failure.
 """
 
 from __future__ import annotations
@@ -46,6 +50,7 @@ from raywarp.core.kernels.wf_common import (
   THIN_ALPHA_CUTOUT,
   THIN_BAKE_MASK,
   THIN_CULL,
+  BoundedShadowBatch,
   BudgetQueue,
   ClosestBatch,
   ShadowBatch,
@@ -55,10 +60,13 @@ from raywarp.core.kernels.wf_common import (
 )
 from raywarp.core.pipeline.platform.device import device_caps
 from raywarp.core.pipeline.upload.media import SceneMedia, vacuum_media
+from raywarp.core.shade.gi import kernels as gi_kernels
+from raywarp.core.shade.gi.basis import MAX_BASIS_GROUPS
+from raywarp.core.shade.gi.cube import Cube
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials.material import LayeredMaterials
 from raywarp.core.trace.optix import graph
-from raywarp.core.trace.optix.dispatch import graph_shadows
+from raywarp.core.trace.optix.dispatch import _copy_struct, continuation_modes, gi_transport, graph_shadows
 
 if TYPE_CHECKING:
   from raywarp.core.pipeline.frame import Frame
@@ -99,6 +107,15 @@ def _guards(ctx: FrameContext) -> tuple[int, int]:
   return max(4096, 8 * n), max(65536, 16 * n)
 
 
+def gi_groups(ctx: FrameContext) -> int:
+  """The staged rows a lane of the transport keeps for a GI root (`transport.GiRoots`): a basis
+  bake's most groups (MAX_BASIS_GROUPS), else one, while the GI bakes run in the transport
+  (`gi_transport`); none otherwise. 12 bytes each, within the transport's budget."""
+  if not ctx.effective.gi or not gi_transport(ctx):
+    return 0
+  return MAX_BASIS_GROUPS if ctx.settings.gi.basis else 1
+
+
 def _frame_table(table: medium.MediumTable, frame: Frame) -> medium.MediumTable:
   """The medium table frame `frame` reads: the scene's coefficients, shared, with the frame's
   `specular_ior` table (`medium.row_ior`; the scene's own `table` is not changed)."""
@@ -115,9 +132,12 @@ def _host(n: int, dtype: type, device: wp.Device) -> wp.array:
 
 
 class TransportError(RuntimeError):
-  """A transport frame's first failure (`medium.report`): the submission it came in, its name and
-  the record's world, pixel (the flat index in the world's output images, cameras in order), sample
-  (within the pixel), leaf, shell, count, queue lane and remaining distance."""
+  """A transport frame's first failure (`medium.report`): the submission it came in, its name, what
+  the failing root was (`target`: "camera", or a GI bake's "probe", "relight", "basis" or "basis
+  bounce" ray: `transport.GOAL_NAMES`) and the record's world, pixel (a camera sample's flat index
+  in the world's output images, cameras in order; a GI root's ray in its bake's batch), sample (a
+  camera sample's within the pixel; a GI root's page: its group or relight row), leaf, shell,
+  count, queue lane and remaining distance."""
 
   def __init__(self, record: np.ndarray, remaining: float, detail: str, *, repeated: bool = False) -> None:
     """The failure of error record `record` (`medium.ERROR_*` words), its ray's `remaining`
@@ -126,6 +146,8 @@ class TransportError(RuntimeError):
     self.repeated = repeated
     self.sequence = int(record[medium.ERROR_SEQUENCE])
     self.name = _NAMES.get(code, f"failure_{code}")
+    goal = int(record[medium.ERROR_TARGET])
+    self.target = transport.GOAL_NAMES[goal] if 0 <= goal < len(transport.GOAL_NAMES) else f"target_{goal}"
     self.world = int(record[medium.ERROR_WORLD])
     self.pixel = int(record[medium.ERROR_PIXEL])
     self.sample = int(record[medium.ERROR_SAMPLE])
@@ -134,9 +156,12 @@ class TransportError(RuntimeError):
     self.count = int(record[medium.ERROR_COUNT])
     self.lane = int(record[medium.ERROR_LANE])
     self.remaining = remaining
+    where = f"pixel {self.pixel}, sample {self.sample}"
+    if goal != transport.GOAL_CAMERA:
+      where = f"{self.target} ray {self.pixel} of page {self.sample}"
     super().__init__(
       f"{_FAILURES.get(code, self.name)} (submission {self.sequence}, {self.name}): world {self.world}, "
-      f"pixel {self.pixel}, sample {self.sample}, leaf {self.leaf}, shell {self.shell}, {detail}, lane {self.lane}, "
+      f"{where}, leaf {self.leaf}, shell {self.shell}, {detail}, lane {self.lane}, "
       f"{remaining:.6g} m of the ray left"
     )
 
@@ -211,8 +236,12 @@ class TransportRunner:
     self.device = device
     self.words: wp.array | None = None
     self.shapes: list[transport.PoolShape] = []
-    self._key: tuple[int, int, int, int | None] | None = None
+    self._key: tuple[int, int, int, int | None, int] | None = None
     self.work = transport.TransportWork()
+    # The GI roots' staged rows (`gi_groups` a lane) and the material rows' continuation.
+    self.staged: wp.array | None = None
+    self._modes: tuple[dict[int, object], wp.array] | None = None
+    self._empty: transport.GiRoots | None = None
     self.compaction: LaneCompaction | None = None
     self.error = wp.zeros(medium.ERROR_WORDS, dtype=wp.int32, device=device)
     self.error_dist = wp.zeros(1, dtype=wp.float32, device=device)
@@ -226,6 +255,7 @@ class TransportRunner:
     self._area_plan: AreaPlan | None = None
     self._area_key: tuple[int, int, int, int] | None = None
     self._area_buffers: list[wp.array] = []
+    self._open = False
 
   def release(self) -> None:
     """Drops the pool and the block's buffers once the work using them is done (a failure it
@@ -237,27 +267,34 @@ class TransportRunner:
     self._key = None
     self.work = transport.TransportWork()
     self.compaction = None
+    self.staged = None
+    self._modes = None
     self._area_key = None
     self._area_buffers = []
 
-  def _ensure(self, shells: int, depth: int, width: int, registers: int | None) -> int:
+  def _ensure(self, shells: int, depth: int, width: int, registers: int | None, groups: int) -> int:  # noqa: PLR0915 (every buffer of the pool's shapes)
     """The pool and the buffers of the ladder of block shapes from `fit_pool(..., depth, width)`
     (`transport.ladder`; `registers`: the material graphs', a lane a scratch lane of theirs, None
-    without graphs), all sized for its first (widest) shape: its lanes."""
-    key = (shells, depth, width, registers)
+    without graphs), all sized for its first (widest) shape: its lanes. `groups`: the GI roots'
+    staged rows a lane (`gi_groups`), 12 bytes each taken from the same budget as the pool."""
+    key = (shells, depth, width, registers, groups)
     if self._key == key:
       return self.shapes[0].lanes
     dev = self.device
     if self._key is not None:
       self._drain()
     overhead = OVERHEAD_BYTES
+    reserved = 0
     while True:
-      shapes = transport.ladder(BUDGET_BYTES, overhead, shells, depth, width, graph_registers=registers)
+      shapes = transport.ladder(BUDGET_BYTES - reserved, overhead, shells, depth, width, graph_registers=registers)
       need = overhead_bytes(shapes[0].lanes, dev)
-      if need <= overhead:
+      rows = 12 * groups * shapes[0].lanes
+      if need <= overhead and rows <= reserved:
         break
-      overhead = need
-    pool = (BUDGET_BYTES - overhead) // 4
+      overhead = max(overhead, need)
+      reserved = max(reserved, rows)
+    pool = (BUDGET_BYTES - reserved - overhead) // 4
+    self.staged = wp.zeros(max(reserved // 12, 1), dtype=wp.vec3, device=dev) if groups > 0 else None
     if self.words is None or self.words.shape[0] != pool:
       self.words = wp.zeros(pool, dtype=wp.int32, device=dev)
     q = shapes[0].lanes
@@ -306,10 +343,23 @@ class TransportRunner:
     return q
 
   def begin_frame(self, area: AreaPlan | None = None) -> None:
-    """Before a transport frame's first chunk: its submission is counted on the device, and the
-    soft area shadows its chunks sum planned (`area`; None: none)."""
-    wp.launch(transport.count_frame, dim=1, outputs=[self.error], device=self.device)
+    """Before a transport frame's first chunk: its submission is counted on the device unless the
+    frame's earlier transport work counted it (`open_frame`: its GI bakes), and the soft area
+    shadows its chunks sum planned (`area`; None: none)."""
+    self.open_frame()
     self._area_plan = area
+
+  def open_frame(self) -> None:
+    """At a frame's first transport work (its GI bakes' rays, its shadow batches or its camera's
+    chunks): its submission counted on the device once, until `end_frame`."""
+    if not self._open:
+      wp.launch(transport.count_frame, dim=1, outputs=[self.error], device=self.device)
+      self._open = True
+
+  @property
+  def is_open(self) -> bool:
+    """Whether a frame's transport work was submitted and its frame not ended (`end_frame`)."""
+    return self._open
 
   def area_launch(self, launch: AreaLaunch) -> None:
     """Writes the pass' `launch` from the soft area shadows the frame's chunks summed
@@ -320,11 +370,13 @@ class TransportRunner:
     )
 
   def end_frame(self) -> None:
-    """After the frame's last chunk, outside its loops: one asynchronous copy of the record's code
-    word to the published word (`poll`; the host never clears it)."""
+    """After the frame's last transport work (its camera's last chunk, or a standalone GI
+    update's last bake), outside its loops: one asynchronous copy of the record's code word to the
+    published word (`poll`; the host never clears it)."""
     dev = self.device
     self._stream = wp.get_stream(dev) if dev.is_cuda else None
     wp.copy(self.published, self.error, count=1)
+    self._open = False
 
   def poll(self) -> None:
     """Raises the first failure (`TransportError`) once an ended frame published it (no
@@ -372,11 +424,129 @@ class TransportRunner:
     work = self.work
     work.target = target
     wp.launch(transport.begin_chunk, dim=1, inputs=[n_samples], outputs=[work.ctl], device=self.device)
+    geo, mats, _lit, cams, _env, out = structs
+    words = self.words
+    assert words is not None
+    reals = words.view(wp.float32)
+    k = transport.make_advance_transport()
+
+    def start() -> None:
+      inputs = [geo, mats, cams, seed, chunk, vis, words, reals, work]
+      wp.launch(k.init, dim=q, inputs=inputs, outputs=[out], device=self.device)
 
     def body() -> None:
-      self._pass(ctx, frame, tracer, chunk, seed, vis, structs, q)
+      self._pass(ctx, frame, tracer, chunk, structs, q, work, start, None)
 
     self._run(body)
+
+  def trace_gi(  # noqa: PLR0913 (the bake's batch, its target and its frame's structs)
+    self,
+    ctx: FrameContext,
+    frame: Frame,
+    tracer: object,
+    chunk: WavefrontChunk,
+    structs: Structs,
+    goal: int,
+    roots: transport.GiRoots,
+    count: int,
+  ) -> None:
+    """Traces `count` GI roots of a bake (`goal`, `transport.GOAL_*`; `roots`: their first rays
+    and hits, keys and targets, `transport.GiRoots`, its `modes` set here) through the transport
+    (the module doc): a block's lanes take a slice of the batch, each from the first hit the bake
+    traced for it (no second trace), shaded as the probe kernels shade a hit, and its root written
+    whole once its block ended without an overflow or a failure (`transport.gi_commit`); a block
+    whose trees needed more pending parents runs again deeper, nothing of it written before.
+
+    Raises:
+      TransportError: a path or tree passed its execution guard, or a tree needed more pending
+        parents than one lane holds (eagerly, or at a replay without conditional graph nodes).
+      RuntimeError: a recording without conditional graph nodes outside a `Renderer.capture`.
+      MemoryError: one lane does not fit the transport's budget.
+    """
+    self.open_frame()
+    q = self._prepare(ctx, frame)
+    work = self._gi_work(ctx, goal, roots)
+    dev = self.device
+    words = self.words
+    assert words is not None
+    reals = words.view(wp.float32)
+    wp.launch(transport.begin_chunk, dim=1, inputs=[count], outputs=[work.ctl], device=dev)
+
+    def start() -> None:
+      wp.launch(transport.gi_init, dim=q, inputs=[words, reals, work], device=dev)
+
+    def finish() -> None:
+      wp.launch(transport.gi_commit, dim=q, inputs=[words, reals, work], device=dev)
+      wp.launch(transport.gi_delivered, dim=1, inputs=[work], device=dev)
+
+    def body() -> None:
+      self._pass(ctx, frame, tracer, chunk, structs, q, work, start, finish)
+
+    self._run(body)
+
+  def gi_roots(self, first: ClosestBatch, key: wp.array, spread: float, cube: Cube) -> transport.GiRoots:
+    """GI roots (`transport.GiRoots`) of first rays and hits `first`, keys `key`, cone `spread`
+    and basis cube `cube`: one group, surfaces and media emitting, nothing recorded and no target
+    yet (the bake sets what it writes; the others stay empty)."""
+    roots: transport.GiRoots = _copy_struct(self._targets())
+    roots.first, roots.key, roots.spread, roots.cube = first, key, float(spread), cube
+    roots.groups, roots.sky_group, roots.record, roots.glow = 1, 0, 0, 1
+    roots.vol_scale, roots.nprobe, roots.first_probe, roots.first_unit = 1.0, 1, 0, 0
+    return roots
+
+  def _targets(self) -> transport.GiRoots:
+    """GI roots whose targets and tables are empty arrays (made once)."""
+    if self._empty is None:
+      dev = self.device
+      hits = gi_kernels.RayHits()
+      hits.fixed = wp.empty((0, 0), dtype=wp.vec3, device=dev)
+      hits.weight = wp.empty((0, 0), dtype=wp.vec3h, device=dev)
+      hits.at = wp.empty((0, 0), dtype=wp.float32, device=dev)
+      hits.normals = wp.empty((0, 0), dtype=wp.vec2ui, device=dev)
+      self._empty = transport.GiRoots()
+      e = self._empty
+      e.group_of = e.group_is_unit = wp.empty(0, dtype=wp.int32, device=dev)
+      e.total = e.fixed = e.weight = wp.empty(0, dtype=wp.vec3, device=dev)
+      e.dist = e.sky = e.at = wp.empty(0, dtype=wp.float32, device=dev)
+      e.normals = wp.empty(0, dtype=wp.vec2ui, device=dev)
+      e.basis = wp.empty((0, 0, 0), dtype=wp.vec3, device=dev)
+      e.basis_dist = e.basis_sky = wp.empty((0, 0), dtype=wp.float32, device=dev)
+      e.hits = hits
+      e.modes = wp.empty(0, dtype=wp.uint8, device=dev)
+    return self._empty
+
+  def _gi_work(self, ctx: FrameContext, goal: int, roots: transport.GiRoots) -> transport.TransportWork:
+    """The block's work for GI roots of `goal`: the runner's (`_prepare`) with its shadow batch's
+    staged rows (`staged`), no soft area shadows, the roots (`roots`, the frame's continuation
+    rows set: `_rows`) and their target in its failures."""
+    staged = self.staged
+    assert staged is not None, "the GI's roots run in a transport prepared for them (gi_groups)"
+    base = self.work
+    work = transport.TransportWork()
+    work.ctl, work.cb, work.bq, work.target = base.ctl, base.cb, base.bq, base.target
+    sq: BoundedShadowBatch = _copy_struct(base.sq)
+    sq.accum_hdr = staged
+    work.sq = sq
+    view: medium.MediaView = _copy_struct(base.media)
+    view.target = goal
+    work.media = view
+    work.area = transport.TransportArea()
+    work.tree_guard = base.tree_guard
+    work.goal = goal
+    roots.modes = self._rows(ctx)
+    work.gi = roots
+    return work
+
+  def _rows(self, ctx: FrameContext) -> wp.array:
+    """The continuation of each material row the frame can show (`continuation_modes`, one byte a
+    row; empty without graphs), on the device, made again when the dispatch's modes change."""
+    modes = continuation_modes(ctx)
+    if self._modes is None or self._modes[0] is not modes:
+      rows = np.zeros(max(modes, default=-1) + 1, np.uint8)
+      for m, mode in modes.items():
+        rows[m] = int(mode)
+      self._modes = (modes, wp.array(rows, dtype=wp.uint8, device=self.device))
+    return self._modes[1]
 
   def trace_batch(  # noqa: PLR0913 (the batch and its frame's structs)
     self,
@@ -404,6 +574,7 @@ class TransportRunner:
       RuntimeError: a recording without conditional graph nodes outside a `Renderer.capture`.
       MemoryError: one lane does not fit the transport's budget.
     """
+    self.open_frame()
     q = self._prepare(ctx, frame)
     work = self.work
     dev = self.device
@@ -432,6 +603,13 @@ class TransportRunner:
 
     self._run(body)
 
+  def prepare(self, ctx: FrameContext, frame: Frame) -> None:
+    """Allocates what the frame's transport work uses (`_prepare`: the pool, its buffers and the
+    GI rows; the material rows' continuation and the GI roots' empty targets), outside a capture."""
+    self._prepare(ctx, frame)
+    self._rows(ctx)
+    self._targets()
+
   def _prepare(self, ctx: FrameContext, frame: Frame) -> int:
     """The pool and buffers for the frame's media, graphs and shadows (`_ensure`) and the media
     view of its tables and guards; returns the lanes of the widest block."""
@@ -443,7 +621,8 @@ class TransportRunner:
     shells = media.shells.count
     width = transport.SHADOW_WINDOW if ctx.effective.shadows else 0
     graphs = ctx.scene.graph
-    q = self._ensure(shells, transport.BRANCH_DEPTH, width, None if graphs is None else max(graphs.registers, 1))
+    registers = None if graphs is None else max(graphs.registers, 1)
+    q = self._ensure(shells, transport.BRANCH_DEPTH, width, registers, gi_groups(ctx))
     path_guard, tree_guard = _guards(ctx)
     view = medium.MediaView()
     view.table, view.shells = _frame_table(media.table, frame), media.shell_table
@@ -551,29 +730,33 @@ class TransportRunner:
     frame: Frame,
     tracer: object,
     chunk: WavefrontChunk,
-    seed: wp.array,
-    vis: VisBuffer,
     structs: Structs,
     q: int,
+    work: transport.TransportWork,
+    start: Callable[[], None],
+    finish: Callable[[], None] | None,
   ) -> None:
-    """One pass of the chunk loop (the module doc): the block step, a starting block's roots and
-    camera stacks, `SEGMENT` rounds, the loop's end decided."""
-    geo, mats, _lit, cams, _env, out = structs
+    """One pass of the chunk loop (the module doc) of `work`: the block step, a starting block's
+    roots (`start`) and their medium stacks, `SEGMENT` rounds, the block's end (`finish`: GI roots
+    written), the loop's end decided."""
+    _geo, mats, _lit, cams, _env, out = structs
     dev = self.device
-    work = self.work
     words = self.words
     assert words is not None
     reals = words.view(wp.float32)
     alpha_cutout = bool(chunk.trace_flags & THIN_ALPHA_CUTOUT)
     cull = bool(chunk.trace_flags & THIN_CULL)
+    bake = bool(chunk.trace_flags & THIN_BAKE_MASK)
     k = transport.make_advance_transport()
     wp.launch(transport.advance_block, dim=1, inputs=[self.error, 1], outputs=[work.ctl], device=dev)
-    wp.launch(k.init, dim=q, inputs=[geo, mats, cams, seed, chunk, vis, words, reals, work], outputs=[out], device=dev)
+    start()
     tracer.trace_camera_stacks(  # type: ignore[attr-defined]
-      ctx, frame, (mats, cams, out), words, work, q, alpha_cutout=alpha_cutout, cull=cull, graphs=graph_shadows(ctx)
+      ctx, frame, (mats, cams, out), words, work, q, alpha_cutout=alpha_cutout, cull=cull, graphs=graph_shadows(ctx), bake=bake
     )
     for _ in range(SEGMENT):
-      self._round(ctx, frame, tracer, k, structs, chunk, words, reals, q, alpha_cutout=alpha_cutout, cull=cull)
+      self._round(ctx, frame, tracer, k, structs, chunk, words, reals, q, work, alpha_cutout=alpha_cutout, cull=cull, bake=bake)
+    if finish is not None:
+      finish()
     wp.launch(transport.advance_block, dim=1, inputs=[self.error, 0], outputs=[work.ctl], device=dev)
 
   def _round(  # noqa: PLR0913 (one round's kernels and their structs)
@@ -587,20 +770,30 @@ class TransportRunner:
     words: wp.array,
     reals: wp.array,
     q: int,
+    work: transport.TransportWork,
     *,
     alpha_cutout: bool,
     cull: bool,
+    bake: bool,
   ) -> None:
-    """One round of the block (the module doc)."""
+    """One round of the block of `work` (the module doc)."""
     geo, mats, lit, cams, env, out = structs
     dev = self.device
-    work = self.work
     wp.launch(k.prep, dim=q, inputs=[words, reals, work], device=dev)
     tracer.trace_closest_batch(ctx, frame, geo, cams, chunk, work.cb, max_count=q)  # type: ignore[attr-defined]
     wp.launch(k.event, dim=q, inputs=[geo, mats, lit, env, words, reals, work], device=dev)
     wp.launch(k.emit, dim=q, inputs=[geo, mats, lit, cams, env, chunk, words, reals, work], outputs=[out], device=dev)
     tracer.trace_ordered_batch(  # type: ignore[attr-defined]
-      ctx, frame, (mats, lit, cams, out), words, work, q, alpha_cutout=alpha_cutout, cull=cull, graphs=graph_shadows(ctx)
+      ctx,
+      frame,
+      (mats, lit, cams, out),
+      words,
+      work,
+      q,
+      alpha_cutout=alpha_cutout,
+      cull=cull,
+      graphs=graph_shadows(ctx),
+      bake=bake,
     )
     wp.launch(k.next, dim=q, inputs=[geo, mats, lit, cams, env, chunk, words, reals, work], outputs=[out], device=dev)
     assert self.compaction is not None
@@ -611,8 +804,8 @@ class TransportRunner:
     code = int(err[medium.ERROR_CODE])
     detail = f"{int(err[medium.ERROR_COUNT])} events"
     if code == medium.ERROR_PENDING_DEPTH:
-      shells, _depth, width = self._key if self._key is not None else (0, 0, 0)
-      need = transport.lane_bytes(shells, int(err[medium.ERROR_COUNT]), max(width, 1))
+      shells, _depth, width, _registers, groups = self._key if self._key is not None else (0, 0, 0, None, 0)
+      need = transport.lane_bytes(shells, int(err[medium.ERROR_COUNT]), max(width, 1)) + 12 * groups
       detail = (
         f"{int(err[medium.ERROR_COUNT])} pending parents, {need} bytes a lane beyond the "
         f"{BUDGET_BYTES - OVERHEAD_BYTES} bytes of the transport budget"

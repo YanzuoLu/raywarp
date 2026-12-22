@@ -698,6 +698,7 @@ class Renderer[S](RendererControls[S]):
     self._backend.refit(ctx, frame)  # the probes' rays meet the frame's poses
     baked = self._baked.generation
     self._baked.probes(ctx, frame, self._backend, force=updates)
+    self._backend.end_transport()  # its bakes' transport work is a frame of its own
     if self._baked.generation != baked:
       self._changed()  # a new volume: captured graphs read the old one
 
@@ -1665,6 +1666,7 @@ class Renderer[S](RendererControls[S]):
     backend.refit(ctx, frame)
     ctx = self._bake(ctx, frame)
     backend.launch(ctx, frame, seed)
+    backend.end_transport()  # the GI bakes' transport work of a frame whose camera has none
     self._run_area(ctx, frame, seed)
     self._run_svgf(ctx, frame)
     self._run_decals(frame)

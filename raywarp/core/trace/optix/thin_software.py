@@ -686,9 +686,11 @@ def _make_camera_stack_kernel(alpha_cutout: bool, world_optics: bool = False, gr
     surface bounding one branching into its leaves entering the solid by their weights and one
     straight branch). Each combination of branches is a state of its share: the first is the input
     state, the others its pending parents (resumed at their first hit when it ends,
-    `transport.push_parent`; past D the block re-runs deeper, CTL_OVERFLOW, or past the last ladder
-    shape the frame fails). Nothing before the origin is added: no light or loss of the clipped
-    path. The lane's shadow stack holds the walk's crossings meanwhile."""
+    `transport.push_parent`, the root then marked ROOT_SPLIT; past D the block re-runs deeper,
+    CTL_OVERFLOW, or past the last ladder shape the frame fails). Nothing before the origin is
+    added: no light or loss of the clipped path. The graphs run for the roots' own ray (a camera
+    ray; a GI root's diffuse one: `transport.graph_ray`) in the state's camera. The lane's shadow
+    stack holds the walk's crossings meanwhile."""
     k = wp.tid()
     lay = transport.layout_of(words, reals, work.ctl)
     if work.ctl[transport.CTL_INIT] == 0 or k >= work.ctl[transport.CTL_ACTIVE]:
@@ -722,7 +724,7 @@ def _make_camera_stack_kernel(alpha_cutout: bool, world_optics: bool = False, gr
     glane = int(0)
     if wp.static(graphs):
       glane = graph.lane_of(wp.int64(lane), mats.graph_scratch)
-    kind = wp.static(graph.RAY_CAMERA)
+    kind = transport.graph_ray(0, work.goal)
     total = initial.branches(
       geo, mats, cams, out, view, scratch, worldid, origin, direction, footprint, camid, kind, glane, lane, n
     )
@@ -753,6 +755,8 @@ def _make_camera_stack_kernel(alpha_cutout: bool, world_optics: bool = False, gr
           return
         depth += 1
         wp.atomic_max(work.ctl, transport.CTL_DEEPEST, depth)
+        flags = transport.get_i(lay, lay.root_base, transport.R_FLAGS, lane)
+        transport.set_i(lay, lay.root_base, transport.R_FLAGS, lane, flags | transport.ROOT_SPLIT)
 
   return sw_trace_camera_stacks
 
@@ -1332,15 +1336,16 @@ class SoftwareThinTracer:
     alpha_cutout: bool,
     cull: bool,
     graphs: bool,
+    bake: bool = False,
   ) -> None:
     """Traces the current shadow window of each transport lane of the block in the pool `words`
-    (at most `lanes`; `_make_ordered_shadow_kernel`, through graph surfaces with `graphs`): each
-    lane's in emission order, the lanes in parallel."""
+    (at most `lanes`; `_make_ordered_shadow_kernel`, through graph surfaces with `graphs`; `bake`:
+    the GI's geometry, `THIN_BAKE_MASK`): each lane's in emission order, the lanes in parallel."""
     if lanes <= 0:
       return
     mats, lit, cams, out = structs
     k = _make_ordered_shadow_kernel(alpha_cutout, ctx.effective.world_optics, graphs)
-    sw_geo = self._sw_geo(ctx, frame, bake=False, cull=cull)
+    sw_geo = self._sw_geo(ctx, frame, bake=bake, cull=cull)
     reals = words.view(wp.float32)
     if self._use_bands():
 
@@ -1410,13 +1415,14 @@ class SoftwareThinTracer:
     alpha_cutout: bool,
     cull: bool,
     graphs: bool,
+    bake: bool = False,
   ) -> None:
     """Fills the medium stack of each of the transport block's input states (at most `lanes`) with
     the shells its origin lies in, the graph surfaces bounding them crossed forwards with `graphs`
-    (`_make_camera_stack_kernel`)."""
+    (`_make_camera_stack_kernel`; `bake`: the GI's geometry, `THIN_BAKE_MASK`)."""
     mats, cams, out = structs
     k = _make_camera_stack_kernel(alpha_cutout, ctx.effective.world_optics, graphs)
-    sw_geo = self._sw_geo(ctx, frame, bake=False, cull=cull)
+    sw_geo = self._sw_geo(ctx, frame, bake=bake, cull=cull)
     reals = words.view(wp.float32)
     wp.launch(k, dim=lanes, inputs=[sw_geo, mats, cams, words, reals, work], outputs=[out], device=self.device)
 

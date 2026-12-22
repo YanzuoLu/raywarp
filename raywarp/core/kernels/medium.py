@@ -54,8 +54,8 @@ _LEAF: Final = 2
 _IOR: Final = 3
 # The error words (`MediaView.error`, `report`): code, world, pixel, sample, leaf, shell, event
 # count, the queue lane, the submission the first failure came in (latched from ERROR_FRAME, the
-# count of submitted frames: `transport.count_frame`).
-ERROR_WORDS: Final = 10
+# count of submitted frames: `transport.count_frame`), the roots' target (`MediaView.target`).
+ERROR_WORDS: Final = 11
 ERROR_CODE: Final = 0
 ERROR_WORLD: Final = 1
 ERROR_PIXEL: Final = 2
@@ -66,6 +66,7 @@ ERROR_COUNT: Final = 6
 ERROR_LANE: Final = 7
 ERROR_SEQUENCE: Final = 8
 ERROR_FRAME: Final = 9
+ERROR_TARGET: Final = 10
 # Error codes: a path crossed more boundary events than `MediaView.guard`, a branching tree more
 # continuation events than its own limit, a shadow ray more than the guard, a branching tree
 # needed more pending parents than one lane of the transport's budget holds (the count: the depth
@@ -505,6 +506,8 @@ class MediaView:
       (`report`).
     error: (ERROR_WORDS,) the first failure of the frame (`report`; code 0: none).
     error_dist: (1,) its remaining ray distance [m].
+    target: what the roots of the work write (`transport.GOAL_*`; 0: camera samples), reported
+      with a failure.
   """
 
   table: MediumTable
@@ -514,6 +517,7 @@ class MediaView:
   guard: wp.int32
   error: wp.array1d[wp.int32]
   error_dist: wp.array1d[wp.float32]
+  target: wp.int32
 
 
 @wp.func
@@ -601,11 +605,12 @@ def report(
   remaining: float,
 ):
   """Records failure `code` of a path (its world, pixel, sample, leaf, last shell, event count,
-  lane and remaining distance, the submission it came in) in the error words unless one is
-  recorded already: the first failure stays until the words are released."""
+  lane and remaining distance, the submission it came in and the roots' target) in the error words
+  unless one is recorded already: the first failure stays until the words are released."""
   if wp.atomic_cas(view.error, wp.static(ERROR_CODE), 0, code) != 0:
     return
   view.error[wp.static(ERROR_SEQUENCE)] = view.error[wp.static(ERROR_FRAME)]
+  view.error[wp.static(ERROR_TARGET)] = view.target
   view.error[wp.static(ERROR_WORLD)] = world
   view.error[wp.static(ERROR_PIXEL)] = pixel
   view.error[wp.static(ERROR_SAMPLE)] = sample

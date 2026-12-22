@@ -1012,6 +1012,13 @@ class WavefrontRenderer:
       per_core=_WF_CPU_BANDS_PER_CORE,
     )
 
+  def transport_runner(self) -> TransportRunner:
+    """The software tracer's transport (`TransportRunner`), made at its first use (a transport
+    frame's camera, shadow batches or GI bakes)."""
+    if self.transport is None:
+      self.transport = TransportRunner(self.device)
+    return self.transport
+
   def _gi_scratch(self) -> _GiScratch:
     if self._gi_buf is None:
       self._gi_buf = _GiScratch(self.device)

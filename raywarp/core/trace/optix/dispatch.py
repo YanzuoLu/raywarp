@@ -1013,15 +1013,30 @@ def build_wavefront_structs(  # noqa: PLR0915 (populates all Wavefront frame str
   return geo, mats, lit, cams, env, out
 
 
-def needs_transport(ctx: FrameContext) -> bool:
-  """Whether the frame's samples run through the transport (`WavefrontRenderer.
-  _render_transport_chunk`) from their first ray: software traversal, a color or lit output and
-  a medium the scene can reach (a closed medium shell, solid glass of zero absorption too, or a
-  world that is not vacuum: `GpuScene.media`) or a material row the frame can show that continues
-  one ray per leaf (`continuation_modes`). The one predicate of every software path's choice."""
-  if ctx.features.traversal != "software" or not ctx.effective.any_rgb:
+def transport_reach(ctx: FrameContext) -> bool:
+  """Whether the software traversal's lit rays of the frame run through the transport from their
+  first ray: a medium the scene can reach (a closed medium shell, solid glass of zero absorption
+  too, or a world that is not vacuum: `GpuScene.media`) or a material row the frame can show that
+  continues one ray per leaf (`continuation_modes`). The camera's (`needs_transport`) and the GI
+  bakes' (`gi_transport`) one test."""
+  if ctx.features.traversal != "software":
     return False
   return ctx.scene.media is not None or Continuation.TRANSPORT in continuation_modes(ctx).values()
+
+
+def needs_transport(ctx: FrameContext) -> bool:
+  """Whether the frame's samples run through the transport (`WavefrontRenderer.
+  _render_transport_chunk`) from their first ray: a color or lit output and `transport_reach`.
+  The one predicate of every software path's choice of the camera's."""
+  return bool(ctx.effective.any_rgb) and transport_reach(ctx)
+
+
+def gi_transport(ctx: FrameContext) -> bool:
+  """Whether the GI bakes of the frame (its probe, relight and basis rays: `WavefrontGiRays`) run
+  through the transport from their first ray (`TransportRunner.trace_gi`): `transport_reach`,
+  whatever the cameras output (a standalone `update_gi` too). Geometry queries and the GI's
+  placement, walls, static distances and contact occlusion never do."""
+  return transport_reach(ctx)
 
 
 def graph_shadows(ctx: FrameContext) -> bool:
