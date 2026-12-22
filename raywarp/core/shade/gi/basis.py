@@ -8,7 +8,7 @@ hue rotations such as red -> blue), the indirect irradiance is the exact linear 
   E_w(x, n) = sum_{k=0}^{K-1} c_{w,k} * B_k(x, n)
 
 where each `B_k(x, n)` is an ambient-cube slab baked for light group `k` at unit-white `(1, 1, 1)`
-intensity (up to 7 light groups plus 1 sky/emissive basis, `K <= MAX_BASIS_GROUPS = 8`).
+intensity (up to 7 light groups plus a sky and an emissive-mesh basis, `K <= MAX_BASIS_GROUPS = 9`).
 
 Bake cost: ONE shared geometry trace over the probe rays (`make_basis_trace_kernel`) records hit
 geometry (`RayHits`) and per-group direct illumination (`basis_fixed[k]`) simultaneously, then
@@ -36,6 +36,7 @@ from raywarp.core.shade.gi.atlas import Atlas
 from raywarp.core.shade.gi.cube import FACES, VISIBLE_MIN, Cube, CubeTexture
 from raywarp.core.shade.gi.probes import IRR_TEXELS, MISS_DISTANCE, Volume, lookup, probe_position
 from raywarp.core.shade.lights import area as area_lights
+from raywarp.core.shade.lights import pack as light_pack
 from raywarp.core.shade.lights.portals import empty_portals
 from raywarp.core.shade.lights.punctual import Light, Lights
 from raywarp.core.shade.materials.octahedral import unpack_unit
@@ -43,7 +44,7 @@ from raywarp.core.shade.materials.octahedral import unpack_unit
 if TYPE_CHECKING:
   from collections.abc import Callable
 
-  from raywarp.core.shade.gi.volume import ProbeInputs, ProbeVolume
+  from raywarp.core.shade.gi.volume import Page, ProbeInputs, ProbeVolume
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 0})
 
@@ -104,6 +105,9 @@ class BasisTraceLaunch:
   spread: float
   first: int
   nprobe: int
+  # The world whose camera 0, materials, lights and environment shade the hits (0 for a basis
+  # every world shares; the probe rays trace the static geometry every world shares).
+  world: int
   # The bake's gate flag (`volume.Gate`): no ray traced and no output written while it is 0.
   gate: wp.array1d[int]
   # Outputs:
@@ -113,15 +117,16 @@ class BasisTraceLaunch:
   hits: gi_kernels.RayHits
 
 
-class _BasisWork:
+class BasisWork:
   """The arrays of a basis bake (`BasisVolume.bake`, kept for `rebake`): the trace's outputs, the
-  per-basis irradiance maps and their atlas, the rays' radiance, a `Volume` view over the maps
-  sharing the volume's distances, and the bounces' indirect light (`bounces`)."""
+  per-basis irradiance maps and their atlas, the rays' radiance and the bounces' indirect light
+  (`bounces`); the scratch the bases of a volume's pages bake over one page at a time
+  (`BasisVolume.bake_row`)."""
 
-  def __init__(self, basis: BasisVolume, vol: ProbeVolume, *, bounces: bool) -> None:
-    """Allocates the arrays of `basis` over the probes and rays of `vol`."""
-    dev = basis.device
-    nbasis, nprobe, nray = basis.nbasis, vol.nprobe, vol.rays
+  def __init__(self, nbasis: int, vol: ProbeVolume, *, bounces: bool) -> None:
+    """Allocates the arrays of `nbasis` basis groups over the probes and rays of `vol`."""
+    dev = vol.device
+    nprobe, nray = vol.nprobe, vol.rays
     self.basis_fixed = wp.zeros((nbasis, nprobe, nray), dtype=wp.vec3, device=dev)
     self.ray_dist = wp.full((nprobe, nray), MISS_DISTANCE, dtype=float, device=dev)
     self.ray_sky = wp.zeros((nprobe, nray), dtype=float, device=dev)
@@ -133,27 +138,32 @@ class _BasisWork:
     self.indirect = wp.empty_like(self.basis_fixed) if bounces else None
     self.rep_all = wp.array(np.arange(nbasis).astype(np.int32), dtype=wp.int32, device=dev)
     self.no_portals = empty_portals(dev)
+    self.world_group = wp.zeros(1, dtype=wp.int32, device=dev)
+
+  def view(self, struct: Volume, cube: Cube) -> Volume:
+    """A `Volume` over the basis maps sharing `struct`'s distances and placement, resampled into
+    `cube`."""
     bvol = Volume()
-    bvol.origin = vol.struct.origin
-    bvol.spacing = vol.struct.spacing
-    bvol.counts = vol.struct.counts
-    bvol.normal_bias = vol.struct.normal_bias
-    bvol.max_distance = vol.struct.max_distance
-    bvol.scale = vol.struct.scale
-    bvol.nprobe = nprobe
-    bvol.world_group = wp.zeros(1, dtype=wp.int32, device=dev)
+    bvol.origin = struct.origin
+    bvol.spacing = struct.spacing
+    bvol.counts = struct.counts
+    bvol.normal_bias = struct.normal_bias
+    bvol.max_distance = struct.max_distance
+    bvol.scale = struct.scale
+    bvol.nprobe = struct.nprobe
+    bvol.world_group = self.world_group
     bvol.irradiance = self.basis_irrad
-    bvol.distance = vol.struct.distance
-    bvol.offset = vol.struct.offset
-    bvol.active = vol.struct.active
+    bvol.distance = struct.distance
+    bvol.offset = struct.offset
+    bvol.active = struct.active
     bvol.irradiance_atlas = self.basis_atlas.texture
     bvol.irradiance_tiles = self.basis_atlas.tiles
-    bvol.distance_atlas = vol.struct.distance_atlas
-    bvol.distance_tiles = vol.struct.distance_tiles
-    bvol.cube = basis.cube.struct
-    bvol.relight = vol.struct.relight
-    bvol.extras = vol.struct.extras
-    self.bvol = bvol
+    bvol.distance_atlas = struct.distance_atlas
+    bvol.distance_tiles = struct.distance_tiles
+    bvol.cube = cube
+    bvol.relight = struct.relight
+    bvol.extras = struct.extras
+    return bvol
 
 
 def _copy_struct[S](s: S, **changes: object) -> S:
@@ -282,6 +292,52 @@ def _resample_basis_cube(
     )
 
 
+@wp.func
+def _write_weights(
+  # In:
+  packed: wp.array2d[Light],
+  row: int,
+  group_of: wp.array1d[wp.int32],
+  group_is_unit: wp.array1d[wp.int32],
+  authored_power: wp.array1d[wp.vec3],
+  e: float,
+  authored_env: float,
+  vol_scale: float,
+  nbasis: int,
+  sky_group: int,
+  w: int,
+  # Out:
+  weights: wp.array2d[wp.vec3],
+):
+  """Row w of `weights` from row `row` of the packed lights and environment intensity `e`
+  (`update_basis_weights`)."""
+  for k in range(nbasis):
+    weights[w, k] = wp.vec3(0.0)
+  if packed.shape[0] > 0:
+    n = wp.min(group_of.shape[0], packed.shape[1])
+    for li in range(n):
+      g = group_of[li]
+      if g >= 0 and g < sky_group:
+        light = packed[row, li]
+        if light.active:
+          weights[w, g] = weights[w, g] + light.color * light.intensity
+  for k in range(sky_group):
+    if group_is_unit[k] != 0:
+      weights[w, k] = weights[w, k] * vol_scale
+    else:
+      a = authored_power[k]
+      cur = weights[w, k]
+      ratio = wp.vec3(0.0)
+      for ch in range(3):
+        if a[ch] > 1.0e-30:
+          ratio[ch] = cur[ch] / a[ch]
+      weights[w, k] = ratio
+  sky_w = wp.where(authored_env > 1.0e-30, e / authored_env, e)
+  weights[w, sky_group] = wp.vec3(sky_w, sky_w, sky_w)
+  if sky_group + 1 < nbasis:
+    weights[w, sky_group + 1] = wp.vec3(1.0, 1.0, 1.0)
+
+
 @wp.kernel
 def update_basis_weights(
   # In:
@@ -308,41 +364,138 @@ def update_basis_weights(
   - Emissive-mesh group (`sky_group + 1`): constant `1.0` (unaffected by `env_intensity`).
   """
   w = wp.tid()
-  for k in range(nbasis):
-    weights[w, k] = wp.vec3(0.0)
-  if packed.shape[0] > 0:
-    row = w % packed.shape[0]
-    n = wp.min(group_of.shape[0], packed.shape[1])
-    for li in range(n):
-      g = group_of[li]
-      if g >= 0 and g < sky_group:
-        light = packed[row, li]
-        if light.active:
-          weights[w, g] = weights[w, g] + light.color * light.intensity
-  for k in range(sky_group):
-    if group_is_unit[k] != 0:
-      weights[w, k] = weights[w, k] * vol_scale
-    else:
-      a = authored_power[k]
-      cur = weights[w, k]
-      ratio = wp.vec3(0.0)
-      for ch in range(3):
-        if a[ch] > 1.0e-30:
-          ratio[ch] = cur[ch] / a[ch]
-      weights[w, k] = ratio
+  row = w % wp.max(packed.shape[0], 1)
   e = batched1d(env_intensity, w) if env_intensity.shape[0] > 0 else float(0.0)
-  sky_w = wp.where(authored_env > 1.0e-30, e / authored_env, e)
-  weights[w, sky_group] = wp.vec3(sky_w, sky_w, sky_w)
-  if sky_group + 1 < nbasis:
-    weights[w, sky_group + 1] = wp.vec3(1.0, 1.0, 1.0)
+  _write_weights(
+    packed, row, group_of, group_is_unit, authored_power, e, authored_env, vol_scale, nbasis, sky_group, w, weights
+  )
+
+
+@wp.kernel
+def update_row_weights(
+  # In:
+  packed: wp.array2d[Light],
+  group_of: wp.array1d[wp.int32],
+  group_is_unit: wp.array1d[wp.int32],
+  authored_power: wp.array1d[wp.vec3],
+  env_intensity: wp.array1d[float],
+  authored_env: wp.array1d[float],
+  vol_scale: float,
+  nbasis: int,
+  sky_group: int,
+  world: int,
+  # Out:
+  weights: wp.array2d[wp.vec3],
+):
+  """`update_basis_weights` of world `world` alone into row 0 of `weights`, against the authored
+  powers and sky the basis of its page was baked with (`record_row`)."""
+  row = world % wp.max(packed.shape[0], 1)
+  e = batched1d(env_intensity, world) if env_intensity.shape[0] > 0 else float(0.0)
+  _write_weights(
+    packed, row, group_of, group_is_unit, authored_power, e, authored_env[0], vol_scale, nbasis, sky_group, 0, weights
+  )
+
+
+@wp.func
+def _group_power(
+  # In:
+  packed: wp.array2d[Light],
+  row: int,
+  group_of: wp.array1d[wp.int32],
+  n: int,
+  g: int,
+) -> float:
+  """Summed power (largest channel x intensity, active lights) of group g's lights in a row."""
+  power = float(0.0)
+  for li in range(n):
+    if group_of[li] == g:
+      light = packed[row, li]
+      if light.active:
+        c = light.color
+        power += wp.max(wp.max(wp.max(c[0], c[1]), c[2]) * light.intensity, 0.0)
+  return power
+
+
+@wp.kernel
+def reference_row(
+  # In:
+  gate: wp.array1d[int],
+  packed: wp.array2d[Light],
+  group_of: wp.array1d[wp.int32],
+  group_is_unit: wp.array1d[wp.int32],
+  world: int,
+  sky_group: int,
+  # Out:
+  ref: wp.array2d[Light],
+):
+  """When the gate is set: world `world`'s packed lights as its own basis bakes them, into row 0 of
+  `ref`: an aggregated group (`group_is_unit` 0) dark in that world is baked unit-white (a group
+  lit in it keeps its lights' states: no dark sibling lit; no light from another world)."""
+  if gate[0] == 0:
+    return
+  row = world % packed.shape[0]
+  n = wp.min(wp.min(group_of.shape[0], packed.shape[1]), ref.shape[1])
+  for li in range(n):
+    ref[0, li] = packed[row, li]
+  for g in range(sky_group):
+    if group_is_unit[g] != 0 or _group_power(packed, row, group_of, n, g) > 1.0e-12:
+      continue
+    for li in range(n):
+      if group_of[li] == g:
+        light = ref[0, li]
+        light.active = True
+        light.color = wp.vec3(1.0, 1.0, 1.0)
+        light.intensity = 1.0
+        light.color_intensity = wp.vec3(1.0, 1.0, 1.0)
+        light.range = 0.0
+        light.inv_range_sq = 0.0
+        if light.shape != wp.static(area_lights.SHAPE_NONE):
+          light.radiance = light_pack.area_radiance(light.shape, light.radius, light.half, wp.vec3(1.0, 1.0, 1.0), 1.0)
+        ref[0, li] = light
+
+
+@wp.kernel
+def record_row(
+  # In:
+  gate: wp.array1d[int],
+  ref: wp.array2d[Light],
+  group_of: wp.array1d[wp.int32],
+  env_intensity: wp.array1d[float],
+  world: int,
+  sky_group: int,
+  # Out:
+  authored_power: wp.array1d[wp.vec3],
+  authored_env: wp.array1d[float],
+):
+  """When the gate is set: the powers (colour x intensity of the active lights) of the light
+  groups of `ref` (`reference_row`) and world `world`'s environment intensity, which its basis is
+  baked with (a dark or absent sky: unit intensity, its weight then the intensity itself)."""
+  if gate[0] == 0:
+    return
+  for k in range(authored_power.shape[0]):
+    authored_power[k] = wp.vec3(0.0)
+  n = wp.min(group_of.shape[0], ref.shape[1])
+  for li in range(n):
+    g = group_of[li]
+    if g >= 0 and g < sky_group:
+      light = ref[0, li]
+      if light.active:
+        authored_power[g] = authored_power[g] + light.color * light.intensity
+  e = batched1d(env_intensity, world) if env_intensity.shape[0] > 0 else float(0.0)
+  authored_env[0] = wp.where(e > 1.0e-30, e, 1.0)
 
 
 @final
 class BasisVolume:
   """Full-resolution additive light-group basis GI attached to a `ProbeVolume` (`gi.basis=True`).
 
-  Stores `nbasis <= 8` basis ambient-cube slabs in one `CubeTexture` sharing `vol.cube.walls` plus
-  per-world `(nworld, nbasis)` RGB weights (`~48 KB` at 512 worlds).
+  Stores `nbasis <= MAX_BASIS_GROUPS` basis ambient-cube slabs in one `CubeTexture` sharing
+  `vol.cube.walls` plus per-world `(nworld, nbasis)` RGB weights (`~48 KB` at 512 worlds).
+
+  The basis of a fixed world's page (`world`: `ProbeVolume.pages`, `nworld` 1) bakes that world
+  alone (`bake_row`): its camera 0, materials, lights and environment, the reference lights and
+  authored powers and sky of its own row (`reference_row`, `record_row`), on the device at every
+  bake of the page; its weights are that world's (`update_weights`).
   """
 
   def __init__(
@@ -352,10 +505,14 @@ class BasisVolume:
     nlight: int,
     power: np.ndarray[[int], np.dtype[np.float32]],
     dynamic: tuple[int, ...] = (),
+    *,
+    world: int | None = None,
   ) -> None:
-    """Allocates basis cube slabs sharing `vol.cube.walls` and per-world RGB weights."""
+    """Allocates basis cube slabs sharing `vol.cube.walls` and per-world RGB weights (`world`:
+    the basis of that world's page, see the class doc)."""
     self.device = vol.device
     self.nworld = nworld
+    self.world = world
     self.vol_scale = float(vol.struct.scale)
     group_of, nbasis, is_unit = assign_basis_groups(nlight, power, dynamic)
     self.nbasis = nbasis
@@ -369,8 +526,13 @@ class BasisVolume:
     self.authored_env = 1.0
     # The unit sky the trace reads when the authored one was dark (`bake`; None: the frame's).
     self._unit_env: wp.array[float, [int]] | None = None
-    # The bake's arrays (`_BasisWork`), kept for `rebake` (`bake(keep=True)`).
-    self._work: _BasisWork | None = None
+    # The bake's arrays (`BasisWork`), kept for `rebake` (`bake(keep=True)`), and the view over
+    # them its resamples read.
+    self._work: BasisWork | None = None
+    self._bvol: Volume | None = None
+    # A page's basis: its reference lights (one row) and authored sky, written at its bakes.
+    self.reference: wp.array[Light, [int, int]] | None = None
+    self.authored_row = wp.ones(1, dtype=float, device=self.device)
     self.weights: wp.array[wp.vec3, [int, int]] = wp.ones((max(nworld, 1), nbasis), dtype=wp.vec3, device=self.device)
     # Allocate basis CubeTexture matching `vol.cube` counts exactly and sharing `vol.cube.walls`
     # without allocating duplicate walls or AO textures.
@@ -390,8 +552,10 @@ class BasisVolume:
 
   @property
   def nbytes(self) -> int:
-    """Device memory of the basis cube slabs and per-world weight table."""
-    return self.cube.nbytes + int(self.weights.capacity)
+    """Device memory of the basis cube slabs and per-world weight table (and a page's reference
+    lights)."""
+    reference = int(self.reference.capacity) if self.reference is not None else 0
+    return self.cube.nbytes + int(self.weights.capacity) + reference
 
   def _prepare_reference_lights(self, lit: Lights, all_lights: wp.array[Light, [int, int]] | None) -> None:
     """Ensures an aggregated group (`group_is_unit[g] == 0`, i.e., `nlight > 7`) that is completely
@@ -474,8 +638,9 @@ class BasisVolume:
       # so turning the sky on in other worlds or via DR scales accurately from it.
       self.authored_env = 1.0
       self._unit_env = wp.ones(max(inputs.env.env_intensity.shape[0], 1), dtype=float, device=self.device)
-    self._work = _BasisWork(self, vol, bounces=bounce_fn is not None)
-    self._run(vol, inputs, lit, updates, vol.always, trace_fn, bounce_fn)
+    self._work = BasisWork(self.nbasis, vol, bounces=bounce_fn is not None)
+    self._bvol = self._work.view(vol.struct, self.cube.struct)
+    self._run(vol, vol.page(), inputs, lit, updates, vol.always, trace_fn, bounce_fn)
     if not keep:
       # Release staging arrays: keep only the GPU 3D texture + weights!
       self._work = None
@@ -498,28 +663,80 @@ class BasisVolume:
     unchanged maps and staging texels otherwise). No allocation, no host read. Runs after `vol`'s
     own gated bake, along the directions of its count then (as `bake`)."""
     vol.directions(gate)
-    self._run(vol, inputs, inputs.lights(), updates, gate, trace_fn, bounce_fn)
+    self._run(vol, vol.page(), inputs, inputs.lights(), updates, gate, trace_fn, bounce_fn)
+
+  def prepare_row(self, page: Page, work: BasisWork) -> None:
+    """A page's basis (`world`): the scratch it bakes over (`work`, shared by the pages' bases),
+    its view of `page`, and its reference lights' row; allocated once, outside any capture."""
+    self._work = work
+    self._bvol = work.view(page.struct, self.cube.struct)
+    if self.reference is None:
+      self.reference = wp.zeros((1, max(int(self.group_of.shape[0]), 1)), dtype=Light, device=self.device)
+
+  def bake_row(
+    self,
+    vol: ProbeVolume,
+    page: Page,
+    inputs: ProbeInputs,
+    updates: int,
+    *,
+    trace_fn: Callable[[BasisTraceLaunch, ProbeInputs, Lights], None],
+    bounce_fn: Callable[[BasisTraceLaunch, ProbeInputs, Cube, float, wp.array3d[wp.vec3]], None] | None = None,
+  ) -> None:
+    """When `page`'s gate is set: the basis of world `world`'s page baked as `bake` bakes that
+    world's alone, after the page's own bake (along the directions of its count then): the
+    reference lights and the authored powers and sky of the world's row now (`reference_row`,
+    `record_row`), its hits shaded in that world. Device launches only (`prepare_row` first)."""
+    work, reference, world = self._work, self.reference, self.world
+    assert work is not None and reference is not None and world is not None, "a page's basis is prepared first"
+    gate = page.gate if page.gate is not None else vol.always
+    lit = inputs.lights()
+    dev = self.device
+    wp.launch(
+      reference_row,
+      dim=1,
+      inputs=[gate, lit.lights, self.group_of, self.group_is_unit, world, self.sky_group],
+      outputs=[reference],
+      device=dev,
+    )
+    wp.launch(
+      record_row,
+      dim=1,
+      inputs=[gate, reference, self.group_of, inputs.env.env_intensity, world, self.sky_group],
+      outputs=[self.authored_power, self.authored_row],
+      device=dev,
+    )
+    lit.lights = reference
+    row_inputs = inputs._replace(env=_copy_struct(inputs.env, env_intensity=self.authored_row))
+    vol.directions(gate, page=page)
+    self._run(vol, page, row_inputs, lit, updates, gate, trace_fn, bounce_fn, trace_inputs=row_inputs)
 
   def _run(  # noqa: PLR0913  # the bake's inputs, gate and ray functions
     self,
     vol: ProbeVolume,
+    page: Page,
     inputs: ProbeInputs,
     lit: Lights,
     updates: int,
     gate: wp.array[int, [1]],
     trace_fn: Callable[[BasisTraceLaunch, ProbeInputs, Lights], None],
     bounce_fn: Callable[[BasisTraceLaunch, ProbeInputs, Cube, float, wp.array3d[wp.vec3]], None] | None,
+    *,
+    trace_inputs: ProbeInputs | None = None,
   ) -> None:
-    """The bake's trace, bounces and cube resamples over `self._work`, gated by `gate`."""
-    work = self._work
-    assert work is not None, "a basis rebake needs a kept bake"
+    """The bake's trace, bounces and cube resamples over `self._work`, gated by `gate`, of the
+    maps of `page` (its counter seeds the blends; `trace_inputs`: what the rays read, else
+    `inputs` with the unit sky of a dark authored one)."""
+    work, bvol = self._work, self._bvol
+    assert work is not None and bvol is not None, "a basis rebake needs a kept bake"
     dev = self.device
     nprobe = vol.nprobe
     nray = vol.rays
     nbasis = self.nbasis
-    trace_inputs = inputs
-    if self._unit_env is not None:
-      trace_inputs = inputs._replace(env=_copy_struct(inputs.env, env_intensity=self._unit_env))
+    if trace_inputs is None:
+      trace_inputs = inputs
+      if self._unit_env is not None:
+        trace_inputs = inputs._replace(env=_copy_struct(inputs.env, env_intensity=self._unit_env))
     # Single shared geometry trace across all basis groups.
     q = BasisTraceLaunch()
     q.dirs = vol.dirs
@@ -531,6 +748,7 @@ class BasisVolume:
     q.spread = math.sqrt(4.0 * math.pi / nray)
     q.first = 0
     q.nprobe = nprobe
+    q.world = 0 if self.world is None else self.world
     q.gate = gate
     q.basis_fixed = work.basis_fixed
     q.ray_dist = work.ray_dist
@@ -538,13 +756,12 @@ class BasisVolume:
     q.hits = work.hits
     trace_fn(q, trace_inputs, lit)
     nirr = IRR_TEXELS * IRR_TEXELS
-    bvol = work.bvol
     rep_all = work.rep_all
     runs = (gate, rep_all, nbasis)
 
     def _scale_for(k_basis: int) -> float:
       # Unit-white slabs keep scale=1.0 so high EV100 exposures never underflow float16.
-      return 1.0 if int(self._is_unit_host[k_basis]) != 0 else float(vol.struct.scale)
+      return 1.0 if int(self._is_unit_host[k_basis]) != 0 else float(page.struct.scale)
 
     def blend_and_filter(k_basis: int) -> None:
       bvol.scale = _scale_for(k_basis)
@@ -558,7 +775,7 @@ class BasisVolume:
           vol.irradiance_lobes,
           work.no_portals,
           vol.dirs,
-          vol.updates,
+          page.updates,
           gate,
           rep_all,
           nbasis,
@@ -613,7 +830,7 @@ class BasisVolume:
     for _ in range(max(updates - 1, 0)):
       if bounce_fn is not None and indirect is not None:
         indirect.zero_()
-        bounce_fn(q, trace_inputs, self.cube.struct, float(vol.struct.scale), indirect)
+        bounce_fn(q, trace_inputs, self.cube.struct, float(page.struct.scale), indirect)
       for k_basis in range(nbasis):
         bvol.scale = _scale_for(k_basis)
         if indirect is not None:
@@ -666,7 +883,28 @@ class BasisVolume:
     wp.copy(self.authored_power, scratch[0])
 
   def update_weights(self, packed: wp.array[Light, [int, int]], env_intensity: wp.array[float, [int]]) -> None:
-    """Updates per-world basis weights on device (0 relight rays, graph-capturable)."""
+    """Updates per-world basis weights on device (0 relight rays, graph-capturable); a page's
+    basis: its world's, against what its last bake recorded (`record_row`)."""
+    if self.world is not None:
+      wp.launch(
+        update_row_weights,
+        dim=1,
+        inputs=[
+          packed,
+          self.group_of,
+          self.group_is_unit,
+          self.authored_power,
+          env_intensity,
+          self.authored_row,
+          self.vol_scale,
+          self.nbasis,
+          self.sky_group,
+          self.world,
+        ],
+        outputs=[self.weights],
+        device=self.device,
+      )
+      return
     wp.launch(
       update_basis_weights,
       dim=max(self.nworld, 1),

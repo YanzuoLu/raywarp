@@ -543,8 +543,10 @@ class ProbeVolume:
     self.kept_hits: kernels.RayHits | None = None
     # The per-world tint of a relit volume (`relight.Relight`, set by the renderer's bake).
     self.relight: Relight | None = None
-    # Linear light-group basis GI (`basis.BasisVolume`, set when `gi.basis=True`).
+    # Linear light-group basis GI (`basis.BasisVolume`, set when `gi.basis=True`); fixed worlds:
+    # one per world's page (`attach_bases`).
     self.basis: BasisVolume | None = None
+    self.bases: tuple[BasisVolume, ...] = ()
     # Rectangular light portals for 25% MIS sampling in GI probe updates.
     self.portals: portals_lib.PortalTable = portals if portals is not None else portals_lib.empty_portals(device)
 
@@ -625,14 +627,25 @@ class ProbeVolume:
     """Fixed worlds: raises MemoryError, before the pages are allocated, when the device's free
     memory cannot hold them and a page's bake scratch (the least a bake needs: one page at a
     time). A page holds its maps, its atlas (staging texels and texture), its cube slabs (staging
-    texels and texture: the six slabs of a one-world volume, `cube.layout`) and its counter."""
+    texels and texture: the six slabs of a one-world volume, `cube.layout`) and its counter; with
+    gi.basis its basis's slabs (six per basis group), weights and authored powers too."""
     nirr = IRR_TEXELS * IRR_TEXELS
+    nray_all = self.nprobe * self.rays
     _tiles, width, height = atlas_layout(self.nprobe, IRR_TEXELS)
     maps, atlas = self.nprobe * nirr * 8, 2 * width * height * 4 * 2
     cube = 2 * math.prod(self.cube.texel_shape[:3]) * 8
     page = maps + atlas + cube + 8
     # The update's ray results, its 2-cascade buffers and a gated bake's kept hits.
-    scratch = self.nprobe * self.rays * (16 + 4) + 2 * maps + self.nprobe * self.rays * (12 + 6 + 4 + 8)
+    scratch = nray_all * (16 + 4) + 2 * maps + nray_all * (12 + 6 + 4 + 8)
+    k = self._basis_groups
+    if k > 0:
+      counts = self.cube.struct.counts
+      _t, slab_height, slab_depth = cube_lib.layout((counts[0], counts[1], counts[2]), FACES * k)
+      page += 2 * counts[0] * slab_height * slab_depth * 8 + 2 * k * 12 + 4
+      # `basis.BasisWork`: traced light and indirect light per group, distances, sky, hits, maps
+      # (and their unfiltered copy and atlas), ray radiance.
+      _tiles, bwidth, bheight = atlas_layout(k * self.nprobe, IRR_TEXELS)
+      scratch += 2 * k * nray_all * 12 + nray_all * (4 + 4 + 30 + 16) + 2 * k * maps + 2 * bwidth * bheight * 4 * 2
     # The placement: distance maps and atlas, offsets, flags, walls and contact occlusion.
     shared = vol.distance.capacity + vol.offset.capacity + vol.active.capacity + self.distance_atlas.nbytes
     shared += self.cube.nbytes - cube
@@ -744,6 +757,19 @@ class ProbeVolume:
       page.struct.extras = self._extras_buf
     self.distance_atlas.refresh(self.struct.distance)
 
+  def attach_bases(self, bases: tuple[BasisVolume, ...]) -> None:
+    """Fixed worlds: binds the basis of each world's page (`BasisVolume.world`) into its
+    `GiExtras` element, not read until its page's bake turns it on (`rebake_rows`)."""
+    self.bases = bases
+    for w, basis in enumerate(bases):
+      ex = self._page_extras[w]
+      ex.basis_texture = basis.cube.struct.texture
+      ex.basis_tiles = basis.cube.struct.tiles
+      ex.basis_weights = basis.weights
+      ex.nbasis = basis.nbasis
+      ex.basis_active = 0
+    self._extras_buf.assign(self._page_extras)
+
   def attach_basis(self, basis: BasisVolume) -> None:
     """Binds `basis`'s ambient-cube slabs and per-world weights into `Volume.extras`."""
     self.basis = basis
@@ -763,7 +789,7 @@ class ProbeVolume:
     if self.fixed:
       atlases += sum(a.nbytes for a in self._atlases[1:]) + sum(p.cube.nbytes for p in self.pages[1:])
     relight = self.relight.nbytes if self.relight is not None else 0
-    basis = self.basis.nbytes if self.basis is not None else 0
+    basis = (self.basis.nbytes if self.basis is not None else 0) + sum(b.nbytes for b in self.bases)
     return int(sum(a.capacity for a in arrays if a is not None)) + self.groups.nbytes + atlases + relight + basis
 
   def ray_buffers(self) -> tuple[wp.array[wp.vec4, [int, int]], wp.array[float, [int, int]]]:
@@ -1030,11 +1056,12 @@ class ProbeVolume:
     page.atlas.refresh(irradiance)
     page.cube.struct.texture.copy_from(staging)
 
-  def basis_lookup(self, gate: Gate, *, active: bool) -> None:
+  def basis_lookup(self, gate: Gate, *, active: bool, row: int = 0) -> None:
     """When `gate`'s flag is set, whether probe lookups (`probes.irradiance`) read the attached
     basis slabs (`active`) or the volume's own cube: a gated cold re-bake reads its own cube, as a
-    fresh bake does before `attach_basis`, and the slabs again once the basis is baked again."""
-    wp.launch(kernels.set_basis_active, dim=1, inputs=[gate, int(active)], outputs=[self._extras_buf], device=self.device)
+    fresh bake does before `attach_basis`, and the slabs again once the basis is baked again
+    (`row`: fixed worlds, world `row`'s page)."""
+    wp.launch(kernels.set_basis_active, dim=1, inputs=[gate, int(active), row], outputs=[self._extras_buf], device=self.device)
 
   def prepare_rebake(self) -> None:
     """Allocates what a gated bake (`bake` with a gate) uses, outside a CUDA graph capture: the
@@ -1093,9 +1120,12 @@ class ProbeVolume:
   def rebake_rows(self, inputs: ProbeInputs, lit: Lights, updates: int) -> None:
     """Fixed worlds: the pages this round's work table runs (`groups.Groups.mark_rows`), each
     reset and baked again as a fresh bake of its world (`reset_irradiance`, `bake`: `updates`
-    updates, on the kept hits); the others keep every byte."""
-    for page, g in self._runs(None):
+    updates, on the kept hits; a page's basis is off meanwhile, its bake reading its own cube as a
+    fresh one does: `BasisVolume.bake_row` bakes the basis next); the others keep every byte."""
+    for w, (page, g) in enumerate(self._runs(None)):
       self._reset(page, g)
+      if self.bases:
+        self.basis_lookup(g, active=False, row=w)
       self._bake(page, g, inputs, lit, updates, kept=True)
 
   def _bake(self, page: Page, gate: Gate, inputs: ProbeInputs, lit: Lights, updates: int, *, kept: bool) -> None:

@@ -55,10 +55,11 @@ def _math(g: GraphBuilder, op: str, *args: Value) -> Value:
   return g.node(Op.MATH, [*args, *pad], sub=enum_value("math.operation", op))
 
 
-def _scene(read: str) -> rw.Scene:
-  """A 2 x 2 x 2 m room with a window under a constant sky, lit by an emissive ceiling panel and a
-  sphere light; its floor mixes leaves a and b (b tilted, emitting) by a factor of what `read`
-  names (`_READS`) at the hit: the probes' light depends on each world's camera 0."""
+def _scene(read: str, nlight: int = 1, *, panel: bool = True) -> rw.Scene:
+  """A 2 x 2 x 2 m room with a window under a constant sky, lit by an emissive ceiling panel
+  (`panel`) and `nlight` sphere lights (the first of 30 W, the others dimmer, along the room); its
+  floor mixes leaves a and b (b tilted, emitting) by a factor of what `read` names (`_READS`) at
+  the hit: the probes' light depends on each world's camera 0."""
   b = rw.SceneBuilder()
   a_id, b_id = b.add_material(_A), b.add_material(_B)
   wall, glow = b.add_material(_WALL), b.add_material(_GLOW)
@@ -71,7 +72,8 @@ def _scene(read: str) -> rw.Scene:
   b.set_material_graph(floor, g.build(g.mix(fac, g.leaf(a_id), leaf_b)))
   b.add_instance("box", size=(1.1, 1.1, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=floor)
   b.add_instance("box", size=(0.2, 0.2, 0.3), xform=np.c_[np.eye(3), [0.3, -0.2, 0.3]], material=wall)
-  b.add_instance("box", size=(0.3, 0.3, 0.01), xform=np.c_[np.eye(3), [0.0, 0.0, 1.98]], material=glow)
+  if panel:
+    b.add_instance("box", size=(0.3, 0.3, 0.01), xform=np.c_[np.eye(3), [0.0, 0.0, 1.98]], material=glow)
   boxes = [((-1.1, -1.1, 2.0), (1.1, 1.1, 2.1)), ((-1.1, -1.0, 0.0), (-1.0, 1.0, 2.0)), ((1.0, -1.0, 0.0), (1.1, 1.0, 2.0))]
   boxes += [((-1.1, -1.1, 0.0), (1.1, -1.0, 2.0)), ((-1.1, 1.0, 0.0), (-0.4, 1.1, 2.0)), ((0.4, 1.0, 0.0), (1.1, 1.1, 2.0))]
   boxes += [((-0.4, 1.0, 0.0), (0.4, 1.1, 0.8)), ((-0.4, 1.0, 1.6), (0.4, 1.1, 2.0))]
@@ -80,6 +82,9 @@ def _scene(read: str) -> rw.Scene:
     b.add_instance("box", size=tuple((hi - lo) / 2), xform=np.c_[np.eye(3), (lo + hi) / 2], material=wall)
   b.add_environment(rw.scene.EnvironmentLight(intensity=50.0))
   b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=30.0, radius=0.05, xform=np.c_[np.eye(3), [-0.4, 0.3, 1.2]]))
+  for i in range(1, nlight):
+    at = [-0.7 + 0.15 * i, -0.5 + 0.1 * i, 0.4 + 0.1 * i]
+    b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=20.0 - i, radius=0.05, xform=np.c_[np.eye(3), at]))
   return b.build()
 
 
@@ -92,19 +97,31 @@ def _renderer(
   update_every: int = 0,
   relight: str = "on_change",
   per_world: rw.PerWorld | None = None,
+  basis: bool = False,
+  nlight: int = 1,
+  panel: bool = True,
+  rows: tuple[tuple[str, object], ...] = (),
 ) -> rw.Renderer[None]:
-  """A renderer of `_scene(read)` with GI, one world per letter of `poses` with camera 0 at that
-  pose (`_POSES`; camera 1, when `ncam` is 2, at A), not yet rendered."""
+  """A renderer of `_scene(read, nlight, panel=panel)` with GI (`basis`: gi.basis), one world per
+  letter of `poses` with camera 0 at that pose (`_POSES`; camera 1, when `ncam` is 2, at A), not
+  yet rendered; `rows`: (per-world field, value of every world's row) written first (`_write`)."""
   settings = rw.RenderSettings(
     outputs=rw.Outputs.of("hdr"),
     performance=rw.settings.Performance(traversal="software"),
     gi=rw.settings.GI(
-      enabled=True, spacing=0.5, max_probes=64, rays=32, bake_updates=3, update_every=update_every, relight=relight
+      enabled=True,
+      spacing=0.5,
+      max_probes=64,
+      rays=32,
+      bake_updates=3,
+      update_every=update_every,
+      relight=relight,
+      basis=basis,
     ),
     lighting=rw.settings.Lights(emissive_lights=False),
   ).replace(**{"reflections.enabled": False, "exposure.mode": "manual", "exposure.ev100": 0.0})
   r = rw.Renderer(
-    rw.upload(_scene(read), device),
+    rw.upload(_scene(read, nlight, panel=panel), device),
     nworld=len(poses),
     cameras=[rw.CameraSpec(fovy=90.0)] * ncam,
     resolution=(_RES, _RES),
@@ -117,7 +134,22 @@ def _renderer(
     if ncam > 1:
       values[w, 1] = _POSES["A"]
   r.camera_pose.assign(values)
+  for field, row in rows:
+    for w in range(r.nworld):
+      _write(r, field, w, row)
   return r
+
+
+def _write(r: rw.Renderer[None], field: str, w: int, row: object) -> None:
+  """Writes world w's row of per-world field `field` in place (a light field: one value per light;
+  "material.base_color": the room's wall colour)."""
+  table = r.per_world[field]
+  values = table.numpy()
+  if field == "material.base_color":
+    values[w, _WALL_ROW, :3] = row
+  else:
+    values[w] = row
+  table.assign(values)
 
 
 def _pose(r: rw.Renderer[None], w: int, name: str, cam: int = 0) -> None:
@@ -135,10 +167,15 @@ def _hdr(r: rw.Renderer[None], **kw: object) -> np.ndarray:
 
 
 def _state(r: rw.Renderer[None], w: int | None = None) -> dict[str, np.ndarray]:
-  """A one-world renderer's volume (`ProbeVolume.state`), or world w's page (`page_state`)."""
+  """A one-world renderer's volume (`ProbeVolume.state`), or world w's page (`page_state`), with
+  their basis's cube texels and weights."""
   vol = r.debug.gi_volume
   assert vol is not None
   state = vol.state() if w is None else vol.page_state(w)
+  basis = vol.basis if w is None else (vol.bases[w] if vol.bases else None)
+  if basis is not None:
+    assert basis.cube.texels is not None
+    state = state | {"basis_texels": basis.cube.texels.numpy(), "basis_weights": basis.weights.numpy()}
   return {k: np.asarray(v, np.float64) for k, v in state.items() if k not in ("box", "grid")}
 
 
@@ -149,6 +186,10 @@ def _page_bytes(r: rw.Renderer[None], w: int) -> dict[str, np.ndarray]:
   page = vol.pages[w]
   assert page.cube.texels is not None
   arrays = {"maps": page.struct.irradiance, "atlas": page.atlas.texels, "texels": page.cube.texels, "updates": page.updates}
+  if vol.bases:
+    basis = vol.bases[w]
+    assert basis.cube.texels is not None
+    arrays |= {"basis_texels": basis.cube.texels, "authored": basis.authored_power}
   return {k: a.numpy().copy() for k, a in arrays.items()}
 
 
@@ -189,13 +230,18 @@ def _truth(read: str, device: str, pose: str, **kw: object) -> tuple[np.ndarray,
   return _TRUTH[key]
 
 
+def _assert_world(r: rw.Renderer[None], hdr: np.ndarray, w: int, read: str, device: str, pose: str, **kw: object) -> None:
+  """World w's image and page are a renderer's of that world alone at `pose` (`_truth`'s `kw`)."""
+  want_hdr, want_state = _truth(read, device, pose, **kw)
+  np.testing.assert_allclose(hdr[w], want_hdr, **_HDR, err_msg=f"world {w} at {pose}")
+  if r.nworld > 1:
+    _assert_same(_state(r, w), want_state, device)
+
+
 def _assert_worlds(r: rw.Renderer[None], hdr: np.ndarray, read: str, device: str, poses: str, **kw: object) -> None:
   """Each world's image and page are a renderer's of that world alone at its pose."""
   for w, pose in enumerate(poses):
-    want_hdr, want_state = _truth(read, device, pose, **kw)
-    np.testing.assert_allclose(hdr[w], want_hdr, **_HDR, err_msg=f"world {w} at {pose}")
-    if r.nworld > 1:
-      _assert_same(_state(r, w), want_state, device)
+    _assert_world(r, hdr, w, read, device, pose, **kw)
 
 
 @pytest.mark.slow  # GI bakes of up to four renderers per case
@@ -325,6 +371,74 @@ def test_a_world_s_own_inputs_bake_its_page_alone(device: str) -> None:
     np.testing.assert_allclose(hdr[0], _hdr(fresh)[0], **_HDR)
 
 
+@pytest.mark.slow  # GI bakes of five renderers
+@pytest.mark.parametrize("device", _devices())
+def test_each_page_holds_the_basis_of_its_world(device: str) -> None:
+  """gi.basis: each world's page holds the basis a renderer of that world alone bakes (its slabs
+  and weights) and its image; world 1's light dark, then lit: its weights alone change (a linear
+  input bakes nothing); world 0's wall colour, then world 1's camera: that page and its basis
+  alone are baked again."""
+  per_world = rw.PerWorld(camera=["fovy"], light=["strength"], material=["base_color"])
+  kw: dict[str, object] = {"basis": True, "per_world": per_world}
+  dark = (("light.strength", [0.0]),)
+  wall = (0.2, 0.6, 0.3)
+  with _renderer("window", device, "AB", **kw) as r:  # pyrefly: ignore[bad-argument-type]
+    lit = r.per_world["light.strength"].numpy()[1].copy()
+    _write(r, "light.strength", 1, [0.0])
+    hdr = _hdr(r)
+    vol = r.debug.gi_volume
+    assert vol is not None and vol.basis is None and len(vol.bases) == 2
+    assert _refreshes(r) == [1, 1]
+    _assert_world(r, hdr, 0, "window", device, "A", **kw)
+    _assert_world(r, hdr, 1, "window", device, "B", **kw, rows=dark)
+    before = _page_bytes(r, 1)
+    _write(r, "light.strength", 1, lit)
+    hdr = _hdr(r)
+    assert _refreshes(r) == [1, 1]
+    for k, v in _page_bytes(r, 1).items():
+      np.testing.assert_array_equal(v, before[k], err_msg=k)
+    want_hdr, want_state = _truth("window", device, "B", **kw)
+    np.testing.assert_allclose(hdr[1], want_hdr, **_HDR)
+    np.testing.assert_allclose(_state(r, 1)["basis_weights"], want_state["basis_weights"], rtol=1e-6)
+    _write(r, "material.base_color", 0, wall)
+    hdr = _hdr(r)
+    assert _refreshes(r) == [2, 1]
+    _assert_world(r, hdr, 0, "window", device, "A", **kw, rows=(("material.base_color", wall),))
+    _pose(r, 1, "C")
+    hdr = _hdr(r)
+    assert _refreshes(r) == [2, 2]
+    _assert_world(r, hdr, 1, "window", device, "C", **kw)
+
+
+@pytest.mark.slow  # GI bakes of five renderers
+@pytest.mark.parametrize("device", _devices())
+def test_bases_of_more_lights_than_light_groups(device: str) -> None:
+  """Nine lights: seven light groups, the three weakest one group (`assign_basis_groups`): each
+  page's basis is its world's alone; world 1's lights of that group off (a linear input: weights
+  only, as the renderer of that world alone with them off), then its camera moved: its page and
+  basis baked with that group dark (unit-white), as that renderer bakes them. No emissive panel:
+  its light would join that group (`light_instance`)."""
+  per_world = rw.PerWorld(camera=["fovy"], light=["active"])
+  kw: dict[str, object] = {"basis": True, "per_world": per_world, "nlight": 9, "panel": False}
+  with _renderer("camera", device, "AB", **kw) as r:  # pyrefly: ignore[bad-argument-type]
+    hdr = _hdr(r)
+    vol = r.debug.gi_volume
+    assert vol is not None and vol.bases[0].nbasis == 9
+    _assert_worlds(r, hdr, "camera", device, "AB", **kw)
+    basis = vol.bases[0]
+    assert basis._group_of_host.tolist() == [0, 1, 2, 3, 4, 5, 6, 6, 6]
+    active = [True] * 6 + [False] * 3  # the weakest: the same groups when off
+    off = (("light.active", active),)
+    _write(r, "light.active", 1, active)
+    hdr = _hdr(r)
+    assert _refreshes(r) == [1, 1]
+    np.testing.assert_allclose(hdr[1], _truth("camera", device, "B", **kw, rows=off)[0], **_HDR)
+    _pose(r, 1, "C")
+    hdr = _hdr(r)
+    assert _refreshes(r) == [1, 2]
+    _assert_world(r, hdr, 1, "camera", device, "C", **kw, rows=off)
+
+
 @pytest.mark.slow  # GI bakes of three renderers
 @pytest.mark.parametrize("device", _devices())
 def test_periodic_and_requested_updates_run_every_page(device: str) -> None:
@@ -397,14 +511,16 @@ def _loaded() -> int:
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA graph capture")
-def test_replays_bake_the_pages_of_the_cameras_that_moved() -> None:
+@pytest.mark.parametrize("basis", [False, True])
+def test_replays_bake_the_pages_of_the_cameras_that_moved(basis: bool) -> None:
   """Cameras written in place between replays, of the renderer's own graphs and of an explicit
-  capture: each replay bakes the pages of the worlds whose camera moved, as a renderer of that
-  world alone; no module loads and no graph is recorded again."""
+  capture: each replay bakes the pages of the worlds whose camera moved (with gi.basis, their
+  basis too), as a renderer of that world alone; no module loads and no graph is recorded
+  again."""
   device = "cuda:0"
   for pose in "ABC":
-    _truth("window", device, pose)
-  with _renderer("window", device, "AB") as r:
+    _truth("window", device, pose, basis=basis)
+  with _renderer("window", device, "AB", basis=basis) as r:
     for _ in range(3):
       _hdr(r)
     graphs = r._graphs
@@ -413,7 +529,7 @@ def test_replays_bake_the_pages_of_the_cameras_that_moved() -> None:
     _pose(r, 1, "C")
     hdr = _hdr(r)
     assert _refreshes(r) == [1, 2]
-    _assert_worlds(r, hdr, "window", device, "AC")
+    _assert_worlds(r, hdr, "window", device, "AC", basis=basis)
     g = r.capture()
     _pose(r, 0, "B")
     g.launch()
@@ -423,7 +539,7 @@ def test_replays_bake_the_pages_of_the_cameras_that_moved() -> None:
     g.launch()
     assert _refreshes(r) == [3, 3]
     for w, pose in enumerate("AB"):
-      _assert_same(_state(r, w), _truth("window", device, pose)[1], device)
+      _assert_same(_state(r, w), _truth("window", device, pose, basis=basis)[1], device)
     g.launch()
     assert _refreshes(r) == [3, 3]
     assert len(graphs._graphs) == recorded and _loaded() == loaded

@@ -776,6 +776,7 @@ class Groups:
     self.work_gate = wp.zeros(rows, dtype=int, device=device)
     self.work_rep = wp.full(rows, nworld, dtype=wp.int32, device=device)
     self._rows_replay = Replay()
+    self._rows: frozenset[str] | None = None
     self._prev_lights: wp.array[Light, [int]] | None = None
     self._prev_env = wp.zeros(3, dtype=float, device=device)
     # Whether a frame was checked (`track`): no pinned read before (periodic untracked volumes).
@@ -830,10 +831,10 @@ class Groups:
 
   def _row_launches[NInstance: IntVar](self, frame: Frame, skips: Skips[NInstance]) -> list[wp.Launch]:
     """`mark_rows`' digest launches of `frame` (recorded, not run): the live shared inputs and every
-    world's, light positions in the bake's cells (`bake_shared`)."""
+    world's (its `rows`), light positions in the bake's cells (`bake_shared`)."""
     live = [(n, a) for n, a in shared_inputs(frame) if n in self._live]
     out = _hash_launches(frame, live, 1, skips, self.shared, self._quantum)
-    return out + digest_launches(frame, self.nworld, skips, self.digests, self._quantum)
+    return out + digest_launches(frame, self.nworld, skips, self.digests, self._quantum, names=self._rows)
 
   def commit_rows(self) -> None:
     """Fixed worlds: the pages this round baked hold the frame's inputs (`commit_rows`)."""
@@ -853,13 +854,17 @@ class Groups:
     *,
     quantum: float,
     ignore: frozenset[str] = frozenset(),
+    rows: frozenset[str] | None = None,
   ) -> None:
     """Records the inputs every world shares at the bake: the identities of their arrays, and the
     digest of the `live` ones (written in place: `shared_digest`, light positions in cells of
     `quantum` [m]; device launches). `ignore`: shared field names excluded from pointer-replacement
-    invalidation (e.g. `LINEAR_INPUTS` under `gi.basis=True`)."""
+    invalidation (e.g. `LINEAR_INPUTS` under `gi.basis=True`). `rows`: fixed worlds, the per-world
+    tables whose change bakes a world's page again (`digest`'s `names`; None: every per-world
+    input)."""
     self._live = live
     self._ignore_shared = ignore
+    self._rows = rows
     self._quantum = quantum
     self._replays = {False: Replay(), True: Replay()}
     self._gate_replay = Replay()

@@ -188,7 +188,7 @@ class GiExtras:
       `Volume.cube.walls` (`gi/basis.py`).
     basis_tiles: slabs per texture depth row of `basis_texture`.
     basis_weights: (1 or nworld, nbasis) per-world linear RGB weights `c_{w,k}`.
-    nbasis: number of basis groups (0..8).
+    nbasis: number of basis groups (0..`basis.MAX_BASIS_GROUPS`, 9).
     basis_active: 1 when linear basis GI is active (exact linear combination, 0 relight rays).
   """
 
@@ -551,7 +551,7 @@ def _basis_irradiance(
   normal: wp.vec3,
   outward: wp.vec3,
 ) -> wp.vec4:
-  """Exact per-world linear combination of up to 8 basis ambient-cube slabs sharing
+  """Exact per-world linear combination of up to 9 basis ambient-cube slab groups sharing
   `vol.cube.walls` and `vol.cube.svopp`: sum_k c_{w,k} * B_k(x, n) with 0 fetches for inactive
   basis groups."""
   c0, t, mask = cube_lib.svopp_prepare(cube, point, outward)

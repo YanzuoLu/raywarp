@@ -2035,8 +2035,9 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
     st: BasisChunkState,
     sq: ShadowBatch,
   ):
-    """Steps active basis rays past glass or shades hits (their live graph leaf `leaf_pass`, world
-    0's render camera 0) and queues per-group shadows in `sq`."""
+    """Steps active basis rays past glass or shades hits (their live graph leaf `leaf_pass`, in
+    world `q.world`: its render camera 0, materials, lights and environment) and queues per-group
+    shadows in `sq`."""
     local = wp.tid()
     if local >= count:
       return
@@ -2049,6 +2050,7 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
     org = st.origin[local]
     direction = q.dirs[r]
     glass_tint = st.glass_tint[local]
+    world = q.world
     hit = decode_vis_hit(geo, mats, cb.vis, 0, local, org, direction)
 
     if (
@@ -2071,7 +2073,7 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
       if later:
         return
       st.flags[local] = 0
-      amb = env.ambient_radiance[table_row(0, env.ambient_radiance.shape[0])]
+      amb = env.ambient_radiance[table_row(world, env.ambient_radiance.shape[0])]
       emissive_g = q.sky_group + 1
       if emissive_g < q.nbasis:
         q.basis_fixed[emissive_g, probe, r] = wp.cw_mul(amb, glass_tint)
@@ -2079,7 +2081,7 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
         q.basis_fixed[q.sky_group, probe, r] = wp.cw_mul(amb, glass_tint)
       sky_col = wp.vec3(0.0)
       if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (env.params.rt.flags & wp.static(toggles.ENV_LIT)) != 0:
-        sky_col = env_radiance(env, env.params, 0, direction, q.spread)
+        sky_col = env_radiance(env, env.params, world, direction, q.spread)
       if emissive_g < q.nbasis:
         q.basis_fixed[q.sky_group, probe, r] = wp.cw_mul(sky_col, glass_tint)
       else:
@@ -2099,7 +2101,7 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
     footprint = total_t * q.spread
     lane = graph.lane_of(wp.int64(local), mats.graph_scratch)
     mat_id, _nleaf, gctx = begin_hit(
-      geo, mats, cams, out, 0, hit, point, direction, footprint, 0, wp.static(graph.RAY_DIFFUSE), lane
+      geo, mats, cams, out, world, hit, point, direction, footprint, 0, wp.static(graph.RAY_DIFFUSE), lane
     )
     nlive, ordinal = graph.live_leaves(mats.graph, mat_id, lane, mats.graph_scratch)
     if nlive > 1:
@@ -2107,7 +2109,7 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
     if later and (nlive <= 1 or ordinal < 0):
       return
     w_leaf, surf, normal = _basis_eval_surface(
-      geo, mats, 0, hit, point, direction, footprint, mat_id, wp.max(ordinal, 0), gctx, lane
+      geo, mats, world, hit, point, direction, footprint, mat_id, wp.max(ordinal, 0), gctx, lane
     )
     if ordinal < 0:
       w_leaf = 0.0
@@ -2126,10 +2128,10 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
       q.hits.at[probe, r] = total_t
       q.hits.weight[probe, r] = wp.vec3h(wp.float16(bounce[0]), wp.float16(bounce[1]), wp.float16(bounce[2]))
       q.hits.normals[probe, r] = wp.vec2ui(pack_unit(surf.ambient_normal), pack_unit(surf.outward))
-    if panel_light(mats, lit, 0, hit.instance_id):
+    if panel_light(mats, lit, world, hit.instance_id):
       surf.emissive = wp.vec3(0.0)
     relative = relative_emission(env.params.relative_emission, surf)
-    emis = wp.cw_mul(emission_radiance(surf.emissive, exposure_at(env.exposure, 0), relative), leaf_tint)
+    emis = wp.cw_mul(emission_radiance(surf.emissive, exposure_at(env.exposure, world), relative), leaf_tint)
     emissive_g = q.sky_group + 1
     if emissive_g < q.nbasis:
       q.basis_fixed[emissive_g, probe, r] = q.basis_fixed[emissive_g, probe, r] + emis
@@ -2146,7 +2148,7 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
       g = q.group_of[li]
       if g < 0 or g >= q.nbasis:
         continue
-      light = punctual.fetch(lit, 0, li)
+      light = punctual.fetch(lit, world, li)
       if q.group_is_unit[g] != 0:
         light.active = True
         light.color = wp.vec3(1.0, 1.0, 1.0)
@@ -2166,7 +2168,7 @@ def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
       if shadowed and caster:
         sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
         _emit_light_shadows(
-          geo, lit, sq, 0, light, li, point, sh_n, sh_org, seed, li, w_c, local * q.nbasis + g, 0
+          geo, lit, sq, world, light, li, point, sh_n, sh_org, seed, li, w_c, local * q.nbasis + g, 0
         )
       else:
         q.basis_fixed[g, probe, r] = q.basis_fixed[g, probe, r] + w_c
@@ -2206,7 +2208,8 @@ def make_basis_bounce_step() -> wp.Kernel:
     st: BasisChunkState,
     indirect: wp.array3d[wp.vec3],
   ):
-    """Steps active basis rays past glass or adds their hit's bounce to `indirect`."""
+    """Steps active basis rays past glass or adds their hit's bounce to `indirect` (shaded in world
+    `q.world`)."""
     local = wp.tid()
     if local >= count:
       return
@@ -2218,6 +2221,7 @@ def make_basis_bounce_step() -> wp.Kernel:
     org = st.origin[local]
     direction = q.dirs[r]
     glass_tint = st.glass_tint[local]
+    world = q.world
     hit = decode_vis_hit(geo, mats, cb.vis, 0, local, org, direction)
     if final_step == 0 and hit.instance_id >= 0 and hit.instance_id < geo.instance_shadow_transmit.shape[0]:
       tr = geo.instance_shadow_transmit[hit.instance_id]
@@ -2236,11 +2240,11 @@ def make_basis_bounce_step() -> wp.Kernel:
     footprint = (st.travelled[local] + hit.dist) * q.spread
     lane = graph.lane_of(wp.int64(local), mats.graph_scratch)
     mat_id, nleaf, gctx = begin_hit(
-      geo, mats, cams, out, 0, hit, point, direction, footprint, 0, wp.static(graph.RAY_DIFFUSE), lane
+      geo, mats, cams, out, world, hit, point, direction, footprint, 0, wp.static(graph.RAY_DIFFUSE), lane
     )
     for ordinal in range(nleaf):
       _leaf, _base, w, surf, normal = leaf_surface(
-        geo, mats, 0, hit, point, direction, footprint, mat_id, ordinal, gctx, lane, mats.graph_scratch
+        geo, mats, world, hit, point, direction, footprint, mat_id, ordinal, gctx, lane, mats.graph_scratch
       )
       if w <= 0.0:
         continue

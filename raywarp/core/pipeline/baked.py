@@ -643,8 +643,10 @@ class Baked:
     first frame (`_place_fixed`); then GI's periodic updates of every page (`force`: that many
     updates now, none on the placement's frame); then, before the frame shades, the pages whose
     world's inputs or render camera 0 changed, or whose change a skipped frame left pending, baked
-    again, cold (`_watch_rows`: every page on the placement's frame). A change of `probe_key`
-    drops the volume first."""
+    again, cold (`_watch_rows`: every page on the placement's frame). With gi.basis each page's
+    basis weights follow its world's linear inputs (`_watch_rows`, every frame), and an update
+    (`force`, or every gi.update_every frames outside a capture) bakes every page again, as
+    `_probes` re-bakes a basis. A change of `probe_key` drops the volume first."""
     self._reset_pending = False  # every change is seen on the device, reset or not
     key = (self._cached_probe_key(ctx), _variable_opacity(ctx, frame), "fixed worlds")
     if key != self.probes_built_for:
@@ -661,23 +663,28 @@ class Baked:
     schedule.settings = ctx.settings.gi
     self.grid_for(ctx, frame, backend)
     inputs = self._probe_inputs(ctx, frame, geo, backend)
-    if force and not placed:
+    every = ctx.settings.gi.update_every
+    if vol.bases:
+      if force and not placed:
+        self.log.updates += force
+        vol.groups.valid.zero_()
+      elif every > 0 and not placed and not device_caps(vol.device).capturing():
+        self._basis_ticks += 1
+        if self._basis_ticks >= every:
+          self._basis_ticks = 0
+          vol.groups.valid.zero_()
+    elif force and not placed:
       self.log.updates += force
       schedule.update(inputs, force)
     elif not placed:
       schedule.step(inputs)
-    self._watch_rows(ctx, frame, inputs)
+    self._watch_rows(ctx, frame, backend, geo, inputs)
 
   def _place_fixed(self, ctx: FrameContext, frame: Frame, backend: TraceBackend) -> None:
     """Places a volume of one page per world (`shade.gi.groups.Groups(fixed_worlds=True)`) over
     the static geometry as `_bake` places one, its pages laid out as a one-world volume's and baked
     by the rows of `_watch_rows`; never read from or written to the bake cache
     (`bake_keys.gi_key`)."""
-    if ctx.settings.gi.basis:
-      raise NotImplementedError(
-        "gi.basis with probes that read each world's render camera (Camera or Window coordinates in a node "
-        "graph) in several worlds needs a basis per world"
-      )
     hidden = self._hidden(ctx, frame)
     self._warn_moving_lights(ctx)
     skips = self._skips
@@ -697,23 +704,49 @@ class Baked:
     self.log.bake(self._reason, cached=False)
     self._reason = gi_lib.Reason.SETTINGS
     live = frozenset(name.replace(".", "_") for name in (*ctx.scene.binding.slots(None), *ctx.per_world_fields))
-    groups.bake_shared(frame, live, skips, quantum=gi_groups.POSITION_QUANTUM * self._last_spacing)
+    rows = None
+    ignore: frozenset[str] = frozenset()
+    if ctx.settings.gi.basis:
+      # The linear inputs only weigh each page's basis (`BasisVolume.update_weights`): their
+      # changes bake nothing again.
+      live, ignore = live - gi_slots.LINEAR_INPUTS, gi_slots.LINEAR_INPUTS
+      rows = frozenset(name for name, _ in gi_groups.per_world_inputs(frame)) - gi_slots.LINEAR_INPUTS
+    quantum = gi_groups.POSITION_QUANTUM * self._last_spacing
+    groups.bake_shared(frame, live, skips, quantum=quantum, ignore=ignore, rows=rows)
     self.gi = vol
     self.generation += 1
     self.grid_for(ctx, frame, backend)
     self.schedule = gi_lib.Schedule(vol, ctx.settings.gi)
+    self._basis_ticks = 0
     vol.prepare_rebake()
     rays.prepare(vol.chunk * vol.nprobe * vol.rays)
+    if ctx.settings.gi.basis:
+      # One basis per world's page, over one shared scratch (`BasisVolume.bake_row`).
+      power = _light_power(ctx)
+      bases = tuple(
+        gi_lib.BasisVolume(vol, 1, ctx.scene.nlight, power, ctx.dynamic_lights, world=w) for w in range(ctx.nworld)
+      )
+      work = gi_basis.BasisWork(bases[0].nbasis, vol, bounces=rays.retraces_bounces)
+      for basis, page in zip(bases, vol.pages, strict=True):
+        basis.prepare_row(page, work)
+      vol.attach_bases(bases)
     self._static_gi_ok = False
     self._static_gi_state = None
 
-  def _watch_rows(self, ctx: FrameContext, frame: Frame, inputs: gi_lib.ProbeInputs) -> None:
+  def _watch_rows(
+    self,
+    ctx: FrameContext,
+    frame: Frame,
+    backend: TraceBackend,
+    geo: trace.SoftwareGeometry,
+    inputs: gi_lib.ProbeInputs,
+  ) -> None:
     """Fixed worlds: this round's work table (`shade.gi.groups.Groups.mark_rows`: each world's
     inputs and render camera 0 against those its page was baked with,
     `camera_watch.CameraWatch.compare_rows`; a world the frame skips keeps its page and its change
     for its next active frame), its pages baked again, cold, as a fresh bake of their world
-    (`ProbeVolume.rebake_rows`), then the inputs and cameras they read committed. Device work
-    only."""
+    (`ProbeVolume.rebake_rows`) with their basis (`BasisVolume.bake_row`, read again once baked),
+    then the inputs and cameras they read committed. Device work only."""
     vol = self.gi
     assert vol is not None and self._skips is not None
     groups = vol.groups
@@ -723,7 +756,20 @@ class Baked:
       watch = self.camera_watch = camera_watch.CameraWatch(ctx.nworld, vol.device)
     changed = watch.compare_rows(cams, self._camera_level(ctx))
     groups.mark_rows(frame, self._skips, camera=changed, skip=ctx.tables.world_skip)
-    vol.rebake_rows(inputs, inputs.lights(), ctx.settings.gi.bake_updates)
+    updates = ctx.settings.gi.bake_updates
+    vol.rebake_rows(inputs, inputs.lights(), updates)
+    if vol.bases:
+      rays = backend.gi_tracer(ctx, frame)
+      assert rays is not None
+      colors = geo.instance_color
+      trace_fn = rays.basis_tracer(source=frame, colors=colors)
+      bounce_fn = rays.basis_bouncer(source=frame, colors=colors) if rays.retraces_bounces else None
+      basis_inputs = self._inputs_of(self.current(ctx), frame, geo, None)
+      for w, (basis, page) in enumerate(zip(vol.bases, vol.pages, strict=True)):
+        basis.bake_row(vol, page, basis_inputs, updates, trace_fn=trace_fn, bounce_fn=bounce_fn)
+        basis.update_weights(ctx.tables.light_pack.lights, frame.env_intensity)
+        assert page.gate is not None
+        vol.basis_lookup(page.gate, active=True, row=w)
     watch.commit_rows(cams, groups.work_gate)
     groups.commit_rows()
 
@@ -995,7 +1041,7 @@ class Baked:
     nonlinear = _has_nonlinear_gi_dr(ctx, frame)
     basis_on = ctx.settings.gi.basis and not (relit and nonlinear)
     if basis_on:
-      # Linear Light-Group Basis GI: 1 shared geometry trace bakes all K <= 8 unit-white basis
+      # Linear Light-Group Basis GI: 1 shared geometry trace bakes all K <= 9 unit-white basis
       # cubes sharing `vol.cube.walls`, with 0 per-world relight rays for linear lighting DR.
       if geo is None:
         geo = self._probe_geometry(ctx, frame, backend, traverse=False, refit=True)

@@ -1030,15 +1030,16 @@ def set_basis_active(
   # In:
   gate: wp.array1d[int],
   active: int,
+  row: int,
   # Out:
   extras: wp.array1d[GiExtras],
 ):
-  """Sets whether probe lookups read the linear basis slabs (`GiExtras.basis_active`) when the
-  gate is set (a gated cold re-bake)."""
+  """Sets whether probe lookups read the linear basis slabs (`GiExtras.basis_active` of element
+  `row`: a page's) when the gate is set (a gated cold re-bake)."""
   if gate[0] != 0:
-    ex = extras[0]
+    ex = extras[row]
     ex.basis_active = active
-    extras[0] = ex
+    extras[row] = ex
 
 
 @wp.kernel
