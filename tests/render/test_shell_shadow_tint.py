@@ -16,7 +16,7 @@ from raywarp.core.kernels import wf_common as c
 from raywarp.core.shade.lights.bvh import LightExtras
 from raywarp.core.shade.materials.octahedral import pack_unit
 from raywarp.core.trace.optix import dispatch, thin_software, transport_run
-from raywarp.scene.model.shader_graph import Binding, GraphBuilder
+from raywarp.scene.model.shader_graph import GraphBuilder
 from raywarp.scene.model.types import Slot, TextureRef
 
 DEVICE = "cpu"
@@ -57,9 +57,9 @@ class Ray(NamedTuple):
   inside: bool = False
 
 
-def _glass(tint: tuple[float, float, float], *, depth: float = 0.0) -> rw.Material:
+def _glass(tint: tuple[float, float, float], *, depth: float = 0.0, transmission: float = 1.0) -> rw.Material:
   return rw.Material(
-    transmission_weight=1.0,
+    transmission_weight=transmission,
     transmission_color=tint,
     specular_ior=_IOR,
     specular_roughness=0.0,
@@ -136,7 +136,7 @@ def _batch(r: rw.Renderer, rays: list[Ray], *, parent: bool, width: int = 8) -> 
     directions[i, 0] = 1.0 if ray.end > ray.start else -1.0
     weights[i] = 1.0
     metas[i, :2] = ((ray.flags << c.FLAG_SHIFT) | ray.world, lane)
-  sq = c.ShadowBatch()
+  sq = c.BoundedShadowBatch() if parent else c.ShadowBatch()
   sq.ray0 = wp.array(ray0, dtype=wp.vec4, device=device)
   sq.weight = wp.array(weights, dtype=wp.vec3, device=device)
   sq.meta = wp.array(metas, dtype=wp.vec3i, device=device)
@@ -157,13 +157,11 @@ def _batch(r: rw.Renderer, rays: list[Ray], *, parent: bool, width: int = 8) -> 
   b = transport.bases(n, nslot, depth)
   pool = np.zeros(transport.pool_words(n, nslot, depth, width), np.int32)
   reals = pool.view(np.float32)
-  ilink = wp.array([1, 1] + [0] * max(0, ctx.scene.ninstance - 2), dtype=wp.uint64, device=device)
-  extras = [LightExtras(), LightExtras()]
-  for li, row in enumerate(extras):
-    row.linking_active = 1
-    row.inst_shadow_link = ilink
-    row.shadow_link = wp.array([1 << li], dtype=wp.uint64, device=device)
-  lights.extras = wp.array(extras, dtype=LightExtras, device=device)
+  extras = LightExtras()
+  extras.linking_active = 1
+  extras.inst_shadow_link = wp.array([1, 1] + [0] * max(0, ctx.scene.ninstance - 2), dtype=wp.uint64, device=device)
+  extras.shadow_link = wp.array([1, 2], dtype=wp.uint64, device=device)
+  lights.extras = wp.array([extras], dtype=LightExtras, device=device)
   entry_material = frame.instance_material.numpy()
   for lane, ray in enumerate(rays):
     pool[b.event + c.EV_VALID * n + lane] = 1
@@ -280,17 +278,17 @@ def test_native_shadow_applies_beer_or_surface_texel_once(mode: str) -> None:
 def test_nested_graph_shadow_passes_the_leaf_share_without_its_tint() -> None:
   b = rw.SceneBuilder()
   outer = b.add_material(_glass(_WHITE))
-  inner = b.add_material(_glass(_EXIT))
+  share, transmission = 0.65, 0.9995
+  inner = b.add_material(_glass(_EXIT, transmission=transmission))
   black = b.add_material(rw.Material(base_color=(0.0, 0.0, 0.0)))
   root = b.add_material(rw.Material())
   g = GraphBuilder()
-  # The covered branch enters the inner shell with weight 0.65 and transmission 0.75.
-  b.set_material_graph(root, g.build(g.mix(g.const(0.35), g.leaf(inner, {Binding.TRANSMISSION: g.const(0.75)}), g.leaf(black))))
+  b.set_material_graph(root, g.build(g.mix(g.const(1.0 - share), g.leaf(inner), g.leaf(black))))
   b.add_instance("box", size=(1.0, 1.0, 1.0), material=outer)
   b.add_instance("box", size=(0.5, 0.5, 0.5), material=root)
   b.meta["surface_ext"] = {str(outer): {"medium_priority": 2}}
   with _renderer(b.build()) as r:
     _build_geometry(r)
-    want = np.full(3, _PASS**2 * (0.65 * 0.75))
+    want = np.full(3, _PASS**2 * share * transmission)
     for parent in (False, True):
       np.testing.assert_allclose(_batch(r, [Ray()], parent=parent)[0], want, rtol=0.0, atol=1e-5)
