@@ -23,6 +23,8 @@ from typing import Final
 
 import warp as wp
 
+from raywarp.core.trace.accel.primitives import RAY_TOL_REL
+
 # The Warp release families (major.minor) whose private contracts were verified; the package caps
 # warp-lang below the family after the last one.
 # 1.19 is excluded: its float32 texture sampling is 36-46 % slower on sm_120 (warp#2258).
@@ -40,7 +42,7 @@ def require_compatible() -> None:
     )
 
 
-_PREAMBLE: Final = r"""
+_PREAMBLE: Final = f"#define MJPBR_TIE_REL {RAY_TOL_REL}f\n" + r"""
 // The mesh queries' stack depth (a test builds them with a smaller one to exercise a full stack).
 #ifndef MJPBR_MESH_STACK
 #define MJPBR_MESH_STACK BVH_QUERY_STACK_SIZE
@@ -603,6 +605,7 @@ CUDA_CALLABLE MJPBR_QUERY MeshHit mesh_closest_t(wp::uint64 id, wp::uint64 halve
   MeshHit hit;
   hit.t = max_t;
   hit.face = -1;
+  float cut = max_t;
   hit.u = 0.0f;
   hit.v = 0.0f;
   QueryCounts n;
@@ -641,18 +644,28 @@ CUDA_CALLABLE MJPBR_QUERY MeshHit mesh_closest_t(wp::uint64 id, wp::uint64 halve
         const wp::vec3 b = load_v3(tris + 3 * pc + 1);
         const wp::vec3 c = load_v3(tris + 3 * pc + 2);
         float t, u, v;
-        if (woop_triangle(ray, start, a, b, c, cull, hit.t, t, u, v)) {
-          hit.t = t;
-          hit.u = u;
-          hit.v = v;
-          hit.face = pc;  // the slot; its primitive and normal below
+        if (woop_triangle(ray, start, a, b, c, cull, cut, t, u, v)) {
+          const bool nearer = t < hit.t;
+          // Only exact ties within this mesh use triangle order. The packed w holds the
+          // original triangle index, independent of the leaf slot.
+          if (nearer || (t == hit.t && hit.face >= 0 &&
+              float_as_int_bits(load_v4(tris + 3 * pc)[3]) < float_as_int_bits(load_v4(tris + 3 * hit.face)[3]))) {
+            hit.t = t;
+            hit.u = u;
+            hit.v = v;
+            hit.face = pc;  // the slot; its primitive and normal below
+            if (nearer) {
+              // Conservative traversal bound (`nearest.search_bound`); max_t is still exclusive.
+              cut = fmin2(max_t, t * (1.0f + 3.0f * MJPBR_TIE_REL) + 2.0f * MJPBR_TIE_REL);
+            }
+          }
         }
       }
-      if (!pop_nearer(stack, stack_t, count, hit.t, node)) break;
+      if (!pop_nearer(stack, stack_t, count, cut, node)) break;
       continue;
     }
     if (COUNT) ++n.nodes;
-    const Expansion e = expand(packed, node, start, dir, rcp_dir, neg_origin_rcp, fast_aabb, hit.t);
+    const Expansion e = expand(packed, node, start, dir, rcp_dir, neg_origin_rcp, fast_aabb, cut);
     if (e.hits == 2) {
       if (count < MJPBR_MESH_STACK) {  // full (a tree deeper than 32 levels, see above): the far child is dropped
         stack[count] = e.far;
@@ -665,7 +678,7 @@ CUDA_CALLABLE MJPBR_QUERY MeshHit mesh_closest_t(wp::uint64 id, wp::uint64 halve
     } else if (e.hits == 1) {
       node = e.near;
     } else {
-      if (!pop_nearer(stack, stack_t, count, hit.t, node)) break;
+      if (!pop_nearer(stack, stack_t, count, cut, node)) break;
     }
   }
   if (COUNT) add_counts(counts, n);
@@ -771,7 +784,7 @@ CUDA_CALLABLE inline bool mesh_any(wp::uint64 id, wp::uint64 halves, const wp::v
 // A resumable closest-hit walk of one mesh BLAS for alpha-tested meshes: `mesh_walk_next` stops at
 // every candidate triangle hit before the walk's limit (in nearest-node-first order, as
 // `mesh_closest`) and hands it to the caller, which tests the triangle's texel and either ignores
-// it or accepts it (a closest query then lowers `limit` to its distance; an any-hit query stops).
+// it or accepts it (a closest query bounds `limit` without dropping exact ties; an any-hit query stops).
 // One traversal visits each node once, however many cut-out layers the ray crosses. The walk's
 // state is a Warp struct W (`nodes.MeshWalk`): its pending 32-bit node refs and entry distances,
 // the current node (MESH_WALK_NONE: pop next) and leaf slots, the limit, and the candidate (t, u,

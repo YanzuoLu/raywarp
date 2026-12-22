@@ -191,8 +191,7 @@ class Ray:
   Attributes:
     origin: start point.
     direction: unit direction.
-    max_dist: any-hit queries ignore hits at or beyond this distance; closest-hit queries keep
-      those within its tie window (`instances.closer`: RAY_TOL_REL x max(max_dist, 1) beyond).
+    max_dist: exclusive limit for both closest-hit and any-hit software queries.
     cull: drop back-facing hits (except instances flagged two-sided, `Features.two_sided`).
   """
 

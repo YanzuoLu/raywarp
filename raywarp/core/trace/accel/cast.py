@@ -8,16 +8,18 @@ through `nodes.py`). Keeping the current child outside that stack fits the depth
 Warp's SAH builder can produce; its public query pushes both children and can overflow there.
 
 Vendored from MuJoCo Warp (google-deepmind/mujoco_warp@6c33934b3cc0, `_src/ray.py` `ray_bvh`);
-the per-primitive arithmetic, alpha skip, back-face rule and tie-break are MuJoCo Warp's (hits are
-identical). Changed: geometry / `Ray` / `Hit` structs instead of 37 arguments and a 7-tuple; the
-body split into named pieces (`instances.py`); the shared-instance tree; per-world visibility and
-compact pose slots; two-sided instances; back faces culled inside the mesh queries (`meshes.py`).
+the per-primitive arithmetic, alpha skip and back-face rule are MuJoCo Warp's. Changed: geometry /
+`Ray` / `Hit` structs instead of 37 arguments and a 7-tuple; the body split into named pieces
+(`instances.py`); the shared-instance tree; per-world visibility and compact pose slots; two-sided
+instances; back faces culled inside mesh queries (`meshes.py`); closest-hit selection independent
+of traversal order (`nearest.py`).
 """
 
 from __future__ import annotations
 
 import warp as wp
 
+from raywarp._base.types import ShapeType
 from raywarp.core.kernels import native
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, casts_shadow, no_hit, world_transmit
@@ -29,13 +31,14 @@ from raywarp.core.trace.accel.instances import (
   Candidate,
   CutAway,
   TreeOn,
-  closer,
+  hit_element,
   make_candidate,
   make_tree_on,
   translucent_caster,
   tree_root,
   widen,
 )
+from raywarp.core.trace.accel.nearest import ClosestWalk, Nearest, consider_hit, make_nearest_cast, search_bound
 from raywarp.core.trace.accel.nodes import STACK, IntStack, ray_aabb, reciprocal, unordered_int_at, unordered_store
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -161,6 +164,7 @@ def make_cast_ray(
   cut_away: CutAway | None,
   bound: int = 0,
   world_optics: bool = False,
+  planes: ClosestWalk | None = None,
 ):
   """cast_ray(geo, worldid, ray) -> Hit: the unordered traversal of `trees`, specialised at compile
   time.
@@ -174,6 +178,7 @@ def make_cast_ray(
   `cut_away`: the candidates' alpha test (`instances.make_intersect`; None: none). `bound`
   (Features.bound): the trees, visibility table and compact poses compiled in, each walked or read
   where the build word says so (`toggles.GEO_WORLD`, `GEO_SHARED`, `GEO_VISIBLE`, `GEO_COMPACT`).
+  `planes`: the analytic plane candidates, if any, of the closest query.
   """
   world_tree, shared_tree = trees[0], trees[1]
   candidate = make_candidate(
@@ -188,23 +193,35 @@ def make_cast_ray(
   ntree = int(world_tree) + int(shared_tree)
   first_tree = SHARED_TREE if shared_tree else WORLD_TREE
   tree_on = make_tree_on(bound=bound)
-  return _stack_cast(candidate, tree_on, ntree=ntree, first_tree=first_tree, first_hit=first_hit)
+  return _stack_cast(
+    candidate, tree_on, planes, ntree=ntree, first_tree=first_tree, first_hit=first_hit, has_flex=int(ShapeType.FLEX) in types
+  )
 
 
-def _stack_cast(candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree: int, first_hit: bool):
+def _stack_cast(  # noqa: PLR0913 (static traversal options)
+  candidate: Candidate,
+  tree_on: TreeOn,
+  planes: ClosestWalk | None,
+  *,
+  ntree: int,
+  first_tree: int,
+  first_hit: bool,
+  has_flex: bool,
+):
   """`make_cast_ray`'s depth-safe traversal, shared tree first when present, with one node stack;
   `tree_on`: which trees the scene has (`instances.make_tree_on`)."""
 
   @wp.func
   @device_generic
-  def cast_ray[G: SoftwareFields](
+  def visit[G: SoftwareFields](
     # In:
     geo: G,
     worldid: int,
     ray: Ray,
-  ) -> Hit:
-    """Closest (or, any-hit, first) hit of `ray` in this world's trees (instance -1: none)."""
-    best = no_hit(ray.max_dist)
+    nearest: Nearest,
+    best: Hit,
+  ) -> tuple[Nearest, Hit]:
+    """Add this world's BVH candidates, or stop on the first occluder for any-hit."""
     if wp.static(ntree > 0):
       rcp_dir = reciprocal(ray.direction)
       walk = Walk()
@@ -218,24 +235,42 @@ def _stack_cast(candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree
         if not tree_on(geo, tree):
           continue
         tree_id, halves, root = tree_root(geo, worldid, tree)
-        start_unordered(walk, s, tree_id, halves, root, ray.origin, rcp_dir, widen(best.dist))
-        prim = int(-1)
+        if wp.static(first_hit):
+          cut = widen(ray.max_dist)
+        else:
+          cut = search_bound(nearest.distance, ray.max_dist)
+        start_unordered(walk, s, tree_id, halves, root, ray.origin, rcp_dir, cut)
         while True:
-          cut = widen(best.dist)
+          if wp.static(not first_hit):
+            cut = search_bound(nearest.distance, ray.max_dist)
           prim = next_unordered(walk, s, ray.origin, rcp_dir, cut)
           if prim < 0:
             break
           # Any-hit queries keep the exact bound (their meshes test it directly).
-          hit = candidate(geo, worldid, tree, prim, ray, wp.where(wp.static(first_hit), best.dist, cut))
+          hit = candidate(geo, worldid, tree, prim, ray, wp.where(wp.static(first_hit), ray.max_dist, cut))
           if wp.static(first_hit):
             # Shadow / occlusion rays pass the instances casting no shadow (`types.NO_SHADOW`).
-            if hit.dist >= 0.0 and hit.dist < best.dist and casts_shadow(geo, hit.instance_id):
-              return hit
+            if hit.dist >= 0.0 and hit.dist < ray.max_dist and casts_shadow(geo, hit.instance_id):
+              return nearest, hit
           else:
-            closer(best, hit)
-    return best
+            element = hit.face_id
+            if wp.static(has_flex):
+              element = hit_element(geo, worldid, tree, prim, hit)
+            consider_hit(nearest, best, hit, ray.max_dist, element)
+    return nearest, best
 
-  return cast_ray
+  if not first_hit:
+    return make_nearest_cast(visit, planes)
+
+  @wp.func
+  @device_generic
+  def cast_any[G: SoftwareFields](geo: G, worldid: int, ray: Ray) -> Hit:
+    """First occluding hit of `ray` in this world's trees (instance -1: none)."""
+    # The any-hit specialization of `visit` does not use the nearest state.
+    _nearest, hit = visit(geo, worldid, ray, Nearest(), no_hit(ray.max_dist))
+    return hit
+
+  return cast_any
 
 
 @specialize

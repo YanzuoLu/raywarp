@@ -3,8 +3,8 @@
 
 A query intersects the analytic planes kept out of the BVHs (`GeometryFields.plane_ids`, run-time
 data; `Features.planes` none: no plane code; with shared scenery the worlds' trees stay small),
-then traverses the scene BVHs (`ordered.py` nearest-first, or `cast.py` unordered) with the
-planes' closest hit as its bound.
+then traverses the scene BVHs (`ordered.py` nearest-first, or `cast.py` unordered). Both contribute
+to the same nearest-hit search and tie window.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from raywarp.core.kernels.abi.rays import (
   GeometryFields,
   Hit,
   ProbeFeatures,
+  Ray,
   RayQuery,
   SoftwareFields,
   TraceFeatures,
@@ -42,9 +43,10 @@ from raywarp.core.kernels.abi.tables import batched, instance_rgba, instance_vis
 from raywarp.core.kernels.generic import compiled_out, device_generic, specialize
 from raywarp.core.trace.accel import cutout, nodes
 from raywarp.core.trace.accel.cast import make_cast_ray, make_shadow_cast
-from raywarp.core.trace.accel.instances import BvhTrees, CutAway, closer, culled
+from raywarp.core.trace.accel.instances import BvhTrees, CutAway, culled
+from raywarp.core.trace.accel.nearest import ClosestWalk, Nearest, consider_hit
 from raywarp.core.trace.accel.ordered import make_ordered_cast
-from raywarp.core.trace.accel.primitives import RAY_TOL_REL, ray_plane
+from raywarp.core.trace.accel.primitives import ray_plane
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -130,19 +132,17 @@ def make_plane_hit(
 
 @final
 class PlaneQueries(NamedTuple):
-  """The analytic planes' queries of one plane form (`make_plane_queries`), shared by both
-  backends.
+  """The analytic planes' queries of one plane form (`make_plane_queries`).
 
   Attributes:
-    closest: closest(geo, worldid, origin, direction, hit) -> `hit` or a closer plane hit
-      (`instances.closer`'s tie-break: the higher instance wins).
+    closest: add the analytic intersections to the software closest-hit search (`nearest.py`).
     any: any(geo, worldid, origin, direction, max_dist) -> the instance of a plane hit before
       max_dist, -1: none.
     shadow: shadow(geo, worldid, origin, direction, max_dist) -> the planes' RGB transmittance
       (a translucent plane multiplies its `instance_shadow_transmit`, an opaque one gives 0).
   """
 
-  closest: Callable[[GeometryFields, int, wp.vec3, wp.vec3, Hit], Hit]
+  closest: ClosestWalk
   any: RayQuery[GeometryFields, int]
   shadow: RayQuery[GeometryFields, wp.vec3]
 
@@ -175,39 +175,23 @@ def _closest_planes(plane_hit: PlaneHit):
 
   @wp.func
   @device_generic
-  def closest_step[G: GeometryFields](
+  def closest[G: SoftwareFields](
     # In:
     geo: G,
     worldid: int,
-    k: int,
-    origin: wp.vec3,
-    direction: wp.vec3,
+    ray: Ray,
+    nearest: Nearest,
     best: Hit,
-  ) -> Hit:
-    """`best` or plane k's hit, whichever is closer."""
-    gi = geo.plane_ids[k]
-    d, n = plane_hit(geo, worldid, gi, origin, direction)
-    hit = no_hit(d)
-    hit.instance_id = gi
-    hit.normal = n
-    closer(best, hit)
-    return best
-
-  @wp.func
-  @device_generic
-  def closest[G: GeometryFields](
-    # In:
-    geo: G,
-    worldid: int,
-    origin: wp.vec3,
-    direction: wp.vec3,
-    hit: Hit,
-  ) -> Hit:
-    """`hit` or a closer plane hit."""
-    best = hit
+  ) -> tuple[Nearest, Hit]:
+    """Add every valid plane candidate before the ray's hard limit."""
     for k in range(geo.plane_ids.shape[0]):
-      best = closest_step(geo, worldid, k, origin, direction, best)
-    return best
+      gi = geo.plane_ids[k]
+      d, n = plane_hit(geo, worldid, gi, ray.origin, ray.direction)
+      hit = no_hit(d)
+      hit.instance_id = gi
+      hit.normal = n
+      consider_hit(nearest, best, hit, ray.max_dist)
+    return nearest, best
 
   return closest
 
@@ -305,23 +289,6 @@ def _planes_shadow(plane_hit: PlaneHit, *, world_optics: bool, switch_translucen
     return t
 
   return shadow
-
-
-@wp.func
-def plane_or_hit(
-  # In:
-  plane: Hit,
-  hit: Hit,
-) -> Hit:
-  """The BVH hit, or the plane hit when the BVHs found nothing or it wins the tie (matching
-  `instances.closer`: deformables, instance `FLEX_HIT`, lose ties)."""
-  if plane.instance_id >= 0:
-    if hit.instance_id == -1:
-      return plane
-    tol = RAY_TOL_REL * wp.max(hit.dist, 1.0)
-    if plane.dist < hit.dist - tol or (wp.abs(plane.dist - hit.dist) <= tol and plane.instance_id > hit.instance_id):
-      return plane
-  return hit
 
 
 def module_options(trees: Trees, *, ordered: bool = False) -> dict[str, wp.ModuleBuildOptions]:
@@ -423,11 +390,6 @@ def make_trace(
     "bound": bound,
     "world_optics": world_optics,
   }
-  if ordered:
-    cast_closest = make_ordered_cast(**traced)
-  else:
-    cast_closest = make_cast_ray(**traced, first_hit=False)
-  cast_any = make_cast_ray(**traced, first_hit=True)
   planes = _planes(
     trees,
     cull_backfaces=cull_backfaces,
@@ -437,8 +399,12 @@ def make_trace(
     bound=bound,
     world_optics=world_optics,
   )
-  has_planes = planes is not None
-  nearest_plane = planes.closest if planes is not None else compiled_out
+  nearest_plane = planes.closest if planes is not None else None
+  if ordered:
+    cast_closest = make_ordered_cast(**traced, planes=nearest_plane)
+  else:
+    cast_closest = make_cast_ray(**traced, first_hit=False, planes=nearest_plane)
+  cast_any = make_cast_ray(**traced, first_hit=True)
 
   @wp.func
   @device_generic
@@ -452,11 +418,6 @@ def make_trace(
   ) -> Hit:
     """Closest hit before `max_dist` (instance_id -1: none)."""
     ray = new_ray(origin, direction, max_dist, culls(geo.rt.flags))
-    if wp.static(has_planes):
-      # Analytic planes first: their closest hit bounds the BVH queries.
-      plane = nearest_plane(geo, worldid, origin, direction, no_hit(max_dist))
-      ray.max_dist = plane.dist
-      return plane_or_hit(plane, cast_closest(geo, worldid, ray))
     return cast_closest(geo, worldid, ray)
 
   return trace_closest, make_any(cast_any, planes, culls=culls)

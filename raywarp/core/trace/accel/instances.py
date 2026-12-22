@@ -10,9 +10,8 @@ next (its `next candidate` func). Each candidate then goes through `make_candida
 4. `intersect` (`make_intersect`): per-type ray intersection, branches of absent types removed
    with `wp.static`, back faces culled as the ray asks;
 
-and the traversal merges the candidate `Hit` into its closest one with `closer` (or returns it at
-once for any-hit queries). A skipped candidate is a miss (distance -1): `continue` cannot cross a
-func.
+and the software traversal passes the candidate `Hit` to `nearest.py` (or returns it at once for
+any-hit queries). A skipped candidate is a miss (distance -1): `continue` cannot cross a func.
 
 Trees: 0 is the world tree (`SoftwareFields.bvh_id`, one group per world: instances then deformable
 primitives), 1 the tree of the instances shared by every world (`SoftwareFields.shared_bvh_id`).
@@ -57,6 +56,7 @@ from raywarp.core.kernels.abi.tables import (
 )
 from raywarp.core.kernels.generic import compiled_out, device_generic, specialize
 from raywarp.core.trace.accel import cutout, meshes
+from raywarp.core.trace.accel.nearest import nearer_element, search_bound
 from raywarp.core.trace.accel.nodes import MeshWalk, mesh_walk_next, mesh_walk_start
 from raywarp.core.trace.accel.primitives import (
   RAY_TOL_ABS,
@@ -138,6 +138,17 @@ def flex_primitive[G: SoftwareFields](
   if local < geo.bvh_ninstance:
     return -1
   return local - geo.bvh_ninstance
+
+
+@wp.func(inline=True)
+@device_generic
+def hit_element[G: SoftwareFields](geo: G, worldid: int, tree: int, prim: int, hit: Hit) -> int:
+  """The original face or flex edge index for the software tie-break, not a leaf slot."""
+  if hit.dist >= 0.0 and hit.instance_id == wp.static(FLEX_HIT):
+    edge = geo.flex_prim_edgeid[flex_primitive(geo, worldid, tree, prim)]
+    if edge >= 0:
+      return edge
+  return hit.face_id
 
 
 @specialize
@@ -366,7 +377,9 @@ def make_cut_mesh(*, first_hit: bool, cut_away: CutAway):
       candidate.bary_u = walk.u
       candidate.bary_v = walk.v
       candidate.face_id = walk.face
-      if not cut_away(geo, worldid, candidate, ray.origin + ray.direction * walk.t, ray.direction):
+      if not cut_away(geo, worldid, candidate, ray.origin + ray.direction * walk.t, ray.direction) and (
+        wp.static(first_hit) or nearer_element(d, face, walk.t, walk.face)
+      ):
         d = walk.t
         n = candidate.normal
         bu = walk.u
@@ -374,7 +387,7 @@ def make_cut_mesh(*, first_hit: bool, cut_away: CutAway):
         face = walk.face
         if wp.static(first_hit):
           break
-        walk.limit = walk.t
+        walk.limit = search_bound(d, max_t)
     return d, n, bu, bv, face
 
   return cut_mesh
@@ -665,7 +678,9 @@ def make_intersect_flex(*, first_hit: bool, alpha: bool = False):  # noqa: PLR09
             geo.flex_uv[corner] * b0 + geo.flex_uv[corner + 1] * b1 + geo.flex_uv[corner + 2] * b2,
             repeat,
           )
-          if not cutout.mip_alpha_rejected(c.textures[tex_id], c.tex_layout[tex_id], uv, cutoff, walk.t, c.mip_coverage):
+          if not cutout.mip_alpha_rejected(c.textures[tex_id], c.tex_layout[tex_id], uv, cutoff, walk.t, c.mip_coverage) and (
+            wp.static(first_hit) or nearer_element(d, face, walk.t, walk.face)
+          ):
             d = walk.t
             n = walk.normal
             bu = walk.u
@@ -675,7 +690,7 @@ def make_intersect_flex(*, first_hit: bool, alpha: bool = False):  # noqa: PLR09
             if wp.static(first_hit):
               d = 0.0
               break
-            walk.limit = walk.t
+            walk.limit = search_bound(d, max_t)
       elif wp.static(first_hit):
         any_hit = meshes.ray_flex_with_bvh_anyhit(
           geo.flex_bvh_id, geo.flex_nodes, flexid, root, ray.origin, ray.direction, max_t, wp.uint64(0)

@@ -5,7 +5,7 @@ closest hit only when it is popped. This traversal tests both children when a no
 expanded, descends into the nearer one first and stores each pushed child's entry distance, so a
 subtree behind the closest hit found so far is skipped without loading it. Each primitive goes
 through the same candidate pieces as the unordered traversal (`instances.py`: MuJoCo Warp's
-intersections, alpha skip, back-face rule and tie-break), so hits are identical.
+intersections, alpha skip and back-face rule), and the same nearest-hit selection (`nearest.py`).
 
 BVH nodes are read through the native accessors of `nodes.py` (kernels need
 `nodes.BUILD_OPTIONS`). Scenes with deformables use the unordered traversal
@@ -16,20 +16,21 @@ from __future__ import annotations
 
 import warp as wp
 
+from raywarp._base.types import ShapeType
 from raywarp.core.kernels import native
-from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, no_hit
+from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.trace.accel.instances import (
   SHARED_TREE,
   WORLD_TREE,
   BvhTrees,
   CutAway,
-  closer,
+  hit_element,
   make_candidate,
   make_tree_on,
   tree_root,
-  widen,
 )
+from raywarp.core.trace.accel.nearest import ClosestWalk, Nearest, consider_hit, make_nearest_cast, search_bound
 from raywarp.core.trace.accel.nodes import (
   STACK,
   FloatStack,
@@ -216,6 +217,7 @@ def make_ordered_cast(
   cut_away: CutAway | None,
   bound: int = 0,
   world_optics: bool = False,
+  planes: ClosestWalk | None = None,
 ):
   """cast_ray(geo, worldid, ray) -> closest Hit in nearest-first order; the arguments of
   `cast.make_cast_ray` (closest hits only: any-hit queries walk unordered, `query.make_trace`).
@@ -235,17 +237,19 @@ def make_ordered_cast(
     world_optics=world_optics,
   )
   tree_on = make_tree_on(bound=bound)
+  has_flex = int(ShapeType.FLEX) in types
 
   @wp.func
   @device_generic
-  def cast_ray[G: SoftwareFields](
+  def walk[G: SoftwareFields](
     # In:
     geo: G,
     worldid: int,
     ray: Ray,
-  ) -> Hit:
-    """Closest hit of `ray` in this world's trees (instance -1: none)."""
-    best = no_hit(ray.max_dist)
+    nearest: Nearest,
+    best: Hit,
+  ) -> tuple[Nearest, Hit]:
+    """Add this world's BVH candidates to the closest-hit competition."""
     rcp_dir = reciprocal(ray.direction)
     # One stack for both trees (constructing one zero-fills it: per tree, that made the two-tree
     # traversal up to 70% slower).
@@ -260,13 +264,17 @@ def make_ordered_cast(
       if not tree_on(geo, tree):
         continue
       tree_id, halves, root = tree_root(geo, worldid, tree)
-      start_ordered(c, tree_id, halves, root, ray.origin, rcp_dir, widen(best.dist))
+      start_ordered(c, tree_id, halves, root, ray.origin, rcp_dir, search_bound(nearest.distance, ray.max_dist))
       while True:
-        cut = widen(best.dist)
+        cut = search_bound(nearest.distance, ray.max_dist)
         prim = next_ordered(c, s, ray.origin, rcp_dir, cut)
         if prim < 0:
           break
-        closer(best, candidate(geo, worldid, tree, prim, ray, cut))
-    return best
+        hit = candidate(geo, worldid, tree, prim, ray, cut)
+        element = hit.face_id
+        if wp.static(has_flex):
+          element = hit_element(geo, worldid, tree, prim, hit)
+        consider_hit(nearest, best, hit, ray.max_dist, element)
+    return nearest, best
 
-  return cast_ray
+  return make_nearest_cast(walk, planes)

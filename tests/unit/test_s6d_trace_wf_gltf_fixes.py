@@ -21,7 +21,7 @@ from raywarp.core.kernels import layer as layer_lib
 from raywarp.core.kernels import wf_common
 from raywarp.core.kernels.abi import output_layout, structs
 from raywarp.core.kernels.abi.rays import FLEX_HIT, Hit, no_hit
-from raywarp.core.trace.accel import instances, primitives, query
+from raywarp.core.trace.accel import instances, nearest, primitives
 from raywarp.core.trace.optix import dispatch as wf_dispatch
 from raywarp.core.trace.rays import bundle as bundle_lib
 from raywarp.core.trace.rays import camera as cam_lib
@@ -86,7 +86,7 @@ def _k_closer_and_plane_tie(out: wp.array1d[int]):
   instances.closer(best1, cand1)
   out[1] = best1.instance_id
 
-  # 3. FLEX_HIT (-2) ties with plane (instance 0): plane wins in both closer() and plane_or_hit().
+  # 3. FLEX_HIT (-2) ties with plane (instance 0): the plane wins in both selections.
   flex = Hit()
   flex.instance_id = wp.static(FLEX_HIT)
   flex.dist = 5.0
@@ -96,12 +96,15 @@ def _k_closer_and_plane_tie(out: wp.array1d[int]):
   best2 = flex
   instances.closer(best2, plane)
   out[2] = best2.instance_id
-  out[3] = query.plane_or_hit(plane, flex).instance_id
+  state = nearest.start_nearest(10.0)
+  software = no_hit(10.0)
+  nearest.consider_hit(state, software, flex, 10.0)
+  nearest.consider_hit(state, software, plane, 10.0)
+  out[3] = software.instance_id
 
 
 def test_p0_2_and_p0_20_closer_strict_max_dist_and_flex_tie_break() -> None:
-  """`closer()` rejects hits past `max_dist` (including `max_dist == 0`) when no hit has been found
-  yet, and `plane_or_hit()` matches `closer()` on `FLEX_HIT` ties."""
+  """Reject initial hits outside the limit and preserve plane priority over flex in software."""
   out = wp.zeros(4, dtype=int, device="cpu")
   wp.launch(_k_closer_and_plane_tie, dim=1, inputs=[], outputs=[out], device="cpu")
   r = out.numpy().tolist()

@@ -10,7 +10,7 @@ import pytest
 import warp as wp
 
 from raywarp.core.kernels import native
-from raywarp.core.trace.accel import deformable_bvh, nodes
+from raywarp.core.trace.accel import deformable_bvh, nearest, nodes
 from raywarp.core.trace.accel.packed import PackedNodes
 
 _DEVICES: Final = ["cpu", *(["cuda:0"] if wp.is_cuda_available() else [])]
@@ -85,11 +85,11 @@ def _walk(
   t_out[i] = -1.0
   face_out[i] = -1
   while nodes.mesh_walk_next(walk, mesh, halves, origin[i], direction[i], cull, wp.uint64(0)):
-    if ignored == 0 or walk.face % ignored != 0:
+    if (ignored == 0 or walk.face % ignored != 0) and nearest.nearer_element(t_out[i], face_out[i], walk.t, walk.face):
       t_out[i] = walk.t
       face_out[i] = walk.face
       normal_out[i] = walk.normal
-      walk.limit = walk.t
+      walk.limit = nearest.search_bound(walk.t, _FAR)
   nodes.mesh_walk_start(walk, mesh, _FAR, -1)
   any_out[i] = False
   while nodes.mesh_walk_next(walk, mesh, halves, origin[i], direction[i], False, wp.uint64(0)):
