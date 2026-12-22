@@ -2547,7 +2547,7 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
               zero = wp.vec3(0.0)
               sp.has_undisplaced_normal = not (u0 == zero and u1 == zero and u2 == zero)
           oadr = g.mesh_object_normal_adr[hit.mesh_id]
-          if oadr >= 0:
+          if nadr >= 0 and oadr >= 0:
             c = oadr + corner
             sp.object_normal = (
               g.corner_object_normal[c] * b[0] + g.corner_object_normal[c + 1] * b[1] + g.corner_object_normal[c + 2] * b[2]

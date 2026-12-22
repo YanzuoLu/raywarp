@@ -134,7 +134,7 @@ def _want(
     "ng": ng,
     "incoming": np.array([0.0, 0.0, -1.0 if back else 1.0]),
     "object_linear": linear,
-    "object_normal": original if original is not None else (_N if smooth else flat),
+    "object_normal": (_N if original is None else original) if smooth else flat,
     "undisplaced_normal": undisplaced if smooth and undisplaced is not None and np.any(undisplaced) else None,
     "tangent0": _T0,
     "tangent1": tangent1,
@@ -192,6 +192,87 @@ def test_an_explicit_object_normal_is_the_tangent_frame_base(device: str, mirror
   assert _angles(control, expected).min() > 1.0
   for key in ("depth", "seg"):
     np.testing.assert_array_equal(got[key], control[key])
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+  ("writable", "mirrored", "back", "original_base"),
+  [(False, False, False, False), (False, True, True, True), (True, False, False, True), (True, True, True, False)],
+  ids=["static-front", "static-mirrored-back", "writable-front", "writable-mirrored-back"],
+)
+def test_a_flat_hit_keeps_its_geometric_base_with_explicit_corner_normals(
+  device: str, writable: bool, mirrored: bool, back: bool, original_base: bool, record_property,
+) -> None:
+  """The authored source layer is present and writable but not a flat face's tangent frame base."""
+  pose = np.c_[np.diag([-1.0, 0.7, 1.4]), np.zeros(3)] if mirrored else _xform(0.0, 1.0)
+
+  def host(original: np.ndarray | None, *, smooth: bool = False) -> rw.Scene:
+    update = None
+    if writable:
+      update = MeshUpdate(
+        0, _QUAD, triangles=_TRIS, tangents1=np.tile(_T1, (2, 3, 1)),
+        normals=np.tile(_N, (2, 3, 1)) if smooth else None,
+        object_normals=np.tile(original, (2, 3, 1)) if original is not None else None,
+        undisplaced_normals=np.tile(_UNDISPLACED_EDIT, (2, 3, 1)) if not smooth else None,
+      )
+    return _scene(
+      uv_set=1, smooth=smooth, xform=pose, writable=update, back=back, original=original,
+      undisplaced=_UNDISPLACED_EDIT if not smooth else None, use_original_base=original_base,
+    )
+
+  flat = _render(host(None), device)
+  gpu = rw.upload(host(_UNDISPLACED), device=device)
+  with rw.Renderer(gpu, nworld=1, resolution=(_W, _H), settings=_settings()) as r:
+    got = _images(r.render())
+    d = -1.0 if back else 1.0
+    origins = _QUAD[_TRIS].mean(axis=1) @ pose[:, :3].T + [0.0, 0.0, 2.0 * d]
+    hits = r.probe_rays(origins, [[0.0, 0.0, -d]] * len(_TRIS), cull=False)
+    assert hits.hit.numpy().tolist() == [True] * len(_TRIS)
+    instance = hits.instance_id.numpy()
+    assert instance.tolist() == [int(instance[0])] * len(_TRIS)
+    meshes, face = gpu.meshes, hits.face_id.numpy()
+    mesh = int(gpu.tables["instance.mesh"].numpy()[0, instance[0]])
+    assert meshes.normaladr.numpy()[mesh] < 0
+    assert sorted(face.tolist()) == [0, 1]
+    local = meshes.face.numpy()[meshes.faceadr.numpy()[mesh] + face]
+    winding = [0, 2, 1] if mirrored else [0, 1, 2]
+    np.testing.assert_array_equal(local, _TRIS[:, winding])
+    corners = meshes.corners
+    assert corners is not None
+    start = int(corners.object_normal_adr.numpy()[mesh])
+    tangent = int(corners.tangent_adr.numpy()[mesh, 1])
+    assert start >= 0 and tangent >= 0
+    rows = 3 * face[:, None] + np.arange(3)
+    stored = corners.object_normal.numpy()[start + rows].view(np.uint32)
+    np.testing.assert_array_equal(stored, np.tile(_UNDISPLACED, (2, 3, 1)).view(np.uint32))
+    np.testing.assert_array_equal(
+      corners.tangent.numpy()[tangent + rows].view(np.uint32), np.tile(_T1.astype(np.float32), (2, 3, 1)).view(np.uint32),
+    )
+    record_property("flat_hit_source_rows", [mesh, face.tolist(), local.tolist(), start, tangent, stored.tolist()])
+    if writable:
+      replacement = np.tile(_UNDISPLACED_EDIT, (2, 3, 1))
+      assert r._writable is not None
+      snapshot = r._writable.stats.copy()
+      r.update_meshes([MeshUpdate(0, _QUAD, object_normals=replacement)], frame=1)
+      np.testing.assert_array_equal(corners.object_normal.numpy()[start + rows].view(np.uint32), replacement.view(np.uint32))
+      assert r._writable.stats["upload_bytes"] - snapshot["upload_bytes"] == replacement.nbytes
+      assert r._writable.stats["builds"] == snapshot["builds"] and r._writable.stats["refits"] == snapshot["refits"]
+      after = _images(r.render())
+      for key in ("normal", "depth", "seg"):
+        np.testing.assert_array_equal(after[key].view(np.uint8), got[key].view(np.uint8))
+  want = _want(1, smooth=False, xform=pose, original=_UNDISPLACED, use_original_base=original_base, back=back)
+  error = float(_angles(got, want).max())
+  record_property("flat_hit_max_degrees", error)
+  assert error <= 0.1
+  for key in ("normal", "depth", "seg"):
+    np.testing.assert_array_equal(got[key].view(np.uint8), flat[key].view(np.uint8))
+
+  smooth = _render(host(_UNDISPLACED, smooth=True), device)
+  smooth_control = _render(host(None, smooth=True), device)
+  want = _want(1, xform=pose, original=_UNDISPLACED, back=back)
+  assert _angles(smooth, want).max() <= 0.1 and _angles(smooth_control, want).min() > 1.0
+  for key in ("depth", "seg"):
+    np.testing.assert_array_equal(smooth[key].view(np.uint8), smooth_control[key].view(np.uint8))
 
 
 @pytest.mark.parametrize("device", _DEVICES)
