@@ -788,7 +788,7 @@ class Baked:
       vol.groups.track(frame, self._skips, shared=not periodic)
       if vol.relight is not None:
         vol.relight.set_policy(on_request=ctx.settings.gi.relight == "on_request")
-        vol.relight.track(frame, self._skips)
+        vol.relight.track(frame, self._skips, world_skip=ctx.tables.world_skip)
     schedule.settings = ctx.settings.gi
     self.grid_for(ctx, frame, backend)
     inputs = self._probe_inputs(ctx, frame, geo, backend)

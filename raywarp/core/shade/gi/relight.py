@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING, Final, final
 import numpy as np
 import warp as wp
 
+from raywarp.core.kernels.abi.tables import batched1d
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.shade.gi import cube as cube_lib
@@ -56,7 +57,6 @@ from raywarp.core.shade.gi.groups import (
   digest,
   digest_launches,
   per_world_inputs,
-  record,
 )
 from raywarp.core.shade.gi.kernels import RelightLaunch
 from raywarp.core.shade.gi.probes import DIST_TEXELS, RelightField, Volume, probe_position, relight_texel
@@ -220,29 +220,32 @@ def mark_changed_linear(
   base_nonlinear: wp.array2d[wp.uint32],
   hold: wp.array1d[wp.int32],
   requests: wp.array1d[wp.int32],
-  # Out:
+  gate: wp.array1d[int],
+  world_skip: wp.array1d[bool],
   world_digest: wp.array2d[wp.uint32],
+  world_nonlinear: wp.array2d[wp.uint32],
+  # Out:
   changed: wp.array1d[wp.int32],
   linear: wp.array1d[wp.int32],
 ):
-  """World w: `linear` AUTHORED when its inputs but `slots.LINEAR_INPUTS` are the authored ones,
-  TRACED when they are the ones of its last ray re-light (its tint may be a recombination of the
-  slots' shares, no rays: `slots.split_linear` decides), else 0; `changed` when its inputs
-  digest differs from its last one (the digest stored), unless a re-light by rays waits for a
-  request (`hold`: gi.relight="on_request", and no `requests`[w]): the world keeps its tint and
-  its old digest until then."""
+  """Selects this frame's candidates without writing the last published digests. A shared bake
+  includes all worlds. Otherwise skipped worlds and unrequested nonlinear changes stay put.
+  `linear` selects an authored or traced reference for `slots.split_linear` to try."""
   w = wp.tid()
-  lin = 0
+  changed[w] = 0
+  linear[w] = 0
+  if gate[0] == 0:
+    if batched1d(world_skip, w):
+      return
+    if hold[0] != 0 and requests[w] == 0:
+      if world_nonlinear[w, 0] != nonlinear[w, 0] or world_nonlinear[w, 1] != nonlinear[w, 1]:
+        return
   if nonlinear[w, 0] == authored[0, 0] and nonlinear[w, 1] == authored[0, 1]:
-    lin = wp.static(AUTHORED)
+    linear[w] = wp.static(AUTHORED)
   elif nonlinear[w, 0] == base_nonlinear[w, 0] and nonlinear[w, 1] == base_nonlinear[w, 1]:
-    lin = wp.static(TRACED)
-  linear[w] = lin
+    linear[w] = wp.static(TRACED)
   if world_digest[w, 0] != digests[w, 0] or world_digest[w, 1] != digests[w, 1]:
-    if lin != 0 or hold[0] == 0 or requests[w] != 0:
-      world_digest[w, 0] = digests[w, 0]
-      world_digest[w, 1] = digests[w, 1]
-      changed[w] = 1
+    changed[w] = 1
 
 
 @wp.func
@@ -274,15 +277,13 @@ def restart(
   field: RelightField,
   # In:
   gate: wp.array1d[int],
-  changed: wp.array1d[wp.int32],
   # Out:
   texels: wp.array4d[wp.float16],
   delta_texels: wp.array4d[wp.float16],
 ):
-  """Ratio 1 and delta 0 for the worlds that recompute theirs (the first pass bounces the shared
-  light)."""
+  """Ratio 1 and delta 0 for all worlds when updating the shared maps."""
   w, i = wp.tid()
-  if gate[0] != 0 or changed[w] != 0:
+  if gate[0] != 0:
     _store(field, w, i, wp.vec3(0.0), texels)
     _store(field, w, i, wp.vec3(0.0), delta_texels)
 
@@ -527,40 +528,67 @@ def store_linear(
     _store(field, w, i, scaled, delta_texels)
 
 
-@wp.kernel
-def remember(
-  # In:
-  gate: wp.array1d[int],
-  changed: wp.array1d[wp.int32],
+@wp.func
+def _publish_digest(
+  w: int,
+  digests: wp.array2d[wp.uint32],
   nonlinear: wp.array2d[wp.uint32],
-  power: wp.array2d[wp.vec3],
-  # Out:
-  base_nonlinear: wp.array2d[wp.uint32],
-  base_power: wp.array2d[wp.vec3],
+  world_digest: wp.array2d[wp.uint32],
+  world_nonlinear: wp.array2d[wp.uint32],
 ):
-  """The inputs of world w's ratio when it was just traced by rays (`changed`, or the gate open):
-  its non-linear digest and slot powers, what a TRACED recombination starts from."""
-  w = wp.tid()
-  if gate[0] == 0 and changed[w] == 0:
-    return
-  base_nonlinear[w, 0] = nonlinear[w, 0]
-  base_nonlinear[w, 1] = nonlinear[w, 1]
-  for k in range(power.shape[1]):
-    base_power[w, k] = power[w, k]
+  for k in range(2):
+    world_digest[w, k] = digests[w, k]
+    world_nonlinear[w, k] = nonlinear[w, k]
 
 
 @wp.kernel
 def settle(
+  # In:
+  dirty_worlds: wp.array1d[wp.int32],
+  dirty_count: wp.array1d[wp.int32],
+  digests: wp.array2d[wp.uint32],
+  nonlinear: wp.array2d[wp.uint32],
+  power: wp.array2d[wp.vec3],
   # Out:
   changed: wp.array1d[wp.int32],
   requests: wp.array1d[wp.int32],
+  base_nonlinear: wp.array2d[wp.uint32],
+  base_power: wp.array2d[wp.vec3],
+  world_digest: wp.array2d[wp.uint32],
+  world_nonlinear: wp.array2d[wp.uint32],
 ):
-  """The worlds' ratios are current; the requests of the worlds that re-lit are served (a request
-  waits for its world's next change: one made the frame before a table write still counts)."""
-  w = wp.tid()
+  """Publishes the inputs of the rows that actually traced, after resolve and texture copies.
+  An unchanged row traced as part of a shared bake does not consume its pending request."""
+  row = wp.tid()
+  if row >= dirty_count[0]:
+    return
+  w = dirty_worlds[row]
+  _publish_digest(w, digests, nonlinear, world_digest, world_nonlinear)
+  base_nonlinear[w, 0] = nonlinear[w, 0]
+  base_nonlinear[w, 1] = nonlinear[w, 1]
+  for k in range(power.shape[1]):
+    base_power[w, k] = power[w, k]
   if changed[w] != 0:
     requests[w] = 0
   changed[w] = 0
+
+
+@wp.kernel
+def _settle_linear(
+  # In:
+  linear: wp.array1d[wp.int32],
+  gate: wp.array1d[int],
+  digests: wp.array2d[wp.uint32],
+  nonlinear: wp.array2d[wp.uint32],
+  # Out:
+  world_digest: wp.array2d[wp.uint32],
+  world_nonlinear: wp.array2d[wp.uint32],
+):
+  """Publishes the digest of recombined rows without changing their pending requests."""
+  w = wp.tid()
+  mode = linear[w]
+  if mode == wp.static(AUTHORED) or (mode == wp.static(TRACED) and gate[0] == 0):
+    _publish_digest(w, digests, nonlinear, world_digest, world_nonlinear)
 
 
 @wp.kernel
@@ -686,7 +714,9 @@ class Relight:
     self.reference = wp.zeros((1, self.ncell, SAMPLES * FACES), dtype=wp.vec3, device=dev)
     self.sums = wp.zeros((self.nworld, self.ncell, SAMPLES * FACES), dtype=wp.vec3, device=dev)
     self.world_digest = wp.array(digests, dtype=wp.uint32, device=dev)
+    self.world_nonlinear = wp.zeros((self.nworld, 2), dtype=wp.uint32, device=dev)
     self.digests = wp.zeros((self.nworld, 2), dtype=wp.uint32, device=dev)
+    self._world_skip = wp.zeros(1, dtype=bool, device=dev)
     self.changed = wp.ones(self.nworld, dtype=wp.int32, device=dev)
     # gi.relight: 1 = re-lights by rays wait for `request` (`set_policy`); the requested worlds.
     self.hold = wp.zeros(1, dtype=wp.int32, device=dev)
@@ -698,6 +728,7 @@ class Relight:
     self._no_mask = wp.zeros(0, dtype=bool, device=dev)
     self._step_flags = wp.zeros(4, dtype=wp.int32, device=dev)
     self._always_flags = wp.ones(4, dtype=wp.int32, device=dev)
+    self._fixed_flags = wp.zeros(2, dtype=wp.int32, device=dev)
     self.dirty_worlds = wp.zeros(self.nworld, dtype=wp.int32, device=dev)
     self.dirty_count = wp.zeros(1, dtype=wp.int32, device=dev)
     self._empty_ids = wp.zeros(0, dtype=wp.int32, device=dev)
@@ -762,6 +793,7 @@ class Relight:
       self.dirs,
       self.face_weights,
       self.world_digest,
+      self.world_nonlinear,
       self.digests,
       self.changed,
       self.slot_sums,
@@ -789,8 +821,7 @@ class Relight:
   def adopt[NInstance: IntVar](self, frame: Frame, skips: Skips[NInstance], authored: Frame) -> None:
     """Takes the frame's (quantised) digests as the worlds' current ones: the bake's tint is theirs
     (the bake's host digests are exact, for the groups); and the `authored` frame's digest of the
-    per-world tables but `slots.LINEAR_INPUTS` (the inputs the slots' shares were baked with); and
-    marks the worlds at those inputs as recombined (`track`)."""
+    per-world tables but `slots.LINEAR_INPUTS` (the inputs the slots' shares were baked with)."""
     digest(frame, self.nworld, skips, self.world_digest, self.quantum)
     names = {name for name, a in per_world_inputs(frame) if a.shape[0] == self.nworld}
     self._linear_names = frozenset(names & slots_lib.LINEAR_INPUTS)
@@ -801,20 +832,20 @@ class Relight:
     # Which worlds take the recombined tint, already for the bake: else the bake's frame showed
     # their traced ratio and the next frame the recombined one (an image change without an input
     # change). Their digests are the ones just adopted: no world is marked changed.
-    self.track(frame, skips)
+    self.track(frame, skips, world_skip=self._world_skip)
 
-  def track[NInstance: IntVar](self, frame: Frame, skips: Skips[NInstance]) -> None:
-    """Marks the worlds whose inputs changed since their ratio was computed (device launches;
-    light positions quantised: `groups.POSITION_QUANTUM`; recorded and replayed: `Replay`)."""
+  def track[NInstance: IntVar](
+    self, frame: Frame, skips: Skips[NInstance], *, world_skip: wp.array[bool, [int]]
+  ) -> None:
+    """Hashes the current inputs. `step` selects worlds under the current shared bake gate."""
+    self._world_skip = world_skip
     self._replay.run(frame, skips, lambda: self._launches(frame, skips))
 
   def _launches[NInstance: IntVar](self, frame: Frame, skips: Skips[NInstance]) -> list[wp.Launch]:
-    """`track`'s launches of `frame` (recorded, not run)."""
+    """`track`'s digest launches of `frame` (recorded, not run)."""
     out = digest_launches(frame, self.nworld, skips, self.digests, self.quantum)
     out += digest_launches(frame, self.nworld, skips, self.nonlinear, self.quantum, names=self.nonlinear_names)
-    inputs = [self.digests, self.nonlinear, self.authored_nonlinear, self.base_nonlinear, self.hold, self.requests]
-    outputs = [self.world_digest, self.changed, self.linear]
-    return [*out, record(mark_changed_linear, self.nworld, inputs, outputs, self.device)]
+    return out
 
   def set_policy(self, *, on_request: bool) -> None:
     """gi.relight: re-light a world by rays when its inputs change (False), or only once it is
@@ -826,7 +857,8 @@ class Relight:
   def request(self, worlds: wp.array[bool, [int]] | None) -> None:
     """Lets the `worlds` (nworld,) re-light by rays at their next input change, this frame or a
     later one (`None`: all worlds; gi.relight="on_request"; device launch, no host read)."""
-    self._request_pending = True
+    if not self.device.is_cuda:
+      self._request_pending = True
     mask = self._no_mask if worlds is None else worlds
     wp.launch(_request, dim=self.nworld, inputs=[mask], outputs=[self.requests], device=self.device)
 
@@ -850,7 +882,9 @@ class Relight:
     provided, updates are predicated on `gate[0] != 0` on device without host syncs."""
     dev = self.device
     active_gate = self.always if gate is None else gate
-    gated = gate is not None and gate is not self.always
+    gated = active_gate is not self.always
+    if gated:
+      wp.copy(self._fixed_flags, active_gate, count=1)
     env, mats = inputs.env, inputs.mats
     zero_env = wp.zeros_like(env.env_intensity)
     zero_amb = wp.zeros_like(env.ambient_radiance)
@@ -963,12 +997,11 @@ class Relight:
     return lit
 
   def restart(self, gate: wp.array[int, [1]]) -> None:
-    """Ratio 1 and delta 0 for the changed worlds (every world when `gate` is open: before an
-    update of the shared maps, whose probe rays then read them untinted)."""
+    """The shared probe update reads the shared maps untinted when `gate` opens."""
     wp.launch(
       restart,
       dim=(self.nworld, self.ncell * FACES),
-      inputs=[self.field, gate, self.changed],
+      inputs=[self.field, gate],
       outputs=[self.texels, self.delta_texels],
       device=self.device,
     )
@@ -988,54 +1021,35 @@ class Relight:
     untinted, then every world.
 
     Fast paths (PC-1):
-    - Under `gi.relight="on_request"` with no pending request and a closed gate (e.g. static GI or
-      `gi.update_every <= 0`), returns immediately with zero launches, zero IAS rebuilds, and zero
-      3D texture copies when no linear per-world inputs exist (or runs only linear recombination
-      with zero rays / zero IAS rebuilds when linear per-world inputs exist).
-    - Outside CUDA graph capture, summarizes `[gate_open, any_changed, any_linear, any_request]`
-      into 4 ints so unchanged frames do zero `restart`, zero `_trace` (zero IAS rebuilds), and
-      zero 3D texture copies, and frames with `gate == 0` never invoke the reference trace
-      (`fixed_world=0`) against `authored_frame` (keeping the primary OptiX IAS intact)."""
+    - CPU eager frames can skip all work but linear recombination when rays wait for a request
+      and there is no pending request. They also use the compacted row count to skip empty traces.
+    - On CUDA the changing request and hold flags always select work on the device. Only a closed
+      gate and an immutable pure-linear layout can omit the trace chain from the recording."""
     gate = self.closed if gate is None else gate
     vol = self._vol()
     gate_is_always = (gate is self.always) or (vol is not None and gate is vol.always)
     gate_known_closed = (gate is self.closed) or (not gate_is_always and vol is not None and vol.released)
-    capturing = device_caps(self.device).capturing()
-
-    if self._baked and self._held and not self._request_pending and gate_known_closed:
-      if not self._has_linear_per_world:
-        return
-      worlds = inputs.worlds if inputs.worlds is not None else inputs
-      lit = worlds.lights()
-      self._split_linear(worlds, lit, gate)
-      self._recombine(gate, float(inputs.env.gi.scale))
-      return
-
-    # Pure-linear per-world lighting (no nonlinear GI inputs and every mutable linear slot was lit
-    # at the bake): `split_linear` always clears `changed[w]` on device, so eager and CUDA-graph
-    # frames alike skip `restart`, `_trace`, and `resolve` with 0 host syncs.
-    if self._baked and gate_known_closed and not self.nonlinear_names and self._all_linear_slots_lit:
-      if not self._has_linear_per_world:
-        return
-      worlds = inputs.worlds if inputs.worlds is not None else inputs
-      lit = worlds.lights()
-      self._split_linear(worlds, lit, gate)
-      self._recombine(gate, float(inputs.env.gi.scale))
-      wp.launch(settle, dim=self.nworld, outputs=[self.changed, self.requests], device=self.device)
-      return
-
     dev, n = self.device, self.nworld
+    use_host_skip = _host_skip_allowed(dev, capturing=device_caps(dev).capturing())
+    pure_linear = not self.nonlinear_names and self._all_linear_slots_lit
+    held_on_host = use_host_skip and self._held and not self._request_pending
+    linear_only = self._baked and gate_known_closed and (pure_linear or held_on_host)
+    if linear_only and not self._has_linear_per_world:
+      return
+
     worlds = inputs.worlds if inputs.worlds is not None else inputs
     field, texels, delta_texels = self.field, self.texels, self.delta_texels
     vol_scale = float(inputs.env.gi.scale)
     lit = worlds.lights()
+    self._mark_changed(gate)
     self._split_linear(worlds, lit, gate)
+    if linear_only:
+      self._recombine(gate, vol_scale)
+      return
 
     need_gate = not gate_known_closed
-    need_rays = True
-    need_linear = self._has_linear_per_world
-    has_req = self._request_pending
-    use_host_skip = _host_skip_allowed(dev, capturing=capturing)
+    need_linear = True
+    has_req = False
     # Always summarize `[gate_open, any_changed, any_linear, any_request]` AND compact dirty world
     # IDs into `dirty_worlds[:dirty_count[0]]` on device (0 host syncs on CUDA/graphs):
     # - CPU eager frames launch over `rows = n_dirty` directly;
@@ -1075,6 +1089,8 @@ class Relight:
     field.texture.copy_from(texels)
     field.delta.copy_from(delta_texels)
     if need_gate:
+      if gate is not self.always:
+        wp.copy(self._fixed_flags, gate, count=1)
       self._trace(inputs, inputs.lights(), gate, rows=1, fixed_world=0, out=self.reference, tracer=tracer)
     for _ in range(PASSES):
       self._trace(worlds, lit, gate, rows=rows_run, fixed_world=-1, out=self.sums, tracer=tracer)
@@ -1100,14 +1116,34 @@ class Relight:
     if need_linear:
       self._recombine(gate, vol_scale)
     wp.launch(count_relights, dim=n, inputs=[self.changed], outputs=[self.relights], device=dev)
-    remembered = [self.base_nonlinear, self.base_power]
-    wp.launch(remember, dim=n, inputs=[gate, self.changed, self.nonlinear, self.power], outputs=remembered, device=dev)
-    wp.launch(settle, dim=n, outputs=[self.changed, self.requests], device=dev)
+    wp.launch(
+      settle,
+      dim=rows_run,
+      inputs=[self.dirty_worlds, self.dirty_count, self.digests, self.nonlinear, self.power],
+      outputs=[self.changed, self.requests, self.base_nonlinear, self.base_power, self.world_digest, self.world_nonlinear],
+      device=dev,
+    )
     self._baked = True
     if use_host_skip and has_req:
       self._step_flags.zero_()
       wp.launch(_any_nonzero_i32, dim=n, inputs=[self.requests], outputs=[self._step_flags], device=dev)
       self._request_pending = int(host_copy(self._step_flags)[0]) != 0
+
+  def _mark_changed(self, gate: wp.array[int, [1]]) -> None:
+    """Selects work using the current gate and world mask, not the host state when recorded."""
+    inputs = [
+      self.digests,
+      self.nonlinear,
+      self.authored_nonlinear,
+      self.base_nonlinear,
+      self.hold,
+      self.requests,
+      gate,
+      self._world_skip,
+      self.world_digest,
+      self.world_nonlinear,
+    ]
+    wp.launch(mark_changed_linear, dim=self.nworld, inputs=inputs, outputs=[self.changed, self.linear], device=self.device)
 
   def _split_linear(self, worlds: ProbeInputs, lit: Lights, gate: wp.array[int, [1]]) -> None:
     """The worlds' slot powers, and which of the worlds at the authored inputs but
@@ -1125,7 +1161,7 @@ class Relight:
       slots_lib.split_linear,
       dim=n,
       inputs=[self.power, self.authored_power, self.hold, self.requests, gate],
-      outputs=[self.linear, self.changed, self.world_digest],
+      outputs=[self.linear, self.changed],
       device=dev,
     )
 
@@ -1156,6 +1192,13 @@ class Relight:
     wp.launch(store_linear, dim=(n, entries), inputs=inputs, outputs=[self.texels, self.delta_texels], device=dev)
     self.field.texture.copy_from(self.texels)
     self.field.delta.copy_from(self.delta_texels)
+    wp.launch(
+      _settle_linear,
+      dim=n,
+      inputs=[self.linear, gate, self.digests, self.nonlinear],
+      outputs=[self.world_digest, self.world_nonlinear],
+      device=dev,
+    )
 
   def _trace(
     self,
@@ -1183,7 +1226,10 @@ class Relight:
     launch.ncell = self.ncell
     launch.nsample = SAMPLES
     launch.sums = out
-    launch.any_active = self._always_flags if (gate is self.always or fixed_world >= 0) else self._step_flags
+    if gate is self.always:
+      launch.any_active = self._always_flags
+    else:
+      launch.any_active = self._fixed_flags if fixed_world >= 0 else self._step_flags
     launch.world_ids = self.dirty_worlds if fixed_world < 0 else self._empty_ids
     launch.dirty_count = self.dirty_count if fixed_world < 0 else self._empty_ids
     active_tracer(launch, inputs, lit, rows)
