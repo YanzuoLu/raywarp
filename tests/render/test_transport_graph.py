@@ -5,7 +5,8 @@ enters through one leaf, takes that leaf's medium and index and leaves through i
 Mix of a glass and an opaque emitter the weighted sum of the glass and the emitter. A camera inside
 mixed shells starts in each combination of their leaves' media with the product of their weights.
 A MASK leaf tests its opacity times its mapped texel against its cutoff as a plain surface does,
-and a leaf's COAT binding shades as the same coat authored on its base row."""
+and a leaf's COAT, base color and emission bindings shade as the same inputs authored on its base
+row."""
 
 from __future__ import annotations
 
@@ -187,3 +188,47 @@ def test_a_coat_binding_shades_as_the_same_static_coat(authored: float, bound: f
   bare = _render(_bound(dataclasses.replace(_COATED, coat_weight=0.0), {}))
   assert (bound == 0.0) == np.allclose(want, bare, rtol=1e-6, atol=0.0)
   np.testing.assert_allclose(got, want, rtol=1e-6, atol=1e-7)
+
+
+_LIT = rw.Material(
+  base_color=(0.6, 0.5, 0.4),
+  specular_roughness=0.3,
+  coat_roughness=0.1,
+  emission_color=(0.2, 0.6, 1.0),
+  emission_luminance=0.5,
+  extras=rw.scene.OpenPbrExtras(coat_color=(0.4, 0.7, 1.0)),
+  name="lit",
+)
+
+
+@pytest.mark.parametrize(
+  ("authored", "bindings", "static"),
+  [
+    (
+      {"base_color": (0.1, 0.1, 0.1)},
+      {Binding.BASE_COLOR: (0.8, 0.3, 0.2), Binding.COAT: 0.37},
+      {"base_color": (0.8, 0.3, 0.2), "coat_weight": 0.37},
+    ),
+    (
+      {"emission_color": (1.0, 1.0, 1.0)},
+      {Binding.EMISSION: (0.9, 0.2, 0.1)},
+      {"emission_color": (0.9, 0.2, 0.1), "emission_luminance": 1.0},
+    ),
+  ],
+  ids=["base_and_coat", "emission"],
+)
+def test_leaf_bindings_shade_as_the_same_static_inputs(
+  authored: dict[str, object], bindings: dict[Binding, object], static: dict[str, object]
+) -> None:
+  """A lit leaf binding its base color and coat together, or its emission alone (in nits: the
+  emission color at luminance 1), shades as the leaf without bindings on a base row authored with
+  those values (`static`; the other inputs as authored)."""
+
+  def lit(base: rw.Material, bound: dict[Binding, object]) -> np.ndarray:
+    b = _walls(behind=True)
+    b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=30.0, radius=0.05, xform=np.c_[np.eye(3), [0.8, 0.6, 1.5]]))
+    return _render(_bound(base, bound, b))
+
+  got = lit(dataclasses.replace(_LIT, **authored), bindings)
+  assert not np.allclose(got, lit(dataclasses.replace(_LIT, **authored), {}), rtol=1e-3)
+  np.testing.assert_allclose(got, lit(dataclasses.replace(_LIT, **static), {}), rtol=1e-6, atol=1e-7)
