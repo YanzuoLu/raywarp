@@ -38,6 +38,7 @@ from raywarp.core.pipeline.frame import Frame
 from raywarp.core.pipeline.gpu_scene import binding as bind
 from raywarp.core.pipeline.gpu_scene.binding import SLOTS, Slots
 from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes, Manifest, check_append_budget
+from raywarp.core.pipeline.gpu_scene.generated import GeneratedPlan, GeneratedPool
 from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, GpuScene, shadow_casters
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
@@ -68,7 +69,7 @@ from raywarp.core.trace import frame_structs, queries
 from raywarp.core.trace.context import FrameContext, RendererTables, SoftwareScene
 from raywarp.core.trace.rays import camera as camera_lib
 from raywarp.core.trace.software_backend import SoftwareBackend
-from raywarp.scene.model.graph_inputs import refuse_graph_deformables, refuse_lost_generated
+from raywarp.scene.model.graph_inputs import refuse_graph_deformables
 from raywarp.scene.model.mesh_update import MeshPeak, MeshUpdate, materials_of
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.types import MeshId
@@ -162,27 +163,8 @@ def _carry_textures(old: GpuScene, new: GpuScene) -> None:
     new.dynamic_textures = bank
 
 
-def _lost_sources(scene: GpuScene, per_world: sharing.PerWorld | None) -> dict[int, str]:
-  """The instances whose mesh keeps no coordinates of its source mesh, each with what its mesh is
-  (`refuse_lost_generated`): those showing a writable mesh (an empty sub-slot too: its material may
-  be shown later) and those `per_world` declares baked from their source object
-  (`PerWorld.object_to_baked`)."""
-  lost: dict[int, str] = {}
-  writable = scene.meshes.writable_rows()
-  if writable:
-    mesh = host_copy(scene.tables["instance.mesh"]).reshape(-1)[: scene.ninstance]
-    for i in np.flatnonzero(np.isin(mesh, sorted(writable))).tolist():
-      lost[i] = "a writable mesh"
-  patterns = per_world.geometry()["object_to_baked"] if per_world is not None else ()
-  if patterns:
-    declared = sharing.match(sharing.instance_names(scene), patterns, "PerWorld.object_to_baked")
-    for i in np.flatnonzero(declared).tolist():
-      lost.setdefault(i, "a mesh baked from its source object (PerWorld.object_to_baked)")
-  return lost
-
-
-def _check_scene_inputs(scene: GpuScene, per_world: sharing.PerWorld | None) -> None:
-  """Check fixed inputs before allocating a renderer or replacing an existing one."""
+def _check_scene_inputs(scene: GpuScene, per_world: sharing.PerWorld | None) -> GeneratedPlan | None:
+  """Checks fixed inputs before allocating a renderer or replacing an existing one."""
   flex = scene.deformables
   flex_materials = host_copy(flex.material).tolist() if flex.has_material else []
   dynamic = {*(per_world.fields() if per_world is not None else ()), *scene.binding.slots(None)}
@@ -190,11 +172,9 @@ def _check_scene_inputs(scene: GpuScene, per_world: sharing.PerWorld | None) -> 
   scene.material_use.check(dynamic=dynamic, deformables=flex_materials)
   refuse_graph_deformables(scene.material_use, flex_materials)
   source_frames.refuse_merged(scene, selects_material=selects_material)
-  if scene.graph is not None and scene.graph.program.reads_generated():
-    refuse_lost_generated(
-      scene.material_use, scene.graph.program, _lost_sources(scene, per_world), any_material=selects_material
-    )
+  generated = GeneratedPlan.of(scene, per_world, dynamic)
   source_frames.refuse_fixed(scene, per_world, selects_material=selects_material)
+  return generated
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -295,9 +275,8 @@ class Renderer[S](RendererControls[S]):
         instance or a deformable can show: the instances' own, or any material when `per_world` or
         the binding chooses materials, with the gates their tables can switch on
         (`scene.model.unsupported`), or a deformable's material with a shader graph
-        (`graph_inputs.refuse_graph_deformables`), or a material reading Generated coordinates on an
-        instance whose mesh keeps no source coordinates (`graph_inputs.refuse_lost_generated`:
-        declared `PerWorld.object_to_baked`, a writable mesh). Also where a selectable material
+        (`graph_inputs.refuse_graph_deformables`), or a Generated reader whose mesh cannot supply
+        source coordinates (`gpu_scene.generated.GeneratedPlan`). Also where a selectable material
         needs a source transform discarded by static merging or an inverse of a source map that
         cannot be recovered. Before any allocation or compile.
     """
@@ -319,7 +298,7 @@ class Renderer[S](RendererControls[S]):
       raise TypeError(f"settings must be a RenderSettings, got {type(settings).__name__}")
     if per_world is not None and not isinstance(per_world, sharing.PerWorld):
       raise TypeError(f"per_world must be a PerWorld, got {type(per_world).__name__}")
-    _check_scene_inputs(scene, per_world)
+    generated = _check_scene_inputs(scene, per_world)
     self.scene = scene
     self.device = wp.get_device(scene.device)
     self.nworld = nworld
@@ -432,9 +411,13 @@ class Renderer[S](RendererControls[S]):
           instance_mesh=np.asarray(host_copy(scene.tables["instance.mesh"])).reshape(-1)[: scene.ninstance],
           budget=dynamic_mesh_budget_bytes,
           peak=dynamic_mesh_peak,
+          generated=generated,
         )
         rot = np.asarray(scene.init_pose.rot, np.float64).reshape(-1, 3, 3)
         self._writable.bind_ray_floor(self._tables.ray_floor, np.cbrt(np.abs(np.linalg.det(rot))))
+        self._tables.generated = self._writable.generated
+      elif generated is not None:
+        self._tables.generated = GeneratedPool(generated, self.device)
       self._configure()
       self._declare_per_world()
       self._start_compiles()
@@ -1407,8 +1390,8 @@ class Renderer[S](RendererControls[S]):
     frame = self._mesh_frame
     old = self.scene
     scene = upload_lib.upload(host, self.device, binding=source.binding, options=source.options)  # type: ignore[arg-type]
-    _check_scene_inputs(scene, self._per_world_decl)
-    check_append_budget(scene.meshes, kept.geometry, self._mesh_budget, self._mesh_peak)
+    generated = _check_scene_inputs(scene, self._per_world_decl)
+    check_append_budget(scene.meshes, kept.geometry, self._mesh_budget, self._mesh_peak, generated)
     old_first, new_first = old._first_merged_instance, scene._first_merged_instance  # noqa: SLF001
     instances = np.arange(old.ninstance)
     if old_first is not None and new_first is not None:

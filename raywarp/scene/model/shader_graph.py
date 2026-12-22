@@ -743,12 +743,10 @@ class GraphProgram:
     """Whether root `material` (None: any root an instance may be given) reads Generated."""
     return bool(self._live_ops(material, self._root_code(material)[:, CODE_OP] == Op.GENERATED))
 
-  def source_inverse_ops(self, material: int | None = None) -> tuple[Op, ...]:
-    """The live instructions of a root (None: all roots) that invert its source frame. Object and
-    the texture-space Generated path need the inverse; directions using the cofactor or transpose
-    do not."""
+  def source_inverse_ops(self, material: int | None = None, *, mesh: bool = False) -> tuple[Op, ...]:
+    """Live inverse readers: Object, and Generated only on an analytic primitive."""
     op = self._root_code(material)[:, CODE_OP]
-    return self._live_ops(material, (op == Op.OBJECT) | (op == Op.GENERATED))
+    return self._live_ops(material, (op == Op.OBJECT) | ((op == Op.GENERATED) & (not mesh)))
 
   def reads_source_frame(self, material: int | None = None) -> bool:
     """Whether root `material` (None: any root an instance may be given) reads the source object's

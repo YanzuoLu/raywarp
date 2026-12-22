@@ -79,8 +79,8 @@ def test_scene_file_and_mesh_blobs_keep_original_corners(compression, tmp_path: 
   scene = _mesh(**_BOTH)
   name = tmp_path / "scene.rayw"
   scene.save(name, compress=compression)
-  assert struct.unpack_from("<I", name.read_bytes(), len(rayw.MAGIC)) == (4,)
-  assert rayw.read_header(name)["version"] == 4
+  assert struct.unpack_from("<I", name.read_bytes(), len(rayw.MAGIC)) == (6,)
+  assert rayw.read_header(name)["version"] == 6
   loaded = rw.Scene.load(name)
   assert mesh_digests(loaded) == mesh_digests(scene)
   blob = extract_mesh_blob(loaded, 0)
@@ -102,12 +102,12 @@ def test_scene_file_and_mesh_blobs_keep_original_corners(compression, tmp_path: 
       rw.Scene.load(named)
 
 
-@pytest.mark.parametrize(("binary", "json"), [(1, 1), (2, 2), (3, 3), (3, 4), (4, 3)])
+@pytest.mark.parametrize(("binary", "json"), [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 4), (4, 6)])
 def test_old_or_mismatched_heads_need_a_rebuild(binary: int, json: int, tmp_path: Path) -> None:
   scene = _mesh(**_BOTH)
   path = tmp_path / "scene.rayw"
   scene.save(path)
-  data = path.read_bytes().replace(b'"version":4', f'"version":{json}'.encode())
+  data = path.read_bytes().replace(b'"version":6', f'"version":{json}'.encode())
   data = data[:len(rayw.MAGIC)] + struct.pack("<I", binary) + data[len(rayw.MAGIC)+4:]
   path.write_bytes(data)
   with pytest.raises(ValueError, match="convert its source again"):
@@ -127,7 +127,7 @@ def test_chunk_morton_lod_and_displacement_carry_the_original_corners() -> None:
     for key, want in _BOTH.items():
       _bits(chunk.attributes[key], want[i:i+1])
   morton, _ = geometry.morton_reorder_table(scene.meshes, min_tris=1)
-  lod = mesh_lod.apply_mesh_lod(scene, MeshLod(ratio=1.0, reorder=True), LoadReport())
+  lod = mesh_lod.apply_mesh_lod(scene, MeshLod(ratio=1.0, reorder=True), LoadReport()).scene
   for table in (morton, lod.meshes):
     v = table.get(0)
     for j, tri in enumerate(v.points[v.tris]):
@@ -155,7 +155,7 @@ def test_lod_decimation_preserves_the_original_layers_without_normalizing_them()
   want = (np.array([0.125, 0.5, 0.25], np.float32), np.array([0.75, -0.125, 0.5], np.float32))
   b = rw.SceneBuilder()
   b.add_mesh(points, tris, **{name: np.tile(normal, (len(tris), 3, 1)) for name, normal in zip(_FIELDS, want, strict=True)})
-  simplified = mesh_lod.apply_mesh_lod(b.build(), MeshLod(ratio=0.65, min_triangles=4), LoadReport())
+  simplified = mesh_lod.apply_mesh_lod(b.build(), MeshLod(ratio=0.65, min_triangles=4), LoadReport()).scene
   view = simplified.meshes.get(0)
   assert 0 < len(view.tris) < len(tris)
   for name, normal in zip(_FIELDS, want, strict=True):

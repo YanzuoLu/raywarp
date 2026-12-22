@@ -99,12 +99,12 @@ def refuse_merged(scene: GpuScene, *, selects_material: bool) -> None:
   )
 
 
-def inverse_roots(scene: GpuScene) -> tuple[tuple[Op, ...], ...]:
+def inverse_roots(scene: GpuScene, *, mesh: bool = False) -> tuple[tuple[Op, ...], ...]:
   """The inverse consumers by actual material root, independent of which instances may show it."""
   if scene.graph is None:
     return ()
   graph = scene.graph.program
-  return tuple(graph.source_inverse_ops(m) for m in range(graph.nmaterial))
+  return tuple(graph.source_inverse_ops(m, mesh=mesh) for m in range(graph.nmaterial))
 
 
 def variable_poses(scene: GpuScene, per_world: sharing.PerWorld | None) -> np.ndarray:
@@ -179,9 +179,9 @@ def refuse_fixed(scene: GpuScene, per_world: sharing.PerWorld | None, *, selects
   """Refuses lost fixed source frames before allocating a Renderer. Fixed factors are checked
   even if another factor is live. Fixed poses hidden at zero scale never consume the frame.
   """
-  roots = inverse_roots(scene)
-  first = next((m for m, ops in enumerate(roots) if ops), None)
-  if first is None:
+  roots_by_shape = inverse_roots(scene), inverse_roots(scene, mesh=True)
+  first = tuple(next((m for m, ops in enumerate(roots) if ops), -1) for roots in roots_by_shape)
+  if first[0] < 0 and first[1] < 0:
     return
   facts = scene._source_frames  # noqa: SLF001
   assert facts is not None
@@ -189,8 +189,10 @@ def refuse_fixed(scene: GpuScene, per_world: sharing.PerWorld | None, *, selects
   slots = source_slot(scene, per_world)
   poses = scene.init_pose
   for i in scene.rendered.tolist():
-    own = int(scene.material_use.instance_material[i])
-    mat = first if selects_material else own
+    mesh = int(facts.mesh[i])
+    kind = int(mesh >= 0)
+    roots = roots_by_shape[kind]
+    mat = first[kind] if selects_material else int(scene.material_use.instance_material[i])
     if mat < 0 or mat >= len(roots) or not roots[mat]:
       continue
     p, t = poses.rot[i], poses.pos[i]

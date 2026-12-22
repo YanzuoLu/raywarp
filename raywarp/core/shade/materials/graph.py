@@ -97,9 +97,9 @@ class ShadingPoint:
     position: world position P.
     object_position: P in the instance's source object frame, L^-1 (P - t) (Cycles' Object
       coordinates; L `object_linear`, t `object_origin`).
-    generated: the source mesh's coordinates normalized by its texture space, `object_position *
-      generated_scale + generated_offset` (`GraphTables.mesh_centre`: the box of the mesh's source
-      row; a flat axis reads 0.5, as Blender's texture space).
+    generated: the source vertices' Generated coordinates interpolated at the mesh hit, or the
+      primitive's own coordinate mapping.
+    generated_primitive: the analytic primitive mapping is available for an offset point.
     ng: the outward geometric normal (world, unit).
     n: the shading normal on the viewer's side (world, unit).
     tangent, bitangent: the shading frame's T and B (world, unit).
@@ -130,6 +130,7 @@ class ShadingPoint:
   position: wp.vec3
   object_position: wp.vec3
   generated: wp.vec3
+  generated_primitive: bool
   generated_scale: wp.vec3
   generated_offset: wp.vec3
   ng: wp.vec3
@@ -182,8 +183,9 @@ def project_window(world_to_camera: wp.mat44, projection: wp.mat44, p: wp.vec3) 
 
 @wp.func
 def moved(ctx: ShadingPoint, dp: wp.vec3, duv0: wp.vec2, duv1: wp.vec2) -> ShadingPoint:
-  """`ctx` at P + dp with UVs moved by duv0 / duv1: the position-derived coordinates (object,
-  Generated, Camera, Window) recomputed, the normals, frame and incoming direction kept. The Object
+  """`ctx` at P + dp with UVs moved by duv0 / duv1: the position-derived coordinates (Object,
+  primitive Generated, Camera, Window) recomputed, the normals, frame and incoming direction kept.
+  For mesh Generated the caller supplies a same-triangle offset separately. The Object
   coordinates move by L^-1 dp from the centre's (`world_to_object`'s linear part, Cycles'
   `svm_node_tex_coord_derivative`); dp is the offset as given (a filter width applied once, not
   turned on a back face)."""
@@ -195,7 +197,8 @@ def moved(ctx: ShadingPoint, dp: wp.vec3, duv0: wp.vec2, duv1: wp.vec2) -> Shadi
     w[1, 0] * dp[0] + w[1, 1] * dp[1] + w[1, 2] * dp[2],
     w[2, 0] * dp[0] + w[2, 1] * dp[1] + w[2, 2] * dp[2],
   )  # fmt: skip
-  out.generated = wp.cw_mul(out.object_position, ctx.generated_scale) + ctx.generated_offset
+  if ctx.generated_primitive:
+    out.generated = wp.cw_mul(out.object_position, ctx.generated_scale) + ctx.generated_offset
   out.uv0 = ctx.uv0 + duv0
   out.uv1 = ctx.uv1 + duv1
   cam, win = project_window(ctx.world_to_camera, ctx.projection, out.position)
@@ -2434,12 +2437,29 @@ def _camera_frame(pix: camera.Pixel) -> tuple[wp.mat44, wp.mat44]:
   return world_to_camera, projection
 
 
+@wp.func
+def mesh_generated_values(mats: LayeredMaterials, hit: Hit) -> tuple[wp.vec3, wp.vec3, wp.vec3]:
+  """The three source values of a mesh hit with a bound Generated span, in final face order."""
+  mesh = mats.mesh_adr[hit.mesh_id]
+  ids = mats.mesh_face[mesh.face + hit.face_id]
+  start = mats.graph.mesh_generated_adr[hit.mesh_id]
+  values = mats.graph.generated
+  return values[start + ids[0]], values[start + ids[1]], values[start + ids[2]]
+
+
+@wp.func
+def generated_step(g0: wp.vec3, g1: wp.vec3, g2: wp.vec3, duv: wp.vec2) -> wp.vec3:
+  """Unfiltered same-triangle Generated increment for the weights of corners 1 and 2."""
+  du, dv = duv[0], duv[1]
+  return du * g1 + dv * g2 - (du + dv) * g0
+
+
 # shading_point(geo, mats, worldid, hit, point, direction, footprint, pix, ray_kind)
 # -> ShadingPoint.
 @specialize
 def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate the input nodes read)
   """The `ShadingPoint` of a (non-deformable) hit: its instance's source object frame (Object
-  coordinates L^-1 (P - t): `object_linear`, `object_origin`), the mesh's texture space or the
+  coordinates L^-1 (P - t): `object_linear`, `object_origin`), the mesh's source vertices or the
   primitive's box (Generated), the normals (the mesh's interpolated normal), the UV sets 0 and 1
   with their tangent frame and densities (the mesh's own sets: a mesh without a second set reads
   its first), the render camera of `pix` (Camera, Window) and the `RAY_*` bits `ray_kind`.
@@ -2478,31 +2498,28 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
     sp = source_point(mats.graph, worldid, iid, point, gpos, frame)
     sp.incoming = -direction
     sp.ray_kind = ray_kind
-    # Generated: the source object's box (a mesh's texture space: its source row's, a primitive's
-    # own) mapped to [0, 1].
     is_mesh = gtype == _MESH or gtype == _SDF
     on_triangle = is_mesh and hit.mesh_id >= 0 and hit.face_id >= 0
-    lo = wp.vec3(0.0)
-    hi = wp.vec3(0.0)
-    if is_mesh:
-      if hit.mesh_id >= 0 and hit.mesh_id < mats.graph.mesh_centre.shape[0]:
-        lo = mats.graph.mesh_centre[hit.mesh_id] - mats.graph.mesh_half[hit.mesh_id]
-        hi = mats.graph.mesh_centre[hit.mesh_id] + mats.graph.mesh_half[hit.mesh_id]
-    else:
-      lo, hi = world_aabb(gtype, wp.vec3(0.0), wp.identity(n=3, dtype=float), batched(geo.instance_size, worldid, iid))
-    # Blender's texture space: the box centre reads 0.5 and each half size 0.5 more, a flat axis
-    # taking half size 1 (its points read 0.5) and a thinner one 1e-5 (mesh.cc's texspace).
-    gs = wp.vec3(0.0)
-    for k in range(3):
-      half = 0.5 * (hi[k] - lo[k])
-      if half == 0.0:
-        half = 1.0
-      elif half < 1.0e-5:
-        half = 1.0e-5
-      gs[k] = 0.5 / half
-    sp.generated_scale = gs
-    sp.generated_offset = wp.vec3(0.5) - wp.cw_mul(0.5 * (lo + hi), gs)
-    sp.generated = wp.cw_mul(sp.object_position, gs) + sp.generated_offset
+    if wp.static(has_mesh):
+      if on_triangle and hit.mesh_id < mats.graph.mesh_generated_adr.shape[0]:
+        if mats.graph.mesh_generated_adr[hit.mesh_id] >= 0:
+          g0, g1, g2 = mesh_generated_values(mats, hit)
+          sp.generated = hit.bary_u * g0 + hit.bary_v * g1 + (1.0 - hit.bary_u - hit.bary_v) * g2
+    if wp.static(has_primitive):
+      if not is_mesh:
+        lo, hi = world_aabb(gtype, wp.vec3(0.0), wp.identity(n=3, dtype=float), batched(geo.instance_size, worldid, iid))
+        gs = wp.vec3(0.0)
+        for k in range(3):
+          half = 0.5 * (hi[k] - lo[k])
+          if half == 0.0:
+            half = 1.0
+          elif half < 1.0e-5:
+            half = 1.0e-5
+          gs[k] = 0.5 / half
+        sp.generated_primitive = True
+        sp.generated_scale = gs
+        sp.generated_offset = wp.vec3(0.5) - wp.cw_mul(0.5 * (lo + hi), gs)
+        sp.generated = wp.cw_mul(sp.object_position, gs) + sp.generated_offset
     # Normals: the geometric one outward, the shading one on the viewer's side.
     _local_dir, local_normal, side = evaluate.facing(rot_t, direction, hit.normal)
     sp.ng = wp.normalize(rot @ (local_normal * side))

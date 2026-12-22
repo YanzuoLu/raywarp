@@ -34,6 +34,7 @@ import warp as wp
 
 from raywarp._base.types import NO_CAMERA, NO_SHADOW, ShapeType, TexRole, tex_affine, uv_xform
 from raywarp.core.pipeline.derive.fields import DeriveInputs
+from raywarp.core.pipeline.gpu_scene import generated
 from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots, StaticPoses, merged
 from raywarp.core.pipeline.gpu_scene.gpu_scene import (
   Capabilities,
@@ -249,7 +250,6 @@ def _shapes(
     original_sets=original_sets,
     writable_rows=writable,
     normal_source=normal_source,
-    generated=scene.graph is not None and scene.graph.reads_generated(),
   )
   if assets:
     corners = meshes.corners
@@ -591,7 +591,7 @@ def _extract_light_linking(
   )
 
 
-def _upload[S](
+def _upload[S](  # noqa: PLR0915  # assembles the upload's host and device tables
   scene: Scene,
   report: LoadReport,
   device: wp.Device,
@@ -614,9 +614,21 @@ def _upload[S](
     scene = mesh_upload.morton_reorder_meshes(scene, report=report, skip=writable)
   names = _names(scene)
   paths = [name or f"instance {i}" for i, name in enumerate(names)]  # report examples
+  needs_generated = scene.graph is not None and scene.graph.reads_generated()
+  boxes = np.asarray(scene.meshes.aabb) if needs_generated else None
+  losses: dict[int, tuple[str, str]] = {}
   if options.mesh_lod is not None:
     with report.timer("gpu.mesh_lod"):
-      scene = mesh_lod_upload.apply_mesh_lod(scene, options.mesh_lod, report, skip=writable)
+      optimized = mesh_lod_upload.apply_mesh_lod(scene, options.mesh_lod, report, skip=writable)
+    scene = optimized.scene
+    losses.update({row: (f"mesh LOD: {reason}", generated.LOD_FIX) for row, reason in optimized.generated_loss.items()})
+  if needs_generated:
+    for row in np.flatnonzero(scene.meshes.generated_displaced).tolist():
+      losses[row] = ("a displaced mesh is missing its pre-displacement generated layer", generated.DISPLACE_FIX)
+    if first_merged is not None:
+      for row in scene.instances.mesh[first_merged:].tolist():
+        losses[row] = ("static merging discarded separate source texture spaces", generated.MERGE_FIX)
+    generated.refuse_current(scene, paths, losses)
   assets = writable_upload.declared(scene)
   before_bake = np.asarray(scene.instances.xform)[:, :, :3]
   scene, assets = writable_upload.bake_stretches(scene, assets, scaled=scaled)
@@ -629,6 +641,10 @@ def _upload[S](
     scene, report, paths=paths, options=options, device=device, xf=xf, assets=assets, normal_source=baked.source
   )
   shapes, tables, lit, plans, rendered = parts.shapes, parts.tables, parts.lights, parts.plans, parts.rendered
+  if boxes is not None:
+    shapes.meshes.generated_source = generated.Sources.of(
+      scene.meshes, baked.source[shapes.plan.used], shapes.mesh, boxes, shapes.meshes.writable, losses,
+    )
   inst_mats = instance_materials(scene, tables)
   cams = env_upload.cameras(scene, report)
   pool = tables.pool

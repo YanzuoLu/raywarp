@@ -129,7 +129,7 @@ class SceneBuilder:
   ) -> list[MeshId]:
     """Adds a mesh split into `nparts` meshes by `tri_part` (per-face materials).
 
-    The parts share one vertex / normal / UV / color range; each gets its own triangle range.
+    The parts share vertex, normal, UV, color and Generated ranges, but have their own triangles.
     Returns one mesh id per part (NO_MESH for a part without triangles). Attributes as `add_mesh`.
     Without `tri_part`, all triangles belong to part 0 and the remaining parts are empty.
 
@@ -154,7 +154,8 @@ class SceneBuilder:
     asset of the same content as another still keeps its own meshes. `capacity`: the asset's
     largest geometry over the frames (its slots are sized once, updates beyond it fail); None:
     the slots grow with the updates. The corner attributes of `initial` are the ones the asset
-    carries in every frame.
+    carries in every frame. Include `initial.generated` to declare source coordinates (an empty
+    (0, 3) array for a mesh that starts empty).
 
     Raises:
       ValueError: for an asset declared before or another than `initial.asset`, `initial` without
@@ -187,6 +188,7 @@ class SceneBuilder:
         "materials": list(rows),
         "meshes": [int(m) for m in meshes],
         "attributes": sorted(initial.attributes()),
+        "generated": initial.generated is not None,
         "parts": encode_parts(part),
         "capacity": None if capacity is None else {"vertices": capacity.vertices, "triangles": list(capacity.triangles)},
       }
@@ -567,6 +569,8 @@ class SceneBuilder:
       self.meta["mesh_digests"] = {
         "points": _array_digest(np.ascontiguousarray(hm.points, np.float32).reshape(-1, 3)),
         "tris": _array_digest(np.ascontiguousarray(hm.tris, np.int32).reshape(-1, 3)),
+        **({name: _array_digest(np.ascontiguousarray(getattr(hm, name))) for name in ("generated", "generated_adr")}
+           if len(hm.generated) else {}),
       }
     return scene
 

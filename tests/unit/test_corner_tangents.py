@@ -167,7 +167,7 @@ def test_chunks_lods_and_morton_order_keep_each_corner_tangent() -> None:
   assert _by_triangle(v.points, v.tris, _corners(reordered, m, 0)) == want0
   assert _by_triangle(v.points, v.tris, _corners(reordered, m, 1)) == want1
 
-  lod = mesh_lod.apply_mesh_lod(scene, MeshLod(ratio=1.0, reorder=True), LoadReport()).meshes
+  lod = mesh_lod.apply_mesh_lod(scene, MeshLod(ratio=1.0, reorder=True), LoadReport()).scene.meshes
   v = lod.get(m)
   assert _by_triangle(v.points, v.tris, _corners(lod, m, 0)) == want0
   assert _by_triangle(v.points, v.tris, _corners(lod, m, 1)) == want1

@@ -49,6 +49,7 @@ import warp as wp
 from raywarp._base.records import record_field
 from raywarp._base.types import UV_MESH
 from raywarp.core.kernels.abi.rays import RAY_OFFSET_VERTEX
+from raywarp.core.pipeline.gpu_scene.generated import GeneratedPlan, GeneratedPool
 from raywarp.core.pipeline.gpu_scene.gpu_scene import CornerFrames
 from raywarp.core.pipeline.gpu_scene.writable import (
   SOURCE_CORNER_POOLS,
@@ -241,7 +242,9 @@ def _write(dest: wp.array, offset: int, values: np.ndarray) -> int:
 class _PoolSizing:
   """Host-only layout and budget checks, shared by construction, append and updates."""
 
-  def __init__(self, meshes: Meshes, budget: int | None, peak: MeshPeak | None) -> None:
+  def __init__(
+    self, meshes: Meshes, budget: int | None, peak: MeshPeak | None, generated: GeneratedPlan | None = None
+  ) -> None:
     declared = meshes.writable
     assert declared is not None
     self.declared = declared
@@ -253,8 +256,10 @@ class _PoolSizing:
       if self.source_fields else 0
     )
     self.nslot = sum(len(copy.rows) for asset in declared.assets for copy in asset.copies)
+    self.generated_assets = frozenset(generated.writable) if generated is not None else frozenset()
+    self.generated_address_bytes = 4 * meshes.nmesh if self.generated_assets else 0
 
-  def _bytes(self, nvert: int, ntri: int, corners: dict[str, int]) -> int:
+  def _bytes(self, nvert: int, ntri: int, corners: dict[str, int], generated: int) -> int:
     return (
       nvert * VERT_BYTES
       + ntri * (FACE_BYTES + BLAS_BYTES + PACKED_BYTES)
@@ -263,13 +268,14 @@ class _PoolSizing:
       + corners["colors"] * COLOR_BYTES
       + sum(corners[name] * size for name, size in SOURCE_CORNER_BYTES.items())
       + self.source_address_bytes
+      + generated * VERT_BYTES + self.generated_address_bytes
       + self.nslot * SLOT_BYTES
     )
 
   def bytes_of(self, lay: Layout) -> int:
     """Device bytes of the writable segments of `lay`, their BLASes, packed nodes and tables."""
     corners = {name: int(3 * lay.fcap[lay.corner[name] >= 0].sum()) for name, _ in CORNER_ATTRIBUTES}
-    return self._bytes(int(lay.vcap.sum()), int(lay.fcap.sum()), corners)
+    return self._bytes(int(lay.vcap.sum()), int(lay.fcap.sum()), corners, lay.size["generated"])
 
   def peak_corners(self, peak: MeshPeak) -> dict[str, int]:
     return {
@@ -278,10 +284,14 @@ class _PoolSizing:
     }
 
   def peak_bytes(self, peak: MeshPeak) -> int:
-    return self._bytes(peak.vertices, peak.triangles, self.peak_corners(peak))
+    return self._bytes(
+      peak.vertices, peak.triangles, self.peak_corners(peak), peak.generated_vertices if self.generated_assets else 0,
+    )
 
   def _layout(self, vcap: Sequence[int], fcap: Sequence[int]) -> Layout:
-    return layout(self.declared.assets, vcap, fcap, self.declared.tail, attributes=self.attributes)
+    return layout(
+      self.declared.assets, vcap, fcap, self.declared.tail, attributes=self.attributes, generated_assets=self.generated_assets,
+    )
 
   def initial(self, geometry: Sequence[Geometry]) -> tuple[str, Layout]:
     vcap, fcap = self.declared.slot_sizes()
@@ -305,8 +315,10 @@ class _PoolSizing:
 
   def peak_of(self, geometry: Sequence[Geometry]) -> dict[str, int]:
     """The `MeshPeak` fields of one instant, counting all physical copies."""
-    out = dict.fromkeys(("vertices", "triangles", *PEAK_FIELDS.values()), 0)
-    for asset, geo, layers in zip(self.declared.assets, geometry, self.attributes, strict=True):
+    out = dict.fromkeys(("vertices", "triangles", *PEAK_FIELDS.values(), "generated_vertices"), 0)
+    for i, (asset, geo, layers) in enumerate(zip(self.declared.assets, geometry, self.attributes, strict=True)):
+      if i in self.generated_assets:
+        out["generated_vertices"] += geo.nvert
       copies = len(asset.copies)
       out["vertices"] += copies * geo.nvert
       out["triangles"] += copies * geo.ntri
@@ -357,11 +369,14 @@ class _PoolSizing:
     return tight
 
 
-def check_append_budget(meshes: Meshes, current: Sequence[MeshUpdate], budget: int | None, peak: MeshPeak | None) -> None:
+def check_append_budget(
+  meshes: Meshes, current: Sequence[MeshUpdate], budget: int | None, peak: MeshPeak | None,
+  generated: GeneratedPlan | None = None,
+) -> None:
   """Checks both initialization and restoration of the current slots before replacing a renderer."""
   if budget is None:
     return
-  sizing = _PoolSizing(meshes, budget, peak)
+  sizing = _PoolSizing(meshes, budget, peak, generated)
   assets = sizing.declared.assets
   initial = [Geometry.of(asset.initial, asset.materials) for asset in assets]
   mode, lay = sizing.initial(initial)
@@ -395,6 +410,7 @@ class DynamicMeshes:
     instance_mesh: np.ndarray,
     budget: int | None,
     peak: MeshPeak | None,
+    generated: GeneratedPlan | None = None,
   ) -> None:
     """Takes the scene's writable meshes (`Meshes.acquire_writer`) and writes their initial
     geometry (`WritableMeshes.assets`), its BLASes and packed nodes. `instance_mesh`: (n,) the
@@ -410,7 +426,7 @@ class DynamicMeshes:
     self.meshes = meshes
     self.declared: WritableMeshes = meshes.writable
     self.device = meshes.vert.device
-    self._sizing = _PoolSizing(meshes, budget, peak)
+    self._sizing = _PoolSizing(meshes, budget, peak, generated)
     self.peak = peak
     self.version = 0
     self._copies: list[_Copy] = []
@@ -429,6 +445,7 @@ class DynamicMeshes:
           self._slots.append(_Slot(copy=q, part=j, row=row, material=material, owner=asset.owner))
     self._instance_mesh = np.asarray(instance_mesh)
     self.mode, self._layout = self._sizing.initial(self._geometry)
+    self.generated = GeneratedPool(generated, self.device, self._generated_capacity(self._layout)) if generated else None
     self._placeholder = wp.Mesh(
       points=wp.zeros(3, dtype=wp.vec3, device=self.device),
       indices=wp.array([0, 1, 2], dtype=wp.int32, device=self.device),
@@ -447,7 +464,8 @@ class DynamicMeshes:
     # since the last `take_shapes` (None: nothing reads them).
     self._shapes: tuple[set[int], set[int]] | None = None
     # Counts of the work done since the registry was made (`stats`).
-    self.stats = dict.fromkeys(("updates", "refits", "builds", "relayouts", "upload_bytes"), 0)
+    self.stats = dict.fromkeys(("updates", "refits", "builds", "relayouts", "upload_bytes",
+                               "generated_upload_bytes", "generated_address_upload_bytes"), 0)
     self.owner = wp.array(np.array([s.owner for s in self._slots] or [0], np.int32), dtype=wp.int32, device=self.device)
     self.active = wp.zeros(max(len(self._slots), 1), dtype=wp.int32, device=self.device)
     meshes.acquire_writer(self)
@@ -673,7 +691,9 @@ class DynamicMeshes:
       if a in changes:
         raise ValueError(f"update_meshes: asset {update.asset} given twice in one call")
       asset = self.declared.assets[a]
-      geometry[a], changes[a] = geometry[a].updated(update, asset.materials, asset.attributes)
+      geometry[a], changes[a] = geometry[a].updated(
+        update, asset.materials, asset.attributes, where=f"update_meshes: frame {frame}, sample {sample}"
+      )
       self._check_capacity(asset, geometry[a], frame, sample)
     if self.mode == "compact":
       self._sizing.check_peak(geometry, frame, sample)
@@ -687,7 +707,9 @@ class DynamicMeshes:
       before_relayout()
     self._geometry = geometry
     self.version += 1
-    dirty = any(c.points or c.triangles or (c.corners & self._corner_attributes[a]) for a, c in changes.items())
+    geometry_dirty = {a for a, c in changes.items() if c.points or c.triangles or c.corners & self._corner_attributes[a]}
+    sources_dirty = {a for a, c in changes.items() if c.generated and a in self._sizing.generated_assets}
+    dirty = bool(geometry_dirty or sources_dirty)
     if grow:
       assert lay is not None
       self._relayout(lay)
@@ -706,8 +728,9 @@ class DynamicMeshes:
       self._layout = lay
     built: list[int] = []
     for q, copy in enumerate(self._copies):
-      if copy.asset in changes or q in vmoved or moved.intersection(copy.slots):
+      if copy.asset in geometry_dirty or q in vmoved or moved.intersection(copy.slots):
         built += self._write_copy(q, changes.get(copy.asset, _UNCHANGED), moved=moved, vert_moved=q in vmoved)
+    self._write_generated(sources_dirty)
     self._finish(built)
     return False, dirty
 
@@ -727,6 +750,19 @@ class DynamicMeshes:
 
   # Writes ----------------------------------------------------------------------------------------
 
+  def _generated_capacity(self, lay: Layout) -> int:
+    """Writable Generated points in this layout, not multiplied by stretch copies."""
+    if self.mode == "compact" and self.peak is not None and self._sizing.generated_assets:
+      return self.peak.generated_vertices
+    return lay.size["generated"]
+
+  def _write_generated(self, dirty: set[int] | None) -> None:
+    """Writes only the independently dirty or relocated Generated ranges and addresses."""
+    if self.generated is not None and self._sizing.generated_assets:
+      values, addresses = self.generated.write(self._geometry, self._layout, dirty, self._send)
+      self.stats["generated_upload_bytes"] += values
+      self.stats["generated_address_upload_bytes"] += addresses
+
   def _write_all(self) -> None:
     """Writes every slot (its segments, identity corner rows, BLAS, packed nodes, table rows)."""
     self._collect()
@@ -734,6 +770,7 @@ class DynamicMeshes:
     built: list[int] = []
     for q in range(len(self._copies)):
       built += self._write_copy(q, None, moved=every, vert_moved=True)
+    self._write_generated(None)
     self._finish(built)
 
   def _write_copy(  # noqa: C901  # independently dirty vertices, topology and corner pools
@@ -1115,6 +1152,8 @@ class DynamicMeshes:
       self._send(self._tangents, 0, head)
     self._layout = lay
     self._resize_source_frames(size)
+    if self.generated is not None:
+      self._retired.extend(self.generated.resize(self._generated_capacity(lay)))
     for copy in self._copies:
       copy.nvert = -1
     self._mirror_tables()

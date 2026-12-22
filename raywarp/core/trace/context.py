@@ -44,6 +44,7 @@ if TYPE_CHECKING:
   from raywarp.core.outputs.render_outputs import Buffers
   from raywarp.core.pipeline.cameras import CameraRig
   from raywarp.core.pipeline.frame import Frame
+  from raywarp.core.pipeline.gpu_scene.generated import GeneratedPool
   from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
   from raywarp.core.pipeline.worlds.sharing import Layout
   from raywarp.core.pipeline.worlds.source_validator import SourceValidator
@@ -159,6 +160,7 @@ class RendererTables:
   world_skip: wp.array[bool, [int]]
   launch_worlds: wp.array[int, [int]]
   source_check: SourceValidator | None = None
+  generated: GeneratedPool | None = None
   light_pack: LightPack
   sun_discs: tuple[wp.array[wp.vec4, [int]], wp.array[wp.vec3, [int]]]
   no_diffuse_source: wp.array[wp.vec2, [int]]

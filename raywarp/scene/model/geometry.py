@@ -259,6 +259,8 @@ class _MortonWork:
   tangents: np.ndarray | None
   tangent_idx: np.ndarray | None
   tangent1_idx: np.ndarray | None
+  generated: np.ndarray | None
+  generated_adr: np.ndarray
   originals: dict[str, tuple[np.ndarray, np.ndarray, set[int]]]
   excl_n: set[int]
   excl_u0: set[int]
@@ -282,6 +284,9 @@ class _MortonWork:
     self.points[va : va + nv] = pts[v_order]
     new_tris = inv[tri_s]
     self.tris[ta : ta + nt] = new_tris
+    if self.generated is not None and (dest := int(self.generated_adr[m])) >= 0:
+      src = int(hm.generated_adr[m])
+      self.generated[dest : dest + nv] = hm.generated[src : src + nv][v_order]
     for pool, idx_arr, adr, num, excl in (
       (self.normals, self.normal_idx, int(hm.normal_adr[m]), int(hm.normal_num[m]), m in self.excl_n),
       (self.uvs, self.uv_idx, int(hm.uv_adr[m]), int(hm.uv_num[m]), m in self.excl_u0),
@@ -363,6 +368,25 @@ def morton_reorder_table(
         arrays[f"{name}s"].copy(), arrays[f"{name}_idx"].copy(), _disjoint_slices(starts.tolist(), counts.tolist())
       )
 
+  generated_adr = np.array(hm.generated_adr, copy=True)
+  generated = None
+  if any(generated_adr[m] >= 0 for m in candidates):
+    # A source shared by several rows cannot be permuted in place for just one of them.
+    shared = _disjoint_slices(generated_adr.tolist(), np.where(generated_adr >= 0, vert_num, 0).tolist())
+    tail = len(hm.generated)
+    for m in candidates:
+      if generated_adr[m] < 0 or m in shared:
+        continue
+      generated_adr[m] = tail
+      tail += int(vert_num[m])
+    generated = np.empty((tail, 3), dtype=hm.generated.dtype)
+    generated[: len(hm.generated)] = hm.generated
+    for m in candidates:
+      # Keep the unpermuted values if the same existing index check also skips geometry.
+      dest, src, n = int(generated_adr[m]), int(hm.generated_adr[m]), int(vert_num[m])
+      if dest != src:
+        generated[dest : dest + n] = hm.generated[src : src + n]
+
   work = _MortonWork(
     hm=hm,
     points=np.array(arrays["points"], dtype=np.float32, copy=True),
@@ -377,6 +401,8 @@ def morton_reorder_table(
     tangents=np.array(arrays["tangents"], dtype=np.float32, copy=True) if (has_g0 or has_g1) else None,
     tangent_idx=np.array(arrays["tangent_idx"], dtype=np.int32, copy=True) if has_g0 else None,
     tangent1_idx=np.array(arrays["tangent1_idx"], dtype=np.int32, copy=True) if has_g1 else None,
+    generated=generated,
+    generated_adr=generated_adr,
     originals=originals,
     excl_n=_disjoint_slices(np.asarray(hm.normal_adr, np.int64).tolist(), n_num.tolist()),
     excl_u0={m for m in range(nmesh) if m in excl_uv_all},
@@ -405,6 +431,8 @@ def morton_reorder_table(
     "tangents": work.tangents,
     "tangent_idx": work.tangent_idx,
     "tangent1_idx": work.tangent1_idx,
+    "generated": work.generated,
+    "generated_adr": work.generated_adr,
   }
   for k_name, val in updates.items():
     if val is not None:

@@ -296,9 +296,9 @@ class GraphTables:
   """The scene's material node-graph tables on the device (`scene.model.shader_graph.GraphProgram`;
   evaluated by `shade/materials/graph.py`): its seven tables (params as vec4 rows, the bindings a
   device copy whose IMAGE rows name core textures), each leaf's root row, the textures IMAGE
-  samples (the carrier's own: `textures`, `tex_size`, `tex_layout`), the meshes' texture spaces
-  (`mesh_centre`, `mesh_half`: `GpuScene.meshes.texture_space`, the boxes of their source rows that
-  the Generated coordinates normalize by; empty when no graph reads them), `has_bump`, 1 when a
+  samples (the carrier's own: `textures`, `tex_size`, `tex_layout`), and the vertex Generated values
+  (`mesh_generated_adr`: start of each mesh's span, -1 for an empty or absent layer; `generated`:
+  the bound Renderer pool, both empty without consumers), `has_bump`, 1 when a
   material's graph can bump (`GraphProgram.has_bump`; run-time data, no kernel key), and the
   meshes' corner tangent frames a tangent space reads (`gpu_scene.CornerFrames`, empty when none
   is read): per mesh the first corner row of its UV set 0 / 1 tangents and of its object-space
@@ -321,8 +321,8 @@ class GraphTables:
   textures: wp.array1d[wp.Texture2D]
   tex_size: wp.array1d[wp.vec2]
   tex_layout: wp.array1d[wp.int32]
-  mesh_centre: wp.array1d[wp.vec3]
-  mesh_half: wp.array1d[wp.vec3]
+  mesh_generated_adr: wp.array1d[wp.int32]
+  generated: wp.array1d[wp.vec3]
   has_bump: wp.int32
   mesh_tangent_adr: wp.array1d[wp.vec2i]
   corner_tangent: wp.array1d[wp.vec4]

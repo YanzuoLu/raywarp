@@ -73,6 +73,7 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.derive.fields import DeriveInputs
   from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots
   from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes
+  from raywarp.core.pipeline.gpu_scene.generated import Sources
   from raywarp.core.pipeline.textures.dynamic import DynamicTextureBank
   from raywarp.core.pipeline.upload.materials import GraphArrays
   from raywarp.core.pipeline.upload.optics import OpticsInputs
@@ -726,10 +727,8 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
   hfield_nodes: wp.array[wp.uint64, [int]] | None = None
   # The corner tangent frames a node graph's tangent space reads (None: none read).
   corners: CornerFrames | None = None
-  # The (centres, half extents) of the boxes the meshes' Generated coordinates normalize by, in
-  # their source object's frame: each mesh's source row's own box (a stretched instance's mesh copy
-  # reads its source mesh's: `upload/meshes.texture_spaces`; None: no node graph reads Generated).
-  texture_space: tuple[wp.array[wp.vec3, [NMesh]], wp.array[wp.vec3, [NMesh]]] | None = None
+  # Host-only source candidates; each Renderer binds its own reachable device pool.
+  generated_source: Sources | None = None
   # The writable meshes (`gpu_scene/writable.py`; None: none), and the one Renderer rewriting them
   # (`dynamic_meshes.DynamicMeshes`, weakly: its lease, `acquire_writer`).
   writable: WritableMeshes | None = None

@@ -286,16 +286,18 @@ def _layered(ctx: FrameContext, f: Frame) -> material.LayeredMaterials:
 def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
   """The frame's node-graph tables (`material.GraphTables`): the scene's (`GpuScene.graph`; empty
   without graphs), sampling the frame's textures (the GpuScene's current arrays, as the carrier's
-  own `textures`), with the meshes' texture spaces, whether a graph can bump and the meshes' corner
-  tangent frames (`gpu_scene.CornerFrames`; empty when no graph reads a tangent space)."""
+  own `textures`), this Renderer's Generated pool, the bump flag and the meshes' corner tangent
+  frames (`gpu_scene.CornerFrames`; empty when no graph reads a tangent space)."""
   scene = ctx.scene
   arrays = scene.graph if scene.graph is not None else _no_graph(str(wp.get_device(scene.device)))
   t = material.GraphTables()
   t.code, t.args, t.params, t.roots = arrays.code, arrays.args, arrays.params, arrays.roots
   t.leaves, t.weights, t.bindings, t.leaf_root = arrays.leaves, arrays.weights, arrays.bindings, arrays.leaf_root
   t.textures, t.tex_size, t.tex_layout = scene.texture_array, scene.tex_size, scene.tex_layout
-  space = scene.meshes.texture_space
-  t.mesh_centre, t.mesh_half = space if space is not None else _no_texture_space(str(wp.get_device(scene.device)))
+  pool = ctx.tables.generated
+  t.mesh_generated_adr, t.generated = (
+    (pool.adr, pool.values) if pool is not None else _no_generated(str(wp.get_device(scene.device)))
+  )
   t.has_bump = int(arrays.has_bump)
   empty = no_corner_frames(str(wp.get_device(scene.device)))
   corners = scene.meshes.corners if scene.meshes.corners is not None else empty
@@ -313,10 +315,9 @@ def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
 
 
 @functools.cache
-def _no_texture_space(device: str) -> tuple[wp.array[wp.vec3, [int]], wp.array[wp.vec3, [int]]]:
-  """The empty texture-space boxes on `device` (`graph_tables` of a scene no graph reads Generated
-  of)."""
-  return wp.empty(0, dtype=wp.vec3, device=device), wp.empty(0, dtype=wp.vec3, device=device)
+def _no_generated(device: str) -> tuple[wp.array[wp.int32, [int]], wp.array[wp.vec3, [int]]]:
+  """Empty Generated views on `device`, shared by renderers without a consumer."""
+  return wp.empty(0, dtype=wp.int32, device=device), wp.empty(0, dtype=wp.vec3, device=device)
 
 
 @functools.cache

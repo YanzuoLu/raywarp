@@ -50,6 +50,16 @@ class OptimizedMesh:
   tangents1: Rows[np.float32, 4] | None = None
   tangent1_idx: Rows[np.int32, 3] | None = None
   originals: dict[str, tuple[Rows[np.float32, 3], Rows[np.int32, 3]]] = dataclasses.field(default_factory=dict)
+  generated: Rows[np.float32, 3] | None = None
+  generated_loss: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class LodMeshes:
+  """An optimized scene and the source rows whose authored Generated could not be transferred."""
+
+  scene: Scene
+  generated_loss: dict[int, str]
 
 
 def _expand_bits_10(v: np.ndarray[[int], np.dtype[np.uint32]]) -> np.ndarray[[int], np.dtype[np.uint32]]:
@@ -132,6 +142,8 @@ def _reorder_mesh(mesh: OptimizedMesh) -> OptimizedMesh:
     tangents1=tangents1,
     tangent1_idx=g1_idx,
     originals=originals,
+    generated=mesh.generated[v_order] if mesh.generated is not None else None,
+    generated_loss=mesh.generated_loss,
   )
 
 
@@ -197,6 +209,8 @@ def _unify_corners(mesh: OptimizedMesh) -> OptimizedMesh:
     tangents1=tangents1,
     tangent1_idx=new_tris if tangents1 is not None else None,
     originals=expanded,
+    generated=mesh.generated[uniq_keys[:, 0]] if mesh.generated is not None else None,
+    generated_loss=mesh.generated_loss,
   )
 
 
@@ -233,6 +247,24 @@ def _transfer_tangents(
   out[:, 3] = sign
   out[(sign == 0.0) | ~np.any(out[:, :3] != 0.0, axis=1)] = 0.0
   return out
+
+
+def _transfer_generated(values: np.ndarray, idx_map: np.ndarray, n_out: int) -> tuple[np.ndarray | None, str | None]:
+  """Copies each surviving group only when its members have identical source float32 bits."""
+  source = np.flatnonzero((idx_map >= 0) & (idx_map < n_out))
+  dest = idx_map[source]
+  first = np.full(n_out, len(values), np.intp)
+  np.minimum.at(first, dest, source)
+  if np.any(first == len(values)):
+    j = int(np.flatnonzero(first == len(values))[0])
+    return None, f"output point {j} has no source in the accepted LOD mapping"
+  bits = np.ascontiguousarray(values, dtype="<f4").view("<u4")
+  conflicts = np.flatnonzero(np.any(bits[source] != bits[first[dest]], axis=1))
+  if len(conflicts):
+    k = int(conflicts[0])
+    j, a, b = int(dest[k]), int(first[dest[k]]), int(source[k])
+    return None, f"output point {j} joins source points {a} and {b} with different generated values"
+  return values[first], None
 
 
 def _decimate_mesh(mesh: OptimizedMesh, lod: MeshLod) -> OptimizedMesh:
@@ -295,6 +327,9 @@ def _decimate_mesh(mesh: OptimizedMesh, lod: MeshLod) -> OptimizedMesh:
   colors = None if unified.colors is None else _transfer_attr(unified.colors, map32, n_out)
   tangents = None if unified.tangents is None else _transfer_tangents(unified.tangents, map32, n_out)
   tangents1 = None if unified.tangents1 is None else _transfer_tangents(unified.tangents1, map32, n_out)
+  generated, generated_loss = (
+    _transfer_generated(unified.generated, map32, n_out) if unified.generated is not None else (None, unified.generated_loss)
+  )
   return OptimizedMesh(
     points=p_out,
     tris=t_out,
@@ -311,6 +346,8 @@ def _decimate_mesh(mesh: OptimizedMesh, lod: MeshLod) -> OptimizedMesh:
     tangents1=tangents1,
     tangent1_idx=t_out if tangents1 is not None else None,
     originals={name: (_transfer_attr(values, map32, n_out), t_out) for name, (values, _) in unified.originals.items()},
+    generated=generated,
+    generated_loss=generated_loss,
   )
 
 
@@ -354,18 +391,18 @@ def _extract_host_mesh(hm: HostMeshes, h: int) -> OptimizedMesh:
     originals={
       name: (values, getattr(view, f"{name}_idx")) for name in ORIGINAL_NORMALS if len(values := getattr(view, f"{name}s"))
     },
+    generated=view.generated,
   )
 
 
 def apply_mesh_lod(  # noqa: PLR0915  # rebuilds the mesh rows and their pools together
   scene: Scene, lod: MeshLod, report: LoadReport, *, skip: frozenset[int] = frozenset()
-) -> Scene:
-  """Returns `scene` with every host mesh but the meshes `skip` (writable meshes, kept as they
-  are) processed by `optimize_mesh(m, lod)`."""
+) -> LodMeshes:
+  """Optimizes each mesh but the writable rows in `skip`, and retains each Generated conflict."""
   hm = scene.meshes
   nmesh = len(hm)
   if nmesh == 0:
-    return scene
+    return LodMeshes(scene, {})
 
   pts_list: list[Rows[np.float32, 3]] = []
   tris_list: list[Rows[np.int32, 3]] = []
@@ -380,6 +417,12 @@ def apply_mesh_lod(  # noqa: PLR0915  # rebuilds the mesh rows and their pools t
   gidx_list: list[Rows[np.int32, 3]] = []
   g1idx_list: list[Rows[np.int32, 3]] = []
   originals = []
+  generated_list = []
+  generated_adr = np.full(nmesh, -1, np.int32)
+  generated_loss: dict[int, str] = {}
+  unchanged_sources: dict[tuple[int, int], int] = {}
+  unchanged_points: dict[tuple[int, int], int] = {}
+  generated_size = 0
 
   rows = np.zeros((nmesh, 16), dtype=np.int32)
   aabb = np.zeros((nmesh, 2, 3), dtype=np.float32)
@@ -393,6 +436,18 @@ def apply_mesh_lod(  # noqa: PLR0915  # rebuilds the mesh rows and their pools t
     tris_after += len(opt.tris)
 
     nv, nt = len(opt.points), len(opt.tris)
+    if opt.generated_loss is not None:
+      generated_loss[h] = opt.generated_loss
+    if opt.generated is not None and nv:
+      source = int(hm.generated_adr[h]), nv
+      if opt.generated is raw.generated and source in unchanged_sources:
+        generated_adr[h] = unchanged_sources[source]
+      else:
+        generated_adr[h] = generated_size
+        if opt.generated is raw.generated:
+          unchanged_sources[source] = generated_size
+        generated_list.append(opt.generated)
+        generated_size += nv
     originals.append((nt, opt.originals))
     nn = 0 if opt.normals is None else len(opt.normals)
     nu = 0 if opt.uvs is None else len(opt.uvs)
@@ -402,12 +457,20 @@ def apply_mesh_lod(  # noqa: PLR0915  # rebuilds the mesh rows and their pools t
     ng1 = 0 if opt.tangents1 is None else len(opt.tangents1)
 
     u1a = ua + nu
-    rows[h] = (va, nv, ta, nt, na, nn, ua, nu, u1a, nu1, ca, nc, ga, ng, ga + ng, ng1)
+    point_span = int(hm.vert_adr[h]), nv
+    if opt.points is raw.points and point_span in unchanged_points:
+      vstart = unchanged_points[point_span]
+    else:
+      vstart = va
+      if opt.points is raw.points:
+        unchanged_points[point_span] = va
+      pts_list.append(opt.points)
+      va += nv
+    rows[h] = (vstart, nv, ta, nt, na, nn, ua, nu, u1a, nu1, ca, nc, ga, ng, ga + ng, ng1)
     if nv > 0:
       aabb[h, 0] = opt.points.min(axis=0)
       aabb[h, 1] = opt.points.max(axis=0)
 
-    pts_list.append(opt.points)
     tris_list.append(opt.tris)
     nidx_list.append(opt.normal_idx if opt.normal_idx is not None else np.full((nt, 3), -1, dtype=np.int32))
     uidx_list.append(opt.uv_idx if opt.uv_idx is not None else np.full((nt, 3), -1, dtype=np.int32))
@@ -425,7 +488,6 @@ def apply_mesh_lod(  # noqa: PLR0915  # rebuilds the mesh rows and their pools t
       col_list.append(opt.colors)
     tan_list.extend(t for t in (opt.tangents, opt.tangents1) if t is not None)
 
-    va += nv
     ta += nt
     na += nn
     ua += nu + nu1
@@ -458,6 +520,9 @@ def apply_mesh_lod(  # noqa: PLR0915  # rebuilds the mesh rows and their pools t
     {
       **{name: rows[:, i] for i, name in enumerate(col_names)},
       "aabb": aabb,
+      "generated_adr": generated_adr,
+      "generated_displaced": hm.generated_displaced,
+      "generated": np.concatenate(generated_list) if generated_list else np.empty((0, 3), dtype="<f4"),
       "points": np.concatenate(pts_list) if pts_list else np.zeros((0, 3), dtype=np.float32),
       "tris": np.concatenate(tris_list) if tris_list else np.zeros((0, 3), dtype=np.int32),
       "normals": np.concatenate(nrm_list) if nrm_list else np.zeros((0, 3), dtype=np.float32),
@@ -474,4 +539,4 @@ def apply_mesh_lod(  # noqa: PLR0915  # rebuilds the mesh rows and their pools t
     }
   )
   new_meta = {k: v for k, v in scene.meta.items() if k not in ("morton_reordered", "mesh_digests", "mesh_radii")}
-  return dataclasses.replace(scene, meshes=new_meshes, meta=new_meta)
+  return LodMeshes(dataclasses.replace(scene, meshes=new_meshes, meta=new_meta), generated_loss)

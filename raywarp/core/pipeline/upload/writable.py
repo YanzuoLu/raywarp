@@ -92,6 +92,8 @@ def declared(scene: Scene) -> tuple[WritableAsset, ...]:
     first = meshes[0]
     va, nv = int(hm.vert_adr[first]), int(hm.vert_num[first])
     positions = np.asarray(hm.points[va : va + nv], np.float32)
+    generated_adr = int(hm.generated_adr[first])
+    generated = hm.generated[max(generated_adr, 0) : max(generated_adr, 0) + nv] if d.get("generated") else None
     sorted_tris = np.concatenate(
       [
         np.asarray(hm.tris[int(hm.tri_adr[m]) : int(hm.tri_adr[m]) + int(hm.tri_num[m])], np.int32).reshape(-1, 3)
@@ -114,6 +116,7 @@ def declared(scene: Scene) -> tuple[WritableAsset, ...]:
       positions,
       triangles=triangles,
       material=np.asarray(materials, np.int32)[part] if len(materials) > 1 else None,
+      generated=generated,
       **corners,
     )
     out.append(
@@ -179,8 +182,8 @@ def bake_stretches(scene: Scene, assets: tuple[WritableAsset, ...], *, scaled: b
     mesh[i] = row_of[(k, key)][j]
   arrays = {name: np.asarray(a) for name, a in hm.arrays().items()}
   for name, a in arrays.items():
-    if name.endswith(("_adr", "_num")) or name == "aabb":
-      arrays[name] = np.concatenate([a, np.zeros((base - len(hm), *a.shape[1:]), a.dtype)])
+    if name.endswith(("_adr", "_num")) or name in ("aabb", "generated_displaced"):
+      arrays[name] = np.concatenate([a, np.full((base - len(hm), *a.shape[1:]), -1 if name == "generated_adr" else 0, a.dtype)])
   instances = dataclasses.replace(inst, mesh=mesh.astype(np.int32), xform=xform)
   return dataclasses.replace(scene, meshes=HostMeshes.from_columns(arrays), instances=instances), tuple(out)
 
@@ -206,7 +209,9 @@ def place(scene: Scene, assets: tuple[WritableAsset, ...]) -> Scene:
       drop[pool][a : a + n] = True
   static = np.ones(len(hm), bool)
   static[writable] = False
-  out = {name: a.copy() for name, a in arrays.items() if name.endswith(("_adr", "_num")) or name == "aabb"}
+  out = {
+    name: a.copy() for name, a in arrays.items() if name.endswith(("_adr", "_num")) or name in ("aabb", "generated_displaced")
+  }
   shift = {pool: np.concatenate([[0], np.cumsum(mask)]) for pool, mask in drop.items()}
   for adr, pool in (
     ("vert_adr", "points"), ("tri_adr", "tris"),
@@ -237,6 +242,7 @@ def place(scene: Scene, assets: tuple[WritableAsset, ...]) -> Scene:
   q = k = 0
   for asset in assets:
     geo = Geometry.of(asset.initial, asset.materials)
+    generated_adr = out["generated_adr"][asset.copies[0].rows[0]]
     for copy in asset.copies:
       positions, parts = bake(geo, copy.shape)
       vb = int(lay.vert[q])
@@ -246,6 +252,7 @@ def place(scene: Scene, assets: tuple[WritableAsset, ...]) -> Scene:
       for m, part in zip(copy.rows, parts, strict=True):
         fb, cap, t = int(lay.face[k]), int(lay.fcap[k]), len(part.triangles)
         out["vert_adr"][m], out["vert_num"][m] = vb, len(positions)
+        out["generated_adr"][m] = generated_adr
         out["tri_adr"][m], out["tri_num"][m] = fb, t
         out["aabb"][m] = np.stack([lo, hi])
         pools["tris"][fb : fb + t] = part.triangles
@@ -262,7 +269,7 @@ def place(scene: Scene, assets: tuple[WritableAsset, ...]) -> Scene:
           out[adr][m], out[num][m] = base, max(len(values), 1)
         k += 1
   meta = {k: v for k, v in scene.meta.items() if k not in ("mesh_digests", "mesh_radii")}
-  return dataclasses.replace(scene, meshes=HostMeshes.from_columns({**out, **pools}), meta=meta)
+  return dataclasses.replace(scene, meshes=HostMeshes.from_columns({**out, **pools, "generated": hm.generated}), meta=meta)
 
 
 def tail_rows(scene: Scene, assets: tuple[WritableAsset, ...]) -> dict[str, int]:
@@ -329,6 +336,8 @@ def append_asset(
     *((_COLUMNS[name][0], pool) for name, (pool, _) in _POOLS.items()),
   ):
     extra[adr] = np.asarray(extra[adr], np.int64) + len(getattr(hm, pool_name))
+  address = np.asarray(extra["generated_adr"], np.int64)
+  extra["generated_adr"] = np.where(address >= 0, address + len(hm.generated), -1)
   meshes = hm.concat(HostMeshes.from_columns(extra))
   inst = scene.instances
   n, k = len(inst), len(materials)
@@ -356,6 +365,7 @@ def append_asset(
       "materials": list(materials),
       "meshes": ids,
       "attributes": sorted(initial.attributes()),
+      "generated": initial.generated is not None,
       "parts": encode_parts(part),
       "capacity": None,
     }

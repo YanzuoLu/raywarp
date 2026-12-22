@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Final, Literal, final, override
 import numpy as np
 
 from raywarp.scene.model.lights import Lights
+from raywarp.scene.model.mesh_update import generated_values
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.tables import ORIGINAL_NORMALS, Images, Meshes, pack_original_normals
 from raywarp.scene.model.types import Array, InstanceFlags, InstanceKind, LightKind
@@ -89,6 +90,8 @@ _MESH_BLOB_KEYS: Final = (
   "tangents1",
   "tangent1_idx",
   *(key for name in ORIGINAL_NORMALS for key in (f"{name}s", f"{name}_idx")),
+  "generated",
+  "generated_displaced",
   "aabb",
 )
 
@@ -105,7 +108,7 @@ def _hash_arrays(*arrays: Array) -> bytes:
 
 
 def _hash_mesh_row(meshes: Meshes, i: int) -> bytes:
-  """16-byte content digest of mesh row `i` covering geometry and all per-corner attributes."""
+  """16-byte content digest of mesh row `i`, including its authored source coordinates."""
   v = meshes.get(i)
   return _hash_arrays(
     v.points,
@@ -124,6 +127,8 @@ def _hash_mesh_row(meshes: Meshes, i: int) -> bytes:
     v.tangent1_idx,
     *(getattr(v, key) for name in ORIGINAL_NORMALS for key in (f"{name}s", f"{name}_idx")),
     meshes.aabb[i],
+    *((v.generated,) if v.generated is not None else ()),
+    *((np.asarray(meshes.generated_displaced[i : i + 1]),) if meshes.generated_displaced[i] else ()),
   )
 
 
@@ -518,6 +523,8 @@ def extract_mesh_blob(scene: Scene, index: int) -> dict[str, Array]:
     "tangent1_idx": np.ascontiguousarray(v.tangent1_idx, np.int32),
     **{f"{name}s": np.ascontiguousarray(getattr(v, f"{name}s"), np.float32) for name in ORIGINAL_NORMALS},
     **{f"{name}_idx": np.ascontiguousarray(getattr(v, f"{name}_idx"), np.int32) for name in ORIGINAL_NORMALS},
+    "generated": np.ascontiguousarray(v.generated, "<f4") if v.generated is not None else np.empty((0, 3), "<f4"),
+    "generated_displaced": np.ascontiguousarray(scene.meshes.generated_displaced[index : index + 1]),
     "aabb": np.ascontiguousarray(scene.meshes.aabb[index], np.float32),
   }
 
@@ -568,6 +575,10 @@ def assemble_meshes(  # noqa: PLR0915  # a single pass over the rows and their p
   uv_l, uidx_l, u1idx_l, col_l, cidx_l = [], [], [], [], []
   tan_l, gidx_l, g1idx_l = [], [], []
   originals: list[tuple[int, dict[str, tuple[Array, Array]]]] = []
+  generated_rows = []
+  generated_adr = np.full(n, -1, np.int32)
+  generated_displaced = np.zeros(n, np.uint8)
+  source_offset = 0
   v_off = t_off = n_off = u_off = c_off = g_off = 0
   for i, b in enumerate(blobs):
     p, tr = b["points"], b["tris"]
@@ -592,6 +603,13 @@ def assemble_meshes(  # noqa: PLR0915  # a single pass over the rows and their p
     values = {name: (b[f"{name}s"], b[f"{name}_idx"]) for name in ORIGINAL_NORMALS}
     originals.append((len(tr), {name: pair for name, pair in values.items() if len(pair[0])}))
     aabb[i] = b["aabb"]
+    if "generated_displaced" in b:
+      generated_displaced[i] = b["generated_displaced"][0]
+    if (generated := b.get("generated")) is not None and len(generated):
+      generated = generated_values(generated, len(p))
+      generated_adr[i] = source_offset
+      generated_rows.append(generated)
+      source_offset += len(generated)
     v_off += len(p)
     t_off += len(tr)
     n_off += len(nr)
@@ -629,6 +647,9 @@ def assemble_meshes(  # noqa: PLR0915  # a single pass over the rows and their p
     "tangent1_adr": tangent1_adr,
     "tangent1_num": tangent1_num,
     "aabb": aabb,
+    "generated_adr": generated_adr,
+    "generated_displaced": generated_displaced,
+    "generated": np.concatenate(generated_rows) if generated_rows else np.empty((0, 3), "<f4"),
     "points": np.concatenate(pts_l, axis=0) if pts_l else np.zeros((0, 3), np.float32),
     "tris": np.concatenate(tris_l, axis=0) if tris_l else np.zeros((0, 3), np.int32),
     "normals": np.concatenate(nrm_l, axis=0) if nrm_l else np.zeros((0, 3), np.float32),

@@ -58,7 +58,7 @@ def _fixture(device: str):
   gate.worlds = wp.array([0, 1], dtype=int, device=device)
   gate.resumed = wp.array([False, True], dtype=bool, device=device)
   rows = wp.array([[0, 1]], dtype=wp.vec2i, device=device)
-  roots = wp.array([True, False], dtype=bool, device=device)
+  roots = wp.array([[1, 1], [0, 0]], dtype=wp.vec2i, device=device)
   listed = wp.array([1, 1], dtype=int, device=device)
   return geo, graph, gate, rows, roots, listed
 

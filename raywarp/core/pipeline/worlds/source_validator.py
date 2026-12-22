@@ -205,7 +205,7 @@ def _check(  # noqa: C901  # fixed launch, with distinct visibility, pose and in
   geo: _Geometry,
   tables: GraphTables,
   rows: wp.array1d[wp.vec2i],
-  reads_inverse: wp.array1d[bool],
+  reads_inverse: wp.array1d[wp.vec2i],
   listed: wp.array1d[int],
   gate: _Gate,
 ):
@@ -215,7 +215,8 @@ def _check(  # noqa: C901  # fixed launch, with distinct visibility, pose and in
   row = rows[k]
   i = row[0]
   root = material_id(geo.instance_material, reads_inverse.shape[0], w, i)
-  if root < 0 or not reads_inverse[root]:
+  mesh_shape = geo.instance_type[i] == wp.static(int(ShapeType.MESH))
+  if root < 0 or reads_inverse[root][int(mesh_shape)] == 0:
     return
   vis = geo.visible_slot[i]
   if vis >= 0 and batched(geo.instance_visible, w, vis) == 0:
@@ -224,7 +225,7 @@ def _check(  # noqa: C901  # fixed launch, with distinct visibility, pose and in
   if color[3] == 0.0:
     return
   mesh = batched(geo.instance_mesh, w, i)
-  if geo.instance_type[i] == wp.static(int(ShapeType.MESH)):
+  if mesh_shape:
     if mesh < 0 or mesh >= geo.mesh_half.shape[0]:
       return
     if geo.mesh_half[mesh] == wp.vec3(0.0):  # an empty sub-slot, or no separated points
@@ -266,12 +267,16 @@ def _check(  # noqa: C901  # fixed launch, with distinct visibility, pose and in
 class SourceValidator:
   """A single renderer's compact candidate plan and sticky failure record."""
 
-  def __init__(self, scene: GpuScene, layout: Layout, nworld: int, rows: np.ndarray, roots: tuple[tuple[Op, ...], ...]) -> None:
+  def __init__(
+    self, scene: GpuScene, layout: Layout, nworld: int, rows: np.ndarray,
+    roots: tuple[tuple[tuple[Op, ...], ...], tuple[tuple[Op, ...], ...]],
+  ) -> None:
     """Reserves the candidate, output gate and first-error buffers once."""
     self.scene, self.layout, self.nworld, self.roots = scene, layout, nworld, roots
     self.device = device = wp.get_device(scene.device)
     self.rows = wp.array(rows, dtype=wp.vec2i, device=device)
-    self.reads_inverse = wp.array([bool(r) for r in roots], dtype=bool, device=device)
+    self.reads_inverse = wp.array(np.column_stack([[bool(r) for r in kind] for kind in roots]).astype(np.int32),
+                                  dtype=wp.vec2i, device=device)
     self.all_worlds = wp.array(np.arange(nworld, dtype=np.int32), dtype=int, device=device)
     self.sequence = wp.zeros(1, dtype=wp.int64, device=device)
     self.rejected = wp.zeros(1, dtype=int, device=device)
@@ -288,19 +293,22 @@ class SourceValidator:
   @staticmethod
   def of(scene: GpuScene, layout: Layout, per_world: PerWorld | None, nworld: int) -> SourceValidator | None:
     """No device state is required without a possible inverse reader of a mutable map."""
-    roots = source_frames.inverse_roots(scene)
-    if not any(roots):
+    roots = source_frames.inverse_roots(scene), source_frames.inverse_roots(scene, mesh=True)
+    first = tuple(any(kind) for kind in roots)
+    if not any(first):
       return None
     variable = source_frames.variable_poses(scene, per_world)
     mapped = np.asarray(layout.object_to_baked_slot) >= 0
     dynamic = {*(per_world.fields() if per_world is not None else ()), *scene.binding.slots(None)}
     chosen = scene.material_use.instance_material
-    reads = [bool(r) for r in roots]
     selector = bool(MATERIAL_SELECTORS & dynamic)
-    candidates = [
-      i for i in scene.rendered.tolist()
-      if (mapped[i] or variable[i]) and (selector or (0 <= chosen[i] < len(reads) and reads[chosen[i]]))
-    ]
+    facts = scene._source_frames  # noqa: SLF001  # upload's source map in host instance order
+    assert facts is not None
+    candidates = []
+    for i in scene.rendered.tolist():
+      k, m = int(facts.mesh[i] >= 0), int(chosen[i])
+      if (mapped[i] or variable[i]) and (first[k] if selector else (0 <= m < len(roots[k]) and bool(roots[k][m]))):
+        candidates.append(i)
     if not candidates:
       return None
     rows = np.column_stack((candidates, variable[candidates])).astype(np.int32)
@@ -382,8 +390,10 @@ class SourceValidator:
       detail = f"the inverse is not finite and full rank in float32 ({stats})"
     else:
       detail = f"non-finite inverse translation in float32: {get('result').tolist()} ({stats})"
+    mesh = int(get("mesh"))
     self.error = source_frames.source_error(
-      self.scene, instance=i, material=root, field=_FIELDS[field], mesh=int(get("mesh")), column=int(get("column")),
-      ops=self.roots[root], value=value, detail=detail, submission=int(get("sequence")), world=int(get("world")),
+      self.scene, instance=i, material=root, field=_FIELDS[field], mesh=mesh, column=int(get("column")),
+      ops=self.roots[int(mesh >= 0)][root], value=value, detail=detail,
+      submission=int(get("sequence")), world=int(get("world")),
     )
     raise self.error

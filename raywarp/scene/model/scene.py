@@ -269,6 +269,8 @@ _MESH_ROW_COLS: Final = (
   "tangent1_adr",
   "tangent1_num",
   *(f"{n}_{ending}" for n in ORIGINAL_NORMALS for ending in ("adr", "num")),
+  "generated_adr",
+  "generated_displaced",
   "aabb",
 )
 _MESH_TRI_COLS: Final = ("tris", "normal_idx", "uv_idx", *SPARSE_ROWS)
@@ -344,7 +346,7 @@ def _check_fk(where: str, ids: Array, limit: int) -> None:
 
 
 def validate_dynamic_declaration(meshes: Meshes, entry: Mapping[str, Json]) -> frozenset[str]:
-  """The supported corner layers of one asset, present in each of its shared source spans."""
+  """Checks a writable asset's authored Generated and corner layers, returning its corner names."""
   asset = int(entry["asset"])  # type: ignore[arg-type]
   rows = np.asarray(entry["meshes"], np.int64)
   attrs = declared_attributes(asset, entry.get("attributes", []))  # type: ignore[arg-type]
@@ -354,6 +356,20 @@ def validate_dynamic_declaration(meshes: Meshes, entry: Mapping[str, Json]) -> f
     need = count if name in attrs else 0
     if np.any(nums != need):
       raise ValueError(f"dynamic mesh asset {asset}: {name} has counts {nums.tolist()}, expected {need} from its declaration")
+  generated = entry.get("generated", False)
+  if not isinstance(generated, bool):
+    raise ValueError(f"dynamic mesh asset {asset}: generated declaration must be a bool")
+  adr = np.asarray(meshes.generated_adr)[rows]
+  vertices = np.asarray(meshes.vert_num)[rows]
+  if np.any((adr >= 0) != (generated & (vertices > 0))):
+    raise ValueError(f"dynamic mesh asset {asset}: generated does not match its declared source vertex range")
+  # A content cache can rebuild the material sub-slots from separate blobs. The
+  # declaration still describes a single point sequence for the entire asset.
+  if generated and len(adr) and np.any(adr != adr[0]):
+    values = meshes.generated.view("<u4")
+    if any(not np.array_equal(values[a : a + n], values[adr[0] : adr[0] + vertices[0]])
+           for a, n in zip(adr, vertices, strict=True)):
+      raise ValueError(f"dynamic mesh asset {asset}: its material rows disagree on generated")
   return attrs
 
 
@@ -393,6 +409,17 @@ def _validate_meshes(m: Meshes) -> None:
   _check_range("Meshes.tangent", m.tangent_adr, m.tangent_num, len(m.tangents))
   _check_range("Meshes.tangent1", m.tangent1_adr, m.tangent1_num, len(m.tangents))
   _check_original_corners(m)
+  adr, vertices = np.asarray(m.generated_adr, np.int64), np.asarray(m.vert_num, np.int64)
+  bad = (adr < -1) | ((adr >= 0) & ((vertices == 0) | (adr + vertices > len(m.generated))))
+  if bad.any():
+    i = int(np.flatnonzero(bad)[0])
+    raise ValueError(f"Meshes.generated_adr: mesh {i} has an invalid generated range ({adr[i]}, {vertices[i]})")
+  flags = np.asarray(m.generated_displaced)
+  if np.any((flags > 1) | ((flags != 0) & (adr >= 0))):
+    raise ValueError("Meshes.generated_displaced: expected a missing source only on rows without generated")
+  values = m.generated
+  if len(values) and not (np.isfinite(values.min()) and np.isfinite(values.max())):
+    raise ValueError("Meshes.generated: NaN / inf values")
 
 
 def _validate_scene(scene: Scene) -> None:

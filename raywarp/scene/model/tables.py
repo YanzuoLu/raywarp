@@ -53,6 +53,7 @@ class MeshView:
   object_normal_idx: Rows[np.int32, 3]
   undisplaced_normals: Rows[np.float32, 3]
   undisplaced_normal_idx: Rows[np.int32, 3]
+  generated: Rows[np.float32, 3] | None
 
   def original_corners(self) -> dict[str, np.ndarray]:
     """The supplied original-normal layers expanded in this view's face/corner order."""
@@ -85,7 +86,9 @@ class Meshes(Table):
   with corner indices `tangent_idx`, set 1 at `tangent1_adr` with `tangent1_idx`. `object_normals`
   and `undisplaced_normals` are separate float32 pools of original object-space corner normals,
   with their own address, count and local index columns. Index rows of meshes without an
-  attribute are -1.
+  attribute are -1. Generated is a separate float32 pool in local vertex order. Each mesh uses
+  `vert_num` rows from `generated_adr` (-1: no rows). Material sub-slots may share the span.
+  `generated_displaced` marks displaced rows lacking their original source values.
   """
 
   # The per-mesh address / count columns (`mesh_pool.MeshRow`), then the pools.
@@ -110,6 +113,8 @@ class Meshes(Table):
     "object_normal_num": (I32, ()),
     "undisplaced_normal_adr": (I32, ()),
     "undisplaced_normal_num": (I32, ()),
+    "generated_adr": (I32, ()),
+    "generated_displaced": (U8, ()),
     "aabb": (F32, (2, 3)),
     "points": (F32, (3,)),
     "tris": (I32, (3,)),
@@ -127,6 +132,7 @@ class Meshes(Table):
     "object_normal_idx": (I32, (3,)),
     "undisplaced_normals": (F32, (3,)),
     "undisplaced_normal_idx": (I32, (3,)),
+    "generated": (F32, (3,)),
   }
   vert_adr: Column[np.int32]
   vert_num: Column[np.int32]
@@ -148,6 +154,8 @@ class Meshes(Table):
   object_normal_num: Column[np.int32]
   undisplaced_normal_adr: Column[np.int32]
   undisplaced_normal_num: Column[np.int32]
+  generated_adr: Column[np.int32]
+  generated_displaced: Column[np.uint8]
   aabb: Matrices[np.float32, 2, 3]
   points: Rows[np.float32, 3]
   tris: Rows[np.int32, 3]
@@ -165,6 +173,7 @@ class Meshes(Table):
   object_normal_idx: Rows[np.int32, 3]
   undisplaced_normals: Rows[np.float32, 3]
   undisplaced_normal_idx: Rows[np.int32, 3]
+  generated: Rows[np.float32, 3]
 
   def stored_rows(self) -> dict[str, Rows[np.int32, 3]]:
     """The optional corner-index tables (`SPARSE_ROWS`) as a `.rayw` stores them: the rows of the
@@ -214,6 +223,7 @@ class Meshes(Table):
     g, ng, g1, ng1 = int(self.tangent_adr[i]), int(self.tangent_num[i]), int(self.tangent1_adr[i]), int(self.tangent1_num[i])
     o, no = int(self.object_normal_adr[i]), int(self.object_normal_num[i])
     d, nd = int(self.undisplaced_normal_adr[i]), int(self.undisplaced_normal_num[i])
+    generated = int(self.generated_adr[i])
     return MeshView(
       points=self.points[v : v + nv],
       tris=self.tris[t : t + nt],
@@ -233,6 +243,7 @@ class Meshes(Table):
       object_normal_idx=self.object_normal_idx[t : t + nt],
       undisplaced_normals=self.undisplaced_normals[d : d + nd],
       undisplaced_normal_idx=self.undisplaced_normal_idx[t : t + nt],
+      generated=self.generated[generated : generated + nv] if generated >= 0 else None,
     )
 
 

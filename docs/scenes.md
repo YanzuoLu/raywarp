@@ -639,6 +639,20 @@ in `.rayw`. Material swaps change shading, not geometry.
 - Not supported: subdivision limit surfaces, primitive displacement, MaterialX / MDL
   displacement, vector displacement, bump-only mode, per-world geometry changes.
 
+### Source texture coordinates
+
+A graph's Generated input on a triangle uses the three source vertices' texture coordinates.
+Pass `generated=` to `SceneBuilder.add_mesh` or `add_mesh_parts` as finite float32 rows of shape
+`(vertices, 3)` in point order. These values are dimensionless and may lie outside [0, 1].
+Material parts and stretched or mirrored copies keep the source layer. For native static meshes
+that have not been baked or displaced, an absent layer uses the source mesh's entire original
+box. A writable, displaced or externally baked mesh that can show a Generated reader needs
+an explicit layer instead. Prepare source values before deformation and displacement.
+
+The optional mesh LOD preserves an explicit layer only when all source points of each surviving
+output point have identical Generated values. A conflicting mesh that a Generated reader can show
+is rejected. Native automatic coordinates keep their original box when LOD changes the geometry.
+
 ### Writable meshes
 
 A mesh can change every frame: positions (deformation), triangles (remeshing, liquids) and their
@@ -673,11 +687,16 @@ r_sheet.close()
 
 - Only positions are required per update; triangles, materials and corner attributes left out
   keep their previous values. New triangles come with every attribute the asset declared. An
-  empty frame is zero positions and zero triangles.
+  empty frame is zero positions and zero triangles. Declare Generated with the initial
+  `MeshUpdate.generated` (an explicit (0, 3) array to start empty). Replacing triangles, changing
+  vertex count or changing point order requires the full layer. An update changing only the
+  source coordinates refreshes shading without changing the mesh or its acceleration structures.
 - A declared `capacity` sizes the asset's slots once: an update beyond it fails before writing.
   Without one, slots grow by 1.5x when outgrown (the renderer's graphs are recorded again).
   `Renderer(..., dynamic_mesh_budget_bytes=, dynamic_mesh_peak=)` bounds the slots' device
   memory: past the budget they are packed every update in pools sized by a `MeshPeak`.
+  `generated_vertices` is the simultaneous maximum over independent writable sources that can
+  be read, not over their sub-slots or stretch copies.
 - Writable meshes are a mutable API: one open Renderer rewrites a scene's writable meshes (a
   second fails; upload the host scene again for an independent one). Static scenes are shared
   by any number of Renderers as before.

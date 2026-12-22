@@ -14,12 +14,10 @@ import raywarp as rw
 from raywarp.core.pipeline.renderer import _check_scene_inputs
 from raywarp.core.pipeline.upload import build as upload_build
 from raywarp.core.pipeline.upload import meshes as mesh_upload
-from raywarp.core.pipeline.upload.materials import material_use
-from raywarp.scene.model.graph_inputs import refuse_lost_generated
 from raywarp.scene.model.mesh_update import MeshUpdate
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.shader_graph import ENUMS, Binding, GraphBuilder, Op
-from raywarp.scene.model.unsupported import MaterialUse, UnsupportedInputError
+from raywarp.scene.model.unsupported import UnsupportedInputError
 
 _QUAD = np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], np.float32)
 _TRIS = np.array([[0, 1, 2], [0, 2, 3]], np.int32)
@@ -144,12 +142,6 @@ def test_a_source_frame_reader_no_instance_shows_still_gets_the_stretches() -> N
   np.testing.assert_allclose(stretch[0], np.diag([2.0, 1.0, 1.0]) / np.cbrt(2.0), rtol=1e-6)
 
 
-def scene_material_use(scene: rw.Scene) -> MaterialUse:
-  """The scene's record of which instance shows which material (as the upload keeps it)."""
-  names = [scene.instances.paths.tolist()[int(p)] if p >= 0 else "" for p in scene.instances.prim]
-  return material_use(scene, names, scene.instances.material.tolist())
-
-
 def _refusal_scene(
   reader: str, *, writable: bool = False, empty: bool = False, shown: str = "framed", linear: np.ndarray | None = None
 ) -> rw.Scene:
@@ -202,14 +194,15 @@ def test_generated_is_kept_where_nothing_lost_reads_it(reader: str, declared: bo
   """Undeclared instances read Generated over their own mesh, Object needs no source mesh, and a
   reader no lost instance can show is no use."""
   scene = _refusal_scene(reader, shown="plain" if reader == "generated" and declared else "framed")
-  use = scene_material_use(scene)
-  refuse_lost_generated(use, scene.graph, {0: "a mesh baked from its source object"} if declared else {}, any_material=any_material)
+  per_world = rw.PerWorld(object_to_baked=["/box"] if declared else [], material=["instance.material"] if any_material else [])
+  plan = _check_scene_inputs(rw.upload(scene, device="cpu"), per_world)
+  assert (plan is not None) == (reader == "generated" and not declared)
 
 
 def test_a_reader_another_material_can_give_is_refused_with_any_material() -> None:
   scene = _refusal_scene("generated", shown="plain")
   with pytest.raises(UnsupportedInputError, match="generated"):
-    refuse_lost_generated(scene_material_use(scene), scene.graph, {0: "a writable mesh"}, any_material=True)
+    _check_scene_inputs(rw.upload(scene, device="cpu"), rw.PerWorld(object_to_baked=["/box"], material=["instance.material"]))
 
 
 def test_a_writable_copy_s_rest_stretch_is_its_instances_stretch() -> None:
