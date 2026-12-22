@@ -175,6 +175,7 @@ def test_key_row_names_are_struct_fields():
     trace.Cutout,
     punctual.Lights,
     material.Materials,
+    material.LayeredMaterials,
     structs.EnvironmentArrays,
     structs.Params,
   ):
