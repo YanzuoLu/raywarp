@@ -775,7 +775,9 @@ def test_source_columns_reset_only_the_affected_worlds_native_taa(device: str, r
   scene, a0, b0, _pose = _baked("stretched", "object", rigid=False)
   scene_gpu = rw.upload(scene, device=device)
   per_world = rw.PerWorld(object_to_baked=["/box"])
-  output = rw.Outputs.of("hdr", "rgb", "depth", "seg", "motion", "flow_status")
+  output = dataclasses.replace(
+    rw.Outputs.of("hdr", "rgb", "depth", "seg"), motion=rw.settings.MotionOutput(status=True)
+  )
   settings = _settings().replace(**{"aa.mode": "taa", "outputs": output})
   with rw.Renderer(scene_gpu, nworld=2, resolution=(_W, _H), settings=settings, per_world=per_world) as r, rw.Renderer(
     scene_gpu, nworld=2, resolution=(_W, _H), settings=settings, per_world=per_world
