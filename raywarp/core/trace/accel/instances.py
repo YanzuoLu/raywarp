@@ -5,7 +5,8 @@ A traversal (`cast.make_cast_ray`, `ordered.make_ordered_cast`) only decides whi
 next (its `next candidate` func). Each candidate then goes through `make_candidate`'s func:
 
 1. `flex_primitive`: a deformable primitive of the world tree goes to `intersect_flex`;
-2. `resolve` (`make_resolve`): primitive -> instance; transparent or hidden instances are skipped;
+2. `resolve` (`make_resolve`): primitive -> instance; transparent or hidden instances are skipped,
+   and those the ray passes (`Ray.skip`: the camera rays pass the instances unseen by the camera);
 3. `tree_pose` (`make_tree_pose`): the instance's pose (per-world, or shared by every world);
 4. `intersect` (`make_intersect`): per-type ray intersection, branches of absent types removed
    with `wp.static`, back faces culled as the ray asks;
@@ -43,6 +44,7 @@ from raywarp.core.kernels.abi.rays import (
   no_hit,
   offset_floor,
   ray_offset,
+  ray_passes,
   world_twosided,
 )
 from raywarp.core.kernels.abi.tables import (
@@ -754,7 +756,7 @@ def make_candidate(
       if fp >= 0:
         return intersect_flex(geo, worldid, fp, ray, max_t)
     gi = resolve(geo, worldid, tree, prim)
-    if gi < 0:
+    if gi < 0 or ray_passes(geo, gi, ray.skip):
       return no_hit(-1.0)
     pos, rot = tree_pose(geo, worldid, tree, gi)
     return intersect(geo, worldid, gi, pos, rot, ray, max_t)

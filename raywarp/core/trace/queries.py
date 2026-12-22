@@ -4,9 +4,12 @@ Zero kernel recompiles across both OptiX hardware and Software BVH backends:
 
 - `probe_rays`: arbitrary batched `(origin, direction, world_id, max_dist)` closest-hit queries.
 - `pick_pixel`: batched `(px, py, camera, world_id)` primary camera picking queries (pinhole,
-  orthographic, OpenCV distortion, fisheye, and ray bundles).
+  orthographic, OpenCV distortion, fisheye, and ray bundles): camera rays, which pass the
+  instances unseen by the camera.
 - `sample_free_space` / `FreeSpace.sample`: batched robotics collision-free clearance and
   inside-geometry sampling via unculled Fibonacci-sphere ray fans.
+- `nearest_owners`: per pixel of one camera, the nearest geometry whose caller-defined role passes
+  a filter, and the caller's id of it (`trace/accel/owners.py`, software traversal).
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-from typing import TYPE_CHECKING, Final, final
+from typing import TYPE_CHECKING, Final, NamedTuple, final
 
 import numpy as np
 import warp as wp
@@ -24,6 +27,7 @@ from raywarp.core.kernels.abi.structs import Cameras
 from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.kernels.generic import concrete
 from raywarp.core.kernels.wf_common import (
+  CL_FLAG_CAMERA,
   CL_FLAG_UNCULLED,
   FLAG_SHIFT,
   WORLD_MASK,
@@ -73,6 +77,26 @@ class RayHits:
   position: wp.array[wp.vec3, [int]]
   normal: wp.array[wp.vec3, [int]]
   face_id: wp.array[wp.int32, [int]]
+
+
+@final
+class OwnerHits(NamedTuple):
+  """Per-pixel results of `nearest_owners`, each a (height, width) device array, 0 where nothing
+  passes.
+
+  Attributes:
+    front_id: int32 caller id (`ident`) of the nearest geometry whose role passes `excluded`.
+    front_depth: float32 its depth along the camera's optical axis (the depth output's planar
+      convention).
+    front_distance: float32 its distance from the eye along the ray.
+    mover_id: int32 caller id of the nearest geometry whose role holds `required` (0 everywhere
+      without `required`).
+  """
+
+  front_id: wp.array[wp.int32, [int, int]]
+  front_depth: wp.array[wp.float32, [int, int]]
+  front_distance: wp.array[wp.float32, [int, int]]
+  mover_id: wp.array[wp.int32, [int, int]]
 
 
 @final
@@ -241,7 +265,8 @@ def _make_pick_pack_kernel(model: primary.CameraModel) -> wp.Kernel:
     origin, direction, max_dist, _axis = ray_fn(cams, pix, 1, 0, 0)
     cb.ray0[i] = wp.vec4(origin[0], origin[1], origin[2], max_dist)
     cb.direction[i] = direction
-    cb.meta[i] = wp.vec2i(w & wp.static(WORLD_MASK), -1)
+    # A camera ray: it passes the instances unseen by the camera.
+    cb.meta[i] = wp.vec2i((w & wp.static(WORLD_MASK)) | (wp.static(CL_FLAG_CAMERA) << wp.static(FLAG_SHIFT)), -1)
 
   return pack_pick_pixels
 
@@ -626,6 +651,66 @@ def sample_free_space_batched(
     device=dev,
   )
   return FreeSpaceSamples(points=pts, clearance=clr_out, inside=in_out, is_free=free_out)
+
+
+def nearest_owners_batched(  # noqa: PLR0913 (the query's tables and filters)
+  wf: WavefrontRenderer,
+  ctx: FrameContext,
+  frame: Frame,
+  ident: wp.array,
+  role: wp.array,
+  rank: wp.array,
+  *,
+  excluded: int,
+  required: int | None,
+  camera: int,
+  world: int,
+  max_dist: float,
+) -> OwnerHits:
+  """`Renderer.nearest_owners` on the frame's software scene structures (`wf.tracer`: a
+  `SoftwareThinTracer`)."""
+  dev = wf.device
+  n = ctx.scene.ninstance + ctx.scene.deformables.count
+  for name, table in (("ident", ident), ("role", role), ("rank", rank)):
+    if (
+      not isinstance(table, wp.array)
+      or table.dtype != wp.int32
+      or table.ndim != 1
+      or table.shape[0] != n
+      or not table.is_contiguous
+      or wp.get_device(table.device) != dev
+    ):
+      raise ValueError(
+        f"nearest_owners: {name} must be a contiguous int32 array of {n} entries (one per instance, then one per "
+        f"deformable) on {dev}, got {getattr(table, 'dtype', type(table).__name__)} {getattr(table, 'shape', '')}"
+      )
+  if not 0 <= world < ctx.nworld:
+    raise ValueError(f"nearest_owners: world {world} outside [0, {ctx.nworld})")
+  cams = ctx.camera_struct(frame)
+  if not 0 <= camera < cams.nrender:
+    raise ValueError(f"nearest_owners: camera {camera} outside [0, {cams.nrender})")
+  if not (max_dist > 0.0 and math.isfinite(max_dist)):
+    raise ValueError(f"nearest_owners: max_dist must be positive and finite, got {max_dist}")
+  width, height = (int(v) for v in ctx.cameras.sizes[camera])
+  hits = OwnerHits(
+    front_id=wp.zeros((height, width), dtype=wp.int32, device=dev),
+    front_depth=wp.zeros((height, width), dtype=wp.float32, device=dev),
+    front_distance=wp.zeros((height, width), dtype=wp.float32, device=dev),
+    mover_id=wp.zeros((height, width), dtype=wp.int32, device=dev),
+  )
+  wf.tracer.trace_owners(
+    ctx,
+    frame,
+    cams,
+    camid=camera,
+    worldid=world,
+    tables=(ident, role, rank),
+    excluded=int(excluded),
+    required=None if required is None else int(required),
+    max_dist=float(max_dist),
+    out=tuple(hits),
+  )
+  return hits
 
 
 @final

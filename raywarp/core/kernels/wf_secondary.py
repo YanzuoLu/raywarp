@@ -25,8 +25,10 @@ from raywarp.core.kernels.generic import concrete
 from raywarp.core.kernels.wf_common import (
   AOV_TRANSPARENT_EPS,
   BUDGET_MODE_CASTER,
+  CL_FLAG_CAMERA,
   CL_FLAG_UNCULLED,
   FLAG_SHIFT,
+  LAYER_FLAG_CAMERA,
   LAYER_FLAG_WRITE_OBS,
   SH_FLAG_BASE_REFL,
   SH_FLAG_DIRECT,
@@ -402,6 +404,7 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
       wf = lq_in.world_flags[i]
       worldid = wf & wp.static(WORLD_MASK)
       write_obs = ((wf >> wp.static(FLAG_SHIFT)) & wp.static(LAYER_FLAG_WRITE_OBS)) != 0
+      camera_ray = ((wf >> wp.static(FLAG_SHIFT)) & wp.static(LAYER_FLAG_CAMERA)) != 0
       dst = lq_in.dst_slot[i]
       origin = lq_in.origin[i]
       direction = lq_in.direction[i]
@@ -697,7 +700,9 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
             next_origin = point + opt_hit.normal * (offset_sign * ray_offset(point, offset_floor(geo, hit.instance_id)))
             next_inside = _wf_track_inside(geo, worldid, inside, hit, next_dir, next_medium)
             next_rem = wp.where(next_layers == p.max_layers, 0.0, max_dist - next_travelled)
-            next_flags = wp.where(write_obs, wp.static(LAYER_FLAG_WRITE_OBS), 0)
+            next_flags = wp.where(write_obs, wp.static(LAYER_FLAG_WRITE_OBS), 0) | wp.where(
+              camera_ray and layer.keeps_camera(cover), wp.static(LAYER_FLAG_CAMERA), 0
+            )
             _push_layer_ray(
               lq_out,
               cb_out,
@@ -804,8 +809,15 @@ def make_area_primary_emit() -> wp.Kernel:
       return
     idx = warp_atomic_alloc(pq.count)
     if idx < pq.capacity and idx < cb.capacity:
+      # The pixel's camera ray again: it passes the instances unseen by the camera.
       _push_closest_ray(
-        cb, idx, ray_origin, direction, wp.min(seen_dist * wp.static(area_lib._REACH), max_dist), _pack_wf(worldid, 0), -1
+        cb,
+        idx,
+        ray_origin,
+        direction,
+        wp.min(seen_dist * wp.static(area_lib._REACH), max_dist),
+        _pack_wf(worldid, wp.static(CL_FLAG_CAMERA)),
+        -1,
       )
       pq.world_adr[idx] = wp.vec2i(worldid, adr)
       pq.pixel_info[idx] = pixel

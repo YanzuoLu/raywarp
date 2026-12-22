@@ -35,6 +35,7 @@ from raywarp.core.kernels.abi.rays import (
   instance_pose,
   new_ray,
   no_hit,
+  ray_passes,
   widen,
   world_transmit,
   world_twosided,
@@ -135,7 +136,8 @@ class PlaneQueries(NamedTuple):
   """The analytic planes' queries of one plane form (`make_plane_queries`).
 
   Attributes:
-    closest: add the analytic intersections to the software closest-hit search (`nearest.py`).
+    closest: add the analytic intersections to the software closest-hit search (`nearest.py`),
+      excluding planes the ray passes (`Ray.skip`, `ray_passes`).
     any: any(geo, worldid, origin, direction, max_dist) -> the instance of a plane hit before
       max_dist, -1: none.
     shadow: shadow(geo, worldid, origin, direction, max_dist) -> the planes' RGB transmittance
@@ -183,9 +185,11 @@ def _closest_planes(plane_hit: PlaneHit):
     nearest: Nearest,
     best: Hit,
   ) -> tuple[Nearest, Hit]:
-    """Add every valid plane candidate before the ray's hard limit."""
+    """Add every valid plane candidate before the ray's hard limit unless the ray passes it."""
     for k in range(geo.plane_ids.shape[0]):
       gi = geo.plane_ids[k]
+      if ray_passes(geo, gi, ray.skip):
+        continue
       d, n = plane_hit(geo, worldid, gi, ray.origin, ray.direction)
       hit = no_hit(d)
       hit.instance_id = gi
@@ -365,7 +369,9 @@ def make_trace(
 ):
   """(trace_closest, trace_any) specialised on the instance types present.
 
-  The queries take the software geometry (`SoftwareFields`; `trace.optix.device.trace.make_trace`
+  trace_closest(geo, worldid, origin, direction, max_dist, skip=0): the closest hit of an instance
+  the ray does not pass (`Ray.skip`: `trace.CAMERA_RAY` for camera rays). The queries take the
+  software geometry (`SoftwareFields`; `trace.optix.device.trace.make_trace`
   builds the OptiX ones). `ordered`: the closest-hit query's nearest-first traversal (`ordered.py`),
   else MuJoCo Warp's (`cast.py`); the any-hit query always walks unordered: it stops at its first
   hit, so sorting children buys no pruning and costs a second box test per inner node. `trees`:
@@ -415,9 +421,11 @@ def make_trace(
     origin: wp.vec3,
     direction: wp.vec3,
     max_dist: float,
+    skip: int = 0,
   ) -> Hit:
-    """Closest hit before `max_dist` (instance_id -1: none)."""
-    ray = new_ray(origin, direction, max_dist, culls(geo.rt.flags))
+    """Closest hit before `max_dist` of an instance the ray does not pass (`Ray.skip` `skip`;
+    instance_id -1: none)."""
+    ray = new_ray(origin, direction, max_dist, culls(geo.rt.flags), skip)
     return cast_closest(geo, worldid, ray)
 
   return trace_closest, make_any(cast_any, planes, culls=culls)
