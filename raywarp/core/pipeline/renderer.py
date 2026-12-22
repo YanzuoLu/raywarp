@@ -44,7 +44,7 @@ from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.pipeline.upload import build as upload_lib
 from raywarp.core.pipeline.upload import writable as writable_upload
 from raywarp.core.pipeline.warmup import CompileStatus
-from raywarp.core.pipeline.worlds import sharing
+from raywarp.core.pipeline.worlds import sharing, source_frames
 from raywarp.core.pipeline.worlds.active import ActiveWorlds
 from raywarp.core.pipeline.worlds.optics import switched_instances
 from raywarp.core.pipeline.worlds.tables import Defaults, PerWorldTables, absent_slots
@@ -179,6 +179,22 @@ def _lost_sources(scene: GpuScene, per_world: sharing.PerWorld | None) -> dict[i
   return lost
 
 
+def _check_scene_inputs(scene: GpuScene, per_world: sharing.PerWorld | None) -> None:
+  """Check fixed inputs before allocating a renderer or replacing an existing one."""
+  flex = scene.deformables
+  flex_materials = host_copy(flex.material).tolist() if flex.has_material else []
+  dynamic = {*(per_world.fields() if per_world is not None else ()), *scene.binding.slots(None)}
+  selects_material = bool(MATERIAL_SELECTORS & dynamic)
+  scene.material_use.check(dynamic=dynamic, deformables=flex_materials)
+  refuse_graph_deformables(scene.material_use, flex_materials)
+  source_frames.refuse_merged(scene, selects_material=selects_material)
+  if scene.graph is not None and scene.graph.program.reads_generated():
+    refuse_lost_generated(
+      scene.material_use, scene.graph.program, _lost_sources(scene, per_world), any_material=selects_material
+    )
+  source_frames.refuse_fixed(scene, per_world, selects_material=selects_material)
+
+
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class _KeptState:
   """What `Renderer.register_mesh` carries over to the renderer built again (host copies).
@@ -279,7 +295,9 @@ class Renderer[S](RendererControls[S]):
         (`scene.model.unsupported`), or a deformable's material with a shader graph
         (`graph_inputs.refuse_graph_deformables`), or a material reading Generated coordinates on an
         instance whose mesh keeps no source coordinates (`graph_inputs.refuse_lost_generated`:
-        declared `PerWorld.object_to_baked`, a writable mesh). Before any allocation or compile.
+        declared `PerWorld.object_to_baked`, a writable mesh). Also where a selectable material
+        needs a source transform discarded by static merging or an inverse of a source map that
+        cannot be recovered. Before any allocation or compile.
     """
     if not isinstance(scene, GpuScene):
       hint = ": upload it first (rw.upload(scene))" if isinstance(scene, Scene) else ""
@@ -299,17 +317,7 @@ class Renderer[S](RendererControls[S]):
       raise TypeError(f"settings must be a RenderSettings, got {type(settings).__name__}")
     if per_world is not None and not isinstance(per_world, sharing.PerWorld):
       raise TypeError(f"per_world must be a PerWorld, got {type(per_world).__name__}")
-    flex = scene.deformables
-    flex_materials = host_copy(flex.material).tolist() if flex.has_material else []
-    dynamic = {*(per_world.fields() if per_world is not None else ()), *scene.binding.slots(None)}
-    scene.material_use.check(dynamic=dynamic, deformables=flex_materials)
-    refuse_graph_deformables(scene.material_use, flex_materials)
-    refuse_lost_generated(
-      scene.material_use,
-      scene.graph.program if scene.graph is not None else None,
-      _lost_sources(scene, per_world),
-      any_material=bool(MATERIAL_SELECTORS & dynamic),
-    )
+    _check_scene_inputs(scene, per_world)
     self.scene = scene
     self.device = wp.get_device(scene.device)
     self.nworld = nworld
@@ -1317,14 +1325,16 @@ class Renderer[S](RendererControls[S]):
 
     The renderer is built again over the scene uploaded again with the asset (`GpuScene.source`):
     after the enqueued frames end, it keeps the writable meshes' geometry, the free camera poses,
-    the declared per-world columns (an instance's visibility, ray visibility and object-to-baked
-    columns follow the instance; the new instances' start as declared), the settings, the output arrays and the
-    scene's textures (its dynamic texture bank, attached to the new scene); its graphs are recorded
+    the declared per-world columns (each follows its instance; new instances start at their
+    defaults), the settings, the output arrays and the scene's textures (its dynamic texture bank,
+    attached to the new scene); its graphs are recorded
     again and its temporal history restarts. `self.scene` is the new scene.
 
     Raises:
       ValueError: for a scene without writable meshes (none to add to), an asset declared
         already, a material row beyond the scene's or an invalid update.
+      UnsupportedInputError: for a fixed input the new instances cannot shade. The existing
+        renderer and its tables are not replaced.
       RuntimeError: after `close` or inside a graph capture.
     """
     self._check_open("register_mesh")
@@ -1351,12 +1361,18 @@ class Renderer[S](RendererControls[S]):
       "dynamic_mesh_peak": self._mesh_peak,
     }
     frame = self._mesh_frame
-    self.close()
     old = self.scene
     scene = upload_lib.upload(host, self.device, binding=source.binding, options=source.options)  # type: ignore[arg-type]
+    _check_scene_inputs(scene, self._per_world_decl)
+    old_first, new_first = old._first_merged_instance, scene._first_merged_instance  # noqa: SLF001
+    instances = np.arange(old.ninstance)
+    if old_first is not None and new_first is not None:
+      # Merged rows follow the unmerged rows, including the newly appended writable sub-slots.
+      instances[old_first:] += new_first - old_first
+    self.close()
     _carry_textures(old, scene)
     Renderer.__init__(self, scene, **construction)  # type: ignore[arg-type]
-    self._restore_state(kept)
+    self._restore_state(kept, instances)
     self._mesh_frame = frame
     return {m: MeshId(i) for m, i in ids.items()}
 
@@ -1388,8 +1404,8 @@ class Renderer[S](RendererControls[S]):
       ("instance.object_to_baked_offset", np.asarray(layout.object_to_baked_slot), t.object_to_baked_offset),
     ]
 
-  def _restore_state(self, kept: _KeptState) -> None:
-    """Writes back what `_kept_state` kept (the per-world columns of new instances: as declared)."""
+  def _restore_state(self, kept: _KeptState, instances: np.ndarray) -> None:
+    """Restores each old instance's values to its new row. New instances keep their defaults."""
     if self._writable is None:
       raise RuntimeError("_restore_state: the scene has no writable meshes")
     self._writable.update(kept.geometry, frame=0, sample=0)
@@ -1401,21 +1417,21 @@ class Renderer[S](RendererControls[S]):
       table = self._per_world.overrides.get(field)
       if table is None:
         continue
-      new = host_copy(table)
-      n = min(new.shape[-1], values.shape[-1])
-      new[..., :n] = values[..., :n]
-      table.assign(new)
+      if field.startswith("instance."):
+        new = host_copy(table)
+        new[:, instances] = values[:, : len(instances)]
+        table.assign(new)
+      else:
+        table.assign(values)
     for field, slot, table in self._mask_tables():
       if table is None or field not in kept.masks:
         continue
       old_slot, values = kept.masks[field]
-      # Instances keep their index (the new asset's are appended): each kept column moves to its
-      # instance's column of the new table.
-      n = min(len(slot), len(old_slot))
-      both = np.flatnonzero((slot[:n] >= 0) & (old_slot[:n] >= 0))
-      if len(both):
+      new_slot = slot[instances]
+      both = (old_slot >= 0) & (new_slot >= 0)
+      if both.any():
         new = host_copy(table)
-        new[:, slot[both]] = values[:, old_slot[both]]
+        new[:, new_slot[both]] = values[:, old_slot[both]]
         table.assign(new)
     self.reset_history()
 

@@ -76,6 +76,7 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.textures.dynamic import DynamicTextureBank
   from raywarp.core.pipeline.upload.materials import GraphArrays
   from raywarp.core.pipeline.upload.optics import OpticsInputs
+  from raywarp.core.pipeline.worlds.source_frames import SourceFrames
   from raywarp.core.shade.materials.material import SurfaceExt
   from raywarp.scene.model.shader_graph import GraphUse
   from raywarp.settings.fields import OutputKind
@@ -1177,6 +1178,8 @@ class GpuScene[S]:
   # (`upload/meshes.BakedStretches`) when a node graph reads its instance's source object frame
   # (`GraphProgram.reads_source_frame`; None otherwise).
   instance_stretch: wp.array[wp.mat33, [int]] | None = None
+  _source_frames: SourceFrames | None = None
+  _first_merged_instance: int | None = None
   _graph_image_slots: dict[int, int] = dataclasses.field(default_factory=dict)
   _graph_uses: tuple[GraphUse, ...] = ()
   _graph_camera_rows: frozenset[int] = frozenset()

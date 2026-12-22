@@ -201,10 +201,13 @@ class BakedStretches:
     stretch: (ninstance, 3, 3) the linear map each instance's mesh copy applies to its source
       mesh (the rest of the stretch its copy's geometry was written with, its rounded pair's
       representative; the identity without a copy).
+    unscaled: instances whose nonzero degenerate stretch could not be expressed by the pose
+      and was not baked into a mesh copy.
   """
 
   source: Column[np.int64]
   stretch: Matrices[np.float32, 3, 3]
+  unscaled: tuple[int, ...] = ()
 
 
 def bake_stretches_with_transforms(
@@ -225,6 +228,7 @@ def bake_stretches_with_transforms(
   uniform, flat = _uniform_scales(xf.stretch)
   flat &= stretched
   zero = flat & (uniform == 0.0)
+  unscaled = tuple(np.flatnonzero(flat & ~zero).tolist())
   report_mask(report.approx, "gpu.instance.degenerate_mesh_scale(unscaled)", flat & ~zero, example=paths.__getitem__)
   scale = np.where(zero, 0.0, np.where(scaled & stretched & ~flat & (np.abs(uniform - 1.0) > _STRETCH_TOL), uniform, 1.0))
   denom = np.where(flat, 1.0, uniform)
@@ -241,7 +245,9 @@ def bake_stretches_with_transforms(
   stretch_out[stretched] = s_out[:, None, None] * np.eye(3)
   xf_out = Transforms(pos=xf.pos, rot=xf.rot, stretch=stretch_out)
   if not len(baked):
-    return dataclasses.replace(scene, instances=instances), xf_out, BakedStretches(source=source, stretch=stretch)
+    return dataclasses.replace(scene, instances=instances), xf_out, BakedStretches(
+      source=source, stretch=stretch, unscaled=unscaled
+    )
   size = np.zeros(len(inst)) if scaled else uniform.astype(np.float32).astype(np.float64)
   key = np.concatenate([mesh[baked, None].astype(np.float64), shape[baked].reshape(-1, 9), size[baked, None]], axis=1)
   pairs, first, inverse = np.unique(key, axis=0, return_index=True, return_inverse=True)
@@ -274,7 +280,7 @@ def bake_stretches_with_transforms(
   else:
     new_meta = scene.meta
   updated_inst = dataclasses.replace(instances, mesh=mesh.astype(np.int32))
-  baked_stretches = BakedStretches(source=source, stretch=stretch)
+  baked_stretches = BakedStretches(source=source, stretch=stretch, unscaled=unscaled)
   return dataclasses.replace(scene, meshes=meshes, instances=updated_inst, meta=new_meta), xf_out, baked_stretches
 
 
@@ -916,9 +922,11 @@ def _merge_groups(
   inst_ll: list[Json] | None,
   inst_sl: list[Json] | None,
   keep: frozenset[int],
+  *,
+  prepare_material_swaps: bool,
 ) -> list[list[int]]:
   """Partitions eligible static rigid mesh instances (not of the meshes `keep`) into mergeable
-  chunks of size >= 2."""
+  chunks of size >= 2. With `prepare_material_swaps`, all roots may be selected by each row."""
   inst, hm, mats = scene.instances, scene.meshes, scene.materials
   n, nmat = len(inst), len(mats)
   kind = np.asarray(inst.kind, np.int64)
@@ -942,6 +950,8 @@ def _merge_groups(
   # their own transform carries it.
   graph = scene.graph
   source_frame = [graph is not None and m < graph.nmaterial and graph.reads_source_frame(m) for m in range(nmat)]
+  if prepare_material_swaps and any(source_frame):
+    return []
   uv_bucket_cache: dict[int, tuple[tuple[int, int], tuple[int, int]]] = {}
   groups: dict[tuple[object, ...], list[int]] = {}
   for i in range(n):
@@ -1215,7 +1225,9 @@ def _compact_instances(
   return new_instances, new_lights, new_meta
 
 
-def merge_static_meshes(scene: Scene, *, report: LoadReport, keep: frozenset[int] = frozenset()) -> Scene:
+def merge_static_meshes(
+  scene: Scene, *, report: LoadReport, keep: frozenset[int] = frozenset(), prepare_material_swaps: bool = False
+) -> Scene:
   """Bit-exact Tier A static rigid mesh merging at upload time (`SceneOptions.merge_static_meshes`).
 
   Groups visible, non-panel, opaque/mask non-transmissive static rigid triangle-mesh instances (of
@@ -1224,21 +1236,29 @@ def merge_static_meshes(scene: Scene, *, report: LoadReport, keep: frozenset[int
   normals stand in their own object space) that
   share identical `(material, color, flags, label, prim, segment, body, light_linking,
   attribute_presence, uv_bucket)` (the parts of one source object with one segment id: a merge keeps
-  every object's identity), bakes each group's transforms into world-space triangles/normals (reversing winding
-  for negative-determinant mirrors), and compacts the host mesh pools so zero dead geometry is
+  every object's identity), bakes each group's transforms into world-space triangles/normals
+  (reversing winding for mirrors), and compacts the host mesh pools so zero dead geometry is
   uploaded. Unmerged instances (primitives, hidden, blended/transmissive, panel lights, singletons)
   stay untouched and `Lights.instance` / `meta["light_linking"]` indices are remapped cleanly.
   The meshes `keep` (writable meshes) are neither merged nor dropped: their rows are renumbered
-  like every kept mesh's, in `meta["dynamic_meshes"]` too.
+  like every kept mesh's, in `meta["dynamic_meshes"]` too. With `prepare_material_swaps`, any
+  available source-frame reader rules out merging, even if not yet selected.
   """
+  return merge_static_meshes_with_rows(scene, report=report, keep=keep, prepare_material_swaps=prepare_material_swaps)[0]
+
+
+def merge_static_meshes_with_rows(
+  scene: Scene, *, report: LoadReport, keep: frozenset[int], prepare_material_swaps: bool
+) -> tuple[Scene, int | None]:
+  """`merge_static_meshes` and the first resulting merged instance row (None if none merged)."""
   inst, hm = scene.instances, scene.meshes
   n = len(inst)
   if n < 2 or len(hm) == 0:
-    return scene
+    return scene, None
   inst_ll, inst_sl = _light_link_lists(scene)
-  chunks = _merge_groups(scene, inst_ll, inst_sl, keep)
+  chunks = _merge_groups(scene, inst_ll, inst_sl, keep, prepare_material_swaps=prepare_material_swaps)
   if not chunks:
-    return scene
+    return scene, None
 
   merged_set = {i for ch in chunks for i in ch}
   kind = np.asarray(inst.kind, np.int64)
@@ -1258,7 +1278,7 @@ def merge_static_meshes(scene: Scene, *, report: LoadReport, keep: frozenset[int
   total_c = sum(int(hm.color_num[m]) for m in all_m)
   total_g = sum(int(hm.tangent_num[m]) + int(hm.tangent1_num[m]) for m in kept_mesh_ids)
   if max(total_v, total_t, total_n, total_u, total_c, total_g) > _MAX_POOL_ROWS:
-    return scene
+    return scene, None
 
   empty_hm: dict[str, Array] = {
     name: np.empty((0, *np.asarray(a).shape[1:]), np.asarray(a).dtype) for name, a in hm.arrays().items()
@@ -1300,4 +1320,4 @@ def merge_static_meshes(scene: Scene, *, report: LoadReport, keep: frozenset[int
     instances=new_instances,
     lights=new_lights,
     meta=new_meta,
-  )
+  ), len(kept_insts)

@@ -64,6 +64,7 @@ from raywarp.core.pipeline.upload.materials import (
 from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOptions
 from raywarp.core.pipeline.upload.reporting import report_mask
 from raywarp.core.pipeline.upload.uv_plans import UvPlans, uv_plans
+from raywarp.core.pipeline.worlds.source_frames import SourceFrames
 from raywarp.core.shade.lights.ies import IesLights
 from raywarp.core.shade.lights.portals import HostPortals
 from raywarp.scene.lighting import emissive
@@ -172,8 +173,8 @@ def _graph_reads_uv1(scene: Scene) -> bool:
 
 
 def _instance_stretch(
-  scene: Scene, baked: mesh_upload.BakedStretches, assets: tuple[WritableAsset, ...], *, device: wp.Device
-) -> wp.array[wp.mat33, [int]] | None:
+  scene: Scene, baked: mesh_upload.BakedStretches, assets: tuple[WritableAsset, ...]
+) -> np.ndarray | None:
   """(ninstance,) the linear map each instance's mesh copy applies to its source mesh when a
   material graph reads its instance's source object frame (`GraphProgram.reads_source_frame` of
   any material: an instance may be given any; None otherwise): a static copy's
@@ -189,7 +190,7 @@ def _instance_stretch(
     kind = np.asarray(scene.instances.kind, np.int64)
     for i in np.flatnonzero((kind == int(InstanceKind.MESH)) & np.isin(mesh, list(rest))).tolist():
       stretch[i] = stretch[i] @ rest[int(mesh[i])]
-  return wp.array(np.ascontiguousarray(stretch, np.float32), dtype=wp.mat33, device=device)
+  return np.ascontiguousarray(stretch, np.float32)
 
 
 def _report_missing_tangents(scene: Scene, report: LoadReport, paths: list[str]) -> None:
@@ -591,8 +592,11 @@ def _upload[S](
   """The upload of `upload` on `device` with its `options`; `binding_of(poses)` makes the binding of
   the poses, which carry a mesh instance's uniform scale with `scaled` (`Binding.scaled_poses`)."""
   writable = writable_upload.writable_rows(scene)
+  first_merged = None
   if options.merge_static_meshes and allow_merge:
-    scene = mesh_upload.merge_static_meshes(scene, report=report, keep=writable)
+    scene, first_merged = mesh_upload.merge_static_meshes_with_rows(
+      scene, report=report, keep=writable, prepare_material_swaps=options.prepare_material_swaps
+    )
     writable = writable_upload.writable_rows(scene)
   if options.morton_reorder and not scene.meta.get("morton_reordered"):
     scene = mesh_upload.morton_reorder_meshes(scene, report=report, skip=writable)
@@ -602,6 +606,7 @@ def _upload[S](
     with report.timer("gpu.mesh_lod"):
       scene = mesh_lod_upload.apply_mesh_lod(scene, options.mesh_lod, report, skip=writable)
   assets = writable_upload.declared(scene)
+  before_bake = np.asarray(scene.instances.xform)[:, :, :3]
   scene, assets = writable_upload.bake_stretches(scene, assets, scaled=scaled)
   scene, xf, baked = mesh_upload.bake_stretches_with_transforms(scene, scaled=scaled, report=report, paths=paths)
   if assets:
@@ -652,6 +657,10 @@ def _upload[S](
   inst_types_host = np.ascontiguousarray(shapes.types, np.int32)
   tex_size_host = np.ascontiguousarray(np.asarray(pool.sizes, np.float32))
   tex_layout_host = np.ascontiguousarray(np.asarray(pool.layouts, np.int32))
+  stretch = _instance_stretch(scene, baked, assets)
+  source_frames = None
+  if stretch is not None and scene.graph is not None and scene.graph.source_inverse_ops():
+    source_frames = SourceFrames.of(shapes.mesh, stretch, before_bake, baked.unscaled)
   return GpuScene(
     device=device,
     deformables=flex,
@@ -707,7 +716,9 @@ def _upload[S](
     inst_light_link_mask=inst_light_link_mask,
     inst_shadow_link_mask=inst_shadow_link_mask,
     graph=None if scene.graph is None else graph_arrays(scene.graph, tables.graph_image_slots, device=device),
-    instance_stretch=_instance_stretch(scene, baked, assets, device=device),
+    instance_stretch=None if stretch is None else wp.array(stretch, dtype=wp.mat33, device=device),
+    _source_frames=source_frames,
+    _first_merged_instance=first_merged,
     _graph_image_slots=dict(tables.graph_image_slots),
     _graph_uses=graph_uses(scene, tables, plan=shapes.plan, inst=inst_mats),
     _graph_camera_rows=frozenset()

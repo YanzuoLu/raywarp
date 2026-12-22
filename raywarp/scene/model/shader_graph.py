@@ -704,24 +704,64 @@ class GraphProgram:
     start, count = int(self.roots[material, ROOT_CODE]), int(self.roots[material, ROOT_NCODE])
     return self.code[start : start + count]
 
+  def _live_ops(self, material: int | None, candidates: np.ndarray) -> tuple[Op, ...]:
+    """The selected instructions read by a live binding, leaf weight or Mix factor. A register
+    can be reused, so follow its most recent definition before each use, not its final value.
+    `candidates` indexes the same code as `_root_code(material)`."""
+    if not candidates.any():
+      return ()
+    if material is None:
+      ops = set()
+      for m, root in enumerate(self.roots):
+        start, count = int(root[ROOT_CODE]), int(root[ROOT_NCODE])
+        ops.update(self._live_ops(m, candidates[start : start + count]))
+      return tuple(sorted(ops))
+    known = self.known_values(material)
+    needed = set()
+    for _, leaf in self.live_leaves(material, known):
+      needed.add(int(self.leaves[leaf, LEAF_WEIGHT]))
+      needed.update(int(self.bindings[b, BINDING_REGISTER]) for b in self.leaf_bindings(leaf).values())
+    root = self.roots[material]
+    w0, nw = int(root[ROOT_WEIGHT]), int(root[ROOT_NWEIGHT])
+    needed.update(int(w[3]) for w in self.weights[w0 : w0 + nw])  # factor registers; -1 for other weight nodes
+    vol = int(root[ROOT_VOLUME])
+    if vol >= 0:
+      needed.update(int(b[BINDING_REGISTER]) for b in self.bindings[vol : vol + len(VOLUME_SEMANTICS)])
+    ops = set()
+    for row, selected in zip(self._root_code(material)[::-1], candidates[::-1], strict=True):
+      dst = int(row[CODE_DST])
+      if dst not in needed:
+        continue
+      needed.remove(dst)
+      start, count = int(row[CODE_ARG]), int(row[CODE_NARG])
+      needed.update(int(arg) for arg in self.args[start : start + count])
+      if selected:
+        ops.add(Op(row[CODE_OP]))
+    return tuple(sorted(ops))
+
   def reads_generated(self, material: int | None = None) -> bool:
-    """Whether root `material`'s code (None: any root's, each a material an instance may be given)
-    reads Generated coordinates: its source object's coordinates normalized by its source mesh's
-    texture space."""
-    return bool(np.any(self._root_code(material)[:, CODE_OP] == Op.GENERATED))
+    """Whether root `material` (None: any root an instance may be given) reads Generated."""
+    return bool(self._live_ops(material, self._root_code(material)[:, CODE_OP] == Op.GENERATED))
+
+  def source_inverse_ops(self, material: int | None = None) -> tuple[Op, ...]:
+    """The live instructions of a root (None: all roots) that invert its source frame. Object and
+    the texture-space Generated path need the inverse; directions using the cofactor or transpose
+    do not."""
+    op = self._root_code(material)[:, CODE_OP]
+    return self._live_ops(material, (op == Op.OBJECT) | (op == Op.GENERATED))
 
   def reads_source_frame(self, material: int | None = None) -> bool:
-    """Whether root `material`'s code (None: any root's, each a material an instance may be given)
-    reads its instance's source object frame, the map L, t from the source object to the world
-    (`graph.object_linear`, `graph.object_origin`): Object or Generated coordinates, an
-    object-space NORMAL (sub 1) or a NORMAL_MAP outside the world spaces. An instance that may
-    show such a material keeps its own transform (no static merging) and its mesh copy's stretch."""
+    """Whether root `material` (None: any root an instance may be given) reads the source object's
+    coordinates or directions. An instance that may show such a root keeps its own transform and
+    its mesh copy's stretch even when that root does not invert it."""
     code = self._root_code(material)
     op, sub = code[:, CODE_OP], code[:, CODE_MODE] & 0xFFFF
     space = ENUMS["normal_map.space"]
     world = (sub == space["WORLD"]) | (sub == space["BLENDER_WORLD"])
     return bool(
-      np.any((op == Op.OBJECT) | (op == Op.GENERATED) | ((op == Op.NORMAL) & (sub == 1)) | ((op == Op.NORMAL_MAP) & ~world))
+      self._live_ops(
+        material, (op == Op.OBJECT) | (op == Op.GENERATED) | ((op == Op.NORMAL) & (sub == 1)) | ((op == Op.NORMAL_MAP) & ~world)
+      )
     )
 
   def tangent_sets(self, material: int | None = None) -> frozenset[int]:

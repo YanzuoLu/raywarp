@@ -20,6 +20,7 @@ from raywarp.scene.model.lights import Light
 from raywarp.scene.model.mesh_update import MeshUpdate
 from raywarp.scene.model.shader_graph import ENUMS, Binding, GraphBuilder, Op
 from raywarp.scene.model.types import InstanceFlags, LightKind
+from raywarp.scene.model.unsupported import UnsupportedInputError
 
 pytestmark = pytest.mark.slow  # the shading kernels take minutes to compile on the CPU
 
@@ -295,6 +296,52 @@ def test_static_merging_renders_the_object_readers_as_unmerged(device: str) -> N
 
 
 @pytest.mark.parametrize("device", _DEVICES)
+def test_prepared_static_merging_keeps_each_swappable_source_frame(device: str) -> None:
+  """A plain pair that would merge keeps both transforms when each column may show Object."""
+  b, plain, reads = _builder("object")
+  mesh = b.add_mesh(_BOX.astype(np.float32), _FACES)
+  origins = (np.array([-0.7, 0.0, 0.0]), np.array([0.65, 0.0, 0.0]))
+  linears = (np.diag([0.55, 0.7, 0.6]), np.diag([0.65, 0.5, 0.65]))
+  for linear, origin in zip(linears, origins, strict=True):
+    b.add_instance("mesh", mesh=mesh, material=plain, path="/parts", label="same", segment=7, xform=np.c_[linear, origin].astype(np.float32))
+  scene = b.build()
+  per_world = rw.PerWorld(material=["instance.material"])
+  expected = []
+  for merge in (False, True):
+    opts = rw.SceneOptions(merge_static_meshes=merge, prepare_material_swaps=merge)
+    gpu = rw.upload(scene, device=device, options=opts)
+    assert gpu.ninstance == 2 and gpu.instance_stretch is not None
+    with rw.Renderer(gpu, nworld=2, resolution=(_W, _H), settings=_settings(), per_world=per_world) as r:
+      initial = _images(r.render(), 2, device)
+      selected = r.per_world["instance.material"]
+      images = []
+      for i in (1, 0):
+        materials = np.full((2, 2), plain, np.int32)
+        materials[1, i] = reads
+        selected.assign(materials)
+        images.append(_images(r.render(), 2, device))
+        got = images[-1]
+        for name in ("depth", "seg", "position", "normal"):
+          np.testing.assert_array_equal(got[name], initial[name])
+        np.testing.assert_array_equal(got["value"][0], initial["value"][0])
+        world = {name: v[1] for name, v in got.items()}
+        second = world["position"][..., 0] > 0.0
+        own = _hit(world) & (second if i == 1 else ~second)
+        other = _hit(world) & ~own
+        assert own.any() and other.any()
+        np.testing.assert_allclose(world["value"][own], _object(world, linears[i], origins[i])[own], atol=1e-5, rtol=0.0)
+        np.testing.assert_array_equal(world["value"][other], initial["value"][1][other])
+      selected.assign(np.full((2, 2), plain, np.int32))
+      np.testing.assert_array_equal(_images(r.render(), 2, device)["value"], initial["value"])
+      if not merge:
+        expected = images
+      else:
+        for actual, independent in zip(images, expected, strict=True):
+          for name in actual:
+            np.testing.assert_array_equal(actual[name], independent[name])
+
+
+@pytest.mark.parametrize("device", _DEVICES)
 def test_an_instance_given_an_object_reader_per_world_reads_its_copy_stretch(device: str) -> None:
   """The stretched box shows the plain material; world 1 gives it the reader: the copy's stretch
   is there for it (any material may be given to any instance)."""
@@ -330,6 +377,14 @@ def test_register_mesh_keeps_the_maps_and_starts_the_new_instances_at_the_identi
   with rw.Renderer(rw.upload(b.build(), device=device), nworld=1, resolution=(_W, _H), settings=_settings(), per_world=per_world) as r:
     _write(a, offset)(r)
     first = _images(r.render(), 1, device)
+    scene_before = r.scene
+    with pytest.raises(UnsupportedInputError, match="instance_stretch") as bad:
+      r.register_mesh(
+        MeshUpdate(7, grid, triangles=np.array([[0, 1, 2]], np.int32)),
+        materials=[reads], owner=70, pose=np.diag([1.0, 1.0, 0.0, 1.0]).astype(np.float32),
+      )
+    assert bad.value.instance == f"d70_m{reads}" and r.scene is scene_before
+    np.testing.assert_array_equal(_images(r.render(), 1, device)["value"], first["value"])
     r.register_mesh(MeshUpdate(7, grid * 0.1, triangles=np.array([[0, 1, 2]], np.int32), material=np.zeros(1, np.int32)), materials=[plain], owner=70, pose=np.eye(4, dtype=np.float32))
     np.testing.assert_allclose(r.per_world.columns("instance.object_to_baked", "/box").numpy()[0, 0], a, rtol=1e-6)
     np.testing.assert_allclose(r.per_world.columns("instance.object_to_baked_offset", "/box").numpy()[0, 0], offset, rtol=1e-6)
@@ -343,6 +398,32 @@ def test_register_mesh_keeps_the_maps_and_starts_the_new_instances_at_the_identi
   np.testing.assert_allclose(first["value"][0][hit], _object({k: v[0] for k, v in first.items()}, *_MAPS["stretched"])[hit], atol=2e-4)
   box = hit & np.all(first["seg"][0] == again["seg"][0], axis=-1)
   np.testing.assert_allclose(again["value"][0][box], first["value"][0][box], atol=1e-6)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_register_mesh_moves_the_overrides_of_a_merged_row_not_onto_the_new_asset(device: str) -> None:
+  b, plain, alternate = _builder(None)
+  mesh = b.add_mesh(_BOX.astype(np.float32), _FACES)
+  for t in (-0.7, 0.7):
+    b.add_instance("mesh", mesh=mesh, material=plain, path="/part", label="part", segment=4,
+                   xform=np.c_[np.eye(3) * 0.5, [t, 0.0, 0.0]].astype(np.float32))
+  update = MeshUpdate(0, _BOX.astype(np.float32), triangles=_FACES)
+  dynamic = b.add_dynamic_mesh(0, update, materials=[plain])
+  b.add_instance("mesh", mesh=dynamic[plain], material=plain, path="d0_m0")
+  gpu = rw.upload(b.build(), device=device, options=rw.SceneOptions(merge_static_meshes=True, prepare_material_swaps=True))
+  assert gpu.ninstance == 2  # the library has a graph, but none reads a source frame
+  per_world = rw.PerWorld(material=["instance.material", "instance.color"], object_to_baked=["/part", "d*"])
+  with rw.Renderer(gpu, nworld=1, resolution=(_W, _H), settings=_settings(), per_world=per_world) as r:
+    r.per_world["instance.material"].assign([[plain, alternate]])
+    r.per_world["instance.color"].assign([[[0.1, 0.2, 0.3, 1.0], [0.4, 0.5, 0.6, 1.0]]])
+    r.per_world.columns("instance.object_to_baked_offset", "/part").assign([[[1.0, 2.0, 3.0]]])
+    r.register_mesh(MeshUpdate(1, update.positions, triangles=update.triangles), materials=[plain], owner=1, pose=np.eye(4, dtype=np.float32))
+    assert r.scene.ninstance == 3
+    np.testing.assert_array_equal(r.per_world["instance.material"].numpy(), [[plain, plain, alternate]])
+    colors = r.per_world["instance.color"].numpy()[0, :, :3]
+    np.testing.assert_allclose(colors[[0, 2]], [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]], rtol=1e-6)
+    np.testing.assert_array_equal(r.per_world.columns("instance.object_to_baked_offset", "/part").numpy(), [[[1.0, 2.0, 3.0]]])
+    np.testing.assert_array_equal(r.per_world.columns("instance.object_to_baked_offset", "d1_m0").numpy(), [[[0.0, 0.0, 0.0]]])
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="a captured graph")
