@@ -180,6 +180,35 @@ def test_mesh_exact_tie_uses_original_face(device: str, leaf_size: int) -> None:
       _same_hit(row, alone[1 if want == 0 else 2])
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_third_exact_mesh_candidate_and_culling(device: str) -> None:
+  """A third face can win an exact tie, but a back face never displaces either front face."""
+  if device != "cpu" and not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+  back = np.array([(-1, -1, 3), (1, -1, 3), (0, 1, 3)], np.float32)
+  front = back[::-1]
+  rows = np.stack([back, front, np.roll(front, -1, axis=0)])
+  mesh = _mesh(rows, None, 4, device)
+  pack = _pack(mesh.id, meshes=True, device=device)
+  face = wp.empty(1, dtype=int, device=device)
+  data = wp.empty(1, dtype=wp.vec4, device=device)
+  for order in (False, True):
+    if order:
+      wp.launch(_swap, dim=1, inputs=[mesh.id, True, 0, 2], device=device)
+      pack.refresh()
+    for cull, winner in ((False, 0), (True, 1)):
+      wp.launch(_mesh_hit, dim=1, inputs=[mesh.id, int(pack.host_addresses[0]), -1, 9.0, cull],
+                outputs=[face, data], device=device)
+      assert int(face.numpy()[0]) == winner
+      chosen = data.numpy()[0].copy()
+      alone = _mesh(rows[winner:winner + 1], None, 4, device)
+      alone_pack = _pack(alone.id, meshes=True, device=device)
+      wp.launch(_mesh_hit, dim=1, inputs=[alone.id, int(alone_pack.host_addresses[0]), -1, 9.0, cull],
+                outputs=[face, data], device=device)
+      assert int(face.numpy()[0]) == 0
+      _same_hit(chosen, data.numpy()[0])
+
+
 def _flex_query(ordered: bool):
   """Exercise the software scene traversal, not just the tie comparator."""
   closest, _any = query.make_trace(types=(int(ShapeType.FLEX),), cull_backfaces=False, ordered=ordered,

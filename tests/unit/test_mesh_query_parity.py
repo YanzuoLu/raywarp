@@ -3,6 +3,7 @@
 group (flex) roots, a full traversal stack (built with a 2-entry stack), and the resumable walk of
 alpha-tested meshes (`nodes.mesh_walk_next`) against the queries on the kept faces alone."""
 
+import json
 from typing import Final
 
 import numpy as np
@@ -120,6 +121,40 @@ def _warps(
   any_out[i] = wp.mesh_query_ray_anyhit(mesh, origin[i], direction[i], _FAR, root)
 
 
+@wp.func_native("""
+const auto ray = mjpbr::woop_ray(d);
+float t, u, v;
+return mjpbr::woop_triangle(ray, o, a, b, c, cull, limit, t, u, v) ? t : -1.0f;
+""")
+def _software_triangle(o: wp.vec3, d: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.vec3, cull: bool, limit: float) -> float: ...
+
+
+@wp.func_native("""
+float t, u, v, sign;
+wp::vec3 n;
+return wp::intersect_ray_tri_woop(o, d, a, b, c, t, u, v, sign, &n) && t >= 0.0f && t < limit ? t : -1.0f;
+""")
+def _warp_triangle(o: wp.vec3, d: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.vec3, limit: float) -> float: ...
+
+
+@wp.kernel(module="unique", enable_backward=False, module_options=_OPTIONS)
+def _all_triangles(
+  origins: wp.array1d[wp.vec3],
+  directions: wp.array1d[wp.vec3],
+  vertices: wp.array2d[wp.vec3],
+  cull: bool,
+  use_warp: bool,
+  distances: wp.array2d[float],
+):
+  """Intersect each original triangle at the full hard limit, with no BVH or winner selection."""
+  i, j = wp.tid()
+  a, b, c = vertices[j, 0], vertices[j, 1], vertices[j, 2]
+  if use_warp:
+    distances[i, j] = _warp_triangle(origins[i], directions[i], a, b, c, _FAR)
+  else:
+    distances[i, j] = _software_triangle(origins[i], directions[i], a, b, c, cull, _FAR)
+
+
 def _soup(rng: np.random.Generator, ntri: int) -> tuple[np.ndarray, np.ndarray]:
   """(3 ntri, 3) vertices, (ntri, 3) indices: random triangles of mixed sizes in the unit cube,
   a few slivers and coplanar pairs (the watertight test's edge cases)."""
@@ -182,21 +217,158 @@ def _same_closest(t: np.ndarray, other: np.ndarray) -> np.ndarray:
   return same & (t > 0)
 
 
+def _diff(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, ...]:
+  return tuple(i - j for i, j in zip(a, b, strict=True))
+
+
+def _cross(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, int, int]:
+  x, y, z = a
+  i, j, k = b
+  return y * k - z * j, z * i - x * k, x * j - y * i
+
+
+def _dot(a: tuple[int, ...], b: tuple[int, ...]) -> int:
+  x, y, z = a
+  i, j, k = b
+  return x * i + y * j + z * k
+
+
+def _integer_rows(values: np.ndarray) -> list[tuple[int, ...]]:
+  """Every finite f32 is an integer multiple of 2**-149. The scaling is exact in f64."""
+  return [tuple(map(int, row)) for row in np.ldexp(values.reshape(-1, 3).astype(np.float64), 149)]
+
+
+def _geometric_minimum(
+  rows: list[tuple[int, ...]], members: np.ndarray, start: np.ndarray, direction: np.ndarray, *, cull: bool
+) -> list[int]:
+  """Enumerate the exact geometric nearest set using integer ray-triangle predicates."""
+  origin, ray = _integer_rows(np.stack((start, direction)))
+  numerator, denominator = int(_FAR), 1
+  selected = []
+  for i, face in enumerate(members):
+    a, b, c = rows[3 * i:3 * i + 3]
+    u_edge, v_edge = _diff(b, a), _diff(c, a)
+    p = _cross(ray, v_edge)
+    det = _dot(u_edge, p)
+    if det == 0 or (cull and det < 0):
+      continue
+    s = _diff(origin, a)
+    q = _cross(s, u_edge)
+    u, v, t = _dot(s, p), _dot(ray, q), _dot(v_edge, q)
+    if det < 0:
+      det, u, v, t = -det, -u, -v, -t
+    if not (u >= 0 and v >= 0 and u + v <= det and 0 <= t < int(_FAR) * det):
+      continue
+    if t * denominator < numerator * det:
+      numerator, denominator = t, det
+      selected = [int(face)]
+    elif t * denominator == numerator * det:
+      selected.append(int(face))
+  return selected
+
+
+def _bits(value: np.float32) -> str:
+  return f"{value.view(np.uint32):08x}"
+
+
+def _single_set(matrix: np.ndarray, members: np.ndarray) -> tuple[np.float32, np.ndarray]:
+  valid = matrix >= 0
+  minimum = matrix[valid].min() if valid.any() else np.float32(-1.0)
+  return minimum, members[valid & (matrix == minimum)]
+
+
+def _normal(point: np.ndarray) -> np.ndarray:
+  a, b, c = point.astype(np.float64)
+  n = np.cross(b - a, c - a)
+  return n / np.linalg.norm(n)
+
+
+def _triangle_batch(start: np.ndarray, direction: np.ndarray, vertices: wp.array2d, *, cull: bool, use_warp: bool):
+  result = wp.empty((len(start), vertices.shape[0]), dtype=float)
+  wp.launch(_all_triangles, dim=result.shape, inputs=[wp.array(start, dtype=wp.vec3), wp.array(direction, dtype=wp.vec3),
+                                                    vertices, cull, use_warp], outputs=[result])
+  return result.numpy()
+
+
+def _assert_faces(  # noqa: PLR0913 (the original geometry, rays and query outputs)
+  points: np.ndarray,
+  indices: np.ndarray,
+  members: np.ndarray,
+  start: np.ndarray,
+  directions: np.ndarray,
+  ours: tuple[np.ndarray, ...],
+  warp: tuple[np.ndarray, ...],
+  *,
+  cull: bool = False,
+  label: str,
+) -> None:
+  """Check exact ties independently of which face either BVH returned."""
+  t, face, normal, _hit = ours
+  wt, wface, wnormal, _whit = warp
+  np.testing.assert_array_equal(face[t < 0], -1)
+  np.testing.assert_array_equal(wface[wt < 0], -1)
+  assert np.isin(face[t >= 0], members).all() and np.isin(wface[wt >= 0], members).all(), label
+  same = (t > 0) & (t.view(np.uint32) == wt.view(np.uint32))
+  same_face = face == wface
+  np.testing.assert_allclose(normal[same & same_face], wnormal[same & same_face], atol=1e-6)
+  vertices = points[indices[members]]
+  device_vertices = wp.array(vertices, dtype=wp.vec3)
+  integer_rows = _integer_rows(vertices)
+  soup_start, soup_end = len(indices) // 20, len(indices) // 10
+  for section in range(0, len(start), 128):
+    end = min(section + 128, len(start))
+    singles = _triangle_batch(start[section:end], directions[section:end], device_vertices, cull=cull, use_warp=False)
+    minima = np.where(singles >= 0, singles, np.inf).min(axis=1)
+    tied = ((singles >= 0) & (singles == minima[:, None])).sum(axis=1) > 1
+    relevant = (t[section:end] > 0) & (~same_face[section:end] | tied)
+    for local in np.flatnonzero(relevant):
+      i = int(section + local)
+      d, candidates = _single_set(singles[local], members)
+      a, b = int(face[i]), int(wface[i])
+      detail = {
+        "case": label, "ray": i, "origin": start[i].tolist(), "direction": directions[i].tolist(),
+        "selected": [a, b], "normals": [normal[i].tolist(), wnormal[i].tolist()],
+        "bits": [_bits(t[i]), _bits(wt[i])], "single_bits": _bits(d), "single_faces": candidates.tolist(),
+        "cull": cull, "geometry": None, "comparison": "software_order",
+      }
+      if a != b:
+        geometric = _geometric_minimum(integer_rows, members, start[i], directions[i], cull=cull)
+        detail["geometry"] = geometric
+        detail["comparison"] = "exact" if same[i] else "rounding"
+        print("PARITY_FACE", json.dumps(detail))
+        assert a in geometric and b in geometric, detail
+        assert soup_start <= a < soup_end and soup_start <= b < soup_end, detail
+        np.testing.assert_allclose(normal[i], _normal(points[indices[a]]), atol=1e-6, err_msg=str(detail))
+        np.testing.assert_allclose(wnormal[i], _normal(points[indices[b]]), atol=1e-6, err_msg=str(detail))
+      assert len(candidates) and _bits(t[i]) == _bits(d) and a == int(candidates.min()), detail
+      if a == b or not same[i] or b in candidates:
+        continue
+      # A CUDA same-bit result need not have come from the same triangle arithmetic. The
+      # exact geometric checks above still apply, as do the unmodified raw distance checks.
+      assert device_vertices.device.is_cuda, detail
+      warp_rows = _triangle_batch(start[i:i + 1], directions[i:i + 1], device_vertices, cull=False, use_warp=True)
+      warp_d, warp_candidates = _single_set(warp_rows[0], members)
+      detail.update(warp_single_bits=_bits(warp_d), warp_single_faces=warp_candidates.tolist(), comparison="rounding")
+      print("PARITY_ROUNDING", json.dumps(detail))
+      assert _bits(wt[i]) == _bits(warp_d) and b in warp_candidates, detail
+
+
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_closest_and_any_hit_match_warps(device: str, seed: int) -> None:
-  """Same t (bit for bit), face and normal as `mesh_query_ray`, same any hit as its any-hit
-  query, on random triangle soups."""
+  """Preserve distance and any-hit parity, and check exact tie winners against the input."""
   rng = np.random.default_rng(seed)
+  points, indices = _soup(rng, 3000)
+  start, directions = _rays(rng, 4096)
   with wp.ScopedDevice(device):
-    mesh = _mesh(*_soup(rng, 3000))
-    (t, face, normal, hit), (wt, wface, wnormal, whit) = _query(mesh, *_rays(rng, 4096))
-  assert (t > 0).mean() > 0.3  # most rays meet the soup
-  same = _same_closest(t, wt)
-  np.testing.assert_array_equal(face[same], wface[same])
-  np.testing.assert_allclose(normal[same], wnormal[same], atol=1e-6)
-  np.testing.assert_array_equal(hit, whit)
-  np.testing.assert_array_equal(hit, t > 0)
+    ours, warp = _query(_mesh(points, indices), start, directions)
+    t, _, _, hit = ours
+    wt, _, _, whit = warp
+    assert (t > 0).mean() > 0.3  # most rays meet the soup
+    _same_closest(t, wt)
+    np.testing.assert_array_equal(hit, whit)
+    np.testing.assert_array_equal(hit, t > 0)
+    _assert_faces(points, indices, np.arange(len(indices)), start, directions, ours, warp, label=f"seed {seed}")
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -209,11 +381,18 @@ def test_culling_is_the_closest_front_face(device: str) -> None:
   front = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]) @ direction < 0.0
   with wp.ScopedDevice(device):
     start, d = _rays(rng, 4096, direction)
-    (t, face, _, _), _ = _query(_mesh(points, indices), start, d, cull=True)
-    _, (wt, wface, _, _) = _query(_mesh(points, indices[front]), start, d)
-  assert (t > 0).mean() > 0.3
-  same = _same_closest(t, wt)
-  np.testing.assert_array_equal(face[same], np.flatnonzero(front)[wface[same]])
+    ours, _ = _query(_mesh(points, indices), start, d, cull=True)
+    _, (wt, wface, wnormal, whit) = _query(_mesh(points, indices[front]), start, d)
+    t = ours[0]
+    assert (t > 0).mean() > 0.3
+    _same_closest(t, wt)
+    members = np.flatnonzero(front)
+    on_face = wt >= 0.0
+    np.testing.assert_array_equal(wface[~on_face], -1)
+    assert ((wface[on_face] >= 0) & (wface[on_face] < len(members))).all()
+    original = np.full_like(wface, -1)
+    original[on_face] = members[wface[on_face]]
+    _assert_faces(points, indices, members, start, d, ours, (wt, original, wnormal, whit), cull=True, label="front faces")
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -229,13 +408,16 @@ def test_group_roots_query_their_group_only(device: str) -> None:
     wp.launch(_group_roots, dim=3, inputs=[mesh.id], outputs=[roots])
     start, d = _rays(rng, 2048)
     for g, root in enumerate(roots.numpy()):
-      (t, face, _, hit), (wt, wface, _, whit) = _query(mesh, start, d, root=int(root))
+      ours, warp = _query(mesh, start, d, root=int(root))
+      t, _, _, hit = ours
+      wt, _, _, whit = warp
       np.testing.assert_array_equal(t, wt)
-      np.testing.assert_array_equal(face, wface)
       np.testing.assert_array_equal(hit, whit)
-      assert np.all(groups[face[t > 0]] == g)
-      (alone, _, _, _), _ = _query(_mesh(points, indices[groups == g]), start, d)
+      np.testing.assert_array_equal(hit, t > 0)
+      members = np.flatnonzero(groups == g)
+      (alone, _, _, _), _ = _query(_mesh(points, indices[members]), start, d)
       _same_closest(t, alone)
+      _assert_faces(points, indices, members, start, d, ours, warp, label=f"group {g}")
 
 
 @wp.kernel(module="unique", enable_backward=False)
