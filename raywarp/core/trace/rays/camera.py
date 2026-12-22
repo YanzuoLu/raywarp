@@ -477,9 +477,65 @@ class Pixel:
   lens_key: wp.uint32
 
 
+@wp.func(inline=True)
+def radial_focus(projection: wp.int32) -> bool:
+  """Wide-angle lenses focus along each ray, not on a common axial plane."""
+  return (
+    projection == wp.static(int(ProjectionType.FISHEYE))
+    or projection == wp.static(int(ProjectionType.FTHETA))
+    or projection == wp.static(int(ProjectionType.DOUBLE_SPHERE))
+  )
+
+
+@wp.func
+def thin_lens_offset(
+  # In:
+  pix: Pixel,
+  ray_dir_cam: wp.vec3,
+  subdiv: wp.int32,
+  sx: wp.int32,
+  sy: wp.int32,
+) -> tuple[wp.vec3, wp.vec3]:
+  """Camera-space aperture offset for the actual primary sample, reused by its differential rays.
+
+  The two terms preserve the addition order to a wide-angle ray's base origin. Its aperture
+  basis is fixed by the primary direction, not the neighbour's. Planar projections use one term.
+  """
+  temporal_key = wp.uint32(0)
+  if pix.jitter[0] != 0.0 or pix.jitter[1] != 0.0:
+    jx_q = wp.uint32(wp.int32(wp.round((pix.jitter[0] + 0.5) * 4096.0)))
+    jy_q = wp.uint32(wp.int32(wp.round((pix.jitter[1] + 0.5) * 4096.0)))
+    temporal_key = (jx_q * _CMJ_S0) ^ (jy_q * _CMJ_S1)
+  uv = _keyed_lens_sample_uv(pix.px, pix.py, subdiv, sx, sy, temporal_key, pix.lens_key)
+  disk = aperture_point(pix.lens, uv[0], uv[1]) * pix.lens.aperture_radius
+  if radial_focus(pix.lens.projection):
+    up = wp.vec3(0.0, 0.0, 1.0)
+    if wp.abs(ray_dir_cam[2]) >= 0.999:
+      up = wp.vec3(1.0, 0.0, 0.0)
+    tx = wp.normalize(wp.cross(up, ray_dir_cam))
+    ty = wp.cross(ray_dir_cam, tx)
+    return tx * disk[0], ty * disk[1]
+  return wp.vec3(disk[0], disk[1], 0.0), wp.vec3(0.0)
+
+
+@wp.func
+def focus_at_aperture(
+  pix: Pixel, ray_dir_cam: wp.vec3, ray_offset_cam: wp.vec3, aperture_u: wp.vec3, aperture_v: wp.vec3
+) -> tuple[wp.vec3, wp.vec3]:
+  """Aim one unperturbed ray through the supplied aperture towards its own focal point."""
+  focus_z = wp.max(pix.lens.focus_distance, 1.0e-4)
+  if radial_focus(pix.lens.projection):
+    p_focus = ray_offset_cam + ray_dir_cam * focus_z
+    new_offset = ray_offset_cam + aperture_u + aperture_v
+    return wp.normalize(p_focus - new_offset), new_offset
+  t_focus = focus_z / wp.max(-ray_dir_cam[2], wp.static(_MIN_FORWARD))
+  p_focus = ray_offset_cam + ray_dir_cam * t_focus
+  new_offset = ray_offset_cam + aperture_u
+  return wp.normalize(p_focus - new_offset), new_offset
+
+
 @wp.func
 def thin_lens_ray(
-  # In:
   pix: Pixel,
   ray_dir_cam: wp.vec3,
   ray_offset_cam: wp.vec3,
@@ -487,46 +543,11 @@ def thin_lens_ray(
   sx: wp.int32,
   sy: wp.int32,
 ) -> tuple[wp.vec3, wp.vec3]:
-  """Perturbs a camera-frame ray `(ray_dir_cam, ray_offset_cam)` across a thin-lens aperture of
-  radius `pix.lens.aperture_radius` (a disk or a blade polygon, `aperture_point`) focused at
-  `pix.lens.focus_distance`, at the aperture sample of key `pix.lens_key` (`_keyed_lens_sample_uv`).
-
-  The perturbed ray leaves the aperture point beside the ray's origin and passes through the
-  ray's point on the focal plane z = -focus_distance: a pinhole ray's, or an orthographic pixel's
-  parallel ray's (Blender's orthographic camera), whose near plane then cuts the tilted ray. Wide
-  angle rays (fisheye, f-theta, double sphere) focus at that distance along themselves, the
-  aperture across them.
-
-  Zero cost when `pix.lens.aperture_radius <= 0.0` (returns inputs unchanged).
-  """
-  aperture = pix.lens.aperture_radius
-  if aperture <= 0.0:
+  """Perturb a camera-frame ray through a keyed aperture; a closed aperture leaves it unchanged."""
+  if pix.lens.aperture_radius <= 0.0:
     return ray_dir_cam, ray_offset_cam
-  temporal_key = wp.uint32(0)
-  if pix.jitter[0] != 0.0 or pix.jitter[1] != 0.0:
-    jx_q = wp.uint32(wp.int32(wp.round((pix.jitter[0] + 0.5) * 4096.0)))
-    jy_q = wp.uint32(wp.int32(wp.round((pix.jitter[1] + 0.5) * 4096.0)))
-    temporal_key = (jx_q * _CMJ_S0) ^ (jy_q * _CMJ_S1)
-  uv = _keyed_lens_sample_uv(pix.px, pix.py, subdiv, sx, sy, temporal_key, pix.lens_key)
-  disk = aperture_point(pix.lens, uv[0], uv[1]) * aperture
-  focus_z = wp.max(pix.lens.focus_distance, 1.0e-4)
-  if (
-    pix.lens.projection == wp.static(int(ProjectionType.FISHEYE))
-    or pix.lens.projection == wp.static(int(ProjectionType.FTHETA))
-    or pix.lens.projection == wp.static(int(ProjectionType.DOUBLE_SPHERE))
-  ):
-    p_focus = ray_offset_cam + ray_dir_cam * focus_z
-    up = wp.vec3(0.0, 0.0, 1.0)
-    if wp.abs(ray_dir_cam[2]) >= 0.999:
-      up = wp.vec3(1.0, 0.0, 0.0)
-    tx = wp.normalize(wp.cross(up, ray_dir_cam))
-    ty = wp.cross(ray_dir_cam, tx)
-    new_offset = ray_offset_cam + tx * disk[0] + ty * disk[1]
-    return wp.normalize(p_focus - new_offset), new_offset
-  t_focus = focus_z / wp.max(-ray_dir_cam[2], wp.static(_MIN_FORWARD))
-  p_focus = ray_offset_cam + ray_dir_cam * t_focus
-  new_offset = ray_offset_cam + wp.vec3(disk[0], disk[1], 0.0)
-  return wp.normalize(p_focus - new_offset), new_offset
+  aperture_u, aperture_v = thin_lens_offset(pix, ray_dir_cam, subdiv, sx, sy)
+  return focus_at_aperture(pix, ray_dir_cam, ray_offset_cam, aperture_u, aperture_v)
 
 
 @wp.func
@@ -1042,6 +1063,7 @@ def fisheye_frame_ray(
   subdiv: wp.int32,
   sx: wp.int32,
   sy: wp.int32,
+  shift_x: wp.int32 = 0,
 ) -> tuple[wp.vec3, bool]:
   """(camera-frame direction, valid) of the fisheye ray through sub-pixel cell (sx, sy) (as
   `camera_frame_ray`): the cell centre's distorted angle and azimuth (`fisheye_window`) through
@@ -1052,7 +1074,7 @@ def fisheye_frame_ray(
   if subdiv <= 1:
     jx += pix.jitter[0]
     jy += pix.jitter[1]
-  u = (wp.float32(pix.px * subdiv + sx) + jx) / wp.float32(pix.width * subdiv)
+  u = (wp.float32((pix.px + shift_x) * subdiv + sx) + jx) / wp.float32(pix.width * subdiv)
   v = (wp.float32(pix.py * subdiv + sy) + jy) / wp.float32(pix.height * subdiv)
   x = window[0] + (window[1] - window[0]) * u
   y = window[2] + (window[3] - window[2]) * v
@@ -1223,6 +1245,7 @@ def ftheta_frame_ray(
   subdiv: wp.int32,
   sx: wp.int32,
   sy: wp.int32,
+  shift_x: wp.int32 = 0,
 ) -> tuple[wp.vec3, bool]:
   """`(camera-frame direction, valid)` of a 6th-order f-theta ray through cell `(sx, sy)`."""
   window = fisheye_window(pix)
@@ -1230,7 +1253,7 @@ def ftheta_frame_ray(
   if subdiv <= 1:
     jx += pix.jitter[0]
     jy += pix.jitter[1]
-  u = (wp.float32(pix.px * subdiv + sx) + jx) / wp.float32(pix.width * subdiv)
+  u = (wp.float32((pix.px + shift_x) * subdiv + sx) + jx) / wp.float32(pix.width * subdiv)
   v = (wp.float32(pix.py * subdiv + sy) + jy) / wp.float32(pix.height * subdiv)
   x_img = window[0] + (window[1] - window[0]) * u
   y_img_up = window[2] + (window[3] - window[2]) * v
@@ -1320,6 +1343,7 @@ def double_sphere_frame_ray(
   subdiv: wp.int32,
   sx: wp.int32,
   sy: wp.int32,
+  shift_x: wp.int32 = 0,
 ) -> tuple[wp.vec3, bool]:
   """`(camera-frame unit direction, valid)` of a closed-form Double Sphere ray (Usenko et al. 2018,
   zero Newton iterations) through sub-pixel cell `(sx, sy)`."""
@@ -1332,7 +1356,7 @@ def double_sphere_frame_ray(
   if subdiv <= 1:
     jx += pix.jitter[0]
     jy += pix.jitter[1]
-  u = (wp.float32(pix.px * subdiv + sx) + jx) / wp.float32(pix.width * subdiv)
+  u = (wp.float32((pix.px + shift_x) * subdiv + sx) + jx) / wp.float32(pix.width * subdiv)
   v = (wp.float32(pix.py * subdiv + sy) + jy) / wp.float32(pix.height * subdiv)
   mx = window[0] + (window[1] - window[0]) * u
   my = window[2] + (window[3] - window[2]) * v
@@ -1500,12 +1524,14 @@ def camera_frame_ray(
   subdiv: wp.int32,
   sx: wp.int32,
   sy: wp.int32,
+  shift_x: wp.int32 = 0,
 ) -> tuple[wp.vec3, wp.vec3]:
   """(direction, origin offset) in the camera frame of the ray through sub-pixel cell (sx, sy).
 
   The pixel is divided into subdiv × subdiv cells; the ray goes through the centre of cell
   (sx, sy), so subdiv 1 and (0, 0) give the pixel centre (and (1, 0) the next pixel's). No lens
-  distortion (`distorted_frame_ray`).
+  distortion (`distorted_frame_ray`). `shift_x` moves the raster point in whole pixels without
+  changing the actual cell and its jittered sample.
   """
   lens = pix.lens
   znear = image_plane(lens)
@@ -1518,12 +1544,12 @@ def camera_frame_ray(
         pix.intrinsics,
         pix.width,
         pix.height,
-        pix.px + sx,
+        pix.px + sx + shift_x,
         pix.py + sy,
         znear,
       )
     window = camera_window(lens.projection, pix.fovy, lens.sensorsize, pix.intrinsics, pix.width, pix.height, znear)
-    u = (wp.float32(pix.px + sx) + 0.5 + pix.jitter[0]) / wp.float32(pix.width)
+    u = (wp.float32(pix.px + sx + shift_x) + 0.5 + pix.jitter[0]) / wp.float32(pix.width)
     v = (wp.float32(pix.py + sy) + 0.5 + pix.jitter[1]) / wp.float32(pix.height)
     x = window[0] + (window[1] - window[0]) * u
     y = window[2] + (window[3] - window[2]) * v
@@ -1534,7 +1560,7 @@ def camera_frame_ray(
   img_h = pix.height * subdiv
   window = camera_window(lens.projection, pix.fovy, lens.sensorsize, pix.intrinsics, img_w, img_h, znear)
   jx, jy = _sample_offset(pix.px, pix.py, subdiv, sx, sy)
-  u = (wp.float32(pix.px * subdiv + sx) + jx) / wp.float32(img_w)
+  u = (wp.float32((pix.px + shift_x) * subdiv + sx) + jx) / wp.float32(img_w)
   v = (wp.float32(pix.py * subdiv + sy) + jy) / wp.float32(img_h)
   x = window[0] + (window[1] - window[0]) * u
   y = window[2] + (window[3] - window[2]) * v
@@ -1550,10 +1576,11 @@ def opencv_frame_ray(
   subdiv: wp.int32,
   sx: wp.int32,
   sy: wp.int32,
+  shift_x: wp.int32 = 0,
 ) -> tuple[wp.vec3, wp.vec3, bool]:
   """Single-projection perspective + OpenCV `undistort_valid` camera-frame ray (zero wide-angle
   fisheye / f-theta / double-sphere code), returning `(direction, offset, valid)`."""
-  direction, offset = camera_frame_ray(pix, subdiv, sx, sy)
+  direction, offset = camera_frame_ray(pix, subdiv, sx, sy, shift_x)
   if pix.lens.projection == wp.static(int(ProjectionType.ORTHOGRAPHIC)) or wp.length_sq(pix.distortion) == 0.0:
     return direction, offset, True
   inv_z = -1.0 / direction[2]
@@ -1570,27 +1597,21 @@ def distorted_frame_ray_valid(
   subdiv: wp.int32,
   sx: wp.int32,
   sy: wp.int32,
+  shift_x: wp.int32 = 0,
 ) -> tuple[wp.vec3, wp.vec3, bool]:
   """`(direction, offset, valid)` of `camera_frame_ray` through the camera's lens model: a
   fisheye's (`fisheye_frame_ray`), an f-theta polynomial's (`ftheta_frame_ray`), a closed-form
   Double Sphere's (`double_sphere_frame_ray`), or a perspective camera's OpenCV distortion."""
   if pix.lens.projection == wp.static(int(ProjectionType.DOUBLE_SPHERE)):
-    ds_direction, ds_valid = double_sphere_frame_ray(pix, subdiv, sx, sy)
+    ds_direction, ds_valid = double_sphere_frame_ray(pix, subdiv, sx, sy, shift_x)
     return ds_direction, wp.vec3(0.0), ds_valid
   if pix.lens.projection == wp.static(int(ProjectionType.FISHEYE)):
-    fisheye_direction, fisheye_valid = fisheye_frame_ray(pix, subdiv, sx, sy)
+    fisheye_direction, fisheye_valid = fisheye_frame_ray(pix, subdiv, sx, sy, shift_x)
     return fisheye_direction, wp.vec3(0.0), fisheye_valid
   if pix.lens.projection == wp.static(int(ProjectionType.FTHETA)):
-    ftheta_direction, ftheta_valid = ftheta_frame_ray(pix, subdiv, sx, sy)
+    ftheta_direction, ftheta_valid = ftheta_frame_ray(pix, subdiv, sx, sy, shift_x)
     return ftheta_direction, wp.vec3(0.0), ftheta_valid
-  direction, offset = camera_frame_ray(pix, subdiv, sx, sy)
-  if pix.lens.projection == wp.static(int(ProjectionType.ORTHOGRAPHIC)) or wp.length_sq(pix.distortion) == 0.0:
-    return direction, offset, True
-  inv_z = -1.0 / direction[2]
-  u, ok = undistort_valid(pix.distortion, direction[0] * inv_z, -direction[1] * inv_z)
-  if not ok:
-    return wp.vec3(0.0, 0.0, -1.0), wp.vec3(0.0, 0.0, 0.0), False
-  return wp.normalize(wp.vec3(u[0], -u[1], -1.0)), offset, True
+  return opencv_frame_ray(pix, subdiv, sx, sy, shift_x)
 
 
 @wp.func

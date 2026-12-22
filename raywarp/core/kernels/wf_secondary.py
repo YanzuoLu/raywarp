@@ -800,7 +800,7 @@ def make_area_primary_emit() -> wp.Kernel:
       spread, width = primary.bundle_cone(cams, pix)
     else:
       ray_origin, direction, max_dist, _axis = pinhole_ray(cams, pix, 1, 0, 0)
-      spread, width = pinhole_cone(cams, pix)
+      spread, width = pinhole_cone(cams, pix, 1, 0, 0)
     seen_dist = wp.dot(pos - ray_origin, direction)
     if seen_dist <= 0.0 or max_dist <= 0.0:
       area_lib.write_sums(launch, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), wp.vec3(0.0), wp.static(area_lib.NONE))

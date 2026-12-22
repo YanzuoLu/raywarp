@@ -363,7 +363,7 @@ def make_shade_primary_fast() -> wp.Kernel:  # noqa: C901, PLR0915 (lean Stage 2
         _clear_direct_shadow_slot(sq, i)
       return
 
-    pixel_spread, pixel_width = eval_pixel_cone(cams, chunk.cam_model, pix)
+    pixel_spread, pixel_width = eval_pixel_cone(cams, chunk.cam_model, pix, sd, rx, ry)
 
     p = env.params
     if n_aa > 1 and sub == 0:
@@ -705,7 +705,7 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
         _clear_direct_shadow_slot(sq, i)
       return
 
-    pixel_spread, pixel_width = eval_pixel_cone(cams, chunk.cam_model, pix)
+    pixel_spread, pixel_width = eval_pixel_cone(cams, chunk.cam_model, pix, sd, rx, ry)
 
     p = env.params
 
@@ -1284,7 +1284,7 @@ def make_shade_center_obs() -> wp.Kernel:
       sss_mask[worldid, c_adr] = _hit_sss_mask(geo, mats.surface_ext, mat_sss_weight, worldid, c_hit)
     if out_on(out.bits, wp.static(OUT_ALBEDO | OUT_NORMAL | OUT_ROUGHNESS | OUT_METALLIC | OUT_EMISSION | OUT_SHADOW)):
       if c_hit.instance_id != -1:
-        pixel_spread, pixel_width = eval_pixel_cone(cams, chunk.cam_model, pix)
+        pixel_spread, pixel_width = eval_pixel_cone(cams, chunk.cam_model, pix, 1, 0, 0)
         c_pt = c_org + c_dir * c_hit.dist
         c_surf, c_normal = eval_surface(
           geo, mats, worldid, c_hit, c_pt, c_dir, pixel_width + pixel_spread * c_hit.dist
