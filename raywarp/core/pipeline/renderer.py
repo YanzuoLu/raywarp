@@ -168,8 +168,8 @@ class _KeptState:
     camera_pose: the free cameras' poses (None: no free camera).
     overrides: declared per-world field -> its table.
     outputs: the output arrays (bound again).
-    masks: declared per-world mask ("instance.visible", "instance.ray_visibility") -> (each
-      instance's column, -1: none; the table).
+    masks: declared per-world column field ("instance.visible", "instance.ray_visibility",
+      "instance.object_to_baked") -> (each instance's column, -1: none; the table).
   """
 
   geometry: list[MeshUpdate]
@@ -1287,8 +1287,8 @@ class Renderer[S](RendererControls[S]):
 
     The renderer is built again over the scene uploaded again with the asset (`GpuScene.source`):
     after the enqueued frames end, it keeps the writable meshes' geometry, the free camera poses,
-    the declared per-world columns (an instance's visibility and ray visibility columns follow
-    the instance; the new instances' start as declared), the settings, the output arrays and the
+    the declared per-world columns (an instance's visibility, ray visibility and object-to-baked
+    columns follow the instance; the new instances' start as declared), the settings, the output arrays and the
     scene's textures (its dynamic texture bank, attached to the new scene); its graphs are recorded
     again and its temporal history restarts. `self.scene` is the new scene.
 
@@ -1347,12 +1347,14 @@ class Renderer[S](RendererControls[S]):
       masks={field: (slot, host_copy(table)) for field, slot, table in self._mask_tables() if table is not None},
     )
 
-  def _mask_tables(self) -> list[tuple[str, np.ndarray, wp.array[int, [int, int]] | None]]:
-    """The per-world masks: (field, each instance's column, the table; None: not declared)."""
+  def _mask_tables(self) -> list[tuple[str, np.ndarray, AnyDeviceArray | None]]:
+    """The per-world columns of declared instances: (field, each instance's column, the table;
+    None: not declared)."""
     t, layout = self._per_world, self.layout
     return [
       ("instance.visible", np.asarray(layout.visible_slot), t.visible),
       ("instance.ray_visibility", np.asarray(layout.ray_visibility_slot), t.ray_visibility),
+      ("instance.object_to_baked", np.asarray(layout.object_to_baked_slot), t.object_to_baked),
     ]
 
   def _restore_state(self, kept: _KeptState) -> None:

@@ -38,6 +38,8 @@ def tables(program: sg.GraphProgram, device: str = "cpu", textures: list[wp.Text
   t.mesh_object_normal_adr = wp.zeros(0, dtype=wp.int32, device=device)
   t.corner_object_normal = wp.zeros(0, dtype=wp.vec3, device=device)
   t.instance_stretch = wp.zeros(0, dtype=wp.mat33, device=device)
+  t.compact_slot = wp.zeros(0, dtype=wp.int32, device=device)
+  t.object_to_baked = wp.zeros((1, 0), dtype=wp.mat33, device=device)
   return t
 
 

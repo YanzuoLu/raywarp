@@ -278,12 +278,12 @@ def _layered(ctx: FrameContext, f: Frame) -> material.LayeredMaterials:
   mats.material_diffuse_roughness = f.material_base_diffuse_roughness
   mats.material_specular_weight = f.material_specular_weight
   mats.material_diffuse_source = tables.diffuse_source if tables.diffuse_source is not None else tables.no_diffuse_source
-  mats.graph = graph_tables(ctx)
+  mats.graph = graph_tables(ctx, f)
   mats.graph_scratch = tables.graph_scratch
   return mats
 
 
-def graph_tables(ctx: FrameContext) -> material.GraphTables:
+def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
   """The frame's node-graph tables (`material.GraphTables`): the scene's (`GpuScene.graph`; empty
   without graphs), sampling the frame's textures (the GpuScene's current arrays, as the carrier's
   own `textures`), with the meshes' own boxes, whether a graph can bump and the meshes' corner
@@ -301,6 +301,7 @@ def graph_tables(ctx: FrameContext) -> material.GraphTables:
   t.mesh_object_normal_adr, t.corner_object_normal = corners.object_normal_adr, corners.object_normal
   stretch = scene.instance_stretch
   t.instance_stretch = stretch if stretch is not None else no_corner_frames(str(wp.get_device(scene.device))).instance_stretch
+  t.compact_slot, t.object_to_baked = ctx.tables.object_to_baked_slot, f.instance_object_to_baked
   return t
 
 

@@ -1054,7 +1054,7 @@ def build_wavefront_structs(  # noqa: PLR0915 (populates all Wavefront frame str
   mats.material_diffuse_source = tables.diffuse_source if tables.diffuse_source is not None else tables.no_diffuse_source
   mats.material_shading = tables.material_shading
   mats.surface_ext = tables.surface_ext if tables.surface_ext is not None else tables.no_surface_ext
-  mats.graph = frame_structs.graph_tables(ctx)
+  mats.graph = frame_structs.graph_tables(ctx, frame)
   mats.graph_scratch = tables.graph_scratch
 
   lit = frame_structs.lights_struct(ctx, ctx.light_grid)

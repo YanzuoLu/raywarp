@@ -301,10 +301,11 @@ class GraphTables:
   material's graph can bump (`GraphProgram.has_bump`; run-time data, no kernel key), and the
   meshes' corner tangent frames a tangent space reads (`gpu_scene.CornerFrames`, empty when none
   is read): per mesh the first corner row of its UV set 0 / 1 tangents and of its object-space
-  normals (-1: none), corner c of face f at that row + 3 f + c; and `instance_stretch`, (ninstance,)
-  the linear map of each instance's mesh copy (`upload/meshes.BakedStretches`; empty when unused:
-  the identity), which carries such a frame from the source object to the mesh
-  (`graph.object_linear`)."""
+  normals (-1: none), corner c of face f at that row + 3 f + c; and what carries such a frame from
+  an instance's source object to its mesh (`graph.object_linear`): `instance_stretch`, (ninstance,)
+  the linear map of the instance's mesh copy (`upload/meshes.BakedStretches`), `compact_slot`,
+  (ninstance,) the instance's column in the (1 or nworld, nbaked) `object_to_baked` table
+  ("instance.object_to_baked", `PerWorld.object_to_baked`), each empty when unused (the identity)."""
 
   code: wp.array2d[wp.int32]
   args: wp.array1d[wp.int32]
@@ -325,6 +326,8 @@ class GraphTables:
   mesh_object_normal_adr: wp.array1d[int]
   corner_object_normal: wp.array1d[wp.vec3]
   instance_stretch: wp.array1d[wp.mat33]
+  compact_slot: wp.array1d[int]
+  object_to_baked: wp.array2d[wp.mat33]
 
 
 @wp.struct

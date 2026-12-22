@@ -1,8 +1,8 @@
 """Rendering a tangent-space Normal Map node on meshes with corner tangent layers
 (`gpu_scene.CornerFrames`): every hit takes the normal the reference forms from the mesh's
 object-space tangent, bitangent sign and normal of the UV set the node names through the inverse
-transpose of the source object's map (a stretched, sheared or mirrored instance's mesh copy
-included), a mesh without that set keeps its shading
+transpose of the source object's map (a stretched, sheared or mirrored instance's mesh copy and a
+declared per-world object-to-baked matrix included), a mesh without that set keeps its shading
 normal (no other set stands in, the upload reports it), and the map changes neither depth nor ids."""
 
 from __future__ import annotations
@@ -163,3 +163,37 @@ def test_a_missing_set_keeps_the_shading_normal_and_is_reported(device: str) -> 
   np.testing.assert_array_equal(got["normal"], plain["normal"])
   assert scene.report.approximated["graph.normal_map.no_tangents(uv1)"] == 1
 
+
+_BAKED = (np.array([[1.2, 0.3, 0.0], [0.0, 0.8, 0.0], [0.1, 0.0, 1.0]]), np.diag([-1.0, 1.0, 1.0]))
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_each_world_reads_its_object_to_baked_matrix(device: str) -> None:
+  """Two worlds of one declared instance, each its own matrix A (written as NumPy, one world's row
+  broadcast first), against the reference through the pose times A; an undeclared or unmatched
+  request raises."""
+  scene = _scene(uv_set=0)
+  per_world = rw.PerWorld(object_to_baked=["/quad"])
+  with rw.Renderer(rw.upload(scene, device=device), nworld=2, resolution=(_W, _H), settings=_settings(), per_world=per_world) as r:
+    view = r.per_world.columns("instance.object_to_baked", "/quad")
+    assert view.shape == (2, 1)
+    np.testing.assert_array_equal(view.numpy(), np.broadcast_to(np.eye(3, dtype=np.float32), (2, 1, 3, 3)))
+    identity = _images(r.render(), 2)
+    view.assign(_BAKED[0].reshape(1, 1, 3, 3))  # one row: every world's
+    np.testing.assert_allclose(view.numpy(), np.broadcast_to(_BAKED[0], (2, 1, 3, 3)), atol=1e-7)
+    view.assign(np.stack(_BAKED)[:, None])
+    got = _images(r.render(), 2)
+    with pytest.raises(ValueError, match="no instance|matches nothing|not declared|matching"):
+      r.per_world.columns("instance.object_to_baked", "/nothing")
+  for w in range(2):
+    np.testing.assert_array_equal(got["depth"][w], identity["depth"][w])
+    want = _want(0, baked=_BAKED[w])
+    assert _angles({k: v[w] for k, v in got.items()}, want).max() < 0.05
+    assert _angles({k: v[w] for k, v in identity.items()}, want).min() > 1.0
+
+
+def test_an_undeclared_object_to_baked_request_says_what_to_declare() -> None:
+  scene = _scene(uv_set=0)
+  with rw.Renderer(rw.upload(scene, device="cpu"), nworld=1, resolution=(_W, _H), settings=_settings()) as r:
+    with pytest.raises(ValueError, match="object_to_baked"):
+      r.per_world.columns("instance.object_to_baked", "/quad")

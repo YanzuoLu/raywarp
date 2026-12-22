@@ -25,7 +25,9 @@ software traversal skips a hidden primitive; OptiX gives a hidden per-world inst
 tests a shared one in an any-hit / intersection program). Nor does a declared per-world ray
 visibility (`PerWorld.ray_visibility`): the declared instances get a column of the (nworld, nray)
 "instance.ray_visibility" table (`Layout.ray_visibility_slot`), whose `RayVisibility` bits the
-software traversal tests per world and ray kind where rays meet them (`trace.ray_visible`).
+software traversal tests per world and ray kind where rays meet them (`trace.ray_visible`). Nor does
+a declared per-world object-to-baked matrix (`PerWorld.object_to_baked`): a column of the (nworld,
+nbaked) "instance.object_to_baked" table (`Layout.object_to_baked_slot`), which shading reads.
 
 Pose layouts (`Layout.compact`): bindings that write poses into Renderer buffers
 (`Binding.writes_poses`: host scenes, Newton) get compact (nworld, ncolumn) buffers of the per-world
@@ -66,11 +68,12 @@ GEOMETRY_FIELDS: Final = {
   "mesh": ("instance.mesh",),
   "visible": ("instance.visible",),
   "ray_visibility": ("instance.ray_visibility",),
+  "object_to_baked": ("instance.object_to_baked",),
 }
 FIELD_GROUP: Final = {field: group for group, fields in GEOMETRY_FIELDS.items() for field in fields}
-# The geometry groups that are per-world masks of shared or per-world instances alike (a column per
-# declared instance: `Layout.visible_slot`, `Layout.ray_visibility_slot`).
-_MASKS: Final = frozenset({"visible", "ray_visibility"})
+# The geometry groups that are per-world columns of shared or per-world instances alike (a column per
+# declared instance in their own table), and each one's column of an instance in it (`Layout`).
+_MASKS: Final = {"visible": "visible_slot", "ray_visibility": "ray_visibility_slot", "object_to_baked": "object_to_baked_slot"}
 # Short names of PerWorld.material entries that are instance tables.
 _INSTANCE_APPEARANCE: Final = frozenset({"color", "shading"})
 # The RGBA color tables (`PerWorld.alpha`: whether their alpha varies per world).
@@ -98,7 +101,8 @@ class PerWorld:
   get per-world poses / sizes / meshes and leave the shared scenery (one tree entry per world each);
   `Renderer.per_world.columns("instance.pos", pattern)` etc. then give their per-world values.
   Visibility (`visible`, `ray_visibility`) keeps shared instances shared: a per-world mask tested
-  where rays meet them. Appearance fields take field names and never affect sharing.
+  where rays meet them; so does `object_to_baked`, which shading reads. Appearance fields take field
+  names and never affect sharing.
 
   Attributes:
     pose: instances posed per world ("instance.pos" / "instance.rot"; static instances only:
@@ -139,6 +143,10 @@ class PerWorld:
       `InstanceFlags.PRIMARY_VISIBLE`: camera rays, no `InstanceFlags.CAST_SHADOW`: shadow rays);
       a written value replaces those flags. "instance.visible" still hides the instance from every
       ray. Traced by the software traversal only.
+    object_to_baked: instances whose mesh was baked from their source object by a linear map
+      A ("instance.object_to_baked": mat33, mesh = A object; the identity until written; they stay
+      in the shared scenery): what a node graph's object-space tangent frame is carried through
+      before the instance's transform (`GraphTables.object_to_baked`). It changes no geometry.
   """
 
   pose: Sequence[Pattern] = ()
@@ -152,6 +160,7 @@ class PerWorld:
   camera: Sequence[str] = ()
   env: Sequence[str] = ()
   ray_visibility: Sequence[Pattern] = ()
+  object_to_baked: Sequence[Pattern] = ()
 
   def __post_init__(self) -> None:
     """Checks the declaration's types and that `alpha` comes with a color table.
@@ -199,6 +208,7 @@ class PerWorld:
       "mesh": self.mesh,
       "visible": self.visible,
       "ray_visibility": self.ray_visibility,
+      "object_to_baked": self.object_to_baked,
     }
     return {g: tuple(_as_list(patterns[g])) for g in GEOMETRY_FIELDS}
 
@@ -337,6 +347,8 @@ class Layout:
       (`PerWorld.visible`), -1: shown in every world.
     ray_visibility_slot: (ninstance,) column of each instance in the (nworld, nray) ray visibility
       table (`PerWorld.ray_visibility`), -1: seen by the rays its scene flags allow, in every world.
+    object_to_baked_slot: (ninstance,) column of each instance in the (nworld, nbaked)
+      object-to-baked table (`PerWorld.object_to_baked`), -1: the identity in every world.
   """
 
   per_world: Mask[int]
@@ -350,6 +362,7 @@ class Layout:
   planes: Ids[int]
   visible_slot: Ids[int]
   ray_visibility_slot: Ids[int]
+  object_to_baked_slot: Ids[int]
 
   @property
   def ncolumn(self) -> int:
@@ -370,6 +383,11 @@ class Layout:
   def nray(self) -> int:
     """Width of the ray visibility table (instances declared `PerWorld.ray_visibility`)."""
     return int((self.ray_visibility_slot >= 0).sum())
+
+  @property
+  def nbaked(self) -> int:
+    """Width of the object-to-baked table (instances declared `PerWorld.object_to_baked`)."""
+    return int((self.object_to_baked_slot >= 0).sum())
 
 
 def decide[S](
@@ -401,7 +419,7 @@ def decide[S](
   shared = np.flatnonzero(~per_world).astype(np.int32) if len(shared_ids) else shared_ids
   columns, pose_slot = _pose_columns(per_world, shared, compact=compact)
   planes = np.flatnonzero(rendered & per_world & plane).astype(np.int32) if len(shared_ids) else shared_ids
-  visible_slot, ray_visibility_slot = (_slots(groups[g]) for g in ("visible", "ray_visibility"))
+  visible_slot, ray_visibility_slot, object_to_baked_slot = (_slots(groups[g]) for g in _MASKS)
   return Layout(
     per_world=per_world,
     dynamic=dynamic & per_world,
@@ -414,6 +432,7 @@ def decide[S](
     planes=planes,
     visible_slot=visible_slot,
     ray_visibility_slot=ray_visibility_slot,
+    object_to_baked_slot=object_to_baked_slot,
   )
 
 
@@ -444,7 +463,7 @@ def _per_world_mask(
   n = scene.ninstance
   per_world = dynamic.copy()
   for group, mask in groups.items():
-    if group not in _MASKS:  # a visibility mask keeps shared instances shared
+    if group not in _MASKS:  # a per-world column keeps shared instances shared
       per_world |= mask
   per_world |= implicit_per_world(slots, n, scene.color_rule)
   types = host_copy(scene.instance_type) if n else np.zeros(0, np.int32)
@@ -473,11 +492,11 @@ def _pose_columns(per_world: Mask[int], shared: Ids[int], *, compact: bool) -> t
 
 def check_request(layout: Layout, names: Sequence[str], *, field: str, mask: Mask[int]) -> None:
   """Raises when per-world geometry `field` is requested for instances without it (`mask`):
-  shared instances (poses, sizes, meshes), undeclared ones (visibility, ray visibility)."""
+  shared instances (poses, sizes, meshes), undeclared ones (visibility, ray visibility,
+  object-to-baked matrices)."""
   group = FIELD_GROUP[field]
   visible = group in _MASKS
-  slot = layout.ray_visibility_slot if group == "ray_visibility" else layout.visible_slot
-  bad = np.flatnonzero(mask & (slot < 0 if visible else ~layout.per_world))
+  bad = np.flatnonzero(mask & (getattr(layout, _MASKS[group]) < 0 if visible else ~layout.per_world))
   if not len(bad):
     return
   listed = ", ".join(repr(names[i]) for i in bad[:_LISTED]) + (", ..." if len(bad) > _LISTED else "")

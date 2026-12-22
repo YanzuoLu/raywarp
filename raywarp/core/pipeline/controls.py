@@ -119,7 +119,8 @@ class RendererControls[S]:
     ("grading.white_balance", ...), and the instance geometry fields "instance.pos" /
     "instance.rot" (static instances), "instance.size", "instance.mesh", "instance.visible" (int,
     0 hides), "instance.ray_visibility" (int, the `RayVisibility` bits of the rays that see the
-    instance). Each is declared at construction (`Renderer(per_world=PerWorld(...))`), which
+    instance), "instance.object_to_baked" (mat33, the map A its mesh was baked from its source
+    object with). Each is declared at construction (`Renderer(per_world=PerWorld(...))`), which
     allocates its (nworld, n) table (starting as the current value, winning over the scene /
     binding value) and decides what is compiled in (`PerWorld`), so writing it never
     reconfigures. A field not declared raises KeyError (naming what to declare).

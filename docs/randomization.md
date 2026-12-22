@@ -105,6 +105,7 @@ trip, and a captured CUDA graph keeps replaying.
 | mesh scale (uniform) | `PerWorld(pose=[...])`, then write `instance.rot` as s R (s > 0) | W F | no mesh copy; non-uniform scale is a different mesh |
 | show / hide (object pools, distractors) | `PerWorld(visible=[...])` | W F | free |
 | which rays see an object (camera, shadow, diffuse, glossy, transmission, volume scatter) | `PerWorld(ray_visibility=[...])`, `rw.RayVisibility` bits | W F | software traversal; the object stays shared, no tree rebuilt |
+| the linear map A an object's mesh was baked from its source object with (mesh = A object), which a node graph's object-space normals and tangent frames pass through | `PerWorld(object_to_baked=[...])`, mat33 | W F | shading only; the identity until written, the object stays shared, no tree rebuilt |
 | mesh swap among the scene's meshes | `PerWorld(mesh=[...])` | W F | |
 | different objects per world | Newton models with different shapes per world, Isaac Lab prototypes, a pool + `visible` | W | |
 | albedo, roughness, metallic, specular weight / IOR, coat, emission | `PerWorld(material=[...])` (OpenPBR names) | W F | with GI on, a change re-lights that world's GI |

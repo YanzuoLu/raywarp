@@ -1823,13 +1823,18 @@ def _safe_unit(v: wp.vec3) -> wp.vec3:
 
 
 @wp.func
-def object_linear(tables: GraphTables, iid: int, pose_linear: wp.mat33) -> wp.mat33:
+def object_linear(tables: GraphTables, worldid: int, iid: int, pose_linear: wp.mat33) -> wp.mat33:
   """L, the linear part of instance `iid`'s map from its source object to the world: its pose's
-  (`pose_linear`) times the linear map of its mesh copy (`GraphTables.instance_stretch`; the
-  identity where absent)."""
+  (`pose_linear`) times the linear map of its mesh copy (`GraphTables.instance_stretch`) times its
+  source-to-mesh matrix of world `worldid` (`GraphTables.object_to_baked`; the identity where
+  either is absent)."""
   out = pose_linear
   if iid < tables.instance_stretch.shape[0]:
     out = out @ tables.instance_stretch[iid]
+  if iid < tables.compact_slot.shape[0]:
+    slot = tables.compact_slot[iid]
+    if slot >= 0:
+      out = out @ batched(tables.object_to_baked, worldid, slot)
   return out
 
 
@@ -2455,7 +2460,7 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
     # Normals: the geometric one outward, the shading one on the viewer's side.
     _local_dir, local_normal, side = evaluate.facing(rot_t, direction, hit.normal)
     sp.ng = wp.normalize(rot @ (local_normal * side))
-    sp.object_linear = object_linear(mats.graph, iid, frame)
+    sp.object_linear = object_linear(mats.graph, worldid, iid, frame)
     # A flat face's object-space normal: its unturned world normal through L's transpose (Cycles'
     # `object_inverse_normal_transform`).
     sp.object_normal = _safe_unit(wp.transpose(sp.object_linear) @ (rot @ local_normal))

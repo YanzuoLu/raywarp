@@ -136,6 +136,7 @@ class RendererTables:
   pose_slot: wp.array[int, [int]]
   visible_slot: wp.array[int, [int]]
   ray_visibility_slot: wp.array[int, [int]]
+  object_to_baked_slot: wp.array[int, [int]]
   segment_id: wp.array[int, [int, int]]
   semantics: Semantics
   emitter_light: wp.array[int, [int]]
@@ -311,6 +312,7 @@ class RendererTables:
       pose_slot=_ints(device, layout.pose_slot if len(layout.pose_slot) else [0]),
       visible_slot=_ints(device, layout.visible_slot if len(layout.visible_slot) else [-1]),
       ray_visibility_slot=_ints(device, layout.ray_visibility_slot if len(layout.ray_visibility_slot) else [-1]),
+      object_to_baked_slot=_ints(device, layout.object_to_baked_slot if layout.nbaked else []),
       # Without a segment table, the instance index (what a build compiling no table writes).
       segment_id=scene.segment_id
       if scene.segment_id is not None
