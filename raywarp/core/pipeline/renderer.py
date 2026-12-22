@@ -66,10 +66,11 @@ from raywarp.core.trace import frame_structs, queries
 from raywarp.core.trace.context import FrameContext, RendererTables, SoftwareScene
 from raywarp.core.trace.rays import camera as camera_lib
 from raywarp.core.trace.software_backend import SoftwareBackend
-from raywarp.scene.model.graph_inputs import refuse_graph_deformables
+from raywarp.scene.model.graph_inputs import refuse_graph_deformables, refuse_lost_generated
 from raywarp.scene.model.mesh_update import MeshPeak, MeshUpdate, materials_of
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.types import MeshId
+from raywarp.scene.model.unsupported import MATERIAL_SELECTORS
 from raywarp.settings import FloatOutput, NormalOutput, Outputs, RenderSettings
 from raywarp.settings.fields import RENDER_ORDERS, exposure_from_ev100
 from raywarp.settings.outputs import internal_sqrt_hdr
@@ -157,6 +158,25 @@ def _carry_textures(old: GpuScene, new: GpuScene) -> None:
   if bank is not None:
     bank._scene = new  # noqa: SLF001  # the bank writes the scene's texture tables: now `new`'s
     new.dynamic_textures = bank
+
+
+def _lost_sources(scene: GpuScene, per_world: sharing.PerWorld | None) -> dict[int, str]:
+  """The instances whose mesh keeps no coordinates of its source mesh, each with what its mesh is
+  (`refuse_lost_generated`): those showing a writable mesh (an empty sub-slot too: its material may
+  be shown later) and those `per_world` declares baked from their source object
+  (`PerWorld.object_to_baked`)."""
+  lost: dict[int, str] = {}
+  writable = scene.meshes.writable_rows()
+  if writable:
+    mesh = host_copy(scene.tables["instance.mesh"]).reshape(-1)[: scene.ninstance]
+    for i in np.flatnonzero(np.isin(mesh, sorted(writable))).tolist():
+      lost[i] = "a writable mesh"
+  patterns = per_world.geometry()["object_to_baked"] if per_world is not None else ()
+  if patterns:
+    declared = sharing.match(sharing.instance_names(scene), patterns, "PerWorld.object_to_baked")
+    for i in np.flatnonzero(declared).tolist():
+      lost.setdefault(i, "a mesh baked from its source object (PerWorld.object_to_baked)")
+  return lost
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -257,7 +277,9 @@ class Renderer[S](RendererControls[S]):
         instance or a deformable can show: the instances' own, or any material when `per_world` or
         the binding chooses materials, with the gates their tables can switch on
         (`scene.model.unsupported`), or a deformable's material with a shader graph
-        (`graph_inputs.refuse_graph_deformables`). Before any allocation or compile.
+        (`graph_inputs.refuse_graph_deformables`), or a material reading Generated coordinates on an
+        instance whose mesh keeps no source coordinates (`graph_inputs.refuse_lost_generated`:
+        declared `PerWorld.object_to_baked`, a writable mesh). Before any allocation or compile.
     """
     if not isinstance(scene, GpuScene):
       hint = ": upload it first (rw.upload(scene))" if isinstance(scene, Scene) else ""
@@ -279,11 +301,15 @@ class Renderer[S](RendererControls[S]):
       raise TypeError(f"per_world must be a PerWorld, got {type(per_world).__name__}")
     flex = scene.deformables
     flex_materials = host_copy(flex.material).tolist() if flex.has_material else []
-    scene.material_use.check(
-      dynamic={*(per_world.fields() if per_world is not None else ()), *scene.binding.slots(None)},
-      deformables=flex_materials,
-    )
+    dynamic = {*(per_world.fields() if per_world is not None else ()), *scene.binding.slots(None)}
+    scene.material_use.check(dynamic=dynamic, deformables=flex_materials)
     refuse_graph_deformables(scene.material_use, flex_materials)
+    refuse_lost_generated(
+      scene.material_use,
+      scene.graph.program if scene.graph is not None else None,
+      _lost_sources(scene, per_world),
+      any_material=bool(MATERIAL_SELECTORS & dynamic),
+    )
     self.scene = scene
     self.device = wp.get_device(scene.device)
     self.nworld = nworld

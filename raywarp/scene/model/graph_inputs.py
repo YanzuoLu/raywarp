@@ -253,6 +253,38 @@ def refuse_graph_deformables(use: MaterialUse, deformables: Sequence[int]) -> No
       )
 
 
+def refuse_lost_generated(use: MaterialUse, graph: GraphProgram | None, lost: Mapping[int, str], *, any_material: bool) -> None:
+  """Raises for the first instance of `lost` (instance -> what its mesh is) that can show a
+  material whose graph reads Generated coordinates (`GraphProgram.reads_generated`): its own
+  material, any with `any_material` (a per-world or binding table chooses materials). Generated
+  reads the source mesh's coordinates in its texture space; a mesh baked from its source object by
+  a declared map or deformed in place keeps neither, so it needs its own generated values, which no
+  box of the mesh rendered stands in for.
+
+  Raises:
+    UnsupportedInputError: naming the instance, its material and the missing generated values.
+  """
+  if graph is None or not lost:
+    return
+  reads = [m < graph.nmaterial and graph.reads_generated(m) for m in range(len(use.materials))]
+  for i, missing in sorted(lost.items()):
+    own = int(use.instance_material[i]) if i < len(use.instance_material) else -1
+    shown = [m for m, r in enumerate(reads) if r] if any_material else ([own] if own >= 0 and reads[own] else [])
+    if shown:
+      name = use.materials[shown[0]]
+      instance = use.instances[i]
+      raise UnsupportedInputError(
+        instance=instance,
+        material=name,
+        field="generated",
+        message=(
+          f"{instance}: material {name!r} reads Generated coordinates, and the instance shows {missing}: it needs "
+          "its mesh's generated values (the source mesh's texture-space coordinates of each point), which raywarp "
+          "takes no input for yet. Fix: read Object or UV coordinates instead"
+        ),
+      )
+
+
 def _leaf_items(
   use: MaterialUse,
   graph: GraphProgram,

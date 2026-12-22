@@ -1,7 +1,9 @@
 """What a node graph's source object frame (Object and Generated coordinates, object-space normals,
 Normal Map tangent and object spaces: `GraphProgram.reads_source_frame`) asks of the upload: an
 instance that may show such a material keeps its own transform when static meshes merge, and every
-instance gets its mesh copy's stretch while any material reads one (none otherwise)."""
+instance gets its mesh copy's stretch while any material reads one (none otherwise). Generated is
+refused, before any allocation, on an instance whose mesh keeps no source coordinates (a declared
+object-to-baked map, a writable mesh) that can show a material reading it."""
 
 from __future__ import annotations
 
@@ -12,8 +14,12 @@ import warp as wp
 import raywarp as rw
 from raywarp.core.pipeline.upload import build as upload_build
 from raywarp.core.pipeline.upload import meshes as mesh_upload
+from raywarp.core.pipeline.upload.materials import material_use
+from raywarp.scene.model.graph_inputs import refuse_lost_generated
+from raywarp.scene.model.mesh_update import MeshUpdate
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.shader_graph import ENUMS, Binding, GraphBuilder, Op
+from raywarp.scene.model.unsupported import MaterialUse, UnsupportedInputError
 
 _QUAD = np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], np.float32)
 _TRIS = np.array([[0, 1, 2], [0, 2, 3]], np.int32)
@@ -136,3 +142,68 @@ def test_a_source_frame_reader_no_instance_shows_still_gets_the_stretches() -> N
   stretch = upload_build._instance_stretch(baked_scene, baked, device=wp.get_device("cpu"))  # noqa: SLF001
   assert stretch is not None
   np.testing.assert_allclose(stretch.numpy()[0], np.diag([2.0, 1.0, 1.0]) / np.cbrt(2.0), rtol=1e-6)
+
+
+def scene_material_use(scene: rw.Scene) -> MaterialUse:
+  """The scene's record of which instance shows which material (as the upload keeps it)."""
+  names = [scene.instances.paths.tolist()[int(p)] if p >= 0 else "" for p in scene.instances.prim]
+  return material_use(scene, names, scene.instances.material.tolist())
+
+
+def _refusal_scene(reader: str, *, writable: bool = False, empty: bool = False, shown: str = "framed") -> rw.Scene:
+  """A box instance "/box" of a material reading `reader` ("framed"; or of "plain", reading UVs,
+  with `shown`), static or `writable` (its second sub-slot `empty` of triangles, of the reader)."""
+  b = rw.SceneBuilder()
+  base = b.add_material(rw.Material(name="base"))
+  plain = b.add_material(rw.Material(name="plain"))
+  framed = b.add_material(rw.Material(name="framed"))
+  b.set_material_graph(plain, _graph(base, "uv"))
+  b.set_material_graph(framed, _graph(base, reader))
+  material = framed if shown == "framed" else plain
+  if writable:
+    first = MeshUpdate(0, _QUAD, triangles=_TRIS, material=np.full(2, plain if empty else material, np.int32))
+    ids = b.add_dynamic_mesh(0, first, materials=[plain, framed] if empty else [material])
+    for m, mesh in ids.items():
+      b.add_instance("mesh", mesh=mesh, material=m, path=f"/box_m{m}")
+  else:
+    b.add_instance("mesh", mesh=b.add_mesh(_QUAD, _TRIS), material=material, path="/box")
+  return b.build()
+
+
+@pytest.mark.parametrize(
+  ("case", "where"),
+  [("declared", "/box"), ("writable", "/box_m2"), ("empty_slot", "/box_m2"), ("swapped", "/box")],
+)
+def test_generated_is_refused_where_the_source_coordinates_are_lost(case: str, where: str) -> None:
+  """Before any allocation: a declared object-to-baked map, a writable mesh (an empty sub-slot
+  too) and a per-world material table that can give the reader to a declared instance."""
+  scene = _refusal_scene(
+    "generated", writable=case in ("writable", "empty_slot"), empty=case == "empty_slot", shown="plain" if case == "swapped" else "framed"
+  )
+  per_world = {
+    "declared": rw.PerWorld(object_to_baked=["/box"]),
+    "swapped": rw.PerWorld(object_to_baked=["/box"], material=["instance.material"]),
+  }.get(case)
+  with pytest.raises(UnsupportedInputError, match="generated") as raised:
+    rw.Renderer(rw.upload(scene, device="cpu"), nworld=1, resolution=(8, 6), per_world=per_world)
+  assert raised.value.instance == where and raised.value.material == "framed" and raised.value.field == "generated"
+  assert where in str(raised.value) and "'framed'" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+  ("reader", "declared", "any_material"),
+  [("generated", False, False), ("object", True, False), ("generated", True, False), ("object", True, True)],
+  ids=["undeclared", "object", "not_shown", "object_any"],
+)
+def test_generated_is_kept_where_nothing_lost_reads_it(reader: str, declared: bool, any_material: bool) -> None:
+  """Undeclared instances read Generated over their own mesh, Object needs no source mesh, and a
+  reader no lost instance can show is no use."""
+  scene = _refusal_scene(reader, shown="plain" if reader == "generated" and declared else "framed")
+  use = scene_material_use(scene)
+  refuse_lost_generated(use, scene.graph, {0: "a mesh baked from its source object"} if declared else {}, any_material=any_material)
+
+
+def test_a_reader_another_material_can_give_is_refused_with_any_material() -> None:
+  scene = _refusal_scene("generated", shown="plain")
+  with pytest.raises(UnsupportedInputError, match="generated"):
+    refuse_lost_generated(scene_material_use(scene), scene.graph, {0: "a writable mesh"}, any_material=True)
