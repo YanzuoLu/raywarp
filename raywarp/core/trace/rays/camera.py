@@ -937,6 +937,19 @@ def fisheye_theta(
 
 
 @wp.func
+def _sample_window(pix: Pixel, subdiv: int, sx: int, sy: int) -> wp.vec2:
+  """Image fractions of a raster sample (rows top down)."""
+  jx, jy = _sample_offset(pix.px, pix.py, subdiv, sx, sy)
+  if subdiv <= 1:
+    jx += pix.jitter[0]
+    jy += pix.jitter[1]
+  return wp.vec2(
+    (wp.float32(pix.px * subdiv + sx) + jx) / wp.float32(pix.width * subdiv),
+    (wp.float32(pix.py * subdiv + sy) + jy) / wp.float32(pix.height * subdiv),
+  )
+
+
+@wp.func
 def fisheye_frame_ray(
   # In:
   pix: Pixel,
@@ -948,17 +961,16 @@ def fisheye_frame_ray(
   `camera_frame_ray`): the cell centre's distorted angle and azimuth (`fisheye_window`) through
   `fisheye_theta`. Invalid past the model's valid range (the direction is then that of the
   unconverged angle)."""
-  window = fisheye_window(pix)
-  jx, jy = _sample_offset(pix.px, pix.py, subdiv, sx, sy)
-  if subdiv <= 1:
-    jx += pix.jitter[0]
-    jy += pix.jitter[1]
-  u = (wp.float32(pix.px * subdiv + sx) + jx) / wp.float32(pix.width * subdiv)
-  v = (wp.float32(pix.py * subdiv + sy) + jy) / wp.float32(pix.height * subdiv)
+  return _fisheye_ray_at(fisheye_window(pix), pix.distortion, _sample_window(pix, subdiv, sx, sy))
+
+
+@wp.func
+def _fisheye_ray_at(window: wp.vec4, distortion: lens_coefficients, uv: wp.vec2) -> tuple[wp.vec3, bool]:
+  u, v = uv[0], uv[1]
   x = window[0] + (window[1] - window[0]) * u
   y = window[2] + (window[3] - window[2]) * v
   theta_d = wp.sqrt(x * x + y * y)
-  theta, ok = fisheye_theta(pix.distortion, theta_d)
+  theta, ok = fisheye_theta(distortion, theta_d)
   if not ok:
     return wp.vec3(0.0, 0.0, -1.0), False
   scale = wp.float32(1.0)
@@ -1126,18 +1138,16 @@ def ftheta_frame_ray(
   sy: wp.int32,
 ) -> tuple[wp.vec3, bool]:
   """`(camera-frame direction, valid)` of a 6th-order f-theta ray through cell `(sx, sy)`."""
-  window = fisheye_window(pix)
-  jx, jy = _sample_offset(pix.px, pix.py, subdiv, sx, sy)
-  if subdiv <= 1:
-    jx += pix.jitter[0]
-    jy += pix.jitter[1]
-  u = (wp.float32(pix.px * subdiv + sx) + jx) / wp.float32(pix.width * subdiv)
-  v = (wp.float32(pix.py * subdiv + sy) + jy) / wp.float32(pix.height * subdiv)
-  x_img = window[0] + (window[1] - window[0]) * u
-  y_img_up = window[2] + (window[3] - window[2]) * v
-  d = ftheta_linear_inv(pix.distortion, x_img, -y_img_up)
+  return _ftheta_ray_at(fisheye_window(pix), pix.distortion, _sample_window(pix, subdiv, sx, sy))
+
+
+@wp.func
+def _ftheta_ray_at(window: wp.vec4, distortion: lens_coefficients, uv: wp.vec2) -> tuple[wp.vec3, bool]:
+  x_img = window[0] + (window[1] - window[0]) * uv[0]
+  y_img_up = window[2] + (window[3] - window[2]) * uv[1]
+  d = ftheta_linear_inv(distortion, x_img, -y_img_up)
   r_d = wp.sqrt(d[0] * d[0] + d[1] * d[1])
-  theta, ok = ftheta_unproject_theta(pix.distortion, r_d)
+  theta, ok = ftheta_unproject_theta(distortion, r_d)
   if not ok:
     return wp.vec3(0.0, 0.0, -1.0), False
   if r_d > 0.0:
@@ -1224,19 +1234,16 @@ def double_sphere_frame_ray(
 ) -> tuple[wp.vec3, bool]:
   """`(camera-frame unit direction, valid)` of a closed-form Double Sphere ray (Usenko et al. 2018,
   zero Newton iterations) through sub-pixel cell `(sx, sy)`."""
-  xi = pix.distortion[0]
-  alpha = pix.distortion[1]
-  if alpha < 0.0 or alpha > 1.0 or 1.0 + xi <= 0.0:
+  if pix.distortion[1] < 0.0 or pix.distortion[1] > 1.0 or 1.0 + pix.distortion[0] <= 0.0:
     return wp.vec3(0.0, 0.0, -1.0), False
-  window = double_sphere_window(pix)
-  jx, jy = _sample_offset(pix.px, pix.py, subdiv, sx, sy)
-  if subdiv <= 1:
-    jx += pix.jitter[0]
-    jy += pix.jitter[1]
-  u = (wp.float32(pix.px * subdiv + sx) + jx) / wp.float32(pix.width * subdiv)
-  v = (wp.float32(pix.py * subdiv + sy) + jy) / wp.float32(pix.height * subdiv)
-  mx = window[0] + (window[1] - window[0]) * u
-  my = window[2] + (window[3] - window[2]) * v
+  return _double_sphere_ray_at(double_sphere_window(pix), pix.distortion, _sample_window(pix, subdiv, sx, sy))
+
+
+@wp.func
+def _double_sphere_ray_at(window: wp.vec4, distortion: lens_coefficients, uv: wp.vec2) -> tuple[wp.vec3, bool]:
+  xi, alpha = distortion[0], distortion[1]
+  mx = window[0] + (window[1] - window[0]) * uv[0]
+  my = window[2] + (window[3] - window[2]) * uv[1]
   r2 = mx * mx + my * my
   disc1 = 1.0 - (2.0 * alpha - 1.0) * r2
   if alpha > 0.5 and disc1 < 0.0:
@@ -1484,14 +1491,7 @@ def distorted_frame_ray_valid(
   if pix.lens.projection == wp.static(int(ProjectionType.FTHETA)):
     ftheta_direction, ftheta_valid = ftheta_frame_ray(pix, subdiv, sx, sy)
     return ftheta_direction, wp.vec3(0.0), ftheta_valid
-  direction, offset = camera_frame_ray(pix, subdiv, sx, sy)
-  if pix.lens.projection == wp.static(int(ProjectionType.ORTHOGRAPHIC)) or wp.length_sq(pix.distortion) == 0.0:
-    return direction, offset, True
-  inv_z = -1.0 / direction[2]
-  u, ok = undistort_valid(pix.distortion, direction[0] * inv_z, -direction[1] * inv_z)
-  if not ok:
-    return wp.vec3(0.0, 0.0, -1.0), wp.vec3(0.0, 0.0, 0.0), False
-  return wp.normalize(wp.vec3(u[0], -u[1], -1.0)), offset, True
+  return opencv_frame_ray(pix, subdiv, sx, sy)
 
 
 @wp.func
@@ -1507,6 +1507,70 @@ def distorted_frame_ray(
   perspective camera's OpenCV distortion (`Pixel.distortion`; none: the pinhole ray itself)."""
   direction, offset, _valid = distorted_frame_ray_valid(pix, subdiv, sx, sy)
   return direction, offset
+
+
+@wp.func
+def _bump_ray_at(pix: Pixel, window: wp.vec4, uv: wp.vec2) -> tuple[wp.vec3, wp.vec3, bool]:
+  """Evaluate the same lens at a fixed raster position without drawing another sample."""
+  projection = pix.lens.projection
+  if projection == wp.static(int(ProjectionType.DOUBLE_SPHERE)):
+    direction, valid = _double_sphere_ray_at(window, pix.distortion, uv)
+    return direction, wp.vec3(0.0), valid
+  if projection == wp.static(int(ProjectionType.FISHEYE)):
+    direction, valid = _fisheye_ray_at(window, pix.distortion, uv)
+    return direction, wp.vec3(0.0), valid
+  if projection == wp.static(int(ProjectionType.FTHETA)):
+    direction, valid = _ftheta_ray_at(window, pix.distortion, uv)
+    return direction, wp.vec3(0.0), valid
+  x = window[0] + (window[1] - window[0]) * uv[0]
+  y = window[2] + (window[3] - window[2]) * uv[1]
+  if projection == wp.static(int(ProjectionType.ORTHOGRAPHIC)):
+    return wp.vec3(0.0, 0.0, -1.0), wp.vec3(x, y, 0.0), True
+  direction = wp.normalize(wp.vec3(x, y, -image_plane(pix.lens)))
+  if wp.length_sq(pix.distortion) == 0.0:
+    return direction, wp.vec3(0.0), True
+  inv_z = -1.0 / direction[2]
+  u, valid = undistort_valid(pix.distortion, direction[0] * inv_z, -direction[1] * inv_z)
+  return wp.normalize(wp.vec3(u[0], -u[1], -1.0)), wp.vec3(0.0), valid
+
+
+@wp.func
+def _bump_cone_step(
+  pix: Pixel, window: wp.vec4, uv: wp.vec2, step: wp.vec2, direction: wp.vec3, offset: wp.vec3
+) -> tuple[float, float]:
+  d, o, valid = _bump_ray_at(pix, window, uv + step)
+  if not valid:
+    d, o, valid = _bump_ray_at(pix, window, uv - step)
+    if not valid:
+      return 0.0, 0.0
+  return wp.length(d - direction), wp.length(o - offset)
+
+
+@wp.func
+def bump_camera_cone(pix: Pixel, subdiv: int, sx: int, sy: int) -> tuple[float, float]:
+  """(Spread, width) of the compact differential before thin-lens sampling.
+
+  Measure one full pixel to the right and up from the actual sample, in the camera's full raster
+  (independent of AA subdivision). Width includes propagation to the clipped ray origin once.
+  Ray-bundle cameras use their calibrated cone instead.
+  """
+  direction, offset, valid = distorted_frame_ray_valid(pix, subdiv, sx, sy)
+  if not valid:
+    return 0.0, 0.0
+  window = frustum(pix)
+  uv = _sample_window(pix, subdiv, sx, sy)
+  dx, ox = _bump_cone_step(pix, window, uv, wp.vec2(1.0 / float(pix.width), 0.0), direction, offset)
+  dy, oy = _bump_cone_step(pix, window, uv, wp.vec2(0.0, -1.0 / float(pix.height)), direction, offset)
+  spread = 0.5 * (dx + dy)
+  axis = direction
+  projection = pix.lens.projection
+  if (
+    projection == wp.static(int(ProjectionType.FISHEYE))
+    or projection == wp.static(int(ProjectionType.FTHETA))
+    or projection == wp.static(int(ProjectionType.DOUBLE_SPHERE))
+  ):
+    axis = wp.vec3(0.0, 0.0, -1.0)
+  return spread, 0.5 * (ox + oy) + near_ray_dist(axis, pix.lens.znear) * spread
 
 
 @specialize
