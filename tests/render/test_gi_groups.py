@@ -810,8 +810,8 @@ def test_on_request_keeps_the_pending_change_across_an_active_hole(device: str, 
     assert vol is not None and vol.relight is not None
     tint = vol.relight
     version = r.debug.graph_version()
-    before = tint.world_digest.numpy()
-    texels = tint.texels.numpy()
+    before = tint.world_digest.numpy().copy()
+    texels = tint.texels.numpy().copy()
     active.assign([2, -1, 0])
     if request_first:
       r.request_gi_relight(mask)
