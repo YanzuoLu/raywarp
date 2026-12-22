@@ -31,6 +31,7 @@ Key performance architecture:
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Final, Literal, final
 
 import warp as wp
@@ -39,6 +40,7 @@ from raywarp.core.build.variants import tiers
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.rays import SoftwareGeometry
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays
+from raywarp.core.kernels.queue_fault import STAGE_INLINE, SoftwareQueueFault
 from raywarp.core.kernels.wf_common import (
   CAM_DISTORTION,
   CAM_PINHOLE,
@@ -46,6 +48,7 @@ from raywarp.core.kernels.wf_common import (
   WAVEFRONT_FEATURES,
   WF_MODULE_OPTIONS,
   WavefrontGeo,
+  layer_count,
   shading_outputs,
 )
 from raywarp.core.pipeline.platform.device import device_caps, host_copy, launch_bands
@@ -53,6 +56,15 @@ from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials.material import LayeredMaterials
 from raywarp.core.trace import frame_structs
 from raywarp.core.trace.accel import packed
+from raywarp.core.trace.optix.legacy_scratch import (
+  DEFAULT_LEGACY_ARENA_BYTES,
+  DEFAULT_LEGACY_LANES,
+  ScratchLayout,
+  ScratchPlan,
+  ScratchTable,
+  plan_legacy_scratch,
+  soa_tables,
+)
 from raywarp.core.trace.optix.thin_software import (
   _SW_FAST_EXOTIC_MESH_TYPES,
   _SW_FAST_MESH_TYPES,
@@ -194,9 +206,6 @@ def _is_lean_shared_core(ctx: FrameContext) -> bool:
   )
 
 
-# Maximum sample threads per 2-pass reflection chunk (caps compacted `SwReflQueue` VRAM to
-# ~320 MiB on 512-world scenes while keeping 16w/1w single-chunk and 64w at 4 chunks).
-_SW_REFL_CHUNK_THREADS: Final = 4_194_304
 # Fixed grid-stride thread count for Pass 2 (`sw_fast_pbr_refl_bounce*`): 512 blocks x 256 threads
 # saturates all 132 H200 SMs while remaining 100% CUDA-graph safe (no host sync on `rq.count`).
 _SW_REFL_BOUNCE_STRIDE: Final = 131_072
@@ -269,6 +278,39 @@ def make_sw_fast_pbr(
     clearcoat=clearcoat if (textures and not has_exotic) else True,
     aniso=aniso and textures,
   )
+
+
+def _inline_scratch_plan(
+  total: int, spp2: int, rows: int, *, resolve: bool, coat: bool, panels: bool, available: int | None
+) -> ScratchPlan:
+  """Plan the exact SoA reflection columns and per-sample HDR/coverage storage."""
+  tables: list[ScratchTable] = []
+  if resolve:
+    tables.append(ScratchTable("samples", "root", 16))
+  if rows:
+    tables.extend(soa_tables("reflection", "reflection", {
+      "worldid": 4, "adr": 4, "cam_lens": 12, "prim_rad": 12, "refl_origin": 12,
+      "head_dir": 4, "cone_spread": 8, "ray_dir": 12, "open_rgb": 12, "weight": 12,
+    }))
+    tables.extend(soa_tables("panel", "reflection" if panels else "fixed", {"point": 12, "normal": 4}))
+    tables.extend(soa_tables("coat", "reflection" if coat else "fixed", {"dir": 12, "spread": 4, "open": 12, "weight": 12}))
+    tables.append(ScratchTable("reflection.count", "fixed", 4))
+    if resolve:
+      tables.append(ScratchTable("reflection.first", "root", 4))
+      tables.append(ScratchTable("reflection.next", "reflection", 4))
+
+  def plan() -> ScratchPlan:
+    return plan_legacy_scratch(
+      ScratchLayout("software inline", "reflection" if rows else "samples", total, total, tuple(tables),
+                    samples_per_pixel=spp2, reflections_per_root=rows),
+      lane_cap=DEFAULT_LEGACY_LANES, arena_bytes=DEFAULT_LEGACY_ARENA_BYTES, available_bytes=available,
+    )
+
+  result = plan()
+  if result.roots < spp2:
+    tables.append(ScratchTable("partial_pixel", "fixed", 16))
+    result = plan()
+  return result
 
 
 def sw_fast_kernels_for_mode(
@@ -467,9 +509,10 @@ class SoftwareInlineFastRenderer:
   """Single-pass inline software fast-path runner (1 launch/frame on 1-SPP, 0 scratch VRAM on
   1-SPP, 0 recompiles, CUDA-graph-safe, lazy `thin_fast_software_rich` dispatch)."""
 
-  def __init__(self, device: wp.Device) -> None:
+  def __init__(self, device: wp.Device, *, fault: SoftwareQueueFault | None = None) -> None:
     """Creates the inline software fast-path runner on `device`."""
     self.device = device
+    self._fault = fault
     self._is_cpu = device_caps(device).kind == "cpu"
     self._geo_cache: tuple[Frame, tuple[object, ...], SoftwareGeometry] | None = None
     self._k_prims: wp.Kernel | None = None
@@ -490,11 +533,11 @@ class SoftwareInlineFastRenderer:
     self._k_aov: wp.Kernel | None = None
     self._k_core_cache: dict[tuple[object, ...], wp.Kernel] = {}
     self._k_rich_cache: dict[tuple[object, ...], wp.Kernel] = {}
-    self._spp_hdr: wp.array[wp.vec3, [int]] | None = None
-    self._spp_cov: wp.array[wp.float32, [int]] | None = None
-    self._dummy_hdr: wp.array[wp.vec3, [int]] | None = None
-    self._dummy_cov: wp.array[wp.float32, [int]] | None = None
-    self._rq_cache: tuple[int, bool, bool, SwReflQueue] | None = None
+    self._rq_cache: tuple[int, int, bool, bool, SwReflQueue] | None = None
+    self._samples: wp.array[wp.vec4, [int]] | None = None
+    self._partial_pixel: wp.array[wp.vec4, [int]] | None = None
+    self._dummy_samples = wp.empty(0, dtype=wp.vec4, device=device)
+    self.available_bytes: int | None = None
     self._vis_inst: wp.array[wp.int32, [int]] | None = None
     self._vis_t: wp.array[wp.float32, [int]] | None = None
     self._dummy_rs_pos: wp.array[wp.vec3, [int]] | None = None
@@ -532,24 +575,25 @@ class SoftwareInlineFastRenderer:
       self._dummy_rs_rot = wp.empty(0, dtype=wp.mat33, device=self.device)
     return self._dummy_rs_pos, self._dummy_rs_rot
 
-  def _ensure_refl_queue(self, needed: int, *, clearcoat: bool, use_panels: bool) -> SwReflQueue:
-    """Returns reusable `SwReflQueue` of capacity >= `needed` (coat/panel arrays allocated only
-    when enabled; zero steady-state allocations for CUDA-graph compatibility)."""
+  def _ensure_refl_queue(self, needed: int, roots: int, *, clearcoat: bool, use_panels: bool) -> SwReflQueue:
+    """Returns reusable `SwReflQueue` of capacity >= `needed` rows for chunks of up to `roots`
+    Pass 1 threads (coat/panel arrays allocated only when enabled; zero steady-state allocations
+    for CUDA-graph compatibility)."""
     from raywarp.core.trace.optix import thin_fast_software_rich as rich
 
     cap = max(needed, 1)
     cached = self._rq_cache
     if cached is not None:
-      c_cap, c_coat, c_pan, rq = cached
-      if c_cap >= cap and (not clearcoat or c_coat) and (not use_panels or c_pan):
+      c_cap, c_roots, c_coat, c_pan, rq = cached
+      if (c_cap, c_roots, c_coat, c_pan) == (cap, roots, clearcoat, use_panels):
         return rq
-      cap = max(cap, c_cap)
-      clearcoat = clearcoat or c_coat
-      use_panels = use_panels or c_pan
     dev = self.device
     rq = rich.SwReflQueue()
     rq.count = wp.zeros(1, dtype=int, device=dev)
     rq.capacity = cap
+    if roots:
+      rq.first = wp.empty(roots, dtype=int, device=dev)
+      rq.next = wp.empty(cap, dtype=int, device=dev)
     rq.worldid = wp.empty(cap, dtype=int, device=dev)
     rq.adr = wp.empty(cap, dtype=int, device=dev)
     rq.cam_lens = wp.empty(cap, dtype=wp.vec3i, device=dev)
@@ -568,25 +612,14 @@ class SoftwareInlineFastRenderer:
     rq.coat_spread = wp.empty(coat_n, dtype=float, device=dev)
     rq.coat_open = wp.empty(coat_n, dtype=wp.vec3, device=dev)
     rq.coat_weight = wp.empty(coat_n, dtype=wp.vec3, device=dev)
-    self._rq_cache = (cap, clearcoat, use_panels, rq)
+    self._rq_cache = (cap, roots, clearcoat, use_panels, rq)
     return rq
 
-  def _ensure_spp_buffers(self, needed: int) -> tuple[wp.array[wp.vec3, [int]], wp.array[wp.float32, [int]]]:
-    """Returns reusable zeroed SPP accumulation buffers of at least `needed` elements (zero
-    allocations on steady state / CUDA graph capture; `sw_fast_spp_resolve` re-zeroes after)."""
-    size = max(needed, 1)
-    if self._spp_hdr is None or len(self._spp_hdr) < size:
-      self._spp_hdr = wp.zeros(size, dtype=wp.vec3, device=self.device)
-      self._spp_cov = wp.zeros(size, dtype=wp.float32, device=self.device)
-    assert self._spp_hdr is not None and self._spp_cov is not None
-    return self._spp_hdr, self._spp_cov
-
-  def _ensure_dummy_buffers(self) -> tuple[wp.array[wp.vec3, [int]], wp.array[wp.float32, [int]]]:
-    """Returns 1-element dummy accumulation buffers for 1-SPP rich launches (never written)."""
-    if self._dummy_hdr is None or self._dummy_cov is None:
-      self._dummy_hdr = wp.zeros(1, dtype=wp.vec3, device=self.device)
-      self._dummy_cov = wp.zeros(1, dtype=wp.float32, device=self.device)
-    return self._dummy_hdr, self._dummy_cov
+  def _ensure_samples(self, needed: int) -> wp.array[wp.vec4, [int]]:
+    """Returns the chunk's reusable per-sample HDR/coverage scratch."""
+    if self._samples is None or len(self._samples) != needed:
+      self._samples = wp.empty(needed, dtype=wp.vec4, device=self.device)
+    return self._samples
 
   def _get_geo(self, ctx: FrameContext, frame: Frame) -> SoftwareGeometry:
     """Returns cached `FastSwGeo` for `(ctx, frame)` with zero allocations on steady state."""
@@ -861,119 +894,92 @@ class SoftwareInlineFastRenderer:
         self._launch_write_motion(ctx, wf_geo, cams, out, vis_inst, vis_t)
       return
 
-    spp = disp.spp
-    use_dof = ctx.settings.post.dof_mode == "ray" and ctx.settings.post.dof_aperture > 0.0
-    use_msaa2 = mode == "spp" and spp == 2 and not use_dof
-    total_threads_i = int(disp.total_threads)
-    sample_threads = total_threads_i if use_msaa2 else total_threads_i * spp * spp
-
-    if mode == "spp":
-      if spp > 1 and not use_msaa2:
-        accum_hdr, accum_cov = self._ensure_spp_buffers(ctx.nworld * disp.npix_world)
-      else:
-        accum_hdr, accum_cov = self._ensure_dummy_buffers()
-      kernel = self._select_rich_kernel(
-        mode,
-        use_tex=use_tex,
-        has_meshes=has_meshes,
-        lean_shared=not use_tex and _is_lean_shared_core(ctx),
-        ctx=ctx,
-        out_bits=out.bits,
-      )
-      self._launch_kernel(
-        kernel,
-        sample_threads,
-        [sw_geo, mats, lit, cams, env, disp, wp.int64(0)],
-        [out, accum_hdr, accum_cov],
-      )
-      if spp > 1 and not use_msaa2:
-        if self._k_spp_resolve is None:
-          from raywarp.core.trace.optix import thin_fast_software_rich as rich
-
-          self._k_spp_resolve = rich.make_sw_fast_spp_resolve()
-        self._launch_kernel(
-          self._k_spp_resolve,
-          total_threads_i,
-          [cams, env, disp, wp.int64(0)],
-          [out, accum_hdr, accum_cov],
-        )
-      return
-
-    # 2-pass zero-spill rich path (`refl`/`glass`): Pass 1 primary/layers -> Pass 2 bounce.
     from raywarp.core.trace.optix import thin_fast_software_rich as rich
 
+    spp2 = int(disp.spp) ** 2
     is_glass = mode == "glass"
-    use_accum = is_glass or spp > 1
-    if use_accum:
-      accum_hdr, accum_cov = self._ensure_spp_buffers(ctx.nworld * disp.npix_world)
-    else:
-      accum_hdr, accum_cov = self._ensure_dummy_buffers()
-
-    k_prim = self._select_rich_kernel(mode, use_tex=use_tex, has_meshes=has_meshes, ctx=ctx, out_bits=out.bits)
-    k_bounce = self._select_bounce_kernel(ctx, glass=is_glass, use_accum=use_accum)
-    if self._k_zero_rq is None:
-      self._k_zero_rq = rich.make_sw_fast_zero_refl_queue()
-
-    chunk_lim = _SW_REFL_CHUNK_THREADS
-    chunk_cap = min(sample_threads, chunk_lim) * (2 if is_glass else 1)
-    rq = self._ensure_refl_queue(
-      chunk_cap,
-      clearcoat=ctx.effective.clearcoat,
-      use_panels=ctx.effective.light_panels and ctx.effective.area_lights,
+    use_dof = ctx.settings.post.dof_mode == "ray" and ctx.settings.post.dof_aperture > 0.0
+    use_msaa2 = mode == "spp" and disp.spp == 2 and not use_dof
+    resolve = is_glass or (disp.spp > 1 and not use_msaa2)
+    sample_threads = int(disp.total_threads) * (1 if use_msaa2 else spp2)
+    k_prim = self._select_rich_kernel(
+      mode,
+      use_tex=use_tex,
+      has_meshes=has_meshes,
+      lean_shared=mode == "spp" and not use_tex and _is_lean_shared_core(ctx),
+      ctx=ctx,
+      out_bits=out.bits,
     )
+    if use_msaa2:
+      self._launch_kernel(
+        k_prim, sample_threads, [sw_geo, mats, lit, cams, env, disp, wp.int64(0), wp.int64(0)], [out, self._dummy_samples]
+      )
+      return
+
+    rows = 0 if mode == "spp" else 1
+    if is_glass:
+      rows = layer_count(int(env.params.rt.flags), int(env.params.max_layers), int(mats.bits), int(sw_geo.bits2))
+    coated = bool(rows and ctx.effective.clearcoat)
+    panels = bool(rows and ctx.effective.light_panels and ctx.effective.area_lights)
+    plan = _inline_scratch_plan(
+      sample_threads, spp2, rows, resolve=resolve, coat=coated, panels=panels, available=self.available_bytes,
+    )
+    chunk = plan.roots
+    group = spp2 * (32 if disp.single_cam != 0 else 1)
+    disp.linear_samples = int(spp2 > 1 and chunk < group)
+    if disp.linear_samples == 0 and chunk < sample_threads:
+      block = math.lcm(group, SW_FAST_BLOCK_DIM)
+      chunk = (chunk // block * block) or (chunk // group * group) or chunk
+    if disp.linear_samples != 0 and chunk >= spp2:
+      chunk -= chunk % spp2
+    if rows:
+      rq = self._ensure_refl_queue(chunk * rows, chunk if resolve else 0, clearcoat=coated, use_panels=panels)
+      if self._fault is None:
+        self._fault = SoftwareQueueFault(self.device)
+      rq.fault = self._fault.view(STAGE_INLINE, spp2=spp2)
+      k_bounce = self._select_bounce_kernel(ctx, glass=is_glass, use_accum=resolve)
+      if self._k_zero_rq is None:
+        self._k_zero_rq = rich.make_sw_fast_zero_refl_queue()
+    else:
+      rq = rich.SwReflQueue()
+      k_bounce = None
+    if resolve and self._k_spp_resolve is None:
+      self._k_spp_resolve = rich.make_sw_fast_spp_resolve()
+    samples = self._ensure_samples(chunk) if resolve else self._dummy_samples
+    partial = self._dummy_samples
+    if chunk < spp2:
+      if self._partial_pixel is None:
+        self._partial_pixel = wp.empty(1, dtype=wp.vec4, device=self.device)
+      partial = self._partial_pixel
+    else:
+      self._partial_pixel = None
 
     offset = 0
     while offset < sample_threads:
-      n_chunk = min(chunk_lim, sample_threads - offset)
-      wp.launch(self._k_zero_rq, dim=1, inputs=[rq.count], device=self.device)
+      n_chunk = min(chunk, sample_threads - offset)
+      if chunk < spp2:
+        n_chunk = min(n_chunk, spp2 - offset % spp2)
+      if k_bounce is not None:
+        assert self._k_zero_rq is not None
+        wp.launch(self._k_zero_rq, dim=1, inputs=[rq, int(offset == 0)], device=self.device)
       self._launch_kernel(
         k_prim,
         n_chunk,
-        [sw_geo, mats, lit, cams, env, disp, wp.int64(offset)],
-        [out, accum_hdr, accum_cov, rq],
+        [sw_geo, mats, lit, cams, env, disp, wp.int64(offset), wp.int64(offset)],
+        [out, samples, rq] if k_bounce is not None else [out, samples],
       )
-      if self._is_cpu:
-        n_refl = min(int(host_copy(rq.count)[0]), rq.capacity)
-        if n_refl > 0:
-
-          def _bounce_band(a: int, b: int, n_items: int = n_refl) -> None:
-            wp.launch(
-              k_bounce,
-              dim=b - a,
-              inputs=[sw_geo, mats, lit, cams, env, disp, rq, n_items, a],
-              outputs=[out, accum_hdr],
-              device=self.device,
-            )
-
-          launch_bands(
-            k_bounce.module,
-            device=self.device,
-            n=n_refl,
-            launch=_bounce_band,
-            min_band=_SW_FAST_CPU_BOUNCE_BAND,
-            per_core=_SW_FAST_CPU_BANDS_PER_CORE,
-          )
-      else:
-        b_stride = min(n_chunk, _SW_REFL_BOUNCE_STRIDE)
-        wp.launch(
-          k_bounce,
-          dim=b_stride,
-          inputs=[sw_geo, mats, lit, cams, env, disp, rq, b_stride, 0],
-          outputs=[out, accum_hdr],
-          block_dim=SW_FAST_BLOCK_DIM,
-          device=self.device,
+      if k_bounce is not None:
+        self._launch_bounce(k_bounce, sw_geo, mats, lit, cams, env, disp, rq, out, n_chunk)
+      if resolve:
+        assert self._k_spp_resolve is not None
+        self._launch_kernel(
+          self._k_spp_resolve,
+          max(1, n_chunk // spp2),
+          [cams, env, disp, rq, samples, wp.int64(offset), n_chunk, wp.int64(0)],
+          [out, partial],
         )
       offset += n_chunk
 
-    if use_accum:
-      if self._k_spp_resolve is None:
-        self._k_spp_resolve = rich.make_sw_fast_spp_resolve()
-      self._launch_kernel(
-        self._k_spp_resolve,
-        total_threads_i,
-        [cams, env, disp, wp.int64(0)],
-        [out, accum_hdr, accum_cov],
-      )
     if use_soft_filter:
       from raywarp.core.trace.optix import rich_post  # noqa: PLC0415
 
@@ -982,13 +988,52 @@ class SoftwareInlineFastRenderer:
     if need_motion and wf_geo is not None and vis_inst is not None and vis_t is not None:
       self._launch_write_motion(ctx, wf_geo, cams, out, vis_inst, vis_t)
 
+  def _launch_bounce(  # noqa: PLR0913 (the bounce kernel's arguments)
+    self,
+    kernel: wp.Kernel,
+    geo: SoftwareGeometry,
+    mats: LayeredMaterials,
+    lit: Lights,
+    cams: Cameras,
+    env: EnvironmentArrays,
+    disp: FastSwDispatch,
+    rq: SwReflQueue,
+    out: OutputArrays,
+    n_chunk: int,
+  ) -> None:
+    """Traces compacted reflection rows, with a fixed grid-stride width on CUDA."""
+    args = [geo, mats, lit, cams, env, disp, rq]
+    if self._is_cpu:
+      n_refl = min(int(host_copy(rq.count)[0]), rq.capacity)
+      if n_refl == 0:
+        return
+
+      def _bounce_band(a: int, b: int) -> None:
+        wp.launch(kernel, dim=b - a, inputs=[*args, n_refl, a], outputs=[out], device=self.device)
+
+      launch_bands(
+        kernel.module,
+        device=self.device,
+        n=n_refl,
+        launch=_bounce_band,
+        min_band=_SW_FAST_CPU_BOUNCE_BAND,
+        per_core=_SW_FAST_CPU_BANDS_PER_CORE,
+      )
+    else:
+      stride = min(n_chunk, _SW_REFL_BOUNCE_STRIDE)
+      wp.launch(
+        kernel, dim=stride, inputs=[*args, stride, 0], outputs=[out], block_dim=SW_FAST_BLOCK_DIM, device=self.device
+      )
+
+  def queue_error(self) -> RuntimeError | None:
+    """Return a completed queue fault without waiting for pending device work."""
+    return self._fault.error() if self._fault is not None else None
+
   def close(self) -> None:
     """Drops cached per-frame geometry references and scratch arrays (kernels remain cached)."""
     self._geo_cache = None
-    self._spp_hdr = None
-    self._spp_cov = None
-    self._dummy_hdr = None
-    self._dummy_cov = None
+    self._samples = None
+    self._partial_pixel = None
     self._rq_cache = None
     self._vis_inst = None
     self._vis_t = None

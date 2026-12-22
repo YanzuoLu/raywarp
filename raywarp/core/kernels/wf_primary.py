@@ -48,6 +48,7 @@ from raywarp.core.kernels.display import inline_exposure, store_hdr, write_displ
 from raywarp.core.kernels.generic import concrete
 from raywarp.core.kernels.wf_common import (
   AOV_TRANSPARENT_EPS,
+  EMIT_AOV,
   LAYER_FLAG_WRITE_OBS,
   SH_FLAG_BASE_REFL,
   SH_FLAG_DIRECT,
@@ -67,11 +68,13 @@ from raywarp.core.kernels.wf_common import (
   WavefrontGeo,
   _apply_jitter,
   _apply_rolling_shutter,
+  _chunk_sample_count,
   _clear_direct_shadow_slot,
   _emit_light_shadows_linked,
   _optics_hit,
   _push_layer_ray,
   _push_reflect_ray,
+  _record_shadow_event,
   _wf_blend_smooth,
   _wf_layer_count,
   _wf_medium_priority,
@@ -183,6 +186,10 @@ def _emit_shadow_aov(
     sq.shadow_aov[pix_idx] = 1.0
     return
   sq.shadow_aov[pix_idx] = 0.0
+  _record_shadow_event(
+    sq, wp.static(EMIT_AOV), worldid, material.Lobes(), point, normal, origin, wp.vec3(0.0), 0.0,
+    seed, 0, wp.vec3(0.0), wp.vec3(0.0), wp.vec3(1.0), pix_idx, wp.static(SH_FLAG_SHADOW_AOV), li, 0.0, 0.0, 0.0,
+  )
   _emit_light_shadows_linked(
     geo,
     lit,
@@ -252,6 +259,18 @@ def _minimal_inst_hit(gi: int) -> Hit:
   return h
 
 
+@wp.func(inline=True)
+def _sample_coordinates(chunk: WavefrontChunk, i: int) -> tuple[int, int, int, int]:
+  if chunk.spp <= 1:
+    return i, 0, 0, 0
+  j = i + chunk.sample_start
+  spp2 = chunk.spp * chunk.spp
+  pix = fast_div(j, spp2, chunk.spp2_mul, chunk.spp2_shift)
+  sub = j - pix * spp2
+  sy = fast_div(sub, chunk.spp, chunk.spp_mul, chunk.spp_shift)
+  return pix, sub, sub - sy * chunk.spp, sy
+
+
 @functools.cache
 def make_shade_primary_fast() -> wp.Kernel:  # noqa: C901, PLR0915 (lean Stage 2 fast kernel factory)
   """Lean Stage 2 Wavefront primary shading kernel for standard opaque PBR + 1-lobe clearcoat
@@ -292,18 +311,10 @@ def make_shade_primary_fast() -> wp.Kernel:  # noqa: C901, PLR0915 (lean Stage 2
   ):
     """Shades one primary sample slot `i = start_offset + wp.tid()` (0-idiv `mul.hi.u32`)."""
     i = start_offset + wp.tid()
+    sq.producer = i
+    sq.root = i
     n_aa = chunk.spp
-    spp2 = n_aa * n_aa
-    if n_aa == 1:
-      pix_idx = i
-      sub = 0
-      sy = 0
-      sx = 0
-    else:
-      pix_idx = fast_div(i, spp2, chunk.spp2_mul, chunk.spp2_shift)
-      sub = i - pix_idx * spp2
-      sy = fast_div(sub, n_aa, chunk.spp_mul, chunk.spp_shift)
-      sx = sub - sy * n_aa
+    pix_idx, sub, sx, sy = _sample_coordinates(chunk, i)
     if chunk.chunk_worlds <= 1:
       w_local = 0
       local_ray = pix_idx
@@ -625,18 +636,10 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
   ):
     """Shades one primary sample slot `i = start_offset + wp.tid()` (0-idiv `mul.hi.u32`)."""
     i = start_offset + wp.tid()
+    sq.producer = i
+    sq.root = i
     n_aa = chunk.spp
-    spp2 = n_aa * n_aa
-    if n_aa == 1:
-      pix_idx = i
-      sub = 0
-      sy = 0
-      sx = 0
-    else:
-      pix_idx = fast_div(i, spp2, chunk.spp2_mul, chunk.spp2_shift)
-      sub = i - pix_idx * spp2
-      sy = fast_div(sub, n_aa, chunk.spp_mul, chunk.spp_shift)
-      sx = sub - sy * n_aa
+    pix_idx, sub, sx, sy = _sample_coordinates(chunk, i)
     if chunk.chunk_worlds <= 1:
       w_local = 0
       local_ray = pix_idx
@@ -1165,6 +1168,7 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
             chunk.svgf_diff_irrad[worldid, adr] = diff_irrad_ind
             chunk.svgf_diff_albedo[worldid, adr] = wp.vec3h(wp.max(diff_albedo, wp.vec3(0.0)))
           if out_on(out.bits, wp.static(OUT_SHADOW)):
+            sq.producer = _chunk_sample_count(chunk) + pix_idx
             _emit_shadow_aov(
               geo,
               lit,
@@ -1252,6 +1256,8 @@ def make_shade_center_obs() -> wp.Kernel:
   ):
     """Writes pixel-center geometry, surface AOVs, SSS mask, and optional shadow AOV (0-idiv)."""
     pix_idx = start_offset + wp.tid()
+    sq.producer = _chunk_sample_count(chunk) + pix_idx
+    sq.root = pix_idx * chunk.spp * chunk.spp
     if chunk.chunk_worlds <= 1:
       w_local = 0
       local_ray = pix_idx

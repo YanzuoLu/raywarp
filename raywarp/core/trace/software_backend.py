@@ -57,6 +57,8 @@ class SoftwareBackend:
     self.warmed: Features | None = None
     self.warm: Warmup | None = None
     self._wavefront: WavefrontRenderer | None = None
+    self._retired_queue_error: RuntimeError | None = None
+    self._scratch_bytes: tuple[int | None, int | None, int | None] = (None, None, None)
     self._shared_mesh_frames_for: int | None = None
     self._static_bvh_refit_for: int | None = None
 
@@ -188,7 +190,23 @@ class SoftwareBackend:
 
     if self._wavefront is None or self._wavefront.device != device:
       self._wavefront = WavefrontRenderer(device, SoftwareThinTracer(device))
+      self._bind_budget(self._wavefront)
     return self._wavefront
+
+  def _bind_budget(self, wavefront: WavefrontRenderer) -> None:
+    wavefront.camera_available_bytes, wavefront.inline_available_bytes, wavefront.area_available_bytes = self._scratch_bytes
+
+  def bind_legacy_scratch_budget(self, *, camera: int | None, inline: int | None, area: int | None) -> None:
+    """Bind phase remainders at preparation or reconfiguration, before recording frame graphs."""
+    self._scratch_bytes = camera, inline, area
+    if self._wavefront is not None:
+      self._bind_budget(self._wavefront)
+
+  def queue_error(self) -> RuntimeError | None:
+    """Read the software queue's sticky first fault, including after retiring the renderer."""
+    if self._retired_queue_error is not None:
+      return self._retired_queue_error
+    return self._wavefront.queue_error() if self._wavefront is not None else None
 
   def software_bvh(self, ctx: FrameContext, frame: Frame) -> None:
     """Nothing: the scene BVH is this backend's, refit every frame."""
@@ -230,5 +248,6 @@ class SoftwareBackend:
     if self._wavefront is not None:
       if self._wavefront.device.is_cuda:
         wp.synchronize_device(self._wavefront.device)
+      self._retired_queue_error = self._wavefront.queue_error()
       self._wavefront.close()
       self._wavefront = None

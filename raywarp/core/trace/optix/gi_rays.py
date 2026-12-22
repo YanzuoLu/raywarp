@@ -62,6 +62,7 @@ class _GiScratch:
     self.area_pq = self._alloc_area_pq(1)
     self.area_cb = _alloc_closest_batch(1, device, count=self.area_pq.count)
     self.area_iq = self._alloc_area_iq(1)
+    self.area_sq: ShadowBatch | None = None
 
   def _alloc_area_pq(self, cap: int) -> wf_secondary.AreaPixelQueue:
     dev = self.device
@@ -85,16 +86,44 @@ class _GiScratch:
     iq.capacity = cap
     return iq
 
-  def ensure_area(self, pix_cap: int, item_cap: int, sh_cap: int) -> None:
-    """Monotonically sizes persistent CUDA-graph-safe queues for `area_shadows`."""
-    if pix_cap > self.area_pix_cap:
+  def ensure_area(
+    self, pix_cap: int, item_cap: int, sh_cap: int, *, ordered: bool = False,
+    item_windows: bool = False, shadow_windows: bool = False,
+  ) -> ShadowBatch:
+    """Sizes area queues and keeps the ordered view separate from the grid and probe batch."""
+    if pix_cap > self.area_pix_cap or (ordered and pix_cap != self.area_pix_cap):
       self.area_pix_cap = pix_cap
       self.area_pq = self._alloc_area_pq(pix_cap)
       self.area_cb = _alloc_closest_batch(pix_cap, self.device, count=self.area_pq.count)
-    if item_cap > self.area_item_cap:
+    if item_cap > self.area_item_cap or (ordered and item_cap != self.area_item_cap):
       self.area_item_cap = item_cap
       self.area_iq = self._alloc_area_iq(item_cap)
-    self.ensure(2 * item_cap, sh_cap)
+    pq, iq = self.area_pq, self.area_iq
+    pq.windowed = int(item_windows)
+    if not ordered:
+      self.area_sq = None
+      self.ensure(2 * item_cap, sh_cap)
+      return self.sq
+    sq = self.area_sq
+    if sq is None or sq.capacity != sh_cap or sq.accum_hdr.shape[0] != 2 * item_cap:
+      sq = self._alloc_sq(2 * item_cap, sh_cap, area=True)
+      sq.first = wp.empty(item_cap, dtype=wp.int32, device=self.device)
+      sq.last = wp.empty(item_cap, dtype=wp.int32, device=self.device)
+      sq.next = wp.empty(sh_cap, dtype=wp.int32, device=self.device)
+      self.area_sq = sq
+    sq.ordered = 1
+    roots = pix_cap if item_windows else 0
+    if pq.roots is None or pq.roots.shape[0] != roots:
+      pq.roots = wp.empty(roots, dtype=wf_secondary.AreaRoot, device=self.device)
+      pq.sums = wp.empty(roots, dtype=wf_secondary.AreaPixelSum, device=self.device)
+    items = item_cap if shadow_windows else 0
+    if iq.shadows is None or iq.shadows.shape[0] != items:
+      iq.shadows = wp.empty(items, dtype=wf_secondary.AreaItemShadow, device=self.device)
+    if sq.emitted is None or sq.emitted.shape[0] != items:
+      sq.emitted = wp.empty(items, dtype=wp.int64, device=self.device)
+      sq.prefix = wp.empty(items, dtype=wp.int64, device=self.device)
+      sq.cursor = wp.empty(items, dtype=wp.int64, device=self.device)
+    return sq
 
   def _alloc_free(self, cap: int) -> wf_gi.FreeChunkState:
     dev = self.device
@@ -132,7 +161,7 @@ class _GiScratch:
     st.flags = wp.zeros(cap, dtype=wp.int32, device=dev)
     return st
 
-  def _alloc_sq(self, ray_cap: int, sh_cap: int) -> ShadowBatch:
+  def _alloc_sq(self, ray_cap: int, sh_cap: int, *, area: bool = False) -> ShadowBatch:
     dev = self.device
     sq = ShadowBatch()
     sq.ray0 = wp.zeros(sh_cap, dtype=wp.vec4, device=dev)
@@ -141,10 +170,10 @@ class _GiScratch:
     sq.count = wp.zeros(1, dtype=wp.int32, device=dev)
     sq.capacity = sh_cap
     sq.accum_hdr = wp.zeros(ray_cap, dtype=wp.vec3, device=dev)
-    sq.accum_direct = wp.zeros(ray_cap, dtype=wp.vec3, device=dev)
+    sq.accum_direct = wp.zeros(1 if area else ray_cap, dtype=wp.vec3, device=dev)
     sq.accum_indirect = wp.zeros(1, dtype=wp.vec3, device=dev)
     sq.budget_vis = wp.zeros(1, dtype=wp.vec3, device=dev)
-    sq.shadow_aov = wp.zeros(ray_cap, dtype=wp.float32, device=dev)
+    sq.shadow_aov = wp.zeros(1 if area else ray_cap, dtype=wp.float32, device=dev)
     sq.primary_scale = wp.zeros(1, dtype=wp.float32, device=dev)
     sq.soft_filter = 0
     sq.soft_pen_param = wp.zeros(1, dtype=wp.vec4, device=dev)

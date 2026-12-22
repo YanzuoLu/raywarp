@@ -526,6 +526,7 @@ class Renderer[S](RendererControls[S]):
       RuntimeError: after `close`.
     """
     self._check_open("update_settings")
+    self._check_queue_fault()
     old, buffers = self.settings, self._buffers
     new = old.replace(**changes)
     if new == old:
@@ -810,6 +811,7 @@ class Renderer[S](RendererControls[S]):
     backend = trace_backend.named(self.features.traversal)
     if type(self._backend) is not backend:
       self._backend.close()
+      self._check_queue_fault()
       self._backend = backend()
     self._background = self._display_linear(self.settings.environment.background_color)
     self._configure_lut()
@@ -1456,6 +1458,7 @@ class Renderer[S](RendererControls[S]):
       RuntimeError: after `close`.
     """
     self._check_open("render")
+    self._check_queue_fault()
     seed_array = self._seed_array(seed)
     self._check_sim(sim)
     if sim is not None:
@@ -1479,6 +1482,7 @@ class Renderer[S](RendererControls[S]):
     if not self._first_image_checked and not capturing and active is None:
       self._first_image_checked = True
       first_image.check(self.outputs, self.nworld)
+    self._check_queue_fault()
     return self.outputs
 
   def profile(
@@ -2741,6 +2745,7 @@ class Renderer[S](RendererControls[S]):
     """The host work of a frame a graph cannot replay: the validation word's poll, the binding's
     host staging (`Binding.stage`) and the GI groups' overflow (a world's inputs matching no baked
     group: graphs become stale, the next eager frame re-bakes). Never synchronises the device."""
+    self._check_queue_fault()
     self._sync_exposure_lock()
     self._poll_validation(sim)
     self.scene.binding.stage(sim)
@@ -2844,6 +2849,13 @@ class Renderer[S](RendererControls[S]):
       graph.check_arrays(arrays(), recorded, "caller during capture")
     return graph.RenderGraph(self, segments, sim, seed=seed_array, arrays=arrays, work=work, owners=owners)
 
+  def _check_queue_fault(self) -> None:
+    """Reject a faulted software frame. Publishers call after their existing output wait."""
+    if isinstance(self._backend, SoftwareBackend):
+      error = self._backend.queue_error()
+      if error is not None:
+        raise error
+
   def close(self) -> None:
     """Invalidates captured graphs and releases the backend and GPU sub-objects; the renderer
     cannot render afterwards. Idempotent."""
@@ -2903,3 +2915,4 @@ class Renderer[S](RendererControls[S]):
     self._absent = cast("Slots", None)
     self._active = cast("ActiveWorlds", None)
     self._seed = cast("wp.array[wp.int32, [1]]", None)
+    self._check_queue_fault()

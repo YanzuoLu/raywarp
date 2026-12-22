@@ -29,6 +29,7 @@ from raywarp.core.kernels.wf_common import (
   THIN_CENTRED_FIRST,
   WAVEFRONT_FEATURES,
   WF_MODULE_OPTIONS,
+  PartialPixel,
   ShadowBatch,
   VisBuffer,
   WavefrontChunk,
@@ -141,80 +142,68 @@ def _make_finalize_chunk(*, fog: bool) -> wp.Kernel:  # noqa: C901, PLR0915 (Sta
     adr = camera.buffer_index(pix)
     need_alpha = out_on(out.bits, wp.static(OUT_ALPHA))
 
-    s0 = sq.accum_hdr[base]
-    covered = float(0.0)
+    split = chunk.sample_count > 0
+    first_sub = chunk.sample_start
+    last_sub = first_sub + chunk.sample_count if split else spp2
+    state = PartialPixel()
+    if first_sub > 0:
+      state = chunk.partial[0]
+    fog_on = bool(False)
     if wp.static(fog):
       fog_on = (env.params.rt.flags & wp.static(toggles.FOG)) != 0 and (env.bits2 & wp.static(toggles.FOG)) != 0
-      use_height_fog = fog_on and chunk.fog_height_falloff > 0.0
-      centred = n_aa > 1 and (chunk.trace_flags & wp.static(THIN_CENTRED_FIRST)) != 0
-      inst0 = int(-1)
-      if fog_on or need_alpha:
-        v0 = load_vis_raw(vis, base)
-        inst0 = vis_gi(v0)
-        if inst0 >= wp.static(rt_trace.FLEX_INSTANCE):
-          inst0 = wp.static(FLEX_HIT)
-        if fog_on:
-          t0 = vis_t(v0)
-          fog_inst0 = inst0 if inst0 != -1 else (0 if t0 > 0.0 else -1)
-          if use_height_fog:
-            if n_aa == 1 or centred:
-              o0, d0, _m0, _a0 = eval_primary_ray(cams, chunk.cam_model, pix, 1, 0, 0)  # pyrefly: ignore[not-callable]
-            else:
-              o0, d0, _m0, _a0 = eval_primary_ray(cams, chunk.cam_model, pix, n_aa, 0, 0)  # pyrefly: ignore[not-callable]
-            s0 = fog_fn(env, worldid, s0, o0, d0, fog_inst0, t0, exposure)  # pyrefly: ignore[not-callable]
-          else:
-            s0 = fog_fn(  # pyrefly: ignore[not-callable]
-              env, worldid, s0, wp.vec3(0.0), wp.vec3(0.0, 0.0, 1.0), fog_inst0, t0, exposure
-            )
-      hdr_sum = s0
-      if need_alpha and inst0 != -1:
-        covered += 1.0
-      for sub in range(1, spp2):
-        slot = base + sub
-        val = sq.accum_hdr[slot]
-        if val[0] == wp.static(SHARED):
-          hdr_sum += s0
-          if need_alpha and inst0 != -1:
-            covered += 1.0
-        else:
-          if fog_on or need_alpha:
-            vs = load_vis_raw(vis, slot)
-            inst_s = vis_gi(vs)
-            if inst_s >= wp.static(rt_trace.FLEX_INSTANCE):
-              inst_s = wp.static(FLEX_HIT)
-            if fog_on:
-              t_s = vis_t(vs)
-              fog_inst_s = inst_s if inst_s != -1 else (0 if t_s > 0.0 else -1)
-              if use_height_fog:
-                os_, ds_, _ms, _as = eval_primary_ray(  # pyrefly: ignore[not-callable]
+    for sub in range(first_sub, last_sub):
+      slot = base + sub - first_sub
+      val = sq.accum_hdr[slot]
+      hit = bool(False)
+      if sub != 0 and val[0] == wp.static(SHARED):
+        val = state.first_hdr
+        hit = state.first_hit != 0
+      elif fog_on or need_alpha:
+        v = load_vis_raw(vis, slot)
+        inst = vis_gi(v)
+        hit = inst != -1
+        if wp.static(fog):
+          if fog_on:
+            if inst >= wp.static(rt_trace.FLEX_INSTANCE):
+              inst = wp.static(FLEX_HIT)
+            t = vis_t(v)
+            fog_inst = inst if hit else (0 if t > 0.0 else -1)
+            origin = wp.vec3(0.0)
+            direction = wp.vec3(0.0, 0.0, 1.0)
+            if chunk.fog_height_falloff > 0.0:
+              centred = (chunk.trace_flags & wp.static(THIN_CENTRED_FIRST)) != 0
+              if sub == 0 and (n_aa == 1 or centred):
+                origin, direction, _m, _a = eval_primary_ray(cams, chunk.cam_model, pix, 1, 0, 0)  # pyrefly: ignore[not-callable]
+              else:
+                origin, direction, _m, _a = eval_primary_ray(  # pyrefly: ignore[not-callable]
                   cams, chunk.cam_model, pix, n_aa, sub % n_aa, sub // n_aa
                 )
-                val = fog_fn(env, worldid, val, os_, ds_, fog_inst_s, t_s, exposure)  # pyrefly: ignore[not-callable]
-              else:
-                val = fog_fn(  # pyrefly: ignore[not-callable]
-                  env, worldid, val, wp.vec3(0.0), wp.vec3(0.0, 0.0, 1.0), fog_inst_s, t_s, exposure
-                )
-            if need_alpha and inst_s != -1:
-              covered += 1.0
-          hdr_sum += val
-    else:
-      hdr_sum = s0
-      inst0_hit = False
-      if need_alpha:
-        inst0_hit = vis_gi(load_vis_raw(vis, base)) != -1
-        if inst0_hit:
-          covered += 1.0
-      for sub in range(1, spp2):
-        slot = base + sub
-        val = sq.accum_hdr[slot]
-        if val[0] == wp.static(SHARED):
-          hdr_sum += s0
-          if inst0_hit:
-            covered += 1.0
-        else:
-          hdr_sum += val
-          if need_alpha and vis_gi(load_vis_raw(vis, slot)) != -1:
-            covered += 1.0
+            val = fog_fn(env, worldid, val, origin, direction, fog_inst, t, exposure)  # pyrefly: ignore[not-callable]
+      if need_alpha and hit:
+        state.covered += 1.0
+      if sub == 0:
+        state.first_hdr = val
+        state.first_hit = int(hit)
+        state.hdr = val
+      else:
+        state.hdr += val
+
+    bits, half = out.bits, out.half
+    if first_sub == 0:
+      if out_on(bits, wp.static(OUT_DIRECT)) or out_on(bits, wp.static(OUT_INDIRECT)):
+        ps = sq.primary_scale[pix_idx]
+        inv_ps = 1.0 / ps if ps > 0.0 else 1.0
+        if out_on(bits, wp.static(OUT_DIRECT)):
+          state.direct = sq.accum_direct[base] * inv_ps
+        if out_on(bits, wp.static(OUT_INDIRECT)):
+          state.indirect = sq.accum_indirect[base] * inv_ps
+      if out_on(bits, wp.static(OUT_SHADOW)):
+        state.shadow = sq.shadow_aov[pix_idx]
+    if last_sub < spp2:
+      chunk.partial[0] = state
+      return
+    hdr_sum = state.hdr
+    covered = state.covered
 
     inv = 1.0 / float(spp2)
     mean = hdr_sum * inv
@@ -236,40 +225,12 @@ def _make_finalize_chunk(*, fog: bool) -> wp.Kernel:  # noqa: C901, PLR0915 (Sta
       alpha = display_coverage(out, covered, inv)
       u32s(out, out.table.rgb)[worldid, adr] = wp.uint32(int(wp.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24)
 
-    bits, half = out.bits, out.half
-    if out_on(bits, wp.static(OUT_DIRECT)) or out_on(bits, wp.static(OUT_INDIRECT)):
-      ps = sq.primary_scale[pix_idx]
-      inv_ps = 1.0 / ps if ps > 0.0 else 1.0
-      if out_on(bits, wp.static(OUT_DIRECT)):
-        put3(
-          out,
-          out_half(half, wp.static(OUT_DIRECT)),
-          out.table.direct,
-          out.table.direct16,
-          worldid,
-          adr,
-          sq.accum_direct[base] * inv_ps,
-        )
-      if out_on(bits, wp.static(OUT_INDIRECT)):
-        put3(
-          out,
-          out_half(half, wp.static(OUT_INDIRECT)),
-          out.table.indirect,
-          out.table.indirect16,
-          worldid,
-          adr,
-          sq.accum_indirect[base] * inv_ps,
-        )
+    if out_on(bits, wp.static(OUT_DIRECT)):
+      put3(out, out_half(half, wp.static(OUT_DIRECT)), out.table.direct, out.table.direct16, worldid, adr, state.direct)
+    if out_on(bits, wp.static(OUT_INDIRECT)):
+      put3(out, out_half(half, wp.static(OUT_INDIRECT)), out.table.indirect, out.table.indirect16, worldid, adr, state.indirect)
     if out_on(bits, wp.static(OUT_SHADOW)):
-      put1(
-        out,
-        out_half(half, wp.static(OUT_SHADOW)),
-        out.table.shadow,
-        out.table.shadow16,
-        worldid,
-        adr,
-        sq.shadow_aov[pix_idx],
-      )
+      put1(out, out_half(half, wp.static(OUT_SHADOW)), out.table.shadow, out.table.shadow16, worldid, adr, state.shadow)
 
   return finalize_chunk
 

@@ -354,11 +354,13 @@ def _make_primary_kernel(  # noqa: C901, PLR0915  # universal primary trace + 8x
       height = td.height
     else:
       slot = start_offset + wp.tid()
-      total = chunk.chunk_worlds * chunk.chunk_nray * spp2
+      split = spp > 1 and chunk.sample_count > 0
+      total = chunk.sample_count if split else chunk.chunk_worlds * chunk.chunk_nray * spp2
       if slot >= total:
         return
-      pix_idx = slot // spp2
-      sub = slot - pix_idx * spp2
+      sample_slot = slot + chunk.sample_start if split else slot
+      pix_idx = sample_slot // spp2
+      sub = sample_slot - pix_idx * spp2
       w_local = pix_idx // chunk.chunk_nray
       local_ray = pix_idx - w_local * chunk.chunk_nray
       unit = chunk.world_offset + w_local
@@ -552,14 +554,15 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
     module_options=mod_opts,
   )
   @concrete(geo=_LIVE_SW_GEO)
-  def sw_trace_shadow_batch(  # noqa: C901 (direct + compacted soft/hard shadow scatter)
+  def sw_trace_shadow_batch(  # noqa: C901, PLR0915 (direct, ordered and scatter shadow writes)
     geo: SoftwareGeometry,
     sq: ShadowBatch,
     direct: int,
     start_offset: int,
     stride: int,
   ):
-    """Universal software shadow trace (1-to-1 direct or grid-stride thread-safe atomic scatter)."""
+    """Universal software shadow trace (1-to-1 direct, grid-stride thread-safe atomic scatter, or
+    each row's own result in an ordered batch: `weight` x visibility into `weight`)."""
     if direct != 0:
       i = start_offset + wp.tid()
       if i >= sq.capacity:
@@ -587,10 +590,15 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
 
     n = wp.min(sq.count[0], sq.capacity)
     step = wp.max(stride, 1)
+    ordered = sq.ordered != 0
     i = start_offset + wp.tid()
     while i < n:
       r0 = sq.ray0[i]
       max_dist = r0[3]
+      if max_dist <= 0.0 and ordered:
+        sq.weight[i] = wp.vec3(0.0)
+        if (sq.meta[i][0] & wp.static(SH_FLAG_SOFT << FLAG_SHIFT)) != 0:
+          sq.soft_pen_param[i] = wp.vec4(0.0)
       if max_dist > 0.0:
         origin = wp.vec3(r0[0], r0[1], r0[2])
         weight = sq.weight[i]
@@ -609,7 +617,9 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
               if hb.instance_id == wp.static(FLEX_HIT) or (geo.instance_twosided[hb.instance_id] & wp.static(NO_SHADOW)) == 0:
                 t_blk = hb.dist
           _scatter_soft_shadow_hit(sq, i, weight, vis, t_blk)
-        if vis[0] != 0.0 or vis[1] != 0.0 or vis[2] != 0.0:
+        if ordered:
+          sq.weight[i] = wp.cw_mul(weight, vis)
+        elif vis[0] != 0.0 or vis[1] != 0.0 or vis[2] != 0.0:
           contrib = wp.cw_mul(weight, vis)
           if (flags & wp.static(SH_FLAG_BUDGET)) != 0:
             _atomic_add_vec3(sq.budget_vis, dst, contrib)
@@ -744,14 +754,16 @@ class SoftwareThinTracer:
   ) -> None:
     """Traces Stage 1 primary visibility rays through universal software BVHs into `vis`."""
     spp2 = spp * spp
-    total = chunk.chunk_worlds * chunk.chunk_nray * spp2
+    split = spp > 1 and chunk.sample_count > 0
+    total = chunk.sample_count if split else chunk.chunk_worlds * chunk.chunk_nray * spp2
     if total <= 0:
       return
     td = TileDispatch()
     launch_n = total
     sizes = getattr(ctx.cameras, "sizes", ())
     if (
-      len(sizes) == 1
+      not split
+      and len(sizes) == 1
       and cams.nrender == 1
       and chunk.ray_offset == 0
       and chunk.chunk_nray == sizes[0][0] * sizes[0][1]
@@ -1053,6 +1065,7 @@ class FastSwDispatch:
   inv_nray_mul: wp.uint32
   inv_nray_shift: wp.int32
   spp: wp.int32
+  linear_samples: wp.int32  # pixel-major chunk addressing, independent of the camera's ray order
   inv_spp2_mul: wp.uint32
   inv_spp2_shift: wp.int32
   inv_spp_mul: wp.uint32

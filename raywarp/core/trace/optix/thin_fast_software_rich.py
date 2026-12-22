@@ -51,6 +51,7 @@ from raywarp.core.kernels.abi.toggles import out_on
 from raywarp.core.kernels.display import coverage as display_coverage
 from raywarp.core.kernels.display import inline_exposure, store_hdr, write_display
 from raywarp.core.kernels.generic import concrete
+from raywarp.core.kernels.queue_fault import FAULT_CHAIN, FAULT_REFLECTION, QueueFault, begin_queue_frame, latch_queue_fault
 from raywarp.core.kernels.surface import coat_emission
 from raywarp.core.kernels.wf_common import (
   AOV_TRANSPARENT_EPS,
@@ -96,8 +97,6 @@ from raywarp.core.trace.optix.thin_software import (
   SW_FAST_MAX_REGISTERS,
   FastSwDispatch,
   FastSwGeo,
-  _atomic_add_f32,
-  _atomic_add_vec3,
   _barrett_div,
   _decode_tiled_xy,
   _make_sw_fast_pbr_cached,
@@ -322,6 +321,9 @@ def _decode_sample_slot(
   sy = int(0)
   worldid = int(-1)
   if disp.single_cam != 0:
+    if disp.linear_samples != 0:
+      pixel_slot = slot // spp2_64
+      slot = _sample_slot(disp, pixel_slot, int(slot - pixel_slot * spp2_64))
     lane = int(slot & wp.int64(31))
     warp_global = slot >> wp.int64(5)
     if n_aa > 1:
@@ -371,10 +373,9 @@ def _decode_sample_slot(
 
 
 @functools.cache
-def make_sw_fast_spp_resolve() -> wp.Kernel:
-  """Lightweight SPP resolve kernel: divides accumulated HDR & coverage by `spp^2`, writes HDR
-  (when `OUT_HDR` is on) + display outputs, and self-zeroes `accum_hdr`/`accum_cov` so repeated
-  frames & CUDA-graph replays need zero separate memset launches."""
+def make_sw_fast_spp_resolve() -> wp.Kernel:  # noqa: C901, PLR0915 (whole and partial pixel folds)
+  """Resolves a whole-pixel chunk: sum each sample's main value and reflection rows in emission
+  order, then average samples in sample order before writing HDR and display outputs."""
   _record_sw_fast_compile()
   display_fn = make_display(graded=False)
   mod_opts = _sw_fast_module_options()
@@ -387,57 +388,79 @@ def make_sw_fast_spp_resolve() -> wp.Kernel:
     cuda_max_registers=64,
     module_options=mod_opts,
   )
-  def sw_fast_spp_resolve(
+  def sw_fast_spp_resolve(  # noqa: C901 (whole and partial pixel folds)
     # Model:
     cams: Cameras,
     env: EnvironmentArrays,
     # In:
     disp: FastSwDispatch,
+    rq: SwReflQueue,
+    samples: wp.array1d[wp.vec4],
+    chunk_offset: wp.int64,
+    n_samples: int,
     start_offset: wp.int64,
     # Out:
     out: OutputArrays,
-    accum_hdr: wp.array1d[wp.vec3],
-    accum_cov: wp.array1d[wp.float32],
+    partial: wp.array1d[wp.vec4],
   ):
-    """Resolves accumulated `aa.spp > 1` pixel HDR into `out` and resets scratch to 0."""
-    slot = start_offset + wp.int64(wp.tid())
-    if slot >= disp.total_threads:
+    """One writer per pixel, with scratch indexed from the chunk's first primary sample."""
+    n_aa = wp.max(disp.spp, 1)
+    spp2 = n_aa * n_aa
+    pixel_slot = chunk_offset // wp.int64(spp2) + start_offset + wp.int64(wp.tid())
+    if pixel_slot >= disp.total_threads:
       return
 
-    pix = camera.Pixel()
-    pix.camid = -1
-    worldid = int(-1)
-    if disp.single_cam != 0:
-      unit, camid, px, py = _decode_tiled_xy(disp, int(slot >> wp.int64(5)), int(slot & wp.int64(31)))
-      if px >= disp.width or py >= disp.height:
-        return
-      worldid = camera.launch_world(cams, unit)
-      if worldid < 0:
-        return
-      pix = camera.pixel_at(cams, out, True, worldid, camid, px, py)
-      if not pix.want_rgb:
-        return
+    first_sub = int(0)
+    last_sub = spp2
+    linear = disp.linear_samples != 0
+    sample0 = pixel_slot * wp.int64(spp2)
+    if linear:
+      first_sub = int(wp.max(chunk_offset - sample0, wp.int64(0)))
+      last_sub = int(wp.min(chunk_offset + wp.int64(n_samples) - sample0, wp.int64(spp2)))
+    if n_aa > 1:
+      slot = sample0 if linear else _sample_slot(disp, pixel_slot, 0)
+      worldid, pix, _sub, _sx, _sy = _decode_sample_slot(cams, out, disp, slot, False)
     else:
-      nray64 = wp.int64(disp.nray)
-      unit = int(slot // nray64)
-      rayid = int(slot - wp.int64(unit) * nray64)
-      worldid, rayid = camera.launch_ids(cams, disp.nunit, unit, rayid)
-      if worldid < 0:
-        return
-      pix = camera.setup_pixel(cams, out, True, worldid, rayid)
-      if pix.camid == -1 or not pix.want_rgb:
-        return
+      worldid, pix = _decode_pixel_slot(cams, out, disp, pixel_slot, False)
+    if worldid < 0 or not pix.want_rgb:
+      return
 
-    n_aa = wp.max(disp.spp, 1)
-    inv_spp2 = 1.0 / float(n_aa * n_aa)
-    adr = camera.buffer_index(pix)
-    acc_idx = worldid * disp.npix_world + adr
-    rad = accum_hdr[acc_idx] * inv_spp2
-    accum_hdr[acc_idx] = wp.vec3(0.0)
+    total = wp.vec3(0.0)
     covered = float(0.0)
-    if out_on(out.bits, wp.static(OUT_ALPHA)):
-      covered = accum_cov[acc_idx]
-      accum_cov[acc_idx] = 0.0
+    if first_sub != 0:
+      prev = partial[0]
+      total = wp.vec3(prev[0], prev[1], prev[2])
+      covered = prev[3]
+    for sub in range(first_sub, last_sub):
+      sample_slot = sample0 + wp.int64(sub) if linear else _sample_slot(disp, pixel_slot, sub)
+      local = int(sample_slot - chunk_offset)
+      main = samples[local]
+      rad = wp.vec3(main[0], main[1], main[2])
+      if rq.first.shape[0] > 0:
+        row = rq.first[local]
+        if row != -1:
+          n = wp.min(rq.count[0], rq.capacity)
+          while row != -1:
+            if row < 0 or row >= n:
+              latch_queue_fault(rq.fault, wp.static(FAULT_CHAIN), worldid, camera.buffer_index(pix) * spp2 + sub,
+                                local, wp.int64(0), wp.int64(row), wp.int64(n))
+              return
+            following = rq.next[row]
+            if following != -1 and following <= row:
+              latch_queue_fault(rq.fault, wp.static(FAULT_CHAIN), worldid, camera.buffer_index(pix) * spp2 + sub,
+                                local, wp.int64(0), wp.int64(following), wp.int64(n))
+              return
+            rad = rad + rq.prim_rad[row]
+            row = following
+      total = total + rad
+      covered += main[3]
+    if last_sub < spp2:
+      partial[0] = wp.vec4(total[0], total[1], total[2], covered)
+      return
+
+    inv_spp2 = 1.0 / float(spp2)
+    adr = camera.buffer_index(pix)
+    rad = total * inv_spp2
 
     p = env.params
     if out_on(out.bits, wp.static(OUT_HDR)):
@@ -459,6 +482,26 @@ def make_sw_fast_spp_resolve() -> wp.Kernel:
       u32s(out, out.table.rgb)[worldid, adr] = wp.uint32(int(wp.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24)
 
   return sw_fast_spp_resolve
+
+
+@wp.func(inline=True)
+def _sample_slot(
+  # In:
+  disp: FastSwDispatch,
+  pixel_slot: wp.int64,
+  sub: int,
+) -> wp.int64:
+  """The thread slot of sample `sub` of the pixel at `pixel_slot` (`_decode_pixel_slot`): the
+  layout `_decode_sample_slot` reads, where one warp runs sample `sub` of an 8x4 tile's 32
+  pixels (single camera)."""
+  n_aa = wp.max(disp.spp, 1)
+  if n_aa == 1:
+    return pixel_slot
+  spp2 = wp.int64(n_aa * n_aa)
+  if disp.single_cam != 0:
+    tile = pixel_slot >> wp.int64(5)
+    return ((tile * spp2 + wp.int64(sub)) << wp.int64(5)) + (pixel_slot & wp.int64(31))
+  return pixel_slot * spp2 + wp.int64(sub)
 
 
 @functools.cache
@@ -549,17 +592,17 @@ def _make_sw_fast_pbr_spp_cached(  # noqa: C901, PLR0915 (1-thread-per-sample SP
     env: EnvironmentArrays,
     # In:
     disp: FastSwDispatch,
+    chunk_offset: wp.int64,
     start_offset: wp.int64,
     # Out:
     out: OutputArrays,
-    accum_hdr: wp.array1d[wp.vec3],
-    accum_cov: wp.array1d[wp.float32],
+    samples: wp.array1d[wp.vec4],
   ):
     """Inline software BVH trace + opaque PBR for `aa.spp > 1`:
     - `spp == 2`: 1-thread-per-pixel MSAA `same_surface` shading reuse (4 cheap primary traces,
       1 shade on flat/smooth interiors, 4 shades on silhouettes/creases, direct display write with
       zero atomics, zero scratch buffer, and zero resolve launch).
-    - `spp > 2`: 1-thread-per-sample atomic HDR accumulation + `sw_fast_spp_resolve`."""
+    - `spp > 2`: one thread writes each sample's HDR and coverage for `sw_fast_spp_resolve`."""
     slot = start_offset + wp.int64(wp.tid())
     n_aa = wp.max(disp.spp, 1)
     msaa2 = n_aa == 2
@@ -576,6 +619,7 @@ def _make_sw_fast_pbr_spp_cached(  # noqa: C901, PLR0915 (1-thread-per-sample SP
     else:
       if slot >= disp.total_threads * wp.int64(n_aa * n_aa):
         return
+      samples[int(slot - chunk_offset)] = wp.vec4(0.0)
       worldid, pix, sub, sx, sy = _decode_sample_slot(cams, out, disp, slot, False)
     if worldid < 0:
       return
@@ -751,10 +795,7 @@ def _make_sw_fast_pbr_spp_cached(  # noqa: C901, PLR0915 (1-thread-per-sample SP
         alpha = display_coverage(out, pixel_cov, inv_n)
         u32s(out, out.table.rgb)[worldid, adr] = wp.uint32(int(wp.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24)
     else:
-      acc_idx = worldid * disp.npix_world + adr
-      _atomic_add_vec3(accum_hdr, acc_idx, pixel_rad)
-      if pixel_cov > 0.0 and out_on(out.bits, wp.static(OUT_ALPHA)):
-        _atomic_add_f32(accum_cov, acc_idx, 1.0)
+      samples[int(slot - chunk_offset)] = wp.vec4(pixel_rad[0], pixel_rad[1], pixel_rad[2], pixel_cov)
 
   return sw_fast_pbr_spp
 
@@ -814,10 +855,18 @@ class SwReflQueue:
   Eliminates all reflection state and secondary BVH/shading spills from the primary pass, gives
   Pass 2 100% warp coherence across reflective pixels, and removes the duplicate reflection loop
   from `sw_fast_pbr_glass`. Coat arrays are size-1 dummies when `clearcoat=False`.
+
+  One Pass 1 thread emits all rows of its sample, layer by layer, and links them: `first` (one
+  per thread of the chunk, from the chunk's first thread) is its first row, `next` (one per row)
+  the row it emitted after this one, -1 ending both. With a resolve pass, Pass 2 stores each
+  row's reflected radiance in `prim_rad`. Otherwise Pass 2 reads `prim_rad` for the main value.
   """
 
   count: wp.array1d[int]
   capacity: int
+  fault: QueueFault
+  first: wp.array1d[int]
+  next: wp.array1d[int]
   worldid: wp.array1d[int]
   adr: wp.array1d[int]
   cam_lens: wp.array1d[wp.vec3i]
@@ -848,9 +897,11 @@ class _SwLtcBase:
 
 
 @wp.kernel(name="sw_fast_zero_refl_queue", module="unique", enable_backward=False, grid_stride=False)
-def _zero_refl_queue(count: wp.array1d[int]):
-  """Resets `SwReflQueue.count[0] = 0` inside CUDA graphs (1 thread, zero host sync)."""
-  count[0] = 0
+def _zero_refl_queue(rq: SwReflQueue, first_chunk: int):
+  """Resets the reflection count and advances the submission serial once per frame."""
+  rq.count[0] = 0
+  if first_chunk != 0:
+    begin_queue_frame(rq.fault)
 
 
 def make_sw_fast_zero_refl_queue() -> wp.Kernel:
@@ -1829,15 +1880,16 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     env: EnvironmentArrays,
     # In:
     disp: FastSwDispatch,
+    chunk_offset: wp.int64,
     start_offset: wp.int64,
     # Out:
     out: OutputArrays,
-    accum_hdr: wp.array1d[wp.vec3],
-    accum_cov: wp.array1d[wp.float32],
+    samples: wp.array1d[wp.vec4],
     rq: SwReflQueue,
   ):
     """Pass 1 inline primary shader: matte/sky pixels finish immediately; reflective pixels emit
-    a compacted entry into `rq` for Pass 2 (`sw_fast_pbr_refl_bounce*`)."""
+    a compacted entry into `rq` for Pass 2 (`sw_fast_pbr_refl_bounce*`). With `aa.spp > 1`, each
+    sample leaves its HDR and coverage for `sw_fast_spp_resolve`."""
     slot = start_offset + wp.int64(wp.tid())
     n_aa = wp.max(disp.spp, 1)
     is_multi = n_aa > 1
@@ -1845,10 +1897,14 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     if is_multi:
       if slot >= disp.total_threads * wp.int64(n_aa * n_aa):
         return
+    elif slot >= disp.total_threads:
+      return
+    local = int(slot - chunk_offset)
+    if is_multi:
+      rq.first[local] = -1
+      samples[local] = wp.vec4(0.0)
       worldid, pix, sub, sx, sy = _decode_sample_slot(cams, out, disp, slot, want_rich)
     else:
-      if slot >= disp.total_threads:
-        return
       worldid, pix = _decode_pixel_slot(cams, out, disp, slot, want_rich)
       sub = 0
       sx = 0
@@ -1938,10 +1994,7 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
         if not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
           return
         if is_multi:
-          acc_idx = worldid * disp.npix_world + adr
-          _atomic_add_vec3(accum_hdr, acc_idx, vl_rad)
-          if out_on(out.bits, wp.static(OUT_ALPHA)):
-            _atomic_add_f32(accum_cov, acc_idx, 1.0)
+          samples[local] = wp.vec4(vl_rad[0], vl_rad[1], vl_rad[2], 1.0)
           return
         if out_on(out.bits, wp.static(OUT_HDR)):
           store_hdr(out, worldid, adr, vl_rad)
@@ -1971,7 +2024,7 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
         return
       rad = bg_fn(env, p, worldid, direction, prim_spread, True)
       if is_multi:
-        _atomic_add_vec3(accum_hdr, worldid * disp.npix_world + adr, rad)
+        samples[local] = wp.vec4(rad[0], rad[1], rad[2], 0.0)
         return
       if out_on(out.bits, wp.static(OUT_HDR)):
         store_hdr(out, worldid, adr, rad)
@@ -2117,12 +2170,20 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     need_refl = wp.length_sq(base_weight) > 0.0 or wp.length_sq(coat_weight) > 0.0
 
     if need_refl:
+      # The queue holds one row per thread of the chunk.
       slot_q = warp_atomic_alloc(rq.count)
+      if slot_q >= rq.capacity:
+        latch_queue_fault(rq.fault, wp.static(FAULT_REFLECTION), worldid, adr * n_aa * n_aa + sub, local,
+                          wp.int64(0), wp.int64(slot_q) + wp.int64(1), wp.int64(rq.capacity))
       if slot_q < rq.capacity:
+        if is_multi:
+          rq.first[local] = slot_q
+          rq.next[slot_q] = -1
+        else:
+          rq.prim_rad[slot_q] = rad
         rq.worldid[slot_q] = worldid
         rq.adr[slot_q] = adr
         rq.cam_lens[slot_q] = wp.vec3i(pix.camid, pix.lens.adr, pix.width * pix.height)
-        rq.prim_rad[slot_q] = rad
         rq.refl_origin[slot_q] = surf.origin
         if slot_q < rq.prim_point.shape[0]:
           rq.prim_point[slot_q] = point
@@ -2137,19 +2198,12 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
           rq.coat_spread[slot_q] = coat_spread
           rq.coat_open[slot_q] = coat_open
           rq.coat_weight[slot_q] = coat_weight
-        if is_multi:
-          acc_idx = worldid * disp.npix_world + adr
-          _atomic_add_vec3(accum_hdr, acc_idx, rad)
-          if out_on(out.bits, wp.static(OUT_ALPHA)):
-            _atomic_add_f32(accum_cov, acc_idx, 1.0)
-        return
-      rad += wp.cw_mul(unoccluded, base_weight) + wp.cw_mul(coat_open, coat_weight)
+      if is_multi:
+        samples[local] = wp.vec4(rad[0], rad[1], rad[2], 1.0)
+      return
 
     if is_multi:
-      acc_idx = worldid * disp.npix_world + adr
-      _atomic_add_vec3(accum_hdr, acc_idx, rad)
-      if out_on(out.bits, wp.static(OUT_ALPHA)):
-        _atomic_add_f32(accum_cov, acc_idx, 1.0)
+      samples[local] = wp.vec4(rad[0], rad[1], rad[2], 1.0)
       return
 
     if out_on(out.bits, wp.static(OUT_HDR)):
@@ -2411,9 +2465,11 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
     offset: int,
     # Out:
     out: OutputArrays,
-    accum_hdr: wp.array1d[wp.vec3],
   ):
-    """Pass 2 grid-stride reflection bounce kernel: 100% compacted, CUDA-graph safe."""
+    """Pass 2 grid-stride reflection bounce kernel: 100% compacted, CUDA-graph safe. When samples
+    are summed afterwards (glass, `aa.spp > 1`), each row stores its reflected radiance in its own
+    `prim_rad`, read by `sw_fast_gather`; otherwise the row's pixel has this one row and it writes
+    the pixel."""
     n = wp.min(rq.count[0], rq.capacity)
     step = wp.max(stride, 1)
     use_accum = wp.static(glass) or disp.spp > 1
@@ -2474,7 +2530,7 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
           refl_rad += wp.cw_mul(coat_rad, coat_w)
 
       if use_accum:
-        _atomic_add_vec3(accum_hdr, worldid * disp.npix_world + adr, refl_rad)
+        rq.prim_rad[i] = refl_rad
       else:
         rad = rq.prim_rad[i] + refl_rad
         p = env.params
@@ -2584,15 +2640,15 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     env: EnvironmentArrays,
     # In:
     disp: FastSwDispatch,
+    chunk_offset: wp.int64,
     start_offset: wp.int64,
     # Out:
     out: OutputArrays,
-    accum_hdr: wp.array1d[wp.vec3],
-    accum_cov: wp.array1d[wp.float32],
+    samples: wp.array1d[wp.vec4],
     rq: SwReflQueue,
   ):
-    """Pass 1 glass/translucent layer tracer: traces layers, emits Fresnel/glossy reflections
-    to `rq` for Pass 2 (`sw_fast_pbr_refl_bounce_glass`), and accumulates into `accum_hdr`."""
+    """Pass 1 glass/translucent layer tracer: shade each layer and link its reflected rays in
+    emission order. The sample's local HDR and coverage go to `sw_fast_spp_resolve`."""
     slot = start_offset + wp.int64(wp.tid())
     n_aa = wp.max(disp.spp, 1)
     is_multi = n_aa > 1
@@ -2600,10 +2656,14 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     if is_multi:
       if slot >= disp.total_threads * wp.int64(n_aa * n_aa):
         return
+    elif slot >= disp.total_threads:
+      return
+    local = int(slot - chunk_offset)
+    rq.first[local] = -1
+    samples[local] = wp.vec4(0.0)
+    if is_multi:
       worldid, pix, sub, sx, sy = _decode_sample_slot(cams, out, disp, slot, want_rich)
     else:
-      if slot >= disp.total_threads:
-        return
       worldid, pix = _decode_pixel_slot(cams, out, disp, slot, want_rich)
       sub = 0
       sx = 0
@@ -2665,6 +2725,8 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     layers_done = int(0)
     medium = layer.empty_medium_stack()
     max_iters = _wf_layer_count(p, mats.bits, geo.bits2)
+    # The last row this sample emitted (-1: none yet): at most one per layer, which the queue holds.
+    last_row = int(-1)
     aov_written = bool(False)
     want_geom_aov = (
       sub == 0
@@ -2966,7 +3028,16 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
         need_refl = wp.length_sq(base_weight) > 0.0 or wp.length_sq(coat_weight) > 0.0
         if need_refl:
           slot_q = warp_atomic_alloc(rq.count)
+          if slot_q >= rq.capacity:
+            latch_queue_fault(rq.fault, wp.static(FAULT_REFLECTION), worldid, adr * n_aa * n_aa + sub, local,
+                              wp.int64(0), wp.int64(slot_q) + wp.int64(1), wp.int64(rq.capacity))
           if slot_q < rq.capacity:
+            rq.next[slot_q] = -1
+            if last_row < 0:
+              rq.first[local] = slot_q
+            else:
+              rq.next[last_row] = slot_q
+            last_row = slot_q
             rq.worldid[slot_q] = worldid
             rq.adr[slot_q] = adr
             rq.cam_lens[slot_q] = wp.vec3i(pix.camid, pix.lens.adr, pix.width * pix.height)
@@ -2985,8 +3056,6 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
               rq.coat_spread[slot_q] = coat_spread
               rq.coat_open[slot_q] = coat_open
               rq.coat_weight[slot_q] = coat_weight
-          else:
-            rad += wp.cw_mul(unoccluded, base_weight) + wp.cw_mul(coat_open, coat_weight)
 
       if has_next == 0:
         break
@@ -3010,9 +3079,6 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       if not pix.want_rgb or not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
         return
 
-    acc_idx = worldid * disp.npix_world + adr
-    _atomic_add_vec3(accum_hdr, acc_idx, rad)
-    if covered > 0.0 and out_on(out.bits, wp.static(OUT_ALPHA)):
-      _atomic_add_f32(accum_cov, acc_idx, 1.0)
+    samples[local] = wp.vec4(rad[0], rad[1], rad[2], wp.where(covered > 0.0, 1.0, 0.0))
 
   return sw_fast_pbr_glass

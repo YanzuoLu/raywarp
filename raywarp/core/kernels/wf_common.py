@@ -44,12 +44,22 @@ from raywarp.core.kernels.abi.structs import Cameras, OutputArrays, ParamsFields
 from raywarp.core.kernels.abi.tables import batched, in_table, instance_rgba, texture_id
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.generic import device_generic, specialize
+from raywarp.core.kernels.queue_fault import (
+  FAULT_BUDGET,
+  FAULT_CHAIN,
+  FAULT_CONTINUATION,
+  FAULT_REFLECTION,
+  FAULT_SHADOW,
+  QueueFault,
+  begin_queue_frame,
+  latch_queue_fault,
+)
 from raywarp.core.post.grading import color
 from raywarp.core.post.temporal.state import PrevCamera
 from raywarp.core.shade.lights import area as area_lights
 from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import evaluators as light_evaluators
-from raywarp.core.shade.lights import punctual, sources
+from raywarp.core.shade.lights import ltc, punctual, sources
 from raywarp.core.shade.lights.punctual import Light, Lights
 from raywarp.core.shade.materials import brdf, shape_normal, texture
 from raywarp.core.shade.materials.material import OPAQUE, Lobes, MaterialTables, Surface
@@ -440,6 +450,42 @@ class ClosestBatch:
   vis: VisBuffer
 
 
+SHADOW_FULL: Final = 0
+SHADOW_COUNT: Final = 1
+SHADOW_REPLAY: Final = 2
+EMIT_FAST: Final = 1
+EMIT_LEAN: Final = 2
+EMIT_BUDGET: Final = 3
+EMIT_REFLECT_FAST: Final = 4
+EMIT_REFLECT: Final = 5
+EMIT_AOV: Final = 6
+
+
+@wp.struct
+class ShadowEvent:
+  """Light emission inputs saved when a single root needs multiple shadow windows."""
+
+  lobes: Lobes
+  kind: int
+  world: int
+  dst: int
+  flags: int
+  seed: int
+  stream: int
+  light: int
+  point: wp.vec3
+  normal: wp.vec3
+  origin: wp.vec3
+  view: wp.vec3
+  head_dir: wp.vec3
+  head: wp.vec3
+  scale: wp.vec3
+  nov: float
+  sun: float
+  vndf_exposure: float
+  spread: float
+
+
 @wp.struct
 class ShadowBatch:
   """Vector-aligned 40 B/ray shadow queue plus radiance/visibility scatter accumulators.
@@ -448,6 +494,11 @@ class ShadowBatch:
   `meta`: `vec3i(world_flags, dst_slot, int(pack_unit(direction)))` (12 B, 16+16-bit octahedral
   unit direction). Total = 40 B/ray across 3 coalesced arrays with exact HDR weights and zero
   float-cast NaN hazards.
+
+  Ordered software batches keep one emission chain per producer, not per destination. Each
+  emitting thread sets its own `producer` for the batch and appends in program order. A row
+  retains its original destination and flags. The trace writes the row's result into `weight`
+  and, for soft shadows, `soft_pen_param`, for the owner to consume in chain order.
   """
 
   ray0: wp.array1d[wp.vec4]
@@ -455,6 +506,24 @@ class ShadowBatch:
   meta: wp.array1d[wp.vec3i]
   count: wp.array1d[wp.int32]
   capacity: wp.int32
+  next: wp.array1d[wp.int32]
+  first: wp.array1d[wp.int32]
+  last: wp.array1d[wp.int32]
+  ordered: wp.int32
+  track_lights: wp.int32
+  fault: QueueFault
+  producer: wp.int32
+  root: wp.int32
+  reflection_local: wp.int32
+  reflection_immediate: wp.array1d[wp.vec3]
+  phase: wp.int32
+  window_first: wp.int64
+  window_width: wp.int32
+  event: wp.array1d[ShadowEvent]
+  event_budget: wp.array1d[wp.int32]
+  emitted: wp.array1d[wp.int64]
+  prefix: wp.array1d[wp.int64]
+  cursor: wp.array1d[wp.int64]
   accum_hdr: wp.array1d[wp.vec3]
   accum_direct: wp.array1d[wp.vec3]
   accum_indirect: wp.array1d[wp.vec3]
@@ -474,7 +543,12 @@ class ShadowBatch:
 
 @wp.struct
 class ReflectQueue:
-  """Compacted glossy/clearcoat reflection queue paired with `ClosestBatch` rays."""
+  """Compacted glossy/clearcoat reflection queue paired with `ClosestBatch` rays.
+
+  With `ordered` set, each sample's rows are linked in the order they were emitted (primary base
+  then coat, then each layer's), from `first` to `last` (one per sample of the chunk, -1: none).
+  Stage 3B leaves each row's own result in `weight`.
+  """
 
   weight: wp.array1d[wp.vec3]
   unoccluded: wp.array1d[wp.vec3]
@@ -486,6 +560,11 @@ class ReflectQueue:
   seed_stream: wp.array1d[wp.vec2i]
   count: wp.array1d[wp.int32]
   capacity: wp.int32
+  ordered: wp.int32
+  fault: QueueFault
+  next: wp.array1d[wp.int32]
+  first: wp.array1d[wp.int32]
+  last: wp.array1d[wp.int32]
 
 
 @wp.struct
@@ -508,11 +587,16 @@ class LayerQueue:
   medium: wp.array1d[layer.MediumStack]
   count: wp.array1d[wp.int32]
   capacity: wp.int32
+  fault: QueueFault
 
 
 @wp.struct
 class BudgetQueue:
-  """Compacted shadow-budget and far-field visibility items resolved after Stage 3A shadows."""
+  """Compacted shadow-budget and far-field visibility items resolved after Stage 3A shadows.
+
+  Ordered queues (`next` holds a row per queue row): each sample's rows of a batch are linked in
+  the order they were emitted, from `first` to `last` (one per sample of the chunk, -1: none).
+  """
 
   dst_slot: wp.array1d[wp.int32]
   mode_flags: wp.array1d[wp.int32]
@@ -525,6 +609,23 @@ class BudgetQueue:
   next_y: wp.array1d[wp.float32]
   count: wp.array1d[wp.int32]
   capacity: wp.int32
+  ordered: wp.int32
+  next: wp.array1d[wp.int32]
+  first: wp.array1d[wp.int32]
+  last: wp.array1d[wp.int32]
+
+
+@wp.struct
+class PartialPixel:
+  """The single pixel kept open when its samples cannot all fit in one chunk."""
+
+  hdr: wp.vec3
+  first_hdr: wp.vec3
+  covered: float
+  first_hit: int
+  direct: wp.vec3
+  indirect: wp.vec3
+  shadow: float
 
 
 @wp.struct
@@ -543,6 +644,9 @@ class WavefrontChunk:
   spp_shift: wp.uint32
   spp2_mul: wp.uint32
   spp2_shift: wp.uint32
+  sample_start: wp.int32
+  sample_count: wp.int32
+  partial: wp.array1d[PartialPixel]
   cam_model: wp.int32
   trace_flags: wp.int32
   has_center_vis: wp.int32
@@ -565,6 +669,13 @@ class WavefrontChunk:
   soft_buf: wp.array1d[wp.uint32]
   unsh_buf: wp.array1d[wp.uint32]
   soft_meta: wp.array1d[wp.uint32]
+
+
+@wp.func(inline=True)
+def _chunk_sample_count(chunk: WavefrontChunk) -> int:
+  if chunk.sample_count != 0:
+    return chunk.sample_count
+  return chunk.chunk_worlds * chunk.chunk_nray * chunk.spp * chunk.spp
 
 
 @wp.func(inline=True)
@@ -1133,6 +1244,159 @@ def _clear_direct_shadow_slot(
 
 
 @wp.func(inline=True)
+def _append_row(
+  # Out:
+  first: wp.array1d[wp.int32],
+  last: wp.array1d[wp.int32],
+  links: wp.array1d[wp.int32],
+  # In:
+  head: int,
+  row: int,
+  fault: QueueFault,
+  world: int,
+  root: int,
+):
+  """Links `row` behind the rows of chain `head` (`first[head]` to `last[head]`, then `links`):
+  only the chain's one emitting thread of the batch calls it."""
+  if head < 0 or head >= last.shape[0] or row < 0 or row >= links.shape[0]:
+    latch_queue_fault(fault, wp.static(FAULT_CHAIN), world, root, head, wp.int64(0), wp.int64(row), wp.int64(links.shape[0]))
+    return
+  tail = last[head]
+  if tail < -1 or tail >= row:
+    latch_queue_fault(fault, wp.static(FAULT_CHAIN), world, root, head, wp.int64(0), wp.int64(tail), wp.int64(row))
+    return
+  links[row] = -1
+  if tail < 0:
+    first[head] = row
+  else:
+    links[tail] = row
+  last[head] = row
+
+
+@wp.func(inline=True)
+def _clear_chain(
+  # Out:
+  first: wp.array1d[wp.int32],
+  last: wp.array1d[wp.int32],
+  # In:
+  head: int,
+):
+  """Empties chain `head` (its emitting thread, before it emits)."""
+  first[head] = -1
+  last[head] = -1
+
+
+@wp.func(inline=True)
+def _link_shadow_row(sq: ShadowBatch, idx: int, world: int):
+  """Appends to the emitting thread's chain, regardless of the row's destination."""
+  if sq.ordered != 0:
+    _append_row(sq.first, sq.last, sq.next, sq.producer, idx, sq.fault, world, sq.root)
+
+
+@wp.func(inline=True)
+def _clear_shadow_chain(sq: ShadowBatch, producer: int):
+  """Clears the chain of `producer` before it emits any rows."""
+  if sq.ordered != 0:
+    _clear_chain(sq.first, sq.last, producer)
+
+
+@wp.func(inline=True)
+def _link_budget_row(
+  # Out:
+  sq: ShadowBatch,
+  bq: BudgetQueue,
+  # In:
+  bi: int,
+  world: int,
+  dst_slot: int,
+):
+  """Links a budget row and initializes both of its sums before its shadow rays are emitted."""
+  if bq.ordered != 0:
+    _append_row(bq.first, bq.last, bq.next, dst_slot, bi, sq.fault, world, dst_slot)
+    sq.budget_vis[2 * bi] = wp.vec3(0.0)
+    sq.budget_vis[2 * bi + 1] = wp.vec3(0.0)
+
+
+@wp.func(inline=True)
+def _claim_budget_row(sq: ShadowBatch, bq: BudgetQueue, world: int, dst_slot: int) -> int:
+  """Allocate the producer's budget once, or reuse the same row when replaying its emissions."""
+  if sq.phase == wp.static(SHADOW_REPLAY):
+    return sq.event_budget[sq.producer]
+  bi = warp_atomic_alloc(bq.count)
+  if bi >= bq.capacity:
+    latch_queue_fault(sq.fault, wp.static(FAULT_BUDGET), world, dst_slot, sq.producer, sq.window_first,
+                      wp.int64(bi) + wp.int64(1), wp.int64(bq.capacity))
+    return -1
+  _link_budget_row(sq, bq, bi, world, dst_slot)
+  if sq.phase == wp.static(SHADOW_COUNT):
+    sq.event_budget[sq.producer] = bi
+  return bi
+
+
+@wp.func(inline=True)
+def _shadow_slot(sq: ShadowBatch) -> int:
+  """Give actual shadow emissions ordinals before compaction; skipped samples do not reach here."""
+  if sq.phase == wp.static(SHADOW_COUNT):
+    sq.emitted[sq.producer] = sq.emitted[sq.producer] + wp.int64(1)
+    return -1
+  if sq.phase == wp.static(SHADOW_REPLAY):
+    j = sq.cursor[sq.producer]
+    sq.cursor[sq.producer] = j + wp.int64(1)
+    offset = sq.prefix[sq.producer] + j - sq.window_first
+    if offset < wp.int64(0) or offset >= wp.int64(sq.window_width):
+      return -1
+  return warp_atomic_alloc(sq.count)
+
+
+@wp.func(inline=True)
+def _record_shadow_event(
+  sq: ShadowBatch,
+  kind: int,
+  world: int,
+  lobes: Lobes,
+  point: wp.vec3,
+  normal: wp.vec3,
+  origin: wp.vec3,
+  view: wp.vec3,
+  nov: float,
+  seed: int,
+  stream: int,
+  head_dir: wp.vec3,
+  head: wp.vec3,
+  scale: wp.vec3,
+  dst: int,
+  flags: int,
+  light: int,
+  sun: float,
+  vndf_exposure: float,
+  spread: float,
+):
+  """Snapshot the same light-loop arguments used to count emissions on the first pass."""
+  if sq.phase == wp.static(SHADOW_COUNT):
+    event = ShadowEvent()
+    event.kind = kind
+    event.world = world
+    event.lobes = lobes
+    event.point = point
+    event.normal = normal
+    event.origin = origin
+    event.view = view
+    event.nov = nov
+    event.seed = seed
+    event.stream = stream
+    event.head_dir = head_dir
+    event.head = head
+    event.scale = scale
+    event.dst = dst
+    event.flags = flags
+    event.light = light
+    event.sun = sun
+    event.vndf_exposure = vndf_exposure
+    event.spread = spread
+    sq.event[sq.producer] = event
+
+
+@wp.func(inline=True)
 def _push_shadow_ray(
   # Out:
   sq: ShadowBatch,
@@ -1145,10 +1409,14 @@ def _push_shadow_ray(
   flags: int,
   dst_slot: int,
 ):
-  """Appends one shadow ray to `ShadowBatch` using warp-aggregated atomic allocation."""
-  idx = warp_atomic_alloc(sq.count)
-  if idx < sq.capacity:
+  """Appends one shadow ray to the current batch using warp-aggregated atomic allocation."""
+  idx = _shadow_slot(sq)
+  if idx >= sq.capacity:
+    latch_queue_fault(sq.fault, wp.static(FAULT_SHADOW), worldid, sq.root, sq.producer, sq.window_first,
+                      wp.int64(idx) + wp.int64(1), wp.int64(sq.capacity))
+  if idx >= 0 and idx < sq.capacity:
     _store_shadow_slot(sq, idx, origin, direction, max_dist, weight, worldid, flags, dst_slot)
+    _link_shadow_row(sq, idx, worldid)
 
 
 @wp.func(inline=True)
@@ -1167,10 +1435,14 @@ def _push_shadow_ray_li(
   li: int,
 ):
   """Appends one shadow ray to `ShadowBatch` and records `li` when 64-bit `shadowLink` is active."""
-  idx = warp_atomic_alloc(sq.count)
-  if idx < sq.capacity:
+  idx = _shadow_slot(sq)
+  if idx >= sq.capacity:
+    latch_queue_fault(sq.fault, wp.static(FAULT_SHADOW), worldid, sq.root, sq.producer, sq.window_first,
+                      wp.int64(idx) + wp.int64(1), wp.int64(sq.capacity))
+  if idx >= 0 and idx < sq.capacity:
     _store_shadow_slot(sq, idx, origin, direction, max_dist, weight, worldid, flags, dst_slot)
-    if shadow_light_idx.shape[0] > 1 and idx < shadow_light_idx.shape[0]:
+    _link_shadow_row(sq, idx, worldid)
+    if sq.track_lights != 0 and idx < shadow_light_idx.shape[0]:
       shadow_light_idx[idx] = li
 
 
@@ -1195,10 +1467,14 @@ def _push_soft_shadow_ray_li(
   hit_cone: float,
 ):
   """Appends one penumbra-filtered shadow ray with blocker-distance parameters."""
-  idx = warp_atomic_alloc(sq.count)
-  if idx < sq.capacity:
+  idx = _shadow_slot(sq)
+  if idx >= sq.capacity:
+    latch_queue_fault(sq.fault, wp.static(FAULT_SHADOW), worldid, sq.root, sq.producer, sq.window_first,
+                      wp.int64(idx) + wp.int64(1), wp.int64(sq.capacity))
+  if idx >= 0 and idx < sq.capacity:
     _store_shadow_slot(sq, idx, origin, direction, max_dist, weight, worldid, flags, dst_slot)
-    if shadow_light_idx.shape[0] > 1 and idx < shadow_light_idx.shape[0]:
+    _link_shadow_row(sq, idx, worldid)
+    if sq.track_lights != 0 and idx < shadow_light_idx.shape[0]:
       shadow_light_idx[idx] = li
     if idx < sq.soft_pix_dst.shape[0]:
       sq.soft_pix_dst[idx] = pix_dst
@@ -1216,12 +1492,15 @@ def _scatter_soft_shadow_hit(
   t_blk: float,
 ):
   """Scatters one penumbra-filtered shadow ray's visibility and blocker distance into per-pixel
-  buffers (`soft_accum`, `soft_pen_acc`, `soft_state_bits`)."""
+  buffers (`soft_accum`, `soft_pen_acc`, `soft_state_bits`). In an ordered batch it leaves its
+  penumbra sums in its own `soft_pen_param` instead, the reduction adding them and the visibility
+  (`ShadowBatch`)."""
   if idx >= sq.soft_pix_dst.shape[0]:
     return
   pix_dst = sq.soft_pix_dst[idx]
   if pix_dst < 0:
     return
+  ordered = sq.ordered != 0
   vis_hi = wp.max(vis[0], wp.max(vis[1], vis[2]))
   bits = wp.uint32(shadow_penumbra.SOFT_BIT_ANY)
   if vis_hi < 0.999:
@@ -1229,8 +1508,9 @@ def _scatter_soft_shadow_hit(
   if vis_hi > 0.001:
     bits = bits | wp.uint32(shadow_penumbra.SOFT_BIT_LIT)
   wf_atomic_or_u32(sq.soft_state_bits, pix_dst, bits)
-  if vis_hi > 0.0:
+  if vis_hi > 0.0 and not ordered:
     wf_atomic_add_vec3(sq.soft_accum, pix_dst, wp.cw_mul(weight, vis))
+  pen = wp.vec2(0.0)
   if vis_hi < 0.999:
     pp = sq.soft_pen_param[idx]
     c_lum = pp[0]
@@ -1240,7 +1520,96 @@ def _scatter_soft_shadow_hit(
       pen_px, occ_w = shadow_penumbra.penumbra_px(vis, t_blk, is_dir, wp.max(d_lit, 0.0), pp[2], pp[3])
       if occ_w > 0.001:
         pw = c_lum * occ_w
-        wf_atomic_add_vec2(sq.soft_pen_acc, pix_dst, wp.vec2(pen_px * pw, pw))
+        pen = wp.vec2(pen_px * pw, pw)
+  if ordered:
+    sq.soft_pen_param[idx] = wp.vec4(pen[0], pen[1], 0.0, 0.0)
+  elif pen[1] > 0.0:
+    wf_atomic_add_vec2(sq.soft_pen_acc, pix_dst, pen)
+
+
+@wp.func_native(
+  """
+  #if defined(__CUDA_ARCH__)
+  return __fadd_rn(a, b);
+  #else
+  return a + b;
+  #endif
+  """
+)
+def add_f32_term(a: float, b: float) -> float:
+  """Add a rounded f32 term without contracting its preceding multiplication into the sum."""
+  ...
+
+
+@wp.func(inline=True)
+def add_vec3_term(a: wp.vec3, b: wp.vec3) -> wp.vec3:
+  """Three independent f32 term additions."""
+  return wp.vec3(add_f32_term(a[0], b[0]), add_f32_term(a[1], b[1]), add_f32_term(a[2], b[2]))
+
+
+@wp.func(inline=True)
+def _add_row_result(
+  # Out:
+  sq: ShadowBatch,
+  # In:
+  row: int,
+  dst: int,
+  aov_flags: int,
+):
+  """Adds ordered shadow row `row`'s result (`ShadowBatch`) to its sums as the unordered trace
+  would: radiance to `dst`, the AOVs by `aov_flags`, budget and shadow-AOV visibility by its own
+  flags and `dst_slot`, the penumbra filter's sums to its pixel."""
+  res = sq.weight[row]
+  meta = sq.meta[row]
+  flags = (meta[0] >> wp.static(FLAG_SHIFT)) & 0xFF
+  lit = res[0] != 0.0 or res[1] != 0.0 or res[2] != 0.0
+  if (flags & wp.static(SH_FLAG_SOFT)) != 0 and row < sq.soft_pix_dst.shape[0]:
+    pix = sq.soft_pix_dst[row]
+    if pix >= 0:
+      if lit:
+        sq.soft_accum[pix] = sq.soft_accum[pix] + res
+      pen = sq.soft_pen_param[row]
+      if pen[1] > 0.0:
+        sq.soft_pen_acc[pix] = sq.soft_pen_acc[pix] + wp.vec2(pen[0], pen[1])
+  if not lit:
+    return
+  if (flags & wp.static(SH_FLAG_BUDGET)) != 0:
+    sq.budget_vis[meta[1]] = sq.budget_vis[meta[1]] + res
+  elif (flags & wp.static(SH_FLAG_SHADOW_AOV)) != 0:
+    term = (res[0] + res[1] + res[2]) * wp.static(1.0 / 3.0)
+    sq.shadow_aov[meta[1]] = add_f32_term(sq.shadow_aov[meta[1]], term)
+  else:
+    sq.accum_hdr[dst] = sq.accum_hdr[dst] + res
+    if (aov_flags & wp.static(SH_FLAG_DIRECT)) != 0:
+      sq.accum_direct[dst] = sq.accum_direct[dst] + res
+    if (aov_flags & wp.static(SH_FLAG_INDIRECT)) != 0:
+      sq.accum_indirect[dst] = sq.accum_indirect[dst] + res
+
+
+@wp.func(inline=True)
+def _add_shadow_chain(sq: ShadowBatch, head: int):
+  """Commits a producer's shadow rows to their original destinations, in emission order."""
+  if head < 0 or head >= sq.first.shape[0]:
+    latch_queue_fault(sq.fault, wp.static(FAULT_CHAIN), -1, head, head, sq.window_first,
+                      wp.int64(head), wp.int64(sq.first.shape[0]))
+    return
+  row = sq.first[head]
+  if row == -1:
+    return
+  n = wp.min(sq.count[0], sq.capacity)
+  while row != -1:
+    if row < 0 or row >= n:
+      latch_queue_fault(sq.fault, wp.static(FAULT_CHAIN), -1, head, head, sq.window_first, wp.int64(row), wp.int64(n))
+      return
+    meta = sq.meta[row]
+    flags = (meta[0] >> wp.static(FLAG_SHIFT)) & 0xFF
+    next_row = sq.next[row]
+    if next_row != -1 and next_row <= row:
+      latch_queue_fault(sq.fault, wp.static(FAULT_CHAIN), meta[0] & wp.static(WORLD_MASK), head, head,
+                        sq.window_first, wp.int64(next_row), wp.int64(n))
+      return
+    _add_row_result(sq, row, meta[1], flags)
+    row = next_row
 
 
 @wp.func(inline=True)
@@ -1281,9 +1650,16 @@ def _push_reflect_ray(
   pixel_seed: int,
   stream: int,
 ):
-  """Appends one glossy/clearcoat reflection ray to `ReflectQueue` and `ClosestBatch`."""
+  """Appends one glossy/clearcoat reflection ray to `ReflectQueue` and `ClosestBatch` (linked
+  behind sample `dst_slot`'s earlier rows when ordered)."""
   idx = warp_atomic_alloc(rq.count)
-  if idx < rq.capacity and idx < cb.capacity:
+  cap = wp.min(rq.capacity, cb.capacity)
+  if idx >= cap:
+    latch_queue_fault(rq.fault, wp.static(FAULT_REFLECTION), worldid, dst_slot, dst_slot, wp.int64(0),
+                      wp.int64(idx) + wp.int64(1), wp.int64(cap))
+  if idx < cap:
+    if rq.ordered != 0:
+      _append_row(rq.first, rq.last, rq.next, dst_slot, idx, rq.fault, worldid, dst_slot)
     _push_closest_ray(cb, idx, origin, direction, float(MJ_MAXVAL), _pack_wf(worldid, 0), -1)
     rq.weight[idx] = weight
     rq.unoccluded[idx] = unoccluded
@@ -1366,7 +1742,11 @@ def _push_layer_ray(
 ):
   """Appends one translucent continuation layer to `LayerQueue` and `ClosestBatch`."""
   idx = warp_atomic_alloc(lq.count)
-  if idx < lq.capacity and idx < cb.capacity:
+  cap = wp.min(lq.capacity, cb.capacity)
+  if idx >= cap:
+    latch_queue_fault(lq.fault, wp.static(FAULT_CONTINUATION), worldid, dst_slot, dst_slot, wp.int64(0),
+                      wp.int64(idx) + wp.int64(1), wp.int64(cap))
+  if idx < cap:
     _push_closest_ray(cb, idx, origin, direction, remaining, _pack_wf(worldid, 0), inside)
     lq.origin[idx] = origin
     lq.direction[idx] = direction
@@ -1393,7 +1773,12 @@ def _add_direct_radiance(
   val: wp.vec3,
   flags: int,
 ):
-  """Adds unshadowed radiance directly to `accum_hdr` (and `accum_direct`/`accum_indirect` AOVs)."""
+  """Adds an immediate light term that does not need an emitted ray."""
+  if sq.phase == wp.static(SHADOW_REPLAY):
+    return
+  if sq.reflection_local != 0:
+    sq.reflection_immediate[sq.producer] = sq.reflection_immediate[sq.producer] + val
+    return
   if (flags & wp.static(SH_FLAG_BUDGET)) != 0:
     warp_atomic_add_vec3(sq.budget_vis, dst_slot, val)
     return
@@ -1523,7 +1908,7 @@ def _emit_single_direct_shadow_ld(
 
 
 @wp.func
-def _emit_soft_penumbra_light(  # noqa: PLR0915 (penumbra 1/2-ray blue-noise shadow emission)
+def _emit_soft_penumbra_light(  # noqa: C901, PLR0915 (penumbra 1/2-ray blue-noise shadow emission)
   # Model:
   geo: WavefrontGeo,
   lit: Lights,
@@ -1575,8 +1960,9 @@ def _emit_soft_penumbra_light(  # noqa: PLR0915 (penumbra 1/2-ray blue-noise sha
       area_on, is_area, is_dir, light, al, origin, normal, l_dir, u0s - wp.floor(u0s), u1s - wp.floor(u1s)
     )
 
-  sq.soft_unsh[pix_dst] = sq.soft_unsh[pix_dst] + c
-  sq.soft_state_bits[pix_dst] = sq.soft_state_bits[pix_dst] | wp.uint32(shadow_penumbra.SOFT_BIT_ANY)
+  if sq.phase != wp.static(SHADOW_REPLAY):
+    sq.soft_unsh[pix_dst] = sq.soft_unsh[pix_dst] + c
+    sq.soft_state_bits[pix_dst] = sq.soft_state_bits[pix_dst] | wp.uint32(shadow_penumbra.SOFT_BIT_ANY)
 
   sh_flags = base_flags | wp.static(SH_FLAG_SOFT)
   if (geo.rt.flags & wp.static(toggles.TRANSLUCENT_SHADOWS)) != 0:
@@ -1614,8 +2000,9 @@ def _emit_soft_penumbra_light(  # noqa: PLR0915 (penumbra 1/2-ray blue-noise sha
           _add_direct_radiance(sq, dst_slot, ws1, base_flags)
         else:
           imm_add += ws1
-        sq.soft_accum[pix_dst] = sq.soft_accum[pix_dst] + ws1
-        sq.soft_state_bits[pix_dst] = sq.soft_state_bits[pix_dst] | wp.uint32(shadow_penumbra.SOFT_BIT_LIT)
+        if sq.phase != wp.static(SHADOW_REPLAY):
+          sq.soft_accum[pix_dst] = sq.soft_accum[pix_dst] + ws1
+          sq.soft_state_bits[pix_dst] = sq.soft_state_bits[pix_dst] | wp.uint32(shadow_penumbra.SOFT_BIT_LIT)
     if sq.soft_filter == 2 and w2 > 0.0:
       ws2 = weight * (w2 * inv_w)
       if do2:
@@ -1641,8 +2028,9 @@ def _emit_soft_penumbra_light(  # noqa: PLR0915 (penumbra 1/2-ray blue-noise sha
           _add_direct_radiance(sq, dst_slot, ws2, base_flags)
         else:
           imm_add += ws2
-        sq.soft_accum[pix_dst] = sq.soft_accum[pix_dst] + ws2
-        sq.soft_state_bits[pix_dst] = sq.soft_state_bits[pix_dst] | wp.uint32(shadow_penumbra.SOFT_BIT_LIT)
+        if sq.phase != wp.static(SHADOW_REPLAY):
+          sq.soft_accum[pix_dst] = sq.soft_accum[pix_dst] + ws2
+          sq.soft_state_bits[pix_dst] = sq.soft_state_bits[pix_dst] | wp.uint32(shadow_penumbra.SOFT_BIT_LIT)
     return True, imm_add
 
   if is_area:
@@ -1672,9 +2060,133 @@ def _emit_soft_penumbra_light(  # noqa: PLR0915 (penumbra 1/2-ray blue-noise sha
     _add_direct_radiance(sq, dst_slot, weight, base_flags)
   else:
     imm_add += weight
-  sq.soft_accum[pix_dst] = sq.soft_accum[pix_dst] + weight
-  sq.soft_state_bits[pix_dst] = sq.soft_state_bits[pix_dst] | wp.uint32(shadow_penumbra.SOFT_BIT_LIT)
+  if sq.phase != wp.static(SHADOW_REPLAY):
+    sq.soft_accum[pix_dst] = sq.soft_accum[pix_dst] + weight
+    sq.soft_state_bits[pix_dst] = sq.soft_state_bits[pix_dst] | wp.uint32(shadow_penumbra.SOFT_BIT_LIT)
   return True, imm_add
+
+
+@wp.struct
+class AreaShadowPattern:
+  """The complete shape-sample normalization, shared by full and windowed area shadows."""
+
+  area: area_lights.AreaLight
+  origin: wp.vec3
+  normal: wp.vec3
+  pattern: wp.vec3i
+  count: int
+  wsum: float
+
+
+@wp.func(inline=False)
+def _prepare_area_shadow(
+  al: area_lights.AreaLight, origin: wp.vec3, normal: wp.vec3, count: int, seed: int, stream: int, nlight: int, li: int
+) -> AreaShadowPattern:
+  e = AreaShadowPattern()
+  e.area = al
+  e.origin = origin
+  e.normal = normal
+  e.count = count
+  if count == 1:
+    return e
+  e.pattern = area_lights.pattern_of(seed, stream, nlight, li, count)
+  is_rect = al.shape == wp.static(area_lights.SHAPE_RECT)
+  base_v = al.center - origin
+  r_ax = al.axis_x * al.half[0]
+  r_ay = al.axis_y * al.half[1]
+  d2_ref = wp.max(wp.dot(base_v, base_v), 1.0e-8)
+  wsum = float(0.0)
+  for k in range(count):
+    u = area_lights.pattern_point(e.pattern, k)
+    to_target = (
+      base_v + r_ax * (2.0 * u[0] - 1.0) + r_ay * (2.0 * u[1] - 1.0)
+      if is_rect else area_lights.sample_curved(al, origin, u) - origin
+    )
+    d2 = wp.dot(to_target, to_target)
+    if d2 <= 0.0:
+      wsum += 1.0
+    else:
+      d = wp.sqrt(d2)
+      w_cos = wp.dot(to_target / d, normal)
+      if w_cos > 0.0:
+        if is_rect:
+          s_d = d2_ref / wp.max(d2, 1.0e-12)
+          wsum += w_cos * s_d * wp.sqrt(s_d)
+        else:
+          wsum += w_cos
+  e.wsum = wsum
+  return e
+
+
+@wp.func(inline=False)
+def _prepared_area_sample(e: AreaShadowPattern, k: int) -> tuple[wp.vec3, float, float]:
+  """Use the same rounded sample geometry in the first pass and in each replay window."""
+  al, origin, normal = e.area, e.origin, e.normal
+  base_v = al.center - origin
+  is_rect = al.shape == wp.static(area_lights.SHAPE_RECT)
+  r_ax = al.axis_x * al.half[0]
+  r_ay = al.axis_y * al.half[1]
+  d2_ref = wp.max(wp.dot(base_v, base_v), 1.0e-8)
+  inv_w = 1.0 / e.wsum
+  u = area_lights.pattern_point(e.pattern, k)
+  to_target = (
+    base_v + r_ax * (2.0 * u[0] - 1.0) + r_ay * (2.0 * u[1] - 1.0)
+    if is_rect else area_lights.sample_curved(al, origin, u) - origin
+  )
+  d2 = wp.dot(to_target, to_target)
+  if d2 <= 0.0:
+    return wp.vec3(0.0), -1.0, inv_w
+  d = wp.sqrt(d2)
+  ray_d = to_target / d
+  w_cos = wp.dot(ray_d, normal)
+  if w_cos <= 0.0:
+    return wp.vec3(0.0), 0.0, 0.0
+  ray_w = w_cos
+  if is_rect:
+    s_d = d2_ref / wp.max(d2, 1.0e-12)
+    ray_w = w_cos * s_d * wp.sqrt(s_d)
+  return ray_d, d * wp.static(area_lights.SHADOW_END), ray_w * inv_w
+
+
+@wp.func
+def _emit_prepared_area_shadow(
+  sq: ShadowBatch, shadow_light_idx: wp.array1d[wp.int32], e: AreaShadowPattern, worldid: int,
+  li: int, weight: wp.vec3, dst_slot: int, sh_flags: int, base_flags: int,
+):
+  al, origin, normal = e.area, e.origin, e.normal
+  base_v = al.center - origin
+  if e.count == 1:
+    to_target = base_v
+    d = wp.length(to_target)
+    if d > 0.0 and wp.dot(to_target, normal) <= 0.0:
+      to_target = area_lights.horizon_fallback_point(al, normal) - origin
+      d = wp.length(to_target)
+    if d <= 0.0 or wp.dot(to_target, normal) <= 0.0:
+      _add_direct_radiance(sq, dst_slot, weight, base_flags)
+    else:
+      _push_shadow_ray_li(
+        sq, shadow_light_idx, origin, to_target / d, d * wp.static(area_lights.SHADOW_END),
+        weight, worldid, sh_flags, dst_slot, li,
+      )
+    return
+  if e.wsum <= 0.0:
+    to_fb = area_lights.horizon_fallback_point(al, normal) - origin
+    d_fb = wp.length(to_fb)
+    if d_fb > 0.0 and wp.dot(to_fb, normal) > 0.0:
+      _push_shadow_ray_li(
+        sq, shadow_light_idx, origin, to_fb / d_fb, d_fb * wp.static(area_lights.SHADOW_END),
+        weight, worldid, sh_flags, dst_slot, li,
+      )
+    else:
+      _add_direct_radiance(sq, dst_slot, weight, base_flags)
+    return
+  for k in range(e.count):
+    ray_d, max_dist, factor = _prepared_area_sample(e, k)
+    if max_dist < 0.0:
+      _add_direct_radiance(sq, dst_slot, weight * factor, base_flags)
+    elif max_dist > 0.0:
+      _push_shadow_ray_li(sq, shadow_light_idx, origin, ray_d, max_dist,
+                          weight * factor, worldid, sh_flags, dst_slot, li)
 
 
 @wp.func
@@ -1708,110 +2220,10 @@ def _emit_light_shadows_linked_ld[G: OptixFields](  # noqa: C901, PLR0915  # han
       sh_flags = sh_flags | wp.static(SH_FLAG_TINTED)
   is_area = (lit.bits & wp.static(toggles.CLASS_AREA)) != 0 and light.shape != wp.static(area_lights.SHAPE_NONE)
   if is_area:
-    al = area_lights.area_of(light)
-    count = wp.max(geo.rt.shadow_samples, 1)
-    centre = count == 1
-    is_rect = al.shape == wp.static(area_lights.SHAPE_RECT)
-    base_v = al.center - origin
-    r_ax = al.axis_x * al.half[0]
-    r_ay = al.axis_y * al.half[1]
-    d2_ref = wp.max(wp.dot(base_v, base_v), 1.0e-8)
-    pattern = wp.vec3i(0)
-    if not centre:
-      pattern = area_lights.pattern_of(seed, stream, lit.nlight, li, count)
-    if centre:
-      to_target = base_v
-      d = wp.length(to_target)
-      if d > 0.0 and wp.dot(to_target, normal) <= 0.0:
-        to_target = area_lights.horizon_fallback_point(al, normal) - origin
-        d = wp.length(to_target)
-      if d <= 0.0 or wp.dot(to_target, normal) <= 0.0:
-        _add_direct_radiance(sq, dst_slot, weight, base_flags)
-      else:
-        _push_shadow_ray_li(
-          sq,
-          shadow_light_idx,
-          origin,
-          to_target / d,
-          d * wp.static(area_lights.SHADOW_END),
-          weight,
-          worldid,
-          sh_flags,
-          dst_slot,
-          li,
-        )
-      return
-    wsum = float(0.0)
-    for k in range(count):
-      u = area_lights.pattern_point(pattern, k)
-      to_target = (
-        base_v + r_ax * (2.0 * u[0] - 1.0) + r_ay * (2.0 * u[1] - 1.0)
-        if is_rect
-        else area_lights.sample_curved(al, origin, u) - origin
-      )
-      d2 = wp.dot(to_target, to_target)
-      if d2 <= 0.0:
-        wsum += 1.0
-      else:
-        d = wp.sqrt(d2)
-        w_cos = wp.dot(to_target / d, normal)
-        if w_cos > 0.0:
-          if is_rect:
-            s_d = d2_ref / wp.max(d2, 1.0e-12)
-            wsum += w_cos * s_d * wp.sqrt(s_d)
-          else:
-            wsum += w_cos
-    if wsum <= 0.0:
-      to_fb = area_lights.horizon_fallback_point(al, normal) - origin
-      d_fb = wp.length(to_fb)
-      if d_fb > 0.0 and wp.dot(to_fb, normal) > 0.0:
-        _push_shadow_ray_li(
-          sq,
-          shadow_light_idx,
-          origin,
-          to_fb / d_fb,
-          d_fb * wp.static(area_lights.SHADOW_END),
-          weight,
-          worldid,
-          sh_flags,
-          dst_slot,
-          li,
-        )
-      else:
-        _add_direct_radiance(sq, dst_slot, weight, base_flags)
-      return
-    inv_w = 1.0 / wsum
-    for k in range(count):
-      u = area_lights.pattern_point(pattern, k)
-      to_target = (
-        base_v + r_ax * (2.0 * u[0] - 1.0) + r_ay * (2.0 * u[1] - 1.0)
-        if is_rect
-        else area_lights.sample_curved(al, origin, u) - origin
-      )
-      d2 = wp.dot(to_target, to_target)
-      if d2 <= 0.0:
-        _add_direct_radiance(sq, dst_slot, weight * inv_w, base_flags)
-      else:
-        d = wp.sqrt(d2)
-        ray_d = to_target / d
-        w_cos = wp.dot(ray_d, normal)
-        if w_cos > 0.0:
-          ray_w = w_cos
-          if is_rect:
-            s_d = d2_ref / wp.max(d2, 1.0e-12)
-            ray_w = w_cos * s_d * wp.sqrt(s_d)
-          _push_shadow_ray_li(
-            sq,
-            shadow_light_idx,
-            origin,
-            ray_d,
-            d * wp.static(area_lights.SHADOW_END),
-            weight * (ray_w * inv_w),
-            worldid,
-            sh_flags,
-            dst_slot,
-            li,
-          )
+    prepared = _prepare_area_shadow(
+      area_lights.area_of(light), origin, normal, wp.max(geo.rt.shadow_samples, 1), seed, stream, lit.nlight, li,
+    )
+    _emit_prepared_area_shadow(sq, shadow_light_idx, prepared, worldid, li, weight, dst_slot, sh_flags, base_flags)
     return
 
   # Punctual light: directional or point/spot/cosine (reuses pre-evaluated l_dir & dist).
@@ -2142,6 +2554,16 @@ def _wf_layer_count[P: ParamsFields](p: P, bits: int, bits2: int) -> int:
   return 1
 
 
+def layer_count(rt_flags: int, max_layers: int, bits: int, bits2: int) -> int:
+  """`_wf_layer_count` on the host, from the launch's `Params.rt.flags` and `max_layers`, the
+  materials' `bits` and the geometry's `bits2`: the steps of a layer loop, its last included."""
+  if (rt_flags & toggles.TRANSPARENCY) != 0 and (bits2 & toggles.TRANSPARENCY) != 0:
+    if (bits & toggles.CLASS_GLASS) != 0:
+      return 2 * max_layers + 1
+    return max_layers + 1
+  return 1
+
+
 @wp.func(inline=True)
 @device_generic
 def _wf_medium_priority[M: MaterialTables](
@@ -2354,6 +2776,8 @@ def _wf_blend_smooth(
 
 @wp.kernel(enable_backward=False)
 def reset_queues_kernel(
+  fault: QueueFault,
+  first_chunk: int,
   # Out:
   sq_count: wp.array1d[wp.int32],
   rq_count: wp.array1d[wp.int32],
@@ -2367,6 +2791,8 @@ def reset_queues_kernel(
   lq_a_count[0] = 0
   lq_b_count[0] = 0
   bq_count[0] = 0
+  if first_chunk != 0:
+    begin_queue_frame(fault)
 
 
 @wp.kernel(enable_backward=False)
@@ -2625,6 +3051,10 @@ def make_fast_direct_shaper():
     direct_shadow: int,
   ) -> wp.vec3:
     """Lean punctual-only direct light loop for opaque standard-PBR scenes."""
+    _record_shadow_event(
+      sq, wp.static(EMIT_FAST), worldid, lobes, point, normal, origin, view, nov, seed, stream,
+      head_dir, head, wp.vec3(1.0), dst_slot, aov_flags, -1, 0.0, 0.0, 0.0,
+    )
     shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
     immediate = wp.vec3(0.0)
     head_c = wp.vec3(0.0)
@@ -2783,7 +3213,7 @@ def _make_shade_hit_direct(  # noqa: C901, PLR0915 (unified fast/full reflection
   """Unified reflection-hit direct light shaper (`fast=True` punctual-only, `False` full)."""
 
   @wp.func
-  def shade_hit_direct_and_queue(
+  def shade_hit_direct_and_queue(  # noqa: PLR0915 (reflection light loop with queued shadows)
     # Model:
     geo: WavefrontGeo,
     lit: Lights,
@@ -2810,6 +3240,11 @@ def _make_shade_hit_direct(  # noqa: C901, PLR0915 (unified fast/full reflection
     spread: float,
   ) -> wp.vec3:
     """Evaluates direct lights at a reflection hit (sun shadows queued if enabled)."""
+    kind = wp.static(EMIT_REFLECT_FAST if fast else EMIT_REFLECT)
+    _record_shadow_event(
+      sq, kind, worldid, lobes, point, normal, origin, view, nov, seed, stream,
+      head_dir, head, ray_scale, dst_slot, aov_flags, -1, sun, vndf_exposure, spread,
+    )
     shadows_on = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
     sun_shadow = geo.rt.reflection_shadows != 0 and shadows_on
     total = wp.vec3(0.0)
@@ -2912,10 +3347,11 @@ def make_fast_hit_direct_shaper():
 
 @functools.cache
 def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted direct light helpers
-  """Returns cached `(shade_direct_lean, shade_direct_budgeted, shade_hit_direct)` where
-  `shade_direct_lean` allocates zero `_Budget*` local arrays and `shade_direct_budgeted` is used
-  only by the separate lazy `shade_primary_budgeted` / `shade_layer_budgeted` kernels (no
-  `inline=False` ABI stack frame)."""
+  """Builds the lean, budgeted, and reflection light loops over the same light evaluators.
+
+  The light terms and context have explicit f32 call boundaries in both the shading and replay
+  kernels, so a compiler cannot fuse their calculations differently across a saved event.
+  """
   area_eval, cam_source, hit_source, head_entries = make_light_evaluators()
   cam_begin = cam_source.begin_for or cam_source.begin
   cam_light_of, cam_rem = cam_source.light_of, cam_source.remainder
@@ -2925,9 +3361,25 @@ def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted dire
     head_entries.light_at,
     head_entries.with_head,
   )
-  ctx_fn, unshadowed_fn = area_eval.context, area_eval.unshadowed
+  raw_context, raw_unshadowed = area_eval.context, area_eval.unshadowed
   assert area_eval.prepared is not None
-  term_fn = area_eval.prepared.term
+  raw_term = area_eval.prepared.term
+
+  @wp.func(inline=False)
+  def ctx_fn(lit: Lights, lobes: Lobes, normal: wp.vec3, view: wp.vec3, nov: float) -> ltc.Frame:
+    return raw_context(lit, lobes, normal, view, nov)
+
+  @wp.func(inline=False)
+  def term_fn(
+    lit: Lights, light: Light, lobes: Lobes, ctx: ltc.Frame, point: wp.vec3, normal: wp.vec3, view: wp.vec3, nov: float
+  ) -> tuple[wp.vec3, bool, wp.vec3, float]:
+    return raw_term(lit, light, lobes, ctx, point, normal, view, nov)
+
+  @wp.func(inline=False)
+  def unshadowed_fn(
+    lit: Lights, light: Light, lobes: Lobes, ctx: ltc.Frame, point: wp.vec3, normal: wp.vec3, view: wp.vec3, nov: float
+  ) -> tuple[wp.vec3, bool]:
+    return raw_unshadowed(lit, light, lobes, ctx, point, normal, view, nov)
 
   @wp.func
   def shade_direct_lean(  # noqa: C901, PLR0915 (lean non-budgeted direct light loop)
@@ -2957,6 +3409,10 @@ def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted dire
   ) -> wp.vec3:
     """Lean non-budgeted direct light loop (zero `_Budget*` local memory, optional zero-atomic
     direct-indexed 1-caster shadow emission)."""
+    _record_shadow_event(
+      sq, wp.static(EMIT_LEAN), worldid, lobes, point, normal, origin, view, nov, seed, stream,
+      head_dir, head, layer_scale, dst_slot, aov_flags, -1, 0.0, 0.0, 0.0,
+    )
     ctx = ctx_fn(lit, lobes, normal, view, nov)
     shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
     total_unsh = wp.vec3(0.0)
@@ -2984,10 +3440,8 @@ def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted dire
     has_rem = wp.length_sq(rem) > 0.0
     far_bi = int(-1)
     if bq.capacity > 0 and has_rem and shadowed and wp.length_sq(layer_scale) > 0.0:
-      bi = warp_atomic_alloc(bq.count)
-      if bi < bq.capacity:
-        far_bi = bi
-      else:
+      far_bi = _claim_budget_row(sq, bq, worldid, dst_slot)
+      if far_bi < 0 and sq.fault.enabled == 0:
         immediate += rem
     elif has_rem:
       immediate += rem
@@ -3091,7 +3545,7 @@ def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted dire
     if direct_shadow != 0 and not wrote_direct:
       _clear_direct_shadow_slot(sq, dst_slot)
 
-    if far_bi >= 0:
+    if far_bi >= 0 and sq.phase != wp.static(SHADOW_REPLAY):
       bq.dst_slot[far_bi] = dst_slot
       bq.mode_flags[far_bi] = (wp.static(BUDGET_MODE_FAR_FIELD)) | (aov_flags << wp.static(FLAG_SHIFT))
       bq.total[far_bi] = total_unsh
@@ -3130,6 +3584,10 @@ def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted dire
   ) -> wp.vec3:
     """Budgeted direct light loop holding the `_Budget*` selection arrays (called exclusively by
     `shade_primary_budgeted` and `shade_layer_budgeted`, never in non-budgeted kernels)."""
+    _record_shadow_event(
+      sq, wp.static(EMIT_BUDGET), worldid, lobes, point, normal, origin, view, nov, seed, stream,
+      head_dir, head, layer_scale, dst_slot, aov_flags, -1, 0.0, 0.0, 0.0,
+    )
     ctx = ctx_fn(lit, lobes, normal, view, nov)
     k_budget = geo.rt.budget
     top = _BudgetIds(-1)
@@ -3215,17 +3673,18 @@ def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted dire
         weakest_y = wp.min(weakest_y, top_y[k])
         traced_sum += top_c[k]
     if next_li >= 0 and next_y > 0.0:
-      bi = warp_atomic_alloc(bq.count)
-      if bi < bq.capacity:
-        bq.dst_slot[bi] = dst_slot
-        bq.mode_flags[bi] = (wp.static(BUDGET_MODE_CASTER)) | (aov_flags << wp.static(FLAG_SHIFT))
-        bq.total[bi] = total_unsh + rem
-        bq.casters[bi] = casters + rem
-        bq.traced[bi] = traced_sum
-        bq.next_c[bi] = next_c
-        bq.layer_scale[bi] = layer_scale
-        bq.weakest_y[bi] = weakest_y
-        bq.next_y[bi] = next_y
+      bi = _claim_budget_row(sq, bq, worldid, dst_slot)
+      if bi >= 0:
+        if sq.phase != wp.static(SHADOW_REPLAY):
+          bq.dst_slot[bi] = dst_slot
+          bq.mode_flags[bi] = (wp.static(BUDGET_MODE_CASTER)) | (aov_flags << wp.static(FLAG_SHIFT))
+          bq.total[bi] = total_unsh + rem
+          bq.casters[bi] = casters + rem
+          bq.traced[bi] = traced_sum
+          bq.next_c[bi] = next_c
+          bq.layer_scale[bi] = layer_scale
+          bq.weakest_y[bi] = weakest_y
+          bq.next_y[bi] = next_y
         for k in range(nslot):
           t_li = top[0]
           t_c = top_c[0]
@@ -3277,8 +3736,7 @@ def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted dire
           wp.static(SH_FLAG_BUDGET),
         )
         return with_head_fn(lit, wp.vec3(0.0), head_c)
-      else:
-        # BudgetQueue overflow: fold untraced casters into `immediate` so they are never dropped.
+      elif sq.fault.enabled == 0:
         immediate += wp.max(casters - traced_sum, wp.vec3(0.0))
 
     far_bi = int(-1)
@@ -3286,10 +3744,8 @@ def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted dire
       if (next_li >= 0 and next_y > 0.0) or wp.length_sq(layer_scale) <= 0.0:
         immediate += rem
       else:
-        bi = warp_atomic_alloc(bq.count)
-        if bi < bq.capacity:
-          far_bi = bi
-        else:
+        far_bi = _claim_budget_row(sq, bq, worldid, dst_slot)
+        if far_bi < 0 and sq.fault.enabled == 0:
           immediate += rem
 
     for k in range(nslot):
@@ -3329,7 +3785,7 @@ def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted dire
           soft_cone,
         )
 
-    if far_bi >= 0:
+    if far_bi >= 0 and sq.phase != wp.static(SHADOW_REPLAY):
       bq.dst_slot[far_bi] = dst_slot
       bq.mode_flags[far_bi] = (wp.static(BUDGET_MODE_FAR_FIELD)) | (aov_flags << wp.static(FLAG_SHIFT))
       bq.total[far_bi] = total_unsh
