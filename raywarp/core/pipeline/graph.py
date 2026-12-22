@@ -260,8 +260,9 @@ class RenderGraph[S]:
     self._external_captured = None if self._external is None else self._external.prints
 
   def launch(self, sim: S | None = None) -> None:
-    """Replays the graph for `sim` (None: the captured simulator state) after checking its arrays
-    (no device read).
+    """Replays the graph for `sim` (None: the captured simulator state) after checking its arrays.
+    Wait for completion and call `renderer.poll_transport()` before publishing outputs. A captured
+    `after` callback must not publish them.
 
     Raises:
       StaleBinding: for arrays other than the captured ones, or a renderer changed since.

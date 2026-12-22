@@ -2716,6 +2716,8 @@ def make_begin_hit(f: Features):
     lane: wp.int32,
   ) -> tuple[wp.int32, wp.int32, ShadingPoint]:
     """(root material row, leaf count, shading point) of a hit."""
+    if mats.graph.source_rejected.shape[0] != 0 and mats.graph.source_rejected[0] != 0:
+      return -1, 0, ShadingPoint()
     mat_id = hit_material(geo, worldid, hit)
     ctx = ShadingPoint()
     if has_graph(mats.graph, mat_id):

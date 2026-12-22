@@ -15,6 +15,7 @@ import pytest
 import warp as wp
 
 import raywarp as rw
+from raywarp.core.pipeline.platform import tuning
 from raywarp.scene import Camera
 from raywarp.scene.model.lights import Light
 from raywarp.scene.model.mesh_update import MeshUpdate
@@ -479,3 +480,111 @@ def test_a_stretched_writable_instance_reads_its_source_object_coordinates(devic
   got = _render(b.build(), device)
   hit = _hit(got)
   np.testing.assert_allclose(got["value"][hit], _object(got, linear, origin)[hit], atol=2e-4)
+
+
+def _source_failure(r: rw.Renderer, device: str, call) -> UnsupportedInputError:
+  with pytest.raises(UnsupportedInputError) as got:
+    call()
+    wp.synchronize_device(device)
+    r.poll_transport()
+  return got.value
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(("every", "write"), [(0, "host"), (1, "device"), (3, "array")])
+def test_bad_source_maps_are_refused_before_publication(device: str, every: int, write: str) -> None:
+  scene, _a, _offset, _pose = _baked("stretched", "object", rigid=False)
+  per_world = rw.PerWorld(object_to_baked=["/box"])
+  with tuning.override(validate_every=every), rw.Renderer(
+    rw.upload(scene, device=device), nworld=2, resolution=(_W, _H), settings=_settings(), per_world=per_world
+  ) as r:
+    previous = _images(r.render(), 2, device)
+    view = r.per_world.columns("instance.object_to_baked", "/box")
+    bad = np.stack([np.eye(3), np.diag([1.0, 1.0, 0.0])]).astype(np.float32)[:, None]
+    if write == "host":
+      view.assign(bad[1:])  # one host row is broadcast to both worlds
+    elif write == "device":
+      view.assign(wp.array(bad, dtype=wp.mat33, device=device))
+    else:
+      view.array.assign(bad)
+    e = _source_failure(r, device, r.render)
+    assert (e.field, e.instance, e.material) == ("instance.object_to_baked", "/box", "reads")
+    assert "submission 2" in str(e) and "column 0" in str(e) and "singular" in str(e)
+    if write != "host":
+      assert "world 1" in str(e)
+    # The rejected submission cannot replace the last ready HDR, ids or depths.
+    after = _images(r.outputs, 2, device)
+    for name in ("value", "depth", "seg"):
+      np.testing.assert_array_equal(after[name], previous[name])
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_swapping_to_an_inverse_reader_checks_the_live_table_on_its_first_frame(device: str) -> None:
+  b, plain, reads = _builder("object")
+  b.add_instance("mesh", mesh=b.add_mesh(_BOX.astype(np.float32), _FACES), material=plain, path="/box")
+  per_world = rw.PerWorld(object_to_baked=["/box"], material=["instance.material"])
+  with rw.Renderer(rw.upload(b.build(), device=device), nworld=2, resolution=(_W, _H), settings=_settings(), per_world=per_world) as r:
+    view = r.per_world.columns("instance.object_to_baked", "/box")
+    view.assign(np.zeros((1, 1, 3, 3), np.float32))
+    r.render()
+    wp.synchronize_device(device)
+    r.poll_transport()
+    source = wp.array([[plain], [reads]], dtype=int, device=device)
+    r.bind_per_world("instance.material", source)
+    e = _source_failure(r, device, r.render)
+    assert e.field == "instance.object_to_baked" and e.material == "reads"
+    assert "world 1" in str(e) and "submission 2" in str(e)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_profile_requires_a_finite_baked_offset(device: str) -> None:
+  scene, _a, _offset, _pose = _baked("stretched", "object", rigid=False)
+  per_world = rw.PerWorld(object_to_baked=["/box"])
+  with rw.Renderer(rw.upload(scene, device=device), nworld=1, resolution=(_W, _H), settings=_settings(), per_world=per_world) as r:
+    r.per_world.columns("instance.object_to_baked_offset", "/box").assign(np.array([[[0.0, np.inf, 0.0]]], np.float32))
+    with pytest.raises(UnsupportedInputError, match="submission 1") as got:
+      r.profile(attribution="none")
+    assert got.value.field == "instance.object_to_baked_offset"
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA replay and pinned notification")
+def test_captured_source_error_retains_the_first_submission_after_the_input_is_corrected() -> None:
+  device = "cuda:0"
+  scene, _a, _offset, _pose = _baked("stretched", "object", rigid=False)
+  per_world = rw.PerWorld(object_to_baked=["/box"])
+  valid = np.tile(np.eye(3, dtype=np.float32), (2, 1, 1, 1))
+  bad = valid.copy()
+  bad[1, 0, 2, 2] = 0.0
+  with tuning.override(validate_every=0), rw.Renderer(
+    rw.upload(scene, device=device), nworld=2, resolution=(_W, _H), settings=_settings(), per_world=per_world
+  ) as r:
+    view = r.per_world.columns("instance.object_to_baked", "/box")
+    input_array = wp.array(valid, dtype=wp.mat33, device=device)
+    captured = r.capture(step=lambda: view.assign(input_array))
+    wp.synchronize_device(device)
+    r.poll_transport()
+    input_array.assign(bad)
+    captured.launch()
+    input_array.assign(valid)
+    # Submit an already recorded frame before the host consumes the notification. Its later
+    # good values cannot erase the failed submission or make its output publishable.
+    captured.segments.launch()
+    wp.synchronize_device(device)
+    np.testing.assert_array_equal(view.numpy(), valid)
+    with pytest.raises(UnsupportedInputError, match="world 1") as got:
+      r.poll_transport()
+    assert got.value.field == "instance.object_to_baked" and "singular" in str(got.value)
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA final notification without another render")
+def test_close_checks_the_final_source_submission() -> None:
+  device = "cuda:0"
+  scene, _a, _offset, _pose = _baked("stretched", "object", rigid=False)
+  per_world = rw.PerWorld(object_to_baked=["/box"])
+  r = rw.Renderer(rw.upload(scene, device=device), nworld=1, resolution=(_W, _H), settings=_settings(), per_world=per_world)
+  r.render()
+  r.per_world.columns("instance.object_to_baked", "/box").assign(np.zeros((1, 1, 3, 3), np.float32))
+  r.render()
+  with pytest.raises(UnsupportedInputError, match="submission 2"):
+    r.close()
+  r.close()

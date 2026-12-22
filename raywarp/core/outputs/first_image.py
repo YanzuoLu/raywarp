@@ -18,6 +18,8 @@ import warp as wp
 from raywarp.core.pipeline.platform.device import host_copy
 
 if TYPE_CHECKING:
+  from collections.abc import Callable
+
   from raywarp.core.outputs.render_outputs import RenderOutputs
 
 # Share of a camera's pixels with a channel at full scale above which its first image warns
@@ -59,13 +61,16 @@ def verdict(pixels: Pixels) -> str | None:
   return None
 
 
-def check(outputs: RenderOutputs, nworld: int) -> None:
-  """Warns once per camera whose first image `verdict` flags (no color output: nothing)."""
+def check(outputs: RenderOutputs, nworld: int, *, after_read: Callable[[], None] | None = None) -> None:
+  """Warns once per camera whose first image `verdict` flags, after validating any readback."""
   views = [(c, out.rgb) for c, out in enumerate(outputs.cameras)] if outputs.rgb is None else [(None, outputs.rgb)]
   for camera, rgb in views:
     if rgb is None:
       continue
-    for index, pixels in enumerate(camera_pixels(rgb, nworld)):
+    images = camera_pixels(rgb, nworld)
+    if after_read is not None:
+      after_read()
+    for index, pixels in enumerate(images):
       found = verdict(pixels)
       if found is not None:
         name = camera if camera is not None else index

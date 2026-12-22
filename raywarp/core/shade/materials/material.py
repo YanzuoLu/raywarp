@@ -332,6 +332,7 @@ class GraphTables:
   compact_slot: wp.array1d[int]
   object_to_baked: wp.array2d[wp.mat33]
   object_to_baked_offset: wp.array2d[wp.vec3]
+  source_rejected: wp.array1d[int]  # Empty unless the Renderer checks live source frames.
 
 
 @wp.struct

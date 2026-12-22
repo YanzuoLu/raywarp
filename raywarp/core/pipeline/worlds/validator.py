@@ -58,6 +58,7 @@ if TYPE_CHECKING:
   from raywarp.core.kernels.abi.features import Features
   from raywarp.core.pipeline.frame import Frame
   from raywarp.core.pipeline.gpu_scene.binding import FeatureCheck
+  from raywarp.core.pipeline.worlds.source_validator import SourceValidator
 
 
 @final
@@ -201,6 +202,7 @@ class Validator:
     self.watched = watched
     self.checks = checks
     self.device = wp.get_device(device)
+    self.source: SourceValidator | None = None
     self.snapshot: Snapshot | None = None
     self.epoch = 0
     self._epoch = wp.zeros(1, dtype=wp.int32, device=self.device)
@@ -371,6 +373,8 @@ class Validator:
     wp.load_module(checks.validate_block.module, device=self.device)
     wp.load_module(cadence.tick.module, device=self.device)
     self._renderer_checks()
+    if self.source is not None:
+      self.source.prepare()
 
   def _renderer_checks(self) -> list[wp.Launch]:
     """The recorded launches of the per-world range checks (`ranges`; recorded once: `set_ranges`
@@ -508,6 +512,7 @@ class Validator:
     self.camera_poses = None
     self.casters = None
     self.world_ids = None
+    self.source = None
 
 
 @final

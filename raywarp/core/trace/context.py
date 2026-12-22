@@ -46,6 +46,7 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.frame import Frame
   from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
   from raywarp.core.pipeline.worlds.sharing import Layout
+  from raywarp.core.pipeline.worlds.source_validator import SourceValidator
   from raywarp.core.post.temporal.history import History
   from raywarp.core.shade.lights.grid import Grid
   from raywarp.core.trace.accel.bvh import SceneBvh
@@ -157,6 +158,7 @@ class RendererTables:
   no_view: wp.array[float, [int]]
   world_skip: wp.array[bool, [int]]
   launch_worlds: wp.array[int, [int]]
+  source_check: SourceValidator | None = None
   light_pack: LightPack
   sun_discs: tuple[wp.array[wp.vec4, [int]], wp.array[wp.vec3, [int]]]
   no_diffuse_source: wp.array[wp.vec2, [int]]

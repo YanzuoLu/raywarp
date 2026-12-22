@@ -1539,15 +1539,22 @@ def _run_profiled_frame[S](
     renderer._before_replay(sim)  # noqa: SLF001
 
   with timer.frame():
+    source_check = renderer._watch.validator.source  # noqa: SLF001
     with timer.stage("active_worlds"):
-      if renderer._active.ids is not None:  # noqa: SLF001
-        renderer._active.update()  # noqa: SLF001
-        renderer._reset_worlds(renderer._active.resumed)  # noqa: SLF001
+      resumed = renderer._update_active_worlds()  # noqa: SLF001
+      if source_check is None and resumed is not None:
+        renderer._reset_worlds(resumed)  # noqa: SLF001
 
     with timer.stage("device_writes"):
       renderer._device_writes(sim)  # noqa: SLF001
       slots = renderer._scene_slots(sim)  # noqa: SLF001
       frame = renderer._per_world.frame(slots, absent=renderer._absent, env_lit=renderer.features.env_lit)  # noqa: SLF001
+
+    if source_check is not None:
+      with timer.stage("source_validation"):
+        renderer._check_source_frames(frame, resumed)  # noqa: SLF001
+        if resumed is not None:
+          renderer._reset_worlds(resumed)  # noqa: SLF001
 
     with timer.stage("lights_pack"):
       renderer._pack_lights(frame)  # noqa: SLF001
@@ -1575,6 +1582,7 @@ def _run_profiled_frame[S](
           renderer._rig.rot,  # noqa: SLF001
           taa=renderer.settings.taa_enabled(),
           svgf=renderer.settings.svgf_enabled(),
+          world_skip=renderer._tables.world_skip,  # noqa: SLF001
         )
 
     with timer.stage("accel_update"):
@@ -1632,6 +1640,7 @@ def _passes_attribution(passes: tuple[PassTiming, ...], total_ms: float) -> tupl
       + by_name.get("lights_pack", 0.0)
       + by_name.get("look_prepare", 0.0)
       + by_name.get("camera_rig", 0.0)
+      + by_name.get("source_validation", 0.0)
       + by_name.get("validation", 0.0),
       "binding, lights, cameras, validation",
     ),
@@ -2071,6 +2080,7 @@ def _measure_cuda_graph_ms[S](
     for _ in range(repeats):
       captured.launch(sim)
     wp.synchronize_device(renderer.device)
+    renderer.poll_transport()
     return (time.perf_counter() - t0) * 1000.0 / repeats
   finally:
     renderer._capture_disable_exposure_lock = orig_disable_lock  # noqa: SLF001
@@ -2154,6 +2164,7 @@ def profile_renderer[S](
       _run_profiled_frame(renderer, sim, seed_array, timer)
       renderer._renders += 1  # noqa: SLF001
     total_ms, passes = timer.resolve(repeats)
+  renderer.poll_transport()
   eager_wall_ms = (time.perf_counter() - t_wall0) * 1000.0 / repeats
 
   # Execution tier & Wavefront fallback reasons (zero extra launches).

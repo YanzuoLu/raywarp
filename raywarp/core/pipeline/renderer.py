@@ -47,6 +47,7 @@ from raywarp.core.pipeline.warmup import CompileStatus
 from raywarp.core.pipeline.worlds import sharing, source_frames
 from raywarp.core.pipeline.worlds.active import ActiveWorlds
 from raywarp.core.pipeline.worlds.optics import switched_instances
+from raywarp.core.pipeline.worlds.source_validator import SourceValidator
 from raywarp.core.pipeline.worlds.tables import Defaults, PerWorldTables, absent_slots
 from raywarp.core.pipeline.worlds.watch import Watch, watched
 from raywarp.core.post import decals as decals_lib
@@ -70,7 +71,7 @@ from raywarp.scene.model.graph_inputs import refuse_graph_deformables, refuse_lo
 from raywarp.scene.model.mesh_update import MeshPeak, MeshUpdate, materials_of
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.types import MeshId
-from raywarp.scene.model.unsupported import MATERIAL_SELECTORS
+from raywarp.scene.model.unsupported import MATERIAL_SELECTORS, UnsupportedInputError
 from raywarp.settings import FloatOutput, NormalOutput, Outputs, RenderSettings
 from raywarp.settings.fields import RENDER_ORDERS, exposure_from_ev100
 from raywarp.settings.outputs import internal_sqrt_hdr
@@ -494,9 +495,13 @@ class Renderer[S](RendererControls[S]):
     """The renderer (`close` on exit)."""
     return self
 
-  def __exit__(self, *_: object) -> None:
-    """Closes the renderer (`close`)."""
-    self.close()
+  def __exit__(self, exc_type: object, *_: object) -> None:
+    """Closes the renderer without masking an exception already being propagated."""
+    try:
+      self.close()
+    except UnsupportedInputError:
+      if exc_type is None:
+        raise
 
   def _setup(self, output_arrays: Mapping[str, AnyDeviceArray] | None, per_world: sharing.PerWorld | None) -> None:
     """The device tables of the constructor: cameras, outputs, layout, pose buffers, validation."""
@@ -522,6 +527,7 @@ class Renderer[S](RendererControls[S]):
     if scene.surface_ext is not None:
       self._tables.surface_ext = scene.surface_ext
     self._active = ActiveWorlds(self.nworld, self._tables.world_skip)
+    self._active_reenable: wp.array[bool, [int]] | None = None
     self._emission_varies = bake_keys.emission_varies(scene, self.per_world_fields)
     self._seed = wp.zeros(1, dtype=wp.int32, device=self.device)
     self._seed_value = 0
@@ -542,6 +548,10 @@ class Renderer[S](RendererControls[S]):
       nworld=self.nworld, nlight=scene.source_lights, ninstance=scene.ninstance, nmaterial=scene.nmaterial, device=self.device
     )
     self._watch = Watch(scene, layout, self._names, watched(scene, layout, binding_slots, self.per_world_fields))
+    source_check = SourceValidator.of(scene, layout, per_world, self.nworld)
+    self._watch.validator.source = self._tables.source_check = source_check
+    if source_check is not None:
+      self._tables.launch_worlds = source_check.all_worlds
 
   @staticmethod
   def _compute_cut_dist(scene: GpuScene) -> float:
@@ -658,6 +668,7 @@ class Renderer[S](RendererControls[S]):
     if new == old:
       return  # nothing changed: no reconfiguration (captured graphs stay valid)
     new.check()
+    self._drain_source_frames()
     if self._try_inplace_scalar_update(old, new):
       return
     if new.lighting.emissive_lights != old.lighting.emissive_lights:
@@ -800,8 +811,14 @@ class Renderer[S](RendererControls[S]):
     self._backend.prepare(self.context())  # after the background compiles
     if not self.features.gi:
       return
+    if not device_caps(self.device).capturing():
+      self.poll_transport()
+      source = self._watch.validator.source
+      if source is not None:
+        source.submission_stream()
     self._device_writes(sim)
     frame = self._frame(sim)
+    self._check_source_frames(frame, None, probes=True)
     self._pack_lights(frame)
     ctx = self.context()
     self._backend.refit(ctx, frame)  # the probes' rays meet the frame's poses
@@ -1301,7 +1318,9 @@ class Renderer[S](RendererControls[S]):
       raise RuntimeError("update_meshes: call it before render, outside a graph capture")
     frame = arguments.check_int("frame", frame, low=-(2**62))
     sample = arguments.check_int("sample", sample, low=0)
-    relaid, dirty = self._writable.update(updates, frame=frame, sample=sample)
+    self.poll_transport()
+    before_relayout = self._drain_source_frames if self._watch.validator.source is not None else None
+    relaid, dirty = self._writable.update(updates, frame=frame, sample=sample, before_relayout=before_relayout)
     if relaid:
       # The pools were allocated again: the BLAS tables and every struct and graph reading them.
       self._changed()
@@ -1351,6 +1370,7 @@ class Renderer[S](RendererControls[S]):
     source = self.scene.source
     host, ids = writable_upload.append_asset(source.scene, initial, materials=rows, owner=int(owner), xform=matrix[:3])
     wp.synchronize_device(self.device)
+    self.poll_transport()
     kept = self._kept_state()
     construction = {
       **self._construction,
@@ -1723,6 +1743,37 @@ class Renderer[S](RendererControls[S]):
       per_world_alpha=self._per_world_decl is not None and self._per_world_decl.alpha,
     )
 
+  def poll_transport(self) -> None:
+    """Checks for a rejected device submission outside graph capture. After the caller's wait
+    for a render or replay, call this before publishing any of its outputs, including the last
+    frame. A zero notification before that wait does not mean the submission succeeded.
+    """
+    source = self._watch.validator.source
+    if source is not None:
+      source.poll()
+
+  def _drain_source_frames(self) -> None:
+    """Checks pending validation before replacing storage or settings."""
+    source = self._watch.validator.source
+    if source is not None and not device_caps(self.device).capturing():
+      source.drain()
+      source.poll()
+
+  def _check_source_frames(self, frame: Frame, resumed: wp.array | None, *, probes: bool = False) -> None:
+    """Checks live source maps after device writes, before the frame can shade or accumulate."""
+    tables = self._tables
+    source = tables.source_check
+    if source is None:
+      return
+    if source.stream is None:
+      source.submission_stream()
+    source.enqueue(
+      frame, frame_structs.graph_tables(self.context(), frame), tables.visible_slot, tables.pose_slot,
+      tables.world_skip, tables.launch_worlds,
+      listed=None if probes or self.features.gi else self._active.listed,
+      resumed=resumed,
+    )
+
   def render(
     self,
     sim: S | None = None,
@@ -1761,9 +1812,11 @@ class Renderer[S](RendererControls[S]):
         the next validated render raise (`tuning.validate_every`).
 
     Returns:
-      `outputs`.
+      `outputs`. CUDA outputs remain pending until the caller waits for the stream and calls
+      `poll_transport`; don't publish them before that check.
 
     Raises:
+      UnsupportedInputError: a consumed source-object frame cannot be inverted.
       ValueError: when sim's world count differs from the renderer's, for a seed outside the
         32-bit range (it would wrap: two seeds, one image), an `active` array of another dtype,
         shape or device, or for an error the previous frame's validation found
@@ -1794,7 +1847,10 @@ class Renderer[S](RendererControls[S]):
       self._renders += 1  # a recorded frame counts at its replays (`graph.RenderGraph.launch`)
     if not self._first_image_checked and not capturing and active is None:
       self._first_image_checked = True
-      first_image.check(self.outputs, self.nworld)
+      if self._watch.validator.source is None:
+        first_image.check(self.outputs, self.nworld)
+      else:
+        first_image.check(self.outputs, self.nworld, after_read=self.poll_transport)
     return self.outputs
 
   def profile(
@@ -1874,7 +1930,9 @@ class Renderer[S](RendererControls[S]):
     before = a.skip
     if not a.use(active):
       return
-    self._tables.world_skip, self._tables.launch_worlds = a.skip, a.units
+    source = self._tables.source_check
+    self._tables.world_skip = a.skip
+    self._tables.launch_worlds = source.all_worlds if active is None and source is not None else a.units
     self._watch.validator.set_world_ids(a.invalid if active is not None else None)
     if active is not None and self._exposure_locked:
       self._exposure_locked = False
@@ -1887,12 +1945,23 @@ class Renderer[S](RendererControls[S]):
       if not device_caps(self.device).capturing():
         bad = int(host_copy(a.invalid)[0])
       a.invalid.zero_()
-      self._reset_worlds(before)
+      if source is None:
+        self._reset_worlds(before)
+      else:
+        self._active_reenable = before
       if bad:
         raise ValueError(
           "render(active=...) ids must be distinct world ids in [0, nworld) or -1 (a hole); "
           "an invalid or repeated id is not rendered meanwhile"
         )
+
+  def _update_active_worlds(self) -> wp.array[bool, [int]] | None:
+    if self._active.ids is not None:
+      self._active.update()
+      return self._active.resumed
+    resuming = self._active_reenable
+    self._active_reenable = None
+    return resuming
 
   def eager_frame(self, sim: S | None, seed: wp.array[wp.int32, [1]], *, polled: bool) -> None:
     """Enqueues the frame's work (recorded when the device's stream is capturing); `polled`: the
@@ -1906,12 +1975,13 @@ class Renderer[S](RendererControls[S]):
     backend.prepare(self.context())
     if not polled and not device_caps(self.device).capturing():
       self._before_replay(sim)
-    if self._active.ids is not None:
-      self._active.update()
-      self._reset_worlds(self._active.resumed)
+    resumed = self._update_active_worlds()
     self._device_writes(sim)
     slots = self._scene_slots(sim)
     frame = self._per_world.frame(slots, absent=self._absent, env_lit=self.features.env_lit)
+    self._check_source_frames(frame, resumed)
+    if resumed is not None:
+      self._reset_worlds(resumed)
     self._pack_lights(frame)
     look = {name: self._per_world.renderer_field(name) for name in transform.PER_WORLD_FIELDS}
     self._tables.grading.prepare(look, worlds=self._tables.launch_worlds)
@@ -1973,6 +2043,8 @@ class Renderer[S](RendererControls[S]):
     recompiling any kernels."""
     self._check_open(call)
     self._check_sim(sim)
+    if not device_caps(self.device).capturing():
+      self.poll_transport()
     self._backend.prepare(self.context())
     self._device_writes(sim)
     slots = self._scene_slots(sim)
@@ -3108,7 +3180,11 @@ class Renderer[S](RendererControls[S]):
   def _before_replay(self, sim: S | None) -> None:
     """The host work of a frame a graph cannot replay: the validation word's poll, the binding's
     host staging (`Binding.stage`) and the GI groups' overflow (a world's inputs matching no baked
-    group: graphs become stale, the next eager frame re-bakes). Never synchronises the device."""
+    group: graphs become stale, the next eager frame re-bakes). Waits only on a source error."""
+    self.poll_transport()
+    source = self._watch.validator.source
+    if source is not None:
+      source.submission_stream()
     self._sync_exposure_lock()
     self._poll_validation(sim)
     self.scene.binding.stage(sim)
@@ -3192,6 +3268,7 @@ class Renderer[S](RendererControls[S]):
     def before_record() -> None:
       """External storage owned and fingerprinted after warmup, before recording can refer to it."""
       nonlocal owners, recorded
+      self.poll_transport()
       if self._capture_reset_seen and getattr(self, "_exposure_locked", False):
         self._exposure_locked = False
         self._sync_skip_display()
@@ -3220,6 +3297,15 @@ class Renderer[S](RendererControls[S]):
     self._closed = True
     if self.device.is_cuda:
       wp.synchronize_device(self.device)
+    try:
+      source = self._watch.validator.source
+      if source is not None:
+        source.poll(repeat=False)
+    finally:
+      self._release()
+
+  def _release(self) -> None:
+    """Releases the drained device state even when the last submission failed."""
     if self._writable is not None:
       self._writable.close()
     self._changed()

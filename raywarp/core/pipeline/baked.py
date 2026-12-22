@@ -882,7 +882,10 @@ class Baked:
     elif geo is not None:  # always: probed above without a stored bake
       shared = self._authored_geometry(ctx, source) if relit else geo
       self.schedule.bake(self._inputs_of(self.current(ctx), source, shared, rays))
-      bake_cache.save(key, vol.state())
+      state = vol.state()
+      if ctx.tables.source_check is not None:
+        ctx.tables.source_check.poll()
+      bake_cache.save(key, state)
     nonlinear = _has_nonlinear_gi_dr(ctx, frame)
     basis_on = ctx.settings.gi.basis and not (relit and nonlinear)
     if basis_on:
