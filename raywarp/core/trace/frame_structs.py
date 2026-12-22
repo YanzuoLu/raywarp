@@ -286,7 +286,7 @@ def _layered(ctx: FrameContext, f: Frame) -> material.LayeredMaterials:
 def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
   """The frame's node-graph tables (`material.GraphTables`): the scene's (`GpuScene.graph`; empty
   without graphs), sampling the frame's textures (the GpuScene's current arrays, as the carrier's
-  own `textures`), with the meshes' own boxes, whether a graph can bump and the meshes' corner
+  own `textures`), with the meshes' texture spaces, whether a graph can bump and the meshes' corner
   tangent frames (`gpu_scene.CornerFrames`; empty when no graph reads a tangent space)."""
   scene = ctx.scene
   arrays = scene.graph if scene.graph is not None else _no_graph(str(wp.get_device(scene.device)))
@@ -294,7 +294,8 @@ def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
   t.code, t.args, t.params, t.roots = arrays.code, arrays.args, arrays.params, arrays.roots
   t.leaves, t.weights, t.bindings, t.leaf_root = arrays.leaves, arrays.weights, arrays.bindings, arrays.leaf_root
   t.textures, t.tex_size, t.tex_layout = scene.texture_array, scene.tex_size, scene.tex_layout
-  t.mesh_centre, t.mesh_half = scene.meshes.local_boxes()
+  space = scene.meshes.texture_space
+  t.mesh_centre, t.mesh_half = space if space is not None else _no_texture_space(str(wp.get_device(scene.device)))
   t.has_bump = int(arrays.has_bump)
   corners = scene.meshes.corners if scene.meshes.corners is not None else no_corner_frames(str(wp.get_device(scene.device)))
   t.mesh_tangent_adr, t.corner_tangent = corners.tangent_adr, corners.tangent
@@ -304,6 +305,13 @@ def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
   t.compact_slot, t.object_to_baked = ctx.tables.object_to_baked_slot, f.instance_object_to_baked
   t.object_to_baked_offset = f.instance_object_to_baked_offset
   return t
+
+
+@functools.cache
+def _no_texture_space(device: str) -> tuple[wp.array[wp.vec3, [int]], wp.array[wp.vec3, [int]]]:
+  """The empty texture-space boxes on `device` (`graph_tables` of a scene no graph reads Generated
+  of)."""
+  return wp.empty(0, dtype=wp.vec3, device=device), wp.empty(0, dtype=wp.vec3, device=device)
 
 
 @functools.cache

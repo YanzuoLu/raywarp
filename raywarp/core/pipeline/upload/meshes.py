@@ -534,6 +534,23 @@ def corner_frames(
   )
 
 
+def texture_spaces(
+  hm: HostMeshes, used: Column[np.int64], *, source: Column[np.int64], uploaded: Uploaded, device: wp.Device
+) -> tuple[wp.array[wp.vec3, [int]], wp.array[wp.vec3, [int]]]:
+  """((k,) centres, (k,) half extents) of the boxes core meshes `used` (host rows) normalize their
+  Generated coordinates by (`Meshes.texture_space`): each one's source row's own box in host table
+  `hm` (`source`: the row a stretched instance's mesh copy was made of; the coordinates are its
+  source object's, `graph.object_linear`), recorded in `uploaded`."""
+  box = np.asarray(hm.aabb, np.float64).reshape(-1, 2, 3)[source[used]]
+  lo, hi = box[:, 0], box[:, 1]
+  out = []
+  for values in (0.5 * (lo + hi), 0.5 * (hi - lo)):
+    host = np.ascontiguousarray(values.reshape(-1, 3), np.float32)
+    out.append(wp.array(host, dtype=wp.vec3, device=device))
+    uploaded.append((host, out[-1], None))
+  return out[0], out[1]
+
+
 def core_meshes(  # noqa: PLR0913  # the meshes, then keyword-only layout and context
   scene: Scene,
   used: Column[np.int64],
@@ -544,6 +561,7 @@ def core_meshes(  # noqa: PLR0913  # the meshes, then keyword-only layout and co
   writable: bool = False,
   tangent_sets: frozenset[int] = frozenset(),
   normal_source: Column[np.int64] | None = None,
+  generated: bool = False,
 ) -> tuple[Meshes, Uploaded]:
   """(core `Meshes` of host meshes `used` (core mesh k = host mesh used[k]) over the host pools,
   the (host, device, digest) tuples of its vertex and corner tables for `register_digests`).
@@ -554,6 +572,7 @@ def core_meshes(  # noqa: PLR0913  # the meshes, then keyword-only layout and co
   static meshes' content: what the bakes read (they leave the writable meshes' instances out).
   `tangent_sets`: the UV sets whose tangents a node graph reads (`corner_frames`, with each mesh
   row's unstretched normals in host row `normal_source`'s: None, every row its own).
+  `generated`: a node graph reads Generated coordinates (`texture_spaces`, of the same sources).
   """
   hm = scene.meshes
   raw_digests = scene.meta.get("mesh_digests")
@@ -561,6 +580,7 @@ def core_meshes(  # noqa: PLR0913  # the meshes, then keyword-only layout and co
   face = np.ascontiguousarray(hm.tris, np.int32).reshape(-1, 3)
   tri_adr, tri_num = np.asarray(hm.tri_adr, np.int64), np.asarray(hm.tri_num, np.int64)
   facenormal, facetexcoord, facecolor = _corner_rows(hm, face, second_set=second_set)
+  source = np.arange(len(hm), dtype=np.int64) if normal_source is None else normal_source
   va, vn = np.asarray(hm.vert_adr, np.int64)[used], np.asarray(hm.vert_num, np.int64)[used]
   points = [hm.points[a : a + k] for a, k in zip(va.tolist(), vn.tolist(), strict=True)]
   faces = [face[a : a + k] for a, k in zip(tri_adr[used].tolist(), tri_num[used].tolist(), strict=True)]
@@ -632,14 +652,8 @@ def core_meshes(  # noqa: PLR0913  # the meshes, then keyword-only layout and co
     coloradr=column(coloradr),
     facecolor=_index_table(facecolor, face, face_wp, uploaded, share=not writable),
     color=table(colors if colored else colors[-1:], wp.vec4),
-    corners=corner_frames(
-      hm,
-      used,
-      sets=tangent_sets,
-      normal_source=np.arange(len(hm), dtype=np.int64) if normal_source is None else normal_source,
-      uploaded=uploaded,
-      device=device,
-    ),
+    corners=corner_frames(hm, used, sets=tangent_sets, normal_source=source, uploaded=uploaded, device=device),
+    texture_space=texture_spaces(hm, used, source=source, uploaded=uploaded, device=device) if generated else None,
     init_adr=adr,
   ), uploaded
 

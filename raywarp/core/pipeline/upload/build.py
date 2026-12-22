@@ -233,6 +233,7 @@ def _shapes(
     writable=bool(assets),
     tangent_sets=scene.graph.tangent_sets() if scene.graph is not None else frozenset(),
     normal_source=normal_source,
+    generated=scene.graph is not None and scene.graph.reads_generated(),
   )
   if assets:
     meshes.writable = writable_upload.core_declaration(

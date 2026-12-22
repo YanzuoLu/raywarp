@@ -95,9 +95,11 @@ class ShadingPoint:
 
   Attributes:
     position: world position P.
-    object_position: P in the instance's frame.
-    generated: the mesh's bounding-box-normalized original coordinates, `object_position *
-      generated_scale + generated_offset` (a flat axis reads 0.5, as Blender's texture space).
+    object_position: P in the instance's source object frame, L^-1 (P - t) (Cycles' Object
+      coordinates; L `object_linear`, t `object_origin`).
+    generated: the source mesh's coordinates normalized by its texture space, `object_position *
+      generated_scale + generated_offset` (`GraphTables.mesh_centre`: the box of the mesh's source
+      row; a flat axis reads 0.5, as Blender's texture space).
     ng: the outward geometric normal (world, unit).
     n: the shading normal on the viewer's side (world, unit).
     tangent, bitangent: the shading frame's T and B (world, unit).
@@ -118,7 +120,7 @@ class ShadingPoint:
     uv0, uv1: the hit's UVs of sets 0 and 1.
     dpdx, dpdy: P's change to the next pixel in x / y (on the tangent plane).
     duv0dx, duv0dy, duv1dx, duv1dy: the UVs' changes to the next pixel.
-    object_to_world, world_to_object: the instance's frame.
+    object_to_world, world_to_object: the source object frame x -> L x + t and its inverse.
     world_to_camera: world -> camera space (z forward).
     projection: camera space -> NDC: x' = m00 x / z + m02, y' = m11 y / z + m12 (perspective, m33
       0) or x' = m00 x + m03, y' = m11 y + m13 (orthographic, m33 1).
@@ -179,11 +181,18 @@ def project_window(world_to_camera: wp.mat44, projection: wp.mat44, p: wp.vec3) 
 @wp.func
 def moved(ctx: ShadingPoint, dp: wp.vec3, duv0: wp.vec2, duv1: wp.vec2) -> ShadingPoint:
   """`ctx` at P + dp with UVs moved by duv0 / duv1: the position-derived coordinates (object,
-  Generated, Camera, Window) recomputed, the normals, frame and incoming direction kept."""
+  Generated, Camera, Window) recomputed, the normals, frame and incoming direction kept. The Object
+  coordinates move by L^-1 dp from the centre's (`world_to_object`'s linear part, Cycles'
+  `svm_node_tex_coord_derivative`); dp is the offset as given (a filter width applied once, not
+  turned on a back face)."""
   out = ctx
   out.position = ctx.position + dp
-  o4 = ctx.world_to_object @ wp.vec4(out.position[0], out.position[1], out.position[2], 1.0)
-  out.object_position = wp.vec3(o4[0], o4[1], o4[2])
+  w = ctx.world_to_object
+  out.object_position = ctx.object_position + wp.vec3(
+    w[0, 0] * dp[0] + w[0, 1] * dp[1] + w[0, 2] * dp[2],
+    w[1, 0] * dp[0] + w[1, 1] * dp[1] + w[1, 2] * dp[2],
+    w[2, 0] * dp[0] + w[2, 1] * dp[1] + w[2, 2] * dp[2],
+  )  # fmt: skip
   out.generated = wp.cw_mul(out.object_position, ctx.generated_scale) + ctx.generated_offset
   out.uv0 = ctx.uv0 + duv0
   out.uv1 = ctx.uv1 + duv1
@@ -2408,10 +2417,11 @@ def _camera_frame(pix: camera.Pixel) -> tuple[wp.mat44, wp.mat44]:
 # -> ShadingPoint.
 @specialize
 def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate the input nodes read)
-  """The `ShadingPoint` of a (non-deformable) hit: its instance's frames, the mesh or primitive
-  box (Generated), the normals (the mesh's interpolated normal), the UV sets 0 and 1 with their
-  tangent frame and densities (the mesh's own sets: a mesh without a second set reads its first),
-  the render camera of `pix` (Camera, Window) and the `RAY_*` bits `ray_kind`.
+  """The `ShadingPoint` of a (non-deformable) hit: its instance's source object frame (Object
+  coordinates L^-1 (P - t): `object_linear`, `object_origin`), the mesh's texture space or the
+  primitive's box (Generated), the normals (the mesh's interpolated normal), the UV sets 0 and 1
+  with their tangent frame and densities (the mesh's own sets: a mesh without a second set reads
+  its first), the render camera of `pix` (Camera, Window) and the `RAY_*` bits `ray_kind`.
 
   `footprint`: the ray cone's width at the hit (`make_leaf_surface`): the derivatives to the next
   pixel are that width along the tangent frame (isotropic).
@@ -2446,12 +2456,19 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
     rot_t = wp.transpose(rot)
     local = rot_t @ (point - gpos)  # the shape frame, world units
     sp.position = point
-    sp.object_position = local * (1.0 / scale)
-    sp.object_to_world = _affine(frame, gpos)
-    sp.world_to_object = _affine(rot_t * (1.0 / scale), -(rot_t @ gpos) * (1.0 / scale))
+    # The source object frame (Cycles' object transform): world P = L object + t, P read back
+    # through its full inverse (the pose the hit was traced with is left as it is).
+    linear = object_linear(mats.graph, worldid, iid, frame)
+    origin = object_origin(mats.graph, worldid, iid, gpos, frame)
+    inverse = wp.inverse(linear)
+    sp.object_linear = linear
+    sp.object_position = inverse @ (point - origin)
+    sp.object_to_world = _affine(linear, origin)
+    sp.world_to_object = _affine(inverse, -(inverse @ origin))
     sp.incoming = -direction
     sp.ray_kind = ray_kind
-    # Generated: the object's box (a mesh's own, a primitive's) mapped to [0, 1].
+    # Generated: the source object's box (a mesh's texture space: its source row's, a primitive's
+    # own) mapped to [0, 1].
     is_mesh = gtype == _MESH or gtype == _SDF
     on_triangle = is_mesh and hit.mesh_id >= 0 and hit.face_id >= 0
     lo = wp.vec3(0.0)
@@ -2478,7 +2495,6 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
     # Normals: the geometric one outward, the shading one on the viewer's side.
     _local_dir, local_normal, side = evaluate.facing(rot_t, direction, hit.normal)
     sp.ng = wp.normalize(rot @ (local_normal * side))
-    sp.object_linear = object_linear(mats.graph, worldid, iid, frame)
     # A flat face's object-space normal: its unturned world normal through L's transpose (Cycles'
     # `object_inverse_normal_transform`).
     sp.object_normal = _safe_unit(wp.transpose(sp.object_linear) @ (rot @ local_normal))

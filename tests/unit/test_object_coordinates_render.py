@@ -1,0 +1,385 @@
+"""Rendering a node graph's coordinates of the source object (Cycles' Object coordinates, its
+object-space normal and Generated): every hit reads its world point through the inverse of the
+source object's map to the world, L = P B A and t = the pose's position + P B b (the pose P, the
+instance's mesh-copy stretch B, the declared object-to-baked map A, b per world), whatever was
+baked into the mesh; Generated normalizes them by the source mesh's own box; writing A or b moves
+no geometry, and a world reads its own."""
+
+from __future__ import annotations
+
+import functools
+import math
+
+import numpy as np
+import pytest
+import warp as wp
+
+import raywarp as rw
+from raywarp.scene import Camera
+from raywarp.scene.model.lights import Light
+from raywarp.scene.model.mesh_update import MeshUpdate
+from raywarp.scene.model.shader_graph import ENUMS, Binding, GraphBuilder, Op
+from raywarp.scene.model.types import InstanceFlags, LightKind
+
+pytestmark = pytest.mark.slow  # the shading kernels take minutes to compile on the CPU
+
+_W, _H = 40, 30
+_DEVICES = ["cpu", *(["cuda:0"] if wp.is_cuda_available() else [])]
+# A box off its object's origin (the offsets and the translation both count).
+_LO, _HI = np.array([-0.6, -0.4, 0.2]), np.array([0.5, 0.7, 0.9])
+_CORNERS = np.array([[x, y, z] for z in (0, 1) for y in (0, 1) for x in (0, 1)], np.float64)
+_BOX = _LO + _CORNERS * (_HI - _LO)
+_FACES = np.array(
+  [[0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6], [0, 1, 4], [1, 5, 4], [2, 6, 3], [3, 6, 7], [0, 4, 2], [2, 4, 6], [1, 3, 5], [3, 7, 5]],
+  np.int32,
+)
+# Readouts as the emission of a black surface: 0.5 + scale x (the value).
+_SCALE = 0.2
+
+
+def _rot(angle: float, axis: int) -> np.ndarray:
+  c, s = math.cos(angle), math.sin(angle)
+  i, j = [k for k in range(3) if k != axis]
+  m = np.eye(3)
+  m[i, i], m[i, j], m[j, i], m[j, j] = c, -s, s, c
+  return m
+
+
+# Source object -> world maps (linear part, translation) of the cases.
+_TURN = _rot(0.5, 2) @ _rot(0.3, 0)
+_MAPS = {
+  "posed": (1.3 * _TURN, np.array([0.4, -0.3, 0.2])),
+  "stretched": (_TURN @ np.diag([1.6, 0.5, 1.0]), np.array([-0.2, 0.3, 0.1])),
+  "sheared": (_TURN @ np.array([[1.0, 0.4, 0.0], [0.0, 1.0, 0.2], [0.0, 0.0, 1.0]]), np.array([0.1, 0.1, -0.2])),
+  "mirrored": (_TURN @ np.diag([-1.0, 0.8, 1.2]), np.array([0.3, 0.0, 0.0])),
+}
+
+
+def _readout(g: GraphBuilder, reader: str):  # noqa: ANN202
+  """0.5 + `_SCALE` x the coordinates `reader` reads (Object, Generated, the object-space normal)."""
+  op, sub = {"object": (Op.OBJECT, 0), "generated": (Op.GENERATED, 0), "object_normal": (Op.NORMAL, 1)}[reader]
+  value = g.node(op, [], sub=sub)
+  point = ENUMS["mapping.vector_type"]["POINT"]
+  return g.node(Op.MAPPING, [value, g.const((0.5, 0.5, 0.5)), g.const((0.0, 0.0, 0.0)), g.const((_SCALE,) * 3)], sub=point)
+
+
+def _builder(reader: str | None, camera: np.ndarray | None = None) -> tuple[rw.SceneBuilder, int, int]:
+  """A builder with a camera (looking at the origin from outside, or at `camera` (3, 4)), a light
+  and materials: plain (black, unlit) and one emitting the readout of `reader` (None: 0.5)."""
+  b = rw.SceneBuilder()
+  plain = b.add_material(rw.Material(base_color=(0.0, 0.0, 0.0), specular_weight=0.0, name="plain"))
+  reads = b.add_material(rw.Material(name="reads"))
+  g = GraphBuilder()
+  readout = g.const((0.5, 0.5, 0.5)) if reader is None else _readout(g, reader)
+  b.set_material_graph(reads, g.build(g.leaf(plain, {Binding.EMISSION: readout})))
+  focal = 30.0 if camera is None else 12.0
+  if camera is None:
+    eye = np.array([2.2, -3.0, 2.6])
+    f = -eye / np.linalg.norm(eye)
+    r = np.cross(f, [0.0, 0.0, 1.0])
+    r /= np.linalg.norm(r)
+    camera = np.c_[np.stack([r, np.cross(r, f), -f], axis=1), eye]
+  b.add_camera("cam", Camera(focal_length=focal, horizontal_aperture=24.0, vertical_aperture=18.0, xform=camera.astype(np.float32)))
+  b.add_light(Light(kind=LightKind.DISTANT, intensity=3.0, xform=np.c_[np.eye(3), np.zeros(3)].astype(np.float32)))
+  return b, plain, reads
+
+
+def _settings() -> rw.RenderSettings:
+  return rw.RenderSettings.fast(
+    **{
+      "performance.traversal": "software",
+      "gi.enabled": False,
+      "reflections.enabled": False,
+      "outputs": rw.Outputs.of("hdr", "position", "normal", "depth", "seg"),
+      "exposure.mode": "manual",
+      "exposure.ev100": 0.0,
+      "aa.spp": 1,
+    }
+  )
+
+
+@functools.cache
+def _unit(device: str) -> float:
+  """The hdr value of a unit emission (the exposure's scale): a box emitting 0.5."""
+  b, _plain, reads = _builder(None)
+  b.add_instance("mesh", mesh=b.add_mesh(_BOX.astype(np.float32), _FACES), material=reads, path="/box")
+  with rw.Renderer(rw.upload(b.build(), device=device), nworld=1, resolution=(_W, _H), settings=_settings()) as r:
+    out = r.render()
+    hdr = out.hdr.numpy().reshape(_H, _W, -1)[..., :3].astype(np.float64)
+    depth = out.depth.numpy().reshape(_H, _W)
+  lit = hdr[np.isfinite(depth) & (depth > 0.0)]
+  assert len(lit) and np.ptp(lit) <= 1e-5 * lit.max()
+  return float(lit.mean()) / 0.5
+
+
+def _images(out: rw.RenderOutputs, nworld: int, device: str) -> dict[str, np.ndarray]:
+  hdr = out.hdr.numpy().reshape(nworld, _H, _W, -1)[..., :3].astype(np.float64)
+  return {
+    "value": (hdr / _unit(device) - 0.5) / _SCALE,
+    "position": out.position.numpy().reshape(nworld, _H, _W, -1)[..., :3].astype(np.float64),
+    "normal": out.normal.numpy().reshape(nworld, _H, _W, 3).astype(np.float64),
+    "depth": out.depth.numpy().reshape(nworld, _H, _W).copy(),
+    "seg": out.seg.numpy().reshape(nworld, _H, _W, -1).copy(),
+  }
+
+
+def _hit(image: dict[str, np.ndarray]) -> np.ndarray:
+  hit = np.isfinite(image["depth"]) & (image["depth"] > 0.0)
+  assert hit.sum() > 0.05 * hit.size
+  return hit
+
+
+def _object(image: dict[str, np.ndarray], linear: np.ndarray, origin: np.ndarray) -> np.ndarray:
+  """The independent Object coordinates of each hit, L^-1 (P - t), in float64."""
+  return (image["position"] - origin) @ np.linalg.inv(linear).T
+
+
+def _generated(obj: np.ndarray) -> np.ndarray:
+  """Blender's Generated of source object coordinates `obj` over the box's texture space."""
+  centre, half = 0.5 * (_LO + _HI), 0.5 * (_HI - _LO)
+  return (obj - centre) * (0.5 / half) + 0.5
+
+
+def _render(scene: rw.Scene, device: str, *, nworld: int = 1, per_world: rw.PerWorld | None = None, write=None) -> dict[str, np.ndarray]:  # noqa: ANN001
+  with rw.Renderer(rw.upload(scene, device=device), nworld=nworld, resolution=(_W, _H), settings=_settings(), per_world=per_world) as r:
+    if write is not None:
+      write(r)
+    return _images(r.render(), nworld, device)
+
+
+def _posed(case: str, reader: str) -> rw.Scene:
+  """The box at `_MAPS[case]` as its instance's transform (a stretch the upload bakes into a copy)."""
+  b, _plain, reads = _builder(reader)
+  mesh = b.add_mesh(_BOX.astype(np.float32), _FACES)
+  linear, origin = _MAPS[case]
+  b.add_instance("mesh", mesh=mesh, material=reads, xform=np.c_[linear, origin].astype(np.float32), path="/box")
+  return b.build()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("case", _MAPS)
+@pytest.mark.parametrize("reader", ["object", "generated"])
+def test_a_transformed_instance_reads_its_source_object_coordinates(device: str, case: str, reader: str) -> None:
+  got = _render(_posed(case, reader), device)
+  hit = _hit(got)
+  obj = _object(got, *_MAPS[case])
+  want = obj if reader == "object" else _generated(obj)
+  np.testing.assert_allclose(got["value"][hit], want[hit], atol=2e-4)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("case", _MAPS)
+def test_a_transformed_instance_reads_its_object_space_normal(device: str, case: str) -> None:
+  got = _render(_posed(case, "object_normal"), device)
+  hit = _hit(got)
+  linear, _origin = _MAPS[case]
+  n = got["normal"][hit]
+  want = n @ linear  # L^T n per row
+  want /= np.linalg.norm(want, axis=-1, keepdims=True)
+  np.testing.assert_allclose(got["value"][hit], want, atol=2e-4)
+
+
+def _baked(case: str, reader: str, *, rigid: bool) -> tuple[rw.Scene, np.ndarray, np.ndarray, np.ndarray]:
+  """The box baked into its mesh by `_MAPS[case]` before the upload (mesh = A object + b), as an
+  environment uploads a static object (`rigid` False: A the whole map, b its translation, the
+  identity pose) or a rigid one (A the map's stretch, b 0, the pose its rotation and
+  translation); returns the scene, A, b and the pose (3, 4)."""
+  b, _plain, reads = _builder(reader)
+  linear, origin = _MAPS[case]
+  if rigid:
+    u, s, vt = np.linalg.svd(linear)
+    rot = u @ vt
+    if np.linalg.det(rot) < 0.0:
+      u[:, -1] *= -1.0
+      rot = u @ vt
+    a, offset, pose = np.linalg.inv(rot) @ linear, np.zeros(3), np.c_[rot, origin]
+  else:
+    a, offset, pose = linear, origin, np.c_[np.eye(3), np.zeros(3)]
+  # A mirror reverses the baked triangles, which keep facing out (as an environment bakes them).
+  faces = _FACES[:, [0, 2, 1]] if np.linalg.det(a) < 0.0 else _FACES
+  mesh = b.add_mesh((_BOX @ a.T + offset).astype(np.float32), faces)
+  b.add_instance("mesh", mesh=mesh, material=reads, xform=pose.astype(np.float32), path="/box")
+  return b.build(), a, offset, pose
+
+
+def _write(a: np.ndarray, offset: np.ndarray):  # noqa: ANN202
+  def write(r: rw.Renderer) -> None:
+    r.per_world.columns("instance.object_to_baked", "/box").assign(np.asarray(a, np.float32).reshape(-1, 1, 3, 3))
+    r.per_world.columns("instance.object_to_baked_offset", "/box").assign(np.asarray(offset, np.float32).reshape(-1, 1, 3))
+
+  return write
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("case", _MAPS)
+@pytest.mark.parametrize("rigid", [False, True], ids=["static", "rigid"])
+def test_a_baked_mesh_reads_its_source_object_through_the_declared_map(device: str, case: str, rigid: bool) -> None:
+  """Object coordinates and the object-space normal of a mesh baked with A, b read through the
+  whole map, also when only its stretch went to the mesh; writing A and b moves nothing."""
+  scene, a, offset, _pose = _baked(case, "object", rigid=rigid)
+  per_world = rw.PerWorld(object_to_baked=["/box"])
+  before = _render(scene, device, per_world=per_world)
+  got = _render(scene, device, per_world=per_world, write=_write(a, offset))
+  for name in ("depth", "seg", "position", "normal"):
+    np.testing.assert_array_equal(got[name], before[name], err_msg=name)
+  hit = _hit(got)
+  np.testing.assert_allclose(got["value"][hit], _object(got, *_MAPS[case])[hit], atol=2e-4)
+  scene_n, a, offset, _pose = _baked(case, "object_normal", rigid=rigid)
+  normals = _render(scene_n, device, per_world=per_world, write=_write(a, offset))
+  want = normals["normal"][hit] @ _MAPS[case][0]
+  want /= np.linalg.norm(want, axis=-1, keepdims=True)
+  np.testing.assert_allclose(normals["value"][hit], want, atol=2e-4)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_a_back_face_reads_the_same_object_coordinates(device: str) -> None:
+  """Seen from inside the box (every face's back), the Object coordinates are still L^-1 (P - t):
+  no side turns them."""
+  linear, origin = _MAPS["sheared"]
+  centre = linear @ (0.5 * (_LO + _HI)) + origin
+  b, _plain, reads = _builder("object", camera=np.c_[_rot(0.4, 1), centre])
+  mesh = b.add_mesh(_BOX.astype(np.float32), _FACES)
+  b.add_instance(
+    "mesh", mesh=mesh, material=reads, xform=np.c_[linear, origin].astype(np.float32), path="/box",
+    flags=int(InstanceFlags.DEFAULT | InstanceFlags.DOUBLE_SIDED),
+  )  # fmt: skip
+  got = _render(b.build(), device)
+  hit = _hit(got)
+  np.testing.assert_allclose(got["value"][hit], _object(got, linear, origin)[hit], atol=2e-4)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_two_worlds_read_their_own_maps_and_a_row_broadcasts(device: str) -> None:
+  scene, a, offset, _pose = _baked("sheared", "object", rigid=False)
+  other = _MAPS["mirrored"][0]  # the same mesh read as baked by another map
+  per_world = rw.PerWorld(object_to_baked=["/box"])
+  with rw.Renderer(rw.upload(scene, device=device), nworld=2, resolution=(_W, _H), settings=_settings(), per_world=per_world) as r:
+    view = r.per_world.columns("instance.object_to_baked", "/box")
+    offsets = r.per_world.columns("instance.object_to_baked_offset", "/box")
+    assert view.shape == offsets.shape == (2, 1)
+    view.assign(a.reshape(1, 1, 3, 3).astype(np.float32))  # one row: every world's
+    offsets.assign(offset.reshape(1, 1, 3).astype(np.float32))
+    same = _images(r.render(), 2, device)
+    view.assign(np.stack([a, other])[:, None].astype(np.float32))
+    offsets.assign(np.stack([offset, -offset])[:, None].astype(np.float32))
+    got = _images(r.render(), 2, device)
+  for name in ("depth", "seg", "position"):
+    np.testing.assert_array_equal(got[name], same[name], err_msg=name)
+  hit = _hit({k: v[0] for k, v in got.items()})
+  np.testing.assert_array_equal(same["value"][1], same["value"][0])
+  np.testing.assert_allclose(got["value"][0][hit], _object({k: v[0] for k, v in got.items()}, a, offset)[hit], atol=2e-4)
+  np.testing.assert_allclose(got["value"][1][hit], _object({k: v[1] for k, v in got.items()}, other, -offset)[hit], atol=2e-4)
+
+
+def _merge_scene() -> rw.Scene:
+  """Two stretched boxes reading Object and two plain ones, every one of one material group."""
+  b, plain, reads = _builder("object")
+  mesh = b.add_mesh(_BOX.astype(np.float32), _FACES)
+  for k, mat in enumerate((plain, plain, reads, reads)):
+    linear = 0.5 * _MAPS["stretched"][0]
+    b.add_instance("mesh", mesh=mesh, material=mat, xform=np.c_[linear, [1.2 * k - 1.8, 0.0, 0.0]].astype(np.float32), label="a", segment=3)
+  return b.build()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_static_merging_renders_the_object_readers_as_unmerged(device: str) -> None:
+  results = {}
+  for merge in (False, True):
+    gpu = rw.upload(_merge_scene(), device=device, options=rw.SceneOptions(merge_static_meshes=merge))
+    results[merge] = gpu.ninstance
+    with rw.Renderer(gpu, nworld=1, resolution=(_W, _H), settings=_settings()) as r:
+      results[merge, "image"] = _images(r.render(), 1, device)
+  assert results[True] == results[False] - 1  # the plain pair merges, the readers stay
+  for name in ("value", "depth", "position"):
+    np.testing.assert_allclose(results[True, "image"][name], results[False, "image"][name], atol=1e-5, err_msg=name)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_an_instance_given_an_object_reader_per_world_reads_its_copy_stretch(device: str) -> None:
+  """The stretched box shows the plain material; world 1 gives it the reader: the copy's stretch
+  is there for it (any material may be given to any instance)."""
+  b, plain, reads = _builder("object")
+  linear, origin = _MAPS["stretched"]
+  mesh = b.add_mesh(_BOX.astype(np.float32), _FACES)
+  b.add_instance("mesh", mesh=mesh, material=plain, xform=np.c_[linear, origin].astype(np.float32), path="/box")
+  per_world = rw.PerWorld(material=["instance.material"])
+
+  def swap(r: rw.Renderer) -> None:
+    table = r.per_world["instance.material"]
+    values = table.numpy()
+    values[1, 0] = reads
+    table.assign(values)
+
+  got = _render(b.build(), device, nworld=2, per_world=per_world, write=swap)
+  world = {k: v[1] for k, v in got.items()}
+  hit = _hit(world)
+  np.testing.assert_allclose(world["value"][hit], _object(world, linear, origin)[hit], atol=2e-4)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_register_mesh_keeps_the_maps_and_starts_the_new_instances_at_the_identity(device: str) -> None:
+  scene, a, offset, _pose = _baked("stretched", "object", rigid=False)
+  # A writable mesh beside the box, of the plain material (an asset to add to).
+  b, plain, reads = _builder("object")
+  box = b.add_mesh((_BOX @ a.T + offset).astype(np.float32), _FACES)
+  b.add_instance("mesh", mesh=box, material=reads, path="/box")
+  grid = np.array([[-3.0, -3.0, -1.0], [3.0, -3.0, -1.0], [0.0, 3.0, -1.0]], np.float32)
+  ids = b.add_dynamic_mesh(0, MeshUpdate(0, grid, triangles=np.array([[0, 1, 2]], np.int32), material=np.zeros(1, np.int32)), materials=[plain])
+  b.add_instance("mesh", mesh=ids[plain], material=plain, path="d0_m0")
+  per_world = rw.PerWorld(object_to_baked=["/box", "d*"])
+  with rw.Renderer(rw.upload(b.build(), device=device), nworld=1, resolution=(_W, _H), settings=_settings(), per_world=per_world) as r:
+    _write(a, offset)(r)
+    first = _images(r.render(), 1, device)
+    r.register_mesh(MeshUpdate(7, grid * 0.1, triangles=np.array([[0, 1, 2]], np.int32), material=np.zeros(1, np.int32)), materials=[plain], owner=70, pose=np.eye(4, dtype=np.float32))
+    np.testing.assert_allclose(r.per_world.columns("instance.object_to_baked", "/box").numpy()[0, 0], a, rtol=1e-6)
+    np.testing.assert_allclose(r.per_world.columns("instance.object_to_baked_offset", "/box").numpy()[0, 0], offset, rtol=1e-6)
+    new = r.per_world.columns("instance.object_to_baked", "d70_m0").numpy()[0, 0]
+    np.testing.assert_array_equal(new, np.eye(3, dtype=np.float32))
+    np.testing.assert_array_equal(r.per_world.columns("instance.object_to_baked_offset", "d70_m0").numpy()[0, 0], np.zeros(3))
+    again = _images(r.render(), 1, device)
+  # The box's hits (the plain writable triangle behind it emits nothing: -0.5 / _SCALE).
+  hit = _hit({k: v[0] for k, v in first.items()}) & (first["value"][0][..., 1] > -2.0)
+  assert hit.sum() > 0.05 * hit.size
+  np.testing.assert_allclose(first["value"][0][hit], _object({k: v[0] for k, v in first.items()}, *_MAPS["stretched"])[hit], atol=2e-4)
+  box = hit & np.all(first["seg"][0] == again["seg"][0], axis=-1)
+  np.testing.assert_allclose(again["value"][0][box], first["value"][0][box], atol=1e-6)
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="a captured graph")
+def test_a_captured_frame_reads_the_maps_written_after_its_capture() -> None:
+  """Writing A and b in place needs no new capture: the replay equals a fresh renderer's frame."""
+  scene, a, offset, _pose = _baked("sheared", "object", rigid=False)
+  per_world = rw.PerWorld(object_to_baked=["/box"])
+  with rw.Renderer(rw.upload(scene, device="cuda:0"), nworld=1, resolution=(_W, _H), settings=_settings(), per_world=per_world) as r:
+    r.render(seed=3)
+    view = r.per_world.columns("instance.object_to_baked", "/box")
+    graph = r.capture(seed=3)
+    _write(a, offset)(r)
+    graph.launch()
+    got = _images(r.outputs, 1, "cuda:0")
+  with rw.Renderer(rw.upload(scene, device="cuda:0"), nworld=1, resolution=(_W, _H), settings=_settings(), per_world=per_world) as r:
+    _write(a, offset)(r)
+    want = _images(r.render(seed=3), 1, "cuda:0")
+  for name in ("depth", "seg"):
+    np.testing.assert_array_equal(got[name], want[name], err_msg=name)
+  np.testing.assert_allclose(got["value"], want["value"], atol=1e-6)
+  assert view.shape == (1, 1)
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="the probe bake on the device")
+def test_writing_the_map_lights_the_probes_again() -> None:
+  """With GI on, frames after writing A and b equal those of a renderer that had them from its
+  first frame (the change is read a frame later and the probes baked again)."""
+  scene, a, offset, _pose = _baked("stretched", "object", rigid=False)
+  per_world = rw.PerWorld(object_to_baked=["/box"])
+  settings = _settings().replace(**{"gi.enabled": True})
+  with rw.Renderer(rw.upload(scene, device="cuda:0"), nworld=1, resolution=(_W, _H), settings=settings, per_world=per_world) as r:
+    r.render()
+    _write(a, offset)(r)
+    for _ in range(3):
+      got = r.render().hdr.numpy().copy()
+  with rw.Renderer(rw.upload(scene, device="cuda:0"), nworld=1, resolution=(_W, _H), settings=settings, per_world=per_world) as r:
+    _write(a, offset)(r)
+    for _ in range(3):
+      want = r.render().hdr.numpy().copy()
+  np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-6)

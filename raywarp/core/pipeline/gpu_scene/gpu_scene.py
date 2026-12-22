@@ -718,6 +718,10 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
   hfield_nodes: wp.array[wp.uint64, [int]] | None = None
   # The corner tangent frames a node graph's tangent space reads (None: none read).
   corners: CornerFrames | None = None
+  # The (centres, half extents) of the boxes the meshes' Generated coordinates normalize by, in
+  # their source object's frame: each mesh's source row's own box (a stretched instance's mesh copy
+  # reads its source mesh's: `upload/meshes.texture_spaces`; None: no node graph reads Generated).
+  texture_space: tuple[wp.array[wp.vec3, [NMesh]], wp.array[wp.vec3, [NMesh]]] | None = None
   # The writable meshes (`gpu_scene/writable.py`; None: none), and the one Renderer rewriting them
   # (`dynamic_meshes.DynamicMeshes`, weakly: its lease, `acquire_writer`).
   writable: WritableMeshes | None = None
@@ -1170,8 +1174,8 @@ class GpuScene[S]:
   texture_version: int = 0
   graph: GraphArrays | None = None
   # (ninstance,) the linear map each instance's mesh copy applies to its source mesh
-  # (`upload/meshes.BakedStretches`) when a node graph turns object-space normals or tangent frames
-  # by their instance's transform (None otherwise).
+  # (`upload/meshes.BakedStretches`) when a node graph reads its instance's source object frame
+  # (`GraphProgram.reads_source_frame`; None otherwise).
   instance_stretch: wp.array[wp.mat33, [int]] | None = None
   _graph_image_slots: dict[int, int] = dataclasses.field(default_factory=dict)
   _graph_uses: tuple[GraphUse, ...] = ()

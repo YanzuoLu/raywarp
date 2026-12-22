@@ -296,8 +296,9 @@ class GraphTables:
   """The scene's material node-graph tables on the device (`scene.model.shader_graph.GraphProgram`;
   evaluated by `shade/materials/graph.py`): its seven tables (params as vec4 rows, the bindings a
   device copy whose IMAGE rows name core textures), each leaf's root row, the textures IMAGE
-  samples (the carrier's own: `textures`, `tex_size`, `tex_layout`), the meshes' own boxes
-  (`GpuScene.meshes.local_boxes`: the Generated coordinates' bounds), `has_bump`, 1 when a
+  samples (the carrier's own: `textures`, `tex_size`, `tex_layout`), the meshes' texture spaces
+  (`mesh_centre`, `mesh_half`: `GpuScene.meshes.texture_space`, the boxes of their source rows that
+  the Generated coordinates normalize by; empty when no graph reads them), `has_bump`, 1 when a
   material's graph can bump (`GraphProgram.has_bump`; run-time data, no kernel key), and the
   meshes' corner tangent frames a tangent space reads (`gpu_scene.CornerFrames`, empty when none
   is read): per mesh the first corner row of its UV set 0 / 1 tangents and of its object-space
