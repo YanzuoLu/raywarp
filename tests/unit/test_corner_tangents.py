@@ -199,7 +199,7 @@ def test_static_merging_copies_the_tangents_of_the_meshes_it_keeps() -> None:
   mat = b.add_material(rw.Material())
   other = b.add_material(rw.Material(base_color=(0.2, 0.4, 0.6)))
   for x in (0.0, 3.0):
-    b.add_instance("mesh", mesh=plain, material=mat, xform=np.c_[np.eye(3, dtype=np.float32), [x, 0.0, 0.0]])
+    b.add_instance("mesh", mesh=plain, material=mat, xform=np.c_[np.eye(3, dtype=np.float32), [x, 0.0, 0.0]], segment=7)
   b.add_instance("mesh", mesh=layered, material=other, xform=np.c_[np.eye(3, dtype=np.float32), [0.0, 3.0, 0.0]])
   scene = b.build()
   report = LoadReport()
@@ -217,17 +217,17 @@ def test_static_merging_copies_the_tangents_of_the_meshes_it_keeps() -> None:
 
 def _merge_fixture() -> rw.Scene:
   """Two plain instances and tangent instances (set 0, set 1, both; mirrored, stretched) of one
-  material and label: only the plain ones may merge."""
+  material, label and segment: only the plain ones may merge."""
   g = _grid(2)
   b = rw.SceneBuilder()
   plain = _add(b, g)
   layers = {k: _add(b, g, *names) for k, names in enumerate((("tangents",), ("tangents1",), ("tangents", "tangents1")))}
   mat = b.add_material(rw.Material())
   for x in (0.0, 3.0):
-    b.add_instance("mesh", mesh=plain, material=mat, xform=np.c_[np.eye(3, dtype=np.float32), [x, 0.0, 0.0]], label="a")
+    b.add_instance("mesh", mesh=plain, material=mat, xform=np.c_[np.eye(3, dtype=np.float32), [x, 0.0, 0.0]], label="a", segment=7)
   for k, (scale, mesh) in enumerate(zip(([1.0, 1.0, 1.0], [-1.0, 1.0, 1.0], [0.5, 2.0, 1.0]), layers.values(), strict=True)):
     xform = np.c_[np.diag(scale).astype(np.float32), [0.0, 3.0 * (k + 1), 0.0]]
-    b.add_instance("mesh", mesh=mesh, material=mat, xform=xform, label="a")
+    b.add_instance("mesh", mesh=mesh, material=mat, xform=xform, label="a", segment=7)
   return b.build()
 
 
