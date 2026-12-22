@@ -126,11 +126,15 @@ def test_material_optics_rows():
 RES = 24
 
 
-def _slab_scene(*, depth: float, thin: bool = False, thickness: tuple[float, ...] = (0.2,)) -> rw.Scene:
-  """A white emissive wall behind 1 x 1 m glass slabs of `thickness` (transmission color
-  (1, 0.5, 0.25)), side by side along x, 0.6 m apart."""
+def _slab_scene(
+  *, depth: float, thin: bool = False, thickness: tuple[float, ...] = (0.2,), wall_emission: float = 100.0
+) -> rw.Scene:
+  """A wall with white `wall_emission` behind 1 x 1 m glass slabs of `thickness` (transmission
+  color (1, 0.5, 0.25)), side by side along x, 0.6 m apart."""
   b = rw.SceneBuilder()
-  wall = b.add_material(rw.Material(base_color=(0.0, 0.0, 0.0), emission_luminance=100.0, emission_color=(1.0, 1.0, 1.0)))
+  wall = b.add_material(
+    rw.Material(base_color=(0.0, 0.0, 0.0), emission_luminance=wall_emission, emission_color=(1.0, 1.0, 1.0))
+  )
   b.add_instance("box", size=(5.0, 5.0, 0.01), material=wall, xform=np.c_[np.eye(3), [0.0, 0.0, -2.0]])
   ex = rw.scene.OpenPbrExtras(transmission_depth=depth) if depth > 0 else None
   glass = rw.Material(
@@ -149,7 +153,13 @@ def _slab_scene(*, depth: float, thin: bool = False, thickness: tuple[float, ...
   return b.build()
 
 
-def _render(scene: rw.Scene, pose: tuple[float, ...] = (0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 1.0), layers: int = 4) -> np.ndarray:
+def _render(
+  scene: rw.Scene,
+  pose: tuple[float, ...] = (0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 1.0),
+  layers: int = 4,
+  *,
+  device: str = "cpu",
+) -> np.ndarray:
   rs = rw.RenderSettings(
     outputs=rw.Outputs.of("hdr"),
     performance=rw.settings.Performance(traversal="software"),
@@ -159,7 +169,7 @@ def _render(scene: rw.Scene, pose: tuple[float, ...] = (0.0, 0.0, 3.0, 0.0, 0.0,
     exposure=rw.settings.Exposure(mode="manual", ev100=0.0),
   )
   with rw.Renderer(
-    rw.upload(scene, "cpu"), nworld=1, cameras=[rw.CameraSpec(fovy=20.0)], resolution=(RES, RES), settings=rs
+    rw.upload(scene, device), nworld=1, cameras=[rw.CameraSpec(fovy=20.0)], resolution=(RES, RES), settings=rs
   ) as r:
     r.camera_pose.assign(np.array([[pose]], np.float32))
     r.render()
@@ -260,19 +270,27 @@ def test_a_thin_walled_pane_shows_what_is_behind_it_in_a_glass_build(kind: str, 
   assert behind < 0.1 * beside, (behind, beside)
 
 
-def test_a_solid_s_exit_face_is_no_layer():
-  """A solid's back face adds no light (`layer.absorb_exit`) and is not counted against
-  `transparency.max_layers` (as a closed pane's): with two layers the slab's front face is one and
-  the wall behind it the second, the same image as with four (fast's two layers saw the
-  background behind the floor through solid glass: near-black props). With one layer, the budget
-  ends inside the slab: the ambient light ahead shows through it (here none: no environment, GI
-  or fill), darker than the wall."""
+def test_a_solid_shell_does_not_spend_transparency_layers():
+  """A closed medium reaches the wall at budgets one, two and four. A thin-walled surface still
+  spends a transparency layer, so at budget one it sees the ambient light instead of the wall."""
   c = RES // 2
   window = (slice(c - 2, c + 2), slice(c - 2, c + 2))
-  two, four = _render(_slab_scene(depth=0.0), layers=2), _render(_slab_scene(depth=0.0), layers=4)
-  np.testing.assert_allclose(two[window], four[window], rtol=1e-5, atol=1e-6)
-  one = _render(_slab_scene(depth=0.0), layers=1)[window].mean()
-  assert one < 0.1 * four[window].mean(), (one, four[window].mean())
+  solid = _slab_scene(depth=0.0)
+  reference = _render(solid, layers=4)[window]
+  assert np.isfinite(reference).all()
+  rgb = reference.mean(axis=(0, 1))
+  assert rgb[0] > 0.0, rgb
+  np.testing.assert_allclose(rgb[1:] / rgb[0], (0.5, 0.25), rtol=0.05)
+  for layers in (1, 2):
+    image = _render(solid, layers=layers)[window]
+    assert np.isfinite(image).all()
+    np.testing.assert_allclose(image, reference, rtol=1e-5, atol=1e-6)
+  dark = _render(_slab_scene(depth=0.0, wall_emission=0.0), layers=4)[window].mean()
+  assert dark < 0.1 * reference.mean(), (dark, reference.mean())
+  thin = _slab_scene(depth=0.0, thin=True)
+  one, four = (_render(thin, layers=layers)[window].mean() for layers in (1, 4))
+  assert four > 0.0
+  assert one < 0.1 * four, (one, four)
 
 
 def test_past_the_layer_budget_solid_glass_shows_the_ambient_light_ahead():
