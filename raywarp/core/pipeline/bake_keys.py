@@ -62,6 +62,7 @@ UNHASHED: Final = frozenset(
     "bits2",
     "extras",
     "graph_scratch",
+    "source_rejected",  # A publication guard, not an input to a successful bake.
   }
 )
 

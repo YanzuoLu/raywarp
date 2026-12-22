@@ -233,7 +233,7 @@ def _relights(ctx: FrameContext) -> bool:
   and the binding's tables: no frame yet), so that a bake can be relit."""
   if ctx.nworld <= 1:
     return False
-  if any(gi_groups.gi_slot(name) for name in ctx.per_world_fields):
+  if ctx.source_gi_fields or any(gi_groups.gi_slot(name) for name in ctx.per_world_fields):
     return True
   slots = {**ctx.scene.tables, **ctx.scene.binding.slots(None)}
   return any(

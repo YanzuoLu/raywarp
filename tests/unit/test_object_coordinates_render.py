@@ -456,7 +456,7 @@ def test_a_captured_frame_reads_the_maps_written_after_its_capture() -> None:
 def test_declaring_a_source_frame_preserves_probe_and_ao_geometry(record_property) -> None:
   scene, a, offset, _pose = _baked("stretched", "object", rigid=False)
   center = _BOX.mean(axis=0) @ a.T + offset
-  ray_p = (center + [0.0, 0.0, 3.0]).astype(np.float32)[None]
+  ray_p = (center + np.array([0.0, 0.0, 3.0])).astype(np.float32)[None]
   ray_d = np.array([[0.0, 0.0, -1.0]], np.float32)
   settings = _settings().replace(**{"gi.enabled": True, "gi.basis": False, "gi.update_every": 0, "gi.bake_updates": 1})
   states = []
@@ -491,23 +491,135 @@ def test_declaring_a_source_frame_preserves_probe_and_ao_geometry(record_propert
   record_property("ao_range", [float(states[1][4].min()), float(states[1][4].max())])
 
 
+def _gi_source_scene() -> rw.Scene:
+  b, _plain, reads = _builder("object")
+  b.add_instance("mesh", mesh=b.add_mesh(_BOX.astype(np.float32), _FACES), material=reads, path="/emitter", segment=1)
+  white = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_weight=0.0, name="receiver"))
+  b.add_instance("plane", size=(2.0, 2.0, 0.0), material=white, path="/receiver", segment=2)
+  return b.build()
+
+
+def _gi_source_renderer(scene: rw.Scene, worlds: int, *, gi: bool = True) -> rw.Renderer:
+  settings = _settings().replace(**{
+    "gi.enabled": gi, "gi.basis": False, "gi.update_every": 0, "gi.bake_updates": 1, "gi.rays": 32,
+    "gi.bounds": ((-2.0, -2.0, -0.1), (2.0, 2.0, 1.5)), "gi.spacing": 0.5,
+  })
+  gpu = rw.upload(scene, device="cuda:0", options=rw.SceneOptions(emissive_lights=False))
+  return rw.Renderer(gpu, nworld=worlds, resolution=(_W, _H), settings=settings, per_world=rw.PerWorld(object_to_baked=["/emitter"]))
+
+
+def _gi_image(r: rw.Renderer) -> tuple[np.ndarray, np.ndarray]:
+  out = r.render()
+  raw = out.hdr.numpy().reshape(r.nworld, _H, _W, -1)[..., :3].astype(np.float64)
+  pos = out.position.numpy().reshape(r.nworld, _H, _W, -1)[..., :3]
+  depth = out.depth.numpy().reshape(r.nworld, _H, _W)
+  r.poll_transport()
+  receiver = (depth > 0.0) & (np.abs(pos[..., 2]) < 1e-4)
+  assert receiver.sum() > 0
+  return raw, receiver
+
+
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="the probe bake on the device")
-def test_writing_the_map_lights_the_probes_again() -> None:
-  """With GI on, frames after writing A and b equal those of a renderer that had them from its
-  first frame (the change is read a frame later and the probes baked again)."""
-  scene, a, offset, _pose = _baked("stretched", "object", rigid=False)
-  per_world = rw.PerWorld(object_to_baked=["/box"])
-  settings = _settings().replace(**{"gi.enabled": True})
-  with rw.Renderer(rw.upload(scene, device="cuda:0"), nworld=1, resolution=(_W, _H), settings=settings, per_world=per_world) as r:
-    r.render()
-    _write(a, offset)(r)
-    for _ in range(3):
-      got = r.render().hdr.numpy().copy()
-  with rw.Renderer(rw.upload(scene, device="cuda:0"), nworld=1, resolution=(_W, _H), settings=settings, per_world=per_world) as r:
-    _write(a, offset)(r)
-    for _ in range(3):
-      want = r.render().hdr.numpy().copy()
-  np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-6)
+def test_each_source_column_is_a_live_shared_gi_input(record_property) -> None:
+  """Hash each source column in one world even with periodic updates disabled. Record first-frame
+  and cold receiver values separately from the base renderer's later rebake."""
+  scene = _gi_source_scene()
+  a = np.eye(3, dtype=np.float32)[None, None]
+  b = np.zeros((1, 1, 3), np.float32)
+  with _gi_source_renderer(scene, 1, gi=False) as direct:
+    direct_hdr, receiver = _gi_image(direct)
+  with _gi_source_renderer(scene, 1) as r:
+    before, _ = _gi_image(r)
+    assert r.per_world_fields == frozenset()
+    assert r.context().source_gi_fields == {"instance_object_to_baked", "instance_object_to_baked_offset"}
+    assert r._baked.gi is not None and not r._baked._static_gi_ok
+    assert r._baked.gi.groups._live >= r.context().source_gi_fields
+    previous = before
+    for which in ("a", "b"):
+      vol = r._baked.gi
+      assert vol is not None
+      digest = vol.groups.shared_baked.numpy().copy()
+      count = len(r._baked.log.bakes)
+      if which == "a":
+        a[0, 0] = np.diag([0.7, 0.8, 0.5])
+        r.per_world.columns("instance.object_to_baked", "/emitter").assign(a)
+      else:
+        b[0, 0] = (0.5, 0.25, 0.1)
+        r.per_world.columns("instance.object_to_baked_offset", "/emitter").assign(b)
+      changed, _ = _gi_image(r)
+      current = vol.groups.shared.numpy().copy()
+      assert not np.array_equal(digest, current)
+      first_bakes = len(r._baked.log.bakes) - count
+      for _ in range(2):
+        later, _ = _gi_image(r)
+      assert len(r._baked.log.bakes) > count
+      with _gi_source_renderer(scene, 1) as independent:
+        independent.per_world.columns("instance.object_to_baked", "/emitter").assign(a)
+        independent.per_world.columns("instance.object_to_baked_offset", "/emitter").assign(b)
+        want, _ = _gi_image(independent)
+      assert np.max(np.abs(want[receiver] - previous[receiver])) > 1e-6
+      record_property(f"{which}_digest", [digest.tolist(), current.tolist()])
+      record_property(f"{which}_bakes", [first_bakes, len(r._baked.log.bakes) - count])
+      record_property(f"{which}_receiver_mean_indirect", [
+        (v[receiver] - direct_hdr[receiver]).mean(axis=0).tolist() for v in (previous, changed, later, want)
+      ])
+      record_property(f"{which}_cold_difference", [float(np.max(np.abs(v - want))) for v in (changed, later)])
+      previous = want
+  with _gi_source_renderer(scene, 1) as r:
+    _gi_image(r)
+    r.capture()
+    assert r._baked._capture_dynamic_shared
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="probe groups on the device")
+@pytest.mark.parametrize("worlds", [2, 4])
+def test_source_columns_participate_in_cold_gi_groups(worlds: int, record_property) -> None:
+  with _gi_source_renderer(_gi_source_scene(), worlds) as r:
+    a = np.tile(np.eye(3, dtype=np.float32), (worlds, 1, 1, 1))
+    a[worlds // 2 :, 0] = np.diag([0.7, 0.8, 0.5])
+    b = np.zeros((worlds, 1, 3), np.float32)
+    av = r.per_world.columns("instance.object_to_baked", "/emitter")
+    bv = r.per_world.columns("instance.object_to_baked_offset", "/emitter")
+    av.assign(a)
+    start, receiver = _gi_image(r)
+    vol = r._baked.gi
+    assert vol is not None
+    if worlds == 2:
+      assert vol.relight is not None
+      relight = vol.relight
+      before = relight.world_digest.numpy().copy()
+      assert len(np.unique(before, axis=0)) == 2
+      for field, view, values in (("a", av, a), ("b", bv, b)):
+        if field == "a":
+          values[1, 0, 1, 1] = 1.15
+        else:
+          values[1, 0] = (0.5, 0.25, 0.1)
+        now = r._baked.log.snapshot(worlds).relights
+        view.assign(values)
+        first, _ = _gi_image(r)
+        for _ in range(2):
+          live, _ = _gi_image(r)
+        assert r._baked.gi is not None and r._baked.gi.relight is not None
+        current = r._baked.gi.relight.world_digest.numpy().copy()
+        np.testing.assert_array_equal(current[0], before[0])
+        assert not np.array_equal(current[1], before[1])
+        calls = r._baked.log.snapshot(worlds).relights - now
+        assert calls[0] == 0 and calls[1] > 0
+        record_property(f"{field}_digests", [before.tolist(), current.tolist()])
+        record_property(f"{field}_relights", calls.tolist())
+        record_property(f"{field}_receiver_means", [x[receiver].mean(axis=0).tolist() for x in (start, first, live)])
+        before = current
+    else:
+      assert vol.relight is None and vol.groups.ngroup == 2
+      initial = vol.groups.world_group.numpy().copy()
+      swap = [2, 3, 0, 1]
+      assert initial[0] == initial[1] and initial[2] == initial[3] and initial[0] != initial[2]
+      av.assign(a[swap])
+      current, _ = _gi_image(r)
+      np.testing.assert_array_equal(vol.groups.world_group.numpy(), initial[swap])
+      record_property("representatives", vol.groups.rep.numpy().tolist())
+      record_property("groups", [initial.tolist(), vol.groups.world_group.numpy().tolist()])
+      record_property("swap_image_difference", float(np.max(np.abs(current - start[swap]))))
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -626,7 +738,7 @@ def test_rounded_key_readers_use_the_same_actual_copy_at_all_three_points(device
   a[1, 1, 0, 0] = 0.9
   b = np.zeros((2, 2, 3), np.float32)
   b[1] = [[0.02, 0.01, 1e-6], [0.04, 0.03, -1e-6]]
-  rays = origins + [0.75, 0.125, 2.0]
+  rays = origins + np.array([0.75, 0.125, 2.0], np.float32)
   got, hit, depth, face = _representative_reads(gpu, root, a, b, rays.astype(np.float32))
   values = hit[:, :, None, :].astype(np.float64) + _REP_STEPS
   pb = pose.astype(np.float64) @ rest.astype(np.float64)

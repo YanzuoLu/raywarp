@@ -95,6 +95,7 @@ class Skips[NInstance: IntVar]:
   lights: Ids[int]
   none: Ids[int]
   motion_lights: Ids[int] | None = None
+  ignore_source: frozenset[str] = frozenset()  # Declared maps with no reachable consumer in the bake.
 
 
 def gi_input(name: str) -> bool:
@@ -328,7 +329,8 @@ def _hash_launches[NInstance: IntVar](
   out_launches = [record(seed_digests, rows, [], [out], dev)]
   nlight = frame.light_active.shape[1]
   active = _every_light(nlight, str(frame.light_active.device)) if every_light else _activity(frame.light_active, rows)
-  for salt, (name, a) in enumerate(tables):
+  tracked = [(name, a) for name, a in tables if name not in skips.ignore_source]
+  for salt, (name, a) in enumerate(tracked):
     lights = name.startswith("light_")
     if name == "light_pos" and quantum > 0.0:
       pos_skip = skips.motion_lights if (rows > 1 and skips.motion_lights is not None) else skips.lights

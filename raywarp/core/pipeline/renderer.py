@@ -30,7 +30,7 @@ from raywarp.core.outputs import first_image
 from raywarp.core.outputs.render_outputs import Buffers, RenderOutputs, camera_view, shadow_light
 from raywarp.core.pipeline import bake_keys, graph, profiler
 from raywarp.core.pipeline import warm as warming
-from raywarp.core.pipeline.baked import Baked
+from raywarp.core.pipeline.baked import Baked, source_gi_fields
 from raywarp.core.pipeline.cameras import CameraRig, camera_specs, conformed
 from raywarp.core.pipeline.controls import RendererControls
 from raywarp.core.pipeline.debug import RendererDebug
@@ -521,6 +521,8 @@ class Renderer[S](RendererControls[S]):
       slots={**scene.tables, **binding_slots},
       optics=switched_instances(scene, self.per_world_fields, alpha=alpha),
     )
+    self._source_gi_fields = source_gi_fields(scene, layout, self.per_world_fields)
+    self._has_per_world_gi |= bool(self._source_gi_fields)
     if per_world is not None and per_world.mesh:
       scene.meshes.use_all()  # per-world meshes may show any mesh: every mesh gets its BLAS
     self._tables = RendererTables.build(scene, layout, self.nworld)  # (its `mesh_used` after use_all)
@@ -1741,6 +1743,7 @@ class Renderer[S](RendererControls[S]):
       view_exposure=self._imaging.auto.view if self._imaging is not None and self._imaging.auto is not None else None,
       static_poses=self._frame_static_poses,
       per_world_alpha=self._per_world_decl is not None and self._per_world_decl.alpha,
+      source_gi_fields=self._source_gi_fields,
     )
 
   def poll_transport(self) -> None:
@@ -3260,6 +3263,7 @@ class Renderer[S](RendererControls[S]):
         nworld=self.nworld,
         per_world_fields=self.per_world_fields,
         gi_basis=self.settings.gi.basis,
+        source_maps=bool(self._source_gi_fields),
       ):
         pre_changed = True
     if pre_changed:

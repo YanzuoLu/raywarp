@@ -52,6 +52,7 @@ from raywarp.core.shade.lights import pack
 from raywarp.core.trace import frame_structs
 from raywarp.core.trace.accel import deformable_bvh
 from raywarp.scene.images.colorspace import REC709_Y
+from raywarp.scene.model.unsupported import MATERIAL_SELECTORS
 from raywarp.settings.fields import exposure_from_ev100
 
 if TYPE_CHECKING:
@@ -60,6 +61,7 @@ if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray, AnyHostArray
   from raywarp.core.kernels.abi import rays as trace
   from raywarp.core.kernels.abi.structs import EnvironmentArrays
+  from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
   from raywarp.core.pipeline.worlds.sharing import Layout
   from raywarp.core.shade.gi.volume import Point
   from raywarp.core.shade.lights.punctual import Light, Lights
@@ -178,11 +180,12 @@ class Baked:
     nworld: int,
     per_world_fields: frozenset[str],
     gi_basis: bool,
+    source_maps: bool = False,
   ) -> bool:
     """Prepares GI state for an explicit CUDA graph capture (`Renderer.capture`) so in-place
     `PerWorld` material/light mutations execute on device inside the graph instead of triggering
     group overflow (`StaleBinding`). Returns True if an existing static volume was dropped."""
-    has_gi_pw = any(gi_lib.gi_slot(name) for name in per_world_fields)
+    has_gi_pw = source_maps or any(gi_lib.gi_slot(name) for name in per_world_fields)
     if not has_gi_pw:
       return False
     if nworld > 1:
@@ -819,6 +822,7 @@ class Baked:
     # (one row with one world: `Renderer.per_world`). When Linear Basis GI is active, linear
     # light/env inputs are updated directly via basis weights without triggering a shared rebake.
     live = frozenset(name.replace(".", "_") for name in (*ctx.scene.binding.slots(None), *ctx.per_world_fields))
+    live = (live - gi_groups.DECLARED_INPUTS) | ctx.source_gi_fields
     if ctx.settings.gi.basis and not _has_nonlinear_gi_dr(ctx, frame):
       live = live - gi_slots.LINEAR_INPUTS
     see_host, see, walls_see = _see_through_split(ctx)
@@ -869,7 +873,7 @@ class Baked:
       live,
       skips,
       quantum=gi_groups.POSITION_QUANTUM * float(np.min(vol.spacing)),
-      ignore=gi_slots.LINEAR_INPUTS if basis_linear_only else frozenset(),
+      ignore=skips.ignore_source | (gi_slots.LINEAR_INPUTS if basis_linear_only else frozenset()),
     )
     groups.snapshot_dynamic(ctx.tables.light_pack.lights, ctx.scene.nlight, frame.env_intensity, frame.env_yaw)
     self._basis_ticks = 0
@@ -1061,7 +1065,7 @@ class Baked:
     their history or world 0's randomisation), else world 0's rows at the first GI bake
     (`_authored`: a table first seen now is taken from this frame)."""
     rows: dict[str, AnyDeviceArray] = {}
-    for name, table in gi_lib.per_world_inputs(frame):
+    for name, table in _per_world_inputs(ctx, frame):
       kept = self._authored.get(name)
       if kept is None or kept.shape[1:] != table.shape[1:] or kept.dtype != table.dtype:
         scene_table = bind.slot(ctx.scene.tables, _SLOT_OF.get(name, ""))
@@ -1090,6 +1094,7 @@ class Baked:
         self._probe_lights(ctx).mask,
         wp.zeros(0, dtype=wp.int32, device=dev),
         motion_mask,
+        ignore_source=gi_groups.DECLARED_INPUTS - ctx.source_gi_fields,
       )
     return hidden
 
@@ -1333,12 +1338,45 @@ def _probe_box(lo: Point, hi: Point, spacing: float) -> tuple[Point, Point]:
   return np.where(short, centre - half, lo), np.where(short, centre + half, hi)
 
 
+def source_gi_fields(scene: GpuScene, layout: Layout, fields: frozenset[str]) -> frozenset[str]:
+  """The live compact source maps consumed by probe geometry, independent of ordinary material
+  overrides. A direction only uses A; coordinates use both A and b.
+  """
+  if scene.graph is None or not layout.nbaked:
+    return frozenset()
+  candidates = np.asarray(scene.rendered, np.int64)
+  shows = (layout.object_to_baked_slot[candidates] >= 0) & ~_dynamic(layout)[candidates]
+  candidates = candidates[shows]
+  if not len(candidates):
+    return frozenset()
+  graph = scene.graph.program
+  dynamic = fields | scene.binding.slots(None).keys()
+  shown = (
+    range(graph.nmaterial) if MATERIAL_SELECTORS & dynamic else set(scene.material_use.instance_material[candidates].tolist())
+  )
+  reads_frame = False
+  for root in shown:
+    if 0 <= root < graph.nmaterial:
+      if graph.source_inverse_ops(root):
+        return gi_groups.DECLARED_INPUTS
+      reads_frame |= graph.reads_source_frame(root)
+  return frozenset({"instance_object_to_baked"}) if reads_frame else frozenset()
+
+
+def _per_world_inputs(ctx: FrameContext, frame: Frame) -> list[tuple[str, AnyDeviceArray]]:
+  """The probe radiance inputs, excluding declared compact maps without a reader."""
+  ignore = gi_groups.DECLARED_INPUTS - ctx.source_gi_fields
+  return [(name, value) for name, value in gi_lib.per_world_inputs(frame) if name not in ignore]
+
+
 def _has_nonlinear_gi_dr(ctx: FrameContext, frame: Frame) -> bool:
   """Whether any non-linear GI input (materials, geometry colors, light positions/shapes,
   environment map/yaw) varies across worlds beyond linear light color/strength/active and
   `env.intensity`."""
   linear_slots = frozenset({"light.color", "light.strength", "light.active", "env.intensity"})
   linear_fields = frozenset({"light_color", "light_strength", "light_active", "env_intensity"})
+  if ctx.source_gi_fields:
+    return True
   for name in ctx.per_world_fields:
     if gi_lib.gi_slot(name) and name not in linear_slots:
       return True
@@ -1349,7 +1387,7 @@ def _has_nonlinear_gi_dr(ctx: FrameContext, frame: Frame) -> bool:
     and "light.dir" not in ctx.per_world_fields
   )
   skip_fields = linear_fields | (frozenset({"light_pos", "light_dir"}) if ignore_motion else frozenset())
-  return any(name not in skip_fields for name, _ in gi_lib.per_world_inputs(frame))
+  return any(name not in skip_fields for name, _ in _per_world_inputs(ctx, frame))
 
 
 def _allow_dynamic_shared(ctx: FrameContext) -> bool:
@@ -1363,8 +1401,8 @@ def _allow_dynamic_shared(ctx: FrameContext) -> bool:
 def gi_tracked(ctx: FrameContext, frame: Frame) -> bool:
   """Whether the worlds' GI radiance inputs can differ (`shade.gi.groups`): declared per world, or a
   table of the frame with more than one row (metadata only)."""
-  declared = any(gi_lib.gi_slot(name) for name in ctx.per_world_fields)
-  return ctx.nworld > 1 and (declared or bool(gi_lib.per_world_inputs(frame)))
+  declared = bool(ctx.source_gi_fields) or any(gi_lib.gi_slot(name) for name in ctx.per_world_fields)
+  return ctx.nworld > 1 and (declared or bool(_per_world_inputs(ctx, frame)))
 
 
 def _digests(
