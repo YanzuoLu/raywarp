@@ -141,6 +141,39 @@ def test_generated_signed_zero_and_append_restore_share_committed_snapshot() -> 
   assert changed.generated and not np.shares_memory(revived.generated, source)
 
 
+@pytest.mark.parametrize(("triangle_budget", "faces"), [(16, 16), (4, 4)])
+def test_displacement_prepare_refines_generated_to_the_actual_texel_budget(triangle_budget: int, faces: int) -> None:
+  b = rw.SceneBuilder(displacement_options=rw.scene.DisplacementOptions(max_level=2, max_triangles=triangle_budget))
+  m = b.add_mesh(_POINTS, _FACES, uvs=[[0, 0], [1, 0], [0, 1]], generated=_GEN)
+  height = np.linspace(0, 1, 16, dtype=np.float32).reshape(4, 4, 1)
+  tex = b.add_texture(height, colorspace="data", wrap=(Wrap.CLAMP, Wrap.CLAMP))
+  disp = rw.scene.Displacement(amount=rw.scene.TextureRef(tex, channel=0, scale=(0.25,) * 4))
+  material = b.add_material(rw.Material(name="height", displacement=disp))
+  b.add_instance("mesh", mesh=m, material=material)
+  scene = b.build()
+  actual = scene.meshes.get(int(scene.instances.mesh[0]))
+  assert len(actual.tris) == faces and np.ptp(actual.points[:, 2]) > 0.015
+  want = np.column_stack((actual.points[:, 0] / 2, actual.points[:, 1] / 4, np.full(len(actual.points), 0.5, np.float32)))
+  np.testing.assert_array_equal(actual.generated.view("<u4"), want.view("<u4"))
+  assert scene.report.approximated["displacement.refinement_limited"] == 1
+
+
+def test_displacement_does_not_weld_distinct_source_points_that_move_to_the_same_position() -> None:
+  b = rw.SceneBuilder()
+  p = np.vstack((_POINTS, _POINTS + np.array([0, 0, 0.5], np.float32)))
+  m = b.add_mesh(p, [[0, 1, 2], [3, 5, 4]], generated=np.vstack((_GEN, _GEN)))
+  material = b.add_material(rw.Material(displacement=rw.scene.Displacement(amount=0.25)))
+  b.add_instance("mesh", mesh=m, material=material)
+  scene = b.build()
+  actual = scene.meshes.get(int(scene.instances.mesh[0]))
+  assert len(actual.points) == 6 and len(np.unique(actual.points, axis=0)) == 3
+  assert not set(actual.tris[0]) & set(actual.tris[1])
+  np.testing.assert_array_equal(actual.points[:, 2], 0.25)
+  np.testing.assert_array_equal(actual.normals[actual.normal_idx[0]], np.tile([0, 0, 1], (3, 1)))
+  np.testing.assert_array_equal(actual.normals[actual.normal_idx[1]], np.tile([0, 0, -1], (3, 1)))
+  np.testing.assert_array_equal(actual.generated[actual.tris], [_GEN, _GEN[[0, 2, 1]]])
+
+
 def _grid() -> tuple[np.ndarray, np.ndarray]:
   x, y = np.meshgrid(np.linspace(0, 2, 5), np.linspace(-1, 1, 5))
   points = np.column_stack((x.ravel(), y.ravel(), 0.08 * (x * y).ravel())).astype(np.float32)
