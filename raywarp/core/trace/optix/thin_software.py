@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Final, final
 import warp as wp
 
 from raywarp._base.types import NO_SHADOW, RenderOrder, ShapeType
-from raywarp.core.kernels import ambient, first_hit, lighting
+from raywarp.core.kernels import ambient, first_hit, lighting, transport
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import PLANES_SOME
@@ -61,8 +61,14 @@ from raywarp.core.kernels.abi.tables import batched, emission_radiance, exposure
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.display import coverage as display_coverage
 from raywarp.core.kernels.display import inline_exposure, store_hdr, write_display
-from raywarp.core.kernels.generic import concrete
-from raywarp.core.kernels.medium import MediaView, start_shadow
+from raywarp.core.kernels.generic import concrete, device_generic
+from raywarp.core.kernels.medium import (
+  ERROR_PATH_EVENTS,
+  ERROR_PENDING_DEPTH,
+  ERROR_SHADOW_EVENTS,
+  report,
+  start_shadow,
+)
 from raywarp.core.kernels.surface import coat_emission
 from raywarp.core.kernels.wf_common import (
   CAM_DISTORTION,
@@ -77,6 +83,8 @@ from raywarp.core.kernels.wf_common import (
   SH_FLAG_SOFT,
   SH_FLAG_TINTED,
   SH_FLAG_TRANSLUCENT,
+  START_IOR,
+  START_LEAF,
   START_MEDIUM,
   START_NORMAL,
   START_PIXEL,
@@ -90,7 +98,6 @@ from raywarp.core.kernels.wf_common import (
   WAVEFRONT_FAST_FEATURES,
   WF_MODULE_OPTIONS,
   WORLD_MASK,
-  BoundedShadowBatch,
   ClosestBatch,
   ShadowBatch,
   ShadowStarts,
@@ -119,7 +126,7 @@ from raywarp.core.shade.lights import evaluators as light_evaluators
 from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.lights import visible as visible_lights
 from raywarp.core.shade.lights.punctual import Lights
-from raywarp.core.shade.materials import material
+from raywarp.core.shade.materials import graph, material
 from raywarp.core.shade.materials.evaluate import make_eval_surface
 from raywarp.core.shade.materials.material import LayeredMaterials
 from raywarp.core.shade.materials.octahedral import unpack_unit
@@ -639,10 +646,168 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
 
 
 @functools.cache
-def _make_ordered_shadow_kernel(alpha_cutout: bool, world_optics: bool = False) -> wp.Kernel:
+def _make_camera_stack_kernel(alpha_cutout: bool, world_optics: bool = False, graphs: bool = False) -> wp.Kernel:
+  """Builds the transport's camera stack kernel (`trace_camera_stacks`) for `(alpha_cutout,
+  world_optics, graphs)`: one thread per input state rebuilds the medium stack its origin lies in
+  (`transport.make_initial_stack`; `graphs`: a scene with graphs of surface leaves)."""
+  _SW_THIN_COMPILE_COUNT[0] += 1
+  alpha = AlphaTest(live_uv=True, world_uv=True) if alpha_cutout else None
+  closest_fn, _any_fn = query.make_trace(
+    types=_ALL_SHAPE_TYPES,
+    cull_backfaces=True,
+    ordered=True,
+    trees=_UNIVERSAL_TREES,
+    two_sided=True,
+    alpha=alpha,
+    switches=toggles.BACKFACE_CULLING,
+    bound=_UNIVERSAL_BOUND,
+    world_optics=world_optics,
+  )
+  initial = transport.make_initial_stack(transport.WAVEFRONT_FEATURES, query.widen(closest_fn), graphs)
+
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    grid_stride=False,
+    module_options=_sw_module_options(),
+  )
+  @concrete(geo=_LIVE_SW_GEO)
+  def sw_trace_camera_stacks(
+    geo: SoftwareGeometry,
+    mats: LayeredMaterials,
+    cams: Cameras,
+    words: wp.array1d[wp.int32],
+    reals: wp.array1d[wp.float32],
+    work: transport.TransportWork,
+    out: OutputArrays,
+  ):
+    """When a block starts (CTL_INIT), the medium stack of input state `tid`
+    (`transport.InitialStack`: the shells around its origin entered from the farthest, a graph
+    surface bounding one branching into its leaves entering the solid by their weights and one
+    straight branch). Each combination of branches is a state of its share: the first is the input
+    state, the others its pending parents (resumed at their first hit when it ends,
+    `transport.push_parent`; past D the block re-runs deeper, CTL_OVERFLOW, or past the last ladder
+    shape the frame fails). Nothing before the origin is added: no light or loss of the clipped
+    path. The lane's shadow stack holds the walk's crossings meanwhile."""
+    k = wp.tid()
+    lay = transport.layout_of(words, reals, work.ctl)
+    if work.ctl[transport.CTL_INIT] == 0 or k >= work.ctl[transport.CTL_ACTIVE]:
+      return
+    lane = transport.get_i(lay, lay.in_base, transport.S_LANE, k)
+    if lane < 0:
+      return
+    view = work.media
+    view.stack = transport.lane_stack(lay)
+    scratch = transport.shadow_stack(lay)
+    worldid = transport.get_i(lay, lay.in_base, transport.S_WORLD, k)
+    origin = transport.get_v(lay, lay.in_base, transport.S_ORIGIN, k)
+    direction = transport.get_v(lay, lay.in_base, transport.S_DIRECTION, k)
+    n, events = initial.behind(geo, view, scratch, worldid, origin, direction, lane)
+    if events > view.guard:
+      report(
+        view,
+        ERROR_PATH_EVENTS,
+        worldid,
+        transport.get_i(lay, lay.root_base, transport.R_PIXEL, lane),
+        transport.get_i(lay, lay.root_base, transport.R_SAMPLE, lane),
+        -1,
+        -1,
+        events,
+        lane,
+        0.0,
+      )
+      return
+    footprint = transport.get_f(lay, lay.in_base, transport.S_FOOTPRINT, k)
+    camid = transport.get_i(lay, lay.in_base, transport.S_CAMERA, k)
+    glane = int(0)
+    if wp.static(graphs):
+      glane = graph.lane_of(wp.int64(lane), mats.graph_scratch)
+    kind = wp.static(graph.RAY_CAMERA)
+    total = initial.branches(
+      geo, mats, cams, out, view, scratch, worldid, origin, direction, footprint, camid, kind, glane, lane, n
+    )
+    depth = int(0)
+    for t in range(total - 1, -1, -1):
+      size, share = initial.combination(
+        geo, mats, cams, out, view, scratch, view.stack, worldid, origin, direction, footprint, camid, kind, glane, lane, n, t
+      )
+      transport.set_i(lay, lay.in_base, transport.S_STACK, k, size)
+      transport.set_v(lay, lay.in_base, transport.S_BETA, k, wp.vec3(share))
+      transport.set_i(lay, lay.in_base, transport.S_SPLIT, k, depth)
+      if t > 0:
+        if not transport.push_parent(lay, k, lane, depth, transport.PHASE_EVENT, 0):
+          if work.ctl[transport.CTL_STEP] + 1 >= work.ctl[transport.CTL_STEPS]:
+            report(
+              view,
+              ERROR_PENDING_DEPTH,
+              worldid,
+              transport.get_i(lay, lay.root_base, transport.R_PIXEL, lane),
+              transport.get_i(lay, lay.root_base, transport.R_SAMPLE, lane),
+              -1,
+              -1,
+              depth + 1,
+              lane,
+              0.0,
+            )
+          wp.atomic_max(work.ctl, transport.CTL_OVERFLOW, depth + 1)
+          return
+        depth += 1
+        wp.atomic_max(work.ctl, transport.CTL_DEEPEST, depth)
+
+  return sw_trace_camera_stacks
+
+
+@wp.func
+@concrete(geo=_LIVE_SW_GEO)
+def _blocker(hit: Hit, geo: SoftwareGeometry) -> float:
+  """The distance of a shadow ray's blocker `hit` for the penumbra filter (-1: none, or a caster
+  that casts no shadow)."""
+  if hit.instance_id == -1:
+    return -1.0
+  if hit.instance_id == wp.static(FLEX_HIT) or (geo.instance_twosided[hit.instance_id] & wp.static(NO_SHADOW)) == 0:
+    return hit.dist
+  return -1.0
+
+
+@wp.func
+@device_generic
+def _merge_shadow[S](
+  # Out:
+  sq: S,
+  # In:
+  i: int,
+  dst: int,
+  flags: int,
+  weight: wp.vec3,
+  vis: wp.vec3,
+  t_blk: float,
+):
+  """Merges shadow ray `i` of batch `sq` (a `ShadowBatch` or a `BoundedShadowBatch`) of visibility
+  `vis` as `_make_shadow_kernel` does: its penumbra sample (SH_FLAG_SOFT, blocker distance
+  `t_blk`), then its weighted contribution to target `dst`'s budget row, shadow AOV or
+  accumulators."""
+  if (flags & wp.static(SH_FLAG_SOFT)) != 0:
+    _scatter_soft_shadow_hit(sq, i, weight, vis, t_blk)
+  if vis[0] != 0.0 or vis[1] != 0.0 or vis[2] != 0.0:
+    contrib = wp.cw_mul(weight, vis)
+    if (flags & wp.static(SH_FLAG_BUDGET)) != 0:
+      _atomic_add_vec3(sq.budget_vis, dst, contrib)
+    elif (flags & wp.static(SH_FLAG_SHADOW_AOV)) != 0:
+      _atomic_add_f32(sq.shadow_aov, dst, (contrib[0] + contrib[1] + contrib[2]) * wp.static(1.0 / 3.0))
+    else:
+      _atomic_add_vec3(sq.accum_hdr, dst, contrib)
+      if (flags & wp.static(SH_FLAG_DIRECT)) != 0:
+        _atomic_add_vec3(sq.accum_direct, dst, contrib)
+      if (flags & wp.static(SH_FLAG_INDIRECT)) != 0:
+        _atomic_add_vec3(sq.accum_indirect, dst, contrib)
+
+
+@functools.cache
+def _make_ordered_shadow_kernel(alpha_cutout: bool, world_optics: bool = False, graphs: bool = False) -> wp.Kernel:
   """Builds the transport's shadow kernel (`trace_ordered_batch`) for `(alpha_cutout,
-  world_optics)`: one thread per lane walks its window's shadow rays in turn through
-  `query.make_ordered_shadow` and merges each as `_make_shadow_kernel` does."""
+  world_optics, graphs)`: one thread per lane walks its window's shadow rays in turn through
+  `query.make_ordered_shadow`, or with `graphs` (a scene with graphs of surface leaves) through
+  `transport.make_graph_shadow`, and merges each as `_make_shadow_kernel` does."""
   _SW_THIN_COMPILE_COUNT[0] += 1
   alpha = AlphaTest(live_uv=True, world_uv=True) if alpha_cutout else None
   closest_fn, _any_fn = query.make_trace(
@@ -668,6 +833,18 @@ def _make_ordered_shadow_kernel(alpha_cutout: bool, world_optics: bool = False) 
     bound=_UNIVERSAL_BOUND,
     world_optics=world_optics,
   )
+  walk = query.make_shadow_walk(
+    types=_ALL_SHAPE_TYPES,
+    trees=_UNIVERSAL_TREES,
+    cull_backfaces=True,
+    two_sided=True,
+    ordered=False,
+    alpha=alpha,
+    switches=toggles.BACKFACE_CULLING,
+    bound=_UNIVERSAL_BOUND,
+    world_optics=world_optics,
+  )
+  graph_shadow = transport.make_graph_shadow(transport.WAVEFRONT_FEATURES, walk) if graphs else None
 
   @wp.kernel(
     module="unique",
@@ -678,17 +855,27 @@ def _make_ordered_shadow_kernel(alpha_cutout: bool, world_optics: bool = False) 
   @concrete(geo=_LIVE_SW_GEO)
   def sw_trace_ordered_batch(
     geo: SoftwareGeometry,
+    mats: LayeredMaterials,
     lit: Lights,
-    sq: BoundedShadowBatch,
-    media: MediaView,
-    starts: ShadowStarts,
+    cams: Cameras,
+    words: wp.array1d[wp.int32],
+    reals: wp.array1d[wp.float32],
+    work: transport.TransportWork,
     start_offset: int,
-    nlane: int,
+    out: OutputArrays,
   ):
     """The shadow rays of lane `start_offset + tid` in its window, one after another."""
     lane = start_offset + wp.tid()
-    if lane >= nlane:
+    lay = transport.layout_of(words, reals, work.ctl)
+    if lane >= lay.q:
       return
+    sq = transport.bounded_batch(work, lay, lane)
+    media = transport.media_view(work, lay)
+    starts = ShadowStarts()
+    starts.words = words
+    starts.reals = reals
+    starts.base = lay.out_base
+    starts.lanes = lay.q
     valid = sq.words[event_word(sq, lane, wp.static(EV_VALID))]
     if valid <= 0:
       return
@@ -696,6 +883,8 @@ def _make_ordered_shadow_kernel(alpha_cutout: bool, world_optics: bool = False) 
     size = starts.words[col + wp.static(START_SIZE) * starts.lanes]
     shell = starts.words[col + wp.static(START_SHELL) * starts.lanes]
     side_medium = starts.words[col + wp.static(START_MEDIUM) * starts.lanes]
+    side_leaf = starts.words[col + wp.static(START_LEAF) * starts.lanes]
+    side_ior = starts.reals[col + wp.static(START_IOR) * starts.lanes]
     nc = col + wp.static(START_NORMAL) * starts.lanes
     side_normal = wp.vec3(starts.reals[nc], starts.reals[nc + starts.lanes], starts.reals[nc + 2 * starts.lanes])
     pixel = starts.words[col + wp.static(START_PIXEL) * starts.lanes]
@@ -713,34 +902,170 @@ def _make_ordered_shadow_kernel(alpha_cutout: bool, world_optics: bool = False) 
       flags = (wf >> wp.static(FLAG_SHIFT)) & 0xFF
       dst = meta[1]
       direction = slot_direction(sq, i)
-      n = start_shadow(media, size, lane, lane, shell, side_medium, side_normal, direction)
       opaque = (flags & wp.static(SH_FLAG_TRANSLUCENT)) == 0
-      t = ordered_shadow(
-        geo, worldid, origin, direction, max_dist, media, lane, n, pixel, lit.extras, slot_light(sq, i), opaque
-      )
+      t = wp.vec3(0.0)
+      if wp.static(graphs):
+        t = graph_shadow(geo, mats, cams, out, lit, lay, work, lane, j)
+      else:
+        n = start_shadow(media, size, lane, lane, shell, side_medium, side_leaf, side_ior, side_normal, direction)
+        roots = mats.graph.roots
+        li = slot_light(sq, i)
+        t = ordered_shadow(geo, worldid, origin, direction, max_dist, media, lane, n, pixel, lit.extras, li, opaque, roots)
       vis = t if opaque or (flags & wp.static(SH_FLAG_TINTED)) != 0 else wp.vec3(t[0])
-      if (flags & wp.static(SH_FLAG_SOFT)) != 0:
-        t_blk = float(-1.0)
-        if wp.max(vis[0], wp.max(vis[1], vis[2])) <= 0.001:
-          hb = closest_hit(geo, worldid, origin, direction, max_dist)
-          if hb.instance_id != -1:
-            if hb.instance_id == wp.static(FLEX_HIT) or (geo.instance_twosided[hb.instance_id] & wp.static(NO_SHADOW)) == 0:
-              t_blk = hb.dist
-        _scatter_soft_shadow_hit(sq, i, weight, vis, t_blk)
-      if vis[0] != 0.0 or vis[1] != 0.0 or vis[2] != 0.0:
-        contrib = wp.cw_mul(weight, vis)
-        if (flags & wp.static(SH_FLAG_BUDGET)) != 0:
-          _atomic_add_vec3(sq.budget_vis, dst, contrib)
-        elif (flags & wp.static(SH_FLAG_SHADOW_AOV)) != 0:
-          _atomic_add_f32(sq.shadow_aov, dst, (contrib[0] + contrib[1] + contrib[2]) * wp.static(1.0 / 3.0))
-        else:
-          _atomic_add_vec3(sq.accum_hdr, dst, contrib)
-          if (flags & wp.static(SH_FLAG_DIRECT)) != 0:
-            _atomic_add_vec3(sq.accum_direct, dst, contrib)
-          if (flags & wp.static(SH_FLAG_INDIRECT)) != 0:
-            _atomic_add_vec3(sq.accum_indirect, dst, contrib)
+      t_blk = float(-1.0)
+      if (flags & wp.static(SH_FLAG_SOFT)) != 0 and wp.max(vis[0], wp.max(vis[1], vis[2])) <= 0.001:
+        t_blk = _blocker(closest_hit(geo, worldid, origin, direction, max_dist), geo)
+      _merge_shadow(sq, i, dst, flags, weight, vis, t_blk)
 
   return sw_trace_ordered_batch
+
+
+@functools.cache
+def _make_parentless_kernels(  # noqa: PLR0915 (the start's stacks, their walks, the merge)
+  alpha_cutout: bool, world_optics: bool = False, graphs: bool = False
+) -> tuple[wp.Kernel, wp.Kernel]:
+  """Builds the kernels of a transport frame's shadow batch without parent paths
+  (`trace_parentless`: the GI, light grid and area passes' rays) for `(alpha_cutout,
+  world_optics, graphs)`: the walk and the merge of the block's slice of the batch, lane k its ray
+  CTL_START + k. The walk rebuilds the medium stack the ray starts in
+  (`transport.make_initial_stack`, the graphs run for a shadow ray of render camera 0), walks each
+  combination of its branches as the transport's own shadow rays walk
+  (`query.make_ordered_shadow`, or with `graphs` `transport.make_graph_walk` above no pending
+  parent) and keeps the sum by their shares in the lane's output state; the merge adds the
+  slice's to the batch's targets as `_make_shadow_kernel` does unless a ray of the slice needed
+  more pending depth than the block's shape holds (the slice is walked again deeper)."""
+  _SW_THIN_COMPILE_COUNT[0] += 1
+  alpha = AlphaTest(live_uv=True, world_uv=True) if alpha_cutout else None
+  trace_args = {
+    "types": _ALL_SHAPE_TYPES,
+    "cull_backfaces": True,
+    "trees": _UNIVERSAL_TREES,
+    "two_sided": True,
+    "alpha": alpha,
+    "switches": toggles.BACKFACE_CULLING,
+    "bound": _UNIVERSAL_BOUND,
+    "world_optics": world_optics,
+  }
+  stack_closest, _ = query.make_trace(ordered=True, **trace_args)
+  closest_fn, _ = query.make_trace(ordered=False, **trace_args)
+  closest_hit = query.widen(closest_fn)
+  f = transport.WAVEFRONT_FEATURES
+  initial = transport.make_initial_stack(f, query.widen(stack_closest), graphs)
+  ordered_shadow = query.make_ordered_shadow(ordered=False, **trace_args)
+  graph_walk = transport.make_graph_walk(f, query.make_shadow_walk(ordered=False, **trace_args)) if graphs else None
+
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    grid_stride=False,
+    module_options=_sw_module_options(),
+  )
+  @concrete(geo=_LIVE_SW_GEO)
+  def sw_walk_parentless(
+    geo: SoftwareGeometry,
+    mats: LayeredMaterials,
+    lit: Lights,
+    cams: Cameras,
+    words: wp.array1d[wp.int32],
+    reals: wp.array1d[wp.float32],
+    work: transport.TransportWork,
+    sq: ShadowBatch,
+    start_offset: int,
+    out: OutputArrays,
+  ):
+    """The visibility of the slice's ray of lane `start_offset + tid` (see
+    `_make_parentless_kernels`)."""
+    lane = start_offset + wp.tid()
+    lay = transport.layout_of(words, reals, work.ctl)
+    if lane >= work.ctl[transport.CTL_ROOTS]:
+      return
+    s = lay.out_base
+    transport.set_i(lay, s, transport.S_LANE, lane, -1)
+    i = work.ctl[transport.CTL_START] + lane
+    r0 = sq.ray0[i]
+    max_dist = r0[3]
+    if max_dist <= 0.0:
+      return
+    origin = wp.vec3(r0[0], r0[1], r0[2])
+    meta = sq.meta[i]
+    worldid = meta[0] & wp.static(WORLD_MASK)
+    flags = (meta[0] >> wp.static(FLAG_SHIFT)) & 0xFF
+    direction = unpack_unit(wp.cast(meta[2], wp.uint32))
+    opaque = (flags & wp.static(SH_FLAG_TRANSLUCENT)) == 0
+    view = transport.media_view(work, lay)
+    # No parent path holds the lane's own stack: it keeps the start's crossings.
+    n, events = initial.behind(geo, view, view.stack, worldid, origin, direction, lane)
+    if events > view.guard:
+      report(view, ERROR_SHADOW_EVENTS, worldid, -1, i, -1, -1, events, lane, max_dist)
+      return
+    glane = int(0)
+    if wp.static(graphs):
+      glane = graph.lane_of(wp.int64(lane), mats.graph_scratch)
+    shadow_ray = wp.static(graph.RAY_SHADOW)
+    total = initial.branches(
+      geo, mats, cams, out, view, view.stack, worldid, origin, direction, 0.0, 0, shadow_ray, glane, lane, n
+    )
+    at = transport.ShadowStart()
+    at.worldid = worldid
+    at.origin = origin
+    at.direction = direction
+    at.max_dist = max_dist
+    at.opaque = opaque
+    at.li = -1
+    at.pixel = -1
+    at.camid = 0
+    at.depth = 0
+    at.footprint = 0.0
+    at.spread = 0.0
+    at.channel = transport.CHANNEL_RGB
+    t = wp.vec3(0.0)
+    for c in range(total):
+      size, share = initial.combination(
+        geo, mats, cams, out, view, view.stack, view.shadow, worldid, origin, direction, 0.0, 0, shadow_ray, glane, lane, n, c
+      )
+      if share <= 0.0:
+        continue
+      if wp.static(graphs):
+        t += share * graph_walk(geo, mats, cams, out, lit, lay, work, lane, i, at, size)
+      else:
+        extras, roots = lit.extras, mats.graph.roots
+        t += share * ordered_shadow(geo, worldid, origin, direction, max_dist, view, lane, size, -1, extras, -1, opaque, roots)
+    vis = t if opaque or (flags & wp.static(SH_FLAG_TINTED)) != 0 else wp.vec3(t[0])
+    t_blk = float(-1.0)
+    if (flags & wp.static(SH_FLAG_SOFT)) != 0 and wp.max(vis[0], wp.max(vis[1], vis[2])) <= 0.001:
+      t_blk = _blocker(closest_hit(geo, worldid, origin, direction, max_dist), geo)
+    transport.set_v(lay, s, transport.S_BETA, lane, vis)
+    transport.set_f(lay, s, transport.S_REMAINING, lane, t_blk)
+    transport.set_i(lay, s, transport.S_LANE, lane, lane)
+
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    grid_stride=False,
+    module_options=_sw_module_options(),
+  )
+  def sw_merge_parentless(
+    words: wp.array1d[wp.int32],
+    reals: wp.array1d[wp.float32],
+    work: transport.TransportWork,
+    sq: ShadowBatch,
+  ):
+    """The visibility of the slice's ray of lane `tid` into its target (see
+    `_make_parentless_kernels`)."""
+    lane = wp.tid()
+    lay = transport.layout_of(words, reals, work.ctl)
+    if work.ctl[transport.CTL_OVERFLOW] > 0 or lane >= work.ctl[transport.CTL_ROOTS]:
+      return
+    s = lay.out_base
+    if transport.get_i(lay, s, transport.S_LANE, lane) < 0:
+      return
+    i = work.ctl[transport.CTL_START] + lane
+    meta = sq.meta[i]
+    flags = (meta[0] >> wp.static(FLAG_SHIFT)) & 0xFF
+    vis = transport.get_v(lay, s, transport.S_BETA, lane)
+    _merge_shadow(sq, i, meta[1], flags, sq.weight[i], vis, transport.get_f(lay, s, transport.S_REMAINING, lane))
+
+  return sw_walk_parentless, sw_merge_parentless
 
 
 def _build_universal_sw_geo(
@@ -999,31 +1324,101 @@ class SoftwareThinTracer:
     self,
     ctx: FrameContext,
     frame: Frame,
-    lit: Lights,
-    sq: BoundedShadowBatch,
-    media: MediaView,
-    starts: ShadowStarts,
-    nlane: int,
+    structs: tuple[LayeredMaterials, Lights, Cameras, OutputArrays],
+    words: wp.array,
+    work: transport.TransportWork,
+    lanes: int,
     *,
     alpha_cutout: bool,
     cull: bool,
+    graphs: bool,
   ) -> None:
-    """Traces the current window of every one of the `nlane` transport lanes' shadow rays in `sq`
-    (`_make_ordered_shadow_kernel`): each lane's in emission order, the lanes in parallel."""
-    if nlane <= 0:
+    """Traces the current shadow window of each transport lane of the block in the pool `words`
+    (at most `lanes`; `_make_ordered_shadow_kernel`, through graph surfaces with `graphs`): each
+    lane's in emission order, the lanes in parallel."""
+    if lanes <= 0:
       return
-    k = _make_ordered_shadow_kernel(alpha_cutout, ctx.effective.world_optics)
+    mats, lit, cams, out = structs
+    k = _make_ordered_shadow_kernel(alpha_cutout, ctx.effective.world_optics, graphs)
     sw_geo = self._sw_geo(ctx, frame, bake=False, cull=cull)
+    reals = words.view(wp.float32)
     if self._use_bands():
 
       def _band(a: int, b: int) -> None:
-        wp.launch(k, dim=b - a, inputs=[sw_geo, lit, sq, media, starts, a, nlane], device=self.device)
+        wp.launch(k, dim=b - a, inputs=[sw_geo, mats, lit, cams, words, reals, work, a], outputs=[out], device=self.device)
 
-      launch_bands(k.module, device=self.device, n=nlane, launch=_band, min_band=_SW_CPU_BAND, per_core=_SW_CPU_BANDS_PER_CORE)
+      launch_bands(k.module, device=self.device, n=lanes, launch=_band, min_band=_SW_CPU_BAND, per_core=_SW_CPU_BANDS_PER_CORE)
     else:
       wp.launch(
-        k, dim=nlane, inputs=[sw_geo, lit, sq, media, starts, 0, nlane], block_dim=SW_THIN_BLOCK_DIM, device=self.device
+        k,
+        dim=lanes,
+        inputs=[sw_geo, mats, lit, cams, words, reals, work, 0],
+        outputs=[out],
+        block_dim=SW_THIN_BLOCK_DIM,
+        device=self.device,
       )
+
+  def trace_parentless(
+    self,
+    ctx: FrameContext,
+    frame: Frame,
+    structs: tuple[LayeredMaterials, Lights, Cameras, OutputArrays],
+    sq: ShadowBatch,
+    words: wp.array,
+    work: transport.TransportWork,
+    lanes: int,
+    *,
+    alpha_cutout: bool,
+    cull: bool,
+    bake: bool,
+    graphs: bool,
+  ) -> None:
+    """Walks the block's slice of shadow batch `sq`, rays without parent paths, each from the
+    medium stack it starts in (at most `lanes`; through graph surfaces with `graphs`), and merges
+    it into the batch's targets unless it overflowed (`_make_parentless_kernels`)."""
+    mats, lit, cams, out = structs
+    walk, merge = _make_parentless_kernels(alpha_cutout, ctx.effective.world_optics, graphs)
+    sw_geo = self._sw_geo(ctx, frame, bake=bake, cull=cull)
+    reals = words.view(wp.float32)
+    dev = self.device
+    if self._use_bands():
+
+      def _band(a: int, b: int) -> None:
+        wp.launch(walk, dim=b - a, inputs=[sw_geo, mats, lit, cams, words, reals, work, sq, a], outputs=[out], device=dev)
+
+      launch_bands(walk.module, device=dev, n=lanes, launch=_band, min_band=_SW_CPU_BAND, per_core=_SW_CPU_BANDS_PER_CORE)
+    else:
+      wp.launch(
+        walk,
+        dim=lanes,
+        inputs=[sw_geo, mats, lit, cams, words, reals, work, sq, 0],
+        outputs=[out],
+        block_dim=SW_THIN_BLOCK_DIM,
+        device=dev,
+      )
+    wp.launch(merge, dim=lanes, inputs=[words, reals, work, sq], device=dev)
+
+  def trace_camera_stacks(
+    self,
+    ctx: FrameContext,
+    frame: Frame,
+    structs: tuple[LayeredMaterials, Cameras, OutputArrays],
+    words: wp.array,
+    work: transport.TransportWork,
+    lanes: int,
+    *,
+    alpha_cutout: bool,
+    cull: bool,
+    graphs: bool,
+  ) -> None:
+    """Fills the medium stack of each of the transport block's input states (at most `lanes`) with
+    the shells its origin lies in, the graph surfaces bounding them crossed forwards with `graphs`
+    (`_make_camera_stack_kernel`)."""
+    mats, cams, out = structs
+    k = _make_camera_stack_kernel(alpha_cutout, ctx.effective.world_optics, graphs)
+    sw_geo = self._sw_geo(ctx, frame, bake=False, cull=cull)
+    reals = words.view(wp.float32)
+    wp.launch(k, dim=lanes, inputs=[sw_geo, mats, cams, words, reals, work], outputs=[out], device=self.device)
 
   def close(self) -> None:
     """Drops cached per-frame geometry references (universal kernels remain process-cached)."""

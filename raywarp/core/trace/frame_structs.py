@@ -157,6 +157,7 @@ def cutout_struct(ctx: FrameContext, f: Frame, *, live_uv: bool) -> rays.Cutout 
   cut.textures = ctx.scene.texture_array
   cut.tex_layout = ctx.scene.tex_layout
   cut.mip_coverage = float(ctx.settings.surfaces.foliage_mip_coverage)
+  cut.material_mask_affine = f.material_mask_affine
   return cut
 
 
@@ -275,15 +276,17 @@ def _layered(ctx: FrameContext, f: Frame) -> material.LayeredMaterials:
   mats.material_diffuse_roughness = f.material_base_diffuse_roughness
   mats.material_specular_weight = f.material_specular_weight
   mats.material_diffuse_source = tables.diffuse_source if tables.diffuse_source is not None else tables.no_diffuse_source
-  mats.graph = graph_tables(ctx)
+  mats.graph = graph_tables(ctx, f)
   mats.graph_scratch = tables.graph_scratch
   return mats
 
 
-def graph_tables(ctx: FrameContext) -> material.GraphTables:
-  """The frame's node-graph tables (`material.GraphTables`): the scene's (`GpuScene.graph`; empty
-  without graphs), sampling the frame's textures (the GpuScene's current arrays, as the carrier's
-  own `textures`), with the meshes' own boxes and whether a graph can bump."""
+def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
+  """The node-graph tables of frame `f` (`material.GraphTables`): the scene's (`GpuScene.graph`;
+  empty without graphs), sampling the frame's textures (the GpuScene's current arrays, as the
+  carrier's own `textures`), with the meshes' own boxes, whether a graph can bump, and the frame's
+  raw inputs of the material rows (its raw base colors and `material_*` tables; whether their
+  alpha is a coverage: `PerWorld.alpha`)."""
   scene = ctx.scene
   arrays = scene.graph if scene.graph is not None else _no_graph(str(wp.get_device(scene.device)))
   t = material.GraphTables()
@@ -292,6 +295,14 @@ def graph_tables(ctx: FrameContext) -> material.GraphTables:
   t.textures, t.tex_size, t.tex_layout = scene.texture_array, scene.tex_size, scene.tex_layout
   t.mesh_centre, t.mesh_half = scene.meshes.local_boxes()
   t.has_bump = int(arrays.has_bump)
+  t.optics = arrays.optics
+  t.raw_base_color = f.material_raw_base_color
+  t.specular_ior, t.specular_weight = f.material_specular_ior, f.material_specular_weight
+  t.coat_weight, t.coat_ior = f.material_coat_weight, f.material_coat_ior
+  t.raw_alpha = int(ctx.per_world_alpha)
+  t.leaf_affine_slot, t.leaf_affine = arrays.leaf_affine_slot, f.material_leaf_affine
+  t.raw_alpha_cutoff, t.coat_roughness = f.material_raw_alpha_cutoff, f.material_coat_roughness
+  t.base_roughness, t.surface_tint = f.material_base_roughness, f.material_surface_tint
   return t
 
 

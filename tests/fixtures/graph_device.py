@@ -8,7 +8,7 @@ import dataclasses
 import numpy as np
 import warp as wp
 
-from raywarp._base.types import TEX_LAYOUT_IDENTITY
+from raywarp._base.types import LEAF_OPTIC_COLUMNS, TEX_LAYOUT_IDENTITY, tex_affine
 from raywarp.core.shade.materials import graph
 from raywarp.scene.model import shader_graph as sg
 
@@ -33,6 +33,15 @@ def tables(program: sg.GraphProgram, device: str = "cpu", textures: list[wp.Text
   t.tex_layout = wp.full(max(len(texs), 1), TEX_LAYOUT_IDENTITY, dtype=wp.int32, device=device)
   t.mesh_centre = wp.zeros(0, dtype=wp.vec3, device=device)
   t.mesh_half = wp.zeros(0, dtype=wp.vec3, device=device)
+  # No material rows: no optics, raw inputs or leaf texel maps.
+  t.optics = wp.zeros((0, LEAF_OPTIC_COLUMNS), dtype=wp.float32, device=device)
+  t.raw_base_color = wp.empty((1, 0), dtype=wp.vec4, device=device)
+  for name in ("specular_ior", "specular_weight", "coat_weight", "coat_ior", "raw_alpha_cutoff", "coat_roughness", "base_roughness"):
+    setattr(t, name, wp.empty((1, 0), dtype=wp.float32, device=device))
+  t.raw_alpha = 0
+  t.leaf_affine_slot = wp.empty(0, dtype=wp.vec2i, device=device)
+  t.leaf_affine = wp.empty((1, 0), dtype=tex_affine, device=device)
+  t.surface_tint = wp.empty((1, 0), dtype=wp.vec3, device=device)
   return t
 
 

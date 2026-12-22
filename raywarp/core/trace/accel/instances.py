@@ -646,6 +646,7 @@ def make_intersect_flex(*, first_hit: bool, alpha: bool = False):  # noqa: PLR09
       if wp.static(alpha) and use_cutout:
         c = geo.cut
         repeat = batched(c.material_tex_repeat, worldid, part.material)
+        mask = cutout.cut_map(geo, worldid, part.material)
         walk = MeshWalk()
         mesh_walk_start(walk, geo.flex_bvh_id[flexid], max_t, root)
         while mesh_walk_next(
@@ -665,7 +666,9 @@ def make_intersect_flex(*, first_hit: bool, alpha: bool = False):  # noqa: PLR09
             geo.flex_uv[corner] * b0 + geo.flex_uv[corner + 1] * b1 + geo.flex_uv[corner + 2] * b2,
             repeat,
           )
-          if not cutout.mip_alpha_rejected(c.textures[tex_id], c.tex_layout[tex_id], uv, cutoff, walk.t, c.mip_coverage):
+          if not cutout.mip_alpha_rejected(
+            c.textures[tex_id], c.tex_layout[tex_id], uv, cutoff, walk.t, c.mip_coverage, mask[0], mask[1]
+          ):
             d = walk.t
             n = walk.normal
             bu = walk.u

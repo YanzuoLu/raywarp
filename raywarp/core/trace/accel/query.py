@@ -49,6 +49,7 @@ from raywarp.core.kernels.medium import (
   fresnel_dielectric,
   interface_at,
   report,
+  row_ior,
   segment_transmittance,
   shell_hit,
   top_medium,
@@ -534,6 +535,7 @@ def make_shadow(
   world_optics: bool = False,
   switch_translucent: bool = False,
   shells: bool = False,
+  graphs: bool = False,
 ):
   """trace_shadow(geo, worldid, origin, direction, max_dist) -> a shadow ray's RGB transmittance
   through translucent casters (0: blocked; culling as the occlusion query: `cull_backfaces`,
@@ -541,8 +543,9 @@ def make_shadow(
   then one any-hit walk whose translucent candidates multiply theirs in (`cast.make_shadow_cast`),
   as the OptiX shadow trace does (`trace/optix/device/trace.make_shadow`); `bound`, `world_optics`:
   as `make_trace`'s. `shells`: trace_shadow(geo, worldid, origin, direction, max_dist, media,
-  extras, li), the BVH instances' part only, passing those bounding a medium and those unlinked
-  from light `li` (`cast.make_shadow_cast`'s `shells`; the planes are `make_ordered_shadow`'s)."""
+  extras, li, roots), the BVH instances' part only, passing those bounding a medium, those
+  unlinked from light `li` and, with `graphs`, those shown with a graph of surface leaves
+  (`cast.make_shadow_cast`'s `shells` and `graphs`; the planes are the ordered walks')."""
   cut_away = _cut_away(types, trees, alpha, bound)
   two_sided = two_sided and cull_backfaces
   bvh = _bvh_trees(trees)
@@ -555,6 +558,7 @@ def make_shadow(
     world_optics=world_optics,
     switch_translucent=switch_translucent,
     shells=shells,
+    graphs=graphs,
   )
   planes = _planes(
     trees,
@@ -600,10 +604,12 @@ def make_shadow(
     media: MediaView,
     extras: wp.array1d[LightExtras],
     li: int,
+    roots: wp.array2d[wp.int32],
   ) -> wp.vec3:
     """The transmittance along a shadow ray before `max_dist` through the BVH instances but those
-    bounding a medium or unlinked from light `li` (see `make_shadow`)."""
-    return cast_shadow(geo, worldid, new_ray(origin, direction, max_dist, culls(geo.rt.flags)), media, extras, li)
+    bounding a medium, unlinked from light `li` or, with `graphs`, shown with a graph (`roots`;
+    see `make_shadow`)."""
+    return cast_shadow(geo, worldid, new_ray(origin, direction, max_dist, culls(geo.rt.flags)), media, extras, li, roots)
 
   if shells:
     return trace_shadow_media
@@ -625,7 +631,7 @@ def make_ordered_shadow(  # noqa: C901 (one walk through planes, shells and thei
   switch_translucent: bool = False,
 ):
   """ordered_shadow(geo, worldid, origin, direction, max_dist, media, lane, size, pixel, extras,
-  li, opaque) -> a shadow ray toward light row `li`'s RGB transmittance through the media it
+  li, opaque, roots) -> a shadow ray toward light row `li`'s RGB transmittance through the media it
   crosses, for a scene with medium shells or a world medium (`kernels/medium.py`); `opaque`: every
   caster blocks (translucent shadows off) and only the media the ray travels in absorb.
 
@@ -684,12 +690,13 @@ def make_ordered_shadow(  # noqa: C901 (one walk through planes, shells and thei
     extras: wp.array1d[LightExtras],
     li: int,
     opaque: bool,
+    roots: wp.array2d[wp.int32],
   ) -> wp.vec3:
     """The transmittance along a shadow ray through its media before `max_dist` (see
-    `make_ordered_shadow`)."""
+    `make_ordered_shadow`; `roots`: `GraphTables.roots`, unread)."""
     t = wp.vec3(1.0)
     if not opaque:
-      t = rest(geo, worldid, origin, direction, max_dist, media, extras, li)
+      t = rest(geo, worldid, origin, direction, max_dist, media, extras, li, roots)
       if wp.max(t[0], wp.max(t[1], t[2])) <= 0.0:
         return wp.vec3(0.0)
     table = media.table
@@ -732,7 +739,7 @@ def make_ordered_shadow(  # noqa: C901 (one walk through planes, shells and thei
       if events > media.guard:
         report(media, wp.static(ERROR_SHADOW_EVENTS), worldid, pixel, -1, -1, sm[0], events, lane, max_dist - end)
         return wp.vec3(0.0)
-      ior = table.ior[sm[1]]
+      ior = row_ior(table, worldid, sm[1])
       it = interface_at(table, media.shells, media.shadow, n, lane, sm[0], sm[1], ior, hit.normal, direction)
       if it.real:
         f = fresnel_dielectric(wp.dot(hit.normal, direction), it.n1, it.n2)
@@ -745,6 +752,67 @@ def make_ordered_shadow(  # noqa: C901 (one walk through planes, shells and thei
     return t
 
   return ordered_shadow
+
+
+class ShadowWalk(NamedTuple):
+  """The primitives of a shadow walk through graphs, planes and medium shells in order
+  (`make_shadow_walk`; the walk itself: `kernels.transport.make_graph_shadow`).
+
+  Attributes:
+    rest: rest(geo, worldid, origin, direction, max_dist, media, extras, li, roots) -> the RGB
+      transmittance of the BVH casters but the shells, the graph surfaces (`roots`) and those
+      unlinked from light row `li`, each met once (`make_shadow`'s `shells` and `graphs`).
+    closest: closest(geo, worldid, origin, direction, max_dist) -> the nearest hit (`make_trace`).
+    caster_pass: caster_pass(geo, worldid, hit) -> the transmittance past a caster that is no
+      shell or graph surface: a plane's (`cast.make_caster_pass`).
+  """
+
+  rest: Callable
+  closest: Callable
+  caster_pass: Callable
+
+
+@specialize
+def make_shadow_walk(
+  *,
+  types: tuple[int, ...],
+  trees: Trees,
+  cull_backfaces: bool,
+  two_sided: bool,
+  ordered: bool,
+  alpha: AlphaTest | None = None,
+  switches: int = 0,
+  bound: int = 0,
+  world_optics: bool = False,
+  switch_translucent: bool = False,
+) -> ShadowWalk:
+  """The `ShadowWalk` primitives of the queries `make_ordered_shadow` walks with (the same
+  arguments)."""
+  rest = make_shadow(
+    types=types,
+    trees=trees,
+    cull_backfaces=cull_backfaces,
+    two_sided=two_sided,
+    alpha=alpha,
+    switches=switches,
+    bound=bound,
+    world_optics=world_optics,
+    switch_translucent=switch_translucent,
+    shells=True,
+    graphs=True,
+  )
+  closest, _ = make_trace(
+    types=types,
+    cull_backfaces=cull_backfaces,
+    ordered=ordered,
+    trees=trees,
+    two_sided=two_sided,
+    alpha=alpha,
+    switches=switches,
+    bound=bound,
+    world_optics=world_optics,
+  )
+  return ShadowWalk(rest, closest, make_caster_pass(world_optics=world_optics, switch_translucent=switch_translucent))
 
 
 def software_tracer(f: TraceFeatures, *, cull: bool) -> Tracer:

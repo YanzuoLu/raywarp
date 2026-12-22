@@ -56,6 +56,7 @@ from raywarp.core.pipeline.upload.materials import (
   PreparedMaterials,
   graph_arrays,
   instance_materials,
+  leaf_optics,
   material_tables,
   material_use,
 )
@@ -647,7 +648,16 @@ def _upload[S](
     inst_light_link_mask=inst_light_link_mask,
     inst_shadow_link_mask=inst_shadow_link_mask,
     media=scene_media(scene, device),
-    graph=None if scene.graph is None else graph_arrays(scene.graph, tables.graph_image_slots, device=device),
+    graph=None
+    if scene.graph is None
+    else graph_arrays(
+      scene.graph,
+      tables.graph_image_slots,
+      device=device,
+      optics=leaf_optics(scene, tables.optics.volume),
+      leaf_slots=tables.leaf_slots,
+      leaf_affine=tables.leaf_affine,
+    ),
     _graph_image_slots=dict(tables.graph_image_slots),
     _graph_uses=graph_uses(scene, tables, plan=shapes.plan, inst=inst_mats),
     _graph_camera_rows=frozenset()

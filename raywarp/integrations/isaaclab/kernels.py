@@ -171,6 +171,51 @@ def scatter_colors(
     wp.atomic_max(dirty, t[0], 1)
 
 
+# What a color write sets (`scatter_leaf_colors`): the base color, a graph leaf's surface tint.
+WRITE_BASE: Final = 1
+WRITE_TINT: Final = 2
+
+
+@wp.kernel
+def scatter_leaf_colors(
+  # In:
+  colors: wp.array1d[wp.vec3],
+  rows: wp.array1d[wp.int32],
+  envs: wp.array1d[wp.int32],
+  start: wp.array1d[wp.int32],
+  targets: wp.array1d[wp.vec2i],
+  scale: wp.array1d[float],
+  bias: wp.array1d[wp.vec3],
+  mode: wp.array1d[wp.int32],
+  # Out:
+  table: wp.array2d[wp.vec4],
+  tint: wp.array2d[wp.vec3],
+  dirty: wp.array1d[int],
+) -> None:
+  """`scatter_colors` where `mode` holds `WRITE_BASE` (the base color, its alpha kept), and where it
+  holds `WRITE_TINT` the color as it is into the surface tint `tint` ((1, 0): none)."""
+  m, e, k = wp.tid()
+  row = rows[m] + envs[e]
+  if row < 0 or row >= colors.shape[0]:
+    return
+  slot = start[row] + k
+  if slot >= start[row + 1]:
+    return
+  t = targets[slot]
+  if (mode[slot] & wp.static(WRITE_BASE)) != 0:
+    c = colors[row] * scale[slot] + bias[slot]
+    old = table[t[0], t[1]]
+    if c[0] != old[0] or c[1] != old[1] or c[2] != old[2]:
+      table[t[0], t[1]] = wp.vec4(c[0], c[1], c[2], old[3])
+      wp.atomic_max(dirty, t[0], 1)
+  if (mode[slot] & wp.static(WRITE_TINT)) != 0 and t[1] < tint.shape[1]:
+    c = colors[row]
+    old = tint[t[0], t[1]]
+    if c[0] != old[0] or c[1] != old[1] or c[2] != old[2]:
+      tint[t[0], t[1]] = c
+      wp.atomic_max(dirty, t[0], 1)
+
+
 @wp.kernel
 def scatter_scalars(
   # In:

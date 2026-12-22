@@ -512,7 +512,7 @@ class WavefrontGiRays:
             device=dev,
           )
           if eff.shadows and caps.n_casters > 0:
-            self.wf.tracer.trace_shadow_batch(self.ctx, src, geo, cams, chunk, gs.sq, max_count=cnt * sh_mult)
+            self.wf.trace_shadows(self.ctx, src, (geo, mats, lit_use, cams, out), chunk, gs.sq, max_count=cnt * sh_mult)
       wp.launch(k_out, dim=cnt, inputs=[env_use, launch, gs.probe, gs.sq, first, cnt], device=dev)
 
   def placement(self, colors: wp.array[wp.vec4, [int, int]]) -> WavefrontPlacement:
@@ -581,7 +581,7 @@ class WavefrontGiRays:
 
       def shadows(first: int, cnt: int) -> None:
         if shadowed:
-          self.wf.tracer.trace_shadow_batch(self.ctx, src, geo, cams, chunk, gs.sq, max_count=cnt * sh_mult)
+          self.wf.trace_shadows(self.ctx, src, (geo, mats, lit_use, cams, out), chunk, gs.sq, max_count=cnt * sh_mult)
           wp.launch(k_scatter, dim=cnt, inputs=[q, gs.sq, first, cnt], device=dev)
 
       for first in range(0, total, batch):
@@ -759,7 +759,7 @@ class WavefrontGiRays:
                 outputs=[gs.sq],
                 device=dev,
               )
-            self.wf.tracer.trace_shadow_batch(self.ctx, src, geo, cams, chunk, gs.sq, max_count=base_rays * sh_mult)
+            self.wf.trace_shadows(self.ctx, src, (geo, mats, lit_use, cams, out), chunk, gs.sq, max_count=base_rays * sh_mult)
           k_sh_ray = wf_gi.make_relight_shade_shared_ray()
           k_red = wf_gi.make_relight_reduce()
           for first_s in range(0, total_samples, batch_samples):
@@ -801,7 +801,7 @@ class WavefrontGiRays:
               device=dev,
             )
             if eff.shadows and caps.n_casters > 0:
-              self.wf.tracer.trace_shadow_batch(self.ctx, src, geo, cams, chunk, gs.sq, max_count=cnt_r * sh_mult)
+              self.wf.trace_shadows(self.ctx, src, (geo, mats, lit_use, cams, out), chunk, gs.sq, max_count=cnt_r * sh_mult)
           wp.launch(k_red, dim=cnt_s, inputs=[env_use, launch, gs.sq, first_s, cnt_s], device=dev)
         return
 
@@ -838,7 +838,7 @@ class WavefrontGiRays:
               device=dev,
             )
             if eff.shadows and caps.n_casters > 0:
-              self.wf.tracer.trace_shadow_batch(self.ctx, src, geo, cams, chunk, gs.sq, max_count=cnt_r * sh_mult)
+              self.wf.trace_shadows(self.ctx, src, (geo, mats, lit_use, cams, out), chunk, gs.sq, max_count=cnt_r * sh_mult)
         wp.launch(k_red, dim=cnt_s, inputs=[env_use, launch, gs.sq, first_s, cnt_s], device=dev)
 
     return trace

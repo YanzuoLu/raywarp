@@ -4,7 +4,8 @@ rays renders the weighted sum of their images (seen directly or through a glass 
 mask splits the image along the camera's x, Light Path's camera ray tells a direct view from one
 through glass, a flat mesh reads Generated 0.5 along its flat axis, Window and Camera at a camera
 ray's hit are its own camera's projection of the point through every lens, and a graph whose
-leaves would each trace reflections, or may be partly covered by per-world colors, is refused."""
+leaves each trace reflections, or may be partly covered by per-world colors, renders through the
+transport (`dispatch.needs_transport`) as the weighted sum of its leaves' images."""
 
 from __future__ import annotations
 
@@ -15,12 +16,11 @@ import pytest
 import warp as wp
 
 import raywarp as rw
-from raywarp.core.trace.optix.dispatch import explain_dispatch
+from raywarp.core.trace.optix.dispatch import explain_dispatch, needs_transport
 from raywarp.scene import Camera
 from raywarp.scene.model.lights import Light
 from raywarp.scene.model.shader_graph import ENUMS, Binding, GraphBuilder, GraphProgram, Op, Shader, Value
 from raywarp.scene.model.types import LightKind
-from raywarp.scene.model.unsupported import UnsupportedInputError
 
 _W, _H = 32, 24
 _A = rw.Material(base_color=(0.8, 0.2, 0.1), specular_roughness=0.6, name="a")
@@ -87,13 +87,16 @@ def _render(
   pane: bool = False,
   lights: int = 1,
   spp: int = 1,
+  transport: bool = False,
 ) -> dict[str, np.ndarray]:
-  """The outputs, each (H, W, 3), of `_scene(material, pane=pane, lights=lights)` on `path`."""
+  """The outputs, each (H, W, 3), of `_scene(material, pane=pane, lights=lights)` on `path`
+  (through the transport where `transport`, else not)."""
   gpu = rw.upload(_scene(material, pane=pane, lights=lights), device=device)
   with rw.Renderer(gpu, nworld=1, resolution=(_W, _H), settings=_settings(path, reflections, spp)) as r:
     out = r.render()
     tier = explain_dispatch(r.context())
     assert tier.tier == _PATHS[path], tier
+    assert needs_transport(r.context()) == transport
     images = {"hdr": out.hdr, "albedo": out.albedo, **({"direct": out.direct} if path == "wavefront" else {})}
     return {k: v.numpy().reshape(_H, _W, -1)[..., :3] for k, v in images.items()}
 
@@ -188,26 +191,31 @@ def test_multisampled_surface_outputs_merge_the_leaves(device: str) -> None:
   _assert_images(got, {k: 0.75 * a[k] + 0.25 * b[k] for k in a}, rtol=1e-4, atol=1e-5)
 
 
-@pytest.mark.parametrize("device", _devices()[:1])
-@pytest.mark.parametrize("path", _PATHS)
-def test_leaves_that_each_trace_reflections_are_refused(device: str, path: str) -> None:
-  with pytest.raises(UnsupportedInputError, match="trace their own reflection") as caught:
-    _render(_window_x, device, path, reflections=True)
-  assert caught.value.material == "root" and caught.value.instance == "/slab"
+@pytest.mark.parametrize("device", _devices())
+def test_leaves_that_each_trace_reflections_render_through_the_transport(device: str) -> None:
+  """Reflections on, the Window mask's leaves each continue a reflection ray of their own: the
+  transport shades them one by one, each leaf's terms and reflection weighted by its share."""
+  a = _render(0, device, "wavefront", reflections=True)
+  b = _render(1, device, "wavefront", reflections=True)
+  got = _render(_window_x, device, "wavefront", reflections=True, transport=True)
+  t = ((np.arange(_W) + 0.5) / _W)[None, :, None]
+  _assert_images(got, {k: (1.0 - t) * a[k] + t * b[k] for k in a}, rtol=1e-4, atol=1e-5)
 
 
-@pytest.mark.parametrize("device", _devices()[:1])
+@pytest.mark.parametrize("device", _devices())
 def test_per_world_colors_make_leaves_continue_only_when_their_alpha_varies(device: str) -> None:
+  """A per-world color table that may change the leaves' alpha makes the Mix continue one ray per
+  leaf (the transport); with the scene's alpha of 1 it renders what the local sum does."""
   gpu = rw.upload(_scene(_mix(0.25)), device=device)
+  images = []
   for alpha in (False, True):
     per_world = rw.PerWorld(material=["base_color"], alpha=alpha)
     settings = _settings("wavefront", False, 1)
     with rw.Renderer(gpu, nworld=2, resolution=(_W, _H), settings=settings, per_world=per_world) as r:
-      if not alpha:
-        r.render()
-        continue
-      with pytest.raises(UnsupportedInputError, match=r"material\.base_color \(per world or bound\) can give it an alpha"):
-        r.render()
+      out = r.render()
+      assert needs_transport(r.context()) == alpha
+      images.append({k: getattr(out, k).numpy() for k in ("hdr", "albedo", "direct")})
+  _assert_images(images[1], images[0], rtol=1e-4, atol=1e-5)
 
 
 def _render_flat(axis: int | None, device: str, path: str) -> np.ndarray:

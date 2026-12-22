@@ -54,6 +54,28 @@ def face_viewer(
 
 @wp.func
 @device_generic
+def vertex_rgba[M: MaterialTables](
+  # Model:
+  mats: M,
+  # In:
+  hit: Hit,
+) -> wp.vec4:
+  """The vertex color (glTF COLOR_0, USD displayColor) of a mesh hit at its barycentrics, white
+  where the mesh has none."""
+  mesh = mats.mesh_adr[hit.mesh_id]
+  cadr = mesh.color
+  if cadr < 0:
+    return wp.vec4(1.0)
+  ci = mats.mesh_facecolor[mesh.face + hit.face_id]
+  return (
+    mats.mesh_color[cadr + ci[0]] * hit.bary_u
+    + mats.mesh_color[cadr + ci[1]] * hit.bary_v
+    + mats.mesh_color[cadr + ci[2]] * (1.0 - hit.bary_u - hit.bary_v)
+  )
+
+
+@wp.func
+@device_generic
 def vertex_color[M: MaterialTables](
   # Model:
   mats: M,
@@ -62,19 +84,12 @@ def vertex_color[M: MaterialTables](
   surface: Surface,
   enabled: bool,
 ) -> Surface:
-  """`surface` with its mesh's vertex color (glTF COLOR_0, USD displayColor) multiplied in.
+  """`surface` with its mesh's vertex color (`vertex_rgba`) multiplied in.
 
   Only where `enabled` (the instance's `ShadingFlag.VERTEX_COLOR`) and the mesh has colors.
   """
-  mesh = mats.mesh_adr[hit.mesh_id]
-  cadr = mesh.color
-  if cadr >= 0 and enabled:
-    ci = mats.mesh_facecolor[mesh.face + hit.face_id]
-    vc = (
-      mats.mesh_color[cadr + ci[0]] * hit.bary_u
-      + mats.mesh_color[cadr + ci[1]] * hit.bary_v
-      + mats.mesh_color[cadr + ci[2]] * (1.0 - hit.bary_u - hit.bary_v)
-    )
+  if enabled:
+    vc = vertex_rgba(mats, hit)
     surface.base_color = wp.cw_mul(surface.base_color, wp.vec3(vc[0], vc[1], vc[2]))
     surface.alpha = surface.alpha * vc[3]
   return surface

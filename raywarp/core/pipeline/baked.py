@@ -51,6 +51,7 @@ from raywarp.core.shade.lights import grid as light_grid
 from raywarp.core.shade.lights import pack
 from raywarp.core.trace import frame_structs
 from raywarp.core.trace.accel import deformable_bvh
+from raywarp.core.trace.optix.dispatch import refuse_gi_transport
 from raywarp.scene.images.colorspace import REC709_Y
 from raywarp.settings.fields import exposure_from_ev100
 
@@ -636,7 +637,13 @@ class Baked:
     """The frame's probe work: the GI bake on the first frame, then GI's periodic updates
     (`force`: that many updates now, none on the bake's frame). A change of `probe_key` drops the
     volume first (re-baked). A volume whose probes read the render camera through node graphs is
-    then baked again, cold, on the frame a world's render camera changes (`_watch_camera`)."""
+    then baked again, cold, on the frame a world's render camera changes (`_watch_camera`).
+
+    Raises:
+      UnsupportedInputError: before any bake, cache read or page write, for a software GI frame
+        that reaches a medium or a graph the transport continues (`refuse_gi_transport`).
+    """
+    refuse_gi_transport(ctx)
     vol, generation = self.gi, self.generation
     self._probes(ctx, frame, backend, force)
     self._watch_camera(ctx, frame, backend, baked=self.gi is not vol or self.generation != generation)

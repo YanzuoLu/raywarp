@@ -546,6 +546,34 @@ constant tint)`.
 diffuse roughness map. Set the scalar `base_diffuse_roughness=1.0` to use the texture alone
 (USD / MaterialX connections do this). The scalar multiplies the texture channel.
 
+### Participating media
+
+A closed solid (`transmission_weight=1`, not thin-walled) bounds a homogeneous medium: its
+OpenPBR absorption (`transmission_color` reached at `transmission_depth` d > 0, so
+sigma_a = -ln(color) / d), or per-metre coefficients set on the material in its place.
+`SceneBuilder.set_world_medium` fills the space outside every solid. Solids that overlap nest by
+`medium_priority`: the highest priority holding a point decides its medium.
+
+```python
+b = rw.SceneBuilder()
+ink = b.add_material(rw.Material(transmission_weight=1.0, specular_ior=1.33))
+b.set_material_medium(ink, rw.Medium(sigma_a=(0.9, 0.4, 0.1)))
+b.add_instance("box", size=(1.0, 1.0, 0.5), material=ink)
+```
+
+`raywarp.scene.model.medium` converts Blender's Volume Absorption, Volume Scatter and Principled Volume
+closures (`blender_absorption`, `blender_scatter`, `blender_principled`). Frames of a scene with
+media run the transport on software traversal: camera, reflection and refraction paths cross the
+media in order, each segment adds its medium's emission and keeps its transmittance (both
+analytic), and shadow rays carry each segment's and each interface's transmittance. A frame the
+transport renders in a scene with a medium that scatters (sigma_s > 0) raises
+`rw.scene.UnsupportedInputError`: raywarp does not render volume scattering. A path past its
+boundary guard fails the frame: see
+[publishing frames of scenes with media](robotics.md#step-and-render-in-one-cuda-graph). The
+software GI's probes do not run through the transport yet: with GI on, a scene whose frames reach a
+medium or a shader graph the transport continues raises `rw.scene.UnsupportedInputError` (turn GI
+off for it: `RenderSettings(gi=GI(enabled=False))`).
+
 ### Normal maps
 
 A `Slot.GEOMETRY_NORMAL` binding's value (`scale` x texel + `bias`) is the tangent-space normal.

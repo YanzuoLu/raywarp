@@ -53,8 +53,9 @@ _MEDIUM: Final = 1
 _LEAF: Final = 2
 _IOR: Final = 3
 # The error words (`MediaView.error`, `report`): code, world, pixel, sample, leaf, shell, event
-# count, and the queue lane.
-ERROR_WORDS: Final = 8
+# count, the queue lane, the submission the first failure came in (latched from ERROR_FRAME, the
+# count of submitted frames: `transport.count_frame`).
+ERROR_WORDS: Final = 10
 ERROR_CODE: Final = 0
 ERROR_WORLD: Final = 1
 ERROR_PIXEL: Final = 2
@@ -63,11 +64,16 @@ ERROR_LEAF: Final = 4
 ERROR_SHELL: Final = 5
 ERROR_COUNT: Final = 6
 ERROR_LANE: Final = 7
+ERROR_SEQUENCE: Final = 8
+ERROR_FRAME: Final = 9
 # Error codes: a path crossed more boundary events than `MediaView.guard`, a branching tree more
-# continuation events than its own limit, a shadow ray more than the guard.
+# continuation events than its own limit, a shadow ray more than the guard, a branching tree
+# needed more pending parents than one lane of the transport's budget holds (the count: the depth
+# it needed).
 ERROR_PATH_EVENTS: Final = 1
 ERROR_TREE_EVENTS: Final = 2
 ERROR_SHADOW_EVENTS: Final = 3
+ERROR_PENDING_DEPTH: Final = 4
 
 
 @wp.struct
@@ -83,6 +89,8 @@ class MediumTable:
       shell's, in a world that gives a shell such a material).
     priority: (M,) nesting priority (higher stays on top).
     world: the world medium's row.
+    specular_ior: (1 or nworld, materials) each world's `specular_ior` of the material rows (the
+      frame's table, `row_ior`; (1, 0) outside a frame).
   """
 
   sigma_a: wp.array1d[wp.vec3]
@@ -92,6 +100,7 @@ class MediumTable:
   ior: wp.array1d[wp.float32]
   priority: wp.array1d[wp.int32]
   world: wp.int32
+  specular_ior: wp.array2d[wp.float32]
 
 
 @wp.struct
@@ -220,6 +229,21 @@ def top_shell(
 
 
 @wp.func
+def row_ior(
+  # Model:
+  table: MediumTable,
+  # In:
+  worldid: int,
+  row: int,
+) -> float:
+  """The refraction index of medium row `row` in world `worldid`: a material row's current
+  `specular_ior` (`MediumTable.specular_ior`), the world's own."""
+  if row >= 0 and row < table.world and row < table.specular_ior.shape[1]:
+    return batched(table.specular_ior, worldid, row)
+  return table.ior[row]
+
+
+@wp.func
 def top_ior(
   # Model:
   table: MediumTable,
@@ -233,6 +257,43 @@ def top_ior(
   if size <= 0:
     return table.ior[table.world]
   return stack.reals[_entry(stack, size - 1, lane) + wp.static(_IOR)]
+
+
+@wp.func
+def slot_medium(
+  # Model:
+  stack: MediumStack,
+  # In:
+  slot: int,
+  lane: int,
+) -> int:
+  """The medium row of entry `slot` of lane `lane`'s stack."""
+  return stack.words[_entry(stack, slot, lane) + wp.static(_MEDIUM)]
+
+
+@wp.func
+def slot_leaf(
+  # Model:
+  stack: MediumStack,
+  # In:
+  slot: int,
+  lane: int,
+) -> int:
+  """The graph leaf entry `slot` of lane `lane`'s stack was entered through (-1: a material
+  without a graph)."""
+  return stack.words[_entry(stack, slot, lane) + wp.static(_LEAF)]
+
+
+@wp.func
+def slot_ior(
+  # Model:
+  stack: MediumStack,
+  # In:
+  slot: int,
+  lane: int,
+) -> float:
+  """The refraction index entry `slot` of lane `lane`'s stack was entered with."""
+  return stack.reals[_entry(stack, slot, lane) + wp.static(_IOR)]
 
 
 @wp.func
@@ -507,20 +568,21 @@ def start_shadow(
   shadow_lane: int,
   shell: int,
   medium: int,
+  leaf: int,
+  ior: float,
   normal: wp.vec3,
   direction: wp.vec3,
 ) -> int:
   """Fills shadow lane `shadow_lane` with the `size` entries of lane `lane`'s stack for a shadow
-  ray leaving along `direction` from a point of shell `shell` (medium row `medium`, geometric
-  normal `normal`; -1: a point on no shell): the side it leaves into, its own shell entered or
-  left without an interface term (the surface's shading accounts for it); returns the shadow
-  stack's size."""
+  ray leaving along `direction` from a point of shell `shell` (medium row `medium` entered
+  through leaf row `leaf` with refraction index `ior`, geometric normal `normal`; -1: a point on
+  no shell): the side it leaves into, its own shell entered or left without an interface term
+  (the surface's shading accounts for it); returns the shadow stack's size."""
   copy_stack(view.stack, view.shadow, size, lane, shadow_lane)
   if shell < 0:
     return size
-  ior = view.table.ior[medium]
   it = interface_at(view.table, view.shells, view.shadow, size, shadow_lane, shell, medium, ior, normal, direction)
-  return cross(view.table, view.shadow, size, shadow_lane, shell, medium, -1, ior, it)
+  return cross(view.table, view.shadow, size, shadow_lane, shell, medium, leaf, ior, it)
 
 
 @wp.func
@@ -539,10 +601,11 @@ def report(
   remaining: float,
 ):
   """Records failure `code` of a path (its world, pixel, sample, leaf, last shell, event count,
-  lane and remaining distance) in the error words unless one is recorded already: the frame
-  fails with it."""
+  lane and remaining distance, the submission it came in) in the error words unless one is
+  recorded already: the first failure stays until the words are released."""
   if wp.atomic_cas(view.error, wp.static(ERROR_CODE), 0, code) != 0:
     return
+  view.error[wp.static(ERROR_SEQUENCE)] = view.error[wp.static(ERROR_FRAME)]
   view.error[wp.static(ERROR_WORLD)] = world
   view.error[wp.static(ERROR_PIXEL)] = pixel
   view.error[wp.static(ERROR_SAMPLE)] = sample

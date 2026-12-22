@@ -2213,6 +2213,12 @@ def bound_inputs(tables: GraphTables, leaf: int, lane: int, scratch: wp.array3d[
       inputs.normal = _v3(v)
     elif semantic == wp.static(int(Binding.COAT)):
       inputs.coat = v[0]
+    elif semantic == wp.static(int(Binding.ALPHA)):
+      inputs.alpha = v[0]
+    elif semantic == wp.static(int(Binding.TRANSMISSION)):
+      inputs.transmission = v[0]
+    elif semantic == wp.static(int(Binding.IOR)):
+      inputs.ior = v[0]
     if semantic < 31:
       inputs.bound = inputs.bound | (1 << semantic)
   return inputs

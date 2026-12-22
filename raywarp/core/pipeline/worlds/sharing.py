@@ -110,7 +110,11 @@ class PerWorld:
       hue per material, `rw.randomize`), "tex_repeat", "alpha_cutoff", "uv_world" (material
       tables); "color", "shading" (instance tables). Qualified names
       ("material.base_color") work too. The color tables ("base_color", "color") are RGB tints
-      unless `alpha` is set: their alpha stays the scene's.
+      unless `alpha` is set: their alpha stays the scene's. On the material rows a graph leaf
+      recomputes from their raw color (a leaf binding a transmission, or tinting it with the base
+      color, over a base material: `upload.optics.leaf_rows`), "base_color" holds the linear
+      raw base color instead, and with `alpha` its alpha is the geometric opacity before the
+      transmission (`worlds/raw_base.py`): the renderer derives what those rows show from it.
     alpha: the declared color tables' alpha varies per world: compiles translucency in (the
       layer loop of `transparency.enabled="auto"`; a declared color table is needed). Without
       it no translucency is compiled in for the declaration (alpha < 1 written per world renders

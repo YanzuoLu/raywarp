@@ -189,6 +189,63 @@ def closest(
 
 
 @wp.func
+def rect_texture(
+  # Model:
+  light: Light,
+  extras: wp.array1d[LightExtras],
+  # In:
+  point: wp.vec3,
+) -> wp.vec3:
+  """The texture of a textured `RectLight` (`light.tex_id >= 0` in `extras[0].textures`) at
+  `point` of its plane (1 without one)."""
+  if light.tex_id < 0 or extras.shape[0] == 0:
+    return wp.vec3(1.0)
+  textures = extras[0].textures
+  if light.tex_id >= textures.shape[0]:
+    return wp.vec3(1.0)
+  q = point - light.pos
+  u = wp.clamp(0.5 + wp.dot(q, light.axis_x) / wp.max(2.0 * light.half[0], 1.0e-5), 0.0, 1.0)
+  v = wp.clamp(0.5 + wp.dot(q, light.axis_y) / wp.max(2.0 * light.half[1], 1.0e-5), 0.0, 1.0)
+  c = tex2d_f4(textures[light.tex_id], u, v)
+  return wp.vec3(c[0], c[1], c[2])
+
+
+@wp.func
+def closest_textured_entry(
+  # Model:
+  table: wp.array2d[Light],
+  visible: wp.array[wp.vec2i],
+  nvisible: int,
+  extras: wp.array1d[LightExtras],
+  # In:
+  worldid: int,
+  origin: wp.vec3,
+  direction: wp.vec3,
+  max_dist: float,
+) -> tuple[wp.vec4, int]:
+  """`closest_textured` and the row of the light seen (-1: none)."""
+  best = max_dist
+  seen = float(0.0)
+  seen_li = int(-1)
+  radiance = wp.vec3(0.0)
+  for k in range(nvisible):
+    entry = visible[k]
+    light = batched(table, worldid, entry[0])
+    if light.active:
+      shape = entry[1]
+      t = _distance(light, shape, origin, direction)
+      if t > 0.0 and t < best:
+        best = t
+        seen = t
+        seen_li = entry[0]
+        rad = _emitted_radiance(light, shape, direction)
+        if shape == wp.static(area.SHAPE_RECT):
+          rad = wp.cw_mul(rad, rect_texture(light, extras, origin + direction * t))
+        radiance = rad
+  return wp.vec4(radiance[0], radiance[1], radiance[2], seen), seen_li
+
+
+@wp.func
 def closest_textured(
   # Model:
   table: wp.array2d[Light],
@@ -203,27 +260,20 @@ def closest_textured(
 ) -> wp.vec4:
   """`closest` with `RectLight` texture sampling (`light.tex_id >= 0` in `extras[0].textures`) on
   primary camera rays."""
-  best = max_dist
-  seen = float(0.0)
-  radiance = wp.vec3(0.0)
-  has_extras = extras.shape[0] > 0
+  seen, _li = closest_textured_entry(table, visible, nvisible, extras, worldid, origin, direction, max_dist)
+  return seen
+
+
+@wp.func
+def listed(
+  # Model:
+  visible: wp.array[wp.vec2i],
+  nvisible: int,
+  # In:
+  li: int,
+) -> bool:
+  """Whether camera rays see light row `li`'s emitting surface."""
   for k in range(nvisible):
-    entry = visible[k]
-    light = batched(table, worldid, entry[0])
-    if light.active:
-      shape = entry[1]
-      t = _distance(light, shape, origin, direction)
-      if t > 0.0 and t < best:
-        best = t
-        seen = t
-        rad = _emitted_radiance(light, shape, direction)
-        if shape == wp.static(area.SHAPE_RECT) and light.tex_id >= 0 and has_extras:
-          textures = extras[0].textures
-          if light.tex_id < textures.shape[0]:
-            q = origin + direction * t - light.pos
-            u = wp.clamp(0.5 + wp.dot(q, light.axis_x) / wp.max(2.0 * light.half[0], 1.0e-5), 0.0, 1.0)
-            v = wp.clamp(0.5 + wp.dot(q, light.axis_y) / wp.max(2.0 * light.half[1], 1.0e-5), 0.0, 1.0)
-            c = tex2d_f4(textures[light.tex_id], u, v)
-            rad = wp.cw_mul(rad, wp.vec3(c[0], c[1], c[2]))
-        radiance = rad
-  return wp.vec4(radiance[0], radiance[1], radiance[2], seen)
+    if visible[k][0] == li:
+      return True
+  return False

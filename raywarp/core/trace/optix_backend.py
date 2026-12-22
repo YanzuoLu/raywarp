@@ -204,6 +204,9 @@ class OptixBackend:
     if self.warm is not None:
       self.warm.join()
 
+  def poll_transport(self) -> None:
+    """Nothing: OptiX renders no transport (`TraceBackend.poll_transport`)."""
+
   def close(self) -> None:
     """Waits for the first frame's compiles and releases the build (waiting for the device)."""
     if self.warm is not None:
@@ -216,7 +219,10 @@ class OptixBackend:
 
 def _unsupported(scene: GpuScene) -> str | None:
   """None if the OptiX backend can trace the scene's rendered geometry, else what it cannot: dim-1
-  deformables (segments; surfaces are triangle GASes, `dynamic.py`)."""
+  deformables (segments; surfaces are triangle GASes, `dynamic.py`), media (closed medium shells
+  or a world medium: the software wavefront's transport traces them, `dispatch.needs_transport`)."""
   if any(int(d) == 1 for d in scene.deformables.dim):
     return "dim-1 flex geometry"
+  if scene.media is not None:
+    return "media (closed medium shells or a world medium)"
   return None

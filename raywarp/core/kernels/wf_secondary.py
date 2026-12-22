@@ -3,7 +3,8 @@
 - `make_shade_reflection`: glossy/clearcoat reflection shading with single-pass height/distance fog
 - `make_shade_layer`: iterative translucent/refractive layer shading with lean/budgeted split
 - `make_area_primary_emit`, `make_area_shade_emit`, `make_area_reduce`: soft area-shadow pass
-  (`shadows.area_rays`) routed through the single fixed thin tracer.
+  (`shadows.area_rays`) routed through the single fixed thin tracer; `make_area_items`: its
+  selection, pairs and rays at one shading point (the transport's too).
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from raywarp.core.kernels.wf_common import (
   WAVEFRONT_FEATURES,
   WF_MODULE_OPTIONS,
   WORLD_MASK,
+  BoundedShadowBatch,
   BudgetQueue,
   ClosestBatch,
   LayerQueue,
@@ -49,7 +51,7 @@ from raywarp.core.kernels.wf_common import (
   _add_direct_radiance,
   _apply_jitter,
   _apply_rolling_shutter,
-  _emit_light_shadows,
+  _first_window,
   _in_solid_rt,
   _optics_hit,
   _optics_row,
@@ -58,6 +60,7 @@ from raywarp.core.kernels.wf_common import (
   _push_layer_ray,
   _push_reflect_ray,
   _push_shadow_ray,
+  _push_shadow_ray_li_bounded,
   _scatter_soft_shadow_hit,
   _thin_shadow_origin_normal,
   _wf_blend_smooth,
@@ -72,6 +75,7 @@ from raywarp.core.kernels.wf_common import (
   make_direct_shapers,
   make_fast_hit_direct_shaper,
   make_light_evaluators,
+  make_shadow_emitters,
   sample_pixel,
   vis_gi,
   vis_t,
@@ -1068,37 +1072,71 @@ def make_area_primary_emit() -> wp.Kernel:
   return area_primary_emit
 
 
+@wp.func(inline=True)
+def _push_area_ray(
+  # Out:
+  sq: ShadowBatch,
+  # In:
+  origin: wp.vec3,
+  direction: wp.vec3,
+  max_dist: float,
+  weight: wp.vec3,
+  worldid: int,
+  flags: int,
+  dst_slot: int,
+  _li: int,
+):
+  """An area ray of the pass' batch (its records in turn; no light row)."""
+  _push_shadow_ray(sq, origin, direction, max_dist, weight, worldid, flags, dst_slot)
+
+
+@wp.func(inline=True)
+def _push_area_ray_bounded(
+  # Out:
+  sq: BoundedShadowBatch,
+  # In:
+  origin: wp.vec3,
+  direction: wp.vec3,
+  max_dist: float,
+  weight: wp.vec3,
+  worldid: int,
+  flags: int,
+  dst_slot: int,
+  li: int,
+):
+  """An area ray into the lane's window, with its light row (the transport's)."""
+  _push_shadow_ray_li_bounded(sq, sq.count, origin, direction, max_dist, weight, worldid, flags, dst_slot, li)
+
+
+@wp.func(inline=True)
+def _every_side(
+  # In:
+  _sq: ShadowBatch,
+) -> bool:
+  """A pass' batch takes every write."""
+  return True
+
+
 @functools.cache
-def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow shading + ray emission)
-  """Shades re-traced area-shadow hits and emits batched soft + hard shadow rays into `sq`: a hit
-  on a node graph one live leaf, weighted, per `leaf_pass` (`area_reduce` adds the later ones)."""
-  f = WAVEFRONT_FEATURES
-  begin_hit = graph.make_begin_hit(f)
-  leaf_surface = graph.make_leaf_surface(f)
-  shading_lobes = material.lobes_of(f)
+def make_area_items(bounded: bool):  # noqa: C901, PLR0915 (the selection, pairs and rays of one shading point)
+  """area_items(geo, lit, sq, count, c_fade, v_weight, base, capacity, rows, rays, casters, worldid,
+  pixel, key, stream, lobes, point, normal, view, nov, origin, scale) -> (first item, end): the
+  area lights the soft area shadows soften at one shading point (`area.py`: its cell's lights the
+  render traces, within `casters` of the strongest and at least 1 / `casters` of their radiance,
+  faded in), each an item: `c_fade` its unshadowed radiance times its fade and `scale`,
+  `v_weight` the cosine sum of its `rays` area rays, its soft visibility in accumulator row
+  `rows` + 2 item and its hard one (the render's own rays: `key`, `stream`) in the next row. The
+  items are [base, capacity) (`base` < 0: allocated from `count`); (-1, -1) for none. Writes
+  `sq`, a `ShadowBatch`, or with `bounded` the lane's windows of a `BoundedShadowBatch` (its
+  items and rows set in its first window only, the transport's)."""
+  Sink = BoundedShadowBatch if bounded else ShadowBatch
+  push = _push_area_ray_bounded if bounded else _push_area_ray
+  side = _first_window if bounded else _every_side
+  light_shadows = make_shadow_emitters(bounded).light_shadows
   area_eval, cam_source, _hit_src, _head = make_light_evaluators()
   ctx_fn, unshadowed_fn = area_eval.context, area_eval.unshadowed
   cam_begin = cam_source.begin_for or cam_source.begin
   cam_light_of = cam_source.light_of
-
-  @wp.func
-  def _area_eval_surface(
-    geo: WavefrontGeo,
-    mats: LayeredMaterials,
-    worldid: int,
-    hit: Hit,
-    point: wp.vec3,
-    direction: wp.vec3,
-    footprint: float,
-    mat_id: int,
-    ordinal: int,
-    gctx: graph.ShadingPoint,
-    lane: int,
-  ) -> tuple[float, material.Surface, wp.vec3]:
-    _leaf, _base, w, surf, normal = leaf_surface(
-      geo, mats, worldid, hit, point, direction, footprint, mat_id, ordinal, gctx, lane, mats.graph_scratch
-    )
-    return w, surf, normal
 
   @wp.func
   def _area_unshadowed(
@@ -1124,9 +1162,204 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
   ):
     return cam_begin(geo, lit, worldid, point, normal, inst_id)  # pyrefly: ignore[bad-argument-count]
 
+  @wp.func
+  @device_generic
+  def area_items(  # noqa: C901, PLR0915
+    # Model:
+    geo: WavefrontGeo,
+    lit: Lights,
+    # Out:
+    sq: Sink,
+    count: wp.array1d[wp.int32],
+    c_fade: wp.array1d[wp.vec3],
+    v_weight: wp.array1d[wp.float32],
+    # In:
+    base: int,
+    capacity: int,
+    rows: int,
+    rays: int,
+    casters: int,
+    worldid: int,
+    pixel: wp.vec3i,
+    key: int,
+    stream: int,
+    lobes: material.Lobes,
+    point: wp.vec3,
+    normal: wp.vec3,
+    view: wp.vec3,
+    nov: float,
+    origin: wp.vec3,
+    scale: wp.vec3,
+  ) -> wp.vec2i:
+    """The items of one shading point (see `make_area_items`)."""
+    ctx = ctx_fn(lit, lobes, normal, view, nov)
+    slots, first_li, last_li, _rest = _area_cam_begin(geo, lit, worldid, point, normal, lobes.instance_id)
+    own = side(sq)
+    # Unified 3-phase pass (0: survey thresholds, 1: count qualifying lights, 2: emit items and
+    # shadow rays) sharing a single `unshadowed_fn` call site to avoid triplicating LTC+BRDF code.
+    lum = float(0.0)
+    budget = wp.min(casters, wp.static(area_lib.MAX_CASTERS))
+    strongest = area_lib._Strongest()
+    ncaster = int(0)
+    least = float(0.0)
+    traced_from = float(0.0)
+    n_qual = int(0)
+    item_base = int(0)
+    item_end = int(0)
+    cur = int(0)
+    first = area_lib.sample_index(pixel, rays)
+    sh_flags = int(0)
+    if (geo.rt.flags & wp.static(toggles.TRANSLUCENT_SHADOWS)) != 0:
+      sh_flags = wp.static(SH_FLAG_TRANSLUCENT)
+      if (geo.rt.flags & wp.static(THIN_TINTED_SHADOWS)) != 0:
+        sh_flags = sh_flags | wp.static(SH_FLAG_TINTED)
+    shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
+
+    phase = int(0)
+    while phase < 3:
+      for j in range(first_li, last_li):
+        if phase == 2 and cur >= item_end:
+          break
+        li = cam_light_of(lit, slots, j)
+        light = punctual.fetch(lit, worldid, li)
+        angle_fade = area_lib.softness(light, origin)
+        if phase > 0 and angle_fade <= 0.0:
+          continue
+        c, casts = _area_unshadowed(lit, light, lobes, ctx, point, normal, view, nov)
+        share = color.luminance(c)
+        if phase == 0:
+          if casts:
+            ncaster += 1
+            if budget > 0:
+              strongest = area_lib.keep_strongest(strongest, budget, share)
+          if angle_fade > 0.0:
+            lum += share
+        elif casts and share > 0.0 and share >= least and share >= traced_from:
+          if phase == 1:
+            n_qual += 1
+          else:
+            fade = angle_fade * wp.where(least > 0.0, wp.clamp(share / wp.max(least, 1.0e-30) - 1.0, 0.0, 1.0), 1.0)
+            al = area_lights.area_of(light)
+            sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, origin)
+            rect = area_lights.SphericalRect()
+            if al.shape == wp.static(area_lights.SHAPE_RECT):
+              rect = area_lights.rect_of(al, sh_org)
+            pat = area_lib.light_pattern(worldid, li)
+            wsum = float(0.0)
+            for s_i in range(rays):
+              to_t = area_lib.light_point(al, rect, sh_org, area_lights.pattern_point(pat, first + s_i)) - sh_org
+              d = wp.length(to_t)
+              if d > 0.0:
+                cos = wp.dot(to_t / d, sh_n)
+                if cos > 0.0:
+                  wsum += cos
+            soft_row = rows + 2 * cur
+            if own:
+              c_fade[cur] = wp.cw_mul(c, scale * fade)
+              v_weight[cur] = wsum
+              sq.accum_hdr[soft_row] = wp.vec3(0.0)
+              sq.accum_hdr[soft_row + 1] = wp.vec3(0.0)
+            inv_w = 1.0 / wp.max(wsum, 1.0e-20)
+            if wsum > 0.0:
+              if shadowed:
+                for s_i in range(rays):
+                  to_t = area_lib.light_point(al, rect, sh_org, area_lights.pattern_point(pat, first + s_i)) - sh_org
+                  d = wp.length(to_t)
+                  if d > 0.0:
+                    ray_d = to_t / d
+                    cos = wp.dot(ray_d, sh_n)
+                    if cos > 0.0:
+                      push(
+                        sq,
+                        sh_org,
+                        ray_d,
+                        d * wp.static(area_lights.SHADOW_END),
+                        wp.vec3(cos * inv_w),
+                        worldid,
+                        sh_flags,
+                        soft_row,
+                        li,
+                      )
+              elif own:
+                sq.accum_hdr[soft_row] = wp.vec3(1.0)
+            else:
+              to_fb = area_lights.horizon_fallback_point(al, sh_n) - sh_org
+              d_fb = wp.length(to_fb)
+              if shadowed and d_fb > 0.0 and wp.dot(to_fb, sh_n) > 0.0:
+                if own:
+                  v_weight[cur] = 1.0
+                push(
+                  sq,
+                  sh_org,
+                  to_fb / d_fb,
+                  d_fb * wp.static(area_lights.SHADOW_END),
+                  wp.vec3(1.0),
+                  worldid,
+                  sh_flags,
+                  soft_row,
+                  li,
+                )
+              elif not shadowed and own:
+                v_weight[cur] = 1.0
+                sq.accum_hdr[soft_row] = wp.vec3(1.0)
+            if shadowed:
+              light_shadows(
+                geo, lit, sq, worldid, light, li, point, sh_n, sh_org, key, stream, wp.vec3(1.0), soft_row + 1, 0
+              )
+            elif own:
+              sq.accum_hdr[soft_row + 1] = wp.vec3(1.0)
+            cur += 1
+      if phase == 0:
+        if lum <= 0.0:
+          return wp.vec2i(-1, -1)
+        least = wp.where(casters > 0, lum / float(wp.max(casters, 1)), 0.0)
+        traced_from = wp.where(budget > 0 and ncaster > budget, strongest[wp.max(budget - 1, 0)], 0.0)
+      elif phase == 1:
+        if n_qual == 0:
+          return wp.vec2i(-1, -1)
+        item_base = base
+        if base < 0:
+          item_base = wp.atomic_add(count, 0, n_qual)
+        item_end = wp.min(item_base + n_qual, capacity)
+        cur = item_base
+      phase += 1
+    return wp.vec2i(item_base, item_end)
+
+  return area_items
+
+
+@functools.cache
+def make_area_shade_emit() -> wp.Kernel:
+  """Shades re-traced area-shadow hits and emits batched soft + hard shadow rays into `sq`: a hit
+  on a node graph one live leaf, weighted, per `leaf_pass` (`area_reduce` adds the later ones)."""
+  f = WAVEFRONT_FEATURES
+  begin_hit = graph.make_begin_hit(f)
+  leaf_surface = graph.make_leaf_surface(f)
+  shading_lobes = material.lobes_of(f)
+  area_items = make_area_items(False)
+
+  @wp.func
+  def _area_eval_surface(
+    geo: WavefrontGeo,
+    mats: LayeredMaterials,
+    worldid: int,
+    hit: Hit,
+    point: wp.vec3,
+    direction: wp.vec3,
+    footprint: float,
+    mat_id: int,
+    ordinal: int,
+    gctx: graph.ShadingPoint,
+    lane: int,
+  ) -> tuple[float, material.Surface, wp.vec3]:
+    _leaf, _base, w, surf, normal = leaf_surface(
+      geo, mats, worldid, hit, point, direction, footprint, mat_id, ordinal, gctx, lane, mats.graph_scratch
+    )
+    return w, surf, normal
+
   @wp.kernel(**wf_kernel_options(max_registers=96))
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
-  def area_shade_emit(  # noqa: C901, PLR0915
+  def area_shade_emit(
     # Model:
     geo: WavefrontGeo,
     mats: LayeredMaterials,
@@ -1183,154 +1416,38 @@ def make_area_shade_emit() -> wp.Kernel:  # noqa: C901, PLR0915 (area shadow sha
     view = -direction
     nov = wp.max(wp.dot(normal, view), 1.0e-4)
     lobes = shading_lobes(env.dfg_lut, surf, nov)
-    ctx = ctx_fn(lit, lobes, normal, view, nov)
-    origin = surf.origin
-
-    slots, first_li, last_li, _rest = _area_cam_begin(geo, lit, worldid, point, normal, lobes.instance_id)
-    # Unified 3-phase pass (0: survey thresholds, 1: count qualifying lights, 2: emit items and
-    # shadow rays) sharing a single `unshadowed_fn` call site to avoid triplicating LTC+BRDF code.
-    lum = float(0.0)
-    casters = launch.casters
-    budget = wp.min(casters, wp.static(area_lib.MAX_CASTERS))
-    strongest = area_lib._Strongest()
-    ncaster = int(0)
-    least = float(0.0)
-    traced_from = float(0.0)
-    n_qual = int(0)
-    item_base = int(0)
-    item_end = int(0)
-    cur = int(0)
     pixel = pq.pixel_info[k]
-    first = area_lib.sample_index(pixel, launch.rays)
     key = area_lib.render_seed(cams, launch, worldid, pixel)
-    sh_flags = int(0)
-    if (geo.rt.flags & wp.static(toggles.TRANSLUCENT_SHADOWS)) != 0:
-      sh_flags = wp.static(SH_FLAG_TRANSLUCENT)
-      if (geo.rt.flags & wp.static(THIN_TINTED_SHADOWS)) != 0:
-        sh_flags = sh_flags | wp.static(SH_FLAG_TINTED)
-    shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
-
-    phase = int(0)
-    while phase < 3:
-      for j in range(first_li, last_li):
-        if phase == 2 and cur >= item_end:
-          break
-        li = cam_light_of(lit, slots, j)
-        light = punctual.fetch(lit, worldid, li)
-        angle_fade = area_lib.softness(light, origin)
-        if phase > 0 and angle_fade <= 0.0:
-          continue
-        c, casts = _area_unshadowed(lit, light, lobes, ctx, point, normal, view, nov)
-        share = color.luminance(c)
-        if phase == 0:
-          if casts:
-            ncaster += 1
-            if budget > 0:
-              strongest = area_lib.keep_strongest(strongest, budget, share)
-          if angle_fade > 0.0:
-            lum += share
-        elif casts and share > 0.0 and share >= least and share >= traced_from:
-          if phase == 1:
-            n_qual += 1
-          else:
-            fade = angle_fade * wp.where(least > 0.0, wp.clamp(share / wp.max(least, 1.0e-30) - 1.0, 0.0, 1.0), 1.0)
-            al = area_lights.area_of(light)
-            sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, origin)
-            rect = area_lights.SphericalRect()
-            if al.shape == wp.static(area_lights.SHAPE_RECT):
-              rect = area_lights.rect_of(al, sh_org)
-            pat = area_lib.light_pattern(worldid, li)
-            wsum = float(0.0)
-            for s_i in range(launch.rays):
-              to_t = area_lib.light_point(al, rect, sh_org, area_lights.pattern_point(pat, first + s_i)) - sh_org
-              d = wp.length(to_t)
-              if d > 0.0:
-                cos = wp.dot(to_t / d, sh_n)
-                if cos > 0.0:
-                  wsum += cos
-            iq.c_fade[cur] = c * (fade * w_leaf)
-            iq.v_weight[cur] = wsum
-            sq.accum_hdr[2 * cur] = wp.vec3(0.0)
-            sq.accum_hdr[2 * cur + 1] = wp.vec3(0.0)
-            inv_w = 1.0 / wp.max(wsum, 1.0e-20)
-            if wsum > 0.0:
-              if shadowed:
-                for s_i in range(launch.rays):
-                  to_t = area_lib.light_point(al, rect, sh_org, area_lights.pattern_point(pat, first + s_i)) - sh_org
-                  d = wp.length(to_t)
-                  if d > 0.0:
-                    ray_d = to_t / d
-                    cos = wp.dot(ray_d, sh_n)
-                    if cos > 0.0:
-                      _push_shadow_ray(
-                        sq,
-                        sh_org,
-                        ray_d,
-                        d * wp.static(area_lights.SHADOW_END),
-                        wp.vec3(cos * inv_w),
-                        worldid,
-                        sh_flags,
-                        2 * cur,
-                      )
-              else:
-                sq.accum_hdr[2 * cur] = wp.vec3(1.0)
-            else:
-              to_fb = area_lights.horizon_fallback_point(al, sh_n) - sh_org
-              d_fb = wp.length(to_fb)
-              if shadowed and d_fb > 0.0 and wp.dot(to_fb, sh_n) > 0.0:
-                iq.v_weight[cur] = 1.0
-                _push_shadow_ray(
-                  sq,
-                  sh_org,
-                  to_fb / d_fb,
-                  d_fb * wp.static(area_lights.SHADOW_END),
-                  wp.vec3(1.0),
-                  worldid,
-                  sh_flags,
-                  2 * cur,
-                )
-              elif not shadowed:
-                iq.v_weight[cur] = 1.0
-                sq.accum_hdr[2 * cur] = wp.vec3(1.0)
-            if shadowed:
-              _emit_light_shadows(
-                geo,
-                lit,
-                sq,
-                worldid,
-                light,
-                li,
-                point,
-                sh_n,
-                sh_org,
-                key,
-                wp.static(area_lib._STREAM),
-                wp.vec3(1.0),
-                2 * cur + 1,
-                0,
-              )
-            else:
-              sq.accum_hdr[2 * cur + 1] = wp.vec3(1.0)
-            cur += 1
-      if phase == 0:
-        if lum <= 0.0:
-          pq.item_range[k] = wp.vec2i(0, 0)
-          if not later:
-            area_lib.write_sums(launch, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), wp.vec3(0.0), wp.static(area_lib.NONE))
-          return
-        least = wp.where(casters > 0, lum / float(wp.max(casters, 1)), 0.0)
-        traced_from = wp.where(budget > 0 and ncaster > budget, strongest[wp.max(budget - 1, 0)], 0.0)
-      elif phase == 1:
-        if n_qual == 0:
-          pq.item_range[k] = wp.vec2i(0, 0)
-          if not later:
-            area_lib.write_sums(launch, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), wp.vec3(0.0), wp.static(area_lib.NONE))
-          return
-        item_base = wp.atomic_add(iq.count, 0, n_qual)
-        item_end = wp.min(item_base + n_qual, iq.capacity)
-        pq.item_range[k] = wp.vec2i(item_base, item_end)
-        cur = item_base
-      phase += 1
+    rng = area_items(
+      geo,
+      lit,
+      sq,
+      iq.count,
+      iq.c_fade,
+      iq.v_weight,
+      -1,
+      iq.capacity,
+      0,
+      launch.rays,
+      launch.casters,
+      worldid,
+      pixel,
+      key,
+      wp.static(area_lib._STREAM),
+      lobes,
+      point,
+      normal,
+      view,
+      nov,
+      surf.origin,
+      wp.vec3(w_leaf),
+    )
+    if rng[0] < 0:
+      pq.item_range[k] = wp.vec2i(0, 0)
+      if not later:
+        area_lib.write_sums(launch, worldid, adr, wp.vec3(0.0), wp.vec3(0.0), wp.vec3(0.0), wp.static(area_lib.NONE))
+      return
+    pq.item_range[k] = rng
 
   return area_shade_emit
 
@@ -1374,10 +1491,9 @@ def make_area_reduce() -> wp.Kernel:
       c_fade = iq.c_fade[cur]
       wsum = iq.v_weight[cur]
       v_rgb = sq.accum_hdr[2 * cur]
-      v_hard = sq.accum_hdr[2 * cur + 1]
-      seen = wp.cw_mul(c_fade, v_hard)
-      soft += wp.where(wsum > 0.0, wp.cw_mul(c_fade, v_rgb), seen)
-      hard += seen
+      lit_soft, lit_hard = area_lib.item_terms(c_fade, wsum, v_rgb, sq.accum_hdr[2 * cur + 1])
+      soft += lit_soft
+      hard += lit_hard
       total += c_fade
       state = area_lib.state_of(state, wsum, v_rgb)
     area_lib.write_sums(launch, worldid, adr, soft, hard, total, state)

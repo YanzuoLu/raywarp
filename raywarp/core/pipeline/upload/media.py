@@ -6,8 +6,17 @@ A material bounds a medium when it is a solid: fully transmissive and not thin-w
 openpbr_medium`: clear at `transmission_depth` 0), of refraction index `specular_ior` and nesting
 priority `medium_priority` (`meta["surface_ext"]`, 0 by default); a medium set on the material
 (`meta["material_media"]`, `SceneBuilder.set_material_medium`) replaces the OpenPBR volume. A
-material bounding no medium has refraction index 0 in its row. The world's row is
-`meta["world_medium"]` (`SceneBuilder.set_world_medium`; vacuum by default), refraction index 1.
+material with a shader graph bounds the media of the live leaves that can be solids
+(`optics.solid_leaves`: not thin-walled and transmitting, through their base row or a
+TRANSMISSION binding): a path enters through one leaf and takes that leaf's base row
+(`kernels/transport.py`), which holds its medium even when the row's own instances are no solid;
+the graph's own row holds its first such leaf's medium, which the walks that do not run the graph
+read (a camera's start inside). A graph's volume (`optics.graph_volumes`, per-metre constants) is
+the medium of the graph's own row instead, which its solid leaves enter with their own index (a
+graph without leaves through its own solid surface). A row that no path can travel in has
+refraction index 0. The
+world's row is `meta["world_medium"]` (`SceneBuilder.set_world_medium`; vacuum by default),
+refraction index 1.
 
 Shells: the faces of one source object (its instances, split by material, share `prim`; an
 instance without one is its own object) form connected components by shared edges (vertices
@@ -31,7 +40,7 @@ import warp as wp
 
 from raywarp.core.kernels.medium import MediumTable, Shells
 from raywarp.core.pipeline.derive.materials import material_values
-from raywarp.core.pipeline.upload.optics import solid_materials
+from raywarp.core.pipeline.upload.optics import graph_volumes, solid_leaves, solid_materials
 from raywarp.scene.model.medium import Medium, openpbr_medium
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.types import Column, InstanceKind, Rows
@@ -53,7 +62,8 @@ class HostMedia:
     g: (m + 1,) Henyey-Greenstein asymmetry.
     ior: (m + 1,) refraction index (0 for a material bounding no medium, 1 for the world).
     priority: (m + 1,) nesting priority.
-    bounds: (m,) materials that bound a medium (solids).
+    bounds: (m,) materials that bound a medium (solids, and materials with a graph whose live
+      leaves can be solids).
   """
 
   sigma_a: Rows[np.float32, 3]
@@ -76,11 +86,15 @@ class HostMedia:
     return bool(np.any(self.sigma_s[rows] > 0.0))
 
   @property
+  def vacuum(self) -> bool:
+    """Whether the world's medium neither absorbs, scatters nor emits."""
+    w = self.world
+    return not (np.any(self.sigma_a[w] > 0.0) or np.any(self.sigma_s[w] > 0.0) or np.any(self.emission[w] > 0.0))
+
+  @property
   def active(self) -> bool:
     """Whether the world is not vacuum or a material bounds a medium."""
-    w = self.world
-    world = bool(np.any(self.sigma_a[w] > 0.0) or np.any(self.sigma_s[w] > 0.0) or np.any(self.emission[w] > 0.0))
-    return world or bool(np.any(self.bounds))
+    return not self.vacuum or bool(np.any(self.bounds))
 
   def same(self, a: int, b: int) -> bool:
     """Whether rows `a` and `b` hold the same medium (coefficients, index and priority)."""
@@ -131,6 +145,8 @@ def host_media(scene: Scene) -> HostMedia:
   mats, extras = scene.materials, scene.material_extras
   m = len(mats)
   bounds = solid_materials(mats, extras)
+  candidates, first = solid_leaves(scene)
+  solids = bounds | candidates  # the rows a path can travel in
   names = mats.names.tolist()
   color = material_values(mats, extras, "transmission_color")
   depth = material_values(mats, extras, "transmission_depth")
@@ -142,7 +158,7 @@ def host_media(scene: Scene) -> HostMedia:
   emission = np.zeros((m + 1, 3), np.float64)
   g = np.zeros(m + 1, np.float64)
   for i in range(m):
-    if tw[i] <= 0.0:
+    if tw[i] <= 0.0 and not solids[i]:
       continue
     medium = openpbr_medium(
       transmission_color=tuple(float(c) for c in color[i]),  # pyrefly: ignore[bad-argument-type]
@@ -153,7 +169,7 @@ def host_media(scene: Scene) -> HostMedia:
     )
     if medium is None:
       continue
-    if bounds[i]:
+    if solids[i]:
       sigma_a[i], sigma_s[i], g[i] = medium.sigma_a, medium.sigma_s, medium.g
     elif medium.scatters:
       where = f"material {i} {names[i]!r}" if names[i] else f"material {i}"
@@ -161,16 +177,32 @@ def host_media(scene: Scene) -> HostMedia:
         f"{where}: transmission_scatter needs a solid volume (transmission_weight 1, not thin-walled) to scatter in"
       )
   for i, medium in material_media(scene).items():
-    if not 0 <= i < m or not bounds[i]:
+    if not 0 <= i < m or not solids[i]:
       where = f"material {i} {names[i]!r}" if 0 <= i < m and names[i] else f"material {i}"
       raise ValueError(f"{where}: a medium needs a solid material (transmission_weight 1, not thin-walled)")
     sigma_a[i], sigma_s[i], emission[i], g[i] = medium.sigma_a, medium.sigma_s, medium.emission, medium.g
   world = world_medium(scene)
   sigma_a[m], sigma_s[m], emission[m], g[m] = world.sigma_a, world.sigma_s, world.emission, world.g
+  own_ior = material_values(mats, extras, "specular_ior")
   ior = np.ones(m + 1, np.float64)
-  ior[:m] = np.where(bounds, material_values(mats, extras, "specular_ior"), 0.0)
+  ior[:m] = np.where(solids, own_ior, 0.0)
   prio = np.zeros(m + 1, np.int32)
   prio[:m] = priorities(scene)
+  # A material with a graph of leaves bounds its leaves' media: its row is its first solid's.
+  for r, leaf in first.items():
+    bounds[r] = leaf >= 0
+    if leaf >= 0:
+      sigma_a[r], sigma_s[r], emission[r], g[r] = sigma_a[leaf], sigma_s[leaf], emission[leaf], g[leaf]
+      ior[r], prio[r] = ior[leaf], prio[leaf]
+    else:
+      sigma_a[r], sigma_s[r], emission[r], g[r], ior[r] = 0.0, 0.0, 0.0, 0.0, 0.0
+  # A graph's volume is the medium inside its instances, entered through its solid leaves (each
+  # with its own index; the row's index is its first's, else the material's own).
+  for r, medium in graph_volumes(scene).items():
+    sigma_a[r], sigma_s[r], emission[r], g[r] = medium.sigma_a, medium.sigma_s, medium.emission, medium.g
+    if not bounds[r]:
+      bounds[r] = True
+      ior[r] = own_ior[r]
   return HostMedia(
     sigma_a=sigma_a.astype(np.float32),
     sigma_s=sigma_s.astype(np.float32),
@@ -438,6 +470,23 @@ def scene_media(scene: Scene, device: wp.DeviceLike) -> SceneMedia | None:
   return SceneMedia(rows=rows, shells=shells, table=device_media(rows, device), shell_table=device_shells(shells, device))
 
 
+def vacuum_media(device: wp.DeviceLike) -> SceneMedia:
+  """Media of a vacuum world and no shells on `device`: what the transport travels through in a
+  frame it runs without media (`dispatch.needs_transport`: material graphs alone)."""
+  rows = HostMedia(
+    sigma_a=np.zeros((1, 3), np.float32),
+    sigma_s=np.zeros((1, 3), np.float32),
+    emission=np.zeros((1, 3), np.float32),
+    g=np.zeros(1, np.float32),
+    ior=np.ones(1, np.float32),
+    priority=np.zeros(1, np.int32),
+    bounds=np.zeros(0, bool),
+  )
+  empty = np.zeros(0, np.int32)
+  shells = HostShells(instance_shell=empty, instance_faces=empty, face_component=empty, flip=empty, owner=empty)
+  return SceneMedia(rows=rows, shells=shells, table=device_media(rows, device), shell_table=device_shells(shells, device))
+
+
 def device_media(media: HostMedia, device: wp.DeviceLike) -> MediumTable:
   """The `MediumTable` of `media` on `device`."""
   t = MediumTable()
@@ -448,6 +497,7 @@ def device_media(media: HostMedia, device: wp.DeviceLike) -> MediumTable:
   t.ior = wp.array(media.ior, dtype=wp.float32, device=device)
   t.priority = wp.array(media.priority, dtype=wp.int32, device=device)
   t.world = media.world
+  t.specular_ior = wp.empty((1, 0), dtype=wp.float32, device=device)
   return t
 
 

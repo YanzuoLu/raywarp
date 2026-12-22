@@ -540,13 +540,27 @@ SLOT_LI: Final = 3
 
 # The columns of a transport lane's shadow start (`ShadowStarts`): its stack's size, the shell and
 # medium row its shading point lies on (-1: none), that point's geometric normal (3 floats: the
-# side a shadow ray leaves into) and its pixel (failure reports).
+# side a shadow ray leaves into) and its pixel (failure reports); then what a graph shadow walk
+# reads (`transport.make_graph_shadow`): the camera, the pending depth the path's own parents
+# take (a shadow branches above it), the leaf row and refraction index the shading point's
+# shell is crossed with, the ray cone (footprint, a float, and spread, a float), the spectral
+# channel, the chunk sample and the path's key (low and high words).
 START_SIZE: Final = 0
 START_SHELL: Final = 1
 START_MEDIUM: Final = 2
 START_NORMAL: Final = 3
 START_PIXEL: Final = 6
-START_COLUMNS: Final = 7
+START_CAMERA: Final = 7
+START_DEPTH: Final = 8
+START_LEAF: Final = 9
+START_IOR: Final = 10
+START_FOOTPRINT: Final = 11
+START_SPREAD: Final = 12
+START_CHANNEL: Final = 13
+START_SAMPLE: Final = 14
+START_KEY_LO: Final = 15
+START_KEY_HI: Final = 16
+START_COLUMNS: Final = 17
 
 
 @wp.struct

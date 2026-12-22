@@ -21,6 +21,7 @@ import warp as wp
 from raywarp.core.kernels import native
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, casts_shadow, no_hit, world_transmit
+from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.kernels.medium import MediaView, on_shells
 from raywarp.core.shade.lights.bvh import LightExtras, shadow_linked
@@ -39,6 +40,7 @@ from raywarp.core.trace.accel.instances import (
   widen,
 )
 from raywarp.core.trace.accel.nodes import STACK, IntStack, ray_aabb, reciprocal, unordered_int_at, unordered_store
+from raywarp.scene.model.shader_graph import ROOT_NLEAF
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -284,6 +286,7 @@ def make_shadow_cast(  # noqa: C901, PLR0915 (the shadow walk and its medium-she
   world_optics: bool = False,
   switch_translucent: bool = False,
   shells: bool = False,
+  graphs: bool = False,
 ):
   """cast_shadow(geo, worldid, ray) -> RGB transmittance: the any-hit walk of `make_cast_ray`
   whose translucent candidates (`instances.translucent_caster`) multiply their shadow transmittance
@@ -294,7 +297,11 @@ def make_shadow_cast(  # noqa: C901, PLR0915 (the shadow walk and its medium-she
   `shells`: cast_shadow(geo, worldid, ray, media, extras, li) passes every instance bounding a
   medium (`kernels.medium.on_shells`, `media` a `MediaView`) untouched, the ordered walk of
   `query.make_ordered_shadow` accounting for its boundaries, and every instance that casts no
-  shadow for light row `li` under `extras`' shadow links (`bvh.shadow_linked`; li < 0: all cast)."""
+  shadow for light row `li` under `extras`' shadow links (`bvh.shadow_linked`; li < 0: all cast).
+  `graphs` (with `shells`): cast_shadow(geo, worldid, ray, media, extras, li, roots) passes the
+  instances whose material has a graph of surface leaves too (`roots`: the graph tables' root
+  rows, `GraphTables.roots`), whose surfaces the graph shadow walk meets in order
+  (`kernels.transport.make_graph_shadow`)."""
   world_tree, shared_tree = trees[0], trees[1]
   candidate = make_candidate(
     types=types,
@@ -355,9 +362,11 @@ def make_shadow_cast(  # noqa: C901, PLR0915 (the shadow walk and its medium-she
     media: MediaView,
     extras: wp.array1d[LightExtras],
     li: int,
+    roots: wp.array2d[wp.int32],
   ) -> wp.vec3:
-    """Transmittance of `ray` through this world's trees but its medium shells and the instances
-    unlinked from light `li` (see `make_shadow_cast`)."""
+    """Transmittance of `ray` through this world's trees but its medium shells, the instances
+    unlinked from light `li` and, with `graphs`, those shown with a graph of surface leaves
+    (`roots`' rows; see `make_shadow_cast`)."""
     t = wp.vec3(1.0)
     if wp.static(ntree > 0):
       rcp_dir = reciprocal(ray.direction)
@@ -380,6 +389,9 @@ def make_shadow_cast(  # noqa: C901, PLR0915 (the shadow walk and its medium-she
           if hit.dist >= 0.0 and hit.dist < ray.max_dist and casts_shadow(geo, hit.instance_id):
             if on_shells(media.table, media.shells, geo, worldid, hit.instance_id):
               continue
+            if wp.static(graphs):
+              if graph_surface(geo, roots, worldid, hit.instance_id):
+                continue
             if li >= 0 and extras.shape[0] > 0 and not shadow_linked(extras[0], li, hit.instance_id):
               continue
             passed = caster_pass(geo, worldid, hit)
@@ -391,3 +403,21 @@ def make_shadow_cast(  # noqa: C901, PLR0915 (the shadow walk and its medium-she
   if shells:
     return cast_shadow_media
   return cast_shadow
+
+
+@wp.func
+@device_generic
+def graph_surface[G: SoftwareFields](
+  # Model:
+  geo: G,
+  roots: wp.array2d[wp.int32],
+  # In:
+  worldid: int,
+  instance: int,
+) -> bool:
+  """Whether instance `instance` shows a material with a graph of surface leaves in world
+  `worldid` (`roots`: `GraphTables.roots`)."""
+  if instance < 0:
+    return False
+  m = batched(geo.instance_material, worldid, instance)
+  return m >= 0 and m < roots.shape[0] and roots[m, wp.static(ROOT_NLEAF)] > 0

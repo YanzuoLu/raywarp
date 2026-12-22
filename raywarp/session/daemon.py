@@ -34,6 +34,7 @@ from raywarp.core.pipeline.upload import build as upload_build
 from raywarp.core.pipeline.upload import lights as light_upload
 from raywarp.core.pipeline.upload import meshes as mesh_upload
 from raywarp.core.pipeline.upload import optics as optics_upload
+from raywarp.core.pipeline.upload.materials import white_tint
 from raywarp.core.pipeline.upload.options import SceneOptions
 from raywarp.core.pipeline.worlds.sharing import PerWorld
 from raywarp.scene.model import rayw
@@ -450,12 +451,17 @@ class SessionDaemon:
       r.reset_history()
 
   def _patch_materials(self, r: Renderer[None], scene: Scene) -> None:
-    """Patches mutable OpenPBR scalar material tables in place on `r`."""
+    """Patches mutable OpenPBR scalar material tables in place on `r` (graph leaves' C rows their
+    raw base color, `upload.optics.leaf_rows`; their MASK rows their cutoff on their coverage,
+    `worlds.leaf_recipes`)."""
     mats = scene.materials
     vol = optics_upload.material_optics(scene).volume
     derived = derive_materials.derive(mats, scene.material_extras, scene.report, volume=vol)
+    base = np.array(derived.base, np.float32)
+    raw = optics_upload.leaf_rows(scene, white_tint(scene, vol)).raw
+    base[raw, :3] = np.asarray(mats.base_color, np.float32)[raw]
     updates: dict[str, Array] = {
-      "material.base_color": np.ascontiguousarray(derived.base, np.float32)[None],
+      "material.base_color": base[None],
       "material.base_metalness": np.ascontiguousarray(derived.base_metalness, np.float32)[None],
       "material.specular_roughness": np.ascontiguousarray(derived.specular_roughness, np.float32)[None],
       "material.specular_weight": np.ascontiguousarray(mats.specular_weight, np.float32)[None],

@@ -307,6 +307,47 @@ OPTICS_ROWS: Final = 1
 ROW_MEDIUM: Final = 0
 MEDIUM_IOR: Final = 3
 
+
+class LeafOptic(enum.IntEnum):
+  """The float32 columns of a material row's underived optics (`material.GraphTables.optics`,
+  `pipeline/upload/materials.leaf_optics`): what a graph leaf's color, coverage, transmission and
+  index are resolved from at a hit, with the values its bindings give (`evaluate.resolve_optics`),
+  in the upload's order (`pipeline/derive/materials.py`)."""
+
+  BASE_R = 0
+  BASE_G = 1
+  BASE_B = 2
+  BASE_WEIGHT = 3
+  SUBSURFACE_R = 4
+  SUBSURFACE_G = 5
+  SUBSURFACE_B = 6
+  SUBSURFACE_WEIGHT = 7  # 0 for a thin-walled material
+  TINT_R = 8  # the transmitted tint (`derive.materials._tint`): white where a medium colors
+  TINT_G = 9
+  TINT_B = 10
+  TRANSMISSION = 11
+  OPACITY = 12
+  ALPHA_MODE = 13
+  ALPHA_CUTOFF = 14
+  THIN = 15
+  SPECULAR_WEIGHT = 16
+  IOR = 17
+  COAT_WEIGHT = 18
+  COAT_IOR = 19
+  FLAGS = 20  # LEAF_* bits
+
+
+LEAF_OPTIC_COLUMNS: Final = len(LeafOptic)
+# `LeafOptic.FLAGS` bits: the coat is OpenPBR's, coupling the base index while its weight is > 0
+# (`derive.materials._coupled_coat`), the base color tints the transmission
+# (`MaterialFlags.TRANSMISSION_TINT`), a graph leaf recomputes the row's color from its raw base
+# color (`upload.optics.leaf_rows`), the row's specular roughness has a texture (no coat
+# roughening of it: `derive.materials._roughness`).
+LEAF_COUPLED_COAT: Final = 1
+LEAF_BASE_TINT: Final = 2
+LEAF_RAW_BASE: Final = 8
+LEAF_ROUGHNESS_MAP: Final = 16
+
 # Warp struct / matrix types lazily imported on first access so `import raywarp.settings` and
 # `import raywarp.scene` never trigger `import warp`.
 _WARP_TYPES: Final = frozenset({"MaterialUvMapping", "MeshAdr", "tex_affine", "uv_xform"})
