@@ -214,15 +214,20 @@ _LIT = rw.Material(
       {Binding.EMISSION: (0.9, 0.2, 0.1)},
       {"emission_color": (0.9, 0.2, 0.1), "emission_luminance": 1.0},
     ),
+    (
+      {"emission_luminance": 0.0},
+      {Binding.EMISSION: (0.9, 0.2, 0.1)},
+      {"emission_color": (0.9, 0.2, 0.1), "emission_luminance": 1.0},
+    ),
   ],
-  ids=["base_and_coat", "emission"],
+  ids=["base_and_coat", "emission", "emission_from_dark"],
 )
 def test_leaf_bindings_shade_as_the_same_static_inputs(
   authored: dict[str, object], bindings: dict[Binding, object], static: dict[str, object]
 ) -> None:
   """A lit leaf binding its base color and coat together, or its emission alone (in nits: the
-  emission color at luminance 1), shades as the leaf without bindings on a base row authored with
-  those values (`static`; the other inputs as authored)."""
+  emission color at luminance 1; on a base row that emits nothing too), shades as the leaf without
+  bindings on a base row authored with those values (`static`; the other inputs as authored)."""
 
   def lit(base: rw.Material, bound: dict[Binding, object]) -> np.ndarray:
     b = _walls(behind=True)
