@@ -7,6 +7,12 @@ Node graphs: a launch that evaluates them spans at most their scratch lanes (one
 whose material has several live leaves (`shader_graph.Continuation.LOCAL`) is shaded once per leaf
 on the layer's one closest-hit trace, each pass with its own shadow batch, the passes after the
 first before it where the ray's state steps at pass 0.
+
+A frame the transport reaches (`dispatch.gi_transport`: a medium, or a graph that continues one
+ray per leaf) bakes its probe, relight and basis rays in the transport instead
+(`TransportRunner.trace_gi`): each bake's own rays and their first hits (`wf_gi.make_*_roots`, one
+closest-hit trace keeping both sides), shaded and written by the transport to the bake's own
+outputs, its later bounces traced again (`retraces_bounces`).
 """
 
 from __future__ import annotations
@@ -17,13 +23,20 @@ from typing import TYPE_CHECKING, final
 import numpy as np
 import warp as wp
 
-from raywarp.core.kernels import wf_gi, wf_secondary
+from raywarp.core.kernels import transport, wf_gi, wf_secondary
 from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.structs import EnvironmentArrays
-from raywarp.core.kernels.wf_common import WF_MODULE_OPTIONS, ShadowBatch, reset_counter_kernel
+from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays
+from raywarp.core.kernels.wf_common import (
+  WF_MODULE_OPTIONS,
+  ShadowBatch,
+  WavefrontChunk,
+  WavefrontGeo,
+  reset_counter_kernel,
+)
 from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_transmit
 from raywarp.core.shade.gi import kernels as gi_kernels
 from raywarp.core.shade.lights.punctual import Lights
+from raywarp.core.shade.materials.material import LayeredMaterials
 from raywarp.core.trace.optix.device.thin_programs import THIN_CLOSEST_BATCH, THIN_SHADOW_BATCH
 from raywarp.core.trace.optix.dispatch import (
   _alloc_closest_batch,
@@ -33,8 +46,10 @@ from raywarp.core.trace.optix.dispatch import (
   _wavefront_trace_flags,
   _wavefront_word,
   build_wavefront_structs,
+  gi_transport,
   leaf_passes,
 )
+from raywarp.core.trace.optix.thin_software import SoftwareThinTracer
 
 if TYPE_CHECKING:
   from collections.abc import Callable
@@ -63,6 +78,7 @@ class _GiScratch:
     self.free = self._alloc_free(1)
     self.probe = self._alloc_probe(1)
     self.basis_st = self._alloc_basis(1)
+    self.keys = wp.zeros(1, dtype=wp.vec3i, device=device)
     self.sq = self._alloc_sq(1, 1)
     self.area_pix_cap = 0
     self.area_item_cap = 0
@@ -172,6 +188,7 @@ class _GiScratch:
     need_rev: bool = False,
     need_probe: bool = False,
     need_basis: bool = False,
+    need_keys: bool = False,
     accum_cap: int | None = None,
   ) -> None:
     hdr_cap = max(ray_cap, accum_cap or ray_cap)
@@ -194,6 +211,8 @@ class _GiScratch:
       self.probe = self._alloc_probe(ray_cap)
     if need_basis and self.basis_st.origin.shape[0] < ray_cap:
       self.basis_st = self._alloc_basis(ray_cap)
+    if need_keys and self.keys.shape[0] < ray_cap:
+      self.keys = wp.zeros(ray_cap, dtype=wp.vec3i, device=self.device)
 
 
 @wp.kernel(enable_backward=False)
@@ -386,6 +405,8 @@ class WavefrontGiRays:
     # hit (`dispatch.leaf_passes`).
     self._lanes = ctx.tables.graph_scratch.shape[2] if graphs else 0
     self._npass = leaf_passes(ctx) if graphs else 1
+    # The bakes run in the transport (the module doc).
+    self._transport = isinstance(wf.tracer, SoftwareThinTracer) and gi_transport(ctx)
 
   def _batch(self, n: int) -> int:
     """`n` rays a launch at once, capped at the node graphs' scratch lanes."""
@@ -394,8 +415,33 @@ class WavefrontGiRays:
   @property
   def retraces_bounces(self) -> bool:
     """Whether a bake's later bounces trace their rays again: a ray can reach several live graph
-    leaves, whose normals one `RayHits` row does not keep."""
-    return self._npass > 1
+    leaves, whose normals one `RayHits` row does not keep, or branch in the transport, where no
+    one point along its first ray is its hit."""
+    return self._npass > 1 or self._transport
+
+  def _gi_chunk(self) -> WavefrontChunk:
+    """A one-sample chunk of the GI's rays (the bake's visibility, `THIN_BAKE_MASK`)."""
+    chunk = _new_chunk(self.wf.device)
+    chunk.spp = 1
+    chunk.trace_flags = _wavefront_trace_flags(self.ctx, self.wf.scene, centred=False, bake=True)
+    return chunk
+
+  def _trace_roots(
+    self,
+    src: Frame,
+    structs: tuple[WavefrontGeo, LayeredMaterials, Lights, Cameras, EnvironmentArrays, OutputArrays],
+    chunk: WavefrontChunk,
+    goal: int,
+    roots: transport.GiRoots,
+    count: int,
+  ) -> None:
+    """Traces the `count` first rays the bake's roots kernel wrote (`roots.first`) once, keeping
+    both sides of every surface, then the roots from those hits through the transport
+    (`TransportRunner.trace_gi`, `goal`), which writes the bake's outputs."""
+    geo, _mats, _lit, cams, _env, _out = structs
+    wp.launch(_set_count_kernel, dim=1, inputs=[roots.first.count, count], device=self.wf.device)
+    self.wf.tracer.trace_closest_batch(self.ctx, src, geo, cams, chunk, roots.first, max_count=count)
+    self.wf.transport_runner().trace_gi(self.ctx, src, self.wf.tracer, chunk, structs, goal, roots, count)
 
   def prepare(self, n_rays: int) -> None:
     """Eagerly links thin OptiX GI raygen pipelines, allocates probe scratch and chunk dummies,
@@ -420,6 +466,23 @@ class WavefrontGiRays:
         if self.ctx.effective.shadows and caps.n_casters > 0:
           pipe.prepare(THIN_SHADOW_BATCH, batch * sh_mult)
     _new_chunk(self.wf.device)
+    if self._transport:
+      # The transport's pool, its GI rows and the bakes' kernels, outside any capture.
+      self.wf._gi_scratch().ensure(max(1, min(n_rays, 1 << 17)), 1, need_probe=True, need_keys=True)
+      self.wf.transport_runner().prepare(self.ctx, self.frame)
+      for k in (
+        wf_gi.make_probe_roots(),
+        wf_gi.make_relight_roots(),
+        wf_gi.make_basis_roots(),
+        wf_gi.make_probe_write_out(),
+        wf_gi.make_relight_init(),
+        wf_gi.make_relight_reduce(),
+        *transport.make_advance_transport(),
+        transport.gi_init,
+        _set_count_kernel,
+      ):
+        wp.load_module(k.module, device=self.wf.device)
+      return
     self.wf._gi_scratch().ensure(batch, batch * sh_mult, need_probe=True)
     for k in (
       wf_gi.make_probe_init(),
@@ -442,7 +505,7 @@ class WavefrontGiRays:
     self._prepare_structures(source, colors)
     self._last_prepared = key
 
-  def probe(
+  def probe(  # noqa: PLR0915 (the bake's rays in the transport or through their layers)
     self,
     launch: gi_kernels.ProbeLaunch,
     n: int,
@@ -471,6 +534,29 @@ class WavefrontGiRays:
     env_use.params = _copy_struct(env.params)
     toggles.store(env_use, word & ~toggles.GEO_ALL)
     env_use.params.rt = geo.rt
+    if self._transport:
+      # Each ray a root of the transport from its first hit: its light, wall and sky into the
+      # chunk's scratch, written out as the layers' are.
+      dev = self.wf.device
+      chunk = self._gi_chunk()
+      batch = max(1, min(n, 1 << 17))
+      gs = self.wf._gi_scratch()
+      gs.ensure(batch, 1, need_probe=True, need_keys=True)
+      k_roots = wf_gi.make_probe_roots()
+      k_out = wf_gi.make_probe_write_out()
+      structs = (geo, mats, lit_use, cams, env_use, out)
+      runner = self.wf.transport_runner()
+      for first in range(0, n, batch):
+        cnt = min(batch, n - first)
+        wp.launch(k_roots, dim=cnt, inputs=[env_use, launch, first, cnt], outputs=[gs.cb_fwd, gs.keys], device=dev)
+        roots = runner.gi_roots(gs.cb_fwd, gs.keys, launch.spread, env_use.gi.cube)
+        roots.record = 1
+        roots.total, roots.fixed = gs.sq.accum_hdr, gs.sq.accum_direct
+        st = gs.probe
+        roots.dist, roots.sky, roots.weight, roots.at, roots.normals = st.dist, st.sky, st.weight, st.at, st.normals
+        self._trace_roots(src, structs, chunk, transport.GOAL_PROBE, roots, cnt)
+        wp.launch(k_out, dim=cnt, inputs=[env_use, launch, gs.probe, gs.sq, first, cnt], device=dev)
+      return
 
     eff = self.ctx.effective
     caps = self.wf._cached_caps(self.ctx)
@@ -515,6 +601,43 @@ class WavefrontGiRays:
             self.wf.trace_shadows(self.ctx, src, (geo, mats, lit_use, cams, out), chunk, gs.sq, max_count=cnt * sh_mult)
       wp.launch(k_out, dim=cnt, inputs=[env_use, launch, gs.probe, gs.sq, first, cnt], device=dev)
 
+  def _basis_roots(  # noqa: PLR0913 (the launch, its structs and what the bounce reads)
+    self,
+    src: Frame,
+    structs: tuple[WavefrontGeo, LayeredMaterials, Lights, Cameras, EnvironmentArrays, OutputArrays],
+    q: gi_basis.BasisTraceLaunch,
+    goal: int,
+    cube: Cube,
+    vol_scale: float,
+    indirect: wp.array3d[wp.vec3] | None = None,
+  ) -> None:
+    """The basis launch `q`'s rays as roots of the transport (`goal`): its first trace (each
+    group's light to `q.basis_fixed`, wall and sky; no ray hit kept) or a later bounce (each
+    group's bounce over basis cube `cube`, the aggregated groups' in `vol_scale`, to `indirect`)."""
+    total = q.nray * q.nprobe
+    dev = self.wf.device
+    env_use = structs[4]
+    chunk = self._gi_chunk()
+    batch = max(1, min(total, 1 << 16))
+    gs = self.wf._gi_scratch()
+    gs.ensure(batch, 1, need_keys=True)
+    k_roots = wf_gi.make_basis_roots()
+    runner = self.wf.transport_runner()
+    for first in range(0, total, batch):
+      cnt = min(batch, total - first)
+      wp.launch(k_roots, dim=cnt, inputs=[env_use, q, first, cnt], outputs=[gs.cb_fwd, gs.keys], device=dev)
+      roots = runner.gi_roots(gs.cb_fwd, gs.keys, q.spread, cube)
+      roots.groups, roots.sky_group = q.nbasis, q.sky_group
+      roots.group_of, roots.group_is_unit = q.group_of, q.group_is_unit
+      roots.vol_scale, roots.nprobe, roots.first_probe, roots.first_unit = float(vol_scale), q.nprobe, q.first, first
+      if goal == transport.GOAL_BASIS:
+        roots.record = 1
+        roots.basis, roots.basis_dist, roots.basis_sky, roots.hits = q.basis_fixed, q.ray_dist, q.ray_sky, q.hits
+      else:
+        assert indirect is not None
+        roots.basis = indirect
+      self._trace_roots(src, structs, chunk, goal, roots, cnt)
+
   def placement(self, colors: wp.array[wp.vec4, [int, int]]) -> WavefrontPlacement:
     """Returns `WavefrontPlacement` tracing over geometry with `colors`."""
     self._ensure_structures(self.frame, colors)
@@ -556,6 +679,11 @@ class WavefrontGiRays:
       toggles.store(env_use, word & ~toggles.GEO_ALL)
       env_use.params.rt = geo.rt
 
+      if self._transport:
+        # Each ray a root of the transport from its first hit, each group's light, its wall and sky
+        # written whole to the bake's outputs.
+        self._basis_roots(src, (geo, mats, lit_use, cams, env_use, out), q, transport.GOAL_BASIS, env_use.gi.cube, 1.0)
+        return
       eff = self.ctx.effective
       caps = self.wf._cached_caps(self.ctx)
       sh_mult = max(1, caps.n_casters)
@@ -632,6 +760,11 @@ class WavefrontGiRays:
       env_use.params = _copy_struct(inputs.env.params)
       toggles.store(env_use, _wavefront_word(self.ctx, self.wf.scene) & ~toggles.GEO_ALL)
       env_use.params.rt = geo.rt
+      if self._transport:
+        # Each ray a root of the transport again, each group's bounce over `cube` to `indirect`.
+        roots_of = (geo, mats, _lit0, cams, env_use, out)
+        self._basis_roots(src, roots_of, q, transport.GOAL_BOUNCE, cube, vol_scale, indirect)
+        return
       batch = self._batch(max(1, min(total, 1 << 16)))
       gs = self.wf._gi_scratch()
       gs.ensure(batch, 1, need_basis=True)
@@ -710,6 +843,29 @@ class WavefrontGiRays:
       chunk = _new_chunk(self.wf.device)
       chunk.spp = 1
       chunk.trace_flags = _wavefront_trace_flags(self.ctx, self.wf.scene, centred=False, bake=True)
+
+      if self._transport:
+        # Each ray a root of the transport from its first hit (no shared hits across worlds), its
+        # light into the chunk's scratch; a sample's six sums once all its rays are in.
+        batch_samples = max(1, min(total_samples, max(nray, 1 << 19) // nray))
+        gs = self.wf._gi_scratch()
+        gs.ensure(batch_samples * nray, 1, need_probe=True, need_keys=True)
+        k_init = wf_gi.make_relight_init()
+        k_roots = wf_gi.make_relight_roots()
+        k_red = wf_gi.make_relight_reduce()
+        structs = (geo, mats, lit_use, cams, env_use, out)
+        runner = self.wf.transport_runner()
+        for first_s in range(0, total_samples, batch_samples):
+          cnt_s = min(batch_samples, total_samples - first_s)
+          cnt_r = cnt_s * nray
+          wp.launch(k_init, dim=cnt_r, inputs=[env_use, launch, first_s, cnt_s], outputs=[gs.probe, gs.sq], device=dev)
+          wp.launch(k_roots, dim=cnt_r, inputs=[env_use, launch, first_s, cnt_s], outputs=[gs.cb_fwd, gs.keys], device=dev)
+          roots = runner.gi_roots(gs.cb_fwd, gs.keys, launch.spread, env_use.gi.cube)
+          roots.total = gs.sq.accum_hdr
+          roots.glow = int(inputs.glow)
+          self._trace_roots(src, structs, chunk, transport.GOAL_RELIGHT, roots, cnt_r)
+          wp.launch(k_red, dim=cnt_s, inputs=[env_use, launch, gs.sq, first_s, cnt_s], device=dev)
+        return
 
       base_samples = launch.ncell * launch.nsample
       base_rays = base_samples * nray

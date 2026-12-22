@@ -808,6 +808,54 @@ def probe_bounce(
 
 
 @functools.cache
+def make_probe_roots() -> wp.Kernel:
+  """The first rays of a chunk of `ProbeLaunch` rays the transport traces (`TransportRunner.
+  trace_gi`): unit `first_unit + tid` of the launch from its probe along its direction (as
+  `probe_init` sets them) in its group's representative world, both sides of every surface met;
+  its key (`transport.GiRoots.key`): the update's seed, the ray's stream and its group in the
+  launch. A group the gate skips (its key's group -1: nothing written) or an inactive probe: no
+  ray (length -1)."""
+
+  @wp.kernel(**wf_kernel_options(max_registers=64))
+  def probe_roots(
+    # Model:
+    env: EnvironmentArrays,
+    # In:
+    q: gi_kernels.ProbeLaunch,
+    first_unit: int,
+    count: int,
+    # Out:
+    cb: ClosestBatch,
+    key: wp.array1d[wp.vec3i],
+  ):
+    """Probe ray `first_unit + tid`'s first ray and key (see `make_probe_roots`)."""
+    local = wp.tid()
+    if local >= count:
+      return
+    unit = first_unit + local
+    rp = q.nray * q.nprobe
+    gi_grp = unit // rp
+    rem = unit - gi_grp * rp
+    r = rem // q.nprobe
+    probe = q.first + (rem - r * q.nprobe)
+    g = q.first_group + gi_grp
+    update_seed = wp.static(gi_kernels.SEED_STRIDE) * q.updates[0]
+    key[local] = wp.vec3i(update_seed, probe * q.nray + r, gi_grp)
+    cb.ray0[local] = wp.vec4(0.0, 0.0, 0.0, -1.0)
+    if not group_used(q.gate, q.rep, q.nworld, g):
+      key[local] = wp.vec3i(update_seed, probe * q.nray + r, -1)
+      return
+    vol = env.gi
+    if vol.active[probe] == 0:
+      return
+    pos = probe_position(vol, probe)
+    d, _mis_w = gi_kernels._probe_ray_dir(q.portals, pos, q.dirs[r], update_seed, probe * q.nray + r)
+    _push_closest_ray(cb, local, pos, d, float(MJ_MAXVAL), _pack_wf(q.rep[g], wp.static(CL_FLAG_UNCULLED)), -1)
+
+  return probe_roots
+
+
+@functools.cache
 def make_probe_light(bounded: bool):  # noqa: C901, PLR0915 (the light tree's and the list's lights of a probe hit)
   """probe_light(geo, lit, sq, world, surf, lobes, point, normal, view, nov, share, update_seed,
   stream, dst, sh_flag) -> the direct light per unit share of a probe hit's leaf of surface `surf`
@@ -1341,6 +1389,58 @@ def make_relight_emit() -> wp.Kernel:
     _push_closest_ray(cb, local, st.origin[local], q.dirs[r], float(MJ_MAXVAL), _pack_wf(0, wp.static(CL_FLAG_UNCULLED)), -1)
 
   return relight_emit
+
+
+@functools.cache
+def make_relight_roots() -> wp.Kernel:
+  """The first rays of a chunk of `RelightLaunch` rays (`cnt_samples * nray` from sample
+  `first_sample`) the transport traces (`TransportRunner.trace_gi`): ray r of a sample from its
+  probe along direction r in its row's world (`_relight_world`), both sides of every surface met;
+  its key: seed 0, the ray's stream and its row. A launch without active rows or a row it skips
+  (its key's row -1: nothing written) or an inactive probe: no ray (length -1)."""
+
+  @wp.kernel(**wf_kernel_options(max_registers=64))
+  def relight_roots(
+    # Model:
+    env: EnvironmentArrays,
+    # In:
+    q: gi_kernels.RelightLaunch,
+    first_sample: int,
+    cnt_samples: int,
+    # Out:
+    cb: ClosestBatch,
+    key: wp.array1d[wp.vec3i],
+  ):
+    """Relight ray `tid`'s first ray and key (see `make_relight_roots`)."""
+    local = wp.tid()
+    nray = q.dirs.shape[0]
+    if local >= cnt_samples * nray:
+      return
+    sample_local = local // nray
+    r = local - sample_local * nray
+    sample_idx = first_sample + sample_local
+    cs = q.ncell * q.nsample
+    row = sample_idx // cs
+    rem = sample_idx - row * cs
+    c = rem // q.nsample
+    s = rem - c * q.nsample
+    key[local] = wp.vec3i(0, (c * q.nsample + s) * nray + r, -1)
+    cb.ray0[local] = wp.vec4(0.0, 0.0, 0.0, -1.0)
+    if q.any_active.shape[0] > 0 and q.any_active[0] == 0 and q.any_active[1] == 0:
+      return
+    w = _relight_world(q, row)
+    if w < 0:
+      return
+    key[local] = wp.vec3i(0, (c * q.nsample + s) * nray + r, row)
+    vol = env.gi
+    probe = q.samples[c, s]
+    if vol.active[probe] == 0:
+      return
+    _push_closest_ray(
+      cb, local, probe_position(vol, probe), q.dirs[r], float(MJ_MAXVAL), _pack_wf(w, wp.static(CL_FLAG_UNCULLED)), -1
+    )
+
+  return relight_roots
 
 
 @functools.cache
@@ -2046,6 +2146,45 @@ def make_basis_emit() -> wp.Kernel:
     _push_closest_ray(cb, local, st.origin[local], q.dirs[r], float(MJ_MAXVAL), _pack_wf(0, wp.static(CL_FLAG_UNCULLED)), -1)
 
   return basis_emit
+
+
+@functools.cache
+def make_basis_roots() -> wp.Kernel:
+  """The first rays of a chunk of `BasisTraceLaunch` rays the transport traces (`TransportRunner.
+  trace_gi`), its first trace or a later bounce: unit `first_unit + tid` (ray r = unit // nprobe
+  of probe `first + unit % nprobe`) from its probe along direction r in world 0, both sides of
+  every surface met; its key: the ray's seed (`probe * nray + r`; a light's shadow rays stream
+  its row), stream 0 and page 0. A closed gate (its key's page -1: nothing written) or an
+  inactive probe: no ray (length -1)."""
+
+  @wp.kernel(**wf_kernel_options(max_registers=64))
+  def basis_roots(
+    # Model:
+    env: EnvironmentArrays,
+    # In:
+    q: gi_basis.BasisTraceLaunch,
+    first_unit: int,
+    count: int,
+    # Out:
+    cb: ClosestBatch,
+    key: wp.array1d[wp.vec3i],
+  ):
+    """Basis ray `first_unit + tid`'s first ray and key (see `make_basis_roots`)."""
+    local = wp.tid()
+    if local >= count:
+      return
+    unit = first_unit + local
+    r = unit // q.nprobe
+    probe = q.first + (unit - r * q.nprobe)
+    key[local] = wp.vec3i(probe * q.nray + r, 0, wp.where(q.gate[0] == 0, -1, 0))
+    if q.gate[0] == 0 or env.gi.active[probe] == 0:
+      cb.ray0[local] = wp.vec4(0.0, 0.0, 0.0, -1.0)
+      return
+    _push_closest_ray(
+      cb, local, probe_position(env.gi, probe), q.dirs[r], float(MJ_MAXVAL), _pack_wf(0, wp.static(CL_FLAG_UNCULLED)), -1
+    )
+
+  return basis_roots
 
 
 @functools.cache

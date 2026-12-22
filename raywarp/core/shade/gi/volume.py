@@ -184,7 +184,9 @@ class ProbeInputs(NamedTuple):
   software kernel). `relit`: a relit volume's inputs as its relight kernel reads them (its own
   build's material carrier and word, `baked._relit_inputs`); None: not relit. `relight_tracer`:
   optional hardware `RelightTracer` bypassing the software relight kernel. `retrace`: a bake's
-  later bounces trace the rays again (`GiRays.retraces_bounces`).
+  later bounces trace the rays again (`GiRays.retraces_bounces`). `glow`: the surfaces and media
+  emit (False for a relight slot of lights or the sky alone: the constant slot takes every
+  emission, `relight.Relight` slots).
   """
 
   geo: trace.SoftwareGeometry
@@ -197,6 +199,7 @@ class ProbeInputs(NamedTuple):
   relit: ProbeInputs | None = None
   relight_tracer: RelightTracer | None = None
   retrace: bool = False
+  glow: bool = True
 
 
 def random_rotations(count: int) -> np.ndarray[[int, 3, 3], np.dtype[np.float32]]:

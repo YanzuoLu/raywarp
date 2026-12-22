@@ -868,7 +868,7 @@ class Relight:
         lit = self._slot_lights(inputs.lights(), slots_lib.REST if (is_sky or is_const) else k)
         e = sky_env if is_sky else (const_env if is_const else dark_env)
         e = _copy(e, gi=_copy(env.gi, relight=self.slot_fields[k]))
-        slot_inputs = inputs._replace(env=e, mats=mats if is_const else dark_mats)
+        slot_inputs = inputs._replace(env=e, mats=mats if is_const else dark_mats, glow=is_const)
         self._trace(slot_inputs, lit, active_gate, rows=1, fixed_world=0, out=self.slot_sums[k : k + 1], tracer=tracer)
       if gated:
         wp.launch(

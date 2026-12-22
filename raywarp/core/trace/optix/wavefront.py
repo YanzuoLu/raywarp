@@ -137,6 +137,7 @@ from raywarp.core.trace.optix.dispatch import (
   can_use_sw_inline_fast as can_use_sw_inline_fast,
 )
 from raywarp.core.trace.optix.dispatch import (
+  gi_transport,
   graph_shadows,
   leaf_passes,
   needs_transport,
@@ -2400,4 +2401,18 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
       )
       if ctx.scene.graph is not None and leaf_passes(ctx) > 1:
         out.extend((wf_gi.make_basis_state_init(), wf_gi.make_basis_bounce_step()))
+    if gi_transport(ctx):
+      # The bakes' roots in the transport (`WavefrontGiRays`, `TransportRunner.trace_gi`).
+      f = ctx.features
+      out.extend((wf_gi.make_probe_roots(), wf_gi.make_relight_roots(), wf_gi.make_basis_roots()))
+      if not transport:
+        out.extend(transport_kernels.make_advance_transport())
+        out.extend(wp.get_module(transport_kernels.__name__).kernels.values())
+        out.extend(
+          (
+            thin_software._make_closest_kernel(f.alpha_cutout, eff.world_optics),  # noqa: SLF001
+            thin_software._make_camera_stack_kernel(f.alpha_cutout, eff.world_optics, graph_shadows(ctx)),  # noqa: SLF001
+            thin_software._make_ordered_shadow_kernel(f.alpha_cutout, eff.world_optics, graph_shadows(ctx)),  # noqa: SLF001
+          )
+        )
   return out
