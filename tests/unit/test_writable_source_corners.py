@@ -280,9 +280,9 @@ def test_independent_peak_fields_follow_disjoint_subsample_loads(device: str, re
     corners = gpu.meshes.corners
     traces = []
     for sample, (counts, want) in enumerate((
-      ((2, 0), (8, 4, 12, 0, 0, 0, 12, 12, 12, 12)),
-      ((0, 5), (4, 5, 0, 15, 15, 15, 0, 15, 0, 0)),
-      ((1, 2), (12, 4, 6, 6, 6, 6, 6, 12, 6, 6)),
+      ((2, 0), (8, 4, 12, 0, 0, 0, 12, 12, 12, 12, 0)),
+      ((0, 5), (4, 5, 0, 15, 15, 15, 0, 15, 0, 0, 0)),
+      ((1, 2), (12, 4, 6, 6, 6, 6, 6, 12, 6, 6, 0)),
     )):
       assert d.update([first(counts[0]), other(counts[1])], frame=1, sample=sample) == (False, True)
       actual = d._sizing.peak_of(d._geometry)
