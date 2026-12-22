@@ -18,6 +18,7 @@ from raywarp.core.pipeline.gpu_scene.writable import Change, corner_plan
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.shade.ao import contact
 from raywarp.core.shade.materials import octahedral
+from raywarp.core.trace.accel import packed as packed_lib
 from raywarp.scene.model.material import OpenPbrExtras
 from raywarp.scene.model.mesh_update import MeshCapacity, MeshPeak, MeshUpdate
 
@@ -931,6 +932,36 @@ def test_register_mesh_adds_an_asset_and_keeps_the_geometry(device):
       ref.close()
   finally:
     r.close()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("grow", ["vertices", "faces"])
+def test_register_mesh_adopts_the_final_geometry_once(device, grow, monkeypatch):
+  # No image kernel is needed to inspect what the first image will read.
+  monkeypatch.setattr(rw.Renderer, "_start_compiles", lambda self: None)
+  with _renderer(rw.upload(_scene(capacity=None), device)) as r:
+    points = np.concatenate([_GRID, _GRID]) if grow == "vertices" else _GRID.copy()
+    part = _SECOND if grow == "vertices" else np.zeros(len(_TRIS), np.int32)
+    r.update_meshes([_update(0, points, _TRIS, part)], frame=5)
+    old = r._writable
+    assert old.stats["relayouts"] == 1
+    old_points, old_triangles = old._geometry[0].positions, old._geometry[0].triangles
+    r.register_mesh(_update(7, _GRID, _TRIS, None), materials=[0], owner=70, pose=np.eye(4, dtype=np.float32))
+    writer = r._writable
+    assert writer.version == old.version + 1 and r._mesh_frame == 5
+    assert writer._geometry[0].positions is old_points and writer._geometry[0].triangles is old_triangles
+    ids = r._software.mesh_bvh_id
+    assert any(ids is mirror.array for mirror in writer._ids)
+    addresses = packed_lib._PACKED[ids][0]
+    assert any(addresses is mirror.array for mirror in writer._addresses)
+    built = 0
+    live_ids, live_packed = ids.numpy(), addresses.numpy()
+    for slot in writer._slots:
+      assert slot.row >= 0
+      assert live_ids[slot.row] == (writer._placeholder if slot.mesh is None else slot.mesh).id
+      assert live_packed[slot.row] == (0 if slot.packed is None else slot.packed.host_addresses[0])
+      built += slot.mesh is not None
+    assert writer.stats["builds"] == built and writer.stats["updates"] == 1
 
 
 @pytest.mark.slow  # CPU kernels (~1 min)

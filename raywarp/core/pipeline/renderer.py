@@ -37,7 +37,7 @@ from raywarp.core.pipeline.debug import RendererDebug
 from raywarp.core.pipeline.frame import Frame
 from raywarp.core.pipeline.gpu_scene import binding as bind
 from raywarp.core.pipeline.gpu_scene.binding import SLOTS, Slots
-from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes, Manifest, check_append_budget
+from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes, Manifest, _AppendPlan, check_append_budget
 from raywarp.core.pipeline.gpu_scene.generated import GeneratedPlan, GeneratedPool
 from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, GpuScene, shadow_casters
 from raywarp.core.pipeline.platform import tuning
@@ -244,7 +244,7 @@ class Renderer[S](RendererControls[S]):
   _decal_conservative: wp.array[int, [int]] | None = None
   _decals: wp.array[decals_lib.Decal, [int, int]] | None = None
 
-  def __init__(  # noqa: PLR0913, PLR0915  # keyword-only: the public constructor
+  def __init__(  # noqa: PLR0913  # keyword-only: the public constructor
     self,
     scene: GpuScene[S],
     *,
@@ -280,6 +280,27 @@ class Renderer[S](RendererControls[S]):
         needs a source transform discarded by static merging or an inverse of a source map that
         cannot be recovered. Before any allocation or compile.
     """
+    self._initialize(
+      scene, nworld=nworld, cameras=cameras, resolution=resolution, settings=settings,
+      output_arrays=output_arrays, per_world=per_world, dynamic_mesh_budget_bytes=dynamic_mesh_budget_bytes,
+      dynamic_mesh_peak=dynamic_mesh_peak,
+    )
+
+  def _initialize(  # noqa: PLR0913, PLR0915  # the public arguments plus an optional prechecked append
+    self,
+    scene: GpuScene[S],
+    *,
+    nworld: int,
+    cameras: Sequence[CameraSpec | str | int] | CameraSpec | str | int | None,
+    resolution: tuple[int, int],
+    settings: RenderSettings | None,
+    output_arrays: Mapping[str, AnyDeviceArray] | None,
+    per_world: sharing.PerWorld | None,
+    dynamic_mesh_budget_bytes: int | None,
+    dynamic_mesh_peak: MeshPeak | None,
+    append: _AppendPlan | None = None,
+  ) -> None:
+    """Builds and configures this renderer over the geometry it will first render."""
     if not isinstance(scene, GpuScene):
       hint = ": upload it first (rw.upload(scene))" if isinstance(scene, Scene) else ""
       raise TypeError(f"scene must be a GpuScene, got {type(scene).__name__}{hint}")
@@ -298,7 +319,7 @@ class Renderer[S](RendererControls[S]):
       raise TypeError(f"settings must be a RenderSettings, got {type(settings).__name__}")
     if per_world is not None and not isinstance(per_world, sharing.PerWorld):
       raise TypeError(f"per_world must be a PerWorld, got {type(per_world).__name__}")
-    generated = _check_scene_inputs(scene, per_world)
+    generated = _check_scene_inputs(scene, per_world) if append is None else append.generated
     self.scene = scene
     self.device = wp.get_device(scene.device)
     self.nworld = nworld
@@ -412,6 +433,7 @@ class Renderer[S](RendererControls[S]):
           budget=dynamic_mesh_budget_bytes,
           peak=dynamic_mesh_peak,
           generated=generated,
+          append=append,
         )
         rot = np.asarray(scene.init_pose.rot, np.float64).reshape(-1, 3, 3)
         self._writable.bind_ray_floor(self._tables.ray_floor, np.cbrt(np.abs(np.linalg.det(rot))))
@@ -1391,7 +1413,9 @@ class Renderer[S](RendererControls[S]):
     old = self.scene
     scene = upload_lib.upload(host, self.device, binding=source.binding, options=source.options)  # type: ignore[arg-type]
     generated = _check_scene_inputs(scene, self._per_world_decl)
-    check_append_budget(scene.meshes, kept.geometry, self._mesh_budget, self._mesh_peak, generated)
+    append = check_append_budget(
+      scene.meshes, kept.geometry, self._mesh_budget, self._mesh_peak, generated, version=kept.version,
+    )
     old_first, new_first = old._first_merged_instance, scene._first_merged_instance  # noqa: SLF001
     instances = np.arange(old.ninstance)
     if old_first is not None and new_first is not None:
@@ -1399,7 +1423,7 @@ class Renderer[S](RendererControls[S]):
       instances[old_first:] += new_first - old_first
     self.close()
     _carry_textures(old, scene)
-    Renderer.__init__(self, scene, **construction)  # type: ignore[arg-type]
+    self._initialize(scene, append=append, **construction)  # type: ignore[arg-type]
     self._restore_state(kept, instances)
     self._mesh_frame = frame
     return {m: MeshId(i) for m, i in ids.items()}
@@ -1433,10 +1457,7 @@ class Renderer[S](RendererControls[S]):
     ]
 
   def _restore_state(self, kept: _KeptState, instances: np.ndarray) -> None:
-    """Restores each old instance's values to its new row. New instances keep their defaults."""
-    if self._writable is None:
-      raise RuntimeError("_restore_state: the scene has no writable meshes")
-    self._writable.restore(kept.geometry, kept.version)
+    """Restores cameras and per-world columns after constructing the final mesh registry."""
     self._refresh_round()
     if kept.camera_pose is not None and self._rig.free_pose is not None:
       self._rig.free_pose.assign(kept.camera_pose)
