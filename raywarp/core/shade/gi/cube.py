@@ -1601,6 +1601,11 @@ class CubeTexture:
     self.struct = cube
 
   @property
+  def texel_shape(self) -> tuple[int, int, int, int]:
+    """(depth, height, width, 4) of the staging texels and the texture of the slabs."""
+    return self._texel_shape
+
+  @property
   def nbytes(self) -> int:
     """Device memory of the textures and of the staging arrays still held."""
     walls_tex = 0 if self._shared_walls else 16 * math.prod(self._walls_shape[:3])

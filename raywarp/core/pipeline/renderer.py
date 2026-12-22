@@ -2830,6 +2830,7 @@ class Renderer[S](RendererControls[S]):
         nworld=self.nworld,
         per_world_fields=self.per_world_fields,
         gi_basis=self.settings.gi.basis,
+        fixed_worlds=bake_keys.camera_world_gi(self.context()),
       ):
         pre_changed = True
     if pre_changed:

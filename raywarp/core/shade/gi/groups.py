@@ -23,6 +23,12 @@ distance maps are shared by every group.
   nothing). A digest no group holds raises the sticky `overflow` flag, copied to pinned memory
   and read a frame later (`overflowed`): new inputs appear at run time, the worlds are randomised
   continuously, so the renderer re-bakes once as a relit volume (`baked.Baked`).
+
+Fixed worlds (`Groups(fixed_worlds=True)`): probes whose light reads each world's render camera
+(`bake_keys.camera_world_gi`) cannot share a group between worlds, whatever their inputs: group w
+is world w, for good (one page of maps per world: `volume.ProbeVolume.pages`). The digests then
+only tell which worlds' inputs changed since their page was baked (`mark_rows`, with the cameras'
+comparison and the frame's skipped worlds: each round's work table), never which worlds share.
 """
 
 from __future__ import annotations
@@ -76,6 +82,7 @@ DIR_QUANTUM: Final = 0.05
 
 type Digests[NWorld: IntVar] = wp.array[wp.uint32, [NWorld, 2]]
 type Ids[N: IntVar] = wp.array[wp.int32, [N]]
+type Flags[N: IntVar] = wp.array[int, [N]]
 
 
 @final
@@ -594,6 +601,97 @@ def assign(
   overflow[0] = wp.static(NEW_VARIANT)
 
 
+@wp.func
+def _differs(
+  # In:
+  a: wp.array2d[wp.uint32],
+  b: wp.array2d[wp.uint32],
+  i: int,
+  j: int,
+) -> bool:
+  """Whether digest row i of `a` differs from row j of `b`."""
+  return a[i, 0] != b[j, 0] or a[i, 1] != b[j, 1]
+
+
+@wp.kernel
+def mark_rows(
+  # In:
+  digests: wp.array2d[wp.uint32],
+  shared: wp.array2d[wp.uint32],
+  shared_baked: wp.array2d[wp.uint32],
+  camera: wp.array1d[wp.int32],
+  skip: wp.array1d[bool],
+  valid: wp.array1d[wp.int32],
+  group_digest: wp.array2d[wp.uint32],
+  # In / Out:
+  dirty: wp.array1d[wp.int32],
+  # Out:
+  work_gate: wp.array1d[int],
+  work_rep: wp.array1d[wp.int32],
+):
+  """Fixed worlds: world w's page runs this round when it holds no bake, or its inputs (`digests`
+  against the bake's `group_digest`), the inputs every world shares or its render camera 0
+  (`camera`, `camera_watch.compare_rows`) changed, or a change of a frame it was skipped in is still
+  pending (`dirty`); a skipped world (`skip`, a (1,) table: none) keeps its page and its pending
+  change for its next active frame."""
+  w = wp.tid()
+  changed = valid[w] == 0 or dirty[w] != 0 or camera[w] != 0 or _differs(digests, group_digest, w, w)
+  if _differs(shared, shared_baked, 0, 0):
+    changed = True
+  run = changed and not skip[wp.min(w, skip.shape[0] - 1)]
+  dirty[w] = wp.where(changed and not run, 1, 0)
+  work_gate[w] = wp.where(run, 1, 0)
+  work_rep[w] = wp.where(run, w, digests.shape[0])
+
+
+@wp.kernel
+def adopt_shared(
+  # In:
+  shared: wp.array2d[wp.uint32],
+  # Out:
+  shared_baked: wp.array2d[wp.uint32],
+):
+  """The shared inputs' digest the pages are baked with (after `mark_rows` read the change: the
+  worlds it skipped keep it pending)."""
+  shared_baked[0, 0] = shared[0, 0]
+  shared_baked[0, 1] = shared[0, 1]
+
+
+@wp.kernel
+def open_rows(
+  # In:
+  gate: wp.array1d[int],
+  # Out:
+  work_gate: wp.array1d[int],
+  work_rep: wp.array1d[wp.int32],
+):
+  """Fixed worlds: every world's page runs this round when the gate is set (a periodic or requested
+  update), none otherwise."""
+  w = wp.tid()
+  run = gate[0] != 0
+  work_gate[w] = wp.where(run, 1, 0)
+  work_rep[w] = wp.where(run, w, work_rep.shape[0])
+
+
+@wp.kernel
+def commit_rows(
+  # In:
+  digests: wp.array2d[wp.uint32],
+  work_gate: wp.array1d[int],
+  # Out:
+  group_digest: wp.array2d[wp.uint32],
+  valid: wp.array1d[wp.int32],
+  refreshes: wp.array1d[wp.int32],
+):
+  """Fixed worlds: the pages this round baked hold the inputs it read (counted in `refreshes`)."""
+  w = wp.tid()
+  if work_gate[w] != 0:
+    group_digest[w, 0] = digests[w, 0]
+    group_digest[w, 1] = digests[w, 1]
+    valid[w] = 1
+    refreshes[w] = refreshes[w] + 1
+
+
 type HostIds = np.ndarray[[int], np.dtype[np.int32]]
 type HostDigests = np.ndarray[[int, 2], np.dtype[np.uint32]]
 
@@ -622,23 +720,37 @@ class Groups:
 
   Attributes:
     ngroup: K, the stacked irradiance volumes.
-    tracked: the inputs can differ per world (digests are tracked every frame); False: one row
-      for every world, never re-checked (K = 1).
+    tracked: the inputs can differ per world and digests sort them into groups every frame;
+      False: one row for every world, never re-checked (K = 1), or fixed worlds.
+    fixed_worlds: group w is world w (K = nworld, see the module doc), whatever the inputs.
     world_group: (nworld,) group of each world ((1,) [0] untracked).
-    group_digest: (K, 2) the inputs digest of each group.
+    group_digest: (K, 2) the inputs digest of each group (fixed worlds: of the inputs world w's
+      page was baked with).
     rep: (K,) the lowest world of each group this frame (nworld: none; the probe rays read its
-      inputs).
+      inputs); fixed worlds: w.
     overflow: (1,) sticky: NEW_VARIANT (a world's inputs match no group) or SHARED_CHANGED (the
       inputs every world shares changed since the bake: `bake_shared`); `host_overflow` its
       pinned copy.
+    dirty, valid, refreshes: fixed worlds, (nworld,) per world: a change seen while it was
+      skipped (still to bake), its page holds a bake, the rounds that baked it (`commit_rows`).
+    work_gate, work_rep: fixed worlds, (nworld,) this round's table (`mark_rows`, `open_rows`):
+      world w's page runs (1) or not (0), and the world its rays read (w, or nworld: none). Row w
+      is page w's gate and representative (`groups.group_used` over one group).
   """
 
-  def __init__(self, nworld: int, *, digests: HostDigests | None, device: wp.Device) -> None:
-    """Groups of host `digests` (nworld, 2) (`digest`); None: untracked, one group."""
+  def __init__(self, nworld: int, *, digests: HostDigests | None, device: wp.Device, fixed_worlds: bool = False) -> None:
+    """Groups of host `digests` (nworld, 2) (`digest`); None: untracked, one group, or with
+    `fixed_worlds` one group per world."""
+    if fixed_worlds and digests is not None:
+      raise ValueError("fixed worlds are not grouped by their digests")
     self.nworld = nworld
     self.device = device
     self.tracked = digests is not None
-    if digests is None:
+    self.fixed_worlds = fixed_worlds
+    if fixed_worlds:
+      ids = np.arange(nworld, dtype=np.int32)
+      world_group, group_digest, rep = ids, np.zeros((nworld, 2), np.uint32), ids
+    elif digests is None:
       world_group, group_digest, rep = np.zeros(1, np.int32), np.zeros((1, 2), np.uint32), np.zeros(1, np.int32)
     else:
       world_group, group_digest, rep = classify(digests)
@@ -657,6 +769,13 @@ class Groups:
     self.shared_changed = wp.zeros(1, dtype=wp.int32, device=device)
     self.dyn_hyst = wp.full(1, DYNAMIC_HYST_MAX, dtype=float, device=device)
     self.dyn_drift = wp.zeros(1, dtype=float, device=device)
+    rows = nworld if fixed_worlds else 0
+    self.dirty = wp.zeros(rows, dtype=wp.int32, device=device)
+    self.valid = wp.zeros(rows, dtype=wp.int32, device=device)
+    self.refreshes = wp.zeros(rows, dtype=wp.int32, device=device)
+    self.work_gate = wp.zeros(rows, dtype=int, device=device)
+    self.work_rep = wp.full(rows, nworld, dtype=wp.int32, device=device)
+    self._rows_replay = Replay()
     self._prev_lights: wp.array[Light, [int]] | None = None
     self._prev_env = wp.zeros(3, dtype=float, device=device)
     # Whether a frame was checked (`track`): no pinned read before (periodic untracked volumes).
@@ -676,7 +795,55 @@ class Groups:
   def nbytes(self) -> int:
     """Device memory of the tables."""
     arrays = (self.world_group, self.group_digest, self.rep, self.digests)
-    return int(sum(a.capacity for a in arrays))
+    rows = (self.dirty, self.valid, self.refreshes, self.work_gate, self.work_rep)
+    return int(sum(a.capacity for a in (*arrays, *rows)))
+
+  def row(self, w: int) -> tuple[Flags[int], Ids[int]]:
+    """Fixed worlds: (gate, rep) of world w's page this round: row w of the work table, as the
+    one-group gate protocol of `group_used` reads it (views, no copy)."""
+    return self.work_gate[w : w + 1], self.work_rep[w : w + 1]
+
+  def open_rows(self, gate: Flags[int]) -> None:
+    """Fixed worlds: every world's page runs this round when `gate` is set (`open_rows`)."""
+    wp.launch(open_rows, dim=self.nworld, inputs=[gate], outputs=[self.work_gate, self.work_rep], device=self.device)
+
+  def mark_rows[NInstance: IntVar](
+    self, frame: Frame, skips: Skips[NInstance], *, camera: wp.array[wp.int32, [int]], skip: wp.array[bool, [int]]
+  ) -> None:
+    """Fixed worlds: this round's work table (`mark_rows`): the pages to bake again on this frame,
+    from the frame's digests (the per-world inputs, and the live shared ones; a replaced shared
+    table changes every world), the cameras' comparison `camera` (nworld,) and the skipped worlds
+    `skip`. Device launches (`Replay`), no host read."""
+    if self._rows_replay.run(frame, skips, lambda: self._row_launches(frame, skips)):
+      cur = {name: a.ptr for name, a in shared_inputs(frame) if name not in self._ignore_shared}
+      if cur != self._shared_arrays:
+        self._shared_arrays = cur
+        self.valid.zero_()
+    wp.launch(
+      mark_rows,
+      dim=self.nworld,
+      inputs=[self.digests, self.shared, self.shared_baked, camera, skip, self.valid, self.group_digest],
+      outputs=[self.dirty, self.work_gate, self.work_rep],
+      device=self.device,
+    )
+    wp.launch(adopt_shared, dim=1, inputs=[self.shared], outputs=[self.shared_baked], device=self.device)
+
+  def _row_launches[NInstance: IntVar](self, frame: Frame, skips: Skips[NInstance]) -> list[wp.Launch]:
+    """`mark_rows`' digest launches of `frame` (recorded, not run): the live shared inputs and every
+    world's, light positions in the bake's cells (`bake_shared`)."""
+    live = [(n, a) for n, a in shared_inputs(frame) if n in self._live]
+    out = _hash_launches(frame, live, 1, skips, self.shared, self._quantum)
+    return out + digest_launches(frame, self.nworld, skips, self.digests, self._quantum)
+
+  def commit_rows(self) -> None:
+    """Fixed worlds: the pages this round baked hold the frame's inputs (`commit_rows`)."""
+    wp.launch(
+      commit_rows,
+      dim=self.nworld,
+      inputs=[self.digests, self.work_gate],
+      outputs=[self.group_digest, self.valid, self.refreshes],
+      device=self.device,
+    )
 
   def bake_shared[NInstance: IntVar](
     self,

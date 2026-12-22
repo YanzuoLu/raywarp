@@ -7,7 +7,9 @@ those coordinates read (Camera: the pose; Window: the pose, the projection, the 
 view, the intrinsics, the lens coefficients and the resolution), compares the frame's cameras with
 it field by field (`compare`: exact equality, a world without a snapshot differs) into a gate
 flag, and writes the frame's cameras into it once the gated re-bake ran (`commit`): the probes are
-re-baked on the frame the camera changes, with no host read.
+re-baked on the frame the camera changes, with no host read. A volume of one page per world
+(`groups.Groups.fixed_worlds`) compares each world on its own (`compare_rows`) and takes the cameras
+of the worlds whose page was baked (`commit_rows`).
 """
 
 from __future__ import annotations
@@ -98,6 +100,26 @@ def _lens_differs(a: CameraState, b: CameraState) -> bool:
   return out
 
 
+@wp.func
+def _changed(
+  # Model:
+  cams: Cameras,
+  # In:
+  level: int,
+  states: wp.array1d[CameraState],
+  valid: wp.array1d[wp.int32],
+  w: int,
+) -> bool:
+  """Whether world w's render camera 0 differs from its snapshot in the fields `level` reads, or
+  it has none."""
+  now = camera_state(cams, w)
+  old = states[w]
+  changed = valid[w] == 0 or _pose_differs(now, old)
+  if level == PROJECTION and _lens_differs(now, old):
+    changed = True
+  return changed
+
+
 @wp.kernel
 def compare(
   # Model:
@@ -112,12 +134,7 @@ def compare(
   """Sets `dirty[0]` when world w's render camera 0 differs from its snapshot in the fields
   `level` reads (`POSE`, `PROJECTION`), or it has none (`dirty` zeroed before)."""
   w = wp.tid()
-  now = camera_state(cams, w)
-  old = states[w]
-  changed = valid[w] == 0 or _pose_differs(now, old)
-  if level == PROJECTION and _lens_differs(now, old):
-    changed = True
-  if changed:
+  if _changed(cams, level, states, valid, w):
     dirty[0] = 1
 
 
@@ -139,6 +156,39 @@ def commit(
     valid[w] = 1
 
 
+@wp.kernel
+def compare_rows(
+  # Model:
+  cams: Cameras,
+  # In:
+  level: int,
+  states: wp.array1d[CameraState],
+  valid: wp.array1d[wp.int32],
+  # Out:
+  changed: wp.array1d[wp.int32],
+):
+  """changed[w]: world w's render camera 0 differs from its snapshot (`compare`'s test)."""
+  w = wp.tid()
+  changed[w] = wp.where(_changed(cams, level, states, valid, w), 1, 0)
+
+
+@wp.kernel
+def commit_rows(
+  # Model:
+  cams: Cameras,
+  # In:
+  gates: wp.array1d[int],
+  # Out:
+  states: wp.array1d[CameraState],
+  valid: wp.array1d[wp.int32],
+):
+  """Writes world w's render camera 0 into its snapshot when gates[w] is set (its page baked)."""
+  w = wp.tid()
+  if gates[w] != 0:
+    states[w] = camera_state(cams, w)
+    valid[w] = 1
+
+
 class CameraWatch:
   """The per-world camera snapshots of a probe volume whose light reads the render camera, and the
   gate flag of this frame's comparison (`dirty`: a `volume.Gate`).
@@ -155,6 +205,8 @@ class CameraWatch:
     self.states = wp.zeros(nworld, dtype=CameraState, device=device)
     self.valid = wp.zeros(nworld, dtype=wp.int32, device=device)
     self.dirty = wp.zeros(1, dtype=int, device=device)
+    # Per world: the last `compare_rows`.
+    self.changed = wp.zeros(nworld, dtype=wp.int32, device=device)
     # Cold re-bakes the gate ran (one per changed frame; read by tests).
     self.rebakes = wp.zeros(1, dtype=int, device=device)
 
@@ -172,3 +224,15 @@ class CameraWatch:
     wp.launch(
       commit, dim=self.nworld, inputs=[cams, self.dirty, int(force)], outputs=[self.states, self.valid], device=self.device
     )
+
+  def compare_rows(self, cams: Cameras, level: int) -> wp.array[wp.int32, [int]]:
+    """Per world (nworld,): 1 when its render camera 0 differs from its snapshot in what `level`
+    reads (`compare_rows`); the array is the watch's own, rewritten by the next call."""
+    wp.launch(
+      compare_rows, dim=self.nworld, inputs=[cams, level, self.states, self.valid], outputs=[self.changed], device=self.device
+    )
+    return self.changed
+
+  def commit_rows(self, cams: Cameras, gates: wp.array[int, [int]]) -> None:
+    """Writes the frame's cameras into the snapshots of the worlds whose gate (nworld,) is set."""
+    wp.launch(commit_rows, dim=self.nworld, inputs=[cams, gates], outputs=[self.states, self.valid], device=self.device)

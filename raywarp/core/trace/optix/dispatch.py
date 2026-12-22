@@ -55,6 +55,7 @@ from raywarp.core.kernels.wf_common import (
   WavefrontChunk,
   WavefrontGeo,
 )
+from raywarp.core.pipeline import bake_keys
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.post.temporal.state import PrevCamera
@@ -179,7 +180,7 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
     return "none"
   if has_motion and s.aa.spp > 1:
     return "none"
-  if s.gi.basis:
+  if s.gi.basis or bake_keys.camera_world_gi(ctx):
     return "none"
   if not eff.unlit and s.reflections.enabled:
     if (
@@ -1084,7 +1085,8 @@ def can_use_sw_inline_fast(  # noqa: C901 (feature/output dispatch gate for inli
     + refraction + tinted shadows + LTC area lights).
 
   Complex features (VNDF reflections, local reflection probes, fog, soft `shadows.area_rays > 0`,
-  IES/textured/linked lights, ray-traced DoF, GI basis, deformables, bundle
+  IES/textured/linked lights, ray-traced DoF, GI basis, GI of several worlds whose probes read
+  their render camera (`bake_keys.camera_world_gi`: a page per world), deformables, bundle
   cameras, temporal history/TAA/SVGF, SSS, alpha cutout, world optics,
   `direct`/`indirect`/`shadow`/`motion` AOVs, or `nlight > 16`) fall through to `WavefrontRenderer`.
   """
@@ -1103,7 +1105,7 @@ def can_use_sw_inline_fast(  # noqa: C901 (feature/output dispatch gate for inli
     return False
   if s.aa.spp < 1 or ctx.camera_model not in (primary.PINHOLE, primary.DISTORTION):
     return False
-  if s.gi.basis or s.svgf_enabled():
+  if s.gi.basis or s.svgf_enabled() or bake_keys.camera_world_gi(ctx):
     return False
   if ctx.tables.surface_ext is not None:
     return False
@@ -1272,6 +1274,8 @@ def _optix_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of inline
     reasons.append("motion_multi_spp")
   if s.gi.basis:
     reasons.append("gi_basis")
+  if bake_keys.camera_world_gi(ctx):
+    reasons.append("camera_world_gi")
   if not eff.unlit and s.reflections.enabled:
     if s.reflections.mode != "dominant":
       reasons.append(f"reflections_mode ({s.reflections.mode})")
@@ -1433,6 +1437,8 @@ def _software_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of can
     reasons.append("bundle_camera")
   if s.gi.basis:
     reasons.append("gi_basis")
+  if bake_keys.camera_world_gi(ctx):
+    reasons.append("camera_world_gi")
   if s.svgf_enabled():
     reasons.append("svgf")
   if ctx.tables.surface_ext is not None:

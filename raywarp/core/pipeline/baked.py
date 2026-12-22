@@ -156,6 +156,8 @@ class Baked:
     self._probe_key_cache: tuple[int, object, object, tuple[object, ...]] | None = None
     # - `_camera_level_cache`: `bake_keys.camera_dependence` under the same invalidation.
     self._camera_level_cache: tuple[int, object, object, int] | None = None
+    # - `_fixed_cache`: `bake_keys.camera_world_gi` under the same invalidation.
+    self._fixed_cache: tuple[int, object, object, bool] | None = None
     # The render-camera snapshots of a volume whose probes read the camera (`_watch_camera`).
     self.camera_watch: camera_watch.CameraWatch | None = None
     self._static_gi_ok: bool = False
@@ -178,10 +180,15 @@ class Baked:
     nworld: int,
     per_world_fields: frozenset[str],
     gi_basis: bool,
+    fixed_worlds: bool,
   ) -> bool:
     """Prepares GI state for an explicit CUDA graph capture (`Renderer.capture`) so in-place
     `PerWorld` material/light mutations execute on device inside the graph instead of triggering
-    group overflow (`StaleBinding`). Returns True if an existing static volume was dropped."""
+    group overflow (`StaleBinding`). Returns True if an existing static volume was dropped.
+    `fixed_worlds` (`bake_keys.camera_world_gi`): one page per world, whose bakes follow every
+    change on the device already (`_fixed_probes`): nothing to prepare."""
+    if fixed_worlds:
+      return False
     has_gi_pw = any(gi_lib.gi_slot(name) for name in per_world_fields)
     if not has_gi_pw:
       return False
@@ -622,6 +629,104 @@ class Baked:
     self._camera_level_cache = (ctx.generation[0], ctx.settings, ctx.effective, level)
     return level
 
+  def _fixed_worlds(self, ctx: FrameContext) -> bool:
+    """`bake_keys.camera_world_gi(ctx)`, cached as `_cached_probe_key`."""
+    cached = self._fixed_cache
+    if cached is not None and cached[0] == ctx.generation[0] and cached[1] is ctx.settings and cached[2] is ctx.effective:
+      return cached[3]
+    fixed = bake_keys.camera_world_gi(ctx)
+    self._fixed_cache = (ctx.generation[0], ctx.settings, ctx.effective, fixed)
+    return fixed
+
+  def _fixed_probes(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, force: int) -> None:
+    """`probes` of a volume of one page per world (`bake_keys.camera_world_gi`): placed on the
+    first frame (`_place_fixed`); then GI's periodic updates of every page (`force`: that many
+    updates now, none on the placement's frame); then, before the frame shades, the pages whose
+    world's inputs or render camera 0 changed, or whose change a skipped frame left pending, baked
+    again, cold (`_watch_rows`: every page on the placement's frame). A change of `probe_key`
+    drops the volume first."""
+    self._reset_pending = False  # every change is seen on the device, reset or not
+    key = (self._cached_probe_key(ctx), _variable_opacity(ctx, frame), "fixed worlds")
+    if key != self.probes_built_for:
+      if self.gi is not None:
+        self.drop_probes(gi_lib.Reason.SETTINGS)
+        self.generation += 1
+      self.probes_built_for = key
+    placed = self.gi is None or self.schedule is None
+    if placed:
+      self._place_fixed(ctx, frame, backend)
+    vol, schedule = self.gi, self.schedule
+    assert vol is not None and schedule is not None
+    geo = self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
+    schedule.settings = ctx.settings.gi
+    self.grid_for(ctx, frame, backend)
+    inputs = self._probe_inputs(ctx, frame, geo, backend)
+    if force and not placed:
+      self.log.updates += force
+      schedule.update(inputs, force)
+    elif not placed:
+      schedule.step(inputs)
+    self._watch_rows(ctx, frame, inputs)
+
+  def _place_fixed(self, ctx: FrameContext, frame: Frame, backend: TraceBackend) -> None:
+    """Places a volume of one page per world (`shade.gi.groups.Groups(fixed_worlds=True)`) over
+    the static geometry as `_bake` places one, its pages laid out as a one-world volume's and baked
+    by the rows of `_watch_rows`; never read from or written to the bake cache
+    (`bake_keys.gi_key`)."""
+    if ctx.settings.gi.basis:
+      raise NotImplementedError(
+        "gi.basis with probes that read each world's render camera (Camera or Window coordinates in a node "
+        "graph) in several worlds needs a basis per world"
+      )
+    hidden = self._hidden(ctx, frame)
+    self._warn_moving_lights(ctx)
+    skips = self._skips
+    if skips is None:
+      raise RuntimeError("the digests' skips are prepared with the hidden instances (_hidden)")
+    dev = wp.get_device(ctx.scene.device)
+    groups = gi_lib.Groups(ctx.nworld, digests=None, device=dev, fixed_worlds=True)
+    see_host, see, walls_see = _see_through_split(ctx)
+    rays = backend.gi_tracer(ctx, frame)
+    if rays is None:
+      raise RuntimeError("Baked._place_fixed requires a Wavefront GiRays tracer from the trace backend")
+    geo = self._probe_geometry(ctx, frame, backend, traverse=False)
+    placement = rays.placement(geo.instance_color)
+    vol = _new_volume(ctx, _probe_grid(ctx, hidden, see, placement), groups)
+    vol.place(see, _emitters(frame, see_host), walls_see_through=walls_see, rays=placement)
+    self._last_spacing = float(np.min(vol.spacing))
+    self.log.bake(self._reason, cached=False)
+    self._reason = gi_lib.Reason.SETTINGS
+    live = frozenset(name.replace(".", "_") for name in (*ctx.scene.binding.slots(None), *ctx.per_world_fields))
+    groups.bake_shared(frame, live, skips, quantum=gi_groups.POSITION_QUANTUM * self._last_spacing)
+    self.gi = vol
+    self.generation += 1
+    self.grid_for(ctx, frame, backend)
+    self.schedule = gi_lib.Schedule(vol, ctx.settings.gi)
+    vol.prepare_rebake()
+    rays.prepare(vol.chunk * vol.nprobe * vol.rays)
+    self._static_gi_ok = False
+    self._static_gi_state = None
+
+  def _watch_rows(self, ctx: FrameContext, frame: Frame, inputs: gi_lib.ProbeInputs) -> None:
+    """Fixed worlds: this round's work table (`shade.gi.groups.Groups.mark_rows`: each world's
+    inputs and render camera 0 against those its page was baked with,
+    `camera_watch.CameraWatch.compare_rows`; a world the frame skips keeps its page and its change
+    for its next active frame), its pages baked again, cold, as a fresh bake of their world
+    (`ProbeVolume.rebake_rows`), then the inputs and cameras they read committed. Device work
+    only."""
+    vol = self.gi
+    assert vol is not None and self._skips is not None
+    groups = vol.groups
+    cams = ctx.camera_struct(frame)
+    watch = self.camera_watch
+    if watch is None or watch.nworld != ctx.nworld:
+      watch = self.camera_watch = camera_watch.CameraWatch(ctx.nworld, vol.device)
+    changed = watch.compare_rows(cams, self._camera_level(ctx))
+    groups.mark_rows(frame, self._skips, camera=changed, skip=ctx.tables.world_skip)
+    vol.rebake_rows(inputs, inputs.lights(), ctx.settings.gi.bake_updates)
+    watch.commit_rows(cams, groups.work_gate)
+    groups.commit_rows()
+
   def _cached_probe_key(self, ctx: FrameContext) -> tuple[object, ...]:
     """Caches `bake_keys.probe_key(ctx)` across unchanged frames (invalidates on any settings,
     effective-feature, or renderer generation change)."""
@@ -636,7 +741,11 @@ class Baked:
     """The frame's probe work: the GI bake on the first frame, then GI's periodic updates
     (`force`: that many updates now, none on the bake's frame). A change of `probe_key` drops the
     volume first (re-baked). A volume whose probes read the render camera through node graphs is
-    then baked again, cold, on the frame a world's render camera changes (`_watch_camera`)."""
+    then baked again, cold, on the frame a world's render camera changes (`_watch_camera`); with
+    several worlds, one page per world (`_fixed_probes`)."""
+    if self._fixed_worlds(ctx):
+      self._fixed_probes(ctx, frame, backend, force)
+      return
     vol, generation = self.gi, self.generation
     self._probes(ctx, frame, backend, force)
     self._watch_camera(ctx, frame, backend, baked=self.gi is not vol or self.generation != generation)

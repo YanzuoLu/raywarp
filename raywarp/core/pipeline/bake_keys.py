@@ -166,6 +166,14 @@ def camera_dependence(ctx: FrameContext) -> int:
   return max((program.camera_reads(m) for m in rows), default=camera_watch.NONE)
 
 
+def camera_world_gi(ctx: FrameContext) -> bool:
+  """Whether the GI volume keeps one page of maps per world (`shade.gi.groups.Groups.fixed_worlds`):
+  GI on, several worlds, and probes whose light reads a world's render camera 0
+  (`camera_dependence`). From the settings, the declarations and the graphs' reachable code only:
+  the cameras' values never change it."""
+  return ctx.effective.gi and ctx.nworld > 1 and camera_dependence(ctx) != camera_watch.NONE
+
+
 def graph_digest(scene: GpuScene) -> str:
   """A digest of the scene's node-graph tables (`GraphProgram.tables`; "" without graphs)."""
   if scene.graph is None:

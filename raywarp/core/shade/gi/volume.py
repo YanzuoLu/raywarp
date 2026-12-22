@@ -33,6 +33,7 @@ from raywarp.core.pipeline.platform.device import host_copy, launch_bands
 from raywarp.core.shade.gi import cube as cube_lib
 from raywarp.core.shade.gi import kernels
 from raywarp.core.shade.gi.atlas import Atlas
+from raywarp.core.shade.gi.atlas import layout as atlas_layout
 from raywarp.core.shade.gi.cube import FACES, MAX_TEXELS, SUBDIV, CubeTexture
 from raywarp.core.shade.gi.groups import Groups
 from raywarp.core.shade.gi.probes import DIST_TEXELS, IRR_TEXELS, GiExtras, Volume, attach, no_relight
@@ -419,6 +420,49 @@ def grid_counts(extent: Point, *, spacing: float, max_probes: int) -> tuple[tupl
 
 
 @final
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Page:
+  """Maps an update or a bake writes: the irradiance maps of the groups of `rep` (`struct`: a
+  `Volume` over them, with their atlas `atlas` and ambient cube `cube`), the counter whose value
+  rotates and seeds the update's rays, and which groups run (`groups.group_used`: group g when
+  the gate is open and rep[g] < nworld; its rays read world rep[g]), traced `chunk` at a time.
+
+  A volume's page holds every group (`ProbeVolume.page`), run by each operation's gate; a volume
+  of fixed worlds has one page per world (`ProbeVolume.pages`): its own maps, atlas, cube slabs and
+  counter, one group (its row 0) run by its own `gate`, both its row of the groups' work table
+  (`groups.Groups.row`).
+  """
+
+  struct: Volume
+  atlas: Atlas
+  cube: CubeTexture
+  updates: wp.array[int, [1]]
+  rep: wp.array[wp.int32, [int]]
+  nworld: int
+  chunk: int
+  gate: Gate | None = None
+
+  @property
+  def ngroup(self) -> int:
+    """Groups of the page."""
+    return self.rep.shape[0]
+
+
+def _copy_struct[S](s: S) -> S:
+  """Shallow copy of Warp struct `s`."""
+  out = type(s)()
+  for name, value in bake_cache.fields(s).items():
+    setattr(out, name, value)
+  return out
+
+
+def _available(device: wp.Device) -> int | None:
+  """Free memory of `device` [B] as reported (None: it does not report it)."""
+  free = int(device.free_memory)
+  return free if free > 0 else None
+
+
+@final
 class ProbeVolume:
   """Probe grid, maps, ray buffers and update state of a renderer (host side of the GI feature).
 
@@ -433,6 +477,11 @@ class ProbeVolume:
       display-relative values.
     device: where the maps and buffers live and the launches run.
     groups: the world -> group table (`groups.Groups`); None: one group shared by every world.
+
+  Fixed worlds (`groups.Groups.fixed_worlds`): one page of maps per world (`pages`), each laid out
+  as a one-world volume's (its six cube slabs, sharing the placement, the walls, the contact
+  occlusion and the distance maps) and baked on its own; the probe rays, the filters and the hits
+  of a bake run one page at a time over one page's scratch.
   """
 
   def __init__(
@@ -463,11 +512,16 @@ class ProbeVolume:
     self.device = device
     self.groups = groups if groups is not None else Groups(1, digests=None, device=device)
     self.ngroup = self.groups.ngroup
+    self.fixed = self.groups.fixed_worlds
+    # Groups of a page's maps (`Page`): every group, or one per world's page.
+    self._page_groups = 1 if self.fixed else self.ngroup
     # Budget ambient-cube subdivision for `FACES * nbasis` when `gi.basis=True` so `BasisVolume`
     # shares `vol.cube.walls` 1:1 without exceeding `MAX_TEXELS` or `MAX_SIDE`.
     self._basis_groups = basis_groups if basis_groups > 0 else (9 if settings.basis else 0)
-    # Groups traced per launch: their ray results fit RAY_BUDGET rays.
-    self.chunk = max(1, min(self.ngroup, RAY_BUDGET // max(self.nprobe * self.rays, 1)))
+    # Groups traced per launch: their ray results fit RAY_BUDGET rays (a page at a time).
+    self.chunk = max(1, min(self._page_groups, RAY_BUDGET // max(self.nprobe * self.rays, 1)))
+    # The pages of fixed worlds (`_link_pages`, once placed).
+    self.pages: tuple[Page, ...] = ()
     self.struct = self._volume(lo, step, normal_bias=settings.normal_bias, scale=scale)
     # Ray results of an update (one chunk of groups) and lazy 2-cascade filter buffers.
     self.ray_radiance: wp.array[wp.vec4, [int, int]] | None = None
@@ -517,64 +571,178 @@ class ProbeVolume:
     vol.scale = scale
     vol.nprobe = self.nprobe
     vol.world_group = self.groups.world_group
-    vol.irradiance = wp.zeros((self.ngroup * self.nprobe, IRR_TEXELS * IRR_TEXELS), dtype=wp.vec4h, device=dev)
     vol.distance = wp.zeros((self.nprobe, DIST_TEXELS * DIST_TEXELS), dtype=wp.vec2h, device=dev)
     vol.offset = wp.zeros(self.nprobe, dtype=wp.vec3, device=dev)
     vol.active = wp.ones(self.nprobe, dtype=wp.int32, device=dev)
-    self.irradiance_atlas = Atlas(self.ngroup * self.nprobe, IRR_TEXELS, 4, dev)
     self.distance_atlas = Atlas(self.nprobe, DIST_TEXELS, 2, dev)
-    attach(vol, self.irradiance_atlas, self.distance_atlas)
+    # The cube's slabs: every group's, or the six of a page (fixed worlds: a one-world volume's
+    # layout, world 0's page; the others' share its walls, `_link_pages`).
     self.cube = CubeTexture(
       tuple(lo.tolist()),
       tuple(step.tolist()),
       self.counts,
-      FACES * self.ngroup,
+      FACES * self._page_groups,
       dev,
       budget=MAX_TEXELS,
       cell=self.cell,
       passes=(CONTACT_PASSES, CONTACT_PASSES),
       slab_budget=FACES * self._basis_groups if self._basis_groups > 0 else None,
     )
+    if self.fixed:
+      self._check_pages(vol)
+    vol.irradiance = wp.zeros((self.ngroup * self.nprobe, IRR_TEXELS * IRR_TEXELS), dtype=wp.vec4h, device=dev)
+    self.irradiance_atlas = Atlas(self._page_groups * self.nprobe, IRR_TEXELS, 4, dev)
+    attach(vol, self.irradiance_atlas, self.distance_atlas)
     vol.cube = self.cube.struct
     vol.relight = no_relight(dev)
-    self._extras = GiExtras()
-    self._extras.ao = self.cube.ao
-    self._extras.has_ao = 1
-    texels = wp.zeros((1, 1, 1, 4), dtype=wp.float16, device=dev)
-    self._extras.basis_texture = bake_cache.register_texture(cube_lib.texture3d(texels, linear=True), "gi-basis:placeholder")
-    self._extras.basis_tiles = 1
-    self._extras.basis_weights = wp.zeros((1, 1), dtype=wp.vec3, device=dev)
-    self._extras.nbasis = 0
-    self._extras.basis_active = 0
+    self._extras = self._new_extras(self.cube)
     self._extras_buf: wp.array[GiExtras, [int]] = wp.array([self._extras], dtype=GiExtras, device=dev)
     vol.extras = self._extras_buf
+    if self.fixed:
+      # The fixed pages' storage: world w's maps are rows [w nprobe, (w + 1) nprobe) of the
+      # volume's, its atlas and counter its own (`_link_pages` adds the cubes once placed).
+      self._atlases = (self.irradiance_atlas, *(Atlas(self.nprobe, IRR_TEXELS, 4, dev) for _ in range(1, self.ngroup)))
+      self._page_updates = wp.zeros(self.ngroup, dtype=int, device=dev)
+      self._page_group = wp.zeros(1, dtype=wp.int32, device=dev)
     return vol
+
+  def _new_extras(self, cube: CubeTexture) -> GiExtras:
+    """The `GiExtras` of a page whose ambient cube is `cube`, without a basis."""
+    ex = GiExtras()
+    ex.ao = self.cube.ao
+    ex.has_ao = 1
+    ex.camera_texture = cube.struct.texture
+    ex.camera_tiles = cube.struct.tiles
+    texels = wp.zeros((1, 1, 1, 4), dtype=wp.float16, device=self.device)
+    ex.basis_texture = bake_cache.register_texture(cube_lib.texture3d(texels, linear=True), "gi-basis:placeholder")
+    ex.basis_tiles = 1
+    ex.basis_weights = wp.zeros((1, 1), dtype=wp.vec3, device=self.device)
+    ex.nbasis = 0
+    ex.basis_active = 0
+    return ex
+
+  def _check_pages(self, vol: Volume) -> None:
+    """Fixed worlds: raises MemoryError, before the pages are allocated, when the device's free
+    memory cannot hold them and a page's bake scratch (the least a bake needs: one page at a
+    time). A page holds its maps, its atlas (staging texels and texture), its cube slabs (staging
+    texels and texture: the six slabs of a one-world volume, `cube.layout`) and its counter."""
+    nirr = IRR_TEXELS * IRR_TEXELS
+    _tiles, width, height = atlas_layout(self.nprobe, IRR_TEXELS)
+    maps, atlas = self.nprobe * nirr * 8, 2 * width * height * 4 * 2
+    cube = 2 * math.prod(self.cube.texel_shape[:3]) * 8
+    page = maps + atlas + cube + 8
+    # The update's ray results, its 2-cascade buffers and a gated bake's kept hits.
+    scratch = self.nprobe * self.rays * (16 + 4) + 2 * maps + self.nprobe * self.rays * (12 + 6 + 4 + 8)
+    # The placement: distance maps and atlas, offsets, flags, walls and contact occlusion.
+    shared = vol.distance.capacity + vol.offset.capacity + vol.active.capacity + self.distance_atlas.nbytes
+    shared += self.cube.nbytes - cube
+    nworld = self.ngroup
+    resident = nworld * page + shared
+    available = _available(self.device)
+    # Allocated already: the placement and world 0's cube slabs.
+    need = resident - shared - cube + scratch
+    if available is not None and need > available:
+      raise MemoryError(
+        f"GI of {nworld} worlds whose probes read their render camera: {nworld} pages of {self.counts} probes, "
+        f"{self.cube.texel_shape[:3]} cube texels and {self._basis_groups} basis groups hold {resident} B "
+        f"({page} B a page, {shared} B shared) plus {scratch} B of bake scratch; {need} B are still to allocate "
+        f"and the device has {available} B free (a texture holds at most {MAX_TEXELS} texels, {cube_lib.MAX_SIDE} "
+        "a side): lower gi.max_probes or the number of worlds"
+      )
+
+  def page(self) -> Page:
+    """The volume's page: every group's maps (the groups as they are now)."""
+    g = self.groups
+    return Page(
+      struct=self.struct,
+      atlas=self.irradiance_atlas,
+      cube=self.cube,
+      updates=self.updates,
+      rep=g.rep,
+      nworld=g.nworld,
+      chunk=self.chunk,
+    )
+
+  def _runs(self, gate: Gate | None) -> list[tuple[Page, Gate]]:
+    """The pages an operation gated by `gate` (None: always) writes, each with its gate: the
+    volume's page; fixed worlds: every world's page, each gated by its row of the work table, which
+    the caller wrote for this round (`groups.Groups.open_rows`, `mark_rows`)."""
+    if not self.fixed:
+      return [(self.page(), self.always if gate is None else gate)]
+    if not self.pages:
+      raise RuntimeError("a volume of fixed worlds is placed (ProbeVolume.place) before its pages run")
+    return [(page, page.gate) for page in self.pages if page.gate is not None]
 
   def refresh(self, gate: Gate | None = None, *, passes: tuple[int, int] | None = None) -> None:
     """Copies the maps into the probe lookup's texture atlases, then resamples the groups that
     ran (`gate`: this update's gate, before the groups' ages count it; None: every used group)
-    into the ambient cube, dilated (after every blend or restore)."""
-    self.irradiance_atlas.refresh(self.struct.irradiance)
-    self.distance_atlas.refresh(self.struct.distance)
-    g = self.groups
-    c = self.cube.struct.counts
-    staging = self.cube.staging()
+    into the ambient cube, dilated (after every blend or restore); fixed worlds: every page (all
+    of them when the gate is set)."""
+    if self.fixed:
+      self.groups.open_rows(self.always if gate is None else gate)
+    for page, g in self._runs(gate):
+      self._refresh(page, g, passes=passes)
+
+  def _refresh(self, page: Page, gate: Gate, *, passes: tuple[int, int] | None = None) -> None:
+    """`refresh` of `page` (fixed worlds: the distance atlas is the placement's, `_link_pages`)."""
+    page.atlas.refresh(page.struct.irradiance)
+    if not self.fixed:
+      self.distance_atlas.refresh(self.struct.distance)
+    c = page.cube.struct.counts
+    staging = page.cube.staging()
     ao = self.cube.ao
-    gate = self.always if gate is None else gate
 
     def run(a: int, b: int) -> None:
       """The cube's texel rows [a, b) (row k * ny + j; each texel is written once: the bands'
       results are the single launch's)."""
       wp.launch(
         kernels.resample_cube,
-        dim=(self.ngroup, b - a, c[0]),
-        inputs=[self.struct, gate, g.rep, ao, g.nworld, a],
+        dim=(page.ngroup, b - a, c[0]),
+        inputs=[page.struct, gate, page.rep, ao, page.nworld, a],
         outputs=[staging],
         device=self.device,
       )
 
     launch_bands(wp.get_module(kernels.__name__), device=self.device, n=c[2] * c[1], launch=run, min_band=CUBE_ROW_BAND)
-    self.cube.finish((gate, g.rep, g.nworld), passes=passes)
+    page.cube.finish((gate, page.rep, page.nworld), passes=passes)
+
+  def _link_pages(self) -> None:
+    """Fixed worlds, once placed: each world's page over the volume's placement (`Page`): world
+    0's the volume's own cube, the others' six slabs sharing its walls and contact occlusion; the
+    lookups' `GiExtras`, an element per world."""
+    dev = self.device
+    lo, step = self.box[0].tolist(), self.spacing.tolist()
+    pages: list[Page] = []
+    extras: list[GiExtras] = []
+    for w in range(self.ngroup):
+      cube = self.cube
+      if w > 0:
+        cube = CubeTexture(
+          (lo[0], lo[1], lo[2]),
+          (step[0], step[1], step[2]),
+          self.counts,
+          FACES,
+          dev,
+          passes=self.cube.passes,
+          shared_walls=self.cube.struct,
+        )
+      atlas = self._atlases[w]
+      view = _copy_struct(self.struct)
+      view.irradiance = self.struct.irradiance[w * self.nprobe : (w + 1) * self.nprobe]
+      attach(view, atlas, self.distance_atlas)
+      view.world_group = self._page_group
+      view.cube = cube.struct
+      gate, rep = self.groups.row(w)
+      updates = self._page_updates[w : w + 1]
+      pages.append(Page(struct=view, atlas=atlas, cube=cube, updates=updates, rep=rep, nworld=self.ngroup, chunk=1, gate=gate))
+      extras.append(self._new_extras(cube))
+    self.pages = tuple(pages)
+    self._page_extras = extras
+    self._extras_buf = wp.array(extras, dtype=GiExtras, device=dev)
+    self.struct.extras = self._extras_buf
+    for page in self.pages:
+      page.struct.extras = self._extras_buf
+    self.distance_atlas.refresh(self.struct.distance)
 
   def attach_basis(self, basis: BasisVolume) -> None:
     """Binds `basis`'s ambient-cube slabs and per-world weights into `Volume.extras`."""
@@ -592,6 +760,8 @@ class ProbeVolume:
     vol = self.struct
     arrays = (vol.irradiance, vol.distance, vol.offset, vol.active, self.ray_radiance, self.ray_sky)
     atlases = self.irradiance_atlas.nbytes + self.distance_atlas.nbytes + self.cube.nbytes
+    if self.fixed:
+      atlases += sum(a.nbytes for a in self._atlases[1:]) + sum(p.cube.nbytes for p in self.pages[1:])
     relight = self.relight.nbytes if self.relight is not None else 0
     basis = self.basis.nbytes if self.basis is not None else 0
     return int(sum(a.capacity for a in arrays if a is not None)) + self.groups.nbytes + atlases + relight + basis
@@ -609,8 +779,9 @@ class ProbeVolume:
     """Persistent near/far 2-cascade filter staging buffers (allocated lazily once,
     freed by `release`)."""
     if self._near_buf is None or self._far_buf is None:
-      self._near_buf = wp.empty_like(self.struct.irradiance)
-      self._far_buf = wp.empty_like(self.struct.irradiance)
+      shape = (self._page_groups * self.nprobe, IRR_TEXELS * IRR_TEXELS)
+      self._near_buf = wp.empty(shape, dtype=wp.vec4h, device=self.device)
+      self._far_buf = wp.empty(shape, dtype=wp.vec4h, device=self.device)
     return self._near_buf, self._far_buf
 
   def prepare_update(self) -> None:
@@ -646,6 +817,15 @@ class ProbeVolume:
       "grid": np.asarray([self.target, self.cell]),
       "cube_texels": host_copy(self.cube.texels),
     } | {k: host_copy(a) for k, a in self._persistent().items()}
+
+  def page_state(self, w: int) -> dict[str, AnyHostArray]:
+    """Fixed worlds: world w's page as host arrays, as `state` holds a one-world volume's (its
+    maps, cube texels and counter, with the placement every page shares)."""
+    page = self.pages[w]
+    if page.cube.texels is None:
+      raise RuntimeError("the page's staging texels were released")
+    own = {"irradiance": page.struct.irradiance, "cube_texels": page.cube.texels, "updates": page.updates}
+    return self.state() | {k: host_copy(a) for k, a in own.items()}
 
   def restore(self, state: Mapping[str, AnyHostArray]) -> None:
     """Copies a `state` of a volume over the same box into this one (bit-identical); when
@@ -693,7 +873,8 @@ class ProbeVolume:
   ) -> None:
     """Relocation (at most RELOCATE_ITERATIONS moves), then classification (probes still inside
     geometry: inactive) (`_relocate`); the cube's walls, compact solids (`kernels.compact_solids`)
-    and contact occlusion (`_contact`); the static bake (`bake_static`), via Wavefront `rays`."""
+    and contact occlusion (`_contact`); the static bake (`bake_static`), via Wavefront `rays`;
+    fixed worlds: then the pages (`_link_pages`)."""
     self._relocate(see_through, rays)
     c = self.cube.struct.counts
     wall_array = self.cube.wall_array()
@@ -708,6 +889,8 @@ class ProbeVolume:
     self.cube.set_ao()
     self.struct.cube = self.cube.struct
     self.bake_static(see_through, rays)
+    if self.fixed:
+      self._link_pages()
 
   def _contact[NInstance: IntVar](
     self,
@@ -798,14 +981,16 @@ class ProbeVolume:
       device=dev,
     )
 
-  def directions(self, gate: Gate | None = None) -> None:
-    """This update's ray directions and lobe lists (`kernels.rotate_rays`, `kernels.lobe_rays`)."""
+  def directions(self, gate: Gate | None = None, *, page: Page | None = None) -> None:
+    """This update's ray directions and lobe lists (`kernels.rotate_rays`, `kernels.lobe_rays`),
+    by the counter of `page` (None: the volume's)."""
     gate = self.always if gate is None else gate
+    updates = self.updates if page is None else page.updates
     dev = self.device
     wp.launch(
       kernels.rotate_rays,
       dim=self.rays,
-      inputs=[self.rotations, self.updates, gate, self.rays],
+      inputs=[self.rotations, updates, gate, self.rays],
       outputs=[self.dirs],
       device=dev,
     )
@@ -822,21 +1007,28 @@ class ProbeVolume:
     """Resets irradiance maps, irradiance atlas, ambient cube texture, and update counter to
     their post-placement cold state so an in-place re-bake matches a fresh cold bake. With `gate`,
     only when its flag is set (the atlas and the cube's texture copy what they hold otherwise:
-    the maps and the cube's staging texels, unchanged)."""
+    the maps and the cube's staging texels, unchanged); fixed worlds: every page."""
+    if self.fixed:
+      self.groups.open_rows(self.always if gate is None else gate)
+    for page, g in self._runs(gate):
+      self._reset(page, None if gate is None and not self.fixed else g)
+
+  def _reset(self, page: Page, gate: Gate | None) -> None:
+    """`reset_irradiance` of `page` (`gate` None: unconditionally)."""
     cold = math.ceil(STATIC_RAYS / self.rays)
-    irradiance = self.struct.irradiance
-    staging = self.cube.staging()
+    irradiance = page.struct.irradiance
+    staging = page.cube.staging()
     if gate is None:
       irradiance.zero_()
       staging.zero_()
-      self.updates.fill_(cold)
+      page.updates.fill_(cold)
     else:
       dev = self.device
       wp.launch(kernels.clear_maps, dim=irradiance.shape, inputs=[gate], outputs=[irradiance], device=dev)
       wp.launch(kernels.clear_texels, dim=staging.shape[:3], inputs=[gate], outputs=[staging], device=dev)
-      wp.launch(kernels.restart, dim=1, inputs=[gate, cold], outputs=[self.updates], device=dev)
-    self.irradiance_atlas.refresh(irradiance)
-    self.cube.struct.texture.copy_from(staging)
+      wp.launch(kernels.restart, dim=1, inputs=[gate, cold], outputs=[page.updates], device=dev)
+    page.atlas.refresh(irradiance)
+    page.cube.struct.texture.copy_from(staging)
 
   def basis_lookup(self, gate: Gate, *, active: bool) -> None:
     """When `gate`'s flag is set, whether probe lookups (`probes.irradiance`) read the attached
@@ -850,6 +1042,8 @@ class ProbeVolume:
     self.prepare_update()
     if self.kept_hits is None:
       self.kept_hits = self._hits(self.chunk * self.nprobe)
+    for page in self.pages:
+      page.cube.staging()
 
   def update(
     self,
@@ -861,24 +1055,28 @@ class ProbeVolume:
     counted: bool = True,
   ) -> None:
     """One update of the groups that run (`groups.group_used`): trace the probe rays via
-    Wavefront `inputs.rays` one chunk of groups at a time, blend the maps."""
-    gate = self.always if gate is None else gate
-    self.directions(gate)
-    near_buf, far_buf = self.cascade_buffers()
-    for first_group in range(0, self.ngroup, self.chunk):
-      n = min(self.chunk, self.ngroup - first_group)
-      self._trace_chunk(inputs, lit, gate, first_group, n, self.no_hits)
-      self._cascade_filter_chunk(
-        near_buf,
-        far_buf,
-        first_group,
-        n,
-        hysteresis=step.hysteresis,
-        hysteresis_buf=step.hysteresis_buf,
-        gate=gate,
-      )
-    if counted:
-      self.count(gate)
+    Wavefront `inputs.rays` one chunk of groups at a time, blend the maps; fixed worlds: every
+    page (all of them when the gate is set)."""
+    if self.fixed:
+      self.groups.open_rows(self.always if gate is None else gate)
+    for page, g in self._runs(gate):
+      self.directions(g, page=page)
+      near_buf, far_buf = self.cascade_buffers()
+      for first_group in range(0, page.ngroup, page.chunk):
+        n = min(page.chunk, page.ngroup - first_group)
+        self._trace_chunk(inputs, lit, g, first_group, n, self.no_hits, page=page)
+        self._cascade_filter_chunk(
+          near_buf,
+          far_buf,
+          first_group,
+          n,
+          hysteresis=step.hysteresis,
+          hysteresis_buf=step.hysteresis_buf,
+          gate=g,
+          page=page,
+        )
+      if counted:
+        self._count(page, g)
 
   def bake(self, inputs: ProbeInputs, lit: Lights, updates: int, *, gate: Gate | None = None) -> None:
     """The initial bake: `updates` updates of every group, each adding a bounce (the maps
@@ -886,30 +1084,44 @@ class ProbeVolume:
     (`kernels.RayHits`); the others light the same hits again from the previous update's
     irradiance (`kernels.bounce_hits`), or with `inputs.retrace` trace the same rays again.
     `gate`: only when its flag is set, on the kept hits (`prepare_rebake`; every launch tests
-    it, as `count`)."""
+    it, as `count`); fixed worlds: every page (all of them when the gate is set)."""
+    if self.fixed:
+      self.groups.open_rows(self.always if gate is None else gate)
+    for page, g in self._runs(gate):
+      self._bake(page, g, inputs, lit, updates, kept=gate is not None or self.fixed)
+
+  def rebake_rows(self, inputs: ProbeInputs, lit: Lights, updates: int) -> None:
+    """Fixed worlds: the pages this round's work table runs (`groups.Groups.mark_rows`), each
+    reset and baked again as a fresh bake of its world (`reset_irradiance`, `bake`: `updates`
+    updates, on the kept hits); the others keep every byte."""
+    for page, g in self._runs(None):
+      self._reset(page, g)
+      self._bake(page, g, inputs, lit, updates, kept=True)
+
+  def _bake(self, page: Page, gate: Gate, inputs: ProbeInputs, lit: Lights, updates: int, *, kept: bool) -> None:
+    """`bake` of `page` (`kept`: on the kept hits, else on hits of its own)."""
     hits = self.no_hits
     if not inputs.retrace:
-      hits = self._hits(self.chunk * self.nprobe) if gate is None else self.kept_hits
+      hits = self.kept_hits if kept else self._hits(self.chunk * self.nprobe)
     assert hits is not None, "a gated bake needs prepare_rebake"
-    gate = self.always if gate is None else gate
-    self.directions(gate)
+    self.directions(gate, page=page)
     near_buf, far_buf = self.cascade_buffers()
-    inter_passes = (min(4, self.cube.passes[0]), min(4, self.cube.passes[1]))
-    for first_group in range(0, self.ngroup, self.chunk):
-      n = min(self.chunk, self.ngroup - first_group)
-      self._trace_chunk(inputs, lit, gate, first_group, n, hits)
-      self._cascade_filter_chunk(near_buf, far_buf, first_group, n, hysteresis=0.0, gate=gate)
+    inter_passes = (min(4, page.cube.passes[0]), min(4, page.cube.passes[1]))
+    for first_group in range(0, page.ngroup, page.chunk):
+      n = min(page.chunk, page.ngroup - first_group)
+      self._trace_chunk(inputs, lit, gate, first_group, n, hits, page=page)
+      self._cascade_filter_chunk(near_buf, far_buf, first_group, n, hysteresis=0.0, gate=gate, page=page)
       for b_idx in range(updates - 1):
-        self.refresh(gate, passes=inter_passes)
+        self._refresh(page, gate, passes=inter_passes)
         if inputs.retrace:
-          self._trace_chunk(inputs, lit, gate, first_group, n, hits)
+          self._trace_chunk(inputs, lit, gate, first_group, n, hits, page=page)
         else:
-          self._bounce_chunk(hits, gate, first_group, n)
+          self._bounce_chunk(hits, gate, first_group, n, page=page)
         if b_idx == updates - 2:
-          self._cascade_filter_chunk(near_buf, far_buf, first_group, n, hysteresis=0.0, gate=gate)
+          self._cascade_filter_chunk(near_buf, far_buf, first_group, n, hysteresis=0.0, gate=gate, page=page)
         else:
-          self._blend_chunk(first_group, n, 0.0, gate=gate)
-    self.count(gate)
+          self._blend_chunk(first_group, n, 0.0, gate=gate, page=page)
+    self._count(page, gate)
 
   def _cascade_filter_chunk(
     self,
@@ -920,14 +1132,15 @@ class ProbeVolume:
     *,
     hysteresis: float = 0.0,
     hysteresis_buf: wp.array[float, [1]] | None = None,
-    gate: Gate | None = None,
+    gate: Gate,
+    page: Page | None = None,
   ) -> None:
     """2-Cascade RC distance-split blend + far-field filter (`E = J_0 + beta_0 * E_1`) with
-    optional adaptive DDGI temporal hysteresis (`hysteresis > 0` or `hysteresis_buf`)."""
-    irradiance = self.struct.irradiance
+    optional adaptive DDGI temporal hysteresis (`hysteresis > 0` or `hysteresis_buf`), of the
+    groups of `page` (None: the volume's)."""
+    page = self.page() if page is None else page
+    irradiance = page.struct.irradiance
     nirr = IRR_TEXELS * IRR_TEXELS
-    g = self.groups
-    use_gate = self.always if gate is None else gate
     ray_radiance, ray_sky = self.ray_buffers()
 
     def run_split(a: int, b: int) -> None:
@@ -935,16 +1148,16 @@ class ProbeVolume:
         kernels.blend_irradiance_cascade,
         dim=(n, b - a, nirr),
         inputs=[
-          self.struct,
+          page.struct,
           ray_radiance,
           ray_sky,
           self.irradiance_lobes,
           self.portals,
           self.dirs,
-          self.updates,
-          use_gate,
-          g.rep,
-          g.nworld,
+          page.updates,
+          gate,
+          page.rep,
+          page.nworld,
           self.rays,
           first_group,
           a,
@@ -958,7 +1171,7 @@ class ProbeVolume:
       wp.launch(
         kernels.filter_irradiance_cascade_dev,
         dim=(n, self.nprobe, nirr),
-        inputs=[self.struct, near_buf, far_buf, use_gate, g.rep, hysteresis_buf, g.nworld, first_group],
+        inputs=[page.struct, near_buf, far_buf, gate, page.rep, hysteresis_buf, page.nworld, first_group],
         outputs=[irradiance],
         device=self.device,
       )
@@ -966,7 +1179,7 @@ class ProbeVolume:
       wp.launch(
         kernels.filter_irradiance_cascade,
         dim=(n, self.nprobe, nirr),
-        inputs=[self.struct, near_buf, far_buf, use_gate, g.rep, g.nworld, first_group, hysteresis],
+        inputs=[page.struct, near_buf, far_buf, gate, page.rep, page.nworld, first_group, hysteresis],
         outputs=[irradiance],
         device=self.device,
       )
@@ -989,43 +1202,58 @@ class ProbeVolume:
     first_group: int,
     n: int,
     hits: kernels.RayHits,
+    *,
+    page: Page | None = None,
   ) -> None:
-    """Traces the rays of groups [first_group, first_group + n) into the ray buffers (and `hits`
-    unless empty) via Wavefront `inputs.rays`."""
+    """Traces the rays of groups [first_group, first_group + n) of `page` (None: the volume's)
+    into the ray buffers (and `hits` unless empty) via Wavefront `inputs.rays`."""
+    page = self.page() if page is None else page
     if inputs.rays is None:
       raise RuntimeError("ProbeVolume._trace_chunk requires Wavefront ProbeInputs.rays")
     ray_radiance, ray_sky = self.ray_buffers()
-    g = self.groups
     q = kernels.ProbeLaunch()
-    q.dirs, q.updates, q.gate, q.rep, q.nworld = self.dirs, self.updates, gate, g.rep, g.nworld
+    q.dirs, q.updates, q.gate, q.rep, q.nworld = self.dirs, page.updates, gate, page.rep, page.nworld
     q.nray, q.spread = self.rays, math.sqrt(4.0 * math.pi / self.rays)
     q.first_group, q.first, q.nprobe = first_group, 0, self.nprobe
     q.ray_radiance, q.ray_sky, q.hits, q.portals = ray_radiance, ray_sky, hits, self.portals
     inputs.rays(q, n * self.rays * self.nprobe, lit, inputs.env)
 
-  def _bounce_chunk(self, hits: kernels.RayHits, gate: Gate, first_group: int, n: int) -> None:
-    """Lights the hits of groups [first_group, first_group + n) again (`kernels.bounce_hits`)."""
+  def _bounce_chunk(self, hits: kernels.RayHits, gate: Gate, first_group: int, n: int, *, page: Page | None = None) -> None:
+    """Lights the hits of groups [first_group, first_group + n) of `page` (None: the volume's)
+    again (`kernels.bounce_hits`)."""
+    page = self.page() if page is None else page
     ray_radiance, _ = self.ray_buffers()
-    g = self.groups
 
     def run(a: int, b: int) -> None:
       """The rays of probes [a, b)."""
       wp.launch(
         kernels.bounce_hits,
         dim=(n, b - a, self.rays),
-        inputs=[self.struct, self.dirs, hits, self.portals, self.updates, gate, g.rep, g.nworld, self.rays, first_group, a],
+        inputs=[
+          page.struct,
+          self.dirs,
+          hits,
+          self.portals,
+          page.updates,
+          gate,
+          page.rep,
+          page.nworld,
+          self.rays,
+          first_group,
+          a,
+        ],
         outputs=[ray_radiance],
         device=self.device,
       )
 
     self.bands(wp.get_module(kernels.__name__), run)
 
-  def _blend_chunk(self, first_group: int, n: int, hysteresis: float, *, gate: Gate) -> None:
-    """Blends the ray results of groups [first_group, first_group + n) into their irradiance
-    maps."""
-    irradiance = self.struct.irradiance
+  def _blend_chunk(self, first_group: int, n: int, hysteresis: float, *, gate: Gate, page: Page | None = None) -> None:
+    """Blends the ray results of groups [first_group, first_group + n) of `page` (None: the
+    volume's) into their irradiance maps."""
+    page = self.page() if page is None else page
+    irradiance = page.struct.irradiance
     nirr = IRR_TEXELS * IRR_TEXELS
-    g = self.groups
     ray_radiance, ray_sky = self.ray_buffers()
 
     def run(a: int, b: int) -> None:
@@ -1034,16 +1262,16 @@ class ProbeVolume:
         kernels.blend_irradiance,
         dim=(n, b - a, nirr),
         inputs=[
-          self.struct,
+          page.struct,
           ray_radiance,
           ray_sky,
           self.irradiance_lobes,
           self.portals,
           self.dirs,
-          self.updates,
+          page.updates,
           gate,
-          g.rep,
-          g.nworld,
+          page.rep,
+          page.nworld,
           self.rays,
           first_group,
           a,
@@ -1057,11 +1285,19 @@ class ProbeVolume:
 
   def count(self, gate: Gate) -> None:
     """Ends a gated update: the maps resampled (`refresh`), the update counted (the next one
-    uses the next rotation and seed). Every launch tests `gate`; the texture uploads (CUDA array
-    copies) run whatever it holds, so this may not go in a CUDA graph's conditional body (CUDA
-    rejects array copies there: the graph does not instantiate)."""
-    self.refresh(gate)
-    wp.launch(kernels.advance, dim=1, inputs=[gate, 1], outputs=[self.updates], device=self.device)
+    uses the next rotation and seed); fixed worlds: every page (all of them when the gate is set).
+    Every launch tests `gate`; the texture uploads (CUDA array copies) run whatever it holds, so
+    this may not go in a CUDA graph's conditional body (CUDA rejects array copies there: the graph
+    does not instantiate)."""
+    if self.fixed:
+      self.groups.open_rows(gate)
+    for page, g in self._runs(gate):
+      self._count(page, g)
+
+  def _count(self, page: Page, gate: Gate) -> None:
+    """`count` of `page`."""
+    self._refresh(page, gate)
+    wp.launch(kernels.advance, dim=1, inputs=[gate, 1], outputs=[page.updates], device=self.device)
 
 
 @final

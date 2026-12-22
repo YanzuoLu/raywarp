@@ -173,13 +173,17 @@ def _relit_wall_coords(
 
 @wp.struct
 class GiExtras:
-  """Auxiliary GI device tables stored behind a 1-element device array (`Volume.extras`) to keep
-  OptiX launch parameters compact.
+  """Auxiliary GI device tables stored behind a device array (`Volume.extras`) to keep OptiX
+  launch parameters compact: one element, or one per world for a volume of one page of maps per
+  world (`groups.Groups.fixed_worlds`: element w is world w's page, `table_row`).
 
   Attributes:
     ao: (nz, ny, nx, 8) uint8 directional contact occlusion per cube face (`cube.ao`), sampled
       along reflection vector `R` for macro specular occlusion.
     has_ao: 1 when `ao` holds valid directional occlusion data.
+    camera_texture: the ambient-cube texture of the page (`Volume.cube.texture` with one element;
+      a page's own six slabs, sharing `Volume.cube.walls`, with one per world).
+    camera_tiles: slabs per texture depth row of `camera_texture`.
     basis_texture: linear-filtered 3D texture of `nbasis` x 6 ambient-cube basis slabs sharing
       `Volume.cube.walls` (`gi/basis.py`).
     basis_tiles: slabs per texture depth row of `basis_texture`.
@@ -190,6 +194,8 @@ class GiExtras:
 
   ao: wp.array4d[wp.uint8]
   has_ao: int
+  camera_texture: wp.Texture3D
+  camera_tiles: int
   basis_texture: wp.Texture3D
   basis_tiles: int
   basis_weights: wp.array2d[wp.vec3]
@@ -205,6 +211,8 @@ def no_extras(device: wp.Device) -> wp.array[GiExtras, [int]]:
   texels = wp.zeros((1, 1, 1, 4), dtype=wp.float16, device=device)
   ex.basis_texture = bake_cache.register_texture(cube_lib.texture3d(texels, linear=True), "gi-basis:none")
   ex.basis_tiles = 1
+  ex.camera_texture = ex.basis_texture
+  ex.camera_tiles = 1
   ex.basis_weights = wp.zeros((1, 1), dtype=wp.vec3, device=device)
   ex.nbasis = 0
   ex.basis_active = 0
@@ -235,6 +243,10 @@ class Volume:
       tiles per atlas row.
     cube: the groups' irradiance resampled into ambient cubes (`cube.Cube`: what camera and
       reflection hits read).
+
+    A volume of one page per world (`groups.Groups.fixed_worlds`): world w's group is w and its
+    maps rows [w nprobe, (w + 1) nprobe); its atlas and cube slabs are its page's (`extras`
+    element w; `irradiance_atlas` and `cube` here: world 0's, whose walls every page shares).
     relight: the per-world tint of a relit volume (`RelightField`; `rows` 0: none).
   """
 
@@ -576,13 +588,20 @@ def irradiance(
   """(E / pi, sky visibility) at `point` of world `worldid` for the hemisphere around unit
   `normal` (the shading normal; `outward`: the geometric normal the lookup is offset along), from
   the ambient-cube texture (or linear basis slabs when active), times the world's tint (`relit`).
+  A volume of one page per world (`GiExtras`, an element per world) reads the slabs of the world's
+  page (its group 0), untinted.
 
   E / pi multiplies a Lambertian albedo directly (the split-sum diffuse ambient's units).
   """
-  if vol.extras.shape[0] > 0:
-    ex = vol.extras[0]
+  pages = vol.extras.shape[0]
+  if pages > 0:
+    ex = vol.extras[table_row(worldid, pages)]
     if ex.basis_active != 0 and vol.relight.rows == 0:
       return _basis_irradiance(vol.cube, vol.scale, ex, worldid, point, normal, outward)
+    if pages > 1:
+      c0, t, mask = cube_lib.svopp_prepare(vol.cube, point, outward)
+      page = cube_lib.ambient_from_texture(ex.camera_texture, ex.camera_tiles, vol.cube, 0, c0, t, mask, normal)
+      return _unscale(vol, page)
   group = vol.world_group[table_row(worldid, vol.world_group.shape[0])]
   e = _unscale(vol, cube_lib.ambient(vol.cube, group, point, normal, outward))
   k, d = relit_pair(vol, worldid, point, normal, outward)
