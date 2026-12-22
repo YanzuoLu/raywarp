@@ -2631,9 +2631,9 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     continuation: past an ordinary layer its compositing's (below the 8-bit floor or past
     `max_layers`: background along it, as the wavefront layers), past a false interface straight
     on, past a real one refracted with the 1 - F share of the exact unpolarized Fresnel reflectance
-    between the stack's indices, tinted by the face as a wavefront layer is (`Coverage.color`:
-    OpenPBR's surface transmittance at depth 0, white for a volume), totally reflected inside past
-    the critical angle; a camera path leaving a real interface also reflects F back inside. A
+    between the stack's indices, with surface tint on entry (`Coverage.color`: OpenPBR's surface
+    transmittance at depth 0, white for a volume) and no repeated tint on exit. Past the critical
+    angle it is totally reflected inside; a camera path leaving a real interface also reflects F back inside. A
     continuation through a transmission or a total internal reflection is marked so for the
     Light Path of the graphs it meets (`graph_ray`), one straight past a layer keeps its marks."""
     b = lay.in_base
@@ -2734,7 +2734,9 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
             ch.kind = kind | wp.static(KIND_BOUNCED) | rough
           else:
             fr = medium.fresnel_dielectric(cosi, ev.n1, ev.n2)
-            ch.beta = wp.cw_mul(beta, ev.cover.color) * (1.0 - fr)
+            if ev.enter:
+              beta = wp.cw_mul(beta, ev.cover.color)
+            ch.beta = beta * (1.0 - fr)
             ch.direction = wp.normalize(eta * direction + (eta * cosi - wp.sqrt(k2)) * n_if)
             ch.spread = spread + wp.abs(1.0 - eta) * alpha
             ch.cross = True
