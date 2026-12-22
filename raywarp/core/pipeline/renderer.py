@@ -1016,6 +1016,7 @@ class Renderer[S](RendererControls[S]):
     self._tables.grading.configure(self.settings, per_world=has_look_per_world)
     if not self._deferred_active():
       self._imaging = self._proxies = self._handoff = None
+      self._refresh_round()
       return
     if self._imaging is None:
       self._imaging = deferred.Imaging(self.device, self.nworld, list(self._rig.sizes))
@@ -1053,6 +1054,7 @@ class Renderer[S](RendererControls[S]):
       if self._proxies is None or self._proxies_sizes != ao_sizes:
         self._proxies = contact.ProxySet(self.scene, self.layout, self.nworld, ao_sizes)
         self._proxies_sizes = ao_sizes
+    self._refresh_round()
 
   def _configure_lut(self) -> None:
     """Syncs `settings.grading.lut`, `lut_strength`, and `lut_input_space` into the persistent
@@ -1297,6 +1299,7 @@ class Renderer[S](RendererControls[S]):
       self._changed()
       self._bind_tangents()
       self._backend.configure(self.context())
+    self._refresh_round()
     follows = sample == 0 and self._mesh_frame is not None and frame == self._mesh_frame + 1
     if sample == 0:
       self._mesh_frame = frame
@@ -1391,6 +1394,7 @@ class Renderer[S](RendererControls[S]):
       raise RuntimeError("_restore_state: the scene has no writable meshes")
     self._writable.update(kept.geometry, frame=0, sample=0)
     self._writable.version = kept.version + 1
+    self._refresh_round()
     if kept.camera_pose is not None and self._rig.free_pose is not None:
       self._rig.free_pose.assign(kept.camera_pose)
     for field, values in kept.overrides.items():
@@ -1434,6 +1438,16 @@ class Renderer[S](RendererControls[S]):
       tangents = self._writable.bind_tangents(layers[1])
       if tangents is not layers[1]:
         self._tables.layers = (layers[0], tangents, layers[2])
+
+  def _refresh_round(self) -> None:
+    """Keeps the contact AO's round flags of the writable meshes' rows (`ProxySet.refresh_meshes`),
+    outside a graph; without a proxy set they log no shape changes."""
+    if self._writable is None:
+      return
+    if self._proxies is None:
+      self._writable.stop_shapes()
+    else:
+      self._proxies.refresh_meshes(self._writable)
 
   def _upload_reset_mask(self, host_mask: np.ndarray[[int], np.dtype[np.bool_]]) -> wp.array[bool, [int]]:
     """Uploads a host `(nworld,)` bool mask into the reusable device reset mask buffer."""
