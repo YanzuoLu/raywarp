@@ -9,11 +9,14 @@ from typing import TYPE_CHECKING, Final, final
 import numpy as np
 import warp as wp
 
-from raywarp.core.pipeline.derive.materials import base_color_affine
+from raywarp.core.pipeline.derive.materials import base_color_affine, material_values
 from raywarp.core.pipeline.platform.device import host_copy
-from raywarp.core.pipeline.upload.optics import material_optics
+from raywarp.core.pipeline.upload.materials import white_tint
+from raywarp.core.pipeline.upload.optics import leaf_rows, material_optics
+from raywarp.formats.usd.prim_paths import under
 from raywarp.integrations.isaaclab import kernels
 from raywarp.integrations.isaaclab.session import check_device
+from raywarp.scene.model.shader_graph import LEAF_MATERIAL, check_leaf_materials, concatenate
 from raywarp.scene.model.tables import MaterialExtras
 
 if TYPE_CHECKING:
@@ -147,13 +150,24 @@ class MaterialLayout:
   # Volume glass (`pipeline/upload/optics.py`): its color is a static extinction a live glass color
   # does not reach (per-instance optics rows, not per-world material rows).
   volume: np.ndarray[[int], np.dtype[np.bool_]]
+  # Graph leaves' base rows (`upload.optics.leaf_rows`): the C rows hold their raw base color
+  # (`base`: the authored one; a base color write sets it as it is, `worlds/raw_base.py`), the
+  # tinted rows a live surface tint (`tint`: the authored transmission color; a glass color sets
+  # it, `PreparedColors.surface_tint`).
+  raw: np.ndarray[[int], np.dtype[np.bool_]]
+  tinted: np.ndarray[[int], np.dtype[np.bool_]]
+  base: np.ndarray[[int, 3], np.dtype[np.float32]]
+  tint: np.ndarray[[int, 3], np.dtype[np.float32]]
 
   @classmethod
   def prepare(cls, host: Scene, instance_paths: Sequence[Sequence[str]]) -> MaterialLayout:
     """Split material rows with distinct live addresses; keep textures and geometry shared.
 
-    Mutates `host` in place: `host.materials` gains the split rows and `host.instances.material`
-    points at them.
+    Mutates `host` in place: `host.materials` gains the split rows (with their textures and
+    graphs: a split row's graph is its source row's, its leaves on the same base rows) and
+    `host.instances.material` points at them. A graph leaf's base row an instance does not show
+    takes the addresses under its root's (its path under the root's material path, rebased like
+    it); one under no root keeps its authored values.
     """
     if any(len(row) != host.ninstance for row in instance_paths):
       raise ValueError("material addresses need one path per world and instance")
@@ -203,7 +217,15 @@ class MaterialLayout:
             appended = np.asarray(extra_mids, np.int32) if col == "tex_material" else arr[row_idx]
             arrays[col] = np.concatenate([arr, appended], axis=0)
           host.material_extras = MaterialExtras.from_arrays(arrays)
+      graph = host.graph
+      if graph is not None:
+        host.graph = concatenate(
+          {new: graph.material(old) for new, old in enumerate(indices) if graph.has_graph(old)}, len(indices)
+        )
+        check_leaf_materials(host.graph, host.materials.names)
+    _leaf_addresses(host, paths)
     volume = material_optics(host).volume
+    rows = leaf_rows(host, white_tint(host, volume))
     scale, bias = base_color_affine(host.materials, host.material_extras, volume)
     ts, tb = base_color_affine(host.materials, host.material_extras, volume, field="transmission_color")
     return cls(
@@ -213,22 +235,65 @@ class MaterialLayout:
       transmission_scale=ts.astype(np.float32),
       transmission_bias=tb.astype(np.float32),
       volume=volume,
+      raw=rows.raw,
+      tinted=rows.tinted,
+      base=np.asarray(host.materials.base_color, np.float32),
+      tint=material_values(host.materials, host.material_extras, "transmission_color").astype(np.float32),
     )
+
+
+def _leaf_addresses(host: Scene, paths: list[list[str]]) -> None:
+  """Gives each base row of a graph's live leaf without an address in a world (no instance shows
+  it there) its root's address there rebased to the row's material path, when that path is under
+  the root's (`MaterialLayout.prepare`)."""
+  graph = host.graph
+  if graph is None:
+    return
+  names = host.materials.names
+  for r in range(graph.nmaterial):
+    if not graph.has_graph(r):
+      continue
+    root = str(names[r])
+    for _, j in graph.live_leaves(r, graph.known_values(r)):
+      base = int(graph.leaves[j, LEAF_MATERIAL])
+      name = str(names[base])
+      if base == r or not under(name, root):
+        continue
+      for row in paths:
+        if row[r] and not row[base]:
+          row[base] = row[r].rstrip("/") + name[len(root.rstrip("/")) :]
 
 
 @final
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class PreparedColors:
-  """One device table for every camera, allocated only when a live color channel is prepared."""
+  """One device table for every camera, allocated only when a live color channel is prepared.
+
+  Attributes:
+    table: (nworld, nmaterial) the base colors, raw on the layout's C rows (`MaterialLayout.raw`:
+      the authored color and the scene's derived alpha).
+    surface_tint: (nworld, nmaterial) graph leaves' live surface tint, the authored transmission
+      color (`MaterialLayout.tint`); None: no glass color reaches a tinted row.
+  """
 
   table: ColorTable
+  surface_tint: wp.array[wp.vec3, [int, int]] | None = None
 
   @classmethod
   def create[S](cls, scene: GpuScene[S], layout: MaterialLayout) -> PreparedColors:
     """Prepare canonical color storage once; each camera borrows the same retained arrays."""
     rows = host_copy(scene.tables["material.base_color"])
-    values = np.broadcast_to(rows, (len(layout.paths), *rows.shape[1:]))
-    return cls(table=wp.array(np.ascontiguousarray(values), dtype=wp.vec4, device=scene.device))
+    values = np.broadcast_to(rows, (len(layout.paths), *rows.shape[1:])).copy()
+    raw = layout.raw[: values.shape[1]]
+    values[:, raw, :3] = layout.base[: values.shape[1]][raw]
+    return cls(table=wp.array(values, dtype=wp.vec4, device=scene.device))
+
+  def tinted[S](self, scene: GpuScene[S], layout: MaterialLayout) -> PreparedColors:
+    """These colors with the live surface tint table (once)."""
+    if self.surface_tint is not None:
+      return self
+    tint = np.broadcast_to(layout.tint, (len(layout.paths), *layout.tint.shape))
+    return dataclasses.replace(self, surface_tint=wp.array(np.ascontiguousarray(tint), dtype=wp.vec3, device=scene.device))
 
 
 @final
@@ -265,10 +330,18 @@ class MaterialWriter:
     glass = np.asarray([names[int(row)] == "glass_color" for row in targets.sources], bool)
     for row in np.unique(targets.sources[glass & layout.volume[target_columns]]):
       scene.report.approx("isaac.material.glass_color(volume glass: static extinction)", material_paths[int(row)])
-    scale = np.where(glass, layout.transmission_scale[target_columns], layout.scale[target_columns])
+    # A C row's base color is raw: a base color sets it as it is, a glass color not at all; a glass
+    # color sets a tinted row's surface tint as it is too.
+    raw = layout.raw[target_columns]
+    scale = np.where(glass, layout.transmission_scale[target_columns], np.where(raw, 1.0, layout.scale[target_columns]))
     bias = np.where(glass[:, None], layout.transmission_bias[target_columns], layout.bias[target_columns])
+    bias = np.where((raw & ~glass)[:, None], 0.0, bias)
+    mode = np.where(glass & raw, 0, kernels.WRITE_BASE) | np.where(glass & layout.tinted[target_columns], kernels.WRITE_TINT, 0)
+    self.tints = bool(np.any(mode & kernels.WRITE_TINT))
+    self._mode = wp.array(mode.astype(np.int32), dtype=wp.int32, device=device) if np.any(mode != kernels.WRITE_BASE) else None
     self._scale = wp.array(scale, dtype=float, device=device)
     self._bias = wp.array(bias, dtype=wp.vec3, device=device)
+    self._no_tint = wp.empty((1, 0), dtype=wp.vec3, device=device)
 
   def __call__(self, material_offsets: Offsets | None = None, env_ids: Rows | None = None) -> None:
     """Write offset+environment rows, or all rows, without readback, copies or pointer changes."""
@@ -279,14 +352,28 @@ class MaterialWriter:
     if write is None:
       return
     rows, envs = write
-    wp.launch(
-      kernels.scatter_colors,
-      (len(rows), len(envs), t.width),
-      inputs=[self._colors, rows, envs, t.start, t.pairs, self._scale, self._bias],
-      outputs=[prepared.table, t.dirty],
-      device=t.device,
-    )
+    if self._mode is None:
+      wp.launch(
+        kernels.scatter_colors,
+        (len(rows), len(envs), t.width),
+        inputs=[self._colors, rows, envs, t.start, t.pairs, self._scale, self._bias],
+        outputs=[prepared.table, t.dirty],
+        device=t.device,
+      )
+    else:
+      tint = prepared.surface_tint if prepared.surface_tint is not None else self._no_tint
+      wp.launch(
+        kernels.scatter_leaf_colors,
+        (len(rows), len(envs), t.width),
+        inputs=[self._colors, rows, envs, t.start, t.pairs, self._scale, self._bias, self._mode],
+        outputs=[prepared.table, tint, t.dirty],
+        device=t.device,
+      )
     t.finish()
+
+  def use(self, prepared: PreparedColors) -> None:
+    """Writes into `prepared` from now on (the same colors, with their surface tint)."""
+    self._prepared = prepared
 
   def close(self) -> None:
     """Stop writing (idempotent)."""

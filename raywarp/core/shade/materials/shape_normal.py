@@ -54,6 +54,28 @@ def face_viewer(
 
 @wp.func
 @device_generic
+def vertex_rgba[M: MaterialTables](
+  # Model:
+  mats: M,
+  # In:
+  hit: Hit,
+) -> wp.vec4:
+  """The vertex color (glTF COLOR_0, USD displayColor) of a mesh hit at its barycentrics, white
+  where the mesh has none."""
+  mesh = mats.mesh_adr[hit.mesh_id]
+  cadr = mesh.color
+  if cadr < 0:
+    return wp.vec4(1.0)
+  ci = mats.mesh_facecolor[mesh.face + hit.face_id]
+  return (
+    mats.mesh_color[cadr + ci[0]] * hit.bary_u
+    + mats.mesh_color[cadr + ci[1]] * hit.bary_v
+    + mats.mesh_color[cadr + ci[2]] * (1.0 - hit.bary_u - hit.bary_v)
+  )
+
+
+@wp.func
+@device_generic
 def vertex_color[M: MaterialTables](
   # Model:
   mats: M,
@@ -62,19 +84,12 @@ def vertex_color[M: MaterialTables](
   surface: Surface,
   enabled: bool,
 ) -> Surface:
-  """`surface` with its mesh's vertex color (glTF COLOR_0, USD displayColor) multiplied in.
+  """`surface` with its mesh's vertex color (`vertex_rgba`) multiplied in.
 
   Only where `enabled` (the instance's `ShadingFlag.VERTEX_COLOR`) and the mesh has colors.
   """
-  mesh = mats.mesh_adr[hit.mesh_id]
-  cadr = mesh.color
-  if cadr >= 0 and enabled:
-    ci = mats.mesh_facecolor[mesh.face + hit.face_id]
-    vc = (
-      mats.mesh_color[cadr + ci[0]] * hit.bary_u
-      + mats.mesh_color[cadr + ci[1]] * hit.bary_v
-      + mats.mesh_color[cadr + ci[2]] * (1.0 - hit.bary_u - hit.bary_v)
-    )
+  if enabled:
+    vc = vertex_rgba(mats, hit)
     surface.base_color = wp.cw_mul(surface.base_color, wp.vec3(vc[0], vc[1], vc[2]))
     surface.alpha = surface.alpha * vc[3]
   return surface
@@ -199,8 +214,13 @@ def primitive_curvature[G: GeometryFields](
 
 
 @specialize
-def make_shape_normal(f: Features, *, has_mesh: bool, has_primitive: bool):
-  """shape_normal(...) -> (surface, shading, side, lift, curvature): the shape's normal at a hit."""
+def make_shape_normal(f: Features, *, has_mesh: bool, has_primitive: bool, explicit: bool = False):
+  """shape_normal(...) -> (surface, shading, side, lift, curvature): the shape's normal at a hit.
+
+  `explicit`: shape_normal takes two more arguments, the material row `mat_id` and `own`, whose
+  vertex-color bit it reads (`evaluate.shading_bits`: the instance's where `own`); else it reads the
+  instance's.
+  """
   vertex_colors = f.vertex_colors and has_mesh
   vertex_normals = f.vertex_normals and has_mesh
   primitive_aa = f.specular_aa and has_primitive
@@ -210,7 +230,7 @@ def make_shape_normal(f: Features, *, has_mesh: bool, has_primitive: bool):
 
   @wp.func
   @device_generic
-  def shape_normal[G: GeometryFields, M: MaterialTables](
+  def material_shape_normal[G: GeometryFields, M: MaterialTables](
     # Model:
     geo: G,
     mats: M,
@@ -223,6 +243,8 @@ def make_shape_normal(f: Features, *, has_mesh: bool, has_primitive: bool):
     local_normal: wp.vec3,
     side: wp.float32,
     surface: Surface,
+    mat_id: wp.int32,
+    own: bool,
   ) -> tuple[Surface, wp.vec3, wp.float32, wp.vec3, wp.float32]:
     """(surface with vertex colors, shading normal, side, Hanika lift, curvature), shape frame
     (world units: a mesh's lift and curvature, read from its vertices, scaled by its instance's
@@ -243,7 +265,12 @@ def make_shape_normal(f: Features, *, has_mesh: bool, has_primitive: bool):
       if colors and on_triangle:
         # The instance's material multiplies its mesh's vertex colors in (`ShadingFlag.VERTEX_COLOR`
         # of its shading bits: the prepared material's, also under declared material selection).
-        colored = (batched(mats.instance_shading, worldid, hit.instance_id) & wp.static(int(ShadingFlag.VERTEX_COLOR))) != 0
+        bits = wp.int32(0)
+        if own:
+          bits = batched(mats.instance_shading, worldid, hit.instance_id)
+        elif mat_id >= 0 and mat_id < mats.material_shading.shape[0]:
+          bits = mats.material_shading[mat_id]
+        colored = (bits & wp.static(int(ShadingFlag.VERTEX_COLOR))) != 0
         surface = vertex_color(mats, hit, surface, colored)
     if wp.static(vertex_normals):
       # Meshes without normals (`MeshAdr.normal` -1) keep the flat face normal.
@@ -257,5 +284,27 @@ def make_shape_normal(f: Features, *, has_mesh: bool, has_primitive: bool):
       if not is_mesh:
         curvature = primitive_curvature(geo, worldid, hit.instance_id, gtype, local_normal)
     return surface, shading, side, lift, curvature
+
+  if explicit:
+    return material_shape_normal
+
+  @wp.func
+  @device_generic
+  def shape_normal[G: GeometryFields, M: MaterialTables](
+    # Model:
+    geo: G,
+    mats: M,
+    # In:
+    worldid: wp.int32,
+    hit: Hit,
+    gtype: wp.int32,
+    is_mesh: bool,
+    scale: wp.float32,
+    local_normal: wp.vec3,
+    side: wp.float32,
+    surface: Surface,
+  ) -> tuple[Surface, wp.vec3, wp.float32, wp.vec3, wp.float32]:
+    """`material_shape_normal` with the instance's vertex-color bit."""
+    return material_shape_normal(geo, mats, worldid, hit, gtype, is_mesh, scale, local_normal, side, surface, -1, True)
 
   return shape_normal

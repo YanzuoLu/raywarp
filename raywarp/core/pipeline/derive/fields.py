@@ -240,6 +240,8 @@ DERIVED: Final = (
     inverse_column=lambda i: i.peak_color,
   ),
 )
+# The user fields graph leaves and media read as they are (`DerivedTables.material_inputs`).
+RAW_INPUTS: Final = ("material.specular_weight", "material.specular_ior", "material.coat_weight", "material.coat_ior")
 # The live inputs (`Binding.live_inputs`): simulator tables, never declared.
 LIVE_INPUTS: Final = ("material.shininess",)
 # The roughness of the materials that leave it unset, from the live shininess (module docstring).
@@ -373,6 +375,11 @@ class DerivedTables:
       scene.derive_inputs if self.select_shading else dataclasses.replace(scene.derive_inputs, shading=np.empty(0, np.int32))
     )
     self.specular_weight = False
+    # The user fields kernels read as they are (`material_inputs`), and whether graph leaves read
+    # the roughness before a coat (`DeriveInputs.base_roughness`; its device row once made).
+    self.raw_inputs: tuple[str, ...] = ()
+    self.base_roughness = False
+    self._base_roughness: AnyDeviceArray | None = None
     self.tables = scene.tables
     self.device = scene.device
     lit = "material.emission_luminance" in declared
@@ -436,11 +443,25 @@ class DerivedTables:
     return self._scene[field]
 
   def material_inputs(self) -> Mapping[str, AnyDeviceArray]:
-    """The derived slots' extra kernel inputs: "material.specular_weight" (the declared table,
-    else the scene's one row) while the build shades with it (`specular_weight`), else none."""
-    if self.specular_weight:
-      return {"material.specular_weight": self._input("material.specular_weight")}
-    return {}
+    """The derived slots' extra kernel inputs, each the declared table, else the scene's one row:
+    "material.specular_weight" while the build shades with it (`specular_weight`), the user
+    fields graph leaves and media read as they are (`raw_inputs`: `evaluate.resolve_optics`,
+    `medium.row_ior`), and "material.base_roughness" while graph leaves read it (the one row of
+    `DeriveInputs.base_roughness`); else none."""
+    names = (*(("material.specular_weight",) if self.specular_weight else ()), *self.raw_inputs)
+    inputs = {name: self._input(name) for name in dict.fromkeys(names)}
+    if self.base_roughness:
+      inputs["material.base_roughness"] = self._base_row()
+    return inputs
+
+  def _base_row(self) -> AnyDeviceArray:
+    """The (1, nmat) roughness before a coat (`DeriveInputs.base_roughness`): the coat
+    roughening's static column where its slot is derived, else uploaded once."""
+    if self._base_roughness is None:
+      static = self._static.get("material.specular_roughness")
+      column = static[-1] if static is not None else wp.array(self.inputs.base_roughness, dtype=float, device=self.device)
+      self._base_roughness = column.reshape((1, column.shape[0]))
+    return self._base_roughness
 
   def ranges(self) -> list[Range]:
     """The range of each declared field's user table: what the validation checks

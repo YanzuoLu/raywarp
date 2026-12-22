@@ -59,12 +59,16 @@ from raywarp.core.kernels.surface import coat_emission
 from raywarp.core.kernels.wf_common import (
   AOV_TRANSPARENT_EPS,
   CAM_DISTORTION,
+  LAYER_KIND_SHIFT,
   THIN_TINTED_SHADOWS,
   WF_MODULE_OPTIONS,
   _finite_shadow_ray,
   _wf_blend_smooth,
   _wf_layer_count,
   _wf_smooth_exit_normal,
+  kind_flags,
+  layer_kind_flags,
+  layer_ray_kind,
   warp_atomic_alloc,
 )
 from raywarp.core.post.grading import color as grading_color
@@ -77,6 +81,7 @@ from raywarp.core.shade.lights import ranking as light_ranking
 from raywarp.core.shade.lights import visible as visible_lights
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials import brdf, material, texture
+from raywarp.core.shade.materials import graph as graph_lib
 from raywarp.core.shade.materials.evaluate import make_eval_surface
 from raywarp.core.shade.materials.material import LayeredMaterials, Lobes
 from raywarp.core.shade.materials.octahedral import pack_unit, unpack_unit
@@ -1628,10 +1633,16 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
   *,
   textures: bool = True,
   aniso: bool = False,
+  graph: bool = False,
 ) -> wp.Kernel:
   """Cached factory for Pass 1 (`sw_fast_pbr_refl*`): 3-variant uber specialization (`notex` /
   `tex` / `tex_aniso`) with hoisted 13-float `_SwLtcBase`, runtime LightGrid + `light_cap` up to 8,
-  hard/soft shadow split, and compacted reflection queue emission."""
+  hard/soft shadow split, and compacted reflection queue emission.
+
+  `graph` (textured only): materials may have node graphs (`shade/materials/graph.py`); a hit
+  evaluates its root's graph in the scratch lane of its slot (`graph.lane_of`: launches of at most
+  one scratch block of slots) and shades each leaf, summing w x (emission + direct + ambient); a
+  single leaf keeps its reflection rays, scaled by its weight."""
   _record_sw_fast_compile()
   use_aniso = textures and aniso
   if textures and not use_aniso:
@@ -1640,6 +1651,10 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     k_name = "sw_fast_pbr_refl_aniso"
   else:
     k_name = "sw_fast_pbr_refl_notex"
+  if graph:
+    if not textures:
+      raise ValueError("sw_fast_pbr_refl: node graphs need the textured variant")
+    k_name += "_graph"
 
   f, shapes, use_ordered = _sw_rich_features(textures=textures, glass=False, aniso=use_aniso)
   closest, any_hit = _sw_make_trace_pair(shapes=shapes, use_ordered=use_ordered, lean_shared=False)
@@ -1659,6 +1674,9 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
   relative_emission = material.make_relative_emission(f)
   display_fn = make_display(graded=False)
   mod_opts = _sw_fast_module_options()
+  begin_hit = graph_lib.make_begin_hit(f) if graph else None
+  leaf_surface = graph_lib.make_leaf_surface(f) if graph else None
+  leaf_aovs = graph_lib.make_leaf_aovs(f) if graph else None
 
   @wp.func
   @concrete(geo=FastSwGeo)
@@ -1814,6 +1832,146 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     translucent=False,
   )
 
+  @wp.func(inline=True)
+  @concrete(geo=FastSwGeo)
+  def _lit_terms(
+    geo: SoftwareGeometry,
+    lit: Lights,
+    cams: Cameras,
+    env: EnvironmentArrays,
+    disp: FastSwDispatch,
+    worldid: int,
+    surf: material.Surface,
+    lobes: Lobes,
+    rad_in: wp.vec3,
+    point: wp.vec3,
+    normal: wp.vec3,
+    view: wp.vec3,
+    nov: float,
+    world_exp: float,
+    head_dir: wp.vec3,
+    sh_seed: int,
+    sh_stream: int,
+    px: int,
+    py: int,
+    cone: float,
+    hit_dist: float,
+    adr: int,
+    prim_spread: float,
+    use_soft_sh: bool,
+    is_multi: bool,
+    write_soft: bool,
+  ) -> tuple[wp.vec3, wp.vec3, wp.vec3, wp.vec3, float, wp.vec3, float, wp.vec3, wp.vec3]:
+    """`rad_in` plus the direct and ambient light a primary hit reflects, and its reflection
+    request: (radiance, unoccluded base reflection, base weight, base direction, base cone spread,
+    coat direction, coat spread, unoccluded coat reflection, coat weight)."""
+    p = env.params
+    rad = rad_in
+    if use_soft_sh or ((not is_multi) and disp.soft_filter != 0):
+      tframe_s = _sw_soft_tframe(cams, disp, worldid) if ((not is_multi) and disp.soft_filter != 0) else 0
+      rad += _eval_direct_soft(
+        geo,
+        lit,
+        cams,
+        env,
+        disp,
+        worldid,
+        lobes,
+        point,
+        normal,
+        surf.origin,
+        view,
+        nov,
+        world_exp,
+        head_dir,
+        sh_seed,
+        sh_stream,
+        px,
+        py,
+        tframe_s,
+        cone,
+        hit_dist,
+        adr,
+        write_soft,
+      )
+    else:
+      rad += _eval_direct_hard(
+        geo, lit, env, worldid, lobes, point, normal, surf.origin, view, nov, world_exp, head_dir
+      )
+
+    ao_micro = surf.occlusion
+    mbao = (p.lighting_flags & wp.static(kernel_structs.FLAG_MULTI_BOUNCE_AO)) != 0 and ao_micro < 0.9999
+    fill, irradiance, probes, _sky0 = diffuse_ambient(
+      env, worldid, point, surf.ambient_normal, surf.outward, wp.where(mbao, 1.0, ao_micro)
+    )
+    if mbao:
+      irradiance = wp.cw_mul(irradiance, ambient.multi_bounce_ao(ao_micro, lobes.diffuse_color))
+    specular, unoccluded = lobe_ambient(
+      env,
+      worldid,
+      point,
+      normal,
+      surf.outward,
+      view,
+      nov,
+      lobes.alpha,
+      lobes.perceptual_roughness,
+      fill,
+      probes,
+      ao_micro,
+      prim_spread,
+    )
+    bw, bdir, bspr = prepare_dominant(p, lobes, surf.outward, normal, view, prim_spread, 0, 0)
+    if bw > 0.0:
+      bw = refl_fade.smooth_reflection_weight(
+        bw,
+        lobes.perceptual_roughness,
+        p.reflection_max_roughness,
+        p.reflection_fade_roughness,
+        wp.dot(bdir, surf.outward),
+      )
+    bshown = float(0.0)
+    if bw > 0.0:
+      bshown = ambient.specular_occlusion(nov, ao_micro, lobes.alpha) * bw
+      specular = specular * (1.0 - bw)
+    h_base = float(1.0)
+    if (lobes.bits & wp.static(toggles.SCENE_HORIZON_FADE)) != 0:
+      h_base = ambient.horizon_fade(view, normal, surf.outward)
+      specular = specular * h_base
+    base = base_ambient(lobes, nov, irradiance, specular)
+    base_spec_gain = wp.cw_mul(lobes.spec_albedo, lobes.energy_comp) * (bshown * h_base)
+
+    indirect = base
+    base_weight = base_spec_gain if bw > 0.0 else wp.vec3(0.0)
+    coat_dir = wp.vec3(0.0)
+    coat_spread = float(0.0)
+    coat_open = wp.vec3(0.0)
+    coat_weight = wp.vec3(0.0)
+    if (lobes.bits & wp.static(toggles.CLASS_COAT | toggles.CLASS_LAYERS)) != 0:
+      cw = float(0.0)
+      if (lobes.bits & wp.static(toggles.CLASS_COAT)) != 0 and lobes.coat > 0.0:
+        cn = lobes.coat_normal if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0 else normal
+        cw, cdir, cspr = reflections.prepare_coat_ray(p, lobes, surf.outward, cn, view, prim_spread)
+        if cw > 0.0:
+          cw = refl_fade.smooth_reflection_weight(
+            cw,
+            lobes.coat_roughness,
+            p.reflection_max_roughness,
+            p.reflection_fade_roughness,
+            wp.dot(cdir, surf.outward),
+          )
+        if cw > 0.0:
+          coat_dir = cdir
+          coat_spread = cspr
+      indirect, b_wt, c_open, c_wt = deferred_layered(
+        env, worldid, lobes, surf, point, normal, view, nov, fill, probes, prim_spread, base, base_spec_gain, cw
+      )
+      base_weight = b_wt if bw > 0.0 else wp.vec3(0.0)
+      coat_open = c_open
+      coat_weight = c_wt if cw > 0.0 else wp.vec3(0.0)
+    rad += indirect
+    return rad, unoccluded, base_weight, bdir, bspr, coat_dir, coat_spread, coat_open, coat_weight
+
   @wp.kernel(
     name=k_name,
     module="unique",
@@ -1920,13 +2078,37 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
           else:
             pt_a = origin + direction * hit.dist
             cn_a = prim_width + prim_spread * hit.dist
-            sf_a, nm_a = eval_surface(geo, mats, worldid, hit, pt_a, direction, cn_a)
-            em_a = emission_radiance(
-              sf_a.emissive, exposure_at(env.exposure, worldid), relative_emission(p.relative_emission, sf_a)
-            )
-            _write_rich_surface_aovs(
-              out, worldid, adr, sf_a.base_color, nm_a, sf_a.perceptual_roughness, sf_a.metallic, em_a
-            )
+            if wp.static(graph):
+              lane_a = graph_lib.lane_of(slot, mats.graph_scratch)
+              mat_a, nleaf_a, ctx_a = begin_hit(  # pyrefly: ignore[not-callable]
+                geo, mats, cams, out, worldid, hit, pt_a, direction, cn_a, pix.camid, wp.static(graph_lib.RAY_CAMERA), lane_a
+              )
+              bc_a, nm_a, ro_a, me_a, em_a = leaf_aovs(  # pyrefly: ignore[not-callable]
+                geo,
+                mats,
+                worldid,
+                hit,
+                pt_a,
+                direction,
+                cn_a,
+                mat_a,
+                nleaf_a,
+                ctx_a,
+                lane_a,
+                exposure_at(env.exposure, worldid),
+                p.relative_emission,
+                env.dfg_lut,
+                False,
+              )
+              _write_rich_surface_aovs(out, worldid, adr, bc_a, nm_a, ro_a, me_a, em_a)
+            else:
+              sf_a, nm_a = eval_surface(geo, mats, worldid, hit, pt_a, direction, cn_a)
+              em_a = emission_radiance(
+                sf_a.emissive, exposure_at(env.exposure, worldid), relative_emission(p.relative_emission, sf_a)
+              )
+              _write_rich_surface_aovs(
+                out, worldid, adr, sf_a.base_color, nm_a, sf_a.perceptual_roughness, sf_a.metallic, em_a
+              )
         return
 
     if lit.nvisible > 0:
@@ -1998,34 +2180,119 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     # Primary hit shading.
     point = origin + direction * hit.dist
     cone = prim_width + prim_spread * hit.dist
-    surf, normal = eval_surface(geo, mats, worldid, hit, point, direction, cone)
-    view = -direction
-    nov = wp.max(wp.dot(normal, view), 1.0e-4)
-    lobes = shading_lobes(env.dfg_lut, surf, nov)
-    world_exp = exposure_at(env.exposure, worldid)
+    if wp.static(graph):
+      # Each leaf of the hit's graph: w x (emission + direct + ambient); one live leaf keeps its
+      # reflection request (scaled by its weight), several have none (`continuation_mode`).
+      lane = graph_lib.lane_of(slot, mats.graph_scratch)
+      mat_id, nleaf, gctx = begin_hit(  # pyrefly: ignore[not-callable]
+        geo, mats, cams, out, worldid, hit, point, direction, cone, pix.camid, wp.static(graph_lib.RAY_CAMERA), lane
+      )
+      nlive, _first = graph_lib.live_leaves(mats.graph, mat_id, lane, mats.graph_scratch)
+      single = nlive == 1
+      view = -direction
+      world_exp = exposure_at(env.exposure, worldid)
+      want_color = out_on(out.bits, wp.static(OUT_ANY_COLOR))
+      aovs = graph_lib.LeafAovs()
+      rad = wp.vec3(0.0)
+      q_origin = point
+      normal = wp.vec3(0.0)
+      unoccluded = wp.vec3(0.0)
+      base_weight = wp.vec3(0.0)
+      bdir = wp.vec3(0.0)
+      bspr = float(0.0)
+      coat_dir = wp.vec3(0.0)
+      coat_spread = float(0.0)
+      coat_open = wp.vec3(0.0)
+      coat_weight = wp.vec3(0.0)
+      for ordinal in range(nleaf):
+        _leaf, _base, w, surf, l_normal = leaf_surface(  # pyrefly: ignore[not-callable]
+          geo, mats, worldid, hit, point, direction, cone, mat_id, ordinal, gctx, lane, mats.graph_scratch
+        )
+        if w <= 0.0:
+          continue
+        nov = wp.max(wp.dot(l_normal, view), 1.0e-4)
+        lobes = shading_lobes(env.dfg_lut, surf, nov)
+        emissive_val = surf.emissive
+        if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
+          emissive_val = coat_emission(lobes, emissive_val)
+        emitted = emission_radiance(emissive_val, world_exp, relative_emission(p.relative_emission, surf))
+        aovs = graph_lib.add_leaf_aovs(
+          aovs, w, surf.base_color, l_normal, surf.perceptual_roughness, surf.metallic, emitted
+        )
+        if want_color:
+          l_rad, l_unocc, l_bw, l_bdir, l_bspr, l_cdir, l_cspr, l_copen, l_cw = _lit_terms(
+            geo,
+            lit,
+            cams,
+            env,
+            disp,
+            worldid,
+            surf,
+            lobes,
+            emitted,
+            point,
+            l_normal,
+            view,
+            nov,
+            world_exp,
+            head_dir,
+            sh_seed,
+            sh_stream,
+            pix.px,
+            pix.py,
+            cone,
+            hit.dist,
+            adr,
+            prim_spread,
+            use_soft_sh,
+            is_multi,
+            (not is_multi) and single,
+          )
+          rad += l_rad * w
+          if single:
+            q_origin = surf.origin
+            normal = l_normal
+            unoccluded = l_unocc
+            base_weight = l_bw * w
+            bdir = l_bdir
+            bspr = l_bspr
+            coat_dir = l_cdir
+            coat_spread = l_cspr
+            coat_open = l_copen
+            coat_weight = l_cw * w
+      if want_rich and sub == 0:
+        a_base, a_normal, a_rough, a_metal, a_emit = graph_lib.leaf_aov_values(aovs)
+        _write_rich_surface_aovs(out, worldid, adr, a_base, a_normal, a_rough, a_metal, a_emit)
+      if not want_color:
+        return
+    else:
+      surf, normal = eval_surface(geo, mats, worldid, hit, point, direction, cone)
+      view = -direction
+      nov = wp.max(wp.dot(normal, view), 1.0e-4)
+      lobes = shading_lobes(env.dfg_lut, surf, nov)
+      world_exp = exposure_at(env.exposure, worldid)
 
-    emissive_val = surf.emissive
-    if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
-      emissive_val = coat_emission(lobes, emissive_val)
-    rad = emission_radiance(emissive_val, world_exp, relative_emission(p.relative_emission, surf))
-    if want_rich and sub == 0:
-      _write_rich_surface_aovs(out, worldid, adr, surf.base_color, normal, surf.perceptual_roughness, surf.metallic, rad)
-    if not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
-      return
+      emissive_val = surf.emissive
+      if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
+        emissive_val = coat_emission(lobes, emissive_val)
+      rad = emission_radiance(emissive_val, world_exp, relative_emission(p.relative_emission, surf))
+      if want_rich and sub == 0:
+        _write_rich_surface_aovs(out, worldid, adr, surf.base_color, normal, surf.perceptual_roughness, surf.metallic, rad)
+      if not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
+        return
 
-    if use_soft_sh or ((not is_multi) and disp.soft_filter != 0):
-      tframe_s = _sw_soft_tframe(cams, disp, worldid) if ((not is_multi) and disp.soft_filter != 0) else 0
-      rad += _eval_direct_soft(
+      rad, unoccluded, base_weight, bdir, bspr, coat_dir, coat_spread, coat_open, coat_weight = _lit_terms(
         geo,
         lit,
         cams,
         env,
         disp,
         worldid,
+        surf,
         lobes,
+        rad,
         point,
         normal,
-        surf.origin,
         view,
         nov,
         world_exp,
@@ -2034,88 +2301,15 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
         sh_stream,
         pix.px,
         pix.py,
-        tframe_s,
         cone,
         hit.dist,
         adr,
+        prim_spread,
+        use_soft_sh,
+        is_multi,
         not is_multi,
       )
-    else:
-      rad += _eval_direct_hard(
-        geo, lit, env, worldid, lobes, point, normal, surf.origin, view, nov, world_exp, head_dir
-      )
-
-    ao_micro = surf.occlusion
-    mbao = (p.lighting_flags & wp.static(kernel_structs.FLAG_MULTI_BOUNCE_AO)) != 0 and ao_micro < 0.9999
-    fill, irradiance, probes, _sky0 = diffuse_ambient(
-      env, worldid, point, surf.ambient_normal, surf.outward, wp.where(mbao, 1.0, ao_micro)
-    )
-    if mbao:
-      irradiance = wp.cw_mul(irradiance, ambient.multi_bounce_ao(ao_micro, lobes.diffuse_color))
-    specular, unoccluded = lobe_ambient(
-      env,
-      worldid,
-      point,
-      normal,
-      surf.outward,
-      view,
-      nov,
-      lobes.alpha,
-      lobes.perceptual_roughness,
-      fill,
-      probes,
-      ao_micro,
-      prim_spread,
-    )
-    bw, bdir, bspr = prepare_dominant(p, lobes, surf.outward, normal, view, prim_spread, 0, 0)
-    if bw > 0.0:
-      bw = refl_fade.smooth_reflection_weight(
-        bw,
-        lobes.perceptual_roughness,
-        p.reflection_max_roughness,
-        p.reflection_fade_roughness,
-        wp.dot(bdir, surf.outward),
-      )
-    bshown = float(0.0)
-    if bw > 0.0:
-      bshown = ambient.specular_occlusion(nov, ao_micro, lobes.alpha) * bw
-      specular = specular * (1.0 - bw)
-    h_base = float(1.0)
-    if (lobes.bits & wp.static(toggles.SCENE_HORIZON_FADE)) != 0:
-      h_base = ambient.horizon_fade(view, normal, surf.outward)
-      specular = specular * h_base
-    base = base_ambient(lobes, nov, irradiance, specular)
-    base_spec_gain = wp.cw_mul(lobes.spec_albedo, lobes.energy_comp) * (bshown * h_base)
-
-    indirect = base
-    base_weight = base_spec_gain if bw > 0.0 else wp.vec3(0.0)
-    coat_dir = wp.vec3(0.0)
-    coat_spread = float(0.0)
-    coat_open = wp.vec3(0.0)
-    coat_weight = wp.vec3(0.0)
-    if (lobes.bits & wp.static(toggles.CLASS_COAT | toggles.CLASS_LAYERS)) != 0:
-      cw = float(0.0)
-      if (lobes.bits & wp.static(toggles.CLASS_COAT)) != 0 and lobes.coat > 0.0:
-        cn = lobes.coat_normal if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0 else normal
-        cw, cdir, cspr = reflections.prepare_coat_ray(p, lobes, surf.outward, cn, view, prim_spread)
-        if cw > 0.0:
-          cw = refl_fade.smooth_reflection_weight(
-            cw,
-            lobes.coat_roughness,
-            p.reflection_max_roughness,
-            p.reflection_fade_roughness,
-            wp.dot(cdir, surf.outward),
-          )
-        if cw > 0.0:
-          coat_dir = cdir
-          coat_spread = cspr
-      indirect, b_wt, c_open, c_wt = deferred_layered(
-        env, worldid, lobes, surf, point, normal, view, nov, fill, probes, prim_spread, base, base_spec_gain, cw
-      )
-      base_weight = b_wt if bw > 0.0 else wp.vec3(0.0)
-      coat_open = c_open
-      coat_weight = c_wt if cw > 0.0 else wp.vec3(0.0)
-    rad += indirect
+      q_origin = surf.origin
 
     need_refl = wp.length_sq(base_weight) > 0.0 or wp.length_sq(coat_weight) > 0.0
 
@@ -2126,7 +2320,7 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
         rq.adr[slot_q] = adr
         rq.cam_lens[slot_q] = wp.vec3i(pix.camid, pix.lens.adr, pix.width * pix.height)
         rq.prim_rad[slot_q] = rad
-        rq.refl_origin[slot_q] = surf.origin
+        rq.refl_origin[slot_q] = q_origin
         if slot_q < rq.prim_point.shape[0]:
           rq.prim_point[slot_q] = point
           rq.prim_normal[slot_q] = pack_unit(normal)
@@ -2181,9 +2375,13 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
   *,
   textures: bool = True,
   glass: bool = False,
+  graph: bool = False,
 ) -> wp.Kernel:
   """Cached factory for Pass 2 (`sw_fast_pbr_refl_bounce*`): 3-variant uber specialization
-  (`notex` / `tex` / `glass`) shared by `sw_fast_pbr_refl*` and `sw_fast_pbr_glass*`."""
+  (`notex` / `tex` / `glass`) shared by `sw_fast_pbr_refl*` and `sw_fast_pbr_glass*`.
+
+  `graph` (textured only): a reflection hit evaluates its root's node graph (the render camera of
+  the queued pixel, the scratch lane of the thread) and sums its leaves' w x radiance."""
   _record_sw_fast_compile()
   if glass:
     k_name = "sw_fast_pbr_refl_bounce_glass"
@@ -2191,6 +2389,10 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
     k_name = "sw_fast_pbr_refl_bounce"
   else:
     k_name = "sw_fast_pbr_refl_bounce_notex"
+  if graph:
+    if not textures:
+      raise ValueError("sw_fast_pbr_refl_bounce: node graphs need the textured variant")
+    k_name += "_graph"
 
   f, shapes, use_ordered = _sw_rich_features(textures=textures, glass=glass, aniso=False)
   closest, any_hit = _sw_make_trace_pair(shapes=shapes, use_ordered=use_ordered, lean_shared=False)
@@ -2223,31 +2425,30 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
   display_fn = make_display(graded=False)
   mod_opts = _sw_fast_module_options()
 
-  @wp.func
+  begin_hit = graph_lib.make_begin_hit(f) if graph else None
+  leaf_surface = graph_lib.make_leaf_surface(f) if graph else None
+
+  @wp.func(inline=True)
   @concrete(geo=FastSwGeo)
-  def _shade_bounce_ray(  # noqa: C901, PLR0915 (scoped single reflection ray trace + shade)
+  def _bounce_terms(  # noqa: C901, PLR0915 (one reflection hit's emission, ambient and direct light)
     geo: SoftwareGeometry,
     mats: LayeredMaterials,
     lit: Lights,
     env: EnvironmentArrays,
     worldid: int,
-    refl_org: wp.vec3,
+    hit: Hit,
+    surf: material.Surface,
+    normal: wp.vec3,
+    point: wp.vec3,
     refl_dir: wp.vec3,
-    prim_cone: float,
     refl_spread: float,
     open_rgb: wp.vec3,
     prim_point: wp.vec3,
     prim_normal: wp.vec3,
     head_dir: wp.vec3,
   ) -> wp.vec3:
-    """Traces and shades one reflection ray (`GLOSSY_RAY`)."""
-    hit = closest(geo, worldid, refl_org, refl_dir, float(MJ_MAXVAL), wp.static(GLOSSY_RAY))
-    if hit.instance_id == -1:
-      return open_rgb
+    """The radiance a reflection hit sends back along `refl_dir` from surface `surf`."""
     p = env.params
-    point = refl_org + refl_dir * hit.dist
-    cone = prim_cone + refl_spread * hit.dist
-    surf, normal = eval_surface(geo, mats, worldid, hit, point, refl_dir, cone)
     view = -refl_dir
     nov = wp.max(wp.dot(normal, view), 1.0e-4)
     lobes = shading_lobes(env.dfg_lut, surf, nov)
@@ -2391,6 +2592,101 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
         )
     return hit_rad
 
+  @wp.func
+  @concrete(geo=FastSwGeo)
+  def _shade_bounce_ray(
+    geo: SoftwareGeometry,
+    mats: LayeredMaterials,
+    lit: Lights,
+    env: EnvironmentArrays,
+    worldid: int,
+    refl_org: wp.vec3,
+    refl_dir: wp.vec3,
+    prim_cone: float,
+    refl_spread: float,
+    open_rgb: wp.vec3,
+    prim_point: wp.vec3,
+    prim_normal: wp.vec3,
+    head_dir: wp.vec3,
+  ) -> wp.vec3:
+    """Traces and shades one glossy reflection ray."""
+    hit = closest(geo, worldid, refl_org, refl_dir, float(MJ_MAXVAL), wp.static(GLOSSY_RAY))
+    if hit.instance_id == -1:
+      return open_rgb
+    point = refl_org + refl_dir * hit.dist
+    cone = prim_cone + refl_spread * hit.dist
+    surf, normal = eval_surface(geo, mats, worldid, hit, point, refl_dir, cone)
+    return _bounce_terms(
+      geo, mats, lit, env, worldid, hit, surf, normal, point, refl_dir, refl_spread, open_rgb, prim_point, prim_normal, head_dir
+    )
+
+  @wp.func
+  @concrete(geo=FastSwGeo)
+  def _shade_bounce_graph(
+    geo: SoftwareGeometry,
+    mats: LayeredMaterials,
+    lit: Lights,
+    env: EnvironmentArrays,
+    worldid: int,
+    refl_org: wp.vec3,
+    refl_dir: wp.vec3,
+    prim_cone: float,
+    refl_spread: float,
+    open_rgb: wp.vec3,
+    prim_point: wp.vec3,
+    prim_normal: wp.vec3,
+    head_dir: wp.vec3,
+    cams: Cameras,
+    out: OutputArrays,
+    camid: int,
+    lane: int,
+  ) -> wp.vec3:
+    """Traces one reflection ray and shades its hit's leaves (`graph`, render camera `camid`), w x
+    radiance summed."""
+    hit = closest(geo, worldid, refl_org, refl_dir, float(MJ_MAXVAL), wp.static(GLOSSY_RAY))
+    if hit.instance_id == -1:
+      return open_rgb
+    point = refl_org + refl_dir * hit.dist
+    cone = prim_cone + refl_spread * hit.dist
+    mat_id, nleaf, gctx = begin_hit(  # pyrefly: ignore[not-callable]
+      geo,
+      mats,
+      cams,
+      out,
+      worldid,
+      hit,
+      point,
+      refl_dir,
+      cone,
+      camid,
+      wp.static(graph_lib.RAY_GLOSSY | graph_lib.RAY_REFLECTION),
+      lane,
+    )
+    hit_rad = wp.vec3(0.0)
+    for ordinal in range(nleaf):
+      _leaf, _base, w, surf, normal = leaf_surface(  # pyrefly: ignore[not-callable]
+        geo, mats, worldid, hit, point, refl_dir, cone, mat_id, ordinal, gctx, lane, mats.graph_scratch
+      )
+      if w > 0.0:
+        hit_rad += w * _bounce_terms(
+          geo,
+          mats,
+          lit,
+          env,
+          worldid,
+          hit,
+          surf,
+          normal,
+          point,
+          refl_dir,
+          refl_spread,
+          open_rgb,
+          prim_point,
+          prim_normal,
+          head_dir,
+        )
+    return hit_rad
+
   @wp.kernel(
     name=k_name,
     module="unique",
@@ -2423,6 +2719,9 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
     pan_len = rq.prim_point.shape[0]
     coat_len = rq.coat_weight.shape[0]
     i = offset + wp.tid()
+    lane = int(0)
+    if wp.static(graph):
+      lane = graph_lib.lane_of(wp.int64(i), mats.graph_scratch)
     while i < n:
       worldid = rq.worldid[i]
       adr = rq.adr[i]
@@ -2440,40 +2739,82 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
       base_w = rq.weight[i]
       refl_rad = wp.vec3(0.0)
       if wp.length_sq(base_w) > 0.0:
-        hit_rad = _shade_bounce_ray(
-          geo,
-          mats,
-          lit,
-          env,
-          worldid,
-          refl_org,
-          rq.ray_dir[i],
-          prim_cone,
-          base_spread,
-          rq.open_rgb[i],
-          prim_point,
-          prim_normal,
-          head_dir,
-        )
-        refl_rad += wp.cw_mul(hit_rad, base_w)
-      if i < coat_len:
-        coat_w = rq.coat_weight[i]
-        if wp.length_sq(coat_w) > 0.0:
-          coat_rad = _shade_bounce_ray(
+        if wp.static(graph):
+          hit_rad = _shade_bounce_graph(
             geo,
             mats,
             lit,
             env,
             worldid,
             refl_org,
-            rq.coat_dir[i],
+            rq.ray_dir[i],
             prim_cone,
-            rq.coat_spread[i],
-            rq.coat_open[i],
+            base_spread,
+            rq.open_rgb[i],
+            prim_point,
+            prim_normal,
+            head_dir,
+            cams,
+            out,
+            camid,
+            lane,
+          )
+        else:
+          hit_rad = _shade_bounce_ray(
+            geo,
+            mats,
+            lit,
+            env,
+            worldid,
+            refl_org,
+            rq.ray_dir[i],
+            prim_cone,
+            base_spread,
+            rq.open_rgb[i],
             prim_point,
             prim_normal,
             head_dir,
           )
+        refl_rad += wp.cw_mul(hit_rad, base_w)
+      if i < coat_len:
+        coat_w = rq.coat_weight[i]
+        if wp.length_sq(coat_w) > 0.0:
+          if wp.static(graph):
+            coat_rad = _shade_bounce_graph(
+              geo,
+              mats,
+              lit,
+              env,
+              worldid,
+              refl_org,
+              rq.coat_dir[i],
+              prim_cone,
+              rq.coat_spread[i],
+              rq.coat_open[i],
+              prim_point,
+              prim_normal,
+              head_dir,
+              cams,
+              out,
+              camid,
+              lane,
+            )
+          else:
+            coat_rad = _shade_bounce_ray(
+              geo,
+              mats,
+              lit,
+              env,
+              worldid,
+              refl_org,
+              rq.coat_dir[i],
+              prim_cone,
+              rq.coat_spread[i],
+              rq.coat_open[i],
+              prim_point,
+              prim_normal,
+              head_dir,
+            )
           refl_rad += wp.cw_mul(coat_rad, coat_w)
 
       if use_accum:
@@ -2508,12 +2849,23 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
 def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass/translucent kernel factory)
   *,
   textures: bool = False,
+  graph: bool = False,
 ) -> wp.Kernel:
   """Cached factory for Pass 1 (`sw_fast_pbr_glass*`): 2-variant uber specialization (`notex` /
   `tex`) for translucent & solid glass layers + Beer-Lambert + tinted/soft shadows, emitting
-  reflections to `sw_fast_pbr_refl_bounce_glass`."""
+  reflections to `sw_fast_pbr_refl_bounce_glass`.
+
+  `graph` (textured only): a layer hit evaluates its root's node graph (the scratch lane of its
+  slot, `graph.lane_of`). One leaf of weight w shades the layer with its compositing scale and the
+  next layer's throughput times w; several (opaque: `continuation_mode`) end the pixel with
+  w x their layer radiance summed. A ray keeps its kind through a coverage pass and becomes a
+  transmission ray behind a transmissive layer."""
   _record_sw_fast_compile()
   k_name = "sw_fast_pbr_glass_tex" if textures else "sw_fast_pbr_glass"
+  if graph:
+    if not textures:
+      raise ValueError("sw_fast_pbr_glass: node graphs need the textured variant")
+    k_name += "_graph"
 
   f, shapes, use_ordered = _sw_rich_features(textures=textures, glass=True, aniso=False)
   closest_fn, _ = query.make_trace(
@@ -2568,6 +2920,146 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     textures=textures,
     translucent=True,
   )
+  begin_hit = graph_lib.make_begin_hit(f) if graph else None
+  leaf_surface = graph_lib.make_leaf_surface(f) if graph else None
+  leaf_aovs = graph_lib.make_leaf_aovs(f) if graph else None
+
+  @wp.func(inline=True)
+  @concrete(geo=FastSwGeo)
+  def _glass_lit_terms(
+    geo: SoftwareGeometry,
+    lit: Lights,
+    cams: Cameras,
+    env: EnvironmentArrays,
+    disp: FastSwDispatch,
+    worldid: int,
+    surf: material.Surface,
+    normal: wp.vec3,
+    point: wp.vec3,
+    cur_dir: wp.vec3,
+    cur_spread: float,
+    cone: float,
+    hit_dist: float,
+    l_scale: wp.vec3,
+    head_dir: wp.vec3,
+    sh_seed: int,
+    sh_stream: int,
+    px: int,
+    py: int,
+    adr: int,
+    write_soft_g: bool,
+    tframe_g: int,
+  ) -> tuple[wp.vec3, wp.vec3, wp.vec3, wp.vec3, float, wp.vec3, float, wp.vec3, wp.vec3]:
+    """One layer's radiance before its compositing scale `l_scale`, and its reflection request
+    (scaled by `l_scale`): (radiance, unoccluded base reflection, base weight, base direction,
+    base cone spread, coat direction, coat spread, unoccluded coat reflection, coat weight)."""
+    p = env.params
+    view = -cur_dir
+    nov = wp.max(wp.dot(normal, view), 1.0e-4)
+    lobes = shading_lobes(env.dfg_lut, surf, nov)
+    world_exp = exposure_at(env.exposure, worldid)
+    emissive_val = surf.emissive
+    if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
+      emissive_val = coat_emission(lobes, emissive_val)
+    step_rad = emission_radiance(emissive_val, world_exp, relative_emission(p.relative_emission, surf))
+    step_rad += _eval_glass_direct(
+      geo,
+      lit,
+      cams,
+      env,
+      disp,
+      worldid,
+      lobes,
+      point,
+      normal,
+      surf.origin,
+      view,
+      nov,
+      world_exp,
+      head_dir,
+      sh_seed,
+      sh_stream,
+      px,
+      py,
+      tframe_g,
+      cone,
+      hit_dist,
+      adr,
+      write_soft_g,
+    )
+
+    ao_micro = surf.occlusion
+    mbao = (p.lighting_flags & wp.static(kernel_structs.FLAG_MULTI_BOUNCE_AO)) != 0 and ao_micro < 0.9999
+    fill, irradiance, probes, _sky0 = diffuse_ambient(
+      env, worldid, point, surf.ambient_normal, surf.outward, wp.where(mbao, 1.0, ao_micro)
+    )
+    if mbao:
+      irradiance = wp.cw_mul(irradiance, ambient.multi_bounce_ao(ao_micro, lobes.diffuse_color))
+    specular, unoccluded = lobe_ambient(
+      env,
+      worldid,
+      point,
+      normal,
+      surf.outward,
+      view,
+      nov,
+      lobes.alpha,
+      lobes.perceptual_roughness,
+      fill,
+      probes,
+      ao_micro,
+      cur_spread,
+    )
+    bw, bdir, bspr = prepare_dominant(p, lobes, surf.outward, normal, view, cur_spread, 0, 0)
+    if bw > 0.0:
+      bw = refl_fade.smooth_reflection_weight(
+        bw,
+        lobes.perceptual_roughness,
+        p.reflection_max_roughness,
+        p.reflection_fade_roughness,
+        wp.dot(bdir, surf.outward),
+      )
+    bshown = float(0.0)
+    if bw > 0.0:
+      bshown = ambient.specular_occlusion(nov, ao_micro, lobes.alpha) * bw
+      specular = specular * (1.0 - bw)
+    h_base = float(1.0)
+    if (lobes.bits & wp.static(toggles.SCENE_HORIZON_FADE)) != 0:
+      h_base = ambient.horizon_fade(view, normal, surf.outward)
+      specular = specular * h_base
+    base = base_ambient(lobes, nov, irradiance, specular)
+    base_spec_gain = wp.cw_mul(lobes.spec_albedo, lobes.energy_comp) * (bshown * h_base)
+
+    indirect = base
+    base_weight = wp.cw_mul(base_spec_gain, l_scale) if bw > 0.0 else wp.vec3(0.0)
+    coat_dir = wp.vec3(0.0)
+    coat_spread = float(0.0)
+    coat_open = wp.vec3(0.0)
+    coat_weight = wp.vec3(0.0)
+    if (lobes.bits & wp.static(toggles.CLASS_COAT | toggles.CLASS_LAYERS)) != 0:
+      cw = float(0.0)
+      if (lobes.bits & wp.static(toggles.CLASS_COAT)) != 0 and lobes.coat > 0.0:
+        cn = lobes.coat_normal if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0 else normal
+        cw, cdir, cspr = reflections.prepare_coat_ray(p, lobes, surf.outward, cn, view, cur_spread)
+        if cw > 0.0:
+          cw = refl_fade.smooth_reflection_weight(
+            cw,
+            lobes.coat_roughness,
+            p.reflection_max_roughness,
+            p.reflection_fade_roughness,
+            wp.dot(cdir, surf.outward),
+          )
+        if cw > 0.0:
+          coat_dir = cdir
+          coat_spread = cspr
+      indirect, b_wt, c_open, c_wt = deferred_layered(
+        env, worldid, lobes, surf, point, normal, view, nov, fill, probes, cur_spread, base, base_spec_gain, cw
+      )
+      base_weight = wp.cw_mul(b_wt, l_scale) if bw > 0.0 else wp.vec3(0.0)
+      coat_open = c_open
+      coat_weight = wp.cw_mul(c_wt, l_scale) if cw > 0.0 else wp.vec3(0.0)
+    step_rad += indirect
+    return step_rad, unoccluded, base_weight, bdir, bspr, coat_dir, coat_spread, coat_open, coat_weight
 
   @wp.kernel(
     name=k_name,
@@ -2671,6 +3163,8 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     medium = layer.empty_medium_stack()
     max_iters = _wf_layer_count(p, mats.bits, geo.bits2)
     aov_written = bool(False)
+    if wp.static(graph):
+      cur_flags = kind_flags(cur_kind, wp.static(LAYER_KIND_SHIFT))
     want_geom_aov = (
       sub == 0
       and (not is_multi or disp.centred != 0 or not pix.want_rgb)
@@ -2748,8 +3242,99 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       surf = material.Surface()
       normal = hit.normal
       cone = footprint + cur_spread * (travelled + hit.dist)
+      w_leaf = float(1.0)
       if not exiting_solid:
-        surf, normal = eval_surface(geo, mats, worldid, hit, point, cur_dir, cone)
+        if wp.static(graph):
+          lane = graph_lib.lane_of(slot, mats.graph_scratch)
+          mat_id, nleaf, gctx = begin_hit(  # pyrefly: ignore[not-callable]
+            geo, mats, cams, out, worldid, hit, point, cur_dir, cone, pix.camid, layer_ray_kind(cur_flags), lane
+          )
+          nlive, first = graph_lib.live_leaves(mats.graph, mat_id, lane, mats.graph_scratch)
+          if nlive != 1:
+            # Opaque leaves (`continuation_mode`): w x each leaf's layer radiance, nothing behind.
+            if not aov_written:
+              obs_hit = hit
+              obs_hit.dist = travelled + hit.dist
+              if want_geom_aov:
+                primary.write_geometry(out, worldid, pix, obs_hit, depth_axis)
+              if want_rich and sub == 0:
+                write_hit(geo, out, worldid, adr, hit, cur_org, cur_dir)
+                bc_l, nm_l, ro_l, me_l, em_l = leaf_aovs(  # pyrefly: ignore[not-callable]
+                  geo,
+                  mats,
+                  worldid,
+                  hit,
+                  point,
+                  cur_dir,
+                  cone,
+                  mat_id,
+                  nleaf,
+                  gctx,
+                  lane,
+                  exposure_at(env.exposure, worldid),
+                  p.relative_emission,
+                  env.dfg_lut,
+                  False,
+                )
+                _write_rich_surface_aovs(out, worldid, adr, bc_l, nm_l, ro_l, me_l, em_l)
+              aov_written = True
+              covered = 1.0
+              if not pix.want_rgb or not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
+                return
+            for ordinal in range(nleaf):
+              _leaf, _base, w, l_surf, l_normal = leaf_surface(  # pyrefly: ignore[not-callable]
+                geo, mats, worldid, hit, point, cur_dir, cone, mat_id, ordinal, gctx, lane, mats.graph_scratch
+              )
+              if w <= 0.0:
+                continue
+              l_cover = cover_fn(geo, env, l_surf, l_normal, cur_dir, hit)
+              ls_l, _nt_l, _ntint_l, _ndir_l, _nspread_l, _counted_l, _nmed_l = _wf_blend_smooth(
+                mats.instance_optics,
+                mats.bits,
+                p.rt.flags,
+                geo.bits2,
+                throughput,
+                tint,
+                l_cover,
+                cur_dir,
+                hit,
+                cur_spread,
+                medium,
+                0,
+                l_normal,
+              )
+              if wp.length_sq(ls_l) > 0.0:
+                l_rad, _u, _bw, _bd, _bs, _cd, _cs, _co, _cw = _glass_lit_terms(
+                  geo,
+                  lit,
+                  cams,
+                  env,
+                  disp,
+                  worldid,
+                  l_surf,
+                  l_normal,
+                  point,
+                  cur_dir,
+                  cur_spread,
+                  cone,
+                  hit.dist,
+                  ls_l,
+                  head_dir,
+                  sh_seed,
+                  sh_stream,
+                  pix.px,
+                  pix.py,
+                  adr,
+                  False,
+                  0,
+                )
+                rad += wp.cw_mul(l_rad, ls_l) * w
+            break
+          _leaf0, _base0, w_leaf, surf, normal = leaf_surface(  # pyrefly: ignore[not-callable]
+            geo, mats, worldid, hit, point, cur_dir, cone, mat_id, first, gctx, lane, mats.graph_scratch
+          )
+        else:
+          surf, normal = eval_surface(geo, mats, worldid, hit, point, cur_dir, cone)
 
       if exiting_solid:
         _epos, emat = pose_fn(geo, worldid, hit.instance_id)
@@ -2793,9 +3378,14 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
             em_g = emission_radiance(
               surf.emissive, exposure_at(env.exposure, worldid), relative_emission(p.relative_emission, surf)
             )
-            _write_rich_surface_aovs(
-              out, worldid, adr, surf.base_color, normal, surf.perceptual_roughness, surf.metallic, em_g
-            )
+            if wp.static(graph):
+              _write_rich_surface_aovs(
+                out, worldid, adr, surf.base_color * w_leaf, normal, surf.perceptual_roughness, surf.metallic, em_g * w_leaf
+              )
+            else:
+              _write_rich_surface_aovs(
+                out, worldid, adr, surf.base_color, normal, surf.perceptual_roughness, surf.metallic, em_g
+              )
         aov_written = True
         covered = 1.0
         if not pix.want_rgb or not out_on(out.bits, wp.static(OUT_ANY_COLOR)):
@@ -2816,6 +3406,9 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
         0,
         sh_nrm,
       )
+      if wp.static(graph):
+        l_scale = l_scale * w_leaf
+        nt = nt * w_leaf
       has_next = int(0)
       next_org = wp.vec3(0.0)
       next_dir_l = cur_dir
@@ -2860,113 +3453,32 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
                 rad += wp.cw_mul(ahead2, ntint) * nt
 
       if not exiting_solid and wp.length_sq(l_scale) > 0.0:
-        view = -cur_dir
-        nov = wp.max(wp.dot(normal, view), 1.0e-4)
-        lobes = shading_lobes(env.dfg_lut, surf, nov)
-        world_exp = exposure_at(env.exposure, worldid)
-        emissive_val = surf.emissive
-        if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0:
-          emissive_val = coat_emission(lobes, emissive_val)
-        step_rad = emission_radiance(emissive_val, world_exp, relative_emission(p.relative_emission, surf))
         write_soft_g = (not is_multi) and disp.soft_filter != 0 and layer_idx == 0 and has_next == 0
         tframe_g = _sw_soft_tframe(cams, disp, worldid) if write_soft_g else 0
-        step_rad += _eval_glass_direct(
+        step_rad, unoccluded, base_weight, bdir, bspr, coat_dir, coat_spread, coat_open, coat_weight = _glass_lit_terms(
           geo,
           lit,
           cams,
           env,
           disp,
           worldid,
-          lobes,
-          point,
+          surf,
           normal,
-          surf.origin,
-          view,
-          nov,
-          world_exp,
+          point,
+          cur_dir,
+          cur_spread,
+          cone,
+          hit.dist,
+          l_scale,
           head_dir,
           sh_seed,
           sh_stream,
           pix.px,
           pix.py,
-          tframe_g,
-          cone,
-          hit.dist,
           adr,
           write_soft_g,
+          tframe_g,
         )
-
-        ao_micro = surf.occlusion
-        mbao = (p.lighting_flags & wp.static(kernel_structs.FLAG_MULTI_BOUNCE_AO)) != 0 and ao_micro < 0.9999
-        fill, irradiance, probes, _sky0 = diffuse_ambient(
-          env, worldid, point, surf.ambient_normal, surf.outward, wp.where(mbao, 1.0, ao_micro)
-        )
-        if mbao:
-          irradiance = wp.cw_mul(irradiance, ambient.multi_bounce_ao(ao_micro, lobes.diffuse_color))
-        specular, unoccluded = lobe_ambient(
-          env,
-          worldid,
-          point,
-          normal,
-          surf.outward,
-          view,
-          nov,
-          lobes.alpha,
-          lobes.perceptual_roughness,
-          fill,
-          probes,
-          ao_micro,
-          cur_spread,
-        )
-        bw, bdir, bspr = prepare_dominant(p, lobes, surf.outward, normal, view, cur_spread, 0, 0)
-        if bw > 0.0:
-          bw = refl_fade.smooth_reflection_weight(
-            bw,
-            lobes.perceptual_roughness,
-            p.reflection_max_roughness,
-            p.reflection_fade_roughness,
-            wp.dot(bdir, surf.outward),
-          )
-        bshown = float(0.0)
-        if bw > 0.0:
-          bshown = ambient.specular_occlusion(nov, ao_micro, lobes.alpha) * bw
-          specular = specular * (1.0 - bw)
-        h_base = float(1.0)
-        if (lobes.bits & wp.static(toggles.SCENE_HORIZON_FADE)) != 0:
-          h_base = ambient.horizon_fade(view, normal, surf.outward)
-          specular = specular * h_base
-        base = base_ambient(lobes, nov, irradiance, specular)
-        base_spec_gain = wp.cw_mul(lobes.spec_albedo, lobes.energy_comp) * (bshown * h_base)
-
-        indirect = base
-        base_weight = wp.cw_mul(base_spec_gain, l_scale) if bw > 0.0 else wp.vec3(0.0)
-        coat_dir = wp.vec3(0.0)
-        coat_spread = float(0.0)
-        coat_open = wp.vec3(0.0)
-        coat_weight = wp.vec3(0.0)
-        if (lobes.bits & wp.static(toggles.CLASS_COAT | toggles.CLASS_LAYERS)) != 0:
-          cw = float(0.0)
-          if (lobes.bits & wp.static(toggles.CLASS_COAT)) != 0 and lobes.coat > 0.0:
-            cn = lobes.coat_normal if (lobes.bits & wp.static(toggles.CLASS_LAYERS)) != 0 else normal
-            cw, cdir, cspr = reflections.prepare_coat_ray(p, lobes, surf.outward, cn, view, cur_spread)
-            if cw > 0.0:
-              cw = refl_fade.smooth_reflection_weight(
-                cw,
-                lobes.coat_roughness,
-                p.reflection_max_roughness,
-                p.reflection_fade_roughness,
-                wp.dot(cdir, surf.outward),
-              )
-            if cw > 0.0:
-              coat_dir = cdir
-              coat_spread = cspr
-          indirect, b_wt, c_open, c_wt = deferred_layered(
-            env, worldid, lobes, surf, point, normal, view, nov, fill, probes, cur_spread, base, base_spec_gain, cw
-          )
-          base_weight = wp.cw_mul(b_wt, l_scale) if bw > 0.0 else wp.vec3(0.0)
-          coat_open = c_open
-          coat_weight = wp.cw_mul(c_wt, l_scale) if cw > 0.0 else wp.vec3(0.0)
-        step_rad += indirect
         rad += wp.cw_mul(step_rad, l_scale)
 
         need_refl = wp.length_sq(base_weight) > 0.0 or wp.length_sq(coat_weight) > 0.0
@@ -2996,6 +3508,10 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
 
       if has_next == 0:
         break
+      if wp.static(graph):
+        cur_flags = layer_kind_flags(cur_flags, cover.specular_only, next_kind_l, cover.roughness) | kind_flags(
+          next_kind_l, wp.static(LAYER_KIND_SHIFT)
+        )
       cur_org = next_org
       cur_dir = next_dir_l
       cur_rem = next_rem_l

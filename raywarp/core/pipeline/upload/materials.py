@@ -20,13 +20,27 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, NamedTuple
 
 import numpy as np
 import warp as wp
 
-from raywarp._base.types import NLAYERED_TEXROLE, NOPENPBR_TEXROLE, NTEXROLE, TEX_IDENTITY, LayerFlag, TexRole
+from raywarp._base.types import (
+  LEAF_BASE_TINT,
+  LEAF_COUPLED_COAT,
+  LEAF_OPTIC_COLUMNS,
+  LEAF_RAW_BASE,
+  LEAF_ROUGHNESS_MAP,
+  NLAYERED_TEXROLE,
+  NOPENPBR_TEXROLE,
+  NTEXROLE,
+  TEX_IDENTITY,
+  LayerFlag,
+  LeafOptic,
+  TexRole,
+  tex_affine,
+)
 from raywarp.core.pipeline.derive.materials import (
   LAYERED_INPUTS,
   MAPPED_INPUTS,
@@ -51,15 +65,28 @@ from raywarp.core.pipeline.upload.optics import (
   MaterialOptics,
   OpticsInputs,
   compose,
+  leaf_affine_slots,
+  leaf_rows,
   material_optics,
   optics_inputs,
+  solid_leaves,
 )
 from raywarp.core.post.grading.color import srgb_to_linear
 from raywarp.scene.images import colorspace
 from raywarp.scene.images.colorspace import ColorSpace, stored_as_is
+from raywarp.scene.model.graph_inputs import GATES, resolve_inputs
 from raywarp.scene.model.material import INPUTS
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
+from raywarp.scene.model.shader_graph import (
+  BINDING_SEMANTIC,
+  BINDING_TEXTURE,
+  LEAF_COLUMNS,
+  ROOT_LEAF,
+  ROOT_NLEAF,
+  Binding,
+  GraphProgram,
+)
 from raywarp.scene.model.tables import MaterialExtras, Materials
 from raywarp.scene.model.types import (
   AlphaMode,
@@ -74,6 +101,7 @@ from raywarp.scene.model.types import (
   TextureId,
   Wrap,
 )
+from raywarp.scene.model.unsupported import MaterialUse
 
 if TYPE_CHECKING:
   from shape_extensions import Int, IntVar
@@ -87,7 +115,7 @@ type RoleAffines[NRoles: IntVar] = np.ndarray[[NRoles, 2, 4], np.dtype[np.float3
 # Texel map entries this close to a unit / flip map's (float32 rounding) are those.
 _UNIT_TOL: Final = 1e-6
 # An alpha-test cutoff no texel in [0, 1] passes.
-_NEVER_PASSES: Final = 2.0
+NEVER_PASSES: Final = 2.0
 # Condition number of a UV transform's linear part above which it has no usable inverse (a zero
 # scale): float32 UVs keep ~7 digits, so larger ratios lose the inverse's precision entirely.
 _SINGULAR: Final = 1e7
@@ -196,6 +224,12 @@ class MaterialTables[NRoles: IntVar]:
     optics: the materials' optics (`optics.py`: refraction, volume absorption).
     cutoff: (m,) alpha-test cutoff on the opacity texture's texel (before its texel map; 0: none).
     layer_flags: (m,) LayerFlag bits (`derive.Layers.flags` and the bound layered maps).
+    graph_image_slots: the core texture of each IMAGE binding row of `Scene.graph`, by row
+      (`graph_image_slots`).
+    leaf_slots: (m, 2) each row's slots in `leaf_affine` (`optics.leaf_affine_slots`).
+    leaf_affine: (K, 2, 4) the texel maps graph leaves read as the textures give them: a C row's
+      RGB and RGBA maps before the base color's split folds them (`_fold_base_maps`), an M row's
+      OPACITY map before the alpha test rewrites it (`_cutoff`).
   """
 
   derived: DerivedMaterials
@@ -209,6 +243,9 @@ class MaterialTables[NRoles: IntVar]:
   cutoff: Column[np.float32]
   layer_flags: Column[np.int32]
   surface_ext: wp.array[SurfaceExt, [int, int]] | None = None
+  graph_image_slots: dict[int, int] = dataclasses.field(default_factory=dict)
+  leaf_slots: Rows[np.int32, 2] = dataclasses.field(default_factory=lambda: np.zeros((0, 2), np.int32))
+  leaf_affine: np.ndarray = dataclasses.field(default_factory=lambda: np.zeros((0, 2, 4), np.float32))
 
   def scaled_normal_maps(self) -> Column[np.bool_]:
     """The normal-map mask with this table's matched texture/affine role width."""
@@ -272,7 +309,7 @@ def _cutoff(alpha: Alpha, opacity: _Mapped | None) -> float | None:
   if alpha.cutoff <= 0.0 or opacity is None:
     return alpha.cutoff
   if opacity.scale <= 0.0:  # a constant opacity: it passes everywhere or nowhere
-    return None if opacity.bias >= alpha.cutoff else _NEVER_PASSES
+    return None if opacity.bias >= alpha.cutoff else NEVER_PASSES
   cut = (alpha.cutoff - opacity.bias) / opacity.scale
   return cut if cut > 0.0 else None
 
@@ -644,6 +681,11 @@ def _material_tables[NRoles: IntVar](
   texid = np.full((m, nroles), -1, np.int32)
   affine = np.tile(TEX_IDENTITY, (m, nroles, 1, 1))
   cutoff = np.zeros(m, np.float32)
+  # Graph leaves' base rows keep their textures (no constant folded into their values) and the
+  # texel maps leaves read before the fold and the alpha test rewrite them.
+  rows = leaf_rows(scene, white_tint(scene, optics.volume))
+  leaf_slots, k = leaf_affine_slots(rows)
+  leaf_affine = np.tile(TEX_IDENTITY, (k, 1, 1))
   for i in range(m):
     bound = _Bindings(mats=mats, ntex=ntex, i=i, extra=mapped.get(i, {}))
     opacity = bound.opacity()
@@ -654,11 +696,16 @@ def _material_tables[NRoles: IntVar](
       nroles=nroles,
       opacity=opacity,
       tint=tint,
-      folder=folder,
+      folder=None if rows.surface[i] else folder,
       derived=derived,
       opaque_share=opaque_shares[i],
       transmitted_share=transmitted_shares[i],
     )
+    if rows.raw[i]:
+      leaf_affine[leaf_slots[i, 0]] = affine[i, TexRole.RGB]
+      leaf_affine[leaf_slots[i, 0] + 1] = affine[i, TexRole.RGBA]
+    if rows.mask[i]:
+      leaf_affine[leaf_slots[i, 1]] = affine[i, TexRole.OPACITY]
     cut = _cutoff(derived.alpha[i], opacity)
     if cut is None:  # every texel passes: an opaque surface
       affine[i, TexRole.OPACITY, :2] = [[0.0] * 4, [1.0] * 4]
@@ -669,6 +716,7 @@ def _material_tables[NRoles: IntVar](
       if 0 <= h_tid < ntex:
         tid = TextureId(int(h_tid))
         pool.get((Channel(tid, 0), Channel(tid, 1), Channel(tid, 2), ONE), color=True, hdr=True)
+  image_slots = graph_image_slots(scene, pool)
   pool.finish()
   if folder is not None and folder.folded:
     report.count("gpu.textures_folded", folder.folded)
@@ -688,6 +736,182 @@ def _material_tables[NRoles: IntVar](
     cutoff=cutoff,
     layer_flags=layer_flags,
     surface_ext=surface_ext,
+    graph_image_slots=image_slots,
+    leaf_slots=leaf_slots,
+    leaf_affine=leaf_affine,
+  )
+
+
+def material_use(scene: Scene, instances: Sequence[str], instance_material: Iterable[int]) -> MaterialUse:
+  """Which materials set inputs the core does not render, shown by the named `instances` through
+  `instance_material` (`scene.model.unsupported.MaterialUse`): a material with a graph by the
+  inputs its reachable leaves and volume make active (`graph_inputs.resolve_inputs`, each leaf's
+  gates from its own bindings or its base row's float32 value > 0), the others by their fields."""
+  use = MaterialUse.of(scene.materials, scene.material_extras, instances, instance_material)
+  if scene.graph is None:
+    return use
+  gate_on = {g: material_values(scene.materials, scene.material_extras, g).astype(np.float32) > 0.0 for g in GATES}
+  return resolve_inputs(use, scene.graph, gate_on)
+
+
+def graph_image_slots(scene: Scene, pool: TexturePool) -> dict[int, int]:
+  """The core texture of each IMAGE binding row of the scene's graphs (`Scene.graph`), by row: its
+  texture's four stored channels (linear alpha, not the material recipes' constant 1), a color
+  recipe unless the texture holds data (`ColorSpace.DATA`). Requested before `pool.finish`."""
+  graph = scene.graph
+  if graph is None:
+    return {}
+  slots: dict[int, int] = {}
+  for b, (semantic, _, texture, _) in enumerate(graph.bindings.tolist()):
+    if semantic != Binding.IMAGE:
+      continue
+    t = TextureId(texture)
+    space = colorspace.from_code(int(scene.textures.colorspace[t]))
+    slots[b] = pool.get(tuple(Channel(t, c) for c in range(4)), color=space != ColorSpace.DATA)
+  return slots
+
+
+@dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
+class GraphArrays:
+  """A scene's graph tables on the device (`shade/materials/graph.py`, `material.GraphTables`).
+
+  Attributes:
+    code, args, params, roots, leaves, weights: `Scene.graph`'s tables as they are (params as
+      vec4 rows).
+    bindings: a device copy of its bindings, each IMAGE row naming its core texture
+      (`graph_image_slots`); the host program is not changed.
+    leaf_root: (max(L, 1),) each leaf's root row.
+    registers: the largest per-material register count R (the scratch pages' depth).
+    leaves_max: the largest leaf count of one material.
+    has_bump: whether a material's graph can bump (`GraphProgram.has_bump`), any material being
+      one an instance may be given.
+    optics: (m, LEAF_OPTIC_COLUMNS) the material rows' underived optics (`leaf_optics`; no rows
+      without graphs).
+    leaf_affine_slot: (m,) each row's slots in `leaf_affine` (`optics.leaf_affine_slots`).
+    leaf_affine: (1, K) the texel maps graph leaves read as the textures give them
+      (`MaterialTables.leaf_affine`).
+    colored: whether a row has color maps in `leaf_affine` (a C row).
+    masked: whether a row has an opacity map in `leaf_affine` (an M row).
+    program: the host program they were made from (unchanged).
+  """
+
+  code: wp.array[int, [int, int]]
+  args: wp.array[int, [int]]
+  params: wp.array[wp.vec4, [int]]
+  roots: wp.array[int, [int, int]]
+  leaves: wp.array[int, [int, int]]
+  weights: wp.array[int, [int, int]]
+  bindings: wp.array[int, [int, int]]
+  leaf_root: wp.array[int, [int]]
+  registers: int
+  leaves_max: int
+  has_bump: bool
+  optics: wp.array[float, [int, int]]
+  leaf_affine_slot: wp.array[wp.vec2i, [int]]
+  leaf_affine: wp.array[tex_affine, [int, int]]
+  colored: bool
+  masked: bool
+  program: GraphProgram
+
+  def binds(self, semantic: Binding) -> bool:
+    """Whether a leaf of the program binds `semantic`."""
+    return bool(np.any(self.program.bindings[:, BINDING_SEMANTIC] == int(semantic)))
+
+
+def white_tint(scene: Scene, volume: Column[np.bool_]) -> Column[np.bool_]:
+  """(m,) the rows whose transmitted tint is white, the medium inside coloring the light
+  (`derive.materials._tint`): a `volume` material (`MaterialOptics.volume`), and a row of
+  `transmission_depth` > 0 a graph leaf can enter as a solid (`optics.solid_leaves`)."""
+  candidates, _ = solid_leaves(scene)
+  depth = material_values(scene.materials, scene.material_extras, "transmission_depth") > 0.0
+  return volume | (candidates & depth)
+
+
+def leaf_optics(scene: Scene, volume: Column[np.bool_]) -> Rows[np.float32, LEAF_OPTIC_COLUMNS]:
+  """(m, LEAF_OPTIC_COLUMNS) each material row's underived optics (`LeafOptic`), the inputs the
+  upload derives its color, opacity and reflectance from (`derive.materials`): a graph leaf over
+  the row resolves them again with the values it binds (`evaluate.resolve_optics`). The tint is
+  white where the row's medium colors the light inside (`derive.materials._tint`): a `volume`
+  material and a row of depth > 0 a graph leaf can enter as a solid (`white_tint`). The flags
+  mark an OpenPBR coat (it couples the index while the coat weight a hit reads is > 0, a per-world
+  or bound one too), the rows whose raw base color graph leaves read (`optics.leaf_rows`) and the
+  rows with a specular roughness texture."""
+  mats, extras = scene.materials, scene.material_extras
+  m = len(mats)
+  thin = np.asarray(mats.geometry_thin_walled) != 0
+  volume = white_tint(scene, volume)
+  flags = np.asarray(mats.ext_flags)
+  bits = np.where((flags & int(MaterialFlags.COAT_GLTF)) == 0, LEAF_COUPLED_COAT, 0)
+  bits |= np.where((flags & int(MaterialFlags.TRANSMISSION_TINT)) != 0, LEAF_BASE_TINT, 0)
+  bits |= np.where(leaf_rows(scene, volume).raw, LEAF_RAW_BASE, 0)
+  bits |= np.where(np.asarray(mats.tex[:, Slot.SPECULAR_ROUGHNESS]) >= 0, LEAF_ROUGHNESS_MAP, 0)
+  out = np.zeros((m, LEAF_OPTIC_COLUMNS), np.float32)
+  out[:, LeafOptic.BASE_R : LeafOptic.BASE_B + 1] = np.asarray(mats.base_color, np.float64)
+  out[:, LeafOptic.BASE_WEIGHT] = np.asarray(mats.base_weight, np.float64)
+  out[:, LeafOptic.SUBSURFACE_R : LeafOptic.SUBSURFACE_B + 1] = material_values(mats, extras, "subsurface_color")
+  out[:, LeafOptic.SUBSURFACE_WEIGHT] = np.where(thin, 0.0, material_values(mats, extras, "subsurface_weight"))
+  out[:, LeafOptic.TINT_R : LeafOptic.TINT_B + 1] = np.where(
+    volume[:, None], 1.0, np.asarray(mats.transmission_color, np.float64)
+  )
+  out[:, LeafOptic.TRANSMISSION] = np.asarray(mats.transmission_weight, np.float64)
+  out[:, LeafOptic.OPACITY] = np.asarray(mats.geometry_opacity, np.float64)
+  out[:, LeafOptic.ALPHA_MODE] = np.asarray(mats.ext_alpha_mode, np.float64)
+  out[:, LeafOptic.ALPHA_CUTOFF] = np.asarray(mats.ext_alpha_cutoff, np.float64)
+  out[:, LeafOptic.THIN] = thin
+  out[:, LeafOptic.SPECULAR_WEIGHT] = np.asarray(mats.specular_weight, np.float64)
+  out[:, LeafOptic.IOR] = np.asarray(mats.specular_ior, np.float64)
+  out[:, LeafOptic.COAT_WEIGHT] = np.asarray(mats.coat_weight, np.float64)
+  out[:, LeafOptic.COAT_IOR] = np.asarray(mats.coat_ior, np.float64)
+  out[:, LeafOptic.FLAGS] = bits
+  return out
+
+
+def graph_arrays(
+  program: GraphProgram,
+  slots: Mapping[int, int],
+  *,
+  device: wp.Device,
+  optics: Rows[np.float32, LEAF_OPTIC_COLUMNS] | None = None,
+  leaf_slots: Rows[np.int32, 2] | None = None,
+  leaf_affine: np.ndarray | None = None,
+) -> GraphArrays:
+  """`program`'s tables on `device`, its IMAGE rows naming the core textures `slots` gives, with the
+  material rows' `optics` (`leaf_optics`; None: none) and the leaves' texel maps `leaf_affine` by
+  row `leaf_slots` (`MaterialTables`; None: none)."""
+  bindings = program.bindings.copy()
+  slot_rows = np.zeros((0, 2), np.int32) if leaf_slots is None else np.asarray(leaf_slots, np.int32).reshape(-1, 2)
+  for b, slot in slots.items():
+    bindings[b, BINDING_TEXTURE] = slot
+  leaf_root = np.zeros(max(len(program.leaves), 1), np.int32)
+  for m, root in enumerate(program.roots.tolist()):
+    leaf_root[root[ROOT_LEAF] : root[ROOT_LEAF] + root[ROOT_NLEAF]] = m
+
+  def table(a: np.ndarray, width: int) -> wp.array:
+    """A (rows, width) int table on the device."""
+    return wp.array(np.ascontiguousarray(a, np.int32).reshape(-1, width), dtype=int, device=device)
+
+  return GraphArrays(
+    code=table(program.code, 8),
+    args=wp.array(np.ascontiguousarray(program.args, np.int32), dtype=int, device=device),
+    params=wp.array(np.ascontiguousarray(program.params, np.float32), dtype=wp.vec4, device=device),
+    roots=table(program.roots, 8),
+    leaves=table(program.leaves, LEAF_COLUMNS),
+    weights=table(program.weights, 4),
+    bindings=table(bindings, 4),
+    leaf_root=wp.array(leaf_root, dtype=int, device=device),
+    registers=program.max_registers,
+    leaves_max=program.max_leaves,
+    has_bump=any(program.has_bump(m) for m in range(program.nmaterial)),
+    optics=wp.array(np.zeros((0, LEAF_OPTIC_COLUMNS), np.float32) if optics is None else optics, dtype=float, device=device),
+    leaf_affine_slot=wp.array(np.ascontiguousarray(slot_rows), dtype=wp.vec2i, device=device),
+    leaf_affine=wp.array(
+      np.zeros((1, 0, 2, 4), np.float32) if leaf_affine is None else np.ascontiguousarray(leaf_affine, np.float32)[None],
+      dtype=tex_affine,
+      device=device,
+    ),
+    colored=bool(np.any(slot_rows[:, 0] >= 0)),
+    masked=bool(np.any(slot_rows[:, 1] >= 0)),
+    program=program,
   )
 
 

@@ -477,6 +477,15 @@ graph.launch(gd)
 - **Standalone `r.render(sim)`:** Even without `r.capture()`, `r.render(sim)` already captures and replays its own render graph from the second frame (only the simulator step stays outside it).
 - **Newton ping-pong states:** Newton swaps `state_0` / `state_1` each step; capture an even number of substeps so the final state lands back on the same buffer, or use `SensorCamera.capture(lambda: ...)`.
 - **Warmup note:** `r.capture()` executes `step()` + `render()` + `after()` once eagerly to warm caches before recording — restore initial simulator state/history if comparing exact eager vs replayed trajectories.
+- **Scenes with media publish after a poll:** a frame of a scene with participating media ([media](scenes.md#participating-media)) runs the transport, which can fail on the device (a path past its boundary guard). `render` and `graph.launch` hand out a view of the device: read the outputs back on the renderer's stream, then call `r.poll_transport()`, and publish the frame only when it returns, the last frame's too. It raises `TransportError` with the first failure's submission, world, pixel and sample, and every later submission and poll of that renderer raises it again; `close` raises it only when nothing raised it before. Keep `after()` to device work that can be discarded when a frame fails.
+
+```python
+# docs: skip (a fragment: publish is the application's)
+graph.launch(gd)
+rgb = gr.outputs.rgb.numpy()  # read back on the renderer's stream
+gr.poll_transport()  # raises TransportError instead of publishing a failed frame
+publish(rgb)
+```
 
 <a id="selected-worlds-only"></a>
 

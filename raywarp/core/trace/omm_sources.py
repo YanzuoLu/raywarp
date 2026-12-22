@@ -162,9 +162,17 @@ def allowed(ctx: FrameContext) -> bool:
     or bool(ctx.layout.groups["mesh"].any())
   ):
     return False
+  # A graph leaf's MASK rows test their mapped texel against a cutoff on their coverage: a
+  # declared map table or raw coverage moves the test (`worlds.leaf_recipes`).
+  graph = ctx.scene.graph
+  fields = ctx.per_world_fields
+  if graph is not None and graph.masked and (
+    "material.tex_affine" in fields or ("material.base_color" in fields and ctx.per_world_alpha)
+  ):
+    return False
   binding = ctx.scene.binding
   live = set(binding.slots(None))
   static_slots = getattr(binding, "omm_static_slots", None)
   if callable(static_slots):
     live -= set(static_slots())
-  return not TABLES & (ctx.per_world_fields | live)
+  return not TABLES & (fields | live)

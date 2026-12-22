@@ -546,6 +546,35 @@ constant tint)`.
 diffuse roughness map. Set the scalar `base_diffuse_roughness=1.0` to use the texture alone
 (USD / MaterialX connections do this). The scalar multiplies the texture channel.
 
+### Participating media
+
+A closed solid (`transmission_weight=1`, not thin-walled) bounds a homogeneous medium: its
+OpenPBR absorption (`transmission_color` reached at `transmission_depth` d > 0, so
+sigma_a = -ln(color) / d), or per-metre coefficients set on the material in its place.
+`SceneBuilder.set_world_medium` fills the space outside every solid. Solids that overlap nest by
+`medium_priority`: the highest priority holding a point decides its medium.
+
+```python
+b = rw.SceneBuilder()
+fog = b.add_material(rw.Material(transmission_weight=1.0, specular_ior=1.0))
+b.set_material_medium(fog, rw.Medium(sigma_a=(0.05, 0.05, 0.05), sigma_s=(0.6, 0.6, 0.6), g=0.3))
+b.add_instance("box", size=(1.0, 1.0, 0.5), material=fog)
+```
+
+`raywarp.scene.model.medium` converts Blender's Volume Absorption, Volume Scatter and Principled Volume
+closures (`blender_absorption`, `blender_scatter`, `blender_principled`). Frames of a scene with
+media run the transport on software traversal: camera, reflection and refraction paths cross the
+media in order, single scattering is integrated from four strata of each segment with the lights
+sampled and shadowed (past the light budget, K of them drawn across the light tree's directional
+and local lights; an area light at `shadows.area_rays` points stratified on it, one without the
+pass), multiple scattering follows Henyey-Greenstein directions with spectral free flights and
+Russian roulette, and shadow rays carry each segment's and each interface's transmittance. A path
+past its boundary guard fails the frame: see
+[publishing frames of scenes with media](robotics.md#step-and-render-in-one-cuda-graph). The
+software GI's probes do not run through the transport yet: with GI on, a scene whose frames reach a
+medium or a shader graph the transport continues raises `rw.scene.UnsupportedInputError` (turn GI
+off for it: `RenderSettings(gi=GI(enabled=False))`).
+
 ### Normal maps
 
 A `Slot.GEOMETRY_NORMAL` binding's value (`scale` x texel + `bias`) is the tangent-space normal.
@@ -885,6 +914,15 @@ assert report.counts["images"] == 1 and not report.dropped  # a USD load also co
 occurrences), `examples` (the first prim path of each) and `timings`. `rw.upload` adds `gpu.*`
 entries (textures resized, materials approximated, emissive panels turned into lights). The
 MuJoCo adapter maps everything it can and warns about the rest.
+
+An OpenPBR input the core does not render (`missing` in the [table](#openpbr-inputs)) is reported
+when authored, unless it would change the image: an active thin film, volume scattering,
+dispersion, anisotropic coat, subsurface scattering direction or tangent map raises
+`rw.scene.UnsupportedInputError`, naming the instance, the material and the input. `rw.upload`
+checks the materials the instances use; `rw.Renderer` also checks every material its per-world
+tables or binding can put on an instance (`instance.material`) and the gates they can switch on
+(`coat_weight`). A film thickness or a scattering direction alone, an input whose lobe is off and a
+material no instance can show pass.
 
 ## Scene scale
 

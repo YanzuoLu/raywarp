@@ -200,6 +200,7 @@ class Cameras:
       segments=self._segments_of(config.nworld) if wants_seg else None,
       visibility=self._visibility,
       material_colors=None if self._material_colors is None else self._material_colors.table,
+      surface_tint=None if self._material_colors is None else self._material_colors.surface_tint,
       material_scalars=dict(self._material_scalars),
     )
     group = CameraGroup(self.scene, config, settings, appearance)
@@ -338,6 +339,12 @@ class Cameras:
       before_write=before_write,
       input_names=input_names,
     )
+    if writer.tints and prepared is not None and prepared.surface_tint is None:
+      # A glass color reaches a graph leaf's surface tint: its table, before the first camera.
+      if self.sessions:
+        raise RuntimeError("prepare material writers before creating cameras")
+      prepared = prepared.tinted(self.scene, layout)
+      writer.use(prepared)
     self._material_colors = prepared
     return writer
 

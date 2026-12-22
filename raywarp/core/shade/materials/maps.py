@@ -39,6 +39,15 @@ _ROLE_ANISOTROPY: Final = int(TexRole.ANISOTROPY)
 _ROLE_FUZZ: Final = int(TexRole.FUZZ)
 _ROLE_SPECULAR_COLOR: Final = int(TexRole.SPECULAR_COLOR)
 
+# The map channels a graph leaf takes from its own optics or bound inputs (`make_sample_maps`'s
+# `skip`, `uv_maps.make_uv_maps(leaf=True)`): its color roles (RGB, RGBA) and opacity, the
+# roughness and metalness channels (ORM G / B, ROUGHNESS, METALLIC), the base normal map.
+SKIP_COLOR: Final = 1
+SKIP_OPACITY: Final = 2
+SKIP_ROUGHNESS: Final = 4
+SKIP_METALNESS: Final = 8
+SKIP_NORMAL: Final = 16
+
 
 @wp.struct
 class Footprint:
@@ -570,7 +579,8 @@ def make_spec_color_map(fetch: FetchTexel):
 @specialize
 def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (one static branch and class gate per lobe / role)
   """sample_maps(...) -> (surface, emission) with the material's color / ORM / opacity /
-  emissive maps applied (each compiled in with its `Features` flag)."""
+  emissive maps applied (each compiled in with its `Features` flag), but the channels in `skip`
+  (`SKIP_*`)."""
   base_color_map = f.base_color_map
   orm_map = f.orm_map
   opacity_map = f.opacity_map
@@ -594,20 +604,25 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
     fp: Footprint,
     uv_per_length: float,
     hue: float,
+    skip: int,
     surface: Surface,
     emission: float,
   ) -> tuple[Surface, float]:
     """`surface` (and its emission strength, 0 once an emissive map took it) with the maps.
 
     `mat_world` / `affine_world`: the rows of the texture and texel-map tables of the hit's world;
-    `uv` / `fp`: varied (`vary_uv`); `hue`: the color roles' hue rotation.
+    `uv` / `fp`: varied (`vary_uv`); `hue`: the color roles' hue rotation; `skip`: the channels
+    left as they are (`SKIP_*`, 0 none).
     """
+    color = (skip & wp.static(SKIP_COLOR)) == 0
+    rough = (skip & wp.static(SKIP_ROUGHNESS)) == 0
+    metal = (skip & wp.static(SKIP_METALNESS)) == 0
     other_maps = False
     if wp.static(orm_map or opacity_map or emissive_map or f.diffuse_roughness_map):
       other_maps = gate(surface.bits, wp.static(toggles.CLASS_MAPS))
     base_sampled = False
     if wp.static(base_color_map):
-      if gate(surface.bits, wp.static(toggles.CLASS_BASE_MAP)):
+      if color and gate(surface.bits, wp.static(toggles.CLASS_BASE_MAP)):
         role = _ROLE_RGB
         tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_RGB)
         if tex_id < 0:
@@ -619,7 +634,7 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
           surface.base_color = wp.cw_mul(surface.base_color, wp.vec3(texel[0], texel[1], texel[2]))
           surface.alpha = surface.alpha * texel[3]
           base_sampled = True
-    if not base_sampled and hue != 0.0:
+    if color and not base_sampled and hue != 0.0:
       if mats.material_tex_affine[affine_world, mat_id, _ROLE_RGB][1][3] != 0.0:
         surface.base_color = rotate_hue(surface.base_color, hue)
 
@@ -630,21 +645,23 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
           affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_ORM]
           texel = data_texel_map(affine, fetch(mats, tex_id, uv, fp, uv_per_length))
           surface.occlusion = texel[0]
-          surface.perceptual_roughness = surface.perceptual_roughness * texel[1]
-          surface.metallic = surface.metallic * texel[2]
+          if rough:
+            surface.perceptual_roughness = surface.perceptual_roughness * texel[1]
+          if metal:
+            surface.metallic = surface.metallic * texel[2]
         else:
           tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_OCCLUSION)
           if tex_id >= 0:
             affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_OCCLUSION]
             surface.occlusion = data_texel_map(affine, fetch(mats, tex_id, uv, fp, uv_per_length))[0]
           tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_ROUGHNESS)
-          if tex_id >= 0:
+          if rough and tex_id >= 0:
             affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_ROUGHNESS]
             surface.perceptual_roughness = (
               surface.perceptual_roughness * data_texel_map(affine, fetch(mats, tex_id, uv, fp, uv_per_length))[0]
             )
           tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_METALLIC)
-          if tex_id >= 0:
+          if metal and tex_id >= 0:
             affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_METALLIC]
             surface.metallic = surface.metallic * data_texel_map(affine, fetch(mats, tex_id, uv, fp, uv_per_length))[0]
 
@@ -659,7 +676,7 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
         surface = layer_maps(mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, hue, surface)
 
     if wp.static(opacity_map):
-      if other_maps and field(surface.bits2, wp.static(toggles.MAP_OPACITY)):
+      if other_maps and field(surface.bits2, wp.static(toggles.MAP_OPACITY)) and (skip & wp.static(SKIP_OPACITY)) == 0:
         tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_OPACITY)
         if tex_id >= 0:
           affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_OPACITY]

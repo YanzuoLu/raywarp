@@ -671,11 +671,13 @@ def mesh_radii(scene: Scene, plan: MeshPlan, scale: Column[np.float64]) -> Colum
   return radius
 
 
-def material_uv_tables(scene: Scene, plan: MeshPlan, plans: UvPlans, *, device: wp.Device) -> MaterialUvTables | None:
+def material_uv_tables(
+  scene: Scene, plan: MeshPlan, plans: UvPlans, *, graph_uv1: bool = False, device: wp.Device
+) -> MaterialUvTables | None:
   """The materials' UV mappings (`MaterialUvMapping`: UV set, transform) and each used mesh's
   second-UV-set addresses (`MaterialUvTables`); None when no material transforms its UVs or reads
-  set 1."""
-  if not np.any(plans.transformed | (plans.uv_set == 1)):
+  set 1, its textures or its node graph (`graph_uv1`)."""
+  if not (np.any(plans.transformed | (plans.uv_set == 1)) or graph_uv1):
     return None
   records = wp.zeros(len(scene.materials), dtype=MaterialUvMapping, device="cpu").numpy()
   record_field(records, "uv_set")[...] = plans.uv_set

@@ -336,6 +336,10 @@ class Cutout:
   tex_layout: wp.array1d[int]
   # Distance mip-coverage preservation factor for 1-SPP cutout foliage (0.0: exact LOD 0).
   mip_coverage: float
+  # The (scale, bias) a material's opacity texel is mapped with before the test (1 or nworld,
+  # nmat): a graph leaf's MASK row whose cutoff is on its mapped texel (`worlds.leaf_recipes`);
+  # (1, 0) a row's texel as it is; (1, 0) table: every row's.
+  material_mask_affine: wp.array2d[wp.vec2]
 
 
 @wp.struct
@@ -364,6 +368,8 @@ class LiveUvCutout:
 
   material_uv_mapping: wp.array1d[MaterialUvMapping]
   mesh_uv_second: wp.array1d[wp.vec2i]
+  # As `Cutout.material_mask_affine`.
+  material_mask_affine: wp.array2d[wp.vec2]
 
 
 type CutoutTables = Cutout | LiveUvCutout

@@ -157,6 +157,13 @@ class GiRays(Protocol):
     """Whether this hardware GI tracer also traces per-world relight rays (`relight_tracer`)."""
     ...
 
+  @property
+  def retraces_bounces(self) -> bool:
+    """Whether a bake's later bounces trace their rays again instead of lighting the first
+    update's hits (`kernels.RayHits`): a ray can reach several live node-graph leaves, whose
+    normals one hit does not keep."""
+    ...
+
   def relight_tracer(
     self,
     *,
@@ -176,7 +183,8 @@ class ProbeInputs(NamedTuple):
   are baked with); None: these. `rays`: the probe rays on the backend's hardware (None: the
   software kernel). `relit`: a relit volume's inputs as its relight kernel reads them (its own
   build's material carrier and word, `baked._relit_inputs`); None: not relit. `relight_tracer`:
-  optional hardware `RelightTracer` bypassing the software relight kernel.
+  optional hardware `RelightTracer` bypassing the software relight kernel. `retrace`: a bake's
+  later bounces trace the rays again (`GiRays.retraces_bounces`).
   """
 
   geo: trace.SoftwareGeometry
@@ -188,6 +196,7 @@ class ProbeInputs(NamedTuple):
   rays: ProbeRays | None = None
   relit: ProbeInputs | None = None
   relight_tracer: RelightTracer | None = None
+  retrace: bool = False
 
 
 def random_rotations(count: int) -> np.ndarray[[int, 3, 3], np.dtype[np.float32]]:
@@ -476,6 +485,8 @@ class ProbeVolume:
     # The periodic updates record no ray hits (`kernels.RayHits`, empty; allocated once: an update
     # allocates nothing).
     self.no_hits = self._hits(0)
+    # The hits of a gated bake (`bake` with a gate: kept, allocated by `prepare_rebake`).
+    self.kept_hits: kernels.RayHits | None = None
     # The per-world tint of a relit volume (`relight.Relight`, set by the renderer's bake).
     self.relight: Relight | None = None
     # Linear light-group basis GI (`basis.BasisVolume`, set when `gi.basis=True`).
@@ -807,15 +818,38 @@ class ProbeVolume:
       device=dev,
     )
 
-  def reset_irradiance(self) -> None:
+  def reset_irradiance(self, gate: Gate | None = None) -> None:
     """Resets irradiance maps, irradiance atlas, ambient cube texture, and update counter to
-    their post-placement cold state so an in-place re-bake matches a fresh cold bake."""
-    self.struct.irradiance.zero_()
-    self.irradiance_atlas.refresh(self.struct.irradiance)
+    their post-placement cold state so an in-place re-bake matches a fresh cold bake. With `gate`,
+    only when its flag is set (the atlas and the cube's texture copy what they hold otherwise:
+    the maps and the cube's staging texels, unchanged)."""
+    cold = math.ceil(STATIC_RAYS / self.rays)
+    irradiance = self.struct.irradiance
     staging = self.cube.staging()
-    staging.zero_()
+    if gate is None:
+      irradiance.zero_()
+      staging.zero_()
+      self.updates.fill_(cold)
+    else:
+      dev = self.device
+      wp.launch(kernels.clear_maps, dim=irradiance.shape, inputs=[gate], outputs=[irradiance], device=dev)
+      wp.launch(kernels.clear_texels, dim=staging.shape[:3], inputs=[gate], outputs=[staging], device=dev)
+      wp.launch(kernels.restart, dim=1, inputs=[gate, cold], outputs=[self.updates], device=dev)
+    self.irradiance_atlas.refresh(irradiance)
     self.cube.struct.texture.copy_from(staging)
-    self.updates.fill_(math.ceil(STATIC_RAYS / self.rays))
+
+  def basis_lookup(self, gate: Gate, *, active: bool) -> None:
+    """When `gate`'s flag is set, whether probe lookups (`probes.irradiance`) read the attached
+    basis slabs (`active`) or the volume's own cube: a gated cold re-bake reads its own cube, as a
+    fresh bake does before `attach_basis`, and the slabs again once the basis is baked again."""
+    wp.launch(kernels.set_basis_active, dim=1, inputs=[gate, int(active)], outputs=[self._extras_buf], device=self.device)
+
+  def prepare_rebake(self) -> None:
+    """Allocates what a gated bake (`bake` with a gate) uses, outside a CUDA graph capture: the
+    update scratch and the kept hits."""
+    self.prepare_update()
+    if self.kept_hits is None:
+      self.kept_hits = self._hits(self.chunk * self.nprobe)
 
   def update(
     self,
@@ -846,14 +880,19 @@ class ProbeVolume:
     if counted:
       self.count(gate)
 
-  def bake(self, inputs: ProbeInputs, lit: Lights, updates: int) -> None:
+  def bake(self, inputs: ProbeInputs, lit: Lights, updates: int, *, gate: Gate | None = None) -> None:
     """The initial bake: `updates` updates of every group, each adding a bounce (the maps
     replaced). The first traces the rays via Wavefront `inputs.rays` and keeps their hits
     (`kernels.RayHits`); the others light the same hits again from the previous update's
-    irradiance (`kernels.bounce_hits`)."""
-    gate = self.always
+    irradiance (`kernels.bounce_hits`), or with `inputs.retrace` trace the same rays again.
+    `gate`: only when its flag is set, on the kept hits (`prepare_rebake`; every launch tests
+    it, as `count`)."""
+    hits = self.no_hits
+    if not inputs.retrace:
+      hits = self._hits(self.chunk * self.nprobe) if gate is None else self.kept_hits
+    assert hits is not None, "a gated bake needs prepare_rebake"
+    gate = self.always if gate is None else gate
     self.directions(gate)
-    hits = self._hits(self.chunk * self.nprobe)
     near_buf, far_buf = self.cascade_buffers()
     inter_passes = (min(4, self.cube.passes[0]), min(4, self.cube.passes[1]))
     for first_group in range(0, self.ngroup, self.chunk):
@@ -862,7 +901,10 @@ class ProbeVolume:
       self._cascade_filter_chunk(near_buf, far_buf, first_group, n, hysteresis=0.0, gate=gate)
       for b_idx in range(updates - 1):
         self.refresh(gate, passes=inter_passes)
-        self._bounce_chunk(hits, gate, first_group, n)
+        if inputs.retrace:
+          self._trace_chunk(inputs, lit, gate, first_group, n, hits)
+        else:
+          self._bounce_chunk(hits, gate, first_group, n)
         if b_idx == updates - 2:
           self._cascade_filter_chunk(near_buf, far_buf, first_group, n, hysteresis=0.0, gate=gate)
         else:

@@ -33,9 +33,11 @@ from raywarp.scene.lighting import checks as light_checks
 from raywarp.scene.model import checks, geometry, lights, rayw
 from raywarp.scene.model.lights import Cameras, Environments, Lights
 from raywarp.scene.model.material import Displacement, Material, OpenPbrExtras
+from raywarp.scene.model.medium import Medium
 from raywarp.scene.model.mesh_update import MeshCapacity, MeshUpdate, dynamic_parts, encode_parts, materials_of
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
+from raywarp.scene.model.shader_graph import BINDING_TEXTURE, LEAF_MATERIAL, GraphProgram, concatenate
 from raywarp.scene.model.table import record_columns
 from raywarp.scene.model.tables import Images, Instances, MaterialExtras, Materials, Textures, texel_digest
 from raywarp.scene.model.types import (
@@ -89,6 +91,7 @@ class SceneBuilder:
     self._texture_keys: dict[tuple[ImageId, int, int, int], TextureId] = {}
     self._materials: list[Material] = []
     self._material_keys: dict[Material, MaterialId] = {}
+    self._graphs: dict[int, GraphProgram] = {}
     self._instances = InstancePool()
     self._lights: list[lights.Light] = []
     self._light_bodies: list[int] = []  # `Instances.bodies` index of each light's body (-1: static)
@@ -280,6 +283,26 @@ class SceneBuilder:
       self._materials.append(material)
     return self._material_keys[material]
 
+  def set_material_graph(self, material: int, program: GraphProgram) -> None:
+    """Shades material `material` through the node graph `program` (one root row, e.g. from
+    `shader_graph.GraphBuilder.build`), replacing its earlier graph. Its leaves name materials
+    added without a graph, its IMAGE bindings textures added; the scene's graph tables relocate
+    every material's program (`shader_graph.concatenate`).
+
+    Raises:
+      ValueError: for a material not added, a program of several roots, or a leaf material or
+        texture not added (a leaf material with a graph of its own: when the scene is built).
+    """
+    m = checks.index("material", material, len(self._materials), where="set_material_graph", optional=False)
+    if program.nmaterial != 1:
+      raise ValueError(f"set_material_graph: a material's program has one root row, has {program.nmaterial}")
+    for base in program.leaves[:, LEAF_MATERIAL].tolist():
+      checks.index("leaf material", base, len(self._materials), where="set_material_graph", optional=False)
+    for texture in program.bindings[:, BINDING_TEXTURE].tolist():
+      if texture >= len(self._textures):
+        raise ValueError(f"set_material_graph: texture {texture} not added ({len(self._textures)} textures)")
+    self._graphs[m] = program
+
   @property
   def materials(self) -> tuple[Material, ...]:
     """The materials added so far (material id = index)."""
@@ -468,6 +491,30 @@ class SceneBuilder:
     if data:
       self.meta["light_linking"] = data
 
+  def set_world_medium(self, medium: Medium | None) -> None:
+    """Sets the homogeneous medium filling the world outside every closed solid (stored in
+    `meta`; None: vacuum). A medium that extinguishes light makes the environment behind an
+    unbounded distance of it black, as an infinite slab does."""
+    if medium is None:
+      self.meta.pop("world_medium", None)
+    else:
+      self.meta["world_medium"] = medium.as_json()  # pyrefly: ignore[bad-assignment]
+
+  def set_material_medium(self, material: MaterialId, medium: Medium | None) -> None:
+    """Sets the homogeneous medium inside the closed solids of `material` in place of its OpenPBR
+    transmission volume, e.g. a Blender volume closure (`scene.model.medium`; stored in `meta`;
+    None: the OpenPBR volume again). The upload raises unless the material is a solid
+    (transmission_weight 1, not thin-walled)."""
+    media = dict(self.meta.get("material_media") or {})  # pyrefly: ignore[no-matching-overload]
+    if medium is None:
+      media.pop(str(int(material)), None)
+    else:
+      media[str(int(material))] = medium.as_json()
+    if media:
+      self.meta["material_media"] = media  # pyrefly: ignore[bad-assignment]
+    else:
+      self.meta.pop("material_media", None)
+
   def _scene(self, images: Images, probed: Sequence[blob.Probed]) -> Scene:
     """The scene of every table (`images`: the image rows; its texel blob comes later)."""
     tex = np.asarray(self._textures, dtype=np.int64).reshape(-1, 4)
@@ -497,6 +544,7 @@ class SceneBuilder:
       lights=Lights.from_records(self._lights, bodies=self._light_bodies),
       environments=Environments.from_records(self._envs),
       cameras=Cameras.from_columns(record_columns(cameras, Cameras.SCHEMA), {"names": [n for n, _ in self._cameras]}),
+      graph=concatenate(self._graphs, len(self._materials)) if self._graphs else None,
       report=self.report,
       meta=self.meta,
     )

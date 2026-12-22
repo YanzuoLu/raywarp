@@ -1,12 +1,14 @@
 """The disk-cache keys of the bakes (`baked.Baked`: light grid, GI volume) and the
 keys deciding when a bake is redone (`grid_key`, `probe_key`): what each bake reads, world 0's rows
 only (`world0`), the geometry behind the BVH handles (`shapes`), never a BVH (the lookup comes
-before any build)."""
+before any build). A GI volume whose probes read the render camera through node graphs
+(`camera_dependence`) is never cached."""
 
 from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 from typing import TYPE_CHECKING, Final
 
 import numpy as np
@@ -17,6 +19,7 @@ from raywarp.core.kernels.abi.features import Features, software_view
 from raywarp.core.pipeline.frame import Frame
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import host_copy
+from raywarp.core.shade.gi import camera_watch
 from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.trace import frame_structs
 from raywarp.settings.fields import exposure_from_ev100
@@ -45,7 +48,8 @@ WORLD_ROWS: Final = frozenset(f.name for f in dataclasses.fields(Frame)) - _SHAR
 # every frame), the lights' hot records (derived from `lights`), and the user's ambient fill
 # (`Params.ambient`: added at camera and reflection hits only, the probes do not see it), and the
 # build word copies (`bits`, `bits2`: the serving build's, whose probe-relevant part the host key
-# holds, `probe_features`: a tier build and the settings' own bake alike).
+# holds, `probe_features`: a tier build and the settings' own bake alike), and the node graphs'
+# register scratch (`graph_scratch`: working memory, the graphs' tables are hashed).
 UNHASHED: Final = frozenset(
   {
     "group_root",
@@ -57,6 +61,7 @@ UNHASHED: Final = frozenset(
     "bits",
     "bits2",
     "extras",
+    "graph_scratch",
   }
 )
 
@@ -134,11 +139,42 @@ def emission_varies(scene: GpuScene, per_world_fields: Set[str]) -> bool:
 
 def probe_key(ctx: FrameContext) -> tuple[object, ...]:
   """What the GI volume was baked for besides the scene: the probe-relevant Features of the
-  settings (`probe_features`), the settings tagged `rebuild="gi"` and, in a scene of
-  display-relative emission, the renderer's exposure (the probes light that emission at it:
-  `frame_structs.probe_environment`; physical emission does not depend on it)."""
+  settings (`probe_features`), the settings tagged `rebuild="gi"`, in a scene of
+  display-relative emission the renderer's exposure (the probes light that emission at it:
+  `frame_structs.probe_environment`; physical emission does not depend on it), and with node
+  graphs what the probes read of the render camera (`camera_dependence`) and the graphs' tables
+  (`graph_digest`)."""
   relative = () if ctx.scene.capabilities.physical_emission else (ctx.settings.exposure.render_ev100(),)
-  return (probe_features(ctx), *ctx.settings.rebuild_inputs("gi"), *relative)
+  graphs = () if ctx.scene.graph is None else (camera_dependence(ctx), graph_digest(ctx.scene))
+  return (probe_features(ctx), *ctx.settings.rebuild_inputs("gi"), *relative, *graphs)
+
+
+def camera_dependence(ctx: FrameContext) -> int:
+  """What the probes' light reads of a world's render camera 0 (`shade/gi/camera_watch.py`)
+  through the node graphs of the material rows the frame can show (every row when the per-world
+  tables or the binding choose materials; a root's whole code, its normal's too):
+  `camera_watch.NONE`, `POSE` (Camera coordinates) or `PROJECTION` (Window coordinates)."""
+  scene = ctx.scene
+  rows = scene._graph_camera_rows  # noqa: SLF001 (the upload's host metadata)
+  if scene.graph is None or not rows:
+    return camera_watch.NONE
+  program = scene.graph.program
+  live = ctx.per_world_fields | set(scene.binding.slots(None))
+  if "instance.material" not in live:
+    shown = scene.material_use.instance_material
+    rows = rows & set(np.unique(shown[shown >= 0]).tolist())
+  return max((program.camera_reads(m) for m in rows), default=camera_watch.NONE)
+
+
+def graph_digest(scene: GpuScene) -> str:
+  """A digest of the scene's node-graph tables (`GraphProgram.tables`; "" without graphs)."""
+  if scene.graph is None:
+    return ""
+  h = hashlib.sha256()
+  for name, table in scene.graph.program.tables().items():
+    h.update(name.encode())
+    h.update(np.ascontiguousarray(table).tobytes())
+  return h.hexdigest()
 
 
 def probe_features(ctx: FrameContext) -> Features:
@@ -159,7 +195,11 @@ def gi_key(
 ) -> bake_cache.Digest | None:
   """The bake cache key of a GI volume baked from frame `source` over `groups` (`bake_cache.key`):
   every input of the placement and of the bake (world 0's frame before the volume exists;
-  `see_host`, `hidden`: the instances the probe rays pass and do not see)."""
+  `see_host`, `hidden`: the instances the probe rays pass and do not see). None when the probes
+  read the render camera (`camera_dependence`): their light is never read from or written to the
+  disk cache."""
+  if camera_dependence(ctx) != camera_watch.NONE:
+    return None
   inputs = (
     frame_structs.probe_materials(ctx, source),
     frame_structs.probe_environment(ctx, source),

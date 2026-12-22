@@ -29,7 +29,9 @@ from raywarp.core.pipeline.gpu_scene.binding import SLOTS
 from raywarp.core.pipeline.gpu_scene.gpu_scene import initial_ray_visibility, ray_bits
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.worlds import sharing
+from raywarp.core.pipeline.worlds.leaf_recipes import LeafRecipes
 from raywarp.core.pipeline.worlds.optics import OpticsTables, WorldOptics, every_closed, switched
+from raywarp.core.pipeline.worlds.raw_base import RawBaseColors
 from raywarp.core.pipeline.worlds.validator import Range
 from raywarp.core.post.grading.look import LOOK_FIELDS
 from raywarp.settings.fields import exposure_from_ev100
@@ -42,6 +44,7 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.derive.fields import DerivedSlot
   from raywarp.core.pipeline.gpu_scene.binding import PoseBuffers, Slots
   from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
+  from raywarp.core.pipeline.upload.materials import GraphArrays
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -219,6 +222,16 @@ def absent_slots(*, nworld: int, nlight: int, ninstance: int, nmaterial: int, de
     "shared.rot": wp.zeros(1, dtype=wp.mat33, device=device),
     "material.base_diffuse_roughness": wp.empty((1, 0), dtype=float, device=device),
     "material.specular_weight": wp.empty((1, 0), dtype=float, device=device),
+    "material.raw_base_color": wp.empty((1, 0), dtype=wp.vec4, device=device),
+    "material.leaf_affine": wp.empty((1, 0), dtype=tex_affine, device=device),
+    "material.raw_alpha_cutoff": wp.empty((1, 0), dtype=float, device=device),
+    "material.coat_roughness": wp.empty((1, 0), dtype=float, device=device),
+    "material.base_roughness": wp.empty((1, 0), dtype=float, device=device),
+    "material.surface_tint": wp.empty((1, 0), dtype=wp.vec3, device=device),
+    "material.mask_affine": wp.empty((1, 0), dtype=wp.vec2, device=device),
+    "material.specular_ior": wp.empty((1, 0), dtype=float, device=device),
+    "material.coat_weight": wp.empty((1, 0), dtype=float, device=device),
+    "material.coat_ior": wp.empty((1, 0), dtype=float, device=device),
     "material.specular_anisotropy": wp.zeros((1, nm), dtype=wp.vec2, device=device),
     "material.fuzz": wp.zeros((1, nm), dtype=wp.vec2, device=device),
     "material.fuzz_color": wp.ones((1, nm), dtype=wp.vec3, device=device),
@@ -456,8 +469,11 @@ def _check_overridable(field: str) -> None:
     raise ValueError(f"{field} is a pose: write it through the simulator state or camera_pose")
   if field in DERIVED_SLOTS:
     raise ValueError(f"{field} is derived per frame from {DERIVED_SLOTS[field]}: declare and write that")
+  if field in bind.VIEW_SLOTS:
+    raise ValueError(f"{field} reads the declared material.base_color: declare and write that")
   if field not in bind.SLOTS and field not in RENDERER_FIELDS and field not in DERIVED_FIELDS:
-    known = sorted(set(bind.SLOTS) - bind.FIXED_SLOTS - set(DERIVED_SLOTS) | set(RENDERER_FIELDS) | set(DERIVED_FIELDS))
+    hidden = bind.FIXED_SLOTS | bind.VIEW_SLOTS
+    known = sorted(set(bind.SLOTS) - hidden - set(DERIVED_SLOTS) | set(RENDERER_FIELDS) | set(DERIVED_FIELDS))
     raise ValueError(f"unknown per-world field {field!r}; one of {known}")
 
 
@@ -524,6 +540,20 @@ class PerWorldTables:
     # declared, or a binding that hides nothing) and the frame's slots it replaces.
     self.shown_color: wp.array[wp.vec4, [int, int]] | None = None
     self.composed: dict[str, AnyDeviceArray] = {}
+    # The base colors derived from the declared raw ones or for graph leaves' MASK rows
+    # (`raw_base`; None: none), the declared raw maps and cutoffs of graph leaves and the plain
+    # surfaces' tables derived from them (`leaf_recipes`; None: none), the scene's graph tables
+    # they read (None: no graphs), the declared fields and `PerWorld.alpha`.
+    self.raw_base: RawBaseColors | None = None
+    self.recipes: LeafRecipes | None = None
+    self._graph: GraphArrays | None = None
+    self._declared: frozenset[str] = frozenset()
+    self._alpha = False
+    self._no_tint: wp.array2d[wp.vec3] | None = None
+    self._no_textures: wp.array3d[int] | None = None
+    self._no_colors: wp.array2d[wp.vec4] | None = None
+    self._no_maps: wp.array3d[tex_affine] | None = None
+    self._no_cutoffs: wp.array2d[float] | None = None
     self._version: int = 0
     self._frame_cache: tuple[tuple[object, ...], tuple[object, ...], Frame] | None = None
 
@@ -570,9 +600,18 @@ class PerWorldTables:
       derived=derived,
       ray_visibility=ray_visibility,
     )
+    t._graph = scene.graph
+    t._declared = declared
+    t._alpha = alpha
+    t._no_tint = wp.empty((1, 0), dtype=wp.vec3, device=dev)
+    t._no_textures = wp.empty((1, 0, 0), dtype=int, device=dev)
+    t._no_colors = wp.empty((1, 0), dtype=wp.vec4, device=dev)
+    t._no_maps = wp.empty((1, 0, 0), dtype=tex_affine, device=dev)
+    t._no_cutoffs = wp.empty((1, 0), dtype=float, device=dev)
     t.mapped_diffuse = "material.base_diffuse_roughness" in declared and bool(
       declared & {"material.texture", "material.tex_affine"}
     )
+    t.recipes = t._leaf_recipes(scene, tint=False)
     if layout.compact:
       k = max(len(layout.shared), 1)
       pos, rot = wp.zeros(k, dtype=wp.vec3, device=dev), wp.zeros(k, dtype=wp.mat33, device=dev)
@@ -615,6 +654,8 @@ class PerWorldTables:
       slots["light.active"] = self.panels_off
     if self.derived.emission_maps is not None:
       slots["material.texture"], slots["material.tex_affine"] = self.derived.emission_maps
+    if scene.graph is not None:
+      slots["material.leaf_affine"] = scene.graph.leaf_affine
     return bind.merged(slots, self.derived.material_inputs())
 
   def instance_material[S](self, scene: GpuScene[S], sim: S | None) -> AnyDeviceArray | None:
@@ -632,15 +673,86 @@ class PerWorldTables:
       return
     live = bind.slot(scene.binding.slots(sim), "instance.color")
     if live is None:
-      if self.composed:
-        self.composed = {}
+      if "instance.color" in self.composed:
+        self.composed = {name: a for name, a in self.composed.items() if name != "instance.color"}
         self._bump_version()
       return
     color = self.overrides["instance.color"]
     wp.launch(_keep_hidden, dim=self.shown_color.shape, inputs=[color, live], outputs=[self.shown_color], device=color.device)
     if self.composed.get("instance.color") is not self.shown_color:
-      self.composed = {"instance.color": self.shown_color}
+      self.composed = {**self.composed, "instance.color": self.shown_color}
       self._bump_version()
+
+  def derive_base[S](self, scene: GpuScene[S], slots: Slots) -> None:
+    """The call's tables derived for graph leaves' raw inputs from its `slots` (the scene's and
+    binding's, `scene_slots`) under the declared ones and the live surface tint: the base colors
+    (`RawBaseColors.derive`), the leaves' maps and the plain surfaces' maps, cutoffs and texel
+    maps (`LeafRecipes.derive`); nothing without them (device work only)."""
+    if self.raw_base is None and self.recipes is None:
+      return
+    tint = self.composed.get("material.surface_tint", self._no_tint)
+    textures = self.overrides.get("material.texture", slots.get("material.texture", self._no_textures))
+    cutoffs = self.overrides.get("material.alpha_cutoff", slots.get("material.alpha_cutoff"))
+    raw_cutoffs = self.composed.get("material.raw_alpha_cutoff", self._no_cutoffs)
+    ntexture = scene.texture_array.shape[0]
+    if self.raw_base is not None:
+      colors = self.overrides.get("material.base_color", slots.get("material.base_color"))
+      self.raw_base.derive(colors, tint, textures, ntexture, raw_cutoffs)
+    if self.recipes is not None:
+      raw = self.raw_base.user if self.raw_base is not None and self.raw_base.user is not None else None
+      self.recipes.derive(
+        maps=self.overrides.get("material.tex_affine", slots.get("material.tex_affine", self._no_maps)),
+        colors=raw if raw is not None else self._no_colors,
+        tint=tint,
+        textures=textures,
+        ntexture=ntexture,
+        cutoffs=cutoffs,
+        raw_cutoffs=raw_cutoffs,
+      )
+
+  def _leaf_recipes[S](self, scene: GpuScene[S], *, tint: bool) -> LeafRecipes | None:
+    """The graph leaves' declared raw maps and cutoffs and the plain surfaces' tables derived from
+    them (`LeafRecipes`) the declared fields and a live surface tint (`tint`) need; None: none."""
+    graph = self._graph
+    if graph is None or not (graph.colored or graph.masked):
+      return None
+    colored, masked = graph.colored, graph.masked
+    declared = self._declared
+    maps = scene.tables.get("material.tex_affine")
+    declared_maps = "material.tex_affine" in declared
+    cut = "material.alpha_cutoff" in declared
+    split = "material.base_color" in declared and RawBaseColors.splits(graph.optics)
+    fold = maps is not None and (
+      (colored and (declared_maps or split or tint)) or (masked and (declared_maps or cut))
+    )
+    test = masked and (declared_maps or cut or "material.texture" in declared or (split and self._alpha))
+    gather = declared_maps and graph.leaf_affine.shape[1] > 0
+    if not (fold or test or gather):
+      return None
+    roles = maps.shape[2] if maps is not None else 0
+    if self.mapped_diffuse and roles == NTEXROLE:
+      roles = NOPENPBR_TEXROLE
+    return LeafRecipes(
+      graph.optics,
+      graph.leaf_affine_slot,
+      graph.leaf_affine,
+      nworld=self.nworld,
+      nmat=scene.nmaterial,
+      roles=roles,
+      alpha=self._alpha,
+      gather=gather,
+      fold=fold,
+      test=test,
+    )
+
+  def bind_surface_tint[S](self, scene: GpuScene[S], tint: wp.array2d[wp.vec3]) -> None:
+    """Reads the live (nworld, nmat) surface tint `tint` of graph leaves' rows from now on
+    (`GraphTables.surface_tint`), its plain surfaces' maps folded with it (`LeafRecipes`)."""
+    self.composed = {**self.composed, "material.surface_tint": tint}
+    if self.recipes is None or self.recipes.maps is None:
+      self.recipes = self._leaf_recipes(scene, tint=True)
+    self._compose_leaf()
+    self._bump_version()
 
   def _slot_table[S](self, scene: GpuScene[S], live: Slots, field: str) -> AnyDeviceArray | None:
     """The call's table of slot `field`: the colors with the binding's hiding (`write_colors`),
@@ -748,14 +860,68 @@ class PerWorldTables:
     )
     if field == "instance.material" and self.derived.select_shading:
       self._declare_slot(SHADING_SLOT, scene_slots)
+    graph = self._graph
+    if field == "material.base_color" and graph is not None and RawBaseColors.splits(graph.optics):
+      self.raw_base = RawBaseColors(
+        graph.optics,
+        graph.leaf_affine_slot,
+        base,
+        array,
+        nworld=self.nworld,
+        alpha=self._alpha,
+        masks=self._masks_vary(),
+      )
+    if self.recipes is not None and field == "material.tex_affine" and self.recipes.recipes is not None:
+      self.recipes.start_maps(array)
+    if self.recipes is not None and field == "material.alpha_cutoff":
+      self.recipes.start_cutoffs(array)
+    self._compose_leaf()
     self._bump_version()
     return array
 
+  def _masks_vary(self) -> bool:
+    """Whether a graph leaf's MASK row's cutoff or opacity map varies per world (a declared cutoff
+    or texture table: `RawBaseColors`)."""
+    graph = self._graph
+    return graph is not None and graph.masked and bool(self._declared & {"material.alpha_cutoff", "material.texture"})
+
+  def _compose_leaf(self) -> None:
+    """The frame's tables for graph leaves' raw inputs: the derived base colors and the declared
+    ones raw (`RawBaseColors`), the gathered maps, the plain surfaces' maps, cutoffs and texel maps
+    and the declared MASK cutoffs (`LeafRecipes`)."""
+    composed = dict(self.composed)
+    if self.raw_base is not None:
+      composed["material.base_color"] = self.raw_base.derived
+      if self.raw_base.user is not None:
+        composed["material.raw_base_color"] = self.raw_base.user
+    r = self.recipes
+    if r is not None:
+      if r.recipes is not None:
+        composed["material.leaf_affine"] = r.recipes
+      if r.maps is not None:
+        composed["material.tex_affine"] = r.maps
+      if r.cutoffs is not None and r.masks is not None:
+        composed["material.alpha_cutoff"] = r.cutoffs
+        composed["material.mask_affine"] = r.masks
+    cutoffs = self.overrides.get("material.alpha_cutoff")
+    if cutoffs is not None and r is not None and self._masks_vary():
+      composed["material.raw_alpha_cutoff"] = cutoffs
+    self.composed = composed
+
   def declare_live(self, scene_slots: Slots) -> None:
     """After the declared fields: the slots derived from the binding's live inputs
-    (`derived_fields.reads_shininess`: the roughness from MuJoCo's batched shininess)."""
+    (`derived_fields.reads_shininess`: the roughness from MuJoCo's batched shininess) and the base
+    colors graph leaves' varying MASK rows need without a declared base color (`RawBaseColors`)."""
     if self.derived.shininess:
       self._declare_slot(SHININESS_SLOT, scene_slots)
+    graph = self._graph
+    if self.raw_base is None and graph is not None and self._masks_vary():
+      base = bind.slot(scene_slots, "material.base_color")
+      self.raw_base = RawBaseColors(
+        graph.optics, graph.leaf_affine_slot, base, None, nworld=self.nworld, alpha=self._alpha, masks=True
+      )
+      self._compose_leaf()
+      self._bump_version()
 
   def _rows(self, base: AnyDeviceArray, *, extra_texture_role: bool = False) -> AnyDeviceArray:
     """A (nworld, ...) copy of the scene's `base` table: one row repeated, nworld rows as they
@@ -810,6 +976,9 @@ class PerWorldTables:
       return False
     self.overrides[field] = array
     self.derived.bind(field, array)
+    if field == "material.base_color" and self.raw_base is not None and self.raw_base.user is not None:
+      self.raw_base.bind(array)
+    self._compose_leaf()
     self._views.clear()
     self._bump_version()
     return True

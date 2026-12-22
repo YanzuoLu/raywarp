@@ -52,8 +52,17 @@ from raywarp.core.pipeline.upload import lights as light_upload
 from raywarp.core.pipeline.upload import mesh_lod as mesh_lod_upload
 from raywarp.core.pipeline.upload import meshes as mesh_upload
 from raywarp.core.pipeline.upload import writable as writable_upload
-from raywarp.core.pipeline.upload.capabilities import capabilities
-from raywarp.core.pipeline.upload.materials import InstanceMaterials, PreparedMaterials, instance_materials, material_tables
+from raywarp.core.pipeline.upload.capabilities import capabilities, graph_uses
+from raywarp.core.pipeline.upload.materials import (
+  InstanceMaterials,
+  PreparedMaterials,
+  graph_arrays,
+  instance_materials,
+  leaf_optics,
+  material_tables,
+  material_use,
+)
+from raywarp.core.pipeline.upload.media import scene_media
 from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOptions
 from raywarp.core.pipeline.upload.uv_plans import UvPlans, uv_plans
 from raywarp.core.shade.lights.ies import IesLights
@@ -89,7 +98,8 @@ def upload[S](
   """GpuScene of a host scene (see the module docstring), on `device` (default: the current one).
 
   Field mapping and approximations: the module docstring (counted in `scene.model.report` under
-  `gpu.*`).
+  `gpu.*`). An input the core does not render, active on a material an instance references, stops
+  it before any upload work (`scene.model.unsupported`).
 
   Args:
     scene: the host scene.
@@ -97,7 +107,13 @@ def upload[S](
     binding: what poses the instances (default: `StaticPoses`, the host scene's poses; the
       Newton adapter passes its `NewtonBinding`).
     options: texture storage, emissive panel lights and the environment sun (`SceneOptions`).
+
+  Raises:
+    UnsupportedInputError: for an active input the core does not render
+      (`scene.model.unsupported.UNSUPPORTED`, or one a material's graph drives:
+      `scene.model.graph_inputs`) on a material an instance references.
   """
+  material_use(scene, _names(scene), scene.instances.material.tolist()).check()
   report = scene.report
   dev = wp.get_device(device)
   writable = writable_upload.writable_rows(scene)
@@ -151,6 +167,11 @@ def _names(scene: Scene) -> list[str]:
   return [paths[p] if 0 <= p < len(paths) else "" for p in np.asarray(inst.prim).tolist()]
 
 
+def _graph_reads_uv1(scene: Scene) -> bool:
+  """Whether a material's node graph reads the meshes' second UV set."""
+  return scene.graph is not None and scene.graph.reads_uv(1)
+
+
 def _shapes(
   scene: Scene,
   report: LoadReport,
@@ -173,7 +194,9 @@ def _shapes(
   meshes, uploaded = mesh_upload.core_meshes(
     scene,
     plan.used,
-    second_set=bool(np.any(plans.uv_set == 1) and np.any(np.asarray(scene.meshes.uv1_num)[plan.used] > 0)),
+    second_set=bool(
+      (np.any(plans.uv_set == 1) or _graph_reads_uv1(scene)) and np.any(np.asarray(scene.meshes.uv1_num)[plan.used] > 0)
+    ),
     report=report,
     device=device,
     writable=bool(assets),
@@ -374,15 +397,22 @@ def _camera_slots(cams: env_upload.SceneCameras, device: wp.Device) -> dict[str,
 
 
 def _optix_context(device: wp.Device) -> None:
-  """Creates `device`'s OptiX context (`trace.optix.context.device_context`, ~0.1 s) before the
-  upload's threads start, so an OptiX Renderer finds it made: `optixDeviceContextCreate` on a worker
-  thread beside the texture creation and allocations of the others crashed the process (3 of ~220
-  scene loads, RTX PRO 6000). Nothing on the CPU or where OptiX cannot load
-  (`trace.optix.api.unavailable_reason`: the Renderer reports it when OptiX is asked for)."""
+  """Acquires `device`'s CUDA context, then creates its OptiX context
+  (`trace.optix.context.device_context`, ~0.1 s), before the upload's threads start. Warp acquires a
+  device's primary context on its first use and makes the context's stream after: a second thread
+  using the device in between finds the context without a stream (a texture creation of the
+  material thread failed on it where OptiX cannot load). An OptiX Renderer finds its context made:
+  `optixDeviceContextCreate` on a worker thread beside the texture creation and allocations of the
+  others crashed the process (3 of ~220 scene loads, RTX PRO 6000). Nothing on the CPU; no OptiX
+  context where OptiX cannot load (`trace.optix.api.unavailable_reason`: the Renderer reports it
+  when OptiX is asked for)."""
   from raywarp.core.trace.optix import api as optix_api  # noqa: PLC0415 (only loaded with CUDA)
   from raywarp.core.trace.optix.context import device_context  # noqa: PLC0415
 
-  if device.is_cuda and optix_api.unavailable_reason() is None:
+  if not device.is_cuda:
+    return
+  _ = device.context
+  if optix_api.unavailable_reason() is None:
     device_context(device)
 
 
@@ -598,7 +628,7 @@ def _upload[S](
     bound_radius=shapes.radius,
     meshes=shapes.meshes,
     mesh_instances=shapes.instances,
-    material_uv=mesh_upload.material_uv_tables(scene, shapes.plan, plans, device=device),
+    material_uv=mesh_upload.material_uv_tables(scene, shapes.plan, plans, graph_uv1=_graph_reads_uv1(scene), device=device),
     textures=pool.textures,
     texture_array=bake_cache.register_texture_array(
       wp.array(pool.textures, dtype=wp.Texture2D, device=device), pool.textures
@@ -626,6 +656,7 @@ def _upload[S](
     optics_inputs=inst_mats.inputs,
     instance_names=names,
     instance_labels=inst.label_of() if np.any(np.asarray(inst.label) >= 0) else [],
+    material_use=material_use(scene, names, inst.material.tolist()),
     report=report,
     layers=_layer_tables(scene, tables, shapes, caps),
     portals=lit.portals,
@@ -634,4 +665,20 @@ def _upload[S](
     shadow_link_mask=shadow_link_mask,
     inst_light_link_mask=inst_light_link_mask,
     inst_shadow_link_mask=inst_shadow_link_mask,
+    media=scene_media(scene, device),
+    graph=None
+    if scene.graph is None
+    else graph_arrays(
+      scene.graph,
+      tables.graph_image_slots,
+      device=device,
+      optics=leaf_optics(scene, tables.optics.volume),
+      leaf_slots=tables.leaf_slots,
+      leaf_affine=tables.leaf_affine,
+    ),
+    _graph_image_slots=dict(tables.graph_image_slots),
+    _graph_uses=graph_uses(scene, tables, plan=shapes.plan, inst=inst_mats),
+    _graph_camera_rows=frozenset()
+    if scene.graph is None
+    else frozenset(m for m in range(scene.graph.nmaterial) if scene.graph.reads_camera(m)),
   )

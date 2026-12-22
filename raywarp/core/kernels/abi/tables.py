@@ -111,11 +111,24 @@ def material_rgba(
   """The color a shape of color `rgba` and material `mat_id` (< 0: none) renders with in world
   `worldid` (`color_rule`: the scene's `ColorRule`; MuJoCo geoms and flexes alike)."""
   if mat_id >= 0:
-    if color_rule == wp.static(int(ColorRule.TINT)):
-      rgba = wp.cw_mul(rgba, batched(material_base_color, worldid, mat_id))
-    elif rgba[0] == 0.5 and rgba[1] == 0.5 and rgba[2] == 0.5 and rgba[3] == 1.0:
-      # MuJoCo: the default geom (flex) rgba defers to the material's color.
-      rgba = batched(material_base_color, worldid, mat_id)
+    return tinted_rgba(color_rule, rgba, batched(material_base_color, worldid, mat_id))
+  return finite_rgba(rgba)
+
+
+@wp.func
+def tinted_rgba(
+  # In:
+  color_rule: int,
+  rgba: wp.vec4,
+  material: wp.vec4,
+) -> wp.vec4:
+  """The color a shape of color `rgba` renders with under a material of color `material`
+  (`color_rule`: the scene's `ColorRule`)."""
+  if color_rule == wp.static(int(ColorRule.TINT)):
+    rgba = wp.cw_mul(rgba, material)
+  elif rgba[0] == 0.5 and rgba[1] == 0.5 and rgba[2] == 0.5 and rgba[3] == 1.0:
+    # MuJoCo: the default geom (flex) rgba defers to the material's color.
+    rgba = material
   return finite_rgba(rgba)
 
 

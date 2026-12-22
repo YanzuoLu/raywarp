@@ -95,12 +95,14 @@ class Appearance:
     segments: the scene's segment ids and labels (None without a segmentation output).
     visibility: (nworld, ninstance) instance visibility (None: everything visible).
     material_colors: (nworld, nmaterial) live base colors (None: the scene's).
+    surface_tint: (nworld, nmaterial) graph leaves' live surface tint (None: their rows' own).
     material_scalars: live scalar material tables by per-world field.
   """
 
   segments: SegmentTables | None = None
   visibility: np.ndarray[[int, int], np.dtype[np.bool_]] | None = None
   material_colors: wp.array[wp.vec4, [int, int]] | None = None
+  surface_tint: wp.array[wp.vec3, [int, int]] | None = None
   material_scalars: Mapping[str, wp.array[float, [int, int]]] = dataclasses.field(default_factory=dict)
 
 
@@ -457,6 +459,8 @@ class CameraGroup:
     try:
       if a.material_colors is not None:
         r.bind_per_world("material.base_color", a.material_colors)
+      if a.surface_tint is not None:
+        r._bind_surface_tint(a.surface_tint)  # noqa: SLF001  # the adapter's internal view
       for field, table in a.material_scalars.items():
         r.bind_per_world(field, table)
       if a.visibility is not None:

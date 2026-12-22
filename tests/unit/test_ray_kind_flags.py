@@ -13,6 +13,7 @@ import warp as wp
 from raywarp import RayVisibility
 from raywarp.core.kernels import layer, wf_common
 from raywarp.core.kernels.abi import rays
+from raywarp.core.shade.materials import graph
 
 # The device the kernel runs on (a module global: a GPU run of these checks sets it).
 DEVICE = "cpu"
@@ -79,23 +80,22 @@ WORLDS = [0, 1, wf_common.WORLD_MASK]
 def _queue_words(
   worlds: wp.array[int],
   kinds: wp.array[int],
-  layer_out: wp.array2d[int],
-  cl_out: wp.array2d[int],
+  layer_out: wp.array3d[int],
+  cl_out: wp.array3d[int],
 ):
-  """World w's layer word of a ray of each kind that writes the observation AOVs, and the word of
-  the closest-batch ray it is traced as (`_push_layer_ray`)."""
-  w, i = wp.tid()
-  flags = wf_common.kind_flags(kinds[i], wp.static(wf_common.LAYER_KIND_SHIFT)) | wp.static(wf_common.LAYER_FLAG_WRITE_OBS)
+  """Cross each layer's low three flags with both closest-batch culling states."""
+  w, i, options = wp.tid()
+  flags = wf_common.kind_flags(kinds[i], wp.static(wf_common.LAYER_KIND_SHIFT)) | (options & 7)
   word = wf_common._pack_wf(worlds[w], flags)
-  layer_out[w, i] = word
+  layer_out[w, i, options] = word
   read = (word >> wp.static(wf_common.FLAG_SHIFT)) & 0xFF
   kind = wf_common.flags_kind(read, wp.static(wf_common.LAYER_KIND_SHIFT))
-  cl = wf_common.kind_flags(kind, wp.static(wf_common.CL_KIND_SHIFT)) | wp.static(wf_common.CL_FLAG_UNCULLED)
-  cl_out[w, i] = wf_common._pack_wf(word & wp.static(wf_common.WORLD_MASK), cl)
+  cl = wf_common.kind_flags(kind, wp.static(wf_common.CL_KIND_SHIFT)) | (options >> 3)
+  cl_out[w, i, options] = wf_common._pack_wf(word & wp.static(wf_common.WORLD_MASK), cl)
 
 
 def test_queue_words_keep_the_world_and_the_kind():
-  shape = (len(WORLDS), len(KINDS))
+  shape = (len(WORLDS), len(KINDS), 16)
   layer_word, cl_word = (wp.zeros(shape, dtype=int, device=DEVICE) for _ in range(2))
   wp.launch(
     _queue_words,
@@ -105,19 +105,19 @@ def test_queue_words_keep_the_world_and_the_kind():
     device=DEVICE,
   )
   for words, shift, others in (
-    (layer_word.numpy(), wf_common.LAYER_KIND_SHIFT, wf_common.LAYER_FLAG_WRITE_OBS),
-    (cl_word.numpy(), wf_common.CL_KIND_SHIFT, wf_common.CL_FLAG_UNCULLED),
+    (layer_word.numpy(), wf_common.LAYER_KIND_SHIFT, np.arange(16) & 7),
+    (cl_word.numpy(), wf_common.CL_KIND_SHIFT, np.arange(16) >> 3),
   ):
     u = words.astype(np.int64) & 0xFFFFFFFF
-    np.testing.assert_array_equal(u & wf_common.WORLD_MASK, np.repeat(np.array(WORLDS)[:, None], len(KINDS), axis=1))
+    np.testing.assert_array_equal(u & wf_common.WORLD_MASK, np.broadcast_to(np.array(WORLDS)[:, None, None], shape))
     flags = u >> wf_common.FLAG_SHIFT
     index = (flags >> shift) & wf_common.KIND_MASK
-    np.testing.assert_array_equal(index, np.tile([int(k).bit_length() for k in KINDS], (len(WORLDS), 1)))
-    assert np.all(flags & others), "the flags beside the kind stay set"
-    # Nothing above the kind field: the layer's bits 6 and 7, the batch's 4 to 7, stay zero.
+    expected = np.array([int(k).bit_length() for k in KINDS])
+    np.testing.assert_array_equal(index, np.broadcast_to(expected[None, :, None], shape))
+    np.testing.assert_array_equal(flags & ((1 << shift) - 1), np.broadcast_to(others, shape))
     assert np.all(flags >> (shift + wf_common.KIND_BITS) == 0)
     camera = index == 1
-    np.testing.assert_array_equal(camera, np.tile(np.array(KINDS) == RayVisibility.CAMERA, (len(WORLDS), 1)))
+    np.testing.assert_array_equal(camera, np.broadcast_to((np.array(KINDS) == RayVisibility.CAMERA)[None, :, None], shape))
 
 
 # A layer of each coverage: a coverage layer (alpha-blended, cut-out, pane), a transmissive one.
@@ -166,3 +166,54 @@ def test_continuations_take_their_kind_from_the_event():
   )
   want = [[k if e[4] is None else int(e[4]) for k in kinds] for e in EVENTS]
   np.testing.assert_array_equal(out.numpy(), want)
+
+
+@wp.kernel(module="unique")
+def _light_path_chain(events: wp.array1d[int], roughness: wp.array1d[float], out: wp.array2d[int]):
+  flags = wf_common.kind_flags(wp.static(int(RayVisibility.CAMERA)), wp.static(wf_common.LAYER_KIND_SHIFT))
+  direction = wp.vec3(0.0, 0.0, -1.0)
+  normal = -direction
+  for i in range(events.shape[0]):
+    incoming = wf_common.flags_kind(flags, wp.static(wf_common.LAYER_KIND_SHIFT))
+    cover = layer.Coverage()
+    cover.specular_only = events[i] != 0
+    next_dir = wp.where(events[i] == 2, -direction, direction)
+    kind = layer.continuation_kind(incoming, cover, direction, next_dir, normal)
+    flags = wf_common.layer_kind_flags(flags, cover.specular_only, kind, roughness[i]) | wf_common.kind_flags(
+      kind, wp.static(wf_common.LAYER_KIND_SHIFT)
+    )
+    out[i, 0] = flags
+    out[i, 1] = wf_common.layer_ray_kind(flags)
+    out[i, 2] = wf_common.kind_flags(kind, wp.static(wf_common.CL_KIND_SHIFT))
+
+
+def test_coverage_preserves_the_last_interface_for_geometry_and_light_path():
+  events = [0, 0, 1, 0, 2, 0, 1, 1, 2]
+  roughness = [0.4, 0.0, 0.5, 0.0, 0.0, 0.7, 0.3, 0.0, 0.2]
+  c = graph.RAY_CAMERA
+  t = graph.RAY_TRANSMISSION
+  r = graph.RAY_REFLECTION
+  g = graph.RAY_GLOSSY
+  s = graph.RAY_SINGULAR
+  out = wp.empty((len(events), 3), dtype=int, device=DEVICE)
+  wp.launch(
+    _light_path_chain,
+    dim=1,
+    inputs=[wp.array(events, dtype=int, device=DEVICE), wp.array(roughness, dtype=float, device=DEVICE)],
+    outputs=[out],
+    device=DEVICE,
+  )
+  np.testing.assert_array_equal(
+    out.numpy(),
+    [
+      (0x08, c, 2),
+      (0x08, c, 2),
+      (0x2E, t | g, 10),
+      (0x2E, t | g, 10),
+      (0x20, r | s, 8),
+      (0x20, r | s, 8),
+      (0x2E, t | g, 10),
+      (0x2A, t | s, 10),
+      (0x24, r | g, 8),
+    ],
+  )

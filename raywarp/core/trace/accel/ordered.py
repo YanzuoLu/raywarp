@@ -18,12 +18,13 @@ import warp as wp
 
 from raywarp.core.kernels import native
 from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, no_hit
-from raywarp.core.kernels.generic import device_generic, specialize
+from raywarp.core.kernels.generic import compiled_out, device_generic, specialize
 from raywarp.core.trace.accel.instances import (
   SHARED_TREE,
   WORLD_TREE,
   BvhTrees,
   CutAway,
+  HitFilter,
   closer,
   make_candidate,
   make_tree_on,
@@ -216,6 +217,7 @@ def make_ordered_cast(
   cut_away: CutAway | None,
   bound: int = 0,
   world_optics: bool = False,
+  accept: HitFilter | None = None,
 ):
   """cast_ray(geo, worldid, ray) -> closest Hit in nearest-first order; the arguments of
   `cast.make_cast_ray` (closest hits only: any-hit queries walk unordered, `query.make_trace`).
@@ -235,14 +237,17 @@ def make_ordered_cast(
     world_optics=world_optics,
   )
   tree_on = make_tree_on(bound=bound)
+  filtered = accept is not None
+  select_hit = accept if accept is not None else compiled_out
 
   @wp.func
   @device_generic
-  def cast_ray[G: SoftwareFields](
+  def cast_ray[G: SoftwareFields, Q](
     # In:
     geo: G,
     worldid: int,
     ray: Ray,
+    selection: Q = 0,
   ) -> Hit:
     """Closest hit of `ray` in this world's trees (instance -1: none)."""
     best = no_hit(ray.max_dist)
@@ -266,7 +271,11 @@ def make_ordered_cast(
         prim = next_ordered(c, s, ray.origin, rcp_dir, cut)
         if prim < 0:
           break
-        closer(best, candidate(geo, worldid, tree, prim, ray, cut))
+        hit = candidate(geo, worldid, tree, prim, ray, cut)
+        if wp.static(filtered):
+          if hit.dist < 0.0 or not select_hit(geo, worldid, hit, selection):
+            continue
+        closer(best, hit)
     return best
 
   return cast_ray

@@ -144,6 +144,23 @@ class RendererControls[S]:
       self._watch.validator.set_ranges(self._per_world.ranges())
       self._changed()
 
+  def _bind_surface_tint(self, tint: wp.array[wp.vec3, [int, int]]) -> None:
+    """Binds caller device storage as graph leaves' live (nworld, nmaterial) surface tint, the
+    transmission tint of their rows' OpenPBR surface (`upload.optics.LeafRows.tinted`), an
+    adapter's view, never a declared field. No values are read back or copied; callers reset the
+    histories of worlds whose tint changed after writing it.
+
+    Raises:
+      ValueError: for another shape, element type or device than the scene's materials.
+      RuntimeError: after `close` (before any change).
+    """
+    self._check_open("_bind_surface_tint")
+    shape = (self.nworld, self.scene.nmaterial)
+    if tint.shape != shape or tint.dtype != wp.vec3 or tint.device != self.scene.device:
+      raise ValueError(f"_bind_surface_tint needs shape {shape}, dtype vec3 on {self.scene.device}")
+    self._per_world.bind_surface_tint(self.scene, tint)
+    self._changed()
+
   def _touch_free_camera(self) -> None:
     """Marks free-camera poses as potentially modified (overridden by `Renderer`)."""
 

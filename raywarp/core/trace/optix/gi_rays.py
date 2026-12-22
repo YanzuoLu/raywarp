@@ -2,6 +2,11 @@
 
 Routes GI probe placement (`survey`, `static`, `walls`, `ao`), probe baking, linear light-group
 basis tracing, and per-world relighting through `ThinTracer` and the scene-free `wf_gi` kernels.
+
+Node graphs: a launch that evaluates them spans at most their scratch lanes (one per ray); a hit
+whose material has several live leaves (`shader_graph.Continuation.LOCAL`) is shaded once per leaf
+on the layer's one closest-hit trace, each pass with its own shadow batch, the passes after the
+first before it where the ray's state steps at pass 0.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ from raywarp.core.trace.optix.dispatch import (
   _wavefront_trace_flags,
   _wavefront_word,
   build_wavefront_structs,
+  leaf_passes,
 )
 
 if TYPE_CHECKING:
@@ -35,6 +41,7 @@ if TYPE_CHECKING:
 
   from raywarp.core.pipeline.frame import Frame
   from raywarp.core.shade.gi import basis as gi_basis
+  from raywarp.core.shade.gi.cube import Cube
   from raywarp.core.shade.gi.relight import RelightTracer
   from raywarp.core.shade.gi.volume import ProbeInputs
   from raywarp.core.trace.context import FrameContext
@@ -374,6 +381,21 @@ class WavefrontGiRays:
     self.frame = frame
     self._prepare_structures = prepare_structures
     self._last_prepared: tuple[int, int, int] | None = None
+    graphs = ctx.scene.graph is not None
+    # The node graphs' scratch lanes a launch spans at most (0: no graphs) and the leaf passes of a
+    # hit (`dispatch.leaf_passes`).
+    self._lanes = ctx.tables.graph_scratch.shape[2] if graphs else 0
+    self._npass = leaf_passes(ctx) if graphs else 1
+
+  def _batch(self, n: int) -> int:
+    """`n` rays a launch at once, capped at the node graphs' scratch lanes."""
+    return min(n, self._lanes) if self._lanes else n
+
+  @property
+  def retraces_bounces(self) -> bool:
+    """Whether a bake's later bounces trace their rays again: a ray can reach several live graph
+    leaves, whose normals one `RayHits` row does not keep."""
+    return self._npass > 1
 
   def prepare(self, n_rays: int) -> None:
     """Eagerly links thin OptiX GI raygen pipelines, allocates probe scratch and chunk dummies,
@@ -435,7 +457,7 @@ class WavefrontGiRays:
       return
     self._ensure_structures(source, colors)
     src = dataclasses.replace(source, instance_color=colors)
-    geo, mats, _lit0, cams, _env0, _out = build_wavefront_structs(self.ctx, src, self.wf.scene)
+    geo, mats, _lit0, cams, _env0, out = build_wavefront_structs(self.ctx, src, self.wf.scene)
     # GI diffuse probe bounces average 256+ rays across 2-cascade neighbors: 1 shadow ray per light
     # is unbiased and avoids Nx shadow-ray blowup in QUALITY (`shadows.samples=4`).
     geo = _copy_struct(geo)
@@ -458,7 +480,7 @@ class WavefrontGiRays:
     else:
       probe_casters = min(caps.n_casters, geo.rt.light_cap) if geo.rt.light_cap > 0 else caps.n_casters
     sh_mult = max(1, probe_casters)
-    batch = max(1, min(n, (1 << 17) // max(1, sh_mult // 4)))
+    batch = self._batch(max(1, min(n, (1 << 17) // max(1, sh_mult // 4))))
     gs = self.wf._gi_scratch()
     gs.ensure(batch, batch * sh_mult, need_probe=True)
 
@@ -480,16 +502,17 @@ class WavefrontGiRays:
         wp.launch(k_emit, dim=cnt, inputs=[launch, gs.probe, first, cnt], outputs=[gs.cb_fwd], device=dev)
         wp.launch(_set_count_kernel, dim=1, inputs=[gs.cb_fwd.count, cnt], device=dev)
         self.wf.tracer.trace_closest_batch(self.ctx, src, geo, cams, chunk, gs.cb_fwd, max_count=cnt)
-        wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[gs.sq.count], device=dev)
-        wp.launch(
-          k_shade,
-          dim=cnt,
-          inputs=[geo, mats, lit_use, env_use, launch, gs.cb_fwd, first, cnt],
-          outputs=[gs.probe, gs.sq],
-          device=dev,
-        )
-        if eff.shadows and caps.n_casters > 0:
-          self.wf.tracer.trace_shadow_batch(self.ctx, src, geo, cams, chunk, gs.sq, max_count=cnt * sh_mult)
+        for leaf_pass in reversed(range(self._npass)):
+          wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[gs.sq.count], device=dev)
+          wp.launch(
+            k_shade,
+            dim=cnt,
+            inputs=[geo, mats, lit_use, cams, env_use, launch, gs.cb_fwd, out, first, cnt, leaf_pass],
+            outputs=[gs.probe, gs.sq],
+            device=dev,
+          )
+          if eff.shadows and caps.n_casters > 0:
+            self.wf.trace_shadows(self.ctx, src, (geo, mats, lit_use, cams, out), chunk, gs.sq, max_count=cnt * sh_mult)
       wp.launch(k_out, dim=cnt, inputs=[env_use, launch, gs.probe, gs.sq, first, cnt], device=dev)
 
   def placement(self, colors: wp.array[wp.vec4, [int, int]]) -> WavefrontPlacement:
@@ -521,7 +544,7 @@ class WavefrontGiRays:
         return
       self._ensure_structures(source, colors)
       src = dataclasses.replace(source, instance_color=colors)
-      geo, mats, _lit0, cams, _env0, _out = build_wavefront_structs(self.ctx, src, self.wf.scene)
+      geo, mats, _lit0, cams, _env0, out = build_wavefront_structs(self.ctx, src, self.wf.scene)
       geo = _copy_struct(geo)
       geo.rt = _copy_struct(geo.rt)
       geo.rt.shadow_samples = 1
@@ -536,7 +559,7 @@ class WavefrontGiRays:
       eff = self.ctx.effective
       caps = self.wf._cached_caps(self.ctx)
       sh_mult = max(1, caps.n_casters)
-      batch = max(1, min(total, (1 << 16) // max(1, max(sh_mult, q.nbasis) // 4)))
+      batch = self._batch(max(1, min(total, (1 << 16) // max(1, max(sh_mult, q.nbasis) // 4))))
       gs = self.wf._gi_scratch()
       gs.ensure(batch, batch * sh_mult, need_basis=True, accum_cap=batch * q.nbasis)
 
@@ -551,6 +574,16 @@ class WavefrontGiRays:
       k_shade = wf_gi.make_basis_shade_step()
       k_scatter = wf_gi.make_basis_scatter()
 
+      shadowed = eff.shadows and caps.n_casters > 0
+      # One leaf: every step's shadows in one batch, traced after the last; several: each leaf
+      # pass's own batch, traced and added at its step.
+      per_pass = self._npass > 1
+
+      def shadows(first: int, cnt: int) -> None:
+        if shadowed:
+          self.wf.trace_shadows(self.ctx, src, (geo, mats, lit_use, cams, out), chunk, gs.sq, max_count=cnt * sh_mult)
+          wp.launch(k_scatter, dim=cnt, inputs=[q, gs.sq, first, cnt], device=dev)
+
       for first in range(0, total, batch):
         cnt = min(batch, total - first)
         wp.launch(k_init, dim=cnt, inputs=[env_use, q, first, cnt], outputs=[gs.basis_st, gs.sq], device=dev)
@@ -559,20 +592,75 @@ class WavefrontGiRays:
           wp.launch(k_emit, dim=cnt, inputs=[q, gs.basis_st, first, cnt], outputs=[gs.cb_fwd], device=dev)
           wp.launch(_set_count_kernel, dim=1, inputs=[gs.cb_fwd.count, cnt], device=dev)
           self.wf.tracer.trace_closest_batch(self.ctx, src, geo, cams, chunk, gs.cb_fwd, max_count=cnt)
-          wp.launch(
-            k_shade,
-            dim=cnt,
-            inputs=[geo, mats, lit_use, env_use, q, gs.cb_fwd, first, cnt, int(step + 1 == n_glass)],
-            outputs=[gs.basis_st, gs.sq],
-            device=dev,
-          )
-        if eff.shadows and caps.n_casters > 0:
-          self.wf.tracer.trace_shadow_batch(self.ctx, src, geo, cams, chunk, gs.sq, max_count=cnt * sh_mult)
-          wp.launch(k_scatter, dim=cnt, inputs=[q, gs.sq, first, cnt], device=dev)
+          for leaf_pass in reversed(range(self._npass)):
+            if per_pass:
+              wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[gs.sq.count], device=dev)
+            wp.launch(
+              k_shade,
+              dim=cnt,
+              inputs=[geo, mats, lit_use, cams, env_use, q, gs.cb_fwd, out, first, cnt, int(step + 1 == n_glass), leaf_pass],
+              outputs=[gs.basis_st, gs.sq],
+              device=dev,
+            )
+            if per_pass:
+              shadows(first, cnt)
+        if not per_pass:
+          shadows(first, cnt)
 
     return trace
 
-  def relight_tracer(  # noqa: PLR0915 (shared-base opaque + moving-light + translucent relight dispatch)
+  def basis_bouncer(
+    self,
+    *,
+    source: Frame,
+    colors: wp.array[wp.vec4, [int, int]],
+  ):
+    """Returns `bounce(q, inputs, cube, vol_scale, indirect)`: one later bounce of the basis bake
+    traced again (`retraces_bounces`), every hit's live graph leaves' bounce times each group's
+    basis cube `cube` added to `indirect` (`wf_gi.make_basis_bounce_step`)."""
+
+    def bounce(
+      q: gi_basis.BasisTraceLaunch, inputs: ProbeInputs, cube: Cube, vol_scale: float, indirect: wp.array3d[wp.vec3]
+    ) -> None:
+      total = q.nray * q.nprobe
+      if total <= 0:
+        return
+      self._ensure_structures(source, colors)
+      src = dataclasses.replace(source, instance_color=colors)
+      geo, mats, _lit0, cams, _env0, out = build_wavefront_structs(self.ctx, src, self.wf.scene)
+      env_use = _copy_struct(inputs.env)
+      env_use.params = _copy_struct(inputs.env.params)
+      toggles.store(env_use, _wavefront_word(self.ctx, self.wf.scene) & ~toggles.GEO_ALL)
+      env_use.params.rt = geo.rt
+      batch = self._batch(max(1, min(total, 1 << 16)))
+      gs = self.wf._gi_scratch()
+      gs.ensure(batch, 1, need_basis=True)
+      chunk = _new_chunk(self.wf.device)
+      chunk.spp = 1
+      chunk.trace_flags = _wavefront_trace_flags(self.ctx, self.wf.scene, centred=False, bake=True)
+      dev = self.wf.device
+      n_glass = 4 if self.ctx.effective.transparency else 1
+      k_init = wf_gi.make_basis_state_init()
+      k_emit = wf_gi.make_basis_emit()
+      k_bounce = wf_gi.make_basis_bounce_step()
+      for first in range(0, total, batch):
+        cnt = min(batch, total - first)
+        wp.launch(k_init, dim=cnt, inputs=[env_use, q, first, cnt], outputs=[gs.basis_st], device=dev)
+        for step in range(n_glass):
+          wp.launch(k_emit, dim=cnt, inputs=[q, gs.basis_st, first, cnt], outputs=[gs.cb_fwd], device=dev)
+          wp.launch(_set_count_kernel, dim=1, inputs=[gs.cb_fwd.count, cnt], device=dev)
+          self.wf.tracer.trace_closest_batch(self.ctx, src, geo, cams, chunk, gs.cb_fwd, max_count=cnt)
+          wp.launch(
+            k_bounce,
+            dim=cnt,
+            inputs=[geo, mats, cams, env_use, q, cube, vol_scale, gs.cb_fwd, out, first, cnt, int(step + 1 == n_glass)],
+            outputs=[gs.basis_st, indirect],
+            device=dev,
+          )
+
+    return bounce
+
+  def relight_tracer(  # noqa: C901, PLR0915 (shared-base opaque + moving-light + translucent relight dispatch)
     self,
     *,
     source: Frame,
@@ -580,7 +668,7 @@ class WavefrontGiRays:
   ) -> RelightTracer:
     """Returns a `RelightTracer` executing `RelightLaunch` via `self.wf.tracer` + `wf_gi`."""
 
-    def trace(launch: gi_kernels.RelightLaunch, inputs: ProbeInputs, lit: Lights, rows: int) -> None:  # noqa: PLR0915
+    def trace(launch: gi_kernels.RelightLaunch, inputs: ProbeInputs, lit: Lights, rows: int) -> None:  # noqa: C901, PLR0915
       total_samples = rows * launch.ncell * launch.nsample
       nray = int(launch.dirs.shape[0])
       if total_samples <= 0 or nray <= 0:
@@ -588,10 +676,10 @@ class WavefrontGiRays:
       self._ensure_structures(source, colors)
       if colors is source.instance_color:
         src = source
-        geo, mats, _lit0, cams, _env0, _out = self.wf._get_structs(self.ctx, source)
+        geo, mats, _lit0, cams, _env0, out = self.wf._get_structs(self.ctx, source)
       else:
         src = dataclasses.replace(source, instance_color=colors)
-        geo, mats, _lit0, cams, _env0, _out = build_wavefront_structs(self.ctx, src, self.wf.scene)
+        geo, mats, _lit0, cams, _env0, out = build_wavefront_structs(self.ctx, src, self.wf.scene)
       geo = _copy_struct(geo)
       geo.rt = _copy_struct(geo.rt)
       geo.rt.shadow_samples = 1
@@ -635,9 +723,13 @@ class WavefrontGiRays:
         # caller explicitly randomized `light.pos` / `light.dir` via `PerWorld`.
         shared_light_pos = src.light_pos.shape[0] <= 1 or "light.pos" not in self.ctx.per_world_fields
         shared_light_dir = src.light_dir.shape[0] <= 1 or "light.dir" not in self.ctx.per_world_fields
+        # The worlds' shadow rays are one set while the hits' surfaces are: one live graph leaf
+        # each, which does not read the worlds' cameras.
+        shared_surfaces = self._npass == 1 and not self.ctx.scene._graph_camera_rows  # noqa: SLF001 (upload metadata)
         shared_light_geom = (
           shared_light_pos
           and shared_light_dir
+          and shared_surfaces
           and src.light_size.shape[0] <= 1
           and src.light_type.shape[0] <= 1
           and src.light_shape.shape[0] <= 1
@@ -647,7 +739,7 @@ class WavefrontGiRays:
         )
         if shared_light_geom:
           vis_slots = base_rays * max(1, lit_use.nlight)
-          batch_rays = max(nray, min(total_samples * nray, 1 << 20))
+          batch_rays = max(nray, self._batch(min(total_samples * nray, 1 << 20)))
           batch_samples = max(1, min(total_samples, batch_rays // nray))
           accum_cap = max(vis_slots, batch_samples * nray)
           gs.ensure(base_rays, base_rays * sh_mult, need_probe=False, accum_cap=accum_cap)
@@ -658,14 +750,16 @@ class WavefrontGiRays:
           if eff.shadows and caps.n_casters > 0 and lit_use.nlight > 0:
             wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[gs.sq.count], device=dev)
             k_bsh = wf_gi.make_relight_base_shadows()
-            wp.launch(
-              k_bsh,
-              dim=base_rays,
-              inputs=[geo, mats, lit_use, env_use, launch, gs.cb_fwd],
-              outputs=[gs.sq],
-              device=dev,
-            )
-            self.wf.tracer.trace_shadow_batch(self.ctx, src, geo, cams, chunk, gs.sq, max_count=base_rays * sh_mult)
+            block = self._batch(base_rays)
+            for first_b in range(0, base_rays, block):
+              wp.launch(
+                k_bsh,
+                dim=min(block, base_rays - first_b),
+                inputs=[geo, mats, lit_use, cams, env_use, launch, gs.cb_fwd, out, first_b],
+                outputs=[gs.sq],
+                device=dev,
+              )
+            self.wf.trace_shadows(self.ctx, src, (geo, mats, lit_use, cams, out), chunk, gs.sq, max_count=base_rays * sh_mult)
           k_sh_ray = wf_gi.make_relight_shade_shared_ray()
           k_red = wf_gi.make_relight_reduce()
           for first_s in range(0, total_samples, batch_samples):
@@ -674,7 +768,7 @@ class WavefrontGiRays:
             wp.launch(
               k_sh_ray,
               dim=cnt_r,
-              inputs=[geo, mats, lit_use, env_use, launch, gs.cb_fwd, first_s, cnt_s],
+              inputs=[geo, mats, lit_use, cams, env_use, launch, gs.cb_fwd, out, first_s, cnt_s],
               outputs=[gs.sq],
               device=dev,
             )
@@ -683,7 +777,7 @@ class WavefrontGiRays:
 
         # Moving/per-world light geometry on opaque scene: share the `base_rays <= 32,768`
         # closest-hit rays ONCE and stream only per-world shadows in large chunks.
-        batch_rays = max(nray, min(total_samples * nray, (1 << 20) // max(1, sh_mult // 4)))
+        batch_rays = max(nray, self._batch(min(total_samples * nray, (1 << 20) // max(1, sh_mult // 4))))
         batch_samples = max(1, min(total_samples, batch_rays // nray))
         max_rays = max(base_rays, batch_samples * nray)
         gs.ensure(max_rays, batch_samples * nray * sh_mult, need_probe=False)
@@ -696,20 +790,22 @@ class WavefrontGiRays:
         for first_s in range(0, total_samples, batch_samples):
           cnt_s = min(batch_samples, total_samples - first_s)
           cnt_r = cnt_s * nray
-          wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[gs.sq.count], device=dev)
-          wp.launch(
-            k_shade_base,
-            dim=cnt_r,
-            inputs=[geo, mats, lit_use, env_use, launch, gs.cb_fwd, first_s, cnt_s],
-            outputs=[gs.sq],
-            device=dev,
-          )
-          if eff.shadows and caps.n_casters > 0:
-            self.wf.tracer.trace_shadow_batch(self.ctx, src, geo, cams, chunk, gs.sq, max_count=cnt_r * sh_mult)
+          # Pass 0 starts each ray's sum, the later leaf passes add to it.
+          for leaf_pass in range(self._npass):
+            wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[gs.sq.count], device=dev)
+            wp.launch(
+              k_shade_base,
+              dim=cnt_r,
+              inputs=[geo, mats, lit_use, cams, env_use, launch, gs.cb_fwd, out, first_s, cnt_s, leaf_pass],
+              outputs=[gs.sq],
+              device=dev,
+            )
+            if eff.shadows and caps.n_casters > 0:
+              self.wf.trace_shadows(self.ctx, src, (geo, mats, lit_use, cams, out), chunk, gs.sq, max_count=cnt_r * sh_mult)
           wp.launch(k_red, dim=cnt_s, inputs=[env_use, launch, gs.sq, first_s, cnt_s], device=dev)
         return
 
-      batch_rays = max(nray, min(total_samples * nray, (1 << 19) // max(1, sh_mult // 4)))
+      batch_rays = max(nray, self._batch(min(total_samples * nray, (1 << 19) // max(1, sh_mult // 4))))
       batch_samples = max(1, min(total_samples, batch_rays // nray))
       max_rays = batch_samples * nray
       gs.ensure(max_rays, max_rays * sh_mult, need_probe=True)
@@ -732,16 +828,17 @@ class WavefrontGiRays:
             device=dev,
           )
           self.wf.tracer.trace_closest_batch(self.ctx, src, geo, cams, chunk, gs.cb_fwd, max_count=cnt_r)
-          wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[gs.sq.count], device=dev)
-          wp.launch(
-            k_shade,
-            dim=cnt_r,
-            inputs=[geo, mats, lit_use, env_use, launch, gs.cb_fwd, first_s, cnt_s],
-            outputs=[gs.probe, gs.sq],
-            device=dev,
-          )
-          if eff.shadows and caps.n_casters > 0:
-            self.wf.tracer.trace_shadow_batch(self.ctx, src, geo, cams, chunk, gs.sq, max_count=cnt_r * sh_mult)
+          for leaf_pass in reversed(range(self._npass)):
+            wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[gs.sq.count], device=dev)
+            wp.launch(
+              k_shade,
+              dim=cnt_r,
+              inputs=[geo, mats, lit_use, cams, env_use, launch, gs.cb_fwd, out, first_s, cnt_s, leaf_pass],
+              outputs=[gs.probe, gs.sq],
+              device=dev,
+            )
+            if eff.shadows and caps.n_casters > 0:
+              self.wf.trace_shadows(self.ctx, src, (geo, mats, lit_use, cams, out), chunk, gs.sq, max_count=cnt_r * sh_mult)
         wp.launch(k_red, dim=cnt_s, inputs=[env_use, launch, gs.sq, first_s, cnt_s], device=dev)
 
     return trace

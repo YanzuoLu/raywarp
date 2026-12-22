@@ -167,6 +167,12 @@ class TraceBackend(Protocol):
     first frame's Warp modules, OptiX modules created ahead); failures are left to the render."""
     ...
 
+  def poll_transport(self) -> None:
+    """Raises the first failure a transport frame latched on the device (`TransportError`) once
+    an ended frame published it, every time after; nothing without a transport. Outside a capture
+    only: before a frame is submitted and before the backend's structures are released."""
+    ...
+
   def close(self) -> None:
     """Releases the backend's structures (captured graphs using them then raise)."""
     ...

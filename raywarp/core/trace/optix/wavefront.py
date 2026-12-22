@@ -26,6 +26,7 @@ import numpy as np
 import warp as wp
 
 from raywarp.core.kernels import layer, wf_common, wf_finalize, wf_gi, wf_primary, wf_secondary
+from raywarp.core.kernels import transport as transport_kernels
 from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_DIRECT, OUT_FIRST, OUT_INDIRECT, OUT_SEG, OUT_SHADOW
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays
 from raywarp.core.kernels.wf_common import (
@@ -56,7 +57,7 @@ from raywarp.core.pipeline.platform.device import (
 )
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials.material import LayeredMaterials, Materials
-from raywarp.core.trace.optix import rich_post
+from raywarp.core.trace.optix import rich_post, thin_software
 from raywarp.core.trace.optix.dispatch import (
   _INLINE_SPLIT_AOV_BITS as _INLINE_SPLIT_AOV_BITS,
 )
@@ -134,6 +135,12 @@ from raywarp.core.trace.optix.dispatch import (
 )
 from raywarp.core.trace.optix.dispatch import (
   can_use_sw_inline_fast as can_use_sw_inline_fast,
+)
+from raywarp.core.trace.optix.dispatch import (
+  graph_shadows,
+  leaf_passes,
+  needs_transport,
+  refuse_graph_transport,
 )
 from raywarp.core.trace.optix.dispatch import (
   inline_fast_tier as inline_fast_tier,
@@ -225,6 +232,7 @@ from raywarp.core.trace.optix.thin_software import (
 from raywarp.core.trace.optix.thin_software import (
   software_thin_compile_count as software_thin_compile_count,
 )
+from raywarp.core.trace.optix.transport_run import AreaPlan, TransportRunner
 from raywarp.core.trace.rays import camera
 
 if TYPE_CHECKING:
@@ -389,6 +397,7 @@ class WavefrontScratch:
     self.has_shadow_aov = False
     self.has_center = False
     self.has_svgf = False
+    self.has_leaf_live = False
     self.has_soft = False
     self.soft_sh_cap = 0
     self.soft_frame_cap = 0
@@ -399,6 +408,7 @@ class WavefrontScratch:
     self.accum_direct = wp.zeros(1, dtype=wp.vec3, device=device)
     self.accum_indirect = wp.zeros(1, dtype=wp.vec3, device=device)
     self.svgf_refl_dist_slot = wp.zeros(1, dtype=wp.float32, device=device)
+    self.leaf_live = wp.zeros(1, dtype=wp.int32, device=device)
     self.primary_scale = wp.zeros(1, dtype=wp.float32, device=device)
     self.shadow_aov = wp.zeros(1, dtype=wp.float32, device=device)
     self.budget_vis = wp.zeros(2, dtype=wp.vec3, device=device)
@@ -463,6 +473,7 @@ class WavefrontScratch:
     need_svgf: bool = False,
     need_linking: bool = False,
     need_soft: bool = False,
+    need_leaf_live: bool = False,
   ) -> None:
     """Frees optional feature scratch buffers when those features are toggled off (outside CUDA
     graph capture)."""
@@ -487,6 +498,9 @@ class WavefrontScratch:
     if not need_svgf and self.has_svgf:
       self.svgf_refl_dist_slot = wp.zeros(1, dtype=wp.float32, device=dev)
       self.has_svgf = False
+    if not need_leaf_live and self.has_leaf_live:
+      self.leaf_live = wp.zeros(1, dtype=wp.int32, device=dev)
+      self.has_leaf_live = False
     if not need_reflect and self.rq_cap > 0:
       self.rq_cap = 0
       self.reflect_queue = _alloc_reflect_queue(1, dev)
@@ -551,6 +565,7 @@ class WavefrontScratch:
     self.has_shadow_aov = False
     self.has_center = False
     self.has_svgf = False
+    self.has_leaf_live = False
     self.has_soft = False
     self.soft_sh_cap = 0
     self.soft_frame_cap = 0
@@ -560,6 +575,7 @@ class WavefrontScratch:
     self.accum_direct = wp.zeros(1, dtype=wp.vec3, device=dev)
     self.accum_indirect = wp.zeros(1, dtype=wp.vec3, device=dev)
     self.svgf_refl_dist_slot = wp.zeros(1, dtype=wp.float32, device=dev)
+    self.leaf_live = wp.zeros(1, dtype=wp.int32, device=dev)
     self.primary_scale = wp.zeros(1, dtype=wp.float32, device=dev)
     self.shadow_aov = wp.zeros(1, dtype=wp.float32, device=dev)
     self.budget_vis = wp.zeros(2, dtype=wp.vec3, device=dev)
@@ -601,6 +617,7 @@ class WavefrontScratch:
     need_svgf: bool = False,
     need_linking: bool = False,
     need_soft: bool = False,
+    need_leaf_live: bool = False,
     soft_frame_npix: int = 0,
     shadow_mult: int = 2,
     refl_mult: int = 1,
@@ -618,6 +635,7 @@ class WavefrontScratch:
       need_svgf=need_svgf,
       need_linking=need_linking,
       need_soft=need_soft,
+      need_leaf_live=need_leaf_live,
     )
     dev = self.device
     capturing = device_caps(dev).capturing()
@@ -628,6 +646,7 @@ class WavefrontScratch:
       self.has_direct = False
       self.has_indirect = False
       self.has_svgf = False
+      self.has_leaf_live = False
     if pix_1x > self.pix_1x or (not capturing and pix_1x < self.pix_1x // 2):
       self.pix_1x = pix_1x
       self.has_center = False
@@ -658,6 +677,9 @@ class WavefrontScratch:
     if need_svgf and not self.has_svgf:
       self.svgf_refl_dist_slot = wp.zeros(self.p_batch, dtype=wp.float32, device=dev)
       self.has_svgf = True
+    if need_leaf_live and not self.has_leaf_live:
+      self.leaf_live = wp.zeros(self.p_batch, dtype=wp.int32, device=dev)
+      self.has_leaf_live = True
 
     want_rq = max(p_batch * max(refl_mult, 1), 1024)
     if need_reflect and (self.rq_cap < want_rq or (not capturing and want_rq < self.rq_cap // 2)):
@@ -756,6 +778,7 @@ class WavefrontScratch:
       self.accum_direct,
       self.accum_indirect,
       self.svgf_refl_dist_slot,
+      self.leaf_live,
       self.primary_scale,
       self.shadow_aov,
       self.budget_vis,
@@ -859,6 +882,8 @@ class WavefrontRenderer:
     self._sw_inline_fast: SoftwareInlineFastRenderer | None = (
       SoftwareInlineFastRenderer(device) if isinstance(tracer, SoftwareThinTracer) else None
     )
+    # Made by the first transport frame (`needs_transport`) of a software tracer.
+    self.transport: TransportRunner | None = None
     self._struct_cache: (
       tuple[
         Frame,
@@ -885,18 +910,34 @@ class WavefrontRenderer:
     *,
     inputs: list[object],
     outputs: list[object],
+    block: int = 0,
   ) -> None:
     """Launches a 1D Wavefront kernel whose last input is `start_offset`: single launch on CUDA,
-    banded across all CPU cores via `device.launch_bands` on CPU."""
-    if n <= 0:
-      return
+    banded across all CPU cores via `device.launch_bands` on CPU; `block` > 0: one after the other
+    over consecutive ranges of at most `block` slots (a node graph's scratch lanes,
+    `graph.lane_of`)."""
+    step = block if block > 0 else max(n, 1)
+    for start in range(0, n, step):
+      self._launch_range(kernel, start, min(n, start + step), inputs=inputs, outputs=outputs)
+
+  def _launch_range(
+    self,
+    kernel: wp.Kernel,
+    start: int,
+    stop: int,
+    *,
+    inputs: list[object],
+    outputs: list[object],
+  ) -> None:
+    """`_launch_1d` over slots [`start`, `stop`)."""
+    n = stop - start
     dev = self.device
     if not self._is_cpu or n < _WF_CPU_BAND:
-      wp.launch(kernel, dim=n, inputs=[*inputs, 0], outputs=outputs, device=dev)
+      wp.launch(kernel, dim=n, inputs=[*inputs, start], outputs=outputs, device=dev)
       return
 
     def band(a: int, b: int) -> None:
-      wp.launch(kernel, dim=b - a, inputs=[*inputs, a], outputs=outputs, device=dev)
+      wp.launch(kernel, dim=b - a, inputs=[*inputs, start + a], outputs=outputs, device=dev)
 
     launch_bands(
       kernel.module,
@@ -917,15 +958,18 @@ class WavefrontRenderer:
     inputs_before_stride: list[object],
     inputs_after_stride: list[object] = (),  # type: ignore[assignment]
     outputs: list[object],
+    block: int = 0,
   ) -> None:
     """Launches a compacted grid-stride Stage 3 kernel (`stride`, ..., `start_offset`):
     - On CUDA: single fixed-shape `wp.launch` with zero host syncs (CUDA-graph-safe).
     - On CPU: reads active item count, skips empty queues, honors `_BATCH_LAUNCH_CAP` grid-stride,
-      and fans active work across all CPU cores via `device.launch_bands`."""
+      and fans active work across all CPU cores via `device.launch_bands`.
+    `block` > 0 caps the threads at `block` (a node graph's scratch lanes, one per thread)."""
     dev = self.device
     after = list(inputs_after_stride)
+    cap = min(_BATCH_LAUNCH_CAP, block) if block > 0 else _BATCH_LAUNCH_CAP
     if not self._is_cpu:
-      launch_dim = min(max_dim, _BATCH_LAUNCH_CAP)
+      launch_dim = min(max_dim, cap)
       if launch_dim <= 0:
         return
       wp.launch(
@@ -939,7 +983,7 @@ class WavefrontRenderer:
     active = min(int(host_copy(count_arr)[0]), capacity)
     if active <= 0:
       return
-    launch_dim = min(active, _BATCH_LAUNCH_CAP)
+    launch_dim = min(active, cap)
     if launch_dim < _WF_CPU_BAND:
       wp.launch(
         kernel,
@@ -1110,6 +1154,29 @@ class WavefrontRenderer:
         device=dev,
       )
 
+  def trace_shadows(  # noqa: PLR0913 (the batch and its frame's structs)
+    self,
+    ctx: FrameContext,
+    frame: Frame,
+    structs: tuple[WavefrontGeo, LayeredMaterials, Lights, Cameras, OutputArrays],
+    chunk: WavefrontChunk,
+    sq: ShadowBatch,
+    *,
+    max_count: int,
+    direct: bool = False,
+  ) -> None:
+    """Traces shadow batch `sq` of rays without parent paths (the GI's and the light grid's; at
+    most `max_count`): in a transport frame (`needs_transport`) each from the medium stack it
+    starts in through the transport's ordered walk (`TransportRunner.trace_batch`), else through
+    `tracer.trace_shadow_batch`."""
+    geo, mats, lit, cams, out = structs
+    if not (isinstance(self.tracer, SoftwareThinTracer) and needs_transport(ctx)):
+      self.tracer.trace_shadow_batch(ctx, frame, geo, cams, chunk, sq, max_count=max_count, direct=direct)
+      return
+    if self.transport is None:
+      self.transport = TransportRunner(self.device)
+    self.transport.trace_batch(ctx, frame, self.tracer, chunk, sq, max_count, (mats, lit, cams, out), direct=direct)
+
   def grid_tracer(
     self,
     ctx: FrameContext,
@@ -1128,7 +1195,7 @@ class WavefrontRenderer:
         if prepare is not None:
           prepare()
         prepared.append(True)
-      geo, _mats, _lit0, cams, _env, _out = build_wavefront_structs(ctx, frame, self.scene)
+      geo, mats, _lit0, cams, _env, out = build_wavefront_structs(ctx, frame, self.scene)
       chunk = _new_chunk(dev)
       chunk.spp = 1
       chunk.trace_flags = _wavefront_trace_flags(ctx, self.scene, centred=False, bake=True)
@@ -1141,7 +1208,7 @@ class WavefrontRenderer:
         cnt = min(batch_pairs, npair - first)
         wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[gs.sq.count], device=dev)
         wp.launch(k_emit, dim=cnt, inputs=[lit, g, first, cnt], outputs=[gs.sq], device=dev)
-        self.tracer.trace_shadow_batch(ctx, frame, geo, cams, chunk, gs.sq, max_count=cnt * 5)
+        self.trace_shadows(ctx, frame, (geo, mats, lit, cams, out), chunk, gs.sq, max_count=cnt * 5)
         wp.launch(k_fin, dim=cnt, inputs=[g, first, cnt, gs.sq], device=dev)
 
     return tracer
@@ -1157,7 +1224,13 @@ class WavefrontRenderer:
     return WavefrontGiRays(self, ctx, frame, prepare_structures=prepare_structures)
 
   def area_shadows(self, ctx: FrameContext, frame: Frame, launch: AreaLaunch) -> None:
-    """Executes the soft area-shadow pass (`shadows.area_rays`) in chunks via `self.tracer`."""
+    """Executes the soft area-shadow pass (`shadows.area_rays`) in chunks via `self.tracer`; in a
+    frame the transport rendered (`needs_transport`) its sums at each sample's first surface
+    instead (`TransportRunner.area_launch`: no camera ray traced again)."""
+    if isinstance(self.tracer, SoftwareThinTracer) and needs_transport(ctx):
+      assert self.transport is not None
+      self.transport.area_launch(launch)
+      return
     total_units = ctx.nworld * launch.npix
     if total_units <= 0:
       return
@@ -1171,6 +1244,12 @@ class WavefrontRenderer:
     rays_per_item = max(launch.rays, 1) + max(ctx.effective.shadow_samples, 1)
     max_items_per_pix = min(n_casters, launch.casters) if launch.casters > 0 else n_casters
     batch_pix = max(1, min(total_units, (1 << 18) // max(1, max_items_per_pix * rays_per_item)))
+    # Node graphs: a batch spans at most their scratch lanes (one per pixel), multi-leaf hits
+    # shade one leaf per pass.
+    graphs = ctx.scene.graph is not None
+    npass = leaf_passes(ctx) if graphs else 1
+    if graphs:
+      batch_pix = min(batch_pix, ctx.tables.graph_scratch.shape[2])
     item_cap = max(batch_pix * max_items_per_pix, 1024)
     sh_cap = max(item_cap * rays_per_item, 4096)
 
@@ -1196,20 +1275,26 @@ class WavefrontRenderer:
         device=dev,
       )
       self.tracer.trace_closest_batch(ctx, frame, geo, cams, chunk, cb, max_count=cnt)
-      wp.launch(
-        k_shade,
-        dim=cnt,
-        inputs=[geo, mats, lit, cams, env, cb],
-        outputs=[launch, pq, iq, sq],
-        device=dev,
-      )
-      self.tracer.trace_shadow_batch(ctx, frame, geo, cams, chunk, sq, max_count=sh_cap)
-      wp.launch(k_red, dim=cnt, inputs=[pq, iq, sq], outputs=[launch], device=dev)
+      for leaf_pass in range(npass):
+        if leaf_pass > 0:
+          wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[iq.count], device=dev)
+          wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[sq.count], device=dev)
+        wp.launch(
+          k_shade,
+          dim=cnt,
+          inputs=[geo, mats, lit, cams, env, cb, out, leaf_pass],
+          outputs=[launch, pq, iq, sq],
+          device=dev,
+        )
+        self.tracer.trace_shadow_batch(ctx, frame, geo, cams, chunk, sq, max_count=sh_cap)
+        wp.launch(k_red, dim=cnt, inputs=[pq, iq, sq, int(leaf_pass > 0)], outputs=[launch], device=dev)
 
   def render(  # noqa: C901, PLR0915 (chunked multi-stage Wavefront orchestrator)
     self, ctx: FrameContext, frame: Frame, seed: wp.array[wp.int32, [1]]
   ) -> None:
     """Renders one frame in bounded world/pixel Wavefront chunks (zero D2H syncs on GPU)."""
+    if ctx.features.traversal != "software":
+      refuse_graph_transport(ctx)
     self.sss_mask = None
     geo, mats, lit, cams, env, out = self._get_structs(ctx, frame)
     caps = self._cached_caps(ctx)
@@ -1218,6 +1303,11 @@ class WavefrontRenderer:
     capturing = self._device_caps.capturing()
     if not capturing and not eff.gi and self._gi_buf is not None:
       self._gi_buf = None
+    transport = isinstance(self.tracer, SoftwareThinTracer) and needs_transport(ctx)
+    if transport and self.transport is None:
+      self.transport = TransportRunner(self.device)
+    if not capturing and not transport and self.transport is not None and self.transport.words is not None:
+      self.transport.release()
     if self._sw_inline_fast is not None and can_use_sw_inline_fast(ctx, caps, out_bits):
       if not capturing and self.scratch.p_batch > 0:
         self.scratch.release()
@@ -1377,8 +1467,12 @@ class WavefrontRenderer:
     need_direct = eff.any_rgb and (bool(out_bits & OUT_DIRECT) or need_svgf)
     need_indirect = eff.any_rgb and (bool(out_bits & OUT_INDIRECT) or need_svgf)
     need_shadow_aov = eff.any_rgb and bool(out_bits & OUT_SHADOW)
+    # A transport frame (`needs_transport`) shades every sample from its first hit in the transport
+    # (`_render_transport_chunk`): none of the primary shading's queues, shadow, layer or
+    # reflection stages.
     need_shadows = (
-      eff.any_rgb
+      not transport
+      and eff.any_rgb
       and not eff.unlit
       and eff.shadows
       and (n_casters > 0 or (need_shadow_aov and ctx.scene.nlight > 0))
@@ -1388,8 +1482,8 @@ class WavefrontRenderer:
       ctx.light_grid is not None and ctx.light_grid.far.shape[0] > 0
     )
     need_budget = need_shadows and ((eff.budget > 0 and n_casters > eff.budget) or has_rem_queue)
-    need_reflect = has_reflective
-    need_layers = eff.any_rgb and eff.transparency and ctx.params.max_layers > 1
+    need_reflect = has_reflective and not transport
+    need_layers = not transport and eff.any_rgb and eff.transparency and ctx.params.max_layers > 1
     use_soft_filter = (
       ctx.settings.soft_shadow_filter()
       and eff.any_rgb
@@ -1462,6 +1556,11 @@ class WavefrontRenderer:
 
     p_batch = max_chunk_worlds * max_chunk_nray * spp2
     pix_1x = max_chunk_worlds * max_chunk_nray
+    # Node graphs: kernels that run them take one scratch lane per slot (`graph.lane_of`), launched
+    # over at most `lanes` slots at once; multi-leaf hits shade in `npass` stage 2 passes.
+    graphs = ctx.scene.graph is not None
+    lanes = ctx.tables.graph_scratch.shape[2] if graphs else 0
+    npass = leaf_passes(ctx) if graphs and not transport else 1
 
     self.scratch.ensure(
       p_batch=p_batch,
@@ -1476,6 +1575,7 @@ class WavefrontRenderer:
       need_svgf=need_svgf,
       need_linking=need_linking,
       need_soft=use_soft_filter,
+      need_leaf_live=graphs and not geometry_only and not transport,
       soft_frame_npix=max_chunk_worlds * ctx.nray if use_soft_filter else 0,
       shadow_mult=shadow_mult,
       refl_mult=refl_mult,
@@ -1488,6 +1588,7 @@ class WavefrontRenderer:
     use_budget_primary = int(need_shadows and eff.budget > 0 and n_casters > eff.budget)
     use_fast_primary = (
       eff.any_rgb
+      and not graphs
       and not eff.unlit
       and not use_budget_primary
       and not need_layers
@@ -1525,6 +1626,8 @@ class WavefrontRenderer:
     )
     fused_display = (
       eff.any_rgb
+      and npass == 1
+      and not transport
       and not use_budget_primary
       and spp == 1
       and not need_shadows
@@ -1560,7 +1663,10 @@ class WavefrontRenderer:
       sss_mask_arr = _dummy_u8_2d(dev_str)
       mat_sss_arr = _dummy_f32_1d(dev_str)
     sc = self.scratch
-    if geometry_only:
+    if transport:
+      k_primary = None
+      fast_mats = None
+    elif geometry_only:
       k_primary = self._geometry_only_kernel()
       fast_mats = self._fast_materials()
     elif use_fast_primary:
@@ -1590,6 +1696,9 @@ class WavefrontRenderer:
     k_center_obs = self._center_obs_kernel() if need_center else None
     k_motion = self._motion_kernel() if need_motion else None
 
+    if transport:
+      assert self.transport is not None
+      self.transport.begin_frame(self._area_plan(ctx, caps.n_casters))
     for w0 in range(0, ctx.nunit, max_chunk_worlds):
       w_cnt = min(max_chunk_worlds, ctx.nunit - w0)
       for r0 in range(0, ctx.nray, max_chunk_nray):
@@ -1623,6 +1732,8 @@ class WavefrontRenderer:
           chunk.soft_buf = sc.soft_buf
           chunk.unsh_buf = sc.unsh_buf
           chunk.soft_meta = sc.soft_meta
+        if sc.has_leaf_live:
+          chunk.leaf_live = sc.leaf_live
         sc.shadow_batch.soft_filter = sf_samples
 
         n_samples = w_cnt * r_cnt * spp2
@@ -1672,85 +1783,102 @@ class WavefrontRenderer:
             n_pix,
             inputs=[geo, mats, lit, cams, env, seed, chunk, sc.center_vis, mat_sss_arr],
             outputs=[out, sc.shadow_batch, sss_mask_arr],
+            block=lanes,
           )
 
-        # Stage 2: Primary shading & queue compaction (or ultra-lean geometry-only LiDAR pass).
-        if geometry_only:
-          assert fast_mats is not None
-          self._launch_1d(
-            k_primary,
-            n_samples,
-            inputs=[geo, fast_mats, cams, chunk, sc.primary_vis],
-            outputs=[out],
-          )
-        elif use_fast_primary:
-          self._launch_1d(
-            k_primary,
-            n_samples,
-            inputs=[geo, mats, lit, cams, env, seed, chunk, sc.primary_vis, mat_sss_arr],
-            outputs=[out, sc.shadow_batch, sc.reflect_queue, sc.reflect_cb, sss_mask_arr],
-          )
-        else:
-          self._launch_1d(
-            k_primary,
-            n_samples,
-            inputs=[geo, mats, lit, cams, env, seed, chunk, sc.primary_vis, mat_sss_arr],
-            outputs=[
-              out,
-              sc.shadow_batch,
-              sc.reflect_queue,
-              sc.reflect_cb,
-              sc.layer_queue_a,
-              sc.layer_cb_a,
-              sc.budget_queue,
-              sss_mask_arr,
-            ],
-          )
-
-        # Stage 3A: Primary shadow batch (gated on `need_shadows`) + shadow budget resolve.
-        if need_shadows:
-          sh_dim = n_samples if direct_shadow else min(sc.shadow_batch.capacity, n_samples * shadow_mult)
-          if need_linking and isinstance(self.tracer, OptixThinTracer):
-            self.tracer.trace_shadow_batch(
-              ctx,
-              frame,
-              geo,
-              cams,
-              chunk,
-              sc.shadow_batch,
-              max_count=sh_dim,
-              direct=direct_shadow,
-              lit=lit,
-              shadow_light_idx=sc.shadow_light_idx,
-              light_linking=True,
+        # Stages 2 and 3A once per leaf pass: pass k > 0 shades the k-th live leaf of each
+        # multi-leaf graph hit (`WavefrontChunk.leaf_pass`), with shadow and budget batches of its
+        # own. A transport frame shades every sample and every leaf in the transport, in one pass.
+        if sc.has_leaf_live:
+          sc.leaf_live.zero_()
+        for leaf_pass in range(npass):
+          chunk.leaf_pass = leaf_pass
+          if leaf_pass > 0:
+            wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[sc.shadow_batch.count], device=dev)
+            if need_budget:
+              wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[sc.budget_queue.count], device=dev)
+              wp.launch(zero_vec3_kernel, dim=2 * min(sc.bq_cap, n_samples), inputs=[], outputs=[sc.budget_vis], device=dev)
+          # Stage 2: Primary shading & queue compaction (or ultra-lean geometry-only LiDAR pass; or
+          # the whole transport of a transport frame).
+          if transport:
+            self._render_transport_chunk(ctx, frame, chunk, seed, (geo, mats, lit, cams, env, out), n_samples)
+          elif geometry_only:
+            assert fast_mats is not None
+            self._launch_1d(
+              k_primary,
+              n_samples,
+              inputs=[geo, fast_mats, cams, chunk, sc.primary_vis],
+              outputs=[out],
             )
-          elif need_linking:
-            self._trace_linked_shadow_batch(
-              ctx,
-              frame,
-              geo,
-              cams,
-              lit,
-              chunk,
-              sc.shadow_batch,
-              sc.shadow_light_idx,
-              sc.linked_st,
-              sc.linked_cb,
-              max_count=sh_dim,
+          elif use_fast_primary:
+            self._launch_1d(
+              k_primary,
+              n_samples,
+              inputs=[geo, mats, lit, cams, env, seed, chunk, sc.primary_vis, mat_sss_arr],
+              outputs=[out, sc.shadow_batch, sc.reflect_queue, sc.reflect_cb, sss_mask_arr],
             )
           else:
-            self.tracer.trace_shadow_batch(
-              ctx, frame, geo, cams, chunk, sc.shadow_batch, max_count=sh_dim, direct=direct_shadow
+            self._launch_1d(
+              k_primary,
+              n_samples,
+              inputs=[geo, mats, lit, cams, env, seed, chunk, sc.primary_vis, mat_sss_arr],
+              outputs=[
+                out,
+                sc.shadow_batch,
+                sc.reflect_queue,
+                sc.reflect_cb,
+                sc.layer_queue_a,
+                sc.layer_cb_a,
+                sc.budget_queue,
+                sss_mask_arr,
+              ],
+              block=lanes,
             )
-        if need_budget and k_resolve is not None:
-          self._launch_compacted(
-            k_resolve,
-            sc.budget_queue.count,
-            sc.budget_queue.capacity,
-            min(sc.bq_cap, n_samples),
-            inputs_before_stride=[sc.budget_queue],
-            outputs=[sc.shadow_batch],
-          )
+
+          # Stage 3A: Primary shadow batch (gated on `need_shadows`) + shadow budget resolve.
+          if need_shadows:
+            sh_dim = n_samples if direct_shadow else min(sc.shadow_batch.capacity, n_samples * shadow_mult)
+            if need_linking and isinstance(self.tracer, OptixThinTracer):
+              self.tracer.trace_shadow_batch(
+                ctx,
+                frame,
+                geo,
+                cams,
+                chunk,
+                sc.shadow_batch,
+                max_count=sh_dim,
+                direct=direct_shadow,
+                lit=lit,
+                shadow_light_idx=sc.shadow_light_idx,
+                light_linking=True,
+              )
+            elif need_linking:
+              self._trace_linked_shadow_batch(
+                ctx,
+                frame,
+                geo,
+                cams,
+                lit,
+                chunk,
+                sc.shadow_batch,
+                sc.shadow_light_idx,
+                sc.linked_st,
+                sc.linked_cb,
+                max_count=sh_dim,
+              )
+            else:
+              self.tracer.trace_shadow_batch(
+                ctx, frame, geo, cams, chunk, sc.shadow_batch, max_count=sh_dim, direct=direct_shadow
+              )
+          if need_budget and k_resolve is not None:
+            self._launch_compacted(
+              k_resolve,
+              sc.budget_queue.count,
+              sc.budget_queue.capacity,
+              min(sc.bq_cap, n_samples),
+              inputs_before_stride=[sc.budget_queue],
+              outputs=[sc.shadow_batch],
+            )
 
         # Stage 3C: Iterative translucent layers (ping-pong A/B; skipped on opaque scenes).
         lq_in, cb_in = sc.layer_queue_a, sc.layer_cb_a
@@ -1768,56 +1896,65 @@ class WavefrontRenderer:
           )
           if need_budget:
             wp.launch(zero_vec3_kernel, dim=2 * min(sc.bq_cap, n_samples), inputs=[], outputs=[sc.budget_vis], device=dev)
-          self._launch_compacted(
-            k_layer,
-            lq_in.count,
-            lq_in.capacity,
-            layer_dim,
-            inputs_before_stride=[geo, mats, lit, cams, env, chunk, lq_in, cb_in],
-            inputs_after_stride=[chunk.shadow_light_idx, int(_step == n_layer_iters - 1)],
-            outputs=[out, sc.shadow_batch, sc.reflect_queue, sc.reflect_cb, lq_out, cb_out, sc.budget_queue],
-          )
-          if need_shadows:
-            layer_sh_dim = min(sc.shadow_batch.capacity, n_samples * shadow_mult)
-            if need_linking and isinstance(self.tracer, OptixThinTracer):
-              self.tracer.trace_shadow_batch(
-                ctx,
-                frame,
-                geo,
-                cams,
-                chunk,
-                sc.shadow_batch,
-                max_count=layer_sh_dim,
-                lit=lit,
-                shadow_light_idx=sc.shadow_light_idx,
-                light_linking=True,
-              )
-            elif need_linking:
-              self._trace_linked_shadow_batch(
-                ctx,
-                frame,
-                geo,
-                cams,
-                lit,
-                chunk,
-                sc.shadow_batch,
-                sc.shadow_light_idx,
-                sc.linked_st,
-                sc.linked_cb,
-                max_count=layer_sh_dim,
-              )
-            else:
-              self.tracer.trace_shadow_batch(ctx, frame, geo, cams, chunk, sc.shadow_batch, max_count=layer_sh_dim)
-          if need_budget and k_resolve is not None:
+          for leaf_pass in range(npass):
+            chunk.leaf_pass = leaf_pass
+            if leaf_pass > 0:
+              wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[sc.shadow_batch.count], device=dev)
+              if need_budget:
+                wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[sc.budget_queue.count], device=dev)
+                wp.launch(zero_vec3_kernel, dim=2 * min(sc.bq_cap, n_samples), inputs=[], outputs=[sc.budget_vis], device=dev)
             self._launch_compacted(
-              k_resolve,
-              sc.budget_queue.count,
-              sc.budget_queue.capacity,
-              min(sc.bq_cap, n_samples),
-              inputs_before_stride=[sc.budget_queue],
-              outputs=[sc.shadow_batch],
+              k_layer,
+              lq_in.count,
+              lq_in.capacity,
+              layer_dim,
+              inputs_before_stride=[geo, mats, lit, cams, env, chunk, lq_in, cb_in],
+              inputs_after_stride=[chunk.shadow_light_idx, int(_step == n_layer_iters - 1)],
+              outputs=[out, sc.shadow_batch, sc.reflect_queue, sc.reflect_cb, lq_out, cb_out, sc.budget_queue],
+              block=lanes,
             )
+            if need_shadows:
+              layer_sh_dim = min(sc.shadow_batch.capacity, n_samples * shadow_mult)
+              if need_linking and isinstance(self.tracer, OptixThinTracer):
+                self.tracer.trace_shadow_batch(
+                  ctx,
+                  frame,
+                  geo,
+                  cams,
+                  chunk,
+                  sc.shadow_batch,
+                  max_count=layer_sh_dim,
+                  lit=lit,
+                  shadow_light_idx=sc.shadow_light_idx,
+                  light_linking=True,
+                )
+              elif need_linking:
+                self._trace_linked_shadow_batch(
+                  ctx,
+                  frame,
+                  geo,
+                  cams,
+                  lit,
+                  chunk,
+                  sc.shadow_batch,
+                  sc.shadow_light_idx,
+                  sc.linked_st,
+                  sc.linked_cb,
+                  max_count=layer_sh_dim,
+                )
+              else:
+                self.tracer.trace_shadow_batch(ctx, frame, geo, cams, chunk, sc.shadow_batch, max_count=layer_sh_dim)
+            if need_budget and k_resolve is not None:
+              self._launch_compacted(
+                k_resolve,
+                sc.budget_queue.count,
+                sc.budget_queue.capacity,
+                min(sc.bq_cap, n_samples),
+                inputs_before_stride=[sc.budget_queue],
+                outputs=[sc.shadow_batch],
+              )
           lq_in, cb_in, lq_out, cb_out = lq_out, cb_out, lq_in, cb_in
+        chunk.leaf_pass = 0
 
         # Stage 3B: Batched glossy/clearcoat reflections (from primary + all translucent layers).
         if need_reflect and k_reflect is not None:
@@ -1830,8 +1967,9 @@ class WavefrontRenderer:
             sc.reflect_queue.count,
             sc.reflect_queue.capacity,
             refl_dim,
-            inputs_before_stride=[geo, mats, lit, env, chunk, sc.reflect_queue, sc.reflect_cb],
+            inputs_before_stride=[geo, mats, lit, cams, env, chunk, sc.reflect_queue, sc.reflect_cb, out],
             outputs=[sc.shadow_batch],
+            block=lanes,
           )
           if need_refl_shadows:
             refl_sh_dim = min(sc.shadow_batch.capacity, refl_dim * caps.n_dir_casters * max_rays_per_caster)
@@ -1896,9 +2034,51 @@ class WavefrontRenderer:
           unit_offset=w0,
           nunit=w_cnt,
         )
+    if transport:
+      assert self.transport is not None
+      self.transport.end_frame()
+
+  @staticmethod
+  def _area_plan(ctx: FrameContext, n_casters: int) -> AreaPlan | None:
+    """The soft area shadows a transport frame sums (`shadows.area_rays`; None while off): the
+    pass' rays and casters, as many items a shading point as `area_shadows` takes a pixel (of
+    the scene's `n_casters` shadow casters), the pass' pixels."""
+    rays = ctx.settings.area_rays()
+    if rays <= 0:
+      return None
+    casters = ctx.settings.shadows.max_casters or 0
+    n = max(1, n_casters)
+    items = min(n, casters) if casters > 0 else n
+    return AreaPlan(rays, casters, items, ctx.nworld, sum(w * h for w, h in ctx.cameras.sizes))
+
+  def _render_transport_chunk(
+    self,
+    ctx: FrameContext,
+    frame: Frame,
+    chunk: WavefrontChunk,
+    seed: wp.array[wp.int32, [1]],
+    structs: tuple[WavefrontGeo, LayeredMaterials, Lights, Cameras, EnvironmentArrays, OutputArrays],
+    n_samples: int,
+  ) -> None:
+    """Shades the chunk's `n_samples` samples from their first hits (`primary_vis`) through the
+    transport (`transport_run.TransportRunner`): every root's radiance to its sample of the shadow
+    batch's accumulators, which the chunk's finalize reads as the primary shading's."""
+    assert self.transport is not None
+    sc = self.scratch
+    self.transport.render_chunk(ctx, frame, self.tracer, chunk, seed, sc.primary_vis, sc.shadow_batch, n_samples, structs)
 
   def close(self) -> None:
-    """Releases tracer pipelines, scratch VRAM, and drops references."""
+    """Releases tracer pipelines, scratch VRAM, and drops references (the transport's
+    unreported failure raises after every release)."""
+    try:
+      if self.transport is not None:
+        self.transport.release()
+    finally:
+      self.transport = None
+      self._close_pipelines()
+
+  def _close_pipelines(self) -> None:
+    """`close` past the transport."""
     if self._sw_inline_fast is not None:
       self._sw_inline_fast.close()
     self.tracer.close()
@@ -2051,8 +2231,10 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
   need_motion = ctx.history is not None or ctx.features.history
   need_svgf = eff.any_rgb and ctx.settings.svgf_enabled() and need_motion
   need_shadow_aov = eff.any_rgb and ctx.settings.outputs.shadow is not None
+  transport = ctx.features.traversal == "software" and needs_transport(ctx)
   need_shadows = (
-    eff.any_rgb
+    not transport
+    and eff.any_rgb
     and not eff.unlit
     and eff.shadows
     and (n_casters > 0 or (need_shadow_aov and ctx.scene.nlight > 0))
@@ -2065,11 +2247,12 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
     or culling
   )
   need_budget = need_shadows and ((eff.budget > 0 and n_casters > eff.budget) or has_rem_queue)
-  need_reflect = has_reflective
-  need_layers = eff.any_rgb and eff.transparency and ctx.params.max_layers > 1
+  need_reflect = has_reflective and not transport
+  need_layers = not transport and eff.any_rgb and eff.transparency and ctx.params.max_layers > 1
   use_budget_primary = need_shadows and eff.budget > 0 and n_casters > eff.budget
   use_fast_primary = (
     eff.any_rgb
+    and ctx.scene.graph is None
     and not eff.unlit
     and not use_budget_primary
     and not need_layers
@@ -2110,6 +2293,17 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
     out.append(rich_post.make_filter_soft_shadows())
   if geometry_only:
     out.append(wf_primary.make_shade_geometry_only())
+  elif transport:
+    f = ctx.features
+    out.extend(transport_kernels.make_advance_transport())
+    out.extend(wp.get_module(transport_kernels.__name__).kernels.values())
+    out.extend(
+      (
+        thin_software._make_closest_kernel(f.alpha_cutout, eff.world_optics),  # noqa: SLF001
+        thin_software._make_camera_stack_kernel(f.alpha_cutout, eff.world_optics),  # noqa: SLF001
+        thin_software._make_ordered_shadow_kernel(f.alpha_cutout, eff.world_optics, graph_shadows(ctx)),  # noqa: SLF001
+      )
+    )
   elif use_fast_primary:
     out.append(wf_primary.make_shade_primary_fast())
   else:
@@ -2197,4 +2391,6 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
           wf_gi.make_basis_scatter(),
         )
       )
+      if ctx.scene.graph is not None and leaf_passes(ctx) > 1:
+        out.extend((wf_gi.make_basis_state_init(), wf_gi.make_basis_bounce_step()))
   return out

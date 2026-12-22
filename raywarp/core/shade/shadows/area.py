@@ -31,6 +31,13 @@ Per pixel of the first hit (`make_pixel`):
   render never added (dark, hue-shifted patches where the HDR clamps at 0) or add the light twice
   (bright streaks).
 
+In a frame the transport renders (media, or graphs it continues: `dispatch.needs_transport`) the
+same selection, pairs and rays run at each camera sample's first surface event, inside the
+transport (`wf_secondary.make_area_items`, `transport.TransportArea`): each light's term is that
+event's share of the path (refracted, behind a medium, a graph's leaf) and its rays start in the
+media around the point, through the transport's ordered shadow walk; the pass only reads the sums
+(nothing is traced again). The light scattered inside media is not softened.
+
 Then `apply_kernel`, per camera: where a pixel's 5 x 5 window holds a partly visible light
 (`noisy`), its soft sum is its unshadowed sum times the window's visible ratio (sum of soft over
 sum of unshadowed over the window's pixels on the same surface: normals within FILTER_COS,
@@ -278,6 +285,21 @@ def state_of(
   if (vs[0] > 0.0 and vs[0] < 1.0) or (vs[1] > 0.0 and vs[1] < 1.0) or (vs[2] > 0.0 and vs[2] < 1.0) or lo < hi:
     return wp.max(state, wp.static(PARTIAL))
   return wp.max(state, wp.static(EXACT))
+
+
+@wp.func
+def item_terms(
+  # In:
+  c_fade: wp.vec3,
+  wsum: float,
+  v_rgb: wp.vec3,
+  v_hard: wp.vec3,
+) -> tuple[wp.vec3, wp.vec3]:
+  """(soft, hard) terms of one softened light at a pixel: `c_fade` (its unshadowed radiance times
+  its fade) times its area rays' cosine-weighted RGB visibility `v_rgb` (of cosine sum `wsum`; the
+  hard term where none of them left above the horizon) and times its centre rays' `v_hard`."""
+  seen = wp.cw_mul(c_fade, v_hard)
+  return wp.where(wsum > 0.0, wp.cw_mul(c_fade, v_rgb), seen), seen
 
 
 @wp.func

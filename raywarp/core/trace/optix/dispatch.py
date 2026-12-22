@@ -66,6 +66,8 @@ from raywarp.core.trace.optix.device import thin_fast_programs, thin_fast_rich_p
 from raywarp.core.trace.optix.thin_fast_software import OUT_RICH_AOVS, SW_FAST_MAX_LIGHTS, sw_fast_mode
 from raywarp.core.trace.optix.thin_software import _SW_FAST_EXOTIC_MESH_TYPES
 from raywarp.core.trace.rays import primary
+from raywarp.scene.model.shader_graph import LEAF_MATERIAL, ROOT_LEAF, ROOT_VOLUME, Continuation, GraphUse, continuation_mode
+from raywarp.scene.model.unsupported import UnsupportedInputError
 
 if TYPE_CHECKING:
   from raywarp.core.pipeline.frame import Frame
@@ -135,10 +137,12 @@ def inline_fast_tier(  # noqa: C901 (single canonical 2-module dispatch gate)
     cameras, extra AOVs (`normal`/`albedo`/`position`/`uv`/`roughness`/`metallic`/`emission`/
     `semantic`/`material`), or 1-SPP TAA/motion
   - `"none"`: seamless Wavefront fallback (volumetric fog, area/IES/linked/visible lights,
-    `nlight > 16`, VNDF reflections, SVGF/SSS, alpha-cutout, deformables, etc.).
+    `nlight > 16`, VNDF reflections, SVGF/SSS, alpha-cutout, deformables, node graphs, etc.).
   """
   if not has_optix_tracer:
     return "none"
+  if ctx.scene.graph is not None and (ctx.effective.any_rgb or out_bits & _RICH_EXTRA_AOV_BITS):
+    return "none"  # the OptiX programs shade no node graphs
   eff = ctx.effective
   s = ctx.settings
   if ctx.camera_model == primary.BUNDLE:
@@ -459,6 +463,8 @@ def _new_chunk(
   chunk.soft_buf = _dummy_u32_1d(dev_str)
   chunk.unsh_buf = _dummy_u32_1d(dev_str)
   chunk.soft_meta = _dummy_u32_1d(dev_str)
+  chunk.leaf_pass = 0
+  chunk.leaf_live = _dummy_i32_1d(dev_str)
   return chunk
 
 
@@ -837,6 +843,81 @@ def _has_reflective(ctx: FrameContext) -> bool:
   return _derive_scene_caps(ctx, _cached_static_scene_caps(ctx)).has_reflective
 
 
+# Per-world fields and binding slots that can give a leaf coverage (an alpha below 1: a color
+# table bound, or declared with `PerWorld.alpha`) or transmission after the upload
+# (`continuation_modes`).
+_COVERAGE_FIELDS: Final = frozenset({"instance.color", "material.base_color"})
+# The tables that map or test a leaf's coverage (its opacity texture and map, a MASK's cutoff).
+_MAP_COVERAGE_FIELDS: Final = frozenset({"material.texture", "material.tex_affine", "material.alpha_cutoff"})
+_TRANSMISSION_FIELDS: Final = frozenset({"material.transmission_weight", "instance.shading"})
+
+
+def _switching_fields(ctx: FrameContext) -> tuple[frozenset[str], frozenset[str]]:
+  """(the per-world fields and binding slots that can give a leaf coverage, those that can give
+  it transmission): a declared color table keeps the scene's alpha unless `PerWorld.alpha`; a
+  declared opacity texture, map or cutoff table can."""
+  bound = frozenset(ctx.scene.binding.slots(None))
+  declared = ctx.per_world_fields
+  coverage = (bound | (declared if ctx.per_world_alpha else frozenset())) & _COVERAGE_FIELDS
+  coverage |= (bound | declared) & _MAP_COVERAGE_FIELDS
+  return coverage, (bound | declared) & _TRANSMISSION_FIELDS
+
+
+def traced_reflection(ctx: FrameContext) -> bool:
+  """Whether the frame traces base or coat reflection rays: lit color with reflections on
+  (`Features.glossy`), whatever a surface's roughness, color or weight."""
+  eff = ctx.effective
+  return bool(eff.any_rgb and not eff.unlit and eff.glossy > 0)
+
+
+_MODES_CACHE: Final[dict[int, dict[tuple[frozenset[str], frozenset[str], bool], dict[int, Continuation]]]] = {}
+
+
+def continuation_modes(ctx: FrameContext) -> dict[int, Continuation]:
+  """How a hit continues on each material row the frame can show (`shader_graph.continuation_mode`
+  of its `GpuScene._graph_uses`, with the coverage and transmission the per-world tables and the
+  binding can switch on; every row when they choose materials). Empty for a scene without graphs."""
+  scene = ctx.scene
+  uses = scene._graph_uses  # noqa: SLF001 (the upload's host metadata for the dispatch)
+  if not uses:
+    return {}
+  live = frozenset(ctx.per_world_fields | set(scene.binding.slots(None)))
+  traced = traced_reflection(ctx)
+  covering, transmitting = _switching_fields(ctx)
+  per_scene = _MODES_CACHE.get(id(scene))
+  if per_scene is None:
+    per_scene = _MODES_CACHE[id(scene)] = {}
+    weakref.finalize(scene, _MODES_CACHE.pop, id(scene), None)
+  key = (live, covering, traced)
+  modes = per_scene.get(key)
+  if modes is None:
+    shown = scene.material_use.instance_material
+    rows = range(len(uses)) if "instance.material" in live else np.unique(shown[shown >= 0]).tolist()
+    coverage, transmission = bool(covering), bool(transmitting)
+    modes = per_scene[key] = {
+      m: continuation_mode(
+        uses[m].leaf_count,
+        traced_reflection=traced,
+        has_coverage=uses[m].has_coverage or coverage,
+        has_transmission=uses[m].has_transmission or transmission,
+        has_medium=uses[m].has_medium,
+        has_dispersion=uses[m].has_dispersion,
+        graph_opacity=uses[m].graph_opacity,
+      )
+      for m in rows
+    }
+  return modes
+
+
+def leaf_passes(ctx: FrameContext) -> int:
+  """How many stage 2 passes a wavefront frame shades its primary hits in: the most leaves a
+  material row it can show shades locally (`Continuation.LOCAL`, one pass per live leaf), else 1."""
+  if not ctx.effective.any_rgb:
+    return 1
+  uses = ctx.scene._graph_uses  # noqa: SLF001 (the upload's host metadata for the dispatch)
+  return max((uses[m].leaf_count for m, mode in continuation_modes(ctx).items() if mode == Continuation.LOCAL), default=1)
+
+
 def build_wavefront_structs(  # noqa: PLR0915 (populates all Wavefront frame structs)
   ctx: FrameContext,
   frame: Frame,
@@ -917,6 +998,8 @@ def build_wavefront_structs(  # noqa: PLR0915 (populates all Wavefront frame str
   mats.material_diffuse_source = tables.diffuse_source if tables.diffuse_source is not None else tables.no_diffuse_source
   mats.material_shading = tables.material_shading
   mats.surface_ext = tables.surface_ext if tables.surface_ext is not None else tables.no_surface_ext
+  mats.graph = frame_structs.graph_tables(ctx, frame)
+  mats.graph_scratch = tables.graph_scratch
 
   lit = frame_structs.lights_struct(ctx, ctx.light_grid)
   toggles.store(lit, word & ~toggles.GEO_ALL)
@@ -928,6 +1011,144 @@ def build_wavefront_structs(  # noqa: PLR0915 (populates all Wavefront frame str
   cams = ctx.camera_struct(frame)
   out = ctx.buffers.struct(ctx.output_tables())
   return geo, mats, lit, cams, env, out
+
+
+def needs_transport(ctx: FrameContext) -> bool:
+  """Whether the frame's samples run through the transport (`WavefrontRenderer.
+  _render_transport_chunk`) from their first ray: software traversal, a color or lit output and
+  a medium the scene can reach (a closed medium shell, solid glass of zero absorption too, or a
+  world that is not vacuum: `GpuScene.media`) or a material row the frame can show that continues
+  one ray per leaf (`continuation_modes`). The one predicate of every software path's choice."""
+  if ctx.features.traversal != "software" or not ctx.effective.any_rgb:
+    return False
+  return ctx.scene.media is not None or Continuation.TRANSPORT in continuation_modes(ctx).values()
+
+
+def graph_shadows(ctx: FrameContext) -> bool:
+  """Whether the transport's shadow rays walk graph surfaces (`transport.make_graph_shadow`): the
+  scene has a material with a graph of surface leaves (the shadow walk then meets every instance
+  showing one in order; the ordered walk without them, `query.make_ordered_shadow`)."""
+  return ctx.scene.graph is not None and ctx.scene.graph.leaves_max > 0
+
+
+def refuse_graph_transport(ctx: FrameContext) -> None:
+  """Raises for the first material with a graph whose hits continue one ray per leaf
+  (`continuation_modes`) in a frame the OptiX traversal renders: only the software traversal
+  has the transport (`needs_transport`).
+
+  Raises:
+    UnsupportedInputError: naming the instance, the material, the leaf and why it continues.
+  """
+  found = _transport_row(ctx)
+  if found is None:
+    return
+  instance, material, leaves, why = found
+  raise UnsupportedInputError(
+    instance=instance,
+    material=material,
+    field="shader graph",
+    message=(
+      f"{instance}: the shader graph of material {material!r} ({leaves} leaves) needs a continuation of "
+      f"its own: {why}; the OptiX traversal has no transport for it. Fix: "
+      "RenderSettings(performance=Performance(traversal='software'))"
+    ),
+  )
+
+
+def refuse_gi_transport(ctx: FrameContext) -> None:
+  """Raises while the software traversal's GI would bake a scene the transport renders: its
+  probe, relight and basis rays do not run through the transport yet, so a medium (a closed
+  shell, solid glass, a world that is not vacuum) or a material with a graph whose hits continue
+  one ray per leaf (`continuation_modes`) is refused before any bake, cache read or page write
+  (`Baked.probes`, the renderer's configuration). The camera's own transport is not refused;
+  neither is a frame without GI or on the OptiX traversal.
+
+  Raises:
+    UnsupportedInputError: naming the instance (or the world), the material (or the world's
+      medium), the field and why.
+  """
+  if ctx.features.traversal != "software" or not ctx.effective.gi:
+    return
+  fix = "Fix: RenderSettings(gi=GI(enabled=False)) until the GI bakes run through the transport"
+  media = ctx.scene.media
+  if media is not None and media.shells.count > 0:
+    use = ctx.scene.material_use
+    owner = int(media.shells.owner[0])
+    instance = use.instances[owner]
+    material = use.materials[int(use.instance_material[owner])]
+    raise UnsupportedInputError(
+      instance=instance,
+      material=material,
+      field="medium",
+      message=(
+        f"{instance}: material {material!r} bounds a medium (a closed shell); the software GI does not trace "
+        f"media yet. {fix}"
+      ),
+    )
+  if media is not None and not media.rows.vacuum:
+    raise UnsupportedInputError(
+      instance="world",
+      material="world medium",
+      field="world medium",
+      message=f"the world's medium is not vacuum; the software GI does not trace media yet. {fix}",
+    )
+  found = _transport_row(ctx)
+  if found is None:
+    return
+  instance, material, leaves, why = found
+  raise UnsupportedInputError(
+    instance=instance,
+    material=material,
+    field="shader graph",
+    message=(
+      f"{instance}: the shader graph of material {material!r} ({leaves} leaves) needs a continuation of "
+      f"its own: {why}; the software GI does not trace it yet. {fix}"
+    ),
+  )
+
+
+def _transport_row(ctx: FrameContext) -> tuple[str, str, int, str] | None:
+  """(instance, material, leaves, why) of the first material with a graph whose hits continue one
+  ray per leaf (`continuation_modes`): an instance showing it, its name, its leaf count and why
+  it continues; None without one."""
+  scene = ctx.scene
+  if scene.graph is None:
+    return None
+  program = scene.graph.program
+  uses: tuple[GraphUse, ...] = scene._graph_uses  # noqa: SLF001 (the upload's host metadata)
+  rows = [m for m, mode in continuation_modes(ctx).items() if mode == Continuation.TRANSPORT and program.has_graph(m)]
+  if not rows:
+    return None
+  m = min(rows)
+  use = uses[m]
+  first_leaf = int(program.roots[m, ROOT_LEAF])
+  bases = program.leaves[first_leaf : first_leaf + use.leaf_count, LEAF_MATERIAL].tolist()
+  names = scene.material_use.materials
+  shown = scene.material_use.instance_material.tolist()
+  instance = scene.material_use.instances[shown.index(m)] if m in shown else "any instance (per-world material)"
+
+  def leaf_with(flag: str) -> str:
+    k = next((k for k, b in enumerate(bases) if getattr(uses[b], flag)), None)
+    return "a leaf" if k is None else f"leaf {k} ({names[bases[k]]!r})"
+
+  covering, transmitting = _switching_fields(ctx)
+  if use.has_medium:
+    solid = f"{leaf_with('has_medium')} bounds a medium (solid glass)"
+    why = "its volume is a medium" if program.roots[m, ROOT_VOLUME] >= 0 else solid
+  elif use.has_dispersion:
+    why = f"{leaf_with('has_dispersion')} disperses"
+  elif use.has_coverage:
+    why = f"{leaf_with('has_coverage')} is partly covered (an alpha below 1, a cutout or a mask)"
+  elif covering:
+    why = f"{' and '.join(sorted(covering))} (per world or bound) can give it an alpha below 1"
+  elif use.has_transmission:
+    why = f"{leaf_with('has_transmission')} transmits"
+  elif transmitting:
+    why = f"{' and '.join(sorted(transmitting))} (per world or bound) can make it transmit"
+  else:
+    why = f"its {use.leaf_count} leaves each trace their own reflection (reflections are on)"
+  return instance, names[m], use.leaf_count, why
+
 
 
 def can_use_sw_inline_fast(  # noqa: C901 (feature/output dispatch gate for inline fast path)
@@ -952,6 +1173,8 @@ def can_use_sw_inline_fast(  # noqa: C901 (feature/output dispatch gate for inli
   eff = ctx.effective
   s = ctx.settings
   bits = ctx.buffers.layout.bits if out_bits is None else out_bits
+  if needs_transport(ctx):
+    return False
   if ctx.scene.deformables.count > 0:
     return False
   if s.post.dof_mode == "ray" and s.post.dof_aperture > 0.0:
@@ -1093,6 +1316,8 @@ def _optix_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of inline
   reasons: list[str] = []
   if not has_optix_tracer:
     reasons.append("no_optix_tracer")
+  if ctx.scene.graph is not None and (ctx.effective.any_rgb or out_bits & _RICH_EXTRA_AOV_BITS):
+    reasons.append("node_graphs")
   eff = ctx.effective
   s = ctx.settings
   if ctx.camera_model == primary.BUNDLE:
@@ -1276,6 +1501,8 @@ def _software_fallback_reasons(  # noqa: C901, PLR0915 (exhaustive mirror of can
   eff = ctx.effective
   s = ctx.settings
   reasons: list[str] = []
+  if needs_transport(ctx):
+    reasons.append("software_transport")
   if ctx.scene.deformables.count > 0:
     reasons.append("deformables")
   if s.post.dof_mode == "ray" and s.post.dof_aperture > 0.0:

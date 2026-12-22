@@ -77,6 +77,7 @@ Slots = TypedDict(
     "shared.pos": "wp.array[wp.vec3, [int]]",  # S: the shared instances' poses by shared slot
     "shared.rot": "wp.array[wp.mat33, [int]]",  # S
     "material.base_color": "Table[wp.vec4, int, int]",  # B
+    "material.raw_base_color": "Table[wp.vec4, int, int]",  # (nworld, nmat): the declared raw colors (`VIEW_SLOTS`)
     "material.emission": "Table[float, int, int]",  # B: emission strength x base color
     "material.texture": "wp.array[int, [int, int, int]]",  # B (nmat, prepared roles): texture id per TexRole, -1 none
     "material.tex_affine": "wp.array[tex_affine, [int, int, int]]",  # B (nmat, prepared roles): texel map per TexRole
@@ -89,12 +90,21 @@ Slots = TypedDict(
     "material.base_metalness": "Table[float, int, int]",  # B
     "material.specular_roughness": "Table[float, int, int]",  # B: perceptual roughness
     "material.specular_weight": "Table[float, int, int]",  # optional canonical weight carrier
+    "material.specular_ior": "Table[float, int, int]",  # optional: the index graph leaves and media read
+    "material.coat_weight": "Table[float, int, int]",  # optional: the coat weight graph leaves read
+    "material.coat_ior": "Table[float, int, int]",  # optional: the coat index graph leaves read
     "material.reflectance": "Table[float, int, int]",  # B: dielectric reflectance, F0 = 0.16 r^2
     "material.specular_anisotropy": "Table[wp.vec2, int, int]",  # optional: anisotropy a, rotation [rad]
     "material.fuzz": "Table[wp.vec2, int, int]",  # optional: fuzz weight, Charlie roughness
     "material.fuzz_color": "Table[wp.vec3, int, int]",  # optional: fuzz color
     "material.coat_color": "Table[wp.vec3, int, int]",  # optional: OpenPBR coat color (T^2)
     "material.coat_eta": "Table[float, int, int]",  # optional: the coat's IOR (derived from coat_ior)
+    "material.leaf_affine": "Table[tex_affine, int, int]",  # (1 or nworld, K): graph leaves' texel maps (`VIEW_SLOTS`)
+    "material.raw_alpha_cutoff": "Table[float, int, int]",  # graph leaves' MASK cutoffs (`VIEW_SLOTS`)
+    "material.coat_roughness": "Table[float, int, int]",  # optional: the coat roughness graph leaves read
+    "material.base_roughness": "Table[float, int, int]",  # graph leaves' roughness before a coat (`VIEW_SLOTS`)
+    "material.surface_tint": "Table[wp.vec3, int, int]",  # graph leaves' surface tint (`VIEW_SLOTS`)
+    "material.mask_affine": "Table[wp.vec2, int, int]",  # the alpha test's texel maps (`VIEW_SLOTS`)
     "light.type": "Table[int, int, int]",  # B: LightType
     "light.cast_shadow": "Table[bool, int, int]",  # B
     "light.active": "Table[bool, int, int]",  # B
@@ -124,6 +134,24 @@ SLOTS: Final = {slot: slot.replace(".", "_") for slot in Slots.__annotations__}
 # they come from the binding and are overridable per world for pose bindings; the light poses are
 # ordinary tables, overridable like the other light fields.
 FIXED_SLOTS: Final = frozenset({"shared.pos", "shared.rot", "camera.pos", "camera.rot", "flex.vert"})
+# Slots the Renderer fills with tables it reads another way, never declared or bound themselves:
+# the raw inputs graph leaves read (`material.GraphTables`): "material.raw_base_color" is the
+# declared "material.base_color" table while its rows of graph leaves' base materials hold raw
+# colors (`worlds/raw_base.py`), "material.leaf_affine" the leaves' texel maps,
+# "material.raw_alpha_cutoff" a declared "material.alpha_cutoff" holding their MASK rows' cutoffs,
+# "material.base_roughness" their rows' roughness before a coat, "material.surface_tint" a live
+# transmission tint of their rows; "material.mask_affine" the texel maps of their MASK rows' alpha
+# test (`worlds/leaf_recipes.py`).
+VIEW_SLOTS: Final = frozenset(
+  {
+    "material.raw_base_color",
+    "material.leaf_affine",
+    "material.raw_alpha_cutoff",
+    "material.base_roughness",
+    "material.surface_tint",
+    "material.mask_affine",
+  }
+)
 
 
 def slot(slots: Slots, name: str) -> AnyDeviceArray | None:

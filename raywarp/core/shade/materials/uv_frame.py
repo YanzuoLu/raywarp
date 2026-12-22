@@ -388,16 +388,18 @@ def make_mapped(f: Features):
 
 
 @specialize
-def make_apply_maps(f: Features, *, has_mesh: bool, has_primitive: bool):
-  """apply_maps(...) -> (surface, shading normal, emission) with the material's texture maps."""
+def make_apply_maps(f: Features, *, has_mesh: bool, has_primitive: bool, leaf: bool = False):
+  """apply_maps(...) -> (surface, shading normal, emission) with the material's texture maps.
+  `leaf`: a graph leaf's (`evaluate.make_surface_at`), with one more argument after `emission`,
+  `skip`, the channels it takes from its own optics or bound inputs (`maps.SKIP_*`)."""
   uv_frame = make_uv_frame(f, has_mesh=has_mesh, has_primitive=has_primitive)
-  uv_maps = make_uv_maps(f)
+  uv_maps = make_uv_maps(f, leaf=True)
   taps = make_taps(f)
   mapped = make_mapped(f)
 
   @wp.func
   @device_generic
-  def apply_maps[G: GeometryFields, M: MaterialTables](
+  def leaf_maps[G: GeometryFields, M: MaterialTables](
     # Model:
     geo: G,
     mats: M,
@@ -419,18 +421,19 @@ def make_apply_maps(f: Features, *, has_mesh: bool, has_primitive: bool):
     shading: wp.vec3,
     surface: Surface,
     emission: float,
+    skip: int,
   ) -> tuple[Surface, wp.vec3, float]:
     """The hit's texture frame, then its maps: (surface, shading normal, emission strength).
 
     `point` / `local`: the hit in the world / shape frame (`gmat_t`: world to shape; `scale`: a
     mesh instance's, `uv_frame`), `local_dir` the ray; `width`: the ray cone's width at the hit,
-    `cone` its footprint on the surface.
+    `cone` its footprint on the surface; `skip`: the channels left as they are (`maps.SKIP_*`).
     """
     if not mapped(mats, worldid, mat_id):
       # No map: surface, normal and emission as they are (every role's code reads a bound id).
       # If a constant RGB texture was folded into `base_color` (`tex_affine[RGB][1][3] != 0`)
       # and per-world `tex_variation` rotates hue, apply Oklab hue rotation without a texture fetch.
-      if mats.material_tex_variation.shape[0] > 0:
+      if mats.material_tex_variation.shape[0] > 0 and (skip & wp.static(maps.SKIP_COLOR)) == 0:
         hue = batched(mats.material_tex_variation, worldid, mat_id)[3]
         if hue != 0.0:
           affine_world = table_row(worldid, mats.material_tex_affine.shape[0])
@@ -459,8 +462,61 @@ def make_apply_maps(f: Features, *, has_mesh: bool, has_primitive: bool):
       shading,
       True,
       taps(geo, mats),
+      skip,
       surface,
       emission,
+    )
+
+  if leaf:
+    return leaf_maps
+
+  @wp.func
+  @device_generic
+  def apply_maps[G: GeometryFields, M: MaterialTables](
+    # Model:
+    geo: G,
+    mats: M,
+    # In:
+    worldid: int,
+    hit: Hit,
+    gtype: int,
+    is_mesh: bool,
+    mat_id: int,
+    point: wp.vec3,
+    gmat_t: wp.mat33,
+    scale: float,
+    local: wp.vec3,
+    local_dir: wp.vec3,
+    local_normal: wp.vec3,
+    cone: float,
+    width: float,
+    side: float,
+    shading: wp.vec3,
+    surface: Surface,
+    emission: float,
+  ) -> tuple[Surface, wp.vec3, float]:
+    """Every map (`leaf_maps` skipping none)."""
+    return leaf_maps(
+      geo,
+      mats,
+      worldid,
+      hit,
+      gtype,
+      is_mesh,
+      mat_id,
+      point,
+      gmat_t,
+      scale,
+      local,
+      local_dir,
+      local_normal,
+      cone,
+      width,
+      side,
+      shading,
+      surface,
+      emission,
+      0,
     )
 
   return apply_maps

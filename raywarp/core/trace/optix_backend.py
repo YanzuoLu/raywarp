@@ -206,6 +206,9 @@ class OptixBackend:
     if self.warm is not None:
       self.warm.join()
 
+  def poll_transport(self) -> None:
+    """Nothing: OptiX renders no transport (`TraceBackend.poll_transport`)."""
+
   def close(self) -> None:
     """Waits for the first frame's compiles and releases the build (waiting for the device)."""
     if self.warm is not None:
@@ -218,11 +221,9 @@ class OptixBackend:
 
 def _unsupported(scene: GpuScene, layout: Layout | None = None) -> str | None:
   """None if the OptiX backend can trace the scene's rendered geometry, else what it cannot: dim-1
-  deformables (segments; surfaces are triangle GASes, `dynamic.py`); writable meshes (their
-  BLASes are the software traversal's, `gpu_scene/dynamic_meshes.py`); rendered instances unseen
-  by the camera (`types.NO_CAMERA`: its camera rays do not pass them, the software traversal's
-  do); a per-world ray visibility `layout` declares (`sharing.PerWorld.ray_visibility`: the
-  software traversal's `trace.ray_visible`)."""
+  deformables (segments; surfaces are triangle GASes, `dynamic.py`), writable meshes, rendered
+  instances unseen by the camera (`types.NO_CAMERA`), a per-world ray visibility `layout`
+  declares, and media (closed medium shells or a world medium)."""
   if any(int(d) == 1 for d in scene.deformables.dim):
     return "dim-1 flex geometry"
   if scene.meshes.writable is not None:
@@ -231,4 +232,6 @@ def _unsupported(scene: GpuScene, layout: Layout | None = None) -> str | None:
     return "instances unseen by the camera (InstanceFlags without PRIMARY_VISIBLE)"
   if layout is not None and layout.nray:
     return "instances with per-world ray visibility (PerWorld.ray_visibility)"
+  if scene.media is not None:
+    return "media (closed medium shells or a world medium)"
   return None

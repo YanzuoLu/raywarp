@@ -48,6 +48,7 @@ from raywarp.core.shade.gi.probes import (
   DIST_TEXELS,
   DISTANCE_EXPONENT,
   IRR_TEXELS,
+  GiExtras,
   Volume,
   fibonacci_direction,
   grid_position,
@@ -1009,6 +1010,63 @@ def advance(
   """Counts `count` gated updates (the next one uses the next rotation and seed)."""
   if gate[0] != 0:
     updates[0] = updates[0] + count
+
+
+@wp.kernel
+def restart(
+  # In:
+  gate: wp.array1d[int],
+  count: int,
+  # Out:
+  updates: wp.array1d[int],
+):
+  """Sets the update count to `count` when the gate is set (a gated cold re-bake)."""
+  if gate[0] != 0:
+    updates[0] = count
+
+
+@wp.kernel
+def set_basis_active(
+  # In:
+  gate: wp.array1d[int],
+  active: int,
+  # Out:
+  extras: wp.array1d[GiExtras],
+):
+  """Sets whether probe lookups read the linear basis slabs (`GiExtras.basis_active`) when the
+  gate is set (a gated cold re-bake)."""
+  if gate[0] != 0:
+    ex = extras[0]
+    ex.basis_active = active
+    extras[0] = ex
+
+
+@wp.kernel
+def clear_maps(
+  # In:
+  gate: wp.array1d[int],
+  # Out:
+  maps: wp.array2d[wp.vec4h],
+):
+  """Zeroes probe maps when the gate is set (a gated cold re-bake)."""
+  i, j = wp.tid()
+  if gate[0] != 0:
+    maps[i, j] = wp.vec4h()
+
+
+@wp.kernel
+def clear_texels(
+  # In:
+  gate: wp.array1d[int],
+  # Out:
+  texels: wp.array4d[wp.float16],
+):
+  """Zeroes cube texels (every channel of each (i, j, k)) when the gate is set (a gated cold
+  re-bake)."""
+  i, j, k = wp.tid()
+  if gate[0] != 0:
+    for c in range(texels.shape[3]):
+      texels[i, j, k, c] = wp.float16(0.0)
 
 
 @wp.struct

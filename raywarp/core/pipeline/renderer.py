@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Self, cast
 
@@ -34,6 +35,7 @@ from raywarp.core.pipeline.baked import Baked
 from raywarp.core.pipeline.cameras import CameraRig, camera_specs, conformed
 from raywarp.core.pipeline.controls import RendererControls
 from raywarp.core.pipeline.debug import RendererDebug
+from raywarp.core.pipeline.derive import fields as derived_fields
 from raywarp.core.pipeline.frame import Frame
 from raywarp.core.pipeline.gpu_scene import binding as bind
 from raywarp.core.pipeline.gpu_scene.binding import SLOTS, Slots
@@ -64,10 +66,14 @@ from raywarp.core.shade.shadows import area as area_shadows
 from raywarp.core.trace import backend as trace_backend
 from raywarp.core.trace import frame_structs, queries
 from raywarp.core.trace.context import FrameContext, RendererTables, SoftwareScene
+from raywarp.core.trace.optix.dispatch import refuse_gi_transport
+from raywarp.core.trace.optix.transport_run import TransportError
 from raywarp.core.trace.rays import camera as camera_lib
 from raywarp.core.trace.software_backend import SoftwareBackend
+from raywarp.scene.model.graph_inputs import refuse_graph_deformables
 from raywarp.scene.model.mesh_update import MeshPeak, MeshUpdate, materials_of
 from raywarp.scene.model.scene import Scene
+from raywarp.scene.model.shader_graph import Binding
 from raywarp.scene.model.types import MeshId
 from raywarp.settings import FloatOutput, NormalOutput, Outputs, RenderSettings
 from raywarp.settings.fields import RENDER_ORDERS, exposure_from_ev100
@@ -251,6 +257,11 @@ class Renderer[S](RendererControls[S]):
         (`resolve.resolve_features`).
       TypeError: for a scene that is not a GpuScene (a host `Scene`: `rw.upload` it first),
         settings that are not a RenderSettings or per_world not a PerWorld.
+      UnsupportedInputError: for an input the core does not render, active on a material an
+        instance or a deformable can show: the instances' own, or any material when `per_world` or
+        the binding chooses materials, with the gates their tables can switch on
+        (`scene.model.unsupported`), or a deformable's material with a shader graph
+        (`graph_inputs.refuse_graph_deformables`). Before any allocation or compile.
     """
     if not isinstance(scene, GpuScene):
       hint = ": upload it first (rw.upload(scene))" if isinstance(scene, Scene) else ""
@@ -270,6 +281,13 @@ class Renderer[S](RendererControls[S]):
       raise TypeError(f"settings must be a RenderSettings, got {type(settings).__name__}")
     if per_world is not None and not isinstance(per_world, sharing.PerWorld):
       raise TypeError(f"per_world must be a PerWorld, got {type(per_world).__name__}")
+    flex = scene.deformables
+    flex_materials = host_copy(flex.material).tolist() if flex.has_material else []
+    scene.material_use.check(
+      dynamic={*(per_world.fields() if per_world is not None else ()), *scene.binding.slots(None)},
+      deformables=flex_materials,
+    )
+    refuse_graph_deformables(scene.material_use, flex_materials)
     self.scene = scene
     self.device = wp.get_device(scene.device)
     self.nworld = nworld
@@ -446,9 +464,9 @@ class Renderer[S](RendererControls[S]):
     """The renderer (`close` on exit)."""
     return self
 
-  def __exit__(self, *_: object) -> None:
-    """Closes the renderer (`close`)."""
-    self.close()
+  def __exit__(self, _type: object, exc: BaseException | None, _tb: object) -> None:
+    """Closes the renderer (`close`; a transport failure does not cover `exc`)."""
+    self._close(propagating=exc is not None)
 
   def _setup(self, output_arrays: Mapping[str, AnyDeviceArray] | None, per_world: sharing.PerWorld | None) -> None:
     """The device tables of the constructor: cameras, outputs, layout, pose buffers, validation."""
@@ -765,8 +783,8 @@ class Renderer[S](RendererControls[S]):
   def _device_writes(self, sim: S | None) -> None:
     """The device writes before a frame's slots are read: the binding's tables (`write_tables`)
     and poses, its live camera tables (`LiveCameras`), the per-world colors with its hiding
-    (`write_colors`), the derived per-world fields (`derived_fields.py`) and the per-world
-    optics."""
+    (`write_colors`), the derived per-world fields (`derived_fields.py`), the derived base colors
+    of the declared raw ones (`PerWorldTables.derive_base`) and the per-world optics."""
     self._frame_static_poses = sim is None and self._static_scene_poses
     t = self._per_world
     self.scene.binding.write_tables(sim)
@@ -776,6 +794,7 @@ class Renderer[S](RendererControls[S]):
       t.live_cameras.write(self.scene.binding.cameras(sim))
     t.write_colors(self.scene, sim)
     t.derived.derive(lambda: t.instance_material(self.scene, sim))
+    t.derive_base(self.scene, self._scene_slots(sim))
     t.write_optics(self.scene, sim, self.settings.shadows.translucent)
 
   def _check_sim(self, sim: S | None) -> None:
@@ -886,6 +905,7 @@ class Renderer[S](RendererControls[S]):
     self._tables.prepare_layers(self.scene, enabled=self._build.layered or carrier.layered)
     self._bind_tangents()
     self._per_world.derived.specular_weight = self._build.specular_weight
+    self._configure_raw_inputs()
     self._report_material_limits()
     backend = trace_backend.named(self.features.traversal)
     if type(self._backend) is not backend:
@@ -926,7 +946,9 @@ class Renderer[S](RendererControls[S]):
     if self._exposure_locked and not self._inline_locked_auto_eligible():
       self._exposure_locked = False
     self._sync_skip_display()
-    self._backend.configure(self.context())
+    ctx = self.context()
+    refuse_gi_transport(ctx)  # before the backend prepares anything the GI bakes with
+    self._backend.configure(ctx)
 
   def _report_material_limits(self) -> None:
     """Records in the scene's load report (once per entry) what the resolved configuration drops
@@ -1586,6 +1608,20 @@ class Renderer[S](RendererControls[S]):
     ):
       self._changed()  # a new packed table (rows changed): kernel structs and graphs are stale
 
+  def _configure_raw_inputs(self) -> None:
+    """The raw inputs the frame passes on (`DerivedTables.material_inputs`): graph leaves
+    recompute their optics from them (the coat roughness where a coat can be reached, the
+    roughness before a coat where a leaf binds one and the final one is not declared), media take
+    their index from them."""
+    derived = self._per_world.derived
+    graph = self.scene.graph
+    if graph is not None and graph.leaves_max > 0:
+      derived.raw_inputs = derived_fields.RAW_INPUTS + (("material.coat_roughness",) if self.features.clearcoat else ())
+      derived.base_roughness = graph.binds(Binding.COAT) and "material.specular_roughness" not in self.per_world_fields
+    else:
+      derived.raw_inputs = ("material.specular_ior",) if self.scene.media is not None else ()
+      derived.base_roughness = False
+
   def _configure_order(self) -> None:
     """The render order and TILED's band height of the resolved Features."""
     f = self.features
@@ -1647,6 +1683,7 @@ class Renderer[S](RendererControls[S]):
       emission_varies=self._emission_varies,
       view_exposure=self._imaging.auto.view if self._imaging is not None and self._imaging.auto is not None else None,
       static_poses=self._frame_static_poses,
+      per_world_alpha=self._per_world_decl is not None and self._per_world_decl.alpha,
     )
 
   def render(
@@ -3032,9 +3069,11 @@ class Renderer[S](RendererControls[S]):
     return out
 
   def _before_replay(self, sim: S | None) -> None:
-    """The host work of a frame a graph cannot replay: the validation word's poll, the binding's
-    host staging (`Binding.stage`) and the GI groups' overflow (a world's inputs matching no baked
-    group: graphs become stale, the next eager frame re-bakes). Never synchronises the device."""
+    """The host work of a frame a graph cannot replay: the transport's failure word
+    (`poll_transport`), the validation word's poll, the binding's host staging (`Binding.stage`)
+    and the GI groups' overflow (a world's inputs matching no baked group: graphs become stale, the
+    next eager frame re-bakes). Synchronises the device only to raise a transport failure."""
+    self.poll_transport()
     self._sync_exposure_lock()
     self._poll_validation(sim)
     self.scene.binding.stage(sim)
@@ -3138,20 +3177,43 @@ class Renderer[S](RendererControls[S]):
       graph.check_arrays(arrays(), recorded, "caller during capture")
     return graph.RenderGraph(self, segments, sim, seed=seed_array, arrays=arrays, work=work, owners=owners)
 
+  def poll_transport(self) -> None:
+    """Raises the first failure a transport frame latched on the device (`TransportError`: its
+    submission, name, world, pixel, sample, leaf, shell, count, queue lane and remaining distance)
+    once an ended frame published it, and at every call and submission after: the renderer cannot
+    deliver frames again. A frame `render` or a graph's `launch` enqueues is a view of the device:
+    publish its outputs only after they are read back on the same stream and this returns, the last
+    frame's too. Outside a capture; without a transport, nothing."""
+    self._backend.poll_transport()
+
   def close(self) -> None:
     """Invalidates captured graphs and releases the backend and GPU sub-objects; the renderer
-    cannot render afterwards. Idempotent."""
+    cannot render afterwards. Idempotent. A transport failure not raised before raises once all is
+    released, unless an exception is being handled."""
+    self._close(propagating=sys.exc_info()[1] is not None)
+
+  def _close(self, *, propagating: bool) -> None:  # noqa: PLR0915 (every sub-object of the renderer)
+    """`close`; `propagating`: an exception is under way, which a transport failure does not
+    replace."""
     if self._closed:
       return
     self._closed = True
+    failure: TransportError | None = None
     if self.device.is_cuda:
       wp.synchronize_device(self.device)
+    try:
+      self.poll_transport()
+    except TransportError as e:
+      failure = e
     if self._writable is not None:
       self._writable.close()
     self._changed()
     if self._graphs is not None:
       self._graphs.clear()
-    self._backend.close()
+    try:
+      self._backend.close()
+    except TransportError as e:
+      failure = failure or e
     self._watch.close()
     self._baked.drop_probes()
     self._baked.drop_grid()
@@ -3199,3 +3261,5 @@ class Renderer[S](RendererControls[S]):
     self._absent = cast("Slots", None)
     self._active = cast("ActiveWorlds", None)
     self._seed = cast("wp.array[wp.int32, [1]]", None)
+    if failure is not None and not failure.repeated and not propagating:
+      raise failure
