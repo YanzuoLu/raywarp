@@ -858,12 +858,22 @@ def _source_failure(r: rw.Renderer, device: str, call) -> UnsupportedInputError:
   return got.value
 
 
+def _watch_cadence(monkeypatch: pytest.MonkeyPatch, every: int) -> None:
+  # Watch has an off path even though the public tuning constructor requires a positive cadence.
+  test_tuning = dataclasses.replace(tuning.current())
+  object.__setattr__(test_tuning, "validate_every", every)
+  monkeypatch.setattr(tuning, "current", lambda: test_tuning)
+
+
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize(("every", "write"), [(0, "host"), (1, "device"), (3, "array")])
-def test_bad_source_maps_are_refused_before_publication(device: str, every: int, write: str) -> None:
+def test_bad_source_maps_are_refused_before_publication(
+  device: str, every: int, write: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
   scene, _a, _offset, _pose = _baked("stretched", "object", rigid=False)
   per_world = rw.PerWorld(object_to_baked=["/box"])
-  with tuning.override(validate_every=every), rw.Renderer(
+  _watch_cadence(monkeypatch, every)
+  with rw.Renderer(
     rw.upload(scene, device=device), nworld=2, resolution=(_W, _H), settings=_settings(), per_world=per_world
   ) as r:
     previous = _images(r.render(), 2, device)
@@ -916,14 +926,17 @@ def test_profile_requires_a_finite_baked_offset(device: str) -> None:
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA replay and pinned notification")
-def test_captured_source_error_retains_the_first_submission_after_the_input_is_corrected() -> None:
+def test_captured_source_error_retains_the_first_submission_after_the_input_is_corrected(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
   device = "cuda:0"
   scene, _a, _offset, _pose = _baked("stretched", "object", rigid=False)
   per_world = rw.PerWorld(object_to_baked=["/box"])
   valid = np.tile(np.eye(3, dtype=np.float32), (2, 1, 1, 1))
   bad = valid.copy()
   bad[1, 0, 2, 2] = 0.0
-  with tuning.override(validate_every=0), rw.Renderer(
+  _watch_cadence(monkeypatch, 0)
+  with rw.Renderer(
     rw.upload(scene, device=device), nworld=2, resolution=(_W, _H), settings=_settings(), per_world=per_world
   ) as r:
     view = r.per_world.columns("instance.object_to_baked", "/box")

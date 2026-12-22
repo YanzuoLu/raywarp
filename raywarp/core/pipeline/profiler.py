@@ -155,6 +155,7 @@ def _parse_tier(value: str) -> ExecutionTier:
 STAGES: Final[tuple[str, ...]] = (
   "active_worlds",
   "device_writes",
+  "source_validation",
   "lights_pack",
   "look_prepare",
   "camera_rig",
