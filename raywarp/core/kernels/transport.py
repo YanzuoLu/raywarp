@@ -2630,12 +2630,13 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     share, the environment they fall back to and their source normal kept for their hit); the
     continuation: past an ordinary layer its compositing's (below the 8-bit floor or past
     `max_layers`: background along it, as the wavefront layers), past a false interface straight
-    on, past a real one refracted with the 1 - F share of the exact unpolarized Fresnel reflectance
-    between the stack's indices, with surface tint on entry (`Coverage.color`: OpenPBR's surface
-    transmittance at depth 0, white for a volume) and no repeated tint on exit. Past the critical
-    angle it is totally reflected inside; a camera path leaving a real interface also reflects F back inside. A
-    continuation through a transmission or a total internal reflection is marked so for the
-    Light Path of the graphs it meets (`graph_ray`), one straight past a layer keeps its marks."""
+    on with the leaf's throughput unchanged, past a real one refracted with the 1 - F share of
+    the exact unpolarized Fresnel reflectance between the stack's indices, with surface tint on
+    entry (`Coverage.color`: OpenPBR's surface transmittance at depth 0, white for a volume) and
+    no repeated tint on exit. Past the critical angle it is totally reflected inside; a camera
+    path leaving a real interface also reflects F back inside. A continuation through a
+    transmission or a total internal reflection is marked so for the Light Path of the graphs
+    it meets (`graph_ray`), one straight past a layer keeps its marks."""
     b = lay.in_base
     ch = Child()
     ch.valid = False
@@ -2742,6 +2743,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
             ch.cross = True
             ch.kind = kind | wp.static(KIND_TRANSMITTED) | rough
         else:
+          ch.beta = beta
           ch.cross = True
         if not ch.cross:
           ch.beta = beta
