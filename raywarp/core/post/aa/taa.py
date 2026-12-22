@@ -46,7 +46,7 @@ from raywarp.core.post.display.helpers import read_hdr as _read_hdr
 from raywarp.core.post.display.helpers import unit_world as _unit_world
 from raywarp.core.post.exposure.source import pack_r11g11b10f_sqrt, unpack_r11g11b10f_sqrt
 from raywarp.core.post.grading import color
-from raywarp.core.post.temporal.state import HALF_MAX, Temporal, read_motion
+from raywarp.core.post.temporal.state import HALF_MAX, Temporal, color_history_reset, read_motion
 from raywarp.core.shade.ao import contact
 from raywarp.core.trace.rays import camera
 
@@ -522,7 +522,7 @@ def resolve_pixel(
   cur_hdr = wp.cw_mul(color.sanitize_hdr(_read_hdr(out, w, adr)), ao_att)
   cur_tm = _hdr_compress_clean(cur_hdr * exp_s)
 
-  is_reset = tmp.reset_history[w] != wp.uint8(0) or tmp.count[w, c] == 0
+  is_reset = color_history_reset(tmp, w, c)
   if is_reset:
     history[w, cur_slot, adr] = _pack_hdr(cur_hdr)
     hist_len[w, cur_slot, adr] = wp.uint8(1)

@@ -59,6 +59,7 @@ from raywarp.core.post.grading import color, transform
 from raywarp.core.post.grading import lut as lut_lib
 from raywarp.core.post.sensor import effects as sensor_pass
 from raywarp.core.post.temporal import history as history_lib
+from raywarp.core.post.temporal.source_history import SourceHistory
 from raywarp.core.shade import gi as gi_lib
 from raywarp.core.shade.ao import contact
 from raywarp.core.shade.shadows import area as area_shadows
@@ -341,6 +342,7 @@ class Renderer[S](RendererControls[S]):
     self._first_image_checked = False  # `first_image.check` ran (the first render outside a capture)
     self._baked = Baked()
     self._history: history_lib.History | None = None
+    self._source_history: SourceHistory | None = None
     self._imaging: deferred.Imaging | None = None
     self._exposure_locked = False
     self._exposure_locked_gen = -1
@@ -987,6 +989,7 @@ class Renderer[S](RendererControls[S]):
       # Per-world optics (`worlds/optics.py`): written every frame, `shadows.translucent` applied.
       self._tables.shadow_transmit, self._tables.optics, self._tables.twosided = optics.shadow, optics.optics, optics.twosided
     self._configure_history()
+    self._configure_source_history()
     if not self.features.gi and self._baked.gi is not None:
       self._baked.drop_probes(gi_lib.Reason.SETTINGS)
       self._baked.generation += 1
@@ -1272,6 +1275,24 @@ class Renderer[S](RendererControls[S]):
       svgf=svgf,
       tsr=tsr,
     )
+
+  def _configure_source_history(self) -> None:
+    """A source-map snapshot is needed only while a color pass accumulates samples."""
+    h = self._history
+    if h is None or self._taa is self._tsr is self._svgf is None:
+      self._source_history = None
+    elif self._source_history is None:
+      self._source_history = SourceHistory.of(self.scene, self.layout, self.nworld, self.per_world_fields)
+    if h is not None:
+      source = self._source_history
+      h.struct.reset_color = None if source is None else source.snapshot.reset
+
+  def _check_source_history(self, frame: Frame) -> None:
+    """Compares source maps before resolving this frame, without resetting poses or jitter."""
+    source = self._source_history
+    if source is not None:
+      tables = self._tables
+      source.update(frame, tables.visible_slot, tables.pose_slot, tables.world_skip)
 
   def reset_history(self, worlds: wp.array[bool, [int]] | None = None) -> None:
     """Restarts the temporal history of the masked worlds (bool (nworld,) array; None: all).
@@ -1998,6 +2019,7 @@ class Renderer[S](RendererControls[S]):
     )
     history = self._history
     if history is not None:
+      self._check_source_history(frame)
       auto = self._imaging.auto if self._imaging is not None else None
       history.begin(
         frame,
@@ -3352,6 +3374,7 @@ class Renderer[S](RendererControls[S]):
     self._area = None
     self._lut = None
     self._history = None
+    self._source_history = None
     self._cached_static_arrays = None
     self._cached_sim_arrays.clear()
     self._closed_semantic_labels = self._tables.semantics.labels if self._tables is not None else ()

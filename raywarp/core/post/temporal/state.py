@@ -121,6 +121,7 @@ class Temporal:
     prev_instance_pos: (nworld, ncolumn) per-world pose columns of the previous frame.
     prev_instance_rot: (nworld, ncolumn) the same frames.
     reset_history: (nworld,) per-world RL episode reset flag (1 = reset this frame, 0 = normal).
+    reset_color: per-world invalidation of color accumulation (empty without a map snapshot).
     jitter: (nworld,) per-world Halton(2, 3) sub-pixel jitter in [-0.5, 0.5) pixels (0 off).
     diffuse_irrad: (nworld, npix) demodulated diffuse irradiance E_diff for SVGF (placeholder off).
     specular_rad: (nworld, npix) separate specular radiance E_spec for SVGF (placeholder off).
@@ -147,6 +148,16 @@ class Temporal:
   refl_dist: wp.array2d[wp.float16]
   dynamic_mask: wp.array2d[wp.uint8]
   flags: int
+  reset_color: wp.array1d[int]
+
+
+@wp.func(inline=True)
+def color_history_reset(tmp: Temporal, world: int, cam: int) -> bool:
+  """Whether this view must start accumulating color from the current sample."""
+  return (
+    tmp.reset_history[world] != wp.uint8(0) or tmp.count[world, cam] == 0
+    or (tmp.reset_color.shape[0] != 0 and tmp.reset_color[world] != 0)
+  )
 
 
 @wp.func(inline=True)

@@ -770,6 +770,86 @@ def test_rounded_key_readers_use_the_same_actual_copy_at_all_three_points(device
   record_property("wrong_representative_error", wrong_error)
 
 
+@pytest.mark.parametrize("device", _DEVICES)
+def test_source_columns_reset_only_the_affected_worlds_native_taa(device: str, record_property) -> None:
+  scene, a0, b0, _pose = _baked("stretched", "object", rigid=False)
+  scene_gpu = rw.upload(scene, device=device)
+  per_world = rw.PerWorld(object_to_baked=["/box"])
+  output = rw.Outputs.of("hdr", "rgb", "depth", "seg", "motion", "flow_status")
+  settings = _settings().replace(**{"aa.mode": "taa", "outputs": output})
+  with rw.Renderer(scene_gpu, nworld=2, resolution=(_W, _H), settings=settings, per_world=per_world) as r, rw.Renderer(
+    scene_gpu, nworld=2, resolution=(_W, _H), settings=settings, per_world=per_world
+  ) as control:
+    assert r._source_history is not None and r._history is not None and r._taa is not None
+    assert control._history is not None and control._taa is not None
+    control._source_history = None
+    manual = wp.zeros(2, dtype=int, device=device)
+    control._history.struct.reset_color = manual
+    active = wp.array([0, 1], dtype=int, device=device)
+    a = np.tile(np.asarray(a0, np.float32), (2, 1, 1, 1))
+    b = np.tile(np.asarray(b0, np.float32), (2, 1, 1))
+
+    def write(field: str) -> None:
+      for out in (r, control):
+        if field in ("a", "both"):
+          out.per_world.columns("instance.object_to_baked", "/box").assign(a)
+        if field in ("b", "both"):
+          out.per_world.columns("instance.object_to_baked_offset", "/box").assign(b)
+
+    def draw(reset: int) -> list[int]:
+      manual.assign([0, reset])
+      got = r.render(seed=3, active=active)
+      want = control.render(seed=3, active=active)
+      for field in ("hdr", "rgb", "depth", "seg", "motion", "flow_status"):
+        np.testing.assert_array_equal(getattr(got, field).numpy(), getattr(want, field).numpy(), err_msg=field)
+      r.poll_transport()
+      control.poll_transport()
+      history = r._history.struct
+      expected = control._history.struct
+      for field in ("frame", "count", "jitter"):
+        np.testing.assert_array_equal(getattr(history, field).numpy(), getattr(expected, field).numpy(), err_msg=field)
+      frames = history.frame.numpy()
+      slot = (frames - 1) % 2
+      lens = r._taa.hist_len.numpy()[np.arange(2), slot]
+      want_lens = control._taa.hist_len.numpy()[np.arange(2), slot]
+      np.testing.assert_array_equal(lens, want_lens)
+      return lens.max(axis=1).tolist()
+
+    write("both")
+    draw(1)
+    for _ in range(4):
+      draw(0)
+    version = r._graph_version()
+    counts = []
+    a[1, 0] *= 0.85
+    write("a")
+    counts.append(draw(1))
+    counts.append(draw(0))
+    b[1, 0] += [0.08, -0.05, 0.02]
+    write("b")
+    counts.append(draw(1))
+    counts.append(draw(0))
+    write("both")  # writing the exact same maps does not invalidate anything
+    counts.append(draw(0))
+    a[1, 0], b[1, 0] = a0, b0
+    write("both")
+    counts.append(draw(1))
+    counts.append(draw(0))
+    active.assign([0, -1])
+    a[1, 0] *= 0.95
+    write("a")
+    counts.append(draw(0))
+    active.assign([0, 1])
+    counts.append(draw(1))
+    counts.append(draw(0))
+    assert all(c[0] > 1 for c in counts)
+    assert all(counts[k][1] == 1 for k in (0, 2, 5, 8))
+    assert r._graph_version() == version
+    record_property("taa_history_lengths", counts)
+  with rw.Renderer(scene_gpu, nworld=2, resolution=(_W, _H), settings=_settings(), per_world=per_world) as no_taa:
+    assert no_taa._source_history is None
+
+
 def _source_failure(r: rw.Renderer, device: str, call) -> UnsupportedInputError:
   with pytest.raises(UnsupportedInputError) as got:
     call()

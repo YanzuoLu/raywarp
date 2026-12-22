@@ -1576,6 +1576,7 @@ def _run_profiled_frame[S](
     with timer.stage("temporal_history"):
       history = renderer._history  # noqa: SLF001
       if history is not None:
+        renderer._check_source_history(frame)  # noqa: SLF001
         history.begin(
           frame,
           renderer._rig.pos,  # noqa: SLF001

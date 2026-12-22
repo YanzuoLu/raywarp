@@ -54,7 +54,7 @@ from raywarp.core.post.exposure import source as exposure_source
 from raywarp.core.post.exposure.source import Source
 from raywarp.core.post.grading import color, transform
 from raywarp.core.post.grading import lut as lut_lib
-from raywarp.core.post.temporal.state import HALF_MAX, Temporal
+from raywarp.core.post.temporal.state import HALF_MAX, Temporal, color_history_reset
 from raywarp.core.shade.ao import contact
 from raywarp.core.shade.shadows import area
 from raywarp.core.trace.rays import camera
@@ -382,7 +382,7 @@ def deferred_taa_display(  # noqa: C901, PLR0915 (16x16 smem-tiled fused TAA + A
   lens_c = src.lens[c_id]
   c_adr = lens_c.adr
   cur_slot = tmp.frame[world] % 2
-  is_reset = tmp.reset_history[world] != wp.uint8(0) or tmp.count[world, c_id] == 0
+  is_reset = color_history_reset(tmp, world, c_id)
   radial = out_on(out.bits, wp.static(OUT_DEPTH_RADIAL))
   miss_far = out_on(out.bits, wp.static(OUT_MISS_FAR))
   depth_half = out_half(out.half, wp.static(OUT_DEPTH))
@@ -719,7 +719,7 @@ def deferred_taa_display_cpu(  # noqa: PLR0915 (non-tiled CPU-banded fused TAA +
   lens_c = src.lens[c_id]
   c_adr = lens_c.adr
   cur_slot = tmp.frame[world] % 2
-  is_reset = tmp.reset_history[world] != wp.uint8(0) or tmp.count[world, c_id] == 0
+  is_reset = color_history_reset(tmp, world, c_id)
   radial = out_on(out.bits, wp.static(OUT_DEPTH_RADIAL))
   miss_far = out_on(out.bits, wp.static(OUT_MISS_FAR))
   depth_half = out_half(out.half, wp.static(OUT_DEPTH))
