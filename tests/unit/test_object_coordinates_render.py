@@ -7,6 +7,7 @@ no geometry, and a world reads its own."""
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import math
 
@@ -15,9 +16,10 @@ import pytest
 import warp as wp
 
 import raywarp as rw
+from raywarp.core.pipeline import baked as baked_lib
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.shade.materials import graph as graph_lib
-from raywarp.core.trace import frame_structs
+from raywarp.core.trace import frame_structs, queries
 from raywarp.scene import Camera
 from raywarp.scene.model.lights import Light
 from raywarp.scene.model.mesh_update import MeshUpdate
@@ -448,6 +450,45 @@ def test_a_captured_frame_reads_the_maps_written_after_its_capture() -> None:
     np.testing.assert_array_equal(got[name], want[name], err_msg=name)
   np.testing.assert_allclose(got["value"], want["value"], atol=1e-6)
   assert view.shape == (1, 1)
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="the probe bake on the device")
+def test_declaring_a_source_frame_preserves_probe_and_ao_geometry(record_property) -> None:
+  scene, a, offset, _pose = _baked("stretched", "object", rigid=False)
+  center = _BOX.mean(axis=0) @ a.T + offset
+  ray_p = (center + [0.0, 0.0, 3.0]).astype(np.float32)[None]
+  ray_d = np.array([[0.0, 0.0, -1.0]], np.float32)
+  settings = _settings().replace(**{"gi.enabled": True, "gi.basis": False, "gi.update_every": 0, "gi.bake_updates": 1})
+  states = []
+  for decl in (None, rw.PerWorld(object_to_baked=["/box"])):
+    gpu = rw.upload(scene, device="cuda:0")
+    with rw.Renderer(gpu, nworld=1, resolution=(_W, _H), settings=settings, per_world=decl) as r:
+      r.render()
+      ctx, frame = r.context(), r._frame()
+      assert ctx.gi is not None and ctx.software.bvh is not None
+      bvh = ctx.software.bvh
+      probe_geo = r._baked._probe_geometry(ctx, frame, r._backend, traverse=False, refit=False)
+      np.testing.assert_array_equal(probe_geo.instance_color.numpy(), frame.instance_color.numpy())
+      see, _, walls = baked_lib._see_through_split(ctx)
+      ao = baked_lib._emitters(frame, see).numpy()
+      assert see[0] == walls.numpy()[0] == ao[0] == 0
+      wf = r._backend.wavefront_renderer(ctx, frame)
+      probe_frame = dataclasses.replace(frame, instance_color=probe_geo.instance_color)
+      hit = queries.probe_rays_batched(wf, ctx, probe_frame, ray_p, ray_d, cull=False)
+      assert hit.hit.numpy().tolist() == [True] and hit.instance_id.numpy().tolist() == [0]
+      # The old mask was equivalent to zeroing this instance's alpha. The same ray then misses.
+      hidden = frame.instance_color.numpy().copy()
+      hidden[0, 0, 3] = 0.0
+      masked = dataclasses.replace(probe_frame, instance_color=wp.array(hidden, dtype=wp.vec4, device=gpu.device))
+      assert not queries.probe_rays_batched(wf, ctx, masked, ray_p, ray_d, cull=False).hit.numpy().any()
+      states.append((hit.dist.numpy(), bvh.shared_ids.numpy(), bvh.shared_lower.numpy(), bvh.shared_upper.numpy(),
+                     ctx.gi.cube.ao.numpy(), ctx.gi.struct.distance.numpy()))
+  for reference, declared in zip(*states, strict=True):
+    np.testing.assert_array_equal(reference, declared)
+  record_property("probe_hit_owner", 0)
+  record_property("probe_distance", states[1][0].tolist())
+  record_property("shared_ids", states[1][1].tolist())
+  record_property("ao_range", [float(states[1][4].min()), float(states[1][4].max())])
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="the probe bake on the device")

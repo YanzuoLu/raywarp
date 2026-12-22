@@ -1298,8 +1298,9 @@ def _dynamic(layout: Layout) -> np.ndarray[[int], np.dtype[np.bool_]]:
   """(ninstance,) the instances the binding moves or `PerWorld` declares (pose, size, mesh,
   visibility)."""
   out = np.asarray(layout.dynamic, bool).copy()
-  for mask in layout.groups.values():
-    out |= np.asarray(mask, bool)
+  for group, mask in layout.groups.items():
+    if group != "object_to_baked":  # A and b change shading, not the occluding geometry.
+      out |= np.asarray(mask, bool)
   return out
 
 
