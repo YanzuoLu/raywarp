@@ -7,6 +7,7 @@ from __future__ import annotations
 import dataclasses
 
 import numpy as np
+import pytest
 import warp as wp
 
 import raywarp as rw
@@ -241,9 +242,9 @@ def _glass_on(shape: str) -> rw.Scene:
   return b.build()
 
 
-def test_glass_shapes_resolve_from_solid_glass_spheres_and_boxes_on_optix() -> None:
-  """`Features.glass_shapes`: on with a solid glass primitive, off with solid glass meshes only;
-  the wavefront build-word bit carries the scene's value."""
+def test_glass_shapes_resolve_in_software_and_optix_refuses_solid_media() -> None:
+  """Software resolves the glass-shape bit for solid primitives, not meshes. OptiX rejects the
+  solid media before resolving features."""
   from raywarp.core.build.variants import resolve, tiers
   from raywarp.core.kernels.abi import toggles
   from raywarp.core.kernels.wf_common import WAVEFRONT_FEATURES
@@ -287,9 +288,8 @@ def test_glass_shapes_resolve_from_solid_glass_spheres_and_boxes_on_optix() -> N
       distortion=False,
       uniform=True,
     )
-    res = resolve.resolve_features(s_optix, caps, None, optix_dev, casters=1)
-    assert res.effective.refraction and res.effective.glass_shapes is expect, shape
-    assert bool(tiers.word(WAVEFRONT_FEATURES, res.effective) & toggles.high(toggles.GLASS_SHAPES)) is expect, shape
+    with pytest.raises(ValueError, match='traversal="optix" cannot trace this scene: the scene has media'):
+      resolve.resolve_features(s_optix, caps, None, optix_dev, casters=1)
     soft = resolve.resolve_features(s_sw, caps, None, sw_dev, casters=1)
     assert soft.effective.refraction and soft.effective.glass_shapes is expect, shape
     assert bool(tiers.word(WAVEFRONT_FEATURES, soft.effective) & toggles.high(toggles.GLASS_SHAPES)) is expect, shape
