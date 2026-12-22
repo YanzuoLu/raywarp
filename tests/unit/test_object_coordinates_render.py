@@ -16,6 +16,8 @@ import warp as wp
 
 import raywarp as rw
 from raywarp.core.pipeline.platform import tuning
+from raywarp.core.shade.materials import graph as graph_lib
+from raywarp.core.trace import frame_structs
 from raywarp.scene import Camera
 from raywarp.scene.model.lights import Light
 from raywarp.scene.model.mesh_update import MeshUpdate
@@ -480,6 +482,139 @@ def test_a_stretched_writable_instance_reads_its_source_object_coordinates(devic
   got = _render(b.build(), device)
   hit = _hit(got)
   np.testing.assert_allclose(got["value"][hit], _object(got, linear, origin)[hit], atol=2e-4)
+
+
+_REP_QUAD = np.array([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], np.float32)
+_REP_TRIS = np.array([[0, 1, 2], [0, 2, 3]], np.int32)
+_REP_STEPS = np.array([[0, 0, 0], [3e-3, 0, 2e-6], [0, 4e-3, -3e-6]], np.float32)
+_REP_DOT = (0.25, 0.3, 0.9)
+
+
+@wp.kernel
+def _source_samples(
+  tables: graph_lib.GraphTables,
+  positions: wp.array1d[wp.vec3],
+  ids: wp.array1d[int],
+  pos: wp.array1d[wp.vec3],
+  rot: wp.array1d[wp.mat33],
+  steps: wp.array1d[wp.vec3],
+  root: int,
+  scratch: wp.array3d[wp.vec4],
+  output: wp.array2d[wp.vec4],
+):
+  lane = wp.tid()
+  i = ids[lane]
+  world = lane // 2
+  centre = graph_lib.source_point(tables, world, i, positions[lane], pos[i], rot[i])
+  for j in range(3):
+    sample = centre if j == 0 else graph_lib.moved(centre, steps[j], wp.vec2(0.0), wp.vec2(0.0))
+    graph_lib.eval_graph(tables, root, sample, lane, scratch)
+    leaf, _mat, _weight = graph_lib.graph_leaf(tables, root, 0, lane, scratch)
+    vector = graph_lib.read_binding(tables, leaf, wp.static(int(Binding.BASE_COLOR)), lane, scratch)
+    dot = graph_lib.read_binding(tables, leaf, wp.static(int(Binding.EMISSION)), lane, scratch)
+    output[lane, j] = wp.vec4(vector[0], vector[1], vector[2], dot[0])
+
+
+def _representative_scene(linears: np.ndarray, origins: np.ndarray, points: np.ndarray) -> tuple[rw.Scene, int]:
+  b, plain, root = _builder("object")
+  g = GraphBuilder()
+  point = g.node(Op.OBJECT, [])
+  dot = g.node(Op.DOT, [point, g.const(_REP_DOT)])
+  b.set_material_graph(root, g.build(g.leaf(plain, {Binding.BASE_COLOR: point, Binding.EMISSION: dot})))
+  mesh = b.add_mesh(points, _REP_TRIS)
+  for i, (linear, origin) in enumerate(zip(linears, origins, strict=True)):
+    b.add_instance("mesh", mesh=mesh, material=root, path=f"/quad{i}", segment=i + 41, xform=np.c_[linear, origin].astype(np.float32))
+  return b.build(), root
+
+
+def _representative_reads(gpu: rw.GpuScene, root: int, a: np.ndarray, b: np.ndarray, ray_origins: np.ndarray):
+  device = gpu.device
+  worlds = len(a)
+  per_world = rw.PerWorld(object_to_baked=["/quad*"])
+  with rw.Renderer(gpu, nworld=worlds, resolution=(_W, _H), settings=_settings(), per_world=per_world) as r:
+    r.per_world.columns("instance.object_to_baked", "/quad*").assign(a)
+    r.per_world.columns("instance.object_to_baked_offset", "/quad*").assign(b)
+    hit = r.probe_rays(
+      np.tile(ray_origins, (worlds, 1)), np.tile([0, 0, -1], (2 * worlds, 1)),
+      world_ids=np.repeat(np.arange(worlds, dtype=np.int32), 2),
+    )
+    assert hit.hit.numpy().all()
+    np.testing.assert_array_equal(hit.instance_id.numpy(), np.tile([0, 1], worlds))
+    frame = r._frame(None)
+    assert r.layout.compact and r.layout.nshared == 2
+    pos, rot = frame.shared_poses(r.layout)
+    table = frame_structs.graph_tables(r.context(), frame)
+    steps = wp.array(_REP_STEPS, dtype=wp.vec3, device=device)
+    assert gpu.graph is not None
+    scratch = wp.empty((graph_lib.NPAGES, gpu.graph.program.max_registers, 2 * worlds), dtype=wp.vec4, device=device)
+    output = wp.empty((2 * worlds, 3), dtype=wp.vec4, device=device)
+    wp.launch(_source_samples, dim=2 * worlds, inputs=[table, hit.position, hit.instance_id, pos, rot, steps, root, scratch],
+              outputs=[output], device=device)
+    return (
+      output.numpy().reshape(worlds, 2, 3, 4), hit.position.numpy().reshape(worlds, 2, 3),
+      hit.dist.numpy().reshape(worlds, 2), hit.face_id.numpy().reshape(worlds, 2),
+    )
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("first", [0, 1])
+def test_rounded_key_readers_use_the_same_actual_copy_at_all_three_points(device: str, first: int, record_property) -> None:
+  stretches = np.repeat(np.diag([1.0, 1.0, 0.001])[None], 2, axis=0).astype(np.float32)
+  stretches[1, 0, 2] = stretches[1, 2, 0] = 4e-8
+  if first:
+    stretches = stretches[::-1].copy()
+  s = np.cbrt(np.linalg.det(stretches.astype(np.float64)))
+  authored = stretches / s[:, None, None]
+  np.testing.assert_array_equal(np.round(authored[0], 6), np.round(authored[1], 6))
+  origins = np.array([[-1.75, 0.0, 0.0], [1.75, 0.0, 0.0]], np.float32)
+  scene, root = _representative_scene(stretches, origins, _REP_QUAD)
+  options = rw.SceneOptions(morton_reorder=False)
+  gpu = rw.upload(scene, device=device, options=options)
+  mesh = gpu.tables["instance.mesh"].numpy()[0]
+  assert mesh[0] == mesh[1] and gpu.instance_stretch is not None
+  rest = gpu.instance_stretch.numpy()
+  np.testing.assert_array_equal(rest[0].view(np.uint32), rest[1].view(np.uint32))
+  np.testing.assert_allclose(rest[0], authored[0], atol=1e-12, rtol=1e-7)
+  pose = np.asarray(gpu.init_pose.rot)
+  np.testing.assert_allclose(pose, np.eye(3)[None] * s[:, None, None], rtol=1e-7, atol=1e-12)
+  vertices = gpu.meshes.points[mesh[0]]
+  np.testing.assert_allclose(vertices, _REP_QUAD.astype(np.float64) @ authored[0].T, atol=1e-12, rtol=1e-7)
+  np.testing.assert_array_equal(gpu.meshes.faces[mesh[0]], _REP_TRIS)
+  a = np.tile(np.eye(3, dtype=np.float32), (2, 2, 1, 1))
+  a[1, 0, 0, 1] = 0.1
+  a[1, 1, 0, 0] = 0.9
+  b = np.zeros((2, 2, 3), np.float32)
+  b[1] = [[0.02, 0.01, 1e-6], [0.04, 0.03, -1e-6]]
+  rays = origins + [0.75, 0.125, 2.0]
+  got, hit, depth, face = _representative_reads(gpu, root, a, b, rays.astype(np.float32))
+  values = hit[:, :, None, :].astype(np.float64) + _REP_STEPS
+  pb = pose.astype(np.float64) @ rest.astype(np.float64)
+  linear = pb @ a
+  t = origins + np.einsum("ixy,wiy->wix", pb, b)
+  obj = np.einsum("wixy,wiky->wikx", np.linalg.inv(linear), values - t[:, :, None, :])
+  expected = np.concatenate([obj, (obj @ _REP_DOT)[..., None]], axis=-1)
+  assert np.all(np.abs(got - expected) <= 1e-5 * np.maximum(1.0, np.abs(expected)))
+  wrong_linear = pose.astype(np.float64) @ authored @ a
+  wrong_t = origins + np.einsum("ixy,wiy->wix", pose.astype(np.float64) @ authored, b)
+  wrong = np.einsum("wixy,wiky->wikx", np.linalg.inv(wrong_linear), values - wrong_t[:, :, None, :])
+  wrong_error = float(np.max(np.abs(wrong[:, 1] - obj[:, 1])))
+  assert wrong_error > 1e-5
+  for w in range(2):
+    independent, independent_root = _representative_scene(pose, origins, vertices)
+    cold = rw.upload(independent, device=device, options=options)
+    flat_a = (rest.astype(np.float64) @ a[w:w+1]).astype(np.float32)
+    flat_b = np.einsum("ixy,wiy->wix", rest.astype(np.float64), b[w:w+1]).astype(np.float32)
+    want, cold_hit, cold_depth, cold_face = _representative_reads(cold, independent_root, flat_a, flat_b, rays.astype(np.float32))
+    np.testing.assert_array_equal(hit[w:w+1], cold_hit)
+    np.testing.assert_array_equal(depth[w:w+1], cold_depth)
+    np.testing.assert_array_equal(face[w:w+1], cold_face)
+    assert np.all(np.abs(want - got[w:w+1]) <= 1e-5 * np.maximum(1.0, np.abs(expected[w:w+1])))
+  record_property("mesh", mesh.tolist())
+  record_property("representative_bits", rest.view(np.uint32).tolist())
+  record_property("actual_pose", pose.tolist())
+  record_property("centre_and_offsets", got.tolist())
+  record_property("maximum_f64_error", float(np.max(np.abs(got - expected))))
+  record_property("wrong_representative_error", wrong_error)
 
 
 def _source_failure(r: rw.Renderer, device: str, call) -> UnsupportedInputError:

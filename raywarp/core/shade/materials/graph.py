@@ -1866,6 +1866,24 @@ def object_origin(tables: GraphTables, worldid: int, iid: int, pose_pos: wp.vec3
 
 
 @wp.func
+def source_point(
+  tables: GraphTables, worldid: int, iid: int, point: wp.vec3, pos: wp.vec3, pose: wp.mat33
+) -> ShadingPoint:
+  """The centre and affine maps of a shading point in its source object frame. `moved` uses the
+  same inverse for the derivatives. The pose used by the intersection is unchanged."""
+  sp = ShadingPoint()
+  linear = object_linear(tables, worldid, iid, pose)
+  origin = object_origin(tables, worldid, iid, pos, pose)
+  inverse = wp.inverse(linear)
+  sp.position = point
+  sp.object_linear = linear
+  sp.object_position = inverse @ (point - origin)
+  sp.object_to_world = _affine(linear, origin)
+  sp.world_to_object = _affine(inverse, -(inverse @ origin))
+  return sp
+
+
+@wp.func
 def _normal_to_world(linear: wp.mat33, v: wp.vec3, outward: wp.vec3) -> wp.vec3:
   """The unit world direction of object-space normal `v` through the inverse transpose of
   `linear`: its cofactor matrix, signed by the determinant; a singular `linear` (a flattened
@@ -2445,7 +2463,6 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
     pix: camera.Pixel,
     ray_kind: wp.int32,
   ) -> ShadingPoint:
-    sp = ShadingPoint()
     iid = hit.instance_id
     gtype = geo.instance_type[iid]
     gpos, frame = pose(geo, worldid, iid)
@@ -2455,16 +2472,7 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
     rot = frame * (1.0 / scale)
     rot_t = wp.transpose(rot)
     local = rot_t @ (point - gpos)  # the shape frame, world units
-    sp.position = point
-    # The source object frame (Cycles' object transform): world P = L object + t, P read back
-    # through its full inverse (the pose the hit was traced with is left as it is).
-    linear = object_linear(mats.graph, worldid, iid, frame)
-    origin = object_origin(mats.graph, worldid, iid, gpos, frame)
-    inverse = wp.inverse(linear)
-    sp.object_linear = linear
-    sp.object_position = inverse @ (point - origin)
-    sp.object_to_world = _affine(linear, origin)
-    sp.world_to_object = _affine(inverse, -(inverse @ origin))
+    sp = source_point(mats.graph, worldid, iid, point, gpos, frame)
     sp.incoming = -direction
     sp.ray_kind = ray_kind
     # Generated: the source object's box (a mesh's texture space: its source row's, a primitive's
