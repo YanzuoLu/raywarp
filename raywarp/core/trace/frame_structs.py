@@ -297,17 +297,18 @@ def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
   space = scene.meshes.texture_space
   t.mesh_centre, t.mesh_half = space if space is not None else _no_texture_space(str(wp.get_device(scene.device)))
   t.has_bump = int(arrays.has_bump)
-  corners = scene.meshes.corners if scene.meshes.corners is not None else no_corner_frames(str(wp.get_device(scene.device)))
+  empty = no_corner_frames(str(wp.get_device(scene.device)))
+  corners = scene.meshes.corners if scene.meshes.corners is not None else empty
   t.mesh_tangent_adr, t.corner_tangent = corners.tangent_adr, corners.tangent
   t.mesh_object_normal_adr, t.corner_object_normal = corners.object_normal_adr, corners.object_normal
+  t.mesh_undisplaced_adr = corners.undisplaced_adr if corners.undisplaced_adr is not None else empty.undisplaced_adr
+  t.corner_undisplaced = corners.undisplaced if corners.undisplaced is not None else empty.undisplaced
   stretch = scene.instance_stretch
-  t.instance_stretch = stretch if stretch is not None else no_corner_frames(str(wp.get_device(scene.device))).instance_stretch
+  t.instance_stretch = stretch if stretch is not None else empty.instance_stretch
   t.compact_slot, t.object_to_baked = ctx.tables.object_to_baked_slot, f.instance_object_to_baked
   t.object_to_baked_offset = f.instance_object_to_baked_offset
   source = ctx.tables.source_check
-  t.source_rejected = (
-    source.rejected if source is not None else no_corner_frames(str(wp.get_device(scene.device))).object_normal_adr
-  )
+  t.source_rejected = source.rejected if source is not None else empty.object_normal_adr
   return t
 
 

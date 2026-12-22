@@ -181,39 +181,6 @@ def _lost_sources(scene: GpuScene, per_world: sharing.PerWorld | None) -> dict[i
   return lost
 
 
-def _refuse_original_base(
-  scene: GpuScene, per_world: sharing.PerWorld | None, dynamic: set[str], *, selects_material: bool
-) -> None:
-  """Refuses a tangent normal map that would use a provided undisplaced base."""
-  uv = scene._original_base_uv  # noqa: SLF001
-  if uv is None or scene.graph is None:
-    return
-  names = sharing.instance_names(scene)
-  patterns = () if per_world is None else per_world.geometry()["mesh"]
-  select_mesh = sharing.match(names, patterns)
-  meshes = host_copy(scene.tables["instance.mesh"]).reshape(-1)[: scene.ninstance]
-  graph = scene.graph.program
-  sets = [graph.original_base_sets(m) for m in range(graph.nmaterial)]
-  for i in scene.rendered.tolist():
-    m = int(meshes[i])
-    choices = range(len(uv)) if select_mesh[i] or "instance.mesh" in dynamic else (m,)
-    roots = range(graph.nmaterial) if selects_material else (int(scene.material_use.instance_material[i]),)
-    for root in roots:
-      if not 0 <= root < len(sets) or not sets[root]:
-        continue
-      for mesh in choices:
-        if not 0 <= mesh < len(uv):
-          continue
-        for k in sorted(sets[root]):
-          if int(uv[mesh]) & (1 << k):
-            material = scene.material_use.materials[root]
-            raise UnsupportedInputError(
-              instance=names[i], material=material, field="normal_map.use_original_base",
-              message=(f"{names[i]}: material {material!r} requests an undisplaced normal base on UV set {k}, "
-                       f"mesh {mesh}. Sampling its undisplaced_normals is not supported."),
-            )
-
-
 def _check_scene_inputs(scene: GpuScene, per_world: sharing.PerWorld | None) -> None:
   """Check fixed inputs before allocating a renderer or replacing an existing one."""
   flex = scene.deformables
@@ -228,7 +195,6 @@ def _check_scene_inputs(scene: GpuScene, per_world: sharing.PerWorld | None) -> 
       scene.material_use, scene.graph.program, _lost_sources(scene, per_world), any_material=selects_material
     )
   source_frames.refuse_fixed(scene, per_world, selects_material=selects_material)
-  _refuse_original_base(scene, per_world, dynamic, selects_material=selects_material)
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)

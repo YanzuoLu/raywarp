@@ -859,14 +859,14 @@ def normal_map(space: int, color: np.ndarray, strength: float, options: np.ndarr
   `color` in `space` (0 tangent on UV set `options[0]`, 1 object, 2 world, 3 / 4 Blender's object /
   world), green negated with `options[1]`, at `point` (its `n`, `ng`, `incoming`, `object_normal`,
   `tangent0` / `tangent1`, a zero tangent for none, and `object_linear`, the source object's map to
-  the world)."""
+  the world). An `undisplaced_normal` is supplied only for a smooth hit with an original base."""
   c = 2.0 * (np.asarray(color, float)[:3] - 0.5)
   if options[1] != 0.0:
     c[1] = -c[1]
   n_shading = np.asarray(point["n"], float)
   ng = np.asarray(point["ng"], float)
   back = float(ng @ point["incoming"]) < 0.0
-  outward = -ng if back else ng
+  outward = ng
   linear_map = np.asarray(point["object_linear"], float)
   linear = True
   if space == 0:
@@ -874,11 +874,14 @@ def normal_map(space: int, color: np.ndarray, strength: float, options: np.ndarr
     if not np.any(t4):
       return n_shading
     t, sign = t4[:3], t4[3]
-    base = np.asarray(point["object_normal"], float)
-    c = np.array([c[0] * strength, c[1] * strength, 1.0 + (c[2] - 1.0) * min(max(strength, 0.0), 1.0)])
+    undisplaced = point.get("undisplaced_normal")
+    linear = options[2] != 0.0 and undisplaced is not None
+    base = np.asarray(undisplaced if linear else point["object_normal"], float)
+    if not linear:
+      c[:2] *= strength
+      c[2] = 1.0 + (c[2] - 1.0) * np.clip(strength, 0.0, 1.0)
     b = sign * np.cross(base, t)
     n = _normal_to_world(linear_map, _unit(c[0] * t + c[1] * b + c[2] * base), outward)
-    linear = False
   else:
     if space in (3, 4):
       c = np.array([c[0], -c[1], -c[2]])

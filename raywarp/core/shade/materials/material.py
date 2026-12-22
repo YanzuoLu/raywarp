@@ -333,6 +333,8 @@ class GraphTables:
   object_to_baked: wp.array2d[wp.mat33]
   object_to_baked_offset: wp.array2d[wp.vec3]
   source_rejected: wp.array1d[int]  # Empty unless the Renderer checks live source frames.
+  mesh_undisplaced_adr: wp.array1d[int]
+  corner_undisplaced: wp.array1d[wp.vec3]
 
 
 @wp.struct

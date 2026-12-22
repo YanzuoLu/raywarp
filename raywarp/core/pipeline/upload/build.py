@@ -280,24 +280,6 @@ def _shapes(
   )
 
 
-def _original_base_uv(scene: Scene, shapes: _Shapes) -> np.ndarray | None:
-  """The tangent layers that can use an undisplaced base, including future slot faces."""
-  if scene.graph is None or not scene.graph.original_base_sets():
-    return None
-  masks = mesh_upload.original_base_masks(scene.meshes, shapes.plan.used)
-  if shapes.meshes.writable is not None:
-    for asset in shapes.meshes.writable.assets:
-      if not {"normals", "undisplaced_normals"} <= asset.attributes:
-        continue
-      bits = int("tangents" in asset.attributes) | (int("tangents1" in asset.attributes) << 1)
-      if bits:
-        if masks is None:
-          masks = np.zeros(len(shapes.plan.used), np.uint8)
-        for copy in asset.copies:
-          masks[[m for m in copy.rows if m >= 0]] |= bits
-  return masks
-
-
 def _visible_instances(scene: Scene) -> Column[np.bool_]:
   """(n,) the VISIBLE instances."""
   return (np.asarray(scene.instances.flags, np.int64) & int(InstanceFlags.VISIBLE)) != 0
@@ -749,7 +731,6 @@ def _upload[S](
     instance_stretch=None if stretch is None else wp.array(stretch, dtype=wp.mat33, device=device),
     _source_frames=source_frames,
     _first_merged_instance=first_merged,
-    _original_base_uv=_original_base_uv(scene, shapes),
     _graph_image_slots=dict(tables.graph_image_slots),
     _graph_uses=graph_uses(scene, tables, plan=shapes.plan, inst=inst_mats),
     _graph_camera_rows=frozenset()

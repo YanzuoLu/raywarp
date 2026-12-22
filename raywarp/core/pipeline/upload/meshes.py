@@ -570,27 +570,6 @@ def corner_frames(
   )
 
 
-def original_base_masks(hm: HostMeshes, used: Column[np.int64]) -> np.ndarray | None:
-  """The UV layers that can use uploaded meshes' undisplaced bases, as bits 0 and 1."""
-  present = np.flatnonzero(
-    (np.asarray(hm.undisplaced_normal_num)[used] > 0)
-    & (np.asarray(hm.normal_num)[used] > 0)
-    & (np.asarray(hm.tri_num)[used] > 0)
-  )
-  if not len(present):
-    return None
-  masks = np.zeros(len(used), np.uint8)
-  for k, stem in enumerate(("tangent", "tangent1")):
-    counts = getattr(hm, f"{stem}_num")
-    for i in present[np.asarray(counts)[used[present]] > 0].tolist():
-      m = int(used[i])
-      start, n = int(hm.tri_adr[m]), int(hm.tri_num[m])
-      adr = int(getattr(hm, f"{stem}_adr")[m])
-      if np.any(hm.tangents[getattr(hm, f"{stem}_idx")[start : start + n] + adr]):
-        masks[i] |= 1 << k
-  return masks if masks.any() else None
-
-
 def texture_spaces(
   hm: HostMeshes, used: Column[np.int64], *, source: Column[np.int64], uploaded: Uploaded, device: wp.Device
 ) -> tuple[wp.array[wp.vec3, [int]], wp.array[wp.vec3, [int]]]:

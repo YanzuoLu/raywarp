@@ -156,7 +156,28 @@ def test_original_corner_updates_are_in_place_and_only_write_the_changed_layer(
     assert d.stats["refits"] > old["refits"] and d.meshes.corners is table
     _assert_sources(d, dataclasses.replace(current, positions=moved), m0, m1)
     record_property("corner_only_upload_bytes", uploads)
-    record_property("address_rows", table.tangent_adr.numpy().tolist())
+    addresses = dict(
+      tangent=table.tangent_adr.numpy().tolist(), object_normal=table.object_normal_adr.numpy().tolist(),
+      undisplaced=table.undisplaced_adr.numpy().tolist(),
+    )
+    traces = []
+    tangent_bits = table.tangent.numpy().view(np.uint32)
+    lanes = (
+      (tangent_bits, addresses["tangent"], 0), (tangent_bits, addresses["tangent"], 1),
+      (table.object_normal.numpy().view(np.uint32), addresses["object_normal"], None),
+      (table.undisplaced.numpy().view(np.uint32), addresses["undisplaced"], None),
+    )
+    for copy in d.declared.assets[0].copies:
+      for mesh, mat in zip(copy.rows, (m0, m1), strict=True):
+        selected = np.flatnonzero(current.material == mat)
+        assert mesh >= 0 and len(selected) == 1
+        row = {"mesh": mesh, "source_triangle": int(selected[0]), "mirrored": copy.mirrored, "B": copy.shape.tolist()}
+        for field, (pool, starts, component) in zip(_FIELDS, lanes, strict=True):
+          start = starts[mesh] if component is None else starts[mesh][component]
+          row[field] = pool[start : start + 3].tolist()
+        traces.append(row)
+    record_property("address_rows", addresses)
+    record_property("source_corner_u32", traces)
   finally:
     d.close()
 

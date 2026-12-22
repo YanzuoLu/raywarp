@@ -141,6 +141,8 @@ class ShadingPoint:
   window: wp.vec3
   resolution: wp.vec2
   object_normal: wp.vec3
+  undisplaced_normal: wp.vec3
+  has_undisplaced_normal: bool
   tangent0: wp.vec4
   tangent1: wp.vec4
   object_linear: wp.mat33
@@ -1912,13 +1914,13 @@ def normal_map_op(space: int, color: wp.vec3, strength: float, options: wp.vec4,
   BLENDER_* spaces with y and z negated first; then negated on a back face. Outside the tangent
   space a strength other than 1 mixes from the shading normal linearly (at least 0). The shading
   normal stands for a point without the UV set's tangents (a zero tangent) and for a zero or
-  non-finite result. A material requesting `options[2]` on a mesh with a usable undisplaced
-  base is rejected before shading until that base can be sampled."""
+  non-finite result. With `options[2]` and a smooth hit carrying an undisplaced normal, that
+  normal forms the tangent frame and strength mixes linearly in world space instead."""
   c = (color - wp.vec3(0.5)) * 2.0
   if options[1] != 0.0:
     c = wp.vec3(c[0], -c[1], c[2])
   back = wp.dot(ctx.ng, ctx.incoming) < 0.0
-  outward = wp.where(back, -ctx.ng, ctx.ng)
+  outward = ctx.ng
   n = wp.vec3(0.0)
   linear = True
   if space == 0:
@@ -1926,12 +1928,13 @@ def normal_map_op(space: int, color: wp.vec3, strength: float, options: wp.vec4,
     if t4 == wp.vec4(0.0):
       return ctx.n
     t = wp.vec3(t4[0], t4[1], t4[2])
-    base = ctx.object_normal
-    c = wp.vec3(c[0] * strength, c[1] * strength, 1.0 + (c[2] - 1.0) * wp.clamp(strength, 0.0, 1.0))
+    linear = options[2] != 0.0 and ctx.has_undisplaced_normal
+    base = wp.where(linear, ctx.undisplaced_normal, ctx.object_normal)
+    if not linear:
+      c = wp.vec3(c[0] * strength, c[1] * strength, 1.0 + (c[2] - 1.0) * wp.clamp(strength, 0.0, 1.0))
     b = wp.cross(base, t) * t4[3]
     local = _safe_unit(t * c[0] + b * c[1] + base * c[2])
     n = _normal_to_world(ctx.object_linear, local, outward)
-    linear = False
   else:
     if space == 3 or space == 4:
       c = wp.vec3(c[0], -c[1], -c[2])
@@ -2505,7 +2508,7 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
     sp.ng = wp.normalize(rot @ (local_normal * side))
     # A flat face's object-space normal: its unturned world normal through L's transpose (Cycles'
     # `object_inverse_normal_transform`).
-    sp.object_normal = _safe_unit(wp.transpose(sp.object_linear) @ (rot @ local_normal))
+    sp.object_normal = _safe_unit(wp.transpose(sp.object_linear) @ sp.ng)
     shading = local_normal
     if wp.static(has_mesh):
       if on_triangle:
@@ -2517,6 +2520,15 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
           g = mats.graph
           b = wp.vec3(hit.bary_u, hit.bary_v, 1.0 - hit.bary_u - hit.bary_v)
           corner = 3 * hit.face_id
+          if nadr >= 0 and hit.mesh_id < g.mesh_undisplaced_adr.shape[0]:
+            uadr = g.mesh_undisplaced_adr[hit.mesh_id]
+            if uadr >= 0:
+              c = uadr + corner
+              u0, u1, u2 = g.corner_undisplaced[c], g.corner_undisplaced[c + 1], g.corner_undisplaced[c + 2]
+              sp.undisplaced_normal = u0 * b[0] + u1 * b[1] + u2 * b[2]
+              # A declared layer can carry a zero row for a triangle without an original base.
+              zero = wp.vec3(0.0)
+              sp.has_undisplaced_normal = not (u0 == zero and u1 == zero and u2 == zero)
           oadr = g.mesh_object_normal_adr[hit.mesh_id]
           if oadr >= 0:
             c = oadr + corner

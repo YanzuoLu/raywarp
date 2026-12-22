@@ -19,7 +19,7 @@ from raywarp.scene import Camera
 from raywarp.scene.model.lights import Light
 from raywarp.scene.model.mesh_update import MeshCapacity, MeshUpdate
 from raywarp.scene.model.shader_graph import Binding, GraphBuilder, Op
-from raywarp.scene.model.types import LightKind
+from raywarp.scene.model.types import InstanceFlags, LightKind
 
 pytestmark = pytest.mark.slow  # the shading kernels take minutes to compile on the CPU
 
@@ -34,6 +34,8 @@ _T0 = np.array([0.9, 0.3, 0.05, 1.0])
 _T1 = np.array([-0.2, 1.1, -0.1, -1.0])
 # The authored normals: tilted the same at every corner, not unit.
 _N = np.array([0.1, -0.05, 0.95])
+_UNDISPLACED = np.array([0.33, 0.21, 1.03], np.float32)
+_UNDISPLACED_EDIT = np.array([-0.29, 0.22, 1.02], np.float32)
 
 
 def _xform(angle: float, scale: float) -> np.ndarray:
@@ -44,6 +46,7 @@ def _xform(angle: float, scale: float) -> np.ndarray:
 def _scene(
   *, uv_set: int | None, layers: tuple[int, ...] = (0, 1), smooth: bool = True, strength: float = 1.0,
   xform=None, original: np.ndarray | None = None, writable: MeshUpdate | None = None,
+  undisplaced: np.ndarray | None = None, use_original_base: bool = False, back: bool = False,
 ) -> rw.Scene:
   """The quad (its tangent `layers`, authored normals with `smooth`) under an oblique camera, its
   material a leaf whose normal is a tangent-space Normal Map of UV set `uv_set` (None: none)."""
@@ -54,13 +57,17 @@ def _scene(
   bindings = {}
   if uv_set is not None:
     color = g.const((*_COLOR, 1.0))
-    bindings[Binding.NORMAL] = g.node(Op.NORMAL_MAP, [color, g.const(strength)], sub=0, params=[(float(uv_set), 0.0, 0.0, 0.0)])
+    bindings[Binding.NORMAL] = g.node(
+      Op.NORMAL_MAP, [color, g.const(strength)], sub=0, params=[(float(uv_set), 0.0, float(use_original_base), 0.0)]
+    )
   b.set_material_graph(root, g.build(g.leaf(base, bindings)))
   attributes = {"uvs": _QUAD[:, :2] * 0.5 + 0.5}
   if smooth:
     attributes["normals"] = np.tile(_N, (4, 1))
   if original is not None:
     attributes["object_normals"] = np.tile(original, (2, 3, 1))
+  if undisplaced is not None:
+    attributes["undisplaced_normals"] = np.tile(undisplaced, (2, 3, 1))
   if 0 in layers:
     attributes["tangents"] = np.tile(_T0, (4, 1))
   if 1 in layers:
@@ -69,8 +76,9 @@ def _scene(
     mesh = b.add_mesh(_QUAD, _TRIS, **attributes)
   else:
     mesh = b.add_dynamic_mesh(writable.asset, writable, materials=[root], capacity=MeshCapacity(4, (2,)))[root]
-  b.add_instance("mesh", mesh=mesh, material=root, xform=_xform(0.0, 1.0) if xform is None else xform, path="/quad")
-  eye = np.array([0.05, -0.2, 4.5])  # every mapped normal faces the camera (cosine >= 0.18)
+  flags = InstanceFlags.DEFAULT | InstanceFlags.DOUBLE_SIDED if back else InstanceFlags.DEFAULT
+  b.add_instance("mesh", mesh=mesh, material=root, xform=_xform(0.0, 1.0) if xform is None else xform, path="/quad", flags=flags)
+  eye = np.array([0.05, -0.2, -4.5 if back else 4.5])
   f = -eye / np.linalg.norm(eye)
   r = np.cross(f, [0.0, 0.0, 1.0])
   r /= np.linalg.norm(r)
@@ -110,24 +118,29 @@ def _render(scene: rw.Scene, device: str) -> dict[str, np.ndarray]:
 def _want(
   uv_set: int, *, smooth: bool = True, strength: float = 1.0, xform=None, baked=None,
   original: np.ndarray | None = None, tangent1: np.ndarray = _T1,
+  undisplaced: np.ndarray | None = None, use_original_base: bool = False, back: bool = False,
 ) -> np.ndarray:
   """The reference's world normal (`shader_graph_reference.normal_map`) on the quad's front (`baked`: the
   source object's map to the mesh, A)."""
   m = np.eye(4)
   m[:3] = _xform(0.0, 1.0) if xform is None else xform
   linear = m[:3, :3] @ (np.eye(3) if baked is None else baked)
-  ng = ref._unit(np.linalg.inv(m[:3, :3]).T @ [0.0, 0.0, 1.0])  # noqa: SLF001
+  normal = np.linalg.inv(m[:3, :3]).T
+  ng = ref._unit(normal @ [0.0, 0.0, 1.0])  # noqa: SLF001
   flat = ref._unit(linear.T @ ng)  # noqa: SLF001
+  n = ref._unit(normal @ _N) if smooth else ng  # noqa: SLF001
   point = {
-    "n": ng,
+    "n": -n if back else n,
     "ng": ng,
-    "incoming": np.array([0.0, 0.0, 1.0]),
+    "incoming": np.array([0.0, 0.0, -1.0 if back else 1.0]),
     "object_linear": linear,
     "object_normal": original if original is not None else (_N if smooth else flat),
+    "undisplaced_normal": undisplaced if smooth and undisplaced is not None and np.any(undisplaced) else None,
     "tangent0": _T0,
     "tangent1": tangent1,
   }
-  return ref.normal_map(0, np.array(_COLOR), strength, np.array([float(uv_set), 0.0, 0.0, 0.0]), point)
+  opts = np.array([float(uv_set), 0.0, float(use_original_base), 0.0])
+  return ref.normal_map(0, np.array(_COLOR), strength, opts, point)
 
 
 def _angle_deg(a: np.ndarray, b: np.ndarray) -> float:
@@ -272,6 +285,101 @@ def test_replay_reads_only_the_changed_writable_tangent_and_each_worlds_matrix(d
     assert _angles({k: v[0] for k, v in before.items()}, _want(1, xform=pose, original=original, tangent1=changed)).min() > 1.0
     record_property("max_degrees_by_world", errors)
     record_property("tangent_upload_bytes", writer.stats["upload_bytes"] - old_stats["upload_bytes"])
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+  ("smooth", "back", "mirrored", "present", "requested", "strength"),
+  [(True, False, False, True, True, 0.4), (True, True, True, True, True, 1.4),
+   (True, False, False, True, False, 0.4), (True, False, False, False, True, 0.4),
+   (False, True, False, True, True, 0.4)],
+  ids=["smooth", "smooth-back-mirrored", "disabled", "missing", "flat-back"],
+)
+def test_original_base_uses_world_strength_only_on_smooth_hits_with_the_layer(
+  device: str, smooth: bool, back: bool, mirrored: bool, present: bool, requested: bool, strength: float, record_property
+) -> None:
+  pose = np.c_[np.diag([-1.0 if mirrored else 1.0, 0.7, 1.4]), np.zeros(3)]
+  base = _UNDISPLACED if present else None
+  host = _scene(uv_set=1, smooth=smooth, xform=pose, strength=strength, undisplaced=base, use_original_base=requested, back=back)
+  gpu = rw.upload(host, device=device)
+  tables = gpu.meshes.corners
+  assert tables is not None
+  if not present or not requested:
+    assert tables.undisplaced_adr is None and tables.undisplaced is None
+  with rw.Renderer(gpu, nworld=1, resolution=(_W, _H), settings=_settings()) as renderer:
+    got = _images(renderer.render())
+  control = _render(_scene(uv_set=1, smooth=smooth, xform=pose, strength=strength, back=back), device)
+  for name in ("depth", "seg"):
+    np.testing.assert_array_equal(got[name], control[name])
+  want = _want(1, smooth=smooth, xform=pose, strength=strength, undisplaced=base, use_original_base=requested, back=back)
+  error = float(_angles(got, want).max())
+  assert error < 0.1
+  if present and requested and smooth:
+    wrong = float(_angles(control, want).min())
+    assert wrong > 1.0
+    record_property("using_current_normal_min_degrees", wrong)
+  else:
+    np.testing.assert_array_equal(got["normal"], control["normal"])
+  record_property("original_base_max_degrees", error)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_writable_original_base_changes_shading_without_refitting_the_mesh(device: str, record_property) -> None:
+  pose = np.c_[np.diag([-1.0, 0.7, 1.4]), np.zeros(3)]
+  strength, singular = 0.4, np.diag([1.0, 1.0, 0.0])
+  update = MeshUpdate(
+    0, _QUAD, triangles=_TRIS, normals=np.tile(_N, (2, 3, 1)), tangents1=np.tile(_T1, (2, 3, 1)),
+    undisplaced_normals=np.tile(_UNDISPLACED, (2, 3, 1)),
+  )
+  host = _scene(uv_set=1, strength=strength, xform=pose, writable=update, use_original_base=True, back=True)
+  gpu = rw.upload(host, device=device)
+  per_world = rw.PerWorld(object_to_baked=["/quad"])
+  args = dict(nworld=2, resolution=(_W, _H), settings=_settings(), per_world=per_world)
+  own = rw.upload(host, device=device)
+  with rw.Renderer(gpu, **args) as r, rw.Renderer(own, **args) as control:
+    with pytest.raises(ValueError, match="another open Renderer"):
+      rw.Renderer(gpu, **args)
+    matrices = np.stack([np.eye(3), singular])[:, None]
+    for renderer in (r, control):
+      renderer.per_world.columns("instance.object_to_baked", "/quad").assign(matrices)
+    before = _images(r.render(seed=17), 2)
+    initial_control = _images(control.render(seed=17), 2)
+    captured = r.capture(seed=17) if wp.get_device(device).is_cuda else None
+    version = r.debug.graph_version()
+    writer, tables = r._writable, gpu.meshes.corners
+    assert writer is not None and tables is not None
+    old = writer.stats.copy()
+    r.update_meshes([MeshUpdate(0, _QUAD, undisplaced_normals=np.tile(_UNDISPLACED_EDIT, (2, 3, 1)))], frame=1)
+    if captured is not None:
+      captured.launch()
+    got = _images(r.outputs if captured is not None else r.render(seed=17), 2)
+    assert r.debug.graph_version() == version and gpu.meshes.corners is tables
+    assert writer.stats["builds"] == old["builds"] and writer.stats["refits"] == old["refits"]
+    assert writer.stats["upload_bytes"] - old["upload_bytes"] == 2 * 3 * 12
+    r.update_meshes([MeshUpdate(0, _QUAD, undisplaced_normals=np.zeros((2, 3, 3), np.float32))], frame=2)
+    if captured is not None:
+      captured.launch()
+    missing = _images(r.outputs if captured is not None else r.render(seed=17), 2)
+    kept = _images(control.render(seed=17), 2)
+  for name in ("depth", "seg", "normal"):
+    np.testing.assert_array_equal(before[name], initial_control[name])
+    np.testing.assert_array_equal(before[name], kept[name])
+  for name in ("depth", "seg"):
+    np.testing.assert_array_equal(got[name], before[name])
+    np.testing.assert_array_equal(missing[name], before[name])
+  errors = []
+  for w, baked in enumerate((np.eye(3), singular)):
+    for image, base in ((before, _UNDISPLACED), (got, _UNDISPLACED_EDIT), (missing, None)):
+      want = _want(1, xform=pose, strength=strength, baked=baked, undisplaced=base, use_original_base=True, back=True)
+      errors.append(float(_angles({k: v[w] for k, v in image.items()}, want).max()))
+  assert max(errors) < 0.1
+  # A rank-two source map still has an area normal, but collapses both original bases to the same
+  # cofactor direction. The other world distinguishes the base edit.
+  np.testing.assert_array_equal(got["normal"][1], before["normal"][1])
+  assert _angles({k: v[0] for k, v in before.items()}, _want(
+    1, xform=pose, strength=strength, undisplaced=_UNDISPLACED_EDIT, use_original_base=True, back=True
+  )).min() > 1.0
+  record_property("writable_original_base_max_degrees", errors)
 
 
 def test_an_undeclared_object_to_baked_request_says_what_to_declare() -> None:

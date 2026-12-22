@@ -10,7 +10,6 @@ import numpy as np
 import pytest
 
 import raywarp as rw
-from raywarp.core.pipeline.renderer import _check_scene_inputs
 from raywarp.core.pipeline.upload import mesh_lod
 from raywarp.core.pipeline.upload import meshes as upload_meshes
 from raywarp.core.pipeline.upload.options import MeshLod
@@ -19,8 +18,6 @@ from raywarp.scene.build.displacement import displaced_mesh
 from raywarp.scene.model import geometry, rayw
 from raywarp.scene.model.mesh_update import MeshUpdate
 from raywarp.scene.model.report import LoadReport
-from raywarp.scene.model.shader_graph import Binding, GraphBuilder, Op
-from raywarp.scene.model.unsupported import UnsupportedInputError
 from raywarp.session.cache import assemble_meshes, extract_mesh_blob, mesh_digests
 
 _POINTS = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], np.float32)
@@ -213,39 +210,3 @@ def test_declared_dynamic_layers_cannot_be_missing_from_the_source_spans(tmp_pat
       rw.Scene.load(path)
     with pytest.raises(ValueError, match=rf"{field}.*expected 1 from its declaration"):
       rw.upload(bad, device="cpu")
-
-
-@pytest.mark.parametrize(
-  ("original", "requested", "has_tangent", "smooth"),
-  [(False, True, True, True), (True, False, True, True), (True, True, False, True),
-   (True, True, True, True), (True, True, True, False)],
-)
-def test_active_original_base_is_refused_until_the_node_consumes_it(
-  original: bool, requested: bool, has_tangent: bool, smooth: bool
-) -> None:
-  b = rw.SceneBuilder()
-  base = b.add_material(rw.Material(name="plain"))
-  mat = b.add_material(rw.Material(name="normal_map"))
-  g = GraphBuilder()
-  value = g.node(Op.NORMAL_MAP, [g.const((0.6, 0.4, 1.0)), g.const(0.5)], sub=0, params=[(0.0, 0.0, float(requested), 0.0)])
-  b.set_material_graph(mat, g.build(g.leaf(base, {Binding.NORMAL: value})))
-  attrs = {}
-  if original:
-    attrs["undisplaced_normals"] = _UNDISPLACED
-  attrs["object_normals"] = _OBJ
-  if smooth:
-    attrs["normals"] = np.tile([0.0, 0.0, 1.0], (4, 1)).astype(np.float32)
-  if has_tangent:
-    attrs["tangents"] = np.tile([1, 0, 0, 1], (4, 1)).astype(np.float32)
-  mesh = b.add_mesh(_POINTS, _TRIS, **attrs)
-  b.add_instance("mesh", mesh=mesh, material=mat, path="/panel")
-  gpu = rw.upload(b.build(), device="cpu")
-  if has_tangent:
-    assert gpu.meshes.corners is not None
-    _bits(gpu.meshes.corners.object_normal.numpy().reshape(2, 3, 3), _OBJ)
-  if original and requested and has_tangent and smooth:
-    with pytest.raises(UnsupportedInputError, match="undisplaced_normals") as got:
-      rw.Renderer(gpu, nworld=1, resolution=(4, 4))
-    assert (got.value.instance, got.value.material) == ("/panel", "normal_map")
-  else:
-    _check_scene_inputs(gpu, None)

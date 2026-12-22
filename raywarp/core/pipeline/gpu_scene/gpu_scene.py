@@ -644,9 +644,12 @@ class CornerFrames:
       none, or not read).
     tangent: the corners' object-space tangents and bitangent signs (`Meshes.tangents` of the host).
     object_normal_adr: (nmesh,) the first row in `object_normal` of each mesh's object-space
-      normals (-1: a mesh without normals, flat, or none read).
-    object_normal: the corners' object-space normals as authored (the unpacked, unstretched host
-      normals).
+      normals (-1: none).
+    object_normal: the corners' object-space normals as authored, or the unpacked normals before
+      the mesh copy's stretch.
+    undisplaced_adr: the first row of each mesh in `undisplaced` (-1: none), or None if no pool.
+    undisplaced: original object-space normals before displacement. Three zero corners denote a
+      triangle without a base, even when its layer is declared.
   """
 
   tangent_adr: wp.array[wp.vec2i, [int]]
@@ -1184,7 +1187,6 @@ class GpuScene[S]:
   instance_stretch: wp.array[wp.mat33, [int]] | None = None
   _source_frames: SourceFrames | None = None
   _first_merged_instance: int | None = None
-  _original_base_uv: np.ndarray | None = None
   _graph_image_slots: dict[int, int] = dataclasses.field(default_factory=dict)
   _graph_uses: tuple[GraphUse, ...] = ()
   _graph_camera_rows: frozenset[int] = frozenset()
