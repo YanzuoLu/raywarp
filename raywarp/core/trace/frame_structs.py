@@ -302,6 +302,7 @@ def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
   stretch = scene.instance_stretch
   t.instance_stretch = stretch if stretch is not None else no_corner_frames(str(wp.get_device(scene.device))).instance_stretch
   t.compact_slot, t.object_to_baked = ctx.tables.object_to_baked_slot, f.instance_object_to_baked
+  t.object_to_baked_offset = f.instance_object_to_baked_offset
   return t
 
 

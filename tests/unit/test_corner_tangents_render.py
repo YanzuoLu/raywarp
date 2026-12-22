@@ -170,8 +170,8 @@ _BAKED = (np.array([[1.2, 0.3, 0.0], [0.0, 0.8, 0.0], [0.1, 0.0, 1.0]]), np.diag
 @pytest.mark.parametrize("device", _DEVICES)
 def test_each_world_reads_its_object_to_baked_matrix(device: str) -> None:
   """Two worlds of one declared instance, each its own matrix A (written as NumPy, one world's row
-  broadcast first), against the reference through the pose times A; an undeclared or unmatched
-  request raises."""
+  broadcast first), against the reference through the pose times A; its offset b moves no
+  geometry and turns no normal; an undeclared or unmatched request raises."""
   scene = _scene(uv_set=0)
   per_world = rw.PerWorld(object_to_baked=["/quad"])
   with rw.Renderer(rw.upload(scene, device=device), nworld=2, resolution=(_W, _H), settings=_settings(), per_world=per_world) as r:
@@ -183,10 +183,17 @@ def test_each_world_reads_its_object_to_baked_matrix(device: str) -> None:
     np.testing.assert_allclose(view.numpy(), np.broadcast_to(_BAKED[0], (2, 1, 3, 3)), atol=1e-7)
     view.assign(np.stack(_BAKED)[:, None])
     got = _images(r.render(), 2)
+    offset = r.per_world.columns("instance.object_to_baked_offset", "/quad")
+    assert offset.shape == (2, 1)
+    np.testing.assert_array_equal(offset.numpy(), np.zeros((2, 1, 3), np.float32))
+    offset.assign(np.array([[[0.5, -2.0, 3.0]], [[-1.0, 0.25, 0.0]]], np.float32))
+    shifted = _images(r.render(), 2)
     with pytest.raises(ValueError, match="no instance|matches nothing|not declared|matching"):
       r.per_world.columns("instance.object_to_baked", "/nothing")
   for w in range(2):
     np.testing.assert_array_equal(got["depth"][w], identity["depth"][w])
+    for name in ("depth", "seg", "normal"):
+      np.testing.assert_array_equal(shifted[name][w], got[name][w])
     want = _want(0, baked=_BAKED[w])
     assert _angles({k: v[w] for k, v in got.items()}, want).max() < 0.05
     assert _angles({k: v[w] for k, v in identity.items()}, want).min() > 1.0

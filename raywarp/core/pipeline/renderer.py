@@ -169,7 +169,8 @@ class _KeptState:
     overrides: declared per-world field -> its table.
     outputs: the output arrays (bound again).
     masks: declared per-world column field ("instance.visible", "instance.ray_visibility",
-      "instance.object_to_baked") -> (each instance's column, -1: none; the table).
+      "instance.object_to_baked", "instance.object_to_baked_offset") -> (each instance's column,
+      -1: none; the table).
   """
 
   geometry: list[MeshUpdate]
@@ -1355,6 +1356,7 @@ class Renderer[S](RendererControls[S]):
       ("instance.visible", np.asarray(layout.visible_slot), t.visible),
       ("instance.ray_visibility", np.asarray(layout.ray_visibility_slot), t.ray_visibility),
       ("instance.object_to_baked", np.asarray(layout.object_to_baked_slot), t.object_to_baked),
+      ("instance.object_to_baked_offset", np.asarray(layout.object_to_baked_slot), t.object_to_baked_offset),
     ]
 
   def _restore_state(self, kept: _KeptState) -> None:

@@ -40,6 +40,7 @@ def tables(program: sg.GraphProgram, device: str = "cpu", textures: list[wp.Text
   t.instance_stretch = wp.zeros(0, dtype=wp.mat33, device=device)
   t.compact_slot = wp.zeros(0, dtype=wp.int32, device=device)
   t.object_to_baked = wp.zeros((1, 0), dtype=wp.mat33, device=device)
+  t.object_to_baked_offset = wp.zeros((1, 0), dtype=wp.vec3, device=device)
   return t
 
 

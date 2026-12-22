@@ -26,8 +26,9 @@ tests a shared one in an any-hit / intersection program). Nor does a declared pe
 visibility (`PerWorld.ray_visibility`): the declared instances get a column of the (nworld, nray)
 "instance.ray_visibility" table (`Layout.ray_visibility_slot`), whose `RayVisibility` bits the
 software traversal tests per world and ray kind where rays meet them (`trace.ray_visible`). Nor does
-a declared per-world object-to-baked matrix (`PerWorld.object_to_baked`): a column of the (nworld,
-nbaked) "instance.object_to_baked" table (`Layout.object_to_baked_slot`), which shading reads.
+a declared per-world object-to-baked map (`PerWorld.object_to_baked`): a column of the (nworld,
+nbaked) "instance.object_to_baked" and "instance.object_to_baked_offset" tables
+(`Layout.object_to_baked_slot`), which shading reads.
 
 Pose layouts (`Layout.compact`): bindings that write poses into Renderer buffers
 (`Binding.writes_poses`: host scenes, Newton) get compact (nworld, ncolumn) buffers of the per-world
@@ -68,7 +69,7 @@ GEOMETRY_FIELDS: Final = {
   "mesh": ("instance.mesh",),
   "visible": ("instance.visible",),
   "ray_visibility": ("instance.ray_visibility",),
-  "object_to_baked": ("instance.object_to_baked",),
+  "object_to_baked": ("instance.object_to_baked", "instance.object_to_baked_offset"),
 }
 FIELD_GROUP: Final = {field: group for group, fields in GEOMETRY_FIELDS.items() for field in fields}
 # The geometry groups that are per-world columns of shared or per-world instances alike (a column per
@@ -143,10 +144,12 @@ class PerWorld:
       `InstanceFlags.PRIMARY_VISIBLE`: camera rays, no `InstanceFlags.CAST_SHADOW`: shadow rays);
       a written value replaces those flags. "instance.visible" still hides the instance from every
       ray. Traced by the software traversal only.
-    object_to_baked: instances whose mesh was baked from their source object by a linear map
-      A ("instance.object_to_baked": mat33, mesh = A object; the identity until written; they stay
-      in the shared scenery): what a node graph's object-space tangent frame is carried through
-      before the instance's transform (`GraphTables.object_to_baked`). It changes no geometry.
+    object_to_baked: instances whose mesh was baked from their source object by an affine map
+      (mesh = A object + b; they stay in the shared scenery): A ("instance.object_to_baked": mat33,
+      the identity until written) and b ("instance.object_to_baked_offset": vec3, zero until
+      written; a translation the instance's pose already holds is not repeated in b). What a node
+      graph's object-space coordinates, normals and tangent frames are carried through before the
+      instance's transform (`GraphTables.object_to_baked`). It changes no geometry.
   """
 
   pose: Sequence[Pattern] = ()

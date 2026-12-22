@@ -217,6 +217,7 @@ def absent_slots(*, nworld: int, nlight: int, ninstance: int, nmaterial: int, de
     "instance.ray_visibility": wp.empty((1, 0), dtype=int, device=device),
     # Never read: no instance has an object-to-baked column (`Layout.object_to_baked_slot` -1).
     "instance.object_to_baked": wp.empty((1, 0), dtype=wp.mat33, device=device),
+    "instance.object_to_baked_offset": wp.empty((1, 0), dtype=wp.vec3, device=device),
     "shared.pos": wp.zeros(1, dtype=wp.vec3, device=device),
     "shared.rot": wp.zeros(1, dtype=wp.mat33, device=device),
     "material.base_diffuse_roughness": wp.empty((1, 0), dtype=float, device=device),
@@ -488,6 +489,8 @@ class PerWorldTables:
       `Layout.ray_visibility_slot` (None when not declared).
     object_to_baked: the (nworld, nbaked) "instance.object_to_baked" table by
       `Layout.object_to_baked_slot`, the identity until written (None when not declared).
+    object_to_baked_offset: its (nworld, nbaked) "instance.object_to_baked_offset" table, zero
+      until written (None when not declared).
     shared_table: the shared pose table of a compact layout ("shared.pos", "shared.rot").
     panels_off: the scene's "light.active" with its emissive-panel lights off
       (`lighting.emissive_lights`; None without panel lights).
@@ -506,6 +509,7 @@ class PerWorldTables:
     derived: DerivedTables,
     ray_visibility: wp.array[int, [int, int]] | None = None,
     object_to_baked: wp.array[wp.mat33, [int, int]] | None = None,
+    object_to_baked_offset: wp.array[wp.vec3, [int, int]] | None = None,
   ) -> None:
     """No override yet (`declare` adds them)."""
     self.nworld = nworld
@@ -518,6 +522,7 @@ class PerWorldTables:
     self.visible = visible
     self.ray_visibility = ray_visibility
     self.object_to_baked = object_to_baked
+    self.object_to_baked_offset = object_to_baked_offset
     self.overrides: dict[str, AnyDeviceArray] = {}
     # The column views `get` made, by (field, patterns) (`bind` replaces a table: cleared).
     self._views: dict[tuple[str, object], InstanceColumns] = {}
@@ -564,10 +569,11 @@ class PerWorldTables:
       declared_ray = np.flatnonzero(layout.ray_visibility_slot >= 0)
       first = np.tile(initial_ray_visibility(scene)[declared_ray], (nworld, 1))
       ray_visibility = wp.array(np.ascontiguousarray(first), dtype=int, device=dev)
-    object_to_baked = None
+    object_to_baked = object_to_baked_offset = None
     if layout.nbaked:
       identity = np.broadcast_to(np.eye(3, dtype=np.float32), (nworld, layout.nbaked, 3, 3))
       object_to_baked = wp.array(np.ascontiguousarray(identity), dtype=wp.mat33, device=dev)
+      object_to_baked_offset = wp.zeros((nworld, layout.nbaked), dtype=wp.vec3, device=dev)
     poses = binding.allocate(nworld, layout.columns, device=dev)
     derived = DerivedTables(scene, declared)
     t = PerWorldTables(
@@ -580,6 +586,7 @@ class PerWorldTables:
       derived=derived,
       ray_visibility=ray_visibility,
       object_to_baked=object_to_baked,
+      object_to_baked_offset=object_to_baked_offset,
     )
     t.mapped_diffuse = "material.base_diffuse_roughness" in declared and bool(
       declared & {"material.texture", "material.tex_affine"}
@@ -624,6 +631,8 @@ class PerWorldTables:
       slots["instance.ray_visibility"] = self.ray_visibility
     if self.object_to_baked is not None:
       slots["instance.object_to_baked"] = self.object_to_baked
+    if self.object_to_baked_offset is not None:
+      slots["instance.object_to_baked_offset"] = self.object_to_baked_offset
     if not emissive_lights and self.panels_off is not None:
       slots["light.active"] = self.panels_off
     if self.derived.emission_maps is not None:
@@ -883,13 +892,15 @@ class PerWorldTables:
 
   def _geometry(self, field: str, instances: sharing.Patterns | None) -> AnyDeviceArray | InstanceColumns:
     """The per-world geometry table of `field` (instances' poses, sizes, meshes, visibility, ray
-    visibility, object-to-baked matrices)."""
+    visibility, object-to-baked maps)."""
     if field == "instance.visible":
       return self._masks(field, self.visible, self.layout.visible_slot, instances)
     if field == "instance.ray_visibility":
       return self._masks(field, self.ray_visibility, self.layout.ray_visibility_slot, instances)
     if field == "instance.object_to_baked":
       return self._masks(field, self.object_to_baked, self.layout.object_to_baked_slot, instances)
+    if field == "instance.object_to_baked_offset":
+      return self._masks(field, self.object_to_baked_offset, self.layout.object_to_baked_slot, instances)
     layout = self.layout
     mask = (
       np.ones(len(self.names), bool)
@@ -920,7 +931,8 @@ class PerWorldTables:
   ) -> InstanceColumns:
     """The columns of the matched instances (default: every declared one) in the (nworld,
     ndeclared) `table` of per-declared-instance field `field` ("instance.visible",
-    "instance.ray_visibility", "instance.object_to_baked"; any `COLUMN_DTYPES` table), whose
+    "instance.ray_visibility", "instance.object_to_baked", "instance.object_to_baked_offset"; any
+    `COLUMN_DTYPES` table), whose
     column of instance i is `slot[i]`."""
     if table is None:
       raise ValueError(f"per_world[{field!r}]: not declared; {_declare_hint(field)}")
@@ -953,8 +965,8 @@ class PerWorldView(Mapping[str, "AnyDeviceArray | InstanceColumns"]):
   renderer and written in place (`r.per_world["material.base_color"].assign(colors)`).
 
   `view[field]` is the field's (nworld, n) table ("instance.visible", "instance.ray_visibility",
-  "instance.object_to_baked": the columns of every declared instance); `columns(field, instances)` the columns of the
-  instances matching `PerWorld` patterns. The keys are the declared tables (per-world poses:
+  "instance.object_to_baked", "instance.object_to_baked_offset": the columns of every declared
+  instance); `columns(field, instances)` the columns of the instances matching `PerWorld` patterns. The keys are the declared tables (per-world poses:
   `columns`); `print(view)` lists them with their shapes. What each field holds:
   `PerWorldTables.get`.
   """
@@ -976,8 +988,8 @@ class PerWorldView(Mapping[str, "AnyDeviceArray | InstanceColumns"]):
 
   def columns(self, field: str, instances: sharing.Patterns | None = None) -> InstanceColumns:
     """The columns of instance field `field` of the instances matching `instances` (None: every
-    declared one, for "instance.visible", "instance.ray_visibility" and
-    "instance.object_to_baked").
+    declared one, for "instance.visible", "instance.ray_visibility", "instance.object_to_baked" and
+    "instance.object_to_baked_offset").
 
     Raises:
       ValueError: for an undeclared field, a non-instance field, or patterns matching nothing
@@ -996,6 +1008,7 @@ class PerWorldView(Mapping[str, "AnyDeviceArray | InstanceColumns"]):
       ("instance.visible", t.visible),
       ("instance.ray_visibility", t.ray_visibility),
       ("instance.object_to_baked", t.object_to_baked),
+      ("instance.object_to_baked_offset", t.object_to_baked_offset),
     )
     masks = {field for field, table in tables if table is not None}
     return iter(sorted(names | masks))

@@ -304,8 +304,10 @@ class GraphTables:
   normals (-1: none), corner c of face f at that row + 3 f + c; and what carries such a frame from
   an instance's source object to its mesh (`graph.object_linear`): `instance_stretch`, (ninstance,)
   the linear map of the instance's mesh copy (`upload/meshes.BakedStretches`), `compact_slot`,
-  (ninstance,) the instance's column in the (1 or nworld, nbaked) `object_to_baked` table
-  ("instance.object_to_baked", `PerWorld.object_to_baked`), each empty when unused (the identity)."""
+  (ninstance,) the instance's column in the (1 or nworld, nbaked) `object_to_baked` and
+  `object_to_baked_offset` tables ("instance.object_to_baked", "instance.object_to_baked_offset",
+  `PerWorld.object_to_baked`: mesh = A object + b), each empty when unused (the identity, no
+  offset)."""
 
   code: wp.array2d[wp.int32]
   args: wp.array1d[wp.int32]
@@ -328,6 +330,7 @@ class GraphTables:
   instance_stretch: wp.array1d[wp.mat33]
   compact_slot: wp.array1d[int]
   object_to_baked: wp.array2d[wp.mat33]
+  object_to_baked_offset: wp.array2d[wp.vec3]
 
 
 @wp.struct

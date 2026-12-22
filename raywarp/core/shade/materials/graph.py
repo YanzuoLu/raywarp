@@ -1839,6 +1839,24 @@ def object_linear(tables: GraphTables, worldid: int, iid: int, pose_linear: wp.m
 
 
 @wp.func
+def object_origin(tables: GraphTables, worldid: int, iid: int, pose_pos: wp.vec3, pose_linear: wp.mat33) -> wp.vec3:
+  """t, instance `iid`'s source object origin in the world: its pose's position (`pose_pos`) plus
+  its pose's linear part (`pose_linear`) times the linear map of its mesh copy
+  (`GraphTables.instance_stretch`) times the offset b its mesh was baked with in world `worldid`
+  (`GraphTables.object_to_baked_offset`; zero where absent). With `object_linear`'s L, world P = L
+  object + t."""
+  out = pose_pos
+  if iid < tables.compact_slot.shape[0]:
+    slot = tables.compact_slot[iid]
+    if slot >= 0:
+      b = batched(tables.object_to_baked_offset, worldid, slot)
+      if iid < tables.instance_stretch.shape[0]:
+        b = tables.instance_stretch[iid] @ b
+      out = out + pose_linear @ b
+  return out
+
+
+@wp.func
 def _normal_to_world(linear: wp.mat33, v: wp.vec3, outward: wp.vec3) -> wp.vec3:
   """The unit world direction of object-space normal `v` through the inverse transpose of
   `linear`: its cofactor matrix, signed by the determinant; a singular `linear` (a flattened

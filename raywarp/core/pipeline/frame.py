@@ -55,6 +55,7 @@ class Frame[NWorld: IntVar, NColumn: IntVar]:
   instance_visible: Table[int, int, int]
   instance_ray_visibility: Table[int, int, int]
   instance_object_to_baked: Table[wp.mat33, int, int]
+  instance_object_to_baked_offset: Table[wp.vec3, int, int]
   shared_pos: wp.array[wp.vec3, [int]]
   shared_rot: wp.array[wp.mat33, [int]]
   # Materials.
