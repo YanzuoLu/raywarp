@@ -611,6 +611,7 @@ def _upload[S](
   inst_types_host = np.ascontiguousarray(shapes.types, np.int32)
   tex_size_host = np.ascontiguousarray(np.asarray(pool.sizes, np.float32))
   tex_layout_host = np.ascontiguousarray(np.asarray(pool.layouts, np.int32))
+  media = scene_media(scene, device)
   return GpuScene(
     device=device,
     deformables=flex,
@@ -665,7 +666,10 @@ def _upload[S](
     shadow_link_mask=shadow_link_mask,
     inst_light_link_mask=inst_light_link_mask,
     inst_shadow_link_mask=inst_shadow_link_mask,
-    media=scene_media(scene, device),
+    media=media,
+    shadow_optics=wp.array(leaf_optics(scene, tables.optics.volume), dtype=wp.float32, device=device)
+    if scene.graph is None and media is not None
+    else None,
     graph=None
     if scene.graph is None
     else graph_arrays(

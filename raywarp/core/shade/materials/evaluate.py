@@ -459,7 +459,7 @@ def _leaf_roughness(
 
 
 @specialize
-def make_leaf_hit(f: Features):  # noqa: C901, PLR0915 (the hit's maps, colors and test)
+def make_leaf_hit(f: Features, *, native_coverage: bool = False):  # noqa: C901, PLR0915 (the hit's maps, colors and test)
   """leaf_hit(geo, mats, worldid, hit, point, direction, footprint, base, inputs) -> Optics: the
   optics of a graph leaf of base material row `base` binding `inputs` at a hit (`mats`: a
   `LayeredMaterials`, its `graph`): `resolve_optics`' values times the hit's factors once, the
@@ -473,6 +473,8 @@ def make_leaf_hit(f: Features):  # noqa: C901, PLR0915 (the hit's maps, colors a
   (`ShadingFlag.VERTEX_COLOR`: RGB the color and tint, A the coverage) apply once. A MASK passes
   (cover 1) where the coverage reaches its cutoff, else fails (0).
 
+  With `native_coverage`, a fully transmissive native row without raw or bound inputs takes its
+  unit tint from the world's derived color, including any folded texture and base weight.
   Specialised on the shape types and texture features of `f`.
   """
   instance_types = f.shape_types
@@ -509,6 +511,7 @@ def make_leaf_hit(f: Features):  # noqa: C901, PLR0915 (the hit's maps, colors a
     tables = mats.graph
     o = resolve_optics(tables, worldid, base, inputs)
     texel = wp.vec4(1.0)
+    base_sampled = False
     opacity = float(1.0)
     instance_id = hit.instance_id
     if wp.static(color_map or opacity_map):
@@ -568,6 +571,8 @@ def make_leaf_hit(f: Features):  # noqa: C901, PLR0915 (the hit's maps, colors a
               if slot[0] >= 0:
                 affine = tables.leaf_affine[leaf_world, slot[0] + role - wp.static(_ROLE_RGB)]
               texel = maps.color_texel_map(affine, variation[3], fetch(mats, tex_id, uv, fp, uv_per_length))
+              if wp.static(native_coverage):
+                base_sampled = True
         if wp.static(opacity_map):
           if gate(mats.bits, wp.static(toggles.CLASS_MAPS)) and field(geo.bits2, wp.static(toggles.MAP_OPACITY)):
             tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, base, wp.static(_ROLE_OPACITY))
@@ -584,7 +589,17 @@ def make_leaf_hit(f: Features):  # noqa: C901, PLR0915 (the hit's maps, colors a
       rgb = wp.vec3(1.0)
     color = wp.cw_mul(o.opaque, rgb) + o.through
     unit = o.tint
-    if (int(tables.optics[base, wp.static(int(LeafOptic.FLAGS))]) & wp.static(LEAF_BASE_TINT)) != 0:
+    flags = int(tables.optics[base, wp.static(int(LeafOptic.FLAGS))])
+    if wp.static(native_coverage):
+      if inputs.bound == 0 and (flags & wp.static(LEAF_RAW_BASE)) == 0 and o.transmission == 1.0 and not o.thin:
+        derived = batched(geo.material_base_color, worldid, base)
+        unit = wp.vec3(derived[0], derived[1], derived[2])
+        if not base_sampled and mats.material_tex_variation.shape[0] > 0 and mats.material_tex_affine.shape[0] > 0:
+          hue = batched(mats.material_tex_variation, worldid, base)[3]
+          affine_world = table_row(worldid, mats.material_tex_affine.shape[0])
+          if hue != 0.0 and mats.material_tex_affine[affine_world, base, wp.static(_ROLE_RGB)][1][3] != 0.0:
+            unit = maps.rotate_hue(unit, hue)
+    if (flags & wp.static(LEAF_BASE_TINT)) != 0:
       unit = wp.cw_mul(unit, rgb)
     cover = o.cover
     if (inputs.bound & wp.static(BOUND_ALPHA)) == 0:
@@ -621,6 +636,33 @@ def make_leaf_hit(f: Features):  # noqa: C901, PLR0915 (the hit's maps, colors a
     return o
 
   return leaf_hit
+
+
+@specialize
+def make_native_shadow_tint(f: Features):
+  """The unit tint at a real entry to a native shell, for either ordered shadow walk."""
+  leaf_hit = make_leaf_hit(f, native_coverage=True)
+
+  @wp.func
+  @device_generic
+  def tint_at[G: GeometryFields](
+    geo: G,
+    mats: LayeredMaterials,
+    worldid: int,
+    hit: Hit,
+    point: wp.vec3,
+    direction: wp.vec3,
+    footprint: float,
+    row: int,
+  ) -> wp.vec3:
+    """A pure volume boundary only affects the medium stack, not the surface tint."""
+    optics = leaf_hit(geo, mats, worldid, hit, point, direction, footprint, row, BoundInputs())
+    if optics.transmission <= 0.0:
+      return wp.vec3(1.0)
+    t = optics.tint
+    return wp.vec3(wp.clamp(t[0], 0.0, 1.0), wp.clamp(t[1], 0.0, 1.0), wp.clamp(t[2], 0.0, 1.0))
+
+  return tint_at
 
 
 @wp.func

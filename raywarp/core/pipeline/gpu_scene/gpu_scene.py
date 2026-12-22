@@ -1081,6 +1081,8 @@ class GpuScene[S]:
       `GraphProgram.reads_camera`), what they show changing when a camera moves.
     media: the media and the closed shells bounding them (`pipeline/upload/media.py`; None: a
       vacuum world and no solid material).
+    shadow_optics: underived material optics for ordered shadow hits when media is present but
+      there is no graph (`upload.materials.leaf_optics`); graph scenes reuse `graph.optics`.
   """
 
   device: wp.Device
@@ -1136,6 +1138,7 @@ class GpuScene[S]:
   _graph_uses: tuple[GraphUse, ...] = ()
   _graph_camera_rows: frozenset[int] = frozenset()
   media: SceneMedia | None = None
+  shadow_optics: wp.array[wp.float32, [int, int]] | None = None
   # What a scene with writable meshes was uploaded from (`Renderer.register_mesh`; None: without).
   source: WritableSource | None = None
 

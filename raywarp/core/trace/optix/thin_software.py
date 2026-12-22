@@ -85,7 +85,9 @@ from raywarp.core.kernels.wf_common import (
   SH_FLAG_SOFT,
   SH_FLAG_TINTED,
   SH_FLAG_TRANSLUCENT,
+  START_FOOTPRINT,
   START_PIXEL,
+  START_SPREAD,
   THIN_ALPHA_CUTOUT,
   THIN_BAKE_MASK,
   THIN_CENTRED_FIRST,
@@ -907,6 +909,7 @@ def _make_ordered_shadow_kernel(alpha_cutout: bool, world_optics: bool = False, 
   _SW_THIN_COMPILE_COUNT[0] += 1
   alpha = AlphaTest(live_uv=True, world_uv=True) if alpha_cutout else None
   ordered_shadow = query.make_ordered_shadow(
+    transport.WAVEFRONT_FEATURES,
     types=_ALL_SHAPE_TYPES,
     trees=_UNIVERSAL_TREES,
     cull_backfaces=True,
@@ -975,6 +978,7 @@ def _make_ordered_shadow_kernel(alpha_cutout: bool, world_optics: bool = False, 
       dst = meta[1]
       direction = slot_direction(sq, i)
       opaque = (flags & wp.static(SH_FLAG_TRANSLUCENT)) == 0
+      coverage = not opaque and (flags & wp.static(SH_FLAG_TINTED)) != 0
       li = slot_light(sq, i)
       roots = mats.graph.roots
       t = wp.vec3(0.0)
@@ -984,8 +988,27 @@ def _make_ordered_shadow_kernel(alpha_cutout: bool, world_optics: bool = False, 
         n = transport.start_shadow(geo, lay, media, worldid, lit.extras, li, direction, lane, max_dist)
         if n < 0:
           return
-        t = ordered_shadow(geo, worldid, origin, direction, max_dist, media, lane, n, pixel, lit.extras, li, opaque, roots)
-      vis = t if opaque or (flags & wp.static(SH_FLAG_TINTED)) != 0 else wp.vec3(t[0])
+        footprint = transport.get_f(lay, lay.out_base, wp.static(START_FOOTPRINT), lane)
+        spread = transport.get_f(lay, lay.out_base, wp.static(START_SPREAD), lane)
+        t = ordered_shadow(
+          geo,
+          mats,
+          worldid,
+          origin,
+          direction,
+          max_dist,
+          media,
+          lane,
+          n,
+          pixel,
+          lit.extras,
+          li,
+          opaque,
+          coverage,
+          footprint,
+          spread,
+        )
+      vis = t if opaque or coverage else wp.vec3(t[0])
       t_blk = float(-1.0)
       if (flags & wp.static(SH_FLAG_SOFT)) != 0 and wp.max(vis[0], wp.max(vis[1], vis[2])) <= 0.001:
         selection = query.shadow_candidates(media, roots, lit.extras, li, True)
@@ -1026,7 +1049,7 @@ def _make_parentless_kernels(  # noqa: PLR0915 (the start's stacks, their walks,
   closest_hit = query.widen(closest_fn)
   f = transport.WAVEFRONT_FEATURES
   initial = transport.make_initial_stack(f, stack_closest, graphs)
-  ordered_shadow = query.make_ordered_shadow(ordered=False, **trace_args)
+  ordered_shadow = query.make_ordered_shadow(f, ordered=False, **trace_args)
   graph_walk = transport.make_graph_walk(f, query.make_shadow_walk(ordered=False, **trace_args)) if graphs else None
 
   @wp.kernel(
@@ -1089,6 +1112,7 @@ def _make_parentless_kernels(  # noqa: PLR0915 (the start's stacks, their walks,
     at.direction = direction
     at.max_dist = max_dist
     at.opaque = opaque
+    at.coverage = not opaque and (flags & wp.static(SH_FLAG_TINTED)) != 0
     at.li = -1
     at.pixel = -1
     at.camid = 0
@@ -1126,9 +1150,25 @@ def _make_parentless_kernels(  # noqa: PLR0915 (the start's stacks, their walks,
       if wp.static(graphs):
         t += share * graph_walk(geo, mats, cams, out, lit, lay, work, lane, i, at, size)
       else:
-        extras, roots = lit.extras, mats.graph.roots
-        t += share * ordered_shadow(geo, worldid, origin, direction, max_dist, view, lane, size, -1, extras, -1, opaque, roots)
-    vis = t if opaque or (flags & wp.static(SH_FLAG_TINTED)) != 0 else wp.vec3(t[0])
+        t += share * ordered_shadow(
+          geo,
+          mats,
+          worldid,
+          origin,
+          direction,
+          max_dist,
+          view,
+          lane,
+          size,
+          -1,
+          lit.extras,
+          -1,
+          opaque,
+          at.coverage,
+          at.footprint,
+          at.spread,
+        )
+    vis = t if opaque or at.coverage else wp.vec3(t[0])
     t_blk = float(-1.0)
     if (flags & wp.static(SH_FLAG_SOFT)) != 0 and wp.max(vis[0], wp.max(vis[1], vis[2])) <= 0.001:
       t_blk = _blocker(closest_hit(geo, worldid, origin, direction, max_dist, skip))
@@ -1190,6 +1230,8 @@ def _build_universal_sw_geo(
     | (toggles.GEO_VISIBLE if eff.visibility else 0)
     | (toggles.GEO_SHARED_VISIBLE if eff.visibility and eff.shared else 0)
     | (toggles.high(toggles.MAP_LIVE_UV) if eff.live_material_uv else 0)
+    | (toggles.high(toggles.MAP_OPACITY) if eff.opacity_map else 0)
+    | (toggles.high(toggles.MAT_VERTEX_COLORS) if eff.vertex_colors else 0)
   )
   toggles.store(geo, word)
 

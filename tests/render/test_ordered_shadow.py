@@ -23,6 +23,7 @@ from raywarp.core.kernels.abi.rays import SoftwareGeometry
 from raywarp.core.kernels.generic import concrete
 from raywarp.core.shade.lights.bvh import LightExtras
 from raywarp.core.shade.lights.punctual import Lights
+from raywarp.core.shade.materials.material import LayeredMaterials
 from raywarp.core.shade.materials.octahedral import pack_unit
 from raywarp.core.trace.accel import query
 from raywarp.core.trace.optix import dispatch, thin_software, transport_run
@@ -72,6 +73,7 @@ def _scene() -> rw.Scene:
 @functools.cache
 def _kernel() -> wp.Kernel:
   shadow = query.make_ordered_shadow(
+    transport.WAVEFRONT_FEATURES,
     types=thin_software._ALL_SHAPE_TYPES,
     trees=thin_software._UNIVERSAL_TREES,
     cull_backfaces=True,
@@ -86,16 +88,16 @@ def _kernel() -> wp.Kernel:
   @concrete(geo=thin_software._LIVE_SW_GEO)
   def ordered(
     geo: SoftwareGeometry,
+    mats: LayeredMaterials,
     view: medium.MediaView,
     extras: wp.array1d[LightExtras],
     rays: wp.array2d[wp.vec3],
     max_dist: wp.array1d[wp.float32],
     sizes: wp.array1d[wp.int32],
-    roots: wp.array2d[wp.int32],
     out: wp.array1d[wp.vec3],
   ):
     i = wp.tid()
-    out[i] = shadow(geo, 0, rays[i, 0], rays[i, 1], max_dist[i], view, i, sizes[i], i, extras, -1, False, roots)
+    out[i] = shadow(geo, mats, 0, rays[i, 0], rays[i, 1], max_dist[i], view, i, sizes[i], i, extras, -1, False, True, 0.0, 0.0)
 
   return ordered
 
@@ -144,7 +146,9 @@ def _view(stacks: list[list[tuple[int, int]]]) -> tuple[medium.MediaView, np.nda
 
 def _query(cases: list[tuple[tuple[float, ...], tuple[float, ...], float, list[tuple[int, int]]]]) -> np.ndarray:
   r = _renderer()
-  geo = thin_software._build_universal_sw_geo(r.context(), r._frame(), cull=True, hidden_flex=None)
+  ctx, frame = r.context(), r._frame()
+  geo = thin_software._build_universal_sw_geo(ctx, frame, cull=True, hidden_flex=None)
+  _, mats, _, _, _, _ = dispatch.build_wavefront_structs(ctx, frame, None)
   q = len(cases)
   view, sizes = _view([case[3] for case in cases])
   # The query walks its shadow stack: start it as the lane's.
@@ -157,12 +161,12 @@ def _query(cases: list[tuple[tuple[float, ...], tuple[float, ...], float, list[t
     dim=q,
     inputs=[
       geo,
+      mats,
       view,
       extras,
       wp.array(rays, dtype=wp.vec3, device=DEVICE),
       wp.array(np.asarray([case[2] for case in cases], np.float32), device=DEVICE),
       wp.array(sizes, device=DEVICE),
-      wp.zeros((1, 1), dtype=wp.int32, device=DEVICE),
       out,
     ],
     device=DEVICE,

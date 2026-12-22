@@ -16,7 +16,7 @@ import warp as wp
 
 from raywarp._base.types import TWO_SIDED, ShapeType
 from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.features import PLANES_NONE
+from raywarp.core.kernels.abi.features import PLANES_NONE, Features
 from raywarp.core.kernels.abi.rays import (
   SHADOW_RAY,
   AlphaTest,
@@ -58,6 +58,8 @@ from raywarp.core.kernels.medium import (
   top_medium,
 )
 from raywarp.core.shade.lights.bvh import LightExtras
+from raywarp.core.shade.materials.evaluate import make_native_shadow_tint
+from raywarp.core.shade.materials.material import LayeredMaterials
 from raywarp.core.trace.accel import cutout, nodes
 from raywarp.core.trace.accel.cast import graph_surface, linked_caster, make_cast_ray, make_caster_pass, make_shadow_cast
 from raywarp.core.trace.accel.instances import BvhTrees, CutAway, HitFilter, closer, culled
@@ -730,7 +732,8 @@ def shell_candidate[G: SoftwareFields](geo: G, worldid: int, hit: Hit, select: S
 
 
 @specialize
-def make_ordered_shadow(
+def make_ordered_shadow(  # noqa: C901 (nearest hits, medium segments and their interfaces)
+  f: Features,
   *,
   types: tuple[int, ...],
   trees: Trees,
@@ -743,10 +746,11 @@ def make_ordered_shadow(
   world_optics: bool = False,
   switch_translucent: bool = False,
 ):
-  """ordered_shadow(geo, worldid, origin, direction, max_dist, media, lane, size, pixel, extras,
-  li, opaque, roots) -> a shadow ray toward light row `li`'s RGB transmittance through the media it
-  crosses, for a scene with medium shells or a world medium (`kernels/medium.py`); `opaque`: every
-  caster blocks (translucent shadows off) and only the media the ray travels in absorb.
+  """ordered_shadow(geo, mats, worldid, origin, direction, max_dist, media, lane, size, pixel,
+  extras, li, opaque, coverage, footprint, spread) -> a shadow ray toward light row `li`'s RGB
+  transmittance through the media it crosses. For a scene with medium shells or a world medium
+  (`kernels/medium.py`); `opaque`: every caster blocks and only the media the ray travels in
+  absorb; `coverage`: apply the material's tint at real entries using the ray's cone.
 
   The BVH casters bounding no medium pass as in `make_shadow` (one any-hit walk, each instance
   once; an opaque one blocks): culling, cut-outs, two-sided and no-shadow instances and the
@@ -787,12 +791,14 @@ def make_ordered_shadow(
     accept=_shadow_candidate(graphs=False),
   )
   plane_pass = make_caster_pass(world_optics=world_optics, switch_translucent=switch_translucent)
+  tint_at = make_native_shadow_tint(f)
 
   @wp.func
   @device_generic
   def ordered_shadow[G: SoftwareFields](
     # In:
     geo: G,
+    mats: LayeredMaterials,
     worldid: int,
     origin: wp.vec3,
     direction: wp.vec3,
@@ -804,10 +810,12 @@ def make_ordered_shadow(
     extras: wp.array1d[LightExtras],
     li: int,
     opaque: bool,
-    roots: wp.array2d[wp.int32],
+    coverage: bool,
+    footprint: float,
+    spread: float,
   ) -> wp.vec3:
-    """The transmittance along a shadow ray through its media before `max_dist` (see
-    `make_ordered_shadow`; `roots`: `GraphTables.roots`, unread)."""
+    """The transmittance along a shadow ray through its media before `max_dist`."""
+    roots = mats.graph.roots
     select = shadow_candidates(media, roots, extras, li, opaque)
     t = wp.vec3(1.0)
     if not opaque:
@@ -851,10 +859,13 @@ def make_ordered_shadow(
       ior = row_ior(table, worldid, sm[1])
       it = interface_at(table, media.shells, media.shadow, n, lane, sm[0], sm[1], ior, hit.normal, direction)
       if it.real:
-        f = fresnel_dielectric(wp.dot(hit.normal, direction), it.n1, it.n2)
-        if f >= 1.0:
+        fr = fresnel_dielectric(wp.dot(hit.normal, direction), it.n1, it.n2)
+        if fr >= 1.0:
           return wp.vec3(0.0)
-        t = t * (1.0 - f)
+        if coverage and it.enter:
+          cone = footprint + spread * end
+          t = wp.cw_mul(t, tint_at(geo, mats, worldid, hit, point, direction, cone, sm[1]))
+        t = t * (1.0 - fr)
       n = cross_hit(media, media.shadow, n, lane, sm[0], gi, sm[1], -1, ior, it, worldid, pixel, -1, max_dist - end)
       if n < 0 or wp.max(t[0], wp.max(t[1], t[2])) <= 0.0:
         return wp.vec3(0.0)

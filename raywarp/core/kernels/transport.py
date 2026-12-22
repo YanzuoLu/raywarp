@@ -3415,16 +3415,17 @@ def make_leaf_events(f: Features) -> LeafEvents:  # noqa: C901 (five events of o
 @wp.struct
 class ShadowStart:
   """Where a shadow ray of `make_graph_walk` starts: its world, origin, direction and length,
-  whether it is opaque (no translucent casters: any casting hit blocks it) and its light row (-1:
-  none), the pixel its failures name, its camera (Camera and Window nodes), the pending depth its
-  own branch points stack above, its cone (footprint at the origin, spread per metre) and its
-  spectral channel."""
+  whether it is opaque (any casting hit blocks it) or applies surface tint (`coverage`), its
+  light row (-1: none), the pixel its failures name, its camera (Camera and Window nodes), the
+  pending depth its own branch points stack above, its cone (footprint at the origin, spread per
+  metre) and its spectral channel."""
 
   worldid: wp.int32
   origin: wp.vec3
   direction: wp.vec3
   max_dist: wp.float32
   opaque: wp.bool
+  coverage: wp.bool
   li: wp.int32
   pixel: wp.int32
   camid: wp.int32
@@ -3545,7 +3546,8 @@ def make_graph_shadow(f: Features, walk: query.ShadowWalk):
     r0 = sq.ray0[i]
     direction = slot_direction(sq, i)
     wf = sq.meta[i][0]
-    opaque = ((wf >> wp.static(FLAG_SHIFT)) & wp.static(SH_FLAG_TRANSLUCENT)) == 0
+    flags = (wf >> wp.static(FLAG_SHIFT)) & 0xFF
+    opaque = (flags & wp.static(SH_FLAG_TRANSLUCENT)) == 0
     s = lay.out_base
     worldid = wf & wp.static(WORLD_MASK)
     li = slot_light(sq, i)
@@ -3558,6 +3560,7 @@ def make_graph_shadow(f: Features, walk: query.ShadowWalk):
     start.direction = direction
     start.max_dist = r0[3]
     start.opaque = opaque
+    start.coverage = not opaque and (flags & wp.static(SH_FLAG_TINTED)) != 0
     start.li = li
     start.pixel = get_i(lay, s, wp.static(START_PIXEL), lane)
     start.camid = get_i(lay, s, wp.static(START_CAMERA), lane)
@@ -3581,10 +3584,10 @@ def make_graph_walk(f: Features, walk: query.ShadowWalk):  # noqa: C901, PLR0915
   At a graph hit of a shell the ray is not inside, or of a surface on none, the graph runs again
   for the shadow ray (`graph.begin_hit`, `graph.RAY_SHADOW`, the start's camera, the cone grown
   along the ray) and its leaves split the ray: what passes straight is summed into one branch
-  (`graph_pass`); each leaf entering a solid is a branch of its own, of throughput w a t times
-  its tint and the real interface's 1 - F (total internal reflection ends it), the solid's
-  medium on the shadow stack with the leaf's row and index (an exit leaves through that entry:
-  a shell's boundaries the ray is inside are crossed as `make_ordered_shadow` crosses them).
+  (`graph_pass`); each leaf entering a solid is a branch of its own with throughput w a t. At a
+  real entry it passes 1 - F (total internal reflection ends it) and, in transmittance mode, the
+  entry tint. The stack keeps the leaf's medium and index, and the exit leaves through that entry
+  as `make_ordered_shadow` crosses it.
   The branches are walked depth first: each branch point above the start's pending depth keeps
   its hit, throughput, events and shadow stack (`push_shadow`) while a later leaf may enter; the
   hit is met again from where its query started and its graph runs again before the next branch
@@ -3596,6 +3599,7 @@ def make_graph_walk(f: Features, walk: query.ShadowWalk):  # noqa: C901, PLR0915
   begin_hit = graph.make_begin_hit(f)
   leaf_events = make_leaf_events(f)
   shadow_leaf, next_solid, graph_pass = leaf_events.shadow_leaf, leaf_events.next_solid, leaf_events.graph_pass
+  tint_at = evaluate.make_native_shadow_tint(f)
   rest, closest, caster_pass = walk
 
   @wp.func
@@ -3623,6 +3627,7 @@ def make_graph_walk(f: Features, walk: query.ShadowWalk):  # noqa: C901, PLR0915
     direction = start_at.direction
     max_dist = start_at.max_dist
     opaque = start_at.opaque
+    coverage = start_at.coverage
     li = start_at.li
     pixel = start_at.pixel
     camid = start_at.camid
@@ -3722,6 +3727,9 @@ def make_graph_walk(f: Features, walk: query.ShadowWalk):  # noqa: C901, PLR0915
           if fr >= 1.0:
             alive = False
             continue
+          if coverage and it.enter:
+            cone = footprint + spread * end
+            beta = wp.cw_mul(beta, tint_at(geo, mats, worldid, hit, point, direction, cone, row))
           beta = beta * (1.0 - fr)
         n = medium.cross_hit(view, view.shadow, n, lane, shell, gi, row, -1, ior, it, worldid, pixel, j, max_dist - end)
         if n < 0:
@@ -3779,7 +3787,10 @@ def make_graph_walk(f: Features, walk: query.ShadowWalk):  # noqa: C901, PLR0915
           )
           if n < 0:
             return wp.vec3(0.0)
-          beta = wp.cw_mul(br.beta, _clamp01(o.tint)) * (sl.w * o.cover * o.transmission * through)
+          beta = br.beta
+          if coverage and it.real and it.enter:
+            beta = wp.cw_mul(beta, _clamp01(o.tint))
+          beta = beta * (sl.w * o.cover * o.transmission * through)
           entered = True
       if not entered:
         break
