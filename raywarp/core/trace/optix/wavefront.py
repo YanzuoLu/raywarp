@@ -2283,4 +2283,6 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
           wf_gi.make_basis_scatter(),
         )
       )
+      if ctx.scene.graph is not None and leaf_passes(ctx) > 1:
+        out.extend((wf_gi.make_basis_state_init(), wf_gi.make_basis_bounce_step()))
   return out

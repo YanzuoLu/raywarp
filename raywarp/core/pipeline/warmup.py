@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple, final
 import numpy as np
 import warp as wp
 
-from raywarp.core.pipeline import baked, cameras
+from raywarp.core.pipeline import bake_keys, baked, cameras
 from raywarp.core.pipeline.derive import fields
 from raywarp.core.pipeline.platform import cadence
 from raywarp.core.pipeline.platform.device import device_caps, process_cores
@@ -47,6 +47,7 @@ from raywarp.core.post.display import deferred
 from raywarp.core.post.sensor import effects
 from raywarp.core.post.temporal import history
 from raywarp.core.shade.gi import atlas as gi_atlas
+from raywarp.core.shade.gi import camera_watch as gi_camera_watch
 from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.shade.gi import groups as gi_groups
 from raywarp.core.shade.gi import kernels as gi_kernels
@@ -172,6 +173,8 @@ def first_frame(ctx: FrameContext, backend: TraceBackend | type[TraceBackend]) -
     default.extend(module_kernels(lbvh))  # the software world BVH's rebuilds (checked at its build)
   if need_relight:
     default += [*module_kernels(gi_relight), *module_kernels(gi_slots), *module_kernels(gi_rebakes)]
+  if gi and bake_keys.camera_dependence(ctx) != gi_camera_watch.NONE:
+    default.extend(module_kernels(gi_camera_watch))  # the probes' camera snapshots (`Baked.probes`)
   if ctx.scene.deformables.count:
     default.append(kernel(deformable_bvh.face_normals))  # their triangles and normals, every frame
   if _writes_columns(ctx):
