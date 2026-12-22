@@ -81,7 +81,7 @@ class WritableAsset:
     alone: its declared capacity, else its initial geometry, at least 1 each."""
     if self.capacity is not None:
       return max(1, self.capacity.vertices), tuple(max(1, n) for n in self.capacity.triangles)
-    geo = Geometry.of(self.initial, self.materials)
+    geo = Geometry.of(self.initial, self.materials, copy_generated=False)
     return max(1, geo.nvert), tuple(max(1, n) for n in geo.counts)
 
 
@@ -96,7 +96,8 @@ class Geometry:
     part: (T,) int32 the sub-slot of each triangle (its material's index in the asset's materials).
     corners: corner attribute name -> (T, 3, k) float32 values (the asset's attributes).
     nparts: the number of sub-slots.
-    generated: source texture coordinates, or None if the asset did not declare them.
+    generated: the source texture coordinates; live geometry owns its committed snapshot.
+      None if the asset did not declare them.
     grouping: `counts` and `order` once computed, shared by the geometries of one `part` array
       (an update that keeps the grouping keeps the array).
   """
@@ -110,13 +111,16 @@ class Geometry:
   grouping: dict[str, object] = dataclasses.field(default_factory=dict)
 
   @staticmethod
-  def of(update: MeshUpdate, materials: Sequence[int]) -> Geometry:
-    """The geometry of a complete update (triangles and every attribute given)."""
+  def of(update: MeshUpdate, materials: Sequence[int], *, copy_generated: bool = True) -> Geometry:
+    """The geometry of a complete update. Read-only layout and upload work may borrow its values."""
     if update.triangles is None:
       raise ValueError(f"asset {update.asset}: a first frame gives its triangles")
     part = dynamic_parts(update, materials, where="MeshUpdate")
     corners = {name: values for name, _ in CORNER_ATTRIBUTES if (values := getattr(update, name)) is not None}
-    return Geometry(update.positions, update.triangles, part, corners, len(materials), generated=update.generated)
+    generated = update.generated
+    if copy_generated and generated is not None:
+      generated = generated.copy()
+    return Geometry(update.positions, update.triangles, part, corners, len(materials), generated=generated)
 
   @property
   def nvert(self) -> int:
@@ -149,9 +153,10 @@ class Geometry:
     )
 
   def updated(
-    self, update: MeshUpdate, materials: Sequence[int], attributes: frozenset[str], *, where: str = "update_meshes"
+    self, update: MeshUpdate, materials: Sequence[int], attributes: frozenset[str], *, where: str = "update_meshes",
+    reuse_generated: bool = False,
   ) -> tuple[Geometry, Change]:
-    """This geometry rewritten by `update` (its asset's next frame), and what changed.
+    """The next frame and what changed. Only internal restore may reuse a committed Generated snapshot.
 
     Raises:
       ValueError: for triangles beyond the positions, new triangles without the asset's
@@ -196,18 +201,23 @@ class Geometry:
     rewritten = frozenset(
       name for name in given if not np.array_equal(corners[name].view(np.uint32), self.corners[name].view(np.uint32))
     )
+    source_changed = False
+    snapshot = self.generated
+    if generated is not None and snapshot is not None and generated is not snapshot:
+      source_changed = not np.array_equal(generated.view("<u4"), snapshot.view("<u4"))
+      if reuse_generated:
+        snapshot = generated  # carried over from the old registry, not a caller buffer
+      elif source_changed:
+        snapshot = generated.copy()
     change = Change(
       points=not np.array_equal(update.positions, self.positions),
       triangles=retriangled,
       corners=rewritten | (attributes if regrouped else frozenset()),
-      generated=(
-        generated is not None and self.generated is not None and generated is not self.generated
-        and not np.array_equal(generated.view("<u4"), self.generated.view("<u4"))
-      ),
+      generated=source_changed,
     )
     return Geometry(
       update.positions, triangles, part if regrouped else self.part, corners, self.nparts,
-      generated=generated, grouping={} if regrouped else self.grouping,
+      generated=snapshot, grouping={} if regrouped else self.grouping,
     ), change
 
 

@@ -689,8 +689,10 @@ r_sheet.close()
   keep their previous values. New triangles come with every attribute the asset declared. An
   empty frame is zero positions and zero triangles. Declare Generated with the initial
   `MeshUpdate.generated` (an explicit (0, 3) array to start empty). Replacing triangles, changing
-  vertex count or changing point order requires the full layer. An update changing only the
-  source coordinates refreshes shading without changing the mesh or its acceleration structures.
+  vertex count or changing point order requires the full layer. The renderer keeps its own copy of
+  each committed Generated layer, so reusing the input buffer does not change the live layer until
+  the next update. Changing only the source coordinates refreshes shading without changing the
+  mesh or its acceleration structures.
 - A declared `capacity` sizes the asset's slots once: an update beyond it fails before writing.
   Without one, slots grow by 1.5x when outgrown (the renderer's graphs are recorded again).
   `Renderer(..., dynamic_mesh_budget_bytes=, dynamic_mesh_peak=)` bounds the slots' device
@@ -700,8 +702,8 @@ r_sheet.close()
 - Writable meshes are a mutable API: one open Renderer rewrites a scene's writable meshes (a
   second fails; upload the host scene again for an independent one). Static scenes are shared
   by any number of Renderers as before.
-- Changed geometry, a sub-sample or a frame that does not follow the last one restarts the
-  temporal history: writable meshes report no motion. They are traced by the software traversal
+- Changed geometry or live Generated values, a sub-sample or a frame that does not follow the
+  last one restarts the temporal history: writable meshes report no motion. They are traced by the software traversal
   (`traversal="auto"` picks it for such scenes) and not baked into the light grid or GI volume.
 - `Renderer.register_mesh` adds an asset the scene did not declare by building the renderer
   again over the scene uploaded again; `Renderer.mesh_manifest()` lists the sub-slots, their

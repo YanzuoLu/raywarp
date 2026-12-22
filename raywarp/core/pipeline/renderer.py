@@ -1436,8 +1436,7 @@ class Renderer[S](RendererControls[S]):
     """Restores each old instance's values to its new row. New instances keep their defaults."""
     if self._writable is None:
       raise RuntimeError("_restore_state: the scene has no writable meshes")
-    self._writable.update(kept.geometry, frame=0, sample=0)
-    self._writable.version = kept.version + 1
+    self._writable.restore(kept.geometry, kept.version)
     self._refresh_round()
     if kept.camera_pose is not None and self._rig.free_pose is not None:
       self._rig.free_pose.assign(kept.camera_pose)

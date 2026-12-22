@@ -97,6 +97,50 @@ def test_empty_declaration_roundtrip_and_independent_vertex_updates(tmp_path: Pa
     )
 
 
+@pytest.mark.parametrize("submit", [lambda a: a, np.ndarray.view, np.ndarray.copy], ids=["same", "view", "copy"])
+def test_generated_snapshot_is_independent_of_reused_host_buffers(submit) -> None:
+  initial = _GEN.copy()
+  prior = Geometry.of(MeshUpdate(0, _POINTS, triangles=_FACES, generated=initial), (0,))
+  assert not np.shares_memory(prior.generated, initial)
+  initial[:] = 7
+  np.testing.assert_array_equal(prior.generated, _GEN)
+  buf = np.ones((3, 3), dtype="<f4")
+  prev, first = prior.updated(MeshUpdate(0, _POINTS, generated=buf), (0,), frozenset())
+  assert first.generated and not np.shares_memory(prev.generated, buf)
+  same = buf.copy()
+  kept, unchanged = prev.updated(MeshUpdate(0, _POINTS, generated=same), (0,), frozenset())
+  assert not unchanged.generated and kept.generated is prev.generated
+  same[0, 0] = 2
+  buf[0, 1] = 3
+  omitted, unchanged = kept.updated(MeshUpdate(0, _POINTS), (0,), frozenset())
+  assert not unchanged.generated and omitted.generated is prev.generated
+  np.testing.assert_array_equal(prev.generated, np.ones((3, 3), dtype="<f4"))
+  changed, delta = omitted.updated(MeshUpdate(0, _POINTS, generated=submit(same)), (0,), frozenset())
+  assert delta.generated and not np.shares_memory(changed.generated, same)
+  np.testing.assert_array_equal(changed.generated, same)
+
+
+def test_generated_signed_zero_and_append_restore_share_committed_snapshot() -> None:
+  p = Geometry.of(MeshUpdate(0, _POINTS, triangles=_FACES, generated=_GEN), (0,))
+  source = _GEN.copy()
+  source[0, 0] = -0.0
+  signed, changed = p.updated(MeshUpdate(0, _POINTS, generated=source), (0,), frozenset())
+  assert changed.generated and signed.generated.view("<u4")[0, 0] == 0x80000000
+  restored, changed = p.updated(signed.as_update(0, (0,)), (0,), frozenset(), reuse_generated=True)
+  assert changed.generated and restored.generated is signed.generated
+  rebuilt = Geometry.of(signed.as_update(0, (0,)), (0,))
+  equal, changed = rebuilt.updated(signed.as_update(0, (0,)), (0,), frozenset(), reuse_generated=True)
+  assert not changed.generated and equal.generated is signed.generated
+  source[0, 0] = +0.0
+  withdrawn, changed = restored.updated(MeshUpdate(0, _POINTS, generated=source), (0,), frozenset())
+  assert changed.generated and withdrawn.generated.view("<u4")[0, 0] == 0
+  empty = np.empty((0, 3), dtype="<f4")
+  vanished, changed = withdrawn.updated(MeshUpdate(0, empty, triangles=_FACES[:0], generated=empty), (0,), frozenset())
+  assert changed.generated and vanished.generated.shape == (0, 3)
+  revived, changed = vanished.updated(MeshUpdate(0, _POINTS, triangles=_FACES, generated=source), (0,), frozenset())
+  assert changed.generated and not np.shares_memory(revived.generated, source)
+
+
 def _grid() -> tuple[np.ndarray, np.ndarray]:
   x, y = np.meshgrid(np.linspace(0, 2, 5), np.linspace(-1, 1, 5))
   points = np.column_stack((x.ravel(), y.ravel(), 0.08 * (x * y).ravel())).astype(np.float32)

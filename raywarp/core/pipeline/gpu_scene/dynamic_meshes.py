@@ -378,11 +378,13 @@ def check_append_budget(
     return
   sizing = _PoolSizing(meshes, budget, peak, generated)
   assets = sizing.declared.assets
-  initial = [Geometry.of(asset.initial, asset.materials) for asset in assets]
+  initial = [Geometry.of(asset.initial, asset.materials, copy_generated=False) for asset in assets]
   mode, lay = sizing.initial(initial)
   by_asset = {update.asset: update for update in current}
-  restored = [Geometry.of(by_asset[asset.asset], asset.materials) if asset.asset in by_asset else geo
-              for asset, geo in zip(assets, initial, strict=True)]
+  restored = [
+    Geometry.of(by_asset[asset.asset], asset.materials, copy_generated=False) if asset.asset in by_asset else geo
+    for asset, geo in zip(assets, initial, strict=True)
+  ]
   if mode == "compact":
     sizing.check_peak(restored, 0, 0)
   elif mode == "grow":
@@ -664,8 +666,14 @@ class DynamicMeshes:
 
   # Updates ---------------------------------------------------------------------------------------
 
+  def restore(self, updates: Sequence[MeshUpdate], version: int) -> None:
+    """Reinstalls the previous registry's committed updates after append, sharing their snapshots."""
+    self.update(updates, frame=0, sample=0, _reuse_generated=True)
+    self.version = version + 1
+
   def update(
-    self, updates: Sequence[MeshUpdate], *, frame: int, sample: int, before_relayout: Callable[[], None] | None = None
+    self, updates: Sequence[MeshUpdate], *, frame: int, sample: int, before_relayout: Callable[[], None] | None = None,
+    _reuse_generated: bool = False,
   ) -> tuple[bool, bool]:
     """Rewrites the assets of `updates` (one each); returns (whether the pools were allocated
     again: the Renderer's structures and graphs read them, built again; whether any geometry
@@ -692,7 +700,8 @@ class DynamicMeshes:
         raise ValueError(f"update_meshes: asset {update.asset} given twice in one call")
       asset = self.declared.assets[a]
       geometry[a], changes[a] = geometry[a].updated(
-        update, asset.materials, asset.attributes, where=f"update_meshes: frame {frame}, sample {sample}"
+        update, asset.materials, asset.attributes, where=f"update_meshes: frame {frame}, sample {sample}",
+        reuse_generated=_reuse_generated,
       )
       self._check_capacity(asset, geometry[a], frame, sample)
     if self.mode == "compact":
