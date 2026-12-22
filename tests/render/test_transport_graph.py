@@ -4,7 +4,8 @@ share. On a closed shell a Mix of two glasses renders the weighted sum of each g
 enters through one leaf, takes that leaf's medium and index and leaves through it again), and a
 Mix of a glass and an opaque emitter the weighted sum of the glass and the emitter. A camera inside
 mixed shells starts in each combination of their leaves' media with the product of their weights.
-A MASK leaf tests its opacity times its mapped texel against its cutoff as a plain surface does."""
+A MASK leaf tests its opacity times its mapped texel against its cutoff as a plain surface does,
+and a leaf's COAT binding shades as the same coat authored on its base row."""
 
 from __future__ import annotations
 
@@ -165,3 +166,24 @@ def test_a_mask_tests_its_opacity_times_the_mapped_texel_against_the_cutoff(cuto
   got = _render(_bound(masked, {} if graph else None, b))
   want = _render(_bound(_EMITTER if passes else None, None))
   np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-6)
+
+
+_COATED = dataclasses.replace(
+  _EMITTER, coat_roughness=0.1, extras=rw.scene.OpenPbrExtras(coat_color=(0.4, 0.7, 1.0)), name="coated"
+)
+
+
+@pytest.mark.parametrize(
+  ("authored", "bound"), [(0.0, 0.001), (0.0, 0.37), (0.0, 1.0), (1.0, 0.0)], ids=["faint", "partial", "full", "off"]
+)
+def test_a_coat_binding_shades_as_the_same_static_coat(authored: float, bound: float) -> None:
+  """A leaf binding COAT to `bound` on an emitter of coat_weight `authored` (a coat tinting what
+  leaves the emitter): from no coat at upload to a faint, a partial and a full one, and a full one
+  bound off, it shades as the leaf without the binding on an emitter of coat_weight `bound` (the
+  coat's gate and its f32 value follow the binding, not the upload; a plain surface holds its coat
+  weight in a byte instead)."""
+  got = _render(_bound(dataclasses.replace(_COATED, coat_weight=authored), {Binding.COAT: bound}))
+  want = _render(_bound(dataclasses.replace(_COATED, coat_weight=bound), {}))
+  bare = _render(_bound(dataclasses.replace(_COATED, coat_weight=0.0), {}))
+  assert (bound == 0.0) == np.allclose(want, bare, rtol=1e-6, atol=0.0)
+  np.testing.assert_allclose(got, want, rtol=1e-6, atol=1e-7)
