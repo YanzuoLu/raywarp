@@ -1070,6 +1070,26 @@ def refuse_graph_transport(ctx: FrameContext) -> None:
   )
 
 
+def _scattering(ctx: FrameContext) -> tuple[str, str, str] | None:
+  """(instance, material, sigma_s) of the scene's first medium that scatters (sigma_s > 0: the
+  world's first, else a medium a solid, a graph leaf or a graph's volume bounds); None without."""
+  media = ctx.scene.media
+  if media is None:
+    return None
+  rows = media.rows
+  scattering = np.flatnonzero(np.any(rows.sigma_s > 0.0, axis=1)).tolist()
+  if not scattering:
+    return None
+  r = rows.world if rows.world in scattering else scattering[0]
+  sigma = ", ".join(f"{float(c):g}" for c in rows.sigma_s[r])
+  if r == rows.world:
+    return "world", "world medium", sigma
+  use = ctx.scene.material_use
+  shown = use.instance_material.tolist()
+  instance = use.instances[shown.index(r)] if r in shown else "any instance (a graph leaf or a per-world material)"
+  return instance, use.materials[r], sigma
+
+
 def refuse_scattering(ctx: FrameContext) -> None:
   """Raises for a frame the transport renders (`needs_transport`) in a scene with a medium that
   scatters (sigma_s > 0: the world's, or one a solid, a graph leaf or a graph's volume bounds):
@@ -1079,29 +1099,22 @@ def refuse_scattering(ctx: FrameContext) -> None:
     UnsupportedInputError: naming the world (or an instance showing the material), the material
       (or the world's medium), the field and the fix.
   """
-  media = ctx.scene.media
-  if media is None or not needs_transport(ctx):
+  if not needs_transport(ctx):
     return
-  rows = media.rows
-  scattering = np.flatnonzero(np.any(rows.sigma_s > 0.0, axis=1)).tolist()
-  if not scattering:
+  found = _scattering(ctx)
+  if found is None:
     return
-  r = rows.world if rows.world in scattering else scattering[0]
-  sigma = ", ".join(f"{float(c):g}" for c in rows.sigma_s[r])
-  if r == rows.world:
+  instance, material, sigma = found
+  if instance == "world":
     raise UnsupportedInputError(
-      instance="world",
-      material="world medium",
+      instance=instance,
+      material=material,
       field="sigma_s",
       message=(
         f"the world's medium scatters (sigma_s ({sigma}) 1/m); raywarp does not render volume scattering. "
         "Fix: a world medium of sigma_s (0, 0, 0) (it absorbs and emits)"
       ),
     )
-  use = ctx.scene.material_use
-  shown = use.instance_material.tolist()
-  instance = use.instances[shown.index(r)] if r in shown else "any instance (a graph leaf or a per-world material)"
-  material = use.materials[r]
   raise UnsupportedInputError(
     instance=instance,
     material=material,
@@ -1114,20 +1127,35 @@ def refuse_scattering(ctx: FrameContext) -> None:
 
 
 def refuse_gi_transport(ctx: FrameContext) -> None:
-  """Raises while the software traversal's GI would bake a scene the transport renders: its
-  probe, relight and basis rays do not run through the transport yet, so a medium (a closed
-  shell, solid glass, a world that is not vacuum) or a material with a graph whose hits continue
-  one ray per leaf (`continuation_modes`) is refused before any bake, cache read or page write
-  (`Baked.probes`, the renderer's configuration). The camera's own transport is not refused;
-  neither is a frame without GI or on the OptiX traversal.
+  """Raises while the software GI would bake a frame the transport reaches (`gi_transport`, its
+  cameras' outputs aside) in a way its roots do not trace yet: through a medium that scatters, or
+  across several worlds (the GI's pages and bases per world are not in the transport). It is
+  refused before any bake, cache read or page write (`Baked.probes`, the renderer's
+  configuration, a standalone `update_gi` too). A single world's GI through media that absorb and
+  emit or graphs that continue in the transport bakes there; a frame without GI, on the OptiX
+  traversal or that reaches no transport is not refused.
 
   Raises:
     UnsupportedInputError: naming the instance (or the world), the material (or the world's
       medium), the field and why.
   """
-  if ctx.features.traversal != "software" or not ctx.effective.gi:
+  if not ctx.effective.gi or not gi_transport(ctx):
     return
-  fix = "Fix: RenderSettings(gi=GI(enabled=False)) until the GI bakes run through the transport"
+  found = _scattering(ctx)
+  if found is not None:
+    instance, material, sigma = found
+    raise UnsupportedInputError(
+      instance=instance,
+      material=material,
+      field="sigma_s",
+      message=(
+        f"{instance}: {material!r} scatters (sigma_s ({sigma}) 1/m); the software GI does not trace volume "
+        "scattering yet. Fix: a medium of sigma_s (0, 0, 0), or RenderSettings(gi=GI(enabled=False))"
+      ),
+    )
+  if ctx.nworld <= 1:
+    return
+  fix = f"Fix: one world, or RenderSettings(gi=GI(enabled=False)) until the GI traces {ctx.nworld} worlds' media"
   media = ctx.scene.media
   if media is not None and media.shells.count > 0:
     use = ctx.scene.material_use
@@ -1140,7 +1168,7 @@ def refuse_gi_transport(ctx: FrameContext) -> None:
       field="medium",
       message=(
         f"{instance}: material {material!r} bounds a medium (a closed shell); the software GI does not trace "
-        f"media yet. {fix}"
+        f"media across {ctx.nworld} worlds yet. {fix}"
       ),
     )
   if media is not None and not media.rows.vacuum:
@@ -1148,19 +1176,19 @@ def refuse_gi_transport(ctx: FrameContext) -> None:
       instance="world",
       material="world medium",
       field="world medium",
-      message=f"the world's medium is not vacuum; the software GI does not trace media yet. {fix}",
+      message=f"the world's medium is not vacuum; the software GI does not trace media across {ctx.nworld} worlds yet. {fix}",
     )
-  found = _transport_row(ctx)
-  if found is None:
+  found_row = _transport_row(ctx)
+  if found_row is None:
     return
-  instance, material, leaves, why = found
+  instance, material, leaves, why = found_row
   raise UnsupportedInputError(
     instance=instance,
     material=material,
     field="shader graph",
     message=(
       f"{instance}: the shader graph of material {material!r} ({leaves} leaves) needs a continuation of "
-      f"its own: {why}; the software GI does not trace it yet. {fix}"
+      f"its own: {why}; the software GI does not trace it across {ctx.nworld} worlds yet. {fix}"
     ),
   )
 
