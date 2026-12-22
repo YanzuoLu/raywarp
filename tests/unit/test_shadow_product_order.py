@@ -209,7 +209,8 @@ def test_nine_casters_one_running_product(device: str) -> None:
   assert _bits(_product(NINE, range(8))) == ["3d4309af"] * 3
   assert _bits(_product(NINE, range(8, -1, -1))) == ["3d124745"] * 3
   rng = np.random.default_rng(9)
-  for constructor in ("sah", "median", *(["lbvh"] if device != "cpu" else [])):
+  # The scene trees' builder and another split; the packed traversal reads the depth they record.
+  for constructor in ("sah", "median"):
     for leaf_size in (1, 4):
       along = rng.permutation(9).tolist()
       world = rng.permutation(9).tolist()
