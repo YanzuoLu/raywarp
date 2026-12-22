@@ -48,6 +48,30 @@ def _shared_slots(layout: Layout) -> Ids[int]:
   return ids
 
 
+def check_instance_tables(world_ids: Ids[int], shared_ids: Ids[int], *, ninstance: int, nworld: int, nflexprim: int) -> None:
+  """Raises ValueError unless the trees' instance tables name each original instance at most once
+  between them, all below `ninstance`, and every primitive and per-world table entry has an int32
+  index: what the shadow query's ordered product reads (`cast.make_shadow_cast`)."""
+  for name, ids in (("world tree", world_ids), ("shared tree", shared_ids)):
+    ids = np.asarray(ids, np.int64)
+    bad = ids[(ids < 0) | (ids >= ninstance)]
+    if len(bad):
+      raise ValueError(f"the {name} names instance {int(bad[0])}, outside the scene's {ninstance} instances")
+    values, counts = np.unique(ids, return_counts=True)
+    if (counts > 1).any():
+      raise ValueError(f"the {name} names instance {int(values[counts > 1][0])} {int(counts.max())} times")
+  both = np.intersect1d(np.asarray(world_ids, np.int64), np.asarray(shared_ids, np.int64))
+  if len(both):
+    raise ValueError(f"instance {int(both[0])} is in both the world and the shared tree")
+  limit = 2**31 - 1
+  for name, need in (
+    ("world-tree primitives", nworld * (len(world_ids) + nflexprim)),
+    ("per-world instance entries", nworld * ninstance),
+  ):
+    if need > limit:
+      raise ValueError(f"{nworld} worlds need {need} {name}, above the {limit} an int32 index holds")
+
+
 def _ids_array(ids: Ids[int], device: wp.DeviceLike) -> wp.array[int, [int]]:
   """A device array of `ids` (one dummy 0 when empty: kernels index it only below its length)."""
   return wp.array(ids if len(ids) else np.zeros(1, np.int32), dtype=int, device=device)
@@ -80,6 +104,9 @@ class SceneBvh:
     self.scene = scene
     self.layout = layout
     world_ids = self._world_instances(scene, layout)
+    check_instance_tables(
+      world_ids, layout.shared_ids, ninstance=scene.ninstance, nworld=nworld, nflexprim=scene.deformables.nprim
+    )
     cols = np.asarray(layout.pose_slot, np.int32)[world_ids] if layout.compact else world_ids
     device = scene.device
     self.enabled_ids = _ids_array(world_ids, device)

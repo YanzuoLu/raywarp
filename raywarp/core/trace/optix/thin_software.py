@@ -62,6 +62,7 @@ from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.display import coverage as display_coverage
 from raywarp.core.kernels.display import inline_exposure, store_hdr, write_display
 from raywarp.core.kernels.generic import concrete
+from raywarp.core.kernels.queue_fault import STAGE_SHARED_SHADOW, SoftwareQueueFault
 from raywarp.core.kernels.surface import coat_emission
 from raywarp.core.kernels.wf_common import (
   CAM_DISTORTION,
@@ -562,11 +563,18 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
     stride: int,
   ):
     """Universal software shadow trace (1-to-1 direct, grid-stride thread-safe atomic scatter, or
-    each row's own result in an ordered batch: `weight` x visibility into `weight`)."""
+    each row's own result in an ordered batch: `weight` x visibility into `weight`). A translucent
+    row reports a broken query to its batch's fault record (else the tracer's shared one) as ray
+    `i`."""
+    if wp.static(translucent):
+      if sq.fault.enabled != 0:
+        geo.shadow_fault = sq.fault
     if direct != 0:
       i = start_offset + wp.tid()
       if i >= sq.capacity:
         return
+      if wp.static(translucent):
+        geo.shadow_ray = wp.int64(i)
       r0 = sq.ray0[i]
       max_dist = r0[3]
       if max_dist <= 0.0:
@@ -608,6 +616,8 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
         flags = (wf >> wp.static(FLAG_SHIFT)) & 0xFF
         dst = meta[1]
         direction = unpack_unit(wp.cast(meta[2], wp.uint32))
+        if wp.static(translucent):
+          geo.shadow_ray = wp.int64(i)
         vis = _sw_shadow_eval_vis(geo, worldid, flags, origin, direction, max_dist)
         if (flags & wp.static(SH_FLAG_SOFT)) != 0:
           t_blk = float(-1.0)
@@ -642,9 +652,11 @@ def _build_universal_sw_geo(
   *,
   cull: bool,
   hidden_flex: wp.array[FlexPart, [int]] | None,
+  fault: SoftwareQueueFault,
 ) -> SoftwareGeometry:
   """Builds a `LiveUvSoftwareGeometry` struct with universal `GEO_ALL | high(MAP_LIVE_UV)` bits,
-  runtime `BACKFACE_CULLING` toggle, and optional hidden deformables for `THIN_BAKE_MASK`."""
+  runtime `BACKFACE_CULLING` toggle, optional hidden deformables for `THIN_BAKE_MASK`, and
+  `fault` as the shadow query's record of the batches that bring none of their own."""
   scene = ctx.scene
   flex = scene.deformables
   sw = ctx.software
@@ -693,6 +705,7 @@ def _build_universal_sw_geo(
   geo.mesh_nodes = packed.packed_nodes(sw.mesh_bvh_id)
   geo.flex_prim_flexid = flex.prim_flexid
   geo.flex_prim_edgeid = flex.prim_edgeid
+  geo.shadow_fault = fault.view(STAGE_SHARED_SHADOW)
   return geo
 
 
@@ -707,6 +720,8 @@ class SoftwareThinTracer:
     self._is_cpu = device_caps(device).kind == "cpu"
     self._geo_cache: dict[tuple[bool, bool], tuple[Frame, tuple[object, ...], SoftwareGeometry]] = {}
     self._hidden_flex: tuple[int, wp.array[FlexPart, [int]]] | None = None
+    # The first-fault record of every software queue and shadow query this tracer's renderer runs.
+    self.queue_fault = SoftwareQueueFault(device)
 
   def _get_hidden_flex(self, ctx: FrameContext) -> wp.array[FlexPart, [int]] | None:
     if ctx.scene.deformables.count == 0 or ctx.software.bvh is None:
@@ -734,7 +749,7 @@ class SoftwareThinTracer:
     if cached is not None and cached[1] == key and frame.same(cached[0]):
       return cached[2]
     hidden = self._get_hidden_flex(ctx) if bake else None
-    sw_geo = _build_universal_sw_geo(ctx, frame, cull=cull, hidden_flex=hidden)
+    sw_geo = _build_universal_sw_geo(ctx, frame, cull=cull, hidden_flex=hidden, fault=self.queue_fault)
     self._geo_cache[slot] = (frame, key, sw_geo)
     return sw_geo
 

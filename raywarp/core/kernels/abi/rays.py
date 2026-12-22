@@ -39,6 +39,7 @@ from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.tables import in_table, table_row
 from raywarp.core.kernels.abi.toggles import Toggles
 from raywarp.core.kernels.generic import device_generic, specialize, struct_schema
+from raywarp.core.kernels.queue_fault import QueueFault
 from raywarp.core.shade.materials.material import MaterialTables
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -460,6 +461,11 @@ class SoftwareFields(GeometryFields, Protocol):
   shared_bvh_id: wp.uint64
   shared_root: int
   shared_ids: wp.array1d[int]
+  # Where a translucent shadow ray reports a broken traversal or table (`cast.make_shadow_cast`):
+  # the first-fault record of the queue the ray belongs to and the ray's number there, set by the
+  # kernel that traces it (the frame's struct leaves the record disabled).
+  shadow_fault: QueueFault
+  shadow_ray: wp.int64
 
 
 @struct_schema

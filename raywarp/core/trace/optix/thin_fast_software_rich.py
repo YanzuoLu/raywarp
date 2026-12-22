@@ -51,7 +51,14 @@ from raywarp.core.kernels.abi.toggles import out_on
 from raywarp.core.kernels.display import coverage as display_coverage
 from raywarp.core.kernels.display import inline_exposure, store_hdr, write_display
 from raywarp.core.kernels.generic import concrete
-from raywarp.core.kernels.queue_fault import FAULT_CHAIN, FAULT_REFLECTION, QueueFault, begin_queue_frame, latch_queue_fault
+from raywarp.core.kernels.queue_fault import (
+  FAULT_CHAIN,
+  FAULT_REFLECTION,
+  STAGE_INLINE_BOUNCE,
+  QueueFault,
+  begin_queue_frame,
+  latch_queue_fault,
+)
 from raywarp.core.kernels.surface import coat_emission
 from raywarp.core.kernels.wf_common import (
   AOV_TRANSPARENT_EPS,
@@ -2475,8 +2482,15 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
     use_accum = wp.static(glass) or disp.spp > 1
     pan_len = rq.prim_point.shape[0]
     coat_len = rq.coat_weight.shape[0]
+    if wp.static(glass):
+      # Its shadow rays report a broken query to the queue's fault record, as row `i`.
+      bounce_fault = rq.fault
+      bounce_fault.stage = wp.static(STAGE_INLINE_BOUNCE)
+      geo.shadow_fault = bounce_fault
     i = offset + wp.tid()
     while i < n:
+      if wp.static(glass):
+        geo.shadow_ray = wp.int64(i)
       worldid = rq.worldid[i]
       adr = rq.adr[i]
       cl = rq.cam_lens[i]
@@ -2661,6 +2675,9 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     local = int(slot - chunk_offset)
     rq.first[local] = -1
     samples[local] = wp.vec4(0.0)
+    # Its shadow rays report a broken query to the queue's fault record, as this sample's slot.
+    geo.shadow_fault = rq.fault
+    geo.shadow_ray = slot
     if is_multi:
       worldid, pix, sub, sx, sy = _decode_sample_slot(cams, out, disp, slot, want_rich)
     else:

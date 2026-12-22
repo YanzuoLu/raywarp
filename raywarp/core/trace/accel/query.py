@@ -522,10 +522,10 @@ def make_shadow(
 ):
   """trace_shadow(geo, worldid, origin, direction, max_dist) -> a shadow ray's RGB transmittance
   through translucent casters (0: blocked; culling as the occlusion query: `cull_backfaces`,
-  `two_sided` instances never): the planes (a translucent one multiplies, an opaque one blocks),
-  then one any-hit walk whose translucent candidates multiply theirs in (`cast.make_shadow_cast`),
-  as the OptiX shadow trace does (`trace/optix/device/trace.make_shadow`); `bound`, `world_optics`:
-  as `make_trace`'s."""
+  `two_sided` instances never): the planes in `plane_ids` order (a translucent one multiplies, an
+  opaque one blocks), times the trees' any-hit walk whose translucent casters multiply theirs in by
+  instance id (`cast.make_shadow_cast`), as the OptiX shadow trace passes them
+  (`trace/optix/device/trace.make_shadow`); `bound`, `world_optics`: as `make_trace`'s."""
   cut_away = _cut_away(types, trees, alpha, bound)
   two_sided = two_sided and cull_backfaces
   bvh = _bvh_trees(trees)

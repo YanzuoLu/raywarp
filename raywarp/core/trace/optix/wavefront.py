@@ -29,7 +29,7 @@ import warp as wp
 from raywarp.core.kernels import layer, wf_common, wf_finalize, wf_gi, wf_primary, wf_secondary
 from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_DIRECT, OUT_FIRST, OUT_INDIRECT, OUT_SEG, OUT_SHADOW
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays
-from raywarp.core.kernels.queue_fault import STAGE_AREA, STAGE_LAYER, STAGE_PRIMARY, STAGE_REFLECTION, SoftwareQueueFault
+from raywarp.core.kernels.queue_fault import STAGE_AREA, STAGE_LAYER, STAGE_PRIMARY, STAGE_REFLECTION
 from raywarp.core.kernels.wf_common import (
   SHADOW_COUNT,
   SHADOW_FULL,
@@ -1015,7 +1015,7 @@ class WavefrontRenderer:
     self._k_link_init: wp.Kernel | None = None
     self._k_link_emit: wp.Kernel | None = None
     self._k_link_step: wp.Kernel | None = None
-    self._queue_fault = SoftwareQueueFault(device) if isinstance(tracer, SoftwareThinTracer) else None
+    self._queue_fault = tracer.queue_fault if isinstance(tracer, SoftwareThinTracer) else None
     self._sw_inline_fast = SoftwareInlineFastRenderer(device, fault=self._queue_fault) if self._queue_fault else None
     self._struct_cache: (
       tuple[

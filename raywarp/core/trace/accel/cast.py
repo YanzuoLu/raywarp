@@ -6,6 +6,8 @@ Warp's unordered order and sends each primitive whose leaf box the ray enters to
 pieces of `instances.py`. One node stack is reused across trees (`next_unordered`, nodes read
 through `nodes.py`). Keeping the current child outside that stack fits the depth-32 trees
 Warp's SAH builder can produce; its public query pushes both children and can overflow there.
+`make_shadow_cast` builds the translucent shadow query on the same walk: it multiplies the casters
+in by original instance id, so the product does not depend on the order the trees visit them in.
 
 Vendored from MuJoCo Warp (google-deepmind/mujoco_warp@6c33934b3cc0, `_src/ray.py` `ray_bvh`);
 the per-primitive arithmetic, alpha skip, back-face rule and tie-break are MuJoCo Warp's (hits are
@@ -16,12 +18,27 @@ compact pose slots; two-sided instances; back faces culled inside the mesh queri
 
 from __future__ import annotations
 
+from typing import Final
+
 import warp as wp
 
 from raywarp.core.kernels import native
 from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, casts_shadow, no_hit, world_transmit
+from raywarp.core.kernels.abi.rays import GeometryFields, Hit, Ray, SoftwareFields, casts_shadow, no_hit, world_entry
 from raywarp.core.kernels.generic import device_generic, specialize
+from raywarp.core.kernels.queue_fault import (
+  FAULT_SHADOW_COUNT,
+  FAULT_SHADOW_FACTOR,
+  FAULT_SHADOW_INSTANCE,
+  FAULT_SHADOW_OPTICS,
+  FAULT_SHADOW_PRIMITIVE,
+  FAULT_SHADOW_PRODUCT,
+  FAULT_SHADOW_REPEAT,
+  FAULT_SHADOW_WALK,
+  FAULT_SHADOW_WORLD,
+  QueueFault,
+  latch_shadow_fault,
+)
 from raywarp.core.trace.accel.instances import (
   SHARED_TREE,
   WORLD_TREE,
@@ -32,7 +49,6 @@ from raywarp.core.trace.accel.instances import (
   closer,
   make_candidate,
   make_tree_on,
-  translucent_caster,
   tree_root,
   widen,
 )
@@ -238,8 +254,175 @@ def _stack_cast(candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree
   return cast_ray
 
 
+# Original instance ids a shadow ray keeps per scan of its trees (`make_shadow_cast`): the width of
+# its stash, not a bound on the casters it passes.
+SHADOW_STASH: Final = 4
+# An empty stash entry, above every instance id.
+_EMPTY: Final = 2147483647
+
+
+@wp.struct
+class CasterStash:
+  """One scan's translucent casters above the shadow ray's cursor: the `SHADOW_STASH` smallest
+  original instance ids met, ascending (`_EMPTY` past those met), and how many the scan met.
+
+  The rule every ordinary shadow walk folds its one-off instance transmittances with: scan the
+  trees, keep the smallest ids above the cursor (`keep_caster`), multiply them in id order into the
+  product carried from the scans before (`make_multiply_kept`), and scan again from the last one
+  only while `above` exceeds the stash.
+  """
+
+  id0: int
+  id1: int
+  id2: int
+  id3: int
+  above: wp.int64
+
+
+@wp.func(inline=True)
+def empty_stash() -> CasterStash:
+  """A stash before its scan."""
+  stash = CasterStash()
+  stash.id0 = wp.static(_EMPTY)
+  stash.id1 = wp.static(_EMPTY)
+  stash.id2 = wp.static(_EMPTY)
+  stash.id3 = wp.static(_EMPTY)
+  stash.above = wp.int64(0)
+  return stash
+
+
+@wp.func(inline=True)
+def keep_caster(
+  # Out:
+  stash: wp.ref[CasterStash],
+  # In:
+  gi: int,
+) -> bool:
+  """Counts caster `gi` (above the cursor) and keeps it if it is among the smallest; False: `gi` is
+  kept already (one instance met twice in a scan)."""
+  stash.above += wp.int64(1)
+  if gi <= stash.id3:
+    if gi == stash.id0 or gi == stash.id1 or gi == stash.id2 or gi == stash.id3:
+      return False
+    if gi < stash.id2:
+      stash.id3 = stash.id2
+      if gi < stash.id1:
+        stash.id2 = stash.id1
+        if gi < stash.id0:
+          stash.id1 = stash.id0
+          stash.id0 = gi
+        else:
+          stash.id1 = gi
+      else:
+        stash.id2 = gi
+    else:
+      stash.id3 = gi
+  return True
+
+
 @specialize
-def make_shadow_cast(
+def make_transmit_entry(*, world_optics: bool):
+  """entry(geo, worldid, instance) -> its row of `instance_shadow_transmit` (the world's with
+  `world_optics`, `trace.world_entry`)."""
+
+  @wp.func(inline=True)
+  @device_generic
+  def transmit_entry[G: GeometryFields](
+    # In:
+    geo: G,
+    worldid: int,
+    gi: int,
+  ) -> int:
+    """Instance gi's row of `instance_shadow_transmit`."""
+    if wp.static(world_optics):
+      return world_entry(geo.instance_type.shape[0], worldid, gi)
+    return gi
+
+  return transmit_entry
+
+
+@specialize
+def make_multiply_kept(*, world_optics: bool):
+  """multiply_kept(geo, worldid, t, stash) -> `t` times the kept casters' transmittances in id
+  order, rounded to f32 after each (`CasterStash`; rows checked by the scan that kept them)."""
+  transmit_entry = make_transmit_entry(world_optics=world_optics)
+
+  @wp.func(inline=True)
+  @device_generic
+  def multiply_kept[G: GeometryFields](
+    # In:
+    geo: G,
+    worldid: int,
+    t: wp.vec3,
+    stash: CasterStash,
+  ) -> wp.vec3:
+    """The running product times this scan's kept casters."""
+    p = t
+    if stash.above > wp.int64(0):
+      p = wp.cw_mul(p, geo.instance_shadow_transmit[transmit_entry(geo, worldid, stash.id0)])
+    if stash.above > wp.int64(1):
+      p = wp.cw_mul(p, geo.instance_shadow_transmit[transmit_entry(geo, worldid, stash.id1)])
+    if stash.above > wp.int64(2):
+      p = wp.cw_mul(p, geo.instance_shadow_transmit[transmit_entry(geo, worldid, stash.id2)])
+    if stash.above > wp.int64(3):
+      p = wp.cw_mul(p, geo.instance_shadow_transmit[transmit_entry(geo, worldid, stash.id3)])
+    return p
+
+  return multiply_kept
+
+
+@wp.func
+def rejected(
+  # In:
+  fault: QueueFault,
+  kind: int,
+  worldid: int,
+  ray: wp.int64,
+  scan: int,
+  cursor: int,
+  gi: int,
+  value: wp.int64,
+  limit: wp.int64,
+) -> wp.vec3:
+  """0, the transmittance of a shadow ray whose query broke, after recording the fault
+  (`queue_fault.latch_shadow_fault`)."""
+  latch_shadow_fault(fault, kind, worldid, ray, scan, cursor, gi, value, limit)
+  return wp.vec3(0.0)
+
+
+@wp.func(inline=True)
+@device_generic
+def primitive_instance[G: SoftwareFields](
+  # In:
+  geo: G,
+  worldid: int,
+  tree: int,
+  prim: int,
+) -> tuple[int, int, int, int]:
+  """(fault kind (0: none), original instance id (-1: a deformable primitive), offending value,
+  its bound) of BVH primitive `prim` of `tree`, checked before any table is read with it."""
+  gi = int(-1)
+  if tree == SHARED_TREE:
+    if prim < 0 or prim >= geo.shared_ids.shape[0]:
+      return wp.static(FAULT_SHADOW_PRIMITIVE), -1, prim, geo.shared_ids.shape[0]
+    gi = geo.shared_ids[prim]
+  else:
+    group = geo.bvh_ninstance + geo.bvh_nflexprim
+    local = prim - worldid * group
+    if local < 0 or local >= group:
+      return wp.static(FAULT_SHADOW_PRIMITIVE), -1, prim, group
+    if local >= geo.bvh_ninstance:
+      return 0, -1, 0, 0
+    if local >= geo.enabled_instance_ids.shape[0]:
+      return wp.static(FAULT_SHADOW_PRIMITIVE), -1, prim, geo.enabled_instance_ids.shape[0]
+    gi = geo.enabled_instance_ids[local]
+  if gi < 0 or gi >= geo.instance_type.shape[0]:
+    return wp.static(FAULT_SHADOW_INSTANCE), gi, gi, geo.instance_type.shape[0]
+  return 0, gi, 0, 0
+
+
+@specialize
+def make_shadow_cast(  # noqa: C901, PLR0915 (one checked walk per scan)
   *,
   types: tuple[int, ...],
   trees: BvhTrees,
@@ -250,10 +433,18 @@ def make_shadow_cast(
   switch_translucent: bool = False,
 ):
   """cast_shadow(geo, worldid, ray) -> RGB transmittance: the any-hit walk of `make_cast_ray`
-  whose translucent candidates (`instances.translucent_caster`) multiply their shadow transmittance
-  in and are passed (each instance is one BVH primitive: met once per walk), an opaque one ending
-  it with 0 (the OptiX shadow trace's any-hit rule, `trace/optix/device/trace.make_shadow`);
-  `bound`, `world_optics` (the world's transmittance, `trace.world_entry`): as `make_cast_ray`'s."""
+  whose translucent casters (`instances.translucent_caster`) pass the ray, multiplied in by their
+  original instance id, smallest first, whatever order the trees hand them out in; an opaque one
+  (or a deformable) ends it with 0 (the OptiX shadow trace's any-hit rule,
+  `trace/optix/device/trace.make_shadow`); `bound`, `world_optics` (the world's transmittance,
+  `trace.world_entry`): as `make_cast_ray`'s.
+
+  Each scan walks every tree of the world with the same ray and bounds and folds the casters above
+  the cursor by the `CasterStash` rule; only a ray passing more casters than the stash scans again,
+  past the ones already in. The first scan also returns 0 at the first blocker and counts the
+  casters; each later scan must find exactly the ones left. A broken table or traversal is recorded
+  in `geo.shadow_fault` (`queue_fault.latch_shadow_fault`) and gives 0.
+  """
   world_tree, shared_tree = trees[0], trees[1]
   candidate = make_candidate(
     types=types,
@@ -267,10 +458,12 @@ def make_shadow_cast(
   ntree = int(world_tree) + int(shared_tree)
   first_tree = SHARED_TREE if shared_tree else WORLD_TREE
   tree_on = make_tree_on(bound=bound)
+  transmit_entry = make_transmit_entry(world_optics=world_optics)
+  multiply_kept = make_multiply_kept(world_optics=world_optics)
 
   @wp.func
   @device_generic
-  def cast_shadow[G: SoftwareFields](
+  def cast_shadow[G: SoftwareFields](  # noqa: C901, PLR0915 (one checked walk per scan)
     # In:
     geo: G,
     worldid: int,
@@ -279,43 +472,88 @@ def make_shadow_cast(
     """Transmittance of `ray` through this world's trees (see `make_shadow_cast`)."""
     t = wp.vec3(1.0)
     if wp.static(ntree > 0):
+      fault = geo.shadow_fault
+      ray_id = geo.shadow_ray
+      nworld = geo.group_root.shape[0]
+      ninstance = geo.instance_type.shape[0]
+      nrow = geo.instance_shadow_transmit.shape[0]
       rcp_dir = reciprocal(ray.direction)
+      cut = widen(ray.max_dist)
       walk = Walk()
       s = WalkStack()
-      k = int(0)
-      while k < wp.static(ntree):
-        tree = wp.where(k == 0, wp.static(first_tree), WORLD_TREE)
-        k += 1
-        if not tree_on(geo, tree):
-          continue
-        tree_id, halves, root = tree_root(geo, worldid, tree)
-        start_unordered(walk, s, tree_id, halves, root, ray.origin, rcp_dir, widen(ray.max_dist))
-        prim = int(-1)
-        while True:
-          prim = next_unordered(walk, s, ray.origin, rcp_dir, widen(ray.max_dist))
-          if prim < 0:
-            break
-          hit = candidate(geo, worldid, tree, prim, ray, ray.max_dist)
-          if hit.dist >= 0.0 and hit.dist < ray.max_dist and casts_shadow(geo, hit.instance_id):
-            if wp.static(switch_translucent):
-              if (geo.rt.flags & wp.static(toggles.TRANSLUCENT_SHADOWS)) == 0:
+      cursor = int(-1)
+      scan = int(0)
+      left = wp.int64(0)
+      while True:
+        stash = empty_stash()
+        k = int(0)
+        while k < wp.static(ntree):
+          tree = wp.where(k == 0, wp.static(first_tree), WORLD_TREE)
+          k += 1
+          if not tree_on(geo, tree):
+            continue
+          if worldid < 0 or worldid >= nworld:
+            return rejected(
+              fault, wp.static(FAULT_SHADOW_WORLD), worldid, ray_id, scan, cursor, -1, wp.int64(worldid), wp.int64(nworld)
+            )
+          tree_id, halves, root = tree_root(geo, worldid, tree)
+          start_unordered(walk, s, tree_id, halves, root, ray.origin, rcp_dir, cut)
+          prim = int(-1)
+          while True:
+            prim = next_unordered(walk, s, ray.origin, rcp_dir, cut)
+            if prim < 0:
+              break
+            bad, gi, value, limit = primitive_instance(geo, worldid, tree, prim)
+            if bad != 0:
+              return rejected(fault, bad, worldid, ray_id, scan, cursor, gi, wp.int64(value), wp.int64(limit))
+            # A later scan only looks for the casters above the cursor (blockers ended the first).
+            if scan > 0 and gi <= cursor:
+              continue
+            hit = candidate(geo, worldid, tree, prim, ray, ray.max_dist)
+            if hit.dist < 0.0 or hit.dist >= ray.max_dist or not casts_shadow(geo, hit.instance_id):
+              continue
+            if scan == 0:
+              if wp.static(switch_translucent):
+                if (geo.rt.flags & wp.static(toggles.TRANSLUCENT_SHADOWS)) == 0:
+                  return wp.vec3(0.0)
+              if hit.instance_id < 0:
                 return wp.vec3(0.0)
-            if wp.static(world_optics):
-              # The world's transmittance read once (the per-instance form's two reads measured
-              # slower with per-world entries on A100).
-              passed = wp.vec3(0.0)
-              if hit.instance_id >= 0:
-                passed = world_transmit(geo, worldid, hit.instance_id)
-              if wp.max(passed[0], wp.max(passed[1], passed[2])) <= 0.0:
+              entry = transmit_entry(geo, worldid, gi)
+              if entry >= nrow:
+                return rejected(
+                  fault, wp.static(FAULT_SHADOW_OPTICS), worldid, ray_id, scan, cursor, gi, wp.int64(entry), wp.int64(nrow)
+                )
+              factor = geo.instance_shadow_transmit[entry]
+              for c in range(3):
+                if not wp.isfinite(factor[c]):
+                  bits = wp.int64(wp.cast(factor[c], wp.int32))
+                  return rejected(fault, wp.static(FAULT_SHADOW_FACTOR), worldid, ray_id, scan, cursor, gi, bits, wp.int64(c))
+              if wp.max(factor[0], wp.max(factor[1], factor[2])) <= 0.0:
                 return wp.vec3(0.0)
-              t = wp.cw_mul(t, passed)
-            else:
-              pass_through = False
-              if hit.instance_id >= 0:
-                pass_through = translucent_caster(geo, hit.instance_id)
-              if not pass_through:
-                return wp.vec3(0.0)
-              t = wp.cw_mul(t, geo.instance_shadow_transmit[hit.instance_id])
+            if not keep_caster(stash, gi):
+              return rejected(
+                fault, wp.static(FAULT_SHADOW_REPEAT), worldid, ray_id, scan, cursor, gi, wp.int64(gi), wp.int64(-1)
+              )
+        if walk.drops != 0:
+          return rejected(
+            fault, wp.static(FAULT_SHADOW_WALK), worldid, ray_id, scan, cursor, -1, wp.int64(walk.drops), wp.int64(0)
+          )
+        if scan == 0:
+          left = stash.above
+          if left > wp.int64(ninstance):
+            return rejected(fault, wp.static(FAULT_SHADOW_COUNT), worldid, ray_id, scan, cursor, -1, left, wp.int64(ninstance))
+        elif stash.above != left or stash.above == wp.int64(0):
+          return rejected(fault, wp.static(FAULT_SHADOW_COUNT), worldid, ray_id, scan, cursor, stash.id0, stash.above, left)
+        t = multiply_kept(geo, worldid, t, stash)
+        if stash.above <= wp.int64(wp.static(SHADOW_STASH)):
+          break
+        left = stash.above - wp.int64(wp.static(SHADOW_STASH))
+        cursor = stash.id3
+        scan += 1
+      for c in range(3):
+        if not wp.isfinite(t[c]):
+          bits = wp.int64(wp.cast(t[c], wp.int32))
+          return rejected(fault, wp.static(FAULT_SHADOW_PRODUCT), worldid, ray_id, scan, cursor, -1, bits, wp.int64(c))
     return t
 
   return cast_shadow
