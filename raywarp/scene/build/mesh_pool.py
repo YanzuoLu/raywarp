@@ -9,6 +9,7 @@ from typing import Final, TypedDict, final
 import numpy as np
 import numpy.typing as npt
 
+from raywarp.scene.model.mesh_update import MeshUpdate
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.tables import Meshes
 from raywarp.scene.model.types import NO_MESH, Array, Column, MeshId, Rows
@@ -300,8 +301,44 @@ class MeshPool:
     self._keys[key] = tuple(ids)
     return ids
 
-  def _append(self, mesh: _Mesh) -> list[MeshId]:
-    """Appends a new mesh's pools and one row per non-empty part; returns the part ids."""
+  def add_dynamic(self, update: MeshUpdate, part: Column[np.int32], nparts: int) -> list[MeshId]:
+    """Adds the first frame of a writable mesh (`mesh_update`): one row per part, an empty part
+    included, never deduplicated (another asset of equal content keeps its own rows).
+
+    `part`: (T,) the part of each triangle. The parts share the vertex range and the corner pools
+    (in the update's triangle order); each part's triangles keep that order. A corner attribute the
+    update gives for no triangle still gets one pool row, so the attribute counts as present.
+    """
+    order = np.argsort(part, kind="stable")
+    tris = np.ascontiguousarray(update.triangles if update.triangles is not None else np.zeros((0, 3), np.int32))
+    corners = np.arange(3 * len(tris), dtype=np.int32).reshape(-1, 3)[order]
+    fills = {"normals": 0.0, "uv0": 0.0, "uv1": 0.0, "colors": 1.0}
+
+    def corner(name: str, width: int) -> Corner:
+      """The attribute's pool (one placeholder row without corners) and its corner indices."""
+      values = getattr(update, name)
+      if values is None:
+        return None, None
+      rows = np.ascontiguousarray(values.reshape(-1, width), np.float32)
+      return (rows if len(rows) else np.full((1, width), fills[name], np.float32)), corners
+
+    counts = np.bincount(part, minlength=nparts).astype(np.int64)
+    mesh = _Mesh(
+      points=np.ascontiguousarray(update.positions, np.float32),
+      tris=tris[order],
+      normals=corner("normals", 3),
+      uvs=corner("uv0", 2),
+      uvs1=corner("uv1", 2),
+      colors=corner("colors", 4),
+      tangents=(None, None),
+      tangents1=(None, None),
+      counts=counts,
+    )
+    return self._append(mesh, keep_empty=True)
+
+  def _append(self, mesh: _Mesh, *, keep_empty: bool = False) -> list[MeshId]:
+    """Appends a new mesh's pools and one row per non-empty part (`keep_empty`: per part); returns
+    the part ids."""
     sizes, chunks = self._sizes, self._chunks
     v0, t0, n0, c0, u0 = sizes["points"], sizes["tris"], sizes["normals"], sizes["colors"], sizes["uvs"]
     g0 = sizes["tangents"]
@@ -331,7 +368,7 @@ class MeshPool:
     ids: list[MeshId] = []
     start = t0
     for count in mesh.counts.tolist():
-      if count == 0:
+      if count == 0 and not keep_empty:
         ids.append(NO_MESH)
         continue
       ids.append(MeshId(len(self._rows)))

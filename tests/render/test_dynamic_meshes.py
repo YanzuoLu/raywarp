@@ -1,0 +1,403 @@
+"""Writable meshes (`scene/model/mesh_update.py`, `core/pipeline/gpu_scene/dynamic_meshes.py`):
+declaration, upload layout, the registry's updates, capacities and lease, and renders against a
+static scene of the same geometry built from scratch."""
+
+from __future__ import annotations
+
+import dataclasses
+
+import numpy as np
+import pytest
+import warp as wp
+
+import raywarp as rw
+from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes
+from raywarp.core.pipeline.platform.device import host_copy
+from raywarp.scene.model.mesh_update import MeshCapacity, MeshPeak, MeshUpdate
+
+_DEVICES = ["cpu", *(["cuda:0"] if wp.is_cuda_available() else [])]
+
+# A 2 x 2 quad grid at z = 0 (9 vertices, 8 triangles: two per quad, quads 0 and 2 of material A).
+_GRID = np.array([[x - 1.0, y - 1.0, 0.0] for y in range(3) for x in range(3)], np.float32)
+_TRIS = np.array([[0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4], [3, 4, 7], [3, 7, 6], [4, 5, 8], [4, 8, 7]], np.int32)
+_SECOND = np.array([0, 0, 1, 1, 0, 0, 1, 1], np.int32)  # sub-slot of each triangle
+_NORMALS = np.tile(np.array([0.0, 0.0, 1.0], np.float32), (8, 3, 1))
+_UV = _GRID[_TRIS][..., :2] * 0.5 + 0.5
+_MIRROR = np.c_[np.diag([0.5, 0.5, -0.5]), [0.6, 0.6, 0.5]]  # a scaled mirror: a copy of its own
+_IDENTITY = np.c_[np.eye(3), np.zeros(3)]
+
+
+def _materials(b: rw.SceneBuilder) -> tuple[int, int]:
+  """Two materials (red, green)."""
+  return b.add_material(rw.Material(base_color=(1, 0, 0))), b.add_material(rw.Material(base_color=(0, 1, 0)))
+
+
+def _update(
+  asset: int, points: np.ndarray, tris: np.ndarray | None = None, part: np.ndarray | None = None, **corners: np.ndarray
+) -> MeshUpdate:
+  """A MeshUpdate of the two-material assets (`part`: sub-slot 0 / 1 of each triangle)."""
+  material = None if part is None else np.asarray(part, np.int32)
+  return MeshUpdate(asset, points, triangles=tris, material=material, **corners)
+
+
+_CAPACITY = MeshCapacity(32, (24, 24))
+
+
+def _scene(
+  *, capacity: MeshCapacity | None = _CAPACITY, xforms: tuple[np.ndarray, ...] = (_IDENTITY,), assets: int = 1
+) -> rw.Scene:
+  """A static triangle, then `assets` writable grids of two materials, one instance per sub-slot
+  and transform (named `d<asset>_m<material>` as an environment would)."""
+  b = rw.SceneBuilder()
+  ma, mb = _materials(b)
+  floor = b.add_mesh(np.array([[-3, -3, -1], [3, -3, -1], [0, 3, -1]], np.float32), np.array([[0, 1, 2]], np.int32))
+  b.add_instance("mesh", mesh=floor, material=ma, path="floor")
+  for a in range(assets):
+    ids = b.add_dynamic_mesh(a, _update(a, _GRID, _TRIS, _SECOND), materials=[ma, mb], capacity=capacity)
+    for k, xf in enumerate(xforms):
+      for m, mesh in ids.items():
+        b.add_instance("mesh", mesh=mesh, material=m, xform=xf, path=f"d{a}{k}_m{m}")
+  return b.build()
+
+
+def _static(
+  geometry: list[tuple[np.ndarray, np.ndarray, np.ndarray]], *, xforms: tuple[np.ndarray, ...] = (_IDENTITY,)
+) -> rw.Scene:
+  """The scene `_scene` shows after updates to `geometry` (per asset: points, triangles, sub-slot
+  of each), built from scratch (no instance for an empty sub-slot)."""
+  b = rw.SceneBuilder()
+  ma, mb = _materials(b)
+  floor = b.add_mesh(np.array([[-3, -3, -1], [3, -3, -1], [0, 3, -1]], np.float32), np.array([[0, 1, 2]], np.int32))
+  b.add_instance("mesh", mesh=floor, material=ma, path="floor")
+  for a, (points, tris, part) in enumerate(geometry):
+    for k, xf in enumerate(xforms):
+      for j, m in enumerate((ma, mb)):
+        sel = tris[part == j]
+        if len(sel):
+          b.add_instance("mesh", mesh=b.add_mesh(points, sel), material=m, xform=xf, path=f"d{a}{k}_m{m}")
+  return b.build()
+
+
+def _registry(gpu: rw.GpuScene, **kwargs: object) -> DynamicMeshes:
+  """A registry of `gpu`'s writable meshes (as a Renderer makes it)."""
+  mesh = np.asarray(host_copy(gpu.tables["instance.mesh"])).reshape(-1)[: gpu.ninstance]
+  args = {"budget": None, "peak": None, **kwargs}
+  return DynamicMeshes(gpu.meshes, mesh_instances=gpu.mesh_instances, material_uv=gpu.material_uv, instance_mesh=mesh, **args)  # type: ignore[arg-type]
+
+
+# Declaration --------------------------------------------------------------------------------------
+
+
+def test_mesh_update_converts_and_checks():
+  u = MeshUpdate(3, _GRID.astype(np.float64), triangles=_TRIS.astype(np.int64), colors=np.ones((8, 3, 3)))
+  assert u.positions.dtype == np.dtype("<f4") and u.triangles is not None and u.triangles.dtype == np.dtype("<i4")
+  assert u.colors is not None and u.colors.shape == (8, 3, 4) and np.all(u.colors[..., 3] == 1.0)
+  with pytest.raises(ValueError, match="indices must be in"):
+    MeshUpdate(0, _GRID[:4], triangles=_TRIS)
+  with pytest.raises(ValueError, match="expected shape"):
+    MeshUpdate(0, _GRID, triangles=_TRIS, normals=np.zeros((7, 3, 3)))
+  with pytest.raises(ValueError, match="NaN"):
+    MeshUpdate(0, np.full((1, 3), np.nan))
+  with pytest.raises(ValueError, match="nonnegative"):
+    MeshPeak(1, 1, 1, 1, 1, -1)
+
+
+def test_add_dynamic_mesh_keeps_one_row_per_material_and_the_order():
+  b = rw.SceneBuilder()
+  ma, mb = _materials(b)
+  mc = b.add_material(rw.Material())
+  ids = b.add_dynamic_mesh(5, _update(5, _GRID, _TRIS, np.where(_SECOND == 1, mb, ma)), materials=[ma, mb, mc])
+  assert list(ids) == [ma, mb, mc] and len(set(ids.values())) == 3  # the empty sub-slot has its row
+  with pytest.raises(ValueError, match="declared once"):
+    b.add_dynamic_mesh(5, _update(5, _GRID, _TRIS, np.where(_SECOND == 1, mb, ma)), materials=[ma, mb])
+  with pytest.raises(ValueError, match="hold the initial"):
+    b.add_dynamic_mesh(
+      6, _update(6, _GRID, _TRIS, np.where(_SECOND == 1, mb, ma)), materials=[ma, mb], capacity=MeshCapacity(4, (8, 8))
+    )
+  host = b.build()
+  hm = host.meshes
+  rows = [int(hm.tri_num[ids[m]]) for m in (ma, mb, mc)]
+  assert rows == [4, 4, 0]
+
+
+# Upload layout ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_upload_places_the_writable_segments_after_the_static_rows(device):
+  gpu = rw.upload(_scene(xforms=(_IDENTITY, _MIRROR)), device)
+  writable = gpu.meshes.writable
+  assert writable is not None
+  (asset,) = writable.assets
+  assert len(asset.copies) == 2 and asset.copies[1].mirrored
+  assert writable.tail == {"vert": 3, "face": 1, "normal": 0, "uv": 0, "color": 0}
+  vertadr, faceadr = host_copy(gpu.meshes.vertadr), host_copy(gpu.meshes.faceadr)
+  first, mirrored = asset.copies
+  assert [int(faceadr[m]) for m in first.rows] == [1, 25] and int(vertadr[first.rows[0]]) == 3
+  vert = host_copy(gpu.meshes.vert)
+  copy = vert[int(vertadr[mirrored.rows[0]]) :][:9]
+  np.testing.assert_allclose(copy, _GRID @ mirrored.shape.T.astype(np.float32), rtol=1e-6)
+  face = host_copy(gpu.meshes.face)
+  own = face[int(faceadr[first.rows[0]]) :][:4]
+  flipped = face[int(faceadr[mirrored.rows[0]]) :][:4]
+  np.testing.assert_array_equal(flipped, own[:, [0, 2, 1]])  # the mirror's winding reversed
+
+
+# Registry -----------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_moving_points_refits_and_swapping_a_diagonal_rebuilds_its_sub_slot_only(device):
+  gpu = rw.upload(_scene(), device)
+  reg = _registry(gpu)
+  try:
+    built = reg.stats["builds"]
+    for f in range(3):
+      reg.update([_update(0, _GRID + np.array([0.0, 0.0, 0.1 * f], np.float32))], frame=f, sample=0)
+    assert reg.stats["builds"] == built and reg.stats["refits"] == 2 * 2  # two changed frames, two sub-slots
+    gens = [s.generation for s in reg._slots]  # noqa: SLF001
+    swapped = _TRIS.copy()
+    swapped[0], swapped[1] = [0, 1, 3], [1, 4, 3]  # quad 0 (sub-slot 0) cut along its other diagonal
+    relaid, dirty = reg.update([_update(0, _GRID, swapped, _SECOND)], frame=3, sample=0)
+    assert not relaid and dirty
+    assert [s.generation - g for s, g in zip(reg._slots, gens, strict=True)] == [1, 0]  # noqa: SLF001
+    face = host_copy(gpu.meshes.face)
+    fb = int(host_copy(gpu.meshes.faceadr)[reg._slots[0].row])  # noqa: SLF001
+    np.testing.assert_array_equal(face[fb : fb + 4], swapped[_SECOND == 0])
+  finally:
+    reg.close()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_capacity_beyond_its_declaration_fails_before_writing(device):
+  gpu = rw.upload(_scene(capacity=MeshCapacity(9, (4, 4))), device)
+  reg = _registry(gpu)
+  try:
+    before = host_copy(gpu.meshes.vert).copy()
+    more = np.concatenate([_TRIS, [[0, 2, 8]]])
+    with pytest.raises(
+      ValueError, match=r"frame 7, sample 2: asset 0 triangles of material 1: declared capacity 4, the update gives 5"
+    ):
+      reg.update([_update(0, _GRID + 1.0, more, np.r_[_SECOND, 1])], frame=7, sample=2)
+    np.testing.assert_array_equal(host_copy(gpu.meshes.vert), before)
+  finally:
+    reg.close()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_undeclared_slots_grow_by_half_and_keep_their_geometry(device):
+  gpu = rw.upload(_scene(capacity=None), device)
+  reg = _registry(gpu)
+  try:
+    assert reg.mode == "grow"
+    rng = np.random.default_rng(0)
+    for frame, ntri in enumerate((10, 30, 30, 100_000 // 50)):
+      points = rng.random((ntri + 2, 3)).astype(np.float32)
+      tris = rng.integers(0, ntri + 2, (ntri, 3)).astype(np.int32)
+      part = (np.arange(ntri) % 2).astype(np.int32)
+      before = reg._layout.fcap.copy()  # noqa: SLF001
+      relaid, _ = reg.update([_update(0, points, tris, part)], frame=frame, sample=0)
+      fcap = reg._layout.fcap  # noqa: SLF001
+      counts = np.bincount(part, minlength=2)
+      assert np.all(fcap >= counts) and relaid == bool(np.any(counts > before))
+      if relaid:
+        assert np.all(fcap == np.where(counts > before, np.maximum(counts, np.ceil(1.5 * before)), before))
+      vb = int(host_copy(gpu.meshes.vertadr)[reg._slots[0].row])  # noqa: SLF001
+      np.testing.assert_array_equal(host_copy(gpu.meshes.vert)[vb : vb + len(points)], points)
+  finally:
+    reg.close()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_tangents_and_growth_without_static_corner_values(device):
+  # The scene's only mesh is writable: the tables keep no static normal rows.
+  b = rw.SceneBuilder()
+  ma, mb = _materials(b)
+  ids = b.add_dynamic_mesh(0, _update(0, _GRID, _TRIS, _SECOND, normals=_NORMALS, uv0=_UV), materials=[ma, mb])
+  for m, mesh in ids.items():
+    b.add_instance("mesh", mesh=mesh, material=m, path=f"d00_m{m}")
+  gpu = rw.upload(b.build(), device)
+  reg = _registry(gpu)
+  try:
+    # A Renderer's table without anisotropic materials is empty.
+    tangents = reg.bind_tangents(wp.zeros(0, dtype=wp.uint32, device=device))
+    assert tangents.shape[0] == gpu.meshes.normal.shape[0]
+    tris = np.concatenate([_TRIS, _TRIS[:, ::-1]])
+    part = np.r_[_SECOND, _SECOND]
+    normals, uv = np.concatenate([_NORMALS, -_NORMALS]), np.concatenate([_UV, _UV[:, ::-1]])
+    relaid, _ = reg.update([_update(0, _GRID, tris, part, normals=normals, uv0=uv)], frame=1, sample=0)
+    assert relaid and reg.bind_tangents(tangents).shape[0] == gpu.meshes.normal.shape[0]
+  finally:
+    reg.close()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_compact_mode_packs_to_the_peak_and_never_grows(device):
+  gpu = rw.upload(_scene(capacity=MeshCapacity(1000, (1000, 1000)), assets=2), device)
+  with pytest.raises(ValueError, match="dynamic_mesh_peak"):
+    _registry(gpu, budget=200_000)
+  peak = MeshPeak(vertices=18, triangles=17, normal_corners=0, uv0_corners=0, uv1_corners=0, color_corners=0)
+  reg = _registry(gpu, budget=200_000, peak=peak)
+  try:
+    assert reg.mode == "compact"
+    size = gpu.meshes.vert.shape[0]
+    # A and B take turns at the peak: each frame packed again in pools of the peak's size.
+    for frame in range(4):
+      big, small = (0, 1) if frame % 2 else (1, 0)
+      more = np.concatenate([_TRIS, [[0, 2, 8]]])
+      reg.update([_update(big, _GRID, more, np.r_[_SECOND, 0]), _update(small, _GRID, _TRIS, _SECOND)], frame=frame, sample=0)
+      assert gpu.meshes.vert.shape[0] == size
+    with pytest.raises(ValueError, match=r"MeshPeak.triangles: declared 17, the writable meshes hold 18"):
+      reg.update([_update(1, _GRID, np.concatenate([_TRIS, [[0, 2, 8]]]), np.r_[_SECOND, 0])], frame=9, sample=1)
+    with pytest.raises(ValueError, match="compact pools"):
+      _registry(rw.upload(_scene(capacity=MeshCapacity(1000, (1000, 1000)), assets=2), device), budget=1000, peak=peak)
+  finally:
+    reg.close()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_one_writer_per_scene(device):
+  gpu = rw.upload(_scene(), device)
+  first = _registry(gpu)
+  with pytest.raises(ValueError, match="another open Renderer"):
+    _registry(gpu)
+  other = _registry(rw.upload(_scene(), device))  # an independent upload has its own pools
+  other.close()
+  first.close()
+  _registry(gpu).close()  # free again once closed
+
+
+# Renders against a static rebuild -----------------------------------------------------------------
+
+_OUTPUTS = ("depth", "seg", "normal")
+
+
+def _renderer(gpu: rw.GpuScene) -> rw.Renderer:
+  """A small depth / seg / normal renderer looking down at the grids."""
+  settings = rw.RenderSettings(
+    outputs=rw.Outputs.of(*_OUTPUTS),
+    performance=rw.settings.Performance(traversal="software"),
+    environment=rw.settings.Environment(enabled=False),
+    gi=rw.settings.GI(enabled=False),
+  )
+  r = rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(48, 32), settings=settings)
+  r.camera_pose.assign(np.array([[[0.3, 0.2, 4.0, 0.0, 0.0, 0.0, 1.0]]], np.float32))
+  return r
+
+
+def _frame(r: rw.Renderer) -> dict[str, np.ndarray]:
+  """One render's outputs, seg as instance paths."""
+  r.render()
+  out = {name: getattr(r.outputs, name).numpy().copy() for name in _OUTPUTS}
+  names = r.scene.instance_names
+  out["seg"] = np.vectorize(lambda i: names[i] if i >= 0 else "")(out["seg"])
+  return out
+
+
+def _assert_same(got: dict[str, np.ndarray], want: dict[str, np.ndarray], what: str) -> None:
+  """Equal hits (seg), depth and normals."""
+  np.testing.assert_array_equal(got["seg"], want["seg"], err_msg=what)
+  hit = want["seg"] != ""
+  np.testing.assert_allclose(got["depth"][hit], want["depth"][hit], rtol=1e-5, atol=1e-5, err_msg=what)
+  np.testing.assert_allclose(got["normal"][hit], want["normal"][hit], atol=1e-3, err_msg=what)
+
+
+def _check(
+  frames: list[tuple[int, list[MeshUpdate], list[tuple[np.ndarray, np.ndarray, np.ndarray]]]], device: str, **scene: object
+) -> None:
+  """Renders each frame's updates and the static scene of the geometry they leave; equal."""
+  xforms = scene.get("xforms", (_IDENTITY,))
+  r = _renderer(rw.upload(_scene(**scene), device))  # type: ignore[arg-type]
+  try:
+    for frame, updates, geometry in frames:
+      r.update_meshes(updates, frame=frame)
+      ref = _renderer(rw.upload(_static(geometry, xforms=xforms), device))  # type: ignore[arg-type]
+      try:
+        _assert_same(_frame(r), _frame(ref), f"frame {frame}")
+      finally:
+        ref.close()
+  finally:
+    r.close()
+
+
+@pytest.mark.slow  # CPU kernels for two scenes (~1 min)
+@pytest.mark.parametrize("device", _DEVICES)
+def test_renders_match_a_static_rebuild(device):
+  raised = _GRID.copy()
+  raised[4, 2] = 0.6
+  swapped = _TRIS.copy()
+  swapped[0], swapped[1] = [0, 1, 3], [1, 4, 3]
+  grown = np.concatenate([raised * 1.7, [[0.0, 0.0, 1.2]]]).astype(np.float32)
+  extra = np.concatenate([swapped, [[0, 1, 9]]]).astype(np.int32)
+  frames = [
+    (1, [_update(0, raised)], [(raised, _TRIS, _SECOND)]),  # deformed
+    (2, [_update(0, raised, swapped, _SECOND)], [(raised, swapped, _SECOND)]),  # a diagonal swapped
+    (3, [_update(0, raised, swapped, 1 - _SECOND)], [(raised, swapped, 1 - _SECOND)]),  # materials swapped
+    (9, [_update(0, grown, extra, np.r_[_SECOND, 1])], [(grown, extra, np.r_[_SECOND, 1])]),  # beyond its box, out of order
+    (
+      4,
+      [_update(0, np.zeros((0, 3)), np.zeros((0, 3), np.int32), np.zeros(0))],
+      [(np.zeros((0, 3), np.float32), np.zeros((0, 3), np.int32), np.zeros(0, np.int32))],
+    ),
+    (5, [_update(0, raised, swapped, _SECOND)], [(raised, swapped, _SECOND)]),  # back from empty
+  ]
+  _check(frames, device, xforms=(_IDENTITY, _MIRROR))
+
+
+@pytest.mark.slow  # CPU kernels (~1 min)
+@pytest.mark.parametrize("device", _DEVICES)
+def test_assets_of_equal_content_keep_their_own_slots(device):
+  moved = _GRID + np.array([0.0, 0.0, 0.4], np.float32)
+  frames = [(1, [_update(1, moved)], [(_GRID, _TRIS, _SECOND), (moved, _TRIS, _SECOND)])]
+  _check(frames, device, assets=2)
+
+
+@pytest.mark.slow  # CPU kernels for three renderers (~1 min)
+@pytest.mark.parametrize("device", _DEVICES)
+def test_register_mesh_adds_an_asset_and_keeps_the_geometry(device):
+  gpu = rw.upload(_scene(), device)
+  r = _renderer(gpu)
+  try:
+    raised = _GRID + np.array([0.0, 0.0, 0.3], np.float32)
+    r.update_meshes([_update(0, raised)], frame=1)
+    ids = r.register_mesh(_update(7, _GRID * 0.4, _TRIS, None), materials=[0], owner=70, pose=np.eye(4, dtype=np.float32))
+    assert list(ids) == [0]
+    slots = r.mesh_manifest().slots
+    assert [(s.asset, s.owner) for s in slots] == [(0, 0), (0, 0), (7, 70)]
+    assert r.scene is not gpu and gpu.meshes.writer() is None
+    got = _frame(r)
+    b = rw.SceneBuilder()
+    ma, mb = _materials(b)
+    floor = b.add_mesh(np.array([[-3, -3, -1], [3, -3, -1], [0, 3, -1]], np.float32), np.array([[0, 1, 2]], np.int32))
+    b.add_instance("mesh", mesh=floor, material=ma, path="floor")
+    for j, m in enumerate((ma, mb)):
+      b.add_instance("mesh", mesh=b.add_mesh(raised, _TRIS[_SECOND == j]), material=m, path=f"d00_m{m}")
+    b.add_instance("mesh", mesh=b.add_mesh(_GRID * 0.4, _TRIS), material=ma, path="d70_m0")
+    ref = _renderer(rw.upload(b.build(), device))
+    try:
+      _assert_same(got, _frame(ref), "after register_mesh")
+    finally:
+      ref.close()
+  finally:
+    r.close()
+
+
+@pytest.mark.slow  # CPU kernels (~1 min)
+@pytest.mark.parametrize("device", _DEVICES)
+def test_static_scenes_share_renderers_and_writable_ones_do_not(device):
+  static = rw.upload(_static([(_GRID, _TRIS, _SECOND)]), device)
+  a, b = _renderer(static), _renderer(static)
+  a.close()
+  b.close()
+  gpu = rw.upload(_scene(), device)
+  r = _renderer(gpu)
+  with pytest.raises(ValueError, match="another open Renderer"):
+    _renderer(gpu)
+  r.close()
+  _renderer(gpu).close()
+
+
+def test_mesh_update_is_frozen():
+  u = MeshUpdate(0, _GRID)
+  with pytest.raises(dataclasses.FrozenInstanceError):
+    u.asset = 1  # type: ignore[misc]

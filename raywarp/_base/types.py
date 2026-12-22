@@ -159,10 +159,29 @@ TEX_LAYOUT_BC5_NORMAL: Final = 1 << 12
 # see-through pane (a closed alpha-blended shape, not glass: single-sided, its exit face culled,
 # its entry face composites both faces, `kernels/layer._folded`); casting no shadow (USD
 # `primvars:doNotCastShadows`: shadow rays pass it, camera, reflection and GI probe rays see it;
-# the same in every world).
+# the same in every world); unseen by the camera (no `InstanceFlags.PRIMARY_VISIBLE`: camera rays
+# pass it, shadow, reflection and GI probe rays see it; the same in every world).
 TWO_SIDED: Final = 1
 CLOSED_PANE: Final = 2
 NO_SHADOW: Final = 4
+NO_CAMERA: Final = 8
+
+
+class RayVisibility(enum.IntFlag):
+  """The kinds of rays that see an instance: the values of the per-world "instance.ray_visibility"
+  table (`PerWorld.ray_visibility`), as Cycles' object ray visibility (camera, shadow, diffuse,
+  glossy, transmission and volume scatter rays). A declared instance starts with every kind
+  but those its scene flags exclude (`NO_CAMERA`, `NO_SHADOW`); the value written replaces them.
+  """
+
+  CAMERA = 1
+  SHADOW = 2
+  DIFFUSE = 4
+  GLOSSY = 8
+  TRANSMISSION = 16
+  VOLUME_SCATTER = 32
+
+  ALL = CAMERA | SHADOW | DIFFUSE | GLOSSY | TRANSMISSION | VOLUME_SCATTER
 
 
 class ShadingFlag(enum.IntFlag):

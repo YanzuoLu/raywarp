@@ -13,11 +13,12 @@ from typing import cast
 
 import warp as wp
 
+from raywarp._base.types import RayVisibility
 from raywarp.core.kernels import ambient, first_hit, layer, reflections, surface
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import RUNTIME_LIGHTS
 from raywarp.core.kernels.abi.output_layout import OUT_POSITION
-from raywarp.core.kernels.abi.rays import FLEX_HIT, Hit, casts_shadow, instance_pose, offset_floor, ray_offset
+from raywarp.core.kernels.abi.rays import FLEX_HIT, Hit, instance_pose, offset_floor, ray_offset, ray_visible
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays, skipped, vec3hs, vec3s
 from raywarp.core.kernels.abi.tables import batched1d, emission_radiance, exposure_at
 from raywarp.core.kernels.abi.toggles import out_half
@@ -25,8 +26,10 @@ from raywarp.core.kernels.generic import concrete
 from raywarp.core.kernels.wf_common import (
   AOV_TRANSPARENT_EPS,
   BUDGET_MODE_CASTER,
+  CL_FLAG_CAMERA,
   CL_FLAG_UNCULLED,
   FLAG_SHIFT,
+  LAYER_FLAG_CAMERA,
   LAYER_FLAG_WRITE_OBS,
   SH_FLAG_BASE_REFL,
   SH_FLAG_DIRECT,
@@ -518,6 +521,7 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
       worldid = wf & wp.static(WORLD_MASK)
       in_flags = (wf >> wp.static(FLAG_SHIFT)) & 0xFF
       write_obs = (in_flags & wp.static(LAYER_FLAG_WRITE_OBS)) != 0
+      camera_ray = (in_flags & wp.static(LAYER_FLAG_CAMERA)) != 0
       dst = lq_in.dst_slot[i]
       origin = lq_in.origin[i]
       direction = lq_in.direction[i]
@@ -850,7 +854,7 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
             next_origin = point + opt_hit.normal * (offset_sign * ray_offset(point, offset_floor(geo, hit.instance_id)))
             next_inside = _wf_track_inside(geo, worldid, inside, hit, next_dir, next_medium)
             next_rem = wp.where(next_layers == p.max_layers, 0.0, max_dist - next_travelled)
-            next_flags = out_flags
+            next_flags = out_flags | wp.where(camera_ray and layer.keeps_camera(cover), wp.static(LAYER_FLAG_CAMERA), 0)
             _push_layer_ray(
               lq_out,
               cb_out,
@@ -957,8 +961,15 @@ def make_area_primary_emit() -> wp.Kernel:
       return
     idx = warp_atomic_alloc(pq.count)
     if idx < pq.capacity and idx < cb.capacity:
+      # The pixel's camera ray again: it passes the instances unseen by the camera.
       _push_closest_ray(
-        cb, idx, ray_origin, direction, wp.min(seen_dist * wp.static(area_lib._REACH), max_dist), _pack_wf(worldid, 0), -1
+        cb,
+        idx,
+        ray_origin,
+        direction,
+        wp.min(seen_dist * wp.static(area_lib._REACH), max_dist),
+        _pack_wf(worldid, wp.static(CL_FLAG_CAMERA)),
+        -1,
       )
       pq.world_adr[idx] = wp.vec2i(worldid, adr)
       pq.pixel_info[idx] = pixel
@@ -1380,7 +1391,7 @@ def make_linked_shadow_step() -> wp.Kernel:  # noqa: C901, PLR0915 (64-bit shado
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   @concrete(geo=WavefrontGeo)
-  def linked_shadow_step(  # noqa: C901, PLR0915 (64-bit shadowLink + NO_SHADOW + translucent pass-through)
+  def linked_shadow_step(  # noqa: C901, PLR0915 (64-bit shadowLink + shadow ray visibility + translucent pass-through)
     # Model:
     geo: WavefrontGeo,
     lit: Lights,
@@ -1421,7 +1432,7 @@ def make_linked_shadow_step() -> wp.Kernel:  # noqa: C901, PLR0915 (64-bit shado
           opt_row = gi
           if gi >= 0 and gi < wp.static(rt_trace.FLEX_INSTANCE):
             opt_row = _optics_row(geo, worldid, gi)
-            if opt_row < geo.instance_twosided.shape[0] and not casts_shadow(geo, opt_row):
+            if not ray_visible(geo, worldid, gi, wp.static(int(RayVisibility.SHADOW))):
               linked = False
             elif li >= 0 and lit.extras.shape[0] > 0:
               linked = bvh_lib.shadow_linked(lit.extras[0], li, gi)

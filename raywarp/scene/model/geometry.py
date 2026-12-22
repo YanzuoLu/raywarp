@@ -304,9 +304,12 @@ class _MortonWork:
       )
 
 
-def morton_reorder_table(hm: HostMeshes, *, min_tris: int = MORTON_MIN_TRIS) -> tuple[HostMeshes, int]:
+def morton_reorder_table(
+  hm: HostMeshes, *, min_tris: int = MORTON_MIN_TRIS, skip: frozenset[int] = frozenset()
+) -> tuple[HostMeshes, int]:
   """Bit-exact 30-bit Morton Z-order triangle and first-use vertex reordering on a host `Meshes`
-  table for every mesh with at least `min_tris` triangles; returns `(table, reordered_count)`."""
+  table for every mesh with at least `min_tris` triangles but the meshes `skip` (writable meshes
+  keep their triangle order); returns `(table, reordered_count)`."""
   nmesh = len(hm)
   if nmesh == 0:
     return hm, 0
@@ -316,7 +319,11 @@ def morton_reorder_table(hm: HostMeshes, *, min_tris: int = MORTON_MIN_TRIS) -> 
   vert_adr = np.asarray(hm.vert_adr, np.int64)
   disjoint_v = _disjoint_slices(vert_adr.tolist(), vert_num.tolist())
   disjoint_t = _disjoint_slices(tri_adr.tolist(), tri_num.tolist())
-  candidates = [m for m in range(nmesh) if tri_num[m] >= min_tris and vert_num[m] > 0 and m in disjoint_v and m in disjoint_t]
+  candidates = [
+    m
+    for m in range(nmesh)
+    if tri_num[m] >= min_tris and vert_num[m] > 0 and m in disjoint_v and m in disjoint_t and m not in skip
+  ]
   if not candidates:
     return hm, 0
 

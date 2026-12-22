@@ -66,7 +66,7 @@ class SoftwareBackend:
     return None
 
   @staticmethod
-  def scene_reason(scene: GpuScene) -> str | None:  # noqa: ARG004 (TraceBackend)
+  def scene_reason(scene: GpuScene, layout: Layout | None = None) -> str | None:  # noqa: ARG004 (TraceBackend)
     """Always None: the software traversal traces every geometry."""
     return None
 

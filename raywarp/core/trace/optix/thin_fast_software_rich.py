@@ -24,7 +24,7 @@ from typing import Final
 import warp as wp
 
 from raywarp._base.types import MAXVAL as MJ_MAXVAL
-from raywarp._base.types import MEDIUM_IOR, NO_SHADOW, ROW_MEDIUM, RenderOrder, ShapeType
+from raywarp._base.types import MEDIUM_IOR, ROW_MEDIUM, RenderOrder, ShapeType
 from raywarp.core.kernels import ambient, first_hit, layer, lighting, reflections
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
@@ -36,7 +36,9 @@ from raywarp.core.kernels.abi.output_layout import (
   OUT_SEG,
 )
 from raywarp.core.kernels.abi.rays import (
+  CAMERA_RAY,
   FLEX_HIT,
+  SHADOW_RAY,
   UNBOUNDED_SHADOW_DIST,
   Hit,
   SoftwareGeometry,
@@ -598,7 +600,7 @@ def _make_sw_fast_pbr_spp_cached(  # noqa: C901, PLR0915 (1-thread-per-sample SP
       else:
         r_sd, r_sx, r_sy = n_aa, sx, sy
       po, pd, pm, pax = pinhole_ray(cams, pix, r_sd, r_sx, r_sy)
-      ph = closest(geo, worldid, po, pd, pm)
+      ph = closest(geo, worldid, po, pd, pm, wp.static(CAMERA_RAY))
       if is_center:
         primary.write_geometry(out, worldid, pix, ph, pax)
         if not pix.want_rgb:
@@ -636,7 +638,7 @@ def _make_sw_fast_pbr_spp_cached(  # noqa: C901, PLR0915 (1-thread-per-sample SP
           width = pixel_width * inv_aa
       else:
         origin, direction, max_dist, _ax = pinhole_ray(cams, pix, 2, it & 1, it >> 1)
-        hit = closest(geo, worldid, origin, direction, max_dist)
+        hit = closest(geo, worldid, origin, direction, max_dist, wp.static(CAMERA_RAY))
         spread = pixel_spread * 0.5
         width = pixel_width * 0.5
 
@@ -1222,17 +1224,16 @@ def _make_sw_eval_direct_soft(  # noqa: C901, PLR0915 (unified soft/penumbra dir
         vis_raw = shadow_fn(geo, worldid, sh_origin, r_dir, r_max_d)
         vis_k = vis_raw if tinted_sh else wp.vec3(vis_raw[0])
         if wp.max(vis_k[0], wp.max(vis_k[1], vis_k[2])) <= 0.001:
-          hb = closest(geo, worldid, sh_origin, r_dir, r_max_d)
+          # The nearest blocker the shadow ray sees.
+          hb = closest(geo, worldid, sh_origin, r_dir, r_max_d, wp.static(SHADOW_RAY))
           if hb.instance_id != -1:
-            if hb.instance_id == wp.static(FLEX_HIT) or (geo.instance_twosided[hb.instance_id] & wp.static(NO_SHADOW)) == 0:
-              t_blk = hb.dist
+            t_blk = hb.dist
     else:
       if do_r and any_hit(geo, worldid, sh_origin, r_dir, r_max_d):
         vis_k = wp.vec3(0.0)
-        hb = closest(geo, worldid, sh_origin, r_dir, r_max_d)
+        hb = closest(geo, worldid, sh_origin, r_dir, r_max_d, wp.static(SHADOW_RAY))
         if hb.instance_id != -1:
-          if hb.instance_id == wp.static(FLEX_HIT) or (geo.instance_twosided[hb.instance_id] & wp.static(NO_SHADOW)) == 0:
-            t_blk = hb.dist
+          t_blk = hb.dist
     pen_px, occ_w = shadow_penumbra.penumbra_px(vis_k, t_blk, is_dir, d_lit, r_l, hit_cone)
     return vis_k * ray_w, ray_w, pen_px, occ_w
 
@@ -2021,7 +2022,7 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
           co, cd, cm, cax = dist_ray(cams, pix, 1, 0, 0)
         else:
           co, cd, cm, cax = pinhole_ray(cams, pix, 1, 0, 0)
-        ch = closest(geo, worldid, co, cd, cm)
+        ch = closest(geo, worldid, co, cd, cm, wp.static(CAMERA_RAY))
         primary.write_geometry(out, worldid, pix, ch, cax)
 
     if is_multi and not (sub == 0 and (disp.centred != 0 or not pix.want_rgb)):
@@ -2056,7 +2057,7 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
     p = env.params
 
     # Primary ray trace (ZERO reflection state live across BVH traversal!).
-    hit = closest(geo, worldid, origin, direction, max_dist)
+    hit = closest(geo, worldid, origin, direction, max_dist, wp.static(CAMERA_RAY))
     if not is_multi:
       _sw_store_primary_vis(cams, disp, worldid, adr, hit)
     if sub == 0:
@@ -3110,7 +3111,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
           co, cd, cm, cax = dist_ray(cams, pix, 1, 0, 0)
         else:
           co, cd, cm, cax = pinhole_ray(cams, pix, 1, 0, 0)
-        ch = closest(geo, worldid, co, cd, cm)
+        ch = closest(geo, worldid, co, cd, cm, wp.static(CAMERA_RAY))
         primary.write_geometry(out, worldid, pix, ch, cax)
 
     if is_multi and not (sub == 0 and (disp.centred != 0 or not pix.want_rgb)):
@@ -3146,6 +3147,8 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     covered = float(0.0)
 
     cur_rem = max_dist
+    # A camera ray until a layer transmits it (`layer.keeps_camera`).
+    cur_skip = int(wp.static(CAMERA_RAY))
     travelled = float(0.0)
     throughput = float(1.0)
     tint = wp.vec3(1.0)
@@ -3166,7 +3169,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       if cur_rem <= 0.0:
         hit = no_hit(0.0)
       else:
-        hit = closest(geo, worldid, cur_org, cur_dir, cur_rem)
+        hit = closest(geo, worldid, cur_org, cur_dir, cur_rem, cur_skip)
 
       if not is_multi and layer_idx == 0:
         _sw_store_primary_vis(cams, disp, worldid, adr, hit)
@@ -3411,6 +3414,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       next_inside_l = inside
       next_layers_l = layers_done
       next_medium_l = medium
+      next_skip_l = wp.where(layer.keeps_camera(cover), cur_skip, 0)
 
       if not layer.throughput_below_min(nt, ntint):
         if layer_idx + 1 < max_iters:
@@ -3507,6 +3511,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       cur_org = next_org
       cur_dir = next_dir_l
       cur_rem = next_rem_l
+      cur_skip = next_skip_l
       travelled = next_trav_l
       throughput = next_t_l
       tint = next_tint_l

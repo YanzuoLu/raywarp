@@ -34,6 +34,7 @@ import dataclasses
 import functools
 import hashlib
 import threading
+import weakref
 from collections.abc import Generator, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Final, Literal, final
 
@@ -41,10 +42,20 @@ import numpy as np
 import warp as wp
 
 from raywarp._base.records import record_field
-from raywarp._base.types import NO_SHADOW, UV_IDENTITY, UV_MESH, ColorRule, MaterialUvMapping, MeshAdr
+from raywarp._base.types import (
+  NO_CAMERA,
+  NO_SHADOW,
+  UV_IDENTITY,
+  UV_MESH,
+  ColorRule,
+  MaterialUvMapping,
+  MeshAdr,
+  RayVisibility,
+)
 from raywarp.core.kernels.abi.rays import MeshInstance
 from raywarp.core.pipeline.gpu_scene.camera_checks import check_frame, check_lens
 from raywarp.core.pipeline.gpu_scene.deformables import Deformables
+from raywarp.core.pipeline.gpu_scene.writable import WritableMeshes, WritableSource
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.shade.environment import envmap as envmap_lib
@@ -61,6 +72,7 @@ if TYPE_CHECKING:
   from raywarp._base.dims import Floats
   from raywarp.core.pipeline.derive.fields import DeriveInputs
   from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots
+  from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes
   from raywarp.core.pipeline.textures.dynamic import DynamicTextureBank
   from raywarp.core.pipeline.upload.materials import GraphArrays
   from raywarp.core.pipeline.upload.optics import OpticsInputs
@@ -706,6 +718,10 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
   hfield_nodes: wp.array[wp.uint64, [int]] | None = None
   # The corner tangent frames a node graph's tangent space reads (None: none read).
   corners: CornerFrames | None = None
+  # The writable meshes (`gpu_scene/writable.py`; None: none), and the one Renderer rewriting them
+  # (`dynamic_meshes.DynamicMeshes`, weakly: its lease, `acquire_writer`).
+  writable: WritableMeshes | None = None
+  _writer: weakref.ref[DynamicMeshes] | None = dataclasses.field(default=None, init=False, repr=False, compare=False)
   # BLASes by (constructor, framed, every mesh used): their ids and the wp.Mesh objects that keep
   # them alive. The `used` part keeps the tables built with placeholders alive after `use_all`
   # (a Renderer created before it still traces them, also after a constructor change).
@@ -817,9 +833,10 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
         vertadr, faceadr = host_copy(self.vertadr), host_copy(self.faceadr)
         active = _active_blas_cache(self.vert.device)
         empty: list[wp.Mesh] = []  # one placeholder BLAS for every unused mesh
+        writable = self.writable_rows()
         registry = [
           self._placeholder(empty, constructor)
-          if used is not None and not used[i]
+          if (used is not None and not used[i]) or i in writable
           else base[i]
           if base is not None and i not in self.framed_points
           else self._blas_or_cached(
@@ -829,7 +846,50 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
         ]
         ids = wp.array(np.array([m.id for m in registry], dtype=np.uint64), dtype=wp.uint64, device=self.vert.device)
         self._bvhs[key] = (ids, registry)
+        writer = self.writer()
+        if writer is not None:
+          writer.adopt(ids)
       return self._bvhs[key][0]
+
+  def writable_rows(self) -> frozenset[int]:
+    """The writable meshes' rows (`writable`): their BLASes are their writer's
+    (`dynamic_meshes.DynamicMeshes`; without one, a placeholder never hit)."""
+    if self.writable is None:
+      return frozenset()
+    return frozenset(m for asset in self.writable.assets for copy in asset.copies for m in copy.rows if m >= 0)
+
+  def writer(self) -> DynamicMeshes | None:
+    """The live Renderer state rewriting the writable meshes (`acquire_writer`), or None."""
+    return None if self._writer is None else self._writer()
+
+  def acquire_writer(self, writer: DynamicMeshes) -> None:
+    """Makes `writer` the one rewriting the writable meshes, until `release_writer` or its end.
+
+    Raises:
+      ValueError: while another live writer holds them.
+    """
+    with self._lock:
+      held = self.writer()
+      if held is not None and held is not writer:
+        raise ValueError(
+          "the scene's writable meshes are rewritten by another open Renderer: close it, or give this "
+          "Renderer a scene of its own (upload the host scene again)"
+        )
+      self._writer = weakref.ref(writer)
+      # The BLAS tables built for an earlier writer hold its BLASes: built again for this one.
+      self._bvhs.clear()
+
+  def drop_bvhs(self) -> None:
+    """Forgets the BLAS tables (built again on use): the pools they view were allocated again."""
+    with self._lock:
+      self._bvhs.clear()
+
+  def release_writer(self, writer: DynamicMeshes) -> None:
+    """Ends `writer`'s hold on the writable meshes (no-op for another writer)."""
+    with self._lock:
+      if self.writer() is writer:
+        self._writer = None
+        self._bvhs.clear()
 
   def _placeholder(self, empty: list[wp.Mesh], constructor: str) -> wp.Mesh:
     """The BLAS of the unused meshes (`used`): one degenerate triangle, never hit; built once into
@@ -1012,7 +1072,8 @@ class GpuScene[S]:
     instance_twosided: (ninstance,) int32 bits (`kernels.abi.rays.TWO_SIDED`: never back-face
       culled, USD doubleSided, thin sheets seen from both sides; `CLOSED_PANE`: a closed
       see-through pane, its exit face stepped over by the camera rays; `NO_SHADOW`: shadow rays
-      pass it, USD `primvars:doNotCastShadows`: `shadow_free`).
+      pass it, USD `primvars:doNotCastShadows`: `shadow_free`; `NO_CAMERA`: camera rays pass it,
+      no `InstanceFlags.PRIMARY_VISIBLE`: `camera_free`).
     optics_inputs: what those three tables are composed of (`pipeline/upload/optics.compose`),
       recomposed per world when a renderer chooses materials per world
       (`core/pipeline/worlds/optics.py`); None when no material choice can change them (no solid,
@@ -1115,6 +1176,8 @@ class GpuScene[S]:
   _graph_image_slots: dict[int, int] = dataclasses.field(default_factory=dict)
   _graph_uses: tuple[GraphUse, ...] = ()
   _graph_camera_rows: frozenset[int] = frozenset()
+  # What a scene with writable meshes was uploaded from (`Renderer.register_mesh`; None: without).
+  source: WritableSource | None = None
 
   def __post_init__(self) -> None:
     """Attaches any thread-local `SurfaceExt` table prepared for `self.layers.flags`."""
@@ -1143,6 +1206,29 @@ def shadow_free(scene: GpuScene) -> np.ndarray[[int], np.dtype[np.bool_]]:
   """(ninstance,) the instances shadow rays pass (the `types.NO_SHADOW` bit of
   `GpuScene.instance_twosided`: USD `primvars:doNotCastShadows`)."""
   return (np.asarray(scene.instance_twosided[: scene.ninstance]) & NO_SHADOW) != 0
+
+
+def camera_free(scene: GpuScene) -> np.ndarray[[int], np.dtype[np.bool_]]:
+  """(ninstance,) the instances camera rays pass (the `types.NO_CAMERA` bit of
+  `GpuScene.instance_twosided`: no `InstanceFlags.PRIMARY_VISIBLE`)."""
+  return (np.asarray(scene.instance_twosided[: scene.ninstance]) & NO_CAMERA) != 0
+
+
+def ray_bits(scene: GpuScene) -> np.ndarray[[int], np.dtype[np.int32]]:
+  """(ninstance,) the bits of `GpuScene.instance_twosided` that select the rays an instance is
+  passed by (`types.NO_SHADOW`, `types.NO_CAMERA`): the same in every world, kept by the per-world
+  composition of the others (`core/pipeline/worlds/optics.py`)."""
+  return (np.asarray(scene.instance_twosided[: scene.ninstance]) & (NO_SHADOW | NO_CAMERA)).astype(np.int32)
+
+
+def initial_ray_visibility(scene: GpuScene) -> np.ndarray[[int], np.dtype[np.int32]]:
+  """(ninstance,) the `RayVisibility` bits of the rays that see each instance by its scene flags:
+  every kind but camera rays where `camera_free`, shadow rays where `shadow_free` (the first value
+  of a declared "instance.ray_visibility" column, `sharing.PerWorld.ray_visibility`)."""
+  out = np.full(scene.ninstance, int(RayVisibility.ALL), np.int32)
+  out[camera_free(scene)] &= ~int(RayVisibility.CAMERA)
+  out[shadow_free(scene)] &= ~int(RayVisibility.SHADOW)
+  return out
 
 
 def shadow_casters(slots: Slots, declared: frozenset[str]) -> np.ndarray[[int], np.dtype[np.bool_]]:

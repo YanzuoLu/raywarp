@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, overload
 import numpy as np
 import warp as wp
 
-from raywarp._base.types import NO_SHADOW, ShapeType, TexRole, tex_affine, uv_xform
+from raywarp._base.types import NO_CAMERA, NO_SHADOW, ShapeType, TexRole, tex_affine, uv_xform
 from raywarp.core.pipeline.derive.fields import DeriveInputs
 from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots, StaticPoses, merged
 from raywarp.core.pipeline.gpu_scene.gpu_scene import (
@@ -44,12 +44,14 @@ from raywarp.core.pipeline.gpu_scene.gpu_scene import (
   Meshes,
   MeshInstances,
 )
+from raywarp.core.pipeline.gpu_scene.writable import WritableAsset, WritableSource
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.textures.pool import ONE, Channel
 from raywarp.core.pipeline.upload import environment as env_upload
 from raywarp.core.pipeline.upload import lights as light_upload
 from raywarp.core.pipeline.upload import mesh_lod as mesh_lod_upload
 from raywarp.core.pipeline.upload import meshes as mesh_upload
+from raywarp.core.pipeline.upload import writable as writable_upload
 from raywarp.core.pipeline.upload.capabilities import capabilities, graph_uses
 from raywarp.core.pipeline.upload.materials import (
   InstanceMaterials,
@@ -60,7 +62,6 @@ from raywarp.core.pipeline.upload.materials import (
   material_use,
 )
 from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOptions
-from raywarp.core.pipeline.upload.reporting import report_mask
 from raywarp.core.pipeline.upload.uv_plans import UvPlans, uv_plans
 from raywarp.core.shade.lights.ies import IesLights
 from raywarp.core.shade.lights.portals import HostPortals
@@ -113,16 +114,21 @@ def upload[S](
   material_use(scene, _names(scene), scene.instances.material.tolist()).check()
   report = scene.report
   dev = wp.get_device(device)
+  writable = writable_upload.writable_rows(scene)
+  source = WritableSource(scene=scene, binding=binding, options=options) if writable else None
   if options.fit_emissive:
     with report.timer("gpu.emissive_lights"):
-      scene = emissive.add_panel_lights(scene)
+      scene = emissive.add_panel_lights(scene, skip=writable)
   with report.timer("gpu.upload"):
     if binding is None:
-      return _upload(
+      out = _upload(
         scene, report, dev, options=options, binding_of=StaticPoses, scaled=StaticPoses.scaled_poses, allow_merge=True
       )
-    bound = binding
-    return _upload(scene, report, dev, options=options, binding_of=lambda _poses: bound, scaled=bound.scaled_poses)
+    else:
+      bound = binding
+      out = _upload(scene, report, dev, options=options, binding_of=lambda _poses: bound, scaled=bound.scaled_poses)
+  out.source = source
+  return out
 
 
 @dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
@@ -201,11 +207,13 @@ def _shapes(
   paths: list[str],
   device: wp.Device,
   xf: mesh_upload.Transforms | None = None,
+  assets: tuple[WritableAsset, ...] = (),
   normal_source: Column[np.int64] | None = None,
 ) -> _Shapes:
   """Poses, shape types, sizes and meshes of the instances (`meshes.py`; mesh stretches but their
   uniform scale are baked into meshes before, `bake_stretches`, whose `normal_source` gives each
-  mesh row's unstretched normals: None, every row its own)."""
+  mesh row's unstretched normals: None, every row its own); `assets`: the writable meshes,
+  `writable.place`d (`Meshes.writable`)."""
   inst = scene.instances
   if xf is None:
     xf = mesh_upload.split_transforms(inst.xform)
@@ -220,9 +228,14 @@ def _shapes(
     ),
     report=report,
     device=device,
+    writable=bool(assets),
     tangent_sets=scene.graph.tangent_sets() if scene.graph is not None else frozenset(),
     normal_source=normal_source,
   )
+  if assets:
+    meshes.writable = writable_upload.core_declaration(
+      scene, assets, plan.used, second_set=meshes.facetexcoord.shape[0] > meshes.face.shape[0]
+    )
   _report_missing_tangents(scene, report, paths)
   is_mesh = plan.core >= 0
   radius = np.where(is_mesh, mesh_upload.mesh_radii(scene, plan, mesh_upload.pose_scales(scene, xf)), sizes.radius)
@@ -241,22 +254,20 @@ def _shapes(
   )
 
 
-def _report_instances(scene: Scene, report: LoadReport, paths: list[str]) -> Column[np.bool_]:
-  """(n,) the VISIBLE instances; reports the instance flags the core does not render."""
-  flags = np.asarray(scene.instances.flags, np.int64)
-  visible = (flags & int(InstanceFlags.VISIBLE)) != 0
-  hidden = visible & ((flags & int(InstanceFlags.PRIMARY_VISIBLE)) == 0)
-  report_mask(report.drop, "gpu.instance.not_primary_visible", hidden, example=paths.__getitem__)
-  return visible
+def _visible_instances(scene: Scene) -> Column[np.bool_]:
+  """(n,) the VISIBLE instances."""
+  return (np.asarray(scene.instances.flags, np.int64) & int(InstanceFlags.VISIBLE)) != 0
 
 
 def _instance_bits(scene: Scene, bits: Column[np.int32]) -> Column[np.int32]:
-  """The instances' `GpuScene.instance_twosided` bits: `bits` (two-sided, closed pane) and
+  """The instances' `GpuScene.instance_twosided` bits: `bits` (two-sided, closed pane),
   `NO_SHADOW` where an instance lacks `InstanceFlags.CAST_SHADOW` (USD
-  `primvars:doNotCastShadows`)."""
+  `primvars:doNotCastShadows`) and `NO_CAMERA` where it lacks `InstanceFlags.PRIMARY_VISIBLE`
+  (camera rays pass it)."""
   flags = np.asarray(scene.instances.flags, np.int64)
   free = (flags & int(InstanceFlags.CAST_SHADOW)) == 0
-  return (np.asarray(bits, np.int32) | np.where(free, NO_SHADOW, 0)).astype(np.int32)
+  unseen = (flags & int(InstanceFlags.PRIMARY_VISIBLE)) == 0
+  return (np.asarray(bits, np.int32) | np.where(free, NO_SHADOW, 0) | np.where(unseen, NO_CAMERA, 0)).astype(np.int32)
 
 
 def _row[T: np.generic, D](
@@ -470,6 +481,7 @@ def _upload_parts(
   options: SceneOptions,
   device: wp.Device,
   xf: mesh_upload.Transforms | None = None,
+  assets: tuple[WritableAsset, ...] = (),
   normal_source: Column[np.int64] | None = None,
 ) -> _Parts:
   """The meshes, lights and materials of `scene` (its stretches baked but the mesh instances'
@@ -488,8 +500,8 @@ def _upload_parts(
     pending = worker.submit(_material_tables, scene, textured, options=options, device=device)
     with report.timer("gpu.meshes"):
       plans = uv_plans(scene, report)
-      shapes = _shapes(scene, report, plans, paths=paths, device=device, xf=xf, normal_source=normal_source)
-      rendered = np.flatnonzero(_report_instances(scene, report, paths)).astype(np.int32)
+      shapes = _shapes(scene, report, plans, paths=paths, device=device, xf=xf, assets=assets, normal_source=normal_source)
+      rendered = np.flatnonzero(_visible_instances(scene)).astype(np.int32)
     digests = worker.submit(mesh_upload.register_digests, shapes.uploaded)
     with report.timer("gpu.lights"):
       lights = _scene_lights(scene, report, ninstance=len(scene.instances), options=options, device=device)
@@ -565,19 +577,27 @@ def _upload[S](
 ) -> GpuScene[S]:
   """The upload of `upload` on `device` with its `options`; `binding_of(poses)` makes the binding of
   the poses, which carry a mesh instance's uniform scale with `scaled` (`Binding.scaled_poses`)."""
+  writable = writable_upload.writable_rows(scene)
   if options.merge_static_meshes and allow_merge:
-    scene = mesh_upload.merge_static_meshes(scene, report=report)
+    scene = mesh_upload.merge_static_meshes(scene, report=report, keep=writable)
+    writable = writable_upload.writable_rows(scene)
   if options.morton_reorder and not scene.meta.get("morton_reordered"):
-    scene = mesh_upload.morton_reorder_meshes(scene, report=report)
+    scene = mesh_upload.morton_reorder_meshes(scene, report=report, skip=writable)
   names = _names(scene)
   paths = [name or f"instance {i}" for i, name in enumerate(names)]  # report examples
   if options.mesh_lod is not None:
     with report.timer("gpu.mesh_lod"):
-      scene = mesh_lod_upload.apply_mesh_lod(scene, options.mesh_lod, report)
+      scene = mesh_lod_upload.apply_mesh_lod(scene, options.mesh_lod, report, skip=writable)
+  assets = writable_upload.declared(scene)
+  scene, assets = writable_upload.bake_stretches(scene, assets, scaled=scaled)
   scene, xf, baked = mesh_upload.bake_stretches_with_transforms(scene, scaled=scaled, report=report, paths=paths)
+  if assets:
+    scene = writable_upload.place(scene, assets)
   inst = scene.instances
   n, m = len(inst), len(scene.materials)
-  parts = _upload_parts(scene, report, paths=paths, options=options, device=device, xf=xf, normal_source=baked.source)
+  parts = _upload_parts(
+    scene, report, paths=paths, options=options, device=device, xf=xf, assets=assets, normal_source=baked.source
+  )
   shapes, tables, lit, plans, rendered = parts.shapes, parts.tables, parts.lights, parts.plans, parts.rendered
   inst_mats = instance_materials(scene, tables)
   cams = env_upload.cameras(scene, report)

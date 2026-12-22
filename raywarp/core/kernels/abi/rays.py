@@ -34,9 +34,9 @@ from typing import Final, NamedTuple, Protocol, cast, final
 import numpy as np
 import warp as wp
 
-from raywarp._base.types import NO_SHADOW, MaterialUvMapping, MeshAdr, ShapeType, uv_xform
+from raywarp._base.types import NO_CAMERA, NO_SHADOW, MaterialUvMapping, MeshAdr, RayVisibility, ShapeType, uv_xform
 from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.tables import in_table, table_row
+from raywarp.core.kernels.abi.tables import batched, in_table, table_row
 from raywarp.core.kernels.abi.toggles import Toggles
 from raywarp.core.kernels.generic import device_generic, specialize, struct_schema
 from raywarp.core.shade.materials.material import MaterialTables
@@ -194,12 +194,29 @@ class Ray:
     max_dist: any-hit queries ignore hits at or beyond this distance; closest-hit queries keep
       those within its tie window (`instances.closer`: RAY_TOL_REL x max(max_dist, 1) beyond).
     cull: drop back-facing hits (except instances flagged two-sided, `Features.two_sided`).
+    skip: the ray's kind (`CAMERA_RAY`, `SHADOW_RAY`, ...: the instances that kind of ray does not
+      see are passed, `ray_kind`, `ray_visible`); 0: a raw geometry query, which meets every
+      instance the world shows.
   """
 
   origin: wp.vec3
   direction: wp.vec3
   max_dist: float
   cull: bool
+  skip: int
+
+
+# `Ray.skip` of each kind of ray (`RayVisibility`, `ray_kind`). Camera rays and their continuations
+# through coverage layers, and shadow rays: the `GeometryFields.instance_twosided` bit of the
+# instances they pass by their scene flags (`types.NO_CAMERA`: no `InstanceFlags.PRIMARY_VISIBLE`;
+# `types.NO_SHADOW`: no `InstanceFlags.CAST_SHADOW`), which the other kinds still meet; the other
+# kinds, the bits above those.
+CAMERA_RAY: Final = NO_CAMERA
+SHADOW_RAY: Final = NO_SHADOW
+DIFFUSE_RAY: Final = 16
+GLOSSY_RAY: Final = 32
+TRANSMISSION_RAY: Final = 64
+VOLUME_SCATTER_RAY: Final = 128
 
 
 # `Hit.instance_id` of a deformable (flex) hit (-1: a miss).
@@ -251,6 +268,7 @@ def new_ray(
   direction: wp.vec3,
   max_dist: float,
   cull: bool,
+  skip: int = 0,
 ) -> Ray:
   """A `Ray` from its fields."""
   ray = Ray()
@@ -258,6 +276,7 @@ def new_ray(
   ray.direction = direction
   ray.max_dist = max_dist
   ray.cull = cull
+  ray.skip = skip
   return ray
 
 
@@ -385,7 +404,7 @@ class GeometryFields(Protocol):
   instance_shadow_transmit: wp.array1d[wp.vec3]
   # Per instance (per world as `instance_shadow_transmit`): `TWO_SIDED` never back-face culled (USD
   # doubleSided, Features.two_sided), `CLOSED_PANE` for a closed see-through pane, `NO_SHADOW` for
-  # one casting no shadow. Every occlusion and shadow query reads it at each hit (`casts_shadow`):
+  # one casting no shadow. Every occlusion and shadow query reads it at each hit (`ray_visible`):
   # one entry per instance at least, in every geometry the queries trace.
   instance_twosided: wp.array1d[int]
   # The analytic planes' instance ids, intersected beside the backend's structures (run-time data:
@@ -403,6 +422,11 @@ class GeometryFields(Protocol):
   # visible_slot[i] of instance i (-1: shown in every world; `sharing.Layout.visible_slot`).
   instance_visible: wp.array2d[int]
   visible_slot: wp.array1d[int]
+  # Per-world ray visibility (run-time data, `ray_visible`): (nworld or 1, nray) `RayVisibility`
+  # bits at column ray_visibility_slot[i] of instance i (-1: the rays its scene flags allow;
+  # `sharing.Layout.ray_visibility_slot`).
+  instance_ray_visibility: wp.array2d[int]
+  ray_visibility_slot: wp.array1d[int]
   # How each instance reads its mesh (`GpuScene.mesh_instances`):
   # own UVs (Features.uv_maps; also the alpha test).
   mesh_instance: wp.array1d[MeshInstance]
@@ -592,9 +616,53 @@ def casts_shadow[G: GeometryFields](
   geo: G,
   gi: int,
 ) -> bool:
-  """Whether instance gi stops shadow rays: not `NO_SHADOW` (its first entry: the bit is the same
-  in every world); a deformable (gi < 0) does."""
+  """Whether instance gi stops the shadow rays of the OptiX programs: not `NO_SHADOW` (its first
+  entry: the bit is the same in every world; OptiX traces no per-world ray visibility,
+  `optix_backend`); a deformable (gi < 0) does. The software queries test `ray_visible`."""
   return gi < 0 or (geo.instance_twosided[gi] & wp.static(NO_SHADOW)) == 0
+
+
+@wp.func(inline=True)
+def ray_kind(
+  # In:
+  skip: int,
+) -> int:
+  """The `RayVisibility` bit of the rays of `Ray.skip` `skip` (`CAMERA_RAY`, ...; 0: a raw
+  query)."""
+  if skip == wp.static(CAMERA_RAY):
+    return wp.static(int(RayVisibility.CAMERA))
+  if skip == wp.static(SHADOW_RAY):
+    return wp.static(int(RayVisibility.SHADOW))
+  return skip >> 2
+
+
+@wp.func(inline=True)
+@device_generic
+def ray_visible[G: GeometryFields](
+  # In:
+  geo: G,
+  worldid: int,
+  gi: int,
+  kind: int,
+) -> bool:
+  """Whether the rays of `RayVisibility` bit `kind` (0: a raw query, which sees every instance) meet
+  instance gi in world `worldid`: its world's column of "instance.ray_visibility" where declared,
+  else its scene flags (camera rays pass `NO_CAMERA`, shadow rays `NO_SHADOW`, in the world's
+  entry of `instance_twosided`; the other kinds see it); a deformable (gi < 0) is seen."""
+  if kind == 0 or gi < 0:
+    return True
+  slot = geo.ray_visibility_slot[gi]
+  if slot >= 0:
+    return (batched(geo.instance_ray_visibility, worldid, slot) & kind) != 0
+  camera = kind == wp.static(int(RayVisibility.CAMERA))
+  if camera or kind == wp.static(int(RayVisibility.SHADOW)):
+    n = geo.instance_type.shape[0]
+    e = gi
+    if geo.instance_twosided.shape[0] > n:
+      e = world_entry(n, worldid, gi)
+    flag = wp.where(camera, wp.static(NO_CAMERA), wp.static(NO_SHADOW))
+    return (geo.instance_twosided[e] & flag) == 0
+  return True
 
 
 @wp.func(inline=True)

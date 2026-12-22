@@ -48,6 +48,7 @@ from raywarp.core.kernels.display import inline_exposure, store_hdr, write_displ
 from raywarp.core.kernels.generic import concrete
 from raywarp.core.kernels.wf_common import (
   AOV_TRANSPARENT_EPS,
+  LAYER_FLAG_CAMERA,
   LAYER_FLAG_WRITE_OBS,
   SH_FLAG_BASE_REFL,
   SH_FLAG_DIRECT,
@@ -1400,8 +1401,10 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
       next_origin = point + opt_hit.normal * (offset_sign * ray_offset(point, offset_floor(geo, hit.instance_id)))
       inside = _wf_track_inside(geo, worldid, -1, hit, next_dir, next_medium)
       remaining = wp.where(counted == p.max_layers, 0.0, max_dist - hit.dist)
-      layer_flags = wp.where(obs_here and invisible_blend, wp.static(LAYER_FLAG_WRITE_OBS), 0) | layer_kind_flags(
-        0, cover.specular_only, cover.roughness
+      layer_flags = (
+        wp.where(obs_here and invisible_blend, wp.static(LAYER_FLAG_WRITE_OBS), 0)
+        | layer_kind_flags(0, cover.specular_only, cover.roughness)
+        | wp.where(layer.keeps_camera(cover), wp.static(LAYER_FLAG_CAMERA), 0)
       )
       _push_layer_ray(
         lq,
