@@ -150,15 +150,6 @@ _HitSlotIds = wp.types.vector(length=_BUDGET_CAP + 1, dtype=int)
 _REFL_ROUGH_SPREAD_DOMINANT: Final = 0.125
 _REFL_ROUGH_SPREAD_VNDF: Final = 0.031
 _REFL_CLUSTER_MIN_WEIGHT: Final = 0.025
-# Radiance threshold below which a light term is folded directly into immediate radiance instead
-# of queuing a shadow ray (imperceptible at 8-bit/HDR while culling dim far lights).
-_SHADOW_MIN_RAD: Final = 1.0e-4
-
-
-@wp.func(inline=True)
-def _shadow_worth_tracing(c: wp.vec3) -> bool:
-  """Whether radiance `c` exceeds `_SHADOW_MIN_RAD` (worth tracing a shadow ray)."""
-  return wp.max(c[0], wp.max(c[1], c[2])) > wp.static(_SHADOW_MIN_RAD)
 
 # HDR sentinel stored when a supersampled sample shares its pixel's first sample's surface
 # (radiance is never negative): Stage 4 finalize counts the first sample's radiance in its place.
@@ -2643,7 +2634,7 @@ def make_fast_direct_shaper():
       if is_h:
         head_c = c
         continue
-      if shadowed and caster and _shadow_worth_tracing(c):
+      if shadowed and caster and punctual.nonzero(c):
         if direct_shadow != 0 and not wrote_direct:
           wrote_direct = _emit_single_direct_punctual_shadow(
             geo, sq, worldid, light, origin, l_dir, dist, c, dst_slot, aov_flags
@@ -2854,11 +2845,11 @@ def _make_shade_hit_direct(  # noqa: C901, PLR0915 (unified fast/full reflection
       if is_h:
         head_c = c
         continue
-      traced = sun_shadow and caster and _shadow_worth_tracing(c) and light.type == wp.static(punctual.LIGHT_DIRECTIONAL)
+      traced = sun_shadow and caster and punctual.nonzero(c) and light.type == wp.static(punctual.LIGHT_DIRECTIONAL)
       if traced:
         c_sh = clamp_fn(c, vndf_exposure) if vndf_exposure > 0.0 else c
         w_ray = wp.cw_mul(c_sh, ray_scale)
-        if _shadow_worth_tracing(w_ray):
+        if punctual.nonzero(w_ray):
           if wp.static(fast):
             _emit_punctual_shadows(
               geo, lit, sq, worldid, light, li, normal, origin, l_dir, dist, seed, stream, w_ray, dst_slot, aov_flags
@@ -3008,9 +2999,9 @@ def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted dire
         head_c = c
         continue
       total_unsh += c
-      if shadowed and caster and _shadow_worth_tracing(c):
+      if shadowed and caster and punctual.nonzero(c):
         w_ray = wp.cw_mul(c, layer_scale)
-        if _shadow_worth_tracing(w_ray):
+        if punctual.nonzero(w_ray):
           sh_org, sh_n = _thin_shadow_origin_normal_ld(lit, light, lobes, point, normal, origin, l_dir)
           soft_handled = bool(False)
           if filt_on:
@@ -3181,9 +3172,11 @@ def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted dire
         head_c = c
         continue
       total_unsh += c
-      if caster and _shadow_worth_tracing(c):
+      y = color.luminance(c)
+      # Every nonzero caster competes for the budget, ranked by its luminance (a term without a
+      # positive one, of signed channels, cannot rank: it stays unshadowed).
+      if caster and punctual.nonzero(c) and y > 0.0:
         casters += c
-        y = color.luminance(c)
         out_li = li
         out_y = y
         out_c = c
@@ -3304,7 +3297,7 @@ def make_direct_shapers():  # noqa: C901, PLR0915  # builds lean + budgeted dire
           t_li = top[i_s]
           t_c = top_c[i_s]
       w_ray = wp.cw_mul(t_c, layer_scale)
-      if wp.length_sq(w_ray) > 0.0:
+      if punctual.nonzero(w_ray):
         target_dst = 2 * far_bi if far_bi >= 0 else dst_slot
         target_flags = wp.static(SH_FLAG_BUDGET) if far_bi >= 0 else aov_flags
         target_w = t_c if far_bi >= 0 else w_ray

@@ -714,7 +714,7 @@ def _make_sw_fast_pbr_spp_cached(  # noqa: C901, PLR0915 (1-thread-per-sample SP
             continue
           widen = 0.0 if is_head else light_evaluators.source_widening(light, dist)
           c = bsdf_eval(lobes, normal, view, nov, l, nol, scale, widen)
-          if not is_head and shadowed and light.cast_shadow and wp.length_sq(c) > 0.0:
+          if not is_head and shadowed and light.cast_shadow and punctual.nonzero(c):
             sh_dir, sh_dist = _finite_shadow_ray(light, surf.origin, l)
             if sh_dist <= 0.0 or not any_hit(geo, worldid, surf.origin, sh_dir, sh_dist):
               direct += c
@@ -1324,7 +1324,7 @@ def _make_sw_eval_direct_soft(  # noqa: C901, PLR0915 (unified soft/penumbra dir
           base_ltc = _sw_build_ltc_base(lit, lobes, normal, view, nov)
           has_ltc = True
         c = eval_area_base(lit, light, base_ltc, lobes, point, normal, view, nov, -1.0)
-        if wp.length_sq(c) == 0.0:
+        if not punctual.nonzero(c):
           continue
         if shadowed and light.cast_shadow:
           if track_vis:
@@ -1472,7 +1472,7 @@ def _make_sw_eval_direct_soft(  # noqa: C901, PLR0915 (unified soft/penumbra dir
           continue
         widen = light_evaluators.source_widening(light, dist)
         c = bsdf_eval(lobes, normal, view, nov, l, nol, scale, widen)
-        if wp.length_sq(c) == 0.0:
+        if not punctual.nonzero(c):
           continue
         if shadowed and light.cast_shadow:
           if track_vis:
@@ -1734,7 +1734,7 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
             base_ltc = _sw_build_ltc_base(lit, lobes, normal, view, nov)
             has_ltc = True
           c_area = eval_area_base(lit, light, base_ltc, lobes, point, normal, view, nov, win)
-          if wp.length_sq(c_area) == 0.0:
+          if not punctual.nonzero(c_area):
             continue
           unsh_sum += c_area
           to_target = light.pos - sh_origin
@@ -1779,7 +1779,7 @@ def make_sw_fast_pbr_refl(  # noqa: C901, PLR0915 (Pass 1 zero-reflection primar
           continue
         widen = light_evaluators.source_widening(light, dist)
         c = bsdf_eval(lobes, normal, view, nov, l, nol, scale, widen)
-        if wp.length_sq(c) == 0.0:
+        if not punctual.nonzero(c):
           continue
         if track_vis and light.cast_shadow:
           unsh_sum += c
@@ -2360,7 +2360,7 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
           continue
         widen = light_evaluators.source_widening(light, dist)
         c = bsdf_eval(lobes, normal, view, nov, l, nol, scale, widen)
-        if wp.length_sq(c) == 0.0:
+        if not punctual.nonzero(c):
           continue
         if shadows_on and light.cast_shadow and light.type == wp.static(punctual.LIGHT_DIRECTIONAL):
           if sun_shadow:

@@ -1481,7 +1481,7 @@ def _make_sw_fast_pbr_cached(  # noqa: C901, PLR0915 (single-pass inline softwar
           continue
         widen = 0.0 if is_head else light_evaluators.source_widening(light, dist)
         c = bsdf_eval(lobes, normal, view, nov, l, nol, scale, widen)
-        if not is_head and shadowed and light.cast_shadow and wp.length_sq(c) > 0.0:
+        if not is_head and shadowed and light.cast_shadow and punctual.nonzero(c):
           sh_dir, sh_dist = _finite_shadow_ray(light, surf.origin, l)
           if sh_dist <= 0.0 or not any_hit(geo, worldid, surf.origin, sh_dir, sh_dist):
             direct += c

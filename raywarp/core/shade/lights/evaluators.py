@@ -669,7 +669,7 @@ def make_area_evaluators(  # noqa: C901  # compile-time branches for LTC, IES, t
     else:
       c = eval_area_plain(a, fr, lobes, point) * ies_w
     # A light that does not reach the point is no caster: the shadow budget would trace it.
-    return c, a.cast_shadow and wp.length_sq(c) > 0.0
+    return c, a.cast_shadow and lights.nonzero(c)
 
   if punctual_prepared is not None:
     punctual_term = punctual_prepared.term

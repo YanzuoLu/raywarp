@@ -386,6 +386,17 @@ def _attenuate(
 attenuate: Final = cast("Callable[[wp.vec3, Visibility], wp.vec3]", _attenuate)
 
 
+@wp.func(inline=True)
+def nonzero(
+  # In:
+  c: wp.vec3,
+) -> bool:
+  """Whether radiance or a ray weight `c` is nonzero in any channel, of either sign (|c_i| > 0):
+  a light term that depends on visibility takes its shadow rays however faint it is, and only an
+  exact zero needs none (not a luminance test, not a squared length that underflows)."""
+  return wp.abs(c[0]) > 0.0 or wp.abs(c[1]) > 0.0 or wp.abs(c[2]) > 0.0
+
+
 @overload
 def visibility_ops(tinted: Literal[False]) -> tuple[type[float], Callable[[float], float]]: ...
 
