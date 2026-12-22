@@ -125,6 +125,8 @@ class Baked:
     self._relit: list[tuple[Frame, tuple[int, int], light_grid.Grid | None, gi_lib.ProbeInputs]] = []
     # Moving lights already warned about (`_warn_moving_lights`).
     self._warned: frozenset[int] = frozenset()
+    # Whether gi.relight="on_request" over fixed worlds was warned about (`_fixed_probes`).
+    self._warned_relight = False
     # The GI's re-bake log (`Renderer.debug.gi_rebakes`) and the reason of the next bake.
     self.log = gi_lib.RebakeLog()
     self._reason = gi_lib.Reason.FIRST
@@ -648,6 +650,15 @@ class Baked:
     (`force`, or every gi.update_every frames outside a capture) bakes every page again, as
     `_probes` re-bakes a basis. A change of `probe_key` drops the volume first."""
     self._reset_pending = False  # every change is seen on the device, reset or not
+    if ctx.settings.gi.relight == "on_request" and not self._warned_relight and not device_caps(ctx.scene.device).capturing():
+      self._warned_relight = True
+      warnings.warn(
+        'gi.relight="on_request" times the re-light of the per-world tint of a shared GI volume: these worlds, whose '
+        "probes read their own render camera, have a GI page each, baked again on the frame of a change of their "
+        "camera or inputs, and no tint",
+        RuntimeWarning,
+        stacklevel=5,
+      )
     key = (self._cached_probe_key(ctx), _variable_opacity(ctx, frame), "fixed worlds")
     if key != self.probes_built_for:
       if self.gi is not None:

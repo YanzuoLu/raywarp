@@ -452,6 +452,14 @@ domain randomisation:
 In both modes, changes of light colours, intensities, on / off and environment intensity need no
 rays. Material, light-position and environment-map changes do. Exposure is not a GI input.
 
+Worlds whose probes read their own render camera (a node graph's Camera or Window coordinates the
+probe rays can reach) never share their GI: each world has a page of probe maps (and, with
+`gi.basis`, its own basis), baked as a renderer of that world alone bakes it, again on the frame
+its camera 0 or its GI inputs change (a world `render(active=...)` skips: on its next render).
+They have no tint, so `gi.relight` does not apply to them (`"on_request"` warns once) and
+`request_gi_relight` does nothing. `Renderer.debug.gi_volume.groups` tells: `fixed_worlds`, and
+per world the bakes of its page (`refreshes`) and a change still pending (`dirty`).
+
 **`surfaces`.** `textures` (`"auto"`), `backface_culling`, `anisotropy` (8 texture taps at grazing
 angles against moire, +2-5 % on an L4), `shading="unlit"` (the unlit recipe).
 

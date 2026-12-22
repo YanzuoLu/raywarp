@@ -131,7 +131,9 @@ class GI:
       "on_request" only once `Renderer.request_gi_relight` names it (e.g. at each episode reset of
       a dataset generator that randomises every frame), keeping its tint until then. Changes of
       the lights' colours, intensities, activity and the environment intensity are recombined
-      without rays in both (R).
+      without rays in both (R). Worlds whose probes read their render camera (a node graph's
+      Camera or Window coordinates) have a GI page each, baked again on the frame of a change of
+      their camera or inputs, and no tint: the setting does not apply to them.
   """
 
   enabled: bool = rebuild_field(default=True, rebuild="gi")

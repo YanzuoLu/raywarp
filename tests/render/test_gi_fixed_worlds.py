@@ -10,6 +10,8 @@ where a test says so, their light or material rows) differ.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 import warp as wp
@@ -19,6 +21,7 @@ from raywarp._warp_compat import user_modules
 from raywarp.core.pipeline import bake_keys
 from raywarp.core.shade.gi import volume as gi_volume
 from raywarp.core.shade.gi.probes import GiExtras
+from raywarp.core.shade.gi.rebakes import Reason
 from raywarp.core.trace.optix import dispatch
 from raywarp.scene.model.shader_graph import Binding, GraphBuilder, Op, Value, enum_value
 
@@ -464,6 +467,41 @@ def test_periodic_and_requested_updates_run_every_page(device: str) -> None:
     _pose(r, 0, "B")
     hdr = _hdr(r)
     assert _refreshes(r) == [refreshes[0] + 1, refreshes[1]]
+
+
+@pytest.mark.slow  # GI bakes of a renderer, twice
+def test_relight_requests_and_policies_leave_the_pages_alone() -> None:
+  """Pages have no tint: gi.relight="on_request" warns once and the pages still bake on the frame
+  of a change; a request is checked as ever and does nothing (no bake, no stale graph), nor does a
+  world reset; `rebuild_gi` places the volume again."""
+  with _renderer("window", "cpu", "AB", relight="on_request") as r:
+    with pytest.warns(RuntimeWarning, match="on_request"):
+      _hdr(r)
+    with warnings.catch_warnings():
+      warnings.simplefilter("error")
+      _hdr(r)
+    vol = r.debug.gi_volume
+    assert vol is not None and vol.relight is None and vol.struct.relight.rows == 0
+    version = r._graph_version()
+    r.request_gi_relight(wp.array([True, False], dtype=bool, device=r.device))
+    for bad in (wp.zeros(3, dtype=bool, device=r.device), wp.zeros(2, dtype=wp.int32, device=r.device)):
+      with pytest.raises(ValueError, match="bool array"):
+        r.request_gi_relight(bad)
+    with pytest.raises(TypeError, match="warp array"):
+      r.request_gi_relight(np.zeros(2, bool))  # pyrefly: ignore[bad-argument-type]
+    _hdr(r)
+    assert _refreshes(r) == [1, 1] and r._graph_version() == version
+    r.reset_worlds([1])
+    _hdr(r)
+    assert _refreshes(r) == [1, 1]
+    _pose(r, 1, "C")
+    _hdr(r)
+    assert _refreshes(r) == [1, 2]
+    r.rebuild_gi()
+    hdr = _hdr(r)
+    assert r.debug.gi_volume is not vol and _refreshes(r) == [1, 1]
+    assert r.debug.gi_rebakes().bakes[-1] == str(Reason.REQUESTED)
+    _assert_worlds(r, hdr, "window", "cpu", "AC")
 
 
 @pytest.mark.slow  # GI bakes of three renderers

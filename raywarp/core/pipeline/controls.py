@@ -600,7 +600,8 @@ class RendererControls[S]:
     re-randomises: the request may come before or with the frame of the table writes; it waits
     for the world's next change); the others keep their GI until requested. One device launch
     (no host read, no captured graph made stale); nothing to do without a per-world GI tint (no
-    GI, worlds that share their GI, or before the first render).
+    GI, worlds that share their GI, worlds with a GI page each: `ProbeVolume.pages`, or before the
+    first render).
 
     Raises:
       TypeError: for something else than a Warp array.
