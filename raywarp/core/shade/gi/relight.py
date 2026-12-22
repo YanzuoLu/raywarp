@@ -104,6 +104,25 @@ _WALL_REACH: Final = 0.9
 _WALL_FLOOR: Final = 0.05
 
 
+def _supports_linear_slots(
+  authored_power: np.ndarray[[int, 3], np.dtype[np.float32]],
+  slot_sizes: np.ndarray[[int], np.dtype[np.intp]],
+  linear_names: frozenset[str],
+) -> bool:
+  """Whether mutable inputs can add power only in channels with an authored share."""
+  nlight = len(slot_sizes)
+  lit = authored_power[:nlight] > 0.0
+  if "light_color" in linear_names:
+    if not np.all(lit):
+      return False
+  elif linear_names & {"light_strength", "light_active"}:
+    # Scaling a sole light with fixed color cannot introduce a channel. Scaling one
+    # of several independent lights in the same slot can.
+    if not np.all(np.all(lit, axis=1) | ((slot_sizes == 1) & np.any(lit, axis=1))):
+      return False
+  return "env_intensity" not in linear_names or bool(np.any(authored_power[nlight] > 0.0))
+
+
 def cell_grid(counts: tuple[int, int, int]) -> tuple[tuple[int, int, int], int]:
   """(cells per axis, probes per cell side) over a probe grid of `counts` probes per axis:
   cells of CELL_PROBES probes, grown until at most MAX_CELLS."""
@@ -742,6 +761,7 @@ class Relight:
     field of its shares (what its own bounces read), the slots' sample sums and shares, the
     worlds' and the authored slot powers, the recombined ratios and the worlds' linear flags."""
     dev, field = self.device, self.field
+    self._slot_sizes = np.bincount(slot_of[slot_of != slots_lib.NO_SLOT], minlength=nslot)
     self.slot_of = wp.array(np.asarray(slot_of if len(slot_of) else [slots_lib.NO_SLOT], np.int32), dtype=wp.int32, device=dev)
     self.nslot = nslot + 2  # + sky slot + constant emissive/ambient slot
     tiles, height, depth = cube_lib.layout(self.cells, FACES)
@@ -779,6 +799,11 @@ class Relight:
     self._all_linear_slots_lit: bool = False
     self._replay = Replay()  # `track`'s recorded launches
     self._masked: tuple[wp.array[Light, [int, int]], wp.array[LightHot, [int, int]]] | None = None
+
+  @property
+  def pure_linear(self) -> bool:
+    """Whether no per-world input can require rays against the current authored shares."""
+    return not self.nonlinear_names and self._all_linear_slots_lit
 
   @property
   def nbytes(self) -> int:
@@ -884,6 +909,8 @@ class Relight:
     active_gate = self.always if gate is None else gate
     gated = active_gate is not self.always
     if gated:
+      # A replay can refresh the authored power without re-running the host proof.
+      self._all_linear_slots_lit = False
       wp.copy(self._fixed_flags, active_gate, count=1)
     env, mats = inputs.env, inputs.mats
     zero_env = wp.zeros_like(env.env_intensity)
@@ -943,21 +970,9 @@ class Relight:
       outputs=[self.authored_power],
       device=dev,
     )
-    ap = host_copy(self.authored_power)[0]
-    n_light_slots = self.nslot - 2
-    color_var = "light_color" in self._linear_names
-    strength_var = bool(self._linear_names & {"light_strength", "light_active"})
-    env_var = "env_intensity" in self._linear_names
-    if color_var:
-      lit_ok = (n_light_slots == 0) or bool(np.all(ap[:n_light_slots] > 0.0))
-    elif strength_var:
-      # Strength/active scaling preserves zero RGB channels, so any lit channel suffices.
-      lit_ok = (n_light_slots == 0) or bool(np.all(np.any(ap[:n_light_slots] > 0.0, axis=1)))
-    else:
-      lit_ok = True
-    # `env_intensity` is scalar, so any non-zero sky RGB channel suffices.
-    env_ok = (not env_var) or bool(np.any(ap[n_light_slots] > 0.0))
-    self._all_linear_slots_lit = lit_ok and env_ok
+    self._all_linear_slots_lit = _supports_linear_slots(
+      host_copy(self.authored_power)[0], self._slot_sizes, self._linear_names
+    )
 
   def refresh_slots(
     self,
@@ -1031,9 +1046,8 @@ class Relight:
     gate_known_closed = (gate is self.closed) or (not gate_is_always and vol is not None and vol.released)
     dev, n = self.device, self.nworld
     use_host_skip = _host_skip_allowed(dev, capturing=device_caps(dev).capturing())
-    pure_linear = not self.nonlinear_names and self._all_linear_slots_lit
     held_on_host = use_host_skip and self._held and not self._request_pending
-    linear_only = self._baked and gate_known_closed and (pure_linear or held_on_host)
+    linear_only = self._baked and gate_known_closed and (self.pure_linear or held_on_host)
     if linear_only and not self._has_linear_per_world:
       return
 
