@@ -1,8 +1,10 @@
 """The software wavefront's transport through the whole pipeline (`dispatch.needs_transport`,
 `WavefrontRenderer._render_transport_chunk`): an absorbing slab against Beer-Lambert, opaque
 surfaces seen past a medium against the ordinary wavefront, a solid glass sphere's refraction,
-the dispatch reason, the soft area shadows against the pass, a medium that scatters refused, and
-the same input rendering bit for bit alike."""
+the dispatch reason, the soft area shadows against the pass, single scattering (in a solid and
+in the world's medium) against the integral, K of N lights drawn against every light, an area
+light's stratified points against one, a white furnace, a medium's emission, its asymmetry without
+scattering, and the same input rendering bit for bit alike."""
 
 from __future__ import annotations
 
@@ -214,31 +216,246 @@ def _medium_box(medium: rw.Medium, half: float = 0.5) -> tuple[rw.SceneBuilder, 
   return b, mat
 
 
-@pytest.mark.parametrize("where", ["world", "solid"])
-def test_a_medium_that_scatters_is_refused(where: str):
-  """A frame the transport renders in a scene whose medium scatters (the world's, or a solid's)
-  raises before anything renders, naming the world or the instance and the material and
-  sigma_s; without a color output (no transport) the same scene is accepted."""
-  b = rw.SceneBuilder()
-  floor = b.add_material(rw.Material(name="floor", base_color=(0.6, 0.6, 0.55)))
-  b.add_instance("box", size=(1.0, 1.0, 0.05), material=floor, path="/floor")
-  fog = rw.Medium(sigma_a=(0.1, 0.1, 0.1), sigma_s=(0.5, 0.4, 0.3), g=0.2)
-  if where == "world":
-    b.set_world_medium(fog)
-    want = ("world", "world medium")
-  else:
-    box = b.add_material(rw.Material(name="fog", transmission_weight=1.0, specular_ior=1.0))
-    b.set_material_medium(box, fog)
-    b.add_instance("box", size=(0.3, 0.3, 0.3), material=box, path="/fog", xform=np.c_[np.eye(3), [0.0, 0.0, 0.4]])
-    want = ("/fog", "fog")
-  gpu = rw.upload(b.build(), DEVICE)
-  with pytest.raises(rw.scene.UnsupportedInputError, match=r"sigma_s \(0\.5, 0\.4, 0\.3\)") as err:
-    rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=55.0)], resolution=(RES, RES), settings=_settings())
-  assert (err.value.instance, err.value.material, err.value.field) == (*want, "sigma_s")
-  depth = rw.Renderer(
-    gpu, nworld=1, cameras=[rw.CameraSpec(fovy=55.0)], resolution=(RES, RES), settings=_settings(outputs=rw.Outputs.of("depth"))
+def _single_scattering(
+  x: float, y: float, sigma_a: float, sigma_s: float, g: float, light: np.ndarray, scale: np.ndarray, inv_range_sq: float
+) -> np.ndarray:
+  """The light a point light at `light` (radiance scale `scale` over the squared distance in its
+  range window, `punctual.eval_light`) scatters once into the ray down -z through the unit cube
+  at (x, y): midpoint rule over the chord of exp(-sigma_t t) sigma_s HG(g) the light's radiance
+  exp(-sigma_t l), l its path in the cube."""
+  steps = 4000
+  t = (np.arange(steps) + 0.5) / steps
+  p = np.stack([np.full(steps, x), np.full(steps, y), 0.5 - t], axis=-1)
+  v = light - p
+  d2 = np.sum(v * v, axis=-1)
+  l = v / np.sqrt(d2)[:, None]
+  with np.errstate(divide="ignore", invalid="ignore"):
+    exits = np.where(l > 0.0, (0.5 - p) / l, np.where(l < 0.0, (-0.5 - p) / l, np.inf))
+  inside = exits.min(axis=-1)
+  sigma_t = sigma_a + sigma_s
+  cos = -l[:, 2]
+  phase = (1.0 - g * g) / (4.0 * np.pi * (1.0 + g * g - 2.0 * g * cos) ** 1.5)
+  window = np.clip(1.0 - (d2 * inv_range_sq) ** 2, 0.0, 1.0) ** 2 if inv_range_sq >= 0.0 else d2
+  f = np.exp(-sigma_t * t) * sigma_s * phase * np.exp(-sigma_t * inside) * window / d2
+  return scale * float(f.mean())
+
+
+@pytest.mark.parametrize("g", [0.0, 0.6, -0.6])
+def test_single_scattering_matches_the_integral(g: float):
+  """A thin scattering cube (albedo 0.01: what scatters twice stays below 1 %) lit from the side by
+  a point light: the strata's single scattering over the cube's middle (24 x 24 pixels, the strata
+  noise of their mean well below 1 %) within 2 % of the integral along each pixel's ray."""
+  sigma_a, sigma_s = 0.99, 0.01
+  b, _mat = _medium_box(rw.Medium(sigma_a=(sigma_a,) * 3, sigma_s=(sigma_s,) * 3, g=g))
+  light = np.array([1.5, 0.0, 0.0])
+  b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=2.0e4, treat_as_point=True, xform=np.c_[np.eye(3), light]))
+  cam = rw.CameraSpec(fovy=2.0, projection="orthographic")
+  settings = _settings(exposure=rw.settings.Exposure(mode="manual", ev100=0.0))
+  res = 64
+  r = rw.Renderer(rw.upload(b.build(), DEVICE), nworld=1, cameras=[cam], resolution=(res, res), settings=settings)
+  try:
+    r.camera_pose.assign(np.array([[(0.0, 0.0, 3.0, *IDENT)]], np.float32))
+    r.render()
+    hdr = np.asarray(r.outputs.hdr.numpy()).reshape(res, res, -1)[..., :3].astype(np.float64)
+    packed = r._tables.light_pack.lights.numpy()[0, 0]  # noqa: SLF001
+    scale = np.asarray(packed["color_intensity"], np.float64)
+    inv_range_sq = float(packed["inv_range_sq"])
+    np.testing.assert_array_equal(packed["attenuation"], [1.0, 0.0, 0.0])
+  finally:
+    r.close()
+  roi = slice(20, 44)
+  centres = [(c + 0.5) / res * 2.0 - 1.0 for c in range(roi.start, roi.stop)]
+  want = np.mean(
+    [_single_scattering(x, y, sigma_a, sigma_s, g, light, scale, inv_range_sq) for x in centres for y in centres], axis=0
   )
-  depth.close()
+  got = hdr[roi, roi].reshape(-1, 3).mean(axis=0)
+  np.testing.assert_allclose(got, want, rtol=0.02)
+
+
+def _thin_cube_mean(scene: rw.Scene, pose: tuple[float, ...], settings: rw.RenderSettings) -> tuple[np.ndarray, float]:
+  """The mean HDR over the middle of a 32 x 32 orthographic view of `scene` (the thin cube's
+  single scattering) and its noise: the mean absolute difference of horizontally neighbouring
+  pixels there."""
+  res = 32
+  cam = rw.CameraSpec(fovy=2.0, projection="orthographic")
+  r = rw.Renderer(rw.upload(scene, DEVICE), nworld=1, cameras=[cam], resolution=(res, res), settings=settings)
+  try:
+    r.camera_pose.assign(np.array([[pose]], np.float32))
+    r.render()
+    hdr = np.asarray(r.outputs.hdr.numpy()).reshape(res, res, -1)[..., :3].astype(np.float64)
+  finally:
+    r.close()
+  roi = hdr[10:22, 10:22]
+  return roi.reshape(-1, 3).mean(axis=0), float(np.abs(np.diff(roi, axis=1)).mean())
+
+
+@pytest.mark.parametrize("tree", [False, True], ids=["rows", "tree"])
+def test_a_light_budget_keeps_the_single_scattering(tree: bool):
+  """Six lights around a thin scattering cube (albedo 0.01; four points and two directional
+  lights): a medium point drawing two of them (`lighting.max_exact` 2; with the light tree, its
+  directional and its local lights grouped as it holds them) renders the cube's mean within 3 %
+  of summing all six."""
+  b, _mat = _medium_box(rw.Medium(sigma_a=(0.99,) * 3, sigma_s=(0.01,) * 3, g=0.3))
+  for j in range(4):
+    a = j * np.pi / 2.0 + 0.3
+    at = np.c_[np.eye(3), [1.5 * np.cos(a), 1.5 * np.sin(a), 0.2 * j]]
+    b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=2.0e4, treat_as_point=True, xform=at))
+  for tilt in (0.5, -0.8):
+    c, s_ = np.cos(tilt), np.sin(tilt)
+    b.add_light(
+      rw.Light(
+        kind=rw.scene.LightKind.DISTANT,
+        intensity=5.0e3,
+        xform=np.c_[[[c, 0.0, s_], [0.0, 1.0, 0.0], [-s_, 0.0, c]], np.zeros(3)],
+      )
+    )
+  scene = b.build()
+  pose = (0.0, 0.0, 3.0, *IDENT)
+  exposure = rw.settings.Exposure(mode="manual", ev100=0.0)
+  every, _ = _thin_cube_mean(
+    scene, pose, _settings(exposure=exposure, lighting=rw.settings.Lights(camera_light=False, light_bvh=tree))
+  )
+  drawn, _ = _thin_cube_mean(
+    scene, pose, _settings(exposure=exposure, lighting=rw.settings.Lights(camera_light=False, light_bvh=tree, max_exact=2))
+  )
+  assert np.all(every > 0.0)
+  np.testing.assert_allclose(drawn, every, rtol=0.03)
+
+
+def test_area_rays_stratify_an_area_light_s_points():
+  """A thin cube scattering forward (g 0.8) beside a wide rect light, so that most of its noise is
+  the light's point: `shadows.area_rays` 8 points per draw, stratified on the light, keep the
+  cube's mean (within 5 %, one point per draw being the noisier) and at least halve its
+  pixel-to-pixel noise."""
+  b, _mat = _medium_box(rw.Medium(sigma_a=(0.198,) * 3, sigma_s=(0.002,) * 3, g=0.8))
+  b.add_light(
+    rw.Light(kind=rw.scene.LightKind.RECT, intensity=2.0e4, width=2.0, height=2.0, xform=np.c_[np.eye(3), [0.0, 0.0, 0.7]])
+  )
+  q = (np.sin(np.pi / 4), 0.0, 0.0, np.cos(np.pi / 4))  # looking along +y
+  pose = (0.0, -3.0, 0.0, *q)
+  exposure = rw.settings.Exposure(mode="manual", ev100=0.0)
+  one, one_noise = _thin_cube_mean(b.build(), pose, _settings(exposure=exposure))
+  eight, eight_noise = _thin_cube_mean(b.build(), pose, _settings(exposure=exposure, shadows=rw.settings.Shadows(area_rays=8)))
+  assert np.all(one > 0.0)
+  np.testing.assert_allclose(eight, one, rtol=0.05)
+  assert eight_noise < 0.5 * one_noise
+
+
+def test_a_white_furnace_keeps_the_background():
+  """A sphere that scatters and absorbs nothing in a uniform background without lights: every
+  path leaves it with its radiance, so it vanishes into the background (the mean over the
+  sphere's pixels within 2 %; repeated scattering and survival draws do not lose or gain light)."""
+  b = rw.SceneBuilder()
+  mat = b.add_material(rw.Material(transmission_weight=1.0, specular_ior=1.0, specular_roughness=0.0))
+  b.set_material_medium(mat, rw.Medium(sigma_s=(2.0, 2.0, 2.0), g=0.3))
+  b.add_instance("sphere", size=(0.5, 0.0, 0.0), material=mat)
+  cam = rw.CameraSpec(fovy=1.4, projection="orthographic")
+  settings = _settings(
+    environment=rw.settings.Environment(enabled=False, background_color=(0.5, 0.5, 0.5)),
+    exposure=rw.settings.Exposure(mode="manual", ev100=0.0),
+  )
+  res = 48
+  r = rw.Renderer(rw.upload(b.build(), DEVICE), nworld=1, cameras=[cam], resolution=(res, res), settings=settings)
+  try:
+    r.camera_pose.assign(np.array([[(0.0, 0.0, 3.0, *IDENT)]], np.float32))
+    r.render()
+    hdr = np.asarray(r.outputs.hdr.numpy()).reshape(res, res, -1)[..., :3].astype(np.float64)
+  finally:
+    r.close()
+  c = (np.arange(res) + 0.5) / res * 1.4 - 0.7
+  inside = (c[:, None] ** 2 + c[None, :] ** 2) < 0.45**2
+  background = hdr[0, 0]
+  assert np.all(background > 0.0)
+  np.testing.assert_allclose(hdr[inside].mean(axis=0), background, rtol=0.02)
+
+
+def _world_single_scattering(
+  x: float,
+  y: float,
+  z0: float,
+  sigma_t: float,
+  sigma_s: float,
+  g: float,
+  light: np.ndarray,
+  scale: np.ndarray,
+  inv_range_sq: float,
+) -> np.ndarray:
+  """The light a point light at `light` (as `_single_scattering`) scatters once into the ray down -z
+  from (x, y, z0) through a world medium (sigma_t, sigma_s, g) filling all space: midpoint rule
+  over 40 m of the ray (exp(-40 sigma_t) of it left) of exp(-sigma_t t) sigma_s HG(g) the light's
+  radiance exp(-sigma_t d), d its distance."""
+  steps = 40000
+  t = (np.arange(steps) + 0.5) * (40.0 / steps)
+  p = np.stack([np.full(steps, x), np.full(steps, y), z0 - t], axis=-1)
+  v = light - p
+  d2 = np.sum(v * v, axis=-1)
+  cos = -v[:, 2] / np.sqrt(d2)
+  phase = (1.0 - g * g) / (4.0 * np.pi * (1.0 + g * g - 2.0 * g * cos) ** 1.5)
+  window = np.clip(1.0 - (d2 * inv_range_sq) ** 2, 0.0, 1.0) ** 2 if inv_range_sq >= 0.0 else d2
+  f = np.exp(-sigma_t * t) * sigma_s * phase * np.exp(-sigma_t * np.sqrt(d2)) * window / d2
+  return scale * float(f.sum() * (40.0 / steps))
+
+
+def test_a_world_medium_scatters_a_light_s_glow():
+  """A camera inside a world medium (albedo 0.01) looking down at a point light below it: the glow
+  the strata integrate over a ring around the light (0.3 to 0.8 m off its axis) within 2 % of the
+  integral along each pixel's ray, which starts at the near plane."""
+  sigma_a, sigma_s, g = 0.99, 0.01, 0.5
+  b = rw.SceneBuilder()
+  b.set_world_medium(rw.Medium(sigma_a=(sigma_a,) * 3, sigma_s=(sigma_s,) * 3, g=g))
+  light = np.zeros(3)
+  b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=2.0e4, treat_as_point=True, xform=np.c_[np.eye(3), light]))
+  gpu = rw.upload(b.build(), DEVICE)
+  cam = rw.CameraSpec(fovy=2.0, projection="orthographic")
+  settings = _settings(exposure=rw.settings.Exposure(mode="manual", ev100=0.0))
+  res = 48
+  r = rw.Renderer(gpu, nworld=1, cameras=[cam], resolution=(res, res), settings=settings)
+  try:
+    r.camera_pose.assign(np.array([[(0.0, 0.0, 3.0, *IDENT)]], np.float32))
+    r.render()
+    hdr = np.asarray(r.outputs.hdr.numpy()).reshape(res, res, -1)[..., :3].astype(np.float64)
+    packed = r._tables.light_pack.lights.numpy()[0, 0]  # noqa: SLF001
+    scale = np.asarray(packed["color_intensity"], np.float64)
+    inv_range_sq = float(packed["inv_range_sq"])
+  finally:
+    r.close()
+  z0 = 3.0 - gpu.clip[0]
+  c = (np.arange(res) + 0.5) / res * 2.0 - 1.0
+  ring = [(i, j) for i in range(res) for j in range(res) if 0.3 <= np.hypot(c[j], c[i]) <= 0.8]
+  want = np.mean(
+    [_world_single_scattering(c[j], -c[i], z0, sigma_a + sigma_s, sigma_s, g, light, scale, inv_range_sq) for i, j in ring],
+    axis=0,
+  )
+  got = np.mean([hdr[i, j] for i, j in ring], axis=0)
+  np.testing.assert_allclose(got, want, rtol=0.02)
+
+
+def test_an_emitting_medium_adds_its_length():
+  """A cube that only emits (refraction index 1) against a black background: seen through it, its
+  emission times the 1 m it crosses."""
+  emission = np.array([0.3, 0.5, 0.7])
+  b, _mat = _medium_box(rw.Medium(emission=tuple(emission)))
+  cam = rw.CameraSpec(fovy=2.0, projection="orthographic")
+  img = _render(b.build(), (0.0, 0.0, 3.0, *IDENT), _settings(exposure=rw.settings.Exposure(mode="manual", ev100=0.0)), cam)
+  np.testing.assert_allclose(img[RES // 2, RES // 2], emission, rtol=1e-5)
+  np.testing.assert_array_equal(img[0, 0], 0.0)
+
+
+def test_the_phase_asymmetry_of_a_medium_that_does_not_scatter_changes_nothing():
+  """An absorbing cube lit from the side: its asymmetry g alone (no scattering) leaves the image bit
+  for bit."""
+
+  def view(g: float) -> np.ndarray:
+    b, _mat = _medium_box(rw.Medium(sigma_a=(0.4, 0.6, 0.8), g=g), half=0.3)
+    floor = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_weight=0.0))
+    b.add_instance("box", size=(2.0, 2.0, 0.05), material=floor, xform=np.c_[np.eye(3), [0.0, 0.0, -0.4]])
+    b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=50.0, radius=0.1, xform=np.c_[np.eye(3), [1.0, 0.3, 1.2]]))
+    cam = rw.CameraSpec(fovy=2.4, projection="orthographic")
+    return _render(b.build(), (0.0, 0.0, 3.0, *IDENT), _settings(), cam)
+
+  plain = view(0.0)
+  assert plain.max() > 0.0
+  np.testing.assert_array_equal(view(0.7), plain)
 
 
 def test_a_colored_medium_tints_the_shadow_it_casts():
@@ -273,9 +490,9 @@ def test_a_colored_medium_tints_the_shadow_it_casts():
 
 def test_the_same_input_renders_bit_identically():
   """Two renderers of one input through the transport, a lit floor under a solid glass sphere, a
-  graph box covering 0.4 of what lies behind, a thin pane and an absorbing, emitting cube: the
-  same raw HDR bit for bit."""
-  b, _mat = _medium_box(rw.Medium(sigma_a=(0.2, 0.3, 0.4), emission=(0.4, 0.3, 0.2)), half=0.2)
+  graph box covering 0.4 of what lies behind, a thin pane and a scattering cube: the same raw HDR
+  bit for bit."""
+  b, _mat = _medium_box(rw.Medium(sigma_a=(0.2, 0.3, 0.4), sigma_s=(1.0, 0.8, 0.6), g=0.4), half=0.2)
   floor = b.add_material(rw.Material(base_color=(0.6, 0.6, 0.55), specular_roughness=0.4))
   glass = b.add_material(rw.Material(transmission_weight=1.0, transmission_color=(0.7, 0.8, 0.9), specular_roughness=0.0))
   pane = b.add_material(rw.Material(transmission_weight=1.0, transmission_color=(0.9, 0.6, 0.3), geometry_thin_walled=True))
@@ -299,13 +516,13 @@ def test_the_same_input_renders_bit_identically():
 
 
 def test_the_block_width_does_not_change_the_image(monkeypatch: pytest.MonkeyPatch):
-  """The same frame (a glass sphere, its paths branching into pending parents, over an absorbing,
-  emitting cube) from one block of every sample and from blocks of 32 lanes: each sample's sums
-  are its own, bit for bit."""
+  """The same frame (a glass sphere, its paths branching into pending parents, over a scattering
+  cube) from one block of every sample and from blocks of 32 lanes: each sample's random draws
+  and sums are its own, bit for bit."""
   from raywarp.core.kernels import transport  # noqa: PLC0415
   from raywarp.core.trace.optix import transport_run  # noqa: PLC0415
 
-  b, _mat = _medium_box(rw.Medium(sigma_a=(0.2, 0.3, 0.4), emission=(0.4, 0.3, 0.2)))
+  b, _mat = _medium_box(rw.Medium(sigma_a=(0.2, 0.3, 0.4), sigma_s=(1.0, 0.8, 0.6), g=0.4))
   glass = b.add_material(rw.Material(transmission_weight=1.0, specular_roughness=0.0))
   b.add_instance("sphere", size=(0.3, 0.0, 0.0), material=glass, xform=np.c_[np.eye(3), [0.4, 0.4, 0.6]])
   b.add_light(

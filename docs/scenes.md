@@ -556,19 +556,20 @@ sigma_a = -ln(color) / d), or per-metre coefficients set on the material in its 
 
 ```python
 b = rw.SceneBuilder()
-ink = b.add_material(rw.Material(transmission_weight=1.0, specular_ior=1.33))
-b.set_material_medium(ink, rw.Medium(sigma_a=(0.9, 0.4, 0.1)))
-b.add_instance("box", size=(1.0, 1.0, 0.5), material=ink)
+fog = b.add_material(rw.Material(transmission_weight=1.0, specular_ior=1.0))
+b.set_material_medium(fog, rw.Medium(sigma_a=(0.05, 0.05, 0.05), sigma_s=(0.6, 0.6, 0.6), g=0.3))
+b.add_instance("box", size=(1.0, 1.0, 0.5), material=fog)
 ```
 
 `raywarp.scene.model.medium` converts Blender's Volume Absorption, Volume Scatter and Principled Volume
 closures (`blender_absorption`, `blender_scatter`, `blender_principled`). Frames of a scene with
 media run the transport on software traversal: camera, reflection and refraction paths cross the
-media in order, each segment adds its medium's emission and keeps its transmittance (both
-analytic), and shadow rays carry each segment's and each interface's transmittance. A frame the
-transport renders in a scene with a medium that scatters (sigma_s > 0) raises
-`rw.scene.UnsupportedInputError`: raywarp does not render volume scattering. A path past its
-boundary guard fails the frame: see
+media in order, single scattering is integrated from four strata of each segment with the lights
+sampled and shadowed (past the light budget, K of them drawn across the light tree's directional
+and local lights; an area light at `shadows.area_rays` points stratified on it, one without the
+pass), multiple scattering follows Henyey-Greenstein directions with spectral free flights and
+Russian roulette, and shadow rays carry each segment's and each interface's transmittance. A path
+past its boundary guard fails the frame: see
 [publishing frames of scenes with media](robotics.md#step-and-render-in-one-cuda-graph). The
 software GI's probes do not run through the transport yet: with GI on, a scene whose frames reach a
 medium or a shader graph the transport continues raises `rw.scene.UnsupportedInputError` (turn GI

@@ -45,6 +45,7 @@ from raywarp.core.kernels.wf_common import (
   AOV_TRANSPARENT_EPS,
   EV_BASE,
   EV_BUDGET,
+  EV_EVENT,
   EV_PHASE,
   EV_TOTAL,
   EV_VALID,
@@ -52,6 +53,7 @@ from raywarp.core.kernels.wf_common import (
   FLAG_SHIFT,
   SH_FLAG_DIRECT,
   SH_FLAG_INDIRECT,
+  SH_FLAG_TINTED,
   SH_FLAG_TRANSLUCENT,
   SLOT_WORDS,
   START_CAMERA,
@@ -82,9 +84,12 @@ from raywarp.core.kernels.wf_common import (
   WavefrontGeo,
   _apply_jitter,
   _apply_rolling_shutter,
+  _finite_shadow_ray,
   _optics_hit,
   _pack_wf,
+  _store_bounded_slot,
   _wf_blend_smooth,
+  _window_slot,
   decode_vis_hit_raw,
   fast_div,
   load_vis_raw,
@@ -98,7 +103,10 @@ from raywarp.core.kernels.wf_common import (
 )
 from raywarp.core.kernels.wf_secondary import make_area_items, make_layer_terms, resolve_budget_row
 from raywarp.core.shade.environment.background import make_background
+from raywarp.core.shade.lights import area as area_lights
 from raywarp.core.shade.lights import bvh as bvh_lib
+from raywarp.core.shade.lights import evaluators, punctual
+from raywarp.core.shade.lights import ies as ies_lib
 from raywarp.core.shade.lights import visible as visible_lights
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials import evaluate, graph, material
@@ -360,6 +368,7 @@ KIND_RAY: Final = KIND_TRANSMITTED | KIND_ROUGH | KIND_BOUNCED
 KIND_AOV: Final = 1 << 8
 KIND_LAYERED: Final = 1 << 9
 KIND_SHELL_SHIFT: Final = 10
+KIND_VERTEX: Final = KIND_LAYERED | ~((1 << KIND_SHELL_SHIFT) - 1)
 
 # Spectral channel of a state: RGB until a dispersive interface splits it.
 CHANNEL_RGB: Final = -1
@@ -369,8 +378,9 @@ CHANNEL_RGB: Final = -1
 # distance the lane's current ray starts past the surface point it leaves, along the ray (its
 # spawn offset: the segment through the medium starts at the surface, a float), the share of its
 # first surface the direct and indirect AOVs divide by (`primary_scale`, a float), the root's pixel
-# (its flat index in the world's output images, `camera.buffer_index`). A failure reports the pixel
-# and the sample.
+# (its flat index in the world's output images, `camera.buffer_index`), the length of the segment
+# whose single scattering the lane's strata sample (a float). A failure reports the pixel and the
+# sample.
 R_FLAGS: Final = 0
 R_PATH_EVENTS: Final = 1
 R_TREE_EVENTS: Final = 2
@@ -378,6 +388,7 @@ R_SAMPLE: Final = 3
 R_SPAWN: Final = 4
 R_PSCALE: Final = 5
 R_PIXEL: Final = 6
+R_SEGMENT: Final = 7
 
 # An event row's columns past `wf_common.EV_*` (word `event_base + column * Q + lane`): the
 # current hit (`VisBuffer` encoding, 4 words) and the reflection supplement (the environment a
@@ -800,6 +811,33 @@ CHILD_COAT: Final = 1
 CHILD_THROUGH: Final = 2
 CHILD_INTERNAL: Final = 3
 CHILDREN: Final = 4
+# A state's `S_NEXT_EVENT` at a scattering vertex in a medium: its one child leaves along the phase
+# function's sample.
+EVENT_SCATTER: Final = EVENT_END + 1
+# The lane's volume work (`EV_EVENT`): none (a surface event or nothing), stratum j of its segment's
+# single scattering (VOLUME_STRATUM + j, j < VOLUME_STRATA), the lights of its scattering vertex.
+VOLUME_NONE: Final = 0
+VOLUME_STRATUM: Final = 1
+VOLUME_STRATA: Final = 4
+VOLUME_VERTEX: Final = VOLUME_STRATUM + VOLUME_STRATA
+# Draws of a segment's key (`volume_key`): the free flight's channel and distance, the survival
+# draw, the phase function's two; a medium point's own stream (POINT_STREAM + its stratum, or
+# VOLUME_STRATA for a vertex): its stratum's jitter and channel, its light selection's jitter and,
+# from PD_LIGHT on, two words per light it samples (the digital shift of the light's points).
+DIM_CHANNEL: Final = 0
+DIM_FLIGHT: Final = 1
+DIM_SURVIVE: Final = 2
+DIM_PHASE: Final = 3
+POINT_STREAM: Final = 16
+PD_JITTER: Final = 0
+PD_CHANNEL: Final = 1
+PD_SELECT: Final = 2
+PD_LIGHT: Final = 3
+# Past this scattering depth a path survives with probability clamp(max(throughput), SURVIVAL_MIN,
+# SURVIVAL_MAX) and divides its throughput by it.
+SURVIVAL_DEPTH: Final = 3
+SURVIVAL_MIN: Final = 0.05
+SURVIVAL_MAX: Final = 0.95
 # Root flags: the camera sample writes the observation outputs (depth, segment, first hit,
 # surface AOVs) at its first visible surface and has not yet; its first surface event (where it
 # writes the direct and indirect AOVs and sums the soft area shadows, `TransportArea`) is ahead;
@@ -976,15 +1014,232 @@ def _set_phase(lay: TransportLayout, lane: int, phase: int):
   set_i(lay, lay.event_base, wp.static(EV_PHASE), lane, phase)
 
 
+@wp.func
+def volume_key(
+  # Model:
+  lay: TransportLayout,
+  # In:
+  base: int,
+  slot: int,
+) -> wp.uint32:
+  """The random key of the segment and vertex of the state at `slot` of the region at `base`
+  (`medium.path_key`): its pixel and frame seed, its sample, its random counter mixed with the bits
+  of its travelled distance (paths of one sample may share a counter), its scattering depth."""
+  return medium.path_key(
+    get_i(lay, base, wp.static(S_KEY_LO), slot),
+    get_i(lay, base, wp.static(S_KEY_HI), slot),
+    get_i(lay, base, wp.static(S_RNG), slot) ^ get_i(lay, base, wp.static(S_TRAVELLED), slot),
+    get_i(lay, base, wp.static(S_SCATTER), slot),
+  )
+
+
+@wp.func
+def point_rand(
+  # In:
+  key: wp.uint32,
+  point: int,
+  dim: int,
+) -> float:
+  """Draw `dim` of medium point `point`'s stream of a segment key (`POINT_STREAM`)."""
+  return medium.path_rand(wp.rand_init(int(key), wp.static(POINT_STREAM) + point), dim)
+
+
+@wp.func
+def point_bits(
+  # In:
+  key: wp.uint32,
+  point: int,
+  dim: int,
+) -> int:
+  """Draw `dim` of medium point `point`'s stream as 32 random bits (`point_rand`)."""
+  return wp.randi(wp.rand_init(int(wp.rand_init(int(key), wp.static(POINT_STREAM) + point)), dim))
+
+
+@wp.func
+def light_row(
+  # Model:
+  extras: wp.array1d[bvh_lib.LightExtras],
+  # In:
+  slot: int,
+) -> int:
+  """The light row of `slot` in the lights grouped as the light tree holds them (`Lights.extras`):
+  its directional lights (`bvh_dir_lights`), then its local lights in tree order (`bvh_order`);
+  `slot` itself without a tree (every row once either way)."""
+  if extras.shape[0] > 0:
+    e = extras[0]
+    if e.bvh_active != 0:
+      if slot < e.bvh_ndir:
+        return e.bvh_dir_lights[slot]
+      return e.bvh_order[slot - e.bvh_ndir]
+  return slot
+
+
+@wp.func
+def light_budget(
+  # Model:
+  rt: toggles.Toggles,
+  # In:
+  n: int,
+) -> int:
+  """K, the lights a medium point samples of `n`: the least of `n`, a non-zero `max_exact`
+  (`light_cap`) and a non-zero `max_casters` (`budget`); every light once when K is `n`."""
+  k = n
+  if rt.light_cap > 0:
+    k = wp.min(k, rt.light_cap)
+  if rt.budget > 0:
+    k = wp.min(k, rt.budget)
+  return k
+
+
+@wp.func
+def _plane_density(
+  # In:
+  centre: wp.vec3,
+  half_u: wp.vec3,
+  half_v: wp.vec3,
+  disk: bool,
+  x: wp.vec3,
+  l: wp.vec3,
+) -> float:
+  """The solid-angle density at direction `l` from `x` of points uniform in area on the rectangle
+  `centre` + s `half_u` + t `half_v` (|s|, |t| <= 1; `disk`: the disk s^2 + t^2 <= 1 of those
+  orthogonal half axes): distance^2 / (|cos| area), 0 where `l` misses it."""
+  n = wp.cross(half_u, half_v)
+  quad = wp.length(n)
+  if quad <= 0.0:
+    return 0.0
+  n = n / quad
+  cos_l = wp.dot(l, n)
+  if wp.abs(cos_l) < 1.0e-8:
+    return 0.0
+  t = wp.dot(centre - x, n) / cos_l
+  if t <= 0.0:
+    return 0.0
+  q = x + l * t - centre
+  su = wp.dot(q, half_u) / wp.length_sq(half_u)
+  sv = wp.dot(q, half_v) / wp.length_sq(half_v)
+  edge = float(1.0 + 1.0e-4)
+  area = 4.0 * quad
+  if disk:
+    if su * su + sv * sv > edge * edge:
+      return 0.0
+    area = wp.pi * quad
+  elif wp.abs(su) > edge or wp.abs(sv) > edge:
+    return 0.0
+  return t * t / (wp.abs(cos_l) * area)
+
+
+@wp.func
+def area_density(
+  # Model:
+  al: area_lights.AreaLight,
+  # In:
+  x: wp.vec3,
+  l: wp.vec3,
+) -> float:
+  """The solid-angle density [1/sr] of `sample_area` from `x` at direction `l` (0 where it does
+  not sample)."""
+  if al.shape == wp.static(area_lights.SHAPE_SPHERE):
+    w = al.center - x
+    d2 = wp.length_sq(w)
+    r2 = al.radius * al.radius
+    if d2 <= r2:
+      return 0.0
+    cos_max = wp.sqrt(wp.max(1.0 - r2 / d2, 0.0))
+    if wp.dot(l, w) < cos_max * wp.sqrt(d2) or cos_max >= 1.0:
+      return 0.0
+    return 1.0 / (2.0 * wp.pi * (1.0 - cos_max))
+  if al.shape == wp.static(area_lights.SHAPE_RECT):
+    hu = al.axis_x * al.half[0]
+    hv = al.axis_y * al.half[1]
+    planar = _plane_density(al.center, hu, hv, False, x, l)
+    r = area_lights.rect_of(al, x)
+    if planar <= 0.0 or r.tiny:
+      return planar
+    return 1.0 / (r.g01 + r.g23)
+  if al.shape == wp.static(area_lights.SHAPE_DISK):
+    return _plane_density(al.center, al.axis_x * al.radius, al.axis_y * al.radius, True, x, l)
+  c, ax, ay = area_lights.facing_axes(al, x)
+  return _plane_density(c, ax, ay, False, x, l)
+
+
+@wp.func
+def sample_area(
+  # Model:
+  al: area_lights.AreaLight,
+  # In:
+  x: wp.vec3,
+  u: wp.vec2,
+) -> tuple[wp.vec3, float]:
+  """A point of area light `al` drawn by `u` for medium point `x` (a rect's uniform in solid angle,
+  `area.sample_rect`; a sphere's uniform in its cone, a disk's and a tube's silhouette's uniform in
+  area, `area.sample_curved`) and its solid-angle density (`area_density`)."""
+  if al.shape == wp.static(area_lights.SHAPE_RECT):
+    y = area_lights.sample_rect(area_lights.rect_of(al, x), u)
+  else:
+    y = area_lights.sample_curved(al, x, u)
+  d = wp.length(y - x)
+  if d <= 0.0:
+    return y, 0.0
+  return y, area_density(al, x, (y - x) / d)
+
+
+@wp.func
+def area_emitted(
+  # Model:
+  lit: Lights,
+  light: punctual.Light,
+  al: area_lights.AreaLight,
+  # In:
+  x: wp.vec3,
+  y: wp.vec3,
+  l: wp.vec3,
+) -> wp.vec3:
+  """The radiance area light `light` (`al`) sends from its point `y` to `x` (`l` the direction
+  from `x` to `y`), as its LTC form lights a surface: its uniform radiance (none behind a rect's or
+  disk's face), range window, ShapingAPI cone, IES profile and a rect's texture."""
+  if al.shape == wp.static(area_lights.SHAPE_RECT) or al.shape == wp.static(area_lights.SHAPE_DISK):
+    if wp.dot(x - y, al.normal) <= 0.0:
+      return wp.vec3(0.0)
+  le = al.radiance * area_lights._emitter_range_window(al, x)
+  if light.cos_outer > wp.static(punctual.NO_CONE):
+    le = le * punctual.cone_factor(light, -wp.dot(l, light.dir))
+  if (lit.bits & wp.static(toggles.CLASS_IES)) != 0:
+    le = le * ies_lib.factor(lit.ies, light, l)
+  if al.shape == wp.static(area_lights.SHAPE_RECT):
+    le = wp.cw_mul(le, visible_lights.rect_texture(light, lit.extras, y))
+  return le
+
+
+@wp.func
+def punctual_radiance(
+  # Model:
+  lit: Lights,
+  light: punctual.Light,
+  # In:
+  x: wp.vec3,
+) -> tuple[wp.vec3, float, wp.vec3]:
+  """(direction to the light, distance, radiance scale) of punctual `light` at medium point `x`:
+  `punctual.eval_light` with its spot cone and lobes, IES profile and gobo, as a surface sees it."""
+  spotted = (lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
+  l, dist, e = punctual.eval_light(light, spotted, x, lit.falloff_floor)
+  if (lit.bits & wp.static(toggles.CLASS_IES)) != 0:
+    e = e * ies_lib.factor(lit.ies, light, l)
+  if light.tex_id >= 0 and light.type == wp.static(punctual.LIGHT_SPOT):
+    e = wp.cw_mul(e, evaluators._gobo_factor(lit, light, l))
+  return l, dist, e
+
+
 @wp.struct
 class SegmentEnd:
   """Where a state's segment ends (`make_advance_transport`'s `segment_end`): its hit, the distance
-  along its ray, and a visible light in front of a camera path (its radiance)."""
+  along its ray, and a visible light in front of a camera path (its radiance and row, -1: none)."""
 
   hit: Hit
   t_end: float
   lit_end: bool
   light: wp.vec3
+  li: int
 
 
 @wp.struct
@@ -1047,11 +1302,12 @@ class SurfaceEvent:
 
 
 @wp.func
-def graph_ray(kind_word: int) -> int:
-  """The `graph.RAY_*` bits of a state's ray (kind word `kind_word`), as the wavefront's layers and
-  reflections pass them: a reflection path's glossy reflection; a camera path past a transmission
-  its (rough: glossy, else singular) transmission, past a total internal reflection its
-  reflection, else a camera ray."""
+def graph_ray(kind_word: int, scattered: int) -> int:
+  """The `graph.RAY_*` bits of a state's ray (kind word `kind_word`, `scattered` vertices on its
+  path), as the wavefront's layers and reflections pass them: a reflection path's glossy
+  reflection; a camera path past a transmission its (rough: glossy, else singular) transmission,
+  past a total internal reflection its reflection, past a scattering vertex none of them, else a
+  camera ray."""
   if (kind_word & wp.static(KIND_MASK)) == wp.static(KIND_REFLECTION):
     return wp.static(graph.RAY_GLOSSY | graph.RAY_REFLECTION)
   lobe = wp.where((kind_word & wp.static(KIND_ROUGH)) != 0, wp.static(graph.RAY_GLOSSY), wp.static(graph.RAY_SINGULAR))
@@ -1059,6 +1315,8 @@ def graph_ray(kind_word: int) -> int:
     return wp.static(graph.RAY_TRANSMISSION) | lobe
   if (kind_word & wp.static(KIND_BOUNCED)) != 0:
     return wp.static(graph.RAY_REFLECTION) | lobe
+  if scattered > 0:
+    return 0
   return wp.static(graph.RAY_CAMERA)
 
 
@@ -1402,7 +1660,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     ev.point = origin + direction * ev.hit.dist
     ev.cone = get_f(lay, b, wp.static(S_FOOTPRINT), k) + spread * get_f(lay, b, wp.static(S_TRAVELLED), k)
     ev.glane = graph.lane_of(wp.int64(lane), mats.graph_scratch)
-    ray = graph_ray(get_i(lay, b, wp.static(S_KIND), k))
+    ray = graph_ray(get_i(lay, b, wp.static(S_KIND), k), get_i(lay, b, wp.static(S_SCATTER), k))
     mat_id, nleaf, gctx = begin_hit(
       geo, mats, cams, out, worldid, ev.hit, ev.point, direction, ev.cone, get_i(lay, b, wp.static(S_CAMERA), k), ray, ev.glane
     )
@@ -1611,52 +1869,342 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
       end.t_end = end.hit.dist
     end.lit_end = False
     end.light = wp.vec3(0.0)
+    end.li = -1
     kind = get_i(lay, base, wp.static(S_KIND), k) & wp.static(KIND_MASK)
     if kind == wp.static(KIND_CAMERA) and (lit.bits & wp.static(toggles.SCENE_VISIBLE_LIGHTS)) != 0 and lit.nvisible > 0:
-      s_res, _li = visible_lights.closest_textured_entry(
+      s_res, li = visible_lights.closest_textured_entry(
         lit.lights, lit.visible, lit.nvisible, lit.extras, worldid, origin, direction, end.t_end
       )
       if s_res[3] > 0.0:
         end.light = wp.vec3(s_res[0], s_res[1], s_res[2])
         end.lit_end = True
         end.t_end = s_res[3]
+        end.li = li
     return end
 
   @wp.func
-  def finish_segment(
+  def shadows_on(
     # Model:
+    geo: WavefrontGeo,
+  ) -> bool:
+    """Whether direct light is shadowed (as the surfaces' shapers decide)."""
+    return (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
+
+  @wp.func
+  def vertex_instance(
+    # Model:
+    view: medium.MediaView,
+    # In:
+    shell: int,
+  ) -> int:
+    """The instance a medium receives light as (light linking): its shell's owner, -1 for the
+    world's medium (`shell` -1)."""
+    if shell < 0:
+      return -1
+    return view.shells.owner[shell]
+
+  @wp.func
+  def light_share(
+    # Model:
+    geo: WavefrontGeo,
+    lit: Lights,
+    view: medium.MediaView,
+    lay: TransportLayout,
+    # In:
+    base: int,
+    k: int,
+    worldid: int,
+    li: int,
+    samples: int,
+  ) -> float:
+    """The share of the radiance of visible light row `li` a camera path's segment ends at that the
+    path carries. All before it scatters. After: none past a bend since its last vertex and none
+    for a light not linked to that vertex's medium (its shadow rays carry what reaches it); all
+    past a delta lobe or past an ordinary layer that vertex's shadow rays stop at; none from the
+    first vertex (the strata carry single scattering) and for a punctual light; else the phase
+    function's power-heuristic share against the light's samples (`volume_light`: `samples`
+    points each time the light is drawn)."""
+    if get_i(lay, base, wp.static(S_SCATTER), k) == 0:
+      return 1.0
+    pdf = get_f(lay, base, wp.static(S_PDF), k)
+    if pdf == 0.0:
+      return 0.0
+    kind_word = get_i(lay, base, wp.static(S_KIND), k)
+    if lit.extras.shape[0] > 0:
+      instance = vertex_instance(view, (kind_word >> wp.static(KIND_SHELL_SHIFT)) - 1)
+      if not bvh_lib.light_linked(lit.extras[0], li, instance):
+        return 0.0
+    if pdf < 0.0:
+      return 1.0
+    stopped = shadows_on(geo) and (geo.rt.flags & wp.static(toggles.TRANSLUCENT_SHADOWS)) == 0
+    if (kind_word & wp.static(KIND_LAYERED)) != 0 and stopped:
+      return 1.0
+    if get_i(lay, base, wp.static(S_SCATTER), k) == 1:
+      return 0.0
+    light = punctual.fetch(lit, worldid, li)
+    if (lit.bits & wp.static(toggles.CLASS_AREA)) == 0 or light.shape == wp.static(area_lights.SHAPE_NONE):
+      return 0.0
+    n = lit.nlight
+    count = light_budget(geo.rt, n)
+    per_light = wp.where(count >= n, 1.0, float(count) / float(n))
+    density = area_density(
+      area_lights.area_of(light), get_v(lay, base, wp.static(S_ORIGIN), k), get_v(lay, base, wp.static(S_DIRECTION), k)
+    )
+    return medium.power_heuristic(pdf, per_light * float(samples) * density)
+
+  @wp.func
+  def light_ray(
+    # Out:
+    sq: BoundedShadowBatch,
+    # In:
+    light: punctual.Light,
+    worldid: int,
+    li: int,
+    x: wp.vec3,
+    l: wp.vec3,
+    max_d: float,
+    f: wp.vec3,
+    shadow_flags: int,
+    lane: int,
+  ) -> wp.vec3:
+    """Light `f` arriving at medium point `x` from light row `li` along `l` (its shadow ray `max_d`
+    long): a shadow ray (flags `shadow_flags`; -1: unshadowed) carries it when the light casts
+    shadows, else it is returned."""
+    if f[0] == 0.0 and f[1] == 0.0 and f[2] == 0.0:
+      return wp.vec3(0.0)
+    if shadow_flags >= 0 and light.cast_shadow and max_d > 0.0:
+      idx = _window_slot(sq)
+      if idx >= 0:
+        _store_bounded_slot(sq, idx, x, l, max_d, f, worldid, shadow_flags, lane, li)
+      return wp.vec3(0.0)
+    return f
+
+  @wp.func
+  def volume_light(
+    # Model:
+    lit: Lights,
+    # Out:
+    sq: BoundedShadowBatch,
+    # In:
+    worldid: int,
+    li: int,
+    x: wp.vec3,
+    direction: wp.vec3,
+    weight: wp.vec3,
+    g: float,
+    instance: int,
+    pattern: wp.vec3i,
+    samples: int,
+    per_light: float,
+    mis: bool,
+    shadow_flags: int,
+    lane: int,
+  ) -> wp.vec3:
+    """The light light row `li` scatters at medium point `x` into a path along `direction` whose
+    throughput there, sigma_s included, is `weight` (phase asymmetry `g`): an area light's radiance
+    at `x` from `samples` of its points (`sample_area`, `area_emitted`; points 0 .. samples - 1 of
+    the shadow sequence under the shift of `pattern`, `area.sequence_point`: stratified on the
+    light), a punctual light's (`punctual_radiance`), times the phase function, over the light's
+    sample density and its samples' expected count (`per_light`: 1 when every light is summed,
+    K / N when K of N are drawn; times `samples` for an area light); with `mis`, an area light
+    camera rays see is weighed against the phase function's sample by the power heuristic. Each
+    sample's shadow ray carries it (`light_ray`); nothing when the light is off or not linked to the
+    medium's `instance`."""
+    light = punctual.fetch(lit, worldid, li)
+    if not light.active:
+      return wp.vec3(0.0)
+    if lit.extras.shape[0] > 0 and not bvh_lib.light_linked(lit.extras[0], li, instance):
+      return wp.vec3(0.0)
+    imm = wp.vec3(0.0)
+    if (lit.bits & wp.static(toggles.CLASS_AREA)) != 0 and light.shape != wp.static(area_lights.SHAPE_NONE):
+      al = area_lights.area_of(light)
+      listed = mis and (lit.bits & wp.static(toggles.SCENE_VISIBLE_LIGHTS)) != 0
+      if listed:
+        listed = visible_lights.listed(lit.visible, lit.nvisible, li)
+      for j in range(samples):
+        y, density = sample_area(al, x, area_lights.sequence_point(j, pattern))
+        if density > 0.0:
+          dist = wp.length(y - x)
+          l = (y - x) / dist
+          phase = medium.hg_phase(g, wp.dot(direction, l))
+          count = per_light * float(samples) * density
+          share = float(1.0)
+          if listed:
+            share = medium.power_heuristic(count, phase)
+          f = wp.cw_mul(weight, area_emitted(lit, light, al, x, y, l)) * (phase * share / count)
+          imm += light_ray(sq, light, worldid, li, x, l, dist * wp.static(area_lights.SHADOW_END), f, shadow_flags, lane)
+    else:
+      l0, _dist, e = punctual_radiance(lit, light, x)
+      f = wp.cw_mul(weight, e) * (medium.hg_phase(g, wp.dot(direction, l0)) / per_light)
+      l, max_d = _finite_shadow_ray(light, x, l0)
+      imm = light_ray(sq, light, worldid, li, x, l, max_d, f, shadow_flags, lane)
+    return imm
+
+  @wp.func
+  def volume_lights(
+    # Model:
+    geo: WavefrontGeo,
+    lit: Lights,
+    env: EnvironmentArrays,
+    # Out:
+    sq: BoundedShadowBatch,
+    # In:
+    worldid: int,
+    x: wp.vec3,
+    direction: wp.vec3,
+    weight: wp.vec3,
+    g: float,
+    instance: int,
+    key: wp.uint32,
+    point: int,
+    samples: int,
+    mis: bool,
+    shadow_flags: int,
+    lane: int,
+    headlight_dir: wp.vec3,
+  ) -> wp.vec3:
+    """`volume_light` of every light when there are at most K (`light_budget`), else of K drawn
+    stratified by medium point `point`'s stream over the lights grouped as the light tree holds
+    them (`light_row`: its directional and its local lights in proportion to their counts, each
+    light 1/N), an area light at `samples` stratified points; plus the headlight's (a directional
+    light, unshadowed); returns the unshadowed part."""
+    imm = wp.vec3(0.0)
+    n = lit.nlight
+    count = light_budget(geo.rt, n)
+    per_light = float(1.0)
+    jitter = float(0.0)
+    if count < n:
+      per_light = float(count) / float(n)
+      jitter = point_rand(key, point, wp.static(PD_SELECT))
+    for j in range(count):
+      li = j
+      if count < n:
+        li = light_row(lit.extras, wp.min(int((float(j) + jitter) / float(count) * float(n)), n - 1))
+      pattern = wp.vec3i(
+        0, point_bits(key, point, wp.static(PD_LIGHT) + 2 * j), point_bits(key, point, wp.static(PD_LIGHT) + 2 * j + 1)
+      )
+      imm += volume_light(
+        lit, sq, worldid, li, x, direction, weight, g, instance, pattern, samples, per_light, mis, shadow_flags, lane
+      )
+    if (geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0:
+      p = env.params
+      head = p.headlight_color * (p.headlight_intensity / exposure_at(env.exposure, worldid))
+      imm += wp.cw_mul(weight, head) * medium.hg_phase(g, -wp.dot(direction, headlight_dir))
+    return imm
+
+  @wp.func
+  def has_lights(
+    # Model:
+    geo: WavefrontGeo,
+    lit: Lights,
+  ) -> bool:
+    """Whether a medium point has lights to sample (the scene's or the headlight)."""
+    return lit.nlight > 0 or (geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0
+
+  @wp.func
+  def finish_segment(  # noqa: C901, PLR0915 (a segment's free flight, its end and the event after it)
+    # Model:
+    geo: WavefrontGeo,
+    mats: LayeredMaterials,
+    lit: Lights,
+    cams: Cameras,
     env: EnvironmentArrays,
     lay: TransportLayout,
     work: TransportWork,
     # In:
+    chunk: WavefrontChunk,
     base: int,
     k: int,
     lane: int,
     end: SegmentEnd,
+    # Out:
+    out: OutputArrays,
   ):
     """Ends the segment of the state at `k` of the region at `base` (input slot `k` holds it as it
-    was) past its emission: the throughput times the medium's transmittance (analytic). A visible
-    light then ends a camera path with its radiance, a miss with the background (a reflection
-    path: the environment its parent saw); a hit becomes the lane's surface event."""
+    was) past its emission and single scattering. In a medium that scatters a free flight (the
+    uniform mixture of the channels' exponentials) either scatters short of the end, the
+    throughput times the transmittance and sigma_s over the flight's density, past depth
+    SURVIVAL_DEPTH a survival draw: a vertex (the lights of a vertex past the first, then its one
+    child, `EVENT_SCATTER`; a camera root still without its observation outputs writes them along
+    its straight ray and drops its AOV surface) or passes, the throughput times the
+    transmittance over the flight's probability of passing. Elsewhere the transmittance (analytic).
+    A visible light then ends a camera path with its share of its radiance (`light_share`), a miss
+    with the background (an unscattered reflection path: the environment its parent saw); a hit
+    becomes the lane's surface event."""
     worldid = get_i(lay, base, wp.static(S_WORLD), k)
+    origin = get_v(lay, base, wp.static(S_ORIGIN), k)
     direction = get_v(lay, base, wp.static(S_DIRECTION), k)
     beta = get_v(lay, base, wp.static(S_BETA), k)
     kind_word = get_i(lay, base, wp.static(S_KIND), k)
     kind = kind_word & wp.static(KIND_MASK)
+    depth = get_i(lay, base, wp.static(S_SCATTER), k)
     travelled = get_f(lay, base, wp.static(S_TRAVELLED), k)
     view = media_view(work, lay)
-    m = medium.top_medium(view.table, view.stack, get_i(lay, base, wp.static(S_STACK), k), lane)
-    seg = end.t_end + get_f(lay, lay.root_base, wp.static(R_SPAWN), lane)
-    if seg > 0.0:
-      beta = wp.cw_mul(beta, medium.attenuation(view.table.sigma_a[m] + view.table.sigma_s[m], seg))
+    size = get_i(lay, base, wp.static(S_STACK), k)
+    m = medium.top_medium(view.table, view.stack, size, lane)
+    sigma_s = view.table.sigma_s[m]
+    sigma_t = view.table.sigma_a[m] + sigma_s
+    spawn = get_f(lay, lay.root_base, wp.static(R_SPAWN), lane)
+    seg = end.t_end + spawn
+    if seg > 0.0 and (sigma_s[0] > 0.0 or sigma_s[1] > 0.0 or sigma_s[2] > 0.0):
+      key = volume_key(lay, base, k)
+      t_s = medium.sample_free_flight(
+        sigma_t, medium.path_rand(key, wp.static(DIM_CHANNEL)), medium.path_rand(key, wp.static(DIM_FLIGHT))
+      )
+      if t_s < seg:
+        flags = get_i(lay, lay.root_base, wp.static(R_FLAGS), lane)
+        if kind == wp.static(KIND_CAMERA) and (flags & wp.static(ROOT_OBS)) != 0:
+          ev = SurfaceEvent()
+          miss = end.hit.instance_id == -1
+          if not miss:
+            ev = surface_event(geo, mats, cams, out, env, view, lay, k, lane, 0)
+          i = get_i(lay, base, wp.static(S_SAMPLE), k)
+          observe(geo, mats, cams, env, lay, chunk, lane, worldid, i, ev, direction, travelled + seg, miss, out)
+          flags = get_i(lay, lay.root_base, wp.static(R_FLAGS), lane)
+        if kind == wp.static(KIND_CAMERA):
+          set_i(lay, lay.root_base, wp.static(R_FLAGS), lane, flags & ~wp.static(ROOT_AOV))
+        beta = wp.cw_mul(wp.cw_mul(beta, medium.attenuation(sigma_t, t_s)), sigma_s) / medium.free_flight_density(sigma_t, t_s)
+        depth += 1
+        if depth > wp.static(SURVIVAL_DEPTH):
+          survive = wp.clamp(wp.max(beta[0], wp.max(beta[1], beta[2])), wp.static(SURVIVAL_MIN), wp.static(SURVIVAL_MAX))
+          if medium.path_rand(key, wp.static(DIM_SURVIVE)) >= survive:
+            beta = wp.vec3(0.0)
+          else:
+            beta = beta / survive
+        set_f(lay, base, wp.static(S_TRAVELLED), k, travelled + t_s)
+        if beta[0] == 0.0 and beta[1] == 0.0 and beta[2] == 0.0:
+          set_i(lay, base, wp.static(S_NEXT_EVENT), k, wp.static(EVENT_END))
+          _set_phase(lay, lane, wp.static(PHASE_NEXT))
+          return
+        set_v(lay, base, wp.static(S_ORIGIN), k, origin + direction * (t_s - spawn))
+        set_v(lay, base, wp.static(S_BETA), k, beta)
+        set_i(lay, base, wp.static(S_SCATTER), k, depth)
+        set_f(lay, base, wp.static(S_REMAINING), k, get_f(lay, base, wp.static(S_REMAINING), k) - (t_s - spawn))
+        set_f(lay, lay.root_base, wp.static(R_SPAWN), lane, 0.0)
+        set_i(lay, base, wp.static(S_NEXT_EVENT), k, wp.static(EVENT_SCATTER))
+        if depth >= 2 and has_lights(geo, lit):
+          for c in range(wp.static(EV_BASE), wp.static(EV_BUDGET) + 1):
+            set_i(lay, lay.event_base, c, lane, 0)
+          set_i(lay, lay.event_base, wp.static(EV_EVENT), lane, wp.static(VOLUME_VERTEX))
+          _set_phase(lay, lane, wp.static(PHASE_EMIT))
+        else:
+          _set_phase(lay, lane, wp.static(PHASE_NEXT))
+        return
+      survival = medium.free_flight_survival(sigma_t, seg)
+      if survival > 0.0:
+        beta = wp.cw_mul(beta, medium.attenuation(sigma_t, seg)) / survival
+      else:
+        beta = wp.vec3(0.0)
+    elif seg > 0.0:
+      beta = wp.cw_mul(beta, medium.attenuation(sigma_t, seg))
     set_v(lay, base, wp.static(S_BETA), k, beta)
     set_f(lay, base, wp.static(S_TRAVELLED), k, travelled + wp.min(seg, 1.0e30))
     acc = wp.vec3(0.0)
     if end.lit_end:
-      acc = wp.cw_mul(beta, end.light)
+      acc = wp.cw_mul(beta, end.light) * light_share(geo, lit, view, lay, base, k, worldid, end.li, wp.max(work.area.rays, 1))
     elif end.hit.instance_id == -1:
-      if kind == wp.static(KIND_CAMERA):
-        bg = bg_fn(env, env.params, worldid, direction, get_f(lay, base, wp.static(S_SPREAD), k), True)
+      if kind == wp.static(KIND_CAMERA) or depth > 0:
+        bg = bg_fn(env, env.params, worldid, direction, get_f(lay, base, wp.static(S_SPREAD), k), depth == 0)
       else:
         bg = get_v(lay, lay.event_base, wp.static(EV_UNOCCLUDED), lane)
         if env.params.rt.glossy == wp.static(reflections.GLOSSY_VNDF):
@@ -1675,6 +2223,98 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
       set_i(lay, lay.event_base, c, lane, 0)
     _set_phase(lay, lane, wp.static(PHASE_EMIT))
 
+  @wp.func
+  def emit_volume(
+    # Model:
+    geo: WavefrontGeo,
+    lit: Lights,
+    env: EnvironmentArrays,
+    lay: TransportLayout,
+    work: TransportWork,
+    # In:
+    k: int,
+    lane: int,
+    point: int,
+    headlight_dir: wp.vec3,
+  ):
+    """Lane `lane`'s medium point (input slot `k`) in its current shadow window: stratum `point`
+    of its segment's single scattering (a distance drawn from a scattering channel's exponential
+    truncated at the segment, stratified in VOLUME_STRATA, the throughput times the transmittance
+    and sigma_s over VOLUME_STRATA times the channels' mean density) or, `point` VOLUME_STRATA, its
+    scattering vertex (the path's throughput; a camera path's area lights weighed against its
+    phase function's sample); its lights' in-scattering (`volume_lights`): the unshadowed part in
+    its first window, its shadow rays into the window, their start (the lane's stack, no shell)."""
+    b = lay.in_base
+    sq = bounded_batch(work, lay, lane)
+    first = get_i(lay, lay.event_base, wp.static(EV_BASE), lane) == 0
+    set_i(lay, lay.event_base, wp.static(EV_TOTAL), lane, 0)
+    set_i(lay, lay.event_base, wp.static(EV_VALID), lane, 0)
+    worldid = get_i(lay, b, wp.static(S_WORLD), k)
+    origin = get_v(lay, b, wp.static(S_ORIGIN), k)
+    direction = get_v(lay, b, wp.static(S_DIRECTION), k)
+    beta = get_v(lay, b, wp.static(S_BETA), k)
+    kind_word = get_i(lay, b, wp.static(S_KIND), k)
+    view = media_view(work, lay)
+    size = get_i(lay, b, wp.static(S_STACK), k)
+    m = medium.top_medium(view.table, view.stack, size, lane)
+    instance = vertex_instance(view, medium.top_shell(view.stack, size, lane))
+    key = volume_key(lay, b, k)
+    x = origin
+    weight = beta
+    mis = (kind_word & wp.static(KIND_MASK)) == wp.static(KIND_CAMERA)
+    if point < wp.static(VOLUME_STRATA):
+      sigma_s = view.table.sigma_s[m]
+      sigma_t = view.table.sigma_a[m] + sigma_s
+      seg = get_f(lay, lay.root_base, wp.static(R_SEGMENT), lane)
+      c = medium.scattering_channel(sigma_s, point_rand(key, point, wp.static(PD_CHANNEL)))
+      weight = wp.vec3(0.0)
+      if c >= 0:
+        u = (float(point) + point_rand(key, point, wp.static(PD_JITTER))) * wp.static(1.0 / VOLUME_STRATA)
+        t = medium.sample_truncated(sigma_t[c], seg, u)
+        density = medium.truncated_density(sigma_t, sigma_s, seg, t)
+        x = origin + direction * (t - get_f(lay, lay.root_base, wp.static(R_SPAWN), lane))
+        if density > 0.0:
+          weight = wp.cw_mul(wp.cw_mul(beta, medium.attenuation(sigma_t, t)), sigma_s) * (
+            1.0 / (wp.static(float(VOLUME_STRATA)) * density)
+          )
+      mis = False
+    shadow_flags = int(-1)
+    if shadows_on(geo):
+      shadow_flags = wp.where((kind_word & wp.static(KIND_AOV)) != 0, wp.static(SH_FLAG_INDIRECT), 0)
+      if (geo.rt.flags & wp.static(toggles.TRANSLUCENT_SHADOWS)) != 0:
+        shadow_flags = shadow_flags | wp.static(SH_FLAG_TRANSLUCENT)
+        if (geo.rt.flags & wp.static(toggles.THIN_TINTED_SHADOWS)) != 0:
+          shadow_flags = shadow_flags | wp.static(SH_FLAG_TINTED)
+    imm = volume_lights(
+      geo,
+      lit,
+      env,
+      sq,
+      worldid,
+      x,
+      direction,
+      weight,
+      view.table.g[m],
+      instance,
+      key,
+      point,
+      wp.max(work.area.rays, 1),
+      mis,
+      shadow_flags,
+      lane,
+      headlight_dir,
+    )
+    if first:
+      work.sq.accum_hdr[lane] = work.sq.accum_hdr[lane] + imm
+      if (kind_word & wp.static(KIND_AOV)) != 0:
+        work.sq.accum_indirect[lane] = work.sq.accum_indirect[lane] + imm
+    write_start(lay, k, lane, -1, -1, -1, 0.0, wp.vec3(0.0))
+    _set_phase(
+      lay,
+      lane,
+      wp.where(get_i(lay, lay.event_base, wp.static(EV_VALID), lane) > 0, wp.static(PHASE_SHADOW), wp.static(PHASE_NEXT)),
+    )
+
   @wp.kernel(**options)
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
   def event(
@@ -1682,15 +2322,21 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     geo: WavefrontGeo,
     mats: LayeredMaterials,
     lit: Lights,
+    cams: Cameras,
     env: EnvironmentArrays,
     # In:
+    chunk: WavefrontChunk,
     words: wp.array1d[wp.int32],
     reals: wp.array1d[wp.float32],
     work: TransportWork,
+    # Out:
+    out: OutputArrays,
   ):
     """The segment input slot `tid` travelled this round (or its first hit), from the surface point
     it left to its end (`segment_end`): the medium on top adds its emission over the whole length
-    (analytic) before the segment ends (`finish_segment`)."""
+    (analytic); a medium that scatters on a path not yet scattered then has the segment's single
+    scattering sampled in VOLUME_STRATA strata (the lane's medium points, its phase EMIT) before the
+    segment ends (`finish_segment`)."""
     k = wp.tid()
     lay = layout_of(words, reals, work.ctl)
     if k >= work.ctl[wp.static(CTL_ACTIVE)]:
@@ -1707,14 +2353,23 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     end = segment_end(geo, mats, lit, lay, b, k, lane)
     view = media_view(work, lay)
     m = medium.top_medium(view.table, view.stack, get_i(lay, b, wp.static(S_STACK), k), lane)
-    sigma_t = view.table.sigma_a[m] + view.table.sigma_s[m]
+    sigma_s = view.table.sigma_s[m]
+    sigma_t = view.table.sigma_a[m] + sigma_s
     seg = end.t_end + get_f(lay, lay.root_base, wp.static(R_SPAWN), lane)
     if seg > 0.0:
       acc = wp.cw_mul(get_v(lay, b, wp.static(S_BETA), k), medium.segment_emission(sigma_t, view.table.emission[m], seg))
       work.sq.accum_hdr[lane] = work.sq.accum_hdr[lane] + acc
       if (get_i(lay, b, wp.static(S_KIND), k) & wp.static(KIND_AOV)) != 0:
         work.sq.accum_indirect[lane] = work.sq.accum_indirect[lane] + acc
-    finish_segment(env, lay, work, b, k, lane, end)
+      scatters = sigma_s[0] > 0.0 or sigma_s[1] > 0.0 or sigma_s[2] > 0.0
+      if scatters and get_i(lay, b, wp.static(S_SCATTER), k) == 0 and has_lights(geo, lit):
+        set_f(lay, lay.root_base, wp.static(R_SEGMENT), lane, seg)
+        for c in range(wp.static(EV_BASE), wp.static(EV_BUDGET) + 1):
+          set_i(lay, lay.event_base, c, lane, 0)
+        set_i(lay, lay.event_base, wp.static(EV_EVENT), lane, wp.static(VOLUME_STRATUM))
+        _set_phase(lay, lane, wp.static(PHASE_EMIT))
+        return
+    finish_segment(geo, mats, lit, cams, env, lay, work, chunk, b, k, lane, end, out)
 
   @wp.kernel(**options)
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
@@ -1749,6 +2404,10 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     i = get_i(lay, b, wp.static(S_SAMPLE), k)
     _w, pix, _sub, _sx, _sy, _pix_idx = sample_pixel(cams, out, chunk, i)
     headlight_dir = camera.headlight_dir(pix)
+    vol = get_i(lay, lay.event_base, wp.static(EV_EVENT), lane)
+    if vol != wp.static(VOLUME_NONE):
+      emit_volume(geo, lit, env, lay, work, k, lane, vol - wp.static(VOLUME_STRATUM), headlight_dir)
+      return
     view = media_view(work, lay)
     ev = surface_event(geo, mats, cams, out, env, view, lay, k, lane, get_i(lay, b, wp.static(S_NEXT_LEAF), k))
     set_i(lay, b, wp.static(S_NEXT_LEAF), k, ev.cursor)
@@ -2151,8 +2810,63 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
         resolve_budget_row(work.bq, lane, bounded_batch(work, lay, lane))
     if work.area.items > 0 and work.area.count[lane] > 0:
       area_resolve(work.sq, work.area, lane)
+    vol = get_i(lay, lay.event_base, wp.static(EV_EVENT), lane)
+    if vol != wp.static(VOLUME_NONE):
+      set_i(lay, lay.event_base, wp.static(EV_EVENT), lane, wp.static(VOLUME_NONE))
+      if vol < wp.static(VOLUME_VERTEX):
+        copy_state(lay, b, k, o, k)
+        if vol + 1 < wp.static(VOLUME_VERTEX):
+          # The segment's next stratum.
+          for col in range(wp.static(EV_BASE), wp.static(EV_BUDGET) + 1):
+            set_i(lay, lay.event_base, col, lane, 0)
+          set_i(lay, lay.event_base, wp.static(EV_EVENT), lane, vol + 1)
+          _set_phase(lay, lane, wp.static(PHASE_EMIT))
+        else:
+          finish_segment(
+            geo, mats, lit, cams, env, lay, work, chunk, o, k, lane, segment_end(geo, mats, lit, lay, b, k, lane), out
+          )
+        return
     cursor = get_i(lay, b, wp.static(S_NEXT_EVENT), k)
     view = media_view(work, lay)
+    if cursor == wp.static(EVENT_SCATTER):
+      # The vertex's one child, along the phase function's sample (the throughput unchanged).
+      tree = get_i(lay, lay.root_base, wp.static(R_TREE_EVENTS), lane) + 1
+      set_i(lay, lay.root_base, wp.static(R_TREE_EVENTS), lane, tree)
+      size = get_i(lay, b, wp.static(S_STACK), k)
+      if tree > work.tree_guard:
+        medium.report(
+          view,
+          wp.static(medium.ERROR_TREE_EVENTS),
+          get_i(lay, b, wp.static(S_WORLD), k),
+          get_i(lay, lay.root_base, wp.static(R_PIXEL), lane),
+          get_i(lay, lay.root_base, wp.static(R_SAMPLE), lane),
+          get_i(lay, b, wp.static(S_NEXT_LEAF), k) // wp.static(LEAF_PARTS),
+          medium.top_shell(view.stack, size, lane),
+          tree,
+          lane,
+          get_f(lay, b, wp.static(S_REMAINING), k),
+        )
+        set_i(lay, o, wp.static(S_LANE), k, -1)
+        return
+      key = volume_key(lay, b, k)
+      m = medium.top_medium(view.table, view.stack, size, lane)
+      new_dir, density = medium.sample_hg(
+        view.table.g[m],
+        get_v(lay, b, wp.static(S_DIRECTION), k),
+        medium.path_rand(key, wp.static(DIM_PHASE)),
+        medium.path_rand(key, wp.static(DIM_PHASE) + 1),
+      )
+      vertex_shell = medium.top_shell(view.stack, size, lane) + 1
+      copy_state(lay, b, k, o, k)
+      set_v(lay, o, wp.static(S_DIRECTION), k, new_dir)
+      set_f(lay, o, wp.static(S_PDF), k, wp.where(density > 0.0, density, -1.0))
+      kind_word = get_i(lay, b, wp.static(S_KIND), k) & ~wp.static(KIND_VERTEX | KIND_RAY)
+      set_i(lay, o, wp.static(S_KIND), k, kind_word | (vertex_shell << wp.static(KIND_SHELL_SHIFT)))
+      set_i(lay, o, wp.static(S_NEXT_EVENT), k, 0)
+      set_i(lay, o, wp.static(S_RNG), k, get_i(lay, b, wp.static(S_RNG), k) + 1)
+      set_f(lay, lay.root_base, wp.static(R_SPAWN), lane, 0.0)
+      _set_phase(lay, lane, wp.static(PHASE_TRACE))
+      return
     ch = Child()
     ch.valid = False
     sibling = bool(False)
@@ -2273,6 +2987,16 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
           get_v(lay, b, wp.static(S_DIRECTION), k),
         )
         size = medium.cross(view.table, view.stack, size, lane, ev.shell, ev.medium, ev.leaf, ev.ior, it)
+      # A scattered camera path going straight on keeps its vertex's density (`light_share`).
+      kind = ch.kind
+      pdf = float(0.0)
+      in_kind = get_i(lay, b, wp.static(S_KIND), k)
+      straight = wp.length_sq(ch.direction - get_v(lay, b, wp.static(S_DIRECTION), k)) == 0.0
+      if straight and (kind & wp.static(KIND_MASK)) == wp.static(KIND_CAMERA) and get_i(lay, b, wp.static(S_SCATTER), k) > 0:
+        pdf = get_f(lay, b, wp.static(S_PDF), k)
+        kind = kind | (in_kind & wp.static(KIND_VERTEX))
+        if ev.shell < 0:
+          kind = kind | wp.static(KIND_LAYERED)
       set_v(lay, o, wp.static(S_ORIGIN), k, ch.origin)
       set_v(lay, o, wp.static(S_DIRECTION), k, ch.direction)
       set_f(lay, lay.root_base, wp.static(R_SPAWN), lane, wp.dot(ch.origin - ev.point, ch.direction))
@@ -2280,7 +3004,8 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
       set_f(lay, o, wp.static(S_REMAINING), k, wp.max(ch.remaining, 0.0))
       set_f(lay, o, wp.static(S_SPREAD), k, ch.spread)
       set_f(lay, o, wp.static(S_FOOTPRINT), k, ch.footprint)
-      set_i(lay, o, wp.static(S_KIND), k, ch.kind)
+      set_f(lay, o, wp.static(S_PDF), k, pdf)
+      set_i(lay, o, wp.static(S_KIND), k, kind)
       set_i(lay, o, wp.static(S_REFLECT), k, ch.reflect)
       set_i(lay, o, wp.static(S_LAYERS), k, ch.layers)
       set_i(lay, o, wp.static(S_EVENT), k, events)
@@ -2296,6 +3021,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     if depth > 0:
       resume = pop_parent(lay, lane, depth - 1, o, k)
       if resume == wp.static(PHASE_EMIT):
+        set_i(lay, lay.event_base, wp.static(EV_EVENT), lane, wp.static(VOLUME_NONE))
         for col in range(wp.static(EV_BASE), wp.static(EV_BUDGET) + 1):
           set_i(lay, lay.event_base, col, lane, 0)
       _set_phase(lay, lane, resume)

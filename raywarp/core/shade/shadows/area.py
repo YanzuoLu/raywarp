@@ -36,7 +36,7 @@ same selection, pairs and rays run at each camera sample's first surface event, 
 transport (`wf_secondary.make_area_items`, `transport.TransportArea`): each light's term is that
 event's share of the path (refracted, behind a medium, a graph's leaf) and its rays start in the
 media around the point, through the transport's ordered shadow walk; the pass only reads the sums
-(nothing is traced again).
+(nothing is traced again). The light scattered inside media is not softened.
 
 Then `apply_kernel`, per camera: where a pixel's 5 x 5 window holds a partly visible light
 (`noisy`), its soft sum is its unshadowed sum times the window's visible ratio (sum of soft over

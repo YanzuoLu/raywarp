@@ -1055,49 +1055,6 @@ def refuse_graph_transport(ctx: FrameContext) -> None:
   )
 
 
-def refuse_scattering(ctx: FrameContext) -> None:
-  """Raises for a frame the transport renders (`needs_transport`) in a scene with a medium that
-  scatters (sigma_s > 0: the world's, or one a solid, a graph leaf or a graph's volume bounds):
-  the transport integrates the absorption and the emission of media, not their scattering.
-
-  Raises:
-    UnsupportedInputError: naming the world (or an instance showing the material), the material
-      (or the world's medium), the field and the fix.
-  """
-  media = ctx.scene.media
-  if media is None or not needs_transport(ctx):
-    return
-  rows = media.rows
-  scattering = np.flatnonzero(np.any(rows.sigma_s > 0.0, axis=1)).tolist()
-  if not scattering:
-    return
-  r = rows.world if rows.world in scattering else scattering[0]
-  sigma = ", ".join(f"{float(c):g}" for c in rows.sigma_s[r])
-  if r == rows.world:
-    raise UnsupportedInputError(
-      instance="world",
-      material="world medium",
-      field="sigma_s",
-      message=(
-        f"the world's medium scatters (sigma_s ({sigma}) 1/m); raywarp does not render volume scattering. "
-        "Fix: a world medium of sigma_s (0, 0, 0) (it absorbs and emits)"
-      ),
-    )
-  use = ctx.scene.material_use
-  shown = use.instance_material.tolist()
-  instance = use.instances[shown.index(r)] if r in shown else "any instance (a graph leaf or a per-world material)"
-  material = use.materials[r]
-  raise UnsupportedInputError(
-    instance=instance,
-    material=material,
-    field="sigma_s",
-    message=(
-      f"{instance}: material {material!r} bounds a medium that scatters (sigma_s ({sigma}) 1/m); raywarp does "
-      "not render volume scattering. Fix: a medium of sigma_s (0, 0, 0) (it absorbs and emits)"
-    ),
-  )
-
-
 def refuse_gi_transport(ctx: FrameContext) -> None:
   """Raises while the software traversal's GI would bake a scene the transport renders: its
   probe, relight and basis rays do not run through the transport yet, so a medium (a closed

@@ -62,7 +62,7 @@ from raywarp.core.shade.shadows import area as area_shadows
 from raywarp.core.trace import backend as trace_backend
 from raywarp.core.trace import frame_structs, queries
 from raywarp.core.trace.context import FrameContext, RendererTables, SoftwareScene
-from raywarp.core.trace.optix.dispatch import refuse_gi_transport, refuse_scattering
+from raywarp.core.trace.optix.dispatch import refuse_gi_transport
 from raywarp.core.trace.optix.transport_run import TransportError
 from raywarp.core.trace.rays import camera as camera_lib
 from raywarp.core.trace.software_backend import SoftwareBackend
@@ -867,7 +867,6 @@ class Renderer[S](RendererControls[S]):
       self._exposure_locked = False
     self._sync_skip_display()
     ctx = self.context()
-    refuse_scattering(ctx)
     refuse_gi_transport(ctx)  # before the backend prepares anything the GI bakes with
     self._backend.configure(ctx)
 

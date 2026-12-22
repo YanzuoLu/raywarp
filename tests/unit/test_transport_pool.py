@@ -1,5 +1,6 @@
 """The transport pool (`kernels/transport.py`): the bytes of a lane and the lanes of a block against
-the worked examples of the design, the pending parents and the stable compaction of the queue."""
+the worked examples of the design, the pending parents and the stable compaction of the queue; the
+order a medium point draws lights in."""
 
 from __future__ import annotations
 
@@ -9,7 +10,9 @@ import numpy as np
 import pytest
 import warp as wp
 
+from raywarp._base.types import LightType
 from raywarp.core.kernels import medium, transport
+from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.trace.optix import transport_run
 
 MIB = 1 << 20
@@ -304,3 +307,45 @@ def test_an_overflowing_block_runs_again_deeper():
   assert c[transport.CTL_STEP] == 1 and c[transport.CTL_START] == 0 and c[transport.CTL_ROOTS] == 10
   error.assign(np.array([medium.ERROR_PATH_EVENTS, 0, 0, 0, 0, 0, 0, 0], np.int32))
   assert _advance(ctl, error, 1)[transport.CTL_RUN] == 0
+
+
+@wp.kernel
+def _light_rows(extras: wp.array1d[bvh_lib.LightExtras], out: wp.array1d[wp.int32]):
+  slot = wp.tid()
+  out[slot] = transport.light_row(extras, slot)
+
+
+@pytest.mark.parametrize("tree", [False, True], ids=["rows", "tree"])
+def test_light_rows_group_the_directional_then_the_local_lights(tree: bool):
+  """The lights a medium point draws over budget (`transport.light_row`): every row once; with the
+  light tree its directional lights first, then its local lights in tree order; without one the
+  rows in order."""
+  dev = wp.get_device("cpu")
+  types = np.array(
+    [
+      LightType.SPOT,
+      LightType.DIRECTIONAL,
+      LightType.POINT,
+      LightType.DIRECTIONAL,
+      LightType.POINT,
+      LightType.POINT,
+      LightType.DIRECTIONAL,
+      LightType.SPOT,
+    ],
+    np.int32,
+  )
+  n = len(types)
+  pos = np.random.default_rng(3).uniform(-2.0, 2.0, (n, 3)).astype(np.float32)
+  direction = np.tile(np.array([0.0, 0.0, -1.0], np.float32), (n, 1))
+  bvh = bvh_lib.LightBVH(pos, direction, np.ones(n, np.float32), np.full(n, -2.0, np.float32), light_types=types, device=dev)
+  extras = bvh_lib.build_light_extras(device=dev, bvh=bvh if tree else None)
+  out = wp.zeros(n, dtype=wp.int32, device=dev)
+  wp.launch(_light_rows, dim=n, inputs=[extras], outputs=[out], device=dev)
+  got = out.numpy().tolist()
+  assert sorted(got) == list(range(n))
+  if tree:
+    directional = np.flatnonzero(types == LightType.DIRECTIONAL).tolist()
+    assert sorted(got[: len(directional)]) == directional
+    assert got[len(directional) :] == bvh.order.numpy().tolist()
+  else:
+    assert got == list(range(n))

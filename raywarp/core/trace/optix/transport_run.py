@@ -597,7 +597,7 @@ class TransportRunner:
     work = self.work
     wp.launch(k.prep, dim=q, inputs=[words, reals, work], device=dev)
     tracer.trace_closest_batch(ctx, frame, geo, cams, chunk, work.cb, max_count=q)  # type: ignore[attr-defined]
-    wp.launch(k.event, dim=q, inputs=[geo, mats, lit, env, words, reals, work], device=dev)
+    wp.launch(k.event, dim=q, inputs=[geo, mats, lit, cams, env, chunk, words, reals, work], outputs=[out], device=dev)
     wp.launch(k.emit, dim=q, inputs=[geo, mats, lit, cams, env, chunk, words, reals, work], outputs=[out], device=dev)
     tracer.trace_ordered_batch(  # type: ignore[attr-defined]
       ctx, frame, (mats, lit, cams, out), words, work, q, alpha_cutout=alpha_cutout, cull=cull, graphs=graph_shadows(ctx)
