@@ -171,15 +171,25 @@ def _graph_reads_uv1(scene: Scene) -> bool:
   return scene.graph is not None and scene.graph.reads_uv(1)
 
 
-def _instance_stretch(scene: Scene, baked: mesh_upload.BakedStretches, *, device: wp.Device) -> wp.array[wp.mat33, [int]] | None:
-  """(ninstance,) the linear map each instance's mesh copy applies to its source mesh
-  (`BakedStretches.stretch`) when a material graph reads its instance's source object frame
-  (`GraphProgram.reads_source_frame` of any material: an instance may be given any; None
-  otherwise)."""
+def _instance_stretch(
+  scene: Scene, baked: mesh_upload.BakedStretches, assets: tuple[WritableAsset, ...], *, device: wp.Device
+) -> wp.array[wp.mat33, [int]] | None:
+  """(ninstance,) the linear map each instance's mesh copy applies to its source mesh when a
+  material graph reads its instance's source object frame (`GraphProgram.reads_source_frame` of
+  any material: an instance may be given any; None otherwise): a static copy's
+  (`BakedStretches.stretch`) after a writable copy's rest stretch (`WritableCopy.shape` of the copy
+  its sub-slot is in, baked first: `writable.bake_stretches`)."""
   graph = scene.graph
   if graph is None or not graph.reads_source_frame():
     return None
-  return wp.array(np.ascontiguousarray(baked.stretch, np.float32), dtype=wp.mat33, device=device)
+  stretch = np.asarray(baked.stretch, np.float64).copy()
+  rest = {m: copy.shape for asset in assets for copy in asset.copies for m in copy.rows if m >= 0}
+  if rest:
+    mesh = np.asarray(scene.instances.mesh, np.int64)
+    kind = np.asarray(scene.instances.kind, np.int64)
+    for i in np.flatnonzero((kind == int(InstanceKind.MESH)) & np.isin(mesh, list(rest))).tolist():
+      stretch[i] = stretch[i] @ rest[int(mesh[i])]
+  return wp.array(np.ascontiguousarray(stretch, np.float32), dtype=wp.mat33, device=device)
 
 
 def _report_missing_tangents(scene: Scene, report: LoadReport, paths: list[str]) -> None:
@@ -697,7 +707,7 @@ def _upload[S](
     inst_light_link_mask=inst_light_link_mask,
     inst_shadow_link_mask=inst_shadow_link_mask,
     graph=None if scene.graph is None else graph_arrays(scene.graph, tables.graph_image_slots, device=device),
-    instance_stretch=_instance_stretch(scene, baked, device=device),
+    instance_stretch=_instance_stretch(scene, baked, assets, device=device),
     _graph_image_slots=dict(tables.graph_image_slots),
     _graph_uses=graph_uses(scene, tables, plan=shapes.plan, inst=inst_mats),
     _graph_camera_rows=frozenset()

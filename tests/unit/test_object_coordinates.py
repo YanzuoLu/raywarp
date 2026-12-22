@@ -116,7 +116,7 @@ def test_static_merging_keeps_the_instances_whose_material_reads_their_source_fr
 def test_every_instance_gets_its_copy_stretch_while_a_material_reads_a_source_frame(reader: str, reads: bool) -> None:
   scene = _scene(reader)
   baked_scene, _xf, baked = mesh_upload.bake_stretches_with_transforms(scene, scaled=True, report=LoadReport(), paths=["a"] * 4)
-  stretch = upload_build._instance_stretch(baked_scene, baked, device=wp.get_device("cpu"))  # noqa: SLF001
+  stretch = upload_build._instance_stretch(baked_scene, baked, (), device=wp.get_device("cpu"))  # noqa: SLF001
   if not reads:
     assert stretch is None  # no consumer: no scene-sized table
     return
@@ -139,7 +139,7 @@ def test_a_source_frame_reader_no_instance_shows_still_gets_the_stretches() -> N
   b.add_instance("mesh", mesh=mesh, material=base, xform=np.c_[np.diag([2.0, 1.0, 1.0]).astype(np.float32), np.zeros(3)])
   scene = b.build()
   baked_scene, _xf, baked = mesh_upload.bake_stretches_with_transforms(scene, scaled=True, report=LoadReport(), paths=["a"])
-  stretch = upload_build._instance_stretch(baked_scene, baked, device=wp.get_device("cpu"))  # noqa: SLF001
+  stretch = upload_build._instance_stretch(baked_scene, baked, (), device=wp.get_device("cpu"))  # noqa: SLF001
   assert stretch is not None
   np.testing.assert_allclose(stretch.numpy()[0], np.diag([2.0, 1.0, 1.0]) / np.cbrt(2.0), rtol=1e-6)
 
@@ -207,3 +207,25 @@ def test_a_reader_another_material_can_give_is_refused_with_any_material() -> No
   scene = _refusal_scene("generated", shown="plain")
   with pytest.raises(UnsupportedInputError, match="generated"):
     refuse_lost_generated(scene_material_use(scene), scene.graph, {0: "a writable mesh"}, any_material=True)
+
+
+def test_a_writable_copy_s_rest_stretch_is_its_instances_stretch() -> None:
+  """A writable mesh's stretched instance reads the copy written with its rest stretch: that
+  rest is the instance's stretch, which with its pose (the rotation and uniform part) makes the
+  instance's transform again; the asset's own rows have none."""
+  b = rw.SceneBuilder()
+  base = b.add_material(rw.Material(name="base"))
+  framed = b.add_material(rw.Material(name="framed"))
+  b.set_material_graph(framed, _graph(base, "object"))
+  first = MeshUpdate(0, _QUAD, triangles=_TRIS, material=np.full(2, framed, np.int32))
+  ids = b.add_dynamic_mesh(0, first, materials=[framed])
+  stretch = np.array([[1.6, 0.3, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 1.0]])
+  b.add_instance("mesh", mesh=ids[framed], material=framed, xform=np.c_[stretch, [1.0, 0.0, 0.0]].astype(np.float32), path="/a")
+  b.add_instance("mesh", mesh=ids[framed], material=framed, path="/b")
+  gpu = rw.upload(b.build(), device="cpu")
+  assert gpu.instance_stretch is not None
+  got = gpu.instance_stretch.numpy()
+  pose = np.asarray(gpu.init_pose.rot, np.float64)
+  np.testing.assert_allclose(pose[0] @ got[0], stretch, atol=1e-5)
+  assert not np.allclose(got[0], np.eye(3), atol=1e-3)
+  np.testing.assert_array_equal(got[1], np.eye(3, dtype=np.float32))

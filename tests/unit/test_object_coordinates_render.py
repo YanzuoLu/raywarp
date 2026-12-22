@@ -383,3 +383,18 @@ def test_writing_the_map_lights_the_probes_again() -> None:
     for _ in range(3):
       want = r.render().hdr.numpy().copy()
   np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("case", ["stretched", "mirrored"])
+def test_a_stretched_writable_instance_reads_its_source_object_coordinates(device: str, case: str) -> None:
+  """A writable mesh's instance at a stretched transform reads the copy written with its rest
+  stretch: Object is still L^-1 (P - t) over the asset's own points."""
+  b, _plain, reads = _builder("object")
+  linear, origin = _MAPS[case]
+  first = MeshUpdate(0, _BOX.astype(np.float32), triangles=_FACES, material=np.full(len(_FACES), reads, np.int32))
+  ids = b.add_dynamic_mesh(0, first, materials=[reads])
+  b.add_instance("mesh", mesh=ids[reads], material=reads, xform=np.c_[linear, origin].astype(np.float32), path="d0_m1")
+  got = _render(b.build(), device)
+  hit = _hit(got)
+  np.testing.assert_allclose(got["value"][hit], _object(got, linear, origin)[hit], atol=2e-4)
