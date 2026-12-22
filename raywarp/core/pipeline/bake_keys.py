@@ -22,6 +22,7 @@ from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.shade.gi import camera_watch
 from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.trace import frame_structs
+from raywarp.core.trace.optix.dispatch import continuation_modes, gi_transport, traced_reflection
 from raywarp.settings.fields import exposure_from_ev100
 
 if TYPE_CHECKING:
@@ -146,7 +147,40 @@ def probe_key(ctx: FrameContext) -> tuple[object, ...]:
   (`graph_digest`)."""
   relative = () if ctx.scene.capabilities.physical_emission else (ctx.settings.exposure.render_ev100(),)
   graphs = () if ctx.scene.graph is None else (camera_dependence(ctx), graph_digest(ctx.scene))
-  return (probe_features(ctx), *ctx.settings.rebuild_inputs("gi"), *relative, *graphs)
+  return (probe_features(ctx), *ctx.settings.rebuild_inputs("gi"), *relative, *graphs, *transport_inputs(ctx))
+
+
+# The version of the transport's sampling of GI roots (`TransportRunner.trace_gi`): a bake cached
+# by another one is not read.
+TRANSPORT_SAMPLING: Final = 1
+
+
+def transport_inputs(ctx: FrameContext) -> tuple[object, ...]:
+  """What a GI bake in the transport (`dispatch.gi_transport`) reads besides the probe rays' own
+  inputs: the transport's sampling version, whether lit rays trace reflections and the reflection
+  settings (`dispatch.traced_reflection`: a GI root reflects where its material continues in the
+  transport), the layers' budget and transparency, each shown material row's continuation
+  (`dispatch.continuation_modes`) and a digest of the scene's media (`media_digest`); () for a
+  bake through the probe kernels' layers."""
+  if not gi_transport(ctx):
+    return ()
+  modes = tuple(sorted((m, int(mode)) for m, mode in continuation_modes(ctx).items()))
+  reflections = (traced_reflection(ctx), ctx.settings.reflections)
+  layers = (ctx.params.max_layers, ctx.effective.transparency)
+  return (TRANSPORT_SAMPLING, *reflections, *layers, modes, media_digest(ctx.scene))
+
+
+def media_digest(scene: GpuScene) -> str:
+  """A digest of the scene's medium rows and shells (`GpuScene.media`; "" without media)."""
+  media = scene.media
+  if media is None:
+    return ""
+  h = hashlib.sha256()
+  for rows in (media.rows, media.shells):
+    for field in dataclasses.fields(rows):
+      h.update(field.name.encode())
+      h.update(np.ascontiguousarray(np.asarray(getattr(rows, field.name))).tobytes())
+  return h.hexdigest()
 
 
 def camera_dependence(ctx: FrameContext) -> int:
@@ -222,6 +256,7 @@ def gi_key(
     scene.inst_shadow_link_mask,
     scene.light_tex_id,
     scene.texture_version,
+    *transport_inputs(ctx),
     *shapes(ctx),
   )
   return bake_cache.key("gi", ctx.scene.device, trace_inputs(ctx, source), *map(world0, inputs), host=host)
