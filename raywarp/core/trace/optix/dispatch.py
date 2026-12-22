@@ -1031,6 +1031,11 @@ def graph_shadows(ctx: FrameContext) -> bool:
   return ctx.scene.graph is not None and ctx.scene.graph.leaves_max > 0
 
 
+def branched_shadows(ctx: FrameContext) -> bool:
+  """Whether the shadow walk can split its coverage gap from an entering medium."""
+  return graph_shadows(ctx) or (ctx.scene.shadow_branching and ctx.settings.shadows.translucent == "transmittance")
+
+
 def refuse_graph_transport(ctx: FrameContext) -> None:
   """Raises for the first material with a graph whose hits continue one ray per leaf
   (`continuation_modes`) in a frame the OptiX traversal renders: only the software traversal

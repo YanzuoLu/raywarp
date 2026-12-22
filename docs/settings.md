@@ -360,8 +360,13 @@ it delivers **`1.35×–2.18×`** shadow/frame speedup (`1.55×–2.18×` with `
 `1.08×–1.63×` with `samples=4`). It remains `False` by default because compaction state allocates
 `32 B/px` when enabled and simple 1-ray `BALANCED` scenes can add `+2–6%` memory-traffic overhead.
 
-`shadows.translucent` lets shadow rays through translucent casters, attenuated by each caster's
-transmittance once. It is free where a ray meets none.
+`shadows.translucent="transmittance"` lets ordinary shadow queries pass translucent casters,
+attenuated by the caster's base color times its uncovered share once per instance. When software
+transport needs ordered shadows (for example, with a medium or a coverage graph), they instead
+pass the **untinted uncovered share at each eligible surface crossing**, whether coverage is
+native BLEND or comes from a graph. A coverage of 0.25 passes 0.75 at one crossing and 0.5625 at
+two; back-face culling still decides which crossings count. Physical transmission, including
+its tint and absorption, is distinct from the coverage gap.
 
 **`lighting`.**
 

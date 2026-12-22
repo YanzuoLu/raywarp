@@ -128,6 +128,12 @@ from raywarp.core.trace.optix.dispatch import (
   _wavefront_word as _wavefront_word,
 )
 from raywarp.core.trace.optix.dispatch import (
+  branched_shadows,
+  leaf_passes,
+  needs_transport,
+  refuse_graph_transport,
+)
+from raywarp.core.trace.optix.dispatch import (
   build_wavefront_structs as build_wavefront_structs,
 )
 from raywarp.core.trace.optix.dispatch import (
@@ -135,12 +141,6 @@ from raywarp.core.trace.optix.dispatch import (
 )
 from raywarp.core.trace.optix.dispatch import (
   can_use_sw_inline_fast as can_use_sw_inline_fast,
-)
-from raywarp.core.trace.optix.dispatch import (
-  graph_shadows,
-  leaf_passes,
-  needs_transport,
-  refuse_graph_transport,
 )
 from raywarp.core.trace.optix.dispatch import (
   inline_fast_tier as inline_fast_tier,
@@ -2301,7 +2301,7 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
       (
         thin_software._make_closest_kernel(f.alpha_cutout, eff.world_optics),  # noqa: SLF001
         thin_software._make_camera_stack_kernel(f.alpha_cutout, eff.world_optics),  # noqa: SLF001
-        thin_software._make_ordered_shadow_kernel(f.alpha_cutout, eff.world_optics, graph_shadows(ctx)),  # noqa: SLF001
+        thin_software._make_ordered_shadow_kernel(f.alpha_cutout, eff.world_optics, branched_shadows(ctx)),  # noqa: SLF001
       )
     )
   elif use_fast_primary:

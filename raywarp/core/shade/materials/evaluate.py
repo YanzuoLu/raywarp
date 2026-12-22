@@ -459,7 +459,7 @@ def _leaf_roughness(
 
 
 @specialize
-def make_leaf_hit(f: Features):  # noqa: C901, PLR0915 (the hit's maps, colors and test)
+def make_leaf_hit(f: Features, *, native_coverage: bool = False):  # noqa: C901, PLR0915 (the hit's maps, colors and test)
   """leaf_hit(geo, mats, worldid, hit, point, direction, footprint, base, inputs) -> Optics: the
   optics of a graph leaf of base material row `base` binding `inputs` at a hit (`mats`: a
   `LayeredMaterials`, its `graph`): `resolve_optics`' values times the hit's factors once, the
@@ -473,7 +473,9 @@ def make_leaf_hit(f: Features):  # noqa: C901, PLR0915 (the hit's maps, colors a
   (`ShadingFlag.VERTEX_COLOR`: RGB the color and tint, A the coverage) apply once. A MASK passes
   (cover 1) where the coverage reaches its cutoff, else fails (0).
 
-  Specialised on the shape types and texture features of `f`.
+  With `native_coverage`, a non-transmitting native surface takes its initial coverage from the
+  current material alpha: this row's opacity has not been reduced by transmission. Specialised
+  on the shape types and texture features of `f`.
   """
   instance_types = f.shape_types
   has_mesh = _MESH in instance_types or _SDF in instance_types
@@ -508,6 +510,9 @@ def make_leaf_hit(f: Features):  # noqa: C901, PLR0915 (the hit's maps, colors a
     """The leaf's optics at the hit (see `make_leaf_hit`)."""
     tables = mats.graph
     o = resolve_optics(tables, worldid, base, inputs)
+    if wp.static(native_coverage):
+      if o.transmission == 0.0:
+        o.cover = batched(geo.material_base_color, worldid, base)[3]
     texel = wp.vec4(1.0)
     opacity = float(1.0)
     instance_id = hit.instance_id

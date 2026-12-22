@@ -1020,6 +1020,9 @@ class GpuScene[S]:
       `GraphProgram.reads_camera`), what they show changing when a camera moves.
     media: the media and the closed shells bounding them (`pipeline/upload/media.py`; None: a
       vacuum world and no solid material).
+    shadow_optics: underived material rows for the ordered shadow walk without a graph. With a
+      graph its existing optics table is used instead.
+    shadow_branching: a native solid has continuous coverage and can split an ordered shadow ray.
   """
 
   device: wp.Device
@@ -1075,6 +1078,8 @@ class GpuScene[S]:
   _graph_uses: tuple[GraphUse, ...] = ()
   _graph_camera_rows: frozenset[int] = frozenset()
   media: SceneMedia | None = None
+  shadow_optics: wp.array[wp.float32, [int, int]] | None = None
+  shadow_branching: bool = False
 
   def __post_init__(self) -> None:
     """Attaches any thread-local `SurfaceExt` table prepared for `self.layers.flags`."""

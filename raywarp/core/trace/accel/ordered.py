@@ -19,6 +19,7 @@ import warp as wp
 from raywarp.core.kernels import native
 from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, no_hit
 from raywarp.core.kernels.generic import device_generic, specialize
+from raywarp.core.trace.accel.cast import ShadowQuery, closest_caster
 from raywarp.core.trace.accel.instances import (
   SHARED_TREE,
   WORLD_TREE,
@@ -216,9 +217,10 @@ def make_ordered_cast(
   cut_away: CutAway | None,
   bound: int = 0,
   world_optics: bool = False,
+  shadow_walk: bool = False,
 ):
-  """cast_ray(geo, worldid, ray) -> closest Hit in nearest-first order; the arguments of
-  `cast.make_cast_ray` (closest hits only: any-hit queries walk unordered, `query.make_trace`).
+  """Closest hit in nearest-first order; the arguments and result of `cast.make_cast_ray`.
+  Any-hit queries walk unordered (`query.make_trace`).
 
   Tree order: the world's own tree first (its near hits cut the shared traversal short).
   """
@@ -238,14 +240,18 @@ def make_ordered_cast(
 
   @wp.func
   @device_generic
-  def cast_ray[G: SoftwareFields](
+  def cast_filtered[G: SoftwareFields](
     # In:
     geo: G,
     worldid: int,
     ray: Ray,
-  ) -> Hit:
+    select: ShadowQuery,
+    first: Hit,
+    tied: bool,
+  ) -> tuple[Hit, bool]:
     """Closest hit of `ray` in this world's trees (instance -1: none)."""
-    best = no_hit(ray.max_dist)
+    best = first
+    ties = tied
     rcp_dir = reciprocal(ray.direction)
     # One stack for both trees (constructing one zero-fills it: per tree, that made the two-tree
     # traversal up to 70% slower).
@@ -266,7 +272,19 @@ def make_ordered_cast(
         prim = next_ordered(c, s, ray.origin, rcp_dir, cut)
         if prim < 0:
           break
-        closer(best, candidate(geo, worldid, tree, prim, ray, cut))
-    return best
+        if wp.static(shadow_walk):
+          hit = candidate(geo, worldid, tree, prim, ray, cut, select.coverage)
+          best, ties = closest_caster(geo, worldid, select, ray.max_dist, best, ties, hit)
+        else:
+          closer(best, candidate(geo, worldid, tree, prim, ray, cut))
+    return best, ties
 
+  @wp.func
+  @device_generic
+  def cast_ray[G: SoftwareFields](geo: G, worldid: int, ray: Ray) -> Hit:
+    hit, _tied = cast_filtered(geo, worldid, ray, ShadowQuery(), no_hit(ray.max_dist), False)
+    return hit
+
+  if shadow_walk:
+    return cast_filtered
   return cast_ray

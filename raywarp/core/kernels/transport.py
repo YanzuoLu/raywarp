@@ -32,7 +32,6 @@ from raywarp.core.kernels.abi.rays import (
   GeometryFields,
   Hit,
   SoftwareFields,
-  casts_shadow,
   no_hit,
   offset_floor,
   ray_offset,
@@ -113,6 +112,7 @@ from raywarp.core.shade.materials import evaluate, graph, material
 from raywarp.core.shade.materials.material import LayeredMaterials
 from raywarp.core.shade.materials.octahedral import pack_unit, unpack_unit
 from raywarp.core.shade.shadows import area as area_lib
+from raywarp.core.trace.accel import query
 from raywarp.core.trace.rays import camera, primary, seeds
 from raywarp.core.trace.rays.camera import Pixel
 from raywarp.scene.model.shader_graph import LEAF_MATERIAL, ROOT_LEAF, ROOT_NLEAF, ROOT_VOLUME
@@ -121,7 +121,6 @@ if TYPE_CHECKING:
   from collections.abc import Callable
 
   from raywarp.core.kernels.abi.features import Features
-  from raywarp.core.trace.accel import query
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -3069,6 +3068,9 @@ SP_EVENTS: Final = 7
 SP_J: Final = 8
 SP_CHANNEL: Final = 9
 SP_SIZE: Final = 10
+SP_DISTANCE: Final = 11
+SP_INSTANCE: Final = 12
+SP_TIED: Final = 13
 
 
 @wp.struct
@@ -3084,6 +3086,9 @@ class ShadowBranch:
   j: int
   channel: int
   size: int
+  distance: float
+  instance: int
+  tied: bool
 
 
 @wp.func
@@ -3112,6 +3117,9 @@ def push_shadow(
   lay.words[p + wp.static(SP_J)] = br.j
   lay.words[p + wp.static(SP_CHANNEL)] = br.channel
   lay.words[p + wp.static(SP_SIZE)] = br.size
+  lay.reals[p + wp.static(SP_DISTANCE)] = br.distance
+  lay.words[p + wp.static(SP_INSTANCE)] = br.instance
+  lay.words[p + wp.static(SP_TIED)] = int(br.tied)
   e = wp.static(medium.ENTRY_WORDS)
   for i in range(br.size):
     src = shadow.base + e * (i * shadow.lanes + lane)
@@ -3144,6 +3152,9 @@ def pop_shadow(
   br.j = lay.words[p + wp.static(SP_J)]
   br.channel = lay.words[p + wp.static(SP_CHANNEL)]
   br.size = lay.words[p + wp.static(SP_SIZE)]
+  br.distance = lay.reals[p + wp.static(SP_DISTANCE)]
+  br.instance = lay.words[p + wp.static(SP_INSTANCE)]
+  br.tied = lay.words[p + wp.static(SP_TIED)] != 0
   e = wp.static(medium.ENTRY_WORDS)
   for i in range(br.size):
     dst = shadow.base + e * (i * shadow.lanes + lane)
@@ -3220,6 +3231,7 @@ class LeafEvents(NamedTuple):
 def make_leaf_events(f: Features) -> LeafEvents:  # noqa: C901 (five events of one leaf result)
   """The `LeafEvents` of the graphs and surfaces of features `f` (`evaluate.make_leaf_hit`)."""
   leaf_hit = evaluate.make_leaf_hit(f)
+  native_hit = evaluate.make_leaf_hit(f, native_coverage=True)
 
   @wp.func
   @device_generic
@@ -3320,7 +3332,10 @@ def make_leaf_events(f: Features) -> LeafEvents:  # noqa: C901 (five events of o
       sl.w = 0.0
       return sl
     inputs = graph.bound_inputs(tables, leaf, glane, mats.graph_scratch)
-    sl.optics = leaf_hit(geo, mats, worldid, hit, point, direction, footprint, base, inputs)
+    if leaf < 0:
+      sl.optics = native_hit(geo, mats, worldid, hit, point, direction, footprint, base, inputs)
+    else:
+      sl.optics = leaf_hit(geo, mats, worldid, hit, point, direction, footprint, base, inputs)
     o = sl.optics
     sl.solid = entering and base < table.world and table.ior[base] > 0.0 and not o.thin and o.transmission > 0.0
     return sl
@@ -3377,11 +3392,7 @@ def make_leaf_events(f: Features) -> LeafEvents:  # noqa: C901 (five events of o
       sl = shadow_leaf(geo, mats, view.table, worldid, hit, point, direction, footprint, mat_id, ordinal, glane, entering)
       if sl.w <= 0.0:
         continue
-      o = sl.optics
-      passed += wp.vec3(sl.w * (1.0 - o.cover))
-      if not sl.solid and o.transmission > 0.0:
-        fr = medium.fresnel_dielectric(cosine, n_top, o.ior)
-        passed += _clamp01(o.tint) * (sl.w * o.cover * o.transmission * (1.0 - fr) / (1.0 + fr))
+      passed = query.add_surface_pass(passed, sl.optics, sl.w, not sl.solid, cosine, n_top)
     return passed
 
   return LeafEvents(leaf_parts, next_cursor, shadow_leaf, next_solid, graph_pass)
@@ -3400,6 +3411,7 @@ class ShadowStart:
   direction: wp.vec3
   max_dist: wp.float32
   opaque: wp.bool
+  coverage: wp.bool
   li: wp.int32
   pixel: wp.int32
   camid: wp.int32
@@ -3457,6 +3469,7 @@ def make_graph_shadow(f: Features, walk: query.ShadowWalk):
     start.direction = direction
     start.max_dist = r0[3]
     start.opaque = opaque
+    start.coverage = not opaque and ((wf >> wp.static(FLAG_SHIFT)) & wp.static(SH_FLAG_TINTED)) != 0
     start.li = slot_light(sq, i)
     start.pixel = get_i(lay, s, wp.static(START_PIXEL), lane)
     start.camid = get_i(lay, s, wp.static(START_CAMERA), lane)
@@ -3495,7 +3508,7 @@ def make_graph_walk(f: Features, walk: query.ShadowWalk):  # noqa: C901, PLR0915
   begin_hit = graph.make_begin_hit(f)
   leaf_events = make_leaf_events(f)
   shadow_leaf, next_solid, graph_pass = leaf_events.shadow_leaf, leaf_events.next_solid, leaf_events.graph_pass
-  rest, closest, caster_pass = walk
+  rest, closest, next_hit, caster_pass = walk
 
   @wp.func
   @device_generic
@@ -3522,6 +3535,7 @@ def make_graph_walk(f: Features, walk: query.ShadowWalk):  # noqa: C901, PLR0915
     direction = start_at.direction
     max_dist = start_at.max_dist
     opaque = start_at.opaque
+    coverage = start_at.coverage
     li = start_at.li
     pixel = start_at.pixel
     camid = start_at.camid
@@ -3532,28 +3546,28 @@ def make_graph_walk(f: Features, walk: query.ShadowWalk):  # noqa: C901, PLR0915
     n = size
     passed_rest = wp.vec3(1.0)
     if not opaque:
-      passed_rest = rest(geo, worldid, origin, direction, max_dist, view, lit.extras, li, mats.graph.roots)
+      passed_rest = rest(
+        geo, worldid, origin, direction, max_dist, view, lit.extras, li, mats.graph.roots, mats.graph.optics, coverage
+      )
       if wp.max(passed_rest[0], wp.max(passed_rest[1], passed_rest[2])) <= 0.0:
         return wp.vec3(0.0)
     roots = mats.graph.roots
+    select = query.shadow_query(mats, view, lit.extras, li, opaque, coverage, True)
     scratch = mats.graph_scratch
     glane = graph.lane_of(wp.int64(lane), scratch)
     total = wp.vec3(0.0)
     beta = wp.vec3(1.0)
     travelled = float(0.0)
-    step = float(0.0)
+    at = query.ShadowCursor()
     events = int(0)
     depth = base_depth
     while True:
       alive = bool(True)
       while alive:
-        start = travelled + step
-        hit = no_hit(0.0)
-        if start < max_dist:
-          hit = closest(geo, worldid, origin + direction * start, direction, max_dist - start)
+        hit, at = next_hit(geo, worldid, origin, direction, max_dist, select, at, travelled)
         end = max_dist
         if hit.instance_id != -1:
-          end = start + hit.dist
+          end = at.base + hit.dist
         beta = wp.cw_mul(
           beta, medium.segment_transmittance(table, medium.top_medium(table, view.shadow, n, lane), end - travelled)
         )
@@ -3564,42 +3578,46 @@ def make_graph_walk(f: Features, walk: query.ShadowWalk):  # noqa: C901, PLR0915
         travelled = end
         point = origin + direction * end
         gi = hit.instance_id
-        step = ray_offset(point, offset_floor(geo, gi))
-        if not casts_shadow(geo, gi):
-          continue
-        if li >= 0 and lit.extras.shape[0] > 0 and not bvh_lib.shadow_linked(lit.extras[0], li, gi):
-          continue
         if opaque:
           return wp.vec3(0.0)
         m = int(-1)
         if gi >= 0:
           m = batched(geo.instance_material, worldid, gi)
         graphed = m >= 0 and m < roots.shape[0] and roots[m, wp.static(ROOT_NLEAF)] > 0
-        if not graphed and gi >= 0 and geo.instance_type[gi] == int(ShapeType.PLANE):
+        covered = coverage and query.coverage_material(geo, mats.graph.optics, worldid, gi) >= 0
+        if not (graphed or covered) and gi >= 0 and geo.instance_type[gi] == int(ShapeType.PLANE):
           beta = wp.cw_mul(beta, caster_pass(geo, worldid, hit))
           alive = wp.max(beta[0], wp.max(beta[1], beta[2])) > 0.0
           continue
         sm = medium.shell_hit(table, view.shells, geo, worldid, gi, hit.face_id)
         shell = sm[0]
-        if not graphed and shell < 0:
+        if not (graphed or covered) and shell < 0:
           continue  # an ordinary caster: `rest`
-        events += 1
-        if events > view.guard:
-          medium.report(view, wp.static(medium.ERROR_SHADOW_EVENTS), worldid, pixel, j, -1, shell, events, lane, max_dist - end)
-          return wp.vec3(0.0)
+        if graphed or shell >= 0:
+          events += 1
+          if events > view.guard:
+            medium.report(
+              view, wp.static(medium.ERROR_SHADOW_EVENTS), worldid, pixel, j, -1, shell, events, lane, max_dist - end
+            )
+            return wp.vec3(0.0)
         inside = shell >= 0 and medium.find_shell(view.shadow, n, lane, shell) >= 0
-        if graphed and not inside:
+        if (graphed or covered) and not inside:
           cone = footprint + spread * end
           mat_id, _nleaf, _ctx = begin_hit(
             geo, mats, cams, out, worldid, hit, point, direction, cone, camid, wp.static(graph.RAY_SHADOW), glane
           )
           into = shell >= 0 and medium.entering(view.shells, shell, hit.normal, direction)
-          first = next_solid(geo, mats, table, worldid, hit, point, direction, cone, mat_id, 0, glane, into)
+          first = int(-1)
+          if into:
+            first = next_solid(geo, mats, table, worldid, hit, point, direction, cone, mat_id, 0, glane, into)
           if first >= 0:
             br = ShadowBranch()
             br.t = end
-            br.step = step
-            br.query = start
+            br.step = at.offset
+            br.query = at.base
+            br.distance = at.distance
+            br.instance = at.instance
+            br.tied = at.tied
             br.beta = beta
             br.next = first
             br.events = events
@@ -3639,9 +3657,16 @@ def make_graph_walk(f: Features, walk: query.ShadowWalk):  # noqa: C901, PLR0915
         br = pop_shadow(lay, view.shadow, depth, lane)
         n = br.size
         travelled = br.t
-        step = br.step
+        at.base = br.query
+        at.distance = br.distance
+        at.offset = br.step
+        at.instance = br.instance
+        at.tied = br.tied
         events = br.events
-        hit = closest(geo, worldid, origin + direction * br.query, direction, max_dist - br.query)
+        restore = select
+        restore.group_t = br.distance
+        restore.only = br.instance
+        hit, _tied = closest(geo, worldid, origin + direction * br.query, direction, max_dist - br.query, restore)
         point = origin + direction * travelled
         cone = footprint + spread * travelled
         mat_id, _nleaf, _ctx = begin_hit(

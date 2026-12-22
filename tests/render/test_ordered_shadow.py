@@ -13,6 +13,7 @@ import math
 import warnings
 
 import numpy as np
+import pytest
 import warp as wp
 
 import raywarp as rw
@@ -23,6 +24,7 @@ from raywarp.core.kernels.abi.rays import SoftwareGeometry
 from raywarp.core.kernels.generic import concrete
 from raywarp.core.shade.lights.bvh import LightExtras
 from raywarp.core.shade.lights.punctual import Lights
+from raywarp.core.shade.materials.material import LayeredMaterials
 from raywarp.core.shade.materials.octahedral import pack_unit
 from raywarp.core.trace.accel import query
 from raywarp.core.trace.optix import dispatch, thin_software, transport_run
@@ -72,6 +74,7 @@ def _scene() -> rw.Scene:
 @functools.cache
 def _kernel() -> wp.Kernel:
   shadow = query.make_ordered_shadow(
+    transport.WAVEFRONT_FEATURES,
     types=thin_software._ALL_SHAPE_TYPES,
     trees=thin_software._UNIVERSAL_TREES,
     cull_backfaces=True,
@@ -86,16 +89,16 @@ def _kernel() -> wp.Kernel:
   @concrete(geo=thin_software._LIVE_SW_GEO)
   def ordered(
     geo: SoftwareGeometry,
+    mats: LayeredMaterials,
     view: medium.MediaView,
     extras: wp.array1d[LightExtras],
     rays: wp.array2d[wp.vec3],
     max_dist: wp.array1d[wp.float32],
     sizes: wp.array1d[wp.int32],
-    roots: wp.array2d[wp.int32],
     out: wp.array1d[wp.vec3],
   ):
     i = wp.tid()
-    out[i] = shadow(geo, 0, rays[i, 0], rays[i, 1], max_dist[i], view, i, sizes[i], i, extras, -1, False, roots)
+    out[i] = shadow(geo, mats, 0, rays[i, 0], rays[i, 1], max_dist[i], view, i, sizes[i], i, extras, -1, False, True, 0.0, 0.0)
 
   return ordered
 
@@ -144,7 +147,9 @@ def _view(stacks: list[list[tuple[int, int]]]) -> tuple[medium.MediaView, np.nda
 
 def _query(cases: list[tuple[tuple[float, ...], tuple[float, ...], float, list[tuple[int, int]]]]) -> np.ndarray:
   r = _renderer()
-  geo = thin_software._build_universal_sw_geo(r.context(), r._frame(), cull=True, hidden_flex=None)
+  ctx, frame = r.context(), r._frame()
+  geo = thin_software._build_universal_sw_geo(ctx, frame, cull=True, hidden_flex=None)
+  _, mats, _, _, _, _ = dispatch.build_wavefront_structs(ctx, frame, None)
   q = len(cases)
   view, sizes = _view([case[3] for case in cases])
   # The query walks its shadow stack: start it as the lane's.
@@ -157,12 +162,12 @@ def _query(cases: list[tuple[tuple[float, ...], tuple[float, ...], float, list[t
     dim=q,
     inputs=[
       geo,
+      mats,
       view,
       extras,
       wp.array(rays, dtype=wp.vec3, device=DEVICE),
       wp.array(np.asarray([case[2] for case in cases], np.float32), device=DEVICE),
       wp.array(sizes, device=DEVICE),
-      wp.zeros((1, 1), dtype=wp.int32, device=DEVICE),
       out,
     ],
     device=DEVICE,
@@ -288,13 +293,14 @@ def _pack_directions(directions: wp.array1d[wp.vec3], meta: wp.array1d[wp.vec3i]
   meta[i] = wp.vec3i(m[0], m[1], wp.cast(pack_unit(directions[i]), wp.int32))
 
 
-def _parentless(r: rw.Renderer, cases: list[tuple[tuple, int]]) -> np.ndarray:
+def _parentless(r: rw.Renderer, cases: list[tuple[tuple, int]], *, worlds: list[int] | None = None) -> np.ndarray:
   """The transmittance of each case ((origin, axis direction, max distance, _), flags) traced as a
   shadow batch without parent paths in `r`'s frame (`TransportRunner.trace_batch`): ray i of
   weight 1 into target slot i."""
   n = len(cases)
   ray0 = np.asarray([(*case[0], case[2]) for case, _ in cases], np.float32)
-  meta = np.asarray([(flags << c.FLAG_SHIFT, i, 0) for i, (_, flags) in enumerate(cases)], np.int32)
+  worlds = [0] * n if worlds is None else worlds
+  meta = np.asarray([((flags << c.FLAG_SHIFT) | worlds[i], i, 0) for i, (_, flags) in enumerate(cases)], np.int32)
   sq = c.ShadowBatch()
   sq.ray0 = wp.array(ray0, dtype=wp.vec4, device=DEVICE)
   sq.weight = wp.ones(n, dtype=wp.vec3, device=DEVICE)
@@ -381,3 +387,100 @@ def test_a_batch_without_parents_branches_into_the_leaves_bounding_its_start():
   translucent = c.SH_FLAG_TRANSLUCENT | c.SH_FLAG_TINTED
   got = _parentless(_mixed_renderer(), [(((0.0, 0.1, 0.05), (1.0, 0.0, 0.0), 2.0, []), translucent)])
   np.testing.assert_allclose(got[0], (1.0 - FAC) * glass + FAC * water, rtol=2e-5)
+
+
+_COVERAGE_RAYS = [
+  ((-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), 0.75, []),
+  ((-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), 2.0, []),
+  ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 1.0, []),
+  ((-1.0, 0.75, 0.0), (1.0, 0.0, 0.0), 2.0, []),
+]
+
+
+def _coverage_material(opacity: float, color: tuple[float, float, float]) -> rw.Material:
+  return rw.Material(
+    base_color=color, geometry_opacity=opacity, ext=rw.scene.RaywarpExt(alpha_mode=rw.scene.AlphaMode.BLEND)
+  )
+
+
+def _coverage_cases() -> list[tuple[tuple, int]]:
+  return [(ray, c.SH_FLAG_TRANSLUCENT | c.SH_FLAG_TINTED) for ray in _COVERAGE_RAYS]
+
+
+def _coverage_expected(gap: float, *, two_hits: bool) -> np.ndarray:
+  """Independent sphere crossings at x = -0.5 and +0.5, times whole-segment Beer attenuation."""
+  lengths = np.array([0.75, 2.0, 1.0, 2.0])
+  counts = np.array([1, 2, 1, 0] if two_hits else [1, 1, 0, 0])
+  return (gap**counts)[:, None] * np.exp(-lengths[:, None] * np.asarray(WORLD_SIGMA))
+
+
+@pytest.mark.parametrize(
+  ("form", "color", "cull", "doubled", "copies"),
+  [
+    ("native", (0.0, 0.0, 0.0), True, False, 1),
+    ("native", (0.7, 0.6, 0.5), True, True, 1),
+    ("native", (0.0, 0.0, 0.0), False, False, 1),
+    ("leaf", (0.7, 0.6, 0.5), True, True, 1),
+    ("unrelated_graph", (0.7, 0.6, 0.5), False, False, 1),
+    ("native", (1.0, 1.0, 1.0), True, False, 2),
+  ],
+)
+def test_ordered_shadows_apply_uncolored_coverage_at_each_crossing(form, color, cull, doubled, copies):
+  b = rw.SceneBuilder()
+  m = b.add_material(_coverage_material(0.25, color))
+  if form != "native":
+    root = b.add_material(rw.Material())
+    g = GraphBuilder()
+    b.set_material_graph(root, g.build(g.leaf(m)))
+    if form == "leaf":
+      m = root
+    else:
+      b.add_instance("sphere", size=(0.5,) * 3, material=root, xform=np.c_[np.eye(3), [0, 10, 0]])
+  flags = rw.scene.InstanceFlags.DEFAULT
+  if doubled:
+    flags |= rw.scene.InstanceFlags.DOUBLE_SIDED
+  for _ in range(copies):
+    b.add_instance("sphere", size=(0.5,) * 3, material=m, flags=flags)
+  b.set_world_medium(rw.Medium(sigma_a=WORLD_SIGMA))
+  settings = rw.RenderSettings(outputs=rw.Outputs.of("depth"), performance=rw.settings.Performance(traversal="software"))
+  settings = settings.replace(**{"surfaces.backface_culling": cull})
+  with rw.Renderer(rw.upload(b.build(), DEVICE), nworld=1, cameras=[rw.CameraSpec()], resolution=(4, 4), settings=settings) as r:
+    r.render()
+    got = _parentless(r, _coverage_cases())
+  expected = _coverage_expected(0.75**copies, two_hits=doubled or not cull)
+  np.testing.assert_allclose(got, expected, rtol=0, atol=1e-5)
+
+
+def test_ordered_coverage_reads_the_material_of_the_shadow_world():
+  b = rw.SceneBuilder()
+  base = b.add_material(_coverage_material(0.25, (0.0, 0.0, 0.0)))
+  other = b.add_material(_coverage_material(0.5, (0.1, 0.9, 0.3)))
+  b.add_instance("sphere", size=(0.5,) * 3, material=base)
+  b.set_world_medium(rw.Medium(sigma_a=WORLD_SIGMA))
+  settings = rw.RenderSettings(outputs=rw.Outputs.of("depth"), performance=rw.settings.Performance(traversal="software"))
+  with rw.Renderer(
+    rw.upload(b.build(), DEVICE), nworld=2, cameras=[rw.CameraSpec()], resolution=(4, 4), settings=settings,
+    per_world=rw.PerWorld(material=["instance.material"]),
+  ) as r:
+    r.per_world["instance.material"].assign(np.array([[base], [other]], dtype=np.int32))
+    r.render()
+    got = _parentless(r, _coverage_cases() * 2, worlds=[0] * 4 + [1] * 4)
+  expected = np.concatenate([_coverage_expected(gap, two_hits=False) for gap in (0.75, 0.5)])
+  np.testing.assert_allclose(got, expected, rtol=0, atol=1e-5)
+
+
+def test_ordered_coverage_samples_a_native_opacity_map_on_a_plane():
+  b = rw.SceneBuilder()
+  tex = b.add_texture(np.full((2, 2), 0.5, np.float32), colorspace="linear")
+  opacity = rw.scene.TextureRef(tex, channel=0)
+  material = _coverage_material(0.5, (0.0, 0.0, 0.0)).with_texture(rw.scene.Slot.GEOMETRY_OPACITY, opacity)
+  b.add_instance("plane", size=(1.0, 1.0, 0.0), material=b.add_material(material))
+  b.set_world_medium(rw.Medium(sigma_a=WORLD_SIGMA))
+  settings = rw.RenderSettings(
+    outputs=rw.Outputs.of("hdr"), performance=rw.settings.Performance(traversal="software"), gi=rw.settings.GI(enabled=False)
+  )
+  with rw.Renderer(rw.upload(b.build(), DEVICE), nworld=1, cameras=[rw.CameraSpec()], resolution=(4, 4), settings=settings) as r:
+    r.render()
+    ray = ((0.0, 0.0, 1.0), (0.0, 0.0, -1.0), 2.0, [])
+    got = _parentless(r, [(ray, c.SH_FLAG_TRANSLUCENT | c.SH_FLAG_TINTED)])
+  np.testing.assert_allclose(got[0], 0.75 * np.exp(-2.0 * np.asarray(WORLD_SIGMA)), rtol=0, atol=1e-5)

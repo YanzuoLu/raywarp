@@ -18,12 +18,13 @@ from __future__ import annotations
 
 import warp as wp
 
+from raywarp._base.types import LeafOptic, ShapeType
 from raywarp.core.kernels import native
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, casts_shadow, no_hit, world_transmit
-from raywarp.core.kernels.abi.tables import batched
+from raywarp.core.kernels.abi.tables import batched, instance_rgba
 from raywarp.core.kernels.generic import device_generic, specialize
-from raywarp.core.kernels.medium import MediaView, on_shells
+from raywarp.core.kernels.medium import MediaView, on_shells, shell_hit
 from raywarp.core.shade.lights.bvh import LightExtras, shadow_linked
 from raywarp.core.trace.accel.instances import (
   SHARED_TREE,
@@ -41,6 +42,7 @@ from raywarp.core.trace.accel.instances import (
 )
 from raywarp.core.trace.accel.nodes import STACK, IntStack, ray_aabb, reciprocal, unordered_int_at, unordered_store
 from raywarp.scene.model.shader_graph import ROOT_NLEAF
+from raywarp.scene.model.types import AlphaMode
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -165,9 +167,10 @@ def make_cast_ray(
   cut_away: CutAway | None,
   bound: int = 0,
   world_optics: bool = False,
+  shadow_walk: bool = False,
 ):
   """cast_ray(geo, worldid, ray) -> Hit: the unordered traversal of `trees`, specialised at compile
-  time.
+  time. `shadow_walk` instead takes a `ShadowQuery` and reports other hits at the closest distance.
 
   `types`: the `ShapeType` values present (absent types compile out, sparing registers).
   `first_hit`: any-hit query (shadow rays): cheaper mesh / flex queries, returns the first hit
@@ -192,23 +195,26 @@ def make_cast_ray(
   ntree = int(world_tree) + int(shared_tree)
   first_tree = SHARED_TREE if shared_tree else WORLD_TREE
   tree_on = make_tree_on(bound=bound)
-  return _stack_cast(candidate, tree_on, ntree=ntree, first_tree=first_tree, first_hit=first_hit)
+  return _stack_cast(candidate, tree_on, ntree=ntree, first_tree=first_tree, first_hit=first_hit, shadow_walk=shadow_walk)
 
 
-def _stack_cast(candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree: int, first_hit: bool):
-  """`make_cast_ray`'s depth-safe traversal, shared tree first when present, with one node stack;
-  `tree_on`: which trees the scene has (`instances.make_tree_on`)."""
+def _stack_cast(candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree: int, first_hit: bool, shadow_walk: bool):
+  """`make_cast_ray`'s depth-safe traversal, shared tree first when present, with one node stack."""
 
   @wp.func
   @device_generic
-  def cast_ray[G: SoftwareFields](
+  def cast_filtered[G: SoftwareFields](
     # In:
     geo: G,
     worldid: int,
     ray: Ray,
-  ) -> Hit:
+    select: ShadowQuery,
+    first: Hit,
+    tied: bool,
+  ) -> tuple[Hit, bool]:
     """Closest (or, any-hit, first) hit of `ray` in this world's trees (instance -1: none)."""
-    best = no_hit(ray.max_dist)
+    best = first
+    ties = tied
     if wp.static(ntree > 0):
       rcp_dir = reciprocal(ray.direction)
       walk = Walk()
@@ -230,15 +236,27 @@ def _stack_cast(candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree
           if prim < 0:
             break
           # Any-hit queries keep the exact bound (their meshes test it directly).
-          hit = candidate(geo, worldid, tree, prim, ray, wp.where(wp.static(first_hit), best.dist, cut))
-          if wp.static(first_hit):
-            # Shadow / occlusion rays pass the instances casting no shadow (`types.NO_SHADOW`).
-            if hit.dist >= 0.0 and hit.dist < best.dist and casts_shadow(geo, hit.instance_id):
-              return hit
+          if wp.static(shadow_walk):
+            hit = candidate(geo, worldid, tree, prim, ray, cut, select.coverage)
+            best, ties = closest_caster(geo, worldid, select, ray.max_dist, best, ties, hit)
           else:
-            closer(best, hit)
-    return best
+            hit = candidate(geo, worldid, tree, prim, ray, wp.where(wp.static(first_hit), best.dist, cut))
+            if wp.static(first_hit):
+              # Shadow / occlusion rays pass the instances casting no shadow (`types.NO_SHADOW`).
+              if hit.dist >= 0.0 and hit.dist < best.dist and casts_shadow(geo, hit.instance_id):
+                return hit, False
+            else:
+              closer(best, hit)
+    return best, ties
 
+  @wp.func
+  @device_generic
+  def cast_ray[G: SoftwareFields](geo: G, worldid: int, ray: Ray) -> Hit:
+    hit, _tied = cast_filtered(geo, worldid, ray, ShadowQuery(), no_hit(ray.max_dist), False)
+    return hit
+
+  if shadow_walk:
+    return cast_filtered
   return cast_ray
 
 
@@ -298,10 +316,8 @@ def make_shadow_cast(  # noqa: C901, PLR0915 (the shadow walk and its medium-she
   medium (`kernels.medium.on_shells`, `media` a `MediaView`) untouched, the ordered walk of
   `query.make_ordered_shadow` accounting for its boundaries, and every instance that casts no
   shadow for light row `li` under `extras`' shadow links (`bvh.shadow_linked`; li < 0: all cast).
-  `graphs` (with `shells`): cast_shadow(geo, worldid, ray, media, extras, li, roots) passes the
-  instances whose material has a graph of surface leaves too (`roots`: the graph tables' root
-  rows, `GraphTables.roots`), whose surfaces the graph shadow walk meets in order
-  (`kernels.transport.make_graph_shadow`)."""
+  A media walk leaves all planes and, when `coverage` is set, native continuous coverage to
+  the ordered queries. With `graphs` it leaves surface graphs (`roots`) to them too."""
   world_tree, shared_tree = trees[0], trees[1]
   candidate = make_candidate(
     types=types,
@@ -363,10 +379,10 @@ def make_shadow_cast(  # noqa: C901, PLR0915 (the shadow walk and its medium-she
     extras: wp.array1d[LightExtras],
     li: int,
     roots: wp.array2d[wp.int32],
+    optics: wp.array2d[wp.float32],
+    coverage: bool,
   ) -> wp.vec3:
-    """Transmittance of `ray` through this world's trees but its medium shells, the instances
-    unlinked from light `li` and, with `graphs`, those shown with a graph of surface leaves
-    (`roots`' rows; see `make_shadow_cast`)."""
+    """Transmittance of the ordinary instances not owned by the ordered walk."""
     t = wp.vec3(1.0)
     if wp.static(ntree > 0):
       rcp_dir = reciprocal(ray.direction)
@@ -387,12 +403,17 @@ def make_shadow_cast(  # noqa: C901, PLR0915 (the shadow walk and its medium-she
             break
           hit = candidate(geo, worldid, tree, prim, ray, ray.max_dist)
           if hit.dist >= 0.0 and hit.dist < ray.max_dist and casts_shadow(geo, hit.instance_id):
-            if on_shells(media.table, media.shells, geo, worldid, hit.instance_id):
+            gi = hit.instance_id
+            if gi >= 0 and geo.instance_type[gi] == int(ShapeType.PLANE):
+              continue
+            if on_shells(media.table, media.shells, geo, worldid, gi):
               continue
             if wp.static(graphs):
-              if graph_surface(geo, roots, worldid, hit.instance_id):
+              if graph_surface(geo, roots, worldid, gi):
                 continue
-            if li >= 0 and extras.shape[0] > 0 and not shadow_linked(extras[0], li, hit.instance_id):
+            if coverage and coverage_material(geo, optics, worldid, gi) >= 0:
+              continue
+            if li >= 0 and extras.shape[0] > 0 and not shadow_linked(extras[0], li, gi):
               continue
             passed = caster_pass(geo, worldid, hit)
             if wp.max(passed[0], wp.max(passed[1], passed[2])) <= 0.0:
@@ -421,3 +442,80 @@ def graph_surface[G: SoftwareFields](
     return False
   m = batched(geo.instance_material, worldid, instance)
   return m >= 0 and m < roots.shape[0] and roots[m, wp.static(ROOT_NLEAF)] > 0
+
+
+@wp.func
+@device_generic
+def coverage_material[G: SoftwareFields](geo: G, optics: wp.array2d[float], worldid: int, instance: int) -> int:
+  """Native continuous coverage is owned by the ordered walk, even if its old shadow row is zero."""
+  if instance < 0:
+    return -1
+  m = batched(geo.instance_material, worldid, instance)
+  if m < 0 or m >= optics.shape[0]:
+    return -1
+  mode = int(optics[m, wp.static(int(LeafOptic.ALPHA_MODE))])
+  if mode == wp.static(int(AlphaMode.BLEND)):
+    return m
+  # A live alpha or an instance color can uncover an authored opaque, non-transmitting row.
+  if mode == wp.static(int(AlphaMode.OPAQUE)) and optics[m, wp.static(int(LeafOptic.TRANSMISSION))] == 0.0:
+    rgba, _row = instance_rgba(
+      geo.color_rule, geo.instance_material, geo.instance_color, geo.material_base_color, worldid, instance
+    )
+    if rgba[3] < 1.0:
+      return m
+  return -1
+
+
+@wp.struct
+class ShadowQuery:
+  """The ordered walk's caster filter and its cursor within an exact-distance group."""
+
+  media: MediaView
+  roots: wp.array2d[wp.int32]
+  optics: wp.array2d[wp.float32]
+  extras: wp.array1d[LightExtras]
+  li: int
+  opaque: bool
+  coverage: bool
+  graphs: bool
+  group_t: float  # < 0: find the next distance, otherwise keep only this distance
+  after: int  # keep lower instance ids at group_t
+  only: int  # != -1: re-query this instance at group_t to restore a pending branch
+
+
+@wp.func
+@device_generic
+def closest_caster[G: SoftwareFields](
+  geo: G, worldid: int, select: ShadowQuery, limit: float, best: Hit, tied: bool, hit: Hit
+) -> tuple[Hit, bool]:
+  """Select a legal crossing before it can bound the traversal; report exact ties for the walk."""
+  gi = hit.instance_id
+  if gi == -1 or hit.dist < 0.0 or hit.dist >= limit:
+    return best, tied
+  if select.group_t >= 0.0:
+    if hit.dist != select.group_t:
+      return best, tied
+    if select.only != -1:
+      if gi != select.only:
+        return best, tied
+    elif gi >= select.after:
+      return best, tied
+  if not casts_shadow(geo, gi):
+    return best, tied
+  if select.li >= 0 and select.extras.shape[0] > 0 and not shadow_linked(select.extras[0], select.li, gi):
+    return best, tied
+  if not select.opaque:
+    plane = gi >= 0 and geo.instance_type[gi] == int(ShapeType.PLANE)
+    graphed = select.graphs and graph_surface(geo, select.roots, worldid, gi)
+    cover = select.coverage and coverage_material(geo, select.optics, worldid, gi) >= 0
+    if not (plane or graphed or cover):
+      sm = shell_hit(select.media.table, select.media.shells, geo, worldid, gi, hit.face_id)
+      if sm[0] < 0:
+        return best, tied
+  if best.instance_id == -1 or hit.dist < best.dist:
+    return hit, False
+  if hit.dist == best.dist and gi != best.instance_id:
+    if gi > best.instance_id:
+      return hit, True
+    return best, True
+  return best, tied

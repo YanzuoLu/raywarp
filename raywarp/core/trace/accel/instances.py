@@ -33,7 +33,7 @@ from typing import Final
 
 import warp as wp
 
-from raywarp._base.types import TWO_SIDED, ShapeType, TexRole
+from raywarp._base.types import CLOSED_PANE, TWO_SIDED, ShapeType, TexRole
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.rays import (
   FLEX_HIT,
@@ -546,17 +546,20 @@ def make_intersect(
     rot: wp.mat33,
     ray: Ray,
     max_t: float,
+    pane_backfaces: bool = False,
   ) -> Hit:
-    """Hit of `ray` with instance `gi` at (pos, rot) before `max_t`."""
+    """Hit of `ray` with instance `gi` before `max_t`. Ordered coverage walks also keep the
+    authored back faces of closed panes instead of using the camera's folded front face."""
     hit = no_hit(-1.0)
     hit.instance_id = gi
     gtype = geo.instance_type[gi]
     cull = ray.cull
     if wp.static(two_sided):
+      bits = wp.static(TWO_SIDED) | wp.where(pane_backfaces, wp.static(CLOSED_PANE), 0)
       if wp.static(world_optics):
-        cull = cull and (world_twosided(geo, worldid, gi) & wp.static(TWO_SIDED)) == 0
+        cull = cull and (world_twosided(geo, worldid, gi) & bits) == 0
       else:
-        cull = cull and (geo.instance_twosided[gi] & wp.static(TWO_SIDED)) == 0
+        cull = cull and (geo.instance_twosided[gi] & bits) == 0
     d = float(-1.0)
     n = wp.vec3(0.0)
     is_blas = False
@@ -735,6 +738,7 @@ def make_candidate(
     prim: int,
     ray: Ray,
     max_t: float,
+    pane_backfaces: bool = False,
   ) -> Hit:
     """Hit of `ray` with BVH primitive `prim` of `tree` before `max_t`."""
     if wp.static(has_flex):
@@ -745,7 +749,7 @@ def make_candidate(
     if gi < 0:
       return no_hit(-1.0)
     pos, rot = tree_pose(geo, worldid, tree, gi)
-    return intersect(geo, worldid, gi, pos, rot, ray, max_t)
+    return intersect(geo, worldid, gi, pos, rot, ray, max_t, pane_backfaces)
 
   return candidate
 

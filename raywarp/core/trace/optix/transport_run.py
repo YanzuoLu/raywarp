@@ -58,7 +58,7 @@ from raywarp.core.pipeline.upload.media import SceneMedia, vacuum_media
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials.material import LayeredMaterials
 from raywarp.core.trace.optix import graph
-from raywarp.core.trace.optix.dispatch import graph_shadows
+from raywarp.core.trace.optix.dispatch import branched_shadows, graph_shadows
 
 if TYPE_CHECKING:
   from raywarp.core.pipeline.frame import Frame
@@ -425,7 +425,7 @@ class TransportRunner:
         alpha_cutout=bool(flags & THIN_ALPHA_CUTOUT),
         cull=bool(flags & THIN_CULL),
         bake=bool(flags & THIN_BAKE_MASK),
-        graphs=graph_shadows(ctx),
+        graphs=branched_shadows(ctx),
       )
       wp.launch(transport.end_slice, dim=1, outputs=[work.ctl], device=dev)
       wp.launch(transport.advance_block, dim=1, inputs=[self.error, 0], outputs=[work.ctl], device=dev)
@@ -600,7 +600,7 @@ class TransportRunner:
     wp.launch(k.event, dim=q, inputs=[geo, mats, lit, cams, env, chunk, words, reals, work], outputs=[out], device=dev)
     wp.launch(k.emit, dim=q, inputs=[geo, mats, lit, cams, env, chunk, words, reals, work], outputs=[out], device=dev)
     tracer.trace_ordered_batch(  # type: ignore[attr-defined]
-      ctx, frame, (mats, lit, cams, out), words, work, q, alpha_cutout=alpha_cutout, cull=cull, graphs=graph_shadows(ctx)
+      ctx, frame, (mats, lit, cams, out), words, work, q, alpha_cutout=alpha_cutout, cull=cull, graphs=branched_shadows(ctx)
     )
     wp.launch(k.next, dim=q, inputs=[geo, mats, lit, cams, env, chunk, words, reals, work], outputs=[out], device=dev)
     assert self.compaction is not None

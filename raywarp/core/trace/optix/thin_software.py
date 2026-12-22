@@ -83,6 +83,7 @@ from raywarp.core.kernels.wf_common import (
   SH_FLAG_SOFT,
   SH_FLAG_TINTED,
   SH_FLAG_TRANSLUCENT,
+  START_FOOTPRINT,
   START_IOR,
   START_LEAF,
   START_MEDIUM,
@@ -90,6 +91,7 @@ from raywarp.core.kernels.wf_common import (
   START_PIXEL,
   START_SHELL,
   START_SIZE,
+  START_SPREAD,
   THIN_ALPHA_CUTOUT,
   THIN_BAKE_MASK,
   THIN_CENTRED_FIRST,
@@ -803,26 +805,17 @@ def _merge_shadow[S](
 
 
 @functools.cache
-def _make_ordered_shadow_kernel(alpha_cutout: bool, world_optics: bool = False, graphs: bool = False) -> wp.Kernel:
+def _make_ordered_shadow_kernel(  # noqa: PLR0915 (per-lane batches and blocker distance)
+  alpha_cutout: bool, world_optics: bool = False, graphs: bool = False
+) -> wp.Kernel:
   """Builds the transport's shadow kernel (`trace_ordered_batch`) for `(alpha_cutout,
   world_optics, graphs)`: one thread per lane walks its window's shadow rays in turn through
   `query.make_ordered_shadow`, or with `graphs` (a scene with graphs of surface leaves) through
   `transport.make_graph_shadow`, and merges each as `_make_shadow_kernel` does."""
   _SW_THIN_COMPILE_COUNT[0] += 1
   alpha = AlphaTest(live_uv=True, world_uv=True) if alpha_cutout else None
-  closest_fn, _any_fn = query.make_trace(
-    types=_ALL_SHAPE_TYPES,
-    cull_backfaces=True,
-    ordered=False,
-    trees=_UNIVERSAL_TREES,
-    two_sided=True,
-    alpha=alpha,
-    switches=toggles.BACKFACE_CULLING,
-    bound=_UNIVERSAL_BOUND,
-    world_optics=world_optics,
-  )
-  closest_hit = query.widen(closest_fn)
   ordered_shadow = query.make_ordered_shadow(
+    transport.WAVEFRONT_FEATURES,
     types=_ALL_SHAPE_TYPES,
     trees=_UNIVERSAL_TREES,
     cull_backfaces=True,
@@ -845,6 +838,7 @@ def _make_ordered_shadow_kernel(alpha_cutout: bool, world_optics: bool = False, 
     world_optics=world_optics,
   )
   graph_shadow = transport.make_graph_shadow(transport.WAVEFRONT_FEATURES, walk) if graphs else None
+  closest_hit = walk.closest
 
   @wp.kernel(
     module="unique",
@@ -903,18 +897,26 @@ def _make_ordered_shadow_kernel(alpha_cutout: bool, world_optics: bool = False, 
       dst = meta[1]
       direction = slot_direction(sq, i)
       opaque = (flags & wp.static(SH_FLAG_TRANSLUCENT)) == 0
+      coverage = not opaque and (flags & wp.static(SH_FLAG_TINTED)) != 0
+      li = slot_light(sq, i)
       t = wp.vec3(0.0)
       if wp.static(graphs):
         t = graph_shadow(geo, mats, cams, out, lit, lay, work, lane, j)
       else:
         n = start_shadow(media, size, lane, lane, shell, side_medium, side_leaf, side_ior, side_normal, direction)
-        roots = mats.graph.roots
-        li = slot_light(sq, i)
-        t = ordered_shadow(geo, worldid, origin, direction, max_dist, media, lane, n, pixel, lit.extras, li, opaque, roots)
+        footprint = reals[col + wp.static(START_FOOTPRINT) * starts.lanes]
+        spread = reals[col + wp.static(START_SPREAD) * starts.lanes]
+        t = ordered_shadow(
+          geo, mats, worldid, origin, direction, max_dist, media, lane, n, pixel, lit.extras, li,
+          opaque, coverage, footprint, spread,
+        )
       vis = t if opaque or (flags & wp.static(SH_FLAG_TINTED)) != 0 else wp.vec3(t[0])
       t_blk = float(-1.0)
       if (flags & wp.static(SH_FLAG_SOFT)) != 0 and wp.max(vis[0], wp.max(vis[1], vis[2])) <= 0.001:
-        t_blk = _blocker(closest_hit(geo, worldid, origin, direction, max_dist), geo)
+        select = query.shadow_query(mats, media, lit.extras, li, True, coverage, wp.static(graphs))
+        blocker, _tied = closest_hit(geo, worldid, origin, direction, max_dist, select)
+        if blocker.instance_id != -1:
+          t_blk = blocker.dist
       _merge_shadow(sq, i, dst, flags, weight, vis, t_blk)
 
   return sw_trace_ordered_batch
@@ -947,12 +949,12 @@ def _make_parentless_kernels(  # noqa: PLR0915 (the start's stacks, their walks,
     "world_optics": world_optics,
   }
   stack_closest, _ = query.make_trace(ordered=True, **trace_args)
-  closest_fn, _ = query.make_trace(ordered=False, **trace_args)
-  closest_hit = query.widen(closest_fn)
   f = transport.WAVEFRONT_FEATURES
   initial = transport.make_initial_stack(f, query.widen(stack_closest), graphs)
-  ordered_shadow = query.make_ordered_shadow(ordered=False, **trace_args)
-  graph_walk = transport.make_graph_walk(f, query.make_shadow_walk(ordered=False, **trace_args)) if graphs else None
+  ordered_shadow = query.make_ordered_shadow(f, ordered=False, **trace_args)
+  walk = query.make_shadow_walk(ordered=False, **trace_args)
+  graph_walk = transport.make_graph_walk(f, walk) if graphs else None
+  closest_hit = walk.closest
 
   @wp.kernel(
     module="unique",
@@ -1011,6 +1013,7 @@ def _make_parentless_kernels(  # noqa: PLR0915 (the start's stacks, their walks,
     at.direction = direction
     at.max_dist = max_dist
     at.opaque = opaque
+    at.coverage = not opaque and (flags & wp.static(SH_FLAG_TINTED)) != 0
     at.li = -1
     at.pixel = -1
     at.camid = 0
@@ -1028,12 +1031,16 @@ def _make_parentless_kernels(  # noqa: PLR0915 (the start's stacks, their walks,
       if wp.static(graphs):
         t += share * graph_walk(geo, mats, cams, out, lit, lay, work, lane, i, at, size)
       else:
-        extras, roots = lit.extras, mats.graph.roots
-        t += share * ordered_shadow(geo, worldid, origin, direction, max_dist, view, lane, size, -1, extras, -1, opaque, roots)
+        t += share * ordered_shadow(
+          geo, mats, worldid, origin, direction, max_dist, view, lane, size, -1, lit.extras, -1, opaque, at.coverage, 0.0, 0.0
+        )
     vis = t if opaque or (flags & wp.static(SH_FLAG_TINTED)) != 0 else wp.vec3(t[0])
     t_blk = float(-1.0)
     if (flags & wp.static(SH_FLAG_SOFT)) != 0 and wp.max(vis[0], wp.max(vis[1], vis[2])) <= 0.001:
-      t_blk = _blocker(closest_hit(geo, worldid, origin, direction, max_dist), geo)
+      select = query.shadow_query(mats, view, lit.extras, -1, True, at.coverage, wp.static(graphs))
+      blocker, _tied = closest_hit(geo, worldid, origin, direction, max_dist, select)
+      if blocker.instance_id != -1:
+        t_blk = blocker.dist
     transport.set_v(lay, s, transport.S_BETA, lane, vis)
     transport.set_f(lay, s, transport.S_REMAINING, lane, t_blk)
     transport.set_i(lay, s, transport.S_LANE, lane, lane)
@@ -1092,6 +1099,8 @@ def _build_universal_sw_geo(
     | (toggles.GEO_VISIBLE if eff.visibility else 0)
     | (toggles.GEO_SHARED_VISIBLE if eff.visibility and eff.shared else 0)
     | (toggles.high(toggles.MAP_LIVE_UV) if eff.live_material_uv else 0)
+    | (toggles.high(toggles.MAP_OPACITY) if eff.opacity_map else 0)
+    | (toggles.high(toggles.MAT_VERTEX_COLORS) if eff.vertex_colors else 0)
   )
   toggles.store(geo, word)
 

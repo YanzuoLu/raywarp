@@ -283,8 +283,8 @@ def _layered(ctx: FrameContext, f: Frame) -> material.LayeredMaterials:
 
 def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
   """The node-graph tables of frame `f` (`material.GraphTables`): the scene's (`GpuScene.graph`;
-  empty without graphs), sampling the frame's textures (the GpuScene's current arrays, as the
-  carrier's own `textures`), with the meshes' own boxes, whether a graph can bump, and the frame's
+  empty without graphs except for a medium scene's ordered-shadow optics), sampling the scene's
+  current textures, with the meshes' own boxes, whether a graph can bump, and the frame's
   raw inputs of the material rows (its raw base colors and `material_*` tables; whether their
   alpha is a coverage: `PerWorld.alpha`)."""
   scene = ctx.scene
@@ -295,7 +295,7 @@ def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
   t.textures, t.tex_size, t.tex_layout = scene.texture_array, scene.tex_size, scene.tex_layout
   t.mesh_centre, t.mesh_half = scene.meshes.local_boxes()
   t.has_bump = int(arrays.has_bump)
-  t.optics = arrays.optics
+  t.optics = scene.shadow_optics if scene.shadow_optics is not None else arrays.optics
   t.raw_base_color = f.material_raw_base_color
   t.specular_ior, t.specular_weight = f.material_specular_ior, f.material_specular_weight
   t.coat_weight, t.coat_ior = f.material_coat_weight, f.material_coat_ior

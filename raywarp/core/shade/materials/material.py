@@ -300,9 +300,9 @@ class GraphTables:
   (`GpuScene.meshes.local_boxes`: the Generated coordinates' bounds), `has_bump`, 1 when a
   material's graph can bump (`GraphProgram.has_bump`; run-time data, no kernel key), and the
   material rows' underived optics (`optics`: (m, `LEAF_OPTIC_COLUMNS`) float32,
-  `evaluate.resolve_optics`; no rows without graphs) with each world's raw inputs over them: the
-  linear base color of the rows whose leaves recompute it (`raw_base_color`, (nworld, m) when
-  per-world base colors split raw from derived values, else (1, 0)) and the four (1 or nworld, m)
+  `evaluate.resolve_optics`; also read by ordered shadows without graphs) with each world's raw
+  inputs over them: the linear colors of rows whose leaves recompute them (`raw_base_color`,
+  (nworld, m) when split from derived values, else (1, 0)) and the four (1 or nworld, m)
   tables of `specular_ior`, `specular_weight`, `coat_weight` and `coat_ior` (the frame's
   `material_*`: declared per world or the scene's row; (1, 0) when nothing reads them);
   `raw_alpha`, 1 when the raw colors' alpha is a geometric opacity (`PerWorld.alpha`:

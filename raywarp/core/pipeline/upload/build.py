@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, overload
 import numpy as np
 import warp as wp
 
-from raywarp._base.types import NO_SHADOW, ShapeType, TexRole, tex_affine, uv_xform
+from raywarp._base.types import MEDIUM_IOR, NO_SHADOW, ROW_MEDIUM, ShapeType, TexRole, tex_affine, uv_xform
 from raywarp.core.pipeline.derive.fields import DeriveInputs
 from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots, StaticPoses, merged
 from raywarp.core.pipeline.gpu_scene.gpu_scene import (
@@ -69,7 +69,7 @@ from raywarp.core.shade.lights.portals import HostPortals
 from raywarp.scene.lighting import emissive
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
-from raywarp.scene.model.types import Column, InstanceFlags, LightKind, Rows, TextureId
+from raywarp.scene.model.types import AlphaMode, Column, InstanceFlags, LightKind, Rows, TextureId
 
 if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray
@@ -593,6 +593,7 @@ def _upload[S](
   inst_types_host = np.ascontiguousarray(shapes.types, np.int32)
   tex_size_host = np.ascontiguousarray(np.asarray(pool.sizes, np.float32))
   tex_layout_host = np.ascontiguousarray(np.asarray(pool.layouts, np.int32))
+  media = scene_media(scene, device)
   return GpuScene(
     device=device,
     deformables=flex,
@@ -647,7 +648,16 @@ def _upload[S](
     shadow_link_mask=shadow_link_mask,
     inst_light_link_mask=inst_light_link_mask,
     inst_shadow_link_mask=inst_shadow_link_mask,
-    media=scene_media(scene, device),
+    media=media,
+    shadow_optics=wp.array(leaf_optics(scene, tables.optics.volume), dtype=wp.float32, device=device)
+    if scene.graph is None and media is not None
+    else None,
+    shadow_branching=bool(
+      np.any(
+        (np.asarray(scene.materials.ext_alpha_mode) == int(AlphaMode.BLEND))
+        & (tables.optics.rows[:, ROW_MEDIUM, MEDIUM_IOR] > 0)
+      )
+    ),
     graph=None
     if scene.graph is None
     else graph_arrays(
