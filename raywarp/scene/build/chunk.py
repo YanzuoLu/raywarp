@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Final, final
 import numpy as np
 import numpy.typing as npt
 
-from raywarp.scene.build.mesh_pool import CORNER_POOLS, MeshAttributes
+from raywarp.scene.build.mesh_pool import CORNER_POOLS, ORIGINAL_NORMAL_ATTRIBUTES, MeshAttributes, original_corner
 from raywarp.scene.model import geometry
 from raywarp.scene.model.types import (
   NO_MATERIAL,
@@ -297,7 +297,10 @@ def _build_chunk(
   for val_name, index, _width in CORNER_POOLS:
     vals, idx = c_attrs[val_name]
     if vals is not None and idx is not None:
-      mesh_attrs[val_name], mesh_attrs[index] = vals, idx
+      if val_name in ORIGINAL_NORMAL_ATTRIBUTES:
+        mesh_attrs[val_name] = np.ascontiguousarray(vals[idx])
+      else:
+        mesh_attrs[val_name], mesh_attrs[index] = vals, idx
   return MeshChunk(points=c_points, tris=c_tris, attributes=mesh_attrs, tri_part=c_part, aabb=_aabb(c_points))
 
 
@@ -338,7 +341,8 @@ def chunk_mesh(
     return []
   a = MeshAttributes() if attributes is None else attributes
   attrs: dict[str, _CornerPair] = {
-    name: _normalize_attr(name, a.get(name), a.get(index), width=width, tris=t, npoint=len(p))
+    name: original_corner(name, a.get(name), len(t)) if name in ORIGINAL_NORMAL_ATTRIBUTES
+    else _normalize_attr(name, a.get(name), a.get(index), width=width, tris=t, npoint=len(p))
     for name, index, width in CORNER_POOLS
   }
   if weld and len(p):

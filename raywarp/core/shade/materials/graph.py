@@ -1912,8 +1912,8 @@ def normal_map_op(space: int, color: wp.vec3, strength: float, options: wp.vec4,
   BLENDER_* spaces with y and z negated first; then negated on a back face. Outside the tangent
   space a strength other than 1 mixes from the shading normal linearly (at least 0). The shading
   normal stands for a point without the UV set's tangents (a zero tangent) and for a zero or
-  non-finite result. `options[2]` (use the undisplaced base) has no effect: meshes carry no
-  undisplaced normals."""
+  non-finite result. A material requesting `options[2]` on a mesh with a usable undisplaced
+  base is rejected before shading until that base can be sampled."""
   c = (color - wp.vec3(0.5)) * 2.0
   if options[1] != 0.0:
     c = wp.vec3(c[0], -c[1], c[2])

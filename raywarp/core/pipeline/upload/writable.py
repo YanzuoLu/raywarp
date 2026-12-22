@@ -37,7 +37,8 @@ from raywarp.scene.model.mesh_update import (
   dynamic_parts,
   encode_parts,
 )
-from raywarp.scene.model.scene import Scene
+from raywarp.scene.model.scene import Scene, validate_dynamic_declaration
+from raywarp.scene.model.tables import ORIGINAL_NORMALS, SPARSE_ROWS
 from raywarp.scene.model.tables import Meshes as HostMeshes
 from raywarp.scene.model.types import InstanceFlags, InstanceKind
 
@@ -66,7 +67,7 @@ _COLUMNS: Final = {
 # Value of a pool row nothing wrote yet (others: 0).
 _FILL: Final = {"colors": 1.0}
 # The per-triangle corner index columns of the host mesh table.
-_FACE_COLUMNS: Final = ("normal_idx", "uv_idx", "uv1_idx", "color_idx", "tangent_idx", "tangent1_idx")
+_FACE_COLUMNS: Final = ("normal_idx", "uv_idx", *SPARSE_ROWS)
 # The host pool of each device pool (`gpu_scene.writable.Layout.size`).
 _HOST_POOLS: Final = {"vert": "points", "face": "tris", "normal": "normals", "uv": "uvs", "color": "colors"}
 
@@ -85,7 +86,7 @@ def declared(scene: Scene) -> tuple[WritableAsset, ...]:
   for d in scene.meta.get("dynamic_meshes") or []:  # type: ignore[union-attr]
     materials = tuple(int(m) for m in d["materials"])  # type: ignore[index, union-attr]
     meshes = tuple(int(m) for m in d["meshes"])  # type: ignore[index, union-attr]
-    attributes = frozenset(str(a) for a in d["attributes"])  # type: ignore[index, union-attr]
+    attributes = validate_dynamic_declaration(hm, d)
     part = decode_parts(str(d["parts"]))  # type: ignore[index]
     cap = d.get("capacity")  # type: ignore[union-attr]
     capacity = None if cap is None else MeshCapacity(int(cap["vertices"]), tuple(int(n) for n in cap["triangles"]))  # type: ignore[index]
@@ -237,8 +238,10 @@ def place(scene: Scene, assets: tuple[WritableAsset, ...]) -> Scene:
     pools[pool][: tail[key]] = arrays[pool][~drop[pool]]
   for column in _FACE_COLUMNS:
     pools[column][: tail["face"]] = arrays[column][~drop["tris"]]
-  # The tangent layers stay where they are; a writable mesh carries none.
+  # Only static rows carry these layers; their local value-pool addresses stay where they are.
   pools["tangents"] = arrays["tangents"]
+  for stem in ORIGINAL_NORMALS:
+    pools[f"{stem}s"] = arrays[f"{stem}s"]
   for name in ("tangent_num", "tangent1_num"):
     out[name][writable] = 0
   pools["tris"][tail["face"] :] = 0

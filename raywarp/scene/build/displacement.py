@@ -190,6 +190,7 @@ def displaced_mesh(
     for name, index, values in (("tangents", mesh.tangent_idx, mesh.tangents), ("tangents1", mesh.tangent1_idx, mesh.tangents1))
     if len(values)
   }
+  originals = {name: values[keep] for name, values in mesh.original_corners().items()}
   texuv = _uv(mesh, amount).reshape(-1, 3, 2)[keep] if isinstance(amount, TextureRef) else None
   if not len(tris):
     attributes = MeshAttributes(normals=np.zeros((0, 3), np.float32), normal_idx=tris)
@@ -201,6 +202,7 @@ def displaced_mesh(
       attributes.update(colors=np.zeros((0, 4), np.float32), color_idx=tris)
     for name in tangents:
       attributes[name], attributes[_TANGENT_INDEX[name]] = np.zeros((0, 4), np.float32), tris
+    attributes.update(originals)
     return np.zeros((0, 3), np.float32), tris, attributes
   for _ in range(level):
     points, tris = _refine(points, tris)
@@ -208,6 +210,7 @@ def displaced_mesh(
     uv1 = None if uv1 is None else _split_corners(uv1)
     colors = None if colors is None else _split_corners(colors)
     tangents = {name: _split_corners(values) for name, values in tangents.items()}
+    originals = {name: _split_corners(values) for name, values in originals.items()}
     texuv = None if texuv is None else _split_corners(texuv)
   normals = geometry.smooth_normals(points, tris)
   distance = _distances(len(points), tris, amount, height, texuv, wrap=wrap, report=report)
@@ -225,6 +228,7 @@ def displaced_mesh(
     attributes.update(colors=colors.reshape(-1, 4), color_idx=indices)
   for name, values in tangents.items():
     attributes[name], attributes[_TANGENT_INDEX[name]] = values.reshape(-1, 4), indices
+  attributes.update(originals)
   return points, tris, attributes
 
 

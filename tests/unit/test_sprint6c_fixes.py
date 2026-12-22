@@ -587,8 +587,8 @@ def test_fresh_release_version_constants() -> None:
   from raywarp.formats.usd.materials.mdl import bake as mdl_bake
   from raywarp.integrations.mujoco import textures as mj_textures
 
-  assert rayw.VERSION == 3
-  assert usd_version.CONVERTER == 5
+  assert rayw.VERSION == 4
+  assert usd_version.CONVERTER == 6
   assert mdl_bake._KEY_VERSION == "sdk1"
   assert tex_cache.TEXEL_FORMAT == 1
   assert tex_pool._ENTRY_FORMAT == 1

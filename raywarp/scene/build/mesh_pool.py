@@ -11,7 +11,7 @@ import numpy.typing as npt
 
 from raywarp.scene.model.mesh_update import MeshUpdate
 from raywarp.scene.model.report import LoadReport
-from raywarp.scene.model.tables import Meshes
+from raywarp.scene.model.tables import ORIGINAL_NORMALS, Meshes
 from raywarp.scene.model.types import NO_MESH, Array, Column, MeshId, Rows
 
 # Rows an int32 pool address reaches (`Meshes` *_adr columns, the kernels' int indices).
@@ -40,6 +40,9 @@ class MeshAttributes(TypedDict, total=False):
     tangent_idx: (T, 3) corner indices into `tangents`.
     tangents1: (K1, 4) tangent pool of UV set 1, as `tangents`.
     tangent1_idx: (T, 3) corner indices into `tangents1`.
+    object_normals: (T, 3, 3) original object-space normals, in face and corner order.
+    undisplaced_normals: (T, 3, 3) original object-space normals before displacement, in the
+      same order. Both original layers are independent of the ordinary shading normals.
   """
 
   normals: npt.ArrayLike | None
@@ -54,8 +57,11 @@ class MeshAttributes(TypedDict, total=False):
   tangent_idx: npt.ArrayLike | None
   tangents1: npt.ArrayLike | None
   tangent1_idx: npt.ArrayLike | None
+  object_normals: npt.ArrayLike | None
+  undisplaced_normals: npt.ArrayLike | None
 
 
+ORIGINAL_NORMAL_ATTRIBUTES: Final = frozenset(f"{name}s" for name in ORIGINAL_NORMALS)
 # Each value pool of `MeshAttributes`, its corner index and its row width.
 CORNER_POOLS: Final = (
   ("normals", "normal_idx", 3),
@@ -64,6 +70,7 @@ CORNER_POOLS: Final = (
   ("colors", "color_idx", 4),
   ("tangents", "tangent_idx", 4),
   ("tangents1", "tangent1_idx", 4),
+  *((f"{name}s", f"{name}_idx", 3) for name in ORIGINAL_NORMALS),
 )
 # The tangent pools of `MeshAttributes`.
 _TANGENTS: Final = frozenset({"tangents", "tangents1"})
@@ -82,6 +89,8 @@ _COLUMNS: Final = (
   ("tangents", 4, np.float32),
   ("tangent_idx", 3, np.int32),
   ("tangent1_idx", 3, np.int32),
+  *((f"{name}s", 3, np.float32) for name in ORIGINAL_NORMALS),
+  *((f"{name}_idx", 3, np.int32) for name in ORIGINAL_NORMALS),
 )
 
 
@@ -107,7 +116,8 @@ def finite_attributes(attributes: MeshAttributes, report: LoadReport, where: obj
       if not _all_finite(arr):
         report.drop(f"{source}.{pool}.non_finite", where)
         out[pool] = None
-        out[index] = None
+        if pool not in ORIGINAL_NORMAL_ATTRIBUTES:
+          out[index] = None
   return out
 
 
@@ -132,6 +142,10 @@ class MeshRow:
   tangent_num: int
   tangent1_adr: int
   tangent1_num: int
+  object_normal_adr: int
+  object_normal_num: int
+  undisplaced_normal_adr: int
+  undisplaced_normal_num: int
 
 
 # A corner attribute: (values (n, width) float32, corner indices (T, 3) int32), both None if absent.
@@ -152,11 +166,16 @@ class _Mesh:
   tangents: Corner
   tangents1: Corner
   counts: Column[np.int64]  # triangles per part
+  object_normals: Corner = (None, None)
+  undisplaced_normals: Corner = (None, None)
 
   def key(self) -> bytes:
     """Content hash (dedup key)."""
     h = hashlib.blake2b(digest_size=20)
-    pools = (self.normals, self.uvs, self.uvs1, self.colors, self.tangents, self.tangents1)
+    pools = (
+      self.normals, self.uvs, self.uvs1, self.colors, self.tangents, self.tangents1,
+      self.object_normals, self.undisplaced_normals,
+    )
     for a in (self.points, self.tris, *(x for pair in pools for x in pair), self.counts):
       if a is None:
         h.update(b"-")
@@ -187,6 +206,19 @@ def _indices(values: npt.ArrayLike, *, name: str, count: int) -> Column[np.int32
     if low < 0 or high >= count or high > _INT32_MAX:
       raise ValueError(f"mesh {name} index out of range [0, {min(count, _INT32_MAX + 1)}): {low}..{high}")
   return np.ascontiguousarray(indices, dtype=np.int32).reshape(-1)
+
+
+def original_corner(name: str, values: npt.ArrayLike | None, ntri: int) -> Corner:
+  """A finite original-normal layer, packed without transforming or normalizing its corners."""
+  if values is None:
+    return None, None
+  a = np.ascontiguousarray(values, dtype=np.float32)
+  if a.shape != (ntri, 3, 3):
+    raise ValueError(f"mesh {name}: expected per-corner shape ({ntri}, 3, 3), got {a.shape}")
+  if not _all_finite(a):
+    raise ValueError(f"mesh {name}: NaN / inf values")
+  idx = np.arange(3 * ntri, dtype=np.int32).reshape(ntri, 3)
+  return a.reshape(-1, 3), idx
 
 
 def _corner(  # noqa: PLR0913  # named pool and index, then keyword-only shape/context
@@ -244,7 +276,11 @@ def _mesh(
   for pool, index, _width in CORNER_POOLS:
     if pool in _TANGENTS and a.get(pool) is None and a.get(index) is not None:
       raise ValueError(f"mesh {index} without {pool}")
-  c = {pool: _corner(pool, a.get(pool), a.get(index), width=w, tris=t, npoint=len(p)) for pool, index, w in CORNER_POOLS}
+  c = {
+    pool: original_corner(pool, a.get(pool), len(t)) if pool in ORIGINAL_NORMAL_ATTRIBUTES
+    else _corner(pool, a.get(pool), a.get(index), width=w, tris=t, npoint=len(p))
+    for pool, index, w in CORNER_POOLS
+  }
   part = None if tri_part is None else _indices(tri_part, name="tri_part", count=nparts)
   if part is not None and len(part) != len(t):
     raise ValueError(f"tri_part must give each of the {len(t)} triangles a part in [0, {nparts})")
@@ -269,7 +305,7 @@ class MeshPool:
   def __init__(self) -> None:
     """An empty pool."""
     self._chunks: dict[str, list[Array]] = {name: [] for name, _, _ in _COLUMNS}
-    self._sizes = {"points": 0, "tris": 0, "normals": 0, "uvs": 0, "colors": 0, "tangents": 0}
+    self._sizes = dict.fromkeys(("points", "tris", "normals", "uvs", "colors", "tangents", *ORIGINAL_NORMAL_ATTRIBUTES), 0)
     self._rows: list[MeshRow] = []
     self._aabb: list[Rows[np.float32, 3]] = []
     self._keys: dict[bytes, tuple[MeshId, ...]] = {}
@@ -342,16 +378,24 @@ class MeshPool:
     sizes, chunks = self._sizes, self._chunks
     v0, t0, n0, c0, u0 = sizes["points"], sizes["tris"], sizes["normals"], sizes["colors"], sizes["uvs"]
     g0 = sizes["tangents"]
+    o0, d0 = sizes["object_normals"], sizes["undisplaced_normals"]
+    (o, oi), (d, di) = mesh.object_normals, mesh.undisplaced_normals
     (n, ni), (u, ui), (u1, u1i), (c, ci) = mesh.normals, mesh.uvs, mesh.uvs1, mesh.colors
     (g, gi), (g1, g1i) = mesh.tangents, mesh.tangents1
     u10 = u0 + (0 if u is None else len(u))  # the second UV set follows the first in the uvs pool
     g10 = g0 + (0 if g is None else len(g))  # the second tangent set follows the first
     chunks["points"].append(mesh.points)
     chunks["tris"].append(mesh.tris)
-    indices = (("normal_idx", ni), ("uv_idx", ui), ("uv1_idx", u1i), ("color_idx", ci), ("tangent_idx", gi), ("tangent1_idx", g1i))
+    indices = (
+      ("normal_idx", ni), ("uv_idx", ui), ("uv1_idx", u1i), ("color_idx", ci), ("tangent_idx", gi), ("tangent1_idx", g1i),
+      ("object_normal_idx", oi), ("undisplaced_normal_idx", di),
+    )
     for name, idx in indices:
-      chunks[name].append(idx if idx is not None else np.full_like(mesh.tris, -1))
-    for name, values in (("normals", n), ("uvs", u), ("uvs", u1), ("colors", c), ("tangents", g), ("tangents", g1)):
+      chunks[name].append(idx if idx is not None else np.broadcast_to(np.int32(-1), mesh.tris.shape))
+    for name, values in (
+      ("normals", n), ("uvs", u), ("uvs", u1), ("colors", c), ("tangents", g), ("tangents", g1),
+      ("object_normals", o), ("undisplaced_normals", d),
+    ):
       if values is not None:
         chunks[name].append(values)
         sizes[name] += len(values)
@@ -390,6 +434,10 @@ class MeshPool:
           tangent_num=num(g),
           tangent1_adr=g10,
           tangent1_num=num(g1),
+          object_normal_adr=o0,
+          object_normal_num=num(o),
+          undisplaced_normal_adr=d0,
+          undisplaced_normal_num=num(d),
         )
       )
       self._aabb.append(aabb)
@@ -408,13 +456,18 @@ class MeshPool:
       raise ValueError(f"mesh pools beyond int32 addresses ({_INT32_MAX} rows): {over}")
     names = [f.name for f in dataclasses.fields(MeshRow)]
     rows = np.asarray([dataclasses.astuple(r) for r in self._rows], dtype=np.int32).reshape(-1, len(names))
+    def joined(name: str, width: int, dtype: type) -> Array:
+      """Joins a pool, leaving a wholly absent original index layer as a sentinel view."""
+      if name.endswith("_idx"):
+        values = f"{name.removesuffix('_idx')}s"
+        if values in ORIGINAL_NORMAL_ATTRIBUTES and not self._sizes[values]:
+          return np.broadcast_to(np.int32(-1), (self._sizes["tris"], width))
+      return np.concatenate(self._chunks[name]) if self._chunks[name] else np.zeros((0, width), dtype)
+
     return Meshes.from_columns(
       {
         **{name: rows[:, i] for i, name in enumerate(names)},
         "aabb": np.asarray(self._aabb, np.float32).reshape(-1, 2, 3),
-        **{
-          name: np.concatenate(self._chunks[name]) if self._chunks[name] else np.zeros((0, width), dtype)
-          for name, width, dtype in _COLUMNS
-        },
+        **{name: joined(name, width, dtype) for name, width, dtype in _COLUMNS},
       }
     )

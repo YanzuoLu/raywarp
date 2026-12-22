@@ -19,6 +19,7 @@ import numpy as np
 from raywarp.core.pipeline.upload.options import MeshLod
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
+from raywarp.scene.model.tables import ORIGINAL_NORMALS, pack_original_normals
 from raywarp.scene.model.tables import Meshes as HostMeshes
 from raywarp.scene.model.types import Column, Rows
 
@@ -48,6 +49,7 @@ class OptimizedMesh:
   tangent_idx: Rows[np.int32, 3] | None = None
   tangents1: Rows[np.float32, 4] | None = None
   tangent1_idx: Rows[np.int32, 3] | None = None
+  originals: dict[str, tuple[Rows[np.float32, 3], Rows[np.int32, 3]]] = dataclasses.field(default_factory=dict)
 
 
 def _expand_bits_10(v: np.ndarray[[int], np.dtype[np.uint32]]) -> np.ndarray[[int], np.dtype[np.uint32]]:
@@ -109,6 +111,11 @@ def _reorder_mesh(mesh: OptimizedMesh) -> OptimizedMesh:
   colors, c_idx = _remap_attr(mesh.colors, c_idx)
   tangents, g_idx = _remap_attr(mesh.tangents, g_idx)
   tangents1, g1_idx = _remap_attr(mesh.tangents1, g1_idx)
+  originals = {}
+  for name, (values, index) in mesh.originals.items():
+    v, i = _remap_attr(values, index[tri_order])
+    assert v is not None and i is not None
+    originals[name] = v, i
   return OptimizedMesh(
     points=points,
     tris=new_tris,
@@ -124,6 +131,7 @@ def _reorder_mesh(mesh: OptimizedMesh) -> OptimizedMesh:
     tangent_idx=g_idx,
     tangents1=tangents1,
     tangent1_idx=g1_idx,
+    originals=originals,
   )
 
 
@@ -132,6 +140,12 @@ def _unify_corners(mesh: OptimizedMesh) -> OptimizedMesh:
   topological borders preserved by QEM simplification."""
   tris = mesh.tris
   cols: list[np.ndarray[[int], np.dtype[np.int32]]] = [tris.reshape(-1)]
+  # Original normals arrive as one row per corner. Equal values at a shared point do not
+  # constitute a seam; canonicalize their bits before forming the corner keys.
+  originals = {}
+  for name, (values, index) in mesh.originals.items():
+    _, first, inverse = np.unique(values.view(np.uint32), axis=0, return_index=True, return_inverse=True)
+    originals[name] = values[first], inverse.reshape(-1)[index].astype(np.int32)
   attr_specs = (
     (mesh.normals, mesh.normal_idx),
     (mesh.uvs, mesh.uv_idx),
@@ -139,13 +153,14 @@ def _unify_corners(mesh: OptimizedMesh) -> OptimizedMesh:
     (mesh.colors, mesh.color_idx),
     (mesh.tangents, mesh.tangent_idx),
     (mesh.tangents1, mesh.tangent1_idx),
+    *originals.values(),
   )
   all_shared = all(
     vals is None or (idx is not None and len(vals) == len(mesh.points) and np.array_equal(idx, tris))
     for vals, idx in attr_specs
   )
   if all_shared:
-    return mesh
+    return dataclasses.replace(mesh, originals=originals) if originals else mesh
   for vals, idx in attr_specs:
     if vals is not None and idx is not None:
       cols.append(idx.reshape(-1))
@@ -161,7 +176,11 @@ def _unify_corners(mesh: OptimizedMesh) -> OptimizedMesh:
       col_i += 1
     else:
       out_vals.append(None)
-  normals, uvs, uvs1, colors, tangents, tangents1 = out_vals
+  normals, uvs, uvs1, colors, tangents, tangents1, *original_values = out_vals
+  expanded = {}
+  for name, values in zip(originals, original_values, strict=True):
+    assert values is not None
+    expanded[name] = values, new_tris
   return OptimizedMesh(
     points=points,
     tris=new_tris,
@@ -177,6 +196,7 @@ def _unify_corners(mesh: OptimizedMesh) -> OptimizedMesh:
     tangent_idx=new_tris if tangents is not None else None,
     tangents1=tangents1,
     tangent1_idx=new_tris if tangents1 is not None else None,
+    originals=expanded,
   )
 
 
@@ -290,6 +310,7 @@ def _decimate_mesh(mesh: OptimizedMesh, lod: MeshLod) -> OptimizedMesh:
     tangent_idx=t_out if tangents is not None else None,
     tangents1=tangents1,
     tangent1_idx=t_out if tangents1 is not None else None,
+    originals={name: (_transfer_attr(values, map32, n_out), t_out) for name, (values, _) in unified.originals.items()},
   )
 
 
@@ -314,6 +335,7 @@ def _extract_host_mesh(hm: HostMeshes, h: int) -> OptimizedMesh:
   ca, cn = int(hm.color_adr[h]), int(hm.color_num[h])
   ga, gn = int(hm.tangent_adr[h]), int(hm.tangent_num[h])
   g1a, g1n = int(hm.tangent1_adr[h]), int(hm.tangent1_num[h])
+  view = hm.get(h)
   return OptimizedMesh(
     points=np.ascontiguousarray(hm.points[va : va + vn], dtype=np.float32),
     tris=np.ascontiguousarray(hm.tris[ta : ta + tn], dtype=np.int32),
@@ -329,10 +351,15 @@ def _extract_host_mesh(hm: HostMeshes, h: int) -> OptimizedMesh:
     tangent_idx=np.ascontiguousarray(hm.tangent_idx[ta : ta + tn], dtype=np.int32) if gn > 0 else None,
     tangents1=np.ascontiguousarray(hm.tangents[g1a : g1a + g1n], dtype=np.float32) if g1n > 0 else None,
     tangent1_idx=np.ascontiguousarray(hm.tangent1_idx[ta : ta + tn], dtype=np.int32) if g1n > 0 else None,
+    originals={
+      name: (values, getattr(view, f"{name}_idx")) for name in ORIGINAL_NORMALS if len(values := getattr(view, f"{name}s"))
+    },
   )
 
 
-def apply_mesh_lod(scene: Scene, lod: MeshLod, report: LoadReport, *, skip: frozenset[int] = frozenset()) -> Scene:
+def apply_mesh_lod(  # noqa: PLR0915  # rebuilds the mesh rows and their pools together
+  scene: Scene, lod: MeshLod, report: LoadReport, *, skip: frozenset[int] = frozenset()
+) -> Scene:
   """Returns `scene` with every host mesh but the meshes `skip` (writable meshes, kept as they
   are) processed by `optimize_mesh(m, lod)`."""
   hm = scene.meshes
@@ -352,6 +379,7 @@ def apply_mesh_lod(scene: Scene, lod: MeshLod, report: LoadReport, *, skip: froz
   tan_list: list[Rows[np.float32, 4]] = []
   gidx_list: list[Rows[np.int32, 3]] = []
   g1idx_list: list[Rows[np.int32, 3]] = []
+  originals = []
 
   rows = np.zeros((nmesh, 16), dtype=np.int32)
   aabb = np.zeros((nmesh, 2, 3), dtype=np.float32)
@@ -365,6 +393,7 @@ def apply_mesh_lod(scene: Scene, lod: MeshLod, report: LoadReport, *, skip: froz
     tris_after += len(opt.tris)
 
     nv, nt = len(opt.points), len(opt.tris)
+    originals.append((nt, opt.originals))
     nn = 0 if opt.normals is None else len(opt.normals)
     nu = 0 if opt.uvs is None else len(opt.uvs)
     nu1 = 0 if opt.uvs1 is None else len(opt.uvs1)
@@ -441,6 +470,7 @@ def apply_mesh_lod(scene: Scene, lod: MeshLod, report: LoadReport, *, skip: froz
       "tangents": np.concatenate(tan_list) if tan_list else np.zeros((0, 4), dtype=np.float32),
       "tangent_idx": np.concatenate(gidx_list) if gidx_list else np.zeros((0, 3), dtype=np.int32),
       "tangent1_idx": np.concatenate(g1idx_list) if g1idx_list else np.zeros((0, 3), dtype=np.int32),
+      **pack_original_normals(originals),
     }
   )
   new_meta = {k: v for k, v in scene.meta.items() if k not in ("morton_reordered", "mesh_digests", "mesh_radii")}

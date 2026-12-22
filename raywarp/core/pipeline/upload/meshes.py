@@ -42,6 +42,7 @@ from raywarp.scene.model.geometry import MORTON_MIN_TRIS as MORTON_MIN_TRIS
 from raywarp.scene.model.lights import Lights as HostLights
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
+from raywarp.scene.model.tables import ORIGINAL_NORMALS, SPARSE_ROWS
 from raywarp.scene.model.tables import Instances as HostInstances
 from raywarp.scene.model.tables import Meshes as HostMeshes
 from raywarp.scene.model.types import AlphaMode, Array, Column, InstanceFlags, InstanceKind, Json, MaterialFlags, Matrices, Rows
@@ -106,7 +107,7 @@ def split_transforms(xform: Matrices[np.float32, 3, 4]) -> Transforms:
 # The per-mesh columns of a host mesh table (the rest are its pools).
 _MESH_COLUMNS: Final = tuple(name for name in HostMeshes.SCHEMA if name.endswith(("_adr", "_num")) or name == "aabb")
 # The per-triangle pools of a host mesh table ("tris" first: `tri_adr` addresses them all).
-_PER_TRIANGLE: Final = ("tris", "normal_idx", "uv_idx", "uv1_idx", "color_idx", "tangent_idx", "tangent1_idx")
+_PER_TRIANGLE: Final = ("tris", "normal_idx", "uv_idx", *SPARSE_ROWS)
 
 
 # Rows a host mesh pool may hold: its addresses (`vert_adr`, `normal_adr`, ...) and the core's are
@@ -519,10 +520,22 @@ def corner_frames(
     start += 3 * int(tn[has].sum())
     rows.append(_corner_values(hm.tangents, np.asarray(adr, np.int64)[used][has], index, ta[has], tn[has]))
   normal_adr = np.full(len(used), -1, np.int32)
-  smooth = (np.asarray(hm.normal_num)[used] > 0) & (tn > 0)
-  normal_adr[smooth] = 3 * (np.cumsum(tn[smooth]) - tn[smooth])
+  explicit = (np.asarray(hm.object_normal_num)[used] > 0) & (tn > 0)
+  fallback = ~explicit & (np.asarray(hm.normal_num)[used] > 0) & (tn > 0)
   source = np.asarray(hm.normal_adr, np.int64)[np.asarray(normal_source, np.int64)[used]]
-  normals = _corner_values(hm.normals, source[smooth], hm.normal_idx, ta[smooth], tn[smooth])
+  layers = (
+    (explicit, hm.object_normals, np.asarray(hm.object_normal_adr, np.int64)[used], hm.object_normal_idx),
+    (fallback, hm.normals, source, hm.normal_idx),
+  )
+  normal_rows: list[Array] = []
+  start = 0
+  for has, pool, address, index in layers:
+    if has.any():
+      corners = _corner_values(pool, address[has], index, ta[has], tn[has])
+      normal_adr[has] = start + 3 * (np.cumsum(tn[has]) - tn[has])
+      start += len(corners)
+      normal_rows.append(corners)
+  normals = np.concatenate(normal_rows) if normal_rows else np.zeros((0, 3), np.float32)
   tangents = np.concatenate(rows) if rows else np.zeros((0, 4), np.float32)
 
   def table[T](host: Array, dtype: type[T]) -> wp.array[T, [int]]:
@@ -538,6 +551,27 @@ def corner_frames(
     object_normal_adr=table(normal_adr, int),
     object_normal=table(np.asarray(normals, np.float32).reshape(-1, 3), wp.vec3),
   )
+
+
+def original_base_masks(hm: HostMeshes, used: Column[np.int64]) -> np.ndarray | None:
+  """The UV layers that can use uploaded meshes' undisplaced bases, as bits 0 and 1."""
+  present = np.flatnonzero(
+    (np.asarray(hm.undisplaced_normal_num)[used] > 0)
+    & (np.asarray(hm.normal_num)[used] > 0)
+    & (np.asarray(hm.tri_num)[used] > 0)
+  )
+  if not len(present):
+    return None
+  masks = np.zeros(len(used), np.uint8)
+  for k, stem in enumerate(("tangent", "tangent1")):
+    counts = getattr(hm, f"{stem}_num")
+    for i in present[np.asarray(counts)[used[present]] > 0].tolist():
+      m = int(used[i])
+      start, n = int(hm.tri_adr[m]), int(hm.tri_num[m])
+      adr = int(getattr(hm, f"{stem}_adr")[m])
+      if np.any(hm.tangents[getattr(hm, f"{stem}_idx")[start : start + n] + adr]):
+        masks[i] |= 1 << k
+  return masks if masks.any() else None
 
 
 def texture_spaces(
@@ -943,9 +977,11 @@ def _merge_groups(
   alpha_mode = np.asarray(mats.ext_alpha_mode, np.int64) if nmat else np.zeros(0, np.int64)
   trans_w = np.asarray(mats.transmission_weight, np.float64) if nmat else np.zeros(0, np.float64)
   tri_num, vert_num = np.asarray(hm.tri_num, np.int64), np.asarray(hm.vert_num, np.int64)
-  # Meshes with a tangent layer: a tangent space is formed in the mesh's own object space before
-  # its instance's transform, which baking several transforms into one mesh would lose.
-  tangents = (np.asarray(hm.tangent_num) > 0) | (np.asarray(hm.tangent1_num) > 0)
+  # These source attributes belong to the mesh's object space, not a world-space merge.
+  original = (
+    (np.asarray(hm.tangent_num) > 0) | (np.asarray(hm.tangent1_num) > 0)
+    | (np.asarray(hm.object_normal_num) > 0) | (np.asarray(hm.undisplaced_normal_num) > 0)
+  )
   # Instances whose material's graph reads their source object's frame (`reads_source_frame`):
   # their own transform carries it.
   graph = scene.graph
@@ -958,7 +994,7 @@ def _merge_groups(
     m = int(mesh_col[i])
     if kind[i] != int(InstanceKind.MESH) or not (0 <= m < len(hm)) or tri_num[m] <= 0 or vert_num[m] <= 0 or m in keep:
       continue
-    if tangents[m] or (0 <= int(mat_col[i]) < nmat and source_frame[int(mat_col[i])]):
+    if original[m] or (0 <= int(mat_col[i]) < nmat and source_frame[int(mat_col[i])]):
       continue
     if (flags_col[i] & int(InstanceFlags.VISIBLE)) == 0 or i in panel_instances:
       continue
@@ -1035,6 +1071,7 @@ def _append_mesh_row(pools: _Pools, row: tuple[int, ...], aabb: np.ndarray) -> i
     "tangent_num",
     "tangent1_adr",
     "tangent1_num",
+    *(f"{name}_{ending}" for name in ORIGINAL_NORMALS for ending in ("adr", "num")),
   )
   for col_name, val in zip(names, row, strict=True):
     pools.append(col_name, np.array([val], np.int32))
@@ -1068,7 +1105,13 @@ def _copy_kept_meshes(pools: _Pools, hm: HostMeshes, kept_mesh_ids: list[int]) -
     pools.append("tangent_idx", hm.tangent_idx[ta0 : ta0 + tn])
     g1a = pools.append("tangents", hm.tangents[g1a0 : g1a0 + g1n]) if g1n > 0 else 0
     pools.append("tangent1_idx", hm.tangent1_idx[ta0 : ta0 + tn])
-    row = (va, vn, ta, tn, na, nn, ua, un, u1a, u1n, ca, cn, ga, gn, g1a, g1n)
+    original: list[int] = []
+    for name in ORIGINAL_NORMALS:
+      aaa, count = int(getattr(hm, f"{name}_adr")[m]), int(getattr(hm, f"{name}_num")[m])
+      dst = pools.append(f"{name}s", getattr(hm, f"{name}s")[aaa : aaa + count]) if count else 0
+      pools.append(f"{name}_idx", getattr(hm, f"{name}_idx")[ta0 : ta0 + tn])
+      original.extend((dst, count))
+    row = (va, vn, ta, tn, na, nn, ua, un, u1a, u1n, ca, cn, ga, gn, g1a, g1n, *original)
     mapping[m] = _append_mesh_row(pools, row, np.asarray(hm.aabb[m]))
   return mapping
 
@@ -1138,6 +1181,8 @@ def _bake_merged_chunk(
       pools.append("color_idx", np.full((tn, 3), -1, np.int32))
     pools.append("tangent_idx", np.full((tn, 3), -1, np.int32))
     pools.append("tangent1_idx", np.full((tn, 3), -1, np.int32))
+    for name in ORIGINAL_NORMALS:
+      pools.append(f"{name}_idx", np.full((tn, 3), -1, np.int32))
   u1a_base = pools.sizes["uvs"] if has_u1 else 0
   for u1_part in u1_chunks:
     pools.append("uvs", u1_part)
@@ -1158,6 +1203,7 @@ def _bake_merged_chunk(
     0,
     0,
     0,
+    *(0 for _ in range(2 * len(ORIGINAL_NORMALS))),
   )
   return _append_mesh_row(pools, row, np.stack([bb_min, bb_max]))
 
@@ -1277,7 +1323,8 @@ def merge_static_meshes_with_rows(
   total_u = sum(int(hm.uv_num[m]) + int(hm.uv1_num[m]) for m in all_m)
   total_c = sum(int(hm.color_num[m]) for m in all_m)
   total_g = sum(int(hm.tangent_num[m]) + int(hm.tangent1_num[m]) for m in kept_mesh_ids)
-  if max(total_v, total_t, total_n, total_u, total_c, total_g) > _MAX_POOL_ROWS:
+  original_rows = {f"{name}s": sum(int(getattr(hm, f"{name}_num")[m]) for m in kept_mesh_ids) for name in ORIGINAL_NORMALS}
+  if max(total_v, total_t, total_n, total_u, total_c, total_g, *original_rows.values()) > _MAX_POOL_ROWS:
     return scene, None
 
   empty_hm: dict[str, Array] = {
@@ -1299,6 +1346,8 @@ def merge_static_meshes_with_rows(
       "tangents": total_g,
       "tangent_idx": total_t,
       "tangent1_idx": total_t,
+      **original_rows,
+      **{f"{name}_idx": total_t for name in ORIGINAL_NORMALS},
     },
   )
   old_mesh_to_new = _copy_kept_meshes(pools, hm, kept_mesh_ids)

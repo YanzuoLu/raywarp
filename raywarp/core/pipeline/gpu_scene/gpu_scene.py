@@ -1180,6 +1180,7 @@ class GpuScene[S]:
   instance_stretch: wp.array[wp.mat33, [int]] | None = None
   _source_frames: SourceFrames | None = None
   _first_merged_instance: int | None = None
+  _original_base_uv: np.ndarray | None = None
   _graph_image_slots: dict[int, int] = dataclasses.field(default_factory=dict)
   _graph_uses: tuple[GraphUse, ...] = ()
   _graph_camera_rows: frozenset[int] = frozenset()

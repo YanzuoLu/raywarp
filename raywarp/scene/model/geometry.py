@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Final
 import numpy as np
 import numpy.typing as npt
 
+from raywarp.scene.model.tables import ORIGINAL_NORMALS
 from raywarp.scene.model.types import Array, Column, Rows
 
 if TYPE_CHECKING:
@@ -258,6 +259,7 @@ class _MortonWork:
   tangents: np.ndarray | None
   tangent_idx: np.ndarray | None
   tangent1_idx: np.ndarray | None
+  originals: dict[str, tuple[np.ndarray, np.ndarray, set[int]]]
   excl_n: set[int]
   excl_u0: set[int]
   excl_u1: set[int]
@@ -287,6 +289,10 @@ class _MortonWork:
       (self.colors, self.color_idx, int(hm.color_adr[m]), int(hm.color_num[m]), m in self.excl_c),
       (self.tangents, self.tangent_idx, int(hm.tangent_adr[m]), int(hm.tangent_num[m]), m in self.excl_g0),
       (self.tangents, self.tangent1_idx, int(hm.tangent1_adr[m]), int(hm.tangent1_num[m]), m in self.excl_g1),
+      *(
+        (values, indices, int(getattr(hm, f"{name}_adr")[m]), int(getattr(hm, f"{name}_num")[m]), m in exclusive)
+        for name, (values, indices, exclusive) in self.originals.items()
+      ),
     ):
       _reorder_attr_slice(
         pool,
@@ -348,6 +354,14 @@ def morton_reorder_table(
   has_c = any(c_num[m] > 0 for m in candidates)
   has_g0 = any(g0_num[m] > 0 for m in candidates)
   has_g1 = any(g1_num[m] > 0 for m in candidates)
+  originals = {}
+  for name in ORIGINAL_NORMALS:
+    counts = np.asarray(getattr(hm, f"{name}_num"), np.int64)
+    if any(counts[m] > 0 for m in candidates):
+      starts = np.asarray(getattr(hm, f"{name}_adr"), np.int64)
+      originals[name] = (
+        arrays[f"{name}s"].copy(), arrays[f"{name}_idx"].copy(), _disjoint_slices(starts.tolist(), counts.tolist())
+      )
 
   work = _MortonWork(
     hm=hm,
@@ -363,6 +377,7 @@ def morton_reorder_table(
     tangents=np.array(arrays["tangents"], dtype=np.float32, copy=True) if (has_g0 or has_g1) else None,
     tangent_idx=np.array(arrays["tangent_idx"], dtype=np.int32, copy=True) if has_g0 else None,
     tangent1_idx=np.array(arrays["tangent1_idx"], dtype=np.int32, copy=True) if has_g1 else None,
+    originals=originals,
     excl_n=_disjoint_slices(np.asarray(hm.normal_adr, np.int64).tolist(), n_num.tolist()),
     excl_u0={m for m in range(nmesh) if m in excl_uv_all},
     excl_u1={m for m in range(nmesh) if (m + nmesh) in excl_uv_all},
@@ -394,4 +409,6 @@ def morton_reorder_table(
   for k_name, val in updates.items():
     if val is not None:
       arrays[k_name] = val
+  for name, (values, indices, _) in work.originals.items():
+    arrays[f"{name}s"], arrays[f"{name}_idx"] = values, indices
   return type(hm).from_columns(arrays), len(candidates)

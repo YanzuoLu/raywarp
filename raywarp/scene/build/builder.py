@@ -107,8 +107,8 @@ class SceneBuilder:
     Args:
       points: (V, 3) finite vertex positions (local frame).
       tris: (T, 3) vertex indices, counter-clockwise front faces; at least one triangle.
-      **attributes: normals, UVs, second UV set, vertex colors, the two UV sets' tangents
-        (`mesh_pool.MeshAttributes`).
+      **attributes: normals, UVs, colors, two tangent layers and the optional original
+        object-space and undisplaced corner normals (`mesh_pool.MeshAttributes`).
 
     Raises:
       ValueError: for a mesh without triangles, non-finite values or out-of-range indices.

@@ -35,6 +35,13 @@ import numpy.typing as npt
 
 # The corner attributes of an update, in their declaration order: (name, values per corner).
 CORNER_ATTRIBUTES: Final = (("normals", 3), ("uv0", 2), ("uv1", 2), ("colors", 4))
+# Host count-column stems of the layers in a dynamic asset's attributes declaration. The table
+# also names the layers a file may store but this version cannot yet restore.
+DYNAMIC_CORNER_COLUMNS: Final = {
+  "normals": "normal", "uv0": "uv", "uv1": "uv1", "colors": "color",
+  "tangents": "tangent", "tangents1": "tangent1",
+  "object_normals": "object_normal", "undisplaced_normals": "undisplaced_normal",
+}
 # Corner colors given as RGB get alpha 1.
 _RGB: Final = 3
 _INT32_MAX: Final = np.iinfo(np.int32).max
@@ -227,6 +234,15 @@ def dynamic_parts(update: MeshUpdate, materials: Sequence[int], *, where: str) -
   if missing:
     raise ValueError(f"{where}: asset {update.asset}: material rows {missing} are not among its declared {list(materials)}")
   return np.asarray([lookup[int(r)] for r in rows], np.int32)[inverse.reshape(-1)] if len(rows) else np.zeros(0, np.int32)
+
+
+def declared_attributes(asset: int, names: Sequence[str]) -> frozenset[str]:
+  """The layers this version can restore from a dynamic mesh declaration."""
+  fields = frozenset(names)
+  missing = fields - {name for name, _ in CORNER_ATTRIBUTES}
+  if missing:
+    raise ValueError(f"dynamic mesh asset {asset}: unsupported corner layers {sorted(missing)}")
+  return fields
 
 
 def encode_parts(part: np.ndarray) -> str:

@@ -26,7 +26,7 @@ import numpy as np
 
 from raywarp.scene.model.lights import Lights
 from raywarp.scene.model.scene import Scene
-from raywarp.scene.model.tables import Images, Meshes
+from raywarp.scene.model.tables import ORIGINAL_NORMALS, Images, Meshes, pack_original_normals
 from raywarp.scene.model.types import Array, InstanceFlags, InstanceKind, LightKind
 
 if TYPE_CHECKING:
@@ -88,6 +88,7 @@ _MESH_BLOB_KEYS: Final = (
   "tangent_idx",
   "tangents1",
   "tangent1_idx",
+  *(key for name in ORIGINAL_NORMALS for key in (f"{name}s", f"{name}_idx")),
   "aabb",
 )
 
@@ -121,6 +122,7 @@ def _hash_mesh_row(meshes: Meshes, i: int) -> bytes:
     v.tangent_idx,
     v.tangents1,
     v.tangent1_idx,
+    *(getattr(v, key) for name in ORIGINAL_NORMALS for key in (f"{name}s", f"{name}_idx")),
     meshes.aabb[i],
   )
 
@@ -514,6 +516,8 @@ def extract_mesh_blob(scene: Scene, index: int) -> dict[str, Array]:
     "tangent_idx": np.ascontiguousarray(v.tangent_idx, np.int32),
     "tangents1": np.ascontiguousarray(v.tangents1, np.float32),
     "tangent1_idx": np.ascontiguousarray(v.tangent1_idx, np.int32),
+    **{f"{name}s": np.ascontiguousarray(getattr(v, f"{name}s"), np.float32) for name in ORIGINAL_NORMALS},
+    **{f"{name}_idx": np.ascontiguousarray(getattr(v, f"{name}_idx"), np.int32) for name in ORIGINAL_NORMALS},
     "aabb": np.ascontiguousarray(scene.meshes.aabb[index], np.float32),
   }
 
@@ -534,7 +538,9 @@ def extract_image_blob(scene: Scene, index: int) -> dict[str, Array]:
   }
 
 
-def assemble_meshes(digests: list[bytes], blob_store: Mapping[bytes, Mapping[str, Array]]) -> Meshes:
+def assemble_meshes(  # noqa: PLR0915  # a single pass over the rows and their packed pools
+  digests: list[bytes], blob_store: Mapping[bytes, Mapping[str, Array]]
+) -> Meshes:
   """Rebuilds a packed host `Meshes` table from content-addressed per-mesh blobs."""
   if not digests:
     return Meshes.from_columns({})
@@ -561,6 +567,7 @@ def assemble_meshes(digests: list[bytes], blob_store: Mapping[bytes, Mapping[str
   pts_l, tris_l, nrm_l, nidx_l = [], [], [], []
   uv_l, uidx_l, u1idx_l, col_l, cidx_l = [], [], [], [], []
   tan_l, gidx_l, g1idx_l = [], [], []
+  originals: list[tuple[int, dict[str, tuple[Array, Array]]]] = []
   v_off = t_off = n_off = u_off = c_off = g_off = 0
   for i, b in enumerate(blobs):
     p, tr = b["points"], b["tris"]
@@ -582,6 +589,8 @@ def assemble_meshes(digests: list[bytes], blob_store: Mapping[bytes, Mapping[str
     tan_l.extend(g for g in (g0, g1) if len(g))
     gidx_l.append(gi0)
     g1idx_l.append(gi1)
+    values = {name: (b[f"{name}s"], b[f"{name}_idx"]) for name in ORIGINAL_NORMALS}
+    originals.append((len(tr), {name: pair for name, pair in values.items() if len(pair[0])}))
     aabb[i] = b["aabb"]
     v_off += len(p)
     t_off += len(tr)
@@ -632,6 +641,7 @@ def assemble_meshes(digests: list[bytes], blob_store: Mapping[bytes, Mapping[str
     "tangents": np.concatenate(tan_l, axis=0) if tan_l else np.zeros((0, 4), np.float32),
     "tangent_idx": np.concatenate(gidx_l, axis=0) if gidx_l else np.zeros((0, 3), np.int32),
     "tangent1_idx": np.concatenate(g1idx_l, axis=0) if g1idx_l else np.zeros((0, 3), np.int32),
+    **pack_original_normals(originals),
   })
 
 

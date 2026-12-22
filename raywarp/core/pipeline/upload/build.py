@@ -719,6 +719,10 @@ def _upload[S](
     instance_stretch=None if stretch is None else wp.array(stretch, dtype=wp.mat33, device=device),
     _source_frames=source_frames,
     _first_merged_instance=first_merged,
+    _original_base_uv=(
+      mesh_upload.original_base_masks(scene.meshes, shapes.plan.used)
+      if scene.graph is not None and scene.graph.original_base_sets() else None
+    ),
     _graph_image_slots=dict(tables.graph_image_slots),
     _graph_uses=graph_uses(scene, tables, plan=shapes.plan, inst=inst_mats),
     _graph_camera_rows=frozenset()

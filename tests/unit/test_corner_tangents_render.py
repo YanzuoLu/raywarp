@@ -40,7 +40,10 @@ def _xform(angle: float, scale: float) -> np.ndarray:
   return np.c_[scale * np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]), np.zeros(3)]
 
 
-def _scene(*, uv_set: int | None, layers: tuple[int, ...] = (0, 1), smooth: bool = True, strength: float = 1.0, xform=None) -> rw.Scene:  # noqa: ANN001
+def _scene(
+  *, uv_set: int | None, layers: tuple[int, ...] = (0, 1), smooth: bool = True, strength: float = 1.0,
+  xform=None, original: np.ndarray | None = None,
+) -> rw.Scene:
   """The quad (its tangent `layers`, authored normals with `smooth`) under an oblique camera, its
   material a leaf whose normal is a tangent-space Normal Map of UV set `uv_set` (None: none)."""
   b = rw.SceneBuilder()
@@ -55,6 +58,8 @@ def _scene(*, uv_set: int | None, layers: tuple[int, ...] = (0, 1), smooth: bool
   attributes = {"uvs": _QUAD[:, :2] * 0.5 + 0.5}
   if smooth:
     attributes["normals"] = np.tile(_N, (4, 1))
+  if original is not None:
+    attributes["object_normals"] = np.tile(original, (2, 3, 1))
   if 0 in layers:
     attributes["tangents"] = np.tile(_T0, (4, 1))
   if 1 in layers:
@@ -98,7 +103,9 @@ def _render(scene: rw.Scene, device: str) -> dict[str, np.ndarray]:
     return _images(r.render())
 
 
-def _want(uv_set: int, *, smooth: bool = True, strength: float = 1.0, xform=None, baked=None) -> np.ndarray:  # noqa: ANN001
+def _want(
+  uv_set: int, *, smooth: bool = True, strength: float = 1.0, xform=None, baked=None, original: np.ndarray | None = None
+) -> np.ndarray:
   """The reference's world normal (`shader_graph_reference.normal_map`) on the quad's front (`baked`: the
   source object's map to the mesh, A)."""
   m = np.eye(4)
@@ -111,7 +118,7 @@ def _want(uv_set: int, *, smooth: bool = True, strength: float = 1.0, xform=None
     "ng": ng,
     "incoming": np.array([0.0, 0.0, 1.0]),
     "object_linear": linear,
-    "object_normal": _N if smooth else flat,
+    "object_normal": original if original is not None else (_N if smooth else flat),
     "tangent0": _T0,
     "tangent1": _T1,
   }
@@ -153,6 +160,20 @@ def test_a_tangent_space_normal_map_forms_the_reference_normal(device: str, uv_s
   want = _want(uv_set, smooth=smooth, strength=strength, xform=xform)
   assert _angles(plain, want).min() > 5.0
   assert _angles(got, want).max() < 0.05
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("mirrored", [False, True])
+def test_an_explicit_object_normal_is_the_tangent_frame_base(device: str, mirrored: bool) -> None:
+  pose = np.c_[np.diag([-1.0 if mirrored else 1.0, 0.7, 1.4]), np.zeros(3)]
+  original = np.array([-0.28, 0.25, 1.2], np.float32)
+  got = _render(_scene(uv_set=1, xform=pose, original=original), device)
+  control = _render(_scene(uv_set=1, xform=pose), device)
+  expected = _want(1, xform=pose, original=original)
+  assert _angles(got, expected).max() < 0.1
+  assert _angles(control, expected).min() > 1.0
+  for key in ("depth", "seg"):
+    np.testing.assert_array_equal(got[key], control[key])
 
 
 @pytest.mark.parametrize("device", _DEVICES)

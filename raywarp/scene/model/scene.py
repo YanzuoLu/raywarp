@@ -18,10 +18,21 @@ import numpy as np
 from raywarp.scene.model import rayw
 from raywarp.scene.model.lights import Cameras, Environments, Lights
 from raywarp.scene.model.material import INPUTS
+from raywarp.scene.model.mesh_update import DYNAMIC_CORNER_COLUMNS, declared_attributes
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.shader_graph import GraphProgram, check_leaf_materials
 from raywarp.scene.model.table import I32, Table
-from raywarp.scene.model.tables import SPARSE_ROWS, Images, Instances, MaterialExtras, Materials, Meshes, Textures
+from raywarp.scene.model.tables import (
+  ORIGINAL_NORMALS,
+  SPARSE_ROWS,
+  Images,
+  Instances,
+  MaterialExtras,
+  Materials,
+  Meshes,
+  Textures,
+  _rows_with,
+)
 from raywarp.scene.model.types import PIXEL_DTYPES, Array, Camera, Json, PixelType, pixel_itemsize
 
 if TYPE_CHECKING:
@@ -257,9 +268,10 @@ _MESH_ROW_COLS: Final = (
   "tangent_num",
   "tangent1_adr",
   "tangent1_num",
+  *(f"{n}_{ending}" for n in ORIGINAL_NORMALS for ending in ("adr", "num")),
   "aabb",
 )
-_MESH_TRI_COLS: Final = ("tris", "normal_idx", "uv_idx", "uv1_idx", "color_idx", "tangent_idx", "tangent1_idx")
+_MESH_TRI_COLS: Final = ("tris", "normal_idx", "uv_idx", *SPARSE_ROWS)
 _EXTRA_POOL_COLS: Final = ("tex_input", "tex_material", "tex", "tex_channel", "tex_scale", "tex_bias", "uv_xform", "uv_set")
 _VALID_CHANNELS: Final = frozenset({1, 2, 4})
 _VALID_PIXELS: Final = frozenset(int(p) for p in PIXEL_DTYPES)
@@ -331,9 +343,45 @@ def _check_fk(where: str, ids: Array, limit: int) -> None:
     raise ValueError(f"{where}: foreign key out of bounds [-1, {limit})")
 
 
-def _validate_scene(scene: Scene) -> None:
-  """Validates row-count agreement and key foreign-key / pool bounds across a loaded `Scene`."""
-  m = scene.meshes
+def validate_dynamic_declaration(meshes: Meshes, entry: Mapping[str, Json]) -> frozenset[str]:
+  """The supported corner layers of one asset, present in each of its shared source spans."""
+  asset = int(entry["asset"])  # type: ignore[arg-type]
+  rows = np.asarray(entry["meshes"], np.int64)
+  attrs = declared_attributes(asset, entry.get("attributes", []))  # type: ignore[arg-type]
+  count = max(3 * int(np.asarray(meshes.tri_num)[rows].sum()), 1)
+  for name, stem in DYNAMIC_CORNER_COLUMNS.items():
+    nums = np.asarray(getattr(meshes, f"{stem}_num"))[rows]
+    need = count if name in attrs else 0
+    if np.any(nums != need):
+      raise ValueError(f"dynamic mesh asset {asset}: {name} has counts {nums.tolist()}, expected {need} from its declaration")
+  return attrs
+
+
+def _check_original_corners(meshes: Meshes) -> None:
+  """Checks original value slices and local indices before upload can gather a malformed file."""
+  for name in ORIGINAL_NORMALS:
+    values = getattr(meshes, f"{name}s")
+    adr, counts = getattr(meshes, f"{name}_adr"), getattr(meshes, f"{name}_num")
+    _check_range(f"Meshes.{name}", adr, counts, len(values))
+    if len(values) and not (np.isfinite(values.min()) and np.isfinite(values.max())):
+      raise ValueError(f"Meshes.{name}s: NaN / inf values")
+    idx = np.asarray(getattr(meshes, f"{name}_idx"))
+    if not idx.size or (not len(values) and idx.strides[0] == 0 and np.all(idx[0] == -1)):
+      continue
+    # Full optional-index columns from files must obey the same sentinel rule as sparse columns.
+    present = _rows_with(meshes.tri_adr, meshes.tri_num, counts, len(idx))
+    if np.any(idx[~present] != -1):
+      raise ValueError(f"Meshes.{name}_idx: rows without the attribute must be -1")
+    for i in np.flatnonzero((np.asarray(counts) > 0) & (np.asarray(meshes.tri_num) > 0)).tolist():
+      start = int(meshes.tri_adr[i])
+      corners = idx[start : start + int(meshes.tri_num[i])]
+      n = int(counts[i])
+      if corners.min() < 0 or corners.max() >= n:
+        raise ValueError(f"Meshes.{name}_idx: mesh {i} has a local corner index outside [0, {n})")
+
+
+def _validate_meshes(m: Meshes) -> None:
+  """Checks the row layout and pool bounds of the mesh table."""
   _check_equal_lengths("Meshes", {c: len(getattr(m, c)) for c in _MESH_ROW_COLS})
   _check_equal_lengths("Meshes(tris)", {c: len(getattr(m, c)) for c in _MESH_TRI_COLS})
   _check_range("Meshes.vert", m.vert_adr, m.vert_num, len(m.points))
@@ -344,6 +392,15 @@ def _validate_scene(scene: Scene) -> None:
   _check_range("Meshes.color", m.color_adr, m.color_num, len(m.colors))
   _check_range("Meshes.tangent", m.tangent_adr, m.tangent_num, len(m.tangents))
   _check_range("Meshes.tangent1", m.tangent1_adr, m.tangent1_num, len(m.tangents))
+  _check_original_corners(m)
+
+
+def _validate_scene(scene: Scene) -> None:
+  """Validates row-count agreement and key foreign-key / pool bounds across a loaded `Scene`."""
+  m = scene.meshes
+  _validate_meshes(m)
+  for entry in scene.meta.get("dynamic_meshes") or []:  # type: ignore[union-attr]
+    validate_dynamic_declaration(m, entry)
 
   inst = scene.instances
   _check_equal_lengths("Instances", {c: len(getattr(inst, c)) for c in Instances.SCHEMA})

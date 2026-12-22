@@ -765,14 +765,27 @@ class GraphProgram:
     )
 
   def tangent_sets(self, material: int | None = None) -> frozenset[int]:
-    """The UV sets whose corner tangents root `material` reads (None: any root, each a material an
-    instance may be given): a tangent-space NORMAL_MAP's set (its param row's first value)."""
-    code = self.code
-    if material is not None:
-      start, count = int(self.roots[material, ROOT_CODE]), int(self.roots[material, ROOT_NCODE])
-      code = code[start : start + count]
+    """The UV sets whose corner tangents a root reads (None: any root an instance may show)."""
+    return self._live_tangent_sets(material, original_base=False)
+
+  def original_base_sets(self, material: int | None = None) -> frozenset[int]:
+    """UV sets whose live tangent normal maps request the undisplaced normal base."""
+    return self._live_tangent_sets(material, original_base=True)
+
+  def _live_tangent_sets(self, material: int | None, *, original_base: bool) -> frozenset[int]:
+    code = self._root_code(material)
     tangent = (code[:, CODE_OP] == Op.NORMAL_MAP) & (code[:, CODE_MODE] & 0xFFFF == ENUMS["normal_map.space"]["TANGENT"])
-    return frozenset(int(self.params[int(row[CODE_PARAM]), 0]) for row in code[tangent])
+    rows = np.flatnonzero(tangent)
+    if not len(rows):
+      return frozenset()
+    opts = self.params[code[rows, CODE_PARAM]]
+    used = set()
+    for k in range(2):
+      selected = np.zeros(len(code), bool)
+      selected[rows] = ((opts[:, 0] != 0.0) == bool(k)) & ((opts[:, 2] != 0.0) if original_base else True)
+      if self._live_ops(material, selected):
+        used.add(k)
+    return frozenset(used)
 
   def bump_off(self, known: Mapping[int, np.ndarray], bindings: Mapping[Binding, int]) -> bool:
     """Whether the bump of a leaf with `bindings` (`leaf_bindings`) is off: a STRENGTH or DISTANCE
