@@ -37,7 +37,7 @@ from raywarp.core.pipeline.debug import RendererDebug
 from raywarp.core.pipeline.frame import Frame
 from raywarp.core.pipeline.gpu_scene import binding as bind
 from raywarp.core.pipeline.gpu_scene.binding import SLOTS, Slots
-from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes, Manifest
+from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes, Manifest, check_append_budget
 from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, GpuScene, shadow_casters
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
@@ -1408,7 +1408,8 @@ class Renderer[S](RendererControls[S]):
 
     Raises:
       ValueError: for a scene without writable meshes (none to add to), an asset declared
-        already, a material row beyond the scene's or an invalid update.
+        already, a material row beyond the scene's, an invalid update or a combined scene that
+        exceeds the writable budget or peak.
       UnsupportedInputError: for a fixed input the new instances cannot shade. The existing
         renderer and its tables are not replaced.
       RuntimeError: after `close` or inside a graph capture.
@@ -1441,6 +1442,7 @@ class Renderer[S](RendererControls[S]):
     old = self.scene
     scene = upload_lib.upload(host, self.device, binding=source.binding, options=source.options)  # type: ignore[arg-type]
     _check_scene_inputs(scene, self._per_world_decl)
+    check_append_budget(scene.meshes, kept.geometry, self._mesh_budget, self._mesh_peak)
     old_first, new_first = old._first_merged_instance, scene._first_merged_instance  # noqa: SLF001
     instances = np.arange(old.ninstance)
     if old_first is not None and new_first is not None:

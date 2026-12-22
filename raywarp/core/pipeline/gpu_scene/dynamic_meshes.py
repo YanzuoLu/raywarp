@@ -49,7 +49,9 @@ import warp as wp
 from raywarp._base.records import record_field
 from raywarp._base.types import UV_MESH
 from raywarp.core.kernels.abi.rays import RAY_OFFSET_VERTEX
+from raywarp.core.pipeline.gpu_scene.gpu_scene import CornerFrames
 from raywarp.core.pipeline.gpu_scene.writable import (
+  SOURCE_CORNER_POOLS,
   TANGENT_INPUTS,
   BakedPart,
   Change,
@@ -81,6 +83,12 @@ FACE_BYTES: Final = 12 * 5
 NORMAL_BYTES: Final = 4 + 4
 UV_BYTES: Final = 4
 COLOR_BYTES: Final = 16
+SOURCE_CORNER_BYTES: Final = {"tangents": 16, "tangents1": 16, "object_normals": 12, "undisplaced_normals": 12}
+PEAK_FIELDS: Final = {
+  "normals": "normal_corners", "uv0": "uv0_corners", "uv1": "uv1_corners", "colors": "color_corners",
+  "tangents": "tangent0_corners", "tangents1": "tangent1_corners", "object_normals": "object_normal_corners",
+  "undisplaced_normals": "undisplaced_normal_corners",
+}
 # Bytes per triangle of a writable BLAS (`tuning.MESH_BVH`, two triangles per leaf: nodes, item
 # bounds and indices; 68 measured with cuBQL from 1k to 1M triangles) and of its packed nodes
 # (64 bytes per node, one node per triangle, and 48 per triangle), each twice for the generation
@@ -230,6 +238,143 @@ def _write(dest: wp.array, offset: int, values: np.ndarray) -> int:
 
 
 @final
+class _PoolSizing:
+  """Host-only layout and budget checks, shared by construction, append and updates."""
+
+  def __init__(self, meshes: Meshes, budget: int | None, peak: MeshPeak | None) -> None:
+    declared = meshes.writable
+    assert declared is not None
+    self.declared = declared
+    self.budget, self.peak = budget, peak
+    self.attributes = tuple(declared.device_attributes(asset) for asset in declared.assets)
+    self.source_fields = frozenset().union(*self.attributes) & SOURCE_CORNER_POOLS.keys()
+    self.source_address_bytes = (
+      meshes.nmesh * (12 + 4 * bool(declared.tail["undisplaced"] or "undisplaced_normals" in self.source_fields))
+      if self.source_fields else 0
+    )
+    self.nslot = sum(len(copy.rows) for asset in declared.assets for copy in asset.copies)
+
+  def _bytes(self, nvert: int, ntri: int, corners: dict[str, int]) -> int:
+    return (
+      nvert * VERT_BYTES
+      + ntri * (FACE_BYTES + BLAS_BYTES + PACKED_BYTES)
+      + corners["normals"] * NORMAL_BYTES
+      + (corners["uv0"] + corners["uv1"]) * UV_BYTES
+      + corners["colors"] * COLOR_BYTES
+      + sum(corners[name] * size for name, size in SOURCE_CORNER_BYTES.items())
+      + self.source_address_bytes
+      + self.nslot * SLOT_BYTES
+    )
+
+  def bytes_of(self, lay: Layout) -> int:
+    """Device bytes of the writable segments of `lay`, their BLASes, packed nodes and tables."""
+    corners = {name: int(3 * lay.fcap[lay.corner[name] >= 0].sum()) for name, _ in CORNER_ATTRIBUTES}
+    return self._bytes(int(lay.vcap.sum()), int(lay.fcap.sum()), corners)
+
+  def peak_corners(self, peak: MeshPeak) -> dict[str, int]:
+    return {
+      name: getattr(peak, field) if name not in SOURCE_CORNER_POOLS or name in self.source_fields else 0
+      for name, field in PEAK_FIELDS.items()
+    }
+
+  def peak_bytes(self, peak: MeshPeak) -> int:
+    return self._bytes(peak.vertices, peak.triangles, self.peak_corners(peak))
+
+  def _layout(self, vcap: Sequence[int], fcap: Sequence[int]) -> Layout:
+    return layout(self.declared.assets, vcap, fcap, self.declared.tail, attributes=self.attributes)
+
+  def initial(self, geometry: Sequence[Geometry]) -> tuple[str, Layout]:
+    vcap, fcap = self.declared.slot_sizes()
+    lay = self._layout(vcap, fcap)
+    mode = "grow" if any(asset.capacity is None for asset in self.declared.assets) else "fixed"
+    if self.budget is None or (need := self.bytes_of(lay)) <= self.budget:
+      return mode, lay
+    if self.peak is None:
+      raise ValueError(
+        f"writable meshes: their initial segments need {need} bytes, the budget is {self.budget} "
+        "(dynamic_mesh_budget_bytes): pass the scene's dynamic_mesh_peak (MeshPeak) to pack them"
+      )
+    compact = self.peak_bytes(self.peak)
+    if compact > self.budget:
+      raise ValueError(
+        f"writable meshes: their initial segments need {need} bytes and compact pools for {self.peak} "
+        f"{compact} bytes, the budget is {self.budget} (dynamic_mesh_budget_bytes)"
+      )
+    self.check_peak(geometry, 0, 0)
+    return "compact", self.compact_layout(geometry)
+
+  def peak_of(self, geometry: Sequence[Geometry]) -> dict[str, int]:
+    """The `MeshPeak` fields of one instant, counting all physical copies."""
+    out = dict.fromkeys(("vertices", "triangles", *PEAK_FIELDS.values()), 0)
+    for asset, geo, layers in zip(self.declared.assets, geometry, self.attributes, strict=True):
+      copies = len(asset.copies)
+      out["vertices"] += copies * geo.nvert
+      out["triangles"] += copies * geo.ntri
+      for name in layers:
+        out[PEAK_FIELDS[name]] += 3 * copies * geo.ntri
+    return out
+
+  def check_peak(self, geometry: Sequence[Geometry], frame: int, sample: int) -> None:
+    """Fails for `geometry` beyond the declared peak (compact mode)."""
+    assert self.peak is not None
+    for name, actual in self.peak_of(geometry).items():
+      declared = getattr(self.peak, name)
+      if actual > declared:
+        raise ValueError(
+          f"update_meshes: frame {frame}, sample {sample}: MeshPeak.{name}: declared {declared}, the writable "
+          f"meshes hold {actual}"
+        )
+
+  def _sizes(self, geometry: Sequence[Geometry]) -> tuple[list[int], list[int]]:
+    vcap: list[int] = []
+    fcap: list[int] = []
+    for asset, geo in zip(self.declared.assets, geometry, strict=True):
+      vcap += [geo.nvert] * len(asset.copies)
+      fcap.extend(geo.counts * len(asset.copies))
+    return vcap, fcap
+
+  def compact_layout(self, geometry: Sequence[Geometry]) -> Layout:
+    return self._layout(*self._sizes(geometry))
+
+  def grown_layout(self, lay: Layout, geometry: Sequence[Geometry], frame: int, sample: int) -> Layout | None:
+    """Grows outgrown segments, or packs tightly if growth would exceed the budget."""
+    vwant, fwant = self._sizes(geometry)
+    if (np.asarray(vwant) <= lay.vcap).all() and (np.asarray(fwant) <= lay.fcap).all():
+      return None
+
+    def grown(old: np.ndarray, want: list[int]) -> list[int]:
+      return [max(n, math.ceil(GROWTH * int(c))) if n > c else int(c) for c, n in zip(old, want, strict=True)]
+
+    enlarged = self._layout(grown(lay.vcap, vwant), grown(lay.fcap, fwant))
+    if self.budget is None or self.bytes_of(enlarged) <= self.budget:
+      return enlarged
+    tight = self._layout([max(n, 1) for n in vwant], [max(n, 1) for n in fwant])
+    if (need := self.bytes_of(tight)) > self.budget:
+      raise ValueError(
+        f"update_meshes: frame {frame}, sample {sample}: the writable meshes need {need} bytes, the budget is "
+        f"{self.budget} (dynamic_mesh_budget_bytes)"
+      )
+    return tight
+
+
+def check_append_budget(meshes: Meshes, current: Sequence[MeshUpdate], budget: int | None, peak: MeshPeak | None) -> None:
+  """Checks both initialization and restoration of the current slots before replacing a renderer."""
+  if budget is None:
+    return
+  sizing = _PoolSizing(meshes, budget, peak)
+  assets = sizing.declared.assets
+  initial = [Geometry.of(asset.initial, asset.materials) for asset in assets]
+  mode, lay = sizing.initial(initial)
+  by_asset = {update.asset: update for update in current}
+  restored = [Geometry.of(by_asset[asset.asset], asset.materials) if asset.asset in by_asset else geo
+              for asset, geo in zip(assets, initial, strict=True)]
+  if mode == "compact":
+    sizing.check_peak(restored, 0, 0)
+  elif mode == "grow":
+    sizing.grown_layout(lay, restored, 0, 0)
+
+
+@final
 class DynamicMeshes:
   """The writable meshes of one Renderer (the module docstring).
 
@@ -265,13 +410,15 @@ class DynamicMeshes:
     self.meshes = meshes
     self.declared: WritableMeshes = meshes.writable
     self.device = meshes.vert.device
-    self.budget = budget
+    self._sizing = _PoolSizing(meshes, budget, peak)
     self.peak = peak
     self.version = 0
     self._copies: list[_Copy] = []
     self._slots: list[_Slot] = []
     self._geometry: list[Geometry] = []
     assets = self.declared.assets
+    self._corner_attributes = self._sizing.attributes
+    self._source_fields = self._sizing.source_fields
     for a, asset in enumerate(assets):
       self._geometry.append(Geometry.of(asset.initial, asset.materials))
       for c, copy in enumerate(asset.copies):
@@ -281,11 +428,7 @@ class DynamicMeshes:
           self._copies[q].slots.append(len(self._slots))
           self._slots.append(_Slot(copy=q, part=j, row=row, material=material, owner=asset.owner))
     self._instance_mesh = np.asarray(instance_mesh)
-    vcap, fcap = self.declared.slot_sizes()
-    self._layout = layout(assets, vcap, fcap, self.declared.tail)
-    self.mode = "grow" if any(asset.capacity is None for asset in assets) else "fixed"
-    if self.mode == "fixed" and budget is not None and (need := self.bytes_of(self._layout)) > budget:
-      self._compact_or_fail(need, budget)
+    self.mode, self._layout = self._sizing.initial(self._geometry)
     self._placeholder = wp.Mesh(
       points=wp.zeros(3, dtype=wp.vec3, device=self.device),
       indices=wp.array([0, 1, 2], dtype=wp.int32, device=self.device),
@@ -307,22 +450,24 @@ class DynamicMeshes:
     self.stats = dict.fromkeys(("updates", "refits", "builds", "relayouts", "upload_bytes"), 0)
     self.owner = wp.array(np.array([s.owner for s in self._slots] or [0], np.int32), dtype=wp.int32, device=self.device)
     self.active = wp.zeros(max(len(self._slots), 1), dtype=wp.int32, device=self.device)
-    self._mirror_tables()
-    # Instances with their own UVs on a slot: their rows follow its segments (`_write_rows`).
-    texcoord = record_field(self._instances.host, "texcoord")
-    self._own = {
-      s.row: [
-        (int(i), bool(texcoord[i, 1] >= self.nface))
-        for i in np.flatnonzero(self._instance_mesh == s.row)
-        if texcoord[i, 0] != UV_MESH
-      ]
-      for s in self._slots
-      if s.row >= 0
-    }
     meshes.acquire_writer(self)
     try:
+      if self.mode != "compact":
+        self._resize_source_frames(self._layout.size)
+      self._mirror_tables()
+      # Instances with their own UVs on a slot: their rows follow its segments (`_write_rows`).
+      texcoord = record_field(self._instances.host, "texcoord")
+      self._own = {
+        s.row: [
+          (int(i), bool(texcoord[i, 1] >= self.nface))
+          for i in np.flatnonzero(self._instance_mesh == s.row)
+          if texcoord[i, 0] != UV_MESH
+        ]
+        for s in self._slots
+        if s.row >= 0
+      }
       if self.mode == "compact":
-        self._relayout(self._compact_layout(self._geometry))
+        self._relayout(self._layout)
       else:
         self._write_all()
     except BaseException:
@@ -341,99 +486,16 @@ class DynamicMeshes:
     self._instances = _Mirror(self._mesh_instances.table)
     self._second = None if self._material_uv is None else _Mirror(self._material_uv.mesh_second)
     self._active = _Mirror(self.active)
+    self._corner_addresses: dict[str, _Mirror] = {}
+    if self._source_fields and (corners := meshes.corners) is not None:
+      self._corner_addresses = {"tangent": _Mirror(corners.tangent_adr), "object_normal": _Mirror(corners.object_normal_adr)}
+      if corners.undisplaced_adr is not None:
+        self._corner_addresses["undisplaced"] = _Mirror(corners.undisplaced_adr)
 
   @property
   def nface(self) -> int:
     """Rows of the face pool (the second UV set's corner rows start there)."""
     return self.meshes.face.shape[0]
-
-  # Budget ----------------------------------------------------------------------------------------
-
-  def bytes_of(self, lay: Layout) -> int:
-    """Device bytes of the writable segments of `lay`, their BLASes, packed nodes and tables."""
-    corners = {name: int(3 * lay.fcap[lay.corner[name] >= 0].sum()) for name, _ in CORNER_ATTRIBUTES}
-    return self._bytes(int(lay.vcap.sum()), int(lay.fcap.sum()), corners)
-
-  def _bytes(self, nvert: int, ntri: int, corners: dict[str, int]) -> int:
-    """Device bytes of `nvert` vertices, `ntri` triangles and `corners` values per attribute."""
-    return (
-      nvert * VERT_BYTES
-      + ntri * (FACE_BYTES + BLAS_BYTES + PACKED_BYTES)
-      + corners["normals"] * NORMAL_BYTES
-      + (corners["uv0"] + corners["uv1"]) * UV_BYTES
-      + corners["colors"] * COLOR_BYTES
-      + len(self._slots) * SLOT_BYTES
-    )
-
-  def _peak_bytes(self, peak: MeshPeak) -> int:
-    """Device bytes of compact pools sized by `peak`."""
-    corners = {"normals": peak.normal_corners, "uv0": peak.uv0_corners, "uv1": peak.uv1_corners, "colors": peak.color_corners}
-    return self._bytes(peak.vertices, peak.triangles, corners)
-
-  def _compact_or_fail(self, need: int, budget: int) -> None:
-    """Switches to compact mode, or fails reporting the bytes (the module docstring)."""
-    if self.peak is None:
-      raise ValueError(
-        f"writable meshes: their declared capacities need {need} bytes, the budget is {budget} "
-        "(dynamic_mesh_budget_bytes): pass the scene's dynamic_mesh_peak (MeshPeak) to pack them"
-      )
-    compact = self._peak_bytes(self.peak)
-    if compact > budget:
-      raise ValueError(
-        f"writable meshes: their declared capacities need {need} bytes and compact pools for {self.peak} "
-        f"{compact} bytes, the budget is {budget} (dynamic_mesh_budget_bytes)"
-      )
-    self.mode = "compact"
-
-  def _peak_of(self, geometry: Sequence[Geometry]) -> dict[str, int]:
-    """The `MeshPeak` fields of `geometry` (one instant: every copy counted)."""
-    out = dict.fromkeys(("vertices", "triangles", "normal_corners", "uv0_corners", "uv1_corners", "color_corners"), 0)
-    for copy in self._copies:
-      geo = geometry[copy.asset]
-      out["vertices"] += geo.nvert
-      out["triangles"] += geo.ntri
-      for name in self.declared.assets[copy.asset].attributes:
-        out[f"{name.removesuffix('s')}_corners"] += 3 * geo.ntri
-    return out
-
-  # Layouts ----------------------------------------------------------------------------------------
-
-  def _compact_layout(self, geometry: Sequence[Geometry]) -> Layout:
-    """Segments at the current sizes, packed (compact mode)."""
-    vcap = [geometry[c.asset].nvert for c in self._copies]
-    fcap = [geometry[self._copies[s.copy].asset].counts[s.part] for s in self._slots]
-    return layout(self.declared.assets, vcap, fcap, self.declared.tail)
-
-  def _grown_layout(self, geometry: Sequence[Geometry], frame: int, sample: int) -> Layout | None:
-    """The layout with every outgrown segment grown (`GROWTH`), or without any room to spare
-    when that exceeds the budget; None when every segment holds `geometry`.
-
-    Raises:
-      ValueError: when the geometry itself exceeds the budget.
-    """
-    lay = self._layout
-    vcap, fcap = lay.vcap.copy(), lay.fcap.copy()
-    for q, copy in enumerate(self._copies):
-      if (n := geometry[copy.asset].nvert) > vcap[q]:
-        vcap[q] = max(n, math.ceil(GROWTH * vcap[q]))
-    for k, slot in enumerate(self._slots):
-      if (n := geometry[self._copies[slot.copy].asset].counts[slot.part]) > fcap[k]:
-        fcap[k] = max(n, math.ceil(GROWTH * fcap[k]))
-    if np.array_equal(vcap, lay.vcap) and np.array_equal(fcap, lay.fcap):
-      return None
-    grown = layout(self.declared.assets, vcap.tolist(), fcap.tolist(), self.declared.tail)
-    if self.budget is None or self.bytes_of(grown) <= self.budget:
-      return grown
-    tight = self._compact_layout(geometry)
-    tight = layout(
-      self.declared.assets, np.maximum(tight.vcap, 1).tolist(), np.maximum(tight.fcap, 1).tolist(), self.declared.tail
-    )
-    if (need := self.bytes_of(tight)) > self.budget:
-      raise ValueError(
-        f"update_meshes: frame {frame}, sample {sample}: the writable meshes need {need} bytes, the budget is "
-        f"{self.budget} (dynamic_mesh_budget_bytes)"
-      )
-    return tight
 
   # Lease and lifetime ----------------------------------------------------------------------------
 
@@ -472,12 +534,11 @@ class DynamicMeshes:
     slot = self._slots[k]
     mesh = slot.mesh if slot.mesh is not None else self._placeholder
     address = 0 if slot.packed is None else int(slot.packed.host_addresses[0])
-    for table in self._ids:
-      table.host[slot.row] = mesh.id
-      table.touch(slot.row)
-    for table in self._addresses:
-      table.host[slot.row] = address
-      table.touch(slot.row)
+    for tables, value in ((self._ids, mesh.id), (self._addresses, address)):
+      for table in tables:
+        if int(table.host[slot.row]) != value:
+          table.host[slot.row] = value
+          table.touch(slot.row)
 
   def bind_tangents(self, tangents: wp.array) -> wp.array:
     """The vertex-tangent table of the layered lobes (`LayerTables.mesh_tangent`, addressed like the
@@ -615,10 +676,10 @@ class DynamicMeshes:
       geometry[a], changes[a] = geometry[a].updated(update, asset.materials, asset.attributes)
       self._check_capacity(asset, geometry[a], frame, sample)
     if self.mode == "compact":
-      self._check_peak(geometry, frame, sample)
-      lay: Layout | None = self._compact_layout(geometry)
+      self._sizing.check_peak(geometry, frame, sample)
+      lay: Layout | None = self._sizing.compact_layout(geometry)
     elif self.mode == "grow":
-      lay = self._grown_layout(geometry, frame, sample)
+      lay = self._sizing.grown_layout(self._layout, geometry, frame, sample)
     else:
       lay = None
     grow = lay is not None and self.mode == "grow"
@@ -626,7 +687,7 @@ class DynamicMeshes:
       before_relayout()
     self._geometry = geometry
     self.version += 1
-    dirty = any(c.points or c.triangles or c.corners for c in changes.values())
+    dirty = any(c.points or c.triangles or (c.corners & self._corner_attributes[a]) for a, c in changes.items())
     if grow:
       assert lay is not None
       self._relayout(lay)
@@ -664,18 +725,6 @@ class DynamicMeshes:
           f"the update gives {actual}"
         )
 
-  def _check_peak(self, geometry: Sequence[Geometry], frame: int, sample: int) -> None:
-    """Fails for `geometry` beyond the declared peak (compact mode)."""
-    if self.peak is None:
-      return
-    for name, actual in self._peak_of(geometry).items():
-      declared = getattr(self.peak, name)
-      if actual > declared:
-        raise ValueError(
-          f"update_meshes: frame {frame}, sample {sample}: MeshPeak.{name}: declared {declared}, the writable "
-          f"meshes hold {actual}"
-        )
-
   # Writes ----------------------------------------------------------------------------------------
 
   def _write_all(self) -> None:
@@ -687,7 +736,9 @@ class DynamicMeshes:
       built += self._write_copy(q, None, moved=every, vert_moved=True)
     self._finish(built)
 
-  def _write_copy(self, q: int, change: Change | None, *, moved: set[int], vert_moved: bool) -> list[int]:
+  def _write_copy(  # noqa: C901  # independently dirty vertices, topology and corner pools
+    self, q: int, change: Change | None, *, moved: set[int], vert_moved: bool
+  ) -> list[int]:
     """Writes copy q of its asset's current geometry (`change` None: everything; `moved`: slots to
     write whole, their segments placed again); returns the slots whose BLAS was built (their
     packed nodes follow in `_finish`)."""
@@ -707,12 +758,16 @@ class DynamicMeshes:
     # triangles and the attributes it reads (moving points alone keeps them all, but for a
     # stretched copy's normals and the tangents).
     transformed = not np.array_equal(copy.shape, np.eye(3))
+    layers = self._corner_attributes[copy.asset]
+    planned = change or _UNCHANGED
+    if "object_normals" in layers and "object_normals" not in asset.attributes and "normals" in planned.corners:
+      planned = dataclasses.replace(planned, corners=planned.corners | {"object_normals"})
     plans = [
       corner_plan(
-        change or _UNCHANGED,
+        planned,
         whole=change is None or k in moved,
         transformed=transformed,
-        attributes=asset.attributes,
+        attributes=layers,
         has_tangents=self._tangents is not None,
       )
       if self._slots[k].row >= 0
@@ -755,7 +810,7 @@ class DynamicMeshes:
       rebuild = new_triangles or resized or vert_moved or slot.mesh is None
       if self._blas(k, vb, len(positions), t, rebuild=rebuild, refit=change is not None and change.points):
         built.append(k)
-      if whole or vert_moved or change.points or change.triangles or change.corners:
+      if whole or vert_moved or change.points or change.triangles or (change.corners - SOURCE_CORNER_POOLS.keys()):
         self._write_rows(k, positions, triangles, box)
     if change is None or change.points:
       self._write_floors(q, positions)
@@ -807,7 +862,12 @@ class DynamicMeshes:
     meshes, slot = self.meshes, self._slots[k]
     base = int(self._layout.corner[name][k])
     flat = values.reshape(-1, values.shape[-1])
-    if name == "normals":
+    if name in SOURCE_CORNER_POOLS:
+      assert meshes.corners is not None
+      pool = SOURCE_CORNER_POOLS[name]
+      dest = getattr(meshes.corners, pool)
+      self._send(dest, base, flat)
+    elif name == "normals":
       self._send(meshes.normal, base, octahedral.pack_normals_host(flat))
     elif name == "colors":
       self._send(meshes.color, base, flat)
@@ -871,10 +931,25 @@ class DynamicMeshes:
     if self._second is not None:
       self._second.host[row] = (corner["uv1"] if corner["uv1"] >= 0 else UV_MESH, nface + fb)
       self._second.touch(row)
+    self._write_source_addresses(row, corner, occupied=len(triangles) > 0)
     self._active.host[k] = int(len(triangles) > 0)
     self._active.touch(k)
     self.meshes.points[row] = positions
     self.meshes.faces[row] = triangles
+
+  def _write_source_addresses(self, row: int, corner: dict[str, int], *, occupied: bool) -> None:
+    """Publishes the source-layer bases for this mesh; empty sub-slots have no addresses."""
+    if not self._corner_addresses:
+      return
+    values = {
+      "tangent": (corner["tangents"], corner["tangents1"]) if occupied else (-1, -1),
+      "object_normal": corner["object_normals"] if occupied else -1,
+      "undisplaced": corner["undisplaced_normals"] if occupied else -1,
+    }
+    for name, table in self._corner_addresses.items():
+      if not np.array_equal(table.host[row], values[name]):
+        table.host[row] = values[name]
+        table.touch(row)
 
   def _finish(self, built: list[int]) -> None:
     """Packs the BLASes built by this update (one metadata pass), binds every slot's BLAS and
@@ -893,6 +968,7 @@ class DynamicMeshes:
       *self._addresses,
       self._adr,
       *self._columns.values(),
+      *self._corner_addresses.values(),
       self._centre,
       self._half,
       self._instances,
@@ -930,6 +1006,39 @@ class DynamicMeshes:
 
   # Relayout --------------------------------------------------------------------------------------
 
+  def _resize_source_frames(self, size: dict[str, int]) -> None:
+    """Copies the static source prefix on device and retains the preceding arrays until safe."""
+    if not self._source_fields:
+      return
+    prior = self.meshes.corners
+    tail = self.declared.tail
+    nmesh = self.meshes.nmesh
+    dev = self.device
+    tangent_adr = wp.full(nmesh, wp.vec2i(-1, -1), dtype=wp.vec2i, device=dev)
+    object_adr = wp.full(nmesh, -1, dtype=wp.int32, device=dev)
+    tangent = wp.empty(size["tangent"], dtype=wp.vec4, device=dev)
+    obj = wp.empty(size["object_normal"], dtype=wp.vec3, device=dev)
+    original_adr = original = None
+    if "undisplaced_normals" in self._source_fields or tail["undisplaced"]:
+      original_adr = wp.full(nmesh, -1, dtype=wp.int32, device=dev)
+      original = wp.empty(size["undisplaced"], dtype=wp.vec3, device=dev)
+    if prior is not None:
+      wp.copy(tangent_adr, prior.tangent_adr)
+      wp.copy(object_adr, prior.object_normal_adr)
+      if original_adr is not None and prior.undisplaced_adr is not None:
+        wp.copy(original_adr, prior.undisplaced_adr)
+      for key, old, new in (
+        ("tangent", prior.tangent, tangent), ("object_normal", prior.object_normal, obj),
+        ("undisplaced", prior.undisplaced, original),
+      ):
+        if tail[key] and old is not None and new is not None:
+          wp.copy(new, old, count=tail[key])
+      self._retired.append(prior)
+    self.meshes.corners = CornerFrames(
+      tangent_adr=tangent_adr, tangent=tangent, object_normal_adr=object_adr, object_normal=obj,
+      undisplaced_adr=original_adr, undisplaced=original,
+    )
+
   def _relayout(self, lay: Layout) -> None:
     """Allocates the pools again for `lay`: waits for the enqueued frames, keeps the static rows
     on the host, frees every BLAS over the old pools (the static ones `Meshes.bvhs` builds again)
@@ -956,7 +1065,11 @@ class DynamicMeshes:
         "normal": tail["normal"] + self.peak.normal_corners,
         "uv": tail["uv"] + self.peak.uv0_corners + self.peak.uv1_corners,
         "color": tail["color"] + self.peak.color_corners,
+        **{pool: tail[pool] for pool in SOURCE_CORNER_POOLS.values()},
       }
+      for name, count in self._sizing.peak_corners(self.peak).items():
+        if name in SOURCE_CORNER_POOLS:
+          size[SOURCE_CORNER_POOLS[name]] += count
     pools = {
       "vert": (tail["vert"], size["vert"]),
       "face": (tail["face"], size["face"]),
@@ -1001,6 +1114,7 @@ class DynamicMeshes:
       self._tangents = wp.zeros(size["normal"] + 1, dtype=wp.uint32, device=self.device)
       self._send(self._tangents, 0, head)
     self._layout = lay
+    self._resize_source_frames(size)
     for copy in self._copies:
       copy.nvert = -1
     self._mirror_tables()

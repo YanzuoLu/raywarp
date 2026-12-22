@@ -153,14 +153,15 @@ class Geometry:
         corner values of another triangle count.
     """
     where = f"update_meshes: asset {update.asset}"
-    extra = update.attributes() - attributes
+    given = update.attributes()
+    extra = given - attributes
     if extra:
       raise ValueError(f"{where}: carries {sorted(attributes)}, the update gives {sorted(extra)}")
     triangles, part = self.triangles, self.part
     topology = update.triangles is not None
     if topology:
       triangles = update.triangles
-      missing = attributes - update.attributes()
+      missing = attributes - given
       if missing and len(triangles):
         raise ValueError(f"{where}: new triangles come with every attribute the asset carries, missing {sorted(missing)}")
       part = dynamic_parts(update, materials, where=where)
@@ -172,13 +173,15 @@ class Geometry:
     if (n := update.ntriangle) is not None and n != ntri:
       raise ValueError(f"{where}: {ntri} triangles, the update's corner values or material rows give {n}")
     corners = dict(self.corners)
-    for name in update.attributes():
+    for name in given:
       corners[name] = getattr(update, name)
     if topology and not len(triangles):
       corners = {name: np.zeros((0, 3, width), np.float32) for name, width in CORNER_ATTRIBUTES if name in attributes}
     regrouped = not np.array_equal(part, self.part)
     retriangled = regrouped or not np.array_equal(triangles, self.triangles)
-    rewritten = frozenset(name for name in update.attributes() if not np.array_equal(corners[name], self.corners.get(name)))
+    rewritten = frozenset(
+      name for name in given if not np.array_equal(corners[name].view(np.uint32), self.corners[name].view(np.uint32))
+    )
     change = Change(
       points=not np.array_equal(update.positions, self.positions),
       triangles=retriangled,
@@ -230,7 +233,7 @@ def corner_plan(
     tangent: whether it writes the tangents of an asset with `TANGENT_INPUTS`: when whole, when
       the points or triangles changed, or when it writes one of `TANGENT_INPUTS`.
   """
-  write = attributes if whole else change.corners
+  write = attributes if whole else (change.corners & attributes)
   if transformed and "normals" in attributes and (change.points or change.triangles):
     write = write | {"normals"}
   tangent = (
@@ -288,6 +291,8 @@ def bake_parts(
     read = geo.corners.keys() if read_by_part is None else read_by_part[j]
     tris = geo.triangles[sel]
     corners = {name: values[sel] for name, values in geo.corners.items() if name in read}
+    if "object_normals" in read and "object_normals" not in geo.corners:
+      corners["object_normals"] = geo.corners["normals"][sel]
     if mirrored:
       tris = tris[:, list(_MIRROR)]
       corners = {name: values[:, list(_MIRROR)] for name, values in corners.items()}
@@ -323,7 +328,11 @@ def _bake_normals(normals: np.ndarray, shape: np.ndarray, positions: np.ndarray,
 
 # The pool each corner attribute's values live in (`Layout.corner`; on the device `Meshes.normal`,
 # `texcoord` for both UV sets, `color`).
-CORNER_POOLS: Final = {"normals": "normal", "uv0": "uv", "uv1": "uv", "colors": "color"}
+SOURCE_CORNER_POOLS: Final = {
+  "tangents": "tangent", "tangents1": "tangent",
+  "object_normals": "object_normal", "undisplaced_normals": "undisplaced",
+}
+CORNER_POOLS: Final = {"normals": "normal", "uv0": "uv", "uv1": "uv", "colors": "color", **SOURCE_CORNER_POOLS}
 
 
 @final
@@ -350,15 +359,22 @@ class Layout:
   size: dict[str, int]
 
 
-def layout(assets: Sequence[WritableAsset], vcap: Sequence[int], fcap: Sequence[int], tail: dict[str, int]) -> Layout:
-  """The `Layout` of segments of `vcap` vertices per copy and `fcap` triangles per sub-slot (in
-  the order of `Layout`), after `tail` static rows of each pool."""
+def layout(
+  assets: Sequence[WritableAsset], vcap: Sequence[int], fcap: Sequence[int], tail: dict[str, int],
+  *, attributes: Sequence[frozenset[str]] | None = None,
+) -> Layout:
+  """The `Layout` after the static prefix. `attributes` can select the layers an asset actually
+  stores on this device; the host uses the declarations verbatim.
+  """
   size = dict(tail)
+  for pool in SOURCE_CORNER_POOLS.values():
+    size.setdefault(pool, 0)
   vert = np.zeros(len(vcap), np.int64)
   face = np.zeros(len(fcap), np.int64)
   corner = {name: np.full(len(fcap), -1, np.int64) for name, _ in CORNER_ATTRIBUTES}
   q = k = 0
-  for asset in assets:
+  fields = [asset.attributes for asset in assets] if attributes is None else attributes
+  for asset, layers in zip(assets, fields, strict=True):
     for _copy in asset.copies:
       vert[q] = size["vert"]
       size["vert"] += int(vcap[q])
@@ -367,7 +383,7 @@ def layout(assets: Sequence[WritableAsset], vcap: Sequence[int], fcap: Sequence[
         face[k] = size["face"]
         size["face"] += int(fcap[k])
         for name, _ in CORNER_ATTRIBUTES:
-          if name in asset.attributes:
+          if name in layers:
             pool = CORNER_POOLS[name]
             corner[name][k] = size[pool]
             size[pool] += 3 * int(fcap[k])
@@ -393,6 +409,20 @@ class WritableMeshes:
   assets: tuple[WritableAsset, ...]
   tail: dict[str, int]
   second_set: bool
+  tangent_sets: frozenset[int] = frozenset()
+  original_sets: frozenset[int] = frozenset()
+
+  def device_attributes(self, asset: WritableAsset) -> frozenset[str]:
+    """Layers that can be consumed on the device, including the original-normal fallback."""
+    fields = set(asset.attributes) - SOURCE_CORNER_POOLS.keys()
+    have = {k for k, name in enumerate(("tangents", "tangents1")) if name in asset.attributes}
+    tangents = have & self.tangent_sets
+    fields.update("tangents1" if k else "tangents" for k in tangents)
+    if tangents and asset.attributes & {"object_normals", "normals"}:
+      fields.add("object_normals")
+    if tangents & self.original_sets and "undisplaced_normals" in asset.attributes:
+      fields.add("undisplaced_normals")
+    return frozenset(fields)
 
   def slot_sizes(self) -> tuple[list[int], list[int]]:
     """(vertices per copy, triangles per sub-slot) of the segments sized for each asset alone."""

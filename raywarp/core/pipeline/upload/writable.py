@@ -31,6 +31,7 @@ from raywarp.core.pipeline.upload.meshes import split_transforms
 from raywarp.scene.build.mesh_pool import MeshPool
 from raywarp.scene.model.mesh_update import (
   CORNER_ATTRIBUTES,
+  DYNAMIC_CORNER_COLUMNS,
   MeshCapacity,
   MeshUpdate,
   decode_parts,
@@ -56,20 +57,18 @@ _POOLS: Final = {
   "uv0": ("uvs", "uv_idx"),
   "uv1": ("uvs", "uv1_idx"),
   "colors": ("colors", "color_idx"),
+  "tangents": ("tangents", "tangent_idx"),
+  "tangents1": ("tangents", "tangent1_idx"),
+  **{f"{name}s": (f"{name}s", f"{name}_idx") for name in ORIGINAL_NORMALS},
 }
 # The per-mesh (address, count) columns of each corner attribute.
-_COLUMNS: Final = {
-  "normals": ("normal_adr", "normal_num"),
-  "uv0": ("uv_adr", "uv_num"),
-  "uv1": ("uv1_adr", "uv1_num"),
-  "colors": ("color_adr", "color_num"),
-}
+_COLUMNS: Final = {name: (f"{stem}_adr", f"{stem}_num") for name, stem in DYNAMIC_CORNER_COLUMNS.items()}
 # Value of a pool row nothing wrote yet (others: 0).
 _FILL: Final = {"colors": 1.0}
 # The per-triangle corner index columns of the host mesh table.
 _FACE_COLUMNS: Final = ("normal_idx", "uv_idx", *SPARSE_ROWS)
 # The host pool of each device pool (`gpu_scene.writable.Layout.size`).
-_HOST_POOLS: Final = {"vert": "points", "face": "tris", "normal": "normals", "uv": "uvs", "color": "colors"}
+_HOST_POOLS: Final = {"vert": "points", "face": "tris", **{CORNER_POOLS[name]: pool for name, (pool, _) in _POOLS.items()}}
 
 
 def writable_rows(scene: Scene) -> frozenset[int]:
@@ -210,12 +209,8 @@ def place(scene: Scene, assets: tuple[WritableAsset, ...]) -> Scene:
   out = {name: a.copy() for name, a in arrays.items() if name.endswith(("_adr", "_num")) or name == "aabb"}
   shift = {pool: np.concatenate([[0], np.cumsum(mask)]) for pool, mask in drop.items()}
   for adr, pool in (
-    ("vert_adr", "points"),
-    ("tri_adr", "tris"),
-    ("normal_adr", "normals"),
-    ("uv_adr", "uvs"),
-    ("uv1_adr", "uvs"),
-    ("color_adr", "colors"),
+    ("vert_adr", "points"), ("tri_adr", "tris"),
+    *((_COLUMNS[name][0], pool) for name, (pool, _) in _POOLS.items()),
   ):
     col = out[adr].astype(np.int64)
     col[static] -= shift[pool][np.clip(col[static], 0, len(drop[pool]))]
@@ -238,12 +233,6 @@ def place(scene: Scene, assets: tuple[WritableAsset, ...]) -> Scene:
     pools[pool][: tail[key]] = arrays[pool][~drop[pool]]
   for column in _FACE_COLUMNS:
     pools[column][: tail["face"]] = arrays[column][~drop["tris"]]
-  # Only static rows carry these layers; their local value-pool addresses stay where they are.
-  pools["tangents"] = arrays["tangents"]
-  for stem in ORIGINAL_NORMALS:
-    pools[f"{stem}s"] = arrays[f"{stem}s"]
-  for name in ("tangent_num", "tangent1_num"):
-    out[name][writable] = 0
   pools["tris"][tail["face"] :] = 0
   q = k = 0
   for asset in assets:
@@ -292,8 +281,11 @@ def tail_rows(scene: Scene, assets: tuple[WritableAsset, ...]) -> dict[str, int]
   return first
 
 
-def core_declaration(scene: Scene, assets: tuple[WritableAsset, ...], used: np.ndarray, *, second_set: bool) -> WritableMeshes:
-  """`Meshes.writable` of a `place`d scene whose core mesh k is host mesh `used[k]`."""
+def core_declaration(
+  scene: Scene, assets: tuple[WritableAsset, ...], used: np.ndarray, *, second_set: bool,
+  corner_rows: dict[str, int], tangent_sets: frozenset[int], original_sets: frozenset[int],
+) -> WritableMeshes:
+  """`Meshes.writable` with the final core rows and the expanded static corner prefix."""
   core = {int(h): k for k, h in enumerate(np.asarray(used).tolist())}
   out = tuple(
     dataclasses.replace(
@@ -301,7 +293,10 @@ def core_declaration(scene: Scene, assets: tuple[WritableAsset, ...], used: np.n
     )
     for asset in assets
   )
-  return WritableMeshes(assets=out, tail=tail_rows(scene, assets), second_set=second_set)
+  return WritableMeshes(
+    assets=out, tail=tail_rows(scene, assets) | corner_rows, second_set=second_set,
+    tangent_sets=tangent_sets, original_sets=original_sets,
+  )
 
 
 def append_asset(
@@ -329,16 +324,11 @@ def append_asset(
   extra = pool.table().arrays()
   hm = scene.meshes
   base = len(hm)
-  sizes = {pool_name: len(getattr(hm, pool_name)) for pool_name in ("points", "tris", "normals", "uvs", "colors")}
   for adr, pool_name in (
-    ("vert_adr", "points"),
-    ("tri_adr", "tris"),
-    ("normal_adr", "normals"),
-    ("uv_adr", "uvs"),
-    ("uv1_adr", "uvs"),
-    ("color_adr", "colors"),
+    ("vert_adr", "points"), ("tri_adr", "tris"),
+    *((_COLUMNS[name][0], pool) for name, (pool, _) in _POOLS.items()),
   ):
-    extra[adr] = np.asarray(extra[adr], np.int64) + sizes[pool_name]
+    extra[adr] = np.asarray(extra[adr], np.int64) + len(getattr(hm, pool_name))
   meshes = hm.concat(HostMeshes.from_columns(extra))
   inst = scene.instances
   n, k = len(inst), len(materials)

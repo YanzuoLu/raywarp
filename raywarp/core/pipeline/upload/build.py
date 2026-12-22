@@ -233,6 +233,9 @@ def _shapes(
   poses = mesh_upload.instance_poses(scene, xf)
   plan = mesh_upload.mesh_plan(scene, plans, report=report)
   sizes = mesh_upload.primitive_sizes(inst.kind, inst.size, xf.stretch, report=report, paths=paths)
+  tangent_sets = scene.graph.tangent_sets() if scene.graph is not None else frozenset()
+  original_sets = scene.graph.original_base_sets() if scene.graph is not None else frozenset()
+  writable = frozenset(m for asset in assets for copy in asset.copies for m in copy.rows)
   meshes, uploaded = mesh_upload.core_meshes(
     scene,
     plan.used,
@@ -242,13 +245,22 @@ def _shapes(
     report=report,
     device=device,
     writable=bool(assets),
-    tangent_sets=scene.graph.tangent_sets() if scene.graph is not None else frozenset(),
+    tangent_sets=tangent_sets,
+    original_sets=original_sets,
+    writable_rows=writable,
     normal_source=normal_source,
     generated=scene.graph is not None and scene.graph.reads_generated(),
   )
   if assets:
+    corners = meshes.corners
+    corner_rows = {
+      "tangent": len(corners.tangent) if corners is not None else 0,
+      "object_normal": len(corners.object_normal) if corners is not None else 0,
+      "undisplaced": len(corners.undisplaced) if corners is not None and corners.undisplaced is not None else 0,
+    }
     meshes.writable = writable_upload.core_declaration(
-      scene, assets, plan.used, second_set=meshes.facetexcoord.shape[0] > meshes.face.shape[0]
+      scene, assets, plan.used, second_set=meshes.facetexcoord.shape[0] > meshes.face.shape[0],
+      corner_rows=corner_rows, tangent_sets=tangent_sets, original_sets=original_sets,
     )
   _report_missing_tangents(scene, report, paths)
   is_mesh = plan.core >= 0
@@ -266,6 +278,24 @@ def _shapes(
     plan=plan,
     uploaded=uploaded,
   )
+
+
+def _original_base_uv(scene: Scene, shapes: _Shapes) -> np.ndarray | None:
+  """The tangent layers that can use an undisplaced base, including future slot faces."""
+  if scene.graph is None or not scene.graph.original_base_sets():
+    return None
+  masks = mesh_upload.original_base_masks(scene.meshes, shapes.plan.used)
+  if shapes.meshes.writable is not None:
+    for asset in shapes.meshes.writable.assets:
+      if not {"normals", "undisplaced_normals"} <= asset.attributes:
+        continue
+      bits = int("tangents" in asset.attributes) | (int("tangents1" in asset.attributes) << 1)
+      if bits:
+        if masks is None:
+          masks = np.zeros(len(shapes.plan.used), np.uint8)
+        for copy in asset.copies:
+          masks[[m for m in copy.rows if m >= 0]] |= bits
+  return masks
 
 
 def _visible_instances(scene: Scene) -> Column[np.bool_]:
@@ -719,10 +749,7 @@ def _upload[S](
     instance_stretch=None if stretch is None else wp.array(stretch, dtype=wp.mat33, device=device),
     _source_frames=source_frames,
     _first_merged_instance=first_merged,
-    _original_base_uv=(
-      mesh_upload.original_base_masks(scene.meshes, shapes.plan.used)
-      if scene.graph is not None and scene.graph.original_base_sets() else None
-    ),
+    _original_base_uv=_original_base_uv(scene, shapes),
     _graph_image_slots=dict(tables.graph_image_slots),
     _graph_uses=graph_uses(scene, tables, plan=shapes.plan, inst=inst_mats),
     _graph_camera_rows=frozenset()

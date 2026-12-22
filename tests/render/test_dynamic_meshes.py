@@ -144,7 +144,8 @@ def test_upload_places_the_writable_segments_after_the_static_rows(device):
   assert writable is not None
   (asset,) = writable.assets
   assert len(asset.copies) == 2 and asset.copies[1].mirrored
-  assert writable.tail == {"vert": 3, "face": 1, "normal": 0, "uv": 0, "color": 0}
+  assert writable.tail == {"vert": 3, "face": 1, "normal": 0, "uv": 0, "color": 0,
+                           "tangent": 0, "object_normal": 0, "undisplaced": 0}
   vertadr, faceadr = host_copy(gpu.meshes.vertadr), host_copy(gpu.meshes.faceadr)
   first, mirrored = asset.copies
   assert [int(faceadr[m]) for m in first.rows] == [1, 25] and int(vertadr[first.rows[0]]) == 3

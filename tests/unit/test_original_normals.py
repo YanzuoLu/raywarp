@@ -195,7 +195,7 @@ def test_merge_and_place_preserve_original_layers_and_keep_plain_merging() -> No
       _bits(got, _BOTH[path[1:]][:, [0, 2, 1]])
 
 
-def test_unsupported_dynamic_layers_cannot_be_lost_from_this_scene_version(tmp_path: Path) -> None:
+def test_declared_dynamic_layers_cannot_be_missing_from_the_source_spans(tmp_path: Path) -> None:
   b = rw.SceneBuilder()
   mat = b.add_material(rw.Material())
   update = MeshUpdate(0, np.empty((0, 3), np.float32), triangles=np.empty((0, 3), np.int32))
@@ -209,9 +209,9 @@ def test_unsupported_dynamic_layers_cannot_be_lost_from_this_scene_version(tmp_p
   for field in (*_FIELDS, "tangents1"):
     bad = dataclasses.replace(scene, meta={"dynamic_meshes": [{**data, "attributes": [field]}]})
     bad.save(path)
-    with pytest.raises(ValueError, match=rf"unsupported corner layers.*{field}"):
+    with pytest.raises(ValueError, match=rf"{field}.*expected 1 from its declaration"):
       rw.Scene.load(path)
-    with pytest.raises(ValueError, match=rf"unsupported corner layers.*{field}"):
+    with pytest.raises(ValueError, match=rf"{field}.*expected 1 from its declaration"):
       rw.upload(bad, device="cpu")
 
 

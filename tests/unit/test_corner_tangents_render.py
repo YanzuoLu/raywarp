@@ -17,6 +17,7 @@ from fixtures import shader_graph_reference as ref
 import raywarp as rw
 from raywarp.scene import Camera
 from raywarp.scene.model.lights import Light
+from raywarp.scene.model.mesh_update import MeshCapacity, MeshUpdate
 from raywarp.scene.model.shader_graph import Binding, GraphBuilder, Op
 from raywarp.scene.model.types import LightKind
 
@@ -42,7 +43,7 @@ def _xform(angle: float, scale: float) -> np.ndarray:
 
 def _scene(
   *, uv_set: int | None, layers: tuple[int, ...] = (0, 1), smooth: bool = True, strength: float = 1.0,
-  xform=None, original: np.ndarray | None = None,
+  xform=None, original: np.ndarray | None = None, writable: MeshUpdate | None = None,
 ) -> rw.Scene:
   """The quad (its tangent `layers`, authored normals with `smooth`) under an oblique camera, its
   material a leaf whose normal is a tangent-space Normal Map of UV set `uv_set` (None: none)."""
@@ -64,7 +65,10 @@ def _scene(
     attributes["tangents"] = np.tile(_T0, (4, 1))
   if 1 in layers:
     attributes["tangents1"], attributes["tangent1_idx"] = np.tile(_T1, (6, 1)), np.arange(6).reshape(2, 3)
-  mesh = b.add_mesh(_QUAD, _TRIS, **attributes)
+  if writable is None:
+    mesh = b.add_mesh(_QUAD, _TRIS, **attributes)
+  else:
+    mesh = b.add_dynamic_mesh(writable.asset, writable, materials=[root], capacity=MeshCapacity(4, (2,)))[root]
   b.add_instance("mesh", mesh=mesh, material=root, xform=_xform(0.0, 1.0) if xform is None else xform, path="/quad")
   eye = np.array([0.05, -0.2, 4.5])  # every mapped normal faces the camera (cosine >= 0.18)
   f = -eye / np.linalg.norm(eye)
@@ -104,7 +108,8 @@ def _render(scene: rw.Scene, device: str) -> dict[str, np.ndarray]:
 
 
 def _want(
-  uv_set: int, *, smooth: bool = True, strength: float = 1.0, xform=None, baked=None, original: np.ndarray | None = None
+  uv_set: int, *, smooth: bool = True, strength: float = 1.0, xform=None, baked=None,
+  original: np.ndarray | None = None, tangent1: np.ndarray = _T1,
 ) -> np.ndarray:
   """The reference's world normal (`shader_graph_reference.normal_map`) on the quad's front (`baked`: the
   source object's map to the mesh, A)."""
@@ -120,7 +125,7 @@ def _want(
     "object_linear": linear,
     "object_normal": original if original is not None else (_N if smooth else flat),
     "tangent0": _T0,
-    "tangent1": _T1,
+    "tangent1": tangent1,
   }
   return ref.normal_map(0, np.array(_COLOR), strength, np.array([float(uv_set), 0.0, 0.0, 0.0]), point)
 
@@ -218,6 +223,55 @@ def test_each_world_reads_its_object_to_baked_matrix(device: str) -> None:
     want = _want(0, baked=_BAKED[w])
     assert _angles({k: v[w] for k, v in got.items()}, want).max() < 0.05
     assert _angles({k: v[w] for k, v in identity.items()}, want).min() > 1.0
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_replay_reads_only_the_changed_writable_tangent_and_each_worlds_matrix(device: str, record_property) -> None:
+  original = np.array([-0.28, 0.25, 1.2], np.float32)
+  changed = np.array([0.85, 0.5, 0.1, -1.0], np.float32)
+  pose = np.c_[np.diag([-1.0, 0.7, 1.4]), np.zeros(3)]
+  update = MeshUpdate(
+    0, _QUAD, triangles=_TRIS, normals=np.tile(_N, (2, 3, 1)),
+    tangents1=np.tile(_T1, (2, 3, 1)), object_normals=np.tile(original, (2, 3, 1)),
+  )
+  host = _scene(uv_set=1, xform=pose, writable=update)
+  gpu = rw.upload(host, device=device)
+  per_world = rw.PerWorld(object_to_baked=["/quad"])
+  with rw.Renderer(gpu, nworld=2, resolution=(_W, _H), settings=_settings(), per_world=per_world) as r:
+    before = _images(r.render(seed=17), 2)
+    captured = r.capture(seed=17) if wp.get_device(device).is_cuda else None
+    version = r.debug.graph_version()
+    writer, tables = r._writable, gpu.meshes.corners
+    assert writer is not None and tables is not None
+    old_stats = writer.stats.copy()
+    r.update_meshes([MeshUpdate(0, _QUAD, tangents1=np.tile(changed, (2, 3, 1)))], frame=1)
+
+    def frame() -> dict[str, np.ndarray]:
+      if captured is None:
+        return _images(r.render(seed=17), 2)
+      captured.launch()
+      return _images(r.outputs, 2)
+
+    modified = frame()
+    assert r.debug.graph_version() == version and gpu.meshes.corners is tables
+    assert writer.stats["builds"] == old_stats["builds"] and writer.stats["refits"] == old_stats["refits"]
+    assert writer.stats["upload_bytes"] - old_stats["upload_bytes"] == 2 * 3 * 16
+    columns = r.per_world.columns("instance.object_to_baked", "/quad")
+    columns.assign(np.stack([np.eye(3), _BAKED[0]])[:, None])
+    shifted = frame()
+    assert r.debug.graph_version() == version and gpu.meshes.corners is tables
+    for name in ("depth", "seg"):
+      np.testing.assert_array_equal(before[name], modified[name])
+      np.testing.assert_array_equal(before[name], shifted[name])
+    np.testing.assert_array_equal(modified["normal"][0], shifted["normal"][0])
+    errors = []
+    for w, baked in enumerate((np.eye(3), _BAKED[0])):
+      want = _want(1, xform=pose, baked=baked, original=original, tangent1=changed)
+      errors.append(float(_angles({k: v[w] for k, v in shifted.items()}, want).max()))
+    assert max(errors) < 0.1
+    assert _angles({k: v[0] for k, v in before.items()}, _want(1, xform=pose, original=original, tangent1=changed)).min() > 1.0
+    record_property("max_degrees_by_world", errors)
+    record_property("tangent_upload_bytes", writer.stats["upload_bytes"] - old_stats["upload_bytes"])
 
 
 def test_an_undeclared_object_to_baked_request_says_what_to_declare() -> None:

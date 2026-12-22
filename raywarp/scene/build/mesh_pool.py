@@ -9,7 +9,7 @@ from typing import Final, TypedDict, final
 import numpy as np
 import numpy.typing as npt
 
-from raywarp.scene.model.mesh_update import MeshUpdate
+from raywarp.scene.model.mesh_update import MeshUpdate, check_tangent_signs
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.tables import ORIGINAL_NORMALS, Meshes
 from raywarp.scene.model.types import NO_MESH, Array, Column, MeshId, Rows
@@ -238,26 +238,13 @@ def _corner(  # noqa: PLR0913  # named pool and index, then keyword-only shape/c
   if not _all_finite(v):
     raise ValueError(f"mesh {name}: NaN / inf values")
   if name in _TANGENTS:
-    _check_tangents(name, v)
+    check_tangent_signs(f"mesh {name}", v)
   i = tris if index is None else _indices(index, name=name, count=len(v)).reshape(-1, 3)
   if index is None and len(v) != npoint:
     raise ValueError(f"{name} without an index must be per vertex: {len(v)} values for {npoint} points")
   if i.shape != tris.shape:
     raise ValueError(f"mesh {name}: corner indices must have shape {tris.shape}, got {i.shape}")
   return v, i
-
-
-def _check_tangents(name: str, values: np.ndarray[[int, int], np.dtype[np.float32]]) -> None:
-  """Checks that each tangent row carries a bitangent sign of +1 or -1, or is all zero (none).
-
-  Raises:
-    ValueError: for another sign.
-  """
-  sign = values[:, 3]
-  bad = (np.abs(sign) != 1.0) & np.any(values != 0.0, axis=1)
-  if bad.any():
-    i = int(np.flatnonzero(bad)[0])
-    raise ValueError(f"mesh {name}: bitangent signs must be +1 or -1 (an all-zero row: none), row {i} is {values[i]}")
 
 
 def _mesh(
@@ -348,7 +335,7 @@ class MeshPool:
     order = np.argsort(part, kind="stable")
     tris = np.ascontiguousarray(update.triangles if update.triangles is not None else np.zeros((0, 3), np.int32))
     corners = np.arange(3 * len(tris), dtype=np.int32).reshape(-1, 3)[order]
-    fills = {"normals": 0.0, "uv0": 0.0, "uv1": 0.0, "colors": 1.0}
+    fills = {"colors": 1.0}
 
     def corner(name: str, width: int) -> Corner:
       """The attribute's pool (one placeholder row without corners) and its corner indices."""
@@ -356,7 +343,7 @@ class MeshPool:
       if values is None:
         return None, None
       rows = np.ascontiguousarray(values.reshape(-1, width), np.float32)
-      return (rows if len(rows) else np.full((1, width), fills[name], np.float32)), corners
+      return (rows if len(rows) else np.full((1, width), fills.get(name, 0.0), np.float32)), corners
 
     counts = np.bincount(part, minlength=nparts).astype(np.int64)
     mesh = _Mesh(
@@ -366,8 +353,10 @@ class MeshPool:
       uvs=corner("uv0", 2),
       uvs1=corner("uv1", 2),
       colors=corner("colors", 4),
-      tangents=(None, None),
-      tangents1=(None, None),
+      tangents=corner("tangents", 4),
+      tangents1=corner("tangents1", 4),
+      object_normals=corner("object_normals", 3),
+      undisplaced_normals=corner("undisplaced_normals", 3),
       counts=counts,
     )
     return self._append(mesh, keep_empty=True)

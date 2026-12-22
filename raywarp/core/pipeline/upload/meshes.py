@@ -497,7 +497,8 @@ def _corner_values(
 
 
 def corner_frames(
-  hm: HostMeshes, used: Column[np.int64], *, sets: frozenset[int], normal_source: Column[np.int64], uploaded: Uploaded, device: wp.Device
+  hm: HostMeshes, used: Column[np.int64], *, sets: frozenset[int], normal_source: Column[np.int64], uploaded: Uploaded, device: wp.Device,
+  original_sets: frozenset[int] = frozenset(), writable_rows: frozenset[int] = frozenset(),
 ) -> CornerFrames | None:
   """The `CornerFrames` of host meshes `used` (core mesh k = host mesh used[k]) for a tangent space
   of the UV sets `sets` (None: no set read): the tangents of those sets the meshes have and, with
@@ -507,21 +508,25 @@ def corner_frames(
   if not sets:
     return None
   ta, tn = np.asarray(hm.tri_adr, np.int64)[used], np.asarray(hm.tri_num, np.int64)[used]
+  occupied = (tn > 0) & ~np.isin(used, sorted(writable_rows))
   tangent_adr = np.full((len(used), 2), -1, np.int32)
   rows: list[Array] = []
   start = 0
   for k, (adr, num, index) in enumerate(
     ((hm.tangent_adr, hm.tangent_num, hm.tangent_idx), (hm.tangent1_adr, hm.tangent1_num, hm.tangent1_idx))
   ):
-    has = (np.asarray(num)[used] > 0) & (tn > 0)
+    has = (np.asarray(num)[used] > 0) & occupied
     if k not in sets or not has.any():
       continue
     tangent_adr[has, k] = start + 3 * (np.cumsum(tn[has]) - tn[has])
     start += 3 * int(tn[has].sum())
     rows.append(_corner_values(hm.tangents, np.asarray(adr, np.int64)[used][has], index, ta[has], tn[has]))
+  if not rows:
+    return None
   normal_adr = np.full(len(used), -1, np.int32)
-  explicit = (np.asarray(hm.object_normal_num)[used] > 0) & (tn > 0)
-  fallback = ~explicit & (np.asarray(hm.normal_num)[used] > 0) & (tn > 0)
+  read_normal = occupied & (tangent_adr >= 0).any(axis=1)
+  explicit = (np.asarray(hm.object_normal_num)[used] > 0) & read_normal
+  fallback = ~explicit & (np.asarray(hm.normal_num)[used] > 0) & read_normal
   source = np.asarray(hm.normal_adr, np.int64)[np.asarray(normal_source, np.int64)[used]]
   layers = (
     (explicit, hm.object_normals, np.asarray(hm.object_normal_adr, np.int64)[used], hm.object_normal_idx),
@@ -545,11 +550,23 @@ def corner_frames(
     uploaded.append((host, out, None))
     return out
 
+  base_adr = base = None
+  if original_sets:
+    has = (np.asarray(hm.undisplaced_normal_num)[used] > 0) & (tangent_adr[:, sorted(original_sets)] >= 0).any(axis=1)
+    if has.any():
+      indices = np.full(len(used), -1, np.int32)
+      indices[has] = 3 * (np.cumsum(tn[has]) - tn[has])
+      original = _corner_values(
+        hm.undisplaced_normals, np.asarray(hm.undisplaced_normal_adr)[used][has], hm.undisplaced_normal_idx, ta[has], tn[has]
+      )
+      base_adr, base = table(indices, int), table(original, wp.vec3)
   return CornerFrames(
     tangent_adr=table(tangent_adr, wp.vec2i),
     tangent=table(np.asarray(tangents, np.float32), wp.vec4),
     object_normal_adr=table(normal_adr, int),
     object_normal=table(np.asarray(normals, np.float32).reshape(-1, 3), wp.vec3),
+    undisplaced_adr=base_adr,
+    undisplaced=base,
   )
 
 
@@ -600,6 +617,8 @@ def core_meshes(  # noqa: PLR0913  # the meshes, then keyword-only layout and co
   device: wp.Device,
   writable: bool = False,
   tangent_sets: frozenset[int] = frozenset(),
+  original_sets: frozenset[int] = frozenset(),
+  writable_rows: frozenset[int] = frozenset(),
   normal_source: Column[np.int64] | None = None,
   generated: bool = False,
 ) -> tuple[Meshes, Uploaded]:
@@ -692,7 +711,10 @@ def core_meshes(  # noqa: PLR0913  # the meshes, then keyword-only layout and co
     coloradr=column(coloradr),
     facecolor=_index_table(facecolor, face, face_wp, uploaded, share=not writable),
     color=table(colors if colored else colors[-1:], wp.vec4),
-    corners=corner_frames(hm, used, sets=tangent_sets, normal_source=source, uploaded=uploaded, device=device),
+    corners=corner_frames(
+      hm, used, sets=tangent_sets, normal_source=source, uploaded=uploaded, device=device,
+      original_sets=original_sets, writable_rows=writable_rows,
+    ),
     texture_space=texture_spaces(hm, used, source=source, uploaded=uploaded, device=device) if generated else None,
     init_adr=adr,
   ), uploaded

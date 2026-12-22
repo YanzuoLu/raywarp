@@ -653,6 +653,8 @@ class CornerFrames:
   tangent: wp.array[wp.vec4, [int]]
   object_normal_adr: wp.array[int, [int]]
   object_normal: wp.array[wp.vec3, [int]]
+  undisplaced_adr: wp.array[int, [int]] | None = None
+  undisplaced: wp.array[wp.vec3, [int]] | None = None
   # An empty per-instance stretch table (`GpuScene.instance_stretch` unused: the identity).
   instance_stretch: wp.array[wp.mat33, [int]] | None = None
 
@@ -665,6 +667,8 @@ def no_corner_frames(device: str) -> CornerFrames:
     tangent=wp.empty(0, dtype=wp.vec4, device=device),
     object_normal_adr=wp.empty(0, dtype=int, device=device),
     object_normal=wp.empty(0, dtype=wp.vec3, device=device),
+    undisplaced_adr=wp.empty(0, dtype=int, device=device),
+    undisplaced=wp.empty(0, dtype=wp.vec3, device=device),
     instance_stretch=wp.empty(0, dtype=wp.mat33, device=device),
   )
 
