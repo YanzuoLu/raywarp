@@ -2082,14 +2082,14 @@ class AreaShadowPattern:
 def _prepare_area_shadow(
   al: area_lights.AreaLight, origin: wp.vec3, normal: wp.vec3, count: int, seed: int, stream: int, nlight: int, li: int
 ) -> AreaShadowPattern:
-  e = AreaShadowPattern()
-  e.area = al
-  e.origin = origin
-  e.normal = normal
-  e.count = count
+  shadow = AreaShadowPattern()
+  shadow.area = al
+  shadow.origin = origin
+  shadow.normal = normal
+  shadow.count = count
   if count == 1:
-    return e
-  e.pattern = area_lights.pattern_of(seed, stream, nlight, li, count)
+    return shadow
+  shadow.pattern = area_lights.pattern_of(seed, stream, nlight, li, count)
   is_rect = al.shape == wp.static(area_lights.SHAPE_RECT)
   base_v = al.center - origin
   r_ax = al.axis_x * al.half[0]
@@ -2097,7 +2097,7 @@ def _prepare_area_shadow(
   d2_ref = wp.max(wp.dot(base_v, base_v), 1.0e-8)
   wsum = float(0.0)
   for k in range(count):
-    u = area_lights.pattern_point(e.pattern, k)
+    u = area_lights.pattern_point(shadow.pattern, k)
     to_target = (
       base_v + r_ax * (2.0 * u[0] - 1.0) + r_ay * (2.0 * u[1] - 1.0)
       if is_rect else area_lights.sample_curved(al, origin, u) - origin
@@ -2114,8 +2114,8 @@ def _prepare_area_shadow(
           wsum += w_cos * s_d * wp.sqrt(s_d)
         else:
           wsum += w_cos
-  e.wsum = wsum
-  return e
+  shadow.wsum = wsum
+  return shadow
 
 
 @wp.func(inline=False)

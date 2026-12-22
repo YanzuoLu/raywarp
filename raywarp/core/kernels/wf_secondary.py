@@ -354,33 +354,47 @@ def make_replay_shadows(*, reflections: bool) -> wp.Kernel:
       return
     sq.producer = i
     sq.cursor[i] = wp.int64(0)
-    e = sq.event[i]
-    sq.root = e.dst * sq.fault.spp2 if e.kind == wp.static(EMIT_AOV) else e.dst
+    event = sq.event[i]
+    sq.root = event.dst * sq.fault.spp2 if event.kind == wp.static(EMIT_AOV) else event.dst
     if wp.static(reflections):
-      if e.kind == wp.static(EMIT_REFLECT_FAST):
-        fast_hit(geo, lit, sq, shadow_light_idx, e.world, e.lobes, e.point, e.normal, e.origin, e.view, e.nov,
-                 e.seed, e.stream, e.sun, e.head_dir, e.head, e.scale, e.dst, e.flags, e.vndf_exposure, e.spread)
+      if event.kind == wp.static(EMIT_REFLECT_FAST):
+        fast_hit(
+          geo, lit, sq, shadow_light_idx, event.world, event.lobes, event.point, event.normal, event.origin,
+          event.view, event.nov, event.seed, event.stream, event.sun, event.head_dir, event.head, event.scale,
+          event.dst, event.flags, event.vndf_exposure, event.spread,
+        )
       else:
-        hit(geo, lit, sq, shadow_light_idx, e.world, e.lobes, e.point, e.normal, e.origin, e.view, e.nov,
-            e.seed, e.stream, e.sun, e.head_dir, e.head, e.scale, e.dst, e.flags, e.vndf_exposure, e.spread)
+        hit(
+          geo, lit, sq, shadow_light_idx, event.world, event.lobes, event.point, event.normal, event.origin,
+          event.view, event.nov, event.seed, event.stream, event.sun, event.head_dir, event.head, event.scale,
+          event.dst, event.flags, event.vndf_exposure, event.spread,
+        )
     else:
-      if e.kind == wp.static(EMIT_FAST):
-        fast(geo, lit, sq, e.world, e.lobes, e.point, e.normal, e.origin, e.view, e.nov,
-             e.seed, e.stream, e.head_dir, e.head, e.dst, e.flags, 0)
-      elif e.kind == wp.static(EMIT_LEAN):
-        lean(geo, lit, sq, bq, shadow_light_idx, e.world, e.lobes, e.point, e.normal, e.origin, e.view, e.nov,
-             e.seed, e.stream, e.head_dir, e.head, e.scale, e.dst, e.flags, 0)
-      elif e.kind == wp.static(EMIT_BUDGET):
-        budgeted(geo, lit, sq, bq, shadow_light_idx, e.world, e.lobes, e.point, e.normal, e.origin, e.view, e.nov,
-                 e.seed, e.stream, e.head_dir, e.head, e.scale, e.dst, e.flags)
-      elif e.kind == wp.static(EMIT_AOV):
-        light = punctual.fetch(lit, e.world, e.light)
+      if event.kind == wp.static(EMIT_FAST):
+        fast(
+          geo, lit, sq, event.world, event.lobes, event.point, event.normal, event.origin, event.view, event.nov,
+          event.seed, event.stream, event.head_dir, event.head, event.dst, event.flags, 0,
+        )
+      elif event.kind == wp.static(EMIT_LEAN):
+        lean(
+          geo, lit, sq, bq, shadow_light_idx, event.world, event.lobes, event.point, event.normal, event.origin,
+          event.view, event.nov, event.seed, event.stream, event.head_dir, event.head, event.scale, event.dst, event.flags, 0,
+        )
+      elif event.kind == wp.static(EMIT_BUDGET):
+        budgeted(
+          geo, lit, sq, bq, shadow_light_idx, event.world, event.lobes, event.point, event.normal, event.origin,
+          event.view, event.nov, event.seed, event.stream, event.head_dir, event.head, event.scale, event.dst, event.flags,
+        )
+      elif event.kind == wp.static(EMIT_AOV):
+        light = punctual.fetch(lit, event.world, event.light)
         _emit_light_shadows_linked(
-          geo, lit, sq, shadow_light_idx, e.world, light, e.light, e.point, e.normal, e.origin,
-          e.seed, e.stream, e.scale, e.dst, e.flags,
+          geo, lit, sq, shadow_light_idx, event.world, light, event.light, event.point, event.normal, event.origin,
+          event.seed, event.stream, event.scale, event.dst, event.flags,
         )
     if sq.cursor[i] != num:
-      latch_queue_fault(sq.fault, wp.static(FAULT_REEMISSION), e.world, sq.root, i, sq.window_first, sq.cursor[i], num)
+      latch_queue_fault(
+        sq.fault, wp.static(FAULT_REEMISSION), event.world, sq.root, i, sq.window_first, sq.cursor[i], num,
+      )
 
   return replay_shadows
 
@@ -1122,35 +1136,36 @@ def _area_item_input(
   geo: WavefrontGeo, light: punctual.Light, world: int, pixel: int, li: int, origin: wp.vec3, normal: wp.vec3,
   first: int, rays: int, seed: int, flags: int, shadowed: int, nlight: int,
 ) -> AreaItemShadow:
-  e = AreaItemShadow()
+  item_shadow = AreaItemShadow()
   al = area_lights.area_of(light)
   if shadowed != 0:
-    e.hard = _prepare_area_shadow(al, origin, normal, wp.max(geo.rt.shadow_samples, 1), seed,
-                                  wp.static(area_lib._STREAM), nlight, li)
+    item_shadow.hard = _prepare_area_shadow(
+      al, origin, normal, wp.max(geo.rt.shadow_samples, 1), seed, wp.static(area_lib._STREAM), nlight, li,
+    )
   else:
-    e.hard.area = al
-    e.hard.origin = origin
-    e.hard.normal = normal
+    item_shadow.hard.area = al
+    item_shadow.hard.origin = origin
+    item_shadow.hard.normal = normal
   if al.shape == wp.static(area_lights.SHAPE_RECT):
-    e.rect = area_lights.rect_of(al, origin)
-  e.pattern = area_lib.light_pattern(world, li)
-  e.world = world
-  e.pixel = pixel
-  e.light = li
-  e.first_sample = first
-  e.rays = rays
-  e.flags = flags
-  e.shadowed = shadowed
+    item_shadow.rect = area_lights.rect_of(al, origin)
+  item_shadow.pattern = area_lib.light_pattern(world, li)
+  item_shadow.world = world
+  item_shadow.pixel = pixel
+  item_shadow.light = li
+  item_shadow.first_sample = first
+  item_shadow.rays = rays
+  item_shadow.flags = flags
+  item_shadow.shadowed = shadowed
   wsum = float(0.0)
   for s in range(rays):
-    to_t = area_lib.light_point(al, e.rect, origin, area_lights.pattern_point(e.pattern, first + s)) - origin
+    to_t = area_lib.light_point(al, item_shadow.rect, origin, area_lights.pattern_point(item_shadow.pattern, first + s)) - origin
     d = wp.length(to_t)
     if d > 0.0:
       cos = wp.dot(to_t / d, normal)
       if cos > 0.0:
         wsum += cos
-  e.wsum = wsum
-  return e
+  item_shadow.wsum = wsum
+  return item_shadow
 
 
 @wp.func
@@ -1459,10 +1474,10 @@ def make_replay_area_shadows() -> wp.Kernel:
     if i >= wp.min(iq.count[0], iq.capacity) or sq.emitted[i] <= sq.window_first:
       return
     sq.cursor[i] = wp.int64(0)
-    e = iq.shadows[i]
-    _emit_area_item(sq, iq, i, e)
+    item_shadow = iq.shadows[i]
+    _emit_area_item(sq, iq, i, item_shadow)
     if sq.cursor[i] != sq.emitted[i]:
-      latch_queue_fault(sq.fault, wp.static(FAULT_REEMISSION), e.world, e.pixel, i, sq.window_first,
+      latch_queue_fault(sq.fault, wp.static(FAULT_REEMISSION), item_shadow.world, item_shadow.pixel, i, sq.window_first,
                         sq.cursor[i], sq.emitted[i])
 
   return replay_area_shadows
