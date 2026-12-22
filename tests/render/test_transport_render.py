@@ -272,11 +272,12 @@ def test_single_scattering_matches_the_integral(g: float):
   np.testing.assert_allclose(got, want, rtol=0.02)
 
 
-def _thin_cube_mean(scene: rw.Scene, pose: tuple[float, ...], settings: rw.RenderSettings) -> tuple[np.ndarray, float]:
-  """The mean HDR over the middle of a 32 x 32 orthographic view of `scene` (the thin cube's
-  single scattering) and its noise: the mean absolute difference of horizontally neighbouring
-  pixels there."""
-  res = 32
+def _thin_cube_mean(
+  scene: rw.Scene, pose: tuple[float, ...], settings: rw.RenderSettings, res: int
+) -> tuple[np.ndarray, float]:
+  """The mean HDR over the middle (3/8 of its side) of a `res` x `res` orthographic view of
+  `scene` (the thin cube's single scattering) and its noise: the mean absolute difference of
+  horizontally neighbouring pixels there."""
   cam = rw.CameraSpec(fovy=2.0, projection="orthographic")
   r = rw.Renderer(rw.upload(scene, DEVICE), nworld=1, cameras=[cam], resolution=(res, res), settings=settings)
   try:
@@ -285,7 +286,8 @@ def _thin_cube_mean(scene: rw.Scene, pose: tuple[float, ...], settings: rw.Rende
     hdr = np.asarray(r.outputs.hdr.numpy()).reshape(res, res, -1)[..., :3].astype(np.float64)
   finally:
     r.close()
-  roi = hdr[10:22, 10:22]
+  lo, hi = res * 10 // 32, res * 22 // 32
+  roi = hdr[lo:hi, lo:hi]
   return roi.reshape(-1, 3).mean(axis=0), float(np.abs(np.diff(roi, axis=1)).mean())
 
 
@@ -294,7 +296,7 @@ def test_a_light_budget_keeps_the_single_scattering(tree: bool):
   """Six lights around a thin scattering cube (albedo 0.01; four points and two directional
   lights): a medium point drawing two of them (`lighting.max_exact` 2; with the light tree, its
   directional and its local lights grouped as it holds them) renders the cube's mean within 3 %
-  of summing all six."""
+  of summing all six (over 36 x 36 pixels: the noise of their difference about 0.5 %)."""
   b, _mat = _medium_box(rw.Medium(sigma_a=(0.99,) * 3, sigma_s=(0.01,) * 3, g=0.3))
   for j in range(4):
     a = j * np.pi / 2.0 + 0.3
@@ -313,10 +315,10 @@ def test_a_light_budget_keeps_the_single_scattering(tree: bool):
   pose = (0.0, 0.0, 3.0, *IDENT)
   exposure = rw.settings.Exposure(mode="manual", ev100=0.0)
   every, _ = _thin_cube_mean(
-    scene, pose, _settings(exposure=exposure, lighting=rw.settings.Lights(camera_light=False, light_bvh=tree))
+    scene, pose, _settings(exposure=exposure, lighting=rw.settings.Lights(camera_light=False, light_bvh=tree)), 96
   )
   drawn, _ = _thin_cube_mean(
-    scene, pose, _settings(exposure=exposure, lighting=rw.settings.Lights(camera_light=False, light_bvh=tree, max_exact=2))
+    scene, pose, _settings(exposure=exposure, lighting=rw.settings.Lights(camera_light=False, light_bvh=tree, max_exact=2)), 96
   )
   assert np.all(every > 0.0)
   np.testing.assert_allclose(drawn, every, rtol=0.03)
@@ -325,8 +327,8 @@ def test_a_light_budget_keeps_the_single_scattering(tree: bool):
 def test_area_rays_stratify_an_area_light_s_points():
   """A thin cube scattering forward (g 0.8) beside a wide rect light, so that most of its noise is
   the light's point: `shadows.area_rays` 8 points per draw, stratified on the light, keep the
-  cube's mean (within 5 %, one point per draw being the noisier) and at least halve its
-  pixel-to-pixel noise."""
+  cube's mean (within 5 % over 96 x 96 pixels: the noise of the difference, one point per draw
+  being the noisier, about 0.9 %) and at least halve its pixel-to-pixel noise."""
   b, _mat = _medium_box(rw.Medium(sigma_a=(0.198,) * 3, sigma_s=(0.002,) * 3, g=0.8))
   b.add_light(
     rw.Light(kind=rw.scene.LightKind.RECT, intensity=2.0e4, width=2.0, height=2.0, xform=np.c_[np.eye(3), [0.0, 0.0, 0.7]])
@@ -334,8 +336,10 @@ def test_area_rays_stratify_an_area_light_s_points():
   q = (np.sin(np.pi / 4), 0.0, 0.0, np.cos(np.pi / 4))  # looking along +y
   pose = (0.0, -3.0, 0.0, *q)
   exposure = rw.settings.Exposure(mode="manual", ev100=0.0)
-  one, one_noise = _thin_cube_mean(b.build(), pose, _settings(exposure=exposure))
-  eight, eight_noise = _thin_cube_mean(b.build(), pose, _settings(exposure=exposure, shadows=rw.settings.Shadows(area_rays=8)))
+  one, one_noise = _thin_cube_mean(b.build(), pose, _settings(exposure=exposure), 256)
+  eight, eight_noise = _thin_cube_mean(
+    b.build(), pose, _settings(exposure=exposure, shadows=rw.settings.Shadows(area_rays=8)), 256
+  )
   assert np.all(one > 0.0)
   np.testing.assert_allclose(eight, one, rtol=0.05)
   assert eight_noise < 0.5 * one_noise
@@ -397,10 +401,12 @@ def _world_single_scattering(
 
 
 def test_a_world_medium_scatters_a_light_s_glow():
-  """A camera inside a world medium (albedo 0.01) looking down at a point light below it: the glow
-  the strata integrate over a ring around the light (0.3 to 0.8 m off its axis) within 2 % of the
-  integral along each pixel's ray, which starts at the near plane."""
-  sigma_a, sigma_s, g = 0.99, 0.01, 0.5
+  """A camera inside a world medium (albedo 0.001: what scatters twice stays near 0.1 %) looking
+  down at a point light below it: every pixel finite, and the glow the strata integrate over a ring
+  around the light (0.3 to 0.8 m off its axis, 28300 pixels: the noise of their mean about 0.4 %)
+  within 2 % of the integral along each pixel's ray, which starts at the near plane (a function of
+  the pixel's distance off the axis alone)."""
+  sigma_a, sigma_s, g = 0.999, 0.001, 0.5
   b = rw.SceneBuilder()
   b.set_world_medium(rw.Medium(sigma_a=(sigma_a,) * 3, sigma_s=(sigma_s,) * 3, g=g))
   light = np.zeros(3)
@@ -408,7 +414,7 @@ def test_a_world_medium_scatters_a_light_s_glow():
   gpu = rw.upload(b.build(), DEVICE)
   cam = rw.CameraSpec(fovy=2.0, projection="orthographic")
   settings = _settings(exposure=rw.settings.Exposure(mode="manual", ev100=0.0))
-  res = 48
+  res = 256
   r = rw.Renderer(gpu, nworld=1, cameras=[cam], resolution=(res, res), settings=settings)
   try:
     r.camera_pose.assign(np.array([[(0.0, 0.0, 3.0, *IDENT)]], np.float32))
@@ -419,15 +425,16 @@ def test_a_world_medium_scatters_a_light_s_glow():
     inv_range_sq = float(packed["inv_range_sq"])
   finally:
     r.close()
+  assert np.isfinite(hdr).all()
   z0 = 3.0 - gpu.clip[0]
   c = (np.arange(res) + 0.5) / res * 2.0 - 1.0
-  ring = [(i, j) for i in range(res) for j in range(res) if 0.3 <= np.hypot(c[j], c[i]) <= 0.8]
-  want = np.mean(
-    [_world_single_scattering(c[j], -c[i], z0, sigma_a + sigma_s, sigma_s, g, light, scale, inv_range_sq) for i, j in ring],
-    axis=0,
+  off = np.hypot(c[:, None], c[None, :])
+  ring = (off >= 0.3) & (off <= 0.8)
+  radii, which = np.unique(np.round(off[ring], 9), return_inverse=True)
+  glow = np.array(
+    [_world_single_scattering(rho, 0.0, z0, sigma_a + sigma_s, sigma_s, g, light, scale, inv_range_sq) for rho in radii]
   )
-  got = np.mean([hdr[i, j] for i, j in ring], axis=0)
-  np.testing.assert_allclose(got, want, rtol=0.02)
+  np.testing.assert_allclose(hdr[ring].mean(axis=0), glow[which].mean(axis=0), rtol=0.02)
 
 
 def test_an_emitting_medium_adds_its_length():
