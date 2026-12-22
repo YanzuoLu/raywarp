@@ -29,8 +29,9 @@ _B = np.array([[0.75, 1.0, 0.5], [0.25, -0.2, 0.5], [0.0, 0.7, 0.5]], np.float32
 _TRI_FLAGS = int(InstanceFlags.DEFAULT | InstanceFlags.DOUBLE_SIDED)
 _VIEW_HEIGHT = 2.25
 _CAMERA = rw.CameraSpec(projection="orthographic", fovy=_VIEW_HEIGHT, znear=0.01)
-_FRONT = (0, 0, 2, 0, 0, 0, 1)
-_BACK = (0, 0, -2, 1, 0, 0, 0)
+# A fixed subpixel translation separates the test rays from triangle-edge ties.
+_FRONT = (0.017578125, -0.013671875, 2, 0, 0, 0, 1)
+_BACK = (0.017578125, -0.013671875, -2, 1, 0, 0, 0)
 
 
 @wp.kernel
@@ -79,7 +80,8 @@ def _ray_reference(world: np.ndarray, faces: np.ndarray, generated: np.ndarray, 
   y_sign = -1.0 if back else 1.0
   x = (col + 0.5 - _W / 2) * (_VIEW_HEIGHT / _H)
   y = y_sign * (_H / 2 - row - 0.5) * (_VIEW_HEIGHT / _H)
-  origin = np.stack((x, y, np.full_like(x, -2.0 if back else 2.0)), axis=-1)
+  camera = _BACK if back else _FRONT
+  origin = np.stack((x + camera[0], y + camera[1], np.full_like(x, camera[2])), axis=-1)
   direction = np.array([0, 0, -y_sign], dtype=np.float64)
   dist = np.full((_H, _W), np.inf)
   expected = np.zeros_like(origin)
