@@ -182,7 +182,7 @@ class _KeptState:
   """What `Renderer.register_mesh` carries over to the renderer built again (host copies).
 
   Attributes:
-    geometry: each writable asset's current geometry (complete updates); version: updates so far.
+    geometry: the writable assets' committed snapshots; version: updates so far.
     camera_pose: the free cameras' poses (None: no free camera).
     overrides: declared per-world field -> its table.
     outputs: the output arrays (bound again).
@@ -1413,7 +1413,7 @@ class Renderer[S](RendererControls[S]):
       f.name: value for f in dataclasses.fields(self.outputs) if isinstance(value := getattr(self.outputs, f.name), wp.array)
     }
     return _KeptState(
-      geometry=writable.current_updates(),
+      geometry=writable._committed_updates(),  # noqa: SLF001  # only append borrows these snapshots
       version=writable.version,
       camera_pose=host_copy(self._rig.free_pose) if self._rig.free_pose is not None else None,
       overrides={field: host_copy(table) for field, table in self._per_world.overrides.items()},

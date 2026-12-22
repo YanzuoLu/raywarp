@@ -126,10 +126,11 @@ def test_generated_signed_zero_and_append_restore_share_committed_snapshot() -> 
   source[0, 0] = -0.0
   signed, changed = p.updated(MeshUpdate(0, _POINTS, generated=source), (0,), frozenset())
   assert changed.generated and signed.generated.view("<u4")[0, 0] == 0x80000000
-  restored, changed = p.updated(signed.as_update(0, (0,)), (0,), frozenset(), reuse_generated=True)
+  committed = signed.as_update(0, (0,), borrow=True)
+  restored, changed = p.updated(committed, (0,), frozenset(), reuse_snapshots=True)
   assert changed.generated and restored.generated is signed.generated
-  rebuilt = Geometry.of(signed.as_update(0, (0,)), (0,))
-  equal, changed = rebuilt.updated(signed.as_update(0, (0,)), (0,), frozenset(), reuse_generated=True)
+  rebuilt = Geometry.of(committed, (0,))
+  equal, changed = rebuilt.updated(committed, (0,), frozenset(), reuse_snapshots=True)
   assert not changed.generated and equal.generated is signed.generated
   source[0, 0] = +0.0
   withdrawn, changed = restored.updated(MeshUpdate(0, _POINTS, generated=source), (0,), frozenset())

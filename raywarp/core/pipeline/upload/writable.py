@@ -241,7 +241,7 @@ def place(scene: Scene, assets: tuple[WritableAsset, ...]) -> Scene:
   pools["tris"][tail["face"] :] = 0
   q = k = 0
   for asset in assets:
-    geo = Geometry.of(asset.initial, asset.materials, copy_generated=False)
+    geo = Geometry.of(asset.initial, asset.materials, borrow=True)
     generated_adr = out["generated_adr"][asset.copies[0].rows[0]]
     for copy in asset.copies:
       positions, parts = bake(geo, copy.shape)

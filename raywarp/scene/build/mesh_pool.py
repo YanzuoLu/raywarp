@@ -347,6 +347,7 @@ class MeshPool:
     `part`: (T,) the part of each triangle. The parts share the vertex range and the corner pools
     (in the update's triangle order); each part's triangles keep that order. A corner attribute the
     update gives for no triangle still gets one pool row, so the attribute counts as present.
+    The builder owns its chunks until `table` joins them.
     """
     order = np.argsort(part, kind="stable")
     tris = np.ascontiguousarray(update.triangles if update.triangles is not None else np.zeros((0, 3), np.int32))
@@ -358,12 +359,12 @@ class MeshPool:
       values = getattr(update, name)
       if values is None:
         return None, None
-      rows = np.ascontiguousarray(values.reshape(-1, width), np.float32)
+      rows = values.reshape(-1, width).copy()
       return (rows if len(rows) else np.full((1, width), fills.get(name, 0.0), np.float32)), corners
 
     counts = np.bincount(part, minlength=nparts).astype(np.int64)
     mesh = _Mesh(
-      points=np.ascontiguousarray(update.positions, np.float32),
+      points=update.positions.copy(),
       tris=tris[order],
       normals=corner("normals", 3),
       uvs=corner("uv0", 2),
@@ -373,7 +374,7 @@ class MeshPool:
       tangents1=corner("tangents1", 4),
       object_normals=corner("object_normals", 3),
       undisplaced_normals=corner("undisplaced_normals", 3),
-      generated=update.generated,
+      generated=None if update.generated is None else update.generated.copy(),
       counts=counts,
     )
     return self._append(mesh, keep_empty=True)
