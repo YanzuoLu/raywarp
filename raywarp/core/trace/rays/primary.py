@@ -23,6 +23,7 @@ from typing import Final, final
 import warp as wp
 
 from raywarp._base.types import MAXVAL as MJ_MAXVAL
+from raywarp._base.types import ProjectionType
 from raywarp.core.kernels.abi.output_layout import (
   OUT_DEPTH,
   OUT_DEPTH_RADIAL,
@@ -44,8 +45,10 @@ from raywarp.core.trace.rays.camera import (
   camera_frame_ray,
   distorted_frame_ray_valid,
   eye_distance,
+  focus_at_aperture,
   make_camera_ray,
   near_ray_dist,
+  thin_lens_offset,
   thin_lens_ray,
 )
 
@@ -328,21 +331,46 @@ def make_pinhole_rays(*, distortion: bool, ray_dof: bool = True):
     _cams: C,
     # In:
     pix: Pixel,
+    subdiv: wp.int32 = 1,
+    sx: wp.int32 = 0,
+    sy: wp.int32 = 0,
   ) -> tuple[wp.float32, wp.float32]:
-    """(spread, width) of one pixel: the difference to the next pixel's ray (falling back to the
-    previous pixel when the right neighbour lies outside a wide-angle lens's valid domain)."""
+    """One-pixel spread and width before near clipping, sharing the primary sample's aperture.
+
+    The reference ray is one pixel right of the actual raster sample (or left at a lens-domain
+    boundary). Pinhole and the legacy unkeyed default aperture keep the centre-cell cone.
+    """
+    keyed_aperture = bool(False)
+    if wp.static(ray_dof):
+      lens = pix.lens
+      ratio = lens.dof_aperture_ratio
+      keyed_aperture = lens.aperture_radius > 0.0 and (
+        pix.lens_key != wp.uint32(0)
+        or lens.dof_blades != 0
+        or lens.dof_blade_rotation != 0.0
+        or (ratio != 0.0 and ratio != 1.0)
+      )
+    sd = wp.where(keyed_aperture, subdiv, 1)
+    rx = wp.where(keyed_aperture, sx, 0)
+    ry = wp.where(keyed_aperture, sy, 0)
     if wp.static(distortion):
-      d0, o0, ok0 = distorted_frame_ray_valid(pix, 1, 0, 0)
+      d0, o0, ok0 = distorted_frame_ray_valid(pix, sd, rx, ry)
       if not ok0:
         return wp.float32(0.0), wp.float32(0.0)
-      d1, o1, ok1 = distorted_frame_ray_valid(pix, 1, 1, 0)
+      d1, o1, ok1 = distorted_frame_ray_valid(pix, sd, rx, ry, 1)
       if not ok1:
-        d1, o1, ok1 = distorted_frame_ray_valid(pix, 1, -1, 0)
+        d1, o1, ok1 = distorted_frame_ray_valid(pix, sd, rx, ry, -1)
         if not ok1:
           return wp.float32(0.0), wp.float32(0.0)
-      return wp.length(d1 - d0), wp.length(o1 - o0)
-    d0, o0 = camera_frame_ray(pix, 1, 0, 0)
-    d1, o1 = camera_frame_ray(pix, 1, 1, 0)
+    else:
+      d0, o0 = camera_frame_ray(pix, sd, rx, ry)
+      d1, o1 = camera_frame_ray(pix, sd, rx, ry, 1)
+    if wp.static(ray_dof):
+      # Parallel orthographic rays translate by the same amount and keep their original width.
+      if keyed_aperture and pix.lens.projection != wp.static(int(ProjectionType.ORTHOGRAPHIC)):
+        aperture_u, aperture_v = thin_lens_offset(pix, d0, sd, rx, ry)
+        d0, o0 = focus_at_aperture(pix, d0, o0, aperture_u, aperture_v)
+        d1, o1 = focus_at_aperture(pix, d1, o1, aperture_u, aperture_v)
     return wp.length(d1 - d0), wp.length(o1 - o0)
 
   return pinhole_primary_ray, pinhole_pixel_cone
@@ -402,9 +430,9 @@ def make_camera_rays(model: CameraModel, *, ray_dof: bool = True):
   `Lens.zfar` are planar for pinhole cameras and distances along the ray for fisheye cameras and
   bundles; a fisheye or bundle pixel without a ray gets max distance 0 (nothing is hit).
 
-  pixel_cone(cams, pix) -> (spread, width): angular spread and width (orthographic origins) of
-  one pixel, the ray-cone parameters. The two variants share the signature (the pinhole one reads
-  no `cams` field).
+  pixel_cone(cams, pix, subdiv=1, sx=0, sy=0) -> (spread, width): angular spread and width
+  (orthographic origins) of one pixel about the active sample for a projected camera. A bundle
+  instead uses its calibrated cone, `pixel_cone(cams, pix)`. Both accept the centre-cell call.
   """
   if model.bundle:
     return make_bundle_primary_ray(ray_dof=ray_dof), bundle_cone

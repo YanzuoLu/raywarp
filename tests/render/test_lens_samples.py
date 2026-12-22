@@ -8,7 +8,8 @@ import warp as wp
 
 import raywarp as rw
 from raywarp._base.types import ProjectionType
-from raywarp.core.kernels.abi.structs import Lens
+from raywarp.core.kernels.abi.structs import Cameras, Lens
+from raywarp.core.kernels.wf_common import CAM_PINHOLE, make_camera_dispatch
 from raywarp.core.pipeline import cameras
 from raywarp.core.trace.rays import camera
 
@@ -327,3 +328,88 @@ def test_orthographic_rays_focus_on_their_parallel_ray():
   lens = origins[..., :2] - dirs[..., :2] * (origins[..., 2:3] / dirs[..., 2:3]) - pinhole[0][..., :2]
   assert np.all(np.linalg.norm(lens, axis=-1) <= 0.1 + 1e-6)
   assert np.unique(np.round(lens, 7).reshape(-1, 2), axis=0).shape[0] == lens.shape[0] * lens.shape[1]
+
+
+_primary, _cone = make_camera_dispatch()
+
+
+@wp.kernel
+def _sample_cones(
+  subdiv: int,
+  projection: int,
+  jitter: wp.vec2,
+  samples: wp.array2d[wp.vec2],
+  primary: wp.array2d[wp.vec3],
+  aperture: wp.array2d[wp.vec3],
+  raster: wp.array2d[wp.vec2],
+  negative: wp.array2d[wp.vec2],
+):
+  k, p = wp.tid()
+  sx, sy = p % subdiv, (p // subdiv) % subdiv
+  px, py = p % 8 + 23, p // 8 + 24
+  pix = _pixel(px, py, wp.uint32(k), 0.3, 4.5)
+  pix.rot = wp.identity(3, dtype=float)
+  pix.fovy = wp.where(projection == wp.static(int(ProjectionType.ORTHOGRAPHIC)), 2.0, 40.0)
+  pix.lens.projection = projection
+  pix.lens.znear = 0.001
+  pix.jitter = jitter
+  cams = Cameras()
+  spread, width = _cone(cams, wp.static(CAM_PINHOLE), pix, subdiv, sx, sy)
+  samples[k, p] = wp.vec2(spread, width)
+  _o, d, _max_dist, _axis = _primary(cams, wp.static(CAM_PINHOLE), pix, subdiv, sx, sy)
+  primary[k, p] = d
+  d0, o0 = camera.camera_frame_ray(pix, subdiv, sx, sy)
+  d1, o1 = camera.camera_frame_ray(pix, subdiv, sx, sy, 1)
+  au, av = camera.thin_lens_offset(pix, d0, subdiv, sx, sy)
+  aperture[k, p] = au + av
+  jx, jy = camera._sample_offset(px, py, subdiv, sx, sy)
+  if subdiv <= 1:
+    jx += jitter[0]
+    jy += jitter[1]
+  raster[k, p] = wp.vec2(
+    wp.float32(px) + (wp.float32(sx) + jx) / wp.float32(subdiv), wp.float32(py) + (wp.float32(sy) + jy) / wp.float32(subdiv)
+  )
+  pix.lens_key = wp.uint32(k + 1)
+  bu, bv = camera.thin_lens_offset(pix, d1, subdiv, sx, sy)
+  _d0, l0 = camera.focus_at_aperture(pix, d0, o0, au, av)
+  _d1, l1 = camera.focus_at_aperture(pix, d1, o1, bu, bv)
+  pix.lens.aperture_radius = 0.0
+  old_spread, _old_width = _cone(cams, wp.static(CAM_PINHOLE), pix, subdiv, sx, sy)
+  negative[k, p] = wp.vec2(old_spread, wp.length(l1 - l0))
+
+
+@pytest.mark.parametrize("subdiv,jitter", [(1, (0.0, 0.0)), (1, (0.19, -0.22)), (3, (-0.22, 0.16))])
+def test_keyed_cone_reuses_aperture_at_the_actual_raster_sample(subdiv, jitter):
+  shape = (17, _PIXELS)
+  got, directions, aperture, raster, bad = _launch(
+    _sample_cones,
+    shape,
+    [subdiv, int(ProjectionType.PERSPECTIVE), wp.vec2(*jitter)],
+    [_zeros(shape, wp.vec2), _zeros(shape, wp.vec3), _zeros(shape, wp.vec3), _zeros(shape, wp.vec2), _zeros(shape, wp.vec2)],
+  )
+  focal_xy = (raster.astype(np.float64) - 32) * [1.0, -1.0] * (4.5 * math.tan(math.radians(20)) / 32)
+  p0 = np.concatenate([focal_xy, np.full((*focal_xy.shape[:2], 1), -4.5)], axis=-1)
+  p1 = p0.copy()
+  p1[..., 0] += 4.5 * math.tan(math.radians(20)) / 32
+  d0, d1 = p0 - aperture, p1 - aperture
+  d0 /= np.linalg.norm(d0, axis=-1, keepdims=True)
+  d1 /= np.linalg.norm(d1, axis=-1, keepdims=True)
+  spread = np.linalg.norm(d1 - d0, axis=-1)
+  np.testing.assert_allclose(directions, d0, rtol=0.0, atol=1e-6)
+  np.testing.assert_allclose(got[1:, :, 0], spread[1:], rtol=0.0, atol=1e-6)
+  np.testing.assert_array_equal(got[:, :, 1], 0.0)
+  np.testing.assert_array_equal(got[0, :, 0], bad[0, :, 0])
+  assert np.max(np.abs(got[1:, :, 0] - bad[1:, :, 0])) > 1e-5
+  assert bad[1:, :, 1].max() > 1e-5
+
+
+def test_orthographic_cone_keeps_the_pixel_width_through_an_aperture():
+  shape = (17, _PIXELS)
+  got, *_ = _launch(
+    _sample_cones,
+    shape,
+    [3, int(ProjectionType.ORTHOGRAPHIC), wp.vec2(0.0)],
+    [_zeros(shape, wp.vec2), _zeros(shape, wp.vec3), _zeros(shape, wp.vec3), _zeros(shape, wp.vec2), _zeros(shape, wp.vec2)],
+  )
+  np.testing.assert_array_equal(got[:, :, 0], 0.0)
+  np.testing.assert_allclose(got[:, :, 1], 2.0 / 64, rtol=0.0, atol=1e-6)

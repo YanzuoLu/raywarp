@@ -2482,12 +2482,15 @@ def make_camera_dispatch():
     # In:
     cam_model: int,
     pix: camera.Pixel,
+    subdiv: wp.int32,
+    sx: wp.int32,
+    sy: wp.int32,
   ) -> tuple[float, float]:
-    """Runtime camera-model pixel cone dispatch."""
+    """Runtime camera-model pixel cone about the same sample as the primary ray."""
     if cam_model == wp.static(CAM_PINHOLE):
-      return pinhole_cone(cams, pix)
+      return pinhole_cone(cams, pix, subdiv, sx, sy)
     if cam_model == wp.static(CAM_DISTORTION):
-      return dist_cone(cams, pix)
+      return dist_cone(cams, pix, subdiv, sx, sy)
     return bundle_cone_fn(cams, pix)
 
   return eval_primary_ray, eval_pixel_cone
