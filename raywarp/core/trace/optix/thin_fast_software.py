@@ -58,7 +58,7 @@ from raywarp.core.trace import frame_structs
 from raywarp.core.trace.accel import packed
 from raywarp.core.trace.optix.legacy_scratch import (
   DEFAULT_LEGACY_ARENA_BYTES,
-  DEFAULT_LEGACY_LANES,
+  MAX_DEVICE_ROWS,
   ScratchLayout,
   ScratchPlan,
   ScratchTable,
@@ -283,7 +283,9 @@ def make_sw_fast_pbr(
 def _inline_scratch_plan(
   total: int, spp2: int, rows: int, *, resolve: bool, coat: bool, panels: bool, available: int | None
 ) -> ScratchPlan:
-  """Plan the exact SoA reflection columns and per-sample HDR/coverage storage."""
+  """Plan the exact SoA reflection columns and per-sample HDR/coverage storage of the widest block
+  of the `total` sample threads: bounded by the bytes and the device's 32-bit rows, not a fixed
+  lane count, so a frame whose columns fit is one block."""
   tables: list[ScratchTable] = []
   if resolve:
     tables.append(ScratchTable("samples", "root", 16))
@@ -303,7 +305,7 @@ def _inline_scratch_plan(
     return plan_legacy_scratch(
       ScratchLayout("software inline", "reflection" if rows else "samples", total, total, tuple(tables),
                     samples_per_pixel=spp2, reflections_per_root=rows),
-      lane_cap=DEFAULT_LEGACY_LANES, arena_bytes=DEFAULT_LEGACY_ARENA_BYTES, available_bytes=available,
+      lane_cap=MAX_DEVICE_ROWS, arena_bytes=DEFAULT_LEGACY_ARENA_BYTES, available_bytes=available, whole=True,
     )
 
   result = plan()
@@ -311,6 +313,25 @@ def _inline_scratch_plan(
     tables.append(ScratchTable("partial_pixel", "fixed", 16))
     result = plan()
   return result
+
+
+def _inline_block(total: int, spp2: int, group: int, widest: int) -> tuple[int, int]:
+  """(block width, linear samples flag) for `total` sample threads whose widest fitting block is
+  `widest`: the whole frame when it fits, else the fewest blocks of whole `group`s of samples
+  aligned to the thread blocks, each as narrow as that count allows; a width below one such unit
+  keeps whole groups, then whole pixels (linear samples), as it is."""
+  chunk = widest
+  linear = int(spp2 > 1 and chunk < group)
+  if linear == 0 and chunk < total:
+    block = math.lcm(group, SW_FAST_BLOCK_DIM)
+    chunk = (chunk // block * block) or (chunk // group * group) or chunk
+    if chunk % block == 0:
+      blocks = -(-total // chunk)
+      per_block = -(-total // blocks)
+      chunk = min(chunk, -(-per_block // block) * block)
+  if linear != 0 and chunk >= spp2:
+    chunk -= chunk % spp2
+  return chunk, linear
 
 
 def sw_fast_kernels_for_mode(
@@ -924,14 +945,8 @@ class SoftwareInlineFastRenderer:
     plan = _inline_scratch_plan(
       sample_threads, spp2, rows, resolve=resolve, coat=coated, panels=panels, available=self.available_bytes,
     )
-    chunk = plan.roots
     group = spp2 * (32 if disp.single_cam != 0 else 1)
-    disp.linear_samples = int(spp2 > 1 and chunk < group)
-    if disp.linear_samples == 0 and chunk < sample_threads:
-      block = math.lcm(group, SW_FAST_BLOCK_DIM)
-      chunk = (chunk // block * block) or (chunk // group * group) or chunk
-    if disp.linear_samples != 0 and chunk >= spp2:
-      chunk -= chunk % spp2
+    chunk, disp.linear_samples = _inline_block(sample_threads, spp2, group, plan.roots)
     if rows:
       rq = self._ensure_refl_queue(chunk * rows, chunk if resolve else 0, clearcoat=coated, use_panels=panels)
       if self._fault is None:

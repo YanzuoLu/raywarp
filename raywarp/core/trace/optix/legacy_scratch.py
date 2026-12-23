@@ -9,7 +9,8 @@ from typing import Final, Literal
 DEFAULT_LEGACY_LANES: Final = 65_536
 DEFAULT_LEGACY_ARENA_BYTES: Final = 128 << 20
 _WORK_ALIGN: Final = 256
-_MAX_DEVICE_ROWS: Final = (1 << 31) - 1
+# The most rows (and threads of one launch) a device table indexes with a signed 32-bit integer.
+MAX_DEVICE_ROWS: Final = (1 << 31) - 1
 _MAX_GRAPH_BYTES: Final = 32 << 20
 
 type Axis = Literal[
@@ -111,12 +112,14 @@ def _max_fitting(high: int, fits: Callable[[int], bool]) -> int:
 
 
 def plan_legacy_scratch(  # noqa: C901 (whole batch, whole items, then ordered windows)
-  layout: ScratchLayout, *, lane_cap: int, arena_bytes: int, available_bytes: int | None
+  layout: ScratchLayout, *, lane_cap: int, arena_bytes: int, available_bytes: int | None, whole: bool = False
 ) -> ScratchPlan:
   """Plan a whole batch first, then ordered shadow windows if one root cannot fit.
 
   `arena_bytes` is a work-area target; `available_bytes` is a hard process remainder (None
   leaves it unconstrained). A single root's minimal working set may exceed the soft target.
+  A partial width is aligned down to 256 roots; with `whole`, a width covering every remaining
+  root is kept as it is (no extra block for an unaligned tail).
   All arithmetic is wide on the host; device counts and indices remain signed 32-bit.
   """
   max_width = min(layout.remaining, layout.requested, lane_cap)
@@ -172,12 +175,12 @@ def plan_legacy_scratch(  # noqa: C901 (whole batch, whole items, then ordered w
       (not soft or plan.arena_peak <= arena_bytes)
       and (available_bytes is None or plan.simultaneous_peak <= available_bytes)
       and 32 * plan.roots * layout.graph_registers <= _MAX_GRAPH_BYTES
-      and max(plan.capacities.values(), default=0) <= _MAX_DEVICE_ROWS
+      and max(plan.capacities.values(), default=0) <= MAX_DEVICE_ROWS
     )
 
   def pick_width(w: int, g: int, items: int, resumable: bool) -> int:
     q = _max_fitting(max_width, lambda q: admissible(measure(q, w, g, items, resumable)))
-    if q >= _WORK_ALIGN:
+    if q >= _WORK_ALIGN and not (whole and q >= layout.remaining):
       q -= q % _WORK_ALIGN
     return q
 

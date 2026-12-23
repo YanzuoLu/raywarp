@@ -6,6 +6,7 @@ import warp as wp
 from raywarp.core.trace.optix.device.thin_programs import thin_shadow_batch_from
 from raywarp.core.trace.optix.gi_rays import _GiScratch
 from raywarp.core.trace.optix.legacy_scratch import ScratchLayout, ScratchTable, plan_legacy_scratch
+from raywarp.core.trace.optix.thin_fast_software import _inline_block, _inline_scratch_plan
 
 
 def test_complete_batches_use_aligned_capacity_and_keep_small_tails() -> None:
@@ -100,3 +101,39 @@ def test_one_slot_area_view_does_not_enable_ordered_grid_or_optix_writes() -> No
   assert thin.weight.ptr == gs.sq.weight.ptr
   assert not hasattr(thin, "ordered")
   assert gs.ensure_area(1, 1, 1, ordered=True) is area
+
+
+def test_a_whole_request_that_fits_keeps_its_unaligned_tail_only_when_asked() -> None:
+  layout = ScratchLayout("inline", "samples", 1000, 1000, (ScratchTable("samples", "root", 16),))
+  assert plan_legacy_scratch(layout, lane_cap=1 << 20, arena_bytes=1 << 20, available_bytes=None).roots == 768
+  assert plan_legacy_scratch(layout, lane_cap=1 << 20, arena_bytes=1 << 20, available_bytes=None, whole=True).roots == 1000
+  # A partial width stays aligned.
+  assert plan_legacy_scratch(layout, lane_cap=1 << 20, arena_bytes=900 * 16, available_bytes=None, whole=True).roots == 768
+
+
+@pytest.mark.parametrize(
+  ("total", "rows", "resolve", "widest", "chunk"),
+  [
+    # One sample per pixel at 1280x720 and 640x480: plain reflections fit whole; nine and five
+    # glass rows per root are byte-bound and split into the fewest equal blocks.
+    (921_600, 1, False, 921_600, 921_600),
+    (307_200, 9, True, 151_808, 102_400),
+    (921_600, 5, True, 268_288, 230_400),
+  ],
+)
+def test_inline_blocks_are_as_few_then_as_narrow_as_the_bytes_allow(
+  total: int, rows: int, resolve: bool, widest: int, chunk: int
+) -> None:
+  plan = _inline_scratch_plan(total, 1, rows, resolve=resolve, coat=False, panels=False, available=None)
+  assert plan.roots == widest
+  assert plan.arena_peak <= 128 << 20
+  assert _inline_block(total, 1, 32, plan.roots) == (chunk, 0)
+
+
+def test_inline_block_keeps_partial_groups_and_pixels() -> None:
+  # Nine samples a pixel, one camera: groups of 288 samples, blocks of lcm(288, 256) = 2304.
+  assert _inline_block(9000, 9, 288, 9000) == (9000, 0)
+  assert _inline_block(9000, 9, 288, 5000) == (4608, 0)
+  assert _inline_block(9000, 9, 288, 2000) == (1728, 0)
+  # Below one group the samples run linearly in whole pixels.
+  assert _inline_block(9000, 9, 288, 100) == (99, 1)
