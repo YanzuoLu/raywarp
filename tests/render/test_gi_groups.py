@@ -222,19 +222,9 @@ def test_light_and_box_inputs() -> None:
   assert warm[0] / warm[2] > 2.0 * image[0].mean((0, 1))[0] / image[0].mean((0, 1))[2]
 
 
-def test_relit_tint_ignores_light_motion_below_the_probe_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_relit_tint_ignores_light_motion_below_the_probe_resolution() -> None:
   """A light that follows a body moves a little every step: below half a probe spacing the relit
   tint is not re-traced (`groups.POSITION_QUANTUM`); a move across a cell is."""
-  from raywarp.core.shade.gi.relight import Relight
-
-  changed: list[int] = []
-  original = Relight.track
-
-  def track(self: Relight, frame: object, dynamic: object) -> None:
-    original(self, frame, dynamic)  # pyrefly: ignore[bad-argument-type]  # the frame and mask as passed
-    changed.append(int(self.changed.numpy().sum()))
-
-  monkeypatch.setattr(Relight, "track", track)
   with _renderer(2, per_world=rw.PerWorld(light=["pos", "color"])) as r:
     color = r.per_world["light.color"].numpy()
     color[1] = (1.0, 0.4, 0.2)
@@ -249,16 +239,15 @@ def test_relit_tint_ignores_light_motion_below_the_probe_resolution(monkeypatch:
     centre = (np.floor(start / quantum) + 0.5) * quantum
     pos.assign(centre.astype(np.float32))
     _hdr(r)
-    changed.clear()
+    relights = vol.relight.relights.numpy().copy()
     for k in range(1, 4):
       pos.assign((centre + 0.02 * quantum * k).astype(np.float32))
       _hdr(r)
-    small = list(changed)
+      np.testing.assert_array_equal(vol.relight.relights.numpy() - relights, [0, 0])
     pos.assign((centre + quantum).astype(np.float32))
     _hdr(r)
     assert r.debug.gi_volume is vol
-  assert small == [0, 0, 0], small
-  assert changed[-1] == 2, changed
+    np.testing.assert_array_equal(vol.relight.relights.numpy() - relights, [1, 1])
 
 
 def test_one_world_light_written_in_place_updates_smoothly() -> None:
