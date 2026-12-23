@@ -154,7 +154,8 @@ def _warm_optix(dev: wp.Device, *, rich: bool) -> list[tuple[str, float]]:
 
 
 def _warm_software(dev: wp.Device, *, rich: bool) -> list[tuple[str, float]]:
-  """Compiles & caches the fixed inline fast software Warp kernels for `dev` in parallel."""
+  """Compiles & caches the fixed inline fast software Warp kernels for `dev` in parallel (a CUDA
+  device's context is acquired on this thread first)."""
   from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
 
   import warp as wp  # noqa: PLC0415
@@ -184,6 +185,11 @@ def _warm_software(dev: wp.Device, *, rich: bool) -> list[tuple[str, float]]:
     print(f"  {label:<18s} {elapsed:6.2f}s", flush=True)
     return (label, elapsed)
 
+  if dev.is_cuda:
+    # Warp acquires a device's primary context and makes its streams on the first read of its
+    # context, without a lock: compile threads that each read it first at once could corrupt the
+    # driver's state and abort the process. This thread reads it before any compile thread starts.
+    _ = dev.context
   workers = max(1, min(len(targets), process_cores()))
   with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="rw_warmup_sw") as pool:
     return list(pool.map(_compile_one, targets))
