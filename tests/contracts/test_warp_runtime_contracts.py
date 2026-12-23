@@ -195,7 +195,7 @@ def _user_kernel(
 
 
 def test_binding_module_kernels_are_not_compiled_without_permission(monkeypatch: pytest.MonkeyPatch) -> None:
-  features = SimpleNamespace(gi=False, culling=False, history=False, any_rgb=False, world_optics=False)
+  features = SimpleNamespace(gi=False, culling=False, history=False, any_rgb=False, world_optics=False, nlight=0)
   # Only metadata read by first_frame is needed; no renderer/device buffers are constructed.
   context = cast(
     FrameContext,
@@ -205,6 +205,7 @@ def test_binding_module_kernels_are_not_compiled_without_permission(monkeypatch:
       scene=SimpleNamespace(nlight=0, deformables=SimpleNamespace(count=0), binding=_Binding(), device="cpu"),
       settings=SimpleNamespace(
         performance=SimpleNamespace(rebuild_every=0),
+        lighting=SimpleNamespace(light_bvh="auto"),
         sensor=SimpleNamespace(color=lambda: False, depth="off"),
       ),
       layout=SimpleNamespace(per_world=np.zeros(1, bool), groups={}),
