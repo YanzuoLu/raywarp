@@ -982,7 +982,7 @@ def build_wavefront_structs(  # noqa: PLR0915 (populates all Wavefront frame str
   mats.mesh_facecolor = meshes.facecolor
   mats.mesh_color = meshes.color
   mats.material_alpha_cutoff = frame_structs.alpha_cutoffs(ctx, frame)
-  mats.material_uv_mapping, mats.mesh_uv_second = frame_structs._uv_mappings(ctx)
+  mats.material_uv_mapping, mats.mesh_uv_second = frame_structs._uv_mappings(ctx, graph_second=True)
   mats.mip_coverage = float(ctx.settings.surfaces.foliage_mip_coverage)
   mats.instance_optics = tables.optics
   mats.material_specular_anisotropy = frame.material_specular_anisotropy

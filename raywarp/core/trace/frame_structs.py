@@ -203,7 +203,7 @@ def materials(ctx: FrameContext, f: Frame) -> material.MaterialTables:
   mats.mesh_facecolor, mats.mesh_color = meshes.facecolor, meshes.color
   # The alpha test's tables (read through the carrier as an OptiX shaded build's `geo.cut`).
   mats.material_alpha_cutoff = alpha_cutoffs(ctx, f)
-  mats.material_uv_mapping, mats.mesh_uv_second = _uv_mappings(ctx)
+  mats.material_uv_mapping, mats.mesh_uv_second = _uv_mappings(ctx, graph_second=True)
   mats.mip_coverage = float(ctx.settings.surfaces.foliage_mip_coverage)
   mats.instance_optics = ctx.tables.optics
   mats.surface_ext = ctx.tables.surface_ext if ctx.tables.surface_ext is not None else ctx.tables.no_surface_ext
@@ -226,13 +226,15 @@ def _no_cutoffs(device: str, nmat: int) -> wp.array2d[float]:
   return wp.zeros((1, nmat), dtype=float, device=device)
 
 
-def _uv_mappings(ctx: FrameContext) -> tuple[wp.array[MaterialUvMapping, [int]], wp.array[wp.vec2i, [int]]]:
-  """(material UV mappings, second mesh UV sets) of the configuration's Features.live_material_uv,
-  else empty (an OptiX tier build compiles them in, read where its word has them:
-  `toggles.MAP_LIVE_UV`)."""
-  if not ctx.effective.live_material_uv:
-    return _no_uv_mappings(str(wp.get_device(ctx.scene.device)))
+def _uv_mappings(
+  ctx: FrameContext, *, graph_second: bool = False,
+) -> tuple[wp.array[MaterialUvMapping, [int]], wp.array[wp.vec2i, [int]]]:
+  """Material UV mappings and mesh UV1 addresses. Graph shading can read uploaded UV1 addresses
+  without enabling the live material selector (`toggles.MAP_LIVE_UV`)."""
   tables = ctx.scene.material_uv
+  if not ctx.effective.live_material_uv:
+    empty = _no_uv_mappings(str(wp.get_device(ctx.scene.device)))
+    return (empty[0], tables.mesh_second) if graph_second and ctx.scene.graph is not None and tables is not None else empty
   if tables is None:
     raise RuntimeError("Live material UV mappings were not prepared")
   return tables.material, tables.mesh_second
