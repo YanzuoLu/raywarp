@@ -115,10 +115,19 @@ class WarpModule(NamedTuple):
 
 def load(device: wp.DeviceLike, units: list[WarpModule], workers: int) -> tuple[int, int, float]:
   """Loads `units` on `device`, `workers` at a time, the bundled ones fetched first (each compiled
-  into Warp's kernel cache when missing): (loaded, 0, seconds), `nearby.Plan.create`'s shape."""
+  into Warp's kernel cache when missing): (loaded, 0, seconds), `nearby.Plan.create`'s shape. A CUDA
+  device's context is acquired on this thread before the loading threads start."""
   start = time.perf_counter()
+  if not units:
+    return 0, 0, time.perf_counter() - start
+  dev = wp.get_device(device)
+  if dev.is_cuda:
+    # Warp acquires a device's primary context and makes its streams on the first read of its
+    # context, without a lock: loading threads that each read it first at once could corrupt the
+    # driver's state and abort the process.
+    _ = dev.context
   with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="rw_module") as pool:
-    list(pool.map(lambda u: _load_module(device, u.module, u.block_dim), units))
+    list(pool.map(lambda u: _load_module(dev, u.module, u.block_dim), units))
   return len(units), 0, time.perf_counter() - start
 
 
