@@ -33,7 +33,7 @@ def tables(program: sg.GraphProgram, device: str = "cpu", textures: list[wp.Text
   t.tex_layout = wp.full(max(len(texs), 1), TEX_LAYOUT_IDENTITY, dtype=wp.int32, device=device)
   t.mesh_generated_adr = wp.empty(0, dtype=wp.int32, device=device)
   t.generated = wp.empty(0, dtype=wp.vec3, device=device)
-  t.has_bump = int(program.has_bump)
+  t.has_bump = int(any(program.has_bump(material) for material in range(program.nmaterial)))
   t.mesh_tangent_adr = wp.zeros(0, dtype=wp.vec2i, device=device)
   t.corner_tangent = wp.zeros(0, dtype=wp.vec4, device=device)
   t.mesh_object_normal_adr = wp.zeros(0, dtype=wp.int32, device=device)
