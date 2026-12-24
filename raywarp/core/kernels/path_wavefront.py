@@ -45,10 +45,11 @@ from raywarp.core.kernels.wf_common import (
 from raywarp.core.post.grading.transform import make_display
 from raywarp.core.shade.environment import background as background_lib
 from raywarp.core.shade.lights import punctual
-from raywarp.core.shade.materials import evaluate, graph
+from raywarp.core.shade.materials import brdf, evaluate, graph
 from raywarp.core.shade.materials.material import LayeredMaterials, Surface
 from raywarp.core.trace.accel import query
 from raywarp.core.trace.rays import camera
+from raywarp.scene.model.shader_graph import CODE_MODE, CODE_OP, CODE_PARAM, ROOT_CODE, ROOT_NCODE, Op
 
 # Wavefront state columns reused in this integrator. Slots move at compaction, root lanes do not.
 BOUNCE: Final = t.S_EVENT
@@ -454,6 +455,72 @@ def make_shadow(walk: query.ShadowWalk):
     return wp.cw_mul(visible, medium.attenuation(a + s, distance))
 
   return visibility
+
+
+def make_occlusion(any_hit: query.BodyAny):
+  """Writes the occlusion values the graph of the material a lane's ray hit reads (`Op.OCCLUSION`): the share of cosine
+  rays around the shading normal that no caster of shadow rays stops within the distance. A ray starts on the side of
+  the hit face it leaves to, so its own face never stops it."""
+  shading_point = graph.make_shading_point(t.WAVEFRONT_FEATURES)
+
+  @wp.func
+  @device_generic
+  def occlusion[G: SoftwareFields](
+    geo: G,
+    mats: LayeredMaterials,
+    cams: Cameras,
+    out: OutputArrays,
+    lay: t.TransportLayout,
+    work: t.TransportWork,
+    sampler: path_rng.Sampler,
+    k: int,
+  ):
+    b = lay.in_base
+    lane = t.get_i(lay, b, wp.static(t.S_LANE), k)
+    if lane < 0:
+      return
+    w = t.get_i(lay, b, wp.static(t.S_WORLD), k)
+    o = t.get_v(lay, b, wp.static(t.S_ORIGIN), k)
+    d = t.get_v(lay, b, wp.static(t.S_DIRECTION), k)
+    hit = decode_vis_hit_raw(geo, mats, load_vis_raw(work.cb.vis, k), w, o, d)
+    if hit.instance_id < 0:
+      return
+    root = graph.hit_material(geo, w, hit)
+    if not graph.has_graph(mats.graph, root):
+      return
+    start = mats.graph.roots[root, wp.static(ROOT_CODE)]
+    end = start + mats.graph.roots[root, wp.static(ROOT_NCODE)]
+    i = int(start)
+    while i < end and mats.graph.code[i, wp.static(CODE_OP)] != wp.static(int(Op.OCCLUSION)):
+      i += 1
+    if i == end:
+      return
+    p = o + d * hit.dist
+    camera_pixel = camera.pixel_at(cams, out, True, w, t.get_i(lay, b, wp.static(t.S_CAMERA), k), 0, 0)
+    n = shading_point(geo, mats, w, hit, p, d, 0.0, camera_pixel, 0).n
+    x, y = brdf.orthonormal_basis(n)
+    eps = ray_offset(p, offset_floor(geo, hit.instance_id))
+    key, sample, first = sample_state(lay, k)
+    values = wp.vec4(1.0)
+    while i < end:
+      if mats.graph.code[i, wp.static(CODE_OP)] == wp.static(int(Op.OCCLUSION)):
+        row = mats.graph.params[mats.graph.code[i, wp.static(CODE_PARAM)]]
+        rays = int(row[1])
+        free = int(0)
+        for j in range(rays):
+          u = path_rng.sample2(sampler, key, sample * rays + j, first + 10)
+          r = wp.sqrt(u[0])
+          phi = wp.static(2.0 * math.pi) * u[1]
+          z = wp.sqrt(wp.max(1.0 - u[0], 0.0)) * wp.where(row[2] > 0.0, -1.0, 1.0)
+          to = x * (r * wp.cos(phi)) + y * (r * wp.sin(phi)) + n * z
+          side = wp.where(wp.dot(hit.normal, to) > 0.0, 1.0, -1.0)
+          if not any_hit(geo, w, p + hit.normal * (side * eps), to, row[0], wp.static(SHADOW_RAY)):
+            free += 1
+        values[mats.graph.code[i, wp.static(CODE_MODE)] & 0xFFFF] = float(free) / float(rays)
+      i += 1
+    mats.graph_occlusion[graph.lane_of(wp.int64(lane), mats.graph_scratch)] = values
+
+  return occlusion
 
 
 class Kernels(NamedTuple):

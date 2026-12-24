@@ -82,11 +82,13 @@ from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.shader_graph import (
   BINDING_SEMANTIC,
   BINDING_TEXTURE,
+  CODE_OP,
   LEAF_COLUMNS,
   ROOT_LEAF,
   ROOT_NLEAF,
   Binding,
   GraphProgram,
+  Op,
 )
 from raywarp.scene.model.tables import MaterialExtras, Materials
 from raywarp.scene.model.types import (
@@ -807,6 +809,7 @@ class GraphArrays:
   registers: int
   leaves_max: int
   has_bump: bool
+  value_bump: bool
   optics: wp.array[float, [int, int]]
   leaf_affine_slot: wp.array[wp.vec2i, [int]]
   leaf_affine: wp.array[tex_affine, [int, int]]
@@ -903,6 +906,7 @@ def graph_arrays(
     registers=program.max_registers,
     leaves_max=program.max_leaves,
     has_bump=any(program.has_bump(m) for m in range(program.nmaterial)),
+    value_bump=bool(np.any(program.code[:, CODE_OP] == Op.BUMP_NORMAL)),
     optics=wp.array(np.zeros((0, LEAF_OPTIC_COLUMNS), np.float32) if optics is None else optics, dtype=float, device=device),
     leaf_affine_slot=wp.array(np.ascontiguousarray(slot_rows), dtype=wp.vec2i, device=device),
     leaf_affine=wp.array(

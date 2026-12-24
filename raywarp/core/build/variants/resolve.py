@@ -146,7 +146,10 @@ def resolve_features(
 ) -> Resolution:
   """The features and runtime parameters of `settings` for `caps` on `device` (ValueError for
   settings the scene or backend cannot honor: environment=True without maps, motion with
-  per-camera resolutions). `casters`: `shadow_casters` of the call's slots."""
+  per-camera resolutions, a graph reading occlusion without path tracing). `casters`: `shadow_casters` of the call's slots."""
+  graph = caps.scene.graph
+  if graph is not None and graph.program.reads_occlusion() and not settings.path.samples:
+    raise ValueError("a material graph reads ambient occlusion, which only path tracing computes (path.samples > 0)")
   effective = _resolve(settings, caps, per_world_decl, device, casters=casters)
   params = _params(settings, caps)
   params.rt = toggles.of(effective)
@@ -918,6 +921,7 @@ def _layers(
     # (outside the "layers" class, a base the scene maps: the "maps" class compiling the normal map
     # in must not turn a scene's own-normal coat into a layered one).
     "coat_normal": coat_map
+    or (shaded and coated and layers.coat_bound_normal)
     or (shaded and coated and surfaces["normal_map"] and layers.coat_own_normal and ("layers" in free or t.normal)),
     "coat_normal_map": coat_map,
     "layered_maps": shaded and maps and t.layered,

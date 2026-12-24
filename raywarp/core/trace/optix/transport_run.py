@@ -482,6 +482,7 @@ class TransportRunner:
     reals = words.view(wp.float32)
     geo, mats, lit, cams, env, out = structs
     k = path_wavefront.make_kernels()
+    reads_occlusion = mats.graph_occlusion.shape[0] > 0
 
     def step(first: int, count: int) -> None:
       wp.launch(transport.advance_block, dim=1, inputs=[self.error, 1], outputs=[work.ctl], device=dev)
@@ -492,6 +493,8 @@ class TransportRunner:
       for _ in range(SEGMENT):
         wp.launch(k.prep, dim=q, inputs=[words, reals, work, batch], device=dev)
         tracer.trace_closest_batch(ctx, frame, geo, cams, chunk, work.cb, max_count=q)
+        if reads_occlusion:
+          tracer.trace_path_occlusion(ctx, frame, (mats, cams, out), words, work, q, batch.opts.sampler)
         wp.launch(k.shade, dim=q, inputs=[geo, mats, lit, cams, env, out, words, reals, work, batch], device=dev)
         if ctx.settings.shadows.enabled:
           tracer.trace_path_shadow(ctx, frame, (mats, lit, cams, out), words, work, q, opts.transparent_max_bounces)

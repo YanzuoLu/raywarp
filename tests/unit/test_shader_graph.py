@@ -277,8 +277,8 @@ def test_leaf_and_volume_semantics_are_checked() -> None:
     b.leaf(0, {Binding.SIGMA_A: b.const(1.0)})
   with pytest.raises(GraphError, match="takes inputs"):
     b.node(Op.MATH, [b.const(1.0)], sub=0)
-  with pytest.raises(GraphError, match="only FLAT"):
-    b.image(b.node(Op.UV, []), texture=0, uv_set=0, projection=1)
+  with pytest.raises(GraphError, match="use FLAT or BOX"):
+    b.image(b.node(Op.UV, []), texture=0, uv_set=0, projection=2)
 
 
 # IMAGE bindings and relocation --------------------------------------------------------------------

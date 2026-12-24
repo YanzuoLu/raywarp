@@ -49,7 +49,8 @@ WORLD_ROWS: Final = frozenset(f.name for f in dataclasses.fields(Frame)) - _SHAR
 # (`Params.ambient`: added at camera and reflection hits only, the probes do not see it), and the
 # build word copies (`bits`, `bits2`: the serving build's, whose probe-relevant part the host key
 # holds, `probe_features`: a tier build and the settings' own bake alike), and the node graphs'
-# register scratch (`graph_scratch`: working memory, the graphs' tables are hashed).
+# register scratch and occlusion values (`graph_scratch`, `graph_occlusion`: working memory, the
+# graphs' tables are hashed).
 UNHASHED: Final = frozenset(
   {
     "group_root",
@@ -62,6 +63,7 @@ UNHASHED: Final = frozenset(
     "bits2",
     "extras",
     "graph_scratch",
+    "graph_occlusion",
     "source_rejected",  # A publication guard, not an input to a successful bake.
   }
 )

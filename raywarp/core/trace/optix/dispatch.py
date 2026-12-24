@@ -1003,6 +1003,7 @@ def build_wavefront_structs(  # noqa: PLR0915 (populates all Wavefront frame str
   mats.surface_ext = tables.surface_ext if tables.surface_ext is not None else tables.no_surface_ext
   mats.graph = frame_structs.graph_tables(ctx, frame)
   mats.graph_scratch = tables.graph_scratch
+  mats.graph_occlusion = tables.graph_occlusion
 
   lit = frame_structs.lights_struct(ctx, ctx.light_grid)
   toggles.store(lit, word & ~toggles.GEO_ALL)
