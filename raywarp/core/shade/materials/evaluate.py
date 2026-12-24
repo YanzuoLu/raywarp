@@ -336,6 +336,21 @@ def see_through(
 
 
 @wp.func
+def leaf_base_color(tables: GraphTables, worldid: int, row: int, inputs: BoundInputs, flags: int) -> wp.vec3:
+  if (inputs.bound & wp.static(BOUND_BASE_COLOR)) != 0:
+    return inputs.base_color
+  if (flags & wp.static(LEAF_RAW_BASE)) != 0 and row < tables.raw_base_color.shape[1]:
+    raw = batched(tables.raw_base_color, worldid, row)
+    return wp.vec3(raw[0], raw[1], raw[2])
+  table = tables.optics
+  return wp.vec3(
+    table[row, wp.static(int(LeafOptic.BASE_R))],
+    table[row, wp.static(int(LeafOptic.BASE_G))],
+    table[row, wp.static(int(LeafOptic.BASE_B))],
+  )
+
+
+@wp.func
 def resolve_optics(
   # Model:
   tables: GraphTables,
@@ -355,21 +370,12 @@ def resolve_optics(
   index, under a coupled coat (an OpenPBR coat of weight > 0) its base index."""
   table = tables.optics
   flags = int(table[row, wp.static(int(LeafOptic.FLAGS))])
-  base_color = wp.vec3(
-    table[row, wp.static(int(LeafOptic.BASE_R))],
-    table[row, wp.static(int(LeafOptic.BASE_G))],
-    table[row, wp.static(int(LeafOptic.BASE_B))],
-  )
+  base_color = leaf_base_color(tables, worldid, row, inputs, flags)
   alpha = float(0.0)
   dynamic = False
-  if (flags & wp.static(LEAF_RAW_BASE)) != 0 and row < tables.raw_base_color.shape[1]:
-    raw = batched(tables.raw_base_color, worldid, row)
-    base_color = wp.vec3(raw[0], raw[1], raw[2])
-    if raw_coverage(tables):
-      alpha = raw[3]
-      dynamic = True
-  if (inputs.bound & wp.static(BOUND_BASE_COLOR)) != 0:
-    base_color = inputs.base_color
+  if (flags & wp.static(LEAF_RAW_BASE)) != 0 and row < tables.raw_base_color.shape[1] and raw_coverage(tables):
+    alpha = batched(tables.raw_base_color, worldid, row)[3]
+    dynamic = True
   if (inputs.bound & wp.static(BOUND_ALPHA)) != 0:
     alpha = inputs.alpha
     dynamic = True
@@ -460,7 +466,9 @@ def _leaf_roughness(
 
 
 @specialize
-def make_leaf_hit(f: Features, *, native_coverage: bool = False):  # noqa: C901, PLR0915 (the hit's maps, colors and test)
+def make_leaf_hit(  # noqa: C901, PLR0915 (the hit's maps, colors and test)
+  f: Features, *, native_coverage: bool = False, cycles_tint: bool = False
+):
   """leaf_hit(geo, mats, worldid, hit, point, direction, footprint, base, inputs) -> Optics: the
   optics of a graph leaf of base material row `base` binding `inputs` at a hit (`mats`: a
   `LayeredMaterials`, its `graph`): `resolve_optics`' values times the hit's factors once, the
@@ -476,6 +484,8 @@ def make_leaf_hit(f: Features, *, native_coverage: bool = False):  # noqa: C901,
 
   With `native_coverage`, a fully transmissive native row without raw or bound inputs takes its
   unit tint from the world's derived color, including any folded texture and base weight.
+  With `cycles_tint`, use the evaluated BSDF base color rather than the legacy transmission
+  color. Absorption remains a separate segment term.
   Specialised on the shape types and texture features of `f`.
   """
   instance_types = f.shape_types
@@ -585,17 +595,20 @@ def make_leaf_hit(f: Features, *, native_coverage: bool = False):  # noqa: C901,
     color = wp.cw_mul(o.opaque, rgb) + o.through
     unit = o.tint
     flags = int(tables.optics[base, wp.static(int(LeafOptic.FLAGS))])
-    if wp.static(native_coverage):
-      if inputs.bound == 0 and (flags & wp.static(LEAF_RAW_BASE)) == 0 and o.transmission == 1.0 and not o.thin:
-        derived = batched(geo.material_base_color, worldid, base)
-        unit = wp.vec3(derived[0], derived[1], derived[2])
-        if not base_sampled and mats.material_tex_variation.shape[0] > 0 and mats.material_tex_affine.shape[0] > 0:
-          hue = batched(mats.material_tex_variation, worldid, base)[3]
-          affine_world = table_row(worldid, mats.material_tex_affine.shape[0])
-          if hue != 0.0 and mats.material_tex_affine[affine_world, base, wp.static(_ROLE_RGB)][1][3] != 0.0:
-            unit = maps.rotate_hue(unit, hue)
-    if (flags & wp.static(LEAF_BASE_TINT)) != 0:
-      unit = wp.cw_mul(unit, rgb)
+    if wp.static(cycles_tint):
+      unit = wp.cw_mul(leaf_base_color(tables, worldid, base, inputs, flags), rgb)
+    else:
+      if wp.static(native_coverage):
+        if inputs.bound == 0 and (flags & wp.static(LEAF_RAW_BASE)) == 0 and o.transmission == 1.0 and not o.thin:
+          derived = batched(geo.material_base_color, worldid, base)
+          unit = wp.vec3(derived[0], derived[1], derived[2])
+          if not base_sampled and mats.material_tex_variation.shape[0] > 0 and mats.material_tex_affine.shape[0] > 0:
+            hue = batched(mats.material_tex_variation, worldid, base)[3]
+            affine_world = table_row(worldid, mats.material_tex_affine.shape[0])
+            if hue != 0.0 and mats.material_tex_affine[affine_world, base, wp.static(_ROLE_RGB)][1][3] != 0.0:
+              unit = maps.rotate_hue(unit, hue)
+      if (flags & wp.static(LEAF_BASE_TINT)) != 0:
+        unit = wp.cw_mul(unit, rgb)
     cover = o.cover
     if (inputs.bound & wp.static(BOUND_ALPHA)) == 0:
       cover = cover * texel[3] * opacity
@@ -609,6 +622,8 @@ def make_leaf_hit(f: Features, *, native_coverage: bool = False):  # noqa: C901,
       elif not (shown[0] == 0.5 and shown[1] == 0.5 and shown[2] == 0.5 and shown[3] == 1.0):
         # MuJoCo: a geom's own rgba replaces the material's color, its texture still applies.
         color = wp.cw_mul(tint, rgb)
+        if wp.static(cycles_tint):
+          unit = color
         cover = shown[3] * wp.where((inputs.bound & wp.static(BOUND_ALPHA)) == 0, texel[3] * opacity, 1.0)
       if wp.static(vertex_colors):
         if gate(mats.bits, wp.static(toggles.CLASS_MATERIALS)) and field(geo.bits2, wp.static(toggles.MAT_VERTEX_COLORS)):

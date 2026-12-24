@@ -461,7 +461,7 @@ def make_kernels():
   generate = path_camera.make_path_camera()
   begin_hit = graph.make_begin_hit(t.WAVEFRONT_FEATURES)
   leaf_surface = graph.make_leaf_surface(t.WAVEFRONT_FEATURES)
-  leaf_hit = evaluate.make_leaf_hit(t.WAVEFRONT_FEATURES)
+  leaf_hit = evaluate.make_leaf_hit(t.WAVEFRONT_FEATURES, cycles_tint=True)
   background = background_lib.make_background(t.WAVEFRONT_FEATURES)
   factory = getattr(background_lib, "make_world_radiance", None)
   world_graph = factory(t.WAVEFRONT_FEATURES) if factory is not None else None
