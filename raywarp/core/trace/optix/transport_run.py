@@ -241,6 +241,7 @@ class TransportRunner:
     self._area_buffers: list[wp.array] = []
     self._path = path_wavefront.Batch()
     self._path_material_empty = wp.empty(0, dtype=wp.int32, device=device)
+    self._path_multiscatter_empty = wp.empty(0, dtype=wp.uint8, device=device)
     self._path_light_empty = wp.empty((0, 0), dtype=wp.int32, device=device)
     self._path_shape: tuple[int, int, int] | None = None
     self._path_filter: tuple[str, float] | None = None
@@ -418,12 +419,14 @@ class TransportRunner:
       table = self._path.opts.filter_table
     values = path_wavefront.Options()
     for field in path_wavefront.Options.vars:
-      if field not in {"filter_table", "closure_tables", "material_kind", "world_distribution", "light_visibility", "sampler"}:
+      if field not in {"filter_table", "closure_tables", "material_kind", "multiscatter", "world_distribution",
+                       "light_visibility", "sampler"}:
         setattr(values, field, getattr(opts, field))
     values.filter_table = table
     values.sampler = path_rng.configuration(opts.sampling_pattern, opts.samples, str(self.device))
     values.closure_tables = path_tables.device_tables(str(self.device))
     values.material_kind = ctx.scene.tables.get("material.surface_kind", self._path_material_empty)
+    values.multiscatter = ctx.scene.tables.get("material.specular_multiscatter", self._path_multiscatter_empty)
     values.world_distribution = ctx.scene.path_world if ctx.scene.path_world is not None else path_world.Distribution()
     values.light_visibility = ctx.scene.tables.get("light.ray_visibility", self._path_light_empty)
     self._path.opts = values

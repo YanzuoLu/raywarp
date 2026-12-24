@@ -696,6 +696,9 @@ def _upload[S](  # noqa: PLR0915  # assembles the upload's host and device table
   )
   cameras = _camera_slots(cams, device)
   slots = merged(_tables(shapes, tables, inst_mats, plans=plans, device=device), {**lit.slots, **cameras})
+  multiscatter = scene.materials.ext_specular_multiscatter
+  if not np.all(multiscatter):
+    slots["material.specular_multiscatter"] = wp.array(multiscatter, dtype=wp.uint8, device=device)
   report.count("gpu.textures", len({id(t) for t in pool.textures[1:]}))  # distinct GPU textures
   binding = binding_of(shapes.poses)
   segments = np.asarray(inst.segment, np.int32)[None]

@@ -188,6 +188,7 @@ def closure(
   min_alpha: float,
   table: wp.array1d[float],
   source_kind: int,
+  multiscatter: bool = True,
 ) -> Closure:
   c = Closure()
   c.kind = kind
@@ -332,7 +333,8 @@ def closure(
     fss = c.tint
   c.albedo = wp.cw_mul(c.weight, albedo)
   c.selection = mean(c.albedo)
-  c.weight = wp.cw_mul(c.weight, energy(table, c, rough, cosine, fss))
+  if multiscatter or kind == wp.static(COAT):
+    c.weight = wp.cw_mul(c.weight, energy(table, c, rough, cosine, fss))
   return c
 
 

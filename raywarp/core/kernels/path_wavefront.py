@@ -92,6 +92,7 @@ class Options:
   filter_table: wp.array1d[float]
   closure_tables: wp.array1d[float]
   material_kind: wp.array1d[int]
+  multiscatter: wp.array1d[wp.uint8]
   world_distribution: path_world.Distribution
   light_visibility: wp.array2d[int]
   sampler: path_rng.Sampler
@@ -634,6 +635,9 @@ def make_kernels():
     source_kind = wp.static(bsdf.SOURCE_PRINCIPLED)
     if l.row >= 0 and l.row < opts.material_kind.shape[0]:
       source_kind = opts.material_kind[l.row]
+    multiscatter = True
+    if l.row >= 0 and l.row < opts.multiscatter.shape[0]:
+      multiscatter = opts.multiscatter[l.row] != wp.uint8(0)
     n = l.normal
     surf = l.surf
     if kind == wp.static(bsdf.COAT) and wp.length_sq(surf.coat_normal) > 0.0:
@@ -653,6 +657,7 @@ def make_kernels():
       v.min_alpha,
       opts.closure_tables,
       source_kind,
+      multiscatter,
     )
 
   @wp.func(inline=False)
