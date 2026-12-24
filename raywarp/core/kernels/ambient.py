@@ -33,6 +33,7 @@ from raywarp.core.shade.environment import envmap
 from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.shade.materials import brdf, material
 from raywarp.core.shade.materials.material import Lobes, Surface
+from raywarp.scene.model.shader_graph import RAY_DIFFUSE, RAY_GLOSSY, RAY_REFLECTION, RAY_SINGULAR
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -170,6 +171,41 @@ def display_exposure[E: EnvFields](
 
 @wp.func
 @device_generic
+def diffuse_ibl[E: EnvFields](env: E, worldid: int, normal: wp.vec3) -> wp.vec3:
+  """E/pi of the diffuse-reflection query, or the native world's lighting map."""
+  if env.world_ray_maps.shape[0] == 0:
+    e, yaw, scale = kernel_structs.env_lookup(env, worldid)
+    return envmap.eval_sh9(env.env_sh, e, envmap.rotate_yaw(normal, -yaw)) * scale
+  rotated = envmap.rotate_yaw(normal, -batched1d(env.env_yaw, worldid))
+  sky = wp.vec3(0.0)
+  for basis in range(env.world_ray_maps.shape[0]):
+    e, scale = kernel_structs.env_ray_term(env, worldid, wp.static(RAY_DIFFUSE | RAY_REFLECTION), basis)
+    if e >= 0 and scale > 0.0:
+      sky += envmap.eval_sh9(env.env_sh, e, rotated) * scale
+  return sky
+
+
+@wp.func
+@device_generic
+def specular_ibl[E: EnvFields](
+  env: E, worldid: int, view: wp.vec3, normal: wp.vec3, alpha: float, roughness: float, spread: float,
+) -> wp.vec3:
+  """Prefiltered world radiance for a specular reflection, independently of diffuse IBL."""
+  if env.world_ray_maps.shape[0] == 0:
+    e, yaw, scale = kernel_structs.env_lookup(env, worldid)
+    return prefiltered_at(env, e, yaw, view, normal, alpha, roughness, spread) * scale
+  ray = wp.static(RAY_GLOSSY | RAY_REFLECTION) | wp.where(roughness == 0.0, wp.static(RAY_SINGULAR), 0)
+  yaw = batched1d(env.env_yaw, worldid)
+  sky = wp.vec3(0.0)
+  for basis in range(env.world_ray_maps.shape[0]):
+    e, scale = kernel_structs.env_ray_term(env, worldid, ray, basis)
+    if e >= 0 and scale > 0.0:
+      sky += prefiltered_at(env, e, yaw, view, normal, alpha, roughness, spread) * scale
+  return sky
+
+
+@wp.func
+@device_generic
 def open_sky[E: EnvFields](
   # Model:
   env: E,
@@ -189,8 +225,7 @@ def open_sky[E: EnvFields](
   fade = wp.min(gi.beyond(env.gi, point), 1.0) * wp.clamp(normal[2], 0.0, 1.0)
   if fade <= 0.0:
     return probes
-  e, yaw, scale = kernel_structs.env_lookup(env, worldid)
-  sky = envmap.eval_sh9(env.env_sh, e, envmap.rotate_yaw(normal, -yaw)) * scale
+  sky = diffuse_ibl(env, worldid, normal)
   return probes + (wp.vec4(sky[0], sky[1], sky[2], 1.0) - probes) * fade
 
 
@@ -236,8 +271,7 @@ def make_diffuse_ambient(f: Features):
           return fill, wp.vec3(probes[0], probes[1], probes[2]) * ao + user, probes, probes[3]
     if wp.static(env_lit):
       if gate(env.bits, wp.static(toggles.SETTING_ENV_LIT)) and on(rt.flags, wp.static(toggles.ENV_LIT)):
-        e, yaw, scale = kernel_structs.env_lookup(env, worldid)
-        sky = envmap.eval_sh9(env.env_sh, e, envmap.rotate_yaw(normal, -yaw)) * scale
+        sky = diffuse_ibl(env, worldid, normal)
         return fill, (fill + sky) * ao + user, probes, sky_seen
     return fill, fill * ao + user, probes, sky_seen
 
@@ -264,9 +298,8 @@ def gi_bounce_radiance[E: EnvFields](
   v_sky = probes[3]
   if v_sky <= 0.0:
     return raw
-  e, yaw, scale = kernel_structs.env_lookup(env, worldid)
-  sky_sh = envmap.eval_sh9(env.env_sh, e, envmap.rotate_yaw(normal, -yaw)) * scale
-  sky_down = envmap.eval_sh9(env.env_sh, e, wp.vec3(0.0, 0.0, -1.0)) * scale
+  sky_sh = diffuse_ibl(env, worldid, normal)
+  sky_down = diffuse_ibl(env, worldid, wp.vec3(0.0, 0.0, -1.0))
   f_up = 0.5 * (1.0 + wp.clamp(normal[2], -1.0, 1.0))
   f_down = 1.0 - f_up
   low_sky = wp.min(sky_sh, sky_down)
@@ -323,8 +356,7 @@ def make_lobe_ambient(f: Features):  # local probes + directional AO + env specu
     occlusion = specular_occlusion(nov, ao_micro * ao_macro, alpha)
     if wp.static(env_lit):
       if gate(env.bits, wp.static(toggles.SETTING_ENV_LIT)) and on(rt.flags, wp.static(toggles.ENV_LIT)):
-        e, yaw, scale = kernel_structs.env_lookup(env, worldid)
-        sky = prefiltered_at(env, e, yaw, view, normal, alpha, perceptual_roughness, spread) * scale
+        sky = specular_ibl(env, worldid, view, normal, alpha, perceptual_roughness, spread)
         if wp.static(gi_on):
           if gate(env.bits, wp.static(toggles.SETTING_GI)):
             if on(rt.flags, wp.static(toggles.GI)):

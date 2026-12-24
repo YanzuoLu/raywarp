@@ -195,6 +195,9 @@ class EnvironmentArrays:
   env_sh: wp.array2d[wp.vec3]
   env_scale: wp.array1d[float]
   env_id: wp.array1d[int]
+  # Optional authored world: map index by (strength basis, Light Path mask), shared by its replicas.
+  world_ray_maps: wp.array2d[int]
+  world_strengths: wp.array1d[float]
   env_intensity: wp.array1d[float]
   env_yaw: wp.array1d[float]
   # Per map: its sun cut out as a light (`EnvSuns`), drawn in the background
@@ -371,6 +374,8 @@ class EnvFields(Protocol):
   env_sh: wp.array2d[wp.vec3]
   env_scale: wp.array1d[float]
   env_id: wp.array1d[int]
+  world_ray_maps: wp.array2d[int]
+  world_strengths: wp.array1d[float]
   env_intensity: wp.array1d[float]
   env_yaw: wp.array1d[float]
   env_sun: wp.array1d[wp.vec4]
@@ -537,6 +542,16 @@ def env_lookup[E: EnvFields](
       return 0, batched1d(env.env_yaw, worldid), float(0.0)
     e = 0
   return e, batched1d(env.env_yaw, worldid), batched1d(env.env_intensity, worldid) * env.env_scale[e]
+
+
+@wp.func
+@device_generic
+def env_ray_term[E: EnvFields](env: E, worldid: int, ray_kind: int, basis: int) -> tuple[int, float]:
+  """Map row and radiance scale of one nonzero term of an authored World query."""
+  e = env.world_ray_maps[basis, ray_kind & (env.world_ray_maps.shape[1] - 1)]
+  if e < 0:
+    return e, float(0.0)
+  return e, env.world_strengths[basis] * batched1d(env.env_intensity, worldid) * env.env_scale[e]
 
 
 # Warp module options (`wp.set_module_options` / `wp.kernel(module_options=...)`).

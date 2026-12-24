@@ -76,6 +76,16 @@ import numpy.typing as npt
 I32: Final = np.dtype("<i4")
 F32: Final = np.dtype("<f4")
 
+# Light Path query bits. `ray_kind.flag` below gives the corresponding bit indices.
+RAY_CAMERA: Final = 1 << 0
+RAY_SHADOW: Final = 1 << 1
+RAY_DIFFUSE: Final = 1 << 2
+RAY_GLOSSY: Final = 1 << 3
+RAY_SINGULAR: Final = 1 << 4
+RAY_REFLECTION: Final = 1 << 5
+RAY_TRANSMISSION: Final = 1 << 6
+RAY_MASK: Final = (RAY_TRANSMISSION << 1) - 1
+
 
 class Op(enum.IntEnum):
   """Instruction op codes (`GraphProgram.code[:, CODE_OP]`)."""

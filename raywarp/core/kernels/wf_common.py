@@ -757,13 +757,13 @@ def layer_ray_kind(flags: int) -> int:
   if kind == wp.static(int(RayVisibility.SHADOW)):
     return wp.static(graph.RAY_SHADOW)
   if kind == wp.static(int(RayVisibility.DIFFUSE)):
-    return wp.static(graph.RAY_DIFFUSE)
+    return wp.static(graph.RAY_DIFFUSE | graph.RAY_REFLECTION)
   if kind == wp.static(int(RayVisibility.GLOSSY)) or kind == wp.static(int(RayVisibility.TRANSMISSION)):
     event = wp.where(
       kind == wp.static(int(RayVisibility.TRANSMISSION)), wp.static(graph.RAY_TRANSMISSION), wp.static(graph.RAY_REFLECTION)
     )
-    lobe = wp.where((flags & wp.static(LAYER_FLAG_ROUGH)) != 0, wp.static(graph.RAY_GLOSSY), wp.static(graph.RAY_SINGULAR))
-    return event | lobe
+    singular = wp.where((flags & wp.static(LAYER_FLAG_ROUGH)) != 0, 0, wp.static(graph.RAY_SINGULAR))
+    return event | wp.static(graph.RAY_GLOSSY) | singular
   return 0
 
 

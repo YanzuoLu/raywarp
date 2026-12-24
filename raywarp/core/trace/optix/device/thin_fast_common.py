@@ -14,7 +14,6 @@ import warp as wp
 
 from raywarp._base.warp_structs import struct_mirror
 from raywarp.core.kernels import ambient
-from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.output_layout import (
   OUT_DEPTH,
@@ -39,7 +38,6 @@ from raywarp.core.kernels.abi.structs import (
 from raywarp.core.kernels.abi.tables import batched, batched1d, table_row
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.generic import device_generic
-from raywarp.core.shade.environment import envmap
 from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.shade.gi import probes as gi_probes
 from raywarp.core.shade.gi.probes import RenderVolume, render_volume_from
@@ -251,6 +249,8 @@ class FastEnvironmentArrays:
   env_yaw: wp.array1d[float]
   env_sun: wp.array1d[wp.vec4]
   env_sun_radiance: wp.array1d[wp.vec3]
+  world_ray_maps: wp.array2d[int]
+  world_strengths: wp.array1d[float]
   view_exposure: wp.array1d[float]
   gi: RenderVolume
   params: FastParams
@@ -276,6 +276,8 @@ class RichEnvironmentArrays:
   env_yaw: wp.array1d[float]
   env_sun: wp.array1d[wp.vec4]
   env_sun_radiance: wp.array1d[wp.vec3]
+  world_ray_maps: wp.array2d[int]
+  world_strengths: wp.array1d[float]
   view_exposure: wp.array1d[float]
   gi: RenderVolume
   params: InlineParams
@@ -410,6 +412,8 @@ _ENV_CORE_FIELDS: Final[tuple[str, ...]] = (
   "env_yaw",
   "env_sun",
   "env_sun_radiance",
+  "world_ray_maps",
+  "world_strengths",
   "view_exposure",
   "bits",
   "bits2",
@@ -737,8 +741,7 @@ def diffuse_ambient[E: EnvFields](
       probes = ambient.open_sky(env, worldid, point, normal, probes)
     return fill, wp.vec3(probes[0], probes[1], probes[2]) * ao + user, probes, probes[3], q_gi
   if env_on:
-    e, yaw, scale = kernel_structs.env_lookup(env, worldid)
-    sky = envmap.eval_sh9(env.env_sh, e, envmap.rotate_yaw(normal, -yaw)) * scale
+    sky = ambient.diffuse_ibl(env, worldid, normal)
     return fill, (fill + sky) * ao + user, probes, float(1.0), q_gi
   return fill, fill * ao + user, probes, float(1.0), q_gi
 

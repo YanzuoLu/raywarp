@@ -21,7 +21,7 @@ from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.rays import GeometryFields
 from raywarp.core.kernels.abi.structs import EnvFields, EnvironmentArrays, Params, ParamsFields
-from raywarp.core.kernels.abi.tables import exposure_at
+from raywarp.core.kernels.abi.tables import batched1d, exposure_at
 from raywarp.core.kernels.ambient import horizon_fade
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.post.grading import color
@@ -30,6 +30,7 @@ from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials import material
 from raywarp.core.shade.materials.material import Lobes, MaterialTables, Surface
 from raywarp.core.shade.reflections import fade as refl_fade
+from raywarp.scene.model.shader_graph import RAY_DIFFUSE, RAY_REFLECTION
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -51,6 +52,20 @@ def env_lod(
 
 @wp.func
 @device_generic
+def world_env_radiance[E: EnvFields](env: E, worldid: int, direction: wp.vec3, spread: float, ray_kind: int) -> wp.vec3:
+  """World graph radiance: sum its static and sampled animated terms for one ray query."""
+  yaw = batched1d(env.env_yaw, worldid)
+  value = wp.vec3(0.0)
+  for basis in range(env.world_ray_maps.shape[0]):
+    e, scale = kernel_structs.env_ray_term(env, worldid, ray_kind, basis)
+    if e >= 0 and scale > 0.0:
+      rad = env.env_radiance[e]
+      value += envmap.sample_radiance(rad, direction, yaw, env_lod(rad, spread)) * scale
+  return value
+
+
+@wp.func
+@device_generic
 def env_radiance[E: EnvFields, P: ParamsFields](
   # Model:
   env: E,
@@ -61,7 +76,9 @@ def env_radiance[E: EnvFields, P: ParamsFields](
   spread: float,
 ) -> wp.vec3:
   """Environment radiance seen along `direction` by a ray cone of angular `spread` (the mip
-  level whose texels match the cone): the background of camera and probe rays."""
+  level whose texels match the cone) for diffuse and probe rays."""
+  if env.world_ray_maps.shape[0] > 0:
+    return world_env_radiance(env, worldid, direction, spread, wp.static(RAY_DIFFUSE | RAY_REFLECTION))
   e, yaw, scale = kernel_structs.env_lookup(env, worldid)
   rad = env.env_radiance[e]
   return envmap.sample_radiance(rad, direction, yaw, env_lod(rad, spread)) * scale

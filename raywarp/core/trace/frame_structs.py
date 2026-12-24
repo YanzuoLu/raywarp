@@ -381,6 +381,10 @@ def environment(ctx: FrameContext, f: Frame) -> kernel_structs.EnvironmentArrays
   env.env_sh = maps.sh
   env.env_scale = maps.scale
   env.env_id = f.env_id
+  authored = ctx.scene.environment
+  if authored.world_ray_maps is not None:
+    env.world_ray_maps = authored.world_ray_maps
+    env.world_strengths = authored.world_strengths
   env.env_intensity = f.env_intensity
   env.env_yaw = f.env_yaw
   env.env_sun, env.env_sun_radiance = ctx.tables.sun_discs
