@@ -151,6 +151,19 @@ def test_attributes_share_the_four_channels_of_a_corner():
   np.testing.assert_allclose(out[5, 0, 0], .4, atol=1e-6)
 
 
+def test_a_still_value_does_not_move_with_a_bump():
+  graph = sg.GraphBuilder()
+  moving = graph.node(sg.Op.ATTRIBUTE, [], sub=sg.ENUMS["attribute.kind"]["FLOAT"], output=2, params=[[3, 0, 0, 0]])
+  still = graph.still(moving)
+  total = graph.node(sg.Op.MATH, [moving, still, graph.const(0.0)], sub=sg.enum_value("math.operation", "ADD"))
+  assert graph.reads_still(total) and not graph.reads_still(moving)
+  p = graph_device.point()
+  p.attribute = wp.vec4(0., 0., 0., .3)
+  p.bump_attribute_dx = wp.vec4(0., 0., 0., .1)
+  out, _ = _values(graph, [graph.offset_sample(v, 1., 0.) for v in (moving, still, total)], [p])
+  np.testing.assert_allclose(out[:, 0, 0], (.4, .3, .7), atol=1e-6)
+
+
 def test_affine_places_a_point_in_the_space_of_another_object():
   graph = sg.GraphBuilder()
   matrix = np.array([[0., 2., 0., 1.], [-1., 0., 0., 3.], [0., 0., .5, -2.]])

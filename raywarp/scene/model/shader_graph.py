@@ -1323,6 +1323,7 @@ class _Node:
   image: tuple[int, int] | None  # (texture row, UV set) of an IMAGE node
   const: np.ndarray | None  # the value of a CONST node (float32 [4])
   source: Hashable = None  # what changes the param rows between frames (`GraphBuilder.variable`)
+  still: bool = False  # keeps its value at the offsets of a bump (`GraphBuilder.still`)
 
 
 @dataclasses.dataclass(slots=True)
@@ -1352,7 +1353,7 @@ class GraphBuilder:
   def _add(self, node: _Node) -> Value:
     """`node`, merged with an equal one."""
     key = (int(node.op), node.width, node.sub, node.output, node.option, node.inputs, node.params.tobytes(), node.image,
-           node.source)
+           node.source, node.still)
     index = self._keys.get(key)
     if index is None:
       index = len(self._nodes)
@@ -1432,6 +1433,22 @@ class GraphBuilder:
     folded = self._fold(node)
     return folded if folded is not None else self._add(node)
 
+  def still(self, value: Value) -> Value:
+    """`value`, a node, keeping its value at the offsets of a bump, as Blender's Color Attribute does."""
+    return self._add(dataclasses.replace(self._nodes[value.node], still=True))
+
+  def reads_still(self, value: Value) -> bool:
+    """Whether `value` depends on a `still` node. The renderer offsets every node of a HEIGHT binding,
+    so the bump of such a height is a value: `offset_sample` and a BUMP_NORMAL node."""
+    seen, stack = {value.node}, [value.node]
+    while stack:
+      node = self._nodes[stack.pop()]
+      if node.still:
+        return True
+      stack.extend(set(node.inputs) - seen)
+      seen.update(node.inputs)
+    return False
+
   def offset_sample(self, value: Value, dx: float, dy: float) -> Value:
     """The value at a Cycles bump offset, sharing its nodes that do not read shifted coordinates."""
     shifted = {Op.POSITION, Op.OBJECT, Op.GENERATED, Op.UV, Op.CAMERA, Op.CAMERA_DATA, Op.WINDOW, Op.ATTRIBUTE}
@@ -1441,7 +1458,9 @@ class GraphBuilder:
       if index in seen:
         return seen[index]
       node = self._nodes[index]
-      if node.op == Op.OFFSET_COORD:
+      if node.still:
+        out = Value(index, node.width)
+      elif node.op == Op.OFFSET_COORD:
         params = node.params.copy()
         params[1, :2] += (dx, dy)
         out = self.node(Op.OFFSET_COORD, (), output=node.output, params=params)
