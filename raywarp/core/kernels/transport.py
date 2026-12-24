@@ -1162,7 +1162,8 @@ def area_density(
       return planar
     return 1.0 / (r.g01 + r.g23)
   if al.shape == wp.static(area_lights.SHAPE_DISK):
-    return _plane_density(al.center, al.axis_x * al.radius, al.axis_y * al.radius, True, x, l)
+    radii = area_lights.disk_radii(al.half, al.radius)
+    return _plane_density(al.center, al.axis_x * radii[0], al.axis_y * radii[1], True, x, l)
   c, ax, ay = area_lights.facing_axes(al, x)
   return _plane_density(c, ax, ay, False, x, l)
 

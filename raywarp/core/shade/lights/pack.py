@@ -90,6 +90,9 @@ def area_radiance(
     if half[0] <= 0.0 or half[1] <= 0.0:
       return wp.vec3(0.0)
     area = 4.0 * half[0] * half[1]
+  elif shape == wp.static(area_lights.SHAPE_DISK):
+    radii = area_lights.disk_radii(half, r)
+    area = radii[0] * radii[1] * wp.pi
   elif shape == wp.static(area_lights.SHAPE_TUBE):
     if half[0] <= 0.0:
       return wp.vec3(0.0)
