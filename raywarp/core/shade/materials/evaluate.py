@@ -1026,7 +1026,9 @@ def make_eval_surface(f: Features, *, surface_ext: bool = True):
 
 
 @specialize
-def make_surface_at(f: Features, *, surface_ext: bool = True, graph_inputs: bool = False):  # noqa: C901, PLR0915 (one static branch and class gate per lobe / role)
+def make_surface_at(  # noqa: C901, PLR0915 (one static branch and class gate per lobe / role)
+  f: Features, *, surface_ext: bool = True, graph_inputs: bool = False, authored_normals: bool = False,
+):
   """surface_at(geo, mats, worldid, hit, point, direction, footprint, mat_id, rgba, own, inputs) ->
   (Surface, normal): the surface of a (non-deformable) hit shown with material row `mat_id` in
   color `rgba`, its shading bits the instance's where `own` (`shading_bits`), with the values
@@ -1039,7 +1041,9 @@ def make_surface_at(f: Features, *, surface_ext: bool = True, graph_inputs: bool
   has_mesh = _MESH in instance_types or _SDF in instance_types
   has_primitive = any(t not in (_MESH, _SDF, _FLEX) for t in instance_types)
   textures = f.textures
-  shape_normal = make_shape_normal(f, has_mesh=has_mesh, has_primitive=has_primitive, explicit=True)
+  shape_normal = make_shape_normal(
+    f, has_mesh=has_mesh, has_primitive=has_primitive, explicit=True, authored_normals=authored_normals,
+  )
   # The maps but the channels a graph leaf takes from its optics or bound inputs.
   apply_maps = make_apply_maps(f, has_mesh=has_mesh, has_primitive=has_primitive, leaf=True)
   finish_surface = make_finish_surface(f)

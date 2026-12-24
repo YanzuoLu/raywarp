@@ -2732,7 +2732,7 @@ def _bump_normal(
 # leaf_surface(geo, mats, worldid, hit, point, direction, footprint, mat_id, ordinal, ctx, lane,
 # scratch) -> (leaf row, base material row, weight, surface, shading normal).
 @specialize
-def make_leaf_surface(f: Features):
+def make_leaf_surface(f: Features, *, authored_normals: bool = False):
   """leaf_surface(geo, mats, worldid, hit, point, direction, footprint, mat_id, ordinal, ctx,
   lane, scratch) -> (leaf row, base material row, weight, Surface, shading normal): leaf `ordinal`
   of root material `mat_id` at a hit, `eval_graph` having run at `ctx` (`mats`: a
@@ -2741,7 +2741,7 @@ def make_leaf_surface(f: Features):
   (`bound_inputs`); a material without surface leaves is its own leaf (`graph_leaf`), shaded as
   `make_eval_surface(f)` shades it. The first seven arguments are `make_eval_surface(f)`'s.
   """
-  surface_at = evaluate.make_surface_at(f, graph_inputs=True)
+  surface_at = evaluate.make_surface_at(f, graph_inputs=True, authored_normals=authored_normals)
   pose = instance_pose(compact=f.compact_poses, bound=f.bound)
   flex = _FLEX in f.shape_types  # deformables (their hits: `FLEX_HIT`, no graph: `begin_hit`)
   flex_surface = evaluate.make_flex_surface(f)

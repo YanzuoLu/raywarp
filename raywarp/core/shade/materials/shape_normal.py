@@ -146,6 +146,19 @@ def make_smooth_normal(*, specular_aa: bool):
 
 @wp.func(inline=True)
 @device_generic
+def _authored_normals[M: MaterialTables](
+  mats: M, nadr: int, face_adr: int,
+) -> tuple[wp.vec3, wp.vec3, wp.vec3]:
+  tri = mats.mesh_facenormal[face_adr]
+  return (
+    unpack_unit_or_zero(mats.mesh_normal[nadr + tri[0]]),
+    unpack_unit_or_zero(mats.mesh_normal[nadr + tri[1]]),
+    unpack_unit_or_zero(mats.mesh_normal[nadr + tri[2]]),
+  )
+
+
+@wp.func(inline=True)
+@device_generic
 def _corner_normals[M: MaterialTables](
   # Model:
   mats: M,
@@ -159,10 +172,7 @@ def _corner_normals[M: MaterialTables](
 ) -> tuple[wp.vec3, wp.vec3, wp.vec3, wp.float32]:
   """(the hit triangle's three vertex normals in the mesh frame, viewer side (`vertex_normal`),
   the side the authored normals face)."""
-  tri = mats.mesh_facenormal[face_adr]
-  r0 = unpack_unit_or_zero(mats.mesh_normal[nadr + tri[0]])
-  r1 = unpack_unit_or_zero(mats.mesh_normal[nadr + tri[1]])
-  r2 = unpack_unit_or_zero(mats.mesh_normal[nadr + tri[2]])
+  r0, r1, r2 = _authored_normals(mats, nadr, face_adr)
   # The side the authored normals face: seen from behind (or wound against its
   # normals) a smooth mesh keeps its interpolated normals, turned to the viewer.
   side = wp.float32(1.0)
@@ -214,7 +224,9 @@ def primitive_curvature[G: GeometryFields](
 
 
 @specialize
-def make_shape_normal(f: Features, *, has_mesh: bool, has_primitive: bool, explicit: bool = False):
+def make_shape_normal(
+  f: Features, *, has_mesh: bool, has_primitive: bool, explicit: bool = False, authored_normals: bool = False,
+):
   """shape_normal(...) -> (surface, shading, side, lift, curvature): the shape's normal at a hit.
 
   `explicit`: shape_normal takes two more arguments, the material row `mat_id` and `own`, whose
@@ -277,9 +289,16 @@ def make_shape_normal(f: Features, *, has_mesh: bool, has_primitive: bool, expli
       if on_triangle:
         nadr = mats.mesh_adr[hit.mesh_id].normal
         if nadr >= 0:
-          shading, side, lift, curvature = smooth_normal(mats, hit, nadr, local_normal)
-          lift = lift * scale
-          curvature = curvature / scale
+          if wp.static(authored_normals):
+            face = mats.mesh_adr[hit.mesh_id].face + hit.face_id
+            n0, n1, n2 = _authored_normals(mats, nadr, face)
+            normal = n0 * hit.bary_u + n1 * hit.bary_v + n2 * (1.0 - hit.bary_u - hit.bary_v)
+            if wp.length_sq(normal) > 0.0:
+              shading = side * wp.normalize(normal)
+          else:
+            shading, side, lift, curvature = smooth_normal(mats, hit, nadr, local_normal)
+            lift = lift * scale
+            curvature = curvature / scale
     if wp.static(primitive_aa):
       if not is_mesh:
         curvature = primitive_curvature(geo, worldid, hit.instance_id, gtype, local_normal)
