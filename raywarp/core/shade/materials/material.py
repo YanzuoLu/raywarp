@@ -439,6 +439,8 @@ class LayeredMaterials:
   # empty in a scene without node graphs.
   graph: GraphTables
   graph_scratch: wp.array3d[wp.vec4]
+  # Each scratch lane's occlusion values (`Op.OCCLUSION`), empty where no graph reads one.
+  graph_occlusion: wp.array1d[wp.vec4]
 
 
 # A closed set: every callable receives the carrier selected by the same Features.

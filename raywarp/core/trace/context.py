@@ -129,6 +129,7 @@ class RendererTables:
     graph_scratch: the node graphs' register pages, (2, R, W) vec4 for the scene's peak register
       count R and W = `graph.lanes(R)` lanes (a launch reading them has at most W threads); (0, 0,
       0) without graphs.
+    graph_occlusion: (W,) each lane's occlusion values, no rows where no graph reads one.
   """
 
   shadow_transmit: wp.array[wp.vec3, [int]]
@@ -166,6 +167,7 @@ class RendererTables:
   no_diffuse_source: wp.array[wp.vec2, [int]]
   material_shading: wp.array[int, [int]]
   graph_scratch: wp.array[wp.vec4, [int, int, int]]
+  graph_occlusion: wp.array[wp.vec4, [int]]
   no_surface_ext: wp.array[SurfaceExt, [int, int]]
   mesh_used: np.ndarray[[int], np.dtype[np.bool_]] | None
   grading: Grading
@@ -308,6 +310,8 @@ class RendererTables:
       inst_shadow_link=isl_dev,
       linking_active=linking_active,
     )
+    graph_scratch = _graph_scratch(scene, device)
+    reads_occlusion = scene.graph is not None and scene.graph.program.reads_occlusion()
     return RendererTables(
       shadow_transmit=wp.zeros(n, dtype=wp.vec3, device=device),
       optics=wp.array(_optics_rows(scene.instance_optics, n), dtype=wp.vec4, device=device),
@@ -327,7 +331,8 @@ class RendererTables:
       dfg=ibl.dfg_texture(device),
       no_diffuse_source=wp.zeros(1, dtype=wp.vec2, device=device),
       material_shading=wp.array(scene.derive_inputs.shading, dtype=int, device=device),
-      graph_scratch=_graph_scratch(scene, device),
+      graph_scratch=graph_scratch,
+      graph_occlusion=wp.ones(graph_scratch.shape[2] if reads_occlusion else 0, dtype=wp.vec4, device=device),
       no_surface_ext=wp.zeros((0, 0), dtype=SurfaceExt, device=device),
       no_hfields=wp.zeros(0, dtype=wp.uint64, device=device),
       ray_floor=wp.array(ray_floors(scene.bound_radius, scene.init_pose.pos, types), dtype=float, device=device),

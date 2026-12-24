@@ -151,6 +151,7 @@ def families() -> list[Family]:
     Family(f"{thin}:_make_camera_stack_kernel", {**media, "alpha_cutout": (False,), "path": (True,)}),
     Family(f"{thin}:_make_ordered_shadow_kernel", media),
     Family(f"{thin}:_make_path_shadow_kernel", {"world_optics": BOOL}),
+    Family(f"{thin}:_make_path_occlusion_kernel", {"world_optics": BOOL}),
     Family(f"{thin}:_make_parentless_kernels", media),
     *_no_args("raywarp.core.kernels.transport", "make_advance_transport"),
     *_no_args("raywarp.core.kernels.path_wavefront", "make_kernels"),

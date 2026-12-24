@@ -283,6 +283,7 @@ def _layered(ctx: FrameContext, f: Frame) -> material.LayeredMaterials:
   mats.material_diffuse_source = tables.diffuse_source if tables.diffuse_source is not None else tables.no_diffuse_source
   mats.graph = graph_tables(ctx, f)
   mats.graph_scratch = tables.graph_scratch
+  mats.graph_occlusion = tables.graph_occlusion
   return mats
 
 

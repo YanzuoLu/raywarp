@@ -21,6 +21,7 @@ from tests.fixtures import graph_device
     (sg.Op.OBJECT_RANDOM, 0, 0, ()),
     (sg.Op.ATTRIBUTE, 3, 2, ((0, 0, 0, 0),)),
     (sg.Op.RAMP_TABLE, 0, 1, ((.5, .5, .5, .8),) * 257),
+    (sg.Op.OCCLUSION, 0, 0, ((.5, 16, 0, 0),)),
     (sg.Op.AFFINE, 0, 0, ((1, 0, 0, 2), (0, 1, 0, 3), (0, 0, 1, 4))),
   ],
 )
@@ -64,6 +65,29 @@ def test_sampler_values_follow_the_svm_arithmetic():
   np.testing.assert_allclose(by_semantic[sg.Binding.NORMAL][:3], (2., 0., 0.), atol=1e-6)
   value = by_semantic[sg.Binding.HEIGHT][0]
   assert 0. <= value <= 1. and value == by_semantic[sg.Binding.INPUT_NORMAL][0]
+
+
+def test_each_occlusion_of_a_material_reads_its_own_value():
+  graph = sg.GraphBuilder()
+  near, far, again = (graph.node(sg.Op.OCCLUSION, [], params=[(d, 16, 0, 0)]) for d in (.1, 1., .1))
+  assert again == near
+  program = graph.build(graph.leaf(0, {sg.Binding.ROUGHNESS: near, sg.Binding.METALNESS: far}))
+  program.check()
+  assert program.reads_occlusion()
+  p = graph_device.point()
+  p.occlusion = wp.vec4(.25, .75, 0., 0.)
+  regs = graph_device.run(program, [p])[0]
+  read = {int(semantic): regs[int(reg), 0] for semantic, reg, *_ in program.bindings}
+  first = {int(row[sg.CODE_DST]): row[sg.CODE_MODE] & 0xFFFF for row in program.code}
+  slots = [first[int(reg)] for _, reg, *_ in program.bindings]
+  assert sorted(slots) == [0, 1]
+  assert [read[int(s)] for s, *_ in program.bindings] == [(.25, .75)[slot] for slot in slots]
+  values = [graph.node(sg.Op.OCCLUSION, [], params=[(d, 8, 0, 0)]) for d in range(1, 6)]
+  total = values[0]
+  for value in values[1:]:
+    total = graph.node(sg.Op.MUL, [total, value])
+  with pytest.raises(sg.GraphError, match="occlusion values"):
+    graph.build(graph.leaf(0, {sg.Binding.ROUGHNESS: total}))
 
 
 def test_bump_value_can_feed_the_input_normal_of_another_bump():

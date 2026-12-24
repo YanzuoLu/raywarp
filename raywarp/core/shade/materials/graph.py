@@ -128,6 +128,7 @@ class ShadingPoint:
     projection: camera space -> NDC: x' = m00 x / z + m02, y' = m11 y / z + m12 (perspective, m33
       0) or x' = m00 x + m03, y' = m11 y + m13 (orthographic, m33 1).
     ray_kind: the `RAY_*` bits of the ray that hit.
+    occlusion: the material's occlusion values (`Op.OCCLUSION`; 1: nothing near).
   """
 
   position: wp.vec3
@@ -173,6 +174,7 @@ class ShadingPoint:
   world_to_camera: wp.mat44
   projection: wp.mat44
   ray_kind: wp.int32
+  occlusion: wp.vec4
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1894,6 +1896,7 @@ def source_point(
   origin = object_origin(tables, worldid, iid, pos, pose)
   inverse = wp.inverse(linear)
   sp.position = point
+  sp.occlusion = wp.vec4(1.0)
   sp.instance = iid
   sp.object_linear = linear
   sp.object_position = inverse @ (point - origin)
@@ -2305,6 +2308,8 @@ def run_code(tables: GraphTables, root: int, ctx: ShadingPoint, lane: int, scrat
       r = _camera_value(ctx.camera, out)
     elif op == wp.static(int(Op.BACKFACING)):
       r = wp.vec4(wp.where(wp.dot(ctx.ng, ctx.incoming) < 0.0, 1.0, 0.0), 0.0, 0.0, 0.0)
+    elif op == wp.static(int(Op.OCCLUSION)):
+      r = wp.vec4(ctx.occlusion[sub], 0.0, 0.0, 0.0)
     elif op == wp.static(int(Op.OBJECT_RANDOM)):
       if ctx.instance >= 0 and ctx.instance < tables.name_seed.shape[0]:
         r = wp.vec4(_to_float(hash_uint2(tables.name_seed[ctx.instance], wp.uint32(0))), 0.0, 0.0, 0.0)
@@ -3216,6 +3221,7 @@ def make_begin_hit(f: Features):
   `footprint` are `make_eval_surface(f)`'s; Camera and Window are the hit point's in render camera
   `camid` of the world as the frame places it, whatever ray reached it (no pixel's jitter or
   rolling shutter: Cycles' `tex_coord.h`); `ray_kind` is the `RAY_*` bits of the ray.
+  A ray other than a shadow ray reads the occlusion its pass wrote for the lane (`mats.graph_occlusion`).
   """
   shading_point = make_shading_point(f)
 
@@ -3245,6 +3251,8 @@ def make_begin_hit(f: Features):
     if has_graph(mats.graph, mat_id):
       cam = camera.pixel_at(cams, out, True, worldid, camid, 0, 0)
       ctx = shading_point(geo, mats, worldid, hit, point, direction, footprint, cam, ray_kind)
+      if lane < mats.graph_occlusion.shape[0] and (ray_kind & wp.static(RAY_SHADOW)) == 0:
+        ctx.occlusion = mats.graph_occlusion[lane]
       eval_graph(mats.graph, mat_id, ctx, lane, mats.graph_scratch)
     return mat_id, leaf_count(mats.graph, mat_id), ctx
 

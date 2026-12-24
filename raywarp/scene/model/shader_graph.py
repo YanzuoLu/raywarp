@@ -49,8 +49,9 @@ to [0, 1] (a flat axis reads 0.5), the default coordinate of the procedural text
 y up, z forward (Cycles' camera space); WINDOW the (x, y, 0) normalized device coordinates of the
 render camera, origin bottom-left; REFLECTION 2 (N.I) N - I; INCOMING I, the unit direction back
 to the viewer; NORMAL_MAP the Normal Map node's world normal on the viewer's side (sub: the space,
-its param row: tangent UV set, invert green, use original base). Mapping rotations are XYZ Euler
-radians. Colors are linear Rec.709, alpha unread by every op (an implicit vector / color conversion
+its param row: tangent UV set, invert green, use original base); OCCLUSION the unoccluded share of
+cosine rays around the shading normal, 1 for shadow rays and the world. Mapping rotations are XYZ
+Euler radians. Colors are linear Rec.709, alpha unread by every op (an implicit vector / color conversion
 is a plain copy). Emission bindings are radiance
 in the units of `Material.emission_color` x `emission_luminance` [nits]; volume coefficients are
 per metre; thin-film thickness is in micrometres.
@@ -138,6 +139,7 @@ class Op(enum.IntEnum):
   OFFSET_COORD = 74
   AFFINE = 75
   VECTOR_TRANSFORM = 76
+  OCCLUSION = 77
 
 
 class Binding(enum.IntEnum):
@@ -576,12 +578,17 @@ SIGNATURES: Final[Mapping[Op, Signature]] = {
   Op.VECTOR_TRANSFORM: Signature(
     (("Vector", 3),), _V3, sub="vector_transform.vector_type", enums=("vector_transform.space", "vector_transform.space")
   ),
+  # params: one row (distance, rays, 1 below the surface or 0 above it, 0). `GraphBuilder.build` writes the
+  # sub-operation: which of a material's `MAX_OCCLUSIONS` occlusion values the op reads.
+  Op.OCCLUSION: Signature((), (("AO", 1),), params=1),
 }
+# The different occlusion values one material can read.
+MAX_OCCLUSIONS: Final = 4
 # The ops that read the shading point (never folded, never moved).
 CONTEXT_OPS: Final = frozenset({
   Op.POSITION, Op.OBJECT, Op.GENERATED, Op.UV, Op.NORMAL, Op.CAMERA, Op.WINDOW, Op.REFLECTION, Op.INCOMING,
   Op.TANGENT, Op.RAY_KIND, Op.LAYER_WEIGHT, Op.FRESNEL, Op.IMAGE, Op.NORMAL_MAP, Op.CAMERA_DATA, Op.BACKFACING,
-  Op.OBJECT_RANDOM, Op.ATTRIBUTE, Op.BUMP_NORMAL, Op.OFFSET_COORD, Op.VECTOR_TRANSFORM,
+  Op.OBJECT_RANDOM, Op.ATTRIBUTE, Op.BUMP_NORMAL, Op.OFFSET_COORD, Op.VECTOR_TRANSFORM, Op.OCCLUSION,
 })  # fmt: skip
 # The procedural textures (not folded: a constant coordinate is rare and costs one evaluation).
 TEXTURE_OPS: Final = frozenset({Op.NOISE, Op.WAVE, Op.CHECKER, Op.GRADIENT, Op.VORONOI, Op.WHITE_NOISE, Op.BRICK})
@@ -788,6 +795,10 @@ class GraphProgram:
         known.pop(int(row[CODE_DST]), None)
     return out
 
+  def reads_occlusion(self) -> bool:
+    """Whether any root reads the occlusion around its shading point."""
+    return bool(np.any(self.code[:, CODE_OP] == Op.OCCLUSION))
+
   def reads_uv(self, uv_set: int) -> bool:
     """Whether any root reads UV set `uv_set` (a UV input or an IMAGE's own coordinates)."""
     uv = self.code[:, CODE_OP] == Op.UV
@@ -984,8 +995,10 @@ class GraphProgram:
           raise GraphError(f"{here}: {Op(op).name} sub-operation {sub} has no output socket {output}")
         if sig.sub is not None:
           enum_name(sig.sub, sub)
-        elif op != Op.UV and sub != 0:
+        elif op not in (Op.UV, Op.OCCLUSION) and sub != 0:
           raise GraphError(f"{here}: {Op(op).name} takes no sub-operation, has {sub}")
+        if op == Op.OCCLUSION and sub >= MAX_OCCLUSIONS:
+          raise GraphError(f"{here}: occlusion value {sub} (at most {MAX_OCCLUSIONS})")
         if op == Op.UV and sub not in (0, 1):
           raise GraphError(f"{here}: UV set {sub} (0 or 1)")
         if op == Op.IMAGE:
@@ -1616,9 +1629,14 @@ class GraphBuilder:
     bindings: list[list[int]] = []
     image_bind: dict[int, int] = {}
     nparam = 0
+    occlusions = 0
     for pos, n in enumerate(order):
       node = self._nodes[n]
-      p0, npr = nparam, len(node.params)
+      p0, npr, sub = nparam, len(node.params), node.sub
+      if node.op == Op.OCCLUSION:
+        if occlusions == MAX_OCCLUSIONS:
+          raise GraphError(f"a material reads at most {MAX_OCCLUSIONS} different occlusion values")
+        sub, occlusions = occlusions, occlusions + 1
       if node.op == Op.IMAGE:
         assert node.image is not None
         image_bind[n] = len(bindings)
@@ -1629,7 +1647,7 @@ class GraphBuilder:
         if node.option & OPTION_VARIABLE:
           self.variables.append((node.source, range(nparam, nparam + npr)))
         nparam += npr
-      code[pos] = [node.op, node.width, reg[n], len(args), len(node.inputs), p0, npr, mode(node.sub, node.output, node.option)]
+      code[pos] = [node.op, node.width, reg[n], len(args), len(node.inputs), p0, npr, mode(sub, node.output, node.option)]
       args.extend(reg[i] for i in node.inputs)
     leaves = np.zeros((len(leaf_rows), LEAF_COLUMNS), I32)
     for j, (mat, binds, wnode) in enumerate(leaf_rows):

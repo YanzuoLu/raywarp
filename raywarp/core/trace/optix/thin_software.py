@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Final, final
 import warp as wp
 
 from raywarp._base.types import RenderOrder, ShapeType
-from raywarp.core.kernels import ambient, first_hit, lighting, path_wavefront, transport
+from raywarp.core.kernels import ambient, first_hit, lighting, path_rng, path_wavefront, transport
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import PLANES_SOME
@@ -1054,6 +1054,25 @@ def _make_path_shadow_kernel(world_optics: bool) -> wp.Kernel:
 
 
 @functools.cache
+def _make_path_occlusion_kernel(world_optics: bool) -> wp.Kernel:
+  _, any_hit = query.make_trace(types=_ALL_SHAPE_TYPES, trees=_UNIVERSAL_TREES, cull_backfaces=False,
+                                two_sided=False, ordered=False, bound=_UNIVERSAL_BOUND, world_optics=world_optics)
+  occlusion = path_wavefront.make_occlusion(any_hit)
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, module_options=_sw_module_options())
+  @concrete(geo=_LIVE_SW_GEO)
+  def trace_path_occlusion(
+    geo: SoftwareGeometry, mats: LayeredMaterials, cams: Cameras, out: OutputArrays,
+    words: wp.array1d[int], reals: wp.array1d[float], work: transport.TransportWork, sampler: path_rng.Sampler,
+  ):
+    k = wp.tid()
+    if k < work.ctl[wp.static(transport.CTL_ACTIVE)]:
+      occlusion(geo, mats, cams, out, transport.layout_of(words, reals, work.ctl), work, sampler, k)
+
+  return trace_path_occlusion
+
+
+@functools.cache
 def _make_parentless_kernels(  # noqa: PLR0915 (the start's stacks, their walks, the merge)
   alpha_cutout: bool, world_optics: bool = False, graphs: bool = False
 ) -> tuple[wp.Kernel, wp.Kernel]:
@@ -1581,6 +1600,16 @@ class SoftwareThinTracer:
     geo = self._sw_geo(ctx, frame, bake=False, cull=False)
     mats, lit, cams, out = structs
     wp.launch(k, dim=lanes, inputs=[geo, mats, lit, cams, out, words, words.view(wp.float32), work, limit],
+              block_dim=SW_THIN_BLOCK_DIM, device=self.device)
+
+  def trace_path_occlusion(
+    self, ctx: FrameContext, frame: Frame, structs: tuple[LayeredMaterials, Cameras, OutputArrays],
+    words: wp.array, work: transport.TransportWork, lanes: int, sampler: path_rng.Sampler,
+  ) -> None:
+    """The occlusion values the graphs read at the hits of the closest batch just traced."""
+    k = _make_path_occlusion_kernel(ctx.effective.world_optics)
+    geo = self._sw_geo(ctx, frame, bake=False, cull=False)
+    wp.launch(k, dim=lanes, inputs=[geo, *structs, words, words.view(wp.float32), work, sampler],
               block_dim=SW_THIN_BLOCK_DIM, device=self.device)
 
   def trace_parentless(

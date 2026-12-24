@@ -79,6 +79,7 @@ def _world_map(
   ctx = graph.ShadingPoint()
   ctx.ray_kind = masks[pixel // area]
   ctx.position = direction
+  ctx.occlusion = wp.vec4(1.0)
   ctx.object_position = direction
   ctx.generated = direction
   ctx.n = -direction

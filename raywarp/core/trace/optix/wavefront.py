@@ -2119,6 +2119,8 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
     path.append(thin_software._make_closest_kernel(ctx.features.alpha_cutout, eff.world_optics))  # noqa: SLF001
     if ctx.settings.shadows.enabled:
       path.append(thin_software._make_path_shadow_kernel(eff.world_optics))  # noqa: SLF001
+    if ctx.scene.graph is not None and ctx.scene.graph.program.reads_occlusion():
+      path.append(thin_software._make_path_occlusion_kernel(eff.world_optics))  # noqa: SLF001
     if ctx.scene.media is not None and ctx.scene.media.shells.count > 0:
       path.append(thin_software._make_camera_stack_kernel(False, eff.world_optics, graph_shadows(ctx), True))  # noqa: SLF001
     output = ctx.buffers.struct(ctx.output_tables())
