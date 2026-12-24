@@ -37,7 +37,7 @@ from raywarp.core.pipeline.derive.materials import material_values
 from raywarp.core.pipeline.upload.chords import closed_instances, mean_chords
 from raywarp.scene.model.medium import Medium
 from raywarp.scene.model.scene import Scene
-from raywarp.scene.model.shader_graph import LEAF_MATERIAL, ROOT_NLEAF, ROOT_VOLUME, VOLUME_SEMANTICS, Binding, may_be_nonzero
+from raywarp.scene.model.shader_graph import LEAF_MATERIAL, ROOT_NLEAF, ROOT_VOLUME, Binding, may_be_nonzero
 from raywarp.scene.model.tables import MaterialExtras, Materials
 from raywarp.scene.model.types import AlphaMode, Column, InstanceKind, MaterialFlags, Rows
 
@@ -46,6 +46,8 @@ from raywarp.scene.model.types import AlphaMode, Column, InstanceKind, MaterialF
 _MIN_TRANSMISSION: Final = 1.0e-4
 # The transmission weight from which a solid material is glass (refraction, Beer-Lambert).
 _FULL_TRANSMISSION: Final = 0.999
+# The least coefficient [1/m] of a graph's volume that changes between frames.
+_FAINT: Final = 1.0e-12
 
 
 # (n, OPTICS_ROWS, 4) optics rows of n instances.
@@ -193,8 +195,9 @@ def graph_volumes(scene: Scene) -> dict[int, Medium]:
   """Per material whose graph has a volume, the medium of the volume's constant per-metre
   coefficients (SIGMA_A, SIGMA_S, G, VOLUME_EMISSION): the medium inside its instances, entered
   through its leaves that can be solids (`solid_leaves`, each with its own index) or, without
-  leaves, through its own solid surface. A volume with a coefficient the graph does not hold
-  constant is left out (the input check refuses its use: `graph_inputs.resolve_inputs`).
+  leaves, through its own solid surface. A coefficient that changes between frames has the value of
+  the graph's params (`media.write_graph_volumes` gives it the next one). A volume with a coefficient
+  that varies in space is left out (the input check refuses its use: `graph_inputs.resolve_inputs`).
 
   Raises:
     ValueError: for a coefficient out of range (`Medium`), or a volume without leaves on a material
@@ -208,13 +211,17 @@ def graph_volumes(scene: Scene) -> dict[int, Medium]:
   for r in range(len(scene.materials)):
     if not graph.has_graph(r) or graph.roots[r, ROOT_VOLUME] < 0:
       continue
-    known = graph.known_values(r)
-    row = int(graph.roots[r, ROOT_VOLUME])
-    sigma_a, sigma_s, g, emission = (graph.binding_value(known, row + k) for k in range(len(VOLUME_SEMANTICS)))
-    if sigma_a is None or sigma_s is None or emission is None:
+    rows = graph.volume_rows(r)
+    if not {Binding.SIGMA_A, Binding.SIGMA_S, Binding.VOLUME_EMISSION} <= rows.keys():
       continue
-    if g is None:
-      g = np.zeros(1)  # shapes no scattering: the input check refuses it beside any
+    values = {}
+    for semantic, (row, varies) in rows.items():
+      values[semantic] = graph.params[row]
+      if varies and semantic is not Binding.G:
+        # The medium is there from the start, also where its first frame is empty.
+        values[semantic] = np.maximum(values[semantic], _FAINT)
+    sigma_a, sigma_s, emission = (values[s] for s in (Binding.SIGMA_A, Binding.SIGMA_S, Binding.VOLUME_EMISSION))
+    g = values.get(Binding.G, np.zeros(1))  # shapes no scattering: the input check refuses it beside any
     where = f"material {r} {scene.materials.names[r]!r}"
     if graph.roots[r, ROOT_NLEAF] == 0 and not own[r]:
       raise ValueError(

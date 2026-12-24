@@ -44,6 +44,7 @@ from raywarp.core.pipeline.gpu_scene.writable import Geometry, WritableAsset, ba
 from raywarp.core.pipeline.upload.optics import graph_volumes, solid_leaves, solid_materials
 from raywarp.scene.model.medium import Medium, openpbr_medium
 from raywarp.scene.model.scene import Scene
+from raywarp.scene.model.shader_graph import ROOT_VOLUME, Binding, GraphProgram
 from raywarp.scene.model.types import Column, InstanceKind, Rows
 
 # Welding tolerance of shell vertices, relative to the object's extent.
@@ -550,6 +551,27 @@ class SceneMedia:
     if all(np.array_equal(getattr(shells, f.name), getattr(self.shells, f.name)) for f in dataclasses.fields(shells)):
       return self
     return dataclasses.replace(self, shells=shells, shell_table=device_shells(shells, device))
+
+  def write_graph_volumes(self, graph: GraphProgram, params: Rows[np.float32, 4]) -> None:
+    """Gives the volumes of `graph` that change between frames their coefficients in `params`, the
+    param rows of a frame."""
+    rows, table = self.rows, self.table
+    columns = {
+      Binding.SIGMA_A: (rows.sigma_a, table.sigma_a),
+      Binding.SIGMA_S: (rows.sigma_s, table.sigma_s),
+      Binding.G: (rows.g, table.g),
+      Binding.VOLUME_EMISSION: (rows.emission, table.emission),
+    }
+    written = set()
+    for material in np.flatnonzero(graph.roots[:, ROOT_VOLUME] >= 0):
+      for semantic, (row, varies) in graph.volume_rows(int(material)).items():
+        if varies:
+          host = columns[semantic][0]
+          host[material] = params[row, :3] if host.ndim == 2 else params[row, 0]
+          written.add(semantic)
+    for semantic in written:
+      host, device = columns[semantic]
+      device.assign(host)
 
 
 def scene_media(scene: Scene, device: wp.DeviceLike, assets: Sequence[WritableAsset] = ()) -> SceneMedia | None:

@@ -199,13 +199,14 @@ def resolve_inputs(use: MaterialUse, graph: GraphProgram, gate_on: Mapping[str, 
     for leaf in leaves:
       items += _leaf_items(use, graph, known, gate_on, leaf, where)
     if root[ROOT_VOLUME] >= 0:
-      values = {s: graph.binding_value(known, int(root[ROOT_VOLUME]) + k) for k, s in enumerate(VOLUME_SEMANTICS)}
+      even = graph.volume_rows(k)  # the coefficients that are the same everywhere in the volume
+      scatter = graph.binding_value(known, int(root[ROOT_VOLUME]) + VOLUME_SEMANTICS.index(Binding.SIGMA_S))
       for offset, semantic in enumerate(VOLUME_SEMANTICS):
         rule = BINDING_RULES[semantic].rule
         row = int(root[ROOT_VOLUME]) + offset
-        if semantic is Binding.G and may_be_nonzero(values[Binding.SIGMA_S]):
+        if semantic is Binding.G and may_be_nonzero(scatter):
           rule = BINDING_RULES[Binding.SIGMA_S].rule  # an anisotropy shapes the scattering
-        if rule is not None and values[semantic] is None:
+        if rule is not None and semantic not in even:
           detail = f"{where}, volume, {semantic.name} (binding row {row}): disconnect or replace that link"
           items.append(((1, int(semantic), -1, row), InputUse(rule=rule, detail=detail)))
     resolved[k] = tuple(u for _, u in sorted(items, key=lambda item: item[0]))

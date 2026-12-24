@@ -735,14 +735,29 @@ class GraphProgram:
     """Root `material`'s registers whose last definition in its code is a CONST instruction:
     their values (its param row). An absent register may hold anything (an image, a spatial
     input, a constant that changes between frames)."""
+    return {r: self.params[row] for r, (row, varies) in self._constant_rows(material).items() if not varies}
+
+  def _constant_rows(self, material: int) -> dict[int, tuple[int, bool]]:
+    """(param row, whether it changes between frames) of root `material`'s registers whose last
+    definition is a CONST instruction."""
     start, count = int(self.roots[material, ROOT_CODE]), int(self.roots[material, ROOT_NCODE])
-    out: dict[int, np.ndarray] = {}
+    out: dict[int, tuple[int, bool]] = {}
     for row in self.code[start : start + count]:
-      if row[CODE_OP] == Op.CONST and not mode_fields(int(row[CODE_MODE]))[2] & OPTION_VARIABLE:
-        out[int(row[CODE_DST])] = self.params[int(row[CODE_PARAM])]
+      if row[CODE_OP] == Op.CONST:
+        out[int(row[CODE_DST])] = int(row[CODE_PARAM]), bool(mode_fields(int(row[CODE_MODE]))[2] & OPTION_VARIABLE)
       else:
         out.pop(int(row[CODE_DST]), None)
     return out
+
+  def volume_rows(self, material: int) -> dict[Binding, tuple[int, bool]]:
+    """(param row, whether it changes between frames) of each coefficient of root `material`'s
+    volume (`VOLUME_SEMANTICS`) that is the same everywhere in it."""
+    volume = int(self.roots[material, ROOT_VOLUME])
+    if volume < 0:
+      return {}
+    constants = self._constant_rows(material)
+    registers = {s: int(self.bindings[volume + k, BINDING_REGISTER]) for k, s in enumerate(VOLUME_SEMANTICS)}
+    return {s: constants[r] for s, r in registers.items() if r in constants}
 
   def param_rows(self, material: int) -> range:
     """The rows of `params` root `material`'s instructions read, one run in instruction order."""

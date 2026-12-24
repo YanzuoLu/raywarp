@@ -14,6 +14,7 @@ import pytest
 
 import raywarp as rw
 from raywarp.core.pipeline.upload.materials import material_use
+from raywarp.core.pipeline.upload.media import scene_media
 from raywarp.scene.model.graph_inputs import BINDING_RULES, BindingRule, refuse_graph_deformables
 from raywarp.scene.model.shader_graph import Binding, GraphBuilder, GraphProgram, Op, Value
 from raywarp.scene.model.types import MaterialFlags
@@ -254,6 +255,23 @@ def test_a_volume_of_constant_coefficients_passes_and_one_that_varies_is_refused
   assert _refused(_scene(_volume(VOLUME_EMISSION=_varying), _PLAIN)).field == "volume.emission"
   _use(_scene(_volume(G=_varying), _PLAIN)).check()  # an anisotropy follows the scattering
   assert _refused(_scene(_volume(SIGMA_S=(0.1, 0.1, 0.1), G=_varying), _PLAIN)).field == "volume.sigma_s"
+
+
+def test_a_volume_that_changes_between_frames_passes_and_takes_the_params_of_a_frame() -> None:
+  """Its coefficients hold everywhere in it at any one frame. An empty first frame still bounds a medium."""
+  scene = _scene(_volume(SIGMA_A=lambda b: b.variable("density", b.const((0.0, 0.0, 0.0))), SIGMA_S=(0.1, 0.2, 0.3)), rw.Material(transmission_weight=1.0))
+  _use(scene).check()
+  graph = scene.graph
+  assert graph is not None
+  rows = graph.volume_rows(0)
+  assert {s for s, (_, varies) in rows.items() if varies} == {Binding.SIGMA_A}
+  media = scene_media(scene, "cpu")
+  assert media is not None and media.rows.bounds[0]
+  params = graph.params.copy()
+  params[rows[Binding.SIGMA_A][0], :3] = 1.0, 2.0, 3.0
+  media.write_graph_volumes(graph, params)
+  assert media.table.sigma_a.numpy()[0].tolist() == [1.0, 2.0, 3.0]
+  np.testing.assert_allclose(media.table.sigma_s.numpy()[0], (0.1, 0.2, 0.3), rtol=1e-6)
 
 
 # Order and wiring --------------------------------------------------------------------------------
