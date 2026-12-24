@@ -553,7 +553,8 @@ SIGNATURES: Final[Mapping[Op, Signature]] = {
   Op.OBJECT_RANDOM: Signature((), (("Random", 1),)),
   # params: one row (the attribute's first channel among the material's four, 0, 0, 0).
   Op.ATTRIBUTE: Signature((), (("Color", 4), ("Vector", 3), ("Fac", 1), ("Alpha", 1)), sub="attribute.kind", params=1),
-  Op.RAMP_TABLE: Signature((("Fac", 1),), (("Color", 4), ("Alpha", 1)), flags=("interpolate",), params=256),
+  # params: the ramp at 0, 1 / 256, ..., 1.
+  Op.RAMP_TABLE: Signature((("Fac", 1),), (("Color", 4), ("Alpha", 1)), flags=("interpolate",), params=257),
   Op.BUMP_NORMAL: Signature(
     (("Height", 1), ("Height X", 1), ("Height Y", 1), ("Normal", 3), ("Strength", 1), ("Distance", 1),
      ("Filter Width", 1)), (("Normal", 3),), flags=("invert", "object_space"),

@@ -20,7 +20,7 @@ from tests.fixtures import graph_device
     (sg.Op.BACKFACING, 0, 0, ()),
     (sg.Op.OBJECT_RANDOM, 0, 0, ()),
     (sg.Op.ATTRIBUTE, 3, 2, ((0, 0, 0, 0),)),
-    (sg.Op.RAMP_TABLE, 0, 1, ((.5, .5, .5, .8),) * 256),
+    (sg.Op.RAMP_TABLE, 0, 1, ((.5, .5, .5, .8),) * 257),
     (sg.Op.AFFINE, 0, 0, ((1, 0, 0, 2), (0, 1, 0, 3), (0, 0, 1, 4))),
   ],
 )
