@@ -43,6 +43,7 @@ from raywarp.scene.model.shader_graph import (
   CODE_NPARAM,
   CODE_OP,
   CODE_PARAM,
+  ENUMS,
   LEAF_BINDING,
   LEAF_MATERIAL,
   LEAF_NBINDING,
@@ -2107,18 +2108,105 @@ def _image(tables: GraphTables, row: int, uv: wp.vec3, ctx: ShadingPoint) -> wp.
 
 
 @wp.func
+def _box_weights(normal: wp.vec3, blend: float) -> wp.vec3:
+  """How much each axis' face of a box projection shows at the object-space `normal`: one face,
+  or a blend of two or three within `blend` of their edges (Cycles' `svm_node_tex_image_box`)."""
+  n = wp.vec3(wp.abs(normal[0]), wp.abs(normal[1]), wp.abs(normal[2]))
+  n = n / (n[0] + n[1] + n[2])
+  limit = 0.5 * (1.0 + blend)
+  if n[0] > limit * (n[0] + n[1]) and n[0] > limit * (n[0] + n[2]):
+    return wp.vec3(1.0, 0.0, 0.0)
+  if n[1] > limit * (n[0] + n[1]) and n[1] > limit * (n[1] + n[2]):
+    return wp.vec3(0.0, 1.0, 0.0)
+  if n[2] > limit * (n[0] + n[2]) and n[2] > limit * (n[1] + n[2]):
+    return wp.vec3(0.0, 0.0, 1.0)
+  if blend <= 0.0:
+    return wp.vec3(1.0, 0.0, 0.0)
+  low = 0.5 * (1.0 - blend)
+  if n[2] < (1.0 - limit) * (n[1] + n[0]):
+    w = wp.clamp((n[0] / (n[0] + n[1]) - low) / blend, 0.0, 1.0)
+    return wp.vec3(w, 1.0 - w, 0.0)
+  if n[0] < (1.0 - limit) * (n[1] + n[2]):
+    w = wp.clamp((n[1] / (n[1] + n[2]) - low) / blend, 0.0, 1.0)
+    return wp.vec3(0.0, w, 1.0 - w)
+  if n[1] < (1.0 - limit) * (n[0] + n[2]):
+    w = wp.clamp((n[0] / (n[0] + n[2]) - low) / blend, 0.0, 1.0)
+    return wp.vec3(w, 0.0, 1.0 - w)
+  return ((2.0 - limit) * n + wp.vec3(limit - 1.0)) / (2.0 * limit - 1.0)
+
+
+@wp.func
+def _box_image(tables: GraphTables, row: int, p: wp.vec3, blend: float, ctx: ShadingPoint) -> wp.vec4:
+  """IMAGE with a box projection: binding `row`'s texture on the faces of the box around `p`."""
+  tex = tables.bindings[row, wp.static(BINDING_TEXTURE)]
+  if tex < 0:
+    return wp.vec4(0.0)
+  n = _safe_unit(_v3(wp.transpose(ctx.object_to_world) @ _v4(ctx.n, 0.0)))
+  weight = _box_weights(n, blend)
+  out = wp.vec4(0.0)
+  for axis in range(3):
+    if weight[axis] > 0.0:
+      # The images face outward, none mirrored.
+      u, v = wp.where(axis == 1, p[0], p[1]), wp.where(axis == 2, p[0], p[2])
+      if wp.where(axis == 0, n[0] < 0.0, n[axis] > 0.0):
+        u = 1.0 - u
+      out += weight[axis] * texture.sample_layout(tables.textures[tex], tables.tex_layout[tex], wp.vec2(u, v), 0.0)
+  return out
+
+
+@wp.func
 def _ray_flag(kind: int, sub: int) -> float:
   return wp.where((kind & (1 << sub)) != 0, 1.0, 0.0)
 
 
 @wp.func
-def _attribute_value(v: wp.vec4, sub: int, output: int) -> wp.vec4:
-  if output == 0 or output == 1:
-    return wp.vec4(v[0], v[1], v[2], 1.0)
+def _attribute_value(v: wp.vec4, first: int, sub: int, output: int) -> wp.vec4:
+  """ATTRIBUTE: the attribute stored in the channels of `v` from `first` on; Alpha has its own."""
+  x = v[first]
+  if sub == wp.static(ENUMS["attribute.kind"]["FLOAT"]) or output == 3:
+    return wp.vec4(x, x, x, 1.0)
+  y = v[first + 1]
+  z = float(0.0)
+  if sub != wp.static(ENUMS["attribute.kind"]["FLOAT2"]):
+    z = v[first + 2]
+  elif output == 2:
+    return wp.vec4(x, 0.0, 0.0, 0.0)
   if output == 2:
-    f = wp.where(sub <= 1, v[0], (v[0] + v[1] + v[2]) * (1.0 / 3.0))
-    return wp.vec4(f, 0.0, 0.0, 0.0)
-  return wp.vec4(v[3], 0.0, 0.0, 0.0)
+    return wp.vec4((x + y + z) * wp.static(1.0 / 3.0), 0.0, 0.0, 0.0)
+  return wp.vec4(x, y, z, 1.0)
+
+
+@wp.func
+def _vector_transform(kind: int, source: int, target: int, v: wp.vec3, origin: wp.vec3, ctx: ShadingPoint) -> wp.vec3:
+  """VECTOR_TRANSFORM: a direction, point or normal of space `source` (world, object, camera) in
+  space `target`; `origin` is the authored world's place of the renderer's origin."""
+  if source == target:
+    return v
+  point = wp.where(kind == wp.static(ENUMS["vector_transform.vector_type"]["POINT"]), 1.0, 0.0)
+  normal = kind == wp.static(ENUMS["vector_transform.vector_type"]["NORMAL"])
+  camera_to_world = wp.transpose(ctx.world_to_camera)  # of its orthonormal linear part
+  h = _v4(v, point)
+  w = v - point * origin
+  if source == wp.static(ENUMS["vector_transform.space"]["OBJECT"]):
+    w = _v3(ctx.object_to_world @ h)
+    if normal:
+      w = _safe_unit(_v3(wp.transpose(ctx.world_to_object) @ h))
+  elif source == wp.static(ENUMS["vector_transform.space"]["CAMERA"]):
+    shift = point * wp.vec3(ctx.world_to_camera[0, 3], ctx.world_to_camera[1, 3], ctx.world_to_camera[2, 3])
+    w = _v3(camera_to_world @ _v4(v - shift, 0.0))
+    if normal:
+      w = _safe_unit(w)
+  h = _v4(w, point)
+  if target == wp.static(ENUMS["vector_transform.space"]["OBJECT"]):
+    if normal:
+      return _safe_unit(_v3(wp.transpose(ctx.object_to_world) @ h))
+    return _v3(ctx.world_to_object @ h)
+  if target == wp.static(ENUMS["vector_transform.space"]["CAMERA"]):
+    out = _v3(ctx.world_to_camera @ h)
+    if normal:
+      return _safe_unit(out)
+    return out
+  return w + point * origin
 
 
 @wp.func
@@ -2148,7 +2236,8 @@ def _offset_coord(t: GraphTables, ctx: ShadingPoint, params: wp.vec4, step: wp.v
     d = wp.where(sub == 1, ctx.bump_uv1, ctx.bump_uv0)
     return wp.vec4(uv[0] + x * d[0] + y * d[2], uv[1] + x * d[1] + y * d[3], 0.0, 0.0)
   if op == wp.static(int(Op.ATTRIBUTE)):
-    return _attribute_value(ctx.attribute + x * ctx.bump_attribute_dx + y * ctx.bump_attribute_dy, sub, output)
+    attribute = ctx.attribute + x * ctx.bump_attribute_dx + y * ctx.bump_attribute_dy
+    return _attribute_value(attribute, int(params[3]), sub, output)
   cam, window = project_window(ctx.world_to_camera, ctx.projection, ctx.position + dp)
   if op == wp.static(int(Op.WINDOW)):
     return _v4(window, 0.0)
@@ -2218,9 +2307,24 @@ def run_code(tables: GraphTables, root: int, ctx: ShadingPoint, lane: int, scrat
       if ctx.instance >= 0 and ctx.instance < tables.name_seed.shape[0]:
         r = wp.vec4(_to_float(hash_uint2(tables.name_seed[ctx.instance], wp.uint32(0))), 0.0, 0.0, 0.0)
     elif op == wp.static(int(Op.ATTRIBUTE)):
-      r = _attribute_value(ctx.attribute, sub, out)
+      r = _attribute_value(ctx.attribute, int(tables.params[p0][0]), sub, out)
     elif op == wp.static(int(Op.OFFSET_COORD)):
       r = _offset_coord(tables, ctx, tables.params[p0], tables.params[p0 + 1])
+    elif op == wp.static(int(Op.AFFINE)):
+      point = _v4(_v3(_arg(tables, scratch, page, lane, a0, 0)), 1.0)
+      r = wp.vec4(
+        wp.dot(tables.params[p0], point), wp.dot(tables.params[p0 + 1], point), wp.dot(tables.params[p0 + 2], point), 0.0
+      )
+    elif op == wp.static(int(Op.VECTOR_TRANSFORM)):
+      turned = _vector_transform(
+        sub,
+        wp.int32(_arg(tables, scratch, page, lane, a0, 1)[0]),
+        wp.int32(_arg(tables, scratch, page, lane, a0, 2)[0]),
+        _v3(_arg(tables, scratch, page, lane, a0, 0)),
+        tables.world_origin,
+        ctx,
+      )
+      r = _v4(turned, 0.0)
     elif op == wp.static(int(Op.BUMP_NORMAL)):
       bump_height = _arg(tables, scratch, page, lane, a0, 0)[0]
       bump_dist = _arg(tables, scratch, page, lane, a0, 5)[0]
@@ -2360,7 +2464,11 @@ def run_code(tables: GraphTables, root: int, ctx: ShadingPoint, lane: int, scrat
           t = wp.clamp(t, 0.0, 1.0)
         r = wp.vec4(a[0] * (1.0 - t) + b[0] * t, 0.0, 0.0, 0.0)
     elif op == wp.static(int(Op.IMAGE)):
-      tex = _image(tables, p0, _v3(_arg(tables, scratch, page, lane, a0, 0)), ctx)
+      place = _v3(_arg(tables, scratch, page, lane, a0, 0))
+      if _arg(tables, scratch, page, lane, a0, 2)[0] == wp.static(float(ENUMS["image.projection"]["BOX"])):
+        tex = _box_image(tables, p0, place, _arg(tables, scratch, page, lane, a0, 1)[0], ctx)
+      else:
+        tex = _image(tables, p0, place, ctx)
       r = wp.where(out == 1, wp.vec4(tex[3], 0.0, 0.0, 0.0), tex)
     elif op == wp.static(int(Op.WHITE_NOISE)):
       noise_point = _v3(_arg(tables, scratch, page, lane, a0, 0))
