@@ -41,7 +41,7 @@ from raywarp.core.trace.accel.instances import (
   tree_root,
   widen,
 )
-from raywarp.core.trace.accel.nodes import STACK, IntStack, ray_aabb, reciprocal, unordered_int_at, unordered_store
+from raywarp.core.trace.accel.nodes import STACK, IntStack, opaque, ray_aabb, reciprocal, unordered_int_at, unordered_store
 from raywarp.scene.model.shader_graph import ROOT_NLEAF
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -125,14 +125,13 @@ def next_unordered(
 ) -> int:
   """Next primitive whose leaf box the ray enters before `cut`, -1 when done (Warp's
   `bvh_query_next` order)."""
-  while walk.slot >= walk.slot_end:
+  # One exit, at the loop's head (`nodes.py`, loop exits).
+  while walk.slot >= walk.slot_end and (walk.next >= 0 or walk.count > 0):
     # Next node: the second child of the last inner node, else the top of the stack.
     slot = walk.next
     if slot >= 0:
       walk.next = -1
     else:
-      if walk.count == 0:
-        return -1
       walk.count -= 1
       slot = unordered_int_at(s.node, walk.count)
     node = native.packed_child(walk.halves, slot)
@@ -152,6 +151,8 @@ def next_unordered(
         else:
           walk.drops += 1
         walk.next = 4 * node.left + 2
+  if walk.slot >= walk.slot_end:
+    return -1
   prim = native.bvh_primitive_at(walk.prims, walk.slot)
   walk.slot += 1
   return prim
@@ -224,7 +225,8 @@ def _stack_cast(
       # A runtime loop over the trees: one inlined copy of the walk and its candidate (a
       # `range(wp.static(...))` loop is unrolled: one copy per tree).
       k = int(0)
-      while k < wp.static(ntree):
+      done = int(0)
+      while k < wp.static(ntree) and done == 0:
         tree = wp.where(k == 0, wp.static(first_tree), WORLD_TREE)
         k += 1
         if not tree_on(geo, tree):
@@ -232,7 +234,7 @@ def _stack_cast(
         tree_id, halves, root = tree_root(geo, worldid, tree)
         start_unordered(walk, s, tree_id, halves, root, ray.origin, rcp_dir, widen(best.dist))
         prim = int(-1)
-        while True:
+        while done == 0:
           cut = widen(best.dist)
           prim = next_unordered(walk, s, ray.origin, rcp_dir, cut)
           if prim < 0:
@@ -245,7 +247,8 @@ def _stack_cast(
           if wp.static(first_hit):
             # The instances the ray's kind does not see are no candidates (`Ray.skip`).
             if hit.dist >= 0.0 and hit.dist < best.dist:
-              return hit
+              best = hit
+              done = opaque(1)
           else:
             closer(best, hit)
     return best
@@ -343,7 +346,8 @@ def make_shadow_cast(  # noqa: C901, PLR0915 (the shadow walk and its medium-she
       walk = Walk()
       s = WalkStack()
       k = int(0)
-      while k < wp.static(ntree):
+      done = int(0)
+      while k < wp.static(ntree) and done == 0:
         tree = wp.where(k == 0, wp.static(first_tree), WORLD_TREE)
         k += 1
         if not tree_on(geo, tree):
@@ -351,16 +355,17 @@ def make_shadow_cast(  # noqa: C901, PLR0915 (the shadow walk and its medium-she
         tree_id, halves, root = tree_root(geo, worldid, tree)
         start_unordered(walk, s, tree_id, halves, root, ray.origin, rcp_dir, widen(ray.max_dist))
         prim = int(-1)
-        while True:
+        while done == 0:
           prim = next_unordered(walk, s, ray.origin, rcp_dir, widen(ray.max_dist))
           if prim < 0:
             break
           hit = candidate(geo, worldid, tree, prim, ray, ray.max_dist)
           if hit.dist >= 0.0 and hit.dist < ray.max_dist:
             passed = caster_pass(geo, worldid, hit)
-            if wp.max(passed[0], wp.max(passed[1], passed[2])) <= 0.0:
-              return wp.vec3(0.0)
             t = wp.cw_mul(t, passed)
+            if wp.max(passed[0], wp.max(passed[1], passed[2])) <= 0.0:
+              t = wp.vec3(0.0)
+              done = opaque(1)
     return t
 
   @wp.func
@@ -383,7 +388,8 @@ def make_shadow_cast(  # noqa: C901, PLR0915 (the shadow walk and its medium-she
       walk = Walk()
       s = WalkStack()
       k = int(0)
-      while k < wp.static(ntree):
+      done = int(0)
+      while k < wp.static(ntree) and done == 0:
         tree = wp.where(k == 0, wp.static(first_tree), WORLD_TREE)
         k += 1
         if not tree_on(geo, tree):
@@ -391,7 +397,7 @@ def make_shadow_cast(  # noqa: C901, PLR0915 (the shadow walk and its medium-she
         tree_id, halves, root = tree_root(geo, worldid, tree)
         start_unordered(walk, s, tree_id, halves, root, ray.origin, rcp_dir, widen(ray.max_dist))
         prim = int(-1)
-        while True:
+        while done == 0:
           prim = next_unordered(walk, s, ray.origin, rcp_dir, widen(ray.max_dist))
           if prim < 0:
             break
@@ -408,9 +414,10 @@ def make_shadow_cast(  # noqa: C901, PLR0915 (the shadow walk and its medium-she
               if graph_surface(geo, roots, worldid, gi):
                 continue
             passed = caster_pass(geo, worldid, hit)
-            if wp.max(passed[0], wp.max(passed[1], passed[2])) <= 0.0:
-              return wp.vec3(0.0)
             t = wp.cw_mul(t, passed)
+            if wp.max(passed[0], wp.max(passed[1], passed[2])) <= 0.0:
+              t = wp.vec3(0.0)
+              done = opaque(1)
     return t
 
   if shells:

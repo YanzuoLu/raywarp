@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- Renders no longer fail now and then with an invalid device address on scenes with shared meshes:
+  the traversal loops of the software backend end at their head only, so that the threads of a GPU
+  warp leave a query together. A jump out of such a loop could return a split warp to code that
+  keeps values in registers all its threads share.
 - USD scenes with many large images load faster: a read gives its budget back before decoding, and
   up to 512 MiB of reads are in flight (64 MiB before). Intel Sponza from a bucket mount, cold:
   63.8 s to 36-40 s; from local disk: 40 s to 26 s.

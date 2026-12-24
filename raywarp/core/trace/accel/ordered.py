@@ -179,7 +179,8 @@ def next_ordered(
   cut: float,
 ) -> int:
   """Next primitive in nearest-first order whose leaf the ray enters before `cut`, -1 when done."""
-  while c.slot >= c.slot_end:
+  # One exit, at the loop's head (`nodes.py`, loop exits).
+  while c.slot >= c.slot_end and (c.has_next != 0 or c.count > 0):
     entry = c.next_t
     left = c.next_left
     right = c.next_right
@@ -187,8 +188,6 @@ def next_ordered(
     if c.has_next != 0:
       c.has_next = 0
     else:
-      if c.count == 0:
-        return -1
       c.count -= 1
       entry = ordered_t_at(s.t, c.count)
       # A node entered beyond the closest hit found since it was pushed is skipped unread.
@@ -203,6 +202,8 @@ def next_ordered(
         c.slot_end = right
       else:
         expand(c, s, left, origin, rcp_dir, cut)
+  if c.slot >= c.slot_end:
+    return -1
   prim = native.bvh_primitive_at(c.prims, c.slot)
   c.slot += 1
   return prim
