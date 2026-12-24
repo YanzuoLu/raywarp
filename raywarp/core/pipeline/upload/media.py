@@ -185,6 +185,14 @@ def host_media(scene: Scene) -> HostMedia:
   world = world_medium(scene)
   sigma_a[m], sigma_s[m], emission[m], g[m] = world.sigma_a, world.sigma_s, world.emission, world.g
   own_ior = material_values(mats, extras, "specular_ior")
+  volumes_only = bool(scene.meta.get("participating_media_only"))
+  if volumes_only:
+    # A path-traced surface takes its relative IOR from its closure. It does not need a closed
+    # volume just to refract, which also lets an open remesh retain its authored solid closure.
+    participating = np.any((sigma_a[:m] + sigma_s[:m] + emission[:m]) > 0.0, axis=1)
+    leaves, first = solid_leaves(scene, participating)
+    bounds &= participating
+    solids = bounds | leaves
   ior = np.ones(m + 1, np.float64)
   ior[:m] = np.where(solids, own_ior, 0.0)
   prio = np.zeros(m + 1, np.int32)
@@ -201,6 +209,10 @@ def host_media(scene: Scene) -> HostMedia:
   # with its own index; the row's index is its first's, else the material's own).
   for r, medium in graph_volumes(scene).items():
     sigma_a[r], sigma_s[r], emission[r], g[r] = medium.sigma_a, medium.sigma_s, medium.emission, medium.g
+    if volumes_only and not np.any(sigma_a[r] + sigma_s[r] + emission[r] > 0.0):
+      bounds[r] = False
+      ior[r] = 0.0
+      continue
     if not bounds[r]:
       bounds[r] = True
       ior[r] = own_ior[r]

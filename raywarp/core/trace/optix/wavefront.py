@@ -25,9 +25,9 @@ from typing import TYPE_CHECKING, Final, Protocol, final
 import numpy as np
 import warp as wp
 
-from raywarp.core.kernels import layer, wf_common, wf_finalize, wf_gi, wf_primary, wf_secondary
+from raywarp.core.kernels import layer, path_wavefront, wf_common, wf_finalize, wf_gi, wf_primary, wf_secondary
 from raywarp.core.kernels import transport as transport_kernels
-from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_DIRECT, OUT_FIRST, OUT_INDIRECT, OUT_SEG, OUT_SHADOW
+from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_DIRECT, OUT_FIRST, OUT_GUIDES, OUT_INDIRECT, OUT_SEG, OUT_SHADOW
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays
 from raywarp.core.kernels.wf_common import (
   WAVEFRONT_FEATURES,
@@ -1303,6 +1303,7 @@ class WavefrontRenderer:
     if not capturing and not eff.gi and self._gi_buf is not None:
       self._gi_buf = None
     transport = isinstance(self.tracer, SoftwareThinTracer) and needs_transport(ctx)
+    path = transport and ctx.settings.path.samples > 0
     if transport and self.transport is None:
       self.transport = TransportRunner(self.device)
     if not capturing and not transport and self.transport is not None and self.transport.words is not None:
@@ -1458,11 +1459,11 @@ class WavefrontRenderer:
     need_sss = eff.any_rgb and ctx.settings.post.sss_strength > 0.0
     need_obs = bool(
       (out.table.wants & (camera.WANT_DEPTH | camera.WANT_SEG))
-      or (out_bits & OUT_FIRST)
+      or (out_bits & (OUT_FIRST & ~OUT_GUIDES if path else OUT_FIRST))
       or need_motion
       or need_sss
     )
-    need_center = spp > 1 and not centred and need_obs
+    need_center = (path or (spp > 1 and not centred)) and need_obs
     need_direct = eff.any_rgb and (bool(out_bits & OUT_DIRECT) or need_svgf)
     need_indirect = eff.any_rgb and (bool(out_bits & OUT_INDIRECT) or need_svgf)
     need_shadow_aov = eff.any_rgb and bool(out_bits & OUT_SHADOW)
@@ -1697,7 +1698,10 @@ class WavefrontRenderer:
 
     if transport:
       assert self.transport is not None
-      self.transport.begin_frame(self._area_plan(ctx, caps.n_casters))
+      if path:
+        self.transport.begin_path(ctx)
+      else:
+        self.transport.begin_frame(self._area_plan(ctx, caps.n_casters))
     for w0 in range(0, ctx.nunit, max_chunk_worlds):
       w_cnt = min(max_chunk_worlds, ctx.nunit - w0)
       for r0 in range(0, ctx.nray, max_chunk_nray):
@@ -1774,7 +1778,8 @@ class WavefrontRenderer:
           )
 
         # Stage 1: Primary visibility rays (+ optional 1x center ray for obs/motion).
-        self.tracer.trace_primary(ctx, frame, geo, cams, chunk, sc.primary_vis, spp)
+        if not path:
+          self.tracer.trace_primary(ctx, frame, geo, cams, chunk, sc.primary_vis, spp)
         if need_center:
           self.tracer.trace_primary(ctx, frame, geo, cams, chunk, sc.center_vis, 1)
           assert k_center_obs is not None
@@ -1785,6 +1790,11 @@ class WavefrontRenderer:
             outputs=[out, sc.shadow_batch, sss_mask_arr],
             block=lanes,
           )
+
+        if path:
+          assert self.transport is not None
+          self.transport.render_path(ctx, frame, self.tracer, chunk, (geo, mats, lit, cams, env, out), n_pix)
+          continue
 
         # Stages 2 and 3A once per leaf pass: pass k > 0 shades the k-th live leaf of each
         # multi-leaf graph hit (`WavefrontChunk.leaf_pass`), with shadow and budget batches of its
@@ -2104,6 +2114,17 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
   `WavefrontRenderer.render`, `area_shadows`, and
   `WavefrontGiRays` predicates) so `warmup.start` compiles them in parallel."""
   eff = ctx.effective
+  if ctx.settings.path.samples and eff.any_rgb:
+    path = [*path_wavefront.make_kernels(), *wp.get_module(transport_kernels.__name__).kernels.values()]
+    path.append(thin_software._make_closest_kernel(ctx.features.alpha_cutout, eff.world_optics))  # noqa: SLF001
+    if ctx.settings.shadows.enabled:
+      path.append(thin_software._make_path_shadow_kernel(eff.world_optics))  # noqa: SLF001
+    if ctx.scene.media is not None and ctx.scene.media.shells.count > 0:
+      path.append(thin_software._make_camera_stack_kernel(False, eff.world_optics, graph_shadows(ctx), True))  # noqa: SLF001
+    output = ctx.buffers.struct(ctx.output_tables())
+    if (output.table.wants & (camera.WANT_DEPTH | camera.WANT_SEG)) or (output.bits & (OUT_FIRST & ~OUT_GUIDES)):
+      path.append(wf_primary.make_shade_center_obs())
+    return path
   out: list[wp.Kernel] = [
     *wp.get_module(wf_common.__name__).kernels.values(),
     _set_count_kernel,

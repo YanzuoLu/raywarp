@@ -55,13 +55,14 @@ from raywarp.settings.outputs import (
   internal_sqrt_hdr,
 )
 from raywarp.settings.performance import Performance
-from raywarp.settings.sampling import AntiAliasing
+from raywarp.settings.sampling import AntiAliasing, PathTracing
 from raywarp.settings.sensor import Sensor
 from raywarp.settings.surfaces import Post, Surfaces
 
 type SettingsGroup = (
   Outputs
   | AntiAliasing
+  | PathTracing
   | Shadows
   | Lights
   | Environment
@@ -110,6 +111,7 @@ class RenderSettings:
   Attributes:
     outputs: what is written (`Outputs`).
     aa: anti-aliasing (`AntiAliasing`).
+    path: software path tracing (`PathTracing`).
     shadows: shadow rays (`Shadows`).
     lighting: light shading (`Lights`).
     environment: image-based lighting and background (`Environment`).
@@ -130,6 +132,7 @@ class RenderSettings:
 
   outputs: Outputs = dataclasses.field(default=Outputs(rgb=ColorOutput()))
   aa: AntiAliasing = dataclasses.field(default=AntiAliasing())
+  path: PathTracing = dataclasses.field(default=PathTracing())
   shadows: Shadows = dataclasses.field(default=Shadows())
   lighting: Lights = dataclasses.field(default=Lights())
   environment: Environment = dataclasses.field(default=Environment())
@@ -161,6 +164,9 @@ class RenderSettings:
     the contact AO on a depth output that is not planar. `Renderer` runs it on construction and on
     `update_settings`."""
     self.sensor.check_outputs(self.outputs)
+    if self.path.samples and (self.performance.traversal != "software" or self.aa.spp != 1
+                              or self.aa.taa_enabled() or self.gi.enabled):
+      raise ValueError('path tracing needs software traversal, aa.spp=1, aa.mode="none", and GI probes off')
     if self.aa.taa_enabled() and not self.outputs.shaded:
       raise ValueError('aa.mode="taa" filters a shaded image: request outputs.rgb, outputs.hdr or outputs.luminance')
     if self.aa.taa_enabled() and self.aa.spp != 1:

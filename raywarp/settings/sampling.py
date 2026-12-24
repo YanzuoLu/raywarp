@@ -50,3 +50,38 @@ class AntiAliasing:
     if not self.tsr_enabled():
       return None
     return "v2" if self.tsr == "neural" else "v0"
+
+
+@final
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class PathTracing:
+  """Software path-queue settings. A sample count of zero leaves the raster samples unchanged."""
+
+  samples: int = runtime_field(0, ge=0)
+  pixel_filter_type: Literal["BOX", "GAUSSIAN", "BLACKMAN_HARRIS"] = runtime_field("BOX")
+  filter_width: float = runtime_field(1.0, gt=0)
+  use_pixel_jitter: bool = runtime_field(False)
+  max_bounces: int = runtime_field(0, ge=0)
+  diffuse_bounces: int = runtime_field(0, ge=0)
+  glossy_bounces: int = runtime_field(0, ge=0)
+  transmission_bounces: int = runtime_field(0, ge=0)
+  volume_bounces: int = runtime_field(0, ge=0)
+  transparent_max_bounces: int = runtime_field(0, ge=0)
+  min_light_bounces: int = runtime_field(0, ge=0)
+  min_transparent_bounces: int = runtime_field(0, ge=0)
+  sample_clamp_direct: float = runtime_field(0.0, ge=0)
+  sample_clamp_indirect: float = runtime_field(0.0, ge=0)
+  caustics_reflective: bool = runtime_field(True)
+  caustics_refractive: bool = runtime_field(True)
+  blur_glossy: float = runtime_field(0.0, ge=0)
+  film_transparent: bool = runtime_field(False)
+  film_transparent_glass: bool = runtime_field(False)
+  film_transparent_roughness: float = runtime_field(0.0, ge=0, le=1)
+  film_exposure: float = runtime_field(1.0, ge=0)
+  denoising_pass_follow_reflections: bool = runtime_field(True)
+  denoising_pass_use_albedo_roughness_weighting: bool = runtime_field(True)
+  statistics: bool = runtime_field(False)
+  light_passes: bool = runtime_field(False)
+
+  def __post_init__(self) -> None:
+    validate(self, "path")

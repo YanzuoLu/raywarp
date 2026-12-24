@@ -86,7 +86,7 @@ def solid_materials(mats: Materials, extras: MaterialExtras) -> Column[np.bool_]
   return (tw >= _FULL_TRANSMISSION) & not_thin
 
 
-def solid_leaves(scene: Scene) -> tuple[Column[np.bool_], dict[int, int]]:
+def solid_leaves(scene: Scene, participating: Column[np.bool_] | None = None) -> tuple[Column[np.bool_], dict[int, int]]:
   """((m,) the base rows a live graph leaf can enter as a solid, per material with a graph of
   surface leaves the base row of its first live leaf that can, -1 for none).
 
@@ -112,7 +112,7 @@ def solid_leaves(scene: Scene) -> tuple[Column[np.bool_], dict[int, int]]:
       base = int(graph.leaves[j, LEAF_MATERIAL])
       row = graph.leaf_bindings(j).get(Binding.TRANSMISSION)
       transmits = may_be_nonzero(graph.binding_value(known, row)) if row is not None else bool(tw[base] > 0.0)
-      if transmits and not thin[base]:
+      if transmits and not thin[base] and (participating is None or participating[base]):
         candidates[base] = True
         if first[r] < 0:
           first[r] = base

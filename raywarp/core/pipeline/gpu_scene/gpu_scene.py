@@ -66,6 +66,7 @@ from raywarp.scene.model.types import NO_ENVIRONMENT, EnvironmentId, MeshId
 from raywarp.scene.model.unsupported import MaterialUse
 
 if TYPE_CHECKING:
+  from raywarp.core.kernels.path_world import Distribution as WorldDistribution
   import numpy.typing as npt
   from shape_extensions import IntVar
 
@@ -1201,6 +1202,7 @@ class GpuScene[S]:
   _graph_camera_rows: frozenset[int] = frozenset()
   media: SceneMedia | None = None
   shadow_optics: wp.array[wp.float32, [int, int]] | None = None
+  path_world: WorldDistribution | None = None
 
   def __post_init__(self) -> None:
     """Attaches any thread-local `SurfaceExt` table prepared for `self.layers.flags`."""

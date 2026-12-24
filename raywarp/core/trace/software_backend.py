@@ -38,6 +38,22 @@ if TYPE_CHECKING:
   from raywarp.core.trace.rays.primary import CameraModel
 
 
+def path_frame_kernels(ctx: FrameContext) -> FirstFrame:
+  """Geometry preparation shared with the raster path, without unused shading kernels."""
+  from raywarp.core.kernels.abi import structs  # noqa: PLC0415
+  from raywarp.core.kernels.abi.output_layout import OUT_FIRST, OUT_GUIDES  # noqa: PLC0415
+  from raywarp.core.trace.optix import thin_software  # noqa: PLC0415
+
+  f = ctx.features
+  default = [warmup.kernel(bounds.instance_bounds)]
+  if f.mesh_frames:
+    default.append(warmup.kernel(trace.mesh_trace_frames))
+  out = ctx.buffers.struct(ctx.output_tables())
+  if (out.table.wants & (structs.WANT_DEPTH | structs.WANT_SEG)) or (out.bits & (OUT_FIRST & ~OUT_GUIDES)):
+    default.append(thin_software._make_primary_kernel(f.alpha_cutout, f.world_optics))  # noqa: SLF001
+  return warmup.FirstFrame(default=tuple(default))
+
+
 @final
 class SoftwareBackend:
   """Warp BVH Wavefront traversal (see the module doc); one per Renderer.

@@ -767,7 +767,7 @@ def _upload[S](  # noqa: PLR0915  # assembles the upload's host and device table
     inst_shadow_link_mask=inst_shadow_link_mask,
     media=media,
     shadow_optics=wp.array(leaf_optics(scene, tables.optics.volume), dtype=wp.float32, device=device)
-    if scene.graph is None and media is not None
+    if scene.graph is None
     else None,
     graph=None
     if scene.graph is None

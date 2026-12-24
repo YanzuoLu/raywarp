@@ -1024,7 +1024,7 @@ def needs_transport(ctx: FrameContext) -> bool:
   one ray per leaf (`continuation_modes`). The one predicate of every software path's choice."""
   if ctx.features.traversal != "software" or not ctx.effective.any_rgb:
     return False
-  return ctx.scene.media is not None or Continuation.TRANSPORT in continuation_modes(ctx).values()
+  return bool(ctx.settings.path.samples) or ctx.scene.media is not None or Continuation.TRANSPORT in continuation_modes(ctx).values()
 
 
 def graph_shadows(ctx: FrameContext) -> bool:

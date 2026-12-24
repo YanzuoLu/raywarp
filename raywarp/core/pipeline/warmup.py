@@ -163,7 +163,12 @@ def module_kernels(module: ModuleType) -> tuple[wp.Kernel, ...]:
 def first_frame(ctx: FrameContext, backend: TraceBackend | type[TraceBackend]) -> FirstFrame:
   """The kernels of a renderer's first frame (as far as known: see the module doc)."""
   f = ctx.features
-  own = backend.first_frame_kernels(f, ctx.camera_model, device_caps(ctx.scene.device))
+  if ctx.settings.path.samples and ctx.effective.any_rgb and f.traversal == "software":
+    from raywarp.core.trace.software_backend import path_frame_kernels  # noqa: PLC0415
+
+    own = path_frame_kernels(ctx)
+  else:
+    own = backend.first_frame_kernels(f, ctx.camera_model, device_caps(ctx.scene.device))
   # Only explicitly listed renderer kernels. A binding's defining module can hold arbitrary
   # simulator/user kernels: sweeping it here races the caller's own Warp launches.
   default = [*module_kernels(cameras), *own.default]

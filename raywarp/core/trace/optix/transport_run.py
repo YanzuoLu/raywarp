@@ -35,12 +35,13 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING, Final
 
 import numpy as np
 import warp as wp
 
-from raywarp.core.kernels import medium, transport
+from raywarp.core.kernels import medium, path_camera, path_tables, path_wavefront, path_world, transport
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays
 from raywarp.core.kernels.wf_common import (
   THIN_ALPHA_CUTOUT,
@@ -238,6 +239,13 @@ class TransportRunner:
     self._area_plan: AreaPlan | None = None
     self._area_key: tuple[int, int, int, int] | None = None
     self._area_buffers: list[wp.array] = []
+    self._path = path_wavefront.Batch()
+    self._path_material_empty = wp.empty(0, dtype=wp.int32, device=device)
+    self._path_light_empty = wp.empty((0, 0), dtype=wp.int32, device=device)
+    self._path_shape: tuple[int, int, int] | None = None
+    self._path_filter: tuple[str, float] | None = None
+    self._path_part_shape: tuple[int, int, int, int] | None = None
+    self.path_stats: wp.array | None = None
 
   def release(self) -> None:
     """Drops the pool and the block's buffers once the work using them is done (a failure it
@@ -251,6 +259,11 @@ class TransportRunner:
     self.compaction = None
     self._area_key = None
     self._area_buffers = []
+    self._path = path_wavefront.Batch()
+    self._path_shape = None
+    self._path_filter = None
+    self._path_part_shape = None
+    self.path_stats = None
 
   def _ensure(self, shells: int, depth: int, width: int, registers: int | None) -> int:
     """The pool and the buffers of the ladder of block shapes from `fit_pool(..., depth, width)`
@@ -264,7 +277,10 @@ class TransportRunner:
       self._drain()
     overhead = OVERHEAD_BYTES
     while True:
-      shapes = transport.ladder(BUDGET_BYTES, overhead, shells, depth, width, graph_registers=registers)
+      if depth == 0:
+        shapes = [transport.fit_pool(BUDGET_BYTES, overhead, shells, 0, width, graph_registers=registers)]
+      else:
+        shapes = transport.ladder(BUDGET_BYTES, overhead, shells, depth, width, graph_registers=registers)
       need = overhead_bytes(shapes[0].lanes, dev)
       if need <= overhead:
         break
@@ -391,6 +407,101 @@ class TransportRunner:
 
     self._run(body)
 
+  def begin_path(self, ctx: FrameContext) -> None:
+    self.begin_frame()
+    opts = ctx.settings.path
+    filter_key = (opts.pixel_filter_type, opts.filter_width)
+    if self._path_filter != filter_key:
+      self._path_filter = filter_key
+      table = wp.array(path_camera.filter_table(*filter_key), dtype=wp.float32, device=self.device)
+    else:
+      table = self._path.opts.filter_table
+    values = path_wavefront.Options()
+    for field in path_wavefront.Options.vars:
+      if field not in {"filter_table", "closure_tables", "material_kind", "world_distribution", "light_visibility"}:
+        setattr(values, field, getattr(opts, field))
+    values.filter_table = table
+    values.closure_tables = path_tables.device_tables(str(self.device))
+    material_kind = getattr(ctx.scene, "graph_surface_kind", None)
+    values.material_kind = material_kind if material_kind is not None else self._path_material_empty
+    values.world_distribution = ctx.scene.path_world if ctx.scene.path_world is not None else path_world.Distribution()
+    values.light_visibility = ctx.scene.tables.get("light.ray_visibility", self._path_light_empty)
+    self._path.opts = values
+    if opts.statistics:
+      n = opts.max_bounces + opts.transparent_max_bounces + 4
+      if self.path_stats is None or len(self.path_stats) != n:
+        self.path_stats = wp.zeros(n, dtype=wp.int64, device=self.device)
+      else:
+        self.path_stats.zero_()
+    else:
+      self.path_stats = None
+
+  def render_path(
+    self, ctx: FrameContext, frame: Frame, tracer: object, chunk: WavefrontChunk, structs: Structs, pixels: int,
+  ) -> None:
+    """Shade a chunk in bounded spatial batches and reduce once to the output views."""
+    q = self._prepare(ctx, frame, path=True)
+    dev = self.device
+    words, compact = self.words, self.compaction
+    assert words is not None and compact is not None
+    work = self.work
+    batch = self._path
+    opts = ctx.settings.path
+    capacity = min(8, opts.samples)
+    shape = (q, pixels, pixels * capacity)
+    if self._path_shape is None or any(a > b for a, b in zip(shape, self._path_shape, strict=True)):
+      if self._path_shape is not None:
+        shape = tuple(max(a, b) for a, b in zip(shape, self._path_shape, strict=True))
+      lanes, plan_pixels, samples = shape
+      batch.pending = wp.empty(lanes, dtype=path_wavefront.Continuation, device=dev)
+      batch.roots = wp.empty(lanes, dtype=path_wavefront.Sample, device=dev)
+      batch.results = wp.empty(samples, dtype=path_wavefront.Sample, device=dev)
+      batch.sum = wp.empty(plan_pixels, dtype=path_wavefront.Sample, device=dev)
+      batch.round_index = wp.zeros(1, dtype=wp.int32, device=dev)
+      self._path_shape = shape
+    if opts.light_passes:
+      part_shape = (batch.roots.shape[0], batch.results.shape[0], ctx.nworld, ctx.nray)
+      if self._path_part_shape != part_shape:
+        batch.lane_parts = wp.empty(part_shape[0], dtype=path_wavefront.PathParts, device=dev)
+        batch.result_parts = wp.empty(part_shape[1], dtype=path_wavefront.LightPasses, device=dev)
+        batch.film_parts = wp.empty(part_shape[2:], dtype=path_wavefront.LightPasses, device=dev)
+        self._path_part_shape = part_shape
+    elif self._path_part_shape is not None:
+      batch.lane_parts = wp.empty(0, dtype=path_wavefront.PathParts, device=dev)
+      batch.result_parts = wp.empty(0, dtype=path_wavefront.LightPasses, device=dev)
+      batch.film_parts = wp.empty((0, 0), dtype=path_wavefront.LightPasses, device=dev)
+      self._path_part_shape = None
+    batch.stats = self.path_stats if self.path_stats is not None else wp.empty(0, dtype=wp.int64, device=dev)
+    # A deferred graph segment must keep this chunk's buffer descriptors and sample range.
+    batch = path_wavefront.Batch()
+    for field in path_wavefront.Batch.vars:
+      setattr(batch, field, getattr(self._path, field))
+    reals = words.view(wp.float32)
+    geo, mats, lit, cams, env, out = structs
+    k = path_wavefront.make_kernels()
+
+    def step(first: int, count: int) -> None:
+      wp.launch(transport.advance_block, dim=1, inputs=[self.error, 1], outputs=[work.ctl], device=dev)
+      wp.launch(k.init, dim=q, inputs=[cams, chunk, out, words, reals, work, batch, first, count], device=dev)
+      if work.media.shells.count > 0:
+        tracer.trace_camera_stacks(ctx, frame, (mats, cams, out), words, work, q,
+                                   alpha_cutout=False, cull=False, graphs=graph_shadows(ctx), path=True)
+      for _ in range(SEGMENT):
+        wp.launch(k.prep, dim=q, inputs=[words, reals, work, batch], device=dev)
+        tracer.trace_closest_batch(ctx, frame, geo, cams, chunk, work.cb, max_count=q)
+        wp.launch(k.shade, dim=q, inputs=[geo, mats, lit, cams, env, out, words, reals, work, batch], device=dev)
+        if ctx.settings.shadows.enabled:
+          tracer.trace_path_shadow(ctx, frame, (mats, lit, cams, out), words, work, q, opts.transparent_max_bounces)
+        wp.launch(k.next, dim=q, inputs=[words, reals, work, batch], device=dev)
+        compact(words, reals, work.ctl)
+      wp.launch(transport.advance_block, dim=1, inputs=[self.error, 0], outputs=[work.ctl], device=dev)
+
+    for first in range(0, opts.samples, capacity):
+      count = min(capacity, opts.samples - first)
+      wp.launch(transport.begin_chunk, dim=1, inputs=[pixels * count], outputs=[work.ctl], device=dev)
+      self._run(partial(step, first, count))
+      wp.launch(k.reduce, dim=pixels, inputs=[cams, env, chunk, batch, first, count, opts.samples], outputs=[out], device=dev)
+
   def trace_batch(  # noqa: PLR0913 (the batch and its frame's structs)
     self,
     ctx: FrameContext,
@@ -445,7 +556,7 @@ class TransportRunner:
 
     self._run(body)
 
-  def _prepare(self, ctx: FrameContext, frame: Frame) -> int:
+  def _prepare(self, ctx: FrameContext, frame: Frame, *, path: bool = False) -> int:
     """The pool and buffers for the frame's media, graphs and shadows (`_ensure`) and the media
     view of its tables and guards; returns the lanes of the widest block."""
     media = ctx.scene.media
@@ -454,9 +565,10 @@ class TransportRunner:
         self._vacuum = vacuum_media(self.device)
       media = self._vacuum
     shells = media.shells.count
-    width = transport.SHADOW_WINDOW if ctx.effective.shadows else 0
+    width = int(ctx.settings.shadows.enabled) if path else (transport.SHADOW_WINDOW if ctx.effective.shadows else 0)
     graphs = ctx.scene.graph
-    q = self._ensure(shells, transport.BRANCH_DEPTH, width, None if graphs is None else max(graphs.registers, 1))
+    depth = 0 if path else transport.BRANCH_DEPTH
+    q = self._ensure(shells, depth, width, None if graphs is None else max(graphs.registers, 1))
     path_guard, tree_guard = _guards(ctx)
     view = medium.MediaView()
     view.table, view.shells = _frame_table(media.table, frame), media.shell_table

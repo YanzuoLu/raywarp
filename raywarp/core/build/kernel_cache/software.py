@@ -147,10 +147,13 @@ def families() -> list[Family]:
       {"alpha_cutout": BOOL, "translucent": BOOL, "world_optics": BOOL},
     ),
     # Wavefront media: camera stacks and shadow walks with and without parent paths.
-    Family(f"{thin}:_make_camera_stack_kernel", media),
+    Family(f"{thin}:_make_camera_stack_kernel", {**media, "path": (False,)}),
+    Family(f"{thin}:_make_camera_stack_kernel", {**media, "alpha_cutout": (False,), "path": (True,)}),
     Family(f"{thin}:_make_ordered_shadow_kernel", media),
+    Family(f"{thin}:_make_path_shadow_kernel", {"world_optics": BOOL}),
     Family(f"{thin}:_make_parentless_kernels", media),
     *_no_args("raywarp.core.kernels.transport", "make_advance_transport"),
+    *_no_args("raywarp.core.kernels.path_wavefront", "make_kernels"),
     # Per-pixel owner queries (`Renderer.nearest_owners`), one kernel per camera model.
     Family("raywarp.core.trace.optix.thin_software:_make_owners_kernel", {"model": (primary.PINHOLE, *primary.LENS_MODELS)}),
     # Wavefront stages (`wavefront.active_kernels`).
