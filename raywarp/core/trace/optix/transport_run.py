@@ -423,8 +423,7 @@ class TransportRunner:
     values.filter_table = table
     values.sampler = path_rng.configuration(opts.sampling_pattern, opts.samples, str(self.device))
     values.closure_tables = path_tables.device_tables(str(self.device))
-    material_kind = getattr(ctx.scene, "graph_surface_kind", None)
-    values.material_kind = material_kind if material_kind is not None else self._path_material_empty
+    values.material_kind = ctx.scene.tables.get("material.surface_kind", self._path_material_empty)
     values.world_distribution = ctx.scene.path_world if ctx.scene.path_world is not None else path_world.Distribution()
     values.light_visibility = ctx.scene.tables.get("light.ray_visibility", self._path_light_empty)
     self._path.opts = values
