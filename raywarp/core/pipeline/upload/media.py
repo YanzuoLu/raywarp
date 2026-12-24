@@ -32,7 +32,7 @@ error under a medium material).
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Final
 
 import numpy as np
@@ -40,6 +40,7 @@ import warp as wp
 
 from raywarp.core.kernels.medium import MediumTable, Shells
 from raywarp.core.pipeline.derive.materials import material_values
+from raywarp.core.pipeline.gpu_scene.writable import Geometry, WritableAsset, bake_parts, bake_positions
 from raywarp.core.pipeline.upload.optics import graph_volumes, solid_leaves, solid_materials
 from raywarp.scene.model.medium import Medium, openpbr_medium
 from raywarp.scene.model.scene import Scene
@@ -244,17 +245,26 @@ class HostShells:
 
 
 def _objects(scene: Scene, candidates: Column[np.bool_]) -> list[list[int]]:
-  """The instances of every object (shared `prim`; an instance without one alone) that holds a
-  `candidates` instance, in order of first instance."""
-  prim = np.asarray(scene.instances.prim, np.int64)
-  groups: dict[int, list[int]] = {}
-  for i, p in enumerate(prim.tolist()):
-    key = p if p >= 0 else -1 - i
+  """Object groups with a candidate, in instance order. `medium_shell_groups` maps distinct prim
+  paths of one authored object to a shared shell identity without changing its instance names.
+  """
+  authored = scene.meta.get("medium_shell_groups")
+  authored = authored if isinstance(authored, dict) else {}
+  paths = scene.instances.paths.tolist()
+  groups: dict[tuple[str, int], list[int]] = {}
+  for i, p in enumerate(scene.instances.prim.tolist()):
+    group = authored.get(paths[p]) if p >= 0 else None
+    key = ("shell", group) if isinstance(group, int) else ("prim", p if p >= 0 else -1 - i)
     groups.setdefault(key, []).append(i)
   return [ids for ids in groups.values() if np.any(candidates[ids])]
 
 
-def _mesh_triangles(scene: Scene, ids: Sequence[int]) -> tuple[Rows[np.float64, 3], Rows[np.int64, 3], list[tuple[int, int]]]:
+type MeshGeometry = tuple[Rows[np.float32, 3], Rows[np.int32, 3]]
+
+
+def _mesh_triangles(
+  scene: Scene, ids: Sequence[int], current: Mapping[int, MeshGeometry],
+) -> tuple[Rows[np.float64, 3], Rows[np.int64, 3], list[tuple[int, int]]]:
   """World-space corner positions (k, 3, 3 flattened to 3k, 3), welded triangles (k, 3) and each
   mesh instance's (instance, first triangle) of the mesh instances `ids`."""
   inst = scene.instances
@@ -264,10 +274,17 @@ def _mesh_triangles(scene: Scene, ids: Sequence[int]) -> tuple[Rows[np.float64, 
   for i in ids:
     if int(inst.kind[i]) != int(InstanceKind.MESH) or int(inst.mesh[i]) < 0:
       continue
-    view = scene.meshes.get(int(inst.mesh[i]))
+    row = int(inst.mesh[i])
+    if row in current:
+      points, triangles = current[row]
+    else:
+      view = scene.meshes.get(row)
+      points, triangles = view.points, view.tris
+    if not len(triangles):
+      continue
     xf = np.asarray(inst.xform[i], np.float64)
-    p = np.asarray(view.points, np.float64).reshape(-1, 3) @ xf[:, :3].T + xf[:, 3]
-    t = np.asarray(view.tris, np.int64).reshape(-1, 3)
+    p = np.asarray(points, np.float64).reshape(-1, 3) @ xf[:, :3].T + xf[:, 3]
+    t = np.asarray(triangles, np.int64).reshape(-1, 3)
     corners.append(p[t].reshape(-1, 3))
     spans.append((i, start))
     start += len(t)
@@ -360,12 +377,15 @@ def _check_component(
 
 
 def _mesh_shells(
-  scene: Scene, media: HostMedia, material: Column[np.int64], medium_inst: Column[np.bool_], meshed: list[int]
+  scene: Scene, media: HostMedia, material: Column[np.int64], medium_inst: Column[np.bool_], meshed: list[int],
+  current: Mapping[int, MeshGeometry],
 ) -> tuple[list[int], list[int], list[tuple[int, Column[np.int64]]]]:
   """The shells of the mesh instances `meshed` of one object: per shell its flip and owner, and per
   instance with a shell face its faces' shell offset from the object's first mesh shell (-1:
   none)."""
-  pts, tris, spans = _mesh_triangles(scene, meshed)
+  pts, tris, spans = _mesh_triangles(scene, meshed, current)
+  if not len(tris):
+    return [], [], []
   comp, info = _components(pts, tris)
   ends = [s for _, s in spans[1:]] + [len(tris)]
   tri_inst = np.repeat([i for i, _ in spans], np.diff([s for _, s in spans] + [len(tris)]))
@@ -388,8 +408,17 @@ def _mesh_shells(
   return flip, owner, [(i, c) for i, c in local if np.any(c >= 0)]
 
 
-def host_shells(scene: Scene, media: HostMedia) -> HostShells:
-  """The shells of `scene` (module doc) bounding the media `media` (`host_media`).
+def _medium_instances(scene: Scene, media: HostMedia) -> tuple[Column[np.int64], Column[np.bool_]]:
+  """Instance material rows and which of them can bound a medium."""
+  material = np.asarray(scene.instances.material, np.int64)
+  has = (material >= 0) & (material < len(media.bounds))
+  medium_inst = np.zeros(len(material), bool)
+  medium_inst[has] = media.bounds[material[has]]
+  return material, medium_inst
+
+
+def host_shells(scene: Scene, media: HostMedia, current: Mapping[int, MeshGeometry] | None = None) -> HostShells:
+  """The shells of `scene` bounding the media `media`, with current geometry for writable rows.
 
   Raises:
     ValueError: an open, branching or inconsistently wound component of a medium material, a
@@ -397,10 +426,8 @@ def host_shells(scene: Scene, media: HostMedia) -> HostShells:
   """
   inst = scene.instances
   n = len(inst)
-  material = np.asarray(inst.material, np.int64)
-  has = (material >= 0) & (material < len(media.bounds))
-  medium_inst = np.zeros(n, bool)
-  medium_inst[has] = media.bounds[material[has]]
+  material, medium_inst = _medium_instances(scene, media)
+  current = {} if current is None else current
   instance_shell = np.full(n, -1, np.int32)
   instance_faces = np.full(n, -1, np.int32)
   face_component: list[np.ndarray] = []
@@ -432,7 +459,7 @@ def host_shells(scene: Scene, media: HostMedia) -> HostShells:
     if not any(medium_inst[i] for i in meshed):
       continue
     base = len(flip) - first
-    m_flip, m_owner, faces = _mesh_shells(scene, media, material, medium_inst, meshed)
+    m_flip, m_owner, faces = _mesh_shells(scene, media, material, medium_inst, meshed, current)
     flip += m_flip
     owner += m_owner
     for i, local in faces:
@@ -462,6 +489,35 @@ def host_shells(scene: Scene, media: HostMedia) -> HostShells:
   )
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class WritableShells:
+  """The uploaded scene and writable assets that contribute faces to its candidate shells."""
+
+  scene: Scene
+  assets: tuple[tuple[int, WritableAsset], ...]
+
+  @staticmethod
+  def of(scene: Scene, media: HostMedia, assets: Sequence[WritableAsset]) -> WritableShells | None:
+    """Keep the final host instance layout only if a writable row can affect a shell."""
+    if not assets:
+      return None
+    _, candidates = _medium_instances(scene, media)
+    rows = {int(scene.instances.mesh[i]) for ids in _objects(scene, candidates) for i in ids}
+    tracked = tuple((i, a) for i, a in enumerate(assets) if any(rows.intersection(c.rows) for c in a.copies))
+    return WritableShells(scene, tracked) if tracked else None
+
+  def geometry(self, geometries: Sequence[Geometry]) -> dict[int, MeshGeometry]:
+    """Bake the same per-material face numbering and winding as the writable BLASes."""
+    out: dict[int, MeshGeometry] = {}
+    for i, asset in self.assets:
+      geo = geometries[i]
+      for copy in asset.copies:
+        positions = bake_positions(geo, copy.shape)
+        parts = bake_parts(geo, copy.shape, positions, read_by_part=[frozenset()] * len(copy.rows))
+        out.update((row, (positions, part.triangles)) for row, part in zip(copy.rows, parts, strict=True))
+    return out
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class SceneMedia:
   """An uploaded scene's media (module doc): its medium rows and shells, on the host and the
@@ -471,9 +527,20 @@ class SceneMedia:
   shells: HostShells
   table: MediumTable
   shell_table: Shells
+  writable: WritableShells | None = None
+
+  def updated(self, geometry: Sequence[Geometry], changed: Collection[int], device: wp.DeviceLike) -> SceneMedia:
+    """Rebuilds shell ids and limits for updated geometry. Keeps captured tables if unchanged."""
+    writable = self.writable
+    if writable is None or not any(i in changed for i, _ in writable.assets):
+      return self
+    shells = host_shells(writable.scene, self.rows, writable.geometry(geometry))
+    if all(np.array_equal(getattr(shells, f.name), getattr(self.shells, f.name)) for f in dataclasses.fields(shells)):
+      return self
+    return dataclasses.replace(self, shells=shells, shell_table=device_shells(shells, device))
 
 
-def scene_media(scene: Scene, device: wp.DeviceLike) -> SceneMedia | None:
+def scene_media(scene: Scene, device: wp.DeviceLike, assets: Sequence[WritableAsset] = ()) -> SceneMedia | None:
   """The media of the uploaded `scene` (its final instance order; None: vacuum and no solid).
 
   Raises:
@@ -483,7 +550,10 @@ def scene_media(scene: Scene, device: wp.DeviceLike) -> SceneMedia | None:
   if not rows.active:
     return None
   shells = host_shells(scene, rows)
-  return SceneMedia(rows=rows, shells=shells, table=device_media(rows, device), shell_table=device_shells(shells, device))
+  return SceneMedia(
+    rows=rows, shells=shells, table=device_media(rows, device), shell_table=device_shells(shells, device),
+    writable=WritableShells.of(scene, rows, assets),
+  )
 
 
 def vacuum_media(device: wp.DeviceLike) -> SceneMedia:

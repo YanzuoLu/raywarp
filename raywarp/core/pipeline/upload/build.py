@@ -701,7 +701,7 @@ def _upload[S](  # noqa: PLR0915  # assembles the upload's host and device table
   source_frames = None
   if stretch is not None and scene.graph is not None and scene.graph.source_inverse_ops():
     source_frames = SourceFrames.of(shapes.mesh, stretch, before_bake, baked.unscaled)
-  media = scene_media(scene, device)
+  media = scene_media(scene, device, assets)
   return GpuScene(
     device=device,
     deformables=flex,

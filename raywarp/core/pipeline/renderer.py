@@ -14,7 +14,7 @@ import dataclasses
 import functools
 import math
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Self, cast
 
 import numpy as np
@@ -42,6 +42,7 @@ from raywarp.core.pipeline.gpu_scene.binding import SLOTS, Slots
 from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes, Manifest, _AppendPlan, check_append_budget
 from raywarp.core.pipeline.gpu_scene.generated import GeneratedPlan, GeneratedPool
 from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, GpuScene, shadow_casters
+from raywarp.core.pipeline.gpu_scene.writable import Geometry
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.pipeline.upload import build as upload_lib
@@ -437,6 +438,8 @@ class Renderer[S](RendererControls[S]):
     }
     try:
       if scene.meshes.writable is not None:
+        if append is not None and scene.media is not None:
+          scene.media = scene.media.updated(append.geometry, range(len(append.geometry)), self.device)
         self._writable = DynamicMeshes(
           scene.meshes,
           mesh_instances=scene.mesh_instances,
@@ -1365,11 +1368,27 @@ class Renderer[S](RendererControls[S]):
     sample = arguments.check_int("sample", sample, low=0)
     self._poll_trace_failures()
     before_relayout = self._drain_source_frames if self._watch.validator.source is not None else None
-    relaid, dirty = self._writable.update(updates, frame=frame, sample=sample, before_relayout=before_relayout)
-    if relaid:
-      # The pools were allocated again: the BLAS tables and every struct and graph reading them.
+    media = self.scene.media
+
+    def prepare_geometry(geometry: Sequence[Geometry], changed: Collection[int]) -> None:
+      nonlocal media
+      if media is not None:
+        media = media.updated(geometry, changed, self.device)
+
+    relaid, dirty = self._writable.update(
+      updates, frame=frame, sample=sample, before_relayout=before_relayout,
+      prepare_geometry=prepare_geometry if media is not None and media.writable is not None else None,
+    )
+    shell_changed = media is not self.scene.media
+    if shell_changed:
+      if self.device.is_cuda:
+        wp.synchronize_stream(wp.get_stream(self.device))
+      self.scene.media = media
+    if relaid or shell_changed:
+      # Rebuild structs and graphs reading replaced mesh or shell tables.
       self._changed()
-      self._bind_tangents()
+      if relaid:
+        self._bind_tangents()
       self._backend.configure(self.context())
     self._refresh_round()
     follows = sample == 0 and self._mesh_frame is not None and frame == self._mesh_frame + 1

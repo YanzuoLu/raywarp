@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import TYPE_CHECKING, Final, final
 
 import numpy as np
@@ -714,6 +714,7 @@ class DynamicMeshes:
 
   def update(
     self, updates: Sequence[MeshUpdate], *, frame: int, sample: int, before_relayout: Callable[[], None] | None = None,
+    prepare_geometry: Callable[[Sequence[Geometry], Collection[int]], None] | None = None,
   ) -> tuple[bool, bool]:
     """Rewrites the assets of `updates` (one each); returns (whether the pools were allocated
     again: the Renderer's structures and graphs read them, built again; whether any geometry
@@ -751,6 +752,8 @@ class DynamicMeshes:
       lay = self._sizing.grown_layout(self._layout, geometry, frame, sample)
     else:
       lay = None
+    if prepare_geometry is not None:
+      prepare_geometry(geometry, {a for a, change in changes.items() if change.points or change.triangles})
     for a, change in changes.items():
       if change.points or change.triangles or change.corners or change.generated:
         geometry[a] = geometry[a].snapshot(self._geometry[a])
