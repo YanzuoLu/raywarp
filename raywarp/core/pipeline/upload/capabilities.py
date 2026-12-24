@@ -5,6 +5,7 @@ on (`PreparedMaterialCapabilities`); what each material's shader graph leaves ca
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from collections.abc import Iterable
 
@@ -67,7 +68,7 @@ def capabilities(  # noqa: PLR0913  # the upload's parts, keyword-only
   matid = inst.material[rendered]
   rendered_mats = np.unique(matid[matid >= 0]).astype(np.int64)
   # The rows the rendered materials' graph leaves shade with (`_graph_bases`) compile in as theirs.
-  bases, coat_bound = _graph_bases(scene.graph, rendered_mats.tolist())
+  bases, coats = _graph_bases(scene.graph, rendered_mats.tolist())
   reached = np.union1d(rendered_mats, bases)
   _set_pending_surface_ext(tables.layer_flags, tables.surface_ext)
   colored_instances = rendered[plan.vertex_colors[rendered]]
@@ -90,7 +91,7 @@ def capabilities(  # noqa: PLR0913  # the upload's parts, keyword-only
     physical_emission=True,
     transmissive=bool(np.any(inst.transmissive[rendered])) or graph_transmit,
     diffuse_roughness=bool(np.any(tables.derived.base_diffuse_roughness[reached] > 0.0)),
-    clearcoat=bool(np.any(inst.coat[rendered] > 0.0)) or bool(np.any(tables.derived.coat[bases] > 0.0)) or len(coat_bound) > 0,
+    clearcoat=bool(np.any(inst.coat[rendered] > 0.0)) or bool(np.any(tables.derived.coat[bases] > 0.0)) or len(coats.weight) > 0,
     sun_disc=info.sun_disc,
     has_ies=info.has_ies,
     has_textured_lights=info.has_textured_lights,
@@ -99,16 +100,33 @@ def capabilities(  # noqa: PLR0913  # the upload's parts, keyword-only
     alpha_cutout=bool(np.any(tables.cutoff[rendered_mats] > 0.0)),
     vertex_colors=colored,
     unlit_emission=bool(np.any(inst.shading[rendered] & int(ShadingFlag.UNLIT | ShadingFlag.DISPLAY_EMISSION))),
-    layers=_layer_use(tables, reached, coat_bound),
+    layers=_layer_use(tables, reached, coats),
   )
 
 
-def _graph_bases(graph: GraphProgram | None, materials: Iterable[int]) -> tuple[Column[np.int64], Column[np.int64]]:
-  """(the base rows of the live leaves of the graphs of `materials`, those of them a live leaf
-  binds a coat weight on that may be above 0: `Binding.COAT` coats its base row, which may have
-  no coat of its own), each sorted and distinct."""
+@dataclasses.dataclass(slots=True, frozen=True)
+class _GraphCoats:
+  """The base rows whose coat a live graph leaf changes, each sorted and distinct.
+
+  Attributes:
+    weight: a leaf binds a coat weight that may be above 0 (`Binding.COAT` coats its base row,
+      which may have no coat of its own).
+    normal: a leaf binds the coat's normal.
+    base_normal: a leaf binds the base's normal or its bump.
+  """
+
+  weight: Column[np.int64]
+  normal: Column[np.int64]
+  base_normal: Column[np.int64]
+
+
+def _graph_bases(graph: GraphProgram | None, materials: Iterable[int]) -> tuple[Column[np.int64], _GraphCoats]:
+  """(the base rows of the live leaves of the graphs of `materials`, sorted and distinct, those of
+  them whose coat a leaf changes)."""
   bases: set[int] = set()
   coated: set[int] = set()
+  normals: set[int] = set()
+  base_normals: set[int] = set()
   if graph is not None:
     for m in materials:
       if not graph.has_graph(m):
@@ -119,10 +137,16 @@ def _graph_bases(graph: GraphProgram | None, materials: Iterable[int]) -> tuple[
         if base < 0:
           continue
         bases.add(base)
-        row = graph.leaf_bindings(leaf).get(Binding.COAT)
+        bound = graph.leaf_bindings(leaf)
+        row = bound.get(Binding.COAT)
         if row is not None and may_be_nonzero(graph.binding_value(known, row)):
           coated.add(base)
-  return np.array(sorted(bases), np.int64), np.array(sorted(coated), np.int64)
+        if Binding.COAT_NORMAL in bound:
+          normals.add(base)
+        if Binding.NORMAL in bound or Binding.HEIGHT in bound:
+          base_normals.add(base)
+  rows, *coats = (np.array(sorted(ids), np.int64) for ids in (bases, coated, normals, base_normals))
+  return rows, _GraphCoats(*coats)
 
 
 def _graph_translucency(
@@ -248,17 +272,17 @@ def _prepared_capabilities(
   colored, vertex_alpha = _prepared_vertex_colors(scene, plan, rendered)
   covered = (derived.base[:, 3] < 1.0) | np.asarray(tables.alpha_map, bool) | (tables.cutoff > 0.0)
   graph_cover, graph_transmit = _graph_translucency(scene.graph, every_mat.tolist(), covered, derived.transmissive)
-  _bases, coat_bound = _graph_bases(scene.graph, every_mat.tolist())
+  _bases, coats = _graph_bases(scene.graph, every_mat.tolist())
   return PreparedMaterialCapabilities(
     textures=_texture_slots(tables, every_mat),
     world_uv=bool(np.any(plans.world)),
     alpha_cutout=bool(np.any(tables.cutoff > 0.0)),
     alpha_map=bool(np.any(tables.alpha_map)),
     has_alpha=bool(np.any((derived.base[:, 3] > 0.0) & (derived.base[:, 3] < 1.0))) or vertex_alpha or graph_cover,
-    clearcoat=bool(np.any(derived.coat > 0.0)) or len(coat_bound) > 0,
+    clearcoat=bool(np.any(derived.coat > 0.0)) or len(coats.weight) > 0,
     transmissive=bool(np.any(derived.transmissive)) or graph_transmit,
     vertex_colors=colored,
-    layers=_layer_use(tables, every_mat, coat_bound),
+    layers=_layer_use(tables, every_mat, coats),
     unlit_emission=bool(
       np.any(np.asarray(scene.materials.ext_flags) & int(MaterialFlags.UNLIT | MaterialFlags.DISPLAY_EMISSION))
     ),
@@ -315,17 +339,19 @@ def _texture_slots(tables: PreparedMaterials, ids: Column[np.int64]) -> TextureS
   )
 
 
-def _layer_use(tables: PreparedMaterials, ids: Column[np.int64], coat_bound: Column[np.int64]) -> LayerUse:
-  """The layered lobes of exactly the material rows `ids`, those among them in `coat_bound`
-  coated (a graph leaf's coat weight, `_graph_bases`)."""
+def _layer_use(tables: PreparedMaterials, ids: Column[np.int64], coats: _GraphCoats) -> LayerUse:
+  """The layered lobes of exactly the material rows `ids`, with what graph leaves change on their
+  `coats`."""
   layers = tables.derived.layers
   flags = tables.layer_flags[ids]
-  coated = (tables.derived.coat[ids] > 0.0) | np.isin(ids, coat_bound)
+  own = (flags & int(LayerFlag.COAT_BASE_NORMAL)) == 0
+  coated = (tables.derived.coat[ids] > 0.0) | np.isin(ids, coats.weight)
   mapped = tables.texid.shape[1] > int(TexRole.ANISOTROPY) and bool(np.any(tables.texid[ids, TexRole.ANISOTROPY] >= 0))
   has_base_nmap = tables.texid[ids, int(TexRole.NORMAL)] >= 0
   return LayerUse(
     anisotropy=bool(np.any(layers.anisotropy[ids, 0] != 0.0)) or mapped,
     fuzz=bool(np.any(layers.fuzz[ids, 0] > 0.0)),
     coat=bool(np.any(coated & ((flags & int(LayerFlag.COAT_OPENPBR)) != 0))),
-    coat_own_normal=bool(np.any(coated & ((flags & int(LayerFlag.COAT_BASE_NORMAL)) == 0) & has_base_nmap)),
+    coat_own_normal=bool(np.any(coated & own & has_base_nmap)),
+    coat_bound_normal=bool(np.any(coated & (np.isin(ids, coats.normal) | (own & np.isin(ids, coats.base_normal))))),
   )

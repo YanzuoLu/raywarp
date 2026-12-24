@@ -779,6 +779,13 @@ def _upload[S](  # noqa: PLR0915  # assembles the upload's host and device table
       leaf_slots=tables.leaf_slots,
       leaf_affine=tables.leaf_affine,
     ),
+    graph_world_origin=tuple(map(float, scene.meta.get("graph_world_origin", (0.0, 0.0, 0.0)))),
+    graph_surface_kind=wp.array(scene.meta["graph_surface_kind"], dtype=wp.int32, device=device)
+    if "graph_surface_kind" in scene.meta
+    else None,
+    graph_name_seed=wp.array(
+      [scene.meta["graph_name_seed"].get(name, 0) for name in names], dtype=wp.uint32, device=device,
+    ) if "graph_name_seed" in scene.meta else None,
     instance_stretch=None if stretch is None else wp.array(stretch, dtype=wp.mat33, device=device),
     _source_frames=source_frames,
     _first_merged_instance=first_merged,

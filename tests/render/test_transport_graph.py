@@ -5,8 +5,8 @@ enters through one leaf, takes that leaf's medium and index and leaves through i
 Mix of a glass and an opaque emitter the weighted sum of the glass and the emitter. A camera inside
 mixed shells starts in each combination of their leaves' media with the product of their weights.
 A MASK leaf tests its opacity times its mapped texel against its cutoff as a plain surface does,
-and a leaf's COAT, base color and emission bindings shade as the same inputs authored on its base
-row."""
+and a leaf's COAT, base color, emission, index and coat roughness bindings shade as the same
+inputs authored on its base row, its coat normal as the normal a coat flag selects."""
 
 from __future__ import annotations
 
@@ -18,8 +18,8 @@ import pytest
 
 import raywarp as rw
 from raywarp.core.trace.optix.dispatch import needs_transport
-from raywarp.scene.model.shader_graph import Binding, GraphBuilder
-from raywarp.scene.model.types import Slot
+from raywarp.scene.model.shader_graph import Binding, GraphBuilder, Op
+from raywarp.scene.model.types import MaterialFlags, Slot
 
 DEVICE = "cpu"
 RES = 24
@@ -219,15 +219,18 @@ _LIT = rw.Material(
       {Binding.EMISSION: (0.9, 0.2, 0.1)},
       {"emission_color": (0.9, 0.2, 0.1), "emission_luminance": 1.0},
     ),
+    ({}, {Binding.IOR: 1.9}, {"specular_ior": 1.9}),
+    ({"coat_weight": 1.0}, {Binding.COAT_ROUGHNESS: 0.45}, {"coat_weight": 1.0, "coat_roughness": 0.45}),
   ],
-  ids=["base_and_coat", "emission", "emission_from_dark"],
+  ids=["base_and_coat", "emission", "emission_from_dark", "index", "coat_roughness"],
 )
 def test_leaf_bindings_shade_as_the_same_static_inputs(
   authored: dict[str, object], bindings: dict[Binding, object], static: dict[str, object]
 ) -> None:
-  """A lit leaf binding its base color and coat together, or its emission alone (in nits: the
-  emission color at luminance 1; on a base row that emits nothing too), shades as the leaf without
-  bindings on a base row authored with those values (`static`; the other inputs as authored)."""
+  """A lit leaf binding its base color and coat together, its index, its coat's roughness, or its
+  emission alone (in nits: the emission color at luminance 1; on a base row that emits nothing
+  too), shades as the leaf without bindings on a base row authored with those values (`static`;
+  the other inputs as authored)."""
 
   def lit(base: rw.Material, bound: dict[Binding, object]) -> np.ndarray:
     b = _walls(behind=True)
@@ -237,3 +240,30 @@ def test_leaf_bindings_shade_as_the_same_static_inputs(
   got = lit(dataclasses.replace(_LIT, **authored), bindings)
   assert not np.allclose(got, lit(dataclasses.replace(_LIT, **authored), {}), rtol=1e-3)
   np.testing.assert_allclose(got, lit(dataclasses.replace(_LIT, **static), {}), rtol=1e-6, atol=1e-7)
+
+
+def test_a_bound_coat_normal_turns_the_coat_alone() -> None:
+  """Over a leaf whose graph tilts the base's normal, a coat bound to the unmapped normal shades as
+  a coat with a frame of its own, one bound to the tilted normal as a coat sharing the base's
+  (`MaterialFlags.COAT_BASE_NORMAL`)."""
+
+  def lit(shared: bool, coat: str | None) -> np.ndarray:
+    b = _walls(behind=True)
+    b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=30.0, radius=0.05, xform=np.c_[np.eye(3), [0.8, 0.6, 1.5]]))
+    flags = int(MaterialFlags.COAT_BASE_NORMAL) if shared else 0
+    leaf = b.add_material(dataclasses.replace(_LIT, coat_weight=1.0, ext=rw.scene.RaywarpExt(flags=flags)))
+    root = b.add_material(rw.Material(name="root"))
+    g = GraphBuilder()
+    own = g.node(Op.NORMAL, [])
+    tilted = g.node(Op.VECTOR_MATH, [own, g.const((0.3, 0.2, 0.0)), own, g.const(1.0)], sub=0)
+    bindings = {Binding.NORMAL: tilted}
+    if coat is not None:
+      bindings[Binding.COAT_NORMAL] = own if coat == "own" else tilted
+    b.set_material_graph(root, g.build(g.leaf(leaf, bindings)))
+    b.add_instance("sphere", size=(0.4, 0.4, 0.4), material=root, path="/sphere")
+    return _render(b.build())
+
+  own, base = lit(False, None), lit(True, None)
+  assert not np.allclose(own, base, rtol=1e-2)
+  np.testing.assert_allclose(lit(True, "own"), own, rtol=1e-5, atol=1e-6)
+  np.testing.assert_allclose(lit(False, "tilted"), base, rtol=1e-5, atol=1e-6)

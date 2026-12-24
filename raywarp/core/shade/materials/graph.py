@@ -43,6 +43,7 @@ from raywarp.scene.model.shader_graph import (
   CODE_NPARAM,
   CODE_OP,
   CODE_PARAM,
+  ENUMS,
   LEAF_BINDING,
   LEAF_MATERIAL,
   LEAF_NBINDING,
@@ -130,6 +131,16 @@ class ShadingPoint:
   """
 
   position: wp.vec3
+  instance: wp.int32
+  attribute: wp.vec4
+  bump_dx: wp.vec3
+  bump_dy: wp.vec3
+  bump_uv0: wp.vec4
+  bump_uv1: wp.vec4
+  bump_generated_dx: wp.vec3
+  bump_generated_dy: wp.vec3
+  bump_attribute_dx: wp.vec4
+  bump_attribute_dy: wp.vec4
   object_position: wp.vec3
   generated: wp.vec3
   generated_primitive: bool
@@ -1883,6 +1894,7 @@ def source_point(
   origin = object_origin(tables, worldid, iid, pos, pose)
   inverse = wp.inverse(linear)
   sp.position = point
+  sp.instance = iid
   sp.object_linear = linear
   sp.object_position = inverse @ (point - origin)
   sp.object_to_world = _affine(linear, origin)
@@ -1957,6 +1969,113 @@ def normal_map_op(space: int, color: wp.vec3, strength: float, options: wp.vec4,
 
 
 # ------------------------------------------------------------------------------------------------
+# Cycles SVM value operators (`map_range.h`, `white_noise.h`, `brick.h`, `vector_rotate.h`).
+
+
+@wp.func
+def map_range(
+  kind: int, vector: bool, clamp_result: bool, value: float, lo: float, hi: float, a: float, b: float, steps: float,
+) -> float:
+  f = float(0.0)
+  if lo != hi:
+    reversed_edges = not vector and lo > hi and kind >= 2
+    if reversed_edges:
+      f = (value - hi) / (lo - hi)
+    else:
+      f = (value - lo) / (hi - lo)
+    if kind == 1:
+      f = wp.floor(f * (steps + 1.0)) / steps if steps > 0.0 else 0.0
+    elif kind == 2:
+      f = wp.clamp(f, 0.0, 1.0)
+      f = (3.0 - 2.0 * f) * (f * f)
+    elif kind == 3:
+      f = wp.clamp(f, 0.0, 1.0)
+      f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0)
+    if reversed_edges:
+      f = 1.0 - f
+  result = a + f * (b - a) if vector or lo != hi else 0.0
+  return wp.clamp(result, wp.min(a, b), wp.max(a, b)) if clamp_result and kind < 2 else result
+
+
+@wp.func
+def white_noise(dim: int, v: wp.vec3, w: float, color: bool) -> wp.vec4:
+  x, y, z = v[0], v[1], v[2]
+  f, g, b = float(0.0), float(0.0), float(0.0)
+  if dim == 1:
+    f = hash_float(w)
+    if color:
+      g, b = hash_float2(w, 1.0), hash_float2(w, 2.0)
+  elif dim == 2:
+    f = hash_float2(x, y)
+    if color:
+      g, b = hash_float3(x, y, 1.0), hash_float3(x, y, 2.0)
+  elif dim == 3:
+    f = hash_float3(x, y, z)
+    if color:
+      g, b = hash_float4(x, y, z, 1.0), hash_float4(x, y, z, 2.0)
+  else:
+    f = hash_float4(x, y, z, w)
+    if color:
+      g, b = hash_float4(z, x, w, y), hash_float4(w, z, y, x)
+  return wp.vec4(f, g, b, wp.where(color, 1.0, 0.0))
+
+
+@wp.func
+def brick(
+  p: wp.vec3, mortar_size: float, smooth: float, bias: float, width: float, height: float, options: wp.vec4,
+) -> wp.vec2:
+  row = int(wp.floor(p[1] / height))
+  offset_frequency, squash_frequency = int(options[1]), int(options[3])
+  offset = float(0.0)
+  if offset_frequency != 0 and squash_frequency != 0:
+    if row % squash_frequency == 0:
+      width = width * options[2]
+    if row % offset_frequency == 0:
+      offset = width * options[0]
+  block = int(wp.floor((p[0] + offset) / width))
+  x = p[0] + offset - width * float(block)
+  y = p[1] - height * float(row)
+  n = ((wp.uint32(row) << wp.uint32(16)) + (wp.uint32(block) & wp.uint32(0xFFFF)) + wp.uint32(1013)) & wp.uint32(0x7FFFFFFF)
+  n = (n >> wp.uint32(13)) ^ n
+  h = (n * (n * n * wp.uint32(60493) + wp.uint32(19990303)) + wp.uint32(1376312589)) & wp.uint32(0x7FFFFFFF)
+  tint = wp.clamp(0.5 * (float(h) / 1073741824.0) + bias, 0.0, 1.0)
+  distance = wp.min(wp.min(x, y), wp.min(width - x, height - y))
+  mortar = float(0.0)
+  if distance < mortar_size:
+    if smooth == 0.0:
+      mortar = 1.0
+    else:
+      t = wp.clamp((1.0 - distance / mortar_size) / smooth, 0.0, 1.0)
+      mortar = t * t * (3.0 - 2.0 * t)
+  return wp.vec2(tint, mortar)
+
+
+@wp.func
+def vector_rotate(
+  kind: int, invert: bool, value: wp.vec3, centre: wp.vec3, axis: wp.vec3, angle: float, rotation: wp.vec3,
+) -> wp.vec3:
+  v = value - centre
+  if kind == 4:
+    m = euler_rows(rotation)
+    if invert:
+      m = wp.transpose(m)
+    return centre + m @ v
+  if kind == 1:
+    axis = wp.vec3(1.0, 0.0, 0.0)
+  elif kind == 2:
+    axis = wp.vec3(0.0, 1.0, 0.0)
+  elif kind == 3:
+    axis = wp.vec3(0.0, 0.0, 1.0)
+  length = wp.length(axis)
+  if length == 0.0:
+    return value
+  axis = axis / length
+  if invert:
+    angle = -angle
+  c, s = wp.cos(angle), wp.sin(angle)
+  return centre + v * c + wp.cross(axis, v) * s + axis * wp.dot(axis, v) * (1.0 - c)
+
+
 # The interpreter.
 
 
@@ -1991,13 +2110,162 @@ def _image(tables: GraphTables, row: int, uv: wp.vec3, ctx: ShadingPoint) -> wp.
 
 
 @wp.func
+def _box_weights(normal: wp.vec3, blend: float) -> wp.vec3:
+  """How much each axis' face of a box projection shows at the object-space `normal`: one face,
+  or a blend of two or three within `blend` of their edges (Cycles' `svm_node_tex_image_box`)."""
+  n = wp.vec3(wp.abs(normal[0]), wp.abs(normal[1]), wp.abs(normal[2]))
+  n = n / (n[0] + n[1] + n[2])
+  limit = 0.5 * (1.0 + blend)
+  if n[0] > limit * (n[0] + n[1]) and n[0] > limit * (n[0] + n[2]):
+    return wp.vec3(1.0, 0.0, 0.0)
+  if n[1] > limit * (n[0] + n[1]) and n[1] > limit * (n[1] + n[2]):
+    return wp.vec3(0.0, 1.0, 0.0)
+  if n[2] > limit * (n[0] + n[2]) and n[2] > limit * (n[1] + n[2]):
+    return wp.vec3(0.0, 0.0, 1.0)
+  if blend <= 0.0:
+    return wp.vec3(1.0, 0.0, 0.0)
+  low = 0.5 * (1.0 - blend)
+  if n[2] < (1.0 - limit) * (n[1] + n[0]):
+    w = wp.clamp((n[0] / (n[0] + n[1]) - low) / blend, 0.0, 1.0)
+    return wp.vec3(w, 1.0 - w, 0.0)
+  if n[0] < (1.0 - limit) * (n[1] + n[2]):
+    w = wp.clamp((n[1] / (n[1] + n[2]) - low) / blend, 0.0, 1.0)
+    return wp.vec3(0.0, w, 1.0 - w)
+  if n[1] < (1.0 - limit) * (n[0] + n[2]):
+    w = wp.clamp((n[0] / (n[0] + n[2]) - low) / blend, 0.0, 1.0)
+    return wp.vec3(w, 0.0, 1.0 - w)
+  return ((2.0 - limit) * n + wp.vec3(limit - 1.0)) / (2.0 * limit - 1.0)
+
+
+@wp.func
+def _box_image(tables: GraphTables, row: int, p: wp.vec3, blend: float, ctx: ShadingPoint) -> wp.vec4:
+  """IMAGE with a box projection: binding `row`'s texture on the faces of the box around `p`."""
+  tex = tables.bindings[row, wp.static(BINDING_TEXTURE)]
+  if tex < 0:
+    return wp.vec4(0.0)
+  n = _safe_unit(_v3(wp.transpose(ctx.object_to_world) @ _v4(ctx.n, 0.0)))
+  weight = _box_weights(n, blend)
+  out = wp.vec4(0.0)
+  for axis in range(3):
+    if weight[axis] > 0.0:
+      # The images face outward, none mirrored.
+      u, v = wp.where(axis == 1, p[0], p[1]), wp.where(axis == 2, p[0], p[2])
+      if wp.where(axis == 0, n[0] < 0.0, n[axis] > 0.0):
+        u = 1.0 - u
+      out += weight[axis] * texture.sample_layout(tables.textures[tex], tables.tex_layout[tex], wp.vec2(u, v), 0.0)
+  return out
+
+
+@wp.func
 def _ray_flag(kind: int, sub: int) -> float:
   return wp.where((kind & (1 << sub)) != 0, 1.0, 0.0)
 
 
 @wp.func
+def _attribute_value(v: wp.vec4, first: int, sub: int, output: int) -> wp.vec4:
+  """ATTRIBUTE: the attribute stored in the channels of `v` from `first` on; Alpha has its own."""
+  x = v[first]
+  if sub == wp.static(ENUMS["attribute.kind"]["FLOAT"]) or output == 3:
+    return wp.vec4(x, x, x, 1.0)
+  y = v[first + 1]
+  z = float(0.0)
+  if sub != wp.static(ENUMS["attribute.kind"]["FLOAT2"]):
+    z = v[first + 2]
+  elif output == 2:
+    return wp.vec4(x, 0.0, 0.0, 0.0)
+  if output == 2:
+    return wp.vec4((x + y + z) * wp.static(1.0 / 3.0), 0.0, 0.0, 0.0)
+  return wp.vec4(x, y, z, 1.0)
+
+
+@wp.func
+def _vector_transform(kind: int, source: int, target: int, v: wp.vec3, origin: wp.vec3, ctx: ShadingPoint) -> wp.vec3:
+  """VECTOR_TRANSFORM: a direction, point or normal of space `source` (world, object, camera) in
+  space `target`; `origin` is the authored world's place of the renderer's origin."""
+  if source == target:
+    return v
+  point = wp.where(kind == wp.static(ENUMS["vector_transform.vector_type"]["POINT"]), 1.0, 0.0)
+  normal = kind == wp.static(ENUMS["vector_transform.vector_type"]["NORMAL"])
+  camera_to_world = wp.transpose(ctx.world_to_camera)  # of its orthonormal linear part
+  h = _v4(v, point)
+  w = v - point * origin
+  if source == wp.static(ENUMS["vector_transform.space"]["OBJECT"]):
+    w = _v3(ctx.object_to_world @ h)
+    if normal:
+      w = _safe_unit(_v3(wp.transpose(ctx.world_to_object) @ h))
+  elif source == wp.static(ENUMS["vector_transform.space"]["CAMERA"]):
+    shift = point * wp.vec3(ctx.world_to_camera[0, 3], ctx.world_to_camera[1, 3], ctx.world_to_camera[2, 3])
+    w = _v3(camera_to_world @ _v4(v - shift, 0.0))
+    if normal:
+      w = _safe_unit(w)
+  h = _v4(w, point)
+  if target == wp.static(ENUMS["vector_transform.space"]["OBJECT"]):
+    if normal:
+      return _safe_unit(_v3(wp.transpose(ctx.object_to_world) @ h))
+    return _v3(ctx.world_to_object @ h)
+  if target == wp.static(ENUMS["vector_transform.space"]["CAMERA"]):
+    out = _v3(ctx.world_to_camera @ h)
+    if normal:
+      return _safe_unit(out)
+    return out
+  return w + point * origin
+
+
+@wp.func
+def _camera_value(v: wp.vec3, output: int) -> wp.vec4:
+  if output == 0:
+    return _v4(_safe_unit(v), 0.0)
+  f = wp.where(output == 1, v[2], wp.length(v))
+  return wp.vec4(f, 0.0, 0.0, 0.0)
+
+
+@wp.func
+def _offset_coord(t: GraphTables, ctx: ShadingPoint, params: wp.vec4, step: wp.vec4) -> wp.vec4:
+  op, sub, output = int(params[0]), int(params[1]), int(params[2])
+  x, y = step[0], step[1]
+  dp = x * ctx.bump_dx + y * ctx.bump_dy
+  if op == wp.static(int(Op.POSITION)):
+    return _v4(ctx.position + t.world_origin + dp, 0.0)
+  if op == wp.static(int(Op.OBJECT)):
+    return _v4(ctx.object_position + _v3(ctx.world_to_object @ _v4(dp, 0.0)), 0.0)
+  if op == wp.static(int(Op.GENERATED)):
+    if ctx.generated_primitive:
+      obj = ctx.object_position + _v3(ctx.world_to_object @ _v4(dp, 0.0))
+      return _v4(wp.cw_mul(obj, ctx.generated_scale) + ctx.generated_offset, 0.0)
+    return _v4(ctx.generated + x * ctx.bump_generated_dx + y * ctx.bump_generated_dy, 0.0)
+  if op == wp.static(int(Op.UV)):
+    uv = wp.where(sub == 1, ctx.uv1, ctx.uv0)
+    d = wp.where(sub == 1, ctx.bump_uv1, ctx.bump_uv0)
+    return wp.vec4(uv[0] + x * d[0] + y * d[2], uv[1] + x * d[1] + y * d[3], 0.0, 0.0)
+  if op == wp.static(int(Op.ATTRIBUTE)):
+    attribute = ctx.attribute + x * ctx.bump_attribute_dx + y * ctx.bump_attribute_dy
+    return _attribute_value(attribute, int(params[3]), sub, output)
+  cam, window = project_window(ctx.world_to_camera, ctx.projection, ctx.position + dp)
+  if op == wp.static(int(Op.WINDOW)):
+    return _v4(window, 0.0)
+  if op == wp.static(int(Op.CAMERA_DATA)):
+    return _camera_value(cam, output)
+  return _v4(cam, 0.0)
+
+
+@wp.func
+def _perturb_point(
+  ctx: ShadingPoint, normal: wp.vec3, dx: wp.vec3, dy: wp.vec3, hx: float, hy: float,
+  width: float, distance: float, strength: float, object_space: bool,
+) -> wp.vec3:
+  if distance == 0.0 or strength <= 0.0:
+    return normal
+  if object_space:
+    inv = wp.inverse(ctx.object_linear)
+    obj_n = _safe_unit(wp.transpose(ctx.object_linear) @ normal)
+    n = bump.perturb(obj_n, inv @ dx, inv @ dy, hx, hy, width, distance, strength)
+    return _safe_unit(wp.transpose(inv) @ n)
+  return bump.perturb(normal, dx, dy, hx, hy, width, distance, strength)
+
+
+@wp.func(inline=False)
 def run_code(tables: GraphTables, root: int, ctx: ShadingPoint, lane: int, scratch: wp.array3d[wp.vec4], page: int):  # noqa: C901, PLR0915 (one branch per op)
-  """Runs root `root`'s instructions at `ctx` into page `page` of lane `lane`."""
+  """Runs one root into the lane's chosen page, with one interpreter shared by all hit samples."""
   start = tables.roots[root, wp.static(ROOT_CODE)]
   count = tables.roots[root, wp.static(ROOT_NCODE)]
   for i in range(start, start + count):
@@ -2014,7 +2282,7 @@ def run_code(tables: GraphTables, root: int, ctx: ShadingPoint, lane: int, scrat
     if op == wp.static(int(Op.CONST)):
       r = tables.params[p0]
     elif op == wp.static(int(Op.POSITION)):
-      r = _v4(ctx.position, 0.0)
+      r = _v4(ctx.position + tables.world_origin, 0.0)
     elif op == wp.static(int(Op.OBJECT)):
       r = _v4(ctx.object_position, 0.0)
     elif op == wp.static(int(Op.GENERATED)):
@@ -2033,6 +2301,45 @@ def run_code(tables: GraphTables, root: int, ctx: ShadingPoint, lane: int, scrat
         r = _v4(ctx.n, 0.0)
     elif op == wp.static(int(Op.CAMERA)):
       r = _v4(ctx.camera, 0.0)
+    elif op == wp.static(int(Op.CAMERA_DATA)):
+      r = _camera_value(ctx.camera, out)
+    elif op == wp.static(int(Op.BACKFACING)):
+      r = wp.vec4(wp.where(wp.dot(ctx.ng, ctx.incoming) < 0.0, 1.0, 0.0), 0.0, 0.0, 0.0)
+    elif op == wp.static(int(Op.OBJECT_RANDOM)):
+      if ctx.instance >= 0 and ctx.instance < tables.name_seed.shape[0]:
+        r = wp.vec4(_to_float(hash_uint2(tables.name_seed[ctx.instance], wp.uint32(0))), 0.0, 0.0, 0.0)
+    elif op == wp.static(int(Op.ATTRIBUTE)):
+      r = _attribute_value(ctx.attribute, int(tables.params[p0][0]), sub, out)
+    elif op == wp.static(int(Op.OFFSET_COORD)):
+      r = _offset_coord(tables, ctx, tables.params[p0], tables.params[p0 + 1])
+    elif op == wp.static(int(Op.AFFINE)):
+      point = _v4(_v3(_arg(tables, scratch, page, lane, a0, 0)), 1.0)
+      r = wp.vec4(
+        wp.dot(tables.params[p0], point), wp.dot(tables.params[p0 + 1], point), wp.dot(tables.params[p0 + 2], point), 0.0
+      )
+    elif op == wp.static(int(Op.VECTOR_TRANSFORM)):
+      turned = _vector_transform(
+        sub,
+        wp.int32(_arg(tables, scratch, page, lane, a0, 1)[0]),
+        wp.int32(_arg(tables, scratch, page, lane, a0, 2)[0]),
+        _v3(_arg(tables, scratch, page, lane, a0, 0)),
+        tables.world_origin,
+        ctx,
+      )
+      r = _v4(turned, 0.0)
+    elif op == wp.static(int(Op.BUMP_NORMAL)):
+      bump_height = _arg(tables, scratch, page, lane, a0, 0)[0]
+      bump_dist = _arg(tables, scratch, page, lane, a0, 5)[0]
+      if _arg(tables, scratch, page, lane, a0, 7)[0] != 0.0:
+        bump_dist = -bump_dist
+      bump_n = _perturb_point(
+        ctx, _v3(_arg(tables, scratch, page, lane, a0, 3)), ctx.bump_dx, ctx.bump_dy,
+        _arg(tables, scratch, page, lane, a0, 1)[0] - bump_height,
+        _arg(tables, scratch, page, lane, a0, 2)[0] - bump_height,
+        _arg(tables, scratch, page, lane, a0, 6)[0], bump_dist, _arg(tables, scratch, page, lane, a0, 4)[0],
+        _arg(tables, scratch, page, lane, a0, 8)[0] != 0.0,
+      )
+      r = _v4(bump_n, 0.0)
     elif op == wp.static(int(Op.WINDOW)):
       r = _v4(ctx.window, 0.0)
     elif op == wp.static(int(Op.REFLECTION)):
@@ -2076,6 +2383,23 @@ def run_code(tables: GraphTables, root: int, ctx: ShadingPoint, lane: int, scrat
         _arg(tables, scratch, page, lane, a0, 3)[0],
       )
       r = wp.where(out == 1, wp.vec4(vm[3], 0.0, 0.0, 0.0), wp.vec4(vm[0], vm[1], vm[2], 0.0))
+    elif op == wp.static(int(Op.MAP_RANGE)):
+      range_value = _arg(tables, scratch, page, lane, a0, 0)
+      range_lo = _arg(tables, scratch, page, lane, a0, 1)
+      range_hi = _arg(tables, scratch, page, lane, a0, 2)
+      range_a = _arg(tables, scratch, page, lane, a0, 3)
+      range_b = _arg(tables, scratch, page, lane, a0, 4)
+      range_steps = _arg(tables, scratch, page, lane, a0, 5)
+      range_clamp = _arg(tables, scratch, page, lane, a0, 6)[0] != 0.0
+      for j in range(wp.where(out == 0, 1, 3)):
+        r[j] = map_range(sub, out != 0, range_clamp, range_value[j], range_lo[j], range_hi[j], range_a[j], range_b[j], range_steps[j])
+    elif op == wp.static(int(Op.VECTOR_ROTATE)):
+      r = _v4(vector_rotate(
+        sub, _arg(tables, scratch, page, lane, a0, 5)[0] != 0.0,
+        _v3(_arg(tables, scratch, page, lane, a0, 0)), _v3(_arg(tables, scratch, page, lane, a0, 1)),
+        _v3(_arg(tables, scratch, page, lane, a0, 2)), _arg(tables, scratch, page, lane, a0, 3)[0],
+        _v3(_arg(tables, scratch, page, lane, a0, 4)),
+      ), 0.0)
     elif op == wp.static(int(Op.SEPARATE)):
       c = _v3(_arg(tables, scratch, page, lane, a0, 0))
       if sub == 1:
@@ -2094,6 +2418,15 @@ def run_code(tables: GraphTables, root: int, ctx: ShadingPoint, lane: int, scrat
       elif sub == 2:
         c = hsl_to_rgb(c)
       r = _v4(c, wp.where(sub == 0, 0.0, 1.0))
+    elif op == wp.static(int(Op.RAMP_TABLE)):
+      ramp_fraction = wp.clamp(_arg(tables, scratch, page, lane, a0, 0)[0], 0.0, 1.0) * float(npar - 1)
+      ramp_index = wp.clamp(int(ramp_fraction), 0, npar - 1)
+      ramp_t = ramp_fraction - float(ramp_index)
+      ramp_color = tables.params[p0 + ramp_index]
+      if ramp_t > 0.0 and _arg(tables, scratch, page, lane, a0, 1)[0] != 0.0:
+        ramp_color = (1.0 - ramp_t) * ramp_color + ramp_t * tables.params[p0 + ramp_index + 1]
+      r = wp.where(out == 1, wp.vec4(ramp_color[3], 0.0, 0.0, 0.0),
+                   wp.vec4(ramp_color[0], ramp_color[1], ramp_color[2], 1.0))
     elif op == wp.static(int(Op.RAMP)):
       col = ramp_op(
         tables.params,
@@ -2133,8 +2466,32 @@ def run_code(tables: GraphTables, root: int, ctx: ShadingPoint, lane: int, scrat
           t = wp.clamp(t, 0.0, 1.0)
         r = wp.vec4(a[0] * (1.0 - t) + b[0] * t, 0.0, 0.0, 0.0)
     elif op == wp.static(int(Op.IMAGE)):
-      tex = _image(tables, p0, _v3(_arg(tables, scratch, page, lane, a0, 0)), ctx)
+      place = _v3(_arg(tables, scratch, page, lane, a0, 0))
+      if _arg(tables, scratch, page, lane, a0, 2)[0] == wp.static(float(ENUMS["image.projection"]["BOX"])):
+        tex = _box_image(tables, p0, place, _arg(tables, scratch, page, lane, a0, 1)[0], ctx)
+      else:
+        tex = _image(tables, p0, place, ctx)
       r = wp.where(out == 1, wp.vec4(tex[3], 0.0, 0.0, 0.0), tex)
+    elif op == wp.static(int(Op.WHITE_NOISE)):
+      noise_point = _v3(_arg(tables, scratch, page, lane, a0, 0))
+      r = white_noise(sub, noise_point, _arg(tables, scratch, page, lane, a0, 1)[0], out == 1)
+    elif op == wp.static(int(Op.BRICK)):
+      brick_point = _v3(_arg(tables, scratch, page, lane, a0, 0)) * _arg(tables, scratch, page, lane, a0, 4)[0]
+      brick_values = brick(
+        brick_point, _arg(tables, scratch, page, lane, a0, 5)[0], _arg(tables, scratch, page, lane, a0, 6)[0],
+        _arg(tables, scratch, page, lane, a0, 7)[0], _arg(tables, scratch, page, lane, a0, 8)[0],
+        _arg(tables, scratch, page, lane, a0, 9)[0], tables.params[p0],
+      )
+      mortar_factor = brick_values[1]
+      if out == 1:
+        r = wp.vec4(mortar_factor, 0.0, 0.0, 0.0)
+      else:
+        brick_a = _v3(_arg(tables, scratch, page, lane, a0, 1))
+        brick_b = _v3(_arg(tables, scratch, page, lane, a0, 2))
+        mortar_color = _v3(_arg(tables, scratch, page, lane, a0, 3))
+        if mortar_factor != 1.0:
+          brick_a = brick_a * (1.0 - brick_values[0]) + brick_b * brick_values[0]
+        r = _v4(brick_a * (1.0 - mortar_factor) + mortar_color * mortar_factor, 1.0)
     elif op == wp.static(int(Op.NOISE)):
       vec = _v3(_arg(tables, scratch, page, lane, a0, 0))
       w = _arg(tables, scratch, page, lane, a0, 1)[0]
@@ -2367,7 +2724,7 @@ def bound_inputs(tables: GraphTables, leaf: int, lane: int, scratch: wp.array3d[
     semantic = tables.bindings[b, wp.static(BINDING_SEMANTIC)]
     v = scratch[wp.static(PAGE_MAIN), tables.bindings[b, wp.static(BINDING_REGISTER)], lane]
     if semantic == wp.static(int(Binding.BASE_COLOR)):
-      inputs.base_color = _v3(v)
+      inputs.base_color = wp.max(_v3(v), wp.vec3(0.0))
     elif semantic == wp.static(int(Binding.ROUGHNESS)):
       inputs.roughness = wp.clamp(v[0], 0.0, 1.0)
     elif semantic == wp.static(int(Binding.METALNESS)):
@@ -2384,6 +2741,10 @@ def bound_inputs(tables: GraphTables, leaf: int, lane: int, scratch: wp.array3d[
       inputs.transmission = v[0]
     elif semantic == wp.static(int(Binding.IOR)):
       inputs.ior = v[0]
+    elif semantic == wp.static(int(Binding.COAT_NORMAL)):
+      inputs.coat_normal = _v3(v)
+    elif semantic == wp.static(int(Binding.COAT_ROUGHNESS)):
+      inputs.coat_roughness = wp.clamp(v[0], 0.0, 1.0)
     if semantic < 31:
       inputs.bound = inputs.bound | (1 << semantic)
   return inputs
@@ -2506,6 +2867,11 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
     is_mesh = gtype == _MESH or gtype == _SDF
     on_triangle = is_mesh and hit.mesh_id >= 0 and hit.face_id >= 0
     if wp.static(has_mesh):
+      if on_triangle:
+        mesh = mats.mesh_adr[hit.mesh_id]
+        if mesh.color >= 0:
+          attr0, attr1, attr2 = _attribute_corners(mats, mesh.color, mesh.face + hit.face_id)
+          sp.attribute = hit.bary_u * attr0 + hit.bary_v * attr1 + (1.0 - hit.bary_u - hit.bary_v) * attr2
       if on_triangle and hit.mesh_id < mats.graph.mesh_generated_adr.shape[0]:
         if mats.graph.mesh_generated_adr[hit.mesh_id] >= 0:
           g0, g1, g2 = mesh_generated_values(mats, hit)
@@ -2647,9 +3013,19 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
     if not pinhole:
       img, _ok = camera.project(pix, camera.frustum(pix), wp.transpose(pix.rot) @ (point - pix.pos))
       sp.window = wp.vec3(img[0] / float(pix.width), 1.0 - img[1] / float(pix.height), 0.0)
+    if mats.graph.value_bump != 0:
+      sp = _value_bump_frame(mats, hit, sp, frame, footprint)
     return sp
 
   return shading_point
+
+
+@wp.func
+def _attribute_corners(mats: LayeredMaterials, addr: int, face: int) -> tuple[wp.vec4, wp.vec4, wp.vec4]:
+  ids = mats.mesh_facecolor[face]
+  if ids[0] < 0 or ids[1] < 0 or ids[2] < 0:
+    return wp.vec4(0.0), wp.vec4(0.0), wp.vec4(0.0)
+  return mats.mesh_color[addr + ids[0]], mats.mesh_color[addr + ids[1]], mats.mesh_color[addr + ids[2]]
 
 
 @wp.func
@@ -2686,10 +3062,35 @@ def _offset_height_point(
       if has1:
         uv1 = _uv_step(a1, b1, c1, step)
   shifted = moved(ctx, dp, uv0, uv1)
+  if mesh.color >= 0:
+    a, b, c = _attribute_corners(mats, mesh.color, mesh.face + hit.face_id)
+    shifted.attribute = ctx.attribute + (b - a) * step[0] + (c - a) * step[1]
   if hit.mesh_id < mats.graph.mesh_generated_adr.shape[0] and mats.graph.mesh_generated_adr[hit.mesh_id] >= 0:
     g0, g1, g2 = mesh_generated_values(mats, hit)
     shifted.generated = ctx.generated + generated_step(g0, g1, g2, step)
   return shifted
+
+
+@wp.func
+def _value_bump_frame(
+  mats: LayeredMaterials, hit: Hit, ctx: ShadingPoint, frame: wp.mat33, footprint: float,
+) -> ShadingPoint:
+  """Prepare reusable coordinate differentials for Bump expressions shared by graph values."""
+  dx, dy, side = bump.compact_frame(ctx.ng, ctx.incoming, footprint)
+  sx = _offset_height_point(mats, hit, ctx, frame, side, dx)
+  sy = _offset_height_point(mats, hit, ctx, frame, side, dy)
+  out = ctx
+  out.bump_dx = dx
+  out.bump_dy = dy
+  u0x, u0y = sx.uv0 - ctx.uv0, sy.uv0 - ctx.uv0
+  u1x, u1y = sx.uv1 - ctx.uv1, sy.uv1 - ctx.uv1
+  out.bump_uv0 = wp.vec4(u0x[0], u0x[1], u0y[0], u0y[1])
+  out.bump_uv1 = wp.vec4(u1x[0], u1x[1], u1y[0], u1y[1])
+  out.bump_generated_dx = sx.generated - ctx.generated
+  out.bump_generated_dy = sy.generated - ctx.generated
+  out.bump_attribute_dx = sx.attribute - ctx.attribute
+  out.bump_attribute_dy = sy.attribute - ctx.attribute
+  return out
 
 
 @wp.func
@@ -2721,12 +3122,8 @@ def _bump_normal(
   sy = _offset_height_point(mats, hit, ctx, frame, side, dy * width)
   hx = eval_height(g, leaf, sx, lane, scratch)
   hy = eval_height(g, leaf, sy, lane, scratch)
-  if read_binding(g, leaf, wp.static(int(Binding.OBJECT_SPACE)), lane, scratch)[0] != 0.0:
-    inv = wp.inverse(ctx.object_linear)
-    obj_n = _safe_unit(wp.transpose(ctx.object_linear) @ normal)
-    normal = bump.perturb(obj_n, inv @ dx, inv @ dy, hx - hc, hy - hc, width, distance, strength)
-    return _safe_unit(wp.transpose(inv) @ normal)
-  return bump.perturb(normal, dx, dy, hx - hc, hy - hc, width, distance, strength)
+  return _perturb_point(ctx, normal, dx, dy, hx - hc, hy - hc, width, distance, strength,
+                        read_binding(g, leaf, wp.static(int(Binding.OBJECT_SPACE)), lane, scratch)[0] != 0.0)
 
 
 # leaf_surface(geo, mats, worldid, hit, point, direction, footprint, mat_id, ordinal, ctx, lane,

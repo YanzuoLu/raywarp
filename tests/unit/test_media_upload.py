@@ -11,6 +11,7 @@ import pytest
 import raywarp as rw
 from raywarp.core.pipeline.upload.media import host_media, host_shells
 from raywarp.scene.model.medium import Medium
+from raywarp.scene.model.shader_graph import Binding, GraphBuilder, Op
 
 # A cube's corners and outward-wound triangles.
 _CORNERS = np.array([[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0)], np.float32)
@@ -90,6 +91,26 @@ def test_shells_number_closed_components_and_orient_them():
   mixed = b.build()
   with pytest.raises(ValueError, match="two different media"):
     host_shells(mixed, host_media(mixed))
+
+
+def test_a_graph_volume_is_the_medium_of_its_material():
+  """The constant coefficients of a graph's volume fill the row of the graph's material, whose
+  index is its solid leaf's, and an anisotropy without scattering is ignored."""
+  b = rw.SceneBuilder()
+  root, water = b.add_material(rw.Material()), b.add_material(_solid(ior=1.33))
+  g = GraphBuilder()
+  sigma_a = g.node(Op.MUL, [g.const((0.2, 0.1, 0.4)), g.node(Op.SPLAT, [g.const(0.5)])])
+  zero = g.const((0.0, 0.0, 0.0))
+  g_varying = g.node(Op.BACKFACING, [])
+  volume = {Binding.SIGMA_A: sigma_a, Binding.SIGMA_S: zero, Binding.G: g_varying, Binding.VOLUME_EMISSION: zero}
+  b.set_material_graph(root, g.build(g.leaf(water), volume=volume))
+  p, t = _cube(1.0)
+  b.add_instance("mesh", mesh=b.add_mesh(p, t), material=root, path="/water")
+  scene = b.build()
+  media = host_media(scene)
+  np.testing.assert_allclose(media.sigma_a[root], (0.1, 0.05, 0.2), rtol=1e-6)
+  np.testing.assert_allclose(media.ior[root], 1.33, rtol=1e-6)
+  assert media.bounds.tolist()[root] and host_shells(scene, media).count == 1
 
 
 def test_media_rows_hold_materials_and_the_world():

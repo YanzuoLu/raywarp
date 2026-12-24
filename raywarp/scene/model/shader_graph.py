@@ -18,7 +18,8 @@ Weight, Fresnel) are recomputed at every hit and nothing is baked into vertices.
                        fields past the sub-operation follow as CONST inputs, in DNA field order.
   params    f32[P, 4]  constants: color RGBA, scalar x, vector xyz0, matrices by row, a color ramp
                        as alternating position / color rows. Integers (texture rows, UV sets)
-                       live in `bindings` or the mode, never in float bits.
+                       live in `bindings` or the mode, never in float bits. The rows of an
+                       instruction marked `OPTION_VARIABLE` may be written between frames.
   roots     i32[M, 8]  per material: first code row, code rows, peak registers, first leaf, leaf
                        count, first weight row, weight rows, volume binding row (-1: none). A
                        material without a graph has 0 code rows.
@@ -66,7 +67,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from typing import Final
 
 import numpy as np
@@ -124,6 +125,19 @@ class Op(enum.IntEnum):
   MUL = 31
   RAY_KIND = 32
   NORMAL_MAP = 37
+  MAP_RANGE = 64
+  WHITE_NOISE = 65
+  BRICK = 66
+  VECTOR_ROTATE = 67
+  CAMERA_DATA = 68
+  BACKFACING = 69
+  OBJECT_RANDOM = 70
+  ATTRIBUTE = 71
+  RAMP_TABLE = 72
+  BUMP_NORMAL = 73
+  OFFSET_COORD = 74
+  AFFINE = 75
+  VECTOR_TRANSFORM = 76
 
 
 class Binding(enum.IntEnum):
@@ -146,6 +160,8 @@ class Binding(enum.IntEnum):
   INVERT = 14
   OBJECT_SPACE = 15
   INPUT_NORMAL = 16
+  COAT_NORMAL = 17
+  COAT_ROUGHNESS = 18
   FILM_WEIGHT = 20
   FILM_THICKNESS_UM = 21
   FILM_IOR = 22
@@ -161,6 +177,20 @@ class Binding(enum.IntEnum):
   G = 32
   VOLUME_EMISSION = 33
   IMAGE = 40
+
+
+class SurfaceKind(enum.IntEnum):
+  """An authored shader leaf, independent of the renderer's lobe-selection strategy."""
+
+  PRINCIPLED = 0
+  DIFFUSE = 1
+  GLOSSY = 2
+  GLASS = 3
+  REFRACTION = 4
+  TRANSLUCENT = 5
+  TRANSPARENT = 6
+  EMISSION = 7
+  HAIR = 8
 
 
 class WeightKind(enum.IntEnum):
@@ -191,8 +221,9 @@ TABLES: Final = ("code", "args", "params", "roots", "leaves", "weights", "bindin
 MODE_SUB_BITS: Final = 16
 MODE_OUTPUT_SHIFT: Final = 16
 MODE_OPTION_SHIFT: Final = 24
-# Options (mode bits 24-31): Math's "Clamp".
+# Options (mode bits 24-31): Math's "Clamp"; param rows that change between frames.
 OPTION_CLAMP: Final = 1
+OPTION_VARIABLE: Final = 2
 # The volume binding run, in order.
 VOLUME_SEMANTICS: Final = (Binding.SIGMA_A, Binding.SIGMA_S, Binding.G, Binding.VOLUME_EMISSION)
 # The bindings each leaf may carry (the leaf's own surface: everything but IMAGE and the volume).
@@ -205,6 +236,7 @@ BINDING_WIDTH: Final = {
   Binding.NORMAL: 3,
   Binding.TANGENT: 3,
   Binding.INPUT_NORMAL: 3,
+  Binding.COAT_NORMAL: 3,
   Binding.COAT_TANGENT: 3,
   Binding.SUBSURFACE_RADIUS_M: 3,
   Binding.SUBSURFACE_COLOR: 3,
@@ -310,6 +342,11 @@ ENUMS: Final[Mapping[str, Mapping[str, int]]] = {
   },
   "mapping.vector_type": {"POINT": 0, "TEXTURE": 1, "VECTOR": 2, "NORMAL": 3},
   "combsep.mode": {"RGB": 0, "HSV": 1, "HSL": 2},
+  "map_range.interpolation": {"LINEAR": 0, "STEPPED": 1, "SMOOTHSTEP": 2, "SMOOTHERSTEP": 3},
+  "vector_rotate.rotation_type": {"AXIS_ANGLE": 0, "X_AXIS": 1, "Y_AXIS": 2, "Z_AXIS": 3, "EULER_XYZ": 4},
+  "attribute.kind": {"FLOAT": 0, "FLOAT2": 1, "FLOAT3": 2, "FLOAT4": 3},
+  "vector_transform.vector_type": {"VECTOR": 0, "POINT": 1, "NORMAL": 2},
+  "vector_transform.space": {"WORLD": 0, "OBJECT": 1, "CAMERA": 2},
   "color_ramp.interpolation": {"LINEAR": 0, "EASE": 1, "B_SPLINE": 2, "CARDINAL": 3, "CONSTANT": 4},
   "color_ramp.color_mode": {"RGB": 0, "HSV": 1, "HSL": 2},
   "color_ramp.hue_interpolation": {"NEAR": 0, "FAR": 1, "CW": 2, "CCW": 3},
@@ -440,7 +477,10 @@ SIGNATURES: Final[Mapping[Op, Signature]] = {
     flags=("clamp_factor", "clamp_result"),
   ),
   Op.IMAGE: Signature(
-    (("Vector", 3),), (("Color", 4), ("Alpha", 1)), sub="image.interpolation", enums=("image.projection", "image.extension")
+    (("Vector", 3), ("Blend", 1)),
+    (("Color", 4), ("Alpha", 1)),
+    sub="image.interpolation",
+    enums=("image.projection", "image.extension"),
   ),
   Op.NOISE: Signature(
     (
@@ -504,14 +544,47 @@ SIGNATURES: Final[Mapping[Op, Signature]] = {
   Op.RAY_KIND: Signature((), (("Value", 1),), sub="ray_kind.flag"),
   # params: one row (tangent UV set, invert green, use original base, 0).
   Op.NORMAL_MAP: Signature((("Color", 4), ("Strength", 1)), (("Normal", 3),), sub="normal_map.space", params=1),
+  Op.MAP_RANGE: Signature(
+    (("Value", 3), ("From Min", 3), ("From Max", 3), ("To Min", 3), ("To Max", 3), ("Steps", 3)),
+    (("Result", 1), ("Vector", 3)), sub="map_range.interpolation", flags=("clamp",),
+  ),
+  Op.WHITE_NOISE: Signature((("Vector", 3), ("W", 1)), (("Value", 1), ("Color", 4)), sub="noise.noise_dimensions"),
+  Op.BRICK: Signature(
+    (("Vector", 3), ("Color1", 4), ("Color2", 4), ("Mortar", 4), ("Scale", 1), ("Mortar Size", 1),
+     ("Mortar Smooth", 1), ("Bias", 1), ("Brick Width", 1), ("Row Height", 1)),
+    (("Color", 4), ("Fac", 1)), params=1,
+  ),
+  Op.VECTOR_ROTATE: Signature(
+    (("Vector", 3), ("Center", 3), ("Axis", 3), ("Angle", 1), ("Rotation", 3)),
+    _V3, sub="vector_rotate.rotation_type", flags=("invert",),
+  ),
+  Op.CAMERA_DATA: Signature((), (("View Vector", 3), ("View Z Depth", 1), ("View Distance", 1))),
+  Op.BACKFACING: Signature((), (("Backfacing", 1),)),
+  Op.OBJECT_RANDOM: Signature((), (("Random", 1),)),
+  # params: one row (the attribute's first channel among the material's four, 0, 0, 0).
+  Op.ATTRIBUTE: Signature((), (("Color", 4), ("Vector", 3), ("Fac", 1), ("Alpha", 1)), sub="attribute.kind", params=1),
+  # params: the ramp at 0, 1 / 256, ..., 1.
+  Op.RAMP_TABLE: Signature((("Fac", 1),), (("Color", 4), ("Alpha", 1)), flags=("interpolate",), params=257),
+  Op.BUMP_NORMAL: Signature(
+    (("Height", 1), ("Height X", 1), ("Height Y", 1), ("Normal", 3), ("Strength", 1), ("Distance", 1),
+     ("Filter Width", 1)), (("Normal", 3),), flags=("invert", "object_space"),
+  ),
+  # params: (op, sub, output, first attribute channel) of the shifted input, then its x / y offset.
+  Op.OFFSET_COORD: Signature((), (("Scalar", 1), ("Vector", 3), ("Color", 4)), params=2),
+  # params: the three rows of a 3 x 4 matrix applied to a point.
+  Op.AFFINE: Signature((("Vector", 3),), _V3, params=3),
+  Op.VECTOR_TRANSFORM: Signature(
+    (("Vector", 3),), _V3, sub="vector_transform.vector_type", enums=("vector_transform.space", "vector_transform.space")
+  ),
 }
 # The ops that read the shading point (never folded, never moved).
 CONTEXT_OPS: Final = frozenset({
   Op.POSITION, Op.OBJECT, Op.GENERATED, Op.UV, Op.NORMAL, Op.CAMERA, Op.WINDOW, Op.REFLECTION, Op.INCOMING,
-  Op.TANGENT, Op.RAY_KIND, Op.LAYER_WEIGHT, Op.FRESNEL, Op.IMAGE, Op.NORMAL_MAP,
+  Op.TANGENT, Op.RAY_KIND, Op.LAYER_WEIGHT, Op.FRESNEL, Op.IMAGE, Op.NORMAL_MAP, Op.CAMERA_DATA, Op.BACKFACING,
+  Op.OBJECT_RANDOM, Op.ATTRIBUTE, Op.BUMP_NORMAL, Op.OFFSET_COORD, Op.VECTOR_TRANSFORM,
 })  # fmt: skip
 # The procedural textures (not folded: a constant coordinate is rare and costs one evaluation).
-TEXTURE_OPS: Final = frozenset({Op.NOISE, Op.WAVE, Op.CHECKER, Op.GRADIENT, Op.VORONOI})
+TEXTURE_OPS: Final = frozenset({Op.NOISE, Op.WAVE, Op.CHECKER, Op.GRADIENT, Op.VORONOI, Op.WHITE_NOISE, Op.BRICK})
 # The output sockets a sub-operation shows, where it hides some (Blender links only shown sockets).
 SUB_OUTPUTS: Final[Mapping[Op, Mapping[int, tuple[int, ...]]]] = {
   Op.VORONOI: {0: (0, 1, 2, 3), 1: (0, 1, 2, 3), 2: (0, 1, 2, 3), 3: (0,), 4: (4,)},
@@ -653,15 +726,23 @@ class GraphProgram:
   def known_values(self, material: int) -> dict[int, np.ndarray]:
     """Root `material`'s registers whose last definition in its code is a CONST instruction:
     their values (its param row). An absent register may hold anything (an image, a spatial
-    input, an unknown value)."""
+    input, a constant that changes between frames)."""
     start, count = int(self.roots[material, ROOT_CODE]), int(self.roots[material, ROOT_NCODE])
     out: dict[int, np.ndarray] = {}
     for row in self.code[start : start + count]:
-      if row[CODE_OP] == Op.CONST:
+      if row[CODE_OP] == Op.CONST and not mode_fields(int(row[CODE_MODE]))[2] & OPTION_VARIABLE:
         out[int(row[CODE_DST])] = self.params[int(row[CODE_PARAM])]
       else:
         out.pop(int(row[CODE_DST]), None)
     return out
+
+  def param_rows(self, material: int) -> range:
+    """The rows of `params` root `material`'s instructions read, one run in instruction order."""
+    code = self._root_code(material)
+    code = code[code[:, CODE_OP] != Op.IMAGE]
+    count = int(code[:, CODE_NPARAM].sum())
+    start = int(code[0, CODE_PARAM]) if count else 0
+    return range(start, start + count)
 
   def binding_value(self, known: Mapping[int, np.ndarray], row: int) -> np.ndarray | None:
     """The value of binding row `row` among `known` (`known_values`; None: may be anything)."""
@@ -688,7 +769,24 @@ class GraphProgram:
     coordinates), 2 its pose, projection, lens and resolution too (Window coordinates)."""
     start, count = int(self.roots[material, ROOT_CODE]), int(self.roots[material, ROOT_NCODE])
     ops = self.code[start : start + count, CODE_OP]
-    return 2 if bool(np.any(ops == Op.WINDOW)) else int(bool(np.any(ops == Op.CAMERA)))
+    if np.any(ops == Op.WINDOW):
+      return 2
+    return int(bool(np.isin(ops, (Op.CAMERA, Op.CAMERA_DATA)).any() or self._transforms(material, "CAMERA").any()))
+
+  def _transforms(self, material: int | None, space: str) -> npt.NDArray[np.bool_]:
+    """Which instructions of root `material` turn a vector from or to `space`."""
+    code = self._root_code(material)
+    out = np.zeros(len(code), bool)
+    known: dict[int, float] = {}
+    for i, row in enumerate(code):
+      if row[CODE_OP] == Op.VECTOR_TRANSFORM:
+        spaces = self.args[row[CODE_ARG] + 1 : row[CODE_ARG] + row[CODE_NARG]].tolist()
+        out[i] = any(known.get(r) == ENUMS["vector_transform.space"][space] for r in spaces)
+      if row[CODE_OP] == Op.CONST:
+        known[int(row[CODE_DST])] = float(self.params[row[CODE_PARAM], 0])
+      else:
+        known.pop(int(row[CODE_DST]), None)
+    return out
 
   def reads_uv(self, uv_set: int) -> bool:
     """Whether any root reads UV set `uv_set` (a UV input or an IMAGE's own coordinates)."""
@@ -756,7 +854,9 @@ class GraphProgram:
   def source_inverse_ops(self, material: int | None = None, *, mesh: bool = False) -> tuple[Op, ...]:
     """Live inverse readers: Object, and Generated only on an analytic primitive."""
     op = self._root_code(material)[:, CODE_OP]
-    return self._live_ops(material, (op == Op.OBJECT) | ((op == Op.GENERATED) & (not mesh)))
+    return self._live_ops(
+      material, (op == Op.OBJECT) | ((op == Op.GENERATED) & (not mesh)) | self._transforms(material, "OBJECT")
+    )
 
   def reads_source_frame(self, material: int | None = None) -> bool:
     """Whether root `material` (None: any root an instance may be given) reads the source object's
@@ -768,9 +868,26 @@ class GraphProgram:
     world = (sub == space["WORLD"]) | (sub == space["BLENDER_WORLD"])
     return bool(
       self._live_ops(
-        material, (op == Op.OBJECT) | (op == Op.GENERATED) | ((op == Op.NORMAL) & (sub == 1)) | ((op == Op.NORMAL_MAP) & ~world)
+        material,
+        (op == Op.OBJECT) | (op == Op.GENERATED) | ((op == Op.NORMAL) & (sub == 1)) | ((op == Op.NORMAL_MAP) & ~world)
+        | self._transforms(material, "OBJECT") | self._box_images(material),
       )
     )
+
+  def _box_images(self, material: int | None) -> npt.NDArray[np.bool_]:
+    """Which instructions of root `material` sample an image on the three faces of a box: they
+    blend by the source object's normal."""
+    code = self._root_code(material)
+    out = np.zeros(len(code), bool)
+    known: dict[int, float] = {}
+    for i, row in enumerate(code):
+      if row[CODE_OP] == Op.IMAGE:
+        out[i] = known.get(int(self.args[row[CODE_ARG] + 2])) == ENUMS["image.projection"]["BOX"]
+      if row[CODE_OP] == Op.CONST:
+        known[int(row[CODE_DST])] = float(self.params[row[CODE_PARAM], 0])
+      else:
+        known.pop(int(row[CODE_DST]), None)
+    return out
 
   def tangent_sets(self, material: int | None = None) -> frozenset[int]:
     """The UV sets whose corner tangents a root reads (None: any root an instance may show)."""
@@ -1191,6 +1308,7 @@ class _Node:
   params: np.ndarray
   image: tuple[int, int] | None  # (texture row, UV set) of an IMAGE node
   const: np.ndarray | None  # the value of a CONST node (float32 [4])
+  source: Hashable = None  # what changes the param rows between frames (`GraphBuilder.variable`)
 
 
 @dataclasses.dataclass(slots=True)
@@ -1215,10 +1333,12 @@ class GraphBuilder:
     self._nodes: list[_Node] = []
     self._keys: dict[tuple[object, ...], int] = {}
     self._shaders: list[_ShaderNode] = []
+    self.variables: list[tuple[Hashable, range]] = []
 
   def _add(self, node: _Node) -> Value:
     """`node`, merged with an equal one."""
-    key = (int(node.op), node.width, node.sub, node.output, node.option, node.inputs, node.params.tobytes(), node.image)
+    key = (int(node.op), node.width, node.sub, node.output, node.option, node.inputs, node.params.tobytes(), node.image,
+           node.source)
     index = self._keys.get(key)
     if index is None:
       index = len(self._nodes)
@@ -1235,6 +1355,13 @@ class GraphBuilder:
     row = np.zeros(4, np.float32)
     row[:w] = np.broadcast_to(v, (w,))
     return self._add(_Node(Op.CONST, w, 0, 0, 0, (), row.reshape(1, 4), None, row))
+
+  def variable(self, source: Hashable, value: Value) -> Value:
+    """`value`, a constant or a node with param rows, whose rows change between frames: neither
+    folded nor merged with an equal node of another `source`, the caller's name for what drives
+    them. After `build`, `variables` lists every (source, rows of the program's `params`)."""
+    node = self._nodes[value.node]
+    return self._add(dataclasses.replace(node, option=node.option | OPTION_VARIABLE, const=None, source=source))
 
   def node(
     self,
@@ -1291,6 +1418,31 @@ class GraphBuilder:
     folded = self._fold(node)
     return folded if folded is not None else self._add(node)
 
+  def offset_sample(self, value: Value, dx: float, dy: float) -> Value:
+    """The value at a Cycles bump offset, sharing its nodes that do not read shifted coordinates."""
+    shifted = {Op.POSITION, Op.OBJECT, Op.GENERATED, Op.UV, Op.CAMERA, Op.CAMERA_DATA, Op.WINDOW, Op.ATTRIBUTE}
+    seen: dict[int, Value] = {}
+
+    def read(index: int) -> Value:
+      if index in seen:
+        return seen[index]
+      node = self._nodes[index]
+      if node.op == Op.OFFSET_COORD:
+        params = node.params.copy()
+        params[1, :2] += (dx, dy)
+        out = self.node(Op.OFFSET_COORD, (), output=node.output, params=params)
+      elif node.op in shifted:
+        out = self.node(Op.OFFSET_COORD, (), output={1: 0, 3: 1, 4: 2}[node.width],
+                        params=[[int(node.op), node.sub, node.output, node.params[0, 0] if node.op == Op.ATTRIBUTE else 0.0],
+                                [dx, dy, 0.0, 0.0]])
+      else:
+        inputs = tuple(read(i).node for i in node.inputs)
+        out = Value(index, node.width) if inputs == node.inputs else self._add(dataclasses.replace(node, inputs=inputs))
+      seen[index] = out
+      return out
+
+    return read(value.node)
+
   def image(
     self,
     vector: Value,
@@ -1301,17 +1453,18 @@ class GraphBuilder:
     interpolation: int = 0,
     projection: int = 0,
     extension: int = 0,
+    blend: float = 0.0,
   ) -> Value:
     """Output `output` (0 Color, 1 Alpha) of an Image Texture node sampling scene texture
     `texture` at `vector`; `uv_set` is the UV set the coordinates come from (the IMAGE binding's
-    extra index)."""
+    extra index); `blend` the overlap of a BOX projection's faces."""
     if texture < 0 or uv_set not in (0, 1):
       raise GraphError(f"image: texture row {texture}, UV set {uv_set} (0 or 1)")
     enum_name("image.interpolation", interpolation)
     enum_name("image.extension", extension)
-    if projection != 0:
-      raise GraphError(f"image: projection {enum_name('image.projection', projection)}; only FLAT is supported (use FLAT)")
-    extra = (self.const(float(projection)).node, self.const(float(extension)).node)
+    if projection not in (0, 1):
+      raise GraphError(f"image: projection {enum_name('image.projection', projection)}; use FLAT or BOX")
+    extra = (self.const(blend).node, self.const(float(projection)).node, self.const(float(extension)).node)
     width = 4 if output == 0 else 1
     node = _Node(
       Op.IMAGE, width, interpolation, output, 0, (vector.node, *extra), np.zeros((0, 4), np.float32), (texture, uv_set), None
@@ -1473,6 +1626,8 @@ class GraphBuilder:
         p0, npr = image_bind[n], 0
       else:
         params.append(node.params)
+        if node.option & OPTION_VARIABLE:
+          self.variables.append((node.source, range(nparam, nparam + npr)))
         nparam += npr
       code[pos] = [node.op, node.width, reg[n], len(args), len(node.inputs), p0, npr, mode(node.sub, node.output, node.option)]
       args.extend(reg[i] for i in node.inputs)

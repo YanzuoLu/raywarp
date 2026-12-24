@@ -210,16 +210,17 @@ def graph_volumes(scene: Scene) -> dict[int, Medium]:
       continue
     known = graph.known_values(r)
     row = int(graph.roots[r, ROOT_VOLUME])
-    values = [graph.binding_value(known, row + k) for k in range(len(VOLUME_SEMANTICS))]
-    if any(v is None for v in values):
+    sigma_a, sigma_s, g, emission = (graph.binding_value(known, row + k) for k in range(len(VOLUME_SEMANTICS)))
+    if sigma_a is None or sigma_s is None or emission is None:
       continue
+    if g is None:
+      g = np.zeros(1)  # shapes no scattering: the input check refuses it beside any
     where = f"material {r} {scene.materials.names[r]!r}"
     if graph.roots[r, ROOT_NLEAF] == 0 and not own[r]:
       raise ValueError(
         f"{where}: a volume without surface leaves is entered through the material's own surface, which does not "
         "transmit. Fix: give it transmission_weight 1 and specular_ior 1 (a bare volume boundary)"
       )
-    sigma_a, sigma_s, g, emission = (np.asarray(v, np.float64) for v in values)
 
     def rgb(v: np.ndarray) -> tuple[float, float, float]:
       return float(v[0]), float(v[1]), float(v[2])

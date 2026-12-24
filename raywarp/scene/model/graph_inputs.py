@@ -6,7 +6,8 @@ from a graph: read (no rule), not yet (its `Unsupported` rule: the native one of
 input, or a graph-only one), or only shaping a main binding (`parent`). `resolve_inputs` replaces
 the native check of every material with a graph by the ordered `InputUse` records of its reachable
 leaves and volume: what `MaterialUse.check` refuses from, with the native inputs of materials
-without a graph checked as before.
+without a graph checked as before. A volume of constant coefficients is a medium
+(`upload.optics.graph_volumes`), so only a coefficient that is not constant is refused.
 
 A graph is read statically (`GraphProgram.known_values`): a register's value is known where its
 last definition in its root's code is a CONST instruction (the compiler folds constants), anything
@@ -71,7 +72,7 @@ def _graph_only(field: str, reason: str, fix: str, gates: tuple[str, ...] = ()) 
   return Unsupported(field=field, gates=gates, reason=reason, fix=fix)
 
 
-_VOLUME_FIX: Final = "disconnect the material's Volume output, or set its density and emission to 0"
+_VOLUME_FIX: Final = "give the volume shader constant inputs: a medium has one set of coefficients"
 
 # Every Binding (by its number), what it drives and whether a graph may drive it today.
 BINDING_RULES: Final[Mapping[Binding, BindingRule]] = {
@@ -99,8 +100,9 @@ BINDING_RULES: Final[Mapping[Binding, BindingRule]] = {
     field="specular_ior",
     rule=_graph_only(
       "specular_ior",
-      "a graph does not drive the index of refraction yet",
+      "a graph does not drive the index of refraction of a transmitting surface yet",
       "disconnect the link into the shader's IOR (the base material's applies)",
+      ("transmission_weight",),
     ),
   ),
   Binding.NORMAL: BindingRule(field="geometry_normal", rule=None),
@@ -113,6 +115,8 @@ BINDING_RULES: Final[Mapping[Binding, BindingRule]] = {
   Binding.INVERT: BindingRule(field="bump.invert", rule=None),
   Binding.OBJECT_SPACE: BindingRule(field="bump.object_space", rule=None),
   Binding.INPUT_NORMAL: BindingRule(field="bump.input_normal", rule=None),
+  Binding.COAT_NORMAL: BindingRule(field="geometry_coat_normal", rule=None),
+  Binding.COAT_ROUGHNESS: BindingRule(field="coat_roughness", rule=None),
   Binding.FILM_WEIGHT: BindingRule(field="thin_film_weight", rule=_native("thin_film_weight")),
   Binding.FILM_THICKNESS_UM: BindingRule(field="thin_film_thickness", rule=None, parent=Binding.FILM_WEIGHT),
   Binding.FILM_IOR: BindingRule(field="thin_film_ior", rule=None, parent=Binding.FILM_WEIGHT),
@@ -140,14 +144,14 @@ BINDING_RULES: Final[Mapping[Binding, BindingRule]] = {
     ),
   ),
   Binding.SIGMA_A: BindingRule(
-    field="volume.sigma_a", rule=_graph_only("volume.sigma_a", "no volume absorption from a graph yet", _VOLUME_FIX)
+    field="volume.sigma_a", rule=_graph_only("volume.sigma_a", "no volume absorption that varies in space yet", _VOLUME_FIX)
   ),
   Binding.SIGMA_S: BindingRule(
-    field="volume.sigma_s", rule=_graph_only("volume.sigma_s", "no volume scattering from a graph yet", _VOLUME_FIX)
+    field="volume.sigma_s", rule=_graph_only("volume.sigma_s", "no volume scattering that varies in space yet", _VOLUME_FIX)
   ),
   Binding.G: BindingRule(field="volume.g", rule=None, parent=Binding.SIGMA_S),
   Binding.VOLUME_EMISSION: BindingRule(
-    field="volume.emission", rule=_graph_only("volume.emission", "no volume emission from a graph yet", _VOLUME_FIX)
+    field="volume.emission", rule=_graph_only("volume.emission", "no volume emission that varies in space yet", _VOLUME_FIX)
   ),
   Binding.IMAGE: BindingRule(field="image", rule=None),
 }
@@ -195,10 +199,13 @@ def resolve_inputs(use: MaterialUse, graph: GraphProgram, gate_on: Mapping[str, 
     for leaf in leaves:
       items += _leaf_items(use, graph, known, gate_on, leaf, where)
     if root[ROOT_VOLUME] >= 0:
+      values = {s: graph.binding_value(known, int(root[ROOT_VOLUME]) + k) for k, s in enumerate(VOLUME_SEMANTICS)}
       for offset, semantic in enumerate(VOLUME_SEMANTICS):
         rule = BINDING_RULES[semantic].rule
         row = int(root[ROOT_VOLUME]) + offset
-        if rule is not None and may_be_nonzero(graph.binding_value(known, row)):
+        if semantic is Binding.G and may_be_nonzero(values[Binding.SIGMA_S]):
+          rule = BINDING_RULES[Binding.SIGMA_S].rule  # an anisotropy shapes the scattering
+        if rule is not None and values[semantic] is None:
           detail = f"{where}, volume, {semantic.name} (binding row {row}): disconnect or replace that link"
           items.append(((1, int(semantic), -1, row), InputUse(rule=rule, detail=detail)))
     resolved[k] = tuple(u for _, u in sorted(items, key=lambda item: item[0]))

@@ -129,6 +129,8 @@ BOUND_COAT: Final = 1 << int(Binding.COAT)
 BOUND_ALPHA: Final = 1 << int(Binding.ALPHA)
 BOUND_TRANSMISSION: Final = 1 << int(Binding.TRANSMISSION)
 BOUND_IOR: Final = 1 << int(Binding.IOR)
+BOUND_COAT_NORMAL: Final = 1 << int(Binding.COAT_NORMAL)
+BOUND_COAT_ROUGHNESS: Final = 1 << int(Binding.COAT_ROUGHNESS)
 # The bound inputs a leaf's color, opacity and reflectance are resolved from (`resolve_optics`).
 BOUND_OPTICS: Final = BOUND_BASE_COLOR | BOUND_COAT | BOUND_ALPHA | BOUND_TRANSMISSION | BOUND_IOR
 # The opacity floor of a transmitting surface (`derive.materials._TRANSMISSIVE_MIN_OPACITY`) and the
@@ -152,6 +154,8 @@ class BoundInputs:
     alpha: the geometric coverage (0 is a valid value: none).
     transmission: the transmission weight (0: none).
     ior: the specular index of refraction.
+    coat_normal: the coat's world normal (unnormalized), in place of its own or the base's.
+    coat_roughness: the coat's roughness.
   """
 
   bound: wp.int32
@@ -164,6 +168,8 @@ class BoundInputs:
   alpha: wp.float32
   transmission: wp.float32
   ior: wp.float32
+  coat_normal: wp.vec3
+  coat_roughness: wp.float32
 
 
 @wp.struct
@@ -445,19 +451,21 @@ def _leaf_roughness(
 ) -> Surface:
   """`surface` with the specular roughness of a graph leaf of base row `row` under its effective
   coat weight `coat`: a bound roughness (unroughened) roughened under a coupled coat (an OpenPBR
-  coat of weight > 0), else with a bound coat and the roughness before a coat
+  coat of weight > 0), else with a bound coat weight or roughness and the roughness before a coat
   (`GraphTables.base_roughness`) the row's roughened anew (not a textured one,
   `LEAF_ROUGHNESS_MAP`), else the world's final one as it is (declared, or derived under the
   world's coat once: `derive_roughness`)."""
   flags = int(tables.optics[row, wp.static(int(LeafOptic.FLAGS))])
   coupled = (flags & wp.static(LEAF_COUPLED_COAT)) != 0 and coat > 0.0
   coat_roughness = _raw_input(tables.coat_roughness, worldid, row, 0.0)
+  if (inputs.bound & wp.static(BOUND_COAT_ROUGHNESS)) != 0:
+    coat_roughness = inputs.coat_roughness
   if (inputs.bound & wp.static(BOUND_ROUGHNESS)) != 0:
     r = inputs.roughness
     if coupled:
       r = _coat_roughened(r, coat, coat_roughness)
     surface.perceptual_roughness = r
-  elif (inputs.bound & wp.static(BOUND_COAT)) != 0 and row < tables.base_roughness.shape[1]:
+  elif (inputs.bound & wp.static(BOUND_COAT | BOUND_COAT_ROUGHNESS)) != 0 and row < tables.base_roughness.shape[1]:
     r = batched(tables.base_roughness, worldid, row)
     if coupled and (flags & wp.static(LEAF_ROUGHNESS_MAP)) == 0:
       r = _coat_roughened(r, coat, coat_roughness)
@@ -1145,6 +1153,8 @@ def make_surface_at(f: Features, *, surface_ext: bool = True, graph_inputs: bool
             surface.clearcoat_roughness = _raw_input(
               mats.graph.coat_roughness, worldid, mat_id, surface.clearcoat_roughness
             )
+            if (inputs.bound & wp.static(BOUND_COAT_ROUGHNESS)) != 0:
+              surface.clearcoat_roughness = inputs.coat_roughness
     if wp.static(layered):
       if layered_on:
         surface = layer_inputs(mats, worldid, mat_id, surface)
@@ -1269,6 +1279,9 @@ def make_surface_at(f: Features, *, surface_ext: bool = True, graph_inputs: bool
     surface.ambient_normal = ambient_normal(wp.normalize(normal_to_world @ face_viewer(unmapped, -local_dir)), normal)
     if wp.static(coat_frame):
       if layered_on:
+        if wp.static(graph_inputs):
+          if (inputs.bound & wp.static(BOUND_COAT_NORMAL)) != 0:
+            surface.coat_normal_local = gmat_t @ inputs.coat_normal
         surface = coat_frame_of(mats, mat_id, unmapped, shading, local_dir, gmat, normal, direction, surface)
     if wp.static(layered):
       if layered_on:
