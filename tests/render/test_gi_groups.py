@@ -83,10 +83,12 @@ def _settings() -> rw.RenderSettings:
   )
 
 
-def _renderer(nworld: int, scene: rw.Scene | None = None, per_world: rw.PerWorld | None = None) -> rw.Renderer[None]:
+def _renderer(
+  nworld: int, scene: rw.Scene | None = None, per_world: rw.PerWorld | None = None, *, device: str = "cpu"
+) -> rw.Renderer[None]:
   """The room seen from the front (looking +y at the back wall and the floor)."""
   r = rw.Renderer(
-    rw.upload(scene if scene is not None else _room(), device="cpu"),
+    rw.upload(scene if scene is not None else _room(), device=device),
     nworld=nworld,
     cameras=[rw.CameraSpec(fovy=80.0)],
     resolution=(16, 16),
@@ -111,9 +113,9 @@ def _walls(r: rw.Renderer[None], colors: Sequence[tuple[tuple[float, ...], tuple
   table.assign(values)
 
 
-def _hdr(r: rw.Renderer[None]) -> np.ndarray:
+def _hdr(r: rw.Renderer[None], *, active: wp.array[wp.int32, [int]] | None = None) -> np.ndarray:
   """(nworld, H, W, 3) HDR of a render."""
-  out = r.render().hdr
+  out = r.render(active=active).hdr
   assert out is not None
   return out.numpy().reshape(r.nworld, 16, 16, -1)[..., :3].astype(np.float64)
 
@@ -728,22 +730,28 @@ def test_switching_lights_off_recombines() -> None:
   assert log.relights.tolist() == [0, 0], log
 
 
-def test_on_request_relights_wait_for_their_request() -> None:
+_RELIGHT_DEVICES = ["cpu", pytest.param("cuda:0", marks=pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA graph"))]
+
+
+@pytest.mark.parametrize("device", _RELIGHT_DEVICES)
+def test_on_request_relights_wait_for_their_request(device: str) -> None:
   """gi.relight="on_request": a world whose walls change keeps its tint (no rays) until it is
   requested, then re-lights once and renders as under "on_change"; light changes still recombine
   meanwhile; a request without a change re-lights nothing."""
   per_world = rw.PerWorld(material=["base_color"], light=["strength"])
   first = [(RED, GREEN), (GREEN, RED), (WHITE, RED)]
   later = [(RED, GREEN), (GREEN, GREEN), (WHITE, RED)]
-  with _renderer(3, per_world=per_world) as eager:
+  with _renderer(3, per_world=per_world, device=device) as eager:
     _walls(eager, first)
     _hdr(eager)
     _walls(eager, later)
     reference = _hdr(eager)
-  with _renderer(3, per_world=per_world) as r:
+  with _renderer(3, per_world=per_world, device=device) as r:
     r.update_settings(**{"gi.relight": "on_request"})
     _walls(r, first)
     _hdr(r)
+    assert r.debug.gi_volume is not None and r.debug.gi_volume.relight is not None
+    _hdr(r)  # On CUDA, record before any of the input writes or requests.
     _walls(r, later)
     _hdr(r)
     assert r.debug.gi_rebakes().relights.tolist() == [0, 0, 0]
@@ -760,17 +768,19 @@ def test_on_request_relights_wait_for_their_request() -> None:
   np.testing.assert_allclose(image[1], reference[1], rtol=1e-4, atol=1e-6)
 
 
-def test_on_request_a_request_waits_for_the_change() -> None:
+@pytest.mark.parametrize("device", _RELIGHT_DEVICES)
+def test_on_request_a_request_waits_for_the_change(device: str) -> None:
   """gi.relight="on_request": a request made the frame before the world's table write (an episode
   reset requested, then its tables written) re-lights at the write's frame; it is served once (a
   later change waits for a new request)."""
   per_world = rw.PerWorld(material=["base_color"])
   first = [(RED, GREEN), (GREEN, RED), (WHITE, RED)]
   later = [(RED, GREEN), (GREEN, GREEN), (WHITE, RED)]
-  with _renderer(3, per_world=per_world) as r:
+  with _renderer(3, per_world=per_world, device=device) as r:
     r.update_settings(**{"gi.relight": "on_request"})
     _walls(r, first)
     _hdr(r)
+    _hdr(r)  # On CUDA, record a frame with no pending requests.
     r.request_gi_relight(wp.array([False, True, False], dtype=bool, device=r.device))
     _hdr(r)
     assert r.debug.gi_rebakes().relights.tolist() == [0, 0, 0]  # nothing changed yet: still pending
@@ -780,3 +790,50 @@ def test_on_request_a_request_waits_for_the_change() -> None:
     _walls(r, first)
     _hdr(r)
     assert r.debug.gi_rebakes().relights.tolist() == [0, 1, 0]  # served: held until requested again
+
+
+@pytest.mark.parametrize("device", _RELIGHT_DEVICES)
+@pytest.mark.parametrize("request_first", [True, False], ids=["request-first", "write-first"])
+def test_on_request_keeps_the_pending_change_across_an_active_hole(device: str, request_first: bool) -> None:
+  """A skipped world keeps both its tint and its pending request until the row is active again."""
+  first = [(RED, GREEN), (GREEN, RED), (WHITE, RED)]
+  later = [(RED, GREEN), (GREEN, GREEN), (WHITE, RED)]
+  per_world = rw.PerWorld(material=["base_color"])
+  with _renderer(3, per_world=per_world, device=device) as r:
+    r.update_settings(**{"gi.relight": "on_request"})
+    active = wp.array([2, 1, 0], dtype=wp.int32, device=r.device)
+    mask = wp.array([False, True, False], dtype=bool, device=r.device)
+    _walls(r, first)
+    _hdr(r, active=active)
+    _hdr(r, active=active)
+    vol = r.debug.gi_volume
+    assert vol is not None and vol.relight is not None
+    tint = vol.relight
+    version = r.debug.graph_version()
+    before = tint.world_digest.numpy().copy()
+    texels = tint.texels.numpy().copy()
+    active.assign([2, -1, 0])
+    if request_first:
+      r.request_gi_relight(mask)
+    else:
+      _walls(r, later)
+    _hdr(r, active=active)
+    assert tint.requests.numpy().tolist() == [0, int(request_first), 0]
+    if request_first:
+      _walls(r, later)
+    else:
+      r.request_gi_relight(mask)
+    for _ in range(2):
+      _hdr(r, active=active)
+      assert tint.requests.numpy().tolist() == [0, 1, 0]
+      assert r.debug.gi_rebakes().relights.tolist() == [0, 0, 0]
+      np.testing.assert_array_equal(tint.world_digest.numpy(), before)
+      np.testing.assert_array_equal(tint.texels.numpy(), texels)
+    active.assign([2, 1, 0])
+    _hdr(r, active=active)
+    assert tint.requests.numpy().tolist() == [0, 0, 0]
+    assert r.debug.gi_rebakes().relights.tolist() == [0, 1, 0]
+    assert not np.array_equal(tint.world_digest.numpy()[1], before[1])
+    _hdr(r, active=active)
+    assert r.debug.gi_rebakes().relights.tolist() == [0, 1, 0]
+    assert r.debug.gi_volume is vol and r.debug.graph_version() == version

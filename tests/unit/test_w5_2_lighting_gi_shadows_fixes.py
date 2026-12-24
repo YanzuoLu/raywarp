@@ -471,7 +471,10 @@ def test_p1_6_and_p1_7_dynamic_shared_gi_and_relight_fixes() -> None:
 
   assert "refresh_slots" in inspect.getsource(gi_schedule.Schedule.update)
   assert "refresh_slots" in inspect.getsource(gi_schedule.Schedule.step)
-  assert "np.any(ap[:n_light_slots] > 0.0, axis=1)" in inspect.getsource(gi_relight.Relight._bake_slots)
+  power = np.array([[1, 0, 0], [0, 0, 0], [1, 1, 1]], np.float32)
+  strength = frozenset({"light_strength"})
+  assert gi_relight._supports_linear_slots(power, np.array([1]), strength)
+  assert not gi_relight._supports_linear_slots(power, np.array([2]), strength)
 
 
 def test_p1_8_and_p2_reflections_sss_exit_cascade_probe_tables() -> None:

@@ -788,13 +788,18 @@ class Baked:
       vol.groups.track(frame, self._skips, shared=not periodic)
       if vol.relight is not None:
         vol.relight.set_policy(on_request=ctx.settings.gi.relight == "on_request")
-        vol.relight.track(frame, self._skips)
+        vol.relight.track(frame, self._skips, world_skip=ctx.tables.world_skip)
     schedule.settings = ctx.settings.gi
     self.grid_for(ctx, frame, backend)
     inputs = self._probe_inputs(ctx, frame, geo, backend)
     if force:
       self.log.updates += force
+      relight = vol.relight
+      pure_linear = relight is not None and relight.pure_linear
       schedule.update(inputs, force)
+      if pure_linear and relight is not None and not relight.pure_linear:
+        # A previous frozen recording can have omitted the ray chain under the old shares.
+        self.generation += 1
     else:
       schedule.step(inputs)
 
