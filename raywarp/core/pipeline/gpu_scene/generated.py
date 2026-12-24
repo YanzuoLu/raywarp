@@ -280,7 +280,7 @@ class GeneratedPool:
       self._key()
     if touched:
       start, end = min(touched), max(touched) + 1
-      send(self.adr, start, self.host[start:end])
+      send(self.adr, start, self.host[start:end].copy())
       bake_cache.register_array(self.adr, bake_cache.array_digest(self.host))
       return uploaded, (end - start) * self.host.itemsize
     return uploaded, 0

@@ -81,7 +81,7 @@ class WritableAsset:
     alone: its declared capacity, else its initial geometry, at least 1 each."""
     if self.capacity is not None:
       return max(1, self.capacity.vertices), tuple(max(1, n) for n in self.capacity.triangles)
-    geo = Geometry.of(self.initial, self.materials, copy_generated=False)
+    geo = Geometry.of(self.initial, self.materials, borrow=True)
     return max(1, geo.nvert), tuple(max(1, n) for n in geo.counts)
 
 
@@ -91,13 +91,13 @@ class Geometry:
   """The current geometry of a writable asset, in its declared triangle order.
 
   Attributes:
-    positions: (V, 3) float32 local positions.
+    positions: (V, 3) float32 local positions. Live geometries own read-only copies of their
+      submitted arrays; transient layout geometries can borrow the arrays.
     triangles: (T, 3) int32 triangles.
     part: (T,) int32 the sub-slot of each triangle (its material's index in the asset's materials).
     corners: corner attribute name -> (T, 3, k) float32 values (the asset's attributes).
     nparts: the number of sub-slots.
-    generated: the source texture coordinates; live geometry owns its committed snapshot.
-      None if the asset did not declare them.
+    generated: the source texture coordinates, None if the asset did not declare them.
     grouping: `counts` and `order` once computed, shared by the geometries of one `part` array
       (an update that keeps the grouping keeps the array).
   """
@@ -111,16 +111,36 @@ class Geometry:
   grouping: dict[str, object] = dataclasses.field(default_factory=dict)
 
   @staticmethod
-  def of(update: MeshUpdate, materials: Sequence[int], *, copy_generated: bool = True) -> Geometry:
+  def of(update: MeshUpdate, materials: Sequence[int], *, borrow: bool = False) -> Geometry:
     """The geometry of a complete update. Read-only layout and upload work may borrow its values."""
     if update.triangles is None:
       raise ValueError(f"asset {update.asset}: a first frame gives its triangles")
     part = dynamic_parts(update, materials, where="MeshUpdate")
+    part.setflags(write=False)
     corners = {name: values for name, _ in CORNER_ATTRIBUTES if (values := getattr(update, name)) is not None}
-    generated = update.generated
-    if copy_generated and generated is not None:
-      generated = generated.copy()
-    return Geometry(update.positions, update.triangles, part, corners, len(materials), generated=generated)
+    geo = Geometry(update.positions, update.triangles, part, corners, len(materials), generated=update.generated)
+    return geo if borrow else geo.snapshot()
+
+  def snapshot(self, previous: Geometry | None = None) -> Geometry:
+    """Owns the borrowed columns, sharing any that the candidate kept from `previous`.
+
+    A candidate has already selected columns by value. Identity here only tells which buffers
+    belong to the previous snapshot, never whether the caller changed a value.
+    """
+    def own(values: np.ndarray, prior: np.ndarray | None) -> np.ndarray:
+      if values is prior:
+        return values
+      owned = values.copy(order="C")
+      owned.setflags(write=False)
+      return owned
+
+    return dataclasses.replace(
+      self,
+      positions=own(self.positions, previous.positions if previous else None),
+      triangles=own(self.triangles, previous.triangles if previous else None),
+      corners={name: own(a, previous.corners[name] if previous else None) for name, a in self.corners.items()},
+      generated=None if self.generated is None else own(self.generated, previous.generated if previous else None),
+    )
 
   @property
   def nvert(self) -> int:
@@ -145,18 +165,56 @@ class Geometry:
       self.grouping["order"] = np.argsort(self.part, kind="stable")
     return self.grouping["order"]  # type: ignore[return-value]
 
-  def as_update(self, asset: int, materials: Sequence[int]) -> MeshUpdate:
-    """This geometry as asset `asset`'s complete update (`materials`: its material rows)."""
+  def as_update(self, asset: int, materials: Sequence[int], *, borrow: bool = False) -> MeshUpdate:
+    """This geometry as a complete update. Only internal restore borrows the committed values."""
+    def export(values: np.ndarray) -> np.ndarray:
+      return values if borrow else values.copy()
+
     material = np.asarray(materials, np.int32)[self.part] if len(materials) > 1 else None
     return MeshUpdate(
-      asset, self.positions, triangles=self.triangles, material=material, generated=self.generated, **self.corners,
+      asset, export(self.positions), triangles=export(self.triangles), material=material,
+      generated=None if self.generated is None else export(self.generated),
+      **{name: export(a) for name, a in self.corners.items()},
     )
+
+  def _topology(
+    self, update: MeshUpdate, materials: Sequence[int], attributes: frozenset[str], given: frozenset[str], where: str,
+  ) -> tuple[np.ndarray, np.ndarray]:
+    """Validates the next triangles and their grouping in the original order."""
+    triangles, part = self.triangles, self.part
+    if update.triangles is not None:
+      triangles = update.triangles
+      missing = attributes - given
+      if missing and len(triangles):
+        raise ValueError(f"{where}: new triangles come with every attribute the asset carries, missing {sorted(missing)}")
+      part = dynamic_parts(update, materials, where=where)
+    elif update.material is not None:
+      part = dynamic_parts(dataclasses.replace(update, triangles=triangles), materials, where=where)
+    elif int(triangles.max(initial=-1)) >= len(update.positions):
+      raise ValueError(f"{where}: {len(update.positions)} positions, the previous triangles index up to {int(triangles.max())}")
+    if (n := update.ntriangle) is not None and n != len(triangles):
+      raise ValueError(f"{where}: {len(triangles)} triangles, the update's corner values or material rows give {n}")
+    return triangles, part
+
+  def _generated_changed(self, update: MeshUpdate, where: str) -> bool:
+    """Validates and checks for a new Generated source in positions order."""
+    if self.generated is None:
+      if update.generated is not None:
+        raise ValueError(f"{where}: generated must be declared by the initial MeshUpdate")
+    elif update.generated is not None:
+      return not _same_values(update.generated, self.generated)
+    elif update.triangles is not None or len(update.positions) != self.nvert:
+      raise ValueError(f"{where}: new triangles or vertex count need the full generated layer in positions order")
+    return False
 
   def updated(
     self, update: MeshUpdate, materials: Sequence[int], attributes: frozenset[str], *, where: str = "update_meshes",
-    reuse_generated: bool = False,
+    borrow: bool = False, reuse_snapshots: bool = False,
   ) -> tuple[Geometry, Change]:
-    """The next frame and what changed. Only internal restore may reuse a committed Generated snapshot.
+    """The next frame and what changed. A batch can borrow new values until it passes validation.
+
+    Only internal restore reuses the committed source of a complete update. Ordinary updates
+    keep the previous arrays for omitted or equal values.
 
     Raises:
       ValueError: for triangles beyond the positions, new triangles without the asset's
@@ -168,57 +226,43 @@ class Geometry:
     extra = given - attributes
     if extra:
       raise ValueError(f"{where}: carries {sorted(attributes)}, the update gives {sorted(extra)}")
-    triangles, part = self.triangles, self.part
-    topology = update.triangles is not None
-    generated = update.generated
-    if self.generated is None:
-      if generated is not None:
-        raise ValueError(f"{where}: generated must be declared by the initial MeshUpdate")
-    elif generated is None:
-      if topology or len(update.positions) != self.nvert:
-        raise ValueError(f"{where}: new triangles or vertex count need the full generated layer in positions order")
-      generated = self.generated
-    if topology:
-      triangles = update.triangles
-      missing = attributes - given
-      if missing and len(triangles):
-        raise ValueError(f"{where}: new triangles come with every attribute the asset carries, missing {sorted(missing)}")
-      part = dynamic_parts(update, materials, where=where)
-    elif update.material is not None:
-      part = dynamic_parts(dataclasses.replace(update, triangles=triangles), materials, where=where)
-    elif int(triangles.max(initial=-1)) >= len(update.positions):
-      raise ValueError(f"{where}: {len(update.positions)} positions, the previous triangles index up to {int(triangles.max())}")
-    ntri = len(triangles)
-    if (n := update.ntriangle) is not None and n != ntri:
-      raise ValueError(f"{where}: {ntri} triangles, the update's corner values or material rows give {n}")
+    source_changed = self._generated_changed(update, where)
+    triangles, part = self._topology(update, materials, attributes, given, where)
+    regrouped = (update.triangles is not None or update.material is not None) and not _same_values(part, self.part)
+    retriangled = update.triangles is not None and not _same_values(triangles, self.triangles)
+    moved = not _same_values(update.positions, self.positions)
     corners = dict(self.corners)
-    for name in given:
-      corners[name] = getattr(update, name)
-    if topology and not len(triangles):
-      corners = {name: np.zeros((0, 3, width), np.float32) for name, width in CORNER_ATTRIBUTES if name in attributes}
-    regrouped = not np.array_equal(part, self.part)
-    retriangled = regrouped or not np.array_equal(triangles, self.triangles)
-    rewritten = frozenset(
-      name for name in given if not np.array_equal(corners[name].view(np.uint32), self.corners[name].view(np.uint32))
+    rewritten = set()
+    for name, old in self.corners.items():
+      new = getattr(update, name)
+      if new is None and update.triangles is not None and not len(triangles):
+        new = old[:0]
+      if new is not None:
+        changed = not _same_values(new, old)
+        if changed or reuse_snapshots:
+          corners[name] = new
+        if changed:
+          rewritten.add(name)
+    if regrouped:
+      part.setflags(write=False)  # dynamic_parts returned a private table
+    change = Change(moved, retriangled or regrouped, attributes if regrouped else frozenset(rewritten), source_changed)
+    if not (reuse_snapshots or moved or retriangled or regrouped or rewritten or source_changed):
+      return self, change
+    geo = Geometry(
+      update.positions if moved or reuse_snapshots else self.positions,
+      triangles if retriangled or reuse_snapshots else self.triangles,
+      part if regrouped else self.part, corners, self.nparts,
+      generated=update.generated if source_changed or (reuse_snapshots and update.generated is not None) else self.generated,
+      grouping={} if regrouped else self.grouping,
     )
-    source_changed = False
-    snapshot = self.generated
-    if generated is not None and snapshot is not None and generated is not snapshot:
-      source_changed = not np.array_equal(generated.view("<u4"), snapshot.view("<u4"))
-      if reuse_generated:
-        snapshot = generated  # carried over from the old registry, not a caller buffer
-      elif source_changed:
-        snapshot = generated.copy()
-    change = Change(
-      points=not np.array_equal(update.positions, self.positions),
-      triangles=retriangled,
-      corners=rewritten | (attributes if regrouped else frozenset()),
-      generated=source_changed,
-    )
-    return Geometry(
-      update.positions, triangles, part if regrouped else self.part, corners, self.nparts,
-      generated=snapshot, grouping={} if regrouped else self.grouping,
-    ), change
+    return (geo if borrow or reuse_snapshots else geo.snapshot(self)), change
+
+
+def _same_values(one: np.ndarray, other: np.ndarray) -> bool:
+  """Same shape and bit pattern for normalized float32 columns, exact values for integers."""
+  if one.dtype.kind == "f":
+    return bool(np.array_equal(one.view("<u4"), other.view("<u4")))
+  return bool(np.array_equal(one, other))
 
 
 @final
@@ -300,7 +344,7 @@ def bake(geo: Geometry, shape: np.ndarray) -> tuple[np.ndarray, list[BakedPart]]
 def bake_positions(geo: Geometry, shape: np.ndarray) -> np.ndarray:
   """(V, 3) float32 positions of `geo` in the copy of rest stretch `shape`."""
   if np.array_equal(shape, np.eye(3)):
-    return geo.positions
+    return geo.positions.view()
   return (geo.positions.astype(np.float64) @ shape.T).astype(np.float32)
 
 

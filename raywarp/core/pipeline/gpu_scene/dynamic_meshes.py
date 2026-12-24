@@ -213,13 +213,13 @@ class _Mirror:
     """Marks `row` written."""
     self._lo, self._hi = min(self._lo, row), max(self._hi, row + 1)
 
-  def flush(self) -> int:
+  def flush(self, keepalive: list[object]) -> int:
     """Sends the rows written since the last flush (one span); returns its bytes."""
     sent = 0
     if self._hi > self._lo:
       rows = self.host[self._lo : self._hi]
-      wp.copy(self.array, wp.array(rows, dtype=self.array.dtype, device="cpu"), dest_offset=self._lo, count=self._hi - self._lo)
-      sent = rows.nbytes
+      # The mirror is mutable; a later update may write these rows before this copy ends.
+      sent = _write(self.array, self._lo, rows.copy() if self.array.device.is_cuda else rows, keepalive=keepalive)
     self._lo, self._hi = len(self.host), 0
     return sent
 
@@ -230,11 +230,14 @@ def _head(array: wp.array, rows: int) -> np.ndarray:
   return host_copy(array[:rows]) if rows else np.zeros(0)
 
 
-def _write(dest: wp.array, offset: int, values: np.ndarray) -> int:
-  """Writes host `values` (rows of `dest`'s dtype) at row `offset` of `dest`; returns the bytes."""
+def _write(dest: wp.array, offset: int, values: np.ndarray, *, keepalive: list[object]) -> int:
+  """Writes stable host `values` at row `offset` and keeps CUDA sources alive until retirement."""
   if not len(values):
     return 0
-  wp.copy(dest, wp.array(np.ascontiguousarray(values), dtype=dest.dtype, device="cpu"), dest_offset=offset, count=len(values))
+  source = wp.array(np.ascontiguousarray(values), dtype=dest.dtype, device="cpu", copy=False)
+  if dest.device.is_cuda:
+    keepalive.append(source)
+  wp.copy(dest, source, dest_offset=offset, count=len(values))
   return values.nbytes
 
 
@@ -337,6 +340,21 @@ class _PoolSizing:
           f"meshes hold {actual}"
         )
 
+  @staticmethod
+  def check_capacity(asset: WritableAsset, geo: Geometry, frame: int, sample: int) -> None:
+    """Fails for `geo` beyond the asset's declared capacity."""
+    cap = asset.capacity
+    if cap is None:
+      return
+    fields = [("vertices", cap.vertices, geo.nvert)]
+    fields += [(f"triangles of material {m}", n, t) for m, n, t in zip(asset.materials, cap.triangles, geo.counts, strict=True)]
+    for name, declared, actual in fields:
+      if actual > declared:
+        raise ValueError(
+          f"update_meshes: frame {frame}, sample {sample}: asset {asset.asset} {name}: declared capacity {declared}, "
+          f"the update gives {actual}"
+        )
+
   def _sizes(self, geometry: Sequence[Geometry]) -> tuple[list[int], list[int]]:
     vcap: list[int] = []
     fcap: list[int] = []
@@ -369,26 +387,39 @@ class _PoolSizing:
     return tight
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _AppendPlan:
+  """Final geometry and layout for the replacement registry, checked while the old one is live."""
+
+  geometry: list[Geometry]
+  sizing: _PoolSizing
+  generated: GeneratedPlan | None
+  version: int
+  mode: str
+  layout: Layout
+  resize_pools: bool
+
+
 def check_append_budget(
   meshes: Meshes, current: Sequence[MeshUpdate], budget: int | None, peak: MeshPeak | None,
-  generated: GeneratedPlan | None = None,
-) -> None:
-  """Checks both initialization and restoration of the current slots before replacing a renderer."""
-  if budget is None:
-    return
+  generated: GeneratedPlan | None, *, version: int,
+) -> _AppendPlan:
+  """Checks the final layout before replacing a renderer, including when there is no budget."""
   sizing = _PoolSizing(meshes, budget, peak, generated)
-  assets = sizing.declared.assets
-  initial = [Geometry.of(asset.initial, asset.materials, copy_generated=False) for asset in assets]
-  mode, lay = sizing.initial(initial)
   by_asset = {update.asset: update for update in current}
-  restored = [
-    Geometry.of(by_asset[asset.asset], asset.materials, copy_generated=False) if asset.asset in by_asset else geo
-    for asset, geo in zip(assets, initial, strict=True)
-  ]
-  if mode == "compact":
-    sizing.check_peak(restored, 0, 0)
-  elif mode == "grow":
-    sizing.grown_layout(lay, restored, 0, 0)
+  geometry = []
+  for asset in sizing.declared.assets:
+    previous = by_asset.get(asset.asset)
+    geo = Geometry.of(asset.initial, asset.materials, borrow=previous is not None)
+    if previous is not None:
+      geo, _ = geo.updated(
+        previous, asset.materials, asset.attributes, where="register_mesh", reuse_snapshots=True,
+      )
+    sizing.check_capacity(asset, geo, 0, 0)
+    geometry.append(geo)
+  mode, lay = sizing.initial(geometry)
+  grown = sizing.grown_layout(lay, geometry, 0, 0) if mode == "grow" else None
+  return _AppendPlan(geometry, sizing, generated, version + 1, mode, grown or lay, mode == "compact" or grown is not None)
 
 
 @final
@@ -413,10 +444,13 @@ class DynamicMeshes:
     budget: int | None,
     peak: MeshPeak | None,
     generated: GeneratedPlan | None = None,
+    append: _AppendPlan | None = None,
   ) -> None:
-    """Takes the scene's writable meshes (`Meshes.acquire_writer`) and writes their initial
-    geometry (`WritableMeshes.assets`), its BLASes and packed nodes. `instance_mesh`: (n,) the
-    mesh of each instance (their own UV rows follow the slots).
+    """Takes the scene's writable meshes and writes their geometry, BLASes and packed nodes.
+
+    `append`: the final layout and snapshots for a replacement registry, checked before the
+    previous renderer closed. Without it, the geometry comes from `WritableMeshes.assets`.
+    `instance_mesh`: (n,) the mesh of each instance (its own UV rows follow the slots).
 
     Raises:
       ValueError: when another Renderer holds them, or the declared segments exceed `budget`
@@ -428,17 +462,16 @@ class DynamicMeshes:
     self.meshes = meshes
     self.declared: WritableMeshes = meshes.writable
     self.device = meshes.vert.device
-    self._sizing = _PoolSizing(meshes, budget, peak, generated)
+    self._sizing = _PoolSizing(meshes, budget, peak, generated) if append is None else append.sizing
     self.peak = peak
-    self.version = 0
+    self.version = 0 if append is None else append.version
     self._copies: list[_Copy] = []
     self._slots: list[_Slot] = []
-    self._geometry: list[Geometry] = []
     assets = self.declared.assets
+    self._geometry = [Geometry.of(asset.initial, asset.materials) for asset in assets] if append is None else append.geometry
     self._corner_attributes = self._sizing.attributes
     self._source_fields = self._sizing.source_fields
     for a, asset in enumerate(assets):
-      self._geometry.append(Geometry.of(asset.initial, asset.materials))
       for c, copy in enumerate(asset.copies):
         q = len(self._copies)
         self._copies.append(_Copy(asset=a, index=c, shape=copy.shape, slots=[]))
@@ -446,7 +479,12 @@ class DynamicMeshes:
           self._copies[q].slots.append(len(self._slots))
           self._slots.append(_Slot(copy=q, part=j, row=row, material=material, owner=asset.owner))
     self._instance_mesh = np.asarray(instance_mesh)
-    self.mode, self._layout = self._sizing.initial(self._geometry)
+    if append is None:
+      self.mode, self._layout = self._sizing.initial(self._geometry)
+      resize_pools = self.mode == "compact"
+    else:
+      self.mode, self._layout = append.mode, append.layout
+      resize_pools = append.resize_pools
     self.generated = GeneratedPool(generated, self.device, self._generated_capacity(self._layout)) if generated else None
     self._placeholder = wp.Mesh(
       points=wp.zeros(3, dtype=wp.vec3, device=self.device),
@@ -472,7 +510,7 @@ class DynamicMeshes:
     self.active = wp.zeros(max(len(self._slots), 1), dtype=wp.int32, device=self.device)
     meshes.acquire_writer(self)
     try:
-      if self.mode != "compact":
+      if not resize_pools:
         self._resize_source_frames(self._layout.size)
       self._mirror_tables()
       # Instances with their own UVs on a slot: their rows follow its segments (`_write_rows`).
@@ -486,7 +524,7 @@ class DynamicMeshes:
         for s in self._slots
         if s.row >= 0
       }
-      if self.mode == "compact":
+      if resize_pools:
         self._relayout(self._layout)
       else:
         self._write_all()
@@ -521,12 +559,13 @@ class DynamicMeshes:
 
   def _send(self, dest: wp.array, offset: int, values: np.ndarray) -> None:
     """Writes host `values` at row `offset` of `dest` (counted in `stats`)."""
-    self.stats["upload_bytes"] += _write(dest, offset, values)
+    self.stats["upload_bytes"] += _write(dest, offset, values, keepalive=self._retired)
 
   def close(self) -> None:
     """Ends the hold on the writable meshes (`Meshes.release_writer`) after the enqueued frames."""
     wp.synchronize_device(self.device)
     self._pending.clear()
+    self._retired.clear()
     self.meshes.release_writer(self)
 
   # Tables ----------------------------------------------------------------------------------------
@@ -546,8 +585,8 @@ class DynamicMeshes:
     for k, slot in enumerate(self._slots):
       if slot.row >= 0:
         self._bind(k)
-    table.flush()
-    addresses.flush()
+    table.flush(self._retired)
+    addresses.flush(self._retired)
 
   def _bind(self, k: int) -> None:
     """Writes slot k's BLAS id and packed address into every adopted table (host copies)."""
@@ -588,9 +627,16 @@ class DynamicMeshes:
     return tangents
 
   def current_updates(self) -> list[MeshUpdate]:
-    """Each asset's current geometry as a complete update (`Renderer.register_mesh`)."""
+    """Exports an independent, complete update for each asset."""
     return [
       geo.as_update(asset.asset, asset.materials) for asset, geo in zip(self.declared.assets, self._geometry, strict=True)
+    ]
+
+  def _committed_updates(self) -> list[MeshUpdate]:
+    """References the registry's read-only snapshots for `Renderer.register_mesh` only."""
+    return [
+      geo.as_update(asset.asset, asset.materials, borrow=True)
+      for asset, geo in zip(self.declared.assets, self._geometry, strict=True)
     ]
 
   def bind_ray_floor(self, ray_floor: wp.array, scale: np.ndarray) -> None:
@@ -600,7 +646,7 @@ class DynamicMeshes:
     self._floors = (_Mirror(ray_floor), np.asarray(scale, np.float64))
     for q in range(len(self._copies)):
       self._write_floors(q, bake_positions(self._geometry[self._copies[q].asset], self._copies[q].shape))
-    self._floors[0].flush()
+    self._floors[0].flush(self._retired)
 
   def _write_floors(self, q: int, positions: np.ndarray) -> None:
     """Writes the ray-offset floors of copy q's instances (host copy)."""
@@ -666,14 +712,8 @@ class DynamicMeshes:
 
   # Updates ---------------------------------------------------------------------------------------
 
-  def restore(self, updates: Sequence[MeshUpdate], version: int) -> None:
-    """Reinstalls the previous registry's committed updates after append, sharing their snapshots."""
-    self.update(updates, frame=0, sample=0, _reuse_generated=True)
-    self.version = version + 1
-
   def update(
     self, updates: Sequence[MeshUpdate], *, frame: int, sample: int, before_relayout: Callable[[], None] | None = None,
-    _reuse_generated: bool = False,
   ) -> tuple[bool, bool]:
     """Rewrites the assets of `updates` (one each); returns (whether the pools were allocated
     again: the Renderer's structures and graphs read them, built again; whether any geometry
@@ -701,9 +741,9 @@ class DynamicMeshes:
       asset = self.declared.assets[a]
       geometry[a], changes[a] = geometry[a].updated(
         update, asset.materials, asset.attributes, where=f"update_meshes: frame {frame}, sample {sample}",
-        reuse_generated=_reuse_generated,
+        borrow=True,
       )
-      self._check_capacity(asset, geometry[a], frame, sample)
+      self._sizing.check_capacity(asset, geometry[a], frame, sample)
     if self.mode == "compact":
       self._sizing.check_peak(geometry, frame, sample)
       lay: Layout | None = self._sizing.compact_layout(geometry)
@@ -711,6 +751,9 @@ class DynamicMeshes:
       lay = self._sizing.grown_layout(self._layout, geometry, frame, sample)
     else:
       lay = None
+    for a, change in changes.items():
+      if change.points or change.triangles or change.corners or change.generated:
+        geometry[a] = geometry[a].snapshot(self._geometry[a])
     grow = lay is not None and self.mode == "grow"
     if grow and before_relayout is not None:
       before_relayout()
@@ -742,20 +785,6 @@ class DynamicMeshes:
     self._write_generated(sources_dirty)
     self._finish(built)
     return False, dirty
-
-  def _check_capacity(self, asset: WritableAsset, geo: Geometry, frame: int, sample: int) -> None:
-    """Fails for `geo` beyond the asset's declared capacity."""
-    cap = asset.capacity
-    if cap is None:
-      return
-    fields = [("vertices", cap.vertices, geo.nvert)]
-    fields += [(f"triangles of material {m}", n, t) for m, n, t in zip(asset.materials, cap.triangles, geo.counts, strict=True)]
-    for name, declared, actual in fields:
-      if actual > declared:
-        raise ValueError(
-          f"update_meshes: frame {frame}, sample {sample}: asset {asset.asset} {name}: declared capacity {declared}, "
-          f"the update gives {actual}"
-        )
 
   # Writes ----------------------------------------------------------------------------------------
 
@@ -1025,7 +1054,7 @@ class DynamicMeshes:
     if self._floors is not None:
       mirrors.append(self._floors[0])
     for mirror in mirrors:
-      self.stats["upload_bytes"] += mirror.flush()
+      self.stats["upload_bytes"] += mirror.flush(self._retired)
     self.stats["builds"] += len(built)
     self.stats["updates"] += 1
     self._retire()
@@ -1043,10 +1072,10 @@ class DynamicMeshes:
       self._pending.pop(0)
 
   def _retire(self) -> None:
-    """Keeps the objects this update replaced until the frames enqueued before it end."""
+    """Keeps replaced allocations and upload sources alive through this update's stream work."""
     if not self._retired:
       return
-    event = wp.record_event() if self.device.is_cuda else None
+    event = wp.get_stream(self.device).record_event() if self.device.is_cuda else None
     self._pending.append((event, self._retired))
     self._retired = []
 

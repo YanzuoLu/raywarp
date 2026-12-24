@@ -719,10 +719,12 @@ r_sheet.close()
   keep their previous values. New triangles come with every attribute the asset declared. An
   empty frame is zero positions and zero triangles. Declare Generated with the initial
   `MeshUpdate.generated` (an explicit (0, 3) array to start empty). Replacing triangles, changing
-  vertex count or changing point order requires the full layer. The renderer keeps its own copy of
-  each committed Generated layer, so reusing the input buffer does not change the live layer until
-  the next update. Changing only the source coordinates refreshes shading without changing the
-  mesh or its acceleration structures.
+  vertex count or changing point order requires the full layer. Changing only the source
+  coordinates refreshes shading without changing the mesh or its acceleration structures.
+- `MeshUpdate` can borrow the arrays it is made from. A successful `add_dynamic_mesh`,
+  `register_mesh` or `update_meshes` keeps independent values, so the input buffers can be
+  reused after the call. An unchanged or omitted column keeps the previous committed values.
+  Float columns are compared bitwise (including signed zeros).
 - A declared `capacity` sizes the asset's slots once: an update beyond it fails before writing.
   Without one, slots grow by 1.5x when outgrown (the renderer's graphs are recorded again).
   `Renderer(..., dynamic_mesh_budget_bytes=, dynamic_mesh_peak=)` bounds the slots' device
