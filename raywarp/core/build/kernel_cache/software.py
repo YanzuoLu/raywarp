@@ -29,7 +29,8 @@ same names (`deploy.deploy`).
 
 `plan`: the set, its module hashes and origins, without compiling (any device: a hash is device
 independent); `--reverse` calls the factories in reverse order (a stability check). `build`:
-defines the modules on one thread, then compiles them `-j` at a time into an empty Warp kernel
+acquires the CUDA device's context, defines the modules on one thread, then compiles them `-j` at
+a time (each compile thread finds the context and its streams made) into an empty Warp kernel
 cache (`wp.force_load` at each block size), packs them (`pack.pack`: `files.json`),
 writes the manifest with this process's key (`image.process_key`: `--adapter` files, `--commit`
 labels, `--module` names) and publishes `OUT/image-<digest>`: written beside, made read-only, then
@@ -521,6 +522,11 @@ def build(  # noqa: PLR0913 (the build's inputs)
   wp.init()
   cache = Path(str(wp.config.kernel_cache_dir))
   dev = wp.get_device(device)
+  if dev.is_cuda:
+    # Warp acquires a device's primary context and makes its streams on the first read of its
+    # context, without a lock: compile threads that each read it first at once could corrupt the
+    # driver's state and abort the process. This thread reads it before any compile thread starts.
+    _ = dev.context
   key = image.process_key(adapter=adapter, commits=commits, modules=modules)
   log(f"key {json.dumps(key, sort_keys=True)}")
 

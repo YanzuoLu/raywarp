@@ -4,9 +4,12 @@ key checks."""
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+import warp as wp
 
 from raywarp.core.build.kernel_cache import image, store
 from raywarp.core.build.kernel_cache import software as software_kernels
@@ -107,3 +110,87 @@ def test_caller_module_digests_name_no_path() -> None:
   assert len(digests["raywarp.core.pipeline.cameras"]) == 64
   manifest = image.Manifest({"modules": digests}, {})
   assert manifest.modules == ("raywarp.core.pipeline.cameras",)
+
+
+class _Device:
+  """A device stand-in whose context reads are recorded (`("context", thread)`) once they are done.
+  A CUDA one makes its context on the first read, as Warp does (`fail`: that read raises it)."""
+
+  def __init__(self, events: list[tuple[object, ...]], *, is_cuda: bool, fail: Exception | None = None) -> None:
+    self.events = events
+    self.is_cuda = is_cuda
+    self.fail = fail
+
+  @property
+  def context(self) -> int:
+    if self.fail is not None:
+      raise self.fail
+    self.events.append(("context", threading.get_ident()))
+    return 1
+
+
+class _Stop(Exception):
+  """Ends a stand-in build at its first compile."""
+
+
+def _stand_in(monkeypatch: pytest.MonkeyPatch, device: _Device) -> list[tuple[object, ...]]:
+  """Stands in for Warp's initialization, the key and the module set of `software.build`, on
+  `device`, and leaves no Warp setting changed. The real `imported` callback runs on one state 0
+  variant, and its compile (`("compile", thread, device, workers, units)`) ends the build (`_Stop`).
+  Returns the events: the context reads and compiles in order."""
+  events = device.events
+  monkeypatch.delenv("RAYWARP_KERNEL_IMAGE", raising=False)
+  monkeypatch.setattr(wp.config, "kernel_cache_dir", wp.config.kernel_cache_dir)
+  monkeypatch.setattr(wp, "init", lambda: None)
+  monkeypatch.setattr(wp, "get_device", lambda ident=None: device)
+  monkeypatch.setattr(image, "process_key", lambda **_: {"arch": "sm90"})
+  state0 = [software_kernels.Variant(object(), 256, "wp_m_0123456", "0" * 64, "module m", "m")]
+
+  def define(
+    *, log: object, imported: Callable[[list[software_kernels.Variant]], None], modules: object
+  ) -> software_kernels.Universe:
+    imported(state0)
+    raise AssertionError("the build went on past its first compile")
+
+  def compile_units(dev: object, units: list[tuple[object, int]], workers: int, log: object) -> None:
+    events.append(("compile", threading.get_ident(), dev, workers, units))
+    raise _Stop
+
+  monkeypatch.setattr(software_kernels, "define", define)
+  monkeypatch.setattr(software_kernels, "_compile", compile_units)
+  return events
+
+
+def test_build_acquires_the_cuda_context_before_its_compile_threads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+  """The build thread reads the CUDA device's context (Warp makes it and its streams on the first
+  read) before the first compile starts its threads, on the same device and at the asked
+  concurrency: no compile thread is the first to read it."""
+  device = _Device([], is_cuda=True)
+  events = _stand_in(monkeypatch, device)
+  with pytest.raises(_Stop):
+    software_kernels.build(tmp_path / "out", device="cuda:0", workers=32)
+  me = threading.get_ident()
+  assert [e[:2] for e in events] == [("context", me), ("compile", me)]
+  _, _, dev, workers, units = events[1]
+  assert dev is device and workers == 32 and len(units) == 1
+
+
+def test_build_reads_no_context_of_a_cpu_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+  """A CPU build has no CUDA context or stream to make: it compiles without reading one."""
+  device = _Device([], is_cuda=False)
+  events = _stand_in(monkeypatch, device)
+  with pytest.raises(_Stop):
+    software_kernels.build(tmp_path / "out", device="cpu", workers=4)
+  assert [e[0] for e in events] == ["compile"]
+
+
+def test_build_that_cannot_acquire_the_context_compiles_and_publishes_nothing(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  """The context's error is the build's: no compile thread starts and no image is published."""
+  device = _Device([], is_cuda=True, fail=RuntimeError("Failed to acquire primary context"))
+  events = _stand_in(monkeypatch, device)
+  with pytest.raises(RuntimeError, match="primary context"):
+    software_kernels.build(tmp_path / "out", device="cuda:0", workers=32)
+  assert events == []
+  assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["build.log"]
