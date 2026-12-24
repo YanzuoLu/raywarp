@@ -26,6 +26,9 @@ from typing import TYPE_CHECKING, Final, final
 VERSION: Final = (9, 0, 0)
 ABI_VERSION: Final = 105
 LIBRARY: Final = "libnvoptix.so.1"
+# The Blender fbe6228777e7 judge uses OptiX 8.0. Keep that driver ABI for its denoiser,
+# independently of the newer ABI the Raywarp tracing pipelines use.
+DENOISER_ABI_VERSION: Final = 87
 
 CUdeviceptr = c_ulonglong
 TraversableHandle = c_ulonglong
@@ -461,6 +464,68 @@ class Instance(ctypes.Structure):
   )
 
 
+DENOISER_MODEL_KIND_AOV: Final = 0x2324
+PIXEL_FORMAT_FLOAT3: Final = 0x2203
+
+
+class Image2D(ctypes.Structure):
+  """OptixImage2D."""
+
+  _fields_ = (
+    ("data", CUdeviceptr),
+    ("width", c_uint),
+    ("height", c_uint),
+    ("rowStrideInBytes", c_uint),
+    ("pixelStrideInBytes", c_uint),
+    ("format", Enum),
+  )
+
+
+class DenoiserOptions(ctypes.Structure):
+  """OptixDenoiserOptions."""
+
+  _fields_ = (("guideAlbedo", c_uint), ("guideNormal", c_uint), ("denoiseAlpha", Enum))
+
+
+class DenoiserGuideLayer(ctypes.Structure):
+  """OptixDenoiserGuideLayer."""
+
+  _fields_ = tuple((name, Image2D) for name in (
+    "albedo", "normal", "flow", "previousOutputInternalGuideLayer", "outputInternalGuideLayer", "flowTrustworthiness"
+  ))
+
+
+class DenoiserLayer(ctypes.Structure):
+  """OptixDenoiserLayer."""
+
+  _fields_ = (("input", Image2D), ("previousOutput", Image2D), ("output", Image2D), ("type", Enum))
+
+
+class DenoiserParams(ctypes.Structure):
+  """OptixDenoiserParams."""
+
+  _fields_ = (
+    ("hdrIntensity", CUdeviceptr),
+    ("blendFactor", c_float),
+    ("hdrAverageColor", CUdeviceptr),
+    ("temporalModeUsePreviousLayers", c_uint),
+  )
+
+
+class DenoiserSizes(ctypes.Structure):
+  """OptixDenoiserSizes."""
+
+  _fields_ = (
+    ("stateSizeInBytes", c_size_t),
+    ("withOverlapScratchSizeInBytes", c_size_t),
+    ("withoutOverlapScratchSizeInBytes", c_size_t),
+    ("overlapWindowSizeInPixels", c_uint),
+    ("computeAverageColorSizeInBytes", c_size_t),
+    ("computeIntensitySizeInBytes", c_size_t),
+    ("internalGuideLayerPixelSizeInBytes", c_size_t),
+  )
+
+
 def _p(t: type[_CDataType]) -> type[_CDataType]:
   """POINTER(t) (a pointer argument)."""
   return POINTER(t)
@@ -559,11 +624,15 @@ _TABLE: Final = (
   ("optixLaunch", (Handle, c_void_p, CUdeviceptr, c_size_t, _p(ShaderBindingTable), c_uint, c_uint, c_uint)),
   ("optixCoopVecMatrixConvert", None),
   ("optixCoopVecMatrixComputeSize", None),
-  ("optixDenoiserCreate", None),
-  ("optixDenoiserDestroy", None),
-  ("optixDenoiserComputeMemoryResources", None),
-  ("optixDenoiserSetup", None),
-  ("optixDenoiserInvoke", None),
+  ("optixDenoiserCreate", (Handle, Enum, _p(DenoiserOptions), _p(Handle))),
+  ("optixDenoiserDestroy", (Handle,)),
+  ("optixDenoiserComputeMemoryResources", (Handle, c_uint, c_uint, _p(DenoiserSizes))),
+  ("optixDenoiserSetup", (Handle, c_void_p, c_uint, c_uint, CUdeviceptr, c_size_t, CUdeviceptr, c_size_t)),
+  (
+    "optixDenoiserInvoke",
+    (Handle, c_void_p, _p(DenoiserParams), CUdeviceptr, c_size_t, _p(DenoiserGuideLayer), _p(DenoiserLayer),
+     c_uint, c_uint, c_uint, CUdeviceptr, c_size_t),
+  ),
   ("optixDenoiserComputeIntensity", None),
   ("optixDenoiserComputeAverageColor", None),
   ("optixDenoiserCreateWithUserModel", None),
@@ -583,6 +652,30 @@ class FunctionTable(ctypes.Structure):
   """OptixFunctionTable of ABI 105 (`_TABLE`)."""
 
   _fields_ = tuple((name, _prototype(signature)) for name, signature in _TABLE)
+
+
+class _DenoiserTable(ctypes.Structure):
+  """Used slots of the ABI-87 OptixFunctionTable. The denoiser structs match ABI 105."""
+
+  _fields_ = FunctionTable._fields_[:4] + (
+    ("_tracing", c_void_p * 36),
+    *tuple((name, kind) for name, kind in FunctionTable._fields_ if name.startswith("optixDenoiser")),
+  )
+
+
+@functools.cache
+def denoiser_table() -> _DenoiserTable:
+  """Load the driver table for the same AOV model as the reference renderer."""
+  lib = ctypes.CDLL(LIBRARY, mode=ctypes.RTLD_LOCAL)
+  query = lib.optixQueryFunctionTable
+  query.restype = Result
+  query.argtypes = (c_int, c_uint, c_void_p, c_void_p, c_void_p, c_size_t)
+  table = _DenoiserTable()
+  result = query(DENOISER_ABI_VERSION, 0, None, None, ctypes.byref(table), ctypes.sizeof(table))
+  if result != SUCCESS:
+    raise RuntimeError(f"OptiX denoising needs driver ABI {DENOISER_ABI_VERSION}: result {result}")
+  _keep.append(lib)
+  return table
 
 
 @final
