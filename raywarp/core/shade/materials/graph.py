@@ -2722,7 +2722,7 @@ def bound_inputs(tables: GraphTables, leaf: int, lane: int, scratch: wp.array3d[
     semantic = tables.bindings[b, wp.static(BINDING_SEMANTIC)]
     v = scratch[wp.static(PAGE_MAIN), tables.bindings[b, wp.static(BINDING_REGISTER)], lane]
     if semantic == wp.static(int(Binding.BASE_COLOR)):
-      inputs.base_color = _v3(v)
+      inputs.base_color = wp.max(_v3(v), wp.vec3(0.0))
     elif semantic == wp.static(int(Binding.ROUGHNESS)):
       inputs.roughness = wp.clamp(v[0], 0.0, 1.0)
     elif semantic == wp.static(int(Binding.METALNESS)):
@@ -2739,6 +2739,10 @@ def bound_inputs(tables: GraphTables, leaf: int, lane: int, scratch: wp.array3d[
       inputs.transmission = v[0]
     elif semantic == wp.static(int(Binding.IOR)):
       inputs.ior = v[0]
+    elif semantic == wp.static(int(Binding.COAT_NORMAL)):
+      inputs.coat_normal = _v3(v)
+    elif semantic == wp.static(int(Binding.COAT_ROUGHNESS)):
+      inputs.coat_roughness = wp.clamp(v[0], 0.0, 1.0)
     if semantic < 31:
       inputs.bound = inputs.bound | (1 << semantic)
   return inputs

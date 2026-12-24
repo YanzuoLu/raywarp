@@ -1752,7 +1752,8 @@ class Renderer[S](RendererControls[S]):
     graph = self.scene.graph
     if graph is not None and graph.leaves_max > 0:
       derived.raw_inputs = derived_fields.RAW_INPUTS + (("material.coat_roughness",) if self.features.clearcoat else ())
-      derived.base_roughness = graph.binds(Binding.COAT) and "material.specular_roughness" not in self.per_world_fields
+      roughened = graph.binds(Binding.COAT) or graph.binds(Binding.COAT_ROUGHNESS)
+      derived.base_roughness = roughened and "material.specular_roughness" not in self.per_world_fields
     else:
       derived.raw_inputs = ("material.specular_ior",) if self.scene.media is not None else ()
       derived.base_roughness = False

@@ -918,6 +918,7 @@ def _layers(
     # (outside the "layers" class, a base the scene maps: the "maps" class compiling the normal map
     # in must not turn a scene's own-normal coat into a layered one).
     "coat_normal": coat_map
+    or (shaded and coated and layers.coat_bound_normal)
     or (shaded and coated and surfaces["normal_map"] and layers.coat_own_normal and ("layers" in free or t.normal)),
     "coat_normal_map": coat_map,
     "layered_maps": shaded and maps and t.layered,

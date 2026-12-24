@@ -150,6 +150,8 @@ class Binding(enum.IntEnum):
   INVERT = 14
   OBJECT_SPACE = 15
   INPUT_NORMAL = 16
+  COAT_NORMAL = 17
+  COAT_ROUGHNESS = 18
   FILM_WEIGHT = 20
   FILM_THICKNESS_UM = 21
   FILM_IOR = 22
@@ -224,6 +226,7 @@ BINDING_WIDTH: Final = {
   Binding.NORMAL: 3,
   Binding.TANGENT: 3,
   Binding.INPUT_NORMAL: 3,
+  Binding.COAT_NORMAL: 3,
   Binding.COAT_TANGENT: 3,
   Binding.SUBSURFACE_RADIUS_M: 3,
   Binding.SUBSURFACE_COLOR: 3,

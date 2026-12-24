@@ -16,6 +16,7 @@ import raywarp as rw
 from raywarp.core.pipeline.upload.materials import material_use
 from raywarp.scene.model.graph_inputs import BINDING_RULES, BindingRule, refuse_graph_deformables
 from raywarp.scene.model.shader_graph import Binding, GraphBuilder, GraphProgram, Op, Value
+from raywarp.scene.model.types import MaterialFlags
 from raywarp.scene.model.unsupported import UNSUPPORTED, MaterialUse, UnsupportedInputError
 
 E = rw.scene.OpenPbrExtras
@@ -101,6 +102,8 @@ def test_every_binding_has_one_rule_and_native_rows_reference_the_native_rule() 
     Binding.INPUT_NORMAL,
     Binding.NORMAL,
     Binding.COAT,
+    Binding.COAT_NORMAL,
+    Binding.COAT_ROUGHNESS,
     Binding.IMAGE,
   }
   with pytest.raises(ValueError, match="not both"):
@@ -153,10 +156,16 @@ def test_graph_only_bindings_are_refused_while_linked_even_to_a_constant() -> No
   for semantic, field in (
     (Binding.ALPHA, "geometry_opacity"),
     (Binding.TRANSMISSION, "transmission_weight"),
-    (Binding.IOR, "specular_ior"),
   ):
     e = _refused(_scene(_mix({semantic: _const(0.0)}, {}), _PLAIN, _PLAIN))
     assert e.field == field and f"leaf 0, base 'plain' (row 1), {semantic.name} (binding row" in str(e)
+
+
+def test_a_bound_index_is_refused_only_where_the_surface_transmits() -> None:
+  ior = {Binding.IOR: _const(1.8)}
+  _use(_scene(_mix(ior, {}), _PLAIN, _PLAIN)).check()
+  glass = rw.Material(transmission_weight=1.0, name="glass")
+  assert _refused(_scene(_mix(ior, {}), glass, _PLAIN)).field == "specular_ior"
 
 
 # Gates -------------------------------------------------------------------------------------------
@@ -287,6 +296,25 @@ def test_a_coat_binding_turns_on_the_coat_of_a_base_without_one(coat: Callable[[
   bindings = {} if coat is None else {Binding.COAT: coat}
   gpu = rw.upload(_scene(_mix(bindings, {}), _PLAIN, _PLAIN), "cpu")
   assert gpu.capabilities.clearcoat is on
+
+
+@pytest.mark.parametrize(
+  ("semantic", "shared", "on"),
+  [
+    (None, False, False),
+    (Binding.NORMAL, False, True),
+    (Binding.HEIGHT, False, True),
+    (Binding.NORMAL, True, False),
+    (Binding.COAT_NORMAL, True, True),
+  ],
+)
+def test_a_graph_normal_gives_a_coat_its_own_frame(semantic: Binding | None, shared: bool, on: bool) -> None:
+  flags = int(MaterialFlags.COAT_BASE_NORMAL) if shared else 0
+  coated = rw.Material(coat_weight=1.0, ext=rw.scene.RaywarpExt(flags=flags), name="coated")
+  value = _varying if semantic == Binding.HEIGHT else lambda b: b.node(Op.NORMAL, [])
+  bindings = {} if semantic is None else {semantic: value}
+  gpu = rw.upload(_scene(_mix(bindings, {}), coated, _PLAIN), "cpu")
+  assert gpu.capabilities.layers.coat_bound_normal is on
 
 
 @pytest.mark.parametrize("uv_set", [0, 1])
