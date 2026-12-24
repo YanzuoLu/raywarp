@@ -100,6 +100,14 @@ def area_of(
   return a
 
 
+@wp.func(inline=True)
+def disk_radii(half: wp.vec2, radius: float) -> wp.vec2:
+  """Disk semiaxes in metres. An unset size denotes a circular emitter."""
+  if half[0] > 0.0 and half[1] > 0.0:
+    return half
+  return wp.vec2(radius, radius)
+
+
 @wp.func
 def facing_axes(
   # Model:
@@ -162,8 +170,9 @@ def local_shape(
     s.p3 = to_local(fr, q - u + v)
     return s
   c = light.center
-  u = light.axis_x * light.radius
-  v = light.axis_y * light.radius
+  radii = disk_radii(light.half, light.radius)
+  u = light.axis_x * radii[0]
+  v = light.axis_y * radii[1]
   if light.shape == wp.static(SHAPE_SPHERE):
     c, u, v = facing_axes(light, point)
   s.quad = False
@@ -206,7 +215,8 @@ def above_horizon(
   if light.shape == wp.static(SHAPE_RECT):
     extent = wp.abs(x) * light.half[0] + wp.abs(y) * light.half[1]
   elif light.shape == wp.static(SHAPE_DISK):
-    extent = light.radius * wp.sqrt(x * x + y * y)
+    radii = disk_radii(light.half, light.radius)
+    extent = wp.length(wp.vec2(x * radii[0], y * radii[1]))
   elif light.shape == wp.static(SHAPE_TUBE):
     radial = normal - light.axis_x * x
     extent = wp.abs(x) * light.half[0] + light.radius * wp.length(radial)
@@ -752,9 +762,9 @@ def sample_curved(
     t = proj - wp.sqrt(wp.max(r2 - d2 + proj * proj, 0.0))
     return origin + dirn * t
   if light.shape == wp.static(SHAPE_DISK):
-    r = light.radius * wp.sqrt(u[0])
+    radii = disk_radii(light.half, light.radius) * wp.sqrt(u[0])
     phi = wp.static(2.0 * np.pi) * u[1]
-    return light.center + (light.axis_x * wp.cos(phi) + light.axis_y * wp.sin(phi)) * r
+    return light.center + light.axis_x * (wp.cos(phi) * radii[0]) + light.axis_y * (wp.sin(phi) * radii[1])
   c, ax, ay = facing_axes(light, origin)
   return c + ax * (2.0 * u[0] - 1.0) + ay * (2.0 * u[1] - 1.0)
 
@@ -910,7 +920,8 @@ def shape_points(
   # Disk: the four ends of two diameters; sphere: +-x, +-z.
   sign = wp.where(k % 2 == 1, 1.0, -1.0)
   if a.shape == wp.static(SHAPE_DISK):
-    return a.center + wp.where(k <= 2, a.axis_x, a.axis_y) * (sign * a.radius)
+    radii = disk_radii(a.half, a.radius)
+    return a.center + wp.where(k <= 2, a.axis_x * radii[0], a.axis_y * radii[1]) * sign
   return a.center + wp.where(k <= 2, wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 1.0)) * (sign * a.radius)
 
 
@@ -935,9 +946,9 @@ def horizon_fallback_point(
     r_off = wp.where(r2 > 1.0e-12, radial * (a.radius / wp.sqrt(wp.max(r2, 1.0e-12))), wp.vec3(0.0))
     return a.center + a.axis_x * (sx * a.half[0]) + r_off
   if a.shape == wp.static(SHAPE_DISK):
-    in_plane = normal - a.normal * wp.dot(normal, a.normal)
-    n2 = wp.length_sq(in_plane)
-    if n2 > 1.0e-12:
-      return a.center + in_plane * (a.radius / wp.sqrt(n2))
-    return a.center
+    radii = disk_radii(a.half, a.radius)
+    u = a.axis_x * radii[0]
+    v = a.axis_y * radii[1]
+    coord = wp.normalize(wp.vec2(wp.dot(u, normal), wp.dot(v, normal)))
+    return a.center + u * coord[0] + v * coord[1]
   return a.center + normal * wp.max(a.radius, 0.0)

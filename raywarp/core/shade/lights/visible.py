@@ -63,8 +63,11 @@ def _plane_distance(
   if shape == wp.static(area.SHAPE_RECT):
     if wp.abs(wp.dot(q, light.axis_x)) > light.half[0] or wp.abs(wp.dot(q, light.axis_y)) > light.half[1]:
       return wp.static(NO_HIT)
-  elif wp.length_sq(q) > light.radius * light.radius:
-    return wp.static(NO_HIT)
+  else:
+    radii = area.disk_radii(light.half, light.radius)
+    uv = wp.vec2(wp.dot(q, light.axis_x) / radii[0], wp.dot(q, light.axis_y) / radii[1])
+    if wp.length_sq(uv) > 1.0:
+      return wp.static(NO_HIT)
   return t
 
 

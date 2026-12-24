@@ -172,8 +172,8 @@ class CameraSpec:
     fovy: vertical field of view [degrees] (perspective), the view height [m] (orthographic), or
       for a fisheye without intrinsics the field of view the image height spans on an equidistant
       (f-theta) scale, up to 360 [degrees] (the distorted angle theta_d of the lens model).
-    intrinsics: (fx, fy, cx, cy) with `sensor_size`: pinhole or fisheye intrinsics instead of fovy
-      (same units as the sensor size; MuJoCo's convention).
+    intrinsics: (fx, fy, cx, cy) with `sensor_size`: calibrated intrinsics instead of fovy
+      (same units as the sensor size; orthographic fx and fy are sensor units per metre).
     sensor_size: (width, height) of the sensor for `intrinsics`; with `conform="fit"` and no
       intrinsics, the window whose height `fovy` spans (perspective: its vertical field of view;
       orthographic: its view height), only its aspect read.

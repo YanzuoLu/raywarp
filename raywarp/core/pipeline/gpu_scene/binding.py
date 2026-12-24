@@ -121,7 +121,7 @@ Slots = TypedDict(
     "light.dir": "Table[wp.vec3, int, int]",  # B: unit direction the light travels (rect / disk: normal)
     "light.shape": "Table[int, int, int]",  # B: LightShape (lighting.area_lights="ltc"; absent: all NONE)
     "light.axis": "Table[wp.vec3, int, int]",  # B: rect width / tube axis direction (unit)
-    "light.size": "Table[wp.vec2, int, int]",  # B: rect half extents / tube (half length, -) [m]
+    "light.size": "Table[wp.vec2, int, int]",  # B: rect half extents / disk semiaxes / tube (half length, -) [m]
     "camera.pos": "Table[wp.vec3, int, int]",  # B: scene cameras (mounts)
     "camera.rot": "Table[wp.mat33, int, int]",  # B
     "flex.vert": "Table[wp.vec3, int, int]",  # B: deformable vertices (nvert columns)

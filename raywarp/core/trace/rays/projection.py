@@ -32,11 +32,11 @@ def camera_window(
 
   Perspective: on the plane z = -znear, from fovy or, when the sensor height is set, the
   intrinsics (fx, fy, cx, cy) cropped to the image's aspect; orthographic: on the camera plane,
-  `fovy` being the window height.
+  `fovy` being the window height unless calibrated in sensor units per metre.
   """
   inv_img_h = 1.0 / float(img_h)
   aspect = float(img_w) * inv_img_h
-  if projection == ProjectionType.ORTHOGRAPHIC:
+  if projection == ProjectionType.ORTHOGRAPHIC and sensorsize[1] == 0.0:
     sensor_h = fovy
     sensor_w = sensor_h * aspect
     left = -0.5 * sensor_w
@@ -58,8 +58,9 @@ def camera_window(
     elif target_aspect < sensor_aspect:
       sensor_w = sensor_h * target_aspect
 
-    inv_fx_znear = znear / fx
-    inv_fy_znear = znear / fy
+    scale = wp.where(projection == ProjectionType.ORTHOGRAPHIC, 1.0, znear)
+    inv_fx_znear = scale / fx
+    inv_fy_znear = scale / fy
     half_sensor_w = 0.5 * sensor_w
     half_sensor_h = 0.5 * sensor_h
     return wp.vec4(
