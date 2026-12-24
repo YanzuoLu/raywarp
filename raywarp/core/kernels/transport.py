@@ -334,7 +334,7 @@ S_CHANNEL: Final = 20
 S_EVENT: Final = 21
 S_LAYERS: Final = 22
 S_SCATTER: Final = 23
-S_REFLECT: Final = 24
+S_REFLECT: Final = 24  # bit 0: reflection supplement visited; upper bits: per-branch specular bounce counts
 S_STACK: Final = 25
 S_RNG: Final = 26
 S_KEY_LO: Final = 27
@@ -1247,6 +1247,50 @@ class SegmentEnd:
   li: int
 
 
+BOUNCE_NONE: Final = 0
+BOUNCE_GLOSSY: Final = 1
+BOUNCE_TRANSMISSION: Final = 2
+_BOUNCE_MASK: Final = 0x7FF  # stores the Cycles maximum (1024) and the last admitted bounce (1025)
+_GLOSSY_SHIFT: Final = 1
+_TRANSMISSION_SHIFT: Final = 12
+
+
+@wp.struct
+class BounceLimits:
+  total: int
+  glossy: int
+  transmission: int
+  volume: int
+
+
+@wp.func(inline=True)
+def bounce_limit_reached(limits: BounceLimits, history: int, volume: int) -> bool:
+  """Whether to stop nontransparent continuations, after arriving at this vertex.
+
+  Cycles' Integrator::device_update adds one to these authored limits. path_state_next
+  marks the *arriving* ray when its new count reaches that kernel limit, keeping straight
+  transparency separate. The equivalent comparison at the vertex is `count > authored`.
+  """
+  glossy = (history >> wp.static(_GLOSSY_SHIFT)) & wp.static(_BOUNCE_MASK)
+  transmission = (history >> wp.static(_TRANSMISSION_SHIFT)) & wp.static(_BOUNCE_MASK)
+  return (
+    (limits.total >= 0 and glossy + transmission + volume > limits.total)
+    or (limits.glossy >= 0 and glossy > limits.glossy)
+    or (limits.transmission >= 0 and transmission > limits.transmission)
+    or (limits.volume >= 0 and volume > limits.volume)
+  )
+
+
+@wp.func(inline=True)
+def bounce_history(history: int, label: int, supplement: int) -> int:
+  """The outgoing branch's counts, independent of the parent's pending siblings."""
+  glossy = (history >> wp.static(_GLOSSY_SHIFT)) & wp.static(_BOUNCE_MASK)
+  transmission = (history >> wp.static(_TRANSMISSION_SHIFT)) & wp.static(_BOUNCE_MASK)
+  glossy = wp.min(glossy + wp.where(label == wp.static(BOUNCE_GLOSSY), 1, 0), wp.static(_BOUNCE_MASK))
+  transmission = wp.min(transmission + wp.where(label == wp.static(BOUNCE_TRANSMISSION), 1, 0), wp.static(_BOUNCE_MASK))
+  return supplement | (glossy << wp.static(_GLOSSY_SHIFT)) | (transmission << wp.static(_TRANSMISSION_SHIFT))
+
+
 @wp.struct
 class Child:
   """A continuation of a surface event (`make_advance_transport`'s children)."""
@@ -1257,6 +1301,7 @@ class Child:
   beta: wp.vec3
   kind: wp.int32
   reflect: wp.int32
+  bounce: wp.int32
   spread: wp.float32
   footprint: wp.float32
   remaining: wp.float32
@@ -2651,7 +2696,8 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     p = env.params
     rough = wp.where(ev.cover.roughness > 0.0, wp.static(KIND_ROUGH), 0)
     ch.kind = kind | (kind_word & wp.static(KIND_RAY))
-    ch.reflect = get_i(lay, b, wp.static(S_REFLECT), k)
+    ch.reflect = get_i(lay, b, wp.static(S_REFLECT), k) & 1
+    ch.bounce = wp.static(BOUNCE_NONE)
     ch.footprint = get_f(lay, b, wp.static(S_FOOTPRINT), k)
     ch.spread = spread
     ch.layers = get_i(lay, b, wp.static(S_LAYERS), k)
@@ -2700,6 +2746,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
       ch.footprint = ev.cone
       ch.kind = wp.static(KIND_REFLECTION) | (kind_word & wp.static(KIND_AOV))
       ch.reflect = 1
+      ch.bounce = wp.static(BOUNCE_GLOSSY)
       ch.remaining = wp.static(math.inf)
       ch.valid = True
       return ch
@@ -2715,6 +2762,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
       ch.layers = ch.layers + ev.counted
       if ev.cover.specular_only:
         ch.kind = kind | wp.static(KIND_TRANSMITTED) | rough
+        ch.bounce = wp.static(BOUNCE_TRANSMISSION)
       if ch.layers >= p.max_layers:
         ch.remaining = 0.0
     else:
@@ -2735,6 +2783,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
             ch.direction = reflected_dir
             ch.spread = spread + 2.0 * alpha
             ch.kind = kind | wp.static(KIND_BOUNCED) | rough
+            ch.bounce = wp.static(BOUNCE_GLOSSY)
           else:
             fr = medium.fresnel_dielectric(cosi, ev.n1, ev.n2)
             if ev.enter:
@@ -2744,6 +2793,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
             ch.spread = spread + wp.abs(1.0 - eta) * alpha
             ch.cross = True
             ch.kind = kind | wp.static(KIND_TRANSMITTED) | rough
+            ch.bounce = wp.static(BOUNCE_TRANSMISSION)
         else:
           ch.beta = beta
           ch.cross = True
@@ -2762,6 +2812,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
         ch.spread = spread + 2.0 * alpha
         ch.kind = wp.static(KIND_REFLECTION)
         ch.reflect = 1
+        ch.bounce = wp.static(BOUNCE_GLOSSY)
         ch.unoccluded = wp.vec3(0.0)
         ch.normal = -n_if
       else:
@@ -2785,6 +2836,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     words: wp.array1d[wp.int32],
     reals: wp.array1d[wp.float32],
     work: TransportWork,
+    limits: BounceLimits,
     # Out:
     out: OutputArrays,
   ):
@@ -2836,7 +2888,12 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
           )
         return
     cursor = get_i(lay, b, wp.static(S_NEXT_EVENT), k)
+    history = get_i(lay, b, wp.static(S_REFLECT), k)
+    scattered = get_i(lay, b, wp.static(S_SCATTER), k)
     view = media_view(work, lay)
+    # The segment step already counted its scattering vertex when it scheduled EVENT_SCATTER.
+    if cursor == wp.static(EVENT_SCATTER) and bounce_limit_reached(limits, history, scattered - 1):
+      cursor = wp.static(EVENT_END)
     if cursor == wp.static(EVENT_SCATTER):
       # The vertex's one child, along the phase function's sample (the throughput unchanged).
       tree = get_i(lay, lay.root_base, wp.static(R_TREE_EVENTS), lane) + 1
@@ -2894,9 +2951,10 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
       i = get_i(lay, b, wp.static(S_SAMPLE), k)
       _w, pix, _s, _x, _y, _p = sample_pixel(cams, out, chunk, i)
       headlight_dir = camera.headlight_dir(pix)
+      exhausted = bounce_limit_reached(limits, history, scattered)
       for e in range(cursor, wp.static(CHILDREN)):
         c = surface_child(geo, mats, lit, env, lay, k, lane, ev, e, headlight_dir)
-        if c.valid:
+        if c.valid and (c.bounce == wp.static(BOUNCE_NONE) or not exhausted):
           if e1 < 0:
             e1 = e
             ch = c
@@ -3033,7 +3091,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
       set_f(lay, o, wp.static(S_FOOTPRINT), k, ch.footprint)
       set_f(lay, o, wp.static(S_PDF), k, pdf)
       set_i(lay, o, wp.static(S_KIND), k, kind)
-      set_i(lay, o, wp.static(S_REFLECT), k, ch.reflect)
+      set_i(lay, o, wp.static(S_REFLECT), k, bounce_history(history, ch.bounce, ch.reflect))
       set_i(lay, o, wp.static(S_LAYERS), k, ch.layers)
       set_i(lay, o, wp.static(S_EVENT), k, events)
       set_i(lay, o, wp.static(S_STACK), k, size)

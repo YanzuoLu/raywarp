@@ -76,10 +76,20 @@ class Transparency:
       behind the last one is not traced, the background along the ray (environment or background
       color) shows through its transmittance (R: the layer loops' bound at run time; a change
       re-bakes the GI probes, whose rays follow the layers too).
+    max_bounces: authored Cycles total bounce limit for software medium transport (R).
+    glossy_bounces: authored glossy reflection limit, including total internal reflection (R).
+    transmission_bounces: authored refraction limit (R).
+    volume_bounces: authored volume scattering limit (R).
+    An unset bounce limit leaves the corresponding class unbounded by scene settings. Straight
+    transparency is separate from these bounce counts.
   """
 
   enabled: Tri = "auto"
   max_layers: int = runtime_field(4, rebuild="gi", ge=1)
+  max_bounces: int | None = runtime_field(None, ge=0, le=1024)
+  glossy_bounces: int | None = runtime_field(None, ge=0, le=1024)
+  transmission_bounces: int | None = runtime_field(None, ge=0, le=1024)
+  volume_bounces: int | None = runtime_field(None, ge=0, le=1024)
 
   def __post_init__(self) -> None:
     """Validates the group (ValueError for an invalid value)."""

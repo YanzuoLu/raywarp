@@ -101,6 +101,16 @@ def _guards(ctx: FrameContext) -> tuple[int, int]:
   return max(4096, 8 * n), max(65536, 16 * n)
 
 
+def _bounce_limits(ctx: FrameContext) -> transport.BounceLimits:
+  settings = ctx.settings.transparency
+  limits = transport.BounceLimits()
+  limits.total = -1 if settings.max_bounces is None else settings.max_bounces
+  limits.glossy = -1 if settings.glossy_bounces is None else settings.glossy_bounces
+  limits.transmission = -1 if settings.transmission_bounces is None else settings.transmission_bounces
+  limits.volume = -1 if settings.volume_bounces is None else settings.volume_bounces
+  return limits
+
+
 def _frame_table(table: medium.MediumTable, frame: Frame) -> medium.MediumTable:
   """The medium table frame `frame` reads: the scene's coefficients, shared, with the frame's
   `specular_ior` table (`medium.row_ior`; the scene's own `table` is not changed)."""
@@ -373,10 +383,11 @@ class TransportRunner:
     self._area(q)
     work = self.work
     work.target = target
+    limits = _bounce_limits(ctx)
     wp.launch(transport.begin_chunk, dim=1, inputs=[n_samples], outputs=[work.ctl], device=self.device)
 
     def body() -> None:
-      self._pass(ctx, frame, tracer, chunk, seed, vis, structs, q)
+      self._pass(ctx, frame, tracer, chunk, seed, vis, structs, q, limits)
 
     self._run(body)
 
@@ -557,6 +568,7 @@ class TransportRunner:
     vis: VisBuffer,
     structs: Structs,
     q: int,
+    limits: transport.BounceLimits,
   ) -> None:
     """One pass of the chunk loop (the module doc): the block step, a starting block's roots and
     camera stacks, `SEGMENT` rounds, the loop's end decided."""
@@ -575,7 +587,7 @@ class TransportRunner:
       ctx, frame, (mats, cams, out), words, work, q, alpha_cutout=alpha_cutout, cull=cull, graphs=graph_shadows(ctx)
     )
     for _ in range(SEGMENT):
-      self._round(ctx, frame, tracer, k, structs, chunk, words, reals, q, alpha_cutout=alpha_cutout, cull=cull)
+      self._round(ctx, frame, tracer, k, structs, chunk, words, reals, q, limits, alpha_cutout=alpha_cutout, cull=cull)
     wp.launch(transport.advance_block, dim=1, inputs=[self.error, 0], outputs=[work.ctl], device=dev)
 
   def _round(  # noqa: PLR0913 (one round's kernels and their structs)
@@ -589,6 +601,7 @@ class TransportRunner:
     words: wp.array,
     reals: wp.array,
     q: int,
+    limits: transport.BounceLimits,
     *,
     alpha_cutout: bool,
     cull: bool,
@@ -604,7 +617,7 @@ class TransportRunner:
     tracer.trace_ordered_batch(  # type: ignore[attr-defined]
       ctx, frame, (mats, lit, cams, out), words, work, q, alpha_cutout=alpha_cutout, cull=cull, graphs=graph_shadows(ctx)
     )
-    wp.launch(k.next, dim=q, inputs=[geo, mats, lit, cams, env, chunk, words, reals, work], outputs=[out], device=dev)
+    wp.launch(k.next, dim=q, inputs=[geo, mats, lit, cams, env, chunk, words, reals, work, limits], outputs=[out], device=dev)
     assert self.compaction is not None
     self.compaction(words, reals, work.ctl)
 
