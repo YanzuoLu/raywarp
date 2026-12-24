@@ -157,6 +157,13 @@ def average_dielectric(eta: float) -> float:
 
 
 @wp.func
+def average_generalized_dielectric(eta: float, f0: wp.vec3) -> wp.vec3:
+  f0_eta = ior_f0(eta)
+  s = wp.clamp((average_dielectric(eta) - f0_eta) / (1.0 - f0_eta), 0.0, 1.0)
+  return wp.lerp(f0, wp.vec3(1.0), s)
+
+
+@wp.func
 def energy(table: wp.array1d[float], c: Closure, rough: float, mu: float, fss: wp.vec3) -> wp.vec3:
   # Cycles bsdf_microfacet.h: Smith single-scattering albedo and Kulla–Conty energy scale.
   e = float(1.0)
@@ -259,7 +266,13 @@ def closure(
   c.eta = base_eta
   c.f0 = wp.cw_mul(f0, specular)
   if kind == wp.static(DIFFUSE):
-    scale = 1.0 - max_component(albedo_estimate(table, rough, mu, base_eta, c.f0))
+    specular_albedo = albedo_estimate(table, rough, mu, base_eta, c.f0)
+    if multiscatter and not authored:
+      # Cycles layers under the closure's darkened weight, not its evaluation energy_scale.
+      e = lut.lookup2(table, rough, mu, wp.static(lut.GGX_E), 32)
+      fss = average_generalized_dielectric(base_eta, c.f0)
+      specular_albedo = wp.cw_mul(specular_albedo, energy(table, c, rough, mu, fss)) * e
+    scale = 1.0 - max_component(specular_albedo)
     base = o.opaque
     if o.transmission < 1.0:
       base = base / (1.0 - o.transmission)
@@ -317,8 +330,7 @@ def closure(
   cosine = wp.max(wp.dot(wi, c.n), 0.0)
   rough = wp.sqrt(wp.sqrt(c.ax * c.ay))
   albedo = albedo_estimate(table, rough, cosine, c.eta, c.f0)
-  f0_eta = ior_f0(c.eta)
-  fss = wp.lerp(c.f0, wp.vec3(1.0), wp.clamp((average_dielectric(c.eta) - f0_eta) / (1.0 - f0_eta), 0.0, 1.0))
+  fss = average_generalized_dielectric(c.eta, c.f0)
   if kind == wp.static(METAL):
     a = lut.lookup3(table, rough, cosine, 0.5, wp.static(lut.SCHLICK), 16)
     albedo = wp.lerp(c.f0, wp.vec3(1.0), a)
