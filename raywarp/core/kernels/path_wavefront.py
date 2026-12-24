@@ -9,7 +9,7 @@ from typing import Final, NamedTuple
 import warp as wp
 
 from raywarp._base.types import RayVisibility
-from raywarp.core.kernels import medium, path_camera, path_lights, path_world
+from raywarp.core.kernels import medium, path_camera, path_lights, path_rng, path_world
 from raywarp.core.kernels import path_bsdf as bsdf
 from raywarp.core.kernels import transport as t
 from raywarp.core.kernels.abi.output_layout import OUT_ALBEDO, OUT_ALPHA, OUT_NORMAL, put3
@@ -47,7 +47,7 @@ from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.materials import evaluate, graph
 from raywarp.core.shade.materials.material import LayeredMaterials, Surface
 from raywarp.core.trace.accel import query
-from raywarp.core.trace.rays import camera, seeds
+from raywarp.core.trace.rays import camera
 
 # Wavefront state columns reused in this integrator. Slots move at compaction, root lanes do not.
 BOUNCE: Final = t.S_EVENT
@@ -94,6 +94,7 @@ class Options:
   material_kind: wp.array1d[int]
   world_distribution: path_world.Distribution
   light_visibility: wp.array2d[int]
+  sampler: path_rng.Sampler
 
 
 @wp.struct
@@ -192,12 +193,18 @@ class Leaf:
 
 
 @wp.func
-def random(lay: t.TransportLayout, k: int, dimension: int) -> float:
-  return path_camera.random(
+def sample_state(lay: t.TransportLayout, k: int) -> tuple[int, int, int]:
+  return (
     t.get_i(lay, lay.in_base, t.S_KEY_LO, k),
     t.get_i(lay, lay.in_base, t.S_KEY_HI, k),
-    wp.static(CAMERA_DIMENSIONS) + t.get_i(lay, lay.in_base, t.S_RNG, k) * wp.static(EVENT_STRIDE) + dimension,
+    wp.static(CAMERA_DIMENSIONS) + t.get_i(lay, lay.in_base, t.S_RNG, k) * wp.static(EVENT_STRIDE),
   )
+
+
+@wp.func
+def random(lay: t.TransportLayout, k: int, dimension: int) -> float:
+  key, sample, first = sample_state(lay, k)
+  return path_rng.pcg(key, sample, first + dimension)
 
 
 @wp.func
@@ -522,7 +529,18 @@ def make_kernels():
     sample = i % sample_count + first_sample
     seed = chunk.seed[0]
     opts = batch.opts
-    o, d, limit, spread, width = generate(cams, chunk.cam_model, pix, seed, sample, opts.filter_table, opts.use_pixel_jitter)
+    key = path_camera.pixel_key(pix, seed, opts.sampler)
+    o, d, limit, spread, width = generate(
+      cams,
+      chunk.cam_model,
+      pix,
+      seed,
+      key,
+      sample,
+      opts.filter_table,
+      opts.use_pixel_jitter,
+      opts.sampler,
+    )
     if limit <= 0.0:
       return
     t.set_v(lay, b, wp.static(t.S_ORIGIN), lane, o)
@@ -540,7 +558,6 @@ def make_kernels():
     t.set_i(lay, b, wp.static(t.S_KIND), lane, wp.static(int(RayVisibility.CAMERA) | BACKGROUND))
     t.set_i(lay, b, wp.static(PREV_OBJECT), lane, -1)
     t.set_i(lay, b, wp.static(LAST_LIGHT), lane, -1)
-    key = seeds.shading_seed(seed, pix.worldid, pix.lens.adr, pix.px, pix.py, pix.width)
     t.set_i(lay, b, wp.static(t.S_KEY_LO), lane, key)
     t.set_i(lay, b, wp.static(t.S_KEY_HI), lane, sample)
     t.set_i(lay, lay.root_base, wp.static(t.R_FLAGS), lane, 0)
@@ -655,15 +672,9 @@ def make_kernels():
     total: float,
     pending: Continuation,
   ) -> Continuation:
-    ls = path_lights.sample(
-      lit,
-      batch.opts.world_distribution,
-      v.world,
-      v.point,
-      v.hit.instance_id,
-      random(lay, k, 1),
-      wp.vec2(random(lay, k, 2), random(lay, k, 3)),
-    )
+    key, sample, first = sample_state(lay, k)
+    u = path_rng.sample3(batch.opts.sampler, key, sample, first + 1)
+    ls = path_lights.sample(lit, batch.opts.world_distribution, v.world, v.point, v.hit.instance_id, u[0], wp.vec2(u[1], u[2]))
     if ls.pdf <= 0.0:
       return pending
     if ls.row < 0:
@@ -755,9 +766,9 @@ def make_kernels():
     ch.column = wp.static(VOLUME)
     ch.width = width
     total = bsdf.mean(sigma_s)
-    ls = path_lights.sample(
-      lit, batch.opts.world_distribution, world, point, -1, random(lay, k, 1), wp.vec2(random(lay, k, 2), random(lay, k, 3))
-    )
+    key, sample, first = sample_state(lay, k)
+    u = path_rng.sample3(batch.opts.sampler, key, sample, first + 1)
+    ls = path_lights.sample(lit, batch.opts.world_distribution, world, point, -1, u[0], wp.vec2(u[1], u[2]))
     if ls.pdf > 0.0 and path_lights.visible_to(lit, batch.opts.light_visibility, world, ls.row, ch.ray):
       if ls.row < 0:
         ls.radiance = world_radiance(env, world, ls.direction, 0)
@@ -769,7 +780,8 @@ def make_kernels():
           ch.shadow_value = l
         else:
           add(batch, lane, l, depth)
-    target = random(lay, k, 4) * total
+    u_phase = path_rng.sample3(batch.opts.sampler, key, sample, first + 4)
+    target = u_phase[0] * total
     selected = view.table.world
     for i in range(-1, size):
       m = view.table.world
@@ -781,7 +793,7 @@ def make_kernels():
         target -= weight
         if target <= 0.0:
           break
-    d_new, p = medium.sample_hg(view.table.g[selected], d, random(lay, k, 5), random(lay, k, 6))
+    d_new, p = medium.sample_hg(view.table.g[selected], d, u_phase[1], u_phase[2])
     ch.direction = d_new
     phase = view.table.sigma_s[selected]
     pdf = bsdf.mean(phase) / total
@@ -868,8 +880,10 @@ def make_kernels():
       add(batch, lane, wp.cw_mul(beta, medium.segment_emission(sigma, emit_v, segment)), depth - 1)
     width = t.get_f(lay, b, wp.static(t.S_FOOTPRINT), k)
     spread = t.get_f(lay, b, wp.static(t.S_SPREAD), k)
+    key, sample, first = sample_state(lay, k)
     if bsdf.max_component(sigma_s) > 0.0:
-      flight = medium.sample_free_flight(sigma, random(lay, k, 8), random(lay, k, 9))
+      u_flight = path_rng.sample2(opts.sampler, key, sample, first + 8)
+      flight = medium.sample_free_flight(sigma, u_flight[0], u_flight[1])
       if flight < segment:
         if depth >= opts.max_bounces + 1 or t.get_i(lay, b, wp.static(VOLUME), k) >= opts.volume_bounces + 1:
           return
@@ -878,7 +892,7 @@ def make_kernels():
           return
         beta = wp.cw_mul(beta, medium.attenuation(sigma, flight)) / density
         q = continuation_probability(opts, depth, layers, kind, wp.cw_mul(beta, sigma_s))
-        if q > 0.0 and random(lay, k, 0) < q:
+        if q > 0.0 and path_rng.sample1(opts.sampler, key, sample, first) < q:
           x = o + d * (flight - spawn)
           batch.pending[lane] = scatter(
             lit, env, lay, work, batch, k, lane, view, size, w, x, d, beta / q, sigma_s, depth, width + spread * flight
@@ -957,7 +971,7 @@ def make_kernels():
     v.nleaf = nleaf
     v.shader = shader
     roulette = continuation_probability(opts, depth, layers, kind, beta)
-    live = roulette > 0.0 and random(lay, k, 0) < roulette
+    live = roulette > 0.0 and path_rng.sample1(opts.sampler, key, sample, first) < roulette
     stop = (
       depth >= opts.max_bounces + 1
       or t.get_i(lay, b, wp.static(DIFFUSE), k) >= opts.diffuse_bounces + 1
@@ -1020,7 +1034,8 @@ def make_kernels():
     if total <= 0.0:
       batch.pending[lane] = pending
       return
-    slot = random(lay, k, 4) * total
+    u_bsdf = path_rng.sample4(opts.sampler, key, sample, first + 4)
+    slot = u_bsdf[0] * total
     selected = bsdf.Closure()
     chosen = Leaf()
     for j in range(nleaf):
@@ -1034,7 +1049,7 @@ def make_kernels():
               if selected.selection == 0.0 and slot <= 0.0:
                 selected = c
                 chosen = l
-    s = bsdf.sample(selected, v.wi, v.ng, random(lay, k, 5), random(lay, k, 6), random(lay, k, 7))
+    s = bsdf.sample(selected, v.wi, v.ng, u_bsdf[1], u_bsdf[2], u_bsdf[3])
     if s.probability <= 0.0:
       batch.pending[lane] = pending
       return

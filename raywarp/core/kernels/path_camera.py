@@ -7,6 +7,7 @@ import functools
 import numpy as np
 import warp as wp
 
+from raywarp.core.kernels import path_rng
 from raywarp.core.kernels.abi.structs import Cameras
 from raywarp.core.kernels.wf_common import make_camera_dispatch
 from raywarp.core.trace.rays import camera, seeds
@@ -53,21 +54,31 @@ def filter_offset(table: wp.array1d[wp.float32], u: float) -> float:
 
 @wp.func
 def random(key: int, sample: int, dimension: int) -> float:
-  return wp.randf(wp.rand_init(key, sample * 0x1F123BB5 + dimension))
+  return path_rng.pcg(key, sample, dimension)
+
+
+@wp.func
+def pixel_key(pix: camera.Pixel, seed: int, sampler: path_rng.Sampler) -> int:
+  if sampler.mode == wp.static(path_rng.IID):
+    return seeds.shading_seed(seed, pix.worldid, pix.lens.adr, pix.px, pix.py, pix.width)
+  camera_seed = wp.uint32(seed) ^ (wp.uint32(pix.worldid) * wp.uint32(0xB79F3ABB)) ^ wp.uint32(pix.lens.adr)
+  return path_rng.pixel_index(sampler, wp.uint32(pix.px), wp.uint32(pix.height - 1 - pix.py), camera_seed)
 
 
 @wp.func
 def filtered_pixel(
   pix: camera.Pixel,
   seed: int,
+  key: int,
   sample: int,
   table: wp.array1d[wp.float32],
   jitter: bool,
+  sampler: path_rng.Sampler,
 ) -> camera.Pixel:
   """Assigns film and lens random dimensions without depending on launch or queue order."""
-  key = seeds.shading_seed(seed, pix.worldid, pix.lens.adr, pix.px, pix.py, pix.width)
   if not jitter:
-    pix.jitter = wp.vec2(filter_offset(table, random(key, sample, 0)), filter_offset(table, random(key, sample, 1)))
+    u = path_rng.sample2(sampler, key, sample, 0)
+    pix.jitter = wp.vec2(filter_offset(table, u[0]), -filter_offset(table, u[1]))
   else:
     # Cycles' optional pixel jitter shifts the entire image, instead of sampling each pixel filter.
     pix.jitter = wp.vec2(random(seed, 0, 0) - 0.5, random(seed, 0, 1) - 0.5)
@@ -86,11 +97,13 @@ def make_path_camera():
     cam_model: int,
     pix: camera.Pixel,
     seed: int,
+    key: int,
     sample: int,
     table: wp.array1d[wp.float32],
     jitter: bool,
+    sampler: path_rng.Sampler,
   ) -> tuple[wp.vec3, wp.vec3, float, float, float]:
-    p = filtered_pixel(pix, seed, sample, table, jitter)
+    p = filtered_pixel(pix, seed, key, sample, table, jitter, sampler)
     origin, direction, tmax, _depth_axis = ray(cams, cam_model, p, 1, 0, 0)
     spread, width = cone(cams, cam_model, p, 1, 0, 0)
     return origin, direction, tmax, spread, width

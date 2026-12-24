@@ -58,6 +58,9 @@ class PathTracing:
   """Software path-queue settings. A sample count of zero leaves the raster samples unchanged."""
 
   samples: int = runtime_field(0, ge=0)
+  sampling_pattern: Literal[
+    "INDEPENDENT", "AUTOMATIC", "TABULATED_SOBOL", "SOBOL_BURLEY", "BLUE_NOISE_PURE", "BLUE_NOISE_ROUND", "BLUE_NOISE_FIRST"
+  ] = runtime_field("INDEPENDENT")
   pixel_filter_type: Literal["BOX", "GAUSSIAN", "BLACKMAN_HARRIS"] = runtime_field("BOX")
   filter_width: float = runtime_field(1.0, gt=0)
   use_pixel_jitter: bool = runtime_field(False)

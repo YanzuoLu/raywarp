@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, Final
 import numpy as np
 import warp as wp
 
-from raywarp.core.kernels import medium, path_camera, path_tables, path_wavefront, path_world, transport
+from raywarp.core.kernels import medium, path_camera, path_rng, path_tables, path_wavefront, path_world, transport
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays
 from raywarp.core.kernels.wf_common import (
   THIN_ALPHA_CUTOUT,
@@ -418,9 +418,10 @@ class TransportRunner:
       table = self._path.opts.filter_table
     values = path_wavefront.Options()
     for field in path_wavefront.Options.vars:
-      if field not in {"filter_table", "closure_tables", "material_kind", "world_distribution", "light_visibility"}:
+      if field not in {"filter_table", "closure_tables", "material_kind", "world_distribution", "light_visibility", "sampler"}:
         setattr(values, field, getattr(opts, field))
     values.filter_table = table
+    values.sampler = path_rng.configuration(opts.sampling_pattern, opts.samples, str(self.device))
     values.closure_tables = path_tables.device_tables(str(self.device))
     material_kind = getattr(ctx.scene, "graph_surface_kind", None)
     values.material_kind = material_kind if material_kind is not None else self._path_material_empty
