@@ -188,13 +188,11 @@ def test_subsurface_bindings_follow_the_base_rows_subsurface_weight() -> None:
 # Bump and volume ---------------------------------------------------------------------------------
 
 
-def test_a_bump_of_a_known_zero_strength_is_off_but_its_input_normal_is_not() -> None:
-  height = {Binding.HEIGHT: _varying}
-  assert _refused(_scene(_mix({**height, Binding.STRENGTH: _const(1.0)}, {}), _PLAIN, _PLAIN)).field == "bump.height"
-  off = {**height, Binding.STRENGTH: _const(0.0), Binding.DISTANCE: _const(0.1)}
-  _use(_scene(_mix(off, {}), _PLAIN, _PLAIN)).check()
-  normal = {**off, Binding.INPUT_NORMAL: lambda b: b.node(Op.NORMAL, [])}
-  assert _refused(_scene(_mix(normal, {}), _PLAIN, _PLAIN)).field == "bump.input_normal"
+def test_bump_can_bind_all_inputs() -> None:
+  values = {Binding.HEIGHT: _varying, Binding.INPUT_NORMAL: lambda b: b.node(Op.NORMAL, []),
+            Binding.STRENGTH: _const(0.7), Binding.DISTANCE: _const(0.1), Binding.FILTER_WIDTH: _const(0.2),
+            Binding.INVERT: _const(1.0), Binding.OBJECT_SPACE: _const(1.0)}
+  _use(_scene(_mix(values, {}), _PLAIN, _PLAIN)).check()
 
 
 @pytest.mark.parametrize(

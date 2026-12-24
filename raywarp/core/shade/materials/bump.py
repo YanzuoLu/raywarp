@@ -44,3 +44,18 @@ def barycentric_step(e1: wp.vec3, e2: wp.vec3, ng: wp.vec3, dp: wp.vec3) -> wp.v
     return wp.vec2(0.0)
   inv = 1.0 / (p - q)
   return wp.vec2((dp[i] * e2[j] - dp[j] * e2[i]) * inv, (e1[i] * dp[j] - e1[j] * dp[i]) * inv)
+
+
+@wp.func
+def perturb(
+  normal: wp.vec3, dx: wp.vec3, dy: wp.vec3, dhx: float, dhy: float, width: float, distance: float, strength: float,
+) -> wp.vec3:
+  """Cycles SVM's normal from two height differences at offsets scaled by `width`."""
+  rx = wp.cross(dy, normal)
+  ry = wp.cross(normal, dx)
+  det = wp.dot(dx, rx)
+  gradient = dhx * rx + dhy * ry
+  scaled = width * wp.abs(det) * normal - distance * wp.sign(det) * gradient
+  if wp.length_sq(scaled) == 0.0:
+    return normal
+  return wp.normalize((1.0 - strength) * normal + strength * wp.normalize(scaled))

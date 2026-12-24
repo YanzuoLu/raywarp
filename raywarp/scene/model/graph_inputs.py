@@ -71,7 +71,6 @@ def _graph_only(field: str, reason: str, fix: str, gates: tuple[str, ...] = ()) 
   return Unsupported(field=field, gates=gates, reason=reason, fix=fix)
 
 
-_BUMP_FIX: Final = "disconnect the Bump node (or the Normal Map into it) from the shader's Normal input"
 _VOLUME_FIX: Final = "disconnect the material's Volume output, or set its density and emission to 0"
 
 # Every Binding (by its number), what it drives and whether a graph may drive it today.
@@ -107,30 +106,13 @@ BINDING_RULES: Final[Mapping[Binding, BindingRule]] = {
   Binding.NORMAL: BindingRule(field="geometry_normal", rule=None),
   Binding.COAT: BindingRule(field="coat_weight", rule=None),
   Binding.TANGENT: BindingRule(field="geometry_tangent", rule=_native("geometry_tangent")),
-  Binding.HEIGHT: BindingRule(
-    field="bump.height", rule=_graph_only("bump.height", "no bump mapping from a graph height yet", _BUMP_FIX)
-  ),
-  Binding.STRENGTH: BindingRule(
-    field="bump.strength", rule=_graph_only("bump.strength", "no bump mapping from a graph height yet", _BUMP_FIX)
-  ),
-  Binding.DISTANCE: BindingRule(
-    field="bump.distance", rule=_graph_only("bump.distance", "no bump mapping from a graph height yet", _BUMP_FIX)
-  ),
-  Binding.FILTER_WIDTH: BindingRule(
-    field="bump.filter_width",
-    rule=_graph_only("bump.filter_width", "no bump mapping from a graph height yet", _BUMP_FIX),
-  ),
-  Binding.INVERT: BindingRule(
-    field="bump.invert", rule=_graph_only("bump.invert", "no bump mapping from a graph height yet", _BUMP_FIX)
-  ),
-  Binding.OBJECT_SPACE: BindingRule(
-    field="bump.object_space",
-    rule=_graph_only("bump.object_space", "no bump mapping from a graph height yet", _BUMP_FIX),
-  ),
-  Binding.INPUT_NORMAL: BindingRule(
-    field="bump.input_normal",
-    rule=_graph_only("bump.input_normal", "a bump's input normal from a graph is not read yet", _BUMP_FIX),
-  ),
+  Binding.HEIGHT: BindingRule(field="bump.height", rule=None),
+  Binding.STRENGTH: BindingRule(field="bump.strength", rule=None),
+  Binding.DISTANCE: BindingRule(field="bump.distance", rule=None),
+  Binding.FILTER_WIDTH: BindingRule(field="bump.filter_width", rule=None),
+  Binding.INVERT: BindingRule(field="bump.invert", rule=None),
+  Binding.OBJECT_SPACE: BindingRule(field="bump.object_space", rule=None),
+  Binding.INPUT_NORMAL: BindingRule(field="bump.input_normal", rule=None),
   Binding.FILM_WEIGHT: BindingRule(field="thin_film_weight", rule=_native("thin_film_weight")),
   Binding.FILM_THICKNESS_UM: BindingRule(field="thin_film_thickness", rule=None, parent=Binding.FILM_WEIGHT),
   Binding.FILM_IOR: BindingRule(field="thin_film_ior", rule=None, parent=Binding.FILM_WEIGHT),
@@ -173,15 +155,6 @@ BINDING_RULES: Final[Mapping[Binding, BindingRule]] = {
 _OVERRIDES: Final = {r.rule.field: b for b, r in BINDING_RULES.items() if r.rule is not None and r.rule in UNSUPPORTED}
 # Gate input -> the leaf binding that replaces it (a gate without one reads the base row).
 _GATE_BINDINGS: Final = {"transmission_weight": Binding.TRANSMISSION, "coat_weight": Binding.COAT}
-# The bump's height path (10-15): off with a known zero strength or distance; 16 stands alone.
-_BUMP_HEIGHT: Final = (
-  Binding.HEIGHT,
-  Binding.STRENGTH,
-  Binding.DISTANCE,
-  Binding.FILTER_WIDTH,
-  Binding.INVERT,
-  Binding.OBJECT_SPACE,
-)
 # The inputs a texture alone sets (no constant: `unsupported._sets`).
 _BOUND_ONLY: Final = frozenset({"geometry_tangent", "geometry_coat_tangent"})
 # Gates: the inputs whose value > 0 switches a rule's lobe on.
@@ -305,10 +278,9 @@ def _leaf_items(
     if on:
       shown = rule if fix == rule.fix else dataclasses.replace(rule, fix=fix)
       items.append(((0, order, leaf.ordinal, row), InputUse(rule=shown, pending=pending, detail=f"{at}, {source}{note}")))
-  bump_off = graph.bump_off(known, leaf.bindings)
   for semantic, row in sorted(leaf.bindings.items()):
     rule = BINDING_RULES[semantic].rule
-    if rule is None or rule in UNSUPPORTED or (bump_off and semantic in _BUMP_HEIGHT):
+    if rule is None or rule in UNSUPPORTED:
       continue
     on, pending, note = gates(rule)
     if on:

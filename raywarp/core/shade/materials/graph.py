@@ -28,7 +28,7 @@ from raywarp.core.kernels.abi.structs import CameraFields, OutputCore
 from raywarp.core.kernels.abi.tables import batched, emission_radiance, material_id, material_rgba, tinted_rgba
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.kernels.surface import coat_emission
-from raywarp.core.shade.materials import evaluate, texture
+from raywarp.core.shade.materials import bump, evaluate, texture
 from raywarp.core.shade.materials.material import GraphTables, LayeredMaterials, Surface, lobes_of, make_relative_emission
 from raywarp.core.shade.materials.shape_normal import make_smooth_normal
 from raywarp.core.trace.accel.bounds import world_aabb
@@ -2646,6 +2646,83 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
   return shading_point
 
 
+@wp.func
+def _uv_step(a: wp.vec2, b: wp.vec2, c: wp.vec2, step: wp.vec2) -> wp.vec2:
+  return (b - a) * step[0] + (c - a) * step[1]
+
+
+@wp.func
+def _offset_height_point(
+  mats: LayeredMaterials, hit: Hit, ctx: ShadingPoint, frame: wp.mat33, side: float, dp: wp.vec3,
+) -> ShadingPoint:
+  """The same triangle at a bump offset. A bump does not cast rays or switch triangles."""
+  if hit.mesh_id < 0 or hit.face_id < 0:
+    return moved(ctx, dp, wp.vec2(0.0), wp.vec2(0.0))
+  mesh = mats.mesh_adr[hit.mesh_id]
+  ids = mats.mesh_face[mesh.face + hit.face_id]
+  p0 = mats.mesh_vert[mesh.vert + ids[0]]
+  e1 = frame @ (mats.mesh_vert[mesh.vert + ids[1]] - p0)
+  e2 = frame @ (mats.mesh_vert[mesh.vert + ids[2]] - p0)
+  step = bump.barycentric_step(side * e1, side * e2, ctx.ng, dp)
+  has0, a0, b0, c0 = texture.triangle_uvs(
+    mats.mesh_facetexcoord, mats.mesh_texcoord, mesh, wp.vec2i(wp.static(UV_MESH), 0), uv_xform(0.0), hit.face_id,
+  )
+  uv0 = wp.vec2(0.0)
+  if has0:
+    uv0 = _uv_step(a0, b0, c0, step)
+  uv1 = uv0
+  if hit.mesh_id < mats.mesh_uv_second.shape[0]:
+    uvset = mats.mesh_uv_second[hit.mesh_id]
+    if uvset[0] != wp.static(UV_MESH):
+      has1, a1, b1, c1 = texture.triangle_uvs(
+        mats.mesh_facetexcoord, mats.mesh_texcoord, mesh, uvset, uv_xform(0.0), hit.face_id,
+      )
+      if has1:
+        uv1 = _uv_step(a1, b1, c1, step)
+  shifted = moved(ctx, dp, uv0, uv1)
+  if hit.mesh_id < mats.graph.mesh_generated_adr.shape[0] and mats.graph.mesh_generated_adr[hit.mesh_id] >= 0:
+    g0, g1, g2 = mesh_generated_values(mats, hit)
+    shifted.generated = ctx.generated + generated_step(g0, g1, g2, step)
+  return shifted
+
+
+@wp.func
+def _bump_normal(
+  mats: LayeredMaterials, hit: Hit, ctx: ShadingPoint, frame: wp.mat33, footprint: float,
+  leaf: int, lane: int, scratch: wp.array3d[wp.vec4], bound: int,
+) -> wp.vec3:
+  """Evaluate Height at the hit and its x/y neighbours without disturbing the centre bindings."""
+  g = mats.graph
+  normal = ctx.n
+  if bound & wp.static(1 << int(Binding.INPUT_NORMAL)):
+    normal = _v3(read_binding(g, leaf, wp.static(int(Binding.INPUT_NORMAL)), lane, scratch))
+  if not (bound & wp.static(1 << int(Binding.HEIGHT))):
+    return normal
+  strength, distance, width = 1.0, 0.1, 0.1
+  if bound & wp.static(1 << int(Binding.STRENGTH)):
+    strength = wp.max(0.0, read_binding(g, leaf, wp.static(int(Binding.STRENGTH)), lane, scratch)[0])
+  if bound & wp.static(1 << int(Binding.DISTANCE)):
+    distance = read_binding(g, leaf, wp.static(int(Binding.DISTANCE)), lane, scratch)[0]
+  if bound & wp.static(1 << int(Binding.FILTER_WIDTH)):
+    width = read_binding(g, leaf, wp.static(int(Binding.FILTER_WIDTH)), lane, scratch)[0]
+  if strength == 0.0 or distance == 0.0 or footprint <= 0.0:
+    return normal
+  if read_binding(g, leaf, wp.static(int(Binding.INVERT)), lane, scratch)[0] != 0.0:
+    distance = -distance
+  dx, dy, side = bump.compact_frame(ctx.ng, ctx.incoming, footprint)
+  hc = read_binding(g, leaf, wp.static(int(Binding.HEIGHT)), lane, scratch)[0]
+  sx = _offset_height_point(mats, hit, ctx, frame, side, dx * width)
+  sy = _offset_height_point(mats, hit, ctx, frame, side, dy * width)
+  hx = eval_height(g, leaf, sx, lane, scratch)
+  hy = eval_height(g, leaf, sy, lane, scratch)
+  if read_binding(g, leaf, wp.static(int(Binding.OBJECT_SPACE)), lane, scratch)[0] != 0.0:
+    inv = wp.inverse(ctx.object_linear)
+    obj_n = _safe_unit(wp.transpose(ctx.object_linear) @ normal)
+    normal = bump.perturb(obj_n, inv @ dx, inv @ dy, hx - hc, hy - hc, width, distance, strength)
+    return _safe_unit(wp.transpose(inv) @ normal)
+  return bump.perturb(normal, dx, dy, hx - hc, hy - hc, width, distance, strength)
+
+
 # leaf_surface(geo, mats, worldid, hit, point, direction, footprint, mat_id, ordinal, ctx, lane,
 # scratch) -> (leaf row, base material row, weight, surface, shading normal).
 @specialize
@@ -2659,6 +2736,7 @@ def make_leaf_surface(f: Features):
   `make_eval_surface(f)` shades it. The first seven arguments are `make_eval_surface(f)`'s.
   """
   surface_at = evaluate.make_surface_at(f, graph_inputs=True)
+  pose = instance_pose(compact=f.compact_poses, bound=f.bound)
   flex = _FLEX in f.shape_types  # deformables (their hits: `FLEX_HIT`, no graph: `begin_hit`)
   flex_surface = evaluate.make_flex_surface(f)
   gate = toggles.bound_on(f.bound)  # the deformables bit
@@ -2677,7 +2755,7 @@ def make_leaf_surface(f: Features):
     footprint: wp.float32,
     mat_id: wp.int32,
     ordinal: wp.int32,
-    ctx: ShadingPoint,  # noqa: ARG001  # the frozen leaf_surface signature
+    ctx: ShadingPoint,
     lane: wp.int32,
     scratch: wp.array3d[wp.vec4],
   ) -> tuple[wp.int32, wp.int32, wp.float32, Surface, wp.vec3]:
@@ -2688,6 +2766,10 @@ def make_leaf_surface(f: Features):
         return -1, -1, 1.0, flex_hit, flex_normal
     leaf, base, w = graph_leaf(mats.graph, mat_id, ordinal, lane, scratch)
     inputs = bound_inputs(mats.graph, leaf, lane, scratch)
+    if inputs.bound & wp.static((1 << int(Binding.HEIGHT)) | (1 << int(Binding.INPUT_NORMAL))):
+      _pos, frame = pose(geo, worldid, hit.instance_id)
+      inputs.normal = _bump_normal(mats, hit, ctx, frame, footprint, leaf, lane, scratch, inputs.bound)
+      inputs.bound = inputs.bound | wp.static(evaluate.BOUND_NORMAL)
     rgba = leaf_rgba(geo, worldid, hit.instance_id, base, inputs)
     surface, normal = surface_at(geo, mats, worldid, hit, point, direction, footprint, base, rgba, leaf < 0, inputs)
     return leaf, base, w, surface, normal
