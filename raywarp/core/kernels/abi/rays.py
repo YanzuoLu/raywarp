@@ -172,16 +172,36 @@ def frame_scale(
 
 
 @wp.func
-def frame_inverse(
-  # In:
-  frame: wp.mat33,
-) -> wp.mat33:
-  """The inverse (s R)^T / s^2 of an instance frame s R (a rotation's transpose, exactly;
-  identity on degenerate zero-scale frames to avoid `0 * inf = NaN`)."""
+def frame_affine(frame: wp.mat33) -> bool:
+  """Whether the linear part is not a similarity (up to rotation's float32 roundoff)."""
+  x = wp.vec3(frame[0, 0], frame[1, 0], frame[2, 0])
+  y = wp.vec3(frame[0, 1], frame[1, 1], frame[2, 1])
+  z = wp.vec3(frame[0, 2], frame[1, 2], frame[2, 2])
+  s2 = wp.length_sq(x)
+  tol = s2 * wp.static(FRAME_UNIT_TOL)
+  return (
+    wp.abs(wp.length_sq(y) - s2) > tol or wp.abs(wp.length_sq(z) - s2) > tol
+    or wp.abs(wp.dot(x, y)) > tol or wp.abs(wp.dot(x, z)) > tol or wp.abs(wp.dot(y, z)) > tol
+  )
+
+
+@wp.func
+def frame_inverse(frame: wp.mat33) -> wp.mat33:
+  """Local-from-world matrix. Keep the similarity arithmetic on rotations and uniform scales."""
+  if frame_affine(frame):
+    return wp.inverse(frame)
   s2 = frame_scale_sq(frame)
   if s2 <= 1.0e-24:
     return wp.identity(n=3, dtype=float)
   return wp.transpose(frame) * (1.0 / s2)
+
+
+@wp.func
+def frame_normal(frame: wp.mat33, normal: wp.vec3) -> wp.vec3:
+  """World direction of a local normal. Its length is not preserved."""
+  if frame_affine(frame):
+    return wp.transpose(wp.inverse(frame)) @ normal
+  return frame @ normal
 
 
 @wp.struct

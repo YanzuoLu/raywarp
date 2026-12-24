@@ -117,6 +117,8 @@ def upload[S](
       (`scene.model.unsupported.UNSUPPORTED`, or one a material's graph drives:
       `scene.model.graph_inputs`) on a material an instance references.
   """
+  if options.affine_mesh_poses and binding is not None:
+    raise ValueError("Affine mesh poses require the host scene's pose binding")
   material_use(scene, _names(scene), scene.instances.material.tolist()).check()
   report = scene.report
   dev = wp.get_device(device)
@@ -226,6 +228,7 @@ def _shapes(
   xf: mesh_upload.Transforms | None = None,
   assets: tuple[WritableAsset, ...] = (),
   normal_source: Column[np.int64] | None = None,
+  affine: bool = False,
 ) -> _Shapes:
   """Poses, shape types, sizes and meshes after baking stretches and placing writable assets.
 
@@ -234,7 +237,10 @@ def _shapes(
   inst = scene.instances
   if xf is None:
     xf = mesh_upload.split_transforms(inst.xform)
-  poses = mesh_upload.instance_poses(scene, xf)
+  if affine:
+    poses, radius_scale = mesh_upload.affine_poses(scene, xf)
+  else:
+    poses, radius_scale = mesh_upload.instance_poses(scene, xf), mesh_upload.pose_scales(scene, xf)
   plan = mesh_upload.mesh_plan(scene, plans, report=report)
   sizes = mesh_upload.primitive_sizes(inst.kind, inst.size, xf.stretch, report=report, paths=paths)
   tangent_sets = scene.graph.tangent_sets() if scene.graph is not None else frozenset()
@@ -267,7 +273,7 @@ def _shapes(
     )
   _report_missing_tangents(scene, report, paths)
   is_mesh = plan.core >= 0
-  radius = np.where(is_mesh, mesh_upload.mesh_radii(scene, plan, mesh_upload.pose_scales(scene, xf)), sizes.radius)
+  radius = np.where(is_mesh, mesh_upload.mesh_radii(scene, plan, radius_scale), sizes.radius)
   types = np.where(is_mesh, int(ShapeType.MESH), sizes.types).astype(np.int32)
   instances = mesh_upload.mesh_instances(scene, plan, plans=plans, report=report, device=device)
   return _Shapes(
@@ -539,7 +545,7 @@ def _upload_parts(
     with report.timer("gpu.meshes"):
       plans = uv_plans(scene, report)
       shapes = _shapes(scene, report, plans, paths=paths, device=device, xf=xf, assets=assets,
-                       normal_source=normal_source)
+                       normal_source=normal_source, affine=options.affine_mesh_poses)
       rendered = np.flatnonzero(_visible_instances(scene)).astype(np.int32)
     digests = worker.submit(mesh_upload.register_digests, shapes.uploaded)
     with report.timer("gpu.lights"):
@@ -645,7 +651,9 @@ def _upload[S](  # noqa: PLR0915  # assembles the upload's host and device table
   assets = writable_upload.declared(scene)
   before_bake = np.asarray(scene.instances.xform)[:, :, :3]
   scene, assets = writable_upload.bake_stretches(scene, assets, scaled=scaled)
-  scene, xf, baked = mesh_upload.bake_stretches_with_transforms(scene, scaled=scaled, report=report, paths=paths)
+  scene, xf, baked = mesh_upload.bake_stretches_with_transforms(
+    scene, scaled=scaled, report=report, paths=paths, affine=options.affine_mesh_poses,
+  )
   if assets:
     scene = writable_upload.place(scene, assets)
   inst = scene.instances

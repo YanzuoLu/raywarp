@@ -23,7 +23,7 @@ import warp as wp
 from raywarp._base.types import UV_MESH, ProjectionType, ShapeType, uv_xform
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
-from raywarp.core.kernels.abi.rays import FLEX_HIT, GeometryFields, Hit, frame_scale, instance_pose
+from raywarp.core.kernels.abi.rays import FLEX_HIT, GeometryFields, Hit, instance_pose
 from raywarp.core.kernels.abi.structs import CameraFields, OutputCore
 from raywarp.core.kernels.abi.tables import batched, emission_radiance, material_id, material_rgba, tinted_rgba
 from raywarp.core.kernels.generic import device_generic, specialize
@@ -2495,11 +2495,8 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
     iid = hit.instance_id
     gtype = geo.instance_type[iid]
     gpos, frame = pose(geo, worldid, iid)
-    scale = frame_scale(frame)
-    if scale <= 1.0e-12:
-      scale = 1.0
-    rot = frame * (1.0 / scale)
-    rot_t = wp.transpose(rot)
+    rot, rot_t, scale, affine = evaluate.shape_frame(frame)
+    normal_to_world = wp.transpose(rot_t)
     local = rot_t @ (point - gpos)  # the shape frame, world units
     sp = source_point(mats.graph, worldid, iid, point, gpos, frame)
     sp.incoming = -direction
@@ -2527,8 +2524,8 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
         sp.generated_offset = wp.vec3(0.5) - wp.cw_mul(0.5 * (lo + hi), gs)
         sp.generated = wp.cw_mul(sp.object_position, gs) + sp.generated_offset
     # Normals: the geometric one outward, the shading one on the viewer's side.
-    _local_dir, local_normal, side = evaluate.facing(rot_t, direction, hit.normal)
-    sp.ng = wp.normalize(rot @ (local_normal * side))
+    _local_dir, local_normal, side = evaluate.facing_in_frame(rot, rot_t, affine, direction, hit.normal)
+    sp.ng = wp.normalize(normal_to_world @ (local_normal * side))
     # A flat face's object-space normal: its unturned world normal through L's transpose (Cycles'
     # `object_inverse_normal_transform`).
     sp.object_normal = _safe_unit(wp.transpose(sp.object_linear) @ sp.ng)
@@ -2565,7 +2562,7 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
           if tadr[1] >= 0:
             c = tadr[1] + corner
             sp.tangent1 = g.corner_tangent[c] * b[0] + g.corner_tangent[c + 1] * b[1] + g.corner_tangent[c + 2] * b[2]
-    n = wp.normalize(rot @ shading)
+    n = wp.normalize(normal_to_world @ shading)
     sp.n = n
     # UV sets and the tangent frame (dp/du, dp/dv of set 0).
     tangent = wp.vec3(0.0)

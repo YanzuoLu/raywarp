@@ -51,6 +51,7 @@ from raywarp.core.kernels.abi.rays import (
   FLEX_HIT,
   GeometryFields,
   Hit,
+  frame_affine,
   frame_scale,
   instance_pose,
   offset_floor,
@@ -518,14 +519,8 @@ def make_leaf_hit(f: Features, *, native_coverage: bool = False):  # noqa: C901,
       if instance_id >= 0:
         gtype = geo.instance_type[instance_id]
         gpos, frame = pose(geo, worldid, instance_id)
-        scale = frame_scale(frame)
-        gmat = wp.identity(n=3, dtype=float)
-        if scale > 1.0e-12:
-          gmat = frame * (1.0 / scale)
-        else:
-          scale = 1.0
-        gmat_t = wp.transpose(gmat)
-        local_dir, local_normal, _side = facing(gmat_t, direction, hit.normal)
+        gmat, gmat_t, scale, nonorthogonal = shape_frame(frame)
+        local_dir, local_normal, _side = facing_in_frame(gmat, gmat_t, nonorthogonal, direction, hit.normal)
         is_mesh = gtype == _MESH or gtype == _SDF
         has_uv, uv, tangent, bitangent, uv_per_length = uv_frame(
           geo,
@@ -724,6 +719,33 @@ def facing(
     local_normal = -local_normal
     side = -1.0
   return local_dir, local_normal, side
+
+
+@wp.func
+def shape_frame(frame: wp.mat33) -> tuple[wp.mat33, wp.mat33, float, bool]:
+  """Shape frame with one uniform factor removed, its inverse, that factor, and shear/stretch flag."""
+  scale = frame_scale(frame)
+  if scale <= 1.0e-12:
+    eye = wp.identity(n=3, dtype=float)
+    return eye, eye, 1.0, False
+  basis = frame * (1.0 / scale)
+  affine = frame_affine(frame)
+  if affine:
+    return basis, wp.inverse(basis), scale, True
+  return basis, wp.transpose(basis), scale, False
+
+
+@wp.func
+def facing_in_frame(
+  basis: wp.mat33, inverse: wp.mat33, affine: bool, direction: wp.vec3, normal: wp.vec3,
+) -> tuple[wp.vec3, wp.vec3, wp.float32]:
+  """Direction and normal are dual under a non-orthogonal basis."""
+  if not affine:
+    return facing(inverse, direction, normal)
+  local_dir = wp.normalize(inverse @ direction)
+  local_normal = wp.normalize(wp.transpose(basis) @ normal)
+  side = wp.where(wp.dot(normal, direction) > 0.0, -1.0, 1.0)
+  return local_dir, local_normal * side, side
 
 
 @wp.func
@@ -1113,17 +1135,10 @@ def make_surface_at(f: Features, *, surface_ext: bool = True, graph_inputs: bool
         surface = layer_inputs(mats, worldid, mat_id, surface)
 
     gtype = geo.instance_type[instance_id]
-    # The shape frame: the instance's rotation, in world units (a mesh instance's frame s R:
-    # what is read from its mesh vertices is scaled by s).
     gpos, frame = pose(geo, worldid, instance_id)
-    scale = frame_scale(frame)
-    if scale > 1.0e-12:
-      gmat = frame * (1.0 / scale)
-    else:
-      scale = 1.0
-      gmat = wp.identity(n=3, dtype=float)
-    gmat_t = wp.transpose(gmat)
-    local_dir, local_normal, side = facing(gmat_t, direction, hit.normal)
+    gmat, gmat_t, scale, nonorthogonal = shape_frame(frame)
+    normal_to_world = wp.transpose(gmat_t)
+    local_dir, local_normal, side = facing_in_frame(gmat, gmat_t, nonorthogonal, direction, hit.normal)
     is_mesh = gtype == _MESH or gtype == _SDF
     surface, shading, side, lift, curvature = shape_normal(
       geo, mats, worldid, hit, gtype, is_mesh, scale, local_normal, side, surface, mat_id, own
@@ -1185,13 +1200,13 @@ def make_surface_at(f: Features, *, surface_ext: bool = True, graph_inputs: bool
         surface.emissive = inputs.emission
         emission = 0.0  # `finish_surface` keeps it
       if (inputs.bound & wp.static(BOUND_NORMAL)) != 0:
-        bound_normal = gmat_t @ inputs.normal
+        bound_normal = wp.transpose(gmat) @ inputs.normal
         if wp.length_sq(bound_normal) > 0.0:
           shading = wp.normalize(bound_normal)
 
     # Interpolated and mapped normals can face away from the viewer near silhouettes.
     shading = face_viewer(shading, -local_dir)
-    normal = wp.normalize(gmat @ shading)
+    normal = wp.normalize(normal_to_world @ shading)
     # Per-world / per-material `SurfaceExt` descriptor (specular_color / SSS / thin-walled).
     if wp.static(surface_ext):
       if mats.surface_ext.shape[0] > 0 and mat_id >= 0 and mat_id < mats.surface_ext.shape[1]:
@@ -1232,11 +1247,11 @@ def make_surface_at(f: Features, *, surface_ext: bool = True, graph_inputs: bool
     else:
       surface.emissive = front_emission(geo, instance_id, side, surface.emissive)
     # Secondary-ray origin: along the geometric normal, from the lifted point.
-    surface.outward = wp.normalize(gmat @ local_normal)
+    surface.outward = wp.normalize(normal_to_world @ local_normal)
     ray_eps = ray_offset(point, offset_floor(geo, instance_id))
     surface.origin = point + gmat @ lift + surface.outward * ray_eps
     surface.back_origin = point - surface.outward * ray_eps
-    surface.ambient_normal = ambient_normal(wp.normalize(gmat @ face_viewer(unmapped, -local_dir)), normal)
+    surface.ambient_normal = ambient_normal(wp.normalize(normal_to_world @ face_viewer(unmapped, -local_dir)), normal)
     if wp.static(coat_frame):
       if layered_on:
         surface = coat_frame_of(mats, mat_id, unmapped, shading, local_dir, gmat, normal, direction, surface)

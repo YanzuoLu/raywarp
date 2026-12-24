@@ -19,7 +19,7 @@ import warp as wp
 
 from raywarp._base.types import MINVAL as MJ_MINVAL
 from raywarp.core.kernels import native
-from raywarp.core.kernels.abi.rays import frame_inverse
+from raywarp.core.kernels.abi.rays import frame_inverse, frame_normal
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -119,9 +119,10 @@ def mesh_ray(
   pnt: wp.vec3,
   vec: wp.vec3,
 ) -> tuple[wp.vec3, wp.vec3]:
-  """(origin, direction) of the world ray (pnt, vec) in the mesh frame of an instance at (pos,
-  frame s R): through `trace.frame_inverse`, so the direction has length 1 / s and a distance along
-  it is the world distance."""
+  """(origin, direction) of the world ray (pnt, vec) in the instance's mesh frame.
+
+  The local direction is not normalized, so the ray parameter stays a world distance.
+  """
   inv = frame_inverse(frame)
   return inv @ (pnt - pos), inv @ vec
 
@@ -157,7 +158,7 @@ def ray_mesh_with_bvh(
   )
   if q.t < 0.0:
     return -1.0, wp.vec3(0.0, 0.0, 0.0), 0.0, 0.0, -1, -1
-  normal = wp.normalize(mat @ q.normal)
+  normal = wp.normalize(frame_normal(mat, q.normal))
   return q.t, normal, q.u, q.v, q.face, mesh_instance_id
 
 

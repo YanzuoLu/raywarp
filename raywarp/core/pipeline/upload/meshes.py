@@ -214,7 +214,7 @@ class BakedStretches:
 
 
 def bake_stretches_with_transforms(
-  scene: Scene, *, scaled: bool, report: LoadReport, paths: Paths
+  scene: Scene, *, scaled: bool, report: LoadReport, paths: Paths, affine: bool = False
 ) -> tuple[Scene, Transforms, BakedStretches]:
   """`bake_stretches`, also returning the post-bake `Transforms` so `_shapes` reuses the single
   SVD decomposition instead of running `split_transforms` a second time, and what it baked."""
@@ -222,7 +222,7 @@ def bake_stretches_with_transforms(
   xf = split_transforms(inst.xform)
   source = np.arange(len(hm), dtype=np.int64)
   stretch = np.broadcast_to(np.eye(3, dtype=np.float32), (len(inst), 3, 3)).copy()
-  if not len(inst):
+  if affine or not len(inst):
     return scene, xf, BakedStretches(source=source, stretch=stretch)
   mesh = np.asarray(inst.mesh, np.int64)
   stretched = _is_mesh(scene) & ~np.all(xf.stretch == np.eye(3), axis=(1, 2))
@@ -285,6 +285,18 @@ def bake_stretches_with_transforms(
   updated_inst = dataclasses.replace(instances, mesh=mesh.astype(np.int32))
   baked_stretches = BakedStretches(source=source, stretch=stretch, unscaled=unscaled)
   return dataclasses.replace(scene, meshes=meshes, instances=updated_inst, meta=new_meta), xf_out, baked_stretches
+
+
+def affine_poses(scene: Scene, xf: Transforms) -> tuple[InstancePoses, Column[np.float64]]:
+  """Host mesh poses retain the full linear map. The stretch norm bounds the posed radius."""
+  mesh = _is_mesh(scene)
+  linear = np.asarray(scene.instances.xform)[:, :, :3]
+  nonzero = np.any(linear != 0.0, axis=(1, 2))
+  if np.any(mesh & nonzero & (np.abs(np.linalg.det(xf.stretch)) < _DEGENERATE_DET)):
+    raise ValueError("An affine mesh pose has a singular linear transform")
+  radius_scale = np.max(np.sum(np.abs(xf.stretch), axis=2), axis=1)
+  rot = np.where(mesh[:, None, None], linear, xf.rot).astype(np.float32)
+  return InstancePoses(xf.pos.astype(np.float32), rot), radius_scale
 
 
 def bake_stretches(scene: Scene, *, scaled: bool, report: LoadReport, paths: Paths) -> Scene:

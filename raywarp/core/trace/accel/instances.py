@@ -42,6 +42,7 @@ from raywarp.core.kernels.abi.rays import (
   Hit,
   Ray,
   SoftwareFields,
+  frame_normal,
   no_hit,
   offset_floor,
   ray_kind,
@@ -367,7 +368,7 @@ def make_cut_mesh(*, first_hit: bool, cut_away: CutAway):
       return float(-1.0), wp.vec3(0.0), float(0.0), float(0.0), int(-1)
     while mesh_walk_next(walk, ids[mesh], halves[mesh], lpnt, lvec, cull, wp.uint64(0)):
       candidate.dist = walk.t
-      candidate.normal = wp.normalize(frame @ walk.normal)
+      candidate.normal = wp.normalize(frame_normal(frame, walk.normal))
       candidate.bary_u = walk.u
       candidate.bary_v = walk.v
       candidate.face_id = walk.face

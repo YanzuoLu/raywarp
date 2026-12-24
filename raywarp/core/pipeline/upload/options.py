@@ -97,6 +97,9 @@ class SceneOptions:
     prepare_material_swaps: when merging static meshes, keep each instance's own transform if
       any material reads a source object frame. Set before uploading a scene to be used with
       a per-world `instance.material` table; it does not itself declare the table.
+    affine_mesh_poses: keep a mesh's entire linear transform in its pose, including shear and
+      non-uniform scale. Copies share the same mesh and can take new affine poses per world.
+      For host scenes on the software traversal, without static mesh merging.
 
   Raises:
     TypeError: for invalid option types.
@@ -111,6 +114,7 @@ class SceneOptions:
   morton_reorder: bool = True
   mesh_lod: MeshLod | None = None
   prepare_material_swaps: bool = False
+  affine_mesh_poses: bool = False
 
   def __post_init__(self) -> None:
     """Checks the field types; stores a NumPy bool as the Python bool (`fit_emissive` compares
@@ -124,6 +128,7 @@ class SceneOptions:
       "merge_static_meshes",
       "morton_reorder",
       "prepare_material_swaps",
+      "affine_mesh_poses",
     ):
       value = getattr(self, name)
       if isinstance(value, np.bool_):
@@ -138,6 +143,8 @@ class SceneOptions:
     if not 1 <= lobes <= 4:
       raise ValueError(f"SceneOptions.env_lobes must be in [1, 4], got {lobes}")
     object.__setattr__(self, "env_lobes", lobes)
+    if self.affine_mesh_poses and self.merge_static_meshes:
+      raise ValueError("Affine mesh poses cannot be merged into static meshes")
     if self.mesh_lod is not None and not isinstance(self.mesh_lod, MeshLod):
       raise TypeError(f"SceneOptions.mesh_lod must be a MeshLod or None, got {type(self.mesh_lod).__name__}")
 
