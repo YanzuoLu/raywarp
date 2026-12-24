@@ -122,7 +122,6 @@ class ShadingPoint:
       transpose.
     uv0, uv1: the hit's UVs of sets 0 and 1.
     dpdx, dpdy: P's change to the next pixel in x / y (on the tangent plane).
-    duv0dx, duv0dy, duv1dx, duv1dy: the UVs' changes to the next pixel.
     object_to_world, world_to_object: the source object frame x -> L x + t and its inverse.
     world_to_camera: world -> camera space (z forward).
     projection: camera space -> NDC: x' = m00 x / z + m02, y' = m11 y / z + m12 (perspective, m33
@@ -165,10 +164,6 @@ class ShadingPoint:
   uv1: wp.vec2
   dpdx: wp.vec3
   dpdy: wp.vec3
-  duv0dx: wp.vec2
-  duv0dy: wp.vec2
-  duv1dx: wp.vec2
-  duv1dy: wp.vec2
   object_to_world: wp.mat44
   world_to_object: wp.mat44
   world_to_camera: wp.mat44
@@ -2098,18 +2093,57 @@ def _arg(tables: GraphTables, scratch: wp.array3d[wp.vec4], page: int, lane: int
 
 
 @wp.func
-def _image(tables: GraphTables, row: int, uv: wp.vec3, ctx: ShadingPoint) -> wp.vec4:
-  """IMAGE: the texel of binding `row`'s texture at (u, v), its mip from the UV set's footprint."""
-  tex = tables.bindings[row, wp.static(BINDING_TEXTURE)]
-  if tex < 0:
-    return wp.vec4(0.0)
-  uv_set = tables.bindings[row, 3]
-  dx = wp.where(uv_set == 1, ctx.duv1dx, ctx.duv0dx)
-  dy = wp.where(uv_set == 1, ctx.duv1dy, ctx.duv0dy)
+def _srgb_to_linear(c: float) -> float:
+  if c < 0.04045:
+    return wp.max(c, 0.0) * wp.static(1.0 / 12.92)
+  return wp.pow((c + 0.055) * wp.static(1.0 / 1.055), 2.4)
+
+
+@wp.func
+def _cubic(a: float) -> wp.vec3:
+  """Two bilinear reads for the four cubic B-spline texels around fraction `a`: the weight of the
+  first (the second's is the rest) and the offsets of both from the texel before."""
+  w0 = wp.static(1.0 / 6.0) * (a * (a * (3.0 - a) - 3.0) + 1.0)
+  w1 = wp.static(1.0 / 6.0) * (a * a * (3.0 * a - 6.0) + 4.0)
+  w3 = wp.static(1.0 / 6.0) * a * a * a
+  g = w0 + w1
+  return wp.vec3(g, w1 / g - 1.0, w3 / (1.0 - g) + 1.0)
+
+
+@wp.func
+def _image(tables: GraphTables, tex: int, uv: wp.vec2, interpolation: int, unassociate: bool, srgb: bool) -> wp.vec4:
+  """Cycles' `svm_image_texture` of scene texture `tex` at `uv`: the full-size image whatever the
+  footprint (the samples of a pixel filter it), its color divided by alpha and decoded after the
+  filter."""
+  image = tables.textures[tex]
+  layout = tables.tex_layout[tex]
   size = tables.tex_size[tex]
-  texels = wp.max(wp.length(wp.cw_mul(dx, size)), wp.length(wp.cw_mul(dy, size)))
-  lod = wp.log2(wp.max(texels, 1.0e-8))
-  return texture.sample_layout(tables.textures[tex], tables.tex_layout[tex], wp.vec2(uv[0], uv[1]), lod)
+  if interpolation == wp.static(ENUMS["image.interpolation"]["Linear"]):
+    r = texture.sample_layout(image, layout, uv, 0.0)
+  elif interpolation == wp.static(ENUMS["image.interpolation"]["Closest"]):
+    place = wp.vec2((wp.floor(uv[0] * size[0]) + 0.5) / size[0], (wp.floor(uv[1] * size[1]) + 0.5) / size[1])
+    r = texture.sample_layout(image, layout, place, 0.0)
+  else:
+    # Smart is Cubic (Cycles' `kernel_image_interp`).
+    x, y = uv[0] * size[0] - 0.5, uv[1] * size[1] - 0.5
+    px, py = wp.floor(x), wp.floor(y)
+    cx, cy = _cubic(x - px), _cubic(y - py)
+    x0, x1 = (px + cx[1] + 0.5) / size[0], (px + cx[2] + 0.5) / size[0]
+    y0, y1 = (py + cy[1] + 0.5) / size[1], (py + cy[2] + 0.5) / size[1]
+    low = cx[0] * texture.sample_layout(image, layout, wp.vec2(x0, y0), 0.0) + (1.0 - cx[0]) * texture.sample_layout(
+      image, layout, wp.vec2(x1, y0), 0.0
+    )
+    high = cx[0] * texture.sample_layout(image, layout, wp.vec2(x0, y1), 0.0) + (1.0 - cx[0]) * texture.sample_layout(
+      image, layout, wp.vec2(x1, y1), 0.0
+    )
+    r = cy[0] * low + (1.0 - cy[0]) * high
+  alpha = r[3]
+  color = _v3(r)
+  if unassociate and alpha != 0.0:
+    color = color / alpha
+  if srgb:
+    color = wp.vec3(_srgb_to_linear(color[0]), _srgb_to_linear(color[1]), _srgb_to_linear(color[2]))
+  return _v4(color, alpha)
 
 
 @wp.func
@@ -2141,11 +2175,10 @@ def _box_weights(normal: wp.vec3, blend: float) -> wp.vec3:
 
 
 @wp.func
-def _box_image(tables: GraphTables, row: int, p: wp.vec3, blend: float, ctx: ShadingPoint) -> wp.vec4:
-  """IMAGE with a box projection: binding `row`'s texture on the faces of the box around `p`."""
-  tex = tables.bindings[row, wp.static(BINDING_TEXTURE)]
-  if tex < 0:
-    return wp.vec4(0.0)
+def _box_image(
+  tables: GraphTables, tex: int, p: wp.vec3, blend: float, interpolation: int, unassociate: bool, srgb: bool, ctx: ShadingPoint
+) -> wp.vec4:
+  """`_image` with a box projection: the texture on the faces of the box around `p`."""
   n = _safe_unit(_v3(wp.transpose(ctx.object_to_world) @ _v4(ctx.n, 0.0)))
   weight = _box_weights(n, blend)
   out = wp.vec4(0.0)
@@ -2155,7 +2188,7 @@ def _box_image(tables: GraphTables, row: int, p: wp.vec3, blend: float, ctx: Sha
       u, v = wp.where(axis == 1, p[0], p[1]), wp.where(axis == 2, p[0], p[2])
       if wp.where(axis == 0, n[0] < 0.0, n[axis] > 0.0):
         u = 1.0 - u
-      out += weight[axis] * texture.sample_layout(tables.textures[tex], tables.tex_layout[tex], wp.vec2(u, v), 0.0)
+      out += weight[axis] * _image(tables, tex, wp.vec2(u, v), interpolation, unassociate, srgb)
   return out
 
 
@@ -2472,10 +2505,13 @@ def run_code(tables: GraphTables, root: int, ctx: ShadingPoint, lane: int, scrat
         r = wp.vec4(a[0] * (1.0 - t) + b[0] * t, 0.0, 0.0, 0.0)
     elif op == wp.static(int(Op.IMAGE)):
       place = _v3(_arg(tables, scratch, page, lane, a0, 0))
+      row = tables.bindings[p0, wp.static(BINDING_TEXTURE)]
+      unassociate = _arg(tables, scratch, page, lane, a0, 4)[0] != 0.0
+      encoded = _arg(tables, scratch, page, lane, a0, 5)[0] != 0.0
       if _arg(tables, scratch, page, lane, a0, 2)[0] == wp.static(float(ENUMS["image.projection"]["BOX"])):
-        tex = _box_image(tables, p0, place, _arg(tables, scratch, page, lane, a0, 1)[0], ctx)
+        tex = _box_image(tables, row, place, _arg(tables, scratch, page, lane, a0, 1)[0], sub, unassociate, encoded, ctx)
       else:
-        tex = _image(tables, p0, place, ctx)
+        tex = _image(tables, row, wp.vec2(place[0], place[1]), sub, unassociate, encoded)
       r = wp.where(out == 1, wp.vec4(tex[3], 0.0, 0.0, 0.0), tex)
     elif op == wp.static(int(Op.WHITE_NOISE)):
       noise_point = _v3(_arg(tables, scratch, page, lane, a0, 0))
@@ -2863,7 +2899,7 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
     iid = hit.instance_id
     gtype = geo.instance_type[iid]
     gpos, frame = pose(geo, worldid, iid)
-    rot, rot_t, scale, affine = evaluate.shape_frame(frame)
+    rot, rot_t, _scale, affine = evaluate.shape_frame(frame)
     normal_to_world = wp.transpose(rot_t)
     local = rot_t @ (point - gpos)  # the shape frame, world units
     sp = source_point(mats.graph, worldid, iid, point, gpos, frame)
@@ -2940,8 +2976,6 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
     # UV sets and the tangent frame (dp/du, dp/dv of set 0).
     tangent = wp.vec3(0.0)
     bitangent = wp.vec3(0.0)
-    density0 = float(0.0)
-    density1 = float(0.0)
     if wp.static(has_mesh):
       if on_triangle:
         mesh = mats.mesh_adr[hit.mesh_id]
@@ -2950,15 +2984,13 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
           mats.mesh_facetexcoord, mats.mesh_texcoord, mesh, own, uv_xform(0.0), hit.face_id
         )
         if has0:
-          uv, t, b, density0 = texture.mesh_triangle_frame(
+          uv, t, b, _density = texture.mesh_triangle_frame(
             mats.mesh_vert, mats.mesh_face, mesh, hit.face_id, hit.bary_u, hit.bary_v, a0, b0, c0, wp.vec2(1.0)
           )
           sp.uv0 = uv
           sp.uv1 = uv
           tangent = rot @ t
           bitangent = rot @ b
-          density0 = density0 / scale
-          density1 = density0
         if hit.mesh_id < mats.mesh_uv_second.shape[0]:
           second = mats.mesh_uv_second[hit.mesh_id]
           if second[0] != wp.static(UV_MESH):
@@ -2967,11 +2999,10 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
               mats.mesh_facetexcoord, mats.mesh_texcoord, mesh, second, uv_xform(1.0, 0.0, 0.0, 0.0, 1.0, 0.0), hit.face_id
             )
             if has1:
-              uv, _t1, _b1, density1 = texture.mesh_triangle_frame(
+              uv, _t1, _b1, _density1 = texture.mesh_triangle_frame(
                 mats.mesh_vert, mats.mesh_face, mesh, hit.face_id, hit.bary_u, hit.bary_v, a1, b1, c1, wp.vec2(1.0)
               )
               sp.uv1 = uv
-              density1 = density1 / scale
     if wp.static(has_primitive):
       if not is_mesh:
         size = batched(geo.instance_size, worldid, iid)
@@ -2979,12 +3010,11 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
         uv_raw, rep, offset, grad_u, grad_v = primitive_uv(mats.bits, gtype, local, local_normal, size, wp.vec2(1.0), False)
         du = grad_u * rep[0]
         dv = grad_v * rep[1]
-        t, b, density0 = texture.frame_from_uv_jacobian(
+        t, b, _density = texture.frame_from_uv_jacobian(
           t1, t2, wp.vec2(wp.dot(du, t1), wp.dot(du, t2)), wp.vec2(wp.dot(dv, t1), wp.dot(dv, t2))
         )
         sp.uv0 = wp.cw_mul(uv_raw, rep) + offset
         sp.uv1 = sp.uv0
-        density1 = density0
         tangent = rot @ t
         bitangent = rot @ b
     # The shading frame: dp/du made orthogonal to N, dp/dv keeping its side.
@@ -2999,10 +3029,6 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
     sp.bitangent = bitangent
     sp.dpdx = tangent * footprint
     sp.dpdy = bitangent * footprint
-    sp.duv0dx = wp.vec2(density0 * footprint, 0.0)
-    sp.duv0dy = wp.vec2(0.0, density0 * footprint)
-    sp.duv1dx = wp.vec2(density1 * footprint, 0.0)
-    sp.duv1dy = wp.vec2(0.0, density1 * footprint)
     # The render camera.
     world_to_camera, projection = _camera_frame(pix)
     sp.world_to_camera = world_to_camera

@@ -438,11 +438,11 @@ def test_leaf_weights_follow_the_shader_tree(device: str) -> None:
   np.testing.assert_array_equal(out1.numpy()[:, 0], np.tile([-1.0, 2.0, 1.0], (len(points), 1)))
 
 
-def _texture(texels: np.ndarray, device: str) -> wp.Texture2D:
+def _texture(texels: np.ndarray, device: str, address: wp.TextureAddressMode = wp.TextureAddressMode.WRAP) -> wp.Texture2D:
   return wp.Texture2D(
     texels.astype(np.float32),
     filter_mode=wp.TextureFilterMode.LINEAR,
-    address_mode=wp.TextureAddressMode.WRAP,
+    address_mode=address,
     normalized_coords=True,
     device=device,
   )
@@ -479,3 +479,73 @@ def test_image_rows_sample_their_own_textures(device: str) -> None:
     np.testing.assert_allclose(regs[k, rows[Binding.BASE_COLOR]], a[j, i], atol=1e-5)
     np.testing.assert_allclose(regs[k, rows[Binding.ROUGHNESS], 0], a[j, i, 3], atol=1e-5)
     np.testing.assert_allclose(regs[k, rows[Binding.EMISSION]], c[j % 4, i % 4], atol=1e-5)
+
+
+def _cycles_image(texels: np.ndarray, uv: np.ndarray, *, kind: str, extension: str, unassociate: bool, srgb: bool) -> np.ndarray:
+  """Cycles' `svm_image_texture` of (h, w, 4) `texels` at `uv`, every texel read apart."""
+  h, w = texels.shape[:2]
+
+  def read(ix: int, iy: int) -> np.ndarray:
+    if extension == "CLIP" and not (0 <= ix < w and 0 <= iy < h):
+      return np.zeros(4)
+    if extension == "EXTEND":
+      ix, iy = min(max(ix, 0), w - 1), min(max(iy, 0), h - 1)
+    if extension == "MIRROR":
+      ix, iy = (m if (m := i % (2 * n)) < n else 2 * n - 1 - m for i, n in ((ix, w), (iy, h)))
+    return texels[iy % h, ix % w].astype(np.float64)
+
+  def weights(t: float) -> list[float]:
+    if kind == "Linear":
+      return [0.0, 1.0 - t, t, 0.0]
+    return [(1 - t) ** 3 / 6, (3 * t**3 - 6 * t**2 + 4) / 6, (-3 * t**3 + 3 * t**2 + 3 * t + 1) / 6, t**3 / 6]
+
+  out = np.empty((len(uv), 4))
+  for k, (u, v) in enumerate(uv):
+    if kind == "Closest":
+      r = read(math.floor(u * w), math.floor(v * h))
+    else:
+      x, y = u * w - 0.5, v * h - 0.5
+      ix, iy = math.floor(x), math.floor(y)
+      wx, wy = weights(x - ix), weights(y - iy)
+      r = sum(wx[i] * wy[j] * read(ix + i - 1, iy + j - 1) for i in range(4) for j in range(4))
+    color, alpha = r[:3], r[3]
+    if unassociate and alpha != 0.0:
+      color = color / alpha
+    if srgb:
+      color = np.where(color < 0.04045, color / 12.92, ((color + 0.055) / 1.055) ** 2.4)
+    out[k] = *color, alpha
+  return out
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_image_sampling_is_cycles(device: str) -> None:
+  rng = np.random.default_rng(4)
+  texels = rng.uniform(0.0, 1.0, (6, 9, 4)).astype(np.float32)
+  uv = rng.uniform(-1.6, 2.6, (96, 2))
+  modes = wp.TextureAddressMode
+  address = {"REPEAT": modes.WRAP, "EXTEND": modes.CLAMP, "CLIP": modes.BORDER, "MIRROR": modes.MIRROR}
+  textures = [_texture(texels, device, address[name]) for name in address]
+  points = [gd.point(uv0=tuple(p)) for p in uv]
+  for unassociate, srgb in ((False, False), (True, False), (False, True), (True, True)):
+    b = GraphBuilder()
+    place = b.node(Op.UV, [], sub=0)
+    cases = [(kind, name) for kind in sg.ENUMS["image.interpolation"] for name in address]
+    values = [
+      b.image(
+        place, texture=list(address).index(name), uv_set=0, unassociate_alpha=unassociate, srgb=srgb,
+        interpolation=sg.ENUMS["image.interpolation"][kind], extension=sg.ENUMS["image.extension"][name],
+      )
+      for kind, name in cases
+    ]  # fmt: skip
+    leaves = [b.leaf(0, {Binding.BASE_COLOR: value}) for value in values]
+    root = leaves[0]
+    for leaf in leaves[1:]:
+      root = b.add(root, leaf)
+    prog = gd.unique_registers(b.build(root))
+    regs = gd.run(prog, points, device=device, textures=textures)
+    for (kind, name), leaf in zip(cases, prog.leaves.tolist(), strict=True):
+      got = regs[:, prog.bindings[leaf[sg.LEAF_BINDING], sg.BINDING_REGISTER]]
+      want = _cycles_image(texels, uv, kind=kind, extension=name, unassociate=unassociate, srgb=srgb)
+      # CUDA filters with 8-bit fractions. A color divided by a small alpha keeps the relative error.
+      tol = (1.0e-4 if device == "cpu" else 0.02) * np.maximum(1.0, np.abs(want))
+      assert (np.abs(got - want) <= tol).all(), (kind, name, unassociate, srgb, np.abs(got - want).max())

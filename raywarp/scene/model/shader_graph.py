@@ -483,6 +483,7 @@ SIGNATURES: Final[Mapping[Op, Signature]] = {
     (("Color", 4), ("Alpha", 1)),
     sub="image.interpolation",
     enums=("image.projection", "image.extension"),
+    flags=("unassociate_alpha", "srgb"),
   ),
   Op.NOISE: Signature(
     (
@@ -1467,17 +1468,22 @@ class GraphBuilder:
     projection: int = 0,
     extension: int = 0,
     blend: float = 0.0,
+    unassociate_alpha: bool = False,
+    srgb: bool = False,
   ) -> Value:
     """Output `output` (0 Color, 1 Alpha) of an Image Texture node sampling scene texture
     `texture` at `vector`; `uv_set` is the UV set the coordinates come from (the IMAGE binding's
-    extra index); `blend` the overlap of a BOX projection's faces."""
+    extra index); `blend` the overlap of a BOX projection's faces. The texture's wrap modes give
+    `extension`. The filtered texel's color is divided by its alpha with `unassociate_alpha`, then
+    decoded from sRGB with `srgb`: such a texture holds encoded texels under a linear or data color
+    space."""
     if texture < 0 or uv_set not in (0, 1):
       raise GraphError(f"image: texture row {texture}, UV set {uv_set} (0 or 1)")
     enum_name("image.interpolation", interpolation)
     enum_name("image.extension", extension)
     if projection not in (0, 1):
       raise GraphError(f"image: projection {enum_name('image.projection', projection)}; use FLAT or BOX")
-    extra = (self.const(blend).node, self.const(float(projection)).node, self.const(float(extension)).node)
+    extra = tuple(self.const(float(v)).node for v in (blend, projection, extension, unassociate_alpha, srgb))
     width = 4 if output == 0 else 1
     node = _Node(
       Op.IMAGE, width, interpolation, output, 0, (vector.node, *extra), np.zeros((0, 4), np.float32), (texture, uv_set), None
