@@ -122,6 +122,8 @@ def families() -> list[Family]:
   from raywarp.core.trace.rays import primary  # noqa: PLC0415
 
   wf_gi = "raywarp.core.kernels.wf_gi"
+  thin = "raywarp.core.trace.optix.thin_software"
+  media = {"alpha_cutout": BOOL, "world_optics": BOOL, "graphs": BOOL}
   return [
     # Inline software fast path: the dispatch's own keys (core, aov, spp, refl, glass, bounce,
     # queue reset, resolve, motion, penumbra filter).
@@ -144,6 +146,11 @@ def families() -> list[Family]:
       "raywarp.core.trace.optix.thin_software:_make_shadow_kernel",
       {"alpha_cutout": BOOL, "translucent": BOOL, "world_optics": BOOL},
     ),
+    # Wavefront media: camera stacks and shadow walks with and without parent paths.
+    Family(f"{thin}:_make_camera_stack_kernel", media),
+    Family(f"{thin}:_make_ordered_shadow_kernel", media),
+    Family(f"{thin}:_make_parentless_kernels", media),
+    *_no_args("raywarp.core.kernels.transport", "make_advance_transport"),
     # Per-pixel owner queries (`Renderer.nearest_owners`), one kernel per camera model.
     Family("raywarp.core.trace.optix.thin_software:_make_owners_kernel", {"model": (primary.PINHOLE, *primary.LENS_MODELS)}),
     # Wavefront stages (`wavefront.active_kernels`).
@@ -202,8 +209,10 @@ def families() -> list[Family]:
       "make_relight_shade_shared_ray",
       "make_relight_shade_from_base",
       "make_basis_init",
+      "make_basis_state_init",
       "make_basis_emit",
       "make_basis_shade_step",
+      "make_basis_bounce_step",
       "make_basis_scatter",
     ),
     # Rich post passes shared by the inline paths.
