@@ -26,8 +26,8 @@ from typing import TYPE_CHECKING, Final, final
 VERSION: Final = (9, 0, 0)
 ABI_VERSION: Final = 105
 LIBRARY: Final = "libnvoptix.so.1"
-# The Blender fbe6228777e7 judge uses OptiX 8.0. Keep that driver ABI for its denoiser,
-# independently of the newer ABI the Raywarp tracing pipelines use.
+# Blender fbe6228777e7, used to render Cycles reference images, uses OptiX 8.0. Keep
+# that ABI for denoising independently of the newer ABI used for Raywarp tracing.
 DENOISER_ABI_VERSION: Final = 87
 
 CUdeviceptr = c_ulonglong
