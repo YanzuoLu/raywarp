@@ -31,6 +31,8 @@ _NOISE_TOL = 2.0e-4
 _ROUNDING = 1.0e-6
 # A change above _JUMP x max(1, |reference|) at inputs moved by _ROUNDING: a discontinuity.
 _JUMP = 1.0e-3
+# The ops of Cycles' stack machine are not in the reference (`test_svm_value_programs.py`).
+_REFERENCE_OPS = tuple(op for op in Op if op < Op.MAP_RANGE)
 _DEVICES = ["cpu", *(["cuda:0"] if wp.is_cuda_available() else [])]
 
 pytestmark = pytest.mark.slow  # the interpreter kernel takes minutes to compile on the CPU
@@ -286,7 +288,7 @@ def _ratio(got: np.ndarray, want: np.ndarray, spread: np.ndarray, tol: float = _
 
 def _cases(rng: np.random.Generator, per: int) -> list[tuple[Op, int, int, int, list[np.ndarray], np.ndarray]]:
   cases = []
-  for op in Op:
+  for op in _REFERENCE_OPS:
     sig = sg.SIGNATURES[op]
     if not sig.inputs or op in (Op.CONST, Op.IMAGE):
       continue
@@ -332,7 +334,7 @@ def test_every_op_matches_the_reference(device: str) -> None:
 def test_context_ops_read_the_shading_point(device: str) -> None:
   rng = np.random.default_rng(3)
   cases = []
-  for op in sorted(op for op in sg.CONTEXT_OPS if not sg.SIGNATURES[op].inputs):
+  for op in sorted(op for op in sg.CONTEXT_OPS & set(_REFERENCE_OPS) if not sg.SIGNATURES[op].inputs):
     sig = sg.SIGNATURES[op]
     subs = list(sg.ENUMS[sig.sub].values()) if sig.sub is not None else ([0, 1] if op == Op.UV else [0])
     cases += [(op, sub) for sub in subs for _ in range(8)]
@@ -349,7 +351,7 @@ def _random_dag(rng: np.random.Generator) -> GraphProgram:
   b = GraphBuilder()
   pool = [b.node(op, [], sub=0) for op in (Op.POSITION, Op.OBJECT, Op.GENERATED, Op.CAMERA, Op.INCOMING, Op.NORMAL)]
   pool.append(b.node(Op.UV, [], sub=1))
-  ops = [op for op in Op if op not in sg.CONTEXT_OPS and op not in (Op.CONST, Op.IMAGE, Op.RAMP)]
+  ops = [op for op in _REFERENCE_OPS if op not in sg.CONTEXT_OPS and op not in (Op.CONST, Op.IMAGE, Op.RAMP)]
   for _ in range(40):
     op = Op(rng.choice(ops))
     sig = sg.SIGNATURES[op]
