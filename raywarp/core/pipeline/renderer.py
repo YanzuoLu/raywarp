@@ -831,7 +831,7 @@ class Renderer[S](RendererControls[S]):
     if not self.features.gi:
       return
     if not device_caps(self.device).capturing():
-      self.poll_transport()
+      self._poll_trace_failures()
       source = self._watch.validator.source
       if source is not None:
         source.submission_stream()
@@ -1363,7 +1363,7 @@ class Renderer[S](RendererControls[S]):
       raise RuntimeError("update_meshes: call it before render, outside a graph capture")
     frame = arguments.check_int("frame", frame, low=-(2**62))
     sample = arguments.check_int("sample", sample, low=0)
-    self.poll_transport()
+    self._poll_trace_failures()
     before_relayout = self._drain_source_frames if self._watch.validator.source is not None else None
     relaid, dirty = self._writable.update(updates, frame=frame, sample=sample, before_relayout=before_relayout)
     if relaid:
@@ -1416,7 +1416,7 @@ class Renderer[S](RendererControls[S]):
     source = self.scene.source
     host, ids = writable_upload.append_asset(source.scene, initial, materials=rows, owner=int(owner), xform=matrix[:3])
     wp.synchronize_device(self.device)
-    self.poll_transport()
+    self._poll_trace_failures()
     kept = self._kept_state()
     construction = {
       **self._construction,
@@ -1804,10 +1804,19 @@ class Renderer[S](RendererControls[S]):
     )
 
   def poll_transport(self) -> None:
-    """Checks transport and source-frame submissions after same-stream readback, before publication.
+    """Reports device submission errors before publishing a frame, including the last.
 
-    Call outside graph capture, including for the last frame. Transport and source failures latch.
+    Call outside graph capture after readback on the rendering stream. Transport and source-frame
+    failures latch. The ordinary validation word is consumed once. A change of shadow casters is
+    applied before the next render.
     """
+    self._check_open("poll_transport")
+    self._poll_trace_failures()
+    sim = self._last_sim
+    self._watch.poll(sim, lambda: self._frame(sim), self.features)
+
+  def _poll_trace_failures(self) -> None:
+    """Checks pending transport and source-frame submissions without consuming the validation word."""
     self._backend.poll_transport()
     source = self._watch.validator.source
     if source is not None:
@@ -2106,7 +2115,7 @@ class Renderer[S](RendererControls[S]):
     self._check_open(call)
     self._check_sim(sim)
     if not device_caps(self.device).capturing():
-      self.poll_transport()
+      self._poll_trace_failures()
     self._backend.prepare(self.context())
     self._device_writes(sim)
     slots = self._scene_slots(sim)
@@ -3241,13 +3250,15 @@ class Renderer[S](RendererControls[S]):
 
   def _before_replay(self, sim: S | None) -> None:
     """Polls prior device work and stages host inputs before a graph replay."""
-    self.poll_transport()
+    self._poll_trace_failures()
     source = self._watch.validator.source
     if source is not None:
       source.submission_stream()
     self._sync_exposure_lock()
     self._poll_validation(sim)
     self.scene.binding.stage(sim)
+    if sim is not None:
+      self._last_sim = sim
     if self._baked.overflowed():
       self._changed()
 
@@ -3329,7 +3340,7 @@ class Renderer[S](RendererControls[S]):
     def before_record() -> None:
       """External storage owned and fingerprinted after warmup, before recording can refer to it."""
       nonlocal owners, recorded
-      self.poll_transport()
+      self._poll_trace_failures()
       if self._capture_reset_seen and getattr(self, "_exposure_locked", False):
         self._exposure_locked = False
         self._sync_skip_display()
