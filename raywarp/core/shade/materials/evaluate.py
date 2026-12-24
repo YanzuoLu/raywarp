@@ -83,7 +83,7 @@ from raywarp.core.shade.materials.material import (
   specular_weight_parameter,
   substrate_diffuse,
 )
-from raywarp.core.shade.materials.shape_normal import face_viewer, make_shape_normal, vertex_rgba
+from raywarp.core.shade.materials.shape_normal import face_viewer, make_path_shape_normal, make_shape_normal, vertex_rgba
 from raywarp.core.shade.materials.uv_frame import make_apply_maps, make_uv_frame
 from raywarp.core.shade.materials.uv_maps import make_taps
 from raywarp.scene.model.shader_graph import Binding
@@ -1041,9 +1041,10 @@ def make_surface_at(  # noqa: C901, PLR0915 (one static branch and class gate pe
   has_mesh = _MESH in instance_types or _SDF in instance_types
   has_primitive = any(t not in (_MESH, _SDF, _FLEX) for t in instance_types)
   textures = f.textures
-  shape_normal = make_shape_normal(
-    f, has_mesh=has_mesh, has_primitive=has_primitive, explicit=True, authored_normals=authored_normals,
-  )
+  if authored_normals:
+    shape_normal = make_path_shape_normal(f, has_mesh=has_mesh, has_primitive=has_primitive)
+  else:
+    shape_normal = make_shape_normal(f, has_mesh=has_mesh, has_primitive=has_primitive, explicit=True)
   # The maps but the channels a graph leaf takes from its optics or bound inputs.
   apply_maps = make_apply_maps(f, has_mesh=has_mesh, has_primitive=has_primitive, leaf=True)
   finish_surface = make_finish_surface(f)
