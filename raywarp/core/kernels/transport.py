@@ -1461,22 +1461,19 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     return worldid, pix, sub, sx, sy, pix_idx
 
   @wp.func
-  def sample_ray(
-    # Model:
-    cams: Cameras,
+  def sample_location(
     chunk: WavefrontChunk,
-    # In:
     pix: Pixel,
     sub: int,
     sx: int,
     sy: int,
-  ) -> tuple[wp.vec3, wp.vec3, float, wp.vec3]:
-    """(origin, direction, max distance, depth axis) of a sample's camera ray (`shade_primary`)."""
+  ) -> tuple[int, int, int]:
+    """The sub-pixel used by both the primary ray and its aperture-dependent pixel cone."""
     n_aa = chunk.spp
     centred = n_aa > 1 and (chunk.trace_flags & wp.static(THIN_CENTRED_FIRST)) != 0
     if sub == 0 and (n_aa == 1 or centred or not pix.want_rgb):
-      return eval_primary_ray(cams, chunk.cam_model, pix, 1, 0, 0)
-    return eval_primary_ray(cams, chunk.cam_model, pix, n_aa, sx, sy)
+      return 1, 0, 0
+    return n_aa, sx, sy
 
   @wp.kernel(**options)
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
@@ -1525,7 +1522,8 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
       area.hard[worldid, adr] = wp.vec3(0.0)
       area.total[worldid, adr] = wp.vec3(0.0)
       area.state[worldid, adr] = wp.static(area_lib.NONE)
-    origin, direction, max_dist, depth_axis = sample_ray(cams, chunk, pix, sub, sx, sy)
+    sd, rx, ry = sample_location(chunk, pix, sub, sx, sy)
+    origin, direction, max_dist, depth_axis = eval_primary_ray(cams, chunk.cam_model, pix, sd, rx, ry)
     v = load_vis_raw(vis, i)
     if not pix.want_rgb:
       if sub == 0:
@@ -1534,7 +1532,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
         write_hit(geo, out, worldid, camera.buffer_index(pix), hit, origin, direction)
       work.target.accum_hdr[i] = wp.vec3(0.0)
       return
-    pixel_spread, pixel_width = eval_pixel_cone(cams, chunk.cam_model, pix)
+    pixel_spread, pixel_width = eval_pixel_cone(cams, chunk.cam_model, pix, sd, rx, ry)
     n_aa = chunk.spp
     spread = pixel_spread
     width = pixel_width
@@ -1810,7 +1808,8 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
     hit with several live leaves are theirs summed by weight (`graph.make_leaf_aovs`), as the
     wavefront's primary writes them."""
     _w, pix, sub, sx, sy, _p = sample_pixel(cams, out, chunk, i)
-    o, d, _m, depth_axis = sample_ray(cams, chunk, pix, sub, sx, sy)
+    sd, rx, ry = sample_location(chunk, pix, sub, sx, sy)
+    o, d, _m, depth_axis = eval_primary_ray(cams, chunk.cam_model, pix, sd, rx, ry)
     adr = camera.buffer_index(pix)
     obs_hit = no_hit(0.0)
     if not miss:
