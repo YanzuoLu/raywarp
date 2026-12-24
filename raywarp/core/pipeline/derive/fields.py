@@ -69,7 +69,7 @@ import warp as wp
 from raywarp._base.types import ShadingFlag, TexRole
 from raywarp.core.pipeline.derive import kernels as derive_kernels
 from raywarp.core.pipeline.derive.kernels import RANGES
-from raywarp.core.pipeline.derive.materials import thin_share
+from raywarp.core.pipeline.derive.materials import couplable_coat, thin_share
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.platform.launches import CachedLaunch, recorded
 from raywarp.core.pipeline.worlds.validator import Range
@@ -106,7 +106,8 @@ class DeriveInputs:
     ior_scale: (nmat,) 5 |eta - 1| / (eta + 1) at the scene's values (the live reflectance's
       inverse; MuJoCo: 1).
     peak_color: (nmat,) max(`emission_color`) (MuJoCo: 1: its emission scales the base color).
-    gltf_coat: (nmat,) the coat is a glTF clearcoat (`MaterialFlags.COAT_GLTF`: not coupled).
+    gltf_coat: (nmat,) the coat clamps the top layer's IOR to the glTF default.
+    uncoupled_coat: (nmat,) the coat does not change the base IOR or roughness.
     thin: (nmat,) the thin-walled pane share of the specular (`derive.thin_share`; MuJoCo: 0).
     roughenable: (nmat,) a coupled coat roughens the roughness (SPECULAR_ROUGHNESS untextured).
     base_roughness: (nmat,) `specular_roughness` before the coat roughening.
@@ -128,6 +129,7 @@ class DeriveInputs:
   ior_scale: Column[np.float64]
   peak_color: Column[np.float32]
   gltf_coat: Column[np.bool_]
+  uncoupled_coat: Column[np.bool_]
   thin: Column[np.float32]
   roughenable: Column[np.bool_]
   base_roughness: Column[np.float32]
@@ -161,6 +163,7 @@ class DeriveInputs:
       ior_scale=derived.ior_scale,
       peak_color=peak,
       gltf_coat=(np.asarray(mats.ext_flags, np.int64) & int(MaterialFlags.COAT_GLTF)) != 0,
+      uncoupled_coat=~couplable_coat(mats),
       thin=thin_share(mats),
       roughenable=roughenable,
       base_roughness=np.where(roughenable, np.asarray(mats.specular_roughness, np.float32), derived.specular_roughness),
@@ -214,7 +217,7 @@ DERIVED: Final = (
     slot="material.reflectance",
     fields=("material.specular_weight", "material.specular_ior", "material.coat_weight", "material.coat_ior"),
     kernel=derive_kernels.derive_reflectance,
-    statics=lambda i: (i.gltf_coat, i.thin),
+    statics=lambda i: (i.uncoupled_coat, i.thin),
     inverse=derive_kernels.weight_of,
     inverse_column=lambda i: i.ior_scale,
   ),
@@ -222,7 +225,7 @@ DERIVED: Final = (
     slot="material.specular_roughness",
     fields=("material.coat_weight", "material.coat_roughness"),
     kernel=derive_kernels.derive_roughness,
-    statics=lambda i: (i.gltf_coat, i.roughenable, i.base_roughness),
+    statics=lambda i: (i.uncoupled_coat, i.roughenable, i.base_roughness),
   ),
   SHADING_SLOT,
   DerivedSlot(

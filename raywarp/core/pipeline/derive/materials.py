@@ -10,7 +10,8 @@ arithmetic is float64 on the stored columns, rounded once to float32.
 `core/pipeline/upload/capabilities.py::capabilities` reads it for the Features flags.
 
 A coat is *coupled* (OpenPBR's coat) when `coat_weight` > 0 and the material is not
-`MaterialFlags.COAT_GLTF`: only coupled coats change the base IOR ratio and roughen the base.
+using the glTF or Blender Principled coat law: only coupled coats change the base IOR ratio
+and roughen the base.
 What the core does not render is reported as `gpu.material.<input>`, one entry per input with
 the number of materials (approximations name the approximation in parentheses): the MISSING
 inputs of `openpbr.COVERAGE` authored off their default while their lobe is on (`Coverage.when`),
@@ -35,6 +36,7 @@ from raywarp.scene.model.openpbr import COVERAGE, Status
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.tables import MaterialExtras, Materials
 from raywarp.scene.model.types import AlphaMode, Array, Column, MaterialFlags, MaterialId, Rows, Slot
+from raywarp.scene.model.unsupported import PRINCIPLED_FALLBACKS
 
 # The IOR of a glTF-law coat (KHR_materials_clearcoat: F0 0.04).
 GLTF_COAT_IOR: Final = 1.5
@@ -225,7 +227,7 @@ def _layers(mats: Materials, extras: MaterialExtras) -> Layers:
     fuzz_color=material_values(mats, extras, "fuzz_color").astype(np.float32),
     coat_color=np.where(coat_absorb[:, None], coat_color_raw, white).astype(np.float32),
     coat_ior=np.where(openpbr, np.asarray(mats.coat_ior, np.float64), GLTF_COAT_IOR).astype(np.float32),
-    coat_darkening=np.where(openpbr, material_values(mats, extras, "coat_darkening"), 0.0).astype(np.float32),
+    coat_darkening=np.where(couplable_coat(mats), material_values(mats, extras, "coat_darkening"), 0.0).astype(np.float32),
     wrap=np.where(cloth, np.asarray(mats.ext_wrap, np.float64), 0.0).astype(np.float32),
     wrap_tint=np.where(cloth[:, None], tint, 0.0).astype(np.float32),
     flags=flags.astype(np.int32),
@@ -383,10 +385,13 @@ def _reflectance(weight: Array, ior_scale: Column[np.float64]) -> Column[np.floa
   return np.minimum(np.sqrt(weight / 4.0) * ior_scale, MAX_REFLECTANCE).astype(np.float32)
 
 
+def couplable_coat(mats: Materials) -> Column[np.bool_]:
+  """Whether a nonzero coat weight changes the base IOR and roughness."""
+  return ~_has_flag(mats, MaterialFlags.COAT_GLTF | MaterialFlags.PRINCIPLED_BSDF)
+
+
 def _coupled_coat(mats: Materials) -> Column[np.bool_]:
-  """(m,) the materials with an OpenPBR coat (coupled: `coat_weight` > 0, not COAT_GLTF; a glTF-law
-  coat changes neither the base IOR nor its roughness)."""
-  return (np.asarray(mats.coat_weight, np.float64) > 0.0) & ~_has_flag(mats, MaterialFlags.COAT_GLTF)
+  return (np.asarray(mats.coat_weight, np.float64) > 0.0) & couplable_coat(mats)
 
 
 def _emission(mats: Materials) -> tuple[Column[np.float32], Rows[np.float32, 3]]:
@@ -443,7 +448,10 @@ def _report(mats: Materials, extras: MaterialExtras, report: LoadReport, *, coup
   _report_coat(mats, report, coupled=coupled)
   diffuse_rough = material_values(mats, extras, "base_diffuse_roughness") > 0.0
   mixed = (material_values(mats, extras, "subsurface_weight") > 0.0) | (np.asarray(mats.transmission_weight) > 0.0)
-  _flag(mats, report, "gpu.material.base_diffuse_roughness(subsurface/transmission fallback)", diffuse_rough & mixed)
+  principled = _has_flag(mats, MaterialFlags.PRINCIPLED_BSDF)
+  key = "gpu.material.base_diffuse_roughness(subsurface/transmission fallback)"
+  _flag(mats, report, key, diffuse_rough & mixed & ~principled)
+  _flag(mats, report, key, diffuse_rough & mixed & principled, approx=True)
   _flag(
     mats, report, "gpu.material.base_diffuse_roughness(existing specular/coat coupling)", diffuse_rough & ~mixed, approx=True
   )
@@ -485,7 +493,12 @@ def _report_missing_inputs(mats: Materials, extras: MaterialExtras, report: Load
     off = np.any(np.atleast_2d(stored.T).T != np.asarray(default, np.float32).reshape(-1), axis=1)
     for gate in cov.when:
       off &= material_values(mats, extras, gate) > 0.0
-    _flag(mats, report, f"gpu.material.{name}", off)
+    key = f"gpu.material.{name}"
+    if name in PRINCIPLED_FALLBACKS:
+      principled = _has_flag(mats, MaterialFlags.PRINCIPLED_BSDF)
+      _flag(mats, report, key, off & principled, approx=True)
+      off &= ~principled
+    _flag(mats, report, key, off)
 
 
 def _report_unmapped_textures(mats: Materials, extras: MaterialExtras, report: LoadReport) -> None:

@@ -133,6 +133,9 @@ class MaterialFlags(enum.IntFlag):
   # at render time) instead of a radiance in nits: glTF's `emissiveFactor` (x
   # KHR_materials_emissive_strength), which the glTF converter marks. The surface stays lit.
   DISPLAY_EMISSION = 1024
+  # Blender Principled layers. The coat does not change the base IOR or roughness. Inputs
+  # retained for the Principled closures can use the realtime material fallback.
+  PRINCIPLED_BSDF = 2048
 
 
 class Wrap(enum.IntEnum):

@@ -47,6 +47,7 @@ from raywarp.core.pipeline.derive.materials import (
   Alpha,
   DerivedMaterials,
   base_shares,
+  couplable_coat,
   derive,
   material_values,
 )
@@ -395,7 +396,7 @@ def _register_orm(
       if (
         int(bound.mats.tex[i, Slot.SPECULAR_ROUGHNESS]) >= 0
         and float(bound.mats.coat_weight[i]) > 0.0
-        and (int(bound.mats.ext_flags[i]) & int(MaterialFlags.COAT_GLTF)) == 0
+        and (int(bound.mats.ext_flags[i]) & int(MaterialFlags.COAT_GLTF | MaterialFlags.PRINCIPLED_BSDF)) == 0
       ):
         c_r = float(bound.mats.coat_roughness[i])
         under = min(1.0, 2.0 * c_r**4 + r_eff**4) ** 0.25
@@ -841,7 +842,7 @@ def leaf_optics(scene: Scene, volume: Column[np.bool_]) -> Rows[np.float32, LEAF
   thin = np.asarray(mats.geometry_thin_walled) != 0
   volume = white_tint(scene, volume)
   flags = np.asarray(mats.ext_flags)
-  bits = np.where((flags & int(MaterialFlags.COAT_GLTF)) == 0, LEAF_COUPLED_COAT, 0)
+  bits = np.where(couplable_coat(mats), LEAF_COUPLED_COAT, 0)
   bits |= np.where((flags & int(MaterialFlags.TRANSMISSION_TINT)) != 0, LEAF_BASE_TINT, 0)
   bits |= np.where(leaf_rows(scene, volume).raw, LEAF_RAW_BASE, 0)
   bits |= np.where(np.asarray(mats.tex[:, Slot.SPECULAR_ROUGHNESS]) >= 0, LEAF_ROUGHNESS_MAP, 0)

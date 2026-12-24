@@ -36,7 +36,7 @@ import numpy as np
 
 from raywarp.scene.model.material import GEOMETRY_INPUTS, INPUTS, Material, OpenPbrExtras
 from raywarp.scene.model.tables import MaterialExtras, Materials
-from raywarp.scene.model.types import Column
+from raywarp.scene.model.types import Column, MaterialFlags
 
 
 class UnsupportedInputError(ValueError):
@@ -146,6 +146,12 @@ UNSUPPORTED: Final = (
     fix="unbind the geometry_coat_tangent texture, or set coat_weight to 0",
   ),
 )
+# Constant Principled inputs that survive upload while the realtime backend displays the
+# underlying lobes without these effects. Graph bindings are resolved separately.
+PRINCIPLED_FALLBACKS: Final = frozenset({
+  "subsurface_scatter_anisotropy", "thin_film_weight", "thin_film_thickness", "thin_film_ior",
+})
+
 # Inputs read only by the lobe of an `UNSUPPORTED` input -> that input: never refused on their own.
 DEPENDENT: Final = {
   "thin_film_thickness": "thin_film_weight",
@@ -226,7 +232,15 @@ class MaterialUse:
     through `instance_material`."""
     m = len(mats)
     matid = np.fromiter(instance_material, np.int32)
-    sets = {u.field: s for u in UNSUPPORTED if (s := _sets(mats, extras, u.field)).any()}
+    principled = (mats.ext_flags & int(MaterialFlags.PRINCIPLED_BSDF)) != 0
+    sets = {}
+    for rule in UNSUPPORTED:
+      field = rule.field
+      active = _sets(mats, extras, field)
+      if field in PRINCIPLED_FALLBACKS:
+        active &= ~principled | _bound(mats, extras, field)
+      if active.any():
+        sets[field] = active
     gates = {g: _values(mats, extras, g) > 0.0 for u in UNSUPPORTED if u.field in sets for g in u.gates}
     names = mats.names.tolist()
     return MaterialUse(

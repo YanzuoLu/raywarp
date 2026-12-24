@@ -19,7 +19,9 @@ import numpy as np
 import numpy.typing as npt
 
 from raywarp.scene.model import normal_map
-from raywarp.scene.model.material import GEOMETRY_INPUTS, INPUTS, TEXTURE_SLOTS, Material, OpenPbrExtras, RaywarpExt
+from raywarp.scene.model.material import (
+  GEOMETRY_INPUTS, INPUTS, TEXTURE_SLOTS, Material, OpenPbrExtras, RaywarpExt, SubsurfaceMethod,
+)
 from raywarp.scene.model.types import (
   CHANNEL_A,
   CHANNEL_RGB,
@@ -270,6 +272,8 @@ def _ext(ext: RaywarpExt, where: str) -> None:
   in_range("ext.occlusion_strength", ext.occlusion_strength, where, low=0.0, high=1.0)
   in_range("ext.wrap", ext.wrap, where, low=0.0, high=1.0)
   finite("ext.anisotropy_rotation", ext.anisotropy_rotation, where)
+  in_range("ext.subsurface_ior", ext.subsurface_ior, where, low=1.01, high=3.8)
+  member("ext.subsurface_method", ext.subsurface_method, SubsurfaceMethod, where=where)
   flags("ext.flags", ext.flags, MaterialFlags, where=where)
 
 

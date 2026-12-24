@@ -427,6 +427,9 @@ class Materials(Table):
     "ext_flags": (U32, ()),
     "ext_anisotropy_rotation": (F32, ()),
     "ext_wrap": (F32, ()),
+    "ext_subsurface_ior": (F32, ()),
+    "ext_subsurface_method": (U8, ()),
+    "ext_specular_multiscatter": (U8, ()),
     "extras": (I32, ()),
     "tex": (I32, (NSLOT,)),
     "tex_channel": (I8, (NSLOT,)),
@@ -458,6 +461,9 @@ class Materials(Table):
   ext_flags: Column[np.uint32]
   ext_anisotropy_rotation: Column[np.float32]
   ext_wrap: Column[np.float32]
+  ext_subsurface_ior: Column[np.float32]
+  ext_subsurface_method: Column[np.uint8]
+  ext_specular_multiscatter: Column[np.uint8]
   extras: Column[np.int32]
   # Texture slots (the second dimension is NSLOT).
   tex: Rows[np.int32, 9]

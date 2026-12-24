@@ -15,6 +15,7 @@ This is `rw.Material`: the builder, the host tables (`tables.Materials`,
 from __future__ import annotations
 
 import dataclasses
+import enum
 import operator
 from typing import Final
 
@@ -34,6 +35,15 @@ class Displacement:
   """
 
   amount: float | TextureRef
+
+
+class SubsurfaceMethod(enum.IntEnum):
+  """The subsurface closure selected by a Blender Principled material."""
+
+  RANDOM_WALK = 0
+  BURLEY = 1
+  RANDOM_WALK_SKIN = 2
+  RANDOM_WALK_LEGACY = 3
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
@@ -57,6 +67,9 @@ class RaywarpExt:
     wrap: wrapped-diffuse width w of a cloth material (Filament's cloth model, `Fd_Wrap`), in
       [0, 1]: the diffuse lobe reaches acos(-w) past the terminator, tinted by the subsurface
       color; 0 (default): Lambert. Read with a fuzz lobe (`fuzz_weight` > 0) only.
+    subsurface_ior: Principled's independent entry index for the skin random walk closure.
+    subsurface_method: Principled's subsurface closure selection.
+    specular_multiscatter: whether Principled requests multiple-scattering GGX.
   """
 
   alpha_mode: AlphaMode = AlphaMode.OPAQUE
@@ -65,6 +78,9 @@ class RaywarpExt:
   flags: int = 0
   anisotropy_rotation: float = 0.0
   wrap: float = 0.0
+  subsurface_ior: float = 1.4
+  subsurface_method: SubsurfaceMethod = SubsurfaceMethod.RANDOM_WALK
+  specular_multiscatter: bool = True
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True, slots=True)

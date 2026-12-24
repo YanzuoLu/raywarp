@@ -51,8 +51,8 @@ from raywarp.scene.model.types import ALIGN, Array, Json, itemsize
 MAGIC: Final = b"RAYW"
 END: Final = b"RAYWEND\0"
 # Format version of `.rayw` files; bumped whenever the on-disk layout or schema changes.
-# Meshes have independent Generated values and source addresses.
-VERSION: Final = 6
+# Materials carry the Principled subsurface and microfacet closure settings.
+VERSION: Final = 7
 # The file name suffix.
 SUFFIX: Final = ".rayw"
 _TRAILER: Final = struct.Struct("<QQ8s")
