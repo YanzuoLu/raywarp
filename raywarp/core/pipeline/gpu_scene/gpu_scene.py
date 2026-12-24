@@ -1190,6 +1190,9 @@ class GpuScene[S]:
   # What a scene with writable meshes was uploaded from (`Renderer.register_mesh`; None: without).
   source: WritableSource | None = None
   graph: GraphArrays | None = None
+  graph_world_origin: tuple[float, float, float] = (0.0, 0.0, 0.0)
+  graph_name_seed: wp.array[wp.uint32, [int]] | None = None
+  graph_surface_kind: wp.array[wp.int32, [int]] | None = None
   # (ninstance,) the linear map each instance's mesh copy applies to its source mesh
   # (`upload/meshes.BakedStretches`) when a node graph reads its instance's source object frame
   # (`GraphProgram.reads_source_frame`; None otherwise).

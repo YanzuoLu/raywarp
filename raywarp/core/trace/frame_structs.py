@@ -302,6 +302,9 @@ def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
     (pool.adr, pool.values) if pool is not None else _no_generated(str(wp.get_device(scene.device)))
   )
   t.has_bump = int(arrays.has_bump)
+  t.value_bump = int(arrays.value_bump)
+  t.world_origin = wp.vec3(*scene.graph_world_origin)
+  t.name_seed = scene.graph_name_seed if scene.graph_name_seed is not None else _no_name_seed(str(scene.device))
   empty = no_corner_frames(str(wp.get_device(scene.device)))
   corners = scene.meshes.corners if scene.meshes.corners is not None else empty
   t.mesh_tangent_adr, t.corner_tangent = corners.tangent_adr, corners.tangent
@@ -312,6 +315,7 @@ def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
   t.instance_stretch = stretch if stretch is not None else empty.instance_stretch
   t.compact_slot, t.object_to_baked = ctx.tables.object_to_baked_slot, f.instance_object_to_baked
   t.object_to_baked_offset = f.instance_object_to_baked_offset
+  t.surface_kind = scene.graph_surface_kind if scene.graph_surface_kind is not None else empty.object_normal_adr
   source = ctx.tables.source_check
   t.source_rejected = source.rejected if source is not None else empty.object_normal_adr
   t.optics = scene.shadow_optics if scene.shadow_optics is not None else arrays.optics
@@ -323,6 +327,11 @@ def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
   t.raw_alpha_cutoff, t.coat_roughness = f.material_raw_alpha_cutoff, f.material_coat_roughness
   t.base_roughness, t.surface_tint = f.material_base_roughness, f.material_surface_tint
   return t
+
+
+@functools.cache
+def _no_name_seed(device: str) -> wp.array[wp.uint32, [int]]:
+  return wp.empty(0, dtype=wp.uint32, device=device)
 
 
 @functools.cache

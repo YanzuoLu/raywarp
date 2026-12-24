@@ -337,6 +337,10 @@ class GraphTables:
   mesh_generated_adr: wp.array1d[wp.int32]
   generated: wp.array1d[wp.vec3]
   has_bump: wp.int32
+  value_bump: wp.int32  # the program may evaluate Bump as a value, not just a leaf normal
+  world_origin: wp.vec3  # adapter's rebase origin, added only to author-space world Position reads
+  name_seed: wp.array1d[wp.uint32]  # object-name seeds for Cycles Object Info.Random
+  surface_kind: wp.array1d[wp.int32]  # SurfaceKind of each base material row
   mesh_tangent_adr: wp.array1d[wp.vec2i]
   corner_tangent: wp.array1d[wp.vec4]
   mesh_object_normal_adr: wp.array1d[int]

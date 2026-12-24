@@ -114,6 +114,17 @@ class Op(enum.IntEnum):
   MUL = 31
   RAY_KIND = 32
   NORMAL_MAP = 37
+  MAP_RANGE = 64
+  WHITE_NOISE = 65
+  BRICK = 66
+  VECTOR_ROTATE = 67
+  CAMERA_DATA = 68
+  BACKFACING = 69
+  OBJECT_RANDOM = 70
+  ATTRIBUTE = 71
+  RAMP_TABLE = 72
+  BUMP_NORMAL = 73
+  OFFSET_COORD = 74
 
 
 class Binding(enum.IntEnum):
@@ -151,6 +162,20 @@ class Binding(enum.IntEnum):
   G = 32
   VOLUME_EMISSION = 33
   IMAGE = 40
+
+
+class SurfaceKind(enum.IntEnum):
+  """An authored shader leaf, independent of the renderer's lobe-selection strategy."""
+
+  PRINCIPLED = 0
+  DIFFUSE = 1
+  GLOSSY = 2
+  GLASS = 3
+  REFRACTION = 4
+  TRANSLUCENT = 5
+  TRANSPARENT = 6
+  EMISSION = 7
+  HAIR = 8
 
 
 class WeightKind(enum.IntEnum):
@@ -300,6 +325,9 @@ ENUMS: Final[Mapping[str, Mapping[str, int]]] = {
   },
   "mapping.vector_type": {"POINT": 0, "TEXTURE": 1, "VECTOR": 2, "NORMAL": 3},
   "combsep.mode": {"RGB": 0, "HSV": 1, "HSL": 2},
+  "map_range.interpolation": {"LINEAR": 0, "STEPPED": 1, "SMOOTHSTEP": 2, "SMOOTHERSTEP": 3},
+  "vector_rotate.rotation_type": {"AXIS_ANGLE": 0, "X_AXIS": 1, "Y_AXIS": 2, "Z_AXIS": 3, "EULER_XYZ": 4},
+  "attribute.kind": {"FLOAT": 0, "FLOAT2": 1, "FLOAT3": 2, "FLOAT4": 3},
   "color_ramp.interpolation": {"LINEAR": 0, "EASE": 1, "B_SPLINE": 2, "CARDINAL": 3, "CONSTANT": 4},
   "color_ramp.color_mode": {"RGB": 0, "HSV": 1, "HSL": 2},
   "color_ramp.hue_interpolation": {"NEAR": 0, "FAR": 1, "CW": 2, "CCW": 3},
@@ -494,14 +522,39 @@ SIGNATURES: Final[Mapping[Op, Signature]] = {
   Op.RAY_KIND: Signature((), (("Value", 1),), sub="ray_kind.flag"),
   # params: one row (tangent UV set, invert green, use original base, 0).
   Op.NORMAL_MAP: Signature((("Color", 4), ("Strength", 1)), (("Normal", 3),), sub="normal_map.space", params=1),
+  Op.MAP_RANGE: Signature(
+    (("Value", 3), ("From Min", 3), ("From Max", 3), ("To Min", 3), ("To Max", 3), ("Steps", 3)),
+    (("Result", 1), ("Vector", 3)), sub="map_range.interpolation", flags=("clamp",),
+  ),
+  Op.WHITE_NOISE: Signature((("Vector", 3), ("W", 1)), (("Value", 1), ("Color", 4)), sub="noise.noise_dimensions"),
+  Op.BRICK: Signature(
+    (("Vector", 3), ("Color1", 4), ("Color2", 4), ("Mortar", 4), ("Scale", 1), ("Mortar Size", 1),
+     ("Mortar Smooth", 1), ("Bias", 1), ("Brick Width", 1), ("Row Height", 1)),
+    (("Color", 4), ("Fac", 1)), params=1,
+  ),
+  Op.VECTOR_ROTATE: Signature(
+    (("Vector", 3), ("Center", 3), ("Axis", 3), ("Angle", 1), ("Rotation", 3)),
+    _V3, sub="vector_rotate.rotation_type", flags=("invert",),
+  ),
+  Op.CAMERA_DATA: Signature((), (("View Vector", 3), ("View Z Depth", 1), ("View Distance", 1))),
+  Op.BACKFACING: Signature((), (("Backfacing", 1),)),
+  Op.OBJECT_RANDOM: Signature((), (("Random", 1),)),
+  Op.ATTRIBUTE: Signature((), (("Color", 4), ("Vector", 3), ("Fac", 1), ("Alpha", 1)), sub="attribute.kind"),
+  Op.RAMP_TABLE: Signature((("Fac", 1),), (("Color", 4), ("Alpha", 1)), flags=("interpolate",), params=256),
+  Op.BUMP_NORMAL: Signature(
+    (("Height", 1), ("Height X", 1), ("Height Y", 1), ("Normal", 3), ("Strength", 1), ("Distance", 1),
+     ("Filter Width", 1)), (("Normal", 3),), flags=("invert", "object_space"),
+  ),
+  Op.OFFSET_COORD: Signature((), (("Scalar", 1), ("Vector", 3), ("Color", 4)), params=2),
 }
 # The ops that read the shading point (never folded, never moved).
 CONTEXT_OPS: Final = frozenset({
   Op.POSITION, Op.OBJECT, Op.GENERATED, Op.UV, Op.NORMAL, Op.CAMERA, Op.WINDOW, Op.REFLECTION, Op.INCOMING,
-  Op.TANGENT, Op.RAY_KIND, Op.LAYER_WEIGHT, Op.FRESNEL, Op.IMAGE, Op.NORMAL_MAP,
+  Op.TANGENT, Op.RAY_KIND, Op.LAYER_WEIGHT, Op.FRESNEL, Op.IMAGE, Op.NORMAL_MAP, Op.CAMERA_DATA, Op.BACKFACING,
+  Op.OBJECT_RANDOM, Op.ATTRIBUTE, Op.BUMP_NORMAL, Op.OFFSET_COORD,
 })  # fmt: skip
 # The procedural textures (not folded: a constant coordinate is rare and costs one evaluation).
-TEXTURE_OPS: Final = frozenset({Op.NOISE, Op.WAVE, Op.CHECKER, Op.GRADIENT, Op.VORONOI})
+TEXTURE_OPS: Final = frozenset({Op.NOISE, Op.WAVE, Op.CHECKER, Op.GRADIENT, Op.VORONOI, Op.WHITE_NOISE, Op.BRICK})
 # The output sockets a sub-operation shows, where it hides some (Blender links only shown sockets).
 SUB_OUTPUTS: Final[Mapping[Op, Mapping[int, tuple[int, ...]]]] = {
   Op.VORONOI: {0: (0, 1, 2, 3), 1: (0, 1, 2, 3), 2: (0, 1, 2, 3), 3: (0,), 4: (4,)},
@@ -678,7 +731,7 @@ class GraphProgram:
     coordinates), 2 its pose, projection, lens and resolution too (Window coordinates)."""
     start, count = int(self.roots[material, ROOT_CODE]), int(self.roots[material, ROOT_NCODE])
     ops = self.code[start : start + count, CODE_OP]
-    return 2 if bool(np.any(ops == Op.WINDOW)) else int(bool(np.any(ops == Op.CAMERA)))
+    return 2 if bool(np.any(ops == Op.WINDOW)) else int(bool(np.any((ops == Op.CAMERA) | (ops == Op.CAMERA_DATA))))
 
   def reads_uv(self, uv_set: int) -> bool:
     """Whether any root reads UV set `uv_set` (a UV input or an IMAGE's own coordinates)."""
@@ -1280,6 +1333,30 @@ class GraphBuilder:
     node = _Node(op, width, sub, output, option, ins + extra, rows, None, None)
     folded = self._fold(node)
     return folded if folded is not None else self._add(node)
+
+  def offset_sample(self, value: Value, dx: float, dy: float) -> Value:
+    """The value at a Cycles bump offset, sharing its nodes that do not read shifted coordinates."""
+    shifted = {Op.POSITION, Op.OBJECT, Op.GENERATED, Op.UV, Op.CAMERA, Op.CAMERA_DATA, Op.WINDOW, Op.ATTRIBUTE}
+    seen: dict[int, Value] = {}
+
+    def read(index: int) -> Value:
+      if index in seen:
+        return seen[index]
+      node = self._nodes[index]
+      if node.op == Op.OFFSET_COORD:
+        params = node.params.copy()
+        params[1, :2] += (dx, dy)
+        out = self.node(Op.OFFSET_COORD, (), output=node.output, params=params)
+      elif node.op in shifted:
+        out = self.node(Op.OFFSET_COORD, (), output={1: 0, 3: 1, 4: 2}[node.width],
+                        params=[[int(node.op), node.sub, node.output, 0.0], [dx, dy, 0.0, 0.0]])
+      else:
+        inputs = tuple(read(i).node for i in node.inputs)
+        out = Value(index, node.width) if inputs == node.inputs else self._add(dataclasses.replace(node, inputs=inputs))
+      seen[index] = out
+      return out
+
+    return read(value.node)
 
   def image(
     self,
