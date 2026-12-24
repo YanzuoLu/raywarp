@@ -94,6 +94,9 @@ class SceneOptions:
       run-time one would keep a second copy of every map, its prefiltered stack and SH).
     env_lobes: number of dominant HDRI sun/light lobes extracted per environment map in `[1, 4]`.
     mesh_lod: optional load-time mesh simplification & spatial cache reordering (`MeshLod`).
+    prepare_material_swaps: when merging static meshes, keep each instance's own transform if
+      any material reads a source object frame. Set before uploading a scene to be used with
+      a per-world `instance.material` table; it does not itself declare the table.
 
   Raises:
     TypeError: for invalid option types.
@@ -107,13 +110,21 @@ class SceneOptions:
   merge_static_meshes: bool = False
   morton_reorder: bool = True
   mesh_lod: MeshLod | None = None
+  prepare_material_swaps: bool = False
 
   def __post_init__(self) -> None:
     """Checks the field types; stores a NumPy bool as the Python bool (`fit_emissive` compares
     with `is`)."""
     if not isinstance(self.textures, TextureStorage):
       raise TypeError(f"SceneOptions.textures must be a TextureStorage, got {type(self.textures).__name__}")
-    for name in ("emissive_lights", "env_sun", "fold_constant_textures", "merge_static_meshes", "morton_reorder"):
+    for name in (
+      "emissive_lights",
+      "env_sun",
+      "fold_constant_textures",
+      "merge_static_meshes",
+      "morton_reorder",
+      "prepare_material_swaps",
+    ):
       value = getattr(self, name)
       if isinstance(value, np.bool_):
         object.__setattr__(self, name, bool(value))

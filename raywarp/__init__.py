@@ -10,7 +10,8 @@ The public surface is small: these names, three submodules and the adapters.
 * Rendering: `Renderer` (`render`, `capture` -> `RenderGraph`, `explain`, ...), `RenderSettings`
   (`RenderSettings()`: the one default; `FAST`: the maximum-throughput field set,
   `RenderSettings().replace(rw.FAST)`), `Outputs` (what is written) ->
-  `RenderOutputs` (world-major arrays), `CameraSpec`, `PerWorld` (per-world randomisable tables),
+  `RenderOutputs` (world-major arrays), `CameraSpec`, `PerWorld` (per-world randomisable tables;
+  `RayVisibility`: the ray kinds of its "instance.ray_visibility" table),
   `StaleBinding`; `Renderer.warm` prepares a configuration ahead, in the background (every cache
   its first frame reads). Settings
   groups and output specs: `rw.settings`. Per-world texture randomization of the material
@@ -32,6 +33,7 @@ if _TYPE_CHECKING:
   from raywarp import scene as scene
   from raywarp import session as session
   from raywarp import settings as settings
+  from raywarp._base.types import RayVisibility as RayVisibility
   from raywarp.core.outputs.render_outputs import RenderOutputs as RenderOutputs
   from raywarp.core.pipeline.gpu_scene.binding import StaleBinding as StaleBinding
   from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec as CameraSpec
@@ -89,6 +91,7 @@ _LAZY: dict[str, tuple[str, str | None]] = {
   "QUALITY": ("raywarp.settings.render", "QUALITY"),
   "RadarConfig": ("raywarp.core.sensors.radar", "RadarConfig"),
   "RadarSensor": ("raywarp.core.sensors.radar", "RadarSensor"),
+  "RayVisibility": ("raywarp._base.types", "RayVisibility"),
   "RenderGraph": ("raywarp.core.pipeline.graph", "RenderGraph"),
   "RenderOutputs": ("raywarp.core.outputs.render_outputs", "RenderOutputs"),
   "RenderSettings": ("raywarp.settings", "RenderSettings"),

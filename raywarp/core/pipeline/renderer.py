@@ -30,23 +30,25 @@ from raywarp.core.outputs import first_image
 from raywarp.core.outputs.render_outputs import Buffers, RenderOutputs, camera_view, shadow_light
 from raywarp.core.pipeline import bake_keys, graph, profiler
 from raywarp.core.pipeline import warm as warming
-from raywarp.core.pipeline.baked import Baked
+from raywarp.core.pipeline.baked import Baked, source_gi_fields
 from raywarp.core.pipeline.cameras import CameraRig, camera_specs, conformed
 from raywarp.core.pipeline.controls import RendererControls
 from raywarp.core.pipeline.debug import RendererDebug
 from raywarp.core.pipeline.frame import Frame
 from raywarp.core.pipeline.gpu_scene import binding as bind
 from raywarp.core.pipeline.gpu_scene.binding import SLOTS, Slots
-from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes, Manifest
+from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes, Manifest, check_append_budget
+from raywarp.core.pipeline.gpu_scene.generated import GeneratedPlan, GeneratedPool
 from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, GpuScene, shadow_casters
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.pipeline.upload import build as upload_lib
 from raywarp.core.pipeline.upload import writable as writable_upload
 from raywarp.core.pipeline.warmup import CompileStatus
-from raywarp.core.pipeline.worlds import sharing
+from raywarp.core.pipeline.worlds import sharing, source_frames
 from raywarp.core.pipeline.worlds.active import ActiveWorlds
 from raywarp.core.pipeline.worlds.optics import switched_instances
+from raywarp.core.pipeline.worlds.source_validator import SourceValidator
 from raywarp.core.pipeline.worlds.tables import Defaults, PerWorldTables, absent_slots
 from raywarp.core.pipeline.worlds.watch import Watch, watched
 from raywarp.core.post import decals as decals_lib
@@ -58,6 +60,7 @@ from raywarp.core.post.grading import color, transform
 from raywarp.core.post.grading import lut as lut_lib
 from raywarp.core.post.sensor import effects as sensor_pass
 from raywarp.core.post.temporal import history as history_lib
+from raywarp.core.post.temporal.source_history import SourceHistory
 from raywarp.core.shade import gi as gi_lib
 from raywarp.core.shade.ao import contact
 from raywarp.core.shade.shadows import area as area_shadows
@@ -66,9 +69,11 @@ from raywarp.core.trace import frame_structs, queries
 from raywarp.core.trace.context import FrameContext, RendererTables, SoftwareScene
 from raywarp.core.trace.rays import camera as camera_lib
 from raywarp.core.trace.software_backend import SoftwareBackend
+from raywarp.scene.model.graph_inputs import refuse_graph_deformables
 from raywarp.scene.model.mesh_update import MeshPeak, MeshUpdate, materials_of
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.types import MeshId
+from raywarp.scene.model.unsupported import MATERIAL_SELECTORS, UnsupportedInputError
 from raywarp.settings import FloatOutput, NormalOutput, Outputs, RenderSettings
 from raywarp.settings.fields import RENDER_ORDERS, exposure_from_ev100
 from raywarp.settings.outputs import internal_sqrt_hdr
@@ -165,6 +170,20 @@ def _carry_textures(old: GpuScene, new: GpuScene) -> None:
     new.dynamic_textures = bank
 
 
+def _check_scene_inputs(scene: GpuScene, per_world: sharing.PerWorld | None) -> GeneratedPlan | None:
+  """Checks fixed inputs before allocating a renderer or replacing an existing one."""
+  flex = scene.deformables
+  flex_materials = host_copy(flex.material).tolist() if flex.has_material else []
+  dynamic = {*(per_world.fields() if per_world is not None else ()), *scene.binding.slots(None)}
+  selects_material = bool(MATERIAL_SELECTORS & dynamic)
+  scene.material_use.check(dynamic=dynamic, deformables=flex_materials)
+  refuse_graph_deformables(scene.material_use, flex_materials)
+  source_frames.refuse_merged(scene, selects_material=selects_material)
+  generated = GeneratedPlan.of(scene, per_world, dynamic)
+  source_frames.refuse_fixed(scene, per_world, selects_material=selects_material)
+  return generated
+
+
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class _KeptState:
   """What `Renderer.register_mesh` carries over to the renderer built again (host copies).
@@ -174,6 +193,9 @@ class _KeptState:
     camera_pose: the free cameras' poses (None: no free camera).
     overrides: declared per-world field -> its table.
     outputs: the output arrays (bound again).
+    masks: declared per-world column field ("instance.visible", "instance.ray_visibility",
+      "instance.object_to_baked", "instance.object_to_baked_offset") -> (each instance's column,
+      -1: none; the table).
   """
 
   geometry: list[MeshUpdate]
@@ -181,6 +203,7 @@ class _KeptState:
   camera_pose: np.ndarray | None
   overrides: dict[str, np.ndarray]
   outputs: dict[str, AnyDeviceArray]
+  masks: dict[str, tuple[np.ndarray, np.ndarray]]
 
 
 class Renderer[S](RendererControls[S]):
@@ -258,7 +281,11 @@ class Renderer[S](RendererControls[S]):
       UnsupportedInputError: for an input the core does not render, active on a material an
         instance or a deformable can show: the instances' own, or any material when `per_world` or
         the binding chooses materials, with the gates their tables can switch on
-        (`scene.model.unsupported`). Before any allocation or compile.
+        (`scene.model.unsupported`), or a deformable's material with a shader graph
+        (`graph_inputs.refuse_graph_deformables`), or a Generated reader whose mesh cannot supply
+        source coordinates (`gpu_scene.generated.GeneratedPlan`). Also where a selectable material
+        needs a source transform discarded by static merging or an inverse of a source map that
+        cannot be recovered. Before any allocation or compile.
     """
     if not isinstance(scene, GpuScene):
       hint = ": upload it first (rw.upload(scene))" if isinstance(scene, Scene) else ""
@@ -278,11 +305,7 @@ class Renderer[S](RendererControls[S]):
       raise TypeError(f"settings must be a RenderSettings, got {type(settings).__name__}")
     if per_world is not None and not isinstance(per_world, sharing.PerWorld):
       raise TypeError(f"per_world must be a PerWorld, got {type(per_world).__name__}")
-    flex = scene.deformables
-    scene.material_use.check(
-      dynamic={*(per_world.fields() if per_world is not None else ()), *scene.binding.slots(None)},
-      deformables=host_copy(flex.material).tolist() if flex.has_material else (),
-    )
+    generated = _check_scene_inputs(scene, per_world)
     self.scene = scene
     self.device = wp.get_device(scene.device)
     self.nworld = nworld
@@ -305,6 +328,7 @@ class Renderer[S](RendererControls[S]):
     self._first_image_checked = False  # `first_image.check` ran (the first render outside a capture)
     self._baked = Baked()
     self._history: history_lib.History | None = None
+    self._source_history: SourceHistory | None = None
     self._imaging: deferred.Imaging | None = None
     self._exposure_locked = False
     self._exposure_locked_gen = -1
@@ -394,9 +418,13 @@ class Renderer[S](RendererControls[S]):
           instance_mesh=np.asarray(host_copy(scene.tables["instance.mesh"])).reshape(-1)[: scene.ninstance],
           budget=dynamic_mesh_budget_bytes,
           peak=dynamic_mesh_peak,
+          generated=generated,
         )
         rot = np.asarray(scene.init_pose.rot, np.float64).reshape(-1, 3, 3)
         self._writable.bind_ray_floor(self._tables.ray_floor, np.cbrt(np.abs(np.linalg.det(rot))))
+        self._tables.generated = self._writable.generated
+      elif generated is not None:
+        self._tables.generated = GeneratedPool(generated, self.device)
       self._configure()
       self._declare_per_world()
       self._start_compiles()
@@ -459,9 +487,13 @@ class Renderer[S](RendererControls[S]):
     """The renderer (`close` on exit)."""
     return self
 
-  def __exit__(self, *_: object) -> None:
-    """Closes the renderer (`close`)."""
-    self.close()
+  def __exit__(self, exc_type: object, *_: object) -> None:
+    """Closes the renderer without masking an exception already being propagated."""
+    try:
+      self.close()
+    except UnsupportedInputError:
+      if exc_type is None:
+        raise
 
   def _setup(self, output_arrays: Mapping[str, AnyDeviceArray] | None, per_world: sharing.PerWorld | None) -> None:
     """The device tables of the constructor: cameras, outputs, layout, pose buffers, validation."""
@@ -481,12 +513,15 @@ class Renderer[S](RendererControls[S]):
       slots={**scene.tables, **binding_slots},
       optics=switched_instances(scene, self.per_world_fields, alpha=alpha),
     )
+    self._source_gi_fields = source_gi_fields(scene, layout, self.per_world_fields)
+    self._has_per_world_gi |= bool(self._source_gi_fields)
     if per_world is not None and per_world.mesh:
       scene.meshes.use_all()  # per-world meshes may show any mesh: every mesh gets its BLAS
     self._tables = RendererTables.build(scene, layout, self.nworld)  # (its `mesh_used` after use_all)
     if scene.surface_ext is not None:
       self._tables.surface_ext = scene.surface_ext
     self._active = ActiveWorlds(self.nworld, self._tables.world_skip)
+    self._active_reenable: wp.array[bool, [int]] | None = None
     self._emission_varies = bake_keys.emission_varies(scene, self.per_world_fields)
     self._seed = wp.zeros(1, dtype=wp.int32, device=self.device)
     self._seed_value = 0
@@ -507,6 +542,10 @@ class Renderer[S](RendererControls[S]):
       nworld=self.nworld, nlight=scene.source_lights, ninstance=scene.ninstance, nmaterial=scene.nmaterial, device=self.device
     )
     self._watch = Watch(scene, layout, self._names, watched(scene, layout, binding_slots, self.per_world_fields))
+    source_check = SourceValidator.of(scene, layout, per_world, self.nworld)
+    self._watch.validator.source = self._tables.source_check = source_check
+    if source_check is not None:
+      self._tables.launch_worlds = source_check.all_worlds
 
   @staticmethod
   def _compute_cut_dist(scene: GpuScene) -> float:
@@ -623,6 +662,7 @@ class Renderer[S](RendererControls[S]):
     if new == old:
       return  # nothing changed: no reconfiguration (captured graphs stay valid)
     new.check()
+    self._drain_source_frames()
     if self._try_inplace_scalar_update(old, new):
       return
     if new.lighting.emissive_lights != old.lighting.emissive_lights:
@@ -767,8 +807,14 @@ class Renderer[S](RendererControls[S]):
     self._backend.prepare(self.context())  # after the background compiles
     if not self.features.gi:
       return
+    if not device_caps(self.device).capturing():
+      self.poll_transport()
+      source = self._watch.validator.source
+      if source is not None:
+        source.submission_stream()
     self._device_writes(sim)
     frame = self._frame(sim)
+    self._check_source_frames(frame, None, probes=True)
     self._pack_lights(frame)
     ctx = self.context()
     self._backend.refit(ctx, frame)  # the probes' rays meet the frame's poses
@@ -938,6 +984,7 @@ class Renderer[S](RendererControls[S]):
       # Per-world optics (`worlds/optics.py`): written every frame, `shadows.translucent` applied.
       self._tables.shadow_transmit, self._tables.optics, self._tables.twosided = optics.shadow, optics.optics, optics.twosided
     self._configure_history()
+    self._configure_source_history()
     if not self.features.gi and self._baked.gi is not None:
       self._baked.drop_probes(gi_lib.Reason.SETTINGS)
       self._baked.generation += 1
@@ -994,6 +1041,7 @@ class Renderer[S](RendererControls[S]):
     self._tables.grading.configure(self.settings, per_world=has_look_per_world)
     if not self._deferred_active():
       self._imaging = self._proxies = self._handoff = None
+      self._refresh_round()
       return
     if self._imaging is None:
       self._imaging = deferred.Imaging(self.device, self.nworld, list(self._rig.sizes))
@@ -1031,6 +1079,7 @@ class Renderer[S](RendererControls[S]):
       if self._proxies is None or self._proxies_sizes != ao_sizes:
         self._proxies = contact.ProxySet(self.scene, self.layout, self.nworld, ao_sizes)
         self._proxies_sizes = ao_sizes
+    self._refresh_round()
 
   def _configure_lut(self) -> None:
     """Syncs `settings.grading.lut`, `lut_strength`, and `lut_input_space` into the persistent
@@ -1222,6 +1271,24 @@ class Renderer[S](RendererControls[S]):
       tsr=tsr,
     )
 
+  def _configure_source_history(self) -> None:
+    """A source-map snapshot is needed only while a color pass accumulates samples."""
+    h = self._history
+    if h is None or self._taa is self._tsr is self._svgf is None:
+      self._source_history = None
+    elif self._source_history is None:
+      self._source_history = SourceHistory.of(self.scene, self.layout, self.nworld, self.per_world_fields)
+    if h is not None:
+      source = self._source_history
+      h.struct.reset_color = None if source is None else source.snapshot.reset
+
+  def _check_source_history(self, frame: Frame) -> None:
+    """Compares source maps before resolving this frame, without resetting poses or jitter."""
+    source = self._source_history
+    if source is not None:
+      tables = self._tables
+      source.update(frame, tables.visible_slot, tables.pose_slot, tables.world_skip)
+
   def reset_history(self, worlds: wp.array[bool, [int]] | None = None) -> None:
     """Restarts the temporal history of the masked worlds (bool (nworld,) array; None: all).
 
@@ -1269,12 +1336,15 @@ class Renderer[S](RendererControls[S]):
       raise RuntimeError("update_meshes: call it before render, outside a graph capture")
     frame = arguments.check_int("frame", frame, low=-(2**62))
     sample = arguments.check_int("sample", sample, low=0)
-    relaid, dirty = self._writable.update(updates, frame=frame, sample=sample)
+    self.poll_transport()
+    before_relayout = self._drain_source_frames if self._watch.validator.source is not None else None
+    relaid, dirty = self._writable.update(updates, frame=frame, sample=sample, before_relayout=before_relayout)
     if relaid:
       # The pools were allocated again: the BLAS tables and every struct and graph reading them.
       self._changed()
       self._bind_tangents()
       self._backend.configure(self.context())
+    self._refresh_round()
     follows = sample == 0 and self._mesh_frame is not None and frame == self._mesh_frame + 1
     if sample == 0:
       self._mesh_frame = frame
@@ -1292,13 +1362,17 @@ class Renderer[S](RendererControls[S]):
 
     The renderer is built again over the scene uploaded again with the asset (`GpuScene.source`):
     after the enqueued frames end, it keeps the writable meshes' geometry, the free camera poses,
-    the declared per-world columns, the settings, the output arrays and the scene's textures (its
-    dynamic texture bank, attached to the new scene); its graphs are recorded again and its
-    temporal history restarts. `self.scene` is the new scene.
+    the declared per-world columns (each follows its instance; new instances start at their
+    defaults), the settings, the output arrays and the scene's textures (its dynamic texture bank,
+    attached to the new scene); its graphs are recorded
+    again and its temporal history restarts. `self.scene` is the new scene.
 
     Raises:
       ValueError: for a scene without writable meshes (none to add to), an asset declared
-        already, a material row beyond the scene's or an invalid update.
+        already, a material row beyond the scene's, an invalid update or a combined scene that
+        exceeds the writable budget or peak.
+      UnsupportedInputError: for a fixed input the new instances cannot shade. The existing
+        renderer and its tables are not replaced.
       RuntimeError: after `close` or inside a graph capture.
     """
     self._check_open("register_mesh")
@@ -1315,6 +1389,7 @@ class Renderer[S](RendererControls[S]):
     source = self.scene.source
     host, ids = writable_upload.append_asset(source.scene, initial, materials=rows, owner=int(owner), xform=matrix[:3])
     wp.synchronize_device(self.device)
+    self.poll_transport()
     kept = self._kept_state()
     construction = {
       **self._construction,
@@ -1325,12 +1400,19 @@ class Renderer[S](RendererControls[S]):
       "dynamic_mesh_peak": self._mesh_peak,
     }
     frame = self._mesh_frame
-    self.close()
     old = self.scene
     scene = upload_lib.upload(host, self.device, binding=source.binding, options=source.options)  # type: ignore[arg-type]
+    generated = _check_scene_inputs(scene, self._per_world_decl)
+    check_append_budget(scene.meshes, kept.geometry, self._mesh_budget, self._mesh_peak, generated)
+    old_first, new_first = old._first_merged_instance, scene._first_merged_instance  # noqa: SLF001
+    instances = np.arange(old.ninstance)
+    if old_first is not None and new_first is not None:
+      # Merged rows follow the unmerged rows, including the newly appended writable sub-slots.
+      instances[old_first:] += new_first - old_first
+    self.close()
     _carry_textures(old, scene)
     Renderer.__init__(self, scene, **construction)  # type: ignore[arg-type]
-    self._restore_state(kept)
+    self._restore_state(kept, instances)
     self._mesh_frame = frame
     return {m: MeshId(i) for m, i in ids.items()}
 
@@ -1348,24 +1430,48 @@ class Renderer[S](RendererControls[S]):
       camera_pose=host_copy(self._rig.free_pose) if self._rig.free_pose is not None else None,
       overrides={field: host_copy(table) for field, table in self._per_world.overrides.items()},
       outputs=outputs,
+      masks={field: (slot, host_copy(table)) for field, slot, table in self._mask_tables() if table is not None},
     )
 
-  def _restore_state(self, kept: _KeptState) -> None:
-    """Writes back what `_kept_state` kept (the per-world columns of new instances: as declared)."""
+  def _mask_tables(self) -> list[tuple[str, np.ndarray, AnyDeviceArray | None]]:
+    """The per-world columns of declared instances: (field, each instance's column, the table;
+    None: not declared)."""
+    t, layout = self._per_world, self.layout
+    return [
+      ("instance.visible", np.asarray(layout.visible_slot), t.visible),
+      ("instance.ray_visibility", np.asarray(layout.ray_visibility_slot), t.ray_visibility),
+      ("instance.object_to_baked", np.asarray(layout.object_to_baked_slot), t.object_to_baked),
+      ("instance.object_to_baked_offset", np.asarray(layout.object_to_baked_slot), t.object_to_baked_offset),
+    ]
+
+  def _restore_state(self, kept: _KeptState, instances: np.ndarray) -> None:
+    """Restores each old instance's values to its new row. New instances keep their defaults."""
     if self._writable is None:
       raise RuntimeError("_restore_state: the scene has no writable meshes")
-    self._writable.update(kept.geometry, frame=0, sample=0)
-    self._writable.version = kept.version + 1
+    self._writable.restore(kept.geometry, kept.version)
+    self._refresh_round()
     if kept.camera_pose is not None and self._rig.free_pose is not None:
       self._rig.free_pose.assign(kept.camera_pose)
     for field, values in kept.overrides.items():
       table = self._per_world.overrides.get(field)
       if table is None:
         continue
-      new = host_copy(table)
-      n = min(new.shape[-1], values.shape[-1])
-      new[..., :n] = values[..., :n]
-      table.assign(new)
+      if field.startswith("instance."):
+        new = host_copy(table)
+        new[:, instances] = values[:, : len(instances)]
+        table.assign(new)
+      else:
+        table.assign(values)
+    for field, slot, table in self._mask_tables():
+      if table is None or field not in kept.masks:
+        continue
+      old_slot, values = kept.masks[field]
+      new_slot = slot[instances]
+      both = (old_slot >= 0) & (new_slot >= 0)
+      if both.any():
+        new = host_copy(table)
+        new[:, new_slot[both]] = values[:, old_slot[both]]
+        table.assign(new)
     self.reset_history()
 
   def mesh_manifest(self) -> Manifest:
@@ -1387,6 +1493,16 @@ class Renderer[S](RendererControls[S]):
       tangents = self._writable.bind_tangents(layers[1])
       if tangents is not layers[1]:
         self._tables.layers = (layers[0], tangents, layers[2])
+
+  def _refresh_round(self) -> None:
+    """Keeps the contact AO's round flags of the writable meshes' rows (`ProxySet.refresh_meshes`),
+    outside a graph; without a proxy set they log no shape changes."""
+    if self._writable is None:
+      return
+    if self._proxies is None:
+      self._writable.stop_shapes()
+    else:
+      self._proxies.refresh_meshes(self._writable)
 
   def _upload_reset_mask(self, host_mask: np.ndarray[[int], np.dtype[np.bool_]]) -> wp.array[bool, [int]]:
     """Uploads a host `(nworld,)` bool mask into the reusable device reset mask buffer."""
@@ -1643,6 +1759,39 @@ class Renderer[S](RendererControls[S]):
       emission_varies=self._emission_varies,
       view_exposure=self._imaging.auto.view if self._imaging is not None and self._imaging.auto is not None else None,
       static_poses=self._frame_static_poses,
+      per_world_alpha=self._per_world_decl is not None and self._per_world_decl.alpha,
+      source_gi_fields=self._source_gi_fields,
+    )
+
+  def poll_transport(self) -> None:
+    """Checks for a rejected device submission outside graph capture. After the caller's wait
+    for a render or replay, call this before publishing any of its outputs, including the last
+    frame. A zero notification before that wait does not mean the submission succeeded.
+    """
+    source = self._watch.validator.source
+    if source is not None:
+      source.poll()
+
+  def _drain_source_frames(self) -> None:
+    """Checks pending validation before replacing storage or settings."""
+    source = self._watch.validator.source
+    if source is not None and not device_caps(self.device).capturing():
+      source.drain()
+      source.poll()
+
+  def _check_source_frames(self, frame: Frame, resumed: wp.array | None, *, probes: bool = False) -> None:
+    """Checks live source maps after device writes, before the frame can shade or accumulate."""
+    tables = self._tables
+    source = tables.source_check
+    if source is None:
+      return
+    if source.stream is None:
+      source.submission_stream()
+    source.enqueue(
+      frame, frame_structs.graph_tables(self.context(), frame), tables.visible_slot, tables.pose_slot,
+      tables.world_skip, tables.launch_worlds,
+      listed=None if probes or self.features.gi else self._active.listed,
+      resumed=resumed,
     )
 
   def render(
@@ -1683,9 +1832,11 @@ class Renderer[S](RendererControls[S]):
         the next validated render raise (`tuning.validate_every`).
 
     Returns:
-      `outputs`.
+      `outputs`. CUDA outputs remain pending until the caller waits for the stream and calls
+      `poll_transport`; don't publish them before that check.
 
     Raises:
+      UnsupportedInputError: a consumed source-object frame cannot be inverted.
       ValueError: when sim's world count differs from the renderer's, for a seed outside the
         32-bit range (it would wrap: two seeds, one image), an `active` array of another dtype,
         shape or device, or for an error the previous frame's validation found
@@ -1716,7 +1867,10 @@ class Renderer[S](RendererControls[S]):
       self._renders += 1  # a recorded frame counts at its replays (`graph.RenderGraph.launch`)
     if not self._first_image_checked and not capturing and active is None:
       self._first_image_checked = True
-      first_image.check(self.outputs, self.nworld)
+      if self._watch.validator.source is None:
+        first_image.check(self.outputs, self.nworld)
+      else:
+        first_image.check(self.outputs, self.nworld, after_read=self.poll_transport)
     return self.outputs
 
   def profile(
@@ -1796,7 +1950,9 @@ class Renderer[S](RendererControls[S]):
     before = a.skip
     if not a.use(active):
       return
-    self._tables.world_skip, self._tables.launch_worlds = a.skip, a.units
+    source = self._tables.source_check
+    self._tables.world_skip = a.skip
+    self._tables.launch_worlds = source.all_worlds if active is None and source is not None else a.units
     self._watch.validator.set_world_ids(a.invalid if active is not None else None)
     if active is not None and self._exposure_locked:
       self._exposure_locked = False
@@ -1809,12 +1965,23 @@ class Renderer[S](RendererControls[S]):
       if not device_caps(self.device).capturing():
         bad = int(host_copy(a.invalid)[0])
       a.invalid.zero_()
-      self._reset_worlds(before)
+      if source is None:
+        self._reset_worlds(before)
+      else:
+        self._active_reenable = before
       if bad:
         raise ValueError(
           "render(active=...) ids must be distinct world ids in [0, nworld) or -1 (a hole); "
           "an invalid or repeated id is not rendered meanwhile"
         )
+
+  def _update_active_worlds(self) -> wp.array[bool, [int]] | None:
+    if self._active.ids is not None:
+      self._active.update()
+      return self._active.resumed
+    resuming = self._active_reenable
+    self._active_reenable = None
+    return resuming
 
   def eager_frame(self, sim: S | None, seed: wp.array[wp.int32, [1]], *, polled: bool) -> None:
     """Enqueues the frame's work (recorded when the device's stream is capturing); `polled`: the
@@ -1828,12 +1995,13 @@ class Renderer[S](RendererControls[S]):
     backend.prepare(self.context())
     if not polled and not device_caps(self.device).capturing():
       self._before_replay(sim)
-    if self._active.ids is not None:
-      self._active.update()
-      self._reset_worlds(self._active.resumed)
+    resumed = self._update_active_worlds()
     self._device_writes(sim)
     slots = self._scene_slots(sim)
     frame = self._per_world.frame(slots, absent=self._absent, env_lit=self.features.env_lit)
+    self._check_source_frames(frame, resumed)
+    if resumed is not None:
+      self._reset_worlds(resumed)
     self._pack_lights(frame)
     look = {name: self._per_world.renderer_field(name) for name in transform.PER_WORLD_FIELDS}
     self._tables.grading.prepare(look, worlds=self._tables.launch_worlds)
@@ -1847,6 +2015,7 @@ class Renderer[S](RendererControls[S]):
     )
     history = self._history
     if history is not None:
+      self._check_source_history(frame)
       auto = self._imaging.auto if self._imaging is not None else None
       history.begin(
         frame,
@@ -1895,6 +2064,8 @@ class Renderer[S](RendererControls[S]):
     recompiling any kernels."""
     self._check_open(call)
     self._check_sim(sim)
+    if not device_caps(self.device).capturing():
+      self.poll_transport()
     self._backend.prepare(self.context())
     self._device_writes(sim)
     slots = self._scene_slots(sim)
@@ -1976,7 +2147,8 @@ class Renderer[S](RendererControls[S]):
     """Per pixel of camera `camera` in world `world`, the nearest geometry the camera sees, as the
     caller names it: one ray through each pixel centre (no jitter, depth of field or rolling
     shutter), both faces hit, no alpha test, the hidden instances and those unseen by the camera
-    (`InstanceFlags` without `PRIMARY_VISIBLE`) passed, the hits beyond `max_dist` from the eye
+    (`InstanceFlags` without `PRIMARY_VISIBLE`, or the world's "instance.ray_visibility" without
+    `RayVisibility.CAMERA`) passed, the hits beyond `max_dist` from the eye
     ignored. The frame's geometry is refit first; no image is rendered and the sampling state is
     unchanged.
 
@@ -3029,7 +3201,11 @@ class Renderer[S](RendererControls[S]):
   def _before_replay(self, sim: S | None) -> None:
     """The host work of a frame a graph cannot replay: the validation word's poll, the binding's
     host staging (`Binding.stage`) and the GI groups' overflow (a world's inputs matching no baked
-    group: graphs become stale, the next eager frame re-bakes). Never synchronises the device."""
+    group: graphs become stale, the next eager frame re-bakes). Waits only on a source error."""
+    self.poll_transport()
+    source = self._watch.validator.source
+    if source is not None:
+      source.submission_stream()
     self._sync_exposure_lock()
     self._poll_validation(sim)
     self.scene.binding.stage(sim)
@@ -3105,6 +3281,7 @@ class Renderer[S](RendererControls[S]):
         nworld=self.nworld,
         per_world_fields=self.per_world_fields,
         gi_basis=self.settings.gi.basis,
+        source_maps=bool(self._source_gi_fields),
       ):
         pre_changed = True
     if pre_changed:
@@ -3113,6 +3290,7 @@ class Renderer[S](RendererControls[S]):
     def before_record() -> None:
       """External storage owned and fingerprinted after warmup, before recording can refer to it."""
       nonlocal owners, recorded
+      self.poll_transport()
       if self._capture_reset_seen and getattr(self, "_exposure_locked", False):
         self._exposure_locked = False
         self._sync_skip_display()
@@ -3141,6 +3319,15 @@ class Renderer[S](RendererControls[S]):
     self._closed = True
     if self.device.is_cuda:
       wp.synchronize_device(self.device)
+    try:
+      source = self._watch.validator.source
+      if source is not None:
+        source.poll(repeat=False)
+    finally:
+      self._release()
+
+  def _release(self) -> None:
+    """Releases the drained device state even when the last submission failed."""
     if self._writable is not None:
       self._writable.close()
     self._changed()
@@ -3183,6 +3370,7 @@ class Renderer[S](RendererControls[S]):
     self._area = None
     self._lut = None
     self._history = None
+    self._source_history = None
     self._cached_static_arrays = None
     self._cached_sim_arrays.clear()
     self._closed_semantic_labels = self._tables.semantics.labels if self._tables is not None else ()

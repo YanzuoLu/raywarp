@@ -41,6 +41,7 @@ from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.shade import gi as gi_lib
 from raywarp.core.shade.gi import basis as gi_basis
+from raywarp.core.shade.gi import camera_watch
 from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.shade.gi import groups as gi_groups
 from raywarp.core.shade.gi import slots as gi_slots
@@ -51,6 +52,7 @@ from raywarp.core.shade.lights import pack
 from raywarp.core.trace import frame_structs
 from raywarp.core.trace.accel import deformable_bvh
 from raywarp.scene.images.colorspace import REC709_Y
+from raywarp.scene.model.unsupported import MATERIAL_SELECTORS
 from raywarp.settings.fields import exposure_from_ev100
 
 if TYPE_CHECKING:
@@ -59,6 +61,7 @@ if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray, AnyHostArray
   from raywarp.core.kernels.abi import rays as trace
   from raywarp.core.kernels.abi.structs import EnvironmentArrays
+  from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
   from raywarp.core.pipeline.worlds.sharing import Layout
   from raywarp.core.shade.gi.volume import Point
   from raywarp.core.shade.lights.punctual import Light, Lights
@@ -164,6 +167,10 @@ class Baked:
     # - `_static_gi_ok` / `_static_gi_state`: on static `nworld == 1` frozen GI with zero live
     #   shared GI inputs, skips redundant 2-launch `vol.groups.track()` on unchanged frames.
     self._probe_key_cache: tuple[int, object, object, tuple[object, ...]] | None = None
+    # - `_camera_level_cache`: `bake_keys.camera_dependence` under the same invalidation.
+    self._camera_level_cache: tuple[int, object, object, int] | None = None
+    # The render-camera snapshots of a volume whose probes read the camera (`_watch_camera`).
+    self.camera_watch: camera_watch.CameraWatch | None = None
     self._static_gi_ok: bool = False
     self._static_gi_state: tuple[int, object, object, int, Frame] | None = None
     self._last_spacing: float | None = None
@@ -184,11 +191,12 @@ class Baked:
     nworld: int,
     per_world_fields: frozenset[str],
     gi_basis: bool,
+    source_maps: bool = False,
   ) -> bool:
     """Prepares GI state for an explicit CUDA graph capture (`Renderer.capture`) so in-place
     `PerWorld` material/light mutations execute on device inside the graph instead of triggering
     group overflow (`StaleBinding`). Returns True if an existing static volume was dropped."""
-    has_gi_pw = any(gi_lib.gi_slot(name) for name in per_world_fields)
+    has_gi_pw = source_maps or any(gi_lib.gi_slot(name) for name in per_world_fields)
     if not has_gi_pw:
       return False
     if nworld > 1:
@@ -568,6 +576,62 @@ class Baked:
       gate=vol.groups.shared_gate,
     )
 
+  def _watch_camera(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, *, baked: bool) -> None:
+    """A volume whose probes read the render camera through node graphs
+    (`bake_keys.camera_dependence`): compares each world's render camera 0 with its snapshot on
+    the device (`camera_watch`) and, gated by the result, resets the volume and bakes it again as
+    a fresh bake would (`gi.bake_updates` updates, before this frame shades; its basis cubes too,
+    after the volume's bake, which reads its own cube as a fresh one does), then takes the frame's
+    cameras as the snapshot. `baked`: the volume was baked this frame (the snapshot only takes the
+    cameras)."""
+    vol = self.gi
+    level = self._camera_level(ctx) if vol is not None and self.schedule is not None else camera_watch.NONE
+    if level == camera_watch.NONE:
+      self.camera_watch = None
+      return
+    assert vol is not None
+    cams = ctx.camera_struct(frame)
+    nworld = cams.camera_pos.shape[0]
+    watch = self.camera_watch
+    if watch is None or watch.nworld != nworld:
+      watch = self.camera_watch = camera_watch.CameraWatch(nworld, vol.device)
+      baked = True  # a new snapshot: the volume holds this frame's (or a fresh) bake
+    if baked:
+      watch.commit(cams, force=True)
+      return
+    gate = watch.compare(cams, level)
+    geo = self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
+    self.grid_for(ctx, frame, backend)
+    inputs = self._probe_inputs(ctx, frame, geo, backend)
+    updates = ctx.settings.gi.bake_updates
+    vol.reset_irradiance(gate)
+    if vol.basis is not None:
+      vol.basis_lookup(gate, active=False)
+    vol.bake(inputs, inputs.lights(), updates, gate=gate)
+    if vol.basis is not None:
+      rays = backend.gi_tracer(ctx, frame)
+      assert rays is not None
+      colors = geo.instance_color
+      vol.basis.rebake(
+        vol,
+        self._inputs_of(self.current(ctx), frame, geo, None),
+        updates,
+        gate=gate,
+        trace_fn=rays.basis_tracer(source=frame, colors=colors),
+        bounce_fn=rays.basis_bouncer(source=frame, colors=colors) if rays.retraces_bounces else None,
+      )
+      vol.basis_lookup(gate, active=True)
+    watch.commit(cams)
+
+  def _camera_level(self, ctx: FrameContext) -> int:
+    """`bake_keys.camera_dependence(ctx)`, cached as `_cached_probe_key`."""
+    cached = self._camera_level_cache
+    if cached is not None and cached[0] == ctx.generation[0] and cached[1] is ctx.settings and cached[2] is ctx.effective:
+      return cached[3]
+    level = bake_keys.camera_dependence(ctx)
+    self._camera_level_cache = (ctx.generation[0], ctx.settings, ctx.effective, level)
+    return level
+
   def _cached_probe_key(self, ctx: FrameContext) -> tuple[object, ...]:
     """Caches `bake_keys.probe_key(ctx)` across unchanged frames (invalidates on any settings,
     effective-feature, or renderer generation change)."""
@@ -578,10 +642,17 @@ class Baked:
     self._probe_key_cache = (ctx.generation[0], ctx.settings, ctx.effective, key)
     return key
 
-  def probes(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, force: int = 0) -> None:  # noqa: C901, PLR0915 (GI probe dispatch & dynamic shared fast path)
+  def probes(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, force: int = 0) -> None:
     """The frame's probe work: the GI bake on the first frame, then GI's periodic updates
     (`force`: that many updates now, none on the bake's frame). A change of `probe_key` drops the
-    volume first (re-baked)."""
+    volume first (re-baked). A volume whose probes read the render camera through node graphs is
+    then baked again, cold, on the frame a world's render camera changes (`_watch_camera`)."""
+    vol, generation = self.gi, self.generation
+    self._probes(ctx, frame, backend, force)
+    self._watch_camera(ctx, frame, backend, baked=self.gi is not vol or self.generation != generation)
+
+  def _probes(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, force: int = 0) -> None:  # noqa: C901, PLR0915 (GI probe dispatch & dynamic shared fast path)
+    """`probes` without the camera's re-bake."""
     f = ctx.effective  # what to bake: the settings' (the kernels: `ctx.features`)
     if not f.gi and self.gi is None:
       return  # nothing baked, nothing to bake: no key to build (a per-frame host cost)
@@ -758,6 +829,7 @@ class Baked:
     # (one row with one world: `Renderer.per_world`). When Linear Basis GI is active, linear
     # light/env inputs are updated directly via basis weights without triggering a shared rebake.
     live = frozenset(name.replace(".", "_") for name in (*ctx.scene.binding.slots(None), *ctx.per_world_fields))
+    live = (live - gi_groups.DECLARED_INPUTS) | ctx.source_gi_fields
     if ctx.settings.gi.basis and not _has_nonlinear_gi_dr(ctx, frame):
       live = live - gi_slots.LINEAR_INPUTS
     see_host, see, walls_see = _see_through_split(ctx)
@@ -808,7 +880,7 @@ class Baked:
       live,
       skips,
       quantum=gi_groups.POSITION_QUANTUM * float(np.min(vol.spacing)),
-      ignore=gi_slots.LINEAR_INPUTS if basis_linear_only else frozenset(),
+      ignore=skips.ignore_source | (gi_slots.LINEAR_INPUTS if basis_linear_only else frozenset()),
     )
     groups.snapshot_dynamic(ctx.tables.light_pack.lights, ctx.scene.nlight, frame.env_intensity, frame.env_yaw)
     self._basis_ticks = 0
@@ -821,7 +893,10 @@ class Baked:
     elif geo is not None:  # always: probed above without a stored bake
       shared = self._authored_geometry(ctx, source) if relit else geo
       self.schedule.bake(self._inputs_of(self.current(ctx), source, shared, rays))
-      bake_cache.save(key, vol.state())
+      state = vol.state()
+      if ctx.tables.source_check is not None:
+        ctx.tables.source_check.poll()
+      bake_cache.save(key, state)
     nonlinear = _has_nonlinear_gi_dr(ctx, frame)
     basis_on = ctx.settings.gi.basis and not (relit and nonlinear)
     if basis_on:
@@ -843,6 +918,8 @@ class Baked:
         env_intensity=source.env_intensity,
         trace_fn=basis_tracer_fn(source=source, colors=basis_geo.instance_color),
         all_lights=ctx.tables.light_pack.lights,
+        bounce_fn=rays.basis_bouncer(source=source, colors=basis_geo.instance_color) if rays.retraces_bounces else None,
+        keep=self._camera_level(ctx) != camera_watch.NONE,
       )
       basis_vol.update_weights(ctx.tables.light_pack.lights, frame.env_intensity)
     elif relit and digests is not None:
@@ -889,8 +966,15 @@ class Baked:
         self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
         if rays is not None and hasattr(rays, "prepare"):
           rays.prepare(vol.chunk * vol.nprobe * vol.rays)
-    elif ctx.settings.gi.update_every <= 0:
+    elif ctx.settings.gi.update_every <= 0 and self._camera_level(ctx) == camera_watch.NONE:
       vol.release()
+    elif self._camera_level(ctx) != camera_watch.NONE:
+      # Probes reading the render camera: re-baked in place, gated (`_watch_camera`).
+      if geo is None:
+        self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
+      vol.prepare_rebake()
+      if rays is not None and hasattr(rays, "prepare"):
+        rays.prepare(vol.chunk * vol.nprobe * vol.rays)
     elif geo is None:
       # Restored from disk cache with periodic GI updates enabled: prepare the probe geometry /
       # BVH, staging/ray buffers, and Wavefront OptiX pipeline eagerly on frame 0 so frame 1
@@ -941,6 +1025,7 @@ class Baked:
       current,
       lambda: frame_structs.probe_environment(now, frame),
       rays=hardware,
+      retrace=rays is not None and rays.retraces_bounces,
     )
 
   def _current_lights(self, now: FrameContext):
@@ -987,7 +1072,7 @@ class Baked:
     their history or world 0's randomisation), else world 0's rows at the first GI bake
     (`_authored`: a table first seen now is taken from this frame)."""
     rows: dict[str, AnyDeviceArray] = {}
-    for name, table in gi_lib.per_world_inputs(frame):
+    for name, table in _per_world_inputs(ctx, frame):
       kept = self._authored.get(name)
       if kept is None or kept.shape[1:] != table.shape[1:] or kept.dtype != table.dtype:
         scene_table = bind.slot(ctx.scene.tables, _SLOT_OF.get(name, ""))
@@ -1016,6 +1101,7 @@ class Baked:
         self._probe_lights(ctx).mask,
         wp.zeros(0, dtype=wp.int32, device=dev),
         motion_mask,
+        ignore_source=gi_groups.DECLARED_INPUTS - ctx.source_gi_fields,
       )
     return hidden
 
@@ -1224,8 +1310,9 @@ def _dynamic(layout: Layout) -> np.ndarray[[int], np.dtype[np.bool_]]:
   """(ninstance,) the instances the binding moves or `PerWorld` declares (pose, size, mesh,
   visibility)."""
   out = np.asarray(layout.dynamic, bool).copy()
-  for mask in layout.groups.values():
-    out |= np.asarray(mask, bool)
+  for group, mask in layout.groups.items():
+    if group != "object_to_baked":  # A and b change shading, not the occluding geometry.
+      out |= np.asarray(mask, bool)
   return out
 
 
@@ -1258,12 +1345,45 @@ def _probe_box(lo: Point, hi: Point, spacing: float) -> tuple[Point, Point]:
   return np.where(short, centre - half, lo), np.where(short, centre + half, hi)
 
 
+def source_gi_fields(scene: GpuScene, layout: Layout, fields: frozenset[str]) -> frozenset[str]:
+  """The live compact source maps consumed by probe geometry, independent of ordinary material
+  overrides. A direction only uses A; coordinates use both A and b.
+  """
+  if scene.graph is None or not layout.nbaked:
+    return frozenset()
+  candidates = np.asarray(scene.rendered, np.int64)
+  shows = (layout.object_to_baked_slot[candidates] >= 0) & ~_dynamic(layout)[candidates]
+  candidates = candidates[shows]
+  if not len(candidates):
+    return frozenset()
+  graph = scene.graph.program
+  dynamic = fields | scene.binding.slots(None).keys()
+  shown = (
+    range(graph.nmaterial) if MATERIAL_SELECTORS & dynamic else set(scene.material_use.instance_material[candidates].tolist())
+  )
+  reads_frame = False
+  for root in shown:
+    if 0 <= root < graph.nmaterial:
+      if graph.source_inverse_ops(root):
+        return gi_groups.DECLARED_INPUTS
+      reads_frame |= graph.reads_source_frame(root)
+  return frozenset({"instance_object_to_baked"}) if reads_frame else frozenset()
+
+
+def _per_world_inputs(ctx: FrameContext, frame: Frame) -> list[tuple[str, AnyDeviceArray]]:
+  """The probe radiance inputs, excluding declared compact maps without a reader."""
+  ignore = gi_groups.DECLARED_INPUTS - ctx.source_gi_fields
+  return [(name, value) for name, value in gi_lib.per_world_inputs(frame) if name not in ignore]
+
+
 def _has_nonlinear_gi_dr(ctx: FrameContext, frame: Frame) -> bool:
   """Whether any non-linear GI input (materials, geometry colors, light positions/shapes,
   environment map/yaw) varies across worlds beyond linear light color/strength/active and
   `env.intensity`."""
   linear_slots = frozenset({"light.color", "light.strength", "light.active", "env.intensity"})
   linear_fields = frozenset({"light_color", "light_strength", "light_active", "env_intensity"})
+  if ctx.source_gi_fields:
+    return True
   for name in ctx.per_world_fields:
     if gi_lib.gi_slot(name) and name not in linear_slots:
       return True
@@ -1274,7 +1394,7 @@ def _has_nonlinear_gi_dr(ctx: FrameContext, frame: Frame) -> bool:
     and "light.dir" not in ctx.per_world_fields
   )
   skip_fields = linear_fields | (frozenset({"light_pos", "light_dir"}) if ignore_motion else frozenset())
-  return any(name not in skip_fields for name, _ in gi_lib.per_world_inputs(frame))
+  return any(name not in skip_fields for name, _ in _per_world_inputs(ctx, frame))
 
 
 def _allow_dynamic_shared(ctx: FrameContext) -> bool:
@@ -1288,8 +1408,8 @@ def _allow_dynamic_shared(ctx: FrameContext) -> bool:
 def gi_tracked(ctx: FrameContext, frame: Frame) -> bool:
   """Whether the worlds' GI radiance inputs can differ (`shade.gi.groups`): declared per world, or a
   table of the frame with more than one row (metadata only)."""
-  declared = any(gi_lib.gi_slot(name) for name in ctx.per_world_fields)
-  return ctx.nworld > 1 and (declared or bool(gi_lib.per_world_inputs(frame)))
+  declared = bool(ctx.source_gi_fields) or any(gi_lib.gi_slot(name) for name in ctx.per_world_fields)
+  return ctx.nworld > 1 and (declared or bool(_per_world_inputs(ctx, frame)))
 
 
 def _digests(

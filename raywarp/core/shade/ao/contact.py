@@ -8,12 +8,12 @@ shadow under environment or GI light. Those instances are exactly what this pass
 is a proxy, its local box (a mesh's box, a primitive's extents) or, for a sphere, the sphere,
 posed per world and camera every frame (`ProxySet.gather`, one small launch; a hidden instance
 has none). A round mesh (no vertex near its box's corners, `round_meshes`: a fruit, a toy, a
-bottle) gets the ellipsoid inscribed in its box, so that its occlusion is round, not the box's
-rectangle. Groups of 8 consecutive proxies (a body's parts, mostly) get the bounding sphere of
-their reach, and 16 x 16 pixel screen tiles list the groups whose sphere they may see (two more
-small launches): a pixel tests its tile's groups' spheres, then only the proxies of the groups it
-lies in. Static contacts stay
-the probes' and the environment's (no double darkening).
+bottle; a writable mesh as its last update left it, `ProxySet.refresh_meshes`) gets the ellipsoid
+inscribed in its box, so that its occlusion is round, not the box's rectangle. Groups of 8
+consecutive proxies (a body's parts, mostly) get the bounding sphere of their reach, and 16 x 16
+pixel screen tiles list the groups whose sphere they may see (two more small launches): a pixel
+tests its tile's groups' spheres, then only the proxies of the groups it lies in. Static contacts
+stay the probes' and the environment's (no double darkening).
 
 Per pixel, the view-space point and its normal come from the depth output (the normal from the
 depth's central differences, taking the smaller step on each axis so that it does not cross a
@@ -70,7 +70,8 @@ from raywarp.core.trace.rays import camera, primary
 
 if TYPE_CHECKING:
   from raywarp.core.pipeline.frame import Frame
-  from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
+  from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes, ShapeWork
+  from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene, Meshes
   from raywarp.core.pipeline.worlds.sharing import Layout
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "fast_math": True, "max_unroll": 4})
@@ -93,6 +94,15 @@ AMBIENT_LEVEL: Final = 0.25
 # height = diameter 0.24, any box-like mesh (a vertex at each corner) 0: the threshold sits between
 # boxes and the roundest prisms.
 ROUND_GAP: Final = 0.2
+# Vertices per block of the writable meshes' classification on the device (`ProxySet.
+# refresh_meshes`): a block keeps its vertices' nearest squared distance to each corner of their
+# copy's box (8 float64, 64 bytes), a copy the nearest over its blocks.
+ROUND_BLOCK: Final = 256
+_vec8d = wp.types.vector(length=8, dtype=wp.float64)
+# A copy's box as `round_meshes` takes it: centre, half extents, half diagonal (float64).
+_box7d = wp.types.vector(length=7, dtype=wp.float64)
+# `round_meshes`' float64 arithmetic as numpy does it: no fused multiply-add, no fast math.
+_EXACT: Final = {"enable_backward": False, "fast_math": False, "fuse_fp": False}
 # Proxy kinds: the occluder's form factor is a box's but for spheres and ellipsoids, and a point is
 # on the object within its true shape (`_inside`): a box, a sphere, a round prism along z
 # (capsules, cylinders: radius half / ROUND) or an ellipsoid (semi-axes half / ROUND; primitive
@@ -835,8 +845,11 @@ class ProxySet:
     self.proxies.ellipsoid_r = wp.zeros((nworld, ncam * n), dtype=float, device=device)
     self._kinds = wp.array(_kinds(types[ids]) if self.raw_count else pad, dtype=int, device=device)
     # Every mesh's roundness (a per-world mesh choice reads its own; host work only with proxies).
-    flags = round_meshes(scene.meshes.points) if self.raw_count else pad
+    # The writable meshes' rows are classified on the device (`refresh_meshes`).
+    flags = round_meshes(_static_points(scene.meshes)) if self.raw_count else pad
     self._round = wp.array(flags if len(flags) else pad, dtype=int, device=device)
+    self._writable: DynamicMeshes | None = None
+    self._writable_round: WritableRound | None = None
     self.proxies.kind = wp.zeros((nworld, ncam * n), dtype=int, device=device)
     self.proxies.count = self.count
     self.proxies.ngroup = ngroup = -(-n // GROUP)
@@ -890,6 +903,21 @@ class ProxySet:
     self._world_cols = wp.array(world_cols if self._nworld_inst else pad, dtype=int, device=device)
     self._reference = wp.zeros(nworld, dtype=wp.vec3, device=device)
     self._reach_limits = reach.scene_limits(scene.bound_radius, scene.init_pose.pos, types)
+
+  def refresh_meshes(self, writable: DynamicMeshes) -> None:
+    """Keeps `writable`'s rows of the round flags (`WritableRound`), on the current stream outside
+    a graph: the first call for `writable` classifies every copy with vertices, the next ones the
+    copies whose vertices it wrote since (`DynamicMeshes.take_shapes`). A set without proxies
+    reads none (`writable` then logs nothing)."""
+    if not self.raw_count:
+      writable.stop_shapes()
+      return
+    if self._writable is not writable:
+      work = writable.take_shapes(every=True)
+      self._writable, self._writable_round = writable, WritableRound(work, self._scene.device)
+    else:
+      work = writable.take_shapes()
+    self._writable_round.write(work, writable.meshes.vert, self._round)
 
   def gather(self, frame: Frame, camera_pos: wp.array2d[wp.vec3], camera_rot: wp.array2d[wp.mat33]) -> Proxies:
     """The frame's proxies in each camera's view space and their groups' spheres (tile binning runs
@@ -1030,6 +1058,60 @@ class ProxySet:
     return self.proxies
 
 
+@final
+class WritableRound:
+  """The round flags (`round_meshes`) of the writable meshes' rows, classified on the device from
+  each copy's vertices (`round_blocks_kernel`: `ROUND_BLOCK` per block, `round_flags_kernel`: per
+  copy, kept), a sub-slot's row taking its copy's class while it has triangles, 0 else
+  (`round_rows_kernel`). Its buffers hold every copy and sub-slot, and the blocks of the writable
+  vertex segments at once (the pools grow: again)."""
+
+  def __init__(self, work: ShapeWork, device: wp.Device) -> None:
+    """Buffers for the copies and sub-slots of `work` (`DynamicMeshes.take_shapes`)."""
+    self.device = device
+    self.flags = wp.zeros(max(work.ncopy, 1), dtype=int, device=device)
+    self._copies = wp.zeros(max(work.ncopy, 1), dtype=wp.vec4i, device=device)
+    self._boxes = wp.zeros(max(work.ncopy, 1), dtype=_box7d, device=device)
+    self._rows = wp.zeros(max(work.nslot, 1), dtype=wp.vec3i, device=device)
+    self._nearest = self._blocks(work)
+
+  def _blocks(self, work: ShapeWork) -> wp.array2d[wp.float64]:
+    """The blocks of every copy at once: those of the writable vertex segments, one partial each."""
+    return wp.zeros((-(-work.vertices // ROUND_BLOCK) + work.ncopy, 8), dtype=wp.float64, device=self.device)
+
+  def write(self, work: ShapeWork, vert: wp.array[wp.vec3], mesh_round: wp.array[int]) -> None:
+    """Classifies the copies of `work` from their vertices in `vert` and writes the rows of `work`
+    into `mesh_round`; nothing for none."""
+    if n := len(work.copies):
+      centre, half, norm, flat = _round_box(work.bounds[:, 0], work.bounds[:, 1])
+      count = np.where(flat, 0, work.count)  # flat or without vertices: 0
+      blocks = -(-count // ROUND_BLOCK)
+      if int(blocks.sum()) > self._nearest.shape[0]:
+        self._nearest = self._blocks(work)
+      _send(self._copies, np.stack([work.copies, work.vert, count, np.cumsum(blocks) - blocks], axis=1).astype(np.int32))
+      _send(self._boxes, np.concatenate([centre, half, norm[:, None]], axis=1))
+      if blocks.any():
+        wp.launch_tiled(
+          round_blocks_kernel,
+          dim=(n, int(blocks.max())),
+          inputs=[vert, self._copies, self._boxes],
+          outputs=[self._nearest],
+          block_dim=ROUND_BLOCK,
+          device=self.device,
+        )
+      wp.launch_tiled(
+        round_flags_kernel,
+        dim=(n,),
+        inputs=[self._copies, self._boxes, self._nearest, ROUND_GAP],
+        outputs=[self.flags],
+        block_dim=ROUND_BLOCK,
+        device=self.device,
+      )
+    if r := len(work.rows):
+      _send(self._rows, work.rows)
+      wp.launch(round_rows_kernel, dim=r, inputs=[self._rows, self.flags], outputs=[mesh_round], device=self.device)
+
+
 def round_meshes(points: list[np.ndarray]) -> np.ndarray:
   """(nmesh,) int32: 1 for a round mesh (`ROUND_GAP`: no vertex near its box's corners), 0 else
   (and for a mesh without vertices or a flat one)."""
@@ -1039,18 +1121,131 @@ def round_meshes(points: list[np.ndarray]) -> np.ndarray:
     p = np.asarray(pts, np.float64).reshape(-1, 3)
     if len(p) == 0:
       continue
-    lo, hi = p.min(axis=0), p.max(axis=0)
-    half = 0.5 * (hi - lo)
-    if np.any(half <= 1.0e-9 * max(float(half.max()), 1.0e-30)):
-      continue  # flat: a plane's box has no volume to be round in
-    unit = (p - 0.5 * (lo + hi)) / half  # in [-1, 1]^3
+    centre, half, norm_half, flat = _round_box(p.min(axis=0), p.max(axis=0))
+    if flat:
+      continue  # a plane's box has no volume to be round in
+    unit = (p - centre) / half  # in [-1, 1]^3
     nearest = np.full(8, np.inf)
     for a in range(0, len(unit), 1 << 16):
       d2 = (((unit[a : a + (1 << 16), None, :] - corners[None]) * half) ** 2).sum(axis=2)
       nearest = np.minimum(nearest, d2.min(axis=0))
-    norm_half = math.sqrt(float(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]))
     out[m] = int(np.sqrt(nearest).mean() / norm_half >= ROUND_GAP)
   return out
+
+
+def _round_box(lo: np.ndarray, hi: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+  """The box `round_meshes` takes of vertices of lowest and highest coordinates `lo`, `hi`
+  ((..., 3), as float64): its centre, half extents, half diagonal and whether it is flat."""
+  lo, hi = np.asarray(lo, np.float64), np.asarray(hi, np.float64)
+  half = 0.5 * (hi - lo)
+  flat = np.any(half <= 1.0e-9 * np.maximum(half.max(axis=-1), 1.0e-30)[..., None], axis=-1)
+  norm = np.sqrt(half[..., 0] * half[..., 0] + half[..., 1] * half[..., 1] + half[..., 2] * half[..., 2])
+  return 0.5 * (lo + hi), half, norm, flat
+
+
+def _static_points(meshes: Meshes) -> list[np.ndarray]:
+  """`meshes.points`, without vertices for the writable meshes' rows (`ProxySet.refresh_meshes`
+  classifies them)."""
+  if meshes.writable is None:
+    return meshes.points
+  rows = {row for asset in meshes.writable.assets for copy in asset.copies for row in copy.rows}
+  return [np.zeros((0, 3), np.float32) if m in rows else p for m, p in enumerate(meshes.points)]
+
+
+def _send(dest: wp.array, values: np.ndarray) -> None:
+  """Writes host `values` (rows of `dest`'s dtype) at the start of `dest`."""
+  wp.copy(dest, wp.array(np.ascontiguousarray(values), dtype=dest.dtype, device="cpu"), count=len(values))
+
+
+@wp.func
+def _corner(k: int) -> wp.vec3d:
+  """Corner k of the box [-1, 1]^3 (`round_meshes`' order: bit a of k sets axis a)."""
+  return wp.vec3d(wp.float64((k & 1) * 2 - 1), wp.float64((k >> 1 & 1) * 2 - 1), wp.float64((k >> 2 & 1) * 2 - 1))
+
+
+@wp.kernel(module="unique", module_options=_EXACT)
+def round_blocks_kernel(
+  # In:
+  vert: wp.array[wp.vec3],
+  copies: wp.array[wp.vec4i],
+  boxes: wp.array[_box7d],
+  # Out:
+  nearest: wp.array2d[wp.float64],
+) -> None:
+  """Block b of changed copy d (`copies`: its copy, first row in `vert`, vertex count (0: flat),
+  first block; `boxes`: `_round_box`): the nearest squared distance of its `ROUND_BLOCK` vertices
+  to each corner of the box (`round_meshes`' arithmetic), row first + b of `nearest`."""
+  d, b, lane = wp.tid()
+  copy = copies[d]
+  first = b * wp.static(ROUND_BLOCK)
+  if first >= copy[2]:
+    return
+  box = boxes[d]
+  centre = wp.vec3d(box[0], box[1], box[2])
+  half = wp.vec3d(box[3], box[4], box[5])
+  best = _vec8d(wp.float64(wp.inf))
+  end = wp.min(first + wp.static(ROUND_BLOCK), copy[2])
+  i = first + lane
+  while i < end:
+    unit = wp.cw_div(wp.vec3d(vert[copy[1] + i]) - centre, half)
+    for k in range(8):
+      t = wp.cw_mul(unit - _corner(k), half)
+      best[k] = wp.min(best[k], t[0] * t[0] + t[1] * t[1] + t[2] * t[2])
+    i += wp.block_dim()
+  for k in range(8):
+    low = wp.tile_min(wp.tile(best[k]))[0]
+    if lane == 0:
+      nearest[copy[3] + b, k] = low
+
+
+@wp.kernel(module="unique", module_options=_EXACT)
+def round_flags_kernel(
+  # In:
+  copies: wp.array[wp.vec4i],
+  boxes: wp.array[_box7d],
+  nearest: wp.array2d[wp.float64],
+  gap: wp.float64,
+  # Out:
+  flags: wp.array[int],
+) -> None:
+  """Changed copy d's class (`round_meshes`: the mean distance of the box's corners to their
+  nearest vertices over its half diagonal at least `gap`; 0 without vertices or flat: vertex
+  count 0) from its blocks' rows of `nearest` (`round_blocks_kernel`), in `flags` (per copy)."""
+  d, lane = wp.tid()
+  copy = copies[d]
+  if copy[2] == 0:
+    if lane == 0:
+      flags[copy[0]] = 0
+    return
+  blocks = (copy[2] + wp.static(ROUND_BLOCK - 1)) // wp.static(ROUND_BLOCK)
+  best = _vec8d(wp.float64(wp.inf))
+  j = lane
+  while j < blocks:
+    for k in range(8):
+      best[k] = wp.min(best[k], nearest[copy[3] + j, k])
+    j += wp.block_dim()
+  dist = _vec8d()
+  for k in range(8):
+    dist[k] = wp.sqrt(wp.tile_min(wp.tile(best[k]))[0])
+  if lane == 0:
+    # numpy's pairwise order of the mean of eight
+    mean = ((dist[0] + dist[1]) + (dist[2] + dist[3])) + ((dist[4] + dist[5]) + (dist[6] + dist[7]))
+    flags[copy[0]] = wp.where(mean / wp.float64(8.0) / boxes[d][6] >= gap, 1, 0)
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def round_rows_kernel(
+  # In:
+  rows: wp.array[wp.vec3i],
+  flags: wp.array[int],
+  # Out:
+  mesh_round: wp.array[int],
+) -> None:
+  """Row r of `rows` (a mesh row, its copy, 1 with triangles) takes its copy's class, 0 without
+  triangles."""
+  r = wp.tid()
+  row = rows[r]
+  mesh_round[row[0]] = wp.where(row[2] != 0, flags[row[1]], 0)
 
 
 def _kinds(types: np.ndarray) -> np.ndarray:

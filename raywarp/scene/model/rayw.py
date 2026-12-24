@@ -51,7 +51,8 @@ from raywarp.scene.model.types import ALIGN, Array, Json, itemsize
 MAGIC: Final = b"RAYW"
 END: Final = b"RAYWEND\0"
 # Format version of `.rayw` files; bumped whenever the on-disk layout or schema changes.
-VERSION: Final = 1
+# Meshes have independent Generated values and source addresses.
+VERSION: Final = 6
 # The file name suffix.
 SUFFIX: Final = ".rayw"
 _TRAILER: Final = struct.Struct("<QQ8s")
@@ -455,8 +456,13 @@ def read_header(path: str | os.PathLike[str]) -> dict[str, Json]:
   with Path(path).open("rb") as file:
     header, _, bin_version = _any_header(file)
   if bin_version != VERSION or header.get("version") != VERSION:
-    raise ValueError(f"{path}: .rayw version ({bin_version}, {header.get('version')}) (expected {VERSION})")
+    raise ValueError(_version_error(path, bin_version, header.get("version")))
   return header
+
+
+def _version_error(path: str | os.PathLike[str], bin_version: int, version: Json) -> str:
+  """The error of a `.rayw` file of another format version."""
+  return f"{path}: .rayw version ({bin_version}, {version}) (expected {VERSION}): convert its source again to rebuild it"
 
 
 def _any_header(file: BinaryIO) -> tuple[dict[str, Json], int, int]:
@@ -505,7 +511,7 @@ def load(path: str | os.PathLike[str], *, threads: int | None = None) -> tuple[d
   with Path(path).open("rb") as file:
     header, data_end, bin_version = _any_header(file)
     if bin_version != VERSION or header.get("version") != VERSION:
-      raise ValueError(f"{path}: .rayw version ({bin_version}, {header.get('version')}) (expected {VERSION})")
+      raise ValueError(_version_error(path, bin_version, header.get("version")))
     mm = np.memmap(file, dtype=np.uint8, mode="r")
   return _load_arrays(path, header, data_end, mm, threads=threads), header
 

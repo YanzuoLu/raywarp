@@ -5,17 +5,18 @@ want, ninstance) -> OwnerHit`: one nearest-first walk of the scene BVHs (`ordere
 analytic planes that only intersects the geometry whose role passes, `(role[slot] & mask) == want`.
 A slot is an instance (its index), or a deformable after them (`ninstance` + its flex id). The walk
 is the camera's view of the geometry, not of the materials: both faces are hit, no alpha test, the
-instances hidden in the world or unseen by the camera (`types.NO_CAMERA`) are passed. Hits within
-the traversal's tie window (`instances.closer`) go to the lower `rank`, then to the lower slot.
+instances hidden in the world or unseen by its camera rays (`trace.ray_visible`) are passed. Hits
+within the traversal's tie window (`instances.closer`) go to the lower `rank`, then to the lower
+slot.
 """
 
 from __future__ import annotations
 
 import warp as wp
 
-from raywarp._base.types import ShapeType
+from raywarp._base.types import RayVisibility, ShapeType
 from raywarp.core.kernels.abi.features import PLANES_NONE
-from raywarp.core.kernels.abi.rays import CAMERA_RAY, SoftwareFields, Trees, new_ray, ray_passes
+from raywarp.core.kernels.abi.rays import SoftwareFields, Trees, new_ray, ray_visible
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.trace.accel.instances import (
   SHARED_TREE,
@@ -130,7 +131,7 @@ def make_owner_cast(*, types: tuple[int, ...], trees: Trees, bound: int = 0):
     if wp.static(has_planes):
       for k in range(geo.plane_ids.shape[0]):
         gi = geo.plane_ids[k]
-        if not ray_passes(geo, gi, wp.static(CAMERA_RAY)) and passes(role, gi, mask, want):
+        if ray_visible(geo, worldid, gi, wp.static(int(RayVisibility.CAMERA))) and passes(role, gi, mask, want):
           d, _n = plane_hit(geo, worldid, gi, origin, direction)
           best = owner_closer(best, d, gi, int(rank[gi]))
     if wp.static(ntree > 0):
@@ -159,7 +160,9 @@ def make_owner_cast(*, types: tuple[int, ...], trees: Trees, bound: int = 0):
                 best = owner_closer(best, hit.dist, slot, int(rank[slot]))
               continue
           gi = resolve(geo, worldid, tree, prim)
-          if gi < 0 or ray_passes(geo, gi, wp.static(CAMERA_RAY)) or not passes(role, gi, mask, want):
+          if gi < 0 or not passes(role, gi, mask, want):
+            continue
+          if not ray_visible(geo, worldid, gi, wp.static(int(RayVisibility.CAMERA))):
             continue
           pos, rot = tree_pose(geo, worldid, tree, gi)
           hit = intersect(geo, worldid, gi, pos, rot, ray, cut)

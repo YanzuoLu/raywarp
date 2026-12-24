@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, NamedTuple
 
 import numpy as np
@@ -57,9 +57,18 @@ from raywarp.core.pipeline.upload.optics import (
 from raywarp.core.post.grading.color import srgb_to_linear
 from raywarp.scene.images import colorspace
 from raywarp.scene.images.colorspace import ColorSpace, stored_as_is
+from raywarp.scene.model.graph_inputs import GATES, resolve_inputs
 from raywarp.scene.model.material import INPUTS
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
+from raywarp.scene.model.shader_graph import (
+  BINDING_TEXTURE,
+  LEAF_COLUMNS,
+  ROOT_LEAF,
+  ROOT_NLEAF,
+  Binding,
+  GraphProgram,
+)
 from raywarp.scene.model.tables import MaterialExtras, Materials
 from raywarp.scene.model.types import (
   AlphaMode,
@@ -74,6 +83,7 @@ from raywarp.scene.model.types import (
   TextureId,
   Wrap,
 )
+from raywarp.scene.model.unsupported import MaterialUse
 
 if TYPE_CHECKING:
   from shape_extensions import Int, IntVar
@@ -196,6 +206,8 @@ class MaterialTables[NRoles: IntVar]:
     optics: the materials' optics (`optics.py`: refraction, volume absorption).
     cutoff: (m,) alpha-test cutoff on the opacity texture's texel (before its texel map; 0: none).
     layer_flags: (m,) LayerFlag bits (`derive.Layers.flags` and the bound layered maps).
+    graph_image_slots: the core texture of each IMAGE binding row of `Scene.graph`, by row
+      (`graph_image_slots`).
   """
 
   derived: DerivedMaterials
@@ -209,6 +221,7 @@ class MaterialTables[NRoles: IntVar]:
   cutoff: Column[np.float32]
   layer_flags: Column[np.int32]
   surface_ext: wp.array[SurfaceExt, [int, int]] | None = None
+  graph_image_slots: dict[int, int] = dataclasses.field(default_factory=dict)
 
   def scaled_normal_maps(self) -> Column[np.bool_]:
     """The normal-map mask with this table's matched texture/affine role width."""
@@ -669,6 +682,7 @@ def _material_tables[NRoles: IntVar](
       if 0 <= h_tid < ntex:
         tid = TextureId(int(h_tid))
         pool.get((Channel(tid, 0), Channel(tid, 1), Channel(tid, 2), ONE), color=True, hdr=True)
+  image_slots = graph_image_slots(scene, pool)
   pool.finish()
   if folder is not None and folder.folded:
     report.count("gpu.textures_folded", folder.folded)
@@ -688,6 +702,96 @@ def _material_tables[NRoles: IntVar](
     cutoff=cutoff,
     layer_flags=layer_flags,
     surface_ext=surface_ext,
+    graph_image_slots=image_slots,
+  )
+
+
+def material_use(scene: Scene, instances: Sequence[str], instance_material: Iterable[int]) -> MaterialUse:
+  """Which materials set inputs the core does not render, shown by the named `instances` through
+  `instance_material` (`scene.model.unsupported.MaterialUse`): a material with a graph by the
+  inputs its reachable leaves and volume make active (`graph_inputs.resolve_inputs`, each leaf's
+  gates from its own bindings or its base row's float32 value > 0), the others by their fields."""
+  use = MaterialUse.of(scene.materials, scene.material_extras, instances, instance_material)
+  if scene.graph is None:
+    return use
+  gate_on = {g: material_values(scene.materials, scene.material_extras, g).astype(np.float32) > 0.0 for g in GATES}
+  return resolve_inputs(use, scene.graph, gate_on)
+
+
+def graph_image_slots(scene: Scene, pool: TexturePool) -> dict[int, int]:
+  """The core texture of each IMAGE binding row of the scene's graphs (`Scene.graph`), by row: its
+  texture's four stored channels (linear alpha, not the material recipes' constant 1), a color
+  recipe unless the texture holds data (`ColorSpace.DATA`). Requested before `pool.finish`."""
+  graph = scene.graph
+  if graph is None:
+    return {}
+  slots: dict[int, int] = {}
+  for b, (semantic, _, texture, _) in enumerate(graph.bindings.tolist()):
+    if semantic != Binding.IMAGE:
+      continue
+    t = TextureId(texture)
+    space = colorspace.from_code(int(scene.textures.colorspace[t]))
+    slots[b] = pool.get(tuple(Channel(t, c) for c in range(4)), color=space != ColorSpace.DATA)
+  return slots
+
+
+@dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
+class GraphArrays:
+  """A scene's graph tables on the device (`shade/materials/graph.py`, `material.GraphTables`).
+
+  Attributes:
+    code, args, params, roots, leaves, weights: `Scene.graph`'s tables as they are (params as
+      vec4 rows).
+    bindings: a device copy of its bindings, each IMAGE row naming its core texture
+      (`graph_image_slots`); the host program is not changed.
+    leaf_root: (max(L, 1),) each leaf's root row.
+    registers: the largest per-material register count R (the scratch pages' depth).
+    leaves_max: the largest leaf count of one material.
+    has_bump: whether a material's graph can bump (`GraphProgram.has_bump`), any material being
+      one an instance may be given.
+    program: the host program they were made from (unchanged).
+  """
+
+  code: wp.array[int, [int, int]]
+  args: wp.array[int, [int]]
+  params: wp.array[wp.vec4, [int]]
+  roots: wp.array[int, [int, int]]
+  leaves: wp.array[int, [int, int]]
+  weights: wp.array[int, [int, int]]
+  bindings: wp.array[int, [int, int]]
+  leaf_root: wp.array[int, [int]]
+  registers: int
+  leaves_max: int
+  has_bump: bool
+  program: GraphProgram
+
+
+def graph_arrays(program: GraphProgram, slots: Mapping[int, int], *, device: wp.Device) -> GraphArrays:
+  """`program`'s tables on `device`, its IMAGE rows naming the core textures `slots` gives."""
+  bindings = program.bindings.copy()
+  for b, slot in slots.items():
+    bindings[b, BINDING_TEXTURE] = slot
+  leaf_root = np.zeros(max(len(program.leaves), 1), np.int32)
+  for m, root in enumerate(program.roots.tolist()):
+    leaf_root[root[ROOT_LEAF] : root[ROOT_LEAF] + root[ROOT_NLEAF]] = m
+
+  def table(a: np.ndarray, width: int) -> wp.array:
+    """A (rows, width) int table on the device."""
+    return wp.array(np.ascontiguousarray(a, np.int32).reshape(-1, width), dtype=int, device=device)
+
+  return GraphArrays(
+    code=table(program.code, 8),
+    args=wp.array(np.ascontiguousarray(program.args, np.int32), dtype=int, device=device),
+    params=wp.array(np.ascontiguousarray(program.params, np.float32), dtype=wp.vec4, device=device),
+    roots=table(program.roots, 8),
+    leaves=table(program.leaves, LEAF_COLUMNS),
+    weights=table(program.weights, 4),
+    bindings=table(bindings, 4),
+    leaf_root=wp.array(leaf_root, dtype=int, device=device),
+    registers=program.max_registers,
+    leaves_max=program.max_leaves,
+    has_bump=any(program.has_bump(m) for m in range(program.nmaterial)),
+    program=program,
   )
 
 

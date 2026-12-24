@@ -36,6 +36,7 @@ from raywarp.scene.model.material import Displacement, Material, OpenPbrExtras
 from raywarp.scene.model.mesh_update import MeshCapacity, MeshUpdate, dynamic_parts, encode_parts, materials_of
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
+from raywarp.scene.model.shader_graph import BINDING_TEXTURE, LEAF_MATERIAL, GraphProgram, concatenate
 from raywarp.scene.model.table import record_columns
 from raywarp.scene.model.tables import Images, Instances, MaterialExtras, Materials, Textures, texel_digest
 from raywarp.scene.model.types import (
@@ -89,6 +90,7 @@ class SceneBuilder:
     self._texture_keys: dict[tuple[ImageId, int, int, int], TextureId] = {}
     self._materials: list[Material] = []
     self._material_keys: dict[Material, MaterialId] = {}
+    self._graphs: dict[int, GraphProgram] = {}
     self._instances = InstancePool()
     self._lights: list[lights.Light] = []
     self._light_bodies: list[int] = []  # `Instances.bodies` index of each light's body (-1: static)
@@ -105,7 +107,8 @@ class SceneBuilder:
     Args:
       points: (V, 3) finite vertex positions (local frame).
       tris: (T, 3) vertex indices, counter-clockwise front faces; at least one triangle.
-      **attributes: normals, UVs, second UV set, vertex colors (`mesh_pool.MeshAttributes`).
+      **attributes: normals, UVs, colors, two tangent layers and the optional original
+        object-space and undisplaced corner normals (`mesh_pool.MeshAttributes`).
 
     Raises:
       ValueError: for a mesh without triangles, non-finite values or out-of-range indices.
@@ -126,7 +129,7 @@ class SceneBuilder:
   ) -> list[MeshId]:
     """Adds a mesh split into `nparts` meshes by `tri_part` (per-face materials).
 
-    The parts share one vertex / normal / UV / color range; each gets its own triangle range.
+    The parts share vertex, normal, UV, color and Generated ranges, but have their own triangles.
     Returns one mesh id per part (NO_MESH for a part without triangles). Attributes as `add_mesh`.
     Without `tri_part`, all triangles belong to part 0 and the remaining parts are empty.
 
@@ -151,7 +154,8 @@ class SceneBuilder:
     asset of the same content as another still keeps its own meshes. `capacity`: the asset's
     largest geometry over the frames (its slots are sized once, updates beyond it fail); None:
     the slots grow with the updates. The corner attributes of `initial` are the ones the asset
-    carries in every frame.
+    carries in every frame. Include `initial.generated` to declare source coordinates (an empty
+    (0, 3) array for a mesh that starts empty).
 
     Raises:
       ValueError: for an asset declared before or another than `initial.asset`, `initial` without
@@ -184,6 +188,7 @@ class SceneBuilder:
         "materials": list(rows),
         "meshes": [int(m) for m in meshes],
         "attributes": sorted(initial.attributes()),
+        "generated": initial.generated is not None,
         "parts": encode_parts(part),
         "capacity": None if capacity is None else {"vertices": capacity.vertices, "triangles": list(capacity.triangles)},
       }
@@ -279,6 +284,26 @@ class SceneBuilder:
       self._material_keys[material] = MaterialId(len(self._materials))
       self._materials.append(material)
     return self._material_keys[material]
+
+  def set_material_graph(self, material: int, program: GraphProgram) -> None:
+    """Shades material `material` through the node graph `program` (one root row, e.g. from
+    `shader_graph.GraphBuilder.build`), replacing its earlier graph. Its leaves name materials
+    added without a graph, its IMAGE bindings textures added; the scene's graph tables relocate
+    every material's program (`shader_graph.concatenate`).
+
+    Raises:
+      ValueError: for a material not added, a program of several roots, or a leaf material or
+        texture not added (a leaf material with a graph of its own: when the scene is built).
+    """
+    m = checks.index("material", material, len(self._materials), where="set_material_graph", optional=False)
+    if program.nmaterial != 1:
+      raise ValueError(f"set_material_graph: a material's program has one root row, has {program.nmaterial}")
+    for base in program.leaves[:, LEAF_MATERIAL].tolist():
+      checks.index("leaf material", base, len(self._materials), where="set_material_graph", optional=False)
+    for texture in program.bindings[:, BINDING_TEXTURE].tolist():
+      if texture >= len(self._textures):
+        raise ValueError(f"set_material_graph: texture {texture} not added ({len(self._textures)} textures)")
+    self._graphs[m] = program
 
   @property
   def materials(self) -> tuple[Material, ...]:
@@ -497,6 +522,7 @@ class SceneBuilder:
       lights=Lights.from_records(self._lights, bodies=self._light_bodies),
       environments=Environments.from_records(self._envs),
       cameras=Cameras.from_columns(record_columns(cameras, Cameras.SCHEMA), {"names": [n for n, _ in self._cameras]}),
+      graph=concatenate(self._graphs, len(self._materials)) if self._graphs else None,
       report=self.report,
       meta=self.meta,
     )
@@ -543,6 +569,8 @@ class SceneBuilder:
       self.meta["mesh_digests"] = {
         "points": _array_digest(np.ascontiguousarray(hm.points, np.float32).reshape(-1, 3)),
         "tris": _array_digest(np.ascontiguousarray(hm.tris, np.int32).reshape(-1, 3)),
+        **({name: _array_digest(np.ascontiguousarray(getattr(hm, name))) for name in ("generated", "generated_adr")}
+           if len(hm.generated) else {}),
       }
     return scene
 

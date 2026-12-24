@@ -228,7 +228,9 @@ def test_merge_static_meshes_is_bit_exact_and_preserves_unmergeable_instances() 
   """`SceneOptions(merge_static_meshes=True)` merges rigid/scaled/mirrored static instances sharing
   material/color/flags/label/segment into compact world-space meshes while leaving primitives,
   blended, hidden, and distinct-label/color/segment instances intact and matching unmerged renders
-  bit-exact, segmentation ids included."""
+  bit-exact, segmentation ids included. Meshes with corner tangent layers (set 0, set 1 or both;
+  plain, mirrored or stretched) of the same group stay their own instances with their own
+  transforms and corners."""
   pts, tris, nrm, uv = _uv_sphere(6)
   b = rw.SceneBuilder()
   img = np.zeros((8, 8, 4), np.uint8)
@@ -261,6 +263,22 @@ def test_merge_static_meshes_is_bit_exact_and_preserves_unmergeable_instances() 
     b.add_instance("mesh", mesh=mesh, material=mat_a, xform=xf, label="ball", segment=100)
   # Another object (its own segment) of the same material and label: must NOT merge with them
   b.add_instance("mesh", mesh=mesh, material=mat_a, xform=np.c_[0.2 * np.eye(3, dtype=np.float32), [0.9, 0.3, 0.0]], label="ball")
+  # Tangent instances of the same group: set 0, set 1, both; both mirrored and stretched.
+  frame = np.c_[np.cross(nrm, [0.0, 0.0, 1.0]) + [1e-3, 0.0, 0.0], np.where(pts[:, 0] < 0.0, -1.0, 1.0)].astype(np.float32)
+  layered = [
+    b.add_mesh(pts, tris, normals=nrm, uvs=uv, tangents=frame),
+    b.add_mesh(pts, tris, normals=nrm, uvs=uv, tangents1=frame),
+    b.add_mesh(pts, tris, normals=nrm, uvs=uv, tangents=frame, tangents1=frame[:, [1, 0, 2, 3]] * [1, 1, 1, -1]),
+  ]
+  tangent_xforms = [
+    (layered[0], np.c_[0.2 * np.eye(3, dtype=np.float32), [-1.6, -1.4, 0.0]]),
+    (layered[1], np.c_[0.2 * np.eye(3, dtype=np.float32), [-0.8, -1.4, 0.0]]),
+    (layered[2], np.c_[0.2 * np.eye(3, dtype=np.float32), [0.0, -1.4, 0.0]]),
+    (layered[2], np.c_[np.diag(np.array([-0.2, 0.2, 0.2], np.float32)), [0.8, -1.4, 0.0]]),
+    (layered[2], np.c_[rot @ np.diag(np.array([0.3, 0.15, 0.2], np.float32)), [1.6, -1.4, 0.0]]),
+  ]
+  for k, (m, xf) in enumerate(tangent_xforms):
+    b.add_instance("mesh", mesh=m, material=mat_a, xform=xf, label="ball", segment=100, path=f"/tangents/{k}")
 
   # 3 parts of one object (segment 200) sharing mat_b + label "other"
   for idx, x in enumerate((-1.0, 0.0, 1.0)):
@@ -298,6 +316,17 @@ def test_merge_static_meshes_is_bit_exact_and_preserves_unmergeable_instances() 
   # 6 mat_a -> 1, 3 mat_b -> 1 => 7 instances removed (14 -> 7).
   assert gpu_mrg.ninstance == gpu_ref.ninstance - 7
   assert host.report.counts["gpu.instances_merged"] == 7
+  merged = mesh_upload.merge_static_meshes(host, report=LoadReport())
+  paths, merged_paths = ([t.paths.tolist()[int(p)] if p >= 0 else "" for p in t.prim] for t in (host.instances, merged.instances))
+  for k in range(len(tangent_xforms)):
+    i, j = paths.index(f"/tangents/{k}"), merged_paths.index(f"/tangents/{k}")
+    np.testing.assert_array_equal(merged.instances.xform[j], host.instances.xform[i])
+    before, after = host.meshes.get(int(host.instances.mesh[i])), merged.meshes.get(int(merged.instances.mesh[j]))
+    for values, index in (("tangents", "tangent_idx"), ("tangents1", "tangent1_idx")):
+      want, got = getattr(before, values), getattr(after, values)
+      assert len(got) == len(want)
+      if len(want):
+        np.testing.assert_array_equal(got[getattr(after, index)], want[getattr(before, index)])
   assert host.report.counts["gpu.meshes_merged"] == 2
   assert _psnr(out_ref["hdr"], out_mrg["hdr"]) >= 60.0
   assert _psnr(out_ref["albedo"], out_mrg["albedo"]) >= 60.0

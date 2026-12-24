@@ -18,13 +18,28 @@ import numpy as np
 from raywarp.scene.model import rayw
 from raywarp.scene.model.lights import Cameras, Environments, Lights
 from raywarp.scene.model.material import INPUTS
+from raywarp.scene.model.mesh_update import DYNAMIC_CORNER_COLUMNS, declared_attributes
 from raywarp.scene.model.report import LoadReport
+from raywarp.scene.model.shader_graph import GraphProgram, check_leaf_materials
 from raywarp.scene.model.table import I32, Table
-from raywarp.scene.model.tables import SPARSE_ROWS, Images, Instances, MaterialExtras, Materials, Meshes, Textures
+from raywarp.scene.model.tables import (
+  ORIGINAL_NORMALS,
+  SPARSE_ROWS,
+  Images,
+  Instances,
+  MaterialExtras,
+  Materials,
+  Meshes,
+  Textures,
+  _rows_with,
+)
 from raywarp.scene.model.types import PIXEL_DTYPES, Array, Camera, Json, PixelType, pixel_itemsize
 
 if TYPE_CHECKING:
   from raywarp.scene.lighting.rig import Lighting
+
+# The `.rayw` array prefix of the graph tables (`Scene.graph`).
+GRAPH_PREFIX: Final = "graph."
 
 # The tables of a Scene, by attribute name (the `.rayw` array prefix).
 # Final[...]: typed as the base class (the inferred type is a union of the nine).
@@ -51,6 +66,8 @@ class Scene:
 
   Attributes:
     material_extras: the `OpenPbrExtras` rows of `materials` (`Materials.extras` indexes them).
+    graph: the materials' node graphs, one root row per material (`shader_graph.GraphProgram`;
+      None: no material has one). Its IMAGE bindings name `textures` rows.
     meta: JSON metadata (source, adapter options, the cache record of `rayw.record`).
   """
 
@@ -63,6 +80,7 @@ class Scene:
   lights: Lights
   environments: Environments
   cameras: Cameras
+  graph: GraphProgram | None = None
   report: LoadReport = dataclasses.field(default_factory=LoadReport)
   meta: dict[str, Json] = dataclasses.field(default_factory=dict)
 
@@ -123,8 +141,11 @@ class Scene:
     return {name: fields[name] for name in TABLES}
 
   def arrays(self) -> dict[str, Array]:
-    """Every array of the scene, keyed `table.column`."""
-    return {f"{t}.{name}": a for t, table in self.tables().items() for name, a in table.arrays().items()}
+    """Every array of the scene, keyed `table.column` (the graph's `graph.<table>`)."""
+    arrays = {f"{t}.{name}": a for t, table in self.tables().items() for name, a in table.arrays().items()}
+    if self.graph is not None:
+      arrays |= self.graph.arrays(GRAPH_PREFIX)
+    return arrays
 
   @staticmethod
   def from_arrays(arrays: Mapping[str, Array], report: LoadReport | None = None, meta: dict[str, Json] | None = None) -> Scene:
@@ -145,6 +166,7 @@ class Scene:
       lights=table("lights", Lights),
       environments=table("environments", Environments),
       cameras=table("cameras", Cameras),
+      graph=GraphProgram.from_arrays(arrays, GRAPH_PREFIX) if any(k.startswith(GRAPH_PREFIX) for k in arrays) else None,
       report=LoadReport() if report is None else report,
       meta={} if meta is None else meta,
     )
@@ -242,9 +264,16 @@ _MESH_ROW_COLS: Final = (
   "uv1_num",
   "color_adr",
   "color_num",
+  "tangent_adr",
+  "tangent_num",
+  "tangent1_adr",
+  "tangent1_num",
+  *(f"{n}_{ending}" for n in ORIGINAL_NORMALS for ending in ("adr", "num")),
+  "generated_adr",
+  "generated_displaced",
   "aabb",
 )
-_MESH_TRI_COLS: Final = ("tris", "normal_idx", "uv_idx", "uv1_idx", "color_idx")
+_MESH_TRI_COLS: Final = ("tris", "normal_idx", "uv_idx", *SPARSE_ROWS)
 _EXTRA_POOL_COLS: Final = ("tex_input", "tex_material", "tex", "tex_channel", "tex_scale", "tex_bias", "uv_xform", "uv_set")
 _VALID_CHANNELS: Final = frozenset({1, 2, 4})
 _VALID_PIXELS: Final = frozenset(int(p) for p in PIXEL_DTYPES)
@@ -257,10 +286,8 @@ def _check_sparse_meshes(mesh_arrays: Mapping[str, Array]) -> None:
     ("tris", (3,)),
     ("tri_adr", ()),
     ("tri_num", ()),
-    ("uv1_num", ()),
-    ("color_num", ()),
-    ("uv1_idx", (3,)),
-    ("color_idx", (3,)),
+    *((count, ()) for count in SPARSE_ROWS.values()),
+    *((name, (3,)) for name in SPARSE_ROWS),
   ):
     if col not in mesh_arrays:
       raise ValueError(f"Meshes: missing column {col!r}")
@@ -270,7 +297,7 @@ def _check_sparse_meshes(mesh_arrays: Mapping[str, Array]) -> None:
   tri_adr, tri_num = mesh_arrays["tri_adr"], mesh_arrays["tri_num"]
   nmesh = len(tri_adr)
   ntri = len(mesh_arrays["tris"])
-  for col in ("tri_num", "uv1_num", "color_num"):
+  for col in ("tri_num", *SPARSE_ROWS.values()):
     if len(mesh_arrays[col]) != nmesh:
       raise ValueError(f"Meshes.{col}: row count {len(mesh_arrays[col])} != {nmesh}")
   _check_range("Meshes.tri", tri_adr, tri_num, ntri)
@@ -318,9 +345,59 @@ def _check_fk(where: str, ids: Array, limit: int) -> None:
     raise ValueError(f"{where}: foreign key out of bounds [-1, {limit})")
 
 
-def _validate_scene(scene: Scene) -> None:
-  """Validates row-count agreement and key foreign-key / pool bounds across a loaded `Scene`."""
-  m = scene.meshes
+def validate_dynamic_declaration(meshes: Meshes, entry: Mapping[str, Json]) -> frozenset[str]:
+  """Checks a writable asset's authored Generated and corner layers, returning its corner names."""
+  asset = int(entry["asset"])  # type: ignore[arg-type]
+  rows = np.asarray(entry["meshes"], np.int64)
+  attrs = declared_attributes(asset, entry.get("attributes", []))  # type: ignore[arg-type]
+  count = max(3 * int(np.asarray(meshes.tri_num)[rows].sum()), 1)
+  for name, stem in DYNAMIC_CORNER_COLUMNS.items():
+    nums = np.asarray(getattr(meshes, f"{stem}_num"))[rows]
+    need = count if name in attrs else 0
+    if np.any(nums != need):
+      raise ValueError(f"dynamic mesh asset {asset}: {name} has counts {nums.tolist()}, expected {need} from its declaration")
+  generated = entry.get("generated", False)
+  if not isinstance(generated, bool):
+    raise ValueError(f"dynamic mesh asset {asset}: generated declaration must be a bool")
+  adr = np.asarray(meshes.generated_adr)[rows]
+  vertices = np.asarray(meshes.vert_num)[rows]
+  if np.any((adr >= 0) != (generated & (vertices > 0))):
+    raise ValueError(f"dynamic mesh asset {asset}: generated does not match its declared source vertex range")
+  # A content cache can rebuild the material sub-slots from separate blobs. The
+  # declaration still describes a single point sequence for the entire asset.
+  if generated and len(adr) and np.any(adr != adr[0]):
+    values = meshes.generated.view("<u4")
+    if any(not np.array_equal(values[a : a + n], values[adr[0] : adr[0] + vertices[0]])
+           for a, n in zip(adr, vertices, strict=True)):
+      raise ValueError(f"dynamic mesh asset {asset}: its material rows disagree on generated")
+  return attrs
+
+
+def _check_original_corners(meshes: Meshes) -> None:
+  """Checks original value slices and local indices before upload can gather a malformed file."""
+  for name in ORIGINAL_NORMALS:
+    values = getattr(meshes, f"{name}s")
+    adr, counts = getattr(meshes, f"{name}_adr"), getattr(meshes, f"{name}_num")
+    _check_range(f"Meshes.{name}", adr, counts, len(values))
+    if len(values) and not (np.isfinite(values.min()) and np.isfinite(values.max())):
+      raise ValueError(f"Meshes.{name}s: NaN / inf values")
+    idx = np.asarray(getattr(meshes, f"{name}_idx"))
+    if not idx.size or (not len(values) and idx.strides[0] == 0 and np.all(idx[0] == -1)):
+      continue
+    # Full optional-index columns from files must obey the same sentinel rule as sparse columns.
+    present = _rows_with(meshes.tri_adr, meshes.tri_num, counts, len(idx))
+    if np.any(idx[~present] != -1):
+      raise ValueError(f"Meshes.{name}_idx: rows without the attribute must be -1")
+    for i in np.flatnonzero((np.asarray(counts) > 0) & (np.asarray(meshes.tri_num) > 0)).tolist():
+      start = int(meshes.tri_adr[i])
+      corners = idx[start : start + int(meshes.tri_num[i])]
+      n = int(counts[i])
+      if corners.min() < 0 or corners.max() >= n:
+        raise ValueError(f"Meshes.{name}_idx: mesh {i} has a local corner index outside [0, {n})")
+
+
+def _validate_meshes(m: Meshes) -> None:
+  """Checks the row layout and pool bounds of the mesh table."""
   _check_equal_lengths("Meshes", {c: len(getattr(m, c)) for c in _MESH_ROW_COLS})
   _check_equal_lengths("Meshes(tris)", {c: len(getattr(m, c)) for c in _MESH_TRI_COLS})
   _check_range("Meshes.vert", m.vert_adr, m.vert_num, len(m.points))
@@ -329,6 +406,28 @@ def _validate_scene(scene: Scene) -> None:
   _check_range("Meshes.uv", m.uv_adr, m.uv_num, len(m.uvs))
   _check_range("Meshes.uv1", m.uv1_adr, m.uv1_num, len(m.uvs))
   _check_range("Meshes.color", m.color_adr, m.color_num, len(m.colors))
+  _check_range("Meshes.tangent", m.tangent_adr, m.tangent_num, len(m.tangents))
+  _check_range("Meshes.tangent1", m.tangent1_adr, m.tangent1_num, len(m.tangents))
+  _check_original_corners(m)
+  adr, vertices = np.asarray(m.generated_adr, np.int64), np.asarray(m.vert_num, np.int64)
+  bad = (adr < -1) | ((adr >= 0) & ((vertices == 0) | (adr + vertices > len(m.generated))))
+  if bad.any():
+    i = int(np.flatnonzero(bad)[0])
+    raise ValueError(f"Meshes.generated_adr: mesh {i} has an invalid generated range ({adr[i]}, {vertices[i]})")
+  flags = np.asarray(m.generated_displaced)
+  if np.any((flags > 1) | ((flags != 0) & (adr >= 0))):
+    raise ValueError("Meshes.generated_displaced: expected a missing source only on rows without generated")
+  values = m.generated
+  if len(values) and not (np.isfinite(values.min()) and np.isfinite(values.max())):
+    raise ValueError("Meshes.generated: NaN / inf values")
+
+
+def _validate_scene(scene: Scene) -> None:
+  """Validates row-count agreement and key foreign-key / pool bounds across a loaded `Scene`."""
+  m = scene.meshes
+  _validate_meshes(m)
+  for entry in scene.meta.get("dynamic_meshes") or []:  # type: ignore[union-attr]
+    validate_dynamic_declaration(m, entry)
 
   inst = scene.instances
   _check_equal_lengths("Instances", {c: len(getattr(inst, c)) for c in Instances.SCHEMA})
@@ -389,3 +488,19 @@ def _validate_scene(scene: Scene) -> None:
 
   cams = scene.cameras
   _check_equal_lengths("Cameras", {**{c: len(getattr(cams, c)) for c in Cameras.SCHEMA}, "names": len(cams.names)})
+
+  if scene.graph is not None:
+    _check_graph(scene.graph, mats.names.tolist(), len(tex))
+
+
+def _check_graph(graph: GraphProgram, names: list[str], ntexture: int) -> None:
+  """Validates the graph tables against the scene: one root row per material, leaves of materials
+  without a graph, IMAGE bindings of existing textures."""
+  if graph.nmaterial != len(names):
+    raise ValueError(f"graph: {graph.nmaterial} root rows for {len(names)} materials")
+  check_leaf_materials(graph, names)
+  for m, name in enumerate(names):
+    for b in graph.segment(m):
+      semantic, _, texture, _ = graph.bindings[b].tolist()
+      if texture >= ntexture:
+        raise ValueError(f"graph of material {name!r}: binding {b} (semantic {semantic}) names texture {texture} of {ntexture}")

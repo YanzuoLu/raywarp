@@ -20,7 +20,7 @@ import warp as wp
 
 from raywarp.core.kernels import native
 from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, casts_shadow, no_hit, world_transmit
+from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, no_hit, world_transmit
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.trace.accel.instances import (
   SHARED_TREE,
@@ -228,8 +228,8 @@ def _stack_cast(candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree
           # Any-hit queries keep the exact bound (their meshes test it directly).
           hit = candidate(geo, worldid, tree, prim, ray, wp.where(wp.static(first_hit), best.dist, cut))
           if wp.static(first_hit):
-            # Shadow / occlusion rays pass the instances casting no shadow (`types.NO_SHADOW`).
-            if hit.dist >= 0.0 and hit.dist < best.dist and casts_shadow(geo, hit.instance_id):
+            # The instances the ray's kind does not see are no candidates (`Ray.skip`).
+            if hit.dist >= 0.0 and hit.dist < best.dist:
               return hit
           else:
             closer(best, hit)
@@ -296,7 +296,7 @@ def make_shadow_cast(
           if prim < 0:
             break
           hit = candidate(geo, worldid, tree, prim, ray, ray.max_dist)
-          if hit.dist >= 0.0 and hit.dist < ray.max_dist and casts_shadow(geo, hit.instance_id):
+          if hit.dist >= 0.0 and hit.dist < ray.max_dist:
             if wp.static(switch_translucent):
               if (geo.rt.flags & wp.static(toggles.TRANSLUCENT_SHADOWS)) == 0:
                 return wp.vec3(0.0)

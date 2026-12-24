@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Final
 import numpy as np
 import numpy.typing as npt
 
+from raywarp.scene.model.tables import ORIGINAL_NORMALS
 from raywarp.scene.model.types import Array, Column, Rows
 
 if TYPE_CHECKING:
@@ -255,10 +256,18 @@ class _MortonWork:
   uv1_idx: np.ndarray | None
   colors: np.ndarray | None
   color_idx: np.ndarray | None
+  tangents: np.ndarray | None
+  tangent_idx: np.ndarray | None
+  tangent1_idx: np.ndarray | None
+  generated: np.ndarray | None
+  generated_adr: np.ndarray
+  originals: dict[str, tuple[np.ndarray, np.ndarray, set[int]]]
   excl_n: set[int]
   excl_u0: set[int]
   excl_u1: set[int]
   excl_c: set[int]
+  excl_g0: set[int]
+  excl_g1: set[int]
 
   def reorder_mesh(self, m: int) -> None:
     """Reorders triangles and vertices of host mesh `m` in place in the copied buffers."""
@@ -275,11 +284,20 @@ class _MortonWork:
     self.points[va : va + nv] = pts[v_order]
     new_tris = inv[tri_s]
     self.tris[ta : ta + nt] = new_tris
+    if self.generated is not None and (dest := int(self.generated_adr[m])) >= 0:
+      src = int(hm.generated_adr[m])
+      self.generated[dest : dest + nv] = hm.generated[src : src + nv][v_order]
     for pool, idx_arr, adr, num, excl in (
       (self.normals, self.normal_idx, int(hm.normal_adr[m]), int(hm.normal_num[m]), m in self.excl_n),
       (self.uvs, self.uv_idx, int(hm.uv_adr[m]), int(hm.uv_num[m]), m in self.excl_u0),
       (self.uvs, self.uv1_idx, int(hm.uv1_adr[m]), int(hm.uv1_num[m]), m in self.excl_u1),
       (self.colors, self.color_idx, int(hm.color_adr[m]), int(hm.color_num[m]), m in self.excl_c),
+      (self.tangents, self.tangent_idx, int(hm.tangent_adr[m]), int(hm.tangent_num[m]), m in self.excl_g0),
+      (self.tangents, self.tangent1_idx, int(hm.tangent1_adr[m]), int(hm.tangent1_num[m]), m in self.excl_g1),
+      *(
+        (values, indices, int(getattr(hm, f"{name}_adr")[m]), int(getattr(hm, f"{name}_num")[m]), m in exclusive)
+        for name, (values, indices, exclusive) in self.originals.items()
+      ),
     ):
       _reorder_attr_slice(
         pool,
@@ -324,6 +342,12 @@ def morton_reorder_table(
   u0_num = np.asarray(hm.uv_num, np.int64)
   u1_num = np.asarray(hm.uv1_num, np.int64)
   c_num = np.asarray(hm.color_num, np.int64)
+  g0_num = np.asarray(hm.tangent_num, np.int64)
+  g1_num = np.asarray(hm.tangent1_num, np.int64)
+  excl_tangent_all = _disjoint_slices(
+    [*np.asarray(hm.tangent_adr, np.int64).tolist(), *np.asarray(hm.tangent1_adr, np.int64).tolist()],
+    [*g0_num.tolist(), *g1_num.tolist()],
+  )
   excl_uv_all = _disjoint_slices(
     [*np.asarray(hm.uv_adr, np.int64).tolist(), *np.asarray(hm.uv1_adr, np.int64).tolist()],
     [*u0_num.tolist(), *u1_num.tolist()],
@@ -333,6 +357,35 @@ def morton_reorder_table(
   has_u0 = any(u0_num[m] > 0 for m in candidates)
   has_u1 = any(u1_num[m] > 0 for m in candidates)
   has_c = any(c_num[m] > 0 for m in candidates)
+  has_g0 = any(g0_num[m] > 0 for m in candidates)
+  has_g1 = any(g1_num[m] > 0 for m in candidates)
+  originals = {}
+  for name in ORIGINAL_NORMALS:
+    counts = np.asarray(getattr(hm, f"{name}_num"), np.int64)
+    if any(counts[m] > 0 for m in candidates):
+      starts = np.asarray(getattr(hm, f"{name}_adr"), np.int64)
+      originals[name] = (
+        arrays[f"{name}s"].copy(), arrays[f"{name}_idx"].copy(), _disjoint_slices(starts.tolist(), counts.tolist())
+      )
+
+  generated_adr = np.array(hm.generated_adr, copy=True)
+  generated = None
+  if any(generated_adr[m] >= 0 for m in candidates):
+    # A source shared by several rows cannot be permuted in place for just one of them.
+    shared = _disjoint_slices(generated_adr.tolist(), np.where(generated_adr >= 0, vert_num, 0).tolist())
+    tail = len(hm.generated)
+    for m in candidates:
+      if generated_adr[m] < 0 or m in shared:
+        continue
+      generated_adr[m] = tail
+      tail += int(vert_num[m])
+    generated = np.empty((tail, 3), dtype=hm.generated.dtype)
+    generated[: len(hm.generated)] = hm.generated
+    for m in candidates:
+      # Keep the unpermuted values if the same existing index check also skips geometry.
+      dest, src, n = int(generated_adr[m]), int(hm.generated_adr[m]), int(vert_num[m])
+      if dest != src:
+        generated[dest : dest + n] = hm.generated[src : src + n]
 
   work = _MortonWork(
     hm=hm,
@@ -345,10 +398,18 @@ def morton_reorder_table(
     uv1_idx=np.array(arrays["uv1_idx"], dtype=np.int32, copy=True) if has_u1 else None,
     colors=np.array(arrays["colors"], dtype=np.float32, copy=True) if has_c else None,
     color_idx=np.array(arrays["color_idx"], dtype=np.int32, copy=True) if has_c else None,
+    tangents=np.array(arrays["tangents"], dtype=np.float32, copy=True) if (has_g0 or has_g1) else None,
+    tangent_idx=np.array(arrays["tangent_idx"], dtype=np.int32, copy=True) if has_g0 else None,
+    tangent1_idx=np.array(arrays["tangent1_idx"], dtype=np.int32, copy=True) if has_g1 else None,
+    generated=generated,
+    generated_adr=generated_adr,
+    originals=originals,
     excl_n=_disjoint_slices(np.asarray(hm.normal_adr, np.int64).tolist(), n_num.tolist()),
     excl_u0={m for m in range(nmesh) if m in excl_uv_all},
     excl_u1={m for m in range(nmesh) if (m + nmesh) in excl_uv_all},
     excl_c=_disjoint_slices(np.asarray(hm.color_adr, np.int64).tolist(), c_num.tolist()),
+    excl_g0={m for m in range(nmesh) if m in excl_tangent_all},
+    excl_g1={m for m in range(nmesh) if (m + nmesh) in excl_tangent_all},
   )
   if len(candidates) >= 4 and int(tri_num[candidates].sum()) >= 10_000:
     with concurrent.futures.ThreadPoolExecutor(min(_MORTON_THREADS, len(candidates))) as pool:
@@ -367,8 +428,15 @@ def morton_reorder_table(
     "uv1_idx": work.uv1_idx,
     "colors": work.colors,
     "color_idx": work.color_idx,
+    "tangents": work.tangents,
+    "tangent_idx": work.tangent_idx,
+    "tangent1_idx": work.tangent1_idx,
+    "generated": work.generated,
+    "generated_adr": work.generated_adr,
   }
   for k_name, val in updates.items():
     if val is not None:
       arrays[k_name] = val
+  for name, (values, indices, _) in work.originals.items():
+    arrays[f"{name}s"], arrays[f"{name}_idx"] = values, indices
   return type(hm).from_columns(arrays), len(candidates)

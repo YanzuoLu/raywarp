@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import operator
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import ClassVar, Final, final, override
 
 import numpy as np
@@ -27,6 +27,9 @@ from raywarp.scene.model.types import (
   pixel_itemsize,
 )
 
+# Stem of each original corner-normal pool's values, address, count and local index columns.
+ORIGINAL_NORMALS: Final = ("object_normal", "undisplaced_normal")
+
 
 @dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
 class MeshView:
@@ -42,6 +45,23 @@ class MeshView:
   uv1_idx: Rows[np.int32, 3]
   colors: Rows[np.float32, 4]
   color_idx: Rows[np.int32, 3]
+  tangents: Rows[np.float32, 4]
+  tangent_idx: Rows[np.int32, 3]
+  tangents1: Rows[np.float32, 4]
+  tangent1_idx: Rows[np.int32, 3]
+  object_normals: Rows[np.float32, 3]
+  object_normal_idx: Rows[np.int32, 3]
+  undisplaced_normals: Rows[np.float32, 3]
+  undisplaced_normal_idx: Rows[np.int32, 3]
+  generated: Rows[np.float32, 3] | None
+
+  def original_corners(self) -> dict[str, np.ndarray]:
+    """The supplied original-normal layers expanded in this view's face/corner order."""
+    return {
+      f"{stem}s": values[getattr(self, f"{stem}_idx")]
+      for stem in ORIGINAL_NORMALS
+      if len(values := getattr(self, f"{stem}s"))
+    }
 
 
 @final
@@ -60,7 +80,15 @@ class Meshes(Table):
   is stored in the same `uvs` pool at `uv1_adr` (`uv1_num` values, 0 = none) with its own
   corner indices `uv1_idx`. Vertex colors (linear RGBA, multiplying the base color of
   materials with MaterialFlags.VERTEX_COLOR) are the `colors` pool at `color_adr` with corner
-  indices `color_idx` (`color_num == 0`: none). Index rows of meshes without the attribute are -1.
+  indices `color_idx` (`color_num == 0`: none). The tangents of UV sets 0 and 1
+  (`mesh_pool.MeshAttributes`: object-space tangent and bitangent sign rows, all zero for a corner
+  without one) share the `tangents` pool: set 0 at `tangent_adr` (`tangent_num` values, 0 = none)
+  with corner indices `tangent_idx`, set 1 at `tangent1_adr` with `tangent1_idx`. `object_normals`
+  and `undisplaced_normals` are separate float32 pools of original object-space corner normals,
+  with their own address, count and local index columns. Index rows of meshes without an
+  attribute are -1. Generated is a separate float32 pool in local vertex order. Each mesh uses
+  `vert_num` rows from `generated_adr` (-1: no rows). Material sub-slots may share the span.
+  `generated_displaced` marks displaced rows lacking their original source values.
   """
 
   # The per-mesh address / count columns (`mesh_pool.MeshRow`), then the pools.
@@ -77,6 +105,16 @@ class Meshes(Table):
     "uv1_num": (I32, ()),
     "color_adr": (I32, ()),
     "color_num": (I32, ()),
+    "tangent_adr": (I32, ()),
+    "tangent_num": (I32, ()),
+    "tangent1_adr": (I32, ()),
+    "tangent1_num": (I32, ()),
+    "object_normal_adr": (I32, ()),
+    "object_normal_num": (I32, ()),
+    "undisplaced_normal_adr": (I32, ()),
+    "undisplaced_normal_num": (I32, ()),
+    "generated_adr": (I32, ()),
+    "generated_displaced": (U8, ()),
     "aabb": (F32, (2, 3)),
     "points": (F32, (3,)),
     "tris": (I32, (3,)),
@@ -87,6 +125,14 @@ class Meshes(Table):
     "uv1_idx": (I32, (3,)),
     "colors": (F32, (4,)),
     "color_idx": (I32, (3,)),
+    "tangents": (F32, (4,)),
+    "tangent_idx": (I32, (3,)),
+    "tangent1_idx": (I32, (3,)),
+    "object_normals": (F32, (3,)),
+    "object_normal_idx": (I32, (3,)),
+    "undisplaced_normals": (F32, (3,)),
+    "undisplaced_normal_idx": (I32, (3,)),
+    "generated": (F32, (3,)),
   }
   vert_adr: Column[np.int32]
   vert_num: Column[np.int32]
@@ -100,6 +146,16 @@ class Meshes(Table):
   uv1_num: Column[np.int32]
   color_adr: Column[np.int32]
   color_num: Column[np.int32]
+  tangent_adr: Column[np.int32]
+  tangent_num: Column[np.int32]
+  tangent1_adr: Column[np.int32]
+  tangent1_num: Column[np.int32]
+  object_normal_adr: Column[np.int32]
+  object_normal_num: Column[np.int32]
+  undisplaced_normal_adr: Column[np.int32]
+  undisplaced_normal_num: Column[np.int32]
+  generated_adr: Column[np.int32]
+  generated_displaced: Column[np.uint8]
   aabb: Matrices[np.float32, 2, 3]
   points: Rows[np.float32, 3]
   tris: Rows[np.int32, 3]
@@ -110,6 +166,14 @@ class Meshes(Table):
   uv1_idx: Rows[np.int32, 3]
   colors: Rows[np.float32, 4]
   color_idx: Rows[np.int32, 3]
+  tangents: Rows[np.float32, 4]
+  tangent_idx: Rows[np.int32, 3]
+  tangent1_idx: Rows[np.int32, 3]
+  object_normals: Rows[np.float32, 3]
+  object_normal_idx: Rows[np.int32, 3]
+  undisplaced_normals: Rows[np.float32, 3]
+  undisplaced_normal_idx: Rows[np.int32, 3]
+  generated: Rows[np.float32, 3]
 
   def stored_rows(self) -> dict[str, Rows[np.int32, 3]]:
     """The optional corner-index tables (`SPARSE_ROWS`) as a `.rayw` stores them: the rows of the
@@ -156,6 +220,10 @@ class Meshes(Table):
     v, nv, t, nt = int(self.vert_adr[i]), int(self.vert_num[i]), int(self.tri_adr[i]), int(self.tri_num[i])
     n, nn, u, nu = int(self.normal_adr[i]), int(self.normal_num[i]), int(self.uv_adr[i]), int(self.uv_num[i])
     u1, nu1, c, nc = int(self.uv1_adr[i]), int(self.uv1_num[i]), int(self.color_adr[i]), int(self.color_num[i])
+    g, ng, g1, ng1 = int(self.tangent_adr[i]), int(self.tangent_num[i]), int(self.tangent1_adr[i]), int(self.tangent1_num[i])
+    o, no = int(self.object_normal_adr[i]), int(self.object_normal_num[i])
+    d, nd = int(self.undisplaced_normal_adr[i]), int(self.undisplaced_normal_num[i])
+    generated = int(self.generated_adr[i])
     return MeshView(
       points=self.points[v : v + nv],
       tris=self.tris[t : t + nt],
@@ -167,12 +235,56 @@ class Meshes(Table):
       uv1_idx=self.uv1_idx[t : t + nt],
       colors=self.colors[c : c + nc],
       color_idx=self.color_idx[t : t + nt],
+      tangents=self.tangents[g : g + ng],
+      tangent_idx=self.tangent_idx[t : t + nt],
+      tangents1=self.tangents[g1 : g1 + ng1],
+      tangent1_idx=self.tangent1_idx[t : t + nt],
+      object_normals=self.object_normals[o : o + no],
+      object_normal_idx=self.object_normal_idx[t : t + nt],
+      undisplaced_normals=self.undisplaced_normals[d : d + nd],
+      undisplaced_normal_idx=self.undisplaced_normal_idx[t : t + nt],
+      generated=self.generated[generated : generated + nv] if generated >= 0 else None,
     )
+
+
+def pack_original_normals(rows: Sequence[tuple[int, Mapping[str, tuple[Array, Array]]]]) -> dict[str, Array]:
+  """Assembles original-normal columns from (triangle count, layers) of each final mesh row.
+
+  The values and local indices of a layer are copied without changing its normals. An absent
+  layer keeps the -1 corner sentinel, with a broadcast view when absent from the entire table.
+  """
+  out: dict[str, Array] = {}
+  for name in ORIGINAL_NORMALS:
+    offset = 0
+    address = np.zeros(len(rows), np.int32)
+    counts = np.zeros(len(rows), np.int32)
+    vals, indices = [], []
+    absent = np.full(1, -1, np.int32)
+    for i, (ntri, layers) in enumerate(rows):
+      if name in layers:
+        values, local = layers[name]
+        address[i], counts[i] = offset, len(values)
+        offset += len(values)
+        vals.append(values)
+        indices.append(local)
+      else:
+        indices.append(np.broadcast_to(absent, (ntri, 3)))
+    out[f"{name}_adr"], out[f"{name}_num"] = address, counts
+    out[f"{name}s"] = np.concatenate(vals) if vals else np.empty((0, 3), np.float32)
+    out[f"{name}_idx"] = np.concatenate(indices) if vals else np.broadcast_to(absent, (sum(n for n, _ in rows), 3))
+  return out
 
 
 # Corner-index tables of optional attributes -> their per-mesh count column: a `.rayw` stores the
 # rows of the meshes with the attribute only (`Meshes.stored_rows`).
-SPARSE_ROWS: Final = {"uv1_idx": "uv1_num", "color_idx": "color_num"}
+SPARSE_ROWS: Final = {
+  "uv1_idx": "uv1_num",
+  "color_idx": "color_num",
+  "tangent_idx": "tangent_num",
+  "tangent1_idx": "tangent1_num",
+  "object_normal_idx": "object_normal_num",
+  "undisplaced_normal_idx": "undisplaced_normal_num",
+}
 
 
 def _rows_with(

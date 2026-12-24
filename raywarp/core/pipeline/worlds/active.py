@@ -163,6 +163,11 @@ class ActiveWorlds:
     if ids.device != self.device:
       raise ValueError(f"the active array is on {ids.device}, the renderer renders on {self.device}")
 
+  @property
+  def listed(self) -> wp.array[int, [int]] | None:
+    """The frame's per-world presence counts, independent of downstream output gates."""
+    return self._listed if self.ids is not None else None
+
   def update(self) -> None:
     """The frame's list, skip mask and resumed worlds from the ids' current content (device work;
     nothing without ids)."""

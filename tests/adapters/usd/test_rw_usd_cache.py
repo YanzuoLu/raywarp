@@ -6,6 +6,7 @@ from __future__ import annotations
 import concurrent.futures
 import errno
 import os
+import struct
 from types import SimpleNamespace
 
 import numpy as np
@@ -33,6 +34,22 @@ def _scene(tmp_path, name="scene.usda", nquad=1):
 
 def _warm(scene) -> bool:
   return "warm_load" in scene.report.timings
+
+
+def test_old_format_cache_is_rebuilt_from_the_source(tmp_path):
+  _, src, cache = _scene(tmp_path)
+  rw.formats.usd.load(src, cache=cache)
+  assert _warm(rw.formats.usd.load(src, cache=cache))
+  path, = cache.rglob("*.rayw")
+  with path.open("r+b") as file:
+    file.seek(len(rayw.MAGIC))
+    file.write(struct.pack("<I", 3))
+  with pytest.raises(ValueError, match="convert its source again"):
+    rw.Scene.load(path)
+  assert not _warm(rw.formats.usd.load(src, cache=cache))
+  rebuilt, = cache.rglob("*.rayw")
+  assert rayw.read_header(rebuilt)["version"] == 4
+  assert _warm(rw.formats.usd.load(src, cache=cache))
 
 
 def test_in_place_edit_rebuilds(tmp_path):

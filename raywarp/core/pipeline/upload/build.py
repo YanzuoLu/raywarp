@@ -35,6 +35,7 @@ import warp as wp
 from raywarp import _native as native
 from raywarp._base.types import NO_CAMERA, NO_SHADOW, ShapeType, TexRole, tex_affine, uv_xform
 from raywarp.core.pipeline.derive.fields import DeriveInputs
+from raywarp.core.pipeline.gpu_scene import generated
 from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots, StaticPoses, merged
 from raywarp.core.pipeline.gpu_scene.gpu_scene import (
   Capabilities,
@@ -53,17 +54,25 @@ from raywarp.core.pipeline.upload import lights as light_upload
 from raywarp.core.pipeline.upload import mesh_lod as mesh_lod_upload
 from raywarp.core.pipeline.upload import meshes as mesh_upload
 from raywarp.core.pipeline.upload import writable as writable_upload
-from raywarp.core.pipeline.upload.capabilities import capabilities
-from raywarp.core.pipeline.upload.materials import InstanceMaterials, PreparedMaterials, instance_materials, material_tables
+from raywarp.core.pipeline.upload.capabilities import capabilities, graph_uses
+from raywarp.core.pipeline.upload.materials import (
+  InstanceMaterials,
+  PreparedMaterials,
+  graph_arrays,
+  instance_materials,
+  material_tables,
+  material_use,
+)
 from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOptions
+from raywarp.core.pipeline.upload.reporting import report_mask
 from raywarp.core.pipeline.upload.uv_plans import UvPlans, uv_plans
+from raywarp.core.pipeline.worlds.source_frames import SourceFrames
 from raywarp.core.shade.lights.ies import IesLights
 from raywarp.core.shade.lights.portals import HostPortals
 from raywarp.scene.lighting import emissive
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
-from raywarp.scene.model.types import Column, InstanceFlags, LightKind, Rows, TextureId
-from raywarp.scene.model.unsupported import MaterialUse
+from raywarp.scene.model.types import Column, InstanceFlags, InstanceKind, LightKind, Rows, TextureId
 
 if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray
@@ -103,9 +112,10 @@ def upload[S](
 
   Raises:
     UnsupportedInputError: for an active input the core does not render
-      (`scene.model.unsupported.UNSUPPORTED`) on a material an instance references.
+      (`scene.model.unsupported.UNSUPPORTED`, or one a material's graph drives:
+      `scene.model.graph_inputs`) on a material an instance references.
   """
-  MaterialUse.of(scene.materials, scene.material_extras, _names(scene), scene.instances.material.tolist()).check()
+  material_use(scene, _names(scene), scene.instances.material.tolist()).check()
   report = scene.report
   dev = wp.get_device(device)
   writable = writable_upload.writable_rows(scene)
@@ -159,6 +169,51 @@ def _names(scene: Scene) -> list[str]:
   return [paths[p] if 0 <= p < len(paths) else "" for p in np.asarray(inst.prim).tolist()]
 
 
+def _graph_reads_uv1(scene: Scene) -> bool:
+  """Whether a material's node graph reads the meshes' second UV set."""
+  return scene.graph is not None and scene.graph.reads_uv(1)
+
+
+def _instance_stretch(
+  scene: Scene, baked: mesh_upload.BakedStretches, assets: tuple[WritableAsset, ...]
+) -> np.ndarray | None:
+  """(ninstance,) the linear map each instance's mesh copy applies to its source mesh when a
+  material graph reads its instance's source object frame (`GraphProgram.reads_source_frame` of
+  any material: an instance may be given any; None otherwise): a static copy's
+  (`BakedStretches.stretch`) after a writable copy's rest stretch (`WritableCopy.shape` of the copy
+  its sub-slot is in, baked first: `writable.bake_stretches`)."""
+  graph = scene.graph
+  if graph is None or not graph.reads_source_frame():
+    return None
+  stretch = np.asarray(baked.stretch, np.float64).copy()
+  rest = {m: copy.shape for asset in assets for copy in asset.copies for m in copy.rows if m >= 0}
+  if rest:
+    mesh = np.asarray(scene.instances.mesh, np.int64)
+    kind = np.asarray(scene.instances.kind, np.int64)
+    for i in np.flatnonzero((kind == int(InstanceKind.MESH)) & np.isin(mesh, list(rest))).tolist():
+      stretch[i] = stretch[i] @ rest[int(mesh[i])]
+  return np.ascontiguousarray(stretch, np.float32)
+
+
+def _report_missing_tangents(scene: Scene, report: LoadReport, paths: list[str]) -> None:
+  """Records, per material and UV set, the mesh instances whose material's graph reads that set's
+  tangents (`GraphProgram.tangent_sets`) where their mesh has none: the Normal Map keeps the
+  shading normal there (no other set stands in)."""
+  graph = scene.graph
+  if graph is None:
+    return
+  inst, hm = scene.instances, scene.meshes
+  mesh = np.asarray(inst.mesh, np.int64)
+  material = np.asarray(inst.material, np.int64)
+  on_mesh = (np.asarray(inst.kind) == int(InstanceKind.MESH)) & (mesh >= 0)
+  names = scene.materials.names.tolist()
+  for m in range(min(graph.nmaterial, len(names))):
+    for k in sorted(graph.tangent_sets(m)):
+      num = np.asarray(hm.tangent_num if k == 0 else hm.tangent1_num)
+      lacking = on_mesh & (material == m) & (num[np.where(on_mesh, mesh, 0)] == 0) if len(num) else on_mesh & (material == m)
+      report_mask(report.approx, f"graph.normal_map.no_tangents(uv{k})", lacking, example=lambda i, m=m: f"{names[m]}: {paths[i]}")
+
+
 def _shapes(
   scene: Scene,
   report: LoadReport,
@@ -168,28 +223,47 @@ def _shapes(
   device: wp.Device,
   xf: mesh_upload.Transforms | None = None,
   assets: tuple[WritableAsset, ...] = (),
+  normal_source: Column[np.int64] | None = None,
 ) -> _Shapes:
-  """Poses, shape types, sizes and meshes of the instances (`meshes.py`; mesh stretches but their
-  uniform scale are baked into meshes before, `bake_stretches`); `assets`: the writable meshes,
-  `writable.place`d (`Meshes.writable`)."""
+  """Poses, shape types, sizes and meshes after baking stretches and placing writable assets.
+
+  `normal_source` selects each mesh's unstretched normals (None: each mesh supplies its own).
+  """
   inst = scene.instances
   if xf is None:
     xf = mesh_upload.split_transforms(inst.xform)
   poses = mesh_upload.instance_poses(scene, xf)
   plan = mesh_upload.mesh_plan(scene, plans, report=report)
   sizes = mesh_upload.primitive_sizes(inst.kind, inst.size, xf.stretch, report=report, paths=paths)
+  tangent_sets = scene.graph.tangent_sets() if scene.graph is not None else frozenset()
+  original_sets = scene.graph.original_base_sets() if scene.graph is not None else frozenset()
+  writable = frozenset(m for asset in assets for copy in asset.copies for m in copy.rows)
   meshes, uploaded = mesh_upload.core_meshes(
     scene,
     plan.used,
-    second_set=bool(np.any(plans.uv_set == 1) and np.any(np.asarray(scene.meshes.uv1_num)[plan.used] > 0)),
+    second_set=bool(
+      (np.any(plans.uv_set == 1) or _graph_reads_uv1(scene)) and np.any(np.asarray(scene.meshes.uv1_num)[plan.used] > 0)
+    ),
     report=report,
     device=device,
     writable=bool(assets),
+    tangent_sets=tangent_sets,
+    original_sets=original_sets,
+    writable_rows=writable,
+    normal_source=normal_source,
   )
   if assets:
+    corners = meshes.corners
+    corner_rows = {
+      "tangent": len(corners.tangent) if corners is not None else 0,
+      "object_normal": len(corners.object_normal) if corners is not None else 0,
+      "undisplaced": len(corners.undisplaced) if corners is not None and corners.undisplaced is not None else 0,
+    }
     meshes.writable = writable_upload.core_declaration(
-      scene, assets, plan.used, second_set=meshes.facetexcoord.shape[0] > meshes.face.shape[0]
+      scene, assets, plan.used, second_set=meshes.facetexcoord.shape[0] > meshes.face.shape[0],
+      corner_rows=corner_rows, tangent_sets=tangent_sets, original_sets=original_sets,
     )
+  _report_missing_tangents(scene, report, paths)
   is_mesh = plan.core >= 0
   radius = np.where(is_mesh, mesh_upload.mesh_radii(scene, plan, mesh_upload.pose_scales(scene, xf)), sizes.radius)
   types = np.where(is_mesh, int(ShapeType.MESH), sizes.types).astype(np.int32)
@@ -444,6 +518,7 @@ def _upload_parts(
   device: wp.Device,
   xf: mesh_upload.Transforms | None = None,
   assets: tuple[WritableAsset, ...] = (),
+  normal_source: Column[np.int64] | None = None,
 ) -> _Parts:
   """The meshes, lights and materials of `scene` (its stretches baked but the mesh instances'
   uniform scales: `bake_stretches`).
@@ -461,7 +536,8 @@ def _upload_parts(
     pending = worker.submit(_material_tables, scene, textured, options=options, device=device)
     with report.timer("gpu.meshes"):
       plans = uv_plans(scene, report)
-      shapes = _shapes(scene, report, plans, paths=paths, device=device, xf=xf, assets=assets)
+      shapes = _shapes(scene, report, plans, paths=paths, device=device, xf=xf, assets=assets,
+                       normal_source=normal_source)
       rendered = np.flatnonzero(_visible_instances(scene)).astype(np.int32)
     digests = worker.submit(mesh_upload.register_digests, shapes.uploaded)
     with report.timer("gpu.lights"):
@@ -526,7 +602,7 @@ def _extract_light_linking(
   )
 
 
-def _upload[S](
+def _upload[S](  # noqa: PLR0915  # assembles the upload's host and device tables
   scene: Scene,
   report: LoadReport,
   device: wp.Device,
@@ -539,25 +615,46 @@ def _upload[S](
   """The upload of `upload` on `device` with its `options`; `binding_of(poses)` makes the binding of
   the poses, which carry a mesh instance's uniform scale with `scaled` (`Binding.scaled_poses`)."""
   writable = writable_upload.writable_rows(scene)
+  first_merged = None
   if options.merge_static_meshes and allow_merge:
-    scene = mesh_upload.merge_static_meshes(scene, report=report, keep=writable)
+    scene, first_merged = mesh_upload.merge_static_meshes_with_rows(
+      scene, report=report, keep=writable, prepare_material_swaps=options.prepare_material_swaps
+    )
     writable = writable_upload.writable_rows(scene)
   if options.morton_reorder and not scene.meta.get("morton_reordered"):
     scene = mesh_upload.morton_reorder_meshes(scene, report=report, skip=writable)
   names = _names(scene)
   paths = [name or f"instance {i}" for i, name in enumerate(names)]  # report examples
+  needs_generated = scene.graph is not None and scene.graph.reads_generated()
+  boxes = np.asarray(scene.meshes.aabb) if needs_generated else None
+  losses: dict[int, tuple[str, str]] = {}
   if options.mesh_lod is not None:
     with report.timer("gpu.mesh_lod"):
-      scene = mesh_lod_upload.apply_mesh_lod(scene, options.mesh_lod, report, skip=writable)
+      optimized = mesh_lod_upload.apply_mesh_lod(scene, options.mesh_lod, report, skip=writable)
+    scene = optimized.scene
+    losses.update({row: (f"mesh LOD: {reason}", generated.LOD_FIX) for row, reason in optimized.generated_loss.items()})
+  if needs_generated:
+    for row in np.flatnonzero(scene.meshes.generated_displaced).tolist():
+      losses[row] = ("a displaced mesh is missing its pre-displacement generated layer", generated.DISPLACE_FIX)
+    if first_merged is not None:
+      for row in scene.instances.mesh[first_merged:].tolist():
+        losses[row] = ("static merging discarded separate source texture spaces", generated.MERGE_FIX)
+    generated.refuse_current(scene, paths, losses)
   assets = writable_upload.declared(scene)
+  before_bake = np.asarray(scene.instances.xform)[:, :, :3]
   scene, assets = writable_upload.bake_stretches(scene, assets, scaled=scaled)
-  scene, xf = mesh_upload.bake_stretches_with_transforms(scene, scaled=scaled, report=report, paths=paths)
+  scene, xf, baked = mesh_upload.bake_stretches_with_transforms(scene, scaled=scaled, report=report, paths=paths)
   if assets:
     scene = writable_upload.place(scene, assets)
   inst = scene.instances
   n, m = len(inst), len(scene.materials)
-  parts = _upload_parts(scene, report, paths=paths, options=options, device=device, xf=xf, assets=assets)
+  parts = _upload_parts(scene, report, paths=paths, options=options, device=device, xf=xf, assets=assets,
+                        normal_source=baked.source)
   shapes, tables, lit, plans, rendered = parts.shapes, parts.tables, parts.lights, parts.plans, parts.rendered
+  if boxes is not None:
+    shapes.meshes.generated_source = generated.Sources.of(
+      scene.meshes, baked.source[shapes.plan.used], shapes.mesh, boxes, shapes.meshes.writable, losses,
+    )
   inst_mats = instance_materials(scene, tables)
   cams = env_upload.cameras(scene, report)
   pool = tables.pool
@@ -598,6 +695,10 @@ def _upload[S](
   inst_types_host = np.ascontiguousarray(shapes.types, np.int32)
   tex_size_host = np.ascontiguousarray(np.asarray(pool.sizes, np.float32))
   tex_layout_host = np.ascontiguousarray(np.asarray(pool.layouts, np.int32))
+  stretch = _instance_stretch(scene, baked, assets)
+  source_frames = None
+  if stretch is not None and scene.graph is not None and scene.graph.source_inverse_ops():
+    source_frames = SourceFrames.of(shapes.mesh, stretch, before_bake, baked.unscaled)
   return GpuScene(
     device=device,
     deformables=flex,
@@ -615,7 +716,7 @@ def _upload[S](
     bound_radius=shapes.radius,
     meshes=shapes.meshes,
     mesh_instances=shapes.instances,
-    material_uv=mesh_upload.material_uv_tables(scene, shapes.plan, plans, device=device),
+    material_uv=mesh_upload.material_uv_tables(scene, shapes.plan, plans, graph_uv1=_graph_reads_uv1(scene), device=device),
     textures=pool.textures,
     _texture_slots_by_source=pool.slots_by_source(),
     texture_array=bake_cache.register_texture_array(
@@ -644,7 +745,7 @@ def _upload[S](
     optics_inputs=inst_mats.inputs,
     instance_names=names,
     instance_labels=inst.label_of() if np.any(np.asarray(inst.label) >= 0) else [],
-    material_use=MaterialUse.of(scene.materials, scene.material_extras, names, inst.material.tolist()),
+    material_use=material_use(scene, names, inst.material.tolist()),
     report=report,
     layers=_layer_tables(scene, tables, shapes, caps),
     portals=lit.portals,
@@ -653,4 +754,13 @@ def _upload[S](
     shadow_link_mask=shadow_link_mask,
     inst_light_link_mask=inst_light_link_mask,
     inst_shadow_link_mask=inst_shadow_link_mask,
+    graph=None if scene.graph is None else graph_arrays(scene.graph, tables.graph_image_slots, device=device),
+    instance_stretch=None if stretch is None else wp.array(stretch, dtype=wp.mat33, device=device),
+    _source_frames=source_frames,
+    _first_merged_instance=first_merged,
+    _graph_image_slots=dict(tables.graph_image_slots),
+    _graph_uses=graph_uses(scene, tables, plan=shapes.plan, inst=inst_mats),
+    _graph_camera_rows=frozenset()
+    if scene.graph is None
+    else frozenset(m for m in range(scene.graph.nmaterial) if scene.graph.reads_camera(m)),
   )

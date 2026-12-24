@@ -16,6 +16,7 @@ from raywarp.core.pipeline.gpu_scene import dynamic_meshes
 from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes
 from raywarp.core.pipeline.gpu_scene.writable import Change, corner_plan
 from raywarp.core.pipeline.platform.device import host_copy
+from raywarp.core.shade.ao import contact
 from raywarp.core.shade.materials import octahedral
 from raywarp.scene.model.material import OpenPbrExtras
 from raywarp.scene.model.mesh_update import MeshCapacity, MeshPeak, MeshUpdate
@@ -143,7 +144,8 @@ def test_upload_places_the_writable_segments_after_the_static_rows(device):
   assert writable is not None
   (asset,) = writable.assets
   assert len(asset.copies) == 2 and asset.copies[1].mirrored
-  assert writable.tail == {"vert": 3, "face": 1, "normal": 0, "uv": 0, "color": 0}
+  assert writable.tail == {"vert": 3, "face": 1, "normal": 0, "uv": 0, "color": 0,
+                           "tangent": 0, "object_normal": 0, "undisplaced": 0}
   vertadr, faceadr = host_copy(gpu.meshes.vertadr), host_copy(gpu.meshes.faceadr)
   first, mirrored = asset.copies
   assert [int(faceadr[m]) for m in first.rows] == [1, 25] and int(vertadr[first.rows[0]]) == 3
@@ -504,8 +506,7 @@ def test_updates_bake_only_the_corner_values_they_change(monkeypatch, device):
 # Sub-slots declared empty ------------------------------------------------------------------------
 
 _WIDTHS = {"normals": 3, "uv0": 2, "uv1": 2, "colors": 4}
-# The first frame of an asset declared empty: the grid with tilted normals and both UV sets (flat:
-# a box, not a round mesh, to the contact occlusion of every declaration).
+# The first frame of an asset declared empty: the grid with tilted normals and both UV sets.
 _SHEET = {
   "normals": np.tile(np.array([0.0, 0.6, 0.8], np.float32), (8, 3, 1)),
   "uv0": _EDGE_UV,
@@ -603,6 +604,109 @@ def test_one_writer_per_scene(device):
   other.close()
   first.close()
   _registry(gpu).close()  # free again once closed
+
+
+# Contact AO round flags ---------------------------------------------------------------------------
+
+
+def _ball(n: int = 6) -> tuple[np.ndarray, np.ndarray]:
+  """A UV sphere of radius 0.5 (points, triangles): a round mesh to the contact AO."""
+  t, p = np.meshgrid(np.pi * np.arange(1, n) / n, np.pi * np.arange(2 * n) / n, indexing="ij")
+  ring = 0.5 * np.stack([np.sin(t) * np.cos(p), np.sin(t) * np.sin(p), np.cos(t)], axis=-1).reshape(-1, 3)
+  points = np.concatenate([[[0.0, 0.0, 0.5], [0.0, 0.0, -0.5]], ring]).astype(np.float32)
+
+  def at(i: int, j: int) -> int:
+    return 2 + i * 2 * n + j % (2 * n)
+
+  tris = [(0, at(0, j), at(0, j + 1)) for j in range(2 * n)] + [(1, at(n - 2, j + 1), at(n - 2, j)) for j in range(2 * n)]
+  for i in range(n - 2):
+    for j in range(2 * n):
+      tris += [(at(i, j), at(i + 1, j), at(i, j + 1)), (at(i, j + 1), at(i + 1, j), at(i + 1, j + 1))]
+  return points, np.asarray(tris, np.int32)
+
+
+def _cornered(c: float) -> tuple[np.ndarray, np.ndarray]:
+  """The ball and a vertex at c times each corner of its box (1: the ball's box, a box to the
+  contact AO; their mean distance to the corners over the half diagonal 1 - c: round up to 0.8)."""
+  ball, tris = _ball()
+  corners = 0.5 * c * np.array([[(k >> a & 1) * 2.0 - 1.0 for a in range(3)] for k in range(8)])
+  n = len(ball)
+  return np.concatenate([ball, corners]).astype(np.float32), np.r_[tris, [[n + k, 2, 3] for k in range(8)]].astype(np.int32)
+
+
+def _round_scene(initial: MeshUpdate) -> rw.Scene:
+  """A static triangle and writable asset 0 of two materials from `initial`, as it is and stretched
+  (a copy of its own)."""
+  b = rw.SceneBuilder()
+  ma, mb = _materials(b)
+  floor = b.add_mesh(np.array([[-3, -3, -1], [3, -3, -1], [0, 3, -1]], np.float32), np.array([[0, 1, 2]], np.int32))
+  b.add_instance("mesh", mesh=floor, material=ma, path="floor")
+  ids = b.add_dynamic_mesh(0, initial, materials=[ma, mb], capacity=MeshCapacity(1000, (1000, 1000)))
+  for k, xf in enumerate((_IDENTITY, _STRETCH)):
+    for m, mesh in ids.items():
+      b.add_instance("mesh", mesh=mesh, material=m, xform=xf, path=f"d0{k}_m{m}")
+  return b.build()
+
+
+def _cpu_round(gpu: rw.GpuScene) -> tuple[list[int], np.ndarray]:
+  """The writable rows and their round flags as `contact.round_meshes` gives their points (0
+  without triangles)."""
+  meshes = gpu.meshes
+  rows = [row for asset in meshes.writable.assets for copy in asset.copies for row in copy.rows]  # type: ignore[union-attr]
+  return rows, np.array([contact.round_meshes([meshes.points[r]])[0] if len(meshes.faces[r]) else 0 for r in rows])
+
+
+_NOTHING = MeshUpdate(0, np.zeros((0, 3), np.float32), triangles=np.zeros((0, 3), np.int32), material=np.zeros(0, np.int32))
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("compact", [False, True])
+def test_writable_rows_take_the_round_class_of_their_copies(device, compact):
+  ball, tris = _ball()
+  one = np.ones(len(tris), np.int32)
+  half = (np.arange(len(tris)) % 2).astype(np.int32)
+  corner = np.r_[half, np.zeros(8, np.int32)]
+  # (what, update, (copies classified, rows written))
+  steps = [
+    ("a ball", _update(0, ball, tris, half), (2, 4)),
+    ("a vertex at each corner of the same box", _update(0, *_cornered(1.0), corner), (2, 4)),
+    ("the ball again", _update(0, ball, tris, half), (2, 4)),
+    ("round, just", _update(0, *_cornered(0.79), corner), (2, 4)),
+    ("a box, just", _update(0, *_cornered(0.81), corner), (2, 4)),
+    ("flat", _update(0, ball * np.float32((1, 1, 0)), tris, half), (2, 4)),
+    ("nothing", _NOTHING, (2, 4)),
+    ("the ball from nothing", _update(0, ball, tris, half), (2, 4)),
+    ("all of it on one material", _update(0, ball, tris, one), (0, 2)),
+    ("a new cut", _update(0, ball, tris[::-1].copy(), one), (0, 0)),
+    ("the same content", _update(0, ball.copy(), tris[::-1].copy(), one), (0, 0)),
+    ("both materials again", _update(0, ball, tris, half), (0, 2)),
+  ]
+  gpu = rw.upload(_round_scene(_NOTHING), device)
+  peak = MeshPeak(vertices=140, triangles=256, normal_corners=0, uv0_corners=0, uv1_corners=0, color_corners=0)
+  reg = _registry(gpu, budget=200_000, peak=peak) if compact else _registry(gpu)
+  try:
+    assert reg.mode == ("compact" if compact else "fixed")
+    mesh_round = wp.zeros(len(gpu.meshes.points), dtype=int, device=device)
+    work = reg.take_shapes(every=True)
+    assert len(work.copies) == 0 and len(work.rows) == 4  # no copy has vertices
+    flags = contact.WritableRound(work, gpu.device)
+    flags.write(work, gpu.meshes.vert, mesh_round)
+    for frame, (what, update, writes) in enumerate(steps, 1):
+      reg.update([update], frame=frame, sample=0)
+      work = reg.take_shapes()
+      assert (len(work.copies), len(work.rows)) == writes, what
+      flags.write(work, gpu.meshes.vert, mesh_round)
+      rows, want = _cpu_round(gpu)
+      np.testing.assert_array_equal(host_copy(mesh_round)[rows], want, err_msg=what)
+      if what in ("a ball", "the ball again", "round, just"):
+        assert want.all(), what
+      if what in ("a vertex at each corner of the same box", "a box, just", "flat", "nothing"):
+        assert not want.any(), what
+    reg.stop_shapes()  # its reader gone: nothing logged
+    reg.update([_update(0, ball * 1.5, tris, half)], frame=99, sample=0)
+    assert reg._shapes is None  # noqa: SLF001
+  finally:
+    reg.close()
 
 
 # Renders against a static rebuild -----------------------------------------------------------------
@@ -736,6 +840,59 @@ def test_a_slot_declared_empty_renders_its_first_frame_as_an_upload_of_it(device
     attrs[pool], attrs[index] = _SHEET[n].reshape(-1, _WIDTHS[n]), corners
   b.add_instance("mesh", mesh=b.add_mesh(_GRID, _TRIS, **attrs), material=ma, path=f"d00_m{ma}")
   _assert_same(got, render(b.build(), []), what)
+
+
+@pytest.mark.slow  # CPU kernels for three renderers (~1 min)
+@pytest.mark.parametrize("device", _DEVICES)
+def test_a_ball_written_into_an_empty_slot_occludes_as_one_declared_with_it(device):
+  settings = rw.RenderSettings.balanced(
+    **{
+      "outputs": rw.Outputs.of("hdr", "rgb", "depth"),
+      "performance.traversal": "software",
+      "gi.enabled": False,
+      "environment.enabled": False,
+    }
+  )
+  ball, tris = _ball()
+
+  def render(initial: MeshUpdate, updates: list[MeshUpdate], ao: float) -> dict[str, np.ndarray]:
+    b = rw.SceneBuilder()
+    ma, _ = _materials(b)
+    floor = np.array([[-3, -3, -0.55], [3, -3, -0.55], [0, 3, -0.55]], np.float32)
+    b.add_instance("mesh", mesh=b.add_mesh(floor, np.array([[0, 1, 2]], np.int32)), material=ma, path="floor")
+    ids = b.add_dynamic_mesh(0, initial, materials=[ma], capacity=MeshCapacity(100, (200,)))
+    b.add_instance("mesh", mesh=ids[ma], material=ma, path=f"d00_m{ma}")
+    scene = b.build().with_lighting(rw.Lighting([rw.Light.point((0.5, 0.3, 2.5))]))
+    r = rw.Renderer(
+      rw.upload(scene, device),
+      nworld=1,
+      cameras=[rw.CameraSpec(fovy=60.0)],
+      resolution=(48, 32),
+      settings=settings.replace({"lighting.contact_ao": ao}),
+    )
+    try:
+      r.camera_pose.assign(np.array([[[0.3, 0.2, 4.0, 0.0, 0.0, 0.0, 1.0]]], np.float32))
+      if updates:
+        r.update_meshes(updates, frame=0)
+      r.render()
+      out = {name: getattr(r.outputs, name).numpy().copy() for name in ("hdr", "rgb")}
+      if ao:
+        out["round"] = host_copy(r._proxies._round)[int(ids[ma])]  # noqa: SLF001
+        out["kind"] = r._proxies.proxies.kind.numpy().copy()  # noqa: SLF001
+      return out
+    finally:
+      r.close()
+
+  shown = MeshUpdate(0, ball, triangles=tris)
+  written = render(MeshUpdate(0, np.zeros((0, 3), np.float32), triangles=np.zeros((0, 3), np.int32)), [shown], 0.35)
+  declared = render(shown, [], 0.35)
+  assert written["round"] == declared["round"] == 1
+  np.testing.assert_array_equal(written["kind"], declared["kind"])
+  assert (declared["kind"] == contact.KIND_ELLIPSOID).all()
+  for name in ("hdr", "rgb"):
+    np.testing.assert_array_equal(written[name], declared[name], err_msg=name)
+  # The occlusion acts: without it the floor beside the ball is lit otherwise.
+  assert (render(shown, [], 0.0)["hdr"] != declared["hdr"]).any()
 
 
 @pytest.mark.slow  # CPU kernels (~1 min)

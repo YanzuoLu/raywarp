@@ -100,6 +100,23 @@ def sw_fast_mode(
   has_reflective: bool | None = None,
   out_bits: int | None = None,
 ) -> tuple[SwFastMode, bool, bool]:
+  """Selects `(mode, textures, has_meshes)` for `ctx` across core and lazy rich kernels
+  (`_sw_fast_mode`); a scene with node graphs shades (color or surface outputs) in the full
+  textured templates only: `("glass", True, True)` where a scene needs glass, `("refl", True,
+  True)` otherwise."""
+  mode, use_tex, has_meshes = _sw_fast_mode(ctx, has_reflective=has_reflective, out_bits=out_bits)
+  bits = ctx.buffers.layout.bits if out_bits is None else out_bits
+  if ctx.scene.graph is not None and (ctx.effective.any_rgb or bits & OUT_RICH_AOVS):
+    return ("glass" if mode == "glass" else "refl"), True, True
+  return mode, use_tex, has_meshes
+
+
+def _sw_fast_mode(
+  ctx: FrameContext,
+  *,
+  has_reflective: bool | None = None,
+  out_bits: int | None = None,
+) -> tuple[SwFastMode, bool, bool]:
   """Selects `(mode, textures, has_meshes)` for `ctx` across core and lazy rich kernels.
 
   Modes:
@@ -248,6 +265,7 @@ class SwFastKey:
     resolve: the SPP resolve pass runs (`spp`, `refl`; always for `glass`).
     motion: `write_rich_motion` runs after the primary pass (`aov`, `refl`, `glass`).
     soft_filter: the penumbra filter runs after the bounce pass (`refl`, `glass`).
+    graph: material programs are evaluated by the textured `refl` and `glass` variants.
   """
 
   mode: SwFastMode
@@ -260,6 +278,7 @@ class SwFastKey:
   resolve: bool = False
   motion: bool = False
   soft_filter: bool = False
+  graph: bool = False
 
   @staticmethod
   def of(  # noqa: PLR0913 (one flag per field)
@@ -274,6 +293,7 @@ class SwFastKey:
     resolve: bool,
     motion: bool,
     soft_filter: bool,
+    graph: bool = False,
   ) -> SwFastKey:
     """The key of `mode` with the flags its kernels do not read dropped and the ones they read
     legalized as their factories do (`make_sw_fast_pbr`, `make_sw_fast_pbr_spp`)."""
@@ -300,9 +320,11 @@ class SwFastKey:
       return SwFastKey("aov", aniso=aniso, motion=motion)
     if mode == "refl":
       return SwFastKey(
-        "refl", textures=textures, aniso=aniso and textures, resolve=resolve, motion=motion, soft_filter=soft_filter
+        "refl", textures=textures or graph, aniso=aniso and textures, resolve=resolve, motion=motion,
+        soft_filter=soft_filter, graph=graph,
       )
-    return SwFastKey("glass", textures=textures, resolve=True, motion=motion, soft_filter=soft_filter)
+    return SwFastKey("glass", textures=textures or graph, resolve=True, motion=motion, soft_filter=soft_filter,
+                     graph=graph)
 
 
 _SW_FAST_KEY_FLAGS: Final = (
@@ -315,6 +337,7 @@ _SW_FAST_KEY_FLAGS: Final = (
   "resolve",
   "motion",
   "soft_filter",
+  "graph",
 )
 
 
@@ -345,6 +368,8 @@ def sw_fast_key(
     resolve=resolve,
     motion=ctx.history is not None and eff.any_rgb,
     soft_filter=_uses_soft_filter(ctx, has_soft_casters=has_soft_casters),
+    graph=ctx.scene.graph is not None and (eff.any_rgb or (out_bits if out_bits is not None else ctx.buffers.layout.bits)
+                                            & OUT_RICH_AOVS != 0),
   )
 
 
@@ -427,10 +452,10 @@ def sw_fast_kernels(key: SwFastKey) -> SwFastKernels:
     return SwFastKernels(primary, resolve=resolve)
   glass = key.mode == "glass"
   return SwFastKernels(
-    rich.make_sw_fast_pbr_glass(textures=key.textures)
+    rich.make_sw_fast_pbr_glass(textures=key.textures, graph=key.graph)
     if glass
-    else rich.make_sw_fast_pbr_refl(textures=key.textures, aniso=key.aniso),
-    bounce=rich.make_sw_fast_pbr_refl_bounce(textures=key.textures or glass, glass=glass),
+    else rich.make_sw_fast_pbr_refl(textures=key.textures, aniso=key.aniso, graph=key.graph),
+    bounce=rich.make_sw_fast_pbr_refl_bounce(textures=key.textures or glass, glass=glass, graph=key.graph),
     zero_queue=rich.make_sw_fast_zero_refl_queue(),
     resolve=resolve,
     motion=motion,
@@ -844,6 +869,11 @@ class SoftwareInlineFastRenderer:
     k_bounce = kernels.bounce
     is_glass = key.mode == "glass"
     chunk_lim = _SW_REFL_CHUNK_THREADS
+    if ctx.scene.graph is not None:
+      # Each launch spans at most one scratch block of lanes (`graph.lane_of`); the glass pass
+      # queues up to two reflections per slot, each a lane of the bounce pass.
+      lanes = ctx.tables.graph_scratch.shape[2]
+      chunk_lim = min(chunk_lim, lanes // 2 if is_glass else lanes)
     chunk_cap = min(sample_threads, chunk_lim) * (2 if is_glass else 1)
     rq = self._ensure_refl_queue(
       chunk_cap,

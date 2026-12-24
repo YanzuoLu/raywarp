@@ -25,8 +25,9 @@ from typing import TYPE_CHECKING, Final, Literal, final, override
 import numpy as np
 
 from raywarp.scene.model.lights import Lights
+from raywarp.scene.model.mesh_update import generated_values
 from raywarp.scene.model.scene import Scene
-from raywarp.scene.model.tables import Images, Meshes
+from raywarp.scene.model.tables import ORIGINAL_NORMALS, Images, Meshes, pack_original_normals
 from raywarp.scene.model.types import Array, InstanceFlags, InstanceKind, LightKind
 
 if TYPE_CHECKING:
@@ -84,6 +85,13 @@ _MESH_BLOB_KEYS: Final = (
   "uv1_idx",
   "colors",
   "color_idx",
+  "tangents",
+  "tangent_idx",
+  "tangents1",
+  "tangent1_idx",
+  *(key for name in ORIGINAL_NORMALS for key in (f"{name}s", f"{name}_idx")),
+  "generated",
+  "generated_displaced",
   "aabb",
 )
 
@@ -100,7 +108,7 @@ def _hash_arrays(*arrays: Array) -> bytes:
 
 
 def _hash_mesh_row(meshes: Meshes, i: int) -> bytes:
-  """16-byte content digest of mesh row `i` covering geometry and all per-corner attributes."""
+  """16-byte content digest of mesh row `i`, including its authored source coordinates."""
   v = meshes.get(i)
   return _hash_arrays(
     v.points,
@@ -113,7 +121,14 @@ def _hash_mesh_row(meshes: Meshes, i: int) -> bytes:
     v.uv1_idx,
     v.colors,
     v.color_idx,
+    v.tangents,
+    v.tangent_idx,
+    v.tangents1,
+    v.tangent1_idx,
+    *(getattr(v, key) for name in ORIGINAL_NORMALS for key in (f"{name}s", f"{name}_idx")),
     meshes.aabb[i],
+    *((v.generated,) if v.generated is not None else ()),
+    *((np.asarray(meshes.generated_displaced[i : i + 1]),) if meshes.generated_displaced[i] else ()),
   )
 
 
@@ -502,6 +517,14 @@ def extract_mesh_blob(scene: Scene, index: int) -> dict[str, Array]:
     "uv1_idx": np.ascontiguousarray(v.uv1_idx, np.int32),
     "colors": np.ascontiguousarray(v.colors, np.float32),
     "color_idx": np.ascontiguousarray(v.color_idx, np.int32),
+    "tangents": np.ascontiguousarray(v.tangents, np.float32),
+    "tangent_idx": np.ascontiguousarray(v.tangent_idx, np.int32),
+    "tangents1": np.ascontiguousarray(v.tangents1, np.float32),
+    "tangent1_idx": np.ascontiguousarray(v.tangent1_idx, np.int32),
+    **{f"{name}s": np.ascontiguousarray(getattr(v, f"{name}s"), np.float32) for name in ORIGINAL_NORMALS},
+    **{f"{name}_idx": np.ascontiguousarray(getattr(v, f"{name}_idx"), np.int32) for name in ORIGINAL_NORMALS},
+    "generated": np.ascontiguousarray(v.generated, "<f4") if v.generated is not None else np.empty((0, 3), "<f4"),
+    "generated_displaced": np.ascontiguousarray(scene.meshes.generated_displaced[index : index + 1]),
     "aabb": np.ascontiguousarray(scene.meshes.aabb[index], np.float32),
   }
 
@@ -522,7 +545,9 @@ def extract_image_blob(scene: Scene, index: int) -> dict[str, Array]:
   }
 
 
-def assemble_meshes(digests: list[bytes], blob_store: Mapping[bytes, Mapping[str, Array]]) -> Meshes:
+def assemble_meshes(  # noqa: PLR0915  # a single pass over the rows and their packed pools
+  digests: list[bytes], blob_store: Mapping[bytes, Mapping[str, Array]]
+) -> Meshes:
   """Rebuilds a packed host `Meshes` table from content-addressed per-mesh blobs."""
   if not digests:
     return Meshes.from_columns({})
@@ -540,11 +565,21 @@ def assemble_meshes(digests: list[bytes], blob_store: Mapping[bytes, Mapping[str
   uv1_num = np.zeros(n, np.int32)
   color_adr = np.zeros(n, np.int32)
   color_num = np.zeros(n, np.int32)
+  tangent_adr = np.zeros(n, np.int32)
+  tangent_num = np.zeros(n, np.int32)
+  tangent1_adr = np.zeros(n, np.int32)
+  tangent1_num = np.zeros(n, np.int32)
   aabb = np.zeros((n, 2, 3), np.float32)
 
   pts_l, tris_l, nrm_l, nidx_l = [], [], [], []
   uv_l, uidx_l, u1idx_l, col_l, cidx_l = [], [], [], [], []
-  v_off = t_off = n_off = u_off = c_off = 0
+  tan_l, gidx_l, g1idx_l = [], [], []
+  originals: list[tuple[int, dict[str, tuple[Array, Array]]]] = []
+  generated_rows = []
+  generated_adr = np.full(n, -1, np.int32)
+  generated_displaced = np.zeros(n, np.uint8)
+  source_offset = 0
+  v_off = t_off = n_off = u_off = c_off = g_off = 0
   for i, b in enumerate(blobs):
     p, tr = b["points"], b["tris"]
     nr, ni = b["normals"], b["normal_idx"]
@@ -558,7 +593,23 @@ def assemble_meshes(digests: list[bytes], blob_store: Mapping[bytes, Mapping[str
     uv1_adr[i], uv1_num[i] = u_off, len(u1)
     u_off += len(u1)
     color_adr[i], color_num[i] = c_off, len(co)
+    g0, gi0, g1, gi1 = b["tangents"], b["tangent_idx"], b["tangents1"], b["tangent1_idx"]
+    tangent_adr[i], tangent_num[i] = g_off, len(g0)
+    tangent1_adr[i], tangent1_num[i] = g_off + len(g0), len(g1)
+    g_off += len(g0) + len(g1)
+    tan_l.extend(g for g in (g0, g1) if len(g))
+    gidx_l.append(gi0)
+    g1idx_l.append(gi1)
+    values = {name: (b[f"{name}s"], b[f"{name}_idx"]) for name in ORIGINAL_NORMALS}
+    originals.append((len(tr), {name: pair for name, pair in values.items() if len(pair[0])}))
     aabb[i] = b["aabb"]
+    if "generated_displaced" in b:
+      generated_displaced[i] = b["generated_displaced"][0]
+    if (generated := b.get("generated")) is not None and len(generated):
+      generated = generated_values(generated, len(p))
+      generated_adr[i] = source_offset
+      generated_rows.append(generated)
+      source_offset += len(generated)
     v_off += len(p)
     t_off += len(tr)
     n_off += len(nr)
@@ -591,7 +642,14 @@ def assemble_meshes(digests: list[bytes], blob_store: Mapping[bytes, Mapping[str
     "uv1_num": uv1_num,
     "color_adr": color_adr,
     "color_num": color_num,
+    "tangent_adr": tangent_adr,
+    "tangent_num": tangent_num,
+    "tangent1_adr": tangent1_adr,
+    "tangent1_num": tangent1_num,
     "aabb": aabb,
+    "generated_adr": generated_adr,
+    "generated_displaced": generated_displaced,
+    "generated": np.concatenate(generated_rows) if generated_rows else np.empty((0, 3), "<f4"),
     "points": np.concatenate(pts_l, axis=0) if pts_l else np.zeros((0, 3), np.float32),
     "tris": np.concatenate(tris_l, axis=0) if tris_l else np.zeros((0, 3), np.int32),
     "normals": np.concatenate(nrm_l, axis=0) if nrm_l else np.zeros((0, 3), np.float32),
@@ -601,6 +659,10 @@ def assemble_meshes(digests: list[bytes], blob_store: Mapping[bytes, Mapping[str
     "uv1_idx": np.concatenate(u1idx_l, axis=0) if u1idx_l else np.zeros((0, 3), np.int32),
     "colors": np.concatenate(col_l, axis=0) if col_l else np.zeros((0, 4), np.float32),
     "color_idx": np.concatenate(cidx_l, axis=0) if cidx_l else np.zeros((0, 3), np.int32),
+    "tangents": np.concatenate(tan_l, axis=0) if tan_l else np.zeros((0, 4), np.float32),
+    "tangent_idx": np.concatenate(gidx_l, axis=0) if gidx_l else np.zeros((0, 3), np.int32),
+    "tangent1_idx": np.concatenate(g1idx_l, axis=0) if g1idx_l else np.zeros((0, 3), np.int32),
+    **pack_original_normals(originals),
   })
 
 

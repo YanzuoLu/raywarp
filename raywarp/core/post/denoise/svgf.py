@@ -50,7 +50,7 @@ from raywarp.core.post.display.helpers import read_hdr as _read_hdr
 from raywarp.core.post.display.helpers import read_scalar as _read_scalar
 from raywarp.core.post.display.helpers import read_vec3 as _read_vec3
 from raywarp.core.post.grading import color, transform
-from raywarp.core.post.temporal.state import Temporal, previous_pixel, read_motion
+from raywarp.core.post.temporal.state import Temporal, color_history_reset, previous_pixel, read_motion
 from raywarp.core.shade.materials import octahedral
 from raywarp.core.trace.rays import camera
 
@@ -583,7 +583,7 @@ def svgf_reproject(
   # Signed residual keeps emission, alpha-blended translucency (opacity < 1), and fog attenuation.
   residual_out[w, adr] = hdr_cur - (wp.cw_mul(diff_cur, albedo_d) + spec_cur)
 
-  is_reset = tmp.reset_history[w] != wp.uint8(0) or tmp.count[w, c_id] == 0
+  is_reset = color_history_reset(tmp, w, c_id)
   status = int(u8s(out, out.table.flow_status, 1)[w, adr])
   y = i // width
   x = i - y * width

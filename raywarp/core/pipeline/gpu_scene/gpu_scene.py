@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import threading
 import weakref
@@ -41,7 +42,16 @@ import numpy as np
 import warp as wp
 
 from raywarp._base.records import record_field
-from raywarp._base.types import NO_CAMERA, NO_SHADOW, UV_IDENTITY, UV_MESH, ColorRule, MaterialUvMapping, MeshAdr
+from raywarp._base.types import (
+  NO_CAMERA,
+  NO_SHADOW,
+  UV_IDENTITY,
+  UV_MESH,
+  ColorRule,
+  MaterialUvMapping,
+  MeshAdr,
+  RayVisibility,
+)
 from raywarp.core.kernels.abi.rays import MeshInstance
 from raywarp.core.pipeline.gpu_scene.camera_checks import check_frame, check_lens
 from raywarp.core.pipeline.gpu_scene.deformables import Deformables
@@ -63,9 +73,13 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.derive.fields import DeriveInputs
   from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots
   from raywarp.core.pipeline.gpu_scene.dynamic_meshes import DynamicMeshes
+  from raywarp.core.pipeline.gpu_scene.generated import Sources
   from raywarp.core.pipeline.textures.dynamic import DynamicTextureBank
+  from raywarp.core.pipeline.upload.materials import GraphArrays
   from raywarp.core.pipeline.upload.optics import OpticsInputs
+  from raywarp.core.pipeline.worlds.source_frames import SourceFrames
   from raywarp.core.shade.materials.material import SurfaceExt
+  from raywarp.scene.model.shader_graph import GraphUse
   from raywarp.settings.fields import OutputKind
 
 
@@ -620,6 +634,50 @@ def pack_mesh_adr(
 
 
 @final
+@dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
+class CornerFrames:
+  """The meshes' tangent frames as a node graph's tangent space reads them
+  (`material.GraphTables`), one row per triangle corner in each mesh's face order: corner c of
+  face f of a mesh at `adr + 3 f + c`.
+
+  Attributes:
+    tangent_adr: (nmesh,) the first row in `tangent` of each mesh's UV set 0 and 1 tangents (-1:
+      none, or not read).
+    tangent: the corners' object-space tangents and bitangent signs (`Meshes.tangents` of the host).
+    object_normal_adr: (nmesh,) the first row in `object_normal` of each mesh's object-space
+      normals (-1: none).
+    object_normal: the corners' object-space normals as authored, or the unpacked normals before
+      the mesh copy's stretch.
+    undisplaced_adr: the first row of each mesh in `undisplaced` (-1: none), or None if no pool.
+    undisplaced: original object-space normals before displacement. Three zero corners denote a
+      triangle without a base, even when its layer is declared.
+  """
+
+  tangent_adr: wp.array[wp.vec2i, [int]]
+  tangent: wp.array[wp.vec4, [int]]
+  object_normal_adr: wp.array[int, [int]]
+  object_normal: wp.array[wp.vec3, [int]]
+  undisplaced_adr: wp.array[int, [int]] | None = None
+  undisplaced: wp.array[wp.vec3, [int]] | None = None
+  # An empty per-instance stretch table (`GpuScene.instance_stretch` unused: the identity).
+  instance_stretch: wp.array[wp.mat33, [int]] | None = None
+
+
+@functools.cache
+def no_corner_frames(device: str) -> CornerFrames:
+  """The empty `CornerFrames` on `device` (no graph reads a tangent space)."""
+  return CornerFrames(
+    tangent_adr=wp.empty(0, dtype=wp.vec2i, device=device),
+    tangent=wp.empty(0, dtype=wp.vec4, device=device),
+    object_normal_adr=wp.empty(0, dtype=int, device=device),
+    object_normal=wp.empty(0, dtype=wp.vec3, device=device),
+    undisplaced_adr=wp.empty(0, dtype=int, device=device),
+    undisplaced=wp.empty(0, dtype=wp.vec3, device=device),
+    instance_stretch=wp.empty(0, dtype=wp.mat33, device=device),
+  )
+
+
+@final
 @dataclasses.dataclass(kw_only=True)
 class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
   """Triangle meshes shared by every world, and their BLASes.
@@ -667,10 +725,14 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
   # Packed-node addresses of the height-field BLASes (`trace.accel.packed`; their owner repacks them
   # after a terrain refit), aligned with `hfield_bvh_id`.
   hfield_nodes: wp.array[wp.uint64, [int]] | None = None
+  # Host-only source candidates; each Renderer binds its own reachable device pool.
+  generated_source: Sources | None = None
   # The writable meshes (`gpu_scene/writable.py`; None: none), and the one Renderer rewriting them
   # (`dynamic_meshes.DynamicMeshes`, weakly: its lease, `acquire_writer`).
   writable: WritableMeshes | None = None
   _writer: weakref.ref[DynamicMeshes] | None = dataclasses.field(default=None, init=False, repr=False, compare=False)
+  # The corner tangent frames a node graph's tangent space reads (None: none read).
+  corners: CornerFrames | None = None
   # BLASes by (constructor, framed, every mesh used): their ids and the wp.Mesh objects that keep
   # them alive. The `used` part keeps the tables built with placeholders alive after `use_all`
   # (a Renderer created before it still traces them, also after a constructor change).
@@ -1061,6 +1123,14 @@ class GpuScene[S]:
     layers: the layered lobes' static tables (None: a source without them, e.g. MuJoCo).
     _texture_slots_by_source: per host texture of the uploaded `Scene`, the texture slots built
       from it (`texture_slots`); None for a source not uploaded from a `Scene` (e.g. MuJoCo).
+    graph: the materials' node graphs on the device (`upload.materials.GraphArrays`; None: no
+      material has one).
+    _graph_image_slots: each IMAGE binding row of the scene's graphs -> the core texture slot its
+      device copy names (`upload.materials.graph_image_slots`), for whoever re-registers images.
+    _graph_uses: what each material row's graph leaves can do (`shader_graph.GraphUse`, one per
+      material row; empty: no material has a graph), read by `dispatch.needs_transport`.
+    _graph_camera_rows: the material rows whose graph reads the render camera (Camera, Window:
+      `GraphProgram.reads_camera`), what they show changing when a camera moves.
   """
 
   device: wp.Device
@@ -1114,6 +1184,16 @@ class GpuScene[S]:
   _texture_slots_by_source: tuple[tuple[int, ...], ...] | None = None
   # What a scene with writable meshes was uploaded from (`Renderer.register_mesh`; None: without).
   source: WritableSource | None = None
+  graph: GraphArrays | None = None
+  # (ninstance,) the linear map each instance's mesh copy applies to its source mesh
+  # (`upload/meshes.BakedStretches`) when a node graph reads its instance's source object frame
+  # (`GraphProgram.reads_source_frame`; None otherwise).
+  instance_stretch: wp.array[wp.mat33, [int]] | None = None
+  _source_frames: SourceFrames | None = None
+  _first_merged_instance: int | None = None
+  _graph_image_slots: dict[int, int] = dataclasses.field(default_factory=dict)
+  _graph_uses: tuple[GraphUse, ...] = ()
+  _graph_camera_rows: frozenset[int] = frozenset()
 
   def __post_init__(self) -> None:
     """Attaches any thread-local `SurfaceExt` table prepared for `self.layers.flags`."""
@@ -1178,6 +1258,16 @@ def ray_bits(scene: GpuScene) -> np.ndarray[[int], np.dtype[np.int32]]:
   passed by (`types.NO_SHADOW`, `types.NO_CAMERA`): the same in every world, kept by the per-world
   composition of the others (`core/pipeline/worlds/optics.py`)."""
   return (np.asarray(scene.instance_twosided[: scene.ninstance]) & (NO_SHADOW | NO_CAMERA)).astype(np.int32)
+
+
+def initial_ray_visibility(scene: GpuScene) -> np.ndarray[[int], np.dtype[np.int32]]:
+  """(ninstance,) the `RayVisibility` bits of the rays that see each instance by its scene flags:
+  every kind but camera rays where `camera_free`, shadow rays where `shadow_free` (the first value
+  of a declared "instance.ray_visibility" column, `sharing.PerWorld.ray_visibility`)."""
+  out = np.full(scene.ninstance, int(RayVisibility.ALL), np.int32)
+  out[camera_free(scene)] &= ~int(RayVisibility.CAMERA)
+  out[shadow_free(scene)] &= ~int(RayVisibility.SHADOW)
+  return out
 
 
 def shadow_casters(slots: Slots, declared: frozenset[str]) -> np.ndarray[[int], np.dtype[np.bool_]]:

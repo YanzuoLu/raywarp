@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Final, final
 
 import warp as wp
 
-from raywarp._base.types import NO_SHADOW, RenderOrder, ShapeType
+from raywarp._base.types import RenderOrder, ShapeType
 from raywarp.core.kernels import ambient, first_hit, lighting
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
@@ -49,7 +49,7 @@ from raywarp.core.kernels.abi.output_layout import (
 )
 from raywarp.core.kernels.abi.rays import (
   CAMERA_RAY,
-  FLEX_HIT,
+  SHADOW_RAY,
   AlphaTest,
   FlexPart,
   Hit,
@@ -689,10 +689,10 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
         if (flags & wp.static(SH_FLAG_SOFT)) != 0:
           t_blk = float(-1.0)
           if wp.max(vis[0], wp.max(vis[1], vis[2])) <= 0.001:
-            hb = closest_hit(geo, worldid, origin, direction, max_dist)
+            # The nearest blocker the shadow ray sees.
+            hb = closest_hit(geo, worldid, origin, direction, max_dist, wp.static(SHADOW_RAY))
             if hb.instance_id != -1:
-              if hb.instance_id == wp.static(FLEX_HIT) or (geo.instance_twosided[hb.instance_id] & wp.static(NO_SHADOW)) == 0:
-                t_blk = hb.dist
+              t_blk = hb.dist
           _scatter_soft_shadow_hit(sq, i, weight, vis, t_blk)
         if vis[0] != 0.0 or vis[1] != 0.0 or vis[2] != 0.0:
           contrib = wp.cw_mul(weight, vis)

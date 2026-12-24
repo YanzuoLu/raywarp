@@ -52,6 +52,9 @@ wp.set_module_options({"enable_backward": False})
 _ENVIRONMENT: Final = frozenset({"ambient", "env_id", "env_intensity", "env_yaw"})
 # Instance tables among them: (rows, ninstance), their per-world columns skipped.
 INSTANCE_INPUTS: Final = frozenset({"instance_color", "instance_material", "instance_shading"})
+# Tables of declared instances among them: (rows, ndeclared), every column hashed (the source maps
+# a node graph's Object coordinates and object-space normals read: `PerWorld.object_to_baked`).
+DECLARED_INPUTS: Final = frozenset({"instance_object_to_baked", "instance_object_to_baked_offset"})
 # Bytes hashed per thread (`hash_rows`): a world's rows hash in parallel chunks (one thread per
 # world over a per-world table of thousands of materials took 20 ms a frame at 512 worlds, RTX).
 HASH_CHUNK: Final = 256
@@ -92,11 +95,12 @@ class Skips[NInstance: IntVar]:
   lights: Ids[int]
   none: Ids[int]
   motion_lights: Ids[int] | None = None
+  ignore_source: frozenset[str] = frozenset()  # Declared maps with no reachable consumer in the bake.
 
 
 def gi_input(name: str) -> bool:
   """Whether Frame field `name` is a radiance input of the probes (see the module doc)."""
-  return name.startswith(("material_", "light_")) or name in INSTANCE_INPUTS or name in _ENVIRONMENT
+  return name.startswith(("material_", "light_")) or name in INSTANCE_INPUTS or name in DECLARED_INPUTS or name in _ENVIRONMENT
 
 
 def gi_slot(name: str) -> bool:
@@ -325,7 +329,8 @@ def _hash_launches[NInstance: IntVar](
   out_launches = [record(seed_digests, rows, [], [out], dev)]
   nlight = frame.light_active.shape[1]
   active = _every_light(nlight, str(frame.light_active.device)) if every_light else _activity(frame.light_active, rows)
-  for salt, (name, a) in enumerate(tables):
+  tracked = [(name, a) for name, a in tables if name not in skips.ignore_source]
+  for salt, (name, a) in enumerate(tracked):
     lights = name.startswith("light_")
     if name == "light_pos" and quantum > 0.0:
       pos_skip = skips.motion_lights if (rows > 1 and skips.motion_lights is not None) else skips.lights

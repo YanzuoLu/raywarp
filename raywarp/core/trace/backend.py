@@ -85,8 +85,9 @@ class TraceBackend(Protocol):
     ...
 
   @staticmethod
-  def scene_reason(scene: GpuScene) -> str | None:
-    """None if this backend can trace every geometry of `scene`, else what it cannot."""
+  def scene_reason(scene: GpuScene, layout: Layout | None = None) -> str | None:
+    """None if this backend can trace every geometry of `scene` (with a renderer's per-world
+    `layout`, what it declares too), else what it cannot."""
     ...
 
   @staticmethod
@@ -188,8 +189,9 @@ def named(traversal: str) -> type[TraceBackend]:
   raise ValueError(f"no trace backend {traversal!r}; registered: {', '.join(repr(b.name) for b in BACKENDS)}")
 
 
-def select(traversal: str, scene: GpuScene, caps: DeviceCaps) -> type[TraceBackend]:
-  """The backend of the `traversal` setting for `scene` on the device of `caps` (no fallback).
+def select(traversal: str, scene: GpuScene, caps: DeviceCaps, layout: Layout | None = None) -> type[TraceBackend]:
+  """The backend of the `traversal` setting for `scene` (and a renderer's per-world `layout`) on the
+  device of `caps` (no fallback).
 
   "auto": the first registered backend the device prefers (`preferred`) that can trace the scene
   (a scene the preferred backend cannot trace goes to the next one: the software traversal traces
@@ -204,11 +206,11 @@ def select(traversal: str, scene: GpuScene, caps: DeviceCaps) -> type[TraceBacke
     backend = named(traversal)
     if (reason := backend.device_reason(caps)) is not None:
       raise ValueError(f'traversal="{traversal}" cannot run on {caps.alias}: {reason}')
-    if (reason := backend.scene_reason(scene)) is not None:
+    if (reason := backend.scene_reason(scene, layout)) is not None:
       raise ValueError(f'traversal="{traversal}" cannot trace this scene: {reason}')
     return backend
   for backend in BACKENDS:
-    if not backend.preferred(caps) or backend.scene_reason(scene) is not None:
+    if not backend.preferred(caps) or backend.scene_reason(scene, layout) is not None:
       continue
     reason = backend.device_reason(caps)
     if reason is not None:

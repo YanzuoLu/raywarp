@@ -28,8 +28,9 @@ _DEVICE_CALLS = frozenset({
   "_warp_build.add_builtin",
 })
 _CUDA = re.compile(r"#include\s*<|__device__|__forceinline__")
-# Host values hashed by value when kernel code reads them (`HOST_CONSTANTS`).
-_DATA = (bool, int, float, str, bytes, tuple, list, dict, frozenset, set, enum.Enum)
+# Host values hashed by value when kernel code reads them (`HOST_CONSTANTS`; an enum class by its
+# members).
+_DATA = (bool, int, float, str, bytes, tuple, list, dict, frozenset, set, enum.Enum, enum.EnumType)
 
 
 def _name(path: Path) -> str:

@@ -14,12 +14,18 @@ Layout of an update (C-contiguous, little-endian):
 * material: (T,) int32 material row of each triangle, one of the asset's declared materials;
 * normals: (T, 3, 3) float32, one per triangle corner, in the triangles' order;
 * uv0, uv1: (T, 3, 2) float32 corner UVs of the first and second UV set;
-* colors: (T, 3, 4) float32 linear RGBA corner colors ((T, 3, 3) RGB: alpha 1).
+* colors: (T, 3, 4) float32 linear RGBA corner colors ((T, 3, 3) RGB: alpha 1);
+* tangents, tangents1: (T, 3, 4) object-space tangents and bitangent signs for UV sets 0 and 1;
+* object_normals, undisplaced_normals: (T, 3, 3) original object-space and pre-displacement normals;
+* generated: (V, 3) float32 mesh texture coordinates of the source points in positions order,
+  dimensionless and not restricted to [0, 1].
 
 Leaving `triangles` out keeps the previous triangles (and, without `material`, their grouping);
 leaving a corner attribute out keeps its previous values. New triangles come with every
 attribute the asset declared (its initial update's), and their materials unless the asset has a
-single material. An empty frame is V = T = 0 with explicit empty triangles.
+single material. An empty frame is V = T = 0 with explicit empty triangles. Declare Generated
+with the initial update, including an explicit (0, 3) layer for an empty mesh. An update can omit
+the layer only when its values and vertex order stay the same and it keeps the previous triangles.
 """
 
 from __future__ import annotations
@@ -34,7 +40,16 @@ import numpy as np
 import numpy.typing as npt
 
 # The corner attributes of an update, in their declaration order: (name, values per corner).
-CORNER_ATTRIBUTES: Final = (("normals", 3), ("uv0", 2), ("uv1", 2), ("colors", 4))
+CORNER_ATTRIBUTES: Final = (
+  ("normals", 3), ("uv0", 2), ("uv1", 2), ("colors", 4),
+  ("tangents", 4), ("tangents1", 4), ("object_normals", 3), ("undisplaced_normals", 3),
+)
+# Host count-column stems of the layers in a dynamic asset's attributes declaration.
+DYNAMIC_CORNER_COLUMNS: Final = {
+  "normals": "normal", "uv0": "uv", "uv1": "uv1", "colors": "color",
+  "tangents": "tangent", "tangents1": "tangent1",
+  "object_normals": "object_normal", "undisplaced_normals": "undisplaced_normal",
+}
 # Corner colors given as RGB get alpha 1.
 _RGB: Final = 3
 _INT32_MAX: Final = np.iinfo(np.int32).max
@@ -54,6 +69,11 @@ def _floats(name: str, values: npt.ArrayLike, shape: tuple[int | None, ...]) -> 
   return a
 
 
+def generated_values(values: npt.ArrayLike, vertices: int) -> np.ndarray:
+  """Checks and packs a finite Generated row for every vertex, in the given point order."""
+  return _floats("generated", values, (vertices, 3))
+
+
 def _ints(name: str, values: npt.ArrayLike, shape: tuple[int | None, ...]) -> np.ndarray:
   """`values` as a C-contiguous little-endian int32 array of `shape` (None: any length).
 
@@ -71,6 +91,15 @@ def _ints(name: str, values: npt.ArrayLike, shape: tuple[int | None, ...]) -> np
   return a
 
 
+def check_tangent_signs(name: str, values: np.ndarray) -> None:
+  """An original tangent has hand +1 or -1, or is all zero when absent."""
+  rows = values.reshape(-1, 4)
+  bad = (np.abs(rows[:, 3]) != 1.0) & np.any(rows != 0.0, axis=1)
+  if bad.any():
+    i = int(np.flatnonzero(bad)[0])
+    raise ValueError(f"{name}: bitangent signs must be +1 or -1 (an all-zero row: none), row {i} is {rows[i]}")
+
+
 @final
 @dataclasses.dataclass(frozen=True, eq=False, slots=True)
 class MeshUpdate:
@@ -82,7 +111,9 @@ class MeshUpdate:
     triangles: (T, 3) int32 triangles, or None: the previous ones.
     material: (T,) int32 material rows, or None: the previous grouping (a single-material asset:
       its material).
-    normals, uv0, uv1, colors: (T, 3, k) float32 corner attributes, or None: the previous values.
+    normals, uv0, uv1, colors, tangents, tangents1, object_normals, undisplaced_normals:
+      (T, 3, k) float32 corner attributes, or None: keep the previous values.
+    generated: (V, 3) float32 Generated of the undeformed source points, or None.
 
   Raises:
     ValueError: for an array of another shape or dtype, a NaN / inf, a negative asset id, a
@@ -98,6 +129,11 @@ class MeshUpdate:
   uv0: np.ndarray | None = None
   uv1: np.ndarray | None = None
   colors: np.ndarray | None = None
+  tangents: np.ndarray | None = None
+  tangents1: np.ndarray | None = None
+  object_normals: np.ndarray | None = None
+  undisplaced_normals: np.ndarray | None = None
+  generated: np.ndarray | None = None
 
   def __post_init__(self) -> None:
     """Converts and checks every array (the layout of the module docstring)."""
@@ -107,6 +143,8 @@ class MeshUpdate:
     set_(self, "asset", int(self.asset))
     positions = _floats("positions", self.positions, (None, 3))
     set_(self, "positions", positions)
+    if self.generated is not None:
+      set_(self, "generated", generated_values(self.generated, len(positions)))
     ntri: int | None = None
     if self.triangles is not None:
       tris = _ints("triangles", self.triangles, (None, 3))
@@ -128,6 +166,8 @@ class MeshUpdate:
         rgb = _floats(name, values, (ntri, 3, _RGB))
         values = np.concatenate([rgb, np.ones((*rgb.shape[:2], 1), "<f4")], axis=2)
       a = _floats(name, values, (ntri, 3, width))
+      if name in ("tangents", "tangents1"):
+        check_tangent_signs(f"MeshUpdate.{name}", a)
       set_(self, name, a)
       ntri = len(a)
 
@@ -181,9 +221,12 @@ class MeshPeak:
   writable slots, the columns' maxima taken independently (they may come from different
   instants). Vertices count each writable vertex range once (one per distinct stretch copy),
   triangles each sub-slot's, corners 3 T of the triangles of the assets carrying that attribute.
+  A tangent frame using undeclared `object_normals` reads a copy of `normals` before the copy's
+  rest stretch. That layer counts toward `object_normal_corners` too. Generated counts each
+  independent writable source's vertex range once, shared across its sub-slots and stretch copies.
 
-  Read when the slots sized for every asset's own peak (`MeshCapacity`) exceed the dynamic mesh
-  budget: the slots then share pools of these sizes, laid out again every frame.
+  Read when the declared or initial segments exceed the dynamic mesh budget: the slots then share
+  pools of these sizes, laid out again every frame. Unused source-corner layers need no device pool.
 
   Raises:
     ValueError: for a negative count.
@@ -195,6 +238,11 @@ class MeshPeak:
   uv0_corners: int
   uv1_corners: int
   color_corners: int
+  tangent0_corners: int = 0
+  tangent1_corners: int = 0
+  object_normal_corners: int = 0
+  undisplaced_normal_corners: int = 0
+  generated_vertices: int = 0
 
   def __post_init__(self) -> None:
     """Checks the counts."""
@@ -227,6 +275,15 @@ def dynamic_parts(update: MeshUpdate, materials: Sequence[int], *, where: str) -
   if missing:
     raise ValueError(f"{where}: asset {update.asset}: material rows {missing} are not among its declared {list(materials)}")
   return np.asarray([lookup[int(r)] for r in rows], np.int32)[inverse.reshape(-1)] if len(rows) else np.zeros(0, np.int32)
+
+
+def declared_attributes(asset: int, names: Sequence[str]) -> frozenset[str]:
+  """The layers this version can restore from a dynamic mesh declaration."""
+  fields = frozenset(names)
+  missing = fields - {name for name, _ in CORNER_ATTRIBUTES}
+  if missing:
+    raise ValueError(f"dynamic mesh asset {asset}: unsupported corner layers {sorted(missing)}")
+  return fields
 
 
 def encode_parts(part: np.ndarray) -> str:

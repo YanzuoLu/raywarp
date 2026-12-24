@@ -16,7 +16,9 @@ import pytest
 
 import raywarp as rw
 from raywarp import cli
+from raywarp.scene.model.mesh_update import MeshPeak
 from raywarp.session.cache import SceneFingerprint, diff_fingerprints
+from raywarp.session.client import RemoteGpuScene
 from raywarp.session.daemon import SessionDaemon
 from raywarp.session.oracle import oracle_from_arrays
 from raywarp.session.protocol import socket_path
@@ -285,6 +287,27 @@ def test_daemon_six_iterative_scenarios_and_asset_cache(live_session: str, tmp_p
     assert rp0["sync"]["file_cache_hit"] is False
     rp1 = s.render(rayw_path, fovy=50.0, resolution=res, settings=settings, camera_pose=_cam_pose(0.2))
     assert rp1["sync"]["file_cache_hit"] is True and rp1["reuse"] == "reused"
+
+
+def test_transparent_sdk_keeps_writable_mesh_budget_options_local(monkeypatch: pytest.MonkeyPatch) -> None:
+  from raywarp.core.pipeline import renderer as local_renderer  # noqa: PLC0415
+
+  monkeypatch.setattr(local_renderer, "Renderer", lambda scene, **kwargs: kwargs)
+  local = object()
+  peak = MeshPeak(4, 2, 6, 0, 0, 0)
+  got = rw.Renderer(local, resolution=(8, 6), dynamic_mesh_budget_bytes=0, dynamic_mesh_peak=peak)
+  assert got["dynamic_mesh_budget_bytes"] == 0 and got["dynamic_mesh_peak"] is peak
+  defaults = rw.Renderer(local, resolution=(8, 6))
+  assert "dynamic_mesh_budget_bytes" not in defaults and "dynamic_mesh_peak" not in defaults
+  with pytest.raises(TypeError, match="unexpected keyword argument 'unknown'"):
+    rw.Renderer(local, resolution=(8, 6), unknown=0)
+
+  # Unsupported options are rejected before connecting to a session, even with explicit None.
+  remote = RemoteGpuScene(Path("unused.rayw"), "unused")
+  for key, value in (("dynamic_mesh_budget_bytes", 0), ("dynamic_mesh_peak", peak)):
+    for given in (value, None):
+      with pytest.raises(TypeError, match=rf"remote Renderer does not support {key}"):
+        rw.Renderer(remote, resolution=(8, 6), **{key: given})
 
 
 def test_transparent_sdk_use_queries_and_warp_free_subprocess(live_session: str, tmp_path: Path) -> None:

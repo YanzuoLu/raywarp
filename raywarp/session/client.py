@@ -17,10 +17,11 @@ import threading
 import time
 from collections.abc import Generator, Mapping, Sequence
 from pathlib import Path
-from typing import Final, Literal, Self, TypedDict, cast, final
+from typing import Final, Literal, Self, TypedDict, Unpack, cast, final
 
 import numpy as np
 
+from raywarp.scene.model.mesh_update import MeshPeak
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.types import Array, Json
 from raywarp.session.cache import (
@@ -100,6 +101,13 @@ def session_upload(
   return local_upload(scene, device, binding=binding, options=options)  # pyrefly: ignore[no-matching-overload]
 
 
+class _LocalRendererOptions(TypedDict, total=False):
+  """Renderer options that do not cross the session protocol."""
+
+  dynamic_mesh_budget_bytes: int | None
+  dynamic_mesh_peak: MeshPeak | None
+
+
 def session_renderer(  # noqa: PLR0913  # mirrors Renderer.__init__ signature
   scene: object,
   *,
@@ -109,9 +117,15 @@ def session_renderer(  # noqa: PLR0913  # mirrors Renderer.__init__ signature
   settings: RenderSettings | None = None,
   output_arrays: object = None,
   per_world: object = None,
+  **local_options: Unpack[_LocalRendererOptions],
 ) -> object:
   """Routes `rw.Renderer(gpu, ...)` to `RemoteRenderer` for a `RemoteGpuScene`, else local."""
+  unexpected = local_options.keys() - _LocalRendererOptions.__annotations__.keys()
+  if unexpected:
+    raise TypeError(f"session_renderer() got an unexpected keyword argument {min(unexpected)!r}")
   if isinstance(scene, RemoteGpuScene):
+    if local_options:
+      raise TypeError(f"remote Renderer does not support {', '.join(local_options)}")
     return RemoteRenderer(
       scene,
       nworld=nworld,
@@ -131,6 +145,7 @@ def session_renderer(  # noqa: PLR0913  # mirrors Renderer.__init__ signature
     settings=settings,
     output_arrays=output_arrays,  # pyrefly: ignore[bad-argument-type]
     per_world=per_world,  # pyrefly: ignore[bad-argument-type]
+    **local_options,
   )
 
 

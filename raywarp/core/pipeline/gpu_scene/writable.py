@@ -81,7 +81,7 @@ class WritableAsset:
     alone: its declared capacity, else its initial geometry, at least 1 each."""
     if self.capacity is not None:
       return max(1, self.capacity.vertices), tuple(max(1, n) for n in self.capacity.triangles)
-    geo = Geometry.of(self.initial, self.materials)
+    geo = Geometry.of(self.initial, self.materials, copy_generated=False)
     return max(1, geo.nvert), tuple(max(1, n) for n in geo.counts)
 
 
@@ -96,6 +96,8 @@ class Geometry:
     part: (T,) int32 the sub-slot of each triangle (its material's index in the asset's materials).
     corners: corner attribute name -> (T, 3, k) float32 values (the asset's attributes).
     nparts: the number of sub-slots.
+    generated: the source texture coordinates; live geometry owns its committed snapshot.
+      None if the asset did not declare them.
     grouping: `counts` and `order` once computed, shared by the geometries of one `part` array
       (an update that keeps the grouping keeps the array).
   """
@@ -105,16 +107,20 @@ class Geometry:
   part: np.ndarray
   corners: dict[str, np.ndarray]
   nparts: int
+  generated: np.ndarray | None = None
   grouping: dict[str, object] = dataclasses.field(default_factory=dict)
 
   @staticmethod
-  def of(update: MeshUpdate, materials: Sequence[int]) -> Geometry:
-    """The geometry of a complete update (triangles and every attribute given)."""
+  def of(update: MeshUpdate, materials: Sequence[int], *, copy_generated: bool = True) -> Geometry:
+    """The geometry of a complete update. Read-only layout and upload work may borrow its values."""
     if update.triangles is None:
       raise ValueError(f"asset {update.asset}: a first frame gives its triangles")
     part = dynamic_parts(update, materials, where="MeshUpdate")
     corners = {name: values for name, _ in CORNER_ATTRIBUTES if (values := getattr(update, name)) is not None}
-    return Geometry(update.positions, update.triangles, part, corners, len(materials))
+    generated = update.generated
+    if copy_generated and generated is not None:
+      generated = generated.copy()
+    return Geometry(update.positions, update.triangles, part, corners, len(materials), generated=generated)
 
   @property
   def nvert(self) -> int:
@@ -142,25 +148,39 @@ class Geometry:
   def as_update(self, asset: int, materials: Sequence[int]) -> MeshUpdate:
     """This geometry as asset `asset`'s complete update (`materials`: its material rows)."""
     material = np.asarray(materials, np.int32)[self.part] if len(materials) > 1 else None
-    return MeshUpdate(asset, self.positions, triangles=self.triangles, material=material, **self.corners)
+    return MeshUpdate(
+      asset, self.positions, triangles=self.triangles, material=material, generated=self.generated, **self.corners,
+    )
 
-  def updated(self, update: MeshUpdate, materials: Sequence[int], attributes: frozenset[str]) -> tuple[Geometry, Change]:
-    """This geometry rewritten by `update` (its asset's next frame), and what changed.
+  def updated(
+    self, update: MeshUpdate, materials: Sequence[int], attributes: frozenset[str], *, where: str = "update_meshes",
+    reuse_generated: bool = False,
+  ) -> tuple[Geometry, Change]:
+    """The next frame and what changed. Only internal restore may reuse a committed Generated snapshot.
 
     Raises:
       ValueError: for triangles beyond the positions, new triangles without the asset's
         attributes (`attributes`) or material rows, an attribute the asset does not carry, or
-        corner values of another triangle count.
+        corner values of another triangle count or an invalid Generated update.
     """
-    where = f"update_meshes: asset {update.asset}"
-    extra = update.attributes() - attributes
+    where = f"{where}: asset {update.asset}"
+    given = update.attributes()
+    extra = given - attributes
     if extra:
       raise ValueError(f"{where}: carries {sorted(attributes)}, the update gives {sorted(extra)}")
     triangles, part = self.triangles, self.part
     topology = update.triangles is not None
+    generated = update.generated
+    if self.generated is None:
+      if generated is not None:
+        raise ValueError(f"{where}: generated must be declared by the initial MeshUpdate")
+    elif generated is None:
+      if topology or len(update.positions) != self.nvert:
+        raise ValueError(f"{where}: new triangles or vertex count need the full generated layer in positions order")
+      generated = self.generated
     if topology:
       triangles = update.triangles
-      missing = attributes - update.attributes()
+      missing = attributes - given
       if missing and len(triangles):
         raise ValueError(f"{where}: new triangles come with every attribute the asset carries, missing {sorted(missing)}")
       part = dynamic_parts(update, materials, where=where)
@@ -172,21 +192,33 @@ class Geometry:
     if (n := update.ntriangle) is not None and n != ntri:
       raise ValueError(f"{where}: {ntri} triangles, the update's corner values or material rows give {n}")
     corners = dict(self.corners)
-    for name in update.attributes():
+    for name in given:
       corners[name] = getattr(update, name)
     if topology and not len(triangles):
       corners = {name: np.zeros((0, 3, width), np.float32) for name, width in CORNER_ATTRIBUTES if name in attributes}
     regrouped = not np.array_equal(part, self.part)
     retriangled = regrouped or not np.array_equal(triangles, self.triangles)
-    rewritten = frozenset(name for name in update.attributes() if not np.array_equal(corners[name], self.corners.get(name)))
+    rewritten = frozenset(
+      name for name in given if not np.array_equal(corners[name].view(np.uint32), self.corners[name].view(np.uint32))
+    )
+    source_changed = False
+    snapshot = self.generated
+    if generated is not None and snapshot is not None and generated is not snapshot:
+      source_changed = not np.array_equal(generated.view("<u4"), snapshot.view("<u4"))
+      if reuse_generated:
+        snapshot = generated  # carried over from the old registry, not a caller buffer
+      elif source_changed:
+        snapshot = generated.copy()
     change = Change(
       points=not np.array_equal(update.positions, self.positions),
       triangles=retriangled,
       corners=rewritten | (attributes if regrouped else frozenset()),
+      generated=source_changed,
     )
-    if regrouped:
-      return Geometry(update.positions, triangles, part, corners, self.nparts), change
-    return Geometry(update.positions, triangles, self.part, corners, self.nparts, self.grouping), change
+    return Geometry(
+      update.positions, triangles, part if regrouped else self.part, corners, self.nparts,
+      generated=snapshot, grouping={} if regrouped else self.grouping,
+    ), change
 
 
 @final
@@ -198,11 +230,13 @@ class Change:
     points: its positions.
     triangles: its triangles or their grouping by material (the sub-slots' triangles).
     corners: the corner attributes to rewrite.
+    generated: the supplied source texture coordinates changed.
   """
 
   points: bool
   triangles: bool
   corners: frozenset[str]
+  generated: bool = False
 
 
 # The corner attributes a sub-slot's corner tangents are baked from (with its points and triangles).
@@ -230,7 +264,7 @@ def corner_plan(
     tangent: whether it writes the tangents of an asset with `TANGENT_INPUTS`: when whole, when
       the points or triangles changed, or when it writes one of `TANGENT_INPUTS`.
   """
-  write = attributes if whole else change.corners
+  write = attributes if whole else (change.corners & attributes)
   if transformed and "normals" in attributes and (change.points or change.triangles):
     write = write | {"normals"}
   tangent = (
@@ -288,6 +322,8 @@ def bake_parts(
     read = geo.corners.keys() if read_by_part is None else read_by_part[j]
     tris = geo.triangles[sel]
     corners = {name: values[sel] for name, values in geo.corners.items() if name in read}
+    if "object_normals" in read and "object_normals" not in geo.corners:
+      corners["object_normals"] = geo.corners["normals"][sel]
     if mirrored:
       tris = tris[:, list(_MIRROR)]
       corners = {name: values[:, list(_MIRROR)] for name, values in corners.items()}
@@ -323,7 +359,11 @@ def _bake_normals(normals: np.ndarray, shape: np.ndarray, positions: np.ndarray,
 
 # The pool each corner attribute's values live in (`Layout.corner`; on the device `Meshes.normal`,
 # `texcoord` for both UV sets, `color`).
-CORNER_POOLS: Final = {"normals": "normal", "uv0": "uv", "uv1": "uv", "colors": "color"}
+SOURCE_CORNER_POOLS: Final = {
+  "tangents": "tangent", "tangents1": "tangent",
+  "object_normals": "object_normal", "undisplaced_normals": "undisplaced",
+}
+CORNER_POOLS: Final = {"normals": "normal", "uv0": "uv", "uv1": "uv", "colors": "color", **SOURCE_CORNER_POOLS}
 
 
 @final
@@ -339,6 +379,7 @@ class Layout:
       corner tables aligned with it); `fcap` its rows.
     corner: attribute -> (nslot,) the first value of each sub-slot's segment of it (3 `fcap`
       rows; -1: the asset does not carry it), in its pool (`CORNER_POOLS`).
+    generated: (nasset,) the start of each writable source span, relative to the static prefix.
     size: pool ("vert", "face", "normal", "uv", "color") -> its rows (static and writable).
   """
 
@@ -347,18 +388,31 @@ class Layout:
   face: np.ndarray
   fcap: np.ndarray
   corner: dict[str, np.ndarray]
+  generated: np.ndarray
   size: dict[str, int]
 
 
-def layout(assets: Sequence[WritableAsset], vcap: Sequence[int], fcap: Sequence[int], tail: dict[str, int]) -> Layout:
-  """The `Layout` of segments of `vcap` vertices per copy and `fcap` triangles per sub-slot (in
-  the order of `Layout`), after `tail` static rows of each pool."""
+def layout(
+  assets: Sequence[WritableAsset], vcap: Sequence[int], fcap: Sequence[int], tail: dict[str, int],
+  *, attributes: Sequence[frozenset[str]] | None = None, generated_assets: frozenset[int] = frozenset(),
+) -> Layout:
+  """The `Layout` after the static prefix. `attributes` can select the layers an asset actually
+  stores on this device; the host uses the declarations verbatim.
+  """
   size = dict(tail)
+  for pool in SOURCE_CORNER_POOLS.values():
+    size.setdefault(pool, 0)
+  size["generated"] = 0
+  generated = np.full(len(assets), -1, np.int64) if generated_assets else np.empty(0, np.int64)
   vert = np.zeros(len(vcap), np.int64)
   face = np.zeros(len(fcap), np.int64)
   corner = {name: np.full(len(fcap), -1, np.int64) for name, _ in CORNER_ATTRIBUTES}
   q = k = 0
-  for asset in assets:
+  fields = [asset.attributes for asset in assets] if attributes is None else attributes
+  for i, (asset, layers) in enumerate(zip(assets, fields, strict=True)):
+    if i in generated_assets:
+      generated[i] = size["generated"]
+      size["generated"] += int(vcap[q])
     for _copy in asset.copies:
       vert[q] = size["vert"]
       size["vert"] += int(vcap[q])
@@ -367,13 +421,14 @@ def layout(assets: Sequence[WritableAsset], vcap: Sequence[int], fcap: Sequence[
         face[k] = size["face"]
         size["face"] += int(fcap[k])
         for name, _ in CORNER_ATTRIBUTES:
-          if name in asset.attributes:
+          if name in layers:
             pool = CORNER_POOLS[name]
             corner[name][k] = size[pool]
             size[pool] += 3 * int(fcap[k])
         k += 1
   return Layout(
-    vert=vert, vcap=np.asarray(vcap, np.int64), face=face, fcap=np.asarray(fcap, np.int64), corner=corner, size=size
+    vert=vert, vcap=np.asarray(vcap, np.int64), face=face, fcap=np.asarray(fcap, np.int64),
+    corner=corner, generated=generated, size=size,
   )
 
 
@@ -393,6 +448,20 @@ class WritableMeshes:
   assets: tuple[WritableAsset, ...]
   tail: dict[str, int]
   second_set: bool
+  tangent_sets: frozenset[int] = frozenset()
+  original_sets: frozenset[int] = frozenset()
+
+  def device_attributes(self, asset: WritableAsset) -> frozenset[str]:
+    """Layers that can be consumed on the device, including the original-normal fallback."""
+    fields = set(asset.attributes) - SOURCE_CORNER_POOLS.keys()
+    have = {k for k, name in enumerate(("tangents", "tangents1")) if name in asset.attributes}
+    tangents = have & self.tangent_sets
+    fields.update("tangents1" if k else "tangents" for k in tangents)
+    if tangents and asset.attributes & {"object_normals", "normals"}:
+      fields.add("object_normals")
+    if tangents & self.original_sets and "undisplaced_normals" in asset.attributes:
+      fields.add("undisplaced_normals")
+    return frozenset(fields)
 
   def slot_sizes(self) -> tuple[list[int], list[int]]:
     """(vertices per copy, triangles per sub-slot) of the segments sized for each asset alone."""

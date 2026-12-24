@@ -65,7 +65,7 @@ from raywarp.core.post.display.helpers import read_hdr as _read_hdr
 from raywarp.core.post.display.helpers import unit_world as _unit_world
 from raywarp.core.post.grading import color, transform
 from raywarp.core.post.grading import lut as lut_lib
-from raywarp.core.post.temporal.state import HALF_MAX, TEMPORAL_MOTION16, Temporal, read_motion
+from raywarp.core.post.temporal.state import HALF_MAX, TEMPORAL_MOTION16, Temporal, color_history_reset, read_motion
 from raywarp.core.trace.rays import camera
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "fast_math": True})
@@ -403,7 +403,7 @@ def tsr_analysis_lr(  # noqa: PLR0915
   prev_slot = 1 - cur_slot
   lens = lr_lens[c_id]
   exp_s = _view_exp(exposure, auto_scale, lens, w, c_id)
-  is_reset = tmp.reset_history[w] != wp.uint8(0) or tmp.count[w, c_id] == 0
+  is_reset = color_history_reset(tmp, w, c_id)
 
   xm = wp.max(x - 1, 0)
   xp = wp.min(x + 1, rw - 1)
@@ -805,7 +805,7 @@ def _resolve_hr_pixel(  # noqa: PLR0915
   hr_adr = c_adr_hr + i
   cur_slot = tmp.frame[w] % 2
   prev_slot = 1 - cur_slot
-  is_reset = tmp.reset_history[w] != wp.uint8(0) or tmp.count[w, c_id] == 0
+  is_reset = color_history_reset(tmp, w, c_id)
 
   sx = float(rw) / float(ow)
   sy = float(rh) / float(oh)

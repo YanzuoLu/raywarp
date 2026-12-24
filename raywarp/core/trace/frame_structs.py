@@ -21,11 +21,14 @@ from raywarp._base.types import MaterialUvMapping
 from raywarp.core.build.variants import tiers
 from raywarp.core.kernels.abi import rays, toggles
 from raywarp.core.kernels.abi import structs as kernel_structs
+from raywarp.core.pipeline.gpu_scene.gpu_scene import no_corner_frames
+from raywarp.core.pipeline.upload.materials import GraphArrays, graph_arrays
 from raywarp.core.shade.environment import ibl
 from raywarp.core.shade.lights import grid as light_grid
 from raywarp.core.shade.lights import ltc, punctual
 from raywarp.core.shade.materials import material
 from raywarp.core.trace.accel import packed
+from raywarp.scene.model.shader_graph import GraphProgram
 
 if TYPE_CHECKING:
   from raywarp.core.pipeline.frame import Frame
@@ -77,6 +80,8 @@ def _common[G: rays.GeometryFields](
   geo.shared_pos, geo.shared_rot = f.shared_poses(ctx.layout)
   geo.instance_visible = f.instance_visible
   geo.visible_slot = ctx.tables.visible_slot
+  geo.instance_ray_visibility = f.instance_ray_visibility
+  geo.ray_visibility_slot = ctx.tables.ray_visibility_slot
   geo.nmesh = ctx.software.mesh_bvh_id.shape[0]
   geo.flex_uv = scene.deformables.corner_uv
   geo.cut = cutout_struct(ctx, f, live_uv=live_uv) if cut is None else cut
@@ -273,7 +278,52 @@ def _layered(ctx: FrameContext, f: Frame) -> material.LayeredMaterials:
   mats.material_diffuse_roughness = f.material_base_diffuse_roughness
   mats.material_specular_weight = f.material_specular_weight
   mats.material_diffuse_source = tables.diffuse_source if tables.diffuse_source is not None else tables.no_diffuse_source
+  mats.graph = graph_tables(ctx, f)
+  mats.graph_scratch = tables.graph_scratch
   return mats
+
+
+def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
+  """The frame's node-graph tables (`material.GraphTables`): the scene's (`GpuScene.graph`; empty
+  without graphs), sampling the frame's textures (the GpuScene's current arrays, as the carrier's
+  own `textures`), this Renderer's Generated pool, the bump flag and the meshes' corner tangent
+  frames (`gpu_scene.CornerFrames`; empty when no graph reads a tangent space)."""
+  scene = ctx.scene
+  arrays = scene.graph if scene.graph is not None else _no_graph(str(wp.get_device(scene.device)))
+  t = material.GraphTables()
+  t.code, t.args, t.params, t.roots = arrays.code, arrays.args, arrays.params, arrays.roots
+  t.leaves, t.weights, t.bindings, t.leaf_root = arrays.leaves, arrays.weights, arrays.bindings, arrays.leaf_root
+  t.textures, t.tex_size, t.tex_layout = scene.texture_array, scene.tex_size, scene.tex_layout
+  pool = ctx.tables.generated
+  t.mesh_generated_adr, t.generated = (
+    (pool.adr, pool.values) if pool is not None else _no_generated(str(wp.get_device(scene.device)))
+  )
+  t.has_bump = int(arrays.has_bump)
+  empty = no_corner_frames(str(wp.get_device(scene.device)))
+  corners = scene.meshes.corners if scene.meshes.corners is not None else empty
+  t.mesh_tangent_adr, t.corner_tangent = corners.tangent_adr, corners.tangent
+  t.mesh_object_normal_adr, t.corner_object_normal = corners.object_normal_adr, corners.object_normal
+  t.mesh_undisplaced_adr = corners.undisplaced_adr if corners.undisplaced_adr is not None else empty.undisplaced_adr
+  t.corner_undisplaced = corners.undisplaced if corners.undisplaced is not None else empty.undisplaced
+  stretch = scene.instance_stretch
+  t.instance_stretch = stretch if stretch is not None else empty.instance_stretch
+  t.compact_slot, t.object_to_baked = ctx.tables.object_to_baked_slot, f.instance_object_to_baked
+  t.object_to_baked_offset = f.instance_object_to_baked_offset
+  source = ctx.tables.source_check
+  t.source_rejected = source.rejected if source is not None else empty.object_normal_adr
+  return t
+
+
+@functools.cache
+def _no_generated(device: str) -> tuple[wp.array[wp.int32, [int]], wp.array[wp.vec3, [int]]]:
+  """Empty Generated views on `device`, shared by renderers without a consumer."""
+  return wp.empty(0, dtype=wp.int32, device=device), wp.empty(0, dtype=wp.vec3, device=device)
+
+
+@functools.cache
+def _no_graph(device: str) -> GraphArrays:
+  """The empty graph tables on `device` (`graph_tables` of a scene without graphs)."""
+  return graph_arrays(GraphProgram.empty(), {}, device=wp.get_device(device))
 
 
 def word(ctx: FrameContext) -> int:

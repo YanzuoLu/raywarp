@@ -10,7 +10,7 @@ from __future__ import annotations
 import dataclasses
 import math
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Literal, final
+from typing import TYPE_CHECKING, Final, Literal, final
 
 import numpy as np
 
@@ -122,6 +122,10 @@ def _uv(mesh: MeshView, ref: TextureRef) -> Rows[np.float32, 2]:
   return mapped
 
 
+# The corner index of each tangent pool of `MeshAttributes`.
+_TANGENT_INDEX: Final = {"tangents": "tangent_idx", "tangents1": "tangent1_idx"}
+
+
 def _gather_corners(
   values: np.ndarray, idx: Rows[np.int32, 3], fill: tuple[float, ...]
 ) -> np.ndarray[[int, 3, int], np.dtype[np.float32]]:
@@ -149,7 +153,7 @@ def _replaces_authored_normals(mesh: MeshView, points: Rows[np.float32, 3], tris
   return False
 
 
-def displaced_mesh(
+def displaced_mesh(  # noqa: PLR0915  # the shared surface and the authored layers follow the same refinement
   mesh: MeshView,
   amount: float | TextureRef,
   height: Rows[np.float32, int] | None,
@@ -179,6 +183,15 @@ def displaced_mesh(
   uv = _gather_corners(mesh.uvs, mesh.uv_idx[keep], (0.0, 0.0)) if len(mesh.uvs) else None
   uv1 = _gather_corners(mesh.uvs1, mesh.uv1_idx[keep], (0.0, 0.0)) if len(mesh.uvs1) else None
   colors = _gather_corners(mesh.colors, mesh.color_idx[keep], (1.0, 1.0, 1.0, 1.0)) if len(mesh.colors) else None
+  # The tangent layers stay those of the undisplaced surface, interpolated as the UVs (Cycles
+  # interpolates the tangents computed before displacement).
+  tangents = {
+    name: _gather_corners(values, index[keep], (0.0, 0.0, 0.0, 0.0))
+    for name, index, values in (("tangents", mesh.tangent_idx, mesh.tangents), ("tangents1", mesh.tangent1_idx, mesh.tangents1))
+    if len(values)
+  }
+  originals = {name: values[keep] for name, values in mesh.original_corners().items()}
+  generated = None if mesh.generated is None else mesh.generated[mesh.tris[keep]]
   texuv = _uv(mesh, amount).reshape(-1, 3, 2)[keep] if isinstance(amount, TextureRef) else None
   if not len(tris):
     attributes = MeshAttributes(normals=np.zeros((0, 3), np.float32), normal_idx=tris)
@@ -188,12 +201,19 @@ def displaced_mesh(
       attributes.update(uvs1=np.zeros((0, 2), np.float32), uv1_idx=tris)
     if colors is not None:
       attributes.update(colors=np.zeros((0, 4), np.float32), color_idx=tris)
+    for name in tangents:
+      attributes[name], attributes[_TANGENT_INDEX[name]] = np.zeros((0, 4), np.float32), tris
+    attributes.update(originals)
     return np.zeros((0, 3), np.float32), tris, attributes
   for _ in range(level):
     points, tris = _refine(points, tris)
     uv = None if uv is None else _split_corners(uv)
     uv1 = None if uv1 is None else _split_corners(uv1)
     colors = None if colors is None else _split_corners(colors)
+    tangents = {name: _split_corners(values) for name, values in tangents.items()}
+    originals = {name: _split_corners(values) for name, values in originals.items()}
+    if generated is not None:
+      generated = _split_corners(generated.astype(np.float64)).astype("<f4")
     texuv = None if texuv is None else _split_corners(texuv)
   normals = geometry.smooth_normals(points, tris)
   distance = _distances(len(points), tris, amount, height, texuv, wrap=wrap, report=report)
@@ -201,7 +221,20 @@ def displaced_mesh(
   if not np.all(np.isfinite(moved)) or np.any(np.abs(moved) > np.finfo(np.float32).max):
     raise ValueError("displacement produced non-finite float32 positions")
   points = moved.astype(np.float32)
-  attributes = MeshAttributes(normals=geometry.smooth_normals(points, tris), normal_idx=tris)
+  moved_normals = geometry.smooth_normals(points, tris)
+  if generated is not None:
+    # Shade distinct source vertices at a seam without changing the welded
+    # displacement, normals, heights or face / corner order.
+    corners = generated.reshape(-1, 3)
+    keys = np.column_stack((tris.reshape(-1).astype("<u4"), corners.view("<u4")))
+    _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+    welded = keys[first, 0]
+    report.count("displacement.generated_welded_vertices", len(points))
+    report.count("displacement.generated_vertices", len(first))
+    points, moved_normals = points[welded], moved_normals[welded]
+    generated = corners[first]
+    tris = inverse.reshape(-1, 3).astype(np.int32)
+  attributes = MeshAttributes(normals=moved_normals, normal_idx=tris, generated=generated)
   indices = np.arange(tris.size).astype(np.int32).reshape(-1, 3)
   if uv is not None:
     attributes.update(uvs=uv.reshape(-1, 2), uv_idx=indices)
@@ -209,6 +242,9 @@ def displaced_mesh(
     attributes.update(uvs1=uv1.reshape(-1, 2), uv1_idx=indices)
   if colors is not None:
     attributes.update(colors=colors.reshape(-1, 4), color_idx=indices)
+  for name, values in tangents.items():
+    attributes[name], attributes[_TANGENT_INDEX[name]] = values.reshape(-1, 4), indices
+  attributes.update(originals)
   return points, tris, attributes
 
 
@@ -337,7 +373,7 @@ class _Preparation:
     if not len(tris):
       self.report.drop("displacement.degenerate_mesh", name)
       return None
-    new_id = self.pool.add(points, tris, attributes, report=self.report)[0]
+    new_id = self.pool.add(points, tris, attributes, report=self.report, generated_displaced=mesh.generated is None)[0]
     if new_id == NO_MESH:
       self.report.drop("displacement.degenerate_mesh", name)
       return None
