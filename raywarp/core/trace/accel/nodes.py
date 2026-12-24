@@ -197,6 +197,14 @@ CUDA_CALLABLE inline int bvh_primitive_at(wp::uint64 prims, int slot) { return (
 // tree (another builder, degenerate input) would fill it, and the far child of a full stack is
 // dropped (its subtree unvisited) while the walk goes on: Warp's query ends there, missing the
 // near subtree and everything still pending too.
+//
+// Loop exits: every loop over the nodes ends at its head only, never by a jump out of its body. A
+// jump out of a divergent region takes the leaving lanes off that region's convergence barrier and
+// leaves them runnable while the others go on, and the GPU can then release the barrier behind the
+// loop without them: the warp returns split, although the compiler keeps values of the code that
+// follows in registers all lanes share. A finished ray therefore pops a sentinel (MESH_DONE, read
+// from the stack so that no compiler pass can turn it back into a jump); loops written in Python
+// use `nodes.opaque`.
 struct MeshHit {
   float t;  // < 0: no hit
   float u;
@@ -529,17 +537,16 @@ CUDA_CALLABLE inline Expansion expand(const wp::BVHPackedNodeHalf* packed, int n
   return e;
 }
 
-// Pops the next pending node the ray enters before `limit` into `node` (entries beyond it are
-// skipped unread); false: none left.
-CUDA_CALLABLE inline bool pop_nearer(const int* stack, const float* stack_t, int& count, float limit, int& node) {
-  while (count > 0) {
+// The bottom entry of the closest and any-hit queries' stacks: no node is left.
+constexpr int MESH_DONE = -1;
+
+// Pops the next pending node the ray enters before `limit` (entries beyond it are skipped unread),
+// or the MESH_DONE below them.
+CUDA_CALLABLE inline int pop_nearer(const int* stack, const float* stack_t, int& count, float limit) {
+  do {
     --count;
-    if (stack_t[count] < limit) {
-      node = stack[count];
-      return true;
-    }
-  }
-  return false;
+  } while (count > 0 && !(stack_t[count] < limit));
+  return stack[count];
 }
 
 CUDA_CALLABLE inline void decode_leaf_range(wp::uint64 halves, int ref, int& pc, int& end) {
@@ -619,14 +626,15 @@ CUDA_CALLABLE MJPBR_QUERY MeshHit mesh_closest_t(wp::uint64 id, wp::uint64 halve
       node = -2;
     }
   }
-  int stack[MJPBR_MESH_STACK];
-  float stack_t[MJPBR_MESH_STACK];
-  int count = 0;
+  int stack[MJPBR_MESH_STACK + 1];
+  float stack_t[MJPBR_MESH_STACK + 1];
+  stack[0] = MESH_DONE;
+  int count = 1;
   const wp::vec3 safe = wp::mesh_query_ray_safe_dir(dir);
   const wp::vec3 rcp_dir(1.0f / safe[0], 1.0f / safe[1], 1.0f / safe[2]);
   const wp::vec3 neg_origin_rcp(-start[0] * rcp_dir[0], -start[1] * rcp_dir[1], -start[2] * rcp_dir[2]);
   const bool fast_aabb = wp::mesh_query_ray_use_fast_aabb(dir);
-  while (true) {
+  while (node != MESH_DONE) {
     if (node < 0) {
       int pc, end;
       if (node == -2) {
@@ -648,13 +656,13 @@ CUDA_CALLABLE MJPBR_QUERY MeshHit mesh_closest_t(wp::uint64 id, wp::uint64 halve
           hit.face = pc;  // the slot; its primitive and normal below
         }
       }
-      if (!pop_nearer(stack, stack_t, count, hit.t, node)) break;
+      node = pop_nearer(stack, stack_t, count, hit.t);
       continue;
     }
     if (COUNT) ++n.nodes;
     const Expansion e = expand(packed, node, start, dir, rcp_dir, neg_origin_rcp, fast_aabb, hit.t);
     if (e.hits == 2) {
-      if (count < MJPBR_MESH_STACK) {  // full (a tree deeper than 32 levels, see above): the far child is dropped
+      if (count <= MJPBR_MESH_STACK) {  // full (a tree deeper than 32 levels, see above): the far child is dropped
         stack[count] = e.far;
         stack_t[count] = e.far_t;
         ++count;
@@ -665,7 +673,7 @@ CUDA_CALLABLE MJPBR_QUERY MeshHit mesh_closest_t(wp::uint64 id, wp::uint64 halve
     } else if (e.hits == 1) {
       node = e.near;
     } else {
-      if (!pop_nearer(stack, stack_t, count, hit.t, node)) break;
+      node = pop_nearer(stack, stack_t, count, hit.t);
     }
   }
   if (COUNT) add_counts(counts, n);
@@ -706,13 +714,15 @@ CUDA_CALLABLE MJPBR_QUERY bool mesh_any_t(wp::uint64 id, wp::uint64 halves, wp::
       node = -2;
     }
   }
-  int stack[MJPBR_MESH_STACK];
-  int count = 0;
+  int stack[MJPBR_MESH_STACK + 1];
+  stack[0] = MESH_DONE;
+  int count = 1;
+  bool found = false;
   const wp::vec3 safe = wp::mesh_query_ray_safe_dir(dir);
   const wp::vec3 rcp_dir(1.0f / safe[0], 1.0f / safe[1], 1.0f / safe[2]);
   const wp::vec3 neg_origin_rcp(-start[0] * rcp_dir[0], -start[1] * rcp_dir[1], -start[2] * rcp_dir[2]);
   const bool fast_aabb = wp::mesh_query_ray_use_fast_aabb(dir);
-  while (true) {
+  while (node != MESH_DONE) {
     if (node < 0) {
       int pc, end;
       if (node == -2) {
@@ -721,24 +731,21 @@ CUDA_CALLABLE MJPBR_QUERY bool mesh_any_t(wp::uint64 id, wp::uint64 halves, wp::
       } else {
         decode_leaf_range(halves, node, pc, end);
       }
-      for (; pc < end; ++pc) {
+      for (; pc < end && !found; ++pc) {
         if (COUNT) ++n.tris;
         const wp::vec3 a = load_v3(tris + 3 * pc);
         const wp::vec3 b = load_v3(tris + 3 * pc + 1);
         const wp::vec3 c = load_v3(tris + 3 * pc + 2);
-        if (woop_triangle_any(ray, start, a, b, c, max_t)) {
-          if (COUNT) add_counts(counts, n);
-          return true;
-        }
+        found = woop_triangle_any(ray, start, a, b, c, max_t);
       }
-      if (count == 0) break;
-      node = stack[--count];
+      count = found ? 0 : count - 1;  // a hit goes straight to the sentinel
+      node = stack[count];
       continue;
     }
     if (COUNT) ++n.nodes;
     const Expansion e = expand(packed, node, start, dir, rcp_dir, neg_origin_rcp, fast_aabb, max_t);
     if (e.hits == 2) {
-      if (count < MJPBR_MESH_STACK) {
+      if (count <= MJPBR_MESH_STACK) {
         stack[count++] = e.far;
       } else if (COUNT) {
         ++n.drops;  // full: the far child is dropped
@@ -747,12 +754,11 @@ CUDA_CALLABLE MJPBR_QUERY bool mesh_any_t(wp::uint64 id, wp::uint64 halves, wp::
     } else if (e.hits == 1) {
       node = e.near;
     } else {
-      if (count == 0) break;
       node = stack[--count];
     }
   }
   if (COUNT) add_counts(counts, n);
-  return false;
+  return found;
 }
 
 // The queries: `counts` 0 (a constant at every uncounted call site, which removes the counting
@@ -825,71 +831,55 @@ CUDA_CALLABLE MJPBR_QUERY bool mesh_walk_next_t(W& w, wp::uint64 id, wp::uint64 
   int node = w.node;
   int pc = w.slot;
   int end = w.slot_end;
-  bool found = false;
-  while (true) {
-    if (pc < end) {
-      for (; pc < end; ++pc) {
-        if (COUNT) ++n.tris;
-        const wp::vec4 va = load_v4(tris + 3 * pc);
-        const wp::vec3 a(va[0], va[1], va[2]);
-        const wp::vec3 b = load_v3(tris + 3 * pc + 1);
-        const wp::vec3 c = load_v3(tris + 3 * pc + 2);
-        float t, u, v;
-        if (woop_triangle(ray, start, a, b, c, cull, limit, t, u, v)) {
-          w.t = t;
-          w.u = u;
-          w.v = v;
-          w.face = float_as_int_bits(va[3]);
-          w.normal = wp::normalize(wp::cross(b - a, c - a));
-          found = true;
-          ++pc;
-          break;
-        }
+  int face = -1;  // the candidate's primitive
+  while (face < 0 && (pc < end || node != MESH_WALK_NONE || count > 0)) {
+    for (; pc < end && face < 0; ++pc) {
+      if (COUNT) ++n.tris;
+      const wp::vec4 va = load_v4(tris + 3 * pc);
+      const wp::vec3 a(va[0], va[1], va[2]);
+      const wp::vec3 b = load_v3(tris + 3 * pc + 1);
+      const wp::vec3 c = load_v3(tris + 3 * pc + 2);
+      float t, u, v;
+      if (woop_triangle(ray, start, a, b, c, cull, limit, t, u, v)) {
+        w.t = t;
+        w.u = u;
+        w.v = v;
+        w.normal = wp::normalize(wp::cross(b - a, c - a));
+        face = float_as_int_bits(va[3]);
       }
-      if (found) break;
-      continue;
     }
-    if (node == MESH_WALK_NONE) {
-      // Pending nodes entered beyond the limit are skipped unread (`pop_nearer`).
-      bool popped = false;
-      while (count > 0) {
+    if (face < 0 && node == MESH_WALK_NONE) {
+      // Pending nodes entered beyond the limit are skipped unread.
+      while (count > 0 && node == MESH_WALK_NONE) {
         --count;
-        if (w.stack_t.c[count] < limit) {
-          node = w.stack.c[count];
-          popped = true;
-          break;
-        }
+        if (w.stack_t.c[count] < limit) node = w.stack.c[count];
       }
-      if (!popped) break;
     }
-    if (node < 0) {
+    if (node < MESH_WALK_NONE) {
       decode_leaf_range(halves, node, pc, end);
       node = MESH_WALK_NONE;
-      continue;
-    }
-    if (COUNT) ++n.nodes;
-    const Expansion e = expand(packed, node, start, dir, rcp_dir, neg_origin_rcp, fast_aabb, limit);
-    if (e.hits == 2) {
-      if (count < MJPBR_MESH_STACK) {  // full: the far child is dropped (see `mesh_closest_t`)
-        w.stack.c[count] = e.far;
-        w.stack_t.c[count] = e.far_t;
-        ++count;
-      } else if (COUNT) {
-        ++n.drops;
+    } else if (node != MESH_WALK_NONE) {
+      if (COUNT) ++n.nodes;
+      const Expansion e = expand(packed, node, start, dir, rcp_dir, neg_origin_rcp, fast_aabb, limit);
+      if (e.hits == 2) {
+        if (count < MJPBR_MESH_STACK) {  // full: the far child is dropped (see `mesh_closest_t`)
+          w.stack.c[count] = e.far;
+          w.stack_t.c[count] = e.far_t;
+          ++count;
+        } else if (COUNT) {
+          ++n.drops;
+        }
       }
-      node = e.near;
-    } else if (e.hits == 1) {
-      node = e.near;
-    } else {
-      node = MESH_WALK_NONE;
+      node = e.hits > 0 ? e.near : MESH_WALK_NONE;
     }
   }
+  if (face >= 0) w.face = face;
   w.count = count;
   w.node = node;
   w.slot = pc;
   w.slot_end = end;
   if (COUNT) add_counts(counts, n);
-  return found;
+  return face >= 0;
 }
 
 template <class W>
@@ -903,6 +893,22 @@ CUDA_CALLABLE inline bool mesh_walk_next(W& w, wp::uint64 id, wp::uint64 halves,
 
 # Module option of every kernel that inlines a traversal reading nodes directly.
 BUILD_OPTIONS: Final = wp.ModuleBuildOptions(extra_cuda_preamble=_PREAMBLE, extra_cpu_preamble=_PREAMBLE)
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+asm volatile("" : "+r"(x));
+#endif
+return x;
+""")
+def opaque(x: int) -> int:
+  """An identity the compiler cannot see through.
+
+  A loop that ends by `done = opaque(1)` and tests `done` at its head keeps that test: the compiler
+  cannot turn the assignment into a jump out of the loop's body (`_PREAMBLE`, loop exits).
+  """
+  ...
+
 
 # Pending siblings for a traced subtree of depth <= 32. The current child is held separately;
 # pushing both children would need 33 slots at Warp's SAH builder's deepest permitted leaf.

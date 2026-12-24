@@ -61,7 +61,7 @@ from raywarp.core.kernels.abi.tables import (
 )
 from raywarp.core.kernels.generic import compiled_out, device_generic, specialize
 from raywarp.core.trace.accel import cutout, meshes
-from raywarp.core.trace.accel.nodes import MeshWalk, mesh_walk_next, mesh_walk_start
+from raywarp.core.trace.accel.nodes import MeshWalk, mesh_walk_next, mesh_walk_start, opaque
 from raywarp.core.trace.accel.primitives import (
   RAY_TOL_ABS,
   RAY_TOL_REL,
@@ -366,7 +366,8 @@ def make_cut_mesh(*, first_hit: bool, cut_away: CutAway):
     face = int(-1)
     if mesh < 0 or mesh >= ids.shape[0] or ids[mesh] == wp.uint64(0):
       return float(-1.0), wp.vec3(0.0), float(0.0), float(0.0), int(-1)
-    while mesh_walk_next(walk, ids[mesh], halves[mesh], lpnt, lvec, cull, wp.uint64(0)):
+    done = int(0)
+    while done == 0 and mesh_walk_next(walk, ids[mesh], halves[mesh], lpnt, lvec, cull, wp.uint64(0)):
       candidate.dist = walk.t
       candidate.normal = wp.normalize(frame_normal(frame, walk.normal))
       candidate.bary_u = walk.u
@@ -379,7 +380,7 @@ def make_cut_mesh(*, first_hit: bool, cut_away: CutAway):
         bv = walk.v
         face = walk.face
         if wp.static(first_hit):
-          break
+          done = opaque(1)
         walk.limit = walk.t
     return d, n, bu, bv, face
 
@@ -655,7 +656,8 @@ def make_intersect_flex(*, first_hit: bool, alpha: bool = False):  # noqa: PLR09
         mask = cutout.cut_map(geo, worldid, part.material)
         walk = MeshWalk()
         mesh_walk_start(walk, geo.flex_bvh_id[flexid], max_t, root)
-        while mesh_walk_next(
+        done = int(0)
+        while done == 0 and mesh_walk_next(
           walk,
           geo.flex_bvh_id[flexid],
           geo.flex_nodes[flexid],
@@ -683,7 +685,7 @@ def make_intersect_flex(*, first_hit: bool, alpha: bool = False):  # noqa: PLR09
             hit.mesh_id = flexid
             if wp.static(first_hit):
               d = 0.0
-              break
+              done = opaque(1)
             walk.limit = walk.t
       elif wp.static(first_hit):
         any_hit = meshes.ray_flex_with_bvh_anyhit(
