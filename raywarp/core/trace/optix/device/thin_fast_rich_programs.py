@@ -880,8 +880,7 @@ def _rich_lobe_ambient_bounce(
   gi_active = (env.bits & wp.static(toggles.SETTING_GI)) != 0 and (rt.flags & wp.static(toggles.GI)) != 0
   occlusion = ambient.specular_occlusion(nov, ao_micro * ao_macro, alpha)
   if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (rt.flags & wp.static(toggles.ENV_LIT)) != 0:
-    e, yaw, scale = kernel_structs.env_lookup(env, worldid)
-    sky = ambient.prefiltered_at(env, e, yaw, view, normal, alpha, perceptual_roughness, spread) * scale
+    sky = ambient.specular_ibl(env, worldid, view, normal, alpha, perceptual_roughness, spread)
     if gi_active:
       return (sky * probes[3] + gi_bounce) * occlusion, sky
     return (fill + sky) * occlusion, fill + sky
@@ -2560,10 +2559,7 @@ def build_thin_fast_rich_kind(  # noqa: C901, PLR0915 (split lazy rich OptiX mod
     diffuse_zero = (lobes.diffuse_color[0] + lobes.diffuse_color[1] + lobes.diffuse_color[2]) <= 0.0
     no_coat = (not coated) or ((lobes.bits & wp.static(toggles.CLASS_COAT)) == 0) or (lobes.coat <= 0.0)
     if refl_on and diffuse_zero and env_active and base_w >= 0.9999 and no_coat:
-      e_env, yaw_env, scale_env = kernel_structs.env_lookup(env, worldid)
-      base_open = ambient.prefiltered_at(
-        env, e_env, yaw_env, view, normal, lobes.alpha, lobes.perceptual_roughness, spread
-      ) * scale_env
+      base_open = ambient.specular_ibl(env, worldid, view, normal, lobes.alpha, lobes.perceptual_roughness, spread)
       if not gi_active:
         base_open = base_open + batched1d(env.ambient_radiance, worldid)
       return (

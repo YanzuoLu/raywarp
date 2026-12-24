@@ -19,9 +19,10 @@ from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.structs import EnvFields, EnvironmentArrays, Params, ParamsFields, env_lookup
 from raywarp.core.kernels.abi.tables import batched1d, exposure_at
 from raywarp.core.kernels.generic import device_generic, specialize
-from raywarp.core.kernels.surface import env_lod, env_radiance
+from raywarp.core.kernels.surface import env_lod, env_radiance, world_env_radiance
 from raywarp.core.shade.environment import envmap
 from raywarp.core.shade.lights.pack import MAX_ENV_LOBES
+from raywarp.scene.model.shader_graph import RAY_CAMERA, RAY_GLOSSY, RAY_REFLECTION
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -63,37 +64,41 @@ def sun_disc[E: EnvFields](
 
 
 @specialize
-def make_background(f: Features):
-  """background(env, p, worldid, direction, spread, seen) -> radiance of a ray leaving the scene."""
+def make_world_radiance(f: Features):
+  """World radiance at a direction and a Light Path mask (zero for direct emitter evaluation)."""
   env_background = f.env_background
   on = toggles.on(f)
 
   @wp.func
   @device_generic
-  def background[E: EnvFields, P: ParamsFields](
-    # Model:
-    env: E,
-    p: P,
-    # In:
-    worldid: int,
-    direction: wp.vec3,
-    spread: float,
-    seen: bool,
+  def radiance[E: EnvFields, P: ParamsFields](
+    env: E, p: P, worldid: int, direction: wp.vec3, spread: float, ray_kind: int,
   ) -> wp.vec3:
-    """The environment seen along `direction` (cone `spread`: `env_radiance`), or the background
-    color.
-
-    `seen`: a camera ray (through translucent layers), which sees a separate background map
-    (`Params.background_map`); a mirror ray reflects the lighting map, as the split-sum specular
-    term does (Filament's IBL reflections). The lighting map shows its sun's disc (`sun_disc`).
-    """
     if wp.static(env_background):
       if on(p.rt.flags, wp.static(toggles.ENV_BACKGROUND)):
-        if seen and p.background_map >= 0:
+        if env.world_ray_maps.shape[0] > 0:
+          return world_env_radiance(env, worldid, direction, spread, ray_kind)
+        if (ray_kind & wp.static(RAY_CAMERA)) != 0 and p.background_map >= 0:
           yaw = batched1d(env.env_yaw, worldid)
           bg_rad = env.env_radiance[p.background_map]
           return envmap.sample_radiance(bg_rad, direction, yaw, env_lod(bg_rad, spread)) * p.background_scale
         return env_radiance(env, p, worldid, direction, spread) + sun_disc(env, worldid, direction, spread)
     return env.background / exposure_at(env.exposure, worldid)
+
+  return radiance
+
+
+@specialize
+def make_background(f: Features):
+  """Miss shading for paths that only distinguish a camera ray from a glossy reflection."""
+  radiance = make_world_radiance(f)
+
+  @wp.func
+  @device_generic
+  def background[E: EnvFields, P: ParamsFields](
+    env: E, p: P, worldid: int, direction: wp.vec3, spread: float, seen: bool,
+  ) -> wp.vec3:
+    kind = wp.where(seen, wp.static(RAY_CAMERA), wp.static(RAY_GLOSSY | RAY_REFLECTION))
+    return radiance(env, p, worldid, direction, spread, kind)
 
   return background

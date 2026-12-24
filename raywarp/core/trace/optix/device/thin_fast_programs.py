@@ -527,8 +527,7 @@ def _fast_lobe_ambient_bounce(
   gi_active = (env.bits & wp.static(toggles.SETTING_GI)) != 0 and (rt.flags & wp.static(toggles.GI)) != 0
   occlusion = ambient.specular_occlusion(nov, ao_micro * ao_macro, alpha)
   if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (rt.flags & wp.static(toggles.ENV_LIT)) != 0:
-    e, yaw, scale = kernel_structs.env_lookup(env, worldid)
-    sky = ambient.prefiltered_at(env, e, yaw, view, normal, alpha, perceptual_roughness, spread) * scale
+    sky = ambient.specular_ibl(env, worldid, view, normal, alpha, perceptual_roughness, spread)
     if gi_active:
       return (sky * probes[3] + gi_bounce) * occlusion
     return (fill + sky) * occlusion

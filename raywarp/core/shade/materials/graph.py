@@ -57,6 +57,17 @@ from raywarp.scene.model.shader_graph import (
   Op,
 )
 
+# Keep the device-side public names used by the existing integrators.
+from raywarp.scene.model.shader_graph import (
+  RAY_CAMERA as RAY_CAMERA,
+  RAY_DIFFUSE as RAY_DIFFUSE,
+  RAY_GLOSSY as RAY_GLOSSY,
+  RAY_REFLECTION as RAY_REFLECTION,
+  RAY_SHADOW as RAY_SHADOW,
+  RAY_SINGULAR as RAY_SINGULAR,
+  RAY_TRANSMISSION as RAY_TRANSMISSION,
+)
+
 wp.set_module_options({"enable_backward": False})
 
 _MESH: Final = int(ShapeType.MESH)
@@ -69,15 +80,6 @@ NPAGES: Final = 2
 # Scratch budget: both pages of every lane in one block (32 MiB), at most 65536 lanes.
 SCRATCH_BYTES: Final = 32 * 1024 * 1024
 MAX_LANES: Final = 65536
-
-# Ray kinds (`ShadingPoint.ray_kind` bits; Light Path's outputs in `ENUMS["ray_kind.flag"]` order).
-RAY_CAMERA: Final = 1
-RAY_SHADOW: Final = 2
-RAY_DIFFUSE: Final = 4
-RAY_GLOSSY: Final = 8
-RAY_SINGULAR: Final = 16
-RAY_REFLECTION: Final = 32
-RAY_TRANSMISSION: Final = 64
 
 _FLT_MAX: Final = 3.402823466e38
 _INV_UINT: Final = 1.0 / 4294967296.0  # Cycles' uint_to_float_incl: 1 / float(0xFFFFFFFF)

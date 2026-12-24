@@ -105,7 +105,7 @@ from raywarp.core.kernels.wf_common import (
   write_primary_surface_aovs,
 )
 from raywarp.core.kernels.wf_secondary import make_area_items, make_layer_terms, resolve_budget_row
-from raywarp.core.shade.environment.background import make_background
+from raywarp.core.shade.environment.background import make_world_radiance
 from raywarp.core.shade.lights import area as area_lights
 from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import evaluators, punctual
@@ -1358,12 +1358,11 @@ def graph_ray(kind_word: int, scattered: int) -> int:
   reflection; a camera path past a transmission its (rough: glossy, else singular) transmission,
   past a total internal reflection its reflection, past a scattering vertex none of them, else a
   camera ray."""
-  if (kind_word & wp.static(KIND_MASK)) == wp.static(KIND_REFLECTION):
-    return wp.static(graph.RAY_GLOSSY | graph.RAY_REFLECTION)
-  lobe = wp.where((kind_word & wp.static(KIND_ROUGH)) != 0, wp.static(graph.RAY_GLOSSY), wp.static(graph.RAY_SINGULAR))
+  # Cycles marks delta scattering Glossy as well as Singular.
+  lobe = wp.static(graph.RAY_GLOSSY) | wp.where((kind_word & wp.static(KIND_ROUGH)) != 0, 0, wp.static(graph.RAY_SINGULAR))
   if (kind_word & wp.static(KIND_TRANSMITTED)) != 0:
     return wp.static(graph.RAY_TRANSMISSION) | lobe
-  if (kind_word & wp.static(KIND_BOUNCED)) != 0:
+  if (kind_word & wp.static(KIND_BOUNCED)) != 0 or (kind_word & wp.static(KIND_MASK)) == wp.static(KIND_REFLECTION):
     return wp.static(graph.RAY_REFLECTION) | lobe
   if scattered > 0:
     return 0
@@ -1456,7 +1455,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
   leaf_aovs = graph.make_leaf_aovs(f)
   layer_terms = make_layer_terms()
   cover_fn = layer.make_coverage(f, fold=True)
-  bg_fn = make_background(f)
+  bg_fn = make_world_radiance(f)
   shading_lobes = material.lobes_of(f)
   hit_ambient = ambient.make_hit_ambient(f)
   relative_emission = material.make_relative_emission(f)
@@ -2254,7 +2253,8 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
       acc = wp.cw_mul(beta, end.light) * light_share(geo, lit, view, lay, base, k, worldid, end.li, wp.max(work.area.rays, 1))
     elif end.hit.instance_id == -1:
       if kind == wp.static(KIND_CAMERA) or depth > 0:
-        bg = bg_fn(env, env.params, worldid, direction, get_f(lay, base, wp.static(S_SPREAD), k), depth == 0)
+        ray_kind = graph_ray(kind_word, depth)
+        bg = bg_fn(env, env.params, worldid, direction, get_f(lay, base, wp.static(S_SPREAD), k), ray_kind)
       else:
         bg = get_v(lay, lay.event_base, wp.static(EV_UNOCCLUDED), lane)
         if env.params.rt.glossy == wp.static(reflections.GLOSSY_VNDF):
@@ -2733,6 +2733,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
         ch.spread = terms.base_spread
         ch.unoccluded = terms.base_unoccluded
         ch.normal = ev.normal
+        reflected_rough = ev.surf.perceptual_roughness
       else:
         w = wp.cw_mul(terms.coat_weight, ev.scale)
         if terms.coat_w <= 0.0 or wp.length_sq(w) <= 0.0:
@@ -2742,9 +2743,11 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
         ch.spread = terms.coat_spread
         ch.unoccluded = terms.coat_unoccluded
         ch.normal = terms.coat_normal
+        reflected_rough = ev.surf.clearcoat_roughness
       ch.origin = ev.surf.origin
       ch.footprint = ev.cone
       ch.kind = wp.static(KIND_REFLECTION) | (kind_word & wp.static(KIND_AOV))
+      ch.kind |= wp.where(reflected_rough > 0.0, wp.static(KIND_ROUGH), 0)
       ch.reflect = 1
       ch.bounce = wp.static(BOUNCE_GLOSSY)
       ch.remaining = wp.static(math.inf)
@@ -2810,7 +2813,7 @@ def make_advance_transport():  # noqa: C901, PLR0915 (the transport step kernels
           return ch
         ch.direction = reflected_dir
         ch.spread = spread + 2.0 * alpha
-        ch.kind = wp.static(KIND_REFLECTION)
+        ch.kind = wp.static(KIND_REFLECTION) | rough
         ch.reflect = 1
         ch.bounce = wp.static(BOUNCE_GLOSSY)
         ch.unoccluded = wp.vec3(0.0)

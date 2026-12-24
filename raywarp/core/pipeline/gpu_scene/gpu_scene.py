@@ -1041,6 +1041,8 @@ class GpuEnvironment:
     background: the map shown by camera rays leaving the scene, apart from the
       lighting maps (a MuJoCo skybox beside an image light); NO_ENVIRONMENT: the lighting map.
     background_intensity: radiance scale of the `background` map.
+    world_ray_maps: the baked world shader's (strength basis, Light Path mask) map table, if authored.
+    world_strengths: the gains of those bases at the current sample.
     suns: the suns cut out of the lighting maps (`EnvSuns`; none by default).
   """
 
@@ -1052,6 +1054,8 @@ class GpuEnvironment:
   ambient: tuple[float, float, float] = (0.0, 0.0, 0.0)
   background: EnvironmentId = NO_ENVIRONMENT
   background_intensity: float = 1.0
+  world_ray_maps: wp.array | None = None
+  world_strengths: wp.array | None = None
   suns: EnvSuns = dataclasses.field(default_factory=EnvSuns.none)
 
 

@@ -73,7 +73,7 @@ from raywarp.core.kernels.wf_common import (
 )
 from raywarp.core.post.grading import color as grading_color
 from raywarp.core.post.grading.transform import make_display
-from raywarp.core.shade.environment.background import make_background
+from raywarp.core.shade.environment.background import make_background, make_world_radiance
 from raywarp.core.shade.lights import area as area_lib
 from raywarp.core.shade.lights import evaluators as light_evaluators
 from raywarp.core.shade.lights import ltc, punctual
@@ -2904,7 +2904,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
   deferred_layered = ambient.make_deferred_layered_ambient(f)
   prepare_dominant = reflections.make_prepare_dominant_ray(anisotropy=False, bound=f.bound)
   write_hit = first_hit.make_write_hit(f)
-  bg_fn = make_background(f)
+  bg_fn = make_world_radiance(f)
   bsdf_eval = lighting.make_bsdf_eval(f)
   eval_area_base = _make_sw_eval_area_with_base(f.bound, True, textures)
   relative_emission = material.make_relative_emission(f)
@@ -3163,8 +3163,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     medium = layer.empty_medium_stack()
     max_iters = _wf_layer_count(p, mats.bits, geo.bits2)
     aov_written = bool(False)
-    if wp.static(graph):
-      cur_flags = kind_flags(cur_kind, wp.static(LAYER_KIND_SHIFT))
+    cur_flags = kind_flags(cur_kind, wp.static(LAYER_KIND_SHIFT))
     want_geom_aov = (
       sub == 0
       and (not is_multi or disp.centred != 0 or not pix.want_rgb)
@@ -3220,7 +3219,8 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
               rad += wp.cw_mul(ahead, tint) * throughput
               handled_solid = 1
         if handled_solid == 0:
-          bg = bg_fn(env, p, worldid, cur_dir, cur_spread, True)
+          ray = layer_ray_kind(cur_flags) if env.world_ray_maps.shape[0] > 0 else wp.static(graph_lib.RAY_CAMERA)
+          bg = bg_fn(env, p, worldid, cur_dir, cur_spread, ray)
           if layer_idx == 0:
             rad += bg
           elif (geo.bits2 & wp.static(toggles.SURF_TRANSMISSIVE)) != 0:
@@ -3508,7 +3508,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
 
       if has_next == 0:
         break
-      if wp.static(graph):
+      if wp.static(graph) or env.world_ray_maps.shape[0] > 0:
         cur_flags = layer_kind_flags(cur_flags, cover.specular_only, next_kind_l, cover.roughness) | kind_flags(
           next_kind_l, wp.static(LAYER_KIND_SHIFT)
         )

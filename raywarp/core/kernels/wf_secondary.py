@@ -92,7 +92,7 @@ from raywarp.core.kernels.wf_common import (
   write_primary_surface_aovs,
 )
 from raywarp.core.post.grading import color
-from raywarp.core.shade.environment.background import make_background
+from raywarp.core.shade.environment.background import make_world_radiance
 from raywarp.core.shade.environment.fog import fog_exposure, height_fog_amount
 from raywarp.core.shade.lights import area as area_lights
 from raywarp.core.shade.lights import bvh as bvh_lib
@@ -626,7 +626,7 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
   layer_terms = make_layer_terms()
   diffuse_ambient = ambient.make_diffuse_ambient(f)
   cover_fn = layer.make_coverage(f, fold=True)
-  bg_fn = make_background(f)
+  bg_fn = make_world_radiance(f)
   pose_fn = instance_pose(compact=f.compact_poses, bound=f.bound)
   relative_emission = material.make_relative_emission(f)
   write_hit = first_hit.make_write_hit(f)
@@ -720,7 +720,8 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
             wf_atomic_add_vec3(sq.accum_hdr, dst, wp.cw_mul(ahead, tint) * throughput)
             handled_solid = True
         if not handled_solid:
-          bg = bg_fn(env, p, worldid, direction, spread, True)
+          ray = layer_ray_kind(in_flags) if env.world_ray_maps.shape[0] > 0 else wp.static(graph.RAY_CAMERA)
+          bg = bg_fn(env, p, worldid, direction, spread, ray)
           if (geo.bits2 & wp.static(toggles.SURF_TRANSMISSIVE)) != 0:
             wf_atomic_add_vec3(sq.accum_hdr, dst, wp.cw_mul(bg, tint) * throughput)
           else:
@@ -946,8 +947,15 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
                   )
 
         if not later and not layer.throughput_below_min(next_t, next_tint):
+          next_kind = layer.continuation_kind(kind, cover, direction, next_dir, opt_hit.normal)
+          next_flags = (
+            out_flags
+            | layer_kind_flags(in_flags, cover.specular_only, next_kind, cover.roughness)
+            | kind_flags(next_kind, wp.static(LAYER_KIND_SHIFT))
+          )
           if is_last_iter != 0:
-            bg_fb = bg_fn(env, p, worldid, next_dir, next_spread, True)
+            ray = layer_ray_kind(next_flags) if env.world_ray_maps.shape[0] > 0 else wp.static(graph.RAY_CAMERA)
+            bg_fb = bg_fn(env, p, worldid, next_dir, next_spread, ray)
             if (geo.bits2 & wp.static(toggles.SURF_TRANSMISSIVE)) != 0:
               wf_atomic_add_vec3(sq.accum_hdr, dst, wp.cw_mul(bg_fb, next_tint) * next_t)
             else:
@@ -959,12 +967,6 @@ def _build_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 3C unified 
             next_origin = point + opt_hit.normal * (offset_sign * ray_offset(point, offset_floor(geo, hit.instance_id)))
             next_inside = _wf_track_inside(geo, worldid, inside, hit, next_dir, next_medium)
             next_rem = wp.where(next_layers == p.max_layers, 0.0, max_dist - next_travelled)
-            next_kind = layer.continuation_kind(kind, cover, direction, next_dir, opt_hit.normal)
-            next_flags = (
-              out_flags
-              | layer_kind_flags(in_flags, cover.specular_only, next_kind, cover.roughness)
-              | kind_flags(next_kind, wp.static(LAYER_KIND_SHIFT))
-            )
             _push_layer_ray(
               lq_out,
               cb_out,
