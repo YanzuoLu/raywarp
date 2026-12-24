@@ -379,7 +379,9 @@ def optics_inputs(
   volume = has & (optics.volume[mid] if m else False)
   shown_through = has & ((np.any(see[mid] > 0.0, axis=1) | (base[mid, 3] < 1.0)) if m else False) | (color[:, 3] < 1.0)
   meshed = np.asarray(inst.kind) == int(InstanceKind.MESH)
-  ids: Column[np.int64] = np.flatnonzero(~meshed | volume | (doubled & shown_through)).astype(np.int64)
+  # A pane has the coverage of both its faces at its entry. A path meets each face by itself, so it has no panes.
+  paths = bool(scene.meta.get("participating_media_only"))
+  ids: Column[np.int64] = np.flatnonzero(volume if paths else ~meshed | volume | (doubled & shown_through)).astype(np.int64)
   closed = np.zeros(n, bool)
   closed[ids] = closed_instances(scene, ids)
   chord = np.zeros(n, np.float32)

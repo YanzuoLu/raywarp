@@ -615,10 +615,16 @@ def test_closed_panes_are_flagged_at_upload():
   b.add_instance("box", size=(0.3, 0.3, 0.01), xform=at, material=opaque, flags=two)
   b.add_instance("box", size=(0.3, 0.3, 0.01), xform=at, material=pane)
   b.add_instance("box", size=(0.3, 0.3, 0.01), xform=at, material=glass, flags=two)
-  flags = np.asarray(rw.upload(b.build(), "cpu").instance_twosided)
+  scene = b.build()
+  flags = np.asarray(rw.upload(scene, "cpu").instance_twosided)
   assert list(flags & CLOSED_PANE) == [CLOSED_PANE, CLOSED_PANE, 0, 0, 0, 0], flags
   # A closed pane is single-sided (its exit face culled); the open and opaque ones stay two-sided.
   assert list(flags & TWO_SIDED) == [0, 0, TWO_SIDED, TWO_SIDED, 0, TWO_SIDED], flags
+  # A path meets both faces of every shape, so its exit face shades and emits as its entry does.
+  paths = dataclasses.replace(scene, meta={**scene.meta, "participating_media_only": True})
+  flags = np.asarray(rw.upload(paths, "cpu").instance_twosided)
+  assert list(flags & CLOSED_PANE) == [0] * 6, flags
+  assert list(flags & TWO_SIDED) == [TWO_SIDED] * 4 + [0, TWO_SIDED], flags
 
 
 def test_nonfinite_environment_texels_are_zeroed_and_reported_once(monkeypatch: pytest.MonkeyPatch) -> None:
