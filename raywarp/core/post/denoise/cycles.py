@@ -8,8 +8,6 @@ import warp as wp
 
 from raywarp.core.post.denoise import oidn
 
-# The official Blender 5.2 fbe6228777e7 binary provides the loader, core and device plugins here.
-BLENDER_OIDN = Path("/opt/blender/lib/libOpenImageDenoise.so.2")
 INPUTS = {"RGB": (), "RGB_ALBEDO": ("albedo",), "RGB_ALBEDO_NORMAL": ("albedo", "normal")}
 
 wp.set_module_options({"enable_backward": False})
@@ -54,10 +52,11 @@ class Denoiser:
   Albedo and signed world normals are already averaged with the same weights as color.
   Inputs are unchanged, including alpha, which belongs to the caller and is never passed to a
   filter. The returned RGB buffer is owned by this object, reused on the next frame.
-  Construct once per (device, dimensions, settings); no previous frame is read.
+  Construct once per (device, dimensions, settings); no previous frame is read. Pass the Open
+  Image Denoise shared library as `oidn_path`, or None for a non-OIDN backend.
   """
 
-  def __init__(self, settings: Settings, shape: tuple[int, int], device: wp.Device, *, oidn_path: Path = BLENDER_OIDN):
+  def __init__(self, settings: Settings, shape: tuple[int, int], device: wp.Device, *, oidn_path: Path | None):
     self.device = device = wp.get_device(device)
     self.shape = shape
     self.guides = settings.guides
@@ -76,6 +75,8 @@ class Denoiser:
       return
     if settings.denoiser != "OPENIMAGEDENOISE":
       raise ValueError(f"Unknown final-render denoiser {settings.denoiser!r}")
+    if oidn_path is None:
+      raise ValueError("Open Image Denoise requires an explicit oidn_path")
     use_gpu = settings.denoising_use_gpu and device.is_cuda and oidn.library(oidn_path).oidnIsCUDADeviceSupported(device.ordinal)
     self.method = "oidn_cuda" if use_gpu else "oidn_cpu"
     self.staged = {name: wp.empty(shape, dtype=wp.vec3, device=device) for name in ("color", *self.guides)}
