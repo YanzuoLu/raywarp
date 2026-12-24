@@ -236,22 +236,24 @@ def test_a_graph_that_can_bump_sets_the_run_time_bit_on_a_material_no_instance_s
     assert gpu.graph is not None and gpu.graph.has_bump is on
 
 
-def _volume(**values: float | tuple[float, ...]) -> Graph:
+def _volume(**values: float | tuple[float, ...] | Callable[[GraphBuilder], Value]) -> Graph:
   coefficients = {Binding.SIGMA_A: (0.0,) * 3, Binding.SIGMA_S: (0.0,) * 3, Binding.G: 0.0, Binding.VOLUME_EMISSION: (0.0,) * 3}
   coefficients.update({Binding[k]: v for k, v in values.items()})
 
   def graph(b: GraphBuilder, ids: list[int]) -> GraphProgram:
-    return b.build(b.leaf(ids[0]), volume={s: b.const(v) for s, v in coefficients.items()})
+    return b.build(b.leaf(ids[0]), volume={s: v(b) if callable(v) else b.const(v) for s, v in coefficients.items()})
 
   return graph
 
 
-def test_a_volume_is_refused_by_its_coefficients_without_a_transmission_gate() -> None:
+def test_a_volume_of_constant_coefficients_passes_and_one_that_varies_is_refused() -> None:
   _use(_scene(_volume(), _PLAIN)).check()
-  _use(_scene(_volume(G=0.6), _PLAIN)).check()  # an anisotropy follows the scattering
-  e = _refused(_scene(_volume(SIGMA_A=(0.5, 0.5, 0.5)), _PLAIN))
+  _use(_scene(_volume(SIGMA_A=(0.5, 0.5, 0.5), SIGMA_S=(0.1, 0.2, 0.3), G=0.6, VOLUME_EMISSION=(1.0, 0.0, 0.0)), _PLAIN)).check()
+  e = _refused(_scene(_volume(SIGMA_A=_varying), _PLAIN))
   assert e.field == "volume.sigma_a" and "root 'root' (row 0), volume, SIGMA_A (binding row" in str(e)
-  assert _refused(_scene(_volume(VOLUME_EMISSION=(1.0, 0.0, 0.0)), _PLAIN)).field == "volume.emission"
+  assert _refused(_scene(_volume(VOLUME_EMISSION=_varying), _PLAIN)).field == "volume.emission"
+  _use(_scene(_volume(G=_varying), _PLAIN)).check()  # an anisotropy follows the scattering
+  assert _refused(_scene(_volume(SIGMA_S=(0.1, 0.1, 0.1), G=_varying), _PLAIN)).field == "volume.sigma_s"
 
 
 # Order and wiring --------------------------------------------------------------------------------
