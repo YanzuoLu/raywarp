@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import math
+from dataclasses import replace
 from typing import Final, NamedTuple
 
 import warp as wp
@@ -468,7 +469,8 @@ def make_kernels():
   device_options = wf_kernel_options(max_registers=None)
   generate = path_camera.make_path_camera()
   begin_hit = graph.make_begin_hit(t.WAVEFRONT_FEATURES)
-  leaf_surface = graph.make_leaf_surface(t.WAVEFRONT_FEATURES)
+  # The film integrates subpixel normal variation by sampling the surface, not by widening its authored BSDF.
+  leaf_surface = graph.make_leaf_surface(replace(t.WAVEFRONT_FEATURES, specular_aa=False))
   leaf_hit = evaluate.make_leaf_hit(t.WAVEFRONT_FEATURES, cycles_tint=True)
   background = background_lib.make_background(t.WAVEFRONT_FEATURES)
   factory = getattr(background_lib, "make_world_radiance", None)
