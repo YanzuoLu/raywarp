@@ -1578,7 +1578,7 @@ class SoftwareThinTracer:
         block_dim=SW_THIN_BLOCK_DIM,
         device=dev,
       )
-    wp.launch(merge, dim=lanes, inputs=[words, reals, work, sq], device=dev)
+    wp.launch(merge, dim=lanes, inputs=[words, reals, work, sq], block_dim=SW_THIN_BLOCK_DIM, device=dev)
 
   def trace_camera_stacks(
     self,
@@ -1600,7 +1600,10 @@ class SoftwareThinTracer:
     k = _make_camera_stack_kernel(alpha_cutout, ctx.effective.world_optics, graphs)
     sw_geo = self._sw_geo(ctx, frame, bake=False, cull=cull)
     reals = words.view(wp.float32)
-    wp.launch(k, dim=lanes, inputs=[sw_geo, mats, cams, words, reals, work], outputs=[out], device=self.device)
+    wp.launch(
+      k, dim=lanes, inputs=[sw_geo, mats, cams, words, reals, work], outputs=[out],
+      block_dim=SW_THIN_BLOCK_DIM, device=self.device,
+    )
 
   def close(self) -> None:
     """Drops cached per-frame geometry references (universal kernels remain process-cached)."""
