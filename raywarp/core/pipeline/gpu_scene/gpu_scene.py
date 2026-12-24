@@ -76,6 +76,7 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.gpu_scene.generated import Sources
   from raywarp.core.pipeline.textures.dynamic import DynamicTextureBank
   from raywarp.core.pipeline.upload.materials import GraphArrays
+  from raywarp.core.pipeline.upload.media import SceneMedia
   from raywarp.core.pipeline.upload.optics import OpticsInputs
   from raywarp.core.pipeline.worlds.source_frames import SourceFrames
   from raywarp.core.shade.materials.material import SurfaceExt
@@ -1131,6 +1132,10 @@ class GpuScene[S]:
       material row; empty: no material has a graph), read by `dispatch.needs_transport`.
     _graph_camera_rows: the material rows whose graph reads the render camera (Camera, Window:
       `GraphProgram.reads_camera`), what they show changing when a camera moves.
+    media: the media and the closed shells bounding them (`pipeline/upload/media.py`; None: a
+      vacuum world and no solid material).
+    shadow_optics: underived material optics for ordered shadow hits when media is present but
+      there is no graph (`upload.materials.leaf_optics`); graph scenes reuse `graph.optics`.
   """
 
   device: wp.Device
@@ -1194,6 +1199,8 @@ class GpuScene[S]:
   _graph_image_slots: dict[int, int] = dataclasses.field(default_factory=dict)
   _graph_uses: tuple[GraphUse, ...] = ()
   _graph_camera_rows: frozenset[int] = frozenset()
+  media: SceneMedia | None = None
+  shadow_optics: wp.array[wp.float32, [int, int]] | None = None
 
   def __post_init__(self) -> None:
     """Attaches any thread-local `SurfaceExt` table prepared for `self.layers.flags`."""

@@ -17,6 +17,7 @@ from raywarp.scene.model.material import Displacement as Displacement
 from raywarp.scene.model.material import Material as Material
 from raywarp.scene.model.material import OpenPbrExtras as OpenPbrExtras
 from raywarp.scene.model.material import RaywarpExt as RaywarpExt
+from raywarp.scene.model.medium import Medium as Medium
 from raywarp.scene.model.report import LoadReport as LoadReport
 from raywarp.scene.model.scene import Scene as Scene
 from raywarp.scene.model.table import StringTable as StringTable

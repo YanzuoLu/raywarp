@@ -165,6 +165,24 @@ def instance_visible(
   return batched(visible_in, worldid, slot) != 0
 
 
+@wp.func(inline=True)
+def instance_ray_visible(
+  # Data in:
+  ray_visibility_in: wp.array2d[int],
+  # In:
+  slot: int,
+  static_visible: bool,
+  worldid: int,
+  kind: int,
+) -> bool:
+  """Whether the rays of `RayVisibility` bit `kind` meet an instance of slot `slot` of the per-world
+  ray visibility table ("instance.ray_visibility") in world `worldid`: its world's column where
+  declared (slot >= 0), else `static_visible`, the answer of its scene flags."""
+  if slot < 0:
+    return static_visible
+  return (batched(ray_visibility_in, worldid, slot) & kind) != 0
+
+
 @wp.func
 def instance_shown(
   # Model:

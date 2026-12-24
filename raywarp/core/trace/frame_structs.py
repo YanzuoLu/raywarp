@@ -160,6 +160,7 @@ def cutout_struct(ctx: FrameContext, f: Frame, *, live_uv: bool) -> rays.Cutout 
   cut.textures = ctx.scene.texture_array
   cut.tex_layout = ctx.scene.tex_layout
   cut.mip_coverage = float(ctx.settings.surfaces.foliage_mip_coverage)
+  cut.material_mask_affine = f.material_mask_affine
   return cut
 
 
@@ -205,7 +206,7 @@ def materials(ctx: FrameContext, f: Frame) -> material.MaterialTables:
   mats.mesh_facecolor, mats.mesh_color = meshes.facecolor, meshes.color
   # The alpha test's tables (read through the carrier as an OptiX shaded build's `geo.cut`).
   mats.material_alpha_cutoff = alpha_cutoffs(ctx, f)
-  mats.material_uv_mapping, mats.mesh_uv_second = _uv_mappings(ctx)
+  mats.material_uv_mapping, mats.mesh_uv_second = _uv_mappings(ctx, graph_second=True)
   mats.mip_coverage = float(ctx.settings.surfaces.foliage_mip_coverage)
   mats.instance_optics = ctx.tables.optics
   mats.surface_ext = ctx.tables.surface_ext if ctx.tables.surface_ext is not None else ctx.tables.no_surface_ext
@@ -228,13 +229,15 @@ def _no_cutoffs(device: str, nmat: int) -> wp.array2d[float]:
   return wp.zeros((1, nmat), dtype=float, device=device)
 
 
-def _uv_mappings(ctx: FrameContext) -> tuple[wp.array[MaterialUvMapping, [int]], wp.array[wp.vec2i, [int]]]:
-  """(material UV mappings, second mesh UV sets) of the configuration's Features.live_material_uv,
-  else empty (an OptiX tier build compiles them in, read where its word has them:
-  `toggles.MAP_LIVE_UV`)."""
-  if not ctx.effective.live_material_uv:
-    return _no_uv_mappings(str(wp.get_device(ctx.scene.device)))
+def _uv_mappings(
+  ctx: FrameContext, *, graph_second: bool = False,
+) -> tuple[wp.array[MaterialUvMapping, [int]], wp.array[wp.vec2i, [int]]]:
+  """Material UV mappings and mesh UV1 addresses. Graph shading can read uploaded UV1 addresses
+  without enabling the live material selector (`toggles.MAP_LIVE_UV`)."""
   tables = ctx.scene.material_uv
+  if not ctx.effective.live_material_uv:
+    empty = _no_uv_mappings(str(wp.get_device(ctx.scene.device)))
+    return (empty[0], tables.mesh_second) if graph_second and ctx.scene.graph is not None and tables is not None else empty
   if tables is None:
     raise RuntimeError("Live material UV mappings were not prepared")
   return tables.material, tables.mesh_second
@@ -284,10 +287,10 @@ def _layered(ctx: FrameContext, f: Frame) -> material.LayeredMaterials:
 
 
 def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
-  """The frame's node-graph tables (`material.GraphTables`): the scene's (`GpuScene.graph`; empty
-  without graphs), sampling the frame's textures (the GpuScene's current arrays, as the carrier's
-  own `textures`), this Renderer's Generated pool, the bump flag and the meshes' corner tangent
-  frames (`gpu_scene.CornerFrames`; empty when no graph reads a tangent space)."""
+  """The frame's graph tables, textures, Generated pool, corner frames and raw material inputs.
+
+  A scene with media but no graphs supplies the ordered shadow walk with `GpuScene.shadow_optics`.
+  """
   scene = ctx.scene
   arrays = scene.graph if scene.graph is not None else _no_graph(str(wp.get_device(scene.device)))
   t = material.GraphTables()
@@ -311,6 +314,14 @@ def graph_tables(ctx: FrameContext, f: Frame) -> material.GraphTables:
   t.object_to_baked_offset = f.instance_object_to_baked_offset
   source = ctx.tables.source_check
   t.source_rejected = source.rejected if source is not None else empty.object_normal_adr
+  t.optics = scene.shadow_optics if scene.shadow_optics is not None else arrays.optics
+  t.raw_base_color = f.material_raw_base_color
+  t.specular_ior, t.specular_weight = f.material_specular_ior, f.material_specular_weight
+  t.coat_weight, t.coat_ior = f.material_coat_weight, f.material_coat_ior
+  t.raw_alpha = int(ctx.per_world_alpha)
+  t.leaf_affine_slot, t.leaf_affine = arrays.leaf_affine_slot, f.material_leaf_affine
+  t.raw_alpha_cutoff, t.coat_roughness = f.material_raw_alpha_cutoff, f.material_coat_roughness
+  t.base_roughness, t.surface_tint = f.material_base_roughness, f.material_surface_tint
   return t
 
 

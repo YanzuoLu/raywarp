@@ -4,8 +4,8 @@ them, shadow, reflection, transmission and GI rays meet them.
 Each case renders one scene five ways: the object fully visible (F), unseen by the camera (C),
 casting no shadow (S), hidden (`VISIBLE` off, H) and absent (N). The camera-ray outputs of C (depth,
 segment ids, the image inside the object's silhouette) are those of N; its image elsewhere (the
-shadow, the mirror image) is F's. Every software path renders the scenes: the inline core, AOV,
-multi-sample, reflection and glass kernels and the wavefront stages.
+shadow, the mirror image) is F's. The cases cover the inline core, AOV, multi-sample, reflection and
+glass kernels, wavefront layers and closed-medium transport.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import raywarp as rw
 from raywarp.core.pipeline.gpu_scene.gpu_scene import camera_free
 from raywarp.core.trace.optix import thin_fast_software
 from raywarp.core.trace.optix.thin_software import SoftwareThinTracer
+from raywarp.core.trace.optix.transport_run import TransportRunner
 from raywarp.core.trace.optix_backend import OptixBackend
 from raywarp.scene.model.types import AlphaMode, InstanceFlags
 
@@ -138,6 +139,7 @@ class _Recorder:
     self.paths: list[str] = []
     mode = thin_fast_software.sw_fast_mode
     trace_primary = SoftwareThinTracer.trace_primary
+    render_chunk = TransportRunner.render_chunk
 
     def sw_fast_mode(*args: object, **kw: object) -> tuple[str, bool, bool]:
       out = mode(*args, **kw)
@@ -148,8 +150,13 @@ class _Recorder:
       self.paths.append("wavefront")
       return trace_primary(tracer, *args, **kw)
 
+    def transport(runner: TransportRunner, *args: object, **kw: object) -> None:
+      self.paths.append("transport")
+      return render_chunk(runner, *args, **kw)
+
     monkeypatch.setattr(thin_fast_software, "sw_fast_mode", sw_fast_mode)
     monkeypatch.setattr(SoftwareThinTracer, "trace_primary", primary)
+    monkeypatch.setattr(TransportRunner, "render_chunk", transport)
 
 
 def render(
@@ -344,8 +351,13 @@ def test_camera_type_through_layers(front: list[str], seen: bool, path: str, mon
     def build(b: rw.SceneBuilder, flags: int = flags) -> None:
       panes[:] = pane_scene(b, flags, front)[1]
 
+    mark = len(rec.paths)
     outs[name] = render(build, changes)
-  assert set(rec.paths) == {path}, rec.paths
+    paths = rec.paths[mark:]
+    if "solid" in front:
+      assert paths[:1] == ["wavefront"] and set(paths) == {"wavefront", "transport"}, (name, paths)
+    else:
+      assert set(paths) == {path}, (name, paths)
   f, c, n = outs["F"], outs["C"], outs["N"]
   through = np.isin(f["seg"], panes) & (np.abs(f["hdr"] - n["hdr"]).sum(-1) > 1e-3)
   assert through.sum() > 5, "the object shows through the panes"

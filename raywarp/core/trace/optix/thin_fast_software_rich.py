@@ -24,7 +24,7 @@ from typing import Final
 import warp as wp
 
 from raywarp._base.types import MAXVAL as MJ_MAXVAL
-from raywarp._base.types import MEDIUM_IOR, ROW_MEDIUM, RenderOrder, ShapeType
+from raywarp._base.types import MEDIUM_IOR, ROW_MEDIUM, RayVisibility, RenderOrder, ShapeType
 from raywarp.core.kernels import ambient, first_hit, layer, lighting, reflections
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
@@ -38,6 +38,7 @@ from raywarp.core.kernels.abi.output_layout import (
 from raywarp.core.kernels.abi.rays import (
   CAMERA_RAY,
   FLEX_HIT,
+  GLOSSY_RAY,
   SHADOW_RAY,
   UNBOUNDED_SHADOW_DIST,
   Hit,
@@ -46,6 +47,7 @@ from raywarp.core.kernels.abi.rays import (
   no_hit,
   offset_floor,
   ray_offset,
+  ray_skip,
 )
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays, u32s
 from raywarp.core.kernels.abi.tables import emission_radiance, exposure_at
@@ -57,12 +59,16 @@ from raywarp.core.kernels.surface import coat_emission
 from raywarp.core.kernels.wf_common import (
   AOV_TRANSPARENT_EPS,
   CAM_DISTORTION,
+  LAYER_KIND_SHIFT,
   THIN_TINTED_SHADOWS,
   WF_MODULE_OPTIONS,
   _finite_shadow_ray,
   _wf_blend_smooth,
   _wf_layer_count,
   _wf_smooth_exit_normal,
+  kind_flags,
+  layer_kind_flags,
+  layer_ray_kind,
   warp_atomic_alloc,
 )
 from raywarp.core.post.grading import color as grading_color
@@ -2603,8 +2609,8 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
     prim_normal: wp.vec3,
     head_dir: wp.vec3,
   ) -> wp.vec3:
-    """Traces and shades one reflection ray."""
-    hit = closest(geo, worldid, refl_org, refl_dir, float(MJ_MAXVAL))
+    """Traces and shades one glossy reflection ray."""
+    hit = closest(geo, worldid, refl_org, refl_dir, float(MJ_MAXVAL), wp.static(GLOSSY_RAY))
     if hit.instance_id == -1:
       return open_rgb
     point = refl_org + refl_dir * hit.dist
@@ -2637,7 +2643,7 @@ def make_sw_fast_pbr_refl_bounce(  # noqa: C901, PLR0915 (Pass 2 coherent compac
   ) -> wp.vec3:
     """Traces one reflection ray and shades its hit's leaves (`graph`, render camera `camid`), w x
     radiance summed."""
-    hit = closest(geo, worldid, refl_org, refl_dir, float(MJ_MAXVAL))
+    hit = closest(geo, worldid, refl_org, refl_dir, float(MJ_MAXVAL), wp.static(GLOSSY_RAY))
     if hit.instance_id == -1:
       return open_rgb
     point = refl_org + refl_dir * hit.dist
@@ -3147,8 +3153,8 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     covered = float(0.0)
 
     cur_rem = max_dist
-    # A camera ray until a layer transmits it (`layer.keeps_camera`).
-    cur_skip = int(wp.static(CAMERA_RAY))
+    # A camera ray until a layer transmits or reflects it (`layer.continuation_kind`).
+    cur_kind = int(wp.static(int(RayVisibility.CAMERA)))
     travelled = float(0.0)
     throughput = float(1.0)
     tint = wp.vec3(1.0)
@@ -3158,7 +3164,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
     max_iters = _wf_layer_count(p, mats.bits, geo.bits2)
     aov_written = bool(False)
     if wp.static(graph):
-      ray_kind = wp.int32(wp.static(graph_lib.RAY_CAMERA))
+      cur_flags = kind_flags(cur_kind, wp.static(LAYER_KIND_SHIFT))
     want_geom_aov = (
       sub == 0
       and (not is_multi or disp.centred != 0 or not pix.want_rgb)
@@ -3169,7 +3175,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       if cur_rem <= 0.0:
         hit = no_hit(0.0)
       else:
-        hit = closest(geo, worldid, cur_org, cur_dir, cur_rem, cur_skip)
+        hit = closest(geo, worldid, cur_org, cur_dir, cur_rem, ray_skip(cur_kind))
 
       if not is_multi and layer_idx == 0:
         _sw_store_primary_vis(cams, disp, worldid, adr, hit)
@@ -3241,7 +3247,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
         if wp.static(graph):
           lane = graph_lib.lane_of(slot, mats.graph_scratch)
           mat_id, nleaf, gctx = begin_hit(  # pyrefly: ignore[not-callable]
-            geo, mats, cams, out, worldid, hit, point, cur_dir, cone, pix.camid, ray_kind, lane
+            geo, mats, cams, out, worldid, hit, point, cur_dir, cone, pix.camid, layer_ray_kind(cur_flags), lane
           )
           nlive, first = graph_lib.live_leaves(mats.graph, mat_id, lane, mats.graph_scratch)
           if nlive != 1:
@@ -3414,7 +3420,7 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       next_inside_l = inside
       next_layers_l = layers_done
       next_medium_l = medium
-      next_skip_l = wp.where(layer.keeps_camera(cover), cur_skip, 0)
+      next_kind_l = layer.continuation_kind(cur_kind, cover, cur_dir, ndir, hit.normal)
 
       if not layer.throughput_below_min(nt, ntint):
         if layer_idx + 1 < max_iters:
@@ -3503,15 +3509,13 @@ def make_sw_fast_pbr_glass(  # noqa: C901, PLR0915 (Pass 1 reflection-free glass
       if has_next == 0:
         break
       if wp.static(graph):
-        if not exiting_solid and cover.specular_only:
-          ray_kind = wp.int32(
-            wp.static(graph_lib.RAY_TRANSMISSION)
-            | wp.where(cover.roughness > 0.0, wp.static(graph_lib.RAY_GLOSSY), wp.static(graph_lib.RAY_SINGULAR))
-          )
+        cur_flags = layer_kind_flags(cur_flags, cover.specular_only, next_kind_l, cover.roughness) | kind_flags(
+          next_kind_l, wp.static(LAYER_KIND_SHIFT)
+        )
       cur_org = next_org
       cur_dir = next_dir_l
       cur_rem = next_rem_l
-      cur_skip = next_skip_l
+      cur_kind = next_kind_l
       travelled = next_trav_l
       throughput = next_t_l
       tint = next_tint_l

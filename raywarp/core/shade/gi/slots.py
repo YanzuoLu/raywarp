@@ -140,14 +140,13 @@ def split_linear(
   # Out:
   linear: wp.array1d[wp.int32],
   changed: wp.array1d[wp.int32],
-  world_digest: wp.array2d[wp.uint32],
 ):
   """World w, `linear` (AUTHORED or TRACED): nothing to recombine when its inputs did not change
   and the gate is closed (`linear` cleared: its tint is current); else takes the recombined tint
   (`changed` cleared: no rays) unless a slot dark at the bake (zero authored power in a channel:
   its share holds none of the slot's light) has power in it; such a world is re-lit by rays when
   its inputs changed (`linear` cleared), or, while re-lights wait for a request (`hold`) and none
-  came, keeps its tint (its digest cleared: checked again next frame). One thread per world."""
+  came, keeps its tint and its last published digest. One thread per world."""
   w = wp.tid()
   if linear[w] == 0:
     return
@@ -160,10 +159,8 @@ def split_linear(
     for ch in range(3):
       if a[ch] <= 0.0 and p[ch] > 0.0:
         linear[w] = 0
-        if hold[0] != 0 and requests[w] == 0 and changed[w] != 0:
+        if gate[0] == 0 and hold[0] != 0 and requests[w] == 0:
           changed[w] = 0
-          world_digest[w, 0] = wp.uint32(0)
-          world_digest[w, 1] = wp.uint32(0)
         return
   changed[w] = 0
 

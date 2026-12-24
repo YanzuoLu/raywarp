@@ -35,15 +35,15 @@ def _caps(arch: int, *, optix: bool) -> DeviceCaps:
   return caps
 
 
-def _scene(*shape_types: ShapeType, flex: tuple[int, ...] = (), writable: bool = False) -> GpuScene:
-  """What `scene_reason` reads of a GpuScene: its shape types, deformable dimensions, whether it
-  has writable meshes and its rendered instances' flags (none)."""
+def _scene(*shape_types: ShapeType, flex: tuple[int, ...] = (), writable: bool = False, media: bool = False) -> GpuScene:
+  """The geometry, flags and media read by the backend selection."""
   return cast(
     "GpuScene",
     types.SimpleNamespace(
       capabilities=types.SimpleNamespace(shape_types=[int(t) for t in shape_types]),
       deformables=types.SimpleNamespace(count=len(flex), dim=list(flex)),
       meshes=types.SimpleNamespace(writable=object() if writable else None),
+      media=object() if media else None,
       ninstance=0,
       instance_twosided=np.zeros(0, np.int32),
       rendered=np.zeros(0, np.int32),
@@ -119,6 +119,7 @@ def test_auto_on_an_rt_core_gpu_without_optix_raises() -> None:
     (_scene(ShapeType.MESH), 0, False, "driver OptiX"),
     (_scene(ShapeType.MESH, flex=(1,)), 89, True, "dim-1 flex"),
     (_scene(ShapeType.MESH, writable=True), 89, True, "writable meshes"),
+    (_scene(ShapeType.BOX, media=True), 89, True, "media"),
   ],
 )
 def test_named_optix_that_cannot_render_raises(scene: GpuScene, arch: int, optix: bool, match: str) -> None:

@@ -18,16 +18,21 @@ from __future__ import annotations
 
 import warp as wp
 
+from raywarp._base.types import ShapeType
 from raywarp.core.kernels import native
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, no_hit, world_transmit
-from raywarp.core.kernels.generic import device_generic, specialize
+from raywarp.core.kernels.abi.tables import batched
+from raywarp.core.kernels.generic import compiled_out, device_generic, specialize
+from raywarp.core.kernels.medium import MediaView, on_shells
+from raywarp.core.shade.lights.bvh import LightExtras, shadow_linked
 from raywarp.core.trace.accel.instances import (
   SHARED_TREE,
   WORLD_TREE,
   BvhTrees,
   Candidate,
   CutAway,
+  HitFilter,
   TreeOn,
   closer,
   make_candidate,
@@ -37,6 +42,7 @@ from raywarp.core.trace.accel.instances import (
   widen,
 )
 from raywarp.core.trace.accel.nodes import STACK, IntStack, ray_aabb, reciprocal, unordered_int_at, unordered_store
+from raywarp.scene.model.shader_graph import ROOT_NLEAF
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -161,6 +167,7 @@ def make_cast_ray(
   cut_away: CutAway | None,
   bound: int = 0,
   world_optics: bool = False,
+  accept: HitFilter | None = None,
 ):
   """cast_ray(geo, worldid, ray) -> Hit: the unordered traversal of `trees`, specialised at compile
   time.
@@ -188,20 +195,25 @@ def make_cast_ray(
   ntree = int(world_tree) + int(shared_tree)
   first_tree = SHARED_TREE if shared_tree else WORLD_TREE
   tree_on = make_tree_on(bound=bound)
-  return _stack_cast(candidate, tree_on, ntree=ntree, first_tree=first_tree, first_hit=first_hit)
+  return _stack_cast(candidate, tree_on, ntree=ntree, first_tree=first_tree, first_hit=first_hit, accept=accept)
 
 
-def _stack_cast(candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree: int, first_hit: bool):
+def _stack_cast(
+  candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree: int, first_hit: bool, accept: HitFilter | None
+):
   """`make_cast_ray`'s depth-safe traversal, shared tree first when present, with one node stack;
   `tree_on`: which trees the scene has (`instances.make_tree_on`)."""
+  filtered = accept is not None
+  select_hit = accept if accept is not None else compiled_out
 
   @wp.func
   @device_generic
-  def cast_ray[G: SoftwareFields](
+  def cast_ray[G: SoftwareFields, Q](
     # In:
     geo: G,
     worldid: int,
     ray: Ray,
+    selection: Q = 0,
   ) -> Hit:
     """Closest (or, any-hit, first) hit of `ray` in this world's trees (instance -1: none)."""
     best = no_hit(ray.max_dist)
@@ -227,6 +239,9 @@ def _stack_cast(candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree
             break
           # Any-hit queries keep the exact bound (their meshes test it directly).
           hit = candidate(geo, worldid, tree, prim, ray, wp.where(wp.static(first_hit), best.dist, cut))
+          if wp.static(filtered):
+            if hit.dist < 0.0 or not select_hit(geo, worldid, hit, selection):
+              continue
           if wp.static(first_hit):
             # The instances the ray's kind does not see are no candidates (`Ray.skip`).
             if hit.dist >= 0.0 and hit.dist < best.dist:
@@ -239,7 +254,40 @@ def _stack_cast(candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree
 
 
 @specialize
-def make_shadow_cast(
+def make_caster_pass(*, world_optics: bool, switch_translucent: bool):
+  """caster_pass(geo, worldid, hit) -> the RGB transmittance a shadow ray keeps past the caster
+  `hit` (0: blocked): its translucent shadow transmittance (`instances.translucent_caster`;
+  `world_optics`: the world's, `trace.world_entry`), 0 for an opaque one or, with
+  `switch_translucent`, any one while the build's `toggles.TRANSLUCENT_SHADOWS` switch is off."""
+
+  @wp.func(inline=True)
+  @device_generic
+  def caster_pass[G: SoftwareFields](
+    # In:
+    geo: G,
+    worldid: int,
+    hit: Hit,
+  ) -> wp.vec3:
+    """The transmittance past caster `hit` (see `make_caster_pass`)."""
+    if wp.static(switch_translucent):
+      if (geo.rt.flags & wp.static(toggles.TRANSLUCENT_SHADOWS)) == 0:
+        return wp.vec3(0.0)
+    if wp.static(world_optics):
+      # The world's transmittance read once (the per-instance form's two reads measured slower
+      # with per-world entries on A100).
+      passed = wp.vec3(0.0)
+      if hit.instance_id >= 0:
+        passed = world_transmit(geo, worldid, hit.instance_id)
+      return passed
+    if hit.instance_id >= 0 and translucent_caster(geo, hit.instance_id):
+      return geo.instance_shadow_transmit[hit.instance_id]
+    return wp.vec3(0.0)
+
+  return caster_pass
+
+
+@specialize
+def make_shadow_cast(  # noqa: C901, PLR0915 (the shadow walk and its medium-shell variant)
   *,
   types: tuple[int, ...],
   trees: BvhTrees,
@@ -248,12 +296,23 @@ def make_shadow_cast(
   bound: int = 0,
   world_optics: bool = False,
   switch_translucent: bool = False,
+  shells: bool = False,
+  graphs: bool = False,
 ):
   """cast_shadow(geo, worldid, ray) -> RGB transmittance: the any-hit walk of `make_cast_ray`
   whose translucent candidates (`instances.translucent_caster`) multiply their shadow transmittance
   in and are passed (each instance is one BVH primitive: met once per walk), an opaque one ending
   it with 0 (the OptiX shadow trace's any-hit rule, `trace/optix/device/trace.make_shadow`);
-  `bound`, `world_optics` (the world's transmittance, `trace.world_entry`): as `make_cast_ray`'s."""
+  `bound`, `world_optics` (the world's transmittance, `trace.world_entry`): as `make_cast_ray`'s.
+
+  `shells`: cast_shadow(geo, worldid, ray, media, extras, li) passes every instance bounding a
+  medium (`kernels.medium.on_shells`, `media` a `MediaView`) untouched, the ordered walk of
+  `query.make_ordered_shadow` accounting for its boundaries, and every instance that casts no
+  shadow for light row `li` under `extras`' shadow links (`bvh.shadow_linked`; li < 0: all cast).
+  `graphs` (with `shells`): cast_shadow(geo, worldid, ray, media, extras, li, roots) passes the
+  instances whose material has a graph of surface leaves too (`roots`: the graph tables' root
+  rows, `GraphTables.roots`), whose surfaces the graph shadow walk meets in order
+  (`kernels.transport.make_graph_shadow`)."""
   world_tree, shared_tree = trees[0], trees[1]
   candidate = make_candidate(
     types=types,
@@ -267,6 +326,7 @@ def make_shadow_cast(
   ntree = int(world_tree) + int(shared_tree)
   first_tree = SHARED_TREE if shared_tree else WORLD_TREE
   tree_on = make_tree_on(bound=bound)
+  caster_pass = make_caster_pass(world_optics=world_optics, switch_translucent=switch_translucent)
 
   @wp.func
   @device_generic
@@ -297,25 +357,88 @@ def make_shadow_cast(
             break
           hit = candidate(geo, worldid, tree, prim, ray, ray.max_dist)
           if hit.dist >= 0.0 and hit.dist < ray.max_dist:
-            if wp.static(switch_translucent):
-              if (geo.rt.flags & wp.static(toggles.TRANSLUCENT_SHADOWS)) == 0:
-                return wp.vec3(0.0)
-            if wp.static(world_optics):
-              # The world's transmittance read once (the per-instance form's two reads measured
-              # slower with per-world entries on A100).
-              passed = wp.vec3(0.0)
-              if hit.instance_id >= 0:
-                passed = world_transmit(geo, worldid, hit.instance_id)
-              if wp.max(passed[0], wp.max(passed[1], passed[2])) <= 0.0:
-                return wp.vec3(0.0)
-              t = wp.cw_mul(t, passed)
-            else:
-              pass_through = False
-              if hit.instance_id >= 0:
-                pass_through = translucent_caster(geo, hit.instance_id)
-              if not pass_through:
-                return wp.vec3(0.0)
-              t = wp.cw_mul(t, geo.instance_shadow_transmit[hit.instance_id])
+            passed = caster_pass(geo, worldid, hit)
+            if wp.max(passed[0], wp.max(passed[1], passed[2])) <= 0.0:
+              return wp.vec3(0.0)
+            t = wp.cw_mul(t, passed)
     return t
 
+  @wp.func
+  @device_generic
+  def cast_shadow_media[G: SoftwareFields](
+    # In:
+    geo: G,
+    worldid: int,
+    ray: Ray,
+    media: MediaView,
+    extras: wp.array1d[LightExtras],
+    li: int,
+    roots: wp.array2d[wp.int32],
+  ) -> wp.vec3:
+    """Transmittance of the linked ordinary casters in this world's trees. The ordered walk
+    accounts for all planes, medium shells and, with `graphs`, the instances with graph leaves."""
+    t = wp.vec3(1.0)
+    if wp.static(ntree > 0):
+      rcp_dir = reciprocal(ray.direction)
+      walk = Walk()
+      s = WalkStack()
+      k = int(0)
+      while k < wp.static(ntree):
+        tree = wp.where(k == 0, wp.static(first_tree), WORLD_TREE)
+        k += 1
+        if not tree_on(geo, tree):
+          continue
+        tree_id, halves, root = tree_root(geo, worldid, tree)
+        start_unordered(walk, s, tree_id, halves, root, ray.origin, rcp_dir, widen(ray.max_dist))
+        prim = int(-1)
+        while True:
+          prim = next_unordered(walk, s, ray.origin, rcp_dir, widen(ray.max_dist))
+          if prim < 0:
+            break
+          hit = candidate(geo, worldid, tree, prim, ray, ray.max_dist)
+          if hit.dist >= 0.0 and hit.dist < ray.max_dist:
+            gi = hit.instance_id
+            if not linked_caster(extras, li, gi):
+              continue
+            if gi >= 0 and geo.instance_type[gi] == int(ShapeType.PLANE):
+              continue
+            if on_shells(media.table, media.shells, geo, worldid, gi):
+              continue
+            if wp.static(graphs):
+              if graph_surface(geo, roots, worldid, gi):
+                continue
+            passed = caster_pass(geo, worldid, hit)
+            if wp.max(passed[0], wp.max(passed[1], passed[2])) <= 0.0:
+              return wp.vec3(0.0)
+            t = wp.cw_mul(t, passed)
+    return t
+
+  if shells:
+    return cast_shadow_media
   return cast_shadow
+
+
+@wp.func(inline=True)
+def linked_caster(extras: wp.array1d[LightExtras], li: int, gi: int) -> bool:
+  """Whether a candidate may block the light; no light or link table imposes no restriction."""
+  if li >= 0 and extras.shape[0] > 0:
+    return shadow_linked(extras[0], li, gi)
+  return True
+
+
+@wp.func
+@device_generic
+def graph_surface[G: SoftwareFields](
+  # Model:
+  geo: G,
+  roots: wp.array2d[wp.int32],
+  # In:
+  worldid: int,
+  instance: int,
+) -> bool:
+  """Whether instance `instance` shows a material with a graph of surface leaves in world
+  `worldid` (`roots`: `GraphTables.roots`)."""
+  if instance < 0:
+    return False
+  m = batched(geo.instance_material, worldid, instance)
+  return m >= 0 and m < roots.shape[0] and roots[m, wp.static(ROOT_NLEAF)] > 0

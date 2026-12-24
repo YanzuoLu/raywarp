@@ -66,16 +66,21 @@ def capabilities(  # noqa: PLR0913  # the upload's parts, keyword-only
   """
   matid = inst.material[rendered]
   rendered_mats = np.unique(matid[matid >= 0]).astype(np.int64)
+  # The rows the rendered materials' graph leaves shade with (`_graph_bases`) compile in as theirs.
+  bases, coat_bound = _graph_bases(scene.graph, rendered_mats.tolist())
+  reached = np.union1d(rendered_mats, bases)
   _set_pending_surface_ext(tables.layer_flags, tables.surface_ext)
   colored_instances = rendered[plan.vertex_colors[rendered]]
   colored = bool(len(colored_instances))
   vertex_alpha = colored and _translucent_colors(scene, plan, colored_instances)
   alpha = inst.alpha[rendered]
+  covered = (tables.derived.base[:, 3] < 1.0) | np.asarray(tables.alpha_map, bool) | (tables.cutoff > 0.0)
+  graph_cover, graph_transmit = _graph_translucency(scene.graph, rendered_mats.tolist(), covered, tables.derived.transmissive)
   return Capabilities(
     shape_types=tuple(sorted({int(t) for t in types[rendered]})),
-    textures=_texture_slots(tables, rendered_mats),
+    textures=_texture_slots(tables, reached),
     prepared_materials=_prepared_capabilities(scene, tables, plan=plan, plans=plans, rendered=rendered),
-    has_alpha=bool(np.any((alpha > 0.0) & (alpha < 1.0))) or vertex_alpha,
+    has_alpha=bool(np.any((alpha > 0.0) & (alpha < 1.0))) or vertex_alpha or graph_cover,
     alpha_map=bool(np.any(tables.alpha_map[rendered_mats])),
     has_spot=info.has_spot,
     has_area_lights=info.has_area_lights,
@@ -83,9 +88,9 @@ def capabilities(  # noqa: PLR0913  # the upload's parts, keyword-only
     uv_maps=bool(np.any(plan.own_uvs[rendered])),
     world_uv=bool(np.any(plans.world[rendered_mats])),
     physical_emission=True,
-    transmissive=bool(np.any(inst.transmissive[rendered])),
-    diffuse_roughness=bool(np.any(tables.derived.base_diffuse_roughness[rendered_mats] > 0.0)),
-    clearcoat=bool(np.any(inst.coat[rendered] > 0.0)) or _graph_coat(scene.graph, rendered_mats.tolist()),
+    transmissive=bool(np.any(inst.transmissive[rendered])) or graph_transmit,
+    diffuse_roughness=bool(np.any(tables.derived.base_diffuse_roughness[reached] > 0.0)),
+    clearcoat=bool(np.any(inst.coat[rendered] > 0.0)) or bool(np.any(tables.derived.coat[bases] > 0.0)) or len(coat_bound) > 0,
     sun_disc=info.sun_disc,
     has_ies=info.has_ies,
     has_textured_lights=info.has_textured_lights,
@@ -94,24 +99,60 @@ def capabilities(  # noqa: PLR0913  # the upload's parts, keyword-only
     alpha_cutout=bool(np.any(tables.cutoff[rendered_mats] > 0.0)),
     vertex_colors=colored,
     unlit_emission=bool(np.any(inst.shading[rendered] & int(ShadingFlag.UNLIT | ShadingFlag.DISPLAY_EMISSION))),
-    layers=_layer_use(tables, rendered_mats),
+    layers=_layer_use(tables, reached, coat_bound),
   )
 
 
-def _graph_coat(graph: GraphProgram | None, materials: Iterable[int]) -> bool:
-  """Whether a live leaf of the graph of one of `materials` binds a coat weight that may be above
-  0 (`Binding.COAT`: it coats the leaf's base row, which may have no coat of its own)."""
+def _graph_bases(graph: GraphProgram | None, materials: Iterable[int]) -> tuple[Column[np.int64], Column[np.int64]]:
+  """(the base rows of the live leaves of the graphs of `materials`, those of them a live leaf
+  binds a coat weight on that may be above 0: `Binding.COAT` coats its base row, which may have
+  no coat of its own), each sorted and distinct."""
+  bases: set[int] = set()
+  coated: set[int] = set()
+  if graph is not None:
+    for m in materials:
+      if not graph.has_graph(m):
+        continue
+      known = graph.known_values(m)
+      for _ordinal, leaf in graph.live_leaves(m, known):
+        base = int(graph.leaves[leaf, LEAF_MATERIAL])
+        if base < 0:
+          continue
+        bases.add(base)
+        row = graph.leaf_bindings(leaf).get(Binding.COAT)
+        if row is not None and may_be_nonzero(graph.binding_value(known, row)):
+          coated.add(base)
+  return np.array(sorted(bases), np.int64), np.array(sorted(coated), np.int64)
+
+
+def _graph_translucency(
+  graph: GraphProgram | None, materials: Iterable[int], coverage: Column[np.bool_], transmissive: Column[np.bool_]
+) -> tuple[bool, bool]:
+  """(whether a live leaf of the graph of one of `materials` can be partly covered, whether one can
+  transmit): its ALPHA binding may be below 1 or its TRANSMISSION binding above 0 (a transmitting
+  surface is partly see-through), else its base row is `coverage` or `transmissive`. The leaf's
+  surface then shades with the translucency an instance's own material compiles in."""
+  covers = transmits = False
   if graph is None:
-    return False
+    return covers, transmits
   for m in materials:
     if not graph.has_graph(m):
       continue
     known = graph.known_values(m)
     for _ordinal, leaf in graph.live_leaves(m, known):
-      row = graph.leaf_bindings(leaf).get(Binding.COAT)
-      if row is not None and may_be_nonzero(graph.binding_value(known, row)):
-        return True
-  return False
+      bound = graph.leaf_bindings(leaf)
+      base = int(graph.leaves[leaf, LEAF_MATERIAL])
+      if Binding.TRANSMISSION in bound:
+        leaf_trans = may_be_nonzero(graph.binding_value(known, bound[Binding.TRANSMISSION]))
+      else:
+        leaf_trans = bool(transmissive[base])
+      if Binding.ALPHA in bound:
+        alpha = graph.binding_value(known, bound[Binding.ALPHA])
+        leaf_cov = alpha is None or bool(alpha[0] < 1.0)
+      else:
+        leaf_cov = bool(coverage[base])
+      covers, transmits = covers or leaf_cov or leaf_trans, transmits or leaf_trans
+  return covers, transmits
 
 
 def graph_uses(scene: Scene, tables: PreparedMaterials, *, plan: MeshPlan, inst: InstanceMaterials) -> tuple[GraphUse, ...]:
@@ -121,10 +162,12 @@ def graph_uses(scene: Scene, tables: PreparedMaterials, *, plan: MeshPlan, inst:
   A material with a graph: the leaves that can shade (`GraphProgram.live_leaves`: no known zero
   weight), each its base row's values under what its bindings drive (a known value as it is, any
   other as possibly anything: ALPHA below 1 is coverage, TRANSMISSION above 0 transmission and on
-  a solid base a medium, DISPERSION_SCALE above 0 on a transmitting leaf dispersion), and a volume
-  that is not a vacuum (a medium); without leaves, its own row. A material without a graph: 0
-  leaves and its own row. Both add what the instances showing the material bring (their alpha
-  below 1, their translucent vertex colors, their transmissive shading bit).
+  a base that is not thin-walled a medium, DISPERSION_SCALE above 0 on a transmitting leaf
+  dispersion; a transmitting base that is not thin-walled bounds a medium too, whatever its
+  weight, `optics.solid_leaves`), a leaf binding ALPHA or TRANSMISSION at all (`graph_opacity`),
+  and a volume that is not a vacuum (a medium); without leaves, its own row. A material without a
+  graph: 0 leaves and its own row. Both add what the instances showing the material bring (their
+  alpha below 1, their translucent vertex colors, their transmissive shading bit).
   """
   graph = scene.graph
   if graph is None:
@@ -156,6 +199,7 @@ def graph_uses(scene: Scene, tables: PreparedMaterials, *, plan: MeshPlan, inst:
   uses = []
   for k in range(m):
     cov, trans, med, disp = bool(inst_coverage[k]), bool(inst_transmission[k]), False, False
+    opacity = False
     if not graph.has_graph(k) or graph.roots[k, ROOT_NLEAF] == 0:
       cov |= bool(coverage[k])
       trans |= bool(transmission[k])
@@ -176,7 +220,9 @@ def graph_uses(scene: Scene, tables: PreparedMaterials, *, plan: MeshPlan, inst:
         leaf_trans = on is None or bool(on[0] > 0.0)
         leaf_med = leaf_trans and not bool(thin[base])
       else:
-        leaf_trans, leaf_med = bool(transmission[base]), bool(medium[base])
+        leaf_trans = bool(transmission[base])
+        leaf_med = bool(medium[base]) or (bool(derived.transmissive[base]) and not bool(thin[base]))
+      opacity |= Binding.ALPHA in bound or Binding.TRANSMISSION in bound
       if Binding.DISPERSION_SCALE in bound:
         scale = value(bound[Binding.DISPERSION_SCALE])
         leaf_disp = leaf_trans and may_be_nonzero(scale)
@@ -188,7 +234,7 @@ def graph_uses(scene: Scene, tables: PreparedMaterials, *, plan: MeshPlan, inst:
       for offset, semantic in enumerate(VOLUME_SEMANTICS):
         if semantic != Binding.G and may_be_nonzero(graph.binding_value(known, vol + offset)):
           med = True
-    uses.append(GraphUse(len(leaves), cov, trans, med, disp))
+    uses.append(GraphUse(len(leaves), cov, trans, med, disp, graph_opacity=opacity))
   return tuple(uses)
 
 
@@ -200,16 +246,19 @@ def _prepared_capabilities(
   every_mat = np.arange(len(scene.materials)).astype(np.int64)
   derived = tables.derived
   colored, vertex_alpha = _prepared_vertex_colors(scene, plan, rendered)
+  covered = (derived.base[:, 3] < 1.0) | np.asarray(tables.alpha_map, bool) | (tables.cutoff > 0.0)
+  graph_cover, graph_transmit = _graph_translucency(scene.graph, every_mat.tolist(), covered, derived.transmissive)
+  _bases, coat_bound = _graph_bases(scene.graph, every_mat.tolist())
   return PreparedMaterialCapabilities(
     textures=_texture_slots(tables, every_mat),
     world_uv=bool(np.any(plans.world)),
     alpha_cutout=bool(np.any(tables.cutoff > 0.0)),
     alpha_map=bool(np.any(tables.alpha_map)),
-    has_alpha=bool(np.any((derived.base[:, 3] > 0.0) & (derived.base[:, 3] < 1.0))) or vertex_alpha,
-    clearcoat=bool(np.any(derived.coat > 0.0)) or _graph_coat(scene.graph, range(len(scene.materials))),
-    transmissive=bool(np.any(derived.transmissive)),
+    has_alpha=bool(np.any((derived.base[:, 3] > 0.0) & (derived.base[:, 3] < 1.0))) or vertex_alpha or graph_cover,
+    clearcoat=bool(np.any(derived.coat > 0.0)) or len(coat_bound) > 0,
+    transmissive=bool(np.any(derived.transmissive)) or graph_transmit,
     vertex_colors=colored,
-    layers=_layer_use(tables, every_mat),
+    layers=_layer_use(tables, every_mat, coat_bound),
     unlit_emission=bool(
       np.any(np.asarray(scene.materials.ext_flags) & int(MaterialFlags.UNLIT | MaterialFlags.DISPLAY_EMISSION))
     ),
@@ -266,11 +315,12 @@ def _texture_slots(tables: PreparedMaterials, ids: Column[np.int64]) -> TextureS
   )
 
 
-def _layer_use(tables: PreparedMaterials, ids: Column[np.int64]) -> LayerUse:
-  """The layered lobes of exactly the material rows `ids`."""
+def _layer_use(tables: PreparedMaterials, ids: Column[np.int64], coat_bound: Column[np.int64]) -> LayerUse:
+  """The layered lobes of exactly the material rows `ids`, those among them in `coat_bound`
+  coated (a graph leaf's coat weight, `_graph_bases`)."""
   layers = tables.derived.layers
   flags = tables.layer_flags[ids]
-  coated = tables.derived.coat[ids] > 0.0
+  coated = (tables.derived.coat[ids] > 0.0) | np.isin(ids, coat_bound)
   mapped = tables.texid.shape[1] > int(TexRole.ANISOTROPY) and bool(np.any(tables.texid[ids, TexRole.ANISOTROPY] >= 0))
   has_base_nmap = tables.texid[ids, int(TexRole.NORMAL)] >= 0
   return LayerUse(

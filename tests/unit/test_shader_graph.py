@@ -178,11 +178,15 @@ def test_several_leaves_stay_at_the_hit_only_while_none_continues_a_ray() -> Non
   off = dict.fromkeys(keys, False)
   assert mode(0, **off) == mode(1, **off) == sg.Continuation.SINGLE
   assert mode(2, **off) == sg.Continuation.LOCAL
-  for key in keys[:3]:
-    assert mode(1, **{**off, key: True}) == sg.Continuation.SINGLE
-    assert mode(3, **{**off, key: True}) == sg.Continuation.TRANSPORT
+  assert mode(1, **{**off, "traced_reflection": True}) == sg.Continuation.SINGLE
+  assert mode(3, **{**off, "traced_reflection": True}) == sg.Continuation.TRANSPORT
+  # A leaf that covers or transmits continues through the transport, one leaf or several.
+  for key in ("has_coverage", "has_transmission"):
+    assert mode(0, **{**off, key: True}) == sg.Continuation.SINGLE
+    assert mode(1, **{**off, key: True}) == mode(3, **{**off, key: True}) == sg.Continuation.TRANSPORT
   for key in keys[3:]:
     assert mode(0, **{**off, key: True}) == mode(2, **{**off, key: True}) == sg.Continuation.TRANSPORT
+  assert mode(0, **off, graph_opacity=True) == mode(1, **off, graph_opacity=True) == sg.Continuation.TRANSPORT
 
 
 def test_camera_and_uv_reads_are_found_per_root_and_per_set() -> None:

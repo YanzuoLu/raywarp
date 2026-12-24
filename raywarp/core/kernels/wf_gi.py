@@ -23,6 +23,7 @@ from raywarp.core.kernels.generic import concrete
 from raywarp.core.kernels.reflections import panel_light
 from raywarp.core.kernels.surface import env_radiance
 from raywarp.core.kernels.wf_common import (
+  CL_FLAG_DIFFUSE,
   CL_FLAG_UNCULLED,
   SH_FLAG_DIRECT,
   SH_FLAG_SHADOW_AOV,
@@ -768,7 +769,8 @@ def make_probe_init() -> wp.Kernel:
 
 @functools.cache
 def make_probe_emit() -> wp.Kernel:
-  """Emits active probe rays from `ProbeChunkState` into `ClosestBatch` (world 0, unculled)."""
+  """Emits active probe rays from `ProbeChunkState` into `ClosestBatch` (world 0, unculled,
+  diffuse)."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   def probe_emit(
@@ -787,8 +789,9 @@ def make_probe_emit() -> wp.Kernel:
     if (st.flags[local] & 1) == 0:
       cb.ray0[local] = wp.vec4(0.0, 0.0, 0.0, -1.0)
       return
+    diffuse = wp.static(CL_FLAG_UNCULLED | CL_FLAG_DIFFUSE)
     _push_closest_ray(
-      cb, local, st.origin[local], st.direction[local], float(MJ_MAXVAL), _pack_wf(0, wp.static(CL_FLAG_UNCULLED)), -1
+      cb, local, st.origin[local], st.direction[local], float(MJ_MAXVAL), _pack_wf(0, diffuse), -1
     )
 
   return probe_emit
@@ -1274,7 +1277,8 @@ def make_relight_init() -> wp.Kernel:
 
 @functools.cache
 def make_relight_emit() -> wp.Kernel:
-  """Emits active relight rays from `ProbeChunkState` into `ClosestBatch` (world 0, unculled)."""
+  """Emits active relight rays from `ProbeChunkState` into `ClosestBatch` (world 0, unculled,
+  diffuse)."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   def relight_emit(
@@ -1296,7 +1300,8 @@ def make_relight_emit() -> wp.Kernel:
       return
     nray = q.dirs.shape[0]
     r = local - (local // nray) * nray
-    _push_closest_ray(cb, local, st.origin[local], q.dirs[r], float(MJ_MAXVAL), _pack_wf(0, wp.static(CL_FLAG_UNCULLED)), -1)
+    diffuse = wp.static(CL_FLAG_UNCULLED | CL_FLAG_DIFFUSE)
+    _push_closest_ray(cb, local, st.origin[local], q.dirs[r], float(MJ_MAXVAL), _pack_wf(0, diffuse), -1)
 
   return relight_emit
 
@@ -1415,7 +1420,7 @@ def make_relight_reduce() -> wp.Kernel:
 
 @functools.cache
 def make_relight_base_emit() -> wp.Kernel:
-  """Emits the unique static world-0 closest-hit rays once for all worlds."""
+  """Emits the unique static world-0 closest-hit (diffuse) rays once for all worlds."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   def relight_base_emit(
@@ -1443,8 +1448,9 @@ def make_relight_base_emit() -> wp.Kernel:
     if vol.active[probe] == 0:
       cb.ray0[b] = wp.vec4(0.0, 0.0, 0.0, -1.0)
       return
+    diffuse = wp.static(CL_FLAG_UNCULLED | CL_FLAG_DIFFUSE)
     _push_closest_ray(
-      cb, b, probe_position(vol, probe), q.dirs[r], float(MJ_MAXVAL), _pack_wf(0, wp.static(CL_FLAG_UNCULLED)), -1
+      cb, b, probe_position(vol, probe), q.dirs[r], float(MJ_MAXVAL), _pack_wf(0, diffuse), -1
     )
 
   return relight_base_emit
@@ -1943,7 +1949,7 @@ def make_basis_state_init() -> wp.Kernel:
 
 @functools.cache
 def make_basis_emit() -> wp.Kernel:
-  """Emits active `BasisChunkState` rays into `ClosestBatch` (world 0, unculled)."""
+  """Emits active `BasisChunkState` rays into `ClosestBatch` (world 0, unculled, diffuse)."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   def basis_emit(
@@ -1964,7 +1970,8 @@ def make_basis_emit() -> wp.Kernel:
       return
     unit = first_unit + local
     r = unit // q.nprobe
-    _push_closest_ray(cb, local, st.origin[local], q.dirs[r], float(MJ_MAXVAL), _pack_wf(0, wp.static(CL_FLAG_UNCULLED)), -1)
+    diffuse = wp.static(CL_FLAG_UNCULLED | CL_FLAG_DIFFUSE)
+    _push_closest_ray(cb, local, st.origin[local], q.dirs[r], float(MJ_MAXVAL), _pack_wf(0, diffuse), -1)
 
   return basis_emit
 

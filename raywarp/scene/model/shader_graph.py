@@ -1104,12 +1104,16 @@ def continuation_mode(
   has_transmission: bool,
   has_medium: bool,
   has_dispersion: bool,
+  graph_opacity: bool = False,
 ) -> Continuation:
   """How a hit on a material continues: the one rule every dispatch reads.
 
   Several leaves stay at the hit (LOCAL) only while none of them continues a ray: a traced
   reflection, coverage or transmission of one leaf is a continuation of its own, never merged
-  with another leaf's, whatever their values.
+  with another leaf's, whatever their values. A graph's leaves that can be covered or transmit
+  continue in the transport even alone (TRANSPORT before SINGLE): their coverage, transmission
+  and index are the bound values at the hit (`graph.resolve_optics`), which the single-material
+  paths do not read.
 
   Args:
     leaf_count: the material's reachable leaves (`GraphUse.leaf_count`; 0: no graph).
@@ -1119,12 +1123,16 @@ def continuation_mode(
     has_transmission: a leaf can transmit (thin wall, solid, transmission, refraction).
     has_medium: a leaf bounds a medium (solid glass, a volume, a subsurface medium).
     has_dispersion: a leaf can disperse.
+    graph_opacity: a leaf binds its alpha or transmission (`Binding.ALPHA`, `Binding.TRANSMISSION`),
+      whatever the values bound.
   """
   if has_medium or has_dispersion:
     return Continuation.TRANSPORT
+  if graph_opacity or (leaf_count > 0 and (has_coverage or has_transmission)):
+    return Continuation.TRANSPORT
   if leaf_count < 2:
     return Continuation.SINGLE
-  if traced_reflection or has_coverage or has_transmission:
+  if traced_reflection:
     return Continuation.TRANSPORT
   return Continuation.LOCAL
 
@@ -1140,6 +1148,7 @@ class GraphUse:
   has_transmission: bool
   has_medium: bool
   has_dispersion: bool
+  graph_opacity: bool = False
 
 
 # ------------------------------------------------------------------------------------------------

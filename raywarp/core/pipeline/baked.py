@@ -51,6 +51,7 @@ from raywarp.core.shade.lights import grid as light_grid
 from raywarp.core.shade.lights import pack
 from raywarp.core.trace import frame_structs
 from raywarp.core.trace.accel import deformable_bvh
+from raywarp.core.trace.optix.dispatch import refuse_gi_transport
 from raywarp.scene.images.colorspace import REC709_Y
 from raywarp.scene.model.unsupported import MATERIAL_SELECTORS
 from raywarp.settings.fields import exposure_from_ev100
@@ -646,7 +647,13 @@ class Baked:
     """The frame's probe work: the GI bake on the first frame, then GI's periodic updates
     (`force`: that many updates now, none on the bake's frame). A change of `probe_key` drops the
     volume first (re-baked). A volume whose probes read the render camera through node graphs is
-    then baked again, cold, on the frame a world's render camera changes (`_watch_camera`)."""
+    then baked again, cold, on the frame a world's render camera changes (`_watch_camera`).
+
+    Raises:
+      UnsupportedInputError: before any bake, cache read or page write, for a software GI frame
+        that reaches a medium or a graph the transport continues (`refuse_gi_transport`).
+    """
+    refuse_gi_transport(ctx)
     vol, generation = self.gi, self.generation
     self._probes(ctx, frame, backend, force)
     self._watch_camera(ctx, frame, backend, baked=self.gi is not vol or self.generation != generation)
@@ -791,13 +798,18 @@ class Baked:
       vol.groups.track(frame, self._skips, shared=not periodic)
       if vol.relight is not None:
         vol.relight.set_policy(on_request=ctx.settings.gi.relight == "on_request")
-        vol.relight.track(frame, self._skips)
+        vol.relight.track(frame, self._skips, world_skip=ctx.tables.world_skip)
     schedule.settings = ctx.settings.gi
     self.grid_for(ctx, frame, backend)
     inputs = self._probe_inputs(ctx, frame, geo, backend)
     if force:
       self.log.updates += force
+      relight = vol.relight
+      pure_linear = relight is not None and relight.pure_linear
       schedule.update(inputs, force)
+      if pure_linear and relight is not None and not relight.pure_linear:
+        # A previous frozen recording can have omitted the ray chain under the old shares.
+        self.generation += 1
     else:
       schedule.step(inputs)
 
@@ -1308,7 +1320,7 @@ def _see_through_dynamic(frame: Frame, dynamic: np.ndarray[[int], np.dtype[np.bo
 
 def _dynamic(layout: Layout) -> np.ndarray[[int], np.dtype[np.bool_]]:
   """(ninstance,) the instances the binding moves or `PerWorld` declares (pose, size, mesh,
-  visibility)."""
+  visibility, ray visibility)."""
   out = np.asarray(layout.dynamic, bool).copy()
   for group, mask in layout.groups.items():
     if group != "object_to_baked":  # A and b change shading, not the occluding geometry.

@@ -35,9 +35,11 @@ import numpy as np
 from raywarp._base.types import CLOSED_PANE, MEDIUM_IOR, OPTICS_ROWS, ROW_MEDIUM, TWO_SIDED
 from raywarp.core.pipeline.derive.materials import material_values
 from raywarp.core.pipeline.upload.chords import closed_instances, mean_chords
+from raywarp.scene.model.medium import Medium
 from raywarp.scene.model.scene import Scene
+from raywarp.scene.model.shader_graph import LEAF_MATERIAL, ROOT_NLEAF, ROOT_VOLUME, VOLUME_SEMANTICS, Binding, may_be_nonzero
 from raywarp.scene.model.tables import MaterialExtras, Materials
-from raywarp.scene.model.types import Column, InstanceKind, Rows
+from raywarp.scene.model.types import AlphaMode, Column, InstanceKind, MaterialFlags, Rows
 
 # The darkest transmission color the extinction is solved for (ln 0 is -inf: a black filter
 # absorbs within a few depths instead).
@@ -65,7 +67,7 @@ class MaterialOptics:
   chord: Column[np.float64]
 
 
-def _solid(mats: Materials, extras: MaterialExtras) -> Column[np.bool_]:
+def solid_materials(mats: Materials, extras: MaterialExtras) -> Column[np.bool_]:
   """(m,) solid glass: fully transmissive (a partial weight blends a dielectric into another base,
   e.g. MDL tinted plastics: its continuation ray stays straight, as the transmissive layers'
   blend treats it) and not thin-walled."""
@@ -84,11 +86,166 @@ def _solid(mats: Materials, extras: MaterialExtras) -> Column[np.bool_]:
   return (tw >= _FULL_TRANSMISSION) & not_thin
 
 
+def solid_leaves(scene: Scene) -> tuple[Column[np.bool_], dict[int, int]]:
+  """((m,) the base rows a live graph leaf can enter as a solid, per material with a graph of
+  surface leaves the base row of its first live leaf that can, -1 for none).
+
+  A leaf can be a solid when its base row is not thin-walled and it can transmit: a transmission
+  weight above 0, its base row's or the value its TRANSMISSION binding may take (any value a
+  dynamic or unknown input can reach), whatever the full-transmission threshold of an instance's
+  own material (`solid_materials`). A path entering through it takes its base row's medium
+  (`kernels/transport.py`, which weighs the leaf's transmitted share)."""
+  m = len(scene.materials)
+  candidates = np.zeros(m, bool)
+  graph = scene.graph
+  if graph is None:
+    return candidates, {}
+  tw = material_values(scene.materials, scene.material_extras, "transmission_weight")
+  thin = np.asarray(scene.materials.geometry_thin_walled) != 0
+  first: dict[int, int] = {}
+  for r in range(m):
+    if not graph.has_graph(r) or graph.roots[r, ROOT_NLEAF] == 0:
+      continue
+    known = graph.known_values(r)
+    first[r] = -1
+    for _, j in graph.live_leaves(r, known):
+      base = int(graph.leaves[j, LEAF_MATERIAL])
+      row = graph.leaf_bindings(j).get(Binding.TRANSMISSION)
+      transmits = may_be_nonzero(graph.binding_value(known, row)) if row is not None else bool(tw[base] > 0.0)
+      if transmits and not thin[base]:
+        candidates[base] = True
+        if first[r] < 0:
+          first[r] = base
+  return candidates, first
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class LeafRows:
+  """The base material rows graph leaves shade from (`leaf_rows`), each (m,).
+
+  Attributes:
+    surface: L, the base rows of every live surface leaf of every material with a graph (an
+      instance may be given any of them).
+    raw: C, those whose raw base color a leaf recomputes its colors from (`LEAF_RAW_BASE`): the
+      base row of a leaf that does not bind BASE_COLOR and binds TRANSMISSION, tints its
+      transmission with the base color (`MaterialFlags.TRANSMISSION_TINT`), or transmits with its
+      row's own OpenPBR surface tint (a transmission weight > 0, a tint the row's medium does not
+      take: `white`).
+    mask: M, the L rows of alpha mode MASK.
+    tinted: the L rows whose transmission a leaf can tint with the row's own OpenPBR surface tint
+      (a leaf binding TRANSMISSION, or a transmission weight > 0; not
+      `MaterialFlags.TRANSMISSION_TINT`, nor a tint the row's medium takes: `white`), a live
+      surface tint's targets (`GraphTables.surface_tint`).
+  """
+
+  surface: Column[np.bool_]
+  raw: Column[np.bool_]
+  mask: Column[np.bool_]
+  tinted: Column[np.bool_]
+
+
+def leaf_rows(scene: Scene, white: Column[np.bool_]) -> LeafRows:
+  """The scene's `LeafRows` (`white`: (m,) the rows whose transmitted tint is white, a medium
+  coloring the light inside: `materials.leaf_optics`). By the graphs' structure, whatever the
+  current transmission and weights: a per-world base color holds the raw color on the C rows
+  (`worlds/raw_base.py`)."""
+  mats = scene.materials
+  m = len(mats)
+  surface = np.zeros(m, bool)
+  raw = np.zeros(m, bool)
+  live_tint = np.zeros(m, bool)
+  graph = scene.graph
+  if graph is not None:
+    tinted = (np.asarray(mats.ext_flags, np.int64) & int(MaterialFlags.TRANSMISSION_TINT)) != 0
+    transmits = material_values(mats, scene.material_extras, "transmission_weight") > 0.0
+    surface_tint = transmits & ~tinted & ~white
+    for r in range(m):
+      if not graph.has_graph(r) or graph.roots[r, ROOT_NLEAF] == 0:
+        continue
+      for _, j in graph.live_leaves(r, graph.known_values(r)):
+        bound = graph.leaf_bindings(j)
+        base = int(graph.leaves[j, LEAF_MATERIAL])
+        surface[base] = True
+        if Binding.BASE_COLOR not in bound and (Binding.TRANSMISSION in bound or tinted[base] or surface_tint[base]):
+          raw[base] = True
+        if (Binding.TRANSMISSION in bound or transmits[base]) and not tinted[base] and not white[base]:
+          live_tint[base] = True
+  mask = surface & (np.asarray(mats.ext_alpha_mode) == int(AlphaMode.MASK))
+  return LeafRows(surface=surface, raw=raw, mask=mask, tinted=live_tint)
+
+
+def leaf_affine_slots(rows: LeafRows) -> tuple[Rows[np.int32, 2], int]:
+  """((m, 2) each row's slots in the leaves' texel maps, K their count): x the first of a C row's
+  two (its RGB, then its RGBA map), y an M row's OPACITY map, -1 for none; by increasing row."""
+  slots = np.full((len(rows.raw), 2), -1, np.int32)
+  k = 0
+  for i in range(len(rows.raw)):
+    if rows.raw[i]:
+      slots[i, 0] = k
+      k += 2
+    if rows.mask[i]:
+      slots[i, 1] = k
+      k += 1
+  return slots, k
+
+
+def graph_volumes(scene: Scene) -> dict[int, Medium]:
+  """Per material whose graph has a volume, the medium of the volume's constant per-metre
+  coefficients (SIGMA_A, SIGMA_S, G, VOLUME_EMISSION): the medium inside its instances, entered
+  through its leaves that can be solids (`solid_leaves`, each with its own index) or, without
+  leaves, through its own solid surface. A volume with a coefficient the graph does not hold
+  constant is left out (the input check refuses its use: `graph_inputs.resolve_inputs`).
+
+  Raises:
+    ValueError: for a coefficient out of range (`Medium`), or a volume without leaves on a material
+      that is no solid (nothing enters it), naming the material.
+  """
+  graph = scene.graph
+  if graph is None:
+    return {}
+  own = solid_materials(scene.materials, scene.material_extras)
+  out: dict[int, Medium] = {}
+  for r in range(len(scene.materials)):
+    if not graph.has_graph(r) or graph.roots[r, ROOT_VOLUME] < 0:
+      continue
+    known = graph.known_values(r)
+    row = int(graph.roots[r, ROOT_VOLUME])
+    values = [graph.binding_value(known, row + k) for k in range(len(VOLUME_SEMANTICS))]
+    if any(v is None for v in values):
+      continue
+    where = f"material {r} {scene.materials.names[r]!r}"
+    if graph.roots[r, ROOT_NLEAF] == 0 and not own[r]:
+      raise ValueError(
+        f"{where}: a volume without surface leaves is entered through the material's own surface, which does not "
+        "transmit. Fix: give it transmission_weight 1 and specular_ior 1 (a bare volume boundary)"
+      )
+    sigma_a, sigma_s, g, emission = (np.asarray(v, np.float64) for v in values)
+
+    def rgb(v: np.ndarray) -> tuple[float, float, float]:
+      return float(v[0]), float(v[1]), float(v[2])
+
+    try:
+      out[r] = Medium(sigma_a=rgb(sigma_a), sigma_s=rgb(sigma_s), g=float(g[0]), emission=rgb(emission))
+    except ValueError as e:
+      raise ValueError(f"{where}: its volume: {e}") from e
+  return out
+
+
 def material_optics(scene: Scene) -> MaterialOptics:
-  """The optics of `scene`'s materials (module doc)."""
+  """The optics of `scene`'s materials (module doc). A material with a graph whose leaves can be
+  solids (`solid_leaves`) has its first such leaf's row: its instances are closed solids too, as
+  are those of a graph with a volume (`graph_volumes`), whose medium the media hold
+  (`media.host_media`), as for a medium set on a material."""
   mats, extras = scene.materials, scene.material_extras
   m = len(mats)
-  solid = _solid(mats, extras)
+  solid = solid_materials(mats, extras)
+  candidates, first = solid_leaves(scene)
+  volumes = graph_volumes(scene)
+  glassy = solid | candidates
+  for r, leaf in first.items():
+    solid[r] = leaf >= 0
+  for r in volumes:
+    solid[r] = True
   material = np.asarray(scene.instances.material, np.int64)
   valid = (material >= 0) & (material < m)
   glass = np.zeros(len(material), bool)
@@ -97,16 +254,26 @@ def material_optics(scene: Scene) -> MaterialOptics:
   depth = material_values(mats, extras, "transmission_depth")
   # OpenPBR 1.1: transmission_depth == 0 defines surface transmittance T (not a Beer-Lambert
   # volume), so only authored depth > 0 activates volumetric extinction.
-  volume = solid & (depth > 0.0)
+  volume = glassy & (depth > 0.0)
+  for r, leaf in first.items():
+    volume[r] = leaf >= 0 and volume[leaf]
+  for r in volumes:
+    volume[r] = False
+  volume &= solid
   chord = np.zeros(len(material), np.float64)
   if np.any(volume) and len(ids) > 0:
     closed = closed_instances(scene, ids)
     shut: Column[np.int64] = ids[closed & volume[material[ids]]]
     chord[shut] = mean_chords(scene, shut)
   color = np.clip(material_values(mats, extras, "transmission_color"), _MIN_TRANSMISSION, 1.0)
+  ext = np.where((glassy & (depth > 0.0))[:, None], -np.log(color) / np.where(depth > 0.0, depth, 1.0)[:, None], 0.0)
+  ior = material_values(mats, extras, "specular_ior")
+  for r, leaf in first.items():
+    if leaf >= 0:
+      ext[r], ior[r] = ext[leaf], ior[leaf]
   rows = np.zeros((m, OPTICS_ROWS, 4), np.float32)
-  rows[:, ROW_MEDIUM, :3] = np.where(volume[:, None], -np.log(color) / np.where(volume, depth, 1.0)[:, None], 0.0)
-  rows[:, ROW_MEDIUM, MEDIUM_IOR] = np.where(solid, material_values(mats, extras, "specular_ior"), 0.0)
+  rows[:, ROW_MEDIUM, :3] = np.where(volume[:, None], ext, 0.0)
+  rows[:, ROW_MEDIUM, MEDIUM_IOR] = np.where(solid, ior, 0.0)
   return MaterialOptics(rows=rows, volume=volume, chord=chord)
 
 

@@ -296,7 +296,7 @@ class GraphTables:
   """The scene's material node-graph tables on the device (`scene.model.shader_graph.GraphProgram`;
   evaluated by `shade/materials/graph.py`): its seven tables (params as vec4 rows, the bindings a
   device copy whose IMAGE rows name core textures), each leaf's root row, the textures IMAGE
-  samples (the carrier's own: `textures`, `tex_size`, `tex_layout`), and the vertex Generated values
+  samples (the carrier's own: `textures`, `tex_size`, `tex_layout`), the vertex Generated values
   (`mesh_generated_adr`: start of each mesh's span, -1 for an empty or absent layer; `generated`:
   the bound Renderer pool, both empty without consumers), `has_bump`, 1 when a
   material's graph can bump (`GraphProgram.has_bump`; run-time data, no kernel key), and the
@@ -308,7 +308,20 @@ class GraphTables:
   (ninstance,) the instance's column in the (1 or nworld, nbaked) `object_to_baked` and
   `object_to_baked_offset` tables ("instance.object_to_baked", "instance.object_to_baked_offset",
   `PerWorld.object_to_baked`: mesh = A object + b), each empty when unused (the identity, no
-  offset)."""
+  offset). The material rows' underived optics (`optics`: (m, `LEAF_OPTIC_COLUMNS`) float32,
+  `evaluate.resolve_optics`; no rows without graphs or media) with each world's raw inputs: the
+  linear base color of the rows whose leaves recompute it (`raw_base_color`, (nworld, m) when
+  per-world base colors split raw from derived values, else (1, 0)) and the four (1 or nworld, m)
+  tables of `specular_ior`, `specular_weight`, `coat_weight` and `coat_ior` (the frame's
+  `material_*`: declared per world or the scene's row; (1, 0) when nothing reads them);
+  `raw_alpha`, 1 when the raw colors' alpha is a geometric opacity (`PerWorld.alpha`:
+  `evaluate.raw_coverage`); the texel maps the leaves read as the textures give them
+  (`leaf_affine`, (1 or nworld, K), at each row's `leaf_affine_slot` (m,): x a C row's RGB then
+  RGBA map, y an M row's OPACITY map, -1 none: `upload.optics.leaf_affine_slots`), the MASK rows'
+  cutoffs on their coverage (`raw_alpha_cutoff`: a declared `material.alpha_cutoff`, (1, 0): the
+  optics' own), the coat roughness (`coat_roughness`), the roughness before a coat
+  (`base_roughness`, read where a leaf binds a coat) and a live surface tint (`surface_tint`,
+  (1, 0): the optics' own); each (1, 0) when nothing reads it."""
 
   code: wp.array2d[wp.int32]
   args: wp.array1d[wp.int32]
@@ -335,6 +348,19 @@ class GraphTables:
   source_rejected: wp.array1d[int]  # Empty unless the Renderer checks live source frames.
   mesh_undisplaced_adr: wp.array1d[int]
   corner_undisplaced: wp.array1d[wp.vec3]
+  optics: wp.array2d[wp.float32]
+  raw_base_color: wp.array2d[wp.vec4]
+  specular_ior: wp.array2d[wp.float32]
+  specular_weight: wp.array2d[wp.float32]
+  coat_weight: wp.array2d[wp.float32]
+  coat_ior: wp.array2d[wp.float32]
+  raw_alpha: wp.int32
+  leaf_affine_slot: wp.array1d[wp.vec2i]
+  leaf_affine: wp.array2d[tex_affine]
+  raw_alpha_cutoff: wp.array2d[wp.float32]
+  coat_roughness: wp.array2d[wp.float32]
+  base_roughness: wp.array2d[wp.float32]
+  surface_tint: wp.array2d[wp.vec3]
 
 
 @wp.struct
@@ -432,6 +458,27 @@ def material_type(
 type DiffuseParameters = Callable[[MaterialTables, int, int], wp.vec2]
 
 
+@wp.func
+def substrate_diffuse(
+  # Model:
+  mats: LayeredMaterials,
+  # In:
+  worldid: int,
+  material_id: int,
+  eligible: bool,
+) -> wp.vec2:
+  """(EON roughness, base weight) of material `material_id` (a row of a rough-diffuse table):
+  (0, 1), the Lambert lobe, unless its substrate is `eligible` (neither subsurface nor
+  transmission replaces its diffuse lobe), it weighs and its roughness is valid."""
+  source = mats.material_diffuse_source[material_id]
+  if not eligible or source[0] == 0.0:
+    return wp.vec2(0.0, 1.0)
+  roughness = material_value(mats.material_diffuse_roughness, worldid, material_id, 0.0)
+  if not wp.isfinite(roughness) or roughness < 0.0 or roughness > 1.0:
+    roughness = 0.0  # Lambert; the asynchronous range validator reports the invalid input.
+  return wp.vec2(roughness, source[0])
+
+
 @wp.func(inline=True)
 @device_generic
 def _diffuse_parameters[M: LayeredMaterials](
@@ -445,13 +492,7 @@ def _diffuse_parameters[M: LayeredMaterials](
   rough-diffuse table, an eligible substrate or a valid roughness."""
   if material_id < 0 or mats.material_diffuse_roughness.shape[1] == 0:
     return wp.vec2(0.0, 1.0)
-  source = mats.material_diffuse_source[material_id]
-  if source[1] == 0.0 or source[0] == 0.0:
-    return wp.vec2(0.0, 1.0)
-  roughness = material_value(mats.material_diffuse_roughness, worldid, material_id, 0.0)
-  if not wp.isfinite(roughness) or roughness < 0.0 or roughness > 1.0:
-    roughness = 0.0  # Lambert; the asynchronous range validator reports the invalid input.
-  return wp.vec2(roughness, source[0])
+  return substrate_diffuse(mats, worldid, material_id, mats.material_diffuse_source[material_id][1] != 0.0)
 
 
 @wp.func(inline=True)

@@ -443,7 +443,7 @@ def _resolve(
     fog=shaded and ("fog" in free or s.atmosphere.fog or "fog.range" in declared),
     unlit=shaded and s.surfaces.shading == "unlit",
     **lights,
-    **_shadows(s, scene, declared, free, casters=casters, glossy=glossy, alpha=alpha),
+    **_shadows(s, scene, layout, declared, free, casters=casters, glossy=glossy, alpha=alpha),
     **surfaces,
     **(_layers(scene, declared, free, shaded=shaded, surfaces=surfaces) if s.openpbr.layers is not False else NO_LAYERS),
     specular_aa=shaded,  # always on (no setting): `canonical` turns it off where unread
@@ -721,6 +721,7 @@ def _specular_weight(scene: GpuScene, declared: frozenset[str]) -> bool:
 def _shadows(
   s: RenderSettings,
   scene: GpuScene,
+  layout: Layout,
   declared: frozenset[str],
   free: frozenset[str],
   *,
@@ -730,21 +731,29 @@ def _shadows(
 ) -> ShadowFeatures:
   """The shadow Features: samples, budget (none when it covers every potential caster:
   `shadow_casters`; resolved without the scene: the setting, which traces every caster when they
-  fit), sun discs, translucent casters (`glossy`: the build's)."""
+  fit), sun discs, translucent casters (`glossy`: the build's; an instance the shadow rays pass by
+  its flags still casts when `layout` declares its ray visibility, which can turn them on)."""
   sh = s.shadows
   budget = (sh.max_casters or 0) if "budget" in free else _cap(sh.max_casters, casters)
   shaded = s.outputs.shaded
   transmit = shadow_transmit(scene)
-  free_sh = shadow_free(scene)
+  free_sh = shadow_free(scene) & (np.asarray(layout.ray_visibility_slot) < 0)
   if len(free_sh) and len(transmit) >= len(free_sh):
     transmit = transmit.copy()
     transmit[: len(free_sh)][free_sh] = 0.0
   switched = _switched_optics(scene, declared, alpha=alpha)
   see = bool(np.any(transmit > 0.0)) or bool(np.any(switched.see > 0.0) or np.any(switched.base[:, 3] < 1.0))
+  # A graph whose leaves can be uncovered or transmit passes light (`transport.make_graph_shadow`).
+  graphs = any(
+    u.leaf_count > 0 and (u.has_coverage or u.has_transmission or u.has_medium or u.graph_opacity)
+    for u in scene._graph_uses  # noqa: SLF001 (the upload's host metadata)
+  )
+  # Media absorb shadow rays per channel (`query.make_ordered_shadow`).
+  media = scene.media is not None
   translucent = (
     sh.translucent != "off"
     and sh.enabled
-    and ("translucent_shadows" in free or see or bool(np.any(switched.color[:, 3] < 1.0)) or alpha)
+    and ("translucent_shadows" in free or see or graphs or media or bool(np.any(switched.color[:, 3] < 1.0)) or alpha)
   )
   # Soft sun shadows (the disc of a directional light's angular radius): a fixed pattern like the
   # area shadows' (one fixed sample is the hard shadow: off).
@@ -761,6 +770,8 @@ def _shadows(
       and sh.translucent == "transmittance"
       and (
         "translucent_shadows" in free
+        or graphs
+        or media
         or np.any(np.ptp(transmit, axis=1) > _TINT_SPREAD)
         or np.any(np.ptp(switched.see, axis=1) > _TINT_SPREAD)
       )
@@ -857,14 +868,17 @@ def _surfaces(
 
 def _cutouts(scene: GpuScene, declared: frozenset[str], free: frozenset[str]) -> bool:
   """Whether a material of the scene can be cut out (its alpha cutoff; with declared material
-  selection a prepared one; a declared per-world cutoff; resolved without the scene: `free`)."""
+  selection a prepared one; a declared per-world cutoff, or a graph leaf's MASK row's map, texture
+  or coverage, which move its test, `worlds.leaf_recipes`; resolved without the scene: `free`)."""
   prepared = _prepared(scene, declared)
   sc = scene.capabilities
+  masked = scene.graph is not None and scene.graph.masked
   return (
     "alpha_cutout" in free
     or sc.alpha_cutout
     or (prepared is not None and prepared.alpha_cutout)
     or "material.alpha_cutoff" in declared
+    or (masked and bool(declared & {"material.texture", "material.tex_affine", "material.base_color"}))
   )
 
 

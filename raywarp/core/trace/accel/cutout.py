@@ -74,7 +74,7 @@ def mip_alpha_rejected(
   at `mip_coverage <= 0.0` (or close range `dist * mip_coverage <= 1.0`), performs the exact LOD-0
   alpha test; at distance, selects a clamped mip LOD and boosts post-affine opacity by
   `min(alpha * (1 + 0.25 * lod), 1.0)` so 1-SPP distant foliage preserves silhouette coverage
-  without letting `_NEVER_PASSES` (`cutoff > 1.0`) or biased maps falsely pass."""
+  without letting `NEVER_PASSES` (`cutoff > 1.0`) or biased maps falsely pass."""
   if cutoff > 1.0:
     return True
   if mip_coverage <= 0.0:
@@ -114,6 +114,23 @@ def cut_material[G: GeometryFields](
   if tex_id < 0:
     return mat_id, 0.0, -1
   return mat_id, cutoff, tex_id
+
+
+@wp.func
+@device_generic
+def cut_map[G: GeometryFields](
+  # Model:
+  geo: G,
+  # In:
+  worldid: int,
+  mat_id: int,
+) -> wp.vec2:
+  """(scale, bias) the alpha test maps material `mat_id`'s opacity texel with
+  (`Cutout.material_mask_affine`; (1, 0): the texel as it is)."""
+  masks = geo.cut.material_mask_affine
+  if mat_id < 0 or mat_id >= masks.shape[1]:
+    return wp.vec2(1.0, 0.0)
+  return batched(masks, worldid, mat_id)
 
 
 @specialize
@@ -253,7 +270,8 @@ def make_cut_away(
     if not has_uv:
       return False
     c = geo.cut
-    return mip_alpha_rejected(c.textures[tex_id], c.tex_layout[tex_id], uv, cutoff, hit.dist, c.mip_coverage)
+    mask = cut_map(geo, worldid, mat_id)
+    return mip_alpha_rejected(c.textures[tex_id], c.tex_layout[tex_id], uv, cutoff, hit.dist, c.mip_coverage, mask[0], mask[1])
 
   return cut_away
 
@@ -308,7 +326,8 @@ def world_cutout[G: GeometryFields](
   if not world_projected(mapping):
     return False, False
   uv, _tangent, _bitangent, _density = world_uv_frame(mapping, point, normal, wp.identity(3, dtype=float))
-  rejected = mip_alpha_rejected(c.textures[tex_id], c.tex_layout[tex_id], uv, cutoff, dist, c.mip_coverage)
+  mask = cut_map(geo, worldid, mat_id)
+  rejected = mip_alpha_rejected(c.textures[tex_id], c.tex_layout[tex_id], uv, cutoff, dist, c.mip_coverage, mask[0], mask[1])
   return True, rejected
 
 
@@ -371,7 +390,10 @@ def make_cut_triangle(*, has_mesh: bool, has_box: bool, live_uv: bool = False, b
         has_uv = True
     if not has_uv:
       return False
-    return mip_alpha_rejected(c.textures[tex_id], c.tex_layout[tex_id], uv, cutoff, world_dist, c.mip_coverage)
+    mask = cut_map(geo, worldid, mat_id)
+    return mip_alpha_rejected(
+      c.textures[tex_id], c.tex_layout[tex_id], uv, cutoff, world_dist, c.mip_coverage, mask[0], mask[1]
+    )
 
   return cut_triangle
 

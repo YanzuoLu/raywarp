@@ -2376,6 +2376,12 @@ def bound_inputs(tables: GraphTables, leaf: int, lane: int, scratch: wp.array3d[
       inputs.normal = _v3(v)
     elif semantic == wp.static(int(Binding.COAT)):
       inputs.coat = v[0]
+    elif semantic == wp.static(int(Binding.ALPHA)):
+      inputs.alpha = v[0]
+    elif semantic == wp.static(int(Binding.TRANSMISSION)):
+      inputs.transmission = v[0]
+    elif semantic == wp.static(int(Binding.IOR)):
+      inputs.ior = v[0]
     if semantic < 31:
       inputs.bound = inputs.bound | (1 << semantic)
   return inputs
@@ -2586,8 +2592,9 @@ def make_shading_point(f: Features):  # noqa: C901, PLR0915 (every coordinate th
         if hit.mesh_id < mats.mesh_uv_second.shape[0]:
           second = mats.mesh_uv_second[hit.mesh_id]
           if second[0] != wp.static(UV_MESH):
+            # Graph inputs read the mesh's authored UV1 without a material transform.
             has1, a1, b1, c1 = texture.triangle_uvs(
-              mats.mesh_facetexcoord, mats.mesh_texcoord, mesh, second, uv_xform(0.0), hit.face_id
+              mats.mesh_facetexcoord, mats.mesh_texcoord, mesh, second, uv_xform(1.0, 0.0, 0.0, 0.0, 1.0, 0.0), hit.face_id
             )
             if has1:
               uv, _t1, _b1, density1 = texture.mesh_triangle_frame(

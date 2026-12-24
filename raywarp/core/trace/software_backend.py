@@ -187,8 +187,26 @@ class SoftwareBackend:
     from raywarp.core.trace.optix.wavefront import WavefrontRenderer  # noqa: PLC0415
 
     if self._wavefront is None or self._wavefront.device != device:
+      self._close_wavefront()
       self._wavefront = WavefrontRenderer(device, SoftwareThinTracer(device))
     return self._wavefront
+
+  def poll_transport(self) -> None:
+    """The wavefront's transport's `poll` (`TraceBackend.poll_transport`)."""
+    if self._wavefront is not None and self._wavefront.transport is not None:
+      self._wavefront.transport.poll()
+
+  def _close_wavefront(self) -> None:
+    """Releases the wavefront renderer once its device is done (its transport's unreported
+    failure raises, the renderer released all the same)."""
+    wavefront, self._wavefront = self._wavefront, None
+    if wavefront is None:
+      return
+    try:
+      if wavefront.device.is_cuda:
+        wp.synchronize_device(wavefront.device)
+    finally:
+      wavefront.close()
 
   def software_bvh(self, ctx: FrameContext, frame: Frame) -> None:
     """Nothing: the scene BVH is this backend's, refit every frame."""
@@ -227,8 +245,4 @@ class SoftwareBackend:
     if self.warm is not None:
       self.warm.join()
       self.warm = None
-    if self._wavefront is not None:
-      if self._wavefront.device.is_cuda:
-        wp.synchronize_device(self._wavefront.device)
-      self._wavefront.close()
-      self._wavefront = None
+    self._close_wavefront()

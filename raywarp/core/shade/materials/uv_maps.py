@@ -47,6 +47,7 @@ type NormalMaps = Callable[
     wp.vec3,
     float,
     bool,
+    bool,
     Surface,
   ],
   tuple[Surface, wp.vec3],
@@ -208,9 +209,9 @@ def reoriented_normal(
 
 @specialize
 def make_layer_normals(specular_aa: bool, *, coat: bool, fetch: maps.FetchTexel):
-  """layer_normals(...) -> (surface, shading normal): the base normal map and the coat's own
-  normal map (Features.coat_normal: from the unmapped normal, its Toksvig on the coat roughness),
-  for `LayeredMaterials`."""
+  """layer_normals(...) -> (surface, shading normal): the base normal map (where `base`) and the
+  coat's own normal map (Features.coat_normal: from the unmapped normal, its Toksvig on the coat
+  roughness), for `LayeredMaterials`."""
 
   @wp.func
   @device_generic
@@ -230,12 +231,15 @@ def make_layer_normals(specular_aa: bool, *, coat: bool, fetch: maps.FetchTexel)
     local_normal: wp.vec3,
     side: float,
     aa: bool,
+    base: bool,
     surface: Surface,
   ) -> tuple[Surface, wp.vec3]:
     """`surface` (Toksvig-widened roughness with specular AA on, `aa`; the coat's normal) and the
     mapped normal."""
     unmapped = shading
-    tex_id = maps.optional_texture(mats, mat_world, mat_id, wp.static(_ROLE_NORMAL))
+    tex_id = -1
+    if base:
+      tex_id = maps.optional_texture(mats, mat_world, mat_id, wp.static(_ROLE_NORMAL))
     if tex_id >= 0:
       affine = mats.material_tex_affine[affine_world, mat_id, wp.static(_ROLE_NORMAL)]
       raw = fetch(mats, tex_id, uv, fp, uv_per_length)
@@ -293,10 +297,11 @@ def make_taps(f: Features):
 
 
 @specialize
-def make_uv_maps(f: Features):
+def make_uv_maps(f: Features, *, leaf: bool = False):
   """uv_maps(...) -> (surface, shading normal, emission): the material's maps at a hit whose
   texture frame is known (`uv_frame.make_apply_maps` for instances, `shade/materials/flex.py` for
-  flex)."""
+  flex). `leaf`: a graph leaf's (`evaluate.make_surface_at`), with one more argument after `taps`,
+  `skip`, the channels it takes from its own optics or bound inputs (`maps.SKIP_*`)."""
   normal_maps = f.normal_map
   # The most taps compiled: the build's, the capacity where it reads them at run time.
   most = toggles.TAPS_CAPACITY if toggles.reads(f, toggles.ANISOTROPY) else f.anisotropy
@@ -308,6 +313,79 @@ def make_uv_maps(f: Features):
   composed = make_layer_normals(f.specular_aa, coat=f.coat_normal_map, fetch=fetch)
   gate = toggles.bound_on(f.bound)  # the maps and layer-maps class bits
   field = toggles.bound_on(f.bound, high=True)  # the normal map's field bit (`toggles.MAP_NORMAL`)
+
+  @wp.func
+  @device_generic
+  def leaf_maps[M: MaterialTables](
+    # Model:
+    mats: M,
+    # In:
+    worldid: int,
+    mat_id: int,
+    has_uv: bool,
+    uv: wp.vec2,
+    tangent: wp.vec3,
+    bitangent: wp.vec3,
+    uv_per_length: float,
+    cone: float,
+    width: float,
+    local_dir: wp.vec3,
+    local_normal: wp.vec3,
+    side: float,
+    shading: wp.vec3,
+    aa: bool,
+    taps: int,
+    skip: int,
+    surface: Surface,
+    emission: float,
+  ) -> tuple[Surface, wp.vec3, float]:
+    """The maps at texture frame (uv, tangent = dp/du, bitangent = dp/dv) of the hit (shape frame:
+    `local_dir` the ray, `local_normal` the viewer-facing geometric normal); `width`: the ray
+    cone's width at the hit, `cone` its footprint on the surface; `aa`: specular AA on (the
+    normal maps' Toksvig widening), `taps`: the anisotropic filter's most taps (`make_taps`),
+    `skip`: the channels left as they are (`maps.SKIP_*`)."""
+    mat_world = table_row(worldid, mats.material_texture.shape[0])
+    affine_world = table_row(worldid, mats.material_tex_affine.shape[0])
+    variation = batched(mats.material_tex_variation, worldid, mat_id)
+    # Without UVs a map reads its texture's average (coarsest mip: a cone past any texture, no
+    # frame): a constant role applies exactly (a 1 x 1 texture, e.g. a constant emissive color).
+    uv_cone = float(1.0e30)
+    if has_uv:
+      # The material's texture variation: every role's UVs moved alike (its maps stay aligned),
+      # the frame with them (footprint, normal map).
+      uv, tangent, bitangent = maps.vary_uv(variation, uv, tangent, bitangent)
+      uv_cone = cone
+    else:
+      uv = wp.vec2(0.5)
+      uv_per_length = 1.0
+    fp = footprint(uv_cone, width, local_dir, local_normal, tangent, bitangent)
+    fp.taps = taps
+    surface, emission = sample_maps(
+      mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, variation[3], skip, surface, emission
+    )
+    base = (skip & wp.static(maps.SKIP_NORMAL)) == 0
+    # The layered normals (base, detail and coat maps) with the layer-maps class, else the base's.
+    layered = False
+    if wp.static(layer_normals):
+      layered = gate(mats.bits, wp.static(toggles.CLASS_LAYER_MAPS))
+    if layered:
+      if has_uv:
+        surface, shading = composed(
+          mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, tangent, bitangent, shading, local_normal, side, aa,
+          base, surface,
+        )  # fmt: skip
+    elif wp.static(normal_maps):
+      if base and gate(mats.bits, wp.static(toggles.CLASS_MAPS)) and field(surface.bits2, wp.static(toggles.MAP_NORMAL)):
+        tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_NORMAL)
+        if has_uv and tex_id >= 0:
+          affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_NORMAL]
+          surface, shading = normal_map(
+            mats, tex_id, affine, uv, fp, uv_per_length, tangent, bitangent, shading, local_normal, side, aa, surface
+          )
+    return surface, shading, emission
+
+  if leaf:
+    return leaf_maps
 
   @wp.func
   @device_generic
@@ -333,47 +411,27 @@ def make_uv_maps(f: Features):
     surface: Surface,
     emission: float,
   ) -> tuple[Surface, wp.vec3, float]:
-    """The maps at texture frame (uv, tangent = dp/du, bitangent = dp/dv) of the hit (shape frame:
-    `local_dir` the ray, `local_normal` the viewer-facing geometric normal); `width`: the ray
-    cone's width at the hit, `cone` its footprint on the surface; `aa`: specular AA on (the
-    normal maps' Toksvig widening), `taps`: the anisotropic filter's most taps (`make_taps`)."""
-    mat_world = table_row(worldid, mats.material_texture.shape[0])
-    affine_world = table_row(worldid, mats.material_tex_affine.shape[0])
-    variation = batched(mats.material_tex_variation, worldid, mat_id)
-    # Without UVs a map reads its texture's average (coarsest mip: a cone past any texture, no
-    # frame): a constant role applies exactly (a 1 x 1 texture, e.g. a constant emissive color).
-    uv_cone = float(1.0e30)
-    if has_uv:
-      # The material's texture variation: every role's UVs moved alike (its maps stay aligned),
-      # the frame with them (footprint, normal map).
-      uv, tangent, bitangent = maps.vary_uv(variation, uv, tangent, bitangent)
-      uv_cone = cone
-    else:
-      uv = wp.vec2(0.5)
-      uv_per_length = 1.0
-    fp = footprint(uv_cone, width, local_dir, local_normal, tangent, bitangent)
-    fp.taps = taps
-    surface, emission = sample_maps(
-      mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, variation[3], surface, emission
+    """Every map (`leaf_maps` skipping none)."""
+    return leaf_maps(
+      mats,
+      worldid,
+      mat_id,
+      has_uv,
+      uv,
+      tangent,
+      bitangent,
+      uv_per_length,
+      cone,
+      width,
+      local_dir,
+      local_normal,
+      side,
+      shading,
+      aa,
+      taps,
+      0,
+      surface,
+      emission,
     )
-    # The layered normals (base, detail and coat maps) with the layer-maps class, else the base's.
-    layered = False
-    if wp.static(layer_normals):
-      layered = gate(mats.bits, wp.static(toggles.CLASS_LAYER_MAPS))
-    if layered:
-      if has_uv:
-        surface, shading = composed(
-          mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, tangent, bitangent, shading, local_normal, side, aa,
-          surface,
-        )  # fmt: skip
-    elif wp.static(normal_maps):
-      if gate(mats.bits, wp.static(toggles.CLASS_MAPS)) and field(surface.bits2, wp.static(toggles.MAP_NORMAL)):
-        tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_NORMAL)
-        if has_uv and tex_id >= 0:
-          affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_NORMAL]
-          surface, shading = normal_map(
-            mats, tex_id, affine, uv, fp, uv_per_length, tangent, bitangent, shading, local_normal, side, aa, surface
-          )
-    return surface, shading, emission
 
   return uv_maps

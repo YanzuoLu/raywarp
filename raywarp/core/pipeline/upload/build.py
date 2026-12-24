@@ -60,9 +60,11 @@ from raywarp.core.pipeline.upload.materials import (
   PreparedMaterials,
   graph_arrays,
   instance_materials,
+  leaf_optics,
   material_tables,
   material_use,
 )
+from raywarp.core.pipeline.upload.media import scene_media
 from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOptions
 from raywarp.core.pipeline.upload.reporting import report_mask
 from raywarp.core.pipeline.upload.uv_plans import UvPlans, uv_plans
@@ -699,6 +701,7 @@ def _upload[S](  # noqa: PLR0915  # assembles the upload's host and device table
   source_frames = None
   if stretch is not None and scene.graph is not None and scene.graph.source_inverse_ops():
     source_frames = SourceFrames.of(shapes.mesh, stretch, before_bake, baked.unscaled)
+  media = scene_media(scene, device)
   return GpuScene(
     device=device,
     deformables=flex,
@@ -754,7 +757,20 @@ def _upload[S](  # noqa: PLR0915  # assembles the upload's host and device table
     shadow_link_mask=shadow_link_mask,
     inst_light_link_mask=inst_light_link_mask,
     inst_shadow_link_mask=inst_shadow_link_mask,
-    graph=None if scene.graph is None else graph_arrays(scene.graph, tables.graph_image_slots, device=device),
+    media=media,
+    shadow_optics=wp.array(leaf_optics(scene, tables.optics.volume), dtype=wp.float32, device=device)
+    if scene.graph is None and media is not None
+    else None,
+    graph=None
+    if scene.graph is None
+    else graph_arrays(
+      scene.graph,
+      tables.graph_image_slots,
+      device=device,
+      optics=leaf_optics(scene, tables.optics.volume),
+      leaf_slots=tables.leaf_slots,
+      leaf_affine=tables.leaf_affine,
+    ),
     instance_stretch=None if stretch is None else wp.array(stretch, dtype=wp.mat33, device=device),
     _source_frames=source_frames,
     _first_merged_instance=first_merged,

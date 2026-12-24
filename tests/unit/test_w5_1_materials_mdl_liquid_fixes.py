@@ -637,7 +637,7 @@ def test_p1_non_pot_bc_skipped_layer_glass_cutout_and_sss(monkeypatch: pytest.Mo
   np.testing.assert_array_equal(out_real.numpy(), [1, 1, 1, 1])
   np.testing.assert_allclose(out_sin.numpy(), [0.5 / 1.333, 0.5 / 1.5, 0.5 / 1.333, 0.5], atol=1e-4)
 
-  # Cutout: `_NEVER_PASSES` (`cutoff > 1.0`) always rejected even at high mip_coverage distance,
+  # Cutout: `NEVER_PASSES` (`cutoff > 1.0`) always rejected even at high mip_coverage distance,
   # and `vary_cutout_uv` matches `maps.vary_uv`.
   tex_wp = wp.Texture2D(np.ones((4, 4, 4), dtype=np.float32), device=CPU)
 

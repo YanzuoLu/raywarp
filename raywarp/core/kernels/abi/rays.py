@@ -36,7 +36,7 @@ import warp as wp
 
 from raywarp._base.types import NO_CAMERA, NO_SHADOW, MaterialUvMapping, MeshAdr, RayVisibility, ShapeType, uv_xform
 from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.tables import batched, in_table, table_row
+from raywarp.core.kernels.abi.tables import in_table, instance_ray_visible, table_row
 from raywarp.core.kernels.abi.toggles import Toggles
 from raywarp.core.kernels.generic import device_generic, specialize, struct_schema
 from raywarp.core.shade.materials.material import MaterialTables
@@ -336,6 +336,10 @@ class Cutout:
   tex_layout: wp.array1d[int]
   # Distance mip-coverage preservation factor for 1-SPP cutout foliage (0.0: exact LOD 0).
   mip_coverage: float
+  # The (scale, bias) a material's opacity texel is mapped with before the test (1 or nworld,
+  # nmat): a graph leaf's MASK row whose cutoff is on its mapped texel (`worlds.leaf_recipes`);
+  # (1, 0) a row's texel as it is; (1, 0) table: every row's.
+  material_mask_affine: wp.array2d[wp.vec2]
 
 
 @wp.struct
@@ -364,6 +368,8 @@ class LiveUvCutout:
 
   material_uv_mapping: wp.array1d[MaterialUvMapping]
   mesh_uv_second: wp.array1d[wp.vec2i]
+  # As `Cutout.material_mask_affine`.
+  material_mask_affine: wp.array2d[wp.vec2]
 
 
 type CutoutTables = Cutout | LiveUvCutout
@@ -637,6 +643,20 @@ def ray_kind(
 
 
 @wp.func(inline=True)
+def ray_skip(
+  # In:
+  kind: int,
+) -> int:
+  """The `Ray.skip` of the rays of `RayVisibility` bit `kind` (0: a raw query), `ray_kind`'s
+  inverse."""
+  if kind == wp.static(int(RayVisibility.CAMERA)):
+    return wp.static(CAMERA_RAY)
+  if kind == wp.static(int(RayVisibility.SHADOW)):
+    return wp.static(SHADOW_RAY)
+  return kind << 2
+
+
+@wp.func(inline=True)
 @device_generic
 def ray_visible[G: GeometryFields](
   # In:
@@ -652,17 +672,16 @@ def ray_visible[G: GeometryFields](
   if kind == 0 or gi < 0:
     return True
   slot = geo.ray_visibility_slot[gi]
-  if slot >= 0:
-    return (batched(geo.instance_ray_visibility, worldid, slot) & kind) != 0
+  static_visible = True
   camera = kind == wp.static(int(RayVisibility.CAMERA))
-  if camera or kind == wp.static(int(RayVisibility.SHADOW)):
+  if slot < 0 and (camera or kind == wp.static(int(RayVisibility.SHADOW))):
     n = geo.instance_type.shape[0]
     e = gi
     if geo.instance_twosided.shape[0] > n:
       e = world_entry(n, worldid, gi)
     flag = wp.where(camera, wp.static(NO_CAMERA), wp.static(NO_SHADOW))
-    return (geo.instance_twosided[e] & flag) == 0
-  return True
+    static_visible = (geo.instance_twosided[e] & flag) == 0
+  return instance_ray_visible(geo.instance_ray_visibility, slot, static_visible, worldid, kind)
 
 
 @wp.func(inline=True)
